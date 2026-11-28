@@ -18,10 +18,21 @@ xx < 0x80 swallows every frame of 128 bytes and more after a hole (review
 7231074433) -- section 5b turns 8 checks red under it, the 100-byte row staying
 green as the control.
 
+The third: the exit-code contract, THROUGH main() (review 7239078741). The
+docstring reserves rc 1 for "the corpus could not be read" and promises rc 2
+for a bad argument; the naive-datetime refusal and the float/int conversions
+left main as a bare ValueError, so a caller branching on the code read a
+refused argument as an unreadable corpus. Section 11 pins `parse_iso`; the CLI
+path was the untested half. Section 12 pins it in-process (`main(argv)`) and
+through the interpreter, with a mutant that neutralises the `except` turning
+the rc-2 checks red while the two controls stay green.
+
 Run: python scripts/tests/test_local_log_reader.py
 """
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import struct
@@ -294,6 +305,94 @@ def main():
     except ValueError:
         raised = True
     check("naive datetime refused", raised)
+
+    # 12. The exit-code contract, THROUGH main(): a refused argument is rc 2,
+    #     one line on stderr, never a traceback and never rc 1 (review
+    #     7239078741). `_cli` gives an exception that escapes main the code the
+    #     shell would give it -- rc 1 -- which is exactly what the pin forbids.
+    def _cli(argv):
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                return reader.main(argv), err.getvalue()
+        except Exception as exc:            # the pin's subject: an escaped error
+            return 1, "%s: %s" % (type(exc).__name__, exc)
+
+    fd, path_rc = tempfile.mkstemp(suffix=".log")
+    os.close(fd)
+    try:
+        with open(path_rc, "wb") as f:
+            f.write(data)
+        rc, err = _cli(["--path", path_rc, "--since", "2026-11-27T00:00:00"])
+        check("naive --since is rc 2 through main() (mutant: no except -> 1)",
+              rc == 2, "rc=%s err=%r" % (rc, err))
+        check("naive --since is one line on stderr, naming the refusal",
+              err.count("\n") == 1 and "naive datetime" in err, repr(err))
+        rc, err = _cli(["--path", path_rc, "--hours", "abc"])
+        check("--hours abc is rc 2 through main()",
+              rc == 2, "rc=%s err=%r" % (rc, err))
+        rc, err = _cli(["--path", path_rc, "--tail", "abc"])
+        check("--tail abc is rc 2 through main()",
+              rc == 2, "rc=%s err=%r" % (rc, err))
+        rc, err = _cli(["--path", path_rc, "--hours"])
+        check("--hours without a value is rc 2 (was an IndexError traceback)",
+              rc == 2, "rc=%s err=%r" % (rc, err))
+        rc, err = _cli(["--path", path_rc, "--since"])
+        check("--since without a value is rc 2, not a silently dropped filter",
+              rc == 2, "rc=%s err=%r" % (rc, err))
+        # The window is parsed before the file: a refused argument stays rc 2
+        # even when the corpus itself cannot be read.
+        rc, err = _cli(["--path", path_rc + ".absent", "--since", "2026-11-27T00:00:00"])
+        check("a refused argument is rc 2 even on an unreadable file",
+              rc == 2, "rc=%s err=%r" % (rc, err))
+
+        # The controls, at interpreter level: rc 2 must not be the answer to
+        # everything, and a real corpus problem keeps rc 1.
+        proc = subprocess.run(
+            [sys.executable, _SCRIPT, "--path", path_rc, "--json",
+             "--since", "2026-11-27T00:02:00Z", "--until", "2026-11-27T00:04:00Z"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        check("a valid call still exits 0 with its window (the control)",
+              proc.returncode == 0 and json.loads(proc.stdout)["window"]["lines"] == 2,
+              "rc=%s" % proc.returncode)
+        proc = subprocess.run(
+            [sys.executable, _SCRIPT, "--path", path_rc + ".absent"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        check("an unreadable file is still rc 1, not 2",
+              proc.returncode == 1 and proc.stderr.startswith("unreadable:"),
+              "rc=%s err=%r" % (proc.returncode, proc.stderr))
+        proc = subprocess.run(
+            [sys.executable, _SCRIPT, "--path", path_rc, "--since", "2026-11-27T00:00:00"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        check("the CLI exits 2 on a naive datetime, with no traceback",
+              proc.returncode == 2 and "Traceback" not in proc.stderr
+              and proc.stderr.count("\n") == 1,
+              "rc=%s err=%r" % (proc.returncode, proc.stderr))
+        proc = subprocess.run(
+            [sys.executable, _SCRIPT, "--path", path_rc, "--hours", "24", "--json"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        check("--hours alone still yields the same window (the control)",
+              proc.returncode == 0 and json.loads(proc.stdout)["window"]["lines"] == 6,
+              "rc=%s" % proc.returncode)
+        # A non-ASCII argument or path must not turn the refusal into a
+        # traceback on a cp1252 seat: the line stays ASCII, the code stays.
+        proc = subprocess.run(
+            [sys.executable, _SCRIPT, "--path", path_rc, "--since", "2026-11-27T00:00:00é"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        check("a non-ASCII argument is still rc 2, on an ASCII stderr line",
+              proc.returncode == 2 and proc.stderr.isascii()
+              and "Traceback" not in proc.stderr,
+              "rc=%s err=%r" % (proc.returncode, proc.stderr))
+        odd = os.path.join(os.path.dirname(path_rc), "fichier-specifie-absent.log")
+        proc = subprocess.run(
+            [sys.executable, _SCRIPT, "--path", odd],
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        check("an unreadable path is rc 1 on an ASCII line (no traceback)",
+              proc.returncode == 1 and proc.stderr.isascii()
+              and "unreadable:" in proc.stderr and "Traceback" not in proc.stderr,
+              "rc=%s err=%r" % (proc.returncode, proc.stderr))
+    finally:
+        os.unlink(path_rc)
 
     print("\n%d checks, %d failed" % (CHECKS[0], len(FAILS)))
     if FAILS:

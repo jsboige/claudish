@@ -58,9 +58,16 @@ matching lines as TSV (ts, source, text) to stdout or --out; with --emit and no
 
 Exit: 0 = the file was read and the answer is a count (holes included);
       1 = the file is unreadable, empty, or larger than MAX_BYTES (named, never
-          silent); 2 = bad arguments.
+          silent);
+      2 = bad arguments -- an unknown flag, a missing value, a value that does
+          not parse, or a naive datetime. A refused argument is one line on
+          stderr, never a traceback, and never borrows rc 1: a caller that
+          branches on the code must not read a refused argument as an
+          unreadable corpus (review 7239078741).
 
-ASCII-only stdout/stderr (cp1252 seats). --out is UTF-8, errors="replace".
+The SUMMARY is ASCII, so a cp1252 seat reads it without a crash. --emit
+without --out writes the log's own lines as UTF-8 to the raw stdout buffer;
+--out is UTF-8, errors="replace".
 """
 
 import json
@@ -306,6 +313,24 @@ def render_summary(c, since_ns=None, until_ns=None, matched=None):
     return "\n".join(lines)
 
 
+def _err(msg):
+    """One line on stderr, ASCII-safe.
+
+    A path or an argument may carry a non-ASCII character (a French Windows
+    says "fichier spécifié introuvable"); writing it raw would raise
+    UnicodeEncodeError on a cp1252 seat and turn a named refusal into a
+    traceback. The replacement keeps the line, loses the accent.
+    """
+    sys.stderr.write((msg + "\n").encode("ascii", "replace").decode("ascii"))
+
+
+def _arg_value(argv, i, flag):
+    """The value of `flag`: `i` points AT it. A missing value is a bad argument."""
+    if i >= len(argv):
+        raise ValueError("%s needs a value" % flag)
+    return argv[i]
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     path = None
@@ -318,56 +343,68 @@ def main(argv=None):
     i = 0
     while i < len(argv):
         a = argv[i]
-        if a == "--path":
-            i += 1
-            path = argv[i] if i < len(argv) else None
-        elif a == "--hours":
-            i += 1
-            hours = float(argv[i])
-        elif a == "--since":
-            i += 1
-            since_s = argv[i]
-        elif a == "--until":
-            i += 1
-            until_s = argv[i]
-        elif a == "--tail":
-            i += 1
-            tail = int(argv[i])
-        elif a == "--out":
-            i += 1
-            out = argv[i]
-        elif a == "--emit":
-            emit = True
-        elif a == "--json":
-            as_json = True
-        else:
-            sys.stderr.write("unknown argument: %s\n" % a)
+        try:
+            if a == "--path":
+                i += 1
+                path = argv[i] if i < len(argv) else None
+            elif a == "--hours":
+                i += 1
+                hours = float(_arg_value(argv, i, a))
+            elif a == "--since":
+                i += 1
+                since_s = _arg_value(argv, i, a)
+            elif a == "--until":
+                i += 1
+                until_s = _arg_value(argv, i, a)
+            elif a == "--tail":
+                i += 1
+                tail = int(_arg_value(argv, i, a))
+            elif a == "--out":
+                i += 1
+                out = _arg_value(argv, i, a)
+            elif a == "--emit":
+                emit = True
+            elif a == "--json":
+                as_json = True
+            else:
+                _err("unknown argument: %s" % a)
+                return 2
+        except ValueError as exc:
+            # A refused argument is rc 2, one line, never a traceback: rc 1 is
+            # reserved for "the corpus could not be read" (review 7239078741).
+            _err("bad argument: %s" % exc)
             return 2
         i += 1
     if not path:
-        sys.stderr.write("--path is required (the container.log to read)\n")
+        _err("--path is required (the container.log to read)")
+        return 2
+
+    # The window is parsed BEFORE the corpus: a refused argument is rc 2
+    # whatever the file holds, and the file may itself be unreadable.
+    try:
+        since_ns = parse_iso(since_s) if since_s else None
+        until_ns = parse_iso(until_s) if until_s else None
+    except ValueError as exc:
+        _err("bad argument: %s" % exc)
         return 2
 
     try:
         c = read_corpus(path)
     except (IOError, OSError) as exc:
-        sys.stderr.write("unreadable: %s\n" % exc)
+        _err("unreadable: %s" % exc)
         return 1
 
     # --hours is relative to the LAST RECORD, not to now: a corpus may be older
     # than the wall clock, and "the last 24 h of this file" must say which end.
-    until_ns = None
-    since_ns = None
+    # An explicit --since/--until keeps its own bound.
     if hours is not None:
         if c.last_ts is None:
-            sys.stderr.write("--hours needs a corpus with at least one record\n")
+            _err("--hours needs a corpus with at least one record")
             return 1
-        until_ns = c.last_ts + 1
-        since_ns = c.last_ts - int(hours * 3600 * 1e9)
-    if since_s:
-        since_ns = parse_iso(since_s)
-    if until_s:
-        until_ns = parse_iso(until_s)
+        if until_s is None:
+            until_ns = c.last_ts + 1
+        if since_s is None:
+            since_ns = c.last_ts - int(hours * 3600 * 1e9)
 
     matched = c.window(since_ns, until_ns)
     if tail is not None and tail >= 0:
