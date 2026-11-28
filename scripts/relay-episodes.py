@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""relay-episodes.py — the AUTONOMOUS episode table of ONE relay seat.
+
+WHY THIS EXISTS (measured 2026-11-28, po-2027, container `claudish-sidecar`):
+"how often does this seat flip, and for how long?" was answered by hand three
+times in one cycle, and each answer could count the same line three ways.
+
+  * The WORD is not the event. On the 08-28/11 life of that container
+    `AUTONOMOUS` stands on 1 233 lines; 502 are transitions (x2.45). Every
+    per-request fallthrough carries it ("... served LOCALLY [2/2 before
+    AUTONOMOUS]").
+  * A transition LINE is not an episode. An episode is a maximal AUTONOMOUS run
+    between two process-start banners, so a second "DOWN" line while already
+    AUTONOMOUS is counted (`duplicate transition lines`) and opens nothing.
+  * A process death while AUTONOMOUS ends the episode with no closing line.
+    Its duration is a LOWER BOUND and is labelled `life-end`.
+  * `RECOVERED->NOMINAL` can be written while the relay never left NOMINAL (a
+    heartbeat blip). That is counted as a blip, never as a closure.
+  * An episode is bounded by INDEX inside its own life, never by a timestamp
+    search: two lives can carry the same instant after a restart.
+
+WHAT IT CANNOT SEE — printed on every run: the CAUSE. A heartbeat timeout is
+one shape for two causes (this seat's path, or the hub answering late). Since
+#1061 (14/11) the relay's `heartbeat FAILED` and `healthy again` lines carry
+the hub's own /health gauges (`hub-last ... eventLoopMax60sMs=`), which is what
+separates them. An image older than #1061 carries none: the script prints the
+coverage and says the seat cannot class its own flips. It never classifies.
+
+READ-ONLY: reads a log, prints counters and timestamps. Request bodies are
+never printed.
+
+Input, auto-detected per line:
+  * `docker logs -t <container>`        `2026-11-28T12:00:00.1Z  text`
+  * `local-log-reader.py --emit` TSV    `ts<TAB>source<TAB>text`
+The TSV is the form that reads a `local`-driver corpus PAST its holes;
+`docker logs` stops at the first one.
+
+Usage:
+  python scripts/local-log-reader.py --path <driver copy> --emit --out x.tsv
+  python scripts/relay-episodes.py --tsv x.tsv
+  python scripts/relay-episodes.py --tsv x.tsv --blind 2026-11-27T13:52:14.827Z/2026-11-27T17:07:46.409Z
+  python scripts/relay-episodes.py --log seat.log --json
+
+Exit codes: 0 a table was produced · 1 the input could not be read · 2 a bad
+argument (the contract of local-log-reader.py, so a caller branching on the
+code never reads a refused argument as an unreadable corpus).
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime as dt
+import importlib.util
+import json
+import os
+import re
+import sys
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_AUDIT = os.path.join(_HERE, "relay-reqnumber-audit.py")
+
+
+def _load_sort_key():
+    """`_key` from relay-reqnumber-audit.py: ONE normalisation of an ISO stamp
+    (fraction right-padded to 9 digits) so `.6Z` sorts before `.63Z`."""
+    spec = importlib.util.spec_from_file_location("relay_reqnumber_audit", _AUDIT)
+    if spec is None or spec.loader is None:  # pragma: no cover - packaging guard
+        raise OSError("relay-reqnumber-audit.py not loadable next to this script")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod._key
+
+
+# Anchored at the START of the log line: a captured request body (`[msg:N]`)
+# that QUOTES a flip line must not count. Zero such line on the corpus above;
+# the anchor costs nothing and the class is structural.
+_TAG = r"^\s*(?:\[claudish\] )?"
+STARTUP_RE = re.compile(_TAG + r"\[Relay\] sidecar mode:")
+DOWN_RE = re.compile(
+    _TAG + r"\[Relay\] upstream \S+ DOWN after \d+ failure\(s\) \((.*)\)\s*(?:→|->)\s*AUTONOMOUS\s*$"
+)
+UP_RE = re.compile(_TAG + r"\[Relay\] upstream \S+ healthy again\s*(?:→|->)\s*NOMINAL")
+HBF_RE = re.compile(r"\[Relay\] heartbeat FAILED after (\d+)ms — (.+?) \(https?://")
+HBR_RE = re.compile(r"\[Relay\] heartbeat RECOVERED after")
+HUB_RE = re.compile(
+    r"hub-last instanceId=(\S+) eventLoopMax60sMs=(\S+) activeStreams=(\S+) age=([\d.]+)s"
+)
+LOCAL_RE = re.compile(r"served LOCALLY")
+DOCKER_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s")
+TSV_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
+ISO_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?$")
+
+_key = _load_sort_key()
+
+
+def split_line(line: str) -> tuple[str | None, str]:
+    """(timestamp | None, text) for either input form."""
+    if "\t" in line:
+        parts = line.rstrip("\r\n").split("\t", 2)
+        if len(parts) == 3 and TSV_TS_RE.match(parts[0]):
+            return parts[0], parts[2]
+    found = DOCKER_TS_RE.match(line)
+    if found:
+        return found.group(1), line[found.end():]
+    return None, line.rstrip("\r\n")
+
+
+def _instant(stamp: str) -> float:
+    return dt.datetime.fromisoformat(stamp[:-1]).replace(tzinfo=dt.timezone.utc).timestamp()
+
+
+def _gauge(text: str) -> tuple[str | None, str | None] | None:
+    """(instanceId, eventLoopMax60sMs | 'none') when the line carries the segment."""
+    hit = HUB_RE.search(text)
+    if not hit:
+        return None
+    return hit.group(1), hit.group(2)
+
+
+def build(rows: list[tuple[str | None, str]]) -> dict:
+    """Pure: rows -> lives, episodes, counters. Never raises on content."""
+    eps: list[dict] = []
+    lives = dups = blips = undated = undated_flips = 0
+    state = "NOMINAL"
+    opened: dict | None = None
+    last_ts: str | None = None
+    last_i = -1
+    hb_ms: int | None = None
+    hb_shape: str | None = None
+    hb_gauge = None
+    first_ts: str | None = None
+
+    def close(ts: str, how: str, j: int, gauge) -> None:
+        nonlocal opened
+        assert opened is not None
+        opened["end"] = ts
+        opened["close"] = how
+        opened["dur_s"] = round(max(0.0, _instant(ts) - _instant(opened["start"])), 1)
+        opened["i1"] = j
+        if gauge:
+            opened["close_hub_instance"], opened["close_loop_ms"] = gauge
+        eps.append(opened)
+        opened = None
+
+    for i, (ts, text) in enumerate(rows):
+        if STARTUP_RE.match(text):
+            if opened is not None and last_ts is not None:
+                close(last_ts, "life-end", last_i, None)
+            lives += 1
+            state = "NOMINAL"
+            hb_ms = hb_shape = None
+            hb_gauge = None
+        if ts is None:
+            undated += 1
+            if DOWN_RE.match(text) or UP_RE.match(text):
+                undated_flips += 1
+            continue
+        if first_ts is None:
+            first_ts = ts
+        last_ts, last_i = ts, i
+        hit = HBF_RE.search(text)
+        if hit:
+            hb_ms, hb_shape = int(hit.group(1)), hit.group(2)
+            hb_gauge = _gauge(text)
+        elif HBR_RE.search(text):
+            hb_ms = hb_shape = None  # a blip recovered while NOMINAL dates no later flip
+            hb_gauge = None
+        down = DOWN_RE.match(text)
+        if down:
+            if state == "AUTONOMOUS":
+                dups += 1
+                continue
+            state = "AUTONOMOUS"
+            reason = down.group(1)
+            if reason == "heartbeat":
+                trigger = "heartbeat"
+            elif reason.startswith("forward-http-"):
+                trigger = reason
+            elif reason.startswith("forward-connect"):
+                trigger = "forward-connect"
+            else:
+                trigger = "other"
+            opened = {
+                "start": ts, "end": None, "close": None, "dur_s": None,
+                "trigger": trigger,
+                "reason": reason.encode("ascii", "replace").decode("ascii")[:120],
+                "first_hb_ms": hb_ms, "first_hb_shape": hb_shape,
+                "fail_hub_instance": hb_gauge[0] if hb_gauge else None,
+                "fail_loop_ms": hb_gauge[1] if hb_gauge else None,
+                "close_hub_instance": None, "close_loop_ms": None,
+                "life": lives - 1, "i0": i, "i1": None,
+            }
+            hb_ms = hb_shape = None
+            hb_gauge = None
+        elif UP_RE.match(text):
+            if state == "AUTONOMOUS":
+                state = "NOMINAL"
+                close(ts, "healthy", i, _gauge(text))
+            else:
+                blips += 1
+    if opened is not None and last_ts is not None:
+        close(last_ts, "life-end", last_i, None)
+
+    spans = [(e["i0"], e["i1"]) for e in eps]
+    local_in = local_out = 0
+    for i, (ts, text) in enumerate(rows):
+        if ts is not None and LOCAL_RE.search(text):
+            if any(a <= i <= b for a, b in spans):
+                local_in += 1
+            else:
+                local_out += 1
+    return {
+        "lives": lives,
+        "episodes": eps,
+        "dup_down_lines": dups,
+        "blips": blips,
+        "undated_lines": undated,
+        "undated_flips": undated_flips,
+        "local_inside": local_in,
+        "local_outside": local_out,
+        "first_ts": first_ts,
+        "last_ts": last_ts,
+    }
+
+
+def _q(vals: list[float], p: float) -> float:
+    return vals[min(len(vals) - 1, int(p * len(vals)))] if vals else 0.0
+
+
+def _bind(stamp: str) -> float:
+    return _instant(stamp if stamp.endswith("Z") else stamp + "Z")
+
+
+def summarise(res: dict, blind: list[tuple[str, str]]) -> str:
+    eps = res["episodes"]
+    out: list[str] = []
+    add = out.append
+    span = max(0.0, _instant(res["last_ts"]) - _instant(res["first_ts"])) if res["first_ts"] else 0.0
+    durs = sorted(e["dur_s"] for e in eps)
+    total = sum(durs)
+    healthy = sum(1 for e in eps if e["close"] == "healthy")
+    add("window read: %s .. %s (%.1f h)" % (res["first_ts"], res["last_ts"], span / 3600))
+    add("process lives: %d | episodes: %d | duplicate transition lines: %d"
+        % (res["lives"], len(eps), res["dup_down_lines"]))
+    add("closures: healthy=%d life-end=%d (life-end durations are LOWER BOUNDS) | blips: %d"
+        % (healthy, len(eps) - healthy, res["blips"]))
+    add("undated lines: %d (flip lines among them: %d -- unusable as a boundary)"
+        % (res["undated_lines"], res["undated_flips"]))
+    add("autonomous time: %.2f h = %.2f%% of the window" % (total / 3600, 100 * total / span if span else 0.0))
+    add("duration s: min %.0f  median %.0f  p90 %.0f  p95 %.0f  max %.0f"
+        % (_q(durs, 0), _q(durs, .5), _q(durs, .9), _q(durs, .95), _q(durs, 1 - 1e-9)))
+    for lo, hi, label in ((0, 10, "0-10"), (10, 60, "10-60"), (60, 300, "60-300"),
+                          (300, 1800, "300-1800"), (1800, 7200, "1800-7200"), (7200, 10 ** 12, ">7200")):
+        n = sum(1 for d in durs if lo <= d < hi)
+        add("  %9s s : %4d (%s%%)" % (label, n, ("%.0f" % (100 * n / len(durs))) if durs else "0"))
+    for title, field in (("trigger", "trigger"), ("first heartbeat failure shape", "first_hb_shape")):
+        counts: dict[str, int] = {}
+        for e in eps:
+            k = e[field] or "(none before the flip)"
+            counts[k] = counts.get(k, 0) + 1
+        add("%s: %s" % (title, " | ".join("%s=%d" % (k, v) for k, v in sorted(counts.items(), key=lambda kv: -kv[1]))))
+    gauged = sum(1 for e in eps if e["fail_loop_ms"] is not None or e["close_loop_ms"] is not None)
+    if not eps:
+        verdict = "no episode to date"
+    elif gauged == len(eps):
+        verdict = "every episode carries the hub's eventLoopMax60sMs: classifiable"
+    elif gauged == 0:
+        verdict = "NONE carries it -- image older than #1061 (14/11): this seat CANNOT class its own flips"
+    else:
+        verdict = "the corpus spans an image change"
+    add("hub gauge coverage: %d of %d episodes (%s)" % (gauged, len(eps), verdict))
+    add("served LOCALLY lines: inside episodes=%d outside=%d" % (res["local_inside"], res["local_outside"]))
+    per: dict[str, list] = {}
+    for e in eps:
+        cell = per.setdefault(e["start"][:10], [0, 0.0])
+        cell[0] += 1
+        cell[1] += e["dur_s"]
+    add("per-day UTC, by episode START: date eps autonomous_s share_of_day")
+    for d in sorted(per):
+        n, s = per[d]
+        add("  %s %3d %8.0f %6.2f%%" % (d, n, s, 100 * s / 86400))
+    for b0, b1 in blind:
+        k0, k1 = _key(b0), _key(b1)
+        n = sum(1 for e in eps if _key(e["start"]) <= k1 and _key(e["end"]) >= k0)
+        add("blind %s .. %s (%.0f s): episodes touching it=%d -- a boundary inside it is NOT observable"
+            % (b0, b1, max(0.0, _bind(b1) - _bind(b0)), n))
+    return "\n".join(out)
+
+
+def _err(msg: str) -> None:
+    """One ASCII line on stderr: a French OSError carries accents, and a cp1252
+    seat would turn a named refusal into a UnicodeEncodeError traceback."""
+    sys.stderr.write((msg.encode("ascii", "replace").decode("ascii") + "\n"))
+    sys.stderr.flush()
+
+
+def _read(path: str | None) -> str | None:
+    try:
+        if path:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                return f.read()
+        return sys.stdin.buffer.read().decode("utf-8", "replace")
+    except OSError as exc:
+        _err("relay-episodes: unreadable: %s: %s" % (path or "<stdin>", exc.__class__.__name__))
+        return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="AUTONOMOUS episode table of one relay seat")
+    ap.add_argument("--tsv", default=None, help="output of local-log-reader.py --emit (reads past the driver's holes)")
+    ap.add_argument("--log", default=None, help="`docker logs -t <container>` (stops at the first hole)")
+    ap.add_argument("--since", default=None, help="ISO prefix: keep the episodes starting at or after it")
+    ap.add_argument("--until", default=None, help="ISO prefix: keep the episodes starting before it")
+    ap.add_argument("--blind", action="append", default=[],
+                    help="START/END of an unobservable interval, ISO (Z or an offset required); repeatable")
+    ap.add_argument("--json", action="store_true", help="the episode table as JSON (ASCII-escaped)")
+    ap.add_argument("--csv", default=None, help="write the episode table to this path (ASCII)")
+    args = ap.parse_args(argv)
+    try:
+        blinds: list[tuple[str, str]] = []
+        for raw in args.blind:
+            parts = raw.split("/")
+            if len(parts) != 2 or not all(ISO_PREFIX_RE.match(p) for p in parts):
+                raise ValueError("--blind wants START/END, both ISO with Z (got: %s)" % raw[:80])
+            blinds.append((parts[0], parts[1]))
+        for name in ("--since", "--until"):
+            value = getattr(args, name[2:])
+            if value and not ISO_PREFIX_RE.match(value):
+                raise ValueError("%s wants an ISO prefix such as 2026-11-26T02:07:08 (got: %s)" % (name, value[:80]))
+        if args.tsv and args.log:
+            raise ValueError("--tsv and --log are exclusive")
+    except ValueError as exc:
+        _err("relay-episodes: bad argument: %s" % exc)
+        return 2
+    text = _read(args.tsv or args.log)
+    if text is None:
+        return 1
+    try:
+        rows = [split_line(line) for line in text.splitlines() if line.strip()]
+    except ValueError as exc:  # a timestamp the clock cannot parse
+        _err("relay-episodes: unreadable: bad timestamp: %s" % exc)
+        return 1
+    if not any(ts is not None for ts, _ in rows):
+        _err("relay-episodes: unreadable: no timestamped line (an episode needs instants)")
+        return 1
+    res = build(rows)
+    # The state machine always reads the WHOLE corpus (a life may start before
+    # --since); the window keeps the episodes by their START.
+    eps = res["episodes"]
+    if args.since:
+        eps = [e for e in eps if _key(e["start"]) >= _key(args.since)]
+    if args.until:
+        eps = [e for e in eps if _key(e["start"]) < _key(args.until)]
+    res["episodes"] = eps
+    if args.csv:
+        try:
+            with open(args.csv, "w", encoding="ascii", errors="replace", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["start", "end", "dur_s", "close", "trigger", "reason", "first_hb_ms",
+                            "first_hb_shape", "fail_loop_ms", "close_loop_ms", "close_hub_instance", "life"])
+                for e in eps:
+                    w.writerow([e["start"], e["end"], e["dur_s"], e["close"], e["trigger"], e["reason"],
+                                "" if e["first_hb_ms"] is None else e["first_hb_ms"], e["first_hb_shape"] or "",
+                                e["fail_loop_ms"] or "", e["close_loop_ms"] or "",
+                                e["close_hub_instance"] or "", e["life"]])
+        except OSError as exc:
+            _err("relay-episodes: unreadable: cannot write --csv: %s" % exc.__class__.__name__)
+            return 1
+    if args.json:
+        for e in eps:
+            e.pop("i0", None)
+            e.pop("i1", None)
+        sys.stdout.write(json.dumps(res, indent=1) + "\n")
+    else:
+        sys.stdout.write(summarise(res, blinds) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

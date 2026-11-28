@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Pins for scripts/relay-episodes.py — the AUTONOMOUS episode table.
+
+No docker, no network: every corpus is synthetic (upstream `hub.example`,
+fabricated timestamps on 2026-11-26), and each expected value is computed BY
+HAND from the lines printed in `corpus()` below.
+
+THE TRAPS EACH PIN HOLDS (the wrong-but-plausible row it produces):
+  T1 the table itself: two lives, two episodes, every field read by hand.
+  T2 the WORD is not the event: a fallthrough line and a captured request
+     body that QUOTES a flip line open nothing.
+  T3 a transition LINE is not an episode: a second DOWN line while already
+     AUTONOMOUS is counted, never opened.
+  T4 a `RECOVERED->NOMINAL` written while NOMINAL is a blip, not a closure.
+  T5 a process death while AUTONOMOUS closes at the LAST RECORD of the life
+     and is labelled `life-end` (a lower bound).
+  T6 a heartbeat blip that RECOVERED dates no later flip.
+  T7 the hub gauges are read on the FAILED line and on the closing line; an
+     image without them prints that the seat cannot class its flips.
+  T8 the `docker logs -t` form and the reader's TSV form give the same table.
+  T9 a blind interval is REPORTED (measured 28/11: the first version
+     validated it and dropped it, in silence, rc 0).
+  T10 exit codes through main(): 0 produced, 1 unreadable, 2 bad argument.
+  T11 lines without a timestamp never bound an episode, and are counted.
+  T12 --since/--until keep episodes by START; the machine reads it all.
+  T13 the summary is ASCII whatever the corpus carries.
+  T14 an empty table prints itself instead of dividing by zero.
+"""
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import shutil
+import sys
+import tempfile
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+SCRIPT = REPO_ROOT / "scripts" / "relay-episodes.py"
+
+spec = importlib.util.spec_from_file_location("relay_episodes", SCRIPT)
+assert spec is not None and spec.loader is not None
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+FAILURES: list[str] = []
+CHECKS = [0]
+
+
+def check(name: str, condition: bool, detail: str = "") -> None:
+    CHECKS[0] += 1
+    if condition:
+        print(f"ok - {name}")
+    else:
+        FAILURES.append(f"{name}: {detail}")
+        print(f"not ok - {name}: {detail}")
+
+
+# --- the corpus: (timestamp, text); text alone = undated ----------------------
+
+STARTUP = "[Relay] sidecar mode: upstream=http://hub.example:3000 compress=true"
+UP = "https://hub.example"
+
+
+def corpus() -> list[tuple[str, str]]:
+    return [
+        ("2026-11-26T00:00:00.000Z", STARTUP),
+        # a fallthrough BEFORE any flip: carries the word, opens nothing (T2)
+        ("2026-11-26T00:00:05.000Z",
+         "  [Relay] forward failed (connect: Error: x) → this request served LOCALLY [1/2 before AUTONOMOUS]"),
+        ("2026-11-26T00:00:10.000Z",
+         "[Relay] heartbeat FAILED after 9001ms — timeout after 9000ms (http://hub.example:3000)"
+         " — hub-last instanceId=inst-a eventLoopMax60sMs=528.8 activeStreams=3 age=0.2s"),
+        ("2026-11-26T00:00:20.000Z", f"[Relay] upstream {UP} DOWN after 2 failure(s) (heartbeat) → AUTONOMOUS"),
+        # inside episode 1 (T2: carries the word too)
+        ("2026-11-26T00:00:25.000Z",
+         "  [Relay] forward failed (aborted-on-autonomous) → this request served LOCALLY [2/2 before AUTONOMOUS]"),
+        # a second transition line while already AUTONOMOUS (T3)
+        ("2026-11-26T00:00:26.000Z",
+         f"[Relay] upstream {UP} DOWN after 2 failure(s) (forward-connect: Error: Was there a typo (in the url)?) → AUTONOMOUS"),
+        ("2026-11-26T00:01:20.000Z",
+         f"[Relay] upstream {UP} healthy again → NOMINAL (relay resumed) — queue RECOVERED→NOMINAL 16.1s"
+         " = wait 14.6s (cooldown floor 60s) + probe 1.5s [m 1500ms ok]"
+         " — hub-last instanceId=inst-a eventLoopMax60sMs=12 activeStreams=1 age=0.1s"),
+        # a heartbeat blip that recovers while NOMINAL (T4, T6)
+        ("2026-11-26T00:02:00.000Z", "[Relay] heartbeat FAILED after 84ms — ConnectionRefused (Error) (http://hub.example:3000)"),
+        ("2026-11-26T00:02:05.000Z",
+         "[Relay] heartbeat RECOVERED after 1 failure(s) over 10.0s — first: ConnectionRefused (Error)"),
+        ("2026-11-26T00:02:30.000Z", f"[Relay] upstream {UP} healthy again → NOMINAL (relay resumed) — probe 2.5s [m 2500ms ok]"),
+        # episode 2: opened by the forward path, no pending heartbeat failure
+        ("2026-11-26T00:03:00.000Z", f"[Relay] upstream {UP} DOWN after 2 failure(s) (forward-http-502) → AUTONOMOUS"),
+        # a captured request body that QUOTES a flip line (T2)
+        ("2026-11-26T00:03:40.000Z",
+         '  [msg:7] {"role":"user","content":"log says [Relay] upstream https://hub.example'
+         ' DOWN after 2 failure(s) (heartbeat) → AUTONOMOUS"}'),
+        # life 0 dies here, AUTONOMOUS (T5)
+        ("2026-11-26T00:05:00.000Z", STARTUP),
+        ("2026-11-26T00:05:30.000Z", "  [ttft] anthropic model=m reqN=0 headers=100ms firstEvent=1ms total=101ms"),
+    ]
+
+
+def as_docker(rows: list[tuple[str, str]]) -> str:
+    return "".join(f"{ts}  {text}\n" if ts else f"{text}\n" for ts, text in rows)
+
+
+def as_tsv(rows: list[tuple[str, str]]) -> str:
+    return "".join(f"{ts}\tstdout\t{text}\n" for ts, text in rows)
+
+
+def build_text(text: str) -> dict:
+    return mod.build([mod.split_line(line) for line in text.splitlines() if line.strip()])
+
+
+# --- T1 the table -------------------------------------------------------------
+res = build_text(as_docker(corpus()))
+eps = res["episodes"]
+check("T1: two process lives", res["lives"] == 2, str(res["lives"]))
+check("T1: two episodes", len(eps) == 2, json.dumps(eps, default=str)[:400])
+if len(eps) == 2:
+    e1, e2 = eps
+    check("T1: episode 1 start / end / close",
+          (e1["start"], e1["end"], e1["close"]) == ("2026-11-26T00:00:20.000Z", "2026-11-26T00:01:20.000Z", "healthy"), str(e1))
+    check("T1: episode 1 duration is 60.0 s", e1["dur_s"] == 60.0, str(e1["dur_s"]))
+    check("T1: episode 1 trigger / reason", e1["trigger"] == "heartbeat" and e1["reason"] == "heartbeat", str(e1))
+    check("T1: episode 1 first heartbeat failure (ms, shape)",
+          e1["first_hb_ms"] == 9001 and e1["first_hb_shape"] == "timeout after 9000ms", str(e1))
+    check("T1: episode 2 start / end / close",
+          (e2["start"], e2["end"], e2["close"]) == ("2026-11-26T00:03:00.000Z", "2026-11-26T00:03:40.000Z", "life-end"), str(e2))
+    check("T1: episode 2 duration is the LOWER BOUND 40.0 s", e2["dur_s"] == 40.0, str(e2["dur_s"]))
+    check("T1: episode 2 trigger is the http code of the forward", e2["trigger"] == "forward-http-502", e2["trigger"])
+    check("T1: episode 1 is life 0, episode 2 is life 0 too", e1["life"] == 0 and e2["life"] == 0, f"{e1['life']}/{e2['life']}")
+    check("T1: no episode is closed by the life-1 banner's own timestamp",
+          all(e["end"] != "2026-11-26T00:05:00.000Z" for e in eps), "closed on the banner")
+
+# --- T2/T3/T4/T5/T6 the counters ---------------------------------------------
+check("T2: the word on fallthrough and quoted lines opened nothing (still 2)", len(eps) == 2, str(len(eps)))
+check("T3: the second DOWN line while AUTONOMOUS is counted as a duplicate", res["dup_down_lines"] == 1, str(res["dup_down_lines"]))
+check("T4: the NOMINAL line written while NOMINAL is a blip", res["blips"] == 1, str(res["blips"]))
+check("T5: one life-end closure", sum(1 for e in eps if e["close"] == "life-end") == 1, "")
+check("T6: the recovered blip dates no later flip (episode 2 has no heartbeat failure)",
+      eps[1]["first_hb_ms"] is None and eps[1]["first_hb_shape"] is None, str(eps[1]))
+check("T2: served LOCALLY counted inside / outside", (res["local_inside"], res["local_outside"]) == (1, 1),
+      f"{res['local_inside']}/{res['local_outside']}")
+
+# --- T7 the hub gauges --------------------------------------------------------
+check("T7: gauges read on the FAILED line", eps[0]["fail_loop_ms"] == "528.8" and eps[0]["fail_hub_instance"] == "inst-a", str(eps[0]))
+check("T7: gauges read on the closing line", eps[0]["close_loop_ms"] == "12" and eps[0]["close_hub_instance"] == "inst-a", str(eps[0]))
+text = mod.summarise(res, [])
+check("T7: a table with one undated episode says the corpus spans an image change",
+      "1 of 2 episodes (the corpus spans an image change)" in text, text[:600])
+plain = [row for row in corpus() if "hub-last" not in row[1]]
+plain_res = build_text(as_docker(plain))
+plain_text = mod.summarise(plain_res, [])
+check("T7: an image without gauges prints that the seat cannot class its flips",
+      "0 of 2 episodes (NONE carries it -- image older than #1061 (14/11): this seat CANNOT class its own flips)" in plain_text,
+      plain_text[plain_text.find("hub gauge"):][:200])
+
+# --- T8 both input forms ------------------------------------------------------
+tsv_res = build_text(as_tsv(corpus()))
+check("T8: the TSV form gives the same episodes as `docker logs -t`", tsv_res["episodes"] == res["episodes"],
+      "tables differ")
+mixed = build_text(as_docker(corpus()[:6]) + as_tsv(corpus()[6:]))
+check("T8: both forms in one file are detected line by line", mixed["episodes"] == res["episodes"], "tables differ")
+check("T8: a text field that merely contains a tab is not mistaken for TSV",
+      mod.split_line("2026-11-26T00:00:00.000Z  [msg:1] a\tb")[0] == "2026-11-26T00:00:00.000Z",
+      str(mod.split_line("2026-11-26T00:00:00.000Z  [msg:1] a\tb")))
+
+# --- T9 the blind interval is reported --------------------------------------
+blind = mod.summarise(res, [("2026-11-26T00:00:30.000Z", "2026-11-26T00:00:50.000Z")])
+check("T9: a blind interval prints its bounds, its length and the episodes touching it",
+      "blind 2026-11-26T00:00:30.000Z .. 2026-11-26T00:00:50.000Z (20 s): episodes touching it=1" in blind,
+      blind[blind.find("blind"):][:200])
+check("T9: an interval no episode touches prints 0, not nothing",
+      "episodes touching it=0" in mod.summarise(res, [("2026-11-26T00:30:00Z", "2026-11-26T00:31:00Z")]), "")
+
+# --- T10/T11/T12 through main() ----------------------------------------------
+tmp = tempfile.mkdtemp(prefix="relay-episodes-")
+log_path = os.path.join(tmp, "seat.log")
+pathlib.Path(log_path).write_text(as_docker(corpus()), encoding="utf-8")
+
+
+def run(argv: list[str]) -> tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = mod.main(argv)
+    return code, out.getvalue(), err.getvalue()
+
+
+code, out, err = run(["--log", log_path])
+check("T10: a readable log exits 0 and prints the table", code == 0 and "episodes: 2" in out, f"rc={code} {out[:200]} {err[:200]}")
+code, out, _ = run(["--log", log_path, "--blind", "2026-11-26T00:00:30.000Z/2026-11-26T00:00:50.000Z"])
+check("T9: a blind interval given on the COMMAND LINE reaches the summary", code == 0 and "episodes touching it=1" in out,
+      f"rc={code} {out[-300:]}")
+code, _, err = run(["--log", log_path, "--blind", "2026-11-26T00:00:30Z"])
+check("T10: a --blind without START/END exits 2", code == 2 and "bad argument: --blind" in err, f"rc={code} {err[:200]}")
+code, _, err = run(["--log", log_path, "--since", "yesterday"])
+check("T10: a non-ISO --since exits 2", code == 2 and "bad argument: --since" in err, f"rc={code} {err[:200]}")
+code, _, err = run(["--tsv", log_path, "--log", log_path])
+check("T10: --tsv and --log together exit 2", code == 2 and "exclusive" in err, f"rc={code} {err[:200]}")
+code, _, err = run(["--log", os.path.join(tmp, "no-such-file.log")])
+check("T10: an unreadable file exits 1, one ASCII line, no traceback", code == 1 and "unreadable:" in err and "Traceback" not in err,
+      f"rc={code} {err[:200]}")
+code, out, _ = run(["--log", log_path, "--since", "2026-11-26T00:03:00", "--until", "2026-11-26T00:04:00"])
+check("T12: --since/--until keep the episodes by START (1 of 2)", code == 0 and "episodes: 1" in out and "life-end=1" in out,
+      f"rc={code} {out[:300]}")
+check("T12: an episode kept by --since is still closed by its life's last record",
+      "duration s: min 40  median 40" in out, out[out.find("duration"):][:120])
+
+undated_path = os.path.join(tmp, "undated.log")
+pathlib.Path(undated_path).write_text(
+    "  [ttft] anthropic model=m\n[Relay] upstream https://hub.example DOWN after 2 failure(s) (heartbeat) → AUTONOMOUS\n",
+    encoding="utf-8")
+code, _, err = run(["--log", undated_path])
+check("T11: a corpus with no timestamp exits 1 and says why", code == 1 and "no timestamped line" in err, f"rc={code} {err[:200]}")
+partly = as_docker(corpus()) + "  [Relay] upstream https://hub.example DOWN after 2 failure(s) (heartbeat) → AUTONOMOUS\n"
+partly_path = os.path.join(tmp, "partly.log")
+pathlib.Path(partly_path).write_text(partly, encoding="utf-8")
+partly_res = mod.build([mod.split_line(l) for l in partly.splitlines() if l.strip()])
+check("T11: an undated flip line is counted and bounds nothing",
+      partly_res["undated_lines"] == 1 and partly_res["undated_flips"] == 1 and partly_res["episodes"] == res["episodes"],
+      f"{partly_res['undated_lines']}/{partly_res['undated_flips']}")
+
+# --- T13/T14 the output itself ------------------------------------------------
+check("T13: the summary is ASCII although the corpus carries the arrow",
+      all(ord(ch) < 128 for ch in text), repr([ch for ch in text if ord(ch) >= 128][:5]))
+code, out, _ = run(["--log", log_path, "--json"])
+payload = json.loads(out)
+check("T10: --json exits 0, parses, and carries the counters",
+      code == 0 and payload["lives"] == 2 and len(payload["episodes"]) == 2 and payload["dup_down_lines"] == 1
+      and all(ord(ch) < 128 for ch in out), f"rc={code} {out[:200]}")
+empty = mod.build([mod.split_line(f"2026-11-26T00:00:00.000Z  {STARTUP}")])
+empty_text = mod.summarise(empty, [])
+check("T14: an empty table prints itself and divides nothing",
+      "episodes: 0" in empty_text and "no episode to date" in empty_text and " 0.00% of the window" in empty_text,
+      empty_text[:400])
+check("T14: the fraction buckets of an empty table print 0, never a ZeroDivisionError",
+      "60-300 s :    0 (0%)" in empty_text, empty_text[empty_text.find("duration"):][:300])
+
+shutil.rmtree(tmp, ignore_errors=True)  # named scratch of THIS run, never a repo path
+print()
+print(f"{CHECKS[0]} checks, {len(FAILURES)} failed")
+if FAILURES:
+    for failure in FAILURES:
+        print(f"  - {failure}")
+    sys.exit(1)
+print("all pins green")
