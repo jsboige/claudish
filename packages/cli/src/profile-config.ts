@@ -582,7 +582,11 @@ export function getModelMapping(profileName?: string): ModelMapping {
     return {};
   }
 
-  return profile.models;
+  // #1246 — a profile PRESENT in config.json but written without the `models`
+  // key used to yield `undefined` here, and the one production caller
+  // (`startNativePinAutoWatch`) died on it 30 s after the boot. The type says
+  // `models` is required; the file on disk does not always carry it.
+  return profile.models ?? {};
 }
 
 /**
