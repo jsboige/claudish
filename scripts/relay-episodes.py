@@ -23,8 +23,21 @@ WHAT IT CANNOT SEE — printed on every run: the CAUSE. A heartbeat timeout is
 one shape for two causes (this seat's path, or the hub answering late). Since
 #1061 (14/11) the relay's `heartbeat FAILED` and `healthy again` lines carry
 the hub's own /health gauges (`hub-last ... eventLoopMax60sMs=`), which is what
-separates them. An image older than #1061 carries none: the script prints the
-coverage and says the seat cannot class its own flips. It never classifies.
+separates them. The script prints what it MEASURED of that gauge and never
+classifies. The verdict reads on two lines, because an image and an episode
+are not the same population (review 7244257683 on #1255: a per-episode count
+read as an image verdict named an old image about a new one, "classifiable"
+about a `none`, and an image change about one image):
+  * BY LIFE -- does the image write the segment? Proven YES by any relay line
+    carrying `hub-last` in either form (`hub-last instanceId=` or
+    `hub-last=none`). Proven NO only by a line that WOULD carry it -- a
+    `heartbeat FAILED` or a `healthy again` line, the two relay.ts appends it
+    to -- and does not. A life with no such line proves nothing on ANY image
+    (a forward-path flip has neither). "The corpus spans an image change"
+    needs one proof of each.
+  * BY EPISODE -- a numeric `eventLoopMax60sMs` (the only classifiable form) ·
+    the segment with no value (`hub-last=none`: no body read yet;
+    `eventLoopMax60sMs=none`: not published) · no segment.
 
 THE CLASS COLUMN names what came back, in the two classes of the #80 reading
 rule -- never who is at fault:
@@ -103,6 +116,14 @@ HBR_RE = re.compile(r"\[Relay\] heartbeat RECOVERED after")
 HUB_RE = re.compile(
     r"hub-last instanceId=(\S+) eventLoopMax60sMs=(\S+) activeStreams=(\S+) age=([\d.]+)s"
 )
+# The segment in EITHER form relay.ts writes (hubHealthSegment, l.1193/1197).
+HUB_SEG_RE = re.compile(r"hub-last(?:=none\b| instanceId=)")
+# A line OF THE RELAY (anchored: a captured request body that quotes a relay
+# line is not one). The two sites the segment is appended to: the FAILED line
+# (HBF_RE, below) and the healthy-again line (UP_RE). The DOWN line and the
+# RECOVERED line never carry it.
+RELAY_LINE_RE = re.compile(_TAG + r"\[Relay\] ")
+HBF_SITE_RE = re.compile(_TAG + r"\[Relay\] heartbeat FAILED after")
 LOCAL_RE = re.compile(r"served LOCALLY")
 DOCKER_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s")
 TSV_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
@@ -135,6 +156,36 @@ def _gauge(text: str) -> tuple[str | None, str | None] | None:
     return hit.group(1), hit.group(2)
 
 
+def _is_numeric(value: str | None) -> bool:
+    """A real `eventLoopMax60sMs`. `none` is relay.ts's own word for "never read
+    or not published by that image" (l.1194) -- never 0, never a value."""
+    return value is not None and value != "none"
+
+
+def hub_cover(episode: dict) -> str:
+    """What the EPISODE carries of the hub gauge, three ways. Only `numeric`
+    can anything be classified on."""
+    if _is_numeric(episode["fail_loop_ms"]) or _is_numeric(episode["close_loop_ms"]):
+        return "numeric"
+    if episode["hub_seg"] or episode["fail_loop_ms"] is not None or episode["close_loop_ms"] is not None:
+        return "segment-no-value"
+    return "no-segment"
+
+
+def image_capability(stats: list[int] | None) -> str:
+    """What a LIFE proves about the image that wrote it, from
+    `[lines that would carry the segment, those that do, relay lines that do]`.
+    `writes` and `does not write` are proofs; `unknown` (no FAILED and no
+    healthy-again line in the life) is the absence of an observation, on any
+    image."""
+    if not stats:
+        return "unknown"
+    sites, with_seg, any_seg = stats
+    if with_seg or any_seg:
+        return "writes"
+    return "does not write" if sites else "unknown"
+
+
 def failure_class(trigger: str, shape: str | None) -> str:
     """What the heartbeat got, in the two classes of the #80 reading rule.
     NOT a cause: `refused-or-delay` is client-side only under #80's
@@ -164,9 +215,13 @@ def build(rows: list[tuple[str | None, str]]) -> dict:
     hb_ms: int | None = None
     hb_shape: str | None = None
     hb_gauge = None
+    hb_seg = False  # the FAILED line that dates the next flip carried the segment (any form)
     first_ts: str | None = None
+    # life -> [lines that would carry the hub segment, those that do, other
+    # relay lines that do]: what each life PROVES about its image.
+    life_hub: dict[int, list[int]] = {}
 
-    def close(ts: str, how: str, j: int, gauge) -> None:
+    def close(ts: str, how: str, j: int, gauge=None, seg: bool = False) -> None:
         nonlocal opened
         assert opened is not None
         opened["end"] = ts
@@ -175,17 +230,31 @@ def build(rows: list[tuple[str | None, str]]) -> dict:
         opened["i1"] = j
         if gauge:
             opened["close_hub_instance"], opened["close_loop_ms"] = gauge
+        opened["hub_seg"] = opened["hub_seg"] or seg
         eps.append(opened)
         opened = None
 
     for i, (ts, text) in enumerate(rows):
         if STARTUP_RE.match(text):
             if opened is not None and last_ts is not None:
-                close(last_ts, "life-end", last_i, None)
+                close(last_ts, "life-end", last_i)
             lives += 1
             state = "NOMINAL"
             hb_ms = hb_shape = None
             hb_gauge = None
+            hb_seg = False
+        hit = HBF_RE.search(text)
+        up = UP_RE.match(text)
+        # counted on every row of the life, dated or not: an image is proved
+        # by what it writes, which does not need an instant
+        seg = bool(RELAY_LINE_RE.match(text)) and HUB_SEG_RE.search(text) is not None
+        if seg or hit or up:
+            st = life_hub.setdefault(lives - 1, [0, 0, 0])
+            if HBF_SITE_RE.match(text) or up:  # a line the segment is appended to
+                st[0] += 1
+                st[1] += 1 if seg else 0
+            else:
+                st[2] += 1 if seg else 0
         if ts is None:
             undated += 1
             if DOWN_RE.match(text) or UP_RE.match(text):
@@ -194,13 +263,14 @@ def build(rows: list[tuple[str | None, str]]) -> dict:
         if first_ts is None:
             first_ts = ts
         last_ts, last_i = ts, i
-        hit = HBF_RE.search(text)
         if hit:
             hb_ms, hb_shape = int(hit.group(1)), hit.group(2)
             hb_gauge = _gauge(text)
+            hb_seg = seg
         elif HBR_RE.search(text):
             hb_ms = hb_shape = None  # a blip recovered while NOMINAL dates no later flip
             hb_gauge = None
+            hb_seg = False
         down = DOWN_RE.match(text)
         if down:
             if state == "AUTONOMOUS":
@@ -225,18 +295,20 @@ def build(rows: list[tuple[str | None, str]]) -> dict:
                 "fail_hub_instance": hb_gauge[0] if hb_gauge else None,
                 "fail_loop_ms": hb_gauge[1] if hb_gauge else None,
                 "close_hub_instance": None, "close_loop_ms": None,
+                "hub_seg": hb_seg or seg,
                 "life": lives - 1, "i0": i, "i1": None,
             }
             hb_ms = hb_shape = None
             hb_gauge = None
-        elif UP_RE.match(text):
+            hb_seg = False
+        elif up:
             if state == "AUTONOMOUS":
                 state = "NOMINAL"
-                close(ts, "healthy", i, _gauge(text))
+                close(ts, "healthy", i, _gauge(text), seg)
             else:
                 blips += 1
     if opened is not None and last_ts is not None:
-        close(last_ts, "life-end", last_i, None)
+        close(last_ts, "life-end", last_i)
 
     spans = [(e["i0"], e["i1"]) for e in eps]
     local_in = local_out = 0
@@ -255,6 +327,7 @@ def build(rows: list[tuple[str | None, str]]) -> dict:
         "undated_flips": undated_flips,
         "local_inside": local_in,
         "local_outside": local_out,
+        "life_hub": life_hub,
         "first_ts": first_ts,
         "last_ts": last_ts,
     }
@@ -314,17 +387,39 @@ def summarise(res: dict, blind: list[tuple[str, str]]) -> str:
             k = e[field] or "(none before the flip)"
             counts[k] = counts.get(k, 0) + 1
         add("%s: %s" % (title, " | ".join("%s=%d" % (k, v) for k, v in sorted(counts.items(), key=lambda kv: -kv[1]))))
-    gauged = sum(1 for e in eps if e["fail_loop_ms"] is not None or e["close_loop_ms"] is not None)
     if not eps:
-        verdict = "no episode to date"
-    elif gauged == len(eps):
-        verdict = "every episode carries the hub's eventLoopMax60sMs: classifiable"
-    elif gauged == 0:
-        verdict = "NONE carries it -- image older than #1061 (14/11): this seat CANNOT class its own flips"
+        add("hub gauge coverage: no episode to date")
     else:
-        verdict = "the corpus spans an image change"
-    add("hub gauge coverage: %d of %d episodes (%s)" % (gauged, len(eps), verdict))
-    add("served LOCALLY lines: inside episodes=%d outside=%d" % (res["local_inside"], res["local_outside"]))
+        # An image is not an episode population. The verdict reads on LIVES
+        # (what each proves about the image that wrote it) and on EPISODES
+        # (what each carries), and never lets one stand for the other.
+        cover = {"numeric": 0, "segment-no-value": 0, "no-segment": 0}
+        for e in eps:
+            cover[hub_cover(e)] += 1
+        life_hub = res.get("life_hub", {})
+        caps = [image_capability(life_hub.get(life, life_hub.get(str(life))))
+                for life in sorted({e["life"] for e in eps})]
+        writes = caps.count("writes")
+        old = caps.count("does not write")
+        unknown = caps.count("unknown")
+        if writes and old:
+            by_life = "the corpus spans an image change"
+        elif old:
+            by_life = "every observed life (%d) was written by an image older than #1061 (14/11)" % old
+        elif writes:
+            by_life = "every observed life (%d) was written by an image that writes it%s" % (writes, (
+                "; the %d unobserved prove nothing, on any image" % unknown if unknown else ""))
+        else:
+            by_life = ("nothing observed -- no heartbeat FAILED and no healthy-again line in the lives of"
+                       " these episodes, on any image")
+        add("hub segment (hub-last) by life: writes=%d does-not-write=%d unobserved=%d -- %s"
+            % (writes, old, unknown, by_life))
+        add("hub gauge by episode: %d of %d numeric -- classifiable | %d segment-no-value | %d no-segment%s"
+            % (cover["numeric"], len(eps), cover["segment-no-value"], cover["no-segment"],
+               "" if cover["numeric"] else " -- this seat cannot class its own flips"))
+    # counted over the WHOLE corpus even under a selection: said, never implied
+    add("served LOCALLY lines%s: inside episodes=%d outside=%d"
+        % (" (whole corpus)" if sel0 else "", res["local_inside"], res["local_outside"]))
     per: dict[str, list] = {}
     for e in eps:
         cell = per.setdefault(e["start"][:10], [0, 0.0])
@@ -425,12 +520,12 @@ def main(argv: list[str] | None = None) -> int:
             with open(args.csv, "w", encoding="ascii", errors="replace", newline="") as f:
                 w = csv.writer(f)
                 w.writerow(["start", "end", "dur_s", "close", "trigger", "class", "reason", "first_hb_ms",
-                            "first_hb_shape", "fail_loop_ms", "close_loop_ms", "close_hub_instance", "life"])
+                            "first_hb_shape", "fail_loop_ms", "close_loop_ms", "close_hub_instance", "hub_cover", "life"])
                 for e in eps:
                     w.writerow([e["start"], e["end"], e["dur_s"], e["close"], e["trigger"], e["class"], e["reason"],
                                 "" if e["first_hb_ms"] is None else e["first_hb_ms"], e["first_hb_shape"] or "",
                                 e["fail_loop_ms"] or "", e["close_loop_ms"] or "",
-                                e["close_hub_instance"] or "", e["life"]])
+                                e["close_hub_instance"] or "", hub_cover(e), e["life"]])
         except OSError as exc:
             _err("relay-episodes: unreadable: cannot write --csv: %s" % exc.__class__.__name__)
             return 1
