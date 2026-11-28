@@ -25,10 +25,17 @@ THE TRAPS EACH PIN HOLDS (the wrong-but-plausible row it produces):
   T12 --since/--until keep episodes by START; the machine reads it all.
   T13 the summary is ASCII whatever the corpus carries.
   T14 an empty table prints itself instead of dividing by zero.
+  T15 the failure class names WHAT CAME BACK (no HTTP answer, or one that is
+     not healthy), read on the exact shapes relay.ts writes -- never a cause.
+  T16 --table prints the series: one line per episode, with its class.
+  T17 a selection keeps the episodes by START and takes its share INSIDE
+     itself (measured 28/11: a 24 h series printed 0.38 % -- the share of a
+     20 day corpus).
 """
 from __future__ import annotations
 
 import contextlib
+import csv
 import importlib.util
 import io
 import json
@@ -228,8 +235,9 @@ check("T13: the summary is ASCII although the corpus carries the arrow",
       all(ord(ch) < 128 for ch in text), repr([ch for ch in text if ord(ch) >= 128][:5]))
 code, out, _ = run(["--log", log_path, "--json"])
 payload = json.loads(out)
-check("T10: --json exits 0, parses, and carries the counters",
+check("T10: --json exits 0, parses, and carries the counters and the class",
       code == 0 and payload["lives"] == 2 and len(payload["episodes"]) == 2 and payload["dup_down_lines"] == 1
+      and payload["episodes"][0]["class"] == "refused-or-delay"
       and all(ord(ch) < 128 for ch in out), f"rc={code} {out[:200]}")
 empty = mod.build([mod.split_line(f"2026-11-26T00:00:00.000Z  {STARTUP}")])
 empty_text = mod.summarise(empty, [])
@@ -238,6 +246,78 @@ check("T14: an empty table prints itself and divides nothing",
       empty_text[:400])
 check("T14: the fraction buckets of an empty table print 0, never a ZeroDivisionError",
       "60-300 s :    0 (0%)" in empty_text, empty_text[empty_text.find("duration"):][:300])
+
+# --- T15 the failure class: what came back, never who is at fault -------------
+check("T15: a timeout is `refused-or-delay` (no HTTP answer)", eps[0]["class"] == "refused-or-delay", eps[0]["class"])
+check("T15: a forward-http flip is `invalid-response` (an HTTP answer came back)", eps[1]["class"] == "invalid-response",
+      eps[1]["class"])
+cases = [
+    ("heartbeat", "timeout after 9000ms", "refused-or-delay"),
+    ("heartbeat", "ConnectionRefused (Error)", "refused-or-delay"),
+    ("heartbeat", "FailedToOpenSocket (Error)", "refused-or-delay"),
+    ("heartbeat", "ECONNRESET (Error)", "refused-or-delay"),
+    ("heartbeat", "ERR_TLS_CERT_ALTNAME_INVALID (Error)", "refused-or-delay"),
+    ("heartbeat", "HTTP 502", "invalid-response"),
+    ("heartbeat", "HTTP 503", "invalid-response"),
+    ("heartbeat", "body read aborted", "invalid-response"),
+    ("heartbeat", "self-loop (the upstream IS this process)", "self-loop"),
+    ("heartbeat", None, "no failure line before the flip"),
+    ("forward-connect: Error: Unable to connect. Is the computer able to access the url?", "timeout after 9000ms",
+     "refused-or-delay"),
+    ("forward-http-500", None, "invalid-response"),
+    ("forward-http-502", "timeout after 9000ms", "invalid-response"),
+]
+bad = [(t, s, want) for t, s, want in cases if mod.failure_class(t, s) != want]
+check("T15: the class follows the shape the relay writes (%d cases)" % len(cases), not bad, str(bad))
+check("T15: a forward-opened episode is classed on the DOWN line, never on a stale heartbeat shape",
+      mod.failure_class("forward-http-502", "timeout after 9000ms") == "invalid-response", "")
+check("T15: the summary prints the class counts",
+      "failure class: refused-or-delay=1 | invalid-response=1" in text, text[text.find("failure class"):][:120])
+
+# --- T16 the series -----------------------------------------------------------------
+code, out, _ = run(["--log", log_path, "--table"])
+table_rows = [line for line in out.splitlines() if line.startswith("  2026-11-26T")]
+check("T16: --table prints one line per episode, with its class, before the summary",
+      code == 0 and len(table_rows) == 2 and "refused-or-delay" in table_rows[0] and "invalid-response" in table_rows[1]
+      and "60.0" in table_rows[0] and "life-end" in table_rows[1] and "episode table:" in out and "episodes: 2" in out,
+      f"rc={code} {out[:500]}")
+csv_path = os.path.join(tmp, "episodes.csv")
+code, _, err = run(["--log", log_path, "--csv", csv_path])
+with open(csv_path, encoding="ascii") as f:
+    csv_rows = list(csv.DictReader(f))
+check("T16: --csv carries the class column, and the file is ASCII",
+      code == 0 and len(csv_rows) == 2 and list(csv_rows[0])[5] == "class" and csv_rows[0]["class"] == "refused-or-delay",
+      f"rc={code} {err[:200]}")
+
+
+def day_rows(out: str) -> list[list[str]]:
+    """the per-day section, one token list per day (the selection line quotes
+    `share_of_day` too: anchor on the per-day header, never on that word)."""
+    body = out[out.find("per-day UTC, by episode START"):].splitlines()[1:]
+    return [line.split() for line in body if line.strip()]
+
+
+# --- T17 the selection is a window with its own share -------------------------------
+code, out, _ = run(["--log", log_path])
+check("T17: with no selection the share is the one of the whole window, and no selection line",
+      code == 0 and "autonomous time: 0.03 h = 30.30% of the window" in out and "selection:" not in out
+      and day_rows(out) == [["2026-11-26", "2", "100", "0.12%"]], f"rc={code} {out[:300]}")
+code, out, _ = run(["--log", log_path, "--since", "2026-11-26T00:00:00", "--until", "2026-11-26T00:00:50"])
+check("T17: under a selection the share is taken on the part of each episode INSIDE it (30 s of a 60 s episode over 50 s)",
+      code == 0 and "autonomous time: 0.01 h = 60.00% of the window" in out
+      and "selection: episodes by START in 2026-11-26T00:00:00Z .. 2026-11-26T00:00:50Z (0.0 h)" in out
+      and day_rows(out) == [["2026-11-26", "1", "30", "60.00%"]], f"rc={code} {out[:600]}")
+check("T17: under a selection the durations printed stay WHOLE", "duration s: min 60  median 60  p90 60  p95 60  max 60" in out, "")
+code, out, _ = run(["--log", log_path, "--since", "2026-11-01T00:00:00"])
+check("T17: a --since before the corpus clamps the selection to it (same share as unselected)",
+      code == 0 and "selection: episodes by START in 2026-11-26T00:00:00.000Z .. 2026-11-26T00:05:30.000Z (0.1 h)" in out
+      and "autonomous time: 0.03 h = 30.30% of the window" in out
+      and day_rows(out) == [["2026-11-26", "2", "100", "30.30%"]], f"rc={code} {out[:400]}")
+# episode 1 runs 00:00:20 -> 00:01:20: it OVERLAPS this selection but starts before it.
+# Kept by START = 0 episodes; a filter by end (or by overlap) would keep it.
+code, out, _ = run(["--log", log_path, "--since", "2026-11-26T00:00:30", "--until", "2026-11-26T00:00:40"])
+check("T17: an episode that started before --since and ends after it is NOT kept",
+      code == 0 and "episodes: 0" in out and "no episode to date" in out, f"rc={code} {out[:300]}")
 
 shutil.rmtree(tmp, ignore_errors=True)  # named scratch of THIS run, never a repo path
 print()

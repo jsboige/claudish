@@ -26,6 +26,23 @@ the hub's own /health gauges (`hub-last ... eventLoopMax60sMs=`), which is what
 separates them. An image older than #1061 carries none: the script prints the
 coverage and says the seat cannot class its own flips. It never classifies.
 
+THE CLASS COLUMN names what came back, in the two classes of the #80 reading
+rule -- never who is at fault:
+  refused-or-delay  no HTTP answer: a timeout, or a socket code
+                    (ConnectionRefused, FailedToOpenSocket, ECONNRESET...).
+                    Client-side ONLY under #80's precondition (the hub
+                    independently reachable at that instant): a seat cannot
+                    check that alone.
+  invalid-response  an HTTP answer that is not healthy (HTTP 502/503/500, a
+                    body read aborted): the path carried the request there and
+                    the answer back, so it is hub-end, not this seat's WAN.
+For an episode the per-request forward path opened, the class is read on the
+DOWN line's own reason (`forward-connect:`, `forward-http-<code>`).
+
+A SELECTION (--since/--until) keeps the episodes by their START and prints its
+own line: the autonomous share is taken on the part of each episode INSIDE the
+selection, so a 24 h series never reports a share of a 20 day corpus.
+
 READ-ONLY: reads a log, prints counters and timestamps. Request bodies are
 never printed.
 
@@ -39,6 +56,7 @@ Usage:
   python scripts/local-log-reader.py --path <driver copy> --emit --out x.tsv
   python scripts/relay-episodes.py --tsv x.tsv
   python scripts/relay-episodes.py --tsv x.tsv --blind 2026-11-27T13:52:14.827Z/2026-11-27T17:07:46.409Z
+  python scripts/relay-episodes.py --tsv x.tsv --since 2026-11-27T18:21:24 --table
   python scripts/relay-episodes.py --log seat.log --json
 
 Exit codes: 0 a table was produced · 1 the input could not be read · 2 a bad
@@ -117,6 +135,24 @@ def _gauge(text: str) -> tuple[str | None, str | None] | None:
     return hit.group(1), hit.group(2)
 
 
+def failure_class(trigger: str, shape: str | None) -> str:
+    """What the heartbeat got, in the two classes of the #80 reading rule.
+    NOT a cause: `refused-or-delay` is client-side only under #80's
+    precondition, which this seat cannot check alone. Every shape below is the
+    exact text `shapeOfHeartbeatError` / `heartbeat` write (relay.ts)."""
+    if trigger.startswith("forward-http-"):
+        return "invalid-response"
+    if trigger.startswith("forward-connect"):
+        return "refused-or-delay"
+    if shape is None:
+        return "no failure line before the flip"
+    if shape.startswith("self-loop"):
+        return "self-loop"
+    if shape.startswith("HTTP ") or shape == "body read aborted":
+        return "invalid-response"
+    return "refused-or-delay"
+
+
 def build(rows: list[tuple[str | None, str]]) -> dict:
     """Pure: rows -> lives, episodes, counters. Never raises on content."""
     eps: list[dict] = []
@@ -183,6 +219,7 @@ def build(rows: list[tuple[str | None, str]]) -> dict:
             opened = {
                 "start": ts, "end": None, "close": None, "dur_s": None,
                 "trigger": trigger,
+                "class": failure_class(trigger, hb_shape),
                 "reason": reason.encode("ascii", "replace").decode("ascii")[:120],
                 "first_hb_ms": hb_ms, "first_hb_shape": hb_shape,
                 "fail_hub_instance": hb_gauge[0] if hb_gauge else None,
@@ -237,8 +274,17 @@ def summarise(res: dict, blind: list[tuple[str, str]]) -> str:
     add = out.append
     span = max(0.0, _instant(res["last_ts"]) - _instant(res["first_ts"])) if res["first_ts"] else 0.0
     durs = sorted(e["dur_s"] for e in eps)
-    total = sum(durs)
     healthy = sum(1 for e in eps if e["close"] == "healthy")
+    # A selection (--since/--until) keeps the episodes by START. Its share is
+    # then taken on the part of each episode INSIDE it, never on the whole
+    # duration of an episode that runs past the selection's end.
+    sel0, sel1 = res.get("sel_start"), res.get("sel_end")
+
+    def _inside(e: dict) -> float:
+        if not sel0:
+            return e["dur_s"]
+        return max(0.0, min(_bind(e["end"]), _bind(sel1)) - max(_bind(e["start"]), _bind(sel0)))
+
     add("window read: %s .. %s (%.1f h)" % (res["first_ts"], res["last_ts"], span / 3600))
     add("process lives: %d | episodes: %d | duplicate transition lines: %d"
         % (res["lives"], len(eps), res["dup_down_lines"]))
@@ -246,14 +292,23 @@ def summarise(res: dict, blind: list[tuple[str, str]]) -> str:
         % (healthy, len(eps) - healthy, res["blips"]))
     add("undated lines: %d (flip lines among them: %d -- unusable as a boundary)"
         % (res["undated_lines"], res["undated_flips"]))
-    add("autonomous time: %.2f h = %.2f%% of the window" % (total / 3600, 100 * total / span if span else 0.0))
+    if sel0:
+        base = max(0.0, _bind(sel1) - _bind(sel0))
+        add("selection: episodes by START in %s .. %s (%.1f h) -- the state machine read the whole corpus;"
+            " autonomous time and share_of_day are taken INSIDE the selection, durations are whole"
+            % (sel0, sel1, base / 3600))
+    else:
+        base = span
+    inside = sum(_inside(e) for e in eps)
+    add("autonomous time: %.2f h = %.2f%% of the window" % (inside / 3600, 100 * inside / base if base else 0.0))
     add("duration s: min %.0f  median %.0f  p90 %.0f  p95 %.0f  max %.0f"
         % (_q(durs, 0), _q(durs, .5), _q(durs, .9), _q(durs, .95), _q(durs, 1 - 1e-9)))
     for lo, hi, label in ((0, 10, "0-10"), (10, 60, "10-60"), (60, 300, "60-300"),
                           (300, 1800, "300-1800"), (1800, 7200, "1800-7200"), (7200, 10 ** 12, ">7200")):
         n = sum(1 for d in durs if lo <= d < hi)
         add("  %9s s : %4d (%s%%)" % (label, n, ("%.0f" % (100 * n / len(durs))) if durs else "0"))
-    for title, field in (("trigger", "trigger"), ("first heartbeat failure shape", "first_hb_shape")):
+    for title, field in (("trigger", "trigger"), ("first heartbeat failure shape", "first_hb_shape"),
+                         ("failure class", "class")):
         counts: dict[str, int] = {}
         for e in eps:
             k = e[field] or "(none before the flip)"
@@ -274,11 +329,15 @@ def summarise(res: dict, blind: list[tuple[str, str]]) -> str:
     for e in eps:
         cell = per.setdefault(e["start"][:10], [0, 0.0])
         cell[0] += 1
-        cell[1] += e["dur_s"]
+        cell[1] += _inside(e)
     add("per-day UTC, by episode START: date eps autonomous_s share_of_day")
     for d in sorted(per):
         n, s = per[d]
-        add("  %s %3d %8.0f %6.2f%%" % (d, n, s, 100 * s / 86400))
+        d0 = _bind(d + "T00:00:00")
+        d1 = _bind(str(dt.date.fromisoformat(d) + dt.timedelta(days=1)) + "T00:00:00")
+        if sel0:  # a UTC day the selection cuts keeps only the part inside it
+            d0, d1 = max(d0, _bind(sel0)), min(d1, _bind(sel1))
+        add("  %s %3d %8.0f %6.2f%%" % (d, n, s, 100 * s / (d1 - d0) if d1 > d0 else 0.0))
     for b0, b1 in blind:
         k0, k1 = _key(b0), _key(b1)
         n = sum(1 for e in eps if _key(e["start"]) <= k1 and _key(e["end"]) >= k0)
@@ -314,6 +373,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--blind", action="append", default=[],
                     help="START/END of an unobservable interval, ISO (Z or an offset required); repeatable")
     ap.add_argument("--json", action="store_true", help="the episode table as JSON (ASCII-escaped)")
+    ap.add_argument("--table", action="store_true",
+                    help="print one line per episode (start, end, duration, closure, trigger, class, first failure shape) before the summary")
     ap.add_argument("--csv", default=None, help="write the episode table to this path (ASCII)")
     args = ap.parse_args(argv)
     try:
@@ -352,14 +413,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.until:
         eps = [e for e in eps if _key(e["start"]) < _key(args.until)]
     res["episodes"] = eps
+    if args.since or args.until:
+        # The window the share is taken over: the selection, clamped to the corpus.
+        first, last = _instant(res["first_ts"]), _instant(res["last_ts"])
+        lo_s = (args.since + ("" if args.since.endswith("Z") else "Z")) if args.since else res["first_ts"]
+        hi_s = (args.until + ("" if args.until.endswith("Z") else "Z")) if args.until else res["last_ts"]
+        res["sel_start"] = lo_s if _bind(lo_s) >= first else res["first_ts"]
+        res["sel_end"] = hi_s if _bind(hi_s) <= last else res["last_ts"]
     if args.csv:
         try:
             with open(args.csv, "w", encoding="ascii", errors="replace", newline="") as f:
                 w = csv.writer(f)
-                w.writerow(["start", "end", "dur_s", "close", "trigger", "reason", "first_hb_ms",
+                w.writerow(["start", "end", "dur_s", "close", "trigger", "class", "reason", "first_hb_ms",
                             "first_hb_shape", "fail_loop_ms", "close_loop_ms", "close_hub_instance", "life"])
                 for e in eps:
-                    w.writerow([e["start"], e["end"], e["dur_s"], e["close"], e["trigger"], e["reason"],
+                    w.writerow([e["start"], e["end"], e["dur_s"], e["close"], e["trigger"], e["class"], e["reason"],
                                 "" if e["first_hb_ms"] is None else e["first_hb_ms"], e["first_hb_shape"] or "",
                                 e["fail_loop_ms"] or "", e["close_loop_ms"] or "",
                                 e["close_hub_instance"] or "", e["life"]])
@@ -372,6 +440,14 @@ def main(argv: list[str] | None = None) -> int:
             e.pop("i1", None)
         sys.stdout.write(json.dumps(res, indent=1) + "\n")
     else:
+        if args.table:
+            lines = ["episode table: start | end | dur_s | closure | trigger | class | first heartbeat failure"]
+            for e in eps:
+                lines.append("  %s  %s  %7.1f  %-8s  %-18s  %-31s  %s"
+                             % (e["start"], e["end"], e["dur_s"], e["close"], e["trigger"], e["class"],
+                                e["first_hb_shape"] or "(none before the flip)"))
+            lines.append("")
+            sys.stdout.write("\n".join(lines) + "\n")
         sys.stdout.write(summarise(res, blinds) + "\n")
     return 0
 
