@@ -32,9 +32,10 @@ function readGlmThinkingPolicy(): GlmThinkingPolicy {
 // OpenAI wire, VERBATIM. Re-read per request, like the policy above.
 //
 // Probe of record (2026-11-28, gc@ Coding Plan, glm-5.4, stream:false, the
-// response's usage.completion_tokens_details.reasoning_tokens, n=3-6 per cell):
-//   no field / "max" / "high"  → same distribution (easy ~400-600, hard ~1 700-5 400)
-//   "medium"                   → easy ~120-230, hard ~1 000-1 550
+// response's usage.completion_tokens_details.reasoning_tokens, n=4-7 per cell):
+//   no field / "max" / "high"  → same distribution (easy ~400-600, hard ~1 700-6 100)
+//   "medium"                   → easy ~100-320, hard ~1 000-1 550 (one call at 6 064:
+//                                a tier, not a cap)
 //   "low"                      → easy ~25-50,   hard ~600-2 200
 //   {"type":"disabled"}        → same as "low" (5.4 converts disabled to low)
 //   "bogus-level"              → same as no field (the endpoint validates nothing)
