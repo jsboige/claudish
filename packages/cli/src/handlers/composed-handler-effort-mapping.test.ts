@@ -118,8 +118,8 @@ const baseRequest = (effort?: string, thinking?: unknown): any => {
   return payload;
 };
 
-describe("ComposedHandler — GLM 5.4 medium experiment", () => {
-  test("sends the high tier in the actual outbound body", async () => {
+describe("ComposedHandler — GLM 5.4 effort pin", () => {
+  test("sends medium, verbatim, in the actual outbound body", async () => {
     const previous = process.env.CLAUDISH_GLM54_EFFORT;
     const previousThinking = process.env.CLAUDISH_GLM_THINKING;
     process.env.CLAUDISH_GLM54_EFFORT = "medium";
@@ -128,7 +128,7 @@ describe("ComposedHandler — GLM 5.4 medium experiment", () => {
       const request = { ...baseRequest("xhigh", { type: "adaptive" }), model: "glm-5.4" };
       const { wireBody, resStatus } = await run(request, { model: "glm-5.4" });
       expect(resStatus).toBe(200);
-      expect(wireBody.reasoning_effort).toBe("high");
+      expect(wireBody.reasoning_effort).toBe("medium");
       expect(wireBody.thinking).toEqual({ type: "enabled" });
     } finally {
       if (previous === undefined) delete process.env.CLAUDISH_GLM54_EFFORT;

@@ -28,6 +28,27 @@ function readGlmThinkingPolicy(): GlmThinkingPolicy {
   return { kind: "passthrough" };
 }
 
+// CLAUDISH_GLM54_EFFORT pins the `reasoning_effort` GLM 5.4 receives on the
+// OpenAI wire, VERBATIM. Re-read per request, like the policy above.
+//
+// Probe of record (2026-11-28, gc@ Coding Plan, glm-5.4, stream:false, the
+// response's usage.completion_tokens_details.reasoning_tokens, n=3-6 per cell):
+//   no field / "max" / "high"  → same distribution (easy ~400-600, hard ~1 700-5 400)
+//   "medium"                   → easy ~120-230, hard ~1 000-1 550
+//   "low"                      → easy ~25-50,   hard ~600-2 200
+//   {"type":"disabled"}        → same as "low" (5.4 converts disabled to low)
+//   "bogus-level"              → same as no field (the endpoint validates nothing)
+// So "high" is the default tier on 5.4, and the earlier medium → "high"
+// mapping (a doc reading) reduced nothing. Unset / "off" = no pin.
+const GLM54_EFFORTS = new Set(["max", "high", "medium", "low"]);
+function readGlm54Effort(): string | null {
+  const raw = (process.env.CLAUDISH_GLM54_EFFORT || "").trim().toLowerCase();
+  if (!raw || raw === "off" || raw === "none" || raw === "passthrough") return null;
+  if (GLM54_EFFORTS.has(raw)) return raw;
+  log(`[GLMModelDialect] Unrecognized CLAUDISH_GLM54_EFFORT='${raw}', no effort pin`);
+  return null;
+}
+
 export class GLMModelDialect extends BaseAPIFormat {
   processTextContent(textContent: string, _accumulatedText: string): AdapterResult {
     return {
@@ -80,15 +101,15 @@ export class GLMModelDialect extends BaseAPIFormat {
       return request;
     }
 
-    // Opt-in experiment: Coding Plan maps the requested medium to its high tier.
-    // Restrict it to GLM 5.4 on the OpenAI wire; leave other models and the
-    // Anthropic wire untouched. An explicit disabled policy still wins below.
-    if (this.modelId.toLowerCase() === "glm-5.4" &&
-        (process.env.CLAUDISH_GLM54_EFFORT || "").trim().toLowerCase() === "medium") {
+    // GLM 5.4 effort pin (see readGlm54Effort): OpenAI wire and glm-5.4 only;
+    // other models and the Anthropic wire are untouched. An explicit disabled
+    // policy, or the client's explicit disabled, still wins below.
+    const effortPin = this.modelId.toLowerCase() === "glm-5.4" ? readGlm54Effort() : null;
+    if (effortPin) {
       if (policy.kind === "disabled" || originalRequest.thinking?.type === "disabled") {
         delete request.reasoning_effort;
       } else {
-        request.reasoning_effort = "high";
+        request.reasoning_effort = effortPin;
       }
     }
 
