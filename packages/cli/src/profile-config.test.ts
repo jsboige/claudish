@@ -1,7 +1,14 @@
 import { describe, expect, it } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { configExists, configFilePath, getConfigPath, mergeLoadedConfig } from "./profile-config.js";
+import {
+  configExists,
+  configFilePath,
+  getConfigPath,
+  getModelMapping,
+  mergeLoadedConfig,
+} from "./profile-config.js";
 
 // #410 — loadConfig() is a hand-rolled field-by-field copy; a field present in
 // the interface but missing from the copy list is silently dropped from every
@@ -68,6 +75,43 @@ describe("configFilePath override (#791)", () => {
     } finally {
       if (prev === undefined) delete process.env.CLAUDISH_CONFIG_PATH;
       else process.env.CLAUDISH_CONFIG_PATH = prev;
+    }
+  });
+});
+
+// #1246 — a profile PRESENT in config.json but written without the `models`
+// key (a demo config carried `modelMap` instead) made `getModelMapping` return
+// `undefined`. Its one production caller, `startNativePinAutoWatch`, read
+// `configured[family]` on it 30 s after the boot: unhandled rejection, and
+// the standalone proxy went down after it had already answered /health.
+describe("getModelMapping (#1246)", () => {
+  it("a profile present without `models` yields an empty mapping, never undefined", () => {
+    const prev = process.env.CLAUDISH_CONFIG_PATH;
+    const dir = mkdtempSync(join(tmpdir(), "claudish-1246-"));
+    process.env.CLAUDISH_CONFIG_PATH = join(dir, "config.json");
+    try {
+      writeFileSync(
+        process.env.CLAUDISH_CONFIG_PATH,
+        JSON.stringify({
+          version: "1.0.0",
+          defaultProfile: "bare",
+          profiles: {
+            // The exact shape of the reported crash: no `models` key at all.
+            bare: {
+              name: "bare",
+              createdAt: "2026-11-28T06:29:00.000Z",
+              updatedAt: "2026-11-28T06:29:00.000Z",
+            },
+          },
+        })
+      );
+      const mapping = getModelMapping("bare");
+      expect(mapping).not.toBeUndefined();
+      expect(mapping).toEqual({});
+    } finally {
+      if (prev === undefined) delete process.env.CLAUDISH_CONFIG_PATH;
+      else process.env.CLAUDISH_CONFIG_PATH = prev;
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
