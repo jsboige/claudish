@@ -147,6 +147,27 @@ export function stallThresholdMs(): number {
  */
 const LIVENESS_EXEMPT_PATHS = new Set(["/health"]);
 
+/**
+ * #1268 — a client that left while the handler was still pending never has its
+ * SSE body read to the end nor cancelled by the adapter: the count (and a
+ * scoped key's slot) would stay held forever, and the upstream stream would
+ * stay attached to a reader nobody pulls. By the time the body is wrapped, that
+ * client's signal has already aborted; cancel the upstream and settle here.
+ * A client leaving LATER is not this path: once the adapter reads the body, it
+ * cancels it itself.
+ */
+function settleIfClientGone(
+  clientGone: AbortSignal,
+  reader: { cancel(reason?: unknown): Promise<void> },
+  finish: () => void
+): void {
+  if (!clientGone.aborted) return;
+  try {
+    void reader.cancel(clientGone.reason);
+  } catch {}
+  finish();
+}
+
 export function createStreamTracker(): StreamTracker {
   let activeStreams = 0;
   let pendingRequests = 0;
@@ -169,6 +190,10 @@ export function createStreamTracker(): StreamTracker {
     if (activeStreams === 0 && pendingRequests === 0) {
       lastProgressAt = Date.now();
     }
+    // #1268 — the client's own departure signal, read BEFORE the chain on
+    // purpose: @hono/node-server creates it lazily, and a signal first read
+    // after the client left never aborts (measured: still leaking).
+    const clientGone = c.req.raw.signal;
     pendingRequests++;
     try {
       await next();
@@ -205,6 +230,7 @@ export function createStreamTracker(): StreamTracker {
     };
 
     const reader = body.getReader();
+    settleIfClientGone(clientGone, reader, finish);
     const counted = new ReadableStream<Uint8Array>({
       async pull(controller) {
         try {
