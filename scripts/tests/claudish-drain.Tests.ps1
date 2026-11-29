@@ -2044,3 +2044,203 @@ Describe 'Invoke-ClaudishDrainedRestart — observe clamp, the quietest phase ge
         $log | Should -Match 'OUTCOME success'
     }
 }
+
+<#
+    #1262 — the drain's "zero" was not a zero.
+
+    /health publishes TWO counters: activeStreams (responses that already
+    exist) and pendingRequests (requests admitted, handler chain running, NO
+    SSE response yet). A pending request is INVISIBLE in activeStreams: a
+    drain that breaks on "activeStreams == 0" restarts while a client waits
+    for its FIRST byte, and that client sees "Connection lost" with nothing
+    ever served.
+
+    The pins:
+      A. activeStreams 0 + pendingRequests 1 -> the drain must NOT claim
+         "0 in flight"; the client awaiting its first byte is NAMED, and the
+         restart still completes.
+      B. the strict phase HOLDS the zero until the pending count drains: a
+         pending request that ends is a true zero again.
+      C. the REAL reader against a fake /health: a proxy that carries NO
+         pendingRequests field (a pre-counter image) reads 0 -- the absent
+         field is 0, so an old image behaves exactly as before.
+      D. the REAL reader against a fake /health carrying pendingRequests: it
+         reads the count; a proxy that cannot answer reads $null (no signal).
+
+    Pins A and B use STUBBED probes (the #925 pattern: session functions
+    shadow the dot-sourced ones for the lifetime of the Describe, restored
+    in AfterAll -- the REST of the suite relies on the real ones returning
+    $null against unroutable URLs). Pins C and D run the REAL readers
+    against a fake /health, because the absent field is a property of the
+    reader, not of a stub.
+#>
+Describe 'the drain reads pendingRequests: the true zero is both counters (#1262)' {
+    BeforeAll {
+        $script:OrigActiveProbe1262 = (Get-Command Get-ClaudishActiveStreams).ScriptBlock
+        $script:OrigPendingProbe1262 = (Get-Command Get-ClaudishPendingRequests).ScriptBlock
+        $script:ActiveConst1262 = 0
+        $script:ActiveSeries1262 = @()
+        $script:PendingConst1262 = 0
+        $script:PendingSeries1262 = @()
+
+        function Get-ClaudishActiveStreams {
+            param([string]$Url = $ProxyUrl)
+            if ($script:ActiveSeries1262.Count -gt 0) {
+                $v = $script:ActiveSeries1262[0]
+                if ($script:ActiveSeries1262.Count -gt 1) {
+                    $script:ActiveSeries1262 = $script:ActiveSeries1262[1..($script:ActiveSeries1262.Count - 1)]
+                } else {
+                    $script:ActiveSeries1262 = @()
+                }
+                return $v
+            }
+            return $script:ActiveConst1262
+        }
+        function Get-ClaudishPendingRequests {
+            param([string]$Url = $ProxyUrl)
+            if ($script:PendingSeries1262.Count -gt 0) {
+                $v = $script:PendingSeries1262[0]
+                if ($script:PendingSeries1262.Count -gt 1) {
+                    $script:PendingSeries1262 = $script:PendingSeries1262[1..($script:PendingSeries1262.Count - 1)]
+                } else {
+                    $script:PendingSeries1262 = @()
+                }
+                return $v
+            }
+            return $script:PendingConst1262
+        }
+        function Reset-PendingFixture1262 {
+            Reset-DrainFixture
+            [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
+        }
+    }
+    AfterAll {
+        Set-Item -Path Function:\Get-ClaudishActiveStreams -Value $script:OrigActiveProbe1262
+        Set-Item -Path Function:\Get-ClaudishPendingRequests -Value $script:OrigPendingProbe1262
+    }
+
+    It 'activeStreams 0 + pendingRequests 1: no "0 in flight" claim, the waiting client is named (AC1)' {
+        Reset-PendingFixture1262
+        $script:ActiveConst1262 = 0
+        $script:ActiveSeries1262 = @()
+        $script:PendingConst1262 = 1
+        $script:PendingSeries1262 = @()
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1262-pending' -Url 'http://127.0.0.1:1' -MaxWait 8 -ObserveSec 2 -RelaxSec 1 -PollSec 1
+        $r | Should -BeTrue
+        $log = Get-DrainLogText
+        # The true zero was NEVER reached: the drain must not claim it.
+        $log | Should -Not -Match 'no client interrupted'
+        # The cut client is NAMED, not silent.
+        $log | Should -Match '0 stream\(s\) but 1 client\(s\) awaiting their first byte'
+        # The give-up phase says it out loud too.
+        $log | Should -Match 'no zero within 2s .*1 client\(s\) still awaiting their first byte'
+        $log | Should -Match 'OUTCOME success'
+    }
+
+    It 'the strict phase HOLDS the zero until the pending count drains (AC2)' {
+        Reset-PendingFixture1262
+        $script:ActiveConst1262 = 0
+        $script:ActiveSeries1262 = @()
+        # Two polls with a client waiting, then it ends: the drain must wait
+        # for it instead of restarting on a zero it had not reached.
+        $script:PendingSeries1262 = @(1, 1, 0)
+        $script:PendingConst1262 = 0
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1262-hold' -Url 'http://127.0.0.1:1' -MaxWait 10 -ObserveSec 30 -RelaxSec 1 -PollSec 1
+        $r | Should -BeTrue
+        $log = Get-DrainLogText
+        $log | Should -Match 'no client interrupted'
+        $log | Should -Not -Match 'awaiting their first byte'
+        # It waited for the pending client to end: at least one poll.
+        $log | Should -Match 'waited [1-9][0-9]*s, 0 in flight'
+        $log | Should -Match 'OUTCOME success'
+    }
+}
+
+Describe 'Get-ClaudishPendingRequests — the reader; an old image is not a regression (#1262)' {
+    BeforeAll {
+        function Get-FreePort1262 {
+            $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $l.Start()
+            $port = ([System.Net.IPEndPoint]$l.LocalEndpoint).Port
+            $l.Stop()
+            return $port
+        }
+        function New-FakeHealth1262 {
+            param([string]$Body)
+            $port = Get-FreePort1262
+            $job = Start-Job -ScriptBlock {
+                param($body, $port)
+                $l = [System.Net.HttpListener]::new()
+                $l.Prefixes.Add("http://127.0.0.1:$port/")
+                try { $l.Start() } catch { return }
+                try {
+                    while ($true) {
+                        $ctx = $l.GetContext()
+                        # The COOPERATIVE stop: the listener answers /__stop and
+                        # the job leaves its own loop. Stop-Job alone costs ~120 s
+                        # here (the job is parked in GetContext and the stop
+                        # waits for it) -- the same trap the #306 fixture
+                        # already paid (#344).
+                        $isStop = ($ctx.Request.Url.AbsolutePath -eq '/__stop')
+                        $buf = [System.Text.Encoding]::UTF8.GetBytes($(if ($isStop) { '{"stopping":true}' } else { $body }))
+                        $ctx.Response.ContentType = 'application/json'
+                        $ctx.Response.ContentLength64 = $buf.Length
+                        $ctx.Response.OutputStream.Write($buf, 0, $buf.Length)
+                        $ctx.Response.Close()
+                        if ($isStop) { break }
+                    }
+                } catch { } finally { try { $l.Stop(); $l.Close() } catch { } }
+            } -ArgumentList $Body, $port
+            $url = "http://127.0.0.1:$port"
+            for ($i = 0; $i -lt 60; $i++) {
+                try { $null = Invoke-WebRequest -Uri "$url/health" -TimeoutSec 2 -UseBasicParsing; break } catch { Start-Sleep -Milliseconds 100 }
+            }
+            return [pscustomobject]@{ Job = $job; Url = $url; Port = $port }
+        }
+        function Remove-FakeHealth1262($fake) {
+            try { $null = Invoke-WebRequest -Uri "$($fake.Url)/__stop" -TimeoutSec 3 -UseBasicParsing } catch { }
+            $null = Wait-Job -Job $fake.Job -Timeout 5
+            Stop-Job -Job $fake.Job -ErrorAction SilentlyContinue
+            Remove-Job -Job $fake.Job -Force -ErrorAction SilentlyContinue
+        }
+        function Reset-PendingFixture1262 {
+            Reset-DrainFixture
+            [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
+        }
+    }
+
+    It 'a proxy carrying NO pendingRequests field reads 0 (pre-counter image, unchanged behaviour) (AC3)' {
+        $fake = New-FakeHealth1262 -Body '{"status":"ok","activeStreams":0}'
+        try {
+            $n = Get-ClaudishPendingRequests -Url $fake.Url
+            $n | Should -Be 0
+            # And the drain on that image behaves EXACTLY as before: the
+            # absent field is 0, so the true zero is reached at once.
+            Reset-PendingFixture1262
+            $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1262-absent' -Url $fake.Url -MaxWait 8 -ObserveSec 4 -PollSec 1
+            $r | Should -BeTrue
+            $log = Get-DrainLogText
+            $log | Should -Match 'no client interrupted'
+            $log | Should -Match 'OUTCOME success'
+        } finally {
+            Remove-FakeHealth1262 $fake
+        }
+    }
+
+    It 'a proxy carrying pendingRequests reads the count (AC4)' {
+        $fake = New-FakeHealth1262 -Body '{"status":"ok","activeStreams":0,"pendingRequests":3}'
+        try {
+            $n = Get-ClaudishPendingRequests -Url $fake.Url
+            $n | Should -Be 3
+        } finally {
+            Remove-FakeHealth1262 $fake
+        }
+    }
+
+    It 'a proxy that cannot answer reads $null (no signal) (AC5)' {
+        $n = Get-ClaudishPendingRequests -Url 'http://127.0.0.1:1'
+        $n | Should -BeNullOrEmpty
+    }
+}

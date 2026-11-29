@@ -440,6 +440,39 @@ function Get-ClaudishActiveStreams {
     }
 }
 
+function Get-ClaudishPendingRequests {
+    <#
+        The number of requests the proxy has ADMITTED but not yet answered:
+        they are waiting for their first upstream byte. /health publishes it
+        next to activeStreams (proxy-server.ts publishes both counters from
+        the stream registry, where pendingRequests is incremented when a
+        request is admitted and decremented when its handler chain ends).
+
+        WHY A DRAIN NEEDS IT: a pending request has NO SSE response yet, so
+        it does not appear in activeStreams. A drain that reads only
+        activeStreams sees "zero in flight" while a client is still waiting
+        for its first byte, restarts, and that client sees "Connection lost"
+        with nothing ever served — the worst cut of all (#1262, reported by
+        po-2027). The two counters together are the true zero.
+
+        Returns the count, or $null when /health cannot be read at all (no
+        signal — the caller decides). A proxy that answers but carries NO
+        pendingRequests field is a pre-pending image: the field is ABSENT,
+        which means 0, so an old image behaves exactly as before.
+    #>
+    param([string]$Url = $ProxyUrl)
+    try {
+        $r = Invoke-WebRequest -Uri "$Url/health" -TimeoutSec 5 -UseBasicParsing
+        $j = $r.Content | ConvertFrom-Json
+        if ($null -eq $j.PSObject.Properties['activeStreams']) { return $null }
+        if ($null -eq $j.PSObject.Properties['pendingRequests']) { return 0 }
+        if ($null -eq $j.pendingRequests) { return 0 }
+        return [int]$j.pendingRequests
+    } catch {
+        return $null
+    }
+}
+
 function Get-DrainFreezeProxyState {
     <#
         #306 review (ai-01, 03/10) — the FREEZE line must attest what the
@@ -717,6 +750,15 @@ function Invoke-ClaudishDrainedRestartImpl {
     if ($null -eq $active) {
         Write-DrainLog "RESTART ($Reason): no activeStreams signal from $Url/health for container '$Container' (wrong port? proxy down? image predates #37?) — restarting without drain"
     } else {
+        # #1262 — the pending counter. READ ORDER MATTERS: the pending probe
+        # runs AFTER the active one, so it is the FRESHEST reading; a request
+        # admitted between the two readings is caught by it (it is invisible
+        # to activeStreams, which only counts responses that already exist).
+        $pending = Get-ClaudishPendingRequests -Url $Url
+        if ($null -eq $pending) {
+            Write-DrainLog "RESTART ($Reason): pendingRequests unreadable from $Url/health — the zero wait covers the streaming counter only (a client awaiting its first byte may be cut)"
+            $pending = 0
+        }
         $initial = $active
         $waited = 0
         $seenMin = $active
@@ -724,8 +766,23 @@ function Invoke-ClaudishDrainedRestartImpl {
         $target = -1
         $sinceRelax = 0
         while ($waited -lt $MaxWait) {
-            if ($active -le 0) { break }
-            if ($target -ge 0 -and $active -le $target) { break }
+            if ($target -lt 0) {
+                # Strict phase — the TRUE zero is the only zero: nothing
+                # streaming AND nothing awaiting its first byte. Either
+                # counter alone is not a zero (#1262): a pending request has
+                # no SSE response yet, so it is invisible in activeStreams,
+                # and a restart taken there cuts a client that never got
+                # a single byte served.
+                if ($active -le 0 -and $pending -le 0) { break }
+            } else {
+                # Give-up phase — the quietest-moment contract is UNCHANGED
+                # (a moment at or below the quietest stream count): the
+                # give-up is an explicit decision to accept cutting clients,
+                # and it fires at the same instant as before. The clients
+                # still awaiting their first byte are NAMED in the final
+                # log below, so the cut is never silent.
+                if ($active -le $target) { break }
+            }
 
             Start-Sleep -Seconds $PollSec
             $waited += $PollSec
@@ -735,13 +792,17 @@ function Invoke-ClaudishDrainedRestartImpl {
                 Write-DrainLog "RESTART ($Reason): lost the activeStreams signal after ${waited}s — proceeding"
                 break
             }
+            $pending = Get-ClaudishPendingRequests -Url $Url
+            if ($null -eq $pending) { $pending = 0 }
             if ($active -lt $seenMin) { $seenMin = $active }
 
             if ($target -lt 0) {
                 if ($waited -ge $ObserveSec) {
                     $target = $seenMin
                     $sinceRelax = 0
-                    Write-DrainLog "RESTART ($Reason): no zero within ${ObserveSec}s — giving up the zero wait, quietest was $seenMin stream(s); waiting for a moment at or below that"
+                    $pendingNote = ''
+                    if ($pending -gt 0) { $pendingNote = " ($pending client(s) still awaiting their first byte)" }
+                    Write-DrainLog "RESTART ($Reason): no zero within ${ObserveSec}s — giving up the zero wait, quietest was $seenMin stream(s)$pendingNote; waiting for a moment at or below that"
                 }
             } elseif ($sinceRelax -ge $RelaxSec) {
                 # Missed it. Relax by one so the wait ends on a chosen moment
@@ -762,6 +823,11 @@ function Invoke-ClaudishDrainedRestartImpl {
             # signal lost mid-drain; already logged
         } elseif ($active -gt 0) {
             Write-DrainLog "RESTART ($Reason): started at $initial stream(s), waited ${waited}s, restarting at $active in flight (quietest seen: $seenMin). Those $active clients will see 'Connection lost mid-response'."
+        } elseif ($pending -gt 0) {
+            # No stream was cut — but a client was waiting for its FIRST
+            # byte: it sees 'Connection lost' with nothing served (#1262).
+            # Naming it is the whole point: "0 in flight" would be a lie.
+            Write-DrainLog "RESTART ($Reason): started at $initial stream(s), waited ${waited}s, 0 stream(s) but $pending client(s) awaiting their first byte — those will see 'Connection lost' with nothing served."
         } else {
             Write-DrainLog "RESTART ($Reason): started at $initial stream(s), waited ${waited}s, 0 in flight — no client interrupted"
         }
