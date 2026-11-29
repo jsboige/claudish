@@ -17,10 +17,13 @@ import { describe, it, expect, afterEach } from "bun:test";
 import { GLMModelDialect } from "./glm-model-dialect.js";
 
 const ORIGINAL = process.env.CLAUDISH_GLM_THINKING;
+const ORIGINAL_EFFORT = process.env.CLAUDISH_GLM54_EFFORT;
 
 afterEach(() => {
   if (ORIGINAL === undefined) delete process.env.CLAUDISH_GLM_THINKING;
   else process.env.CLAUDISH_GLM_THINKING = ORIGINAL;
+  if (ORIGINAL_EFFORT === undefined) delete process.env.CLAUDISH_GLM54_EFFORT;
+  else process.env.CLAUDISH_GLM54_EFFORT = ORIGINAL_EFFORT;
 });
 
 function dialect() {
@@ -28,6 +31,72 @@ function dialect() {
 }
 
 const OPENAI = { wireFormat: "openai-sse" as const };
+
+describe("GLM 5.4 effort pin (CLAUDISH_GLM54_EFFORT, sent verbatim)", () => {
+  // Probe 28/11: "high" is 5.4's default tier, so medium must reach the wire
+  // as "medium" — the earlier medium → "high" mapping reduced nothing.
+  it("sends medium as medium on the OpenAI wire, never high", () => {
+    process.env.CLAUDISH_GLM54_EFFORT = "medium";
+    delete process.env.CLAUDISH_GLM_THINKING;
+    const payload: any = { reasoning_effort: "max" };
+    new GLMModelDialect("glm-5.4").prepareRequest(payload, { thinking: { type: "adaptive" } }, OPENAI);
+    expect(payload.reasoning_effort).toBe("medium");
+    expect(payload.thinking).toEqual({ type: "enabled" });
+  });
+
+  it("passes each documented level through verbatim, case-insensitively", () => {
+    delete process.env.CLAUDISH_GLM_THINKING;
+    for (const level of ["max", "high", "medium", "low"]) {
+      process.env.CLAUDISH_GLM54_EFFORT = ` ${level.toUpperCase()} `;
+      const payload: any = { reasoning_effort: "max" };
+      new GLMModelDialect("glm-5.4").prepareRequest(payload, {}, OPENAI);
+      expect(payload.reasoning_effort).toBe(level);
+    }
+  });
+
+  it("an unrecognized or off value pins nothing (the converter's value stays)", () => {
+    delete process.env.CLAUDISH_GLM_THINKING;
+    for (const value of ["bogus-level", "off", "none", ""]) {
+      process.env.CLAUDISH_GLM54_EFFORT = value;
+      const payload: any = { reasoning_effort: "max" };
+      new GLMModelDialect("glm-5.4").prepareRequest(payload, {}, OPENAI);
+      expect(payload.reasoning_effort).toBe("max");
+    }
+  });
+
+  it("leaves defaults, other models and the Anthropic wire unchanged", () => {
+    delete process.env.CLAUDISH_GLM_THINKING;
+    delete process.env.CLAUDISH_GLM54_EFFORT;
+    const normal: any = {};
+    new GLMModelDialect("glm-5.4").prepareRequest(normal, {}, OPENAI);
+    expect(normal.reasoning_effort).toBeUndefined();
+    process.env.CLAUDISH_GLM54_EFFORT = "medium";
+    const other: any = {};
+    dialect().prepareRequest(other, {}, OPENAI);
+    expect(other.reasoning_effort).toBeUndefined();
+    const anthropic: any = {};
+    new GLMModelDialect("glm-5.4").prepareRequest(anthropic, {}, { wireFormat: "anthropic-sse" });
+    expect(anthropic.reasoning_effort).toBeUndefined();
+  });
+
+  it("preserves a client's explicit disabled thinking", () => {
+    process.env.CLAUDISH_GLM54_EFFORT = "medium";
+    delete process.env.CLAUDISH_GLM_THINKING;
+    const payload: any = { reasoning_effort: "max" };
+    new GLMModelDialect("glm-5.4").prepareRequest(payload, { thinking: { type: "disabled" } }, OPENAI);
+    expect(payload.reasoning_effort).toBeUndefined();
+    expect(payload.thinking).toEqual({ type: "disabled" });
+  });
+
+  it("does not override the explicit disabled policy", () => {
+    process.env.CLAUDISH_GLM54_EFFORT = "medium";
+    process.env.CLAUDISH_GLM_THINKING = "disabled";
+    const payload: any = { reasoning_effort: "max" };
+    new GLMModelDialect("glm-5.4").prepareRequest(payload, {}, OPENAI);
+    expect(payload.reasoning_effort).toBeUndefined();
+    expect(payload.thinking).toEqual({ type: "disabled" });
+  });
+});
 
 describe("GLMModelDialect — #435 ingress-mapped thinking (OpenAI wire)", () => {
   it("ingress {type:'disabled'} → wire {type:'disabled'} — the 37→3 probe shape", () => {

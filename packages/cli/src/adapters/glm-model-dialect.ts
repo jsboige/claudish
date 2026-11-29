@@ -28,6 +28,28 @@ function readGlmThinkingPolicy(): GlmThinkingPolicy {
   return { kind: "passthrough" };
 }
 
+// CLAUDISH_GLM54_EFFORT pins the `reasoning_effort` GLM 5.4 receives on the
+// OpenAI wire, VERBATIM. Re-read per request, like the policy above.
+//
+// Probe of record (2026-11-28, gc@ Coding Plan, glm-5.4, stream:false, the
+// response's usage.completion_tokens_details.reasoning_tokens, n=4-7 per cell):
+//   no field / "max" / "high"  → same distribution (easy ~400-600, hard ~1 700-6 100)
+//   "medium"                   → easy ~100-320, hard ~1 000-1 550 (one call at 6 064:
+//                                a tier, not a cap)
+//   "low"                      → easy ~25-50,   hard ~600-2 200
+//   {"type":"disabled"}        → same as "low" (5.4 converts disabled to low)
+//   "bogus-level"              → same as no field (the endpoint validates nothing)
+// So "high" is the default tier on 5.4, and the earlier medium → "high"
+// mapping (a doc reading) reduced nothing. Unset / "off" = no pin.
+const GLM54_EFFORTS = new Set(["max", "high", "medium", "low"]);
+function readGlm54Effort(): string | null {
+  const raw = (process.env.CLAUDISH_GLM54_EFFORT || "").trim().toLowerCase();
+  if (!raw || raw === "off" || raw === "none" || raw === "passthrough") return null;
+  if (GLM54_EFFORTS.has(raw)) return raw;
+  log(`[GLMModelDialect] Unrecognized CLAUDISH_GLM54_EFFORT='${raw}', no effort pin`);
+  return null;
+}
+
 export class GLMModelDialect extends BaseAPIFormat {
   processTextContent(textContent: string, _accumulatedText: string): AdapterResult {
     return {
@@ -47,8 +69,8 @@ export class GLMModelDialect extends BaseAPIFormat {
    *   thinking absent            → 200, out 37, reasoning 131 chars (thinks by default)
    *   {"type":"enabled"}         → 200, out 41, reasoning 148 chars
    *   {"type":"disabled"}        → 200, out  3, reasoning   0 chars — the switch works
-   *   enabled + budget_tokens    → 200, tolerated and ignored (GLM is binary,
-   *                                unlike Qwen there is no budget control)
+   *   enabled + budget_tokens    → 200, tolerated and ignored on GLM 5.3
+   *                                (this does not test GLM 5.4 reasoning_effort)
    *
    * The historical unconditional strip ("GLM doesn't support thinking params")
    * was a GLM-4.x-era artifact: it couldn't disable thinking in a crunch, and
@@ -78,6 +100,18 @@ export class GLMModelDialect extends BaseAPIFormat {
         delete request.thinking;
       }
       return request;
+    }
+
+    // GLM 5.4 effort pin (see readGlm54Effort): OpenAI wire and glm-5.4 only;
+    // other models and the Anthropic wire are untouched. An explicit disabled
+    // policy, or the client's explicit disabled, still wins below.
+    const effortPin = this.modelId.toLowerCase() === "glm-5.4" ? readGlm54Effort() : null;
+    if (effortPin) {
+      if (policy.kind === "disabled" || originalRequest.thinking?.type === "disabled") {
+        delete request.reasoning_effort;
+      } else {
+        request.reasoning_effort = effortPin;
+      }
     }
 
     // OpenAI wire

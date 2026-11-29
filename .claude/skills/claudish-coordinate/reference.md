@@ -402,6 +402,43 @@ Trois pièges mesurés le 08/09 :
    `captures-2026-09-05.7z` et GDrive a renommé l'une en `(1)`. Identifier par le **contenu**
    (l'archive du hub porte plusieurs tags `X-Claudish-Machine`). C'est l'argument de `-ArchivePrefix`.
 
+🔴 **Le verdict sur le corpus vivant coûte au hub (mesure du 28/11).** Mes deux lancements de
+`native-consumption.py --leak-policy` sur `\\192.168.0.50\d$\claudish-captures` (`--workers` par défaut :
+16 lecteurs SMB en parallèle) ont **tous deux** coïncidé avec des sondes de santé ratées sur mon sidecar :
+
+- 27/11, lancement 12:14:34Z : 5 échecs de 12:14:58 à 12:21:38Z ;
+- 28/11, lancements 00:25Z et 00:29Z (précédés d'un `ls` du dossier entier) : AUTONOMOUS à 00:27:33Z et
+  00:31:17Z, 64 s au second, 4 requêtes servies en local, `/health` du hub sans réponse en 10 s.
+
+Entre les deux, de 21:40Z à 00:23Z : **0 échec**, alors qu'un autre lecteur plus léger (`payg-by-role.py`)
+tournait à 21:40Z. Le hub n'a pas redémarré (même `instanceId`). Après l'arrêt du run vers 00:35Z, 0 échec.
+**Cause SUPPOSÉE**, en attente de la vue hôte de po-2025 (file 28a, grain 2). Règle en attendant :
+**un seul run par cycle, jamais relancé après un timeout, jamais de `ls` du dossier entier**. Un verdict
+non rendu se déclare au bilan ; c'est moins grave que de faire basculer la flotte en AUTONOMOUS.
+
+🔴 **Lots bornés, 3ᵉ mesure (28/11 12Z) : la durée du lot compte, et un lot long peut finir en redémarrage du hub.**
+Deux lots `--since/--until` successifs, commande de la Phase 3 sans autre option :
+
+- 1 h (11-12Z) : de 12:18:38 à 12:19:44Z, soit **66 s**, et **0 échec** de sonde sur mon sidecar ;
+- 5 h (06-11Z) : de 12:20:00 à 12:27:01Z, soit **7 min 01 s**.
+  - Timeouts de heartbeat vers `.50` de 12:20:10 à 12:26:20Z.
+  - Deux épisodes AUTONOMOUS : 12:20:40,754 → 12:21:48,690Z (68 s) et 12:24:00,794 → 12:26:06,014Z (125 s).
+  - 14 requêtes servies en local.
+  - Puis **le hub redémarre** : instance `a7fea051` née vers 12:26:23Z, même révision, `proxyKeyPreviousHits` remis à 0.
+
+Le hub était déjà à `eventLoopBlockedMs5m` = 7 422 avant les lots, et il est à 6 992 sur le processus neuf.
+La **cause reste SUPPOSÉE**, et l'auteur du redémarrage est demandé à po-2025. Les deux lots ont rendu un verdict valide
+(exit 0, tout apparié, `sub=0`).
+
+Règle :
+
+- **un lot ≤ 1 h par cycle**, toujours avec `--until` ;
+- jamais relancé ;
+- jamais pendant une fenêtre de mesure annoncée (#1124, #1209) ;
+- toute perturbation se déclare **dans le cycle**, bornée à la ms, pour que les lanes qui mesurent l'excluent.
+
+Couvrir 6 h du jour demande donc six cycles. Les jours passés se lisent dans les archives `.7z` (tableau ci-dessus), qui ne touchent pas le disque vivant du hub.
+
 **Contrôle de complétude obligatoire** : en-têtes extraits == fichiers `req-*` annoncés par `7z l`.
 🔴 **Limite à déclarer avec tout chiffre** : ce corpus ne voit que ce qui **atteint le hub**. Écrire
 « aucun trafic Anthropic ailleurs **à travers claudish** », jamais « aucun trafic Anthropic ailleurs ».
@@ -597,6 +634,24 @@ Pour chaque décision pendante, donner assez de contexte pour trancher **sans ou
 - **Gate ex-ante** : tout geste (recreate/restart de conteneur, `.env`/config, cutover/routage, onboarding provider, probe consommant du budget) = `[PROPOSAL]` dashboard AVANT exécution (objectif, commandes exactes, rayon d'impact, rollback, état vérifiable attendu) → attendre mon `[ACK]`. **Chaque cycle : scanner les `[PROPOSAL]` en attente et trancher** — un ACK tardif de 6h bloque un pair, dire « ACK sous réserve de X » quand le geste est sain mais incomplet.
 - **Le scan lit le primaire, pas l'export (12/11)** : les écritures du dashboard vont au primaire PG et rendent `gdriveSkipped: true`. Le fichier `<gdrive>/Synchronisation/RooSync/.shared-state/dashboards/workspace-claudish.md` n'est qu'un export. Mesure du 12/11 à 16:20Z : son mtime était 16:00:05Z et son dernier message 15:59:54Z, alors que mes deux appends de 16:1xZ (`[ACK]` à po-2023, `[REPLY]`) étaient déjà acquis côté PG. Un grep sur ce fichier peut donc manquer les `[PROPOSAL]` les plus récents. Le scan passe par `roosync_dashboard(action:"read", type:"workspace", section:"all")` et par l'inbox, puisqu'un `[PROPOSAL]` peut aussi arriver en DM (po-2023, 12/11 10:19Z, ACKé à 16:10Z au cycle suivant). Une seule mesure : la cadence de l'export n'est pas établie.
 - **Un seul `[ACK]` suffit** (arbitrage user 23/09, registre #23) : l'`[ACK]` du `[PROPOSAL]` vaut autorisation d'exécution. Le plan d'exécution du worker reste **obligatoire comme artefact** (posté avant le geste, commandes exactes, vérifs par consommateur) mais **n'attend pas un second ACK** — avec une cadence coordinateur de 5 h, ce second ACK coûtait jusqu'à 5 h pour une protection que le premier donne déjà. Précédent : 18/09, plan posté 22:55Z, exécuté 23:03Z, résultat vérifié bon. Ce qui reste exigé, c'est la **validation ex-post** ci-dessous : le geste se juge sur ses preuves, pas sur un second tampon.
+- **ACK de classe pour les cascades mandatées (27/11, accordé à po-2025, révocable par le coordinateur à tout moment).**
+  - **Origine.** Le user a demandé à po-2025, d'après ce qu'il rapporte (20:42Z) : « fais en sorte qu'il n'y ait plus de blocage la prochaine fois ».
+  - **Classe couverte.** Un changement des **clés de cascade de rôle** (`CLAUDISH_FAILOVER_<ROLE>` et leurs `_LABEL`, `_NOTE`, `_DIRECTION`, plus `CLAUDISH_FAILOVER_STEP_EXCLUDE`) qui exécute un **mandat du user cité mot pour mot et daté**, **sur la même image**, avec un recreate drainé limité à l'env.
+  - **Séquence.**
+    1. Instrument `roosync_claudish_cascade` : `publish`, puis `compare`, puis `apply` en dry-run.
+    2. `[PROPOSAL]` qui porte la sortie du dry-run et le pré-diff par valeur, `_RESET` lus par valeur (#261).
+    3. **30 min de fenêtre d'objection.** Sans objection du coordinateur, la lane écrit puis recrée.
+    4. Preuves sous 15 min (puce suivante).
+  - **Exclus, qui gardent l'ACK explicite** :
+    - tout changement d'image ou de compose ;
+    - l'armement (`CLAUDISH_FAILOVER_ACTIVE`), les `_RESET`, les plafonds de budget de session (ceux-ci au user) ;
+    - toute clé hors cascade ;
+    - un geste pendant la compaction nocturne (00:30-03:00Z).
+- **Attendre une `[PROPOSAL]`, c'est un observateur d'événement, pas un réveil (27/11).**
+  - J'ai annoncé « je l'ACK dans mon tour » à 20:53Z, puis j'ai mis un réveil ponctuel à 21:43Z.
+  - La PROPOSAL complète est arrivée à 20:56Z. po-2025 a relancé en DM à 21:07Z, puis posé une échéance « sauf STOP » à 21:30Z, et a recréé à 21:37:58Z. Le geste était sain et a été validé ex-post.
+  - Ce qui a bloqué, c'est ma latence, pas le pair.
+  - Quand un pair attend mon ACK pour un geste prêt, l'observateur doit voir sa réponse dès qu'elle arrive. Un réveil placé après l'heure probable de sa réponse ne la voit pas. Exemples : un tour gardé ouvert, ou un observateur de `/health` et de la liste des PR. Jamais un réveil plus tardif que le délai de réponse annoncé par le pair.
 - **Infra d'un autre workspace : on demande, on n'applique pas** (arbitrage user 23/09, registre #26/#22) : un `.env`, un `compose` ou un conteneur d'infra partagée ne se modifie que depuis le workspace qui le porte ; une autre lane **demande** sur le dashboard du propriétaire. **Exception urgence** (flotte à l'arrêt) : agir, puis poster **un message d'excuse et d'explication sur le dashboard du workspace propriétaire**, dans le même cycle. La règle lie aussi claudish envers les autres lanes. Précédents : 17/09 (CoursIA-2) et 19/09 (roo-extensions), deux recreate du hub claudish, 4 h 40 de hub dans le mauvais rôle la seconde fois.
 - **Urgence** : flotte à l'arrêt / tours perdus → agir d'abord, `[INCIDENT]` + post-mortem avec preuves ≤ 1h, validation ex-post. Le post-mortem hub du 07/09 14:01Z (chaîne racine vérifiée, pièges, état vérifié) est le format de référence.
 - **Preuves post-restart/recreate hub (≤ 15 min)** : ligne startup `[Failover] configured=N auto=on` + `/health` + `test -f` sur chaque bind fichier + relay NOMINAL constaté po-203.

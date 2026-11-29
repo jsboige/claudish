@@ -8,7 +8,11 @@
  */
 
 import { describe, expect, test, afterEach } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { SlimModelEntry } from "./all-models-cache.js";
+import type { NativeFamily } from "./native-pin-auto.js";
 import {
   normalizeAnthropicModelId,
   compareClaudeFamilyVersions,
@@ -19,6 +23,7 @@ import {
   startNativePinAutoWatch,
 } from "./native-pin-auto.js";
 import { setMemCatalogForTests } from "./catalog-resolvers/openrouter.js";
+import { getModelMapping } from "../profile-config.js";
 import { resolveNativeModelPin } from "../proxy-server.js";
 
 /** Live shape of the 2026-09-25 v3 catalog, Anthropic family. */
@@ -191,6 +196,10 @@ describe("pickNativePinUpdates (pure decision)", () => {
   test("null catalog keeps the configured value — never un-pins", () => {
     expect(pickNativePinUpdates({ opus: "claude-opus-5" }, null)).toEqual([]);
   });
+
+  test("#1246: an absent mapping is an empty decision, never a throw", () => {
+    expect(pickNativePinUpdates(undefined, LIVE_LIKE)).toEqual([]);
+  });
 });
 
 describe("resolveNativeModelPin + override (byte-identical when unset)", () => {
@@ -288,5 +297,118 @@ describe("startNativePinAutoWatch (gate + dedup)", () => {
     stop();
     expect(lines).toEqual([]);
     expect(resolveNativeModelPin("claude-opus-5", { opus: "claude-opus-5-5" })).toBe("claude-opus-5-5");
+  });
+});
+
+// #1246 — the standalone proxy died 30 s after boot: `check()` runs under
+// `void check(...)`, so a throw in the pin evaluation is an unhandled
+// rejection. Each guard below is pinned on its own, so removing one reddens
+// exactly one test.
+describe("startNativePinAutoWatch (#1246 — the watch never takes the process down)", () => {
+  const stubResolver = {
+    ensureReady: async () => {},
+    refreshCatalog: async () => ({ kind: "refreshed", modelCount: 4 }),
+  };
+
+  // #1246 replayed. Kept BEFORE the fault-injection pin on purpose: an
+  // unhandled rejection is reported by bun inside the window of the test that
+  // is running at that moment, so a pin that provokes one would redden its
+  // neighbour for the wrong reason.
+  test("the reported crash replayed: a profile without `models` passes the first check untouched", async () => {
+    const prev = process.env.CLAUDISH_CONFIG_PATH;
+    const dir = mkdtempSync(join(tmpdir(), "claudish-1246-watch-"));
+    process.env.CLAUDISH_CONFIG_PATH = join(dir, "config.json");
+    const rejections: unknown[] = [];
+    const onRejection = (reason: unknown) => rejections.push(reason);
+    process.on("unhandledRejection", onRejection);
+    try {
+      writeFileSync(
+        process.env.CLAUDISH_CONFIG_PATH,
+        JSON.stringify({
+          version: "1.0.0",
+          defaultProfile: "bare",
+          profiles: {
+            bare: {
+              name: "bare",
+              createdAt: "2026-11-28T06:29:00.000Z",
+              updatedAt: "2026-11-28T06:29:00.000Z",
+            },
+          },
+        })
+      );
+      // What `standalone-proxy.ts` hands the watch, built the same way.
+      const modelMap = getModelMapping("bare");
+      setMemCatalogForTests(LIVE_LIKE);
+      const lines: string[] = [];
+      const stop = startNativePinAutoWatch(modelMap, {
+        notify: (l) => lines.push(l),
+        intervalMs: 20,
+        firstDelayMs: 5, // the 30 s boot delay, shortened
+        resolver: stubResolver,
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      stop();
+      // Only the rejections raised here: a neighbour pin's poison may be
+      // reported by bun inside this window, and it must not redden this pin.
+      const own = rejections.filter((r) => !(r instanceof Error && r.message.includes("[#1246-poison]")));
+      expect(own).toEqual([]);
+      expect(lines).toEqual([]); // nothing configured: nothing to announce, nothing failed
+    } finally {
+      process.off("unhandledRejection", onRejection);
+      if (prev === undefined) delete process.env.CLAUDISH_CONFIG_PATH;
+      else process.env.CLAUDISH_CONFIG_PATH = prev;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a throwing evaluation is announced and the watch keeps ticking — never an unhandled rejection", async () => {
+    setMemCatalogForTests(LIVE_LIKE); // a readable catalog: the decision must be evaluated
+    // Fault injection at the exact read that killed the proxy: `configured[family]`.
+    const poisoned: Partial<Record<NativeFamily, string | undefined>> = {};
+    Object.defineProperty(poisoned, "opus", {
+      get() {
+        // The marker keeps this rejection attributable to THIS test: bun
+        // reports an unhandled rejection in a LATER test's window, so an
+        // unmarked error would redden the next pin for the wrong reason.
+        throw new TypeError(
+          "[#1246-poison] undefined is not an object (evaluating 'configured[family]')"
+        );
+      },
+      enumerable: true,
+    });
+    const rejections: unknown[] = [];
+    const onRejection = (reason: unknown) => rejections.push(reason);
+    process.on("unhandledRejection", onRejection);
+    const lines: string[] = [];
+    let checks = 0;
+    const counting = {
+      ensureReady: async () => {
+        checks++;
+      },
+      refreshCatalog: async () => {
+        checks++;
+        return {};
+      },
+    };
+    try {
+      const stop = startNativePinAutoWatch(poisoned, {
+        notify: (l) => lines.push(l),
+        intervalMs: 20,
+        firstDelayMs: 5,
+        resolver: counting,
+      });
+      await new Promise((r) => setTimeout(r, 120));
+      stop();
+    } finally {
+      process.off("unhandledRejection", onRejection);
+    }
+    expect(rejections).toEqual([]);
+    // First check AND the later ones: one line per check, so the service went on.
+    expect(lines.length).toBeGreaterThanOrEqual(2);
+    expect(lines.length).toBe(checks);
+    for (const line of lines) {
+      expect(line).toContain("[NativePin] check failed");
+      expect(line).toContain("configured[family]");
+    }
   });
 });

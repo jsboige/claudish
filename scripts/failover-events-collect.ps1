@@ -76,8 +76,22 @@ param(
     # more simply returns more. 30 min bounds the FIRST window only.
     [int]$LookbackMinutes = 30,
 
-    # docker logs self-terminates; this bound only guards a wedged CLI.
+    # docker logs self-terminates; this bound only guards a wedged CLI. It is a
+    # CAP per call: each call actually gets min(this, what is left of
+    # -BudgetSec), see Get-CollectorCallBound (#1247).
     [int]$DockerTimeoutSec = 60,
+
+    # Total wall-clock budget of ONE tick, all bounded calls together (#1247).
+    # The drain's pre-gesture tick kills the collector at 120 s
+    # (claudish-drain.ps1, -FailoverTickTimeoutSec), while the calls alone
+    # could take 5 (health) + 3 x 60 (docker) = 185 s: a wedged docker CLI was
+    # enough to get the collector killed with nothing written (28/11, drain
+    # log "FAILOVER-TICK killed after 120s bound", both output files 0 bytes).
+    # 100 s leaves the process start, the module import and the state write
+    # inside the drain's bound; a call that no longer fits is SKIPPED (step
+    # line "skipped: budget exhausted"), the tick ends NOT MEASURED with its
+    # watermark held, and it ends on its own instead of being killed.
+    [int]$BudgetSec = 100,
 
     [long]$MaxLogBytes = 5242880,
     [int]$KeepRotated = 5,
@@ -89,6 +103,46 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Invariant = [System.Globalization.CultureInfo]::InvariantCulture
+
+# ---- step trace (#1247) -----------------------------------------------------
+# The collector used to write ONE line, at the very end. A collector killed in
+# flight (the drain's 120 s bound, 28/11) therefore left 0 bytes, and a slow
+# collector and a wedged one had the same trace. Now: a START line first, then
+# one STEP line before every bounded call, each stamped with the seconds spent
+# since the start. Write-Output reaches a redirected stdout file line by line
+# (measured 28/11 under 5.1: a child launched like the drain's tick and killed
+# 6 s in left both of its lines in its .out.log), so whatever kills the
+# collector, its output file says where it was and how long it had been there.
+# These lines are emitted at SCRIPT level only: inside a function whose result
+# is assigned they would be captured into the variable instead of stdout.
+$TickClock = [System.Diagnostics.Stopwatch]::StartNew()
+
+function Get-CollectorElapsedSec { return $TickClock.Elapsed.TotalSeconds }
+
+function Format-CollectorStepLine {
+    # PURE: one step line. $Detail is free text, appended when non-empty.
+    param([string]$Step, [double]$ElapsedSec, [string]$Detail = '')
+    $line = '[failover-events] step {0} t={1}s' -f $Step, $ElapsedSec.ToString('0.0', [System.Globalization.CultureInfo]::InvariantCulture)
+    if (-not [string]::IsNullOrWhiteSpace($Detail)) { $line = $line + ' ' + $Detail }
+    return $line
+}
+
+function Get-CollectorCallBound {
+    # PURE: the bound of the NEXT call, derived from what is left of the tick's
+    # budget (#1247). TimeoutSec = min(CapSec, remaining); a call is not made
+    # at all when fewer than FloorSec seconds remain (Run = $false) -- a call
+    # given a 0 s bound would be killed at once and read as a measurement.
+    param([double]$BudgetSec, [double]$ElapsedSec, [int]$CapSec, [int]$FloorSec = 2)
+    $remaining = $BudgetSec - $ElapsedSec
+    if ($remaining -lt $FloorSec) {
+        return [PSCustomObject]@{ Run = $false; TimeoutSec = 0; RemainingSec = [int][Math]::Max(0, [Math]::Floor($remaining)) }
+    }
+    $t = [int][Math]::Floor([Math]::Min([double]$CapSec, $remaining))
+    return [PSCustomObject]@{ Run = $true; TimeoutSec = $t; RemainingSec = [int][Math]::Floor($remaining) }
+}
+
+Write-Output ('[failover-events] start pid={0} container={1} budget={2}s docker-cap={3}s at={4}' -f `
+    $PID, $Container, $BudgetSec, $DockerTimeoutSec, (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $Invariant))
 
 if (-not (Test-Path -LiteralPath $ClaudishHome)) {
     throw "ClaudishHome '$ClaudishHome' does not exist. Pass -ClaudishHome <path> in the scheduled-task command line."
@@ -129,9 +183,11 @@ function Write-CollectorState {
 function Get-InstanceId {
     # Per-process id published at /health (#156). A probe failure is not a
     # collection failure: the id is recorded as '' and the tick carries on.
+    # The bound comes from the tick's budget (#1247), capped at 5 s.
+    param([int]$TimeoutSec = 5)
     if ([string]::IsNullOrWhiteSpace($HealthUrl)) { return $null }
     try {
-        $h = Invoke-RestMethod -Uri $HealthUrl -Method Get -TimeoutSec 5
+        $h = Invoke-RestMethod -Uri $HealthUrl -Method Get -TimeoutSec $TimeoutSec
         if ($null -ne $h -and $h.PSObject.Properties['instanceId']) {
             return ([string]$h.instanceId)
         }
@@ -177,7 +233,27 @@ if ([string]::IsNullOrWhiteSpace($sinceUtc)) {
 # the pre-invocation instant instead makes the next window overlap this one by
 # the call's own latency, and Select-NewFailoverLines' ring drops the re-read.
 $windowStartUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $Invariant)
-$res = Invoke-DockerEventsBounded -DockerArgs @('logs', $Container, '--since', $sinceUtc, '--timestamps') -TimeoutSec $DockerTimeoutSec
+$budgetExhausted = $false
+$logsBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
+if ($logsBound.Run) {
+    Write-Output (Format-CollectorStepLine -Step 'docker-logs-since' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s since={1}({2})' -f $logsBound.TimeoutSec, $sinceUtc, $sinceSource))
+    $res = Invoke-DockerEventsBounded -DockerArgs @('logs', $Container, '--since', $sinceUtc, '--timestamps') -TimeoutSec $logsBound.TimeoutSec
+    # A KILLED `docker logs` IS A TRUNCATED WINDOW, NOT A CLOSED ONE (#1247).
+    # Invoke-DockerEventsBounded carries the `docker events` semantics, where
+    # the kill is how a healthy window closes (closed-by-kill = Ok). `docker
+    # logs` self-terminates: a kill at the bound means the dump was cut, and
+    # everything after the cut would be written off by an advancing
+    # watermark. Not a measurement -- the watermark is held, the next tick
+    # re-reads the range.
+    if ($res.Ok -and -not $res.Exited) {
+        $res.Ok = $false
+        $res.Reason = ('docker logs killed at its {0}s bound - window not read to its end ({1} line(s) before the kill)' -f $logsBound.TimeoutSec, @($res.Lines).Count)
+    }
+} else {
+    $budgetExhausted = $true
+    Write-Output (Format-CollectorStepLine -Step 'docker-logs-since' -ElapsedSec (Get-CollectorElapsedSec) -Detail 'skipped: budget exhausted')
+    $res = @{ Ok = $false; Reason = 'budget exhausted before docker logs'; Exited = $false; Code = -1; Lines = @(); ErrorText = '' }
+}
 
 # Container stderr lands in ErrorText (the hub's [Failover] markers are
 # logStderr-class): merge it into the line pool ONLY on a successful
@@ -209,8 +285,16 @@ $pool = @($pool | Where-Object { $_ })
 # tick not measured costs one tick, a swallowed window costs the history.
 $coherence = @{ Verdict = 'untested'; Reason = 'not run' }
 if ($res.Ok) {
-    $tailProbe = Invoke-DockerEventsBounded -DockerArgs @('logs', $Container, '--tail', '1', '--timestamps') -TimeoutSec $DockerTimeoutSec
-    $coherence = Test-DockerLogsSinceCoherence -TailProbe $tailProbe -WindowLines $pool -SinceUtc $sinceUtc
+    $tailBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
+    if ($tailBound.Run) {
+        Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s window-lines={1}' -f $tailBound.TimeoutSec, $pool.Count))
+        $tailProbe = Invoke-DockerEventsBounded -DockerArgs @('logs', $Container, '--tail', '1', '--timestamps') -TimeoutSec $tailBound.TimeoutSec
+        $coherence = Test-DockerLogsSinceCoherence -TailProbe $tailProbe -WindowLines $pool -SinceUtc $sinceUtc
+    } else {
+        $budgetExhausted = $true
+        Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail' -ElapsedSec (Get-CollectorElapsedSec) -Detail 'skipped: budget exhausted')
+        $coherence = @{ Verdict = 'untested'; Reason = 'budget exhausted before the tail probe' }
+    }
 }
 $measured = $res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence.Verdict -eq 'coherent-silent')
 
@@ -221,6 +305,7 @@ $measured = $res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence.Verdi
 # PIPELINE, not `+=`: a catch-up window (long collector gap) hauls tens of
 # thousands of lines, and array-append in a loop is quadratic — the 400-min
 # first-run window wedged past 120 s on exactly that (measured 05/10).
+Write-Output (Format-CollectorStepLine -Step 'parse' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('lines={0} coherence={1}' -f $pool.Count, $coherence.Verdict))
 $parsed = @($pool | ForEach-Object { ConvertFrom-DockerLogLine -Line $_ } | Where-Object { $null -ne $_ })
 $sel = Select-FailoverLines -Events $parsed
 $failover = @($sel.Kept)
@@ -231,7 +316,22 @@ if ($null -ne $state) {
 }
 $new = Select-NewFailoverLines -Events $failover -Seen $seen -SeenCap $SeenCap
 
-$instanceId = Get-InstanceId
+$instanceId = $null
+# A health probe SKIPPED for budget is not an observation: the state keeps the
+# previous instanceId instead of overwriting it with '' (which would disarm
+# InstanceChanged on the next tick, the #422 failure shape).
+$healthSkipped = $false
+if (-not [string]::IsNullOrWhiteSpace($HealthUrl)) {
+    $healthBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec 5
+    if ($healthBound.Run) {
+        Write-Output (Format-CollectorStepLine -Step 'health' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s' -f $healthBound.TimeoutSec))
+        $instanceId = Get-InstanceId -TimeoutSec $healthBound.TimeoutSec
+    } else {
+        $budgetExhausted = $true
+        $healthSkipped = $true
+        Write-Output (Format-CollectorStepLine -Step 'health' -ElapsedSec (Get-CollectorElapsedSec) -Detail 'skipped: budget exhausted')
+    }
+}
 $prevInstance = ''
 if ($null -ne $state) { try { $prevInstance = [string]$state.InstanceId } catch { $prevInstance = '' } }
 $instanceChanged = ($null -ne $instanceId -and $prevInstance -ne '' -and $instanceId -ne $prevInstance)
@@ -243,8 +343,20 @@ $instanceChanged = ($null -ne $instanceId -and $prevInstance -ne '' -and $instan
 # (docker unreachable, inspect refused) degrades the attribution to
 # ''/'unattributed' — never a guess — and costs nothing to collection itself.
 $startedAtUtc = ''
+$inspectBound = $null
 if ($instanceChanged) {
-    $ins = Invoke-DockerEventsBounded -DockerArgs @('inspect', '--format', '{{.State.StartedAt}}', $Container) -TimeoutSec $DockerTimeoutSec
+    $inspectBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
+    if ($inspectBound.Run) {
+        Write-Output (Format-CollectorStepLine -Step 'docker-inspect' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s (instance changed)' -f $inspectBound.TimeoutSec))
+    } else {
+        # Attribution degrades to ''/'unattributed', exactly as on an
+        # unreadable StartedAt -- the lines are still written.
+        $budgetExhausted = $true
+        Write-Output (Format-CollectorStepLine -Step 'docker-inspect' -ElapsedSec (Get-CollectorElapsedSec) -Detail 'skipped: budget exhausted')
+    }
+}
+if ($instanceChanged -and $inspectBound.Run) {
+    $ins = Invoke-DockerEventsBounded -DockerArgs @('inspect', '--format', '{{.State.StartedAt}}', $Container) -TimeoutSec $inspectBound.TimeoutSec
     if ($ins.Ok) {
         $first = @($ins.Lines | Where-Object { $_ })[0]
         if ($null -ne $first) { $startedAtUtc = ([string]$first).Trim() }
@@ -281,7 +393,15 @@ if ($measured -and $new.Kept.Count -gt 0) {
     }
 }
 
-$watermark = Get-FailoverNextSince -InvocationOk $res.Ok -WindowStartUtc $windowStartUtc -PreviousSinceUtc $sinceUtc -CoherenceVerdict $coherence.Verdict
+# THE WATERMARK ADVANCES ONLY ON A MEASURED TICK (#1247). It used to key on
+# the docker verdict alone ($res.Ok): an UNTESTED coherence probe (tail probe
+# refused, killed at its bound, or skipped for budget) left $measured false --
+# nothing written, ring not advanced -- while the watermark still moved to the
+# window start, so the next tick never re-read that window. That contradicted
+# the NOT MEASURED line below ("watermark held") and the probe's own contract
+# ("an inconclusive probe holds the watermark"). Keying on $measured holds it
+# in every not-measured case; 'stale' still wins with its own reason.
+$watermark = Get-FailoverNextSince -InvocationOk $measured -WindowStartUtc $windowStartUtc -PreviousSinceUtc $sinceUtc -CoherenceVerdict $coherence.Verdict
 
 $record = [PSCustomObject]@{
     AtUtc            = $tickStart.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $Invariant)
@@ -307,6 +427,11 @@ $record = [PSCustomObject]@{
     # or no change) — days later this is what separates a real boundary from a
     # degraded 'unattributed' tick.
     StartedAtUtc     = $startedAtUtc
+    # #1247: what the tick cost and whether a call was skipped for budget --
+    # read days later, this is what separates a slow tick from a wedged one.
+    ElapsedSec       = [Math]::Round((Get-CollectorElapsedSec), 1)
+    BudgetSec        = $BudgetSec
+    BudgetExhausted  = $budgetExhausted
 }
 
 $newState = Add-DockerEventsTickRecord -State $state -Record $record -HistoryCap $HistoryCap
@@ -322,7 +447,12 @@ if ($measured) {
 } else {
     $newState | Add-Member NoteProperty Seen @($seen | Where-Object { $null -ne $_ }) -Force
 }
-$newState | Add-Member NoteProperty InstanceId "$instanceId" -Force
+if ($healthSkipped) {
+    $newState | Add-Member NoteProperty InstanceId $prevInstance -Force
+} else {
+    $newState | Add-Member NoteProperty InstanceId "$instanceId" -Force
+}
+Write-Output (Format-CollectorStepLine -Step 'state-write' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('measured={0} watermark={1}' -f $measured, $watermark.Reason))
 Write-CollectorState -State $newState
 
 # Rotation, same discipline as docker-events (size-based, newest N kept,
@@ -353,8 +483,8 @@ if (Test-Path -LiteralPath $LogPath) {
 }
 
 if ($measured) {
-    Write-Output ("[failover-events] ok since={0}({1}) lines={2} failover={3} dropped={4} written={5} skipped={6} instance={7} changed={8} coherence={9} -> next={10}" -f `
-        $sinceUtc, $sinceSource, $pool.Count, $failover.Count, $sel.Dropped, $written, @($new.Skipped).Count, ("$instanceId").Substring(0, [Math]::Min(8, ("$instanceId").Length)), $instanceChanged, $coherence.Verdict, $watermark.SinceUtc)
+    Write-Output ("[failover-events] ok since={0}({1}) lines={2} failover={3} dropped={4} written={5} skipped={6} instance={7} changed={8} coherence={9} -> next={10} t={11}s budget-exhausted={12}" -f `
+        $sinceUtc, $sinceSource, $pool.Count, $failover.Count, $sel.Dropped, $written, @($new.Skipped).Count, ("$instanceId").Substring(0, [Math]::Min(8, ("$instanceId").Length)), $instanceChanged, $coherence.Verdict, $watermark.SinceUtc, (Get-CollectorElapsedSec).ToString('0.0', $Invariant), $budgetExhausted)
     exit 0
 }
 # A failed invocation OR an incoherent window is NOT a measurement: the
@@ -362,5 +492,5 @@ if ($measured) {
 # scheduler sees a non-zero exit. The stale-segment verdict is FATAL (never
 # swallowed): a "measured" tick built on the previous rotation's segment is
 # strictly worse than a held one — it certifies a window nobody read.
-Write-Output ("[failover-events] NOT MEASURED — watermark held ({0}); coherence={1}; docker said: {2}; probe said: {3}" -f $watermark.Reason, $coherence.Verdict, $res.Reason, $coherence.Reason)
+Write-Output ("[failover-events] NOT MEASURED — watermark held ({0}); coherence={1}; docker said: {2}; probe said: {3}; t={4}s budget-exhausted={5}" -f $watermark.Reason, $coherence.Verdict, $res.Reason, $coherence.Reason, (Get-CollectorElapsedSec).ToString('0.0', $Invariant), $budgetExhausted)
 exit 1
