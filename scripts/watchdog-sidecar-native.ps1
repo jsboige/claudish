@@ -126,6 +126,41 @@ function Get-SidecarProcesses {
 }
 
 function Test-SidecarHealth {
+    <#
+        LIVENESS, not "serving" (#1273 point 3 -- the same defect #1263 fixed
+        on the container healthcheck, one layer down).
+
+        /health answers 503 "stalled" while a stream is in flight without
+        progress, and that body IS the proxy's own health document. The old
+        reader tested `StatusCode -eq 200`, so a live sidecar mid-answer read
+        as KO; three such ticks in a row and the watchdog killed it -- with
+        every stream in flight. A stalled 503 is ordinary on a NOMINAL relay
+        (the 238 s TTFT #1265 recorded against a 180 s stall threshold).
+
+        A 200 stays an answer, unchanged: the watchdog only needs liveness
+        there, and parsing a 200 body would turn a proxy that answers 200 with
+        anything else from alive to dead. The health-document requirement
+        applies to the NON-2xx branch only -- a 503 from some other listener on
+        that port is not our sidecar.
+
+        WHERE THE 503 BODY IS -- the #1270 measurement, reproduced on this
+        seat (pwsh 7.7.0 / Windows PowerShell 5.1.26100, one property per
+        request so the order of reading cannot decide the answer):
+          $_.ErrorDetails.Message          the body on BOTH interpreters
+          $_.Exception.Response.Content    pwsh 7: DISPOSED (reading throws)
+          .GetResponseStream()             5.1: already consumed, 0 chars
+        ONE code path, no branch per interpreter (#1270's lesson: a
+        per-interpreter fallback pins a synthetic shape).
+
+        The duplication with Get-ClaudishProxyHealth (claudish-drain.ps1) is
+        FORCED by the deployment model, not an oversight: both scripts deploy
+        as single-file copies into <ClaudishHome> (the scheduled task points at
+        the copy), and the drain has top-level entry code ending in `exit`, so
+        it cannot be dot-sourced into this one. If the shape changes there, it
+        changes here -- the tests pin both.
+
+        Never throws. No answer (refused, timeout, empty body) = KO.
+    #>
     # 127.0.0.1 named explicitly, never `localhost`: the sidecar binds 127.0.0.1
     # only (launcher --host), and a name that resolves ::1 first could probe a
     # family nothing listens on and report a healthy sidecar down.
@@ -133,7 +168,22 @@ function Test-SidecarHealth {
     try {
         $r = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/health" -TimeoutSec $TimeoutSec -UseBasicParsing
         return ($r.StatusCode -eq 200)
-    } catch { return $false }
+    } catch {
+        # A non-2xx status lands here: the answer exists, the cmdlet refused to
+        # return it. A refused port or a timeout lands here too, with no health
+        # document to read -- pinned by outcome below, not by mechanism.
+        $body = $null
+        if ($null -ne $_.ErrorDetails) { $body = $_.ErrorDetails.Message }
+        if ([string]::IsNullOrWhiteSpace([string]$body)) { return $false }
+        try {
+            $j = $body | ConvertFrom-Json
+            if ($null -eq $j) { return $false }
+            # Same discriminator as Get-ClaudishProxyHealth: the property, not
+            # its value -- liveness does not care how many streams are in
+            # flight, only that this is the proxy's document.
+            return ($null -ne $j.PSObject.Properties['activeStreams'])
+        } catch { return $false }
+    }
 }
 
 function Get-NativeWatchdogDecision {
