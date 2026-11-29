@@ -22,6 +22,11 @@ Three rules this reader enforces, each one a mistake already made:
    fresh container is covered from its birth only: measured, the 27/11 row of
    the AC 5 corpus starts at 21:38:00Z (the hub recreate that ran #1227), so
    27/11 is `partial`, never `closed`. A day read before 24:00Z is not a day.
+   The start is covered when the day's first line is within 5 min of 00:00Z.
+   The end is covered when the day's last line is within 5 min of 24:00Z, OR
+   when the next line of the corpus is less than `--gap-minutes` later (the
+   journal was there, merely idle). The last day of a corpus is never covered
+   at its end unless its last line closes the day.
 2. **A hole is named.** A drained recreate cuts the journal: the 28/11 row of
    the AC 5 corpus has a 5 h 06 gap (05:18:39Z -> 10:24:47Z). A day with a gap
    over `--gap-minutes` is `holed` (default 60 min, measured: the largest
@@ -29,6 +34,12 @@ Three rules this reader enforces, each one a mistake already made:
    comparable with a closed day's. A gap is a LOSS until proven otherwise —
    the reader names it with both bounds, the operator judges it. A day that is
    both short of its edges and cut inside reads `partial+holed`.
+   The gaps are read over the WHOLE sorted corpus, not inside each day: a
+   recreate at night (the very case of the 28/11 row) leaves a hole that
+   crosses midnight, and a per-day count would lose it twice — the last hours
+   of one day, the first hours of the next. Each gap is charged to the day(s)
+   it overlaps, cut at midnight, so a hole from 22:00Z to 03:00Z reads as
+   22:00Z -> 24:00Z on the first day and 00:00Z -> 03:00Z on the next.
 3. **The ratio is not a failure rate.** A refused request writes NO `[ttft]`
    line, so it is absent from the denominator: the printed number is refusals
    per 100 requests that reached a first event. It can exceed 100.
@@ -77,6 +88,10 @@ WALL_STATUS = "429"
 WALL_BYTES_OUT = "96"
 
 DEFAULT_GAP_MINUTES = 60
+
+# The slack at a day's edges: the journal was writing "at" the edge when its
+# line is this close to it.
+EDGE_SLACK_MINUTES = 5
 
 
 def _err(msg):
@@ -159,23 +174,53 @@ def scan(lines):
                 row["refusal_429_96"] += 1
             else:
                 row["other_refusals"] += 1
+    # The gaps are read over the WHOLE sorted corpus, not inside each day:
+    # a journal is not guaranteed to be ordered (a container recreated writes a
+    # new life after the old one), and a hole that crosses midnight belongs to
+    # BOTH days -- read per day, it disappears twice (the last hours of one
+    # day, the first hours of the next).
+    corpus = sorted(stamp for row in rows.values() for stamp in row.pop("stamps"))
     for row in rows.values():
-        stamps = sorted(row.pop("stamps"))
-        row["first"] = stamps[0] if stamps else None
-        row["last"] = stamps[-1] if stamps else None
+        row["first"] = None
+        row["last"] = None
         row["max_gap_s"] = 0.0
         row["max_gap_at"] = None
         row["gap_after"] = None
-        for before, after in zip(stamps, stamps[1:]):
-            gap = (after - before).total_seconds()
-            if gap > row["max_gap_s"]:
-                row["max_gap_s"] = gap
-                row["max_gap_at"] = before
-                row["gap_after"] = after
+        row["gap_leaving_s"] = None
+    for stamp in corpus:
+        row = rows[stamp.strftime("%Y-%m-%d")]
+        if row["first"] is None or stamp < row["first"]:
+            row["first"] = stamp
+        if row["last"] is None or stamp > row["last"]:
+            row["last"] = stamp
+    # Each inter-record gap is charged to the day(s) it overlaps, CUT AT
+    # MIDNIGHT: a hole from 22:00Z to 03:00Z is 22:00Z -> 24:00Z for the first
+    # day and 00:00Z -> 03:00Z for the next, and each day names its own piece
+    # with both bounds.
+    for before, after in zip(corpus, corpus[1:]):
+        cursor = before
+        while cursor < after:
+            day = cursor.strftime("%Y-%m-%d")
+            _, day_end = day_bounds(day)
+            piece_end = min(after, day_end)
+            seconds = (piece_end - cursor).total_seconds()
+            row = rows.get(day)
+            if row is not None and seconds > row["max_gap_s"]:
+                row["max_gap_s"] = seconds
+                row["max_gap_at"] = cursor
+                row["gap_after"] = piece_end
+            cursor = piece_end
+    # The gap LEAVING a day: from its last line to the next line of the
+    # corpus (a later day). It certifies the day's end when it is under the
+    # hole threshold: the journal was there, merely idle.
+    for index, stamp in enumerate(corpus):
+        row = rows[stamp.strftime("%Y-%m-%d")]
+        if row["last"] == stamp and index + 1 < len(corpus):
+            row["gap_leaving_s"] = (corpus[index + 1] - stamp).total_seconds()
     return rows, control
 
 
-def verdict_for(day, row, now, gap_minutes, corpus_days=()):
+def verdict_for(day, row, now, gap_minutes):
     """`closed`, `open`, `holed`, `partial` or `partial+holed`.
 
     A day can be short of its edges AND cut inside: the two facts are kept
@@ -185,18 +230,26 @@ def verdict_for(day, row, now, gap_minutes, corpus_days=()):
 
     Coverage is a property of the CORPUS, not of the day alone:
 
-    * the start is covered when the day's first line is within 5 min of the
-      day's start (the journal was already writing when the day began);
-    * the end is covered when the corpus carries a LATER day: the journal was
-      still writing after midnight, so the day's tail was read. The last day of
-      a corpus is never covered at its end -- it is the day in progress, or its
-      end was never read.
+    * the start is covered when the day's first line is within the slack of
+      the day's start (the journal was already writing when the day began);
+    * the end is covered when the day's last line is within the slack of the
+      day's end, OR when the gap leaving the day (its last line -> the next
+      line of the corpus) is under `gap_minutes`: the journal was there,
+      merely idle. A later day existing is NOT enough: a 5 h hole from 22:00Z
+      to 03:00Z leaves a later day, and the day before is still cut. The last
+      day of a corpus has no gap leaving it -- it is covered at its end only
+      when its last line closes the day.
     """
     start, end = day_bounds(day)
-    start_covered = row["first"] is not None and (
-        row["first"] <= start + dt.timedelta(minutes=5)
+    slack = dt.timedelta(minutes=EDGE_SLACK_MINUTES)
+    start_covered = row["first"] is not None and row["first"] <= start + slack
+    end_covered = row["last"] is not None and (
+        row["last"] >= end - slack
+        or (
+            row["gap_leaving_s"] is not None
+            and row["gap_leaving_s"] < gap_minutes * 60
+        )
     )
-    end_covered = any(other > day for other in corpus_days)
     coverage_full = start_covered and end_covered
     gap_min = row["max_gap_s"] / 60.0
     holed = gap_min > gap_minutes
@@ -223,7 +276,6 @@ def verdict_for(day, row, now, gap_minutes, corpus_days=()):
 
 def render(rows, control, now, gap_minutes, path):
     out = []
-    corpus_days = tuple(rows)
     out.append(
         "sidecar-refusal-series: input=%s days=%d looks=%d parsed=%d unparsed=%d"
         % (path, len(rows), control["looks"], control["parsed"], control["unparsed"])
@@ -233,7 +285,7 @@ def render(rows, control, now, gap_minutes, path):
     )
     for day in sorted(rows):
         row = rows[day]
-        v = verdict_for(day, row, now, gap_minutes, corpus_days)
+        v = verdict_for(day, row, now, gap_minutes)
         ratio = (
             100.0 * row["refusal_429_96"] / row["ttft"] if row["ttft"] else float("nan")
         )
@@ -263,18 +315,19 @@ def render(rows, control, now, gap_minutes, path):
     out.append(
         "(only a `closed` row's ratio is comparable with another closed row; "
         "`open` = the day is not over, `holed` = a gap over %d min, "
-        "`partial` = the corpus does not cover the whole day, "
-        "`+holed` = both facts)" % gap_minutes
+        "`partial` = the corpus does not cover the whole day (its start: no line "
+        "within %d min of 00:00Z; its end: no line within %d min of 24:00Z and "
+        "no later line within %d min), "
+        "`+holed` = both facts)" % (gap_minutes, EDGE_SLACK_MINUTES, EDGE_SLACK_MINUTES, gap_minutes)
     )
     return "\n".join(out)
 
 
 def as_json(rows, control, now, gap_minutes):
-    corpus_days = tuple(rows)
     days = []
     for day in sorted(rows):
         row = rows[day]
-        v = verdict_for(day, row, now, gap_minutes, corpus_days)
+        v = verdict_for(day, row, now, gap_minutes)
         days.append(
             {
                 "day": day,
@@ -298,6 +351,11 @@ def as_json(rows, control, now, gap_minutes):
                 "max_gap_minutes": v["gap_minutes"],
                 "max_gap_from": row["max_gap_at"].isoformat() if row["max_gap_at"] else None,
                 "max_gap_to": row["gap_after"].isoformat() if row["gap_after"] else None,
+                "gap_leaving_minutes": (
+                    round(row["gap_leaving_s"] / 60.0, 1)
+                    if row["gap_leaving_s"] is not None
+                    else None
+                ),
                 "shapes": dict(row["shapes"]),
             }
         )

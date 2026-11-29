@@ -15,6 +15,12 @@ cycle for #445. The hand count had three ways of being wrong, each pinned here:
    - a day the container's journal starts in the middle of is `partial`
      (the journal starts at the FIRST LIFE OF THE IMAGE, not at `StartedAt`);
    - a day cut by a drained recreate is `holed`, and the gap is NAMED;
+   - the gaps are read over the WHOLE sorted corpus and charged to the day(s)
+     they overlap, cut at midnight: a hole across midnight is named on both
+     days, and the day before it is never `closed`;
+   - the end of a day is covered when its last line is within the slack of
+     midnight OR the gap leaving the day is under the hole threshold (the
+     journal was there, merely idle). A later day existing is NOT enough.
 4. the ratio is refusals per 100 requests that reached a first event, so it can
    exceed 100: a refused request writes NO `[ttft]` line;
 5. the AUTONOMOUS transitions are NOT counted here (that table is
@@ -210,6 +216,121 @@ def test_the_hole_threshold_is_a_flag():
     assert rc == 0, out
     row = [l for l in out.splitlines() if l.startswith("2026-11-28")][0]
     assert row.split("|")[1].strip() != "holed", row
+
+
+# 3b. A hole that crosses midnight: the corpus is read whole, and each day is
+# charged the part of the gap it overlaps, cut at midnight.
+
+def test_a_hole_that_spans_midnight_is_charged_to_both_days():
+    # 26/11 writes until 21:59:00Z, the journal is gone (a recreate at night),
+    # and it comes back at 03:00:00Z on 27/11: 5 h 01 across midnight.
+    lines = [
+        _ttft("2026-11-26T%02d:%02d:00.000000000Z" % (h, m))
+        for h in range(22)
+        for m in (0, 10, 20, 30, 40, 50)
+    ]
+    lines.append(_ttft("2026-11-26T21:59:00.000000000Z"))
+    lines += [
+        _ttft("2026-11-27T%02d:%02d:00.000000000Z" % (h, m))
+        for h in range(3, 24)
+        for m in (0, 10, 20, 30, 40, 50)
+    ]
+    lines.append(_ttft("2026-11-27T23:50:00.000000000Z"))
+    lines.append(_ttft("2026-11-28T00:05:00.000000000Z"))
+    path = _log(lines)
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-29T00:00:00Z", "--json"])
+    assert rc == 0, out
+    doc = json.loads(out)
+    first = [d for d in doc["days"] if d["day"] == "2026-11-26"][0]
+    second = [d for d in doc["days"] if d["day"] == "2026-11-27"][0]
+    # 26/11 is NOT closed: its tail is cut by a hole that crosses midnight.
+    assert first["verdict"] != "closed", first
+    assert first["holed"] is True, first
+    assert first["comparable"] is False, first
+    # The hole is named with BOTH bounds, on each side of the midnight.
+    assert first["max_gap_from"] == "2026-11-26T21:59:00+00:00", first
+    assert first["max_gap_to"] == "2026-11-27T00:00:00+00:00", first
+    assert second["max_gap_from"] == "2026-11-27T00:00:00+00:00", second
+    assert second["max_gap_to"] == "2026-11-27T03:00:00+00:00", second
+    assert second["holed"] is True, second
+    # 26/11's end is NOT certified (the gap leaving it is 5 h 01), while 27/11's
+    # IS (the next line is 15 min later: the journal was there, merely idle).
+    assert first["end_covered"] is False, first
+    assert second["end_covered"] is True, second
+    assert first["gap_leaving_minutes"] == 301.0, first
+    assert second["gap_leaving_minutes"] == 15.0, second
+
+
+def test_a_day_whose_next_line_is_far_is_not_covered_at_its_end():
+    # A later day existing is NOT enough: the day is cut when the gap LEAVING
+    # it is over the threshold (here 28/11 has no line at all).
+    lines = [
+        _ttft("2026-11-26T%02d:%02d:00.000000000Z" % (h, m))
+        for h in range(24)
+        for m in (0, 10, 20, 30, 40, 50)
+    ]
+    lines.append(_ttft("2026-11-29T00:05:00.000000000Z"))
+    path = _log(lines)
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-30T00:00:00Z", "--json"])
+    assert rc == 0, out
+    doc = json.loads(out)
+    day = [d for d in doc["days"] if d["day"] == "2026-11-26"][0]
+    assert day["start_covered"] is True, day
+    assert day["end_covered"] is False, day
+    assert day["verdict"] == "partial", day
+
+
+# 3c. The three surviving mutants of the review.
+
+def test_an_out_of_order_dump_is_sorted_before_the_gaps_are_read():
+    # Two lives of a container, dumped out of order: the real gap is
+    # 10:30 -> 16:00 (5 h 30), the file order would read 10:00 -> 16:00.
+    lines = [
+        _ttft("2026-11-28T10:00:00.000000000Z"),
+        _ttft("2026-11-28T16:00:00.000000000Z"),
+        _ttft("2026-11-28T10:30:00.000000000Z"),
+    ]
+    path = _log(lines)
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-29T00:00:00Z", "--json"])
+    assert rc == 0, out
+    doc = json.loads(out)
+    day = [d for d in doc["days"] if d["day"] == "2026-11-28"][0]
+    assert day["max_gap_from"] == "2026-11-28T10:30:00+00:00", day
+    assert day["max_gap_to"] == "2026-11-28T16:00:00+00:00", day
+    assert day["max_gap_minutes"] == 330.0, day
+
+
+def test_a_429_with_another_body_size_is_counted_apart():
+    # A 429 whose body is not 96 bytes is not the wall shape: it is counted
+    # apart, never folded into the wall count.
+    line = (
+        "2026-11-28T16:02:29.000000000Z [claudish] [relay] upstream-nonok "
+        "status=429 route=/v1/messages bytes_in=117 bytes_out=412"
+    )
+    path = _log([line, _ttft("2026-11-28T16:02:30.000000000Z")])
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-29T00:00:00Z"])
+    assert rc == 0, out
+    row = [l for l in out.splitlines() if l.startswith("2026-11-28")][0]
+    cells = [c.strip() for c in row.split("|")]
+    assert cells[6] == "1", row
+    assert cells[7] == "0", row
+    assert cells[8] == "1", row
+
+
+def test_a_day_whose_first_line_is_six_minutes_late_is_partial():
+    # The start slack is 5 min: a journal that starts at 00:06 has lost the
+    # first six minutes of the day, and the day is not comparable.
+    lines = [
+        _ttft("2026-11-27T%02d:%02d:00.000000000Z" % (h, m))
+        for h in range(24)
+        for m in (6, 16, 26, 36, 46, 56)
+    ]
+    lines.append(_ttft("2026-11-28T00:05:00.000000000Z"))
+    path = _log(lines)
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-29T00:00:00Z"])
+    assert rc == 0, out
+    row = [l for l in out.splitlines() if l.startswith("2026-11-27")][0]
+    assert row.split("|")[1].strip() == "partial", row
 
 
 # 4. The ratio is not a failure rate.
