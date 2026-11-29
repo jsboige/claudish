@@ -26,7 +26,11 @@ cycle for #445. The hand count had three ways of being wrong, each pinned here:
 5. the AUTONOMOUS transitions are NOT counted here (that table is
    `relay-episodes.py`, PR #1255) and the word never appears in the output;
 6. an unparsed refusal line is counted on the control line, never dropped;
-7. the exit contract: 0 table, 1 input unreadable, 2 bad argument.
+7. the exit contract: 0 table, 1 input unreadable, 2 bad argument;
+8. a day with NO line at all, between two days of the corpus, is `absent`:
+   it gets a row of its own, it carries no ratio, and the whole day is named
+   as the hole (1440 min, with both bounds). A day outside the corpus extent
+   gets no row at all.
 
 Run standalone:   python scripts/tests/test_sidecar_refusal_series.py
 Or under pytest:  pytest scripts/tests/test_sidecar_refusal_series.py
@@ -71,6 +75,15 @@ FALLBACK_SUFFIX = (
 
 def _ttft(ts):
     return "%s  [ttft] anthropic model=claude-sonnet-5-5 reqN=1 headers=10ms" % ts
+
+
+def _whole_day(day):
+    """One line every ten minutes of a UTC day."""
+    return [
+        _ttft("%sT%02d:%02d:00.000000000Z" % (day, h, m))
+        for h in range(24)
+        for m in (0, 10, 20, 30, 40, 50)
+    ]
 
 
 def _log(lines):
@@ -333,6 +346,106 @@ def test_a_day_whose_first_line_is_six_minutes_late_is_partial():
     assert row.split("|")[1].strip() == "partial", row
 
 
+# 3d. A day with no line at all is named `absent`.
+
+def test_a_day_with_no_line_at_all_is_printed_absent_and_without_a_ratio():
+    # The corpus writes on the 26/11 and on the 28/11: the 27/11 says nothing,
+    # and the table must say so instead of jumping from one row to the other.
+    lines = _whole_day("2026-11-26") + _whole_day("2026-11-28")
+    lines.append(_ttft("2026-11-29T00:05:00.000000000Z"))
+    path = _log(lines)
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-30T00:00:00Z"])
+    assert rc == 0, out
+    days = [l[:10] for l in out.splitlines() if l.startswith("2026-11-")]
+    assert days == ["2026-11-26", "2026-11-27", "2026-11-28", "2026-11-29"], out
+    row = [l for l in out.splitlines() if l.startswith("2026-11-27")][0]
+    cells = [c.strip() for c in row.split("|")]
+    # day | verdict | first | last | lines | [ttft] | refusals | 429/96 | other
+    #      | ratio | [Request] | max gap min
+    assert cells[1] == "absent", row
+    assert cells[2] == "-", row
+    assert cells[3] == "-", row
+    assert cells[4] == "0", row
+    assert cells[5] == "0", row
+    assert cells[9] == "n/a", row
+    # the whole day IS the hole
+    assert cells[11] == "1440", row
+    # the day before it is cut by that hole: it is never `closed`
+    before = [l for l in out.splitlines() if l.startswith("2026-11-26")][0]
+    assert before.split("|")[1].strip() != "closed", before
+    head = out.splitlines()[0]
+    assert "days=4" in head and "absent=1" in head, head
+
+
+def test_an_absent_day_carries_no_measurement_and_names_the_whole_day_as_a_hole():
+    lines = _whole_day("2026-11-26") + _whole_day("2026-11-28")
+    lines.append(_ttft("2026-11-29T00:05:00.000000000Z"))
+    path = _log(lines)
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-30T00:00:00Z", "--json"])
+    assert rc == 0, out
+    doc = json.loads(out)
+    day = [d for d in doc["days"] if d["day"] == "2026-11-27"][0]
+    assert day["absent"] is True, day
+    assert day["verdict"] == "absent", day
+    assert day["comparable"] is False, day
+    assert day["lines"] == 0, day
+    assert day["ttft"] == 0, day
+    assert day["refusals"] == 0, day
+    assert day["per_100_ttft"] is None, day
+    assert day["first"] is None and day["last"] is None, day
+    # the hole is named with BOTH bounds, and it is the whole day
+    assert day["max_gap_minutes"] == 1440.0, day
+    assert day["max_gap_from"] == "2026-11-27T00:00:00+00:00", day
+    assert day["max_gap_to"] == "2026-11-28T00:00:00+00:00", day
+    # the neighbours are not absent: they carry their own piece of the hole
+    before = [d for d in doc["days"] if d["day"] == "2026-11-26"][0]
+    after = [d for d in doc["days"] if d["day"] == "2026-11-28"][0]
+    assert before["absent"] is False, before
+    assert after["absent"] is False, after
+    assert before["gap_leaving_minutes"] == 1450.0, before
+
+
+def test_two_absent_days_in_a_row_are_named_one_by_one():
+    lines = _whole_day("2026-11-26") + _whole_day("2026-11-29")
+    path = _log(lines)
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-30T00:00:00Z", "--json"])
+    assert rc == 0, out
+    doc = json.loads(out)
+    days = {d["day"]: d for d in doc["days"]}
+    assert "2026-11-27" in days and "2026-11-28" in days, doc["days"]
+    assert days["2026-11-27"]["absent"] is True, days["2026-11-27"]
+    assert days["2026-11-28"]["absent"] is True, days["2026-11-28"]
+    assert days["2026-11-27"]["max_gap_minutes"] == 1440.0, days["2026-11-27"]
+    assert days["2026-11-28"]["max_gap_minutes"] == 1440.0, days["2026-11-28"]
+    assert days["2026-11-26"]["verdict"] != "closed", days["2026-11-26"]
+    assert days["2026-11-29"]["verdict"] != "closed", days["2026-11-29"]
+
+
+def test_the_days_outside_the_corpus_extent_get_no_row():
+    # Nothing says the journal was meant to be there before the first line or
+    # after the last one: those days get no row, absent or not.
+    path = _log(_whole_day("2026-11-27"))
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-30T00:00:00Z"])
+    assert rc == 0, out
+    days = [l[:10] for l in out.splitlines() if l.startswith("2026-11-")]
+    assert days == ["2026-11-27"], out
+    rc, out, _ = _run(["--log", path, "--since", "2026-11-20",
+                       "--now", "2026-11-30T00:00:00Z"])
+    days = [l[:10] for l in out.splitlines() if l.startswith("2026-11-")]
+    assert days == ["2026-11-27"], out
+
+
+def test_a_filter_that_lands_on_an_absent_day_answers_absent():
+    lines = _whole_day("2026-11-26") + _whole_day("2026-11-28")
+    path = _log(lines)
+    rc, out, _ = _run(["--log", path, "--since", "2026-11-27", "--until", "2026-11-27",
+                       "--now", "2026-11-30T00:00:00Z"])
+    assert rc == 0, out
+    rows = [l for l in out.splitlines() if l.startswith("2026-11-27")]
+    assert len(rows) == 1, out
+    assert rows[0].split("|")[1].strip() == "absent", rows[0]
+
+
 # 4. The ratio is not a failure rate.
 
 def test_the_ratio_can_exceed_a_hundred_and_is_labelled_not_a_failure_rate():
@@ -404,8 +517,8 @@ if __name__ == "__main__":
             try:
                 fn()
                 print("ok   %s" % name)
-            except AssertionError as e:
+            except Exception as e:  # a pin that ERRORS is a red pin, not a crash
                 failures += 1
-                print("FAIL %s: %s" % (name, e))
+                print("FAIL %s: %s: %s" % (name, type(e).__name__, e))
     print("\n%d failure(s)" % failures)
     raise SystemExit(1 if failures else 0)

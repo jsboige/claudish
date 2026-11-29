@@ -43,6 +43,15 @@ Three rules this reader enforces, each one a mistake already made:
 3. **The ratio is not a failure rate.** A refused request writes NO `[ttft]`
    line, so it is absent from the denominator: the printed number is refusals
    per 100 requests that reached a first event. It can exceed 100.
+4. **A day with no line at all is named `absent`.** A corpus that writes on
+   the 26/11 and on the 28/11 says nothing about the 27/11: the table would
+   jump from one row to the other and a reader would take the 26/11 for the
+   previous day of the 28/11. Every day of the corpus extent (from the first
+   day that carries a line to the last one, both included) therefore gets a
+   row, and a day with no line reads `absent`: no ratio, no measurement, the
+   whole day being the hole. A day BEFORE the first or AFTER the last is not
+   in the corpus and gets no row -- nothing says the journal was meant to be
+   there.
 
 The `upstream-nonok` fields are parsed ORDER-INDEPENDENTLY (the kv pairs are
 read as pairs, the order in the line is not assumed): the field order in the
@@ -122,6 +131,44 @@ def day_bounds(day):
     return start, start + dt.timedelta(days=1)
 
 
+def _new_row():
+    """The counts of a day, before any line of it is read."""
+    return {
+        "lines": 0,
+        "ttft": 0,
+        "request": 0,
+        "nonok": 0,
+        "refusal_429_96": 0,
+        "other_refusals": 0,
+        "shapes": Counter(),
+        "stamps": [],
+    }
+
+
+def with_absent_days(rows):
+    """Give a row to every day of the corpus extent that carries no line.
+
+    The extent runs from the first day that has a line to the last one, both
+    included. The row is inserted BEFORE the gaps are charged, so the hole
+    that crosses an absent day is named on it like on its two neighbours (the
+    whole day, 1440 min).
+    """
+    if not rows:
+        return rows
+    out = dict(rows)
+    day = min(rows)
+    last = max(rows)
+    while day <= last:
+        if day not in out:
+            row = _new_row()
+            row.pop("stamps", None)
+            out[day] = row
+        day = (
+            dt.datetime.strptime(day, "%Y-%m-%d") + dt.timedelta(days=1)
+        ).strftime("%Y-%m-%d")
+    return out
+
+
 def scan(lines):
     """Read the journal. Returns (rows, control).
 
@@ -134,18 +181,7 @@ def scan(lines):
     out-of-order pair would otherwise read as a negative gap and hide the real
     one.
     """
-    rows = defaultdict(
-        lambda: {
-            "lines": 0,
-            "ttft": 0,
-            "request": 0,
-            "nonok": 0,
-            "refusal_429_96": 0,
-            "other_refusals": 0,
-            "shapes": Counter(),
-            "stamps": [],
-        }
-    )
+    rows = defaultdict(_new_row)
     control = {"looks": 0, "parsed": 0, "unparsed": 0}
     for line in lines:
         stamp = parse_ts(line)
@@ -180,6 +216,9 @@ def scan(lines):
     # BOTH days -- read per day, it disappears twice (the last hours of one
     # day, the first hours of the next).
     corpus = sorted(stamp for row in rows.values() for stamp in row.pop("stamps"))
+    # A day with NO line at all gets its row BEFORE the gaps are charged: the
+    # hole that crosses it is then named on it like on its two neighbours.
+    rows = with_absent_days(rows)
     for row in rows.values():
         row["first"] = None
         row["last"] = None
@@ -221,12 +260,17 @@ def scan(lines):
 
 
 def verdict_for(day, row, now, gap_minutes):
-    """`closed`, `open`, `holed`, `partial` or `partial+holed`.
+    """`closed`, `open`, `holed`, `partial`, `partial+holed` or `absent`.
 
     A day can be short of its edges AND cut inside: the two facts are kept
     (`partial+holed`), because dropping one of them would let a reader call a
     cut day "partial" and compare its ratio with a closed day's. A day still
     running is `open`, and `open+holed` when it is cut as well.
+
+    A day with NO line at all is `absent`: nothing was measured on it, so it
+    carries no ratio and it is not comparable with anything. It is not
+    `partial` (a day the corpus starts inside HAS lines) and not `holed` alone
+    (a hole is read between two lines): the whole day IS the hole.
 
     Coverage is a property of the CORPUS, not of the day alone:
 
@@ -240,6 +284,17 @@ def verdict_for(day, row, now, gap_minutes):
       day of a corpus has no gap leaving it -- it is covered at its end only
       when its last line closes the day.
     """
+    if row["lines"] == 0:
+        return {
+            "verdict": "absent",
+            "absent": True,
+            "coverage_full": False,
+            "start_covered": False,
+            "end_covered": False,
+            "holed": True,
+            "gap_minutes": round(row["max_gap_s"] / 60.0, 1),
+            "comparable": False,
+        }
     start, end = day_bounds(day)
     slack = dt.timedelta(minutes=EDGE_SLACK_MINUTES)
     start_covered = row["first"] is not None and row["first"] <= start + slack
@@ -265,6 +320,7 @@ def verdict_for(day, row, now, gap_minutes):
         verdict = "closed"
     return {
         "verdict": verdict,
+        "absent": False,
         "coverage_full": coverage_full,
         "start_covered": start_covered,
         "end_covered": end_covered,
@@ -276,9 +332,10 @@ def verdict_for(day, row, now, gap_minutes):
 
 def render(rows, control, now, gap_minutes, path):
     out = []
+    absent = sum(1 for row in rows.values() if row["lines"] == 0)
     out.append(
-        "sidecar-refusal-series: input=%s days=%d looks=%d parsed=%d unparsed=%d"
-        % (path, len(rows), control["looks"], control["parsed"], control["unparsed"])
+        "sidecar-refusal-series: input=%s days=%d absent=%d looks=%d parsed=%d unparsed=%d"
+        % (path, len(rows), absent, control["looks"], control["parsed"], control["unparsed"])
     )
     out.append(
         "day (UTC) | verdict | first | last | lines | [ttft] | refusals | 429/96 | other | per 100 [ttft] | [Request] | max gap min"
@@ -318,7 +375,9 @@ def render(rows, control, now, gap_minutes, path):
         "`partial` = the corpus does not cover the whole day (its start: no line "
         "within %d min of 00:00Z; its end: no line within %d min of 24:00Z and "
         "no later line within %d min), "
-        "`+holed` = both facts)" % (gap_minutes, EDGE_SLACK_MINUTES, EDGE_SLACK_MINUTES, gap_minutes)
+        "`+holed` = both facts, "
+        "`absent` = no line at all that day, between two days of the corpus: "
+        "the whole day is the hole and no ratio is printed)" % (gap_minutes, EDGE_SLACK_MINUTES, EDGE_SLACK_MINUTES, gap_minutes)
     )
     return "\n".join(out)
 
@@ -332,6 +391,7 @@ def as_json(rows, control, now, gap_minutes):
             {
                 "day": day,
                 "verdict": v["verdict"],
+                "absent": v["absent"],
                 "comparable": v["comparable"],
                 "coverage_full": v["coverage_full"],
                 "start_covered": v["start_covered"],
