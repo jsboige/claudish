@@ -1947,20 +1947,29 @@ Add-Content -LiteralPath $WatchLog -Value "bound:[$MustBeInt]"
     lives in claudish-drain.ps1 right before the first stream probe.
 
     HOW THE STREAM STUB WORKS: the suite dot-sourced the drain script, so
-    Get-ClaudishActiveStreams is a session function this Describe shadows
-    for its lifetime (captured and restored in AfterAll — the REST of the
-    suite relies on the real one returning $null against unroutable URLs,
-    a leaked number-returning stub would break every "no signal" path).
+    Get-ClaudishProxyHealth is a session function this Describe shadows
+    for its lifetime (#1265: ONE reader, both counters from one body --
+    before it, the stub shadowed Get-ClaudishActiveStreams). It is
+    captured and restored in AfterAll — the REST of the suite relies on the
+    real one returning $null against unroutable URLs, a leaked
+    number-returning stub would break every "no signal" path.
     The stub pops values from a script-scoped series: first call = the
     pre-loop sample, then one per poll, then the decision->action probe;
     an exhausted series answers $null ("no signal"), which every consumer
-    already handles. Each It re-arms its own series.
+    already handles. Each It re-arms its own series. The popped value is
+    the stream count; the pending count is 0 (the old two-reader stub
+    never served a pending count either).
 #>
 Describe 'Invoke-ClaudishDrainedRestart — observe clamp, the quietest phase gets a window (#925)' {
     BeforeAll {
-        $script:OrigStreamsProbe = (Get-Command Get-ClaudishActiveStreams).ScriptBlock
+        # #1265 — the loop now reads ONE function (Get-ClaudishProxyHealth:
+        # one /health call, both counters from the same body), so this stub
+        # shadows THAT one. The series is consumed exactly as before: one
+        # value per read (initial, one per poll, the decision->action probe,
+        # the post-restart probe).
+        $script:OrigHealthProbe = (Get-Command Get-ClaudishProxyHealth).ScriptBlock
         $script:StreamSeries = @()
-        function Get-ClaudishActiveStreams {
+        function Get-ClaudishProxyHealth {
             param([string]$Url = $ProxyUrl)
             if ($script:StreamSeries.Count -gt 0) {
                 $v = $script:StreamSeries[0]
@@ -1969,7 +1978,7 @@ Describe 'Invoke-ClaudishDrainedRestart — observe clamp, the quietest phase ge
                 } else {
                     $script:StreamSeries = @()
                 }
-                return $v
+                return [pscustomobject]@{ ActiveStreams = $v; PendingRequests = 0; Status = 'ok' }
             }
             return $null
         }
@@ -1979,7 +1988,7 @@ Describe 'Invoke-ClaudishDrainedRestart — observe clamp, the quietest phase ge
         }
     }
     AfterAll {
-        Set-Item -Path Function:\Get-ClaudishActiveStreams -Value $script:OrigStreamsProbe
+        Set-Item -Path Function:\Get-ClaudishProxyHealth -Value $script:OrigHealthProbe
     }
 
     It 'MaxWait == ObserveSec: the clamp fires, and the restart lands on the post-observe DIP, not at the cap (AC2)' {
@@ -2076,38 +2085,36 @@ Describe 'Invoke-ClaudishDrainedRestart — observe clamp, the quietest phase ge
 #>
 Describe 'the drain reads pendingRequests: the true zero is both counters (#1262)' {
     BeforeAll {
-        $script:OrigActiveProbe1262 = (Get-Command Get-ClaudishActiveStreams).ScriptBlock
-        $script:OrigPendingProbe1262 = (Get-Command Get-ClaudishPendingRequests).ScriptBlock
+        # #1265 — one reader for both counters: the stub shadows
+        # Get-ClaudishProxyHealth and answers with BOTH counters, the way a
+        # real /health body does. The two series keep their own pop order.
+        $script:OrigHealthProbe1262 = (Get-Command Get-ClaudishProxyHealth).ScriptBlock
         $script:ActiveConst1262 = 0
         $script:ActiveSeries1262 = @()
         $script:PendingConst1262 = 0
         $script:PendingSeries1262 = @()
 
-        function Get-ClaudishActiveStreams {
+        function Get-ClaudishProxyHealth {
             param([string]$Url = $ProxyUrl)
+            $a = $script:ActiveConst1262
             if ($script:ActiveSeries1262.Count -gt 0) {
-                $v = $script:ActiveSeries1262[0]
+                $a = $script:ActiveSeries1262[0]
                 if ($script:ActiveSeries1262.Count -gt 1) {
                     $script:ActiveSeries1262 = $script:ActiveSeries1262[1..($script:ActiveSeries1262.Count - 1)]
                 } else {
                     $script:ActiveSeries1262 = @()
                 }
-                return $v
             }
-            return $script:ActiveConst1262
-        }
-        function Get-ClaudishPendingRequests {
-            param([string]$Url = $ProxyUrl)
+            $p = $script:PendingConst1262
             if ($script:PendingSeries1262.Count -gt 0) {
-                $v = $script:PendingSeries1262[0]
+                $p = $script:PendingSeries1262[0]
                 if ($script:PendingSeries1262.Count -gt 1) {
                     $script:PendingSeries1262 = $script:PendingSeries1262[1..($script:PendingSeries1262.Count - 1)]
                 } else {
                     $script:PendingSeries1262 = @()
                 }
-                return $v
             }
-            return $script:PendingConst1262
+            return [pscustomobject]@{ ActiveStreams = $a; PendingRequests = $p; Status = 'ok' }
         }
         function Reset-PendingFixture1262 {
             Reset-DrainFixture
@@ -2115,8 +2122,7 @@ Describe 'the drain reads pendingRequests: the true zero is both counters (#1262
         }
     }
     AfterAll {
-        Set-Item -Path Function:\Get-ClaudishActiveStreams -Value $script:OrigActiveProbe1262
-        Set-Item -Path Function:\Get-ClaudishPendingRequests -Value $script:OrigPendingProbe1262
+        Set-Item -Path Function:\Get-ClaudishProxyHealth -Value $script:OrigHealthProbe1262
     }
 
     It 'activeStreams 0 + pendingRequests 1: no "0 in flight" claim, the waiting client is named (AC1)' {
@@ -2242,5 +2248,306 @@ Describe 'Get-ClaudishPendingRequests — the reader; an old image is not a regr
     It 'a proxy that cannot answer reads $null (no signal) (AC5)' {
         $n = Get-ClaudishPendingRequests -Url 'http://127.0.0.1:1'
         $n | Should -BeNullOrEmpty
+    }
+}
+
+<#
+    #1265 -- the drain took a 503 "stalled" for a dead proxy.
+
+    /health answers 503 with status "stalled" when a stream is in flight
+    without progress for the stall threshold, and that body carries
+    activeStreams and pendingRequests. Invoke-WebRequest THROWS on every
+    non-2xx status, so both old readers returned $null ("no signal") and
+    the drain logged "no activeStreams signal ... restarting without
+    drain": it restarted UNDRAINED at the one moment streams were KNOWN to
+    be in flight (#1263: a host autoheal cut 6 streams on that same 503).
+    A 503 stalled is ordinary on a NOMINAL relay (TTFT 238 s measured on
+    29/11 against a 180 s stall threshold), not an edge case.
+
+    WHERE THE 503 BODY LIVES -- measured 29/11 on a stub answering 503 +
+    JSON, under pwsh 7.6.10 and Windows PowerShell 5.1.26100, with the
+    order of reading ruled out:
+      $_.ErrorDetails.Message                  = the body, on BOTH interpreters
+      $_.Exception.Response.Content            = DISPOSED on pwsh 7 (reading it throws)
+      $_.Exception.Response.GetResponseStream() = EMPTY on 5.1
+    So ONE code path, no branch per interpreter. The obvious fix -- read
+    .Response, one branch per interpreter -- is measured wrong; it is the
+    mutant M2 of this grain.
+
+    THE FAKE: a /health answering from a SCRIPTED queue of (status, body)
+    pairs, in order, the last one repeating. Its request counter
+    (/__count) is what pins "ONE /health call per turn".
+#>
+Describe 'Get-ClaudishProxyHealth -- one reader, on 200 and on 503 alike (#1265)' {
+    BeforeAll {
+        function Get-FreePort1265 {
+            $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $l.Start()
+            $port = ([System.Net.IPEndPoint]$l.LocalEndpoint).Port
+            $l.Stop()
+            return $port
+        }
+        # $Pairs is a FLAT list (status, body, status, body, ...): an array
+        # literal flattens @(@(503,'a'),@(200,'b')) into one flat array, and
+        # a top-level JSON array is unrolled by ConvertFrom-Json on pwsh 7.
+        # So the pairs are rebuilt here and travel wrapped in an object --
+        # {"q":[[status,body],...]} -- whose .q is an array of arrays on both
+        # interpreters.
+        function ConvertTo-QueueJson1265 {
+            param([object[]]$Pairs)
+            $q = @()
+            for ($i = 0; $i -lt $Pairs.Count; $i += 2) {
+                $q += , @([int]$Pairs[$i], [string]$Pairs[$i + 1])
+            }
+            return ('{"q":' + (ConvertTo-Json -InputObject $q -Compress -Depth 5) + '}')
+        }
+        function New-FakeHealth1265 {
+            param([string]$QueueJson)
+            $port = Get-FreePort1265
+            $job = Start-Job -ScriptBlock {
+                param($queueJson, $port)
+                $queue = $null
+                try { $queue = (ConvertFrom-Json -InputObject $queueJson).q } catch { return }
+                if ($null -eq $queue -or $queue.Count -lt 1) { return }
+                $l = [System.Net.HttpListener]::new()
+                $l.Prefixes.Add("http://127.0.0.1:$port/")
+                try { $l.Start() } catch { return }
+                $count = 0
+                try {
+                    while ($true) {
+                        $ctx = $l.GetContext()
+                        $isStop = $false
+                        # The try is INSIDE the loop: one failed answer must
+                        # not take the listener down for the next request.
+                        try {
+                            $path = $ctx.Request.Url.AbsolutePath
+                            $isStop = ($path -eq '/__stop')
+                            if ($isStop) {
+                                $text = '{"stopping":true}'
+                            } elseif ($path -eq '/__count') {
+                                $text = [string]$count
+                            } else {
+                                $i = $count
+                                if ($i -ge $queue.Count) { $i = $queue.Count - 1 }
+                                $pair = $queue[$i]
+                                $count++
+                                $ctx.Response.StatusCode = [int]$pair[0]
+                                $text = [string]$pair[1]
+                            }
+                            $buf = [System.Text.Encoding]::UTF8.GetBytes($text)
+                            $ctx.Response.ContentType = 'application/json'
+                            $ctx.Response.ContentLength64 = $buf.Length
+                            $ctx.Response.OutputStream.Write($buf, 0, $buf.Length)
+                            $ctx.Response.Close()
+                        } catch { }
+                        if ($isStop) { break }
+                    }
+                } catch { } finally { try { $l.Stop(); $l.Close() } catch { } }
+            } -ArgumentList $QueueJson, $port
+            $url = "http://127.0.0.1:$port"
+            # Readiness on /__count: it answers 200 with every queue shape
+            # (waiting on /health would loop forever on a 503-only queue).
+            $ready = $false
+            for ($i = 0; $i -lt 60; $i++) {
+                try {
+                    $null = Invoke-WebRequest -Uri "$url/__count" -TimeoutSec 2 -UseBasicParsing
+                    $ready = $true
+                    break
+                } catch { Start-Sleep -Milliseconds 100 }
+            }
+            return [pscustomobject]@{ Job = $job; Url = $url; Port = $port; Ready = $ready }
+        }
+        function Remove-FakeHealth1265($fake) {
+            # The COOPERATIVE stop, as in the #306 and #1262 fixtures:
+            # Stop-Job alone costs ~120 s on a job parked in GetContext.
+            try { $null = Invoke-WebRequest -Uri "$($fake.Url)/__stop" -TimeoutSec 3 -UseBasicParsing } catch { }
+            $null = Wait-Job -Job $fake.Job -Timeout 5
+            Stop-Job -Job $fake.Job -ErrorAction SilentlyContinue
+            Remove-Job -Job $fake.Job -Force -ErrorAction SilentlyContinue
+        }
+        function Get-HealthCount1265($fake) {
+            return [int](Invoke-WebRequest -Uri "$($fake.Url)/__count" -TimeoutSec 5 -UseBasicParsing).Content
+        }
+        function Reset-DrainFixture1265 {
+            Reset-DrainFixture
+            [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
+        }
+    }
+
+    It 'A. the reader under test is the script own, not a stub left behind' {
+        (Get-Command Get-ClaudishProxyHealth).ScriptBlock.ToString() | Should -Match 'ErrorDetails'
+    }
+
+    It 'B. a 503 stalled carries both counters: they are READ, not swallowed (AC2)' {
+        $fake = New-FakeHealth1265 -QueueJson (ConvertTo-QueueJson1265 @(503, '{"status":"stalled","activeStreams":2,"pendingRequests":3}'))
+        try {
+            $fake.Ready | Should -BeTrue
+            $h = Get-ClaudishProxyHealth -Url $fake.Url
+            $h | Should -Not -BeNullOrEmpty
+            $h.ActiveStreams | Should -Be 2
+            $h.PendingRequests | Should -Be 3
+            $h.Status | Should -Be 'stalled'
+            # The two thin wrappers answer from the same reader.
+            Get-ClaudishActiveStreams -Url $fake.Url | Should -Be 2
+            Get-ClaudishPendingRequests -Url $fake.Url | Should -Be 3
+            # One /health call per read, whichever wrapper asks.
+            (Get-HealthCount1265 $fake) | Should -Be 3
+        } finally {
+            Remove-FakeHealth1265 $fake
+        }
+    }
+
+    It 'C. a 503 whose body is not JSON is no signal, and no exception escapes (AC4)' {
+        $fake = New-FakeHealth1265 -QueueJson (ConvertTo-QueueJson1265 @(503, '<html><head><title>503 Service Unavailable</title></head><body>Service Unavailable</body></html>'))
+        try {
+            $fake.Ready | Should -BeTrue
+            { Get-ClaudishProxyHealth -Url $fake.Url } | Should -Not -Throw
+            Get-ClaudishProxyHealth -Url $fake.Url | Should -BeNullOrEmpty
+            Get-ClaudishActiveStreams -Url $fake.Url | Should -BeNullOrEmpty
+            Get-ClaudishPendingRequests -Url $fake.Url | Should -BeNullOrEmpty
+        } finally {
+            Remove-FakeHealth1265 $fake
+        }
+    }
+
+    It 'D. a proxy that cannot answer is no signal (AC5)' {
+        { Get-ClaudishProxyHealth -Url 'http://127.0.0.1:1' } | Should -Not -Throw
+        Get-ClaudishProxyHealth -Url 'http://127.0.0.1:1' | Should -BeNullOrEmpty
+    }
+
+    It 'E. activeStreams ABSENT or null is no signal; pendingRequests ABSENT or null is 0 (AC6)' {
+        $fake = New-FakeHealth1265 -QueueJson (ConvertTo-QueueJson1265 @(200, '{"status":"ok"}'))
+        try {
+            $fake.Ready | Should -BeTrue
+            Get-ClaudishProxyHealth -Url $fake.Url | Should -BeNullOrEmpty
+            Get-ClaudishActiveStreams -Url $fake.Url | Should -BeNullOrEmpty
+        } finally {
+            Remove-FakeHealth1265 $fake
+        }
+        $fake = New-FakeHealth1265 -QueueJson (ConvertTo-QueueJson1265 @(200, '{"status":"stalled","activeStreams":null}'))
+        try {
+            $fake.Ready | Should -BeTrue
+            Get-ClaudishProxyHealth -Url $fake.Url | Should -BeNullOrEmpty
+        } finally {
+            Remove-FakeHealth1265 $fake
+        }
+        $fake = New-FakeHealth1265 -QueueJson (ConvertTo-QueueJson1265 @(200, '{"status":"ok","activeStreams":0}'))
+        try {
+            $fake.Ready | Should -BeTrue
+            $h = Get-ClaudishProxyHealth -Url $fake.Url
+            $h | Should -Not -BeNullOrEmpty
+            $h.ActiveStreams | Should -Be 0
+            $h.PendingRequests | Should -Be 0
+            Get-ClaudishPendingRequests -Url $fake.Url | Should -Be 0
+        } finally {
+            Remove-FakeHealth1265 $fake
+        }
+        # The same two answers on a 503: the status is not what decides.
+        $fake = New-FakeHealth1265 -QueueJson (ConvertTo-QueueJson1265 @(503, '{"status":"stalled","activeStreams":3,"pendingRequests":null}'))
+        try {
+            $fake.Ready | Should -BeTrue
+            $h = Get-ClaudishProxyHealth -Url $fake.Url
+            $h | Should -Not -BeNullOrEmpty
+            $h.ActiveStreams | Should -Be 3
+            $h.PendingRequests | Should -Be 0
+        } finally {
+            Remove-FakeHealth1265 $fake
+        }
+    }
+
+    It 'F. a 200 answer reads both counters, as before (control)' {
+        $fake = New-FakeHealth1265 -QueueJson (ConvertTo-QueueJson1265 @(200, '{"status":"ok","activeStreams":4,"pendingRequests":5}'))
+        try {
+            $fake.Ready | Should -BeTrue
+            $h = Get-ClaudishProxyHealth -Url $fake.Url
+            $h.ActiveStreams | Should -Be 4
+            $h.PendingRequests | Should -Be 5
+            $h.Status | Should -Be 'ok'
+        } finally {
+            Remove-FakeHealth1265 $fake
+        }
+    }
+
+    It 'G. on a stalled proxy the drain WAITS for the true zero; it says the stall, never "without drain" (AC3)' {
+        $fake = New-FakeHealth1265 -QueueJson (ConvertTo-QueueJson1265 @(
+            503, '{"status":"stalled","activeStreams":2,"pendingRequests":3}',
+            503, '{"status":"stalled","activeStreams":2,"pendingRequests":3}',
+            200, '{"status":"ok","activeStreams":0,"pendingRequests":0}'))
+        try {
+            $fake.Ready | Should -BeTrue
+            Reset-DrainFixture1265
+            $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1265-stalled' -Url $fake.Url -MaxWait 12 -ObserveSec 30 -PollSec 1
+            $r | Should -BeTrue
+            $log = Get-DrainLogText
+            # The stall is SAID, with both counters.
+            $log | Should -Match 'status=stalled \(activeStreams=2, pendingRequests=3\)'
+            # Said once per drain, not once per poll.
+            ([regex]::Matches($log, 'status=stalled')).Count | Should -Be 1
+            # The 503 was not taken for a dead proxy.
+            $log | Should -Not -Match 'restarting without drain'
+            $log | Should -Not -Match 'no activeStreams signal'
+            $log | Should -Not -Match 'lost the activeStreams signal'
+            # It started from the stalled count and waited for the TRUE zero.
+            $log | Should -Match 'started at 2 stream\(s\), waited [1-9][0-9]*s, 0 in flight'
+            $log | Should -Match 'no client interrupted'
+            $log | Should -Not -Match 'giving up the zero wait'
+            $log | Should -Match 'OUTCOME success'
+        } finally {
+            Remove-FakeHealth1265 $fake
+        }
+    }
+
+    It 'H. the drain reads /health ONCE per turn: both counters leave the same body (AC1)' {
+        $fake = New-FakeHealth1265 -QueueJson (ConvertTo-QueueJson1265 @(200, '{"status":"ok","activeStreams":1,"pendingRequests":0}'))
+        try {
+            $fake.Ready | Should -BeTrue
+            Reset-DrainFixture1265
+            $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1265-one-read' -Url $fake.Url -MaxWait 4 -ObserveSec 8 -PollSec 1
+            $r | Should -BeTrue
+            $log = Get-DrainLogText
+            # One stream that never ends: 1 (initial) + 2 polls (observe
+            # clamped to 2s, the break comes at the top of the third turn)
+            # + 1 decision->action + 1 post-restart = 5 /health calls. With
+            # two readers it was 8: the initial read and every poll paid two
+            # calls, one per counter.
+            (Get-HealthCount1265 $fake) | Should -Be 5
+            $log | Should -Match 'clamping observe to 2s'
+            $log | Should -Match 'restarting at 1 in flight \(quietest seen: 1\)'
+            $log | Should -Match 'OUTCOME success'
+        } finally {
+            Remove-FakeHealth1265 $fake
+        }
+    }
+
+    It 'I. a proxy that cannot answer still restarts undrained, exactly as before' {
+        Reset-DrainFixture1265
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1265-dead' -Url 'http://127.0.0.1:1' -MaxWait 4 -ObserveSec 8 -PollSec 1
+        $r | Should -BeTrue
+        $log = Get-DrainLogText
+        $log | Should -Match 'no activeStreams signal .* restarting without drain'
+        # No wait at all: the fix did not turn a dead proxy into a long one.
+        $log | Should -Not -Match 'waited [0-9]+s'
+        $log | Should -Not -Match 'status=stalled'
+        $log | Should -Match 'OUTCOME success'
+    }
+
+    It 'J. a 503 that carries no JSON mid-drain is "signal lost, proceeding": said, never dressed as a drained restart' {
+        $fake = New-FakeHealth1265 -QueueJson (ConvertTo-QueueJson1265 @(
+            200, '{"status":"ok","activeStreams":2,"pendingRequests":0}',
+            503, '<html><body>Service Unavailable</body></html>'))
+        try {
+            $fake.Ready | Should -BeTrue
+            Reset-DrainFixture1265
+            $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1265-lost' -Url $fake.Url -MaxWait 12 -ObserveSec 30 -PollSec 1
+            $r | Should -BeTrue
+            $log = Get-DrainLogText
+            $log | Should -Match 'lost the activeStreams signal after 1s'
+            $log | Should -Not -Match 'no client interrupted'
+            $log | Should -Not -Match 'quietest seen'
+            $log | Should -Not -Match 'restarting without drain'
+            $log | Should -Match 'OUTCOME success'
+        } finally {
+            Remove-FakeHealth1265 $fake
+        }
     }
 }

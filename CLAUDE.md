@@ -91,6 +91,7 @@ The proxy sits inside an agentic loop: whatever stalls a turn stalls the agent. 
 - **At the derived wall the engine's tokenizer decides, not the estimate (#674)**: `POST {root}/tokenize`, bounded, never throws; `exact >= window` → the #79 turn locally, zero upstream calls. Kill switch `CLAUDISH_EXACT_COUNT=0`. Detail (with #565): `docs/reference/proxy-pipeline-notes.md`.
 - **A frame's `event:` line and its JSON `type` must agree (#772)** — repaired at the single `emitDataLine` chokepoint (pipeline + relay); coherent frames relay byte-for-byte; a payload is never promoted to `message_start`/`message_stop`. Kill switch `CLAUDISH_FRAME_COHERENCE=0`.
 - **Strip inline `role: "system"` messages** (Claude Code v2.1.153+ injects them) and merge into the top-level `system` field — `anthropic-sse` in `composed-handler.ts` and the OpenAI path in `openai-messages.ts`. Z.AI, MiniMax and Kimi reject anything but `user`/`assistant`.
+- **The container healthcheck answers LIVENESS, not "serving" (#1263)** — `/health` answers 503 `stalled` while a stream is in flight; a 200-only check turns that into `unhealthy`, and a host autoheal then restarts the sidecar without a drain. Compose + Dockerfile run `packages/cli/src/fork/server/healthcheck-liveness.ts` (any answer = alive, no answer = dead). Detail: `docs/reference/ops-scripts.md`.
 
 ## Web Search Interception (v7.1+)
 
