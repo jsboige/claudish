@@ -38,7 +38,7 @@
 /** `alive` = the proxy answered with its health document. `dead` = it did not answer. */
 export type LivenessVerdict = "alive" | "dead";
 
-/** The URL the healthcheck asks. Overridable by argv or env (compose pins 3000). */
+/** The URL the healthcheck asks. Overridable by argv (compose pins the port). */
 export const DEFAULT_HEALTH_URL = "http://127.0.0.1:3000/health";
 
 /**
@@ -98,15 +98,20 @@ export async function probeLiveness(options: LivenessProbeOptions = {}): Promise
   return classifyHealthBody(body);
 }
 
-/** The URL this process was asked to probe: argv first, then env, then the default. */
-export function resolveHealthUrl(
-  argv: string[] = process.argv,
-  env: NodeJS.ProcessEnv = process.env
-): string {
+/**
+ * The URL this process was asked to probe: argv first, then the default.
+ *
+ * NO ENV OVERRIDE — and the reason is a pin, not taste. The compose env
+ * coverage test (#310) refuses any `CLAUDISH_*` name the code reads but
+ * `docker-compose.yml` does not inject: a name absent from `environment:`
+ * never reaches a container, so an env override here would be a knob nobody
+ * can turn. It was caught there (CI, PR #1267 first run). The container
+ * always serves 3000 internally (compose pins `--port 3000`); a caller that
+ * needs another URL passes it on argv.
+ */
+export function resolveHealthUrl(argv: string[] = process.argv): string {
   const fromArgv = argv.slice(2).find((a) => a.startsWith("http"));
   if (fromArgv) return fromArgv;
-  const fromEnv = env.CLAUDISH_HEALTHCHECK_URL;
-  if (fromEnv && fromEnv.trim() !== "") return fromEnv.trim();
   return DEFAULT_HEALTH_URL;
 }
 

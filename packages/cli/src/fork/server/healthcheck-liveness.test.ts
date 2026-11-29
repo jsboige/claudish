@@ -21,7 +21,9 @@
  *      this probe — and the check that says so KILLS the mutant that reverts
  *      them to `wget -qO-`;
  *   6. the command the compose file runs REALLY exits non-zero when nothing
- *      answers (the contract, executed, not only parsed).
+ *      answers (the contract, executed, not only parsed);
+ *   7. the probe reads NO env name at all — a CLAUDISH_* knob that compose
+ *      never injects can never be turned (#310; the first CI run proved it).
  *
  * The HTTP semantics come from `installStubFetch` — never `Bun.serve` (#604:
  * once a node:http server has lived in the bun test process, every
@@ -198,16 +200,21 @@ describe("#1263 the healthcheck answers liveness, not serving", () => {
     expect(classifyHealthBody("not json")).toBe("dead");
   });
 
-  test("the URL comes from argv, then env, then the default", () => {
-    expect(resolveHealthUrl(["bun", "x.ts", "http://127.0.0.1:9999/health"], {})).toBe(
+  test("the URL comes from argv, else the default", () => {
+    expect(resolveHealthUrl(["bun", "x.ts", "http://127.0.0.1:9999/health"])).toBe(
       "http://127.0.0.1:9999/health"
     );
-    expect(
-      resolveHealthUrl(["bun", "x.ts"], {
-        CLAUDISH_HEALTHCHECK_URL: "http://127.0.0.1:8888/health",
-      })
-    ).toBe("http://127.0.0.1:8888/health");
-    expect(resolveHealthUrl(["bun", "x.ts"], {})).toBe(DEFAULT_HEALTH_URL);
+    expect(resolveHealthUrl(["bun", "x.ts"])).toBe(DEFAULT_HEALTH_URL);
+  });
+
+  test("NO env knob: the probe reads no env name at all (#310 — a CLAUDISH_* name compose never injects can never be turned)", () => {
+    // Caught by the compose env coverage pin on PR #1267's first CI run: the
+    // probe read CLAUDISH_HEALTHCHECK_URL, which docker-compose.yml does not
+    // inject — so it never reaches a container and the knob was inert. The
+    // guard is the absence itself: if a future need appears, the name goes to
+    // compose's environment: (or EXEMPT with a reason) in the same change.
+    const source = readFileSync(PROBE_ABS, "utf-8");
+    expect(source).not.toMatch(/process\.env\./);
   });
 });
 
