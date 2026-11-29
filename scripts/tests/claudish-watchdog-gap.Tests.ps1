@@ -112,6 +112,19 @@ Describe 'Get-WatchdogGapDecision (#1242: the pure half)' {
         $d.Line | Should -Be ''
     }
 
+    It 'reads a header that carries a BOM - the file start is the one BOM site' {
+        # Write-Log uses -Encoding UTF8, and on 5.1 that writes a BOM: the very
+        # first line of a young log can start with one. Without the TrimStart
+        # the header is invisible, and a real hole at the file start is never
+        # named - the case the line exists for.
+        $bom = [char]0xFEFF
+        $tail = @("${bom}[2026-11-28 01:47:04] === Watchdog check ===")
+        $d = Get-WatchdogGapDecision -LogTail $tail -NowLocal $script:Now -CadenceMinutes 15
+        $d.IsGap | Should -BeTrue
+        $d.PreviousHeader | Should -Be ([datetime]::ParseExact('2026-11-28 01:47:04', 'yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture))
+        $d.CyclesMissed | Should -Be 1
+    }
+
     It 'puts the threshold at 1.5 x the cadence: 22 min 29 s is on time, 22 min 30 s is a gap' {
         # 01:54:34 -> 02:17:04 is 22 min 30 s: the threshold itself.
         $d = Get-WatchdogGapDecision -LogTail (New-Tail -Stamps @('2026-11-28 01:54:34')) -NowLocal $script:Now -CadenceMinutes 15
@@ -153,6 +166,7 @@ Describe 'Get-WatchdogGapDecision (#1242: the pure half)' {
             @{ Sec = 1452; Missed = 1 }    # 24 min 12 s
             @{ Sec = 1794; Missed = 1 }    # 29 min 54 s
             @{ Sec = 1801; Missed = 1 }    # 30 min 01 s: one second late
+            @{ Sec = 2250; Missed = 2 }    # 37 min 30 s: the exact midpoint - AwayFromZero says 2, banker's rounding would say 1
             @{ Sec = 2694; Missed = 2 }    # 44 min 54 s
             @{ Sec = 2706; Missed = 2 }    # 45 min 06 s
             @{ Sec = 3594; Missed = 3 }    # 59 min 54 s
@@ -174,13 +188,32 @@ Describe 'Get-WatchdogGapDecision (#1242: the pure half)' {
         $d.Line | Should -Be ''
     }
 
-    It 'writes one line, in the invariant culture, with no newline inside' {
+    It 'writes one line with no newline inside' {
         $d = Get-WatchdogGapDecision -LogTail $script:HoleTail -NowLocal $script:Now -CadenceMinutes 15
         $d.Line | Should -Not -Match "`r"
         $d.Line | Should -Not -Match "`n"
-        # The threshold carries a DOT even on a fr-FR seat.
-        $d.Line | Should -Match '22\.5'
-        $d.Line | Should -Not -Match '22,5'
+    }
+
+    It 'prints the threshold with a DOT when the thread culture is fr-FR - forced INSIDE the pin' {
+        # The seat is fr-FR, the CI runner is not. A pin that leans on the
+        # runner's culture says nothing where the verdict is taken (ai-01's
+        # review, 29/11: the current-culture mutant survived on CI). The
+        # culture is forced here, restored in finally, and the canary below
+        # proves the forcing actually took effect on THIS host - without it,
+        # the two assertions after it would pass vacuously wherever the
+        # assignment did nothing.
+        $thread = [System.Threading.Thread]::CurrentThread
+        $saved = $thread.CurrentCulture
+        try {
+            $thread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('fr-FR')
+            ([double]22.5).ToString() | Should -Be '22,5'
+            $d = Get-WatchdogGapDecision -LogTail $script:HoleTail -NowLocal $script:Now -CadenceMinutes 15
+            $d.Line | Should -Match '\(>= 22\.5\)'
+            $d.Line | Should -Not -Match '22,5'
+        }
+        finally {
+            $thread.CurrentCulture = $saved
+        }
     }
 }
 
@@ -232,6 +265,23 @@ Describe 'Write-WatchdogGapNotice (#1242: the writing half)' {
         $log | Should -Match 'GAP: previous header 2026-11-28 01:47:04'
         $log | Should -Match 'boot inside gap: unknown'
         $log | Should -Not -Match 'probe failed'
+    }
+
+    It 'survives a stamp that matches the regex but is not a date - the cycle is not killed' {
+        # The outer catch is the promise the function's own comment makes: "a
+        # watchdog that dies on its own gap line is strictly worse than one
+        # that does not print it". The watchdog runs with
+        # $ErrorActionPreference = "Stop", so a throw here ends the cycle
+        # before its probes. The path is reachable: the regex accepts two
+        # digits everywhere, then ParseExact rejects month 13.
+        $bad = @('[2026-13-45 25:61:61] === Watchdog check ===')
+        $err = $null
+        try { Write-WatchdogGapNotice -LogTail $bad -NowLocal $script:Now -BootProbe { $null } }
+        catch { $err = $_ }
+        $err | Should -BeNullOrEmpty
+        $log = if (Test-Path -LiteralPath $script:SandboxLog) { Get-Content -LiteralPath $script:SandboxLog -Raw } else { '' }
+        # The prefix only: the exception text is localized, this seat is fr-FR.
+        $log | Should -Match 'GAP: probe failed, ignored'
     }
 
     It 'the cycle reads the tail BEFORE its own header, and says the gap right after it' {
