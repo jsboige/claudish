@@ -422,26 +422,94 @@ function Get-ClaudishProbeUrl {
     return $null
 }
 
-function Get-ClaudishActiveStreams {
+function Get-ClaudishProxyHealth {
     <#
-        Returns the number of SSE responses currently streaming, or $null when
-        the proxy cannot answer or predates PR #37. $null means "no signal" —
-        callers must degrade to an undrained restart rather than block on a
-        number that will never arrive.
+        ONE /health read: both counters, from ONE body, on 200 AND on 503
+        alike (#1265).
+
+        /health answers 503 "stalled" while a stream is in flight without
+        progress for the stall threshold -- and that body carries
+        activeStreams and pendingRequests, the same as the 200 body.
+        Invoke-WebRequest THROWS on every non-2xx status, so the two readers
+        this function replaces swallowed the 503 as "no signal" ($null), and
+        the drain restarted WITHOUT draining at the one moment streams were
+        known to be in flight (the same shape cut 6 streams on ai-01's
+        sidecar through the host autoheal, #1263).
+
+        WHERE THE 503 BODY IS -- measured 29/11 on a stub answering 503 +
+        JSON, under pwsh 7.6.10 and Windows PowerShell 5.1.26100:
+          $_.ErrorDetails.Message          the body, on BOTH interpreters
+                                           (raw on 5.1; re-indented but
+                                           still valid JSON on pwsh 7)
+          $_.Exception.Response.Content    pwsh 7: DISPOSED -- reading it
+                                           throws "Cannot access a disposed
+                                           object"
+          $_.Exception.Response
+            .GetResponseStream()           5.1: EMPTY -- the cmdlet already
+                                           consumed it
+        So there is one code path and no branch per interpreter; a body that
+        is not JSON (an HTML error page arrives as its bare text) fails to
+        parse and reads as no signal, as it should.
+
+        Returns ActiveStreams, PendingRequests and Status when the proxy
+        ANSWERED with JSON carrying activeStreams -- whatever the status.
+        Returns $null ("no signal") when it did not answer at all (refused,
+        timeout) or answered something else. The asymmetry between the two
+        fields is deliberate: activeStreams ABSENT is a pre-#37 image and is
+        no signal; pendingRequests ABSENT is a pre-#1262 image and means 0.
+        Never throws.
     #>
     param([string]$Url = $ProxyUrl)
+    $body = $null
     try {
-        $r = Invoke-WebRequest -Uri "$Url/health" -TimeoutSec 5 -UseBasicParsing
-        $j = $r.Content | ConvertFrom-Json
+        $body = (Invoke-WebRequest -Uri "$Url/health" -TimeoutSec 5 -UseBasicParsing).Content
+    } catch {
+        # A non-2xx status lands here: the answer exists, the cmdlet refused
+        # to return it.
+        if ($null -ne $_.ErrorDetails) { $body = $_.ErrorDetails.Message }
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$body)) { return $null }
+    try {
+        $j = $body | ConvertFrom-Json
+        if ($null -eq $j) { return $null }
+        if ($null -eq $j.PSObject.Properties['activeStreams']) { return $null }
         if ($null -eq $j.activeStreams) { return $null }
-        return [int]$j.activeStreams
+        $pending = 0
+        if ($null -ne $j.PSObject.Properties['pendingRequests'] -and $null -ne $j.pendingRequests) {
+            $pending = [int]$j.pendingRequests
+        }
+        $status = ''
+        if ($null -ne $j.PSObject.Properties['status'] -and $null -ne $j.status) { $status = [string]$j.status }
+        return [pscustomobject]@{
+            ActiveStreams   = [int]$j.activeStreams
+            PendingRequests = $pending
+            Status          = $status
+        }
     } catch {
         return $null
     }
 }
 
+function Get-ClaudishActiveStreams {
+    <#
+        Thin wrapper over the shared reader (#1265): the number of SSE
+        responses currently streaming, or $null when the proxy cannot answer
+        or predates PR #37. $null means "no signal" — callers must degrade to
+        an undrained restart rather than block on a number that will never
+        arrive. The drain loop itself reads Get-ClaudishProxyHealth, once per
+        turn; this wrapper serves the one-counter callers (the rollback probe,
+        the post-restart attestation) and hosts that dot-source this script.
+    #>
+    param([string]$Url = $ProxyUrl)
+    $h = Get-ClaudishProxyHealth -Url $Url
+    if ($null -eq $h) { return $null }
+    return $h.ActiveStreams
+}
+
 function Get-ClaudishPendingRequests {
     <#
+        Thin wrapper over the shared reader (#1265).
+
         The number of requests the proxy has ADMITTED but not yet answered:
         they are waiting for their first upstream byte. /health publishes it
         next to activeStreams (proxy-server.ts publishes both counters from
@@ -459,18 +527,15 @@ function Get-ClaudishPendingRequests {
         signal — the caller decides). A proxy that answers but carries NO
         pendingRequests field is a pre-pending image: the field is ABSENT,
         which means 0, so an old image behaves exactly as before.
+
+        The drain loop itself reads Get-ClaudishProxyHealth, ONCE per turn:
+        both counters leave the same body, so they can no longer disagree,
+        and the 503 "stalled" body is read like the 200 one (#1265).
     #>
     param([string]$Url = $ProxyUrl)
-    try {
-        $r = Invoke-WebRequest -Uri "$Url/health" -TimeoutSec 5 -UseBasicParsing
-        $j = $r.Content | ConvertFrom-Json
-        if ($null -eq $j.PSObject.Properties['activeStreams']) { return $null }
-        if ($null -eq $j.PSObject.Properties['pendingRequests']) { return 0 }
-        if ($null -eq $j.pendingRequests) { return 0 }
-        return [int]$j.pendingRequests
-    } catch {
-        return $null
-    }
+    $h = Get-ClaudishProxyHealth -Url $Url
+    if ($null -eq $h) { return $null }
+    return $h.PendingRequests
 }
 
 function Get-DrainFreezeProxyState {
@@ -746,18 +811,21 @@ function Invoke-ClaudishDrainedRestartImpl {
         $ObserveSec = $clampedObserve
     }
 
-    $active = Get-ClaudishActiveStreams -Url $Url
-    if ($null -eq $active) {
+    # #1265 — ONE read per turn, both counters from the same body. The reader
+    # answers on 200 and on 503 "stalled" alike; $null alone is "no signal".
+    $health = Get-ClaudishProxyHealth -Url $Url
+    if ($null -eq $health) {
         Write-DrainLog "RESTART ($Reason): no activeStreams signal from $Url/health for container '$Container' (wrong port? proxy down? image predates #37?) — restarting without drain"
     } else {
-        # #1262 — the pending counter. READ ORDER MATTERS: the pending probe
-        # runs AFTER the active one, so it is the FRESHEST reading; a request
-        # admitted between the two readings is caught by it (it is invisible
-        # to activeStreams, which only counts responses that already exist).
-        $pending = Get-ClaudishPendingRequests -Url $Url
-        if ($null -eq $pending) {
-            Write-DrainLog "RESTART ($Reason): pendingRequests unreadable from $Url/health — the zero wait covers the streaming counter only (a client awaiting its first byte may be cut)"
-            $pending = 0
+        $active = $health.ActiveStreams
+        $pending = $health.PendingRequests
+        $stalledSaid = $false
+        if ($health.Status -eq 'stalled') {
+            # The proxy is stalled: streams are in flight and none has
+            # progressed for the threshold. Its 503 carries the counters, so
+            # the drain drains -- it does not take the 503 for a dead proxy.
+            $stalledSaid = $true
+            Write-DrainLog "RESTART ($Reason): proxy reports status=stalled (activeStreams=$active, pendingRequests=$pending) — its 503 carries the counters, draining as usual"
         }
         $initial = $active
         $waited = 0
@@ -787,13 +855,19 @@ function Invoke-ClaudishDrainedRestartImpl {
             Start-Sleep -Seconds $PollSec
             $waited += $PollSec
             $sinceRelax += $PollSec
-            $active = Get-ClaudishActiveStreams -Url $Url
-            if ($null -eq $active) {
+            $health = Get-ClaudishProxyHealth -Url $Url
+            if ($null -eq $health) {
                 Write-DrainLog "RESTART ($Reason): lost the activeStreams signal after ${waited}s — proceeding"
+                $active = $null
                 break
             }
-            $pending = Get-ClaudishPendingRequests -Url $Url
-            if ($null -eq $pending) { $pending = 0 }
+            $active = $health.ActiveStreams
+            $pending = $health.PendingRequests
+            if (-not $stalledSaid -and $health.Status -eq 'stalled') {
+                # Said once per drain, not once per poll.
+                $stalledSaid = $true
+                Write-DrainLog "RESTART ($Reason): proxy reports status=stalled after ${waited}s (activeStreams=$active, pendingRequests=$pending) — its 503 carries the counters, draining as usual"
+            }
             if ($active -lt $seenMin) { $seenMin = $active }
 
             if ($target -lt 0) {
