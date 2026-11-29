@@ -437,7 +437,394 @@ Describe 'Get-FailoverInstanceAttribution (#782 — the journal survives its own
         ($text -match 'Get-FailoverInstanceAttribution') | Should -Be $true
         ($text -match 'instanceIdSource') | Should -Be $true
         ($text -match [regex]::Escape('{{.State.StartedAt}}')) | Should -Be $true
-        ($text -match 'if \(\$instanceChanged\)\s*\{\s*\r?\n\s*\$ins = Invoke-DockerEventsBounded') | Should -Be $true
+        # #1247: the inspect is ALSO gated on the budget left — still never on a
+        # stable tick.
+        ($text -match 'if \(\$instanceChanged -and \$inspectBound\.Run\)\s*\{\s*\r?\n\s*\$ins = Invoke-DockerEventsBounded') | Should -Be $true
+    }
+}
+
+Describe 'the collector bounds itself and says where it is (#1247)' {
+    # The drain of 28/11 killed the collector at its 120 s bound: both output
+    # files 0 bytes, the state file untouched, nothing to say WHERE it was. The
+    # collector chained a 5 s health probe and three docker calls of 60 s each
+    # (worst case 185 s > 120 s), wrote only at the very end, and read a
+    # `docker logs` killed at its bound as a complete window. These pins hold
+    # the four answers: bounds derived from -BudgetSec, a start line and one
+    # step line per step on stdout as they happen, a killed `docker logs` that
+    # is NOT a measurement, and a watermark that only moves on a measured tick.
+    BeforeAll {
+        $script:CollectorPath = Join-Path $script:ScriptsRoot 'failover-events-collect.ps1'
+        $tk = $null; $pe = $null
+        $script:CollectorAst = [System.Management.Automation.Language.Parser]::ParseFile($script:CollectorPath, [ref]$tk, [ref]$pe)
+        $script:CollectorParseErrorCount = @($pe).Count
+        # The two pure helpers are lifted from the collector's own text, so the
+        # pins below exercise the code that runs, not a copy of it.
+        foreach ($fnName in @('Get-CollectorCallBound', 'Format-CollectorStepLine')) {
+            $fn = $script:CollectorAst.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $fnName }, $true)
+            if ($null -eq $fn) { throw ("collector function '{0}' not found - the #1247 pins below would test nothing" -f $fnName) }
+            . ([scriptblock]::Create($fn.Extent.Text))
+        }
+
+        function Get-CollectorCommands([string]$Name) {
+            return @($script:CollectorAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq $Name }, $true))
+        }
+        function Get-ArgumentAfter($Command, [string]$Parameter) {
+            $els = $Command.CommandElements
+            for ($i = 0; $i -lt $els.Count; $i++) {
+                if ($els[$i] -is [System.Management.Automation.Language.CommandParameterAst] -and $els[$i].ParameterName -eq $Parameter) {
+                    if ($null -ne $els[$i].Argument) { return $els[$i].Argument.Extent.Text }
+                    if ($i + 1 -lt $els.Count) { return $els[$i + 1].Extent.Text }
+                }
+            }
+            return $null
+        }
+        function Test-InsideFunction($Node) {
+            $p = $Node.Parent
+            while ($null -ne $p) {
+                if ($p -is [System.Management.Automation.Language.FunctionDefinitionAst]) { return $true }
+                $p = $p.Parent
+            }
+            return $false
+        }
+    }
+
+    It 'a call bound is min(cap, budget left): the cap while there is room, the remainder once there is not' {
+        $b = Get-CollectorCallBound -BudgetSec 100 -ElapsedSec 1 -CapSec 60
+        $b.Run | Should -Be $true
+        $b.TimeoutSec | Should -Be 60
+        $b = Get-CollectorCallBound -BudgetSec 100 -ElapsedSec 70 -CapSec 60
+        $b.Run | Should -Be $true
+        $b.TimeoutSec | Should -Be 30
+        $b = Get-CollectorCallBound -BudgetSec 100 -ElapsedSec 98 -CapSec 60
+        $b.Run | Should -Be $true
+        $b.TimeoutSec | Should -Be 2
+    }
+
+    It 'below the floor the call is NOT made: a 0 s bound would be a kill on arrival' {
+        $b = Get-CollectorCallBound -BudgetSec 100 -ElapsedSec 98.5 -CapSec 60
+        $b.Run | Should -Be $false
+        $b.TimeoutSec | Should -Be 0
+        $b = Get-CollectorCallBound -BudgetSec 100 -ElapsedSec 130 -CapSec 60
+        $b.Run | Should -Be $false
+        $b.RemainingSec | Should -Be 0
+    }
+
+    It 'the worst case of the four bounded calls, each burning its whole bound, fits the budget (it was 185 s)' {
+        $elapsed = 0.0
+        foreach ($cap in @(60, 60, 5, 60)) {
+            $b = Get-CollectorCallBound -BudgetSec 100 -ElapsedSec $elapsed -CapSec $cap
+            if ($b.Run) { $elapsed += $b.TimeoutSec }
+        }
+        $elapsed | Should -BeLessOrEqual 100
+    }
+
+    It 'the default budget sits UNDER the drain tick bound, at every site the drain declares that bound' {
+        $p = @($script:CollectorAst.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'BudgetSec' })
+        $p.Count | Should -Be 1
+        $budget = [int]$p[0].DefaultValue.Value
+        $drainPath = Join-Path $script:ScriptsRoot 'claudish-drain.ps1'
+        $tk = $null; $pe = $null
+        $drainAst = [System.Management.Automation.Language.Parser]::ParseFile($drainPath, [ref]$tk, [ref]$pe)
+        $bounds = @($drainAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.ParameterAst] -and $x.Name.VariablePath.UserPath -eq 'FailoverTickTimeoutSec' }, $true))
+        $bounds.Count | Should -BeGreaterOrEqual 1
+        foreach ($b in $bounds) { [int]$b.DefaultValue.Value | Should -BeGreaterThan $budget }
+    }
+
+    It 'a step line is greppable and culture-proof: t=<s.s>s with an invariant dot, detail only when given' {
+        $saved = [System.Threading.Thread]::CurrentThread.CurrentCulture
+        try {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('fr-FR')
+            Format-CollectorStepLine -Step 'parse' -ElapsedSec 1.54 -Detail 'lines=3 coherence=coherent' | Should -Be '[failover-events] step parse t=1.5s lines=3 coherence=coherent'
+            Format-CollectorStepLine -Step 'health' -ElapsedSec 0 | Should -Be '[failover-events] step health t=0.0s'
+        } finally {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = $saved
+        }
+    }
+
+    It 'the START line is written at script level before any work: before the module import and the first docker call' {
+        $script:CollectorParseErrorCount | Should -Be 0
+        $start = @(Get-CollectorCommands 'Write-Output' | Where-Object { $_.Extent.Text -match '\[failover-events\] start ' })
+        $start.Count | Should -Be 1
+        (Test-InsideFunction $start[0]) | Should -Be $false
+        $import = @(Get-CollectorCommands 'Import-Module')
+        $docker = @(Get-CollectorCommands 'Invoke-DockerEventsBounded' | Sort-Object { $_.Extent.StartOffset })
+        $start[0].Extent.StartOffset | Should -BeLessThan $import[0].Extent.StartOffset
+        $start[0].Extent.StartOffset | Should -BeLessThan $docker[0].Extent.StartOffset
+    }
+
+    It 'every external call takes a bound derived from the budget left, never the raw cap (red if one goes back to $DockerTimeoutSec)' {
+        $calls = @(Get-CollectorCommands 'Invoke-DockerEventsBounded')
+        $calls.Count | Should -Be 3
+        $used = @()
+        foreach ($c in $calls) {
+            $arg = Get-ArgumentAfter $c 'TimeoutSec'
+            $arg | Should -Match '^\$(logs|tail|inspect)Bound\.TimeoutSec$'
+            $used += $arg
+        }
+        @($used | Sort-Object -Unique).Count | Should -Be 3
+        $health = @(Get-CollectorCommands 'Get-InstanceId')
+        $health.Count | Should -Be 1
+        (Get-ArgumentAfter $health[0] 'TimeoutSec') | Should -Be '$healthBound.TimeoutSec'
+        @(Get-CollectorCommands 'Get-CollectorCallBound').Count | Should -Be 4
+    }
+
+    It 'one step line per step, at script level and on the output stream (inside an assigned function it would be captured, never flushed)' {
+        $names = @()
+        foreach ($s in @(Get-CollectorCommands 'Format-CollectorStepLine')) {
+            (Test-InsideFunction $s) | Should -Be $false
+            $p = $s.Parent; $onOutput = $false
+            while ($null -ne $p) {
+                if ($p -is [System.Management.Automation.Language.CommandAst] -and $p.GetCommandName() -eq 'Write-Output') { $onOutput = $true; break }
+                $p = $p.Parent
+            }
+            $onOutput | Should -Be $true
+            $names += (Get-ArgumentAfter $s 'Step').Trim("'")
+        }
+        foreach ($n in @('docker-logs-since', 'docker-logs-tail', 'parse', 'health', 'docker-inspect', 'state-write')) { $names | Should -Contain $n }
+    }
+
+    It 'the watermark only moves on a MEASURED tick: Get-FailoverNextSince takes -InvocationOk $measured (red if it goes back to $res.Ok)' {
+        $c = @(Get-CollectorCommands 'Get-FailoverNextSince')
+        $c.Count | Should -Be 1
+        (Get-ArgumentAfter $c[0] 'InvocationOk') | Should -Be '$measured'
+    }
+
+    Context 'end to end: the collector launched the way the drain launches it, against a docker shim' {
+        BeforeAll {
+            $script:FeShimDir = Join-Path $TestDrive 'fe-shim'
+            $script:FeHome = Join-Path $TestDrive 'fe-home'
+            New-Item -ItemType Directory -Path $script:FeShimDir | Out-Null
+            New-Item -ItemType Directory -Path $script:FeHome | Out-Null
+            # The child's redirected files live in the repo's gitignored
+            # `.tmp/`, NOT in TestDrive, and on purpose: a collector killed in
+            # flight can leave the docker shim's `cmd.exe` holding the handles
+            # for ~20 s (measured), and Pester's TestDrive teardown then fails
+            # the whole FILE on a file in use. Scratch nobody has to delete
+            # today cannot fail a run; stale runs are swept below, tolerantly.
+            $script:FeRepoRoot = (Resolve-Path (Join-Path $script:ScriptsRoot '..')).Path
+            $script:FeScratch = Join-Path $script:FeRepoRoot ('.tmp\pester-failover-events-{0}' -f $PID)
+            New-Item -ItemType Directory -Path $script:FeScratch -Force | Out-Null
+            $tmpRoot = Join-Path $script:FeRepoRoot '.tmp'
+            foreach ($stale in @(Get-ChildItem -LiteralPath $tmpRoot -Filter 'pester-failover-events-*' -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne (Split-Path -Leaf $script:FeScratch) })) {
+                foreach ($f in @(Get-ChildItem -LiteralPath $stale.FullName -File -ErrorAction SilentlyContinue)) {
+                    Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
+                }
+                try { Remove-Item -LiteralPath $stale.FullName -Force -ErrorAction Stop } catch { }
+            }
+            $script:FeLaunched = New-Object System.Collections.ArrayList
+            # Fixture files in the shim dir drive the answers:
+            #   since_out.txt    what `docker logs --since` prints
+            #   since_hang.flag  present = `docker logs --since` then hangs ~7 s
+            #                    (LONGER than the bound the suite gives it: a
+            #                    hang shorter than its bound would just be a
+            #                    slow call, not a kill)
+            #   tail_out.txt / tail_err.txt / tail_exit.txt   the `--tail 1` probe
+            # Labels, not parenthesized blocks: %TE% inside an `if (...)` block
+            # expands before `set /p` runs (same trap as the drain suite's shim).
+            $shim = @'
+@echo off
+if "%1"=="logs" goto :logs
+if "%1"=="inspect" goto :inspect
+exit /b 0
+:logs
+if "%3"=="--tail" goto :tail
+if exist "%FE_SHIM_DIR%\since_out.txt" type "%FE_SHIM_DIR%\since_out.txt"
+if exist "%FE_SHIM_DIR%\since_hang.flag" ping -n 9 127.0.0.1 >nul 2>&1
+exit /b 0
+:tail
+if exist "%FE_SHIM_DIR%\tail_err.txt" type "%FE_SHIM_DIR%\tail_err.txt" 1>&2
+if exist "%FE_SHIM_DIR%\tail_out.txt" type "%FE_SHIM_DIR%\tail_out.txt"
+if not exist "%FE_SHIM_DIR%\tail_exit.txt" exit /b 0
+set /p TE=<"%FE_SHIM_DIR%\tail_exit.txt"
+exit /b %TE%
+:inspect
+echo 2026-11-28T00:00:00.000000000Z
+exit /b 0
+'@
+            # CRLF or cmd.exe's `goto :label` fails (measured in the drain suite).
+            $shim = $shim -replace "`r?`n", "`r`n"
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'docker.cmd'), $shim, (New-Object System.Text.ASCIIEncoding))
+            $script:FeOldPath = $env:Path
+            $script:FeOldShimDir = $env:FE_SHIM_DIR
+            $env:FE_SHIM_DIR = $script:FeShimDir
+            $env:Path = "$script:FeShimDir;$env:Path"
+            # The child inherits this PATH. If docker does not resolve to the
+            # shim, the runs below would read a REAL container.
+            $dockerCmd = Get-Command docker -ErrorAction SilentlyContinue
+            if (-not $dockerCmd -or $dockerCmd.Source -notlike "$script:FeShimDir*") {
+                throw "docker resolves to '$($dockerCmd.Source)' - expected the suite's shim in $script:FeShimDir. Aborting before any run can read a real container."
+            }
+
+            function Initialize-FeFixture([string]$Mode) {
+                foreach ($f in @('since_out.txt', 'since_hang.flag', 'tail_out.txt', 'tail_err.txt', 'tail_exit.txt')) {
+                    Remove-Item -LiteralPath (Join-Path $script:FeShimDir $f) -Force -ErrorAction SilentlyContinue
+                }
+                foreach ($f in @('failover-events-state.json', 'failover-events.log')) {
+                    Remove-Item -LiteralPath (Join-Path $script:FeHome $f) -Force -ErrorAction SilentlyContinue
+                }
+                $inv = [System.Globalization.CultureInfo]::InvariantCulture
+                $now = (Get-Date).ToUniversalTime()
+                $since = $now.AddMinutes(-10).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
+                $state = '{"SinceUtc":"' + $since + '","Seen":[],"InstanceId":"","History":[]}'
+                [System.IO.File]::WriteAllText((Join-Path $script:FeHome 'failover-events-state.json'), $state, (New-Object System.Text.UTF8Encoding($false)))
+                $armed = $now.AddMinutes(-5).ToString('yyyy-MM-ddTHH:mm:ss.fffffff', $inv) + '00Z [Failover] ARMED bucket test (sonnet nominal) ttl=10min'
+                $req = $now.AddMinutes(-4).ToString('yyyy-MM-ddTHH:mm:ss.fffffff', $inv) + '00Z [Request] pid=1 reqN=7 model=x'
+                $tail = $now.AddMinutes(-1).ToString('yyyy-MM-ddTHH:mm:ss.fffffff', $inv) + '00Z [Request] pid=1 reqN=9 model=x'
+                [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'since_out.txt'), "$armed`r`n$req`r`n")
+                if ($Mode -eq 'tailfail') {
+                    [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'tail_exit.txt'), '1')
+                    [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'tail_err.txt'), 'Error response from daemon: probe refused')
+                } else {
+                    [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'tail_out.txt'), "$tail`r`n")
+                }
+                if ($Mode -eq 'hang') { [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'since_hang.flag'), 'x') }
+                return [PSCustomObject]@{ Since = $since; StateText = $state }
+            }
+
+            function Start-FeCollector([string]$Tag, [int]$BudgetSec = 0, [string]$HealthUrl = 'http://127.0.0.1:1/health') {
+                $out = Join-Path $script:FeScratch ('fe-{0}.out.log' -f $Tag)
+                $err = Join-Path $script:FeScratch ('fe-{0}.err.log' -f $Tag)
+                [void]$script:FeLaunched.Add($out)
+                [void]$script:FeLaunched.Add($err)
+                # The drain's own shape: powershell.exe -File, hidden window,
+                # both streams redirected. Under 5.1 Start-Process quotes
+                # nothing, so the argument line is one string, every argument
+                # quoted.
+                $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script:CollectorPath,
+                    '-Container', 'claudish-proxy', '-ClaudishHome', $script:FeHome,
+                    '-HealthUrl', $HealthUrl)
+                if ($BudgetSec -gt 0) { $a += @('-BudgetSec', "$BudgetSec") }
+                $argLine = (@($a | ForEach-Object { '"' + $_ + '"' })) -join ' '
+                $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -WindowStyle Hidden `
+                    -WorkingDirectory $script:ScriptsRoot -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
+                $null = $p.Handle
+                return [PSCustomObject]@{ Process = $p; Out = $out; Err = $err; Clock = [System.Diagnostics.Stopwatch]::StartNew() }
+            }
+
+            # The child's output file may still be held by the shim's orphaned
+            # `ping` (handles are inherited): read it with full sharing.
+            function Read-FeShared([string]$Path) {
+                if (-not (Test-Path -LiteralPath $Path)) { return '' }
+                $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+                try {
+                    $sr = New-Object System.IO.StreamReader($fs)
+                    return $sr.ReadToEnd()
+                } finally {
+                    $fs.Dispose()
+                }
+            }
+        }
+
+        AfterAll {
+            # Best effort: a hung shim leaves its `ping` orphaned for a few
+            # seconds, holding the inherited handles. Nothing downstream needs
+            # these files back (they are scratch), so this only shortens the
+            # wait for the next reader — a still-held file is not a failure.
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            foreach ($f in @($script:FeLaunched)) {
+                if (-not (Test-Path -LiteralPath $f)) { continue }
+                while ($sw.Elapsed.TotalSeconds -lt 20) {
+                    try {
+                        $fs = [System.IO.File]::Open($f, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+                        $fs.Dispose()
+                        break
+                    } catch {
+                        Start-Sleep -Milliseconds 250
+                    }
+                }
+            }
+            $env:Path = $script:FeOldPath
+            $env:FE_SHIM_DIR = $script:FeOldShimDir
+        }
+
+        It 'AC3: a successful tick writes the start line, one line per step, the ok line with its cost, and its STATE' {
+            $fx = Initialize-FeFixture -Mode 'ok'
+            $run = Start-FeCollector -Tag 'ok'
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            $out | Should -Match '\[failover-events\] start pid=\d+ container=claudish-proxy budget=100s docker-cap=60s'
+            foreach ($s in @('docker-logs-since', 'docker-logs-tail', 'parse', 'health', 'state-write')) {
+                $out | Should -Match ('\[failover-events\] step {0} t=\d+\.\ds' -f [regex]::Escape($s))
+            }
+            $out | Should -Match '\[failover-events\] ok since=.* t=\d+\.\ds budget-exhausted=False'
+            $out.IndexOf('[failover-events] start') | Should -BeLessThan $out.IndexOf('step docker-logs-since')
+            $out.IndexOf('step state-write') | Should -BeLessThan $out.IndexOf('[failover-events] ok ')
+            $st = (Read-FeShared (Join-Path $script:FeHome 'failover-events-state.json')) | ConvertFrom-Json
+            $st.WatermarkReason | Should -Be 'window-start'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -BeGreaterThan (ConvertTo-DockerSinceInstant $fx.Since)
+            $st.Last.BudgetSec | Should -Be 100
+            $st.Last.BudgetExhausted | Should -Be $false
+            ([double]$st.Last.ElapsedSec) | Should -BeGreaterThan 0
+            (Read-FeShared (Join-Path $script:FeHome 'failover-events.log')) | Should -Match '\[Failover\] ARMED bucket test'
+        }
+
+        It 'AC1: a WEDGED docker logs ends inside the budget, NOT MEASURED, watermark held, nothing written (a kill at the bound is not a window)' {
+            $fx = Initialize-FeFixture -Mode 'hang'
+            $run = Start-FeCollector -Tag 'hang' -BudgetSec 6
+            $run.Process.WaitForExit(45000) | Should -Be $true
+            $run.Clock.Elapsed.TotalSeconds | Should -BeLessThan 40
+            $run.Process.ExitCode | Should -Be 1
+            $out = Read-FeShared $run.Out
+            $out | Should -Match 'step docker-logs-since t=\d+\.\ds timeout=\d+s'
+            $out | Should -Match 'step health t=\d+\.\ds skipped: budget exhausted'
+            $out | Should -Not -Match 'step docker-logs-tail'
+            $out | Should -Match 'NOT MEASURED'
+            $out | Should -Match 'killed at its \d+s bound'
+            $out | Should -Match 'budget-exhausted=True'
+            $st = (Read-FeShared (Join-Path $script:FeHome 'failover-events-state.json')) | ConvertFrom-Json
+            $st.WatermarkReason | Should -Be 'held-not-measured'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $fx.Since)
+            (Test-Path -LiteralPath (Join-Path $script:FeHome 'failover-events.log')) | Should -Be $false
+        }
+
+        It 'a REFUSED tail probe is NOT MEASURED and HOLDS the watermark (it used to move it over a window nothing was written from)' {
+            $fx = Initialize-FeFixture -Mode 'tailfail'
+            $run = Start-FeCollector -Tag 'tailfail'
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 1
+            $out = Read-FeShared $run.Out
+            $out | Should -Match 'step docker-logs-tail t=\d+\.\ds'
+            $out | Should -Match 'coherence=untested'
+            $out | Should -Match 'NOT MEASURED'
+            $st = (Read-FeShared (Join-Path $script:FeHome 'failover-events-state.json')) | ConvertFrom-Json
+            $st.WatermarkReason | Should -Be 'held-not-measured'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $fx.Since)
+        }
+
+        It 'AC2: a collector KILLED in flight leaves its start line and the step it was in, and touches no state' {
+            # The wedge is the /health probe pointed at a listener that accepts
+            # but never answers: the collector blocks INSIDE its own process,
+            # with no docker shim involved — so killing it leaves no orphan
+            # grandchild holding anyone's handles (measured: a wedged docker
+            # shim leaves an inherited-handle `cmd.exe` behind for ~20 s).
+            $fx = Initialize-FeFixture -Mode 'ok'
+            $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+            $listener.Start(5)
+            $port = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+            try {
+                $run = Start-FeCollector -Tag 'killed' -HealthUrl ("http://127.0.0.1:{0}/health" -f $port)
+                $seen = $false
+                while ($run.Clock.Elapsed.TotalSeconds -lt 30 -and -not $run.Process.HasExited) {
+                    if ((Read-FeShared $run.Out) -match 'step health') { $seen = $true; break }
+                    Start-Sleep -Milliseconds 100
+                }
+                # The drain's own gesture at its bound.
+                if (-not $run.Process.HasExited) { $run.Process.Kill(); $null = $run.Process.WaitForExit(10000) }
+            } finally {
+                $listener.Stop()
+            }
+            $seen | Should -Be $true
+            $out = Read-FeShared $run.Out
+            $out | Should -Match '\[failover-events\] start pid=\d+'
+            foreach ($s in @('docker-logs-since', 'docker-logs-tail', 'parse', 'health')) {
+                $out | Should -Match ('\[failover-events\] step {0} t=\d+\.\ds' -f [regex]::Escape($s))
+            }
+            $out | Should -Not -Match 'step docker-inspect'
+            $out | Should -Not -Match 'NOT MEASURED'
+            $out | Should -Not -Match '\[failover-events\] ok '
+            (Read-FeShared (Join-Path $script:FeHome 'failover-events-state.json')) | Should -Be $fx.StateText
+        }
     }
 }
 
