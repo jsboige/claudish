@@ -1005,6 +1005,117 @@ function Get-EngineFatalStreakDecision {
     }
 }
 
+function Get-WatchdogGapDecision {
+    <#
+        #1242 - the pure half of the watchdog's self-observation: did a cycle
+        never happen?
+
+        On 28/11 01:02Z the cycle due on the hub seat left NO line in
+        watchdog.log, not even its header, with the machine up. Nothing on
+        that seat can say why (the TaskScheduler Operational log is disabled
+        there): a trigger that never fired and an instance that died before
+        its first write look the same, for ever. This closes the half that
+        needs no elevation - the NEXT cycle reads the last header it wrote
+        and says, in one greppable line, that one is missing.
+
+        No I/O, no clock (NowLocal injected), no elevation. The log stamps
+        are LOCAL time (Write-Log formats Get-Date), so the whole decision
+        stays in local time: a DST change moves both stamps alike.
+
+          no header in the tail   -> not a gap. A first run, or a tail that
+                                     cannot be read, is an UNKNOWN.
+          gap below 1.5 x cadence -> not a gap: the ordinary cadence, or a
+                                     cycle a few seconds late.
+          gap at or above it      -> one line.
+          cycles missed           -> round(gap / cadence) - 1: the headers
+                                     that should sit between the two and
+                                     do not. NOT floor - a 29.9-min hole IS
+                                     one missing cycle, and floor answered
+                                     0 on seven real lines (po-2023 log,
+                                     29/11). NOT ceil - a cycle one second
+                                     late would count two.
+          clock went backwards    -> not a gap (the previous header is
+                                     ahead of NowLocal).
+
+        BootLocal is optional. A boot instant INSIDE the gap is named; no
+        boot instant inside it is written "none". "None" is a fact about the
+        boot instant and nothing more: it does NOT say the machine was up - a
+        sleep or a fast-startup shutdown leaves LastBootUpTime where it was.
+        When the instant was not read the line says "unknown": an unread boot
+        must never pass for an absent one.
+
+        The line is built with the invariant culture on purpose: watchdog.log
+        is read by greps and by seats whose culture is not the writer's.
+    #>
+    param(
+        [AllowNull()][AllowEmptyCollection()][string[]]$LogTail,
+        [Parameter(Mandatory)][datetime]$NowLocal,
+        [ValidateRange(1, 1440)][int]$CadenceMinutes = 15,
+        [object]$BootLocal = $null
+    )
+
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $threshold = [math]::Round($CadenceMinutes * 1.5, 1)
+    $d = [PSCustomObject]@{
+        IsGap            = $false
+        Line             = ''
+        PreviousHeader   = $null
+        GapMinutes       = $null
+        ThresholdMinutes = $threshold
+        CyclesMissed     = 0
+        BootKnown        = $false
+        BootInGap        = $false
+    }
+
+    # The LAST header in the tail is the previous cycle's. A BOM can sit in
+    # front of the very first line of the file; nothing else may precede the
+    # stamp on a header line.
+    $lastStamp = $null
+    if ($null -ne $LogTail) {
+        foreach ($line in $LogTail) {
+            if ($null -eq $line) { continue }
+            $t = ([string]$line).TrimStart([char]0xFEFF)
+            if ($t -match '^\[(?<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] === Watchdog check ===') {
+                $lastStamp = $Matches['ts']
+            }
+        }
+    }
+    if (-not $lastStamp) { return $d }
+
+    $prev = [datetime]::ParseExact($lastStamp, 'yyyy-MM-dd HH:mm:ss', $inv)
+    $d.PreviousHeader = $prev
+    $gap = ($NowLocal - $prev).TotalMinutes
+    $d.GapMinutes = [math]::Round($gap, 1)
+    if ($gap -lt $threshold) { return $d }
+
+    # The headers that should sit between the two and do not. Round, not
+    # floor: a 29.9-min hole is one missing cycle (floor says 0). Round, not
+    # ceil: a cycle one second late is not a second missing cycle.
+    $missed = [int][math]::Round($gap / $CadenceMinutes, [System.MidpointRounding]::AwayFromZero) - 1
+    if ($missed -lt 0) { $missed = 0 }
+
+    # Wording is load-bearing. "none" = no boot instant inside the gap; it is
+    # NOT "the machine was up".
+    $bootText = 'unknown'
+    if ($BootLocal -is [datetime]) {
+        $d.BootKnown = $true
+        if ($BootLocal -gt $prev) {
+            $d.BootInGap = $true
+            $bootText = $BootLocal.ToString('yyyy-MM-dd HH:mm:ss', $inv)
+        }
+        else {
+            $bootText = 'none'
+        }
+    }
+
+    $d.IsGap = $true
+    $d.CyclesMissed = $missed
+    $d.Line = 'GAP: previous header ' + $prev.ToString('yyyy-MM-dd HH:mm:ss', $inv) +
+        ', ' + $d.GapMinutes.ToString($inv) + ' min (>= ' + $threshold.ToString($inv) +
+        '), cycles missed: ' + $missed.ToString($inv) + ', boot inside gap: ' + $bootText
+    return $d
+}
+
 function ConvertTo-WatchdogStateJson {
     <#
         .SYNOPSIS
@@ -3422,6 +3533,7 @@ Export-ModuleMember -Function @(
     'Get-EngineFatalStreakDecision'
     'Get-EngineFatalStreakThreshold'
     'Get-EngineFatalStreakMarkerName'
+    'Get-WatchdogGapDecision'
     'ConvertTo-WatchdogStateJson'
     'ConvertFrom-WatchdogStateJson'
     'Get-EngineWatchdogDecision'
