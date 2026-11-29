@@ -240,8 +240,13 @@ def find_bash():
             candidates.append(os.path.join(root, "Programs", "Git", "bin", "bash.exe"))
     git = shutil.which("git")
     if git:
+        # #1186: a text-mode read names its codec and its error handler. Left
+        # to the seat's locale it decodes strictly, and a byte that codec
+        # cannot map returns stdout=None under returncode 0 (#1175) - then
+        # `.strip()` dies. A UTF-8 path may carry such a byte.
         exec_path = subprocess.run(
-            [git, "--exec-path"], capture_output=True, text=True, timeout=30
+            [git, "--exec-path"], capture_output=True, encoding="utf-8",
+            errors="replace", timeout=30,
         ).stdout.strip()
         for _ in range(5):
             if exec_path:
