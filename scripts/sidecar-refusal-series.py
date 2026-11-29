@@ -14,7 +14,7 @@ The `bytes_out=96` is the upstream's error payload; `status=429` with that body
 is the shape this series counts (the other shape measured, `status=400
 bytes_out=253`, is a resolution failure, not a wall, and is counted apart).
 
-Three rules this reader enforces, each one a mistake already made:
+Five rules this reader enforces, each one a mistake already made:
 
 1. **A closed day only.** A day is `closed` when the corpus covers it from
    00:00:00Z to 24:00:00Z and the day is over. The journal of a container starts
@@ -51,7 +51,16 @@ Three rules this reader enforces, each one a mistake already made:
    row, and a day with no line reads `absent`: no ratio, no measurement, the
    whole day being the hole. A day BEFORE the first or AFTER the last is not
    in the corpus and gets no row -- nothing says the journal was meant to be
-   there.
+   there. `absent` keys on the LINE, never on the `[ttft]`: a day whose every
+   request was refused has lines and no `[ttft]` (rule 3), and it is the
+   worst day of the series, not a day without a journal.
+5. **The input is read as bytes.** Whatever pipes the journal, its encoding
+   does not decide the count. A BOM at the head of the stream is stripped.
+   Windows PowerShell 5.1 encodes a native pipe with the console's output
+   encoding, and on a console in code page 65001 that encoding writes its
+   BOM first: the journal's first line was then lost (measured on this seat:
+   9400 lines read, 9399 counted). pwsh 7 writes none, and neither does a
+   `--log` dump.
 
 The `upstream-nonok` fields are parsed ORDER-INDEPENDENTLY (the kv pairs are
 read as pairs, the order in the line is not assumed): the field order in the
@@ -167,6 +176,25 @@ def with_absent_days(rows):
             dt.datetime.strptime(day, "%Y-%m-%d") + dt.timedelta(days=1)
         ).strftime("%Y-%m-%d")
     return out
+
+
+def _decoded_lines(handle):
+    """The journal's bytes -> text, one line at a time.
+
+    The journal is UTF-8, and it is read as BYTES on purpose: the reader must
+    not depend on the interpreter's own stdin encoding (cp1252 on this fleet).
+
+    A BOM at the head of the stream is stripped. Windows PowerShell 5.1
+    encodes a native pipe with the console's output encoding; on a console in
+    code page 65001 that encoding writes its BOM first, and the timestamp of
+    the FIRST line is then preceded by three bytes the `^` anchor does not
+    accept: that line was silently lost from the count (measured on this
+    seat's journal: 9400 lines read, 9399 counted).
+    """
+    for raw in handle:
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", "replace")
+        yield raw.lstrip("\ufeff")
 
 
 def scan(lines):
@@ -471,11 +499,11 @@ def main(argv=None):
     path = args.log or "(stdin)"
     try:
         if args.log:
-            handle = open(args.log, "r", encoding="utf-8", errors="replace")
+            handle = open(args.log, "rb")
         else:
-            handle = sys.stdin
+            handle = getattr(sys.stdin, "buffer", sys.stdin)
         try:
-            rows, control = scan(handle)
+            rows, control = scan(_decoded_lines(handle))
         finally:
             if args.log:
                 handle.close()

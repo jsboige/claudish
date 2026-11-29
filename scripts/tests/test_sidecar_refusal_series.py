@@ -31,7 +31,12 @@ cycle for #445. The hand count had three ways of being wrong, each pinned here:
 8. a day with NO line at all, between two days of the corpus, is `absent`:
    it gets a row of its own, it carries no ratio, and the whole day is named
    as the hole (1440 min, with both bounds). A day outside the corpus extent
-   gets no row at all.
+   gets no row at all. `absent` keys on the LINE, never on the `[ttft]`: a day
+   whose every request was refused has lines and no `[ttft]`, and it is the
+   worst day of the series, not a day without a journal;
+9. the input is read as bytes, whatever the interpreter's own stdin encoding:
+   a BOM at the head of the stream (Windows PowerShell 5.1 writes one on a
+   console in code page 65001) never costs the first line.
 
 Run standalone:   python scripts/tests/test_sidecar_refusal_series.py
 Or under pytest:  pytest scripts/tests/test_sidecar_refusal_series.py
@@ -42,6 +47,7 @@ import importlib.util
 import io
 import json
 import os
+import sys
 import tempfile
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -85,6 +91,28 @@ def _whole_day(day):
         for h in range(24)
         for m in (0, 10, 20, 30, 40, 50)
     ]
+
+
+def _refusal_day(day):
+    """One refusal line every ten minutes of a UTC day, and no `[ttft]` line:
+    the journal is there, and every request it saw was refused."""
+    return [
+        "%sT%02d:%02d:45.178012601Z [claudish] [relay] upstream-nonok "
+        "status=429 route=/v1/messages bytes_in=378977 bytes_out=96" % (day, h, m)
+        for h in range(24)
+        for m in (0, 10, 20, 30, 40, 50)
+    ]
+
+
+def _wall_corpus():
+    """Three days of extent; the middle one holds refusals only."""
+    lines = (
+        _whole_day("2026-11-26")
+        + _refusal_day("2026-11-27")
+        + _whole_day("2026-11-28")
+    )
+    lines.append(_ttft("2026-11-29T00:05:00.000000000Z"))
+    return _log(lines)
 
 
 def _log(lines):
@@ -453,6 +481,56 @@ def test_the_day_before_an_absent_day_keeps_the_ordinary_end_rule():
     assert after["max_gap_minutes"] == 10.0, after
 
 
+def test_a_day_whose_every_request_was_refused_is_not_absent():
+    # A refused request writes no `[ttft]` line (rule 3), so a day on which
+    # every request was refused has lines and zero `[ttft]`. That is the worst
+    # day this series exists to show: it IS measured, and `absent` would hide
+    # its 144 refusals behind the word that means "no journal". The
+    # discriminator of `absent` is the LINE, never the `[ttft]`.
+    path = _wall_corpus()
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-30T00:00:00Z"])
+    assert rc == 0, out
+    row = [l for l in out.splitlines() if l.startswith("2026-11-27")][0]
+    cells = [c.strip() for c in row.split("|")]
+    # day | verdict | first | last | lines | [ttft] | refusals | 429/96 | other
+    #      | ratio | [Request] | max gap min
+    assert cells[1] != "absent", row
+    assert cells[4] == "144", row
+    assert cells[5] == "0", row
+    assert cells[6] == "144", row
+    assert cells[7] == "144", row
+    # no denominator: the ratio is not a number, and it is not 0.00 either
+    assert cells[9] == "n/a", row
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-30T00:00:00Z", "--json"])
+    assert rc == 0, out
+    day = [d for d in json.loads(out)["days"] if d["day"] == "2026-11-27"][0]
+    assert day["verdict"] != "absent", day
+    assert day["absent"] is False, day
+    assert day["lines"] == 144, day
+    assert day["ttft"] == 0, day
+    assert day["refusals"] == 144, day
+    assert day["refusal_429_96"] == 144, day
+    assert day["other_refusals"] == 0, day
+    assert day["per_100_ttft"] is None, day
+
+
+def test_the_control_line_does_not_count_a_day_of_refusals_only_as_absent():
+    # `absent=` counts the days with NO line at all, not the days without a
+    # `[ttft]` line. Same corpus twice: the middle day empty reads absent=1,
+    # the middle day holding 144 refusals reads absent=0.
+    rc, out, _ = _run(["--log", _wall_corpus(), "--now", "2026-11-30T00:00:00Z"])
+    assert rc == 0, out
+    head = out.splitlines()[0]
+    assert "days=4" in head and "absent=0" in head, head
+    # positive control: the same extent, the middle day really empty
+    lines = _whole_day("2026-11-26") + _whole_day("2026-11-28")
+    lines.append(_ttft("2026-11-29T00:05:00.000000000Z"))
+    rc, out, _ = _run(["--log", _log(lines), "--now", "2026-11-30T00:00:00Z"])
+    assert rc == 0, out
+    head = out.splitlines()[0]
+    assert "days=4" in head and "absent=1" in head, head
+
+
 def test_the_days_outside_the_corpus_extent_get_no_row():
     # Nothing says the journal was meant to be there before the first line or
     # after the last one: those days get no row, absent or not.
@@ -529,6 +607,62 @@ def test_exit_contract():
     assert _run(["--log", path, "--now", "not-an-instant"])[0] == 2
     assert _run(["--log", path, "--gap-minutes", "0"])[0] == 2
     assert _run(["--log", path, "--now", "2026-11-29T00:00:00Z"])[0] == 0
+
+
+# 9. The input's bytes never decide the count.
+
+def test_a_dump_that_starts_with_a_byte_order_mark_keeps_its_first_line():
+    # Windows PowerShell 5.1 encodes a native pipe with the console's output
+    # encoding, and on a console in code page 65001 that encoding writes a
+    # BOM first. The first line's timestamp was then preceded by three bytes
+    # the `^` anchor refused, and that line was lost from the count
+    # (measured on this seat's journal: 9400 read, 9399 counted, the table
+    # of the 28/11 differing by exactly one line).
+    path = _log(_whole_day("2026-11-28"))
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    bom = path + ".bom"
+    with open(bom, "wb") as fh:
+        fh.write(b"\xef\xbb\xbf" + raw)
+    rc, out, _ = _run(["--log", bom, "--now", "2026-11-30T00:00:00Z"])
+    assert rc == 0, out
+    row = [l for l in out.splitlines() if l.startswith("2026-11-28")][0]
+    cells = [c.strip() for c in row.split("|")]
+    # the first line of this corpus is a `[ttft]` one: losing it takes one
+    # off the denominator, and the first line off the clock
+    assert cells[2] == "00:00:00", row
+    assert cells[4] == "144", row
+    assert cells[5] == "144", row
+
+
+def test_a_dump_piped_with_a_byte_order_mark_keeps_its_first_line():
+    # The pipe itself, the shape PowerShell 5.1 hands over: a BOM, then the
+    # non-ASCII characters already turned into `?`. stdin is read as bytes,
+    # whatever the interpreter's own stdin encoding is (cp1252 here, as on a
+    # console of this fleet): under that encoding the BOM reads `ï»¿`, three
+    # characters the anchor refuses just the same.
+    data = (
+        b"\xef\xbb\xbf"
+        b"2026-11-28T00:00:00.000000000Z   [ttft] anthropic model=x reqN=1 headers=10ms\n"
+        b"2026-11-28T00:00:01.000000000Z [claudish] [relay] upstream-nonok "
+        b"status=429 route=/v1/messages bytes_in=378977 bytes_out=96\n"
+        b"2026-11-28T00:00:02.000000000Z [Relay] upstream DOWN after 2 failure(s) ? AUTONOMOUS\n"
+    )
+    stdin = sys.stdin
+    sys.stdin = io.TextIOWrapper(io.BytesIO(data), encoding="cp1252")
+    try:
+        rc, out, _ = _run(["--now", "2026-11-30T00:00:00Z"])
+    finally:
+        sys.stdin = stdin
+    assert rc == 0, out
+    assert "input=(stdin)" in out.splitlines()[0], out
+    row = [l for l in out.splitlines() if l.startswith("2026-11-28")][0]
+    cells = [c.strip() for c in row.split("|")]
+    assert cells[4] == "3", row
+    assert cells[5] == "1", row
+    assert cells[6] == "1", row
+    # the first line is the only `[ttft]`: without it the ratio reads n/a
+    assert cells[9] == "100.00", row
 
 
 def test_the_since_and_until_filters_bound_the_days():
