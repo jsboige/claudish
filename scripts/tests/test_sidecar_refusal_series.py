@@ -17,7 +17,8 @@ cycle for #445. The hand count had three ways of being wrong, each pinned here:
    - a day cut by a drained recreate is `holed`, and the gap is NAMED;
    - the gaps are read over the WHOLE sorted corpus and charged to the day(s)
      they overlap, cut at midnight: a hole across midnight is named on both
-     days, and the day before it is never `closed`;
+     days, and the day before it is not `closed` unless its last line
+     already sits within the slack of midnight;
    - the end of a day is covered when its last line is within the slack of
      midnight OR the gap leaving the day is under the hole threshold (the
      journal was there, merely idle). A later day existing is NOT enough.
@@ -370,9 +371,10 @@ def test_a_day_with_no_line_at_all_is_printed_absent_and_without_a_ratio():
     assert cells[9] == "n/a", row
     # the whole day IS the hole
     assert cells[11] == "1440", row
-    # the day before it is cut by that hole: it is never `closed`
+    # the 26/11 ends at 23:50, outside the slack of midnight, and the gap
+    # leaving it is the absent day: its tail is cut, it reads `partial`
     before = [l for l in out.splitlines() if l.startswith("2026-11-26")][0]
-    assert before.split("|")[1].strip() != "closed", before
+    assert before.split("|")[1].strip() == "partial", before
     head = out.splitlines()[0]
     assert "days=4" in head and "absent=1" in head, head
 
@@ -419,6 +421,36 @@ def test_two_absent_days_in_a_row_are_named_one_by_one():
     assert days["2026-11-28"]["max_gap_minutes"] == 1440.0, days["2026-11-28"]
     assert days["2026-11-26"]["verdict"] != "closed", days["2026-11-26"]
     assert days["2026-11-29"]["verdict"] != "closed", days["2026-11-29"]
+
+
+def test_the_day_before_an_absent_day_keeps_the_ordinary_end_rule():
+    # An absent day does not cut its neighbour by itself. The end of a day is
+    # covered when its last line sits within the slack of midnight: the 26/11
+    # is then `closed` with a line at 23:57, exactly as it would be with a
+    # line at 00:00 the next day. The hole belongs to the absent day alone.
+    lines = _whole_day("2026-11-26") + _whole_day("2026-11-28")
+    lines.append(_ttft("2026-11-29T00:05:00.000000000Z"))
+    # out of order on purpose: the gaps are read over the sorted corpus
+    lines.append(_ttft("2026-11-26T23:57:00.000000000Z"))
+    path = _log(lines)
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-30T00:00:00Z", "--json"])
+    assert rc == 0, out
+    days = {d["day"]: d for d in json.loads(out)["days"]}
+    assert days["2026-11-27"]["verdict"] == "absent", days["2026-11-27"]
+    before = days["2026-11-26"]
+    assert before["verdict"] == "closed", before
+    assert before["comparable"] is True, before
+    assert before["last"] == "2026-11-26T23:57:00+00:00", before
+    # 23:57 -> 00:00 two days later
+    assert before["gap_leaving_minutes"] == 1443.0, before
+    # the piece of the hole charged to the 26/11 is the 3 min to midnight,
+    # under the 10 min between its own lines
+    assert before["max_gap_minutes"] == 10.0, before
+    # the day after the absent one starts at midnight: it loses nothing
+    after = days["2026-11-28"]
+    assert after["verdict"] == "closed", after
+    assert after["first"] == "2026-11-28T00:00:00+00:00", after
+    assert after["max_gap_minutes"] == 10.0, after
 
 
 def test_the_days_outside_the_corpus_extent_get_no_row():
