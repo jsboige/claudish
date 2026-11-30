@@ -592,10 +592,18 @@ def main():
         "n": 0, "out": 0, "in": 0, "cr": 0, "cc": 0,
         "cron": 0, "int": 0, "sub": 0, "compact": 0, "cont": 0})
     dev = collections.defaultdict(lambda: {"n": 0, "out": 0})
+    # machine:workspace (#116, user consigne 29/11: the Anthropic consumption
+    # reads by machine:workspace, NEVER as a per-machine rollup). The machine
+    # is the request ENVELOPE's — the seat that asked — never the archive's
+    # name; an envelope without one lands in the named bucket NO_MACHINE, never
+    # in another machine. Same response set as the Workspace table.
+    mws = collections.defaultdict(lambda: {
+        "n": 0, "out": 0, "in": 0, "cr": 0, "cc": 0, "compact": 0, "cont": 0})
     hours = collections.Counter()
     top_out = []
     tot = {"n": 0, "out": 0, "in": 0, "cr": 0, "cc": 0, "unp": 0}
     models = collections.Counter()
+    unreadable_envelopes = 0
 
     for ts, pid, path in resps:
         try:
@@ -631,6 +639,13 @@ def main():
             env = json.loads(
                 open(cands[-1][1], encoding="utf-8", errors="replace").read())
         except (OSError, ValueError):
+            # A matched response whose envelope cannot be read is UNPAIRED, not
+            # silently missing: it sits in tot["n"] and in no table, so counting
+            # it here is what keeps every table's denominator true (found by the
+            # machine:workspace control line on the 20-27/11 hub corpus: 6 such
+            # responses made it read 42,556 of 42,562).
+            tot["unp"] += 1
+            unreadable_envelopes += 1
             continue
         body = env.get("body", env)
         s = body.get("system")
@@ -639,6 +654,13 @@ def main():
         ) if isinstance(s, list) else (s or "")
         raw = json.dumps(body)
         w = workspace_of((stext + " " + raw).lower())
+        machine = str(env.get("machine") or "") or NO_MACHINE
+        mx = mws[(machine, w)]
+        mx["n"] += 1
+        mx["out"] += o
+        mx["in"] += i
+        mx["cr"] += cr
+        mx["cc"] += cc
         # #98: les champs d'attribution persistent dans l'enveloppe (device_id8,
         # workload) — exacts quand presents, regex du body en fallback (captures
         # pre-#98). Le piege 8 tient pour les deux sources : stamp PAR requete.
@@ -671,8 +693,10 @@ def main():
         lu = last_user.strip()
         if lu.startswith("CRITICAL: Respond with TEXT"):
             d["compact"] += 1
+            mx["compact"] += 1
         elif lu.startswith("This session is being continued"):
             d["cont"] += 1
+            mx["cont"] += 1
         if _subagent_flag(raw) is True:
             d["sub"] += 1
         k = (device, w, "cron" if cron else "interactif")
@@ -703,6 +727,20 @@ def main():
               f"{d['out']:11,d} {d['in']:10,d} {d['cr']:12,d} "
               f"{d['compact']:7d} {d['cont']:7d}")
     print()
+    # One row per machine:workspace, EVERY row (no --top cut: the cut of this
+    # table is the pair itself). No per-machine total line, by construction.
+    _mx_n = sum(m["n"] for m in mws.values())
+    _paired = tot["n"] - tot["unp"]
+    print("machine:workspace — machine = enveloppe req (le siege demandeur, jamais le "
+          "nom de l'archive) ; workspace = meme heuristique que ci-dessus ; "
+          "une ligne par machine:workspace, aucun total par machine, trie par OUT:")
+    print(f"  {'machine':18s} {'workspace':22s} {'n':>5s} {'OUT tok':>11s} "
+          f"{'in frais':>10s} {'cache_read':>12s} {'compact':>7s} {'continu':>7s}")
+    for (_mach, _w), m in sorted(mws.items(), key=lambda kv: (-kv[1]["out"], kv[0])):
+        print(f"  {_mach:18s} {_w:22s} {m['n']:5d} {m['out']:11,d} {m['in']:10,d} "
+              f"{m['cr']:12,d} {m['compact']:7d} {m['cont']:7d}")
+    print(_machine_workspace_control(_mx_n, _paired, tot["unp"], unreadable_envelopes))
+    print()
     print("Par device + workload (top):")
     for (dv, w, wl), c in sorted(dev.items(), key=lambda kv: -kv[1]["out"])[:a.top]:
         print(f"  {dv}  {w:22s} {wl:11s} n={c['n']:4d}  OUT={c['out']:10,d}")
@@ -712,6 +750,13 @@ def main():
     for o, ts in top_out[:5]:
         print(f"  {ts:%d %H:%M}  OUT={o:,}")
     return 0
+
+
+def _machine_workspace_control(row_count, paired, unpaired, unreadable):
+    cause = f" ; {unreadable:,} enveloppes illisibles" if unreadable else ""
+    return (f"  (controle: somme n = {row_count:,} sur {paired:,} reponses appariees"
+            + (" — EGAL" if row_count == paired else " — DIFFERENT, ne pas citer la table")
+            + f" ; {unpaired:,} non appariees hors table{cause})")
 
 
 if __name__ == "__main__":
