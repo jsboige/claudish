@@ -303,6 +303,57 @@ check("a credential-named key holding an object redacts its leaves",
       view_of(cv, _nested).replace(LOW, MASK))
 
 # ---------------------------------------------------------------------------
+# #1296: the three fail-open paths left after #1261. Each is a shape in which
+# a credential WOULD print; each was measured RED on aa7db9145 (the
+# coordinator's review of 30/11) and is GREEN here. Each has a mutant that
+# restores the OLD behaviour and turns the pin red.
+# ---------------------------------------------------------------------------
+N1_DOC = {"inboundKeys": {S_INBOUND: "guest"}}
+N2_DOC = {"models": {"sonnet": {"secret_value": LOW}}}
+N3_DOC = {"customEndpoints": {"x": {"url": "user:pa/ss@host"}}}
+N_WHAT = {
+    "N1": "the --path prefix printed a key name the whole view fingerprints",
+    "N2": "a credential-named LEAF inside an allowlisted subtree printed its value",
+    "N3": "a userinfo spanning a slash printed verbatim",
+}
+N_SECRET = {"N1": S_INBOUND, "N2": LOW, "N3": "user:pa/ss@host"}
+
+
+def n_text(mod, pid):
+    if pid == "N1":
+        # The whole view already fingerprints that key: only the --path
+        # prefix leaked it, so the probe goes through --path.
+        return "\n".join(mod.view(N1_DOC, "inboundKeys/" + S_INBOUND))
+    doc = N2_DOC if pid == "N2" else N3_DOC
+    return "\n".join(mod.view(doc))
+
+
+for pid in ("N1", "N2", "N3"):
+    text = n_text(cv, pid)
+    check(f"{pid} ({N_WHAT[pid]}) prints no credential",
+          N_SECRET[pid] not in text,
+          str(text).replace(LOW, MASK).replace(S_INBOUND, "lowentropy…"))
+
+# Controls for N2: a name that merely CONTAINS a credential word is not a
+# credential name, and the whole endpoint must stay readable.
+N2_CONTROLS = {
+    "a map key that merely contains a credential word keeps its subtree": (
+        {"models": {"qwen-token-plan": {"model": "glm-5.2"}}},
+        "/models/qwen-token-plan/model = glm-5.2"),
+    "a leaf named tokenizer keeps its value": (
+        {"models": {"sonnet": {"tokenizer": "bpe"}}}, "/models/sonnet/tokenizer = bpe"),
+    "a leaf named author keeps its value": (
+        {"models": {"sonnet": {"author": "j"}}}, "/models/sonnet/author = j"),
+    "a leaf named secretariat keeps its value": (
+        {"models": {"sonnet": {"secretariat": "k"}}}, "/models/sonnet/secretariat = k"),
+    "a leaf named authorship keeps its value": (
+        {"models": {"sonnet": {"authorship": "l"}}}, "/models/sonnet/authorship = l"),
+}
+for what, (doc, want) in N2_CONTROLS.items():
+    got = view_of(cv, doc).splitlines()
+    check(f"control: {what}", want in got, str(got))
+
+# ---------------------------------------------------------------------------
 # The mutants. An AC that says "a mutant is killed" is worth nothing unless
 # the kill is reproducible: each mutant below removes ONE guard from the
 # source, is loaded in memory, and must make exactly the probes of its own
@@ -328,6 +379,15 @@ def leaking(mod, ids):
     return {i for i in ids if LOW in view_of(mod, PROBES[i])}
 
 
+def leaking_1296(mod, ids):
+    """The #1296 probes, each with its own secret (LOW is not the one in N1)."""
+    out = set()
+    for i in ids:
+        if N_SECRET[i] in n_text(mod, i):
+            out.add(i)
+    return out
+
+
 MUTANTS = [
     ("M-A, the scheme test back to lower-case only",
      [(r'SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://")',
@@ -337,13 +397,26 @@ MUTANTS = [
      [("    if userinfo_shaped(s):", "    if False:")],
      {"R4", "R5"}),
     ("M-C, the credential-name denylist removed",
-     [("    if under_cred or credential_key(key):", "    if under_cred:"),
+     [("    if under_cred or credential_leaf(key):", "    if under_cred:"),
       ("            cred = under_cred or credential_key(k)", "            cred = under_cred")],
      {"R7"}),
+    # #1296, one mutant per fail-open path.
+    ("M-D, the --path prefix rendered without its parent (the #1296 shape)",
+     [('    rendered.append(render_key(seg, parent))', '    rendered.append(render_key(seg, None))')],
+     {"N1"}),
+    ("M-E, the leaf rule back to the last-word-only one (the #1296 shape)",
+     [("    if under_cred or credential_leaf(key):", "    if under_cred or credential_key(key):")],
+     {"N2"}),
+    ("M-F, the userinfo test back to the per-segment one (the #1296 shape)",
+     [("    return userinfo_spans_slash(s)", "    return False")],
+     {"N3"}),
 ]
 
 check("the review probes leak nothing on the fixed source",
       leaking(cv, LEAK_IDS) == set(), str(sorted(leaking(cv, LEAK_IDS))))
+check("the #1296 probes leak nothing on the fixed source",
+      leaking_1296(cv, ("N1", "N2", "N3")) == set(),
+      str(sorted(leaking_1296(cv, ("N1", "N2", "N3")))))
 
 for mname, snippets, expect in MUTANTS:
     try:
@@ -351,7 +424,10 @@ for mname, snippets, expect in MUTANTS:
     except AssertionError as e:
         check(f"mutant {mname} applies to the source", False, str(e))
         continue
-    got = leaking(variant, LEAK_IDS)
+    if expect & {"N1", "N2", "N3"}:
+        got = leaking_1296(variant, expect)
+    else:
+        got = leaking(variant, LEAK_IDS)
     check(f"mutant {mname} is killed by the pins", got == expect,
           f"leaking {sorted(got)}, expected {sorted(expect)}")
 
