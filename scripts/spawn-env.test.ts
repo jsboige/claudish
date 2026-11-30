@@ -38,6 +38,14 @@ const ALLOWLIST: AllowlistEntry[] = [
     text: 'const r = spawnSync(process.execPath, ["test", treeDir, "--timeout", "5000"], {',
     reason: "main-authored strict-runner child (arrived #919)",
   },
+  // #641 R1 (2026-11-30): main-authored, arrived with the main-forward sync.
+  // The child is the liveness probe run against a port nothing listens on; it
+  // reads no claudish session identity, only the URL it is handed.
+  {
+    file: "packages/cli/src/fork/server/healthcheck-liveness.test.ts",
+    text: 'const proc = Bun.spawnSync(["bun", "run", PROBE_ABS, url], { cwd: REPO_ROOT });',
+    reason: "main-authored liveness-probe child (arrived #641 R1)",
+  },
 ];
 
 describe("spawn env rule", () => {
