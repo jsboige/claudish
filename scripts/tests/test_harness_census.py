@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Pins for harness-census.py (EPIC #1316 -- the slimming campaign's before/after instrument).
+
+What is pinned: one bundle per request (a re-injected file counted once, at
+its largest), the last segment cut at its closing tag, the owner axis never
+printing a full path, even sampling, the window bound, and -- end to end --
+that no byte of carried content reaches stdout.
+
+Run: python scripts/tests/test_harness_census.py
+"""
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import sys
+import tempfile
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_SPEC = importlib.util.spec_from_file_location(
+    "harness_census", os.path.join(_HERE, "..", "harness-census.py"))
+hc = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(hc)
+
+FAILS = []
+SENTINEL = "SENTINEL-CONTENT-NEVER-PRINTED"
+
+
+def check(name, cond, detail=""):
+    if cond:
+        print(f"  ok   {name}")
+    else:
+        print(f"  FAIL {name} {detail}")
+        FAILS.append(name)
+
+
+def block(files, tail=""):
+    parts = [f"Contents of {p} (instructions):\n\n{body}\n" for p, body in files]
+    return "<system-reminder>\n" + "\n".join(parts) + "</system-reminder>" + tail
+
+
+def body_with(*texts, cwd=r"d:\dev\alpha"):
+    msgs = [{"role": "user", "content": [{"type": "text", "text": t} for t in texts]}]
+    msgs[0]["content"].append({"type": "text", "text": f"Primary working directory: {cwd}\n"})
+    return {"model": "x", "messages": msgs}
+
+
+print("carriers")
+g = r"C:\Users\someone\.claude\CLAUDE.md"
+r = r"d:\dev\alpha\CLAUDE.md"
+b = body_with(block([(g, "a" * 100), (r, "b" * 50)], tail="\n<system-reminder>other " + "z" * 900 + "</system-reminder>"))
+c = hc.carriers(b)
+check("two files found", set(c) == {g, r}, str(c.keys()))
+check("last segment cut at its closing tag (trap 3)", c[r] < 200, str(c[r]))
+b2 = body_with(block([(g, "a" * 100)]), block([(g, "a" * 300)]))
+c2 = hc.carriers(b2)
+check("a re-injected path counts once, at its largest (trap 2)", len(c2) == 1 and c2[g] > 300, str(c2))
+b3 = body_with(block([(r"d:\dev\alpha\notes.txt", "x" * 40)]))
+check("a non-.md carrier is ignored", hc.carriers(b3) == {}, str(hc.carriers(b3)))
+check("no harness block -> empty", hc.carriers(body_with("hello")) == {})
+
+print("owner_of")
+check("windows global", hc.owner_of(g) == ("global", ".claude/CLAUDE.md"), str(hc.owner_of(g)))
+check("linux global", hc.owner_of("/home/u/.claude/rules/x.md") == ("global", ".claude/rules/x.md"))
+check("memory index",
+      hc.owner_of(r"C:\Users\someone\.claude\projects\d--dev-alpha\memory\MEMORY.md")
+      == ("memory", "d--dev-alpha/MEMORY.md"))
+check("repo rule", hc.owner_of(r"d:\dev\alpha\.claude\rules\r.md") == ("alpha", ".claude/rules/r.md"))
+check("repo CLAUDE.md", hc.owner_of(r) == ("alpha", "CLAUDE.md"))
+check("no user name in any tail",
+      all("someone" not in "/".join(hc.owner_of(p)) for p in (
+          g, r"C:\Users\someone\.claude\projects\d--dev-alpha\memory\MEMORY.md")))
+
+print("sample_evenly")
+names = [f"n{i:03d}" for i in range(100)]
+s = hc.sample_evenly(names, 10)
+check("capped", len(s) == 10, str(len(s)))
+check("spread across the window", s[0] == "n000" and s[-1] >= "n090", str(s))
+check("small list read in full", hc.sample_evenly(names[:5], 10) == names[:5])
+
+print("end to end")
+with tempfile.TemporaryDirectory() as d:
+    def cap(name, machine, body):
+        with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+            json.dump({"ts": "x", "machine": machine, "body": body}, f)
+    secret_body = body_with(block([(g, SENTINEL + "a" * 100), (r, SENTINEL + "b" * 50)]))
+    cap("req-1-1-2026-11-30T06-10-00-000Z-x.json", "myia-m1", secret_body)
+    cap("req-1-2-2026-11-30T07-10-00-000Z-x.json", "myia-m2",
+        body_with(block([(g, SENTINEL + "a" * 100)]), cwd=r"d:\dev\beta"))
+    cap("req-1-3-2026-11-30T15-10-00-000Z-x.json", "myia-m1", secret_body)  # outside the window
+    for as_json in (False, True):
+        buf = io.StringIO()
+        argv = [d, "--since=2026-11-30T06", "--until=2026-11-30T14"] + (["--json"] if as_json else [])
+        with contextlib.redirect_stdout(buf):
+            rc = hc.main(argv)
+        out = buf.getvalue()
+        tag = "json" if as_json else "text"
+        check(f"{tag}: exit 0", rc == 0, str(rc))
+        check(f"{tag}: no carried content on stdout", SENTINEL not in out)
+        check(f"{tag}: no user name on stdout", "someone" not in out)
+    res = json.loads(out)
+    check("window bound excludes the 15Z capture", sum(res["captures"].values()) == 2, str(res["captures"]))
+    lanes = {(x["machine"], x["lane"]) for x in res["lanes"]}
+    check("lanes keyed by machine and cwd basename",
+          lanes == {("myia-m1", "alpha"), ("myia-m2", "beta")}, str(lanes))
+    gl = [f for f in res["files"] if f["owner"] == "global"]
+    check("global file seen on both lanes", gl and gl[0]["lanes"] == 2, str(gl))
+    check("total is the sum of file volumes",
+          res["est_total_chars"] == sum(f["est_chars"] for f in res["files"]))
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+        rc = hc.main([d, "--since=2026-12-01T00"])
+    check("empty window -> exit 1, not a zero census", rc == 1, str(rc))
+
+print(f"\n{'FAIL' if FAILS else 'PASS'}: {len(FAILS)} failure(s)")
+sys.exit(1 if FAILS else 0)
