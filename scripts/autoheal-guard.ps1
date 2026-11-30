@@ -140,15 +140,26 @@ function Get-LabeledContainers([string]$Key) {
     $out = @()
     foreach ($l in $lines) {
         $p = $l -split '\|', 2
-        if ($p.Count -eq 2 -and $p[1]) { $out += $p[0] }
+        # The VALUE must be 'true'. Upstream autoheal filters on
+        # `label=<key>=true`; a container labelled `<key>=false` is NOT healed
+        # by it. Measured by the coordinator on ai-01 (30/11): a value-`false`
+        # label read as in scope produced a FALSE AMPLIFIER - and since the
+        # verdict IS the exit code, a false 2 stops a cycle for nothing.
+        if ($p.Count -eq 2 -and $p[1] -eq 'true') { $out += $p[0] }
     }
     return , $out
 }
 
-function Write-Recommendation([string]$Agent, [string]$Scope) {
+function Write-Recommendation($Amplifiers) {
+    # The agents named here are the ones the loop FOUND reaching a claudish
+    # container, never $agents[0]: on a host whose first agent is harmless and
+    # whose second is the amplifier, a fixed index names the wrong agent and
+    # the host change goes to the wrong place (coordinator's review, 30/11).
+    $named = @(@($Amplifiers) | ForEach-Object { "'" + $_.Name + "' (scope " + $_.Scope + ")" }) -join ', '
     Write-Output ""
+    Write-Output ("  amplified by: {0}" -f $named)
     Write-Output "  recommended (a HOST change - NOT applied here, the host belongs to its owner lane):"
-    Write-Output ("    - narrow the agent '{0}' scope from '{1}' to a dedicated label key" -f $Agent, $Scope)
+    Write-Output "    - narrow the agent's scope from its current key to a dedicated label key"
     Write-Output "      (AUTOHEAL_CONTAINER_LABEL=<key>), and label ONLY the containers that may"
     Write-Output "      be healed that way. A claudish sidecar must NOT carry that label:"
     Write-Output "      its restart path is scripts/claudish-drain.ps1 (drain to a true zero, then"
@@ -182,13 +193,21 @@ if ($null -eq $agents) {
     exit 1
 }
 
+# MEASURED LIMIT of the branch below, stated so nobody reads 'OK' as more than
+# it is: the agent is found only through AUTOHEAL_CONTAINER_LABEL in its own
+# env. A build that DROPPED that key would be invisible here, and this branch
+# would print OK. On the official image it cannot happen - `docker image
+# inspect willfarrell/autoheal` on ai-01 shows the image's own ENV carries
+# AUTOHEAL_CONTAINER_LABEL=autoheal, so every container from it has the key
+# (coordinator's measurement, 30/11). An EMPTY value is a different case and is
+# handled one branch below: UNKNOWN, never OK.
 if ($agents.Count -eq 0) {
     Write-Output "  agent      : none (no container on this host carries AUTOHEAL_CONTAINER_LABEL)"
     Write-Output "  verdict    : OK - no autoheal agent on this host, so nothing can restart the sidecar undrained"
     exit 0
 }
 
-$amplifier = $false
+$amplifiers = @()
 foreach ($ag in $agents) {
     Write-Output ("  agent      : {0} (scope={1})" -f $ag.Name, $ag.Scope)
     if ([string]::IsNullOrWhiteSpace($ag.Scope)) {
@@ -224,16 +243,16 @@ foreach ($ag in $agents) {
         $inScope = @($labeled | Where-Object { $claudish -contains $_ })
     }
     if ($inScope.Count -gt 0) {
-        $amplifier = $true
+        $amplifiers += [pscustomobject]@{ Name = $ag.Name; Scope = $ag.Scope }
         Write-Output ("  in scope   : {0} <- an unhealthy one is restarted by the agent, undrained" -f ($inScope -join ', '))
     } else {
         Write-Output "  in scope   : none"
     }
 }
 
-if ($amplifier) {
+if ($amplifiers.Count -gt 0) {
     Write-Output "  verdict    : AMPLIFIER - an autoheal agent on this host can restart a claudish container without a drain"
-    Write-Recommendation $agents[0].Name $agents[0].Scope
+    Write-Recommendation $amplifiers
     exit 2
 }
 

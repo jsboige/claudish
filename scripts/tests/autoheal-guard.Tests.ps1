@@ -199,6 +199,19 @@ Describe 'autoheal-guard' {
             $r.Code | Should -Be 0
         }
 
+        It 'says OK when the claudish container carries the scoped KEY with a value other than true' {
+            # Upstream autoheal filters on `label=<key>=true`: a container
+            # carrying `<key>=false` is NOT healed by it. Measured by the
+            # coordinator on ai-01 (30/11): reading the value-`false` label as
+            # in scope produced a FALSE AMPLIFIER, and the verdict IS the exit
+            # code - a false 2 stops a cycle for nothing.
+            $r = Invoke-Guard -Ps 'claudish-sidecar|false@@qdrant_autoheal|' `
+                -Agents '/claudish-sidecar@@/qdrant_autoheal AUTOHEAL_CONTAINER_LABEL=autoheal'
+            $r.Out | Should -Match 'in scope\s+:\s+none'
+            $r.Out | Should -Match '(?m)^\s*verdict\s+:\s+OK\b'
+            $r.Code | Should -Be 0
+        }
+
         It 'says UNKNOWN and exits 1 when the label read gives no signal' {
             $r = Invoke-Guard -Ps 'claudish-sidecar|@@qdrant_autoheal|' `
                 -Agents '/claudish-sidecar@@/qdrant_autoheal AUTOHEAL_CONTAINER_LABEL=heal-me'
@@ -219,6 +232,32 @@ Describe 'autoheal-guard' {
         It 'prints that an unmeasured host is not a disarmed host' {
             $r = Invoke-Guard -AgentDown
             $r.Out | Should -Match 'NOT .OK.'
+        }
+
+        It 'says UNKNOWN and exits 1 when the agent declares an EMPTY scope - never OK' {
+            # Mutant A2 of the coordinator's review (30/11): flipping this
+            # branch to OK survived 20/20. An empty scope is the image's
+            # client-side default, and that default heals everything - but it
+            # is not measurable from here, so the honest verdict is UNKNOWN.
+            $r = Invoke-Guard -Ps 'claudish-sidecar|@@qdrant_autoheal|' `
+                -Agents '/qdrant_autoheal AUTOHEAL_CONTAINER_LABEL='
+            $r.Out | Should -Match '(?m)^\s*verdict\s+:\s+UNKNOWN\b'
+            $r.Out | Should -Not -Match 'verdict\s+:\s+OK'
+            $r.Out | Should -Match 'EMPTY scope'
+            $r.Code | Should -Be 1
+        }
+
+        It 'says UNKNOWN when the declared scope is not a label-key shape, and never sends it to docker' {
+            # Mutant A6 of the coordinator's review: removing Test-ScopeKey
+            # survived (safe direction, still to be pinned). A scope carrying a
+            # quote or a backtick would break - or inject into - the Go
+            # template, so it is not measurable from here.
+            $r = Invoke-Guard -Ps 'claudish-sidecar|@@qdrant_autoheal|' `
+                -Agents '/qdrant_autoheal AUTOHEAL_CONTAINER_LABEL=bad"key'
+            $r.Out | Should -Match '(?m)^\s*verdict\s+:\s+UNKNOWN\b'
+            $r.Out | Should -Match 'label-key shape'
+            $r.Code | Should -Be 1
+            @($r.Calls | Where-Object { $_ -match 'bad' }).Count | Should -Be 0
         }
     }
 
@@ -289,6 +328,18 @@ Describe 'autoheal-guard' {
             $r.Out | Should -Match 'rollback'
             # And the verb log stays clean (see the read-only Context).
             @($r.Calls | Where-Object { $_ -match $script:MutatingVerb }).Count | Should -Be 0
+        }
+
+        It 'names the agent that actually reaches a claudish container, not the first one read' {
+            # Coordinator's review (30/11): a fixed index ($agents[0]) names the
+            # wrong agent whenever the harmless one is read first - and the host
+            # change would go to the wrong place. Here 'harmless' is first in
+            # the listing; only 'qdrant_autoheal' (scope all) reaches anything.
+            $r = Invoke-Guard -Ps 'claudish-sidecar|@@nginx|true@@harmless|@@qdrant_autoheal|' `
+                -Agents '/harmless AUTOHEAL_CONTAINER_LABEL=autoheal@@/qdrant_autoheal AUTOHEAL_CONTAINER_LABEL=all'
+            $r.Out | Should -Match "amplified by: 'qdrant_autoheal' \(scope all\)"
+            $r.Out | Should -Not -Match "amplified by: 'harmless'"
+            $r.Code | Should -Be 2
         }
 
         It 'prints no recommendation on an OK verdict - nothing to change' {
