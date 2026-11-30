@@ -78,9 +78,9 @@ Drift observed the same day (measured, no gesture): live `…_ACTIVE` = `haiku@m
 
 Day-level cost of the same window (13:05→14:40Z, after the 13:30:44Z MiniMax wall): swift 166 responses, and the haiku overflow that could not wait rode `role:sonnet` to `ds@deepseek-flash` — 2 784 PAYG responses in 95 minutes.
 
-### The third hop: hub and engine share a LAN, and the path leaves it (proposal, 31/10 — no gesture)
+### The third hop: hub and engine share a LAN, and the path leaves it (proposed 31/10, applied 30/11 21:53Z on user Q-71)
 
-Measured: `customEndpoints.vllm-myia.url` is
+Measured on 31/10, before the change: `customEndpoints.vllm-myia.url` was
 `https://api.medium.text-generation-webui.myia.io/v1`; that name resolves to
 `90.65.170.144`, **po-2023's WAN IP** (IIS site 49). The hub (po-2025) and the
 engine (ai-01) are on the **same LAN**. So every hub→swift call leaves the LAN
@@ -123,8 +123,10 @@ measurement:**
    literal still present in `config.json` — a probe that reads the config file
    tests the wrong secret and reports a false 401.
 4. **A `global` announce before the recreate**, per the entry-form rule: a change
-   to how the fleet reaches the engine is announced before it is applied. **Still
-   open — this is the user arbitration (Q65).**
+   to how the fleet reaches the engine is announced before it is applied. **Met
+   on 30/11**: the user answered « Q71 OK » (registry Q-po2025-71) at 21:34Z, and
+   the change was announced on `global` before it was applied. The first announce
+   gave 22:05Z. A correction was posted at 21:51Z, before the restart.
 
 What it would and would not fix: the hub's own traffic stops crossing the edge
 (the 31/10 failure mode disappears for it); the **engine stays a single point**,
@@ -135,7 +137,29 @@ afternoon of 31/10. Side effect on the engine's census, stated by its owner: hub
 calls then appear without `x_forwarded_for` (the `?` bucket, like local calls) and
 never under `90.65.170.144` again, so before/after is distinguishable.
 
-Proposal only; the three measurements are in and the arbitration is what remains.
+**Applied, 30/11.**
+
+- **The change.** At 21:52:22Z `customEndpoints.vllm-myia.url` became
+  `http://192.168.0.47:5002/v1`. That was the only field of the entry to
+  change; its `apiKey` and `maxConcurrency` were not touched.
+- **The reload.** The config file is bind-mounted and the `.env` did not change,
+  so a drained `docker restart` was enough; no recreate was needed. The restart
+  ran at 21:53:24Z and the process was back at 21:53:55Z. There was no zero
+  within 300 s (the quietest moment had 2 streams), so **4 streams were cut**.
+- **Verification**:
+  - **Config read-back.** The file now names the LAN URL.
+  - **Live traffic.** 10 swift requests (`[ttft] … model=frognano-4b` on the hub)
+    were served between 21:54 and 21:57Z, with 0 errors.
+- **Side observation** (small sample, not a quantified gain):
+  - **Buffering.** Before the change, 630 of the last 634 swift `[ttft]` lines
+    read `firstEvent=0`, which means the response reached the hub buffered: the
+    public façade held the stream. After the change, 0 of 10 did.
+  - **Latency.** Median total time went from 5.97 s to 3.35 s (n=10 after).
+- **Unchanged.** The external seats and `external-vllm` keep the public name.
+  `/endpoints/VLLM_BASE_URL` still names it too, and no route uses the builtin
+  `vllm@`.
+- **Rollback.** Put the public URL back in `config.json`, then do a drained
+  `docker restart`, announced on `global`.
 
 ## 3. Design — three gates, then one ladder
 
