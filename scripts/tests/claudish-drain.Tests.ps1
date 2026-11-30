@@ -3022,6 +3022,9 @@ Describe 'Get-ClaudishProxyHealthFromDoors -- the drain walks the watchdog door 
         } finally {
             Remove-FakeHealth1295 $fake
         }
+    }
+}
+
 Describe 'the interrupted-run detector reads the detached capture (#1299)' {
     # #1299 — the 29/11 shape. A holder that refuses write handles sat on
     # drain.log for the whole run: 11 of the child's 13 lines were refused
@@ -3189,6 +3192,78 @@ Describe 'the interrupted-run detector reads the detached capture (#1299)' {
         $log = Get-DrainLogText
         $log | Should -Match 'PREVIOUS RUN COMPLETED' -Because 'the capture carries the OUTCOME after the journal last RECREATE'
         $log | Should -Not -Match 'PREVIOUS RUN INTERRUPTED'
+    }
+
+    It 'two captures with the same RECREATE text: the anchored one commits to its answer, no fall-through to an older run' {
+        # CR #1307: `return $null` after an anchored capture that has no
+        # OUTCOME is what stops the walk. Mutated to `continue`, the walk
+        # falls through to an OLDER capture of an earlier run that happens
+        # to carry the same RECREATE text and an OUTCOME, and a killed run
+        # would be rescued by somebody else's verdict. Captures are walked
+        # newest first, so this run's capture is anchored, and it commits.
+        # The older run carries the SAME child pid: pids are reused, and a
+        # capture is kept 7 days. Without that, the pid constraint would
+        # stop the fall-through on its own and the commit would stay unpinned
+        # (measured: `continue` was green until the pids were made equal).
+        $recreate = "RECREATE (deploy): Container claudish-sidecar Started"
+        [System.IO.File]::WriteAllText($script:TestLog, (
+            "[2026-11-30 10:00:00] START pid 222 - drained restart begins`n" +
+            "[2026-11-30 10:00:00] $recreate`n"), (New-Object System.Text.UTF8Encoding($false)))
+        # The EARLIER run's capture: same RECREATE text, and it finished.
+        $older = Write-Capture1299 -Name 'drain-detach-20261129-090000-111.out.log' -Lines @(
+            '[2026-11-29 09:00:00] START pid 222 - drained restart begins (reason: deploy)',
+            "[2026-11-29 09:00:00] $recreate",
+            '[2026-11-29 09:05:00] OUTCOME success (deploy: compose up -d returned)')
+        # THIS run's capture, newest: same text, and it never reached an OUTCOME.
+        $newer = Write-Capture1299 -Name 'drain-detach-20261130-100000-333.out.log' -Lines @(
+            '[2026-11-30 10:00:00] START pid 222 - drained restart begins (reason: deploy)',
+            "[2026-11-30 10:00:00] $recreate")
+        # The walk order is by LastWriteTime: state it, do not hope for it.
+        [System.IO.File]::SetLastWriteTime($older, [datetime]'2026-11-29T09:05:00')
+        [System.IO.File]::SetLastWriteTime($newer, [datetime]'2026-11-30T10:00:30')
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1299-commit' -Url 'http://127.0.0.1:1' -Recreate
+        $r | Should -BeFalse
+        $log = Get-DrainLogText
+        $log | Should -Match 'PREVIOUS RUN INTERRUPTED' -Because 'the anchored capture is this run s, and it has no OUTCOME'
+        $log | Should -Not -Match 'PREVIOUS RUN COMPLETED' -Because 'an older run s OUTCOME must not stand in for this one'
+    }
+
+    It 'a journal that lost its START line too is still rescued: no pid to check, the RECREATE line alone links' {
+        # CR #1307: `if ($ChildPid -gt 0)` — the branch where the journal
+        # carries NO `START pid N` before its last RECREATE (that line was
+        # refused as well). The pid constraint is skipped; the RECREATE link
+        # is the whole link.
+        $recreate = "RECREATE (deploy): Container claudish-sidecar Started"
+        [System.IO.File]::WriteAllText($script:TestLog, (
+            "[2026-11-30 11:00:00] $recreate`n"), (New-Object System.Text.UTF8Encoding($false)))
+        Write-Capture1299 -Name 'drain-detach-20261130-110000-444.out.log' -Lines @(
+            "[2026-11-30 11:00:00] $recreate",
+            '[2026-11-30 11:04:00] OUTCOME success (deploy: compose up -d returned)')
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1299-nopid' -Url 'http://127.0.0.1:1' -Recreate
+        $r | Should -BeFalse
+        $log = Get-DrainLogText
+        $log | Should -Match 'PREVIOUS RUN COMPLETED' -Because 'with no pid in the journal the RECREATE line is the link, and the capture carries it then an OUTCOME'
+        $log | Should -Not -Match 'PREVIOUS RUN INTERRUPTED'
+    }
+
+    It 'a journal with no START line and a capture of ANOTHER run is not rescued (ChildPid 0, the control)' {
+        # The other half of the `ChildPid -gt 0` branch: without a pid the
+        # RECREATE line is the only link, so a capture that does not carry
+        # THIS journal's RECREATE text cannot rescue it.
+        [System.IO.File]::WriteAllText($script:TestLog, (
+            "[2026-11-30 11:00:00] RECREATE (deploy): Container claudish-sidecar Stopped`n"), (New-Object System.Text.UTF8Encoding($false)))
+        Write-Capture1299 -Name 'drain-detach-20261130-110000-444.out.log' -Lines @(
+            '[2026-11-30 10:59:00] START pid 444 - drained restart begins (reason: deploy)',
+            '[2026-11-30 11:00:00] RECREATE (deploy): Container claudish-sidecar Started',
+            '[2026-11-30 11:04:00] OUTCOME success (deploy: compose up -d returned)')
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1299-nopid-ctl' -Url 'http://127.0.0.1:1' -Recreate
+        $r | Should -BeFalse
+        $log = Get-DrainLogText
+        $log | Should -Match 'PREVIOUS RUN INTERRUPTED'
+        $log | Should -Not -Match 'PREVIOUS RUN COMPLETED'
     }
 
     It 'no capture at all leaves the interruption verdict standing (AC1, the no-evidence control)' {        # Nothing on disk to read: the verdict is the legacy one. The rescue

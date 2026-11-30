@@ -538,14 +538,12 @@ function Test-DrainPreviousRunInterrupted {
     try { $lines = @(Get-Content -LiteralPath $LogPath) } finally { $ErrorActionPreference = $prevEap }
     $lastStart = -1
     $lastOutcome = -1
-    $lastPid = 0
+    # The child pid is NOT tracked in this loop: the START that names it is
+    # the last one BEFORE the RECREATE, and a START that comes AFTER the
+    # RECREATE belongs to the NEXT run. It is looked up backwards, below.
     for ($i = 0; $i -lt $lines.Count; $i++) {
         if ($lines[$i] -match 'RECREATE \(') { $lastStart = $i }
         elseif ($lines[$i] -match 'OUTCOME ') { $lastOutcome = $i }
-        # The last `START pid N` before that RECREATE names the child that
-        # ran it. Tracked per segment: a START that comes AFTER the RECREATE
-        # belongs to the NEXT run, never to this one.
-        if ($lines[$i] -match 'START pid (\d+)') { $lastPid = [int]$Matches[1] }
     }
     if ($lastStart -gt $lastOutcome) {
         $ts = ''
