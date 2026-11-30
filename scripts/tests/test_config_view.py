@@ -309,7 +309,10 @@ check("a credential-named key holding an object redacts its leaves",
 # restores the OLD behaviour and turns the pin red.
 # ---------------------------------------------------------------------------
 N1_DOC = {"inboundKeys": {S_INBOUND: "guest"}}
-N2_DOC = {"models": {"sonnet": {"secret_value": LOW}}}
+# `plan_token_value` (#1310): caught by the LEAF rule only. Since point 5 the
+# MAP rule also refuses `secret_value`, so that name alone no longer tells
+# the two rules apart, and the M-E mutant needs a name that does.
+N2_DOC = {"models": {"sonnet": {"secret_value": LOW, "plan_token_value": LOW}}}
 N3_DOC = {"customEndpoints": {"x": {"url": "user:pa/ss@host"}}}
 N_WHAT = {
     "N1": "the --path prefix printed a key name the whole view fingerprints",
@@ -458,6 +461,97 @@ check("the scheme test accepts an upper-case scheme",
       cv.SCHEME.match("HTTP://host.lan/v1") is not None)
 check("the scheme test accepts a lower-case scheme",
       cv.SCHEME.match("http://host.lan/v1") is not None)
+
+# ---------------------------------------------------------------------------
+# #1310 points 3-5 (review of #1304): three false positives of the denylist,
+# each a legitimate value that was fingerprinted. Each has a mutant that
+# puts the old rule back; the mutant must flip ITS finding and no other, and
+# the refusal next to each finding must hold on the fixed source AND on the
+# mutant (a fix that opens the leak it sits next to is not a fix).
+# ---------------------------------------------------------------------------
+# Name-shaped on purpose: a token-shaped value is refused by the allowlist
+# whatever its key, so it would not show the map rule at work.
+Q1310_SECRET = "sk-live-" + hexsecret("q1310-secret-value-leaf", 10)
+
+
+def q1310_map_secret_value(mod):
+    """Point 5: a MAP named `secret_value` is a credential holder."""
+    return Q1310_SECRET not in view_of(mod, {"models": {"secret_value": {"v": Q1310_SECRET}}})
+
+
+def q1310_at_me_path(mod):
+    """Point 3: `/users/@me` is a path segment, not a userinfo."""
+    return "/x/url = https://api.example.io/v1/users/@me" in view_of(
+        mod, {"x": {"url": "https://api.example.io/v1/users/@me"}}).splitlines()
+
+
+def q1310_auth_type(mod):
+    """Point 4: `authType: "oauth"` is a selector, not a credential."""
+    return "/models/sonnet/authType = oauth" in view_of(
+        mod, {"models": {"sonnet": {"authType": "oauth"}}}).splitlines()
+
+
+Q1310 = {
+    "Q1": q1310_map_secret_value,
+    "Q2": q1310_at_me_path,
+    "Q3": q1310_auth_type,
+}
+for qid, fn in Q1310.items():
+    check(f"#{qid} (#1310): {fn.__doc__}", fn(cv))
+
+
+def q1310_neighbour_refusals(mod):
+    """What must STAY refused around the three fixes."""
+    out = set()
+    # next to Q1: a map key that merely contains `token` keeps its subtree,
+    # and a map whose last word is a credential is still refused.
+    if "/models/qwen-token-plan/model = glm-5.2" not in view_of(
+            mod, {"models": {"qwen-token-plan": {"model": "glm-5.2"}}}).splitlines():
+        out.add("qwen-token-plan map darkened")
+    if "/password/v = x" in view_of(mod, {"password": {"v": "x"}}):
+        out.add("password map readable")
+    # next to Q2: a userinfo that crosses a slash is still refused.
+    if "user:pa/ss@host" in view_of(mod, {"x": {"url": "http://user:pa/ss@host/v1"}}):
+        out.add("userinfo across a slash printed")
+    # next to Q3: the leaf rule still refuses `auth`, `authHeader`, and a
+    # selector key that carries a strong credential word.
+    for leaf in ("auth", "authHeader", "authTokenType"):
+        if LOW in view_of(mod, {"models": {"sonnet": {leaf: LOW}}}):
+            out.add(f"leaf {leaf} printed")
+    return out
+
+
+check("#1310: the refusals around the three fixes hold on the fixed source",
+      q1310_neighbour_refusals(cv) == set(), str(q1310_neighbour_refusals(cv)))
+
+Q1310_MUTANTS = [
+    ("M-G, a map key back to the last word only for the strong words (#1310 point 5)",
+     [("    if any(w in MAP_CRED_WORDS for w in words):\n        return True",
+       "    if False:\n        return True")],
+     "Q1"),
+    ("M-H, the slash-crossing userinfo test without its colon (#1310 point 3)",
+     [('    return "/" in head and ":" in head', '    return "/" in head')],
+     "Q2"),
+    ("M-H2, an `@word` path segment fingerprinted again (#1310 point 3, second cause)",
+     [('or name_shaped(seg) or AT_SEGMENT.fullmatch(seg)', 'or name_shaped(seg)')],
+     "Q2"),
+    ("M-I, `auth` counted again before a selector word (#1310 point 4)",
+     [("            if w == WEAK_CRED_WORD and i + 1 < len(words) and words[i + 1] in SELECTOR_WORDS:\n"
+       "                continue",
+       "            if False:\n                continue")],
+     "Q3"),
+]
+for mname, snippets, own in Q1310_MUTANTS:
+    try:
+        variant = load_variant(snippets)
+    except AssertionError as e:
+        check(f"mutant {mname} applies to the source", False, str(e))
+        continue
+    flipped = {qid for qid, fn in Q1310.items() if not fn(variant)}
+    check(f"mutant {mname} flips its own finding and no other", flipped == {own},
+          f"flipped {sorted(flipped)}, expected [{own!r}]")
+    broke = q1310_neighbour_refusals(variant)
+    check(f"mutant {mname} opens no neighbour refusal", broke == set(), str(broke))
 
 if FAILURES:
     print(f"\n{len(FAILURES)} failure(s)")

@@ -121,6 +121,20 @@ CRED_SUFFIX = (
 )
 # A camelCase / snake_case word split, used to read a key name as words.
 CAMEL = re.compile(r"[A-Z]+(?![a-z])|[A-Z][a-z0-9]*|[a-z0-9]+")
+# #1310 point 5 — words that make a MAP key a credential holder wherever they
+# stand in its name (`secret_value`, `password_hash`). Deliberately WITHOUT the
+# short generic words (`key`, `keys`, `token`, `auth`, `bearer`): a map key
+# that merely contains one of those is a live shape (`qwen-token-plan`), and
+# for those the last word still decides.
+MAP_CRED_WORDS = frozenset({
+    "apikey", "accesstoken", "refreshtoken", "authtoken", "secret", "secrets",
+    "clientsecret", "password", "passwd", "credential", "credentials",
+})
+# #1310 point 4 — `auth` is a weak word: it names a KIND of credential as
+# often as a credential (`authType`, `authMode`). It does not count on a leaf
+# when a selector word follows it. A strong word on the same key still does.
+WEAK_CRED_WORD = "auth"
+SELECTOR_WORDS = frozenset({"type", "mode", "kind", "method", "scheme"})
 
 
 def fp(value: str) -> str:
@@ -151,11 +165,16 @@ def userinfo_spans_slash(s: str) -> bool:
 
     The rule reads NO other test (no scheme test): it must stand on its
     own, or a mutant that lowers the scheme test would disable this guard
-    too and hide its own leak."""
+    too and hide its own leak.
+
+    A COLON is required before the `@` (#1310 point 3): a userinfo is
+    `user:pass@host`, while `/users/@me` is a path segment whose last word
+    starts with `@`. Without the colon test the path was fingerprinted."""
     rest = s.split("://", 1)[1] if "://" in s else s
     if "@" not in rest:
         return False
-    return "/" in rest.rsplit("@", 1)[0]
+    head = rest.rsplit("@", 1)[0]
+    return "/" in head and ":" in head
 
 
 def userinfo_shaped(s: str) -> bool:
@@ -192,11 +211,18 @@ def credential_key(key: str | None) -> bool:
 
     This rule governs MAP keys (a key that holds an object): the wider rule
     of `credential_leaf` would darken a whole endpoint (`qwen-token-plan`),
-    so it is not used there."""
+    so it is not used there.
+
+    Since #1310 point 5 a MAP key is also refused when ANY of its words is
+    one of MAP_CRED_WORDS: `secret_value` holding an object kept its
+    subtree readable. The short generic words (`key`, `token`, `auth`,
+    `bearer`) stay last-word-only for a map, for the reason above."""
     if not key:
         return False
     words = [w.lower() for w in CAMEL.findall(re.sub(r"[^A-Za-z0-9]+", " ", key))]
     if words and words[-1] in CRED_WORDS:
+        return True
+    if any(w in MAP_CRED_WORDS for w in words):
         return True
     norm = re.sub(r"[^A-Za-z0-9]+", "", key).lower()
     return norm.endswith(CRED_SUFFIX)
@@ -221,12 +247,20 @@ def credential_leaf(key: str | None) -> bool:
     `authorship` are not credential names (the word split keeps them in one
     piece), and the pinned false-positive direction stays green. The
     ending rule of `credential_key` is kept, so a lower-case compound the
-    word split cannot break (`secretkey`) is still caught."""
+    word split cannot break (`secretkey`) is still caught.
+
+    One word is weak (#1310 point 4): `auth` before a selector word names
+    a KIND, not a credential (`authType: "oauth"` was fingerprinted). It is
+    skipped there; any other credential word on the key still refuses it
+    (`authTokenType`)."""
     if not key:
         return False
     words = [w.lower() for w in CAMEL.findall(re.sub(r"[^A-Za-z0-9]+", " ", key))]
-    if any(w in CRED_WORDS for w in words):
-        return True
+    for i, w in enumerate(words):
+        if w in CRED_WORDS:
+            if w == WEAK_CRED_WORD and i + 1 < len(words) and words[i + 1] in SELECTOR_WORDS:
+                continue
+            return True
     norm = re.sub(r"[^A-Za-z0-9]+", "", key).lower()
     return norm.endswith(CRED_SUFFIX)
 
@@ -242,6 +276,11 @@ def name_shaped(s: str) -> bool:
     if userinfo_shaped(s):
         return False
     return not token_shaped_run(s)
+
+
+# #1310 point 3 - a path word that STARTS with `@` (`/users/@me`) is a path
+# segment, not a userinfo: no colon, one word, short. It is printed as is.
+AT_SEGMENT = re.compile(r"@[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
 
 
 def safe_url(s: str) -> str:
@@ -266,7 +305,7 @@ def safe_url(s: str) -> str:
         return redacted(s)
     segs = []
     for seg in parts.path.split("/"):
-        if seg == "" or name_shaped(seg):
+        if seg == "" or name_shaped(seg) or AT_SEGMENT.fullmatch(seg):
             segs.append(seg)
         else:
             segs.append(f"<seg fp={fp(seg)}>")
