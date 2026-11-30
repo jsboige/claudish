@@ -127,8 +127,13 @@ CAMEL = re.compile(r"[A-Z]+(?![a-z])|[A-Z][a-z0-9]*|[a-z0-9]+")
 # that merely contains one of those is a live shape (`qwen-token-plan`), and
 # for those the last word still decides.
 MAP_CRED_WORDS = frozenset({
-    "apikey", "accesstoken", "refreshtoken", "authtoken", "secret", "secrets",
-    "clientsecret", "password", "passwd", "credential", "credentials",
+    "secret", "secrets", "password", "passwd", "credential", "credentials",
+})
+# The same idea for names the word split BREAKS: `accessToken` arrives as
+# `access` + `token`, so no single word matches. These are looked up in the
+# name with its separators removed (review of 30/11, #1319).
+MAP_CRED_COMPOUNDS = frozenset({
+    "apikey", "accesstoken", "refreshtoken", "authtoken", "clientsecret",
 })
 # #1310 point 4 — `auth` is a weak word: it names a KIND of credential as
 # often as a credential (`authType`, `authMode`). It does not count on a leaf
@@ -167,14 +172,18 @@ def userinfo_spans_slash(s: str) -> bool:
     own, or a mutant that lowers the scheme test would disable this guard
     too and hide its own leak.
 
-    A COLON is required before the `@` (#1310 point 3): a userinfo is
-    `user:pass@host`, while `/users/@me` is a path segment whose last word
-    starts with `@`. Without the colon test the path was fingerprinted."""
+    An `@` that STARTS a path segment (#1310 point 3) is a path word, not a
+    userinfo: `/users/@me` differs from `tok/en@host` by POSITION, not by a
+    colon (a colon-less userinfo is the most common credential-in-URL, and a
+    base64 token contains `/`). So that `@` is dropped before the rule runs,
+    and the rule itself is unchanged. `tok/en@host/users/@me` still matches.
+    A first cut required a colon here instead: it printed such a userinfo
+    (review of 30/11, #1319)."""
     rest = s.split("://", 1)[1] if "://" in s else s
+    rest = rest.replace("/@", "/")
     if "@" not in rest:
         return False
-    head = rest.rsplit("@", 1)[0]
-    return "/" in head and ":" in head
+    return "/" in rest.rsplit("@", 1)[0]
 
 
 def userinfo_shaped(s: str) -> bool:
@@ -225,6 +234,8 @@ def credential_key(key: str | None) -> bool:
     if any(w in MAP_CRED_WORDS for w in words):
         return True
     norm = re.sub(r"[^A-Za-z0-9]+", "", key).lower()
+    if any(c in norm for c in MAP_CRED_COMPOUNDS):
+        return True
     return norm.endswith(CRED_SUFFIX)
 
 
@@ -279,7 +290,9 @@ def name_shaped(s: str) -> bool:
 
 
 # #1310 point 3 - a path word that STARTS with `@` (`/users/@me`) is a path
-# segment, not a userinfo: no colon, one word, short. It is printed as is.
+# segment, not a userinfo. It is printed as is ONLY when the word after the
+# `@` is name-shaped: the `@` is a position, never an exemption from the
+# token test (a first cut exempted it and printed `@<hex32>`, review #1319).
 AT_SEGMENT = re.compile(r"@[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
 
 
@@ -305,7 +318,8 @@ def safe_url(s: str) -> str:
         return redacted(s)
     segs = []
     for seg in parts.path.split("/"):
-        if seg == "" or name_shaped(seg) or AT_SEGMENT.fullmatch(seg):
+        if seg == "" or name_shaped(seg) or (
+                AT_SEGMENT.fullmatch(seg) and name_shaped(seg[1:])):
             segs.append(seg)
         else:
             segs.append(f"<seg fp={fp(seg)}>")
