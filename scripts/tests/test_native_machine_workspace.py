@@ -62,13 +62,14 @@ def _resp_usage(d, pid, rank, stamp, model, reqN, inp, cr, out):
 
 
 def _rows(out):
-    """machine and workspace are fixed-width columns: '(sans machine)' holds a space."""
+    """Parse the six numeric columns from the right; labels can contain spaces."""
     table = out.split("machine:workspace —", 1)[-1].split("Par device", 1)[0]
     rows = {}
     for line in table.splitlines():
-        rest = line[42:].split()
-        if len(rest) == 6 and all(x.isdigit() for x in rest):
-            rows[(line[2:20].strip(), line[20:42].strip())] = tuple(int(x) for x in rest)
+        parts = line.rsplit(None, 6)
+        if len(parts) == 7 and all(x.replace(",", "").isdigit() for x in parts[1:]):
+            machine, workspace = parts[0].strip().rsplit(None, 1)
+            rows[(machine, workspace)] = tuple(int(x.replace(",", "")) for x in parts[1:])
     return table, rows
 
 
@@ -79,7 +80,7 @@ def main():
             body={"messages": [{"role": "user", "content": "CRITICAL: Respond with TEXT " + WS_A}]})
     _resp_usage(d, 1, 900, "2026-11-09T06-00-05-000Z", "claude-sonnet-5-5", 1, 100, 50, 200)
     # same workspace, another seat: two rows, never one
-    _h._req(d, 1, 2, "2026-11-09T06-10-00-000Z", "myia-po-2024",
+    _h._req(d, 1, 2, "2026-11-09T06-10-00-000Z", "myia-po-2024-extra-long-machine",
             body={"messages": [{"role": "user", "content": "This session is being continued " + WS_A}]})
     _resp_usage(d, 1, 901, "2026-11-09T06-10-05-000Z", "claude-sonnet-5-5", 2, 10, 5, 20)
     # another workspace on the first seat
@@ -110,7 +111,7 @@ def main():
     check("machine x workspace crossed from the envelope (po-2028, coursia)",
           rows.get(("myia-po-2028", "coursia")) == (1, 200, 100, 50, 1, 0), rows)
     check("same workspace, another seat = another row",
-          rows.get(("myia-po-2024", "coursia")) == (1, 20, 10, 5, 0, 1), rows)
+          rows.get(("myia-po-2024-extra-long-machine", "coursia")) == (1, 20, 10, 5, 0, 1), rows)
     check("another workspace on the same seat = another row",
           rows.get(("myia-po-2028", "claudish")) == (1, 9, 7, 3, 0, 0), rows)
     check("a request without a machine is a named bucket, not a machine",
