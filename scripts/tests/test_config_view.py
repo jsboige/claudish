@@ -30,6 +30,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import types
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "config-view.py"
@@ -196,6 +197,191 @@ for ok_name in ("swift-1.5-27b", "MiniMax-M3.1-Flash", "cx@gpt-6.1-terra", "role
     check(f"name_shaped accepts {ok_name}", cv.name_shaped(ok_name))
 for bad_name in (hexsecret("u1"), lettersecret("u2"), "a=b", "", "x" * 97):
     check(f"name_shaped refuses a {len(bad_name)}-char token-shaped string", not cv.name_shaped(bad_name))
+
+# ---------------------------------------------------------------------------
+# The review of 29/11 (ai-01 CR, comment 7251871149): nine adversarial probes
+# against this reader, seven of which printed the fake value. They are pins
+# here, and each of the two fixes has a mutant the pins kill.
+#
+# LOW is 13 letters: below both thresholds of token_shaped_run, and
+# name-shaped, so only the guards under test can stop it. It is derived at
+# run time, so this file still holds nothing that looks like a key.
+# ---------------------------------------------------------------------------
+LOW = lettersecret("low-entropy-userinfo", 13)
+MASK = LOW[:6] + "..."
+
+PROBES = {
+    "R1": {"x": {"url": f"http://user:{LOW}@10.0.0.5:8000/v1"}},
+    "R2": {"x": {"url": f"HTTP://user:{LOW}@10.0.0.5:8000/v1"}},
+    "R3": {"x": {"baseUrl": f"Https://user:{LOW}@host.lan/v1"}},
+    "R4": {"x": {"url": f"user:{LOW}@10.0.0.5:8000/v1"}},
+    "R5": {"VLLM_BASE_URL": f"admin:{LOW}@host.lan"},
+    "R6": {"x": {"url": f"HTTP://{LOW}@10.0.0.5:8000/v1"}},
+    "R7": {"models": {"swift": {"apiKey": LOW}}},
+    "R8": {"routing": {"x": [LOW]}},
+    "R9": {"x": {"pin": 12345678901234567890}},
+}
+PROBE_WHAT = {
+    "R1": "lower-case scheme, userinfo with a password (the baseline)",
+    "R2": "upper-case scheme, userinfo with a password",
+    "R3": "mixed-case scheme under baseUrl, userinfo with a password",
+    "R4": "scheme-less userinfo under an allowlisted url",
+    "R5": "scheme-less userinfo under a *_URL key",
+    "R6": "upper-case scheme, userinfo WITHOUT a password",
+    "R7": "credential-named leaf inside an allowlisted subtree",
+    "R8": "low-entropy string under routing (a stated limit, not a probe)",
+    "R9": "numeric credential (a stated limit, not a probe)",
+}
+# R8 and R9 are the two residual risks the review asked to be stated in the
+# docstring and in the ops-scripts section: they print BY DESIGN, so they are
+# not leak probes and they stay out of the mutant comparison.
+LEAK_IDS = ["R1", "R2", "R3", "R4", "R5", "R6", "R7"]
+
+_V4 = PROBES["R4"]["x"]["url"]
+_V5 = PROBES["R5"]["VLLM_BASE_URL"]
+EXPECTED = {
+    "R1": "/x/url = http://10.0.0.5:8000/v1 <userinfo withheld>",
+    "R2": "/x/url = http://10.0.0.5:8000/v1 <userinfo withheld>",
+    "R3": "/x/baseUrl = https://host.lan/v1 <userinfo withheld>",
+    "R4": f"/x/url = <str len={len(_V4)} fp={cv.fp(_V4)}>",
+    "R5": f"/VLLM_BASE_URL = <str len={len(_V5)} fp={cv.fp(_V5)}>",
+    "R6": "/x/url = http://10.0.0.5:8000/v1 <userinfo withheld>",
+    "R7": f"/models/swift/apiKey = <str len={len(LOW)} fp={cv.fp(LOW)}>",
+    "R8": f"/routing/x[0] = {LOW}",
+    "R9": "/x/pin = 12345678901234567890",
+}
+PREFIX = {
+    "R1": "/x/url = ", "R2": "/x/url = ", "R3": "/x/baseUrl = ", "R4": "/x/url = ",
+    "R5": "/VLLM_BASE_URL = ", "R6": "/x/url = ", "R7": "/models/swift/apiKey = ",
+    "R8": "/routing/x[0] = ", "R9": "/x/pin = ",
+}
+
+
+def view_of(mod, doc):
+    return "\n".join(mod.view(doc))
+
+
+def line_of(text, prefix):
+    for l in text.splitlines():
+        if l.startswith(prefix):
+            return l
+    return None
+
+
+for pid in sorted(PROBES):
+    text = view_of(cv, PROBES[pid])
+    got = line_of(text, PREFIX[pid])
+    check(f"{pid} ({PROBE_WHAT[pid]}) renders as stated",
+          got == EXPECTED[pid], f"got {str(got).replace(LOW, MASK)!r}")
+    if pid in LEAK_IDS:
+        check(f"{pid} prints no fake value", LOW not in text,
+              f"the fake value is in {str(got).replace(LOW, MASK)!r}")
+
+# Controls: what a lane opens the config for keeps printing.
+CONTROLS = {
+    "the routing syntax provider@model:3": (
+        {"modelMap": {"a": "provider@model:3"}}, "/modelMap/a = provider@model:3"),
+    "the routing syntax or@deepseek/deepseek-r1": (
+        {"modelMap": {"b": "or@deepseek/deepseek-r1"}}, "/modelMap/b = or@deepseek/deepseek-r1"),
+    "a model id inside an allowlisted subtree": (
+        {"models": {"swift": {"model": "swift-1.5-27b"}}}, "/models/swift/model = swift-1.5-27b"),
+    "a host and a path under an upper-case scheme": (
+        {"x": {"url": "HTTPS://host.lan/v1/chat"}}, "/x/url = https://host.lan/v1/chat"),
+    "the subtree of an endpoint whose name merely CONTAINS a credential word": (
+        {"customEndpoints": {"qwen-token-plan": {"baseUrl": "https://host.lan/v1"}}},
+        "/customEndpoints/qwen-token-plan/baseUrl = https://host.lan/v1"),
+}
+for what, (doc, want) in CONTROLS.items():
+    got = view_of(cv, doc).splitlines()
+    check(f"control: {what} prints", want in got, str(got))
+
+# A credential-named key holding an OBJECT redacts its leaves too.
+_nested = {"models": {"swift": {"apiKey": {"v": LOW}}}}
+check("a credential-named key holding an object redacts its leaves",
+      line_of(view_of(cv, _nested), "/models/swift/apiKey/v = ")
+      == f"/models/swift/apiKey/v = <str len={len(LOW)} fp={cv.fp(LOW)}>",
+      view_of(cv, _nested).replace(LOW, MASK))
+
+# ---------------------------------------------------------------------------
+# The mutants. An AC that says "a mutant is killed" is worth nothing unless
+# the kill is reproducible: each mutant below removes ONE guard from the
+# source, is loaded in memory, and must make exactly the probes of its own
+# shape print the fake value again.
+# ---------------------------------------------------------------------------
+SOURCE = SCRIPT.read_text(encoding="utf-8")
+
+
+def load_variant(snippets):
+    src = SOURCE
+    for old, new in snippets:
+        hits = src.count(old)
+        if hits != 1:
+            raise AssertionError(f"snippet occurs {hits} time(s): {old!r}")
+        src = src.replace(old, new)
+    mod = types.ModuleType("config_view_mutant")
+    mod.__file__ = str(SCRIPT)
+    exec(compile(src, str(SCRIPT), "exec"), mod.__dict__)
+    return mod
+
+
+def leaking(mod, ids):
+    return {i for i in ids if LOW in view_of(mod, PROBES[i])}
+
+
+MUTANTS = [
+    ("M-A, the scheme test back to lower-case only",
+     [(r'SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://")',
+       r'SCHEME = re.compile(r"^[a-z]+://")')],
+     {"R6"}),
+    ("M-B, the userinfo guard removed from name_shaped",
+     [("    if userinfo_shaped(s):", "    if False:")],
+     {"R4", "R5"}),
+    ("M-C, the credential-name denylist removed",
+     [("    if under_cred or credential_key(key):", "    if under_cred:"),
+      ("            cred = under_cred or credential_key(k)", "            cred = under_cred")],
+     {"R7"}),
+]
+
+check("the review probes leak nothing on the fixed source",
+      leaking(cv, LEAK_IDS) == set(), str(sorted(leaking(cv, LEAK_IDS))))
+
+for mname, snippets, expect in MUTANTS:
+    try:
+        variant = load_variant(snippets)
+    except AssertionError as e:
+        check(f"mutant {mname} applies to the source", False, str(e))
+        continue
+    got = leaking(variant, LEAK_IDS)
+    check(f"mutant {mname} is killed by the pins", got == expect,
+          f"leaking {sorted(got)}, expected {sorted(expect)}")
+
+# Unit-level pins on the two new predicates (controls first).
+for ok_name in ("provider@model:3", "or@deepseek/deepseek-r1", "role:sonnet", "cx@gpt-6.1-terra"):
+    check(f"name_shaped accepts {ok_name}", cv.name_shaped(ok_name))
+for bad_name in ("user:pass@host", "admin:secret@host", "http://user:pass@host"):
+    check(f"name_shaped refuses the userinfo shape {bad_name!r}", not cv.name_shaped(bad_name))
+for cred in ("apiKey", "API_KEY", "accessToken", "token", "secret", "password",
+             "auth", "bearer", "x-api-key", "secretKey"):
+    check(f"credential_key accepts {cred}", cv.credential_key(cred))
+for ok_key in ("url", "baseUrl", "model", "models", "modelMap", "routing",
+               "maxConcurrency", "format", "streamFormat"):
+    check(f"credential_key refuses {ok_key}", not cv.credential_key(ok_key))
+# A name that merely CONTAINS a credential word is not a credential name: it
+# is the LAST word that counts (measured on a live seat config, where the
+# wider rule hid the whole `qwen-token-plan` endpoint).
+for not_cred in ("qwen-token-plan", "tokenizer", "author", "secretariat",
+                 "authorship"):
+    check(f"credential_key refuses {not_cred}", not cv.credential_key(not_cred))
+# The suffix half of the rule cannot split a lower-case compound
+# (`secretkey`), so it fails closed on a name that merely ENDS like one.
+check("credential_key fails closed on a name that merely ends like a credential word (monkey)",
+      cv.credential_key("monkey"))
+check("credential_key catches a lower-case compound the word split cannot break (secretkey)",
+      cv.credential_key("secretkey"))
+check("the scheme test accepts an upper-case scheme",
+      cv.SCHEME.match("HTTP://host.lan/v1") is not None)
+check("the scheme test accepts a lower-case scheme",
+      cv.SCHEME.match("http://host.lan/v1") is not None)
 
 if FAILURES:
     print(f"\n{len(FAILURES)} failure(s)")

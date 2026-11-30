@@ -228,7 +228,7 @@ On po-2025 the two files differ by exactly the three keys the sonnet cascade nee
 
 ## Reading a claudish config (`config-view.py`)
 
-🔴 **A claudish `config.json` is read through `scripts/config-view.py`, never through `cat`, `sed`, `jq` or a `grep -v` filter.** The tool prints a string only when its key is on an allowlist (`url`, `format`, `kind`, `model`, any `*_URL`/`*Url`, the `models`/`modelMap`/`routing` subtrees) **and** the string is name-shaped. Every other string comes out as `<str len=N fp=XXXXXXXX>` (sha256[:8], the fleet's way of naming a secret). Numbers, booleans and `${VAR}` references print everywhere; key names under an `inbound…` parent are fingerprinted, because an inbound-key map can be keyed by the credential. A `.env*` file is refused before it is opened.
+🔴 **A claudish `config.json` is read through `scripts/config-view.py`, never through `cat`, `sed`, `jq` or a `grep -v` filter.** The tool prints a string only when its key is on an allowlist (`url`, `format`, `kind`, `model`, any `*_URL`/`*Url`, the `models`/`modelMap`/`routing` subtrees) **and** the string is name-shaped **and** its key does not name a credential (`apiKey`, `API_KEY`, `token`, `secret`, `password`, `auth`, `bearer`: a denylist layered on top of the allowlist, so it can only narrow what prints, never widen it, and it holds inside the `models`/`modelMap`/`routing` subtrees too, where the subtree allowlist would otherwise print any name-shaped string). A URL is rebuilt whatever the case of its scheme (`HTTP://` as well as `http://`): host and path are kept, the userinfo is withheld. Every other string comes out as `<str len=N fp=XXXXXXXX>` (sha256[:8], the fleet's way of naming a secret). Numbers, booleans and `${VAR}` references print everywhere; key names under an `inbound…` parent are fingerprinted, because an inbound-key map can be keyed by the credential. A `.env*` file is refused before it is opened.
 
 ```bash
 python -I scripts/config-view.py D:/claudish-shadow/config/config.json --path customEndpoints/vllm-myia
@@ -237,7 +237,14 @@ python -I scripts/config-view.py <config.json> --names-only     # structure only
 
 **Why it is an instrument, not a rule.** On 29/11 ~00:56Z a lane read one block of the hub config with `grep -viE 'apikey|"key"|token|secret|bearer'`. The pattern does not match `VLLM_API_KEY` (there is an underscore between API and KEY), so four credential values reached a session transcript. The session routed through the hub, so the values also went into its captures. This was the third occurrence of the same class (26/10, 27/10, 29/11). The lesson "allowlist, never denylist" had been written after the second one, and it did not stop the third. A denylist fails open on every spelling it did not foresee. The allowlist fails closed: a legitimate value it does not recognise comes out as a fingerprint, which costs a second look, never a rotation. Pins and the founding shape: `scripts/tests/test_config_view.py`.
 
-**Residual risk, stated in the script:** a key NAME that is a letters-only secret shorter than 28 characters, under a parent not named `inbound…`, would print. From Git Bash, write the `--path` without a leading slash, because MSYS rewrites `/x` into a Windows path.
+**Residual risks, stated in the script.** Four limits, each a shape in which a credential WOULD print, kept because the config needs it or because it cannot be told apart from a legitimate value:
+
+1. a key NAME that is a letters-only secret shorter than 28 characters, under a parent not named `inbound…`, would print. A config that keys a map by credentials must use an `inbound…` parent name;
+2. **numbers print anywhere**, so a numeric credential would print. That is fine for a claudish config, and it is a limit, not an accident;
+3. **under `routing` (and any allowlisted subtree) a low-entropy string prints** when its key does not name a credential: routing values are free strings, and the credential denylist narrows by key name only;
+4. a scheme-less `token@host` is indistinguishable from the routing syntax `provider@model` and prints. The `user:pass@host` form (a colon before the `@`) is refused everywhere, and a URL with any scheme is rebuilt without its userinfo.
+
+From Git Bash, write the `--path` without a leading slash, because MSYS rewrites `/x` into a Windows path.
 
 ## Log lines that are NOT faults (read before escalating)
 

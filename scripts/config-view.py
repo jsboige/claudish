@@ -22,15 +22,38 @@ What is printed verbatim:
   - a string under an allowlisted leaf key (`url`, `format`, `kind`, `model`,
     any key ending in `_URL`/`Url`, ...) or anywhere inside an allowlisted
     subtree (`models`, `modelMap`, `routing`), but only if it is name-shaped
-    (see `name_shaped`). A URL goes through `safe_url` instead, so a userinfo
+    (see `name_shaped`) AND its key does not name a credential (see
+    `credential_key`: `apiKey`, `API_KEY`, `token`, `secret`, `password`,
+    `auth`, `bearer`). A URL goes through `safe_url` instead, so a userinfo
     part, a query string or a token-shaped path segment never comes out;
-  - an environment reference `${NAME}`, anywhere (a reference, not a value);
+  - an environment reference `${NAME}`, anywhere (a reference, not a value),
+    even under a credential-named key: it names a variable and holds none;
   - a dict key name, if it is name-shaped, and its parent's key does not
     mention `inbound` (inbound-key maps can be keyed BY the secret).
 
-Residual risk, stated: a key NAME that is a low-entropy secret (letters only,
-shorter than 28) under a parent not named `inbound` would print. A config
-that keys a map by credentials must use an `inbound...` parent name.
+The two guards are independent, and each one alone stops a shape:
+  - the URL test accepts a scheme in ANY case (`HTTP://` is the same URL to
+    every client), so an upper-case scheme is rebuilt, not leaked;
+  - `name_shaped` refuses a userinfo part (a `:` before an `@` in the same
+    segment), which is what the routing syntax `provider@model[:concurrency]`
+    does NOT look like: there the colon comes AFTER the `@`.
+
+Residual risk, stated (four limits, each a shape in which a credential
+WOULD print, kept because the config needs it or because it cannot be told
+apart from a legitimate value):
+  - a key NAME that is a low-entropy secret (letters only, shorter than 28)
+    under a parent not named `inbound` would print. A config that keys a map
+    by credentials must use an `inbound...` parent name;
+  - numbers, booleans and null print everywhere, so a NUMERIC credential
+    would print. Fine for a claudish config, but a stated limit, not an
+    accident;
+  - inside the allowlisted subtrees (`models`, `modelMap`, `routing`) a
+    low-entropy string still prints when its key does not name a credential:
+    routing values are free strings, and the credential denylist narrows by
+    KEY NAME only;
+  - a scheme-less `token@host` is indistinguishable from `provider@model` and
+    prints. The `user:pass@host` form (a colon before the `@`) is refused
+    everywhere, and a URL with any scheme is rebuilt without its userinfo.
 
 Usage:
     python -I scripts/config-view.py <config.json>
@@ -71,6 +94,27 @@ OPAQUE_KEYS_PARENT = re.compile(r"inbound", re.IGNORECASE)
 ENV_REF = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
 NAME_CHARS = re.compile(r"^[A-Za-z0-9*][A-Za-z0-9_.\-@:/*!\[\]+ ]*$")
 ALNUM_RUN = re.compile(r"[A-Za-z0-9]+")
+# A URL is anything with a scheme, in ANY case: `HTTP://` is the same URL to
+# every client, and the lower-case-only test missed it (review of 29/11).
+SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://")
+# A userinfo part: a `:` before an `@` in the SAME segment (`user:pass@host`).
+# The routing syntax `provider@model[:concurrency]` puts the colon AFTER the
+# `@`, and `role:sonnet` has no `@` at all: both keep printing.
+USERINFO = re.compile(r"^[^/?#]*:[^/?#]*@")
+# Words a credential key NAME ENDS with (`apiKey`, `API_KEY`, `accessToken`).
+CRED_WORDS = frozenset({
+    "key", "keys", "apikey", "token", "tokens", "accesstoken", "refreshtoken",
+    "authtoken", "secret", "secrets", "clientsecret", "password", "passwd",
+    "auth", "bearer", "credential", "credentials", "authorization",
+})
+# The same list, matched as a suffix of the name with its separators removed
+# (`x-api-key`, `secretKey`, `oauth`).
+CRED_SUFFIX = (
+    "key", "keys", "token", "tokens", "secret", "secrets", "password",
+    "passwd", "auth", "bearer", "credential", "credentials",
+)
+# A camelCase / snake_case word split, used to read a key name as words.
+CAMEL = re.compile(r"[A-Z]+(?![a-z])|[A-Z][a-z0-9]*|[a-z0-9]+")
 
 
 def fp(value: str) -> str:
@@ -92,12 +136,49 @@ def token_shaped_run(s: str) -> bool:
     return False
 
 
+def userinfo_shaped(s: str) -> bool:
+    """True when a segment of `s` carries a userinfo part (`user:pass@host`).
+
+    A `:` before an `@` in the same slash-separated segment. The routing
+    syntax `provider@model[:concurrency]` puts the colon AFTER the `@`, and
+    `role:sonnet` has no `@` at all: both keep printing (review of 29/11,
+    which saw `user:pass@host` come out through `name_shaped`)."""
+    return any(USERINFO.match(seg) for seg in s.split("/"))
+
+
+def credential_key(key: str | None) -> bool:
+    """True when a key NAME designates a credential.
+
+    A denylist layered ON TOP of the allowlist: it can only narrow what
+    prints, never widen it. `apiKey`, `API_KEY`, `accessToken`, `password`,
+    `auth`, `bearer` are refused wherever they appear, INCLUDING inside the
+    allowlisted `models`/`modelMap`/`routing` subtrees, where the subtree
+    allowlist would otherwise print any name-shaped string (review of 29/11).
+
+    It is the LAST word of the name that counts, not any word: `qwen-token-plan`
+    is a model, not a token, and a name that merely CONTAINS one of these
+    words keeps its subtree readable (measured on a live seat config, where
+    the wider rule hid a whole endpoint). A lower-case compound the word
+    split cannot break (`secretkey`) is caught by its ending, which fails
+    closed on a name that merely ends like one (`monkey`): a second look."""
+    if not key:
+        return False
+    words = [w.lower() for w in CAMEL.findall(re.sub(r"[^A-Za-z0-9]+", " ", key))]
+    if words and words[-1] in CRED_WORDS:
+        return True
+    norm = re.sub(r"[^A-Za-z0-9]+", "", key).lower()
+    return norm.endswith(CRED_SUFFIX)
+
+
 def name_shaped(s: str) -> bool:
     """A model id, a provider name, a routing pattern: short, restricted
-    charset, no token-shaped run. Fails closed (False) on anything else."""
+    charset, no token-shaped run, no userinfo part. Fails closed (False) on
+    anything else."""
     if not s or len(s) > 96:
         return False
     if not NAME_CHARS.match(s):
+        return False
+    if userinfo_shaped(s):
         return False
     return not token_shaped_run(s)
 
@@ -142,20 +223,24 @@ def render_key(key: str, parent_key: str | None) -> str:
     return f"<key len={len(key)} fp={fp(key)}>"
 
 
-def render_string(value: str, key: str | None, in_subtree: bool) -> str:
+def render_string(value: str, key: str | None, in_subtree: bool,
+                  under_cred: bool = False) -> str:
     if ENV_REF.match(value):
         return value
+    if under_cred or credential_key(key):
+        return redacted(value)
     allowed = in_subtree or (key is not None and (key in LEAF_ALLOW or URL_KEY.search(key)))
     if not allowed:
         return redacted(value)
-    if re.match(r"^[a-z]+://", value):
+    if SCHEME.match(value):
         return safe_url(value)
     if name_shaped(value):
         return value
     return redacted(value)
 
 
-def render_scalar(value, key: str | None, in_subtree: bool) -> str:
+def render_scalar(value, key: str | None, in_subtree: bool,
+                  under_cred: bool = False) -> str:
     if value is None:
         return "null"
     if isinstance(value, bool):
@@ -163,30 +248,32 @@ def render_scalar(value, key: str | None, in_subtree: bool) -> str:
     if isinstance(value, (int, float)):
         return repr(value)
     if isinstance(value, str):
-        return render_string(value, key, in_subtree)
+        return render_string(value, key, in_subtree, under_cred)
     return f"<{type(value).__name__}>"
 
 
 def walk(node, path: str, key: str | None, parent_key: str | None, in_subtree: bool,
-         names_only: bool, out: list[str]) -> None:
+         names_only: bool, out: list[str], under_cred: bool = False) -> None:
     if isinstance(node, dict):
         if not node:
             out.append(f"{path or '/'} = {{}}")
         for k, v in node.items():
             shown = render_key(k, key)
             sub = in_subtree or k in SUBTREE_ALLOW
-            walk(v, f"{path}/{shown}", k, key, sub, names_only, out)
+            cred = under_cred or credential_key(k)
+            walk(v, f"{path}/{shown}", k, key, sub, names_only, out, cred)
     elif isinstance(node, list):
         if not node:
             out.append(f"{path or '/'} = []")
         for i, v in enumerate(node):
             # A list element inherits its list's key for the allowlist test.
-            walk(v, f"{path}[{i}]", key, parent_key, in_subtree, names_only, out)
+            walk(v, f"{path}[{i}]", key, parent_key, in_subtree, names_only, out,
+                 under_cred)
     else:
         if names_only:
             out.append(f"{path} : {type(node).__name__}")
         else:
-            out.append(f"{path} = {render_scalar(node, key, in_subtree)}")
+            out.append(f"{path} = {render_scalar(node, key, in_subtree, under_cred)}")
 
 
 def select(doc, path: str):
