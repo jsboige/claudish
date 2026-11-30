@@ -18,48 +18,55 @@ Rules:
   `[Failover] configured=N auto=on`, `/health`, `test -f` on every file bind,
   relay NOMINAL as seen by po-203.
 
-## Current canonical form — hub po-2025 (read IN the container, 05/11 11:22Z)
+## Current canonical form — hub po-2025 (read IN the container, 30/11 03:17Z)
 
-**This block outranks any cascade/role row further down.** Those rows are dated snapshots;
-they are kept for the audit trail, not as the current shape. "La règle" is always the profile
-plus the `CLAUDISH_FAILOVER_*` values read live — never a statistics table, never a
-coordinator's summary. The previous canonical form (29/10) is preserved in the change log
-(row 2026-11-05 00:53).
+**This block outranks any cascade/role row further down.** Those rows are dated snapshots,
+kept for the audit trail; they are not the current shape. The rule is always the profile
+plus the `CLAUDISH_FAILOVER_*` values read live, never a statistics table or a
+coordinator's summary. The two previous canonical forms (29/10, 05/11) are preserved in the
+change log (rows 2026-11-05 00:53 and 2026-11-30 03:16).
 
 ```
-CLAUDISH_FAILOVER_ACTIVE   = haiku@myia-po-2027,haiku@myia-po-2023,haiku@myia-po-2024,haiku@myia-po-2028,haiku@myia-po-2025
-CLAUDISH_FAILOVER_HAIKU    = vllm-myia@swift-1.5-27b!own > mmc@MiniMax-M3.1-Flash > role:sonnet
-                             LABEL Swift 1.5 local (vllm-myia)>MiniMax M3.1>Sonnet role
-                             DIRECTION degraded>lateral>improved
-CLAUDISH_FAILOVER_SONNET   = mistral@zai-glm-5-3 > qwen-token-plan@deepseek-v4.1-flash-1017 > ds@deepseek-flash
-                             LABEL Mistral GLM>Qwen prepaid>DeepSeek Flash PAYG
-                             DIRECTION degraded>lateral>lateral
-CLAUDISH_FAILOVER_OPUS     = cx@gpt-6.1-sol > role:sonnet      (LABEL GPT-6 Sol>Sonnet role, lateral>degraded)
-CLAUDISH_FAILOVER_FABLE    = cx@gpt-6-astra > role:opus        (LABEL GPT-6 Astra>Opus role, lateral>degraded)
-CLAUDISH_FAILOVER_STEP_EXCLUDE = vllm-myia@swift-1.5-27b:myia-ai-01
+CLAUDISH_FAILOVER_ACTIVE   = haiku@myia-po-2027,haiku@myia-po-2023,haiku@myia-po-2024,sonnet@myia-po-2025,sonnet@myia-po-2026
+CLAUDISH_FAILOVER_HAIKU    = vllm-myia@swift-1.5-27b!own > mmc@MiniMax-M3.1-Flash > cx@gpt-6-luna > role:sonnet
+                             LABEL Swift 1.5 local (vllm-myia)>MiniMax M3.1>GPT-6 Luna>Sonnet role
+                             DIRECTION degraded>lateral>lateral>improved
+CLAUDISH_FAILOVER_SONNET   = cx@gpt-6.1-terra > kc@k3.1-pro > qwen-token-plan@deepseek-v4.1-flash-1017 > ds@deepseek-flash
+                             LABEL GPT-6.1 Terra (po-2025)>Kimi k3.1-pro>Qwen prepaid>DeepSeek Flash PAYG
+                             DIRECTION lateral>lateral>lateral>lateral
+CLAUDISH_FAILOVER_OPUS     = cx@gpt-6.2-sol > role:sonnet      (LABEL GPT-6.2 Sol>Sonnet role, lateral>degraded)
+CLAUDISH_FAILOVER_FABLE    = cx@gpt-6.2-astra > role:opus      (LABEL GPT-6.2 Astra>Opus role, lateral>degraded)
+CLAUDISH_FAILOVER_STEP_EXCLUDE = vllm-myia@swift-1.5-27b:myia-ai-01,
+                                 cx@gpt-6.1-terra:myia-ai-01 myia-po-2023 myia-po-2024 myia-po-2027 myia-po-2028 myia-web1 myia-web2
 CLAUDISH_FAILOVER_AUTO     = 1
-CLAUDISH_FAILOVER_ROLE_MODELS  = glm-5.1/5.2/5.3:sonnet, glm-4.7:sonnet, minimax-m3:haiku,
-                                 gpt-6-sol/6.1-sol/5.6-sol:opus, gpt-6-astra:fable
-config.json (bind) customEndpoints: vllm-myia maxConcurrency=10 · frognano maxConcurrency=16
+CLAUDISH_FAILOVER_ROLE_MODELS  = glm-4.7/5.1/5.2/5.3/5.4:sonnet, minimax-m3:haiku,
+                                 gpt-5.6-sol/6-sol/6.1-sol/6.2-sol:opus, gpt-6-astra/6.2-astra:fable
+CLAUDISH_GLM54_EFFORT      = medium   (sent verbatim on the wire since image 7523c9944, #1253)
 ```
 
-Three readings that cost a diagnosis when missed:
+Four readings that cost a diagnosis when missed:
 
-- **An armed seat starts its haiku on swift, not on MiniMax.** `_ACTIVE` diverts the whole role
-  for the 5 armed machines, so step 0 (`swift!own`) is their first server; MiniMax is step 1, and
-  `role:sonnet` the last. The profile's `haiku` entry (MiniMax) only serves the seats that are
-  **not** armed — today `myia-ai-01` and the off-fleet clients.
+- **An armed seat starts its role on step 0, not on the nominal.** `_ACTIVE` diverts the whole role
+  for each `role@machine` piece. On 30/11 that means: haiku on swift first for po-2023, po-2024 and
+  po-2027; sonnet on Terra first for po-2025 and po-2026. The profile's `haiku` entry (MiniMax)
+  serves the haiku of every seat that is **not** armed, which since the 28/11 MiniMax credit means
+  po-2025, po-2026, po-2028 and `myia-ai-01`.
+- **Terra serves the sonnet walk of two machines only.** `STEP_EXCLUDE` subtracts `cx@gpt-6.1-terra`
+  for every other machine. Their sonnet walk at a z.ai wall goes Kimi → Qwen → DeepSeek PAYG; on
+  30/11 between 01:21Z and 03:18Z, with Kimi and Qwen out of credit, that walk landed on DeepSeek PAYG.
 - **`myia-ai-01` is excluded from swift, durably** (user, 25/10, restated 05/11 ~00:52Z: its
-  condensation threshold of 330k is above the swift window). It is not armed, and
-  `STEP_EXCLUDE` keeps any walk of its requests off vllm. Do not re-propose without the user's
-  word. po-2028 is **no longer** step-excluded (it was on 29/10).
-- **The sonnet ladder no longer carries `kc@k3` or the MiniMax rung** that the 29/10 form had.
-  `_NOTE` and `_RESET` stay **positional** — one field per step — so any rung change means
-  recounting both, or a note lands on the wrong step.
+  condensation threshold of 330k is above the swift window). Do not re-propose without the user's word.
+- **MiniMax left the sonnet ladder on 30/11 03:16Z**, at the end of the exceptional 46 h credit
+  (canon `2026-11-30-sonnet-without-minimax`, hash `42e3d0b9`). `_NOTE` and `_RESET` stay
+  **positional**, one field per step, so any rung change means recounting both, or a note lands on
+  the wrong step. The canon no longer carries the empty `FABLE_NOTE`, `OPUS_NOTE` and four `_RESET`
+  keys that the seat's `.env` still holds; `compare` therefore reads `needs-apply` with 6
+  removed-by-source keys. They are inert: no value, so no closure (#261). Deleting them is left for
+  the next functional recreate.
 
-VERIFIED 05/11 11:22Z by `docker exec claudish-proxy env | grep '^CLAUDISH_FAILOVER_'` on the hub
-(container created 00:53:34Z, started 10:02:33Z, `instanceId` ac111998) and by parsing the bound
-`config.json` (names and `maxConcurrency` only).
+VERIFIED 30/11 03:17Z by `roosync_claudish_cascade collect` on `claudish-proxy`
+(`proc-1-environ`, container started 03:16:31Z, `instanceId` d11d0b46) and by the boot line
+`[Failover] configured=4 armed=[5 role@machine pieces] auto=on`.
 
 ## Fable role — native 5.2, proof per consumer (mandate 13/11)
 
@@ -109,9 +116,10 @@ Re-read at 09:32Z, same method (790 native responses since 08:34Z): ai-01 736 re
 | Item | Value | Status |
 | --- | --- | --- |
 | Role | Hub, central capture | VERIFIED (traffic attribution) |
-| Image | `901d1474ed10` (image built 03/11 08:06:32Z) — was `2fe342f` on 06/09 | VERIFIED 05/11 11:22Z (`docker inspect` + `drain.log` "deployed image") |
-| Container | created **05/11 00:53:34Z** (swift-max recreate), last started **05/11 10:02:33Z** (post-outage relaunch), `RestartCount=0` | VERIFIED 05/11 11:22Z (`docker inspect`) |
-| `instanceId` | `ac111998…` (`/health`, `role=hub`) | VERIFIED 05/11 11:22Z |
+| Image | `claudish-main:7523c9944` (`07d5dad7c8da`, built 30/11 01:33:38Z); `/health` `revision 7523c9944`. Rollback tag `claudish-claudish-proxy:rollback-4a977e281` (`bf286a061fb1`, the previous image) | VERIFIED 30/11 03:17Z (`docker inspect` + drain child log "deployed image" + live `/health`) |
+| Container | created and started **30/11 03:16:31Z** (drained recreate, MiniMax out of sonnet), healthcheck = **liveness** (`["CMD","bun","run","packages/cli/src/fork/server/healthcheck-liveness.ts"]`, #1267; it was `wget` 200-only until this recreate); no autoheal container on this seat | VERIFIED 30/11 03:17Z (`docker inspect` + `docker ps`) |
+| ⚠ Elective restart | the watchdog's proactive restart (uptime ≥ 11 h, local 03–06 h) gives up the zero wait and restarts at the quietest moment seen, however many streams that is: **134 cut on 30/11 02:10Z**, 2–8 on the nights from 17/11 to 27/11. Fix proposed in #1291 (defer above a cap) | VERIFIED 30/11 (`watchdog.log` + docker-events collector) |
+| `instanceId` | `d11d0b46…` (`/health`, `status ok`, `captureBindWrite=ok`) | VERIFIED 30/11 03:17Z |
 | `config.json` (bind) | sha256 `101b01eb`, mtime 05/11 08:02:43Z (`vllm-myia` `maxConcurrency` 12→10) | VERIFIED 05/11 11:22Z |
 | Endpoint | `192.168.0.50:3000` (LAN) | VERIFIED 07/09 14:05Z (ai-01 `/health`) |
 | Deploy dir | `D:\claudish-shadow` | DECLARED 07/09 |
@@ -242,6 +250,7 @@ profile without `models`), each by its own `[PROPOSAL]`/ACK.
 
 | Date (Z) | Machine | Change | Proof |
 | --- | --- | --- | --- |
+| 2026-11-30 03:16 | po-2025 | **Hub drained recreate: MiniMax out of the sonnet ladder, GLM-5.4 effort `medium` now on the wire.** The exceptional 46 h MiniMax credit ended with the weekly reset (~30/11 00:00Z; console 5 % weekly at 01:13Z). Canon `2026-11-30-sonnet-without-minimax` (hash `42e3d0b9`) was applied to `D:\claudish-shadow\.env` via `roosync_claudish_cascade apply` (backup `cascade-2026-11-30T03-07-26-768Z-65c9facd`). It wrote the 3 sonnet keys (`SONNET`, `_DIRECTION`, `_LABEL`), left 15 keys unchanged, and preserved credentials, ports and relay keys. Pre-diff by value, compose render vs running container: 3 diffs, the same three keys, plus the image; every `_RESET` unchanged; volumes unchanged. Image `claudish-main:4a977e281` → **`claudish-main:7523c9944`** (`07d5dad7c8da`, carries #1253, #1267, #1269, #1252). `claudish-drain.ps1 -Detach -Recreate -EnvFile D:\claudish-shadow\.env -AllowCascadeChange` with `COMPOSE_FILE` = base + override + a deploy override (image, `CLAUDISH_FAILOVER_WALK_MARK` kept absent): START 03:07:41Z at 16 streams, no zero within 300 s (quietest 10), **13 streams cut** at 03:14:16Z; `FAILOVER-TICK ok`; `docker compose up -d` 35 s; **`OUTCOME success` 03:16:53Z**. Instance `2c40c326` → **`d11d0b46`**; healthcheck is now the #1267 liveness probe; `CLAUDISH_GLM54_EFFORT=medium` in the container, and the GLM dialect run in-container on `reasoning_effort:"max"` emits **`reasoning_effort:"medium"`** (the old image emitted `high`, GLM-5.4's default). The previous canonical form (05/11 11:22Z), replaced in the block above: `ACTIVE` haiku@po-2027/2023/2024/2028/2025 · `HAIKU` swift!own>MiniMax M3.1>role:sonnet (degraded>lateral>improved) · `SONNET` mistral@zai-glm-5-3>qwen-token-plan@deepseek-v4.1-flash-1017>ds@deepseek-flash (degraded>lateral>lateral) · `OPUS` cx@gpt-6.1-sol>role:sonnet · `FABLE` cx@gpt-6-astra>role:opus · `STEP_EXCLUDE` swift:ai-01 · config.json customEndpoints vllm-myia maxConcurrency=10, frognano maxConcurrency=16 (not re-read on 30/11) | drain child log `drain-detach-20261130-040741-25052.out.log`; `roosync_claudish_cascade` `apply`/`collect`/`compare`; `docker inspect` Image/StartedAt/Healthcheck; live `/health`; boot `[Failover] configured=` line; `.tmp/glm54-proof.ts` run in the container |
 | 2026-11-29 22:14 | po-2024 | **Sidecar moved to bun 1.4 with a readable revision — drained recreate, new image `f98b0ce6b177` built from `main` `de7dcd83` (the tree at the gesture; it contains `10f3cf5f9`).** Under the coordinator's ACK (window 22:00–22:40Z, carried by a one-shot). Image built 22:07:06Z with `CLAUDISH_REVISION`. `claudish-drain.ps1 -Recreate -EnvFile D:\Dev\claudish\.env -Detach -Reason "deploy de7dcd83 rebuild bun1.4 revision"`: drain started 22:08:53Z at 2 streams, **true zero after 282 s, 0 in flight — no client interrupted**; `FAILOVER-TICK ok`; `docker compose up -d` 40 s; **`OUTCOME success` 22:14:55Z**. Container created 22:13:51Z / started 22:14:22Z, `RestartCount` 0, `healthy`; instance `e3de32c3…` → **`f98aa266-dcb7-48c0-801b-adfaaeae1dd2`**; `/health` `status ok`, `relay-nominal`, **`revision de7dcd832d85c5d1317fa535828670a07405ee35`**, `clientGoneDetect=detected`, `captureBindWrite=ok`, in-container bun **1.4.5**; boot `[Failover] configured=4 armed=[5 role@machine pieces] auto=on`; env unchanged: 40 `CLAUDISH_FAILOVER_*` names rendered, **18 armed by value**, `.env` and container fingerprints equal. **The #1267 liveness healthcheck went out with this image**: `docker inspect --format '{{json .Config.Healthcheck.Test}}'` → `["CMD","bun","run","packages/cli/src/fork/server/healthcheck-liveness.ts"]`. The container journal before 22:14:23Z is gone with the old container; the #1124 AC 5 capture of this seat was published at 00:44Z (`issuecomment-7248314647`), before the gesture. **Rollback — and a miss to own**: the one-shot's order built first (step 3) and tagged the in-service image second (step 4); the ACK, this seat's proposal and `relay-sidecar-deployment.md` §« Refreshing the image » all say the tag comes **before** the build, and I executed the prompt's order. At 22:07:24Z, 18 s after the build took `latest`, `docker tag` of the old container's `.Image` (`cf35e6a5c358`, built 19/11, bun 1.3.14) answered `No such image`, and `docker commit --pause=false` answered `content digest … not found` (not a recovery path on this store) — reproduced the same evening on throwaway objects: rebuilding under the same tag retires the previous image at once while a container still names it, and a second tag placed before the rebuild survives. Fallback from that section: rebuilt from `b283194f`, the commit of the replaced image → `claudish-claudish-proxy:rollback-b283194f` (`CreatedAt` 2026-11-19T12:47:41Z, the replaced image's own second). Since 22:46:07Z the in-service image also carries `claudish-claudish-proxy:de7dcd832` (block row « Image rollback »). **Two rows of the po-2024 block corrected in the same pass** (compose dir and `.env` drive letter — the 28/11 10:24 entry's `C:\Dev\claudish\.env` is the same slip); documentation only | The drain's own verdict is in the child's capture `drain-detach-20261129-230852-45368.out.log` — **11 of its 13 journal lines were refused in `drain.log`** by a following `tail` (#1278), so `drain.log` alone read this run as interrupted; `docker inspect` Created/StartedAt/`RestartCount`/Healthcheck/labels; in-container `bun --version`; env by value before and after; live `/health`; `fleet-revision-audit.py --local --expect de7dcd832` at 22:15:13Z (`issuecomment-7263543623`) |
 | 2026-11-29 18:3x | po-2027 | **Row re-measured — its previous reading was 24 days old, and five of its facts had changed.** Read-only diagnosis of the fleet status's « compose modifié 3 h 48 après recreate (acteur non identifié) »: **the compose mtime is this seat's own git trace** (12:38:19Z = the `merge origin/main` fast-forward bringing #1267; the earlier write, 06:58:48Z = the checkout that left the #1267 fix branch, **3 h 48 min 13 s** after the 03:10:35Z start — the reported figure, reproduced to the second; worktree blob = `HEAD`'s, no divergence). No unidentified actor. Measured beside it: image built 29/11 00:34:30Z serving `15752de3`, **8 commits behind `main`** (3 of them in the image), still on the old 200-only `wget` healthcheck while the compose on disk already asks for the liveness probe (absent from the running image — a recreate must rebuild); **no autoheal container and no native sidecar watchdog on this seat** (measured 18:5xZ — the #1274 copy refresh has nothing to refresh here); written compose/.env vs running container: **0 env value different**; **published port 3000 reachable from the LAN** (Public profile + Docker's Inbound any-port rule) — the barrier is the proxy's auth (401 off the native lane, bare `claude-*` keyless by design, `GET` unauthenticated); 4 mounts (the row said 2); `.env` carries 38 empty `CLAUDISH_FAILOVER_*` lines (the row said none); `CLAUDE_CODE_SUBAGENT_MODEL=sonnet` (the row said `haiku`). **Documentation only — no infra gesture, no recreate, no `.env` edit, no firewall rule**; the port exposure is a `[PROPOSAL]` to the coordinator (fleet-facing entry point) | `git reflog --date=iso`; `git hash-object docker-compose.yml` vs `git rev-parse HEAD:docker-compose.yml`; `docker inspect` (env compared by value in-process, values never printed); `docker compose config --format json` (key names); a directory listing inside the running image; live `/health` on `127.0.0.1:3000` and `[::1]:3000` (same `instanceId`); `netstat -ano` + `Get-CimInstance Win32_Process` (port owners); `Get-NetConnectionProfile`; `Get-NetFirewallRule`; `proxy-auth.ts` read; live `settings.json` |
 | 2026-11-29 10:32 | po-2024 | **haiku step 0 (`vllm-myia@swift-1.5-27b!own`): the 401 is a token refusal, not a missing model.** The seat's `config.json` carries a 32-character literal for `vllm-myia` (no `${VAR}`, so no key name), while the engine accepts only the container's `VLLM_API_KEY` with `Authorization: Bearer` (`docs/reference/haiku-swift-debrayage.md`, point 3). 401 in every header form tried, and with no key at all: the model is never reached. The seat holds no `VLLM*` name (container env, `.env`). The earlier note "model not listed on the endpoint" is retracted. A 401 never arms: it is classed a wiring error, the step is exposed (`STEP-WIRING haiku step=0`) instead of arming a wall, and the seat's haiku walk does not get past step 0 while it lasts. Fix belongs to the key's owner (po-2025): PROPOSAL with a by-value pre-diff, nothing applied. The reading line lives in the block's « Autonomous walk » row | Seat journal 28/11 12:21:07Z → 29/11 01:26:33Z: 56 `Error [Vllm-myia]: HTTP 401`, 56 `STEP-WIRING haiku step=0`; one `POST` per header form, no value printed; `printenv` and `.env` read by name; roo-extensions#2767 `issuecomment-7249051697` and the coordinator's file 29b |
