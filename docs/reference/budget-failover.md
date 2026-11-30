@@ -501,6 +501,12 @@ Env, read at proxy startup (canonical annotated template: `.env.sidecar.example`
 
 **GLM thought by default and had no off switch at all**: `GLMModelDialect` deleted `thinking` unconditionally (a GLM-4.x-era artifact) and the OpenAI `buildPayload` never emitted the field either, so the client's ask was inert in both directions. Probed 2026-08-20 against the `gc@` Coding Plan (`glm-5.3`, prompt `"Reponds exactement: ok"`): field absent → 37 output tokens / 131 reasoning chars; `{"type":"disabled"}` → **3 tokens, 0 reasoning**; `budget_tokens` tolerated and **ignored**. `passthrough` preserves today's effective behavior; the `zai@` anthropic wire is unprobed, so only an explicit `disabled` sets the field there.
 
+### `CLAUDISH_CODEX_EFFORT`
+
+Sets the `reasoning.effort` of every Codex (Responses API) payload — Terra and Luna on the `cx@` wire (#1302). Before it, `CodexAPIFormat.buildPayload` sent `"medium"` hard-coded, whatever the client asked. Two forms: a bare level (`low`) for every Codex model, or a comma list of `model=level` matched exactly (case-insensitive, on the name without its provider prefix) with `*` as the fallback entry — `gpt-6.1-terra=low,*=medium`. Levels: `none` · `minimal` · `low` · `medium` · `high` · `xhigh`. **Unset, empty or unusable = `medium`**, the pre-#1302 payload byte for byte; an unknown level or an entry without `=` is logged and skipped, never passed through. Re-read on every request, same crunch-flip rationale as GLM.
+
+**Which levels each backend model accepts is not measured yet** — the list is the API's vocabulary, not Terra's or Luna's range. A level the backend refuses is its 4xx to return; before the fleet sets one, a bounded probe compares it against `medium` on comparable tasks (output quality, reasoning tokens, latency, quota slope — #1302 criterion 2). In a container, a new value enters at the next recreate (#310); the compose `environment:` line carries an empty default.
+
 # #654 — in-flight token budget per endpoint (2026-10-24)
 
 A **capacity** concern, not a budget concern despite the name: a local engine

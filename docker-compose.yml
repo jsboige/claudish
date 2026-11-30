@@ -444,6 +444,9 @@ services:
       - CLAUDISH_QWEN_THINKING=${CLAUDISH_QWEN_THINKING:-}
       # GLM thinking switch: passthrough (default) | disabled.
       - CLAUDISH_GLM_THINKING=${CLAUDISH_GLM_THINKING:-}
+      # Codex (Terra, Luna) reasoning.effort (#1302): empty = medium, as before.
+      # A bare level for every Codex model, or gpt-6.1-terra=low,*=medium.
+      - CLAUDISH_CODEX_EFFORT=${CLAUDISH_CODEX_EFFORT:-}
       # GLM 5.4 reasoning_effort pin, sent verbatim: max | high | medium | low,
       # off = no pin. "high" is 5.4's default tier (probe 28/11). Re-read per request.
       - CLAUDISH_GLM54_EFFORT=${CLAUDISH_GLM54_EFFORT:-medium}
