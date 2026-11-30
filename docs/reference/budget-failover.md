@@ -503,9 +503,18 @@ Env, read at proxy startup (canonical annotated template: `.env.sidecar.example`
 
 ### `CLAUDISH_CODEX_EFFORT`
 
-Sets the `reasoning.effort` of every Codex (Responses API) payload — Terra and Luna on the `cx@` wire (#1302). Before it, `CodexAPIFormat.buildPayload` sent `"medium"` hard-coded, whatever the client asked. Two forms: a bare level (`low`) for every Codex model, or a comma list of `model=level` matched exactly (case-insensitive, on the name without its provider prefix) with `*` as the fallback entry — `gpt-6.1-terra=low,*=medium`. Levels: `none` · `minimal` · `low` · `medium` · `high` · `xhigh`. **Unset, empty or unusable = `medium`**, the pre-#1302 payload byte for byte; an unknown level or an entry without `=` is logged and skipped, never passed through. Re-read on every request, same crunch-flip rationale as GLM.
+Sets the `reasoning.effort` of every Codex (Responses API) payload — Terra and Luna on the `cx@` wire (#1302). Before it, `CodexAPIFormat.buildPayload` sent `"medium"` hard-coded, whatever the client asked. Two forms: a bare level (`low`) for every Codex model, or a comma list of `model=level` matched exactly (case-insensitive, on the name without its provider prefix) with `*` as the fallback entry — `gpt-6.1-terra=low,*=medium`. Levels: `none` · `minimal` · `low` · `medium` · `high` · `xhigh` · `max`. **Unset, empty or unusable = `medium`**, the pre-#1302 payload byte for byte; an unknown level or an entry without `=` is logged and skipped, never passed through. Re-read on every request, same crunch-flip rationale as GLM.
 
-**Which levels each backend model accepts is not measured yet** — the list is the API's vocabulary, not Terra's or Luna's range. A level the backend refuses is its 4xx to return; before the fleet sets one, a bounded probe compares it against `medium` on comparable tasks (output quality, reasoning tokens, latency, quota slope — #1302 criterion 2). In a container, a new value enters at the next recreate (#310); the compose `environment:` line carries an empty default.
+The list is the API's vocabulary, not a model's range: a level the backend refuses is its 4xx to return, on every request of that model. In a container, a new value enters at the next recreate (#310); the compose `environment:` line carries an empty default.
+
+**Measured 30/11 on `gpt-6.1-terra` (#1302 criterion 2).** Bounded probe run inside the hub container on its own Codex credential, 25 requests, short tasks only:
+- **Accepted** (200, effort echoed back in `response.completed`): `none` · `low` · `medium` · `high`. The 400 body lists `xhigh` and `max` as supported too.
+- **Refused**: `minimal`, with 400 `unsupported_value`. Setting it would break every Terra request.
+- **Reasoning tokens** are reported only when the model reasons. On reasoning tasks, `low` averaged ~107 reasoning / ~203 output tokens and `medium` ~163 / ~250 (n = 5 each).
+- **Quality**: on the math task, `low` once skipped reasoning and answered wrong (1 of 2); `medium` was right 2 of 2, `none` wrong 2 of 2.
+- **Why `low` saves little here**: real Terra turns on the hub are input-dominated. 30/11 captures: p50 143 k cached input, 747 uncached input, 146 output tokens, 92.4 % cache share. Reasoning is a slice of ~150 output tokens per turn.
+- Conclusion: the fleet keeps `medium`. The knob exists to tune on measurement, not as a quota lever.
+- Caveat: the hub's translated `resp-*.sse` captures drop `output_tokens_details.reasoning_tokens`, so a real-traffic reasoning share is not observable from them.
 
 # #654 — in-flight token budget per endpoint (2026-10-24)
 

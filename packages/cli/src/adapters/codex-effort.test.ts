@@ -38,6 +38,9 @@ describe("resolveCodexEffort", () => {
     expect(resolveCodexEffort("gpt-6.1-terra", "low")).toBe("low");
     expect(resolveCodexEffort("gpt-6-luna", " LOW ")).toBe("low");
     expect(resolveCodexEffort("gpt-6-luna", "xhigh")).toBe("xhigh");
+    // `max` is a level Terra lists as supported (probe 30/11, #1302).
+    expect(resolveCodexEffort("gpt-6.1-terra", "max")).toBe("max");
+    expect(resolveCodexEffort("gpt-6.1-terra", "gpt-6.1-terra=max")).toBe("max");
   });
 
   test("an unknown bare level falls back to medium, never passes through", () => {
