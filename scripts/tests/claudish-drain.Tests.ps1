@@ -1371,6 +1371,190 @@ Describe 'Write-DrainLog — a reader that refuses the append (#1230)' {
     }
 }
 
+Describe 'Write-DrainLog - a following tail on the journal (#1278)' {
+    # 29/11, po-2024: a drained recreate SUCCEEDED and its journal says it was
+    # killed mid-compose. The caller had put `tail -n +N -F` on drain.log to
+    # wait for the OUTCOME; from then on 11 of the child's 13 lines were
+    # refused (0x80070020), so the journal ends on the RECREATE line.
+    #
+    # Measured 30/11 under a LIVE tail -F (GNU coreutils 8.32, Git for Windows;
+    # readiness polled, never slept), Windows PowerShell 5.1:
+    #   Add-Content, 5 forms                0/10   0x80070020
+    #   Out-File -Append                    10/10
+    #   AppendText / AppendAllText          10/10
+    #   StreamWriter(path, append, UTF8)    10/10
+    #   FileStream Append/Write/ReadWrite   10/10
+    # and under pwsh 7 Add-Content lands 10/10. That tail shares read AND
+    # write: every legitimate open shape lands under it in both lanes. So the
+    # refusal is the 5.1 cmdlet's, not the log's, and the drain runs on 5.1.
+    #
+    # The reader of these pins is the real tail when the runner has it (Git
+    # for Windows does; a Windows runner without it skips with a reason). A
+    # hand-built handle would only reproduce what I believe tail does, and
+    # the first reading of the issue was already wrong about that.
+    BeforeAll {
+        $script:TailCandidates = @(
+            (Join-Path $env:ProgramFiles 'Git\usr\bin\tail.exe'),
+            'C:\Program Files (x86)\Git\usr\bin\tail.exe'
+        )
+        $script:TailExe = $script:TailCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        $script:TailProc = $null
+
+        function Get-Win32Code {
+            # The Win32 code of the INNERMOST exception. A .NET method that
+            # fails inside a PowerShell try hands over a WRAPPER (measured in
+            # both lanes: HResult 0x80131501 on the caught exception, the
+            # sharing violation one level down). My first readiness probe
+            # read the wrapper, saw no 32, and declared that tail never took
+            # the file while it was holding it all along.
+            param($ErrorRecord)
+            $ex = if ($ErrorRecord) { $ErrorRecord.Exception } else { $null }
+            while ($ex.InnerException) { $ex = $ex.InnerException }
+            if (-not $ex) { return -1 }
+            return ($ex.HResult -band 0xFFFF)
+        }
+
+        function Test-LogHeldByAnotherHandle {
+            # An exclusive open refused with a sharing violation (Win32 32/33).
+            # Read by code: a MISSING file throws too, and is not "held".
+            param([string]$Path)
+            try {
+                $fs = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
+                $fs.Dispose()
+                return $false
+            } catch {
+                $code = Get-Win32Code $_
+                return ($code -eq 32 -or $code -eq 33)
+            }
+        }
+
+        function Start-TailOnLog {
+            # Returns $null when the runner has no tail. The caller decides.
+            param([string]$Path, [string]$CaptureDir)
+            if (-not $script:TailExe) { return $null }
+            $tag = [guid]::NewGuid().ToString('N')
+            $script:TailErrPath = Join-Path $CaptureDir "tail-$tag.err.log"
+            $script:TailProc = Start-Process -FilePath $script:TailExe -ArgumentList @('-n', '+1', '-F', $Path) -WindowStyle Hidden -PassThru `
+                -RedirectStandardOutput (Join-Path $CaptureDir "tail-$tag.out.log") -RedirectStandardError $script:TailErrPath
+            return $script:TailProc
+        }
+
+        function Get-TailWhyNotHeld {
+            # For the inconclusive reason: what tail said, never a guess.
+            $p = $script:TailProc
+            $err = if ($script:TailErrPath -and (Test-Path -LiteralPath $script:TailErrPath)) { (Get-Content -LiteralPath $script:TailErrPath -Raw -ErrorAction SilentlyContinue) } else { '' }
+            $state = if ($p) { if ($p.HasExited) { "exited rc=$($p.ExitCode)" } else { 'still running' } } else { 'no process' }
+            return ("tail: {0}; stderr: [{1}]" -f $state, $err).Trim()
+        }
+
+        function Stop-TailOnLog {
+            if ($script:TailProc) {
+                if (-not $script:TailProc.HasExited) { Stop-Process -Id $script:TailProc.Id -Force -ErrorAction SilentlyContinue }
+                Start-Sleep -Milliseconds 300
+                $script:TailProc = $null
+            }
+        }
+    }
+    AfterEach { Stop-TailOnLog }
+
+    It 'every line lands under a live tail -F, and the journal keeps its byte shape (#1278)' {
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText($script:TestLog, '', (New-Object System.Text.UTF8Encoding($false)))
+        $proc = Start-TailOnLog -Path $script:TestLog -CaptureDir $script:TestDir
+        if (-not $proc) { Set-ItResult -Skipped -Because 'no tail.exe on this runner: the real reader of the 29/11 run cannot be started here'; return }
+        $deadline = (Get-Date).AddSeconds(10)
+        while ((Get-Date) -lt $deadline -and -not (Test-LogHeldByAnotherHandle -Path $script:TestLog)) { Start-Sleep -Milliseconds 20 }
+        if (-not (Test-LogHeldByAnotherHandle -Path $script:TestLog)) { Set-ItResult -Inconclusive -Because ('tail -F was started but never took the file: nothing here proves the writer survives a reader (' + (Get-TailWhyNotHeld) + ')'); return }
+
+        # Positive control: the reader on this file IS of the refusing class.
+        # Under 5.1 the old writer shape must be refused by it, or the pin
+        # below would be green on a reader that refuses nothing. pwsh 7's
+        # Add-Content is not refused by that tail (measured 10/10), so there
+        # is nothing to control: the end-to-end pin below runs a 5.1 child
+        # on both lanes for exactly that reason.
+        if ($PSVersionTable.PSVersion.Major -lt 7) {
+            $control = try { Add-Content -Path $script:TestLog -Value 'CONTROL' -Encoding UTF8 -ErrorAction Stop; 'landed' } catch { ('win32 {0}' -f (Get-Win32Code $_)) }
+            if ($control -ne 'win32 32') { Set-ItResult -Inconclusive -Because ("under 5.1 Add-Content was not refused by the live tail on this runner (got '$control'): the refusal of the 29/11 run does not reproduce here"); return }
+        }
+
+        $out = @()
+        foreach ($i in 1..5) { $out += Write-DrainLog "TAIL-PROBE-$i" 6>&1 }
+        $journal = @(Get-Content -LiteralPath $script:TestLog)
+        $landed = @($journal | Where-Object { $_ -match 'TAIL-PROBE-\d' } | ForEach-Object { if ($_ -match 'TAIL-PROBE-(\d)') { $Matches[1] } })
+        ($landed -join '') | Should -Be '12345' -Because 'five lines written while tail -F holds the journal, in order'
+        ($out -join "`n") | Should -Not -Match 'drain log write failed|DRAINLOG-FALLBACK' -Because 'nothing was refused, so nothing is reported'
+        # Byte shape: BOM once, at offset 0; CRLF terminators; never a second BOM.
+        $bytes = [System.IO.File]::ReadAllBytes($script:TestLog)
+        ('{0:X2}{1:X2}{2:X2}' -f $bytes[0], $bytes[1], $bytes[2]) | Should -Be 'EFBBBF' -Because 'the journal is a UTF-8 file WITH a BOM (the seat log of 29/11: EF BB BF)'
+        $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+        [regex]::Matches($text, "(?<!`r)`n").Count | Should -Be 0 -Because 'CRLF terminators, as before'
+        $boms = 0
+        for ($i = 0; $i -lt $bytes.Length - 2; $i++) { if ($bytes[$i] -eq 0xEF -and $bytes[$i + 1] -eq 0xBB -and $bytes[$i + 2] -eq 0xBF) { $boms++ } }
+        $boms | Should -Be 1 -Because 'one BOM on creation, never one per line'
+    }
+
+    It 'end to end: a detached 5.1 child writes its journal THROUGH a live tail -F, so its OUTCOME lands (#1278)' {
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText($script:TestLog, '', (New-Object System.Text.UTF8Encoding($false)))
+        # The writer of the 29/11 run, on the interpreter the scheduled tasks
+        # use, with the capture redirect Start-DrainDetached gives it. Always
+        # powershell.exe: this is the one pin that is red on the old writer in
+        # BOTH lanes, pwsh 7 parent included.
+        $fixture = Join-Path $script:TestDir 'detach-writer-1278.ps1'
+        $body = @'
+param([string]$DrainScript, [string]$WatchLog)
+. $DrainScript
+$LogPath = $WatchLog
+Write-DrainLog ("START pid {0} - writer fixture" -f $PID)
+Start-Sleep -Milliseconds 300
+Write-DrainOutcome success 'writer fixture'
+'@
+        [System.IO.File]::WriteAllText($fixture, $body, (New-Object System.Text.UTF8Encoding($true)))
+        $proc = Start-TailOnLog -Path $script:TestLog -CaptureDir $script:TestDir
+        if (-not $proc) { Set-ItResult -Skipped -Because 'no tail.exe on this runner: the real reader of the 29/11 run cannot be started here'; return }
+        $deadline = (Get-Date).AddSeconds(10)
+        while ((Get-Date) -lt $deadline -and -not (Test-LogHeldByAnotherHandle -Path $script:TestLog)) { Start-Sleep -Milliseconds 20 }
+        if (-not (Test-LogHeldByAnotherHandle -Path $script:TestLog)) { Set-ItResult -Inconclusive -Because ('tail -F was started but never took the file (' + (Get-TailWhyNotHeld) + ')'); return }
+        $cap = Join-Path $script:TestDir 'detach-writer-1278.out.log'
+        $errCap = Join-Path $script:TestDir 'detach-writer-1278.err.log'
+        # Every element quoted (#312): Start-Process joins the array with
+        # spaces, and a checkout path with a space would split the argument.
+        $childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $fixture), '-DrainScript', ('"{0}"' -f $script:DrainScript), '-WatchLog', ('"{0}"' -f $script:TestLog))
+        $child = Start-Process -FilePath 'powershell.exe' -ArgumentList $childArgs `
+            -WindowStyle Hidden -PassThru -RedirectStandardOutput $cap -RedirectStandardError $errCap
+        try {
+            if (-not $child.WaitForExit(60000)) { Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue; throw 'the writer fixture child did not exit within 60 s' }
+        } finally { Stop-TailOnLog }
+        $text = Get-DrainLogText
+        $text | Should -Match 'START pid \d+ - writer fixture' -Because 'the START line is the handshake the -Detach parent waits for'
+        $text | Should -Match 'OUTCOME success \(writer fixture\)' -Because 'the terminal line of the run must reach the journal even while tail -F follows it'
+        $capture = if (Test-Path -LiteralPath $cap) { Get-Content -LiteralPath $cap -Raw } else { '' }
+        $capture | Should -Not -Match 'DRAINLOG-FALLBACK' -Because 'the journal took every line; the capture is a copy, not the only witness'
+        # By LENGTH: Get-Content -Raw on an empty file answers $null, not ''.
+        $errLen = if (Test-Path -LiteralPath $errCap) { (Get-Item -LiteralPath $errCap).Length } else { 0 }
+        $errLen | Should -Be 0 -Because ('the child wrote to stderr: ' + [string](Get-Content -LiteralPath $errCap -Raw -ErrorAction SilentlyContinue))
+    }
+
+    It 'a refusal that outlasts the budget hands the line to the process own stdout, MARKED (#1278)' {
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText($script:TestLog, '', (New-Object System.Text.UTF8Encoding($false)))
+        # A holder that refuses any write handle, held for the whole call:
+        # the class #1230 was built for. Budget zero = the mutation that
+        # removes the retry.
+        $DrainLogRetryBudgetMs = 0
+        $holder = [System.IO.File]::Open($script:TestLog, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::Read)
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        try { $out = @(Write-DrainLog 'FALLBACK-PROBE' 6>&1) } finally { $holder.Dispose() }
+        $ms = $sw.ElapsedMilliseconds
+        Get-DrainLogText | Should -Not -Match 'FALLBACK-PROBE' -Because 'the budget was zero and the holder never let go'
+        $text = $out -join "`n"
+        $text | Should -Match 'DRAINLOG-FALLBACK \[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] FALLBACK-PROBE' -Because 'the lost line is handed over with a mark a grep finds, never only as an echo indistinguishable from a line that landed'
+        [regex]::Matches($text, 'DRAINLOG-FALLBACK ').Count | Should -Be 1 -Because 'one lost line, one marked copy'
+        $text | Should -Match 'drain log write failed after \d+ tries over \d+ ms \(refused by another handle\): .+' -Because 'the cause is still said (#1230)'
+        $ms | Should -BeLessThan 1500 -Because 'a bounded budget returns'
+    }
+}
+
 Describe 'drain -Detach — quoted detached launch (#312)' {
     BeforeAll {
         # Real powershell.exe children, zero docker anywhere (AC3: the child

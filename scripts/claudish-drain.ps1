@@ -231,13 +231,19 @@ function Compare-ArmedCascadeSets {
 # dedicated #368 tests bind -FailoverTickCollectorPath to a fixture.
 $DrainFailoverTickCollector = Join-Path $PSScriptRoot 'failover-events-collect.ps1'
 
-# #1230 — how long Write-DrainLog keeps retrying an append that a concurrent
-# reader REFUSES (a sharing violation: another handle open without
+# #1230 / #1278 — how long Write-DrainLog keeps retrying an append that a
+# concurrent reader REFUSES (a sharing violation: another handle open without
 # FileShare.Write). Script-scope like $LogPath so the suite can shrink it.
 # Bounded per line: a reader that never lets go costs this much and no more,
-# and the line is then reported lost.
+# and the line then goes to the process's own stdout, marked (see the writer).
 $DrainLogRetryBudgetMs = 2000
 $DrainLogRetrySleepMs = 50
+# #1278 — the journal carries a UTF-8 BOM today, with CRLF terminators (the
+# po-2024 seat log of 29/11: EF BB BF, then 119 lines, `file(1)`).
+# Our own writer keeps that byte shape under BOTH interpreters: BOM on
+# creation, CRLF always. A BOM makes 5.1's Get-Content read the file as UTF-8
+# without -Encoding; dropping it would change what every 5.1 reader sees.
+$DrainLogBomBytes = [byte[]](0xEF, 0xBB, 0xBF)
 
 function Test-DrainLogRefusedWrite {
     <#
@@ -261,13 +267,46 @@ function Test-DrainLogRefusedWrite {
     return $false
 }
 
+function Add-DrainLogLine {
+    <#
+        #1278 — ONE append, through our own stream. Never Add-Content here.
+        Measured under a live `tail -F` (GNU coreutils 8.32, Git for Windows,
+        the reader of the 29/11 run), readiness polled, not slept:
+          Windows PowerShell 5.1  Add-Content (5 forms)         0/10  0x80070020
+                                 Out-File -Append              10/10
+                                 AppendText / AppendAllText    10/10
+                                 StreamWriter(path, append)    10/10
+                                 FileStream Append/Write       10/10
+          pwsh 7                  Add-Content                  10/10
+        So the refusal belongs to the 5.1 cmdlet, not to the log: that tail
+        shares read AND write (every legitimate open shape lands 10/10 under
+        it, both lanes), and the issue's first reading, "holds the file
+        without FILE_SHARE_WRITE", was wrong. What Add-Content asks for
+        beyond a write handle is NOT established (the failing frame is
+        WinIOError; no reader was put on the CreateFile calls).
+        The drain runs on 5.1, so every one of its appends was refused.
+        The stream below asks for WRITE access only and shares read/write:
+        the shape measured to land under that reader in both lanes, 10/10.
+    #>
+    param([string]$Path, [string]$Line)
+    $stream = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+    try {
+        if ($stream.Length -eq 0) { $stream.Write($DrainLogBomBytes, 0, $DrainLogBomBytes.Length) }
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($Line + "`r`n")
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush()
+    } finally {
+        $stream.Dispose()
+    }
+}
+
 function Write-DrainLog {
     param([string]$Message)
     $line = "[{0}] {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $Message
     $dir = Split-Path $LogPath -Parent
     if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     # Bounded retry (#338 re-review e2e, 5.1): a concurrent reader holding
-    # the log (a Get-Content poll, a monitor) can make Add-Content fail with
+    # the log (a Get-Content poll, a monitor) can make the append fail with
     # a sharing violation — non-terminating, so the line is simply
     # never written and the log ends on REFUSED with no OUTCOME (the exact
     # "PREVIOUS RUN INTERRUPTED" false-positive shape).
@@ -278,6 +317,10 @@ function Write-DrainLog {
     # and its two next lines gone — a lost append costs a terminal line, and
     # the loss was announced only in the child's stdout capture. A permanent
     # failure still takes the 3-try path.
+    # #1278: the append is Add-DrainLogLine, not Add-Content — a following
+    # `tail -F` no longer refuses it. The budget stays for a reader that
+    # refuses a write handle at all (a holder opened without FileShare.Write:
+    # the #1230 suite pins hold exactly that handle, in both lanes).
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $tries = 0
     $written = $false
@@ -286,7 +329,7 @@ function Write-DrainLog {
     while ($true) {
         $tries++
         try {
-            Add-Content -Path $LogPath -Value $line -Encoding UTF8 -ErrorAction Stop
+            Add-DrainLogLine -Path $LogPath -Line $line
             $written = $true
             break
         } catch {
@@ -301,6 +344,13 @@ function Write-DrainLog {
     if (-not $written) {
         $what = if ($refused) { 'refused by another handle' } else { 'permanent error' }
         Write-Host ("drain log write failed after {0} tries over {1} ms ({2}): {3}" -f $tries, $watch.ElapsedMilliseconds, $what, $lastError)
+        # #1278 — never lost in silence. The line goes to this process's own
+        # stdout, MARKED, so it is found by a grep and not read as an ordinary
+        # echo of a line that landed. For a -Detach child that stdout IS its
+        # per-run capture (Start-DrainDetached redirects it to
+        # drain-detach-<stamp>-<pid>.out.log), which no reader of drain.log
+        # can refuse. Measured on the 29/11 run: 11 lines recovered there.
+        Write-Host "DRAINLOG-FALLBACK $line"
     }
     Write-Host $line
 }
@@ -1559,7 +1609,10 @@ if ($MyInvocation.InvocationName -ne '.') {
         $detachResult = Start-DrainDetached -ArgumentString (Join-DrainDetachArguments $detachParts) `
             -ClaudishHomeDir $ClaudishHome -WatchLogPath $LogPath -TimeoutSec $DetachStartupTimeoutSec
         if ($detachResult.Ok) {
-            Write-Host ("[DrainDetach] child PID {0} alive — START pid {0} line present in {1}; poll for the first OUTCOME line AFTER that START (older OUTCOME lines belong to previous runs)" -f $detachResult.ChildPid, $LogPath)
+            # #1278 — the child's own capture is named here, not left to be
+            # guessed from its stamp: it is the one file a reader of the watch
+            # log can never refuse, so it is where a caller polls from.
+            Write-Host ("[DrainDetach] child PID {0} alive — START pid {0} line present in {1}; poll for the first OUTCOME line AFTER that START (older OUTCOME lines belong to previous runs); the child's own capture, which no reader of that log can block: {2}" -f $detachResult.ChildPid, $LogPath, $detachResult.StdoutPath)
             exit 0
         }
         if ($detachResult.Status -eq 'exited') {
