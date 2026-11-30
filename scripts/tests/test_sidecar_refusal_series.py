@@ -17,7 +17,8 @@ cycle for #445. The hand count had three ways of being wrong, each pinned here:
    - a day cut by a drained recreate is `holed`, and the gap is NAMED;
    - the gaps are read over the WHOLE sorted corpus and charged to the day(s)
      they overlap, cut at midnight: a hole across midnight is named on both
-     days, and the day before it is never `closed`;
+     days, and the day before it is not `closed` unless its last line
+     already sits within the slack of midnight;
    - the end of a day is covered when its last line is within the slack of
      midnight OR the gap leaving the day is under the hole threshold (the
      journal was there, merely idle). A later day existing is NOT enough.
@@ -26,7 +27,16 @@ cycle for #445. The hand count had three ways of being wrong, each pinned here:
 5. the AUTONOMOUS transitions are NOT counted here (that table is
    `relay-episodes.py`, PR #1255) and the word never appears in the output;
 6. an unparsed refusal line is counted on the control line, never dropped;
-7. the exit contract: 0 table, 1 input unreadable, 2 bad argument.
+7. the exit contract: 0 table, 1 input unreadable, 2 bad argument;
+8. a day with NO line at all, between two days of the corpus, is `absent`:
+   it gets a row of its own, it carries no ratio, and the whole day is named
+   as the hole (1440 min, with both bounds). A day outside the corpus extent
+   gets no row at all. `absent` keys on the LINE, never on the `[ttft]`: a day
+   whose every request was refused has lines and no `[ttft]`, and it is the
+   worst day of the series, not a day without a journal;
+9. the input is read as bytes, whatever the interpreter's own stdin encoding:
+   a BOM at the head of the stream (Windows PowerShell 5.1 writes one on a
+   console in code page 65001) never costs the first line.
 
 Run standalone:   python scripts/tests/test_sidecar_refusal_series.py
 Or under pytest:  pytest scripts/tests/test_sidecar_refusal_series.py
@@ -37,6 +47,7 @@ import importlib.util
 import io
 import json
 import os
+import sys
 import tempfile
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -71,6 +82,37 @@ FALLBACK_SUFFIX = (
 
 def _ttft(ts):
     return "%s  [ttft] anthropic model=claude-sonnet-5-5 reqN=1 headers=10ms" % ts
+
+
+def _whole_day(day):
+    """One line every ten minutes of a UTC day."""
+    return [
+        _ttft("%sT%02d:%02d:00.000000000Z" % (day, h, m))
+        for h in range(24)
+        for m in (0, 10, 20, 30, 40, 50)
+    ]
+
+
+def _refusal_day(day):
+    """One refusal line every ten minutes of a UTC day, and no `[ttft]` line:
+    the journal is there, and every request it saw was refused."""
+    return [
+        "%sT%02d:%02d:45.178012601Z [claudish] [relay] upstream-nonok "
+        "status=429 route=/v1/messages bytes_in=378977 bytes_out=96" % (day, h, m)
+        for h in range(24)
+        for m in (0, 10, 20, 30, 40, 50)
+    ]
+
+
+def _wall_corpus():
+    """Three days of extent; the middle one holds refusals only."""
+    lines = (
+        _whole_day("2026-11-26")
+        + _refusal_day("2026-11-27")
+        + _whole_day("2026-11-28")
+    )
+    lines.append(_ttft("2026-11-29T00:05:00.000000000Z"))
+    return _log(lines)
 
 
 def _log(lines):
@@ -333,6 +375,187 @@ def test_a_day_whose_first_line_is_six_minutes_late_is_partial():
     assert row.split("|")[1].strip() == "partial", row
 
 
+# 3d. A day with no line at all is named `absent`.
+
+def test_a_day_with_no_line_at_all_is_printed_absent_and_without_a_ratio():
+    # The corpus writes on the 26/11 and on the 28/11: the 27/11 says nothing,
+    # and the table must say so instead of jumping from one row to the other.
+    lines = _whole_day("2026-11-26") + _whole_day("2026-11-28")
+    lines.append(_ttft("2026-11-29T00:05:00.000000000Z"))
+    path = _log(lines)
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-30T00:00:00Z"])
+    assert rc == 0, out
+    days = [l[:10] for l in out.splitlines() if l.startswith("2026-11-")]
+    assert days == ["2026-11-26", "2026-11-27", "2026-11-28", "2026-11-29"], out
+    row = [l for l in out.splitlines() if l.startswith("2026-11-27")][0]
+    cells = [c.strip() for c in row.split("|")]
+    # day | verdict | first | last | lines | [ttft] | refusals | 429/96 | other
+    #      | ratio | [Request] | max gap min
+    assert cells[1] == "absent", row
+    assert cells[2] == "-", row
+    assert cells[3] == "-", row
+    assert cells[4] == "0", row
+    assert cells[5] == "0", row
+    assert cells[9] == "n/a", row
+    # the whole day IS the hole
+    assert cells[11] == "1440", row
+    # the 26/11 ends at 23:50, outside the slack of midnight, and the gap
+    # leaving it is the absent day: its tail is cut, it reads `partial`
+    before = [l for l in out.splitlines() if l.startswith("2026-11-26")][0]
+    assert before.split("|")[1].strip() == "partial", before
+    head = out.splitlines()[0]
+    assert "days=4" in head and "absent=1" in head, head
+
+
+def test_an_absent_day_carries_no_measurement_and_names_the_whole_day_as_a_hole():
+    lines = _whole_day("2026-11-26") + _whole_day("2026-11-28")
+    lines.append(_ttft("2026-11-29T00:05:00.000000000Z"))
+    path = _log(lines)
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-30T00:00:00Z", "--json"])
+    assert rc == 0, out
+    doc = json.loads(out)
+    day = [d for d in doc["days"] if d["day"] == "2026-11-27"][0]
+    assert day["absent"] is True, day
+    assert day["verdict"] == "absent", day
+    assert day["comparable"] is False, day
+    assert day["lines"] == 0, day
+    assert day["ttft"] == 0, day
+    assert day["refusals"] == 0, day
+    assert day["per_100_ttft"] is None, day
+    assert day["first"] is None and day["last"] is None, day
+    # the hole is named with BOTH bounds, and it is the whole day
+    assert day["max_gap_minutes"] == 1440.0, day
+    assert day["max_gap_from"] == "2026-11-27T00:00:00+00:00", day
+    assert day["max_gap_to"] == "2026-11-28T00:00:00+00:00", day
+    # the neighbours are not absent: they carry their own piece of the hole
+    before = [d for d in doc["days"] if d["day"] == "2026-11-26"][0]
+    after = [d for d in doc["days"] if d["day"] == "2026-11-28"][0]
+    assert before["absent"] is False, before
+    assert after["absent"] is False, after
+    assert before["gap_leaving_minutes"] == 1450.0, before
+
+
+def test_two_absent_days_in_a_row_are_named_one_by_one():
+    lines = _whole_day("2026-11-26") + _whole_day("2026-11-29")
+    path = _log(lines)
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-30T00:00:00Z", "--json"])
+    assert rc == 0, out
+    doc = json.loads(out)
+    days = {d["day"]: d for d in doc["days"]}
+    assert "2026-11-27" in days and "2026-11-28" in days, doc["days"]
+    assert days["2026-11-27"]["absent"] is True, days["2026-11-27"]
+    assert days["2026-11-28"]["absent"] is True, days["2026-11-28"]
+    assert days["2026-11-27"]["max_gap_minutes"] == 1440.0, days["2026-11-27"]
+    assert days["2026-11-28"]["max_gap_minutes"] == 1440.0, days["2026-11-28"]
+    assert days["2026-11-26"]["verdict"] != "closed", days["2026-11-26"]
+    assert days["2026-11-29"]["verdict"] != "closed", days["2026-11-29"]
+
+
+def test_the_day_before_an_absent_day_keeps_the_ordinary_end_rule():
+    # An absent day does not cut its neighbour by itself. The end of a day is
+    # covered when its last line sits within the slack of midnight: the 26/11
+    # is then `closed` with a line at 23:57, exactly as it would be with a
+    # line at 00:00 the next day. The hole belongs to the absent day alone.
+    lines = _whole_day("2026-11-26") + _whole_day("2026-11-28")
+    lines.append(_ttft("2026-11-29T00:05:00.000000000Z"))
+    # out of order on purpose: the gaps are read over the sorted corpus
+    lines.append(_ttft("2026-11-26T23:57:00.000000000Z"))
+    path = _log(lines)
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-30T00:00:00Z", "--json"])
+    assert rc == 0, out
+    days = {d["day"]: d for d in json.loads(out)["days"]}
+    assert days["2026-11-27"]["verdict"] == "absent", days["2026-11-27"]
+    before = days["2026-11-26"]
+    assert before["verdict"] == "closed", before
+    assert before["comparable"] is True, before
+    assert before["last"] == "2026-11-26T23:57:00+00:00", before
+    # 23:57 -> 00:00 two days later
+    assert before["gap_leaving_minutes"] == 1443.0, before
+    # the piece of the hole charged to the 26/11 is the 3 min to midnight,
+    # under the 10 min between its own lines
+    assert before["max_gap_minutes"] == 10.0, before
+    # the day after the absent one starts at midnight: it loses nothing
+    after = days["2026-11-28"]
+    assert after["verdict"] == "closed", after
+    assert after["first"] == "2026-11-28T00:00:00+00:00", after
+    assert after["max_gap_minutes"] == 10.0, after
+
+
+def test_a_day_whose_every_request_was_refused_is_not_absent():
+    # A refused request writes no `[ttft]` line (rule 3), so a day on which
+    # every request was refused has lines and zero `[ttft]`. That is the worst
+    # day this series exists to show: it IS measured, and `absent` would hide
+    # its 144 refusals behind the word that means "no journal". The
+    # discriminator of `absent` is the LINE, never the `[ttft]`.
+    path = _wall_corpus()
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-30T00:00:00Z"])
+    assert rc == 0, out
+    row = [l for l in out.splitlines() if l.startswith("2026-11-27")][0]
+    cells = [c.strip() for c in row.split("|")]
+    # day | verdict | first | last | lines | [ttft] | refusals | 429/96 | other
+    #      | ratio | [Request] | max gap min
+    assert cells[1] != "absent", row
+    assert cells[4] == "144", row
+    assert cells[5] == "0", row
+    assert cells[6] == "144", row
+    assert cells[7] == "144", row
+    # no denominator: the ratio is not a number, and it is not 0.00 either
+    assert cells[9] == "n/a", row
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-30T00:00:00Z", "--json"])
+    assert rc == 0, out
+    day = [d for d in json.loads(out)["days"] if d["day"] == "2026-11-27"][0]
+    assert day["verdict"] != "absent", day
+    assert day["absent"] is False, day
+    assert day["lines"] == 144, day
+    assert day["ttft"] == 0, day
+    assert day["refusals"] == 144, day
+    assert day["refusal_429_96"] == 144, day
+    assert day["other_refusals"] == 0, day
+    assert day["per_100_ttft"] is None, day
+
+
+def test_the_control_line_does_not_count_a_day_of_refusals_only_as_absent():
+    # `absent=` counts the days with NO line at all, not the days without a
+    # `[ttft]` line. Same corpus twice: the middle day empty reads absent=1,
+    # the middle day holding 144 refusals reads absent=0.
+    rc, out, _ = _run(["--log", _wall_corpus(), "--now", "2026-11-30T00:00:00Z"])
+    assert rc == 0, out
+    head = out.splitlines()[0]
+    assert "days=4" in head and "absent=0" in head, head
+    # positive control: the same extent, the middle day really empty
+    lines = _whole_day("2026-11-26") + _whole_day("2026-11-28")
+    lines.append(_ttft("2026-11-29T00:05:00.000000000Z"))
+    rc, out, _ = _run(["--log", _log(lines), "--now", "2026-11-30T00:00:00Z"])
+    assert rc == 0, out
+    head = out.splitlines()[0]
+    assert "days=4" in head and "absent=1" in head, head
+
+
+def test_the_days_outside_the_corpus_extent_get_no_row():
+    # Nothing says the journal was meant to be there before the first line or
+    # after the last one: those days get no row, absent or not.
+    path = _log(_whole_day("2026-11-27"))
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-30T00:00:00Z"])
+    assert rc == 0, out
+    days = [l[:10] for l in out.splitlines() if l.startswith("2026-11-")]
+    assert days == ["2026-11-27"], out
+    rc, out, _ = _run(["--log", path, "--since", "2026-11-20",
+                       "--now", "2026-11-30T00:00:00Z"])
+    days = [l[:10] for l in out.splitlines() if l.startswith("2026-11-")]
+    assert days == ["2026-11-27"], out
+
+
+def test_a_filter_that_lands_on_an_absent_day_answers_absent():
+    lines = _whole_day("2026-11-26") + _whole_day("2026-11-28")
+    path = _log(lines)
+    rc, out, _ = _run(["--log", path, "--since", "2026-11-27", "--until", "2026-11-27",
+                       "--now", "2026-11-30T00:00:00Z"])
+    assert rc == 0, out
+    rows = [l for l in out.splitlines() if l.startswith("2026-11-27")]
+    assert len(rows) == 1, out
+    assert rows[0].split("|")[1].strip() == "absent", rows[0]
+
+
 # 4. The ratio is not a failure rate.
 
 def test_the_ratio_can_exceed_a_hundred_and_is_labelled_not_a_failure_rate():
@@ -386,6 +609,62 @@ def test_exit_contract():
     assert _run(["--log", path, "--now", "2026-11-29T00:00:00Z"])[0] == 0
 
 
+# 9. The input's bytes never decide the count.
+
+def test_a_dump_that_starts_with_a_byte_order_mark_keeps_its_first_line():
+    # Windows PowerShell 5.1 encodes a native pipe with the console's output
+    # encoding, and on a console in code page 65001 that encoding writes a
+    # BOM first. The first line's timestamp was then preceded by three bytes
+    # the `^` anchor refused, and that line was lost from the count
+    # (measured on this seat's journal: 9400 read, 9399 counted, the table
+    # of the 28/11 differing by exactly one line).
+    path = _log(_whole_day("2026-11-28"))
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    bom = path + ".bom"
+    with open(bom, "wb") as fh:
+        fh.write(b"\xef\xbb\xbf" + raw)
+    rc, out, _ = _run(["--log", bom, "--now", "2026-11-30T00:00:00Z"])
+    assert rc == 0, out
+    row = [l for l in out.splitlines() if l.startswith("2026-11-28")][0]
+    cells = [c.strip() for c in row.split("|")]
+    # the first line of this corpus is a `[ttft]` one: losing it takes one
+    # off the denominator, and the first line off the clock
+    assert cells[2] == "00:00:00", row
+    assert cells[4] == "144", row
+    assert cells[5] == "144", row
+
+
+def test_a_dump_piped_with_a_byte_order_mark_keeps_its_first_line():
+    # The pipe itself, the shape PowerShell 5.1 hands over: a BOM, then the
+    # non-ASCII characters already turned into `?`. stdin is read as bytes,
+    # whatever the interpreter's own stdin encoding is (cp1252 here, as on a
+    # console of this fleet): under that encoding the BOM reads `ï»¿`, three
+    # characters the anchor refuses just the same.
+    data = (
+        b"\xef\xbb\xbf"
+        b"2026-11-28T00:00:00.000000000Z   [ttft] anthropic model=x reqN=1 headers=10ms\n"
+        b"2026-11-28T00:00:01.000000000Z [claudish] [relay] upstream-nonok "
+        b"status=429 route=/v1/messages bytes_in=378977 bytes_out=96\n"
+        b"2026-11-28T00:00:02.000000000Z [Relay] upstream DOWN after 2 failure(s) ? AUTONOMOUS\n"
+    )
+    stdin = sys.stdin
+    sys.stdin = io.TextIOWrapper(io.BytesIO(data), encoding="cp1252")
+    try:
+        rc, out, _ = _run(["--now", "2026-11-30T00:00:00Z"])
+    finally:
+        sys.stdin = stdin
+    assert rc == 0, out
+    assert "input=(stdin)" in out.splitlines()[0], out
+    row = [l for l in out.splitlines() if l.startswith("2026-11-28")][0]
+    cells = [c.strip() for c in row.split("|")]
+    assert cells[4] == "3", row
+    assert cells[5] == "1", row
+    assert cells[6] == "1", row
+    # the first line is the only `[ttft]`: without it the ratio reads n/a
+    assert cells[9] == "100.00", row
+
+
 def test_the_since_and_until_filters_bound_the_days():
     lines = [_ttft("2026-11-26T12:00:00.000000000Z"), _ttft("2026-11-27T12:00:00.000000000Z"),
              _ttft("2026-11-28T12:00:00.000000000Z")]
@@ -404,8 +683,8 @@ if __name__ == "__main__":
             try:
                 fn()
                 print("ok   %s" % name)
-            except AssertionError as e:
+            except Exception as e:  # a pin that ERRORS is a red pin, not a crash
                 failures += 1
-                print("FAIL %s: %s" % (name, e))
+                print("FAIL %s: %s: %s" % (name, type(e).__name__, e))
     print("\n%d failure(s)" % failures)
     raise SystemExit(1 if failures else 0)
