@@ -2284,6 +2284,21 @@ export function getArmGraceMs(): number {
 }
 
 /**
+ * Why `armFailover()` returned false, in the operator's words (#1308).
+ *
+ * Mirrors armFailover's precondition ORDER and nothing else: the caller asks
+ * only after a false return, so exactly one of these holds. Read-only — it
+ * touches no state, so logging can never change what the refusal did.
+ */
+function armRefusalCause(role: FailoverRole, bucket: string): string {
+  if (!autoArmEnabled) return "auto-arm is off (CLAUDISH_FAILOVER_AUTO) — the refusal was counted, arming is not enabled";
+  if (isBucketWalled(bucket)) return `bucket '${bucket}' is already walled — nothing further to arm`;
+  const rule = rules.get(role);
+  if (!rule) return `no failover rule for role '${role}' — configure CLAUDISH_FAILOVER_${role.toUpperCase()} to make a wall divert`;
+  return "armFailover refused without naming a cause (unreachable: the three preconditions above are exhaustive)";
+}
+
+/**
  * #91 gate for a qualifying refusal from the NOMINAL model — the single
  * decision point the cascade loop consults instead of calling armFailover
  * directly. Order matters:
@@ -2319,6 +2334,17 @@ export function onNominalRefusal(
     if (armFailover(role, reason, bucket, parseResetAtFromBody(errBody))) return { outcome: "armed" };
     // autoArmEnabled off or unconfigured rule: behave like the old call site —
     // not armed, not active, the caller surfaces the raw response.
+    //
+    // SAY SO (#1308). This path used to be silent, and silence made the log
+    // lie: the counter climbs, the threshold is met on every second refusal,
+    // the record is deleted, and the next refusal logs "1/2" again — so an
+    // operator reads "the counter never reaches 2/2" when what actually
+    // happened is "the arm was refused by configuration". Measured on
+    // 2026-11-30 (po-2027, 10 refusals, `[Z.AI] HTTP 429` wall, log showed
+    // 1/2 every time); it cost a fleet lane a misdiagnosis of the arm logic.
+    logStderr(
+      `[Failover] ARM-REFUSED ${role} (${bucket}) — threshold met (${count}/${armAfterRefusals}) but nothing armed: ${armRefusalCause(role, bucket)}`
+    );
     return { outcome: "grace", count, needed: armAfterRefusals };
   }
   nominalRefusals.set(bucket, { count, lastAt: Date.now() });

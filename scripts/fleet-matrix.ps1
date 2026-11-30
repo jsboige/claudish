@@ -12,6 +12,21 @@ BY VALUE, config-home provenance) and adding the two cells it lacks: the
 client's live ANTHROPIC_BASE_URL and the container's live
 CLAUDISH_RELAY_UPSTREAM.
 
+#1273 point 2 adds the two cells that decide whether an incident on this
+seat can cut a stream:
+- **healthcheck (live)** - the FORM of the probe the RUNNING container
+  actually has, next to its live status. #1263: a 200-only probe reads a 503
+  'stalled' as a failure, and an external autoheal then restarts the sidecar
+  without a drain (6 streams cut, 29/11 03:27:54Z). The compose file says
+  what the probe SHOULD be; only the container says what it IS - measured
+  po-2027: the compose asked for the liveness probe (#1267) while the image
+  in service still ran `wget` (a 200-only probe), because `compose up -d`
+  without `--build` does not rebuild the image.
+- **autoheal (live)** - the HOST's autoheal amplifier: which agent runs
+  here, the scope it watches (`all` = every container on the host), and
+  whether a CLAUDISH container is in that scope. An agent with scope `all`
+  restarts our sidecar on a 503, undrained.
+
 Cells that cannot be measured render '?' - UNKNOWN is a first-class value
 (a blank would read as "ok", the exact error the matrix exists to prevent).
 
@@ -165,6 +180,140 @@ function Get-ContainerFacts([string]$Name) {
     }
 }
 
+function Get-HealthcheckForm([string]$Name) {
+    # The healthcheck FORM - what command answers - and the LIVE status, both
+    # read from the RUNNING container, never from the compose file. The
+    # probe's Test array comes back as JSON ('null' when the container has no
+    # healthcheck at all); the status comes from the same inspect, so the
+    # form and the verdict can never come from two different reads.
+    #   liveness    -> the #1267 probe: ANY answer is alive (a 503 is an
+    #                  answer, not a failure)
+    #   200-only    -> the old `wget` probe: a 503 'stalled' reads as a
+    #                  failure, and an external autoheal then restarts the
+    #                  sidecar WITHOUT a drain (#1263, 6 streams cut)
+    #   none        -> no healthcheck configured: measured, not unknown
+    #   '?'         -> the read gave no signal (unknown, never a blank)
+    $raw = Get-DockerLines @('inspect', $Name, '--format',
+        '{{json .Config.Healthcheck}}#{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}')
+    if ($null -eq $raw -or $raw.Count -eq 0) { return $null }
+    $line = ($raw | Select-Object -First 1)
+    # '#' separates the JSON from the status, and the split takes the FIRST
+    # one. A '#' CAN appear inside a CMD-SHELL probe's JSON (a shell command
+    # may contain one); when it does, the payload is truncated, ConvertFrom-Json
+    # throws and the read returns $null -> '?'. That is the point: a broken
+    # split fails loudly instead of rendering a plausible cell (review
+    # c.7270824909 corrected an earlier comment that claimed '#' was
+    # impossible there).
+    if ($line -notmatch '#') { return $null }
+    $parts = $line -split '#', 2
+    $json = $parts[0]
+    $status = $parts[1]
+    $form = 'none'
+    try {
+        $hc = $json | ConvertFrom-Json
+        if ($hc -and $hc.Test) {
+            $test = (@($hc.Test) -join ' ')
+            if ($test -match 'healthcheck-liveness\.ts') { $form = 'liveness' }
+            elseif ($test -match 'wget') { $form = '200-only' }
+            # A disabled probe is declared as Test ["NONE"]: no probe at all.
+            elseif ($test -match '^\s*NONE\s*$') { $form = 'none' }
+            else { $form = 'other' }
+        }
+    } catch { return $null }
+    # No probe: a measured state, rendered bare - there is no status to print
+    # beside it, and 'none (none)' would read as a doubled unknown.
+    if ($form -eq 'none') { return 'none' }
+    if ([string]::IsNullOrWhiteSpace($status)) { $status = 'none' }
+    return ('{0} ({1})' -f $form, $status)
+}
+
+function Get-AutohealScope([string[]]$ClaudishNames) {
+    # HOST-level: does an autoheal agent run on this host, what scope does it
+    # watch, and would it restart a CLAUDISH container here?
+    # The agent is identified by its OWN env key (AUTOHEAL_CONTAINER_LABEL) -
+    # never by image name, never by a label convention: that key is the only
+    # thing that says "this container heals others".
+    # The env is read KEY BY KEY, server-side: the docker template prints the
+    # ONE line it matches and nothing else, so no other value of that env
+    # (the cluster x-proxy-key lives there) ever reaches this process, let
+    # alone the output.
+    # The full listing comes FIRST and the filters come after it: a filtered
+    # listing that renders nothing is indistinguishable from an unreachable
+    # docker (PowerShell unrolls an empty array into $null at the caller),
+    # so "no autoheal here" must be derived from a listing that DID answer.
+    $names = Get-DockerLines @('ps', '-a', '--format', '{{.Names}}')
+    # No output at all reaches us as $null (PowerShell unrolls an empty array
+    # at the caller), so the empty listing is already handled here: there is no
+    # separate 'zero containers' branch below (review c.7270824909: the one
+    # that used to exist was unreachable).
+    if ($null -eq $names) { return $null }
+    $all = @($names | ForEach-Object { ($_ -split '\|')[0] } | Where-Object { $_ })
+    $argList = @('inspect') + $all + @('--format',
+        '{{range .Config.Env}}{{if eq (index (split . `=`) 0) `AUTOHEAL_CONTAINER_LABEL`}}{{println (printf `%s %s` $.Name .)}}{{end}}{{end}}{{println .Name}}')
+    $agentLines = Get-DockerLines $argList
+    if ($null -eq $agentLines) { return $null }
+    # The agent line carries ITS OWN name: a parse that attached an env line
+    # to "the name above it" would depend on the ORDER, and docker's own
+    # trailing newline puts an empty line between two containers (the
+    # measured shape is name, blank, name). Order-independent: an agent line
+    # is self-contained, so a stray blank line cannot lose it.
+    # NO DOUBLE QUOTE in the template: Windows PowerShell 5.1 rebuilds the
+    # command line of a native command and drops the quotes of an argument,
+    # so a quoted template reaches docker broken ('function autoheal not
+    # defined' on stderr - a TERMINATING error under
+    # $ErrorActionPreference='Stop'). Go's raw strings (backquotes) carry
+    # the same meaning with no quote character in the argument.
+    $agents = @()
+    foreach ($l in $agentLines) {
+        if ($l -match '^(?<n>\S+) AUTOHEAL_CONTAINER_LABEL=(?<s>.*)$') {
+            $agents += [pscustomobject]@{ Name = ($Matches['n'] -replace '^/', ''); Scope = $Matches['s'] }
+        }
+    }
+    # MEASURED LIMIT, stated so nobody reads 'none' as more than it is: the
+    # agent is found only through AUTOHEAL_CONTAINER_LABEL in its own env. An
+    # agent whose build DROPPED that key would be invisible here and the cell
+    # would render 'none'. On the official image it cannot happen - `docker
+    # image inspect willfarrell/autoheal` on ai-01 shows the image's own ENV
+    # carries AUTOHEAL_CONTAINER_LABEL=autoheal, so every container from it has
+    # the key (review c.7270824909). An EMPTY value is a different case and is
+    # handled below: '?', never 'none'.
+    if ($agents.Count -eq 0) { return 'none' }
+    if ($null -eq $ClaudishNames) { $claudish = @() } else { $claudish = @($ClaudishNames) }
+    $rendered = @()
+    foreach ($ag in $agents) {
+        if ([string]::IsNullOrWhiteSpace($ag.Scope)) {
+            # An empty scope is not a scope: the image's default is not
+            # measurable from here, so the cell is UNKNOWN, never a 'none'.
+            return $null
+        }
+        if ($ag.Scope -eq 'all') {
+            # Scope 'all' = every container on the host is watched, labels or
+            # not. A claudish container on this host is therefore in scope.
+            $scope = 'all'
+            $inScope = $claudish
+        } else {
+            # A key that reaches a template is shape-checked first: a quote, a
+            # backtick or a brace in it would break the template.
+            if ($ag.Scope -notmatch '^[A-Za-z0-9._/-]+$') { return $null }
+            $scope = ('label={0}' -f $ag.Scope)
+            $labels = Get-DockerLines @('ps', '-a', '--format', ('{{.Names}}|{{.Label `{0}`}}' -f $ag.Scope))
+            if ($null -eq $labels) { return $null }
+            $inScope = @($labels | ForEach-Object {
+                    $p = $_ -split '\|', 2
+                    # The VALUE must be 'true': upstream autoheal filters on
+                    # `label=<key>=true`, so a container labelled `<key>=false`
+                    # is NOT healed by it - reading it as in scope renders a
+                    # FALSE alarm in the cell (review c.7270824909, measured on
+                    # ai-01). Same predicate as scripts/autoheal-guard.ps1.
+                    if ($p.Count -eq 2 -and $p[1] -eq 'true') { $p[0] }
+                } | Where-Object { $claudish -contains $_ })
+        }
+        $scopeNames = if ($inScope.Count -gt 0) { ($inScope -join ',') } else { 'none' }
+        $rendered += ('{0} (agent={1}) in-scope={2}' -f $scope, $ag.Name, $scopeNames)
+    }
+    return ($rendered -join '; ')
+}
+
 function Get-HealthRole([int]$Port) {
     if ($Port -le 0) { return $null }
     try {
@@ -217,7 +366,7 @@ function Get-RelayTransitions([string]$Name) {
     return ("{0} in tail, last {1}" -f $t.Count, $last)
 }
 
-function Render-Row([string]$Machine, $Containers, [string]$LanCell) {
+function Render-Row([string]$Machine, $Containers, [string]$LanCell, [string]$AutohealCell) {
     $cells = [System.Collections.Generic.List[string]]::new()
     $cells.Add($Machine)
     $client = Get-ClientBaseUrl $SettingsPath
@@ -228,6 +377,8 @@ function Render-Row([string]$Machine, $Containers, [string]$LanCell) {
         # measured (one honest cell beats a uniform '?'). The LAN cell is
         # docker-independent too and renders whatever the probe measured.
         $cells.AddRange([string[]]@('?', '?', '?', '?', '?', $client, '?', '?', '?'))
+        $cells.Add('?')
+        $cells.Add($AutohealCell)
         $cells.Add($LanCell)
         $script:MatrixExitCode = 2
         return ($cells -join ' | ')
@@ -240,9 +391,15 @@ function Render-Row([string]$Machine, $Containers, [string]$LanCell) {
     # name "c", every inspect cell "?").
     $Containers = @($Containers)
     if ($Containers.Count -eq 0) {
-        # No claudish container: a real, sayable state - not a blank.
+        # No claudish container: a real, sayable state - not a blank. The
+        # healthcheck cell has no container to read ('-'), but the autoheal
+        # cell is host-level and stays measured: "an autoheal agent runs
+        # here, and no claudish container is in its scope" is a finding.
         $cells.AddRange([string[]]@('none', '-', '-', '-', '-', $client, '-', '-', '-'))
+        $cells.Add('-')
+        $cells.Add($AutohealCell)
         $cells.Add($LanCell)
+        if ($AutohealCell -eq '?') { $script:MatrixExitCode = [Math]::Max($script:MatrixExitCode, 1) }
         return ($cells -join ' | ')
     }
     $unknown = $false
@@ -276,6 +433,22 @@ function Render-Row([string]$Machine, $Containers, [string]$LanCell) {
     if ($null -eq $facts0 -or $null -eq $facts0.Bounds) { $unknown = $true; $cells.Add('?') } else { $cells.Add($facts0.Bounds) }
     $transitions = Get-RelayTransitions $firstName
     if ($null -eq $transitions) { $unknown = $true; $cells.Add('?') } else { $cells.Add($transitions) }
+    # Healthcheck form (#1273 point 2): from the RUNNING container. EVERY
+    # claudish container of the row is read, not only the first: printing one
+    # probe for two containers would claim a form that was never measured for
+    # the second (review c.7270824909). Two containers render as
+    # 'form (status); form (status)', in the row's own order.
+    # '?' and exit 1 when ANY read gives no signal - an unreadable probe must
+    # never read as one of the known forms, and a partial answer would hide it.
+    $forms = @()
+    $hcUnknown = $false
+    foreach ($hcName in @($Containers | ForEach-Object { ($_ -split '\|')[0] })) {
+        $f = Get-HealthcheckForm $hcName
+        if ($null -eq $f) { $hcUnknown = $true } else { $forms += $f }
+    }
+    if ($hcUnknown -or $forms.Count -eq 0) { $unknown = $true; $cells.Add('?') } else { $cells.Add(($forms -join '; ')) }
+    if ($AutohealCell -eq '?') { $unknown = $true }
+    $cells.Add($AutohealCell)
     $cells.Add($LanCell)
     if ($unknown) { $script:MatrixExitCode = [Math]::Max($script:MatrixExitCode, 1) }
     return ($cells -join ' | ')
@@ -293,7 +466,14 @@ Write-Output ("  containers : {0}" -f $containerSummary)
 Write-Output ""
 $lanCell = Get-LanHubReachability $LanHub
 if ($lanCell -eq '?') { $script:MatrixExitCode = [Math]::Max($script:MatrixExitCode, 1) }
-Write-Output "| machine | container(s) | host port | image | upstream (live) | /health role | client base_url (live) | cascade by value | bounds (mem/swap/pids) | relay transitions | LAN hub reachability |"
-Write-Output "|---|---|---|---|---|---|---|---|---|---|---|"
-Write-Output ("| " + (Render-Row $machine $containers $lanCell) + " |")
+# Autoheal is a HOST-level cell (like the LAN cell): computed once, from the
+# full container listing. The claudish names come from the listing that
+# already answered; when docker gave no signal the cell reads '?'.
+$claudishNames = @()
+if ($null -ne $containers) { $claudishNames = @($containers | ForEach-Object { ($_ -split '\|')[0] }) }
+$autohealCell = Get-AutohealScope $claudishNames
+if ($null -eq $autohealCell) { $autohealCell = '?' }
+Write-Output "| machine | container(s) | host port | image | upstream (live) | /health role | client base_url (live) | cascade by value | bounds (mem/swap/pids) | relay transitions | healthcheck (live) | autoheal (live) | LAN hub reachability |"
+Write-Output "|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+Write-Output ("| " + (Render-Row $machine $containers $lanCell $autohealCell) + " |")
 exit $script:MatrixExitCode

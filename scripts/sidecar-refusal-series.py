@@ -55,12 +55,17 @@ Five rules this reader enforces, each one a mistake already made:
    request was refused has lines and no `[ttft]` (rule 3), and it is the
    worst day of the series, not a day without a journal.
 5. **The input is read as bytes.** Whatever pipes the journal, its encoding
-   does not decide the count. A BOM at the head of the stream is stripped.
-   Windows PowerShell 5.1 encodes a native pipe with the console's output
-   encoding, and on a console in code page 65001 that encoding writes its
-   BOM first: the journal's first line was then lost (measured on this seat:
-   9400 lines read, 9399 counted). pwsh 7 writes none, and neither does a
-   `--log` dump.
+   does not decide the count. A BOM is stripped at the head of EVERY line,
+   not only at the head of the stream. Windows PowerShell 5.1 encodes a
+   native pipe with the console's output encoding, and on a console in code
+   page 65001 that encoding writes its BOM first: the journal's first line
+   was then lost (measured on this seat: 9400 lines read, 9399 counted).
+   pwsh 7 writes none, and neither does a `--log` dump. The strip is per
+   line because a corpus can be an assembly of several captures, and a
+   capture written that way carries its BOM at the head of its OWN first
+   line: every part but the first is not the head of the stream, and a
+   strip on the first line only would cost that part its first line. No
+   journal line starts with U+FEFF otherwise, so the strip eats no content.
 
 The `upstream-nonok` fields are parsed ORDER-INDEPENDENTLY (the kv pairs are
 read as pairs, the order in the line is not assumed): the field order in the
@@ -184,16 +189,21 @@ def _decoded_lines(handle):
     The journal is UTF-8, and it is read as BYTES on purpose: the reader must
     not depend on the interpreter's own stdin encoding (cp1252 on this fleet).
 
-    A BOM at the head of the stream is stripped. Windows PowerShell 5.1
-    encodes a native pipe with the console's output encoding; on a console in
-    code page 65001 that encoding writes its BOM first, and the timestamp of
-    the FIRST line is then preceded by three bytes the `^` anchor does not
-    accept: that line was silently lost from the count (measured on this
-    seat's journal: 9400 lines read, 9399 counted).
+    A BOM is stripped at the head of EVERY line, not only at the head of the
+    stream. Windows PowerShell 5.1 encodes a native pipe with the console's
+    output encoding; on a console in code page 65001 that encoding writes its
+    BOM first, and the timestamp of the FIRST line is then preceded by three
+    bytes the `^` anchor does not accept: that line was silently lost from
+    the count (measured on this seat's journal: 9400 lines read, 9399
+    counted). The strip is per line because a corpus can be an assembly of
+    several captures: each carries its BOM at the head of its OWN first line,
+    and every part but the first is not the head of the stream. No journal
+    line starts with U+FEFF otherwise, so the strip eats no content.
     """
     for raw in handle:
         if isinstance(raw, bytes):
             raw = raw.decode("utf-8", "replace")
+        # Per line, on purpose: an assembled corpus carries one BOM per part.
         yield raw.lstrip("\ufeff")
 
 

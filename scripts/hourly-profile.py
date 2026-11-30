@@ -72,7 +72,11 @@ def load_traffic_consumption():
 
 def blank_cell():
     return {"resp": 0, "out": 0, "lane": Counter(), "lane_out": Counter(),
-            "bucket": Counter(), "machine": Counter()}
+            "bucket": Counter(), "machine": Counter(),
+            # (lane, bucket) -> n / out : le croisement que #21 declarait
+            # manquant (lane et bucket etaient deux Counters separes, donc
+            # "quelle part de ds@ en bande pleine est du cron" etait illisible).
+            "lb": Counter(), "lb_out": Counter()}
 
 
 def scan_day(day_dir, tc):
@@ -105,13 +109,16 @@ def scan_day(day_dir, tc):
         tsm = tc.RESP_TS.search(fn)
         req = tc.pick_request(reqs.get((pid, reqn)) or [],
                               tsm.group(1) if tsm else None)
-        cell["bucket"][tc.bucket_of(req) if req else "other"] += 1
+        bkt = tc.bucket_of(req) if req else "other"
+        cell["bucket"][bkt] += 1
         cell["machine"][(req["machine"] or "direct") if req else "(unpaired)"] += 1
         u = tc.usage_of(txt)
         out = u[1] if u else 0
         lane = tc.lane_for(model)
         cell["lane"][lane] += 1
         cell["lane_out"][lane] += out
+        cell["lb"][(lane, bkt)] += 1
+        cell["lb_out"][(lane, bkt)] += out
         cell["out"] += out
     return grid
 
@@ -124,7 +131,7 @@ def merge_hours(day_grids):
             t = per_hour[h]
             for k in ("resp", "out"):
                 t[k] += c[k]
-            for k in ("lane", "lane_out", "bucket", "machine"):
+            for k in ("lane", "lane_out", "bucket", "machine", "lb", "lb_out"):
                 t[k].update(c[k])
     return per_hour
 
@@ -166,6 +173,31 @@ def print_hour_table(label, per_hour, lanes):
         row += [str(t["lane"].get(l, 0)) for l in lanes]
         row += [str(t["lane_out"].get(l, 0)) for l in lanes]
         print("\t".join(row))
+
+
+def lane_bucket_rows(per_hour, hour_sets):
+    """[(label, hours)] -> [(span, lane, total, {bucket: n})], lanes par volume.
+
+    Le croisement voie x compartiment : pour chaque ensemble d'heures, combien
+    de reponses d'une voie tombent en cron / interactive / agent-sdk / other.
+    C'est le terme que le jalon #21 laissait en "non mesure" — sans lui, la
+    part differable d'une voie en bande pleine n'est pas calculable.
+    """
+    out = []
+    for label, hours in hour_sets:
+        span = "%s %02d-%02d" % (label, hours[0], hours[-1] + 1)
+        lanes = Counter()
+        for h in hours:
+            for (lane, _b), n in per_hour[h]["lb"].items():
+                lanes[lane] += n
+        for lane in sorted(lanes, key=lambda l: (-lanes[l], l)):
+            cols = Counter()
+            for h in hours:
+                for (l, b), n in per_hour[h]["lb"].items():
+                    if l == lane:
+                        cols[b] += n
+            out.append((span, lane, sum(cols.values()), cols))
+    return out
 
 
 def main(argv=None):
@@ -258,6 +290,16 @@ def main(argv=None):
                 label, hours[0], hours[-1] + 1, n, alln,
                 n / alln * 100 if alln else 0, out))
 
+        print("\n== weekday lane x bucket inside each hour set ==")
+        print("(the #21 term: what share of a lane is deferrable = its cron share)")
+        print("set\tlane\tresp\tcron\tinteractive\tagent-sdk\tother\tcron_share")
+        for span, lane, tot, cols in lane_bucket_rows(h_wd, rows):
+            print("%s\t%s\t%d\t%d\t%d\t%d\t%d\t%.1f%%" % (
+                span, lane, tot,
+                cols.get("cron", 0), cols.get("interactive", 0),
+                cols.get("agent-sdk", 0), cols.get("other", 0),
+                cols.get("cron", 0) / tot * 100 if tot else 0))
+
     if args.out:
         dump = {
             "days": {d: DAY_NAMES[wd[d]] for d in days},
@@ -267,13 +309,21 @@ def main(argv=None):
                                  "lane": dict(h_wd[h]["lane"]),
                                  "lane_out": dict(h_wd[h]["lane_out"]),
                                  "bucket": dict(h_wd[h]["bucket"]),
-                                 "machine": dict(h_wd[h]["machine"])}
+                                 "machine": dict(h_wd[h]["machine"]),
+                                 "lb": {"%s|%s" % k: v
+                                        for k, v in h_wd[h]["lb"].items()},
+                                 "lb_out": {"%s|%s" % k: v
+                                            for k, v in h_wd[h]["lb_out"].items()}}
                         for h in range(24)},
             "weekend": {str(h): {"resp": h_we[h]["resp"], "out": h_we[h]["out"],
                                  "lane": dict(h_we[h]["lane"]),
                                  "lane_out": dict(h_we[h]["lane_out"]),
                                  "bucket": dict(h_we[h]["bucket"]),
-                                 "machine": dict(h_we[h]["machine"])}
+                                 "machine": dict(h_we[h]["machine"]),
+                                 "lb": {"%s|%s" % k: v
+                                        for k, v in h_we[h]["lb"].items()},
+                                 "lb_out": {"%s|%s" % k: v
+                                            for k, v in h_we[h]["lb_out"].items()}}
                         for h in range(24)},
         }
         with open(args.out, "w", encoding="utf-8") as fh:

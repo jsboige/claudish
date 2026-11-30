@@ -33,6 +33,9 @@
                         makes the #372 guard refuse; output still prints)
       compose_exit.txt  exit code for `docker compose` (absent = 0)
       rm_exit.txt       exit code for `docker rm` (absent = 0)
+      port_out.txt      the published mapping `docker port <c> 3000/tcp`
+                        prints, e.g. "0.0.0.0:3915" (#1295: drives the probe
+                        door list; absent = CLI says nothing = one door)
     Like docker.exe, `start`, `rm` and `restart` echo the container name on
     stdout when they succeed. The first version of this shim stayed silent,
     and so could not see that an uncaptured `docker rm` put the twin's name
@@ -63,6 +66,7 @@ echo %* >> "%SHIM_LOG%"
 if "%1"=="ps" goto :ps
 if "%1"=="inspect" goto :inspect
 if "%1"=="image" goto :image
+if "%1"=="port" goto :port
 if "%1"=="start" goto :start
 if "%1"=="rm" goto :rm
 if "%1"=="restart" goto :restart
@@ -100,6 +104,14 @@ exit /b 0
 
 :image
 if exist "%SHIM_DIR%\image_out.txt" (type "%SHIM_DIR%\image_out.txt") else (echo 2026-09-24T22:47:44.000000000Z)
+exit /b 0
+
+:port
+:: #1295 -- `docker port <container> 3000/tcp`. A fixture file names the
+:: published mapping; NO file means the CLI answer is empty, which is the
+:: pre-#1295 fallback path (one door: the caller's URL) every older test
+:: already runs on.
+if exist "%SHIM_DIR%\port_out.txt" type "%SHIM_DIR%\port_out.txt"
 exit /b 0
 
 :start
@@ -167,7 +179,7 @@ exit /b %CE%
 
     function Reset-DrainFixture {
         Remove-Item -LiteralPath $script:CallsLog -Force -ErrorAction SilentlyContinue
-        foreach ($f in 'ps_out.txt', 'inspect_out.txt', 'inspect_exit.txt', 'compose_exit.txt', 'compose_stderr.txt', 'image_out.txt', 'start_exit.txt', 'rm_exit.txt', 'startedat_out.txt', 'startedat2_out.txt', 'startedat_used.flag') {
+        foreach ($f in 'ps_out.txt', 'inspect_out.txt', 'inspect_exit.txt', 'compose_exit.txt', 'compose_stderr.txt', 'image_out.txt', 'port_out.txt', 'start_exit.txt', 'rm_exit.txt', 'startedat_out.txt', 'startedat2_out.txt', 'startedat_used.flag') {
             Remove-Item -LiteralPath (Join-Path $script:ShimDir $f) -Force -ErrorAction SilentlyContinue
         }
         Remove-Item -LiteralPath $script:TestLog -Force -ErrorAction SilentlyContinue
@@ -931,7 +943,8 @@ Start-Sleep -Seconds 45
     It 'a DERIVED localhost URL is normalized to 127.0.0.1 — #422 CR: the REAL :3000 no-op' {
         # #422 CR (ai-01): the collector's own default is
         # http://127.0.0.1:3000/health — NOT http://localhost:3000/health.
-        # $Url derives as "http://localhost:$port" (Get-ClaudishProbeUrl), so
+        # $Url derives as "http://localhost:$port" (the door list's first
+        # host when no base-url.txt exists), so
         # forwarding it verbatim CHANGES the probe host on every :3000 seat,
         # and under PS 5.1 localhost may resolve ::1 first (the wslrelay
         # wedge shape: [::1] listens but is wedged while 127.0.0.1 serves) —
@@ -1368,6 +1381,190 @@ Describe 'Write-DrainLog — a reader that refuses the append (#1230)' {
         $ms = $sw.ElapsedMilliseconds
         ($out -join "`n") | Should -Match 'drain log write failed after 3 tries over \d+ ms \(permanent error\): .+'
         $ms | Should -BeLessThan 1500 -Because 'the refusal budget must not stretch a dead path'
+    }
+}
+
+Describe 'Write-DrainLog - a following tail on the journal (#1278)' {
+    # 29/11, po-2024: a drained recreate SUCCEEDED and its journal says it was
+    # killed mid-compose. The caller had put `tail -n +N -F` on drain.log to
+    # wait for the OUTCOME; from then on 11 of the child's 13 lines were
+    # refused (0x80070020), so the journal ends on the RECREATE line.
+    #
+    # Measured 30/11 under a LIVE tail -F (GNU coreutils 8.32, Git for Windows;
+    # readiness polled, never slept), Windows PowerShell 5.1:
+    #   Add-Content, 5 forms                0/10   0x80070020
+    #   Out-File -Append                    10/10
+    #   AppendText / AppendAllText          10/10
+    #   StreamWriter(path, append, UTF8)    10/10
+    #   FileStream Append/Write/ReadWrite   10/10
+    # and under pwsh 7 Add-Content lands 10/10. That tail shares read AND
+    # write: every legitimate open shape lands under it in both lanes. So the
+    # refusal is the 5.1 cmdlet's, not the log's, and the drain runs on 5.1.
+    #
+    # The reader of these pins is the real tail when the runner has it (Git
+    # for Windows does; a Windows runner without it skips with a reason). A
+    # hand-built handle would only reproduce what I believe tail does, and
+    # the first reading of the issue was already wrong about that.
+    BeforeAll {
+        $script:TailCandidates = @(
+            (Join-Path $env:ProgramFiles 'Git\usr\bin\tail.exe'),
+            'C:\Program Files (x86)\Git\usr\bin\tail.exe'
+        )
+        $script:TailExe = $script:TailCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        $script:TailProc = $null
+
+        function Get-Win32Code {
+            # The Win32 code of the INNERMOST exception. A .NET method that
+            # fails inside a PowerShell try hands over a WRAPPER (measured in
+            # both lanes: HResult 0x80131501 on the caught exception, the
+            # sharing violation one level down). My first readiness probe
+            # read the wrapper, saw no 32, and declared that tail never took
+            # the file while it was holding it all along.
+            param($ErrorRecord)
+            $ex = if ($ErrorRecord) { $ErrorRecord.Exception } else { $null }
+            while ($ex.InnerException) { $ex = $ex.InnerException }
+            if (-not $ex) { return -1 }
+            return ($ex.HResult -band 0xFFFF)
+        }
+
+        function Test-LogHeldByAnotherHandle {
+            # An exclusive open refused with a sharing violation (Win32 32/33).
+            # Read by code: a MISSING file throws too, and is not "held".
+            param([string]$Path)
+            try {
+                $fs = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
+                $fs.Dispose()
+                return $false
+            } catch {
+                $code = Get-Win32Code $_
+                return ($code -eq 32 -or $code -eq 33)
+            }
+        }
+
+        function Start-TailOnLog {
+            # Returns $null when the runner has no tail. The caller decides.
+            param([string]$Path, [string]$CaptureDir)
+            if (-not $script:TailExe) { return $null }
+            $tag = [guid]::NewGuid().ToString('N')
+            $script:TailErrPath = Join-Path $CaptureDir "tail-$tag.err.log"
+            $script:TailProc = Start-Process -FilePath $script:TailExe -ArgumentList @('-n', '+1', '-F', $Path) -WindowStyle Hidden -PassThru `
+                -RedirectStandardOutput (Join-Path $CaptureDir "tail-$tag.out.log") -RedirectStandardError $script:TailErrPath
+            return $script:TailProc
+        }
+
+        function Get-TailWhyNotHeld {
+            # For the inconclusive reason: what tail said, never a guess.
+            $p = $script:TailProc
+            $err = if ($script:TailErrPath -and (Test-Path -LiteralPath $script:TailErrPath)) { (Get-Content -LiteralPath $script:TailErrPath -Raw -ErrorAction SilentlyContinue) } else { '' }
+            $state = if ($p) { if ($p.HasExited) { "exited rc=$($p.ExitCode)" } else { 'still running' } } else { 'no process' }
+            return ("tail: {0}; stderr: [{1}]" -f $state, $err).Trim()
+        }
+
+        function Stop-TailOnLog {
+            if ($script:TailProc) {
+                if (-not $script:TailProc.HasExited) { Stop-Process -Id $script:TailProc.Id -Force -ErrorAction SilentlyContinue }
+                Start-Sleep -Milliseconds 300
+                $script:TailProc = $null
+            }
+        }
+    }
+    AfterEach { Stop-TailOnLog }
+
+    It 'every line lands under a live tail -F, and the journal keeps its byte shape (#1278)' {
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText($script:TestLog, '', (New-Object System.Text.UTF8Encoding($false)))
+        $proc = Start-TailOnLog -Path $script:TestLog -CaptureDir $script:TestDir
+        if (-not $proc) { Set-ItResult -Skipped -Because 'no tail.exe on this runner: the real reader of the 29/11 run cannot be started here'; return }
+        $deadline = (Get-Date).AddSeconds(10)
+        while ((Get-Date) -lt $deadline -and -not (Test-LogHeldByAnotherHandle -Path $script:TestLog)) { Start-Sleep -Milliseconds 20 }
+        if (-not (Test-LogHeldByAnotherHandle -Path $script:TestLog)) { Set-ItResult -Inconclusive -Because ('tail -F was started but never took the file: nothing here proves the writer survives a reader (' + (Get-TailWhyNotHeld) + ')'); return }
+
+        # Positive control: the reader on this file IS of the refusing class.
+        # Under 5.1 the old writer shape must be refused by it, or the pin
+        # below would be green on a reader that refuses nothing. pwsh 7's
+        # Add-Content is not refused by that tail (measured 10/10), so there
+        # is nothing to control: the end-to-end pin below runs a 5.1 child
+        # on both lanes for exactly that reason.
+        if ($PSVersionTable.PSVersion.Major -lt 7) {
+            $control = try { Add-Content -Path $script:TestLog -Value 'CONTROL' -Encoding UTF8 -ErrorAction Stop; 'landed' } catch { ('win32 {0}' -f (Get-Win32Code $_)) }
+            if ($control -ne 'win32 32') { Set-ItResult -Inconclusive -Because ("under 5.1 Add-Content was not refused by the live tail on this runner (got '$control'): the refusal of the 29/11 run does not reproduce here"); return }
+        }
+
+        $out = @()
+        foreach ($i in 1..5) { $out += Write-DrainLog "TAIL-PROBE-$i" 6>&1 }
+        $journal = @(Get-Content -LiteralPath $script:TestLog)
+        $landed = @($journal | Where-Object { $_ -match 'TAIL-PROBE-\d' } | ForEach-Object { if ($_ -match 'TAIL-PROBE-(\d)') { $Matches[1] } })
+        ($landed -join '') | Should -Be '12345' -Because 'five lines written while tail -F holds the journal, in order'
+        ($out -join "`n") | Should -Not -Match 'drain log write failed|DRAINLOG-FALLBACK' -Because 'nothing was refused, so nothing is reported'
+        # Byte shape: BOM once, at offset 0; CRLF terminators; never a second BOM.
+        $bytes = [System.IO.File]::ReadAllBytes($script:TestLog)
+        ('{0:X2}{1:X2}{2:X2}' -f $bytes[0], $bytes[1], $bytes[2]) | Should -Be 'EFBBBF' -Because 'the journal is a UTF-8 file WITH a BOM (the seat log of 29/11: EF BB BF)'
+        $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+        [regex]::Matches($text, "(?<!`r)`n").Count | Should -Be 0 -Because 'CRLF terminators, as before'
+        $boms = 0
+        for ($i = 0; $i -lt $bytes.Length - 2; $i++) { if ($bytes[$i] -eq 0xEF -and $bytes[$i + 1] -eq 0xBB -and $bytes[$i + 2] -eq 0xBF) { $boms++ } }
+        $boms | Should -Be 1 -Because 'one BOM on creation, never one per line'
+    }
+
+    It 'end to end: a detached 5.1 child writes its journal THROUGH a live tail -F, so its OUTCOME lands (#1278)' {
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText($script:TestLog, '', (New-Object System.Text.UTF8Encoding($false)))
+        # The writer of the 29/11 run, on the interpreter the scheduled tasks
+        # use, with the capture redirect Start-DrainDetached gives it. Always
+        # powershell.exe: this is the one pin that is red on the old writer in
+        # BOTH lanes, pwsh 7 parent included.
+        $fixture = Join-Path $script:TestDir 'detach-writer-1278.ps1'
+        $body = @'
+param([string]$DrainScript, [string]$WatchLog)
+. $DrainScript
+$LogPath = $WatchLog
+Write-DrainLog ("START pid {0} - writer fixture" -f $PID)
+Start-Sleep -Milliseconds 300
+Write-DrainOutcome success 'writer fixture'
+'@
+        [System.IO.File]::WriteAllText($fixture, $body, (New-Object System.Text.UTF8Encoding($true)))
+        $proc = Start-TailOnLog -Path $script:TestLog -CaptureDir $script:TestDir
+        if (-not $proc) { Set-ItResult -Skipped -Because 'no tail.exe on this runner: the real reader of the 29/11 run cannot be started here'; return }
+        $deadline = (Get-Date).AddSeconds(10)
+        while ((Get-Date) -lt $deadline -and -not (Test-LogHeldByAnotherHandle -Path $script:TestLog)) { Start-Sleep -Milliseconds 20 }
+        if (-not (Test-LogHeldByAnotherHandle -Path $script:TestLog)) { Set-ItResult -Inconclusive -Because ('tail -F was started but never took the file (' + (Get-TailWhyNotHeld) + ')'); return }
+        $cap = Join-Path $script:TestDir 'detach-writer-1278.out.log'
+        $errCap = Join-Path $script:TestDir 'detach-writer-1278.err.log'
+        # Every element quoted (#312): Start-Process joins the array with
+        # spaces, and a checkout path with a space would split the argument.
+        $childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $fixture), '-DrainScript', ('"{0}"' -f $script:DrainScript), '-WatchLog', ('"{0}"' -f $script:TestLog))
+        $child = Start-Process -FilePath 'powershell.exe' -ArgumentList $childArgs `
+            -WindowStyle Hidden -PassThru -RedirectStandardOutput $cap -RedirectStandardError $errCap
+        try {
+            if (-not $child.WaitForExit(60000)) { Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue; throw 'the writer fixture child did not exit within 60 s' }
+        } finally { Stop-TailOnLog }
+        $text = Get-DrainLogText
+        $text | Should -Match 'START pid \d+ - writer fixture' -Because 'the START line is the handshake the -Detach parent waits for'
+        $text | Should -Match 'OUTCOME success \(writer fixture\)' -Because 'the terminal line of the run must reach the journal even while tail -F follows it'
+        $capture = if (Test-Path -LiteralPath $cap) { Get-Content -LiteralPath $cap -Raw } else { '' }
+        $capture | Should -Not -Match 'DRAINLOG-FALLBACK' -Because 'the journal took every line; the capture is a copy, not the only witness'
+        # By LENGTH: Get-Content -Raw on an empty file answers $null, not ''.
+        $errLen = if (Test-Path -LiteralPath $errCap) { (Get-Item -LiteralPath $errCap).Length } else { 0 }
+        $errLen | Should -Be 0 -Because ('the child wrote to stderr: ' + [string](Get-Content -LiteralPath $errCap -Raw -ErrorAction SilentlyContinue))
+    }
+
+    It 'a refusal that outlasts the budget hands the line to the process own stdout, MARKED (#1278)' {
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText($script:TestLog, '', (New-Object System.Text.UTF8Encoding($false)))
+        # A holder that refuses any write handle, held for the whole call:
+        # the class #1230 was built for. Budget zero = the mutation that
+        # removes the retry.
+        $DrainLogRetryBudgetMs = 0
+        $holder = [System.IO.File]::Open($script:TestLog, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::Read)
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        try { $out = @(Write-DrainLog 'FALLBACK-PROBE' 6>&1) } finally { $holder.Dispose() }
+        $ms = $sw.ElapsedMilliseconds
+        Get-DrainLogText | Should -Not -Match 'FALLBACK-PROBE' -Because 'the budget was zero and the holder never let go'
+        $text = $out -join "`n"
+        $text | Should -Match 'DRAINLOG-FALLBACK \[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] FALLBACK-PROBE' -Because 'the lost line is handed over with a mark a grep finds, never only as an echo indistinguishable from a line that landed'
+        [regex]::Matches($text, 'DRAINLOG-FALLBACK ').Count | Should -Be 1 -Because 'one lost line, one marked copy'
+        $text | Should -Match 'drain log write failed after \d+ tries over \d+ ms \(refused by another handle\): .+' -Because 'the cause is still said (#1230)'
+        $ms | Should -BeLessThan 1500 -Because 'a bounded budget returns'
     }
 }
 
@@ -2093,6 +2290,10 @@ Describe 'Invoke-ClaudishDrainedRestart - an elective restart defers above its c
             Reset-DrainFixture
             [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), "claudish-proxy running", (New-Object System.Text.ASCIIEncoding))
             $script:HealthSeries = @()
+            # #1295 - a probe home without base-url.txt, so the seat's real door
+            # list never steers the order: one stub value is one read.
+            $script:ProbeHome1291 = Join-Path $script:ShimDir 'probe-home-1291'
+            $null = New-Item -ItemType Directory -Force -Path $script:ProbeHome1291
         }
         # 12 streams, constant. Observe 4s of a 6s budget: the give-up rule
         # fires at waited=4 and the next poll is at-or-below -> decision at 4s.
@@ -2106,9 +2307,9 @@ Describe 'Invoke-ClaudishDrainedRestart - an elective restart defers above its c
         Reset-DrainFixture1291
         Set-Series1291Twelve
 
-        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-above' -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -RelaxSec 4 -PollSec 1 -MaxCut 10
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-above' -ProbeClaudishHome $script:ProbeHome1291 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -RelaxSec 4 -PollSec 1 -MaxCut 10
         $r | Should -BeFalse
-        Get-CallsText | Should -Be ''   # nothing docker-shaped happened at all
+        Get-CallsText | Should -Not -Match '(?m)^(?!port )\S'   # reads only (#1295 added `docker port` per drain)   # nothing docker-shaped happened at all
         $log = Get-DrainLogText
         ([regex]::Matches($log, 'RESTART DEFERRED')).Count | Should -Be 1
         ([regex]::Matches($log, 'OUTCOME')).Count | Should -Be 1
@@ -2130,7 +2331,7 @@ Describe 'Invoke-ClaudishDrainedRestart - an elective restart defers above its c
         Reset-DrainFixture1291
         Set-Series1291Twelve
 
-        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-at-cap' -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -RelaxSec 4 -PollSec 1 -MaxCut 12
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-at-cap' -ProbeClaudishHome $script:ProbeHome1291 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -RelaxSec 4 -PollSec 1 -MaxCut 12
         $r | Should -BeTrue
         Get-CallsText | Should -Match '(?m)^restart -t 120 claudish-proxy'
         $log = Get-DrainLogText
@@ -2144,9 +2345,9 @@ Describe 'Invoke-ClaudishDrainedRestart - an elective restart defers above its c
         Reset-DrainFixture1291
         $script:HealthSeries = @(1..8 | ForEach-Object { [pscustomobject]@{ A = 3; P = 8 } })
 
-        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-pending' -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -RelaxSec 4 -PollSec 1 -MaxCut 10
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-pending' -ProbeClaudishHome $script:ProbeHome1291 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -RelaxSec 4 -PollSec 1 -MaxCut 10
         $r | Should -BeFalse
-        Get-CallsText | Should -Be ''
+        Get-CallsText | Should -Not -Match '(?m)^(?!port )\S'   # reads only (#1295 added `docker port` per drain)
         $log = Get-DrainLogText
         $log | Should -Match 'RESTART DEFERRED \(pin-1291-pending\): waited 4s, 3 stream\(s\) \+ 8 client\(s\) awaiting their first byte in flight - above the cap of 10'
         $log | Should -Match 'OUTCOME deferred \(pin-1291-pending: would cut 11 client\(s\), cap 10 - nothing restarted\)'
@@ -2161,9 +2362,9 @@ Describe 'Invoke-ClaudishDrainedRestart - an elective restart defers above its c
         # budget -> decision at 6 in flight, quietest seen 2.
         $script:HealthSeries = @(6, 2, 6, 6, 6, 6, 6, 6)
 
-        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-decision-instant' -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -RelaxSec 1 -PollSec 1 -MaxCut 5
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-decision-instant' -ProbeClaudishHome $script:ProbeHome1291 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -RelaxSec 1 -PollSec 1 -MaxCut 5
         $r | Should -BeFalse
-        Get-CallsText | Should -Be ''
+        Get-CallsText | Should -Not -Match '(?m)^(?!port )\S'   # reads only (#1295 added `docker port` per drain)
         $log = Get-DrainLogText
         $log | Should -Match 'waited 6s, 6 stream\(s\) in flight - above the cap of 5'
         $log | Should -Match 'quietest seen: 2'
@@ -2175,7 +2376,7 @@ Describe 'Invoke-ClaudishDrainedRestart - an elective restart defers above its c
         Reset-DrainFixture1291
         Set-Series1291Twelve
 
-        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-kill-switch' -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -RelaxSec 4 -PollSec 1 -MaxCut 0
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-kill-switch' -ProbeClaudishHome $script:ProbeHome1291 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -RelaxSec 4 -PollSec 1 -MaxCut 0
         $r | Should -BeTrue
         Get-CallsText | Should -Match '(?m)^restart -t 120 claudish-proxy'
         $log = Get-DrainLogText
@@ -2188,7 +2389,7 @@ Describe 'Invoke-ClaudishDrainedRestart - an elective restart defers above its c
         Reset-DrainFixture1291
         Set-Series1291Twelve
 
-        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-uncapped' -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -RelaxSec 4 -PollSec 1
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-uncapped' -ProbeClaudishHome $script:ProbeHome1291 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -RelaxSec 4 -PollSec 1
         $r | Should -BeTrue
         (Get-DrainLogText) | Should -Not -Match 'DEFERRED'
         Get-CallsText | Should -Match '(?m)^restart -t 120 claudish-proxy'
@@ -2197,9 +2398,9 @@ Describe 'Invoke-ClaudishDrainedRestart - an elective restart defers above its c
     It 'no /health signal at the first read: capped defers, uncapped still restarts without drain' {
         Reset-DrainFixture1291
 
-        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-nosignal-capped' -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -PollSec 1 -MaxCut 10
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-nosignal-capped' -ProbeClaudishHome $script:ProbeHome1291 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -PollSec 1 -MaxCut 10
         $r | Should -BeFalse
-        Get-CallsText | Should -Be ''
+        Get-CallsText | Should -Not -Match '(?m)^(?!port )\S'   # reads only (#1295 added `docker port` per drain)
         $log = Get-DrainLogText
         $log | Should -Match 'RESTART DEFERRED \(pin-1291-nosignal-capped\): no activeStreams signal'
         $log | Should -Match 'cap 10, #1291\) - nothing restarted'
@@ -2207,7 +2408,7 @@ Describe 'Invoke-ClaudishDrainedRestart - an elective restart defers above its c
         $script:DrainDeferral.Cap | Should -Be 10
 
         Reset-DrainFixture1291
-        $r2 = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-nosignal-uncapped' -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -PollSec 1
+        $r2 = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-nosignal-uncapped' -ProbeClaudishHome $script:ProbeHome1291 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -PollSec 1
         $r2 | Should -BeTrue
         (Get-DrainLogText) | Should -Match 'restarting without drain'
         Get-CallsText | Should -Match '(?m)^restart -t 120 claudish-proxy'
@@ -2217,9 +2418,9 @@ Describe 'Invoke-ClaudishDrainedRestart - an elective restart defers above its c
         Reset-DrainFixture1291
         $script:HealthSeries = @(12, 12, 12)
 
-        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-lost-capped' -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -PollSec 1 -MaxCut 10
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-lost-capped' -ProbeClaudishHome $script:ProbeHome1291 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -PollSec 1 -MaxCut 10
         $r | Should -BeFalse
-        Get-CallsText | Should -Be ''
+        Get-CallsText | Should -Not -Match '(?m)^(?!port )\S'   # reads only (#1295 added `docker port` per drain)
         $log = Get-DrainLogText
         $log | Should -Match 'RESTART DEFERRED \(pin-1291-lost-capped\): lost the activeStreams signal after 3s'
         $script:DrainDeferral.NoSignal | Should -BeTrue
@@ -2231,7 +2432,7 @@ Describe 'Invoke-ClaudishDrainedRestart - an elective restart defers above its c
         Set-Series1291Twelve
         $script:DrainDeferral = 'stale - a previous call'
 
-        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-stale' -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -RelaxSec 4 -PollSec 1 -MaxCut 12
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-stale' -ProbeClaudishHome $script:ProbeHome1291 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -RelaxSec 4 -PollSec 1 -MaxCut 12
         $r | Should -BeTrue
         $script:DrainDeferral | Should -BeNullOrEmpty
     }
@@ -2289,15 +2490,85 @@ Describe 'claudish-watchdog.ps1 - only the proactive call carries the cap (#1291
         $hangLine | Should -Not -Match 'MaxCut'
     }
 
-    It 'the cap is resolved AFTER the drain script is dot-sourced (the reader lives there)' {
+    It 'the cap is resolved AFTER the drain script is dot-sourced AND after the log paths are re-pinned (#1291 CR)' {
         $src = $script:WdSource
         $dot = $src.IndexOf('. "$PSScriptRoot\claudish-drain.ps1"')
         $resolve = $src.IndexOf('$ProactiveMaxCut = Get-ProactiveMaxCut -Raw $ProactiveMaxCutRaw')
+        $repin = $src.IndexOf('$StateFile = "$ClaudishHome\watchdog-state.json"', $dot)
         $dot | Should -BeGreaterThan 0
         $resolve | Should -BeGreaterThan $dot
+        # An unreadable value is reported through Write-Log: after the re-pin only.
+        $repin | Should -BeGreaterThan $dot
+        $resolve | Should -BeGreaterThan $repin
+        ([regex]::Matches($src, [regex]::Escape('$ProactiveMaxCut = Get-ProactiveMaxCut -Raw'))).Count | Should -Be 1
         # Read before the first use.
         $firstUse = $src.IndexOf('$ProactiveMaxCut.Value')
         $firstUse | Should -BeGreaterThan $resolve
+    }
+
+    It 'the raw cap is read from the CLAUDISH_PROACTIVE_MAX_CUT environment variable (pin for the name)' {
+        $src = $script:WdSource
+        $m = [regex]::Match($src, '(?m)^\$ProactiveMaxCutRaw = \$env:(\w+)\r?$')
+        $m.Success | Should -BeTrue
+        $name = $m.Groups[1].Value
+        $name | Should -Be 'CLAUDISH_PROACTIVE_MAX_CUT'
+        $orig = [Environment]::GetEnvironmentVariable($name)
+        try {
+            $raw = $null
+            foreach ($val in @('7', '0', 'ten', '', $null)) {
+                [Environment]::SetEnvironmentVariable($name, $val)
+                $raw = & ([scriptblock]::Create('$env:' + $name))
+                $r = Get-ProactiveMaxCut -Raw $raw
+                if ($val -eq '7') { $r.Value | Should -Be 7; $r.Source | Should -Be 'env' }
+                if ($val -eq '0') { $r.Value | Should -Be 0; $r.Source | Should -Be 'env' }
+                if ($val -eq 'ten') { $r.Source | Should -Be 'invalid' }
+                if ([string]::IsNullOrEmpty($val)) { $r.Value | Should -Be 10; $r.Source | Should -Not -Be 'env' }
+            }
+        } finally {
+            [Environment]::SetEnvironmentVariable($name, $orig)
+        }
+    }
+
+    It 'an unreadable cap is reported through Write-Log, and through nothing else (#1291 CR)' {
+        $src = $script:WdSource
+        $start = $src.IndexOf('$ProactiveMaxCut = Get-ProactiveMaxCut -Raw $ProactiveMaxCutRaw')
+        $end = $src.IndexOf("`n}`n", $start)
+        $start | Should -BeGreaterThan 0
+        $end | Should -BeGreaterThan $start
+        $slice = $src.Substring($start, $end - $start + 3)
+        ($slice -split "`n").Count | Should -BeLessThan 12
+        $sandbox = Join-Path $TestDrive 'cr1291-home'
+        $null = New-Item -ItemType Directory -Force -Path $sandbox
+        $script:Cr1291Log = @()
+        function Write-Log($msg) { $script:Cr1291Log += [string]$msg }
+        function Write-DrainLog { throw 'the drain journal must not be reached from this block' }
+        $origRaw = $env:CLAUDISH_PROACTIVE_MAX_CUT
+        $origLog = $LogPath
+        try {
+            $env:CLAUDISH_PROACTIVE_MAX_CUT = 'ten'
+            $LogPath = Join-Path $sandbox 'watchdog.log'
+            foreach ($val in @('ten', '4', $null)) {
+                $env:CLAUDISH_PROACTIVE_MAX_CUT = $val
+                $ProactiveMaxCutRaw = $env:CLAUDISH_PROACTIVE_MAX_CUT
+                $script:Cr1291Log = @()
+                $null = & ([scriptblock]::Create($slice))
+                if ($val -eq 'ten') {
+                    $script:Cr1291Log.Count | Should -Be 1
+                    $script:Cr1291Log[0] | Should -Match '^PROACTIVE-MAX-CUT: unreadable CLAUDISH_PROACTIVE_MAX_CUT - using the default of 10$'
+                } else {
+                    $script:Cr1291Log.Count | Should -Be 0
+                }
+            }
+        } finally {
+            [Environment]::SetEnvironmentVariable('CLAUDISH_PROACTIVE_MAX_CUT', $origRaw)
+            $LogPath = $origLog
+        }
+    }
+
+    It 'a deferral without a signal says so instead of an empty quietest moment (#1291 CR)' {
+        $src = $script:WdSource
+        $src | Should -Match 'quietest seen \$\(if \(\$d\.Quietest\)'
+        $src | Should -Match "else \{ 'none \(no signal\)' \}"
     }
 
     It 'a deferral is named on the cycle that deferred, before the hang path' {
@@ -2806,6 +3077,282 @@ Describe 'Get-ClaudishProxyHealth -- one reader, on 200 and on 503 alike (#1265)
             $log | Should -Match 'OUTCOME success'
         } finally {
             Remove-FakeHealth1265 $fake
+        }
+    }
+}
+
+<#
+    #1295 -- the drain read activeStreams through ONE door.
+
+    The watchdog probes a container through a LIST (Get-ClaudishProbeCandidates:
+    base-url.txt or localhost, then the host's LAN IPv4, #720). The drain read
+    ONE address (base-url.txt else localhost). On a seat whose loopback
+    forwarder is wedged the two disagree: the watchdog's LAN door still sees
+    the container, the drain reads $null -- "no signal" -- and restarts
+    UNDRAINED. Measured on po-2023 27/10 (#720) and again on po-2026 30/11
+    (#1239): 5 restarts, 4 without a signal, one with a stream in flight.
+
+    WHAT THIS PINS
+      A  the door list IS the watchdog's: order, de-duplication, base-url
+         first, and the one-door fallback when docker cannot name the port;
+         plus the explicit-URL gate (same port expands, another port never
+         mixes -- the #110 trap).
+      B  (AC1a) a dead first door does not lose the signal: the first door
+         that ANSWERS wins, and the answer names it.
+      C  (AC1b) every door silent -> $null, and the drain takes the existing
+         undrained path -- the log names the doors it tried.
+      D  (AC1c) a first door that answers costs exactly ONE probe (the fake's
+         /__count), plus the end-to-end derived run whose count line names
+         the door.
+      E  (AC1d) a 503 "stalled" body is an answer from whichever door carries
+         it (#1263/#1265 liveness semantics).
+      F  (AC1a end to end) the derived list survives a dead first door and
+         the drain DRAINS instead of restarting blind.
+
+    THE FAKE is the #1265 one, copied per Describe (Pester keeps a BeforeAll
+    function inside its own container): a /health answering from a scripted
+    queue of (status, body) pairs, with /__count as the call counter and a
+    cooperative /__stop. The door list is driven by the docker shim's
+    port_out.txt fixture, and base-url.txt by a sandbox -ProbeClaudishHome.
+#>
+Describe 'Get-ClaudishProxyHealthFromDoors -- the drain walks the watchdog door list (#1295)' {
+    BeforeAll {
+        function Get-FreePort1295 {
+            $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $l.Start()
+            $port = ([System.Net.IPEndPoint]$l.LocalEndpoint).Port
+            $l.Stop()
+            return $port
+        }
+        function ConvertTo-QueueJson1295 {
+            param([object[]]$Pairs)
+            $q = @()
+            for ($i = 0; $i -lt $Pairs.Count; $i += 2) {
+                $q += , @([int]$Pairs[$i], [string]$Pairs[$i + 1])
+            }
+            return ('{"q":' + (ConvertTo-Json -InputObject $q -Compress -Depth 5) + '}')
+        }
+        function New-FakeHealth1295 {
+            param([string]$QueueJson)
+            $port = Get-FreePort1295
+            $job = Start-Job -ScriptBlock {
+                param($queueJson, $port)
+                $queue = $null
+                try { $queue = (ConvertFrom-Json -InputObject $queueJson).q } catch { return }
+                if ($null -eq $queue -or $queue.Count -lt 1) { return }
+                $l = [System.Net.HttpListener]::new()
+                $l.Prefixes.Add("http://127.0.0.1:$port/")
+                try { $l.Start() } catch { return }
+                $count = 0
+                try {
+                    while ($true) {
+                        $ctx = $l.GetContext()
+                        $isStop = $false
+                        try {
+                            $path = $ctx.Request.Url.AbsolutePath
+                            $isStop = ($path -eq '/__stop')
+                            if ($isStop) {
+                                $text = '{"stopping":true}'
+                            } elseif ($path -eq '/__count') {
+                                $text = [string]$count
+                            } else {
+                                $i = $count
+                                if ($i -ge $queue.Count) { $i = $queue.Count - 1 }
+                                $pair = $queue[$i]
+                                $count++
+                                $ctx.Response.StatusCode = [int]$pair[0]
+                                $text = [string]$pair[1]
+                            }
+                            $buf = [System.Text.Encoding]::UTF8.GetBytes($text)
+                            $ctx.Response.ContentType = 'application/json'
+                            $ctx.Response.ContentLength64 = $buf.Length
+                            $ctx.Response.OutputStream.Write($buf, 0, $buf.Length)
+                            $ctx.Response.Close()
+                        } catch { }
+                        if ($isStop) { break }
+                    }
+                } catch { } finally { try { $l.Stop(); $l.Close() } catch { } }
+            } -ArgumentList $QueueJson, $port
+            $url = "http://127.0.0.1:$port"
+            $ready = $false
+            for ($i = 0; $i -lt 60; $i++) {
+                try {
+                    $null = Invoke-WebRequest -Uri "$url/__count" -TimeoutSec 2 -UseBasicParsing
+                    $ready = $true
+                    break
+                } catch { Start-Sleep -Milliseconds 100 }
+            }
+            return [pscustomobject]@{ Job = $job; Url = $url; Port = $port; Ready = $ready }
+        }
+        function Remove-FakeHealth1295($fake) {
+            try { $null = Invoke-WebRequest -Uri "$($fake.Url)/__stop" -TimeoutSec 3 -UseBasicParsing } catch { }
+            $null = Wait-Job -Job $fake.Job -Timeout 5
+            Stop-Job -Job $fake.Job -ErrorAction SilentlyContinue
+            Remove-Job -Job $fake.Job -Force -ErrorAction SilentlyContinue
+        }
+        function Get-HealthCount1295($fake) {
+            return [int](Invoke-WebRequest -Uri "$($fake.Url)/__count" -TimeoutSec 5 -UseBasicParsing).Content
+        }
+        function Reset-DrainFixture1295 {
+            Reset-DrainFixture
+            [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
+        }
+        function Set-PortFixture1295([int]$Port) {
+            [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'port_out.txt'), "0.0.0.0:$Port", (New-Object System.Text.ASCIIEncoding))
+        }
+        # A sandbox home per test: the seat's real base-url.txt must never
+        # steer a suite (a wedged seat would otherwise change the door order).
+        function New-SandboxHome1295([string]$Name, [string]$BaseUrl) {
+            $probeHome = Join-Path $script:TestDir $Name
+            New-Item -ItemType Directory -Path $probeHome -Force | Out-Null
+            $f = Join-Path $probeHome 'base-url.txt'
+            if ($BaseUrl) {
+                [System.IO.File]::WriteAllText($f, "$BaseUrl`n", (New-Object System.Text.ASCIIEncoding))
+            } elseif (Test-Path -LiteralPath $f) {
+                Remove-Item -LiteralPath $f -Force
+            }
+            return $probeHome
+        }
+    }
+    AfterAll {
+        Remove-Item -LiteralPath (Join-Path $script:ShimDir 'port_out.txt') -Force -ErrorAction SilentlyContinue
+    }
+
+    It 'A. the door list is the watchdog order, de-duplicated, with a one-door fallback (unit)' {
+        $probeHome = New-SandboxHome1295 'home-1295-order' ''
+        Set-PortFixture1295 19191
+        try {
+            # base-url absent: localhost first, then the enumerated LAN host,
+            # and a host the enumerator repeats is never a second door.
+            $doors = @(Get-ClaudishProbeDoors -Container 'claudish-proxy' -FallbackUrl 'http://localhost:3000' -ProbeHome $probeHome `
+                    -HostEnumerator { param() @('192.168.0.46', 'localhost') })
+            ($doors -join '|') | Should -Be 'http://localhost:19191|http://192.168.0.46:19191'
+
+            # base-url.txt becomes the FIRST door, and the port stays the
+            # container's own -- never the override's (#110).
+            $probeHome = New-SandboxHome1295 'home-1295-order' 'http://10.20.30.40'
+            $doors = @(Get-ClaudishProbeDoors -Container 'claudish-proxy' -FallbackUrl 'http://localhost:3000' -ProbeHome $probeHome `
+                    -HostEnumerator { param() @('10.20.30.40') })
+            ($doors -join '|') | Should -Be 'http://10.20.30.40:19191|http://localhost:19191'
+
+            # An explicit URL on THIS container's port is expanded into the
+            # list and kept LAST: a start-up-resolved door can be stale hours
+            # later, and must not be the only one tried.
+            $doors = @(Get-ClaudishProbeDoors -Container 'claudish-proxy' -ExplicitUrl 'http://192.168.0.99:19191' `
+                    -FallbackUrl 'http://localhost:19191' -ProbeHome $probeHome -HostEnumerator { param() @() })
+            ($doors -join '|') | Should -Be 'http://10.20.30.40:19191|http://localhost:19191|http://192.168.0.99:19191'
+
+            # An explicit URL on ANOTHER port describes another container: it
+            # stays the only door (the #110 trap -- a sidecar drained through
+            # the hub's :3000 would read the hub's counters).
+            $doors = @(Get-ClaudishProbeDoors -Container 'claudish-proxy' -ExplicitUrl 'http://192.168.0.99:3000' `
+                    -FallbackUrl 'http://192.168.0.99:3000' -ProbeHome $probeHome -HostEnumerator { param() @() })
+            ($doors -join '|') | Should -Be 'http://192.168.0.99:3000'
+
+            # docker cannot name the port: exactly one door, the caller's URL
+            # -- the pre-#1295 behaviour, not an empty list.
+            Remove-Item -LiteralPath (Join-Path $script:ShimDir 'port_out.txt') -Force
+            $doors = @(Get-ClaudishProbeDoors -Container 'claudish-proxy' -FallbackUrl 'http://localhost:3000' -ProbeHome $probeHome)
+            ($doors -join '|') | Should -Be 'http://localhost:3000'
+        } finally {
+            Remove-Item -LiteralPath (Join-Path $script:ShimDir 'port_out.txt') -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'B. a dead first door does not lose the signal: the first door that ANSWERS wins (AC1a)' {
+        $fake = New-FakeHealth1295 -QueueJson (ConvertTo-QueueJson1295 @(200, '{"status":"ok","activeStreams":2,"pendingRequests":0}'))
+        try {
+            $fake.Ready | Should -BeTrue
+            $h = Get-ClaudishProxyHealthFromDoors -Doors @('http://127.0.0.1:1', $fake.Url)
+            $h | Should -Not -BeNullOrEmpty
+            $h.ActiveStreams | Should -Be 2
+            $h.Door | Should -Be $fake.Url
+            (Get-HealthCount1295 $fake) | Should -Be 1
+        } finally {
+            Remove-FakeHealth1295 $fake
+        }
+    }
+
+    It 'C. every door silent is $null, and the undrained path names what it tried (AC1b)' {
+        Get-ClaudishProxyHealthFromDoors -Doors @('http://127.0.0.1:1', 'http://127.0.0.2:1') | Should -BeNullOrEmpty
+
+        $deadPort = Get-FreePort1295
+        $probeHome = New-SandboxHome1295 'home-1295-alledead' 'http://no-such-host.invalid'
+        Reset-DrainFixture1295
+        Set-PortFixture1295 $deadPort
+        try {
+            $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1295-alledead' -ProbeClaudishHome $probeHome -MaxWait 4 -ObserveSec 8 -PollSec 1
+            $r | Should -BeTrue
+            $log = Get-DrainLogText
+            $log | Should -Match "probe doors for container 'claudish-proxy' .*http://no-such-host\.invalid:$deadPort"
+            $log | Should -Match 'no activeStreams signal from any door \(http://no-such-host\.invalid'
+            $log | Should -Match 'restarting without drain'
+            # No wait: a silent list must not become a long one.
+            $log | Should -Not -Match 'waited [0-9]+s'
+        } finally {
+            Remove-Item -LiteralPath (Join-Path $script:ShimDir 'port_out.txt') -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'D. a first door that answers costs exactly one probe, and drain.log names it (AC1c)' {
+        $fake = New-FakeHealth1295 -QueueJson (ConvertTo-QueueJson1295 @(200, '{"status":"ok","activeStreams":1,"pendingRequests":0}'))
+        try {
+            $fake.Ready | Should -BeTrue
+            $h = Get-ClaudishProxyHealthFromDoors -Doors @($fake.Url, 'http://127.0.0.1:1', 'http://127.0.0.2:1')
+            $h.ActiveStreams | Should -Be 1
+            $h.Door | Should -Be $fake.Url
+            (Get-HealthCount1295 $fake) | Should -Be 1
+
+            # End to end on the DERIVED list: base-url.txt names the host that
+            # answers, so the drain reads the count and says which door served.
+            $probeHome = New-SandboxHome1295 'home-1295-first' 'http://127.0.0.1'
+            Reset-DrainFixture1295
+            Set-PortFixture1295 $fake.Port
+            $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1295-first' -ProbeClaudishHome $probeHome -MaxWait 4 -ObserveSec 8 -PollSec 1
+            $r | Should -BeTrue
+            $log = Get-DrainLogText
+            $log | Should -Match "probe doors for container 'claudish-proxy' .*http://127\.0\.0\.1:$($fake.Port)"
+            $log | Should -Match "restarting at 1 in flight \(quietest seen: 1\) via http://127\.0\.0\.1:$($fake.Port)"
+            $log | Should -Not -Match 'restarting without drain'
+            $log | Should -Match 'OUTCOME success'
+        } finally {
+            Remove-FakeHealth1295 $fake
+        }
+    }
+
+    It 'E. a 503 stalled body is an answer from whichever door carries it (AC1d)' {
+        $fake = New-FakeHealth1295 -QueueJson (ConvertTo-QueueJson1295 @(503, '{"status":"stalled","activeStreams":2,"pendingRequests":3}'))
+        try {
+            $fake.Ready | Should -BeTrue
+            $h = Get-ClaudishProxyHealthFromDoors -Doors @('http://127.0.0.1:1', $fake.Url)
+            $h | Should -Not -BeNullOrEmpty
+            $h.Status | Should -Be 'stalled'
+            $h.ActiveStreams | Should -Be 2
+            $h.PendingRequests | Should -Be 3
+            $h.Door | Should -Be $fake.Url
+        } finally {
+            Remove-FakeHealth1295 $fake
+        }
+    }
+
+    It 'F. end to end: a dead first door no longer means an undrained restart (AC1a)' {
+        $fake = New-FakeHealth1295 -QueueJson (ConvertTo-QueueJson1295 @(200, '{"status":"ok","activeStreams":1,"pendingRequests":0}'))
+        try {
+            $fake.Ready | Should -BeTrue
+            $probeHome = New-SandboxHome1295 'home-1295-door2' 'http://no-such-host.invalid'
+            Reset-DrainFixture1295
+            Set-PortFixture1295 $fake.Port
+            $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1295-door2' -ProbeClaudishHome $probeHome -MaxWait 4 -ObserveSec 8 -PollSec 1
+            $r | Should -BeTrue
+            $log = Get-DrainLogText
+            $log | Should -Match "probe doors for container 'claudish-proxy' .*http://no-such-host\.invalid:$($fake.Port)"
+            $log | Should -Not -Match 'restarting without drain'
+            # The count line names the door that answered -- never the dead one.
+            $log | Should -Match "started at 1 stream\(s\).* via http://(?!no-such-host)"
+            $log | Should -Match "via http://[^ ]+:$($fake.Port)"
+            $log | Should -Match 'OUTCOME success'
+        } finally {
+            Remove-FakeHealth1295 $fake
         }
     }
 }

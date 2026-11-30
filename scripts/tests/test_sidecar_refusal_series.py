@@ -35,8 +35,9 @@ cycle for #445. The hand count had three ways of being wrong, each pinned here:
    whose every request was refused has lines and no `[ttft]`, and it is the
    worst day of the series, not a day without a journal;
 9. the input is read as bytes, whatever the interpreter's own stdin encoding:
-   a BOM at the head of the stream (Windows PowerShell 5.1 writes one on a
-   console in code page 65001) never costs the first line.
+   a BOM (Windows PowerShell 5.1 writes one on a console in code page 65001)
+   never costs a line its place, at the head of the stream or at the head of
+   a later part of an assembled corpus: the strip is per line.
 
 Run standalone:   python scripts/tests/test_sidecar_refusal_series.py
 Or under pytest:  pytest scripts/tests/test_sidecar_refusal_series.py
@@ -663,6 +664,39 @@ def test_a_dump_piped_with_a_byte_order_mark_keeps_its_first_line():
     assert cells[6] == "1", row
     # the first line is the only `[ttft]`: without it the ratio reads n/a
     assert cells[9] == "100.00", row
+
+
+def test_a_bom_at_the_head_of_a_later_part_keeps_that_part_s_first_line():
+    # A corpus can be an assembly of several captures. One written by Windows
+    # PowerShell 5.1 on a code page 65001 console carries its BOM at the head
+    # of its OWN first line, and every part but the first is not the head of
+    # the stream. The strip is per line, so the part keeps its first line; a
+    # strip on the stream's first line only would drop it from the count.
+    part2_first = "2026-11-29T00:00:00.000000000Z"
+    lines = _whole_day("2026-11-28") + [
+        _ttft(part2_first),
+        NONOK_429_96.replace("2026-11-27T22:38:45", "2026-11-29T00:10:00"),
+    ]
+    plain = _log(lines)
+    with open(plain, "rb") as fh:
+        raw = fh.read()
+    head, sep, tail = raw.partition(part2_first.encode("ascii"))
+    assert sep, "the second part's first line is not in the corpus"
+    bom = plain + ".part-bom"
+    with open(bom, "wb") as fh:
+        fh.write(head + b"\xef\xbb\xbf" + sep + tail)
+    rows = {}
+    for name, path in (("plain", plain), ("bom", bom)):
+        rc, out, _ = _run(["--log", path, "--now", "2026-11-30T00:00:00Z"])
+        assert rc == 0, out
+        rows[name] = [l for l in out.splitlines() if l.startswith("2026-11-29")][0]
+    # lines | [ttft] | refusals: the part's `[ttft]` line is its first line
+    for row in rows.values():
+        cells = [c.strip() for c in row.split("|")]
+        assert cells[4] == "2", row
+        assert cells[5] == "1", row
+        assert cells[6] == "1", row
+    assert rows["plain"] == rows["bom"], rows
 
 
 def test_the_since_and_until_filters_bound_the_days():

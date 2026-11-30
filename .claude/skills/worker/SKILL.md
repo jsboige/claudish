@@ -69,6 +69,7 @@ skill **`worker-issues`**.
   avant retry ; bind-mount seul changé ⇒ `compose up -d` no-op silencieux → drain à
   zéro + `--force-recreate`, ou `docker restart` drainé si ni image ni `.env` ne
   changent (relit le bind, préserve l'env).
+- **Lire une config claudish** : `python -I scripts/config-view.py <config.json> --path a/b`, jamais `cat`/`sed`/`grep -v` (un filtre par mots interdits a exposé 4 clés le 29/11) : `ops-scripts.md` §config-view.
 - **Clé z.ai, fenêtre 5 h épuisée** : un **1308** (quota, reset horodaté) prouve la clé
   ACCEPTÉE (401 = morte) ; même reset sur les deux lanes (`gc@`/`zai@`) ⇒ même compte.
 - **Pénurie flotte** : latence headers du hub gonflée par la MARCHE DE CASCADE — un

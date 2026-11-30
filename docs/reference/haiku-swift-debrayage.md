@@ -185,6 +185,27 @@ The 20/10 rationale (CoursIA-3 secretary kept on MiniMax) is superseded for po-2
 
 Read the armed state **by VALUE** (the `STEP_EXCLUDE` list above), never by name: a startup read, so a change needs a recreate.
 
+## 5b. Update — 2026-11-30: po-2024 is no longer excluded, and the 401 is still there on the 29/11 image
+
+Two facts, both measured on po-2024's seat, both from the container's own environment and journal (no value printed, no config touched).
+
+**1. The §5 table no longer describes the live canon.** Live `CLAUDISH_FAILOVER_STEP_EXCLUDE` (read by value in the container, 30/11 00:2xZ):
+
+```text
+vllm-myia@swift-1.5-27b:myia-ai-01,cx@gpt-6.1-terra:myia-ai-01 myia-po-2023 myia-po-2024 myia-po-2027 myia-po-2028 myia-web1 myia-web2
+```
+
+The swift piece names **ai-01 only** — **po-2024 is not excluded from step 0 any more**. The fleet canon that carried it (`2026-11-28-minimax-credit-46h`) took po-2024 off the exclusion while leaving the other `cx@` piece alone. So on this seat the haiku walk starts at step 0, and step 0 is `vllm-myia@swift-1.5-27b!own`.
+
+**2. The 401 survives the 29/11 image.** On `de7dcd83` (instance `f98aa266`), between 29/11 23:39:05Z and 30/11 00:19:09Z: **9 `Error [Vllm-myia]: HTTP 401` and 9 `STEP-WIRING haiku step=0`** — same refusal as the 28–29/11 reading (56 occurrences on the image of 19/11), so the caveat PR #1279 left open is closed: the rebuild changed nothing on this path. The engine expects the container's `VLLM_API_KEY` (§2, third hop); the seat holds no `VLLM*` name.
+
+**What it costs, now measured.** This seat's haiku nominal is `mmc@MiniMax-M3.1-Flash` (profile `default`), but with the haiku role armed (`ACTIVE` carries `haiku@myia-po-2024`) step 0 is tried first, and a 401 is **surfaced, not skipped** (the wiring-error class, §"Autonomous walk" of `docs/deployment/fleet-state.md`). Result: 9 haiku requests — all `workload/cron`, all served locally after a forward failure or inside an AUTONOMOUS episode — got **no answer at all** (no `[ttft]` on any of their `reqN`), where the nominal would have served them.
+
+Two candidate gestures, neither applied, both the coordinator's to arbitrate:
+
+- put `myia-po-2024` back on the swift piece (the 02/11 stance) — pre-diff by value: `vllm-myia@swift-1.5-27b:myia-ai-01` → `vllm-myia@swift-1.5-27b:myia-ai-01 myia-po-2024`. It is a fleet canon change, and it needs a recreate to take effect (startup read);
+- or the key's owner (po-2025) hands the seat the engine's `VLLM_API_KEY`, which makes step 0 work instead of hiding it.
+
 ## 6. Provenance
 
 Mandate thread: user evening 26/10 (swift proposition → Q-po2025-31), ai-01 coordination 00:12Z 27/10 (option b), user night 27/10 ~04:45Z (mandate restated). Measurements: `minimax-plan-watch.log` lines 39–45, census files `.tmp/cons-evening.json` / `cons-1530.json` (2026-10-26), swift capture scans 26–27/10, DM `po2025-swift-econnreset-wedge-20261027T0412Z`. Engine incidents: 20/10 16:17Z wedge (deploy-2 incident, repli lesson), 27/10 01:47Z restart window + wedge. 27/10 ~09:30Z correction pass: `failover-events.log` 27/10 (83 STEP-ADVANCE, GLM wall 06:14Z → `RECOVERED` 08:35:58Z, Qwen closure until 11/11), PAYG tail-sum over 27/10 captures (8 706 resp / 8.73 M OUT / 28.9 M IN), sonnet demand p50 **159.2k** tok (n=2 436, 1 h window 27/10 07:00Z+, `prompt-size-dist.py` @ PR #708) — July sonnet p50 was 43.8k, so the 120–190k session shape is now the sonnet lane's too, not only haiku's. Related: `docs/reference/budget-failover.md` (#431, #693), `docs/reference/model-routing.md` (context limits), issue #700 (sobriety program — the demand side of this ledger).

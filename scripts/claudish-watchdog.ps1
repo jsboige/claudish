@@ -291,12 +291,6 @@ function Test-ProxyWithTools {
 $__watchdogHome = $ClaudishHome
 . "$PSScriptRoot\claudish-drain.ps1"
 
-# #1291 - the elective restart's cap, resolved once the reader exists.
-$ProactiveMaxCut = Get-ProactiveMaxCut -Raw $ProactiveMaxCutRaw
-if ($ProactiveMaxCut.Source -eq 'invalid') {
-    Write-Log "PROACTIVE-MAX-CUT: unreadable CLAUDISH_PROACTIVE_MAX_CUT - using the default of $($ProactiveMaxCut.Value)"
-}
-
 # Dot-sourcing executes drain.ps1's param() DEFAULTS in this scope, which
 # reassigns $LogPath to ...\.claudish\drain.log — silently misdirecting this
 # script's log when run as the user, and fatally (missing dir + Stop) when run
@@ -311,6 +305,18 @@ if ($ProactiveMaxCut.Source -eq 'invalid') {
 $ClaudishHome = $__watchdogHome
 $LogPath = "$ClaudishHome\watchdog.log"
 $StateFile = "$ClaudishHome\watchdog-state.json"
+
+# #1291 - the elective restart's cap, resolved once the reader exists. It
+# sits AFTER the re-pin on purpose: an unreadable value is reported through
+# Write-Log, so the line must land in this script's own journal (the
+# sandbox home under test, watchdog.log under the SYSTEM task), never in
+# the drain journal the dot-source left behind.
+#1291 - the elective restart's cap, resolved once the reader exists.
+$ProactiveMaxCut = Get-ProactiveMaxCut -Raw $ProactiveMaxCutRaw
+if ($ProactiveMaxCut.Source -eq 'invalid') {
+    Write-Log "PROACTIVE-MAX-CUT: unreadable CLAUDISH_PROACTIVE_MAX_CUT - using the default of $($ProactiveMaxCut.Value)"
+}
+
 
 function Get-State {
     if (Test-Path $StateFile) {
@@ -1177,7 +1183,7 @@ if ($uptimeHours -ge $ProactiveRestartHours) {
             } else {
                 $cut = "$($d.Streams + $d.Pending) client(s) ($($d.Streams) streaming, $($d.Pending) awaiting their first byte)"
             }
-            Write-Log "PROACTIVE-DEFERRED: uptime ${uptimeHours}h — the restart would cut $cut, above the cap of $($d.Cap) ($($d.Waited)s waited, quietest seen $($d.Quietest)) — nothing restarted (a healthy proxy is not an emergency); the next cycle inside the quiet window tries again"
+            Write-Log "PROACTIVE-DEFERRED: uptime ${uptimeHours}h — the restart would cut $cut, above the cap of $($d.Cap) ($($d.Waited)s waited, quietest seen $(if ($d.Quietest) { $d.Quietest } else { 'none (no signal)' })) — nothing restarted (a healthy proxy is not an emergency); the next cycle inside the quiet window tries again"
         } else {
             $result = Test-ProxyWithTools -Url $ProxyUrl -TimeoutSec 60
             Write-Log "After proactive restart: $($result.Detail)"
