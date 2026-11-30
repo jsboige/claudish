@@ -446,7 +446,8 @@ services:
       - CLAUDISH_GLM_THINKING=${CLAUDISH_GLM_THINKING:-}
       # GLM 5.4 reasoning_effort pin, sent verbatim: max | high | medium | low,
       # off = no pin. "high" is 5.4's default tier (probe 28/11). Re-read per request.
-      - CLAUDISH_GLM54_EFFORT=${CLAUDISH_GLM54_EFFORT:-medium}
+      # low since 30/11 (user order: z.ai and PAYG spill too high); medium = rollback.
+      - CLAUDISH_GLM54_EFFORT=${CLAUDISH_GLM54_EFFORT:-low}
       # MiniMax honors the client's thinking value exactly (CC sends disabled
       # for haiku/subagents). passthrough (default) | disabled | forced[:<n>].
       # Re-read per request: flip without a restart.
