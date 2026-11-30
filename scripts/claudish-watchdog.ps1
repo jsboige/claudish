@@ -27,7 +27,15 @@ param(
     # $env:USERPROFILE is the system profile, where no .claudish exists. So the
     # install line passes it, and the default is the hub operator's home — which
     # leaves every existing install byte-identical.
-    [string]$ClaudishHome = "C:\Users\jsboi\.claudish"
+    [string]$ClaudishHome = "C:\Users\jsboi\.claudish",
+
+    # How often this watchdog is scheduled, in minutes (#1242).
+    #
+    # The gap line compares the previous cycle's header against 1.5 x this
+    # value. The install line schedules /mo 15; a seat scheduled differently
+    # passes its own number. A wrong one turns every late cycle into a gap,
+    # or hides every real one.
+    [ValidateRange(1, 1440)][int]$CadenceMinutes = 15
 )
 
 $ErrorActionPreference = "Stop"
@@ -81,6 +89,12 @@ $ProactiveRestartHours = 11
 $DrainMaxWaitProactiveSec = 300
 $DrainMaxWaitHangSec = 120
 $StateFile = "$ClaudishHome\watchdog-state.json"
+# How many trailing lines of the log the gap probe reads (#1242). A healthy
+# cycle writes about three lines, so 500 covers more than a hundred cycles:
+# a cycle that writes a hundred lines of diagnostics must not push the
+# previous header out of the tail, or the gap would go unseen - the probe
+# would read "no header" and say nothing.
+$GapTailLines = 500
 $QuietHourStart = 3             # local hour; proactive restarts only in [start,end)
 $QuietHourEnd = 6
 
@@ -925,6 +939,47 @@ function Reset-EngineFatalStreak {
     }
 }
 
+function Write-WatchdogGapNotice {
+    # #1242: one line when the PREVIOUS cycle never wrote its header.
+    #
+    # The header is the first thing a cycle writes, so a cycle that left no
+    # header is a cycle that did not happen: the trigger did not fire, or the
+    # instance died before its first line. With the scheduler history disabled
+    # on that seat, those two look identical from there - but "a cycle is
+    # missing" does not need the scheduler to be said, and saying it costs the
+    # tail read the caller already made.
+    #
+    # Observability, not function: wrapped, because a watchdog that dies on
+    # its own gap line is strictly worse than one that does not print it (the
+    # same discipline as the PROVENANCE line).
+    #
+    # The boot instant is read ONLY when there is a gap to explain: a healthy
+    # cycle must not pay for a WMI call, on a machine whose WMI is one more
+    # thing that can hang. The probe is injectable so a pin never depends on
+    # CIM, and a boot instant that was not read is written "unknown" - never
+    # passed off as an absent one.
+    param(
+        [AllowNull()][AllowEmptyCollection()][string[]]$LogTail,
+        [datetime]$NowLocal = (Get-Date),
+        [scriptblock]$BootProbe = {
+            $os = Get-CimInstance -ClassName Win32_OperatingSystem -OperationTimeoutSec 5 -ErrorAction Stop
+            if ($null -ne $os -and $null -ne $os.LastBootUpTime) { return [datetime]$os.LastBootUpTime }
+            return $null
+        }
+    )
+    try {
+        $d = Get-WatchdogGapDecision -LogTail $LogTail -NowLocal $NowLocal -CadenceMinutes $CadenceMinutes
+        if (-not $d.IsGap) { return }
+        $boot = $null
+        try { $boot = & $BootProbe } catch { $boot = $null }
+        $d = Get-WatchdogGapDecision -LogTail $LogTail -NowLocal $NowLocal -CadenceMinutes $CadenceMinutes -BootLocal $boot
+        Write-Log $d.Line
+    }
+    catch {
+        Write-Log "GAP: probe failed, ignored ($($_.Exception.Message))"
+    }
+}
+
 # --- Main ---
 # Dot-sourcing this file loads its functions without running a cycle, the same
 # idiom claudish-drain.ps1 already uses (its standalone block is guarded by the
@@ -934,7 +989,21 @@ function Reset-EngineFatalStreak {
 # feature had no such seam: the only way to run its logic was to ship it.
 if ($MyInvocation.InvocationName -eq '.') { return }
 
+# #1242: the tail is read BEFORE this cycle's header lands, because the last
+# header in it is the PREVIOUS cycle's - the one that may be missing. A tail
+# that cannot be read is an unknown, and an unknown says nothing.
+$previousLogTail = $null
+try {
+    if (Test-Path -LiteralPath $LogPath) {
+        $previousLogTail = @(Get-Content -LiteralPath $LogPath -Tail $GapTailLines -ErrorAction Stop)
+    }
+}
+catch {
+    $previousLogTail = $null
+}
+
 Write-Log "=== Watchdog check ==="
+Write-WatchdogGapNotice -LogTail $previousLogTail
 if ($ProxyCandidates.Count -gt 1 -and $ProxyUrl -ne $ProxyCandidates[0]) {
     Write-Log "PROBE-SHADOW: $($ProxyCandidates[0]) did not answer /health — probing $ProxyUrl instead (same published port; a shadowed door is not a hung container)"
 }

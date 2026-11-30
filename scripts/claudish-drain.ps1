@@ -231,6 +231,36 @@ function Compare-ArmedCascadeSets {
 # dedicated #368 tests bind -FailoverTickCollectorPath to a fixture.
 $DrainFailoverTickCollector = Join-Path $PSScriptRoot 'failover-events-collect.ps1'
 
+# #1230 — how long Write-DrainLog keeps retrying an append that a concurrent
+# reader REFUSES (a sharing violation: another handle open without
+# FileShare.Write). Script-scope like $LogPath so the suite can shrink it.
+# Bounded per line: a reader that never lets go costs this much and no more,
+# and the line is then reported lost.
+$DrainLogRetryBudgetMs = 2000
+$DrainLogRetrySleepMs = 50
+
+function Test-DrainLogRefusedWrite {
+    <#
+        #1230 — true when an Add-Content failure is a SHARING or LOCK
+        violation (Win32 32 / 33): transient by nature, another handle's.
+        Read by HResult, never by message: the message is localized (5.1 on a
+        French seat says "en cours d'utilisation par un autre processus").
+        Measured in both lanes: a refused append is a bare IOException,
+        HResult 0x80070020, no inner exception.
+        Any other failure (a directory in place of the file, a full disk, a
+        dead bind) is permanent and keeps the short legacy retry — a dead
+        log path must not cost the whole budget on every line.
+    #>
+    param($ErrorRecord)
+    $ex = if ($ErrorRecord) { $ErrorRecord.Exception } else { $null }
+    while ($ex) {
+        $code = $ex.HResult -band 0xFFFF
+        if ($code -eq 32 -or $code -eq 33) { return $true }
+        $ex = $ex.InnerException
+    }
+    return $false
+}
+
 function Write-DrainLog {
     param([string]$Message)
     $line = "[{0}] {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $Message
@@ -238,18 +268,39 @@ function Write-DrainLog {
     if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     # Bounded retry (#338 re-review e2e, 5.1): a concurrent reader holding
     # the log (a Get-Content poll, a monitor) can make Add-Content fail with
-    # a sharing violation ONCE — non-terminating, so the line is simply
+    # a sharing violation — non-terminating, so the line is simply
     # never written and the log ends on REFUSED with no OUTCOME (the exact
-    # "PREVIOUS RUN INTERRUPTED" false-positive shape). Three short retries
-    # close the window.
-    for ($try = 1; $try -le 3; $try++) {
+    # "PREVIOUS RUN INTERRUPTED" false-positive shape).
+    # #1230: a REFUSED write retries for a time budget, not for 3 tries.
+    # Measured in both lanes (suite pin, mutant = this old 3-try loop): a
+    # reader holding the log 400 ms costs the whole line under 3 x 50 ms.
+    # On CI (27/11) the detached child ended with START alone in drain.log
+    # and its two next lines gone — a lost append costs a terminal line, and
+    # the loss was announced only in the child's stdout capture. A permanent
+    # failure still takes the 3-try path.
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $tries = 0
+    $written = $false
+    $refused = $false
+    $lastError = ''
+    while ($true) {
+        $tries++
         try {
             Add-Content -Path $LogPath -Value $line -Encoding UTF8 -ErrorAction Stop
+            $written = $true
             break
         } catch {
-            if ($try -eq 3) { Write-Host "drain log write failed after 3 tries: $($_.Exception.Message)" }
-            else { Start-Sleep -Milliseconds 50 }
+            $lastError = $_.Exception.Message
+            $refused = Test-DrainLogRefusedWrite -ErrorRecord $_
+            if ($refused) {
+                if ($watch.ElapsedMilliseconds -ge $DrainLogRetryBudgetMs) { break }
+            } elseif ($tries -ge 3) { break }
+            Start-Sleep -Milliseconds $DrainLogRetrySleepMs
         }
+    }
+    if (-not $written) {
+        $what = if ($refused) { 'refused by another handle' } else { 'permanent error' }
+        Write-Host ("drain log write failed after {0} tries over {1} ms ({2}): {3}" -f $tries, $watch.ElapsedMilliseconds, $what, $lastError)
     }
     Write-Host $line
 }
@@ -371,22 +422,120 @@ function Get-ClaudishProbeUrl {
     return $null
 }
 
-function Get-ClaudishActiveStreams {
+function Get-ClaudishProxyHealth {
     <#
-        Returns the number of SSE responses currently streaming, or $null when
-        the proxy cannot answer or predates PR #37. $null means "no signal" —
-        callers must degrade to an undrained restart rather than block on a
-        number that will never arrive.
+        ONE /health read: both counters, from ONE body, on 200 AND on 503
+        alike (#1265).
+
+        /health answers 503 "stalled" while a stream is in flight without
+        progress for the stall threshold -- and that body carries
+        activeStreams and pendingRequests, the same as the 200 body.
+        Invoke-WebRequest THROWS on every non-2xx status, so the two readers
+        this function replaces swallowed the 503 as "no signal" ($null), and
+        the drain restarted WITHOUT draining at the one moment streams were
+        known to be in flight (the same shape cut 6 streams on ai-01's
+        sidecar through the host autoheal, #1263).
+
+        WHERE THE 503 BODY IS -- measured 29/11 on a stub answering 503 +
+        JSON, under pwsh 7.6.10 and Windows PowerShell 5.1.26100:
+          $_.ErrorDetails.Message          the body, on BOTH interpreters
+                                           (raw on 5.1; re-indented but
+                                           still valid JSON on pwsh 7)
+          $_.Exception.Response.Content    pwsh 7: DISPOSED -- reading it
+                                           throws "Cannot access a disposed
+                                           object"
+          $_.Exception.Response
+            .GetResponseStream()           5.1: EMPTY -- the cmdlet already
+                                           consumed it
+        So there is one code path and no branch per interpreter; a body that
+        is not JSON (an HTML error page arrives as its bare text) fails to
+        parse and reads as no signal, as it should.
+
+        Returns ActiveStreams, PendingRequests and Status when the proxy
+        ANSWERED with JSON carrying activeStreams -- whatever the status.
+        Returns $null ("no signal") when it did not answer at all (refused,
+        timeout) or answered something else. The asymmetry between the two
+        fields is deliberate: activeStreams ABSENT is a pre-#37 image and is
+        no signal; pendingRequests ABSENT is a pre-#1262 image and means 0.
+        Never throws.
     #>
     param([string]$Url = $ProxyUrl)
+    $body = $null
     try {
-        $r = Invoke-WebRequest -Uri "$Url/health" -TimeoutSec 5 -UseBasicParsing
-        $j = $r.Content | ConvertFrom-Json
+        $body = (Invoke-WebRequest -Uri "$Url/health" -TimeoutSec 5 -UseBasicParsing).Content
+    } catch {
+        # A non-2xx status lands here: the answer exists, the cmdlet refused
+        # to return it.
+        if ($null -ne $_.ErrorDetails) { $body = $_.ErrorDetails.Message }
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$body)) { return $null }
+    try {
+        $j = $body | ConvertFrom-Json
+        if ($null -eq $j) { return $null }
+        if ($null -eq $j.PSObject.Properties['activeStreams']) { return $null }
         if ($null -eq $j.activeStreams) { return $null }
-        return [int]$j.activeStreams
+        $pending = 0
+        if ($null -ne $j.PSObject.Properties['pendingRequests'] -and $null -ne $j.pendingRequests) {
+            $pending = [int]$j.pendingRequests
+        }
+        $status = ''
+        if ($null -ne $j.PSObject.Properties['status'] -and $null -ne $j.status) { $status = [string]$j.status }
+        return [pscustomobject]@{
+            ActiveStreams   = [int]$j.activeStreams
+            PendingRequests = $pending
+            Status          = $status
+        }
     } catch {
         return $null
     }
+}
+
+function Get-ClaudishActiveStreams {
+    <#
+        Thin wrapper over the shared reader (#1265): the number of SSE
+        responses currently streaming, or $null when the proxy cannot answer
+        or predates PR #37. $null means "no signal" — callers must degrade to
+        an undrained restart rather than block on a number that will never
+        arrive. The drain loop itself reads Get-ClaudishProxyHealth, once per
+        turn; this wrapper serves the one-counter callers (the rollback probe,
+        the post-restart attestation) and hosts that dot-source this script.
+    #>
+    param([string]$Url = $ProxyUrl)
+    $h = Get-ClaudishProxyHealth -Url $Url
+    if ($null -eq $h) { return $null }
+    return $h.ActiveStreams
+}
+
+function Get-ClaudishPendingRequests {
+    <#
+        Thin wrapper over the shared reader (#1265).
+
+        The number of requests the proxy has ADMITTED but not yet answered:
+        they are waiting for their first upstream byte. /health publishes it
+        next to activeStreams (proxy-server.ts publishes both counters from
+        the stream registry, where pendingRequests is incremented when a
+        request is admitted and decremented when its handler chain ends).
+
+        WHY A DRAIN NEEDS IT: a pending request has NO SSE response yet, so
+        it does not appear in activeStreams. A drain that reads only
+        activeStreams sees "zero in flight" while a client is still waiting
+        for its first byte, restarts, and that client sees "Connection lost"
+        with nothing ever served — the worst cut of all (#1262, reported by
+        po-2027). The two counters together are the true zero.
+
+        Returns the count, or $null when /health cannot be read at all (no
+        signal — the caller decides). A proxy that answers but carries NO
+        pendingRequests field is a pre-pending image: the field is ABSENT,
+        which means 0, so an old image behaves exactly as before.
+
+        The drain loop itself reads Get-ClaudishProxyHealth, ONCE per turn:
+        both counters leave the same body, so they can no longer disagree,
+        and the 503 "stalled" body is read like the 200 one (#1265).
+    #>
+    param([string]$Url = $ProxyUrl)
+    $h = Get-ClaudishProxyHealth -Url $Url
+    if ($null -eq $h) { return $null }
+    return $h.PendingRequests
 }
 
 function Get-DrainFreezeProxyState {
@@ -662,10 +811,22 @@ function Invoke-ClaudishDrainedRestartImpl {
         $ObserveSec = $clampedObserve
     }
 
-    $active = Get-ClaudishActiveStreams -Url $Url
-    if ($null -eq $active) {
+    # #1265 — ONE read per turn, both counters from the same body. The reader
+    # answers on 200 and on 503 "stalled" alike; $null alone is "no signal".
+    $health = Get-ClaudishProxyHealth -Url $Url
+    if ($null -eq $health) {
         Write-DrainLog "RESTART ($Reason): no activeStreams signal from $Url/health for container '$Container' (wrong port? proxy down? image predates #37?) — restarting without drain"
     } else {
+        $active = $health.ActiveStreams
+        $pending = $health.PendingRequests
+        $stalledSaid = $false
+        if ($health.Status -eq 'stalled') {
+            # The proxy is stalled: streams are in flight and none has
+            # progressed for the threshold. Its 503 carries the counters, so
+            # the drain drains -- it does not take the 503 for a dead proxy.
+            $stalledSaid = $true
+            Write-DrainLog "RESTART ($Reason): proxy reports status=stalled (activeStreams=$active, pendingRequests=$pending) — its 503 carries the counters, draining as usual"
+        }
         $initial = $active
         $waited = 0
         $seenMin = $active
@@ -673,16 +834,39 @@ function Invoke-ClaudishDrainedRestartImpl {
         $target = -1
         $sinceRelax = 0
         while ($waited -lt $MaxWait) {
-            if ($active -le 0) { break }
-            if ($target -ge 0 -and $active -le $target) { break }
+            if ($target -lt 0) {
+                # Strict phase — the TRUE zero is the only zero: nothing
+                # streaming AND nothing awaiting its first byte. Either
+                # counter alone is not a zero (#1262): a pending request has
+                # no SSE response yet, so it is invisible in activeStreams,
+                # and a restart taken there cuts a client that never got
+                # a single byte served.
+                if ($active -le 0 -and $pending -le 0) { break }
+            } else {
+                # Give-up phase — the quietest-moment contract is UNCHANGED
+                # (a moment at or below the quietest stream count): the
+                # give-up is an explicit decision to accept cutting clients,
+                # and it fires at the same instant as before. The clients
+                # still awaiting their first byte are NAMED in the final
+                # log below, so the cut is never silent.
+                if ($active -le $target) { break }
+            }
 
             Start-Sleep -Seconds $PollSec
             $waited += $PollSec
             $sinceRelax += $PollSec
-            $active = Get-ClaudishActiveStreams -Url $Url
-            if ($null -eq $active) {
+            $health = Get-ClaudishProxyHealth -Url $Url
+            if ($null -eq $health) {
                 Write-DrainLog "RESTART ($Reason): lost the activeStreams signal after ${waited}s — proceeding"
+                $active = $null
                 break
+            }
+            $active = $health.ActiveStreams
+            $pending = $health.PendingRequests
+            if (-not $stalledSaid -and $health.Status -eq 'stalled') {
+                # Said once per drain, not once per poll.
+                $stalledSaid = $true
+                Write-DrainLog "RESTART ($Reason): proxy reports status=stalled after ${waited}s (activeStreams=$active, pendingRequests=$pending) — its 503 carries the counters, draining as usual"
             }
             if ($active -lt $seenMin) { $seenMin = $active }
 
@@ -690,7 +874,9 @@ function Invoke-ClaudishDrainedRestartImpl {
                 if ($waited -ge $ObserveSec) {
                     $target = $seenMin
                     $sinceRelax = 0
-                    Write-DrainLog "RESTART ($Reason): no zero within ${ObserveSec}s — giving up the zero wait, quietest was $seenMin stream(s); waiting for a moment at or below that"
+                    $pendingNote = ''
+                    if ($pending -gt 0) { $pendingNote = " ($pending client(s) still awaiting their first byte)" }
+                    Write-DrainLog "RESTART ($Reason): no zero within ${ObserveSec}s — giving up the zero wait, quietest was $seenMin stream(s)$pendingNote; waiting for a moment at or below that"
                 }
             } elseif ($sinceRelax -ge $RelaxSec) {
                 # Missed it. Relax by one so the wait ends on a chosen moment
@@ -711,6 +897,11 @@ function Invoke-ClaudishDrainedRestartImpl {
             # signal lost mid-drain; already logged
         } elseif ($active -gt 0) {
             Write-DrainLog "RESTART ($Reason): started at $initial stream(s), waited ${waited}s, restarting at $active in flight (quietest seen: $seenMin). Those $active clients will see 'Connection lost mid-response'."
+        } elseif ($pending -gt 0) {
+            # No stream was cut — but a client was waiting for its FIRST
+            # byte: it sees 'Connection lost' with nothing served (#1262).
+            # Naming it is the whole point: "0 in flight" would be a lie.
+            Write-DrainLog "RESTART ($Reason): started at $initial stream(s), waited ${waited}s, 0 stream(s) but $pending client(s) awaiting their first byte — those will see 'Connection lost' with nothing served."
         } else {
             Write-DrainLog "RESTART ($Reason): started at $initial stream(s), waited ${waited}s, 0 in flight — no client interrupted"
         }

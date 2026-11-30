@@ -194,7 +194,13 @@ async function run(
 ): Promise<number> {
   const args = bunArgs.map((a) => a.replaceAll("{label}", label));
   const started = performance.now();
-  const proc = Bun.spawn([process.execPath, "test", ...args, ...files], {
+  // `--no-env-file` (#1101, main's commit 8a04e2a3): this runner is a
+  // DECLARED bun-test entry point, so it carries the flag like the package
+  // scripts and the strict runner do. v14 runs its CI through this file
+  // (`.github/workflows/test.yml` → `bun scripts/ci-tests.ts --run …`), so
+  // without it the shard runner is the one entry point that could still let a
+  // parasite repo-root `.env` load into the child.
+  const proc = Bun.spawn([process.execPath, "--no-env-file", "test", ...args, ...files], {
     cwd: CLI,
     stdout: prefixed ? "pipe" : "inherit",
     stderr: prefixed ? "pipe" : "inherit",

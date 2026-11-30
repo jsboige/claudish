@@ -16,36 +16,44 @@
  * that engine for everyone else, and the very next turn of the same session
  * (after compaction) would still be paying the deeper step.
  *
- * ── What this port carries, and what it does not ─────────────────────────────
+ * ── What this module carries on this base (#641 R1 sync) ──────────────────────
  *
- * On `main` the header is EMITTED by `ComposedHandler` from three sites
- * (`context` overflow recovery turn, `busy` bounded concurrency 529, `media`
- * per-prompt image cap #575) and the transports carry `classifyConcurrencyRefusal`
- * / `isConcurrencyRefusalResponse` (#679). `replatform/v14` now carries TWO of
- * the handler sites — the `media` emitter (#575, `media-cap.ts`, row 7a) and
- * the `busy` concurrency-refusal emitter (#679/#684, row 7b, this port):
- * z.ai's GLM Coding plan answers request-concurrency overuse with HTTP 429 +
- * `error.code 1302` — a busy slot the plan frees on its own, not a step
- * failure; the classifier below is byte-faithful to main's. Deliberately NOT
- * ported: main's `isConcurrencyRefusalResponse` (a Response-shaped helper that
- * reads a body through a bounded `readBodyWithDeadline` in
- * `providers/transport/quota-wall.ts` — both of THIS base's consumers, the
- * transport 429 ladders and the handler emitter, classify text they have
- * already read, so the helper and the module would arrive dead), and the
- * eligibility WeakSet (`markStepSkipEligible`), which exists on main ONLY to
- * exempt non-last steps from the patient overload backoff — this base has no
- * patient backoff to exempt anyone from. The vocabulary is kept identical to
- * main on purpose: the same header read by the same loop on both branches, so
- * a later port of an emission site needs no second spelling.
+ * `main` EMITS the header from three handler sites (`context` overflow recovery
+ * turn, `busy` bounded concurrency, `media` per-prompt image cap #575). This
+ * base carries the handler-side `media` emitter (#575, `media-cap.ts`, row 7a)
+ * and the `busy` concurrency-refusal emitter (#679/#684, row 7b): z.ai's GLM
+ * Coding plan answers request-concurrency overuse with HTTP 429 + `error.code
+ * 1302` — a busy slot the plan frees on its own, not a step failure. The
+ * classifier below is byte-faithful to main's; its readers on this tree are
+ * the handler emitter and the two transport 429 ladders, all on text they have
+ * ALREADY read. `isConcurrencyRefusalWalk` (#781) is read by the proxy-server
+ * walk, next to `isOverloadWalkClass`.
  *
  * v14's producers today: the loop itself (`handleWithCascade` classifies a
  * step's own error body with `isContextOverflowError` (`request-shape.ts`) and
  * writes a `context` skip directly — it would be its own reader otherwise),
  * the loop-construction sites (`unroutable` #769, `busy` #654), and the two
- * handler-side emitters — `media` (#575, row 7a) and `busy` (#684, this port)
- * — which reach the loop through the header path below, the seam this wire
- * contract was pinned for.
+ * handler-side emitters — `media` (#575, row 7a) and `busy` (#684) — which
+ * reach the loop through the header path below, the seam this wire contract
+ * was pinned for.
+ *
+ * Arrived with main's body, WITHOUT a reader on this tree. Kept, not deleted:
+ * the vocabulary stays identical to main so a later port needs no second
+ * spelling. Each is live on main only through machinery this base lacks:
+ *   - `isConcurrencyRefusalResponse` — the Response-shaped classifier. Main's
+ *     transport ladders call it; this tree's ladders call
+ *     `classifyConcurrencyRefusal` on text already read.
+ *   - the request-scoped busy budget (`readStepBusyWaitMs`,
+ *     `markCascadeStepAttempt`, `cascadeStepBusyWaitMs`) — main's proxy-server
+ *     marks a step attempt and its ComposedHandler reads the mark at
+ *     `enqueueRequest`; neither site exists here.
+ *   - the eligibility WeakSets (`markStepSkipEligible`,
+ *     `markCascadeWalkEligible`, and their readers) — on main they exempt a
+ *     cascade step from the patient overload backoff (#1111/#1112), which this
+ *     base does not carry.
  */
+
+import { readBodyWithDeadline } from "../../providers/transport/quota-wall.js";
 
 export const STEP_SKIP_HEADER = "x-claudish-step-skip";
 
@@ -103,8 +111,9 @@ export const CONCURRENCY_REFUSAL_SKIP_DETAIL = "code=1302";
 
 /** Byte-faithful to main's #684 classifier. `bodyText` is text the caller has
  *  ALREADY read (the transport 429 ladders clone-read the body; the handler
- *  reads `errorText`) — this base has no unread-Response consumer, which is
- *  why the bounded-read helper was not ported (see the module header). */
+ *  reads `errorText`). The Response-shaped wrapper below
+ *  (`isConcurrencyRefusalResponse`) is main's unread-Response form; it has no
+ *  caller on this tree (see the module header). */
 export function classifyConcurrencyRefusal(status: number, bodyText: string): boolean {
   if (status !== 429) return false;
   try {
@@ -115,12 +124,178 @@ export function classifyConcurrencyRefusal(status: number, bodyText: string): bo
   }
 }
 
-// ── Kill switch (re-read per request) ─────────────────────────────────────────
+// ── #781 — a NOMINAL 1302 joins the #299-B one-shot walk ──────────────────────
 
-/** `CLAUDISH_FAILOVER_STEP_SKIP=0` restores pre-#431 behavior for the whole
- * feature: no skip-advance, so a step that refuses the request fails exactly
- * as it did before (mark, backoff, advance). Only an explicit "0" disarms —
- * the same convention as every house kill switch. */
+/**
+ * `CLAUDISH_FAILOVER_1302_WALK=0` restores the pre-#781 behavior: a 1302 on
+ * the nominal surfaces as the bare 429 again. Read per request, same "only an
+ * explicit 0 disarms" convention as every house kill switch. Independent of
+ * `CLAUDISH_FAILOVER_OVERLOAD_WALK`, which still gates the whole walk.
+ */
+export function concurrencyWalkDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (env.CLAUDISH_FAILOVER_1302_WALK || "").trim() === "0";
+}
+
+/**
+ * #781 (user answer to Q68, 01/11: status quo only while the client's own
+ * retries outlast the burst, otherwise option b — walk). Measured 17/11: the
+ * bursts outlast them, and clients stop their turn on the bare 429.
+ *
+ * Read from the #679 annotation, never from the body: by the time the cascade
+ * loop sees the nominal's response, ComposedHandler has re-enveloped the body
+ * into the Anthropic error shape, which no longer carries `error.code`. The
+ * header is the one place the code survives. Status 429 only: the
+ * concurrency-WORDED variant is already a 529 and already walk-class.
+ */
+export function isConcurrencyRefusalWalk(
+  response: Response,
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  if (concurrencyWalkDisabled(env)) return false;
+  if (response.status !== 429) return false;
+  const skip = readStepSkip(response);
+  if (skip?.reason !== "busy" || !skip.detail) return false;
+  return skip.detail
+    .split(";")
+    .map((t) => t.trim())
+    .includes(CONCURRENCY_REFUSAL_SKIP_DETAIL);
+}
+
+/** How long the 1302 check may spend reading a 429 body (see the call site). */
+const CONCURRENCY_BODY_READ_MS = 300;
+
+/**
+ * Response-shaped wrapper for the transports' 429 ladders: a 1302 must give
+ * up on the ladder IMMEDIATELY, exactly like `isQuotaWall` — but for the
+ * opposite reason. A wall stays a wall however long you sleep; a concurrency
+ * slot frees in seconds, and the ladder's `2s..30s` sleeps burn the client's
+ * deadline against a SHARED plan that is simply busy right now (measured:
+ * attempt 3 dies to the 30 s fetch abort and surfaces as a synthesized
+ * connection 400, at which point the refusal's own body — the thing the
+ * cascade needs to skip on — no longer exists). Clone-and-read, like
+ * isQuotaWall: the caller still returns this Response, its body must stay
+ * unconsumed.
+ */
+export async function isConcurrencyRefusalResponse(response: Response): Promise<boolean> {
+  try {
+    // Bounded read, same discipline as isQuotaWall: nothing else bounds this on
+    // the OpenAI transport path (no AbortSignal there), and a body that simply
+    // never arrives must degrade to the ladder — measured: an unbounded
+    // clone().text() hung the transport suite's "body that never ARRIVES" pin.
+    // Shorter than the wall check's 2s because that check has already spent its
+    // budget on the same response; a 1302 body is a tiny JSON that rides the
+    // headers, so 300ms is ample and the worst case stays under any client deadline.
+    const body = await readBodyWithDeadline(response.clone(), CONCURRENCY_BODY_READ_MS);
+    if (body === null) return false; // body did not arrive — retry as before, never guess
+    return classifyConcurrencyRefusal(response.status, body);
+  } catch {
+    return false; // unreadable body — never guess, let the ladder retry as before
+  }
+}
+
+// ── Kill switch + busy-wait knob (both re-read per request) ────────────────────
+
+/** `CLAUDISH_FAILOVER_STEP_SKIP=0` restores today's behavior for the whole
+ * feature: no skip-advance, no bounded busy wait (the loop stops marking step
+ * attempts, so the limiter keeps its unbounded FIFO). Only an explicit "0"
+ * disarms — the same convention as every house kill switch. */
 export function stepSkipDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return (env.CLAUDISH_FAILOVER_STEP_SKIP || "").trim() === "0";
+}
+
+export const STEP_BUSY_WAIT_DEFAULT_MS = 2_000;
+
+/**
+ * `CLAUDISH_FAILOVER_STEP_BUSY_WAIT_MS` — how long a CASCADE STEP attempt
+ * waits for a concurrency slot before skipping forward (#431 AC3: "a few
+ * seconds at most"). `0` disables the bound (unbounded FIFO, today's
+ * behavior). Applies only to attempts the loop marked as cascade steps; the
+ * nominal path never reads it.
+ */
+export function readStepBusyWaitMs(env: NodeJS.ProcessEnv = process.env): number {
+  // CR minor: STRICT integer parse. `Number.parseInt("2s")` is 2 — two
+  // MILLISECONDS, not two seconds — so a unit-suffixed value silently armed a
+  // bound tighter than any real queue wait, and every marked attempt skipped.
+  // Reject anything that is not all digits, then clamp: an operator typing
+  // 300000 (minutes-as-milliseconds) should not get a five-minute client stall.
+  const raw = (env.CLAUDISH_FAILOVER_STEP_BUSY_WAIT_MS || "").trim();
+  if (!/^\d+$/.test(raw)) return STEP_BUSY_WAIT_DEFAULT_MS;
+  return Math.min(Number.parseInt(raw, 10), 60_000);
+}
+
+// ── Per-attempt busy budget, request-scoped ────────────────────────────────────
+
+/**
+ * The busy bound is REQUEST-scoped, not transport-scoped: the same cached
+ * handler serves nominal and step attempts, and AC3 pins "the nominal path
+ * keeps its current behavior" — an unbounded FIFO wait. So the cascade loop
+ * marks the Hono Context of a step attempt with the budget it wants, and
+ * ComposedHandler reads it at its `enqueueRequest` call. A WeakMap keyed by
+ * the context object: no leak across requests, no Hono Env typing, and an
+ * unmarked context (nominal, walk, non-cascade, tests) reads undefined —
+ * which the transports treat as "no bound".
+ */
+const busyBudgets = new WeakMap<object, number>();
+
+export function markCascadeStepAttempt(c: object, busyWaitMs: number): void {
+  if (busyWaitMs > 0) busyBudgets.set(c, busyWaitMs);
+  else busyBudgets.delete(c); // 0 = off — make the absence explicit
+}
+
+export function cascadeStepBusyWaitMs(c: object): number | undefined {
+  return busyBudgets.get(c);
+}
+
+// ── Step-eligibility marker, request-scoped (#679) ────────────────────────────
+
+/**
+ * "This attempt is a NON-LAST cascade step under live skip machinery" — set by
+ * the loop at the same site as the busy budget, but as its own predicate: the
+ * budget is cleared by `CLAUDISH_FAILOVER_STEP_BUSY_WAIT_MS=0` (an operator
+ * tuning the LIMITER wait), and that must not silently restore the ~5-minute
+ * patient backoff for a concurrency-refused step (#679 — the step's whole job
+ * is to yield in seconds so the successor serves).
+ *
+ * Distinct from the budget on purpose: `cascadeStepBusyWaitMs` answers "how
+ * long may the limiter hold this attempt", this answers "may the skip wires
+ * treat this attempt as a step". Nominal, last-step, keyless and non-cascade
+ * attempts are never eligible — their overload patience is the designed
+ * behavior and stays exactly as it is.
+ */
+const stepSkipEligibleContexts = new WeakSet<object>();
+
+export function markStepSkipEligible(c: object, on: boolean): void {
+  if (on) stepSkipEligibleContexts.add(c);
+  else stepSkipEligibleContexts.delete(c);
+}
+
+export function isStepSkipEligible(c: object): boolean {
+  return stepSkipEligibleContexts.has(c);
+}
+
+// ── #1111 × #1109 — the patience gate yields to the #781 walk ─────────────────
+
+/**
+ * Whether THIS attempt is the nominal of a walk-armed cascade — the one case
+ * where a plain 1302 must NOT enter composed-handler's patient backoff: the
+ * #781 walk (proxy-server, `isConcurrencyRefusalWalk`) reads a 429 plus the
+ * #679 annotation and diverts to the first servable step in seconds. Patience
+ * first would starve the walk of its trigger (~5 min), and the 529 the
+ * patience path converts to would defeat the walk's 429-reading predicate.
+ *
+ * The mark is STRUCTURAL (nominal attempt, steps exist, not the excluded
+ * native/keyless lanes) and deliberately reads no kill switch: with the walk
+ * switches off, K1302g's contract is the bare 429 again, so patience must
+ * stay out of the way there too. The paths the walk cannot take (no cascade,
+ * last rung, keyless, native) keep the #1111 patience + 529.
+ */
+const cascadeWalkEligibleContexts = new WeakSet<object>();
+
+export function markCascadeWalkEligible(c: object, on: boolean): void {
+  if (on) cascadeWalkEligibleContexts.add(c);
+  else cascadeWalkEligibleContexts.delete(c);
+}
+
+export function isCascadeWalkEligible(c: object): boolean {
+  return cascadeWalkEligibleContexts.has(c);
 }

@@ -14,6 +14,28 @@ import { log } from "../logger.js";
 import { type AdapterResult, BaseAPIFormat, matchesModelFamily } from "./base-api-format.js";
 import { type ReasoningCapability, lookupModel } from "./model-catalog.js";
 
+// CLAUDISH_GLM54_EFFORT pins the `reasoning_effort` GLM 5.4 receives on the
+// OpenAI wire, VERBATIM. Re-read per request, like the policy above.
+//
+// Probe of record (2026-11-28, gc@ Coding Plan, glm-5.4, stream:false, the
+// response's usage.completion_tokens_details.reasoning_tokens, n=4-7 per cell):
+//   no field / "max" / "high"  → same distribution (easy ~400-600, hard ~1 700-6 100)
+//   "medium"                   → easy ~100-320, hard ~1 000-1 550 (one call at 6 064:
+//                                a tier, not a cap)
+//   "low"                      → easy ~25-50,   hard ~600-2 200
+//   {"type":"disabled"}        → same as "low" (5.4 converts disabled to low)
+//   "bogus-level"              → same as no field (the endpoint validates nothing)
+// So "high" is the default tier on 5.4, and the earlier medium → "high"
+// mapping (a doc reading) reduced nothing. Unset / "off" = no pin.
+const GLM54_EFFORTS = new Set(["max", "high", "medium", "low"]);
+function readGlm54Effort(): string | null {
+  const raw = (process.env.CLAUDISH_GLM54_EFFORT || "").trim().toLowerCase();
+  if (!raw || raw === "off" || raw === "none" || raw === "passthrough") return null;
+  if (GLM54_EFFORTS.has(raw)) return raw;
+  log(`[GLMModelDialect] Unrecognized CLAUDISH_GLM54_EFFORT='${raw}', no effort pin`);
+  return null;
+}
+
 export class GLMModelDialect extends BaseAPIFormat {
   processTextContent(textContent: string, _accumulatedText: string): AdapterResult {
     return {
@@ -37,6 +59,13 @@ export class GLMModelDialect extends BaseAPIFormat {
    *
    * ## Why this is catalog-driven and not a name test
    *
+   * The switch's measured behaviour on this wire (main's probe of record):
+   *   thinking absent            → 200, out 37, reasoning 131 chars (thinks by default)
+   *   {"type":"enabled"}         → 200, out 41, reasoning 148 chars
+   *   {"type":"disabled"}        → 200, out  3, reasoning   0 chars — the switch works
+   *   enabled + budget_tokens    → 200, tolerated and ignored on GLM 5.3
+   *                                (this does not test GLM 5.4 reasoning_effort)
+   *
    * This used to gate the toggle on `/glm-4\.[56]/`, which was correct when
    * GLM-4.6 was the newest GLM and silently wrong from GLM-4.7 onward: every
    * later model failed the test, so its `thinking` object was STRIPPED and no
@@ -53,6 +82,24 @@ export class GLMModelDialect extends BaseAPIFormat {
   protected override applyNativeReasoning(request: any, originalRequest: any): any {
     const effort = this.resolveEffortLevel(originalRequest);
     const reasoning = this.lookupReasoningCapability();
+
+    // GLM 5.4 effort pin (see readGlm54Effort): OpenAI wire and glm-5.4 only;
+    // other models and the Anthropic wire are untouched. The pin is the
+    // operator's explicit tier, VERBATIM — it replaces the level the client
+    // asked for, and it is applied BEFORE the catalog's own clamp (the catalog
+    // may not publish 5.4's ladder at all). A client that explicitly asked
+    // for "disabled" is not overridden: that ask falls through to the path
+    // below, which deletes the depth knob with the off-switch.
+    const effortPin = this.modelId.toLowerCase() === "glm-5.4" ? readGlm54Effort() : null;
+    const clientDisabled = originalRequest?.thinking?.type === "disabled";
+    if (effortPin && !clientDisabled) {
+      request.thinking = { type: "enabled" };
+      request.reasoning_effort = effortPin;
+      log(
+        `[GLMModelDialect] GLM 5.4 effort pin ${effortPin} -> reasoning_effort for ${this.modelId} (CLAUDISH_GLM54_EFFORT)`
+      );
+      return request;
+    }
 
     if (effort && this.acceptsThinkingToggle(reasoning)) {
       // `meansReasoningOff`, not `effort === "none" || effort === "minimal"`.

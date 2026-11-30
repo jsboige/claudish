@@ -23,6 +23,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { Hono } from "hono";
+import { resolveModelDialect } from "../adapters/dialect-manager.js";
 import { OpenAIAPIFormat } from "../adapters/openai-api-format.js";
 import type { ProviderTransport } from "../providers/transport/types.js";
 import { ComposedHandler } from "./composed-handler.js";
@@ -72,12 +73,20 @@ async function run(
   opts?: {
     effortTarget?: "chat_template_kwargs.reasoning_effort";
     extraPayloadFields?: Record<string, unknown>;
+    model?: string;
+    /** replatform/v14: the Layer 2 dialect is supplied by the CALLER (it is a
+     *  profile decision — `options.dialect ?? MiniMax-by-vendor ?? Default`),
+     *  where main's constructor resolved it by model name. A test that pins
+     *  dialect BEHAVIOUR must therefore hand it in, exactly as a profile does. */
+    dialect?: boolean;
   }
 ): Promise<RunResult> {
   let wireBody: any;
-  const handler = new ComposedHandler(makeTransport(opts?.extraPayloadFields), MODEL, MODEL, 8472, {
-    adapter: new OpenAIAPIFormat(MODEL),
+  const model = opts?.model ?? MODEL;
+  const handler = new ComposedHandler(makeTransport(opts?.extraPayloadFields), model, model, 8472, {
+    adapter: new OpenAIAPIFormat(model),
     ...(opts?.effortTarget ? { effortTarget: opts.effortTarget } : {}),
+    ...(opts?.dialect ? { dialect: resolveModelDialect(model, "openai-sse") } : {}),
   });
   const app = new Hono();
   app.post("/v1/messages", async (c: any) => handler.handle(c, clientPayload));
@@ -117,6 +126,32 @@ const baseRequest = (effort?: string, thinking?: unknown): any => {
   if (thinking !== undefined) payload.thinking = thinking;
   return payload;
 };
+
+describe("ComposedHandler — GLM 5.4 effort pin", () => {
+  test("sends medium, verbatim, in the actual outbound body", async () => {
+    const previous = process.env.CLAUDISH_GLM54_EFFORT;
+    const previousThinking = process.env.CLAUDISH_GLM_THINKING;
+    process.env.CLAUDISH_GLM54_EFFORT = "medium";
+    delete process.env.CLAUDISH_GLM_THINKING;
+    try {
+      const request = { ...baseRequest("xhigh", { type: "adaptive" }), model: "glm-5.4" };
+      // `dialect: true` — see the option's note: v14 supplies the Layer 2
+      // dialect from the profile, so the GLM effort pin is only reachable when
+      // one is handed in. Resolution is by NAME here (the same manager
+      // `local-adapter` uses); no GLM profile supplies one today, which is
+      // recorded as an observed divergence in the #641 R1 PR body.
+      const { wireBody, resStatus } = await run(request, { model: "glm-5.4", dialect: true });
+      expect(resStatus).toBe(200);
+      expect(wireBody.reasoning_effort).toBe("medium");
+      expect(wireBody.thinking).toEqual({ type: "enabled" });
+    } finally {
+      if (previous === undefined) delete process.env.CLAUDISH_GLM54_EFFORT;
+      else process.env.CLAUDISH_GLM54_EFFORT = previous;
+      if (previousThinking === undefined) delete process.env.CLAUDISH_GLM_THINKING;
+      else process.env.CLAUDISH_GLM_THINKING = previousThinking;
+    }
+  });
+});
 
 describe("ComposedHandler — #667 effort mapping onto chat_template_kwargs.reasoning_effort", () => {
   test("AC1: without the option the client effort is dropped exactly as today (byte-identical path)", async () => {

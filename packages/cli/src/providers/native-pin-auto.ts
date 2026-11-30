@@ -187,10 +187,13 @@ export interface NativePinUpdate {
  * mechanism's business, and is left untouched.
  */
 export function pickNativePinUpdates(
-  configured: Partial<Record<NativeFamily, string | undefined>>,
+  configured: Partial<Record<NativeFamily, string | undefined>> | undefined,
   entries: SlimModelEntry[] | null
 ): NativePinUpdate[] {
-  if (!entries) return [];
+  // #1246 — an absent mapping is an empty decision, never a throw: this is the
+  // exact read that killed the standalone proxy (`configured[family]` on
+  // `undefined`, for a profile written without `models`).
+  if (!configured || !entries) return [];
   const updates: NativePinUpdate[] = [];
   for (const family of FAMILIES) {
     const raw = configured[family];
@@ -233,7 +236,7 @@ const defaultResolver = {
  * it. Returns a stop function.
  */
 export function startNativePinAutoWatch(
-  configured: Partial<Record<NativeFamily, string | undefined>>,
+  configured: Partial<Record<NativeFamily, string | undefined>> | undefined,
   opts: NativePinAutoWatchOptions = {}
 ): () => void {
   const notify = opts.notify ?? ((line: string) => process.stderr.write(`${line}\n`));
@@ -255,7 +258,19 @@ export function startNativePinAutoWatch(
       return; // catalog unreachable — keep configured, stay quiet
     }
     const auto = process.env.CLAUDISH_NATIVE_PIN_AUTO === "on"; // re-read per check
-    for (const u of pickNativePinUpdates(configured, getCatalogEntries())) {
+    let updates: NativePinUpdate[];
+    try {
+      updates = pickNativePinUpdates(configured, getCatalogEntries());
+    } catch (err) {
+      // #1246 — this runs under `void check(...)`: a throw here is an unhandled
+      // rejection, and the process goes with it, after it already answered
+      // /health. The evaluation is announced and the next tick still runs.
+      notify(
+        `[NativePin] check failed, keeping the configured pins: ${err instanceof Error ? err.message : String(err)}`
+      );
+      return;
+    }
+    for (const u of updates) {
       if (auto) {
         // The configured value never changes, so the update re-detects every
         // tick — announce the adoption only when the override actually moves.

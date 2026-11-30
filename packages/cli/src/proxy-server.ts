@@ -179,11 +179,25 @@ import {
 import { noteProxyKeyAuthentication } from "./handlers/shared/proxy-key-rotation.js";
 import { matchesProxyKey, resolveProxyKeys } from "./handlers/shared/proxy-keys.js";
 import { isContextOverflowError } from "./handlers/shared/request-shape.js";
+// #1128 — the concrete that served, published as `x-claudish-served-model`.
+// The handler records it on its own Response (composed-handler), the route
+// copies it onto the answer the client receives; unmarked responses
+// (synthetic answers, refusals, cascade-exhaustion errors) stay unmarked —
+// omitted, never guessed.
+import {
+  carryServedModelHeader,
+  withServedModelHeader,
+} from "./handlers/shared/served-model-header.js";
 import {
   encodeStepSkipHeader,
+  isConcurrencyRefusalWalk,
   readStepSkip,
   stepSkipDisabled,
 } from "./handlers/shared/step-skip.js";
+// #1214 — a provider 5xx RELAYED by the hub carries this marker, so a
+// relaying sidecar passes it through instead of reading it as the hub's own
+// death and replaying locally.
+import { carryUpstreamErrorMarker } from "./handlers/shared/upstream-error-marker.js";
 import type { ModelHandler } from "./handlers/types.js";
 import type { HookEngine } from "./hooks/engine.js";
 import { loadHooksOnce } from "./hooks/index.js";
@@ -240,6 +254,14 @@ import { closeAllEpisodes } from "./recovery/coordinator.js";
 import { redactExactValues, redactForClient } from "./redact.js";
 import { warmPricingCache } from "./services/pricing-cache.js";
 import type { ProxyServer } from "./types.js";
+// #1140 — /health names the running build so a relay verification artifact can
+// say WHICH code it probed (fleet-rollout rule: read from the live path, never
+// from the change's intent). Same value the CLI ships (version.ts is the
+// generate-version.ts output the release bumps in lockstep with
+// packages/cli/package.json — what CI publishes is what /health answers).
+// REVISION names the BUILD (the Dockerfile's CLAUDISH_REVISION arg); VERSION
+// cannot tell two fork images apart (no release bumps since 2026-05).
+import { REVISION, VERSION } from "./version.js";
 
 /**
  * Routing failures are TERMINAL — no provider can serve the request (missing
@@ -1717,7 +1739,19 @@ export async function createProxyServer(
         override && rule
           ? { step: rule.steps[override.stepIndex], stepIndex: override.stepIndex }
           : role && !keylessNative
-            ? resolveFailoverTargetForSession(role, sessionKey, bucket, skippedSteps, machineHeader)
+            ? resolveFailoverTargetForSession(
+                role,
+                sessionKey,
+                bucket,
+                skippedSteps,
+                machineHeader,
+                // #1150(b): an alias-only explicit pin (`mmc@MiniMax-M3.1-Flash`
+                // under `ROLE_MODELS minimax-m3:haiku`) is never diverted by a
+                // CONFIG ARM — walls still divert it, so the request keys on
+                // its real provider bucket. Undefined for every machine-blind
+                // caller: unchanged behavior.
+                requestedModel
+              )
             : { step: null as FailoverStep | null, stepIndex: -1 };
       const { stepIndex } = resolved;
       // #274: when this attempt serves a role-step's DELEGATION, the bookkeeping
@@ -2195,7 +2229,14 @@ export async function createProxyServer(
           // a property of `nominalBucketOfModel` and a future bucketing change
           // would reopen the path silently.
           !keylessNative &&
-          isOverloadWalkClass(response.status, errBody)
+          // #781: a plain 1302 (z.ai plan concurrency, "Rate limit reached for
+          // requests") matches none of isTransientOverload's words, so it
+          // used to surface bare and stop the client's turn. Same walk, same
+          // no-state contract; kill switch CLAUDISH_FAILOVER_1302_WALK=0.
+          // The class is read from the #679 annotation (the header is the one
+          // place the 1302 code survives the re-enveloping), never from the
+          // body — the body no longer carries `error.code` here.
+          (isOverloadWalkClass(response.status, errBody) || isConcurrencyRefusalWalk(response))
         ) {
           overloadWalked = true;
           // #348: the walk is a recovery attempt paid out of the client's
@@ -2445,6 +2486,40 @@ export async function createProxyServer(
                 const advanced = await attemptWalkStep(nextWalk);
                 if (advanced.served) return advanced.served;
               }
+            }
+            // #1124: the walk's step died QUOTA-class — its own plan is walled,
+            // and that fact belongs in the step's own record. The #299-B
+            // contract (a transient walk writes no state) is right for the
+            // TRANSPORT class it was drawn from, but a 402/429-that-names-a-wall
+            // is not transient: the step will answer the same wall on every
+            // re-pick, and nobody else records it — the walk deliberately
+            // doesn't, and the nominal's own cascade was never entered.
+            // Mark THE STEP (per-step backoff, concrete-bound #331) — never the
+            // nominal: no arm, no wall, no pin. W31 holds: no advance in THIS
+            // request; the NEXT one skips the benched rung. Kill switch
+            // CLAUDISH_FAILOVER_WALK_MARK=0 restores the stateless walk (read
+            // per request; a misclassification is then reversible without a
+            // redeploy). `walkMark: true` is what makes this bench OUTLIVE the
+            // nominal's recovery (#1124): without it the record is erased by
+            // the next nominal success — often seconds later — and every new
+            // burst re-pays this step.
+            if (
+              "status" in firstAttempt &&
+              isQuotaExhaustion(firstAttempt.status, firstAttempt.errBody) &&
+              (process.env.CLAUDISH_FAILOVER_WALK_MARK || "").trim() !== "0"
+            ) {
+              const walkWhy = `HTTP ${firstAttempt.status} (quota-class) from walk step ${walk.stepIndex} (${walk.concrete})`;
+              markStepFailed(
+                walkRole,
+                walk.stepIndex,
+                walkWhy,
+                parseResetAtFromBody(firstAttempt.errBody),
+                { concrete: walk.concrete, walkMark: true }
+              );
+              log(
+                `[Failover] WALK-MARK ${walkRole} step ${walk.stepIndex} (${walk.concrete}) quota-class ${firstAttempt.status}`,
+                true // forceConsole — countable marker (#1124)
+              );
             }
           }
           return response;
@@ -2776,6 +2851,15 @@ export async function createProxyServer(
         role,
         upstream,
         instanceId: getInstanceId(),
+        // #1140 — additive; nothing gates on it and older parsers ignore it.
+        version: VERSION,
+        // #1140 — the BUILD's git revision (Dockerfile ARG → generated
+        // version.ts). On this fork VERSION cannot tell two images apart (no
+        // release bumps; a thousand commits shipped as the same VERSION since
+        // 2026-05), so THIS is the field a fleet-rollout artifact reads to
+        // name the build it probed. "unknown" = built outside the arg-fed
+        // docker path.
+        revision: REVISION,
         // #306 — the drain reads THIS to confirm the proxy actually sees its
         // flag (drain home vs container mount can differ; a VM clock skew can
         // expire a fresh flag). The reason, never the flag content.
@@ -3266,7 +3350,14 @@ export async function createProxyServer(
       // Hono's error handler instead. That is how connect failures bypassed
       // every message we build here.
       try {
-        const response = await handleWithCascade(c, body, body.model, requestBucket);
+        // #1128: apply the served-model header right after the cascade, before
+        // the notices — every downstream rebuild copies existing headers, so
+        // an early set survives to the wire. Unmarked responses (synthetic
+        // answers, refusals, cascade-exhaustion errors) return untouched:
+        // omitted, never guessed.
+        const response = withServedModelHeader(
+          await handleWithCascade(c, body, body.model, requestBucket)
+        );
         // Inject onset/recovery notices: in-content on this ingress (the
         // Claude Code agent loop), response header on /v1/chat/completions
         // (#229). The wrap never throws — a thrown error would turn a working
@@ -3498,7 +3589,9 @@ export async function createProxyServer(
       // response header, NOT the content, so an empty model output stays
       // visibly empty instead of being masked by the notice-as-answer. The
       // wrap never throws.
-      let response = await handleWithCascade(c, anthropicBody, anthropicBody.model, openaiBucket);
+      let response = withServedModelHeader(
+        await handleWithCascade(c, anthropicBody, anthropicBody.model, openaiBucket)
+      );
       response = await applyFailoverNotices(
         response,
         openaiRole,
@@ -3528,7 +3621,13 @@ export async function createProxyServer(
             code: anthropicErr.code ?? null,
           },
         };
-        return c.json(oaiErr, response.status as any);
+        // #1213 — this rebuild drops the hub's response headers, and the
+        // upstream-error marker is one of them. A relay is path-aware: a
+        // sidecar forwards /v1/chat/completions to this route, and without the
+        // marker on the translated error it reads a plain 5xx — the hub's own
+        // death — and replays locally (sk-agent and nb_coder ride this ingress).
+        // The same carry as the notice and the served-model header below.
+        return carryUpstreamErrorMarker(response, c.json(oaiErr, response.status as any));
       }
 
       if (wantsStream) {
@@ -3536,17 +3635,25 @@ export async function createProxyServer(
         // scratch, which is where the notice header set above used to die —
         // consumed (dedup + recovery-budget side effects) then never
         // delivered.
-        return carryNoticeHeader(
+        // #1128: the served-model header dies at the same seam — carried the
+        // same way (carryServedModelHeader), around the notice carry.
+        return carryServedModelHeader(
           response,
-          createOpenAIChatStreamFromAnthropic(response, anthropicBody.model)
+          carryNoticeHeader(
+            response,
+            createOpenAIChatStreamFromAnthropic(response, anthropicBody.model)
+          )
         );
       }
       const message = await response.json();
-      return carryNoticeHeader(
+      return carryServedModelHeader(
         response,
-        c.json(anthropicMessageToChatCompletion(message, anthropicBody.model), {
-          headers: { "Content-Type": "application/json" },
-        })
+        carryNoticeHeader(
+          response,
+          c.json(anthropicMessageToChatCompletion(message, anthropicBody.model), {
+            headers: { "Content-Type": "application/json" },
+          })
+        )
       );
     } catch (e) {
       log(`[Proxy] /v1/chat/completions error: ${e}`);

@@ -177,6 +177,19 @@ interface StepFailure {
    * concrete — the pre-#331 shape — keeps the freeze; conservative). Every
    * proxy-side mark carries it since #331, the #263 revisit re-mark included. */
   concrete?: string;
+  /** #1124: this bench was placed by WALK-MARK — a step's OWN plan wall, met
+   * during the one-shot overload/1302 walk while the NOMINAL sat healthy. The
+   * nominal's next success says nothing about that other meter, so the record
+   * SURVIVES `resetAllStepFailures` while its TTL still binds. Until this flag
+   * it did not: every nominal success erased it, often seconds after it was
+   * written, and the next walk re-paid the dead round-trip (hub 27/11: Kimi's
+   * and Qwen's refusals tracked GLM's 1302 volume hour by hour, and fell to a
+   * handful only while the glm bucket itself was walled, so that the reset was
+   * withheld). Absent = an ordinary mark (armed cascade, step advance), reset
+   * on nominal recovery exactly as before (#91/#294). The record is replaced
+   * whole on each mark, so the flag always describes the most recent death: an
+   * armed death of the same step rewrites it without the flag. */
+  walkMark?: true;
 }
 
 interface RecoveryState {
@@ -439,6 +452,16 @@ function splitSteps(raw: string): string[] {
     .filter(Boolean);
 }
 
+/** Split CLAUDISH_FAILOVER_<ROLE>_NOTE POSITIONALLY, like `_RESET`: a note
+ * belongs to one step, and most steps carry none, so an empty entry is a
+ * placeholder, never noise. `>Note for step 1` and `a>>c` must keep their
+ * holes — filtering them (splitSteps) shifted every later note onto the wrong
+ * step: `a>>c` displayed step 2's note on step 1. An empty entry reads as "no
+ * note" at its own position. */
+function splitStepNotes(raw: string): string[] {
+  return raw.split(">").map((s) => s.trim());
+}
+
 /** #274: parse a `role:<r>` step reference. Returns the role when the raw step
  * is exactly that form (case-insensitive, trimmed); undefined otherwise — a
  * model target must never be misparsed as a delegation (models can contain
@@ -535,7 +558,7 @@ function loadRules(env: NodeJS.ProcessEnv): Map<FailoverRole, FailoverRule> {
     const key = `CLAUDISH_FAILOVER_${role.toUpperCase()}`;
     const labels = splitSteps(env[`${key}_LABEL`] || "");
     const directions = splitSteps(env[`${key}_DIRECTION`] || "");
-    const notes = splitSteps(env[`${key}_NOTE`] || "");
+    const notes = splitStepNotes(env[`${key}_NOTE`] || "");
     const resets = parseStepResets(env[`${key}_RESET`], targets.length, role);
     if (labels.length !== 0 && labels.length !== targets.length) {
       logStderr(
@@ -846,6 +869,19 @@ export function areFailoverRulesLoaded(): boolean {
 }
 
 /**
+ * The role keyword inside a client name, if any — the four words Claude Code
+ * speaks in ("claude-opus-5", "claude-3-5-haiku-…"). Shared by the classifier
+ * and the #1150(b) pin test so the two can never drift on what a keyword is.
+ */
+function roleKeywordOf(m: string): FailoverRole | null {
+  if (m.includes("opus")) return "opus";
+  if (m.includes("sonnet")) return "sonnet";
+  if (m.includes("haiku")) return "haiku";
+  if (m.includes("fable")) return "fable";
+  return null;
+}
+
+/**
  * Which role a client-requested model name belongs to. Substring on the CLIENT name
  * (Claude Code speaks in roles: "claude-opus-5", "claude-3-5-haiku-…") even when the
  * proxy serves something else. Single definition so the routing hook and the auto-arm
@@ -853,16 +889,46 @@ export function areFailoverRulesLoaded(): boolean {
  */
 export function roleFromModelName(model: string | undefined): FailoverRole | null {
   const m = (model || "").toLowerCase();
-  if (m.includes("opus")) return "opus";
-  if (m.includes("sonnet")) return "sonnet";
-  if (m.includes("haiku")) return "haiku";
-  if (m.includes("fable")) return "fable";
+  const keyword = roleKeywordOf(m);
+  if (keyword) return keyword;
   // Fall back to deployment-specific aliases: a client that names the nominal
   // model directly ("glm-5.2") instead of a role keyword must still be cascaded.
   for (const alias of roleAliases) {
     if (m.includes(alias.pattern)) return alias.role;
   }
   return null;
+}
+
+/**
+ * #1150(b): an explicit `provider@model` pin whose role would come only from a
+ * CLAUDISH_FAILOVER_ROLE_MODELS alias — never from a role keyword. A config-arm
+ * (`CLAUDISH_FAILOVER_ACTIVE`) never diverts such a request: an arm is an
+ * operator's decision about a role, a pin is a client's decision about a model
+ * (measured 20/11: nb_coder pinning `mmc@MiniMax-M3.1-Flash` was diverted by
+ * `haiku@myia-po-2028` to the haiku cascade for 12/12 requests). The
+ * bucket-wall protection (#275) is untouched — a pin keeps its cascade while
+ * its own provider bucket is walled. An explicit id that ALSO names a role
+ * keyword (`or@anthropic/claude-sonnet-…`) is out of scope (#1150): not an
+ * alias-only pin, current behavior. Three measured zeros (po-2027 seat,
+ * off-site archives, hub census 9 557) say no live traffic relies on the arm
+ * side today; the wall side is what aliases exist for.
+ *
+ * Known boundary (review c.7076134370, left as-is): under a ROLE-WIDE arm
+ * (`ACTIVE=haiku`, no machine), a session that first sends the bare alias
+ * name is diverted and dwell-pinned on the role's bucket — which, role-wide,
+ * is the same bucket the pin's own provider walls key on — and a later
+ * explicit pin in that session gets the arm's dwell pin served back: the
+ * dwell HOLD branch does not re-read isFailoverActive. No measured traffic
+ * mixes the two spellings in one session under one role, and no role-wide
+ * arm is used on the fleet today. Machine-scoped arms do not share this:
+ * their pin lives in `machine:<name>`, a foreign bucket for the pin request
+ * (pinned by route test R1 in proxy-server-machine-arm-route.test.ts).
+ */
+export function aliasOnlyExplicitPin(model: string | undefined | null): boolean {
+  if (!model) return false;
+  const parsed = parseModelSpec(model.trim());
+  if (!parsed.isExplicitProvider) return false;
+  return roleKeywordOf(model.toLowerCase()) === null;
 }
 
 /** The configured cascade for a role, armed or not. */
@@ -1222,13 +1288,17 @@ function stepFailuresFor(role: FailoverRole): StepFailure[] {
  * It refreshes the record but keeps the count. Measured on the hub 20/10 00:19Z:
  * Kimi (haiku[1]) went count 2 → 4, i.e. a 4 h bench, within one second. A mark
  * on a probeable step (bench elapsed — the re-probe failed) or on a different
- * concrete (a role-step whose delegation moved) is a new episode and escalates. */
+ * concrete (a role-step whose delegation moved) is a new episode and escalates.
+ *
+ * `opts.walkMark` (#1124): the mark was placed by the one-shot walk's WALK-MARK
+ * site — the step's own plan wall, met while the nominal was healthy. Only that
+ * site sets it; such a record outlives the nominal's recovery (`StepFailure`). */
 export function markStepFailed(
   role: FailoverRole,
   idx: number,
   reason: string,
   bodyResetAt?: Date,
-  opts?: { nonQuota?: boolean; concrete?: string }
+  opts?: { nonQuota?: boolean; concrete?: string; walkMark?: boolean }
 ): void {
   const rule = rules.get(role);
   if (!rule || idx < 0 || idx >= rule.steps.length) return;
@@ -1237,6 +1307,7 @@ export function markStepFailed(
   const resetAt = bodyResetAt ?? rule.steps[idx].resetAt;
   const nonQuota = opts?.nonQuota === true;
   const concrete = opts?.concrete;
+  const walkMark = opts?.walkMark === true;
   // #553 defect 2: the short ladder applies to a step declared `!own` — and only to
   // a NON-QUOTA death. An own step that answers a quota-shaped refusal is marked on
   // the default ladder (pin 2): a declaration never overrules the classifier.
@@ -1251,6 +1322,7 @@ export function markStepFailed(
     ...(nonQuota ? { nonQuota: true } : {}),
     ...(own ? { own: true } : {}),
     ...(concrete !== undefined ? { concrete } : {}),
+    ...(walkMark ? { walkMark: true } : {}),
   };
   // #619: a new mark voids the step's recovery stamp — the grace must restart
   // from the step's next verified success, never age through a bench.
@@ -1279,9 +1351,36 @@ export function resetStepSuccess(role: FailoverRole, idx: number): void {
   if (!stepRecoveredAt.has(recKey)) stepRecoveredAt.set(recKey, Date.now());
 }
 
-/** Clear ALL step failures for a role — used when the nominal itself recovers. */
+/** Clear ALL step failures for a role — used when the nominal itself recovers.
+ *
+ * #1124: ONE exception. A record placed by WALK-MARK (`walkMark`) describes the
+ * STEP's own plan wall, read while the nominal was healthy — the nominal's
+ * recovery is no evidence about that other meter. Erasing it made the bench
+ * live only until the next nominal success (seconds on a busy hub), so every
+ * new 1302 burst re-paid the dead round-trip. Such a record is kept while its
+ * TTL still binds and dropped once it has expired, like any other. Every other
+ * record keeps today's reset, so the #91/#294 recovery semantics are
+ * untouched: an armed episode's marks go when the nominal is back.
+ *
+ * Deliberately `isStepTtlFailed`, not `stepTtlBinds`: the latter re-resolves a
+ * role-step's delegation, and this runs on the nominal's success path, where
+ * nothing may arm. Keeping a role-step's record a little longer than its
+ * delegation would bind is inert — both readers (`resolveSkippingFailed`,
+ * `resolveTransientStep`) still adjudicate through `stepTtlBinds`. */
 export function resetAllStepFailures(role: FailoverRole): void {
-  stepFailures.delete(role);
+  const arr = stepFailures.get(role);
+  if (!arr) return;
+  const steps = rules.get(role)?.steps;
+  const kept = arr.map((f, i) =>
+    f.walkMark === true && isStepTtlFailed(f, steps?.[i])
+      ? f
+      : { count: 0, lastFailure: new Date(0) }
+  );
+  if (!kept.some((f) => f.count > 0)) {
+    stepFailures.delete(role);
+    return;
+  }
+  stepFailures.set(role, kept);
 }
 
 /**
@@ -1391,10 +1490,20 @@ export function resolveFailoverTarget(
    * for this machine. Machine-blind callers (canary, notices, banner) keep
    * the global walk.
    */
-  machine?: string | null
+  machine?: string | null,
+  /**
+   * #1150(b): the model id the CLIENT asked for, when the caller knows it. An
+   * alias-only explicit pin (`mmc@MiniMax-M3.1-Flash` under
+   * `ROLE_MODELS minimax-m3:haiku`) is never diverted by a config-arm — walls
+   * still divert it, so the request keys on its real provider bucket and walks
+   * the role's cascade only while that bucket is walled. Undefined for every
+   * machine-blind/aggregate caller: unchanged behavior.
+   */
+  requestedModel?: string | null
 ): { step: FailoverStep | null; stepIndex: number } {
   const rule = rules.get(role);
-  if (!rule || !isFailoverActive(role, bucket)) return { step: null, stepIndex: -1 };
+  const armExempt = requestedModel != null && aliasOnlyExplicitPin(requestedModel);
+  if (!rule || !isFailoverActive(role, bucket, armExempt)) return { step: null, stepIndex: -1 };
   const excluded = excludedStepsForMachine(role, machine);
   const resolved = resolveSkippingFailed(role, rule, mergeSkips(skipSteps, excluded), excluded);
   if (resolved.stepIndex >= 0 && bucket !== undefined) {
@@ -1604,14 +1713,20 @@ export function resolveFailoverTargetForSession(
   /** #693: the request's X-Claudish-Machine — its config-declared step
    * exclusions apply to the walk, to pin holds, and to #619 recovery yields
    * alike (a recovered step this machine may not serve is not news for it). */
-  machine?: string | null
+  machine?: string | null,
+  /** #1150(b): the client-requested model id — threaded to the underlying
+   * resolveFailoverTarget so an alias-only explicit pin is never diverted by a
+   * config-arm on this path either (the dwell pins a WALL wrote are legitimate
+   * protection and hold unchanged). */
+  requestedModel?: string | null
 ): { step: FailoverStep | null; stepIndex: number } {
   const rule = rules.get(role);
   if (!rule) return { step: null, stepIndex: -1 };
   const excluded = excludedStepsForMachine(role, machine);
   const effSkips = mergeSkips(skipSteps, excluded);
   const dwell = sessionDwellMs;
-  if (!sessionKey || dwell <= 0) return resolveFailoverTarget(role, bucket, effSkips, machine);
+  if (!sessionKey || dwell <= 0)
+    return resolveFailoverTarget(role, bucket, effSkips, machine, requestedModel);
 
   const now = Date.now();
   const pins = dwellPins.get(role);
@@ -1742,7 +1857,7 @@ export function resolveFailoverTargetForSession(
     } // end of the non-skipped pin branch (#431 else)
   }
 
-  const resolved = resolveFailoverTarget(role, bucket, effSkips, machine);
+  const resolved = resolveFailoverTarget(role, bucket, effSkips, machine, requestedModel);
   if (pinnedDiedNonQuota) {
     // #276: yield WITHOUT re-pinning. The tombstone keeps the sibling resolution
     // of this same cascade attempt (the loop resolves twice per attempt) from
@@ -2025,8 +2140,16 @@ export function isBucketWalled(bucket: string): boolean {
  * Without `bucket` (banner, health, tests): any wall or role-wide config-arm of
  * the role diverts — a machine arm never does, it concerns one machine's requests.
  */
-export function isFailoverActive(role: FailoverRole, bucket?: string): boolean {
-  if (configArmHolding(role, bucket)) return true;
+export function isFailoverActive(
+  role: FailoverRole,
+  bucket?: string,
+  /** #1150(b): true for a request whose model is an alias-only explicit pin —
+   * the config-arm branch is skipped, walls still divert. Undefined for every
+   * aggregate reader (banner, health, notices, state machines): they speak
+   * about the role, not about one request's spelling. */
+  armExempt?: boolean
+): boolean {
+  if (!armExempt && configArmHolding(role, bucket)) return true;
   if (bucket !== undefined)
     return isBucketWalled(bucket) || isBucketWalled(LEGACY_ROLE_WIDE_BUCKET);
   if (isBucketWalled(LEGACY_ROLE_WIDE_BUCKET)) return true;
@@ -2044,8 +2167,14 @@ export function isFailoverActive(role: FailoverRole, bucket?: string): boolean {
  */
 export function machineArmBucket(
   role: FailoverRole,
-  machine: string | null | undefined
+  machine: string | null | undefined,
+  /** #1150(b): the model id the CLIENT asked for. An alias-only explicit pin
+   * gets no machine-arm bucket on two counts: the arm must not divert it, and
+   * keying it on `machine:<name>` would hide its real provider bucket from
+   * the walls — the protection a pin keeps. */
+  requestedModel?: string | null
 ): string | undefined {
+  if (requestedModel != null && aliasOnlyExplicitPin(requestedModel)) return undefined;
   const m = (machine || "").trim().toLowerCase();
   if (!m || !configArmedMachines.get(role)?.has(m)) return undefined;
   return `${MACHINE_BUCKET_PREFIX}${m}`;

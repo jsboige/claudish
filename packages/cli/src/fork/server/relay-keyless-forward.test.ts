@@ -95,10 +95,14 @@ interface Seen {
 }
 let seen: Seen[] = [];
 
-// node:http, not Bun.serve: the proxy itself listens through @hono/node-server,
-// so the stub speaks the same server stack, and `Bun.serve` rejects a Response
-// it did not construct ("Expected a Response object, but received '_Response'")
-// with the test file's Response — noise that would mask a real server error.
+// node:http, not Bun.serve, for the stub hub. On v14 the PROXY listens through
+// Bun.serve (`proxy-server.ts`, the G2 port); this comment used to say
+// @hono/node-server and that is no longer true of either side. Raw node:http is
+// also the one server kind that swaps no globals: `@hono/node-server`'s serve()
+// replaces globalThis.Response/Request, which leaves every later Bun.serve in
+// the same bun process unreachable ("Welcome to Bun! …") — see
+// test-support/node-server-realm.ts and the #1268 pin, measured on
+// `hermetic · macOS 3/3` 2026-11-30 where it took THIS file's F1-F4 down.
 let hub: import("node:http").Server | null = null;
 let sidecar: ProxyServer | null = null;
 

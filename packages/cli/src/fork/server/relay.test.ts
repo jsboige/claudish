@@ -5,7 +5,9 @@ import {
   NOTICE_HEADER,
   noticeToHeaderValue,
 } from "../../handlers/shared/failover-stream-notice.js";
+import { SERVED_MODEL_HEADER } from "../../handlers/shared/served-model-header.js";
 import { getInstanceId } from "../../instance-id.js";
+import { requestNumberFor } from "../middleware/request-logger.js";
 import {
   FORWARD_HEADERS_TIMEOUT_MS,
   MAX_FORWARD_HEADERS_TIMEOUT_MS,
@@ -555,6 +557,200 @@ describe("forwardToUpstream — failover hysteresis (FAIL path)", () => {
     const r = await forwardToUpstream(mockForwardContext({}), { model: "m", stream: false }, state);
     expect(r).toBeNull(); // still the local-replay fallthrough
     expect(state.consecutiveFail).toBe(1); // still a markFail
+  });
+
+  // ── #1213: a provider 5xx RELAYED by a live hub, marked ───────────────────
+  // Measured on myia-po-2028, 2026-11-26: one model's provider front answering
+  // 502 while the hub served every other role. The hub relays the provider's
+  // status as its own, and the relay read each one as a hub death — 32 local
+  // replays against the SAME dead provider (one client attempt = about 22 s at
+  // the hub + about 21 s on the replay), and two in a row flipped the whole
+  // seat AUTONOMOUS for 66.7 s. Same family as the 529 (#299 A) and the marked
+  // drain-freeze 503 (#318): the hub spoke, so it is liveness evidence.
+  const UPSTREAM_502_BODY = JSON.stringify({
+    type: "error",
+    error: {
+      type: "api_error",
+      message:
+        "<!DOCTYPE html … 502 - Web server received an invalid response while acting as a gateway or proxy server …",
+    },
+  });
+  const UPSTREAM_502_HEADERS = {
+    "content-type": "application/json",
+    "x-claudish-upstream-error": "1",
+  };
+
+  it("a MARKED 502 is PASSED THROUGH (non-streaming request) — client gets 502 + body + marker, no markFail, no local replay (#1213)", async () => {
+    fetchImpl = async () =>
+      new Response(UPSTREAM_502_BODY, { status: 502, headers: UPSTREAM_502_HEADERS });
+    const state = deadState();
+    const r = await forwardToUpstream(mockForwardContext({}), { model: "m", stream: false }, state);
+    expect(r).not.toBeNull(); // non-null ⇒ forwarded to the client; null is the local-replay fallthrough
+    expect(r!.status).toBe(502);
+    expect(await r!.text()).toBe(UPSTREAM_502_BODY);
+    // The marker survives the hop (the #318 review rule): in a chain A→B→hub,
+    // this response is what relay A receives, and A is itself a relay.
+    expect(r!.headers.get("x-claudish-upstream-error")).toBe("1");
+    expect(state.consecutiveFail).toBe(0);
+    expect(state.alive).toBe(true);
+  });
+
+  it("a MARKED 502 passes through for a STREAMING request too, and two keep the relay NOMINAL (#1213 — the measured incident)", async () => {
+    fetchImpl = async () =>
+      new Response(UPSTREAM_502_BODY, { status: 502, headers: UPSTREAM_502_HEADERS });
+    const state = deadState();
+    const r1 = await forwardToUpstream(mockForwardContext({}), { model: "m", stream: true }, state);
+    const r2 = await forwardToUpstream(mockForwardContext({}), { model: "m", stream: true }, state);
+    for (const r of [r1, r2]) {
+      expect(r).not.toBeNull();
+      expect(r!.status).toBe(502);
+      expect(await r!.text()).toBe(UPSTREAM_502_BODY);
+      expect(r!.headers.get("x-claudish-upstream-error")).toBe("1");
+    }
+    expect(state.consecutiveFail).toBe(0); // a relayed provider error never fed the hysteresis
+    expect(state.alive).toBe(true); // still NOMINAL after two consecutive marked 502s
+  });
+
+  it("a MARKED 5xx RESETS an existing failure streak — the hub answered (#1213)", async () => {
+    fetchImpl = async () =>
+      new Response(UPSTREAM_502_BODY, { status: 502, headers: UPSTREAM_502_HEADERS });
+    const state = deadState();
+    state.consecutiveFail = 1; // one prior genuine failure
+    const r = await forwardToUpstream(mockForwardContext({}), { model: "m" }, state);
+    expect(r).not.toBeNull();
+    expect(state.consecutiveFail).toBe(0);
+    expect(state.alive).toBe(true);
+  });
+
+  it("an UNMARKED 502 keeps the fallthrough — the pre-#1213 behaviour, i.e. an old hub without the marker (#1213 control)", async () => {
+    fetchImpl = async () =>
+      new Response(UPSTREAM_502_BODY, {
+        status: 502,
+        headers: { "content-type": "application/json" },
+      });
+    const state = deadState();
+    const r = await forwardToUpstream(mockForwardContext({}), { model: "m", stream: false }, state);
+    expect(r).toBeNull(); // still the local-replay fallthrough
+    expect(state.consecutiveFail).toBe(1); // still a markFail
+  });
+
+  it("marked, then unmarked: the marked 502 never fed the streak, so ONE unmarked failure does not flip (#1213)", async () => {
+    const state = deadState();
+    fetchImpl = async () =>
+      new Response(UPSTREAM_502_BODY, { status: 502, headers: UPSTREAM_502_HEADERS });
+    const r1 = await forwardToUpstream(mockForwardContext({}), { model: "m" }, state);
+    expect(r1).not.toBeNull();
+    expect(state.consecutiveFail).toBe(0);
+    fetchImpl = async () =>
+      new Response(UPSTREAM_502_BODY, {
+        status: 502,
+        headers: { "content-type": "application/json" },
+      });
+    const r2 = await forwardToUpstream(mockForwardContext({}), { model: "m" }, state);
+    expect(r2).toBeNull();
+    expect(state.consecutiveFail).toBe(1); // the hub's OWN failure still counts
+    expect(state.alive).toBe(true); // …but the marked one did not bring it to the threshold
+  });
+
+  it("every marked 5xx status passes through — the marker, not one status, is the discriminator (#1213)", async () => {
+    for (const status of [500, 502, 503, 504]) {
+      const state = deadState();
+      fetchImpl = async () =>
+        new Response(UPSTREAM_502_BODY, { status, headers: UPSTREAM_502_HEADERS });
+      const r = await forwardToUpstream(mockForwardContext({}), { model: "m" }, state);
+      expect(r).not.toBeNull();
+      expect(r!.status).toBe(status);
+      expect(r!.headers.get("x-claudish-upstream-error")).toBe("1");
+      expect(state.consecutiveFail).toBe(0);
+    }
+  });
+
+  it("a WRONG marker value on a 502 is inert — fallthrough, and the foreign value is not relayed as if it were ours (#1213)", async () => {
+    fetchImpl = async () =>
+      new Response(UPSTREAM_502_BODY, {
+        status: 502,
+        headers: { "content-type": "application/json", "x-claudish-upstream-error": "true" },
+      });
+    const state = deadState();
+    const r = await forwardToUpstream(mockForwardContext({}), { model: "m", stream: false }, state);
+    expect(r).toBeNull();
+    expect(state.consecutiveFail).toBe(1);
+  });
+
+  it("a value that is not ours is never relayed as if it were: a passed-through 529 carrying a foreign header loses it (#1213)", async () => {
+    fetchImpl = async () =>
+      new Response(OVERLOAD_529_BODY, {
+        status: 529,
+        headers: { "content-type": "application/json", "x-claudish-upstream-error": "forged" },
+      });
+    const state = deadState();
+    const r = await forwardToUpstream(mockForwardContext({}), { model: "m", stream: false }, state);
+    expect(r!.status).toBe(529);
+    // The rebuild carries the marker in its honoured form ONLY (5xx + our exact
+    // value): a relay must not become the speaker of someone else's string.
+    expect(r!.headers.get("x-claudish-upstream-error")).toBeNull();
+    expect(state.consecutiveFail).toBe(0);
+  });
+
+  it("a MARKED 502 writes exactly ONE countable line — the instrument that counts pass-throughs (#1213)", async () => {
+    const realConsoleLog = console.log;
+    const lines: string[] = [];
+    console.log = ((m: unknown) => {
+      lines.push(String(m));
+    }) as typeof console.log;
+    try {
+      fetchImpl = async () =>
+        new Response(UPSTREAM_502_BODY, { status: 502, headers: UPSTREAM_502_HEADERS });
+      await forwardToUpstream(mockForwardContext({}), { model: "m", stream: false }, deadState());
+    } finally {
+      console.log = realConsoleLog;
+    }
+    const own = lines.filter((l) => l.includes("#1213"));
+    expect(own.length).toBe(1);
+    expect(own[0]).toContain("hub HTTP 502");
+    expect(own[0]).toContain("upstream error relayed by a live hub, marked");
+    expect(own[0]).toContain("passed through to client, no local replay");
+    // …and never the fallthrough line this one replaces.
+    expect(lines.some((l) => l.includes("served LOCALLY"))).toBe(false);
+  });
+
+  it("POSITIVE CONTROL — an UNMARKED 502 writes the fallthrough line and NO #1213 line (the instrument discriminates)", async () => {
+    const realConsoleLog = console.log;
+    const lines: string[] = [];
+    console.log = ((m: unknown) => {
+      lines.push(String(m));
+    }) as typeof console.log;
+    try {
+      fetchImpl = async () =>
+        new Response(UPSTREAM_502_BODY, {
+          status: 502,
+          headers: { "content-type": "application/json" },
+        });
+      await forwardToUpstream(mockForwardContext({}), { model: "m", stream: false }, deadState());
+    } finally {
+      console.log = realConsoleLog;
+    }
+    expect(lines.some((l) => l.includes("#1213"))).toBe(false);
+    expect(lines.some((l) => l.includes("hub HTTP 502") && l.includes("served LOCALLY"))).toBe(
+      true
+    );
+  });
+
+  it("a 4xx carrying the header stays on its ordinary 4xx path — passed through, unmarked, streak reset (#1213)", async () => {
+    fetchImpl = async () =>
+      new Response(
+        JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "bad" } }),
+        {
+          status: 400,
+          headers: { "content-type": "application/json", "x-claudish-upstream-error": "1" },
+        }
+      );
+    const state = deadState();
+    const r = await forwardToUpstream(mockForwardContext({}), { model: "m", stream: false }, state);
+    expect(r).not.toBeNull();
+    expect(r!.status).toBe(400);
+    expect(r!.headers.get("x-claudish-upstream-error")).toBeNull(); // the hub marks 5xx only
+    expect(state.consecutiveFail).toBe(0);
   });
 
   it("success resets the failure streak", async () => {
@@ -1942,6 +2138,91 @@ describe("#229 — relay carries the failover-notice header across both branches
   });
 });
 
+// ── #1128: the relay must not be where the hub's served-model header dies ────
+// Same two branches as #229 above: a NOMINAL sidecar relays the hub's concrete
+// verbatim (AC3); an AUTONOMOUS one runs the local pipeline and sets its own —
+// nothing to test here for that branch. The hub's value is opaque to the relay
+// (a routing-table id), carried byte-for-byte.
+
+describe("#1128 — relay carries the served-model header across both branches", () => {
+  function openAIContext(): any {
+    const c = mockForwardContext({ "x-claudish-machine": "myia-po-2024" });
+    (c.req as any).path = "/v1/chat/completions";
+    return c;
+  }
+
+  it("non-stream branch: the buffered rebuild keeps the hub-set served-model header", async () => {
+    fetchImpl = async () =>
+      new Response(
+        JSON.stringify({ id: "x", choices: [{ message: { role: "assistant", content: "hi" } }] }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            [SERVED_MODEL_HEADER]: "hub-served-concrete",
+          },
+        }
+      );
+    const state = createRelayState({ upstream: "http://hub:3000" });
+
+    const out = await forwardToUpstream(
+      openAIContext(),
+      { model: "glm-5.2", stream: false, messages: [] },
+      state
+    );
+
+    expect(out).not.toBeNull();
+    expect(out!.headers.get(SERVED_MODEL_HEADER)).toBe("hub-served-concrete");
+    const body: any = await out!.json();
+    expect(body.choices[0].message.content).toBe("hi"); // body intact under the header
+  });
+
+  it("stream branch: the passthrough rebuild keeps the hub-set served-model header", async () => {
+    const sse = [
+      `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { content: [] } })}\n\n`,
+      `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "hi" } })}\n\n`,
+      `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+    ].join("");
+    const hub = sseResponse(sse);
+    const headers = new Headers(hub.headers);
+    headers.set(SERVED_MODEL_HEADER, "hub-served-concrete");
+    fetchImpl = async () => new Response(hub.body, { status: hub.status, headers });
+    const state = createRelayState({ upstream: "http://hub:3000" });
+
+    const out = await forwardToUpstream(
+      openAIContext(),
+      { model: "glm-5.2", stream: true, messages: [] },
+      state
+    );
+
+    expect(out).not.toBeNull();
+    expect(out!.headers.get(SERVED_MODEL_HEADER)).toBe("hub-served-concrete");
+    const text = await out!.text();
+    expect(text).toContain("message_stop"); // stream passthrough intact under the header
+  });
+
+  it("no hub value (the omission case): nothing is invented on either branch", async () => {
+    fetchImpl = async () =>
+      new Response(
+        JSON.stringify({ id: "x", choices: [{ message: { role: "assistant", content: "hi" } }] }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }
+      );
+    const state = createRelayState({ upstream: "http://hub:3000" });
+
+    const out = await forwardToUpstream(
+      openAIContext(),
+      { model: "glm-5.2", stream: false, messages: [] },
+      state
+    );
+
+    expect(out).not.toBeNull();
+    expect(out!.headers.get(SERVED_MODEL_HEADER)).toBeNull(); // omitted, never guessed
+  });
+});
+
 describe("#279a — deep-probe overlap guard (proberTick)", () => {
   it("two concurrent ticks on an AUTONOMOUS state past cooldown run exactly ONE deep probe", async () => {
     // The guard under test: `probingStates` (WeakSet) must stop a second tick
@@ -2046,6 +2327,171 @@ describe("#279b — hop-list self-detection", () => {
     await forwardToUpstream(mockForwardContext({}), { model: "glm-5.2" }, state);
     const h = lastFetch!.init.headers as Record<string, string>;
     expect(h["x-claudish-hops"]).toBe(getInstanceId());
+  });
+});
+
+// ── #763 — a relayed non-OK response leaves ONE bounded local line ───
+//
+// The blind spot: a relayed 4xx writes no `[ttft]` (no useful event), no
+// `[Request]` (logRequest never runs on the relay branch) and no capture (a
+// nominal relay captures centrally, by design). The emitting seat therefore
+// could not answer "did it pass through me?" from its own logs.
+describe("forwardToUpstream — upstream-nonok marker (#763)", () => {
+  const ERROR_BODY = JSON.stringify({
+    type: "error",
+    error: { type: "invalid_request_error", message: "prompt is too long: 200001 > 200000 tokens" },
+  });
+
+  /** Capture everything logStderr writes for the duration of `fn`. */
+  async function captureStderr(fn: () => Promise<void>): Promise<string[]> {
+    const lines: string[] = [];
+    const realWrite = process.stderr.write.bind(process.stderr);
+    (process.stderr as any).write = (chunk: any) => {
+      lines.push(String(chunk));
+      return true;
+    };
+    try {
+      await fn();
+    } finally {
+      (process.stderr as any).write = realWrite;
+    }
+    return lines;
+  }
+
+  const markers = (lines: string[]): string[] =>
+    lines.flatMap((l) => l.split("\n")).filter((l) => l.includes("upstream-nonok"));
+
+  it("a 400 on /v1/chat/completions writes exactly one line: status, route, request bytes", async () => {
+    fetchImpl = async () =>
+      new Response(ERROR_BODY, {
+        status: 400,
+        headers: {
+          "content-type": "application/json",
+          "content-length": String(ERROR_BODY.length),
+        },
+      });
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    const c = mockForwardContext({});
+    c.req.path = "/v1/chat/completions";
+    const body = { model: "m", messages: [{ role: "user", content: "x".repeat(500) }] };
+
+    const out: { res: Response | null } = { res: null };
+    const lines = await captureStderr(async () => {
+      out.res = await forwardToUpstream(c, body, state);
+    });
+
+    expect(out.res!.status).toBe(400); // passed through, unchanged
+    const m = markers(lines);
+    expect(m.length).toBe(1);
+    expect(m[0]).toContain("status=400");
+    expect(m[0]).toContain("route=/v1/chat/completions");
+    expect(m[0]).toContain(`bytes_in=${Buffer.byteLength(JSON.stringify(body), "utf-8")}`);
+    expect(m[0]).toContain(`bytes_out=${ERROR_BODY.length}`);
+    expect(state.consecutiveFail).toBe(0); // a 4xx is not a liveness verdict
+    expect(state.alive).toBe(true);
+  });
+
+  it("the marker carries NO body and no header value — only the three facts", async () => {
+    fetchImpl = async () =>
+      new Response(ERROR_BODY, { status: 400, headers: { "content-type": "application/json" } });
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    const c = mockForwardContext({ authorization: "Bearer sk-ant-super-secret" });
+
+    const lines = await captureStderr(async () => {
+      await forwardToUpstream(c, { model: "m", api_key: "sk-ant-super-secret" }, state);
+    });
+
+    const joined = markers(lines).join(" ");
+    expect(joined).not.toContain("super-secret");
+    expect(joined).not.toContain("prompt is too long");
+    expect(joined).not.toContain("invalid_request_error");
+  });
+
+  it("bytes_in is the UNCOMPRESSED request size on a compressing relay", async () => {
+    fetchImpl = async () =>
+      new Response(ERROR_BODY, { status: 400, headers: { "content-type": "application/json" } });
+    const state = createRelayState({ upstream: "http://hub:3000", compress: true });
+    const body = { model: "m", messages: [{ role: "user", content: "y".repeat(4000) }] };
+    const plain = Buffer.byteLength(JSON.stringify(body), "utf-8");
+
+    const lines = await captureStderr(async () => {
+      await forwardToUpstream(mockForwardContext({}), body, state);
+    });
+
+    // The wire carried gzip… (the relay really compressed)
+    expect((lastFetch!.init.headers as Record<string, string>)["content-encoding"]).toBe("gzip");
+    expect(Buffer.isBuffer(lastFetch!.init.body)).toBe(true);
+    expect((lastFetch!.init.body as Buffer).length).toBeLessThan(plain);
+    // …but the pin is about the NUMBER, which stays comparable across seats.
+    expect(markers(lines)[0]).toContain(`bytes_in=${plain}`);
+  });
+
+  it("a normal 200 stream writes NO upstream-nonok line", async () => {
+    fetchImpl = async () => sseResponse('event: message_stop\ndata: {"type":"message_stop"}\n\n');
+    const state = createRelayState({ upstream: "http://hub:3000" });
+
+    const lines = await captureStderr(async () => {
+      const r = await forwardToUpstream(
+        mockForwardContext({}),
+        { model: "m", stream: true },
+        state
+      );
+      await r!.text(); // drain, as the client would
+    });
+
+    expect(markers(lines).length).toBe(0);
+  });
+
+  it("a 529 keeps its own single line (no duplicate marker — one event, one line)", async () => {
+    fetchImpl = async () =>
+      new Response(JSON.stringify({ type: "error", error: { type: "overloaded_error" } }), {
+        status: 529,
+        headers: { "content-type": "application/json" },
+      });
+    const state = createRelayState({ upstream: "http://hub:3000" });
+
+    const lines = await captureStderr(async () => {
+      await forwardToUpstream(mockForwardContext({}), { model: "m", stream: false }, state);
+    });
+
+    expect(markers(lines).length).toBe(0);
+  });
+
+  it("a MARKED 5xx keeps its own single line too (no duplicate marker — one event, one line) (#1213)", async () => {
+    fetchImpl = async () =>
+      new Response(JSON.stringify({ type: "error", error: { type: "api_error" } }), {
+        status: 502,
+        headers: { "content-type": "application/json", "x-claudish-upstream-error": "1" },
+      });
+    const state = createRelayState({ upstream: "http://hub:3000" });
+
+    const lines = await captureStderr(async () => {
+      await forwardToUpstream(mockForwardContext({}), { model: "m", stream: false }, state);
+    });
+
+    expect(markers(lines).length).toBe(0);
+  });
+
+  it("an UNMARKED 500 falls through before this point — no upstream-nonok line, the fallthrough line speaks (#763 control, unchanged by #1213)", async () => {
+    fetchImpl = async () =>
+      new Response(JSON.stringify({ type: "error", error: { type: "api_error" } }), {
+        status: 500,
+        headers: { "content-type": "application/json" },
+      });
+    const state = createRelayState({ upstream: "http://hub:3000" });
+
+    const out: { res: Response | null } = { res: null };
+    const lines = await captureStderr(async () => {
+      out.res = await forwardToUpstream(
+        mockForwardContext({}),
+        { model: "m", stream: false },
+        state
+      );
+    });
+
+    expect(out.res).toBeNull();
+    expect(markers(lines).length).toBe(0);
+    expect(state.consecutiveFail).toBe(1);
   });
 });
 
@@ -2173,5 +2619,72 @@ describe("#587 g1 — flip lines carry the hub's /health fields", () => {
     await proberTick(state); // failure #1 (silent below the threshold)
     await proberTick(state); // #2 → DOWN flip, age rendered at this moment
     expect(down()[0]).toMatch(/age=5\.\ds/);
+  });
+});
+
+// ── A relayed request owns its request number ──────────────────────────────
+//
+// The [ttft] marker resolves its reqN through requestNumberFor(c.req) — the
+// number keyed to the raw Request at INGESTION. logRequest was the only writer
+// of that key, and a relayed request never reaches it: every relayed [ttft]
+// resolved the GLOBAL counter instead, which no forward advances. Measured on
+// a NOMINAL sidecar (25/11, 6 h): 2 311 relayed [ttft] lines under ONE reqN.
+// traffic-live.ps1's Session Loop Check reads a reqN seen >= 6 times as a
+// stuck loop, so a healthy relay read as one.
+describe("forwardToUpstream — a relayed request owns its request number", () => {
+  /** Capture everything the process writes to stdout for the duration of `fn`. */
+  async function captureStdout(fn: () => Promise<void>): Promise<string[]> {
+    const lines: string[] = [];
+    const realWrite = process.stdout.write.bind(process.stdout);
+    (process.stdout as any).write = (chunk: any) => {
+      lines.push(String(chunk));
+      return true;
+    };
+    try {
+      await fn();
+    } finally {
+      (process.stdout as any).write = realWrite;
+    }
+    return lines;
+  }
+
+  it("two relayed requests → two [ttft] lines with distinct, consecutive reqN, each keyed to its own request", async () => {
+    fetchImpl = async () => sseResponse(RECOVERED_SSE);
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    const ctx1 = mockForwardContext({});
+    const ctx2 = mockForwardContext({});
+
+    const written = await captureStdout(async () => {
+      for (const ctx of [ctx1, ctx2]) {
+        const forwarded = await forwardToUpstream(ctx, { model: "glm-5.2" }, state);
+        await drainResponse(forwarded); // the [ttft] is written on the first forwarded data line
+      }
+    });
+
+    const ttfts = written.filter((l) => l.includes("[ttft]"));
+    expect(ttfts.length).toBe(2);
+    const reqNs = ttfts.map((l) => Number(/reqN=(\d+)/.exec(l)![1]));
+    // The defect: both lines carried the same frozen global counter.
+    expect(new Set(reqNs).size).toBe(2);
+    expect(reqNs[1]).toBe(reqNs[0]! + 1);
+    // Each request resolves to the number its own line printed — keyed per raw
+    // Request, not read back from the global counter (ctx1's is the OLDER one).
+    expect(requestNumberFor(ctx1.req.raw)).toBe(reqNs[0]!);
+    expect(requestNumberFor(ctx2.req.raw)).toBe(reqNs[1]!);
+  });
+
+  it("a fall-through takes no number here — the local serve that follows assigns the only one", async () => {
+    // Placement pin: the number is taken once the forward is COMMITTED. Taking
+    // it before the fetch would burn one on every hub 5xx / connect failure,
+    // and the local path's logRequest then hands the same request a second.
+    const before = requestNumberFor({}); // the global counter, through an unkeyed object
+    fetchImpl = async () => new Response("boom", { status: 502 });
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    const ctx = mockForwardContext({});
+
+    expect(await forwardToUpstream(ctx, { model: "glm-5.2" }, state)).toBeNull();
+
+    expect(requestNumberFor({})).toBe(before); // counter untouched
+    expect(requestNumberFor(ctx.req.raw)).toBe(before); // request still unkeyed
   });
 });

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import type { Context } from "hono";
 import type { ProviderTransport } from "../providers/transport/types.js";
 import { ComposedHandler } from "./composed-handler.js";
+import { UPSTREAM_ERROR_HEADER, UPSTREAM_ERROR_MARKER } from "./shared/upstream-error-marker.js";
 
 /**
  * Integration tests for the error-surfacing WIRING in ComposedHandler.handle().
@@ -546,5 +547,197 @@ describe("ComposedHandler.handle — 401 auth refresh retry", () => {
     expect(response.ok).toBe(false);
     expect(captured.status).toBe(400);
     expect(captured.body?.error?.message).toContain("Sakana Fugu error (HTTP 401)");
+  });
+});
+
+// ── #1213 — the upstream-error marker ────────────────────────────────────────
+// A LIVE hub relays its provider's 5xx as its own HTTP status, and a relaying
+// sidecar read every 5xx as "the hub died" (markFail + a local replay against
+// the SAME provider). Measured on myia-po-2028, 2026-11-26: 32 replays and a
+// 66.7 s AUTONOMOUS flip for ONE dead model, on a hub serving every other
+// role. The hub now marks a RELAYED 5xx with `x-claudish-upstream-error: 1`
+// (the #318 pattern: an explicit header, never body sniffing), and the relay
+// passes a marked 5xx through like the 529 (#299 A).
+//
+// Exactly TWO sites in handle() relay an upstream status — the main non-OK
+// envelope and the 401 auth-retry return — and both must carry the marker.
+// Every OTHER answer is the hub's own, built from a status IT chose, and must
+// stay unmarked: a relay keeps flipping on a hub-own 5xx.
+describe("#1213 — the upstream-error marker rides the two sites that relay an upstream status, and nothing else", () => {
+  // The provider front's own page, the body the incident surfaced.
+  const IIS_502_PAGE =
+    "<!DOCTYPE html><html><head><title>502 - Web server received an invalid response while acting as a gateway or proxy server.</title></head><body><h1>502</h1></body></html>";
+
+  /** Drive `handler` against a fetch stub; returns the Response handle() resolved to. */
+  async function handleWith(
+    handler: ComposedHandler,
+    fetchImpl: () => Promise<Response>
+  ): Promise<{ res: Response; captured: CapturedResponse }> {
+    globalThis.fetch = (async () => fetchImpl()) as unknown as typeof fetch;
+    const { c, captured } = makeContext();
+    const res = (await handler.handle(c, PAYLOAD)) as unknown as Response;
+    return { res, captured };
+  }
+
+  function handlerWithRefreshAuth(): ComposedHandler {
+    const transport = makeTransport() as unknown as Record<string, unknown>;
+    transport.forceRefreshAuth = async () => {};
+    return new ComposedHandler(
+      transport as unknown as ProviderTransport,
+      "fugu-ultra",
+      "fugu-ultra",
+      8464,
+      {}
+    );
+  }
+
+  test("main envelope — a provider 502 with the provider's HTML page: status relayed, marked, Anthropic-shaped", async () => {
+    const { res, captured } = await handleWith(
+      makeHandler(),
+      async () =>
+        new Response(IIS_502_PAGE, { status: 502, headers: { "content-type": "text/html" } })
+    );
+
+    expect(captured.status).toBe(502); // the provider's status, as before
+    expect(res.headers.get(UPSTREAM_ERROR_HEADER)).toBe(UPSTREAM_ERROR_MARKER);
+    expect(captured.body?.type).toBe("error");
+    expect((captured.body?.error as { type?: string }).type).toBe("api_error");
+  });
+
+  test("main envelope — every relayed 5xx is marked (503 included on this base: it is relayed here, see the 503 pin below)", async () => {
+    for (const status of [500, 502, 503, 504]) {
+      const { res, captured } = await handleWith(
+        makeHandler(),
+        async () => new Response("boom", { status })
+      );
+      expect(captured.status).toBe(status);
+      expect(res.headers.get(UPSTREAM_ERROR_HEADER)).toBe(UPSTREAM_ERROR_MARKER);
+    }
+  });
+
+  // v14 adaptation (#641 R1): a provider 403 is a TERMINAL credential refusal on
+  // this base (`handlers/shared/auth-failure.ts` — owner decision 2026-10-16,
+  // amended 2026-10-21): the composed handler answers 400
+  // `invalid_request_error` carrying `upstream_status: 403`, so the upstream
+  // status does NOT survive on this path. The other plain refusals keep
+  // theirs. What the pin keeps is the MARKER's contract: a relayed provider
+  // 4xx is never marked.
+  test("main envelope — a provider 4xx is relayed UNMARKED: it was never a hub-death signal", async () => {
+    for (const status of [400, 402, 404]) {
+      const { res, captured } = await handleWith(
+        makeHandler(),
+        async () =>
+          new Response(JSON.stringify({ error: { message: `provider said ${status}` } }), {
+            status,
+          })
+      );
+      expect(captured.status).toBe(status);
+      expect(res.headers.has(UPSTREAM_ERROR_HEADER)).toBe(false);
+    }
+
+    // The credential refusal: terminal on this base, and still unmarked.
+    const { res, captured } = await handleWith(
+      makeHandler(),
+      async () =>
+        new Response(JSON.stringify({ error: { message: "provider said 403" } }), { status: 403 })
+    );
+    expect(captured.status).toBe(400); // terminal credential refusal → 400
+    expect(res.headers.has(UPSTREAM_ERROR_HEADER)).toBe(false);
+    expect((captured.body?.error as { upstream_status?: number }).upstream_status).toBe(403);
+  });
+
+  test("the hub's OWN answers are never marked — a 400 connection_error, a 401 refresh failure", async () => {
+    stubUpstreamThrow(Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }));
+    const { c, captured } = makeContext();
+    // v14 adaptation (#641 R1): this base's `makeHandler` takes no base URL —
+    // the connect refusal below comes from `stubUpstreamThrow`, never a dial.
+    const refused = (await makeHandler().handle(c, PAYLOAD)) as unknown as Response;
+    expect(captured.status).toBe(400);
+    expect(refused.headers.has(UPSTREAM_ERROR_HEADER)).toBe(false);
+
+    const transport = makeTransport() as unknown as Record<string, unknown>;
+    transport.forceRefreshAuth = async () => {
+      throw new Error("refresh failed");
+    };
+    globalThis.fetch = (async () =>
+      new Response("expired", { status: 401 })) as unknown as typeof fetch;
+    const second = makeContext();
+    const unauthenticated = (await new ComposedHandler(
+      transport as unknown as ProviderTransport,
+      "fugu-ultra",
+      "fugu-ultra",
+      8464,
+      {}
+    ).handle(second.c, PAYLOAD)) as unknown as Response;
+    expect(second.captured.status).toBe(401);
+    expect(unauthenticated.headers.has(UPSTREAM_ERROR_HEADER)).toBe(false);
+  });
+
+  // v14 adaptation (#641 R1): this base has no #1112 patient backoff and no
+  // 529 conversion ("WHY 503 AND NOT 529", composed-handler.ts) — a provider
+  // 503 keeps its own status to the client, so it is a relayed status and the
+  // marker says so. Main's pin states the opposite for its own base (529,
+  // unmarked); it is not portable as written.
+  test("a provider 503 keeps its status on this base — relayed and MARKED like any provider 5xx", async () => {
+    const { res, captured } = await handleWith(
+      makeHandler(),
+      async () => new Response("service unavailable", { status: 503 })
+    );
+    expect(captured.status).toBe(503);
+    expect(res.headers.get(UPSTREAM_ERROR_HEADER)).toBe(UPSTREAM_ERROR_MARKER);
+  });
+
+  test("auth-retry site (forceRefreshAuth) — the retry's 5xx is relayed and MARKED too", async () => {
+    let call = 0;
+    const { res, captured } = await handleWith(handlerWithRefreshAuth(), async () => {
+      call += 1;
+      return call === 1
+        ? new Response("expired", { status: 401 })
+        : new Response(IIS_502_PAGE, { status: 502 });
+    });
+    expect(call).toBe(2);
+    expect(captured.status).toBe(502);
+    expect(res.headers.get(UPSTREAM_ERROR_HEADER)).toBe(UPSTREAM_ERROR_MARKER);
+  });
+
+  test("auth-retry site (forceRefreshAuth) — the retry's 4xx is relayed UNMARKED", async () => {
+    let call = 0;
+    const { res, captured } = await handleWith(handlerWithRefreshAuth(), async () => {
+      call += 1;
+      return call === 1
+        ? new Response("expired", { status: 401 })
+        : new Response(JSON.stringify({ error: { message: "no scope" } }), { status: 403 });
+    });
+    expect(captured.status).toBe(403);
+    expect(res.headers.has(UPSTREAM_ERROR_HEADER)).toBe(false);
+  });
+
+  test("forge-resistance — the provider's own header is never copied: the marker is ours or absent", async () => {
+    // A provider 403 that CLAIMS to be a marked upstream error: not a 5xx the
+    // hub relays as marked — the header must not ride through.
+    // v14 adaptation (#641 R1): the 403 is a terminal credential refusal on
+    // this base, so it is answered 400 (carrying `upstream_status: 403`); the
+    // marker's contract is the same either way — the provider's own header
+    // never rides through.
+    const forged4xx = await handleWith(
+      makeHandler(),
+      async () =>
+        new Response("denied", {
+          status: 403,
+          headers: { [UPSTREAM_ERROR_HEADER]: UPSTREAM_ERROR_MARKER },
+        })
+    );
+    expect(forged4xx.captured.status).toBe(400); // terminal credential refusal → 400
+    expect(forged4xx.res.headers.has(UPSTREAM_ERROR_HEADER)).toBe(false);
+
+    // A provider 502 carrying a FOREIGN value: the hub writes its own marker,
+    // exactly — never the provider's string.
+    const forged5xx = await handleWith(
+      makeHandler(),
+      async () =>
+        new Response("boom", { status: 502, headers: { [UPSTREAM_ERROR_HEADER]: "forged" } })
+    );
+    expect(forged5xx.captured.status).toBe(502);
+    expect(forged5xx.res.headers.get(UPSTREAM_ERROR_HEADER)).toBe(UPSTREAM_ERROR_MARKER);
   });
 });

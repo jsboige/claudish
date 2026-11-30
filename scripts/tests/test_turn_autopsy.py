@@ -54,6 +54,25 @@ _spec = importlib.util.spec_from_file_location("taut", _TARGET)
 taut = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(taut)
 
+# #1186 -- the encoding contract, both halves. Child bytes are pinned to UTF-8
+# (PYTHONIOENCODING, so a cp1252 seat cannot make the child emit its locale's
+# bytes) and the reader always asks for UTF-8 text with errors="replace": a
+# reader without encoding= decodes with the seat's locale, and a strict reader
+# dies inside subprocess' _readerthread on undecodable bytes -- stdout=None
+# with returncode 0 (the #1175 signature).
+_CHILD_ENV = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+
+
+def run_child(argv, timeout=None):
+    # No **kwargs on purpose: the static guard in
+    # test_subprocess_encoding_contract.py skips an unverifiable spread, so
+    # this call must stay literal for the guard to see it.
+    p = subprocess.run(argv, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace",
+                       env=_CHILD_ENV, timeout=timeout)
+    p.stdout, p.stderr = p.stdout or "", p.stderr or ""
+    return p
+
 
 def _check(cond, msg):
     if not cond:
@@ -241,11 +260,10 @@ def pin_e2e_sample_and_stats():
                 fh.write(body)
         work = os.path.join(tmp, "work")
         out = os.path.join(tmp, "wl.jsonl")
-        r = subprocess.run([sys.executable, _TARGET, "sample", "--dir", tmp,
-                            "--era", "t", "--n", "10", "--seed", "328",
-                            "--stratify", "none", "--workdir", work,
-                            "--out", out],
-                           capture_output=True, text=True)
+        r = run_child([sys.executable, _TARGET, "sample", "--dir", tmp,
+                       "--era", "t", "--n", "10", "--seed", "328",
+                       "--stratify", "none", "--workdir", work,
+                       "--out", out])
         _check(r.returncode == 0, "e2e sample rc=%d stderr=%s" % (r.returncode, r.stderr[:400]))
         rows = [json.loads(l) for l in open(out, encoding="utf-8") if l.strip()]
         _check(len(rows) == 2, "both same-counter turns must appear, got %d" % len(rows))
@@ -259,8 +277,7 @@ def pin_e2e_sample_and_stats():
         _check(lanes == ["anthropic/MiniMax-M3", "openai/glm-5.2"],
                "each turn pairs with ITS OWN window's lane, got %r" % lanes)
         # stats: no literal "if n else 0", and a pairing block exists
-        r2 = subprocess.run([sys.executable, _TARGET, "stats", "--worklist", out],
-                            capture_output=True, text=True)
+        r2 = run_child([sys.executable, _TARGET, "stats", "--worklist", out])
         _check(r2.returncode == 0, "e2e stats rc=%d" % r2.returncode)
         _check("if n else 0" not in r2.stdout,
                "cmd_stats must not print the literal 'if n else 0'")
@@ -268,6 +285,68 @@ def pin_e2e_sample_and_stats():
         _check("paired" in r2.stdout, "pairing block must show paired counts")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _load_with_autopsy_tmp(value):
+    """Import a FRESH module instance with AUTOPSY_TMP set to `value`
+    (None = unset), restoring the caller's env afterwards. SCRATCH_ROOT is
+    resolved at import time, so a reload is the only way to pin the default."""
+    saved = os.environ.get("AUTOPSY_TMP")
+    if value is None:
+        os.environ.pop("AUTOPSY_TMP", None)
+    else:
+        os.environ["AUTOPSY_TMP"] = value
+    try:
+        spec = importlib.util.spec_from_file_location("taut_env", _TARGET)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        if saved is None:
+            os.environ.pop("AUTOPSY_TMP", None)
+        else:
+            os.environ["AUTOPSY_TMP"] = saved
+
+
+def pin_scratch_root_defaults_under_repo_tmp():
+    """#1172: the DEFAULT scratch is <repo>/.tmp/autopsy, never the retired
+    global lot D:\\claudish-autopsy (which aimed a 7 GiB write at po-2025's
+    D: at 2 % free)."""
+    mod = _load_with_autopsy_tmp(None)
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(_TARGET)))
+    expected = os.path.join(repo, ".tmp", "autopsy")
+    _check(os.path.normcase(os.path.abspath(mod.SCRATCH_ROOT))
+           == os.path.normcase(expected),
+           "SCRATCH_ROOT default must be %r, got %r"
+           % (expected, mod.SCRATCH_ROOT))
+    _check("claudish-autopsy" not in mod.SCRATCH_ROOT,
+           "SCRATCH_ROOT must not point at the retired D: lot, got %r"
+           % mod.SCRATCH_ROOT)
+
+
+def pin_scratch_root_env_override():
+    """#1172: AUTOPSY_TMP still overrides; an EMPTY value falls back to the
+    default (the old get(key, default) form would have yielded '' and made
+    makedirs('') raise)."""
+    override = os.path.join(tempfile.gettempdir(), "taut-override-probe")
+    mod = _load_with_autopsy_tmp(override)
+    _check(mod.SCRATCH_ROOT == override,
+           "AUTOPSY_TMP must override the default, got %r" % mod.SCRATCH_ROOT)
+    mod = _load_with_autopsy_tmp("")
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(_TARGET)))
+    _check(os.path.normcase(os.path.abspath(mod.SCRATCH_ROOT))
+           == os.path.normcase(os.path.join(repo, ".tmp", "autopsy")),
+           "an empty AUTOPSY_TMP must fall back to the default, got %r"
+           % mod.SCRATCH_ROOT)
+
+
+def pin_child_encoding_contract():
+    # #1186 -- the runtime half, on the carrier: U+00C1 is UTF-8 C3 81 and
+    # cp1252 C1; 0x81 is undefined in cp1252, so a strict cp1252 reader raises
+    # rather than mis-reads. A locale-decoding reader would return "Ã" here.
+    p = run_child([sys.executable, "-c", "print(chr(0xC1))"])
+    _check(p.stdout.strip() == "Á",
+           "child encoding: U+00C1 must survive the reader, got %r" % p.stdout)
 
 
 def main():
@@ -282,7 +361,10 @@ def main():
     pin_trigger_text_blocks_still_fire()
     pin_pick_sample_bounded()
     pin_e2e_sample_and_stats()
-    print("test_turn_autopsy: 11 pins OK (target: %s)" % _TARGET)
+    pin_scratch_root_defaults_under_repo_tmp()
+    pin_scratch_root_env_override()
+    pin_child_encoding_contract()
+    print("test_turn_autopsy: 14 pins OK (target: %s)" % _TARGET)
 
 
 if __name__ == "__main__":

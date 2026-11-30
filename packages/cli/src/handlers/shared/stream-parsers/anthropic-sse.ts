@@ -16,6 +16,9 @@ import type { BaseAPIFormat } from "../../../adapters/base-api-format.js";
 import { requestNumberFor } from "../../../fork/middleware/request-logger.js";
 import { log } from "../../../logger.js";
 import { redactForClient } from "../../../redact.js";
+// #1098 — the first-event watchdog records its expiry on the response it
+// wrapped; the finalization below reads it to label a confined stream.
+import { firstEventExpiryMs } from "../first-event-watchdog.js";
 import { createResponseCapture } from "../response-capture.js";
 import { ttftMarkerLine } from "../traffic-markers.js";
 import { messageStartUsage } from "./message-start-usage.js";
@@ -176,6 +179,18 @@ export function createAnthropicPassthroughStream(
    * — retrying then would duplicate what the client already holds.
    */
   let forwardedAnyData = false;
+  /**
+   * #1098 — a data line that is NOT a ping was forwarded. A ping frame is
+   * forwarded (it is a data line) but it is not client-visible CONTENT: the
+   * first-event watchdog confines a mute-but-200 upstream whose only output was
+   * pings, and the synthetic well-formed turn must still fire for that stream —
+   * where the `!forwardedAnyData` gate used to skip it and leave the orphan
+   * message_delta+message_stop pair behind (#1030's measurement: 10 pings, no
+   * start, no error, nothing marked). Set at the emit chokepoint from the
+   * frame's parsed type; a frame with no type stays "content" (conservative —
+   * #286 doctrine: what was forwarded is client-visible whatever it is).
+   */
+  let forwardedNonPingData = false;
   /** Policy-refusal transparent retries spent (#65) — independent of the #170 counter. */
   let policyRetryAttempts = 0;
 
@@ -223,6 +238,10 @@ export function createAnthropicPassthroughStream(
     flushPendingEvent(controller);
     controller.enqueue(encoder.encode(`${line}\n`));
     forwardedAnyData = true;
+    // #1098 — only `ping` is forwarded-but-not-content. An absent type (an
+    // unparseable pass-through, a synthetic line) stays "content" — the
+    // conservative reading of the #286 doctrine.
+    if (data?.type !== "ping") forwardedNonPingData = true;
     noteLifecycle(data, typeof data?.index === "number" ? data.index : null);
   };
 
@@ -902,12 +921,28 @@ export function createAnthropicPassthroughStream(
               // A stream that delivered nothing also owes the human a readable
               // reason (#286 wording, main's text) — it rides the same notice
               // mechanism as #65's policy refusals, one block before the tail.
+              //
+              // #1098 — ping frames are forwarded but are not CONTENT (see
+              // forwardedNonPingData's declaration): a stream whose only output
+              // was pings — the exact shape the first-event watchdog confines —
+              // used to skip this trio through the old `!forwardedAnyData` gate
+              // and leave the client with an orphan message_delta+message_stop
+              // pair and no message_start (#1030 measured: pings forwarded, no
+              // start, no error, nothing marked). The label names the
+              // confinement ONLY on the watchdog's own expiry signal (see
+              // firstEventExpiredMs below — CR: a normal close must never wear
+              // it). Both wordings avoid every vocabulary isQuotaExhaustion
+              // matches (limit/quota/usage/exhausted): a confinement must never
+              // arm a cascade.
+              const firstEventExpiredMs = firstEventExpiryMs(response) ?? 0;
+              const emptyResponseText =
+                firstEventExpiredMs > 0 && forwardedAnyData
+                  ? `[Upstream confined — no first useful event within ${firstEventExpiredMs}ms: stream closed, please retry]`
+                  : "[Error: The model returned an empty response. This is usually transient — a momentary provider load or rate limit, NOT a context-size problem. Please retry. If it recurs repeatedly on a very large conversation, then try /compact.]";
               finalizeAbandonedStream(
                 controller,
-                !sawMessageStart && !forwardedAnyData
-                  ? "[Error: The model returned an empty response. This is usually transient — a momentary provider load or rate limit, NOT a context-size problem. Please retry. If it recurs repeatedly on a very large conversation, then try /compact.]"
-                  : undefined,
-                forwardedAnyData
+                !sawMessageStart && !forwardedNonPingData ? emptyResponseText : undefined,
+                forwardedNonPingData
               );
               isClosed = true;
               if (pingInterval) {

@@ -18,7 +18,16 @@ x-logging: &default-logging
 
 services:
   claudish-proxy:
-    build: .
+    # #1140 — build args (not runtime env): CLAUDISH_REVISION lands in the
+    # generated src/version.ts at BUILD time, so the value names the image's
+    # commit. The deploying script exports it from `git rev-parse HEAD`
+    # (install-sidecar.ps1 does; the hub operator exports it in the build
+    # window). Absent → "unknown", which is itself a readable answer: an
+    # image built outside the arg-fed path.
+    build:
+      context: .
+      args:
+        CLAUDISH_REVISION: ${CLAUDISH_REVISION:-unknown}
     container_name: ${CLAUDISH_CONTAINER_NAME:-claudish-proxy}
     restart: unless-stopped
     logging: *default-logging
@@ -298,6 +307,12 @@ services:
       # is a read-per-request switch (the fleet flips it mid-flight; no recreate),
       # but a container still needs the NAME here to ever see any value at all.
       - CLAUDISH_FAILOVER_OVERLOAD_WALK=${CLAUDISH_FAILOVER_OVERLOAD_WALK:-}
+      # #781 — a nominal 1302 (z.ai plan concurrency) joins that walk; "0"
+      # restores the bare 429. Read per request, same container rule.
+      - CLAUDISH_FAILOVER_1302_WALK=${CLAUDISH_FAILOVER_1302_WALK:-}
+      # #1124 — a walk step's QUOTA-class death benches that step (WALK-MARK);
+      # "0" restores the fully stateless walk. Read per request.
+      - CLAUDISH_FAILOVER_WALK_MARK=${CLAUDISH_FAILOVER_WALK_MARK:-}
       # #348 — overload-walk time budget (ms). Default 300000; 0 = off. Same
       # read-per-request class as the switch above, same container rule.
       - CLAUDISH_FAILOVER_WALK_BUDGET_MS=${CLAUDISH_FAILOVER_WALK_BUDGET_MS:-}
@@ -397,6 +412,12 @@ services:
       # cutting. Read once per shutdown; must stay under stop_grace_period or
       # the runtime kill answers first. Empty = 30000.
       - CLAUDISH_SHUTDOWN_GRACE_MS=${CLAUDISH_SHUTDOWN_GRACE_MS:-}
+      # #1209 (2/2) — boot capability probe: does THIS runtime surface a
+      # stream:false client's departure before the first write? Published as
+      # /health clientGoneDetect (bun 1.3.14: no — the cancellation is inert
+      # there; bun >= 1.4: yes). Kill switch: 0 = not probed, published
+      # "disabled". Empty = probed at every boot.
+      - CLAUDISH_CLIENT_GONE_PROBE=${CLAUDISH_CLIENT_GONE_PROBE:-}
       # Auth & native lane: key-rotation overlap + #219 auto-pin.
       - CLAUDISH_PROXY_KEY_PREVIOUS=${CLAUDISH_PROXY_KEY_PREVIOUS:-}
       - CLAUDISH_NATIVE_PIN_AUTO=${CLAUDISH_NATIVE_PIN_AUTO:-}
@@ -421,9 +442,11 @@ services:
       # Qwen reasons by default and bills on output. disabled (default) |
       # passthrough | budget:<n>. Re-read per request: flip without a restart.
       - CLAUDISH_QWEN_THINKING=${CLAUDISH_QWEN_THINKING:-}
-      # GLM thinking is binary on the coding wire. passthrough (default) |
-      # disabled. Re-read per request: flip without a restart.
+      # GLM thinking switch: passthrough (default) | disabled.
       - CLAUDISH_GLM_THINKING=${CLAUDISH_GLM_THINKING:-}
+      # GLM 5.4 reasoning_effort pin, sent verbatim: max | high | medium | low,
+      # off = no pin. "high" is 5.4's default tier (probe 28/11). Re-read per request.
+      - CLAUDISH_GLM54_EFFORT=${CLAUDISH_GLM54_EFFORT:-medium}
       # MiniMax honors the client's thinking value exactly (CC sends disabled
       # for haiku/subagents). passthrough (default) | disabled | forced[:<n>].
       # Re-read per request: flip without a restart.
@@ -444,7 +467,17 @@ services:
       - CLAUDISH_OPENAI_PAYG_KEY=${CLAUDISH_OPENAI_PAYG_KEY:-}
     command: ["--port", "3000", "--host", "0.0.0.0"]
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://0.0.0.0:3000/health"]
+      # #1263 — LIVENESS, not "serving". `/health` answers 503
+      # {"status":"stalled"} while a stream is in flight with no progress for
+      # CLAUDISH_STALL_THRESHOLD_MS; busybox wget exits non-zero on a server
+      # error, so that stall turned the container `unhealthy` and a host-side
+      # autoheal restarted the sidecar WITHOUT a drain (6 streams cut,
+      # 2026-11-29 03:27Z, ai-01's seat). The probe asks one question — does
+      # the proxy still answer? — and runs inside the image (packages/cli/src is
+      # copied; bun IS the runtime), so it needs no extra tool. The stall
+      # verdict stays on /health for the readers that know how to read it
+      # (claudish-mode-watch.ps1, claudish-drain.ps1, eventloop-sampler.ps1).
+      test: ["CMD", "bun", "run", "packages/cli/src/fork/server/healthcheck-liveness.ts"]
       interval: 30s
       timeout: 5s
       retries: 3
