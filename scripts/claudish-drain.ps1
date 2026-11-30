@@ -244,15 +244,27 @@ $DrainLogRetrySleepMs = 50
 # creation, CRLF always. A BOM makes 5.1's Get-Content read the file as UTF-8
 # without -Encoding; dropping it would change what every 5.1 reader sees.
 $DrainLogBomBytes = [byte[]](0xEF, 0xBB, 0xBF)
+# #1299 — where the per-run detached captures live. Start-DrainDetached
+# writes them under the Claudish home, so that is the default. The
+# interrupted-run detector reads them to tell a COMPLETED run (whose
+# OUTCOME line the journal lost to a refusing holder) from a KILLED one.
+# Overridable so a caller (the Pester suite) can point the detector at a
+# sandbox instead of the production home.
+$DrainCaptureDir = $ClaudishHome
 
 function Test-DrainLogRefusedWrite {
     <#
-        #1230 — true when an Add-Content failure is a SHARING or LOCK
+        #1230 — true when a journal write failure is a SHARING or LOCK
         violation (Win32 32 / 33): transient by nature, another handle's.
         Read by HResult, never by message: the message is localized (5.1 on a
         French seat says "en cours d'utilisation par un autre processus").
         Measured in both lanes: a refused append is a bare IOException,
         HResult 0x80070020, no inner exception.
+        Since #1294 the failure it classifies is the one of
+        Add-DrainLogLine's own FileStream open (Append/Write) — NOT an
+        Add-Content failure. Add-Content is no longer used anywhere on this
+        path (it was the 5.1 cmdlet a following tail refused); the docstring
+        used to say so and was wrong.
         Any other failure (a directory in place of the file, a full disk, a
         dead bind) is permanent and keeps the short legacy retry — a dead
         log path must not cost the whole budget on every line.
@@ -287,6 +299,20 @@ function Add-DrainLogLine {
         The drain runs on 5.1, so every one of its appends was refused.
         The stream below asks for WRITE access only and shares read/write:
         the shape measured to land under that reader in both lanes, 10/10.
+
+        WHY FileShare.ReadWrite and not FileShare.Read (the #1299 review
+        asked for the rationale, it was missing). The share mode says what
+        OTHERS may do with the file while this handle is open:
+          ReadWrite = others may read it AND write it;
+          Read     = others may read it only — a second WRITER is refused.
+        Two drains can legitimately run at once on a seat: the 04:00
+        scheduled drain and the watchdog's own drained restart. A journal
+        that refused the second writer would lose a whole run's lines to a
+        sharing violation it caused itself. ReadWrite therefore covers
+        BOTH directions — the reader (a following tail, a poll) and the
+        second writer — and the suite pins both (the reader direction in
+        the #1278 Describe, the writer direction in the #1299 one, each
+        with its own positive control).
     #>
     param([string]$Path, [string]$Line)
     $stream = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
@@ -366,6 +392,125 @@ function Write-DrainOutcome {
     Write-DrainLog "OUTCOME ${Kind} ($Detail)"
 }
 
+function Get-DrainLogMessageTail {
+    <#
+        #1299 — the message a journal/capture line carries, without its
+        transport dressing.
+
+        Two dressings exist for the same line: the journal form
+        `[2026-11-29 23:08:53] RECREATE (...)` and the fallback form
+        `DRAINLOG-FALLBACK [2026-11-29 23:08:53] RECREATE (...)` (the
+        marked copy a refused append hands to stdout, #1278). Both carry
+        the SAME message, so both must reduce to the same tail — that is
+        what lets the detector tie a capture line to a journal line.
+    #>
+    param([string]$Line)
+    if ($null -eq $Line) { return '' }
+    $text = $Line
+    if ($text -match '^DRAINLOG-FALLBACK\s+(.*)$') { $text = $Matches[1] }
+    if ($text -match '^\[[^\]]*\]\s*(.*)$') { $text = $Matches[1] }
+    return $text.TrimEnd()
+}
+
+function Get-DrainDetachCaptureOutcome {
+    <#
+        #1299 — the OUTCOME of the run that reached the gesture, read from
+        that run's OWN capture, when the journal does not carry it.
+
+        Why: since #1294 a journal line can be LOST while the run
+        COMPLETES — a holder that refuses write handles sits on drain.log
+        for the whole run, every append is refused, and the journal ends on
+        `RECREATE` with no OUTCOME. The detached child's own stdout capture
+        holds every line the child wrote (the journal line is echoed there
+        too, and a refused one is echoed with the `DRAINLOG-FALLBACK`
+        prefix). Reading the journal alone then reports a false "killed
+        run" (#1299) — the 29/11 shape, whose real capture carries
+        `OUTCOME success` at 23:14:55 while the journal ends on RECREATE.
+
+        WHICH capture, by CONTENT and never by name: a capture is named
+        `drain-detach-<stamp>-<launcher pid>.out.log` and the pid in the
+        name is the LAUNCHER's (the parent), while the `START pid N` the
+        child writes names the CHILD's. Measured on the 29/11 run: file
+        `drain-detach-20261129-230852-45368.out.log`, line `START pid
+        13904`. So the mapping is by content.
+
+        THE LINK IS THE RECREATE LINE ITSELF: the capture must carry the
+        journal's last RECREATE line, message for message (see
+        Get-DrainLogMessageTail). That is what ties the capture to the
+        exact run the journal is asking about, and it is why a stale
+        capture of an EARLIER run cannot rescue a later one: the earlier
+        capture carries the earlier RECREATE line, not this one. The child
+        pid, when the journal carries one before that RECREATE, is a second
+        constraint on the same capture (its own `START pid N` must be
+        there) — not the link itself, because a run whose START was itself
+        refused leaves the journal with a stale pid.
+
+        Only an OUTCOME AFTER the anchored RECREATE counts: an OUTCOME
+        before it belongs to an earlier run of the same capture.
+
+        Returns an object @{ Outcome = <kind>; Capture = <path> }, or
+        $null when no capture matches, is unreadable, or carries no
+        OUTCOME after the anchored RECREATE. Never throws: a detector that
+        throws would replace a false verdict with no verdict.
+    #>
+    param(
+        [int]$ChildPid = 0,
+        [string]$RecreateTail = '',
+        [string[]]$SearchDirs
+    )
+    if (-not $RecreateTail) { return $null }
+    if (-not $SearchDirs) { $SearchDirs = @() }
+    $files = @()
+    foreach ($dir in @($SearchDirs | Select-Object -Unique)) {
+        if (-not $dir) { continue }
+        if (-not (Test-Path -LiteralPath $dir)) { continue }
+        $files += @(Get-ChildItem -Path $dir -Filter 'drain-detach-*.out.log' -File -ErrorAction SilentlyContinue)
+    }
+    if (-not $files) { return $null }
+    $files = @($files | Sort-Object LastWriteTime -Descending)
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'SilentlyContinue'
+    try {
+        foreach ($file in $files) {
+            $text = @()
+            try { $text = @(Get-Content -LiteralPath $file.FullName -ErrorAction SilentlyContinue) } catch { continue }
+            # The anchor: this capture's copy of the journal's RECREATE line.
+            # The LAST matching one, not the first: a run writes several
+            # RECREATE lines (compose echoes one per container event), the
+            # journal keeps the ones that landed, and its LAST one is the
+            # line the detector asked about — so the capture's last copy of
+            # that message is the one to anchor on.
+            $anchor = -1
+            for ($i = 0; $i -lt $text.Count; $i++) {
+                if ($text[$i] -notmatch 'RECREATE \(') { continue }
+                if ((Get-DrainLogMessageTail $text[$i]) -ne $RecreateTail) { continue }
+                $anchor = $i
+            }
+            if ($anchor -lt 0) { continue }
+            # Second constraint: the capture must be the CHILD's own, and the
+            # journal's pid must be that child's. Skipped when the journal
+            # carries none (its START was refused too).
+            if ($ChildPid -gt 0) {
+                $ownsChild = $false
+                for ($i = 0; $i -lt $anchor; $i++) {
+                    if ($text[$i] -match "START pid $ChildPid\b") { $ownsChild = $true; break }
+                }
+                if (-not $ownsChild) { continue }
+            }
+            for ($i = $anchor + 1; $i -lt $text.Count; $i++) {
+                # The capture holds the fallback form of the line, prefixed
+                # `DRAINLOG-FALLBACK`, and the plain echo of a line that
+                # landed. Either way an OUTCOME is an OUTCOME.
+                if ($text[$i] -match 'OUTCOME\s+(\S+)') {
+                    return [pscustomobject]@{ Outcome = $Matches[1]; Capture = $file.FullName }
+                }
+            }
+            return $null
+        }
+    } finally { $ErrorActionPreference = $prevEap }
+    return $null
+}
+
 function Test-DrainPreviousRunInterrupted {
     <#
         #233 AC3 — called at the start of a -Recreate run. compose output
@@ -374,6 +519,17 @@ function Test-DrainPreviousRunInterrupted {
         RECREATE line means the previous run never reached an exit. A caller
         killed mid-compose (the 09:35Z shape) is detected here, by the NEXT
         run, because the killed process itself can log nothing.
+
+        #1299 — the journal alone is not enough any more. Since #1294 a
+        journal line can be LOST while the run COMPLETES (a holder that
+        refuses write handles sits on the log for the whole run): the
+        journal then ends on `RECREATE` with no OUTCOME, and this detector
+        called a healthy run "killed". Before declaring an interruption, the
+        run's OWN capture is read: an OUTCOME there means "completed, the
+        journal lost the line", and it is printed as such, never as
+        interrupted. The capture is found by CONTENT (the capture carrying
+        this journal's RECREATE line), never by file name — see
+        Get-DrainDetachCaptureOutcome.
     #>
     if (-not (Test-Path -LiteralPath $LogPath)) { return }
     $lines = @()
@@ -382,6 +538,9 @@ function Test-DrainPreviousRunInterrupted {
     try { $lines = @(Get-Content -LiteralPath $LogPath) } finally { $ErrorActionPreference = $prevEap }
     $lastStart = -1
     $lastOutcome = -1
+    # The child pid is NOT tracked in this loop: the START that names it is
+    # the last one BEFORE the RECREATE, and a START that comes AFTER the
+    # RECREATE belongs to the NEXT run. It is looked up backwards, below.
     for ($i = 0; $i -lt $lines.Count; $i++) {
         if ($lines[$i] -match 'RECREATE \(') { $lastStart = $i }
         elseif ($lines[$i] -match 'OUTCOME ') { $lastOutcome = $i }
@@ -389,6 +548,19 @@ function Test-DrainPreviousRunInterrupted {
     if ($lastStart -gt $lastOutcome) {
         $ts = ''
         if ($lines[$lastStart] -match '^\[([^\]]+)\]') { $ts = $Matches[1] }
+        # The child pid of THIS run: the last START pid BEFORE the RECREATE.
+        $runPid = 0
+        for ($i = $lastStart - 1; $i -ge 0; $i--) {
+            if ($lines[$i] -match 'START pid (\d+)') { $runPid = [int]$Matches[1]; break }
+        }
+        # #1299: the journal may have lost the OUTCOME line while the run
+        # completed. The run's own capture holds it.
+        $recreateTail = Get-DrainLogMessageTail $lines[$lastStart]
+        $captured = Get-DrainDetachCaptureOutcome -ChildPid $runPid -RecreateTail $recreateTail -SearchDirs @((Split-Path -Parent $LogPath), $DrainCaptureDir)
+        if ($captured) {
+            Write-DrainLog "PREVIOUS RUN COMPLETED (journal lost the OUTCOME line — the run's own capture says OUTCOME $($captured.Outcome)); the journal's last trace at $ts has no OUTCOME line, so it is NOT a killed run (see #1299)"
+            return
+        }
         Write-DrainLog "PREVIOUS RUN INTERRUPTED — last trace at $ts has no OUTCOME line (killed mid-compose? see #233)"
     }
 }
