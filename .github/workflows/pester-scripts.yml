@@ -50,10 +50,21 @@ jobs:
   pester-scripts:
     runs-on: windows-latest
     timeout-minutes: 30
+    env:
+      # The one file that has its own job (#1320). Its per-file duration is
+      # printed by ci-pester.ps1, so a second file crossing the line is visible.
+      SUITE: ${{ matrix.suite }}
+      DRAIN_FILE: claudish-drain.Tests.ps1
     strategy:
       fail-fast: false
       matrix:
         shell: [pwsh, powershell]
+        # #1320: the suite axis. One job ran the whole directory and reached
+        # the 30-minute timeout (cancelled on main, 30/11 12:56Z). The drain
+        # file alone is 17.5 min per lane, so it gets a job of its own and
+        # every other file shares the second one. No test is skipped or
+        # removed: each file runs in exactly one job of each lane.
+        suite: [drain, rest]
     steps:
       - uses: actions/checkout@v5
 
@@ -85,11 +96,13 @@ jobs:
         run: |
           $n = (Get-ChildItem -Recurse ./scripts/tests -Filter *.Tests.ps1 | Select-String -Pattern '-Tag HostBound' -SimpleMatch).Count
           Write-Host "HOSTBOUND-EXCLUDED: $n test(s) tagged HostBound skipped on CI (pass on seats; diagnosis: #1096)"
-          & ./scripts/tests/run-pester.ps1 -ExcludeTagFilter HostBound
+          if ($env:SUITE -eq 'drain') { & ./scripts/tests/ci-pester.ps1 -Lane pwsh -Only $env:DRAIN_FILE -ExcludeTagFilter HostBound }
+          else { & ./scripts/tests/ci-pester.ps1 -Lane pwsh -Skip $env:DRAIN_FILE -ExcludeTagFilter HostBound }
       - name: Pester suite (powershell 5.1, hermetic runner)
         if: matrix.shell == 'powershell'
         shell: powershell
         run: |
           $n = (Get-ChildItem -Recurse ./scripts/tests -Filter *.Tests.ps1 | Select-String -Pattern '-Tag HostBound' -SimpleMatch).Count
           Write-Host "HOSTBOUND-EXCLUDED: $n test(s) tagged HostBound skipped on CI (pass on seats; diagnosis: #1096)"
-          & ./scripts/tests/run-pester51.ps1 -ExcludeTagFilter HostBound
+          if ($env:SUITE -eq 'drain') { & ./scripts/tests/ci-pester.ps1 -Lane win51 -Only $env:DRAIN_FILE -ExcludeTagFilter HostBound }
+          else { & ./scripts/tests/ci-pester.ps1 -Lane win51 -Skip $env:DRAIN_FILE -ExcludeTagFilter HostBound }
