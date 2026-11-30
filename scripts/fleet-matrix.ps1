@@ -197,8 +197,13 @@ function Get-HealthcheckForm([string]$Name) {
         '{{json .Config.Healthcheck}}#{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}')
     if ($null -eq $raw -or $raw.Count -eq 0) { return $null }
     $line = ($raw | Select-Object -First 1)
-    # '#' is the separator: it cannot appear in the JSON payload, so a JSON
-    # that itself contained a '|' could not split the cell in two.
+    # '#' separates the JSON from the status, and the split takes the FIRST
+    # one. A '#' CAN appear inside a CMD-SHELL probe's JSON (a shell command
+    # may contain one); when it does, the payload is truncated, ConvertFrom-Json
+    # throws and the read returns $null -> '?'. That is the point: a broken
+    # split fails loudly instead of rendering a plausible cell (review
+    # c.7270824909 corrected an earlier comment that claimed '#' was
+    # impossible there).
     if ($line -notmatch '#') { return $null }
     $parts = $line -split '#', 2
     $json = $parts[0]
@@ -237,9 +242,12 @@ function Get-AutohealScope([string[]]$ClaudishNames) {
     # docker (PowerShell unrolls an empty array into $null at the caller),
     # so "no autoheal here" must be derived from a listing that DID answer.
     $names = Get-DockerLines @('ps', '-a', '--format', '{{.Names}}')
+    # No output at all reaches us as $null (PowerShell unrolls an empty array
+    # at the caller), so the empty listing is already handled here: there is no
+    # separate 'zero containers' branch below (review c.7270824909: the one
+    # that used to exist was unreachable).
     if ($null -eq $names) { return $null }
     $all = @($names | ForEach-Object { ($_ -split '\|')[0] } | Where-Object { $_ })
-    if ($all.Count -eq 0) { return 'none' }
     $argList = @('inspect') + $all + @('--format',
         '{{range .Config.Env}}{{if eq (index (split . `=`) 0) `AUTOHEAL_CONTAINER_LABEL`}}{{println (printf `%s %s` $.Name .)}}{{end}}{{end}}{{println .Name}}')
     $agentLines = Get-DockerLines $argList
@@ -261,6 +269,14 @@ function Get-AutohealScope([string[]]$ClaudishNames) {
             $agents += [pscustomobject]@{ Name = ($Matches['n'] -replace '^/', ''); Scope = $Matches['s'] }
         }
     }
+    # MEASURED LIMIT, stated so nobody reads 'none' as more than it is: the
+    # agent is found only through AUTOHEAL_CONTAINER_LABEL in its own env. An
+    # agent whose build DROPPED that key would be invisible here and the cell
+    # would render 'none'. On the official image it cannot happen - `docker
+    # image inspect willfarrell/autoheal` on ai-01 shows the image's own ENV
+    # carries AUTOHEAL_CONTAINER_LABEL=autoheal, so every container from it has
+    # the key (review c.7270824909). An EMPTY value is a different case and is
+    # handled below: '?', never 'none'.
     if ($agents.Count -eq 0) { return 'none' }
     if ($null -eq $ClaudishNames) { $claudish = @() } else { $claudish = @($ClaudishNames) }
     $rendered = @()
@@ -284,7 +300,12 @@ function Get-AutohealScope([string[]]$ClaudishNames) {
             if ($null -eq $labels) { return $null }
             $inScope = @($labels | ForEach-Object {
                     $p = $_ -split '\|', 2
-                    if ($p.Count -eq 2 -and $p[1]) { $p[0] }
+                    # The VALUE must be 'true': upstream autoheal filters on
+                    # `label=<key>=true`, so a container labelled `<key>=false`
+                    # is NOT healed by it - reading it as in scope renders a
+                    # FALSE alarm in the cell (review c.7270824909, measured on
+                    # ai-01). Same predicate as scripts/autoheal-guard.ps1.
+                    if ($p.Count -eq 2 -and $p[1] -eq 'true') { $p[0] }
                 } | Where-Object { $claudish -contains $_ })
         }
         $scopeNames = if ($inScope.Count -gt 0) { ($inScope -join ',') } else { 'none' }
@@ -412,11 +433,20 @@ function Render-Row([string]$Machine, $Containers, [string]$LanCell, [string]$Au
     if ($null -eq $facts0 -or $null -eq $facts0.Bounds) { $unknown = $true; $cells.Add('?') } else { $cells.Add($facts0.Bounds) }
     $transitions = Get-RelayTransitions $firstName
     if ($null -eq $transitions) { $unknown = $true; $cells.Add('?') } else { $cells.Add($transitions) }
-    # Healthcheck form (#1273 point 2): from the RUNNING container. '?' and
-    # exit 1 when the read gives no signal - an unreadable probe must never
-    # read as one of the known forms.
-    $healthcheck = Get-HealthcheckForm $firstName
-    if ($null -eq $healthcheck) { $unknown = $true; $cells.Add('?') } else { $cells.Add($healthcheck) }
+    # Healthcheck form (#1273 point 2): from the RUNNING container. EVERY
+    # claudish container of the row is read, not only the first: printing one
+    # probe for two containers would claim a form that was never measured for
+    # the second (review c.7270824909). Two containers render as
+    # 'form (status); form (status)', in the row's own order.
+    # '?' and exit 1 when ANY read gives no signal - an unreadable probe must
+    # never read as one of the known forms, and a partial answer would hide it.
+    $forms = @()
+    $hcUnknown = $false
+    foreach ($hcName in @($Containers | ForEach-Object { ($_ -split '\|')[0] })) {
+        $f = Get-HealthcheckForm $hcName
+        if ($null -eq $f) { $hcUnknown = $true } else { $forms += $f }
+    }
+    if ($hcUnknown -or $forms.Count -eq 0) { $unknown = $true; $cells.Add('?') } else { $cells.Add(($forms -join '; ')) }
     if ($AutohealCell -eq '?') { $unknown = $true }
     $cells.Add($AutohealCell)
     $cells.Add($LanCell)

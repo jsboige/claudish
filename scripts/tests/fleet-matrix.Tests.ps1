@@ -74,6 +74,9 @@ function script:docker {
         # container is gone), so this read gives nothing too.
         if ($a -match 'Healthcheck') {
             if (-not $env:FM_ENV) { return @() }
+            # A SECOND claudish container answers from FM_HEALTHCHECK2, so a pin
+            # can prove every container of the row is read (review c.7270824909).
+            if ($a -match 'claudish-hub' -and $env:FM_HEALTHCHECK2) { return @($env:FM_HEALTHCHECK2 -split '@@') }
             if (-not $env:FM_HEALTHCHECK) { return @() }
             return @($env:FM_HEALTHCHECK -split '@@')
         }
@@ -107,6 +110,13 @@ exit $LASTEXITCODE
 '@
     [System.IO.File]::WriteAllText($script:WrapperPath, $wrapper, (New-Object System.Text.UTF8Encoding($false)))
 
+    # The interpreter of the CHILD: the one running this suite (same pattern as
+    # autoheal-guard.Tests.ps1). Hardcoding `pwsh` left the win51 lane testing
+    # the harness alone - the script itself never ran under the interpreter the
+    # scheduled tasks use (review c.7270824909). Read once, in BeforeAll
+    # (Pester 6 runs each It in a fresh script scope).
+    $script:ChildExe = if ($PSVersionTable.PSVersion.Major -ge 6) { 'pwsh' } else { 'powershell' }
+
     # Defined in BeforeAll: Pester 6 runs each It in a fresh script scope, so
     # a root-level helper is invisible to the tests (measured: CommandNotFound
     # on every It).
@@ -134,6 +144,9 @@ exit $LASTEXITCODE
             # prints it: the probe as JSON, '#', the live status. The default
             # is the #1267 liveness probe.
             [string]$Healthcheck = '{"Test":["CMD","bun","run","packages/cli/src/fork/server/healthcheck-liveness.ts"],"Interval":30000000000,"Timeout":5000000000,"Retries":3,"StartPeriod":10000000000}#healthy',
+            # The probe of a SECOND claudish container (name matched: claudish-hub).
+            # '' = it answers like the first one.
+            [string]$Healthcheck2 = '',
             # The autoheal agent(s) of the host: the exact lines the targeted
             # inspect prints (a container name, then its matching env line).
             # '' = no container carries the key: a MEASURED "no agent here".
@@ -154,6 +167,7 @@ exit $LASTEXITCODE
         $env:FM_BOUNDS = $Bounds
         $env:FM_LOGS = ($Logs -join '@@')
         $env:FM_HEALTHCHECK = $Healthcheck
+        $env:FM_HEALTHCHECK2 = $Healthcheck2
         $env:FM_AUTOHEAL_AGENTS = $AutohealAgents
         $env:FM_PS_LABELS = $PsLabels
         $env:FM_AUTOHEAL_DOWN = ''
@@ -167,7 +181,7 @@ exit $LASTEXITCODE
             [System.IO.File]::WriteAllText($settingsPath, $json, (New-Object System.Text.UTF8Encoding($false)))
         }
         $env:FM_SETTINGS_PATH = $settingsPath
-        $out = & pwsh -NoProfile -File $script:WrapperPath 2>&1 | Out-String
+        $out = & $script:ChildExe -NoProfile -File $script:WrapperPath 2>&1 | Out-String
         [pscustomobject]@{ Out = $out; Code = $LASTEXITCODE }
     }
 }
@@ -178,7 +192,7 @@ Describe 'fleet-matrix' {
         # are cleared here, inside the Describe.
         Remove-Item Env:FM_PS, Env:FM_ENV, Env:FM_CREATED, Env:FM_IMAGE_CREATED, Env:FM_PORTS,
             Env:FM_BOUNDS, Env:FM_LOGS, Env:FM_DOCKER_DOWN, Env:FM_SETTINGS_PATH, Env:FM_TARGET,
-            Env:FM_LAN_HUB, Env:FM_HEALTHCHECK, Env:FM_AUTOHEAL_AGENTS, Env:FM_PS_LABELS,
+            Env:FM_LAN_HUB, Env:FM_HEALTHCHECK, Env:FM_HEALTHCHECK2, Env:FM_AUTOHEAL_AGENTS, Env:FM_PS_LABELS,
             Env:FM_AUTOHEAL_DOWN -ErrorAction SilentlyContinue
     }
 
@@ -265,7 +279,7 @@ Describe 'fleet-matrix' {
             $json = @{ env = @{ ANTHROPIC_BASE_URL = 'http://localhost:3000' } } | ConvertTo-Json -Depth 4
             [System.IO.File]::WriteAllText($settingsPath, $json, (New-Object System.Text.UTF8Encoding($false)))
             $env:FM_SETTINGS_PATH = $settingsPath
-            $out = & pwsh -NoProfile -File $script:WrapperPath 2>&1 | Out-String
+            $out = & $script:ChildExe -NoProfile -File $script:WrapperPath 2>&1 | Out-String
             $out | Should -Match '\| \? \| \? \| \? \| \? \| \? \| http://localhost:3000 \| \? \| \? \| \? \| \? \| \? \|'
             $out | Should -Match 'docker unreachable'
             $LASTEXITCODE | Should -Be 2
@@ -419,6 +433,27 @@ Describe 'fleet-matrix' {
             $r.Out | Should -Match '\| 1 in tail, last [^|]+ \| \? \| none \|'
             $r.Code | Should -Be 1
         }
+
+        It 'reads EVERY claudish container of the seat, not only the first (review c.7270824909)' {
+            # A seat running two claudish containers: printing one probe for
+            # both would claim a form never measured for the second.
+            $r = Invoke-Matrix -Ps 'claudish-sidecar|Up@@claudish-hub|Up' `
+                -Healthcheck '{"Test":["CMD","bun","run","healthcheck-liveness.ts"]}#healthy' `
+                -Healthcheck2 '{"Test":["CMD","wget","-qO-","http://0.0.0.0:3000/health"]}#healthy'
+            $r.Out | Should -Match '\| liveness \(healthy\); 200-only \(healthy\) \|'
+            $r.Code | Should -Be 0
+        }
+
+        It 'renders ? when the SECOND container''s probe gives no signal, instead of hiding it behind the first' {
+            # The partial-answer trap: reading only the first container would
+            # render a green cell while one probe was never measured.
+            $r = Invoke-Matrix -Ps 'claudish-sidecar|Up@@claudish-hub|Up' `
+                -Healthcheck '{"Test":["CMD","bun","run","healthcheck-liveness.ts"]}#healthy' `
+                -Healthcheck2 'not-json#healthy'
+            $r.Out | Should -Match '\| \? \| none \|'
+            $r.Out | Should -Not -Match 'liveness \(healthy\) \|'
+            $r.Code | Should -Be 1
+        }
     }
 
     Context 'autoheal scope, read from the HOST (#1273 points 1 and 2)' {
@@ -464,6 +499,40 @@ Describe 'fleet-matrix' {
             $r = Invoke-Matrix -AutohealDown
             $r.Out | Should -Match '\| liveness \(healthy\) \| \? \|'
             $r.Code | Should -Be 1
+        }
+
+        It 'renders ? and exit 1 when the agent declares an EMPTY scope (mutant B6)' {
+            # The image treats an empty label as its default, which heals
+            # everything - and that default is not measurable from here, so the
+            # cell is UNKNOWN, never 'none'. Mutant B6 flipped this branch and
+            # survived; it is pinned by the verdict, not by the wording.
+            $r = Invoke-Matrix -Ps 'claudish-sidecar|Up@@qdrant_autoheal|willfarrell/autoheal:latest|Up 3 weeks' `
+                -AutohealAgents '/qdrant_autoheal AUTOHEAL_CONTAINER_LABEL='
+            $r.Out | Should -Match '\| liveness \(healthy\) \| \? \|'
+            $r.Code | Should -Be 1
+        }
+
+        It 'renders ? for a scope that is not a label-key shape, and never reaches a template (mutant B7)' {
+            # FM_PS_LABELS is NOT empty on purpose: without the shape check the
+            # quoted key would be sent to docker, the fake would answer, and the
+            # cell would claim in-scope=claudish-sidecar. The verdict is what
+            # discriminates the guard from the mutant.
+            $r = Invoke-Matrix -Ps 'claudish-sidecar|Up@@qdrant_autoheal|willfarrell/autoheal:latest|Up 3 weeks' `
+                -AutohealAgents '/qdrant_autoheal AUTOHEAL_CONTAINER_LABEL=bad"key' `
+                -PsLabels 'claudish-sidecar|true'
+            $r.Out | Should -Match '\| liveness \(healthy\) \| \? \|'
+            $r.Out | Should -Not -Match 'in-scope=claudish-sidecar'
+            $r.Code | Should -Be 1
+        }
+
+        It 'reads a label at value false as OUT of scope - autoheal filters on =true (review c.7270824909)' {
+            # A container labelled autoheal=false is NOT healed by the agent;
+            # rendering it in-scope was a false alarm on ai-01.
+            $r = Invoke-Matrix -Ps 'claudish-sidecar|Up@@qdrant_autoheal|willfarrell/autoheal:latest|Up 3 weeks' `
+                -AutohealAgents '/qdrant_autoheal AUTOHEAL_CONTAINER_LABEL=autoheal' `
+                -PsLabels 'claudish-sidecar|false'
+            $r.Out | Should -Match '\| label=autoheal \(agent=qdrant_autoheal\) in-scope=none \|'
+            $r.Code | Should -Be 0
         }
 
         It 'never prints an env value other than the one key it targets' {
