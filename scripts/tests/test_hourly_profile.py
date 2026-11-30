@@ -18,13 +18,23 @@ pins the semantics the landmark's conclusions rest on:
   (g) the lane x bucket cross-tab (the term #21 declared unmeasured): a
       response's lane and its bucket are read off the SAME response, so the
       cron share of a lane inside a band is readable — and it must equal the
-      marginals it is built from.
+      marginals it is built from;
+  (h) a response counted in `resp` but dropped before the cross-tab
+      (unreadable, or no HDR line) is counted in `dropped`, in no bucket,
+      and the conservation resp == sum(bucket) + dropped is printed and
+      checked (#1305) — the verdict word is measured, not a constant.
 
-Mutation proof (run this session, reported in the PR): `grid[dt.hour]` ->
-`grid[dt.hour // 2]` reddens 22 of 34 pins — every group (a)-(g) loses at
-least one pin, so no group survives on the assertion of another. A second
-mutation, dropping only `cell["lb"][(lane, bkt)] += 1`, reddens exactly the
-6 pins of group (g) and nothing else — the cross-tab owns its anchors.
+Mutation proof (measured 2026-11-30, scratch copy per mutant, baseline 0 red;
+a mutant that crashes the run counts as KILLED, never as survived):
+`grid[dt.hour]` -> `grid[dt.hour // 2]` reddens 21 of the 34 pins of groups
+(a)-(g) — every group loses at least one pin, so no group survives on the
+assertion of another (23 of 42 with group (h)). Dropping only
+`cell["lb"][(lane, bkt)] += 1` reddens exactly the 6 pins of group (g) and
+nothing else — the cross-tab owns its anchors. For group (h), each of the
+three ways to lose the conservation was mutated: the counter removed at
+either drop site (3 red each, both: 4), the verdict frozen to OK (1) or to
+BROKEN (3), the JSON field not exported (killed: KeyError), the total
+ignoring `dropped` (2) — none survives.
 
 Run: python -I scripts/tests/test_hourly_profile.py   (or pytest)
 """
@@ -108,8 +118,22 @@ def _resp(day_dir, pid, reqn, resp_ts, model, out_tok, in_tok=100,
         fh.write(text)
 
 
+def _resp_no_header(day_dir, pid, reqn, resp_ts):
+    """A response capture whose head carries no HDR line (#1305): a body
+    without the `# parser=... model=... reqN=... pid=...` comment."""
+    name = "resp-%d-r%04d-%s-direct-glm-5.3.sse" % (pid, reqn, resp_ts)
+    with open(os.path.join(day_dir, name), "w", encoding="utf-8") as fh:
+        fh.write("\n".join([
+            "# claudish response capture (truncated head)",
+            "event: message_start",
+            'data: {"type":"message_start","message":{"usage":{"output_tokens":1}}}',
+            "",
+        ]))
+
+
 def build_corpus(root):
-    """9 responses: 8 on Mon 2026-11-09 (weekday), 1 on Sat 2026-11-07."""
+    """11 responses: 10 on Mon 2026-11-09 (weekday, 2 of them dropped before
+    the cross-tab, #1305 group (h)), 1 on Sat 2026-11-07 (weekend)."""
     mon = os.path.join(root, "2026-11-09")
     sat = os.path.join(root, "2026-11-07")
     os.makedirs(mon)
@@ -132,6 +156,17 @@ def build_corpus(root):
     _req(mon, 1, 7, _ts("2026-11-09", 0, 59, 0), wl=None)
     # hour 12: no request at all -> other / (unpaired)
     _resp(mon, 1, 8, _ts("2026-11-09", 12, 0, 0), "glm-5.3", 10, paired=False)
+
+    # #1305 (h): two responses read by name, dropped BEFORE the cross-tab.
+    # hour 12: a header-less capture (no HDR line) — same hour as the
+    #          unpaired one, so the pin tells "in resp, in no bucket" apart
+    #          from "in bucket other".
+    _resp_no_header(mon, 1, 9, _ts("2026-11-09", 12, 30, 0))
+    # hour 13: an unreadable capture — a directory under a response name;
+    #          opening it raises OSError (PermissionError on Windows,
+    #          IsADirectoryError on POSIX: both OSError).
+    os.mkdir(os.path.join(
+        mon, "resp-1-r0010-%s-direct-glm-5.3.sse" % _ts("2026-11-09", 13, 0, 0)))
 
     # Saturday hour 6 — must land in the WEEKEND table only.
     _resp(sat, 1, 1, _ts("2026-11-07", 6, 20, 0), "glm-5.3", 900)
@@ -251,6 +286,48 @@ def test_end_to_end():
                or sum(wd[str(h)]["lb_out"].values()) != sum(wd[str(h)]["lane_out"].values())]
         check("(g) every hour: cross-tab sum == bucket sum == lane_out sum", not bad,
               str(bad))
+
+        # (h) conservation (#1305): a response dropped before the cross-tab
+        # is in `resp`, in no bucket, and SAID — resp == sum(bucket) + dropped
+        check("(h) header-less response is in resp and in no bucket",
+              wd["12"]["resp"] == 2 and sum(wd["12"]["bucket"].values()) == 1
+              and wd["12"]["dropped"] == 1, str(wd["12"]))
+        check("(h) unreadable response is in resp, in no bucket, no lane",
+              wd["13"]["resp"] == 1 and wd["13"]["dropped"] == 1
+              and not wd["13"]["bucket"] and not wd["13"]["lane"],
+              str(wd["13"]))
+        check("(h) a dropped response adds no output token",
+              wd["12"]["out"] == 10 and wd["13"]["out"] == 0,
+              "%s / %s" % (wd["12"]["out"], wd["13"]["out"]))
+        broken = [(lbl, h) for lbl, tab in (("wd", wd), ("we", we)) for h in range(24)
+                  if tab[str(h)]["resp"] != (sum(tab[str(h)]["bucket"].values())
+                                             + tab[str(h)].get("dropped", 0))]
+        check("(h) every hour, both tables: resp == sum(bucket) + dropped",
+              not broken, str(broken))
+        check("(h) printed conservation: weekdays resp=10, in_bucket=8, dropped=2, OK",
+              "== WEEKDAYS conservation ==\n"
+              "resp=10\tin_bucket=8\tdropped=2\tOK" in printed)
+        check("(h) printed conservation: weekend resp=1, in_bucket=1, dropped=0, OK",
+              "== WEEKEND conservation ==\n"
+              "resp=1\tin_bucket=1\tdropped=0\tOK" in printed)
+
+
+def test_conservation_line_says_broken_when_it_is():
+    """The verdict word is a measurement, not a constant: on a table whose
+    `resp` exceeds sum(bucket) + dropped, the line says BROKEN (#1305)."""
+    tbl = {h: hp.blank_cell() for h in range(24)}
+    tbl[5]["resp"] = 2
+    tbl[5]["bucket"]["cron"] = 1
+    tbl[5]["dropped"] = 1
+    for expect, resp, dropped in (("OK", 2, 1), ("BROKEN", 3, 0)):
+        tbl[5]["resp"], tbl[5]["dropped"] = resp, dropped
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            hp.print_conservation("T", tbl)
+        check("(h) conservation line says %s when resp=%d, in_bucket=1, dropped=%d"
+              % (expect, resp, dropped),
+              "resp=%d	in_bucket=1	dropped=%d	%s" % (resp, dropped, expect)
+              in buf.getvalue(), buf.getvalue().strip().splitlines()[-1])
 
 
 def test_missing_corpus_is_refused():
