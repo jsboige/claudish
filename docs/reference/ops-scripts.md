@@ -158,18 +158,21 @@ A secret shown in one tool turn is re-sent by every later request of that sessio
 
 - **`scan`** reads each selected `req-`/`resp-` file in full. It selects by the file name's timestamp (`--day`, `--from`, `--to`), in one `os.scandir` pass, never a glob. It counts two things:
   - the exact bytes of each secret named in `apiKeys` (`--config` plus `--names`);
-  - **shapes**, for a value this seat must not open. `proxy-key` is the 64-character cluster key after an `x-proxy-key` header; the bounds are pinned at 63 and 65 characters.
+  - **shapes**, for a value this seat must not open. `proxy-key` is the 64-character cluster key after an `x-proxy-key` header, matched in any case. The bounds are pinned at 63 and 65 characters. ⚠ **The shape's alphabet is `[A-Za-z0-9_-]`.** The live key was measured on 30/11 and fits it: 64 lowercase hex characters, read in-process, booleans printed only. A key carrying `+`, `/`, `.` or `=` (base64) would be a **silent miss**. If the key is ever regenerated in another alphabet, widen the class and re-pin the bounds.
 
   Exit codes: `0` no hit, `3` hits listed in the TSV, `1` instrument error.
+
+  The TSV's `sha256` column is the digest of the **whole capture file**, never of a secret. A file whose entire content is the secret would make the two equal. Captures are JSON envelopes, so that case does not occur.
+- 🔴 **`--machine` is a narrowing filter, never a completeness recount.** It reads only the files whose first 1 KB names one of the machines. A file with **no** machine field is skipped too, and the run prints `skipped by --machine N`. On 30/11, a rest-of-day pass filtered this way missed 17 files carrying a key, because their heads had no machine field. The unfiltered recount caught them.
 - **`quarantine`** moves the listed files to a directory on the **same volume**. A cross-volume move is a copy plus a delete, so it is refused. It works in three steps:
   1. The manifest (`name`, `size`, `sha256`) is written first.
   2. Each file is re-hashed before and after the move.
   3. A file that changed since the scan stays in place and is reported. A re-run recognises the files it already moved.
 
-  It never deletes.
+  A move that fails, for example on a file the compaction holds open, is reported as a `PROBLEM` and the run goes on to the next file. The move is a rename, so the quarantined file keeps its identity. It never deletes. Each of these properties is pinned by a test that fails when the property is removed: a failed move, the re-hash after the move, the manifest written before the first move, the rename, and the `--from` inclusive / `--to` exclusive bounds.
 - **What never leaves the process:** a value, or any digest of one. A fingerprint in a report is a dictionary key for whoever holds a candidate list. The output is counts by secret **name**, plus file names. Pinned by `scripts/tests/test_capture_key_scan.py`: the published TSV, stdout and stderr are searched for the synthetic values and their digests.
 - **Run it before the 00:47Z compaction packs the day.** A file quarantined after the compaction listed its day makes that pack fail. The script is built for that case: the partial is quarantined, the loose files are kept and nothing is uploaded, so the next night re-packs. That costs one night.
-- **The independent recount** is the same `scan` run again. The target is exit `0`.
+- **The independent recount** is the same `scan` run again, **without `--machine`**. The target is exit `0`.
 
 ## Model version watch (`model-version-watch.ps1`, #307)
 

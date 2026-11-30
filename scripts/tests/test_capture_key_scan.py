@@ -17,6 +17,7 @@ import json
 import os
 import sys
 import tempfile
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location(
@@ -160,6 +161,110 @@ def test_quarantine_moves_rehashes_and_refuses_a_changed_file():
         rc, out, _ = run(["scan", "--dir", cap, "--day", "2026-11-29", "--config", cfg,
                           "--names", "KEY_A,KEY_B", "--out", tsv])
         assert rc == 0, "independent recount after quarantine: target 0"
+
+
+def test_shape_header_name_is_case_insensitive():
+    rx = cks.SHAPES["proxy-key"]
+    assert rx.search(("X-Proxy-Key: " + PROXY_TOKEN + "\r\n").encode()), "re.I dropped"
+    assert rx.search(('"X-PROXY-KEY":"' + PROXY_TOKEN + '"').encode())
+
+
+def test_from_inclusive_to_exclusive_at_the_exact_boundary():
+    with tempfile.TemporaryDirectory() as tmp:
+        cap, cfg = _corpus(tmp)
+        tsv = os.path.join(tmp, "hits.tsv")
+        # req-1 sits AT 10-00-00 (must be in), resp-1 AT 10-00-01 (must be out)
+        rc, out, _ = run(["scan", "--dir", cap, "--from", "2026-11-29T10-00-00", "--to", "2026-11-29T10-00-01",
+                          "--config", cfg, "--names", "KEY_A", "--out", tsv])
+        assert "selected 1 capture name(s)" in out, out
+        assert rc == 3 and [x["name"][:5] for x in rows(tsv)] == ["req-1"], out
+
+
+def test_machine_filter_counts_what_it_skipped_including_unlabelled_files():
+    with tempfile.TemporaryDirectory() as tmp:
+        cap, cfg = _corpus(tmp)
+        with open(os.path.join(cap, "req-6-1-2026-11-29T13-00-00-000Z-direct.json"), "w", encoding="utf-8") as fh:
+            fh.write('{"model":"x"}\n' + SECRET_A)  # no machine field: the 30/11 blind spot
+        tsv = os.path.join(tmp, "hits.tsv")
+        rc, out, _ = run(["scan", "--dir", cap, "--day", "2026-11-29", "--config", cfg,
+                          "--names", "KEY_A", "--machine", "seat-a", "--out", tsv])
+        assert "skipped by --machine 2" in out, out  # seat-b + the unlabelled file
+        assert "req-6" not in "".join(x["name"] for x in rows(tsv)), "--machine must not read unlabelled files"
+        rc, out, _ = run(["scan", "--dir", cap, "--day", "2026-11-29", "--config", cfg,
+                          "--names", "KEY_A", "--out", tsv])
+        assert "skipped by" not in out, out
+        assert any(x["name"].startswith("req-6") for x in rows(tsv)), "a full recount must see it"
+
+
+def _quarantine_setup(tmp):
+    cap, cfg = _corpus(tmp)
+    tsv = os.path.join(tmp, "hits.tsv")
+    run(["scan", "--dir", cap, "--day", "2026-11-29", "--config", cfg, "--names", "KEY_A,KEY_B", "--out", tsv])
+    return cap, tsv, os.path.join(tmp, "quarantine")
+
+
+def test_quarantine_a_failed_move_is_a_problem_and_the_run_keeps_going():
+    real = os.replace
+    held = "req-1-1-2026-11-29T10-00-00-000Z-direct.json"
+
+    def flaky(src, dst):
+        if os.path.basename(src) == held:
+            raise PermissionError(13, "held open by the compaction")
+        return real(src, dst)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cap, tsv, dest = _quarantine_setup(tmp)
+        with mock.patch.object(cks.os, "replace", flaky):
+            rc, out, err = run(["quarantine", "--dir", cap, "--tsv", tsv, "--dest", dest])
+        assert rc == 1, (out, err)
+        assert f"PROBLEM {held}: move failed (PermissionError); left in place" in out, out
+        assert "moved 1 | problems 1 | listed left in root 1 | files in quarantine 1" in out, out
+        assert os.path.exists(os.path.join(cap, held))
+
+
+def test_quarantine_rehashes_after_the_move():
+    real = os.replace
+
+    def corrupting(src, dst):
+        real(src, dst)
+        with open(dst, "ab") as fh:
+            fh.write(b"x")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cap, tsv, dest = _quarantine_setup(tmp)
+        with mock.patch.object(cks.os, "replace", corrupting):
+            rc, out, _ = run(["quarantine", "--dir", cap, "--tsv", tsv, "--dest", dest])
+        assert rc == 1 and out.count("digest differs after the move") == 2, out
+
+
+def test_quarantine_manifest_is_complete_before_the_first_move():
+    real = os.replace
+    seen = []
+
+    def recording(src, dst):
+        if not seen:
+            with open(os.path.join(os.path.dirname(dst), "MANIFEST.tsv"), encoding="utf-8") as fh:
+                seen.append(fh.read().count("\n"))
+        return real(src, dst)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cap, tsv, dest = _quarantine_setup(tmp)
+        with mock.patch.object(cks.os, "replace", recording):
+            rc, out, _ = run(["quarantine", "--dir", cap, "--tsv", tsv, "--dest", dest])
+        assert rc == 0, out
+        assert seen == [3], f"manifest lines at the first move: {seen} (header + 2 rows expected)"
+
+
+def test_quarantine_is_a_rename_not_a_copy():
+    with tempfile.TemporaryDirectory() as tmp:
+        cap, tsv, dest = _quarantine_setup(tmp)
+        names = [x["name"] for x in rows(tsv)]
+        before = {n: os.stat(os.path.join(cap, n)).st_ino for n in names}
+        assert all(before.values()), "this filesystem reports no inode; the pin cannot bite here"
+        rc, out, _ = run(["quarantine", "--dir", cap, "--tsv", tsv, "--dest", dest])
+        assert rc == 0, out
+        after = {n: os.stat(os.path.join(dest, n)).st_ino for n in names}
+        assert after == before, "a copy + remove gives the quarantined file a new identity"
 
 
 if __name__ == "__main__":

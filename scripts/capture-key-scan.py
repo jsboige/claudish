@@ -52,8 +52,12 @@ DEFAULT_DIR = "D:/claudish-captures"
 MIN_SECRET_LEN = 16
 NAME_RX = re.compile(r"^(req|resp)-.*?(\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d)")
 SHAPES = {
-    # the header name, a short separator (": ", "\": \"", escaped quotes), then
-    # exactly 64 key characters — the shape of the fleet's cluster key.
+    # the header name (any case), a short separator (": ", "\": \"", escaped
+    # quotes), then exactly 64 key characters — the shape of the fleet's
+    # cluster key. ALPHABET: [A-Za-z0-9_-]. The live key was measured to fit it
+    # on 30/11 (64 lowercase hex, booleans printed only). A value carrying
+    # '+', '/', '.' or '=' (base64) is a silent MISS: if the key is ever
+    # regenerated in another alphabet, widen the class and re-pin 63/65.
     "proxy-key": re.compile(
         rb"x-proxy-key[^A-Za-z0-9]{1,24}([A-Za-z0-9_\-]{64})(?![A-Za-z0-9_\-])", re.I
     ),
@@ -137,7 +141,7 @@ def cmd_scan(a):
     cols = list(secrets) + [f"shape:{s}" for s in shapes]
     totals = dict.fromkeys(cols, 0)
     distinct = {s: set() for s in shapes}
-    scanned = hits = unreadable = 0
+    scanned = hits = unreadable = off_machine = 0
     t0 = time.time()
     print(f"selected {len(sel)} capture name(s) in {a.dir}", flush=True)
     with open(a.out, "w", encoding="utf-8", newline="\n") as out:
@@ -152,6 +156,7 @@ def cmd_scan(a):
                 continue
             mach = machine_of(data[:HEAD_BYTES], a.machine) if a.machine else ""
             if a.machine and mach is None:
+                off_machine += 1  # includes files with NO machine field: never a completeness recount
                 continue
             scanned += 1
             counts = {n: data.count(v) for n, v in secrets.items()}
@@ -168,7 +173,8 @@ def cmd_scan(a):
                 out.flush()
             if a.progress and (i + 1) % a.progress == 0:
                 print(f"  {i + 1}/{len(sel)} read, {hits} hit file(s), {time.time() - t0:.0f} s", flush=True)
-    print(f"scanned {scanned} file(s), unreadable {unreadable}, hit files {hits}, {time.time() - t0:.0f} s")
+    skipped = f", skipped by --machine {off_machine}" if a.machine else ""
+    print(f"scanned {scanned} file(s), unreadable {unreadable}{skipped}, hit files {hits}, {time.time() - t0:.0f} s")
     for c in cols:
         extra = f", {len(distinct[c[6:]])} distinct token(s)" if c.startswith("shape:") else ""
         print(f"  {c}: {totals[c]} occurrence(s){extra}")
@@ -236,7 +242,13 @@ def cmd_quarantine(a):
             print(f"PROBLEM {name}: changed since the scan; left in place, rescan it")
             problems += 1
             continue
-        os.replace(src, dst)
+        try:
+            os.replace(src, dst)  # a rename on the same volume: never copy + delete
+        except OSError as exc:
+            # e.g. PermissionError on a file the compaction holds open: report, keep going
+            print(f"PROBLEM {name}: move failed ({type(exc).__name__}); left in place")
+            problems += 1
+            continue
         if sha256_file(dst) != sha:
             print(f"PROBLEM {name}: digest differs after the move")
             problems += 1
