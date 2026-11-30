@@ -144,6 +144,16 @@ import {
   classifyConnectionError,
 } from "./shared/connection-error.js";
 import { sniffDevinStreamHead } from "./shared/devin-stream-head-sniffer.js";
+// #108 first-useful-event watchdog — the CONFINEMENT of a mute-but-200
+// upstream. Ported back onto this base by #641 R1: the merge base carried
+// the wiring, and every main-forward sync since resolved this file as OURS,
+// which silently dropped it (measured 2026-11-30: the wrap appears in
+// `686691c8` (merge base), in `origin/main` (2), and in NEITHER `origin/
+// replatform/v14` (0) NOR any v14 first-parent commit — a sync artifact,
+// never a feature decision). The parser side of the pair DID land with
+// main's #1098 hunks (`anthropic-sse.ts` reads `firstEventExpiryMs`),
+// leaving a consumer with no producer. See `docs/reference/never-hang.md`.
+import { withFirstUsefulEventWatchdog } from "./shared/first-event-watchdog.js";
 // #575 (#431 row 7a): the engine's per-prompt image cap — a request-SHAPE
 // incapacity classified from the 400 body and answered as a `media` step-skip.
 // v14 port note: `countMediaBlocks` rides THIS import on v14 (no
@@ -183,6 +193,7 @@ import {
   createLegIssuer,
   isSameCredentialSilo,
 } from "./shared/responses-leg-issuer.js";
+import { setServedModel } from "./shared/served-model-header.js";
 // #431: the skip-wire header — read by exactly one consumer (the cascade
 // loop) and set here on TWO handler-side emitters: the `media` refusal
 // (#575, row 7a) and the `busy` concurrency refusal (#679/#684, row 7b).
@@ -223,6 +234,7 @@ import {
 // capability — never the SSE response, and never a transport-serialized body.
 import { compressUpstreamRequestBody } from "./shared/upstream-compression.js";
 import { captureUpstreamError } from "./shared/upstream-error-capture.js";
+import { UPSTREAM_ERROR_HEADER, UPSTREAM_ERROR_MARKER } from "./shared/upstream-error-marker.js";
 
 /**
  * Backoff schedule for a retryable error that arrived inside an HTTP 200 stream.
@@ -1000,6 +1012,23 @@ export class ComposedHandler implements ModelHandler {
       // A synthesised Context. Fall through.
     }
     return new AbortController().signal;
+  }
+
+  /**
+   * #1128 — record the concrete this handler served, keyed on the response
+   * object (WeakMap side-channel, shared/served-model-header.ts). The value
+   * is the SAME string every stream parser is constructed with
+   * (`bareModelName`), which is what the capture records — AC2 byte-equality
+   * by construction. One exception: a transport fallback that changed the
+   * model mid-flight (`getActiveModelName()` — this base's implementers are
+   * antigravity and devin) makes capture and truth disagree; the header is
+   * omitted there rather than publish a value the corpus cannot corroborate
+   * (AC4).
+   */
+  private markServedModel(response: Response): void {
+    const active = this.provider.getActiveModelName?.();
+    if (active !== undefined && active !== this.bareModelName) return;
+    setServedModel(response, this.bareModelName);
   }
 
   /**
@@ -2549,7 +2578,16 @@ export class ComposedHandler implements ModelHandler {
                 );
               }
             }
-            return c.json(wrapAnthropicError(retryResp.status, errorText), retryResp.status as any);
+            const retryEnveloped = c.json(
+              wrapAnthropicError(retryResp.status, errorText),
+              retryResp.status as any
+            );
+            // #1213 — the retry's status is relayed exactly like the main non-OK
+            // return below, so a 5xx here is the provider's too: same marker.
+            if (retryResp.status >= 500) {
+              retryEnveloped.headers.set(UPSTREAM_ERROR_HEADER, UPSTREAM_ERROR_MARKER);
+            }
+            return retryEnveloped;
           }
           return null;
         };
@@ -2903,6 +2941,24 @@ export class ComposedHandler implements ModelHandler {
           ensureAnthropicErrorFormat(response.status, errorBody),
           response.status as any
         );
+        // #1213 — a 5xx RELAYED from the provider is not the hub's own death.
+        // The status above leaves as the provider's, and a relaying sidecar
+        // reads every 5xx as "hub 5xx" (relay.ts: markFail + local replay
+        // against the same provider — measured 26/11 on myia-po-2028: 32
+        // replays and one 66.7 s AUTONOMOUS flip for ONE dead model, on a hub
+        // serving every other role). The marker is what lets the relay pass
+        // it through, like the 529 (#299 A) and the marked drain-freeze 503
+        // (#318). Two sites relay an upstream status — this one and the 401
+        // auth-retry return above; both carry the marker. The conversions
+        // above (the media-cap 400, the terminal remap) never reach it, and
+        // the hub's OWN errors are built elsewhere and stay unmarked. This
+        // base keeps the upstream status (no 529 conversion — see "WHY 503
+        // AND NOT 529" above), so a 5xx here IS the provider's. Our own
+        // Response object, so the provider's headers can never carry a
+        // value in — a relay honours the exact marker on a 5xx only.
+        if (response.status >= 500) {
+          passOut.headers.set(UPSTREAM_ERROR_HEADER, UPSTREAM_ERROR_MARKER);
+        }
         // The 1302 refusal's own route: 429 preserved (a synthetic status
         // would hide the busy signal Claude Code's own retry understands).
         if (concurrencyRefusal) {
@@ -3277,8 +3333,14 @@ export class ComposedHandler implements ModelHandler {
     // ones, which is the bug being fixed. Claudish's own internal callers
     // (mcp-server.ts:235, probe-live.ts:139) both send `stream: true`
     // explicitly, so this changes nothing for them.
-    if (payload?.stream === true) return streamed;
-    return sseResponseToJson(streamed, this.bareModelName);
+    if (payload?.stream === true) {
+      this.markServedModel(streamed);
+      return streamed;
+    }
+
+    const jsonResponse = await sseResponseToJson(streamed, this.bareModelName);
+    this.markServedModel(jsonResponse);
+    return jsonResponse;
   }
 
   /**
@@ -3599,11 +3661,36 @@ export class ComposedHandler implements ModelHandler {
       this.tokenTracker.recordToolUse(name);
     };
 
+    // First-useful-event watchdog (#108): a stream admitted with 200 that
+    // produces only keep-alive comments held hub slots for ~900s during the
+    // 14/09 deepseek-flash scheduler incident. Wrapped for every SSE format;
+    // ollama-jsonl is excluded because its wire format has no `data:` prefix,
+    // so the watchdog could never see its useful events. Expiry cancels the
+    // upstream and the parser below finalizes synthetically (never-hang).
+    //
+    // Ported back onto this base by #641 R1. The measurement behind it: the
+    // wrap is in the merge base `686691c8` (2) and in `origin/main` (2), and
+    // in NEITHER `origin/replatform/v14` (0) nor any v14 first-parent commit
+    // — every main-forward sync resolved this file as OURS, so the wiring was
+    // dropped silently, four syncs in a row, never as a feature decision and
+    // never in a conflict table. The PARSER half of the pair did land with
+    // main's #1098 hunks (`anthropic-sse.ts` reads `firstEventExpiryMs`), so
+    // the merged tree would have carried a consumer with no producer — and a
+    // pings-only upstream would have hung the client instead of being
+    // confined. See `docs/reference/never-hang.md`.
+    // A local, not a reassignment of the `response` parameter: the parameter is
+    // the upstream as it arrived, the local is the watched stream the parsers
+    // below consume.
+    const streamResponse =
+      streamFormat !== "ollama-jsonl"
+        ? withFirstUsefulEventWatchdog(response, this.bareModelName)
+        : response;
+
     switch (streamFormat) {
       case "openai-sse":
         return createStreamingResponseHandler(
           c,
-          response,
+          streamResponse,
           adapter,
           this.bareModelName,
           raw,
@@ -3622,7 +3709,7 @@ export class ComposedHandler implements ModelHandler {
         );
 
       case "openai-responses-sse":
-        return createResponsesStreamHandler(c, response, {
+        return createResponsesStreamHandler(c, streamResponse, {
           modelName: this.bareModelName,
           onTokenUpdate,
           // The map THIS request captured right after prepareRequest — not a
@@ -3655,7 +3742,7 @@ export class ComposedHandler implements ModelHandler {
         });
 
       case "anthropic-sse":
-        return createAnthropicPassthroughStream(c, response, {
+        return createAnthropicPassthroughStream(c, streamResponse, {
           modelName: this.bareModelName,
           onTokenUpdate,
           // Layer 2 dialect wins over the Layer 1 converter — the same
@@ -3685,7 +3772,7 @@ export class ComposedHandler implements ModelHandler {
             (adapter as any).registerToolCall(toolId, name, thoughtSignature);
           }
         };
-        return createGeminiSseStream(c, response, {
+        return createGeminiSseStream(c, streamResponse, {
           modelName: this.bareModelName,
           adapter,
           raw,
@@ -3698,7 +3785,7 @@ export class ComposedHandler implements ModelHandler {
       }
 
       case "connect-proto":
-        return createDevinConnectStream(c, response, {
+        return createDevinConnectStream(c, streamResponse, {
           modelName: this.bareModelName,
           onTokenUpdate,
           priorInputTokens,
@@ -3714,7 +3801,7 @@ export class ComposedHandler implements ModelHandler {
         });
 
       case "ollama-jsonl":
-        return createOllamaJsonlStream(c, response, {
+        return createOllamaJsonlStream(c, streamResponse, {
           modelName: this.bareModelName,
           onTokenUpdate,
           priorInputTokens,

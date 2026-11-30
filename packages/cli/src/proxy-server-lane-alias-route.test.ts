@@ -283,14 +283,34 @@ beforeEach(() => {
   }) as typeof fetch;
 });
 
+/**
+ * #1107: restoring an UNSET CLAUDISH_CAPTURE_DIR must DELETE the key.
+ * Assigning `undefined` is not a delete — bun 1.3.13 (and Node) store the
+ * STRING "undefined"; request-logger's dir guard then reads a truthy value and
+ * every later route test in the same process writes captures into
+ * <cwd>/undefined/. `delete process.env.X` is biome-rewritten into exactly
+ * that assignment, hence Reflect.deleteProperty (the form #1104 kept on v14).
+ */
+function restoreCaptureDirEnv(): void {
+  if (savedEnv.CLAUDISH_CAPTURE_DIR === undefined) {
+    Reflect.deleteProperty(process.env, "CLAUDISH_CAPTURE_DIR");
+  } else {
+    process.env.CLAUDISH_CAPTURE_DIR = savedEnv.CLAUDISH_CAPTURE_DIR;
+  }
+}
+
 afterEach(async () => {
   globalThis.fetch = realFetch;
   if (activeProxy) {
     await activeProxy.shutdown();
     activeProxy = null;
   }
-  if (savedEnv.CLAUDISH_CAPTURE_DIR === undefined) delete process.env.CLAUDISH_CAPTURE_DIR;
-  else process.env.CLAUDISH_CAPTURE_DIR = savedEnv.CLAUDISH_CAPTURE_DIR;
+  restoreCaptureDirEnv();
+  // A capture write can still be in flight (fire-and-forget): on Windows an
+  // open file keeps the remove from succeeding, on Linux the write lands in a
+  // deleted directory — the ENOENT the CI log carried (#1275). A bounded
+  // moment for it to land, then the sandbox goes.
+  await new Promise((r) => setTimeout(r, 50));
   if (captureDir) {
     try {
       rmSync(captureDir, { recursive: true, force: true });
@@ -384,15 +404,66 @@ function sseData(text: string): any[] {
     .filter(Boolean);
 }
 
-function readCaptures(): { reqs: any[]; resps: string[] } {
-  const files = readdirSync(captureDir!);
-  const reqs = files
-    .filter((f) => /^req-/.test(f))
-    .map((f) => JSON.parse(readFileSync(join(captureDir!, f), "utf-8")));
-  const resps = files
-    .filter((f) => /^resp-/.test(f))
-    .map((f) => readFileSync(join(captureDir!, f), "utf-8"));
-  return { reqs, resps };
+/** The resp capture's header line — the pin's own predicate (see below). */
+const RESP_HEADER = /^#\s*parser=\S+\s+model=/m;
+
+/**
+ * Wait for the capture files to be COMPLETE — the #831 class.
+ *
+ * Both captures are written fire-and-forget (`writeFile(...).catch(...)` in
+ * request-logger.ts:276 and response-capture.ts:154 — never-hang: no disk
+ * I/O on the event loop), so a directory entry is NOT a completed write:
+ * between create and flush the file reads as a prefix. The pins below used to
+ * read the dir ONCE, synchronously — they raced that write. Measured in CI on
+ * 29/11 (run 46282387946, head c1e21025): test 1 red on
+ * `expect(resps.length).toBe(1)` (Received: 0), the pending write landing
+ * AFTER afterEach had dropped the temp dir (ENOENT), then GREEN on the rerun
+ * of the IDENTICAL commit.
+ *
+ * So: settle on CONTENT, never on existence — a `req-` capture counts once it
+ * parses as JSON, a `resp-` capture once its header line is readable (the
+ * header and the body travel in the same write call, and the pins assert on
+ * the header). The wait is BOUNDED: a capture that never arrives stays a real
+ * red, never a hang.
+ */
+async function waitForCaptures(
+  dir: string,
+  want: { reqs: number; resps: number },
+  timeoutMs = 5000
+): Promise<{ reqs: any[]; resps: string[] }> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const reqs: any[] = [];
+    const resps: string[] = [];
+    let files: string[] = [];
+    try {
+      files = readdirSync(dir);
+    } catch {
+      files = [];
+    }
+    for (const f of files) {
+      const path = join(dir, f);
+      if (/^req-/.test(f)) {
+        // #831: between create and flush the file reads as a JSON prefix.
+        try {
+          reqs.push(JSON.parse(readFileSync(path, "utf-8")));
+        } catch {
+          // still being written — keep polling
+        }
+      } else if (/^resp-/.test(f)) {
+        try {
+          const text = readFileSync(path, "utf-8");
+          if (RESP_HEADER.test(text)) resps.push(text);
+        } catch {
+          // still being written — keep polling
+        }
+      }
+    }
+    if ((reqs.length >= want.reqs && resps.length >= want.resps) || Date.now() >= deadline) {
+      return { reqs, resps };
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
 }
 
 describe("#1055 g3 — stable alias + lane attribution, one request (AC1)", () => {
@@ -412,7 +483,7 @@ describe("#1055 g3 — stable alias + lane attribution, one request (AC1)", () =
     // Capture: the attribution feed sees the lane (g1 envelope) and keeps the
     // CLIENT's spelling in the body (pre-remap by design — the consumption
     // table's per-model split reads the SERVED id from the resp header).
-    const { reqs, resps } = readCaptures();
+    const { reqs, resps } = await waitForCaptures(captureDir!, { reqs: 1, resps: 1 });
     expect(reqs.length).toBe(1);
     expect(reqs[0].lane).toBe("nb-coder");
     expect(reqs[0].body?.model).toBe(ALIAS);
@@ -429,11 +500,72 @@ describe("#1055 g3 — stable alias + lane attribution, one request (AC1)", () =
 
     expect(res.status).toBe(200);
     expect(nbHits.length).toBe(1);
-    const { reqs } = readCaptures();
+    const { reqs } = await waitForCaptures(captureDir!, { reqs: 1, resps: 0 });
     expect(reqs.length).toBe(1);
     // "" = no lane on this request; an ABSENT key would mean a pre-#1055
     // capture (g1's three-way rule) — both must stay distinguishable.
     expect(reqs[0].lane).toBe("");
+  }, 30_000);
+});
+
+/**
+ * The wait itself is pinned — deterministically, without racing the real
+ * writer (the #831 precedent, request-logger.test.ts): its OWN directory,
+ * never `captureDir`, and the delayed writer's timer is cleared in a
+ * `finally`, so it can never fire into a later test's sandbox.
+ */
+describe("waitForCaptures settles on content, never on existence (#831 class)", () => {
+  test("refuses half-written captures, then settles once BOTH are complete", async () => {
+    const pinDir = mkdtempSync(join(tmpdir(), "nb-alias-pin-"));
+    const req = join(pinDir, "req-1-0001-2026-11-29T00-00-00-000Z-test.json");
+    const resp = join(pinDir, "resp-1-0001-2026-11-29T00-00-00-000Z-openai-x.sse");
+    // Created, not flushed: a JSON prefix and a headerless body.
+    writeFileSync(req, '{"ts":"2026-11-29T00:00:00.000Z","src":"test"');
+    writeFileSync(resp, "# claudish response capture\n");
+    // Two writers, two moments: the req completes first, the resp 500 ms
+    // later. A helper that settles the resp on EXISTENCE hands out the
+    // headerless prefix together with the completed req — the race the CI
+    // log carried. With one writer the wait on the req would mask it: that
+    // mutant survived the first draft of this pin.
+    let reqWriter: ReturnType<typeof setTimeout> | undefined;
+    let respWriter: ReturnType<typeof setTimeout> | undefined;
+    let respFinishedAt = 0;
+    try {
+      const settled = waitForCaptures(pinDir, { reqs: 1, resps: 1 }, 5000);
+      reqWriter = setTimeout(() => {
+        writeFileSync(req, '{"ts":"2026-11-29T00:00:00.000Z","src":"test","machine":"myia-test"}');
+      }, 100);
+      respWriter = setTimeout(() => {
+        writeFileSync(resp, "# claudish response capture\n# parser=openai model=x reqN=1 pid=1\n");
+        respFinishedAt = Date.now();
+      }, 600);
+      const got = await settled;
+      // An existence-only helper settles long before the resp writer has run.
+      expect(respFinishedAt).toBeGreaterThan(0);
+      expect(got.reqs.length).toBe(1);
+      expect(got.reqs[0].machine).toBe("myia-test");
+      expect(got.resps.length).toBe(1);
+      expect(got.resps[0]).toMatch(RESP_HEADER);
+    } finally {
+      if (reqWriter !== undefined) clearTimeout(reqWriter);
+      if (respWriter !== undefined) clearTimeout(respWriter);
+      rmSync(pinDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("gives up at the bound when nothing arrives — a real red, never a hang", async () => {
+    const pinDir = mkdtempSync(join(tmpdir(), "nb-alias-pin-"));
+    try {
+      const startedAt = Date.now();
+      const got = await waitForCaptures(pinDir, { reqs: 1, resps: 1 }, 150);
+      // The bound is honoured (a timer never fires early) …
+      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(100);
+      // … and what comes back is what is there: nothing, not an error.
+      expect(got.reqs).toEqual([]);
+      expect(got.resps).toEqual([]);
+    } finally {
+      rmSync(pinDir, { recursive: true, force: true });
+    }
   }, 30_000);
 });
 
@@ -510,4 +642,26 @@ describe("#1055 AC1 — the client-visible response `model` is the SERVED id", (
     expect(body.model).not.toBe(ANTH_ALIAS);
     expect(body.choices?.[0]?.message?.content).toBe("SERVED-ANTH");
   }, 30_000);
+});
+
+describe("#1107 pin — env restore semantics", () => {
+  test("restoring an unset CLAUDISH_CAPTURE_DIR DELETES the key, never stores the string 'undefined'", () => {
+    // Mutation shown (review c.6953666472): swap restoreCaptureDirEnv's delete
+    // branch for `process.env.CLAUDISH_CAPTURE_DIR = undefined` and BOTH
+    // assertions go red — the assignment leaves the key present with the
+    // string "undefined", which request-logger's guard reads as a live dir.
+    const prev = process.env.CLAUDISH_CAPTURE_DIR;
+    const savedBackup = savedEnv.CLAUDISH_CAPTURE_DIR;
+    savedEnv.CLAUDISH_CAPTURE_DIR = undefined; // force the "was unset" branch
+    process.env.CLAUDISH_CAPTURE_DIR = join(tmpdir(), "pin-must-not-leak");
+    try {
+      restoreCaptureDirEnv();
+      expect("CLAUDISH_CAPTURE_DIR" in process.env).toBe(false);
+      expect(process.env.CLAUDISH_CAPTURE_DIR).toBeUndefined();
+    } finally {
+      savedEnv.CLAUDISH_CAPTURE_DIR = savedBackup;
+      if (prev === undefined) Reflect.deleteProperty(process.env, "CLAUDISH_CAPTURE_DIR");
+      else process.env.CLAUDISH_CAPTURE_DIR = prev;
+    }
+  });
 });

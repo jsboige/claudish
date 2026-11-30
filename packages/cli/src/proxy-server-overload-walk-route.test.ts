@@ -103,6 +103,18 @@ function vllmImageCap400(): Response {
   );
 }
 
+/** The z.ai request-concurrency refusal on the wire (#679/#781): HTTP 429,
+ *  `error.code 1302` in the body. ComposedHandler classifies the BODY and the
+ *  re-enveloped response reaches the cascade carrying the busy;code=1302
+ *  annotation — the walk opens through isConcurrencyRefusalWalk, exactly the
+ *  hub-measured shape of #1124. Stub key: endpointStatus[ep] = 1302. */
+function concurrencyRefusal429(): Response {
+  return new Response(
+    JSON.stringify({ error: { code: "1302", message: "Rate limit reached for requests" } }),
+    { status: 429, headers: { "content-type": "application/json", "retry-after": "1" } }
+  );
+}
+
 const SANDBOX_ENV_KEYS = [
   "ZAI_API_KEY",
   "ZAI_CODING_API_KEY",
@@ -383,6 +395,9 @@ beforeEach(() => {
       );
     }
     if (status === 200) return healthySSE(endpointText[which]);
+    // #781: `1302` is a stub-only key — the refusal is an HTTP 429 whose body
+    // carries the 1302 code, never an HTTP status of its own.
+    if (status === 1302) return concurrencyRefusal429();
     return new Response(errorBodyFor(status), {
       status,
       headers: { "content-type": "application/json" },
@@ -886,6 +901,11 @@ describe("#598 — a walk step that dies connection-class advances once", () => 
   test("W31: a walk step that dies QUOTA (402 plan wall) does NOT advance", async () => {
     await spin();
     armCascade();
+    // v14 adaptation (#641 R1): the PLAIN 402 shape — same reason as W35. With
+    // the OpenAI-shaped body this base re-envelopes the wall as a terminal
+    // 400, so the pin would measure "a 400 does not advance" instead of "a
+    // plan wall does not advance".
+    plainWall402 = true;
     endpointStatus.s0 = 402; // quota-shaped body: insufficient_quota
     endpointStatus.s1 = 200;
 
@@ -951,6 +971,202 @@ describe("#598 — a walk step that dies connection-class advances once", () => 
 // zero upstream calls on the budgeted endpoint, no bench after a budget skip,
 // real in-flight Σ, the big-cap short-pass, the echo replacement and the
 // nominal walk (B7 = the r1 walk-side gate).
+
+// ─── #1124 — a walk step's own quota refusal is recorded on the STEP ─────
+//
+// Hub-measured 18-20/11: every 1302 opens the #299-B/#781 walk, rung 0
+// (mistral) answers 402 budget-exhausted, but the walk writes NO state —
+// nobody else records the fact either — so firstServable finds the dead
+// rung "servable" forever. 3 441 useless round-trips, rung 1 never reached,
+// the client eats the 429. The fix: a quota-class death of a WALK STEP
+// benches that step (markStepFailed, per-step backoff, concrete-bound
+// #331). Nothing on the nominal: no arm, no wall, no pin. W31 holds — no
+// advance in THIS request; the NEXT one skips the benched rung.
+describe("#1124 — the walk's rung-0 quota wall benches the rung, not the role", () => {
+  test("W35: walk rung 0 answers a quota wall → rung marked (WALK-MARK), next request serves rung 1", async () => {
+    await spin();
+    armCascade();
+    // v14 adaptation (#641 R1): the PLAIN 402 shape. On this base the
+    // OpenAI-shaped quota body ("insufficient_quota" / "You exceeded your
+    // current quota") is a TERMINAL refusal (anthropic-error.ts) and is
+    // re-enveloped as a 400 `invalid_request_error` — the status never reaches
+    // the walk, so the walk cannot classify the death as quota-class and the
+    // WALK-MARK (this base's own `plainWall402` switch, already used by the
+    // arm pins below) never fires. The plain shape surfaces as a raw 402,
+    // which `isQuotaExhaustion` takes on STATUS alone: the pin then measures
+    // #1124 itself (a quota-class walk-step death benches the rung).
+    plainWall402 = true;
+    endpointStatus.nm = 1302;
+    endpointStatus.s0 = 402;
+    const r1 = await postMessage({ model: "claude-sonnet-5" });
+    expect(r1.status).toBe(429);
+    expect(calls.nm).toBe(1);
+    expect(calls.s0).toBe(1);
+    expect(calls.s1).toBe(0); // W31 holds: no advance in the SAME request
+    expect(
+      failoverLog.some(
+        (l) =>
+          l.includes("[Failover] WALK-MARK sonnet step 0") &&
+          l.includes("s0-ep@fake-s0") &&
+          l.includes("quota-class 402")
+      )
+    ).toBe(true);
+    expect(isFailoverActive("sonnet")).toBe(false);
+    expect(isBucketWalled(providerBucketOf(SONNET_NOMINAL))).toBe(false);
+    const r2 = await postMessage({ model: "claude-sonnet-5" });
+    expect(r2.status).toBe(200);
+    expect(await r2.text()).toContain("Hello from the cascade.");
+    expect(calls.s0).toBe(1); // unchanged — the dead rung is never re-paid
+    expect(calls.s1).toBe(1);
+    expect(isFailoverActive("sonnet")).toBe(false);
+    expect(isBucketWalled(providerBucketOf(SONNET_NOMINAL))).toBe(false);
+  }, 30_000);
+
+  // CR blocking 1 (#1125 c.7034073287): the negative side of the quota/transport
+  // distinction was unpinned — mutation M2 (guard widened to EVERY walk-step
+  // failure) stayed 39/39 green, i.e. nothing would go red if an overloaded step
+  // got benched for 10 min then 30 min... W36 pins the #299-B contract this PR
+  // carves its single exception into: a TRANSPORT-class step death writes no
+  // state, and the next request re-picks the same step.
+  test("W36: walk step 0 dies TRANSPORT-class (529) → no WALK-MARK, no bench — the next request re-picks step 0", async () => {
+    await spin();
+    armCascade();
+    endpointStatus.nm = 1302;
+    endpointStatus.s0 = 529; // transport-class: the walk's own founding contract
+    const r1 = await postMessage({ model: "claude-sonnet-5" });
+    expect(r1.status).toBe(429); // the ORIGINAL overload surfaces (#299-B)
+    expect(calls.s0).toBe(1);
+    expect(calls.s1).toBe(0); // no advance — a 529 is not connection-class
+    expect(failoverLog.some((l) => l.includes("WALK-MARK"))).toBe(false);
+    expect(isFailoverActive("sonnet")).toBe(false); // no arm
+    expect(isBucketWalled(providerBucketOf(SONNET_NOMINAL))).toBe(false); // no wall
+    const r2 = await postMessage({ model: "claude-sonnet-5" });
+    expect(r2.status).toBe(429); // still the surfaced overload
+    expect(calls.s0).toBe(2); // THE PIN: the rung was NOT benched — re-picked
+    expect(calls.s1).toBe(0);
+    expect(failoverLog.some((l) => l.includes("WALK-MARK"))).toBe(false);
+    expect(isFailoverActive("sonnet")).toBe(false);
+    expect(isBucketWalled(providerBucketOf(SONNET_NOMINAL))).toBe(false);
+  }, 30_000);
+
+  // The stateless walk is one explicit 0 away (review not-blocking 1, #1125):
+  // the mark writes failure state from a path designed stateless, so a
+  // misclassification must be reversible without a redeploy. The switch is
+  // read per request, container-injected (compose-env-coverage cross-checks
+  // the compose line).
+  test("W37: kill switch CLAUDISH_FAILOVER_WALK_MARK=0 — the quota wall surfaces stateless, rung re-picked", async () => {
+    await spin();
+    armCascade();
+    process.env.CLAUDISH_FAILOVER_WALK_MARK = "0";
+    try {
+      // v14 adaptation (#641 R1): the PLAIN 402 shape — same reason as W35.
+      // Without it the OpenAI-shaped quota body is re-enveloped as a terminal
+      // 400 and the switch would be measured on a death the walk never
+      // classified as quota-class: the pin would pass for the wrong reason.
+      plainWall402 = true;
+      endpointStatus.nm = 1302;
+      endpointStatus.s0 = 402; // the exact W35 shape — quota-class
+      const r1 = await postMessage({ model: "claude-sonnet-5" });
+      expect(r1.status).toBe(429);
+      expect(failoverLog.some((l) => l.includes("WALK-MARK"))).toBe(false);
+      const r2 = await postMessage({ model: "claude-sonnet-5" });
+      expect(r2.status).toBe(429);
+      expect(calls.s0).toBe(2); // no bench under the switch — re-picked
+    } finally {
+      delete process.env.CLAUDISH_FAILOVER_WALK_MARK;
+    }
+  }, 30_000);
+});
+
+// ─── #781 / #1227 — the NOMINAL side of the walk, in v14's harness ─────────
+//
+// #781 (c7b87835): a plain z.ai 1302 on the NOMINAL — a body that names
+// neither an overload nor a quota — used to surface as the bare 429, and the
+// client stopped the turn once its own retries ran out (17/11: 15 stopped
+// turns on one machine in 2 h). The nominal now joins the one-shot walk.
+//
+// #1227 (6c5c5e5a): the bench the walk writes must OUTLIVE a nominal success.
+// W35 sends its two requests back to back with the nominal refusing both
+// times, so it never exercises `onNominalSuccess` between a WALK-MARK and the
+// next walk — and the real defect lived exactly there: on the hub the nominal
+// serves thousands of successes between two 1302 bursts, each one running
+// `onNominalSuccess → resetAllStepFailures`, so the bench was gone before the
+// next burst. W40 is the route-level statement of that: a success between two
+// bursts does NOT resurrect the dead rung.
+describe("#781 — a plain 1302 on the nominal walks once; its bench outlives a nominal success", () => {
+  test("W38 (#781): the nominal's 1302 walks once to the first servable step — no state, the next request re-probes the nominal", async () => {
+    await spin();
+    armCascade();
+    endpointStatus.nm = 1302;
+    const r1 = await postMessage({ model: "claude-sonnet-5" });
+    expect(r1.status).toBe(200);
+    expect(await r1.text()).toContain("Hello from the cascade.");
+    expect(calls.nm).toBe(1);
+    expect(calls.s0).toBe(1);
+    expect(calls.s1 ?? 0).toBe(0); // one-shot: the walk advances no further
+    const walkLine = failoverLog.find((l) => l.includes("[Failover] WALK sonnet one-shot"));
+    expect(walkLine).toBeDefined();
+    expect(walkLine).toContain("HTTP 429");
+
+    // No failure state written: the next request re-probes the NOMINAL — not
+    // pinned to s0, not walled.
+    delete endpointStatus.nm;
+    const r2 = await postMessage({ model: "claude-sonnet-5" });
+    expect(r2.status).toBe(200);
+    expect(calls.nm).toBe(2);
+    expect(calls.s0).toBe(1);
+  }, 30_000);
+
+  test("W39 (#781): kill switch CLAUDISH_FAILOVER_1302_WALK=0 — the nominal 1302 surfaces bare, as before #781", async () => {
+    await spin();
+    armCascade();
+    process.env.CLAUDISH_FAILOVER_1302_WALK = "0";
+    try {
+      endpointStatus.nm = 1302;
+      const r1 = await postMessage({ model: "claude-sonnet-5" });
+      expect(r1.status).toBe(429); // the provider's own refusal, untouched
+      // The busy annotation still rides it: the switch gates the WALK, not the
+      // classifier that writes the header.
+      expect(r1.headers.get("x-claudish-step-skip") ?? "").toContain("busy");
+      expect(r1.headers.get("x-claudish-step-skip") ?? "").toContain("code=1302");
+      expect(calls.s0 ?? 0).toBe(0); // no step was paid
+      expect(failoverLog.some((l) => l.includes("[Failover] WALK"))).toBe(false);
+    } finally {
+      delete process.env.CLAUDISH_FAILOVER_1302_WALK;
+    }
+  }, 30_000);
+
+  test("W40 (#1227): a WALK-MARK bench survives a nominal success — the next burst skips the dead rung", async () => {
+    await spin();
+    armCascade();
+    // v14 adaptation (#641 R1): the PLAIN 402 shape — same reason as W35 (the
+    // OpenAI-shaped quota body is re-enveloped as a terminal 400 on this
+    // base, so the walk never sees a quota-class death to bench).
+    plainWall402 = true;
+    endpointStatus.nm = 1302;
+    endpointStatus.s0 = 402; // the rung's own plan wall
+
+    // Burst 1: the walk pays s0 once, WALK-MARKs it, the original 429 surfaces.
+    const r1 = await postMessage({ model: "claude-sonnet-5" });
+    expect(r1.status).toBe(429);
+    expect(calls.s0).toBe(1);
+    expect(failoverLog.some((l) => l.includes("[Failover] WALK-MARK sonnet step 0"))).toBe(true);
+
+    // The nominal serves again — the exact call that used to erase the bench.
+    delete endpointStatus.nm;
+    const r2 = await postMessage({ model: "claude-sonnet-5" });
+    expect(r2.status).toBe(200);
+    expect(calls.nm).toBe(2);
+    expect(calls.s0).toBe(1); // a success never re-pays a step
+
+    // Burst 2: the dead rung must be SKIPPED, not re-paid.
+    endpointStatus.nm = 1302;
+    const r3 = await postMessage({ model: "claude-sonnet-5" });
+    expect(r3.status).toBe(200);
+    expect(calls.s0).toBe(1); // RED before #1227: 2 — s0 re-paid, 429 to the client
+    expect(calls.s1).toBe(1);
+  }, 30_000);
+});
 
 describe("#654 — in-flight token budget per endpoint (busy-class skip)", () => {
   /** The knobs are per-endpoint-named (not in SANDBOX_ENV_KEYS): each pin

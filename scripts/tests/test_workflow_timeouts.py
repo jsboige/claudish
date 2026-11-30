@@ -149,6 +149,7 @@ def test_a_comment_line_is_never_a_job_whatever_it_ends_with():
     without a timeout). A comment is not a job, whatever its last character."""
     jobs, missing = _scan_text(FIXTURE_COMMENT_AS_JOB)
     assert [j for _, j, _ in jobs] == ["real-job"], jobs
+    assert jobs[0][2] == "5", jobs
     assert missing == [], missing
 
 

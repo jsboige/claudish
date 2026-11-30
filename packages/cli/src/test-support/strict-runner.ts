@@ -61,6 +61,31 @@ const DEFAULT_TEST_TIMEOUT_MS = 15_000;
 /** The population the monolithic mode points `bun test` at (see realSuiteRunner). */
 export const TEST_ROOT = "packages/cli/src";
 
+/**
+ * The argv the strict run launches bun with. Exported so the hermeticity pin
+ * (env-file-hermeticity.test.ts) drives the REAL argv instead of a copy: a pin
+ * that restates the flags cannot notice one being removed (#1101).
+ *
+ * `--no-env-file` keeps the seat's gitignored repo-root `.env` out of the test
+ * runtime. Bun autoloads it (measured, bun 1.4.2: a `.env` in cwd reaches
+ * `process.env` and fails a probe test), and on a seat that file carries
+ * container-absolute values (`CLAUDISH_CAPTURE_DIR=/captures`,
+ * `CLAUDISH_OVERFLOW_CAPS_PATH=/var/cache/claudish/...`) that change what the
+ * suite measures. CI and fresh worktrees have no `.env`, so this flag makes
+ * the seat run measure the same population as CI (#1101).
+ *
+ * `testPath` also takes the exact-file list of a partition (this base's
+ * partitioned runner): the real runner spawns through THIS helper too, so a
+ * partition cannot grow a private copy of the argv without the flag.
+ */
+export function suiteSpawnArgs(
+  testPath: string | readonly string[] = "packages/cli/src",
+  timeoutMs: number = DEFAULT_TEST_TIMEOUT_MS
+): string[] {
+  const targets = typeof testPath === "string" ? [testPath] : testPath;
+  return ["--no-env-file", "test", ...targets, "--timeout", String(timeoutMs), "--isolate"];
+}
+
 export interface StrictBaseline {
   /** commit the baseline was captured on, for staleness checks */
   sha: string;
@@ -575,16 +600,12 @@ export function realSuiteRunner(
     const targets = opts.testFiles
       ? opts.testFiles.map((f) => `./${f}`)
       : [opts.testPath ?? TEST_ROOT];
-    const r = spawnSync(
-      process.execPath,
-      ["test", ...targets, "--timeout", String(DEFAULT_TEST_TIMEOUT_MS), "--isolate"],
-      {
-        encoding: "utf-8",
-        maxBuffer: 64 * 1024 * 1024,
-        cwd,
-        timeout: wall.ms,
-      }
-    );
+    const r = spawnSync(process.execPath, suiteSpawnArgs(targets, DEFAULT_TEST_TIMEOUT_MS), {
+      encoding: "utf-8",
+      maxBuffer: 64 * 1024 * 1024,
+      cwd,
+      timeout: wall.ms,
+    });
     const raw = (r.stdout ?? "") + (r.stderr ?? "");
     if (r.error)
       return {

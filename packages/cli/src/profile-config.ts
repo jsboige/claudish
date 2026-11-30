@@ -971,10 +971,15 @@ export function getRunModelMapping(profileName?: string): RunModelMapping {
     const fromLocal = local?.profiles[name];
     if (fromLocal) return { models: fromLocal.models ?? {}, projectProfile: name };
     const fromGlobal = loadConfig().profiles[name];
-    if (fromGlobal) return { models: fromGlobal.models, projectProfile: null };
+    // #1246 — a profile PRESENT in config.json but written without the `models`
+    // key used to yield `undefined` here, and the one production caller
+    // (`startNativePinAutoWatch`) died on it 30 s after the boot. The type says
+    // `models` is required; the file on disk does not always carry it. On this
+    // base the resolved profile comes from two readers, so both carry the guard.
+    if (fromGlobal) return { models: fromGlobal.models ?? {}, projectProfile: null };
     if (profileName) return { models: {}, projectProfile: null };
   }
-  return { models: getDefaultProfile("global").models, projectProfile: null };
+  return { models: getDefaultProfile("global").models ?? {}, projectProfile: null };
 }
 
 /**

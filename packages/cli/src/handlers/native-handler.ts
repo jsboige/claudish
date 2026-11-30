@@ -30,6 +30,7 @@ import {
 import { noteProxyKeyAuthentication } from "./shared/proxy-key-rotation.js";
 import { matchesProxyKey } from "./shared/proxy-keys.js";
 import { appendUpstreamError, createResponseCapture } from "./shared/response-capture.js";
+import { setServedModel } from "./shared/served-model-header.js";
 import {
   type UpstreamReaderSlot,
   cancelEndsUpstreamWork,
@@ -131,7 +132,14 @@ export class NativeHandler implements ModelHandler {
     // "Invalid signature in thinking block". See thinking-signature.ts for why
     // this belongs on the native path only, and which case it deliberately
     // still misses.
-    const strippedThinking = stripUnsignedThinkingBlocks(payload.messages);
+    //
+    // #597 — on the native wire the opt-in also removes the FOREIGN 64-hex
+    // digest and the Claudish-carried marker: this handler IS the native wire,
+    // which is what makes the strip wire-discriminated rather than a guess on
+    // signature shape.
+    const strippedThinking = stripUnsignedThinkingBlocks(payload.messages, {
+      stripForeignHexSignature: true,
+    });
     if (strippedThinking > 0) {
       log(
         `[Native] stripped ${strippedThinking} unsigned thinking block(s) from history for ${target} (foreign-provider origin)`
@@ -322,7 +330,7 @@ export class NativeHandler implements ModelHandler {
         // (which logs the whole stream at its end) before it resolves.
         const upstream: UpstreamReaderSlot = {};
         let cancelled = false;
-        return c.body(
+        const streamResponse = c.body(
           new ReadableStream(
             cancelEndsUpstreamWork<Uint8Array>(upstream, {
               async start(controller) {
@@ -447,6 +455,10 @@ export class NativeHandler implements ModelHandler {
             },
           }
         );
+        // #1128: the concrete is `target` — post-pin payload.model, the same
+        // string the native capture records (createResponseCapture above).
+        setServedModel(streamResponse, target);
+        return streamResponse;
       }
 
       // Handle JSON. A non-success body is upstream text that may echo the
@@ -483,7 +495,12 @@ export class NativeHandler implements ModelHandler {
         responseHeaders["anthropic-version"] = anthropicResponse.headers.get("anthropic-version")!;
       }
 
-      return c.json(data, { status: anthropicResponse.status as any, headers: responseHeaders });
+      const jsonResponse = c.json(data, {
+        status: anthropicResponse.status as any,
+        headers: responseHeaders,
+      });
+      setServedModel(jsonResponse, target); // #1128: the concrete that served — post-pin payload.model
+      return jsonResponse;
     } catch (error) {
       const message = redactForClient(String(error));
       log(`[Native] Fetch Error: ${message}`);

@@ -227,3 +227,160 @@ Describe 'Get-SidecarProcesses (identity: bun.exe + live pid + pattern)' {
         $hit[0].ProcessId | Should -Be 1
     }
 }
+
+<#
+    #1273 point 3 -- the watchdog read a 503 "stalled" as death.
+
+    /health answers 503 with status "stalled" while a stream is in flight
+    without progress, and that body IS the proxy's health document. The old
+    reader tested `StatusCode -eq 200`; Invoke-WebRequest THROWS on any
+    non-2xx, so the catch returned $false, three KO ticks reached the kill
+    threshold, and the watchdog killed a LIVE sidecar with every stream in
+    flight -- the identical defect #1263 fixed on the container healthcheck,
+    one layer down. A stalled 503 is ordinary on a NOMINAL relay (the 238 s
+    TTFT #1265 recorded against a 180 s stall threshold).
+
+    The AC, in the issue's words: "a 503 whose body is the proxy's health
+    document counts as alive. No answer, or a body that is not a health
+    document, still counts as KO." The MUTANT the 503 pin kills is the old
+    `return ($r.StatusCode -eq 200)`; a second mutant -- reading
+    `.Exception.Response`, one branch per interpreter -- is killed by the
+    same pin, because that path is measured wrong on both (#1270): disposed
+    on pwsh 7, 0 chars on 5.1.
+
+    The fakes are HttpListener jobs answering a fixed (status, body), with a
+    cooperative /__stop (Stop-Job alone costs ~120 s on a job parked in
+    GetContext, as the drain suite learned).
+#>
+Describe 'Test-SidecarHealth -- a 503 carrying the health document is ALIVE (#1273)' {
+    BeforeAll {
+        . $script:WatchdogPath -ClaudishHome $env:TEMP
+
+        function Get-FreePort1273 {
+            $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $l.Start()
+            $port = ([System.Net.IPEndPoint]$l.LocalEndpoint).Port
+            $l.Stop()
+            return $port
+        }
+
+        function New-HealthFake1273 {
+            param([int]$Status, [string]$Body)
+            $port = Get-FreePort1273
+            $job = Start-Job -ScriptBlock {
+                param($status, $body, $port)
+                $l = [System.Net.HttpListener]::new()
+                $l.Prefixes.Add("http://127.0.0.1:$port/")
+                try { $l.Start() } catch { return }
+                try {
+                    while ($true) {
+                        $ctx = $l.GetContext()
+                        $isStop = $false
+                        # try INSIDE the loop: one failed answer must not take
+                        # the listener down for the next request.
+                        try {
+                            $isStop = ($ctx.Request.Url.AbsolutePath -eq '/__stop')
+                            if ($isStop) {
+                                $code = 200
+                                $text = '{"stopping":true}'
+                            } else {
+                                $code = $status
+                                $text = $body
+                            }
+                            $buf = [System.Text.Encoding]::UTF8.GetBytes($text)
+                            $ctx.Response.StatusCode = $code
+                            $ctx.Response.ContentType = 'application/json'
+                            $ctx.Response.ContentLength64 = $buf.Length
+                            $ctx.Response.OutputStream.Write($buf, 0, $buf.Length)
+                            $ctx.Response.Close()
+                        } catch { }
+                        if ($isStop) { break }
+                    }
+                } catch { } finally { try { $l.Stop(); $l.Close() } catch { } }
+            } -ArgumentList $Status, $Body, $port
+            # Readiness on a raw TCP connect: it proves the listener accepts
+            # WITHOUT spending a scripted answer (the queue here is fixed, but
+            # this keeps the idiom uniform with the drain fixtures).
+            $ready = $false
+            for ($i = 0; $i -lt 60; $i++) {
+                $c = [System.Net.Sockets.TcpClient]::new()
+                try {
+                    $c.Connect('127.0.0.1', $port)
+                    $ready = $true
+                    break
+                } catch { Start-Sleep -Milliseconds 100 } finally { try { $c.Close() } catch { } }
+            }
+            return [pscustomobject]@{ Job = $job; Port = $port; Ready = $ready }
+        }
+
+        function Remove-HealthFake1273($fake) {
+            try { $null = Invoke-WebRequest -Uri "http://127.0.0.1:$($fake.Port)/__stop" -TimeoutSec 3 -UseBasicParsing } catch { }
+            $null = Wait-Job -Job $fake.Job -Timeout 5
+            Stop-Job -Job $fake.Job -ErrorAction SilentlyContinue
+            Remove-Job -Job $fake.Job -Force -ErrorAction SilentlyContinue
+        }
+
+        $script:Fake200 = New-HealthFake1273 -Status 200 -Body '{"status":"ok","activeStreams":0,"pendingRequests":0}'
+        # What a NOMINAL relay actually answers mid-stream (238 s TTFT measured).
+        $script:Fake503 = New-HealthFake1273 -Status 503 -Body '{"status":"stalled","activeStreams":2,"pendingRequests":3}'
+        # A reverse proxy or another service answering on that port.
+        $script:Fake503Html = New-HealthFake1273 -Status 503 -Body '<html><body>Bad Gateway</body></html>'
+        # JSON, but not OUR document: no activeStreams.
+        $script:Fake503OtherJson = New-HealthFake1273 -Status 503 -Body '{"error":"service unavailable","uptime":12}'
+
+        foreach ($f in @($script:Fake200, $script:Fake503, $script:Fake503Html, $script:Fake503OtherJson)) {
+            if (-not $f.Ready) { throw "health fake on port $($f.Port) never accepted a connection" }
+        }
+    }
+
+    AfterAll {
+        foreach ($f in @($script:Fake200, $script:Fake503, $script:Fake503Html, $script:Fake503OtherJson)) {
+            if ($null -ne $f) { Remove-HealthFake1273 $f }
+        }
+    }
+
+    It '200 -> alive (unchanged: the watchdog needs liveness, not "serving")' {
+        Test-SidecarHealth -Port $script:Fake200.Port -TimeoutSec 5 | Should -BeTrue
+    }
+
+    It '503 carrying the health document -> ALIVE (the #1273 fix; the 200-only mutant dies here)' {
+        Test-SidecarHealth -Port $script:Fake503.Port -TimeoutSec 5 | Should -BeTrue
+    }
+
+    It '503 with a non-JSON body (an HTML error page) -> KO' {
+        Test-SidecarHealth -Port $script:Fake503Html.Port -TimeoutSec 5 | Should -BeFalse
+    }
+
+    It '503 with JSON that is not the health document -> KO' {
+        Test-SidecarHealth -Port $script:Fake503OtherJson.Port -TimeoutSec 5 | Should -BeFalse
+    }
+
+    It 'no answer at all (refused port) -> KO, no throw' {
+        { Test-SidecarHealth -Port 1 -TimeoutSec 2 } | Should -Not -Throw
+        Test-SidecarHealth -Port 1 -TimeoutSec 2 | Should -BeFalse
+    }
+
+    It 'a port that accepts and never answers -> KO, bounded, no throw' {
+        # Started but never Accept()ed: the connection sits in the backlog and
+        # the request is never answered. In-process on purpose -- no job, so
+        # nothing can be left behind.
+        $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $l.Start()
+        try {
+            $port = ([System.Net.IPEndPoint]$l.LocalEndpoint).Port
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $r = Test-SidecarHealth -Port $port -TimeoutSec 2
+            $sw.Stop()
+            $r | Should -BeFalse
+            # 2 s timeout; 10 s is the ceiling that still proves "bounded".
+            $sw.Elapsed.TotalSeconds | Should -BeLessThan 10
+        } finally { try { $l.Stop() } catch { } }
+    }
+
+    It 'reads the non-2xx body from ErrorDetails.Message -- the one path measured right on both interpreters (#1270)' {
+        # Corroborative with the 503 pin above (not sufficient alone: a mutant
+        # mentioning the name in a comment would pass this and still fail the
+        # behavioural pin).
+        (Get-Command Test-SidecarHealth).ScriptBlock.ToString() | Should -Match 'ErrorDetails'
+    }
+}

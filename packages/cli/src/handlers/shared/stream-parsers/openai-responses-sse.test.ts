@@ -304,4 +304,23 @@ describe("OpenAI Responses SSE stream error with a truncated tool call", () => {
     expect(endTurn).toBeDefined();
     expect(extractText(events)).toContain("[Stream error:");
   });
+
+  // ─── #1039/#1043 closure — DROPPED on this base (#641 R1) ──────────────────
+  //
+  // main's closure pins the INTERLEAVED documented shape: two calls' argument
+  // deltas ALTERNATE (fc_1, fc_2, fc_1, …) and each block must land whole on
+  // its own call. They are not portable here, for two measured reasons:
+  //   1. the parser this base carries is not main's — `openai-responses-sse.ts`
+  //      is 253 lines against main's 955, and it has no per-call delta
+  //      accumulator: no `item_id`/`output_index` keying, no `lastDeltaSeq`/
+  //      `stopSeq` per block, no `ARG-DONE-MISMATCH` guard. The pins assert
+  //      exactly those fields, so they could not pass without porting main's
+  //      parser wholesale — a feature port, not a sync;
+  //   2. their helpers (`runStreamCollect`, `toolBlocks`, `sseChunks`,
+  //      `SSE_HEADERS`, `mockContext`, `captureStdout`) live in main's own
+  //      version of this file, which this base's file never had.
+  // The fixture DID come across (`src/test-fixtures/sse-responses/
+  // responses-multicall-interleaved.sse`): the gap is the parser, not the
+  // data. Porting #1043 belongs to the branch that owns the parser; it is
+  // recorded as an open gap in the #641 R1 PR body.
 });

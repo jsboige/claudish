@@ -31,6 +31,7 @@
  */
 
 import type { Context } from "hono";
+import { transferServedModel } from "../handlers/shared/served-model-header.js";
 import type { ModelHandler } from "../handlers/types.js";
 import { log } from "../logger.js";
 import type { HookEngine } from "./engine.js";
@@ -128,6 +129,17 @@ export async function applyResponseSeam(
   log(`[hooks] seam mode=${plan.mode} raw=${plan.raw} tap=${plan.tap ? 1 : 0}`);
   if ((plan.mode === "none" && plan.raw === 0 && !plan.tap) || !response.body) return response;
 
+  // #1128 — the served-model side-channel is keyed by Response IDENTITY, and
+  // both branches below replace the object. Without this carry the entry dies
+  // with the inner object and the route omits `x-claudish-served-model` on
+  // every hooked response — an AC4 omission, so no error anywhere, just a
+  // header that silently never arrives. Same carry as `withBudgetRelease`
+  // (#1142). No entry on the original → a no-op; never throws.
+  const carried = (out: Response): Response => {
+    transferServedModel(response, out);
+    return out;
+  };
+
   const hooks = new SeamHooks(scope, opts.sink ?? new UnavailableSink());
   const req = opts.req ?? newRequestId();
   const rawOpts = { pingIntervalMs: opts.pingIntervalMs, capBytes: opts.holdCapBytes };
@@ -137,12 +149,12 @@ export async function applyResponseSeam(
     // reaches the reader as it would with no hook, and never rejects out of the seam.
     const original = response.clone();
     try {
-      return await jsonBranch(response, hooks, plan, req, (r) =>
-        scope.raw.responseStages(r, rawOpts)
+      return carried(
+        await jsonBranch(response, hooks, plan, req, (r) => scope.raw.responseStages(r, rawOpts))
       );
     } catch (err) {
       log(`[hooks] seam not applied: ${err instanceof Error ? err.message : err}`);
-      return original;
+      return carried(original);
     }
   }
 
@@ -168,11 +180,13 @@ export async function applyResponseSeam(
       body = staged.body ?? body;
     }
     if (plan.tap) body = observeTap(body, hooks, req);
-    return new Response(body, {
-      status: response.status,
-      statusText: response.statusText,
-      headers: withoutLength(response.headers),
-    });
+    return carried(
+      new Response(body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: withoutLength(response.headers),
+      })
+    );
   } catch (err) {
     log(`[hooks] seam not applied: ${err instanceof Error ? err.message : err}`);
     return response;

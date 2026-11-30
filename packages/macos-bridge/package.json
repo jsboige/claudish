@@ -13,7 +13,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.typecheck.json",
     "lint": "biome check .",
     "format": "biome format --write .",
-    "test": "bun test"
+    "test": "bun --no-env-file test"
   },
   "dependencies": {
     "claudish": "workspace:*",

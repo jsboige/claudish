@@ -201,6 +201,14 @@ afterAll(() => {
 // ─── Group 1: Model Catalog Unit Tests ───────────────────────────────────────
 
 describe("Group 1: Model Catalog — lookupModel()", () => {
+  // Merge note (#641 R1): main resets an in-memory catalog here before and
+  // after each test (`setMemCatalogForTests(null)`, #222 c) because ITS
+  // `lookupModel()` falls back to that process-global catalog on a disk miss.
+  // This base's `lookupModel()` reads the disk cache alone
+  // (`findCacheEntry`, adapters/model-catalog.ts) and has no resolver module,
+  // so there is no memory catalog to empty: Group 1 is about the disk cache by
+  // construction.
+
   test("MiniMax-M2.7 alias → contextWindow 204800, supportsVision false", () => {
     const entry = lookupModel("MiniMax-M2.7", mockCachePath);
     expect(entry).toBeDefined();

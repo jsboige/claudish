@@ -1,6 +1,6 @@
 ---
 name: claudish-coordinate
-description: Cycle de coordination claudish sur myia-ai-01 (coordinateur, cron 8h, modèle choisi par le user) — files profondes aux workers, reviews/merges exigeants, santé hub/relais/sidecar, trafic et leak-policy Anthropic, arbitrages au user, bilan [DONE]. À invoquer au réveil du cron ou sur demande du user.
+description: Cycle de coordination claudish sur myia-ai-01 (coordinateur, cron 6h, modèle choisi par le user) — files profondes aux workers, reviews/merges exigeants, santé hub/relais/sidecar, trafic et leak-policy Anthropic, arbitrages au user, bilan [DONE]. À invoquer au réveil du cron ou sur demande du user.
 ---
 
 # Cycle de coordination claudish — myia-ai-01
@@ -11,8 +11,7 @@ description: Cycle de coordination claudish sur myia-ai-01 (coordinateur, cron 8
 
 ## Cadence et mandats
 
-- **Cron `37 */8 * * *`** (heure locale : 00:37, 08:37, 16:37 — user 04/11, « passe stp sur un cycle de 8h pour
-  économiser les tokens Anthropic »). **Le modèle est le choix du user** : Opus depuis le 13/11 vers
+- **Cron `37 */6 * * *`** (heure locale, user 22/11 : reculer le mur Opus ; remplace le 4 h du 19/11). Avant de réarmer depuis une autre session, faire confirmer le retrait de l'ancien cron par la session qui le porte. **Le modèle est le choix du user** : Opus depuis le 13/11 vers
   13:15Z (même session, modèle changé au sélecteur), Fable le 13/11 au matin (id de rôle `claude-fable[1m]`,
   sans version), Opus du 04/11 au 13/11. Le cron hérite du modèle de la session qui l'arme : vérifier le
   modèle avant tout réarmement ; un changement au sélecteur dans la même session garde le même cron.
@@ -40,7 +39,7 @@ de #445 ; tout levier nomme le contrôle qu'il touche (en principe aucun : on vi
 | | |
 |---|---|
 | Machine | `myia-ai-01`, coordinateur |
-| Workers | `po-2023` (= `po-203`), `po-2024`, `po-2025`, `po-2027` (hub-direct via le WAN), `po-2028` · `po-2026` **HS matériel** depuis le 10/10 (Maintenance#91) |
+| Workers | `po-2023` (= `po-203`), `po-2024`, `po-2025`, `po-2027` (hub-direct via le WAN), `po-2028` · `po-2026` hors file, de nouveau actif au hub (27/11) |
 | WAN | `models.myia.io` : IIS po-2023 → `.50:3000` ; porte po-2027 + crons hors site |
 | Périmètre | workspace `claudish` seul (`/coordinate` de roo-extensions est un autre mandat) |
 | Hub | `http://192.168.0.50:3000` — **po-2025** depuis le 05/09 |
@@ -62,8 +61,8 @@ chiffre ou verdict → `docs/reference/measurement-protocol.md` · relais/hub �
 `CronList`. Si le job est absent, le réarmer **immédiatement** :
 
 ```
-CronCreate(cron: "37 */8 * * *",
-           prompt: "Cycle de coordination du workspace claudish (myia-ai-01, rôle coordinateur). Lis d:\claudish\.claude\skills\claudish-coordinate\SKILL.md et exécute intégralement le cycle qu'il décrit, phases 0 à 7. Mandat user du 18/09 : endosser le rôle de coordinateur — faire avancer les issues en dispatchant une file PROFONDE (~10 grains ordonnés, avec grains de repli) à chacun des 4 workers (po-2023, po-2024, po-2025, po-2027 — mandats user 04/10 et 05/10, Phase 4c), et faire des reviews/merges exigeants. Aucun cycle idle.",
+CronCreate(cron: "37 */6 * * *",
+           prompt: "Cycle de coordination claudish (myia-ai-01). Lis d:\claudish\.claude\skills\claudish-coordinate\SKILL.md et exécute les phases 0 à 7 : santé, production et files profondes des cinq workers, revues exigeantes, mesure Z.AI et suivi Swift/MiniMax. Aucun cycle idle.",
            recurring: true)
 ```
 
@@ -117,9 +116,10 @@ Règles de verdict :
 - **Jamais de leak-policy depuis les logs du sidecar** : en NOMINAL, il est muet sur mon propre trafic. La
   source est le **corpus hub** (SMB, lecture seule). Écrire « à travers claudish », jamais « ailleurs ».
 - **Verdict en une commande (#445)** : `python scripts/native-consumption.py --leak-policy --since <J>T<HH>
-  --captures-dir //192.168.0.50/d$/claudish-captures`. Facturé = le backend qui a servi (`resp-*-native-*`),
-  appariement par l'en-tête de la réponse (le rang `rNNNN` n'est pas une clé). **Exit 3 = verdict refusé** :
-  Opus sans machine (le relais préserve l'en-tête, il ne le pose jamais) ou non apparié. Archives : reference.md § Phase 3.
+  --until <+1 h> --captures-dir //192.168.0.50/d$/claudish-captures`, **un lot ≤ 1 h par cycle, jamais relancé**
+  (3/3 plus longs ont coïncidé avec un décrochage du hub, reference.md § Phase 3). Facturé = backend qui a
+  servi (`resp-*-native-*`), appariement par l'en-tête de la réponse (pas le rang `rNNNN`). **Exit 3 = verdict
+  refusé** : Opus sans machine (le relais préserve l'en-tête sans le poser) ou non apparié. Archives : reference.md § Phase 3.
 - **Transcripts** : dédupliquer par `message.id` (les `agent-*.jsonl` rejouent ~2,5×) ; motif sans
   `[1m]` et sens attendu (hub ≥ transcripts) : reference.md § Phase 3.
 
@@ -170,9 +170,9 @@ de consolidation, commentaire de tenue d'une issue) : `docs/reference/coordinati
 - Chaque grain porte son issue, un AC vérifiable et sa taille. `[CLAIMED] #NN` au démarrage.
 - Un grain qui tient seul s'écrit au gabarit `.github/ISSUE_TEMPLATE/grain.md` : le même texte sert une session
   cloud (label `cloud-ready` + échéance) ou un worker. Règles : `docs/reference/delegation-protocol.md`.
-- **Cohérence** : une zone par worker, et deux files ne touchent pas les mêmes fichiers. Pas de PR empilée :
+- **Cohérence** : une zone par worker, et deux files ne portent ni le même grain ni les mêmes fichiers. Pas de PR empilée :
   un grain qui dépend d'un merge va en fin de file.
-- La file **se renouvelle** : le DM republie la file entière, pas un delta.
+- La file **se renouvelle** : le DM republie la file entière, pas un delta ; corps d'abord dans `.tmp/q<id>-<w>.md`.
 - **Échéance avant le prochain tir des lanes** (reset de quota…) : `[WAKE-CLAUDE] <machine>:<workspace>`
   à chaque siège sans session vivante, dans le tour du post (#1089, reference.md § Phase 4c).
 - Au bilan : grains dispatchés vs livrés, par worker.
@@ -193,10 +193,11 @@ représenté en Phase 6.
 
 - **Gate ex-ante** : tout geste infra ou trafic du workspace (recreate/restart, `.env`/config, routage,
   onboarding provider, probe qui consomme du budget) passe par un `[PROPOSAL]` — objectif, commandes
-  exactes, rayon d'impact, rollback, état attendu — puis attend mon `[ACK]` (il suffit, user 23/09 ; le
-  plan d'exécution reste un artefact obligatoire). **Chaque cycle : scanner et trancher les `[PROPOSAL]`
-  en attente**, par `roosync_dashboard` read, l'inbox, et `read_archive` pour toute PROPOSAL citée par un
-  `CONDENSATION-SUMMARY` ; le GDrive retarde (reference.md).
+  exactes, rayon d'impact, rollback, état attendu — puis attend mon `[ACK]` (il suffit, user 23/09 ; plan
+  d'exécution obligatoire). **Chaque cycle : scanner et trancher les `[PROPOSAL]` en attente** (dashboard,
+  inbox, `read_archive` si un `CONDENSATION-SUMMARY` en cite une ; reference.md).
+- **ACK de classe (27/11)** : cascade de rôle mandatée par le user, même image, env seul → 30 min
+  d'objection. Bornes et attente d'une PROPOSAL : reference.md.
 - **Urgence** (flotte à l'arrêt) : agir, `[INCIDENT]` + post-mortem ≤ 1 h, validation ex-post.
 - **Preuves post-restart du hub (≤ 15 min)** : la ligne `[Failover] configured=N auto=on`, `/health`,
   `test -f` sur chaque bind fichier, et le relais NOMINAL.
@@ -213,6 +214,7 @@ bilan contient :
 - le **tableau d'avancement mesuré** (user, 04/10) : PRs mergées/fermées/ouvertes depuis le cycle
   précédent ; chaque PR ouverte — qui la tient et son âge (toute PR > 24 h nommée) ; issues actionnables
   sans activité ≥ 7 j ; issues en dérive (enquête sans livrable, cas #298) ;
+- Z.AI et rendement Swift/MiniMax : [tableau de pilotage #445](reference.md#tableau-de-pilotage-445--mandat-du-1911) ;
 - l'état du cron (Phase 7).
 
 ### Phase 7 — Cron (sortie, CRITIQUE)

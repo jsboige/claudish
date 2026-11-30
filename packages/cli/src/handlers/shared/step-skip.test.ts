@@ -19,6 +19,7 @@ import {
   STEP_SKIP_HEADER,
   classifyConcurrencyRefusal,
   encodeStepSkipHeader,
+  isConcurrencyRefusalWalk,
   readStepSkip,
   stepSkipDisabled,
 } from "./step-skip.js";
@@ -124,5 +125,52 @@ describe("#679/#684 — the concurrency-refusal classifier (row 7b)", () => {
     expect(
       readStepSkip(withHeader(encodeStepSkipHeader("busy", CONCURRENCY_REFUSAL_SKIP_DETAIL)))
     ).toEqual({ reason: "busy", detail: "code=1302" });
+  });
+});
+
+describe("isConcurrencyRefusalWalk (#781) — read from the #679 header, never the body", () => {
+  // The body the cascade loop sees is the Anthropic envelope, which has lost
+  // `error.code`; this is what that response looks like on the nominal.
+  // (Merge note, #641 R1: main's module-level `body(error)` helper is not this
+  // file's — v14's `body` is scoped to the classifier describe and takes
+  // `(code, message)` — so the envelope is serialized here.)
+  const enveloped = (status: number, skip?: string) =>
+    new Response(
+      JSON.stringify({
+        type: "error",
+        error: { type: "rate_limit_error", message: "Rate limit reached for requests" },
+      }),
+      { status, headers: skip ? { [STEP_SKIP_HEADER]: skip } : {} }
+    );
+
+  test("429 + `busy; code=1302` walks", () => {
+    expect(isConcurrencyRefusalWalk(enveloped(429, "busy; code=1302"), {})).toBe(true);
+  });
+
+  test("the same wording WITHOUT the annotation does not walk — the code is the contract", () => {
+    expect(isConcurrencyRefusalWalk(enveloped(429), {})).toBe(false);
+  });
+
+  test("a busy skip that is not a 1302 (limiter wait, endpoint budget) does not walk on this predicate", () => {
+    expect(isConcurrencyRefusalWalk(enveloped(429, "busy; wait=2000"), {})).toBe(false);
+    expect(isConcurrencyRefusalWalk(enveloped(429, "busy"), {})).toBe(false);
+    expect(isConcurrencyRefusalWalk(enveloped(429, "busy; code=13020"), {})).toBe(false);
+  });
+
+  test("another skip reason carrying the same detail does not walk", () => {
+    expect(isConcurrencyRefusalWalk(enveloped(429, "context; code=1302"), {})).toBe(false);
+  });
+
+  test("status gate: only the bare 429 — the 529 variant is already walk-class elsewhere", () => {
+    expect(isConcurrencyRefusalWalk(enveloped(529, "busy; code=1302"), {})).toBe(false);
+    expect(isConcurrencyRefusalWalk(enveloped(200, "busy; code=1302"), {})).toBe(false);
+  });
+
+  test("kill switch: only an explicit 0 disarms", () => {
+    const r = () => enveloped(429, "busy; code=1302");
+    expect(isConcurrencyRefusalWalk(r(), { CLAUDISH_FAILOVER_1302_WALK: "0" })).toBe(false);
+    expect(isConcurrencyRefusalWalk(r(), { CLAUDISH_FAILOVER_1302_WALK: " 0 " })).toBe(false);
+    expect(isConcurrencyRefusalWalk(r(), { CLAUDISH_FAILOVER_1302_WALK: "" })).toBe(true);
+    expect(isConcurrencyRefusalWalk(r(), { CLAUDISH_FAILOVER_1302_WALK: "1" })).toBe(true);
   });
 });

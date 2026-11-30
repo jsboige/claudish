@@ -16,6 +16,7 @@ import { ComposedHandler, getRecoveryHint } from "./composed-handler.js";
 import { extractUpstreamStatus } from "./shared/anthropic-error.js";
 import { authVerdict } from "./shared/auth-failure.js";
 import { abortedResponse, callAborted } from "./shared/call-context.js";
+import { isClientGoneResponse } from "./shared/client-gone.js";
 import { decideHopFailure } from "./shared/hop-decision.js";
 import { hasQuotaExhaustionWording } from "./shared/quota-exhaustion.js";
 import { isSubscriptionProvider } from "./shared/remote-provider-types.js";
@@ -91,6 +92,11 @@ export class FallbackHandler implements ModelHandler {
         // The caller stopped waiting while this hop ran: its answer goes back
         // as it is, before any retry decision or stderr line.
         if (callAborted(c)) return response;
+
+        // #1209 (2/2): the client left — the marked answer is a NON-state. No
+        // candidate "served", so none is credited and no retry is spent on a
+        // client that will never read it.
+        if (isClientGoneResponse(response)) return response;
 
         // Success — cache the working provider index and return immediately
         if (response.ok) {

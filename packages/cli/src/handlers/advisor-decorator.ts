@@ -76,6 +76,7 @@ import {
   stubAdvisorAdvice,
   swapAdvisorToolInBody,
 } from "./native-handler-advisor.js";
+import { transferServedModel } from "./shared/served-model-header.js";
 import type { ModelHandler } from "./types.js";
 
 declare module "hono" {
@@ -534,11 +535,19 @@ function tapAdvisorResponse(
     { highWaterMark: 0 }
   );
 
-  return new Response(passthrough, {
+  const rebuilt = new Response(passthrough, {
     status: response.status,
     statusText: response.statusText,
     headers: response.headers,
   });
+  // #1128 — the served-model side-channel is keyed by Response IDENTITY, and
+  // the rebuild above replaces the object: without this carry the entry dies
+  // with the inner object and the route omits `x-claudish-served-model` on
+  // every scanned response — an AC4 omission, so no error anywhere, just a
+  // header that silently never arrives. Same carry as `withBudgetRelease`
+  // (#1142). No entry on the original → a no-op; never throws.
+  transferServedModel(response, rebuilt);
+  return rebuilt;
 }
 
 type ScanKind = "sse" | "json";
