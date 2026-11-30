@@ -734,10 +734,12 @@ def main():
     print("machine:workspace — machine = enveloppe req (le siege demandeur, jamais le "
           "nom de l'archive) ; workspace = meme heuristique que ci-dessus ; "
           "une ligne par machine:workspace, aucun total par machine, trie par OUT:")
-    print(f"  {'machine':18s} {'workspace':22s} {'n':>5s} {'OUT tok':>11s} "
+    machine_width = max([18] + [len(machine) for machine, _ in mws])
+    workspace_width = max([22] + [len(workspace) for _, workspace in mws])
+    print(f"  {'machine':{machine_width}s} {'workspace':{workspace_width}s} {'n':>5s} {'OUT tok':>11s} "
           f"{'in frais':>10s} {'cache_read':>12s} {'compact':>7s} {'continu':>7s}")
     for (_mach, _w), m in sorted(mws.items(), key=lambda kv: (-kv[1]["out"], kv[0])):
-        print(f"  {_mach:18s} {_w:22s} {m['n']:5d} {m['out']:11,d} {m['in']:10,d} "
+        print(f"  {_mach:{machine_width}s} {_w:{workspace_width}s} {m['n']:5d} {m['out']:11,d} {m['in']:10,d} "
               f"{m['cr']:12,d} {m['compact']:7d} {m['cont']:7d}")
     print(_machine_workspace_control(_mx_n, _paired, tot["unp"], unreadable_envelopes))
     print()

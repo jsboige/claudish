@@ -41,6 +41,7 @@ Exit codes (quarantine): 0 every listed file moved · 1 a problem was reported
   # independent recount: run the same scan again; the target is exit 0.
 """
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -254,6 +255,9 @@ def cmd_quarantine(a):
             problems += 1
             continue
         moved += 1
+    with open(manifest, "a", encoding="utf-8", newline="\n") as mf:
+        stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        mf.write(f"# run {stamp} moved={moved} problems={problems}\n")
     left = sum(1 for name, _s, _h in rows if os.path.exists(os.path.join(a.dir, name)))
     in_dest = sum(1 for e in os.scandir(a.dest) if e.is_file() and e.name != "MANIFEST.tsv")
     print(f"moved {moved} | problems {problems} | listed left in root {left} | files in quarantine {in_dest}")

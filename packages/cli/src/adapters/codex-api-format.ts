@@ -13,7 +13,80 @@
 
 import { BaseAPIFormat, type AdapterResult, matchesModelFamily } from "./base-api-format.js";
 import { mapToolChoiceToResponsesAPI } from "../handlers/shared/format/openai-tools.js";
+import { log } from "../logger.js";
 import type { StreamFormat } from "../providers/transport/types.js";
+
+/**
+ * The `reasoning.effort` every Codex payload carried before #1302, and still
+ * the value sent when CLAUDISH_CODEX_EFFORT is unset, empty or unusable.
+ */
+export const DEFAULT_CODEX_EFFORT = "medium";
+
+/**
+ * Levels the Responses API spells for `reasoning.effort`. Which of them a
+ * given backend model ACCEPTS is not known from this list: a level outside a
+ * model's range is the backend's to refuse. Measured 30/11 on gpt-6.1-terra
+ * (#1302): `none` `low` `medium` `high` `xhigh` `max` accepted, `minimal`
+ * refused with 400 `unsupported_value`. Measure a model before setting a level
+ * for it on the fleet.
+ */
+export const CODEX_EFFORTS: ReadonlySet<string> = new Set([
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+
+/**
+ * #1302 — the `reasoning.effort` a Codex payload carries, from
+ * CLAUDISH_CODEX_EFFORT. Re-read per request, like CLAUDISH_GLM54_EFFORT: the
+ * fleet moves this during a quota crunch.
+ *
+ * Two forms:
+ * - a bare level (`low`) applies to every Codex model;
+ * - a comma list of `model=level` (`gpt-6.1-terra=low,*=medium`) picks per
+ *   model. The model is matched exactly, case-insensitive, on the name
+ *   without its provider prefix; `*` is the fallback entry.
+ *
+ * Anything unusable (an unknown level, an entry without `=`, no entry for this
+ * model) falls back to DEFAULT_CODEX_EFFORT, so the variable can never disarm
+ * the payload or invent a level the backend has not been shown to accept.
+ */
+export function resolveCodexEffort(
+  model: string,
+  raw: string | undefined = process.env.CLAUDISH_CODEX_EFFORT
+): string {
+  const value = (raw || "").trim().toLowerCase();
+  if (!value) return DEFAULT_CODEX_EFFORT;
+
+  if (!value.includes("=")) {
+    if (CODEX_EFFORTS.has(value)) return value;
+    log(`[CodexAPIFormat] Unrecognized CLAUDISH_CODEX_EFFORT='${value}', using '${DEFAULT_CODEX_EFFORT}'`);
+    return DEFAULT_CODEX_EFFORT;
+  }
+
+  const wanted = model.trim().toLowerCase();
+  let fallback: string | null = null;
+  for (const entry of value.split(",")) {
+    const eq = entry.indexOf("=");
+    if (eq < 0) {
+      if (entry.trim()) log(`[CodexAPIFormat] CLAUDISH_CODEX_EFFORT entry '${entry.trim()}' has no '=', ignored`);
+      continue;
+    }
+    const key = entry.slice(0, eq).trim();
+    const level = entry.slice(eq + 1).trim();
+    if (!CODEX_EFFORTS.has(level)) {
+      log(`[CodexAPIFormat] CLAUDISH_CODEX_EFFORT entry '${entry.trim()}' has an unknown level, ignored`);
+      continue;
+    }
+    if (key === wanted) return level;
+    if (key === "*" && fallback === null) fallback = level;
+  }
+  return fallback ?? DEFAULT_CODEX_EFFORT;
+}
 
 /**
  * Normalize model name for ChatGPT backend API.
@@ -80,7 +153,7 @@ export class CodexAPIFormat extends BaseAPIFormat {
       store: false,
       include: ["reasoning.encrypted_content"],
       reasoning: {
-        effort: "medium",
+        effort: resolveCodexEffort(normalizedModel),
         summary: "auto",
       },
       text: {

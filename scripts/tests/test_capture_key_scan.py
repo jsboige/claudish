@@ -19,6 +19,8 @@ import sys
 import tempfile
 from unittest import mock
 
+import pytest
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location(
     "capture_key_scan", os.path.join(HERE, "..", "capture-key-scan.py"))
@@ -152,12 +154,16 @@ def test_quarantine_moves_rehashes_and_refuses_a_changed_file():
         assert os.path.exists(os.path.join(dest, "req-1-1-2026-11-29T10-00-00-000Z-direct.json"))
         with open(os.path.join(dest, "MANIFEST.tsv"), encoding="utf-8") as fh:
             man = fh.read()
-        assert man.count("\n") == 3, "the manifest lists every TSV row, written before any move"
+        assert man.count("\n") == 4, "the manifest lists every TSV row and the completed run"
+        assert man.splitlines()[-1].startswith("# run ") and man.splitlines()[-1].endswith("Z moved=1 problems=1")
         # rescan + quarantine the changed file: the earlier move is recognised, not a problem
         run(["scan", "--dir", cap, "--day", "2026-11-29", "--config", cfg,
              "--names", "KEY_A,KEY_B", "--out", tsv])
         rc, out, _ = run(["quarantine", "--dir", cap, "--tsv", tsv, "--dest", dest])
         assert rc == 0 and "moved 1 | problems 0 | listed left in root 0 | files in quarantine 2" in out, out
+        with open(os.path.join(dest, "MANIFEST.tsv"), encoding="utf-8") as fh:
+            markers = [line.strip() for line in fh if line.startswith("# run ")]
+        assert len(markers) == 2 and markers[1].endswith("Z moved=1 problems=0")
         rc, out, _ = run(["scan", "--dir", cap, "--day", "2026-11-29", "--config", cfg,
                           "--names", "KEY_A,KEY_B", "--out", tsv])
         assert rc == 0, "independent recount after quarantine: target 0"
@@ -260,7 +266,8 @@ def test_quarantine_is_a_rename_not_a_copy():
         cap, tsv, dest = _quarantine_setup(tmp)
         names = [x["name"] for x in rows(tsv)]
         before = {n: os.stat(os.path.join(cap, n)).st_ino for n in names}
-        assert all(before.values()), "this filesystem reports no inode; the pin cannot bite here"
+        if not all(before.values()):
+            pytest.skip("this filesystem reports inode 0; the rename identity pin cannot bite here")
         rc, out, _ = run(["quarantine", "--dir", cap, "--tsv", tsv, "--dest", dest])
         assert rc == 0, out
         after = {n: os.stat(os.path.join(dest, n)).st_ino for n in names}
