@@ -3014,6 +3014,22 @@ describe("#91 — grace before arming + retry-after burst discrimination", () =>
     CLAUDISH_FAILOVER_AUTO: "1",
   } as NodeJS.ProcessEnv;
 
+  // #1308 — local to this block: the older helper lives in another describe.
+  const captureStderr = (fn: () => void): string[] => {
+    const lines: string[] = [];
+    const realWrite = process.stderr.write.bind(process.stderr);
+    (process.stderr as any).write = (chunk: any) => {
+      lines.push(String(chunk));
+      return true;
+    };
+    try {
+      fn();
+    } finally {
+      (process.stderr as any).write = realWrite;
+    }
+    return lines;
+  };
+
   it("a single isolated qualifying refusal does not arm the role (ARM_AFTER=2 default)", () => {
     initFailover({ ...AUTO_ON });
     const v = onNominalRefusal("opus", "HTTP 429 from claude-opus-5", null, WALL_BODY);
@@ -3037,6 +3053,48 @@ describe("#91 — grace before arming + retry-after burst discrimination", () =>
     const v2 = onNominalRefusal("opus", "HTTP 429 from claude-opus-5", null, WALL_BODY);
     expect(v2.outcome).toBe("grace");
     expect(isFailoverActive("opus")).toBe(false);
+  });
+
+  // #1308 — the threshold path used to be silent, so the log read "1/2" forever
+  // while every SECOND refusal actually met the threshold and had its arm
+  // refused by configuration. Measured 2026-11-30 on po-2027: 10 refusals off a
+  // `[Z.AI] HTTP 429` wall, `[Failover] ARM-GRACE … ( *) — qualifying refusal
+  // 1/2` on every one of them, and a fleet lane concluded the counter was
+  // broken. The refusal must now name the precondition that stopped it.
+  it("a threshold met but unarmed says WHY (auto-arm off) — #1308", () => {
+    initFailover({ ...OPUS_TO_QWEN }); // rule present, CLAUDISH_FAILOVER_AUTO absent
+    const lines = captureStderr(() => {
+      onNominalRefusal("opus", "HTTP 429 from claude-opus-5", null, WALL_BODY);
+      const v2 = onNominalRefusal("opus", "HTTP 429 from claude-opus-5", null, WALL_BODY);
+      expect(v2.outcome).toBe("grace");
+    });
+    const refused = lines.filter((l) => l.includes("ARM-REFUSED"));
+    expect(refused.length).toBe(1);
+    expect(refused[0]).toContain("threshold met (2/2)");
+    expect(refused[0]).toContain("auto-arm is off");
+    expect(isFailoverActive("opus")).toBe(false);
+  });
+
+  it("a threshold met but unarmed says WHY (no rule for the role) — #1308", () => {
+    initFailover({ CLAUDISH_FAILOVER_AUTO: "1" }); // auto-arm on, no rule for any role
+    const lines = captureStderr(() => {
+      onNominalRefusal("opus", "HTTP 429 from claude-opus-5", null, WALL_BODY);
+      onNominalRefusal("opus", "HTTP 429 from claude-opus-5", null, WALL_BODY);
+    });
+    const refused = lines.filter((l) => l.includes("ARM-REFUSED"));
+    expect(refused.length).toBe(1);
+    expect(refused[0]).toContain("no failover rule for role 'opus'");
+    expect(refused[0]).toContain("CLAUDISH_FAILOVER_OPUS");
+  });
+
+  it("an ARMED transition logs no ARM-REFUSED line — #1308", () => {
+    initFailover({ ...AUTO_ON });
+    const lines = captureStderr(() => {
+      onNominalRefusal("opus", "HTTP 429 from claude-opus-5", null, WALL_BODY);
+      const v2 = onNominalRefusal("opus", "HTTP 429 from claude-opus-5", null, WALL_BODY);
+      expect(v2.outcome).toBe("armed");
+    });
+    expect(lines.filter((l) => l.includes("ARM-REFUSED")).length).toBe(0);
   });
 
   it("ARM_AFTER=1 restores the pre-#91 arm-on-first-refusal", () => {
