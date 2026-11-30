@@ -253,7 +253,25 @@ On po-2025 the two files differ by exactly the three keys the sonnet cascade nee
 
 🔴 **Bounding the invocation COUNT does not bound the I/O VOLUME — and volume is what the hub feels (measured 2026-10-17, self-attributed).** A "bounded" leak pass (one `tool-gap.py` invocation, one 7z extraction, one `native-consumption.py` run — all inside the rule above) still wrote and then deleted **18.5 GB** across 32 356 extracted files in ~35 min of afternoon traffic; the relay logged **6 AUTONOMOUS episodes 14:06→14:33Z** with the exact saturation signature (heartbeat timeouts, deep-probe 2-3× slower, `/health` fast, process alive), zero client impact (the cascade covered, 66 requests served locally), and the dip closed ~3 min after the scratch delete. The rule's three bounds were all honored and the dip happened anyway: a single archive extraction is a full-corpus sweep by another name. **Corollaries**: (a) an instrument pass whose input is a whole-day archive (`native-trend.py --days`, leak passes on `captures-*.7z`) runs **in the calm window right after the nightly compaction** (post-02:47Z), never in daytime traffic — the fleet's tolerance for a pre-dawn dip is categorically higher; (b) extract the **smallest sufficient subset** (pairing needs the req envelopes, but a resp-only question must not unpack the req half); (c) when a daytime pass is unavoidable, say so on the dashboard BEFORE running it, so the next flap investigation finds the confounder declared instead of discovered.
 
+## Reading a claudish config (`config-view.py`)
 
+🔴 **A claudish `config.json` is read through `scripts/config-view.py`, never through `cat`, `sed`, `jq` or a `grep -v` filter.** The tool prints a string only when its key is on an allowlist (`url`, `format`, `kind`, `model`, any `*_URL`/`*Url`, the `models`/`modelMap`/`routing` subtrees) **and** the string is name-shaped **and** its key does not name a credential (`apiKey`, `API_KEY`, `token`, `secret`, `password`, `auth`, `bearer`: a denylist layered on top of the allowlist, so it can only narrow what prints, never widen it, and it holds inside the `models`/`modelMap`/`routing` subtrees too, where the subtree allowlist would otherwise print any name-shaped string). A URL is rebuilt whatever the case of its scheme (`HTTP://` as well as `http://`): host and path are kept, the userinfo is withheld. Every other string comes out as `<str len=N fp=XXXXXXXX>` (sha256[:8], the fleet's way of naming a secret). Numbers, booleans and `${VAR}` references print everywhere; key names under an `inbound…` parent are fingerprinted, because an inbound-key map can be keyed by the credential. A `.env*` file is refused before it is opened.
+
+```bash
+python -I scripts/config-view.py D:/claudish-shadow/config/config.json --path customEndpoints/vllm-myia
+python -I scripts/config-view.py <config.json> --names-only     # structure only
+```
+
+**Why it is an instrument, not a rule.** On 29/11 ~00:56Z a lane read one block of the hub config with `grep -viE 'apikey|"key"|token|secret|bearer'`. The pattern does not match `VLLM_API_KEY` (there is an underscore between API and KEY), so four credential values reached a session transcript. The session routed through the hub, so the values also went into its captures. This was the third occurrence of the same class (26/10, 27/10, 29/11). The lesson "allowlist, never denylist" had been written after the second one, and it did not stop the third. A denylist fails open on every spelling it did not foresee. The allowlist fails closed: a legitimate value it does not recognise comes out as a fingerprint, which costs a second look, never a rotation. Pins and the founding shape: `scripts/tests/test_config_view.py`.
+
+**Residual risks, stated in the script.** Four limits, each a shape in which a credential WOULD print, kept because the config needs it or because it cannot be told apart from a legitimate value:
+
+1. a key NAME that is a letters-only secret shorter than 28 characters, under a parent not named `inbound…`, would print. A config that keys a map by credentials must use an `inbound…` parent name;
+2. **numbers print anywhere**, so a numeric credential would print. That is fine for a claudish config, and it is a limit, not an accident;
+3. **under `routing` (and any allowlisted subtree) a low-entropy string prints** when its key does not name a credential: routing values are free strings, and the credential denylist narrows by key name only;
+4. a scheme-less `token@host` is indistinguishable from the routing syntax `provider@model` and prints. The `user:pass@host` form (a colon before the `@`) is refused everywhere, and a URL with any scheme is rebuilt without its userinfo.
+
+From Git Bash, write the `--path` without a leading slash, because MSYS rewrites `/x` into a Windows path.
 
 ## Log lines that are NOT faults (read before escalating)
 
