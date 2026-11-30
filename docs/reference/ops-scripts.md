@@ -333,3 +333,12 @@ The guard needs no Windows seat, and on that tree its last two lines are the cen
 
 - on a **cp1252 seat**, prove with `PYTHONUTF8=1` and with a **non-ASCII temp dir** (`TEMP`/`TMP` carrying a non-ASCII character) — the child pin is load-bearing there: with the reader net alone, the two files that assert a temp PATH go red in the **default** regime on such a path;
 - on a seat whose default is not cp1252, the simulator is the cheap discriminator — a CI step set to it catches the child-side class, not `per_day`, which only `PYTHONUTF8=1` turns red.
+
+## The fleet matrix gains two LIVE cells (`fleet-matrix.ps1`, #1273 point 2)
+
+**Two columns were added to the inventory row, both read from the RUNNING container, never from the compose file:**
+
+- **`healthcheck (live)`** — the probe's **form** and the live status, from one inspect: `liveness (healthy)` (the #1267 probe: any answer is alive, a 503 `stalled` included) · `200-only (healthy)` (a `wget` probe: a 503 reads as a failure, and on a host that runs an autoheal agent that failure restarts the sidecar **undrained** — the #1263 shape) · `none` · `other` · `?` when the read gives no signal. The two readings come from the **same inspect**, so the form and the verdict can never come from two different moments.
+- **`autoheal (live)`** — the host-level amplifier, as above: `none` · `scope (agent=NAME) in-scope=a,b|none` · `?`.
+
+Both cells are inserted **before** the LAN column, which stays **last** so the existing anchored pins keep holding. A `?` anywhere sets the script's exit code to **1** (a row that is not fully measured is not a green row); exit **2** still means docker was unreachable. The cells are the **inventory**; the sibling instrument (`scripts/autoheal-guard.ps1`, #1273 point 1) is the same fact as a yes/no with an exit code, for a host that has no matrix.

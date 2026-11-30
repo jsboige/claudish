@@ -20,7 +20,12 @@ The suite pins the three classes this fleet keeps paying for:
 - UNKNOWN rendered as '?', never as a blank that reads as "ok" - including
   the docker-unreachable row, which must NOT render as "no container";
 - LAN hub reachability (#291 grain 6): ok against a live listener, a measured
-  `unreachable` that keeps exit 0, and '?' only for a malformed target.
+  `unreachable` that keeps exit 0, and '?' only for a malformed target;
+- healthcheck form and autoheal scope (#1273 point 2): the probe form read
+  from the RUNNING container (liveness / 200-only / none), the host's autoheal
+  agent and its scope - `all` with a claudish container in it is the amplifier
+  that restarted ai-01's sidecar undrained (#1263) - "no agent here" as a
+  MEASURED none, and '?' only for a read that gave no signal.
 #>
 
 BeforeAll {
@@ -36,6 +41,13 @@ function script:docker {
     $a = @($DockerArgs) -join ' '
     if ($env:FM_DOCKER_DOWN) { $global:LASTEXITCODE = 1; return @() }
     if ($a -match '^ps\b') {
+        # The LABEL listing: a second ps, with a format that carries one label
+        # per container. Which label is decided by the autoheal agent's scope
+        # key, so the fixture names it.
+        if ($a -match 'Label') {
+            if (-not $env:FM_PS_LABELS) { return @() }
+            return @($env:FM_PS_LABELS -split '@@')
+        }
         if (-not $env:FM_PS) { return @() }
         return @($env:FM_PS -split '@@')
     }
@@ -47,7 +59,24 @@ function script:docker {
         return @($env:FM_CREATED)
     }
     if ($a -match '^inspect\b') {
+        # The targeted autoheal read: ONE env key, printed server-side. The
+        # real docker prints one line per container (its name) plus the
+        # matching env line when the container carries it. The absence of an
+        # agent is therefore a MEASURED absence, not an unknown.
+        if ($a -match 'AUTOHEAL_CONTAINER_LABEL') {
+            if ($env:FM_AUTOHEAL_DOWN) { return @() }
+            if ($env:FM_AUTOHEAL_AGENTS) { return @($env:FM_AUTOHEAL_AGENTS -split '@@') }
+            return @($env:FM_PS -split '@@' | ForEach-Object { ($_ -split '\|')[0] })
+        }
         if ($a -match 'Config\.Env') { if (-not $env:FM_ENV) { return @() }; return @($env:FM_ENV -split '@@') }
+        # The healthcheck read: the container's probe + its live status. An
+        # EMPTY FM_ENV means the container's own inspect gave nothing (the
+        # container is gone), so this read gives nothing too.
+        if ($a -match 'Healthcheck') {
+            if (-not $env:FM_ENV) { return @() }
+            if (-not $env:FM_HEALTHCHECK) { return @() }
+            return @($env:FM_HEALTHCHECK -split '@@')
+        }
         if ($a -match '\.Image') { return @('sha256:9e280fb3a939a37d829c5363fa561be4fdc3d4990c063ed8581bbc4066f7c92c') }
         if ($a -match '\.Created') { if (-not $env:FM_CREATED) { return @() }; return @($env:FM_CREATED) }
         if ($a -match 'PortBindings') { if (-not $env:FM_PORTS) { return @() }; return @($env:FM_PORTS) }
@@ -101,6 +130,18 @@ exit $LASTEXITCODE
             # measured 'unreachable' in every pre-existing scenario, so no pin
             # depends on the CI runner's LAN and no test waits 2 s.
             [string]$LanHub = '127.0.0.1:1',
+            # The healthcheck of the container under test, as the inspect
+            # prints it: the probe as JSON, '#', the live status. The default
+            # is the #1267 liveness probe.
+            [string]$Healthcheck = '{"Test":["CMD","bun","run","packages/cli/src/fork/server/healthcheck-liveness.ts"],"Interval":30000000000,"Timeout":5000000000,"Retries":3,"StartPeriod":10000000000}#healthy',
+            # The autoheal agent(s) of the host: the exact lines the targeted
+            # inspect prints (a container name, then its matching env line).
+            # '' = no container carries the key: a MEASURED "no agent here".
+            [string]$AutohealAgents = '',
+            # The label listing, "name|<label value>" per line. Read only
+            # when an agent's scope names a label key instead of `all`.
+            [string]$PsLabels = '',
+            [switch]$AutohealDown,
             [switch]$NoSettings
         )
         $env:FM_TARGET = $script:MatrixPath
@@ -112,6 +153,11 @@ exit $LASTEXITCODE
         $env:FM_PORTS = $Ports
         $env:FM_BOUNDS = $Bounds
         $env:FM_LOGS = ($Logs -join '@@')
+        $env:FM_HEALTHCHECK = $Healthcheck
+        $env:FM_AUTOHEAL_AGENTS = $AutohealAgents
+        $env:FM_PS_LABELS = $PsLabels
+        $env:FM_AUTOHEAL_DOWN = ''
+        if ($AutohealDown) { $env:FM_AUTOHEAL_DOWN = '1' }
         $env:FM_DOCKER_DOWN = ''
         $settingsPath = Join-Path $script:Drive ('settings-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.json')
         if ($NoSettings) {
@@ -132,7 +178,8 @@ Describe 'fleet-matrix' {
         # are cleared here, inside the Describe.
         Remove-Item Env:FM_PS, Env:FM_ENV, Env:FM_CREATED, Env:FM_IMAGE_CREATED, Env:FM_PORTS,
             Env:FM_BOUNDS, Env:FM_LOGS, Env:FM_DOCKER_DOWN, Env:FM_SETTINGS_PATH, Env:FM_TARGET,
-            Env:FM_LAN_HUB -ErrorAction SilentlyContinue
+            Env:FM_LAN_HUB, Env:FM_HEALTHCHECK, Env:FM_AUTOHEAL_AGENTS, Env:FM_PS_LABELS,
+            Env:FM_AUTOHEAL_DOWN -ErrorAction SilentlyContinue
     }
 
     Context 'the full row, measured from live objects' {
@@ -145,7 +192,9 @@ Describe 'fleet-matrix' {
                 'CLAUDISH_FAILOVER_HAIKU='
             ) -Logs @('2026-10-28T23:09:14.145886697Z [Relay] NOMINAL after 3 OK heartbeats')
             # ACTIVE carries a value too - the fleet regex counts it, on purpose.
-            $r.Out | Should -Match '\| MYIA-[A-Z0-9-]+ \| claudish-sidecar \| 3000 \| 2026-10-27 \| https://models\.myia\.io \| unreachable \| http://localhost:3000 \| 2 names / 1 role cascade\(s\) \| 1g/1g/512 \| 1 in tail, last 2026-10-28T23:09:14\.145886697Z \|'
+            # The row is anchored to its END: 13 cells, the LAN cell last, the
+            # two #1273 cells (healthcheck form, autoheal scope) just before it.
+            $r.Out | Should -Match '\| MYIA-[A-Z0-9-]+ \| claudish-sidecar \| 3000 \| 2026-10-27 \| https://models\.myia\.io \| unreachable \| http://localhost:3000 \| 2 names / 1 role cascade\(s\) \| 1g/1g/512 \| 1 in tail, last 2026-10-28T23:09:14\.145886697Z \| liveness \(healthy\) \| none \| unreachable( \(timeout\))? \|\s*$'
             $r.Code | Should -Be 0
         }
 
@@ -217,7 +266,7 @@ Describe 'fleet-matrix' {
             [System.IO.File]::WriteAllText($settingsPath, $json, (New-Object System.Text.UTF8Encoding($false)))
             $env:FM_SETTINGS_PATH = $settingsPath
             $out = & pwsh -NoProfile -File $script:WrapperPath 2>&1 | Out-String
-            $out | Should -Match '\| \? \| \? \| \? \| \? \| \? \| http://localhost:3000 \| \? \| \? \| \? \|'
+            $out | Should -Match '\| \? \| \? \| \? \| \? \| \? \| http://localhost:3000 \| \? \| \? \| \? \| \? \| \? \|'
             $out | Should -Match 'docker unreachable'
             $LASTEXITCODE | Should -Be 2
             Remove-Item Env:FM_PS, Env:FM_ENV, Env:FM_CREATED, Env:FM_PORTS, Env:FM_LOGS,
@@ -226,7 +275,9 @@ Describe 'fleet-matrix' {
 
         It 'renders "none" when docker is up but holds no claudish container' {
             $r = Invoke-Matrix -Ps 'nginx|nginx:latest|Up 3 days'
-            $r.Out | Should -Match '\| none \| - \| - \| - \| - \| http://localhost:3000 \| - \| - \| - \|'
+            # The healthcheck cell has no container to read ('-'), but the
+            # autoheal cell is HOST-level and stays measured: 'none'.
+            $r.Out | Should -Match '\| none \| - \| - \| - \| - \| http://localhost:3000 \| - \| - \| - \| - \| none \|'
             $r.Code | Should -Be 0
         }
 
@@ -239,8 +290,10 @@ Describe 'fleet-matrix' {
         It 'flags exit 1 when inspect finds nothing for the first container' {
             # ps lists a container, inspect answers nothing: cells read ?, not blank.
             # /health stays measured (-HealthPort 1 is operator input, not docker).
+            # The healthcheck is a container read too -> '?'; the autoheal cell
+            # is a HOST read -> it stays measured ('none').
             $r = Invoke-Matrix -EnvLines @() -Created '' -Ports ''
-            $r.Out | Should -Match '\| claudish-sidecar \| \? \| \? \| \? \| unreachable \| http://localhost:3000 \| \? \| \? \| 1 in tail'
+            $r.Out | Should -Match '\| claudish-sidecar \| \? \| \? \| \? \| unreachable \| http://localhost:3000 \| \? \| \? \| 1 in tail, last [^|]+ \| \? \| none \|'
             $r.Code | Should -Be 1
         }
     }
@@ -304,6 +357,124 @@ Describe 'fleet-matrix' {
             $r = Invoke-Matrix -Bounds '1073741824|<nil>|512'
             $r.Out | Should -Match '\| \? \| 1 in tail'
             $r.Code | Should -Be 1
+        }
+    }
+
+    Context 'healthcheck form, read from the RUNNING container (#1273 point 2)' {
+        It 'prints both new columns in the header, before the LAN column' {
+            $r = Invoke-Matrix
+            $r.Out | Should -Match '\| relay transitions \| healthcheck \(live\) \| autoheal \(live\) \| LAN hub reachability \|'
+        }
+
+        It 'renders the #1267 liveness probe as liveness, with the live status' {
+            $r = Invoke-Matrix
+            $r.Out | Should -Match '\| 1 in tail, last [^|]+ \| liveness \(healthy\) \| none \|'
+            $r.Code | Should -Be 0
+        }
+
+        It 'renders the old wget probe as 200-only, never as liveness (po-2027, measured 29/11)' {
+            # The compose on disk asked for the liveness probe while the
+            # image in service still ran `wget`: the cell must say what the
+            # CONTAINER has, which is the finding.
+            $r = Invoke-Matrix -Healthcheck '{"Test":["CMD","wget","-qO-","http://0.0.0.0:3000/health"],"Interval":30000000000}#healthy'
+            $r.Out | Should -Match '\| 200-only \(healthy\) \| none \|'
+            $r.Out | Should -Not -Match 'liveness'
+            $r.Code | Should -Be 0
+        }
+
+        It 'carries the live unhealthy status beside the form' {
+            $r = Invoke-Matrix -Healthcheck '{"Test":["CMD","wget","-qO-","http://0.0.0.0:3000/health"]}#unhealthy'
+            $r.Out | Should -Match '\| 200-only \(unhealthy\) \|'
+        }
+
+        It 'renders a container without a healthcheck as a measured none' {
+            # 'null' is what the template prints for a nil Healthcheck.
+            $r = Invoke-Matrix -Healthcheck 'null#none'
+            $r.Out | Should -Match '\| 1 in tail, last [^|]+ \| none \| none \|'
+            $r.Code | Should -Be 0
+        }
+
+        It 'renders a disabled probe (Test NONE) as a measured none' {
+            $r = Invoke-Matrix -Healthcheck '{"Test":["NONE"]}#none'
+            $r.Out | Should -Match '\| 1 in tail, last [^|]+ \| none \| none \|'
+            $r.Code | Should -Be 0
+        }
+
+        It 'renders an unknown probe shape as other, never as one of the known forms' {
+            $r = Invoke-Matrix -Healthcheck '{"Test":["CMD-SHELL","curl -f http://localhost:3000/health || exit 1"]}#healthy'
+            $r.Out | Should -Match '\| other \(healthy\) \|'
+            $r.Code | Should -Be 0
+        }
+
+        It 'renders ? and exit 1 when the healthcheck read gives no signal' {
+            # An unreadable probe must never read as one of the known forms.
+            $r = Invoke-Matrix -Healthcheck ''
+            $r.Out | Should -Match '\| 1 in tail, last [^|]+ \| \? \| none \|'
+            $r.Out | Should -Not -Match 'liveness|200-only'
+            $r.Code | Should -Be 1
+        }
+
+        It 'renders ? and exit 1 on a payload it cannot parse' {
+            $r = Invoke-Matrix -Healthcheck 'not-json#healthy'
+            $r.Out | Should -Match '\| 1 in tail, last [^|]+ \| \? \| none \|'
+            $r.Code | Should -Be 1
+        }
+    }
+
+    Context 'autoheal scope, read from the HOST (#1273 points 1 and 2)' {
+        It 'renders none when no container on the host runs an autoheal agent (measured, not unknown)' {
+            $r = Invoke-Matrix
+            $r.Out | Should -Match '\| liveness \(healthy\) \| none \|'
+            $r.Code | Should -Be 0
+        }
+
+        It 'names the amplifier: an agent with scope all, a claudish container in scope (#1263)' {
+            # willfarrell/autoheal semantics: AUTOHEAL_CONTAINER_LABEL=all
+            # watches EVERY container on the host, labelled or not.
+            $r = Invoke-Matrix -Ps 'claudish-sidecar|claudish-claudish-proxy|Up 2 hours@@qdrant_autoheal|willfarrell/autoheal:latest|Up 3 weeks' `
+                -AutohealAgents '/qdrant_autoheal AUTOHEAL_CONTAINER_LABEL=all'
+            $r.Out | Should -Match '\| liveness \(healthy\) \| all \(agent=qdrant_autoheal\) in-scope=claudish-sidecar \|'
+            $r.Code | Should -Be 0
+        }
+
+        It 'says in-scope=none when an all-scope agent runs but the seat holds no claudish container' {
+            $r = Invoke-Matrix -Ps 'qdrant_autoheal|willfarrell/autoheal:latest|Up 3 weeks' `
+                -AutohealAgents '/qdrant_autoheal AUTOHEAL_CONTAINER_LABEL=all'
+            $r.Out | Should -Match '\| none \| - \| - \| - \| - \| http://localhost:3000 \| - \| - \| - \| - \| all \(agent=qdrant_autoheal\) in-scope=none \|'
+            $r.Code | Should -Be 0
+        }
+
+        It 'reads a scoped agent against the label its scope names, and finds no claudish container' {
+            $r = Invoke-Matrix -Ps 'claudish-sidecar|claudish-claudish-proxy|Up 2 hours@@qdrant_autoheal|willfarrell/autoheal:latest|Up 3 weeks' `
+                -AutohealAgents '/qdrant_autoheal AUTOHEAL_CONTAINER_LABEL=autoheal' `
+                -PsLabels 'claudish-sidecar|@@qdrant_autoheal|'
+            $r.Out | Should -Match '\| label=autoheal \(agent=qdrant_autoheal\) in-scope=none \|'
+            $r.Code | Should -Be 0
+        }
+
+        It 'reads a scoped agent against the label its scope names, and finds the claudish container that carries it' {
+            $r = Invoke-Matrix -Ps 'claudish-sidecar|claudish-claudish-proxy|Up 2 hours@@qdrant_autoheal|willfarrell/autoheal:latest|Up 3 weeks' `
+                -AutohealAgents '/qdrant_autoheal AUTOHEAL_CONTAINER_LABEL=autoheal' `
+                -PsLabels 'claudish-sidecar|true@@nginx|'
+            $r.Out | Should -Match '\| label=autoheal \(agent=qdrant_autoheal\) in-scope=claudish-sidecar \|'
+            $r.Code | Should -Be 0
+        }
+
+        It 'renders ? and exit 1 when the agent read gives no signal' {
+            $r = Invoke-Matrix -AutohealDown
+            $r.Out | Should -Match '\| liveness \(healthy\) \| \? \|'
+            $r.Code | Should -Be 1
+        }
+
+        It 'never prints an env value other than the one key it targets' {
+            # The cluster x-proxy-key lives in the same env as the agent's
+            # key. The read is server-side and prints ONE key: the script
+            # never holds the rest, so it cannot leak it. FAKE values on
+            # purpose - the discipline of the whole suite.
+            $r = Invoke-Matrix -Ps 'claudish-sidecar|claudish-claudish-proxy|Up 2 hours@@qdrant_autoheal|willfarrell/autoheal:latest|Up 3 weeks' `
+                -AutohealAgents '/qdrant_autoheal AUTOHEAL_CONTAINER_LABEL=all@@X_PROXY_KEY=FAKE-NOT-A-REAL-KEY'
+            $r.Out | Should -Match 'in-scope=claudish-sidecar'
+            $r.Out | Should -Not -Match 'FAKE-NOT-A-REAL-KEY'
         }
     }
 
