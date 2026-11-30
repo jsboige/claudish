@@ -29,8 +29,9 @@ a mutant that crashes the run counts as KILLED, never as survived):
 `grid[dt.hour]` -> `grid[dt.hour // 2]` reddens 21 of the 34 pins of groups
 (a)-(g) — every group loses at least one pin, so no group survives on the
 assertion of another (23 of 42 with group (h)). Dropping only
-`cell["lb"][(lane, bkt)] += 1` reddens exactly the 6 pins of group (g) and
-nothing else — the cross-tab owns its anchors. For group (h), each of the
+`cell["lb"][(lane, bkt)] += 1` reddens 6 of the 7 pins of group (g), and
+nothing else; the 7th reads `lb_out`, which this mutant leaves intact — the
+cross-tab owns its anchors. For group (h), each of the
 three ways to lose the conservation was mutated: the counter removed at
 either drop site (3 red each, both: 4), the verdict frozen to OK (1) or to
 BROKEN (3), the JSON field not exported (killed: KeyError), the total
