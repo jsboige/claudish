@@ -14,11 +14,17 @@ pins the semantics the landmark's conclusions rest on:
       lane_for (regex lanes + fall-through to the model id);
   (e) buckets come from the paired request (cron / interactive / agent-sdk),
       an unpaired response is "other" — never a guess;
-  (f) the JSON dump carries the same numbers as the printed table.
+  (f) the JSON dump carries the same numbers as the printed table;
+  (g) the lane x bucket cross-tab (the term #21 declared unmeasured): a
+      response's lane and its bucket are read off the SAME response, so the
+      cron share of a lane inside a band is readable — and it must equal the
+      marginals it is built from.
 
 Mutation proof (run this session, reported in the PR): `grid[dt.hour]` ->
-`grid[dt.hour // 2]` reddens 15 of 22 pins — every group (a)-(f) loses at
-least one pin, so no group survives on the assertion of another.
+`grid[dt.hour // 2]` reddens 22 of 34 pins — every group (a)-(g) loses at
+least one pin, so no group survives on the assertion of another. A second
+mutation, dropping only `cell["lb"][(lane, bkt)] += 1`, reddens exactly the
+6 pins of group (g) and nothing else — the cross-tab owns its anchors.
 
 Run: python -I scripts/tests/test_hourly_profile.py   (or pytest)
 """
@@ -220,6 +226,31 @@ def test_end_to_end():
         check("(f) bands echoed in the JSON dump",
               prof["bands"] == {"A": [1, 2, 3], "B": [6, 7, 8, 9]}
               and prof["tariff_note"] == "re-sourced 2026-11-12")
+
+        # (g) lane x bucket cross-tab — the #21 blind-spot term
+        check("(g) hour 6 cross-tab: gc@ is 1 cron + 1 interactive, my-model-x 1 cron",
+              wd["6"]["lb"] == {"gc@ GLM Coding|cron": 1,
+                                "gc@ GLM Coding|interactive": 1,
+                                "my-model-x|cron": 1}, str(wd["6"]["lb"]))
+        check("(g) cross-tab carries output tokens per (lane, bucket)",
+              wd["6"]["lb_out"].get("gc@ GLM Coding|cron") == 1000
+              and wd["6"]["lb_out"].get("gc@ GLM Coding|interactive") == 500,
+              str(wd["6"]["lb_out"]))
+        check("(g) unpaired response lands in its lane's 'other' bucket",
+              wd["12"]["lb"].get("gc@ GLM Coding|other") == 1,
+              str(wd["12"]["lb"]))
+        check("(g) printed cross-tab: band B gc@ = 2 resp, 1 cron, 50.0%",
+              "B 06-10\tgc@ GLM Coding\t2\t1\t1\t0\t0\t50.0%" in printed)
+        check("(g) printed cross-tab: band A ds@ = 1 resp, all cron",
+              "A 01-04\tds@ PAYG\t1\t1\t0\t0\t0\t100.0%" in printed)
+        check("(g) printed cross-tab off-peak: gc@ = 2 resp, 1 cron, 1 other",
+              "off-peak 00-24\tgc@ GLM Coding\t2\t1\t0\t0\t1\t50.0%" in printed)
+        # the cross-tab must reconcile with the marginals it is built from
+        bad = [h for h in range(24)
+               if sum(wd[str(h)]["lb"].values()) != sum(wd[str(h)]["bucket"].values())
+               or sum(wd[str(h)]["lb_out"].values()) != sum(wd[str(h)]["lane_out"].values())]
+        check("(g) every hour: cross-tab sum == bucket sum == lane_out sum", not bad,
+              str(bad))
 
 
 def test_missing_corpus_is_refused():
