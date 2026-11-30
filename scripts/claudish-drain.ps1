@@ -438,38 +438,90 @@ function Invoke-DrainRollback {
     } finally { $ErrorActionPreference = $prevEap }
 }
 
-function Get-ClaudishProbeUrl {
+function Get-ClaudishPublishedPort {
     <#
-        Derives the probe URL from the container's published 3000/tcp mapping,
-        or $null when docker cannot answer. Resolution must happen PER CALL on
-        the container actually being drained (#110): $ProxyUrl defaults to
-        :3000 (the hub), but sidecars publish other host ports (ai-01's
-        listens on :3002), and a URL resolved at script/dot-source time binds
-        to whatever $ContainerName held THEN — so a dot-sourced
-        `Invoke-ClaudishDrainedRestart -Container <sidecar>` probed the hub's
-        port, the health call answered nothing, Get-ClaudishActiveStreams
-        returned $null ("no signal"), and the restart silently degraded to
-        undrained. Measured on ai-01, 2026-09-14 and 2026-09-15.
+        The HOST port the container publishes for 3000/tcp, or $null when
+        docker cannot answer.
 
-        The HOST authority is resolved separately, from <ClaudishHome>\base-url.txt
-        when that file exists (#wedge, 2026-09-20): on a machine whose Docker
-        Desktop loopback forwarder has wedged, localhost is dead while the LAN
-        binding still serves, and a drain that reads activeStreams through the
-        dead door gets $null — "no signal" — and silently degrades to an
-        undrained restart, killing every in-flight stream. The port still comes
-        from `docker port`, never from the override, so a per-machine base URL
-        can never point a sidecar at the hub's container (#110).
-
-        No base-url.txt = localhost = byte-identical behaviour.
+        Split out by #1295: the door list and the single-URL fallback must
+        derive the port the SAME way, or the drain would probe a door list
+        built for one container and a fallback built for another. The port is
+        always the container's own (#110).
     #>
     param([string]$Container)
     try {
         $published = (docker port $Container 3000/tcp 2>$null | Select-Object -First 1)
-        if ($published -and $published -match ':(\d+)\s*$') {
-            return (Resolve-ClaudishProbeUrl -ClaudishHome $ClaudishHome -Port ([int]$Matches[1]))
-        }
+        if ($published -and $published -match ':(\d+)\s*$') { return [int]$Matches[1] }
     } catch { }
     return $null
+}
+
+function Get-ClaudishProbeDoors {
+    <#
+        The ordered DOOR LIST for the container being drained (#1295): the
+        watchdog's own Get-ClaudishProbeCandidates over the container's
+        published port, so the drain and the watchdog can never disagree
+        about which addresses a published port answers on.
+
+        WHY A LIST AND NOT ONE URL. Resolution must happen PER CALL on the
+        container actually being drained (#110): $ProxyUrl defaults to :3000
+        (the hub), but sidecars publish other host ports (ai-01's listens on
+        :3002), and a URL resolved at script/dot-source time binds to
+        whatever $ContainerName held THEN. The port therefore always comes
+        from `docker port`, never from the caller's URL.
+
+        WHY MORE THAN ONE DOOR. Measured on po-2023, 2026-10-27: `wslrelay`
+        owned BOTH loopback families and answered with a reset while
+        `com.docker.backend` served the wildcard — the watchdog saw the LAN
+        door and stayed quiet, the drain probed loopback ALONE, read $null
+        ("no signal") and restarted UNDRAINED, cutting every in-flight
+        stream. The same shape was measured again on po-2026 (30/11, #1239):
+        4 of 5 restarts logged no signal, and one restarted with a stream in
+        flight. The base-url.txt override (#wedge, 20/09) is the interim
+        gesture on such a seat; this list is what removes the need for it.
+
+        ORDER is the watchdog's, byte for byte: base-url.txt host when
+        present, then localhost, then the host's LAN IPv4, de-duplicated.
+        A seat whose first door answers keeps identical behaviour and never
+        pays the extra probe.
+
+        When docker cannot name the port there is exactly ONE door: the
+        caller's fallback URL. That is the pre-#1295 behaviour, kept so a
+        machine whose docker CLI is unavailable probes what it always probed
+        instead of probing nothing.
+
+        $HostEnumerator is the module's injectable host enumeration (the
+        tests pin the order, the de-duplication and the fallback with it);
+        $ProbeHome is where base-url.txt is looked up, defaulting to the
+        script's own -ClaudishHome.
+
+        AN EXPLICIT URL. $ExplicitUrl is empty on the derived path. When the
+        caller passed one, it is expanded into doors only if its port is this
+        container's published port -- a stale host is exactly what a
+        start-up-resolved URL becomes before a proactive restart (po-2026,
+        #1239), and the list must still be tried. It is then kept LAST when
+        the derived list does not already carry it. A URL naming a DIFFERENT
+        port describes another container and stays the only door: mixing
+        ports is the #110 trap (a sidecar drained through the hub's :3000)
+        and would read another proxy's counters.
+    #>
+    param(
+        [string]$Container = $ContainerName,
+        [string]$ExplicitUrl = '',
+        [string]$FallbackUrl = $ProxyUrl,
+        [string]$ProbeHome = $ClaudishHome,
+        [scriptblock]$HostEnumerator = $null
+    )
+    $port = Get-ClaudishPublishedPort -Container $Container
+    if ($null -eq $port) { return @($FallbackUrl) }
+    if ($ExplicitUrl) {
+        $samePort = ($ExplicitUrl -match ':(\d{1,5})\s*/?$') -and ([int]$Matches[1] -eq $port)
+        if (-not $samePort) { return @($ExplicitUrl) }
+    }
+    $doors = @(Get-ClaudishProbeCandidates -ClaudishHome $ProbeHome -Port $port -HostEnumerator $HostEnumerator)
+    if ($doors.Count -eq 0) { $doors = @($FallbackUrl) }
+    if ($ExplicitUrl -and $doors -notcontains $ExplicitUrl) { $doors += $ExplicitUrl }
+    return $doors
 }
 
 function Get-ClaudishProxyHealth {
@@ -538,6 +590,37 @@ function Get-ClaudishProxyHealth {
     } catch {
         return $null
     }
+}
+
+function Get-ClaudishProxyHealthFromDoors {
+    <#
+        The FIRST door that answers wins (#1295). Walks the ordered list and
+        returns the first health document, with a Door property naming the URL
+        that served it. Returns $null only when EVERY door is silent.
+
+        Why per read, not once at t0: a door can die between two polls -- the
+        wslrelay reset IS that -- and a drain that pinned the door it chose
+        would take the death of one address for the death of the proxy, which
+        is the undrained restart #1295 exists to remove. On the nominal path
+        the first door answers and the later ones are never touched, so a
+        healthy seat pays nothing.
+
+        Never throws: Get-ClaudishProxyHealth already answers $null for
+        everything that is not a JSON body carrying activeStreams, including
+        a refused connection, a timeout and an HTML error page.
+    #>
+    param([string[]]$Doors = @($ProxyUrl))
+    foreach ($door in @($Doors)) {
+        if ([string]::IsNullOrWhiteSpace([string]$door)) { continue }
+        $h = Get-ClaudishProxyHealth -Url $door
+        if ($null -ne $h) {
+            if ($null -eq $h.PSObject.Properties['Door']) {
+                $h | Add-Member -NotePropertyName Door -NotePropertyValue $door
+            }
+            return $h
+        }
+    }
+    return $null
 }
 
 function Get-ClaudishActiveStreams {
@@ -661,6 +744,10 @@ function Invoke-ClaudishDrainedRestartImpl {
         # pattern as $Container/$Url above (the watchdog restores the script
         # param around its dot-source precisely so these read right).
         [string]$FreezeClaudishHome = $ClaudishHome,
+        # #1295 — home for the probe door list's base-url.txt lookup. Same
+        # dynamic-default pattern as $FreezeClaudishHome (the suite points it
+        # at a sandbox so no seat's real base-url.txt can steer a test).
+        [string]$ProbeClaudishHome = $ClaudishHome,
         # #233 AC2 — auto-remove leftover Created-state compose twins instead
         # of refusing. Never removes a twin that ever ran.
         [switch]$RemoveCreatedTwins,
@@ -830,12 +917,24 @@ function Invoke-ClaudishDrainedRestartImpl {
     # published 3000/tcp mapping overrides the :3000 default. Without this,
     # a dot-sourced call draining a sidecar probed the URL bound at
     # dot-source time (the hub's) and silently skipped the drain phase.
-    if (-not $PSBoundParameters.ContainsKey('Url')) {
-        $resolved = Get-ClaudishProbeUrl -Container $Container
-        if ($resolved -and $resolved -ne $Url) {
-            $Url = $resolved
-            Write-DrainLog "DRAIN: probe URL derived from container '$Container' -> $Url"
-        }
+    #
+    # #1295 -- the probe is a LIST, not one address. The watchdog already
+    # probes the door list (Get-ClaudishProbeCandidates); the drain read one
+    # door, so on a seat whose loopback forwarder is wedged the watchdog saw
+    # the LAN door and the drain read "no signal" and restarted UNDRAINED.
+    # $probeDoors[0] is the same URL the single-door rule has always derived
+    # (base-url host when present, else localhost), so every later use of
+    # $Url is unchanged. The gate on an explicit -Url lives in
+    # Get-ClaudishProbeDoors (its port must be this container's, #110).
+    $explicitUrl = ''
+    if ($PSBoundParameters.ContainsKey('Url')) { $explicitUrl = $Url }
+    $probeDoors = @(Get-ClaudishProbeDoors -Container $Container -ExplicitUrl $explicitUrl -FallbackUrl $Url -ProbeHome $ProbeClaudishHome)
+    if (-not $explicitUrl -and $probeDoors.Count -gt 0 -and $probeDoors[0] -ne $Url) {
+        $Url = $probeDoors[0]
+        Write-DrainLog "DRAIN: probe URL derived from container '$Container' -> $Url"
+    }
+    if ($probeDoors.Count -gt 1) {
+        Write-DrainLog "DRAIN: probe doors for container '$Container' — $($probeDoors -join ', ') (first door that answers wins, #1295)"
     }
 
     # #925 — the quietest-moment phase must always get a window when the
@@ -863,9 +962,11 @@ function Invoke-ClaudishDrainedRestartImpl {
 
     # #1265 — ONE read per turn, both counters from the same body. The reader
     # answers on 200 and on 503 "stalled" alike; $null alone is "no signal".
-    $health = Get-ClaudishProxyHealth -Url $Url
+    # #1295 — the read walks every door (the watchdog's ordered list): only a
+    # list that is silent from end to end is "no signal".
+    $health = Get-ClaudishProxyHealthFromDoors -Doors $probeDoors
     if ($null -eq $health) {
-        Write-DrainLog "RESTART ($Reason): no activeStreams signal from $Url/health for container '$Container' (wrong port? proxy down? image predates #37?) — restarting without drain"
+        Write-DrainLog "RESTART ($Reason): no activeStreams signal from any door ($($probeDoors -join ', ')) for container '$Container' (wrong port? proxy down? image predates #37?) — restarting without drain"
     } else {
         $active = $health.ActiveStreams
         $pending = $health.PendingRequests
@@ -905,9 +1006,9 @@ function Invoke-ClaudishDrainedRestartImpl {
             Start-Sleep -Seconds $PollSec
             $waited += $PollSec
             $sinceRelax += $PollSec
-            $health = Get-ClaudishProxyHealth -Url $Url
+            $health = Get-ClaudishProxyHealthFromDoors -Doors $probeDoors
             if ($null -eq $health) {
-                Write-DrainLog "RESTART ($Reason): lost the activeStreams signal after ${waited}s — proceeding"
+                Write-DrainLog "RESTART ($Reason): lost the activeStreams signal after ${waited}s — every door silent ($($probeDoors -join ', ')) — proceeding"
                 $active = $null
                 break
             }
@@ -943,17 +1044,26 @@ function Invoke-ClaudishDrainedRestartImpl {
         # inferring it: script share exactly, Docker share bounded.
         $decisionAt = Get-Date
         $decisionCount = $active
+        # #1295 — the count line names the door that answered, so drain.log
+        # says which address served the signal (the AC's whole point: a
+        # "no signal" on one door and a count on another must never read the
+        # same afterwards). Guarded by property existence: the suite shadows
+        # the reader with a stub that carries no Door (Set-StrictMode-safe).
+        $servedBy = ''
+        if ($null -ne $health -and $null -ne $health.PSObject.Properties['Door']) {
+            $servedBy = " via $($health.Door)"
+        }
         if ($null -eq $active) {
             # signal lost mid-drain; already logged
         } elseif ($active -gt 0) {
-            Write-DrainLog "RESTART ($Reason): started at $initial stream(s), waited ${waited}s, restarting at $active in flight (quietest seen: $seenMin). Those $active clients will see 'Connection lost mid-response'."
+            Write-DrainLog "RESTART ($Reason): started at $initial stream(s), waited ${waited}s, restarting at $active in flight (quietest seen: $seenMin)$servedBy. Those $active clients will see 'Connection lost mid-response'."
         } elseif ($pending -gt 0) {
             # No stream was cut — but a client was waiting for its FIRST
             # byte: it sees 'Connection lost' with nothing served (#1262).
             # Naming it is the whole point: "0 in flight" would be a lie.
-            Write-DrainLog "RESTART ($Reason): started at $initial stream(s), waited ${waited}s, 0 stream(s) but $pending client(s) awaiting their first byte — those will see 'Connection lost' with nothing served."
+            Write-DrainLog "RESTART ($Reason): started at $initial stream(s), waited ${waited}s, 0 stream(s) but $pending client(s) awaiting their first byte$servedBy — those will see 'Connection lost' with nothing served."
         } else {
-            Write-DrainLog "RESTART ($Reason): started at $initial stream(s), waited ${waited}s, 0 in flight — no client interrupted"
+            Write-DrainLog "RESTART ($Reason): started at $initial stream(s), waited ${waited}s, 0 in flight$servedBy — no client interrupted"
         }
     }
 
@@ -961,7 +1071,10 @@ function Invoke-ClaudishDrainedRestartImpl {
     # decision->action (script share of d) is exact; the docker restart
     # brackets below bound the SIGTERM window (docker share of d).
     if ($null -ne $decisionCount) {
-        $preRestartCount = Get-ClaudishActiveStreams -Url $Url
+        # #1295 — same door list as the decision read, or the two would
+        # measure different proxies on a seat with a wedged loopback.
+        $preHealth = Get-ClaudishProxyHealthFromDoors -Doors $probeDoors
+        $preRestartCount = if ($null -ne $preHealth) { $preHealth.ActiveStreams } else { $null }
         $preRestartAt = Get-Date
         $scriptDelayMs = [int](($preRestartAt - $decisionAt).TotalMilliseconds)
         Write-DrainLog "RESTART ($Reason): decision->action ${scriptDelayMs}ms; streams at decision $decisionCount, at action $($preRestartCount)"
@@ -1004,8 +1117,9 @@ function Invoke-ClaudishDrainedRestartImpl {
     # default 120 s bound fits the proxy's 900 s freeze expiry. Never blocks
     # the gesture — see Invoke-DrainFailoverEventsTick's own bounds.
     # #422 CR — normalize localhost -> 127.0.0.1 so a :3000 seat stays on the
-    # collector's OWN default host. $Url is derived as "http://localhost:$port"
-    # (Get-ClaudishProbeUrl), while the collector defaults to 127.0.0.1 — under
+    # collector's OWN default host. The derived $Url's host is the door list's
+    # first host (base-url.txt, else localhost), while the collector defaults
+    # to 127.0.0.1 — under
     # PS 5.1 localhost may resolve ::1 first (the wslrelay shape: ::1 listens
     # but is wedged while 127.0.0.1 serves), which is the very failure #422
     # fixes, reintroduced on the port that was exempt. An explicit non-localhost
@@ -1122,12 +1236,13 @@ function Invoke-ClaudishDrainedRestartImpl {
     }
     Start-Sleep -Seconds 20
 
-    $after = Get-ClaudishActiveStreams -Url $Url
+    $afterHealth = Get-ClaudishProxyHealthFromDoors -Doors $probeDoors
+    $after = if ($null -ne $afterHealth) { $afterHealth.ActiveStreams } else { $null }
     if ($null -eq $after) {
-        Write-DrainLog "RESTART ($Reason): container restarted, but /health not answering yet after 20s"
+        Write-DrainLog "RESTART ($Reason): container restarted, but /health not answering yet after 20s (every door silent: $($probeDoors -join ', '))"
         Write-DrainOutcome "success" "${Reason}: $verb returned; /health not answering yet after 20s"
     } else {
-        Write-DrainLog "RESTART ($Reason): container restarted, /health answering (activeStreams=$after)"
+        Write-DrainLog "RESTART ($Reason): container restarted, /health answering (activeStreams=$after, door $($afterHealth.Door))"
         Write-DrainOutcome "success" "${Reason}: $verb returned; /health answering (activeStreams=$after)"
     }
     return $true
@@ -1152,6 +1267,8 @@ function Invoke-ClaudishDrainedRestart {
         [string]$EnvFile = "",
         [string]$ComposeDir = (Split-Path -Parent $PSScriptRoot),
         [string]$FreezeClaudishHome = $ClaudishHome,
+        # #1295 — forwarded to the impl; see its own comment.
+        [string]$ProbeClaudishHome = $ClaudishHome,
         [switch]$RemoveCreatedTwins,
         # #716 — forwarded to the impl; the guard's deliberate-edit escape.
         [switch]$AllowCascadeChange,

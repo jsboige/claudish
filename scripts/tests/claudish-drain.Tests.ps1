@@ -33,6 +33,9 @@
                         makes the #372 guard refuse; output still prints)
       compose_exit.txt  exit code for `docker compose` (absent = 0)
       rm_exit.txt       exit code for `docker rm` (absent = 0)
+      port_out.txt      the published mapping `docker port <c> 3000/tcp`
+                        prints, e.g. "0.0.0.0:3915" (#1295: drives the probe
+                        door list; absent = CLI says nothing = one door)
     Like docker.exe, `start`, `rm` and `restart` echo the container name on
     stdout when they succeed. The first version of this shim stayed silent,
     and so could not see that an uncaptured `docker rm` put the twin's name
@@ -63,6 +66,7 @@ echo %* >> "%SHIM_LOG%"
 if "%1"=="ps" goto :ps
 if "%1"=="inspect" goto :inspect
 if "%1"=="image" goto :image
+if "%1"=="port" goto :port
 if "%1"=="start" goto :start
 if "%1"=="rm" goto :rm
 if "%1"=="restart" goto :restart
@@ -100,6 +104,14 @@ exit /b 0
 
 :image
 if exist "%SHIM_DIR%\image_out.txt" (type "%SHIM_DIR%\image_out.txt") else (echo 2026-09-24T22:47:44.000000000Z)
+exit /b 0
+
+:port
+:: #1295 -- `docker port <container> 3000/tcp`. A fixture file names the
+:: published mapping; NO file means the CLI answer is empty, which is the
+:: pre-#1295 fallback path (one door: the caller's URL) every older test
+:: already runs on.
+if exist "%SHIM_DIR%\port_out.txt" type "%SHIM_DIR%\port_out.txt"
 exit /b 0
 
 :start
@@ -167,7 +179,7 @@ exit /b %CE%
 
     function Reset-DrainFixture {
         Remove-Item -LiteralPath $script:CallsLog -Force -ErrorAction SilentlyContinue
-        foreach ($f in 'ps_out.txt', 'inspect_out.txt', 'inspect_exit.txt', 'compose_exit.txt', 'compose_stderr.txt', 'image_out.txt', 'start_exit.txt', 'rm_exit.txt', 'startedat_out.txt', 'startedat2_out.txt', 'startedat_used.flag') {
+        foreach ($f in 'ps_out.txt', 'inspect_out.txt', 'inspect_exit.txt', 'compose_exit.txt', 'compose_stderr.txt', 'image_out.txt', 'port_out.txt', 'start_exit.txt', 'rm_exit.txt', 'startedat_out.txt', 'startedat2_out.txt', 'startedat_used.flag') {
             Remove-Item -LiteralPath (Join-Path $script:ShimDir $f) -Force -ErrorAction SilentlyContinue
         }
         Remove-Item -LiteralPath $script:TestLog -Force -ErrorAction SilentlyContinue
@@ -931,7 +943,8 @@ Start-Sleep -Seconds 45
     It 'a DERIVED localhost URL is normalized to 127.0.0.1 — #422 CR: the REAL :3000 no-op' {
         # #422 CR (ai-01): the collector's own default is
         # http://127.0.0.1:3000/health — NOT http://localhost:3000/health.
-        # $Url derives as "http://localhost:$port" (Get-ClaudishProbeUrl), so
+        # $Url derives as "http://localhost:$port" (the door list's first
+        # host when no base-url.txt exists), so
         # forwarding it verbatim CHANGES the probe host on every :3000 seat,
         # and under PS 5.1 localhost may resolve ::1 first (the wslrelay
         # wedge shape: [::1] listens but is wedged while 127.0.0.1 serves) —
@@ -2732,6 +2745,282 @@ Describe 'Get-ClaudishProxyHealth -- one reader, on 200 and on 503 alike (#1265)
             $log | Should -Match 'OUTCOME success'
         } finally {
             Remove-FakeHealth1265 $fake
+        }
+    }
+}
+
+<#
+    #1295 -- the drain read activeStreams through ONE door.
+
+    The watchdog probes a container through a LIST (Get-ClaudishProbeCandidates:
+    base-url.txt or localhost, then the host's LAN IPv4, #720). The drain read
+    ONE address (base-url.txt else localhost). On a seat whose loopback
+    forwarder is wedged the two disagree: the watchdog's LAN door still sees
+    the container, the drain reads $null -- "no signal" -- and restarts
+    UNDRAINED. Measured on po-2023 27/10 (#720) and again on po-2026 30/11
+    (#1239): 5 restarts, 4 without a signal, one with a stream in flight.
+
+    WHAT THIS PINS
+      A  the door list IS the watchdog's: order, de-duplication, base-url
+         first, and the one-door fallback when docker cannot name the port;
+         plus the explicit-URL gate (same port expands, another port never
+         mixes -- the #110 trap).
+      B  (AC1a) a dead first door does not lose the signal: the first door
+         that ANSWERS wins, and the answer names it.
+      C  (AC1b) every door silent -> $null, and the drain takes the existing
+         undrained path -- the log names the doors it tried.
+      D  (AC1c) a first door that answers costs exactly ONE probe (the fake's
+         /__count), plus the end-to-end derived run whose count line names
+         the door.
+      E  (AC1d) a 503 "stalled" body is an answer from whichever door carries
+         it (#1263/#1265 liveness semantics).
+      F  (AC1a end to end) the derived list survives a dead first door and
+         the drain DRAINS instead of restarting blind.
+
+    THE FAKE is the #1265 one, copied per Describe (Pester keeps a BeforeAll
+    function inside its own container): a /health answering from a scripted
+    queue of (status, body) pairs, with /__count as the call counter and a
+    cooperative /__stop. The door list is driven by the docker shim's
+    port_out.txt fixture, and base-url.txt by a sandbox -ProbeClaudishHome.
+#>
+Describe 'Get-ClaudishProxyHealthFromDoors -- the drain walks the watchdog door list (#1295)' {
+    BeforeAll {
+        function Get-FreePort1295 {
+            $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $l.Start()
+            $port = ([System.Net.IPEndPoint]$l.LocalEndpoint).Port
+            $l.Stop()
+            return $port
+        }
+        function ConvertTo-QueueJson1295 {
+            param([object[]]$Pairs)
+            $q = @()
+            for ($i = 0; $i -lt $Pairs.Count; $i += 2) {
+                $q += , @([int]$Pairs[$i], [string]$Pairs[$i + 1])
+            }
+            return ('{"q":' + (ConvertTo-Json -InputObject $q -Compress -Depth 5) + '}')
+        }
+        function New-FakeHealth1295 {
+            param([string]$QueueJson)
+            $port = Get-FreePort1295
+            $job = Start-Job -ScriptBlock {
+                param($queueJson, $port)
+                $queue = $null
+                try { $queue = (ConvertFrom-Json -InputObject $queueJson).q } catch { return }
+                if ($null -eq $queue -or $queue.Count -lt 1) { return }
+                $l = [System.Net.HttpListener]::new()
+                $l.Prefixes.Add("http://127.0.0.1:$port/")
+                try { $l.Start() } catch { return }
+                $count = 0
+                try {
+                    while ($true) {
+                        $ctx = $l.GetContext()
+                        $isStop = $false
+                        try {
+                            $path = $ctx.Request.Url.AbsolutePath
+                            $isStop = ($path -eq '/__stop')
+                            if ($isStop) {
+                                $text = '{"stopping":true}'
+                            } elseif ($path -eq '/__count') {
+                                $text = [string]$count
+                            } else {
+                                $i = $count
+                                if ($i -ge $queue.Count) { $i = $queue.Count - 1 }
+                                $pair = $queue[$i]
+                                $count++
+                                $ctx.Response.StatusCode = [int]$pair[0]
+                                $text = [string]$pair[1]
+                            }
+                            $buf = [System.Text.Encoding]::UTF8.GetBytes($text)
+                            $ctx.Response.ContentType = 'application/json'
+                            $ctx.Response.ContentLength64 = $buf.Length
+                            $ctx.Response.OutputStream.Write($buf, 0, $buf.Length)
+                            $ctx.Response.Close()
+                        } catch { }
+                        if ($isStop) { break }
+                    }
+                } catch { } finally { try { $l.Stop(); $l.Close() } catch { } }
+            } -ArgumentList $QueueJson, $port
+            $url = "http://127.0.0.1:$port"
+            $ready = $false
+            for ($i = 0; $i -lt 60; $i++) {
+                try {
+                    $null = Invoke-WebRequest -Uri "$url/__count" -TimeoutSec 2 -UseBasicParsing
+                    $ready = $true
+                    break
+                } catch { Start-Sleep -Milliseconds 100 }
+            }
+            return [pscustomobject]@{ Job = $job; Url = $url; Port = $port; Ready = $ready }
+        }
+        function Remove-FakeHealth1295($fake) {
+            try { $null = Invoke-WebRequest -Uri "$($fake.Url)/__stop" -TimeoutSec 3 -UseBasicParsing } catch { }
+            $null = Wait-Job -Job $fake.Job -Timeout 5
+            Stop-Job -Job $fake.Job -ErrorAction SilentlyContinue
+            Remove-Job -Job $fake.Job -Force -ErrorAction SilentlyContinue
+        }
+        function Get-HealthCount1295($fake) {
+            return [int](Invoke-WebRequest -Uri "$($fake.Url)/__count" -TimeoutSec 5 -UseBasicParsing).Content
+        }
+        function Reset-DrainFixture1295 {
+            Reset-DrainFixture
+            [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
+        }
+        function Set-PortFixture1295([int]$Port) {
+            [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'port_out.txt'), "0.0.0.0:$Port", (New-Object System.Text.ASCIIEncoding))
+        }
+        # A sandbox home per test: the seat's real base-url.txt must never
+        # steer a suite (a wedged seat would otherwise change the door order).
+        function New-SandboxHome1295([string]$Name, [string]$BaseUrl) {
+            $probeHome = Join-Path $script:TestDir $Name
+            New-Item -ItemType Directory -Path $probeHome -Force | Out-Null
+            $f = Join-Path $probeHome 'base-url.txt'
+            if ($BaseUrl) {
+                [System.IO.File]::WriteAllText($f, "$BaseUrl`n", (New-Object System.Text.ASCIIEncoding))
+            } elseif (Test-Path -LiteralPath $f) {
+                Remove-Item -LiteralPath $f -Force
+            }
+            return $probeHome
+        }
+    }
+    AfterAll {
+        Remove-Item -LiteralPath (Join-Path $script:ShimDir 'port_out.txt') -Force -ErrorAction SilentlyContinue
+    }
+
+    It 'A. the door list is the watchdog order, de-duplicated, with a one-door fallback (unit)' {
+        $probeHome = New-SandboxHome1295 'home-1295-order' ''
+        Set-PortFixture1295 19191
+        try {
+            # base-url absent: localhost first, then the enumerated LAN host,
+            # and a host the enumerator repeats is never a second door.
+            $doors = @(Get-ClaudishProbeDoors -Container 'claudish-proxy' -FallbackUrl 'http://localhost:3000' -ProbeHome $probeHome `
+                    -HostEnumerator { param() @('192.168.0.46', 'localhost') })
+            ($doors -join '|') | Should -Be 'http://localhost:19191|http://192.168.0.46:19191'
+
+            # base-url.txt becomes the FIRST door, and the port stays the
+            # container's own -- never the override's (#110).
+            $probeHome = New-SandboxHome1295 'home-1295-order' 'http://10.20.30.40'
+            $doors = @(Get-ClaudishProbeDoors -Container 'claudish-proxy' -FallbackUrl 'http://localhost:3000' -ProbeHome $probeHome `
+                    -HostEnumerator { param() @('10.20.30.40') })
+            ($doors -join '|') | Should -Be 'http://10.20.30.40:19191|http://localhost:19191'
+
+            # An explicit URL on THIS container's port is expanded into the
+            # list and kept LAST: a start-up-resolved door can be stale hours
+            # later, and must not be the only one tried.
+            $doors = @(Get-ClaudishProbeDoors -Container 'claudish-proxy' -ExplicitUrl 'http://192.168.0.99:19191' `
+                    -FallbackUrl 'http://localhost:19191' -ProbeHome $probeHome -HostEnumerator { param() @() })
+            ($doors -join '|') | Should -Be 'http://10.20.30.40:19191|http://localhost:19191|http://192.168.0.99:19191'
+
+            # An explicit URL on ANOTHER port describes another container: it
+            # stays the only door (the #110 trap -- a sidecar drained through
+            # the hub's :3000 would read the hub's counters).
+            $doors = @(Get-ClaudishProbeDoors -Container 'claudish-proxy' -ExplicitUrl 'http://192.168.0.99:3000' `
+                    -FallbackUrl 'http://192.168.0.99:3000' -ProbeHome $probeHome -HostEnumerator { param() @() })
+            ($doors -join '|') | Should -Be 'http://192.168.0.99:3000'
+
+            # docker cannot name the port: exactly one door, the caller's URL
+            # -- the pre-#1295 behaviour, not an empty list.
+            Remove-Item -LiteralPath (Join-Path $script:ShimDir 'port_out.txt') -Force
+            $doors = @(Get-ClaudishProbeDoors -Container 'claudish-proxy' -FallbackUrl 'http://localhost:3000' -ProbeHome $probeHome)
+            ($doors -join '|') | Should -Be 'http://localhost:3000'
+        } finally {
+            Remove-Item -LiteralPath (Join-Path $script:ShimDir 'port_out.txt') -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'B. a dead first door does not lose the signal: the first door that ANSWERS wins (AC1a)' {
+        $fake = New-FakeHealth1295 -QueueJson (ConvertTo-QueueJson1295 @(200, '{"status":"ok","activeStreams":2,"pendingRequests":0}'))
+        try {
+            $fake.Ready | Should -BeTrue
+            $h = Get-ClaudishProxyHealthFromDoors -Doors @('http://127.0.0.1:1', $fake.Url)
+            $h | Should -Not -BeNullOrEmpty
+            $h.ActiveStreams | Should -Be 2
+            $h.Door | Should -Be $fake.Url
+            (Get-HealthCount1295 $fake) | Should -Be 1
+        } finally {
+            Remove-FakeHealth1295 $fake
+        }
+    }
+
+    It 'C. every door silent is $null, and the undrained path names what it tried (AC1b)' {
+        Get-ClaudishProxyHealthFromDoors -Doors @('http://127.0.0.1:1', 'http://127.0.0.2:1') | Should -BeNullOrEmpty
+
+        $deadPort = Get-FreePort1295
+        $probeHome = New-SandboxHome1295 'home-1295-alledead' 'http://no-such-host.invalid'
+        Reset-DrainFixture1295
+        Set-PortFixture1295 $deadPort
+        try {
+            $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1295-alledead' -ProbeClaudishHome $probeHome -MaxWait 4 -ObserveSec 8 -PollSec 1
+            $r | Should -BeTrue
+            $log = Get-DrainLogText
+            $log | Should -Match "probe doors for container 'claudish-proxy' .*http://no-such-host\.invalid:$deadPort"
+            $log | Should -Match 'no activeStreams signal from any door \(http://no-such-host\.invalid'
+            $log | Should -Match 'restarting without drain'
+            # No wait: a silent list must not become a long one.
+            $log | Should -Not -Match 'waited [0-9]+s'
+        } finally {
+            Remove-Item -LiteralPath (Join-Path $script:ShimDir 'port_out.txt') -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'D. a first door that answers costs exactly one probe, and drain.log names it (AC1c)' {
+        $fake = New-FakeHealth1295 -QueueJson (ConvertTo-QueueJson1295 @(200, '{"status":"ok","activeStreams":1,"pendingRequests":0}'))
+        try {
+            $fake.Ready | Should -BeTrue
+            $h = Get-ClaudishProxyHealthFromDoors -Doors @($fake.Url, 'http://127.0.0.1:1', 'http://127.0.0.2:1')
+            $h.ActiveStreams | Should -Be 1
+            $h.Door | Should -Be $fake.Url
+            (Get-HealthCount1295 $fake) | Should -Be 1
+
+            # End to end on the DERIVED list: base-url.txt names the host that
+            # answers, so the drain reads the count and says which door served.
+            $probeHome = New-SandboxHome1295 'home-1295-first' 'http://127.0.0.1'
+            Reset-DrainFixture1295
+            Set-PortFixture1295 $fake.Port
+            $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1295-first' -ProbeClaudishHome $probeHome -MaxWait 4 -ObserveSec 8 -PollSec 1
+            $r | Should -BeTrue
+            $log = Get-DrainLogText
+            $log | Should -Match "probe doors for container 'claudish-proxy' .*http://127\.0\.0\.1:$($fake.Port)"
+            $log | Should -Match "restarting at 1 in flight \(quietest seen: 1\) via http://127\.0\.0\.1:$($fake.Port)"
+            $log | Should -Not -Match 'restarting without drain'
+            $log | Should -Match 'OUTCOME success'
+        } finally {
+            Remove-FakeHealth1295 $fake
+        }
+    }
+
+    It 'E. a 503 stalled body is an answer from whichever door carries it (AC1d)' {
+        $fake = New-FakeHealth1295 -QueueJson (ConvertTo-QueueJson1295 @(503, '{"status":"stalled","activeStreams":2,"pendingRequests":3}'))
+        try {
+            $fake.Ready | Should -BeTrue
+            $h = Get-ClaudishProxyHealthFromDoors -Doors @('http://127.0.0.1:1', $fake.Url)
+            $h | Should -Not -BeNullOrEmpty
+            $h.Status | Should -Be 'stalled'
+            $h.ActiveStreams | Should -Be 2
+            $h.PendingRequests | Should -Be 3
+            $h.Door | Should -Be $fake.Url
+        } finally {
+            Remove-FakeHealth1295 $fake
+        }
+    }
+
+    It 'F. end to end: a dead first door no longer means an undrained restart (AC1a)' {
+        $fake = New-FakeHealth1295 -QueueJson (ConvertTo-QueueJson1295 @(200, '{"status":"ok","activeStreams":1,"pendingRequests":0}'))
+        try {
+            $fake.Ready | Should -BeTrue
+            $probeHome = New-SandboxHome1295 'home-1295-door2' 'http://no-such-host.invalid'
+            Reset-DrainFixture1295
+            Set-PortFixture1295 $fake.Port
+            $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1295-door2' -ProbeClaudishHome $probeHome -MaxWait 4 -ObserveSec 8 -PollSec 1
+            $r | Should -BeTrue
+            $log = Get-DrainLogText
+            $log | Should -Match "probe doors for container 'claudish-proxy' .*http://no-such-host\.invalid:$($fake.Port)"
+            $log | Should -Not -Match 'restarting without drain'
+            # The count line names the door that answered -- never the dead one.
+            $log | Should -Match "started at 1 stream\(s\).* via http://(?!no-such-host)"
+            $log | Should -Match "via http://[^ ]+:$($fake.Port)"
+            $log | Should -Match 'OUTCOME success'
+        } finally {
+            Remove-FakeHealth1295 $fake
         }
     }
 }
