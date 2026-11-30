@@ -638,6 +638,12 @@ def main():
             env = json.loads(
                 open(cands[-1][1], encoding="utf-8", errors="replace").read())
         except (OSError, ValueError):
+            # A matched response whose envelope cannot be read is UNPAIRED, not
+            # silently missing: it sits in tot["n"] and in no table, so counting
+            # it here is what keeps every table's denominator true (found by the
+            # machine:workspace control line on the 20-27/11 hub corpus: 6 such
+            # responses made it read 42,556 of 42,562).
+            tot["unp"] += 1
             continue
         body = env.get("body", env)
         s = body.get("system")

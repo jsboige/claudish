@@ -16,8 +16,11 @@ Pinned on a synthetic corpus:
      machine and never dropped from the table;
   4. no line is a per-machine total: summing the table's `n` over its rows
      equals the paired responses, and each row is a pair;
-  5. the totals line counts every response, the unpaired one included; the
-     table is the paired share.
+  5. the totals line counts every response, the unpaired ones included; the
+     table is the paired share;
+  6. a MATCHED response whose envelope cannot be read counts as unpaired.
+     Without that count it sat in the totals and in no table, and the control
+     line read DIFFERENT on the 20-27/11 hub corpus (42,556 of 42,562).
 
 Run: python scripts/tests/test_native_machine_workspace.py
 """
@@ -92,6 +95,13 @@ def main():
     _resp_usage(d, 1, 903, "2026-11-09T06-30-05-000Z", "claude-sonnet-5-5", 4, 5, 2, 4)
     # unpaired response: outside the table, declared in the control line
     _resp_usage(d, 1, 904, "2026-11-09T06-40-05-000Z", "claude-sonnet-5-5", 99, 1, 1, 1)
+    # a MATCHED response whose envelope cannot be read: unpaired, never missing.
+    # Without the count, it sat in the totals and in no table, and the control
+    # line read DIFFERENT on the real corpus (42,556 of 42,562; pinned 30/11).
+    with open(os.path.join(d, "req-1-5-2026-11-09T06-50-00-000Z-direct.json"),
+              "w", encoding="utf-8") as f:
+        f.write("{ this envelope is truncated")
+    _resp_usage(d, 1, 905, "2026-11-09T06-50-05-000Z", "claude-sonnet-5-5", 5, 1, 1, 1)
 
     code, out = _h._run_full(d, "--since", "2026-11-09T00")
     assert code == 0, f"expected exit 0, got {code}\n{out}"
@@ -108,12 +118,12 @@ def main():
     check("exactly the pairs, nothing else", len(rows) == 4, sorted(rows))
     check("no per-machine total line: Σ n = paired responses, declared EGAL",
           "somme n = 4 sur 4 reponses appariees" in table and "EGAL" in table, table)
-    check("the unpaired response is declared outside the table",
-          "1 non appariees hors table" in table, table)
-    # the totals line counts every response, the unpaired one included (234 =
-    # 200 + 20 + 9 + 4 in the table + 1 unpaired): the table is the paired share
+    check("both unpaired responses are declared outside the table",
+          "2 non appariees hors table" in table, table)
+    # the totals line counts every response, the two unpaired included (235 =
+    # 200 + 20 + 9 + 4 in the table + 2 unpaired): the table is the paired share
     check("the table's tokens are the paired share of the totals line",
-          "OUT=234" in out and "in_frais=123" in out and "cache_read=61" in out, out)
+          "OUT=235" in out and "in_frais=124" in out and "cache_read=62" in out, out)
     print()
     if FAILS:
         print(f"FAIL: {len(FAILS)} check(s) failed: {', '.join(FAILS)}")
