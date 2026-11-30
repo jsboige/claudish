@@ -603,6 +603,7 @@ def main():
     top_out = []
     tot = {"n": 0, "out": 0, "in": 0, "cr": 0, "cc": 0, "unp": 0}
     models = collections.Counter()
+    unreadable_envelopes = 0
 
     for ts, pid, path in resps:
         try:
@@ -644,6 +645,7 @@ def main():
             # machine:workspace control line on the 20-27/11 hub corpus: 6 such
             # responses made it read 42,556 of 42,562).
             tot["unp"] += 1
+            unreadable_envelopes += 1
             continue
         body = env.get("body", env)
         s = body.get("system")
@@ -737,9 +739,7 @@ def main():
     for (_mach, _w), m in sorted(mws.items(), key=lambda kv: (-kv[1]["out"], kv[0])):
         print(f"  {_mach:18s} {_w:22s} {m['n']:5d} {m['out']:11,d} {m['in']:10,d} "
               f"{m['cr']:12,d} {m['compact']:7d} {m['cont']:7d}")
-    print(f"  (controle: somme n = {_mx_n:,} sur {_paired:,} reponses appariees"
-          + (" — EGAL" if _mx_n == _paired else " — DIFFERENT, ne pas citer la table")
-          + f" ; {tot['unp']:,} non appariees hors table)")
+    print(_machine_workspace_control(_mx_n, _paired, tot["unp"], unreadable_envelopes))
     print()
     print("Par device + workload (top):")
     for (dv, w, wl), c in sorted(dev.items(), key=lambda kv: -kv[1]["out"])[:a.top]:
@@ -750,6 +750,13 @@ def main():
     for o, ts in top_out[:5]:
         print(f"  {ts:%d %H:%M}  OUT={o:,}")
     return 0
+
+
+def _machine_workspace_control(row_count, paired, unpaired, unreadable):
+    cause = f" ; {unreadable:,} enveloppes illisibles" if unreadable else ""
+    return (f"  (controle: somme n = {row_count:,} sur {paired:,} reponses appariees"
+            + (" — EGAL" if row_count == paired else " — DIFFERENT, ne pas citer la table")
+            + f" ; {unpaired:,} non appariees hors table{cause})")
 
 
 if __name__ == "__main__":

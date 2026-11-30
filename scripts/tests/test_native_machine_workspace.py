@@ -76,11 +76,11 @@ def main():
     d = tempfile.mkdtemp(prefix="mxws-")
     _h._anchor(d)
     _h._req(d, 1, 1, "2026-11-09T06-00-00-000Z", "myia-po-2028",
-            body={"messages": [{"role": "user", "content": "go " + WS_A}]})
+            body={"messages": [{"role": "user", "content": "CRITICAL: Respond with TEXT " + WS_A}]})
     _resp_usage(d, 1, 900, "2026-11-09T06-00-05-000Z", "claude-sonnet-5-5", 1, 100, 50, 200)
     # same workspace, another seat: two rows, never one
     _h._req(d, 1, 2, "2026-11-09T06-10-00-000Z", "myia-po-2024",
-            body={"messages": [{"role": "user", "content": "go " + WS_A}]})
+            body={"messages": [{"role": "user", "content": "This session is being continued " + WS_A}]})
     _resp_usage(d, 1, 901, "2026-11-09T06-10-05-000Z", "claude-sonnet-5-5", 2, 10, 5, 20)
     # another workspace on the first seat
     _h._req(d, 1, 3, "2026-11-09T06-20-00-000Z", "myia-po-2028",
@@ -108,18 +108,27 @@ def main():
     table, rows = _rows(out)
     print(table)
     check("machine x workspace crossed from the envelope (po-2028, coursia)",
-          rows.get(("myia-po-2028", "coursia")) == (1, 200, 100, 50, 0, 0), rows)
+          rows.get(("myia-po-2028", "coursia")) == (1, 200, 100, 50, 1, 0), rows)
     check("same workspace, another seat = another row",
-          rows.get(("myia-po-2024", "coursia")) == (1, 20, 10, 5, 0, 0), rows)
+          rows.get(("myia-po-2024", "coursia")) == (1, 20, 10, 5, 0, 1), rows)
     check("another workspace on the same seat = another row",
           rows.get(("myia-po-2028", "claudish")) == (1, 9, 7, 3, 0, 0), rows)
     check("a request without a machine is a named bucket, not a machine",
           rows.get(("(sans machine)", "claudish")) == (1, 4, 5, 2, 0, 0), rows)
     check("exactly the pairs, nothing else", len(rows) == 4, sorted(rows))
-    check("no per-machine total line: Σ n = paired responses, declared EGAL",
+    check("no per-machine total line: sum n = paired responses, declared EGAL",
           "somme n = 4 sur 4 reponses appariees" in table and "EGAL" in table, table)
     check("both unpaired responses are declared outside the table",
           "2 non appariees hors table" in table, table)
+    check("unreadable envelope is named", "1 enveloppes illisibles" in table, table)
+    spec = importlib.util.spec_from_file_location(
+        "native_consumption", os.path.join(_HERE, "..", "native-consumption.py"))
+    native = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(native)
+    different = native._machine_workspace_control(3, 4, 2, 1)
+    check("mismatched counts refuse the table",
+          "DIFFERENT, ne pas citer la table" in different and "EGAL" not in different,
+          different)
     # the totals line counts every response, the two unpaired included (235 =
     # 200 + 20 + 9 + 4 in the table + 2 unpaired): the table is the paired share
     check("the table's tokens are the paired share of the totals line",
