@@ -55,6 +55,12 @@ apart from a legitimate value):
     prints. The `user:pass@host` form (a colon before the `@`) is refused
     everywhere, and a URL with any scheme is rebuilt without its userinfo.
 
+Since #1296 (the coordinator's review of 30/11) three fail-open paths are
+closed: the `--path` prefix is rendered with its parent chain, a LEAF key
+inside an allowlisted subtree is denied on ANY credential word (a MAP key
+keeps the last-word rule, so `qwen-token-plan` stays readable), and a userinfo
+that crosses a slash is refused whatever the scheme.
+
 Usage:
     python -I scripts/config-view.py <config.json>
     python -I scripts/config-view.py <config.json> --path /customEndpoints/vllm-myia
@@ -136,14 +142,36 @@ def token_shaped_run(s: str) -> bool:
     return False
 
 
+def userinfo_spans_slash(s: str) -> bool:
+    """True when a userinfo part CROSSES a slash (`user:pa/ss@host`).
+
+    RFC 3986 forbids `/` inside a userinfo, so such a value is not a legal
+    URL: it is a credential pasted into a URL field, and the per-segment
+    test missed it (review of 30/11, #1296).
+
+    The rule reads NO other test (no scheme test): it must stand on its
+    own, or a mutant that lowers the scheme test would disable this guard
+    too and hide its own leak."""
+    rest = s.split("://", 1)[1] if "://" in s else s
+    if "@" not in rest:
+        return False
+    return "/" in rest.rsplit("@", 1)[0]
+
+
 def userinfo_shaped(s: str) -> bool:
-    """True when a segment of `s` carries a userinfo part (`user:pass@host`).
+    """True when `s` carries a userinfo part (`user:pass@host`).
 
     A `:` before an `@` in the same slash-separated segment. The routing
     syntax `provider@model[:concurrency]` puts the colon AFTER the `@`, and
     `role:sonnet` has no `@` at all: both keep printing (review of 29/11,
-    which saw `user:pass@host` come out through `name_shaped`)."""
-    return any(USERINFO.match(seg) for seg in s.split("/"))
+    which saw `user:pass@host` come out through `name_shaped`).
+
+    Since #1296 the shape is also caught when the userinfo spans a slash
+    (`user:pa/ss@host`), for a value with a scheme too: the per-segment
+    test saw only `http:` and `ss@host` there."""
+    if any(USERINFO.match(seg) for seg in s.split("/")):
+        return True
+    return userinfo_spans_slash(s)
 
 
 def credential_key(key: str | None) -> bool:
@@ -160,11 +188,44 @@ def credential_key(key: str | None) -> bool:
     words keeps its subtree readable (measured on a live seat config, where
     the wider rule hid a whole endpoint). A lower-case compound the word
     split cannot break (`secretkey`) is caught by its ending, which fails
-    closed on a name that merely ends like one (`monkey`): a second look."""
+    closed on a name that merely ends like one (`monkey`): a second look.
+
+    This rule governs MAP keys (a key that holds an object): the wider rule
+    of `credential_leaf` would darken a whole endpoint (`qwen-token-plan`),
+    so it is not used there."""
     if not key:
         return False
     words = [w.lower() for w in CAMEL.findall(re.sub(r"[^A-Za-z0-9]+", " ", key))]
     if words and words[-1] in CRED_WORDS:
+        return True
+    norm = re.sub(r"[^A-Za-z0-9]+", "", key).lower()
+    return norm.endswith(CRED_SUFFIX)
+
+
+def credential_leaf(key: str | None) -> bool:
+    """True when a LEAF key name designates a credential, by ANY of its words.
+
+    `credential_key` counts only the LAST word, which is right for a map key
+    and too loose for a leaf: inside an allowlisted subtree the subtree
+    allowlist would print any name-shaped string, so `secret_value`,
+    `api_key_value`, `password_hash`, `client_secret_id` and `authHeader`
+    printed their value (measured 30/11, #1296).
+
+    The wider rule applies to LEAF keys ONLY, for two reasons:
+      - a MAP key is not a leaf, and a map key that merely CONTAINS a
+        credential word (`qwen-token-plan`) must keep its whole subtree
+        readable - the false positive that hid a live endpoint once;
+      - a leaf holds the value itself, so the risk is the value, not a name.
+
+    A word must match WHOLE: `secretariat`, `tokenizer`, `author` and
+    `authorship` are not credential names (the word split keeps them in one
+    piece), and the pinned false-positive direction stays green. The
+    ending rule of `credential_key` is kept, so a lower-case compound the
+    word split cannot break (`secretkey`) is still caught."""
+    if not key:
+        return False
+    words = [w.lower() for w in CAMEL.findall(re.sub(r"[^A-Za-z0-9]+", " ", key))]
+    if any(w in CRED_WORDS for w in words):
         return True
     norm = re.sub(r"[^A-Za-z0-9]+", "", key).lower()
     return norm.endswith(CRED_SUFFIX)
@@ -195,6 +256,13 @@ def safe_url(s: str) -> str:
     if parts.scheme not in ("http", "https", "ws", "wss") or not host:
         return redacted(s)
     if not name_shaped(host):
+        return redacted(s)
+    # A userinfo that CROSSES a slash (`http://user:pa/ss@host`) is not
+    # parsed as a userinfo by `urlsplit`: the host it finds is the one
+    # AFTER the `@`, and the credential part would have shown up as a path
+    # segment. Such a value is refused whole, since it is not a URL that
+    # can be rebuilt without guessing (#1296).
+    if userinfo_spans_slash(s):
         return redacted(s)
     segs = []
     for seg in parts.path.split("/"):
@@ -227,7 +295,7 @@ def render_string(value: str, key: str | None, in_subtree: bool,
                   under_cred: bool = False) -> str:
     if ENV_REF.match(value):
         return value
-    if under_cred or credential_key(key):
+    if under_cred or credential_leaf(key):
         return redacted(value)
     allowed = in_subtree or (key is not None and (key in LEAF_ALLOW or URL_KEY.search(key)))
     if not allowed:
@@ -290,10 +358,29 @@ def select(doc, path: str):
     return node, key, parent, sub
 
 
+def render_path_prefix(path: str) -> str:
+    """The `--path` prefix, rendered with the PARENT chain the walker uses.
+
+    `render_key(s, None)` (the parent-less form) printed a key NAME verbatim
+    even under an `inbound…` parent, where the whole view fingerprints it
+    (review of 30/11, #1296): `--path inboundKeys/<name>` printed the name
+    the whole view refuses. Each segment is now rendered against its own
+    parent, exactly like `walk` does."""
+    segs = [s for s in path.split("/") if s]
+    if not segs:
+        return ""
+    rendered = []
+    parent = None
+    for seg in segs:
+        rendered.append(render_key(seg, parent))
+        parent = seg
+    return "/" + "/".join(rendered)
+
+
 def view(doc, path: str = "", names_only: bool = False) -> list[str]:
     node, key, parent, sub = select(doc, path)
     out: list[str] = []
-    prefix = "/" + "/".join(render_key(s, None) for s in path.split("/") if s) if path.strip("/") else ""
+    prefix = render_path_prefix(path)
     walk(node, prefix, key, parent, sub, names_only, out)
     return out
 
@@ -332,7 +419,11 @@ def main(argv=None) -> int:
     except KeyError as e:
         idx = e.args[0]
         segs = [s for s in args.path.split("/") if s]
-        print(f"path not found at segment {idx + 1}: {render_key(segs[idx], None)}", file=sys.stderr)
+        # The missing segment is rendered against its own parent, like every
+        # other key name (#1296): a segment under an `inbound…` parent is
+        # fingerprinted, not echoed.
+        print(f"path not found at segment {idx + 1}: {render_key(segs[idx], segs[idx - 1] if idx else None)}",
+              file=sys.stderr)
         return 3
     for line in lines:
         print(line)
