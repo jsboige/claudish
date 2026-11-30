@@ -29,6 +29,7 @@ Between 00:50Z and 05:23Z nothing was deployed. One autonomous episode (02:06:05
 | seat | relay container | process started | revision | has #1194 | NOMINAL window since | measured at | `[ttft]` | distinct `reqN` | `[Request]` | verdict |
 |---|---|---|---|---|---|---|---|---|---|---|
 | po-2024 | `claudish-sidecar` | 2026-11-25T11:04:53Z | `cf35e6a5c358`, built 2026-11-19T12:47:41Z | no | 2026-11-26T02:07:08.634Z | before 2026-11-26T10:20Z | 2 522 | 1 (`6`) | 0 | FROZEN — baseline |
+| po-2024 (2nd life) | `claudish-sidecar` | 2026-11-29T22:14:22Z | `f98b0ce6b177` (tag `claudish-claudish-proxy:de7dcd832`), built 2026-11-29T22:07:06Z | yes (`6de2fb0b`, 2026-11-27) | 2026-11-30T00:23:11.687979036Z | before 2026-11-30T00:42:48Z | 186 | 186 | 0 | **FIXED** — the fix is live on this seat |
 | po-2023 | its relay | — | — | — | — | — | — | — | — | to fill |
 | ai-01 | `claudish-sidecar` | — | — | — | — | — | — | — | — | to fill |
 | po-2026 | `claudish-proxy` | — | — | — | — | — | — | — | — | to fill |
@@ -36,6 +37,19 @@ Between 00:50Z and 05:23Z nothing was deployed. One autonomous episode (02:06:05
 | po-2028 | `claudish-proxy` | — | — | — | — | — | — | — | — | to fill |
 
 Container names are those `docs/deployment/fleet-state.md` records; a seat re-reads its own. po-2025 is the hub (`CLAUDISH_RELAY_UPSTREAM` unset): it has no relay branch, its `[ttft]` numbers come from its own `logRequest`, and it has no row here.
+
+**po-2024 has two lives, so it has two rows.** The first row is the pre-fix baseline (image of 19/11, eight days older than the fix `6de2fb0b` dated 2026-11-27); the recreate of 29/11 22:14:22Z rebuilt the image from `de7dcd83` and the seat crossed over. The second row's window starts after the last return to NOMINAL of an autonomous episode (00:23:11.687979036Z; the episode itself served 62 requests locally and is visible in the whole-life row, not in this one). Reproducible read, on the same dump:
+
+```bash
+python scripts/relay-reqnumber-audit.py --log seat.log --since 2026-11-29T22:14:00Z --until 2026-11-30T00:42:48
+```
+
+```text
+[relay-reqN] window[2026-11-29T22:14:00Z..2026-11-30T00:42:48] ttft=1004 request_lines=62 distinct_reqN=1004 verdict=LOCAL-SERVING
+[relay-reqN] acceptance[>2026-11-30T00:23:11.687979036Z] ttft=186 request_lines=0 distinct_reqN=186 verdict=FIXED
+```
+
+One `[ttft]` per request number, the whole life, on an image that carries the fix — the shape a pre-fix image never produced.
 
 A filled row that says **NO-TRAFFIC** is a valid row. A relay whose clients go hub-direct (`fleet-state.md` records po-2023 in that state) relays nothing; that proves neither pass nor failure, and the seat leaves the count with that reason stated.
 
