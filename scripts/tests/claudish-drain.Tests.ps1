@@ -3023,6 +3023,68 @@ Describe 'Get-ClaudishProxyHealthFromDoors -- the drain walks the watchdog door 
             Remove-FakeHealth1295 $fake
         }
     }
+
+    # ---------------------------------------------------------------- #1310
+    Context 'the three other drain paths walk the door list (#1310 point 1)' {
+        It 'A. the freeze state is read from the first door that answers' {
+            $fake = New-FakeHealth1295 -QueueJson (ConvertTo-QueueJson1295 @(200, '{"status":"ok","admissionFreeze":"flag","activeStreams":0,"pendingRequests":0}'))
+            try {
+                $fake.Ready | Should -BeTrue
+                (Get-DrainFreezeProxyState -Doors @('http://127.0.0.1:1')) | Should -BeNullOrEmpty
+                (Get-DrainFreezeProxyState -Url 'http://127.0.0.1:1' -Doors @('http://127.0.0.1:1', $fake.Url)) | Should -Be 'flag'
+            } finally {
+                Remove-FakeHealth1295 $fake
+            }
+        }
+
+        It 'B. the rollback probe reads the door list, not one address' {
+            $script:RollbackDoors1310 = $null
+            $orig = (Get-Command Get-ClaudishProxyHealthFromDoors).ScriptBlock
+            try {
+                Set-Item -Path Function:\Get-ClaudishProxyHealthFromDoors -Value {
+                    param($Doors)
+                    $script:RollbackDoors1310 = @($Doors)
+                    return [pscustomobject]@{ ActiveStreams = 4; PendingRequests = 0; Status = 'ok' }
+                }
+                $prev = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                Reset-DrainFixture1295
+                [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "false", (New-Object System.Text.ASCIIEncoding))
+                $r = Invoke-DrainRollback -Reason 'pin-1310-rollback' -Container 'claudish-proxy' -Url 'http://127.0.0.1:1' -Doors @('http://127.0.0.1:1', 'http://192.0.2.7:3000')
+                $ErrorActionPreference = $prev
+                $r | Should -Be 'started'
+                ($script:RollbackDoors1310 -join ',') | Should -Be 'http://127.0.0.1:1,http://192.0.2.7:3000'
+                (Get-DrainLogText) | Should -Match 'ROLLBACK started claudish-proxy — health ok \(activeStreams=4\)'
+            } finally {
+                Set-Item -Path Function:\Get-ClaudishProxyHealthFromDoors -Value $orig
+            }
+        }
+
+        It 'C. end to end: the tick gets the door that answers, not the dead first one' {
+            $fake = New-FakeHealth1295 -QueueJson (ConvertTo-QueueJson1295 @(200, '{"status":"ok","activeStreams":1,"pendingRequests":0}'))
+            $script:TickHealthUrl1310 = $null
+            $origTick = (Get-Command Invoke-DrainFailoverEventsTick).ScriptBlock
+            try {
+                $fake.Ready | Should -BeTrue
+                Set-Item -Path Function:\Invoke-DrainFailoverEventsTick -Value {
+                    param($CollectorPath, $Container, $ClaudishHome, $TimeoutSec, $HealthUrl)
+                    $script:TickHealthUrl1310 = [string]$HealthUrl
+                }
+                $probeHome = New-SandboxHome1295 'home-1310-tick' 'http://no-such-host.invalid'
+                Reset-DrainFixture1295
+                Set-PortFixture1295 $fake.Port
+                $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1310-tick' -ProbeClaudishHome $probeHome -MaxWait 4 -ObserveSec 8 -PollSec 1 -FailoverTickCollectorPath (Join-Path $script:ShimDir 'no-collector')
+                $r | Should -BeTrue
+                (Get-DrainLogText) | Should -Match 'OUTCOME success'
+                $script:TickHealthUrl1310 | Should -Not -BeNullOrEmpty
+                $script:TickHealthUrl1310 | Should -Not -Match 'no-such-host'
+                $script:TickHealthUrl1310 | Should -Match ":$($fake.Port)/health$"
+            } finally {
+                Set-Item -Path Function:\Invoke-DrainFailoverEventsTick -Value $origTick
+                Remove-FakeHealth1295 $fake
+            }
+        }
+    }
 }
 
 Describe 'the interrupted-run detector reads the detached capture (#1299)' {

@@ -576,7 +576,10 @@ function Invoke-DrainRollback {
         Never throws: a rollback path that throws would hide the failure it
         is recovering from.
     #>
-    param([string]$Reason, [string]$Container, [string]$Url)
+    # #1310 - $Doors is the run's #1295 door list. The rolled-back proxy
+    # answers on whichever address is alive; one address (loopback) is
+    # what logged "unreachable" while the proxy was serving.
+    param([string]$Reason, [string]$Container, [string]$Url, [string[]]$Doors = @())
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
@@ -597,9 +600,12 @@ function Invoke-DrainRollback {
         # Give the proxy a moment to bind before probing; /health usually
         # answers within seconds of container start.
         $health = 'unreachable'
+        $probeDoors1310 = @($Doors | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+        if ($probeDoors1310.Count -eq 0) { $probeDoors1310 = @($Url) }
         foreach ($attempt in 1..3) {
             Start-Sleep -Seconds 3
-            $after = Get-ClaudishActiveStreams -Url $Url
+            $afterDoc = Get-ClaudishProxyHealthFromDoors -Doors $probeDoors1310
+            $after = if ($null -ne $afterDoc) { $afterDoc.ActiveStreams } else { $null }
             if ($null -ne $after) { $health = "ok (activeStreams=$after)"; break }
         }
         Write-DrainLog "ROLLBACK started $Container — health $health"
@@ -861,15 +867,24 @@ function Get-DrainFreezeProxyState {
         reading the absent field as "flag" must turn a test red, it was the
         false-attestation vector of the first deploy).
     #>
-    param([string]$Url = $ProxyUrl)
-    try {
-        $r = Invoke-WebRequest -Uri "$Url/health" -TimeoutSec 5 -UseBasicParsing
-        $j = $r.Content | ConvertFrom-Json
-        if ($null -eq $j.PSObject.Properties['admissionFreeze']) { return 'absent' }
-        return [string]$j.admissionFreeze
-    } catch {
-        return $null
+    # #1310 - $Doors is the run's #1295 door list: the proxy that must see
+    # the flag answers on whichever address is alive. A silent door is not
+    # "not honored" - the next door is asked. $null only when every door is
+    # silent.
+    param([string]$Url = $ProxyUrl, [string[]]$Doors = @())
+    $toTry = @($Doors | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+    if ($toTry.Count -eq 0) { $toTry = @($Url) }
+    foreach ($door in $toTry) {
+        try {
+            $r = Invoke-WebRequest -Uri "$door/health" -TimeoutSec 5 -UseBasicParsing
+            $j = $r.Content | ConvertFrom-Json
+            if ($null -eq $j.PSObject.Properties['admissionFreeze']) { return 'absent' }
+            return [string]$j.admissionFreeze
+        } catch {
+            # this door did not answer a JSON body - the next one
+        }
     }
+    return $null
 }
 
 function Invoke-ClaudishDrainedRestartImpl {
@@ -1242,6 +1257,7 @@ function Invoke-ClaudishDrainedRestartImpl {
     # Latency probe: last sample + clock just before the SIGTERM window.
     # decision->action (script share of d) is exact; the docker restart
     # brackets below bound the SIGTERM window (docker share of d).
+    $preHealth = $null
     if ($null -ne $decisionCount) {
         # #1295 — same door list as the decision read, or the two would
         # measure different proxies on a seat with a wedged loopback.
@@ -1268,7 +1284,7 @@ function Invoke-ClaudishDrainedRestartImpl {
         # anything else is recorded as NOT HONORED and the gesture carries on
         # unfrozen — exactly as today without consent. Never abort the restart
         # over it: an unfrozen restart is the status quo ante, not an outage.
-        $proxyFreezeState = Get-DrainFreezeProxyState -Url $Url
+        $proxyFreezeState = Get-DrainFreezeProxyState -Url $Url -Doors $probeDoors
         if ($proxyFreezeState -eq 'flag') {
             $script:DrainFreezeConfirmed = $true
             Write-DrainLog "FREEZE armed — proxy confirms"
@@ -1296,7 +1312,20 @@ function Invoke-ClaudishDrainedRestartImpl {
     # but is wedged while 127.0.0.1 serves), which is the very failure #422
     # fixes, reintroduced on the port that was exempt. An explicit non-localhost
     # -Url (LAN host) passes through unchanged.
-    $tickHealthUrl = "$Url/health" -replace '^http://localhost:', 'http://127.0.0.1:'
+    # #1310 - the tick takes ONE url, so it gets the door that last ANSWERED,
+    # not the first of the list: on a seat whose loopback is dead and whose
+    # LAN address serves, the first door gave the collector a url nothing
+    # listens on. It reuses a document the drain has ALREADY read (the
+    # pre-gesture sample, else the last drain sample) - no extra /health read
+    # (#1265 pins one read per turn). No document read: the derived url.
+    $tickDoor = $Url
+    foreach ($readDoc in @($preHealth, $health)) {
+        if ($null -ne $readDoc -and $null -ne $readDoc.PSObject.Properties['Door'] -and $readDoc.Door) {
+            $tickDoor = [string]$readDoc.Door
+            break
+        }
+    }
+    $tickHealthUrl = "$tickDoor/health" -replace '^http://localhost:', 'http://127.0.0.1:'
     Invoke-DrainFailoverEventsTick -CollectorPath $FailoverTickCollectorPath -Container $Container `
         -ClaudishHome $FreezeClaudishHome -TimeoutSec $FailoverTickTimeoutSec -HealthUrl $tickHealthUrl
 
@@ -1336,7 +1365,7 @@ function Invoke-ClaudishDrainedRestartImpl {
             # caller). A failed deploy must leave the hub SERVING the previous
             # image, never stopped: recovery time otherwise falls to the
             # 15-min watchdog or a human.
-            $rollback = Invoke-DrainRollback -Reason $Reason -Container $Container -Url $Url
+            $rollback = Invoke-DrainRollback -Reason $Reason -Container $Container -Url $Url -Doors $probeDoors
             if ($rollback -eq 'started') {
                 Write-DrainOutcome "failed" "${Reason}: compose exit $code — ROLLBACK started, hub serving previous image"
             } elseif ($rollback -eq 'already-running') {
