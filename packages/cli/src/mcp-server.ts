@@ -1082,11 +1082,15 @@ function failureLines(id: string, m: ModelStatus): string[] {
   if (m.error?.detail)
     out.push(`      ${reason === "blocked" ? "question" : "what"}: ${m.error.detail}`);
   out.push(`      next: ${(reason && NEXT_STEP[reason]) || "read the evidence log"}`);
-  out.push(
-    m.error?.errorLogPath
-      ? `      evidence: ${m.error.errorLogPath}`
-      : "      evidence: NONE CAPTURED — orchestrator bug, report via report_error"
-  );
+  // A record with no log path is a KNOWN shape, not a bug: the grid path
+  // (#578) has no evidence to write and says so in `detail`. "orchestrator
+  // bug" is kept for a failed slot that carries no error record at all.
+  const evidence = m.error?.errorLogPath
+    ? `      evidence: ${m.error.errorLogPath}`
+    : m.error
+      ? "      evidence: NONE CAPTURED — no error log was written for this slot"
+      : "      evidence: NONE CAPTURED — orchestrator bug, report via report_error";
+  out.push(evidence);
   return out;
 }
 
