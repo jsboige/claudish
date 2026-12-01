@@ -30,6 +30,9 @@ FAILS = []
 SENTINEL = "SENTINEL-CONTENT-NEVER-PRINTED"
 G = r"C:\Users\someone\.claude\CLAUDE.md"
 R = r"d:\dev\alpha\CLAUDE.md"
+MEM = r"C:\Users\someone\.claude\projects\d--dev-alpha\memory\MEMORY.md"
+# A workspace under a home folder: the project dir encodes the user's name.
+MEM_HOME = r"C:\Users\someone\.claude\projects\C--Users-someone-dev-alpha\memory\MEMORY.md"
 
 
 def check(name, cond, detail=""):
@@ -69,14 +72,17 @@ def run_owner_of():
     print("owner_of")
     check("windows global", hc.owner_of(G) == ("global", ".claude/CLAUDE.md"), str(hc.owner_of(G)))
     check("linux global", hc.owner_of("/home/u/.claude/rules/x.md") == ("global", ".claude/rules/x.md"))
-    check("memory index",
-          hc.owner_of(r"C:\Users\someone\.claude\projects\d--dev-alpha\memory\MEMORY.md")
-          == ("memory", "d--dev-alpha/MEMORY.md"))
+    check("memory index named by the request's lane",
+          hc.owner_of(MEM, "alpha") == ("memory", "alpha/MEMORY.md"), str(hc.owner_of(MEM, "alpha")))
+    check("memory under a home-folder project dir: lane, not the encoded path (#1318 follow-up)",
+          hc.owner_of(MEM_HOME, "alpha") == ("memory", "alpha/MEMORY.md"), str(hc.owner_of(MEM_HOME, "alpha")))
+    check("memory without a lane: '?', never a path segment",
+          hc.owner_of(MEM_HOME) == ("memory", "?/MEMORY.md"), str(hc.owner_of(MEM_HOME)))
     check("repo rule", hc.owner_of(r"d:\dev\alpha\.claude\rules\r.md") == ("alpha", ".claude/rules/r.md"))
     check("repo CLAUDE.md", hc.owner_of(R) == ("alpha", "CLAUDE.md"))
     check("no user name in any tail",
-          all("someone" not in "/".join(hc.owner_of(p)) for p in (
-              G, r"C:\Users\someone\.claude\projects\d--dev-alpha\memory\MEMORY.md")))
+          all("someone" not in "/".join(hc.owner_of(p, lane)) for p, lane in (
+              (G, None), (MEM, "alpha"), (MEM_HOME, "alpha"), (MEM_HOME, None))))
 
 
 def run_sample_evenly():
@@ -97,7 +103,8 @@ def run_end_to_end():
         secret_body = body_with(block([(G, SENTINEL + "a" * 100), (R, SENTINEL + "b" * 50)]))
         cap("req-1-1-2026-11-30T06-10-00-000Z-x.json", "myia-m1", secret_body)
         cap("req-1-2-2026-11-30T07-10-00-000Z-x.json", "myia-m2",
-            body_with(block([(G, SENTINEL + "a" * 100)]), cwd=r"d:\dev\beta"))
+            body_with(block([(G, SENTINEL + "a" * 100), (MEM_HOME, SENTINEL + "m" * 30)]),
+                      cwd=r"d:\dev\beta"))
         cap("req-1-3-2026-11-30T15-10-00-000Z-x.json", "myia-m1", secret_body)  # outside the window
         out = ""
         for as_json in (False, True):
@@ -117,6 +124,8 @@ def run_end_to_end():
               lanes == {("myia-m1", "alpha"), ("myia-m2", "beta")}, str(lanes))
         gl = [f for f in res["files"] if f["owner"] == "global"]
         check("global file seen on both lanes", gl and gl[0]["lanes"] == 2, str(gl))
+        mem = [f["file"] for f in res["files"] if f["owner"] == "memory"]
+        check("memory row named by the capture's lane, end to end", mem == ["beta/MEMORY.md"], str(mem))
         check("total is the sum of file volumes",
               res["est_total_chars"] == sum(f["est_chars"] for f in res["files"]))
         buf = io.StringIO()
