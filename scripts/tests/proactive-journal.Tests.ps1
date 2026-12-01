@@ -242,6 +242,27 @@ Describe 'Main wiring AST guard - the proactive restart journals BOTH outcomes (
         $call | Should -BeGreaterThan $assign
         ([regex]::Matches($src, [regex]::Escape('-Reason $proactiveReason'))).Count | Should -Be 2
     }
+
+    It 'a deferral line keeps a quietest of 0 (a reading is not "no reading" - the #1298 merge nit)' {
+        $src = Get-Content -LiteralPath $script:WatchdogPath -Raw
+        $old = [regex]::Matches($src, 'if \(\$d\.Quietest\)').Count
+        if ($old -gt 0) {
+            # The pre-#1321 form, evaluated on the two readings it confuses.
+            $q0 = 0; $qN = $null
+            $from0 = if ($q0) { $q0 } else { 'none (no signal)' }
+            $fromN = if ($qN) { $qN } else { 'none (no signal)' }
+            $from0 | Should -Be 'none (no signal)'   # the defect
+            $fromN | Should -Be 'none (no signal)'
+        }
+        $src | Should -Not -Match 'if \(\$d\.Quietest\)'
+        $src | Should -Match '\$quietest = if \(\$null -ne \$d\.Quietest\) \{ "\$\(\$d\.Quietest\)" \} else \{ "none \(no signal\)" \}'
+        $q = 0
+        $text = if ($null -ne $q) { "$($q)" } else { "none (no signal)" }
+        $text | Should -Be '0'
+        $q = $null
+        $text = if ($null -ne $q) { "$($q)" } else { "none (no signal)" }
+        $text | Should -Be 'none (no signal)'
+    }
 }
 
 Describe 'relay-journal.ps1 - the relay half (#1321)' {

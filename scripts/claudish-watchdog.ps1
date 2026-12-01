@@ -1215,7 +1215,10 @@ if ($uptimeHours -ge $ProactiveRestartHours) {
                 $cut = "$($d.Streams + $d.Pending) client(s) ($($d.Streams) streaming, $($d.Pending) awaiting their first byte)"
                 $wouldCut = "$($d.Streams + $d.Pending)"
             }
-            Write-Log "PROACTIVE-DEFERRED: uptime ${uptimeHours}h — the restart would cut $cut, above the cap of $($d.Cap) ($($d.Waited)s waited, quietest seen $(if ($d.Quietest) { $d.Quietest } else { 'none (no signal)' })) — nothing restarted (a healthy proxy is not an emergency); the next cycle inside the quiet window tries again"
+            # #1321 (nit of the #1298 merge): a quietest of 0 is a reading, not
+            # "no reading" - the test is on $null, never on the truth of the number.
+            $quietest = if ($null -ne $d.Quietest) { "$($d.Quietest)" } else { "none (no signal)" }
+            Write-Log "PROACTIVE-DEFERRED: uptime ${uptimeHours}h — the restart would cut $cut, above the cap of $($d.Cap) ($($d.Waited)s waited, quietest seen $quietest) — nothing restarted (a healthy proxy is not an emergency); the next cycle inside the quiet window tries again"
             Write-ProactiveJournal -Outcome "deferred" -Reason $proactiveReason -UptimeHours $uptimeHours `
                 -Detail "deferred above cap $($d.Cap); would_cut=$wouldCut; waited_s=$($d.Waited)"
         } else {

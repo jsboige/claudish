@@ -2572,8 +2572,12 @@ Describe 'claudish-watchdog.ps1 - only the proactive call carries the cap (#1291
 
     It 'a deferral without a signal says so instead of an empty quietest moment (#1291 CR)' {
         $src = $script:WdSource
-        $src | Should -Match 'quietest seen \$\(if \(\$d\.Quietest\)'
-        $src | Should -Match "else \{ 'none \(no signal\)' \}"
+        # #1321 carried the form from `$quietest` (a 0 sample is a reading):
+        # no signal still says so, and 0 no longer says "none".
+        $src | Should -Match 'quietest seen \$quietest\)'
+        $src | Should -Match '\$quietest = if \(\$null -ne \$d\.Quietest\)'
+        $src | Should -Match "else \{ `"none \(no signal\)`" \}"
+        $src | Should -Not -Match 'if \(\$d\.Quietest\)'
     }
 
     It 'a deferral is named on the cycle that deferred, before the hang path' {
