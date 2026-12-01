@@ -28,7 +28,7 @@ import os
 import subprocess
 import sys
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -164,14 +164,32 @@ def test_native_consumption_declares_partial():
         assert "PARTIAL" in out.getvalue(), out.getvalue()[-600:]
 
 
+def _recent_capture_day(hours=6):
+    """The most recent day whose 10:00Z is at least `hours` behind the clock.
+
+    The fixture used to be pinned to 2026-11-09 with a 500 h window: it aged
+    out of that window on 2026-11-30 at 18:00Z and `scripts-tests` went red on
+    every PR, with no change of its own (the class #1001 closed for
+    `--days 7`). Dated from the clock, the capture is 6 to 30 h old and the
+    day keeps the shape the test was written for: a 10:00Z response and a
+    p0300 part of the same day.
+    """
+    now = datetime.now(timezone.utc)
+    day = now.replace(hour=10, minute=0, second=0, microsecond=0)
+    if (now - day) < timedelta(hours=hours):
+        day -= timedelta(days=1)
+    return day.strftime("%Y-%m-%d")
+
+
 def test_traffic_consumption_declares_partial():
     tc = _load("tc_partial", "traffic-consumption.py")
+    day = _recent_capture_day()
     with tempfile.TemporaryDirectory() as td:
         with open(os.path.join(
-                td, "resp-1-r1-2026-11-09T10-00-00-000Z-gc-glm-5.3.sse"),
+                td, "resp-1-r1-%sT10-00-00-000Z-gc-glm-5.3.sse" % day),
                 "w", encoding="utf-8") as fh:
             fh.write("# parser=openai model=glm-5.3 reqN=1 pid=1\n")
-        _touch(os.path.join(td, "archive", "captures-2026-11-09-p0300.7z"))
+        _touch(os.path.join(td, "archive", "captures-%s-p0300.7z" % day))
         argv_backup = sys.argv
         sys.argv = ["traffic-consumption.py", "--hours", "500", "--dir", td]
         out = io.StringIO()
