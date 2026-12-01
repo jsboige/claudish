@@ -119,7 +119,7 @@ measurement:**
    facts that will bite anyone testing it: the engine accepts
    **`Authorization: Bearer` only** (`x-api-key` on the same LAN URL answers
    `401`), and the credential that actually works is the container's
-   **`VLLM_API_KEY`** (sha256 `db2738ab1328…`), **not** the 15-character `apiKey`
+   **`VLLM_API_KEY`** (verified by reading it inside the container; no value-derived digest is published), **not** the `apiKey`
    literal still present in `config.json` — a probe that reads the config file
    tests the wrong secret and reports a false 401.
 4. **A `global` announce before the recreate**, per the entry-form rule: a change
