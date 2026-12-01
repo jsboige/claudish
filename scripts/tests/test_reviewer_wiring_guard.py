@@ -33,7 +33,10 @@ No PyYAML on purpose: CI's scripts-tests job installs pytest and py7zr only
 (same choice as test_workflow_timeouts.py). The reader below handles a block
 scalar and ONE double-quoted scalar, and refuses what it does not know rather
 than guessing; where a YAML parser is importable it is cross-checked against
-one.
+one. The SECURITY BOUNDARY (triggers, job
+`if`, env values, job list) is read the same way -- `read_triggers`,
+`read_review_if`, `read_jobs`, `read_env_values` -- so its
+pins run in CI too, where no YAML parser exists.
 
 Run: python scripts/tests/test_reviewer_wiring_guard.py
      python scripts/tests/test_reviewer_wiring_guard.py --git-ref a5b0ea10   (table only)
@@ -564,6 +567,315 @@ def test_where_a_yaml_parser_is_importable_the_reader_agrees_with_it():
     assert len(steps) == 1, len(steps)
     assert steps[0]["run"] == workflow["run"]
     assert "shell" not in steps[0]
+
+
+# ---------------------------------------------------------------------------
+# The security boundary, read from the workflow (#1099 review, c.7265126518)
+#
+# The replay above proves the GUARD STEP. It says nothing about who may reach
+# it: a workflow that also ran on `issue_comment` would hand the key to a fork
+# PR's diff. These pins read the boundary the way the reader above reads the
+# step -- by position, with no YAML library (CI installs none) -- and refuse
+# what they do not understand. Where PyYAML is importable, the reader is
+# cross-checked against it below.
+# ---------------------------------------------------------------------------
+
+_FORBIDDEN_EVENTS = (
+    "pull_request_target", "issue_comment", "pull_request_review_comment", "workflow_run",
+)
+_PR_TYPES = ["opened", "reopened", "ready_for_review"]
+# Read from the job's `if` as written: no normalisation of quotes or spaces.
+_IF_TERMS = (
+    "vars.CLAUDE_PR_REVIEW == 'on'",
+    "github.event.pull_request.draft == false",
+    "github.event.pull_request.head.repo.full_name == github.repository",
+)
+_REVIEW_JOB = "review"
+_CLUSTER_KEY_EXPR = "secrets.CLAUDISH_CLUSTER_KEY"
+
+
+def _code(line):
+    return None if line.lstrip().startswith("#") else line
+
+
+def _top_block(lines, head):
+    """The body of the top-level mapping `head`, as (key, [lines]) -- one entry
+    per key at the body's own indent. Comments are dropped."""
+    start, end = _mapping_block(lines, head)
+    body = [_code(line) for line in lines[start + 1:end]]
+    indents = [len(line) - len(line.lstrip()) for line in body if line]
+    if not indents:
+        raise InstrumentError("`%s` has an empty body" % head)
+    indent = min(indents)
+    entries, key, current = [], None, []
+    for line in body:
+        if line is None:
+            continue
+        text = line.strip()
+        if len(line) - len(line.lstrip()) == indent:
+            match = re.match(r"^([A-Za-z0-9_-]+): ?(.*)$", text)
+            if not match:
+                raise InstrumentError("`%s` body: not a mapping entry: %r" % (head, text))
+            if key is not None:
+                entries.append((key, current))
+            key, current = match.group(1), [match.group(2)]
+        elif key is not None:
+            current.append(line)
+    if key is not None:
+        entries.append((key, current))
+    return entries
+
+
+def read_triggers(text):
+    """Item 1: `pull_request` [opened, reopened, ready_for_review] and nothing
+    else -- none of the events that run with secrets on a fork PR. Reading it
+    is the check: every other shape is refused."""
+    events = _top_block(text.replace("\r\n", "\n").split("\n"), "on:")
+    names = [key for key, _ in events]
+    assert names == ["pull_request"], (
+        "triggers are %s, expected exactly ['pull_request']" % names
+    )
+    pr = [rest for key, rest in events if key == "pull_request"][0]
+    types_lines = [line.strip() for line in pr[1:] if line.strip().startswith("types:")]
+    assert len(types_lines) == 1, (
+        "pull_request carries %d `types:` lines (expected 1)" % len(types_lines)
+    )
+    match = re.match(r"^types: \[([a-z_, ]*)\]$", types_lines[0])
+    assert match, "cannot read pull_request types: %r" % types_lines[0]
+    pr_types = [part.strip() for part in match.group(1).split(",") if part.strip()]
+    assert pr_types == _PR_TYPES, "pull_request types are %s, expected %s" % (pr_types, _PR_TYPES)
+    return {"events": names, "pr_types": pr_types}
+
+
+def read_jobs(text):
+    """The job list as written."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    return [key for key, _ in _top_block(lines, "jobs:")]
+
+
+def read_review_if(text):
+    """Item 2: the `if` of the `review` job as written (no normalisation of
+    quotes or spaces). Refuses the `if` of any other job."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    review = [rest for key, rest in _top_block(lines, "jobs:") if key == _REVIEW_JOB]
+    assert len(review) == 1, "no job named %r" % _REVIEW_JOB
+    review = review[0][1:]
+    if_at = [line for line in review if re.match(r"^ +if: ?[|>]", line)]
+    assert len(if_at) == 1, "the review job carries %d `if:` lines (expected 1)" % len(if_at)
+    assert re.match(r"^ +if: ?\|", if_at[0]), (
+        "the review job's `if` is not a literal block: %r" % if_at[0].strip()
+    )
+    indent = len(if_at[0]) - len(if_at[0].lstrip())
+    terms = []
+    for line in review[review.index(if_at[0]) + 1:]:
+        if line.strip() and len(line) - len(line.lstrip()) <= indent:
+            break
+        if line.strip():
+            terms.append(line.strip())
+    return " ".join(terms)
+
+
+def read_env_values(text):
+    """Every (name, value as written) of every `env:` block, at any level."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    env_values = []
+    for i, line in enumerate(lines):
+        if _code(line) is not None and line.strip() == "env:":
+            indent = len(line) - len(line.lstrip())
+            key, count_before = None, len(env_values)
+            for inner in lines[i + 1:]:
+                if _code(inner) is None or not inner.strip():
+                    continue
+                if len(inner) - len(inner.lstrip()) <= indent:
+                    break
+                if len(inner) - len(inner.lstrip()) == indent + 2:
+                    match = re.match(r"^ {%d}([A-Za-z0-9_]+): ?(.*)$" % (indent + 2), inner)
+                    assert match, "cannot read the env entry %r" % inner.strip()
+                    key = match.group(1)
+                    env_values.append((key, match.group(2)))
+                elif key is None:
+                    raise AssertionError("cannot read the env line %r" % inner.strip())
+            assert len(env_values) > count_before, "an empty `env:` block"
+    return env_values
+
+
+def check_triggers(text):
+    """Item 1."""
+    read_triggers(text)
+
+
+def check_job_gate(text):
+    """Item 2: the three conditions of the `review` job's `if`."""
+    review_if = read_review_if(text)
+    for term in _IF_TERMS:
+        assert term in review_if, "the review job's `if` lost `%s`" % term
+
+
+def check_headers(text):
+    """Item 3: the key rides `x-proxy-key:` only -- never `x-api-key` (it arms
+    NativeHandler's swap and 401s)."""
+    header = read_workflow(text)["header"].lower()
+    assert "x-proxy-key:" in header, "ANTHROPIC_CUSTOM_HEADERS carries no `x-proxy-key:` line"
+    assert "x-api-key" not in header, "ANTHROPIC_CUSTOM_HEADERS carries `x-api-key`"
+
+
+def check_no_cluster_key(text):
+    """Item 3: the cluster key is named in no `env:` value, at any level."""
+    carriers = [key for key, value in read_env_values(text) if _CLUSTER_KEY_EXPR in value]
+    assert not carriers, "env names the cluster key: %s" % carriers
+
+
+def check_one_job(text):
+    """Item 4: no job other than `review`."""
+    job_names = read_jobs(text)
+    assert job_names == [_REVIEW_JOB], "jobs are %s, expected exactly ['review']" % job_names
+
+
+_BOUNDARY_CHECKS = (
+    (check_triggers, "1 triggers"),
+    (check_job_gate, "2 job if"),
+    (check_headers, "3 headers"),
+    (check_no_cluster_key, "3 cluster key"),
+    (check_one_job, "4 one job"),
+)
+
+# One mutant per item at least, each on ONE check: (item, what, exact text,
+# replacement, the check that must go red -- and only that one).
+_BOUNDARY_MUTANTS = [
+    (
+        "1", "an `issue_comment` trigger added -- secrets on a fork PR",
+        "    types: [opened, reopened, ready_for_review]\n",
+        "    types: [opened, reopened, ready_for_review]\n  issue_comment:\n",
+        check_triggers,
+    ),
+    (
+        "1", "`pull_request_target` replaces `pull_request`",
+        "on:\n  pull_request:\n",
+        "on:\n  pull_request_target:\n",
+        check_triggers,
+    ),
+    (
+        "1", "a `synchronize` type added -- every push re-runs the job",
+        "    types: [opened, reopened, ready_for_review]",
+        "    types: [opened, reopened, ready_for_review, synchronize]",
+        check_triggers,
+    ),
+    (
+        "2", "G3 -- the repository switch removed from the job `if`",
+        "      vars.CLAUDE_PR_REVIEW == 'on' &&\n",
+        "",
+        check_job_gate,
+    ),
+    (
+        "2", "G2 -- the same-repository condition removed: a fork PR reaches the key",
+        "      github.event.pull_request.head.repo.full_name == github.repository\n",
+        "",
+        check_job_gate,
+    ),
+    (
+        "2", "the not-a-draft condition removed",
+        "      github.event.pull_request.draft == false &&\n",
+        "",
+        check_job_gate,
+    ),
+    (
+        "3", "the key moved to `x-api-key`",
+        "\\nx-proxy-key: ",
+        "\\nx-api-key: ",
+        check_headers,
+    ),
+    (
+        "3", "the cluster key stored in the job env",
+        "    env:\n",
+        "    env:\n      CLAUDISH_CLUSTER_KEY: ${{ %s }}\n" % _CLUSTER_KEY_EXPR,
+        check_no_cluster_key,
+    ),
+    (
+        "4", "a second job added",
+        "jobs:\n",
+        "jobs:\n  mention:\n    runs-on: ubuntu-latest\n",
+        check_one_job,
+    ),
+]
+
+
+def _boundary_problems(check, text):
+    try:
+        check(text)
+    except AssertionError as exc:
+        return str(exc)
+    return None
+
+
+def test_the_workflow_triggers_on_pull_request_only():
+    check_triggers(default_text())
+
+
+def test_the_review_job_if_keeps_its_three_conditions():
+    check_job_gate(default_text())
+
+
+def test_the_key_rides_x_proxy_key_and_never_x_api_key():
+    check_headers(default_text())
+
+
+def test_no_env_value_names_the_cluster_key():
+    check_no_cluster_key(default_text())
+
+
+def test_review_is_the_only_job():
+    check_one_job(default_text())
+
+
+def test_each_boundary_pin_goes_red_on_its_own_mutant():
+    """G2 and G3 of the review, plus one mutant per item 1, 3 and 4. A mutant
+    is killed only by the check it names: every other boundary pin must stay
+    green, or a check is loose and kills for the wrong reason."""
+    text = default_text()
+    for item, what, old, new, check in _BOUNDARY_MUTANTS:
+        broken = _mutate(text, old, new)
+        problem = _boundary_problems(check, broken)
+        assert problem, "item %s, %s: %r stayed green" % (item, what, check.__name__)
+        for other, _ in _BOUNDARY_CHECKS:
+            if other is not check:
+                side = _boundary_problems(other, broken)
+                assert side is None, (
+                    "item %s, %s: %r also went red (%s) -- the named check is not the only one that kills"
+                    % (item, what, other.__name__, side)
+                )
+
+
+def test_the_boundary_readers_agree_with_a_yaml_parser():
+    """Second opinion, only where one exists. CI installs no PyYAML by design;
+    the pins above ran without it. PyYAML reads the key `on` as `True`, and
+    decodes the header scalar; a non-string value is written back in YAML."""
+    try:
+        import yaml
+    except ImportError:
+        raise unittest.SkipTest("PyYAML is not importable here (CI installs pytest and py7zr only)")
+    text = default_text()
+    document = yaml.safe_load(text)
+    triggers = read_triggers(text)
+    parsed_triggers = document[True]
+    assert triggers["events"] == list(parsed_triggers), (triggers["events"], list(parsed_triggers))
+    assert triggers["pr_types"] == parsed_triggers["pull_request"]["types"]
+    job_names = read_jobs(text)
+    assert job_names == list(document["jobs"]), (job_names, list(document["jobs"]))
+    job_if = document["jobs"][_REVIEW_JOB]["if"]
+    for term in _IF_TERMS:
+        assert term in job_if, "PyYAML does not find `%s` in the job if" % term
+    env_values = list(document.get("env", {}).items())
+    for job in document["jobs"].values():
+        env_values.extend(job.get("env", {}).items())
+        for step in job.get("steps", []):
+            env_values.extend(step.get("env", {}).items())
+    mine = read_env_values(text)
+    assert [k for k, _ in env_values] == [k for k, _ in mine]
+    for (name, value), (_, written) in zip(env_values, mine):
+        if name == "ANTHROPIC_CUSTOM_HEADERS":
+            assert value == read_workflow(text)["header"], "header decoded differently"
+        else:
+            assert value == yaml.safe_load(written), (name, repr(value), repr(written))
 
 
 if __name__ == "__main__":
