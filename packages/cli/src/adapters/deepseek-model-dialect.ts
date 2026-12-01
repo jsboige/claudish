@@ -43,7 +43,8 @@ export class DeepSeekModelDialect extends BaseAPIFormat {
     // An explicit effort still wins over it.
     const clientDisabled =
       (originalRequest?.thinking as { type?: string } | undefined)?.type === "disabled";
-    const effort = this.resolveEffortLevel(originalRequest) ?? (clientDisabled ? "none" : undefined);
+    const effort =
+      this.resolveEffortLevel(originalRequest) ?? (clientDisabled ? "none" : undefined);
 
     if (effort && this.acceptsReasoningControls()) {
       // Same rule as every other wire: `minimal` is the lowest rung where one

@@ -58,9 +58,13 @@ describe("MiniMaxModelDialect — M3.1-Flash thinking floor (400/2013)", () => {
 
   it("client enabled + budget becomes adaptive on Flash AND on M3 — that is v14's effort mapping, not the floor", () => {
     const onFlash: any = { max_tokens: 32000, thinking: { type: "enabled", budget_tokens: 4096 } };
-    anthropic(FLASH).prepareRequest(onFlash, { thinking: { type: "enabled", budget_tokens: 4096 } });
+    anthropic(FLASH).prepareRequest(onFlash, {
+      thinking: { type: "enabled", budget_tokens: 4096 },
+    });
     const onM3: any = { max_tokens: 32000, thinking: { type: "enabled", budget_tokens: 4096 } };
-    anthropic("MiniMax-M3").prepareRequest(onM3, { thinking: { type: "enabled", budget_tokens: 4096 } });
+    anthropic("MiniMax-M3").prepareRequest(onM3, {
+      thinking: { type: "enabled", budget_tokens: 4096 },
+    });
     expect(onFlash.thinking).toEqual(onM3.thinking);
     expect(onFlash.thinking).toEqual({ type: "adaptive" });
   });

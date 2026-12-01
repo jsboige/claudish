@@ -29,7 +29,11 @@ describe("DeepSeekModelDialect — explicit client off-switch (#612)", () => {
   });
 
   it("V4: a client-disabled request carries no depth knob that would contradict the off-switch", () => {
-    const payload: any = { max_tokens: 256, thinking: { type: "disabled" }, reasoning_effort: "low" };
+    const payload: any = {
+      max_tokens: 256,
+      thinking: { type: "disabled" },
+      reasoning_effort: "low",
+    };
     openai(V4).prepareRequest(payload, { thinking: { type: "disabled" } });
     expect(payload.reasoning_effort).toBeUndefined();
   });
