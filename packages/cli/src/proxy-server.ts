@@ -136,6 +136,10 @@ import {
 // #291 / #1057 — /health publishes the verdict of an ACTUAL write+unlink into
 // CLAUDISH_CAPTURE_DIR (async-refreshed cache, never a sync write here).
 import { captureBindWriteVerdict } from "./handlers/shared/capture-bind-probe.js";
+import {
+  getClientGoneDetection,
+  startClientGoneDetectionProbe,
+} from "./fork/client-gone-detect.js";
 // #565 (port-map row 1) — the admission census and the recoverable-turn
 // constructors its refusal answers with. See handlers/shared/context-overflow.ts.
 import {
@@ -2880,6 +2884,8 @@ export async function createProxyServer(
         // `eventLoopMax60sMs=none`, which the segment treats as ABSENT, never
         // as 0 (the 24/10 trap on that issue).
         captureBindWrite: captureBindWriteVerdict(),
+        // #1209 (2/2), #641 R3a: what the boot probe measured on THIS runtime
+        clientGoneDetect: getClientGoneDetection(),
       },
       stalled ? 503 : 200
     );
@@ -3729,6 +3735,12 @@ export async function createProxyServer(
 
   // Warm pricing cache in background (non-blocking)
   if (!options.skipBackgroundWarmers) warmPricingCache().catch(() => {});
+
+  // #1209 (2/2) - measure whether THIS runtime surfaces a `stream:false` client's
+  // departure before the first write (bun < 1.4 does not), publish it on /health
+  // and say it out loud when the capability is missing. Fire-and-forget, bounded,
+  // never throws; see fork/client-gone-detect.ts for the measured matrix.
+  if (!options.skipBackgroundWarmers) startClientGoneDetectionProbe();
 
   // Warm recommended models from Firebase in background (non-blocking)
   if (!options.skipBackgroundWarmers) warmRecommendedModels().catch(() => {});
