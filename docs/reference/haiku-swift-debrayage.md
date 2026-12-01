@@ -210,7 +210,7 @@ Two candidate gestures, neither applied, both the coordinator's to arbitrate:
 
 The second gesture was applied on po-2024 at 00:26Z, under the user's own approval of the key procedure (Q-96, 30/11 21:34Z: « OK pour envoyer, selon la procédure pour les clés »). The change log of `docs/deployment/fleet-state.md` carries the run (drain, env comparison, rollback path).
 
-**What the seat looks like now.** `customEndpoints.vllm-myia.apiKey` is still a literal in the bind-mounted `config.json`, with the engine's key in it (fingerprint `db2738ab`, verified by reading the file inside the container). The seat still holds no `VLLM*` name in `.env` or in the container env. A `${VLLM_API_KEY}` form was not used for two reasons: nothing in this repo shows that a custom endpoint's `apiKey` expands from an `apiKeys` block (§7.6 says so for inbound keys only), and an environment variable needs a pass-through line in `docker-compose.yml`, which is a PR, not a seat edit.
+**What the seat looks like now.** `customEndpoints.vllm-myia.apiKey` is still a literal in the bind-mounted `config.json`, with the engine's key in it (verified by reading the file inside the container; no value derived from the key belongs in this public repository). The seat still holds no `VLLM*` name in `.env` or in the container env. A `${VLLM_API_KEY}` form was not used for two reasons: nothing in this repo shows that a custom endpoint's `apiKey` expands from an `apiKeys` block (§7.6 says so for inbound keys only), and an environment variable needs a pass-through line in `docker-compose.yml`, which is a PR, not a seat edit.
 
 **What is proven, and what is not.**
 
