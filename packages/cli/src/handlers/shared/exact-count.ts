@@ -20,6 +20,8 @@
  * `{model, messages}` is accepted and the chat template is applied server-side
  * (12 tokens for `hello world`, against 2 for the raw prompt — so the `prompt`
  * shape would under-count every real request), and `/v1/tokenize` is a 404.
+ * The wire `tools` ride the same body when the request has any (#1346): the
+ * template renders them too, 48 815 tokens for 105 Claude Code tools (01/12).
  *
  * The band is one-sided by design (`est ≥ window / band`), because that is the
  * only region where a wrong answer changes anything: below it, even the worst

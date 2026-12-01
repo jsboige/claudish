@@ -1208,7 +1208,12 @@ export class ComposedHandler implements ModelHandler {
         ) {
           const wireMessages = (requestPayload as any)?.messages;
           if (Array.isArray(wireMessages) && wireMessages.length > 0) {
-            exact = await this.provider.countPromptTokens(wireMessages);
+            // #1346: the template renders the tool schemas into the prompt too.
+            const wireTools = (requestPayload as any)?.tools;
+            exact = await this.provider.countPromptTokens(
+              wireMessages,
+              Array.isArray(wireTools) && wireTools.length > 0 ? wireTools : undefined
+            );
           }
           if (exact) {
             if (exact.exact >= measuredWindow) {
@@ -1272,7 +1277,12 @@ export class ComposedHandler implements ModelHandler {
       ) {
         const wireMessages = (requestPayload as any)?.messages;
         if (Array.isArray(wireMessages) && wireMessages.length > 0) {
-          exact = await this.provider.countPromptTokens(wireMessages);
+          // #1346: the template renders the tool schemas into the prompt too.
+          const wireTools = (requestPayload as any)?.tools;
+          exact = await this.provider.countPromptTokens(
+            wireMessages,
+            Array.isArray(wireTools) && wireTools.length > 0 ? wireTools : undefined
+          );
         }
         if (exact) {
           if (exact.maxModelLen !== undefined && exact.maxModelLen !== window) {
