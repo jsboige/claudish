@@ -73,6 +73,11 @@ def load_traffic_consumption():
 def blank_cell():
     return {"resp": 0, "out": 0, "lane": Counter(), "lane_out": Counter(),
             "bucket": Counter(), "machine": Counter(),
+            # #1305 : une reponse lue par nom mais abandonnee avant le croisement
+            # (illisible, ou sans ligne HDR). Elle est dans `resp` et dans
+            # AUCUN compartiment — la conservation s'ecrit
+            # resp == sum(bucket) + dropped, et se verifie.
+            "dropped": 0,
             # (lane, bucket) -> n / out : le croisement que #21 declarait
             # manquant (lane et bucket etaient deux Counters separes, donc
             # "quelle part de ds@ en bande pleine est du cron" etait illisible).
@@ -101,9 +106,11 @@ def scan_day(day_dir, tc):
         try:
             txt = tc.read_head_tail(os.path.join(day_dir, fn))
         except OSError:
+            cell["dropped"] += 1
             continue
         hd = tc.HDR.search(txt)
         if not hd:
+            cell["dropped"] += 1
             continue
         model, reqn, pid = hd.group(2), int(hd.group(3)), int(hd.group(4))
         tsm = tc.RESP_TS.search(fn)
@@ -129,7 +136,7 @@ def merge_hours(day_grids):
     for grid in day_grids:
         for h, c in grid.items():
             t = per_hour[h]
-            for k in ("resp", "out"):
+            for k in ("resp", "out", "dropped"):
                 t[k] += c[k]
             for k in ("lane", "lane_out", "bucket", "machine", "lb", "lb_out"):
                 t[k].update(c[k])
@@ -173,6 +180,22 @@ def print_hour_table(label, per_hour, lanes):
         row += [str(t["lane"].get(l, 0)) for l in lanes]
         row += [str(t["lane_out"].get(l, 0)) for l in lanes]
         print("\t".join(row))
+
+
+def print_conservation(label, per_hour):
+    """resp == sum(bucket) + dropped, sur toutes les heures de la table (#1305).
+
+    `resp` compte une reponse des que son nom est lu ; le croisement ne la
+    prend qu'apres la lecture et la ligne HDR. Sans cette ligne, l'ecart entre
+    les deux etait silencieux : un lecteur comparant `resp` aux totaux de
+    compartiment voyait une difference que rien n'expliquait.
+    """
+    resp = sum(per_hour[h]["resp"] for h in range(24))
+    inb = sum(sum(per_hour[h]["bucket"].values()) for h in range(24))
+    dropped = sum(per_hour[h]["dropped"] for h in range(24))
+    print("\n== %s conservation ==" % label)
+    print("resp=%d\tin_bucket=%d\tdropped=%d\t%s" % (
+        resp, inb, dropped, "OK" if resp == inb + dropped else "BROKEN"))
 
 
 def lane_bucket_rows(per_hour, hour_sets):
@@ -250,6 +273,8 @@ def main(argv=None):
     lanes = lane_columns(h_wd)
     print_hour_table("WEEKDAYS (%d day(s); peak tariffs apply)" % len(weekdays), h_wd, lanes)
     print_hour_table("WEEKEND (%d day(s); all off-peak)" % len(weekend), h_we, lanes)
+    print_conservation("WEEKDAYS", h_wd)
+    print_conservation("WEEKEND", h_we)
 
     if args.band:
         band_hours = {}
@@ -306,6 +331,7 @@ def main(argv=None):
             "bands": {n: list(hs) for n, hs in args.band},
             "tariff_note": args.tariff_note,
             "weekday": {str(h): {"resp": h_wd[h]["resp"], "out": h_wd[h]["out"],
+                                 "dropped": h_wd[h]["dropped"],
                                  "lane": dict(h_wd[h]["lane"]),
                                  "lane_out": dict(h_wd[h]["lane_out"]),
                                  "bucket": dict(h_wd[h]["bucket"]),
@@ -316,6 +342,7 @@ def main(argv=None):
                                             for k, v in h_wd[h]["lb_out"].items()}}
                         for h in range(24)},
             "weekend": {str(h): {"resp": h_we[h]["resp"], "out": h_we[h]["out"],
+                                 "dropped": h_we[h]["dropped"],
                                  "lane": dict(h_we[h]["lane"]),
                                  "lane_out": dict(h_we[h]["lane_out"]),
                                  "bucket": dict(h_we[h]["bucket"]),
