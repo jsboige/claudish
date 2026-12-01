@@ -130,6 +130,8 @@ const ENDPOINT_BUDGET_FAMILY_RE = /^CLAUDISH_ENDPOINT_(?:TOKEN_BUDGET|BIG_LIMIT)
 const PAYG_VAULT_NAMES: ReadonlySet<string> = new Set([
   "CLAUDISH_ANTHROPIC_PAYG_KEY",
   "CLAUDISH_OPENAI_PAYG_KEY",
+  // 01/12: a PAYG key dedicated to one consumer repo (CoursIA).
+  "CLAUDISH_ANTHROPIC_PAYG_COURSIA_KEY",
 ]);
 
 /** Recursively collect non-test .ts files under packages/cli/src. */

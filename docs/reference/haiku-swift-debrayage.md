@@ -78,9 +78,9 @@ Drift observed the same day (measured, no gesture): live `…_ACTIVE` = `haiku@m
 
 Day-level cost of the same window (13:05→14:40Z, after the 13:30:44Z MiniMax wall): swift 166 responses, and the haiku overflow that could not wait rode `role:sonnet` to `ds@deepseek-flash` — 2 784 PAYG responses in 95 minutes.
 
-### The third hop: hub and engine share a LAN, and the path leaves it (proposal, 31/10 — no gesture)
+### The third hop: hub and engine share a LAN, and the path leaves it (proposed 31/10, applied 30/11 21:53Z on user Q-71)
 
-Measured: `customEndpoints.vllm-myia.url` is
+Measured on 31/10, before the change: `customEndpoints.vllm-myia.url` was
 `https://api.medium.text-generation-webui.myia.io/v1`; that name resolves to
 `90.65.170.144`, **po-2023's WAN IP** (IIS site 49). The hub (po-2025) and the
 engine (ai-01) are on the **same LAN**. So every hub→swift call leaves the LAN
@@ -119,12 +119,14 @@ measurement:**
    facts that will bite anyone testing it: the engine accepts
    **`Authorization: Bearer` only** (`x-api-key` on the same LAN URL answers
    `401`), and the credential that actually works is the container's
-   **`VLLM_API_KEY`** (sha256 `db2738ab1328…`), **not** the 15-character `apiKey`
+   **`VLLM_API_KEY`** (verified by reading it inside the container; no value-derived digest is published), **not** the `apiKey`
    literal still present in `config.json` — a probe that reads the config file
    tests the wrong secret and reports a false 401.
 4. **A `global` announce before the recreate**, per the entry-form rule: a change
-   to how the fleet reaches the engine is announced before it is applied. **Still
-   open — this is the user arbitration (Q65).**
+   to how the fleet reaches the engine is announced before it is applied. **Met
+   on 30/11**: the user answered « Q71 OK » (registry Q-po2025-71) at 21:34Z, and
+   the change was announced on `global` before it was applied. The first announce
+   gave 22:05Z. A correction was posted at 21:51Z, before the restart.
 
 What it would and would not fix: the hub's own traffic stops crossing the edge
 (the 31/10 failure mode disappears for it); the **engine stays a single point**,
@@ -135,7 +137,43 @@ afternoon of 31/10. Side effect on the engine's census, stated by its owner: hub
 calls then appear without `x_forwarded_for` (the `?` bucket, like local calls) and
 never under `90.65.170.144` again, so before/after is distinguishable.
 
-Proposal only; the three measurements are in and the arbitration is what remains.
+**Applied, 30/11.**
+
+- **The change.** At 21:52:22Z `customEndpoints.vllm-myia.url` became
+  `http://192.168.0.47:5002/v1`. That was the only field of the entry to
+  change; its `apiKey` and `maxConcurrency` were not touched.
+- **The reload.** The config file is bind-mounted and the `.env` did not change,
+  so a drained `docker restart` was enough; no recreate was needed. The restart
+  ran at 21:53:24Z and the process was back at 21:53:55Z. There was no zero
+  within 300 s (the quietest moment had 2 streams), so **4 streams were cut**.
+- **Verification**:
+  - **Config read-back.** The file now names the LAN URL.
+  - **Live traffic.** The hub kept serving swift on the LAN URL: 509
+    `[ttft] openai model=swift-1.5-27b` lines between 21:53:59Z and 00:22:55Z.
+    (An earlier draft cited 10 `frognano-4b` lines here; that is the mini
+    engine, on another endpoint, not on the path this change touched.)
+- **Side observation** — `[ttft] openai model=swift-1.5-27b` lines only, read
+  from `docker logs -t claudish-proxy` on 01/12 ~09:45Z; two windows of the same
+  length (2 h 29) on either side of the restart. `total` = `headers` +
+  `firstEvent` = dispatch → first `data:` line.
+
+  | Window | n | `firstEvent=0` | `headers` p50 | `total` p50 | `total` p90 |
+  |---|---:|---:|---:|---:|---:|
+  | before, 30/11 19:24 → 21:53Z | 545 | 542 | 5.87 s | 5.87 s | 17.20 s |
+  | after, 30/11 21:54 → 01/12 00:23Z | 509 | 0 | 0.51 s | 3.03 s | 18.21 s |
+
+  - **Buffering.** Before, `firstEvent=0` on 542 of 545 lines: the first event
+    came with the headers, so the response reached the hub buffered (the public
+    façade held the stream). After, 0 of 509: headers arrive in ~0.5 s and the
+    stream follows. This is the clear effect.
+  - **Latency.** Median `total` 5.87 s → 3.03 s; the p90 did not move (17.2 s
+    → 18.2 s). The two windows carry different load, so this is an observation,
+    not a gain attributed to the change alone.
+- **Unchanged.** The external seats and `external-vllm` keep the public name.
+  `/endpoints/VLLM_BASE_URL` still names it too, and no route uses the builtin
+  `vllm@`.
+- **Rollback.** Put the public URL back in `config.json`, then do a drained
+  `docker restart`, announced on `global`.
 
 ## 3. Design — three gates, then one ladder
 
@@ -205,6 +243,22 @@ Two candidate gestures, neither applied, both the coordinator's to arbitrate:
 
 - put `myia-po-2024` back on the swift piece (the 02/11 stance) — pre-diff by value: `vllm-myia@swift-1.5-27b:myia-ai-01` → `vllm-myia@swift-1.5-27b:myia-ai-01 myia-po-2024`. It is a fleet canon change, and it needs a recreate to take effect (startup read);
 - or the key's owner (po-2025) hands the seat the engine's `VLLM_API_KEY`, which makes step 0 work instead of hiding it.
+
+## 5c. Update — 2026-12-01: the key is on the seat; the 401 is not yet re-measured
+
+The second gesture was applied on po-2024 at 00:26Z, under the user's own approval of the key procedure (Q-96, 30/11 21:34Z: « OK pour envoyer, selon la procédure pour les clés »). The change log of `docs/deployment/fleet-state.md` carries the run (drain, env comparison, rollback path).
+
+**What the seat looks like now.** `customEndpoints.vllm-myia.apiKey` is still a literal in the bind-mounted `config.json`, with the engine's key in it (verified by reading the file inside the container; no value derived from the key belongs in this public repository). The seat still holds no `VLLM*` name in `.env` or in the container env. A `${VLLM_API_KEY}` form was not used for two reasons: nothing in this repo shows that a custom endpoint's `apiKey` expands from an `apiKeys` block (§7.6 says so for inbound keys only), and an environment variable needs a pass-through line in `docker-compose.yml`, which is a PR, not a seat edit.
+
+**What is proven, and what is not.**
+
+| Claim | State |
+|---|---|
+| The engine accepts the seat's key: `GET /v1/models` in `Authorization: Bearer`, from the seat's host | PROVEN: 200 by the public name (565 ms) and by `192.168.0.47:5002` (3 ms), two models listed |
+| A swift request through the sidecar is served | PROVEN, but in `relay-nominal`: the hub authenticated it, so this says nothing about the seat's key |
+| Haiku step 0 no longer answers 401 on this seat | NOT MEASURED: it needs an AUTONOMOUS episode. Read `STEP-WIRING haiku step=0` and `Error [Vllm-myia]: HTTP 401` in the sidecar's journal during the next one |
+
+Until the third line is measured, §5b's cost reading (9 haiku requests with no answer) is the last figure available, and it should not be quoted as fixed.
 
 ## 6. Provenance
 

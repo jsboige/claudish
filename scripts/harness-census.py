@@ -11,6 +11,12 @@ a table axis -- lib/cwd_lane.py).
     python -I scripts/harness-census.py <capture_dir> [--since=2026-11-30T06]
         [--until=2026-11-30T14] [--per-machine=250] [--json]
 
+Run it ON THE HUB, against its own disk. Listing the window opens every
+capture in it (first 2 000 bytes) to read its machine, before any sampling.
+Over UNC that cost ~0.11 s per capture from ai-01 (30/11, merge note on
+#1318): an 8 h working-day window (~14 k captures) takes ~25 min there,
+against seconds on the hub.
+
 This is the "before/after" instrument of the slimming campaign: a child issue
 of #1316 closes on a census run over the SAME window shape (06:00 -> 14:00Z,
 working day), never on a lane's announcement or an on-disk size.
@@ -94,15 +100,20 @@ def carriers(body):
     return seen
 
 
-def owner_of(path):
-    """(owner, tail) -- the table axis of a carrier file, never its full path."""
+def owner_of(path, lane=None):
+    """(owner, tail) -- the table axis of a carrier file, never its full path.
+
+    A MEMORY.md is named by the request's lane (`lane_key`, the cwd basename),
+    never by its project directory: that directory encodes the workspace's
+    full path, and a workspace under a home folder encodes the user's name
+    (`C--Users-<name>-...`) -- follow-up of #1318.
+    """
     p = path.replace("\\", "/")
     low = p.lower()
     segs = p.split("/")
     lsegs = [s.lower() for s in segs]
     if "/.claude/projects/" in low and low.endswith("/memory/memory.md"):
-        i = lsegs.index("projects")
-        return "memory", segs[i + 1] + "/MEMORY.md"
+        return "memory", (lane or "?") + "/MEMORY.md"
     if GLOBAL_RE.match(low):
         i = lsegs.index(".claude")
         return "global", "/".join(segs[i:])
@@ -120,8 +131,21 @@ def sample_evenly(names, per):
     return [names[int(i * step)] for i in range(per)]
 
 
+def read_capture(cdir, name, nbytes):
+    """Bytes of one capture, or None when it is gone or unreadable. The hub rotates
+    and compacts its corpus while a census reads it over a share: a name picked by
+    the scan can vanish before its open (FileNotFoundError after 23 min, 01/12)."""
+    try:
+        with open(os.path.join(cdir, name), "rb") as f:
+            return f.read(nbytes)
+    except OSError:
+        return None
+
+
 def list_captures(cdir, since, until):
-    """{machine: [file names]} in the window, by the file name's stamp (no open for the bound)."""
+    """({machine: [file names]}, vanished) in the window, by the file name's stamp (no open for the bound).
+
+    `vanished` counts captures the scan picked that were gone at their head read."""
     lo, hi = bound_key(since), bound_key(until)
     picked = []
     with os.scandir(cdir) as it:
@@ -137,16 +161,19 @@ def list_captures(cdir, since, until):
             picked.append((ts, e.name))
     picked.sort()
     by_machine = collections.defaultdict(list)
+    vanished = 0
     for _ts, name in picked:
-        with open(os.path.join(cdir, name), "rb") as f:
-            head = f.read(2000)
+        head = read_capture(cdir, name, 2000)
+        if head is None:
+            vanished += 1
+            continue
         mm = MACH_RE.search(head)
         by_machine[(mm.group(1).decode("utf-8", "replace") if mm else "") or "(none)"].append(name)
-    return by_machine
+    return by_machine, vanished
 
 
 def census(cdir, since, until, per):
-    by_machine = list_captures(cdir, since, until)
+    by_machine, vanished = list_captures(cdir, since, until)
     lane_n = collections.Counter()
     lane_pop = collections.Counter()
     lane_bundle = collections.defaultdict(list)
@@ -158,8 +185,12 @@ def census(cdir, since, until, per):
         sample = sample_evenly(names, per)
         scale = len(names) / max(1, len(sample))
         for name in sample:
-            with open(os.path.join(cdir, name), "rb") as f:
-                raw = f.read()
+            raw = read_capture(cdir, name, -1)
+            if raw is None:
+                # Gone at its sample read: not sampled. The population it stood for
+                # (scale) stays in the estimate of its lane, so say so in the count.
+                vanished += 1
+                continue
             try:
                 body = json.loads(raw)["body"]
             except Exception:
@@ -173,7 +204,7 @@ def census(cdir, since, until, per):
             if seen:
                 lane_bundle[key].append(sum(seen.values()))
             for path, size in seen.items():
-                ow = owner_of(path)
+                ow = owner_of(path, key[1])
                 f_sizes[ow].append(size)
                 f_lanes[ow].add(f"{mach.replace('myia-', '')}:{key[1]}")
                 f_pop[ow] += scale
@@ -199,6 +230,7 @@ def census(cdir, since, until, per):
         "captures": {m: len(v) for m, v in sorted(by_machine.items())},
         "per_machine_cap": per,
         "unreadable": unreadable,
+        "vanished": vanished,
         "lanes": lanes,
         "files": files,
         "est_total_chars": sum(r["est_chars"] for r in files),
@@ -214,6 +246,8 @@ def render(res, top):
     out += [f"  {m}: {n}" for m, n in res["captures"].items()]
     if res["unreadable"]:
         out.append(f"  unreadable captures skipped: {res['unreadable']}")
+    if res.get("vanished"):
+        out.append(f"  vanished captures skipped: {res['vanished']} (rotated or compacted on the hub while reading)")
     out.append("\n## per lane (est. requests | sampled | share with a bundle | median bundle, chars)")
     for r in res["lanes"]:
         out.append(f"  {r['machine'].replace('myia-', ''):9s} {r['lane'][:34]:34s} "
