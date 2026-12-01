@@ -15,6 +15,10 @@ import {
   liftCapabilityDeclaration,
 } from "./fork/capability-vocabulary.js";
 import {
+  getClientGoneDetection,
+  startClientGoneDetectionProbe,
+} from "./fork/client-gone-detect.js";
+import {
   ARM_TTL_MAX_MS,
   type DelegationOwner,
   type FailoverRole,
@@ -136,10 +140,6 @@ import {
 // #291 / #1057 — /health publishes the verdict of an ACTUAL write+unlink into
 // CLAUDISH_CAPTURE_DIR (async-refreshed cache, never a sync write here).
 import { captureBindWriteVerdict } from "./handlers/shared/capture-bind-probe.js";
-import {
-  getClientGoneDetection,
-  startClientGoneDetectionProbe,
-} from "./fork/client-gone-detect.js";
 // #565 (port-map row 1) — the admission census and the recoverable-turn
 // constructors its refusal answers with. See handlers/shared/context-overflow.ts.
 import {
