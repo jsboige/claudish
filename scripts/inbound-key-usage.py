@@ -65,8 +65,8 @@ REQ_RE = re.compile(r"^req-(\d+)-(\d+)-(" + TS_PAT + r")-(.+)\.json$")
 # Longer formats first: `openai-responses` must win over `openai`.
 RESP_RE = re.compile(r"^resp-(\d+)-r(\d+)-(" + TS_PAT +
                      r")-(openai-responses|openai|anthropic|native|gemini|ollama)-(.+)\.sse$")
-KEY_RE = re.compile(r'"inbound_key"\s*:\s*"([^"]+)"')
-MODEL_RE = re.compile(r'"model"\s*:\s*"([^"]+)"')
+_DECODER = json.JSONDecoder()
+_WS = re.compile(r"[ \t\n\r]*")
 COUNTERS = ("input_tokens", "cache_creation_input_tokens",
             "cache_read_input_tokens", "output_tokens")
 COUNTER_RES = {c: re.compile(r'"' + c + r'"\s*:\s*(\d+)') for c in COUNTERS}
@@ -80,16 +80,60 @@ def parse_ts(s: str):
     return datetime(y, mo, d, h, mi, se, ms * 1000, tzinfo=timezone.utc).timestamp()
 
 
+def envelope_fields(head: str) -> dict:
+    """Top-level scalar fields of the capture envelope, in file order.
+
+    The envelope is the first members of the request's JSON object (ts, src,
+    machine, inbound_key, model, ...); the client's `body` and the relay
+    `hops` come after it, as containers. The walk reads one top-level member
+    at a time and STOPS at the first container value: whatever a client puts
+    inside its body, nested at any depth, is never read as an envelope field.
+    A regex over the raw head could not tell the two apart (review of #1343:
+    an unscoped request whose body carried `{"inbound_key":"ghost-key"}` was
+    attributed to `ghost-key`). A head cut inside a value ends the walk with
+    what was read so far.
+    """
+    out = {}
+    pos = _WS.match(head, 0).end()
+    if not head.startswith("{", pos):
+        return out
+    pos += 1
+    while True:
+        pos = _WS.match(head, pos).end()
+        if not head.startswith('"', pos):
+            return out
+        try:
+            key, pos = _DECODER.raw_decode(head, pos)
+        except ValueError:
+            return out
+        pos = _WS.match(head, pos).end()
+        if not head.startswith(":", pos):
+            return out
+        pos = _WS.match(head, pos + 1).end()
+        if head.startswith(("{", "["), pos):
+            return out
+        try:
+            value, pos = _DECODER.raw_decode(head, pos)
+        except ValueError:
+            return out
+        out.setdefault(key, value)
+        pos = _WS.match(head, pos).end()
+        if not head.startswith(",", pos):
+            return out
+        pos += 1
+
+
 def read_envelope(path: str):
-    """(inbound_key or None, requested model) from the head of the request."""
+    """(inbound_key or None, requested model) from the request's envelope only."""
     try:
         with open(path, "rb") as f:
             head = f.read(HEAD_BYTES).decode("utf-8", "replace")
     except OSError:
         return None, ""
-    k = KEY_RE.search(head)
-    m = MODEL_RE.search(head)
-    return (k.group(1) if k else None), (m.group(1) if m else "")
+    env = envelope_fields(head)
+    key = env.get("inbound_key")
+    model = env.get("model")
+    return (key if isinstance(key, str) and key else None), (model if isinstance(model, str) else "")
 
 
 def read_usage(path: str):
@@ -260,14 +304,37 @@ def selftest() -> int:
         w(f"resp-1-r3-{t2}-native-claude-sonnet-5-5.sse", sse % 999)
         # 4. scoped, no response: unmatched, still counted as a request
         w(f"req-1-4-{t}-direct.json", env % ('"inbound_key":"kb",', "oai-payg@gpt-6-luna"))
+        # 5. UNSCOPED request whose client body nests an `inbound_key` (review
+        #    of #1343): the envelope has none, so the request stays unscoped.
+        w(f"req-1-5-{t}-direct.json",
+          '{"ts":"x","src":"direct","machine":"m","model":"claude-sonnet-5-5",'
+          '"lane":"","body":{"metadata":{"inbound_key":"ghost-key"},'
+          '"model":"ghost-model"}}')
+        w(f"resp-1-r5-{t2}-native-claude-sonnet-5-5.sse", sse % 7)
+        # 6. UNSCOPED request whose `machine` STRING carries the field's text:
+        #    a string value is one member, never re-read as a field.
+        w(f"req-1-6-{t}-direct.json", json.dumps(
+            {"ts": "x", "src": "direct", "machine": 'm","inbound_key":"ghost-str',
+             "model": "claude-sonnet-5-5", "body": {}}, separators=(",", ":")))
+        # 7. SCOPED request whose body nests another key and another model:
+        #    the envelope's own pair wins.
+        w(f"req-1-7-{t}-direct.json",
+          '{"ts":"x","src":"direct","machine":"m","inbound_key":"kc",'
+          '"model":"oai-payg@gpt-6-luna","lane":"","body":{"inbound_key":"ghost-key",'
+          '"model":"ghost-model"}}')
+        w(f"resp-1-r7-{t2}-openai-responses-gpt-6-luna.sse", sse % 3)
         since = parse_ts(t) - 60
         until = parse_ts(t) + 60
         rows, stats = scan(d, since, until)
         keys = aggregate(rows)
         checks = [
-            ("scoped count", stats.get("scoped") == 3),
+            ("scoped count", stats.get("scoped") == 4),
             ("unmatched", stats.get("unmatched") == 1),
-            ("unscoped ignored", set(keys) == {"ka", "kb"}),
+            ("unscoped ignored", set(keys) == {"ka", "kb", "kc"}),
+            ("nested body key never attributed", "ghost-key" not in keys),
+            ("string value never re-read as a field", "ghost-str" not in keys),
+            ("envelope model wins over body model",
+             set(keys.get("kc", {}).get("models", {})) == {"oai-payg@gpt-6-luna"}),
             ("ka requests", keys["ka"]["requests"] == 2),
             ("ka haiku share req", keys["ka"]["haiku_share_requests"] == 0.5),
             ("ka haiku share out", keys["ka"]["haiku_share_output"] == 0.25),
@@ -277,7 +344,11 @@ def selftest() -> int:
             ("filter", set(aggregate(scan(d, since, until, key_filter="kb")[0])) == {"kb"}),
             ("empty window", scan(d, until + 3600, until + 7200)[1].get("scoped", 0) == 0),
             ("coverage said", stats.get("first_seen") == "2026-12-01T10:00Z"),
-            ("cap keeps recent", scan(d, since, until, max_reads=1)[1].get("capped") == 3),
+            ("cap keeps recent", scan(d, since, until, max_reads=1)[1].get("capped") == 6),
+            ("truncated head keeps what was read",
+             envelope_fields('{"ts":"x","inbound_key":"kd","model":"claude-hai')
+             == {"ts": "x", "inbound_key": "kd"}),
+            ("not an object", envelope_fields('["inbound_key","x"]') == {}),
         ]
         bad = [n for n, ok in checks if not ok]
         print("selftest:", "OK" if not bad else "FAIL " + ", ".join(bad))
