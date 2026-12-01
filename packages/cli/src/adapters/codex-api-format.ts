@@ -26,9 +26,10 @@ export const DEFAULT_CODEX_EFFORT = "medium";
  * Levels the Responses API spells for `reasoning.effort`. Which of them a
  * given backend model ACCEPTS is not known from this list: a level outside a
  * model's range is the backend's to refuse. Measured 30/11 on gpt-6.1-terra
- * (#1302): `none` `low` `medium` `high` `xhigh` `max` accepted, `minimal`
- * refused with 400 `unsupported_value`. Measure a model before setting a level
- * for it on the fleet.
+ * (#1302): `none` `low` `medium` `high` accepted (200, effort echoed back),
+ * `minimal` refused with 400 `unsupported_value`; `xhigh` and `max` are only
+ * LISTED as supported in that 400 body, not sent. Measure a model before
+ * setting a level for it on the fleet.
  */
 export const CODEX_EFFORTS: ReadonlySet<string> = new Set([
   "none",
