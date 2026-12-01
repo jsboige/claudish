@@ -2471,7 +2471,10 @@ Describe 'Get-ProactiveMaxCut (#1291: the cap, from CLAUDISH_PROACTIVE_MAX_CUT)'
 Describe 'claudish-watchdog.ps1 - only the proactive call carries the cap (#1291)' {
     BeforeAll {
         $wd = Join-Path (Split-Path -Parent $PSScriptRoot) 'claudish-watchdog.ps1'
-        $script:WdSource = Get-Content -LiteralPath $wd -Raw
+        # Line endings are normalised here: the #1291 CR test below slices the
+        # source on LF, and a CRLF checkout (a Windows CI runner) never finds
+        # the closing brace it looks for. 4/4 drain jobs on main, 01/12 01:13Z.
+        $script:WdSource = (Get-Content -LiteralPath $wd -Raw) -replace "`r`n", "`n"
     }
 
     It 'the proactive call passes -MaxCut; the hang call does not; exactly one capped call site' {
