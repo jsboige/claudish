@@ -2325,6 +2325,8 @@ Describe 'Invoke-ClaudishDrainedRestart - an elective restart defers above its c
         $script:DrainDeferral.Quietest | Should -Be 12
         $script:DrainDeferral.Cap | Should -Be 10
         $script:DrainDeferral.Waited | Should -Be 4
+        # #1321: nothing was cut, so the count the watchdog journals stays unset
+        $script:DrainCutClients | Should -BeNullOrEmpty
     }
 
     It 'quietest AT the cap: the path of today, the restart fires (pin 2)' {
@@ -2339,6 +2341,9 @@ Describe 'Invoke-ClaudishDrainedRestart - an elective restart defers above its c
         $log | Should -Match 'restarting at 12 in flight'
         $log | Should -Match 'OUTCOME success'
         $script:DrainDeferral | Should -BeNullOrEmpty
+        # #1321: the count is taken at the DECISION INSTANT (12 here), for the
+        # watchdog's journal - never at the restart, by which time it may differ
+        $script:DrainCutClients | Should -Be 12
     }
 
     It 'a client awaiting its first byte is a client the restart would cut: streams under the cap, total above it -> deferred (#1262 carried over)' {

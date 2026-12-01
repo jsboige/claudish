@@ -1301,6 +1301,8 @@ function Invoke-ClaudishDrainedRestartImpl {
             Write-DrainOutcome "deferred" "${Reason}: would cut $cutTotal client(s), cap $MaxCut - nothing restarted"
             return $false
         }
+        # #1321 — for the caller's record (#1321): what this gesture cuts.
+        $script:DrainCutClients = if ($null -ne $active) { $cutTotal } else { $null }
         if ($null -eq $active) {
             # signal lost mid-drain; already logged
         } elseif ($active -gt 0) {
@@ -1547,6 +1549,9 @@ function Invoke-ClaudishDrainedRestart {
     # #1291 - set by the impl when a capped restart deferred; cleared on every
     # entry, so a caller never reads a previous call's deferral.
     $script:DrainDeferral = $null
+    # #1321 — the clients the gesture cut, counted at the decision instant;
+    # cleared on every entry like the deferral, $null without a /health signal.
+    $script:DrainCutClients = $null
     # #306 — armed by the impl right before its gesture; cleared HERE on every
     # exit (success, failure, exception), so a crashed run cannot outlive its
     # own flag (the proxy's 900 s mtime expiry is the belt to these

@@ -32,6 +32,10 @@ skill **`worker-issues`**.
      silence ; le reste → INFO. Dures : watermark mis à jour après relais ; **JAMAIS tronquer les
      journaux** (trace durable des éditions d'infra) ; consent kill
      (`session-watch.kill.enabled`) : ≥24 h de journal sain avant armement, consigné.
+   - **Journal des redémarrages électifs (#1321)** : `~/.claudish/proactive-restarts.log`
+     (une ligne par issue `performed`/`deferred`, jamais tronqué) — relayer avec
+     `scripts/relay-journal.ps1 -TagField` (INFO/WARN + TAB + ligne), poster, PUIS
+     `-CommitWatermark` ; détail : `reference.md` §« Relais proactive-restarts ».
    - **Veille quota MiniMax** (mandat user 19/10) : organe **mono-observateur** — seul
      le siège hub (po-2025, celui dont le profil playwright persistant porte la session
      console) lit la console et appende `~/.claudish/minimax-plan-watch.log` ; les autres

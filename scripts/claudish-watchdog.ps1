@@ -117,6 +117,33 @@ function Write-Log($msg) {
     Write-Host $line
 }
 
+# #1321 - one record per elective-restart outcome, APPENDED to a journal under
+# $ClaudishHome. The scheduled task runs as SYSTEM and holds no RooSync key,
+# so it cannot post: the worker cycle relays this journal
+# (scripts/relay-journal.ps1, from a byte watermark). The watchdog only
+# writes here; it never reads the journal back. One line, tab-separated:
+#   <UTC timestamp>  <performed|deferred>  uptime_h=<n>  <detail>  reason=<text>
+# A write failure never stops the watchdog: one line in watchdog.log, and the
+# cycle goes on (hang detection must not go dark over a journal).
+function Write-ProactiveJournal {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet("performed", "deferred")][string]$Outcome,
+        [Parameter(Mandatory = $true)][string]$Reason,
+        [Parameter(Mandatory = $true)][double]$UptimeHours,
+        [string]$Detail = ""
+    )
+    try {
+        $ts = [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+        # Invariant culture: under fr-FR `-f` writes 12,5, and the record is
+        # read by a relay on another seat.
+        $uptimeText = $UptimeHours.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+        $line = "{0}`t{1}`tuptime_h={2}`t{3}`treason={4}" -f $ts, $Outcome, $uptimeText, $Detail, $Reason
+        Add-Content -Path (Join-Path $ClaudishHome "proactive-restarts.log") -Value $line -Encoding UTF8 -ErrorAction Stop
+    } catch {
+        Write-Log "PROACTIVE-JOURNAL: write failed ($($_.Exception.GetType().Name))"
+    }
+}
+
 function Test-ProxyWithTools {
     param([string]$Url, [int]$TimeoutSec)
 
@@ -311,7 +338,6 @@ $StateFile = "$ClaudishHome\watchdog-state.json"
 # Write-Log, so the line must land in this script's own journal (the
 # sandbox home under test, watchdog.log under the SYSTEM task), never in
 # the drain journal the dot-source left behind.
-#1291 - the elective restart's cap, resolved once the reader exists.
 $ProactiveMaxCut = Get-ProactiveMaxCut -Raw $ProactiveMaxCutRaw
 if ($ProactiveMaxCut.Source -eq 'invalid') {
     Write-Log "PROACTIVE-MAX-CUT: unreadable CLAUDISH_PROACTIVE_MAX_CUT - using the default of $($ProactiveMaxCut.Value)"
@@ -1172,6 +1198,10 @@ if ($uptimeHours -ge $ProactiveRestartHours) {
     } else {
         $cutNote = if ($ProactiveMaxCut.Value -gt 0) { " (at most $($ProactiveMaxCut.Value) client(s) cut, else deferred)" } else { '' }
         Write-Log "PROACTIVE: uptime ${uptimeHours}h >= ${ProactiveRestartHours}h, quiet window — draining then restarting...$cutNote"
+        # The reason is repeated verbatim in the journal records below: the
+        # #1291 pin reads the call's literal form, and the drain journal and
+        # the proactive journal must name one and the same restart.
+        $proactiveReason = "proactive uptime ${uptimeHours}h"
         $null = Invoke-ClaudishDrainedRestart -Reason "proactive uptime ${uptimeHours}h" -Container $ContainerName -Url $ProxyUrl -MaxWait $DrainMaxWaitProactiveSec -MaxCut $ProactiveMaxCut.Value
         if ($script:DrainDeferral) {
             # #1291 - nothing was restarted. The cycle is otherwise an ordinary
@@ -1180,11 +1210,21 @@ if ($uptimeHours -ge $ProactiveRestartHours) {
             $d = $script:DrainDeferral
             if ($d.NoSignal) {
                 $cut = "an unknown number of clients (no /health signal)"
+                $wouldCut = "unknown (no /health signal)"
             } else {
                 $cut = "$($d.Streams + $d.Pending) client(s) ($($d.Streams) streaming, $($d.Pending) awaiting their first byte)"
+                $wouldCut = "$($d.Streams + $d.Pending)"
             }
             Write-Log "PROACTIVE-DEFERRED: uptime ${uptimeHours}h — the restart would cut $cut, above the cap of $($d.Cap) ($($d.Waited)s waited, quietest seen $(if ($d.Quietest) { $d.Quietest } else { 'none (no signal)' })) — nothing restarted (a healthy proxy is not an emergency); the next cycle inside the quiet window tries again"
+            Write-ProactiveJournal -Outcome "deferred" -Reason $proactiveReason -UptimeHours $uptimeHours `
+                -Detail "deferred above cap $($d.Cap); would_cut=$wouldCut; waited_s=$($d.Waited)"
         } else {
+            # #1321 - what the restart cut, read at the drain's decision instant
+            # ($script:DrainCutClients, set by the drain, $null without a
+            # /health signal). Recorded only for a restart that happened.
+            $cutField = if ($null -ne $script:DrainCutClients) { "$($script:DrainCutClients)" } else { "unknown (no /health signal)" }
+            Write-ProactiveJournal -Outcome "performed" -Reason $proactiveReason -UptimeHours $uptimeHours `
+                -Detail "clients_cut=$cutField; cap=$($ProactiveMaxCut.Value)"
             $result = Test-ProxyWithTools -Url $ProxyUrl -TimeoutSec 60
             Write-Log "After proactive restart: $($result.Detail)"
             Set-State -ConsecutiveHangs 0
