@@ -23,13 +23,26 @@
  *     exists on this base (they arrive with #1216).
  *   - the terminal-answer describe (the marked 200, the cancellation at each
  *     re-issue site) — it needs the producer and the patient ladder.
- *   - the boot capability probe pins — the probe module is removed (see the
- *     R1 PR body: nothing reads it here, and `CLAUDISH_CLIENT_GONE_PROBE` is
- *     a dead name in the merged compose file).
+ *   - the terminal-answer describe stays dropped (producer + patient ladder).
+ *
+ * #641 R3a: the boot capability probe is BACK on this base. The R1 sync had
+ * dropped `fork/client-gone-detect.ts` ("nothing reads it here"); it is ported
+ * from main byte for byte, wired into `createProxyServer` (the boot call, and
+ * the `/health` field `clientGoneDetect`), and its pins are the sync-path cases
+ * of main's file, verbatim. On this seat's bun (1.3.13) the two "detected"
+ * assertions are RED BY DESIGN — the capability does not exist below bun 1.4
+ * (the measured matrix in the module); CI's bun is the verdict.
  */
 
 import { describe, expect, test } from "bun:test";
 import { Hono } from "hono";
+import {
+  getClientGoneDetection,
+  probeClientGoneDetection,
+  setClientGoneDetectionForTests,
+  startClientGoneDetectionProbe,
+  verdictOf,
+} from "./fork/client-gone-detect.js";
 import { armFailover, resetFailoverForTests } from "./fork/failover.js";
 import { FallbackHandler } from "./handlers/fallback-handler.js";
 import { CLIENT_GONE_HEADER, isClientGoneResponse } from "./handlers/shared/client-gone.js";
@@ -39,6 +52,8 @@ import {
   setPolicyRetryBackoffForTests,
 } from "./handlers/shared/stream-parsers/policy-refusal.js";
 import type { ModelHandler } from "./handlers/types.js";
+import { createProxyServer } from "./proxy-server.js";
+import type { ProxyServer } from "./types.js";
 
 // ---- the seams (scoping is a decision, so it is pinned by name) --------------
 
@@ -226,4 +241,135 @@ describe("#1209 no-state rule", () => {
       process.stderr.write = realWrite;
     }
   });
+});
+
+// ---- #641 R3a: the boot capability probe (#1209 2/2) -----------------------
+// The five cases below are main's, verbatim. The last one is this base's pin
+// for the `/health` field: written so that it holds on EITHER runtime, because
+// "the field is published" and "this runtime detects" are two different facts.
+
+let restoreConsoleLog: (() => void) | null = null;
+
+const sleepMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/** Captures what `log(…, true)` prints (console.log) until `restore` runs. */
+function captureConsoleLog(): { lines: string[]; restore: () => void } {
+  const lines: string[] = [];
+  const real = console.log;
+  console.log = (...args: unknown[]) => {
+    lines.push(args.map(String).join(" "));
+  };
+  return {
+    lines,
+    restore: () => {
+      console.log = real;
+    },
+  };
+}
+
+async function waitFor(ok: () => boolean, ms: number, what: string): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!ok()) {
+    if (Date.now() > deadline) throw new Error(`timeout after ${ms} ms — ${what}`);
+    await sleepMs(10);
+  }
+}
+
+describe("#1209 (2/2) — the boot capability probe (#641 R3a)", () => {
+  test("the boot capability probe measures THIS runtime (bun >= 1.4 ⇒ detected)", async () => {
+    // Not a test of our code: a runtime pin. The cancellation exists only
+    // where the request signal arms pre-write; a suite running on a runtime
+    // that lost the property must fail here rather than pass while inert.
+    const verdict = await probeClientGoneDetection(2000);
+    expect(verdict).toBe("detected");
+  }, 20000);
+
+  test("the probe's classification: a round trip that REACHED the handler is read by its own flag, never by absence", () => {
+    // Both live branches cannot be produced on one runtime, so the mapping is
+    // pinned directly. "undetected" is only ever a MEASURED no — a round trip
+    // that never reached the handler is an instrument error and must not be
+    // published as "this runtime cannot see departures".
+    expect(verdictOf({ detected: true, arrived: true })).toBe("detected");
+    expect(verdictOf({ detected: false, arrived: true })).toBe("undetected");
+    expect(verdictOf({ detected: false, arrived: false })).toBe("error:no-arrival");
+    expect(verdictOf({ detected: true, arrived: false })).toBe("error:no-arrival");
+  });
+
+  test("the kill switch publishes `disabled` and launches no probe", () => {
+    startClientGoneDetectionProbe({ ...process.env, CLAUDISH_CLIENT_GONE_PROBE: "0" });
+    // Synchronous by construction: the disabled branch returns before any
+    // socket exists (a launched probe would leave "pending" here).
+    expect(getClientGoneDetection()).toBe("disabled");
+    setClientGoneDetectionForTests("pending");
+  });
+
+  test("a round trip given NO time to observe the departure is published `undetected` — the probe end to end, a measured no", async () => {
+    // timeoutMs 0: the handler's own timer reports "not seen" before the client
+    // ever leaves (50 ms later). This is the ONLY way to produce the verdict on
+    // a runtime that does detect — so the branch is pinned here rather than
+    // trusted.
+    expect(await probeClientGoneDetection(0)).toBe("undetected");
+  }, 20000);
+
+  test("a runtime that detects says nothing at boot — the boot line is reserved for a missing capability", async () => {
+    // The fleet's verification is one grep per container: a line on every boot
+    // of a healthy runtime would bury the one that matters.
+    const printed = captureConsoleLog();
+    restoreConsoleLog = printed.restore;
+    setClientGoneDetectionForTests("pending");
+    startClientGoneDetectionProbe({ ...process.env, CLAUDISH_CLIENT_GONE_PROBE: "" });
+    await waitFor(
+      () => getClientGoneDetection() !== "pending",
+      8000,
+      "the boot probe never settled"
+    );
+    expect(getClientGoneDetection()).toBe("detected");
+    expect(printed.lines.some((line) => line.includes("[ClientGone] runtime capability"))).toBe(
+      false
+    );
+  }, 20000);
+
+  test("`/health` publishes `clientGoneDetect`: the verdict the boot probe measured, on this runtime", async () => {
+    // Holds on bun 1.3 ("undetected", and that is the honest answer there) and
+    // on bun >= 1.4 ("detected"). What it pins is the PUBLICATION: the field is
+    // there, it settles off "pending", and it says what the probe measured.
+    setClientGoneDetectionForTests("pending");
+    const measured = await probeClientGoneDetection(2000);
+    setClientGoneDetectionForTests("pending");
+    let proxy: ProxyServer | undefined;
+    try {
+      proxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
+        quiet: true,
+      });
+      let field: string | undefined;
+      const settleUntil = Date.now() + 8000;
+      while (field !== "detected" && field !== "undetected" && Date.now() < settleUntil) {
+        const res = await fetch(`http://127.0.0.1:${proxy.port}/health`);
+        field = ((await res.json()) as { clientGoneDetect?: string }).clientGoneDetect;
+        if (field !== "detected" && field !== "undetected") await sleepMs(100);
+      }
+      expect(["detected", "undetected"]).toContain(field!);
+      expect(field).toBe(measured);
+    } finally {
+      restoreConsoleLog?.();
+      restoreConsoleLog = null;
+      setClientGoneDetectionForTests("pending");
+      await proxy?.shutdown();
+    }
+  }, 30000);
+
+  test("the probe listens through Bun.serve, never @hono/node-server (#641 R3a)", async () => {
+    // Main's probe uses @hono/node-server, whose serve() swaps the global
+    // Request/Response: on the v14 stack the proxy then answers "Welcome to
+    // Bun!" to everything (measured, bun 1.3.13 win32). The probe must measure
+    // the adapter the proxy serves on, and touch no globals doing it.
+    const src = await Bun.file(new URL("./fork/client-gone-detect.ts", import.meta.url)).text();
+    expect(src).not.toContain('from "@hono/node-server"'); // the import, not the comments
+    expect(src).toContain("Bun.serve({");
+    const realResponse = globalThis.Response;
+    const realRequest = globalThis.Request;
+    await probeClientGoneDetection(200);
+    expect(globalThis.Response).toBe(realResponse);
+    expect(globalThis.Request).toBe(realRequest);
+  }, 20000);
 });
