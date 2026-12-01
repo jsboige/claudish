@@ -41,6 +41,13 @@ function readGlmThinkingPolicy(): GlmThinkingPolicy {
 //   "bogus-level"              → same as no field (the endpoint validates nothing)
 // So "high" is the default tier on 5.4, and the earlier medium → "high"
 // mapping (a doc reading) reduced nothing. Unset / "off" = no pin.
+//
+// Re-probe 2026-12-01 (same wire, n=3 per cell, median reasoning_tokens):
+//   high: easy 494, hard 3 116 · unset: easy 413, hard 1 554 · low: easy 49, hard 1 771
+// high and unset still overlap (hard spreads 1 365-5 606 in both). z.ai's Coding
+// Plan page (docs.z.ai/devpack/latest-model, §Switch Effort) documents a 3-level
+// table — low | high | max, default max, medium → high — that this wire does not
+// follow: medium measures BELOW high, and high does not measure below unset.
 const GLM54_EFFORTS = new Set(["max", "high", "medium", "low"]);
 function readGlm54Effort(): string | null {
   const raw = (process.env.CLAUDISH_GLM54_EFFORT || "").trim().toLowerCase();
