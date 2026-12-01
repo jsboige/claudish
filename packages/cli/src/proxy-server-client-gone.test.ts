@@ -23,11 +23,10 @@
  *     exists on this base (they arrive with #1216).
  *   - the terminal-answer describe (the marked 200, the cancellation at each
  *     re-issue site) — it needs the producer and the patient ladder.
- *   - the terminal-answer describe stays dropped (producer + patient ladder).
  *
  * #641 R3a: the boot capability probe is BACK on this base. The R1 sync had
  * dropped `fork/client-gone-detect.ts` ("nothing reads it here"); it is ported
- * from main byte for byte, wired into `createProxyServer` (the boot call, and
+ * from main with the Bun.serve adapter, wired into `createProxyServer` (the boot call, and
  * the `/health` field `clientGoneDetect`), and its pins are the sync-path cases
  * of main's file. The main-side runtime matrix was measured on a different
  * adapter: on this seat's bun 1.3.13, Bun.serve reports "detected". The probe
