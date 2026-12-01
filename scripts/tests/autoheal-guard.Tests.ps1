@@ -59,6 +59,25 @@ function script:docker {
         }
         return @()
     }
+    if ($a -match 'Healthcheck') {
+        # #1311: the healthcheck-form read of the RUNNING container. The Test
+        # array is rendered as JSON, as the real docker prints it.
+        if ($env:AG_HC_DOWN) { return @() }
+        # Per-call: the REAL docker answers one line, about the ONE container
+        # this inspect names. A fake that returns every line to every call
+        # feeds the guard the wrong container's form (measured: the first
+        # in-scope container's liveness masked a sibling's 200-only).
+        $asked = $null
+        if ($a -match '^inspect\s+/?([^\s]+)') { $asked = $Matches[1] }
+        if (-not $asked) { return @() }
+        $form = $env:AG_HC
+        $override = @($env:AG_HC_MAP -split '@@' | Where-Object { $_ -match ('^' + [regex]::Escape($asked) + '\|') })
+        if ($override.Count) { $form = ($override[0] -split '\|', 2)[1] }
+        if (-not $form) { return @() }
+        $json = 'null'
+        if ($form -ne 'none') { $json = '{"Test":' + (ConvertTo-Json -Compress -InputObject @($form -split '\|')) + '}' }
+        return @('/' + $asked + '#' + $json)
+    }
     if ($a -match '^inspect\b') {
         # The targeted read: ONE env key, printed server-side. The real
         # docker prints one line per container (its name) plus the matching
@@ -95,10 +114,20 @@ exit $LASTEXITCODE
             # The label listing for a scope key other than 'autoheal'.
             [string]$PsLabels = '',
             [string]$Pattern = '',
+            # The healthcheck Test of the in-scope containers ('|'-separated
+            # elements, 'none' = no healthcheck); per-name overrides ride
+            # -HealthMap as 'name|elements' entries joined by '@@'.
+            [string]$Health = 'CMD-SHELL|wget -qO-|http://0.0.0.0:3000/health',
+            [string]$HealthMap = '',
             [switch]$DockerDown,
-            [switch]$AgentDown
+            [switch]$AgentDown,
+            [switch]$HealthDown
         )
         $env:AG_TARGET = $script:GuardPath
+        $env:AG_HC = $Health
+        $env:AG_HC_MAP = $HealthMap
+        $env:AG_HC_DOWN = ''
+        if ($HealthDown) { $env:AG_HC_DOWN = '1' }
         $env:AG_PS = $Ps
         $env:AG_AGENTS = $Agents
         $env:AG_PS_LABELS = $PsLabels
@@ -123,7 +152,7 @@ exit $LASTEXITCODE
 Describe 'autoheal-guard' {
     AfterEach {
         Remove-Item Env:AG_PS, Env:AG_PS_LABELS, Env:AG_AGENTS, Env:AG_DOCKER_DOWN, Env:AG_AGENT_DOWN,
-            Env:AG_TARGET, Env:AG_PATTERN, Env:AG_CALLS -ErrorAction SilentlyContinue
+            Env:AG_TARGET, Env:AG_PATTERN, Env:AG_CALLS, Env:AG_HC, Env:AG_HC_MAP, Env:AG_HC_DOWN -ErrorAction SilentlyContinue
     }
 
     Context 'the verdict is the exit code' {
@@ -221,6 +250,82 @@ Describe 'autoheal-guard' {
         }
     }
 
+    Context 'the verdict follows the healthcheck FORM of the in-scope container (#1311)' {
+        It 'says OK and exits 0 when the in-scope container runs the liveness probe - scope alone is not the amplifier' {
+            # ai-01's seat, 30/11: sidecar liveness since 07:00Z, and the guard
+            # printed AMPLIFIER (exit 2) there all the same. The mutant that
+            # drops the form read gives 2 here.
+            $r = Invoke-Guard -Ps 'claudish-sidecar|@@qdrant_autoheal|' `
+                -Agents '/claudish-sidecar@@/qdrant_autoheal AUTOHEAL_CONTAINER_LABEL=all' `
+                -Health 'CMD-SHELL|bun run packages/cli/src/fork/server/healthcheck-liveness.ts'
+            $r.Out | Should -Match 'healthcheck: claudish-sidecar = liveness'
+            $r.Out | Should -Match 'in scope\s+:\s+claudish-sidecar'
+            $r.Out | Should -Match '(?m)^\s*verdict\s+:\s+OK\b'
+            $r.Out | Should -Not -Match 'AMPLIFIER'
+            $r.Code | Should -Be 0
+        }
+
+        It 'says OK and exits 0 when the in-scope container has no healthcheck - it can never be unhealthy' {
+            $r = Invoke-Guard -Ps 'claudish-sidecar|@@qdrant_autoheal|' `
+                -Agents '/claudish-sidecar@@/qdrant_autoheal AUTOHEAL_CONTAINER_LABEL=all' -Health 'none'
+            $r.Out | Should -Match 'healthcheck: claudish-sidecar = none'
+            $r.Code | Should -Be 0
+        }
+
+        It 'says AMPLIFIER and exits 2 when the in-scope container still runs the 200-only probe' {
+            $r = Invoke-Guard -Ps 'claudish-sidecar|@@qdrant_autoheal|' `
+                -Agents '/claudish-sidecar@@/qdrant_autoheal AUTOHEAL_CONTAINER_LABEL=all'
+            $r.Out | Should -Match 'healthcheck: claudish-sidecar = 200-only'
+            $r.Out | Should -Match '(?m)^\s*verdict\s+:\s+AMPLIFIER\b'
+            $r.Code | Should -Be 2
+        }
+
+        It 'says AMPLIFIER when ONE of two in-scope containers is 200-only and the other liveness' {
+            $r = Invoke-Guard -Ps 'claudish-a|@@claudish-b|@@qdrant_autoheal|' `
+                -Agents '/claudish-a@@/claudish-b@@/qdrant_autoheal AUTOHEAL_CONTAINER_LABEL=all' `
+                -Health 'CMD-SHELL|bun run packages/cli/src/fork/server/healthcheck-liveness.ts' `
+                -HealthMap 'claudish-b|CMD-SHELL|wget -qO-|http://0.0.0.0:3000/health'
+            # The agent restarts the one container that CAN go unhealthy on a
+            # stall; a liveness sibling does not disarm it.
+            $r.Out | Should -Match 'healthcheck: claudish-a = liveness'
+            $r.Out | Should -Match 'healthcheck: claudish-b = 200-only'
+            $r.Out | Should -Match 'AMPLIFIER.*200-only healthcheck: claudish-b'
+            $r.Code | Should -Be 2
+        }
+
+        It 'says UNKNOWN and exits 1 when the form read gives no signal - never OK' {
+            $r = Invoke-Guard -Ps 'claudish-sidecar|@@qdrant_autoheal|' `
+                -Agents '/claudish-sidecar@@/qdrant_autoheal AUTOHEAL_CONTAINER_LABEL=all' -HealthDown
+            $r.Out | Should -Match '(?m)^\s*verdict\s+:\s+UNKNOWN\b'
+            $r.Out | Should -Not -Match 'verdict\s+:\s+(OK|AMPLIFIER)'
+            $r.Code | Should -Be 1
+        }
+
+        It 'says UNKNOWN and exits 1 when the probe is of a form this guard does not know' {
+            $r = Invoke-Guard -Ps 'claudish-sidecar|@@qdrant_autoheal|' `
+                -Agents '/claudish-sidecar@@/qdrant_autoheal AUTOHEAL_CONTAINER_LABEL=all' `
+                -Health 'CMD-SHELL|curl -f http://0.0.0.0:3000/health'
+            $r.Out | Should -Match 'healthcheck: claudish-sidecar = other'
+            $r.Code | Should -Be 1
+        }
+
+        It 'reads the form of the RUNNING container, with no double quote in the template' {
+            $r = Invoke-Guard -Ps 'claudish-sidecar|@@qdrant_autoheal|' `
+                -Agents '/claudish-sidecar@@/qdrant_autoheal AUTOHEAL_CONTAINER_LABEL=all'
+            $hc = @($r.Calls | Where-Object { $_ -match 'Healthcheck' })
+            $hc.Count | Should -Be 1
+            $hc[0] | Should -Match '\.Config\.Healthcheck'
+            $hc[0] | Should -Not -Match '"'
+        }
+
+        It 'asks nothing about the form when no claudish container is in scope' {
+            $r = Invoke-Guard -Ps 'claudish-sidecar|@@qdrant_autoheal|' `
+                -Agents '/claudish-sidecar@@/qdrant_autoheal AUTOHEAL_CONTAINER_LABEL=heal-me' -PsLabels 'nginx|true'
+            @($r.Calls | Where-Object { $_ -match 'Healthcheck' }).Count | Should -Be 0
+            $r.Code | Should -Be 0
+        }
+    }
+
     Context 'UNKNOWN is never waved through' {
         It 'says UNKNOWN and exits 1 when the agent read gives no signal' {
             $r = Invoke-Guard -AgentDown
@@ -280,7 +385,7 @@ Describe 'autoheal-guard' {
         It 'reads the agent key with a template that prints that key alone, and without a double quote' {
             $r = Invoke-Guard -Ps 'claudish-sidecar|@@qdrant_autoheal|' `
                 -Agents '/claudish-sidecar@@/qdrant_autoheal AUTOHEAL_CONTAINER_LABEL=all'
-            $inspect = @($r.Calls | Where-Object { $_ -match '^inspect\b' })
+            $inspect = @($r.Calls | Where-Object { $_ -match '^inspect\b' -and $_ -notmatch 'Healthcheck' })
             $inspect.Count | Should -Be 1
             $inspect[0] | Should -Match 'AUTOHEAL_CONTAINER_LABEL'
             # The template must FILTER server-side: a bare env dump would put
