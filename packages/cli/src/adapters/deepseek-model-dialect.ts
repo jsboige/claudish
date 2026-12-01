@@ -33,7 +33,17 @@ export class DeepSeekModelDialect extends BaseAPIFormat {
    * from data.
    */
   protected override applyNativeReasoning(request: any, originalRequest: any): any {
-    const effort = this.resolveEffortLevel(originalRequest);
+    // #612: an explicit client off-switch counts where no effort is named.
+    // `resolveEffortLevel` reads `output_config.effort` and
+    // `thinking.budget_tokens`, never `thinking.type` — so a client that sends
+    // only `thinking: {type:"disabled"}` gave "no signal" here, the thinking
+    // object was stripped, DeepSeek reasoned by default and a small
+    // `max_tokens` came back as an empty completion (hub 2026-10-22,
+    // deepseek-v4-flash, `enable_thinking:false` through the OpenAI ingress).
+    // An explicit effort still wins over it.
+    const clientDisabled =
+      (originalRequest?.thinking as { type?: string } | undefined)?.type === "disabled";
+    const effort = this.resolveEffortLevel(originalRequest) ?? (clientDisabled ? "none" : undefined);
 
     if (effort && this.acceptsReasoningControls()) {
       // Same rule as every other wire: `minimal` is the lowest rung where one
