@@ -120,8 +120,21 @@ def sample_evenly(names, per):
     return [names[int(i * step)] for i in range(per)]
 
 
+def read_capture(cdir, name, nbytes):
+    """Bytes of one capture, or None when it is gone or unreadable. The hub rotates
+    and compacts its corpus while a census reads it over a share: a name picked by
+    the scan can vanish before its open (FileNotFoundError after 23 min, 01/12)."""
+    try:
+        with open(os.path.join(cdir, name), "rb") as f:
+            return f.read(nbytes)
+    except OSError:
+        return None
+
+
 def list_captures(cdir, since, until):
-    """{machine: [file names]} in the window, by the file name's stamp (no open for the bound)."""
+    """({machine: [file names]}, vanished) in the window, by the file name's stamp (no open for the bound).
+
+    `vanished` counts captures the scan picked that were gone at their head read."""
     lo, hi = bound_key(since), bound_key(until)
     picked = []
     with os.scandir(cdir) as it:
@@ -137,16 +150,19 @@ def list_captures(cdir, since, until):
             picked.append((ts, e.name))
     picked.sort()
     by_machine = collections.defaultdict(list)
+    vanished = 0
     for _ts, name in picked:
-        with open(os.path.join(cdir, name), "rb") as f:
-            head = f.read(2000)
+        head = read_capture(cdir, name, 2000)
+        if head is None:
+            vanished += 1
+            continue
         mm = MACH_RE.search(head)
         by_machine[(mm.group(1).decode("utf-8", "replace") if mm else "") or "(none)"].append(name)
-    return by_machine
+    return by_machine, vanished
 
 
 def census(cdir, since, until, per):
-    by_machine = list_captures(cdir, since, until)
+    by_machine, vanished = list_captures(cdir, since, until)
     lane_n = collections.Counter()
     lane_pop = collections.Counter()
     lane_bundle = collections.defaultdict(list)
@@ -158,8 +174,12 @@ def census(cdir, since, until, per):
         sample = sample_evenly(names, per)
         scale = len(names) / max(1, len(sample))
         for name in sample:
-            with open(os.path.join(cdir, name), "rb") as f:
-                raw = f.read()
+            raw = read_capture(cdir, name, -1)
+            if raw is None:
+                # Gone at its sample read: not sampled. The population it stood for
+                # (scale) stays in the estimate of its lane, so say so in the count.
+                vanished += 1
+                continue
             try:
                 body = json.loads(raw)["body"]
             except Exception:
@@ -199,6 +219,7 @@ def census(cdir, since, until, per):
         "captures": {m: len(v) for m, v in sorted(by_machine.items())},
         "per_machine_cap": per,
         "unreadable": unreadable,
+        "vanished": vanished,
         "lanes": lanes,
         "files": files,
         "est_total_chars": sum(r["est_chars"] for r in files),
@@ -214,6 +235,8 @@ def render(res, top):
     out += [f"  {m}: {n}" for m, n in res["captures"].items()]
     if res["unreadable"]:
         out.append(f"  unreadable captures skipped: {res['unreadable']}")
+    if res.get("vanished"):
+        out.append(f"  vanished captures skipped: {res['vanished']} (rotated or compacted on the hub while reading)")
     out.append("\n## per lane (est. requests | sampled | share with a bundle | median bundle, chars)")
     for r in res["lanes"]:
         out.append(f"  {r['machine'].replace('myia-', ''):9s} {r['lane'][:34]:34s} "

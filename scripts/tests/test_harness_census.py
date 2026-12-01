@@ -12,6 +12,7 @@ Run: python scripts/tests/test_harness_census.py
 collection with INTERNALERROR -- review c.7287414189 on #1318).
 """
 
+import collections
 import contextlib
 import importlib.util
 import io
@@ -125,7 +126,64 @@ def run_end_to_end():
         check("empty window -> exit 1, not a zero census", rc == 1, str(rc))
 
 
-SECTIONS = (run_carriers, run_owner_of, run_sample_evenly, run_end_to_end)
+def run_vanishing():
+    """A capture that disappears between the directory scan and its open (the hub
+    rotates and compacts its corpus while the census reads it) is skipped and
+    counted. Measured on po-2024, 01/12: a 23 min run died on FileNotFoundError."""
+    print("vanishing captures")
+    import builtins
+    real_open = builtins.open
+    with tempfile.TemporaryDirectory() as d:
+        def cap(name, machine):
+            with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                json.dump({"ts": "x", "machine": machine, "body": body_with(block([(G, "a" * 100)]))}, f)
+        gone_head = "req-1-1-2026-11-30T06-10-00-000Z-x.json"
+        gone_sample = "req-1-2-2026-11-30T07-10-00-000Z-x.json"
+        kept = "req-1-3-2026-11-30T08-10-00-000Z-x.json"
+        for n, m in ((gone_head, "myia-m1"), (gone_sample, "myia-m1"), (kept, "myia-m1"), ("req-1-4-2026-11-30T09-10-00-000Z-x.json", "myia-m2")):
+            cap(n, m)
+        opens = collections.Counter()
+
+        def flaky_open(file, *a, **k):
+            name = os.path.basename(str(file))
+            opens[name] += 1
+            # gone at the head read: never openable; gone at the sample read: openable once.
+            if name == gone_head or (name == gone_sample and opens[name] > 1):
+                raise FileNotFoundError(2, "No such file or directory", str(file))
+            return real_open(file, *a, **k)
+
+        builtins.open = flaky_open
+        try:
+            def call(*extra):
+                b, e = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(b), contextlib.redirect_stderr(e):
+                    try:
+                        r = hc.main([d, "--since=2026-11-30T06", "--until=2026-11-30T14", *extra])
+                    except OSError as ex:
+                        r = f"crash {type(ex).__name__}"
+                return r, b.getvalue(), e.getvalue()[-200:]
+            rc, out, err = call()
+        finally:
+            builtins.open = real_open
+        check("a capture that vanished is skipped, not fatal", rc == 0, f"rc={rc} {err}")
+        if rc != 0:
+            return
+        check("the vanished ones are named in the text header", "vanished captures skipped: 2" in out, out[:400])
+        opens.clear()  # the json run replays the same vanishings, not shifted ones
+        builtins.open = flaky_open
+        try:
+            rc_json, out_json, err_json = call("--json")
+        finally:
+            builtins.open = real_open
+        check("json: exit 0 under the same vanishings", rc_json == 0, f"rc={rc_json} {err_json}")
+        res = json.loads(out_json)
+        check("json carries the count", res.get("vanished") == 2, str(res.get("vanished")))
+        check("the one gone before its head read is not in the population", res["captures"] == {"myia-m1": 2, "myia-m2": 1}, str(res["captures"]))
+        m1 = [x for x in res["lanes"] if x["machine"] == "myia-m1"]
+        check("the one gone at its sample read is not counted as sampled", m1 and m1[0]["sampled"] == 1, str(m1))
+
+
+SECTIONS = (run_carriers, run_owner_of, run_sample_evenly, run_end_to_end, run_vanishing)
 
 
 def _run(section):
@@ -148,6 +206,10 @@ def test_sample_evenly():
 
 def test_end_to_end():
     _run(run_end_to_end)
+
+
+def test_vanishing():
+    _run(run_vanishing)
 
 
 if __name__ == "__main__":
