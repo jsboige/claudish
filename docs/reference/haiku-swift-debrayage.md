@@ -148,13 +148,27 @@ never under `90.65.170.144` again, so before/after is distinguishable.
   within 300 s (the quietest moment had 2 streams), so **4 streams were cut**.
 - **Verification**:
   - **Config read-back.** The file now names the LAN URL.
-  - **Live traffic.** 10 swift requests (`[ttft] … model=frognano-4b` on the hub)
-    were served between 21:54 and 21:57Z, with 0 errors.
-- **Side observation** (small sample, not a quantified gain):
-  - **Buffering.** Before the change, 630 of the last 634 swift `[ttft]` lines
-    read `firstEvent=0`, which means the response reached the hub buffered: the
-    public façade held the stream. After the change, 0 of 10 did.
-  - **Latency.** Median total time went from 5.97 s to 3.35 s (n=10 after).
+  - **Live traffic.** The hub kept serving swift on the LAN URL: 509
+    `[ttft] openai model=swift-1.5-27b` lines between 21:53:59Z and 00:22:55Z.
+    (An earlier draft cited 10 `frognano-4b` lines here; that is the mini
+    engine, on another endpoint, not on the path this change touched.)
+- **Side observation** — `[ttft] openai model=swift-1.5-27b` lines only, read
+  from `docker logs -t claudish-proxy` on 01/12 ~09:45Z; two windows of the same
+  length (2 h 29) on either side of the restart. `total` = `headers` +
+  `firstEvent` = dispatch → first `data:` line.
+
+  | Window | n | `firstEvent=0` | `headers` p50 | `total` p50 | `total` p90 |
+  |---|---:|---:|---:|---:|---:|
+  | before, 30/11 19:24 → 21:53Z | 545 | 542 | 5.87 s | 5.87 s | 17.20 s |
+  | after, 30/11 21:54 → 01/12 00:23Z | 509 | 0 | 0.51 s | 3.03 s | 18.21 s |
+
+  - **Buffering.** Before, `firstEvent=0` on 542 of 545 lines: the first event
+    came with the headers, so the response reached the hub buffered (the public
+    façade held the stream). After, 0 of 509: headers arrive in ~0.5 s and the
+    stream follows. This is the clear effect.
+  - **Latency.** Median `total` 5.87 s → 3.03 s; the p90 did not move (17.2 s
+    → 18.2 s). The two windows carry different load, so this is an observation,
+    not a gain attributed to the change alone.
 - **Unchanged.** The external seats and `external-vllm` keep the public name.
   `/endpoints/VLLM_BASE_URL` still names it too, and no route uses the builtin
   `vllm@`.
