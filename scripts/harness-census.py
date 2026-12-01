@@ -150,10 +150,10 @@ def read_capture(cdir, name, nbytes):
 
 
 def list_captures(cdir, since, until):
-    """({machine: [file names]}, skipped) in the window, by the file name's stamp (no open for the bound).
+    """({machine: [file names]}, skipped, listed) in the window, by the file name's stamp (no open for the bound).
 
     `skipped` counts the captures the scan picked that were not read at their head
-    read, by reason (read_capture)."""
+    read, by reason (read_capture). `listed` is how many the scan picked."""
     lo, hi = bound_key(since), bound_key(until)
     picked = []
     with os.scandir(cdir) as it:
@@ -177,11 +177,11 @@ def list_captures(cdir, since, until):
             continue
         mm = MACH_RE.search(head)
         by_machine[(mm.group(1).decode("utf-8", "replace") if mm else "") or "(none)"].append(name)
-    return by_machine, skipped
+    return by_machine, skipped, len(picked)
 
 
 def census(cdir, since, until, per):
-    by_machine, skipped = list_captures(cdir, since, until)
+    by_machine, skipped, listed = list_captures(cdir, since, until)
     lane_n = collections.Counter()
     lane_pop = collections.Counter()
     lane_bundle = collections.defaultdict(list)
@@ -235,6 +235,7 @@ def census(cdir, since, until, per):
     files.sort(key=lambda r: -r["est_chars"])
     return {
         "window": {"since": since, "until": until},
+        "listed": listed,
         "captures": {m: len(v) for m, v in sorted(by_machine.items())},
         "per_machine_cap": per,
         "unreadable": unreadable,
@@ -292,16 +293,17 @@ def main(argv=None):
         print(f"capture dir not found: {a.capture_dir}", file=sys.stderr)
         return 2
     res = census(a.capture_dir, a.since, a.until, a.per_machine)
-    if not res["captures"]:
+    if not res["listed"]:
         print("no request capture in the window -- check --since/--until and the directory",
               file=sys.stderr)
         return 1
     if not res["lanes"]:
-        # Listed, none read. An empty table would read as a slim fleet, so the
-        # counts are named and the run fails instead.
-        print(f"{sum(res['captures'].values())} captures listed, none read "
+        # Listed, none read: at a head read, at a sample read, or no body parsed. An
+        # empty table would read as a slim fleet, and the bare "no request capture"
+        # as a quiet window, so the counts are named and the run fails instead.
+        print(f"{res['listed']} captures listed, none read "
               f"(vanished {res['vanished']}, open-failed {res['open_failed']}, "
-              f"unreadable {res['unreadable']}) -- not an empty census",
+              f"unreadable {res['unreadable']}) -- not an empty window",
               file=sys.stderr)
         return 1
     print(json.dumps(res, ensure_ascii=False, indent=1) if a.json else render(res, a.top))
