@@ -29,9 +29,9 @@
  * dropped `fork/client-gone-detect.ts` ("nothing reads it here"); it is ported
  * from main byte for byte, wired into `createProxyServer` (the boot call, and
  * the `/health` field `clientGoneDetect`), and its pins are the sync-path cases
- * of main's file, verbatim. On this seat's bun (1.3.13) the two "detected"
- * assertions are RED BY DESIGN — the capability does not exist below bun 1.4
- * (the measured matrix in the module); CI's bun is the verdict.
+ * of main's file. The main-side runtime matrix was measured on a different
+ * adapter: on this seat's bun 1.3.13, Bun.serve reports "detected". The probe
+ * measures the adapter actually used here, not the version in isolation.
  */
 
 import { describe, expect, test } from "bun:test";
@@ -43,6 +43,7 @@ import {
   startClientGoneDetectionProbe,
   verdictOf,
 } from "./fork/client-gone-detect.js";
+import type { ClientGoneDetection } from "./fork/client-gone-detect.js";
 import { armFailover, resetFailoverForTests } from "./fork/failover.js";
 import { FallbackHandler } from "./handlers/fallback-handler.js";
 import { CLIENT_GONE_HEADER, isClientGoneResponse } from "./handlers/shared/client-gone.js";
@@ -244,27 +245,57 @@ describe("#1209 no-state rule", () => {
 });
 
 // ---- #641 R3a: the boot capability probe (#1209 2/2) -----------------------
-// The five cases below are main's, verbatim. The last one is this base's pin
-// for the `/health` field: written so that it holds on EITHER runtime, because
-// "the field is published" and "this runtime detects" are two different facts.
-
-let restoreConsoleLog: (() => void) | null = null;
+// The cases are main's, with two tightened here: the kill switch counts the
+// probe it must not launch, and every case that touches shared state (the
+// published verdict, console.log, the global Request/Response) restores it in
+// a `finally`. The `/health` case is written to hold on EITHER runtime,
+// because "the field is published" and "this runtime detects" are two facts.
 
 const sleepMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-/** Captures what `log(…, true)` prints (console.log) until `restore` runs. */
-function captureConsoleLog(): { lines: string[]; restore: () => void } {
+/**
+ * Captures what `log(…, true)` prints (console.log) for the run, and puts the
+ * real console.log back however the run ends: a capture left in place by a
+ * failed test swallows every later test's output.
+ */
+async function withConsoleLogCaptured<T>(run: (lines: string[]) => Promise<T>): Promise<T> {
   const lines: string[] = [];
   const real = console.log;
   console.log = (...args: unknown[]) => {
     lines.push(args.map(String).join(" "));
   };
-  return {
-    lines,
-    restore: () => {
-      console.log = real;
-    },
-  };
+  try {
+    return await run(lines);
+  } finally {
+    console.log = real;
+  }
+}
+
+/** The boot lines of one run — the fleet-verification grep's pattern. */
+const bootLines = (lines: string[]) => lines.filter((line) => line.includes("[ClientGone]"));
+
+/**
+ * Runs the boot entry on a FORCED verdict and hands back what it published and
+ * what it printed. The published verdict is left "pending" — what a fresh
+ * process shows before its own probe — however the run ends.
+ */
+async function bootOn(
+  probe: () => Promise<ClientGoneDetection>
+): Promise<{ verdict: ClientGoneDetection; lines: string[] }> {
+  return withConsoleLogCaptured(async (lines) => {
+    setClientGoneDetectionForTests("pending");
+    try {
+      startClientGoneDetectionProbe({ ...process.env, CLAUDISH_CLIENT_GONE_PROBE: "" }, probe);
+      await waitFor(
+        () => getClientGoneDetection() !== "pending",
+        8000,
+        "the boot probe never settled"
+      );
+      return { verdict: getClientGoneDetection(), lines: bootLines(lines) };
+    } finally {
+      setClientGoneDetectionForTests("pending");
+    }
+  });
 }
 
 async function waitFor(ok: () => boolean, ms: number, what: string): Promise<void> {
@@ -296,11 +327,22 @@ describe("#1209 (2/2) — the boot capability probe (#641 R3a)", () => {
   });
 
   test("the kill switch publishes `disabled` and launches no probe", () => {
-    startClientGoneDetectionProbe({ ...process.env, CLAUDISH_CLIENT_GONE_PROBE: "0" });
-    // Synchronous by construction: the disabled branch returns before any
-    // socket exists (a launched probe would leave "pending" here).
-    expect(getClientGoneDetection()).toBe("disabled");
-    setClientGoneDetectionForTests("pending");
+    let launched = 0;
+    try {
+      startClientGoneDetectionProbe(
+        { ...process.env, CLAUDISH_CLIENT_GONE_PROBE: "0" },
+        async () => {
+          launched += 1;
+          return "detected";
+        }
+      );
+      // Synchronous by construction: the disabled branch returns before any
+      // socket exists. The count reads "launched no probe" directly.
+      expect(getClientGoneDetection()).toBe("disabled");
+      expect(launched).toBe(0);
+    } finally {
+      setClientGoneDetectionForTests("pending");
+    }
   });
 
   test("a round trip given NO time to observe the departure is published `undetected` — the probe end to end, a measured no", async () => {
@@ -313,31 +355,22 @@ describe("#1209 (2/2) — the boot capability probe (#641 R3a)", () => {
 
   test("a runtime that detects says nothing at boot — the boot line is reserved for a missing capability", async () => {
     // The fleet's verification is one grep per container: a line on every boot
-    // of a healthy runtime would bury the one that matters.
-    const printed = captureConsoleLog();
-    restoreConsoleLog = printed.restore;
-    setClientGoneDetectionForTests("pending");
-    startClientGoneDetectionProbe({ ...process.env, CLAUDISH_CLIENT_GONE_PROBE: "" });
-    await waitFor(
-      () => getClientGoneDetection() !== "pending",
-      8000,
-      "the boot probe never settled"
-    );
-    expect(getClientGoneDetection()).toBe("detected");
-    expect(printed.lines.some((line) => line.includes("[ClientGone] runtime capability"))).toBe(
-      false
-    );
+    // of a healthy runtime would bury the one that matters. This one runs the
+    // REAL probe; it holds only where the runtime detects.
+    const real = await bootOn(probeClientGoneDetection);
+    expect(real.verdict).toBe("detected");
+    expect(real.lines).toHaveLength(0);
   }, 20000);
 
   test("`/health` publishes `clientGoneDetect`: the verdict the boot probe measured, on this runtime", async () => {
-    // Holds on bun 1.3 ("undetected", and that is the honest answer there) and
-    // on bun >= 1.4 ("detected"). What it pins is the PUBLICATION: the field is
-    // there, it settles off "pending", and it says what the probe measured.
-    setClientGoneDetectionForTests("pending");
-    const measured = await probeClientGoneDetection(2000);
-    setClientGoneDetectionForTests("pending");
+    // Holds on a runtime that answers "undetected" and on one that answers
+    // "detected". What it pins is the PUBLICATION: the field is there, it
+    // settles off "pending", and it says what the probe measured.
     let proxy: ProxyServer | undefined;
     try {
+      setClientGoneDetectionForTests("pending");
+      const measured = await probeClientGoneDetection(2000);
+      setClientGoneDetectionForTests("pending");
       proxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
         quiet: true,
       });
@@ -351,8 +384,6 @@ describe("#1209 (2/2) — the boot capability probe (#641 R3a)", () => {
       expect(["detected", "undetected"]).toContain(field!);
       expect(field).toBe(measured);
     } finally {
-      restoreConsoleLog?.();
-      restoreConsoleLog = null;
       setClientGoneDetectionForTests("pending");
       await proxy?.shutdown();
     }
@@ -368,8 +399,45 @@ describe("#1209 (2/2) — the boot capability probe (#641 R3a)", () => {
     expect(src).toContain("Bun.serve({");
     const realResponse = globalThis.Response;
     const realRequest = globalThis.Request;
-    await probeClientGoneDetection(200);
-    expect(globalThis.Response).toBe(realResponse);
-    expect(globalThis.Request).toBe(realRequest);
+    let swapped: boolean;
+    try {
+      await probeClientGoneDetection(200);
+    } finally {
+      // Put them back even when the probe throws: were an adapter to swap them,
+      // every later test in the file would answer for it.
+      swapped = globalThis.Response !== realResponse || globalThis.Request !== realRequest;
+      globalThis.Response = realResponse;
+      globalThis.Request = realRequest;
+    }
+    expect(swapped).toBe(false);
+  }, 20000);
+
+  // The boot LINE, on every verdict (#641 R3a follow-up). Of the mutants the
+  // coordinator ran on #1335, one stayed green: the line never printed. Only
+  // its ABSENCE was pinned above — and a detecting runtime cannot show the
+  // other side. So the three branches are forced through `bootOn`.
+
+  test("the boot line is printed for `undetected`, naming the runtime and the inert cancellation", async () => {
+    const boot = await bootOn(async () => "undetected");
+    expect(boot.verdict).toBe("undetected");
+    expect(boot.lines).toHaveLength(1);
+    expect(boot.lines[0]).toContain("[ClientGone] runtime capability undetected");
+    expect(boot.lines[0]).toContain("bun < 1.4");
+    expect(boot.lines[0]).toContain("bun >= 1.4");
+    expect(boot.lines[0]).toContain("INERT");
+  }, 20000);
+
+  test("the boot line is printed for an unmeasured verdict, and says it is unmeasured", async () => {
+    const boot = await bootOn(async () => "error:listen");
+    expect(boot.verdict).toBe("error:listen");
+    expect(boot.lines).toHaveLength(1);
+    expect(boot.lines[0]).toContain("[ClientGone] runtime capability error:listen");
+    expect(boot.lines[0]).toContain("unmeasured");
+  }, 20000);
+
+  test("the boot line is not printed for `detected`, wherever that verdict comes from", async () => {
+    const boot = await bootOn(async () => "detected");
+    expect(boot.verdict).toBe("detected");
+    expect(boot.lines).toHaveLength(0);
   }, 20000);
 });
