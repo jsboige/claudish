@@ -469,6 +469,11 @@ services:
       # the values reach the process at all (the env file only interpolates).
       - CLAUDISH_ANTHROPIC_PAYG_KEY=${CLAUDISH_ANTHROPIC_PAYG_KEY:-}
       - CLAUDISH_OPENAI_PAYG_KEY=${CLAUDISH_OPENAI_PAYG_KEY:-}
+      # 01/12: a PAYG key dedicated to one consumer repo (CoursIA), so its
+      # spend reads apart on the Anthropic console. Same vault rules: expanded
+      # by the anthropic-payg-coursia@ customEndpoint, reached only through a
+      # scoped inboundKey whose allowModels names that endpoint explicitly.
+      - CLAUDISH_ANTHROPIC_PAYG_COURSIA_KEY=${CLAUDISH_ANTHROPIC_PAYG_COURSIA_KEY:-}
     command: ["--port", "3000", "--host", "0.0.0.0"]
     healthcheck:
       # #1263 — LIVENESS, not "serving". `/health` answers 503
