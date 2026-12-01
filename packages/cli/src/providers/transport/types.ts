@@ -106,9 +106,12 @@ export interface ProviderTransport {
   /**
    * Optional exact prompt count from the provider's own tokenizer (#674).
    *
-   * vLLM: `POST {root}/tokenize` with `{model, messages}` — the chat template
-   * is applied server-side, so this counts what the engine will actually admit
-   * against, not a re-rendering we guessed at. Only implemented where a
+   * vLLM: `POST {root}/tokenize` with `{model, messages[, tools]}` — the chat
+   * template is applied server-side, so this counts what the engine will
+   * actually admit against, not a re-rendering we guessed at. `tools` MUST be
+   * passed when the wire payload carries them: the template renders every
+   * schema into the prompt (#1346, measured 01/12: 105 Claude Code tools =
+   * 48 815 tokens the messages-only count never saw). Only implemented where a
    * tokenizer endpoint is known to exist; absent everywhere else, which is what
    * keeps #674 inert on every other wire.
    *
@@ -116,7 +119,7 @@ export interface ProviderTransport {
    * timeout, an unreadable body or a non-numeric `count` all resolve to `null`,
    * and `null` must be indistinguishable from this method being absent.
    */
-  countPromptTokens?(messages: any[]): Promise<ExactPromptCount | null>;
+  countPromptTokens?(messages: any[], tools?: any[]): Promise<ExactPromptCount | null>;
 
   /**
    * Optional auth refresh (e.g., OAuth token rotation).

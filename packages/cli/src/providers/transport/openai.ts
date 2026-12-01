@@ -115,6 +115,12 @@ export class OpenAIProviderTransport implements ProviderTransport {
    * request. `/v1/tokenize` is a 404 on the same engine, hence the root URL
    * built by `tokenizeUrl()`.
    *
+   * `tools` rides the body whenever the wire payload has any (#1346): the
+   * template renders every schema into the prompt, and a messages-only count
+   * missed 48 815 tokens on a 105-tool Claude Code request (measured 01/12) —
+   * enough to answer "fits" for 28 prompts swift then refused as too large.
+   * An absent or empty array keeps the body byte-identical to before.
+   *
    * Deliberately NOT routed through `enqueueRequest`: this probe never enters
    * the generation queue and must not hold a concurrency slot that real traffic
    * needs — it is a read of the tokenizer, not a completion.
@@ -124,17 +130,21 @@ export class OpenAIProviderTransport implements ProviderTransport {
    * so a non-vLLM endpoint pays exactly one 404 and then behaves as if this
    * method were absent.
    */
-  async countPromptTokens(messages: any[]): Promise<ExactPromptCount | null> {
+  async countPromptTokens(messages: any[], tools?: any[]): Promise<ExactPromptCount | null> {
     const url = this.tokenizeUrl();
     if (tokenizeUnsupportedUrls.has(url)) return null;
     if (!Array.isArray(messages) || messages.length === 0) return null;
     try {
       const headers = await this.getHeaders();
       headers["Content-Type"] = "application/json";
+      const probeBody =
+        Array.isArray(tools) && tools.length > 0
+          ? { model: this.modelName, messages, tools }
+          : { model: this.modelName, messages };
       const response = await fetch(url, {
         method: "POST",
         headers,
-        body: JSON.stringify({ model: this.modelName, messages }),
+        body: JSON.stringify(probeBody),
         signal: AbortSignal.timeout(EXACT_COUNT_TIMEOUT_MS),
       });
       if (response.status === 404 || response.status === 405) {

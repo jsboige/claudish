@@ -1138,20 +1138,47 @@ describe("ComposedHandler — #674 exact counting in the uncertain band", () => 
   function exactTransport(answers: Array<number | null>) {
     let calls = 0;
     const probes: any[][] = [];
+    const probeTools: Array<any[] | undefined> = [];
     const transport = {
       name: "test-exact",
       displayName: "Test Exact",
       streamFormat: "openai-sse",
       getEndpoint: () => "http://upstream.test/v1/chat/completions",
       getHeaders: () => ({}),
-      countPromptTokens: async (messages: any[]) => {
+      countPromptTokens: async (messages: any[], tools?: any[]) => {
         probes.push(messages);
+        probeTools.push(tools);
         const answer = answers[Math.min(calls++, answers.length - 1)];
         return answer === null ? null : { exact: answer, maxModelLen: 5000 };
       },
     } as unknown as ProviderTransport;
-    return { transport, probes };
+    return { transport, probes, probeTools };
   }
+
+  // #1346: the probe counted messages only, and the template renders every
+  // tool schema into the prompt (105 Claude Code tools = 48 815 tokens, 01/12).
+  test("the probe receives the WIRE tools when the request carries some, nothing otherwise", async () => {
+    const withTools = {
+      ...overflowPayload(false, 40_000),
+      tools: [{ name: "Read", description: "read a file", input_schema: { type: "object", properties: {} } }],
+    };
+    const a = exactTransport([6_000]);
+    await runHandleWith(a.transport, "fake-model", withTools, countingFetch(200, "x").impl as typeof fetch, {
+      derivedContextLimit: 5_000,
+    });
+    expect(a.probeTools.length).toBe(1);
+    const sent = a.probeTools[0] ?? [];
+    expect(sent.length).toBe(1);
+    // The wire shape the engine renders, not the Claude shape.
+    expect(JSON.stringify(sent[0])).toContain("Read");
+    expect(sent[0].input_schema).toBeUndefined();
+
+    const b = exactTransport([6_000]);
+    await runHandleWith(b.transport, "fake-model", overflowPayload(false, 40_000), countingFetch(200, "x").impl as typeof fetch, {
+      derivedContextLimit: 5_000,
+    });
+    expect(b.probeTools).toEqual([undefined]);
+  });
 
   test("exact >= window → refused locally, exact count in the message, NO upstream call", async () => {
     const { transport, probes } = exactTransport([6_000]);
@@ -1237,19 +1264,21 @@ describe("ComposedHandler — #739 exact counting on the LEARNED-cap branch", ()
   function exactTransport(answers: Array<number | null>) {
     let calls = 0;
     const probes: any[][] = [];
+    const probeTools: Array<any[] | undefined> = [];
     const transport = {
       name: "test-exact",
       displayName: "Test Exact",
       streamFormat: "openai-sse",
       getEndpoint: () => "http://upstream.test/v1/chat/completions",
       getHeaders: () => ({}),
-      countPromptTokens: async (messages: any[]) => {
+      countPromptTokens: async (messages: any[], tools?: any[]) => {
         probes.push(messages);
+        probeTools.push(tools);
         const answer = answers[Math.min(calls++, answers.length - 1)];
         return answer === null ? null : { exact: answer, maxModelLen: 262_144 };
       },
     } as unknown as ProviderTransport;
-    return { transport, probes };
+    return { transport, probes, probeTools };
   }
 
   // ~250k tokens: over the learned cap (230k), inside the band of the real
@@ -1271,6 +1300,21 @@ describe("ComposedHandler — #739 exact counting on the LEARNED-cap branch", ()
     const skip = res.headers.get("x-claudish-step-skip") ?? "";
     expect(skip).toContain("exact=262400");
     expect(skip).toContain("cap=262144");
+  });
+
+  test("#1346: the learned-cap probe carries the wire tools too", async () => {
+    rememberOverflowCap("Test Exact", "fake-model", 230_000);
+    const { transport, probeTools } = exactTransport([262_400]);
+    const payload = {
+      ...overflowPayload(false, BIG),
+      tools: [{ name: "Read", description: "read a file", input_schema: { type: "object", properties: {} } }],
+    };
+    await runHandleWith(transport, "fake-model", payload, countingFetch(200, "x").impl as typeof fetch, {
+      derivedContextLimit: 262_144,
+    });
+    expect(probeTools.length).toBe(1);
+    expect((probeTools[0] ?? []).length).toBe(1);
+    expect(JSON.stringify(probeTools[0])).toContain("Read");
   });
 
   test("exact < window on a learned cap → served upstream, the cap may not refuse alone", async () => {

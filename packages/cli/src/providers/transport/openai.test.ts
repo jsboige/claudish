@@ -398,6 +398,30 @@ describe("OpenAIProviderTransport.countPromptTokens (#674)", () => {
     }
   });
 
+  // #1346: the chat template renders tool schemas into the prompt (105 Claude
+  // Code tools = 48 815 tokens measured 01/12), so the count must carry them.
+  test("tools ride the probe body when present; an empty array is left out", async () => {
+    const s = stub(async () =>
+      new Response(JSON.stringify({ count: 48_826, max_model_len: 262_144 }), { status: 200 })
+    );
+    try {
+      const transport = new OpenAIProviderTransport(vllm, "swift-1.5-27b", "k");
+      const messages = [{ role: "user", content: "x" }];
+      const tools = [
+        { type: "function", function: { name: "Read", description: "", parameters: { type: "object" } } },
+      ];
+      const result = await transport.countPromptTokens(messages, tools);
+      await transport.countPromptTokens(messages, []);
+
+      expect(s.seen.length).toBe(2);
+      expect(JSON.parse(s.seen[0].init.body)).toEqual({ model: "swift-1.5-27b", messages, tools });
+      expect(JSON.parse(s.seen[1].init.body)).toEqual({ model: "swift-1.5-27b", messages });
+      expect(result).toEqual({ exact: 48_826, maxModelLen: 262_144 });
+    } finally {
+      s.restore();
+    }
+  });
+
   test("a 404 turns the endpoint off for the PROCESS: the second call fetches nothing", async () => {
     const s = stub(async () => new Response("not found", { status: 404 }));
     try {
