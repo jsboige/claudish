@@ -154,6 +154,7 @@ import { sniffDevinStreamHead } from "./shared/devin-stream-head-sniffer.js";
 // main's #1098 hunks (`anthropic-sse.ts` reads `firstEventExpiryMs`),
 // leaving a consumer with no producer. See `docs/reference/never-hang.md`.
 import { withFirstUsefulEventWatchdog } from "./shared/first-event-watchdog.js";
+import { stripReasoningContent } from "./shared/format/openai-messages.js";
 // #575 (#431 row 7a): the engine's per-prompt image cap — a request-SHAPE
 // incapacity classified from the 400 body and answered as a `media` step-skip.
 // v14 port note: `countMediaBlocks` rides THIS import on v14 (no
@@ -358,6 +359,12 @@ export interface ComposedHandlerOptions {
   unwrapGeminiResponse?: boolean;
   /** Whether the current session is interactive (gates consent prompt). */
   isInteractive?: boolean;
+  /**
+   * Drop `reasoning_content` from converted assistant messages before the
+   * payload is built. For strict-schema OpenAI backends that reject unknown
+   * fields — see CustomEndpointSimpleSchema.omitReasoningContent.
+   */
+  omitReasoningContent?: boolean;
   /**
    * Treat this route as FOREIGN for hooks (`RouteInfo.native` false) regardless
    * of the model's name, so foreign-scoped built-in hooks stay armed.
@@ -1405,6 +1412,17 @@ export class ComposedHandler implements ModelHandler {
 
     // 3. Convert messages and tools
     let messages = adapter.convertMessages(claudeRequest, filterIdentity);
+    // Strict-schema backends reject unknown fields. Must happen HERE, on the
+    // converted messages — the thinking-block strip further down cannot reach
+    // `reasoning_content`; see stripReasoningContent's docblock.
+    if (this.options.omitReasoningContent) {
+      const dropped = stripReasoningContent(messages);
+      if (dropped > 0) {
+        log(
+          `[ComposedHandler] Dropped reasoning_content from ${dropped} message(s) for ${this.provider.displayName} (strict schema)`
+        );
+      }
+    }
     let tools = adapter.convertTools(claudeRequest, this.options.summarizeTools);
 
     // Per-API tool-count cap (e.g. OpenAI Chat Completions hard-caps `tools` at

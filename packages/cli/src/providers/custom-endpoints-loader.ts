@@ -500,6 +500,7 @@ function buildSimpleHandler(
     return new ComposedHandler(transport, ctx.targetModel, finalModel, ctx.port, {
       adapter: openAiFamilyAdapter(wire.api, finalModel),
       tokenStrategy: "delta-aware",
+      omitReasoningContent: ep.omitReasoningContent,
       ...ctx.sharedOpts,
       connection,
     });
@@ -571,6 +572,7 @@ function buildComplexHandler(
       return new ComposedHandler(transport, ctx.targetModel, finalModel, ctx.port, {
         adapter: openAiFamilyAdapter(wire.api, finalModel),
         tokenStrategy: "delta-aware",
+        omitReasoningContent: ep.omitReasoningContent,
         ...ctx.sharedOpts,
         connection,
       });
