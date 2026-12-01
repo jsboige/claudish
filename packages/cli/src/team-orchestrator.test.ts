@@ -570,6 +570,15 @@ describe("team-orchestrator", () => {
       expect(m?.error?.detail.length).toBeGreaterThan(0);
       // The answer so far is kept for inspection.
       expect(existsSync(join(sessionPath, `response-${id}.md`))).toBe(true);
+      // #641 R3b (#538): this is v14's carrier of the five fields main's
+      // `failureDetails` builds. A pane child has no captured stderr, so the
+      // final screen stands in for main's `stderrSnippet`.
+      expect(m.error?.model).toBe(id);
+      expect(m.error?.command.length).toBeGreaterThan(0);
+      expect(m.error?.errorLogPath).toBe(join(sessionPath, "errors", `${id}.log`));
+      expect(existsSync(m.error?.errorLogPath ?? "")).toBe(true);
+      expect(m.error?.workDir).toBe(sessionPath);
+      expect(typeof m.error?.screenSnippet).toBe("string");
     }, 30_000);
 
     it("matches ^VERDICT: on the answer that starts after the task file was read (§2.13)", async () => {

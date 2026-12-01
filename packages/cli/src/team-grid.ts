@@ -144,7 +144,7 @@ function buildPaneHeader(model: string, routeLine: string, prompt: string, bg: s
 // Magmux handles: idle detection, DONE/FAIL overlays, green/red tints,
 // status bar updates, auto-exit. Claudish does NOT need to duplicate any of it.
 
-interface PaneResult {
+export interface PaneResult {
   pane: number;
   state: string; // "completed" | "failed" | "awaiting_input" | "running"
   exitCode: number;
@@ -259,14 +259,20 @@ async function subscribeToMagmux(
 /**
  * Translate magmux's PaneResult[] into claudish's TeamStatus.
  * Pane indices map to anonIds via insertion order in the manifest.
+ *
+ * Exported for the #578 pin (#641 R3b): the grid path is a second ModelStatus
+ * producer beside the pane orchestrator, and it must not silently drop the
+ * failure details the result card renders.
  */
-function buildTeamStatus(
+export function buildTeamStatus(
   manifest: TeamManifest,
   startedAt: string,
   results: PaneResult[] | null
 ): TeamStatus {
   const anonIds = Object.keys(manifest.models);
   const models: Record<string, ModelStatus> = {};
+  const GRID_NO_EVIDENCE =
+    "not captured in grid mode: magmux reports state and exit code only, no final screen and no error log";
 
   for (let i = 0; i < anonIds.length; i++) {
     const anonId = anonIds[i];
@@ -312,6 +318,21 @@ function buildTeamStatus(
       provider: null,
       pane: null,
     };
+
+    // #578: a FAILED pane on the grid path must still carry the fields the
+    // result card renders. magmux's PaneResult has no screen, no stderr and
+    // no log path, so the record says that in `detail` and advertises NO
+    // errorLogPath - an empty string is never a path a reader could open.
+    if (state === "FAILED") {
+      models[anonId].error = {
+        model: result.model ?? manifest.models[anonId]?.model ?? anonId,
+        command: `team run (grid, pane ${result.pane})`,
+        reason: "child_exited",
+        detail: GRID_NO_EVIDENCE,
+        errorLogPath: "",
+        workDir: "",
+      };
+    }
   }
 
   return { startedAt, models };
