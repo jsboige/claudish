@@ -430,14 +430,18 @@ describe("#310 compose env coverage (all CLAUDISH_*)", () => {
 
   test("the 06/11 PAYG vault literals are pinned and only live while the ${VAR} resolver is", () => {
     // Same two-direction pin as the #654 family above: (1) the detector sees
-    // the generic ${VAR} apiKey resolver; (2) the two deployment literals
-    // stay in compose (without the interpolation line the value never reaches
-    // the container — #310's whole failure mode) and are counted as read.
+    // the generic ${VAR} apiKey resolver; (2) EVERY vault literal stays in
+    // compose (without the interpolation line the value never reaches the
+    // container — #310's whole failure mode) and is counted as read. The loop
+    // runs over PAYG_VAULT_NAMES itself, so a name added to the set is pinned
+    // the moment it is added — a hand-written list once left the 01/12 CoursIA
+    // key out of both checks.
     expect(scan.dynamicApiKeyExpansion).toBe(true);
-    expect(composeNames.has("CLAUDISH_ANTHROPIC_PAYG_KEY")).toBe(true);
-    expect(composeNames.has("CLAUDISH_OPENAI_PAYG_KEY")).toBe(true);
-    expect(deadComposeEntries(scan, composeNames)).not.toContain("CLAUDISH_ANTHROPIC_PAYG_KEY");
-    expect(deadComposeEntries(scan, composeNames)).not.toContain("CLAUDISH_OPENAI_PAYG_KEY");
+    expect(PAYG_VAULT_NAMES.size).toBeGreaterThanOrEqual(3);
+    const notInCompose = [...PAYG_VAULT_NAMES].filter((n) => !composeNames.has(n));
+    expect(notInCompose).toEqual([]);
+    const dead = new Set(deadComposeEntries(scan, composeNames));
+    expect([...PAYG_VAULT_NAMES].filter((n) => dead.has(n))).toEqual([]);
     // The allowance is keyed to the live resolver read: kill the read and the
     // literals are dead again — the allowance can never outlive its code.
     const noResolver = scanSources([{ path: "synthetic-none.ts", text: "const x = 1;\n" }]);
