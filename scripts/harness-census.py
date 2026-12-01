@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""harness-census.py -- fleet census of the always-loaded instruction bundle (EPIC #1316).
+
+What every lane carries in EVERY request, read on the hub's request captures:
+the files announced as `Contents of <path>` inside its harness blocks (global
+CLAUDE.md and rules, the repo's CLAUDE.md and rules, the lane's MEMORY.md),
+per lane and per carrier file. Prints SIZES and path tails only -- never a
+byte of content, never a full path (a path names a user; a workspace name is
+a table axis -- lib/cwd_lane.py).
+
+    python -I scripts/harness-census.py <capture_dir> [--since=2026-11-30T06]
+        [--until=2026-11-30T14] [--per-machine=250] [--json]
+
+This is the "before/after" instrument of the slimming campaign: a child issue
+of #1316 closes on a census run over the SAME window shape (06:00 -> 14:00Z,
+working day), never on a lane's announcement or an on-disk size.
+
+Unit: CHARACTERS (doctrine L2 of #23). Tokens depend on the tokenizer and do
+not compare across lanes.
+
+--------------------------------------------------------------------------
+FIVE TRAPS. Each gives a WRONG AND PLAUSIBLE number.
+--------------------------------------------------------------------------
+
+1) TWO PARSERS DRIFT. Finding the harness blocks and splitting them into
+   files is harness-injection-measure.py's job (its traps 7 and 8: blocks
+   are not guaranteed in messages[0], and a condensation re-injects them
+   further down). This census IMPORTS `harness_blocks` and `CONTENTS_OF`
+   from it -- one copy of the rule, never two.
+
+2) BUNDLE vs RE-INJECTION. Per request, a path is counted ONCE, at its
+   largest occurrence: the bundle "as loaded". A file re-injected after a
+   condensation costs the window a second time, but it does not make the
+   bundle bigger. Summing occurrences would report a 330 k bundle as 600 k.
+
+3) THE LAST FILE OF A BLOCK. A block's last `Contents of` runs to the end of
+   the text block, which can hold other reminders after the harness. Each
+   segment is cut at the `</system-reminder>` that closes it, when there is
+   one.
+
+4) SAMPLING. Per machine, captures are taken evenly across the window, at
+   most --per-machine; a machine's population estimate is its sample scaled
+   by (machine captures / sample size). A machine with few captures is read
+   in full. "Volume" = estimated requests x median size of the file.
+
+5) COVERAGE. Only requests the hub captured are seen. A NOMINAL side-car's
+   requests are captured at the hub; an AUTONOMOUS side-car's, or a lane
+   served without the hub, are not. The census is blind to them and the
+   header says so -- an absent lane is "not seen", never "slim".
+--------------------------------------------------------------------------
+"""
+import argparse
+import collections
+import importlib.util
+import json
+import os
+import re
+import statistics
+import sys
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _HERE)
+from lib.cwd_lane import lane_key  # noqa: E402
+
+_SPEC = importlib.util.spec_from_file_location(
+    "harness_injection_measure", os.path.join(_HERE, "harness-injection-measure.py"))
+_HIM = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(_HIM)
+
+REQ_RE = re.compile(r"^req-\d+-\d+-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3})Z-.+\.json$")
+MACH_RE = re.compile(rb'"machine":\s*"([^"]*)"')
+CLOSE = "</system-reminder>"
+GLOBAL_RE = re.compile(r"^(?:[a-z]:/users/[^/]+|/home/[^/]+|/root)/\.claude/")
+
+
+def bound_key(stamp):
+    """`2026-11-30T06` or `2026-11-30T06:00` -> the capture file name's dashed form."""
+    return stamp.replace(":", "-") if stamp else stamp
+
+
+def carriers(body):
+    """{path: chars} for one request body -- each path once, largest occurrence (trap 2)."""
+    seen = {}
+    for _mi, _bi, text in _HIM.harness_blocks(body):
+        pos = [(m.start(), m.group(1).strip()) for m in _HIM.CONTENTS_OF.finditer(text)]
+        for i, (start, path) in enumerate(pos):
+            end = pos[i + 1][0] if i + 1 < len(pos) else len(text)
+            close = text.find(CLOSE, start, end)
+            if close >= 0:
+                end = close  # trap 3
+            if not path.lower().endswith(".md"):
+                continue
+            seen[path] = max(seen.get(path, 0), end - start)
+    return seen
+
+
+def owner_of(path):
+    """(owner, tail) -- the table axis of a carrier file, never its full path."""
+    p = path.replace("\\", "/")
+    low = p.lower()
+    segs = p.split("/")
+    lsegs = [s.lower() for s in segs]
+    if "/.claude/projects/" in low and low.endswith("/memory/memory.md"):
+        i = lsegs.index("projects")
+        return "memory", segs[i + 1] + "/MEMORY.md"
+    if GLOBAL_RE.match(low):
+        i = lsegs.index(".claude")
+        return "global", "/".join(segs[i:])
+    if ".claude" in lsegs:
+        i = lsegs.index(".claude")
+        return (segs[i - 1] if i > 0 else "?"), "/".join(segs[i:])
+    return (segs[-2] if len(segs) > 1 else "?"), segs[-1]
+
+
+def sample_evenly(names, per):
+    """At most `per` names, evenly spaced across the (sorted) list (trap 4)."""
+    if per <= 0 or len(names) <= per:
+        return list(names)
+    step = len(names) / per
+    return [names[int(i * step)] for i in range(per)]
+
+
+def list_captures(cdir, since, until):
+    """{machine: [file names]} in the window, by the file name's stamp (no open for the bound)."""
+    lo, hi = bound_key(since), bound_key(until)
+    picked = []
+    with os.scandir(cdir) as it:
+        for e in it:
+            m = REQ_RE.match(e.name)
+            if not m:
+                continue
+            ts = m.group(1)
+            if lo and ts < lo:
+                continue
+            if hi and ts >= hi:
+                continue
+            picked.append((ts, e.name))
+    picked.sort()
+    by_machine = collections.defaultdict(list)
+    for _ts, name in picked:
+        with open(os.path.join(cdir, name), "rb") as f:
+            head = f.read(2000)
+        mm = MACH_RE.search(head)
+        by_machine[(mm.group(1).decode("utf-8", "replace") if mm else "") or "(none)"].append(name)
+    return by_machine
+
+
+def census(cdir, since, until, per):
+    by_machine = list_captures(cdir, since, until)
+    lane_n = collections.Counter()
+    lane_pop = collections.Counter()
+    lane_bundle = collections.defaultdict(list)
+    f_sizes = collections.defaultdict(list)
+    f_lanes = collections.defaultdict(set)
+    f_pop = collections.Counter()
+    unreadable = 0
+    for mach, names in sorted(by_machine.items()):
+        sample = sample_evenly(names, per)
+        scale = len(names) / max(1, len(sample))
+        for name in sample:
+            with open(os.path.join(cdir, name), "rb") as f:
+                raw = f.read()
+            try:
+                body = json.loads(raw)["body"]
+            except Exception:
+                unreadable += 1
+                continue
+            lane, _cc = lane_key(raw)
+            key = (mach, lane or "(non-cc)")
+            lane_n[key] += 1
+            lane_pop[key] += scale
+            seen = carriers(body)
+            if seen:
+                lane_bundle[key].append(sum(seen.values()))
+            for path, size in seen.items():
+                ow = owner_of(path)
+                f_sizes[ow].append(size)
+                f_lanes[ow].add(f"{mach.replace('myia-', '')}:{key[1]}")
+                f_pop[ow] += scale
+    lanes = []
+    for key in sorted(lane_n, key=lambda k: -lane_pop[k]):
+        bl = lane_bundle.get(key, [])
+        lanes.append({
+            "machine": key[0], "lane": key[1],
+            "est_requests": round(lane_pop[key]), "sampled": lane_n[key],
+            "with_bundle_pct": round(100.0 * len(bl) / lane_n[key], 1),
+            "median_bundle_chars": int(statistics.median(bl)) if bl else 0,
+        })
+    files = []
+    for ow, sizes in f_sizes.items():
+        med = statistics.median(sizes)
+        files.append({
+            "owner": ow[0], "file": ow[1], "median_chars": int(med),
+            "lanes": len(f_lanes[ow]), "est_chars": round(f_pop[ow] * med),
+        })
+    files.sort(key=lambda r: -r["est_chars"])
+    return {
+        "window": {"since": since, "until": until},
+        "captures": {m: len(v) for m, v in sorted(by_machine.items())},
+        "per_machine_cap": per,
+        "unreadable": unreadable,
+        "lanes": lanes,
+        "files": files,
+        "est_total_chars": sum(r["est_chars"] for r in files),
+        "coverage": "hub-captured requests only; AUTONOMOUS side-cars and hub-less lanes are not seen",
+    }
+
+
+def render(res, top):
+    w = res["window"]
+    out = [f"window {w['since'] or '(start)'} -> {w['until'] or '(now)'}Z : "
+           f"{sum(res['captures'].values())} request captures, sample <= {res['per_machine_cap']} per machine",
+           f"coverage: {res['coverage']}"]
+    out += [f"  {m}: {n}" for m, n in res["captures"].items()]
+    if res["unreadable"]:
+        out.append(f"  unreadable captures skipped: {res['unreadable']}")
+    out.append("\n## per lane (est. requests | sampled | share with a bundle | median bundle, chars)")
+    for r in res["lanes"]:
+        out.append(f"  {r['machine'].replace('myia-', ''):9s} {r['lane'][:34]:34s} "
+                   f"est.req={r['est_requests']:7d} sampled={r['sampled']:4d} "
+                   f"with-bundle={r['with_bundle_pct']:5.1f}% median={r['median_bundle_chars']:8,d}")
+    by_owner = collections.defaultdict(list)
+    for r in res["files"]:
+        by_owner[r["owner"]].append(r)
+    out.append("\n## per carrier file (median chars | lanes | est. volume, M chars)")
+    for owner, rows in sorted(by_owner.items(), key=lambda kv: -sum(r["est_chars"] for r in kv[1])):
+        out.append(f"\n### owner={owner}  files={len(rows)}  "
+                   f"est.volume={sum(r['est_chars'] for r in rows) / 1e6:,.0f}M")
+        for r in rows[:top]:
+            out.append(f"  {r['median_chars']:7,d}  lanes={r['lanes']:2d}  "
+                       f"vol={r['est_chars'] / 1e6:8.1f}M  {r['file']}")
+    out.append(f"\nestimated total: {res['est_total_chars'] / 1e9:.2f} G chars over the window")
+    return "\n".join(out)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    ap.add_argument("capture_dir")
+    ap.add_argument("--since", default=None, help="window start, YYYY-MM-DDTHH[:MM] UTC")
+    ap.add_argument("--until", default=None, help="window end (exclusive), same form")
+    ap.add_argument("--per-machine", type=int, default=250)
+    ap.add_argument("--top", type=int, default=40, help="files printed per owner")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    if not os.path.isdir(a.capture_dir):
+        print(f"capture dir not found: {a.capture_dir}", file=sys.stderr)
+        return 2
+    res = census(a.capture_dir, a.since, a.until, a.per_machine)
+    if not res["captures"]:
+        print("no request capture in the window -- check --since/--until and the directory",
+              file=sys.stderr)
+        return 1
+    print(json.dumps(res, ensure_ascii=False, indent=1) if a.json else render(res, a.top))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -2252,6 +2252,341 @@ Describe 'Invoke-ClaudishDrainedRestart — observe clamp, the quietest phase ge
 }
 
 <#
+    #1291 - the elective restart cut 134 streams on a healthy hub.
+
+    The drain's give-up rule ("restart at or below the quietest moment seen,
+    whatever that number is") is right for a hang - the proxy is serving
+    nobody - and wrong for the watchdog's proactive restart, which is
+    elective. -MaxCut caps what such a restart may cut; above it the drain
+    DEFERS: no docker call, one DEFERRED line, one OUTCOME, the detail in
+    $script:DrainDeferral. MaxCut 0 (the default) is the kill switch and the
+    pre-#1291 behaviour for every caller that does not pass it.
+
+    STUB: same shape as #925, but a series item may be an object carrying
+    both counters (#1262: a client awaiting its first byte is a client the
+    restart cuts).
+#>
+Describe 'Invoke-ClaudishDrainedRestart - an elective restart defers above its cap (#1291)' {
+    BeforeAll {
+        $script:OrigHealthProbe1291 = (Get-Command Get-ClaudishProxyHealth).ScriptBlock
+        $script:HealthSeries = @()
+        function Get-ClaudishProxyHealth {
+            param([string]$Url = $ProxyUrl)
+            if ($script:HealthSeries.Count -gt 0) {
+                $v = $script:HealthSeries[0]
+                if ($script:HealthSeries.Count -gt 1) {
+                    $script:HealthSeries = $script:HealthSeries[1..($script:HealthSeries.Count - 1)]
+                } else {
+                    $script:HealthSeries = @()
+                }
+                if ($v -is [int]) {
+                    return [pscustomobject]@{ ActiveStreams = $v; PendingRequests = 0; Status = 'ok' }
+                }
+                return [pscustomobject]@{ ActiveStreams = [int]$v.A; PendingRequests = [int]$v.P; Status = 'ok' }
+            }
+            return $null
+        }
+        function Reset-DrainFixture1291 {
+            Reset-DrainFixture
+            [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), "claudish-proxy running", (New-Object System.Text.ASCIIEncoding))
+            $script:HealthSeries = @()
+            # #1295 - a probe home without base-url.txt, so the seat's real door
+            # list never steers the order: one stub value is one read.
+            $script:ProbeHome1291 = Join-Path $script:ShimDir 'probe-home-1291'
+            $null = New-Item -ItemType Directory -Force -Path $script:ProbeHome1291
+        }
+        # 12 streams, constant. Observe 4s of a 6s budget: the give-up rule
+        # fires at waited=4 and the next poll is at-or-below -> decision at 4s.
+        function Set-Series1291Twelve { $script:HealthSeries = @(12, 12, 12, 12, 12, 12, 12, 12) }
+    }
+    AfterAll {
+        Set-Item -Path Function:\Get-ClaudishProxyHealth -Value $script:OrigHealthProbe1291
+    }
+
+    It 'quietest above the cap: no docker call, one DEFERRED line, one OUTCOME, the detail named (pin 1)' {
+        Reset-DrainFixture1291
+        Set-Series1291Twelve
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-above' -ProbeClaudishHome $script:ProbeHome1291 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -RelaxSec 4 -PollSec 1 -MaxCut 10
+        $r | Should -BeFalse
+        Get-CallsText | Should -Not -Match '(?m)^(?!port )\S'   # reads only (#1295 added `docker port` per drain)   # nothing docker-shaped happened at all
+        $log = Get-DrainLogText
+        ([regex]::Matches($log, 'RESTART DEFERRED')).Count | Should -Be 1
+        ([regex]::Matches($log, 'OUTCOME')).Count | Should -Be 1
+        $log | Should -Match 'RESTART DEFERRED \(pin-1291-above\): waited 4s, 12 stream\(s\) in flight - above the cap of 10'
+        $log | Should -Match 'nothing restarted \(quietest seen: 12\)'
+        $log | Should -Match 'OUTCOME deferred \(pin-1291-above: would cut 12 client\(s\), cap 10 - nothing restarted\)'
+        $log | Should -Not -Match 'restarting at'
+        $log | Should -Not -Match 'decision->action'
+        $log | Should -Not -Match 'FREEZE'
+        $script:DrainDeferral.NoSignal | Should -BeFalse
+        $script:DrainDeferral.Streams | Should -Be 12
+        $script:DrainDeferral.Pending | Should -Be 0
+        $script:DrainDeferral.Quietest | Should -Be 12
+        $script:DrainDeferral.Cap | Should -Be 10
+        $script:DrainDeferral.Waited | Should -Be 4
+    }
+
+    It 'quietest AT the cap: the path of today, the restart fires (pin 2)' {
+        Reset-DrainFixture1291
+        Set-Series1291Twelve
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-at-cap' -ProbeClaudishHome $script:ProbeHome1291 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -RelaxSec 4 -PollSec 1 -MaxCut 12
+        $r | Should -BeTrue
+        Get-CallsText | Should -Match '(?m)^restart -t 120 claudish-proxy'
+        $log = Get-DrainLogText
+        $log | Should -Not -Match 'DEFERRED'
+        $log | Should -Match 'restarting at 12 in flight'
+        $log | Should -Match 'OUTCOME success'
+        $script:DrainDeferral | Should -BeNullOrEmpty
+    }
+
+    It 'a client awaiting its first byte is a client the restart would cut: streams under the cap, total above it -> deferred (#1262 carried over)' {
+        Reset-DrainFixture1291
+        $script:HealthSeries = @(1..8 | ForEach-Object { [pscustomobject]@{ A = 3; P = 8 } })
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-pending' -ProbeClaudishHome $script:ProbeHome1291 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -RelaxSec 4 -PollSec 1 -MaxCut 10
+        $r | Should -BeFalse
+        Get-CallsText | Should -Not -Match '(?m)^(?!port )\S'   # reads only (#1295 added `docker port` per drain)
+        $log = Get-DrainLogText
+        $log | Should -Match 'RESTART DEFERRED \(pin-1291-pending\): waited 4s, 3 stream\(s\) \+ 8 client\(s\) awaiting their first byte in flight - above the cap of 10'
+        $log | Should -Match 'OUTCOME deferred \(pin-1291-pending: would cut 11 client\(s\), cap 10 - nothing restarted\)'
+        $script:DrainDeferral.Streams | Should -Be 3
+        $script:DrainDeferral.Pending | Should -Be 8
+    }
+
+    It 'the cap reads the DECISION INSTANT, not the quietest sample: a relaxed target above the cap defers' {
+        Reset-DrainFixture1291
+        # w0=6 initial; w1=2 (the quietest sample), w2..w6=6. Target 2 at w4,
+        # relaxed once per poll (RelaxSec 1): never reached inside the 6s
+        # budget -> decision at 6 in flight, quietest seen 2.
+        $script:HealthSeries = @(6, 2, 6, 6, 6, 6, 6, 6)
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-decision-instant' -ProbeClaudishHome $script:ProbeHome1291 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -RelaxSec 1 -PollSec 1 -MaxCut 5
+        $r | Should -BeFalse
+        Get-CallsText | Should -Not -Match '(?m)^(?!port )\S'   # reads only (#1295 added `docker port` per drain)
+        $log = Get-DrainLogText
+        $log | Should -Match 'waited 6s, 6 stream\(s\) in flight - above the cap of 5'
+        $log | Should -Match 'quietest seen: 2'
+        $script:DrainDeferral.Quietest | Should -Be 2
+        $script:DrainDeferral.Streams | Should -Be 6
+    }
+
+    It 'kill switch: MaxCut 0 is the behaviour before #1291 - the same 12 streams restart (pin 4)' {
+        Reset-DrainFixture1291
+        Set-Series1291Twelve
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-kill-switch' -ProbeClaudishHome $script:ProbeHome1291 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -RelaxSec 4 -PollSec 1 -MaxCut 0
+        $r | Should -BeTrue
+        Get-CallsText | Should -Match '(?m)^restart -t 120 claudish-proxy'
+        $log = Get-DrainLogText
+        $log | Should -Not -Match 'DEFERRED'
+        $log | Should -Match 'restarting at 12 in flight'
+        $script:DrainDeferral | Should -BeNullOrEmpty
+    }
+
+    It 'no -MaxCut at all (every other caller, the hang path included): no cap' {
+        Reset-DrainFixture1291
+        Set-Series1291Twelve
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-uncapped' -ProbeClaudishHome $script:ProbeHome1291 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -RelaxSec 4 -PollSec 1
+        $r | Should -BeTrue
+        (Get-DrainLogText) | Should -Not -Match 'DEFERRED'
+        Get-CallsText | Should -Match '(?m)^restart -t 120 claudish-proxy'
+    }
+
+    It 'no /health signal at the first read: capped defers, uncapped still restarts without drain' {
+        Reset-DrainFixture1291
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-nosignal-capped' -ProbeClaudishHome $script:ProbeHome1291 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -PollSec 1 -MaxCut 10
+        $r | Should -BeFalse
+        Get-CallsText | Should -Not -Match '(?m)^(?!port )\S'   # reads only (#1295 added `docker port` per drain)
+        $log = Get-DrainLogText
+        $log | Should -Match 'RESTART DEFERRED \(pin-1291-nosignal-capped\): no activeStreams signal'
+        $log | Should -Match 'cap 10, #1291\) - nothing restarted'
+        $script:DrainDeferral.NoSignal | Should -BeTrue
+        $script:DrainDeferral.Cap | Should -Be 10
+
+        Reset-DrainFixture1291
+        $r2 = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-nosignal-uncapped' -ProbeClaudishHome $script:ProbeHome1291 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -PollSec 1
+        $r2 | Should -BeTrue
+        (Get-DrainLogText) | Should -Match 'restarting without drain'
+        Get-CallsText | Should -Match '(?m)^restart -t 120 claudish-proxy'
+    }
+
+    It 'signal lost mid-drain: capped defers and nothing is restarted' {
+        Reset-DrainFixture1291
+        $script:HealthSeries = @(12, 12, 12)
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-lost-capped' -ProbeClaudishHome $script:ProbeHome1291 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -PollSec 1 -MaxCut 10
+        $r | Should -BeFalse
+        Get-CallsText | Should -Not -Match '(?m)^(?!port )\S'   # reads only (#1295 added `docker port` per drain)
+        $log = Get-DrainLogText
+        $log | Should -Match 'RESTART DEFERRED \(pin-1291-lost-capped\): lost the activeStreams signal after 3s'
+        $script:DrainDeferral.NoSignal | Should -BeTrue
+        $script:DrainDeferral.Quietest | Should -Be 12
+    }
+
+    It 'a deferral never outlives its call: the wrapper clears the marker on entry' {
+        Reset-DrainFixture1291
+        Set-Series1291Twelve
+        $script:DrainDeferral = 'stale - a previous call'
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-stale' -ProbeClaudishHome $script:ProbeHome1291 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -RelaxSec 4 -PollSec 1 -MaxCut 12
+        $r | Should -BeTrue
+        $script:DrainDeferral | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Get-ProactiveMaxCut (#1291: the cap, from CLAUDISH_PROACTIVE_MAX_CUT)' {
+    It 'unset or blank: the default, said as default' {
+        (Get-ProactiveMaxCut).Value | Should -Be 10
+        (Get-ProactiveMaxCut).Source | Should -Be 'default'
+        (Get-ProactiveMaxCut -Raw '').Source | Should -Be 'default'
+        (Get-ProactiveMaxCut -Raw '   ').Source | Should -Be 'default'
+        (Get-ProactiveMaxCut -Raw $null -Default 4).Value | Should -Be 4
+    }
+
+    It '0 is a VALUE (the kill switch), never "unset"' {
+        $c = Get-ProactiveMaxCut -Raw '0'
+        $c.Value | Should -Be 0
+        $c.Source | Should -Be 'env'
+    }
+
+    It 'a non-negative integer is read as written, whitespace tolerated' {
+        $c = Get-ProactiveMaxCut -Raw ' 25 '
+        $c.Value | Should -Be 25
+        $c.Source | Should -Be 'env'
+    }
+
+    It 'anything else is the default, said as invalid - a typo must not raise or lower what a night may cut' {
+        foreach ($bad in '1O', '-3', 'ten', '1.5', '10 streams') {
+            $c = Get-ProactiveMaxCut -Raw $bad
+            $c.Value | Should -Be 10 -Because "'$bad' is not a cap"
+            $c.Source | Should -Be 'invalid' -Because "'$bad' must be reported, not guessed"
+        }
+    }
+}
+
+Describe 'claudish-watchdog.ps1 - only the proactive call carries the cap (#1291)' {
+    BeforeAll {
+        $wd = Join-Path (Split-Path -Parent $PSScriptRoot) 'claudish-watchdog.ps1'
+        # Line endings are normalised here: the #1291 CR test below slices the
+        # source on LF, and a CRLF checkout (a Windows CI runner) never finds
+        # the closing brace it looks for. 4/4 drain jobs on main, 01/12 01:13Z.
+        $script:WdSource = (Get-Content -LiteralPath $wd -Raw) -replace "`r`n", "`n"
+    }
+
+    It 'the proactive call passes -MaxCut; the hang call does not; exactly one capped call site' {
+        $src = $script:WdSource
+        $capCall = '-MaxCut $ProactiveMaxCut.Value'
+        ([regex]::Matches($src, [regex]::Escape($capCall))).Count | Should -Be 1
+        $proactive = $src.IndexOf('-Reason "proactive uptime ${uptimeHours}h"')
+        $hang = $src.IndexOf('-Reason "confirmed hang"')
+        $withCap = $src.IndexOf($capCall)
+        $proactive | Should -BeGreaterThan 0
+        $hang | Should -BeGreaterThan 0
+        # The cap sits on the proactive call line (same statement, < 200 chars apart).
+        ($withCap - $proactive) | Should -BeGreaterThan 0
+        ($withCap - $proactive) | Should -BeLessThan 200
+        $hangLine = $src.Substring($hang, [Math]::Min(200, $src.Length - $hang))
+        $hangLine | Should -Not -Match 'MaxCut'
+    }
+
+    It 'the cap is resolved AFTER the drain script is dot-sourced AND after the log paths are re-pinned (#1291 CR)' {
+        $src = $script:WdSource
+        $dot = $src.IndexOf('. "$PSScriptRoot\claudish-drain.ps1"')
+        $resolve = $src.IndexOf('$ProactiveMaxCut = Get-ProactiveMaxCut -Raw $ProactiveMaxCutRaw')
+        $repin = $src.IndexOf('$StateFile = "$ClaudishHome\watchdog-state.json"', $dot)
+        $dot | Should -BeGreaterThan 0
+        $resolve | Should -BeGreaterThan $dot
+        # An unreadable value is reported through Write-Log: after the re-pin only.
+        $repin | Should -BeGreaterThan $dot
+        $resolve | Should -BeGreaterThan $repin
+        ([regex]::Matches($src, [regex]::Escape('$ProactiveMaxCut = Get-ProactiveMaxCut -Raw'))).Count | Should -Be 1
+        # Read before the first use.
+        $firstUse = $src.IndexOf('$ProactiveMaxCut.Value')
+        $firstUse | Should -BeGreaterThan $resolve
+    }
+
+    It 'the raw cap is read from the CLAUDISH_PROACTIVE_MAX_CUT environment variable (pin for the name)' {
+        $src = $script:WdSource
+        $m = [regex]::Match($src, '(?m)^\$ProactiveMaxCutRaw = \$env:(\w+)\r?$')
+        $m.Success | Should -BeTrue
+        $name = $m.Groups[1].Value
+        $name | Should -Be 'CLAUDISH_PROACTIVE_MAX_CUT'
+        $orig = [Environment]::GetEnvironmentVariable($name)
+        try {
+            $raw = $null
+            foreach ($val in @('7', '0', 'ten', '', $null)) {
+                [Environment]::SetEnvironmentVariable($name, $val)
+                $raw = & ([scriptblock]::Create('$env:' + $name))
+                $r = Get-ProactiveMaxCut -Raw $raw
+                if ($val -eq '7') { $r.Value | Should -Be 7; $r.Source | Should -Be 'env' }
+                if ($val -eq '0') { $r.Value | Should -Be 0; $r.Source | Should -Be 'env' }
+                if ($val -eq 'ten') { $r.Source | Should -Be 'invalid' }
+                if ([string]::IsNullOrEmpty($val)) { $r.Value | Should -Be 10; $r.Source | Should -Not -Be 'env' }
+            }
+        } finally {
+            [Environment]::SetEnvironmentVariable($name, $orig)
+        }
+    }
+
+    It 'an unreadable cap is reported through Write-Log, and through nothing else (#1291 CR)' {
+        $src = $script:WdSource
+        $start = $src.IndexOf('$ProactiveMaxCut = Get-ProactiveMaxCut -Raw $ProactiveMaxCutRaw')
+        $end = $src.IndexOf("`n}`n", $start)
+        $start | Should -BeGreaterThan 0
+        $end | Should -BeGreaterThan $start
+        $slice = $src.Substring($start, $end - $start + 3)
+        ($slice -split "`n").Count | Should -BeLessThan 12
+        $sandbox = Join-Path $TestDrive 'cr1291-home'
+        $null = New-Item -ItemType Directory -Force -Path $sandbox
+        $script:Cr1291Log = @()
+        function Write-Log($msg) { $script:Cr1291Log += [string]$msg }
+        function Write-DrainLog { throw 'the drain journal must not be reached from this block' }
+        $origRaw = $env:CLAUDISH_PROACTIVE_MAX_CUT
+        $origLog = $LogPath
+        try {
+            $env:CLAUDISH_PROACTIVE_MAX_CUT = 'ten'
+            $LogPath = Join-Path $sandbox 'watchdog.log'
+            foreach ($val in @('ten', '4', $null)) {
+                $env:CLAUDISH_PROACTIVE_MAX_CUT = $val
+                $ProactiveMaxCutRaw = $env:CLAUDISH_PROACTIVE_MAX_CUT
+                $script:Cr1291Log = @()
+                $null = & ([scriptblock]::Create($slice))
+                if ($val -eq 'ten') {
+                    $script:Cr1291Log.Count | Should -Be 1
+                    $script:Cr1291Log[0] | Should -Match '^PROACTIVE-MAX-CUT: unreadable CLAUDISH_PROACTIVE_MAX_CUT - using the default of 10$'
+                } else {
+                    $script:Cr1291Log.Count | Should -Be 0
+                }
+            }
+        } finally {
+            [Environment]::SetEnvironmentVariable('CLAUDISH_PROACTIVE_MAX_CUT', $origRaw)
+            $LogPath = $origLog
+        }
+    }
+
+    It 'a deferral without a signal says so instead of an empty quietest moment (#1291 CR)' {
+        $src = $script:WdSource
+        $src | Should -Match 'quietest seen \$\(if \(\$d\.Quietest\)'
+        $src | Should -Match "else \{ 'none \(no signal\)' \}"
+    }
+
+    It 'a deferral is named on the cycle that deferred, before the hang path' {
+        $src = $script:WdSource
+        $guard = $src.IndexOf('if ($script:DrainDeferral) {')
+        $line = $src.IndexOf('Write-Log "PROACTIVE-DEFERRED:')
+        $hang = $src.IndexOf('-Reason "confirmed hang"')
+        $guard | Should -BeGreaterThan 0
+        $line | Should -BeGreaterThan $guard
+        $line | Should -BeLessThan $hang
+        ([regex]::Matches($src, 'Write-Log "PROACTIVE-DEFERRED:')).Count | Should -Be 1
+    }
+}
+
+<#
     #1262 — the drain's "zero" was not a zero.
 
     /health publishes TWO counters: activeStreams (responses that already
@@ -3021,6 +3356,68 @@ Describe 'Get-ClaudishProxyHealthFromDoors -- the drain walks the watchdog door 
             $log | Should -Match 'OUTCOME success'
         } finally {
             Remove-FakeHealth1295 $fake
+        }
+    }
+
+    # ---------------------------------------------------------------- #1310
+    Context 'the three other drain paths walk the door list (#1310 point 1)' {
+        It 'A. the freeze state is read from the first door that answers' {
+            $fake = New-FakeHealth1295 -QueueJson (ConvertTo-QueueJson1295 @(200, '{"status":"ok","admissionFreeze":"flag","activeStreams":0,"pendingRequests":0}'))
+            try {
+                $fake.Ready | Should -BeTrue
+                (Get-DrainFreezeProxyState -Doors @('http://127.0.0.1:1')) | Should -BeNullOrEmpty
+                (Get-DrainFreezeProxyState -Url 'http://127.0.0.1:1' -Doors @('http://127.0.0.1:1', $fake.Url)) | Should -Be 'flag'
+            } finally {
+                Remove-FakeHealth1295 $fake
+            }
+        }
+
+        It 'B. the rollback probe reads the door list, not one address' {
+            $script:RollbackDoors1310 = $null
+            $orig = (Get-Command Get-ClaudishProxyHealthFromDoors).ScriptBlock
+            try {
+                Set-Item -Path Function:\Get-ClaudishProxyHealthFromDoors -Value {
+                    param($Doors)
+                    $script:RollbackDoors1310 = @($Doors)
+                    return [pscustomobject]@{ ActiveStreams = 4; PendingRequests = 0; Status = 'ok' }
+                }
+                $prev = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                Reset-DrainFixture1295
+                [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "false", (New-Object System.Text.ASCIIEncoding))
+                $r = Invoke-DrainRollback -Reason 'pin-1310-rollback' -Container 'claudish-proxy' -Url 'http://127.0.0.1:1' -Doors @('http://127.0.0.1:1', 'http://192.0.2.7:3000')
+                $ErrorActionPreference = $prev
+                $r | Should -Be 'started'
+                ($script:RollbackDoors1310 -join ',') | Should -Be 'http://127.0.0.1:1,http://192.0.2.7:3000'
+                (Get-DrainLogText) | Should -Match 'ROLLBACK started claudish-proxy — health ok \(activeStreams=4\)'
+            } finally {
+                Set-Item -Path Function:\Get-ClaudishProxyHealthFromDoors -Value $orig
+            }
+        }
+
+        It 'C. end to end: the tick gets the door that answers, not the dead first one' {
+            $fake = New-FakeHealth1295 -QueueJson (ConvertTo-QueueJson1295 @(200, '{"status":"ok","activeStreams":1,"pendingRequests":0}'))
+            $script:TickHealthUrl1310 = $null
+            $origTick = (Get-Command Invoke-DrainFailoverEventsTick).ScriptBlock
+            try {
+                $fake.Ready | Should -BeTrue
+                Set-Item -Path Function:\Invoke-DrainFailoverEventsTick -Value {
+                    param($CollectorPath, $Container, $ClaudishHome, $TimeoutSec, $HealthUrl)
+                    $script:TickHealthUrl1310 = [string]$HealthUrl
+                }
+                $probeHome = New-SandboxHome1295 'home-1310-tick' 'http://no-such-host.invalid'
+                Reset-DrainFixture1295
+                Set-PortFixture1295 $fake.Port
+                $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1310-tick' -ProbeClaudishHome $probeHome -MaxWait 4 -ObserveSec 8 -PollSec 1 -FailoverTickCollectorPath (Join-Path $script:ShimDir 'no-collector')
+                $r | Should -BeTrue
+                (Get-DrainLogText) | Should -Match 'OUTCOME success'
+                $script:TickHealthUrl1310 | Should -Not -BeNullOrEmpty
+                $script:TickHealthUrl1310 | Should -Not -Match 'no-such-host'
+                $script:TickHealthUrl1310 | Should -Match ":$($fake.Port)/health$"
+            } finally {
+                Set-Item -Path Function:\Invoke-DrainFailoverEventsTick -Value $origTick
+                Remove-FakeHealth1295 $fake
+            }
         }
     }
 }
