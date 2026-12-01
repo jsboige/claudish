@@ -56,10 +56,10 @@ voir le skill **`worker-issues`** — cycle complémentaire à celui-ci, même m
      événements arrivés pendant le relai.
    - **Relais proactive-restarts (#1321)** : `~/.claudish/proactive-restarts.log` est
      écrit par le watchdog (tâche SYSTEM : pas de clé RooSync) — une ligne par issue
-     du redémarrage électif : `<ts UTC>  <performed|deferred>  uptime_h=<n>  <détail>
+     du redémarrage électif : `<ts UTC>  <performed|deferred|failed>  uptime_h=<n>  <détail>
      reason=<texte>`. `performed` = un redémarrage a eu lieu (`clients_cut=`) ;
-     `deferred` = reporté au-dessus du plafond (`would_cut=`, `waited_s=`). Un
-     redémarrage qui échoue sans report n'y est PAS (voir `drain.log`).
+     `deferred` = reporté (`would_cut=`, `waited_s=`) ; `failed` = ni effectué ni
+     reporté, avec la cause donnée par le drain (voir aussi `drain.log`).
      Geste, dans cet ordre :
      `$lines = & scripts/relay-journal.ps1 -Path ~/.claudish/proactive-restarts.log
      -WatermarkPath ~/.claudish/proactive-restarts-relay.ts -TagField` → poster chaque

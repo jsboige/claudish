@@ -389,6 +389,10 @@ function Write-DrainOutcome {
         Invoke-ClaudishDrainedRestart now writes exactly one OUTCOME line.
     #>
     param([string]$Kind, [string]$Detail)
+    # #1321 (CR) - the terminal line, kept for a caller that journals its cycle:
+    # a restart that neither happened nor deferred is named by THIS cause, never
+    # read as "no /health signal".
+    $script:DrainOutcome = "${Kind}: $Detail"
     Write-DrainLog "OUTCOME ${Kind} ($Detail)"
 }
 
@@ -1301,7 +1305,7 @@ function Invoke-ClaudishDrainedRestartImpl {
             Write-DrainOutcome "deferred" "${Reason}: would cut $cutTotal client(s), cap $MaxCut - nothing restarted"
             return $false
         }
-        # #1321 — for the caller's record (#1321): what this gesture cuts.
+        # For the caller's record (#1321): what this gesture cuts.
         $script:DrainCutClients = if ($null -ne $active) { $cutTotal } else { $null }
         if ($null -eq $active) {
             # signal lost mid-drain; already logged
@@ -1509,6 +1513,10 @@ function Invoke-ClaudishDrainedRestartImpl {
         Write-DrainLog "RESTART ($Reason): container restarted, /health answering (activeStreams=$after, door $($afterHealth.Door))"
         Write-DrainOutcome "success" "${Reason}: $verb returned; /health answering (activeStreams=$after)"
     }
+    # #1321 (CR) - set ONLY here, on the impl's one success return, so a caller
+    # journals "performed" for a restart that happened and for nothing else.
+    # Cleared on every wrapper entry, like the deferral and the cut count.
+    $script:DrainPerformed = $true
     return $true
 }
 
@@ -1552,6 +1560,12 @@ function Invoke-ClaudishDrainedRestart {
     # #1321 — the clients the gesture cut, counted at the decision instant;
     # cleared on every entry like the deferral, $null without a /health signal.
     $script:DrainCutClients = $null
+    # #1321 (CR) - set by the impl on its one success return, and the terminal
+    # line it wrote; cleared on every entry. A caller journals "performed" only
+    # while the flag is set: a restart that failed without a deferral must never
+    # be read as one that happened (first-head defect, coordinator review).
+    $script:DrainPerformed = $false
+    $script:DrainOutcome = $null
     # #306 — armed by the impl right before its gesture; cleared HERE on every
     # exit (success, failure, exception), so a crashed run cannot outlive its
     # own flag (the proxy's 900 s mtime expiry is the belt to these

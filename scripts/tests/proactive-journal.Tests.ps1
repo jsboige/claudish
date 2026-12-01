@@ -6,8 +6,12 @@
 
       1. the writer - Write-ProactiveJournal appends one line per outcome,
          never stops the watchdog when the write fails, and the main script
-         calls it from BOTH outcomes of the proactive restart (an AST guard:
-         the wiring is the feature);
+         calls it for each outcome of the proactive restart: an AST guard AND
+         a behavioural pin that runs the real branch - the wiring is the
+         feature. `performed` is written only while the drain's success flag is
+         set; a restart that neither happened nor deferred is `failed`, with
+         the drain's terminal line as its cause (CR of the first head: a
+         refused restart was journaled "performed");
       2. the drain - exposes what the gesture cut at its decision instant
          (pinned in claudish-drain.Tests.ps1, #1291 Describe);
       3. the relay - scripts/relay-journal.ps1 reads from a byte watermark,
@@ -23,6 +27,28 @@ BeforeAll {
     $script:WatchdogPath = (Resolve-Path (Join-Path $PSScriptRoot '..\claudish-watchdog.ps1')).Path
     $script:RelayPath = (Resolve-Path (Join-Path $PSScriptRoot '..\relay-journal.ps1')).Path
     $script:JournalName = 'proactive-restarts.log'
+
+    # #1321 CR - the first head of the PR, REBUILT from the current script: the
+    # "performed" branch keyed on "no deferral" alone, and no "failed" branch.
+    # Two controls run it (the AST guard and the behavioural pin): each must go
+    # red on it, or it could not have caught the defect the review measured.
+    # Keyed on code, on purpose: a comment may be rewritten, a branch may not.
+    function Get-FirstHeadSource([string]$Source) {
+        $head = '        } elseif ($script:DrainPerformed) {'
+        $call = $Source.IndexOf('            Write-ProactiveJournal -Outcome "failed"')
+        $branchElse = "`n        } else {`n"
+        $chainEnd = "`n        }`n    }`n}"
+        $headAt = $Source.IndexOf($head)
+        # The failed branch: from the `} else {` that opens it (the last one
+        # before its journal call) to the closers that end the whole chain.
+        $from = $Source.LastIndexOf($branchElse, $call)
+        $to = $Source.IndexOf($chainEnd, $call)
+        if (-not ($headAt -gt 0 -and $headAt -lt $from -and $from -lt $call -and $call -lt $to)) {
+            throw 'the proactive branch is not in the shape the first-head control expects (claudish-watchdog.ps1)'
+        }
+        $body = $Source.Substring($headAt + $head.Length, $from - ($headAt + $head.Length))
+        return $Source.Substring(0, $headAt) + '        } else {' + $body + $chainEnd.Substring(1) + $Source.Substring($to + $chainEnd.Length)
+    }
 }
 
 Describe 'Write-ProactiveJournal - the writer half (#1321)' {
@@ -80,6 +106,16 @@ Describe 'Write-ProactiveJournal - the writer half (#1321)' {
         $f[4] | Should -Be 'reason=proactive uptime 30.2h'
     }
 
+    It 'a failed record says so, with the cause the drain named' {
+        Write-ProactiveJournal -Outcome failed -Reason 'proactive uptime 30.2h' -UptimeHours 30.2 -Detail 'failed: docker restart exit 1'
+        $f = @(Get-Content -LiteralPath $script:JournalPath -Encoding UTF8)[0].Split("`t")
+        $f.Count | Should -Be 5
+        $f[1] | Should -Be 'failed'
+        $f[2] | Should -Be 'uptime_h=30.2'
+        $f[3] | Should -Be 'failed: docker restart exit 1'
+        $f[4] | Should -Be 'reason=proactive uptime 30.2h'
+    }
+
     It 'the journal is append-only: a second record leaves the first byte-identical' {
         Write-ProactiveJournal -Outcome deferred -Reason 'cycle 1' -UptimeHours 24 -Detail 'deferred above cap 10; would_cut=3; waited_s=300'
         $first = [System.IO.File]::ReadAllText($script:JournalPath)
@@ -89,7 +125,7 @@ Describe 'Write-ProactiveJournal - the writer half (#1321)' {
         @(Get-Content -LiteralPath $script:JournalPath -Encoding UTF8).Count | Should -Be 2
     }
 
-    It 'an outcome outside the two names is refused, nothing is written' {
+    It 'an outcome outside the three names is refused, nothing is written' {
         { Write-ProactiveJournal -Outcome maybe -Reason 'x' -UptimeHours 1 } | Should -Throw
         Test-Path -LiteralPath $script:JournalPath | Should -BeFalse
     }
@@ -114,7 +150,7 @@ Describe 'Write-ProactiveJournal - the writer half (#1321)' {
     }
 }
 
-Describe 'Main wiring AST guard - the proactive restart journals BOTH outcomes (#1321)' {
+Describe 'Main wiring AST guard - the proactive restart journals all three outcomes (#1321)' {
     BeforeAll {
         $script:WdTokens = $null
         $script:WdErrors = $null
@@ -133,20 +169,32 @@ Describe 'Main wiring AST guard - the proactive restart journals BOTH outcomes (
                         $outcome = $elements[$i + 1].Extent.Text.Trim("'", '"')
                     }
                 }
-                # then = inside the `if ($script:DrainDeferral)` block,
-                # else = inside its else, neither = anywhere else.
+                # then = inside the `if ($script:DrainDeferral)` block, elseif =
+                # inside a later clause of that if, else = inside its else,
+                # neither = anywhere else. Condition = the text of the clause the
+                # call sits under ($null for else).
                 $branch = 'neither'
+                $condition = $null
                 $node = $cmd.Parent
                 while ($null -ne $node -and $node -isnot [System.Management.Automation.Language.IfStatementAst]) {
                     if ($node -is [System.Management.Automation.Language.StatementBlockAst] -and
-                        $node.Parent -is [System.Management.Automation.Language.IfStatementAst] -and
-                        $node.Parent.ElseClause -eq $node) { $branch = 'else'; break }
-                    if ($node -is [System.Management.Automation.Language.StatementBlockAst] -and
-                        $node.Parent -is [System.Management.Automation.Language.IfStatementAst] -and
-                        $node.Parent.Clauses[0].Item2 -eq $node) { $branch = 'then'; break }
+                        $node.Parent -is [System.Management.Automation.Language.IfStatementAst]) {
+                        $if = $node.Parent
+                        if ($if.ElseClause -eq $node) {
+                            $branch = 'else'
+                        } else {
+                            for ($c = 0; $c -lt $if.Clauses.Count; $c++) {
+                                if ($if.Clauses[$c].Item2 -eq $node) {
+                                    $branch = if ($c -eq 0) { 'then' } else { 'elseif' }
+                                    $condition = $if.Clauses[$c].Item1.Extent.Text
+                                }
+                            }
+                        }
+                        if ($branch -ne 'neither') { break }
+                    }
                     $node = $node.Parent
                 }
-                $found += [pscustomobject]@{ Outcome = $outcome; Branch = $branch; Extent = $cmd.Extent.Text; Line = $cmd.Extent.StartLineNumber }
+                $found += [pscustomobject]@{ Outcome = $outcome; Branch = $branch; Condition = $condition; Extent = $cmd.Extent.Text; Line = $cmd.Extent.StartLineNumber }
             }
             return $found
         }
@@ -155,13 +203,22 @@ Describe 'Main wiring AST guard - the proactive restart journals BOTH outcomes (
             $problems = @()
             $calls = @(Find-ProactiveJournalCalls $Ast)
             $then = @($calls | Where-Object { $_.Branch -eq 'then' -and $_.Outcome -eq 'deferred' })
-            $else = @($calls | Where-Object { $_.Branch -eq 'else' -and $_.Outcome -eq 'performed' })
+            $performed = @($calls | Where-Object { $_.Branch -eq 'elseif' -and $_.Outcome -eq 'performed' })
+            $else = @($calls | Where-Object { $_.Branch -eq 'else' -and $_.Outcome -eq 'failed' })
             if ($then.Count -ne 1) { $problems += "the deferral branch journals 'deferred' $($then.Count) time(s) (expected exactly one)" }
-            if ($else.Count -ne 1) { $problems += "the restart-happened branch journals 'performed' $($else.Count) time(s) (expected exactly one)" }
+            if ($performed.Count -ne 1) { $problems += "the restart-happened branch journals 'performed' $($performed.Count) time(s) (expected exactly one)" }
+            if ($else.Count -ne 1) { $problems += "the neither-deferred-nor-performed branch journals 'failed' $($else.Count) time(s) (expected exactly one)" }
+            # The restart-happened branch is keyed on the drain's SUCCESS FLAG.
+            # "No deferral" alone is what journaled a refused restart "performed".
+            foreach ($call in $performed) {
+                if ($call.Condition -notmatch '\$script:DrainPerformed\b') {
+                    $problems += "the 'performed' branch (line $($call.Line)) is not conditioned on `$script:DrainPerformed: its condition reads '$($call.Condition)'"
+                }
+            }
             # EVERY other call is a finding, wherever it sits: a call counted
             # nowhere is a call nobody flagged.
             foreach ($call in $calls) {
-                if ($then -contains $call -or $else -contains $call) { continue }
+                if ($then -contains $call -or $performed -contains $call -or $else -contains $call) { continue }
                 $problems += "unexpected journal call ($($call.Outcome), branch $($call.Branch), line $($call.Line)): $($call.Extent)"
             }
             return $problems
@@ -185,11 +242,14 @@ Describe 'Main wiring AST guard - the proactive restart journals BOTH outcomes (
         }
     }
 
-    It 'the guard sees both calls on the real script, and flags nothing' {
+    It 'the guard sees all three calls on the real script, and flags nothing' {
         $calls = @(Find-ProactiveJournalCalls $script:WdAst)
-        $calls.Count | Should -Be 2
+        $calls.Count | Should -Be 3
         (@($calls | Where-Object { $_.Outcome -eq 'deferred' -and $_.Branch -eq 'then' }).Count) | Should -Be 1
-        (@($calls | Where-Object { $_.Outcome -eq 'performed' -and $_.Branch -eq 'else' }).Count) | Should -Be 1
+        (@($calls | Where-Object { $_.Outcome -eq 'performed' -and $_.Branch -eq 'elseif' }).Count) | Should -Be 1
+        (@($calls | Where-Object { $_.Outcome -eq 'failed' -and $_.Branch -eq 'else' }).Count) | Should -Be 1
+        $performed = $calls | Where-Object { $_.Outcome -eq 'performed' }
+        $performed.Condition | Should -Match '\$script:DrainPerformed\b'
         @(Test-ProactiveJournalWiring $script:WdAst).Count | Should -Be 0
     }
 
@@ -221,16 +281,49 @@ Describe 'Main wiring AST guard - the proactive restart journals BOTH outcomes (
         $src = Get-Content -LiteralPath $script:WatchdogPath -Raw
         $a = $src.IndexOf('            Write-ProactiveJournal -Outcome "deferred"')
         $b = $src.IndexOf('            Write-ProactiveJournal -Outcome "performed"')
+        $c = $src.IndexOf('            Write-ProactiveJournal -Outcome "failed"')
         $a | Should -BeGreaterThan 0
         $b | Should -BeGreaterThan $a
+        $c | Should -BeGreaterThan $b
         $swapped = $src.Substring(0, $a)
         $swapped += $src.Substring($a, $b - $a).Replace('-Outcome "deferred"', '-Outcome "performed"')
-        $swapped += $src.Substring($b).Replace('-Outcome "performed"', '-Outcome "deferred"')
+        $swapped += $src.Substring($b, $c - $b).Replace('-Outcome "performed"', '-Outcome "deferred"')
+        $swapped += $src.Substring($c)
         $problems = @(Test-ProactiveJournalWiring (Parse-Source $swapped))
         # Four findings: each branch lacks its call, AND each misplaced call
         # is reported as unexpected (nobody's finding would be nobody's flag).
         $problems.Count | Should -Be 4
         (@($problems | Where-Object { $_ -match "^unexpected journal call" }).Count) | Should -Be 2
+    }
+
+    It 'positive control: the performed branch NOT keyed on the success flag is flagged (the first-head defect)' {
+        $src = Get-Content -LiteralPath $script:WatchdogPath -Raw
+        $head = '        } elseif ($script:DrainPerformed) {'
+        $src.Contains($head) | Should -BeTrue
+        # The condition is dropped: the branch fires on "no deferral" again.
+        $broken = $src.Replace($head, '        } elseif ($true) {')
+        $problems = @(Test-ProactiveJournalWiring (Parse-Source $broken))
+        $problems.Count | Should -Be 1
+        # Single-quoted: the pattern names $script:DrainPerformed and $true, it
+        # must not expand them.
+        $problems[0] | Should -Match 'the .performed. branch \(line \d+\) is not conditioned on \$script:DrainPerformed: its condition reads .\$true.'
+    }
+
+    It 'positive control: the first head itself, rebuilt (performed on no deferral alone, no failed branch) is flagged' {
+        $firstHead = Get-FirstHeadSource (Get-Content -LiteralPath $script:WatchdogPath -Raw)
+        $calls = @(Find-ProactiveJournalCalls (Parse-Source $firstHead))
+        (@($calls | Where-Object { $_.Outcome -eq 'performed' }).Count) | Should -Be 1
+        $problems = @(Test-ProactiveJournalWiring (Parse-Source $firstHead))
+        $problems.Count | Should -Be 3
+        ($problems -contains "the restart-happened branch journals 'performed' 0 time(s) (expected exactly one)") | Should -BeTrue
+        ($problems -contains "the neither-deferred-nor-performed branch journals 'failed' 0 time(s) (expected exactly one)") | Should -BeTrue
+        (@($problems | Where-Object { $_ -match '^unexpected journal call \(performed, branch else, line \d+\)' }).Count) | Should -Be 1
+    }
+
+    It 'positive control: the failed branch without its journal call is flagged' {
+        $problems = @(Test-ProactiveJournalWiring (Parse-Source (Remove-JournalCall 'failed')))
+        $problems.Count | Should -Be 1
+        $problems[0] | Should -Match "journals 'failed' 0 time"
     }
 
     It 'the journal names the same restart as the drain: one reason string, used by the call and the records' {
@@ -240,7 +333,7 @@ Describe 'Main wiring AST guard - the proactive restart journals BOTH outcomes (
         $call = $src.IndexOf('-Reason "proactive uptime ${uptimeHours}h"')
         $assign | Should -BeGreaterThan 0
         $call | Should -BeGreaterThan $assign
-        ([regex]::Matches($src, [regex]::Escape('-Reason $proactiveReason'))).Count | Should -Be 2
+        ([regex]::Matches($src, [regex]::Escape('-Reason $proactiveReason'))).Count | Should -Be 3
     }
 
     It 'a deferral line keeps a quietest of 0 (a reading is not "no reading" - the #1298 merge nit)' {
@@ -262,6 +355,255 @@ Describe 'Main wiring AST guard - the proactive restart journals BOTH outcomes (
         $q = $null
         $text = if ($null -ne $q) { "$($q)" } else { "none (no signal)" }
         $text | Should -Be 'none (no signal)'
+    }
+}
+
+Describe 'Main wiring, run - a refused restart is journaled failed, never performed (#1321 CR)' {
+    <#
+        The coordinator's probe of the first head (c.7311053796): `docker restart`
+        exit 1 on a drained restart -> the watchdog journaled "performed ... with
+        a /health signal, clients_cut=0" for a restart that never took place.
+
+        The REAL proactive branch of the main script is cut out of the source
+        and executed, on three pieces of scaffolding, each one counted or
+        guarded so a drift of the source fails here instead of going unseen:
+          - the drain is a stub that keeps the wrapper's contract (#1321 CR):
+            every entry clears the three states, then the run sets what it set;
+          - the post-restart probe is a stub: no test calls a proxy;
+          - the performed restart's `exit` (it would end the test host) becomes
+            a `return` from the slice. A statement placed after the branch then
+            tells which outcomes end the cycle and which go on.
+        Write-Log and Write-ProactiveJournal are the real ones. The helper
+        dot-sources the script into ITS OWN scope and checks the sandbox before
+        anything runs.
+
+        The last test runs the SAME stub on the first head, rebuilt
+        (Get-FirstHeadSource): there the refused restart IS journaled
+        "performed". Paired with the first test, it proves the pin is not vacuous.
+    #>
+    BeforeAll {
+        $script:WdRunPath = (Resolve-Path (Join-Path $PSScriptRoot '..\claudish-watchdog.ps1')).Path
+
+        function Get-ProactiveSlice([string]$Source) {
+            $start = $Source.IndexOf('        $cutNote = if ($ProactiveMaxCut.Value -gt 0)')
+            if ($start -lt 0) { throw 'the proactive branch (its $cutNote line) was not found in claudish-watchdog.ps1' }
+            # The branch ends where Step 4 begins. Its last two closers shut
+            # blocks opened BEFORE the cut (the quiet window's else, the uptime
+            # if) and stay out of it: cut this way, the chain is balanced.
+            $tail = [regex]::Match($Source.Substring($start), '(?m)^    \}\r?\n\}\r?\n\r?\n# Step 4: Real tool-call streaming test')
+            if (-not $tail.Success) { throw 'the end of the proactive branch (before Step 4) was not found in claudish-watchdog.ps1' }
+            $slice = $Source.Substring($start, $tail.Index)
+            $exitLine = 'exit $(if ($result.Ok) { 0 } else { 1 })'
+            if (([regex]::Matches($slice, [regex]::Escape($exitLine))).Count -ne 1) {
+                throw "the performed restart's exit line was not found exactly once in the branch - refusing to run it ($exitLine)"
+            }
+            return $slice.Replace($exitLine, 'return') + "`n" + '$script:CycleWentOn = $true'
+        }
+        $script:ProactiveSlice = Get-ProactiveSlice (Get-Content -LiteralPath $script:WdRunPath -Raw)
+
+        # Runs the REAL branch. The script is dot-sourced into this function's
+        # own scope: the `Write-Log` and `Write-ProactiveJournal` the branch
+        # calls are the script's own, pointed at the sandbox by its -ClaudishHome.
+        function Invoke-ProactiveRun {
+            param($SandboxHome, $Deferral, [bool]$Performed, $Outcome, $Cut, [object]$CutCount = 12, [string]$Slice = $script:ProactiveSlice)
+            # Kept under names no dot-sourced script assigns.
+            $run = @{ Deferral = $Deferral; Performed = $Performed; Outcome = $Outcome; Cut = $Cut; CutCount = $CutCount; Slice = $Slice }
+            . $script:WdRunPath -ClaudishHome $SandboxHome
+            if ($ClaudishHome -ne $SandboxHome -or $LogPath -ne (Join-Path $SandboxHome 'watchdog.log')) {
+                throw 'the branch would run outside its sandbox - refused'
+            }
+            function Test-ProxyWithTools {
+                return [pscustomobject]@{ Ok = $true; Detail = 'stubbed probe - a test never calls a proxy' }
+            }
+            function Invoke-ClaudishDrainedRestart {
+                # The wrapper, in miniature (#1321 CR): the three states are
+                # cleared on every entry, then set by the run and by nothing else.
+                $script:DrainDeferral = $null
+                $script:DrainCutClients = $null
+                $script:DrainPerformed = $false
+                $script:DrainOutcome = $null
+                if ($null -ne $run.Deferral) {
+                    $script:DrainDeferral = $run.Deferral
+                    return $false
+                }
+                if ($run.Performed) {
+                    $script:DrainCutClients = $run.Cut
+                    $script:DrainPerformed = $true
+                    $script:DrainOutcome = 'success: docker restart returned'
+                    return $true
+                }
+                # A refused restart. By default the decision instant was
+                # reached, so the count is set - and is no proof of a restart.
+                # Without a /health signal (cap off) it never was: $null.
+                $script:DrainCutClients = $run.CutCount
+                $script:DrainOutcome = $run.Outcome
+                return $false
+            }
+            # A previous call's state must never survive into this one: the
+            # stub clears it, as the real wrapper does (claudish-drain.Tests.ps1).
+            $script:DrainDeferral = 'stale - a previous call'
+            $script:DrainCutClients = 99
+            $script:DrainPerformed = $true
+            $script:DrainOutcome = 'success: stale'
+            $script:CycleWentOn = $false
+            # What the main script computed before its proactive branch.
+            $ProactiveMaxCut = [pscustomobject]@{ Value = 10; Source = 'test' }
+            $uptimeHours = 30.5
+            $null = & ([scriptblock]::Create($run.Slice))
+        }
+
+        function Get-RunRecords([string]$Journal) {
+            if (-not (Test-Path -LiteralPath $Journal)) { return @() }
+            foreach ($line in Get-Content -LiteralPath $Journal -Encoding UTF8) {
+                ,@($line.Split("`t"))
+            }
+        }
+    }
+
+    BeforeEach {
+        $script:RunHome = Join-Path $TestDrive ([guid]::NewGuid().ToString('n'))
+        New-Item -ItemType Directory -Path $script:RunHome -Force | Out-Null
+        $script:RunJournal = Join-Path $script:RunHome $script:JournalName
+        $script:RunLog = Join-Path $script:RunHome 'watchdog.log'
+    }
+
+    It 'a restart the CLI refused: one failed record naming the cause, no performed record - and the cycle goes on' {
+        Invoke-ProactiveRun -SandboxHome $script:RunHome -Outcome 'failed: docker restart exit 1'
+        $records = @(Get-RunRecords $script:RunJournal)
+        $records.Count | Should -Be 1
+        $records[0].Count | Should -Be 5
+        $records[0][1] | Should -Be 'failed'
+        $records[0][2] | Should -Be 'uptime_h=30.5'
+        $records[0][3] | Should -Be 'failed: docker restart exit 1'
+        # In the reason the uptime follows the seat culture, as in the line the
+        # main script has always logged (30.5 or 30,5); uptime_h never does.
+        $records[0][4] | Should -Match '^reason=proactive uptime 30[.,]5h$'
+        # ... and the cycle's own log names it, for the seat that reads watchdog.log.
+        $log = Get-Content -LiteralPath $script:RunLog -Raw
+        $log | Should -Match 'PROACTIVE-FAILED: uptime 30[.,]5h - the restart neither happened nor was deferred \(failed: docker restart exit 1\)'
+        (@($log -split "`n" | Where-Object { $_ -match 'PROACTIVE-FAILED' }).Count) | Should -Be 1
+        # Hang detection still gets its turn: nothing ended the cycle.
+        $script:CycleWentOn | Should -BeTrue
+    }
+
+    It 'the decision instant was reached and counted 12: still failed - the count is not proof of a restart' {
+        # The worse half of the defect: with a /health signal the first head
+        # wrote "performed ... clients_cut=12" for a restart that failed.
+        Invoke-ProactiveRun -SandboxHome $script:RunHome -Outcome 'failed: docker restart exit 1'
+        $records = @(Get-RunRecords $script:RunJournal)
+        $records.Count | Should -Be 1
+        $records[0][1] | Should -Be 'failed'
+        $records[0][3] | Should -Not -Match 'clients_cut'
+    }
+
+    It 'the shape the review measured - no /health signal, the CLI refuses: failed with the cause, never read as a missing signal' {
+        Invoke-ProactiveRun -SandboxHome $script:RunHome -Outcome 'failed: docker restart exit 1' -CutCount $null
+        $records = @(Get-RunRecords $script:RunJournal)
+        $records.Count | Should -Be 1
+        $records[0][1] | Should -Be 'failed'
+        $records[0][3] | Should -Be 'failed: docker restart exit 1'
+        # On the first head this state read "performed ... unknown (no /health
+        # signal)" for a restart that did not happen.
+        (@($records | Where-Object { $_[1] -eq 'performed' }).Count) | Should -Be 0
+        $records[0][3] | Should -Not -Match 'no /health signal'
+    }
+
+    It 'an exception before the decision instant: failed, named by the exception - not as a missing signal' {
+        Invoke-ProactiveRun -SandboxHome $script:RunHome -Outcome 'exception: RuntimeException' -CutCount $null
+        $records = @(Get-RunRecords $script:RunJournal)
+        $records.Count | Should -Be 1
+        $records[0][1] | Should -Be 'failed'
+        $records[0][3] | Should -Be 'exception: RuntimeException'
+    }
+
+    It 'whatever the drain calls its terminal line - refused, no-op, exception - the outcome is failed and the cause is that line' {
+        foreach ($kind in 'refused', 'no-op', 'exception') {
+            Invoke-ProactiveRun -SandboxHome $script:RunHome -Outcome ("${kind}: the drain's own words")
+            $records = @(Get-RunRecords $script:RunJournal)
+            $records[-1][1] | Should -Be 'failed' -Because "terminal kind '$kind'"
+            $records[-1][3] | Should -Be "${kind}: the drain's own words"
+            $script:CycleWentOn | Should -BeTrue -Because "terminal kind '$kind'"
+        }
+        $records.Count | Should -Be 3
+    }
+
+    It 'no terminal line at all: the record says so instead of inventing a cause' {
+        Invoke-ProactiveRun -SandboxHome $script:RunHome -Outcome $null
+        $records = @(Get-RunRecords $script:RunJournal)
+        $records.Count | Should -Be 1
+        $records[0][1] | Should -Be 'failed'
+        $records[0][3] | Should -Be 'no OUTCOME line from the drain'
+    }
+
+    It 'a cause carrying a tab or a newline is flattened: the record keeps its five fields' {
+        Invoke-ProactiveRun -SandboxHome $script:RunHome -Outcome ("failed: a`tb" + "`n" + 'c')
+        $records = @(Get-RunRecords $script:RunJournal)
+        $records.Count | Should -Be 1
+        $records[0].Count | Should -Be 5
+        $records[0][3] | Should -Be 'failed: a b c'
+    }
+
+    It 'a restart that happened: one performed record with the clients cut at the decision instant, and the cycle ends there' {
+        Invoke-ProactiveRun -SandboxHome $script:RunHome -Performed $true -Cut 0
+        $records = @(Get-RunRecords $script:RunJournal)
+        $records.Count | Should -Be 1
+        $records[0][1] | Should -Be 'performed'
+        $records[0][2] | Should -Be 'uptime_h=30.5'
+        $records[0][3] | Should -Be 'clients_cut=0; cap=10'
+        # The probe that follows the record ran (the exit it ends on is the
+        # replaced line): the cycle ends on its verdict, as before #1321.
+        $log = Get-Content -LiteralPath $script:RunLog -Raw
+        $log | Should -Match 'After proactive restart: stubbed probe'
+        $log | Should -Not -Match 'PROACTIVE-FAILED'
+        $script:CycleWentOn | Should -BeFalse
+    }
+
+    It 'a restart that happened without a /health signal: performed, the count said unknown' {
+        Invoke-ProactiveRun -SandboxHome $script:RunHome -Performed $true -Cut $null
+        $records = @(Get-RunRecords $script:RunJournal)
+        $records.Count | Should -Be 1
+        $records[0][1] | Should -Be 'performed'
+        $records[0][3] | Should -Be 'clients_cut=unknown (no /health signal); cap=10'
+    }
+
+    It 'a deferral above the cap: one deferred record, never performed nor failed - and the cycle goes on' {
+        $d = [pscustomobject]@{ NoSignal = $false; Streams = 14; Pending = 0; Quietest = 14; Cap = 10; Waited = 300 }
+        Invoke-ProactiveRun -SandboxHome $script:RunHome -Deferral $d
+        $records = @(Get-RunRecords $script:RunJournal)
+        $records.Count | Should -Be 1
+        $records[0][1] | Should -Be 'deferred'
+        $records[0][3] | Should -Be 'deferred above cap 10; would_cut=14; waited_s=300'
+        $log = Get-Content -LiteralPath $script:RunLog -Raw
+        $log | Should -Match 'PROACTIVE-DEFERRED: uptime 30[.,]5h'
+        $log | Should -Not -Match 'PROACTIVE-FAILED'
+        $script:CycleWentOn | Should -BeTrue
+    }
+
+    It 'control: on the first head, rebuilt from the current script, the same refused restart IS journaled performed - the defect the review measured' {
+        # This one asserts the DEFECT, on the mutant: the same stub, the same
+        # run, two sources, two records. Should it ever fail, the pin above
+        # has stopped discriminating - or the rebuilt first head is no longer
+        # the first head (Get-FirstHeadSource throws before that can be silent).
+        $firstHead = Get-FirstHeadSource (Get-Content -LiteralPath $script:WdRunPath -Raw)
+        Invoke-ProactiveRun -SandboxHome $script:RunHome -Outcome 'failed: docker restart exit 1' -Slice (Get-ProactiveSlice $firstHead)
+        $records = @(Get-RunRecords $script:RunJournal)
+        $records.Count | Should -Be 1
+        $records[0][1] | Should -Be 'performed'
+        $records[0][3] | Should -Be 'clients_cut=12; cap=10'
+        $log = Get-Content -LiteralPath $script:RunLog -Raw
+        $log | Should -Not -Match 'PROACTIVE-FAILED'
+    }
+
+    It 'control: on the first head, the shape the review measured (no /health signal, restart refused) reads performed - unknown (no /health signal)' {
+        # The defect again, on the mutant: the review's own reading, rebuilt.
+        $firstHead = Get-FirstHeadSource (Get-Content -LiteralPath $script:WdRunPath -Raw)
+        Invoke-ProactiveRun -SandboxHome $script:RunHome -Outcome 'failed: docker restart exit 1' -CutCount $null -Slice (Get-ProactiveSlice $firstHead)
+        $records = @(Get-RunRecords $script:RunJournal)
+        $records.Count | Should -Be 1
+        $records[0][1] | Should -Be 'performed'
+        $records[0][3] | Should -Be 'clients_cut=unknown (no /health signal); cap=10'
+        $log = Get-Content -LiteralPath $script:RunLog -Raw
+        $log | Should -Not -Match 'PROACTIVE-FAILED'
     }
 }
 
@@ -430,6 +772,14 @@ Describe 'relay-journal.ps1 - the relay half (#1321)' {
         $out = @(Invoke-Relay $J $WM)
         $out.Count | Should -Be 1
         $out[0] | Should -Be ("INFO`t" + $script:R1)
+    }
+
+    It 'a failed record is relayed under WARN - the one outcome a seat most wants relayed (#1321 CR)' {
+        $record = "2026-12-01T03:10:00Z`tfailed`tuptime_h=30.5`tfailed: docker restart exit 1`treason=proactive uptime 30.5h"
+        Add-Records $J @($record)
+        $lines = @(Invoke-Relay $J $WM)
+        $lines.Count | Should -Be 1
+        $lines[0] | Should -Be ("WARN`t" + $record)
     }
 
     It 'a record with an outcome that is neither name is relayed under WARN, not dropped' {

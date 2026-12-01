@@ -33,6 +33,8 @@
                         makes the #372 guard refuse; output still prints)
       compose_exit.txt  exit code for `docker compose` (absent = 0)
       rm_exit.txt       exit code for `docker rm` (absent = 0)
+      restart_exit.txt  exit code for `docker restart` (absent = 0; the name is
+                        still echoed, as the real CLI does)   #1321 CR
       port_out.txt      the published mapping `docker port <c> 3000/tcp`
                         prints, e.g. "0.0.0.0:3915" (#1295: drives the probe
                         door list; absent = CLI says nothing = one door)
@@ -131,6 +133,11 @@ echo %2
 exit /b 0
 
 :restart
+if not exist "%SHIM_DIR%\restart_exit.txt" goto :restart_ok
+set /p RSE=<"%SHIM_DIR%\restart_exit.txt"
+echo %4
+exit /b %RSE%
+:restart_ok
 echo %4
 exit /b 0
 
@@ -179,7 +186,7 @@ exit /b %CE%
 
     function Reset-DrainFixture {
         Remove-Item -LiteralPath $script:CallsLog -Force -ErrorAction SilentlyContinue
-        foreach ($f in 'ps_out.txt', 'inspect_out.txt', 'inspect_exit.txt', 'compose_exit.txt', 'compose_stderr.txt', 'image_out.txt', 'port_out.txt', 'start_exit.txt', 'rm_exit.txt', 'startedat_out.txt', 'startedat2_out.txt', 'startedat_used.flag') {
+        foreach ($f in 'ps_out.txt', 'inspect_out.txt', 'inspect_exit.txt', 'compose_exit.txt', 'compose_stderr.txt', 'image_out.txt', 'port_out.txt', 'start_exit.txt', 'rm_exit.txt', 'restart_exit.txt', 'startedat_out.txt', 'startedat2_out.txt', 'startedat_used.flag') {
             Remove-Item -LiteralPath (Join-Path $script:ShimDir $f) -Force -ErrorAction SilentlyContinue
         }
         Remove-Item -LiteralPath $script:TestLog -Force -ErrorAction SilentlyContinue
@@ -2272,6 +2279,11 @@ Describe 'Invoke-ClaudishDrainedRestart - an elective restart defers above its c
         $script:HealthSeries = @()
         function Get-ClaudishProxyHealth {
             param([string]$Url = $ProxyUrl)
+            # #1321 CR: a series whose first item is this string makes the read
+            # itself throw - an exception before the decision instant.
+            if ($script:HealthSeries.Count -gt 0 -and $script:HealthSeries[0] -is [string]) {
+                throw [System.InvalidOperationException]::new('probe exploded')
+            }
             if ($script:HealthSeries.Count -gt 0) {
                 $v = $script:HealthSeries[0]
                 if ($script:HealthSeries.Count -gt 1) {
@@ -2327,6 +2339,9 @@ Describe 'Invoke-ClaudishDrainedRestart - an elective restart defers above its c
         $script:DrainDeferral.Waited | Should -Be 4
         # #1321: nothing was cut, so the count the watchdog journals stays unset
         $script:DrainCutClients | Should -BeNullOrEmpty
+        # #1321 (CR): nothing restarted, so the success flag the watchdog keys
+        # "performed" on is not set
+        $script:DrainPerformed | Should -BeFalse
     }
 
     It 'quietest AT the cap: the path of today, the restart fires (pin 2)' {
@@ -2344,6 +2359,13 @@ Describe 'Invoke-ClaudishDrainedRestart - an elective restart defers above its c
         # #1321: the count is taken at the DECISION INSTANT (12 here), for the
         # watchdog's journal - never at the restart, by which time it may differ
         $script:DrainCutClients | Should -Be 12
+        # #1321 (CR): the restart happened - the one state the watchdog journals
+        # as "performed"
+        $script:DrainPerformed | Should -BeTrue
+        # ... and the record is the drain's own terminal line, kept whole.
+        $m = [regex]::Match($log, '(?m)^.*OUTCOME (\w+) \((.*)\)\s*$')
+        $m.Success | Should -BeTrue
+        $script:DrainOutcome | Should -Be ("{0}: {1}" -f $m.Groups[1].Value, $m.Groups[2].Value)
     }
 
     It 'a client awaiting its first byte is a client the restart would cut: streams under the cap, total above it -> deferred (#1262 carried over)' {
@@ -2440,6 +2462,85 @@ Describe 'Invoke-ClaudishDrainedRestart - an elective restart defers above its c
         $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1291-stale' -ProbeClaudishHome $script:ProbeHome1291 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -RelaxSec 4 -PollSec 1 -MaxCut 12
         $r | Should -BeTrue
         $script:DrainDeferral | Should -BeNullOrEmpty
+    }
+
+    It 'a restart the CLI refuses: no deferral, the success flag stays unset, and the terminal line names the cause (#1321 CR)' {
+        # The coordinator's probe of the #1332 first head: `docker restart` exit
+        # 1 on a plain restart. The watchdog used to journal this "performed" -
+        # its branch was keyed on "no deferral" alone.
+        Reset-DrainFixture1291
+        Set-Series1291Twelve
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'restart_exit.txt'), "1", (New-Object System.Text.ASCIIEncoding))
+        $script:DrainPerformed = 'stale - a previous call'
+        $script:DrainOutcome = 'stale - a previous call'
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1321-refused' -ProbeClaudishHome $script:ProbeHome1291 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -RelaxSec 4 -PollSec 1 -MaxCut 12
+        $r | Should -BeFalse
+        Get-CallsText | Should -Match '(?m)^restart -t 120 claudish-proxy'
+        $log = Get-DrainLogText
+        ([regex]::Matches($log, 'OUTCOME')).Count | Should -Be 1
+        $log | Should -Match 'OUTCOME failed \(pin-1321-refused'
+        # Not a deferral: the decision WAS taken, the gesture is what failed.
+        $script:DrainDeferral | Should -BeNullOrEmpty
+        # The count is still the decision instant's - the watchdog must not read
+        # it as a clean restart that never took place.
+        $script:DrainCutClients | Should -Be 12
+        # #1321 (CR): cleared on entry, never set by a failed run.
+        $script:DrainPerformed | Should -BeFalse
+        # ... and the cause is the drain's own terminal line, kept whole.
+        $m = [regex]::Match($log, '(?m)^.*OUTCOME (\w+) \((.*)\)\s*$')
+        $m.Success | Should -BeTrue
+        $m.Groups[1].Value | Should -Be 'failed'
+        $script:DrainOutcome | Should -Be ("{0}: {1}" -f $m.Groups[1].Value, $m.Groups[2].Value)
+        $script:DrainOutcome | Should -Match 'docker restart exit 1'
+    }
+
+    It 'the shape the review measured: no /health signal, cap off, the CLI refuses - failed with its cause, no count, no deferral (#1321 CR)' {
+        Reset-DrainFixture1291
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'restart_exit.txt'), "1", (New-Object System.Text.ASCIIEncoding))
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1321-probe' -ProbeClaudishHome $script:ProbeHome1291 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -PollSec 1
+        $r | Should -BeFalse
+        Get-CallsText | Should -Match '(?m)^restart -t 120 claudish-proxy'
+        (Get-DrainLogText) | Should -Match 'OUTCOME failed \(pin-1321-probe: docker restart exit 1\)'
+        # The review's own readings: deferral=NULL, cutClients=NULL. On the
+        # first head the watchdog turned exactly this state into "performed ...
+        # clients_cut=unknown (no /health signal)".
+        $script:DrainDeferral | Should -BeNullOrEmpty
+        $script:DrainCutClients | Should -BeNullOrEmpty
+        $script:DrainPerformed | Should -BeFalse
+        $script:DrainOutcome | Should -Be 'failed: pin-1321-probe: docker restart exit 1'
+    }
+
+    It 'an exception before the decision instant: failed by name, the success flag unset, no count (#1321 CR)' {
+        Reset-DrainFixture1291
+        $script:HealthSeries = @('throw')
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1321-explodes' -ProbeClaudishHome $script:ProbeHome1291 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -PollSec 1
+        $r | Should -BeFalse
+        Get-CallsText | Should -Not -Match '(?m)^restart'
+        $log = Get-DrainLogText
+        ([regex]::Matches($log, 'OUTCOME')).Count | Should -Be 1
+        $log | Should -Match 'OUTCOME exception \(pin-1321-explodes: InvalidOperationException\)'
+        $script:DrainDeferral | Should -BeNullOrEmpty
+        $script:DrainCutClients | Should -BeNullOrEmpty
+        $script:DrainPerformed | Should -BeFalse
+        $script:DrainOutcome | Should -Be 'exception: pin-1321-explodes: InvalidOperationException'
+    }
+
+    It 'the three caller-facing states are cleared on EVERY entry, so no caller reads a previous run (#1321 CR)' {
+        Reset-DrainFixture1291
+        Set-Series1291Twelve
+        $script:DrainPerformed = $true
+        $script:DrainOutcome = 'success: stale'
+        $script:DrainCutClients = 99
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1321-stale2' -ProbeClaudishHome $script:ProbeHome1291 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -RelaxSec 4 -PollSec 1 -MaxCut 10
+        $r | Should -BeFalse
+        $script:DrainPerformed | Should -BeFalse
+        $script:DrainCutClients | Should -BeNullOrEmpty
+        # A deferral writes a terminal line too: the cause follows the run.
+        $script:DrainOutcome | Should -Match '^deferred: pin-1321-stale2'
     }
 }
 

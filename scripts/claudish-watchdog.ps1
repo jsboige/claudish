@@ -122,12 +122,12 @@ function Write-Log($msg) {
 # so it cannot post: the worker cycle relays this journal
 # (scripts/relay-journal.ps1, from a byte watermark). The watchdog only
 # writes here; it never reads the journal back. One line, tab-separated:
-#   <UTC timestamp>  <performed|deferred>  uptime_h=<n>  <detail>  reason=<text>
+#   <UTC timestamp>  <performed|deferred|failed>  uptime_h=<n>  <detail>  reason=<text>
 # A write failure never stops the watchdog: one line in watchdog.log, and the
 # cycle goes on (hang detection must not go dark over a journal).
 function Write-ProactiveJournal {
     param(
-        [Parameter(Mandatory = $true)][ValidateSet("performed", "deferred")][string]$Outcome,
+        [Parameter(Mandatory = $true)][ValidateSet("performed", "deferred", "failed")][string]$Outcome,
         [Parameter(Mandatory = $true)][string]$Reason,
         [Parameter(Mandatory = $true)][double]$UptimeHours,
         [string]$Detail = ""
@@ -338,6 +338,7 @@ $StateFile = "$ClaudishHome\watchdog-state.json"
 # Write-Log, so the line must land in this script's own journal (the
 # sandbox home under test, watchdog.log under the SYSTEM task), never in
 # the drain journal the dot-source left behind.
+#1291 - the elective restart's cap, resolved once the reader exists.
 $ProactiveMaxCut = Get-ProactiveMaxCut -Raw $ProactiveMaxCutRaw
 if ($ProactiveMaxCut.Source -eq 'invalid') {
     Write-Log "PROACTIVE-MAX-CUT: unreadable CLAUDISH_PROACTIVE_MAX_CUT - using the default of $($ProactiveMaxCut.Value)"
@@ -1221,10 +1222,13 @@ if ($uptimeHours -ge $ProactiveRestartHours) {
             Write-Log "PROACTIVE-DEFERRED: uptime ${uptimeHours}h — the restart would cut $cut, above the cap of $($d.Cap) ($($d.Waited)s waited, quietest seen $quietest) — nothing restarted (a healthy proxy is not an emergency); the next cycle inside the quiet window tries again"
             Write-ProactiveJournal -Outcome "deferred" -Reason $proactiveReason -UptimeHours $uptimeHours `
                 -Detail "deferred above cap $($d.Cap); would_cut=$wouldCut; waited_s=$($d.Waited)"
-        } else {
+        } elseif ($script:DrainPerformed) {
             # #1321 - what the restart cut, read at the drain's decision instant
             # ($script:DrainCutClients, set by the drain, $null without a
-            # /health signal). Recorded only for a restart that happened.
+            # /health signal). Recorded only for a restart that happened: the
+            # drain sets $script:DrainPerformed on its one success return. The
+            # first head keyed this branch on "no deferral" alone, so a restart
+            # the CLI refused was journaled "performed" (coordinator review).
             $cutField = if ($null -ne $script:DrainCutClients) { "$($script:DrainCutClients)" } else { "unknown (no /health signal)" }
             Write-ProactiveJournal -Outcome "performed" -Reason $proactiveReason -UptimeHours $uptimeHours `
                 -Detail "clients_cut=$cutField; cap=$($ProactiveMaxCut.Value)"
@@ -1234,6 +1238,17 @@ if ($uptimeHours -ge $ProactiveRestartHours) {
             # No engine-FATAL reset here: the early reset on the running path
             # already cleared it — the engine answered all cycle (#618 review).
             exit $(if ($result.Ok) { 0 } else { 1 })
+        } else {
+            # #1321 (CR) - neither deferred nor performed: the restart did NOT
+            # happen. Named by the drain's own terminal line, never by the
+            # /health signal (an exception before the decision instant is not
+            # "no signal"). The cycle goes on to the streaming test below, as on
+            # a deferral: a container the gesture failed to restart needs hang
+            # detection most.
+            $cause = if ($script:DrainOutcome) { "$($script:DrainOutcome)" } else { "no OUTCOME line from the drain" }
+            $cause = ($cause -replace '[\t\r\n]+', ' ').Trim()
+            Write-Log "PROACTIVE-FAILED: uptime ${uptimeHours}h - the restart neither happened nor was deferred ($cause) - see drain.log; the cycle goes on"
+            Write-ProactiveJournal -Outcome "failed" -Reason $proactiveReason -UptimeHours $uptimeHours -Detail $cause
         }
     }
 }

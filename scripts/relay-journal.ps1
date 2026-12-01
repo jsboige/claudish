@@ -23,11 +23,11 @@
     line is held back until the writer closes it.
 
     For ~/.claudish/proactive-restarts.log, one record per elective restart:
-        <UTC timestamp>  <performed|deferred>  uptime_h=<n>  <detail>  reason=<text>
-    printed as  <tag><TAB><record>, tag INFO for performed, WARN for deferred.
-    With -TagField the tag is derived from any journal whose second
-    tab-separated field is performed/deferred; without it, lines are printed
-    as written under INFO.
+        <UTC timestamp>  <performed|deferred|failed>  uptime_h=<n>  <detail>  reason=<text>
+    printed as  <tag><TAB><record>, tag INFO for performed, WARN for deferred
+    and for failed. With -TagField the tag is derived from any journal whose
+    second tab-separated field is performed/deferred/failed; without it, lines
+    are printed as written under INFO.
 
     The records go to the OUTPUT stream and the NOTE lines to the host, so a
     caller captures them (`$lines = & scripts/relay-journal.ps1 ...`). A write
@@ -68,6 +68,7 @@ function Get-RelayTag([string]$Record) {
     switch ($fields[1].Trim()) {
         "performed" { return "INFO" }
         "deferred" { return "WARN" }
+        "failed" { return "WARN" }
         default { return "WARN" }
     }
 }
