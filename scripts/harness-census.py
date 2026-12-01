@@ -11,6 +11,12 @@ a table axis -- lib/cwd_lane.py).
     python -I scripts/harness-census.py <capture_dir> [--since=2026-11-30T06]
         [--until=2026-11-30T14] [--per-machine=250] [--json]
 
+Run it ON THE HUB, against its own disk. Listing the window opens every
+capture in it (first 2 000 bytes) to read its machine, before any sampling.
+Over UNC that cost ~0.11 s per capture from ai-01 (30/11, merge note on
+#1318): an 8 h working-day window (~14 k captures) takes ~25 min there,
+against seconds on the hub.
+
 This is the "before/after" instrument of the slimming campaign: a child issue
 of #1316 closes on a census run over the SAME window shape (06:00 -> 14:00Z,
 working day), never on a lane's announcement or an on-disk size.
@@ -94,15 +100,20 @@ def carriers(body):
     return seen
 
 
-def owner_of(path):
-    """(owner, tail) -- the table axis of a carrier file, never its full path."""
+def owner_of(path, lane=None):
+    """(owner, tail) -- the table axis of a carrier file, never its full path.
+
+    A MEMORY.md is named by the request's lane (`lane_key`, the cwd basename),
+    never by its project directory: that directory encodes the workspace's
+    full path, and a workspace under a home folder encodes the user's name
+    (`C--Users-<name>-...`) -- follow-up of #1318.
+    """
     p = path.replace("\\", "/")
     low = p.lower()
     segs = p.split("/")
     lsegs = [s.lower() for s in segs]
     if "/.claude/projects/" in low and low.endswith("/memory/memory.md"):
-        i = lsegs.index("projects")
-        return "memory", segs[i + 1] + "/MEMORY.md"
+        return "memory", (lane or "?") + "/MEMORY.md"
     if GLOBAL_RE.match(low):
         i = lsegs.index(".claude")
         return "global", "/".join(segs[i:])
@@ -193,7 +204,7 @@ def census(cdir, since, until, per):
             if seen:
                 lane_bundle[key].append(sum(seen.values()))
             for path, size in seen.items():
-                ow = owner_of(path)
+                ow = owner_of(path, key[1])
                 f_sizes[ow].append(size)
                 f_lanes[ow].add(f"{mach.replace('myia-', '')}:{key[1]}")
                 f_pop[ow] += scale
