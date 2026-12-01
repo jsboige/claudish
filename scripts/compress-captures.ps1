@@ -165,6 +165,7 @@ param(
   # Bound on one ingestion, in seconds. A nightly increment is one new day plus
   # the loose current day (about a minute); past the bound the child is killed
   # and the night goes on. Known days are skipped, so the next run resumes.
+  # A value the wait refuses (negative) is a WARN, never a failed night.
   [int]$LaneSeriesTimeoutSec = 1800,
   # Interpreter for lane-matrix.py; empty = the first `python` on PATH.
   [string]$LaneSeriesPython = ""
@@ -299,27 +300,38 @@ function Invoke-LaneSeriesIngest([string]$Store, [string]$ArchivesDir, [string]$
   $t0 = Get-Date
   try { $p = [System.Diagnostics.Process]::Start($psi) }
   catch { Log ("WARN  LANE-SERIES failed to start ({0}): {1}" -f $PythonExe, $_.Exception.Message); return }
-  # Both streams drained asynchronously: a child that fills one pipe while we
-  # wait on the other would otherwise deadlock until the bound.
-  $outTask = $p.StandardOutput.ReadToEndAsync()
-  $errTask = $p.StandardError.ReadToEndAsync()
-  if (-not $p.WaitForExit($TimeoutSec * 1000)) {
-    # Tree kill: under the cmd.exe route the interpreter is a grandchild, and
-    # PS 5.1's Process.Kill() has no tree form. taskkill /T covers both.
-    try { & taskkill.exe /T /F /PID $p.Id 2>&1 | Out-Null } catch {}
-    try { if (-not $p.HasExited) { $p.Kill() } } catch {}
-    Log ("WARN  LANE-SERIES timed out after {0} s -> killed (not counted in errors=; known days are skipped, the next run resumes)" -f $TimeoutSec)
-    return
+  try {
+    # Both streams drained asynchronously: a child that fills one pipe while we
+    # wait on the other would otherwise deadlock until the bound.
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $errTask = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+      # Tree kill: under the cmd.exe route the interpreter is a grandchild, and
+      # PS 5.1's Process.Kill() has no tree form. taskkill /T covers both.
+      Stop-LaneSeriesChild $p
+      Log ("WARN  LANE-SERIES timed out after {0} s -> killed (not counted in errors=; known days are skipped, the next run resumes)" -f $TimeoutSec)
+      return
+    }
+    $p.WaitForExit()
+    $secs = [int]((Get-Date) - $t0).TotalSeconds
+    if ($p.ExitCode -eq 0) {
+      $first = @(($outTask.Result -split "`r?`n") | Where-Object { $_ }) | Select-Object -First 1
+      Log ("LANE-SERIES ok ({0} s): {1}" -f $secs, $first)
+    } else {
+      $last = @(($errTask.Result -split "`r?`n") | Where-Object { $_ }) | Select-Object -Last 1
+      Log ("WARN  LANE-SERIES failed rc={0} ({1} s, not counted in errors=): {2}" -f $p.ExitCode, $secs, $last)
+    }
+  } catch {
+    # A throw once the child is running (a timeout WaitForExit refuses, a .NET
+    # failure) must not orphan it: tree kill, then the call site logs it.
+    Stop-LaneSeriesChild $p
+    throw
   }
-  $p.WaitForExit()
-  $secs = [int]((Get-Date) - $t0).TotalSeconds
-  if ($p.ExitCode -eq 0) {
-    $first = @(($outTask.Result -split "`r?`n") | Where-Object { $_ }) | Select-Object -First 1
-    Log ("LANE-SERIES ok ({0} s): {1}" -f $secs, $first)
-  } else {
-    $last = @(($errTask.Result -split "`r?`n") | Where-Object { $_ }) | Select-Object -Last 1
-    Log ("WARN  LANE-SERIES failed rc={0} ({1} s, not counted in errors=): {2}" -f $p.ExitCode, $secs, $last)
-  }
+}
+
+function Stop-LaneSeriesChild([System.Diagnostics.Process]$Child) {
+  try { if (-not $Child.HasExited) { & taskkill.exe /T /F /PID $Child.Id 2>&1 | Out-Null } } catch {}
+  try { if (-not $Child.HasExited) { $Child.Kill() } } catch {}
 }
 
 # --- Q85 / #1095 review: an unset Drive root must COUNT, not vanish ----------
@@ -959,9 +971,17 @@ if ($LaneSeriesStore) {
   if (-not ($GDriveDir -and (Test-Path -LiteralPath $GDriveDir))) {
     Log "WARN  LANE-SERIES skipped: off-site dir unset or not mounted (the series reads every producer's archives there)"
   } elseif ($PSCmdlet.ShouldProcess($LaneSeriesStore, 'lane-series ingest (lane-matrix.py)')) {
-    Invoke-LaneSeriesIngest -Store $LaneSeriesStore -ArchivesDir $GDriveDir -LooseDir $CaptureDir `
-      -LooseDate ((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')) `
-      -TimeoutSec $LaneSeriesTimeoutSec -PythonExe $LaneSeriesPython
+    # An opt-in feeder never changes the outcome of the night it rides on: the
+    # script runs under ErrorAction Stop, so any throw inside the ingestion (a
+    # -LaneSeriesTimeoutSec that WaitForExit refuses, a .NET failure) would end
+    # the night before its SUMMARY and change its exit code. One WARN instead.
+    try {
+      Invoke-LaneSeriesIngest -Store $LaneSeriesStore -ArchivesDir $GDriveDir -LooseDir $CaptureDir `
+        -LooseDate ((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')) `
+        -TimeoutSec $LaneSeriesTimeoutSec -PythonExe $LaneSeriesPython
+    } catch {
+      Log ("WARN  LANE-SERIES failed (not counted in errors=): {0}" -f $_.Exception.Message)
+    }
   }
 }
 

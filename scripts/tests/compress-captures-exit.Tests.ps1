@@ -455,6 +455,39 @@ Describe 'compress-captures lane-series ingestion (#1337)' {
         $sw.Elapsed.TotalSeconds | Should -BeLessThan 25
     }
 
+    It 'a throw inside the ingestion is one WARN: the night still prints its SUMMARY, exit unchanged (#1349 review)' {
+        # A negative bound makes Process.WaitForExit throw on both interpreters
+        # (no test hook in production code). The script runs under
+        # ErrorAction Stop: without the call-site catch, the night dies here,
+        # before SUMMARY and END, with a nonzero exit.
+        $s = New-LsSandbox 'throw'
+        $py = New-FakePython -Dir $s.Root -ArgFile $s.ArgFile -Rc 0
+        $rc = Invoke-LsCompaction $s @('-GDriveDir', $s.Gd, '-LaneSeriesStore', $s.Store, '-LaneSeriesPython', $py, '-LaneSeriesTimeoutSec', '-5')
+        $log = Get-Content -LiteralPath $s.Out -Raw
+        $log | Should -Match 'WARN  LANE-SERIES failed \(not counted in errors=\): '
+        $log | Should -Match 'SUMMARY: 1 day\(s\)'
+        $log | Should -Match 'END \(errors=0\)'
+        $rc | Should -Be 0
+    }
+
+    It 'a throw once the child runs does not orphan it (tree kill before the WARN)' {
+        $s = New-LsSandbox 'orphan'
+        $py = New-FakePython -Dir $s.Root -ArgFile $s.ArgFile -Rc 0 -Hang
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $rc = Invoke-LsCompaction $s @('-GDriveDir', $s.Gd, '-LaneSeriesStore', $s.Store, '-LaneSeriesPython', $py, '-LaneSeriesTimeoutSec', '-5')
+        $sw.Stop()
+        $rc | Should -Be 0
+        # An orphan inherits the night's output handle, so the run only returns
+        # once it dies on its own (~29 s, measured with the kill removed): the
+        # bound is the pin. The process scan below is a second witness.
+        $sw.Elapsed.TotalSeconds | Should -BeLessThan 20
+        # The fake runs as `cmd.exe /c "<sandbox>\fakepython.cmd" ...` and
+        # sleeps ~29 s: a survivor carries the sandbox path on its command line.
+        $needle = $s.Root
+        $alive = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($needle) })
+        $alive.Count | Should -Be 0
+    }
+
     It 'skips with a WARN when no off-site dir is available -- never falls back to the local ArchiveDir' {
         $s = New-LsSandbox 'nooffsite'
         $py = New-FakePython -Dir $s.Root -ArgFile $s.ArgFile -Rc 0
