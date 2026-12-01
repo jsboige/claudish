@@ -28,12 +28,22 @@ BeforeAll {
     $script:RelayPath = (Resolve-Path (Join-Path $PSScriptRoot '..\relay-journal.ps1')).Path
     $script:JournalName = 'proactive-restarts.log'
 
+    # Line endings are normalised at every read of the watchdog: the anchors
+    # below slice the source on LF, and a CRLF checkout (a Windows CI runner)
+    # never finds them. Head 4f82ac642 in CI: 44 passed / 3 failed, the three
+    # tests that rebuild the first head; the same three on a CRLF copy here.
+    function Read-WatchdogSource([string]$Path) {
+        (Get-Content -LiteralPath $Path -Raw) -replace "`r`n", "`n"
+    }
+
     # #1321 CR - the first head of the PR, REBUILT from the current script: the
     # "performed" branch keyed on "no deferral" alone, and no "failed" branch.
     # Two controls run it (the AST guard and the behavioural pin): each must go
     # red on it, or it could not have caught the defect the review measured.
     # Keyed on code, on purpose: a comment may be rewritten, a branch may not.
     function Get-FirstHeadSource([string]$Source) {
+        # Whatever line endings the caller read the source with, the anchors are LF.
+        $Source = $Source -replace "`r`n", "`n"
         $head = '        } elseif ($script:DrainPerformed) {'
         $call = $Source.IndexOf('            Write-ProactiveJournal -Outcome "failed"')
         $branchElse = "`n        } else {`n"
@@ -227,7 +237,7 @@ Describe 'Main wiring AST guard - the proactive restart journals all three outco
         function Remove-JournalCall([string]$Outcome) {
             # The real script minus the journal call of ONE outcome (it spans
             # two lines: the call and its -Detail continuation).
-            $src = Get-Content -LiteralPath $script:WatchdogPath -Raw
+            $src = Read-WatchdogSource $script:WatchdogPath
             $needle = "            Write-ProactiveJournal -Outcome `"$Outcome`""
             $start = $src.IndexOf($needle)
             if ($start -lt 0) { throw "call not found for $Outcome" }
@@ -266,7 +276,7 @@ Describe 'Main wiring AST guard - the proactive restart journals all three outco
     }
 
     It 'positive control: a journal call placed outside the deferral test is flagged' {
-        $src = Get-Content -LiteralPath $script:WatchdogPath -Raw
+        $src = Read-WatchdogSource $script:WatchdogPath
         $at = $src.IndexOf('        if ($script:DrainDeferral) {')
         $at | Should -BeGreaterThan 0
         # Placed in the enclosing else (the quiet-window branch), where a
@@ -278,7 +288,7 @@ Describe 'Main wiring AST guard - the proactive restart journals all three outco
     }
 
     It 'positive control: the outcomes swapped are flagged' {
-        $src = Get-Content -LiteralPath $script:WatchdogPath -Raw
+        $src = Read-WatchdogSource $script:WatchdogPath
         $a = $src.IndexOf('            Write-ProactiveJournal -Outcome "deferred"')
         $b = $src.IndexOf('            Write-ProactiveJournal -Outcome "performed"')
         $c = $src.IndexOf('            Write-ProactiveJournal -Outcome "failed"')
@@ -297,7 +307,7 @@ Describe 'Main wiring AST guard - the proactive restart journals all three outco
     }
 
     It 'positive control: the performed branch NOT keyed on the success flag is flagged (the first-head defect)' {
-        $src = Get-Content -LiteralPath $script:WatchdogPath -Raw
+        $src = Read-WatchdogSource $script:WatchdogPath
         $head = '        } elseif ($script:DrainPerformed) {'
         $src.Contains($head) | Should -BeTrue
         # The condition is dropped: the branch fires on "no deferral" again.
@@ -310,7 +320,7 @@ Describe 'Main wiring AST guard - the proactive restart journals all three outco
     }
 
     It 'positive control: the first head itself, rebuilt (performed on no deferral alone, no failed branch) is flagged' {
-        $firstHead = Get-FirstHeadSource (Get-Content -LiteralPath $script:WatchdogPath -Raw)
+        $firstHead = Get-FirstHeadSource (Read-WatchdogSource $script:WatchdogPath)
         $calls = @(Find-ProactiveJournalCalls (Parse-Source $firstHead))
         (@($calls | Where-Object { $_.Outcome -eq 'performed' }).Count) | Should -Be 1
         $problems = @(Test-ProactiveJournalWiring (Parse-Source $firstHead))
@@ -327,7 +337,7 @@ Describe 'Main wiring AST guard - the proactive restart journals all three outco
     }
 
     It 'the journal names the same restart as the drain: one reason string, used by the call and the records' {
-        $src = Get-Content -LiteralPath $script:WatchdogPath -Raw
+        $src = Read-WatchdogSource $script:WatchdogPath
         ([regex]::Matches($src, [regex]::Escape('"proactive uptime ${uptimeHours}h"'))).Count | Should -Be 2   # the assignment, and the call the #1291 pin reads
         $assign = $src.IndexOf('$proactiveReason = "proactive uptime ${uptimeHours}h"')
         $call = $src.IndexOf('-Reason "proactive uptime ${uptimeHours}h"')
@@ -337,7 +347,7 @@ Describe 'Main wiring AST guard - the proactive restart journals all three outco
     }
 
     It 'a deferral line keeps a quietest of 0 (a reading is not "no reading" - the #1298 merge nit)' {
-        $src = Get-Content -LiteralPath $script:WatchdogPath -Raw
+        $src = Read-WatchdogSource $script:WatchdogPath
         $old = [regex]::Matches($src, 'if \(\$d\.Quietest\)').Count
         if ($old -gt 0) {
             # The pre-#1321 form, evaluated on the two readings it confuses.
@@ -385,6 +395,8 @@ Describe 'Main wiring, run - a refused restart is journaled failed, never perfor
         $script:WdRunPath = (Resolve-Path (Join-Path $PSScriptRoot '..\claudish-watchdog.ps1')).Path
 
         function Get-ProactiveSlice([string]$Source) {
+            # Whatever line endings the caller read the source with, the slice is LF.
+            $Source = $Source -replace "`r`n", "`n"
             $start = $Source.IndexOf('        $cutNote = if ($ProactiveMaxCut.Value -gt 0)')
             if ($start -lt 0) { throw 'the proactive branch (its $cutNote line) was not found in claudish-watchdog.ps1' }
             # The branch ends where Step 4 begins. Its last two closers shut
@@ -399,7 +411,7 @@ Describe 'Main wiring, run - a refused restart is journaled failed, never perfor
             }
             return $slice.Replace($exitLine, 'return') + "`n" + '$script:CycleWentOn = $true'
         }
-        $script:ProactiveSlice = Get-ProactiveSlice (Get-Content -LiteralPath $script:WdRunPath -Raw)
+        $script:ProactiveSlice = Get-ProactiveSlice (Read-WatchdogSource $script:WdRunPath)
 
         # Runs the REAL branch. The script is dot-sourced into this function's
         # own scope: the `Write-Log` and `Write-ProactiveJournal` the branch
@@ -584,7 +596,7 @@ Describe 'Main wiring, run - a refused restart is journaled failed, never perfor
         # run, two sources, two records. Should it ever fail, the pin above
         # has stopped discriminating - or the rebuilt first head is no longer
         # the first head (Get-FirstHeadSource throws before that can be silent).
-        $firstHead = Get-FirstHeadSource (Get-Content -LiteralPath $script:WdRunPath -Raw)
+        $firstHead = Get-FirstHeadSource (Read-WatchdogSource $script:WdRunPath)
         Invoke-ProactiveRun -SandboxHome $script:RunHome -Outcome 'failed: docker restart exit 1' -Slice (Get-ProactiveSlice $firstHead)
         $records = @(Get-RunRecords $script:RunJournal)
         $records.Count | Should -Be 1
@@ -596,7 +608,7 @@ Describe 'Main wiring, run - a refused restart is journaled failed, never perfor
 
     It 'control: on the first head, the shape the review measured (no /health signal, restart refused) reads performed - unknown (no /health signal)' {
         # The defect again, on the mutant: the review's own reading, rebuilt.
-        $firstHead = Get-FirstHeadSource (Get-Content -LiteralPath $script:WdRunPath -Raw)
+        $firstHead = Get-FirstHeadSource (Read-WatchdogSource $script:WdRunPath)
         Invoke-ProactiveRun -SandboxHome $script:RunHome -Outcome 'failed: docker restart exit 1' -CutCount $null -Slice (Get-ProactiveSlice $firstHead)
         $records = @(Get-RunRecords $script:RunJournal)
         $records.Count | Should -Be 1
@@ -604,6 +616,17 @@ Describe 'Main wiring, run - a refused restart is journaled failed, never perfor
         $records[0][3] | Should -Be 'clients_cut=unknown (no /health signal); cap=10'
         $log = Get-Content -LiteralPath $script:RunLog -Raw
         $log | Should -Not -Match 'PROACTIVE-FAILED'
+    }
+
+    It 'line endings: a CRLF checkout of the watchdog (a Windows CI runner) rebuilds the same first head and cuts the same slice as the LF one' {
+        # Read-WatchdogSource gives every test the LF shape; this one hands the
+        # raw CRLF shape to both readers, as a caller that skipped it would.
+        $lf = Read-WatchdogSource $script:WdRunPath
+        $crlf = $lf -replace '(?<!\r)\n', "`r`n"
+        $lf.Contains("`r") | Should -BeFalse
+        $crlf.Contains("`r`n") | Should -BeTrue
+        [string]::Equals((Get-FirstHeadSource $crlf), (Get-FirstHeadSource $lf), [StringComparison]::Ordinal) | Should -BeTrue
+        [string]::Equals((Get-ProactiveSlice $crlf), (Get-ProactiveSlice $lf), [StringComparison]::Ordinal) | Should -BeTrue
     }
 }
 
