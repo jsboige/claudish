@@ -162,6 +162,16 @@ Describe 'runner hermeticity (#1166)' {
         $src | Should -Match 'finally'
     }
 
+    It 'both runners reset CLAUDISH_LANE_SERIES_STORE (#1337 source pin)' {
+        # The var arms compress-captures' lane-series ingestion; armed on the
+        # hub seat, any suite calling the script unpinned would write sandbox
+        # days into the REAL store.
+        foreach ($r in @($script:Wrapper, $script:Runner51)) {
+            $src = Get-Content -LiteralPath $r -Raw
+            $src | Should -Match "seatEnv = @\([^)]*'CLAUDISH_LANE_SERIES_STORE'"
+        }
+    }
+
     It 'run-pester51.ps1 CLEARS the armed root in a real 5.1 child and RESTORES it (behavioural, #1167 review)' {
         # Coordinator CR c.7093151774: the source pin above lets a mutant
         # that NAMES the variables but no longer clears them pass (mutation

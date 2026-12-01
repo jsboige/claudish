@@ -291,3 +291,178 @@ Describe 'compress-captures exit code (#1013 g7)' {
         }
     }
 }
+
+Describe 'compress-captures lane-series ingestion (#1337)' {
+    # The night ends with one lane-matrix.py run when -LaneSeriesStore (or
+    # CLAUDISH_LANE_SERIES_STORE) names the store. Contract pinned here:
+    #   - unset = inert (no LANE-SERIES line at all);
+    #   - every outcome writes ONE LANE-SERIES line, and NONE of them moves
+    #     errors= or the exit code (the archives are what the night owes);
+    #   - the series reads the OFF-SITE dir, never the local ArchiveDir
+    #     (lane-matrix re-ingests a day whenever its producer set changes, so a
+    #     local fallback would replace merged days with an under-count).
+    # The interpreter is a FAKE .cmd that records its argv: no python, no real
+    # 7z, no real store is touched. Sandbox paths carry no spaces.
+    BeforeAll {
+        $script:LsDir = New-Item -ItemType Directory -Path (Join-Path ([System.IO.Path]::GetTempPath()) ("cc-ls-" + [guid]::NewGuid().ToString('N')))
+        $script:LsFake7z = Join-Path $script:LsDir 'fake7z.cmd'
+        $fake7z = @(
+            '@echo off'
+            'setlocal EnableDelayedExpansion'
+            'set "MODE=%~1"'
+            'set "TARGET="'
+            'for %%F in (%*) do ('
+            '  if /i "%%~xF"==".7z" set "TARGET=%%~fF"'
+            ')'
+            'if /i "!MODE!"=="a" goto add'
+            'if /i "!MODE!"=="t" goto test'
+            'exit /b 1'
+            ':add'
+            'if not defined TARGET exit /b 1'
+            'echo fake> "!TARGET!"'
+            'exit /b 0'
+            ':test'
+            'if not defined TARGET exit /b 2'
+            'if not exist "!TARGET!" exit /b 2'
+            'exit /b 0'
+            ''
+        ) -join "`r`n"
+        [System.IO.File]::WriteAllText($script:LsFake7z, $fake7z, (New-Object System.Text.ASCIIEncoding))
+
+        function New-LsSandbox([string]$Name) {
+            $root = Join-Path $script:LsDir ($Name + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+            $s = [pscustomobject]@{
+                Root = $root
+                Cap = Join-Path $root 'captures'
+                Arch = Join-Path $root 'arch'
+                Gd = Join-Path $root 'gdrive'
+                Store = Join-Path $root 'series.sqlite'
+                ArgFile = Join-Path $root 'py-argv.txt'
+                Out = Join-Path $root 'run.out'
+            }
+            New-Item -ItemType Directory -Force -Path $s.Cap, $s.Arch, $s.Gd | Out-Null
+            # One completed past day: the night has real work, so it reaches
+            # the end of the script (the "nothing to do" exits come earlier).
+            [System.IO.File]::WriteAllText((Join-Path $s.Cap 'req-1-1-2026-11-01T00-00-00-000Z-pin.json'), '{}', (New-Object System.Text.UTF8Encoding($false)))
+            return $s
+        }
+
+        function New-FakePython([string]$Dir, [string]$ArgFile, [int]$Rc, [switch]$Hang) {
+            $p = Join-Path $Dir 'fakepython.cmd'
+            $body = @('@echo off', ('echo %*> "{0}"' -f $ArgFile))
+            if ($Hang) { $body += 'ping -n 30 127.0.0.1 >nul' }
+            if ($Rc -eq 0) { $body += 'echo ingested: 1 (fake)' }
+            else { $body += 'echo first-stderr-line 1>&2'; $body += 'echo last-stderr-line 1>&2' }
+            $body += ('exit /b {0}' -f $Rc)
+            [System.IO.File]::WriteAllText($p, (($body + '') -join "`r`n"), (New-Object System.Text.ASCIIEncoding))
+            return $p
+        }
+
+        function Invoke-LsCompaction([pscustomobject]$S, [string[]]$Extra) {
+            $host_ = (Get-Process -Id $PID).Path
+            $argv = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script:CompactionScript,
+                      '-CaptureDir', $S.Cap, '-ArchiveDir', $S.Arch, '-MachineTag', 'pintest',
+                      '-KeepDays', '1', '-ShaCheckCount', '0', '-SevenZip', $script:LsFake7z,
+                      '-ProgressHeartbeatSec', '0') + $Extra
+            & $host_ @argv *> $S.Out
+            return $LASTEXITCODE
+        }
+    }
+    BeforeEach {
+        # Hermetic: the seat's own store must never be armed in a child.
+        $script:SavedStore = $env:CLAUDISH_LANE_SERIES_STORE
+        $script:SavedRoot = $env:CLAUDISH_GDRIVE_ROOT
+        Remove-Item Env:CLAUDISH_LANE_SERIES_STORE -ErrorAction SilentlyContinue
+        Remove-Item Env:CLAUDISH_GDRIVE_ROOT -ErrorAction SilentlyContinue
+    }
+    AfterEach {
+        if ($null -ne $script:SavedStore) { $env:CLAUDISH_LANE_SERIES_STORE = $script:SavedStore }
+        if ($null -ne $script:SavedRoot) { $env:CLAUDISH_GDRIVE_ROOT = $script:SavedRoot }
+    }
+    AfterAll {
+        Remove-Item -Recurse -Force $script:LsDir -ErrorAction SilentlyContinue
+    }
+
+    It 'is inert when no store is named (no LANE-SERIES line, exit 0)' {
+        $s = New-LsSandbox 'inert'
+        $rc = Invoke-LsCompaction $s @('-GDriveDir', $s.Gd)
+        $log = Get-Content -LiteralPath $s.Out -Raw
+        $log | Should -Match 'END \(errors=0\)'
+        $log | Should -Not -Match 'LANE-SERIES'
+        $rc | Should -Be 0
+    }
+
+    It 'passes the OFF-SITE dir, the capture dir and today (UTC) to lane-matrix.py, and logs ok' {
+        $s = New-LsSandbox 'ok'
+        $py = New-FakePython -Dir $s.Root -ArgFile $s.ArgFile -Rc 0
+        $rc = Invoke-LsCompaction $s @('-GDriveDir', $s.Gd, '-LaneSeriesStore', $s.Store, '-LaneSeriesPython', $py)
+        $log = Get-Content -LiteralPath $s.Out -Raw
+        $log | Should -Match 'LANE-SERIES ok \(\d+ s\): ingested: 1 \(fake\)'
+        $log | Should -Match 'END \(errors=0\)'
+        $rc | Should -Be 0
+        $argvSeen = (Get-Content -LiteralPath $s.ArgFile -Raw).Trim()
+        $today = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
+        $argvSeen | Should -Match ('lane-matrix\.py --store ' + [regex]::Escape($s.Store) + ' ')
+        $argvSeen | Should -Match ('--archives-dir ' + [regex]::Escape($s.Gd) + ' ')
+        $argvSeen | Should -Match ('--loose-dir ' + [regex]::Escape($s.Cap) + ' ')
+        $argvSeen | Should -Match ('--loose-date ' + $today + ' ')
+        $argvSeen | Should -Not -Match ([regex]::Escape($s.Arch))
+    }
+
+    It 'reads the store from CLAUDISH_LANE_SERIES_STORE when the parameter is absent' {
+        $s = New-LsSandbox 'env'
+        $py = New-FakePython -Dir $s.Root -ArgFile $s.ArgFile -Rc 0
+        $env:CLAUDISH_LANE_SERIES_STORE = $s.Store
+        $rc = Invoke-LsCompaction $s @('-GDriveDir', $s.Gd, '-LaneSeriesPython', $py)
+        $log = Get-Content -LiteralPath $s.Out -Raw
+        $log | Should -Match 'LANE-SERIES ok'
+        (Get-Content -LiteralPath $s.ArgFile -Raw) | Should -Match ('--store ' + [regex]::Escape($s.Store) + ' ')
+        $rc | Should -Be 0
+    }
+
+    It 'a failing ingestion is a WARN with its last stderr line, never an error (exit 0)' {
+        $s = New-LsSandbox 'fail'
+        $py = New-FakePython -Dir $s.Root -ArgFile $s.ArgFile -Rc 3
+        $rc = Invoke-LsCompaction $s @('-GDriveDir', $s.Gd, '-LaneSeriesStore', $s.Store, '-LaneSeriesPython', $py)
+        $log = Get-Content -LiteralPath $s.Out -Raw
+        $log | Should -Match 'WARN  LANE-SERIES failed rc=3 \(\d+ s, not counted in errors=\): last-stderr-line'
+        $log | Should -Match 'END \(errors=0\)'
+        $rc | Should -Be 0
+    }
+
+    It 'an interpreter that cannot start is a WARN, never an error (exit 0)' {
+        $s = New-LsSandbox 'nostart'
+        $missing = Join-Path $s.Root 'no-such-python.exe'
+        $rc = Invoke-LsCompaction $s @('-GDriveDir', $s.Gd, '-LaneSeriesStore', $s.Store, '-LaneSeriesPython', $missing)
+        $log = Get-Content -LiteralPath $s.Out -Raw
+        $log | Should -Match 'WARN  LANE-SERIES failed to start'
+        $log | Should -Match 'END \(errors=0\)'
+        $rc | Should -Be 0
+    }
+
+    It 'a hung ingestion is killed at the bound and the night still closes clean' {
+        $s = New-LsSandbox 'hang'
+        $py = New-FakePython -Dir $s.Root -ArgFile $s.ArgFile -Rc 0 -Hang
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $rc = Invoke-LsCompaction $s @('-GDriveDir', $s.Gd, '-LaneSeriesStore', $s.Store, '-LaneSeriesPython', $py, '-LaneSeriesTimeoutSec', '2')
+        $sw.Stop()
+        $log = Get-Content -LiteralPath $s.Out -Raw
+        $log | Should -Match 'WARN  LANE-SERIES timed out after 2 s -> killed'
+        $log | Should -Match 'END \(errors=0\)'
+        $rc | Should -Be 0
+        # The fake sleeps ~29 s: returning well before that proves the kill
+        # (tree kill included -- the interpreter is cmd.exe's grandchild).
+        $sw.Elapsed.TotalSeconds | Should -BeLessThan 25
+    }
+
+    It 'skips with a WARN when no off-site dir is available -- never falls back to the local ArchiveDir' {
+        $s = New-LsSandbox 'nooffsite'
+        $py = New-FakePython -Dir $s.Root -ArgFile $s.ArgFile -Rc 0
+        $rc = Invoke-LsCompaction $s @('-LaneSeriesStore', $s.Store, '-LaneSeriesPython', $py)
+        $log = Get-Content -LiteralPath $s.Out -Raw
+        $log | Should -Match 'WARN  LANE-SERIES skipped: off-site dir unset or not mounted'
+        $log | Should -Match 'END \(errors=0\)'
+        $rc | Should -Be 0
+        (Test-Path -LiteralPath $s.ArgFile) | Should -BeFalse
+    }
+}
