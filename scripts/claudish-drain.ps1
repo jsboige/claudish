@@ -872,6 +872,25 @@ function Get-DrainFreezeProxyState {
     }
 }
 
+function Get-ProactiveMaxCut {
+    <#
+        #1291 - the elective restart's cap, from CLAUDISH_PROACTIVE_MAX_CUT.
+        Returns Value (int) and Source ('env' | 'default' | 'invalid').
+        Unset or blank -> the default. 0 -> 0, the kill switch: no cap, the
+        behaviour before #1291. Anything that is not a non-negative integer
+        ('1O', '-3', 'ten') -> the default, said as invalid so the caller can
+        log it - a typo must not silently raise or lower what a night may cut.
+        Pure: no environment, no log.
+    #>
+    param([string]$Raw, [int]$Default = 10)
+    if ([string]::IsNullOrWhiteSpace($Raw)) { return [pscustomobject]@{ Value = $Default; Source = 'default' } }
+    $n = 0
+    if ([int]::TryParse($Raw.Trim(), [ref]$n) -and $n -ge 0) {
+        return [pscustomobject]@{ Value = $n; Source = 'env' }
+    }
+    return [pscustomobject]@{ Value = $Default; Source = 'invalid' }
+}
+
 function Invoke-ClaudishDrainedRestartImpl {
     <#
         Restarts the container at the quietest moment it can find.
@@ -931,7 +950,16 @@ function Invoke-ClaudishDrainedRestartImpl {
         [string]$FailoverTickCollectorPath = $DrainFailoverTickCollector,
         # #368 — hard bound on the tick: the drain must never wait on a
         # wedged collector invocation. Tests shrink it to prove the kill.
-        [int]$FailoverTickTimeoutSec = 120
+        [int]$FailoverTickTimeoutSec = 120,
+        # #1291 - cap on what an ELECTIVE restart may cut: the clients in
+        # flight at the decision instant (streams + clients awaiting their
+        # first byte). Above it, nothing is restarted: the function returns
+        # $false, writes one OUTCOME "deferred" and leaves the detail in
+        # $script:DrainDeferral for the caller to name. 0 (the default - so
+        # for every caller that does not pass it) = no cap, the behaviour
+        # before #1291. No /health signal also defers: an elective restart
+        # does not cut an unknown number of clients.
+        [int]$MaxCut = 0
     )
 
     # --env-file guard (incident 2026-09-07, EISDIR aftermath): docker compose
@@ -1137,6 +1165,15 @@ function Invoke-ClaudishDrainedRestartImpl {
     # #1295 — the read walks every door (the watchdog's ordered list): only a
     # list that is silent from end to end is "no signal".
     $health = Get-ClaudishProxyHealthFromDoors -Doors $probeDoors
+    if ($null -eq $health -and $MaxCut -gt 0) {
+        # #1291 - no counter at all. Uncapped, this is the undrained restart
+        # below; capped, the number that would be cut is unknown, and
+        # "unknown" is not "below the cap".
+        $script:DrainDeferral = [pscustomobject]@{ NoSignal = $true; Streams = 0; Pending = 0; Quietest = $null; Cap = $MaxCut; Waited = 0 }
+        Write-DrainLog "RESTART DEFERRED ($Reason): no activeStreams signal from any door ($($probeDoors -join ', ')) for container '$Container' - an elective restart does not cut an unknown number of clients (cap $MaxCut, #1291) - nothing restarted"
+        Write-DrainOutcome "deferred" "${Reason}: no /health signal, cap $MaxCut - nothing restarted"
+        return $false
+    }
     if ($null -eq $health) {
         Write-DrainLog "RESTART ($Reason): no activeStreams signal from any door ($($probeDoors -join ', ')) for container '$Container' (wrong port? proxy down? image predates #37?) — restarting without drain"
     } else {
@@ -1180,6 +1217,15 @@ function Invoke-ClaudishDrainedRestartImpl {
             $sinceRelax += $PollSec
             $health = Get-ClaudishProxyHealthFromDoors -Doors $probeDoors
             if ($null -eq $health) {
+                if ($MaxCut -gt 0) {
+                    # #1291 - the counter went away mid-drain. Same rule as
+                    # the first read: an elective restart cuts nothing it
+                    # cannot count.
+                    $script:DrainDeferral = [pscustomobject]@{ NoSignal = $true; Streams = 0; Pending = 0; Quietest = $seenMin; Cap = $MaxCut; Waited = $waited }
+                    Write-DrainLog "RESTART DEFERRED ($Reason): lost the activeStreams signal after ${waited}s - an elective restart does not cut an unknown number of clients (cap $MaxCut, #1291) - nothing restarted"
+                    Write-DrainOutcome "deferred" "${Reason}: /health signal lost after ${waited}s, cap $MaxCut - nothing restarted"
+                    return $false
+                }
                 Write-DrainLog "RESTART ($Reason): lost the activeStreams signal after ${waited}s — every door silent ($($probeDoors -join ', ')) — proceeding"
                 $active = $null
                 break
@@ -1224,6 +1270,21 @@ function Invoke-ClaudishDrainedRestartImpl {
         $servedBy = ''
         if ($null -ne $health -and $null -ne $health.PSObject.Properties['Door']) {
             $servedBy = " via $($health.Door)"
+        }
+        $cutTotal = 0
+        if ($null -ne $active) { $cutTotal = [int]$active + [int]$pending }
+        if ($MaxCut -gt 0 -and $cutTotal -gt $MaxCut) {
+            # #1291 - the give-up rule accepts cutting clients; an ELECTIVE
+            # restart has no reason to. Measured on what THIS restart would
+            # cut at the decision instant, not on the quietest sample: the
+            # relaxed target may sit above it. Nothing is stopped - the caller
+            # decides what a deferral means for it.
+            $script:DrainDeferral = [pscustomobject]@{ NoSignal = $false; Streams = [int]$active; Pending = [int]$pending; Quietest = $seenMin; Cap = $MaxCut; Waited = $waited }
+            $pendingCut = ''
+            if ([int]$pending -gt 0) { $pendingCut = " + $pending client(s) awaiting their first byte" }
+            Write-DrainLog "RESTART DEFERRED ($Reason): waited ${waited}s, $active stream(s)$pendingCut in flight - above the cap of $MaxCut (#1291) - nothing restarted (quietest seen: $seenMin)"
+            Write-DrainOutcome "deferred" "${Reason}: would cut $cutTotal client(s), cap $MaxCut - nothing restarted"
+            return $false
         }
         if ($null -eq $active) {
             # signal lost mid-drain; already logged
@@ -1447,8 +1508,16 @@ function Invoke-ClaudishDrainedRestart {
         # #368 — forwarded to the impl when bound (unbound callers fall to
         # the impl's own defaults, which read the script-scope collector path).
         [string]$FailoverTickCollectorPath,
-        [int]$FailoverTickTimeoutSec = 120
+        [int]$FailoverTickTimeoutSec = 120,
+        # #1291 - forwarded to the impl; see its own comment. A parameter of the
+        # wrapper only: -Detach builds its argument list without it
+        # (Get-DrainDetachForwardedArguments), so a detached run always drains
+        # uncapped - no caller needs a detached cap today.
+        [int]$MaxCut = 0
     )
+    # #1291 - set by the impl when a capped restart deferred; cleared on every
+    # entry, so a caller never reads a previous call's deferral.
+    $script:DrainDeferral = $null
     # #306 — armed by the impl right before its gesture; cleared HERE on every
     # exit (success, failure, exception), so a crashed run cannot outlive its
     # own flag (the proxy's 900 s mtime expiry is the belt to these
