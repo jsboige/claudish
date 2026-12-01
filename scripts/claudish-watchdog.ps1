@@ -88,6 +88,18 @@ $ProactiveRestartHours = 11
 # outage.
 $DrainMaxWaitProactiveSec = 300
 $DrainMaxWaitHangSec = 120
+# #1291 - the elective restart must not cut a busy night. When the drain finds
+# no zero, it restarts "at or below the quietest moment seen", whatever that
+# number is: on 30/11 the hub restarted electively at 134 streams (every night
+# from 17/11 to 27/11 cut 2 to 8). Above this cap the proactive path DEFERS
+# and tries again at its next cycle inside the quiet window; if the window
+# closes without a slot the day is skipped, uptime keeps growing and the hang
+# path stays armed. The cap counts every client the restart would cut: streams
+# in flight plus clients still awaiting their first byte. Read from
+# CLAUDISH_PROACTIVE_MAX_CUT; 0 keeps the behaviour before #1291 (no cap).
+# The hang path never reads it - a hung proxy is serving nobody. Resolved
+# after the dot-source of claudish-drain.ps1 (the reader lives there).
+$ProactiveMaxCutRaw = $env:CLAUDISH_PROACTIVE_MAX_CUT
 $StateFile = "$ClaudishHome\watchdog-state.json"
 # How many trailing lines of the log the gap probe reads (#1242). A healthy
 # cycle writes about three lines, so 500 covers more than a hundred cycles:
@@ -293,6 +305,18 @@ $__watchdogHome = $ClaudishHome
 $ClaudishHome = $__watchdogHome
 $LogPath = "$ClaudishHome\watchdog.log"
 $StateFile = "$ClaudishHome\watchdog-state.json"
+
+# #1291 - the elective restart's cap, resolved once the reader exists. It
+# sits AFTER the re-pin on purpose: an unreadable value is reported through
+# Write-Log, so the line must land in this script's own journal (the
+# sandbox home under test, watchdog.log under the SYSTEM task), never in
+# the drain journal the dot-source left behind.
+#1291 - the elective restart's cap, resolved once the reader exists.
+$ProactiveMaxCut = Get-ProactiveMaxCut -Raw $ProactiveMaxCutRaw
+if ($ProactiveMaxCut.Source -eq 'invalid') {
+    Write-Log "PROACTIVE-MAX-CUT: unreadable CLAUDISH_PROACTIVE_MAX_CUT - using the default of $($ProactiveMaxCut.Value)"
+}
+
 
 function Get-State {
     if (Test-Path $StateFile) {
@@ -1146,14 +1170,28 @@ if ($uptimeHours -ge $ProactiveRestartHours) {
     if (-not $inQuietWindow) {
         Write-Log "PROACTIVE: uptime ${uptimeHours}h >= ${ProactiveRestartHours}h but outside the quiet window ${QuietHourStart}h-${QuietHourEnd}h — deferring (a healthy proxy is not an emergency)"
     } else {
-        Write-Log "PROACTIVE: uptime ${uptimeHours}h >= ${ProactiveRestartHours}h, quiet window — draining then restarting..."
-        Invoke-ClaudishDrainedRestart -Reason "proactive uptime ${uptimeHours}h" -Container $ContainerName -Url $ProxyUrl -MaxWait $DrainMaxWaitProactiveSec
-        $result = Test-ProxyWithTools -Url $ProxyUrl -TimeoutSec 60
-        Write-Log "After proactive restart: $($result.Detail)"
-        Set-State -ConsecutiveHangs 0
-        # No engine-FATAL reset here: the early reset on the running path
-        # already cleared it — the engine answered all cycle (#618 review).
-        exit $(if ($result.Ok) { 0 } else { 1 })
+        $cutNote = if ($ProactiveMaxCut.Value -gt 0) { " (at most $($ProactiveMaxCut.Value) client(s) cut, else deferred)" } else { '' }
+        Write-Log "PROACTIVE: uptime ${uptimeHours}h >= ${ProactiveRestartHours}h, quiet window — draining then restarting...$cutNote"
+        $null = Invoke-ClaudishDrainedRestart -Reason "proactive uptime ${uptimeHours}h" -Container $ContainerName -Url $ProxyUrl -MaxWait $DrainMaxWaitProactiveSec -MaxCut $ProactiveMaxCut.Value
+        if ($script:DrainDeferral) {
+            # #1291 - nothing was restarted. The cycle is otherwise an ordinary
+            # one, so it continues to the streaming test below: hang detection
+            # must not go dark on the nights uptime keeps growing.
+            $d = $script:DrainDeferral
+            if ($d.NoSignal) {
+                $cut = "an unknown number of clients (no /health signal)"
+            } else {
+                $cut = "$($d.Streams + $d.Pending) client(s) ($($d.Streams) streaming, $($d.Pending) awaiting their first byte)"
+            }
+            Write-Log "PROACTIVE-DEFERRED: uptime ${uptimeHours}h — the restart would cut $cut, above the cap of $($d.Cap) ($($d.Waited)s waited, quietest seen $(if ($d.Quietest) { $d.Quietest } else { 'none (no signal)' })) — nothing restarted (a healthy proxy is not an emergency); the next cycle inside the quiet window tries again"
+        } else {
+            $result = Test-ProxyWithTools -Url $ProxyUrl -TimeoutSec 60
+            Write-Log "After proactive restart: $($result.Detail)"
+            Set-State -ConsecutiveHangs 0
+            # No engine-FATAL reset here: the early reset on the running path
+            # already cleared it — the engine answered all cycle (#618 review).
+            exit $(if ($result.Ok) { 0 } else { 1 })
+        }
     }
 }
 

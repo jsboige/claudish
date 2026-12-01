@@ -19,8 +19,11 @@ whether the amplifier is armed here.
 Verdicts (exit code):
   0  OK        no autoheal agent on this host, or none whose scope reaches a
                claudish container
-  2  AMPLIFIER an agent whose scope DOES reach a claudish container: an
-               unhealthy sidecar would be restarted here, undrained
+  2  AMPLIFIER an agent whose scope DOES reach a claudish container whose
+               healthcheck is 200-only: a stalled 503 marks it unhealthy and
+               it is restarted here, undrained. The scope alone is not enough
+               (#1311): the form of the RUNNING container's healthcheck
+               decides - liveness or none => 0, other/unreadable => 1
   1  UNKNOWN   a read gave no signal. Never 'OK': an unmeasured amplifier is
                not a disarmed one.
 
@@ -150,6 +153,37 @@ function Get-LabeledContainers([string]$Key) {
     return , $out
 }
 
+function Get-HealthcheckForm([string]$Name) {
+    # #1311: scope alone over-reports. An autoheal agent restarts a container
+    # only once docker marks it UNHEALTHY, and that verdict depends on the form
+    # of the container's OWN healthcheck, read from the RUNNING container:
+    #   liveness    -> the #1263 probe: a 503 'stalled' is an answer, so a
+    #                  busy sidecar stays healthy - the agent reaches it but a
+    #                  stall cannot trigger the restart
+    #   200-only    -> the old `wget` probe: a 503 'stalled' reads as a
+    #                  failure, and the agent restarts the sidecar undrained
+    #                  (the #1263 incident)
+    #   none        -> no healthcheck: the container can never be 'unhealthy'
+    #   other / ?   -> not measurable from here
+    # Measured 30/11: ai-01's sidecar has been liveness since 07:00Z and this
+    # guard still printed AMPLIFIER there. Same reader as the 'autoheal
+    # (live)' cell of fleet-matrix.ps1; RAW STRING template, no double quote.
+    $lines = Get-DockerLines @('inspect', $Name, '--format', '{{.Name}}#{{json .Config.Healthcheck}}')
+    if ($null -eq $lines -or $lines.Count -eq 0) { return '?' }
+    $line = @($lines)[0]
+    if ($line -notmatch '#') { return '?' }
+    $json = ($line -split '#', 2)[1]
+    try {
+        $hc = $json | ConvertFrom-Json
+        if (-not $hc -or -not $hc.Test) { return 'none' }
+        $test = (@($hc.Test) -join ' ')
+        if ($test -match 'healthcheck-liveness\.ts') { return 'liveness' }
+        if ($test -match 'wget') { return '200-only' }
+        if ($test -match '^\s*NONE\s*$') { return 'none' }
+    } catch { return '?' }
+    return 'other'
+}
+
 function Write-Recommendation($Amplifiers) {
     # The agents named here are the ones the loop FOUND reaching a claudish
     # container, never $agents[0]: on a host whose first agent is harmless and
@@ -208,6 +242,7 @@ if ($agents.Count -eq 0) {
 }
 
 $amplifiers = @()
+$forms = @{}
 foreach ($ag in $agents) {
     Write-Output ("  agent      : {0} (scope={1})" -f $ag.Name, $ag.Scope)
     if ([string]::IsNullOrWhiteSpace($ag.Scope)) {
@@ -243,6 +278,21 @@ foreach ($ag in $agents) {
         $inScope = @($labeled | Where-Object { $claudish -contains $_ })
     }
     if ($inScope.Count -gt 0) {
+        # The form is read ONLY here (#1311): a host whose agent reaches
+        # nothing asks nothing more of docker. One read per in-scope container.
+        foreach ($c in $inScope) {
+            if (-not $forms.ContainsKey($c)) {
+                $form = Get-HealthcheckForm $c
+                $forms[$c] = $form
+                $why = switch ($form) {
+                    '200-only' { "a 503 'stalled' reads as unhealthy - the #1263 path" }
+                    'liveness' { 'any answer is alive - a stall does not mark it unhealthy' }
+                    'none'     { 'no healthcheck - it can never be unhealthy' }
+                    default    { 'not measurable from here' }
+                }
+                Write-Output ("  healthcheck: {0} = {1} ({2})" -f $c, $form, $why)
+            }
+        }
         $amplifiers += [pscustomobject]@{ Name = $ag.Name; Scope = $ag.Scope }
         Write-Output ("  in scope   : {0} <- an unhealthy one is restarted by the agent, undrained" -f ($inScope -join ', '))
     } else {
@@ -251,9 +301,27 @@ foreach ($ag in $agents) {
 }
 
 if ($amplifiers.Count -gt 0) {
-    Write-Output "  verdict    : AMPLIFIER - an autoheal agent on this host can restart a claudish container without a drain"
-    Write-Recommendation $amplifiers
-    exit 2
+    # #1311: the verdict follows the FORM of the healthcheck the agent would
+    # act on. '200-only' is the amplifier. 'liveness'/'none' keep the scope
+    # line and drop to OK - a narrower verdict, not a claim that the agent is
+    # gone. Anything not measured is UNKNOWN, never OK.
+    $unmeasured = @($forms.Keys | Where-Object { $forms[$_] -notin @('liveness', 'none', '200-only') })
+    if ($unmeasured.Count -gt 0) {
+        Write-Output ("  form       : ? ({0})" -f ($unmeasured -join ', '))
+        Write-Output "  verdict    : UNKNOWN - the healthcheck form of an in-scope container gave no signal"
+        Write-Output ""
+        Write-Output "  An unmeasured host is not a disarmed host: this verdict is NOT 'OK'."
+        exit 1
+    }
+    $sharp = @($forms.Keys | Where-Object { $forms[$_] -eq '200-only' })
+    if ($sharp.Count -gt 0) {
+        Write-Output ("  verdict    : AMPLIFIER - an autoheal agent on this host can restart a claudish container without a drain (200-only healthcheck: {0})" -f ($sharp -join ', '))
+        Write-Recommendation $amplifiers
+        exit 2
+    }
+    Write-Output "  verdict    : OK - the agent reaches a claudish container, but its healthcheck answers liveness (or there is none): a stalled 503 cannot mark it unhealthy"
+    Write-Output "  note       : the SCOPE is unchanged and stays printed above - a container that stops answering is still restarted undrained"
+    exit 0
 }
 
 Write-Output "  verdict    : OK - an autoheal agent runs here, but no claudish container is in its scope"

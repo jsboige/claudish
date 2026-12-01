@@ -4,7 +4,8 @@ fleet-matrix tests (#291 implementation). Discipline shared with the seat
 audit suite: no credential value ever enters an assertion (FAKE names on
 purpose), and docker is faked by a FUNCTION - Pester cannot mock across the
 process boundary, and the script under test ends in `exit N`, so it must run
-in a child pwsh for its exit code to be observable at all.
+in a child (the interpreter running the suite, `$ChildExe` - pwsh 7 or
+Windows PowerShell 5.1) for its exit code to be observable at all.
 
 Mechanics: BeforeAll writes a generic wrapper to TestDrive. The wrapper
 defines `function docker` (functions shadow native commands at the `& docker`
