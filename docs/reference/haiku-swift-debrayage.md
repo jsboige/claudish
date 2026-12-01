@@ -206,6 +206,22 @@ Two candidate gestures, neither applied, both the coordinator's to arbitrate:
 - put `myia-po-2024` back on the swift piece (the 02/11 stance) — pre-diff by value: `vllm-myia@swift-1.5-27b:myia-ai-01` → `vllm-myia@swift-1.5-27b:myia-ai-01 myia-po-2024`. It is a fleet canon change, and it needs a recreate to take effect (startup read);
 - or the key's owner (po-2025) hands the seat the engine's `VLLM_API_KEY`, which makes step 0 work instead of hiding it.
 
+## 5c. Update — 2026-12-01: the key is on the seat; the 401 is not yet re-measured
+
+The second gesture was applied on po-2024 at 00:26Z, under the user's own approval of the key procedure (Q-96, 30/11 21:34Z: « OK pour envoyer, selon la procédure pour les clés »). The change log of `docs/deployment/fleet-state.md` carries the run (drain, env comparison, rollback path).
+
+**What the seat looks like now.** `customEndpoints.vllm-myia.apiKey` is still a literal in the bind-mounted `config.json`, with the engine's key in it (fingerprint `db2738ab`, verified by reading the file inside the container). The seat still holds no `VLLM*` name in `.env` or in the container env. A `${VLLM_API_KEY}` form was not used for two reasons: nothing in this repo shows that a custom endpoint's `apiKey` expands from an `apiKeys` block (§7.6 says so for inbound keys only), and an environment variable needs a pass-through line in `docker-compose.yml`, which is a PR, not a seat edit.
+
+**What is proven, and what is not.**
+
+| Claim | State |
+|---|---|
+| The engine accepts the seat's key: `GET /v1/models` in `Authorization: Bearer`, from the seat's host | PROVEN: 200 by the public name (565 ms) and by `192.168.0.47:5002` (3 ms), two models listed |
+| A swift request through the sidecar is served | PROVEN, but in `relay-nominal`: the hub authenticated it, so this says nothing about the seat's key |
+| Haiku step 0 no longer answers 401 on this seat | NOT MEASURED: it needs an AUTONOMOUS episode. Read `STEP-WIRING haiku step=0` and `Error [Vllm-myia]: HTTP 401` in the sidecar's journal during the next one |
+
+Until the third line is measured, §5b's cost reading (9 haiku requests with no answer) is the last figure available, and it should not be quoted as fixed.
+
 ## 6. Provenance
 
 Mandate thread: user evening 26/10 (swift proposition → Q-po2025-31), ai-01 coordination 00:12Z 27/10 (option b), user night 27/10 ~04:45Z (mandate restated). Measurements: `minimax-plan-watch.log` lines 39–45, census files `.tmp/cons-evening.json` / `cons-1530.json` (2026-10-26), swift capture scans 26–27/10, DM `po2025-swift-econnreset-wedge-20261027T0412Z`. Engine incidents: 20/10 16:17Z wedge (deploy-2 incident, repli lesson), 27/10 01:47Z restart window + wedge. 27/10 ~09:30Z correction pass: `failover-events.log` 27/10 (83 STEP-ADVANCE, GLM wall 06:14Z → `RECOVERED` 08:35:58Z, Qwen closure until 11/11), PAYG tail-sum over 27/10 captures (8 706 resp / 8.73 M OUT / 28.9 M IN), sonnet demand p50 **159.2k** tok (n=2 436, 1 h window 27/10 07:00Z+, `prompt-size-dist.py` @ PR #708) — July sonnet p50 was 43.8k, so the 120–190k session shape is now the sonnet lane's too, not only haiku's. Related: `docs/reference/budget-failover.md` (#431, #693), `docs/reference/model-routing.md` (context limits), issue #700 (sobriety program — the demand side of this ledger).
