@@ -1,10 +1,7 @@
 /**
- * One opaque, stable key per Claude Code conversation, shared by every transport
- * that has to tell an upstream "these requests belong together".
- *
- * Two consumers, one derivation, so they can never diverge:
- *   - OpenAICodexTransport sends it as the Responses API `prompt_cache_key`.
- *   - OpenCodeZenTransport sends it as the `x-opencode-session` header.
+ * OpenCode Zen's opaque, stable conversation key (`x-opencode-session`).
+ * Codex deliberately uses `codexSessionId` instead: a session-less Codex call
+ * must not share this process-wide fallback with unrelated callers (#66/#886).
  */
 
 import { createHash, randomBytes } from "node:crypto";

@@ -3,8 +3,8 @@
  *
  * The cache-routing key must stay stable for a Claude Code conversation across
  * transport instances and process restarts without exposing the raw session id.
- * Every request also needs a fallback key, while explicit caller keys and the
- * existing model/auth payload transforms must continue to win where applicable.
+ * Requests without a real session have no generated key; explicit caller keys and
+ * the existing model/auth payload transforms must continue to win where applicable.
  *
  * Hermetic: a fake `openai-codex` credential is registered on the REAL authority
  * and delegates to `getRequestAuthMock`, matching the sibling OAuth transport
@@ -23,6 +23,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { credentials } from "../../auth/credentials/authority.js";
 import { clearSignedArm } from "../../auth/credentials/billing-probe.js";
+import { codexConversationHeaders } from "../../auth/credentials/codex-credential.js";
 import type { CredentialProvider } from "../../auth/credentials/types.js";
 import type { RemoteProvider } from "../../handlers/shared/remote-provider-types.js";
 import { OpenAICodexTransport } from "./openai-codex.js";
@@ -41,8 +42,7 @@ const CODEX_OAUTH_AUTH = {
     originator: "codex_cli_rs",
     accept: "text/event-stream",
     "chatgpt-account-id": FAKE_ACCOUNT,
-    "x-conversation-id": "claudish-session",
-    "x-session-id": "claudish-session",
+    ...codexConversationHeaders(null),
   },
   endpoint: CODEX_ENDPOINT,
   transformPayload: (payload: any) => ({
@@ -113,7 +113,9 @@ function requestForSession(sessionId: string): any {
 function promptCacheKey(payload: any): string {
   expect(typeof payload.prompt_cache_key).toBe("string");
   expect(payload.prompt_cache_key.length).toBeGreaterThan(0);
-  expect(payload.prompt_cache_key.startsWith("claudish_")).toBe(true);
+  expect(payload.prompt_cache_key).toMatch(
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+  );
   return payload.prompt_cache_key;
 }
 
@@ -168,12 +170,14 @@ describe("OpenAICodexTransport prompt_cache_key", () => {
     expect(secondKey).not.toBe(firstKey);
   });
 
-  test("emits a fallback key without valid session metadata", () => {
+  test("omits the generated key without valid session metadata", () => {
     const transport = createTransport();
     const requests = [undefined, {}, { metadata: { user_id: "plain-non-json-user-id" } }];
 
     for (const claudeRequest of requests) {
-      promptCacheKey(transport.transformPayload({ input: "fallback" }, claudeRequest));
+      expect(
+        transport.transformPayload({ input: "fallback" }, claudeRequest).prompt_cache_key
+      ).toBeUndefined();
     }
   });
 
