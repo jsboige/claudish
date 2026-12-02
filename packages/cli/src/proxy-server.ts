@@ -180,7 +180,11 @@ import {
   stripProxyOwnHeaders,
   writeNativeCredential,
 } from "./handlers/shared/native-credential-guard.js";
-import { noteProxyKeyAuthentication } from "./handlers/shared/proxy-key-rotation.js";
+import {
+  initProxyKeyRotationTracking,
+  noteProxyKeyAuthentication,
+  previousKeyHitsSnapshot,
+} from "./handlers/shared/proxy-key-rotation.js";
 import { matchesProxyKey, resolveProxyKeys } from "./handlers/shared/proxy-keys.js";
 import { isContextOverflowError } from "./handlers/shared/request-shape.js";
 // #1128 — the concrete that served, published as `x-claudish-served-model`.
@@ -726,6 +730,10 @@ export async function createProxyServer(
     process.env.CLAUDISH_PROXY_KEY ?? configSnapshot?.proxyKey,
     process.env.CLAUDISH_PROXY_KEY_PREVIOUS
   );
+  // #439 — while a rotation window is open, count per-bucket hits of the
+  // retiring key so the window can be closed by measurement, not by cutting
+  // blind (init with an empty previous leaves the tracker inert).
+  initProxyKeyRotationTracking(process.env.CLAUDISH_PROXY_KEY_PREVIOUS);
 
   // Define handlers for different roles
   const nativeHandler = new NativeHandler(
@@ -2807,6 +2815,19 @@ export async function createProxyServer(
   app.onError((err, c) => {
     logStderr(`[Proxy] Unhandled error on ${c.req.method} ${c.req.path}: ${err?.message ?? err}`);
     log(`[Proxy] Unhandled error stack: ${err?.stack ?? "(no stack)"}`);
+    // A routing failure stays TERMINAL even when it arrives here. Every
+    // route that can raise one maps it already, so this is not a live gap —
+    // it is the place a FUTURE route lands, and a 500 there would hand back
+    // the retryable status the terminal-400 mapping exists to remove.
+    // `instanceof` and not this base's `isTerminalRoutingFailure`: that
+    // predicate is declared for `unknown` catch variables, and applied to the
+    // handler's already-`Error` argument it narrows the 500 branch to `never`.
+    if (err instanceof RoutingError) {
+      return c.json(
+        wrapAnthropicError(400, redactForClient(err.message), "invalid_request_error"),
+        400
+      );
+    }
     // Marked so a probe of one pinned hop can tell a throw from an upstream 500
     // (`UNHANDLED_ERROR_HEADER`); the status and envelope are unchanged.
     return c.json(
@@ -2864,6 +2885,10 @@ export async function createProxyServer(
         // name the build it probed. "unknown" = built outside the arg-fed
         // docker path.
         revision: REVISION,
+        // #439 — previous-key hits per bucket during a rotation window.
+        // Omitted entirely when no window is open (that absence IS the
+        // signal). Nothing renamed, older parsers unaffected.
+        ...(previousKeyHitsSnapshot() ?? {}),
         // #306 — the drain reads THIS to confirm the proxy actually sees its
         // flag (drain home vs container mount can differ; a VM clock skew can
         // expire a fresh flag). The reason, never the flag content.
@@ -3203,6 +3228,12 @@ export async function createProxyServer(
           400
         );
       }
+      // This branch logged NOTHING at all before: same blind spot as the
+      // /v1/messages catch, and this route is on the relay's forward path too.
+      // logStderr, NOT log: log() is file-only and a no-op unless --debug,
+      // and a hub runs with debug off — a 500 here was invisible on the very
+      // machine that produced it (#212, measured 2026-09-22).
+      logStderr(`[Proxy] ERROR 500 on POST ${c.req.path}: ${e}`);
       return c.json(wrapAnthropicError(500, redactForClient(String(e))), 500);
     }
   });
@@ -3396,6 +3427,11 @@ export async function createProxyServer(
       // A handler that threw is a hop that threw: inside a routing chain
       // FallbackHandler advances past it, so a probe of one pinned hop must be
       // able to tell it from an upstream 500 (`UNHANDLED_ERROR_HEADER`).
+      // logStderr, NOT log: log() is file-only and a no-op unless --debug,
+      // and a hub runs with debug off — so a 500 here was invisible on the
+      // very machine that produced it (#212, measured 2026-09-22: the relays
+      // reported `hub HTTP 500` while the hub logged nothing).
+      logStderr(`[Proxy] ERROR 500 on POST ${c.req.path}: ${e}`);
       return c.json(
         wrapAnthropicError(500, redactForClient(String(e))),
         500,
