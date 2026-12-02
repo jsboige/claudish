@@ -98,6 +98,7 @@ afterEach(() => {
 type CredentialProvider = NonNullable<ReturnType<typeof credentials.get>>;
 import type { RemoteProvider } from "../../handlers/shared/remote-provider-types.js";
 const { OpenAICodexTransport } = await import("./openai-codex.js");
+const { codexConversationHeaders } = await import("../../auth/credentials/codex-credential.js");
 
 const FAKE_TOKEN = "codex-oauth-token-abc";
 const FAKE_ACCOUNT = "acct-123";
@@ -116,8 +117,7 @@ const CODEX_OAUTH_AUTH = {
     originator: "codex_cli_rs",
     accept: "text/event-stream",
     "chatgpt-account-id": FAKE_ACCOUNT,
-    "x-conversation-id": "claudish-session",
-    "x-session-id": "claudish-session",
+    ...codexConversationHeaders(null),
   },
   endpoint: CODEX_ENDPOINT,
   transformPayload: (p: any) => ({
@@ -204,8 +204,9 @@ describe("OpenAICodexTransport — OAuth present (delegated)", () => {
     expect(headers.originator).toBe("codex_cli_rs");
     expect(headers.accept).toBe("text/event-stream");
     expect(headers["chatgpt-account-id"]).toBe(FAKE_ACCOUNT);
-    expect(headers["x-conversation-id"]).toBe("claudish-session");
-    expect(headers["x-session-id"]).toBe("claudish-session");
+    expect(headers["x-conversation-id"]).toMatch(/^claudish-/);
+    expect(headers["x-session-id"]).toBe(headers["x-conversation-id"]);
+    expect((await t.getHeaders())["x-session-id"]).not.toBe(headers["x-session-id"]);
 
     // transformPayload adds the auth-derived store/include bits.
     const out = t.transformPayload({ model: "gpt-5.1-codex", input: "hi" });

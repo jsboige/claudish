@@ -29,14 +29,29 @@ import { lookupModelForProvider } from "../../adapters/model-catalog.js";
 import { CodexOAuth } from "../../auth/codex-oauth.js";
 import { credentials } from "../../auth/credentials/authority.js";
 import { recordSignedArm } from "../../auth/credentials/billing-probe.js";
-import { CodexOAuthHalf } from "../../auth/credentials/codex-credential.js";
+import {
+  CodexOAuthHalf,
+  codexConversationHeaders,
+} from "../../auth/credentials/codex-credential.js";
 import { isTransientCredentialError } from "../../auth/credentials/credential-error.js";
 import type { RequestAuth } from "../../auth/credentials/types.js";
 import { classifyConnectionError } from "../../handlers/shared/connection-error.js";
 import type { RemoteProvider } from "../../handlers/shared/remote-provider-types.js";
-import { conversationKey } from "./conversation-key.js";
+import { codexSessionAffinityEnabled, codexSessionId } from "./codex-session-affinity.js";
 import { OpenAIProviderTransport } from "./openai.js";
 import type { AuthBinding } from "./types.js";
+
+/**
+ * The affinity id THIS request earns, or null: the kill switch is off, no
+ * request is in hand (a probe, an internal call), or the request carries no real
+ * Claude Code session id. Null means "send nothing" — no `session-id`, no key —
+ * never a shared fallback id (codex-session-affinity.ts, #66 point 3).
+ */
+function affinityIdFor(claudeRequest: unknown): string | null {
+  if (claudeRequest === undefined || claudeRequest === null) return null;
+  if (!codexSessionAffinityEnabled()) return null;
+  return codexSessionId(claudeRequest);
+}
 
 /**
  * What `forceRefreshAuth` uses of the Codex OAuth login. Injectable so a test
@@ -180,12 +195,33 @@ export class OpenAICodexTransport extends OpenAIProviderTransport {
     return this.authFor(binding)?.endpoint ?? super.getEndpoint();
   }
 
+  /**
+   * `claudeRequest` — the ORIGINAL inbound body, from which the per-session
+   * affinity id is derived (#886). Absent or session-less (a raw-string
+   * `user_id`, no `user_id` at all — review 6662979923), `affinityIdFor` yields
+   * null and the wire is the pre-affinity one (#66): a fresh `x-` id per call,
+   * no `session-id`.
+   *
+   * The conversation headers are derived HERE, per call, onto a COPY of the
+   * artifact's headers. The artifact is minted before any request is in hand
+   * and one transport serves overlapping requests from different conversations:
+   * a value written onto the artifact itself would ride the next request too.
+   */
   override async getHeaders(
-    _claudeRequest?: unknown,
+    claudeRequest?: unknown,
     binding?: AuthBinding
   ): Promise<Record<string, string>> {
     const auth = this.authFor(binding);
-    if (auth) return { ...auth.headers };
+    if (auth) {
+      const headers = { ...auth.headers };
+      // Only the OAuth arm carries the conversation headers (the credential
+      // sets them under `chatgpt-account-id`); an api-key artifact has none and
+      // stays the plain OpenAI wire.
+      if (headers["x-session-id"] !== undefined) {
+        Object.assign(headers, codexConversationHeaders(affinityIdFor(claudeRequest)));
+      }
+      return headers;
+    }
     // Fall back to API key auth (Bearer <OPENAI_CODEX_API_KEY>).
     return super.getHeaders();
   }
@@ -193,8 +229,9 @@ export class OpenAICodexTransport extends OpenAIProviderTransport {
   /**
    * Normalize the model name for the ChatGPT backend (a pure, non-auth transform —
    * the ChatGPT backend only knows ChatGPT-specific model names like "gpt-5.1"),
-   * and attach the conversation-scoped `prompt_cache_key` (see
-   * resolvePromptCacheKey). An explicit key already on the payload always wins.
+   * and attach the per-session `prompt_cache_key` (#886): the SAME id as the
+   * `session-id` header, only where the request earns one (see affinityIdFor).
+   * An explicit key already on the payload always wins.
    * The auth-derived bits (store:false / include reasoning) come from the cached
    * auth artifact's transformPayload, applied only when OAuth is active.
    */
@@ -207,10 +244,11 @@ export class OpenAICodexTransport extends OpenAIProviderTransport {
       }
     }
     if (normalizedPayload && typeof normalizedPayload === "object") {
+      const affinityId =
+        normalizedPayload.prompt_cache_key === undefined ? affinityIdFor(claudeRequest) : null;
       normalizedPayload = {
         ...normalizedPayload,
-        prompt_cache_key:
-          normalizedPayload.prompt_cache_key ?? this.resolvePromptCacheKey(claudeRequest),
+        ...(affinityId ? { prompt_cache_key: affinityId } : {}),
       };
       // The reasoning summary is what Claude Code shows as thinking. The
       // catalog wire does not publish it, so the wire shaper drops it with the
@@ -223,28 +261,6 @@ export class OpenAICodexTransport extends OpenAIProviderTransport {
     }
     // Auth-derived store:false / include reasoning bits, only under OAuth.
     return this.authFor(binding)?.transformPayload?.(normalizedPayload) ?? normalizedPayload;
-  }
-
-  /**
-   * A stable, opaque `prompt_cache_key` for the Responses API, scoped to ONE
-   * conversation.
-   *
-   * The Responses API uses this purely as a cache-routing hint: requests
-   * sharing a key are steered to the same cache-affinity target, which is what
-   * lets a long conversation's growing common prefix keep hitting. It is
-   * advisory — a collision costs hit rate, never correctness — but the
-   * granularity still matters, and CONVERSATION is the granularity that matches
-   * what actually shares a prefix.
-   *
-   * The key itself — why session id, why hashed, the fallback — is
-   * `conversationKey()`, shared with OpenCode Zen's `x-opencode-session`.
-   *
-   * Matters most against a third-party Codex-compatible backend reached via
-   * `OPENAI_CODEX_BASE_URL`, where cache behaviour was measurably worse than
-   * talking to Codex directly (#113).
-   */
-  private resolvePromptCacheKey(claudeRequest?: any): string {
-    return conversationKey(claudeRequest);
   }
 
   /**

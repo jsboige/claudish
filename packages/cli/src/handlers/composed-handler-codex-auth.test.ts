@@ -2,9 +2,13 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import type { Context } from "hono";
 import { CodexAPIFormat } from "../adapters/codex-api-format.js";
-import type { CredentialArm } from "../auth/credentials/types.js";
+import { buildOAuthHeaders } from "../auth/credentials/codex-credential.js";
+import type { CredentialArm, RequestAuth } from "../auth/credentials/types.js";
+import { codexSessionId } from "../providers/transport/codex-session-affinity.js";
+import { OpenAICodexTransport } from "../providers/transport/openai-codex.js";
 import type { AuthBinding, ProviderTransport } from "../providers/transport/types.js";
 import { ComposedHandler } from "./composed-handler.js";
+import type { RemoteProvider } from "./shared/remote-provider-types.js";
 import { type LegAuthBinding, isSameCredentialSilo } from "./shared/responses-leg-issuer.js";
 
 const capture: {
@@ -212,6 +216,194 @@ describe("T5 primary-request OAuth 401 behavior", () => {
       await h.shutdown();
     }
   });
+});
+
+/**
+ * #886 through the REAL Codex transport. The handler hands the transport the
+ * request's ORIGINAL inbound body (`fetchHeaders`) and its normalized form
+ * (`transformPayload`), and the transport derives the affinity id from exactly
+ * those. A unit test on the transport cannot see that hand-off: if either call
+ * site stopped passing the request, the transport would answer "session-less" —
+ * correctly, by its own contract — and the lane would silently lose its cache
+ * affinity.
+ *
+ * Hermetic: `refreshAuth` is replaced on the instance and `forceRefreshAuth`
+ * runs on an injected refresher, so neither the credential authority nor the
+ * Codex OAuth singleton (the real ~/.claudish/codex-oauth.json) is reached.
+ * The artifacts are minted by the REAL header builder, without a request — the
+ * production shape: no affinity of their own.
+ */
+describe("T-affinity #886 — session affinity through the real Codex transport", () => {
+  const ENV = "CLAUDISH_CODEX_SESSION_AFFINITY";
+  const saved = process.env[ENV];
+  afterEach(() => {
+    if (saved === undefined) delete process.env[ENV];
+    else process.env[ENV] = saved;
+  });
+
+  type Sent = {
+    authorization: string | null;
+    sessionId: string | null;
+    threadId: string | null;
+    xSessionId: string | null;
+    promptCacheKey: string | undefined;
+  };
+
+  function upstreamAffinity(statuses: number[]): Sent[] {
+    const sent: Sent[] = [];
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      // The retry leg may re-serialize its body (#924); read it as sent.
+      const raw = typeof init?.body === "string" ? init.body : String(init?.body);
+      const body = raw ? (JSON.parse(raw) as { prompt_cache_key?: string }) : {};
+      sent.push({
+        authorization: headers.get("authorization"),
+        sessionId: headers.get("session-id"),
+        threadId: headers.get("thread-id"),
+        xSessionId: headers.get("x-session-id"),
+        promptCacheKey: body.prompt_cache_key,
+      });
+      const status = statuses.shift();
+      if (status === undefined) throw new Error("unexpected additional outgoing request");
+      // Status-only upstream failures: no hand-crafted Responses/SSE body.
+      return new Response(null, { status });
+    }) as typeof fetch;
+    return sent;
+  }
+
+  const codexProvider = {
+    name: "openai-codex",
+    baseUrl: "https://api.openai.com",
+    apiPath: "/v1/responses",
+    apiKeyEnvVar: "OPENAI_CODEX_API_KEY",
+    prefixes: ["cx@"],
+  } as RemoteProvider;
+
+  function codexTransport(
+    initial: RequestAuth,
+    minted: () => Promise<RequestAuth | null>
+  ): ProviderTransport {
+    const t = new OpenAICodexTransport(codexProvider, capture.model, "sk-test", {
+      refreshToken: async () => undefined,
+      mintOAuthAuth: minted,
+    });
+    t.refreshAuth = async () => ({ auth: initial });
+    return t;
+  }
+
+  /** An artifact as `CodexOAuthHalf.getRequestAuth` mints it: no request in hand. */
+  const minted = (token: string): RequestAuth => ({
+    arm: "oauth",
+    headers: buildOAuthHeaders(token, "account-a"),
+    endpoint: "https://a.invalid/codex/responses",
+  });
+
+  function sessionRequest(sessionId: string) {
+    return {
+      ...request(),
+      metadata: {
+        user_id: JSON.stringify({ device_id: "dev-1", account_uuid: "", session_id: sessionId }),
+      },
+    };
+  }
+
+  test("reaches the wire on the primary attempt AND the 401 retry, re-derived from the request", async () => {
+    delete process.env[ENV];
+    const initial = minted("TOKEN_A");
+    const fresh = minted("TOKEN_NEW");
+    const sent = upstreamAffinity([401, 503]);
+    const h = handler(codexTransport(initial, async () => fresh));
+    try {
+      const response = await h.handle(context(), sessionRequest("s-e2e"));
+      expect(response.status).toBe(503);
+
+      const id = codexSessionId(sessionRequest("s-e2e"))!;
+      expect(sent).toEqual([
+        {
+          authorization: "Bearer TOKEN_A",
+          sessionId: id,
+          threadId: id,
+          xSessionId: id,
+          promptCacheKey: id,
+        },
+        {
+          authorization: "Bearer TOKEN_NEW",
+          sessionId: id,
+          threadId: id,
+          xSessionId: id,
+          promptCacheKey: id,
+        },
+      ]);
+      // The id is the REQUEST's, not the artifacts': neither mint carried one.
+      expect(initial.headers["session-id"]).toBeUndefined();
+      expect(fresh.headers["session-id"]).toBeUndefined();
+      expect(initial.headers["x-session-id"]).not.toBe(id);
+      expect(fresh.headers["x-session-id"]).not.toBe(id);
+    } finally {
+      await h.shutdown();
+    }
+  });
+
+  test("reaches the wire again on the parameter-rejection retry: same binding, same id", async () => {
+    delete process.env[ENV];
+    const sent = upstreamAffinity([400, 503]);
+    const h = handler(codexTransport(minted("TOKEN_A"), async () => minted("TOKEN_NEW")));
+    // The recovery itself is not under test: any rejection the adapter
+    // recognises makes the handler re-send once through the same header path.
+    type Recovering = {
+      recoverFromRejection(payload: unknown, errorText: string): { payload: unknown; note: string };
+    };
+    const wired = h as unknown as { getAdapter(): Recovering; modelAdapter?: Recovering };
+    const adapter = wired.getAdapter();
+    adapter.recoverFromRejection = (payload: unknown) => ({
+      payload,
+      note: "remove rejected parameter",
+    });
+    wired.modelAdapter = adapter;
+    try {
+      await h.handle(context(), sessionRequest("s-param"));
+
+      const id = codexSessionId(sessionRequest("s-param"))!;
+      expect(sent).toHaveLength(2);
+      for (const attempt of sent) {
+        expect(attempt).toEqual({
+          authorization: "Bearer TOKEN_A",
+          sessionId: id,
+          threadId: id,
+          xSessionId: id,
+          promptCacheKey: id,
+        });
+      }
+    } finally {
+      await h.shutdown();
+    }
+  });
+
+  test.each([
+    ["no user_id", () => request()],
+    ["a raw-string user_id", () => ({ ...request(), metadata: { user_id: "hermes" } })],
+  ])(
+    "a session-less request (%s) keeps the pre-affinity wire on both attempts",
+    async (_name, build) => {
+      delete process.env[ENV];
+      const sent = upstreamAffinity([401, 503]);
+      const h = handler(codexTransport(minted("TOKEN_A"), async () => minted("TOKEN_NEW")));
+      try {
+        const response = await h.handle(context(), build());
+        expect(response.status).toBe(503);
+        expect(sent).toHaveLength(2);
+        for (const attempt of sent) {
+          expect(attempt.sessionId).toBeNull();
+          expect(attempt.threadId).toBeNull();
+          expect(attempt.promptCacheKey).toBeUndefined();
+          expect(attempt.xSessionId).toMatch(/^claudish-/);
+        }
+        expect(sent[0].xSessionId).not.toBe(sent[1].xSessionId);
+      } finally {
+        await h.shutdown();
+      }
+    }
+  );
 });
 
 describe("T5 public credential-silo predicate", () => {

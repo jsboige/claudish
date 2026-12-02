@@ -8,6 +8,7 @@
  * provider, not the Codex Responses endpoint).
  */
 
+import { randomUUID } from "node:crypto";
 import { CodexOAuth } from "../codex-oauth.js";
 import { ApiKeyCredentialProvider } from "./api-key-credential.js";
 import { CompositeCredentialProvider } from "./composite-credential.js";
@@ -17,9 +18,42 @@ import type { CredentialProvider, RequestAuth, RequestAuthContext } from "./type
 const CODEX_RESPONSES_ENDPOINT = "https://chatgpt.com/backend-api/codex/responses";
 
 /**
- * Build the Codex OAuth headers (moved from providers/transport/openai-codex.ts).
+ * The conversation headers of ONE request on the OAuth arm (#66, #886).
+ *
+ * `affinityId` is the per-session id the transport derives
+ * (`codexSessionId`, providers/transport/codex-session-affinity.ts): `session-id`
+ * and `thread-id` are the names Codex itself sends, and the ones the ChatGPT
+ * backend derives cache affinity from; the `x-` pair carries the same value.
+ *
+ * Without one the wire is the pre-affinity one (#66): a FRESH `x-` id per call
+ * and no `session-id`. Never a value two requests could share — the constant
+ * this replaces put every session on the account in one backend drawer.
  */
-function buildOAuthHeaders(token: string, accountId?: string): Record<string, string> {
+export function codexConversationHeaders(affinityId?: string | null): Record<string, string> {
+  if (affinityId) {
+    return {
+      "session-id": affinityId,
+      "thread-id": affinityId,
+      "x-conversation-id": affinityId,
+      "x-session-id": affinityId,
+    };
+  }
+  const convId = `claudish-${randomUUID()}`;
+  return { "x-conversation-id": convId, "x-session-id": convId };
+}
+
+/**
+ * Build the Codex OAuth headers (moved from providers/transport/openai-codex.ts).
+ *
+ * `affinityId` is optional because the credential mints an artifact before any
+ * request is in hand: `OpenAICodexTransport.getHeaders` re-derives the
+ * conversation headers per request from the request it is handed.
+ */
+export function buildOAuthHeaders(
+  token: string,
+  accountId?: string,
+  affinityId?: string | null
+): Record<string, string> {
   const headers: Record<string, string> = {
     Authorization: `Bearer ${token}`,
     "OpenAI-Beta": "responses=experimental",
@@ -28,9 +62,7 @@ function buildOAuthHeaders(token: string, accountId?: string): Record<string, st
   };
   if (accountId) {
     headers["chatgpt-account-id"] = accountId;
-    // Add conversation/session headers for stateless operation
-    headers["x-conversation-id"] = "claudish-session";
-    headers["x-session-id"] = "claudish-session";
+    Object.assign(headers, codexConversationHeaders(affinityId));
   }
   return headers;
 }

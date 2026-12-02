@@ -2,6 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import { getProviderByName, toRemoteProvider } from "../provider-definitions.js";
 import { openCodeZenProfile } from "../provider-profiles.js";
+import { codexSessionId } from "./codex-session-affinity.js";
 import { conversationKey } from "./conversation-key.js";
 import { OpenAICodexTransport } from "./openai-codex.js";
 import { OpenCodeZenMessagesTransport, OpenCodeZenTransport } from "./opencode-zen.js";
@@ -54,7 +55,7 @@ describe("conversationKey", () => {
     expect(conversationKey(nonJsonUserId)).toBe(fallback);
   });
 
-  test("is byte-identical to OpenAI Codex prompt_cache_key for the same request", () => {
+  test("Codex uses its own affinity id, not Zen's process-fallback key", () => {
     const request = requestFor(SESSION_ID_A);
     const transport = new OpenAICodexTransport(
       remoteProvider("openai-codex"),
@@ -65,7 +66,8 @@ describe("conversationKey", () => {
     const payload = transport.transformPayload({ model: "gpt-5.4" }, request) as {
       prompt_cache_key?: string;
     };
-    expect(payload.prompt_cache_key).toBe(conversationKey(request));
+    expect(payload.prompt_cache_key).toBe(codexSessionId(request)!);
+    expect(payload.prompt_cache_key).not.toBe(conversationKey(request));
   });
 });
 
