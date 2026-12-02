@@ -197,10 +197,12 @@ describe("the path-scoped rule CLAUDE.md delegates to (#1317)", () => {
   });
 
   test("the rule keeps a `paths:` frontmatter naming packages/cli/src", () => {
-    // Without a parsable `paths:` block Claude Code loads a rule at launch, on
-    // every turn, like CLAUDE.md: the saving is void and no size goes red. This
-    // pins the SHAPE of the block as text. That the client loads the rule on a
-    // matching read was measured on one seat, not here.
+    // By Claude Code's documentation a rule without a parsable `paths:` block
+    // is loaded on every turn like CLAUDE.md: the saving is void and no size
+    // goes red. This pins the SHAPE of the block as text. The client's
+    // behaviour is not tested here: on one seat (po-2024, 02/12) a rule created
+    // mid-session was delivered at the first matching access AFTER a context
+    // compaction, not on the 8 matching edits that came before it.
     const text = read(RULE_REL);
     expect(text.startsWith("---\npaths:\n")).toBe(true);
     const end = text.indexOf("\n---\n", 4);
