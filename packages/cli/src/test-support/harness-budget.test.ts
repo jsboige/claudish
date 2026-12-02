@@ -13,11 +13,13 @@
  * to a non-loaded reference file, with a one-line pointer left behind.
  *
  * Adding a row: the path is repo-relative, the budget is in BYTES (UTF-8 —
- * accented French costs more than its character count), and `detail` names
+ * accented French costs more than its character count), `detail` names
  * where overflow goes, because that is what the failure message tells the
- * author to do.
+ * author to do, and `loaded` says when the file is paid for. A file that
+ * loads on demand (a path-scoped rule) is still budgeted: it is paid on
+ * every turn of the sessions that open a matching file.
  */
-import { describe, test, expect } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import {
@@ -32,6 +34,8 @@ const REPO_ROOT = resolve(import.meta.dir, "..", "..", "..", "..");
 interface Budget {
   path: string;
   maxBytes: number;
+  /** When the file is paid for — the failure message must say it right. */
+  loaded: string;
   detail: string;
 }
 
@@ -41,6 +45,7 @@ const BUDGETS: Budget[] = [
     // 52 746 B before #445 (A3); the verbatim original lives in reference.md.
     path: ".claude/skills/claudish-coordinate/SKILL.md",
     maxBytes: 16 * 1024,
+    loaded: "on every turn of a coordinator cycle",
     detail: ".claude/skills/claudish-coordinate/reference.md (section of the same name)",
   },
   {
@@ -50,24 +55,48 @@ const BUDGETS: Budget[] = [
     // (total kind→tag partition) did not fit in 6144 B — see c.6123115622.
     path: ".claude/skills/worker/SKILL.md",
     maxBytes: 6.5 * 1024,
+    loaded: "on every turn of a /worker cycle",
     detail: ".claude/skills/worker/reference.md (section of the same name)",
   },
   {
     // Loaded on every turn by every agent working in this repo — the decision
-    // layer itself. 94 365 B before #445 (A1); each moved narrative now lives in
-    // a docs/reference/<theme>.md file named by the pointer table at its top.
+    // layer itself. 94 365 B before #445 (A1), 36 648 B before #1317; each moved
+    // narrative lives in a docs/reference/<theme>.md file named by the pointer
+    // table at its top, and four code-only sections in the path-scoped rule below.
     path: "CLAUDE.md",
     maxBytes: CLAUDE_MD_BUDGET_BYTES,
+    loaded: "on every turn",
+    detail: "docs/reference/<theme>.md (see the pointer table at the top of CLAUDE.md)",
+  },
+  {
+    // #1317: the four sections CLAUDE.md delegates, moved verbatim (5 937 B of
+    // it). Loaded on demand, by path: only a session that reads or edits a file
+    // under packages/cli/src pays for it. 8 KiB leaves it room to grow without
+    // letting it become a second always-loaded file by accident.
+    path: ".claude/rules/proxy-internals.md",
+    maxBytes: 8 * 1024,
+    loaded: "on demand, when a file under packages/cli/src is read or edited",
     detail: "docs/reference/<theme>.md (see the pointer table at the top of CLAUDE.md)",
   },
 ];
+
+/** The failure text for every budgeted file but CLAUDE.md, which owns its own. */
+function overBudgetMessage(b: Budget, size: number): string {
+  return (
+    `${b.path} is ${size} B, over its ${b.maxBytes} B budget (+${size - b.maxBytes}). ` +
+    `It is loaded ${b.loaded}: move the measurements / incident narrative / history into ` +
+    `${b.detail} and leave a one-line pointer. Raising the budget is a #445 decision, not a fix.`
+  );
+}
 
 describe("harness byte budgets (#445)", () => {
   test("positive control: every budgeted file exists and is non-empty", () => {
     // A renamed or deleted file would otherwise pass the size check vacuously.
     for (const b of BUDGETS) {
       const full = join(REPO_ROOT, b.path);
-      expect(existsSync(full), `${b.path} is budgeted but does not exist — update BUDGETS`).toBe(true);
+      expect(existsSync(full), `${b.path} is budgeted but does not exist — update BUDGETS`).toBe(
+        true
+      );
       expect(statSync(full).size).toBeGreaterThan(0);
     }
   });
@@ -83,9 +112,7 @@ describe("harness byte budgets (#445)", () => {
         size,
         b.path === "CLAUDE.md"
           ? claudeMdBudgetMessage(size, b.maxBytes)
-          : `${b.path} is ${size} B, over its ${b.maxBytes} B budget (+${size - b.maxBytes}). ` +
-            `It is loaded on every turn: move the measurements / incident narrative / history into ` +
-            `${b.detail} and leave a one-line pointer. Raising the budget is a #445 decision, not a fix.`,
+          : overBudgetMessage(b, size)
       ).toBeLessThanOrEqual(b.maxBytes);
     });
 
@@ -99,14 +126,26 @@ describe("harness byte budgets (#445)", () => {
       // SKILL.md avoids a false positive on CLAUDE.md, whose "reference.md"
       // substring only ever occurs inside "settings-reference.md".
       if (b.path.includes("SKILL.md") && text.includes("reference.md")) {
-        expect(existsSync(join(dirname(full), "reference.md")), `${b.path} points to reference.md, which is missing`).toBe(true);
+        expect(
+          existsSync(join(dirname(full), "reference.md")),
+          `${b.path} points to reference.md, which is missing`
+        ).toBe(true);
       }
       // CR #449 (non-blocking): CLAUDE.md also points at docs/settings-reference.md,
       // docs/three-layer-architecture.md and docs/deployment/*.md — match any
       // docs/ path, the existence check is the same and the cost is nil.
       const refs = text.match(/docs\/[A-Za-z0-9/._-]+\.md/g) ?? [];
       for (const r of refs) {
-        expect(existsSync(join(REPO_ROOT, r)), `${b.path} points to ${r}, which is missing`).toBe(true);
+        expect(existsSync(join(REPO_ROOT, r)), `${b.path} points to ${r}, which is missing`).toBe(
+          true
+        );
+      }
+      // #1317: a delegated rule is a pointer too — named, it must exist.
+      const ruleRefs = text.match(/\.claude\/rules\/[A-Za-z0-9._-]+\.md/g) ?? [];
+      for (const r of ruleRefs) {
+        expect(existsSync(join(REPO_ROOT, r)), `${b.path} points to ${r}, which is missing`).toBe(
+          true
+        );
       }
     });
   }
@@ -117,8 +156,8 @@ describe("CLAUDE.md budget boundary (#445 A2)", () => {
   // These pins make the gate falsifiable: raise CLAUDE_MD_BUDGET_BYTES by one
   // byte and the first test below goes red.
 
-  test("the budget is 36 864 B", () => {
-    expect(CLAUDE_MD_BUDGET_BYTES).toBe(36 * 1024);
+  test("the budget is 32 768 B", () => {
+    expect(CLAUDE_MD_BUDGET_BYTES).toBe(32 * 1024);
   });
 
   test("one byte over the budget is refused, exactly at the budget is accepted", () => {
@@ -139,5 +178,65 @@ describe("CLAUDE.md budget boundary (#445 A2)", () => {
     const msg = claudeMdBudgetMessage(CLAUDE_MD_BUDGET_BYTES + 1);
     expect(msg).toContain("docs/reference/<theme>.md");
     expect(msg).toContain("one-line pointer");
+  });
+});
+
+describe("the path-scoped rule CLAUDE.md delegates to (#1317)", () => {
+  const RULE_REL = ".claude/rules/proxy-internals.md";
+  const DELEGATED = [
+    "## Adapter Pipeline (v5.14.0+)",
+    "## Web Search Interception (v7.1+)",
+    "## OpenAI-Compatible Ingress (v7.2+)",
+    "## Channel Mode (MCP, v6.4.0+)",
+  ];
+  const read = (rel: string) => readFileSync(join(REPO_ROOT, rel), "utf-8").replace(/\r\n/g, "\n");
+
+  test("the rule is budgeted, so its own growth has a gate", () => {
+    // Remove its row from BUDGETS and the size and pointer checks pass vacuously.
+    expect(BUDGETS.map((b) => b.path)).toContain(RULE_REL);
+  });
+
+  test("the rule keeps a `paths:` frontmatter naming packages/cli/src", () => {
+    // Without a parsable `paths:` block Claude Code loads a rule at launch, on
+    // every turn, like CLAUDE.md: the saving is void and no size goes red. This
+    // pins the SHAPE of the block as text. That the client loads the rule on a
+    // matching read was measured on one seat, not here.
+    const text = read(RULE_REL);
+    expect(text.startsWith("---\npaths:\n")).toBe(true);
+    const end = text.indexOf("\n---\n", 4);
+    expect(end, "the frontmatter is closed").toBeGreaterThan(0);
+    const patterns = text
+      .slice(4, end)
+      .split("\n")
+      .filter((line) => line.trim().startsWith("- "))
+      .map((line) => line.trim().slice(2).replace(/^"|"$/g, ""));
+    expect(patterns).toContain("packages/cli/src/**");
+    expect(patterns).toContain(".claude/worktrees/*/packages/cli/src/**");
+  });
+
+  test("each delegated section lives in the rule once and no longer in CLAUDE.md", () => {
+    const rule = read(RULE_REL);
+    const claude = read("CLAUDE.md");
+    for (const heading of DELEGATED) {
+      expect(rule.split(heading).length - 1, `${heading} in the rule`).toBe(1);
+      expect(claude.includes(heading), `${heading} is back in CLAUDE.md`).toBe(false);
+    }
+  });
+
+  test("CLAUDE.md names the rule", () => {
+    // The pointer test above is vacuous on a file that points at nothing.
+    expect(read("CLAUDE.md").includes(RULE_REL)).toBe(true);
+  });
+
+  test("the rule's over-budget message says it is loaded on demand", () => {
+    // "Loaded on every turn" would send the author to slim a file that only
+    // sessions under packages/cli/src pay for: the message names the real cost.
+    const row = BUDGETS.find((b) => b.path === RULE_REL);
+    if (!row) throw new Error("the rule has no budget row");
+    const msg = overBudgetMessage(row, 9 * 1024);
+    expect(msg).toContain(`${RULE_REL} is 9216 B, over its 8192 B budget (+1024)`);
+    expect(msg).toContain(
+      "It is loaded on demand, when a file under packages/cli/src is read or edited"
+    );
   });
 });

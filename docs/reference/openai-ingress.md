@@ -1,6 +1,6 @@
 # OpenAI-Compatible Ingress (`/v1/chat/completions`)
 
-Decision layer: `CLAUDE.md` § "OpenAI-Compatible Ingress". This file holds the translation detail.
+Decision layer: the path-scoped rule `.claude/rules/proxy-internals.md` § "OpenAI-Compatible Ingress" (moved verbatim out of `CLAUDE.md` by #1317). This file holds the translation detail.
 
 Anthropic is the **native** ingress (`/v1/messages`). `POST /v1/chat/completions` is a **translated**
 ingress: an OpenAI-format request is converted to Anthropic shape, run through the **same** routing

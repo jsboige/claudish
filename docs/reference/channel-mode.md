@@ -1,6 +1,6 @@
 # Channel mode — developer reference
 
-**Deferred from `CLAUDE.md` (v6.4.0+ section).** The wire-format constraint and the "why isn't it rendering?" checklist stay summarized in `CLAUDE.md`; this file holds the full contract. User-facing tool docs: `docs/usage/mcp-server.md` (§ Channel Mode).
+**Deferred from `CLAUDE.md` (v6.4.0+ section; since #1317 the summary lives in the path-scoped rule `.claude/rules/proxy-internals.md`, moved verbatim).** The wire-format constraint and the "why isn't it rendering?" checklist stay summarized there; this file holds the full contract. User-facing tool docs: `docs/usage/mcp-server.md` (§ Channel Mode).
 
 The MCP server supports a channel mode that enables async model sessions with push notifications.
 

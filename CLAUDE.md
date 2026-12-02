@@ -2,20 +2,21 @@
 
 Planned-but-unimplemented work lives in `ROADMAP.md` (upstream-shaped) and `ROADMAP-FORK.md` (this fork's parked items), each with an explicit trigger condition.
 
-**This file is the decision layer: what an agent must know *before* acting.** Detail is deferred, not deleted — each pointer below leads to the full text:
+**This file is the decision layer: what an agent must know *before* acting.** Detail is deferred, not deleted — each pointer below leads to the full text. Rules that matter only under `packages/cli/src` are path-scoped: they live in `.claude/rules/proxy-internals.md` and load when Claude Code reads or edits a matching file, not on every turn.
 
 | Topic | Full reference |
 |---|---|
 | Routing syntax, shortcuts, `defaultProvider`, custom endpoints, vendor prefixes, local models, scoped `inboundKeys` (allowlist-only) | `docs/settings-reference.md` (§5–§7.6, §9, §12) |
-| Three-layer adapter architecture, class-name Rosetta stone | `docs/three-layer-architecture.md` |
+| Adapter pipeline rules (composition, parser selection, served-model header); three-layer architecture, class-name Rosetta stone | `.claude/rules/proxy-internals.md` · `docs/three-layer-architecture.md` |
 | `stream:false`, inline system messages, capture, debug logging, translation debugging | `docs/reference/proxy-pipeline-notes.md` |
-| Web search interception paths, fallback chains, components | `docs/reference/web-search-interception.md` |
+| Web search interception: the three lanes (rule), paths, fallback chains, components | `.claude/rules/proxy-internals.md` · `docs/reference/web-search-interception.md` |
 | Relay internals (header build, prober, compression, outage reconciliation) | `docs/reference/relay-internals.md` |
 | Budget failover: cascade walk, notices, backoff, Qwen/GLM thinking measurements | `docs/reference/budget-failover.md` · `.env.sidecar.example` |
 | Capability vocabulary (#83 — wired, gate `CLAUDISH_CAPABILITY_VOCAB` default off) | `docs/reference/capability-vocabulary.md` |
 | Signature-based role routing (#82 — design only, unarbitrated, no code) | `docs/reference/signature-routing.md` · `ROADMAP-FORK.md` |
 | Haiku → swift debrayage — staged widening (02/11 : po-2028 in swift trial on user directive, revert if net PAYG rises; ai-01 + po-2024 excluded) | `docs/reference/haiku-swift-debrayage.md` · `ROADMAP-FORK.md` |
-| OpenAI-compatible ingress (`/v1/chat/completions`) translation | `docs/reference/openai-ingress.md` |
+| OpenAI-compatible ingress (`/v1/chat/completions`): its rules and the translation detail | `.claude/rules/proxy-internals.md` · `docs/reference/openai-ingress.md` |
+| Channel mode (MCP, `claude/channel`): wire rules and rendering gates, full contract | `.claude/rules/proxy-internals.md` · `docs/reference/channel-mode.md` |
 | Delegating a grain to a cloud agent or a worker — read before writing a work order or accepting its pull request | `docs/reference/delegation-protocol.md` · `.github/ISSUE_TEMPLATE/grain.md` |
 | Coordination program — objectives and the issues that carry them, consolidation, issue upkeep, what goes in a queue; read before building a queue or taking over the coordinator seat | `docs/reference/coordination-program.md` |
 | Ops runbook — watchdog, drain/recreate, events, compaction, archive | `docs/reference/ops-scripts.md` |
@@ -59,21 +60,6 @@ Rules (narratives, measurements and code pointers: `docs/reference/model-routing
 
 Adding an aggregator resolver: implement `ModelCatalogResolver` in `providers/catalog-resolvers/`, register in `model-catalog-resolver.ts` — nothing else changes. Catalog extraction, recommendations and portal: [models-index](https://github.com/MadAppGang/models-index).
 
-## Adapter Pipeline (v5.14.0+)
-
-`ComposedHandler = FormatConverter (explicit adapter) + ModelTranslator (auto-selected by model id) + ProviderTransport`
-
-- **L1 FormatConverter** (`adapters/api-format.ts`) — wire format: OpenAI, AnthropicPassthrough, Gemini, Codex, OllamaCloud, LiteLLM. Message/tool conversion: `handlers/shared/format/openai-messages.ts`.
-- **L2 ModelTranslator** (`adapters/model-dialect.ts`) — model dialect (context windows, thinking→reasoning_effort, vision rules): GLM, Grok, MiniMax, DeepSeek, Qwen, Codex.
-- **L3 ProviderTransport** (`providers/transport/types.ts`) — auth, endpoints, headers, rate limits; aggregators (LiteLLM, OpenRouter) may override the stream format to `openai-sse`.
-
-**Stream parser selection — 3-tier priority, in this order**: `transport.overrideStreamFormat()` → `modelAdapter.getStreamFormat()` → `providerAdapter.getStreamFormat()`. Parsers in `handlers/shared/stream-parsers/`: `openai-sse` (most providers), `anthropic-sse` (MiniMax/Kimi direct), `gemini-sse`, `ollama-jsonl`, `openai-responses-sse` (Codex).
-
-- **`x-claudish-served-model` names the concrete that served (#1128)** — value = the exact string the capture records (composed: `bareModelName`; native: post-pin `payload.model`), both ingresses; **omitted when unknown — never guessed** (synthetic answers, refusals, transport fallback). Any NEW response rebuild on a serving path must carry it across (`carryServedModelHeader`, the #229 pattern).
-- **Add a provider**: one entry in `PROVIDER_PROFILES` (`providers/provider-profiles.ts`).
-- **Add a model**: a ModelTranslator adapter, registered in `adapters/dialect-manager.ts`.
-- **Verify wiring**: `claudish --probe <model>` prints the full composition.
-
 ## Never-Hang Constraints (non-negotiable)
 
 The proxy sits inside an agentic loop: whatever stalls a turn stalls the agent. Corpora, drain design, filter calibration: `docs/reference/never-hang.md`.
@@ -92,16 +78,6 @@ The proxy sits inside an agentic loop: whatever stalls a turn stalls the agent. 
 - **A frame's `event:` line and its JSON `type` must agree (#772)** — repaired at the single `emitDataLine` chokepoint (pipeline + relay); coherent frames relay byte-for-byte; a payload is never promoted to `message_start`/`message_stop`. Kill switch `CLAUDISH_FRAME_COHERENCE=0`.
 - **Strip inline `role: "system"` messages** (Claude Code v2.1.153+ injects them) and merge into the top-level `system` field — `anthropic-sse` in `composed-handler.ts` and the OpenAI path in `openai-messages.ts`. Z.AI, MiniMax and Kimi reject anything but `user`/`assistant`.
 - **The container healthcheck answers LIVENESS, not "serving" (#1263)** — `/health` answers 503 `stalled` while a stream is in flight; a 200-only check turns that into `unhealthy`, and a host autoheal then restarts the sidecar without a drain. Compose + Dockerfile run `packages/cli/src/fork/server/healthcheck-liveness.ts` (any answer = alive, no answer = dead). Detail: `docs/reference/ops-scripts.md`.
-
-## Web Search Interception (v7.1+)
-
-Provider web-search tool calls (`web_search`, `brave_web_search`, `tavily_search`) and GLM `<searchWeb>` tags are dispositioned **three ways** — a bare forward fails on non-Anthropic providers, but a tool the client declared under that exact name is the client's to serve.
-
-- **Three lanes, in order**: (1) client declared a web tool under the **provider's exact name** (`web_search`) → **forward verbatim** (#498). (2) `WebSearch` declared, not the exact name → **remap** to a synthetic tool_use. (3) Nothing web-capable declared → suppress and inject as text + `end_turn`. The loop must never stall either way; both names declared → lane 1; the `<searchWeb>` TAG path keeps lanes 2/3.
-- **On the Z.AI wire, `server_tool_use` comes with two siblings** (whole-input `content_block_start`, assistant-side `tool_result`) — both suppressed, or the following deltas/stops desync. Regression: `format-translation.test.ts` ("Chantier D").
-- **Any frame the parser drops takes its `event:` line and blank separator with it (S4-a)**: `event:` lines are held until the data line is adjudicated; an orphan delta/stop is dropped whole. Synthetic tails preserve an upstream `stop_reason` and never emit a second terminal pair. Pins: `anthropic-sse-s4a.test.ts`.
-
-Backend fallback chain (SearXNG → direct HTTP → error text), retries, size caps: `docs/reference/web-search-interception.md`.
 
 ## Relay / Sidecar Mode (v7.2+)
 
@@ -150,16 +126,6 @@ Substitutes the *model itself* for a whole **role** (`opus`/`sonnet`/`haiku`/`fa
 - **A session's UPSTREAM output tokens can be capped (#317 B, `fork/session-budget.ts`)** — per `(X-Claudish-Machine, session_id)`, 24 h sliding. `CLAUDISH_SESSION_BUDGET_CEILING` refuses locally (labeled 429, before any upstream is paid; the wording is load-bearing, no quota-class word) and `CLAUDISH_SESSION_BUDGET_WARN` only marks; both inert without env. **The hub's WARN 5M / CEILING 20M are user-confirmed (registry Q-90 (a), 30/11)** — moving or disarming them is still the user's call; an agent never does it alone.
 - **The thinking switches are re-read per request**: `CLAUDISH_QWEN_THINKING` (`disabled` default · `passthrough` · `budget:<n>`, and **unset is not neutral**: Qwen reasons by default and the Token Plan bills on output) and `CLAUDISH_GLM_THINKING` (`passthrough` default · `disabled`). Qwen's switch has a different form on each wire and each wire ignores the other's, GLM's is binary and only an explicit `disabled` touches the unprobed `zai@` wire: `docs/reference/budget-failover.md` §`CLAUDISH_QWEN_THINKING` / §`CLAUDISH_GLM_THINKING`.
 
-## OpenAI-Compatible Ingress (v7.2+)
-
-`/v1/messages` is the **native** ingress; `POST /v1/chat/completions` is a **translated** one — converted to Anthropic shape, run through the **same** `getHandlerForRequest` → `ComposedHandler.handle` pipeline, then translated back. An OpenAI client inherits the routing cascade, budget failover, accounting and leak policy for free, by changing `base_url` alone. Detail: `docs/reference/openai-ingress.md`.
-
-- **Never-hang holds here too**: a malformed stream degrades to a single terminal chunk + `data: [DONE]` (block and stop-reason mapping: reference §Response translators).
-- **A failover notice never rides the content here (#229)** — it arrives in the `x-claudish-failover-notice` response header (base64 UTF-8), streaming and JSON alike. The gate is the route (`noticePolicyForIngress`), never a user-agent. `/v1/messages` keeps the in-content block 0 for the Claude Code agent loop.
-- **Request-side thinking controls are mapped (#435)** — `enable_thinking` / `reasoning_effort` land on the house `thinking` object, always as a legal block (budget rules: reference §Request-side thinking controls).
-- **`content: null` + `finish_reason:"length"` is a reasoning model that spent `max_tokens` before any text** — no error is raised. Raise the budget, send `enable_thinking:false` (#435), or use `/v1/messages`.
-- **The relay is path-aware** — a sidecar forwards to the same route the client hit; the deep liveness probe stays on `/v1/messages`.
-
 ## Traffic Analysis & Anthropic Policy
 
 **Default instrument for a live trace question is the `claudish_traffic` MCP tool (#72)** — histogram rendered up to now, declarative `GAP`, cron/interactive split, `UNKNOWN` on a rotated corpus. The scripts remain for scheduled surveillance and capture-side analysis — never hand-rolled grep (the format false-positives naively). Usage, flags, ⚠ reading rules, the canonical instrument catalogue: `docs/reference/traffic-analysis.md` §Scripts + `docs/reference/ops-scripts.md`.
@@ -175,16 +141,6 @@ Reading rules that change verdicts:
 
 Capture format, archive/GDrive retention, device-id attribution, exact commands: `docs/reference/traffic-analysis.md`.
 
-## Channel Mode (MCP, v6.4.0+)
-
-Async model sessions with push notifications, on the low-level `Server` class declaring `experimental: { 'claude/channel': {} }`. 13 tools, gated by `CLAUDISH_MCP_TOOLS` (`all` default · `low-level` · `agentic` · `channel`). Wire contract pinned by `channel-wire-format.test.ts`.
-
-- **`meta` keys must match `[a-zA-Z0-9_]+`** — Claude Code **silently drops** keys with hyphens or other characters. Keep new `extraMeta` keys underscore-only.
-- **Emitting a correct frame is not enough.** Rendering is gated client-side: CC ≥ v2.1.80; Anthropic auth via claude.ai or Console key; an **interactive** session (`-p` mode drops frames silently); the server declared in `.mcp.json` / `~/.claude.json` (**`--mcp-config` is not consulted**); and the server **named in `--channels`** or `--dangerously-load-development-channels`.
-- `CLAUDISH_CHANNEL_TRACE=1` (+ `CLAUDISH_CHANNEL_TRACE_FILE` when the host swallows stderr) traces producer → bridge → wire, so a server-side drop is distinguishable from client-side gating. Off by default.
-
-Full contract, launch commands, diagnostics: `docs/reference/channel-mode.md`. Tests: `bun test --cwd . ./packages/cli/src/channel/*.test.ts` (win32 counts and skip classes in that reference).
-
 ## Debugging & Tests
 
 Failed-translation workflow: `claudish --model X --debug "say hello"` → `claudish --probe X` (verify the composition) → `/debug-logs logs/claudish_*.log` (diagnoses the mode, extracts SSE fixtures, writes a regression test) → `bun test packages/cli/src/format-translation.test.ts`. Templates: `docs/reference/proxy-pipeline-notes.md`.
@@ -197,7 +153,7 @@ Failed-translation workflow: `claudish --model X --debug "say hello"` → `claud
 
 **PowerShell ops scripts have their own suite**: `bun run test:scripts` (pwsh 7) and `test:scripts:win51` — **the interpreter the scheduled tasks actually use**; run both, they do not agree, and 5.1 ships. ⚠ **A `.ps1`/`.psm1` edit is also checked by `encoding-bom.Tests.ps1`** (#519) — a BOM-less file must stay pure ASCII, and a targeted `-Path <file>` run never executes that guard. ⚠ **Dot-sourcing `claudish-drain.ps1` clobbers `$ClaudishHome`** — a sandboxed test must assert on the log path too. Runbook: `docs/reference/ops-scripts.md`.
 
-**The always-loaded files have byte budgets, and a gate** — `packages/cli/src/test-support/harness-budget.test.ts` refuses `CLAUDE.md` above **36 864 B** (36 KiB); the failure message names the `docs/reference/<theme>.md` file the detail belongs in.
+**The loaded files have byte budgets, and a gate** — `packages/cli/src/test-support/harness-budget.test.ts` refuses `CLAUDE.md` above **32 768 B** (32 KiB) and the path-scoped `.claude/rules/proxy-internals.md` above 8 KiB, and requires that rule to keep its `paths:` frontmatter (without it the rule loads on every turn and the saving is void); the failure message names the `docs/reference/<theme>.md` file the detail belongs in.
 
 ## Learned Preferences
 
