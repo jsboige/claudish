@@ -78,7 +78,33 @@ export class MiniMaxModelDialect extends BaseAPIFormat {
   }
 
   protected override applyAnthropicWireReasoning(request: any, originalRequest: any): any {
-    return this.applyMiniMaxThinking(request, originalRequest);
+    this.applyMiniMaxThinking(request, originalRequest);
+    return this.applyFlashThinkingFloor(request);
+  }
+
+  /**
+   * M3.1-Flash cannot think less than adaptive (#585): a `thinking.type:
+   * "disabled"` that reaches the wire is a 400/2013 ("requires adaptive
+   * thinking; thinking.type='disabled' … is not allowed"). Measured live
+   * 2026-10-21: WebFetch one-shots (msgs=1, haiku role) send disabled and
+   * took the 400 straight back.
+   *
+   * A MODEL constraint, not a preference: it runs after the effort mapping,
+   * so `effort: none` on Flash lands on the same floor as a client-disabled.
+   * `adaptive` is the minimum the model accepts; dropping the field would
+   * reset Flash to its max-when-omitted default. M3 keeps `disabled` — it
+   * accepts the off switch. Anthropic wire only: on the OpenAI wire
+   * `thinking` is not the switch the endpoint reads.
+   */
+  private applyFlashThinkingFloor(request: any): any {
+    if (/m3\.1/i.test(String(this.modelId ?? "")) && request?.thinking?.type === "disabled") {
+      request.thinking = { type: "adaptive" };
+      log(
+        `[MiniMaxModelDialect] M3.1-Flash rejects thinking.type=disabled (400/2013) — sending adaptive instead (model ${this.modelId})`
+      );
+    }
+
+    return request;
   }
 
   /**

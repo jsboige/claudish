@@ -183,6 +183,20 @@ export const CustomEndpointSimpleSchema = z
      * invented evidence (same class as the missing-sample rule).
      */
     deriveContextLimit: z.boolean().optional(),
+    /**
+     * Drop `reasoning_content` from outbound assistant messages.
+     *
+     * The OpenAI-format converter emits that field whenever a thinking block is
+     * present in history (openai-messages.ts), independent of any opt-in. Most
+     * OpenAI-compatible backends require it (DeepSeek) or ignore it (GLM, Kimi);
+     * strict-schema APIs reject it instead — Mistral answers HTTP 422
+     * `extra_forbidden` on `body.messages[N].assistant.reasoning_content`, which
+     * fails every turn of a real thinking-mode session.
+     *
+     * For endpoints that validate their request body strictly. Defaults to
+     * false — no existing endpoint changes behavior.
+     */
+    omitReasoningContent: z.boolean().optional(),
     wire: CustomEndpointWireSchema.optional(),
   })
   .superRefine((ep, ctx) => {
@@ -211,6 +225,8 @@ export const CustomEndpointComplexSchema = z
     contextLimit: z.number().int().min(1).optional(),
     /** See CustomEndpointSimpleSchema.deriveContextLimit (#651 derivation). */
     deriveContextLimit: z.boolean().optional(),
+    /** See CustomEndpointSimpleSchema.omitReasoningContent (strict-schema backends). */
+    omitReasoningContent: z.boolean().optional(),
     wire: CustomEndpointWireSchema.optional(),
   })
   .superRefine((ep, ctx) => {

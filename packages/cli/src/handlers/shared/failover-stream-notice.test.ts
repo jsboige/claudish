@@ -1,5 +1,10 @@
 import { describe, expect, it } from "bun:test";
-import { prependNoticeToAnthropicStream } from "./failover-stream-notice.js";
+import {
+  noticeFromHeaderValue,
+  noticePolicyForIngress,
+  noticeToHeaderValue,
+  prependNoticeToAnthropicStream,
+} from "./failover-stream-notice.js";
 
 /**
  * Pin for the SSE event-boundary loop inside prependNoticeToAnthropicStream.
@@ -112,5 +117,33 @@ describe("prependNoticeToAnthropicStream — SSE boundary loop", () => {
     // Whole event processed (shifted), partial byte-for-byte at the tail.
     expect(out).toContain('"type":"content_block_delta","index":1');
     expect(out.endsWith(partial)).toBe(true);
+  });
+});
+
+/**
+ * #229 on v14 (#641 R3c): which ingress carries the notice in content.
+ *
+ * v14 holds the route gate and the header encoding, and the route's two call
+ * sites pass `noticePolicyForIngress(c.req.path)`. What v14 could NOT pin
+ * here is the armed half — the positive header pin (M5, in
+ * proxy-server-machine-arm-route.test.ts) stays `test.skip` because the
+ * cascade is not wired on this branch; that coverage is DEFERRED to the
+ * cascade-wiring grain. These two pins hold the pure half of the contract.
+ */
+describe("#229 — notice policy and header encoding", () => {
+  it("the route is the gate: only /v1/chat/completions takes the notice out of the content", () => {
+    expect(noticePolicyForIngress("/v1/chat/completions")).toEqual({ inContent: false });
+    expect(noticePolicyForIngress("/v1/messages")).toEqual({ inContent: true });
+    // Not a prefix or a suffix match: the native ingress keeps the in-content
+    // notice its agent loop reads.
+    expect(noticePolicyForIngress("/v1/messages/count_tokens").inContent).toBe(true);
+    expect(noticePolicyForIngress("/v1/chat/completions/extra").inContent).toBe(true);
+  });
+
+  it("a header value is single-line ASCII and round-trips the notice's non-ASCII punctuation", () => {
+    const notice = "[claudish] Nominal model restored — l’étape « sonnet » a repris.";
+    const value = noticeToHeaderValue(notice);
+    expect(value).toMatch(/^[A-Za-z0-9+/=]+$/);
+    expect(noticeFromHeaderValue(value)).toBe(notice);
   });
 });

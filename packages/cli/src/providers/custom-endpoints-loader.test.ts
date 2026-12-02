@@ -8,6 +8,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { credentials } from "../auth/credentials/authority.js";
 import { __resetSniffForTests } from "../auth/credentials/op-source.js";
+import {
+  convertMessagesToOpenAI,
+  stripReasoningContent,
+} from "../handlers/shared/format/openai-messages.js";
 import type { ClaudishProfileConfig } from "../profile-config.js";
 import { type DiskCacheV3, writeAllModelsCache } from "./all-models-cache.js";
 import {
@@ -888,6 +892,115 @@ describe("custom-endpoints-loader", () => {
         .get("parser-default")!
         .createHandler(makeCtx("qwen3.8-max"))!;
       expect(handlerTestSeams(defaultHandler).resolveStreamFormat?.()).toBe("openai-sse");
+    });
+  });
+
+  describe("omitReasoningContent plumbing (strict-schema backends)", () => {
+    // `main` fixed this in 810aeb4d: Mistral answers HTTP 422 extra_forbidden on
+    // `body.messages[N].assistant.reasoning_content` and failed 28 of 32 sonnet
+    // requests on 2026-08-20. Ported onto v14 (#641 R3c): the flag must reach
+    // ComposedHandler, and the pass must undo what the converter emits.
+    function makeCtx(modelName: string): ProfileContext {
+      return {
+        provider: {
+          name: "strict-schema",
+          baseUrl: "https://strict.example.com",
+          apiPath: "/v1/chat/completions",
+          apiKeyEnvVar: "CUSTOM_STRICT_SCHEMA_KEY",
+          prefixes: ["strict-schema"],
+          authScheme: "bearer",
+        },
+        modelName,
+        targetModel: modelName,
+        port: 3000,
+        apiKey: "sk-test",
+        sharedOpts: {},
+      };
+    }
+
+    function optionsOf(config: Record<string, unknown>): { omitReasoningContent?: boolean } {
+      loadCustomEndpoints(makeConfig(config));
+      const handler = getRuntimeProfiles()
+        .get("strict-schema")!
+        .createHandler(makeCtx("some-model"))!;
+      return (handler as unknown as { options: { omitReasoningContent?: boolean } }).options;
+    }
+
+    test("complex openai endpoint: the flag reaches ComposedHandler options", () => {
+      expect(
+        optionsOf({
+          "strict-schema": {
+            kind: "complex",
+            displayName: "Strict",
+            transport: "openai",
+            baseUrl: "https://strict.example.com",
+            apiPath: "/v1/chat/completions",
+            apiKey: "k",
+            omitReasoningContent: true,
+          },
+        })?.omitReasoningContent
+      ).toBe(true);
+    });
+
+    test("simple openai endpoint: the flag reaches ComposedHandler options", () => {
+      expect(
+        optionsOf({
+          "strict-schema": {
+            kind: "simple",
+            url: "https://strict.example.com/v1",
+            format: "openai",
+            apiKey: "k",
+            omitReasoningContent: true,
+          },
+        })?.omitReasoningContent
+      ).toBe(true);
+    });
+
+    test("omitted: the option stays undefined — no existing endpoint changes behavior", () => {
+      expect(
+        optionsOf({
+          "strict-schema": {
+            kind: "simple",
+            url: "https://strict.example.com/v1",
+            format: "openai",
+            apiKey: "k",
+          },
+        })?.omitReasoningContent
+      ).toBeUndefined();
+    });
+
+    test("the pass undoes the converter: a thinking history loses reasoning_content, nothing else", () => {
+      const converted = convertMessagesToOpenAI(
+        {
+          messages: [
+            {
+              role: "assistant",
+              content: [
+                { type: "thinking", thinking: "let me think" },
+                { type: "text", text: "answer" },
+              ],
+            },
+            { role: "user", content: [{ type: "text", text: "next" }] },
+          ],
+        } as any,
+        "some-model"
+      );
+      const withField = converted.filter((m: any) => "reasoning_content" in m);
+      expect(withField.length).toBeGreaterThan(0); // the converter DID emit it
+      const before = JSON.parse(JSON.stringify(converted));
+      expect(stripReasoningContent(converted)).toBe(withField.length);
+      for (const msg of converted as any[]) expect("reasoning_content" in msg).toBe(false);
+      // Same messages, same order, every other field byte-identical.
+      expect(converted).toEqual(before.map(({ reasoning_content: _r, ...rest }: any) => rest));
+    });
+
+    test("strip semantics: an empty string is dropped too, a non-array is a no-op", () => {
+      // The DeepSeek roundtrip emits "" on tool_use-only turns — a truthiness
+      // check would leave that in place and Mistral would still 422.
+      const msgs: any[] = [{ role: "assistant", reasoning_content: "" }, { role: "user" }];
+      expect(stripReasoningContent(msgs)).toBe(1);
+      expect(msgs).toEqual([{ role: "assistant" }, { role: "user" }]);
+      expect(stripReasoningContent(undefined as any)).toBe(0);
     });
   });
 });
