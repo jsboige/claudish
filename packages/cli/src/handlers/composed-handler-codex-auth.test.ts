@@ -344,6 +344,51 @@ describe("T-affinity #886 — session affinity through the real Codex transport"
     }
   });
 
+  test("a Responses retry leg retains the request affinity on headers and body", async () => {
+    delete process.env[ENV];
+    const sent: Sent[] = [];
+    // Leg 1 ends in a degenerate `parallel` wrapper, so the turn retries once
+    // (`ResponsesTurn.issueRetry` through `createLegIssuer`); leg 2 is a healthy turn.
+    const fixtures = ["codex-parallel-degenerate-stall.sse", "codex-zero-delta-multicall.sse"];
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      const body = JSON.parse(String(init?.body)) as { prompt_cache_key?: string };
+      sent.push({
+        authorization: headers.get("authorization"),
+        sessionId: headers.get("session-id"),
+        threadId: headers.get("thread-id"),
+        xSessionId: headers.get("x-session-id"),
+        promptCacheKey: body.prompt_cache_key,
+      });
+      const fixture = fixtures.shift();
+      if (!fixture) throw new Error("unexpected additional outgoing request");
+      return new Response(
+        readFileSync(new URL(`../test-fixtures/sse-responses/${fixture}`, import.meta.url), "utf8")
+      );
+    }) as typeof fetch;
+    const h = handler(codexTransport(minted("TOKEN_A"), async () => minted("TOKEN_NEW")));
+    try {
+      const response = await h.handle(context(), sessionRequest("s-responses-leg"));
+      const result = await response.text();
+      // Two sends: leg 1, then the leg the turn issued after it.
+      expect(sent).toHaveLength(2);
+      expect(response.status).toBe(200);
+      expect(result).toContain("tool_use");
+      const id = codexSessionId(sessionRequest("s-responses-leg"))!;
+      for (const attempt of sent) {
+        expect(attempt).toEqual({
+          authorization: "Bearer TOKEN_A",
+          sessionId: id,
+          threadId: id,
+          xSessionId: id,
+          promptCacheKey: id,
+        });
+      }
+    } finally {
+      await h.shutdown();
+    }
+  });
+
   test("reaches the wire again on the parameter-rejection retry: same binding, same id", async () => {
     delete process.env[ENV];
     const sent = upstreamAffinity([400, 503]);
