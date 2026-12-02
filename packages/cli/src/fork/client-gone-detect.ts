@@ -186,13 +186,20 @@ export async function probeClientGoneDetection(
  * Boot entry: measure in the background, publish the verdict, say it out loud
  * only when the capability is missing (a healthy capability is not news; a
  * silent inertness is how #1209 survives a "fixed" deploy).
+ *
+ * `probe` is the round trip to run — the real one, unless a test hands its own.
+ * A runtime answers ONE verdict: a detecting runtime can never show the
+ * `undetected` line, so that line is pinned on a forced probe (#641).
  */
-export function startClientGoneDetectionProbe(env: NodeJS.ProcessEnv = process.env): void {
+export function startClientGoneDetectionProbe(
+  env: NodeJS.ProcessEnv = process.env,
+  probe: () => Promise<ClientGoneDetection> = probeClientGoneDetection
+): void {
   if ((env.CLAUDISH_CLIENT_GONE_PROBE || "").trim() === "0") {
     verdict = "disabled";
     return;
   }
-  probeClientGoneDetection()
+  probe()
     .then((v) => {
       verdict = v;
       if (v === "detected") return;
