@@ -180,7 +180,11 @@ import {
   stripProxyOwnHeaders,
   writeNativeCredential,
 } from "./handlers/shared/native-credential-guard.js";
-import { noteProxyKeyAuthentication } from "./handlers/shared/proxy-key-rotation.js";
+import {
+  initProxyKeyRotationTracking,
+  noteProxyKeyAuthentication,
+  previousKeyHitsSnapshot,
+} from "./handlers/shared/proxy-key-rotation.js";
 import { matchesProxyKey, resolveProxyKeys } from "./handlers/shared/proxy-keys.js";
 import { isContextOverflowError } from "./handlers/shared/request-shape.js";
 // #1128 — the concrete that served, published as `x-claudish-served-model`.
@@ -726,6 +730,10 @@ export async function createProxyServer(
     process.env.CLAUDISH_PROXY_KEY ?? configSnapshot?.proxyKey,
     process.env.CLAUDISH_PROXY_KEY_PREVIOUS
   );
+  // #439 — while a rotation window is open, count per-bucket hits of the
+  // retiring key so the window can be closed by measurement, not by cutting
+  // blind (init with an empty previous leaves the tracker inert).
+  initProxyKeyRotationTracking(process.env.CLAUDISH_PROXY_KEY_PREVIOUS);
 
   // Define handlers for different roles
   const nativeHandler = new NativeHandler(
@@ -2877,6 +2885,10 @@ export async function createProxyServer(
         // name the build it probed. "unknown" = built outside the arg-fed
         // docker path.
         revision: REVISION,
+        // #439 — previous-key hits per bucket during a rotation window.
+        // Omitted entirely when no window is open (that absence IS the
+        // signal). Nothing renamed, older parsers unaffected.
+        ...(previousKeyHitsSnapshot() ?? {}),
         // #306 — the drain reads THIS to confirm the proxy actually sees its
         // flag (drain home vs container mount can differ; a VM clock skew can
         // expire a fresh flag). The reason, never the flag content.
