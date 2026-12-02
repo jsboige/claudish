@@ -155,7 +155,20 @@ param(
   # A file whose mtime is younger than this is NEVER packed in slot mode: a
   # resp-*.sse may still be open (the writer holds it; CPython's open() does
   # not share FILE_SHARE_DELETE). 30 minutes per the decision.
-  [int]$MinLooseAgeMinutes = 30
+  [int]$MinLooseAgeMinutes = 30,
+  # --- #1337: lane x day series ingestion (opt-in per seat) -------------------
+  # The hub's lane-series store (scripts/lane-matrix.py, #118) went a month
+  # stale because nothing ingested it after the night. Path of the sqlite
+  # store; empty here AND in CLAUDISH_LANE_SERIES_STORE = inert, which is every
+  # seat but the one that owns the store.
+  [string]$LaneSeriesStore = "",
+  # Bound on one ingestion, in seconds. A nightly increment is one new day plus
+  # the loose current day (about a minute); past the bound the child is killed
+  # and the night goes on. Known days are skipped, so the next run resumes.
+  # A value the wait refuses (negative) is a WARN, never a failed night.
+  [int]$LaneSeriesTimeoutSec = 1800,
+  # Interpreter for lane-matrix.py; empty = the first `python` on PATH.
+  [string]$LaneSeriesPython = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -169,6 +182,9 @@ if (-not $ArchiveDir) { $ArchiveDir = Join-Path $CaptureDir "archive" }
 # deferred path, not kill the local compaction.
 if (-not $GDriveDir -and $env:CLAUDISH_GDRIVE_ROOT) {
   $GDriveDir = ($env:CLAUDISH_GDRIVE_ROOT.TrimEnd('\') + '\Backups-Cloud\claudish')
+}
+if (-not $LaneSeriesStore -and $env:CLAUDISH_LANE_SERIES_STORE) {
+  $LaneSeriesStore = $env:CLAUDISH_LANE_SERIES_STORE
 }
 $logFile = Join-Path $CaptureDir "compaction.log"
 
@@ -236,6 +252,86 @@ function Invoke-SevenZipLogged([string]$Label, [string[]]$Argv) {
   # saw the process gone).
   $p.WaitForExit()
   return $p.ExitCode
+}
+
+# --- #1337: lane-series ingestion, NEVER counted in $errors -----------------
+# A failed ingestion must not fail the compaction (the archives are what the
+# night owes), but it must be VISIBLE: a silent skip is exactly how the store
+# went a month stale. So every outcome writes one LANE-SERIES line, and a
+# failure is a WARN that the journal keeps, outside the errors= contract.
+function ConvertTo-ProcessArg([string]$s) {
+  if ($s -notmatch '[\s"]') { return $s }
+  # CommandLineToArgvW: backslashes are literal unless they precede a quote,
+  # so double those (the closing quote included) and escape embedded quotes.
+  $e = $s -replace '(\\*)"', '$1$1\"'
+  $e = $e -replace '(\\+)$', '$1$1'
+  return '"' + $e + '"'
+}
+
+function Invoke-LaneSeriesIngest([string]$Store, [string]$ArchivesDir, [string]$LooseDir,
+                                 [string]$LooseDate, [int]$TimeoutSec, [string]$PythonExe) {
+  $matrix = Join-Path $PSScriptRoot 'lane-matrix.py'
+  if (-not (Test-Path -LiteralPath $matrix)) { Log ("WARN  LANE-SERIES skipped: {0} not found" -f $matrix); return }
+  if (-not $PythonExe) {
+    $cmd = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { $PythonExe = $cmd.Source }
+  }
+  if (-not $PythonExe) { Log "WARN  LANE-SERIES skipped: no python on PATH (set -LaneSeriesPython)"; return }
+  $argv = @('-I', $matrix, '--store', $Store, '--archives-dir', $ArchivesDir,
+            '--loose-dir', $LooseDir, '--loose-date', $LooseDate, '--top', '1')
+  $argString = (($argv | ForEach-Object { ConvertTo-ProcessArg $_ }) -join ' ')
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $PythonExe
+  $psi.Arguments = $argString
+  if ($PythonExe -match '\.(cmd|bat)$') {
+    # A shim interpreter (pyenv-win ships python.bat) goes through cmd.exe, as
+    # Invoke-SevenZipLogged does for a .cmd 7z. /s strips exactly the outer
+    # quote pair, so quoted paths inside the command line survive.
+    $psi.FileName = $env:ComSpec
+    $psi.Arguments = '/d /s /c "{0} {1}"' -f (ConvertTo-ProcessArg $PythonExe), $argString
+  }
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+  $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+  $psi.EnvironmentVariables['PYTHONIOENCODING'] = 'utf-8'
+  $t0 = Get-Date
+  try { $p = [System.Diagnostics.Process]::Start($psi) }
+  catch { Log ("WARN  LANE-SERIES failed to start ({0}): {1}" -f $PythonExe, $_.Exception.Message); return }
+  try {
+    # Both streams drained asynchronously: a child that fills one pipe while we
+    # wait on the other would otherwise deadlock until the bound.
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $errTask = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+      # Tree kill: under the cmd.exe route the interpreter is a grandchild, and
+      # PS 5.1's Process.Kill() has no tree form. taskkill /T covers both.
+      Stop-LaneSeriesChild $p
+      Log ("WARN  LANE-SERIES timed out after {0} s -> killed (not counted in errors=; known days are skipped, the next run resumes)" -f $TimeoutSec)
+      return
+    }
+    $p.WaitForExit()
+    $secs = [int]((Get-Date) - $t0).TotalSeconds
+    if ($p.ExitCode -eq 0) {
+      $first = @(($outTask.Result -split "`r?`n") | Where-Object { $_ }) | Select-Object -First 1
+      Log ("LANE-SERIES ok ({0} s): {1}" -f $secs, $first)
+    } else {
+      $last = @(($errTask.Result -split "`r?`n") | Where-Object { $_ }) | Select-Object -Last 1
+      Log ("WARN  LANE-SERIES failed rc={0} ({1} s, not counted in errors=): {2}" -f $p.ExitCode, $secs, $last)
+    }
+  } catch {
+    # A throw once the child is running (a timeout WaitForExit refuses, a .NET
+    # failure) must not orphan it: tree kill, then the call site logs it.
+    Stop-LaneSeriesChild $p
+    throw
+  }
+}
+
+function Stop-LaneSeriesChild([System.Diagnostics.Process]$Child) {
+  try { if (-not $Child.HasExited) { & taskkill.exe /T /F /PID $Child.Id 2>&1 | Out-Null } } catch {}
+  try { if (-not $Child.HasExited) { $Child.Kill() } } catch {}
 }
 
 # --- Q85 / #1095 review: an unset Drive root must COUNT, not vanish ----------
@@ -863,6 +959,29 @@ if ($GDriveDir -and (Test-Path -LiteralPath $ArchiveDir) -and (Test-Path -Litera
   }
   if ($qPurged -gt 0 -or $qNotOffsite -gt 0 -or $qUnproven -gt 0) {
     Log ("QUARANTINE purge: {0} partial(s) deleted, {1} kept (day not off-site), {2} kept (no matching deposit record)" -f $qPurged, $qNotOffsite, $qUnproven)
+  }
+}
+
+# #1337: the series reads the OFF-SITE namespace, never the local ArchiveDir.
+# Off-site holds every producer of a day (captures-<day>-<tag>.7z); the local
+# dir holds this seat's alone, and lane-matrix re-ingests a day whenever its
+# producer set changes -- a local fallback would REPLACE merged days with an
+# under-count. No mounted Drive = skipped, said in the journal.
+if ($LaneSeriesStore) {
+  if (-not ($GDriveDir -and (Test-Path -LiteralPath $GDriveDir))) {
+    Log "WARN  LANE-SERIES skipped: off-site dir unset or not mounted (the series reads every producer's archives there)"
+  } elseif ($PSCmdlet.ShouldProcess($LaneSeriesStore, 'lane-series ingest (lane-matrix.py)')) {
+    # An opt-in feeder never changes the outcome of the night it rides on: the
+    # script runs under ErrorAction Stop, so any throw inside the ingestion (a
+    # -LaneSeriesTimeoutSec that WaitForExit refuses, a .NET failure) would end
+    # the night before its SUMMARY and change its exit code. One WARN instead.
+    try {
+      Invoke-LaneSeriesIngest -Store $LaneSeriesStore -ArchivesDir $GDriveDir -LooseDir $CaptureDir `
+        -LooseDate ((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')) `
+        -TimeoutSec $LaneSeriesTimeoutSec -PythonExe $LaneSeriesPython
+    } catch {
+      Log ("WARN  LANE-SERIES failed (not counted in errors=): {0}" -f $_.Exception.Message)
+    }
   }
 }
 
