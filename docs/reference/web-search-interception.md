@@ -1,6 +1,6 @@
 # Web search interception — full reference
 
-**Deferred from `CLAUDE.md` (v7.1+ section).** The decisional summary stays in `CLAUDE.md`; this file holds the detail.
+**Deferred from `CLAUDE.md` (v7.1+ section; since #1317 the summary lives in the path-scoped rule `.claude/rules/proxy-internals.md`, moved verbatim).** The decisional summary stays there; this file holds the detail.
 
 When providers emit web search tool calls (`web_search`, `brave_web_search`, `tavily_search`) or GLM's `<searchWeb>` tags, claudish dispositions them **three ways**: forward verbatim when the client declared the provider's exact tool name, remap when the client declared `WebSearch`, suppress-and-inject otherwise. A bare forward to a provider tool would fail on non-Anthropic providers — and suppressing a tool the client itself declared is the same stall in reverse.
 
