@@ -45,7 +45,10 @@ $env:PSModulePath = (@($u, $d, $m) | Where-Object { $_ }) -join ';'
 # when -GDriveDir is not passed (measured by ai-01, c.7083536044); per-suite
 # isolation covers only the suites that remembered it. Restore in finally:
 # this file is dot-called by the CI leg, a leak would outlive the run.
-$seatEnv = @('CLAUDISH_GDRIVE_ROOT', 'CLAUDISH_SESSION_WATCH_EXEMPT_PATTERN')
+# #1337: CLAUDISH_LANE_SERIES_STORE arms compress-captures' lane-series
+# ingestion -- on the hub seat a suite would write sandbox days into the REAL
+# store.
+$seatEnv = @('CLAUDISH_GDRIVE_ROOT', 'CLAUDISH_SESSION_WATCH_EXEMPT_PATTERN', 'CLAUDISH_LANE_SERIES_STORE')
 $backup = @{}
 foreach ($n in $seatEnv) {
     $backup[$n] = [Environment]::GetEnvironmentVariable($n)

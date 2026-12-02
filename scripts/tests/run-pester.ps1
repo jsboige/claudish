@@ -22,7 +22,10 @@ param(
     [string[]]$ExcludeTagFilter = @()
 )
 
-$seatEnv = @('CLAUDISH_GDRIVE_ROOT', 'CLAUDISH_SESSION_WATCH_EXEMPT_PATTERN')
+# #1337: CLAUDISH_LANE_SERIES_STORE arms compress-captures' lane-series
+# ingestion -- on the hub seat a suite would write sandbox days into the REAL
+# store.
+$seatEnv = @('CLAUDISH_GDRIVE_ROOT', 'CLAUDISH_SESSION_WATCH_EXEMPT_PATTERN', 'CLAUDISH_LANE_SERIES_STORE')
 $backup = @{}
 foreach ($n in $seatEnv) {
     $backup[$n] = [Environment]::GetEnvironmentVariable($n)
