@@ -17,7 +17,10 @@
       3. the relay - scripts/relay-journal.ps1 reads from a byte watermark,
          never truncates, restarts from 0 on a journal smaller than its
          watermark instead of skipping, and moves the watermark only under
-         -CommitWatermark (a cycle whose post failed reads its records again).
+         -CommitWatermark -Through <offset>.<id>, the token its read printed
+         after the records (a cycle whose post failed reads its records again;
+         a record written between the read and the commit is read next cycle,
+         never lost - the review's reproduction is pinned below).
 
     Every case runs the real functions in a sandbox home and asserts on the
     SANDBOX paths. Pester 6: a helper a It block calls lives in BeforeAll.
@@ -636,6 +639,8 @@ Describe 'relay-journal.ps1 - the relay half (#1321)' {
     BeforeAll {
         $script:R1 = "2026-12-02T02:15:00Z`tperformed`tuptime_h=24.3`tclients_cut=0; cap=10`treason=proactive uptime 24.3h"
         $script:R2 = "2026-12-03T02:15:00Z`tdeferred`tuptime_h=48.1`tdeferred above cap 10; would_cut=14; waited_s=300`treason=proactive uptime 48.1h"
+        # R2 with another content and the SAME length.
+        $script:R3 = $script:R2.Replace('48.1', '48.2')
 
         function Add-Records([string]$Journal, [string[]]$Lines) {
             $text = ''
@@ -648,14 +653,44 @@ Describe 'relay-journal.ps1 - the relay half (#1321)' {
             }
         }
 
-        # Returns the printed lines. -ExitCode receives the script's exit code.
+        # The recipe's two runs. A READ prints its records, then one END line
+        # that is not a record. Unless -NoCommit, the COMMIT follows with the
+        # token that read printed. Returns the read's lines without its END
+        # line, then the commit's lines without its receipt; the raw lines of
+        # the last commit stay in $script:LastCommit. -ExitCode receives the
+        # commit's code, or the read's when there was nothing to commit.
         function Invoke-Relay([string]$Journal, [string]$Watermark, [switch]$NoCommit, [ref]$ExitCode) {
-            # A switch is splatted from a hashtable, never from an array.
-            $commit = @{ CommitWatermark = $true }
-            if ($NoCommit) { $commit = @{} }
-            $out = @(& $script:RelayPath -Path $Journal -WatermarkPath $Watermark -TagField @commit *>&1 | ForEach-Object { "$_" })
+            $read = @(Invoke-RelayRead $Journal $Watermark)
+            $readExit = $LASTEXITCODE
+            $token = Get-RelayToken $read
+            $records = @($read | Where-Object { -not (Test-RelayEndLine $_) })
+            if ($NoCommit -or $null -eq $token) {
+                if ($null -ne $ExitCode) { $ExitCode.Value = $readExit }
+                return $records
+            }
+            $script:LastCommit = @(Invoke-RelayCommit $Journal $Watermark $token)
             if ($null -ne $ExitCode) { $ExitCode.Value = $LASTEXITCODE }
-            return $out
+            return (@($records) + @($script:LastCommit | Where-Object { $_ -notmatch '^RELAY-JOURNAL-COMMITTED\t' }))
+        }
+
+        # The two runs on their own, exactly as the recipe calls the script.
+        function Invoke-RelayRead([string]$Journal, [string]$Watermark) {
+            return @(& $script:RelayPath -Path $Journal -WatermarkPath $Watermark -TagField *>&1 | ForEach-Object { "$_" })
+        }
+
+        function Invoke-RelayCommit([string]$Journal, [string]$Watermark, [string]$Token) {
+            return @(& $script:RelayPath -Path $Journal -WatermarkPath $Watermark -CommitWatermark -Through $Token *>&1 | ForEach-Object { "$_" })
+        }
+
+        function Test-RelayEndLine([string]$Line) {
+            return ($Line -match '^RELAY-JOURNAL-END\t')
+        }
+
+        # The token of the one END line a read prints: <offset>.<id>.
+        function Get-RelayToken([string[]]$Lines) {
+            $ends = @($Lines | Where-Object { Test-RelayEndLine $_ })
+            if ($ends.Count -ne 1) { return $null }
+            return ($ends[0] -replace '^RELAY-JOURNAL-END\t', '')
         }
 
         function Get-Watermark([string]$Watermark) {
@@ -706,20 +741,184 @@ Describe 'relay-journal.ps1 - the relay half (#1321)' {
         $out[0] | Should -Be ("INFO`t" + $script:R1)
     }
 
-    It 'a failed post loses nothing: an uncommitted read is read again, and the commit follows the good post' {
+    It 'a failed post loses nothing: an uncommitted read is read again, and the commit names the read that was posted' {
         # Cycle 1 reads without committing; its post fails.
         Add-Records $J @($script:R1)
         $null = Invoke-Relay $J $WM -NoCommit
         # Cycle 2: a new record. The uncommitted read prints both; the post
-        # succeeds; the commit that follows moves the watermark past both.
+        # succeeds; the commit that follows moves the watermark to the END
+        # token of THAT read, past both.
         Add-Records $J @($script:R2)
-        $null = Invoke-Relay $J $WM -NoCommit
+        $second = @(Invoke-RelayRead $J $WM)
+        $second.Count | Should -Be 3
         (Get-Watermark $WM) | Should -Be -1
-        $out = @(Invoke-Relay $J $WM)
-        $out.Count | Should -Be 2
+        $null = Invoke-RelayCommit $J $WM (Get-RelayToken $second)
+        (Get-Watermark $WM) | Should -Be (Get-Length $J)
+        @(Invoke-Relay $J $WM).Count | Should -Be 0
+    }
+
+    It 'a read ends with ONE END line - the offset after its last complete record and the journal id - and it is not a record' {
+        Add-Records $J @($script:R1, $script:R2)
+        $out = @(Invoke-RelayRead $J $WM)
+        $out.Count | Should -Be 3
         $out[0] | Should -Be ("INFO`t" + $script:R1)
         $out[1] | Should -Be ("WARN`t" + $script:R2)
+        $out[2] | Should -Match ('^RELAY-JOURNAL-END\t' + (Get-Length $J) + '\.[0-9a-f]{16}$')
+        (Get-RelayToken $out) | Should -Be ((Get-Length $J).ToString() + '.' + ($out[2] -replace '^RELAY-JOURNAL-END\t\d+\.', ''))
+    }
+
+    It 'a read with nothing new still prints its END token at the watermark, and committing it moves nothing' {
+        Add-Records $J @($script:R1)
+        $null = Invoke-Relay $J $WM
+        $before = Get-Watermark $WM
+        $out = @(Invoke-RelayRead $J $WM)
+        $out.Count | Should -Be 1
+        ((Get-RelayToken $out) -replace '\.[0-9a-f]+$', '') | Should -Be $before.ToString()
+        $LASTEXITCODE | Should -Be 0
+        $null = Invoke-RelayCommit $J $WM (Get-RelayToken $out)
+        (Get-Watermark $WM) | Should -Be $before
+        @(Invoke-RelayRead $J $WM).Count | Should -Be 1
+    }
+
+    It 'the commit prints one receipt and no record' {
+        Add-Records $J @($script:R1, $script:R2)
+        $token = Get-RelayToken @(Invoke-RelayRead $J $WM)
+        $out = @(Invoke-RelayCommit $J $WM $token)
+        $LASTEXITCODE | Should -Be 0
+        $out.Count | Should -Be 1
+        $out[0] | Should -Be ("RELAY-JOURNAL-COMMITTED`t" + (Get-Length $J))
+        (Get-Watermark $WM) | Should -Be (Get-Length $J)
+    }
+
+    It 'CR: a record written between the read and the commit is relayed by the NEXT read - never printed only by a run nobody posts' {
+        # The review's reproduction: the journal holds t1; the read prints it
+        # and the cycle posts it; the watchdog appends t2; the commit runs.
+        Add-Records $J @($script:R1)
+        $first = @(Invoke-RelayRead $J $WM)
+        $len1 = Get-Length $J
+        Add-Records $J @($script:R2)
+        (Get-Length $J) | Should -BeGreaterThan $len1
+        $commit = @(Invoke-RelayCommit $J $WM (Get-RelayToken $first))
+        $LASTEXITCODE | Should -Be 0
+        $commit.Count | Should -Be 1
+        $commit[0] | Should -Be ("RELAY-JOURNAL-COMMITTED`t" + $len1)
+        # The watermark stops where the posted records stopped...
+        (Get-Watermark $WM) | Should -Be $len1
+        # ...so t2 is still to relay: once, and not before its own read.
+        $next = @(Invoke-Relay $J $WM)
+        $next.Count | Should -Be 1
+        $next[0] | Should -Be ("WARN`t" + $script:R2)
+        (Get-Watermark $WM) | Should -Be (Get-Length $J)
         @(Invoke-Relay $J $WM).Count | Should -Be 0
+    }
+
+    It 'the commit refuses -CommitWatermark without a token: exit 2, no watermark, the record still to relay' {
+        Add-Records $J @($script:R1)
+        $out = @(& $script:RelayPath -Path $J -WatermarkPath $WM -CommitWatermark *>&1 | ForEach-Object { "$_" })
+        $LASTEXITCODE | Should -Be 2
+        (Get-Watermark $WM) | Should -Be -1
+        (@($out | Where-Object { $_ -match 'needs -Through' }).Count) | Should -Be 1
+        @(Invoke-Relay $J $WM -NoCommit).Count | Should -Be 1
+    }
+
+    It 'the commit refuses a token that is not <offset>.<id>: exit 2, no watermark' {
+        Add-Records $J @($script:R1)
+        foreach ($bad in @('', '17', 'abc', ('17.' + ('0' * 15)), ('17.' + ('g' * 16)), ('-1.' + ('0' * 16)), (('9' * 10) + '.' + ('0' * 16)))) {
+            $out = @(Invoke-RelayCommit $J $WM $bad)
+            $LASTEXITCODE | Should -Be 2 -Because "token '$bad'"
+            (Get-Watermark $WM) | Should -Be -1 -Because "token '$bad'"
+        }
+        (@($out | Where-Object { $_ -match 'is not <offset>\.<id>' }).Count) | Should -Be 1
+    }
+
+    It 'the commit refuses an offset past the end of the journal: exit 2, the watermark as it was' {
+        Add-Records $J @($script:R1)
+        $token = Get-RelayToken @(Invoke-RelayRead $J $WM)
+        # The journal's real id, an offset it never reached: only the offset
+        # can refuse this one.
+        $past = ((Get-Length $J) + 10).ToString() + '.' + ($token -replace '^[0-9]+\.', '')
+        $out = @(Invoke-RelayCommit $J $WM $past)
+        $LASTEXITCODE | Should -Be 2
+        (Get-Watermark $WM) | Should -Be -1
+        (@($out | Where-Object { $_ -match 'past the end' }).Count) | Should -Be 1
+    }
+
+    It 'the commit refuses an offset that is not on a record boundary: exit 2, no half record skipped' {
+        Add-Records $J @($script:R1)
+        $id = ((Get-RelayToken @(Invoke-RelayRead $J $WM)) -replace '^[0-9]+\.', '')
+        $out = @(Invoke-RelayCommit $J $WM ('17.' + $id)) # 17 bytes in: mid-record
+        $LASTEXITCODE | Should -Be 2
+        (Get-Watermark $WM) | Should -Be -1
+        (@($out | Where-Object { $_ -match 'record boundary' }).Count) | Should -Be 1
+        @(Invoke-Relay $J $WM -NoCommit).Count | Should -Be 1
+    }
+
+    It 'the commit refuses the token of another journal: one recreated since the read, same length, boundary aligned' {
+        Add-Records $J @($script:R1, $script:R2)
+        $token = Get-RelayToken @(Invoke-RelayRead $J $WM)
+        # Recreated with the same two records the other way round: the same
+        # length, an LF where the token points, another first record. An
+        # offset alone could not tell the two journals apart, and would skip
+        # every record of the new one.
+        Write-Utf8 $J ($script:R2 + "`n" + $script:R1 + "`n")
+        $out = @(Invoke-RelayCommit $J $WM $token)
+        $LASTEXITCODE | Should -Be 2
+        (Get-Watermark $WM) | Should -Be -1
+        (@($out | Where-Object { $_ -match 'not the journal' }).Count) | Should -Be 1
+        $next = @(Invoke-Relay $J $WM -NoCommit)
+        $next.Count | Should -Be 2
+        (@($next | Where-Object { $_ -eq ("INFO`t" + $script:R1) }).Count) | Should -Be 1
+        (@($next | Where-Object { $_ -eq ("WARN`t" + $script:R2) }).Count) | Should -Be 1
+    }
+
+    It 'the commit is refused when the journal is gone: exit 2, the watermark as it was' {
+        Add-Records $J @($script:R1)
+        $token = Get-RelayToken @(Invoke-RelayRead $J $WM)
+        Remove-Item -LiteralPath $J
+        $out = @(Invoke-RelayCommit $J $WM $token)
+        $LASTEXITCODE | Should -Be 2
+        (Get-Watermark $WM) | Should -Be -1
+        (@($out | Where-Object { $_ -match 'journal is absent' }).Count) | Should -Be 1
+    }
+
+    It 'the journal id is computed over the bytes through the offset: two journals with the same length and different heads do not share a token' {
+        Add-Records $J @($script:R1, $script:R2)
+        $a = Get-RelayToken @(Invoke-RelayRead $J $WM)
+        Write-Utf8 $J ($script:R2 + "`n" + $script:R1 + "`n")
+        $b = Get-RelayToken @(Invoke-RelayRead $J $WM)
+        ($a -replace '^[0-9]+\.', '') | Should -Not -Be ($b -replace '^[0-9]+\.', '')
+        ($a -replace '\.[0-9a-f]+$', '') | Should -Be ($b -replace '\.[0-9a-f]+$', '')
+    }
+
+    It 'the id is a SHA-256 of the bytes read: an empty journal prints the hash of nothing, and its token commits' {
+        Write-Utf8 $J ''
+        $out = @(Invoke-RelayRead $J $WM)
+        $out.Count | Should -Be 1
+        (Get-RelayToken $out) | Should -Be '0.e3b0c44298fc1c14'
+        $null = Invoke-RelayCommit $J $WM (Get-RelayToken $out)
+        $LASTEXITCODE | Should -Be 0
+        (Get-Watermark $WM) | Should -Be 0
+    }
+
+    It 'the token covers every byte through the offset: a journal rewritten with the SAME first record and another second one is refused' {
+        Add-Records $J @($script:R1)
+        $null = Invoke-Relay $J $WM
+        $afterR1 = Get-Watermark $WM
+        Add-Records $J @($script:R2)
+        $token = Get-RelayToken @(Invoke-RelayRead $J $WM)
+        # Rewritten in place: R1 kept, R2 replaced by a record of the same
+        # length. Same length, an LF at the token's offset, the same first
+        # record: only the bytes through the offset can tell it is another
+        # journal - an offset alone would skip the new record for good.
+        Write-Utf8 $J ($script:R1 + "`n" + $script:R3 + "`n")
+        (Get-Length $J) | Should -Be ([long]($token -replace '\.[0-9a-f]+$', ''))
+        $out = @(Invoke-RelayCommit $J $WM $token)
+        $LASTEXITCODE | Should -Be 2
+        (@($out | Where-Object { $_ -match 'not the journal' }).Count) | Should -Be 1
+        (Get-Watermark $WM) | Should -Be $afterR1
+        $next = @(Invoke-Relay $J $WM)
+        $next.Count | Should -Be 1
+        $next[0] | Should -Be ("WARN`t" + $script:R3)
     }
 
     It 'a journal that grows between two reads: only the new records, once' {
@@ -790,6 +989,33 @@ Describe 'relay-journal.ps1 - the relay half (#1321)' {
         @(Invoke-Relay $J $WM).Count | Should -Be 0
     }
 
+    It 'a held-back record, closed between its read and its commit, is still relayed by the NEXT read' {
+        # The read printed nothing of that record, so its token must name the
+        # offset BEFORE it. The file end is not a boundary while the record is
+        # open; once the writer closes it, it becomes one, and a commit through
+        # a token that named it would skip a record no run ever printed.
+        Write-Utf8 $J ($script:R1 + "`n")
+        $null = Invoke-Relay $J $WM
+        $before = Get-Watermark $WM
+        $before | Should -Be ($script:R1.Length + 1)
+        # the writer starts a record and has not closed it yet
+        Write-Utf8 $J ($script:R1 + "`n" + $script:R2)
+        $first = @(Invoke-RelayRead $J $WM)
+        $first.Count | Should -Be 1
+        $first[0] | Should -Match '^RELAY-JOURNAL-END\t'
+        $token = Get-RelayToken $first
+        # the writer closes the record and starts another one
+        Write-Utf8 $J ($script:R1 + "`n" + $script:R2 + "`n" + $script:R3 + "`n")
+        $null = Invoke-RelayCommit $J $WM $token
+        $LASTEXITCODE | Should -Be 0
+        (Get-Watermark $WM) | Should -Be $before
+        $next = @(Invoke-Relay $J $WM)
+        $next.Count | Should -Be 2
+        $next[0] | Should -Be ("WARN`t" + $script:R2)
+        $next[1] | Should -Be ("WARN`t" + $script:R3)
+        (Get-Watermark $WM) | Should -Be (Get-Length $J)
+    }
+
     It 'a journal Windows PowerShell 5.1 created (UTF-8 BOM) is read from its first record' {
         Write-Utf8 $J ($script:R1 + "`r`n") -Bom
         $out = @(Invoke-Relay $J $WM)
@@ -828,6 +1054,26 @@ Describe 'relay-journal.ps1 - the relay half (#1321)' {
         $out.Count | Should -Be 2
         (@($out | Where-Object { $_ -eq ("INFO`t" + $script:R1) }).Count) | Should -Be 1
         ($out -join "`n") | Should -Match 'watermark not written'
+    }
+
+    It 'a commit that cannot write its watermark moves nothing: the old offset stays, the new record is read again' {
+        Add-Records $J @($script:R1)
+        $null = Invoke-Relay $J $WM
+        $old = Get-Watermark $WM
+        Add-Records $J @($script:R2)
+        (Get-Item -LiteralPath $WM).IsReadOnly = $true
+        try {
+            $out = @(Invoke-RelayCommit $J $WM (Get-RelayToken @(Invoke-RelayRead $J $WM)))
+            $LASTEXITCODE | Should -Be 2
+            (@($out | Where-Object { $_ -match 'watermark not written' }).Count) | Should -Be 1
+        } finally {
+            (Get-Item -LiteralPath $WM).IsReadOnly = $false
+        }
+        (Get-Watermark $WM) | Should -Be $old
+        $again = @(Invoke-Relay $J $WM)
+        $again.Count | Should -Be 1
+        $again[0] | Should -Be ("WARN`t" + $script:R2)
+        (Get-Watermark $WM) | Should -Be (Get-Length $J)
     }
 
     It 'a CRLF journal is relayed without the carriage return' {

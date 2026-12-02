@@ -33,8 +33,9 @@ skill **`worker-issues`**.
      journaux** (trace durable des éditions d'infra) ; consent kill
      (`session-watch.kill.enabled`) : ≥24 h de journal sain avant armement, consigné.
    - **Journal proactive-restarts (#1321)** (jamais tronqué) : relayer avec
-     `scripts/relay-journal.ps1 -TagField`, poster, PUIS `-CommitWatermark` —
-     détail : `reference.md` §« Relais proactive-restarts ».
+     `scripts/relay-journal.ps1 -TagField`, poster, PUIS `-CommitWatermark -Through
+     <jeton>` (le jeton imprimé par la lecture) — détail : `reference.md` §« Relais
+     proactive-restarts ».
    - **Veille quota MiniMax** (mandat user 19/10) : organe **mono-observateur** — seul
      le siège hub (po-2025, celui dont le profil playwright persistant porte la session
      console) lit la console et appende `~/.claudish/minimax-plan-watch.log` ; les autres

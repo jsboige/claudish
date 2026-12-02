@@ -16,6 +16,24 @@
     ONLY after they are posted - a reader that advances first loses the records
     of a cycle whose post failed.
 
+    The commit names what the read printed (#1321 review). Two runs:
+      1. the READ prints the records since the watermark, then ONE last line
+         that is not a record:
+             RELAY-JOURNAL-END<TAB><offset>.<id>
+         <offset> is the byte offset just after the last complete record it
+         printed. <id> identifies WHAT WAS READ: 16 hex chars of the SHA-256
+         of the journal's first <offset> bytes. An append-only journal keeps
+         that prefix for its whole life; a rotated or recreated one does not,
+         even where it keeps its first record.
+      2. the COMMIT, after the post:
+             -CommitWatermark -Through <offset>.<id>
+         writes exactly that offset, prints one receipt
+         (RELAY-JOURNAL-COMMITTED<TAB><offset>) and no record.
+    A record the writer appends between the two runs is neither printed by the
+    commit nor covered by the watermark: the next read relays it. The first
+    head of this script committed the journal's CURRENT end, so that record
+    printed once, in a run whose output the recipe never posts, and was lost.
+
     A journal smaller than its watermark was rotated or recreated: the read
     restarts from 0 and says so on stderr. Nothing is skipped silently.
 
@@ -34,8 +52,13 @@
     straight to the console is NOT capturable: measured, an empty result.
 
     Exit 0 in every case where the journal was read (including: nothing new,
-    journal absent). Exit 2 only when a watermark ASKED FOR could not be
-    written - the records were printed, and they print again next run.
+    journal absent). Exit 2 when the watermark could not be written or the
+    commit was refused - nothing was written in either case:
+      - -CommitWatermark without -Through;
+      - a -Through that is not <offset>.<id>, that names an offset past the end
+        of the journal, or one that is not on a record boundary;
+      - a journal that is absent, or whose first <offset> bytes are not the
+        ones the token was read from.
 
     .PARAMETER Path
     The journal. Read-only here.
@@ -45,18 +68,24 @@
     and only under -CommitWatermark.
 
     .PARAMETER CommitWatermark
-    Move the watermark to the end of what was printed. Do it after the post.
+    Move the watermark to the offset -Through names. Do it after the post.
+
+    .PARAMETER Through
+    The token the read printed after the records that were posted:
+    <offset>.<id>. Nothing else is committed.
 
     .EXAMPLE
     pwsh scripts/relay-journal.ps1 -Path "$HOME\.claudish\proactive-restarts.log" -WatermarkPath "$HOME\.claudish\proactive-restarts-relay.ts" -TagField
-    # ... post what it printed, THEN, and only then:
-    pwsh scripts/relay-journal.ps1 -Path <same> -WatermarkPath <same> -TagField -CommitWatermark
+    # ... post what it printed; its last line is RELAY-JOURNAL-END<TAB><offset>.<id>.
+    # THEN, and only then:
+    pwsh scripts/relay-journal.ps1 -Path <same> -WatermarkPath <same> -CommitWatermark -Through <offset>.<id>
 #>
 param(
     [Parameter(Mandatory = $true)][string]$Path,
     [Parameter(Mandatory = $true)][string]$WatermarkPath,
     [switch]$TagField,
-    [switch]$CommitWatermark
+    [switch]$CommitWatermark,
+    [string]$Through
 )
 
 $ErrorActionPreference = "Stop"
@@ -73,8 +102,19 @@ function Get-RelayTag([string]$Record) {
     }
 }
 
-function Save-RelayWatermark([int]$Offset) {
-    if (-not $CommitWatermark) { return $true }
+function Get-RelayJournalId([byte[]]$Bytes, [long]$Length) {
+    # Bind the token to all bytes through the posted offset. A replacement
+    # with the same first record but different later records must not pass.
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = $sha.ComputeHash($Bytes, 0, [int]$Length)
+    } finally {
+        $sha.Dispose()
+    }
+    return ([BitConverter]::ToString($hash) -replace "-", "").Substring(0, 16).ToLowerInvariant()
+}
+
+function Save-RelayWatermark([long]$Offset) {
     try {
         [System.IO.File]::WriteAllText($WatermarkPath, "$Offset`n", (New-Object System.Text.UTF8Encoding($false)))
         return $true
@@ -82,6 +122,40 @@ function Save-RelayWatermark([int]$Offset) {
         Write-Host "RELAY-JOURNAL: watermark not written ($($_.Exception.GetType().Name)) - the same records will be relayed again"
         return $false
     }
+}
+
+function Stop-RelayCommit([string]$Why) {
+    Write-Host "RELAY-JOURNAL: commit refused - $Why. Nothing was written; the watermark is as it was"
+    exit 2
+}
+
+if ($CommitWatermark) {
+    # Nothing is read into records here: what was posted is what the token
+    # names, and the next read starts after it.
+    if (-not $Through) {
+        Stop-RelayCommit "-CommitWatermark needs -Through <offset>.<id>, the RELAY-JOURNAL-END line of the read that was posted"
+    }
+    if ($Through -notmatch '^([0-9]{1,9})\.([0-9a-fA-F]{16})$') {
+        Stop-RelayCommit "'$Through' is not <offset>.<id>"
+    }
+    $to = [long]$Matches[1]
+    $id = $Matches[2]
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        Stop-RelayCommit "the journal is absent"
+    }
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    if ($to -gt $bytes.Length) {
+        Stop-RelayCommit "offset $to is past the end of the journal ($($bytes.Length) bytes) - rotated or recreated since the read?"
+    }
+    if ($to -gt 0 -and $bytes[$to - 1] -ne 10) {
+        Stop-RelayCommit "offset $to does not sit on a record boundary"
+    }
+    if ((Get-RelayJournalId $bytes $to) -ne $id) {
+        Stop-RelayCommit "this is not the journal the token was read from - rotated or recreated since the read?"
+    }
+    if (-not (Save-RelayWatermark $to)) { exit 2 }
+    Write-Output ("RELAY-JOURNAL-COMMITTED`t{0}" -f $to)
+    exit 0
 }
 
 if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
@@ -103,7 +177,7 @@ if ($offset -gt $bytes.Length) {
     $offset = 0
 }
 if ($offset -eq $bytes.Length) {
-    if (-not (Save-RelayWatermark $offset)) { exit 2 }
+    Write-Output ("RELAY-JOURNAL-END`t{0}.{1}" -f $offset, (Get-RelayJournalId $bytes $offset))
     exit 0
 }
 
@@ -117,7 +191,11 @@ if ($offset -gt 0 -and $bytes[$offset - 1] -ne 10) {
 # Only complete records: the last one is held back until it is terminated.
 $end = $bytes.Length
 while ($end -gt $offset -and $bytes[$end - 1] -ne 10) { $end-- }
-if ($end -le $offset) { exit 0 }  # a held-back record moves nothing
+if ($end -le $offset) {
+    # a held-back record moves nothing
+    Write-Output ("RELAY-JOURNAL-END`t{0}.{1}" -f $offset, (Get-RelayJournalId $bytes $offset))
+    exit 0
+}
 
 $utf8 = New-Object System.Text.UTF8Encoding($false, $true)
 $slice = New-Object byte[] ($end - $offset)
@@ -131,5 +209,5 @@ foreach ($record in ($text -split "`n")) {
     $tag = Get-RelayTag $record
     Write-Output ("{0}`t{1}" -f $tag, $record)
 }
-if (-not (Save-RelayWatermark $end)) { exit 2 }
+Write-Output ("RELAY-JOURNAL-END`t{0}.{1}" -f $end, (Get-RelayJournalId $bytes $end))
 exit 0
