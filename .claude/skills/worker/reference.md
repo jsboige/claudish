@@ -54,6 +54,26 @@ voir le skill **`worker-issues`** — cycle complémentaire à celui-ci, même m
      il est la seule trace durable des éditions automatiques de l'infra
      partagée (post-mortem après incident), et une troncature détruirait les
      événements arrivés pendant le relai.
+   - **Relais proactive-restarts (#1321)** : `~/.claudish/proactive-restarts.log` est
+     écrit par le watchdog (tâche SYSTEM : pas de clé RooSync) — une ligne par issue
+     du redémarrage électif : `<ts UTC>  <performed|deferred|failed>  uptime_h=<n>  <détail>
+     reason=<texte>`. `performed` = un redémarrage a eu lieu (`clients_cut=`) ;
+     `deferred` = reporté (`would_cut=`, `waited_s=`) ; `failed` = ni effectué ni
+     reporté, avec la cause donnée par le drain (voir aussi `drain.log`).
+     Geste, dans cet ordre — deux appels, et le second nomme ce que le premier a
+     imprimé :
+     `$lines = & scripts/relay-journal.ps1 -Path ~/.claudish/proactive-restarts.log
+     -WatermarkPath ~/.claudish/proactive-restarts-relay.ts -TagField` → poster chaque
+     ligne étiquetée `INFO`/`WARN` + TAB ; la **dernière ligne,
+     `RELAY-JOURNAL-END<TAB><offset>.<id>`, n'est pas une ligne à poster** : c'est le
+     jeton de cette lecture (silencieux si le journal est absent) → relancer la même
+     commande avec `-CommitWatermark -Through <offset>.<id>`, **seulement une fois
+     posté** (avancer d'abord = perdre un cycle dont le post a échoué, mesuré). Le
+     jeton lie la validation à ce qui a été imprimé : un enregistrement écrit entre la
+     lecture et le post est lu au cycle suivant, jamais perdu ; une validation sans
+     jeton, ou sur un journal remplacé depuis, est refusée (exit 2, watermark inchangé)
+     — ne pas corriger le fichier à la main. exit 2 = watermark non écrit, les mêmes
+     lignes repasseront. **Ne JAMAIS tronquer ni vider le journal.**
    - **Relais session-watch** (organe bg 07/10, tâche planifiée `ClaudishSessionWatch`
      15 min, non élevée — remplace le cron tripwire interactif, mandat user) : lire
      `~/.claudish/session-watch.log` (NDJSON : `ts`, `kind`, `sid`, `detail`), relayer
