@@ -1,7 +1,6 @@
 ---
 paths:
-  - "packages/cli/src/**"
-  - ".claude/worktrees/*/packages/cli/src/**"
+  - "**/packages/cli/src/**"
 ---
 
 # Proxy pipeline rules: adapter, web-search interception, OpenAI ingress, channel mode

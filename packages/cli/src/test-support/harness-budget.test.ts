@@ -212,8 +212,21 @@ describe("the path-scoped rule CLAUDE.md delegates to (#1317)", () => {
       .split("\n")
       .filter((line) => line.trim().startsWith("- "))
       .map((line) => line.trim().slice(2).replace(/^"|"$/g, ""));
-    expect(patterns).toContain("packages/cli/src/**");
-    expect(patterns).toContain(".claude/worktrees/*/packages/cli/src/**");
+    expect(patterns).toContain("**/packages/cli/src/**");
+    // One glob, any depth (review c.7341827116): the coordinator reviews on a
+    // merged-tree worktree under `.tmp/<cycle>/<name>/`, and agent worktrees
+    // sit under `.claude/worktrees/<id>/`. The two globs this replaces left
+    // the `.tmp/` ones out. Bun's glob is a proxy here, not the client's
+    // matcher: the client's loading is still not tested (see above).
+    const globs = patterns.map((p) => new Bun.Glob(p));
+    const covered = (path: string) => globs.some((g) => g.match(path));
+    for (const path of [
+      "packages/cli/src/proxy-server.ts",
+      ".claude/worktrees/agent-x/packages/cli/src/proxy-server.ts",
+      ".tmp/c0950/rv1356m/packages/cli/src/proxy-server.ts",
+    ])
+      expect(covered(path), path).toBe(true);
+    expect(covered("docs/reference/relay-internals.md")).toBe(false);
   });
 
   test("each delegated section lives in the rule once and no longer in CLAUDE.md", () => {
