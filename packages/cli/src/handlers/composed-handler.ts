@@ -143,6 +143,10 @@ import {
   buildRecoveryHoldMessage,
   classifyConnectionError,
 } from "./shared/connection-error.js";
+import {
+  buildOverflowRecoveryMessage,
+  buildOverflowRecoveryStream,
+} from "./shared/context-overflow.js";
 import { sniffDevinStreamHead } from "./shared/devin-stream-head-sniffer.js";
 // #108 first-useful-event watchdog — the CONFINEMENT of a mute-but-200
 // upstream. Ported back onto this base by #641 R1: the merge base carried
@@ -211,13 +215,6 @@ import { createDevinConnectStream } from "./shared/stream-parsers/devin-connect.
 import { createGeminiSseStream } from "./shared/stream-parsers/gemini-sse.js";
 import { createOllamaJsonlStream } from "./shared/stream-parsers/ollama-jsonl.js";
 import {
-  preStreamPolicyRefusal,
-  preStreamPolicyRetry,
-  policyRefusalNotice,
-  logPolicyRefusal,
-} from "./shared/stream-parsers/policy-refusal.js";
-import { buildOverflowRecoveryMessage, buildOverflowRecoveryStream } from "./shared/context-overflow.js";
-import {
   type CodeModeTurnHooks,
   type ResponsesRetryOptions,
   createResponsesStreamHandler,
@@ -225,6 +222,12 @@ import {
   resolveStallPolicy,
 } from "./shared/stream-parsers/openai-responses-sse.js";
 import { createStreamingResponseHandler } from "./shared/stream-parsers/openai-sse.js";
+import {
+  logPolicyRefusal,
+  policyRefusalNotice,
+  preStreamPolicyRefusal,
+  preStreamPolicyRetry,
+} from "./shared/stream-parsers/policy-refusal.js";
 import { notifyOnDownstreamCancel } from "./shared/stream-parsers/upstream-cancel.js";
 import { TokenTracker, type UsageCacheDetail } from "./shared/token-tracker.js";
 import { wallMarkerLine } from "./shared/traffic-markers.js";
@@ -3668,11 +3671,7 @@ export class ComposedHandler implements ModelHandler {
    * cleanly. ok-by-design also stops handleWithCascade — a policy flag is not
    * a quota wall and must not burn a failover step (asserted by test).
    */
-  private buildPolicyRefusalResponse(
-    c: Context,
-    payload: any,
-    message: string
-  ): Response {
+  private buildPolicyRefusalResponse(c: Context, payload: any, message: string): Response {
     const text = policyRefusalNotice(message);
     if (payload?.stream === true) {
       return buildOverflowRecoveryStream(text, 0, this.bareModelName);
