@@ -197,14 +197,33 @@ wire** the three callsites (`custom-endpoints-loader.ts`, `proxy-server.ts`,
 `builtin-probe-surfaces.json`) at the step-1 sync — opt-in flag, zero default
 wire bytes, fails soft.
 
-**Destination rule**: a disposition table exists per file on #641 (comment of
-10/11). The keep-vs-drop questions that remain user- or coordinator-level: the
-4 TUI panels `ApiKeysPanel`/`ConfigViewPanel`/`StatsPanel`/`TelemetryPanel` →
-**C5, user call**; `mcp-server.test.ts`, `team-timeout-repro.test.ts`,
-`config-command.ts`, `gemini-thought-signature.ts`, `model-catalog-resolver.ts`
-— all silent now, same question as before. The step-1 sync must pass every
-silent deletion in review; nothing in this section is a license to let the
-merge decide.
+**Destination rule**: a disposition table exists per file on #641 (comments of
+10/11 and 03/12 — the 03/12 measurement decides this paragraph). The 4 TUI panels
+`ApiKeysPanel`/`ConfigViewPanel`/`StatsPanel`/`TelemetryPanel` are **dropped**
+(3-line tombstones, zero reader on `main`, absent on v14) and `config-command.ts`
+is **dropped** (dead on `main`: no import; `claudish config` goes through
+`tui/index.tsx`). Both are executed on `main` by #1390 — no longer the merge's
+call, and its pin row (`upstream-sync-pins.test.ts`, row 60) goes with it: one
+deliberate hunk to resolve against v14's inexact repoint to `config.ts`.
+`mcp-server.test.ts` and `team-timeout-repro.test.ts` are **already present on
+v14** (the second carries its written disposition, #1054 CR B5) — the merge takes
+them from v14, nothing to port. `gemini-thought-signature.ts` is **rename-carried**
+(`hooks/builtins/gemini-thought-signature.ts` + the adapter's signature echo); the
+module is LIVE on `main` (`middleware/index.ts`, `composed-handler.ts:548`), so its
+removal is the landing's rewiring of `composed-handler.ts` (step 5 ⚡), never a
+cleanup on `main`. `model-catalog-resolver.ts` is **replaced by
+`providers/catalog-client.ts`**, all six readers re-pointed on v14. The step-1
+sync must pass every silent deletion in review; nothing in this section is a
+license to let the merge decide.
+
+**The #635 `coverage` record: DECIDED, (a) — loss accepted** (coordinator, 03/12).
+v14's `all-models-cache.ts` (v3) carries no `coverage` field and is modified on
+v14, so the merge drops `main`'s `{pages, fetched, serverTotal, complete}` record;
+v14 journals `pages` and the `incomplete` failure instead, and nothing outside
+`packages/cli/src` reads the field. The CLAUDE.md sentence to carry at landing
+follows from it: "one deadline; `pages` and the `incomplete` failure are journaled"
+— the current "`coverage` records what was fetched" describes the `main` code
+only.
 
 **`channel/diagnostics.ts` and its helpers: DECIDED, (b) — not ported; re-ports
 with the channel-mode row** (coordinator decision, c.7362899563 on #641,
