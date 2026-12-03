@@ -324,7 +324,12 @@ describe("OpenAI SSE → Claude SSE (createStreamingResponseHandler)", () => {
     expect(extractStopReason(events)).toBe("tool_use");
   });
 
-  test("REGRESSION: an OpenRouter error frame with empty choices emits error and no message_stop", async () => {
+  // #1365: the in-stream failure ending used to be a bare SSE `error` event
+  // with NO `message_stop` — the turn ended raw and the stream:false collector
+  // turned it into an HTTP error body. The labeled lane (carried from main)
+  // delivers the same failure as a `[Upstream stream error: …]` text notice,
+  // `end_turn` and `message_stop`; these two pins carry the new contract.
+  test("REGRESSION: an OpenRouter error frame with empty choices ends labeled with message_stop", async () => {
     const createStreamingResponseHandler = await getParser();
     const adapter = await getDefaultAdapter();
     const fixture = fixtureToResponse(
@@ -341,17 +346,18 @@ describe("OpenAI SSE → Claude SSE (createStreamingResponseHandler)", () => {
       undefined
     );
     const events = await parseClaudeSseStream(response);
-    const errorEvent = events.find((event) => event.event === "error");
 
-    expect(errorEvent?.data?.type).toBe("error");
-    expect(errorEvent?.data?.error?.type).toBe("api_error");
-    expect(errorEvent?.data?.error?.message).toBe(
-      "[Google AI Studio] 400 invalid_request SYNTHETIC upstream message (real text unknown)"
+    // Never a bare error event: the failure rides the labeled text lane.
+    expect(events.find((event) => event.event === "error")).toBeUndefined();
+    expect(events.find((event) => event.data?.type === "error")).toBeUndefined();
+    expect(extractText(events)).toBe(
+      "[Upstream stream error: [Google AI Studio] 400 invalid_request SYNTHETIC upstream message (real text unknown)]"
     );
-    expect(events.some((event) => event.data?.type === "message_stop")).toBe(false);
+    expect(extractStopReason(events)).toBe("end_turn");
+    expect(events.some((event) => event.data?.type === "message_stop")).toBe(true);
   });
 
-  test("REGRESSION: content before an in-stream error is preserved and followed by error", async () => {
+  test("REGRESSION: content before an in-stream error is preserved and followed by the labeled notice", async () => {
     const createStreamingResponseHandler = await getParser();
     const adapter = await getDefaultAdapter();
     const fixture = fixtureToResponse(
@@ -372,12 +378,21 @@ describe("OpenAI SSE → Claude SSE (createStreamingResponseHandler)", () => {
       (event) =>
         event.data?.type === "content_block_delta" && event.data?.delta?.type === "text_delta"
     );
-    const errorEventIndex = events.findIndex((event) => event.event === "error");
+    const noticeEventIndex = events.findIndex(
+      (event) =>
+        event.data?.type === "content_block_delta" &&
+        event.data?.delta?.type === "text_delta" &&
+        String(event.data.delta.text).startsWith("[Upstream stream error:")
+    );
 
-    expect(extractText(events)).toBe("Earlier content survives.");
+    expect(extractText(events)).toBe(
+      "Earlier content survives.[Upstream stream error: [Google AI Studio] 400 invalid_request SYNTHETIC upstream message (real text unknown)]"
+    );
     expect(textEventIndex).toBeGreaterThan(-1);
-    expect(errorEventIndex).toBeGreaterThan(textEventIndex);
-    expect(events.some((event) => event.data?.type === "message_stop")).toBe(false);
+    expect(noticeEventIndex).toBeGreaterThan(textEventIndex);
+    expect(events.find((event) => event.event === "error")).toBeUndefined();
+    expect(extractStopReason(events)).toBe("end_turn");
+    expect(events.some((event) => event.data?.type === "message_stop")).toBe(true);
   });
 
   test("CONTROL: a healthy stream still emits message_delta and message_stop without error", async () => {
