@@ -200,13 +200,35 @@ wire bytes, fails soft.
 **Destination rule**: a disposition table exists per file on #641 (comment of
 10/11). The keep-vs-drop questions that remain user- or coordinator-level: the
 4 TUI panels `ApiKeysPanel`/`ConfigViewPanel`/`StatsPanel`/`TelemetryPanel` →
-**C5, user call**; `channel/diagnostics.ts` (the `CLAUDISH_CHANNEL_TRACE`
-instrumentation documented in CLAUDE.md §Channel Mode) + its 4
-`channel/test-helpers/*`; `mcp-server.test.ts`, `team-timeout-repro.test.ts`,
+**C5, user call**; `mcp-server.test.ts`, `team-timeout-repro.test.ts`,
 `config-command.ts`, `gemini-thought-signature.ts`, `model-catalog-resolver.ts`
 — all silent now, same question as before. The step-1 sync must pass every
 silent deletion in review; nothing in this section is a license to let the
 merge decide.
+
+**`channel/diagnostics.ts` and its helpers: DECIDED, (b) — not ported; re-ports
+with the channel-mode row** (coordinator decision, c.7362899563 on #641,
+02/12). The measurement behind it, re-verified on `main` `f427edcd7` and v14
+`60a1c050`: the instrument has no production reader on v14 (`CLAUDISH_CHANNEL_TRACE`
+is read nowhere under `packages/cli/src` except the two `test.skip` pins in
+`mcp-session/trace-gate.test.ts`), and the three call sites on `main`
+(`wrapStateChange`, `watchNotificationResult`, `installWireTap` —
+`mcp-server.ts:1189/1213/1262`) all hang on the channel notification bridge,
+which v14 does not have. Porting the instrument ahead of the channel-mode row
+would recreate the dead switch commit `57e8f731` refused. The instrument, its
+two pins and `fake-claudish.ts` re-port **with** that row (comment 8 makes it a
+carry — (b) drops nothing). `channel/test-helpers/*` follows the instrument:
+**4 files are deleted silently** by the landing (`channel-diagnostic.ts`,
+`client-diagnostic.ts`, `claudish-mock.ts`, `fake-claudish.ts` — one number,
+measured on `main`: the directory holds 5, but the 5th,
+`progress-regression-mock.ts`, is rename-carried to `mcp-session/` and
+survives; `channel-mode.md` on v14 l.99 says "three test-helper scripts",
+counting only the diagnostics drivers, not the PATH shim `fake-claudish.ts`
+that l.111 cites separately). The C5 registry question is closed by (b): no
+user question exists unless someone proposes dropping the instrument while
+keeping the row — nobody does. The DeepSeek rows whose catalog control reads
+`unknown` are likewise **decided (b): recorded as a known limit in the landing
+body, no tracker** (same comment).
 
 **6 fork-only files survive the merge without conflict** (added on main after
 the base, never present on v14 — the merge keeps them): the
