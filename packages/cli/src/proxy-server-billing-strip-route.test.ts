@@ -48,6 +48,10 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { credentials } from "./auth/credentials/authority.js";
+import { getConfigFileOverride, setConfigFileOverride } from "./config-override.js";
 import { resetFailoverForTests, setRoleNominalResolver } from "./fork/failover.js";
 import type { ClaudishProfileConfig } from "./profile-config.js";
 import { ensureEndpointsRegistered } from "./providers/endpoint-registration.js";
@@ -208,6 +212,20 @@ beforeEach(() => {
     savedEnv[k] = process.env[k];
     delete process.env[k];
   }
+  // #1370 — memoized resolution is per PROVIDER instance and `credentials` is
+  // a singleton shared by every file of the group's ONE process. A file that
+  // resolves the native credential with NO key leaves a memoized EMPTY one
+  // (`NativeAnthropicCredentialProvider.resolveKey` caches "" when no op
+  // source exists), and B3's `ANTHROPIC_API_KEY` set AFTER boot is then never
+  // read — the proxy answers the 403 reserved for a host without a credential.
+  // Measured: `[proxy-server-routing-error, this file]` in one `bun test` is
+  // red on B3 alone; 64 other macOS-preceding files leave it green. Both ends
+  // are invalidated (the oat-route idiom): with BOTH hooks removed the pair is
+  // red again, while the afterEach alone already keeps B3 green here (B1/B2
+  // tear down before B3 runs) — the START hook is what holds if the first row
+  // ever becomes the native one, and it is the direction that cannot be
+  // reconstructed after the fact.
+  credentials.invalidate("native-anthropic");
   globalThis.fetch = (async (input: any, init: any) => {
     const url = typeof input === "string" ? input : String(input?.url ?? input?.href ?? "");
     if (url.includes("api.anthropic.com")) {
@@ -235,6 +253,10 @@ afterEach(async () => {
     if (savedEnv[k] === undefined) delete process.env[k];
     else process.env[k] = savedEnv[k];
   }
+  // The memo must not outlive the env it was read from (#1370): B3 leaves
+  // "test-native-key" cached here, and a later file expecting the 403 of a
+  // host without a credential would instead reach the wire with this key.
+  credentials.invalidate("native-anthropic");
   resetFailoverForTests();
 });
 
@@ -346,4 +368,44 @@ describe("row 9 — the billing-header strip at the serving seam", () => {
     // does not touch. `legs` above already proves the cascade served; the
     // strip claims above are what B4 exists for.
   }, 30_000);
+});
+
+/** A config file that does not exist resolves as an EMPTY config — the
+ *  machine's real config can never hand a key to the pin below. */
+const HERMETIC_CONFIG = join(
+  tmpdir(),
+  `claudish-billing-strip-route-${process.pid}-does-not-exist.json`
+);
+
+describe("#1370 — the state an earlier file leaves behind: a memoized EMPTY native credential", () => {
+  test("an empty resolution is MEMOIZED — a key set afterwards is not read until invalidate() drops the memo", async () => {
+    // Hermetic by construction, whatever ran before: no key in the env (the
+    // beforeEach scrub), no op:// source, no config file. The kill switch is
+    // read BEFORE `hasOpSources()`'s own sniff memo, so a prior file's sniff
+    // cannot answer "present" here — and it leaves that memo untouched.
+    const savedFlag = process.env.CLAUDISH_DISABLE_OP;
+    const savedOverride = getConfigFileOverride();
+    process.env.CLAUDISH_DISABLE_OP = "1";
+    setConfigFileOverride(HERMETIC_CONFIG);
+    try {
+      credentials.invalidate("native-anthropic");
+      const ctx = { model: "claude-opus-4-8" };
+      // ARM — nothing to resolve: the EMPTY answer is memoized, not re-read.
+      expect(await credentials.getRequestAuth("native-anthropic", ctx)).toEqual({ headers: {} });
+      // THE STATE — the key arrives after the memo and the authority keeps
+      // answering the memo. This is B3's exact sequence behind
+      // proxy-server-routing-error.test.ts in one process (403, shape=A).
+      process.env.ANTHROPIC_API_KEY = "test-native-key";
+      expect(await credentials.getRequestAuth("native-anthropic", ctx)).toEqual({ headers: {} });
+      // THE RELEASE — what the beforeEach/afterEach invalidates apply.
+      credentials.invalidate("native-anthropic");
+      expect(await credentials.getRequestAuth("native-anthropic", ctx)).toEqual({
+        headers: { "x-api-key": "test-native-key" },
+      });
+    } finally {
+      if (savedFlag === undefined) delete process.env.CLAUDISH_DISABLE_OP;
+      else process.env.CLAUDISH_DISABLE_OP = savedFlag;
+      setConfigFileOverride(savedOverride);
+    }
+  });
 });
