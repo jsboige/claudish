@@ -159,6 +159,38 @@ voir le skill **`worker-issues`** — cycle complémentaire à celui-ci, même m
      mur hebdo = erreur 429 nue pour la lane haiku, pas de décharge douce.
      Contexte décision : baseline 12-18/10 = pace qui *atterrit juste* (~94 % du
      quota à reset) ; fenêtre 19/10 = pace ×1,7 (projection 159 %, mur ~23/10).
+   - **Instantané `claude-settings` du siège** (#1136 — le producteur est un **geste
+     d'agent**, pas un service) : mesurer, `python -I scripts/settings-matrix.py <siège>` ;
+     si la rangée a **plus de 24 h** → republier, `roosync_config(action:"publish",
+     targets:["claude-settings"], version:"v<AAAA>.<MM>.<JJ>-cycle<N>")`, relire la
+     rangée, le dire dans le rapport.
+     *Pourquoi 24 h et pas 48* : 48 h est le seuil de **périmé** de l'outil, l'
+     instantané n'a donc plus de marge quand il le franchit ; les vagues de
+     republication du 27→30/11 ont acheté 48 h, pas une correction (mesuré le
+     29/11 05:25Z : 7 sièges sur 8 périmés au seuil de 24 h, la vague du 27/11
+     passée).
+     *Pourquoi il n'y a pas de planificateur* : mesuré le 23/11 sur ce siège,
+     `ConfigSharingService.ts` et `ClaudeSettingsService.ts` (roo-state-manager) n'ont
+     **ni `setInterval` ni `setTimeout`** — la publication est demand-driven ; et la
+     seule tâche planifiée nommée « config » d'un siège n'a **ni action ni trigger**.
+     Un snapshot périme donc jusqu'à ce qu'un agent le fasse.
+     *Le refus silencieux* : `version` doit être **semver** — un libellé daté
+     (`2026-11-21T08:10Z`) est refusé (« invalide pour claude-settings : canon semver
+     uniquement », #4010) et **ne publie rien**. Un refus n'écrit pas d'erreur dans
+     l'arbre : la rangée reste périmée, sans trace côté collecteur.
+     *Fraîche ≠ juste* : le 03/12, la rangée de po-2024 était fraîche par la date
+     (instantané du 01/12 20:30Z) mais **fausse** — `env.CLAUDE_CODE_SUBAGENT_MODEL`
+     manquait alors que le fichier du siège la portait (forme lue, valeur non lue) :
+     la **liste blanche du collecteur** avait changé (roo-extensions#5065). Coupure de
+     date nette : la clé est publiée dans les 5 instantanés pris **après** le 02/12
+     00:31Z (ai-01, po-2023, po-2027, po-2028, web2), dans aucun des 3 pris avant
+     (po-2024, po-2025, web1). Republication de po-2024 le 03/12 15:35:05Z
+     (`v2026.12.03-cycle36`) → la rangée porte alors la clé. Une republication peut
+     donc apporter un delta même si le `settings.json` n'a pas bougé : c'est le
+     collecteur qui a changé, pas le siège.
+     *Portée* : ce geste publie **le snapshot du siège qui l'exécute** — web1 et web2
+     ne sont pas des sièges claudish, ils restent à leurs propriétaires ; le
+     collecteur (roo-extensions) reste le propriétaire de la liste blanche.
 4. **Commit + PR AVANT le rapport** — ne jamais annoncer un travail non commité.
    `cd d:/Dev/claudish && git pull origin main` d'abord ; conventional commits.
 5. **Rapport [DONE] sur le dashboard workspace** — faits, métriques, décisions prises
