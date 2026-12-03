@@ -160,6 +160,24 @@ describe("S4-c: splitPromptTokens unit rows (adapted corpus)", () => {
     expect(split.cacheReadTokens).toBe(750);
   });
 
+  test("A′-zero (M2): a REPORTED 0 has spoken — the other spelling never wins", () => {
+    // The rule A′-deepseek's comment states — a provider REPORTING 0 has
+    // spoken, only an ABSENT key falls through — was pinned nowhere: swapping
+    // `??` for `||` in splitPromptTokens left this file green (ai-01 review of
+    // #1379, mutant M2). Under `||` the 0 is falsy and DeepSeek's 500 wins
+    // (500 read / 500 fresh). Both halves are asserted so the mutant cannot
+    // hide behind the sum invariant, which holds either way.
+    const split = splitPromptTokens({
+      prompt_tokens: 1000,
+      prompt_tokens_details: { cached_tokens: 0 },
+      prompt_cache_hit_tokens: 500,
+    });
+    expect(split.cacheReadTokens).toBe(0);
+    expect(split.inputTokens).toBe(1000);
+    expect(split.promptTokens).toBe(1000);
+    expect(split.cacheCreationTokens).toBe(0);
+  });
+
   test("C′: cache_write_tokens (OpenRouter spelling) is the creation counter", () => {
     // 0 occurrences on our lanes (measurement a) — the row is constructed in the
     // captured shape; a provider that does not report writes degrades to 0.
