@@ -304,3 +304,103 @@ Describe 'Write-WatchdogGapNotice (#1242: the writing half)' {
         ([regex]::Matches($src, 'Write-WatchdogGapNotice -LogTail')).Count | Should -Be 1
     }
 }
+
+Describe 'Get-WatchdogGapDecision with an injected extractor (#1242: the sidecar-host shape)' {
+    # The sidecar-host-watchdog writes one ISO-8601 UTC line per cycle, no
+    # header; it reuses the SAME decision via Write-WdGapNotice (pinned in
+    # claudish-sidecar-host-watchdog.Tests.ps1). These pins exercise the
+    # extractor seam on the real log shape, in the UTC frame.
+    BeforeAll {
+        $script:UtcNow = [datetime]::Parse('2026-12-03T00:35:05.6706060Z', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+        $script:Extractor = {
+            param([string]$Line)
+            if ($Line -match '^(?<iso>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))') {
+                return [DateTimeOffset]::Parse($Matches['iso'], [System.Globalization.CultureInfo]::InvariantCulture).UtcDateTime
+            }
+            return $null
+        }
+        # The real tick shape of C:\Users\jsboi\.claudish\sidecar-host-watchdog.log.
+        function New-IsoTail {
+            param([string[]]$Stamps)
+            $out = @()
+            foreach ($s in $Stamps) { $out += "$s verdict=HEALTHY v6=True v4=True engine=up container=unknown curl= port=3000 pid=1111 copy_mtime=2026-11-21T14:19:18.58Z vmmem_gb=11.6 host_free_gb=12.1" }
+            return $out
+        }
+        $script:HubTail = @(
+            '[2026-11-28 01:32:04] === Watchdog check ==='
+            '[2026-11-28 01:47:04] === Watchdog check ==='
+        )
+        $script:HubNow = [datetime]::ParseExact('2026-11-28 02:17:04', 'yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+
+    It 'names a 30-min hole on a 5-min cadence: previous cycle, threshold, missed cycles' {
+        $d = Get-WatchdogGapDecision -LogTail (New-IsoTail -Stamps @('2026-12-03T00:05:05.1234567+00:00')) `
+            -NowLocal $script:UtcNow -CadenceMinutes 5 -LineToStamp $script:Extractor -SubjectNoun 'cycle'
+        $d.IsGap | Should -BeTrue
+        $d.GapMinutes | Should -Be 30
+        $d.CyclesMissed | Should -Be 5
+        $d.PreviousHeader | Should -Be ([datetime]::Parse('2026-12-03T00:05:05.1234567Z', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind))
+        $d.Line | Should -Match '^GAP: previous cycle 2026-12-03 00:05:05, 30 min \(>= 7\.5\), cycles missed: 5, boot inside gap: unknown$'
+    }
+
+    It 'says nothing when the previous cycle is on cadence' {
+        $d = Get-WatchdogGapDecision -LogTail (New-IsoTail -Stamps @('2026-12-03T00:31:05.1000000+00:00')) `
+            -NowLocal $script:UtcNow -CadenceMinutes 5 -LineToStamp $script:Extractor -SubjectNoun 'cycle'
+        $d.IsGap | Should -BeFalse
+        $d.Line | Should -Be ''
+    }
+
+    It 'an offset stamp reads the SAME instant as its Z form' {
+        $d = Get-WatchdogGapDecision -LogTail (New-IsoTail -Stamps @('2026-12-03T01:05:05.1234567+01:00')) `
+            -NowLocal $script:UtcNow -CadenceMinutes 5 -LineToStamp $script:Extractor -SubjectNoun 'cycle'
+        $d.IsGap | Should -BeTrue
+        $d.Line | Should -Match 'previous cycle 2026-12-03 00:05:05'
+    }
+
+    It 'says nothing when the tail carries no stamped line at all - an unknown is not a gap' {
+        $d = Get-WatchdogGapDecision -LogTail @('module_missing inert_exit candidates=', 'state_read_error inert_exit') `
+            -NowLocal $script:UtcNow -CadenceMinutes 5 -LineToStamp $script:Extractor -SubjectNoun 'cycle'
+        $d.IsGap | Should -BeFalse
+        $d.Line | Should -Be ''
+    }
+
+    It 'counts from the LAST stamped line in the tail, not the first' {
+        $d = Get-WatchdogGapDecision -LogTail (New-IsoTail -Stamps @('2026-12-02T23:50:05.1000000+00:00', '2026-12-03T00:25:05.1000000+00:00')) `
+            -NowLocal $script:UtcNow -CadenceMinutes 5 -LineToStamp $script:Extractor -SubjectNoun 'cycle'
+        $d.IsGap | Should -BeTrue
+        $d.Line | Should -Match 'previous cycle 2026-12-03 00:25:05'
+        $d.Line | Should -Not -Match 'previous cycle 2026-12-02'
+        # 00:25:05 -> 00:35:05 is 10 min on a 5-min cadence: one missing cycle.
+        $d.CyclesMissed | Should -Be 1
+    }
+
+    It 'reads a stamp that carries a BOM - the file start is the one BOM site' {
+        $bom = [char]0xFEFF
+        $d = Get-WatchdogGapDecision -LogTail @("${bom}2026-12-03T00:05:05.1234567+00:00 verdict=HEALTHY v6=True") `
+            -NowLocal $script:UtcNow -CadenceMinutes 5 -LineToStamp $script:Extractor -SubjectNoun 'cycle'
+        $d.IsGap | Should -BeTrue
+        $d.CyclesMissed | Should -Be 5
+    }
+
+    It 'does not call a clock that went backwards a gap' {
+        $d = Get-WatchdogGapDecision -LogTail (New-IsoTail -Stamps @('2026-12-03T01:35:05.1000000+00:00')) `
+            -NowLocal $script:UtcNow -CadenceMinutes 5 -LineToStamp $script:Extractor -SubjectNoun 'cycle'
+        $d.IsGap | Should -BeFalse
+        $d.Line | Should -Be ''
+    }
+
+    It 'names a boot instant that falls inside the gap, in the UTC frame' {
+        $boot = [datetime]::Parse('2026-12-03T00:20:00Z', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+        $d = Get-WatchdogGapDecision -LogTail (New-IsoTail -Stamps @('2026-12-03T00:05:05.1234567+00:00')) `
+            -NowLocal $script:UtcNow -CadenceMinutes 5 -LineToStamp $script:Extractor -SubjectNoun 'cycle' -BootLocal $boot
+        $d.BootKnown | Should -BeTrue
+        $d.BootInGap | Should -BeTrue
+        $d.Line | Should -Match 'boot inside gap: 2026-12-03 00:20:00$'
+    }
+
+    It 'keeps the hub wording byte-identical when no extractor is given' {
+        # Regression pin: the default path must not have drifted.
+        $d = Get-WatchdogGapDecision -LogTail $script:HubTail -NowLocal $script:HubNow -CadenceMinutes 15
+        $d.Line | Should -Match '^GAP: previous header 2026-11-28 01:47:04, 30 min \(>= 22\.5\), cycles missed: 1, boot inside gap: unknown$'
+    }
+}

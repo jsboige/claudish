@@ -1046,12 +1046,29 @@ function Get-WatchdogGapDecision {
 
         The line is built with the invariant culture on purpose: watchdog.log
         is read by greps and by seats whose culture is not the writer's.
+
+        LineToStamp + SubjectNoun extend the SAME decision to a log with a
+        different line shape: the sidecar-host-watchdog writes one ISO-8601
+        UTC line per cycle and no header. The extractor returns a [datetime]
+        in the SAME frame as NowLocal (UTC for that caller) and BootLocal
+        must be given in that frame too; the thresholds, the wording
+        contract and the boot tri-state apply unchanged, the subject noun
+        says 'cycle' instead of 'header'.
     #>
     param(
         [AllowNull()][AllowEmptyCollection()][string[]]$LogTail,
         [Parameter(Mandatory)][datetime]$NowLocal,
         [ValidateRange(1, 1440)][int]$CadenceMinutes = 15,
-        [object]$BootLocal = $null
+        [object]$BootLocal = $null,
+        # A log with a different line shape reuses THIS decision: the
+        # sidecar-host-watchdog writes one ISO-8601 UTC line per cycle, no
+        # header, so the caller supplies a stamp extractor. It maps a
+        # BOM-trimmed line to a [datetime] in the SAME frame as NowLocal
+        # (UTC for that caller), or $null. SubjectNoun only changes the
+        # wording of the line, never the decision. With no extractor the
+        # built-in header read is untouched.
+        [scriptblock]$LineToStamp = $null,
+        [string]$SubjectNoun = 'header'
     )
 
     $inv = [System.Globalization.CultureInfo]::InvariantCulture
@@ -1075,6 +1092,11 @@ function Get-WatchdogGapDecision {
         foreach ($line in $LogTail) {
             if ($null -eq $line) { continue }
             $t = ([string]$line).TrimStart([char]0xFEFF)
+            if ($null -ne $LineToStamp) {
+                $stamp = & $LineToStamp $t
+                if ($stamp -is [datetime]) { $lastStamp = $stamp }
+                continue
+            }
             if ($t -match '^\[(?<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] === Watchdog check ===') {
                 $lastStamp = $Matches['ts']
             }
@@ -1082,7 +1104,8 @@ function Get-WatchdogGapDecision {
     }
     if (-not $lastStamp) { return $d }
 
-    $prev = [datetime]::ParseExact($lastStamp, 'yyyy-MM-dd HH:mm:ss', $inv)
+    if ($lastStamp -is [datetime]) { $prev = $lastStamp }
+    else { $prev = [datetime]::ParseExact($lastStamp, 'yyyy-MM-dd HH:mm:ss', $inv) }
     $d.PreviousHeader = $prev
     $gap = ($NowLocal - $prev).TotalMinutes
     $d.GapMinutes = [math]::Round($gap, 1)
@@ -1110,7 +1133,7 @@ function Get-WatchdogGapDecision {
 
     $d.IsGap = $true
     $d.CyclesMissed = $missed
-    $d.Line = 'GAP: previous header ' + $prev.ToString('yyyy-MM-dd HH:mm:ss', $inv) +
+    $d.Line = 'GAP: previous ' + $SubjectNoun + ' ' + $prev.ToString('yyyy-MM-dd HH:mm:ss', $inv) +
         ', ' + $d.GapMinutes.ToString($inv) + ' min (>= ' + $threshold.ToString($inv) +
         '), cycles missed: ' + $missed.ToString($inv) + ', boot inside gap: ' + $bootText
     return $d

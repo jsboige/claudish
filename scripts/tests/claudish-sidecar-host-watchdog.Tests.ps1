@@ -137,3 +137,101 @@ Describe 'memory witness (2026-10-27 01:06Z wedge)' {
         (Get-Content $script:ScriptPath -Raw) | Should -Match 'copy_mtime=\$copyMtime"\s*\+\s*\(Get-MemoryWitness\)'
     }
 }
+
+Describe 'Write-WdGapNotice (#1242: a missing cycle is named by the next one)' {
+    BeforeEach {
+        $script:SandboxHome = Join-Path $TestDrive ([guid]::NewGuid().ToString('n'))
+        New-Item -ItemType Directory -Path $script:SandboxHome -Force | Out-Null
+        . $script:ScriptPath -ClaudishHome $script:SandboxHome
+        $script:SandboxLog = Join-Path $script:SandboxHome 'sidecar-host-watchdog.log'
+        # Fixed UTC clock: this log stamps in UTC (Write-WdLog), so the whole
+        # decision stays in the UTC frame.
+        $script:UtcNow = [datetime]::Parse('2026-12-03T00:35:05Z', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+        $script:YoungTail = @('2026-12-03T00:31:05.1000000+00:00 verdict=HEALTHY v6=True v4=True engine=up container=unknown curl= port=3000 pid=1 copy_mtime=2026-11-21T14:19:18.58Z vmmem_gb=11.6 host_free_gb=12.1')
+        $script:HoleTail = @('2026-12-03T00:05:05.1234567+00:00 verdict=HEALTHY v6=True v4=True engine=up container=unknown curl= port=3000 pid=1 copy_mtime=2026-11-21T14:19:18.58Z vmmem_gb=11.6 host_free_gb=12.1')
+    }
+
+    It 'writes the gap line into the SANDBOX log' {
+        Write-WdGapNotice -LogTail $script:HoleTail -NowUtc $script:UtcNow -CadenceMinutes 5 -BootProbe { $null }
+        $log = Get-Content -LiteralPath $script:SandboxLog -Raw
+        $log | Should -Match 'GAP: previous cycle 2026-12-03 00:05:05, 30 min \(>= 7\.5\), cycles missed: 5, boot inside gap: unknown'
+        # The sandbox log is the one it wrote to.
+        $script:SandboxLog | Should -Not -Be 'C:\Users\jsboi\.claudish\sidecar-host-watchdog.log'
+    }
+
+    It 'writes nothing when the previous cycle is on cadence' {
+        Write-WdGapNotice -LogTail $script:YoungTail -NowUtc $script:UtcNow -CadenceMinutes 5 -BootProbe { $null }
+        $log = if (Test-Path -LiteralPath $script:SandboxLog) { Get-Content -LiteralPath $script:SandboxLog -Raw } else { '' }
+        $log | Should -Not -Match 'GAP:'
+    }
+
+    It 'says nothing on an empty or null tail - an unknown is not a gap' {
+        Write-WdGapNotice -LogTail @() -NowUtc $script:UtcNow -CadenceMinutes 5 -BootProbe { $null }
+        Write-WdGapNotice -LogTail $null -NowUtc $script:UtcNow -CadenceMinutes 5 -BootProbe { $null }
+        Test-Path -LiteralPath $script:SandboxLog | Should -BeFalse
+    }
+
+    It 'does not read the boot instant when there is no gap to explain' {
+        # A healthy cycle pays one tail read and zero WMI calls: WMI is one
+        # more thing that can hang. $script: is the one scope a probe the
+        # wrapper invokes reaches back into (same form as the hub suite).
+        $script:Probes = 0
+        Write-WdGapNotice -LogTail $script:YoungTail -NowUtc $script:UtcNow -CadenceMinutes 5 -BootProbe { $script:Probes++; return $null }
+        $script:Probes | Should -Be 0
+    }
+
+    It 'reads the boot instant when there is a gap, and names it in the UTC frame' {
+        $script:Probes = 0
+        # The instant is a LITERAL inside the probe: a bare variable from the
+        # It body does not resolve through the wrapper's invocation (measured
+        # under Pester 6 - the probe returned $null and the line said
+        # "unknown" while the counter, written via $script:, said 1).
+        Write-WdGapNotice -LogTail $script:HoleTail -NowUtc $script:UtcNow -CadenceMinutes 5 -BootProbe {
+            $script:Probes++
+            return [datetime]::Parse('2026-12-03T00:20:00Z', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+        }
+        $script:Probes | Should -Be 1
+        $log = Get-Content -LiteralPath $script:SandboxLog -Raw
+        $log | Should -Match 'boot inside gap: 2026-12-03 00:20:00'
+    }
+
+    It 'survives a boot probe that throws: the line says unknown, the cycle is not killed' {
+        Write-WdGapNotice -LogTail $script:HoleTail -NowUtc $script:UtcNow -CadenceMinutes 5 -BootProbe { throw 'CIM is not answering' }
+        $log = Get-Content -LiteralPath $script:SandboxLog -Raw
+        $log | Should -Match 'boot inside gap: unknown'
+        $log | Should -Not -Match 'probe failed'
+    }
+
+    It 'survives a stamp that matches the regex but is not a date - the extractor answers null' {
+        # The default extractor catches its own parse failure: no stamp, no
+        # gap, no line. The cycle is not killed.
+        Write-WdGapNotice -LogTail @('2026-13-45T25:61:61.9999999Z verdict=HEALTHY') -NowUtc $script:UtcNow -CadenceMinutes 5 -BootProbe { $null }
+        $log = if (Test-Path -LiteralPath $script:SandboxLog) { Get-Content -LiteralPath $script:SandboxLog -Raw } else { '' }
+        $log | Should -Not -Match 'GAP:'
+    }
+
+    It 'survives an extractor that throws: one ignored line, the cycle is not killed' {
+        # The outer catch is the promise the function's own comment makes.
+        Write-WdGapNotice -LogTail @('anything') -NowUtc $script:UtcNow -CadenceMinutes 5 -LineToStamp { throw 'boom' } -BootProbe { $null }
+        $log = Get-Content -LiteralPath $script:SandboxLog -Raw
+        $log | Should -Match 'GAP: probe failed, ignored \(boom\)'
+    }
+
+    It 'the cycle reads the tail BEFORE its own verdict line, and says the gap once' {
+        # Source-order pin. A tail read after the verdict would hold the
+        # CURRENT cycle's line: no gap would ever be seen. Exactly one call
+        # site: a second one would say every gap twice.
+        $src = Get-Content -LiteralPath $script:ScriptPath -Raw
+        $guard = $src.IndexOf("if (`$MyInvocation.InvocationName -eq '.') { return }")
+        $guard | Should -BeGreaterThan 0
+        $main = $src.Substring($guard)
+        $read = $main.IndexOf('Get-Content -LiteralPath $LogPath -Tail 500')
+        $notice = $main.IndexOf('Write-WdGapNotice -LogTail $previousLogTail')
+        $verdict = $main.IndexOf('Write-WdLog ("verdict=')
+        $read | Should -BeGreaterThan 0
+        $notice | Should -BeGreaterThan $read
+        $verdict | Should -BeGreaterThan 0
+        $notice | Should -BeLessThan $verdict
+        ([regex]::Matches($src, 'Write-WdGapNotice -LogTail')).Count | Should -Be 1
+    }
+}

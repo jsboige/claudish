@@ -151,6 +151,11 @@ param(
     [string]$ClaudishHome = (Join-Path $env:USERPROFILE '.claudish'),
     [int]$ConsecutiveEngineFailures = 2,
     [int]$EngineCooldownMin = 30,
+    # The #1242 gap line is measured against the SCHEDULED cadence: this
+    # seat's task runs every 5 min, so 1.5 x it (7.5 min) is the hole
+    # threshold. A seat re-scheduled at another interval passes the value
+    # that matches its task.
+    [ValidateRange(1, 1440)][int]$CadenceMinutes = 5,
     [string]$ContainerName = 'claudish-proxy',
     [switch]$DryRun
 )
@@ -172,6 +177,64 @@ function Write-WdLog {
         Add-Content -Path $LogPath -Value $line -Encoding Ascii
     } catch { }
     Write-Output $line
+}
+
+function Write-WdGapNotice {
+    <#
+        #1242 on THIS seat's instrument: a cycle that never wrote its line
+        is named by the NEXT cycle, in one greppable line.
+
+        The decision half is the shared pure function in claudish-engine.psm1
+        (Get-WatchdogGapDecision, shipped for the hub's header-stamped log by
+        #1272). This log stamps differently - one ISO-8601 UTC line per cycle,
+        no header - so the notice supplies the stamp extractor and the UTC
+        clock: the extractor's frame MUST match the clock's frame. The 2 MB
+        rotation (Write-WdLog) can empty the evidence: a fresh file answers
+        no gap, by design - an unknown is not a gap.
+
+        The boot instant is read ONLY when there is a gap to explain (a
+        healthy cycle pays one tail read and zero WMI calls), and the whole
+        notice is wrapped: observability must never kill a cycle - the same
+        discipline as the hub wrapper in claudish-watchdog.ps1.
+    #>
+    param(
+        [AllowNull()][AllowEmptyCollection()][string[]]$LogTail,
+        [datetime]$NowUtc = ([DateTimeOffset]::UtcNow).UtcDateTime,
+        [int]$CadenceMinutes = 5,
+        # Maps one BOM-trimmed log line to a [datetime] (Kind Utc), or $null.
+        # Injectable so the pins never depend on the wall clock.
+        [scriptblock]$LineToStamp = {
+            param([string]$Line)
+            if ($Line -match '^(?<iso>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))') {
+                try {
+                    return [DateTimeOffset]::Parse($Matches['iso'], [System.Globalization.CultureInfo]::InvariantCulture).UtcDateTime
+                }
+                catch { return $null }
+            }
+            return $null
+        },
+        [scriptblock]$BootProbe = {
+            $os = Get-CimInstance -ClassName Win32_OperatingSystem -OperationTimeoutSec 5 -ErrorAction Stop
+            if ($null -ne $os -and $null -ne $os.LastBootUpTime) {
+                # CIM answers local wall time; the log and NowUtc are UTC.
+                return ([datetime]$os.LastBootUpTime).ToUniversalTime()
+            }
+            return $null
+        }
+    )
+    try {
+        $d = Get-WatchdogGapDecision -LogTail $LogTail -NowLocal $NowUtc -CadenceMinutes $CadenceMinutes `
+            -LineToStamp $LineToStamp -SubjectNoun 'cycle'
+        if (-not $d.IsGap) { return }
+        $boot = $null
+        try { $boot = & $BootProbe } catch { $boot = $null }
+        $d = Get-WatchdogGapDecision -LogTail $LogTail -NowLocal $NowUtc -CadenceMinutes $CadenceMinutes `
+            -LineToStamp $LineToStamp -SubjectNoun 'cycle' -BootLocal $boot
+        Write-WdLog $d.Line
+    }
+    catch {
+        Write-WdLog "GAP: probe failed, ignored ($($_.Exception.Message))"
+    }
 }
 
 function Read-WdState {
@@ -464,6 +527,21 @@ if ($null -eq $State) {
     exit 1
 }
 $actions = @()
+
+# #1242: the tail is read BEFORE this cycle's own line lands, because the
+# last stamped line in it is the PREVIOUS cycle's - the one that may be
+# missing. A tail that cannot be read is an unknown, and an unknown says
+# nothing.
+$previousLogTail = $null
+try {
+    if (Test-Path -LiteralPath $LogPath) {
+        $previousLogTail = @(Get-Content -LiteralPath $LogPath -Tail 500 -ErrorAction Stop)
+    }
+}
+catch {
+    $previousLogTail = $null
+}
+Write-WdGapNotice -LogTail $previousLogTail -CadenceMinutes $CadenceMinutes
 
 # --- R1: loopback path (wslrelay squatter). Explicit [::1] - see .DESCRIPTION.
 $ipv6Alive = Test-HttpAlive -Url "http://[::1]:$Port/health" -TimeoutSec 8
