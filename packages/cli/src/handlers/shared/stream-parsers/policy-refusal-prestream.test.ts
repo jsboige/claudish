@@ -12,6 +12,7 @@ import { Hono } from "hono";
 import type { ProviderTransport } from "../../../providers/transport/types.js";
 import { ComposedHandler } from "../../composed-handler.js";
 import { anthropicMessageToChatCompletion } from "../anthropic-to-openai.js";
+import { CALL_ABORTED_HEADER, CALL_ABORT_SIGNAL_KEY } from "../call-context.js";
 import { convertOpenAIRequestToAnthropic } from "../format/openai-request-to-anthropic.js";
 import {
   preStreamPolicyRefusal,
@@ -118,14 +119,20 @@ function healthyOpenAiSse(): () => Response {
 async function runHandle(
   transport: ProviderTransport,
   payload: any,
-  fetchImpl: () => Promise<Response>
+  fetchImpl: () => Promise<Response>,
+  callSignal?: AbortSignal
 ): Promise<Response> {
   const original = (globalThis as any).fetch;
   (globalThis as any).fetch = fetchImpl;
   try {
     const handler = new ComposedHandler(transport, "test-model", "test-model", 8462, {});
     const app = new Hono();
-    app.post("/v1/messages", async (c: any) => handler.handle(c, payload));
+    app.post("/v1/messages", async (c: any) => {
+      // v14's shape (`call-abort.test.ts`): an internal call's deadline is a
+      // Context variable, installed before `handle` reads it.
+      if (callSignal) c.set(CALL_ABORT_SIGNAL_KEY, callSignal);
+      return handler.handle(c, payload);
+    });
     return await app.request("/v1/messages", {
       method: "POST",
       body: JSON.stringify(payload),
@@ -387,4 +394,90 @@ describe("ComposedHandler — pre-stream refusal surfacing (#155)", () => {
     );
     expect(surfaced.length).toBe(1);
   });
+});
+
+// ─── #1209 (2/2) — a call that stops during the policy retry ──────────────────
+//
+// Port of main's `proxy-server-client-gone.test.ts:716` ("a client that leaves
+// during the POLICY-REFUSAL RETRY gets no retry and no labeled refusal") to
+// v14's shape. v14 carries no `x-claudish-client-gone` ledger on this path: the
+// departure is the CALL's abort signal (`call-context.ts`, the Context variable
+// the advisor gateway installs), and its answer is `abortedResponse()` — 408 +
+// `x-claudish-call-aborted: 1`. The contract pinned is the same: a stopped call
+// issues no identical-body retry, and it never receives the labeled refusal.
+describe("ComposedHandler — a call that stops during the policy retry (#1209 2/2)", () => {
+  beforeEach(() => setPolicyRetryBackoffForTests([400, 400]));
+  afterEach(() => setPolicyRetryBackoffForTests(null));
+
+  const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+  function waitFor(ok: () => boolean, ms: number, what: string): Promise<void> {
+    const deadline = Date.now() + ms;
+    return (async () => {
+      while (!ok()) {
+        if (Date.now() > deadline) throw new Error(`timeout after ${ms} ms — ${what}`);
+        await sleep(10);
+      }
+    })();
+  }
+  function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`timeout after ${ms} ms — ${what}`)), ms);
+      p.then(
+        (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        (e) => {
+          clearTimeout(timer);
+          reject(e);
+        }
+      );
+    });
+  }
+
+  test("no retry, no labeled refusal, and ONE attempt in the retry ledger", async () => {
+    const ac = new AbortController();
+    // Every attempt refuses; the stub also counts how many reached the wire.
+    const fx = seqFetch([
+      jsonRes(400, OPENAI_REFUSAL_BODY),
+      jsonRes(400, OPENAI_REFUSAL_BODY),
+      jsonRes(400, OPENAI_REFUSAL_BODY),
+    ]);
+    let res!: Response;
+    const lines = await captureStdout(async () => {
+      const pending = runHandle(
+        makeTransport("openai-sse"),
+        smallPayload(false),
+        fx.impl,
+        ac.signal
+      );
+      await waitFor(() => fx.getCalls() >= 1, 5000, "the handler never reached the upstream");
+      await sleep(100); // inside the first backoff (400 ms)
+      ac.abort();
+
+      res = await withTimeout(pending, 3000, "the handler kept retrying for a call that is gone");
+    });
+
+    // 1. no identical-body re-issue: `doFetch` refuses to start once the call's
+    //    signal is aborted (the pre-start gate, before it reaches fetch).
+    expect(fx.getCalls()).toBe(1);
+    // 2. the v14 client-gone answer — the aborted-call response, never a refusal.
+    expect(res.status).toBe(408);
+    expect(res.headers.get(CALL_ABORTED_HEADER)).toBe("1");
+    // 3. nothing labeled as a refusal, and the retry ledger counted ONE attempt:
+    //    a departure must not read as a policy-refusal storm (#41/#60). This is
+    //    the row that kills `shouldStop: () => false` — the answer alone cannot
+    //    see it, because the doFetch gate already blocks the wire.
+    const body = await res.text();
+    expect(body).not.toContain("policy refusal");
+    const retries = lines.filter(
+      (l) => l.includes("[PolicyRefusal]") && l.includes("action=retry")
+    );
+    expect(retries.length).toBe(1);
+    expect(retries[0]).toContain("attempt=1");
+    const surfaced = lines.filter(
+      (l) => l.includes("[PolicyRefusal]") && l.includes("action=surface")
+    );
+    expect(surfaced.length).toBe(0);
+  }, 20000);
 });
