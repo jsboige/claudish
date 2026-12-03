@@ -10,19 +10,26 @@
  *
  * ## Field names: observed, never invented
  *
- * Only two keys are read, and both appear verbatim in captures committed to
- * `test-fixtures/sse-responses/`:
+ * Three keys are read. All appear verbatim in captures committed to
+ * `test-fixtures/sse-responses/` or in this fork's own pinned tests:
  *
  *   - `cached_tokens`      — xAI (`grok-4.6-openai-advisor-turn1.sse`:
  *                            `prompt_tokens: 20379`, `cached_tokens: 20352`)
  *                            and OpenRouter.
+ *   - `prompt_cache_hit_tokens` — DeepSeek's top-level spelling (#99, carried
+ *                            from main's e2ace335 — DIVERGENCE FROM UPSTREAM:
+ *                            upstream f9baf2e reads only `cached_tokens`;
+ *                            `docs/reference/model-routing.md` has promised the
+ *                            DeepSeek spelling all along). Pinned by
+ *                            `usage-cache-split-s4c.test.ts` row A′-deepseek
+ *                            (750/1000 → input 250, read 750).
  *   - `cache_write_tokens` — OpenRouter's cache-CREATION counter
  *                            (`gemini-3.1-pro-or-maxtokens-*.sse`). Plain OpenAI
  *                            does not report cache writes at all, so this is 0
  *                            for most providers, which is correct: nothing was
  *                            written.
  *
- * A provider that spells either differently reports 0 here, and 0 is the
+ * A provider that spells any of them differently reports 0 here, and 0 is the
  * pre-change behaviour exactly — the split degrades to "all of it is ordinary
  * input", never to a wrong number.
  *
@@ -66,9 +73,13 @@ export function splitPromptTokens(usage: unknown): PromptTokenSplit {
   const promptTokens = nonNegativeInt(u.prompt_tokens);
   const details = (u.prompt_tokens_details ?? {}) as Record<string, unknown>;
 
+  // DeepSeek spells the read counter top-level (#99); everyone else nests it.
+  // `??` (not `||`): a provider REPORTING 0 has spoken — no fallback to the
+  // other spelling — and only an absent key looks at DeepSeek's.
+  const rawRead = nonNegativeInt(details.cached_tokens ?? u.prompt_cache_hit_tokens);
   // Clamped against the prompt, then against what is left, so the three parts
   // always sum back to `promptTokens` however the provider's numbers disagree.
-  const cacheReadTokens = Math.min(nonNegativeInt(details.cached_tokens), promptTokens);
+  const cacheReadTokens = Math.min(rawRead, promptTokens);
   const cacheCreationTokens = Math.min(
     nonNegativeInt(details.cache_write_tokens),
     promptTokens - cacheReadTokens
