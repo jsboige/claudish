@@ -83,6 +83,15 @@ let cache: { dir: string; ttlMs: number; verdict: string; at: number } | null = 
 let refreshing = false;
 /** When the in-flight refresh started — the wedge clock (0 when idle). */
 let refreshStartedAt = 0;
+/**
+ * Bumped by {@link resetCaptureBindProbeForTests} only. A refresh carries the
+ * generation it was started in, and a completion from an older generation
+ * publishes nothing and clears nothing (#1370): a reset cannot cancel a write
+ * already queued on disk, so the late completion is made harmless instead.
+ * Production never resets — the generation is constant there, and a completion
+ * behaves exactly as before (publish, clear the flag).
+ */
+let generation = 0;
 
 /**
  * Test seam over the fs surface (the AtomicFsSeam pattern of #617): the
@@ -117,8 +126,19 @@ function errorTag(err: unknown): string {
     .slice(0, 64);
 }
 
-/** Test seam — drops the TTL cache so each test probes from a clean slate. */
+/**
+ * Test seam — drops the TTL cache so each test probes from a clean slate.
+ *
+ * It also retires any refresh still in flight (#1370). The route pin
+ * (proxy-server-capture-bind-probe.test.ts) ends each test with a `/health`
+ * that, under TTL 0, kicks one more write nobody awaits; the previous
+ * behaviour only unlatched `refreshing`, and that write's late completion then
+ * overwrote the NEXT test's cache with its own (dir, TTL) and cleared the flag
+ * that test's refresh owned — the intermittent `unknown:probing` of run
+ * 47009844015 (2nd attempt), same commit as a green 1st.
+ */
 export function resetCaptureBindProbeForTests(): void {
+  generation++;
   cache = null;
   refreshing = false;
   refreshStartedAt = 0;
@@ -139,7 +159,12 @@ export async function captureBindProbeSettleForTests(): Promise<void> {
  * awaited on the /health path. Errors fold into the cached verdict — the
  * probe still never throws.
  */
-async function refreshVerdict(dir: string, ttlMs: number, now: number): Promise<void> {
+async function refreshVerdict(
+  dir: string,
+  ttlMs: number,
+  now: number,
+  startedIn: number
+): Promise<void> {
   // N5 — pid suffix: a second process sharing the capture dir must not
   // unlink THIS process's probe (false error:ENOENT both ways).
   const file = `${dir}/${PROBE_FILE}-${process.pid}`;
@@ -150,6 +175,12 @@ async function refreshVerdict(dir: string, ttlMs: number, now: number): Promise<
   } catch (err) {
     verdict = `error:${errorTag(err)}`;
   }
+  // Superseded by a reset while this write was on disk (#1370): publishing
+  // would overwrite the NEXT probe's cache with this (dir, TTL) — its reader
+  // then sees a mismatched key and answers unknown:probing — and clearing the
+  // flag would end that probe's `captureBindProbeSettleForTests` early, while
+  // its own write is still running. Drop the completion entirely.
+  if (startedIn !== generation) return;
   // No re-key guard here: under one-flight NOTHING else can write the cache
   // while this refresh runs (the `refreshing` gate is the whole mutex), so a
   // cache whose key differs from this refresh's key is simply the STALE
@@ -188,9 +219,14 @@ export function captureBindWriteVerdict(now = Date.now()): string {
   if (stale && !refreshing) {
     refreshing = true;
     refreshStartedAt = now;
-    void refreshVerdict(dir, ttlMs, now).catch(() => {
+    // Captured BEFORE the call: a reset can bump `generation` while this write
+    // is on disk, and both the completion and this catch must then stay inert
+    // (#1370 — they would otherwise clobber the next probe's cache/flag).
+    const startedIn = generation;
+    void refreshVerdict(dir, ttlMs, now, startedIn).catch(() => {
       // refreshVerdict never throws (its body folds errors), this guards a
       // truly unexpected rejection from leaving `refreshing` latched.
+      if (generation !== startedIn) return;
       refreshing = false;
       refreshStartedAt = 0;
     });

@@ -15,16 +15,31 @@
  * Mutation proof: delete the `captureBindWrite:` line in the /health handler
  * ⇒ both tests go red while every unit pin stays green (the probe itself is
  * fine; the wiring is what this file defends).
+ *
+ * #1370 — the rest-shard leak (run 47009844015, 2nd attempt: this file's
+ * dead-bind test red on `unknown:probing`, green on the 1st attempt of the
+ * same commit). Under TTL 0 the LAST /health of each test kicks one more
+ * probe nobody awaits; its late completion used to overwrite the NEXT test's
+ * cache and clear the flag that test's probe owned. Two pins here:
+ *   - "a probe left in flight by an earlier /health cannot clobber the next
+ *     one": the exact CI interleaving, ordered by the fs seam;
+ *   - hygiene: one gated write is held open past the test body — the
+ *     afterEach must DRAIN it (its `expect(refreshing === false)` right after
+ *     the drain is the tripwire: delete the `await captureBindProbeSettleForTests()`
+ *     line and that test goes red).
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { unlink as realUnlink, writeFile as realWriteFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CAPTURE_PROBE_TTL_ENV,
+  captureBindProbeRefreshingForTests,
   captureBindProbeSettleForTests,
   resetCaptureBindProbeForTests,
+  setCaptureBindProbeFsForTests,
 } from "./handlers/shared/capture-bind-probe.js";
 import { createProxyServer } from "./proxy-server.js";
 import type { ProxyServer } from "./types.js";
@@ -54,12 +69,53 @@ afterEach(async () => {
     await activeProxy.shutdown();
     activeProxy = null;
   }
+  // #1370 — drain BEFORE the scratch dirs go: under TTL 0 the last /health of
+  // every test kicks one more write nobody awaits. Left running, it outlived
+  // its test and landed in the NEXT one (run 47009844015). The hygiene pin
+  // holds such a write open on purpose; the `expect` right after the drain is
+  // its tripwire — delete the drain line and that pin fails here, while the
+  // write is still in flight.
+  await captureBindProbeSettleForTests();
+  expect(captureBindProbeRefreshingForTests()).toBe(false);
+  setCaptureBindProbeFsForTests(); // never leak a gated fs into the next test
   for (const p of scratch.splice(0)) rmSync(p, { recursive: true, force: true });
   for (const k of KEYS) {
     if (saved[k] === undefined) delete process.env[k];
     else process.env[k] = saved[k]!;
   }
 });
+
+/** A hand-released promise — the slow bind a loaded runner gives for free. */
+function gate(): { promise: Promise<void>; release: () => void } {
+  let release!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+}
+
+/** Resolves once the unlink it stamps has run (the refresh publishes next). */
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+async function startProxy(): Promise<void> {
+  activeProxy = await createProxyServer(
+    PROXY_PORT,
+    undefined,
+    undefined,
+    false,
+    undefined,
+    undefined,
+    { quiet: true }
+  );
+}
 
 async function health(): Promise<any> {
   const res = await fetch(`http://127.0.0.1:${PROXY_PORT}/health`);
@@ -118,6 +174,81 @@ describe("#291 /health carries captureBindWrite", () => {
     await captureBindProbeSettleForTests();
     const second = await health();
     expect(second.captureBindWrite).toMatch(/^error:[A-Z]+/);
+  });
+
+  // #1370 — the CI interleaving, ordered by the fs seam instead of left to a
+  // loaded runner: an earlier /health leaves a write in flight (as the first
+  // test's LAST one does under TTL 0), the next test's beforeEach resets, its
+  // own probe starts, and the RETIRED write lands last. Before the fix that
+  // completion republished its own dir and cleared the next probe's flag, so
+  // the settle returned early and the second /health read unknown:probing.
+  test("#1370: a probe left in flight by an earlier /health cannot clobber the next one", async () => {
+    const dirA = mkdtempSync(join(tmpdir(), "route-291-1370-a-"));
+    scratch.push(dirA);
+    const blocker = join(tmpdir(), `route-291-1370-blocker-${process.pid}`);
+    writeFileSync(blocker, "not a dir");
+    scratch.push(blocker);
+    const gateA = gate();
+    const gateB = gate();
+    const r0Landed = deferred();
+    setCaptureBindProbeFsForTests({
+      writeFile: (async (file: any, data: any) => {
+        if (String(file).startsWith(dirA)) {
+          await gateA.promise;
+          await sleep(15); // dirA's is the slow write: it lands LAST
+        } else {
+          await gateB.promise;
+        }
+        await realWriteFile(file, data);
+      }) as typeof realWriteFile,
+      unlink: (async (file: any) => {
+        try {
+          await realUnlink(file);
+        } finally {
+          if (String(file).startsWith(dirA)) r0Landed.resolve();
+        }
+      }) as typeof realUnlink,
+    });
+    process.env.CLAUDISH_CAPTURE_DIR = dirA;
+    await startProxy();
+    // The earlier test's trailing /health: one write in flight, never awaited.
+    expect((await health()).captureBindWrite).toBe("unknown:probing");
+    // The next test's beforeEach — the reset cannot cancel the write on disk.
+    resetCaptureBindProbeForTests();
+    process.env.CLAUDISH_CAPTURE_DIR = blocker;
+    // Its FIRST /health starts its own probe (the dead bind).
+    expect((await health()).captureBindWrite).toBe("unknown:probing");
+    // Both land, the retired one last.
+    gateA.release();
+    gateB.release();
+    await r0Landed.promise;
+    await sleep(0); // one macrotask: the retired refresh's publish (if any) has run
+    await captureBindProbeSettleForTests();
+    const second = await health();
+    expect(second.captureBindWrite).toMatch(/^error:[A-Z]+/);
+  });
+
+  // #1370 hygiene — under TTL 0 the last /health of a test kicks a write
+  // nobody awaits. The seam holds this one open until a timer, so it IS still
+  // in flight when the test body ends (deterministic: no event-loop turn can
+  // run between the awaited /health and the sync assertion). The afterEach
+  // must drain it — its `expect(refreshing === false)` after the drain is
+  // what goes red when that line is deleted.
+  test("#1370 hygiene: a trailing probe is drained at test end — none outlives its test", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "route-291-1370-drain-"));
+    scratch.push(dir);
+    const slowBind = gate();
+    setTimeout(slowBind.release, 500);
+    setCaptureBindProbeFsForTests({
+      writeFile: (async (file: any, data: any) => {
+        await slowBind.promise;
+        await realWriteFile(file, data);
+      }) as typeof realWriteFile,
+    });
+    process.env.CLAUDISH_CAPTURE_DIR = dir;
+    await startProxy();
+    expect((await health()).captureBindWrite).toBe("unknown:probing");
+    expect(captureBindProbeRefreshingForTests()).toBe(true);
   });
 });
 
