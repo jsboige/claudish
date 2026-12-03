@@ -475,6 +475,12 @@ services:
       # by the anthropic-payg-coursia@ customEndpoint, reached only through a
       # scoped inboundKey whose allowModels names that endpoint explicitly.
       - CLAUDISH_ANTHROPIC_PAYG_COURSIA_KEY=${CLAUDISH_ANTHROPIC_PAYG_COURSIA_KEY:-}
+      # 03/12 #1351: the inbound key of the voltron-harness customEndpoint
+      # (hub only). NOT PAYG credit — it authenticates the Voltron service's
+      # callers; same vault mechanics because config.json apiKey ${VAR}
+      # expansion is the only reader. Addressable-only: no role or cascade
+      # step may reference it.
+      - CLAUDISH_VOLTRON_KEY=${CLAUDISH_VOLTRON_KEY:-}
     command: ["--port", "3000", "--host", "0.0.0.0"]
     healthcheck:
       # #1263 — LIVENESS, not "serving". `/health` answers 503
