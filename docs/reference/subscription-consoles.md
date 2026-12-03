@@ -11,8 +11,13 @@ Readings accumulate in `~/.claudish/console-readings.jsonl` (machine-local, neve
 committed — one JSON object per observation, so a series exists instead of a
 snapshot).
 
-**Reading the series from any seat** (user, 04/11): ai-01 alone holds the browser
-profile, so ai-01 alone writes the ledger; `console-tabs.py publish` mirrors it to
+**Reading the series from any seat** (user, 04/11): the browser profile is **not**
+exclusive to ai-01 — measured 03/12 on the hub seat (po-2025), whose own
+playwright profile was authenticated on MiniMax (read 20:42Z) and on z.ai (read
+20:43Z) in the same run. The profile lock is **per machine**, so each seat may
+carry its own sessions. What stays single-writer is the **ledger**: the seat
+that publishes owns the shared copy, and a seat that merely reads appends to its
+own local `console-readings.jsonl` only; `console-tabs.py publish` mirrors it to
 `<gdrive>\Backups-Cloud\claudish\console-readings\console-readings.jsonl` (the
 private Drive, next to the capture archives — never git, console figures stay
 internal), with a `_meta.json` beside it (`published_at`, `rows`, `last_ts`,

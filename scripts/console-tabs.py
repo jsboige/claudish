@@ -21,7 +21,10 @@ playwright MCP owns the profile, and a second process would fight it for the loc
 Readings go to `~/.claudish/console-readings.jsonl` (machine-local, never in git):
 one object per observation, so a series accumulates instead of being overwritten.
 
-Only ai-01 holds the browser profile, so only ai-01 writes the ledger — and a series
+The browser profile is per MACHINE, not exclusive to ai-01 — measured 03/12 on the hub
+seat (po-2025): its own playwright profile was authenticated on MiniMax and on z.ai in
+the same run. What stays single-writer is the LEDGER: the seat that publishes owns the
+shared copy, a seat that only reads appends to its own local file. And a series
 nobody else can open is not a consolidated reading (user, 04/11: « accessible à tes
 siblings et tous ceux qui cherchent à approfondir l'analyse de notre conso »).
 `publish` mirrors it to `SHARED_LEDGER` on the private Drive every machine mounts —
