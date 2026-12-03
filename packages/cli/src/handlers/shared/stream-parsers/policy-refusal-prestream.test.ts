@@ -48,7 +48,7 @@ async function captureStdout(run: () => Promise<void> | void): Promise<string[]>
     return true;
   }) as any;
   console.log = (...args: unknown[]) => {
-    lines.push(args.join(" ") + "\n");
+    lines.push(`${args.join(" ")}\n`);
   };
   try {
     await run();
@@ -102,11 +102,12 @@ function healthyOpenAiSse(): () => Response {
         model: "test-model",
         choices: [{ index: 0, delta, finish_reason: finish }],
       })}\n\n`;
-    const body =
-      chunk({ role: "assistant" }) +
-      chunk({ content: "recovered-text" }) +
-      chunk({}, "stop") +
-      "data: [DONE]\n\n";
+    const body = [
+      chunk({ role: "assistant" }),
+      chunk({ content: "recovered-text" }),
+      chunk({}, "stop"),
+      "data: [DONE]\n\n",
+    ].join("");
     return new Response(body, {
       status: 200,
       headers: { "content-type": "text/event-stream" },
