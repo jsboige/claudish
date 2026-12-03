@@ -26,6 +26,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
+import { credentials } from "./auth/credentials/authority.js";
 import { wrapAnthropicError } from "./handlers/shared/anthropic-error.js";
 import { _resetCatalogClient } from "./providers/catalog-client.js";
 import { parseModelSpec } from "./providers/model-parser.js";
@@ -180,6 +181,16 @@ let restoreFetch: (() => void) | null = null;
 
 beforeEach(() => {
   sandbox();
+  // #1370 — `sandbox()` scrubs the ENV only; the native credential authority
+  // is a process-wide singleton with a MEMO, and a key an earlier file
+  // memoized survives the scrub (measured 2026-12-04, win32 `rest` order:
+  // proxy-server-native-pin-route.test.ts, eight files earlier, sets a key
+  // after boot and never drops the memo — no file in between invalidates).
+  // The fail-closed row below then inherits that KEY with no credential
+  // anywhere in this file: not the 403, and the request leaves for
+  // api.anthropic.com. Dropped at the START too — the premise "no Anthropic
+  // credential" is re-established per row, never inherited.
+  credentials.invalidate("native-anthropic");
   // #921 — the CI suite runs every file in ONE process, and the catalog's
   // warm slot is module-level single-flight state: without this reset, a warm
   // started by an earlier file (real network fetch, 8s abort budget) can
@@ -208,6 +219,12 @@ afterEach(async () => {
   const outside = egress.filter((u) => !CATALOG_URL.test(u));
   egress.length = 0;
   restore();
+  // #1370 — and RELEASED at the end: this file's own rows resolve with no
+  // key, and the authority memoizes that as a stable EMPTY answer. Left
+  // behind, it made a later file's key unusable (B3's 403, shape=A — #1389).
+  // Released before the egress verdict on purpose: a red row must not leak
+  // the memo to the next file either.
+  credentials.invalidate("native-anthropic");
   // Named, not silent: a regression that routes a test to a real provider
   // endpoint has to say which URL it tried.
   if (outside.length > 0) {
@@ -336,6 +353,66 @@ describe("S4-d lot A: a native request this host cannot serve stays fail-closed"
     // The variable alone refuses nothing on this branch — stated, so the pin
     // fails loudly the day the reroute lands and is rewritten on purpose.
     expect(raw?.error?.message).not.toContain("CLAUDISH_NO_ANTHROPIC");
+  });
+});
+
+// ---- #1370: the OTHER direction of the memoized native credential -------------
+
+// #1389 pinned the EMPTY memo (an earlier file's keyless resolution makes a
+// later file's key unusable — shape=A, a false 403). This is its mirror,
+// measured 2026-12-04 on the win32 `rest` order: an earlier file sets a key
+// after boot and never drops the memo, and eight files later (none of them
+// invalidates) the fail-closed row above inherits that KEY with no credential
+// anywhere in this file — not the 403, and the request leaves for
+// api.anthropic.com. The row below pins BOTH halves of the mirror: the
+// inherited state and its effect on this file's own request.
+describe("#1370 — the state an earlier file leaves behind: a memoized KEY native credential", () => {
+  test("a key an earlier file memoized reaches this file's native request until the memo is dropped", async () => {
+    // Hermetic by construction, whatever ran before: the ARM needs only the
+    // env key (no op:// sniff, no config read), and the release below reads
+    // the memo, not the world.
+    const savedFlag = process.env.CLAUDISH_DISABLE_OP;
+    try {
+      // ARM — exactly what proxy-server-native-pin-route.test.ts leaves behind.
+      process.env.ANTHROPIC_API_KEY = "test-native-key";
+      const ctx = { model: "claude-opus-5" };
+      expect(await credentials.getRequestAuth("native-anthropic", ctx)).toEqual({
+        headers: { "x-api-key": "test-native-key" },
+      });
+      delete process.env.ANTHROPIC_API_KEY;
+      // THE STATE — no key in the env, and the authority still signs.
+      expect(await credentials.getRequestAuth("native-anthropic", ctx)).toEqual({
+        headers: { "x-api-key": "test-native-key" },
+      });
+
+      // THE EFFECT on this file's own fail-closed request: not the 403. The
+      // stub answers the egress locally and records it — that attempt is the
+      // row's subject, not a leak to report.
+      process.env.CLAUDISH_NO_ANTHROPIC = "1";
+      process.env.CLAUDISH_DISABLE_OP = "1";
+      const inheritedPort = await spin();
+      const inherited = await ask(inheritedPort, "claude-opus-5");
+      if (activeProxy) {
+        await activeProxy.shutdown();
+        activeProxy = null;
+      }
+      expect(inherited.status).not.toBe(403);
+      expect(
+        egress.filter((u) => u.startsWith("https://api.anthropic.com/")).length
+      ).toBeGreaterThan(0);
+      egress.length = 0;
+
+      // THE RELEASE — what the beforeEach applies before every row.
+      credentials.invalidate("native-anthropic");
+      const releasedPort = await spin();
+      const released = await ask(releasedPort, "claude-opus-5");
+      expect(released.status).toBe(403);
+      expect(released.raw?.error?.message).toContain("no Anthropic credential to send");
+      expect(egress.filter((u) => u.startsWith("https://api.anthropic.com/"))).toEqual([]);
+    } finally {
+      if (savedFlag === undefined) delete process.env.CLAUDISH_DISABLE_OP;
+      else process.env.CLAUDISH_DISABLE_OP = savedFlag;
+    }
   });
 });
 
