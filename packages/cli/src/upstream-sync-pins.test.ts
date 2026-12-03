@@ -42,7 +42,10 @@ const PINS: ReadonlyArray<{ row: number; path: string; cls: string }> = [
     path: "packages/cli/src/handlers/shared/stream-parsers/message-start-usage.ts",
     cls: "A",
   },
-  { row: 60, path: "packages/cli/src/config-command.ts", cls: "M" },
+  // row 60 (`packages/cli/src/config-command.ts`, cls M) left this list with its
+  // file: deleted on `main` after review — zero importer, `claudish config` goes
+  // through `tui/index.tsx` (#641 disposition, 03/12). The pin did its job: the
+  // deletion is the reviewed one it existed to force.
   {
     row: 62,
     path: "packages/cli/src/middleware/gemini-thought-signature.ts",
@@ -65,10 +68,10 @@ const PINS: ReadonlyArray<{ row: number; path: string; cls: string }> = [
 ];
 
 describe("upstream-sync S1 pins (#731)", () => {
-  it("the frozen list is well-formed (20 rows, unique, repo-relative)", () => {
-    expect(PINS.length).toBe(20);
+  it("the frozen list is well-formed (19 rows, unique, repo-relative)", () => {
+    expect(PINS.length).toBe(19);
     const paths = PINS.map((p) => p.path);
-    expect(new Set(paths).size).toBe(20);
+    expect(new Set(paths).size).toBe(19);
     for (const p of PINS) {
       // win32 relative() yields backslashes; the frozen list is POSIX-spelled.
       const rel = relative(REPO_ROOT, join(REPO_ROOT, p.path)).split("\\").join("/");
