@@ -11,9 +11,11 @@ or merely renamed files. One instrument, the same answer for every lane.
 
 WHAT IS READ. `MEMORY.md` in full (it is the always-loaded file, its character
 count IS the measurement) and, for every other `*.md` directly in the folder,
-ONLY its links and its frontmatter `name:` field — a fiche's body is never
-reported, and no content is ever printed. Fiche content can hold credentials,
-client IPs and user words; an index census has no business with any of it.
+its frontmatter `name:` field and — for the one-level hop, from the fiches the
+index links only — its links. A linked fiche's body is therefore READ, because
+its links are what makes the hop possible; it is never reported, never quoted,
+and no content is ever printed. Fiche content can hold credentials, client IPs
+and user words; an index census has no business with any of it.
 Sub-folders (an `archive/` holding retired fiches) are NOT scanned: retired
 files are not orphans, and counting them would make a thinning look like a
 regression.
@@ -264,7 +266,8 @@ def render(res, target=None, list_orphans=False):
     if list_orphans:
         for n in res["orphans"]:
             L.append("  orphan: %s" % n)
-    L.append("note: sub-folders (archive/) are not scanned; one sub-index hop; fiche bodies are never read.")
+    L.append("note: sub-folders (archive/) are not scanned; one sub-index hop; "
+             "a linked fiche's body is read for its links and never printed.")
     return "\n".join(L)
 
 

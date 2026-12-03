@@ -272,7 +272,28 @@ def test_cli_json_and_exit_codes():
         check("cli text: the sub-index reachability line is printed, with its count",
               "reachable only via a sub-index: 1" in r2.stdout, r2.stdout[:400])
         check("cli text: the not-scanned note is printed",
-              "not scanned" in r2.stdout and "never read" in r2.stdout)
+              "not scanned" in r2.stdout and "never printed" in r2.stdout,
+              r2.stdout[-300:])
+        check("cli text: the note does not deny that a linked fiche's body is read "
+              "(the one-level hop reads it for its links)",
+              "never read" not in r2.stdout and "read for its links" in r2.stdout,
+              r2.stdout[-300:])
+        # The other half of the note, pinned on its own: a linked fiche's body
+        # IS read (index-topics.md carries the only reference to f.md), and
+        # nothing of that body may reach an output -- text or JSON.
+        sentinel = "BODY-SENTINEL-4f0c9c"
+        fiche(tmp, "index-topics.md", fm_name="index-topics",
+              body="- [F](f.md) — the only reference to f.md\n\n%s\n" % sentinel)
+        r6 = run_child([sys.executable, _SCRIPT, tmp], timeout=120)
+        r7 = run_child([sys.executable, _SCRIPT, tmp, "--json", "--list-orphans"],
+                       timeout=120)
+        check("a linked fiche's body is read for its links: f.md stays sub-index-reachable",
+              r6.returncode == 0 and "reachable only via a sub-index: 1" in r6.stdout,
+              r6.stdout[-300:])
+        check("a linked fiche's body is never printed (text, JSON, --list-orphans, stderr)",
+              sentinel not in r6.stdout and sentinel not in r6.stderr
+              and sentinel not in r7.stdout and sentinel not in r7.stderr,
+              "sentinel leaked")
         r3 = run_child([sys.executable, _SCRIPT, tmp, "--list-orphans"], timeout=120)
         check("cli --list-orphans prints the TRUE orphans only "
               "(a name-only fiche and a sub-index-reachable one are not listed)",
