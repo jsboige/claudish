@@ -166,14 +166,58 @@ describe("S4-b lot C: ending taxonomy (c1b907f)", () => {
   });
 
   test("rows unchanged: finish_reason tool_calls → tool_use", async () => {
+    // A COMPLETE call: the row pins the taxonomy (a tool_calls finish is
+    // tool_use), not the validator. The fixture this row was ported with —
+    // `arguments: "{}"` against a Read schema requiring file_path — is refused
+    // by v14 and was never a valid call; see the next row for why main's copy
+    // passed it anyway.
     const events = await run(
-      frame({ tool_calls: [{ index: 0, function: { name: "Read", arguments: "{}" } }] }) +
+      frame({
+        tool_calls: [{ index: 0, function: { name: "Read", arguments: '{"file_path":"/x"}' } }],
+      }) +
         frame({}, "tool_calls") +
         "data: [DONE]\n\n",
       { toolSchemas: READ_SCHEMA }
     );
     expect(stopReasonOf(events)).toBe("tool_use");
     expect(toolBlocks(events).length).toBe(1);
+  });
+
+  test("v14 divergence: a tool_calls finish whose call FAILS validation is refused and labeled, never dispatched", async () => {
+    // Main's copy of the row above passes `arguments: "{}"` only because its
+    // `inferMissingParameters("Read")` fills `file_path: ""` — an invention
+    // (tool-call-recovery.ts header: `repaired` must never mean "invented").
+    // v14 deleted that inference on purpose, so the call is REFUSED here. The
+    // refusal must be VISIBLE (same warning the per-delta path emits) and must
+    // never dispatch a block the schema rejects; the turn then ends end_turn.
+    const events = await run(
+      frame({ tool_calls: [{ index: 0, function: { name: "Read", arguments: "{}" } }] }) +
+        frame({}, "tool_calls") +
+        "data: [DONE]\n\n",
+      { toolSchemas: READ_SCHEMA }
+    );
+    expect(toolBlocks(events).length).toBe(0);
+    expect(textOf(events)).toMatch(/missing required parameters: file_path/);
+    expect(stopReasonOf(events)).toBe("end_turn");
+    expect(hasMessageStop(events)).toBe(true);
+  });
+
+  test("a buffered call refused on a non-tool_calls finish is surfaced, not silently dropped", async () => {
+    // Gemini via LiteLLM finishes with "stop" while carrying a tool call, so
+    // the per-delta validation path never sees it — the buffered flush does.
+    // There the refusal used to be only logged: the turn closed with the
+    // empty-response notice, blaming the model for producing nothing when it
+    // HAD sent a call the schema rejected.
+    const events = await run(
+      frame({ tool_calls: [{ index: 0, function: { name: "Read", arguments: "{}" } }] }) +
+        frame({}, "stop") +
+        "data: [DONE]\n\n",
+      { toolSchemas: READ_SCHEMA }
+    );
+    expect(toolBlocks(events).length).toBe(0);
+    expect(textOf(events)).toMatch(/missing required parameters: file_path/);
+    expect(textOf(events)).not.toMatch(/returned an empty response/i);
+    expect(hasMessageStop(events)).toBe(true);
   });
 
   test("rows unchanged: length OUTRANKS tool_use", async () => {

@@ -861,6 +861,22 @@ export function createStreamingResponseHandler(
                       log(
                         `[Streaming] Buffered tool call ${t.name} failed validation, skipping: ${validation.missingParams.join(", ")}`
                       );
+                      // Parity with the per-delta path (see the same wording
+                      // further up): a refused call must be SURFACED, not
+                      // silently dropped — otherwise the turn closes as an
+                      // empty success and the client is told "the model
+                      // returned no response" when the real cause is a call
+                      // missing required parameters. A buffered tool never
+                      // opened its block, so its reserved index is free (only
+                      // take it when one was actually reserved; -1 means
+                      // nothing was held).
+                      const errorMsg = `\n\n⚠️ Tool call "${t.name}" failed: missing required parameters: ${validation.missingParams.join(", ")}. Local models sometimes generate incomplete tool calls. Please try again or use a model with better tool support.`;
+                      const errorRef =
+                        t.blockIndex >= 0
+                          ? writer.openText({ index: t.blockIndex })
+                          : writer.openText();
+                      writer.append(errorRef, errorMsg);
+                      writer.close(errorRef);
                       t.closed = true;
                     }
                   } else {

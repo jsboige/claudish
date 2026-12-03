@@ -945,6 +945,32 @@ async function consumeProbeStream(
 }
 
 /**
+ * The proxy's own labeled notices travel as ordinary text blocks — that is the
+ * whole point of the labeled lane (main's corpus-settled form, carried to v14
+ * by #1365): a failed or empty turn is named in readable text instead of a bare
+ * SSE `error` with no `message_stop`.
+ *
+ * For a HEALTH probe they are not output. A 200 that spent the whole budget on
+ * hidden reasoning and then received only our label has produced nothing usable
+ * and must keep reporting budget exhaustion — otherwise the notice this proxy
+ * appends would, by itself, turn every such endpoint into a healthy link.
+ *
+ * One list, checked with `startsWith` on the trimmed text. Emitters:
+ * `stream-parsers/openai-sse.ts` (empty-response notice, failure lane),
+ * `stream-parsers/anthropic-sse.ts`, `stream-parsers/policy-refusal.ts`,
+ * `hooks/synthetic-terminal.ts`. The pin in `probe-live.test.ts` ("contentless
+ * 200 with usage-only budget exhaustion…") drives the REAL parser, so a new
+ * wording that outruns this predicate fails there rather than silently
+ * re-opening the bug.
+ */
+const PROXY_LABEL_PREFIXES = ["[Error: ", "[Upstream ", "[The connection to the model provider"];
+
+function isProxyLabeledNotice(text: string): boolean {
+  const trimmed = text.trimStart();
+  return PROXY_LABEL_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+}
+
+/**
  * Token-accounting view of one SSE event (Claude `/v1/messages` format — the
  * proxy normalizes every provider to this). Returns whether the event carried
  * a content delta (for TTFT), how much text it added (token estimate), any
@@ -978,10 +1004,16 @@ function accountStreamEvent(rawEvent: string): {
   const text =
     parsed?.delta?.text ??
     (Array.isArray(parsed?.choices) ? parsed.choices[0]?.delta?.content : undefined);
-  if (typeof text === "string" && text.length > 0) {
+  const carriesText = typeof text === "string" && text.length > 0;
+  // The proxy's own notice is not model output (see PROXY_LABEL_PREFIXES). It
+  // must not fall through to the `content_block_delta` branch below either —
+  // that branch treats a textless delta as content, and a labeled delta IS a
+  // text delta on the wire.
+  const labeledNotice = carriesText && isProxyLabeledNotice(text as string);
+  if (carriesText && !labeledNotice) {
     contentDelta = true;
-    textChars = text.length;
-  } else if (parsed?.type === "content_block_delta") {
+    textChars = (text as string).length;
+  } else if (!carriesText && parsed?.type === "content_block_delta") {
     contentDelta = true;
   } else if (parsed?.type === "content_block_start") {
     // A block that has only been OPENED is not output yet. Every `text` and
