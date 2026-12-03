@@ -162,8 +162,12 @@ voir le skill **`worker-issues`** — cycle complémentaire à celui-ci, même m
    - **Instantané `claude-settings` du siège** (#1136 — le producteur est un **geste
      d'agent**, pas un service) : mesurer, `python -I scripts/settings-matrix.py <siège>` ;
      si la rangée a **plus de 24 h** → republier, `roosync_config(action:"publish",
-     targets:["claude-settings"], version:"v<AAAA>.<MM>.<JJ>-cycle<N>")`, relire la
+     targets:["claude-settings"], version:"v<A>.<M>.<J>-cycle<N>")`, relire la
      rangée, le dire dans le rapport.
+     *Libellé : sans zéro de tête* — semver interdit les zéros de tête dans les
+     identifiants numériques, donc `v2026.12.3-cycle36` et **pas**
+     `v2026.12.03-cycle36` ; le validateur du 03/12 acceptait encore la forme
+     padée, une forme valide sous les deux lectures ne dépend pas de ce laxisme.
      *Pourquoi 24 h et pas 48* : 48 h est le seuil de **périmé** de l'outil, l'
      instantané n'a donc plus de marge quand il le franchit ; les vagues de
      republication du 27→30/11 ont acheté 48 h, pas une correction (mesuré le

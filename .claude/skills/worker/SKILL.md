@@ -40,18 +40,9 @@ skill **`worker-issues`**.
      le siège hub (po-2025, celui dont le profil playwright persistant porte la session
      console) lit la console et appende `~/.claudish/minimax-plan-watch.log` ; les autres
      sièges ne relancent PAS playwright, ils lisent son journal ou sa ligne dashboard
-     (une condition asynchrone = un observateur). Seuils WARN/ASK, formule de projection
-     et leviers : `reference.md` §« Cycle » — l'énoncé canonique y vit seul, ne pas le
-     reformuler ici (deux énoncés dérivent, mesuré : contradiction 36 h/24 h).
-   - **Instantané `claude-settings`** (#1136 — il n'existe **aucun planificateur** de
-     publication, mesuré le 23/11) : `python -I scripts/settings-matrix.py <siège>` ;
-     si la rangée du siège a **plus de 24 h**, republier —
-     `roosync_config(action:"publish", targets:["claude-settings"],
-     version:"v<AAAA>.<MM>.<JJ>-cycle<N>")` — puis relire la rangée. **`version` daté =
-     refusé** (semver seulement, #4010). Ce geste ne touche **jamais** `settings.json`
-     (la publication est une copie masquée, pour comparaison). Une rangée fraîche
-     n'est pas forcément juste : le collecteur peut avoir changé. Mesures, dates et
-     pièges : `reference.md` §« Cycle ».
+     (une condition asynchrone = un observateur). Seuils et leviers : `reference.md`
+     §« Cycle » — énoncé canonique unique, ne pas le reformuler (deux énoncés dérivent).
+   - **Instantané `claude-settings`** (#1136) : rangée > 24 h → republier ; `reference.md`.
 4. **Commit + PR AVANT le rapport** — ne jamais annoncer un travail non commité.
    `git pull origin main` d'abord ; conventional commits. Body PR/commentaire :
    `--body-file <f>` — `--body @f` publie le chemin (6 corps vides au 13/10) ;
