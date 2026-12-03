@@ -28,6 +28,7 @@ import { resolveDefaultProvider } from "../default-provider.js";
 import { pickerProviderToFirebaseSlug } from "../model-selector.js";
 import { createProxyServer } from "../proxy-server.js";
 import { hasCredential } from "../test-helpers/credential-gate.js";
+import { assertRangeFree } from "../test-support/port-claims.js";
 import type { ProxyServer } from "../types.js";
 
 const STAGE4_CATALOG_FIXTURE = join(
@@ -41,11 +42,16 @@ const STAGE4_CATALOG_FIXTURE = join(
 // Shared test infrastructure
 // ---------------------------------------------------------------------------
 
-const PORT_BASE = 19200;
+// #1370: the %400 draw used to walk 19200..19599; on main that band carries
+// sibling point claims, so it is re-based onto a scanned-free band and pinned
+// at load. One allocation per FILE — see test-support/port-allocation.test.ts.
+const PORT_BASE = 22000;
+const PORT_SPAN = 400;
 let portCounter = 0;
 function nextPort(): number {
-  return PORT_BASE + (portCounter++ % 400);
+  return PORT_BASE + (portCounter++ % PORT_SPAN);
 }
+assertRangeFree("handlers/default-provider-e2e.test.ts", PORT_BASE, PORT_SPAN);
 
 let activeProxy: ProxyServer | null = null;
 let tempConfigPath: string | null = null;

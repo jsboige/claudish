@@ -21,11 +21,18 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { credentials } from "../auth/credentials/authority.js";
 import { createProxyServer } from "../proxy-server.js";
+import { assertRangeFree } from "../test-support/port-claims.js";
 import type { ProxyServer } from "../types.js";
 
-const PORT_BASE = 19910;
+// #1370: %50 spans 19910..19959, over 19917 (delegation-walk), 19921/19922
+// (native-credential-guard, vision-auth-guard), 19927/19929/19931 and 19951.
+// 20910..20959 is clear of every point claim and of the other range suites
+// (21600..22399) — the load-time guard enforces it rather than this comment.
+const PORT_BASE = 20910;
+const PORT_SPAN = 50;
 let portCounter = 0;
-const nextPort = () => PORT_BASE + (portCounter++ % 50);
+const nextPort = () => PORT_BASE + (portCounter++ % PORT_SPAN);
+assertRangeFree("handlers/unregistered-credential-name.test.ts", PORT_BASE, PORT_SPAN);
 
 let activeProxy: ProxyServer | null = null;
 

@@ -68,3 +68,39 @@ export function declaredPortRows(excludeFile?: string): PortDeclaration[] {
 export function declaredPortClaims(excludeFile: string): Set<number> {
   return new Set(declaredPortRows(excludeFile).map((row) => row.port));
 }
+
+/**
+ * Load-time guard (#1370) for a suite that DRAWS its ports from a range
+ * (`PORT_BASE + counter % N`, `random * SPAN`) rather than binding one fixed
+ * constant. The duplicate pin sees the range's BASE declaration, not what the
+ * draw lands on: measured on the v14 base b1dd6531,
+ * `proxy-server-routing-error.test.ts` drew 19700+ over 200 ports while
+ * `handlers/explicit-spec-no-credential.test.ts` declared 19700 — and its own
+ * drawn neighbours (19851, 19885, 19891, 19921/19922, 19927/19929/19931,
+ * 19951/19963, 19971/19972, 19981/19982, 19985/19987/19991/19993) too. Both
+ * files came through the main→v14 port (#641), which is how that shape entered:
+ * the range and the point claims must be re-derived at the seam, not copied.
+ *
+ * Throws at module load, naming every offender, so a new overlap fails HERE in
+ * a local run instead of inside the macOS-only `rest` shard. Empty range or
+ * unparseable parameters throw too: a guard that cannot see its own range is
+ * not a guard. Call ONCE per file, right after the range is declared.
+ */
+export function assertRangeFree(file: string, first: number, count: number, step = 1): void {
+  if (!Number.isInteger(first) || !Number.isInteger(count) || count < 1 || step < 1) {
+    throw new Error(`port-range guard: unusable range ${first}+${count} step ${step} in ${file}`);
+  }
+  const claimed = declaredPortClaims(file);
+  const hits: number[] = [];
+  for (let i = 0; i < count; i++) {
+    const port = first + i * step;
+    if (claimed.has(port)) hits.push(port);
+  }
+  if (hits.length > 0) {
+    throw new Error(
+      `#1370: ${file} draws ports ${first}..${first + (count - 1) * step} (step ${step}) ` +
+        `claimed by another suite: ${hits.join(", ")}. Re-derive the range from ` +
+        `test-support/port-allocation.test.ts's scan — do not copy a range across branches.`
+    );
+  }
+}

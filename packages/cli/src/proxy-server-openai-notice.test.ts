@@ -43,10 +43,12 @@ import type { ProxyServer } from "./types.js";
 
 // ---- harness -----------------------------------------------------------------
 
-// Distinct range from proxy-server-routing-error.test.ts (19700+) in case bun
-// ever runs the files concurrently.
-const PROXY_PORT = 19851;
-const UPSTREAM_PORT = 19951;
+// #1370: was 19851/19951, proxy-server-openai-ingress.test.ts's allocation
+// (that file is older — 2d8e93d7, 01/11). 20301/20302 are unclaimed on both
+// branches. One allocation per FILE: port-allocation.test.ts's scan is the
+// authority on what is already claimed, never a hand-kept neighbour list.
+const PROXY_PORT = 20301;
+const UPSTREAM_PORT = 20302;
 const UPSTREAM_BASE = `http://127.0.0.1:${UPSTREAM_PORT}`;
 
 const CONFIG_DIR = join(homedir(), ".claudish");

@@ -22,11 +22,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setConfigFileOverride } from "../config-override.js";
 import { createProxyServer } from "../proxy-server.js";
+import { assertRangeFree } from "../test-support/port-claims.js";
 import type { ProxyServer } from "../types.js";
 
-const PORT_BASE = 19700;
+// #1370: the %200 draw walks 19700..19899, over proxy-server-openai-ingress's
+// 19851/19951 pair (and the other 198xx point claims). The duplicate pin only
+// sees the BASE, so the range itself is now checked at load and moved clear.
+// 21800..21999 holds no declaration on main or v14 (scanned 03/12); the guard
+// below is what keeps that true once another suite lands.
+const PORT_BASE = 21800;
+const PORT_SPAN = 200;
 let portCounter = 0;
-const nextPort = () => PORT_BASE + (portCounter++ % 200);
+const nextPort = () => PORT_BASE + (portCounter++ % PORT_SPAN);
+assertRangeFree("handlers/explicit-spec-no-credential.test.ts", PORT_BASE, PORT_SPAN);
 
 let activeProxy: ProxyServer | null = null;
 
