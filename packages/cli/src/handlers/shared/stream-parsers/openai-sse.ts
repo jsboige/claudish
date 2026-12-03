@@ -714,10 +714,11 @@ export function createStreamingResponseHandler(
                *   partial prose is harmless and VISIBLE, and `max_tokens` is
                *   Anthropic's own "the turn was cut off" label. An `error` here would
                *   discard text the user can read.
-               * `failure` — the turn cannot be presented as complete. Ends with an
-               *   SSE `error` event, which Claude Code honours by discarding a
-               *   partial `tool_use` and retrying (verified against a real client,
-               *   reports/truncated-toolcall-live-verification.md).
+               * `failure` — the turn cannot be presented as complete. Ends through
+               *   the labeled text-block lane — a `[Upstream stream …]` notice,
+               *   `end_turn`, `message_stop` — never a bare SSE `error` event
+               *   (#1365, carried from main; see the ending disposition below for
+               *   the arbitration this reverses).
                */
               const ending: "success" | "silent-truncation" | "failure" =
                 reason === "error"
@@ -829,11 +830,11 @@ export function createStreamingResponseHandler(
               // instead of "tool_calls", so the normal validation path (line ~695) is never reached.
               // We must send these buffered tools here so Claude Code can execute them.
               //
-              // SKIPPED ENTIRELY on a failure ending. Before this gate a failed turn
-              // shipped a COMPLETE, parseable tool call and then an `error` event, so
-              // the protection rested wholly on the client discarding it. Now only an
-              // incomplete partial can reach the client on a failure ending, which is
-              // precisely the case the client-side measurement covers.
+              // SKIPPED ENTIRELY on a failure ending (#1365): the labeled lane
+              // must not ship a COMPLETE, parseable tool call on a failed turn —
+              // the notice would then follow a dispatched tool. Only an
+              // incomplete partial can reach the client on a failure ending,
+              // which is precisely the case the client-side measurement covers.
               for (const t of emitToolCalls ? Array.from(state.tools.values()) : []) {
                 if (!t.closed && t.buffered && !t.started) {
                   if (toolSchemas && toolSchemas.length > 0) {
@@ -891,19 +892,63 @@ export function createStreamingResponseHandler(
               if (raw) await raw.streamEnd();
 
               if (ending === "failure") {
-                // An SSE `error` event is the ONE ending Claude Code honours by
-                // discarding a partial `tool_use` and retrying the turn. `end_turn`
-                // means "the turn finished, run the tool" and made the client execute
-                // truncated JSON; `max_tokens` was assumed to rescue it and measurably
-                // does not (adapters.md, and the 2026-09-10 live verification).
-                const message =
-                  err ??
-                  "Upstream stream ended with no finish_reason while a tool call was in flight. " +
-                    "The tool call is incomplete and was not dispatched.";
-                send("error", {
-                  type: "error",
-                  error: { type: "api_error", message: redactForClient(message) },
+                // INTENDED DIVERGENCE FROM UPSTREAM, re-arbitrated (#1365): this
+                // branch used to emit a bare SSE `error` event — a comment here
+                // claimed it was "the ONE ending Claude Code honours by discarding
+                // a partial tool_use and retrying". That claim is not what this
+                // file can verify, and the wire evidence runs the other way: the
+                // labeled lane is what main settled after measuring 1017 resp-*
+                // captures carrying ZERO `event: error` frames, and the never-hang
+                // invariant is "every terminating path ends with message_stop
+                // after a well-formed turn" — a bare `error` event has no closing
+                // `message_stop` on this branch (the only `send("message_stop")`
+                // lives in the success `else` below), so the turn ends raw and the
+                // stream:false collector converts it into an HTTP-error JSON body,
+                // the exact shape that reproduces the /compact retry loop.
+                // The failure is therefore delivered through the labeled
+                // text-block lane: `openText` closes whatever block is still
+                // open, the notice goes out as readable text, and the turn closes
+                // cleanly with `end_turn` + `message_stop`. A retry remains the
+                // agent's choice — the notice says so.
+                log(
+                  `[Streaming] Failure ending → labeled lane (no bare error event): ${err ?? "no finish_reason with a tool in flight"}`
+                );
+
+                // Same notice classification as the success-side empty notice:
+                // a socket death gets the connection message, a reason-less
+                // cut gets the no-finish_reason message, anything else the
+                // upstream error text — redacted before it reaches the client
+                // (the raw text can carry the target URL or key fragments).
+                const isSocketClose = /socket.*closed|connection was closed|ECONNRESET/i.test(
+                  err || ""
+                );
+                const errorNotice =
+                  reason !== "error"
+                    ? "[Upstream stream ended without a finish_reason while a tool call was in flight — the turn was cut and no tool was dispatched. This is usually temporary — please retry.]"
+                    : isSocketClose
+                      ? "[The connection to the model provider was interrupted. This is usually temporary — please retry.]"
+                      : `[Upstream stream error: ${redactForClient((err || "unknown").substring(0, 200))}]`;
+                const errorRef = writer.openText();
+                writer.append(errorRef, errorNotice);
+                writer.close(errorRef);
+
+                // The three input counters ship TOGETHER and sum back to
+                // `prompt_tokens` (see the success branch below for the
+                // invariant and the fully-cached merge rule) — a failure turn
+                // is accounted exactly like a successful one.
+                const split = splitPromptTokens(state.usage);
+                const fullyCached = split.promptTokens > 0 && split.inputTokens === 0;
+                send("message_delta", {
+                  type: "message_delta",
+                  delta: { stop_reason: "end_turn", stop_sequence: null },
+                  usage: {
+                    input_tokens: fullyCached ? split.promptTokens : split.inputTokens,
+                    output_tokens: state.usage?.completion_tokens || 0,
+                    cache_read_input_tokens: fullyCached ? 0 : split.cacheReadTokens,
+                    cache_creation_input_tokens: fullyCached ? 0 : split.cacheCreationTokens,
+                  },
                 });
+                send("message_stop", { type: "message_stop" });
               } else {
                 // Set stop_reason based on whether we sent ANY tool calls (text-based or structured)
                 // A suppressed web-search call is not a dispatched tool — its
@@ -957,16 +1002,32 @@ export function createStreamingResponseHandler(
                 //   • "refusal" — the provider refused. Emptiness IS the answer.
                 //   • "tool_use" — a tool block was emitted, so it is not contentless.
                 //
-                // An EMPTY text block, not placeholder prose and not an error. Prose
-                // would enter the conversation history as the assistant's words and be
-                // replayed forever; an `error` would trigger the client's retry loop on
-                // a deterministic outcome, which is adapters.md's stated reason for
-                // keeping `max_tokens` over an error on the sibling case.
+                // Carried from main (#1365): the empty case is a LABELED notice,
+                // not a bare empty block. `content: []` reads as "empty or
+                // malformed response" in clients that expect a block; the notice
+                // names the cause and the recovery, classified: content_filter →
+                // provider policy; a large context or `length` → overflow, /compact
+                // is real; otherwise → almost always transient provider load — the
+                // old blanket "compact" guidance pushed agents into a destructive
+                // /compact on transient empties (the majority — sub-agents with
+                // tiny contexts), discarding context mid-task. `[Error: …]` (main's
+                // exact wording) keeps the S4-b row's contract.
                 if (stopReason === "end_turn" && !writer.anyBlockEmitted) {
+                  const fr = state.finishReason;
+                  const promptTokens = state.usage?.prompt_tokens ?? 0;
+                  const isOverflow = fr === "length" || promptTokens > 100_000;
+                  const emptyMsg =
+                    fr === "content_filter"
+                      ? `The model's response was filtered by the provider's content policy. This is usually transient — please retry, or rephrase the request.`
+                      : isOverflow
+                        ? `The model returned an empty response and the conversation context is very large (finish_reason: ${fr || "stop"}, ~${promptTokens} input tokens). Try /compact to reduce the context size, or retry.`
+                        : `The model returned an empty response (finish_reason: ${fr || "stop"}). This is usually transient — a momentary provider load or rate limit, NOT a context-size problem. Please retry. If it recurs repeatedly, then try /compact.`;
                   log(
-                    `[Streaming] Contentless turn error: end_turn with no content block emitted (finish_reason=${state.finishReason ?? "null"}) — emitting an empty text block`
+                    `[Streaming] Contentless turn: end_turn with no content block emitted (finish_reason=${fr ?? "null"}, prompt_tokens=${promptTokens}) — injecting the classified empty-response notice`
                   );
-                  writer.close(writer.openText());
+                  const emptyRef = writer.openText();
+                  writer.append(emptyRef, `[Error: ${emptyMsg}]`);
+                  writer.close(emptyRef);
                 }
 
                 // The three input counters are derived ONCE and used for both the
@@ -1113,11 +1174,14 @@ export function createStreamingResponseHandler(
                   // BEFORE the `choices[0]` reads below, which an error frame's
                   // empty `choices` array silently fails to match.
                   //
-                  // `finalize("error", …)` emits an SSE `error` event, which is
-                  // the only thing that makes Claude Code surface the failure. The
-                  // alternative — turning it into an assistant text block — is the
-                  // mistake `stream-head-sniffer.ts` documents: it freezes a
-                  // provider failure into the transcript as a successful answer.
+                  // `finalize("error", …)` classifies the ending as a failure; the
+                  // disposition below (#1365) delivers it through the labeled
+                  // text-block lane closed by `message_stop`, never a bare SSE
+                  // `error` event. That lane is a NOTICE naming the failure and
+                  // the retry, not an answer — the concern
+                  // `stream-head-sniffer.ts` documents (freezing a provider
+                  // failure into the transcript as a successful answer) is about
+                  // a silent head, not a labeled notice.
                   const inStreamError = describeInStreamError(chunk);
                   if (inStreamError) {
                     log(`[Streaming] Upstream error inside a 200 stream: ${inStreamError}`);
