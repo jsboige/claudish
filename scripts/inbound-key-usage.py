@@ -35,8 +35,8 @@ Usage
   python -I scripts/inbound-key-usage.py --key coursia-nb --json
   python -I scripts/inbound-key-usage.py --selftest
 
-Exit: 0 ok (zero scoped traffic is a valid answer and says so), 2 unreadable
-capture dir or selftest failure.
+Exit: 0 ok (zero scoped traffic among scanned captures is valid), 2 when no
+request captures were found, the capture dir is unreadable, or selftest fails.
 """
 from __future__ import annotations
 
@@ -263,8 +263,11 @@ def render(keys, stats, since_ts, until_ts) -> str:
              f"{stats.get('requests', 0)}, scoped {stats.get('scoped', 0)}, "
              f"unmatched {stats.get('unmatched', 0)}, ambiguous {stats.get('ambiguous', 0)}, "
              f"usage_missing {stats.get('usage_missing', 0)}, capped {stats.get('capped', 0)}"]
+    if not stats.get('requests', 0):
+        lines.append("window not measured: no request captures in the window")
+        return "\n".join(lines)
     if not keys:
-        lines.append("no scoped-key traffic in the window (a measured zero, not a gap)")
+        lines.append("no scoped-key traffic among scanned captures (a measured zero, not a gap)")
         return "\n".join(lines)
     for name in sorted(keys):
         k = keys[name]
@@ -350,6 +353,19 @@ def selftest() -> int:
              == {"ts": "x", "inbound_key": "kd"}),
             ("not an object", envelope_fields('["inbound_key","x"]') == {}),
         ]
+        empty_rows, empty_stats = scan(d, until + 3600, until + 7200)
+        checks.append(("empty window not measured", "not measured" in render(aggregate(empty_rows), empty_stats, since, until)
+                       and "measured zero" not in render(aggregate(empty_rows), empty_stats, since, until)))
+        checks.append(("covered unscoped is measured zero", "measured zero" in render({}, stats, since, until)))
+        import subprocess
+        with tempfile.TemporaryDirectory() as empty:
+            for extra in ([], ["--json"]):
+                result = subprocess.run([sys.executable, "-I", __file__, "--captures", empty, *extra],
+                                        capture_output=True, text=True, check=False)
+                checks.append((f"empty CLI exit {extra}", result.returncode == 2))
+                if not extra:
+                    checks.append(("empty CLI wording", "not measured" in result.stdout
+                                   and "measured zero" not in result.stdout))
         bad = [n for n, ok in checks if not ok]
         print("selftest:", "OK" if not bad else "FAIL " + ", ".join(bad))
         return 0 if not bad else 2
@@ -376,7 +392,7 @@ def main(argv=None) -> int:
                           "keys": keys}, indent=2, sort_keys=True))
     else:
         print(render(keys, stats, since, until))
-    return 0
+    return 0 if stats.get("requests", 0) else 2
 
 
 if __name__ == "__main__":
