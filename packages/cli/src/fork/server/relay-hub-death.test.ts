@@ -47,6 +47,21 @@
  *   - the fail path's `return null` commented out ⇒ nothing goes red: the
  *     function then returns `undefined`, as falsy as `null` at the route. An
  *     equivalent mutant, not a gap in the pins.
+ *
+ * Catalog hermeticity (#641 queue item 6, measured 2026-12-03 on this base):
+ * each spin used to fire the background catalog warm at the REAL models-index
+ * host, which the preload guard refuses and counts. `skipBackgroundWarmers` —
+ * the option made for a file that stubs `globalThis.fetch` around a spun proxy
+ * (it also skips the client-gone probe and the network-less pricing warm, read
+ * by no verdict here) — removes those; with it alone, 4 fetches still reached
+ * the host across this file and proxy-server-openai-notice.test.ts (1 here,
+ * 3 there). The one here was traced to step 2b (proxy-server.ts:1082): an
+ * explicit target makes `ensureCatalogReady` start a refresh of its own when no
+ * warm is in flight and no disk cache exists. The stub installed in beforeEach
+ * answers that host with a failing 503 from the test's own fetch instead. The
+ * tests keep the state they already assert without a catalog: bare `claude-*`
+ * keeps its chain, the custom endpoint's private id passes through unchanged,
+ * D1/D2 stay answered by the seat's own error.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -54,7 +69,12 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { createServer } from "node:http";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { readAllModelsCache } from "../../providers/all-models-cache.js";
+import { isCatalogWarm } from "../../providers/catalog-client.js";
 import { createProxyServer } from "../../proxy-server.js";
+import { catalogGuardBlockedCount } from "../../test-support/catalog-network-guard.js";
+import { forceColdCatalogWindow } from "../../test-support/cold-catalog.js";
+import { installStubFetch } from "../../test-support/stub-fetch.js";
 import type { ProxyServer } from "../../types.js";
 import { createRelayState } from "./relay.js";
 
@@ -94,6 +114,31 @@ const OPUS = "claude-opus-5-5";
 
 let sidecar: ProxyServer | null = null;
 
+// Only the real models-index host is intercepted; every other URL goes back to
+// the fetch BELOW the stub, the preload guard first — a foreign attempt still
+// fails in-process instead of leaving the process. 503 is how an unreachable
+// catalog answers on an offline seat; `fetchEnvelope` maps it to the
+// `http_error` failure the resolution path already tolerates. The caller's own
+// signal rides the rebuilt Request: a fresh Request carries a fresh signal and
+// the 15 s abort `postMessages` relies on would stop firing. Installed in
+// beforeEach, restored in afterEach; a stub a test installs on top of it
+// during its own body still wins above it (L1).
+// `catalogAnswers` is the oracle of the replacement — see the hermeticity case.
+const REAL_CATALOG_HOST = "us-central1-claudish-6da10.cloudfunctions.net";
+let catalogAnswers = 0;
+let restoreFetch: (() => void) | null = null;
+
+function installCatalogStub(): void {
+  const fetchBelowStub = globalThis.fetch;
+  restoreFetch = installStubFetch((req) => {
+    if (new URL(req.url).host !== REAL_CATALOG_HOST) {
+      return fetchBelowStub(req, { signal: req.signal });
+    }
+    catalogAnswers++;
+    return new Response("{}", { status: 503, headers: { "content-type": "application/json" } });
+  });
+}
+
 beforeEach(() => {
   configExisted = existsSync(REAL_CONFIG_PATH);
   configBackup = configExisted ? readFileSync(REAL_CONFIG_PATH, "utf-8") : null;
@@ -108,9 +153,14 @@ beforeEach(() => {
     delete process.env[k];
   }
   process.env.CLAUDISH_PROXY_KEY = PROXY_KEY;
+  installCatalogStub();
 });
 
 afterEach(async () => {
+  if (restoreFetch) {
+    restoreFetch();
+    restoreFetch = null;
+  }
   if (sidecar) {
     await sidecar.shutdown();
     sidecar = null;
@@ -140,7 +190,7 @@ async function spinSidecarOnDeadHub(): Promise<ReturnType<typeof createRelayStat
     false,
     undefined,
     undefined,
-    { quiet: true, relay: state }
+    { quiet: true, relay: state, skipBackgroundWarmers: true }
   );
   return state;
 }
@@ -310,6 +360,93 @@ describe("hub death — served LOCALLY, not merely answered", () => {
   }, 30_000);
 });
 
+describe("hub death — catalog hermeticity of this file", () => {
+  test("an explicit target's catalog attempt is answered by THIS file's stub; the guard sees none", async () => {
+    // The preload guard's counter reads 0 for this file after the stub. On its
+    // own that number is ambiguous: a stub installed ABOVE the guard hides the
+    // attempts from it. `catalogAnswers` is the other half — the attempts
+    // landed HERE. Measured on this base before the stub: 13 refusals across
+    // this file and proxy-server-openai-notice.test.ts; the one this file
+    // still had with the spin option alone was traced to step 2b
+    // (proxy-server.ts:1082) on an explicit `local-ep@fake-flash`.
+    //
+    // Same request shape as L1 — a declared custom endpoint, the proxy key on
+    // its dedicated header, and a local endpoint that answers at once — because
+    // that is what reaches the route and ends the turn. Two earlier drafts of
+    // this oracle were false reds of the oracle, not findings: without the key
+    // the request is refused at the gate, before any handler is built; without
+    // the endpoint stub the local pipeline walks its recovery ladder on the
+    // never-bound port (5 s, then 10 s) and the client's 15 s abort wins.
+    writeFileSync(
+      REAL_CONFIG_PATH,
+      JSON.stringify({
+        customEndpoints: {
+          "local-ep": {
+            kind: "simple",
+            url: `${LOCAL_EP_BASE}/v1`,
+            format: "openai",
+            apiKey: "test-key",
+          },
+        },
+      }),
+      "utf-8"
+    );
+    // A shared `rest` process may already hold a warm catalog — the memory
+    // catalog any successful refresh populates, or the v3 cache an earlier file
+    // left in the sandbox home. `ensureCatalogReady` would then return BEFORE
+    // dialling and the counter below could never move: exactly the macOS
+    // failure of run 47001356757 (`Received: 0`, green isolated on the same
+    // head). The cold state is forced here and PROVEN in the body.
+    const restoreCold = forceColdCatalogWindow();
+    const fetchBelow = globalThis.fetch; // this file's catalog stub
+    const restoreLocal = installStubFetch((req) => {
+      if (!req.url.startsWith(LOCAL_EP_BASE)) return fetchBelow(req);
+      const chunk = (delta: object, finish_reason: string | null = null) =>
+        `data: ${JSON.stringify({
+          id: "chatcmpl-local",
+          object: "chat.completion.chunk",
+          created: 1,
+          model: "fake-flash",
+          choices: [{ index: 0, delta, finish_reason }],
+        })}\n\n`;
+      const sse =
+        chunk({ role: "assistant", content: "" }) +
+        chunk({ content: LOCAL_MARKER }) +
+        chunk({}, "stop") +
+        "data: [DONE]\n\n";
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(sse));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { "content-type": "text/event-stream" } }
+      );
+    });
+    try {
+      // Precondition FIRST: with a warm in-memory catalog or a v3 cache on
+      // disk, `ensureCatalogReady` short-circuits and the +1 below would read 0
+      // for a reason that has nothing to do with this file's stub. Measured
+      // state, not a promise about the shard's order.
+      expect(isCatalogWarm()).toBe(false);
+      expect(readAllModelsCache()).toBeNull();
+      await spinSidecarOnDeadHub();
+      const answersBefore = catalogAnswers;
+      const refusedBefore = catalogGuardBlockedCount();
+      const res = await postMessages(true, 15_000, LOCAL_MODEL, { "x-proxy-key": PROXY_KEY });
+      expect(await res.text()).toContain(LOCAL_MARKER); // served locally: the turn ended
+      // An explicit target makes step 2b attempt exactly one refresh, now
+      // guaranteed by the cold window above rather than by the shard's luck.
+      expect(catalogAnswers).toBe(answersBefore + 1);
+      expect(catalogGuardBlockedCount()).toBe(refusedBefore); // nothing reached the real host
+    } finally {
+      restoreLocal();
+      restoreCold();
+    }
+  }, 30_000);
+});
+
 describe("hub death — control", () => {
   test("a LIVE hub is still relayed, so the cases above are not passing vacuously", async () => {
     // Without this control, a sidecar that ALWAYS served locally would satisfy
@@ -342,6 +479,7 @@ describe("hub death — control", () => {
       {
         quiet: true,
         relay: state,
+        skipBackgroundWarmers: true,
       }
     );
 
