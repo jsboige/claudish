@@ -90,7 +90,12 @@ $Body
         param([string]$Execute, [string]$Arguments, [string]$LogonType = 'Interactive', [string]$RunLevel = 'Limited', [string]$UserId = '', [int]$Triggers = 1, [string]$WorkingDirectory = '')
         $a = New-Object pscustomobject -Property @{ Execute = $Execute; Arguments = $Arguments; WorkingDirectory = $WorkingDirectory }
         $p = New-Object pscustomobject -Property @{ UserId = $UserId; LogonType = $LogonType; RunLevel = $RunLevel }
-        $t = New-Object pscustomobject -Property @{ TaskName = 'FixtureTask'; State = 'Ready'; Actions = @($a); Principal = $p; Triggers = @(1..$Triggers | ForEach-Object { 'trigger' }) }
+        # NOT `1..$Triggers`: in PowerShell `1..0` is @(1,0), so a drift that drops
+        # the last trigger would silently produce TWO of them and the count check
+        # could never fail (memory: ps-array-literal-subtraction-trap).
+        $triggerList = @()
+        for ($i = 0; $i -lt $Triggers; $i++) { $triggerList += 'trigger' }
+        $t = New-Object pscustomobject -Property @{ TaskName = 'FixtureTask'; State = 'Ready'; Actions = @($a); Principal = $p; Triggers = $triggerList }
         return $t
     }
     function Get-ScheduledTask {
@@ -102,9 +107,21 @@ $Body
         [CmdletBinding()] param([string]$TaskName, $Action)
         if ($global:Mock.Refuse) { throw 'Access is denied (mock)' }
         $global:Mock.Registered = $Action
-        $global:Mock.Current = New-MockTask -Execute $Action.Execute -Arguments $Action.Arguments `
+        # DRIFT (#1382 review): a mock that always rebuilds Current from the action
+        # it was handed makes the read-back unfalsifiable -- the three refusals then
+        # survive their mutants. With Drift set, the registration is accepted but
+        # the task store keeps something else, exactly as a real scheduler can.
+        $execute = $Action.Execute
+        $arguments = $Action.Arguments
+        $triggerCount = @($global:Mock.Current.Triggers).Count
+        switch ([string]$global:Mock['Drift']) {
+            'execute'   { $execute = $global:Mock.Current.Actions[0].Execute }
+            'arguments' { $arguments = $arguments + ' -Drifted' }
+            'triggers'  { $triggerCount = [Math]::Max(0, $triggerCount - 1) }
+        }
+        $global:Mock.Current = New-MockTask -Execute $execute -Arguments $arguments `
             -LogonType $global:Mock.Current.Principal.LogonType -RunLevel $global:Mock.Current.Principal.RunLevel `
-            -UserId $global:Mock.Current.Principal.UserId -Triggers @($global:Mock.Current.Triggers).Count `
+            -UserId $global:Mock.Current.Principal.UserId -Triggers $triggerCount `
             -WorkingDirectory ([string]$Action.WorkingDirectory)
     }
 }
@@ -194,7 +211,7 @@ Describe 'New-HiddenTaskLauncher' {
 
 Describe 'Set-HiddenTaskLauncher (mocked scheduler)' {
     BeforeEach {
-        $global:Mock = @{ Current = $null; Registered = $null; Refuse = $false }
+        $global:Mock = @{ Current = $null; Registered = $null; Refuse = $false; Drift = $null }
         $global:Mock.Current = New-MockTask -Execute $script:PS51 `
             -Arguments ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "C:\fake dir\guard.ps1" -Port 18182 -Label "a b"') `
             -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
@@ -246,6 +263,31 @@ Describe 'Set-HiddenTaskLauncher (mocked scheduler)' {
         { & $script:SetPath -TaskName 'FixtureTask' -LauncherDir $script:MockDir } | Should -Throw '*registration refused*'
         (Test-Path -LiteralPath (Join-Path $script:MockDir 'FixtureTask.vbs')) | Should -Be $false
         $global:Mock.Registered | Should -BeNullOrEmpty
+    }
+
+    # ---- read-back controls: one It per check, each with the scheduler drifting ----
+    # The refusal is what makes "OK" a measured claim rather than a hope. Deleting
+    # any one of the three checks must turn exactly one of these red.
+    It 'refuses when the scheduler still holds the OLD executable (drift: execute)' {
+        $global:Mock.Drift = 'execute'
+        { & $script:SetPath -TaskName 'FixtureTask' -LauncherDir $script:MockDir } | Should -Throw '*read-back mismatch*'
+        # the launcher is KEPT: the scheduler may already point at it, so removing
+        # the file would leave a task aimed at nothing
+        (Test-Path -LiteralPath (Join-Path $script:MockDir 'FixtureTask.vbs')) | Should -Be $true
+    }
+
+    It 'refuses when the scheduler holds DIFFERENT arguments (drift: arguments)' {
+        $global:Mock.Drift = 'arguments'
+        { & $script:SetPath -TaskName 'FixtureTask' -LauncherDir $script:MockDir } | Should -Throw '*read-back mismatch*'
+        (Test-Path -LiteralPath (Join-Path $script:MockDir 'FixtureTask.vbs')) | Should -Be $true
+    }
+
+    It 'refuses when the trigger count changed (drift: triggers)' {
+        $global:Mock.Drift = 'triggers'
+        { & $script:SetPath -TaskName 'FixtureTask' -LauncherDir $script:MockDir } | Should -Throw '*read-back mismatch*'
+        # the drift really removed one: a mock that turned 1 into 2 would pass for
+        # the wrong reason (the `1..0` trap this fixture now avoids)
+        @($global:Mock.Current.Triggers).Count | Should -Be 0
     }
 
     It 'refuses a non-interactive principal (a service task draws no console)' {
