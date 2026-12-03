@@ -68,6 +68,32 @@
 #    The difference is logged by NAME only: CLAUDISH_FAILOVER_* values carry
 #    model ids today, but the same files hold CLAUDISH_PROXY_KEY.
 #
+#    Since #1395 a third guard refuses a recreate whose IMAGE would change.
+#    A recreate deploys whatever image compose resolves at that moment, and
+#    the hub's image pin lived only in $env:COMPOSE_FILE (a
+#    .tmp/deploy-<tag>.yml): a recreate launched from a shell without that
+#    variable deployed `claudish-claudish-proxy:latest` (a 09/11 build) and
+#    rolled the hub back three weeks of server fixes (03/12 14:21Z; same
+#    signature 26/11). The guard asks compose itself, in the same shell and
+#    the same compose dir as the recreate — so it measures the deploy intent,
+#    pin included — and compares image IDS (a re-tag is not a change):
+#      - the image compose would deploy is the image the container runs ->
+#        allowed;
+#      - it is a different image -> REFUSED unless -AllowImageChange;
+#      - it cannot be measured (compose config failed, no service label, the
+#        name is not present locally) -> REFUSED: an unmeasurable probe is
+#        not a pass.
+#    A service that declares only `build:` has NO `image` key in `compose
+#    config --format json` (measured 04/12 on this repo's own compose file,
+#    read without the override that carries the pin) -- reading that key
+#    alone froze EVERY recreate of such a project on "names no image", with
+#    nothing measured. Compose names it in `compose config --images`, so the
+#    probe asks compose there, and pairs that listing with `config
+#    --services`; the pairing is VALIDATED against the services that do
+#    declare an image, because a positional pairing is a fact only while
+#    both listings agree.
+#    It refuses BEFORE anything is stopped, like the two cascade guards.
+#
 # Targets PowerShell 5.1: scheduled tasks run `powershell`, not `pwsh`.
 #
 # READING drain.log
@@ -157,6 +183,12 @@ param(
     # says the edit is deliberate — the sanctioned path is an explicit switch,
     # never a cardinality that happens to match.
     [switch]$AllowCascadeChange,
+    # #1395 — the image guard. Refuse a recreate whose compose-resolved image
+    # is not the image the container runs (the hub's pin lives in
+    # $env:COMPOSE_FILE, and a recreate launched without it deployed a
+    # three-week-old build on 03/12). This switch says the image change is
+    # deliberate — the sanctioned path is an explicit switch.
+    [switch]$AllowImageChange,
     # #312 — detached launch for agent callers: re-launch this script as a
     # hidden child with EVERY argument quoted, stdout+stderr captured to
     # per-run files under $ClaudishHome, and return on the child's proof of
@@ -240,6 +272,265 @@ function Compare-ArmedCascadeSets {
     })
     $added = @($fileNames | Where-Object { $containerNames -notcontains $_ })
     return [pscustomobject]@{ Removed = $removed; Changed = $changed; Added = $added }
+}
+
+function Get-DrainComposeImageListing {
+    <#
+        #1395 CR (ai-01, 04/12) — the name compose would use for a service
+        that declares only `build:`.
+
+        `compose config --format json` omits the `image` key for such a
+        service — measured on this repo's own compose file read WITHOUT the
+        override that carries the pin (`docker compose -f docker-compose.yml
+        config --format json` -> services.claudish-proxy has no 'image';
+        `config --images` -> claudish-claudish-proxy, the very image the
+        03/12 incident deployed). Reading only the JSON key froze EVERY
+        recreate of such a project on "names no image", having measured
+        nothing. Compose itself prints the name it would use, so ask compose.
+
+        The listing is POSITIONAL, so it is paired with `compose config
+        --services` and VALIDATED against every service that DOES declare an
+        image in the JSON: if compose's own two listings disagree with the
+        project they were read from, the pairing is not a fact — and a guess
+        is not a measurement. An unmeasurable probe is a refusal.
+
+        Returns: Ok, Name (the image for the service; '' when compose names
+        none for it), Refusal.
+    #>
+    param(
+        [string]$ComposeDir = ".",
+        [string]$EnvFile = "",
+        [string[]]$EnvArgs = @(),
+        [string]$Service = "",
+        $ServiceNames = $null
+    )
+    $out = [pscustomobject]@{ Ok = $false; Name = ''; Refusal = $null }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        # Capture first, read the exit code, THEN filter: piping docker into
+        # a cmdlet loses the shape this probe depends on (the #1395 lesson
+        # from the 5.1 `Select-Object -First` incident).
+        $svcRaw = @()
+        $imgRaw = @()
+        $svcCode = 0
+        $imgCode = 0
+        Push-Location $ComposeDir
+        try {
+            $svcRaw = @(docker compose @EnvArgs config --services 2>$null)
+            $svcCode = $LASTEXITCODE
+            $imgRaw = @(docker compose @EnvArgs config --images 2>$null)
+            $imgCode = $LASTEXITCODE
+        } finally { Pop-Location }
+        if ($svcCode -ne 0 -or $imgCode -ne 0) {
+            $out.Refusal = "docker compose could not list the project's services and images in '$ComposeDir' (exit services=$svcCode images=$imgCode) — the image compose would deploy is unknown"
+            return $out
+        }
+        $svcList = @($svcRaw | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        $imgList = @($imgRaw | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        if ($svcList.Count -eq 0) {
+            $out.Refusal = "docker compose lists no service in '$ComposeDir' — the image compose would deploy is unknown"
+            return $out
+        }
+        $idx = [array]::IndexOf($svcList, $Service)
+        if ($idx -lt 0) {
+            $out.Refusal = "docker compose lists no service '$Service' in '$ComposeDir' (it lists: $($svcList -join ', ')) — the image compose would deploy is unknown"
+            return $out
+        }
+        # Validation: every service that DOES declare an image in the JSON
+        # must carry the same name in compose's own listing. A disagreement
+        # means the two listings do not describe the same project — refuse
+        # rather than pair them wrongly.
+        # $ServiceNames is the ARRAY of service properties the caller read
+        # (`$cfg.services.PSObject.Properties`). It is iterated as what it
+        # is: `.PSObject.Properties` on an ARRAY is the array's own members
+        # (Length, Count...), never the services — measured 04/12, the loop
+        # below then validated nothing and let a disagreeing listing through.
+        if ($null -ne $ServiceNames) {
+            for ($i = 0; $i -lt $svcList.Count; $i++) {
+                $declared = ''
+                $prop = @($ServiceNames | Where-Object { $_.Name -eq $svcList[$i] })
+                if ($prop.Count -eq 1 -and $null -ne $prop[0].Value.image) {
+                    $declared = [string]$prop[0].Value.image
+                }
+                if (-not [string]::IsNullOrWhiteSpace($declared)) {
+                    if ($i -ge $imgList.Count -or $imgList[$i].Trim() -ne $declared.Trim()) {
+                        $out.Refusal = "compose's own image listing does not agree with the project read from '$ComposeDir' (service '$($svcList[$i])' declares '$declared') — the image compose would deploy is unknown"
+                        return $out
+                    }
+                }
+            }
+        }
+        if ($idx -ge $imgList.Count) {
+            # compose names the service but lists NO image for it: the caller's
+            # "names no image" refusal owns that verdict.
+            $out.Ok = $true
+            $out.Name = ''
+            return $out
+        }
+        $out.Ok = $true
+        $out.Name = ([string]$imgList[$idx]).Trim()
+        return $out
+    } finally { $ErrorActionPreference = $prevEap }
+}
+
+function Get-DrainDeployImageProbe {
+    <#
+        #1395 — MEASURE, read-only, the image compose WOULD deploy for a
+        container, and the image that RUNS. Two ids, never two names: a
+        re-tagged image is not a change, and two names can point at one id.
+
+        The probe runs in the same shell, the same compose dir and the same
+        environment as the recreate it guards — including $env:COMPOSE_FILE,
+        which is where the hub's image pin lived, and which was NOT set in the
+        shell that ran the 03/12 recreate: compose fell back to
+        `claudish-claudish-proxy:latest` (a 09/11 build) and rolled the hub
+        back three weeks of server fixes. The probe therefore measures the
+        deploy INTENT, not a reconstruction of it — what compose says here is
+        what compose will do in the same invocation.
+
+        Never logs a value it read, and never touches the container.
+
+        Returns: Ok (true = the running image IS the one compose would
+        deploy), Refusal (null when Ok), Service, RunningId, CandidateName,
+        CandidateId, CandidateIsBuild (the service declares only `build:`).
+    #>
+    param(
+        [string]$Container = "claudish-proxy",
+        [string]$EnvFile = "",
+        [string]$ComposeDir = ".",
+        [string]$Service = ""
+    )
+    $out = [pscustomobject]@{
+        Ok = $false
+        Refusal = $null
+        Service = $Service
+        RunningId = $null
+        CandidateName = $null
+        CandidateId = $null
+        CandidateIsBuild = $false
+    }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        # 1. the image that RUNS. Capture first, read $LASTEXITCODE, THEN take
+        #    the first line: piping straight into Select-Object -First kills
+        #    docker under 5.1 and $LASTEXITCODE reads -1 (hub, 2026-09-25).
+        $runningIdLines = @(docker inspect --format '{{.Image}}' $Container 2>$null)
+        $runningIdCode = $LASTEXITCODE
+        $runningId = [string]($runningIdLines | Select-Object -First 1)
+        if ($runningIdCode -ne 0 -or [string]::IsNullOrWhiteSpace($runningId)) {
+            $out.Refusal = "docker inspect could not read the image of container '$Container' — the image it runs is unknown"
+            return $out
+        }
+        $out.RunningId = $runningId.Trim()
+
+        # 2. the compose service behind that container. The label block was
+        #    read ONCE, by the #1411 guard, in this very shell — a second read
+        #    of the same labels would be a second source of truth for one
+        #    value (and #1411's pin requires exactly one read of the label
+        #    block in this script). The caller passes what it read; an empty
+        #    value means the container carries no service label, and step 3
+        #    then falls back to the project's own shape.
+        $svc = $Service
+        if ($svc) { $svc = $svc.Trim() }
+        $out.Service = $svc
+
+        # 3. the image compose WOULD deploy for that service
+        if (-not (Test-Path -LiteralPath $ComposeDir)) {
+            $out.Refusal = "compose dir '$ComposeDir' does not exist — the image compose would deploy is unknown"
+            return $out
+        }
+        $composeArgs = @()
+        if ($EnvFile) { $composeArgs = @("--env-file", $EnvFile) }
+        $composeEnvArgs = @($composeArgs)
+        $composeArgs += @("config", "--format", "json")
+        $cfg = $null
+        $code = 0
+        Push-Location $ComposeDir
+        try {
+            $raw = @(docker compose @composeArgs 2>$null) -join "`n"
+            $code = $LASTEXITCODE
+            if ($code -eq 0 -and $raw) {
+                try { $cfg = $raw | ConvertFrom-Json } catch { $cfg = $null }
+            }
+        } finally { Pop-Location }
+        if ($code -ne 0) {
+            $out.Refusal = "docker compose config failed in '$ComposeDir' (exit $code) — the image compose would deploy is unknown"
+            return $out
+        }
+        if ($null -eq $cfg -or $null -eq $cfg.services) {
+            $out.Refusal = "docker compose config in '$ComposeDir' produced no readable project — the image compose would deploy is unknown"
+            return $out
+        }
+        $svcProps = @($cfg.services.PSObject.Properties)
+        if (-not $svc -and $svcProps.Count -eq 1) { $svc = $svcProps[0].Name; $out.Service = $svc }
+        if (-not $svc) {
+            $out.Refusal = "container '$Container' carries no compose service label and the project declares $($svcProps.Count) services — the image compose would deploy is unknown"
+            return $out
+        }
+        $svcProp = @($svcProps | Where-Object { $_.Name -eq $svc })
+        if ($svcProp.Count -ne 1) {
+            $out.Refusal = "the compose project in '$ComposeDir' declares no service '$svc' — the image compose would deploy is unknown"
+            return $out
+        }
+        $name = [string]$svcProp[0].Value.image
+        $hasBuild = ($null -ne $svcProp[0].Value.build)
+        if ([string]::IsNullOrWhiteSpace($name)) {
+            # #1395 CR (ai-01, 04/12): a service that declares ONLY `build:`
+            # has NO `image` key in `compose config --format json` — measured
+            # on this repo's own compose file read WITHOUT the override that
+            # carries the pin (`docker compose -f docker-compose.yml config
+            # --format json` -> services.claudish-proxy has no 'image';
+            # `--images` -> claudish-claudish-proxy). Reading only the JSON
+            # key froze EVERY recreate of such a project on the refusal
+            # "names no image", with nothing measured. Compose itself prints
+            # the name it would use, so ask compose: `config --images`, in
+            # the same shell, the same dir and the same env file.
+            #
+            # The listing is positional, so it is PAIRED with `config
+            # --services` and VALIDATED against the services that DO declare
+            # an image in the JSON: if compose's own two listings disagree
+            # with the project it was read from, the pairing is not a fact
+            # and the probe refuses rather than guesses.
+            $listed = Get-DrainComposeImageListing -ComposeDir $ComposeDir -EnvFile $EnvFile `
+                -EnvArgs $composeEnvArgs -Service $svc -ServiceNames $svcProps
+            if (-not $listed.Ok) {
+                $out.Refusal = $listed.Refusal
+                return $out
+            }
+            $name = $listed.Name
+        }
+        if ([string]::IsNullOrWhiteSpace($name)) {
+            $out.Refusal = "the compose service '$svc' names no image — the image compose would deploy is unknown"
+            return $out
+        }
+        $out.CandidateName = $name.Trim()
+        $out.CandidateIsBuild = $hasBuild
+
+        # 4. that name, resolved to an id — a name that is not present
+        #    locally is a PULL, i.e. an image the running container does not
+        #    have, i.e. a change (compose never rebuilds under `up -d`).
+        $candIdLines = @(docker image inspect --format '{{.Id}}' $out.CandidateName 2>$null)
+        $candIdCode = $LASTEXITCODE
+        $candId = [string]($candIdLines | Select-Object -First 1)
+        if ($candIdCode -ne 0 -or [string]::IsNullOrWhiteSpace($candId)) {
+            # A service that declares only `build:` is not pulled — it is
+            # BUILT, which is the same verdict (an image the running
+            # container does not have) with a different word.
+            $what = if ($out.CandidateIsBuild) { 'compose would build it' } else { 'compose would pull it' }
+            $out.Refusal = "compose would deploy '$($out.CandidateName)' for service '$svc', which is not present locally ($what) while container '$Container' runs image $($out.RunningId)"
+            return $out
+        }
+        $out.CandidateId = $candId.Trim()
+
+        if ($out.CandidateId -ne $out.RunningId) {
+            $out.Refusal = "compose would deploy '$($out.CandidateName)' (image $($out.CandidateId)) for service '$svc' while container '$Container' runs image $($out.RunningId) — the recreate would change the running image"
+            return $out
+        }
+        $out.Ok = $true
+        return $out
+    } finally { $ErrorActionPreference = $prevEap }
 }
 
 # #368 — the pre-gesture failover-events tick runs THIS collector against the
@@ -981,6 +1272,8 @@ function Invoke-ClaudishDrainedRestartImpl {
         [switch]$RemoveCreatedTwins,
         # #716 — set comparison of armed cascades; see the guard below.
         [switch]$AllowCascadeChange,
+        # #1395 — forwarded to the impl; the image guard's deliberate escape.
+        [switch]$AllowImageChange,
         # #368 — collector script for the pre-gesture failover-events tick.
         # Default reads the script-scope $DrainFailoverTickCollector (the
         # suite sets it to '' after dot-sourcing, skipping the tick).
@@ -1121,6 +1414,7 @@ function Invoke-ClaudishDrainedRestartImpl {
         # both interpreters (measured, exit 0 on 5.1.26100 and 7.6.10).
         $wdExit = 0
         $contComposeDir = ''
+        $contService = ''
         $prevEapWd = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
@@ -1137,6 +1431,12 @@ function Invoke-ClaudishDrainedRestartImpl {
                         $labels = $labelJson | ConvertFrom-Json
                         $wd = $labels.PSObject.Properties['com.docker.compose.project.working_dir']
                         if ($null -ne $wd) { $contComposeDir = [string]$wd.Value }
+                        # #1395 — the compose SERVICE comes out of the SAME
+                        # read. The image probe needs it, and a second read of
+                        # the same label block would be a second source of
+                        # truth for one value (#1411's pin: one read).
+                        $svcLabel = $labels.PSObject.Properties['com.docker.compose.service']
+                        if ($null -ne $svcLabel) { $contService = [string]$svcLabel.Value }
                     } catch {
                         # Unparseable label block: the same "could not read"
                         # verdict as a failed inspect — never a silent no-op.
@@ -1159,6 +1459,37 @@ function Invoke-ClaudishDrainedRestartImpl {
                 Write-DrainOutcome "refused" "${Reason}: -ComposeDir '$ComposeDir' != container project '$contComposeDir' — nothing stopped"
                 return $false
             }
+        }
+
+        # #1395 — the IMAGE guard, in the same "before anything is stopped"
+        # class as the two cascade guards above. A recreate deploys whatever
+        # image compose resolves AT THAT MOMENT: the hub's pin lived only in
+        # $env:COMPOSE_FILE (a .tmp/deploy-<tag>.yml), so a recreate launched
+        # from a shell without that variable deployed
+        # `claudish-claudish-proxy:latest` — a 09/11 build — and rolled the
+        # hub back three weeks of server fixes (measured 03/12 14:21Z; same
+        # signature 26/11). The drain script is the ONE instrument every lane
+        # deploys with: a refusal here is shared by the fleet, where a rule
+        # each lane must remember is not (measured twice on the same seat).
+        # The probe asks compose itself, in this very shell — so it measures
+        # the deploy intent, pin included, not a guess.
+        #
+        # It runs AFTER the #1411 project check on purpose (ai-01 CR, 04/12):
+        # the probe asks compose in $ComposeDir, which is only a statement
+        # about the container being replaced once that directory has been
+        # proven to be the container's own compose project.
+        #
+        # -AllowImageChange is the deliberate-edit escape, like #716's.
+        if ($AllowImageChange) {
+            Write-DrainLog "RECREATE ($Reason): -AllowImageChange — the deployed image may differ from the running one (deliberate, #1395)."
+        } else {
+            $imgProbe = Get-DrainDeployImageProbe -Container $Container -EnvFile $EnvFile -ComposeDir $ComposeDir -Service $contService
+            if (-not $imgProbe.Ok) {
+                Write-DrainLog "RECREATE REFUSED ($Reason): $($imgProbe.Refusal). Nothing was stopped. Re-run with -AllowImageChange if the image change is deliberate (#1395)."
+                Write-DrainOutcome "refused" "${Reason}: $($imgProbe.Refusal) — nothing stopped"
+                return $false
+            }
+            Write-DrainLog "RECREATE ($Reason): image unchanged — compose would deploy '$($imgProbe.CandidateName)' (image $($imgProbe.CandidateId)), which is the image container '$Container' runs (#1395)"
         }
 
         # #233 AC2 — leftover-twin preflight, BEFORE anything is stopped. An
@@ -1656,6 +1987,8 @@ function Invoke-ClaudishDrainedRestart {
         [switch]$RemoveCreatedTwins,
         # #716 — forwarded to the impl; the guard's deliberate-edit escape.
         [switch]$AllowCascadeChange,
+        # #1395 — forwarded to the impl; the image guard's deliberate escape.
+        [switch]$AllowImageChange,
         # #368 — forwarded to the impl when bound (unbound callers fall to
         # the impl's own defaults, which read the script-scope collector path).
         [string]$FailoverTickCollectorPath,
@@ -2060,7 +2393,11 @@ function Get-DrainDetachForwardedArguments {
         [string]$ComposeDir,
         [switch]$Recreate,
         [switch]$RemoveCreatedTwins,
-        [switch]$AllowCascadeChange
+        [switch]$AllowCascadeChange,
+        # #1395 — forwarded to the child, like #716's consent: the guard runs
+        # in the child, and dropping the consent would turn every detached
+        # deliberate image change into a refusal.
+        [switch]$AllowImageChange
     )
     $parts = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ScriptPath,
         '-Reason', $Reason,
@@ -2077,6 +2414,8 @@ function Get-DrainDetachForwardedArguments {
     # guard runs there, and dropping it would turn every detached cascade edit
     # into a refusal (or, worse if it were defaulted, into a silent pass).
     if ($AllowCascadeChange) { $parts += '-AllowCascadeChange' }
+    # #1395 — same rule for the image guard's consent.
+    if ($AllowImageChange) { $parts += '-AllowImageChange' }
     return $parts
 }
 
@@ -2128,7 +2467,7 @@ if ($MyInvocation.InvocationName -ne '.') {
             -Reason $Reason -ContainerName $ContainerName -ProxyUrl $ProxyUrl `
             -MaxWaitSec $MaxWaitSec -LogPath $LogPath -ClaudishHome $ClaudishHome `
             -EnvFile $EnvFile -ComposeDir $ComposeDir -Recreate:$Recreate -RemoveCreatedTwins:$RemoveCreatedTwins `
-            -AllowCascadeChange:$AllowCascadeChange
+            -AllowCascadeChange:$AllowCascadeChange -AllowImageChange:$AllowImageChange
         $detachResult = Start-DrainDetached -ArgumentString (Join-DrainDetachArguments $detachParts) `
             -ClaudishHomeDir $ClaudishHome -WatchLogPath $LogPath -TimeoutSec $DetachStartupTimeoutSec
         if ($detachResult.Ok) {
@@ -2159,6 +2498,6 @@ if ($MyInvocation.InvocationName -ne '.') {
     # observe window — and the -Detach parent above treats this line (matched
     # on this child's pid) as the only proof that the launch worked.
     Write-DrainLog "START pid $PID — drained restart begins (reason: $Reason)"
-    $ok = Invoke-ClaudishDrainedRestart -Reason $Reason -Recreate:$Recreate -EnvFile $EnvFile -ComposeDir $ComposeDir -RemoveCreatedTwins:$RemoveCreatedTwins -AllowCascadeChange:$AllowCascadeChange
+    $ok = Invoke-ClaudishDrainedRestart -Reason $Reason -Recreate:$Recreate -EnvFile $EnvFile -ComposeDir $ComposeDir -RemoveCreatedTwins:$RemoveCreatedTwins -AllowCascadeChange:$AllowCascadeChange -AllowImageChange:$AllowImageChange
     exit $(if ($ok) { 0 } else { 1 })
 }
