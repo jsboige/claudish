@@ -4,7 +4,7 @@
  * `stop_reason: "end_turn"` with an empty `content` array is not a shape
  * Anthropic's API produces. A client that indexes the last block, or simply
  * renders the turn, gets a success that delivered nothing and no diagnostic.
- * `openai-sse.ts` `finalize()` therefore emits ONE empty text block in exactly
+ * `openai-sse.ts` `finalize()` therefore emits ONE labeled text block in exactly
  * that case.
  *
  * ## The gap this closes
@@ -130,7 +130,11 @@ describe("the premise: the captures are the length this file assumes", () => {
 });
 
 describe("item 12 FIRES: end_turn with nothing produced", () => {
-  test("a stop-terminated turn whose content records are gone gets one empty text block", async () => {
+  // #1365 carried from main: the empty block became a LABELED notice
+  // (`[Error: …]`, classified) — an empty block reads as "empty or malformed
+  // response" in clients that expect content; prose that names the cause and
+  // the recovery does not. The old pins below asserted the bare empty block.
+  test("a stop-terminated turn whose content records are gone gets one labeled text block", async () => {
     // Records 1-3 are the three `delta.content` chunks. What remains is the
     // capture's own role-only opener, its own `finish_reason: "stop"` record
     // and its own `[DONE]` — a provider that said it finished and sent nothing.
@@ -139,9 +143,12 @@ describe("item 12 FIRES: end_turn with nothing produced", () => {
     expect(r.blockKinds).toEqual(["text"]);
     expect(r.blockStarts).toBe(1);
     expect(r.blockStops).toBe(1);
-    // EMPTY, not placeholder prose: prose would enter the conversation history
-    // as the assistant's words and be replayed forever.
-    expect(r.text).toBe("");
+    // The classified notice, not bare prose and not an empty block: the cause
+    // is named (transient provider load, NOT context size — the old blanket
+    // "compact" guidance pushed agents into a destructive /compact on
+    // transient empties) and the recovery stated.
+    expect(r.text).toMatch(/^\[Error: The model returned an empty response/);
+    expect(r.text).toMatch(/finish_reason: stop/);
     expect(r.messageStop).toBe(true);
   });
 
@@ -151,7 +158,7 @@ describe("item 12 FIRES: end_turn with nothing produced", () => {
     const r = await replay(body(records("SEED-openai-text-only.sse").slice(0, 1)));
     expect(r.stopReason).toBe("end_turn");
     expect(r.blockKinds).toEqual(["text"]);
-    expect(r.text).toBe("");
+    expect(r.text).toMatch(/^\[Error: The model returned an empty response/);
   });
 });
 

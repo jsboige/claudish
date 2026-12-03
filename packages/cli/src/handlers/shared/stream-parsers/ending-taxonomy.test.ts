@@ -195,10 +195,16 @@ describe("a complete capture is unaffected", () => {
 // ─── The new rows — a stream that just stopped ──────────────────────────────
 
 describe("no finish_reason, a tool in flight → failure", () => {
+  // #1365 carried from main: a failure ending goes through the LABELED lane —
+  // a `[Upstream stream …]` notice text, `end_turn`, `message_stop` — never a
+  // bare SSE `error` event. These rows previously pinned the old bare-error
+  // ending (`r.error` non-null, `r.stopReason` null, no message_stop).
   test("cut mid tool-arguments, BUFFERED: no tool block is emitted at all", async () => {
     const r = await replay(cut("SEED-openai-tool-call.sse", 4), SCHEMAS);
-    expect(r.error).toContain("no finish_reason");
-    expect(r.stopReason).toBeNull();
+    expect(r.error).toBeNull(); // never a bare error event
+    expect(r.messageStop).toBe(true);
+    expect(r.stopReason).toBe("end_turn");
+    expect(r.text).toMatch(/without a finish_reason/);
     // The buffered flush is skipped entirely, so nothing parseable reaches the
     // client. Before item 4 this shipped a COMPLETE tool call and then an error.
     expect(r.toolBlocks).toEqual([]);
@@ -206,8 +212,10 @@ describe("no finish_reason, a tool in flight → failure", () => {
 
   test("cut mid tool-arguments, STREAMING: the partial block has no completion", async () => {
     const r = await replay(cut("SEED-openai-tool-call.sse", 4));
-    expect(r.error).toContain("no finish_reason");
-    expect(r.stopReason).toBeNull();
+    expect(r.error).toBeNull();
+    expect(r.messageStop).toBe(true);
+    expect(r.stopReason).toBe("end_turn");
+    expect(r.text).toMatch(/without a finish_reason/);
     // What finalization can promise is bounded here and stated plainly: the
     // `content_block_start` went out before a single argument byte existed and
     // cannot be recalled. It carries one delta and no completion, which is
@@ -218,7 +226,10 @@ describe("no finish_reason, a tool in flight → failure", () => {
 
   test("cut after the tool NAME only", async () => {
     const r = await replay(cut("SEED-openai-tool-call.sse", 3), SCHEMAS);
-    expect(r.error).toContain("no finish_reason");
+    expect(r.error).toBeNull();
+    expect(r.messageStop).toBe(true);
+    expect(r.stopReason).toBe("end_turn");
+    expect(r.text).toMatch(/without a finish_reason/);
     expect(r.toolBlocks).toEqual([]);
   });
 });
@@ -229,7 +240,10 @@ describe("neither [DONE] nor a usage object is a completion signal", () => {
     // The capture's own sentinel, re-appended verbatim — the transport
     // punctuation a proxy emits after the model has already gone away.
     const r = await replay(body([...recs.slice(0, 4), recs[5]]), SCHEMAS);
-    expect(r.error).toContain("no finish_reason");
+    expect(r.error).toBeNull();
+    expect(r.messageStop).toBe(true);
+    expect(r.stopReason).toBe("end_turn");
+    expect(r.text).toMatch(/without a finish_reason/);
     expect(r.toolBlocks).toEqual([]);
   });
 
@@ -246,8 +260,10 @@ describe("neither [DONE] nor a usage object is a completion signal", () => {
     expect(recs[50]).toBe("data: [DONE]");
 
     const r = await replay(body([...recs.slice(0, 48), recs[49], recs[50]]), SCHEMAS);
-    expect(r.error).toContain("no finish_reason");
-    expect(r.stopReason).toBeNull();
+    expect(r.error).toBeNull();
+    expect(r.messageStop).toBe(true);
+    expect(r.stopReason).toBe("end_turn");
+    expect(r.text).toMatch(/without a finish_reason/);
   });
 });
 
