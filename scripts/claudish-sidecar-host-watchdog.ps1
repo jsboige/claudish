@@ -196,6 +196,14 @@ function Write-WdGapNotice {
         healthy cycle pays one tail read and zero WMI calls), and the whole
         notice is wrapped: observability must never kill a cycle - the same
         discipline as the hub wrapper in claudish-watchdog.ps1.
+
+        Every line of this log carries its stamp (Write-WdLog prefixes it),
+        so ANY intermediate stamped line advances the watermark: a cycle that
+        writes one line and then dies before its verdict reads as the short
+        hole AFTER that line, never as the whole hole. That is the honest
+        reading - the log did receive evidence at that instant - and it is
+        also what keeps a GAP line from being said twice: the GAP line is
+        itself stamped, so it becomes the next cycle's watermark.
     #>
     param(
         [AllowNull()][AllowEmptyCollection()][string[]]$LogTail,

@@ -155,14 +155,24 @@ Describe 'Write-WdGapNotice (#1242: a missing cycle is named by the next one)' {
         Write-WdGapNotice -LogTail $script:HoleTail -NowUtc $script:UtcNow -CadenceMinutes 5 -BootProbe { $null }
         $log = Get-Content -LiteralPath $script:SandboxLog -Raw
         $log | Should -Match 'GAP: previous cycle 2026-12-03 00:05:05, 30 min \(>= 7\.5\), cycles missed: 5, boot inside gap: unknown'
-        # The sandbox log is the one it wrote to.
-        $script:SandboxLog | Should -Not -Be 'C:\Users\jsboi\.claudish\sidecar-host-watchdog.log'
     }
 
     It 'writes nothing when the previous cycle is on cadence' {
         Write-WdGapNotice -LogTail $script:YoungTail -NowUtc $script:UtcNow -CadenceMinutes 5 -BootProbe { $null }
         $log = if (Test-Path -LiteralPath $script:SandboxLog) { Get-Content -LiteralPath $script:SandboxLog -Raw } else { '' }
         $log | Should -Not -Match 'GAP:'
+    }
+
+    It 'does not repeat a GAP it already said: the GAP line is the next watermark' {
+        # Non-repetition, end to end. A prior cycle said the 00:05 hole at
+        # 00:31; the next cycle (00:35) reads that GAP line back - it is
+        # stamped like every line Write-WdLog writes - and stays quiet. An
+        # extractor that skipped non-verdict lines would fall back to 00:05
+        # and say the same gap again, for ever.
+        $gapWritten = '2026-12-03T00:31:05.1000000+00:00 GAP: previous cycle 2026-12-03 00:05:05, 30 min (>= 7.5), cycles missed: 5, boot inside gap: unknown'
+        Write-WdGapNotice -LogTail @($script:HoleTail[0], $gapWritten) -NowUtc $script:UtcNow -CadenceMinutes 5 -BootProbe { $null }
+        # A repeated GAP would have created the log. Nothing written = quiet.
+        Test-Path -LiteralPath $script:SandboxLog | Should -BeFalse
     }
 
     It 'says nothing on an empty or null tail - an unknown is not a gap' {

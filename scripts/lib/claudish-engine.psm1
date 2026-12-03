@@ -1106,6 +1106,11 @@ function Get-WatchdogGapDecision {
 
     if ($lastStamp -is [datetime]) { $prev = $lastStamp }
     else { $prev = [datetime]::ParseExact($lastStamp, 'yyyy-MM-dd HH:mm:ss', $inv) }
+    # On the extractor path PreviousHeader holds ANY previous stamped line,
+    # not necessarily a header: whatever the extractor accepted last, as a
+    # [datetime] in the caller's frame (a GAP line included - see the
+    # non-repetition pin). The hub path keeps the parsed header string's
+    # instant. Callers read the instant, the field name is the hub's.
     $d.PreviousHeader = $prev
     $gap = ($NowLocal - $prev).TotalMinutes
     $d.GapMinutes = [math]::Round($gap, 1)
