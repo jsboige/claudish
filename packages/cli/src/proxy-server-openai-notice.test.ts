@@ -24,6 +24,18 @@
  * identically on main with these changes stashed. The client→proxy leg stays on
  * the real network, which is the leg under test.
  *
+ * Catalog hermeticity (#641 queue item 6, measured 2026-12-03 on this base):
+ * each spin used to fire the background catalog warm at the REAL models-index
+ * host (the preload guard refused 6 across this file's three tests).
+ * `skipBackgroundWarmers` — the option made for a file that stubs
+ * `globalThis.fetch` around a spun proxy — removes those; with it alone, 3
+ * fetches still reached the host, one per test: the request path asks again
+ * for an explicit target (step 2b, `ensureCatalogReady`,
+ * proxy-server.ts:1082 — the path traced in relay-hub-death.test.ts) when no
+ * warm is in flight and no disk cache exists. The stub in beforeEach answers
+ * that host with a failing 503 from the test's own fetch instead. Resolution
+ * falls through unchanged and no verdict reads a warmed cache.
+ *
  * Session key: an OpenAI client carries no Anthropic metadata.user_id, but the
  * ingress converter maps the standard OpenAI `user` field onto it
  * (openai-request-to-anthropic.ts). The streaming test sends `user` so the
@@ -39,6 +51,8 @@ import { join } from "node:path";
 import { resetFailoverForTests } from "./fork/failover.js";
 import { NOTICE_HEADER, noticeFromHeaderValue } from "./handlers/shared/failover-stream-notice.js";
 import { createProxyServer } from "./proxy-server.js";
+import { catalogGuardBlockedCount } from "./test-support/catalog-network-guard.js";
+import { installStubFetch } from "./test-support/stub-fetch.js";
 import type { ProxyServer } from "./types.js";
 
 // ---- harness -----------------------------------------------------------------
@@ -48,6 +62,18 @@ import type { ProxyServer } from "./types.js";
 const PROXY_PORT = 19851;
 const UPSTREAM_PORT = 19951;
 const UPSTREAM_BASE = `http://127.0.0.1:${UPSTREAM_PORT}`;
+
+// Besides the file's fake custom endpoint, only the real models-index host is
+// answered here; every other URL goes back to the fetch BELOW the stub (the
+// preload guard first), so a foreign attempt still fails in-process instead of
+// leaving the process. `catalogAnswers` is the oracle of the replacement —
+// see the hermeticity case.
+const REAL_CATALOG_HOST = "us-central1-claudish-6da10.cloudfunctions.net";
+let catalogAnswers = 0;
+const catalogUnavailable = () => {
+  catalogAnswers++;
+  return new Response("{}", { status: 503, headers: { "content-type": "application/json" } });
+};
 
 const CONFIG_DIR = join(homedir(), ".claudish");
 const REAL_CONFIG_PATH = join(CONFIG_DIR, "config.json");
@@ -87,6 +113,7 @@ const SANDBOX_ENV_KEYS = [
 const savedEnv: Record<string, string | undefined> = {};
 
 let activeProxy: ProxyServer | null = null;
+let restoreFetch: (() => void) | null = null;
 const realFetch = globalThis.fetch;
 
 /** The failover step: a custom endpoint served by the intercepted fetch. */
@@ -142,17 +169,21 @@ beforeEach(() => {
     savedEnv[k] = process.env[k];
     delete process.env[k];
   }
-  // Intercept only the proxy→endpoint leg; the client→proxy leg (the leg under
-  // test) keeps the real fetch.
-  globalThis.fetch = (async (input: any, init: any) => {
-    const url = typeof input === "string" ? input : String(input?.url ?? "");
-    if (url.startsWith(UPSTREAM_BASE)) return fakeUpstreamSSE();
-    return realFetch(input, init);
-  }) as typeof fetch;
+  // Intercept only the proxy→endpoint leg and the real models-index host; the
+  // client→proxy leg (the leg under test) keeps the real fetch, with the
+  // caller's own init so its abort signal survives the Request rebuild.
+  restoreFetch = installStubFetch((req) => {
+    if (req.url.startsWith(UPSTREAM_BASE)) return fakeUpstreamSSE();
+    if (new URL(req.url).host === REAL_CATALOG_HOST) return catalogUnavailable();
+    return realFetch(req, { signal: req.signal });
+  });
 });
 
 afterEach(async () => {
-  globalThis.fetch = realFetch;
+  if (restoreFetch) {
+    restoreFetch();
+    restoreFetch = null;
+  }
   if (activeProxy) {
     await activeProxy.shutdown();
     activeProxy = null;
@@ -182,7 +213,7 @@ async function spinArmed(): Promise<void> {
     false,
     undefined,
     undefined,
-    { quiet: true }
+    { quiet: true, skipBackgroundWarmers: true }
   );
   resetFailoverForTests({
     CLAUDISH_FAILOVER_SONNET: STEP_MODEL,
@@ -206,6 +237,24 @@ async function askOpenAI(stream: boolean, user?: string): Promise<Response> {
 // ---- the pin -------------------------------------------------------------------
 
 describe("#229 — the notice header survives to the CLIENT on the OpenAI ingress", () => {
+  test("catalog hermeticity: the host's attempt is answered by THIS file's stub; the guard sees none", async () => {
+    // The guard counting 0 for this file only means the refusal moved one
+    // layer up: a stub installed above it hides the attempts from its counter.
+    // `catalogAnswers` is the other half — the attempt landed HERE. Measured on
+    // this base with the spin option alone: 3 refusals, one per request.
+    const answersBefore = catalogAnswers;
+    const refusedBefore = catalogGuardBlockedCount();
+    await spinArmed();
+    const res = await askOpenAI(false);
+    const body = (await res.json()) as { choices: Array<{ message: { content: string } }> };
+    expect(res.status).toBe(200); // the notice path itself is still served
+    expect(body.choices[0].message.content).toBe("Hello from the substitute.");
+    // Precondition, true under the test preload's fresh home: no catalog on
+    // disk, so an explicit target makes step 2b attempt exactly one refresh.
+    expect(catalogAnswers).toBe(answersBefore + 1);
+    expect(catalogGuardBlockedCount()).toBe(refusedBefore); // nothing reached the real host
+  }, 30_000);
+
   test("streaming: translated chunk stream reaches the client WITH the header, content stays clean", async () => {
     await spinArmed();
     const res = await askOpenAI(true, "sess-route-stream-1");
@@ -244,7 +293,7 @@ describe("#229 — the notice header survives to the CLIENT on the OpenAI ingres
       false,
       undefined,
       undefined,
-      { quiet: true }
+      { quiet: true, skipBackgroundWarmers: true }
     );
     resetFailoverForTests(); // nothing armed
 
