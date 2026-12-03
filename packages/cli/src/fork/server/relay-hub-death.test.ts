@@ -69,8 +69,11 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { createServer } from "node:http";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { readAllModelsCache } from "../../providers/all-models-cache.js";
+import { isCatalogWarm } from "../../providers/catalog-client.js";
 import { createProxyServer } from "../../proxy-server.js";
 import { catalogGuardBlockedCount } from "../../test-support/catalog-network-guard.js";
+import { forceColdCatalogWindow } from "../../test-support/cold-catalog.js";
 import { installStubFetch } from "../../test-support/stub-fetch.js";
 import type { ProxyServer } from "../../types.js";
 import { createRelayState } from "./relay.js";
@@ -388,6 +391,13 @@ describe("hub death — catalog hermeticity of this file", () => {
       }),
       "utf-8"
     );
+    // A shared `rest` process may already hold a warm catalog — the memory
+    // catalog any successful refresh populates, or the v3 cache an earlier file
+    // left in the sandbox home. `ensureCatalogReady` would then return BEFORE
+    // dialling and the counter below could never move: exactly the macOS
+    // failure of run 47001356757 (`Received: 0`, green isolated on the same
+    // head). The cold state is forced here and PROVEN in the body.
+    const restoreCold = forceColdCatalogWindow();
     const fetchBelow = globalThis.fetch; // this file's catalog stub
     const restoreLocal = installStubFetch((req) => {
       if (!req.url.startsWith(LOCAL_EP_BASE)) return fetchBelow(req);
@@ -415,17 +425,24 @@ describe("hub death — catalog hermeticity of this file", () => {
       );
     });
     try {
+      // Precondition FIRST: with a warm in-memory catalog or a v3 cache on
+      // disk, `ensureCatalogReady` short-circuits and the +1 below would read 0
+      // for a reason that has nothing to do with this file's stub. Measured
+      // state, not a promise about the shard's order.
+      expect(isCatalogWarm()).toBe(false);
+      expect(readAllModelsCache()).toBeNull();
       await spinSidecarOnDeadHub();
       const answersBefore = catalogAnswers;
       const refusedBefore = catalogGuardBlockedCount();
       const res = await postMessages(true, 15_000, LOCAL_MODEL, { "x-proxy-key": PROXY_KEY });
       expect(await res.text()).toContain(LOCAL_MARKER); // served locally: the turn ended
-      // Precondition, true under the test preload's fresh home: no catalog on
-      // disk, so an explicit target makes step 2b attempt exactly one refresh.
+      // An explicit target makes step 2b attempt exactly one refresh, now
+      // guaranteed by the cold window above rather than by the shard's luck.
       expect(catalogAnswers).toBe(answersBefore + 1);
       expect(catalogGuardBlockedCount()).toBe(refusedBefore); // nothing reached the real host
     } finally {
       restoreLocal();
+      restoreCold();
     }
   }, 30_000);
 });

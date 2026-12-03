@@ -50,8 +50,11 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { resetFailoverForTests } from "./fork/failover.js";
 import { NOTICE_HEADER, noticeFromHeaderValue } from "./handlers/shared/failover-stream-notice.js";
+import { readAllModelsCache } from "./providers/all-models-cache.js";
+import { isCatalogWarm } from "./providers/catalog-client.js";
 import { createProxyServer } from "./proxy-server.js";
 import { catalogGuardBlockedCount } from "./test-support/catalog-network-guard.js";
+import { forceColdCatalogWindow } from "./test-support/cold-catalog.js";
 import { installStubFetch } from "./test-support/stub-fetch.js";
 import type { ProxyServer } from "./types.js";
 
@@ -242,17 +245,34 @@ describe("#229 — the notice header survives to the CLIENT on the OpenAI ingres
     // layer up: a stub installed above it hides the attempts from its counter.
     // `catalogAnswers` is the other half — the attempt landed HERE. Measured on
     // this base with the spin option alone: 3 refusals, one per request.
-    const answersBefore = catalogAnswers;
-    const refusedBefore = catalogGuardBlockedCount();
-    await spinArmed();
-    const res = await askOpenAI(false);
-    const body = (await res.json()) as { choices: Array<{ message: { content: string } }> };
-    expect(res.status).toBe(200); // the notice path itself is still served
-    expect(body.choices[0].message.content).toBe("Hello from the substitute.");
-    // Precondition, true under the test preload's fresh home: no catalog on
-    // disk, so an explicit target makes step 2b attempt exactly one refresh.
-    expect(catalogAnswers).toBe(answersBefore + 1);
-    expect(catalogGuardBlockedCount()).toBe(refusedBefore); // nothing reached the real host
+    //
+    // A shared `rest` process may already hold a warm catalog — the memory
+    // catalog any successful refresh populates, or the v3 cache an earlier file
+    // left in the sandbox home. `ensureCatalogReady` would then return BEFORE
+    // dialling and the counter below could never move: the macOS failure of run
+    // 47001356757 (`Received: 0`, green isolated on the same head). The cold
+    // state is forced here and PROVEN below.
+    const restoreCold = forceColdCatalogWindow();
+    try {
+      // Precondition FIRST: with a warm in-memory catalog or a v3 cache on
+      // disk, `ensureCatalogReady` short-circuits and the +1 below would read 0
+      // for a reason that has nothing to do with this file's stub.
+      expect(isCatalogWarm()).toBe(false);
+      expect(readAllModelsCache()).toBeNull();
+      const answersBefore = catalogAnswers;
+      const refusedBefore = catalogGuardBlockedCount();
+      await spinArmed();
+      const res = await askOpenAI(false);
+      const body = (await res.json()) as { choices: Array<{ message: { content: string } }> };
+      expect(res.status).toBe(200); // the notice path itself is still served
+      expect(body.choices[0].message.content).toBe("Hello from the substitute.");
+      // An explicit target makes step 2b attempt exactly one refresh, now
+      // guaranteed by the cold window above rather than by the shard's luck.
+      expect(catalogAnswers).toBe(answersBefore + 1);
+      expect(catalogGuardBlockedCount()).toBe(refusedBefore); // nothing reached the real host
+    } finally {
+      restoreCold();
+    }
   }, 30_000);
 
   test("streaming: translated chunk stream reaches the client WITH the header, content stays clean", async () => {
