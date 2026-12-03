@@ -30,14 +30,23 @@ import { wrapAnthropicError } from "./handlers/shared/anthropic-error.js";
 import { _resetCatalogClient } from "./providers/catalog-client.js";
 import { parseModelSpec } from "./providers/model-parser.js";
 import { createProxyServer } from "./proxy-server.js";
+import { assertRangeFree } from "./test-support/port-claims.js";
 import { installStubFetch } from "./test-support/stub-fetch.js";
 import type { ProxyServer } from "./types.js";
 
 // ---- harness -----------------------------------------------------------------
 
-const PORT_BASE = 19700;
+// #1370: was 19700 on the first port, which IS explicit-spec-no-credential's
+// base — and the %200 draw walked over every sibling in 19851..19993. The base
+// alone cannot express a range; the guard below fails the load if it happens
+// again. Ranges and point claims must not share a band: 21600..21799 is the
+// first of three range allocations kept clear of every point claim (20301..)
+// and of both branches' declared ports, measured 03/12.
+const PORT_BASE = 21600;
+const PORT_SPAN = 200;
 let portCounter = 0;
-const nextPort = () => PORT_BASE + (portCounter++ % 200);
+const nextPort = () => PORT_BASE + (portCounter++ % PORT_SPAN);
+assertRangeFree("proxy-server-routing-error.test.ts", PORT_BASE, PORT_SPAN);
 
 let activeProxy: ProxyServer | null = null;
 

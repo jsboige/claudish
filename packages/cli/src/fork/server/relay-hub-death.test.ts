@@ -58,16 +58,16 @@ import { createProxyServer } from "../../proxy-server.js";
 import type { ProxyServer } from "../../types.js";
 import { createRelayState } from "./relay.js";
 
-// Distinct range from the other in-process route tests
-// (19700+, 19851/19951, 19863, 19871, 19883/19983, 19891/19991, 19921,
-// 19961, 19971/19972).
-const SIDECAR_PORT = 19981;
-const USED_HUB_PORT = 19982; // bound during setup, then closed → connection refused
-const DEAD_HUB_PORT = 19984; // never bound at all
+// #1370: was 19981/19982 and 19985 — fork/middleware/proxy-auth-before-relay
+// (SIDECAR/HUB) and proxy-server-machine-arm-route (UPSTREAM) already claimed
+// them (82bfee24 and 9de10aa4, both older). Unclaimed on both branches:
+const SIDECAR_PORT = 20321;
+const USED_HUB_PORT = 20322; // bound during setup, then closed → connection refused
+const DEAD_HUB_PORT = 20323; // never bound at all
 const DEAD_HUB_BASE = `http://127.0.0.1:${DEAD_HUB_PORT}`;
 // L1's local fuel. Never bound either: the proxy → endpoint leg is intercepted
 // (the proxy-server-openai-notice.test.ts harness), so no socket is involved.
-const LOCAL_EP_PORT = 19985;
+const LOCAL_EP_PORT = 20324;
 const LOCAL_EP_BASE = `http://127.0.0.1:${LOCAL_EP_PORT}`;
 const LOCAL_MODEL = "local-ep@fake-flash";
 const LOCAL_MARKER = "Hello from the local substitute.";

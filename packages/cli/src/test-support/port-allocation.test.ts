@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { declaredPortRows } from "./port-claims.js";
+import { assertRangeFree, declaredPortRows } from "./port-claims.js";
 
 /**
  * In-process route suites bind REAL loopback ports, so two files declaring the
@@ -54,5 +54,22 @@ describe("port allocation across in-process test suites", () => {
     }
 
     expect(collisions.join("\n")).toBe("");
+  });
+
+  test("a drawn range refuses a sibling's declared port before binding (#1370)", () => {
+    // The eight original collisions were visible to the duplicate pin, but the
+    // hidden overlaps were not: `PORT_BASE + counter % SPAN` walks neighbours
+    // the scan never sees as declarations. Use a REAL declaration as the victim
+    // so this control cannot go green against an empty fixture directory.
+    const victim = rows[0]!;
+    const claimed = new Set(rows.map((r) => r.port));
+    expect(() => assertRangeFree(SELF, victim.port, 1)).toThrow(
+      `#1370: ${SELF} draws ports ${victim.port}..${victim.port}`
+    );
+    // A genuinely FREE neighbour, not +1 by assumption: the fixture corpus is
+    // dense around 1998x, so victim.port+1 is itself declared there (measured).
+    let free = victim.port + 1;
+    while (claimed.has(free)) free++;
+    expect(() => assertRangeFree(SELF, free, 1)).not.toThrow();
   });
 });
