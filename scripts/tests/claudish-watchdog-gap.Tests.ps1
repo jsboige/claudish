@@ -374,6 +374,23 @@ Describe 'Get-WatchdogGapDecision with an injected extractor (#1242: the sidecar
         $d.CyclesMissed | Should -Be 1
     }
 
+    It 'a written GAP line is itself a stamp: the gap is said once, never repeated' {
+        # Write-WdLog prefixes EVERY line with an ISO-8601 stamp - the GAP
+        # line included. Read back on the next cycle it is the LAST stamp,
+        # so the hole is named once and the GAP line becomes the watermark.
+        # An extractor narrowed to verdict lines (`-match 'verdict='`) would
+        # fall back to the hole line and say the same gap every cycle; this
+        # pin kills that mutant.
+        $gapLine = '2026-12-03T00:31:05.1000000+00:00 GAP: previous cycle 2026-12-03 00:05:05, 30 min (>= 7.5), cycles missed: 5, boot inside gap: unknown'
+        $tail = @((New-IsoTail -Stamps @('2026-12-03T00:05:05.1234567+00:00'))[0], $gapLine)
+        $d = Get-WatchdogGapDecision -LogTail $tail `
+            -NowLocal $script:UtcNow -CadenceMinutes 5 -LineToStamp $script:Extractor -SubjectNoun 'cycle'
+        $d.IsGap | Should -BeFalse
+        $d.Line | Should -Be ''
+        # The watermark is the GAP line's stamp, not the hole line's.
+        $d.PreviousHeader | Should -Be ([datetime]::Parse('2026-12-03T00:31:05.1000000Z', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind))
+    }
+
     It 'reads a stamp that carries a BOM - the file start is the one BOM site' {
         $bom = [char]0xFEFF
         $d = Get-WatchdogGapDecision -LogTail @("${bom}2026-12-03T00:05:05.1234567+00:00 verdict=HEALTHY v6=True") `
