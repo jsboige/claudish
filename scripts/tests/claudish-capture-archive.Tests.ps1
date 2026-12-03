@@ -359,6 +359,14 @@ exit /b 0
             # AC3: the refused archive is still local — the purge requires an
             # exact size match, and 6 != 42, so nothing was deleted.
             Get-Item (Join-Path $cap "archive\captures-$($day)-testbox.7z") | Should -Not -BeNullOrEmpty
+            # #1355 item 2 (review pin, ai-01 CR c.7369408844): a REFUSED
+            # off-site copy must KEEP the loose file - it is the only copy - and
+            # say so. Without this pin the keep-branch can be disabled (`if
+            # ($false) {`) and the whole suite stays green while the pre-fix
+            # behaviour - delete after a refuse - silently returns.
+            Test-Path (Join-Path $cap "req-1-1-$($day)T00-00-00.json") | Should -BeTrue
+            $log | Should -Match 'LOOSE .*KEPT'
+            $log | Should -Not -Match 'off-site pass done'
             # blast radius: the run logged inside the sandbox, not in production
             Test-Path (Join-Path $cap 'compaction.log') | Should -BeTrue
         } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
