@@ -11,11 +11,24 @@ or merely renamed files. One instrument, the same answer for every lane.
 
 WHAT IS READ. `MEMORY.md` in full (it is the always-loaded file, its character
 count IS the measurement) and, for every other `*.md` directly in the folder,
-ONLY the frontmatter `name:` field — a fiche's body is never read. Fiche
-content can hold credentials, client IPs and user words; an index census has no
-business with any of it. Sub-folders (an `archive/` holding retired fiches) are
-NOT scanned: retired files are not orphans, and counting them would make a
-thinning look like a regression.
+ONLY its links and its frontmatter `name:` field — a fiche's body is never
+reported, and no content is ever printed. Fiche content can hold credentials,
+client IPs and user words; an index census has no business with any of it.
+Sub-folders (an `archive/` holding retired fiches) are NOT scanned: retired
+files are not orphans, and counting them would make a thinning look like a
+regression.
+
+WHAT "ORPHAN" MEANS, now that the number has a consumer. A fiche that
+`MEMORY.md` does not link by filename is not necessarily unreachable: the index
+may link a SUB-INDEX (`index-*.md`), which links the fiche. The census therefore
+follows ONE hop — it reads the links of the files `MEMORY.md` itself links, and
+prints `reachable only via a sub-index: N`. A fiche linked by its frontmatter
+`name:` through a `[[name]]` wikilink is reachable too, and is reported apart.
+`orphans` — the headline, the one a thinning session archives from — is what
+remains: linked by no filename, no frontmatter name, and no sub-index. Reported
+as three classes rather than folded into one, because on ai-01 the difference was
+104 of 107 (the three `index-*.md` linked the rest): a count that high is not an
+orphan count, it is an index-shape measurement.
 
 WHAT COUNTS AS A LINK. Two forms are in use on this fleet:
   * Markdown — `- [title](fiche.md)`, optionally `#anchor`;
@@ -92,9 +105,11 @@ def links_in_index(text):
 def frontmatter_name(path):
     """The `name:` of a fiche's frontmatter, or None. Reads the head of the
     file only, and stops at the closing `---`; a fiche without frontmatter is
-    still a file on disk (it counts as an orphan if unlinked)."""
+    still a file on disk (it counts as an orphan if unlinked). Decoded
+    `utf-8-sig`: PowerShell 5.1 writes a BOM on this fleet, and a BOM before
+    `---` would otherwise hide every frontmatter of the folder."""
     try:
-        with open(path, encoding="utf-8", errors="strict") as fh:
+        with open(path, encoding="utf-8-sig", errors="strict") as fh:
             first = fh.readline()
             if not first.startswith("---"):
                 return None
@@ -112,11 +127,24 @@ def frontmatter_name(path):
     return None
 
 
+def links_of_file(path):
+    """The fiche basenames ONE file links (Markdown + wikilinks). Used for the
+    single sub-index hop; a fiche that cannot be decoded contributes nothing
+    rather than failing the census — an unreadable sub-index is not a reason to
+    report every fiche behind it as an orphan."""
+    try:
+        with open(path, encoding="utf-8-sig", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return set()
+    return {b.lower() for b, _raw in links_in_index(text)}
+
+
 def census(directory):
     """Pure measurement. Returns a dict; raises OSError/UnicodeError when the
     instrument cannot read (the CLI maps that to exit 2)."""
     index_path = os.path.join(directory, "MEMORY.md")
-    with open(index_path, encoding="utf-8", errors="strict") as fh:
+    with open(index_path, encoding="utf-8-sig", errors="strict") as fh:
         index_text = fh.read()
     disk = sorted(
         n for n in os.listdir(directory)
@@ -128,7 +156,11 @@ def census(directory):
     for base, raw in refs:
         linked.setdefault(base.lower(), []).append(raw)
     disk_set = {n.lower(): n for n in disk}
-    orphans = [n for n in disk if n.lower() not in linked]
+    # A fiche MEMORY.md does not link by FILENAME may still be reachable three
+    # ways: by its frontmatter name (a [[name]] wikilink), or through a sub-index
+    # the file does link. `orphans` is what none of those reach -- the only
+    # number a thinning session may archive from.
+    not_linked = [n for n in disk if n.lower() not in linked]
     # Keep the raw target too: a dead wikilink must be reported AS WRITTEN
     # ([[ghost]] -> "ghost"), because the harness' [[name]] form links by NAME,
     # and appending ".md" to a name-only reference would invent a filename.
@@ -168,6 +200,21 @@ def census(directory):
         n for n, fm in names.items()
         if n.lower() not in linked and fm.lower() + ".md" in linked
     )
+    # ONE hop, and only over files MEMORY.md itself links: a sub-index linked by
+    # the index, whose own links are read. Two levels deep would make "orphan"
+    # unfalsifiable; none would make it 35x too high (ai-01, 2026-12-03).
+    indirect = set()
+    for base in linked:
+        if base in disk_set:
+            indirect |= links_of_file(os.path.join(directory, disk_set[base]))
+    name_only_set = set(name_only)
+    subindex_reachable = sorted(
+        n for n in not_linked if n not in name_only_set and n.lower() in indirect
+    )
+    sub_set = set(subindex_reachable)
+    orphans = [
+        n for n in not_linked if n not in name_only_set and n not in sub_set
+    ]
     return {
         "directory": os.path.abspath(directory),
         "index_chars": len(index_text),
@@ -176,7 +223,9 @@ def census(directory):
         "fiches_on_disk": len(disk),
         "linked_fiches": len([b for b in linked if b in disk_set]),
         "index_links": len(refs),
+        "not_linked_by_filename": not_linked,
         "orphans": orphans,
+        "orphans_subindex_reachable": subindex_reachable,
         "dead_links": dead,
         "duplicate_links": dict(duplicates),
         "case_mismatch": case_mismatch,
@@ -194,8 +243,14 @@ def render(res, target=None, list_orphans=False):
         L.append("target: %d chars -> %s (%+d)"
                  % (target, "OVER" if res["index_chars"] > target else "within",
                     res["index_chars"] - target))
-    L.append("fiches on disk: %d | linked from the index: %d | orphans: %d"
-             % (res["fiches_on_disk"], res["linked_fiches"], len(res["orphans"])))
+    L.append("fiches on disk: %d | linked by filename: %d | not linked by filename: %d"
+             % (res["fiches_on_disk"], res["linked_fiches"],
+                len(res["not_linked_by_filename"])))
+    L.append("  of which linked by frontmatter name: %d"
+             % len(res["linked_by_frontmatter_name_only"]))
+    L.append("  reachable only via a sub-index: %d  (a file MEMORY.md links links it; one hop)"
+             % len(res["orphans_subindex_reachable"]))
+    L.append("  linked from nowhere: %d" % len(res["orphans"]))
     L.append("index links: %d | dead links: %d | duplicated links: %d"
              % (res["index_links"], len(res["dead_links"]), len(res["duplicate_links"])))
     for label, key in (("dead link", "dead_links"),
@@ -209,7 +264,7 @@ def render(res, target=None, list_orphans=False):
     if list_orphans:
         for n in res["orphans"]:
             L.append("  orphan: %s" % n)
-    L.append("note: sub-folders (archive/) are not scanned; fiche bodies are never read.")
+    L.append("note: sub-folders (archive/) are not scanned; one sub-index hop; fiche bodies are never read.")
     return "\n".join(L)
 
 

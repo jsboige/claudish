@@ -2,14 +2,18 @@
 """Self-executing pins for memory-index-census.py (#1316, queue item 4).
 
 The instrument exists because a lane's own hand count of its memory index is
-not a measurement. These pins cover the four places such a count lies:
+not a measurement. These pins cover the five places such a count lies:
   * characters vs bytes (a French index counts its accents once);
-  * an ORPHAN is a file on disk that no index line links — including a fiche
-    linked only by its frontmatter `name:` through a wikilink;
+  * reachability is THREE classes, not one: a fiche linked only by its
+    frontmatter `name:` through a wikilink, a fiche reachable only through a
+    sub-index the index links (one hop), and a true orphan -- on ai-01 the
+    naive count was 35x too high, so the headline must exclude the first two;
   * a DEAD link is reported, never dropped (the harness treats `[[name]]` with
     no file as "worth writing later", so that set is expected to be non-empty);
   * an `archive/` sub-folder is NOT scanned: retired fiches are not orphans,
-    and counting them would make a thinning look like a regression.
+    and counting them would make a thinning look like a regression;
+  * a sub-index that MEMORY.md does NOT link grants no reachability: the hop
+    is earned by the index, not taken from any file that happens to be there.
 Plus the two exit-code contracts: a missing folder and a missing MEMORY.md are
 instrument failures (exit 2), never an empty census (exit 0).
 
@@ -62,12 +66,14 @@ def fiche(root, name, fm_name=None, body="body\n"):
 
 
 def build(root):
-    """One index, five fiches, one archived fiche, one sub-folder fiche:
+    """One index, six fiches, one sub-index, one archived fiche:
     - a.md      linked by Markdown
     - b.md      linked by wikilink [[b]]
-    - c.md      ORPHAN on disk, but its frontmatter name `c-name` IS wikilinked
-    - d.md      ORPHAN, never referenced
+    - c.md      NOT linked by filename, but its frontmatter name `c-name` IS wikilinked
+    - d.md      TRUE ORPHAN, never referenced
     - e.md      linked TWICE (Markdown + wikilink)
+    - f.md      TRUE ORPHAN by filename, reachable ONLY through index-topics.md
+    - index-topics.md  a sub-index MEMORY.md links
     - archive/old.md  retired: must not be counted at all
     - [[ghost]]  a dead wikilink, expected and reported
     - an external URL and a repo doc link: not fiches, never counted
@@ -79,6 +85,7 @@ def build(root):
         "- [[b]] — wikilink\n"
         "- [[c-name]] — links the fiche by its frontmatter name, not its filename\n"
         "- [E](e.md) and also [[e]] — linked twice\n"
+        "- [topics](index-topics.md) — a sub-index\n"
         "- [[ghost]] — no such file yet\n"
         "- [retired](archive/old.md) — archived, not scanned\n"
         "- [doc](docs/reference/ops-scripts.md) — not a memory fiche target here\n"
@@ -91,6 +98,9 @@ def build(root):
         fiche(root, n, fm_name=n[:-3])
     fiche(root, "c.md", fm_name="c-name")
     fiche(root, "d.md")  # no frontmatter at all: still a file on disk
+    fiche(root, "f.md")  # no frontmatter; reachable only via the sub-index
+    fiche(root, "index-topics.md", fm_name="index-topics",
+          body="- [F](f.md) — the only reference to f.md\n")
     os.mkdir(os.path.join(root, "archive"))
     fiche(root, os.path.join("archive", "old.md"), fm_name="old")
     return index
@@ -107,13 +117,20 @@ def test_chars_vs_bytes_and_counts():
               "chars=%d bytes=%d" % (res["index_chars"], res["index_bytes"]))
         check("lines counted by splitlines",
               res["index_lines"] == len(index.splitlines()))
-        check("disk fiches: 5 at top level, archive/ NOT scanned",
-              res["fiches_on_disk"] == 5, "got %d" % res["fiches_on_disk"])
-        check("orphans = files no link resolves to (c.md by name only, d.md never)",
-              res["orphans"] == ["c.md", "d.md"], repr(res["orphans"]))
-        check("linked-by-frontmatter-name is reported, not hidden",
+        check("disk fiches: 7 at top level, archive/ NOT scanned",
+              res["fiches_on_disk"] == 7, "got %d" % res["fiches_on_disk"])
+        check("not linked by filename = c.md (name only), d.md, f.md (sub-index)",
+              res["not_linked_by_filename"] == ["c.md", "d.md", "f.md"],
+              repr(res["not_linked_by_filename"]))
+        check("ORPHANS = what no route reaches: only d.md "
+              "(the name-only and sub-index cases are NOT orphans)",
+              res["orphans"] == ["d.md"], repr(res["orphans"]))
+        check("linked-by-frontmatter-name is reported, not hidden, and not an orphan",
               res["linked_by_frontmatter_name_only"] == ["c.md"],
               repr(res["linked_by_frontmatter_name_only"]))
+        check("reachable only via a sub-index is its own count (one hop)",
+              res["orphans_subindex_reachable"] == ["f.md"],
+              repr(res["orphans_subindex_reachable"]))
         check("dead links carry the reference AS WRITTEN ([[c-name]] names a fiche "
               "the index never loads by filename; [[ghost]] has no file)",
               res["dead_links"] == ["c-name", "ghost"], repr(res["dead_links"]))
@@ -190,6 +207,38 @@ def test_frontmatter_name_read_stops_at_the_fence():
               mic.frontmatter_name(q) is None)
 
 
+def test_subindex_hop_is_earned_by_the_index():
+    with tempfile.TemporaryDirectory() as tmp:
+        with open(os.path.join(tmp, "MEMORY.md"), "w", encoding="utf-8") as fh:
+            fh.write("- [A](a.md)\n")
+        fiche(tmp, "a.md", fm_name="a")
+        # loose-index.md links g.md, but MEMORY.md never links loose-index.md:
+        # the hop is EARNED by the index, not taken from any file lying around
+        fiche(tmp, "loose-index.md", fm_name="loose", body="- [G](g.md)\n")
+        fiche(tmp, "g.md")
+        res = mic.census(tmp)
+        check("a sub-index MEMORY.md does NOT link grants no reachability",
+              res["orphans_subindex_reachable"] == []
+              and "g.md" in res["orphans"],
+              "orphans=%r sub=%r" % (res["orphans"], res["orphans_subindex_reachable"]))
+
+
+def test_utf8_bom_does_not_hide_the_index_or_frontmatter():
+    # PowerShell 5.1 writes a BOM on this fleet (review, 2026-12-03).
+    with tempfile.TemporaryDirectory() as tmp:
+        index = "- [A](a.md)\n"
+        with open(os.path.join(tmp, "MEMORY.md"), "wb") as fh:
+            fh.write(b"\xef\xbb\xbf" + index.encode("utf-8"))
+        p = os.path.join(tmp, "a.md")
+        with open(p, "wb") as fh:
+            fh.write(b"\xef\xbb\xbf" + b"---\nname: a-name\n---\n\nbody\n")
+        res = mic.census(tmp)
+        check("a BOM on MEMORY.md is not counted as an index character",
+              res["index_chars"] == len(index), "chars=%d" % res["index_chars"])
+        check("a BOM on a fiche does not hide its frontmatter name",
+              mic.frontmatter_name(p) == "a-name", repr(mic.frontmatter_name(p)))
+
+
 def test_empty_index_is_a_valid_census():
     with tempfile.TemporaryDirectory() as tmp:
         with open(os.path.join(tmp, "MEMORY.md"), "w", encoding="utf-8") as fh:
@@ -210,19 +259,26 @@ def test_cli_json_and_exit_codes():
             payload = json.loads(r.stdout)
         except ValueError:
             payload = None
-        check("cli --json: parseable payload with the four headline numbers",
-              isinstance(payload, dict) and payload.get("fiches_on_disk") == 5
-              and len(payload.get("orphans", [])) == 2
+        check("cli --json: parseable payload with the headline numbers",
+              isinstance(payload, dict) and payload.get("fiches_on_disk") == 7
+              and len(payload.get("orphans", [])) == 1
+              and len(payload.get("orphans_subindex_reachable", [])) == 1
+              and len(payload.get("linked_by_frontmatter_name_only", [])) == 1
               and payload.get("index_chars", 0) > 0)
         r2 = run_child([sys.executable, _SCRIPT, tmp, "--target", "8000"], timeout=120)
         check("cli text: the target line says within/OVER without gating",
               r2.returncode == 0 and "target: 8000 chars ->" in r2.stdout,
               r2.stdout.splitlines()[2] if len(r2.stdout.splitlines()) > 2 else r2.stdout[:120])
+        check("cli text: the sub-index reachability line is printed, with its count",
+              "reachable only via a sub-index: 1" in r2.stdout, r2.stdout[:400])
         check("cli text: the not-scanned note is printed",
               "not scanned" in r2.stdout and "never read" in r2.stdout)
         r3 = run_child([sys.executable, _SCRIPT, tmp, "--list-orphans"], timeout=120)
-        check("cli --list-orphans prints the file names",
-              "orphan: d.md" in r3.stdout and "orphan: c.md" in r3.stdout)
+        check("cli --list-orphans prints the TRUE orphans only "
+              "(a name-only fiche and a sub-index-reachable one are not listed)",
+              "orphan: d.md" in r3.stdout
+              and "orphan: c.md" not in r3.stdout
+              and "orphan: f.md" not in r3.stdout, r3.stdout[:400])
 
         missing = os.path.join(tmp, "no-such-dir")
         r4 = run_child([sys.executable, _SCRIPT, missing], timeout=120)
@@ -251,6 +307,8 @@ if __name__ == "__main__":
                test_windows_case_link_is_not_an_orphan,
                test_case_mismatch_survives_an_uppercase_disk_name,
                test_frontmatter_name_read_stops_at_the_fence,
+               test_subindex_hop_is_earned_by_the_index,
+               test_utf8_bom_does_not_hide_the_index_or_frontmatter,
                test_empty_index_is_a_valid_census,
                test_cli_json_and_exit_codes,
                test_child_encoding_contract]:
