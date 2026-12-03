@@ -571,6 +571,44 @@ code; neither is live on any seat until **that seat's container is recreated**
 sidecar needs the new image). Until then, a `[Health]` grep returning nothing is
 **not** evidence that no heartbeat arrived.
 
+## 2026-12-03 — po-2028's seven flips: the hub's loop was never blocked, and the journal's silence was the absence of arrivals
+
+The table above now has a measured first row for a whole evening. Over
+`docker logs -t --since 18:50Z` on the hub (5 h 01, 154 030 lines, `54cbd9cc`,
+`RestartCount=0`) and po-2028's seven flips (20:32:55 … 22:31:05Z):
+
+- **The hub's own loop never crossed 1.93 s.** 24 `[EventLoop] lag=` lines ≥ 250 ms,
+  the largest **1930 ms at 20:34:44.081Z**, and it lands right after a
+  `[Request] … msgs=38` dump. The `/health` series agrees: hourly `max60sMs`
+  189–1567 ms, `blocked5mMs` ≤ 3.3 s, so a frozen loop — which would leave one
+  sample equal to the whole freeze — is **refuted by measurement**, not by
+  absence of evidence.
+- **The silences are real and longer than any block**: 63 gaps ≥ 4 s (15 ≥ 8 s,
+  max 16.67 s at 19:31:14Z). **Most of them sit at no flip at all** (19:14, 19:31,
+  19:35, 20:33–20:36, 20:51, 22:23, 22:27, 23:09…), and the 21:29:35Z flip has no
+  gap ≥ 4 s in the 15 min before it. A gap is necessary-but-not-sufficient for a
+  flip, never its cause.
+- **Nothing arrives during a gap, and arrivals burst at its end**: no
+  `[Health] hit` line and no `[Request]` line in the gap, then three arrivals
+  within 11 ms (e.g. 20:35:32.442/.451/.453). That is row 1 of the table —
+  *never arrived* — not row 4 (a drained backlog would show the probes that
+  never landed).
+- **A concurrent outbound stream kept running through the longest gap**: the
+  19:31:14→19:31:31Z silence ends on `[ResponsesSSE] EOF-WITHOUT-COMPLETION
+  model=gpt-6-luna … 46716ms` and `[ClientGone] … after 47555ms`, i.e. that
+  stream's own 46.7 s of provider-side events were being consumed by a live loop
+  while the hub logged nothing. Outbound provider traffic is not what stalls.
+
+Reading rule, now one instrument wide: **a silence of the hub's journal is not
+evidence of a hub stall — it is evidence that nothing reached the hub.** Before
+attributing a flip to the loop, read the hub's own gauges (`/health`
+`eventLoopMax60sMs` / `eventLoopBlockedMs5m`, `~/.claudish/eventloop-blocked.log`,
+`grep "\[EventLoop\] lag="` on the same window); if the loop is flat, the
+mechanism is on the path between the prober and the hub (host port forward,
+observer's own scheduling), never in the proxy. ⚠ And do not read the gap as an
+outage duration either — recovery's floor is 3 heartbeats + 60 s + a deep probe
+(§"A third transition…").
+
 ## 2026-11-26 — a provider 502 relayed by a LIVE hub was read as a hub death (#1213)
 
 **What happened.** On `myia-po-2028` (a relaying seat, container `claudish-proxy`),
