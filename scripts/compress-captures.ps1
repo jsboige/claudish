@@ -550,6 +550,48 @@ foreach ($day in $daysToArchive) {
                  else           { Get-CaptureArchiveName -Day $day -MachineTag $MachineTag }
   $archivePath = Join-Path $ArchiveDir $archiveLeaf
 
+  # #1355: an archive that already has an off-site copy is CLOSED. Appending
+  # this run's late files changes its size, and the #208 guard then reads this
+  # run's own earlier upload as another producer: the copy is refused, the loose
+  # file is deleted anyway, and the off-site archive lacks it for good (measured
+  # on the hub, captures-2026-11-30, 02/12). Late files therefore go to a fresh
+  # day PART: the canonical and its off-site copy stay byte-identical, and every
+  # downstream pass (probe, upload, manifest, retention, readers) already knows
+  # day parts (#1152 c). A destination is only trusted as "already off-site"
+  # when the drive is reachable to look at it -- AND only when it proves to be
+  # THIS archive's copy. The proof is the #389 deposit record: a manifest entry
+  # for this archive name whose recorded byte count equals the live destination.
+  # Anything else (no record, size divergence) is the #208 case of a name owned
+  # by another producer, and keeps its REFUSE untouched -- the local archive's
+  # own size is no proof, since KeepLocalDays may already have purged it.
+  if ($GDriveDir -and (Test-Path -LiteralPath $GDriveDir)) {
+    $offsiteDest = Join-Path $GDriveDir (Split-Path $archivePath -Leaf)
+    $ownCopy = $false
+    if (Test-Path -LiteralPath $offsiteDest) {
+      $lateManifest = Read-ShaManifest -Path (Get-ShaManifestPath -GDriveDir $GDriveDir -MachineTag $MachineTag)
+      $lateRec = $null
+      if ($lateManifest.Entries.ContainsKey($archiveLeaf)) { $lateRec = $lateManifest.Entries[$archiveLeaf] }
+      if ($lateRec -and [long]$lateRec.bytes -eq (Get-Item -LiteralPath $offsiteDest).Length) { $ownCopy = $true }
+    }
+    if ($ownCopy) {
+      $lateLeaf = $null
+      for ($mi = 0; $mi -lt 1440; $mi++) {
+        $slot = $nowUtc.AddMinutes($mi).ToString('HHmm')
+        $candidate = Get-CapturePartName -Day $day -SlotHHmm $slot -MachineTag $MachineTag
+        if (-not (Test-Path -LiteralPath (Join-Path $ArchiveDir $candidate)) -and
+            -not (Test-Path -LiteralPath (Join-Path $GDriveDir $candidate))) { $lateLeaf = $candidate; break }
+      }
+      if (-not $lateLeaf) {
+        $errors++
+        Log ("ERROR {0}: no free day-part slot (1440 taken locally and off-site) -> {1} loose file(s) KEPT for the next run" -f $day, $files.Count)
+        continue
+      }
+      Log ("LATE {0}: {1} already off-site -> {2} file(s) go to a fresh part {3} (an uploaded archive is never appended to, #1355)" -f $day, $archiveLeaf, $files.Count, $lateLeaf)
+      $archiveLeaf = $lateLeaf
+      $archivePath = Join-Path $ArchiveDir $lateLeaf
+    }
+  }
+
   if ($PSCmdlet.ShouldProcess("$($files.Count) files for $day", "7z archive -> $archivePath then purge loose after the off-site copy")) {
     # --- #741: probe the canonical BEFORE appending to it -------------------
     # The 27->28/10 night found a pack truncated the night before still sitting
@@ -616,6 +658,17 @@ foreach ($day in $daysToArchive) {
       $totalRaw += $rawBytes; $totalArch += $archBytes; $totalFiles += $files.Count
 
       # --- off-site backup (Google Drive Desktop mount, plain file copy) ------
+      # #1355: what the loose purge below may assume. 'confirmed' = this run
+      # deposited, or found idempotent, the very bytes the archive holds.
+      # 'deferred' = the Drive is not configured or not mounted; the local
+      # archive is then the day's home and the re-upload pass ships it later.
+      # 'failed' = a refuse, a size or SHA mismatch, or a copy error: the only
+      # copy is local, so no loose file may be deleted. Failed is the default
+      # whenever the Drive is configured, so a path that does not explicitly
+      # confirm keeps the loose files.
+      $offsiteState = 'none'
+      if ($GDriveDir) { $offsiteState = 'failed' }
+      $offsiteWhy = 'off-site not confirmed'
       # Non-fatal: if the Drive isn't mounted (laptop offline, G: missing) or
       # the copy fails, we log a WARN and continue. The local archive already
       # exists (verified), so we never lose data — only the off-site copy is
@@ -637,8 +690,12 @@ foreach ($day in $daysToArchive) {
           $verdict = Get-OffsiteWriteVerdict -DestExists ([bool]$destItem) -DestBytes $destBytes -LocalBytes $archBytes
           if ($verdict.Action -eq 'refuse') {
             $errors++
+            $offsiteState = 'failed'
+            $offsiteWhy = 'off-site refused (destination owned by another producer)'
             Log ("REFUSE {0}: off-site {1} -> local kept, purge will skip, NOT overwritten" -f $day, $verdict.Reason)
           } elseif ($verdict.Action -eq 'idempotent') {
+            $offsiteState = 'confirmed'
+            $offsiteWhy = 'off-site already current'
             Log ("GDRIVE {0}: already current ({1} bytes), idempotent - no copy needed" -f $day, $archBytes)
             Set-OffSiteMarker $offSiteMarker $GDriveDir
           } else {
@@ -656,6 +713,8 @@ foreach ($day in $daysToArchive) {
                 $shaDest   = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash
                 if ($shaLocal -ne $shaDest) {
                   $errors++
+                  $offsiteState = 'failed'
+                  $offsiteWhy = 'off-site copy SHA mismatch'
                   Log ("WARN  {0}: GDrive copy SHA mismatch after size-equal copy (local {1}.. vs dest {2}..) -> local kept, retry next run" -f $day, $shaLocal.Substring(0,8), $shaDest.Substring(0,8))
                 } else {
                   $manifestPath = Get-ShaManifestPath -GDriveDir $GDriveDir -MachineTag $MachineTag
@@ -665,17 +724,25 @@ foreach ($day in $daysToArchive) {
                            -Extra @{ source = 'deposit' }
                   Log ("GDRIVE {0}: uploaded ({1:N1} MB, sha256 {2}.. recorded)" -f $day, ($archBytes/1MB), $shaDest.Substring(0,8))
                   Set-OffSiteMarker $offSiteMarker $GDriveDir
+                  $offsiteState = 'confirmed'
+                  $offsiteWhy = 'off-site copy uploaded and hash-confirmed'
                 }
               } else {
                 $errors++
+                $offsiteState = 'failed'
+                $offsiteWhy = 'off-site copy size mismatch'
                 Log ("WARN  {0}: GDrive copy size mismatch -> local kept, retry next run" -f $day)
               }
             } catch {
               $errors++
+              $offsiteState = 'failed'
+              $offsiteWhy = 'off-site copy failed'
               Log ("WARN  {0}: GDrive copy failed: {1} -> local kept, retry next run" -f $day, $_.Exception.Message)
             }
           }
         } else {
+          $offsiteState = 'deferred'
+          $offsiteWhy = 'off-site deferred (Drive not mounted; the re-upload pass ships the local archive once it is back)'
           Log ("WARN  GDriveDir not mounted ({0}) -> off-site deferred, local kept" -f $GDriveDir)
         }
       }
@@ -685,19 +752,33 @@ foreach ($day in $daysToArchive) {
       # archive already holds -- and it now runs after the upload, so a file it
       # cannot delete stops nothing that matters. Tolerance is per FILE, not per
       # run: a single held req-*.json used to abort the whole night's work for
-      # that day. Held files stay loose; the next run re-packs them into the
-      # same (valid) archive -- `7z a` deduplicates -- and tries again. Kept
-      # silent in $errors on purpose: it is self-healing, and a held file is a
-      # concurrent reader's presence, not a failed archive.
-      $looseHeld = 0
-      foreach ($f in $files) {
-        try { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop }
-        catch { $looseHeld++ }
-      }
-      if ($looseHeld -gt 0) {
-        Log ("WARN  {0}: {1} loose file(s) held open -> kept (archive verified, nothing lost), retried next run" -f $day, $looseHeld)
+      # that day. Held files stay loose; the next run packs them into a fresh
+      # part (see #1355 above) and tries again. Kept silent in $errors on
+      # purpose: it is self-healing, and a held file is a concurrent reader's
+      # presence, not a failed archive.
+      #
+      # #1355: a verified LOCAL archive is not an off-site copy. After a refuse,
+      # a size or SHA mismatch, or a copy error, the loose file's only copy is
+      # local, so nothing is deleted and the journal says exactly that. The
+      # deferred case (Drive not configured or not mounted) keeps its
+      # long-standing meaning: the local archive is the day's home and the
+      # re-upload pass will ship it, so the loose files are still reclaimed.
+      if ($offsiteState -eq 'failed') {
+        Log ("LOOSE {0}: {1} loose file(s) KEPT - {2}; the archive is verified locally, but its only copy is local, so the purge waits for a confirmed off-site copy (#1355)" -f $day, $files.Count, $offsiteWhy)
       } else {
-        Log ("LOOSE {0}: {1} file(s) deleted (archive verified, off-site pass done)" -f $day, $files.Count)
+        $looseHeld = 0
+        foreach ($f in $files) {
+          try { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop }
+          catch { $looseHeld++ }
+        }
+        if ($looseHeld -gt 0) {
+          Log ("WARN  {0}: {1} loose file(s) held open -> kept (archive verified, nothing lost), retried next run" -f $day, $looseHeld)
+        } else {
+          $label = 'no off-site configured'
+          if ($offsiteState -eq 'confirmed') { $label = 'off-site copy confirmed' }
+          elseif ($offsiteState -eq 'deferred') { $label = "off-site DEFERRED, local archive is the day's home until the re-upload pass ships it" }
+          Log ("LOOSE {0}: {1} file(s) deleted (archive verified, {2})" -f $day, $files.Count, $label)
+        }
       }
     } else {
       $errors++

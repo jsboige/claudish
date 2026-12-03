@@ -1342,6 +1342,75 @@ exit /b 0
         } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
     }
 
+    It 'a late file for an already-uploaded day goes to a fresh part, never into the uploaded archive (#1355)' {
+        # Measured hub shape (compaction.log, 01-02/12): a 0.6 MB capture held on
+        # night N was re-packed on night N+1 into an archive already uploaded. The
+        # append changed its size, #208 refused the copy (dest 1917758431 vs this
+        # run 1917892135), and the loose file was deleted all the same -- the
+        # off-site archive lacks it for good and the day can never be purged.
+        # Post-fix: the uploaded archive stays byte-identical to its off-site
+        # copy, the late file gets its own part with an off-site copy, and the
+        # loose file is reclaimed only once that copy is confirmed.
+        $tmp = New-ProbeSandbox
+        $prevFake = $script:Fake7z
+        try {
+            $cap = Join-Path $tmp 'cap'; $gd = Join-Path $tmp 'gd'
+            # An append-capable fake: a second add on an existing archive GROWS
+            # it, which is exactly what made the hub refuse its own earlier
+            # upload. The shared fake writes a constant 6 bytes and cannot.
+            $lateFake = Join-Path $script:FakeRoot 'fake7z-append.bat'
+            [System.IO.File]::WriteAllText($lateFake, @'
+@echo off
+setlocal
+set "MODE=%~1"
+set "TARGET="
+for %%F in (%*) do if /i "%%~xF"==".7z" set "TARGET=%%~fF"
+if /i "%MODE%"=="a" goto add
+if /i "%MODE%"=="t" goto test
+exit /b 1
+:add
+if not defined TARGET exit /b 1
+if exist "%TARGET%" (echo late>> "%TARGET%") else (echo fake> "%TARGET%")
+exit /b 0
+:test
+if not defined TARGET exit /b 2
+if not exist "%TARGET%" exit /b 2
+exit /b 0
+'@, (New-Object System.Text.ASCIIEncoding))
+            $script:Fake7z = $lateFake
+            $day = Add-LooseCapture -CaptureDir $cap -DaysBack 1
+            $late = Join-Path $cap "req-1-2-$($day)T00-00-00.json"
+            [System.IO.File]::WriteAllText($late, 'late')
+            $held = [System.IO.File]::Open($late, [System.IO.FileMode]::Open,
+                        [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+            try {
+                Invoke-CompactionRun -CaptureDir $cap -GDriveDir $gd
+                $LASTEXITCODE | Should -Be 0
+                Test-Path -LiteralPath $late | Should -BeTrue       # held on night N
+            } finally { $held.Dispose() }
+            $canonical = Join-Path $gd "captures-$($day)-testbox.7z"
+            $sizeBefore = (Get-Item -LiteralPath $canonical).Length
+            $sizeBefore | Should -Be 6
+
+            Invoke-CompactionRun -CaptureDir $cap -GDriveDir $gd
+            $log = Get-Content (Join-Path $cap 'compaction.log') -Raw
+            $LASTEXITCODE | Should -Be 0
+            $log | Should -Not -Match 'REFUSE'
+            $log | Should -Match ("LATE {0}:" -f $day)
+            # The uploaded archive was not touched by the second run...
+            (Get-Item -LiteralPath $canonical).Length | Should -Be $sizeBefore
+            # ...the late file sits in its own part, with an off-site copy...
+            $parts = @(Get-ChildItem -LiteralPath $gd -Filter "captures-$($day)-p*-testbox.7z" -File)
+            $parts.Count | Should -Be 1
+            $parts[0].Length | Should -Be 6
+            # ...and the loose file is reclaimed only now.
+            Test-Path -LiteralPath $late | Should -BeFalse
+        } finally {
+            $script:Fake7z = $prevFake
+            Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     It 'wiring: the pre-pack probe sits BEFORE the pack, and the loose purge AFTER the off-site copy' {
         $text = Get-Content -LiteralPath $script:ScriptPath -Raw
         $probe = $text.IndexOf('canonical archive fails 7z t')
@@ -1605,9 +1674,12 @@ exit /b 0
 
     It 'wiring: the sha-deposit consult (Get-ShaManifestPath) exists at every site that needs it' {
         $text = Get-Content -LiteralPath $script:ScriptPath -Raw
-        # 2 deposits (fresh + re-upload) + 2 readers (the nightly re-check, and the
-        # #418 quarantine purge, which reuses the deposit record as its proof).
-        @([regex]::Matches($text, 'Get-ShaManifestPath')).Count | Should -Be 4
+        # 2 deposits (fresh + re-upload) + 3 readers: the nightly re-check, the
+        # #418 quarantine purge (deposit record as its proof), and the #1355
+        # late-file routing (the deposit record is what proves an off-site copy
+        # is THIS archive's own, so the late file gets a fresh part instead of
+        # a REFUSE against our own upload).
+        @([regex]::Matches($text, 'Get-ShaManifestPath')).Count | Should -Be 5
     }
 
     It 'wiring: BOTH deposit sites declare source=deposit (#872)' {
