@@ -627,6 +627,26 @@ export class ComposedHandler implements ModelHandler {
     return this.explicitAdapter || this.resolvedDialect;
   }
 
+  /**
+   * Whether one history `thinking` block must survive the composed strip.
+   *
+   * TWO objects can own a model's thinking rules, and both are consulted: the
+   * supplementary dialect (`modelAdapter`, set when a catalog vendor or an
+   * explicit `dialect` resolved one) and the format/dialect that built the
+   * payload (`getAdapter()`). Same candidate pair `prepareRequest` walks.
+   * Either answering true keeps the block; default on both is false (strip).
+   */
+  private preserveHistoryThinkingBlock(block: unknown): boolean {
+    const sources: BaseModelAdapter[] = [];
+    if (this.modelAdapter) sources.push(this.modelAdapter);
+    const adapter = this.getAdapter();
+    if (adapter !== this.modelAdapter) sources.push(adapter);
+    for (const source of sources) {
+      if (source.preserveThinkingBlock(block)) return true;
+    }
+    return false;
+  }
+
   /** Model context window — model adapter wins over provider adapter */
   private getModelContextWindow(): number {
     return this.modelAdapter?.getContextWindow() ?? this.getAdapter().getContextWindow();
@@ -1412,8 +1432,47 @@ export class ComposedHandler implements ModelHandler {
 
     // 3. Convert messages and tools
     let messages = adapter.convertMessages(claudeRequest, filterIdentity);
+    // A history `thinking` block is meaningless, or corrupting, to every
+    // composed provider (#597, #324 B1): the signature is Anthropic's, or a
+    // foreign model's, and the backend never issued it. Main has stripped them
+    // here since the fork; v14 lost the block in the R1 sync merge (#1362),
+    // and stripReasoningContent's docblock still refers to it. One block can
+    // be exempted, per block, by a dialect that vouches for it
+    // (MiniMaxModelDialect, #324 B1); the carried marker is never one of them.
+    //
+    // Copy-on-write: a message whose blocks are all kept keeps its ORIGINAL
+    // object, and a strip builds a new message instead of mutating the one the
+    // client handed us — the history object must survive untouched (AC-W3).
+    {
+      let stripped = 0;
+      let preserved = 0;
+      messages = messages.map((msg: any) => {
+        if (!msg || msg.role !== "assistant" || !Array.isArray(msg.content)) return msg;
+        const kept = msg.content.filter((block: any) => {
+          if (block?.type !== "thinking") return true;
+          if (this.preserveHistoryThinkingBlock(block)) {
+            preserved++;
+            return true;
+          }
+          return false;
+        });
+        if (kept.length === msg.content.length) return msg;
+        stripped += msg.content.length - kept.length;
+        return { ...msg, content: kept };
+      });
+      if (stripped > 0) {
+        log(
+          `[ComposedHandler] Stripped ${stripped} thinking block(s) from message history for ${this.provider.displayName}`
+        );
+      }
+      if (preserved > 0) {
+        log(
+          `[ComposedHandler] Preserved ${preserved} own thinking block(s) in history for ${this.provider.displayName} (dialect exempted them from the strip)`
+        );
+      }
+    }
     // Strict-schema backends reject unknown fields. Must happen HERE, on the
-    // converted messages — the thinking-block strip further down cannot reach
+    // converted messages — the thinking-block strip just above cannot reach
     // `reasoning_content`; see stripReasoningContent's docblock.
     if (this.options.omitReasoningContent) {
       const dropped = stripReasoningContent(messages);

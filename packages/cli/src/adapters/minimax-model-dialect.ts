@@ -8,6 +8,7 @@
  * - Vision: not supported — supportsVision() returns false so ComposedHandler strips images
  */
 
+import { isHex64Signature } from "../handlers/shared/thinking-signature.js";
 import { log } from "../logger.js";
 import { type AdapterResult, BaseAPIFormat, matchesModelFamily } from "./base-api-format.js";
 import { lookupModel } from "./model-catalog.js";
@@ -137,6 +138,37 @@ export class MiniMaxModelDialect extends BaseAPIFormat {
    */
   override shouldFilterThinking(): boolean {
     return true;
+  }
+
+  /**
+   * #324 B1 — the inbound half of the MiniMax thinking chain.
+   *
+   * ComposedHandler strips history `thinking` blocks on every composed wire
+   * (#1362). M3 only restarts thinking on a tool-continuation turn when the
+   * preceding assistant turn carries its preserved block (#295 T4a/T4c), so
+   * stripping MiniMax's OWN block makes the model fall back to the mute T4a
+   * shape on every continuation. The discriminant is the shape MiniMax signs
+   * with, from the production fixtures, never a guess: a 64-hex SHA-256 digest
+   * (M3's implicit signature is literally the digest of the empty string), or
+   * no signature at all (M2.5 turns 2-3). An Anthropic signature is a long
+   * opaque base64 blob and matches neither, so a foreign block carried in by a
+   * session that switched provider stays stripped.
+   *
+   * Unconditional, unlike main's policy-dependent override: this branch has no
+   * `CLAUDISH_MINIMAX_THINKING` (that knob and its emit-side sibling are
+   * #295/#324 landing debt, tracked apart from #1362), and `shouldFilterThinking`
+   * above already filters every MiniMax thinking block at emit, so under
+   * nominal operation nothing of the model's own reaches the client to be
+   * echoed back. This exemption therefore matters for history served by a node
+   * that DID pass the block through, and preserves it there.
+   *
+   * Never the carried marker: `claudish-carried:v1:…` is neither unsigned nor
+   * 64-hex lowercase, so a carried block is always stripped here.
+   */
+  override preserveThinkingBlock(block: unknown): boolean {
+    const sig = (block as { signature?: unknown } | null)?.signature;
+    if (typeof sig !== "string" || sig === "") return true; // M2.5 unsigned shape
+    return isHex64Signature(sig);
   }
 
   shouldHandle(modelId: string): boolean {

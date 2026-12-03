@@ -14,6 +14,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
 import { AnthropicAPIFormat } from "../adapters/anthropic-api-format.js";
+import { MiniMaxModelDialect } from "../adapters/minimax-model-dialect.js";
 import type { ProviderTransport } from "../providers/transport/types.js";
 import { ComposedHandler } from "./composed-handler.js";
 
@@ -243,10 +244,20 @@ function upstreamPlainText(): Response {
 
 /** Drive ONE payload through a fresh ComposedHandler with the M3-signature
  *  upstream (turn-1 shape) or a plain answer (turn-2 shape), capturing every
- *  upstream REQUEST body the stubbed fetch received. */
+ *  upstream REQUEST body the stubbed fetch received.
+ *
+ *  The MiniMax dialect is composed EXPLICITLY (#1362). These are the inbound
+ *  rows of the #324 B1 chain, and the history strip consults
+ *  `preserveThinkingBlock()` on the dialect — which v14 never picks by model
+ *  NAME (a catalog connection's `vendor: "minimax"` supplies it in production).
+ *  Without it the composition carries `AnthropicAPIFormat` alone, the unsigned
+ *  block below is foreign to everything in it, and the strip removes it. The
+ *  emit-side harness (`run`) is left as it was: it measures the parser, not
+ *  the strip. */
 async function runCaptured(payload: any, upstream: () => Response): Promise<any[]> {
   const handler = new ComposedHandler(makeTransport(), MODEL, MODEL, 8472, {
     adapter: new AnthropicAPIFormat(MODEL),
+    dialect: new MiniMaxModelDialect(MODEL, "anthropic-sse"),
   });
   const upstreamBodies: any[] = [];
   const app = new Hono();
@@ -334,7 +345,12 @@ describe("forced history round-trip: the echoed M3 block reaches the upstream (#
   // signature, the cascade-switch shape — Opus session fell to a MiniMax
   // step) is still removed, while M3's own block in the same history
   // survives. Signature shape is the discriminant, not blanket preservation.
-  test.skip("a foreign Anthropic-signed block in the same history is still stripped under forced", async () => {
+  //
+  // Re-enabled on v14 by #1362 (the history strip is back). The variable is
+  // still set as main sets it, but nothing on this branch reads it: the row
+  // holds under every value, because MiniMaxModelDialect.preserveThinkingBlock
+  // exempts the model's own shape unconditionally here.
+  test("a foreign Anthropic-signed block in the same history is still stripped under forced", async () => {
     process.env.CLAUDISH_MINIMAX_THINKING = "forced";
     const history: any = {
       model: MODEL,

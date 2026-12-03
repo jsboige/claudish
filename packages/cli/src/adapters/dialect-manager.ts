@@ -61,3 +61,15 @@ export function resolveModelDialect(modelId: string, wireFormat?: StreamFormat):
   }
   return new DefaultAPIFormat(modelId, wireFormat);
 }
+
+/**
+ * Every dialect `resolveModelDialect` can pick from, constructed for
+ * inspection. Exists for the census in
+ * `handlers/shared/thinking-signature-wires.test.ts` (AC-W1): a hard-coded
+ * list there would drift from the registry, and this list is private. Passes
+ * `wireFormat` through exactly as the resolver does; `shouldHandle` is not
+ * consulted, so the model id is irrelevant.
+ */
+export function registeredDialects(modelId = "probe", wireFormat?: StreamFormat): BaseAPIFormat[] {
+  return DIALECT_FACTORIES.map((make) => make(modelId, wireFormat));
+}
