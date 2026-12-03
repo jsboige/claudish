@@ -299,6 +299,74 @@ export function setVisionAuthPolicy(policy: VisionAuthPolicy): void {
 }
 
 /**
+ * Substituted when stripping images leaves a message with zero content parts
+ * (e.g. a PDF-read tool_result message whose only siblings were images).
+ * Providers reject empty-content messages — Z.AI answers HTTP 400 code 1213
+ * "The prompt parameter was not received normally", which the client then
+ * retries into the same wall. The placeholder keeps the turn structure and
+ * tells the model an image existed.
+ *
+ * Both texts name the PROXY's decision, not a property of the model: the
+ * verdict comes from the catalog's `supportsVision` flag, which #222 measured
+ * wrong for a vision model (glm-4.6v stripped on the hub). "This model does not
+ * support image input" would state that verdict as a fact about the model —
+ * exactly the claim #222 refutes. No instruction either (doctrine 2026-08-23).
+ *
+ * Ported from main with `strippedMediaNotice` and
+ * `stripImageBlocksFromMessages` below (#1360): v14's inline loops dropped
+ * every part silently, without the notice, and left an empty string where
+ * this placeholder belongs.
+ */
+export const STRIPPED_IMAGE_PLACEHOLDER =
+  "[An image was present in the original request but was removed by the proxy: this model is not flagged as accepting image input.]";
+
+/**
+ * Factual removal notice appended when stripped parts had surviving siblings.
+ * States the fact (count, actor, reason) — never instructions (doctrine 2026-08-23).
+ */
+export function strippedMediaNotice(count: number): string {
+  const subject = count === 1 ? "1 image/document part was" : `${count} image/document parts were`;
+  return `[${subject} present in this message but removed by the proxy: this model is not flagged as accepting image input.]`;
+}
+
+/**
+ * Remove all parts of the given types from every message's content array
+ * (in place), collapsing single-text messages to plain strings and
+ * substituting STRIPPED_IMAGE_PLACEHOLDER when nothing remains.
+ *
+ * A message that keeps other content after the strip gets a
+ * strippedMediaNotice() text part appended — removal must be announced, not
+ * silent (#222: [text, image] collapsed to bare text and vision agents
+ * answered blind with zero signal). Ported with the non-vision call site
+ * below (#1360): v14's inline loops dropped every part silently, without
+ * the notice and without the placeholder.
+ */
+export function stripImageBlocksFromMessages(messages: any[], partTypes: string[]): void {
+  for (const msg of messages) {
+    if (Array.isArray(msg.content)) {
+      const kept: any[] = [];
+      let strippedCount = 0;
+      for (const part of msg.content) {
+        if (partTypes.includes(part.type)) {
+          strippedCount++;
+        } else {
+          kept.push(part);
+        }
+      }
+      if (strippedCount > 0 && kept.length > 0) {
+        kept.push({ type: "text", text: strippedMediaNotice(strippedCount) });
+      }
+      msg.content = kept;
+      if (msg.content.length === 1 && msg.content[0].type === "text") {
+        msg.content = msg.content[0].text;
+      } else if (msg.content.length === 0) {
+        msg.content = STRIPPED_IMAGE_PLACEHOLDER;
+      }
+    }
+  }
+}
+
+/**
  * #289 — the proxy's own key never leaves for api.anthropic.com, whichever
  * path carries the credential. The vision fallback used to forward the
  * inbound `x-api-key` verbatim to the image-description call; a client that
@@ -1484,34 +1552,11 @@ export class ComposedHandler implements ModelHandler {
           }
           log(`[ComposedHandler] Vision proxy described ${descriptions.length} image(s)`);
           // Strip any remaining Anthropic-format image/document blocks
-          for (const msg of messages) {
-            if (Array.isArray(msg.content)) {
-              msg.content = msg.content.filter(
-                (part: any) => part.type !== "image" && part.type !== "document"
-              );
-              if (msg.content.length === 1 && msg.content[0].type === "text") {
-                msg.content = msg.content[0].text;
-              } else if (msg.content.length === 0) {
-                msg.content = "";
-              }
-            }
-          }
+          stripImageBlocksFromMessages(messages, ["image", "document"]);
         } else {
           // Vision proxy failed or not applicable — strip all unsupported image/document blocks
           log("[ComposedHandler] Stripping image/document blocks (vision not supported)");
-          for (const msg of messages) {
-            if (Array.isArray(msg.content)) {
-              msg.content = msg.content.filter(
-                (part: any) =>
-                  part.type !== "image_url" && part.type !== "image" && part.type !== "document"
-              );
-              if (msg.content.length === 1 && msg.content[0].type === "text") {
-                msg.content = msg.content[0].text;
-              } else if (msg.content.length === 0) {
-                msg.content = "";
-              }
-            }
-          }
+          stripImageBlocksFromMessages(messages, ["image_url", "image", "document"]);
         }
       }
     }
