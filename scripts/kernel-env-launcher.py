@@ -21,6 +21,14 @@ Usage in `kernel.json` (`argv`):
      "--", "-f", "{connection_file}"]
 
 Everything after `--` is passed unchanged to `-m ipykernel_launcher`.
+
+Installation: copy this file next to the kernelspec that uses it (the
+`kernel.json` directory under the Jupyter kernels path), and point `kernel.json`
+at that installed copy. The kernelspec then travels with its launcher.
+
+That installed copy does NOT follow fixes made in this repository: the copy in
+the kernelspec directory is the one that runs. Recopy it after every change to
+this script — otherwise the kernelspec keeps executing the older behaviour.
 """
 
 import os
