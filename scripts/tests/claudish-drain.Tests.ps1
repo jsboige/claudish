@@ -2711,6 +2711,69 @@ Describe 'Invoke-ClaudishDrainedRestart - an elective restart defers above its c
     }
 }
 
+Describe 'Invoke-ClaudishDrainedRestart - the wait is bounded by WALL time, not by a poll count (#1310 point 2)' {
+    BeforeAll {
+        $script:OrigHealthProbe1310 = (Get-Command Get-ClaudishProxyHealth).ScriptBlock
+        $script:ProbeCalls1310 = 0
+        function Get-ClaudishProxyHealth {
+            param([string]$Url = $ProxyUrl)
+            # #1310 point 2 - a SLOW door. On a real seat a blackholed door
+            # costs up to 5 s per read (measured on po-2023: two blackholed
+            # doors = 10 068 ms per read). Here every read costs 2 s, so the
+            # poll count UNDER-counts the wall time: the old loop runs
+            # MaxWait/PollSec polls whatever each read costs.
+            $script:ProbeCalls1310++
+            Start-Sleep -Milliseconds 2000
+            # The count GROWS, so the quietest-moment target is never reached
+            # and the wait can only end on the budget or on the clock.
+            $v = 11 + $script:ProbeCalls1310
+            return [pscustomobject]@{ ActiveStreams = $v; PendingRequests = 0; Status = 'ok' }
+        }
+        function Reset-DrainFixture1310 {
+            Reset-DrainFixture
+            [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), "claudish-proxy running", (New-Object System.Text.ASCIIEncoding))
+            $script:ProbeCalls1310 = 0
+            # A probe home without base-url.txt (#1295): the seat's real door
+            # list never steers the order, one stub value is one read.
+            $script:ProbeHome1310 = Join-Path $script:ShimDir 'probe-home-1310'
+            $null = New-Item -ItemType Directory -Force -Path $script:ProbeHome1310
+        }
+    }
+    AfterAll {
+        Set-Item -Path Function:\Get-ClaudishProxyHealth -Value $script:OrigHealthProbe1310
+    }
+
+    It 'a slow door cannot stretch the wait past the budget: the clock ends it, not the poll count (pin)' {
+        Reset-DrainFixture1310
+
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1310-wall' -ProbeClaudishHome $script:ProbeHome1310 -Url 'http://127.0.0.1:1' -MaxWait 8 -ObserveSec 4 -RelaxSec 4 -PollSec 1 -MaxCut 10
+        $sw.Stop()
+
+        $r | Should -BeFalse
+        Get-CallsText | Should -Not -Match '(?m)^(?!port )\S'   # reads only: nothing was restarted
+        $log = Get-DrainLogText
+        # THE PIN: the nominal poll budget was NOT exhausted - the clock ended
+        # the wait. On the unfixed code the loop runs MaxWait/PollSec polls
+        # whatever each read costs, so Waited reaches the budget (8s) here.
+        $script:DrainDeferral.Waited | Should -BeLessThan 8
+        $log | Should -Match 'wall-clock budget reached at \d+s \(\d+ nominal poll\(s\) of 8\)'
+        $log | Should -Match 'RESTART DEFERRED \(pin-1310-wall\): waited \d+s, \d+ stream\(s\) in flight - above the cap of 10'
+        $log | Should -Match 'nothing restarted \(quietest seen: 12\) \(wall \d+s\)'
+        $log | Should -Match 'OUTCOME deferred \(pin-1310-wall: would cut \d+ client\(s\), cap 10 - nothing restarted\)'
+        # The wall clock bounded the wait: the budget plus one poll plus one
+        # read timeout. The unfixed loop needs 8 polls x (1 s + 2 s) = 24 s.
+        $sw.Elapsed.TotalSeconds | Should -BeLessThan 20
+        # POSITIVE CONTROL: the slow door was really exercised. Without this
+        # the elapsed assertion above would pass on a machine that never paid
+        # the read cost - the pin would be green on the unfixed code too.
+        $script:ProbeCalls1310 | Should -BeGreaterThan 2
+        $sw.Elapsed.TotalSeconds | Should -BeGreaterThan 10
+        $script:DrainDeferral.Quietest | Should -Be 12
+        $script:DrainDeferral.Cap | Should -Be 10
+    }
+}
+
 Describe 'Get-ProactiveMaxCut (#1291: the cap, from CLAUDISH_PROACTIVE_MAX_CUT)' {
     It 'unset or blank: the default, said as default' {
         (Get-ProactiveMaxCut).Value | Should -Be 10
