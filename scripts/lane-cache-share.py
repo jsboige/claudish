@@ -16,6 +16,17 @@ one response is `message_start.usage` updated by the terminal
 and its cache share is `cache_read / prompt`. A response whose prompt is 0
 (an aborted stream, an error body) is not counted.
 
+THE LANE KEY
+------------
+`<lane>` in the capture name is `<wire-format>-<served-model>` (`openai-deepseek-flash`,
+`anthropic-MiniMax-M3.1-Flash`, `responses-gpt-6-luna`, `native-claude-opus-5-5`), and a
+report line is keyed by that WHOLE suffix. `--lane` is an unanchored regex search over
+it, so `--lane gpt-6.1-sol` finds `responses-gpt-6.1-sol`; but a reader that reuses
+`RESP`'s last group to aggregate PER MODEL, or looks a model up by its bare name, gets
+nothing and no error (04/12: two cost blocks skipped silently that way). Group by the
+model alone by splitting the suffix on its first `-`. Peak/off-peak tariff arithmetic
+is `hourly-profile.py --band`, whose bands are half-open `[start, end)` in UTC hours.
+
 Never prints prompt or tool content — lane names and numbers only. Reads the
 directory with os.scandir (no sorted listing, no glob): the capture directory
 holds hundreds of thousands of files.
