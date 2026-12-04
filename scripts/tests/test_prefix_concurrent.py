@@ -489,3 +489,166 @@ def test_a_session_without_an_envelope_machine_is_not_the_unattributed_count():
                 if r["group"]["kind"] == "machine"}
     assert machines == {"(no-machine)"}, machines
     assert "(unattributed)" not in machines
+
+
+# --- the engine view -------------------------------------------------------
+# The capture is ALWAYS pre-strip: the proxy strips the client's billing line
+# on the non-native lanes, AFTER the capture. So the hub plane carries the
+# line, with its per-request `cch=` token, and that token cuts the common
+# prefix inside that line. The engine view recomputes
+# the figures on what the provider receives.
+
+BILLING_A = ("You are Claude Code.\n"
+             "x-anthropic-billing-header: cc_version=2.1.258; cc_entrypoint=cli; cch=AAAA;\n"
+             + "the shared system prompt tail of this fleet. " * 40)
+BILLING_B = BILLING_A.replace("cch=AAAA;", "cch=BBBB;")
+# A line the proxy's regex does NOT match: the pattern wants `cc_version=`
+# right after the colon, so this one survives the strip upstream too.
+BILLING_ODD = "x-anthropic-billing-header: cch=CCCC;"
+
+
+def _resp(counter, label, ts="2026-12-03T22-00-00-000Z", model="claude-sonnet-5-5"):
+    """One response capture NAME - the lane is read from it, never from a body."""
+    return "resp-1-r%d-%s-%s-%s.sse" % (counter, ts, label, model)
+
+
+def _args(td, **kw):
+    base = dict(dir=td, since=None, until=None, slice_seconds=60, workers=2,
+                body_sample_rate=1.0, seed="pin", representative="all")
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+def test_the_engine_view_strips_exactly_what_the_proxy_strips():
+    # Guard: the proxy's OWN regex (billing-header-strip.ts). The strip starts
+    # at `cc_version=` and runs to the end of the line, so the per-request
+    # `cch=` token leaves with the build marker.
+    out = pc.strip_billing_header(BILLING_A)
+    assert "x-anthropic-billing-header" not in out
+    assert "cc_version" not in out
+    assert "the shared system prompt tail of this fleet." in out
+    # The array form: only a `text` block carrying a string is touched.
+    blocks = [{"type": "text", "text": BILLING_A},
+              {"type": "text", "text": BILLING_ODD},
+              {"type": "image", "source": {}}]
+    stripped = pc.strip_billing_header(blocks)
+    assert "billing-header" not in stripped[0]["text"]
+    # A line the proxy does not match is not matched here either.
+    assert stripped[1]["text"] == BILLING_ODD
+    assert stripped[2] == {"type": "image", "source": {}}
+    # Pure: the input is never mutated.
+    assert blocks[0]["text"] == BILLING_A
+
+
+def test_the_native_lane_keeps_the_billing_line():
+    # Guard: the strip happens on the NON-native lanes only. On the Anthropic
+    # lane the header is transmitted, so the fork it carries is real there.
+    assert pc.engine_system(BILLING_A, pc.NATIVE_LABEL) == BILLING_A
+    assert "billing-header" not in pc.engine_system(BILLING_A, "openai")
+
+
+def test_billing_markers_read_the_clients_own_line():
+    # Guard: the build markers are read from the FIRST billing line - the
+    # client writes its own block first, a later one is a quotation.
+    assert pc.billing_markers(BILLING_A) == ("2.1.258", "cli", "")
+    quoted = BILLING_A + "\nx-anthropic-billing-header: cc_version=9.9.9; cc_entrypoint=x;"
+    assert pc.billing_markers(quoted)[0] == "2.1.258"
+    assert pc.billing_markers(BILLING_ODD) == ("", "", "")
+    assert pc.billing_markers("no header here") == ("", "", "")
+
+
+def test_the_lane_is_read_from_the_response_name():
+    # Guard: a request capture does not carry its handler, and the strip
+    # depends on it. The lane comes from the paired response's NAME.
+    with tempfile.TemporaryDirectory() as td:
+        name, raw = _capture("S1", BILLING_A, counter=7)
+        _write(td, [(name, raw), (_resp(7, "native"), b"")])
+        lanes = pc.lane_map(td)
+    assert pc.lane_of(name, lanes) == "native"
+    # An unpaired request has an UNKNOWN lane - never guessed.
+    assert pc.lane_of("req-1-9-2026-12-03T22-00-00-000Z-direct.json", lanes) == pc.LANE_UNKNOWN
+
+
+def test_an_unknown_lane_never_enters_the_engine_figures():
+    # Guard: the engine plane is computed on the requests of KNOWN lane only.
+    # An unpaired request is counted, and the two planes are compared on the
+    # same population - so the unknown one is out of BOTH.
+    name, raw = _capture("S1", BILLING_A, counter=1)
+    with tempfile.TemporaryDirectory() as td:
+        _write(td, [(name, raw)])
+        report = pc.run_census(_args(td, engine_view=True))
+    fleet = next(r for r in report["groups"] if r["group"]["kind"] == "fleet")
+    ev = fleet["engine_view"]
+    assert ev["paired_requests"] == 0
+    assert ev["lane"] == {"unknown": 1}
+    assert ev["engine_group_prefix"]["n"] == 0
+
+
+def test_the_engine_view_raises_the_shared_prefix_above_the_billing_line():
+    # Guard: THE pin of the mode. Two sessions that differ only by the
+    # per-request `cch=` token share a long prefix on the engine plane and a
+    # short one on the hub plane. Remove the strip from the instrument and
+    # the engine figure collapses onto the hub figure - this goes red.
+    name_a, raw_a = _capture("S1", BILLING_A, counter=1)
+    name_b, raw_b = _capture("S2", BILLING_B, counter=2)
+    with tempfile.TemporaryDirectory() as td:
+        _write(td, [(name_a, raw_a), (name_b, raw_b),
+                     (_resp(1, "openai"), b""), (_resp(2, "openai"), b"")])
+        report = pc.run_census(_args(td, engine_view=True))
+    fleet = next(r for r in report["groups"] if r["group"]["kind"] == "fleet")
+    ev = fleet["engine_view"]
+    # The capture carries the system as ONE text block: the expected figure
+    # is the canonical of that block, stripped.
+    expected = len(pc.canon(pc.strip_billing_header(
+        [{"type": "text", "text": BILLING_A}])))
+    assert ev["paired_requests"] == 2
+    assert ev["engine_group_prefix"]["p50"] == expected, ev["engine_group_prefix"]
+    assert ev["hub_group_prefix"]["p50"] < expected, "the hub plane carries the cch token"
+    # The lane and the build columns are read over every attributed request.
+    assert ev["lane"] == {"openai": 2}
+    assert ev["cc_versions"] == {"2.1.258": 2}
+    assert ev["entrypoints"] == {"cli": 2}
+    # A group per client build exists: the two sessions share a build.
+    builds = [r for r in report["groups"] if r["group"]["kind"] == "build"]
+    assert len(builds) == 1, builds
+    assert builds[0]["group"]["machine"] == "2.1.258"
+    assert builds[0]["group"]["model"] == "cli"
+
+
+def test_removing_the_strip_collapses_the_engine_figure():
+    # Guard: the pin above has teeth. With the strip disabled (the guard
+    # removed), the engine figure must fall back on the hub figure - so a
+    # silent removal of the strip cannot keep the old number.
+    name_a, raw_a = _capture("S1", BILLING_A, counter=1)
+    name_b, raw_b = _capture("S2", BILLING_B, counter=2)
+    with tempfile.TemporaryDirectory() as td:
+        _write(td, [(name_a, raw_a), (name_b, raw_b),
+                     (_resp(1, "openai"), b""), (_resp(2, "openai"), b"")])
+        report = pc.run_census(_args(td, engine_view=True))
+    kept = pc.strip_billing_header
+    try:
+        pc.strip_billing_header = lambda value: value
+        with tempfile.TemporaryDirectory() as td:
+            _write(td, [(name_a, raw_a), (name_b, raw_b),
+                         (_resp(1, "openai"), b""), (_resp(2, "openai"), b"")])
+            mutated = pc.run_census(_args(td, engine_view=True))
+    finally:
+        pc.strip_billing_header = kept
+    before = next(r for r in report["groups"]
+                  if r["group"]["kind"] == "fleet")["engine_view"]
+    after = next(r for r in mutated["groups"]
+                 if r["group"]["kind"] == "fleet")["engine_view"]
+    assert after["engine_group_prefix"]["p50"] == after["hub_group_prefix"]["p50"]
+    assert before["engine_group_prefix"]["p50"] > after["engine_group_prefix"]["p50"]
+
+
+def test_without_the_flag_the_report_keeps_its_shape():
+    # Guard: the mode is additive. Without --engine-view the report carries
+    # no engine row and no build group - the older readers see what they saw.
+    name, raw = _capture("S1", BILLING_A, counter=1)
+    with tempfile.TemporaryDirectory() as td:
+        _write(td, [(name, raw), (_resp(1, "openai"), b"")])
+        report = pc.run_census(_args(td))
+    assert report.get("engine_view") is False
+    assert all("engine_view" not in r for r in report["groups"])
+    assert all(r["group"]["kind"] != "build" for r in report["groups"])

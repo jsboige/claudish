@@ -80,6 +80,29 @@ METHOD (stated so the numbers are falsifiable)
                statistic, so the two readings can be compared on the same
                corpus.
   * TOKENS: bytes/4 estimates, the convention of the engine note.
+  * ENGINE VIEW (`--engine-view`): the capture is ALWAYS pre-strip -
+    `logRequest` runs before `stripBillingHeaderFromBody`, and that strip
+    runs on the NON-native lanes only. So the figures above are the HUB
+    plane: they include the client's billing line
+    (`x-anthropic-billing-header: cc_version=...; cch=<per-request token>;`),
+    and that per-request token cuts the common prefix INSIDE the billing
+    line. The engine view recomputes the same figures on the
+    body the PROVIDER receives: the captured `system` minus that line, with
+    the proxy's own regex, on every request whose lane is known and not
+    native; a native request keeps the line. A request's lane is not in its
+    capture: it is read from the NAME of its response
+    (`resp-<pid>-r<counter>-<ts>-<label>-<model>.sse`, label `native` being
+    the Anthropic lane) - no response file is opened. A request without a
+    paired response has an UNKNOWN lane: it is counted and kept out of BOTH
+    engine figures, and the hub plane is computed again on that same paired
+    subset, so the two planes compare like for like. The engine plane models
+    the strip and nothing else: what an adapter adds or merges after the
+    capture is not in it.
+  * BUILD MARKERS (engine view): `cc_version` / `cc_entrypoint` /
+    `cc_workload` are read from the first billing line of the captured
+    `system` and carried per group as columns, and a group per
+    (`cc_version`, `cc_entrypoint`) is added - a group that mixes client
+    builds shows as such instead of reading as a harness fork.
 
 Read-only. Stdlib only. Never prints prompt content - only lengths, counts,
 key names and byte offsets.
@@ -120,6 +143,25 @@ PROGRESS_EVERY = 30
 # numbers are different populations - the row's requests ARE sessions.
 NO_MACHINE = "(no-machine)"
 UNKNOWN_MODEL = "(unknown)"
+# --- the engine view -------------------------------------------------------
+# The EXACT pattern of packages/cli/src/fork/middleware/billing-header-strip.ts
+# (`stripBillingHeaderFromBody`): it starts at the client's `cc_version=`
+# marker and runs to the end of the line, so the per-request `cch=` token
+# leaves with the build marker. A billing line without `cc_version=` right
+# after the colon is NOT matched there, and is not here either.
+BILLING_RE = re.compile(r"x-anthropic-billing-header: cc_version=[^\n]*\n?")
+CC_VERSION_RE = re.compile(r"cc_version=([^;\s]+)")
+CC_ENTRYPOINT_RE = re.compile(r"cc_entrypoint=([^;\s]+)")
+CC_WORKLOAD_RE = re.compile(r"cc_workload=([^;\s]+)")
+# The response capture (handlers/shared/response-capture.ts):
+# `resp-<pid>-r<counter>-<ts>-<label>-<model>.sse`, paired with
+# `req-<pid>-<counter>-<ts>-<src>.json` by pid and counter. `label` names
+# the parser; `native` is the Anthropic lane, the only handler for which
+# the strip does not run (`handler instanceof NativeHandler`).
+RESP_RE = re.compile(
+    r"^resp-(\d+)-r(\d+)-(\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d\d\dZ)-([a-z]+)-(.+)\.sse$")
+NATIVE_LABEL = "native"
+LANE_UNKNOWN = "unknown"
 
 
 def normalize_bound(value):
@@ -248,11 +290,116 @@ def envelope_fields(head_text):
     return (mm.group(1) if mm else "", mo.group(1) if mo else "")
 
 
-def read_capture(path, want_body):
+def _system_texts(system_value):
+    """The text pieces of a system value, in order: the string itself, or
+    the `text` of its text blocks. Any other shape has no text here."""
+    if isinstance(system_value, str):
+        return [system_value]
+    if isinstance(system_value, list):
+        return [b["text"] for b in system_value
+                if isinstance(b, dict) and b.get("type") == "text"
+                and isinstance(b.get("text"), str)]
+    return []
+
+
+def strip_billing_header(system_value):
+    """The proxy's strip on a NON-native lane: the same regex, the same walk.
+
+    Mirrors `stripBillingHeaderFromBody`
+    (packages/cli/src/fork/middleware/billing-header-strip.ts): a string
+    `system` is replaced as a whole; an array is walked block by block and
+    only a `text` block carrying a string is touched. Every occurrence goes,
+    as with the global regex there. Whether to strip is NOT decided here -
+    the caller knows the lane. Pure: the input is never mutated.
+    """
+    if isinstance(system_value, str):
+        return BILLING_RE.sub("", system_value)
+    if isinstance(system_value, list):
+        out = []
+        for block in system_value:
+            if (isinstance(block, dict) and block.get("type") == "text"
+                    and isinstance(block.get("text"), str)):
+                out.append(dict(block, text=BILLING_RE.sub("", block["text"])))
+            else:
+                out.append(block)
+        return out
+    return system_value
+
+
+def billing_markers(system_value):
+    """(cc_version, cc_entrypoint, cc_workload) of the FIRST billing line.
+
+    The client writes its own block first (`system[0]`), so the first
+    `x-anthropic-billing-header:` line of the system is the client's and a
+    later one is a quotation inside the prompt. A field the line does not
+    carry is "", and no line at all is ("", "", "").
+    """
+    for text in _system_texts(system_value):
+        for line in text.split("\n"):
+            if "x-anthropic-billing-header:" not in line:
+                continue
+
+            def field(rx, line=line):
+                m = rx.search(line)
+                return m.group(1) if m else ""
+
+            return (field(CC_VERSION_RE), field(CC_ENTRYPOINT_RE),
+                    field(CC_WORKLOAD_RE))
+    return "", "", ""
+
+
+def lane_map(dirpath):
+    """(pid, counter) -> parser label, from the resp-* NAMES of a directory.
+
+    A request capture does not record which handler served it, and the strip
+    depends on that. The response's file name does:
+    `resp-<pid>-r<counter>-<ts>-<label>-<model>.sse`, paired with
+    `req-<pid>-<counter>-...` by pid and counter. Names only - no response
+    file is opened.
+    """
+    lanes = {}
+    try:
+        entries = os.scandir(dirpath)
+    except OSError:
+        return lanes
+    with entries:
+        for entry in entries:
+            m = RESP_RE.match(entry.name)
+            if m:
+                lanes[(m.group(1), int(m.group(2)))] = m.group(4)
+    return lanes
+
+
+def lane_of(name, lanes):
+    """Parser label of a request file name; LANE_UNKNOWN when unpaired."""
+    m = REQ_RE.match(name)
+    if m:
+        lane = lanes.get((m.group(1), int(m.group(2))))
+        if lane:
+            return lane
+    return LANE_UNKNOWN
+
+
+def engine_system(system_value, lane):
+    """The `system` the provider receives, for a KNOWN lane.
+
+    A native request keeps the billing line - the proxy does not strip it on
+    the Anthropic lane, so the fork it carries is real there. Any other
+    parser label gets the proxy's strip.
+    """
+    if lane == NATIVE_LABEL:
+        return system_value
+    return strip_billing_header(system_value)
+
+
+def read_capture(path, want_body, lane=LANE_UNKNOWN):
     """Parse one capture. Returns a record dict, or None when unreadable.
 
     Never keeps the raw bytes: only the derived fields and, for the seeded
-    body sample, the canonical body bytes.
+    body sample, the canonical body bytes. `lane` is the parser label read
+    from the paired response's name (LANE_UNKNOWN when there is none):
+    `system_engine` is None for an unknown lane - the engine plane is never
+    guessed.
     """
     try:
         with open(path, "rb") as fh:
@@ -270,13 +417,18 @@ def read_capture(path, want_body):
         body = {}
     machine, model = envelope_fields(
         raw[:ENVELOPE_HEAD_BYTES].decode("utf-8", "replace"))
+    has_system = "system" in body
     return {
         "machine": machine,
         "model": model,
         "session": session_key(body),
-        "has_system": "system" in body,
-        "system": canon(body["system"]) if "system" in body else b"",
+        "has_system": has_system,
+        "system": canon(body["system"]) if has_system else b"",
         "body": canon(body) if want_body else None,
+        "lane": lane,
+        "markers": billing_markers(body["system"]) if has_system else ("", "", ""),
+        "system_engine": (canon(engine_system(body["system"], lane))
+                          if has_system and lane != LANE_UNKNOWN else None),
     }
 
 
@@ -303,16 +455,43 @@ def enumerate_window(dirpath, since, until):
     return picked
 
 
-def labels_of(rec):
-    """The three groups a record belongs to."""
+def labels_of(rec, with_build=False):
+    """The groups a record belongs to.
+
+    Three by default - (machine, model), machine, fleet. With `with_build`
+    (the engine view) a fourth: (`build`, cc_version, cc_entrypoint), for a
+    record whose captured system carries a billing line. A record without
+    one joins no build group: it has no build to be grouped by.
+    """
     machine = rec["machine"] or NO_MACHINE
     model = rec["model"] or UNKNOWN_MODEL
-    return [("machine_model", machine, model), ("machine", machine, ""), ("fleet", "", "")]
+    labels = [("machine_model", machine, model), ("machine", machine, ""),
+              ("fleet", "", "")]
+    if with_build:
+        version, entrypoint, _workload = rec.get("markers") or ("", "", "")
+        if version:
+            labels.append(("build", version, entrypoint or UNKNOWN_MODEL))
+    return labels
 
 
-def new_acc():
-    return {"slices": 0, "requests": 0, "sessions": 0,
-            "group_prefixes": [], "pair_hist": Counter(), "body_pair_hist": Counter()}
+def new_acc(paired=False):
+    """An empty group accumulator.
+
+    `paired` (the engine view) opens the two-plane sub-accumulator and the
+    lane / build columns; without it the accumulator is exactly what it was
+    before the engine view existed.
+    """
+    acc = {"slices": 0, "requests": 0, "sessions": 0,
+           "group_prefixes": [], "pair_hist": Counter(), "body_pair_hist": Counter()}
+    if paired:
+        acc["paired"] = {"requests": 0, "hub_group_prefixes": [],
+                         "hub_pair_hist": Counter(), "engine_group_prefixes": [],
+                         "engine_pair_hist": Counter()}
+        acc["lane"] = Counter()
+        acc["cc_versions"] = Counter()
+        acc["entrypoints"] = Counter()
+        acc["workloads"] = Counter()
+    return acc
 
 
 def feed(acc, records):
@@ -329,6 +508,32 @@ def feed(acc, records):
     sampled = [(r["session"], r["body"]) for r in records if r["body"] is not None]
     _bpairs, bhist = pairwise_prefix_stats(sampled)
     acc["body_pair_hist"].update(bhist)
+    paired = acc.get("paired")
+    if paired is None:
+        return
+    # ENGINE VIEW: both planes on the requests of KNOWN lane - the same
+    # subset on each, so they compare like for like. A group prefix has no
+    # meaning on one request, so the subset is per slice, as above.
+    for r in records:
+        acc["lane"][r["lane"]] += 1
+        version, entrypoint, workload = r.get("markers") or ("", "", "")
+        if version:
+            acc["cc_versions"][version] += 1
+        if entrypoint:
+            acc["entrypoints"][entrypoint] += 1
+        if workload:
+            acc["workloads"][workload] += 1
+    hub = [(r["session"], r["system"]) for r in records
+           if r["system_engine"] is not None]
+    engine = [(r["session"], r["system_engine"]) for r in records
+              if r["system_engine"] is not None]
+    paired["requests"] += len(hub)
+    for plane, plane_values in (("hub", hub), ("engine", engine)):
+        gp = group_prefix([v for _, v in plane_values])
+        if gp is not None:
+            paired[plane + "_group_prefixes"].append(gp)
+        _pairs, hist = pairwise_prefix_stats(plane_values)
+        paired[plane + "_pair_hist"].update(hist)
 
 
 def summarize(acc):
@@ -338,7 +543,7 @@ def summarize(acc):
     below = sum(v for k, v in acc["pair_hist"].items() if k < 300)
     body = sum(acc["body_pair_hist"].values())
     body_ge_4k = sum(v for k, v in acc["body_pair_hist"].items() if k >= 4096)
-    return {
+    row = {
         "slices": acc["slices"],
         "requests": acc["requests"],
         "sessions": acc["sessions"],
@@ -351,6 +556,28 @@ def summarize(acc):
         "body_pairs": body,
         "body_pairwise_prefix": percentiles(acc["body_pair_hist"]),
         "body_pairs_ge_4096": body_ge_4k,
+    }
+    if acc.get("paired") is not None:
+        row["engine_view"] = summarize_paired(acc)
+    return row
+
+
+def summarize_paired(acc):
+    """The engine view of one group: two planes on the paired subset, and
+    the lane / build columns read over EVERY attributed request of the group
+    with a system (a request of unknown lane is counted, never dropped from
+    the columns)."""
+    p = acc["paired"]
+    return {
+        "lane": dict(acc["lane"]),
+        "paired_requests": p["requests"],
+        "hub_group_prefix": percentiles(histogram(p["hub_group_prefixes"])),
+        "engine_group_prefix": percentiles(histogram(p["engine_group_prefixes"])),
+        "hub_pairwise_prefix": percentiles(p["hub_pair_hist"]),
+        "engine_pairwise_prefix": percentiles(p["engine_pair_hist"]),
+        "cc_versions": dict(acc["cc_versions"].most_common()),
+        "entrypoints": dict(acc["entrypoints"].most_common()),
+        "workloads": dict(acc["workloads"].most_common()),
     }
 
 
@@ -404,6 +631,7 @@ def cell(p, name, with_tok=False):
 
 def run_census(args):
     """The whole census. Returns the report dict."""
+    engine_view = bool(getattr(args, "engine_view", False))
     names = enumerate_window(args.dir, args.since, args.until)
     report = {
         "window": {"since": args.since, "until": args.until,
@@ -414,10 +642,17 @@ def run_census(args):
         "body_sample_rate": args.body_sample_rate,
         "requests_read": 0, "attributed": 0, "unattributed": 0,
         "without_system": 0, "read_errors": 0, "cold_representatives": 0,
+        "engine_view": engine_view,
+        "resp_names": 0,
         "groups": [],
     }
     if not names:
         return report
+
+    # The engine view needs the lane, and the lane lives in the response's
+    # NAME: one directory listing, no response opened.
+    lanes = lane_map(args.dir) if engine_view else {}
+    report["resp_names"] = len(lanes)
 
     rng = random.Random(args.seed)
     slices = defaultdict(list)
@@ -427,7 +662,7 @@ def run_census(args):
         body_flags[fn] = rng.random() < args.body_sample_rate
     report["slices"] = len(slices)
 
-    accs = defaultdict(new_acc)
+    accs = defaultdict(lambda: new_acc(engine_view))
     seen_sessions = set()
     pool = ThreadPoolExecutor(max_workers=args.workers)
     started = time.time()
@@ -435,7 +670,8 @@ def run_census(args):
     try:
         for sindex in sorted(slices):
             futures = [pool.submit(read_capture, os.path.join(args.dir, fn),
-                                   body_flags[fn]) for fn in slices[sindex]]
+                                   body_flags[fn], lane_of(fn, lanes))
+                       for fn in slices[sindex]]
             records = []
             for fut in futures:
                 rec = fut.result()
@@ -463,7 +699,7 @@ def run_census(args):
             if with_sys:
                 buckets = defaultdict(list)
                 for rec in with_sys:
-                    for label in labels_of(rec):
+                    for label in labels_of(rec, engine_view):
                         buckets[label].append(rec)
                 for label, items in buckets.items():
                     feed(accs[label], items)
@@ -546,6 +782,68 @@ def print_report(report):
     print("")
     print("* body figures are SAMPLED: only files drawn by the seeded body sample carry")
     print("  their canonical body; pairs are formed among those, per slice and group.")
+    if report.get("engine_view"):
+        print_engine_view(report)
+
+
+def print_engine_view(report):
+    """The two planes side by side, and the build columns.
+
+    The hub plane is what the capture holds (the client sent it, billing
+    line included). The engine plane is what the provider receives: the
+    capture minus that line, with the proxy's own regex, on every request
+    whose lane is known and not native. A request of unknown lane is left
+    out of BOTH planes here, so the two compare on the same population.
+    """
+    print("")
+    print("ENGINE VIEW - the provider's plane: the capture minus the billing-header line")
+    print("  the proxy strips on the non-native lanes (its own regex); a native request")
+    print("  keeps it, so its fork is real. Both planes below are computed on the")
+    print("  requests of KNOWN lane (the lane is read from the paired resp-*.sse NAME:")
+    print("  no response is opened). The strip is modelled; what an adapter adds or")
+    print("  merges after the capture is not.")
+    print("  resp-* names read: %d" % report.get("resp_names", 0))
+    fleet = next((r for r in report["groups"] if r["group"]["kind"] == "fleet"), None)
+    if fleet and fleet.get("engine_view"):
+        ev = fleet["engine_view"]
+        print("")
+        print("FLEET: lane %s | paired requests %d" % (ev["lane"], ev["paired_requests"]))
+        print("  group prefix p50 : hub %s B -> engine %s B" % (
+            cell(ev["hub_group_prefix"], "p50"), cell(ev["engine_group_prefix"], "p50")))
+        print("  pair  prefix p50 : hub %s B -> engine %s B" % (
+            cell(ev["hub_pairwise_prefix"], "p50"),
+            cell(ev["engine_pairwise_prefix"], "p50")))
+    print("")
+    print("%-16s %-22s %7s | %10s %10s | %10s %10s | %s" % (
+        "machine", "model", "paired", "grp hub", "grp engine",
+        "pair hub", "pair engine", "cc_version"))
+    for row in report["groups"]:
+        if row["group"]["kind"] != "machine_model" or not row.get("engine_view"):
+            continue
+        ev = row["engine_view"]
+        builds = ", ".join("%s x%d" % (v, n)
+                           for v, n in list(ev["cc_versions"].items())[:3]) or "-"
+        print("%-16s %-22s %7d | %10s %10s | %10s %10s | %s" % (
+            row["group"]["machine"], row["group"]["model"], ev["paired_requests"],
+            cell(ev["hub_group_prefix"], "p50"), cell(ev["engine_group_prefix"], "p50"),
+            cell(ev["hub_pairwise_prefix"], "p50"),
+            cell(ev["engine_pairwise_prefix"], "p50"), builds))
+    builds = [r for r in report["groups"]
+              if r["group"]["kind"] == "build" and r.get("engine_view")]
+    if builds:
+        print("")
+        print("PER BUILD (cc_version, cc_entrypoint) - the same client build, alone:")
+        print("%-24s %-18s %7s | %10s %10s | %10s %10s" % (
+            "cc_version", "cc_entrypoint", "paired", "grp hub", "grp engine",
+            "pair hub", "pair engine"))
+        for row in builds:
+            ev = row["engine_view"]
+            print("%-24s %-18s %7d | %10s %10s | %10s %10s" % (
+                row["group"]["machine"], row["group"]["model"], ev["paired_requests"],
+                cell(ev["hub_group_prefix"], "p50"),
+                cell(ev["engine_group_prefix"], "p50"),
+                cell(ev["hub_pairwise_prefix"], "p50"),
+                cell(ev["engine_pairwise_prefix"], "p50")))
 
 
 def main(argv=None):
@@ -566,6 +864,12 @@ def main(argv=None):
                     help="share of files kept with their canonical body "
                          "(default %.2f)" % BODY_SAMPLE_RATE)
     ap.add_argument("--seed", default="prefix-concurrent")
+    ap.add_argument("--engine-view", dest="engine_view", action="store_true",
+                    help="also compute the figures on the provider's plane: the "
+                         "captured system minus the billing-header line the proxy "
+                         "strips on the non-native lanes (the lane is read from "
+                         "the paired resp-*.sse NAME), with the cc_version / "
+                         "cc_entrypoint / cc_workload columns per group")
     ap.add_argument("--json", dest="json_out", default=None)
     args = ap.parse_args(argv)
 
