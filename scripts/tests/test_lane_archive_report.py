@@ -19,7 +19,7 @@ Pinned here:
   5. the same equivalence through the real `7z e -so` path when a 7z binary
      is on the seat (skipped, not failed, when it is not);
   6. the exit codes of `main()`: 0 (sound archive), 2 (absent archive, absent
-     7z binary, absent `py7zr`), 3 (desynchronised stream).
+     7z binary, absent `py7zr`, UNREADABLE archive), 3 (desynchronised stream).
 
 The fixture is built so that the equivalence pin is NOT vacuous:
   * the responses are stamped 2 s AFTER their requests — `pick_request` keeps
@@ -37,6 +37,11 @@ The fixture is built so that the equivalence pin is NOT vacuous:
   * the durations are asserted, not only the counts.
 
 Run: python scripts/tests/test_lane_archive_report.py
+
+The pins are `check()` calls, not `assert`s. Under pytest the six `test_*`
+functions report `passed` whatever they found (6 passed, always): a red pin
+fails only the OWN runner above — exit 1, `FAILED: n -> [...]`. The runner is
+the gate; pytest only proves the file imports.
 """
 
 import contextlib
@@ -81,6 +86,7 @@ REQN = 7
 TS = "2026-12-02T10-00-00-000Z"          # the REQUEST sample
 TS_RESP = "2026-12-02T10-00-02-000Z"      # the RESPONSE sample: 2 s later
 OTHER_DAY = "2026-12-09T10-00-00-000Z"
+OTHER_DAY_RESP = "2026-12-09T10-00-02-000Z"   # 2 s later, like the corpus
 LANE_A = "nb-coder"
 LANE_B = "nb-other"
 SERVED_A = "MiniMax-M3.1-Flash"
@@ -169,11 +175,19 @@ def build_other_day(root):
     The loose instrument filters on a CUTOFF, not on a day; putting this day
     in the loose directory would change its table too. Here it is only ever
     read through the day filter of the archive reader — a day filter that is
-    ignored would add this pair to the table."""
+    ignored adds this pair to the table.
+
+    The pair is COHERENT, the way a real capture is: the request's envelope
+    carries day 2 as well as its name (an envelope of day 1 under a day-2
+    name is what `identity_problems` refuses — a desynchronised stream, exit
+    3, not a second day), and the response is stamped 2 s after the request
+    (`pick_request` keeps a request only when its ts, `-direct` suffix
+    included, sorts before the response's)."""
     os.makedirs(root, exist_ok=True)
     files = {
-        "req-%d-%d-%s-direct.json" % (PID, 11, OTHER_DAY): req_text(lane=LANE_B),
-        "resp-%d-r1-%s-%s.sse" % (PID, OTHER_DAY, SERVED_B): resp_text(
+        "req-%d-%d-%s-direct.json" % (PID, 11, OTHER_DAY): req_text(
+            lane=LANE_B, ts=OTHER_DAY),
+        "resp-%d-r1-%s-%s.sse" % (PID, OTHER_DAY_RESP, SERVED_B): resp_text(
             served=SERVED_B, reqn=11),
     }
     for name, text in files.items():
@@ -361,6 +375,28 @@ def test_equivalence():
               set(table(report_lane)) == {LANE_A},
               str(sorted(table(report_lane))))
 
+        # The day filter is what excludes the SECOND day: read the same
+        # archive without a day, and the other-day pair is in the table.
+        header_all = lar.read_header(archive, None)
+        check("day/the whole archive lists the second day", len(header_all) == 10,
+              "%d members" % len(header_all))
+        stream_all = io.BytesIO()
+        for stored, _name, _size in header_all:
+            with open(os.path.join(outdir, stored.replace("/", os.sep)), "rb") as fh:
+                stream_all.write(fh.read())
+        stream_all.seek(0)
+        report_all = lar.read_stream(header_all, stream_all, None)
+        one = table(report)[LANE_B][SERVED_B]
+        check("day/a read with the day leaves the second day out",
+              one[0] == 1, str(one))
+        check("day/a read without a day adds the second day's pair",
+              table(report_all)[LANE_B][SERVED_B] == (2 * one[0], 2 * one[1], 2 * one[2]),
+              "%s for one day, %s for the whole archive"
+              % (one, table(report_all)[LANE_B][SERVED_B]))
+        check("day/the other day's pair is coherent (no identity problem)",
+              report_all["unpaired"] == report["unpaired"],
+              "%s != %s" % (report_all["unpaired"], report["unpaired"]))
+
         # A desynchronised stream ABORTS: no number is rendered.
         broken = list(header)
         stored, name, size = broken[0]
@@ -459,6 +495,60 @@ def test_main_exits():
         check("exit/2 when py7zr is absent", code == 2, "code=%s" % code)
         check("exit/2 when py7zr is absent says it in one line",
               err.count("\n") == 1, repr(err))
+
+        # The ORDER of the except clauses. `InstrumentMissing` is documented
+        # as "not a RuntimeError" (exit 2, never the desynchronised band 3);
+        # what makes that true is that main() catches it FIRST. Derive the
+        # class from RuntimeError and the band must not move: swap the two
+        # clauses in main() and this reads 3.
+        base = lar.InstrumentMissing
+
+        class InstrumentAsRuntimeError(base, RuntimeError):
+            pass
+
+        lar.InstrumentMissing = InstrumentAsRuntimeError
+        saved = sys.modules.get("py7zr", None)
+        sys.modules["py7zr"] = None
+        try:
+            code, _out, err = _run_main(["--archive", good])
+        finally:
+            if saved is None:
+                sys.modules.pop("py7zr", None)
+            else:
+                sys.modules["py7zr"] = saved
+            lar.InstrumentMissing = base
+        check("exit/2 for a missing instrument, even as a RuntimeError",
+              code == 2, "code=%s" % code)
+
+        # An archive that is NOT a 7z file. py7zr answers Bad7zFile, which
+        # derives from Exception - neither OSError nor ValueError: unwrapped,
+        # the reader died with a TRACEBACK and exit 1. The realistic case is a
+        # replica cut mid-copy (21/09), pinned right below with a truncation.
+        junk = os.path.join(tmp, "junk.7z")
+        with open(junk, "wb") as fh:
+            fh.write(bytes((i * 37 + 11) % 256 for i in range(4096)))
+        code, _out, err = _run_main(["--archive", junk])
+        check("exit/2 on a file that is not a 7z archive", code == 2,
+              "code=%s" % code)
+        check("exit/2 on an unreadable archive says it in one line",
+              err.count("\n") == 1, repr(err))
+        check("exit/2 on an unreadable archive prints no traceback",
+              "Traceback" not in err, repr(err))
+        check("exit/2 on an unreadable archive names the cause",
+              "Bad7zFile" in err and "not a 7z file" in err, repr(err))
+
+        # A copy cut mid-way: the sound archive, truncated.
+        with open(good, "rb") as fh:
+            sound = fh.read()
+        for share in (0.25, 0.5):
+            cut = os.path.join(tmp, "cut-%s.7z" % share)
+            with open(cut, "wb") as fh:
+                fh.write(sound[:int(len(sound) * share)])
+            code, _out, err = _run_main(["--archive", cut])
+            check("exit/2 on a truncated archive (%s of the file)" % share,
+                  code == 2, "code=%s" % code)
+            check("exit/2 on a truncated archive (%s) prints no traceback" % share,
+                  err.count("\n") == 1 and "Traceback" not in err, repr(err))
 
         # A member whose CONTENT contradicts its NAME: the stream is
         # desynchronised — exit 3, and no table.

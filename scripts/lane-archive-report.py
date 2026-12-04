@@ -44,9 +44,11 @@ import csv
 import importlib.util
 import io
 import json
+import lzma
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -77,7 +79,10 @@ class InstrumentMissing(Exception):
     Deliberately NOT a `RuntimeError`: the caller maps `RuntimeError` to exit 3
     (a stream that ran and disagreed) and this to exit 2. An instrument that
     cannot run must not borrow the band of a desynchronised stream (#1413,
-    point 3)."""
+    point 3). What makes that true in `main()` is the ORDER of its `except`
+    clauses - this class is caught before `RuntimeError` - so the band holds
+    even for a class that would derive from `RuntimeError`; the pin "exit/2
+    ... even as a RuntimeError" of the test file holds that order."""
 
 
 def _winget_7zr():
@@ -127,21 +132,37 @@ def read_header(archive, day=None):
     The header order is the order `7z e -so` emits the members in, so the
     reader can split the stream on the sizes alone. (The `7z l` LISTING is
     name-sorted and must not be used for this — see
-    `harness-mobilization-measure.py`.)"""
+    `harness-mobilization-measure.py`.)
+
+    An archive that cannot be OPENED raises `ValueError`: the caller maps it
+    to exit 2 with one line. `py7zr` answers `Bad7zFile` there, and that class
+    derives from `ArchiveError`, then from `Exception` - neither an `OSError`
+    nor a `ValueError` - so unwrapped it left the seat with a TRACEBACK and
+    exit 1 (review of #1430). The realistic case is a replica cut mid-copy
+    (21/09: a 5.25 MB copy for a 285 MB archive)."""
     try:
         import py7zr
     except ImportError as exc:
         raise InstrumentMissing("py7zr is not installed on this seat (%s)" % exc)
+    # Measured 04/12 (py7zr 1.1.3) on what a broken archive raises at the
+    # open: random bytes or an empty file -> Bad7zFile ("not a 7z file"); a
+    # truncated copy -> Bad7zFile ("invalid header data"), or struct.error
+    # when the cut lands in the signature block ("unpack requires a buffer of
+    # 4 bytes"); a byte-flipped payload -> LZMAError ("Corrupt input data").
+    unreadable = (py7zr.exceptions.ArchiveError, struct.error, lzma.LZMAError)
     keep = _TC.day_member_filter(day) if day else None
     out = []
-    with py7zr.SevenZipFile(archive, mode="r") as z:
-        for fi in z.list():
-            if fi.is_directory:
-                continue
-            name = os.path.basename(fi.filename)
-            if keep is not None and not keep(name):
-                continue
-            out.append((fi.filename, name, fi.uncompressed))
+    try:
+        with py7zr.SevenZipFile(archive, mode="r") as z:
+            for fi in z.list():
+                if fi.is_directory:
+                    continue
+                name = os.path.basename(fi.filename)
+                if keep is not None and not keep(name):
+                    continue
+                out.append((fi.filename, name, fi.uncompressed))
+    except unreadable as exc:
+        raise ValueError("%s: %s" % (type(exc).__name__, exc)) from exc
     return out
 
 
