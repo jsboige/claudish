@@ -242,7 +242,8 @@ def test_band_wide_is_not_saturated():
 def test_selftest_alias_is_wired():
     """#1410 runs `--selftest`; argparse must accept it and run the same pins."""
     r = subprocess.run([sys.executable, "-I", _SCRIPT, "--selftest"],
-                       capture_output=True, text=True, timeout=120)
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=120)
     check("--selftest sort 0", r.returncode == 0, r.stderr[-400:])
     check("--selftest imprime self-test OK", "self-test OK" in r.stdout, r.stdout[-200:])
 
