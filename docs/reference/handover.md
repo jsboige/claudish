@@ -1,7 +1,9 @@
 # Handover — passation de conversation sur rendez-vous
 
-> Contrat, format du fichier de passation et mesures. La commande elle-même :
-> `.claude/skills/handover/SKILL.md` — chargée à la demande, pas à chaque tour.
+> Contrat, format du fichier de passation et mesures. La commande elle-même vit dans le
+> **harnais global** (`~/.claude/commands/handover.md`, source roo-extensions) : elle doit
+> toucher **toutes** les lanes de chaque machine, pas seulement celles de ce dépôt. Ce fichier
+> porte le pourquoi (mesures), le format de la passation, et qui décide quoi.
 
 ## Pourquoi (mesures, pas intuition)
 
