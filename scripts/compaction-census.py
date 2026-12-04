@@ -194,6 +194,13 @@ def per_session(cdir, since, until, min_req=30, out=sys.stdout):
     A session is flagged THRASH when it compacts at least once an hour AND has
     enough requests to matter (min_req). The rate is per hour of the session's
     own span inside the window, so a long session is not punished for lasting.
+
+    Only a PRICED request (response captured, prompt > 0) enters a floor or the
+    request count: a request still in flight has no prompt yet, and letting its
+    zero into min() reported floor 0 for the whole stretch (#1433 CR). A
+    compaction that never got a response is counted apart (`unpriced_comp`) and
+    never in the rate — a failed-then-relaunched compaction is ONE event, and
+    it installed no floor. Both exclusions can only under-count.
     """
     reqs, resps = scan(cdir, since, until)
     per = defaultdict(lambda: {"req": [], "comp": []})
@@ -212,60 +219,97 @@ def per_session(cdir, since, until, min_req=30, out=sys.stdout):
         u = (usage(rp[0]) if rp else None) or {}
         prompt = ((u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0)
                   + (u.get("cache_creation_input_tokens") or 0))
-        per[key]["req"].append((req_ts, prompt))
+        priced = prompt > 0
+        per[key]["req"].append((req_ts, prompt, priced))
         if is_compaction(body):
-            per[key]["comp"].append((req_ts, prompt, u.get("output_tokens") or 0))
+            per[key]["comp"].append((req_ts, prompt, u.get("output_tokens") or 0, priced))
 
     rows = []
     for (mach, sid), d in per.items():
         if not d["req"]:
             continue
         reqs_sorted = sorted(d["req"])
-        comps = sorted(d["comp"])
+        priced = [(t, p) for (t, p, ok) in reqs_sorted if ok]
+        comps = sorted(c for c in d["comp"] if c[3])
         span_h = ((ts(reqs_sorted[-1][0]) - ts(reqs_sorted[0][0])).total_seconds() / 3600.0) or 1e-9
         comp_cost = sum(c[1] + c[2] for c in comps)
         floor_cost = 0
-        floors = []
-        for i, (cts, _cp, _co) in enumerate(comps):
+        floors, bands, peaks = [], [], []
+        for i, (cts, _cp, _co, _ok) in enumerate(comps):
             nxt = comps[i + 1][0] if i + 1 < len(comps) else "9999"
-            stretch = [p for (t, p) in reqs_sorted if cts < t < nxt]
+            stretch = [p for (t, p) in priced if cts < t < nxt]
             if not stretch:
                 continue
             fl = min(stretch)
             floors.append(fl)
             floor_cost += fl * len(stretch)
-        total_prompt = sum(p for _t, p in reqs_sorted)
+            # The context a session actually had to work with between two
+            # compactions: what it grew to (peak) minus what the compaction
+            # left behind (floor). A band squeezed by a big floor is the
+            # saturation the user asked the tools to name -- the session
+            # compacts, and has almost nothing free before compacting again.
+            peaks.append(max(stretch))
+            bands.append(max(stretch) - fl)
+        total_prompt = sum(p for _t, p in priced)
         rate = len(comps) / span_h
+        floor = floors[-1] if floors else 0
+        peak = peaks[-1] if peaks else 0
+        band = bands[-1] if bands else 0
         rows.append({
             "mach": mach, "sid": sid, "n": len(reqs_sorted), "span": span_h,
             "ncomp": len(comps), "rate": rate, "comp_cost": comp_cost,
-            "floor": floors[-1] if floors else 0, "floor_cost": floor_cost,
+            "floor": floor, "floor_cost": floor_cost, "peak": peak, "band": band,
+            "floor_share": (floor / peak) if peak else 0.0,
             "total": total_prompt,
+            "priced": len(priced), "unpriced": len(reqs_sorted) - len(priced),
+            "comp_unpriced": len(d["comp"]) - len(comps),
         })
 
     print(f"PER-SESSION | window {since} -> {until} | sessions={len(rows)} | "
-          f"floor = smallest prompt between two compactions; rate = compactions per hour of "
-          f"the session's own span in the window", file=out)
+          f"floor = smallest PRICED prompt between two compactions; band = peak - floor, the context "
+          f"FREE between two compactions; fl% = floor/peak (SAT = >=75%, the floor eats the band); "
+          f"rate = compactions per hour of the session's own span; req counts priced requests only "
+          f"(u=unpriced, excluded)", file=out)
     rows.sort(key=lambda r: -(r["comp_cost"] + r["floor_cost"]))
     shown = 0
+    def thrash_of(r):
+        return "THRASH" if (r["ncomp"] >= 2 and r["rate"] >= 1.0 and r["priced"] >= min_req) else ""
+
+    def flags_of(r):
+        f = thrash_of(r)
+        if r["floor_share"] >= 0.75:
+            f = (f + " SAT").strip()
+        return f
+
     for r in rows:
         if r["ncomp"] == 0 and r["total"] < 1_000_000:
             continue
-        thrash = "THRASH" if (r["ncomp"] >= 2 and r["rate"] >= 1.0 and r["n"] >= min_req) else ""
-        print(f"  {r['mach']:13} {r['sid']:8} req={r['n']:5d} span={r['span']:5.1f}h "
-              f"comp={r['ncomp']:3d} rate={r['rate']:4.2f}/h "
+        unp = f" u={r['unpriced']}" if r["unpriced"] else ""
+        ucomp = f" ucomp={r['comp_unpriced']}" if r["comp_unpriced"] else ""
+        print(f"  {r['mach']:13} {r['sid']:8} req={r['priced']:5d}{unp} span={r['span']:5.1f}h "
+              f"comp={r['ncomp']:3d}{ucomp} rate={r['rate']:4.2f}/h "
               f"comp_cost={r['comp_cost']:9d} floor={r['floor']:7d} floor_cost={r['floor_cost']:10d} "
-              f"total={r['total']:10d} {thrash}", file=out)
+              f"band={r['band']:7d} fl%={100 * r['floor_share']:3.0f} peak={r['peak']:7d} "
+              f"total={r['total']:10d} {flags_of(r)}", file=out)
         shown += 1
         if shown >= 40:
             print("  ... (truncated at 40 rows)", file=out)
             break
-    n_thrash = sum(1 for r in rows if r["ncomp"] >= 2 and r["rate"] >= 1.0 and r["n"] >= min_req)
+    n_thrash = sum(1 for r in rows if thrash_of(r))
+    n_sat = sum(1 for r in rows if r["floor_share"] >= 0.75)
     tot_comp = sum(r["comp_cost"] for r in rows)
     tot_floor = sum(r["floor_cost"] for r in rows)
+    unpriced_req = sum(r["unpriced"] for r in rows)
+    unpriced_comp = sum(r["comp_unpriced"] for r in rows)
+    extra = ""
+    if unpriced_req or unpriced_comp:
+        extra = (f" unpriced_requests={unpriced_req} unpriced_compactions={unpriced_comp}"
+                 f" (excluded: no response captured, prompt unknown)")
     print(f"TOTAL compactions={sum(r['ncomp'] for r in rows)} sessions_thrashing={n_thrash} "
+          f"sessions_saturated={n_sat} "
           f"paid_by_compactions={tot_comp} paid_by_floors={tot_floor} "
-          f"share_of_window_prompt={100.0 * (tot_comp + tot_floor) / max(1, sum(r['total'] for r in rows)):.1f}%",
+          f"share_of_window_prompt={100.0 * (tot_comp + tot_floor) / max(1, sum(r['total'] for r in rows)):.1f}%"
+          f"{extra}",
           file=out)
 
 
@@ -342,7 +386,8 @@ def main():
     ap.add_argument("--per-session", action="store_true",
                     help="per session: compaction rate, what each compaction pays, and the floor it re-installs")
     ap.add_argument("--min-req", type=int, default=30, help="requests a session needs before it can be flagged THRASH")
-    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--self-test", "--selftest", action="store_true", dest="self_test",
+                    help="run the synthetic pins (--selftest is the alias #1410 calls)")
     args = ap.parse_args()
     if args.self_test:
         self_test()
