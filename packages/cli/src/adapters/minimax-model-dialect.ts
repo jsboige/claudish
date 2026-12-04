@@ -8,6 +8,7 @@
  * - Vision: not supported — supportsVision() returns false so ComposedHandler strips images
  */
 
+import { isHex64Signature } from "../handlers/shared/thinking-signature.js";
 import { log } from "../logger.js";
 import { type AdapterResult, BaseAPIFormat, matchesModelFamily } from "./base-api-format.js";
 import { lookupModel } from "./model-catalog.js";
@@ -137,6 +138,44 @@ export class MiniMaxModelDialect extends BaseAPIFormat {
    */
   override shouldFilterThinking(): boolean {
     return true;
+  }
+
+  /**
+   * #324 B1 — the inbound half of the MiniMax thinking chain.
+   *
+   * ComposedHandler strips history `thinking` blocks on every composed wire
+   * (#1362). M3 only restarts thinking on a tool-continuation turn when the
+   * preceding assistant turn carries its preserved block (#295 T4a/T4c), so
+   * stripping MiniMax's OWN block makes the model fall back to the mute T4a
+   * shape on every continuation. The discriminant is the shape MiniMax signs
+   * with, from the production fixtures, never a guess: a 64-hex SHA-256 digest
+   * (M3's implicit signature is literally the digest of the empty string), or
+   * no signature at all (M2.5 turns 2-3). An Anthropic signature is a long
+   * opaque base64 blob and matches neither, so a foreign block carried in by a
+   * session that switched provider stays stripped.
+   *
+   * GATED ON THE EMIT FILTER (coordinator review, #1362): the exemption opens
+   * only when `shouldFilterThinking()` above is FALSE — the two filters of the
+   * #295 chain open together. With the emit filter ON nothing of the model's
+   * own reaches the client, so it never comes back in a history, and an
+   * exemption here would preserve nothing of ours while KEEPING a foreign
+   * block main's default strips (a cascade step that emitted an unsigned block
+   * on a wire which does not filter). On v14 today `shouldFilterThinking()` is
+   * unconditionally true, so this override returns false for every block:
+   * byte-equivalent to main's `passthrough` default. When main's policy-aware
+   * `shouldFilterThinking()` lands (#295/#324), the same line yields exactly
+   * main's behaviour — `forced`/`effort`/`default-effort` open it (then the
+   * shape check decides), every other policy keeps it shut — with the policy
+   * read in one place only.
+   *
+   * Never the carried marker: `claudish-carried:v1:…` is neither unsigned nor
+   * 64-hex lowercase, so a carried block is always stripped here.
+   */
+  override preserveThinkingBlock(block: unknown): boolean {
+    if (this.shouldFilterThinking()) return false;
+    const sig = (block as { signature?: unknown } | null)?.signature;
+    if (typeof sig !== "string" || sig === "") return true; // M2.5 unsigned shape
+    return isHex64Signature(sig);
   }
 
   shouldHandle(modelId: string): boolean {

@@ -1123,6 +1123,27 @@ export abstract class BaseAPIFormat implements APIFormat, ModelDialect {
   }
 
   /**
+   * Whether ONE history `thinking` block must survive the strip ComposedHandler
+   * applies to every composed wire.
+   *
+   * That strip removes `type:"thinking"` blocks from assistant history: the
+   * signature is Anthropic's, or a foreign model's, and a backend that did not
+   * issue it either ignores it or corrupts it. A block Claudish CARRIES for the
+   * Codex lane (#1208) has no business on any other wire either.
+   *
+   * This hook exists for the one measured exception: MiniMax's OWN blocks,
+   * which the M3 tool-continuation chain cannot restart without (#324 B1). The
+   * discrimination is by WIRE (which object answers), never by signature shape
+   * inside the strip — a shape-only rule would delete real reasoning the
+   * moment it met a provider that signs differently.
+   *
+   * Default false: every block is stripped.
+   */
+  preserveThinkingBlock(_block: unknown): boolean {
+    return false;
+  }
+
+  /**
    * Rewrite every tool name in this payload into what the wire accepts, and
    * record the way back.
    *
