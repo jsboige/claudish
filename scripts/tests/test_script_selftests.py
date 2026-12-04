@@ -29,8 +29,18 @@ CHILD ENVIRONMENT. `python -I <script> --selftest`, from the repository root —
 the invocation each script's own docstring documents; `-I` keeps a seat's
 user-site and PYTHON* variables out of the measurement. stdout/stderr are read
 as UTF-8 with errors="replace" (#1186), and the tail is printed on failure.
-sync-cost.py's selftest is the slow one (~41 s measured on a seat, 2026-12-04);
-the per-script bound is 180 s.
+
+WHY EXTRA_ARGS EXISTS (#1410 CR). A selftest may need refs a CI checkout does
+not have. `actions/checkout@v5` at depth 1 on a PR gives the merge ref and no
+local `main`/`upstream/main`, and sync-cost.py's defaults are exactly those two
+(`--fork main`, `--upstream upstream/main`): there it exits 2 before measuring
+("fork ref does not resolve: 'main'") — red for an environmental reason, not for
+a defect. EXTRA_ARGS carries the argv this suite appends per script. For
+sync-cost.py, `--fork HEAD --upstream HEAD` degrades the check to DETERMINISM
+and the `control` block on an empty divergence — not the conflict ordering — and
+runs in ~2 s instead of ~41 s. The trade is pinned from both sides on a
+one-commit repository: the bare form reproduces CI's exit 2, the appended form
+exits 0. The per-script bound stays 180 s.
 
 Exit: 0 all green; 1 at least one selftest failed. Real asserts, so both CI
 steps gate on it — pytest collects the test_* functions, and the per-file
@@ -61,6 +71,18 @@ EXPECTED = sorted([
     "scripts/tool-gap.py",
     "scripts/verify-decision-refs.py",
 ])
+
+# Per script, the argv this suite appends to `<script> --selftest` (#1410 CR).
+# Only scripts whose selftest CANNOT run with its own defaults on a depth-1 CI
+# checkout belong here, and each entry says what it degrades to. Today one:
+# sync-cost.py measures against live refs (`--fork main`, `--upstream
+# upstream/main`), which a depth-1 PR checkout does not have. `HEAD…HEAD`
+# keeps the determinism check and the `control` block on an empty divergence,
+# and drops the conflict ordering (nothing to order). Measured on a seat:
+# rc 0 in ~2 s against ~41 s with the live refs.
+EXTRA_ARGS = {
+    "scripts/sync-cost.py": ["--fork", "HEAD", "--upstream", "HEAD"],
+}
 
 
 def declares_selftest(path):
@@ -106,12 +128,67 @@ def discover(root=_ROOT):
 
 
 def run_selftest(rel):
-    """(returncode, output) of `python -I <rel> --selftest` from the repo root."""
+    """(returncode, output) of `python -I <rel> --selftest` from the repo root,
+    plus the per-script argv in EXTRA_ARGS (#1410 CR)."""
+    argv = [sys.executable, "-I", rel, "--selftest", *EXTRA_ARGS.get(rel, [])]
     try:
         p = subprocess.run(
-            [sys.executable, "-I", rel, "--selftest"],
-            cwd=_ROOT, capture_output=True, text=True,
+            argv, cwd=_ROOT, capture_output=True, text=True,
             encoding="utf-8", errors="replace", env=_CHILD_ENV, timeout=BOUND_S,
+        )
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+    except subprocess.TimeoutExpired:
+        return "TIMEOUT", "no result within %d s" % BOUND_S
+
+
+def _git(cwd, env, *args):
+    """(returncode, output) of a git command — never raises, so a pin can assert
+    on a failure it EXPECTS."""
+    p = subprocess.run(
+        ["git", *args], cwd=cwd, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", env=env, timeout=60,
+    )
+    return p.returncode, (p.stdout or "") + (p.stderr or "")
+
+
+def _one_commit_repo(tmp):
+    """A repository shaped like `actions/checkout@v5` at depth 1 on a PR: ONE
+    commit, on a branch that is not `main`, and no `main` ref at all.
+
+    The git config is isolated (empty GIT_CONFIG_GLOBAL, no system config) on
+    purpose: a seat whose `init.defaultBranch` is `main` would otherwise make
+    the `main` ref exist by accident and silently defeat the pin. Identity comes
+    from the environment for the same reason.
+    """
+    repo = os.path.join(tmp, "ci-shaped")
+    os.makedirs(repo)
+    cfg = os.path.join(tmp, "empty.gitconfig")
+    with open(cfg, "w", encoding="utf-8"):
+        pass
+    env = {
+        **_CHILD_ENV,
+        "GIT_CONFIG_GLOBAL": cfg,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "selftest", "GIT_AUTHOR_EMAIL": "selftest@example.invalid",
+        "GIT_COMMITTER_NAME": "selftest", "GIT_COMMITTER_EMAIL": "selftest@example.invalid",
+    }
+    rc, out = _git(repo, env, "init", "-q", "-b", "ci-shape")
+    assert rc == 0, "git init failed: %s" % out
+    with open(os.path.join(repo, "README.md"), "w", encoding="utf-8") as fh:
+        fh.write("one commit\n")
+    for args in (("add", "README.md"), ("commit", "-q", "-m", "one")):
+        rc, out = _git(repo, env, *args)
+        assert rc == 0, "git %s failed: %s" % (" ".join(args), out)
+    return repo, env
+
+
+def _run_selftest_here(script, extra, cwd, env):
+    """(returncode, output) of `python -I <script> --selftest <extra>` in `cwd`."""
+    try:
+        p = subprocess.run(
+            [sys.executable, "-I", script, "--selftest", *extra],
+            cwd=cwd, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", env=env, timeout=BOUND_S,
         )
         return p.returncode, (p.stdout or "") + (p.stderr or "")
     except subprocess.TimeoutExpired:
@@ -184,11 +261,53 @@ def test_the_suite_is_never_vacuous():
     assert os.path.isdir(os.path.join(_ROOT, "scripts")), "not a checkout with scripts/"
 
 
+def test_extra_args_only_name_declared_scripts():
+    # A key naming a script outside EXPECTED would be argv applied to nothing:
+    # silent by construction, so it is red here.
+    stale = sorted(set(EXTRA_ARGS) - set(EXPECTED))
+    assert not stale, "EXTRA_ARGS names a script outside EXPECTED: %s" % stale
+
+
+def test_sync_cost_selftest_survives_a_depth_one_checkout():
+    """#1410 CR — the reason EXTRA_ARGS exists, pinned from BOTH sides on the
+    same one-commit repository (CI's shape). The bare form must reproduce the
+    environmental red (exit 2, "does not resolve"), the appended argv must be
+    green. Without the first half this would prove only that some argv works;
+    without the second, nothing."""
+    rel = "scripts/sync-cost.py"
+    script = os.path.join(_ROOT, rel)
+    with tempfile.TemporaryDirectory() as tmp:
+        repo, env = _one_commit_repo(tmp)
+        # The fixture's shape is asserted before it is trusted: a `main` ref
+        # here would mean the pin no longer reproduces CI.
+        rc_main, out_main = _git(repo, env, "rev-parse", "--verify", "--quiet", "main^{commit}")
+        assert rc_main != 0, (
+            "the fixture HAS a `main` ref — it would not reproduce CI: %s" % out_main)
+        rc_head, out_head = _git(repo, env, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+        assert rc_head == 0, "the fixture has no HEAD commit: %s" % out_head
+
+        bare_rc, bare_out = _run_selftest_here(script, [], repo, env)
+        assert bare_rc == 2, (
+            "with its own defaults sync-cost.py must reproduce CI's environmental red "
+            "in a depth-1 checkout (exit 2), got %r: %s" % (bare_rc, _printable(bare_out[-400:])))
+        assert "does not resolve" in bare_out, (
+            "the bare form must name the ref that is missing: %s" % _printable(bare_out[-400:]))
+
+        extra = EXTRA_ARGS.get(rel, [])
+        fixed_rc, fixed_out = _run_selftest_here(script, extra, repo, env)
+        assert fixed_rc == 0, (
+            "with EXTRA_ARGS[%r] = %r the selftest must run where CI runs it — "
+            "an empty entry leaves it red: %s"
+            % (rel, extra, _printable(fixed_out[-400:])))
+
+
 if __name__ == "__main__":
     fails = 0
     for fn in [test_discovery_matches_the_pinned_list,
                test_discovery_ignores_a_docstring_example,
                test_discovery_accepts_both_declaration_forms,
+               test_extra_args_only_name_declared_scripts,
+               test_sync_cost_selftest_survives_a_depth_one_checkout,
                test_every_declared_selftest_passes,
                test_a_failure_tail_survives_a_cp1252_runner,
                test_the_suite_is_never_vacuous]:
