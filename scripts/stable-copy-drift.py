@@ -241,7 +241,7 @@ def main(argv=None) -> int:
     try:
         return report(Path(args.repo), args.ref, Path(args.claudish_home))
     except InstrumentError as exc:
-        print("INSTRUMENT-ERROR: %s" % exc)
+        print(("INSTRUMENT-ERROR: %s" % exc).encode(sys.stdout.encoding or "utf-8", errors="backslashreplace").decode(sys.stdout.encoding or "utf-8"))
         print("VERDICT: UNKNOWN (an instrument error is not a verdict)")
         return 2
 

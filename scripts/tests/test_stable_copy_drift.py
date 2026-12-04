@@ -11,6 +11,7 @@ import importlib.util
 import io
 import os
 import subprocess
+import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -147,6 +148,25 @@ def test_an_unresolvable_ref_is_an_instrument_error_not_a_verdict():
     assert "IDENTICAL" not in out and "DRIFT" not in out
 
 
+def test_localized_instrument_error_survives_ascii_stdio():
+    # Run the actual entry point in a new interpreter, injecting a localized git
+    # failure without depending on the host's locale or executable lookup.
+    bootstrap = (
+        "import runpy, subprocess, sys; "
+        "subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 1, b'', "
+        "'erreur \\u00e9'.encode('utf-8')); "
+        "sys.argv = [sys.argv[1]]; runpy.run_path(sys.argv[0], run_name='__main__')"
+    )
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "ascii"
+    result = subprocess.run([sys.executable, "-c", bootstrap, str(TARGET)],
+                            capture_output=True, env=env)
+    assert result.returncode == 2, (result.stdout, result.stderr)
+    assert b"INSTRUMENT-ERROR: git rev-parse --verify --quiet origin/main: erreur \\xe9" in result.stdout
+    assert b"VERDICT: UNKNOWN" in result.stdout
+    assert b"UnicodeEncodeError" not in result.stderr
+
+
 def test_no_git_on_the_path_is_an_instrument_error_not_drift():
     """ai-01 blocked #1423 on this: with git removed from PATH, `subprocess.run` raised
     OSError, which escaped `except InstrumentError`; Python then exits 1 -- the DRIFT band.
@@ -267,9 +287,10 @@ if __name__ == "__main__":
     test_a_seat_without_a_stable_copy_is_not_a_verdict_about_health()
     test_half_a_pair_is_drift_because_the_task_goes_inert()
     test_an_unresolvable_ref_is_an_instrument_error_not_a_verdict()
+    test_localized_instrument_error_survives_ascii_stdio()
     test_the_journal_names_the_file_that_executed()
     test_no_git_on_the_path_is_an_instrument_error_not_drift()
     test_a_pairs_path_absent_at_the_ref_is_an_instrument_error()
     test_commits_since_counts_only_the_commits_that_touch_the_file()
     test_the_journal_reader_takes_the_newest_verdict_line()
-    print("stable-copy-drift pins: 11/11")
+    print("stable-copy-drift pins: 12/12")
