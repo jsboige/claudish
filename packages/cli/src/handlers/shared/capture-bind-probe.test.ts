@@ -30,11 +30,16 @@
  * refresh latches refreshing=true and the cold re-key answers
  * unknown:probing); stamp the completion-time env instead of the call-time
  * dir ⇒ the in-flight re-key pin goes red (dirA's ok served for dirB).
+ * #1370: drop the generation guard in refreshVerdict ⇒ the retirement pins go
+ * red (a retired completion overwrites the next probe's cache or clears the
+ * in-flight flag the next probe owns); drop it in the reader's catch ⇒ the
+ * rejection pin goes red. Production never resets, so the guard is inert
+ * there — the mutant reproduces the test-shard leak only, by construction.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { writeFile as realWriteFile } from "node:fs/promises";
+import { unlink as realUnlink, writeFile as realWriteFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -78,6 +83,26 @@ async function truth(): Promise<string> {
   await captureBindProbeSettleForTests();
   return captureBindWriteVerdict();
 }
+
+/** A hand-released promise — the slow bind a loaded runner gives for free. */
+function gate(): { promise: Promise<void>; release: () => void } {
+  let release!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+}
+
+/** Resolves once the write/unlink it stamps has run to completion. */
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 describe("#291 capture bind-write probe (async refresh, CR #1057)", () => {
   test('env unset ⇒ "disabled" (capture off BY CONFIG, not an incident)', () => {
@@ -350,6 +375,188 @@ describe("#291 capture bind-write probe (async refresh, CR #1057)", () => {
       expect(paths[0].startsWith(dirA)).toBe(true);
     } finally {
       rmSync(dirA, { recursive: true, force: true });
+    }
+  });
+});
+
+// #1370 — the rest-shard leak (run 47009844015, 2nd attempt): a refresh kicked
+// by a test's LAST /health keeps writing after the test ends. The next
+// beforeEach reset unlatched `refreshing` but could not cancel the write; it
+// then published its OWN (dir, TTL) over the next probe's cache and cleared
+// the flag that probe owned, so its second /health answered unknown:probing —
+// the CI signature. The reset now RETIRES the in-flight refresh by
+// generation; these pins hold each clause of that retirement (all four are
+// deterministic: the fs seam orders the two completions).
+describe("#1370 reset retires in-flight probes (rest-shard leak)", () => {
+  test("a completion that outlives its reset publishes nothing — the next test reads cold, never the old dir's verdict", async () => {
+    const dirA = mkdtempSync(join(tmpdir(), "bind-probe-1370-u1-"));
+    const hung = gate();
+    const landed = deferred();
+    setCaptureBindProbeFsForTests({
+      writeFile: (async (file: any, data: any) => {
+        await hung.promise;
+        await realWriteFile(file, data);
+      }) as typeof realWriteFile,
+      unlink: (async (file: any) => {
+        try {
+          await realUnlink(file);
+        } finally {
+          landed.resolve();
+        }
+      }) as typeof realUnlink,
+    });
+    try {
+      // TTL 60 s: a published verdict would be served as FRESH for a minute —
+      // the retired "ok" cannot hide behind an already-expired cache.
+      process.env[CAPTURE_PROBE_TTL_ENV] = "60000";
+      process.env.CLAUDISH_CAPTURE_DIR = dirA;
+      expect(captureBindWriteVerdict()).toBe("unknown:probing"); // R0 in flight
+      resetCaptureBindProbeForTests(); // the next test's beforeEach
+      hung.release(); // R0 lands AFTER the reset
+      await landed.promise;
+      await sleep(0); // one macrotask: the refresh's publish (if any) has run
+      setCaptureBindProbeFsForTests(); // the final read probes on the real fs
+      // Cold: the retired R0 may not hand dirA's "ok" to the next test.
+      expect(captureBindWriteVerdict()).toBe("unknown:probing");
+    } finally {
+      hung.release();
+      setCaptureBindProbeFsForTests();
+      await captureBindProbeSettleForTests();
+      rmSync(dirA, { recursive: true, force: true });
+    }
+  });
+
+  test("a retired completion landing while the next probe runs clears nothing — its settle still waits for its own write", async () => {
+    const dirA = mkdtempSync(join(tmpdir(), "bind-probe-1370-u2-"));
+    const blocker = join(tmpdir(), `bind-probe-1370-u2-blocker-${process.pid}`);
+    writeFileSync(blocker, "not a dir");
+    const gateA = gate();
+    const gateB = gate();
+    const r0Landed = deferred();
+    setCaptureBindProbeFsForTests({
+      writeFile: (async (file: any, data: any) => {
+        if (String(file).startsWith(dirA)) await gateA.promise;
+        else await gateB.promise;
+        await realWriteFile(file, data);
+      }) as typeof realWriteFile,
+      unlink: (async (file: any) => {
+        try {
+          await realUnlink(file);
+        } finally {
+          if (String(file).startsWith(dirA)) r0Landed.resolve();
+        }
+      }) as typeof realUnlink,
+    });
+    try {
+      process.env[CAPTURE_PROBE_TTL_ENV] = "0";
+      process.env.CLAUDISH_CAPTURE_DIR = dirA;
+      expect(captureBindWriteVerdict()).toBe("unknown:probing"); // R0, held on dirA
+      resetCaptureBindProbeForTests(); // the next test's beforeEach
+      process.env.CLAUDISH_CAPTURE_DIR = blocker;
+      expect(captureBindWriteVerdict()).toBe("unknown:probing"); // R1, held on the dead bind
+      expect(captureBindProbeRefreshingForTests()).toBe(true);
+      gateA.release(); // R0 lands NOW, while R1 is still in flight
+      await r0Landed.promise;
+      await sleep(0);
+      // The flag belongs to R1: a retired R0 clearing it would end the next
+      // test's settle early, while its own write is still running (the CI red).
+      expect(captureBindProbeRefreshingForTests()).toBe(true);
+      gateB.release();
+      await captureBindProbeSettleForTests();
+      expect(captureBindWriteVerdict()).toMatch(/^error:[A-Z]+/);
+    } finally {
+      gateA.release();
+      gateB.release();
+      setCaptureBindProbeFsForTests();
+      await captureBindProbeSettleForTests();
+      rmSync(dirA, { recursive: true, force: true });
+      rmSync(blocker, { force: true });
+    }
+  });
+
+  test("a retired completion landing AFTER the next probe's publish does not overwrite it", async () => {
+    const dirA = mkdtempSync(join(tmpdir(), "bind-probe-1370-u3-"));
+    const blocker = join(tmpdir(), `bind-probe-1370-u3-blocker-${process.pid}`);
+    writeFileSync(blocker, "not a dir");
+    const gateA = gate();
+    const r0Landed = deferred();
+    setCaptureBindProbeFsForTests({
+      writeFile: (async (file: any, data: any) => {
+        if (String(file).startsWith(dirA)) await gateA.promise;
+        await realWriteFile(file, data);
+      }) as typeof realWriteFile,
+      unlink: (async (file: any) => {
+        try {
+          await realUnlink(file);
+        } finally {
+          if (String(file).startsWith(dirA)) r0Landed.resolve();
+        }
+      }) as typeof realUnlink,
+    });
+    try {
+      process.env[CAPTURE_PROBE_TTL_ENV] = "0";
+      process.env.CLAUDISH_CAPTURE_DIR = dirA;
+      expect(captureBindWriteVerdict()).toBe("unknown:probing"); // R0, held on dirA
+      resetCaptureBindProbeForTests();
+      process.env.CLAUDISH_CAPTURE_DIR = blocker;
+      expect(captureBindWriteVerdict()).toBe("unknown:probing"); // R1 (fast: dead bind)
+      await captureBindProbeSettleForTests(); // R1 published the dead bind
+      expect(captureBindWriteVerdict()).toMatch(/^error:[A-Z]+/); // …and kicked R2
+      await captureBindProbeSettleForTests(); // R2 landed: cache = dead bind
+      gateA.release(); // R0 lands LAST
+      await r0Landed.promise;
+      await sleep(0);
+      // The published truth survives: a retired completion overwrites nothing.
+      expect(captureBindWriteVerdict()).toMatch(/^error:[A-Z]+/);
+    } finally {
+      gateA.release();
+      setCaptureBindProbeFsForTests();
+      await captureBindProbeSettleForTests();
+      rmSync(dirA, { recursive: true, force: true });
+      rmSync(blocker, { force: true });
+    }
+  });
+
+  test("a retired refresh that REJECTS (the reader's catch path) clears nothing either", async () => {
+    const dirA = mkdtempSync(join(tmpdir(), "bind-probe-1370-u4-"));
+    const blocker = join(tmpdir(), `bind-probe-1370-u4-blocker-${process.pid}`);
+    writeFileSync(blocker, "not a dir");
+    const gateB = gate();
+    setCaptureBindProbeFsForTests({
+      writeFile: (async (file: any, data: any) => {
+        if (String(file).startsWith(dirA)) {
+          // A wrapped fs error whose `code` accessor throws: errorTag() throws
+          // INSIDE refreshVerdict's own catch, so the refresh itself REJECTS
+          // and only the reader's .catch can run.
+          throw {
+            get code(): unknown {
+              throw new Error("code accessor threw");
+            },
+          };
+        }
+        await gateB.promise;
+        return realWriteFile(file, data);
+      }) as typeof realWriteFile,
+    });
+    try {
+      process.env[CAPTURE_PROBE_TTL_ENV] = "0";
+      process.env.CLAUDISH_CAPTURE_DIR = dirA;
+      expect(captureBindWriteVerdict()).toBe("unknown:probing"); // R0: will reject
+      resetCaptureBindProbeForTests();
+      process.env.CLAUDISH_CAPTURE_DIR = blocker;
+      expect(captureBindWriteVerdict()).toBe("unknown:probing"); // R1, held
+      await sleep(0); // R0's rejection reaches the .catch
+      // R1's flag is not the retired refresh's to clear.
+      expect(captureBindProbeRefreshingForTests()).toBe(true);
+      gateB.release();
+      await captureBindProbeSettleForTests();
+      expect(captureBindWriteVerdict()).toMatch(/^error:[A-Z]+/);
+    } finally {
+      gateB.release();
+      setCaptureBindProbeFsForTests();
+      await captureBindProbeSettleForTests();
+      rmSync(dirA, { recursive: true, force: true });
+      rmSync(blocker, { force: true });
     }
   });
 });
