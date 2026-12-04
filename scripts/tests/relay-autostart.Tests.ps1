@@ -65,25 +65,47 @@ BeforeAll {
     }
 
     function script:Get-FreePort {
+        param(
+            # Test seam (#1350): decides whether ONE candidate port is usable.
+            # Left empty, the real loopback bind below is used; the #1350 pins
+            # pass a stub that refuses a fixed block without touching a socket.
+            [scriptblock]$TryBind,
+            [int]$Draws = 64
+        )
         # NOT New TcpListener(...,0): that hands out a port from Windows' ephemeral
         # range (49152+), which any outgoing connection can occupy between the pick
         # and the guard's probe -- measured flaky on 2026-11-01 (the guard read
         # "pipe up" and the marker never appeared). Below that range the window is
         # a bind test, not a race with the ephemeral allocator.
-        $base = 21000 + (Get-Random -Maximum 4000)
-        for ($i = 0; $i -lt 50; $i++) {
-            $p = $base + $i
-            $l = $null
-            try {
-                $l = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $p)
-                $l.Start()
-                $l.Stop()
-                return $p
-            } catch {
-                if ($l) { try { $l.Stop() } catch { } }
+        #
+        # RANDOM DRAWS, not 50 consecutive ports (#1350). Windows reserves TCP
+        # port BLOCKS (Hyper-V/WSL): `netsh int ipv4 show excludedportrange
+        # protocol=tcp` listed three blocks of 200 inside this range on po-2025
+        # (24008-24207, 24236-24435, 24505-24704), so ~11% of walks started
+        # inside one and threw after exhausting all 50 tries there. A random
+        # draw turns a reserved block into a local miss; with 64 draws the
+        # all-refused outcome needs ~0.15^64. The block list is per machine and
+        # moves at reboot, so this must not read it.
+        if (-not $TryBind) {
+            $TryBind = {
+                param([int]$Candidate)
+                $l = $null
+                try {
+                    $l = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $Candidate)
+                    $l.Start()
+                    $l.Stop()
+                    return $true
+                } catch {
+                    if ($l) { try { $l.Stop() } catch { } }
+                    return $false
+                }
             }
         }
-        throw 'no free port found in the fixture range 21000-25049'
+        for ($i = 0; $i -lt $Draws; $i++) {
+            $p = 21000 + (Get-Random -Maximum 4000)
+            if (& $TryBind $p) { return $p }
+        }
+        throw 'no free port found in the fixture range 21000-24999 after 64 random draws'
     }
 }
 
@@ -189,5 +211,72 @@ Describe 'install-relay-autostart.ps1' {
         $LASTEXITCODE | Should -Not -Be 0
         $out | Should -Match 'relay\.js not found'
         Test-Path -LiteralPath (Join-Path $dir 'relay-guard.ps1') | Should -Be $false
+    }
+}
+
+Describe 'Get-FreePort (#1350)' {
+
+    # The helper used to walk 50 CONSECUTIVE ports from one random base. Windows
+    # reserves TCP blocks (Hyper-V/WSL), and po-2025 measured three 200-port
+    # blocks inside 21000-24999: a base inside the first 151 ports of a block
+    # died there -- ~11% of calls. These pins hold the two properties the fix
+    # buys, with a stubbed bind so they do not depend on THIS machine's
+    # exclusion map (which moves at reboot).
+
+    It '#1350: a run of 50 refusals does not exhaust the picks - it draws again' {
+        # Deterministic, not probabilistic: the first 50 candidate ports are
+        # refused, so the consecutive-walk implementation throws here every
+        # time (it gives up after exactly 50 tries), while a sampler simply
+        # draws a 51st port. The random base cannot make this pass by luck.
+        $script:draws = 0
+        $p = Get-FreePort -TryBind {
+            param([int]$Candidate)
+            $script:draws++
+            return ($script:draws -gt 50)
+        }
+        $script:draws | Should -Be 51
+        ($p -ge 21000 -and $p -le 24999) | Should -Be $true
+    }
+
+    It '#1350: a 200-port reserved block inside the range is never returned' {
+        # po-2025's measured geometry, one block of the three (24008-24207).
+        # 20 rounds: even a sampler that sometimes landed in the block would be
+        # caught, and any returned port inside it is a contract failure.
+        $script:blockLo = 24008
+        $script:blockHi = 24207
+        for ($round = 0; $round -lt 20; $round++) {
+            $p = Get-FreePort -TryBind {
+                param([int]$Candidate)
+                return ($Candidate -lt $script:blockLo -or $Candidate -gt $script:blockHi)
+            }
+            ($p -lt $script:blockLo -or $p -gt $script:blockHi) | Should -Be $true
+        }
+    }
+
+    It '#1350: the DEFAULT bind still returns a port below the ephemeral range' {
+        # The seam must not have replaced the real behaviour: no -TryBind means
+        # a real loopback bind, and the port it returns must actually bind.
+        $p = Get-FreePort
+        ($p -ge 21000 -and $p -le 24999) | Should -Be $true
+        $again = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $p)
+        try {
+            $again.Start()
+            $again.Stop()
+        } catch {
+            throw "Get-FreePort returned $p but it does not bind: $_"
+        }
+    }
+
+    It '#1350: the draw spans the declared range, not a slice of it' {
+        # Added after a mutant SURVIVED: narrowing the draw to 21000-21049 kept
+        # every other pin green, because a 50-port window is still "below the
+        # ephemeral range". That shape is exactly the bug class -- a slice that
+        # lands on a reserved block exhausts itself -- so the support has to be
+        # pinned. A uniform sampler over 4000 ports puts 20 picks inside one
+        # 50-wide window with probability ~(50/4000)^19; the stub accepts every
+        # candidate, so this costs no socket.
+        $ports = 1..20 | ForEach-Object { Get-FreePort -TryBind { param([int]$Candidate) return $true } }
+        $span = $ports | Measure-Object -Minimum -Maximum
+        ($span.Maximum - $span.Minimum) | Should -BeGreaterThan 50
     }
 }
