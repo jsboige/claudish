@@ -36,10 +36,11 @@ Counting traps this script exists to avoid
    request file is read — the `model` field is at the top of the JSON object.
 6. The capture counter is PER PROCESS and ZERO-PADDED on both halves
    (`req-1-0001-…` / `resp-1-r0001-…`). Key the pairing on `(pid, int(N))`:
-   normalising ONE side only hides every request served by a process that had
-   restarted (measured 03/12 — the pairing missed 41 % of a window, and the
-   missed ones were not a sample but the short-lived process runs, which reads
-   as a per-seat fact). The repo already applies this rule elsewhere:
+   normalising ONE side only hides the first 999 requests of every process
+   START (measured 03/12 — the pairing missed 41 % of that window; measured
+   04/12 on the hub's last 24 h: 3 starts, 2 997 requests, 3.4 % of 88 572 —
+   so the blind spot is per RESTART, not a fixed share, and it reads as a
+   per-seat fact). The repo already applies this rule elsewhere:
    `native-consumption.py` keys on `(pid, int(N))` for the same reason.
 
 By seat (--by-seat)
@@ -262,10 +263,13 @@ def scan(captures: str, since_ts: float, until_ts: float, max_pairs: int = 4000,
     # The normalization was the bigger bug: the request side kept the raw
     # zero-padded string ("0001") while the response side was stripped
     # ("1"), so the two halves of a pair never met — except when the counter
-    # had reached 5 digits (>= 10000), i.e. for the long-lived process runs
-    # only. Measured on the same window: 1 597 of 2 712 requests matched, and
+    # had reached 4 digits (N >= 1000), i.e. for the long-lived process runs
+    # only. BOTH writers pad to FOUR — `request-logger.ts:238` and
+    # `response-capture.ts:134` — so "0999" met "999" never, and "1000" met
+    # "1000" always: the old join matched from N >= 1000, NOT from 10 000.
+    # Measured on the same window: 1 597 of 2 712 requests matched, and
     # the matched set was NOT a sample — it was the requests served by the
-    # processes that had survived 10 000 requests. A blind spot shaped like
+    # processes that had survived 1 000 requests. A blind spot shaped like
     # a process lifetime reads as a per-seat fact. The blind spot was 41 %.
     reqs = defaultdict(list)   # (pid, N) -> [(ts, path, raw_ts)]
     resps = defaultdict(list)  # (pid, N) -> [(ts, model, raw_ts)]
@@ -705,7 +709,8 @@ def selftest():
         # response side, so the two never met and the blind spot had the shape
         # of a process lifetime (measured: 41 % of the requests, 1 597 of
         # 2 712 on the hub window, the matched ones being the runs that had
-        # reached 10 000 requests). The `native` (Anthropic subscription) and
+        # reached 1 000 requests — the writers pad to FOUR, so the old join
+        # matched from N >= 1000). The `native` (Anthropic subscription) and
         # `responses` (OpenAI Responses) shapes were not in the alternation at
         # all: 214 response files invisible in one window.
         with tempfile.TemporaryDirectory() as d3:
@@ -756,10 +761,87 @@ def selftest():
                 fails.append("by-seat render: the coverage line is missing")
             if "66.7%" not in txt3:
                 fails.append("by-seat render: the per-seat coverage (2 of 3 for po-2025) is wrong")
+            # The GLOBAL coverage VALUE (the sweep of 04/12: hardcoding it to
+            # 100.0 left every pin green — the per-seat column was pinned, the
+            # total was not). Here: 3 matched of 4 requests = 75.0 %.
+            if "coverage: 3 of 4 requests resolved (75.0 %)" not in txt3:
+                fails.append("by-seat render: the GLOBAL coverage value is wrong "
+                             "(3 of 4 requests resolved = 75.0 %)")
+            # The seat's PAYG share is computed on the RESOLVED PAIRS, never on
+            # its requests: a seat at 33 % coverage and a seat at 90 % print
+            # the same share, and only one of them is a fact about that seat.
+            # po-2025 here: 1 PAYG of 2 pairs = 50.0 % (on its 3 requests it
+            # would read 33.3 %). The column is the 5th field of the row.
+            row3 = [ln for ln in txt3.splitlines() if ln.startswith("myia-po-2025:-")]
+            if not row3:
+                fails.append("by-seat render: the po-2025 row is missing")
+            else:
+                f3 = row3[0].split()
+                if len(f3) < 6 or f3[4] != "50.0%":
+                    fails.append(f"by-seat render: the seat PAYG share must be computed on the "
+                                 f"PAIRS (1 of 2 = 50.0 %), got {f3[4:6]}")
             doc3 = by_seat_json(agg3, stats3)
             if doc3["seats"]["myia-po-2025:-"]["coverage"] != 66.7:
                 fails.append(f"by-seat json: the per-seat coverage is wrong "
                              f"({doc3['seats']['myia-po-2025:-']['coverage']})")
+
+        # A FOURTH synthetic corpus: the two pairing GUARDS, each pinned from
+        # the side ai-01's CR named (04/12). These two lines decide whether a
+        # pair exists AT ALL, and no corpus exercised either: a request with
+        # two candidate responses in the window, and a response past the
+        # window's end. The two mutants — `if ok:` (ambiguous pairs accepted
+        # silently) and `ts <= c[0]` (the 300 s bound dropped) — left all 34
+        # pins green.
+        # The corpus carries a third shape: an envelope that parses and
+        # carries NO machine. The `<no-machine>` sentinel had never been
+        # reached by any corpus.
+        with tempfile.TemporaryDirectory() as d4:
+            def write4(name, body=b""):
+                with open(os.path.join(d4, name), "wb") as f:
+                    f.write(body)
+
+            t4 = "2026-12-03T09-00-00-000Z"
+            # no machine in the envelope, but a lane: "<no-machine>:nb-coder"
+            write4(f"req-2-0001-{t4}-direct.json",
+                   json.dumps({"ts": "2026-12-03T09:00:00.000Z", "lane": "nb-coder",
+                               "entrypoint": "claude-vscode", "device_id8": "a1b2c3d4",
+                               "body": {"model": "claude-sonnet-5-5"}}).encode())
+            write4("resp-2-r0001-2026-12-03T09-00-02-000Z-native-claude-sonnet-5-5.sse",
+                   b"data: {}\n\n")
+            # TWO responses for the same request, both inside the window
+            write4(f"req-2-0002-{t4}-direct.json",
+                   env("myia-po-2029", "", {"model": "claude-sonnet-5-5"}))
+            write4("resp-2-r0002-2026-12-03T09-00-01-000Z-openai-glm-5.3.sse", b"data: {}\n\n")
+            write4("resp-2-r0002-2026-12-03T09-00-02-000Z-openai-deepseek-flash.sse", b"data: {}\n\n")
+            # a response 301 s later: outside the window, so UNMATCHED
+            write4(f"req-2-0003-{t4}-direct.json",
+                   env("myia-po-2029", "", {"model": "claude-haiku-5-5"}))
+            write4("resp-2-r0003-2026-12-03T09-05-01-000Z-openai-deepseek-flash.sse",
+                   b"data: {}\n\n")
+
+            s4 = parse_ts("2026-12-03T00-00-00-000Z")
+            u4 = parse_ts("2026-12-04T00-00-00-000Z")
+            pairs4, stats4 = scan(d4, s4, u4, reader=read_request_meta)
+            agg4 = aggregate_by_seat(pairs4)
+            # Two responses in the window are AMBIGUOUS (never a pair), and a
+            # response at ts + 301 s is outside it (the request is UNMATCHED).
+            if stats4["matched"] != 1:
+                fails.append(f"pairing guards: expected 1 matched, got {stats4['matched']} "
+                             "(two responses in the window are AMBIGUOUS, and a response "
+                             "at ts+301 s is outside it)")
+            if stats4["ambiguous"] != 1:
+                fails.append(f"pairing guards: expected 1 ambiguous, got {stats4['ambiguous']} "
+                             "(two responses for the same request must never be a pair)")
+            if stats4["unmatched"] != 1:
+                fails.append(f"pairing guards: expected 1 unmatched, got {stats4['unmatched']} "
+                             "(a response at ts+301 s is outside the 300 s window)")
+            # The sentinel: an envelope that parses and names no machine.
+            if agg4["seat_n"].get(f"{NO_MACHINE}:nb-coder") != 1:
+                fails.append(f"pairing guards: a pair whose envelope carries no machine must "
+                             f"land under {NO_MACHINE}:<lane>, got {dict(agg4['seat_n'])}")
+            # ...and it is COUNTED, not dropped.
+            if stats4["requests"] != 3:
+                fails.append(f"pairing guards: expected 3 requests counted, got {stats4['requests']}")
 
         if fails:
             print("SELFTEST FAIL")
@@ -774,7 +856,10 @@ def selftest():
               "json x2, main) + 9 pairing-shape pins "
               "(padded N pairs, native shape, responses shape, unmatched counted, "
               "PAYG count, native not PAYG, seat request totals x2, coverage line, "
-              "coverage value, json coverage)")
+              "coverage value, json coverage) + 7 guard pins "
+              "(one pair only, ambiguous not paired, unmatched past the 300 s window, "
+              "<no-machine> reached, requests counted, global coverage value, "
+              "seat PAYG share on the pairs)")
         return 0
 
 
