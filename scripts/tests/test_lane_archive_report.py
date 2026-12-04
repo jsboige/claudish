@@ -540,6 +540,23 @@ def test_main_exits():
         # A copy cut mid-way: the sound archive, truncated.
         with open(good, "rb") as fh:
             sound = fh.read()
+        # A cut that lands in the SIGNATURE BLOCK raises a different family:
+        # py7zr reads the 6-byte signature and then wants 4 more bytes, so the
+        # open raises `struct.error` ("unpack requires a buffer of 4 bytes"),
+        # not `Bad7zFile`. It is the case the re-review reproduced on a real
+        # archive ("next header size 23 exceeds the archive size"), and the
+        # fix has to catch that family too - pinned here, or removing
+        # `struct.error` from the caught tuple would go unnoticed.
+        cut = os.path.join(tmp, "cut-signature.7z")
+        with open(cut, "wb") as fh:
+            fh.write(sound[:6])
+        code, _out, err = _run_main(["--archive", cut])
+        check("exit/2 on a cut inside the signature block", code == 2,
+              "code=%s" % code)
+        check("exit/2 on a cut inside the signature block prints no traceback",
+              err.count("\n") == 1 and "Traceback" not in err, repr(err))
+        check("exit/2 on a cut inside the signature block names the family",
+              "struct.error" in err, repr(err))
         for share in (0.25, 0.5):
             cut = os.path.join(tmp, "cut-%s.7z" % share)
             with open(cut, "wb") as fh:
@@ -549,6 +566,28 @@ def test_main_exits():
                   code == 2, "code=%s" % code)
             check("exit/2 on a truncated archive (%s) prints no traceback" % share,
                   err.count("\n") == 1 and "Traceback" not in err, repr(err))
+
+        # The third family: a byte-flipped payload. py7zr writes the header
+        # LZMA-COMPRESSED at the end of the file, so corrupting the bytes that
+        # end 32 B before the end makes the OPEN raise `lzma.LZMAError`
+        # ("Corrupt input data") - not `Bad7zFile`, not `struct.error`. The
+        # offset is taken FROM THE END on purpose: the archive is not
+        # byte-identical from one build to the next (794-803 B measured over
+        # four builds of this corpus), and an offset from the start would
+        # drift out of the header.
+        flip = bytearray(sound)
+        for i in range(len(flip) - 40, len(flip) - 32):
+            flip[i] ^= 0xFF
+        flipped = os.path.join(tmp, "flipped.7z")
+        with open(flipped, "wb") as fh:
+            fh.write(bytes(flip))
+        code, _out, err = _run_main(["--archive", flipped])
+        check("exit/2 on a byte-flipped encoded header", code == 2,
+              "code=%s" % code)
+        check("exit/2 on a byte-flipped encoded header prints no traceback",
+              err.count("\n") == 1 and "Traceback" not in err, repr(err))
+        check("exit/2 on a byte-flipped encoded header names the family",
+              "LZMAError" in err, repr(err))
 
         # A member whose CONTENT contradicts its NAME: the stream is
         # desynchronised — exit 3, and no table.

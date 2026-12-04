@@ -162,7 +162,10 @@ def read_header(archive, day=None):
                     continue
                 out.append((fi.filename, name, fi.uncompressed))
     except unreadable as exc:
-        raise ValueError("%s: %s" % (type(exc).__name__, exc)) from exc
+        # `struct.error` is named "error" by its class, which reads as a typo
+        # on a stderr line: name the family as a reader knows it.
+        family = "struct.error" if isinstance(exc, struct.error) else type(exc).__name__
+        raise ValueError("%s: %s" % (family, exc)) from exc
     return out
 
 
