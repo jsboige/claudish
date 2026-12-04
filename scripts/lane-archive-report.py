@@ -25,6 +25,14 @@ file at all.
 Scope: one archive per process. A week is one process per day — the days are
 independent, and each archive is read once.
 
+Dependencies: `py7zr` — declared by the `scripts-tests` CI job only
+(`.github/workflows/test.yml:168`), so a seat that runs the instrument
+locally installs it itself (`python -m pip install --user py7zr`; a
+`python -I` run does NOT see a user-site copy — the isolated mode drops it).
+The `7z`/`7zr` BINARY is declared nowhere: it is detected on the seat
+(`7zr`/`7z`/`7za` on PATH, then the known install paths) and its absence is an
+instrument error (exit 2), never a wrong number.
+
 Usage:
     python scripts/lane-archive-report.py --archive "<hub>/archive/captures-2026-12-03.7z"
     python scripts/lane-archive-report.py --archives-dir "<hub>/archive" --day 2026-12-03 --lane nb-coder --json
@@ -63,12 +71,33 @@ def _load(path, name):
 _TC = _load(os.path.join(_HERE, "traffic-consumption.py"), "tc")
 _LDR = _load(os.path.join(_HERE, "lane-daily-report.py"), "ldr")
 
+class InstrumentMissing(Exception):
+    """A dependency of the reader is absent (`py7zr`, the 7z binary).
+
+    Deliberately NOT a `RuntimeError`: the caller maps `RuntimeError` to exit 3
+    (a stream that ran and disagreed) and this to exit 2. An instrument that
+    cannot run must not borrow the band of a desynchronised stream (#1413,
+    point 3)."""
+
+
+def _winget_7zr():
+    """The winget-installed `7zr`, built from `%LOCALAPPDATA%`.
+
+    The path is seat-independent on purpose: the previous literal carried one
+    user's home and could only ever match that seat."""
+    base = os.environ.get("LOCALAPPDATA") or ""
+    if not base:
+        return None
+    return os.path.join(base, "Microsoft", "WinGet", "Packages",
+                        "7zip.7zr_Microsoft.Winget.Source_8wekyb3d8bbwe",
+                        "7zr.exe")
+
+
 SEVENZ_CANDIDATES = [
     r"C:\Program Files\7-Zip\7z.exe",
     r"C:\Program Files\NVIDIA Corporation\NVIDIA App\7z.exe",
     r"C:\PortableApps\7-ZipPortable\App\7-Zip64\7z.exe",
-    r"C:\Users\jsboi\AppData\Local\Microsoft\WinGet\Packages\7zip.7zr_Microsoft.Winget.Source_8wekyb3d8bbwe\7zr.exe",
-]
+] + ([_winget_7zr()] if _winget_7zr() else [])
 
 
 def find_7z(explicit=None):
@@ -99,7 +128,10 @@ def read_header(archive, day=None):
     reader can split the stream on the sizes alone. (The `7z l` LISTING is
     name-sorted and must not be used for this — see
     `harness-mobilization-measure.py`.)"""
-    import py7zr
+    try:
+        import py7zr
+    except ImportError as exc:
+        raise InstrumentMissing("py7zr is not installed on this seat (%s)" % exc)
     keep = _TC.day_member_filter(day) if day else None
     out = []
     with py7zr.SevenZipFile(archive, mode="r") as z:
@@ -353,31 +385,43 @@ def read_stream(header, stream, lane_filter=None):
 
 def read_archive(archive, day=None, lane_filter=None, sevenz=None, tmpdir=None):
     """The report of one archive. Raises `RuntimeError` on a desynchronised
-    stream (the caller turns that into exit 3)."""
+    stream (the caller turns that into exit 3) and `InstrumentMissing` when a
+    dependency is absent (exit 2).
+
+    The member list is a scratch file: inside `tmpdir` when the caller gives
+    one (the caller owns it), in a temporary directory removed here otherwise
+    — a leaked `lane-archive-*` per run is a week of `%TEMP%` on a cron."""
     header = read_header(archive, day)
     if not header:
         raise ValueError("no member for %s in %s" % (day or "the day", archive))
-    tmp = tmpdir or tempfile.mkdtemp(prefix="lane-archive-")
-    listfile = os.path.join(tmp, "members.txt")
-    with open(listfile, "w", encoding="utf-8", newline="\n") as fh:
-        for stored, _name, _size in header:
-            fh.write(stored + "\n")
-    exe = sevenz or find_7z()
+    # An explicit path that does not exist is a missing binary, not a
+    # FileNotFound from the child: find_7z answers None for it.
+    exe = find_7z(sevenz)
     if not exe:
-        raise RuntimeError("no 7z executable found (7zr/7z on PATH, %s)"
-                           % " | ".join(SEVENZ_CANDIDATES))
-    proc = subprocess.Popen([exe, "e", "-so", archive, "@" + listfile],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        raise InstrumentMissing("no 7z executable found (7zr/7z/7za on PATH, %s)"
+                                % " | ".join(SEVENZ_CANDIDATES))
+    own_tmp = tmpdir is None
+    tmp = tmpdir or tempfile.mkdtemp(prefix="lane-archive-")
     try:
-        report = read_stream(header, proc.stdout, lane_filter)
-    finally:
+        listfile = os.path.join(tmp, "members.txt")
+        with open(listfile, "w", encoding="utf-8", newline="\n") as fh:
+            for stored, _name, _size in header:
+                fh.write(stored + "\n")
+        proc = subprocess.Popen([exe, "e", "-so", archive, "@" + listfile],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            proc.stdout.close()
-        except OSError:
-            pass
-        err = proc.stderr.read()
-        proc.wait()
-        proc.stderr.close()
+            report = read_stream(header, proc.stdout, lane_filter)
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+            err = proc.stderr.read()
+            proc.wait()
+            proc.stderr.close()
+    finally:
+        if own_tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
     report.update({
         "archive": os.path.basename(archive),
         "day": day,
@@ -423,6 +467,10 @@ def main(argv=None):
     try:
         report = read_archive(archive, day or None, args.lane or None,
                               args.sevenz or None)
+    except InstrumentMissing as exc:
+        # Exit 2, never the desynchronised band: the stream did not run.
+        print("instrument incomplet : %s" % exc, file=sys.stderr)
+        return 2
     except RuntimeError as exc:
         print("LECTURE IMPOSSIBLE : %s" % exc, file=sys.stderr)
         return 3

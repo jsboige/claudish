@@ -17,11 +17,29 @@ Pinned here:
      `lane-daily-report.py` on the same synthetic captures (lane, served
      model, request count, prompt tokens, output tokens, unpaired);
   5. the same equivalence through the real `7z e -so` path when a 7z binary
-     is on the seat (skipped, not failed, when it is not).
+     is on the seat (skipped, not failed, when it is not);
+  6. the exit codes of `main()`: 0 (sound archive), 2 (absent archive, absent
+     7z binary, absent `py7zr`), 3 (desynchronised stream).
+
+The fixture is built so that the equivalence pin is NOT vacuous:
+  * the responses are stamped 2 s AFTER their requests — `pick_request` keeps
+    a candidate only when `request.ts <= response.ts`, and the request's ts
+    carries its `-direct` suffix (`"...-000Z-direct" > "...-000Z"`), so a
+    same-instant pair leaves EVERY response unpaired and both tables empty
+    (the defect the review of `eb01b640` measured);
+  * TWO lanes are paired, so a lane filter that runs, is inverted, or is
+    inert changes the table;
+  * one request carries NO lane and is paired: it must land in no lane at
+    all, never in a default one;
+  * `cache_creation_input_tokens` is NOT zero, so dropping it from the token
+    sum changes the number;
+  * the archive holds a SECOND day, so a day filter that is ignored shows up;
+  * the durations are asserted, not only the counts.
 
 Run: python scripts/tests/test_lane_archive_report.py
 """
 
+import contextlib
 import importlib.util
 import io
 import json
@@ -60,10 +78,16 @@ def check(name, cond, detail=""):
 
 PID = 42
 REQN = 7
-TS = "2026-12-02T10-00-00-000Z"
+TS = "2026-12-02T10-00-00-000Z"          # the REQUEST sample
+TS_RESP = "2026-12-02T10-00-02-000Z"      # the RESPONSE sample: 2 s later
+OTHER_DAY = "2026-12-09T10-00-00-000Z"
+LANE_A = "nb-coder"
+LANE_B = "nb-other"
+SERVED_A = "MiniMax-M3.1-Flash"
+SERVED_B = "deepseek-chat"
 
 
-def req_text(lane="nb-coder", ts=TS, pid=PID, model="nb-minimax"):
+def req_text(lane=LANE_A, ts=TS, pid=PID, model="nb-minimax"):
     """A request capture: the envelope (lane, machine, model) then the body."""
     return json.dumps({
         "ts": ts,
@@ -81,9 +105,13 @@ def req_text(lane="nb-coder", ts=TS, pid=PID, model="nb-minimax"):
     }) + "\n"
 
 
-def resp_text(served="MiniMax-M3.1-Flash", reqn=REQN, pid=PID,
-              inp=100, out=25, cr=10, cc=0):
-    """A response capture: the header, then the SSE usage blocks."""
+def resp_text(served=SERVED_A, reqn=REQN, pid=PID,
+              inp=100, out=25, cr=10, cc=3):
+    """A response capture: the header, then the SSE usage blocks.
+
+    `cc` (cache creation) is NOT zero on purpose: the prompt tokens are
+    `in + cache_read + cache_creation`, so a reader that drops the cache
+    creation from the sum changes the number."""
     return (
         "# claudish response capture\n"
         "# parser=anthropic-sse model=%s reqN=%d pid=%d\n"
@@ -104,27 +132,64 @@ def resp_text(served="MiniMax-M3.1-Flash", reqn=REQN, pid=PID,
 
 
 def build_corpus(root):
-    """The synthetic corpus: 3 requests, 4 responses.
+    """The synthetic corpus: 4 requests, 4 responses.
 
-    * req 7 / lane nb-coder  -> resp 7 (paired, counted)
-    * req 8 / lane ''        -> resp 8 (paired, NO lane: not attributed)
-    * req 9 / lane nb-coder  -> no response (the request is not counted:
-                               the loose instrument counts RESPONSES)
-    * resp 99                -> no request (unpaired)
-    """
+    * req 7  / lane nb-coder  -> resp 7  (paired, counted)
+    * req 8  / lane ''         -> resp 8  (paired, NO lane: not attributed)
+    * req 9  / lane nb-coder  -> no response (the request is not counted:
+                                the loose instrument counts RESPONSES)
+    * req 10 / lane nb-other  -> resp 10 (paired, a SECOND lane)
+    * resp 99                  -> no request (unpaired)
+
+    The responses are stamped 2 s after the requests: `pick_request` keeps a
+    candidate only when `request.ts <= response.ts`, and the request's ts
+    carries its `-direct` suffix — the same instant would leave every
+    response unpaired and both tables empty."""
     os.makedirs(root, exist_ok=True)
     files = {
         "req-%d-%d-%s-direct.json" % (PID, 7, TS): req_text(),
         "req-%d-%d-%s-direct.json" % (PID, 8, TS): req_text(lane=""),
         "req-%d-%d-%s-direct.json" % (PID, 9, TS): req_text(),
-        "resp-%d-r1-%s-MiniMax-M3.1-Flash.sse" % (PID, TS): resp_text(),
-        "resp-%d-r2-%s-MiniMax-M3.1-Flash.sse" % (PID, TS): resp_text(reqn=8),
-        "resp-%d-r3-%s-MiniMax-M3.1-Flash.sse" % (PID, TS): resp_text(reqn=99),
+        "req-%d-%d-%s-direct.json" % (PID, 10, TS): req_text(lane=LANE_B),
+        "resp-%d-r1-%s-%s.sse" % (PID, TS_RESP, SERVED_A): resp_text(),
+        "resp-%d-r2-%s-%s.sse" % (PID, TS_RESP, SERVED_A): resp_text(reqn=8),
+        "resp-%d-r3-%s-%s.sse" % (PID, TS_RESP, SERVED_A): resp_text(reqn=99),
+        "resp-%d-r4-%s-%s.sse" % (PID, TS_RESP, SERVED_B): resp_text(
+            served=SERVED_B, reqn=10),
     }
     for name, text in files.items():
         with open(os.path.join(root, name), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
     return files
+
+
+def build_other_day(root):
+    """A SECOND day, in the ARCHIVE only (never in the loose corpus).
+
+    The loose instrument filters on a CUTOFF, not on a day; putting this day
+    in the loose directory would change its table too. Here it is only ever
+    read through the day filter of the archive reader — a day filter that is
+    ignored would add this pair to the table."""
+    os.makedirs(root, exist_ok=True)
+    files = {
+        "req-%d-%d-%s-direct.json" % (PID, 11, OTHER_DAY): req_text(lane=LANE_B),
+        "resp-%d-r1-%s-%s.sse" % (PID, OTHER_DAY, SERVED_B): resp_text(
+            served=SERVED_B, reqn=11),
+    }
+    for name, text in files.items():
+        with open(os.path.join(root, name), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+    return files
+
+
+def build_archive(path, cdir, other=None):
+    """The archive of the corpus (+ the other day when given)."""
+    import py7zr
+    with py7zr.SevenZipFile(path, "w") as z:
+        z.writeall(cdir, "captures-2026-12-02")
+        if other:
+            z.writeall(other, "captures-2026-12-09")
+    return path
 
 
 def table(report):
@@ -168,7 +233,7 @@ def test_windows():
 def test_envelope():
     rec = lar.parse_request("req-%d-%d-%s-direct.json" % (PID, REQN, TS),
                             req_text())
-    check("envelope/lane read from the envelope", rec["hlane"] == "nb-coder",
+    check("envelope/lane read from the envelope", rec["hlane"] == LANE_A,
           rec["hlane"])
     check("envelope/model read from the head", rec["model"] == "nb-minimax",
           rec["model"])
@@ -177,13 +242,13 @@ def test_envelope():
     check("envelope/pid from the name", rec["pid"] == PID, str(rec["pid"]))
 
     resp = lar.parse_response(
-        "resp-%d-r1-%s-MiniMax-M3.1-Flash.sse" % (PID, TS), resp_text())
+        "resp-%d-r1-%s-%s.sse" % (PID, TS_RESP, SERVED_A), resp_text())
     check("response/served model from the header",
-          resp["served"] == "MiniMax-M3.1-Flash", resp["served"])
+          resp["served"] == SERVED_A, resp["served"])
     check("response/request number from the header", resp["reqn"] == REQN,
           str(resp["reqn"]))
     check("response/tokens: prompt = in + cache read + cache creation",
-          (resp["inp"], resp["out"]) == (110, 25),
+          (resp["inp"], resp["out"]) == (113, 25),
           "%s" % ((resp["inp"], resp["out"]),))
 
 
@@ -206,7 +271,7 @@ def test_identity():
           str(problems))
 
     resp = lar.parse_response(
-        "resp-%d-r1-%s-MiniMax-M3.1-Flash.sse" % (PID, TS), resp_text(pid=99))
+        "resp-%d-r1-%s-%s.sse" % (PID, TS_RESP, SERVED_A), resp_text(pid=99))
     problems = lar.identity_problems("resp-x.sse", None, resp)
     check("identity/a shifted response process is caught", len(problems) == 1,
           str(problems))
@@ -225,21 +290,23 @@ def test_equivalence():
     tmp = tempfile.mkdtemp(prefix="lane-archive-test-")
     try:
         cdir = os.path.join(tmp, "corpus")
+        other = os.path.join(tmp, "other")
         build_corpus(cdir)
+        build_other_day(other)
         cutoff = datetime(2026, 12, 1, tzinfo=timezone.utc)
 
         loose = ldr.build_report(cdir, cutoff, None)
 
-        # The archive holds the SAME captures; the stream is the members
-        # concatenated in the archive order — what `7z e -so` emits.
-        import py7zr
-        archive = os.path.join(tmp, "captures-2026-12-02.7z")
-        with py7zr.SevenZipFile(archive, "w") as z:
-            z.writeall(cdir, "captures-2026-12-02")
+        # The archive holds the SAME captures, plus a second day; the stream
+        # is the members concatenated in the archive order — what `7z e -so`
+        # emits.
+        archive = build_archive(os.path.join(tmp, "captures-2026-12-02.7z"),
+                                cdir, other)
         header = lar.read_header(archive, "2026-12-02")
-        check("header/the day's members are listed", len(header) == 6,
+        check("header/the day's members are listed", len(header) == 8,
               "%d members" % len(header))
         outdir = os.path.join(tmp, "out")
+        import py7zr
         with py7zr.SevenZipFile(archive, "r") as z:
             z.extractall(path=outdir)
         stream = io.BytesIO()
@@ -252,20 +319,47 @@ def test_equivalence():
         stream.seek(0)
 
         report = lar.read_stream(header, stream, None)
+
+        # NOT vacuous: the tables carry something to disagree about.
+        check("equivalence/the loose table is not empty", bool(table(loose)),
+              str(table(loose)))
+        check("equivalence/the archive table is not empty", bool(table(report)),
+              str(table(report)))
         check("equivalence/the archive table == the loose table",
               table(report) == table(loose),
               "%s != %s" % (table(report), table(loose)))
         check("equivalence/unpaired matches",
               report["unpaired"] == loose["unpaired"],
               "%s != %s" % (report["unpaired"], loose["unpaired"]))
+        check("equivalence/only the response without a request is unpaired",
+              report["unpaired"] == 1, str(report["unpaired"]))
 
-        # The same corpus, restricted to one lane.
+        # The lane-less request is in NO lane — never in a default one.
+        check("equivalence/a lane-less request lands in no lane",
+              "" not in table(report) and "default" not in table(report),
+              str(sorted(table(report))))
+
+        # The durations are computed, not only the counts.
+        check("equivalence/the durations are computed",
+              report["lanes"][LANE_A]["durations_s"] == [2.0],
+              str(report["lanes"][LANE_A]["durations_s"]))
+        check("equivalence/the durations match the loose table",
+              report["lanes"][LANE_A]["durations_s"]
+              == loose["lanes"][LANE_A]["durations_s"],
+              "%s != %s" % (report["lanes"][LANE_A]["durations_s"],
+                            loose["lanes"][LANE_A]["durations_s"]))
+
+        # The same corpus, restricted to one lane — and a SECOND lane is
+        # there, so a filter that runs, is inverted or is inert shows up.
         stream.seek(0)
-        report_lane = lar.read_stream(header, stream, "nb-coder")
-        loose_lane = ldr.build_report(cdir, cutoff, "nb-coder")
+        report_lane = lar.read_stream(header, stream, LANE_A)
+        loose_lane = ldr.build_report(cdir, cutoff, LANE_A)
         check("equivalence/with a lane filter",
               table(report_lane) == table(loose_lane),
               "%s != %s" % (table(report_lane), table(loose_lane)))
+        check("equivalence/the lane filter keeps the requested lane only",
+              set(table(report_lane)) == {LANE_A},
+              str(sorted(table(report_lane))))
 
         # A desynchronised stream ABORTS: no number is rendered.
         broken = list(header)
@@ -297,20 +391,89 @@ def test_sevenz_pipeline():
     tmp = tempfile.mkdtemp(prefix="lane-archive-7z-")
     try:
         cdir = os.path.join(tmp, "corpus")
+        other = os.path.join(tmp, "other")
         build_corpus(cdir)
-        import py7zr
-        archive = os.path.join(tmp, "captures-2026-12-02.7z")
-        with py7zr.SevenZipFile(archive, "w") as z:
-            z.writeall(cdir, "captures-2026-12-02")
+        build_other_day(other)
+        archive = build_archive(os.path.join(tmp, "captures-2026-12-02.7z"),
+                                cdir, other)
         cutoff = datetime(2026, 12, 1, tzinfo=timezone.utc)
         loose = ldr.build_report(cdir, cutoff, None)
         report = lar.read_archive(archive, "2026-12-02", None, exe)
         check("sevenz/pipeline == the loose table", table(report) == table(loose),
               "%s != %s" % (table(report), table(loose)))
-        check("sevenz/pipeline counts the members", report["members"] == 6,
+        check("sevenz/pipeline counts the members", report["members"] == 8,
               str(report["members"]))
     except Exception as exc:                          # pragma: no cover
         check("sevenz/pipeline == the loose table", False,
+              "%s: %s" % (type(exc).__name__, exc))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ------------------------------------------------------- 6. the exits of main
+
+
+def _run_main(argv):
+    """`main(argv)` with its output captured: the exit code is the pin, the
+    rendering is not."""
+    out = io.StringIO()
+    err = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = lar.main(argv)
+    return code, out.getvalue(), err.getvalue()
+
+
+def test_main_exits():
+    tmp = tempfile.mkdtemp(prefix="lane-archive-exit-")
+    try:
+        cdir = os.path.join(tmp, "corpus")
+        build_corpus(cdir)
+        good = build_archive(os.path.join(tmp, "captures-2026-12-02.7z"), cdir)
+
+        code, _out, _err = _run_main(["--archive", good, "--json"])
+        check("exit/0 on a sound archive", code == 0, "code=%s" % code)
+
+        code, _out, err = _run_main(["--archive", os.path.join(tmp, "absent.7z")])
+        check("exit/2 on an absent archive", code == 2, "code=%s" % code)
+        check("exit/2 on an absent archive says it in one line",
+              err.count("\n") == 1, repr(err))
+
+        # An explicit 7z path that does not exist is a MISSING BINARY, not a
+        # broken archive: exit 2, never the desynchronised band (3).
+        code, _out, err = _run_main(["--archive", good, "--sevenz",
+                                     os.path.join(tmp, "absent.exe")])
+        check("exit/2 on an absent 7z binary", code == 2, "code=%s" % code)
+        check("exit/2 on an absent 7z binary says it in one line",
+              err.count("\n") == 1, repr(err))
+
+        # `py7zr` absent: the instrument cannot run — exit 2 as well.
+        saved = sys.modules.get("py7zr", None)
+        sys.modules["py7zr"] = None
+        try:
+            code, _out, err = _run_main(["--archive", good])
+        finally:
+            if saved is None:
+                sys.modules.pop("py7zr", None)
+            else:
+                sys.modules["py7zr"] = saved
+        check("exit/2 when py7zr is absent", code == 2, "code=%s" % code)
+        check("exit/2 when py7zr is absent says it in one line",
+              err.count("\n") == 1, repr(err))
+
+        # A member whose CONTENT contradicts its NAME: the stream is
+        # desynchronised — exit 3, and no table.
+        bad_dir = os.path.join(tmp, "bad")
+        os.makedirs(bad_dir, exist_ok=True)
+        with open(os.path.join(bad_dir, "req-%d-%d-%s-direct.json"
+                               % (PID, 7, TS)), "w",
+                  encoding="utf-8", newline="\n") as fh:
+            fh.write(req_text(ts=OTHER_DAY))
+        bad = build_archive(os.path.join(tmp, "captures-2026-12-02.7z"), bad_dir)
+        code, out, err = _run_main(["--archive", bad])
+        check("exit/3 on a desynchronised stream", code == 3, "code=%s" % code)
+        check("exit/3 renders no table", "nb-coder" not in out, out[:120])
+    except Exception as exc:                          # pragma: no cover
+        check("exit/0 on a sound archive", False,
               "%s: %s" % (type(exc).__name__, exc))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -322,6 +485,7 @@ if __name__ == "__main__":
     test_identity()
     test_equivalence()
     test_sevenz_pipeline()
+    test_main_exits()
     if FAILS:
         print("FAILED: %d -> %s" % (len(FAILS), FAILS))
         sys.exit(1)
