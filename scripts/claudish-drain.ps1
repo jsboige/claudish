@@ -1212,7 +1212,20 @@ function Invoke-ClaudishDrainedRestartImpl {
         # -1 = still observing. Once set, it is the count we are willing to cut.
         $target = -1
         $sinceRelax = 0
-        while ($waited -lt $MaxWait) {
+        # #1310 point 2 — the wait budget is WALL TIME, not a poll count.
+        # $waited counts $PollSec per poll, which UNDER-counts: a silent door
+        # costs up to 5 s per read, so a 300 s budget could run 150 polls x
+        # (2 s sleep + 5 s read) = 1050 s — past the PT15M ExecutionTimeLimit
+        # #925 treats as an invariant. The stopwatch is the authority; $waited
+        # stays the NOMINAL counter the log lines have always carried.
+        # $wallLimit = $MaxWait + one poll interval + one read timeout: the
+        # grace covers the read that was in flight when the nominal budget
+        # expired, so a slow door cannot stretch the wait past the budget +
+        # ONE read (it used to stretch it past budget x (1 + read/PollSec)).
+        # The read timeout is the 5 s of Get-ClaudishProxyHealth.
+        $drainClock = [System.Diagnostics.Stopwatch]::StartNew()
+        $wallLimit = $MaxWait + $PollSec + 5
+        while ($waited -lt $MaxWait -and $drainClock.Elapsed.TotalSeconds -lt $wallLimit) {
             if ($target -lt 0) {
                 # Strict phase — the TRUE zero is the only zero: nothing
                 # streaming AND nothing awaiting its first byte. Either
@@ -1241,11 +1254,11 @@ function Invoke-ClaudishDrainedRestartImpl {
                     # the first read: an elective restart cuts nothing it
                     # cannot count.
                     $script:DrainDeferral = [pscustomobject]@{ NoSignal = $true; Streams = 0; Pending = 0; Quietest = $seenMin; Cap = $MaxCut; Waited = $waited }
-                    Write-DrainLog "RESTART DEFERRED ($Reason): lost the activeStreams signal after ${waited}s - an elective restart does not cut an unknown number of clients (cap $MaxCut, #1291) - nothing restarted"
+                    Write-DrainLog "RESTART DEFERRED ($Reason): lost the activeStreams signal after ${waited}s - an elective restart does not cut an unknown number of clients (cap $MaxCut, #1291) - nothing restarted (wall $([int][math]::Floor($drainClock.Elapsed.TotalSeconds))s)"
                     Write-DrainOutcome "deferred" "${Reason}: /health signal lost after ${waited}s, cap $MaxCut - nothing restarted"
                     return $false
                 }
-                Write-DrainLog "RESTART ($Reason): lost the activeStreams signal after ${waited}s — every door silent ($($probeDoors -join ', ')) — proceeding"
+                Write-DrainLog "RESTART ($Reason): lost the activeStreams signal after ${waited}s — every door silent ($($probeDoors -join ', ')) — proceeding (wall $([int][math]::Floor($drainClock.Elapsed.TotalSeconds))s)"
                 $active = $null
                 break
             }
@@ -1275,6 +1288,16 @@ function Invoke-ClaudishDrainedRestartImpl {
                 $sinceRelax = 0
             }
         }
+        # #1310 point 2 — the clock, not the poll count, ended the wait. The
+        # nominal counter is kept for the log lines (it is what they have
+        # always carried); the wall clock is what BOUNDS the wait.
+        $wallSec = [int][math]::Floor($drainClock.Elapsed.TotalSeconds)
+        $wallTag = " (wall ${wallSec}s)"
+        if ($drainClock.Elapsed.TotalSeconds -ge $wallLimit -and $waited -lt $MaxWait) {
+            # The clock ran out before the poll count did: a read cost more
+            # than its poll interval (a silent door costs up to 5 s per read).
+            Write-DrainLog "DRAIN ($Reason): wall-clock budget reached at ${wallSec}s (${waited} nominal poll(s) of $MaxWait) - a read cost more than its poll interval, the wait stops on the clock (#1310 point 2)"
+        }
         # Decision instant: loop exit. Instrumented 2026-08-25 per the replay
         # study (msg 14:41/14:47) — the decision->action delay d dominates the
         # zero-loss rate (5.9s mean lulls), so we measure it instead of
@@ -1301,7 +1324,7 @@ function Invoke-ClaudishDrainedRestartImpl {
             $script:DrainDeferral = [pscustomobject]@{ NoSignal = $false; Streams = [int]$active; Pending = [int]$pending; Quietest = $seenMin; Cap = $MaxCut; Waited = $waited }
             $pendingCut = ''
             if ([int]$pending -gt 0) { $pendingCut = " + $pending client(s) awaiting their first byte" }
-            Write-DrainLog "RESTART DEFERRED ($Reason): waited ${waited}s, $active stream(s)$pendingCut in flight - above the cap of $MaxCut (#1291) - nothing restarted (quietest seen: $seenMin)"
+            Write-DrainLog "RESTART DEFERRED ($Reason): waited ${waited}s, $active stream(s)$pendingCut in flight - above the cap of $MaxCut (#1291) - nothing restarted (quietest seen: $seenMin)$wallTag"
             Write-DrainOutcome "deferred" "${Reason}: would cut $cutTotal client(s), cap $MaxCut - nothing restarted"
             return $false
         }
@@ -1310,7 +1333,7 @@ function Invoke-ClaudishDrainedRestartImpl {
         if ($null -eq $active) {
             # signal lost mid-drain; already logged
         } elseif ($active -gt 0) {
-            Write-DrainLog "RESTART ($Reason): started at $initial stream(s), waited ${waited}s, restarting at $active in flight (quietest seen: $seenMin)$servedBy. Those $active clients will see 'Connection lost mid-response'."
+            Write-DrainLog "RESTART ($Reason): started at $initial stream(s), waited ${waited}s, restarting at $active in flight (quietest seen: $seenMin)$servedBy. Those $active clients will see 'Connection lost mid-response'.$wallTag"
         } elseif ($pending -gt 0) {
             # No stream was cut — but a client was waiting for its FIRST
             # byte: it sees 'Connection lost' with nothing served (#1262).
