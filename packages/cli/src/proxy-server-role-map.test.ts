@@ -2,13 +2,15 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { getSessionDwellPinForTests, resetFailoverForTests } from "./fork/failover.js";
+import { getActiveFailovers, getSessionDwellPinForTests, resetFailoverForTests } from "./fork/failover.js";
 import {
   createProxyServer,
   isNativeTarget,
+  isScopedPinTarget,
   noAnthropicDecision,
   resolveNativeModelPin,
   resolveRoleMappedModel,
+  roleOfRequest,
 } from "./proxy-server.js";
 import type { RoleModelMap } from "./proxy-server.js";
 import type { ProxyServer } from "./types.js";
@@ -137,6 +139,33 @@ describe("hub target for a role-shaped probe (#613 precondition)", () => {
   });
 });
 
+// ─── #1427 — the two pure predicates, at unit level ─────────────────────────
+//
+// The route pins (P1..P11) drive the whole proxy; these two functions are the
+// DECISION, and a mutation that made either of them constant would have to be
+// caught here to be caught at all (the route pins go red on a cut of the
+// THREAD, not on a cut of the predicate). ~6 lines, no server, no port.
+describe("the scoped pin's two predicates (#1427)", () => {
+  const PIN = "pn-ep@claude-haiku-5-5";
+
+  test("U1: a pin is the model's OWN spelling — another model is not it", () => {
+    expect(isScopedPinTarget(PIN, PIN)).toBe(true);
+    expect(isScopedPinTarget(PIN, "cy-ep@claude-haiku-5-5")).toBe(false);
+    expect(isScopedPinTarget("claude-haiku-4-5", PIN)).toBe(false);
+  });
+
+  test("U2: without a pin, no model is a pin", () => {
+    expect(isScopedPinTarget(PIN, undefined)).toBe(false);
+    expect(isScopedPinTarget(PIN, null)).toBe(false);
+  });
+
+  test("U3: a pinned request has NO role; every other request keeps its role", () => {
+    expect(roleOfRequest(PIN, PIN)).toBeNull();
+    expect(roleOfRequest("claude-haiku-4-5", PIN)).toBe("haiku");
+    expect(roleOfRequest("claude-haiku-4-5", undefined)).toBe("haiku");
+  });
+});
+
 // ─── #1427 — a scoped inbound key's explicit pin, through the real routes ─────
 //
 // Measured on the hub (po-2025, 04/12): the scoped key `coursia-anthropic`
@@ -158,9 +187,10 @@ describe("hub target for a role-shaped probe (#613 precondition)", () => {
 // applied, the file was run, the file was restored from memory):
 //   the middleware stops marking the request      ⇒ P1, P2, P6, P7, P8, P9, P10
 //   the pin predicate always says no              ⇒ P1, P2, P6, P7, P8, P9, P10
-//   the pin-target predicate always says no       ⇒ P1, P2, P6, P7, P8, P9, P10
-//   the role derivation ignores the pin           ⇒ P2, P6, P7, P8
-//   the nominal resolution ignores the pin        ⇒ P1, P2, P6, P7, P9, P10
+//   the pin-target predicate always says no       ⇒ P1, P2, P6, P7, P8, P9, P10, U1, U3
+//   the role derivation ignores the pin           ⇒ P2, P6, P7, P8, P11, U3
+//   the nominal resolution ignores the pin        ⇒ P1, P2, P6, P7, P9, P10, P11
+//   the pin's refusal is no longer surfaced early ⇒ P11 (alone — review of #1429)
 //   the cascade loop's re-resolution loses the pin ⇒ P1, P2, P6, P7, P9, P10
 //   /v1/messages' entry resolution loses the pin  ⇒ P6
 //   /v1/messages' notices key reads a role        ⇒ P2
@@ -169,10 +199,11 @@ describe("hub target for a role-shaped probe (#613 precondition)", () => {
 //   count_tokens loses the pin                    ⇒ P8
 //   the admission census weighs the role lane     ⇒ P9
 //   the endpoint token budget, role lane's endpoint ⇒ P10
-// SURVIVES (no pin goes red): the route-level BUCKET (`requestBucketOf`) —
+// SURVIVES (no route pin goes red): the route-level BUCKET (`requestBucketOf`) —
 // a role-less request never reads its bucket, so the line is consistency
 // (it is the one site that would otherwise read a role the request does not
-// have), not a guard the pins watch.
+// have), not a guard the pins watch. U1..U3 are the unit pins on the two
+// predicates (above): a predicate made constant is caught there.
 
 const PROXY_PORT = 19941;
 const UPSTREAM_PORT = 20041;
@@ -211,6 +242,7 @@ const SANDBOX_ENV_KEYS = [
   "CLAUDISH_FAILOVER_HAIKU_NOTE",
   "CLAUDISH_FAILOVER_ROLE_MODELS",
   "CLAUDISH_FAILOVER_AUTO",
+  "CLAUDISH_FAILOVER_ARM_AFTER",
   "CLAUDISH_PROXY_KEY",
   "CLAUDISH_PROXY_KEY_PREVIOUS",
   "CLAUDISH_CAPTURE_DIR",
@@ -238,6 +270,21 @@ const ARM_ENV = {
   CLAUDISH_FAILOVER_HAIKU_NOTE: "Much smaller than the nominal.",
   CLAUDISH_FAILOVER_ACTIVE: "haiku",
 } as Record<string, string>;
+/**
+ * A cascade rule WITHOUT the config-arm (P11's control): the nominal is tried,
+ * so a wall on it is the cascade's to walk. Auto-arm on, and armed on the FIRST
+ * qualifying refusal — the default of 2 would surface that first one untouched.
+ */
+const WALL_ENV = {
+  CLAUDISH_FAILOVER_HAIKU: "st-ep@fake-step",
+  CLAUDISH_FAILOVER_HAIKU_LABEL: "Small local model",
+  CLAUDISH_FAILOVER_HAIKU_DIRECTION: "degraded",
+  CLAUDISH_FAILOVER_HAIKU_NOTE: "Much smaller than the nominal.",
+  CLAUDISH_FAILOVER_AUTO: "1",
+  CLAUDISH_FAILOVER_ARM_AFTER: "1",
+} as Record<string, string>;
+/** While set, every stubbed upstream answers a QUOTA wall (429 naming a plan limit). */
+let wallUpstream = false;
 
 function healthySSE(): Response {
   const chunk = (delta: any, finish_reason: string | null = null) =>
@@ -248,11 +295,14 @@ function healthySSE(): Response {
       model: "fake-c",
       choices: [{ index: 0, delta, finish_reason }],
     })}\n\n`;
-  const sse =
-    chunk({ role: "assistant", content: "" }) +
-    chunk({ content: "Hello." }) +
-    chunk({}, "stop") +
-    "data: [DONE]\n\n";
+  // Joined, not concatenated: the reference harness's `chunk(…) + chunk(…)` is
+  // the one error-level biome diagnostic this file carried (useTemplate).
+  const sse = [
+    chunk({ role: "assistant", content: "" }),
+    chunk({ content: "Hello." }),
+    chunk({}, "stop"),
+    "data: [DONE]\n\n",
+  ].join("");
   return new Response(
     new ReadableStream<Uint8Array>({
       start(controller) {
@@ -342,6 +392,7 @@ function endpoint(name: string, extra: Record<string, unknown> = {}): Record<str
 
 beforeEach(() => {
   calls = { pn: 0, rl: 0, st: 0, cy: 0, cx: 0 };
+  wallUpstream = false;
   configExisted = existsSync(REAL_CONFIG_PATH);
   configBackup = configExisted ? readFileSync(REAL_CONFIG_PATH, "utf-8") : null;
   writeConfig({
@@ -361,6 +412,17 @@ beforeEach(() => {
     if (!url.startsWith(UPSTREAM_BASE)) return realFetch(input, init);
     const which = url.slice(UPSTREAM_BASE.length + 1, UPSTREAM_BASE.length + 3);
     calls[which] = (calls[which] ?? 0) + 1;
+    if (wallUpstream) {
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: "Usage limit reached for this plan — the weekly quota is exhausted",
+            type: "insufficient_quota",
+          },
+        }),
+        { status: 429, headers: { "content-type": "application/json" } }
+      );
+    }
     return healthySSE();
   }) as typeof fetch;
 });
@@ -569,5 +631,41 @@ describe("a scoped inbound key's allowlisted explicit pin (#1427)", () => {
     expect(fleet.result.status).toBe(200);
     expect(calls.rl).toBe(1);
     expect(fleet.stderr).toContain("over budget");
+  });
+
+  // ── The half of the decision a later edit could break silently ────────────
+  // "Served by the model it names, or fails there." The case that matters is a
+  // pinned endpoint that answers a WALL: the refusal must reach the client, and
+  // none of the fleet's failover state may be written off it. The code is right
+  // today because a pin has no role (`if (!role) return response;`); this pin
+  // is what keeps it right.
+
+  test("P11: a pin whose model answers a WALL surfaces that refusal — no cascade step, no arm, no wall", async () => {
+    // The role HAS a cascade rule here (so "no step was called" means
+    // something) and no config-arm: the nominal is the one that walls.
+    await spin(WALL_ENV);
+    wallUpstream = true;
+    const pinned = await captureStderr(async () =>
+      postMessage({ key: SCOPED_KEY, model: PINNED_ID, session: "sess-p11" })
+    );
+    expect(pinned.result.status).toBe(429);
+    expect(calls.pn).toBe(1);
+    expect(calls.rl).toBe(0);
+    expect(calls.st).toBe(0); // no cascade step was called
+    expect(getActiveFailovers()).toEqual([]); // no arm
+    expect(getSessionDwellPinForTests("haiku", "sess-p11")).toBeNull();
+    expect(pinned.stderr).not.toContain("[Failover] ARMED");
+    expect(pinned.stderr).not.toContain("walled");
+    // Control: the SAME wall, on a request that HAS a role — the cascade is
+    // walked (the step is called) and the arm is written. The readings above
+    // are not vacuous.
+    calls = { pn: 0, rl: 0, st: 0, cy: 0, cx: 0 };
+    const fleet = await captureStderr(async () =>
+      postMessage({ key: FLEET_KEY, model: "claude-haiku-4-5", session: "sess-p11-fleet" })
+    );
+    expect(calls.rl).toBe(1);
+    expect(calls.st).toBe(1);
+    expect(getActiveFailovers().length).toBe(1);
+    expect(fleet.stderr).toContain("[Failover] ARMED");
   });
 });
