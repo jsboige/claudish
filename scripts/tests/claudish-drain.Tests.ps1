@@ -80,12 +80,38 @@ if exist "%SHIM_DIR%\ps_out.txt" type "%SHIM_DIR%\ps_out.txt"
 exit /b 0
 
 :inspect
+:: #1411 -- match on the QUOTE-FREE template `{{json .Config.Labels}}`. A
+:: branch keyed on the label name cannot work any more: the name lives in the
+:: JSON output, not in the argv. And an argv-keyed branch on a quoted template
+:: would be blind to the 5.1 defect this shim exists beside -- Windows
+:: PowerShell 5.1 strips the embedded quotes before the .cmd sees them, so a
+:: `{{index .Config.Labels "…"}}` read dies on the real docker with exit 64
+:: while this shim happily matched it (measured 04/12 on the live seat).
+echo %* | findstr /C:"json .Config.Labels" >nul
+if not errorlevel 1 goto :inspect_workingdir
 echo %* | findstr /C:"State.StartedAt" >nul
 if not errorlevel 1 goto :inspect_startedat
 if exist "%SHIM_DIR%\inspect_out.txt" (type "%SHIM_DIR%\inspect_out.txt") else (echo true)
 if not exist "%SHIM_DIR%\inspect_exit.txt" exit /b 0
 set /p IE=<"%SHIM_DIR%\inspect_exit.txt"
 exit /b %IE%
+
+:inspect_workingdir
+:: #1411 -- the live container's compose project label, as the JSON object
+:: `docker inspect --format '{{json .Config.Labels}}'` prints. A fixture file
+:: carries it; NO file means no output at all (a container compose did not
+:: create), which the guard reads as "nothing to compare" and leaves alone.
+:: workingdir_exit.txt forces a FAILED read (stderr message, no stdout, that
+:: exit code) -- the shape `docker inspect` has when the container is gone or
+:: when the template itself is rejected: on 5.1 a quoted template answered
+:: `function "com" not defined` with exit 64 (measured 04/12).
+if exist "%SHIM_DIR%\workingdir_exit.txt" goto :inspect_workingdir_fail
+if exist "%SHIM_DIR%\workingdir_out.txt" type "%SHIM_DIR%\workingdir_out.txt"
+exit /b 0
+:inspect_workingdir_fail
+set /p WDE=<"%SHIM_DIR%\workingdir_exit.txt"
+echo Error response from daemon: No such object: claudish-proxy 1>&2
+exit /b %WDE%
 
 :inspect_startedat
 :: StartedAt is read TWICE by the clock-free no-op verdict (before the verb,
@@ -186,7 +212,7 @@ exit /b %CE%
 
     function Reset-DrainFixture {
         Remove-Item -LiteralPath $script:CallsLog -Force -ErrorAction SilentlyContinue
-        foreach ($f in 'ps_out.txt', 'inspect_out.txt', 'inspect_exit.txt', 'compose_exit.txt', 'compose_stderr.txt', 'image_out.txt', 'port_out.txt', 'start_exit.txt', 'rm_exit.txt', 'restart_exit.txt', 'startedat_out.txt', 'startedat2_out.txt', 'startedat_used.flag') {
+        foreach ($f in 'ps_out.txt', 'inspect_out.txt', 'inspect_exit.txt', 'compose_exit.txt', 'compose_stderr.txt', 'image_out.txt', 'port_out.txt', 'start_exit.txt', 'rm_exit.txt', 'restart_exit.txt', 'startedat_out.txt', 'startedat2_out.txt', 'startedat_used.flag', 'workingdir_out.txt', 'workingdir_exit.txt') {
             Remove-Item -LiteralPath (Join-Path $script:ShimDir $f) -Force -ErrorAction SilentlyContinue
         }
         Remove-Item -LiteralPath $script:TestLog -Force -ErrorAction SilentlyContinue
@@ -292,6 +318,147 @@ Describe 'Invoke-ClaudishDrainedRestart — -Recreate guards (#233)' {
         $calls | Should -Not -Match '(?m)^rm'
         $calls | Should -Not -Match '(?m)^compose'
         (Get-DrainLogText) | Should -Match 'only covers Created-state twins'
+    }
+}
+
+Describe 'Invoke-ClaudishDrainedRestart — the recreate targets the container''s compose project (#1411)' {
+    # The po-2026 shape, measured 03/12: the watchdog runs this script from one
+    # clone while the container was created from another. `docker compose up -d`
+    # is scoped to the directory it runs in, so the wrong one creates a SECOND
+    # project (no local override, no that-project .env) instead of replacing
+    # the running container — on that seat it would come back as a HUB with no
+    # captures. The #141/#716 guards compare cascade SETS, which match here.
+    It 'refuses when -ComposeDir is not the container''s compose project — both paths named, nothing stopped' {
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), "claudish-proxy running", (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'workingdir_out.txt'), '{"com.docker.compose.project.working_dir":"C:\\dev\\claudish"}', (New-Object System.Text.ASCIIEncoding))
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'wrong-dir' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile -ComposeDir 'D:\Dev\claudish'
+        $r | Should -BeFalse
+        $log = Get-DrainLogText
+        $log | Should -Match 'RECREATE REFUSED'
+        $log | Should -Match ([regex]::Escape("-ComposeDir 'D:\Dev\claudish'"))
+        $log | Should -Match ([regex]::Escape("com.docker.compose.project.working_dir = 'C:\dev\claudish'"))
+        $log | Should -Match 'SECOND compose project'
+        $log | Should -Match 'OUTCOME refused'
+        # Refused BEFORE the drain: no compose call ever left the shim.
+        Get-CallsText | Should -Not -Match '(?m)^compose'
+    }
+
+    It 'refuses the DEFAULT -ComposeDir when the container lives in another clone (the po-2026 shape)' {
+        # No -ComposeDir at all: the default is the clone this script sits in.
+        # The container names a different one — exactly the shape that would
+        # have recreated the seat from D: while it lives in C:.
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), "claudish-proxy running", (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'workingdir_out.txt'), '{"com.docker.compose.project.working_dir":"C:\\dev\\claudish"}', (New-Object System.Text.ASCIIEncoding))
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'default-dir' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile
+        $r | Should -BeFalse
+        (Get-DrainLogText) | Should -Match 'RECREATE REFUSED'
+        Get-CallsText | Should -Not -Match '(?m)^compose'
+    }
+
+    It 'passes when -ComposeDir matches the label, case-insensitively and with a trailing separator' {
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), "claudish-proxy running", (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'workingdir_out.txt'), '{"com.docker.compose.project.working_dir":"C:\\dev\\claudish"}', (New-Object System.Text.ASCIIEncoding))
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'right-dir' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile -ComposeDir 'c:\DEV\claudish\'
+        $r | Should -BeTrue
+        (Get-DrainLogText) | Should -Not -Match 'RECREATE REFUSED'
+        Get-CallsText | Should -Match '(?m)^compose'
+    }
+
+    It 'an EMPTY label (a container compose did not create) leaves the guard out of the way' {
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), "claudish-proxy running", (New-Object System.Text.ASCIIEncoding))
+        # No workingdir_out.txt: the shim answers an empty line, as docker does
+        # for a missing label.
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'no-label' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile -ComposeDir 'D:\Dev\claudish'
+        $r | Should -BeTrue -Because ((Get-DrainLogText) -replace "`n", ' | ')
+        (Get-DrainLogText) | Should -Not -Match 'RECREATE REFUSED'
+        Get-CallsText | Should -Match '(?m)^compose'
+    }
+
+    It 'an UNPARSEABLE label block is refused — the same verdict as a failed inspect' {
+        # #1411 measured 04/12: the first real recreate died here instead, on a
+        # template PowerShell 5.1 had stripped of its quotes. Whatever the
+        # label read returns, a value this guard cannot parse is "no signal",
+        # never a silent no-op that recreates from an unverified directory.
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), "claudish-proxy running", (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'workingdir_out.txt'), 'not-a-label-object', (New-Object System.Text.ASCIIEncoding))
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'bad-label' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile -ComposeDir 'C:\dev\claudish'
+        $r | Should -BeFalse
+        (Get-DrainLogText) | Should -Match 'RECREATE REFUSED'
+        (Get-DrainLogText) | Should -Match 'OUTCOME refused'
+        Get-CallsText | Should -Not -Match '(?m)^compose'
+    }
+
+    It 'a FAILED label read (docker inspect exits non-zero) is refused — nothing stopped' {
+        # The reviewer's branch: `$wdExit -ne 0`. A container named by the ps
+        # listing but unreadable by inspect (removed in between, or a template
+        # the interpreter mangled) is NO SIGNAL about the compose project, so
+        # the recreate must refuse rather than run against an unverified dir.
+        # Exit 64 is the value the 5.1 quote-stripping defect actually produced
+        # on this seat (04/12): the shim reproduces the exit code, print nothing
+        # on stdout and a docker-shaped stderr line, exactly as the CLI does.
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), "claudish-proxy running", (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'workingdir_exit.txt'), '64', (New-Object System.Text.ASCIIEncoding))
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'label-read-failed' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile -ComposeDir 'C:\dev\claudish'
+        $r | Should -BeFalse
+        $log = Get-DrainLogText
+        $log | Should -Match 'RECREATE REFUSED'
+        $log | Should -Match 'could not read the compose project label'
+        $log | Should -Match '\(exit 64\)'
+        $log | Should -Match 'nothing stopped \(#1411\)'
+        $log | Should -Match 'OUTCOME refused'
+        Get-CallsText | Should -Not -Match '(?m)^compose'
+    }
+
+    It 'the detached child is told the -ComposeDir — the forwarded argument list carries it' {
+        # A -ComposeDir that only lives in the parent's scope dies with it: the
+        # -Detach child re-binds its own defaults and would recreate from the
+        # clone the script sits in.
+        $parts = Get-DrainDetachForwardedArguments -ScriptPath 'C:\some where\claudish-drain.ps1' `
+            -Reason 'deploy' -ContainerName 'claudish-proxy' -ProxyUrl 'http://localhost:3000' `
+            -MaxWaitSec 600 -LogPath 'C:\home\drain.log' -ClaudishHome 'C:\home' `
+            -EnvFile 'C:\dev\claudish\.env' -ComposeDir 'C:\dev\claudish' -Recreate
+        $idx = [array]::IndexOf($parts, '-ComposeDir')
+        ($idx -ge 0) | Should -BeTrue -Because 'the child must re-bind the compose dir explicitly'
+        $parts[$idx + 1] | Should -Be 'C:\dev\claudish'
+    }
+
+    It 'the source pins the guard and the forwarding (mutation targets)' {
+        # M1: delete the label read or the comparison — the two refusal tests
+        # above go red (the recreate would pass). This pin additionally
+        # catches a guard that survives in name only: the label read replaced
+        # by a constant, or the comparison dropped while the refusal text
+        # stays.
+        # M2: drop -ComposeDir from the forwarded list or from the standalone
+        # call — the detached child silently falls back to its own default,
+        # and no fixture above can see it (the forwarding test binds the
+        # parameter directly; this pin covers the two call sites).
+        $lines = Get-Content -LiteralPath $script:DrainScript
+        $labelReads = @($lines | Where-Object { $_ -match "docker inspect --format '\{\{json \.Config\.Labels\}\}'" })
+        $labelReads.Count | Should -Be 1 -Because 'one inspect, one label: a second read would be a different guard'
+        # M3 (measured 04/12): a template carrying an embedded double quote is
+        # green under pwsh 7 and dead under 5.1 — PowerShell strips the quotes
+        # before the exe sees them, docker answers `function "com" not defined`
+        # (exit 64), and the guard then refuses EVERY recreate. No inspect
+        # template in this script may carry one (the other inspects compare
+        # against templates too, so the pin covers the class, not one line).
+        @($lines | Where-Object { $_ -match 'docker inspect --format ''[^'']*"''' }).Count | Should -Be 0 -Because 'a quoted template dies under Windows PowerShell 5.1'
+        @($lines | Where-Object { $_ -match 'if \(\$effDir -ne \$contDir\)' }).Count | Should -Be 1
+        @($lines | Where-Object { $_ -match 'RECREATE REFUSED.*-ComposeDir' }).Count | Should -BeGreaterOrEqual 1
+        @($lines | Where-Object { $_ -match 'parts \+= @\(''-ComposeDir'', \$ComposeDir\)' }).Count | Should -Be 1 -Because 'the -Detach child re-binds its own defaults'
+        @($lines | Where-Object { $_ -match '-ComposeDir \$ComposeDir' }).Count | Should -Be 2 -Because 'the detach launch and the standalone call both carry it'
+
     }
 }
 
