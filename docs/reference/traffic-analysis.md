@@ -4,7 +4,7 @@
 
 **Measured studies (dated, detail lives in each doc):** hub outage post-mortem 30/10 (intake histogram preserved in §8 — the docker-log corpus was rotated 90 s after capture) — `hub-outage-2026-10-30.md` · consumption July→Oct and the PAYG budget — `payg-budget-2026-10.md` · Lean audit (requests per merged PR ×2.2, per-poste split) — `lean-audit-2026-10.md`.
 
-**Use the scripts, not hand-rolled grep.** The proxy log format has traps that produce false positives when grepped naively (see `proxy-log-monitoring` memory: `bytes=NNNN` matching error codes, timestamp digits matching `429`, `[msg:N]` body previews matching keywords). The scripts encode the precise filters.
+**Use the scripts, not hand-rolled grep.** The proxy log format has traps that produce false positives when grepped naively (see `proxy-log-monitoring` memory: `bytes=NNNN` matching error codes, timestamp digits matching `429`, `[msg:N]` body previews matching keywords). The scripts encode the precise filters. **Measured 03/12 (hub po-2025, 20:30→23:41Z)**: `grep -c 1308` on the hub log is wrong twice — it returned **95 hits, all false** (`reqN=13087`, `bytes=16104`, `headers=1308ms`, timestamp digits) and **none of the 9 real window-wall lines** of the same window, because the hub prints the provider's *message*, not its code: `GLM Coding: HTTP 429 — Usage limit reached for 5 hour. Your limit will reset at <Asia/Shanghai time>`. Count walls on that wording (and the `[Failover] ARMED bucket glm-coding …` line that follows), never on `1308`.
 
 ## Pick the level
 
