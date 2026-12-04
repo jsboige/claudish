@@ -33,6 +33,12 @@
  *   F4  keyless client sending a bogus `x-proxy-key` ⇒ dropped. It is the
  *       relay's own header namespace, and a non-matching value must not be
  *       re-presented at a hub whose key differs.
+ *   F5  (#1422 — a different contract that needs THIS harness) a valid JSON
+ *       body with no `model` ⇒ the SIDECAR answers 400 and the stub hub never
+ *       sees it. In NOMINAL a sidecar forwards before it serves, so a `{}` the
+ *       hub answers 500 costs the relay two hysteresis failures and flips it to
+ *       AUTONOMOUS. Only a real forward can prove what never left the process;
+ *       the shape cases live in proxy-server-malformed-body.test.ts.
  *
  * Mutation proof — EXECUTED, each mutation run against this file with its red
  * set recorded (the header states what was measured, not what was intended):
@@ -45,6 +51,15 @@
  *     alone.
  *   - add `delete headers["x-api-key"]` to the keyless branch (the keyed
  *     branch's rule, applied where it does not hold) ⇒ F3 red alone.
+ *   - (#1422, measured 2026-12-04, 29 tests in the two files) replace the
+ *     admission guard with `if (false)` ⇒ F5 red AND the five shape cases in
+ *     proxy-server-malformed-body.test.ts red (500): 23 pass / 6 fail. Skip the
+ *     guard only while the relay is NOMINAL
+ *     (`if (!(options.relay?.upstream && options.relay.alive) && …)`) ⇒ F5 red
+ *     ALONE, 28 pass / 1 fail. The second mutant is the pin on PLACEMENT — a
+ *     guard the forward path can walk past reproduces the incident exactly;
+ *     the shape cases alone could never catch it, because they run on a proxy
+ *     with no relay at all.
  * A fourth mutation (leave everything else, remove the `logStderr` marker) has
  * no test behind it by design: the marker is operational evidence for the
  * post-deploy consumer check, not a behaviour.
@@ -252,5 +267,42 @@ describe("#416 relay — the cluster key stays at the relay", () => {
     expect(seen.length).toBe(1);
     expect(seen[0].headers["x-proxy-key"]).toBeUndefined();
     expect(seen[0].headers["authorization"]).toBe(OAUTH_BEARER);
+  });
+});
+
+describe("#1422 — a model-less body is refused AT THE SIDECAR, never forwarded", () => {
+  // The blast radius #1422 measured is a relay-state incident, not a wrong
+  // status: in NOMINAL the sidecar forwards BEFORE it serves, so a body the
+  // HUB answers 500 costs the relay two hysteresis failures and flips it to
+  // AUTONOMOUS (po-2026, 04/12 07:50:06Z — 68 s served on local cascades).
+  // The admission guard must therefore sit ABOVE the relay branch. This case
+  // shares the file's real-sidecar / stub-hub harness for exactly that reason:
+  // no in-process call can prove what never left the process.
+  //
+  // KEYED on purpose. An unkeyed `{}` never reaches this guard — the auth
+  // middleware answers 401 first (a model-less body does not qualify for the
+  // keyless exemption), which is what protected the first of the three probes
+  // that caused the incident. The two that tripped the hysteresis carried the
+  // cluster key, and those are the shape pinned here.
+  test("F5 keyed `{}` answers 400 and the hub sees nothing — the control proves the relay still forwards", async () => {
+    await spinSidecar();
+    const res = await fetch(`http://127.0.0.1:${SIDECAR_PORT}/v1/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "anthropic-version": "2023-06-01", "x-proxy-key": PROXY_KEY },
+      body: "{}",
+    });
+    expect(res.status).toBe(400);
+    const json = (await res.json()) as any;
+    expect(json.error.type).toBe("invalid_request_error");
+    expect(json.error.message).toBe("missing required field: model");
+    expect(seen.length).toBe(0);
+
+    // Positive control in the same NOMINAL sidecar: a well-formed body DOES
+    // reach the stub. Without it, "the hub saw nothing" would also pass on a
+    // relay that was not forwarding at all.
+    const ok = await post({ "x-proxy-key": PROXY_KEY });
+    expect(ok.status).toBe(200);
+    await drain(ok);
+    expect(seen.length).toBe(1);
   });
 });
