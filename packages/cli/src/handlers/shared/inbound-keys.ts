@@ -216,3 +216,55 @@ export function inboundKeyFor(req: Request): string | undefined {
     return undefined;
   }
 }
+
+// ─── Per-request explicit pin (#1427) ─────────────────────────────────────────
+// A scoped key's allowlist IS the operator's decision about the MODEL a
+// consumer may reach. When the client asks for an explicit `provider@model`
+// the allowlist names EXACTLY, the routing core must serve THAT id: the
+// operator's role mapping (`modelMap[role]`) and the role's config-arm are
+// decisions about a ROLE, and the allowlist already decided about the model.
+//
+// The allowlist semantics above are what make the decision exact: an explicit
+// form passes ONLY on an exact raw hit, so an allowlisted `provider@model` is
+// the operator's own spelling of that model — never a parsed-id coincidence
+// ("or@swift-1.5-27b" must not ride an allowlisted bare id onto another wire).
+//
+// Same WeakMap-on-Request seam as `markInboundKey`: the middleware decides (it
+// holds the scoped entry, the client-sent model and the allowlist verdict), the
+// routing site reads the MARK later off the same raw Request. The key's NAME
+// never reaches the routing core — the mark carries everything the decision
+// needs, and a name in the routing core would be a side channel.
+
+const inboundModelPins = new WeakMap<Request, string>();
+
+/** Middleware: this request's client-sent model is an allowlisted explicit pin. */
+export function markInboundModelPin(req: Request, model: string): void {
+  try {
+    inboundModelPins.set(req, model);
+  } catch {
+    /* attribution is best-effort */
+  }
+}
+
+/** Routing site: the explicit `provider@model` this request pinned, if any. */
+export function inboundModelPinFor(req: Request): string | undefined {
+  try {
+    return inboundModelPins.get(req);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * #1427 — is this (scoped key, client-sent model) pair an EXPLICIT pin?
+ *
+ * True only for the `provider@model` spelling: the request's model carries an
+ * explicit provider, and the key's allowlist names that EXACT string. The
+ * legacy `prefix/model` spelling is deliberately NOT here — it parses to a
+ * chain-eligible bare name (proxy-server 2c), so "served by that id" is not
+ * what it means; the `@` form is the one a scoped key's operator writes.
+ */
+export function isAllowlistedExplicitPin(entry: InboundKeyEntry, model: string): boolean {
+  if (!model.includes("@")) return false;
+  return entry.allowModels.includes(model);
+}

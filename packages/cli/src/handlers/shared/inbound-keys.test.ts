@@ -13,13 +13,21 @@
  *     allowlisted id onto a different transport;
  *   - a malformed maxConcurrency skips the entry (fail closed) — an unreadable
  *     cap must never read as "unlimited".
+ *   - #1427: the allowlisted EXPLICIT `provider@model` is a pin — the routing
+ *     core serves that id, and the mark that carries the decision travels on
+ *     the raw Request (never the key's name).
  */
 import { describe, expect, it } from "bun:test";
 import type { ClaudishProfileConfig } from "../../profile-config.js";
 import {
   acquireInboundSlot,
   inboundInFlight,
+  inboundKeyFor,
   inboundModelAllowed,
+  inboundModelPinFor,
+  isAllowlistedExplicitPin,
+  markInboundKey,
+  markInboundModelPin,
   matchesInboundKey,
   releaseInboundSlot,
   resolveInboundKeys,
@@ -242,5 +250,72 @@ describe("acquire/release in-flight slots (#400)", () => {
     expect(acquireInboundSlot(a)).toBe(false);
     releaseInboundSlot("iso-a");
     releaseInboundSlot("iso-b");
+  });
+});
+
+// ── #1427 — the explicit pin ────────────────────────────────────────────────
+// A scoped key's allowlist IS the operator's decision about the MODEL. When
+// the client asks for the explicit `provider@model` the allowlist names
+// exactly, the routing core serves THAT id — the role mapping and the role's
+// cascade are decisions about a ROLE, and this key already decided about the
+// model. The route-level behaviour is pinned in proxy-server-role-map.test.ts;
+// these are the two halves of the seam.
+//
+// The predicate is narrow on purpose:
+//   - the `@` spelling ONLY — the legacy `prefix/model` form parses to a
+//     chain-eligible bare name (proxy-server 2c), so "served by that id" is
+//     not what it means;
+//   - an EXACT raw hit — the allowlist semantics above already make an
+//     explicit form pass only on an exact match, so a parsed-id coincidence
+//     can never pin.
+
+describe("isAllowlistedExplicitPin (#1427)", () => {
+  const e = entry({ allowModels: ["anthropic-payg-coursia@claude-haiku-5-5", "frognano-4b"] });
+
+  it("true for the exact allowlisted `provider@model`", () => {
+    expect(isAllowlistedExplicitPin(e, "anthropic-payg-coursia@claude-haiku-5-5")).toBe(true);
+  });
+
+  it("false for a bare name, even an allowlisted one — a bare id names no provider to pin", () => {
+    expect(isAllowlistedExplicitPin(e, "frognano-4b")).toBe(false);
+    expect(isAllowlistedExplicitPin(e, "swift-1.5-27b")).toBe(false);
+  });
+
+  it("false for the legacy `prefix/model` spelling", () => {
+    expect(isAllowlistedExplicitPin({ ...e, allowModels: ["ep/model"] }, "ep/model")).toBe(false);
+  });
+
+  it("false for a `provider@model` the allowlist does not name EXACTLY", () => {
+    expect(isAllowlistedExplicitPin(e, "other-ep@claude-haiku-5-5")).toBe(false);
+    expect(isAllowlistedExplicitPin(e, "anthropic-payg-coursia@claude-haiku-5-4")).toBe(false);
+    // The probing shape the allowlist rule exists for: same id, other wire.
+    expect(isAllowlistedExplicitPin(e, "or@frognano-4b")).toBe(false);
+  });
+});
+
+describe("the per-request pin mark (#1427)", () => {
+  const PIN = "anthropic-payg-coursia@claude-haiku-5-5";
+
+  it("round-trips on the raw Request; an unmarked request reads undefined", () => {
+    const req = new Request("http://127.0.0.1/v1/messages", { method: "POST" });
+    expect(inboundModelPinFor(req)).toBeUndefined();
+    markInboundModelPin(req, PIN);
+    expect(inboundModelPinFor(req)).toBe(PIN);
+  });
+
+  it("is per request — one request's pin never reads off another", () => {
+    const marked = new Request("http://127.0.0.1/v1/messages", { method: "POST" });
+    const other = new Request("http://127.0.0.1/v1/messages", { method: "POST" });
+    markInboundModelPin(marked, PIN);
+    expect(inboundModelPinFor(other)).toBeUndefined();
+  });
+
+  it("is a separate map from the key-name attribution — the name never rides the pin", () => {
+    const req = new Request("http://127.0.0.1/v1/messages", { method: "POST" });
+    markInboundKey(req, "coursia");
+    expect(inboundModelPinFor(req)).toBeUndefined(); // a named key is not a pin
+    markInboundModelPin(req, PIN);
+    expect(inboundModelPinFor(req)).toBe(PIN); // the id, never the key's name
+    expect(inboundKeyFor(req)).toBe("coursia");
   });
 });
