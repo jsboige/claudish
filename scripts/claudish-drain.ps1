@@ -34,9 +34,9 @@
 #    rebuilt image needs -Recreate (`docker compose up -d`) instead. Both forms
 #    carry it (#124 — the standalone path used to drop the switch and silently
 #    drain into a plain restart):
-#      powershell -ExecutionPolicy Bypass -File scripts\claudish-drain.ps1 -Reason "deploy vX.Y" -Recreate -EnvFile "<the real .env outside the compose dir>"
+#      powershell -ExecutionPolicy Bypass -File scripts\claudish-drain.ps1 -Reason "deploy vX.Y" -Recreate -EnvFile "<the real .env outside the compose dir>" [-ComposeDir "<the clone the container was created from>"]
 #      . "$PSScriptRoot\claudish-drain.ps1"
-#      Invoke-ClaudishDrainedRestart -Reason "deploy vX.Y" -Recreate -EnvFile "<the real .env outside the compose dir>"
+#      Invoke-ClaudishDrainedRestart -Reason "deploy vX.Y" -Recreate -EnvFile "<the real .env outside the compose dir>" [-ComposeDir "<the clone the container was created from>"]
 #    Same drain, different action. Plain `docker compose up -d` would deploy
 #    the image just as well, but at the cost of every in-flight agent turn.
 #    -EnvFile is REQUIRED alongside -Recreate: docker compose interpolates
@@ -46,6 +46,16 @@
 #    cascades silently gutted). The compose dir's own .env is NOT trusted
 #    either: on the hub it holds only CLAUDISH_PROXY_KEY. The script refuses
 #    the recreate without a passing -EnvFile, before spending a drain.
+#
+#    -ComposeDir names the directory `docker compose up -d` runs in (#1411).
+#    Both forms carry it, and so does -Detach (the child re-binds its own
+#    defaults). A seat can hold TWO clones — po-2026: D:\Dev\claudish for the
+#    watchdog, C:\dev\claudish for the container — and recreating from the
+#    wrong one does not replace the running container, it creates a SECOND
+#    compose project (no local override, no that-project .env). The script
+#    refuses a -ComposeDir that differs from the live container's
+#    com.docker.compose.project.working_dir label, naming both paths, before
+#    spending a drain.
 #
 #    Since #716 that guard compares SETS, not counts. A file carrying a
 #    DIFFERENT cascade of the SAME cardinality used to pass silently — the
@@ -90,7 +100,7 @@
 # that shape (#233). Full invocation:
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\claudish-drain.ps1 `
-#       -Detach -Reason <why> [-Recreate -EnvFile <path>] [-ClaudishHome <dir>]
+#       -Detach -Reason <why> [-Recreate -EnvFile <path> [-ComposeDir <dir>]] [-ClaudishHome <dir>]
 #
 # -Detach relaunches this script as a hidden child (always powershell.exe,
 # the interpreter the scheduled tasks run) with every argument quoted,
@@ -126,6 +136,14 @@ param(
     # Interpolation env file for `docker compose` under -Recreate. See the
     # header: refusing beats silently recreating with empty ${VAR:-} values.
     [string]$EnvFile = "",
+    # #1411 — the directory `docker compose up -d` runs in. Standalone/-Detach
+    # callers need it script-level: the child relaunched by -Detach forwards
+    # arguments explicitly, so a value that only lives in the caller's scope
+    # never reaches the recreate. The default is this clone (parent of
+    # scripts/); a seat with TWO clones whose container was created from the
+    # other one must pass it — the -Recreate guard refuses the mismatch and
+    # names both paths.
+    [string]$ComposeDir = (Split-Path -Parent $PSScriptRoot),
     # Standalone form of the function's deploy switch (#124): forwarded to
     # Invoke-ClaudishDrainedRestart below so `-File -Recreate` recreates
     # instead of silently draining into a plain `docker restart`.
@@ -1072,6 +1090,77 @@ function Invoke-ClaudishDrainedRestartImpl {
             Write-DrainLog "RECREATE ($Reason): -EnvFile '$EnvFile' ADDS $(@($cascadeDiff.Added) -join ', ') — a pure addition, allowed without -AllowCascadeChange (#716)"
         }
 
+        # #1411 — the compose PROJECT the live container belongs to is a
+        # label, and `docker compose up -d` is scoped to the directory it runs
+        # in: a recreate from the WRONG clone creates a second project's
+        # container (no local override, no that-project .env) instead of
+        # replacing the running one. Measured on po-2026 (03/12): the
+        # watchdog's checkout is D:\Dev\claudish while the container was
+        # created from C:\dev\claudish — the override there carries the config
+        # and capture binds, and its .env carries CLAUDISH_RELAY_UPSTREAM, so
+        # recreating from D: would silently bring the seat back as a HUB with
+        # no captures. The #141/#716 guards cannot see it: both env files
+        # carry the same PROXY_KEY and the same (empty) cascade set.
+        #
+        # Rules: a label we could not READ is no signal — refuse, the #372
+        # precedent; an EMPTY label is a container compose did not create —
+        # nothing to compare, the guard stays out of the way; a different
+        # path is a refusal that names both. Paths are normalized (relative
+        # resolved, trailing separators dropped) and compared
+        # case-insensitively, as Windows path equality is.
+        #
+        # The template carries NO double quote, deliberately: Windows
+        # PowerShell 5.1 strips the embedded quotes when it hands a
+        # single-quoted argument to a native exe, so `{{index .Config.Labels
+        # "…"}}` reaches docker as `{{index .Config.Labels …}}` and dies with
+        # `function "com" not defined` (exit 64) — MEASURED on the live seat
+        # 04/12: the -Detach child (always powershell.exe) refused its first
+        # real recreate while the same line was green under pwsh 7 and green
+        # against the suite's docker shim (the shim matches on text, so it
+        # never saw the stripped argv). `{{json .Config.Labels}}` survives
+        # both interpreters (measured, exit 0 on 5.1.26100 and 7.6.10).
+        $wdExit = 0
+        $contComposeDir = ''
+        $prevEapWd = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            # @(): a silent CLI must leave the variable EMPTY, never a $null
+            # that turns the .Trim() below into "method on a null-valued
+            # expression" (a throw here would surface as OUTCOME exception,
+            # not as the refusal this guard owes).
+            $wdLines = @(docker inspect --format '{{json .Config.Labels}}' $Container 2>$null)
+            $wdExit = $LASTEXITCODE
+            if ($wdExit -eq 0 -and $wdLines.Count -gt 0) {
+                $labelJson = ([string]$wdLines[0]).Trim()
+                if (-not [string]::IsNullOrWhiteSpace($labelJson) -and $labelJson -ne 'null') {
+                    try {
+                        $labels = $labelJson | ConvertFrom-Json
+                        $wd = $labels.PSObject.Properties['com.docker.compose.project.working_dir']
+                        if ($null -ne $wd) { $contComposeDir = [string]$wd.Value }
+                    } catch {
+                        # Unparseable label block: the same "could not read"
+                        # verdict as a failed inspect — never a silent no-op.
+                        $wdExit = -1
+                    }
+                }
+            }
+        } finally { $ErrorActionPreference = $prevEapWd }
+        if ($wdExit -ne 0) {
+            Write-DrainLog "RECREATE REFUSED ($Reason): docker inspect could not read the compose project label of container '$Container' (exit $wdExit) — cannot verify the recreate targets the same compose project; nothing stopped (#1411)."
+            Write-DrainOutcome "refused" "${Reason}: compose project label unreadable — nothing stopped"
+            return $false
+        }
+        $contComposeDir = ([string]$contComposeDir).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($contComposeDir) -and -not [string]::IsNullOrWhiteSpace($ComposeDir)) {
+            $effDir = [System.IO.Path]::GetFullPath($ComposeDir).TrimEnd('\', '/')
+            $contDir = [System.IO.Path]::GetFullPath($contComposeDir).TrimEnd('\', '/')
+            if ($effDir -ne $contDir) {
+                Write-DrainLog "RECREATE REFUSED ($Reason): -ComposeDir '$ComposeDir' is not the compose project of container '$Container' (label com.docker.compose.project.working_dir = '$contComposeDir'). A recreate from another directory would create a SECOND compose project — without that project's override or .env — instead of replacing the running container. Nothing was stopped. Pass -ComposeDir '$contComposeDir' (#1411)."
+                Write-DrainOutcome "refused" "${Reason}: -ComposeDir '$ComposeDir' != container project '$contComposeDir' — nothing stopped"
+                return $false
+            }
+        }
+
         # #233 AC2 — leftover-twin preflight, BEFORE anything is stopped. An
         # interrupted `compose up` leaves a `<id>_claudish-proxy` twin behind
         # (Created state); its name conflict then fails every later recreate
@@ -1942,6 +2031,10 @@ function Get-DrainDetachForwardedArguments {
         [string]$LogPath,
         [string]$ClaudishHome,
         [string]$EnvFile,
+        # #1411 — the recreate runs in the CHILD, and the child re-binds its
+        # own defaults: a -ComposeDir that lived only in the parent's scope
+        # would silently fall back to the clone the script sits in.
+        [string]$ComposeDir,
         [switch]$Recreate,
         [switch]$RemoveCreatedTwins,
         [switch]$AllowCascadeChange
@@ -1954,6 +2047,7 @@ function Get-DrainDetachForwardedArguments {
         '-LogPath', $LogPath,
         '-ClaudishHome', $ClaudishHome,
         '-EnvFile', $EnvFile)
+    if ($ComposeDir) { $parts += @('-ComposeDir', $ComposeDir) }
     if ($Recreate) { $parts += '-Recreate' }
     if ($RemoveCreatedTwins) { $parts += '-RemoveCreatedTwins' }
     # #716 — an operator's deliberate-edit consent must reach the CHILD: the
@@ -2010,7 +2104,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         $detachParts = Get-DrainDetachForwardedArguments -ScriptPath $PSCommandPath `
             -Reason $Reason -ContainerName $ContainerName -ProxyUrl $ProxyUrl `
             -MaxWaitSec $MaxWaitSec -LogPath $LogPath -ClaudishHome $ClaudishHome `
-            -EnvFile $EnvFile -Recreate:$Recreate -RemoveCreatedTwins:$RemoveCreatedTwins `
+            -EnvFile $EnvFile -ComposeDir $ComposeDir -Recreate:$Recreate -RemoveCreatedTwins:$RemoveCreatedTwins `
             -AllowCascadeChange:$AllowCascadeChange
         $detachResult = Start-DrainDetached -ArgumentString (Join-DrainDetachArguments $detachParts) `
             -ClaudishHomeDir $ClaudishHome -WatchLogPath $LogPath -TimeoutSec $DetachStartupTimeoutSec
@@ -2042,6 +2136,6 @@ if ($MyInvocation.InvocationName -ne '.') {
     # observe window — and the -Detach parent above treats this line (matched
     # on this child's pid) as the only proof that the launch worked.
     Write-DrainLog "START pid $PID — drained restart begins (reason: $Reason)"
-    $ok = Invoke-ClaudishDrainedRestart -Reason $Reason -Recreate:$Recreate -EnvFile $EnvFile -RemoveCreatedTwins:$RemoveCreatedTwins -AllowCascadeChange:$AllowCascadeChange
+    $ok = Invoke-ClaudishDrainedRestart -Reason $Reason -Recreate:$Recreate -EnvFile $EnvFile -ComposeDir $ComposeDir -RemoveCreatedTwins:$RemoveCreatedTwins -AllowCascadeChange:$AllowCascadeChange
     exit $(if ($ok) { 0 } else { 1 })
 }
