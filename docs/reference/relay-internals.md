@@ -765,6 +765,34 @@ vs `claudish-sidecar`); `scripts/install-sidecar.ps1` sets it per machine. Pass-
 **per-variable** in compose — a variable absent from the list silently never reaches the container,
 which is how `CLAUDISH_FAILOVER_*_RESET` was inert until `ffb7f39`.
 
+## A hub-only model refused by a seat that answered locally (#1405)
+
+A relay seat holds no credential for a model only the hub serves. That is by design, and it stays
+invisible while the forward succeeds. When the seat answers locally instead (AUTONOMOUS after two
+heartbeat failures, or a forward that fell through), the local router used to throw the plain-seat
+`RoutingError`, and the client got a **terminal 400** `No credentialed providers in chain for "…"`
+with a `claudish login …` hint meant for a machine that owns the routing. No SDK retries a 400.
+Measured on po-2028, 03/12: three flips, each followed 20 to 32 s later by a 400 on `gpt-6.1-terra`,
+and a 4 s probe timeout was enough to buy about 110 s of AUTONOMOUS.
+
+Since #1405, on a seat where `options.relay?.upstream` is set and **only** for that
+missing-credential class, both ingresses answer **503 `overloaded_error` + `retry-after: 30`**, naming
+the model and why the seat answered locally (`autonomous` or `forward-fell-through`), with one
+`[Route] relay local refusal -> 503 for "<model>" (<mode>)` line. The 400 stays on the hub, on a
+plain seat, and on a relay seat for every other no-route reason (an explicit `provider@model` miss
+included: that one is a wiring fact). `count_tokens` keeps the 400.
+
+- **Kill switch** `CLAUDISH_RELAY_LOCAL_REFUSAL_503`: unset or empty = the 503, `0` = the old 400.
+  Read per request, but it is in the compose list for the #310 reason above.
+- **The budget cascade never walks this refusal.** The walk (#299-B) needs a handler that answered
+  with an overload. A `RoutingError` is thrown before any handler exists, and the cascade's catch
+  rethrows it on the nominal attempt (`stepIndex < 0`). The issue's "to arbitrate" section assumed
+  the opposite. `CLAUDISH_FAILOVER_OVERLOAD_WALK=0` governs the walk where it does apply.
+- **It becomes live at each seat's next recreate**, with the image that carries it. A seat on the
+  previous image still answers the 400.
+- **Not covered:** the flip aborts the forwards already in flight (`aborted-on-autonomous`), which
+  discards paid generations on the hub. That is a probe-budget question, not a status question.
+
 
 ---
 

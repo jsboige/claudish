@@ -236,6 +236,14 @@ services:
       # arrived" vs "arrived, answered slowly". Only an explicit "0" silences
       # it; empty = marker on (~6 lines/min at a 10 s probe cadence).
       - CLAUDISH_HEALTH_ARRIVAL_LOG=${CLAUDISH_HEALTH_ARRIVAL_LOG:-}
+      # #1405 kill switch. A relay seat that answers locally (AUTONOMOUS, or a
+      # forward fall-through) holds no credential for a hub-only model by design,
+      # so a missing-credential routing failure becomes 503 + retry-after instead
+      # of the terminal 400 a plain seat still earns. Only an explicit "0"
+      # restores the old 400; empty = 503 on. Listed here because the env file
+      # only interpolates — a name absent from this list never reaches a
+      # container (#310), and it enters at the next recreate, not before.
+      - CLAUDISH_RELAY_LOCAL_REFUSAL_503=${CLAUDISH_RELAY_LOCAL_REFUSAL_503:-}
       # Budget failover (fork extension). All empty → inert: no routing change,
       # no notice, zero added bytes. Belongs on the machine that actually CALLS
       # the models. That is the hub most of the time, but a sidecar calls them
