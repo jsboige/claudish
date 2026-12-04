@@ -27,6 +27,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
 import { createProxyServer } from "./proxy-server.js";
+import { HOPS_HEADER } from "./fork/server/relay.js";
+import { getInstanceId } from "./instance-id.js";
 import { parseModelSpec } from "./providers/model-parser.js";
 import { wrapAnthropicError } from "./handlers/shared/anthropic-error.js";
 import { resetOpenRouterCatalogForTests } from "./providers/catalog-resolvers/openrouter.js";
@@ -140,11 +142,12 @@ async function spinRelay(alive: boolean): Promise<number> {
 async function ask(
   port: number,
   model: string,
-  route = "/v1/messages"
+  route = "/v1/messages",
+  extraHeaders: Record<string, string> = {}
 ): Promise<{ status: number; raw: any; headers: Headers }> {
   const res = await fetch(`http://127.0.0.1:${port}${route}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...extraHeaders },
     body: JSON.stringify({
       model,
       max_tokens: 16,
@@ -175,6 +178,39 @@ async function askOpenAI(
   let raw: any;
   try { raw = await res.json(); } catch { raw = null; }
   return { status: res.status, raw, headers: res.headers };
+}
+
+// #1421 review 04/12 — the [Route] relay local refusal line goes through
+// logStderr, and the neighbouring [Relay] markers through log(msg, true), which
+// is console.log. Capture both for the duration of one request so the label in
+// the line is asserted, not assumed — and so "no forward was attempted" can be
+// an ABSENCE next to a PRESENCE captured by the same instrument.
+async function withJournal<T>(fn: () => Promise<T>): Promise<{ result: T; lines: string[] }> {
+  const lines: string[] = [];
+  const realWrite = process.stderr.write;
+  const realLog = console.log;
+  const realError = console.error;
+  process.stderr.write = ((chunk: unknown) => {
+    lines.push(String(chunk));
+    return true;
+  }) as typeof process.stderr.write;
+  console.log = (...args: unknown[]) => {
+    lines.push(args.map(String).join(" "));
+  };
+  console.error = (...args: unknown[]) => {
+    lines.push(args.map(String).join(" "));
+  };
+  try {
+    return { result: await fn(), lines };
+  } finally {
+    process.stderr.write = realWrite;
+    console.log = realLog;
+    console.error = realError;
+  }
+}
+
+function relayRefusalLine(lines: string[]): string | undefined {
+  return lines.find((l) => l.includes("[Route] relay local refusal"));
 }
 
 // #593/#622 — no test in this file may depend on an outbound socket. Every
@@ -350,17 +386,29 @@ describe("#1405 relay seat: a missing-credential routing failure is a retryable 
   test("RED PIN: AUTONOMOUS relay seat → 503 overloaded_error + retry-after naming the model and the mode", async () => {
     writeConfig(relayOnlyRouting);
     const port = await spinRelay(false);
-    const { status, raw, headers } = await ask(port, BARE);
+    const { result, lines } = await withJournal(() => ask(port, BARE));
+    const { status, raw, headers } = result;
 
     expect(status).toBe(503);
     expect(raw?.type).toBe("error");
     expect(raw?.error?.type).toBe("overloaded_error");
-    expect(headers.get("retry-after")).toBeTruthy();
+    // The VALUE, not its presence: retry-after: 0 would invite an immediate
+    // retry loop on exactly the seats this protects, and "0" is truthy (#1421
+    // review 04/12).
+    expect(headers.get("retry-after")).toBe("30");
     // Names the model AND why this seat answered locally (AUTONOMOUS), and the
     // router's own reason is kept for an operator reading the body.
     expect(raw?.error?.message).toContain(BARE);
     expect(raw?.error?.message).toContain("AUTONOMOUS");
     expect(raw?.error?.message).toContain("No credentialed providers in chain for");
+    // The router's trailing HINT is dropped: "Run: claudish login codex" / "Set:
+    // export GOOGLE_API_KEY" is the wrong advice on a seat that was never meant
+    // to serve the model (#1421 review 04/12).
+    expect(raw?.error?.message).not.toContain("No credentials found for");
+    expect(raw?.error?.message).not.toContain("claudish login");
+    // The journal line names the same mode, so an operator grepping the sidecar
+    // reads the same reason the client got.
+    expect(relayRefusalLine(lines)).toContain(`for "${BARE}" (autonomous)`);
   });
 
   test("an EXPLICIT provider@model with a missing credential stays a terminal 400 even on a relay seat", async () => {
@@ -393,7 +441,48 @@ describe("#1405 relay seat: a missing-credential routing failure is a retryable 
     expect(status).toBe(503);
     expect(raw?.error?.type).toBe("overloaded_error");
     expect(raw?.error?.message).toContain(BARE);
-    expect(headers.get("retry-after")).toBeTruthy();
+    expect(headers.get("retry-after")).toBe("30");
+  });
+
+  test("a live relay whose forward fails falls through to a 503 labelled (forward-fell-through), and the log line says so", async () => {
+    // Pins the branch AND the log line (both unasserted before this test): a
+    // relay that is alive attempts the forward, the attempt fails (#622 allows
+    // 127.0.0.1:9 as the dead upstream), the request falls through to the local
+    // pipeline, and the refusal must name THAT reason — not AUTONOMOUS, which
+    // would describe a relay that never tried.
+    writeConfig(relayOnlyRouting);
+    const port = await spinRelay(true);
+    const { result, lines } = await withJournal(() => ask(port, BARE));
+
+    expect(result.status).toBe(503);
+    expect(result.headers.get("retry-after")).toBe("30");
+    // The forward WAS attempted: its failure marker is on the journal. This is
+    // also the control for the loop-back test's absence — same instrument.
+    expect(lines.some((l) => l.includes("[Relay] forward connect failed"))).toBe(true);
+    expect(relayRefusalLine(lines)).toContain(`for "${BARE}" (forward-fell-through)`);
+  });
+
+  test("a request that loops back through this seat's own relay gets a 503 labelled (loop-back), and no forward is attempted", async () => {
+    // #279: a node finding its own id in x-claudish-hops serves locally instead
+    // of forwarding. Before this test that path was reported as
+    // (forward-fell-through), which describes a forward that was tried and
+    // failed. Here the relay is alive, so a forward WOULD be attempted, and the
+    // only thing stopping it is the loop detection.
+    writeConfig(relayOnlyRouting);
+    const port = await spinRelay(true);
+    const { result, lines } = await withJournal(() =>
+      ask(port, BARE, "/v1/messages", { [HOPS_HEADER]: getInstanceId() })
+    );
+
+    expect(result.status).toBe(503);
+    expect(result.headers.get("retry-after")).toBe("30");
+    expect(relayRefusalLine(lines)).toContain(`for "${BARE}" (loop-back)`);
+    // Two assertions, one instrument. The loop-back branch's own marker is
+    // PRESENT (the capture sees this logger), so the forward's markers being
+    // absent means the forward never ran — not that the journal was not read.
+    expect(lines.some((l) => l.includes("request returned via x-claudish-hops"))).toBe(true);
+    expect(lines.some((l) => l.includes("[Relay] forward connect failed"))).toBe(false);
+    expect(lines.some((l) => l.includes("[Relay] forward failed"))).toBe(false);
   });
 });
 

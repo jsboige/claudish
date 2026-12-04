@@ -242,20 +242,32 @@ function relayLocalRefusalEnabled(): boolean {
  */
 function relayLocalRefusal(
   relay: RelayState | undefined,
-  err: RoutingError
+  err: RoutingError,
+  loopedBack: boolean
 ): { message: string; model: string; mode: string; retryAfterSec: number } | null {
   if (!relay?.upstream || !relayLocalRefusalEnabled()) return null;
   if (!err.message.includes(MISSING_CREDENTIAL_REASON)) return null;
   const model = /No credentialed providers in chain for "([^"]+)"/.exec(err.message)?.[1] ?? "this model";
-  const mode = relay.alive
-    ? "forward-fell-through"
-    : "autonomous";
-  const why = relay.alive
-    ? "the forward to the hub fell through"
-    : "the relay is AUTONOMOUS and its upstream looks unreachable";
+  // #279's loop-back path serves locally with NO forward attempt, so it is
+  // neither a fall-through nor AUTONOMOUS — its own label, or an operator reads
+  // a forward that never happened (review 04/12).
+  const mode = loopedBack
+    ? "loop-back"
+    : relay.alive
+      ? "forward-fell-through"
+      : "autonomous";
+  const why = loopedBack
+    ? "the request looped back through this seat's own relay"
+    : relay.alive
+      ? "the forward to the hub fell through"
+      : "the relay is AUTONOMOUS and its upstream looks unreachable";
+  // The router's own reason, WITHOUT its trailing hint (review 04/12): "Run:
+  // claudish login codex" is the wrong advice on a seat that was never meant to
+  // serve the model. The reason line stays — it names the chain it tried.
+  const reason = err.message.replace(/^\[Route\]\s*/, "").split("\n")[0];
   const message =
     `Relay seat answered "${model}" locally because ${why}, and this seat holds no credential for it. ` +
-    `Retry shortly and the hub will serve it. Routing detail: ${err.message}`;
+    `Retry shortly and the hub will serve it. Routing detail: ${reason}`;
   return { message, model, mode, retryAfterSec: RELAY_LOCAL_REFUSAL_RETRY_AFTER_SEC };
 }
 
@@ -3588,7 +3600,7 @@ export async function createProxyServer(
         // #1405 — a relay seat answering locally has no credential for a
         // hub-only model by design; a terminal 400 is the wrong status there.
         // Answer 503 + retry-after so the client retries against the hub.
-        const refusal = relayLocalRefusal(options.relay, e);
+        const refusal = relayLocalRefusal(options.relay, e, requestLoopedBack(c));
         if (refusal) {
           logStderr(
             `[Route] relay local refusal -> 503 for "${refusal.model}" (${refusal.mode}): ${e.message}`
@@ -3869,7 +3881,7 @@ export async function createProxyServer(
         // answered locally holds no credential for a hub-only model by design,
         // so it refuses 503 + retry-after (the client retries) instead of the
         // terminal 400 a plain seat still earns.
-        const refusal = relayLocalRefusal(options.relay, e);
+        const refusal = relayLocalRefusal(options.relay, e, requestLoopedBack(c));
         if (refusal) {
           logStderr(
             `[Route] relay local refusal -> 503 for "${refusal.model}" (${refusal.mode}): ${e.message}`
