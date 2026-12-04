@@ -12,7 +12,9 @@ the same instant. Two rules carry it and are pinned here:
     across a slice boundary are NOT concurrent and must never be paired.
 """
 import argparse
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import tempfile
@@ -494,17 +496,17 @@ def test_a_session_without_an_envelope_machine_is_not_the_unattributed_count():
 # --- the engine view -------------------------------------------------------
 # The capture is ALWAYS pre-strip: the proxy strips the client's billing line
 # on the non-native lanes, AFTER the capture. So the hub plane carries the
-# line, with its per-request `cch=` token, and that token cuts the common
-# prefix inside that line. The engine view recomputes
-# the figures on what the provider receives.
+# line, and that line FORKS on its BUILD FIELDS across builds and machines -
+# that fork cuts the common prefix inside the line. The engine view
+# recomputes the figures on what the provider receives.
 
 BILLING_A = ("You are Claude Code.\n"
-             "x-anthropic-billing-header: cc_version=2.1.258; cc_entrypoint=cli; cch=AAAA;\n"
+             "x-anthropic-billing-header: cc_version=2.1.258; cc_entrypoint=cli; cc_workload=cron;\n"
              + "the shared system prompt tail of this fleet. " * 40)
-BILLING_B = BILLING_A.replace("cch=AAAA;", "cch=BBBB;")
+BILLING_B = BILLING_A.replace("cc_workload=cron;", "cc_workload=interactive;")
 # A line the proxy's regex does NOT match: the pattern wants `cc_version=`
 # right after the colon, so this one survives the strip upstream too.
-BILLING_ODD = "x-anthropic-billing-header: cch=CCCC;"
+BILLING_ODD = "x-anthropic-billing-header: other=CCCC;"
 
 
 def _resp(counter, label, ts="2026-12-03T22-00-00-000Z", model="claude-sonnet-5-5"):
@@ -521,8 +523,8 @@ def _args(td, **kw):
 
 def test_the_engine_view_strips_exactly_what_the_proxy_strips():
     # Guard: the proxy's OWN regex (billing-header-strip.ts). The strip starts
-    # at `cc_version=` and runs to the end of the line, so the per-request
-    # `cch=` token leaves with the build marker.
+    # at `cc_version=` and runs to the end of the line, so EVERY field of the
+    # billing line - the build fields included - leaves with it.
     out = pc.strip_billing_header(BILLING_A)
     assert "x-anthropic-billing-header" not in out
     assert "cc_version" not in out
@@ -550,7 +552,7 @@ def test_the_native_lane_keeps_the_billing_line():
 def test_billing_markers_read_the_clients_own_line():
     # Guard: the build markers are read from the FIRST billing line - the
     # client writes its own block first, a later one is a quotation.
-    assert pc.billing_markers(BILLING_A) == ("2.1.258", "cli", "")
+    assert pc.billing_markers(BILLING_A) == ("2.1.258", "cli", "cron")
     quoted = BILLING_A + "\nx-anthropic-billing-header: cc_version=9.9.9; cc_entrypoint=x;"
     assert pc.billing_markers(quoted)[0] == "2.1.258"
     assert pc.billing_markers(BILLING_ODD) == ("", "", "")
@@ -585,10 +587,11 @@ def test_an_unknown_lane_never_enters_the_engine_figures():
 
 
 def test_the_engine_view_raises_the_shared_prefix_above_the_billing_line():
-    # Guard: THE pin of the mode. Two sessions that differ only by the
-    # per-request `cch=` token share a long prefix on the engine plane and a
-    # short one on the hub plane. Remove the strip from the instrument and
-    # the engine figure collapses onto the hub figure - this goes red.
+    # Guard: THE pin of the mode. Two sessions that differ only by a BUILD
+    # FIELD of the billing line (`cc_workload` here - the fork the fleet
+    # shows) share a long prefix on the engine plane and a short one on the
+    # hub plane. Remove the strip from the instrument and the engine figure
+    # collapses onto the hub figure - this goes red.
     name_a, raw_a = _capture("S1", BILLING_A, counter=1)
     name_b, raw_b = _capture("S2", BILLING_B, counter=2)
     with tempfile.TemporaryDirectory() as td:
@@ -603,7 +606,7 @@ def test_the_engine_view_raises_the_shared_prefix_above_the_billing_line():
         [{"type": "text", "text": BILLING_A}])))
     assert ev["paired_requests"] == 2
     assert ev["engine_group_prefix"]["p50"] == expected, ev["engine_group_prefix"]
-    assert ev["hub_group_prefix"]["p50"] < expected, "the hub plane carries the cch token"
+    assert ev["hub_group_prefix"]["p50"] < expected, "the hub plane carries the billing line"
     # The lane and the build columns are read over every attributed request.
     assert ev["lane"] == {"openai": 2}
     assert ev["cc_versions"] == {"2.1.258": 2}
@@ -642,13 +645,171 @@ def test_removing_the_strip_collapses_the_engine_figure():
     assert before["engine_group_prefix"]["p50"] > after["engine_group_prefix"]["p50"]
 
 
-def test_without_the_flag_the_report_keeps_its_shape():
-    # Guard: the mode is additive. Without --engine-view the report carries
-    # no engine row and no build group - the older readers see what they saw.
+def test_without_the_flag_the_mode_is_additive():
+    # Guard: the mode is ADDITIVE, not "the report keeps its shape". Without
+    # --engine-view no group carries an engine row and no build group exists
+    # - and four top-level keys appear all the same (engine_view, resp_names,
+    # lane_keys, lane_collisions): a reader that enumerates the keys of the
+    # report sees them. No key it read before changes value.
     name, raw = _capture("S1", BILLING_A, counter=1)
     with tempfile.TemporaryDirectory() as td:
         _write(td, [(name, raw), (_resp(1, "openai"), b"")])
         report = pc.run_census(_args(td))
     assert report.get("engine_view") is False
+    assert report["resp_names"] == 0 and report["lane_keys"] == 0
+    assert report["lane_collisions"] == 0
     assert all("engine_view" not in r for r in report["groups"])
     assert all(r["group"]["kind"] != "build" for r in report["groups"])
+
+
+# --- the pairing of a request with its response -----------------------------
+# The pid is `1` in EVERY container life and the counter restarts at 1, so
+# (pid, counter) alone does not tell two lives of the hub apart: 9 236 request
+# files for 7 170 keys on the day measurement-protocol.md records (22.4 %
+# collisions). The pairing is TEMPORAL, and it refuses rather than guesses.
+
+TS_A = "2026-12-04T10-20-00-000Z"
+TS_B = "2026-12-04T10-45-00-000Z"
+
+
+def _fleet(report):
+    return next(r for r in report["groups"] if r["group"]["kind"] == "fleet")
+
+
+def test_two_lives_of_the_hub_do_not_steal_each_others_lane():
+    # Guard: the pairing is TEMPORAL, never "the last name scanned wins". Two
+    # lives of the hub write the SAME (pid, counter) key; the request of life
+    # A must read the response of life A, not the one life B wrote later
+    # under the same key. Revert to a plain dict, or drop the time window,
+    # and one of the two requests wears the other life's lane - this goes red.
+    name_a, raw_a = _capture("S1", BILLING_A, counter=7, ts=TS_A)
+    name_b, raw_b = _capture("S2", BILLING_A, counter=7, ts=TS_B)
+    with tempfile.TemporaryDirectory() as td:
+        _write(td, [(name_a, raw_a), (name_b, raw_b),
+                    (_resp(7, "native", ts=TS_A), b""),
+                    (_resp(7, "openai", ts=TS_B), b"")])
+        index = pc.lane_map(td)
+        report = pc.run_census(_args(td, engine_view=True))
+    assert pc.lane_of(name_a, index) == "native"
+    assert pc.lane_of(name_b, index) == "openai"
+    # One key, two FILES: the two counts are not the same number, and the
+    # collision is declared, never absorbed.
+    assert index.keys == 1 and index.files == 2 and index.collisions == 1
+    assert report["resp_names"] == 2
+    assert report["lane_keys"] == 1 and report["lane_collisions"] == 1
+    assert _fleet(report)["engine_view"]["lane"] == {"native": 1, "openai": 1}
+
+
+def test_an_ambiguous_key_is_unknown_never_guessed():
+    # Guard: SEVERAL candidates inside the window - two lives close enough to
+    # overlap - give the UNKNOWN lane. The request is counted and kept out of
+    # BOTH planes; a guess would put a native request on an openai plane.
+    name, raw = _capture("S1", BILLING_A, counter=7, ts=TS_A)
+    with tempfile.TemporaryDirectory() as td:
+        _write(td, [(name, raw),
+                    (_resp(7, "native", ts=TS_A), b""),
+                    (_resp(7, "openai", ts="2026-12-04T10-20-30-000Z"), b"")])
+        index = pc.lane_map(td)
+        report = pc.run_census(_args(td, engine_view=True))
+    assert pc.lane_of(name, index) == pc.LANE_UNKNOWN
+    assert index.collisions == 1
+    ev = _fleet(report)["engine_view"]
+    assert ev["lane"] == {"unknown": 1}
+    assert ev["paired_requests"] == 0
+
+
+def test_a_response_outside_the_window_does_not_pair():
+    # Guard: the window is bounded, both ends inclusive. A response of the
+    # same key that lands BEFORE the request, or long after it, belongs to
+    # another life: it does not pair, and the request is unknown. "No
+    # candidate in the window" is a result, never an error.
+    name, _raw = _capture("S1", BILLING_A, counter=7, ts=TS_A)
+    for resp_ts in ("2026-12-04T10-19-30-000Z",      # 30 s before the request
+                    "2026-12-04T10-23-01-000Z"):     # 181 s after it
+        with tempfile.TemporaryDirectory() as td:
+            _write(td, [(_resp(7, "native", ts=resp_ts), b"")])
+            index = pc.lane_map(td)
+        assert pc.lane_of(name, index) == pc.LANE_UNKNOWN, resp_ts
+    for resp_ts in ("2026-12-04T10-20-00-000Z",      # same second
+                    "2026-12-04T10-23-00-000Z"):     # exactly 180 s
+        with tempfile.TemporaryDirectory() as td:
+            _write(td, [(_resp(7, "native", ts=resp_ts), b"")])
+            index = pc.lane_map(td)
+        assert pc.lane_of(name, index) == "native", resp_ts
+
+
+def test_a_record_without_a_billing_line_joins_no_build_group():
+    # Guard: the `if version` of labels_of. Under the engine view a build
+    # group is opened by a record whose captured system carries a billing
+    # line; a record without one has no build to be grouped by. Remove the
+    # guard and an empty ("build", "", ...) group appears - this goes red.
+    name, raw = _capture("S1", "the shared system prompt tail of this fleet. " * 40,
+                         counter=1)
+    with tempfile.TemporaryDirectory() as td:
+        _write(td, [(name, raw), (_resp(1, "openai"), b"")])
+        report = pc.run_census(_args(td, engine_view=True))
+    kinds = sorted({r["group"]["kind"] for r in report["groups"]})
+    assert kinds == ["fleet", "machine", "machine_model"], kinds
+
+
+def _printed(report):
+    """(stdout, stderr) of print_report on a ready report."""
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        pc.print_report(report)
+    return out.getvalue(), err.getvalue()
+
+
+def test_a_build_group_never_prints_under_per_machine():
+    # Guard: the kind filter of the "PER MACHINE ... and FLEET" block. A build
+    # group is named by its cc_version: printed under that header it reads as
+    # a machine of the fleet. Revert the filter to "!= machine_model" and the
+    # build row lands there - this goes red.
+    name, raw = _capture("S1", BILLING_A, counter=1)
+    with tempfile.TemporaryDirectory() as td:
+        _write(td, [(name, raw), (_resp(1, "openai"), b"")])
+        report = pc.run_census(_args(td, engine_view=True))
+    out, _err = _printed(report)
+    block = out.split("PER MACHINE (all its models) and FLEET:", 1)[1]
+    block = block.split("* body figures are SAMPLED", 1)[0]
+    assert "2.1.258" not in block, block
+    assert "(fleet)" in block
+    # The build has its own section, under its own header.
+    assert "PER BUILD (cc_version, cc_entrypoint)" in out
+
+
+def test_a_window_without_one_paired_request_says_it_is_blind():
+    # Guard: the #933 shape. With 0 request of known lane the engine section
+    # still prints its header and rc stays 0 - so the emptiness is SAID, loud,
+    # on stderr: the line names the unknown, never "no traffic".
+    name, raw = _capture("S1", BILLING_A, counter=1)
+    with tempfile.TemporaryDirectory() as td:
+        _write(td, [(name, raw)])            # no response: nothing pairs
+        report = pc.run_census(_args(td, engine_view=True))
+    out, err = _printed(report)
+    assert "ENGINE VIEW" in out
+    assert "BLIND" in err and "KNOWN lane" in err, err
+    assert "paired requests: 0 of 1" in out, out
+    # The counts are printed even when nothing pairs.
+    assert "resp-* files read: 0 | keys=0 | collisions=0" in out
+    # With a paired request the line is not written: the share is printed.
+    with tempfile.TemporaryDirectory() as td:
+        _write(td, [(name, raw), (_resp(1, "openai"), b"")])
+        report = pc.run_census(_args(td, engine_view=True))
+    out, err = _printed(report)
+    assert "BLIND" not in err, err
+    assert "paired requests: 1 of 1 carrying a system (100.0 %)" in out, out
+
+
+def test_the_main_tables_are_labelled_as_the_hub_plane():
+    # Guard: the label of the two main tables. They cover EVERY request of
+    # the window on the capture as it stands; the engine section's own hub
+    # figures cover the paired subset only - a reader must be told which is
+    # which before comparing them.
+    name, raw = _capture("S1", BILLING_A, counter=1)
+    with tempfile.TemporaryDirectory() as td:
+        _write(td, [(name, raw), (_resp(1, "openai"), b"")])
+        report = pc.run_census(_args(td, engine_view=True))
+    out, _err = _printed(report)
+    assert "HUB PLANE - every request of the window" in out
+    assert "computed on the PAIRED" in out

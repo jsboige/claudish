@@ -83,21 +83,32 @@ METHOD (stated so the numbers are falsifiable)
   * ENGINE VIEW (`--engine-view`): the capture is ALWAYS pre-strip -
     `logRequest` runs before `stripBillingHeaderFromBody`, and that strip
     runs on the NON-native lanes only. So the figures above are the HUB
-    plane: they include the client's billing line
-    (`x-anthropic-billing-header: cc_version=...; cch=<per-request token>;`),
-    and that per-request token cuts the common prefix INSIDE the billing
-    line. The engine view recomputes the same figures on the
+    plane: they carry the client's billing line
+    (`x-anthropic-billing-header: cc_version=...; cc_entrypoint=...;
+    cc_workload=...;`), and that line FORKS on its BUILD FIELDS - the
+    patch digits of `cc_version`, the fourth component, `cc_workload` -
+    across builds and machines, so the common prefix stops inside it.
+    (#640, 05/11: NO per-request `cch=` token appears in the 522 headers
+    read that day, and same-build pairs share ~3 960 B before the strip.)
+    The engine view recomputes the same figures on the
     body the PROVIDER receives: the captured `system` minus that line, with
     the proxy's own regex, on every request whose lane is known and not
     native; a native request keeps the line. A request's lane is not in its
     capture: it is read from the NAME of its response
     (`resp-<pid>-r<counter>-<ts>-<label>-<model>.sse`, label `native` being
-    the Anthropic lane) - no response file is opened. A request without a
-    paired response has an UNKNOWN lane: it is counted and kept out of BOTH
+    the Anthropic lane) - no response file is opened. The pairing is
+    TEMPORAL (`0 <= ts_resp - ts_req <= 180 s`): the pid is `1` in EVERY
+    container life and the counter restarts at 1, so two lives of the hub
+    share the keys of the first ones. A request with no candidate in that
+    window, and a request with SEVERAL candidates in it, both have an
+    UNKNOWN lane: it is counted and kept out of BOTH
     engine figures, and the hub plane is computed again on that same paired
     subset, so the two planes compare like for like. The engine plane models
     the strip and nothing else: what an adapter adds or merges after the
-    capture is not in it.
+    capture is not in it. The lane names the PARSER that served the
+    response, so a native-nominal request whose cascade walked to a
+    non-native step is labelled by the step that served it - its line is
+    stripped although the nominal was native.
   * BUILD MARKERS (engine view): `cc_version` / `cc_entrypoint` /
     `cc_workload` are read from the first billing line of the captured
     `system` and carried per group as columns, and a group per
@@ -146,9 +157,10 @@ UNKNOWN_MODEL = "(unknown)"
 # --- the engine view -------------------------------------------------------
 # The EXACT pattern of packages/cli/src/fork/middleware/billing-header-strip.ts
 # (`stripBillingHeaderFromBody`): it starts at the client's `cc_version=`
-# marker and runs to the end of the line, so the per-request `cch=` token
-# leaves with the build marker. A billing line without `cc_version=` right
-# after the colon is NOT matched there, and is not here either.
+# marker and runs to the end of the line, so EVERY field of that line -
+# the build fields included - leaves with it. A billing line without
+# `cc_version=` right after the colon is NOT matched there, and is not here
+# either.
 BILLING_RE = re.compile(r"x-anthropic-billing-header: cc_version=[^\n]*\n?")
 CC_VERSION_RE = re.compile(r"cc_version=([^;\s]+)")
 CC_ENTRYPOINT_RE = re.compile(r"cc_entrypoint=([^;\s]+)")
@@ -162,6 +174,11 @@ RESP_RE = re.compile(
     r"^resp-(\d+)-r(\d+)-(\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d\d\dZ)-([a-z]+)-(.+)\.sse$")
 NATIVE_LABEL = "native"
 LANE_UNKNOWN = "unknown"
+# The pairing window of a request and its response. The pid is `1` in EVERY
+# container life and the counter restarts at 1, so the KEY alone cannot tell
+# two lives apart - the time can: a response belongs to the request that
+# precedes it, within this many seconds.
+PAIR_WINDOW_SECONDS = 180
 
 
 def normalize_bound(value):
@@ -348,8 +365,43 @@ def billing_markers(system_value):
     return "", "", ""
 
 
+class LaneIndex:
+    """The response-name index of a capture directory.
+
+    `candidates` maps `(pid, counter)` -> the `(ts, label)` pairs the
+    response names carry. A key can hold SEVERAL candidates: the pid is `1`
+    in every container life and the counter restarts at 1, so two lives of
+    the hub write the SAME keys (measured 11/09: 9 236 request files for
+    7 170 keys = 22,4 % collisions - `docs/reference/measurement-protocol.md`
+    §"Pair a request with its response"). The candidates are kept apart and
+    the pairing is done by TIME (`lane_of`), never by "the last name scanned
+    wins".
+
+    `files` counts the response FILES seen, not the keys: two lives write
+    two files under one key.
+
+    The rule is the one of `docs/reference/measurement-protocol.md`: keep a
+    list of candidates per key, filter on the time window, and REFUSE to
+    pair rather than guess - "no candidate in the window" is a result.
+    """
+
+    def __init__(self):
+        self.candidates = defaultdict(list)
+        self.files = 0
+
+    @property
+    def keys(self):
+        """The number of distinct (pid, counter) keys."""
+        return len(self.candidates)
+
+    @property
+    def collisions(self):
+        """The number of keys carrying more than one candidate."""
+        return sum(1 for cands in self.candidates.values() if len(cands) > 1)
+
+
 def lane_map(dirpath):
-    """(pid, counter) -> parser label, from the resp-* NAMES of a directory.
+    """The LaneIndex of a capture directory, read from the resp-* NAMES.
 
     A request capture does not record which handler served it, and the strip
     depends on that. The response's file name does:
@@ -357,26 +409,39 @@ def lane_map(dirpath):
     `req-<pid>-<counter>-...` by pid and counter. Names only - no response
     file is opened.
     """
-    lanes = {}
+    index = LaneIndex()
     try:
         entries = os.scandir(dirpath)
     except OSError:
-        return lanes
+        return index
     with entries:
         for entry in entries:
             m = RESP_RE.match(entry.name)
             if m:
-                lanes[(m.group(1), int(m.group(2)))] = m.group(4)
-    return lanes
+                index.files += 1
+                index.candidates[(m.group(1), int(m.group(2)))].append(
+                    (parse_ts(m.group(3)), m.group(4)))
+    return index
 
 
-def lane_of(name, lanes):
-    """Parser label of a request file name; LANE_UNKNOWN when unpaired."""
+def lane_of(name, index):
+    """Parser label of a request file name; LANE_UNKNOWN when unpaired.
+
+    The pairing is TEMPORAL: a response pairs with the request when
+    `0 <= ts_resp - ts_req <= PAIR_WINDOW_SECONDS`. A key with no candidate
+    in that window (no response, or a response of another life) and a key
+    with SEVERAL candidates in it (two lives close enough to overlap) both
+    give LANE_UNKNOWN: the lane is NEVER guessed.
+    """
     m = REQ_RE.match(name)
     if m:
-        lane = lanes.get((m.group(1), int(m.group(2))))
-        if lane:
-            return lane
+        cands = index.candidates.get((m.group(1), int(m.group(2))))
+        if cands:
+            t_req = parse_ts(m.group(3))
+            hits = [label for ts, label in cands
+                    if 0 <= ts - t_req <= PAIR_WINDOW_SECONDS]
+            if len(hits) == 1:
+                return hits[0]
     return LANE_UNKNOWN
 
 
@@ -643,16 +708,21 @@ def run_census(args):
         "requests_read": 0, "attributed": 0, "unattributed": 0,
         "without_system": 0, "read_errors": 0, "cold_representatives": 0,
         "engine_view": engine_view,
-        "resp_names": 0,
+        "resp_names": 0, "lane_keys": 0, "lane_collisions": 0,
         "groups": [],
     }
     if not names:
         return report
 
     # The engine view needs the lane, and the lane lives in the response's
-    # NAME: one directory listing, no response opened.
-    lanes = lane_map(args.dir) if engine_view else {}
-    report["resp_names"] = len(lanes)
+    # NAME: one directory listing, no response opened. `resp_names` counts
+    # the response FILES, `lane_keys` the distinct (pid, counter) keys and
+    # `lane_collisions` the keys carrying more than one candidate - two
+    # lives of the hub write the same keys.
+    lanes = lane_map(args.dir) if engine_view else LaneIndex()
+    report["resp_names"] = lanes.files
+    report["lane_keys"] = lanes.keys
+    report["lane_collisions"] = lanes.collisions
 
     rng = random.Random(args.seed)
     slices = defaultdict(list)
@@ -738,6 +808,9 @@ def print_report(report):
         print("no group with an attributed request carrying a system prompt")
         return
     print("")
+    print("HUB PLANE - every request of the window, on the capture as it stands")
+    print("(pre-strip). The engine plane, when asked for, is computed on the PAIRED")
+    print("subset only - the two are not the same population.")
     print("SYSTEM prefix, concurrent DIFFERENT-session pairs of a slice (bytes; ~tok = bytes/4)")
     print("%-16s %-24s %6s %6s %6s | %11s %11s %11s %6s | %11s %6s" % (
         "machine", "model", "slices", "reqs", "sess",
@@ -768,7 +841,10 @@ def print_report(report):
     print("")
     print("PER MACHINE (all its models) and FLEET:")
     for row in report["groups"]:
-        if row["group"]["kind"] == "machine_model":
+        # Only the machine rows and the fleet row live here. A `build` group
+        # is named by its cc_version: printed under this header it would read
+        # as a machine.
+        if row["group"]["kind"] not in ("machine", "fleet"):
             continue
         gp = row["group_system_prefix"]
         pp = row["pairwise_system_prefix"]
@@ -802,10 +878,25 @@ def print_engine_view(report):
     print("  requests of KNOWN lane (the lane is read from the paired resp-*.sse NAME:")
     print("  no response is opened). The strip is modelled; what an adapter adds or")
     print("  merges after the capture is not.")
-    print("  resp-* names read: %d" % report.get("resp_names", 0))
+    print("  resp-* files read: %d | keys=%d | collisions=%d" % (
+        report.get("resp_names", 0), report.get("lane_keys", 0),
+        report.get("lane_collisions", 0)))
     fleet = next((r for r in report["groups"] if r["group"]["kind"] == "fleet"), None)
-    if fleet and fleet.get("engine_view"):
-        ev = fleet["engine_view"]
+    ev = fleet.get("engine_view") if fleet else None
+    if ev:
+        known = sum(ev["lane"].values())
+        paired = ev["paired_requests"]
+        print("  paired requests: %d of %d carrying a system (%.1f %%)" % (
+            paired, known, (100.0 * paired / known) if known else 0.0))
+        if not paired:
+            # The #933 shape: the line names the unknown, never "no traffic".
+            sys.stderr.write(
+                "BLIND: 0 request of KNOWN lane in this window - the engine plane is "
+                "EMPTY (the hub-plane figures above cover every request, the engine "
+                "ones cover none). The lane is read from the paired resp-*.sse NAME: "
+                "no response is opened, so a window whose responses were rotated out "
+                "reads as empty.\n")
+            sys.stderr.flush()
         print("")
         print("FLEET: lane %s | paired requests %d" % (ev["lane"], ev["paired_requests"]))
         print("  group prefix p50 : hub %s B -> engine %s B" % (
