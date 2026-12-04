@@ -147,6 +147,67 @@ def test_an_unresolvable_ref_is_an_instrument_error_not_a_verdict():
     assert "IDENTICAL" not in out and "DRIFT" not in out
 
 
+def test_no_git_on_the_path_is_an_instrument_error_not_drift():
+    """ai-01 blocked #1423 on this: with git removed from PATH, `subprocess.run` raised
+    OSError, which escaped `except InstrumentError`; Python then exits 1 -- the DRIFT band.
+    A broken instrument was being reported as a verdict. Every probe now goes through
+    `_run()`, so the same seat exits 2 with a named UNKNOWN."""
+    with tempfile.TemporaryDirectory() as root:
+        repo = _repo(root)                      # built with git, before the PATH is cut
+        home = Path(root) / "home"
+        _deploy(repo, home)
+        saved = os.environ.get("PATH", "")
+        os.environ["PATH"] = ""
+        try:
+            code, out = _run(repo, home)
+        finally:
+            os.environ["PATH"] = saved
+    assert code == 2, out
+    assert "INSTRUMENT-ERROR" in out and "UNKNOWN" in out
+    assert "DRIFT" not in out and "IDENTICAL" not in out
+
+
+def test_a_pairs_path_absent_at_the_ref_is_an_instrument_error():
+    """A stale PAIRS table must not check fewer files and still print IDENTICAL: here only
+    the module was ever committed, so the script does not exist at the ref."""
+    with tempfile.TemporaryDirectory() as root:
+        repo = Path(root) / "repo"
+        repo.mkdir()
+        _git(repo, "init", "-q")
+        path = repo / MODULE_REL
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"function One { 1 }\n")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "module only")
+        home = Path(root) / "home"
+        for _repo_rel, stable_rel in drift.PAIRS:   # _deploy reads the repo: it is incomplete
+            target = home / stable_rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"x\n")
+        code, out = _run(repo, home)
+    assert code == 2, out
+    assert "does not exist at HEAD" in out and "IDENTICAL" not in out
+
+
+def test_commits_since_counts_only_the_commits_that_touch_the_file():
+    """`-- path` on the rev-list: a commit that touches ANOTHER file must not inflate the
+    age of the deployed copy (the body says 'commits that touch the file')."""
+    with tempfile.TemporaryDirectory() as root:
+        repo = _repo(root)
+        home = Path(root) / "home"
+        _deploy(repo, home)
+        (repo / "scripts" / "unrelated.txt").write_bytes(b"x\n")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "unrelated")
+        (repo / SCRIPT_REL).write_bytes(b"Write-Host 'two'\n")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "two")
+        code, out = _run(repo, home)
+    assert code == 1, out
+    assert "1 commit(s) on HEAD touch it since" in out   # two commits exist, one touches it
+    assert "2 commit(s)" not in out
+
+
 def _journal(home, copy_mtime):
     line = ("2026-12-04T08:30:06.2848032+00:00 verdict=HEALTHY v6=True v4=True engine=up "
             "port=3000 pid=58664 copy_mtime=%s vmmem_gb=1\n" % copy_mtime)
@@ -179,6 +240,26 @@ def test_the_journal_names_the_file_that_executed():
         assert "the task last ran ANOTHER file" in out
 
 
+def test_the_journal_reader_takes_the_newest_verdict_line():
+    """The fixture used to carry ONE line, so a reader taking the oldest line survived the
+    mutation pass (ai-01 review). Here the newest line names a file that is NOT the stable
+    copy while the older one matches: the verdict must follow the newest."""
+    with tempfile.TemporaryDirectory() as root:
+        repo = _repo(root)
+        home = Path(root) / "home"
+        _deploy(repo, home)
+        ran_at = datetime(2026, 12, 4, 8, 26, 15, tzinfo=timezone.utc).timestamp()
+        os.utime(home / SCRIPT_STABLE, (ran_at, ran_at))
+        _journal(home, "2026-12-04T08:26:15.0763055Z")        # older: matches the file
+        with open(home / drift.LOG_NAME, "a", encoding="ascii") as handle:
+            handle.write("2026-12-04T09:00:00.0000000Z verdict=HEALTHY "
+                         "copy_mtime=2026-12-04T09:00:00.0000000Z\n")
+        code, out = _run(repo, home)
+    assert code == 0, out
+    assert "the task last ran ANOTHER file" in out
+    assert "the stable script is the one that ran" not in out
+
+
 if __name__ == "__main__":
     test_identical_pair_is_not_drift()
     test_a_committed_change_after_the_deploy_is_drift_dated_by_content()
@@ -187,4 +268,8 @@ if __name__ == "__main__":
     test_half_a_pair_is_drift_because_the_task_goes_inert()
     test_an_unresolvable_ref_is_an_instrument_error_not_a_verdict()
     test_the_journal_names_the_file_that_executed()
-    print("stable-copy-drift pins: 7/7")
+    test_no_git_on_the_path_is_an_instrument_error_not_drift()
+    test_a_pairs_path_absent_at_the_ref_is_an_instrument_error()
+    test_commits_since_counts_only_the_commits_that_touch_the_file()
+    test_the_journal_reader_takes_the_newest_verdict_line()
+    print("stable-copy-drift pins: 11/11")

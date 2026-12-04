@@ -66,8 +66,23 @@ def norm(raw: bytes) -> bytes:
     return raw.replace(b"\r\n", b"\n")
 
 
+def _run(repo: Path, *args: str):
+    """One git invocation, a missing `git` binary included.
+
+    A bare `subprocess.run(["git", ...])` raises `FileNotFoundError`, which escaped
+    `main()`'s `except InstrumentError` and exited 1 -- the DRIFT band. That is the
+    class this docstring forbids: a broken instrument reported as a verdict (ai-01
+    review of 04/12 on #1423). Every probe goes through here, the two direct ones
+    (`blob_at`, `commits_since`) included.
+    """
+    try:
+        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True)
+    except OSError as exc:
+        raise InstrumentError("git %s: %s" % (" ".join(args), exc)) from exc
+
+
 def git(repo: Path, *args: str) -> bytes:
-    out = subprocess.run(["git", "-C", str(repo), *args], capture_output=True)
+    out = _run(repo, *args)
     if out.returncode != 0:
         detail = out.stderr.decode("utf-8", "replace").strip().splitlines()
         raise InstrumentError("git %s: %s" % (" ".join(args), detail[0] if detail else "rc=%d" % out.returncode))
@@ -76,7 +91,7 @@ def git(repo: Path, *args: str) -> bytes:
 
 def blob_at(repo: Path, ref: str, path: str) -> bytes | None:
     """The file's content at ref, or None when it does not exist there."""
-    probe = subprocess.run(["git", "-C", str(repo), "cat-file", "-e", "%s:%s" % (ref, path)], capture_output=True)
+    probe = _run(repo, "cat-file", "-e", "%s:%s" % (ref, path))
     if probe.returncode != 0:
         return None
     return git(repo, "show", "%s:%s" % (ref, path))
@@ -99,7 +114,7 @@ def matching_commit(repo: Path, ref: str, path: str, content: bytes, limit: int 
 
 def commits_since(repo: Path, ref: str, path: str, commit: str):
     """Non-merge commits on ref, after commit, touching path; None when commit is not on ref."""
-    probe = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", commit, ref], capture_output=True)
+    probe = _run(repo, "merge-base", "--is-ancestor", commit, ref)
     if probe.returncode != 0:
         return None
     count = git(repo, "rev-list", "--count", "--no-merges", "%s..%s" % (commit, ref), "--", path)
@@ -147,6 +162,7 @@ def report(repo: Path, ref: str, home: Path) -> int:
     git(repo, "rev-parse", "--verify", "--quiet", ref)
     short = git(repo, "rev-parse", "--short", ref).decode("ascii", "replace").strip()
     print("== stable-copy drift (ref %s @ %s)" % (ref, short))
+    print("   repo %s | stable home %s" % (repo, home))
     present = absent = differing = 0
     for repo_path, stable_rel in PAIRS:
         committed = blob_at(repo, ref, repo_path)
@@ -161,7 +177,7 @@ def report(repo: Path, ref: str, home: Path) -> int:
         present += 1
         have = norm(stable.read_bytes())
         if have == want:
-            print("%-44s IDENTICAL   %7d B  sha %s" % (stable_rel, len(committed), hashlib.sha256(want).hexdigest()[:12]))
+            print("%-44s IDENTICAL   %7d B  sha %s" % (stable_rel, len(want), hashlib.sha256(want).hexdigest()[:12]))
             continue
         differing += 1
         found = matching_commit(repo, ref, repo_path, have)
