@@ -101,8 +101,17 @@ exit /b %IE%
 :: `docker inspect --format '{{json .Config.Labels}}'` prints. A fixture file
 :: carries it; NO file means no output at all (a container compose did not
 :: create), which the guard reads as "nothing to compare" and leaves alone.
+:: workingdir_exit.txt forces a FAILED read (stderr message, no stdout, that
+:: exit code) -- the shape `docker inspect` has when the container is gone or
+:: when the template itself is rejected: on 5.1 a quoted template answered
+:: `function "com" not defined` with exit 64 (measured 04/12).
+if exist "%SHIM_DIR%\workingdir_exit.txt" goto :inspect_workingdir_fail
 if exist "%SHIM_DIR%\workingdir_out.txt" type "%SHIM_DIR%\workingdir_out.txt"
 exit /b 0
+:inspect_workingdir_fail
+set /p WDE=<"%SHIM_DIR%\workingdir_exit.txt"
+echo Error response from daemon: No such object: claudish-proxy 1>&2
+exit /b %WDE%
 
 :inspect_startedat
 :: StartedAt is read TWICE by the clock-free no-op verdict (before the verb,
@@ -203,7 +212,7 @@ exit /b %CE%
 
     function Reset-DrainFixture {
         Remove-Item -LiteralPath $script:CallsLog -Force -ErrorAction SilentlyContinue
-        foreach ($f in 'ps_out.txt', 'inspect_out.txt', 'inspect_exit.txt', 'compose_exit.txt', 'compose_stderr.txt', 'image_out.txt', 'port_out.txt', 'start_exit.txt', 'rm_exit.txt', 'restart_exit.txt', 'startedat_out.txt', 'startedat2_out.txt', 'startedat_used.flag', 'workingdir_out.txt') {
+        foreach ($f in 'ps_out.txt', 'inspect_out.txt', 'inspect_exit.txt', 'compose_exit.txt', 'compose_stderr.txt', 'image_out.txt', 'port_out.txt', 'start_exit.txt', 'rm_exit.txt', 'restart_exit.txt', 'startedat_out.txt', 'startedat2_out.txt', 'startedat_used.flag', 'workingdir_out.txt', 'workingdir_exit.txt') {
             Remove-Item -LiteralPath (Join-Path $script:ShimDir $f) -Force -ErrorAction SilentlyContinue
         }
         Remove-Item -LiteralPath $script:TestLog -Force -ErrorAction SilentlyContinue
@@ -386,6 +395,29 @@ Describe 'Invoke-ClaudishDrainedRestart — the recreate targets the container''
         $r | Should -BeFalse
         (Get-DrainLogText) | Should -Match 'RECREATE REFUSED'
         (Get-DrainLogText) | Should -Match 'OUTCOME refused'
+        Get-CallsText | Should -Not -Match '(?m)^compose'
+    }
+
+    It 'a FAILED label read (docker inspect exits non-zero) is refused — nothing stopped' {
+        # The reviewer's branch: `$wdExit -ne 0`. A container named by the ps
+        # listing but unreadable by inspect (removed in between, or a template
+        # the interpreter mangled) is NO SIGNAL about the compose project, so
+        # the recreate must refuse rather than run against an unverified dir.
+        # Exit 64 is the value the 5.1 quote-stripping defect actually produced
+        # on this seat (04/12): the shim reproduces the exit code, print nothing
+        # on stdout and a docker-shaped stderr line, exactly as the CLI does.
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), "claudish-proxy running", (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'workingdir_exit.txt'), '64', (New-Object System.Text.ASCIIEncoding))
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'label-read-failed' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile -ComposeDir 'C:\dev\claudish'
+        $r | Should -BeFalse
+        $log = Get-DrainLogText
+        $log | Should -Match 'RECREATE REFUSED'
+        $log | Should -Match 'could not read the compose project label'
+        $log | Should -Match '\(exit 64\)'
+        $log | Should -Match 'nothing stopped \(#1411\)'
+        $log | Should -Match 'OUTCOME refused'
         Get-CallsText | Should -Not -Match '(?m)^compose'
     }
 
