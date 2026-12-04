@@ -14,8 +14,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
 import { AnthropicAPIFormat } from "../adapters/anthropic-api-format.js";
+import type { BaseAPIFormat } from "../adapters/base-api-format.js";
 import { MiniMaxModelDialect } from "../adapters/minimax-model-dialect.js";
 import type { ProviderTransport } from "../providers/transport/types.js";
+import { ForcedMiniMaxDialect } from "../test-support/forced-minimax-dialect.js";
 import { ComposedHandler } from "./composed-handler.js";
 
 const MODEL = "MiniMax-M3";
@@ -251,13 +253,20 @@ function upstreamPlainText(): Response {
  *  `preserveThinkingBlock()` on the dialect — which v14 never picks by model
  *  NAME (a catalog connection's `vendor: "minimax"` supplies it in production).
  *  Without it the composition carries `AnthropicAPIFormat` alone, the unsigned
- *  block below is foreign to everything in it, and the strip removes it. The
- *  emit-side harness (`run`) is left as it was: it measures the parser, not
- *  the strip. */
-async function runCaptured(payload: any, upstream: () => Response): Promise<any[]> {
+ *  block below is foreign to everything in it, and the strip removes it.
+ *
+ *  The caller picks the dialect STATE (`MiniMaxModelDialect` = emit filter on,
+ *  `ForcedMiniMaxDialect` = off, what main's `forced` produces), because the
+ *  inbound exemption is gated on that filter. The emit-side harness (`run`) is
+ *  left as it was: it measures the parser, not the strip. */
+async function runCaptured(
+  payload: any,
+  upstream: () => Response,
+  dialect: BaseAPIFormat
+): Promise<any[]> {
   const handler = new ComposedHandler(makeTransport(), MODEL, MODEL, 8472, {
     adapter: new AnthropicAPIFormat(MODEL),
-    dialect: new MiniMaxModelDialect(MODEL, "anthropic-sse"),
+    dialect,
   });
   const upstreamBodies: any[] = [];
   const app = new Hono();
@@ -302,8 +311,9 @@ describe("forced history round-trip: the echoed M3 block reaches the upstream (#
   // client; turn 2 is what the client sends back once it holds the block —
   // assistant [thinking(M3 sig), tool_use] + the tool_result turn. The strip
   // used to remove the thinking block here, so M3 never saw its own block
-  // and fell back to the mute T4a shape.
-  test.skip("turn 2 upstream body carries the echoed M3 thinking block, signature included", async () => {
+  // and fell back to the mute T4a shape. The env line is main's setup and is
+  // inert on v14; the state that matters is the composed dialect's emit filter.
+  test("turn 2 upstream body carries the echoed M3 thinking block, signature included", async () => {
     process.env.CLAUDISH_MINIMAX_THINKING = "forced";
     const turn2: any = {
       model: MODEL,
@@ -328,17 +338,52 @@ describe("forced history round-trip: the echoed M3 block reaches the upstream (#
         },
       ],
     };
-    const bodies = await runCaptured(turn2, upstreamPlainText);
+    const bodies = await runCaptured(
+      turn2,
+      upstreamPlainText,
+      new ForcedMiniMaxDialect(MODEL, "anthropic-sse")
+    );
     expect(bodies.length).toBe(1);
     const thinking = upstreamThinkingBlocks(bodies[0]);
     expect(thinking.length).toBe(1);
     expect(thinking[0].signature).toBe(M3_SIG);
     expect(thinking[0].thinking).toBe("the user asks the time; call the clock tool");
-    // The forced policy is active on this request too (end-to-end chain), and
-    // the sibling blocks survive structurally.
-    expect(bodies[0].thinking).toEqual({ type: "enabled", budget_tokens: 16000 });
+    // the sibling block survives structurally too
     const assistant = bodies[0].messages.find((m: any) => m.role === "assistant");
     expect(assistant.content.map((b: any) => b.type)).toEqual(["thinking", "tool_use"]);
+  });
+
+  // Still main-only: #295 also INJECTS the request-side thinking knob
+  // (`{type:"enabled", budget_tokens:16000}`) under the forced policy. v14 has
+  // no policy read at all, so it writes no `thinking` field; the assertion stays
+  // pinned here so it is not lost when #295 lands.
+  test.skip("forced request-side injection: the upstream body carries thinking enabled with a budget (#295, not ported)", async () => {
+    process.env.CLAUDISH_MINIMAX_THINKING = "forced";
+    const turn2: any = {
+      model: MODEL,
+      max_tokens: 32000,
+      stream: true,
+      messages: [
+        { role: "user", content: "What time is it?" },
+        {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "call the clock tool", signature: M3_SIG },
+            { type: "tool_use", id: "toolu_1", name: "clock", input: {} },
+          ],
+        },
+        {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "12:00" }],
+        },
+      ],
+    };
+    const bodies = await runCaptured(
+      turn2,
+      upstreamPlainText,
+      new ForcedMiniMaxDialect(MODEL, "anthropic-sse")
+    );
+    expect(bodies[0].thinking).toEqual({ type: "enabled", budget_tokens: 16000 });
   });
 
   // The strip's raison d'être: a FOREIGN thinking block (Anthropic blob
@@ -346,10 +391,10 @@ describe("forced history round-trip: the echoed M3 block reaches the upstream (#
   // step) is still removed, while M3's own block in the same history
   // survives. Signature shape is the discriminant, not blanket preservation.
   //
-  // Re-enabled on v14 by #1362 (the history strip is back). The variable is
-  // still set as main sets it, but nothing on this branch reads it: the row
-  // holds under every value, because MiniMaxModelDialect.preserveThinkingBlock
-  // exempts the model's own shape unconditionally here.
+  // Re-enabled on v14 by #1362 (the history strip is back), in the dialect
+  // state where the exemption can open at all (emit filter off). Removing the
+  // `isHex64Signature()` check from the dialect turns this row red: the Opus
+  // blob survives.
   test("a foreign Anthropic-signed block in the same history is still stripped under forced", async () => {
     process.env.CLAUDISH_MINIMAX_THINKING = "forced";
     const history: any = {
@@ -383,7 +428,11 @@ describe("forced history round-trip: the echoed M3 block reaches the upstream (#
         },
       ],
     };
-    const bodies = await runCaptured(history, upstreamPlainText);
+    const bodies = await runCaptured(
+      history,
+      upstreamPlainText,
+      new ForcedMiniMaxDialect(MODEL, "anthropic-sse")
+    );
     const thinking = upstreamThinkingBlocks(bodies[0]);
     expect(thinking.length).toBe(1);
     expect(thinking[0].signature).toBe(M3_SIG);
@@ -411,14 +460,22 @@ describe("forced history round-trip: the echoed M3 block reaches the upstream (#
         { role: "user", content: "thanks" },
       ],
     };
-    const bodies = await runCaptured(history, upstreamPlainText);
+    const bodies = await runCaptured(
+      history,
+      upstreamPlainText,
+      new ForcedMiniMaxDialect(MODEL, "anthropic-sse")
+    );
     const thinking = upstreamThinkingBlocks(bodies[0]);
     expect(thinking.length).toBe(1);
     expect(thinking[0].thinking).toBe("unsigned m25 reasoning");
   });
 
   // Unforced policies keep today's behavior exactly: everything stripped.
-  test.skip("passthrough policy: the echoed M3 block is still stripped (unchanged default)", async () => {
+  // Re-enabled on v14 by #1362 — this is now the DEFAULT state of the branch's
+  // own dialect, which returns `shouldFilterThinking() === true` unconditionally,
+  // so `preserveThinkingBlock` is shut for every block. (The env line is main's
+  // setup and is read by nothing here.)
+  test("passthrough policy: the echoed M3 block is still stripped (unchanged default)", async () => {
     delete process.env.CLAUDISH_MINIMAX_THINKING;
     const history: any = {
       model: MODEL,
@@ -443,7 +500,11 @@ describe("forced history round-trip: the echoed M3 block reaches the upstream (#
         },
       ],
     };
-    const bodies = await runCaptured(history, upstreamPlainText);
+    const bodies = await runCaptured(
+      history,
+      upstreamPlainText,
+      new MiniMaxModelDialect(MODEL, "anthropic-sse")
+    );
     expect(upstreamThinkingBlocks(bodies[0]).length).toBe(0);
   });
 });

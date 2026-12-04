@@ -43,6 +43,14 @@
 // registry is a private factory list reachable through `registeredDialects()`,
 // and it holds seven dialects (the OpenAI and Codex formats are chosen by wire,
 // never by name on this branch), so the census expects those seven.
+//
+// The MiniMax exemption is GATED on the emit-side filter (coordinator review,
+// #1362): `preserveThinkingBlock` opens only when `shouldFilterThinking()` is
+// false. v14's `MiniMaxModelDialect.shouldFilterThinking()` returns true
+// unconditionally, so with the registry's own dialect the exemption is shut —
+// the shape-discrimination rows therefore compose `ForcedMiniMaxDialect`
+// (`test-support/`, the state main's `forced` produces), and one row pins the
+// shut gate itself.
 
 import { describe, expect, test } from "bun:test";
 import { Hono } from "hono";
@@ -52,6 +60,7 @@ import { registeredDialects } from "../../adapters/dialect-manager.js";
 import { MiniMaxModelDialect } from "../../adapters/minimax-model-dialect.js";
 import { OpenAIAPIFormat } from "../../adapters/openai-api-format.js";
 import type { ProviderTransport } from "../../providers/transport/types.js";
+import { ForcedMiniMaxDialect } from "../../test-support/forced-minimax-dialect.js";
 import { installStubFetch } from "../../test-support/stub-fetch.js";
 import { ComposedHandler } from "../composed-handler.js";
 import { CARRIED_SIGNATURE_PREFIX } from "./thinking-signature.js";
@@ -222,19 +231,19 @@ describe("#1208 grain 2 — a carried thinking block on the composed wires", () 
     });
 
     // main: "MiniMax direct under `forced`: removed, and MiniMax's OWN block of
-    // the same turn is kept". v14 has no `CLAUDISH_MINIMAX_THINKING`, so nothing
-    // is forced here; what the row pins is the per-block exemption itself
-    // (MiniMaxModelDialect.preserveThinkingBlock). The dialect is composed
-    // explicitly because v14 never picks a dialect by model name — in
-    // production a catalog connection with `vendor: "minimax"` supplies it.
-    test("MiniMax direct: removed, and MiniMax's OWN block of the same turn is kept", async () => {
+    // the same turn is kept". The exemption is gated on the emit filter, so
+    // this row runs in the state `forced` produces (filter off); v14's stock
+    // dialect never reaches the shape check (the row below pins that). The
+    // dialect is composed explicitly because v14 never picks one by model name —
+    // in production a catalog connection with `vendor: "minimax"` supplies it.
+    test("MiniMax direct under forced (emit filter off): removed, and MiniMax's OWN block is kept", async () => {
       const { body } = await send(
         "MiniMax-M3",
         "anthropic-sse",
         [MINIMAX_OWN, CARRIED],
         {},
         undefined,
-        new MiniMaxModelDialect("MiniMax-M3", "anthropic-sse")
+        new ForcedMiniMaxDialect("MiniMax-M3", "anthropic-sse")
       );
       expect(JSON.stringify(body)).not.toContain("claudish-carried");
       expect(assistantShapes(body)).toEqual(["thinking,text"]);
@@ -245,6 +254,24 @@ describe("#1208 grain 2 — a carried thinking block on the composed wires", () 
       // the survivor is the model's own reasoning, signature intact — never the carrier
       expect(thinking?.signature).toBe(MINIMAX_OWN);
       expect(thinking?.thinking).toBe("reasoning 0");
+    });
+
+    // The gate itself (coordinator review, #1362): with the emit filter ON —
+    // v14's only state, and main's `passthrough` default — the model's own
+    // block is stripped too. Removing the `shouldFilterThinking()` line from
+    // the dialect makes this row red.
+    test("MiniMax direct with the emit filter ON: the model's OWN block is stripped too", async () => {
+      const { body } = await send(
+        "MiniMax-M3",
+        "anthropic-sse",
+        [MINIMAX_OWN, CARRIED],
+        {},
+        undefined,
+        new MiniMaxModelDialect("MiniMax-M3", "anthropic-sse")
+      );
+      expect(JSON.stringify(body)).not.toContain("claudish-carried");
+      expect(JSON.stringify(body)).not.toContain(MINIMAX_OWN);
+      expect(assistantShapes(body)).toEqual(["text"]);
     });
 
     test("Kimi direct: removed (the wire carries no dialect exemption)", async () => {
@@ -311,7 +338,32 @@ describe("#1208 grain 2 — a carried thinking block on the composed wires", () 
     // this strip runs, so the strip is a structural no-op on that wire and needs
     // no opt-out. What v14 does have is the per-block hook, censused below.
     const dialects = (): BaseAPIFormat[] => registeredDialects("probe", "anthropic-sse");
+    /** The same registry with MiniMax in the state main's `forced` produces
+     *  (emit filter off) — the only state in which the exemption can open. */
+    const forcedDialects = (): BaseAPIFormat[] =>
+      dialects().map((d) =>
+        d instanceof MiniMaxModelDialect ? new ForcedMiniMaxDialect("probe", "anthropic-sse") : d
+      );
     const carriedBlock = { type: "thinking", thinking: "reasoning 0", signature: CARRIED };
+    const ownBlock = { type: "thinking", thinking: "reasoning 0", signature: MINIMAX_OWN };
+    const unsignedBlock = { type: "thinking", thinking: "reasoning 0" };
+    const foreignBlock = { type: "thinking", thinking: "reasoning 0", signature: ANTHROPIC_BLOB };
+    const keepersOf = (registry: () => BaseAPIFormat[], block: object): string[] =>
+      registry()
+        .filter((d) => d.preserveThinkingBlock(block))
+        .map((d) => d.getName());
+    /** Runs `fn` with `CLAUDISH_MINIMAX_THINKING` set to `policy`, then restores it. */
+    const withPolicy = <T>(policy: string | undefined, fn: () => T): T => {
+      const saved = process.env.CLAUDISH_MINIMAX_THINKING;
+      try {
+        if (policy === undefined) delete process.env.CLAUDISH_MINIMAX_THINKING;
+        else process.env.CLAUDISH_MINIMAX_THINKING = policy;
+        return fn();
+      } finally {
+        if (saved === undefined) delete process.env.CLAUDISH_MINIMAX_THINKING;
+        else process.env.CLAUDISH_MINIMAX_THINKING = saved;
+      }
+    };
 
     test("every registered dialect sees the SAME census (no dialect is left unvisited)", () => {
       // Guards the pins below against a vacuous pass: the census is the registry.
@@ -331,42 +383,39 @@ describe("#1208 grain 2 — a carried thinking block on the composed wires", () 
       }
     });
 
+    // The gate, read from the registry itself: v14 ships MiniMax with its emit
+    // filter ON, so nothing is exempt — not even the model's own shape. This is
+    // main's `passthrough` default, and it is what keeps a foreign unsigned
+    // block (a cascade step's, on a wire that does not filter) stripped.
+    test("emit filter ON (v14's only state): no dialect exempts anything", () => {
+      for (const block of [carriedBlock, ownBlock, unsignedBlock, foreignBlock]) {
+        expect(keepersOf(dialects, block)).toEqual([]);
+      }
+    });
+
     test("no registered dialect exempts a CARRIED block from the strip, under any policy", () => {
-      // The policy loop is main's shape, kept so the row stays true the day the
-      // `CLAUDISH_MINIMAX_THINKING` knob is re-landed. On v14 the variable is
-      // read by nothing, so the four passes make the same point four times.
-      for (const policy of [undefined, "forced", "effort", "default-effort"]) {
-        const saved = process.env.CLAUDISH_MINIMAX_THINKING;
-        try {
-          if (policy === undefined) delete process.env.CLAUDISH_MINIMAX_THINKING;
-          else process.env.CLAUDISH_MINIMAX_THINKING = policy;
-          const keepers = dialects()
-            .filter((d) => d.preserveThinkingBlock(carriedBlock))
-            .map((d) => `${d.getName()} (CLAUDISH_MINIMAX_THINKING=${policy})`);
+      // Run against BOTH registry states, so the row survives the day the
+      // `CLAUDISH_MINIMAX_THINKING` knob is re-landed and the real dialect
+      // starts reading it. On v14 the variable is read by nothing, so the four
+      // passes repeat; the marker is never a MiniMax shape either way, because
+      // `claudish-carried:v1:` is neither unsigned nor 64-hex lowercase.
+      for (const registry of [dialects, forcedDialects]) {
+        for (const policy of [undefined, "forced", "effort", "default-effort"]) {
+          const keepers = withPolicy(policy, () =>
+            keepersOf(registry, carriedBlock).map(
+              (name) => `${name} (CLAUDISH_MINIMAX_THINKING=${policy})`
+            )
+          );
           expect(keepers).toEqual([]);
-        } finally {
-          if (saved === undefined) delete process.env.CLAUDISH_MINIMAX_THINKING;
-          else process.env.CLAUDISH_MINIMAX_THINKING = saved;
         }
       }
     });
 
-    test("exactly one registered dialect exempts anything, it is MiniMax, and only its own shape", () => {
-      const own = { type: "thinking", thinking: "reasoning 0", signature: MINIMAX_OWN };
-      const unsigned = { type: "thinking", thinking: "reasoning 0" };
-      const foreign = { type: "thinking", thinking: "reasoning 0", signature: ANTHROPIC_BLOB };
-      expect(
-        dialects()
-          .filter((d) => d.preserveThinkingBlock(own))
-          .map((d) => d.getName())
-      ).toEqual(["MiniMaxModelDialect"]);
-      expect(
-        dialects()
-          .filter((d) => d.preserveThinkingBlock(unsigned))
-          .map((d) => d.getName())
-      ).toEqual(["MiniMaxModelDialect"]);
+    test("emit filter OFF (main's forced shape): exactly one dialect exempts, it is MiniMax, and only its own shape", () => {
+      expect(keepersOf(forcedDialects, ownBlock)).toEqual(["MiniMaxModelDialect"]);
+      expect(keepersOf(forcedDialects, unsignedBlock)).toEqual(["MiniMaxModelDialect"]);
       // the Opus shape is foreign to every dialect, MiniMax included
-      expect(dialects().filter((d) => d.preserveThinkingBlock(foreign))).toEqual([]);
+      expect(keepersOf(forcedDialects, foreignBlock)).toEqual([]);
     });
   });
 

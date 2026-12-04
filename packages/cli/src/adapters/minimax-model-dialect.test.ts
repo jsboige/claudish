@@ -13,6 +13,8 @@
  * every MiniMax — on Flash that mapping alone produced the 400.
  */
 import { describe, expect, it } from "bun:test";
+import { CARRIED_SIGNATURE_PREFIX } from "../handlers/shared/thinking-signature.js";
+import { ForcedMiniMaxDialect } from "../test-support/forced-minimax-dialect.js";
 import { MiniMaxModelDialect } from "./minimax-model-dialect.js";
 
 const FLASH = "MiniMax-M3.1-Flash";
@@ -73,5 +75,56 @@ describe("MiniMaxModelDialect — M3.1-Flash thinking floor (400/2013)", () => {
     const payload: any = { max_tokens: 32000 };
     anthropic(FLASH).prepareRequest(payload, { output_config: { effort: "high" } });
     expect(payload.thinking).toEqual({ type: "adaptive" });
+  });
+});
+
+/**
+ * #324 B1 — the inbound exemption, and the gate the coordinator review of #1362
+ * required: `preserveThinkingBlock()` opens only where `shouldFilterThinking()`
+ * is false. The two filters of the #295 chain open together; an exemption that
+ * stands while the emit filter is on protects nothing of the model's own (the
+ * client never receives it) and KEEPS a foreign unsigned block main's default
+ * strips.
+ */
+describe("MiniMaxModelDialect — inbound exemption gated on the emit filter (#1362)", () => {
+  const M3_SIG = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+  const ANTHROPIC_BLOB =
+    "Eo8BCpoKBgcKBWRvbGxhEgxPcmljZSB0b2tlbjKgAZf2hkh6gH0S2kJDZm9vYmFyYmF6cXV1eDNjdmJubWw4cHl0enIxOXF3dHFvcnN0dXYzeHl6MjBzdHJpbmdfZm9vYmFy";
+  const own = { type: "thinking", thinking: "reasoning 0", signature: M3_SIG };
+  const unsigned = { type: "thinking", thinking: "reasoning 0" };
+  const foreign = { type: "thinking", thinking: "reasoning 0", signature: ANTHROPIC_BLOB };
+  const carried = {
+    type: "thinking",
+    thinking: "reasoning 0",
+    signature: `${CARRIED_SIGNATURE_PREFIX}gAAAAABofQc9c3VwZXJTeWNyZXQtYmxvYg`,
+  };
+
+  it("v14's stock dialect filters at emit, so the exemption is SHUT for every shape — including the model's own", () => {
+    const d = anthropic("MiniMax-M3");
+    expect(d.shouldFilterThinking()).toBe(true);
+    for (const block of [own, unsigned, foreign, carried]) {
+      expect(d.preserveThinkingBlock(block)).toBe(false);
+    }
+  });
+
+  it("with the emit filter off (main's forced shape) the model's own shapes are exempt", () => {
+    const d = new ForcedMiniMaxDialect("MiniMax-M3", "anthropic-sse");
+    expect(d.shouldFilterThinking()).toBe(false);
+    expect(d.preserveThinkingBlock(own)).toBe(true);
+    expect(d.preserveThinkingBlock(unsigned)).toBe(true);
+  });
+
+  it("a foreign or carried shape is never exempt, whichever state the emit filter is in", () => {
+    const on = anthropic("MiniMax-M3");
+    const off = new ForcedMiniMaxDialect("MiniMax-M3", "anthropic-sse");
+    for (const d of [on, off]) {
+      expect(d.preserveThinkingBlock(foreign)).toBe(false);
+      expect(d.preserveThinkingBlock(carried)).toBe(false);
+    }
+  });
+
+  it("uppercase hex is not MiniMax's shape (`isHex64Signature` is lowercase-only)", () => {
+    const d = new ForcedMiniMaxDialect("MiniMax-M3", "anthropic-sse");
+    expect(d.preserveThinkingBlock({ ...own, signature: M3_SIG.toUpperCase() })).toBe(false);
   });
 });

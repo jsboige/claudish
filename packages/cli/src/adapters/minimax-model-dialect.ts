@@ -154,18 +154,25 @@ export class MiniMaxModelDialect extends BaseAPIFormat {
    * opaque base64 blob and matches neither, so a foreign block carried in by a
    * session that switched provider stays stripped.
    *
-   * Unconditional, unlike main's policy-dependent override: this branch has no
-   * `CLAUDISH_MINIMAX_THINKING` (that knob and its emit-side sibling are
-   * #295/#324 landing debt, tracked apart from #1362), and `shouldFilterThinking`
-   * above already filters every MiniMax thinking block at emit, so under
-   * nominal operation nothing of the model's own reaches the client to be
-   * echoed back. This exemption therefore matters for history served by a node
-   * that DID pass the block through, and preserves it there.
+   * GATED ON THE EMIT FILTER (coordinator review, #1362): the exemption opens
+   * only when `shouldFilterThinking()` above is FALSE — the two filters of the
+   * #295 chain open together. With the emit filter ON nothing of the model's
+   * own reaches the client, so it never comes back in a history, and an
+   * exemption here would preserve nothing of ours while KEEPING a foreign
+   * block main's default strips (a cascade step that emitted an unsigned block
+   * on a wire which does not filter). On v14 today `shouldFilterThinking()` is
+   * unconditionally true, so this override returns false for every block:
+   * byte-equivalent to main's `passthrough` default. When main's policy-aware
+   * `shouldFilterThinking()` lands (#295/#324), the same line yields exactly
+   * main's behaviour — `forced`/`effort`/`default-effort` open it (then the
+   * shape check decides), every other policy keeps it shut — with the policy
+   * read in one place only.
    *
    * Never the carried marker: `claudish-carried:v1:…` is neither unsigned nor
    * 64-hex lowercase, so a carried block is always stripped here.
    */
   override preserveThinkingBlock(block: unknown): boolean {
+    if (this.shouldFilterThinking()) return false;
     const sig = (block as { signature?: unknown } | null)?.signature;
     if (typeof sig !== "string" || sig === "") return true; // M2.5 unsigned shape
     return isHex64Signature(sig);
