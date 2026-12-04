@@ -59,6 +59,15 @@ const BUDGETS: Budget[] = [
     detail: ".claude/skills/worker/reference.md (section of the same name)",
   },
   {
+    // Loaded on every turn of a /handover cycle (the closing task and the
+    // resuming one) on the lane seats and on the maintainer's machine.
+    // 4 323 B at creation; the narrative lives in docs/reference/handover.md.
+    path: ".claude/skills/handover/SKILL.md",
+    maxBytes: 4.5 * 1024,
+    loaded: "on every turn of a /handover cycle",
+    detail: "docs/reference/handover.md (section of the same name)",
+  },
+  {
     // Loaded on every turn by every agent working in this repo — the decision
     // layer itself. 94 365 B before #445 (A1), 36 648 B before #1317; each moved
     // narrative lives in a docs/reference/<theme>.md file named by the pointer
