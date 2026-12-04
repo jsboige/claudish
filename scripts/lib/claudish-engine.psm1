@@ -2173,6 +2173,265 @@ function Get-DockerEventsInvocationVerdict {
     return [PSCustomObject]@{ Ok = $true; Reason = 'closed-by-kill-silent' }
 }
 
+function ConvertFrom-DockerStartedAtProbe {
+    <#
+    .SYNOPSIS
+        Read the bounded StartedAt probe into one reading per container. PURE.
+    .DESCRIPTION
+        The probe template is
+
+            {{.Id}}{{println}}{{.Name}}{{println}}{{.State.StartedAt}}{{println}}{{.RestartCount}}
+
+        four lines per container, in that order. Neither a space nor a double
+        quote appears in it, and both absences are load-bearing:
+
+          - a SPACE is split by Start-Process -ArgumentList (#169, measured
+            2026-09-20: '{{json .}}' arrived as two bare arguments and docker
+            answered "'docker events' accepts no arguments" in 0.2 s);
+          - a DOUBLE QUOTE is stripped by Windows PowerShell 5.1 before a native
+            exe sees it (#1411, measured 2026-12-04: a `{{index .Config.Labels
+            "..."}}` template reached docker as `function "com" not defined`,
+            exit 64).
+
+        `{{println}}` is the separator that costs neither.
+
+        A block that is not complete is DROPPED, never guessed: a reading this
+        parser cannot build must not turn into "nothing restarted". `StartedAt`
+        is RFC3339Nano (up to nine fractional digits) while .NET DateTime keeps
+        seven, so the fraction is truncated before parsing; docker's zero
+        instant (0001-01-01, a container that never ran) yields no reading.
+
+        The readings are returned as an ARRAY even when there is one: under
+        Pester 6.2.0 on Windows PowerShell 5.1 a lone PSCustomObject answers
+        .Count = $null (measured 2026-12-04 -- plain 5.1 answers 1), and a
+        caller that asked "how many containers answered?" must never read that
+        null as a verdict. A caller must therefore NOT wrap the call in @():
+        that nests the array into a ONE-element array whose element is the
+        readings array (measured 2026-12-04, #1424 review -- the collector did
+        exactly that and the whole cross-check was inert from two containers
+        on), and an empty return then counts 1 instead of 0.
+    #>
+    param([string[]]$Lines)
+
+    $out = @()
+    $arr = @(@($Lines) | ForEach-Object { [string]$_ })
+    $i = 0
+    while (($i + 3) -lt $arr.Count) {
+        $id      = $arr[$i].Trim()
+        $name    = $arr[$i + 1].Trim()
+        $started = $arr[$i + 2].Trim()
+        $rc      = $arr[$i + 3].Trim()
+        $i += 4
+        if ([string]::IsNullOrWhiteSpace($id)) { continue }
+
+        $instant = $null
+        if (-not [string]::IsNullOrWhiteSpace($started) -and -not $started.StartsWith('0001-01-01')) {
+            $norm = $started
+            try { $norm = [regex]::Replace($started, '^(.*?\.\d{1,7})\d*(Z|[+-]\d{2}:\d{2})$', '$1$2') } catch { $norm = $started }
+            try { $instant = ConvertTo-DockerSinceInstant -Value $norm } catch { $instant = $null }
+        }
+
+        $out += [PSCustomObject]@{
+            Id           = $id
+            Name         = $name.TrimStart('/')
+            StartedAtUtc = $instant
+            RestartCount = $rc
+        }
+    }
+    # No reading at all is NO OUTPUT (so @(...) counts 0); one reading is still
+    # a real array (see the .Count note above). The unary comma must not wrap an
+    # empty array: @(,$empty) counts 1 on 5.1.
+    if ($out.Count -eq 0) { return }
+    return ,$out
+}
+
+function Get-DockerEventsSilentWindowVerdict {
+    <#
+    .SYNOPSIS
+        Decide whether a SILENT window was really silent. PURE.
+    .DESCRIPTION
+        The defect this exists for (#1399, measured 2026-12-03 17:55:47Z on
+        po-2025): the hub container was killed and relaunched, the daemon kept
+        the CLI connection but could not stream its event log, and the tick at
+        18:09:50Z -- the only one whose window covered the restart -- recorded
+
+            events=0 ok=True reason=closed-by-kill-silent verdict=none
+
+        then advanced the watermark past it. The restart left the journal
+        entirely while a peer lane's own journal attested it.
+
+        "Silence is a measurement" is true of a HEALTHY engine with nothing to
+        say, and false when the engine cannot answer at all -- and the
+        invocation verdict cannot tell the two apart by construction (empty
+        stdout, empty stderr, killed). So the caller probes liveness and reads
+        `StartedAt` for the containers it already tracks, and this function
+        decides:
+
+          - probe unanswered                      -> not read (Ok=$false), hold;
+          - a StartedAt inside (since, windowEnd] -> the window withheld a start:
+                                                     not read (Ok=$false), hold;
+          - neither                               -> consistent (Ok=$true), advance.
+
+        `StartedAt` equal to `since` is NOT a hole: the watermark advanced to
+        that very start (its event was seen), and re-flagging it every tick
+        would make the collector cry wolf until an unrelated event moved on.
+
+        Two limits, named rather than implied:
+          - the hole is read from the container's CURRENT `StartedAt`: a
+            container that restarted again after the window hides the first
+            restart, and this check cannot see it;
+          - `ExpectedCount` is the number of containers the probe was ASKED
+            about (`docker ps -aq`). Fewer complete readings than that means a
+            block was dropped as incomplete (`ConvertFrom-DockerStartedAtProbe`
+            never guesses one), and a PARTIALLY read window is not a
+            measurement: it is the #1399 miss in a rarer shape (#1424 review).
+            -1 disables the gate for callers that do not know the count. A
+            hole already proven by the readings outranks it -- the verdict is
+            the same (not read, hold), and the hole is the actionable half.
+    #>
+    param(
+        [bool]$ProbeAnswered,
+        [string]$ProbeReason = '',
+        $Readings = @(),
+        [string]$SinceUtc,
+        [string]$WindowEndUtc,
+        [int]$ExpectedCount = -1
+    )
+
+    if (-not $ProbeAnswered) {
+        $why = 'no reason given'
+        if (-not [string]::IsNullOrWhiteSpace($ProbeReason)) { $why = $ProbeReason }
+        return [PSCustomObject]@{
+            Ok               = $false
+            Verdict          = 'unknown'
+            Reason           = 'silent-window-engine-unresponsive'
+            Note             = ('docker events returned nothing and the liveness probe did not answer ({0}) -- an unanswered engine is not a quiet one' -f $why)
+            Holes            = @()
+            AdvanceWatermark = $false
+            Uncovered        = 0
+        }
+    }
+
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $styles = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
+    $since = $null
+    $end = $null
+    try { $since = [datetime]::Parse([string]$SinceUtc, $inv, $styles) } catch { $since = $null }
+    try { $end = [datetime]::Parse([string]$WindowEndUtc, $inv, $styles) } catch { $end = $null }
+
+    if ($null -eq $since -or $null -eq $end) {
+        return [PSCustomObject]@{
+            Ok               = $false
+            Verdict          = 'unknown'
+            Reason           = 'silent-window-window-unreadable'
+            Note             = ('cannot compare StartedAt against an unreadable window (since={0}, end={1}) -- refusing to call the silence consistent' -f $SinceUtc, $WindowEndUtc)
+            Holes            = @()
+            AdvanceWatermark = $false
+            Uncovered        = 0
+        }
+    }
+
+    $holes = @()
+    foreach ($r in @($Readings)) {
+        if ($null -eq $r) { continue }
+        $sTxt = [string]$r.StartedAtUtc
+        if ([string]::IsNullOrWhiteSpace($sTxt)) { continue }
+        $s = $null
+        try { $s = [datetime]::Parse($sTxt, $inv, $styles) } catch { continue }
+        if ($s -gt $since -and $s -le $end) {
+            $holes += [PSCustomObject]@{
+                Id           = [string]$r.Id
+                Name         = [string]$r.Name
+                StartedAtUtc = $sTxt
+                RestartCount = [string]$r.RestartCount
+            }
+        }
+    }
+
+    if ($holes.Count -gt 0) {
+        $names = @($holes | ForEach-Object { if ($_.Name) { $_.Name } else { $_.Id } }) -join ', '
+        return [PSCustomObject]@{
+            Ok               = $false
+            Verdict          = 'unknown'
+            Reason           = 'silent-window-but-container-restarted'
+            Note             = ('docker events returned nothing, yet {0} container(s) started inside the window: {1} -- the event stream lost them; the watermark is held so the next tick re-reads the range' -f $holes.Count, $names)
+            Holes            = @($holes)
+            AdvanceWatermark = $false
+            Uncovered        = 0
+        }
+    }
+
+    # Count gate, AFTER the holes: a hole the readings did prove is the
+    # actionable half and carries the same verdict (not read, hold).
+    $readingCount = @($Readings | Where-Object { $null -ne $_ }).Count
+    if ($ExpectedCount -ge 0 -and $readingCount -lt $ExpectedCount) {
+        $missing = $ExpectedCount - $readingCount
+        return [PSCustomObject]@{
+            Ok               = $false
+            Verdict          = 'unknown'
+            Reason           = 'silent-window-probe-incomplete'
+            Note             = ('{0} of {1} container(s) answered the StartedAt probe ({2} block(s) dropped as incomplete) -- a partially read silent window is not a measurement; the watermark is held' -f $readingCount, $ExpectedCount, $missing)
+            Holes            = @()
+            AdvanceWatermark = $false
+            Uncovered        = $missing
+        }
+    }
+
+    return [PSCustomObject]@{
+        Ok               = $true
+        Verdict          = 'none'
+        Reason           = 'silent-window-consistent'
+        Note             = ('{0} container(s) probed, none started inside the window -- the silence is a measurement' -f $readingCount)
+        Holes            = @()
+        AdvanceWatermark = $true
+        Uncovered        = 0
+    }
+}
+
+function Get-DockerEventsEngineIdentityVerdict {
+    <#
+    .SYNOPSIS
+        Tell an engine REPLACEMENT from a restart, from its identity. PURE.
+    .DESCRIPTION
+        The second hole of 2026-12-03 (#1399, po-2025 comment of the same day):
+        the hub restarted at 18:32:17Z on daemon 29.9.3, Docker Desktop was then
+        auto-updated to 29.10.1 at 18:39:17Z, and the collector's next tick ran
+        against the NEW daemon -- whose event history does not contain anything
+        the old one held. That range is not unread: it is UNRECOVERABLE, and a
+        `--since` into it will never return it.
+
+        So each tick records `docker info -f '{{.ID}}:{{.ServerVersion}}'` and
+        this function compares it with the previous tick's:
+
+          - identity unreadable   -> cannot judge; a replacement is never
+                                     inferred from silence;
+          - no previous identity  -> first tick, recorded, nothing to compare;
+          - changed               -> replaced: the caller names the gap and holds
+                                     the watermark (nothing is recoverable, but
+                                     the hole must be visible, not implied).
+        The Host ID changes when the daemon's state is recreated and the
+        ServerVersion when only the binary is; either is enough.
+    #>
+    param(
+        [string]$Identity,
+        [string]$PreviousIdentity
+    )
+
+    $now = ([string]$Identity).Trim()
+    $prev = ([string]$PreviousIdentity).Trim()
+
+    if ([string]::IsNullOrWhiteSpace($now)) {
+        return [PSCustomObject]@{ Known = $false; Replaced = $false; Reason = 'engine identity unreadable -- a replacement cannot be told from a restart' }
+    }
+    if ([string]::IsNullOrWhiteSpace($prev)) {
+        return [PSCustomObject]@{ Known = $true; Replaced = $false; Reason = ('first identity recorded: {0}' -f $now) }
+    }
+    if ($now -ne $prev) {
+        return [PSCustomObject]@{ Known = $true; Replaced = $true; Reason = ('engine replaced since the previous tick: {0} -> {1}' -f $prev, $now) }
+    }
+    return [PSCustomObject]@{ Known = $true; Replaced = $false; Reason = 'engine identity unchanged' }
+}
+
 function Get-DockerEventGroupVerdict {
     <#
     .SYNOPSIS
@@ -2371,6 +2630,84 @@ function Invoke-DockerEventsBounded {
         # restricted host refuses Remove-Item on the system temp path ("system
         # path '*' is blocked"), and the refusal surfaces as if the collector had
         # died — while the real defect is only a temp file left behind.
+        foreach ($f in @($outFile, $errFile)) {
+            try { [System.IO.File]::Delete($f) } catch { }
+        }
+    }
+}
+
+function Invoke-DockerProbeBounded {
+    <#
+    .SYNOPSIS
+        Run a SHORT docker query and say whether the engine ANSWERED.
+    .DESCRIPTION
+        The twin of Invoke-DockerEventsBounded, with the OPPOSITE timeout rule --
+        and that inversion is the whole point. `docker events` is killed to
+        close a window, so a kill is success there (measured 2026-09-20: it
+        never self-terminates). A probe that is killed has told us NOTHING, so a
+        kill is failure here.
+
+        Same process discipline: output to files, never pipes (a full pipe
+        blocks the child before it exits), and .Handle touched before
+        WaitForExit so ExitCode is not $null. Arguments carrying a space are
+        quoted, as in the events twin; the probe templates are chosen to carry
+        none, so that path stays cold (see ConvertFrom-DockerStartedAtProbe).
+
+        `Answered` is the only thing callers should branch on: it is true only
+        when the process exited on its own with code 0. A docker that exited 1
+        with "Cannot connect to the Docker daemon" has answered nothing.
+    #>
+    param(
+        [string[]]$DockerArgs,
+        [int]$TimeoutSec = 10
+    )
+
+    $outFile = [System.IO.Path]::GetTempFileName()
+    $errFile = [System.IO.Path]::GetTempFileName()
+    try {
+        $quoted = @()
+        foreach ($a in @($DockerArgs)) {
+            if ($null -ne $a -and $a -match '\s') { $quoted += ('"{0}"' -f $a) }
+            else { $quoted += $a }
+        }
+        $p = Start-Process -FilePath 'docker' -ArgumentList $quoted -NoNewWindow -PassThru `
+            -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        $null = $p.Handle
+        $exited = $p.WaitForExit($TimeoutSec * 1000)
+        if (-not $exited) { try { $p.Kill() } catch {} }
+
+        $lines = @()
+        try { $lines = @(Get-Content -LiteralPath $outFile -ErrorAction SilentlyContinue) } catch { $lines = @() }
+        $errText = ''
+        try {
+            $raw = Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue
+            if ($null -ne $raw) { $errText = [string]$raw }
+        } catch { $errText = '' }
+
+        $code = -1
+        try { if ($exited) { $code = $p.ExitCode } } catch { $code = -1 }
+
+        if (-not $exited) { $reason = ('timed out after {0}s' -f $TimeoutSec) }
+        elseif ($code -ne 0) { $reason = ('docker exited {0}' -f $code) }
+        else { $reason = 'answered' }
+        $answered = ($exited -and $code -eq 0)
+        if (-not $answered -and -not [string]::IsNullOrWhiteSpace($errText)) {
+            $reason = $reason + ': ' + $errText.Trim()
+        }
+
+        return @{
+            Answered  = $answered
+            Reason    = $reason
+            Exited    = $exited
+            Code      = $code
+            Lines     = @($lines)
+            ErrorText = $errText
+        }
+    }
+    catch {
+        return @{ Answered = $false; Reason = ('docker not launchable: ' + $_.Exception.Message); Exited = $false; Code = -1; Lines = @(); ErrorText = $_.Exception.Message }
+    }
+    finally {
         foreach ($f in @($outFile, $errFile)) {
             try { [System.IO.File]::Delete($f) } catch { }
         }
@@ -3535,6 +3872,10 @@ Export-ModuleMember -Function @(
     'Get-DockerEventsRotationPlan'
     'Add-DockerEventsTickRecord'
     'Invoke-DockerEventsBounded'
+    'Invoke-DockerProbeBounded'
+    'ConvertFrom-DockerStartedAtProbe'
+    'Get-DockerEventsSilentWindowVerdict'
+    'Get-DockerEventsEngineIdentityVerdict'
 
     'ConvertFrom-DockerLogLine'
     'Select-FailoverLines'

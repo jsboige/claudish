@@ -1619,3 +1619,153 @@ Describe 'Test-ClaudishRestartWasNoOp' {
         Test-ClaudishRestartWasNoOp -StartedAtBeforeRaw '2026-10-21T16:21:54.000000000Z' -StartedAtAfterRaw '0001-01-01T00:00:00Z' | Should -BeTrue
     }
 }
+
+Describe 'Get-DockerEventsSilentWindowVerdict / EngineIdentity (#1399: a silent window is not automatically a quiet one)' {
+    # Measured 2026-12-03 (po-2025): the hub relaunched at 17:55:47Z, the daemon
+    # held the CLI connection but could not stream its event log, and the only
+    # tick covering it recorded `events=0 ok=True` then advanced the watermark
+    # past the restart. The pure decision is tested here; the collector is driven
+    # end to end in claudish-docker-events.Tests.ps1.
+
+    It 'reads a four-line started-at block, strips the name slash and truncates RFC3339Nano to what DateTime keeps' {
+        $r = ConvertFrom-DockerStartedAtProbe -Lines @('9ca46ed2ba4f', '/claudish-proxy', '2026-12-03T17:55:47.123456789Z', '3')
+        $r.Count | Should -Be 1
+        $r[0].Id | Should -Be '9ca46ed2ba4f'
+        $r[0].Name | Should -Be 'claudish-proxy'
+        $r[0].StartedAtUtc | Should -Match '^2026-12-03T17:55:47\.123Z$'
+        $r[0].RestartCount | Should -Be '3'
+    }
+
+    It 'reads several containers, four lines each' {
+        $lines = @('aaaa', '/a', '2026-12-03T10:00:00.000000000Z', '0', 'bbbb', '/b', '2026-12-03T11:00:00.500000000Z', '7')
+        $r = ConvertFrom-DockerStartedAtProbe -Lines $lines
+        $r.Count | Should -Be 2
+        $r[1].Name | Should -Be 'b'
+    }
+
+    It 'DROPS an incomplete trailing block instead of guessing it' {
+        $lines = @('aaaa', '/a', '2026-12-03T10:00:00.000000000Z', '0', 'bbbb', '/b', '2026-12-03T11:00:00Z')
+        (ConvertFrom-DockerStartedAtProbe -Lines $lines).Count | Should -Be 1
+    }
+
+    It 'reads docker zero-time as no start at all' {
+        $r = ConvertFrom-DockerStartedAtProbe -Lines @('aaaa', '/a', '0001-01-01T00:00:00Z', '0')
+        $r[0].StartedAtUtc | Should -BeNullOrEmpty
+    }
+
+    It 'returns an empty array on empty input rather than throwing' {
+        @(ConvertFrom-DockerStartedAtProbe -Lines @()).Count | Should -Be 0
+        @(ConvertFrom-DockerStartedAtProbe -Lines $null).Count | Should -Be 0
+    }
+
+    It 'an UNANSWERED probe is never a quiet engine: not read, hold the watermark' {
+        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $false -ProbeReason 'timed out after 10s' -Readings @() -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z'
+        $v.Ok | Should -BeFalse
+        $v.Verdict | Should -Be 'unknown'
+        $v.Reason | Should -Be 'silent-window-engine-unresponsive'
+        $v.Note | Should -Match 'timed out after 10s'
+        $v.AdvanceWatermark | Should -BeFalse
+    }
+
+    It 'a start INSIDE the window is a hole: the event stream lost it' {
+        $readings = @([PSCustomObject]@{ Id = '9ca46ed2ba4f'; Name = 'claudish-proxy'; StartedAtUtc = '2026-12-03T17:55:47.123Z'; RestartCount = '3' })
+        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings $readings -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z'
+        $v.Ok | Should -BeFalse
+        $v.Reason | Should -Be 'silent-window-but-container-restarted'
+        $v.Holes.Count | Should -Be 1
+        $v.Holes[0].Name | Should -Be 'claudish-proxy'
+        $v.Note | Should -Match 'claudish-proxy'
+        $v.AdvanceWatermark | Should -BeFalse
+    }
+
+    It 'no start inside the window keeps the silence a measurement' {
+        $readings = @(
+            [PSCustomObject]@{ Id = 'aaaa'; Name = 'a'; StartedAtUtc = '2026-12-03T10:00:00.000Z'; RestartCount = '0' },
+            [PSCustomObject]@{ Id = 'bbbb'; Name = 'b'; StartedAtUtc = '2026-12-03T17:00:00.000Z'; RestartCount = '2' }
+        )
+        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings $readings -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z'
+        $v.Ok | Should -BeTrue
+        $v.Reason | Should -Be 'silent-window-consistent'
+        $v.AdvanceWatermark | Should -BeTrue
+    }
+
+    It 'a start EXACTLY at the watermark is not a hole (its event was seen)' {
+        $readings = @([PSCustomObject]@{ Id = 'aaaa'; Name = 'a'; StartedAtUtc = '2026-12-03T17:42:47.958Z'; RestartCount = '0' })
+        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings $readings -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z'
+        $v.Ok | Should -BeTrue
+    }
+
+    It 'a start EXACTLY at the window close is a hole (the window is closed on it)' {
+        $readings = @([PSCustomObject]@{ Id = 'aaaa'; Name = 'a'; StartedAtUtc = '2026-12-03T18:09:50.000Z'; RestartCount = '0' })
+        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings $readings -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z'
+        $v.Ok | Should -BeFalse
+        $v.Holes.Count | Should -Be 1
+    }
+
+    It 'an unreadable window is never called consistent' {
+        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings @() -SinceUtc 'garbage' -WindowEndUtc '2026-12-03T18:09:50.000Z'
+        $v.Ok | Should -BeFalse
+        $v.Reason | Should -Be 'silent-window-window-unreadable'
+        $v.AdvanceWatermark | Should -BeFalse
+    }
+
+    It 'a container that never started (no readable StartedAt) is never a hole' {
+        $readings = @([PSCustomObject]@{ Id = 'aaaa'; Name = 'a'; StartedAtUtc = $null; RestartCount = '0' })
+        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings $readings -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z'
+        $v.Ok | Should -BeTrue
+    }
+
+    It 'a PARTIALLY answered probe is never called consistent (#1424 review)' {
+        $readings = @([PSCustomObject]@{ Id = 'aaaa'; Name = 'a'; StartedAtUtc = '2026-12-03T10:00:00.000Z'; RestartCount = '0' })
+        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings $readings -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z' -ExpectedCount 2
+        $v.Ok | Should -BeFalse
+        $v.Reason | Should -Be 'silent-window-probe-incomplete'
+        $v.Uncovered | Should -Be 1
+        $v.AdvanceWatermark | Should -BeFalse
+        $v.Note | Should -Match '1 of 2'
+    }
+
+    It 'the count gate is inert when the caller does not know the expected count (-1)' {
+        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings @() -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z'
+        $v.Ok | Should -BeTrue
+        $v.Uncovered | Should -Be 0
+    }
+
+    It 'a COMPLETE probe passes the gate, and a hole still outranks a short count' {
+        $readings = @(
+            [PSCustomObject]@{ Id = 'aaaa'; Name = 'a'; StartedAtUtc = '2026-12-03T10:00:00.000Z'; RestartCount = '0' },
+            [PSCustomObject]@{ Id = 'bbbb'; Name = 'b'; StartedAtUtc = '2026-12-03T11:00:00.000Z'; RestartCount = '0' }
+        )
+        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings $readings -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z' -ExpectedCount 2
+        $v.Ok | Should -BeTrue
+        $v.Note | Should -Match '2 container'
+
+        $holeReadings = @([PSCustomObject]@{ Id = 'bbbb'; Name = 'b'; StartedAtUtc = '2026-12-03T17:55:47.123Z'; RestartCount = '1' })
+        $h = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings $holeReadings -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z' -ExpectedCount 2
+        $h.Ok | Should -BeFalse
+        $h.Reason | Should -Be 'silent-window-but-container-restarted'
+    }
+
+    It 'an engine identity change is a REPLACEMENT, and names both sides' {
+        $v = Get-DockerEventsEngineIdentityVerdict -Identity 'new:29.10.1' -PreviousIdentity 'old:29.9.3'
+        $v.Replaced | Should -BeTrue
+        $v.Reason | Should -Match 'old:29\.9\.3'
+        $v.Reason | Should -Match 'new:29\.10\.1'
+    }
+
+    It 'an unchanged identity is not a replacement' {
+        (Get-DockerEventsEngineIdentityVerdict -Identity 'same:29.9.3' -PreviousIdentity 'same:29.9.3').Replaced | Should -BeFalse
+    }
+
+    It 'an unreadable identity never INFERS a replacement from silence' {
+        $v = Get-DockerEventsEngineIdentityVerdict -Identity '' -PreviousIdentity 'old:29.9.3'
+        $v.Known | Should -BeFalse
+        $v.Replaced | Should -BeFalse
+    }
+
+    It 'the first tick records its identity without comparing' {
+        $v = Get-DockerEventsEngineIdentityVerdict -Identity 'first:29.9.3' -PreviousIdentity ''
+        $v.Known | Should -BeTrue
+        $v.Replaced | Should -BeFalse
+    }
+}

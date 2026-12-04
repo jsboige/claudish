@@ -46,6 +46,23 @@
 # The state file is what makes a DEAD collector distinguishable from a QUIET
 # daemon: an empty log means nothing on its own (same trap as a grep -L over a
 # zero-byte capture, which reads as a violation when it is an absence of data).
+#
+# A SILENT WINDOW IS NOT AUTOMATICALLY A QUIET ONE (#1399, measured 2026-12-03).
+# "Silence is a measurement" holds for a healthy engine with nothing to say, and
+# it was indistinguishable from an engine that held the CLI connection but could
+# not stream its event log: the tick covering the hub's 17:55:47Z relaunch wrote
+# `events=0 ok=True` and advanced the watermark past the restart. So a silent
+# window is now cross-checked -- bounded `docker ps -aq` then
+# `docker inspect -f '{{.Id}}{{println}}...{{.State.StartedAt}}...'` -- and a
+# start inside the window flips the tick to Ok=false, verdict=unknown,
+# reason=silent-window-but-container-restarted, holds the watermark, and names
+# the hole in the state (`Holes`) and on stdout. An unanswered probe is
+# `silent-window-engine-unresponsive`, never `quiet`. Each tick also records the
+# engine identity (`docker info -f '{{.ID}}:{{.ServerVersion}}'`): a change
+# means the daemon was REPLACED and the events it held are unrecoverable, which
+# the journal says (`engine-replaced`) instead of implying. A window wider than
+# 1.5x the cadence is flagged `Gap` (the tick that should have covered it never
+# ran).
 
 param(
     # Root of the .claudish directory this writes into. Cannot be derived at
@@ -71,7 +88,23 @@ param(
     [int]$KeepRotated = 5,
 
     # Bounded history of ticks kept in the state file (48 ticks ≈ 12h at 15 min).
-    [int]$HistoryCap = 48
+    [int]$HistoryCap = 48,
+
+    # Bounded liveness / identity probes for the silent-window cross-check
+    # (#1399). A probe that does not answer inside this bound is a measurement
+    # in itself: `docker inspect` was mute for more than 20s at 18:10:33Z on the
+    # measured seat, while `docker events` had returned nothing three seconds
+    # earlier and the tick still wrote ok=True.
+    [int]$ProbeTimeoutSec = 10,
+
+    # Gap flag: a tick whose window is wider than CadenceMinutes * GapFactor is
+    # recorded with Gap=true. Measured 03/12: 17:42:47 -> 18:09:50 = 27 min
+    # against a 15 min cadence, because the 17:57 tick never ran (#1399).
+    [int]$CadenceMinutes = 15,
+    [double]$GapFactor = 1.5,
+
+    # How many holes the state keeps (a restart the event stream withheld).
+    [int]$HolesCap = 50
 )
 
 $ErrorActionPreference = "Stop"
@@ -219,6 +252,91 @@ if ($null -ne $state) {
 }
 $sel = Select-NewDockerEvents -Events $parsed -Seen $seen -SeenCap 200
 
+# ---- engine identity and silent-window cross-check (#1399) ------------------
+# A silent window is a MEASUREMENT only if the engine was alive AND nothing
+# started inside it. Measured 2026-12-03 17:55:47Z (po-2025): the hub was killed
+# and relaunched by the logon guard, the daemon held the CLI connection but
+# could not stream its event log, and the 18:09:50Z tick -- the only one whose
+# window covered it -- recorded `events=0 ok=True reason=closed-by-kill-silent`,
+# then advanced the watermark past the restart. For the same day's 18:32:17Z
+# restart, Docker Desktop was REPLACED inside the window: that range is not
+# merely unread, it is unrecoverable, and only the engine identity can say so.
+$prevIdentity = ''
+if ($null -ne $state) { try { $prevIdentity = [string]$state.EngineIdentity } catch { $prevIdentity = '' } }
+$identityProbe = Invoke-DockerProbeBounded -DockerArgs @('info', '-f', '{{.ID}}:{{.ServerVersion}}') -TimeoutSec $ProbeTimeoutSec
+$engineIdentity = ''
+if ($identityProbe.Answered -and @($identityProbe.Lines).Count -gt 0) {
+    $engineIdentity = ([string]@($identityProbe.Lines)[0]).Trim()
+}
+$identityCheck = Get-DockerEventsEngineIdentityVerdict -Identity $engineIdentity -PreviousIdentity $prevIdentity
+# #1424 review -- a silent `docker info` is NO measurement: writing '' below
+# would erase the baseline exactly when it is needed (an upgrade takes the
+# daemon down, the probe fails for one tick, and the next tick reports "first
+# identity recorded" instead of the replacement it exists to name). Known is
+# the verdict's own answer to "did this tick measure anything?"; when it did
+# not, the previous identity stands. The record keeps the MEASURED value (a
+# reader sees the probe was mute); the state keeps the baseline in force.
+$storedIdentity = $engineIdentity
+if (-not $identityCheck.Known) { $storedIdentity = $prevIdentity }
+
+$silentCheck = $null
+$newHoles = @()
+if ($parsed.Count -eq 0 -and $res.Ok) {
+    $probeAnswered = $false
+    $probeReason = ''
+    $readings = @()
+    # How many containers the StartedAt probe was ASKED about -- 0 when the
+    # list never answered. The verdict refuses a partially read window
+    # (#1424 review): one dropped block must not leave a container outside a
+    # check whose whole job is to say "nothing started".
+    $expectedCount = 0
+
+    $listProbe = Invoke-DockerProbeBounded -DockerArgs @('ps', '-aq') -TimeoutSec $ProbeTimeoutSec
+    if ($listProbe.Answered) {
+        $ids = @(@($listProbe.Lines) | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })
+        $expectedCount = @($ids).Count
+        if ($ids.Count -eq 0) {
+            $probeAnswered = $true
+        }
+        else {
+            # Template carries no space and no double quote: see
+            # ConvertFrom-DockerStartedAtProbe for both measured reasons.
+            $startedProbe = Invoke-DockerProbeBounded -DockerArgs (@('inspect', '-f', '{{.Id}}{{println}}{{.Name}}{{println}}{{.State.StartedAt}}{{println}}{{.RestartCount}}') + $ids) -TimeoutSec $ProbeTimeoutSec
+            if ($startedProbe.Answered) {
+                $probeAnswered = $true
+                # NOT wrapped in @(): the function already returns its readings
+                # as a real array (`return ,$out`). @() on that nests it -- one
+                # element that IS the readings array -- so every date lands
+                # joined in one string, DateTime.Parse throws, the catch
+                # swallows it, and NO hole is ever found from two containers on
+                # (measured 2026-12-04 on the reviewer's seat, #1424 review,
+                # where `docker ps -aq` returns 65).
+                $readings = ConvertFrom-DockerStartedAtProbe -Lines $startedProbe.Lines
+            }
+            else { $probeReason = $startedProbe.Reason }
+        }
+    }
+    else { $probeReason = $listProbe.Reason }
+
+    $silentCheck = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $probeAnswered -ProbeReason $probeReason -Readings $readings -SinceUtc $sinceUtc -WindowEndUtc $killInstant -ExpectedCount $expectedCount
+    if (-not $silentCheck.Ok) {
+        # The window was not read: hold the watermark (Get-DockerEventsNextSince
+        # does it for a failed invocation) and let the next tick re-ask.
+        $res.Ok = $false
+        $res.Reason = $silentCheck.Reason
+    }
+    $newHoles = @($silentCheck.Holes)
+}
+
+if ($identityCheck.Replaced) {
+    # Nothing to recover, but the gap must be visible: a `--since` into the
+    # replaced daemon's history will never return it.
+    if ($res.Ok) {
+        $res.Ok = $false
+        $res.Reason = 'engine-replaced'
+    }
+}
+
 # Only the NEW events are appended; the fingerprint ring rides forward.
 $written = 0
 if ($sel.Kept.Count -gt 0) {
@@ -246,6 +364,33 @@ $watermark = Get-DockerEventsNextSince -Events $sel.Kept -KillInstantUtc $killIn
 # reading exactly that as a targeted action and naming a lane.
 $verdict = Get-DockerEventGroupVerdict -Events $parsed -GroupSpanMs 1000 -MinContainers 5
 
+# A contradicted silence or a replaced engine outranks the group verdict: `none`
+# means "no events", and must never read as "no cause" when the window was not
+# read (#1399).
+$unknownNotes = @()
+if ($identityCheck.Replaced) { $unknownNotes += $identityCheck.Reason }
+if ($null -ne $silentCheck -and -not $silentCheck.Ok) { $unknownNotes += $silentCheck.Note }
+if ($unknownNotes.Count -gt 0) {
+    $verdict = [PSCustomObject]@{
+        Verdict            = 'unknown'
+        DistinctContainers = $verdict.DistinctContainers
+        EventCount         = $verdict.EventCount
+        SpanMs             = $verdict.SpanMs
+        Reason             = ($unknownNotes -join ' | ')
+    }
+}
+
+$windowMinutes = 0
+try {
+    $invDt = [System.Globalization.CultureInfo]::InvariantCulture
+    $styles = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
+    $windowMinutes = [math]::Round(([datetime]::Parse($killInstant, $invDt, $styles) - [datetime]::Parse($sinceUtc, $invDt, $styles)).TotalMinutes, 1)
+} catch { $windowMinutes = 0 }
+$gap = ($windowMinutes -gt ($CadenceMinutes * $GapFactor))
+
+$silentCheckName = 'not-run'
+if ($null -ne $silentCheck) { $silentCheckName = $silentCheck.Reason }
+
 $record = [PSCustomObject]@{
     AtUtc        = $tickStart.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $Invariant)
     Ok           = $res.Ok
@@ -261,15 +406,69 @@ $record = [PSCustomObject]@{
     Filtered     = $filtered
     Verdict      = $verdict.Verdict
     VerdictNote  = $verdict.Reason
+    # #1399 -- what the window actually covered, and what contradicted it.
+    WindowMinutes = $windowMinutes
+    Gap           = [bool]$gap
+    SilentCheck   = $silentCheckName
+    Holes         = @($newHoles)
+    # #1424 review -- a partially answered probe is named, never silent: this
+    # is how many containers the check could NOT cover on this tick.
+    Uncovered     = $(if ($null -ne $silentCheck) { [int]$silentCheck.Uncovered } else { 0 })
+    EngineIdentity = $engineIdentity
+    EngineReplaced = [bool]$identityCheck.Replaced
 }
 
 $newState = Add-DockerEventsTickRecord -State $state -Record $record -HistoryCap $HistoryCap
 $newState | Add-Member NoteProperty SinceUtc $watermark.SinceUtc -Force
 $newState | Add-Member NoteProperty WatermarkReason $watermark.Reason -Force
 $newState | Add-Member NoteProperty Seen @($sel.Seen) -Force
+$newState | Add-Member NoteProperty EngineIdentity $storedIdentity -Force
+# The holes ring rides forward like the Seen ring: the same (container, start)
+# is journaled once, and a tick that re-asks a held range does not print it
+# again on every tick until an unrelated event moves the watermark past it.
+# A hole read back from JSON may be a [datetime] (ConvertFrom-Json converts ISO
+# strings) and `[string]` on one renders in the AMBIENT culture -- the exact
+# trap ConvertTo-DockerSinceInstant exists for. Every hole is normalized to an
+# invariant instant before it is compared or written, or the dedupe silently
+# stops matching on tick 2 and the same hole is journaled up to the cap.
+$normHole = {
+    param($x)
+    [PSCustomObject]@{
+        Id           = [string]$x.Id
+        Name         = [string]$x.Name
+        StartedAtUtc = (ConvertTo-DockerSinceInstant -Value $x.StartedAtUtc)
+        RestartCount = [string]$x.RestartCount
+    }
+}
+$allHoles = @()
+$addedHoles = @()
+if ($null -ne $state) {
+    try { foreach ($h in @($state.Holes)) { if ($null -ne $h) { $allHoles += (& $normHole $h) } } } catch { $allHoles = @() }
+}
+foreach ($h in @($newHoles)) {
+    if ($null -eq $h) { continue }
+    $nh = & $normHole $h
+    $dup = @($allHoles | Where-Object { ([string]$_.Id) -eq ([string]$nh.Id) -and ([string]$_.StartedAtUtc) -eq ([string]$nh.StartedAtUtc) }).Count -gt 0
+    if (-not $dup) { $allHoles += $nh; $addedHoles += $nh }
+}
+if ($HolesCap -gt 0 -and $allHoles.Count -gt $HolesCap) { $allHoles = @($allHoles | Select-Object -Last $HolesCap) }
+$newState | Add-Member NoteProperty Holes @($allHoles) -Force
 Write-CollectorState -State $newState
 
 Invoke-RotationIfNeeded
+
+foreach ($h in @($addedHoles)) {
+    Write-Output ("[docker-events] HOLE container={0} id={1} startedAt={2} restartCount={3} -- the event stream returned nothing for a window that contains this start; watermark held, the next tick re-reads it (#1399)" -f $h.Name, $h.Id, $h.StartedAtUtc, $h.RestartCount)
+}
+if ($null -ne $silentCheck -and [int]$silentCheck.Uncovered -gt 0) {
+    Write-Output ("[docker-events] PROBE INCOMPLETE {0} container(s) answered no complete StartedAt block for this window -- those containers are NOT covered by the silent-window check; watermark held (#1424 review)" -f [int]$silentCheck.Uncovered)
+}
+if ($identityCheck.Replaced) {
+    Write-Output ("[docker-events] ENGINE REPLACED {0} -- events before the replacement inside this window are unrecoverable; watermark held (#1399)" -f $identityCheck.Reason)
+}
+if ($gap) {
+    Write-Output ("[docker-events] GAP window={0}min is wider than {1}min -- a previous tick did not run (#1399)" -f $windowMinutes, ($CadenceMinutes * $GapFactor))
+}
 
 Write-Output ("[docker-events] ok={0} reason={1} since={2}({3}) events={4} filtered={5} written={6} skipped={7} verdict={8} -> next={9}" -f `
     $res.Ok, $res.Reason, $sinceUtc, $sinceSource, $parsed.Count, $filtered, $written, $sel.Skipped.Count, $verdict.Verdict, $watermark.SinceUtc)
