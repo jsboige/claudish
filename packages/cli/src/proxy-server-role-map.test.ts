@@ -1,11 +1,12 @@
-// Port note (#641 R3c, v14). Tests-only port to `replatform/v14`. Kept: the 7
-// `resolveNativeModelPin` tests (green on v14 `3dbb16bc1` by execution, names
-// verbatim). Deferred: 8, each cut replaced below by a COVERAGE DEFERRED note with
-// its measured reason.
+// Port note (#641 R3c, v14). Port to `replatform/v14`, plus the one export the
+// first three tests need (#1361). Kept: the 3 `resolveRoleMappedTarget` tests and
+// the 7 `resolveNativeModelPin` tests (names verbatim from main, green on v14 by
+// execution). Deferred: 5, replaced below by a COVERAGE DEFERRED note with its
+// measured reason.
 // Tracker: #1361.
 
 import { describe, expect, test } from "bun:test";
-import { resolveNativeModelPin } from "./proxy-server.js";
+import { resolveNativeModelPin, resolveRoleMappedTarget } from "./proxy-server.js";
 
 const modelMap = {
   opus: "claude-opus-5",
@@ -14,15 +15,29 @@ const modelMap = {
   fable: "cx@gpt-6-astra",
 };
 
-// COVERAGE DEFERRED (#641 R3c, v14). Main's file opens with one more block,
-// "resolveRoleMappedModel" — 3 tests ("maps every Fable version to the configured
-// role target", "preserves existing role mappings", "does not map unrelated
-// models"). v14 has the function under another name and without an export:
-// `function resolveRoleMappedTarget(`, module-private in proxy-server.ts, right
-// above `resolveNativeModelPin`. Reaching it from a test is a one-word production
-// change, outside a tests-only port. The role mapping is still exercised here:
-// `resolveNativeModelPin` calls it on every path below.
-// Tracker: #1361.
+// Ported (#1361). Main names the function `resolveRoleMappedModel`; v14 carries
+// the same body as `resolveRoleMappedTarget`, exported in proxy-server.ts for this
+// file. The name is the only difference left between the two files' first block.
+describe("resolveRoleMappedTarget", () => {
+  test("maps every Fable version to the configured role target", () => {
+    expect(resolveRoleMappedTarget("claude-fable-5", modelMap)).toBe("cx@gpt-6-astra");
+    expect(resolveRoleMappedTarget("claude-fable-5-1", modelMap)).toBe("cx@gpt-6-astra");
+    expect(resolveRoleMappedTarget("claude-fable-6", modelMap)).toBe("cx@gpt-6-astra");
+  });
+
+  test("preserves existing role mappings", () => {
+    expect(resolveRoleMappedTarget("claude-opus-5", modelMap)).toBe("claude-opus-5");
+    expect(resolveRoleMappedTarget("claude-sonnet-5", modelMap)).toBe("glm@glm-5.3");
+    expect(resolveRoleMappedTarget("claude-haiku-4-5", modelMap)).toBe("mmc@MiniMax-M3");
+  });
+
+  test("does not map unrelated models", () => {
+    expect(resolveRoleMappedTarget("gpt-6-astra", modelMap)).toBeUndefined();
+    expect(
+      resolveRoleMappedTarget("claude-fable-5-1", { ...modelMap, fable: undefined })
+    ).toBeUndefined();
+  });
+});
 
 // The native lane historically ignored the version half of a role mapping: NativeHandler
 // forwards payload.model verbatim, so `opus: "claude-opus-4-8"` classified the lane and
@@ -87,8 +102,8 @@ describe("resolveNativeModelPin", () => {
 });
 
 // COVERAGE DEFERRED (#641 R3c, v14). Main's file ends with one more block, "hub
-// target for a role-shaped probe (#613 precondition)" — 5 tests. It composes
-// `resolveRoleMappedModel` with `noAnthropicDecision`, the CLAUDISH_NO_ANTHROPIC
+// target for a role-shaped probe (#613 precondition)" — 5 tests. It composes the
+// role mapping (ported above) with `noAnthropicDecision`, the CLAUDISH_NO_ANTHROPIC
 // reroute decision. v14 has no such decision to pin: the name is not exported from
 // proxy-server.ts, and the comment above `isNativeTarget` says why ("this branch
 // has no CLAUDISH_NO_ANTHROPIC reroute to extract it from yet"). A pin of an
