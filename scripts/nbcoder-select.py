@@ -328,8 +328,12 @@ def moved_twin_paths(files: set[str], target: str) -> list[str]:
     was absent, so the bar answered FREE twice -- and two batches paid 3 then 6
     model rounds per grain on a dead path, each ending `source-drifted:deleted`
     (#27439's last verdict was an APPROVE nobody can deliver). A notebook's
-    basename is its identity in this repo: the same basename elsewhere is the
-    same notebook, moved. It names where, so the operator re-points or closes.
+    basename is used as its identity, not proven unique. The #1434 review found
+    9 duplicate basenames covering 120 of 2,422 notebooks on origin/main (including
+    research.ipynb x58 and quantbook.ipynb x46), but none among the 622 -CSharp/
+    -Rust twins targeted. A generic name can block on an unrelated notebook; this
+    fails closed and visibly. A same-directory rename, move plus rename, or move
+    before the twin is delivered remains FREE, absent another blocker.
     """
     base = target.rsplit("/", 1)[-1]
     return sorted(p for p in files if p != target and p.rsplit("/", 1)[-1] == base)
@@ -363,7 +367,7 @@ def run_preflight(repo: Path, identity: Identity, issues: list[int], lane: str,
       (a) the target already present in the PINNED tree (read_pinned_tree — a
           failed Git read refuses, it never reads as 'absent from main'), or
           its basename present under another directory (`target-moved:<path>`:
-          the notebook was moved and the grain's path is stale);
+          a possible move, not proof of identity; see moved_twin_paths);
       (b) a [DELIVERED] marker in the thread (ANY lane, my own included);
       (c) the target in an OPEN PR's changed files, ALL pages (api_all);
       (d) the lane registry's claim verdict.
