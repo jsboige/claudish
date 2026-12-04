@@ -1715,6 +1715,37 @@ Describe 'Get-DockerEventsSilentWindowVerdict / EngineIdentity (#1399: a silent 
         $v.Ok | Should -BeTrue
     }
 
+    It 'a PARTIALLY answered probe is never called consistent (#1424 review)' {
+        $readings = @([PSCustomObject]@{ Id = 'aaaa'; Name = 'a'; StartedAtUtc = '2026-12-03T10:00:00.000Z'; RestartCount = '0' })
+        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings $readings -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z' -ExpectedCount 2
+        $v.Ok | Should -BeFalse
+        $v.Reason | Should -Be 'silent-window-probe-incomplete'
+        $v.Uncovered | Should -Be 1
+        $v.AdvanceWatermark | Should -BeFalse
+        $v.Note | Should -Match '1 of 2'
+    }
+
+    It 'the count gate is inert when the caller does not know the expected count (-1)' {
+        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings @() -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z'
+        $v.Ok | Should -BeTrue
+        $v.Uncovered | Should -Be 0
+    }
+
+    It 'a COMPLETE probe passes the gate, and a hole still outranks a short count' {
+        $readings = @(
+            [PSCustomObject]@{ Id = 'aaaa'; Name = 'a'; StartedAtUtc = '2026-12-03T10:00:00.000Z'; RestartCount = '0' },
+            [PSCustomObject]@{ Id = 'bbbb'; Name = 'b'; StartedAtUtc = '2026-12-03T11:00:00.000Z'; RestartCount = '0' }
+        )
+        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings $readings -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z' -ExpectedCount 2
+        $v.Ok | Should -BeTrue
+        $v.Note | Should -Match '2 container'
+
+        $holeReadings = @([PSCustomObject]@{ Id = 'bbbb'; Name = 'b'; StartedAtUtc = '2026-12-03T17:55:47.123Z'; RestartCount = '1' })
+        $h = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings $holeReadings -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z' -ExpectedCount 2
+        $h.Ok | Should -BeFalse
+        $h.Reason | Should -Be 'silent-window-but-container-restarted'
+    }
+
     It 'an engine identity change is a REPLACEMENT, and names both sides' {
         $v = Get-DockerEventsEngineIdentityVerdict -Identity 'new:29.10.1' -PreviousIdentity 'old:29.9.3'
         $v.Replaced | Should -BeTrue

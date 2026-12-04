@@ -494,6 +494,11 @@ Describe 'the collector does not call a contradicted silence Ok (#1399, end to e
     # System32 for the duration of the run: a real docker.exe anywhere else on
     # the seat must never be what answers (Start-Process resolves PATHEXT, so a
     # .cmd is a valid `docker`).
+    #
+    # Every case up to CASE 5 uses ONE container id -- the blind spot the #1424
+    # review found: with the caller's `@()` around the readings, the cross-check
+    # was inert from two containers on, and no single-container case could see
+    # it. CASE 6 onward drives two ids.
 
     BeforeAll {
         $script:Collector = Join-Path $script:ScriptsRoot 'docker-events-collect.ps1'
@@ -524,8 +529,13 @@ Describe 'the collector does not call a contradicted silence Ok (#1399, end to e
             'echo Cannot connect to the Docker daemon. 1>&2'
             'exit /b %IE%'
             ':info'
+            'if exist "%SHIM_DIR%\info_exit.txt" goto :info_fail'
             'if exist "%SHIM_DIR%\engine_identity.txt" type "%SHIM_DIR%\engine_identity.txt" else (echo engineA:29.9.3)'
             'exit /b 0'
+            ':info_fail'
+            'set /p IE=<"%SHIM_DIR%\info_exit.txt"'
+            'echo Cannot connect to the Docker daemon. 1>&2'
+            'exit /b %IE%'
         )
         $script:ShimSource = ($shimLines -join "`r`n") + "`r`n"
 
@@ -679,6 +689,105 @@ Describe 'the collector does not call a contradicted silence Ok (#1399, end to e
         $second.State.Holes.Count | Should -Be 1 -Because 'the same (container, start) is one hole'
         $second.Output | Should -Not -Match 'HOLE'
         (ConvertTo-DockerSinceInstant -Value $second.State.Holes[0].StartedAtUtc) | Should -Be '2026-12-03T17:55:47.123Z'
+    }
+
+    It 'CASE 6 (#1424 review), TWO containers with the SECOND restarted inside the window: the hole is found' {
+        # The measured blind spot: every case above uses ONE container id, and
+        # the caller wrapped the converter in @(). From two containers on, the
+        # readings array was nested into a one-element array, every date landed
+        # joined in one string, DateTime.Parse threw, and the catch swallowed
+        # it. Red on head 802dceb8, this case pins the caller's shape: with it
+        # green the 03/12 18:09:50Z tick on po-2025 could still have read
+        # `silent-window-consistent` while its own restart sat in the window.
+        $c = New-E2eCase 'case6'
+        $r = Invoke-E2eCollector -Case $c -StateJson '{"SinceUtc":"2026-12-03T17:42:47.958Z","EngineIdentity":"engineA:29.9.3","Seen":[],"History":[]}' -Files @{
+            'ps_ids.txt'          = "9ca46ed2ba4f`n7d1e2c3a4b5c`n"
+            'startedat_probe.txt' = "9ca46ed2ba4f`n/claudish-proxy`n2026-12-03T10:00:00.000000000Z`n0`n7d1e2c3a4b5c`n/claudish-sidecar`n2026-12-03T17:55:47.123456789Z`n3`n"
+            'engine_identity.txt' = "engineA:29.9.3`n"
+        }
+
+        $r.Code | Should -Be 1
+        $r.Output | Should -Match 'HOLE container=claudish-sidecar'
+        $r.Output | Should -Match 'startedAt=2026-12-03T17:55:47\.123Z'
+        $r.State.Last.Ok | Should -BeFalse
+        $r.State.Last.Reason | Should -Be 'silent-window-but-container-restarted'
+        $r.State.Last.SilentCheck | Should -Be 'silent-window-but-container-restarted'
+        $r.State.Last.Uncovered | Should -Be 0
+        (ConvertTo-DockerSinceInstant -Value $r.State.SinceUtc) | Should -Be '2026-12-03T17:42:47.958Z' -Because 'the range must be re-read, not written off'
+        $r.State.Holes.Count | Should -Be 1
+        $r.State.Holes[0].Name | Should -Be 'claudish-sidecar'
+        $r.Calls | Should -Match 'inspect .*9ca46ed2ba4f 7d1e2c3a4b5c' -Because 'both ids ride ONE probe'
+    }
+
+    It 'CASE 7 (#1424 review), the two-container control: both outside the window keeps the silence a measurement' {
+        $c = New-E2eCase 'case7'
+        $since = (Get-Date).ToUniversalTime().AddMinutes(-14).ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+        $state = '{"SinceUtc":"' + $since + '","EngineIdentity":"engineA:29.9.3","Seen":[],"History":[]}'
+        $r = Invoke-E2eCollector -Case $c -StateJson $state -Files @{
+            'ps_ids.txt'          = "9ca46ed2ba4f`n7d1e2c3a4b5c`n"
+            'startedat_probe.txt' = "9ca46ed2ba4f`n/claudish-proxy`n2026-12-03T10:00:00.000000000Z`n0`n7d1e2c3a4b5c`n/claudish-sidecar`n2026-12-03T17:00:00.000000000Z`n2`n"
+            'engine_identity.txt' = "engineA:29.9.3`n"
+        }
+
+        $r.Code | Should -Be 0
+        $r.State.Last.Ok | Should -BeTrue
+        $r.State.Last.SilentCheck | Should -Be 'silent-window-consistent'
+        $r.State.Holes.Count | Should -Be 0
+    }
+
+    It 'CASE 8 (#1424 review), a partially answered probe is NOT read: one dropped block must not shrink the check' {
+        $c = New-E2eCase 'case8'
+        $r = Invoke-E2eCollector -Case $c -StateJson '{"SinceUtc":"2026-12-03T17:42:47.958Z","EngineIdentity":"engineA:29.9.3","Seen":[],"History":[]}' -Files @{
+            'ps_ids.txt'          = "9ca46ed2ba4f`n7d1e2c3a4b5c`n"
+            'startedat_probe.txt' = "9ca46ed2ba4f`n/claudish-proxy`n2026-12-03T10:00:00.000000000Z`n0`n"
+            'engine_identity.txt' = "engineA:29.9.3`n"
+        }
+
+        $r.Code | Should -Be 1
+        $r.Output | Should -Match 'PROBE INCOMPLETE 1 container'
+        $r.State.Last.Ok | Should -BeFalse
+        $r.State.Last.Reason | Should -Be 'silent-window-probe-incomplete'
+        $r.State.Last.SilentCheck | Should -Be 'silent-window-probe-incomplete'
+        $r.State.Last.Uncovered | Should -Be 1
+        (ConvertTo-DockerSinceInstant -Value $r.State.SinceUtc) | Should -Be '2026-12-03T17:42:47.958Z'
+        $r.State.Holes.Count | Should -Be 0
+    }
+
+    It 'CASE 9 (#1424 review), a silent docker info keeps the baseline: the NEXT tick still sees the replacement' {
+        # Measured on head 802dceb8: tick 1 (info fails) stored '' and tick 2
+        # (engine B) reported "first identity recorded" -- the baseline was
+        # gone exactly when an upgrade needs it. An upgrade takes the daemon
+        # down for a tick; this is its shape.
+        $c = New-E2eCase 'case9'
+        $first = Invoke-E2eCollector -Case $c -StateJson '{"SinceUtc":"2026-12-03T17:42:47.958Z","EngineIdentity":"engineA:29.9.3","Seen":[],"History":[]}' -Files @{
+            'ps_ids.txt'          = "9ca46ed2ba4f`n"
+            'startedat_probe.txt' = "9ca46ed2ba4f`n/claudish-proxy`n2026-12-03T10:00:00.000000000Z`n0`n"
+            'info_exit.txt'       = "1`n"
+        }
+        $first.State.EngineIdentity | Should -Be 'engineA:29.9.3' -Because 'a silent probe is no measurement'
+        $first.State.Last.EngineIdentity | Should -Be '' -Because 'the tick records what it MEASURED'
+        $first.State.Last.EngineReplaced | Should -BeFalse
+
+        Remove-Item -LiteralPath (Join-Path $c.Shim 'info_exit.txt') -Force
+        $second = Invoke-E2eCollector -Case $c -Files @{ 'engine_identity.txt' = "engineB:29.10.1`n" }
+        $second.Code | Should -Be 1
+        $second.Output | Should -Match 'ENGINE REPLACED'
+        $second.State.Last.EngineReplaced | Should -BeTrue
+        $second.State.EngineIdentity | Should -Be 'engineB:29.10.1'
+    }
+
+    It 'CASE 10 (#1424 review), the control: a silent probe followed by the SAME engine is not a replacement' {
+        $c = New-E2eCase 'case10'
+        $null = Invoke-E2eCollector -Case $c -StateJson '{"SinceUtc":"2026-12-03T17:42:47.958Z","EngineIdentity":"engineA:29.9.3","Seen":[],"History":[]}' -Files @{
+            'ps_ids.txt'          = "9ca46ed2ba4f`n"
+            'startedat_probe.txt' = "9ca46ed2ba4f`n/claudish-proxy`n2026-12-03T10:00:00.000000000Z`n0`n"
+            'info_exit.txt'       = "1`n"
+        }
+        Remove-Item -LiteralPath (Join-Path $c.Shim 'info_exit.txt') -Force
+        $second = Invoke-E2eCollector -Case $c -Files @{ 'engine_identity.txt' = "engineA:29.9.3`n" }
+        $second.Code | Should -Be 0
+        $second.Output | Should -Not -Match 'ENGINE REPLACED'
+        $second.State.Last.EngineReplaced | Should -BeFalse
     }
 
     It 'the source pins the cross-check: one probe template, its gate, and the flip' {

@@ -2205,7 +2205,11 @@ function ConvertFrom-DockerStartedAtProbe {
         Pester 6.2.0 on Windows PowerShell 5.1 a lone PSCustomObject answers
         .Count = $null (measured 2026-12-04 -- plain 5.1 answers 1), and a
         caller that asked "how many containers answered?" must never read that
-        null as a verdict.
+        null as a verdict. A caller must therefore NOT wrap the call in @():
+        that nests the array into a ONE-element array whose element is the
+        readings array (measured 2026-12-04, #1424 review -- the collector did
+        exactly that and the whole cross-check was inert from two containers
+        on), and an empty return then counts 1 instead of 0.
     #>
     param([string[]]$Lines)
 
@@ -2271,13 +2275,27 @@ function Get-DockerEventsSilentWindowVerdict {
         `StartedAt` equal to `since` is NOT a hole: the watermark advanced to
         that very start (its event was seen), and re-flagging it every tick
         would make the collector cry wolf until an unrelated event moved on.
+
+        Two limits, named rather than implied:
+          - the hole is read from the container's CURRENT `StartedAt`: a
+            container that restarted again after the window hides the first
+            restart, and this check cannot see it;
+          - `ExpectedCount` is the number of containers the probe was ASKED
+            about (`docker ps -aq`). Fewer complete readings than that means a
+            block was dropped as incomplete (`ConvertFrom-DockerStartedAtProbe`
+            never guesses one), and a PARTIALLY read window is not a
+            measurement: it is the #1399 miss in a rarer shape (#1424 review).
+            -1 disables the gate for callers that do not know the count. A
+            hole already proven by the readings outranks it -- the verdict is
+            the same (not read, hold), and the hole is the actionable half.
     #>
     param(
         [bool]$ProbeAnswered,
         [string]$ProbeReason = '',
         $Readings = @(),
         [string]$SinceUtc,
-        [string]$WindowEndUtc
+        [string]$WindowEndUtc,
+        [int]$ExpectedCount = -1
     )
 
     if (-not $ProbeAnswered) {
@@ -2290,6 +2308,7 @@ function Get-DockerEventsSilentWindowVerdict {
             Note             = ('docker events returned nothing and the liveness probe did not answer ({0}) -- an unanswered engine is not a quiet one' -f $why)
             Holes            = @()
             AdvanceWatermark = $false
+            Uncovered        = 0
         }
     }
 
@@ -2308,6 +2327,7 @@ function Get-DockerEventsSilentWindowVerdict {
             Note             = ('cannot compare StartedAt against an unreadable window (since={0}, end={1}) -- refusing to call the silence consistent' -f $SinceUtc, $WindowEndUtc)
             Holes            = @()
             AdvanceWatermark = $false
+            Uncovered        = 0
         }
     }
 
@@ -2337,6 +2357,23 @@ function Get-DockerEventsSilentWindowVerdict {
             Note             = ('docker events returned nothing, yet {0} container(s) started inside the window: {1} -- the event stream lost them; the watermark is held so the next tick re-reads the range' -f $holes.Count, $names)
             Holes            = @($holes)
             AdvanceWatermark = $false
+            Uncovered        = 0
+        }
+    }
+
+    # Count gate, AFTER the holes: a hole the readings did prove is the
+    # actionable half and carries the same verdict (not read, hold).
+    $readingCount = @($Readings | Where-Object { $null -ne $_ }).Count
+    if ($ExpectedCount -ge 0 -and $readingCount -lt $ExpectedCount) {
+        $missing = $ExpectedCount - $readingCount
+        return [PSCustomObject]@{
+            Ok               = $false
+            Verdict          = 'unknown'
+            Reason           = 'silent-window-probe-incomplete'
+            Note             = ('{0} of {1} container(s) answered the StartedAt probe ({2} block(s) dropped as incomplete) -- a partially read silent window is not a measurement; the watermark is held' -f $readingCount, $ExpectedCount, $missing)
+            Holes            = @()
+            AdvanceWatermark = $false
+            Uncovered        = $missing
         }
     }
 
@@ -2344,9 +2381,10 @@ function Get-DockerEventsSilentWindowVerdict {
         Ok               = $true
         Verdict          = 'none'
         Reason           = 'silent-window-consistent'
-        Note             = ('{0} tracked container(s) probed, none started inside the window -- the silence is a measurement' -f @($Readings).Count)
+        Note             = ('{0} container(s) probed, none started inside the window -- the silence is a measurement' -f $readingCount)
         Holes            = @()
         AdvanceWatermark = $true
+        Uncovered        = 0
     }
 }
 

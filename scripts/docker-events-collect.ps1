@@ -269,6 +269,15 @@ if ($identityProbe.Answered -and @($identityProbe.Lines).Count -gt 0) {
     $engineIdentity = ([string]@($identityProbe.Lines)[0]).Trim()
 }
 $identityCheck = Get-DockerEventsEngineIdentityVerdict -Identity $engineIdentity -PreviousIdentity $prevIdentity
+# #1424 review -- a silent `docker info` is NO measurement: writing '' below
+# would erase the baseline exactly when it is needed (an upgrade takes the
+# daemon down, the probe fails for one tick, and the next tick reports "first
+# identity recorded" instead of the replacement it exists to name). Known is
+# the verdict's own answer to "did this tick measure anything?"; when it did
+# not, the previous identity stands. The record keeps the MEASURED value (a
+# reader sees the probe was mute); the state keeps the baseline in force.
+$storedIdentity = $engineIdentity
+if (-not $identityCheck.Known) { $storedIdentity = $prevIdentity }
 
 $silentCheck = $null
 $newHoles = @()
@@ -276,10 +285,16 @@ if ($parsed.Count -eq 0 -and $res.Ok) {
     $probeAnswered = $false
     $probeReason = ''
     $readings = @()
+    # How many containers the StartedAt probe was ASKED about -- 0 when the
+    # list never answered. The verdict refuses a partially read window
+    # (#1424 review): one dropped block must not leave a container outside a
+    # check whose whole job is to say "nothing started".
+    $expectedCount = 0
 
     $listProbe = Invoke-DockerProbeBounded -DockerArgs @('ps', '-aq') -TimeoutSec $ProbeTimeoutSec
     if ($listProbe.Answered) {
         $ids = @(@($listProbe.Lines) | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })
+        $expectedCount = @($ids).Count
         if ($ids.Count -eq 0) {
             $probeAnswered = $true
         }
@@ -289,14 +304,21 @@ if ($parsed.Count -eq 0 -and $res.Ok) {
             $startedProbe = Invoke-DockerProbeBounded -DockerArgs (@('inspect', '-f', '{{.Id}}{{println}}{{.Name}}{{println}}{{.State.StartedAt}}{{println}}{{.RestartCount}}') + $ids) -TimeoutSec $ProbeTimeoutSec
             if ($startedProbe.Answered) {
                 $probeAnswered = $true
-                $readings = @(ConvertFrom-DockerStartedAtProbe -Lines $startedProbe.Lines)
+                # NOT wrapped in @(): the function already returns its readings
+                # as a real array (`return ,$out`). @() on that nests it -- one
+                # element that IS the readings array -- so every date lands
+                # joined in one string, DateTime.Parse throws, the catch
+                # swallows it, and NO hole is ever found from two containers on
+                # (measured 2026-12-04 on the reviewer's seat, #1424 review,
+                # where `docker ps -aq` returns 65).
+                $readings = ConvertFrom-DockerStartedAtProbe -Lines $startedProbe.Lines
             }
             else { $probeReason = $startedProbe.Reason }
         }
     }
     else { $probeReason = $listProbe.Reason }
 
-    $silentCheck = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $probeAnswered -ProbeReason $probeReason -Readings $readings -SinceUtc $sinceUtc -WindowEndUtc $killInstant
+    $silentCheck = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $probeAnswered -ProbeReason $probeReason -Readings $readings -SinceUtc $sinceUtc -WindowEndUtc $killInstant -ExpectedCount $expectedCount
     if (-not $silentCheck.Ok) {
         # The window was not read: hold the watermark (Get-DockerEventsNextSince
         # does it for a failed invocation) and let the next tick re-ask.
@@ -389,6 +411,9 @@ $record = [PSCustomObject]@{
     Gap           = [bool]$gap
     SilentCheck   = $silentCheckName
     Holes         = @($newHoles)
+    # #1424 review -- a partially answered probe is named, never silent: this
+    # is how many containers the check could NOT cover on this tick.
+    Uncovered     = $(if ($null -ne $silentCheck) { [int]$silentCheck.Uncovered } else { 0 })
     EngineIdentity = $engineIdentity
     EngineReplaced = [bool]$identityCheck.Replaced
 }
@@ -397,7 +422,7 @@ $newState = Add-DockerEventsTickRecord -State $state -Record $record -HistoryCap
 $newState | Add-Member NoteProperty SinceUtc $watermark.SinceUtc -Force
 $newState | Add-Member NoteProperty WatermarkReason $watermark.Reason -Force
 $newState | Add-Member NoteProperty Seen @($sel.Seen) -Force
-$newState | Add-Member NoteProperty EngineIdentity $engineIdentity -Force
+$newState | Add-Member NoteProperty EngineIdentity $storedIdentity -Force
 # The holes ring rides forward like the Seen ring: the same (container, start)
 # is journaled once, and a tick that re-asks a held range does not print it
 # again on every tick until an unrelated event moves the watermark past it.
@@ -434,6 +459,9 @@ Invoke-RotationIfNeeded
 
 foreach ($h in @($addedHoles)) {
     Write-Output ("[docker-events] HOLE container={0} id={1} startedAt={2} restartCount={3} -- the event stream returned nothing for a window that contains this start; watermark held, the next tick re-reads it (#1399)" -f $h.Name, $h.Id, $h.StartedAtUtc, $h.RestartCount)
+}
+if ($null -ne $silentCheck -and [int]$silentCheck.Uncovered -gt 0) {
+    Write-Output ("[docker-events] PROBE INCOMPLETE {0} container(s) answered no complete StartedAt block for this window -- those containers are NOT covered by the silent-window check; watermark held (#1424 review)" -f [int]$silentCheck.Uncovered)
 }
 if ($identityCheck.Replaced) {
     Write-Output ("[docker-events] ENGINE REPLACED {0} -- events before the replacement inside this window are unrecoverable; watermark held (#1399)" -f $identityCheck.Reason)
