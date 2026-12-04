@@ -180,6 +180,95 @@ def census(cdir, since, until, denominator, out=sys.stdout):
     return hits, agg, den
 
 
+def per_session(cdir, since, until, min_req=30, out=sys.stdout):
+    """Per-SESSION compaction rate and what each compaction actually pays (--per-session).
+
+    Two distinct costs, never merged:
+      compaction_cost - the compaction request itself: the whole context re-sent
+                        as input, plus the summary it produces as output.
+      floor_cost      - the floor the compaction installs, paid again on EVERY
+                        request until the next one. Measured as the smallest
+                        prompt observed between two compactions, multiplied by
+                        the number of requests in that stretch.
+
+    A session is flagged THRASH when it compacts at least once an hour AND has
+    enough requests to matter (min_req). The rate is per hour of the session's
+    own span inside the window, so a long session is not punished for lasting.
+    """
+    reqs, resps = scan(cdir, since, until)
+    per = defaultdict(lambda: {"req": [], "comp": []})
+    for req_ts, pid, n, p in reqs:
+        try:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                env = json.load(f)
+        except (OSError, ValueError):
+            continue
+        body = env.get("body") if isinstance(env, dict) else None
+        if not isinstance(body, dict):
+            continue
+        mach = env.get("machine") or "?"
+        key = (mach, session_of(body))
+        rp = pick(resps, pid, n, req_ts)
+        u = (usage(rp[0]) if rp else None) or {}
+        prompt = ((u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0)
+                  + (u.get("cache_creation_input_tokens") or 0))
+        per[key]["req"].append((req_ts, prompt))
+        if is_compaction(body):
+            per[key]["comp"].append((req_ts, prompt, u.get("output_tokens") or 0))
+
+    rows = []
+    for (mach, sid), d in per.items():
+        if not d["req"]:
+            continue
+        reqs_sorted = sorted(d["req"])
+        comps = sorted(d["comp"])
+        span_h = ((ts(reqs_sorted[-1][0]) - ts(reqs_sorted[0][0])).total_seconds() / 3600.0) or 1e-9
+        comp_cost = sum(c[1] + c[2] for c in comps)
+        floor_cost = 0
+        floors = []
+        for i, (cts, _cp, _co) in enumerate(comps):
+            nxt = comps[i + 1][0] if i + 1 < len(comps) else "9999"
+            stretch = [p for (t, p) in reqs_sorted if cts < t < nxt]
+            if not stretch:
+                continue
+            fl = min(stretch)
+            floors.append(fl)
+            floor_cost += fl * len(stretch)
+        total_prompt = sum(p for _t, p in reqs_sorted)
+        rate = len(comps) / span_h
+        rows.append({
+            "mach": mach, "sid": sid, "n": len(reqs_sorted), "span": span_h,
+            "ncomp": len(comps), "rate": rate, "comp_cost": comp_cost,
+            "floor": floors[-1] if floors else 0, "floor_cost": floor_cost,
+            "total": total_prompt,
+        })
+
+    print(f"PER-SESSION | window {since} -> {until} | sessions={len(rows)} | "
+          f"floor = smallest prompt between two compactions; rate = compactions per hour of "
+          f"the session's own span in the window", file=out)
+    rows.sort(key=lambda r: -(r["comp_cost"] + r["floor_cost"]))
+    shown = 0
+    for r in rows:
+        if r["ncomp"] == 0 and r["total"] < 1_000_000:
+            continue
+        thrash = "THRASH" if (r["ncomp"] >= 2 and r["rate"] >= 1.0 and r["n"] >= min_req) else ""
+        print(f"  {r['mach']:13} {r['sid']:8} req={r['n']:5d} span={r['span']:5.1f}h "
+              f"comp={r['ncomp']:3d} rate={r['rate']:4.2f}/h "
+              f"comp_cost={r['comp_cost']:9d} floor={r['floor']:7d} floor_cost={r['floor_cost']:10d} "
+              f"total={r['total']:10d} {thrash}", file=out)
+        shown += 1
+        if shown >= 40:
+            print("  ... (truncated at 40 rows)", file=out)
+            break
+    n_thrash = sum(1 for r in rows if r["ncomp"] >= 2 and r["rate"] >= 1.0 and r["n"] >= min_req)
+    tot_comp = sum(r["comp_cost"] for r in rows)
+    tot_floor = sum(r["floor_cost"] for r in rows)
+    print(f"TOTAL compactions={sum(r['ncomp'] for r in rows)} sessions_thrashing={n_thrash} "
+          f"paid_by_compactions={tot_comp} paid_by_floors={tot_floor} "
+          f"share_of_window_prompt={100.0 * (tot_comp + tot_floor) / max(1, sum(r['total'] for r in rows)):.1f}%",
+          file=out)
+
+
 def _write(d, name, obj, sse=False):
     with open(os.path.join(d, name), "w", encoding="utf-8") as f:
         if sse:
@@ -220,6 +309,27 @@ def self_test():
         assert "wrong-lane" not in agg and agg["native-x"]["out"] == 50, dict(agg)
         assert agg["native-x"]["idle"] == 1
         assert den["native-x"]["n"] == 3 and den["native-x"]["out"] == 60, dict(den)
+
+        # --per-session: two compactions in 40 min, the floor they install paid on
+        # every request until the next one. Prompts are cr+in from the response.
+        req(4, "2026-11-05T12-00-00", "cccccccc", [u("hello"), a, u(instr)])
+        req(5, "2026-11-05T12-10-00", "cccccccc", [u("hello")])
+        req(6, "2026-11-05T12-20-00", "cccccccc", [u("hello")])
+        req(7, "2026-11-05T12-30-00", "cccccccc", [u("hello"), a, u(instr)])
+        req(8, "2026-11-05T12-40-00", "cccccccc", [u("hello")])
+        resp(4, "2026-11-05T12-00-04", "native-x", 990, 50)   # prompt 1000
+        resp(5, "2026-11-05T12-10-04", "native-x", 390, 5)    # prompt 400
+        resp(6, "2026-11-05T12-20-04", "native-x", 590, 5)    # prompt 600
+        resp(7, "2026-11-05T12-30-04", "native-x", 990, 50)   # prompt 1000
+        resp(8, "2026-11-05T12-40-04", "native-x", 490, 5)    # prompt 500
+        import io
+        buf = io.StringIO()
+        per_session(d, "2026-11-05T12-00-00", "2026-11-05T13-00-00", min_req=3, out=buf)
+        txt = buf.getvalue()
+        assert "sessions_thrashing=1" in txt, txt
+        assert "paid_by_compactions=2100" in txt, txt      # (1000+50) x 2
+        assert "paid_by_floors=1300" in txt, txt           # 400x2 + 500x1
+        assert "cccccccc" in txt and "THRASH" in txt, txt
     print("self-test OK")
 
 
@@ -229,6 +339,9 @@ def main():
     ap.add_argument("since", nargs="?", help="capture timestamp, e.g. 2026-11-05T08-00-00")
     ap.add_argument("until", nargs="?")
     ap.add_argument("--denominator", action="store_true", help="also total every request of the window per served lane")
+    ap.add_argument("--per-session", action="store_true",
+                    help="per session: compaction rate, what each compaction pays, and the floor it re-installs")
+    ap.add_argument("--min-req", type=int, default=30, help="requests a session needs before it can be flagged THRASH")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test:
@@ -236,6 +349,9 @@ def main():
         return
     if not (args.captures and args.since and args.until):
         ap.error("captures, since and until are required")
+    if args.per_session:
+        per_session(args.captures, args.since, args.until, args.min_req)
+        return
     census(args.captures, args.since, args.until, args.denominator)
 
 
