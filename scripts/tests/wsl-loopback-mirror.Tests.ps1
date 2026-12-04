@@ -36,6 +36,21 @@
     a real container, and the listener rows are INJECTED -- "is the mirror
     there" is then a fact about the fixture, not about the host. Pure ASCII on
     purpose.
+
+    THE ENTRY POINT HAS ITS OWN PROCESS. Dot-sourcing exercises the functions
+    and skips the entry point, so a dot-sourced suite is blind to it: measured
+    on the reviewed head (71d435fb), the entry point NEUTRALISED left the suite
+    19/19 green on both interpreters. The Describe "the script run as a CHILD
+    process" therefore runs the script as a child (`-File`, the production
+    shape) under the SAME interpreter as the suite.
+
+    THE WRITE CONTRACT IS AN ALLOW-LIST, NOT A NEGATION. The first version
+    pinned "never writes outside the config path" by refusing `Remove-Item` --
+    a title stronger than its two assertions, and false on its own terms:
+    `-Apply` DOES write two siblings of the config (a transient temp file and
+    the backup). What is true is narrower and is now what is pinned: every
+    write-capable call in the script is one of four enumerated statements, and
+    each targets the config path or one of its two named siblings.
 #>
 
 BeforeAll {
@@ -257,12 +272,34 @@ Describe 'Set-WslLocalhostForwarding -Apply -- the write, and its backup' {
         ($bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) | Should -Be $false
     }
 
-    It 'is idempotent on a second apply: the file does not move' {
+    It 'leaves exactly the config and ONE backup next to it, the backup named beside the config' {
+        $path = New-ConfigFixture -Name 'apply-siblings' -Lines @('[wsl2]', 'memory=24GB')
+        $dir = Split-Path -Parent $path
+        $write = Set-WslLocalhostForwarding -Path $path -Apply
+        $write.Backup | Should -Match ('^{0}\.bak-\d{{8}}-\d{{6}}$' -f [regex]::Escape($path))
+        $names = @(Get-ChildItem -LiteralPath $dir -Force | ForEach-Object { $_.Name })
+        $names.Count | Should -Be 2
+        $names | Should -Contain '.wslconfig'
+    }
+
+    It 'is idempotent on a second apply: nothing is written, the file does not move' {
+        # The title used to claim "the file does not move" while the code
+        # rewrote it and took a second backup of an unchanged file (found while
+        # pinning the sibling set, review #1419). What is pinned now is the
+        # claim itself: no backup, no new write, the stamp unchanged.
         $path = New-ConfigFixture -Name 'apply-twice' -Lines @('[wsl2]', 'memory=24GB')
+        $dir = Split-Path -Parent $path
         $first = Set-WslLocalhostForwarding -Path $path -Apply
+        $stamp = (Get-Item -LiteralPath $path).LastWriteTimeUtc
+        # the backup name has a one-second resolution: without this pause a
+        # regression would overwrite the first backup and hide behind the count
+        Start-Sleep -Milliseconds 1100
         $second = Set-WslLocalhostForwarding -Path $path -Apply
         $second.Changed | Should -Be $false
+        $second.Backup | Should -BeNullOrEmpty
         [System.IO.File]::ReadAllText($path) | Should -Be $first.VariantText
+        (Get-Item -LiteralPath $path).LastWriteTimeUtc | Should -Be $stamp
+        @(Get-ChildItem -LiteralPath $dir -Force).Count | Should -Be 2
     }
 
     It 'leaves no temporary file behind' {
@@ -270,6 +307,91 @@ Describe 'Set-WslLocalhostForwarding -Apply -- the write, and its backup' {
         Set-WslLocalhostForwarding -Path $path -Apply | Out-Null
         $leftovers = @(Get-ChildItem -LiteralPath (Split-Path -Parent $path) -Filter '*.tmp-*' -ErrorAction SilentlyContinue)
         $leftovers.Count | Should -Be 0
+    }
+}
+
+Describe 'the script run as a CHILD process (-File) -- the entry point, end to end' {
+
+    # Dot-sourcing exercises the functions and skips the entry point; measured
+    # on the reviewed head (71d435fb), the entry point neutralised
+    # (`if ($false)`) left the suite 19/19 green on BOTH interpreters. So the
+    # entry point gets its own process, in the PRODUCTION shape (no
+    # -ListenRows): the child reads the host's TCP table, as the watchdog does.
+    # Nothing below asserts on what it finds there -- only on the report's
+    # shape and on the directory -- so no listener is needed.
+    #
+    # Same interpreter as the suite: the 5.1 lane gets a 5.1 child, the pwsh 7
+    # lane a 7. The config path is always an explicit TestDrive path: the
+    # default (%USERPROFILE%\.wslconfig) is never touched by a test.
+    BeforeAll {
+        $script:ChildExe = (Get-Process -Id $PID).Path
+        $script:ChildScript = (Resolve-Path -LiteralPath $script:ScriptPath).ProviderPath
+
+        function script:Invoke-MirrorChild {
+            param(
+                [string]$ConfigPath,
+                [switch]$Apply
+            )
+            $childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script:ChildScript, '-ConfigPath', $ConfigPath)
+            if ($Apply) { $childArgs += '-Apply' }
+            $out = & $script:ChildExe @childArgs 2>&1 | Out-String
+            return [pscustomobject]@{ Out = $out; Code = $LASTEXITCODE }
+        }
+
+        function script:Get-DirNames {
+            param([string]$Dir)
+            return @(Get-ChildItem -LiteralPath $Dir -Force | ForEach-Object { $_.Name })
+        }
+    }
+
+    It 'dry-run: exits 0, prints the report, and writes nothing at all' {
+        $dir = Join-Path $TestDrive ('child-dry-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $path = Join-Path $dir '.wslconfig'
+        $run = Invoke-MirrorChild -ConfigPath $path
+        $run.Code | Should -Be 0 -Because 'the child must complete, not crash'
+        $run.Out | Should -Match '(?m)^port 3000 -- listeners:'
+        $run.Out | Should -Match ('config {0} -- existed: False -- applied: False -- changed: True' -f [regex]::Escape($path))
+        $run.Out | Should -Match 'dry-run: nothing was written; pass -Apply to write the variant'
+        $run.Out | Should -Match '(?m)^\s+\| localhostForwarding=false'
+        (Test-Path -LiteralPath $path) | Should -Be $false
+        @(Get-DirNames -Dir $dir).Count | Should -Be 0
+    }
+
+    It '-Apply: exits 0, writes the config and its backup, and leaves nothing else in the directory' {
+        $path = New-ConfigFixture -Name 'child-apply' -Lines @('[wsl2]', 'memory=24GB')
+        $dir = Split-Path -Parent $path
+        $original = [System.IO.File]::ReadAllText($path)
+        $run = Invoke-MirrorChild -ConfigPath $path -Apply
+        $run.Code | Should -Be 0 -Because 'the child must complete, not crash'
+        $run.Out | Should -Match ('config {0} -- existed: True -- applied: True -- changed: True' -f [regex]::Escape($path))
+        $run.Out | Should -Match ('backup: {0}\.bak-\d{{8}}-\d{{6}}' -f [regex]::Escape($path))
+        $run.Out | Should -Not -Match 'dry-run: nothing was written'
+        $text = [System.IO.File]::ReadAllText($path)
+        $text | Should -Match '(?m)^localhostForwarding=false$'
+        $text | Should -Match '(?m)^memory=24GB$'
+        $names = @(Get-DirNames -Dir $dir)
+        $names.Count | Should -Be 2
+        $others = @($names | Where-Object { $_ -ne '.wslconfig' })
+        $others.Count | Should -Be 1
+        $others[0] | Should -Match '^\.wslconfig\.bak-\d{8}-\d{6}$'
+        [System.IO.File]::ReadAllText((Join-Path $dir $others[0])) | Should -Be $original
+    }
+
+    It 'a second -Apply: exits 0, writes nothing -- no new backup, the file does not move' {
+        $path = New-ConfigFixture -Name 'child-twice' -Lines @('[wsl2]', 'memory=24GB')
+        $dir = Split-Path -Parent $path
+        $first = Invoke-MirrorChild -ConfigPath $path -Apply
+        $first.Code | Should -Be 0
+        $stamp = (Get-Item -LiteralPath $path).LastWriteTimeUtc
+        Start-Sleep -Milliseconds 1100
+        $second = Invoke-MirrorChild -ConfigPath $path -Apply
+        $second.Code | Should -Be 0
+        $second.Out | Should -Match ('config {0} -- existed: True -- applied: True -- changed: False' -f [regex]::Escape($path))
+        $second.Out | Should -Not -Match 'backup:'
+        $second.Out | Should -Match 'already applied: the file already holds the variant'
+        (Get-Item -LiteralPath $path).LastWriteTimeUtc | Should -Be $stamp
+        @(Get-DirNames -Dir $dir).Count | Should -Be 2
     }
 }
 
@@ -289,6 +411,12 @@ Describe 'the script performs NO window -- the contract, pinned on its own text'
             }
             return ($out -join "`n")
         }
+
+        # Every call that can put bytes on the disk: the file cmdlets, the
+        # transcripts and the .NET file/directory methods. `Write-Output` and
+        # `New-Object` are NOT write sites (they touch no path), and neither is
+        # `ReadAll*`.
+        $script:WriteCapable = '(?i)\b(Remove-Item|Set-Item|Set-Content|Add-Content|Clear-Content|Out-File|New-Item|Copy-Item|Move-Item|Rename-Item|Export-\w+|Start-Transcript)\b|\[System\.IO\.(File|Directory)\]::(Write\w+|Append\w+|Create\w*|Copy\w*|Move\w*|Delete\w*|Replace\w*)'
     }
 
     It 'never runs a WSL or a Docker command' {
@@ -298,9 +426,56 @@ Describe 'the script performs NO window -- the contract, pinned on its own text'
         $code | Should -Not -Match '(?i)\bdocker\s+(restart|stop|start|rm|compose)\b'
     }
 
-    It 'never writes outside the config path it is given' {
+    It 'never deletes, never evaluates a string as code' {
+        # The two assertions the old "never writes outside the config path"
+        # pin carried; they are true, but they were NOT what its title said.
         $code = Get-ScriptCodeOnly -Text (Get-Content -LiteralPath $script:ScriptPath -Raw)
         $code | Should -Not -Match 'Remove-Item'
         $code | Should -Not -Match 'Invoke-Expression'
+    }
+
+    It 'writes only at four enumerated sites, each to the config path or its two named siblings' {
+        # The truth about `-Apply`: it DOES write two siblings of the config
+        # (a transient temp file, then the backup). What must never happen is
+        # a FIFTH kind of write, anywhere. So the contract is an ALLOW-LIST of
+        # the write-capable lines, compared literally: a new write site turns
+        # this pin red until someone updates the list ON PURPOSE.
+        $code = Get-ScriptCodeOnly -Text (Get-Content -LiteralPath $script:ScriptPath -Raw)
+        $sites = @(($code -split "`n") | Where-Object { $_ -match $script:WriteCapable } | ForEach-Object { $_.Trim() })
+        $expected = @(
+            'if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }',
+            '[System.IO.File]::Copy($Path, $backup, $true)',
+            '[System.IO.File]::WriteAllText($tmp, $variant, $utf8)',
+            'Move-Item -LiteralPath $tmp -Destination $Path -Force'
+        )
+        $sites.Count | Should -Be $expected.Count -Because 'a fifth write site is exactly what this pin exists to catch'
+        for ($i = 0; $i -lt $expected.Count; $i++) {
+            $sites[$i] | Should -Be $expected[$i]
+        }
+    }
+
+    It 'names its two siblings: a transient tmp and a timestamped backup, both beside the config' {
+        # The sibling NAMES are part of the contract (the backup is what the
+        # rollback uses). A temp written anywhere else -- another directory, a
+        # fixed name -- would still pass the behavioural pins, so the names are
+        # pinned on the text.
+        $code = Get-ScriptCodeOnly -Text (Get-Content -LiteralPath $script:ScriptPath -Raw)
+        $code | Should -Match '(?m)^\s*\$backup = "\{0\}\.bak-\{1\}" -f \$Path,'
+        $code | Should -Match '(?m)^\s*\$tmp = "\{0\}\.tmp-\{1\}" -f \$Path,'
+    }
+
+    It 'no variable collides with a param() name (the #338 shape)' {
+        # A script-level variable that shadows a parameter silently changes the
+        # parameter's meaning (PR #338: a $detach variable and a [switch]$Detach
+        # parameter, 100% of real calls exited 4). The script under test has no
+        # such collision, and the pin says so.
+        $code = Get-ScriptCodeOnly -Text (Get-Content -LiteralPath $script:ScriptPath -Raw)
+        $assigned = @()
+        foreach ($l in ($code -split "`n")) {
+            if ($l -match '^\s*\$(?<n>[A-Za-z_]\w*)\s*=') { $assigned += $Matches['n'].ToLowerInvariant() }
+        }
+        foreach ($p in @('port', 'configpath', 'apply', 'listenrows')) {
+            $assigned | Should -Not -Contain $p
+        }
     }
 }

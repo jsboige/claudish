@@ -25,7 +25,11 @@
         container command -- the VM-restart window belongs to the seat's
         Maintenance runbook, not to a script;
       * it never touches a container, an image or an engine;
-      * the DEFAULT is a dry-run that WRITES NOTHING.
+      * the DEFAULT is a dry-run that WRITES NOTHING;
+      * under -Apply it writes the config path it is given and NOTHING ELSE,
+        except the two siblings that write needs: a transient `<name>.tmp-<8
+        hex>` and the backup `<name>.bak-<timestamp>`. An apply that would
+        change nothing writes nothing at all.
 
 .PARAMETER Port
     The published port to inspect (default 3000, the claudish sidecar port).
@@ -35,7 +39,8 @@
     Default: `%USERPROFILE%\.wslconfig`.
 
 .PARAMETER Apply
-    Write the variant. Without it, the script only previews it.
+    Write the variant. Without it, the script only previews it. An apply that
+    finds the variant already in the file writes nothing -- no file, no backup.
 
 .PARAMETER ListenRows
     Inject listener rows instead of reading the host's TCP table. Each row is a
@@ -240,8 +245,12 @@ function Set-WslLocalhostForwarding {
         The dry-run WRITES NOTHING (a pinned property). With `-Apply`, the
         variant is written to a temporary file in the same directory and moved
         over the target, and the previous content is kept next to it as
-        `<name>.bak-<timestamp>`. The WSL VM is NOT restarted: the setting is
-        read only when the VM starts, so an applied variant stays inert until
+        `<name>.bak-<timestamp>`. An apply that finds the file ALREADY holding
+        the variant writes NOTHING -- not the file, not a backup: a no-op apply
+        leaves the directory exactly as it found it (the backup name carries a
+        one-second resolution, so a repeated apply would otherwise pile up
+        copies of an unchanged file). The WSL VM is NOT restarted: the setting
+        is read only when the VM starts, so an applied variant stays inert until
         the seat's Maintenance window.
     #>
     [CmdletBinding()]
@@ -258,7 +267,8 @@ function Set-WslLocalhostForwarding {
     $variant = Get-WslConfigVariant -Text $original -LineEnding $lineEnding
 
     $backup = ''
-    if ($Apply) {
+    $changed = ($original -ne $variant)
+    if ($Apply -and $changed) {
         $dir = Split-Path -Parent $Path
         if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
         if ($existed) {
@@ -280,7 +290,7 @@ function Set-WslLocalhostForwarding {
         Backup        = $backup
         OriginalText  = $original
         VariantText   = $variant
-        Changed       = ($original -ne $variant)
+        Changed       = $changed
     }
 }
 
@@ -305,6 +315,9 @@ if ($MyInvocation.InvocationName -ne '.') {
         Write-Output "  (dry-run: nothing was written; pass -Apply to write the variant)"
     }
     else {
+        if (-not $write.Changed) {
+            Write-Output "  (already applied: the file already holds the variant -- nothing written, no backup taken)"
+        }
         Write-Output "  the setting is INERT until the WSL VM restarts: it is read at VM start only."
         Write-Output "  the VM-restart window belongs to the seat's Maintenance runbook; this script performs none of it."
     }
