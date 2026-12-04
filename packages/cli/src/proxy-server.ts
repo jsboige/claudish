@@ -207,6 +207,58 @@ class RoutingError extends Error {
   }
 }
 
+// #1405 — a RELAY seat that answers locally (its forward fell through, or the
+// relay is AUTONOMOUS because the hub looked unreachable) holds no credential
+// for a hub-only model BY DESIGN. There, the missing-credential RoutingError is
+// a fact about WHICH PIPELINE answered, not about the client's request: the
+// terminal 400 (bbb448f6) tells the caller its request is invalid, and no
+// Anthropic SDK retries a 400. Answer 503 + retry-after so the client retries
+// against a hub that answers. The 400 stays on a plain seat (no relay
+// configured), and for every OTHER no-route reason even on a relay.
+//
+// The class matched is exactly the router's own words (`providers/routing-rules.ts`):
+//   No credentialed providers in chain for "<model>" (tried: ...)
+// The explicit-provider variant (`Explicit model "..." could not be routed`)
+// stays terminal everywhere, relay included: an operator named a provider this
+// seat was asked to serve, which is a wiring fact the 400 should surface.
+//
+// Kill switch CLAUDISH_RELAY_LOCAL_REFUSAL_503, read per request like every
+// other switch here: unset = the 503 is ON; "0" = the pre-#1405 terminal 400.
+const RELAY_LOCAL_REFUSAL_RETRY_AFTER_SEC = 30;
+const MISSING_CREDENTIAL_REASON = 'No credentialed providers in chain for "';
+
+function relayLocalRefusalEnabled(): boolean {
+  return (process.env.CLAUDISH_RELAY_LOCAL_REFUSAL_503 || "").trim() !== "0";
+}
+
+/**
+ * Decides the #1405 relay-local refusal and builds its message. Returns null
+ * (caller keeps its existing mapping) unless a relay is configured, the switch
+ * is on, and the failure is the missing-credential class. The message names the
+ * model and WHY this seat answered locally, and it deliberately carries no
+ * quota-class word (quota, rate limit, exhausted, credit, billing, plan): a
+ * relayed 5xx that spoke budget vocabulary would read as a wall somewhere up
+ * the chain.
+ */
+function relayLocalRefusal(
+  relay: RelayState | undefined,
+  err: RoutingError
+): { message: string; model: string; mode: string; retryAfterSec: number } | null {
+  if (!relay?.upstream || !relayLocalRefusalEnabled()) return null;
+  if (!err.message.includes(MISSING_CREDENTIAL_REASON)) return null;
+  const model = /No credentialed providers in chain for "([^"]+)"/.exec(err.message)?.[1] ?? "this model";
+  const mode = relay.alive
+    ? "forward-fell-through"
+    : "autonomous";
+  const why = relay.alive
+    ? "the forward to the hub fell through"
+    : "the relay is AUTONOMOUS and its upstream looks unreachable";
+  const message =
+    `Relay seat answered "${model}" locally because ${why}, and this seat holds no credential for it. ` +
+    `Retry shortly and the hub will serve it. Routing detail: ${err.message}`;
+  return { message, model, mode, retryAfterSec: RELAY_LOCAL_REFUSAL_RETRY_AFTER_SEC };
+}
+
 /**
  * Intercept WebSearch/WebFetch tool calls and execute them via SearXNG instead
  * of forwarding to the provider. Returns a streaming response with SearXNG results.
@@ -3533,6 +3585,18 @@ export async function createProxyServer(
       // client shows the real reason (e.g. missing key) instead of looping on
       // "API error · Retrying". Other errors stay 500. (bbb448f6.)
       if (e instanceof RoutingError) {
+        // #1405 — a relay seat answering locally has no credential for a
+        // hub-only model by design; a terminal 400 is the wrong status there.
+        // Answer 503 + retry-after so the client retries against the hub.
+        const refusal = relayLocalRefusal(options.relay, e);
+        if (refusal) {
+          logStderr(
+            `[Route] relay local refusal -> 503 for "${refusal.model}" (${refusal.mode}): ${e.message}`
+          );
+          return c.json(wrapAnthropicError(503, refusal.message, "overloaded_error"), 503, {
+            "retry-after": String(refusal.retryAfterSec),
+          });
+        }
         return c.json(wrapAnthropicError(400, e.message, "invalid_request_error"), 400);
       }
       // logStderr, NOT log: log() is file-only and a no-op unless --debug, and a
@@ -3801,6 +3865,21 @@ export async function createProxyServer(
       // wire shape this ingress speaks — this route resolves through the same
       // getHandlerForRequest, so the missing-credential throw reaches it too.
       if (e instanceof RoutingError) {
+        // #1405 — same relay-local exception as /v1/messages: a relay seat that
+        // answered locally holds no credential for a hub-only model by design,
+        // so it refuses 503 + retry-after (the client retries) instead of the
+        // terminal 400 a plain seat still earns.
+        const refusal = relayLocalRefusal(options.relay, e);
+        if (refusal) {
+          logStderr(
+            `[Route] relay local refusal -> 503 for "${refusal.model}" (${refusal.mode}): ${e.message}`
+          );
+          return c.json(
+            { error: { message: refusal.message, type: "overloaded_error", code: null } },
+            503,
+            { "retry-after": String(refusal.retryAfterSec) }
+          );
+        }
         return c.json(
           { error: { message: e.message, type: "invalid_request_error", code: null } },
           400

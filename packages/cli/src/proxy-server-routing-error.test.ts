@@ -70,6 +70,10 @@ const PROVIDER_ENV_KEYS = [
   // 4 of 12 red on ai-01, green on a machine with no such `.env` — which is
   // exactly the "dev box must behave like a bare CI runner" goal above.
   "CLAUDISH_PROXY_KEY", "CLAUDISH_PROXY_KEY_PREVIOUS",
+  // #1405 — the relay-local refusal switch. Unset = the new 503 behaviour (a
+  // bare relay seat sandbox needs the same determinism as the credential vars:
+  // a host that exports "0" must not silently turn the new tests green).
+  "CLAUDISH_RELAY_LOCAL_REFUSAL_503",
 ];
 const savedEnv: Record<string, string | undefined> = {};
 
@@ -110,11 +114,34 @@ async function spin(): Promise<number> {
   return port;
 }
 
+// #1405 — a RELAY seat. `alive: false` is the AUTONOMOUS shape the issue comment
+// measured on po-2028: the forward branch is skipped entirely, so the request
+// reaches the LOCAL pipeline with no egress at all (the file-level guard above
+// would flag any attempt to reach `upstream`). A NOMINAL forward is exercised by
+// relay.test.ts, not here.
+async function spinRelay(alive: boolean): Promise<number> {
+  const port = nextPort();
+  activeProxy = await createProxyServer(port, undefined, undefined, false, undefined, undefined, {
+    quiet: true,
+    relay: {
+      upstream: "http://127.0.0.1:9",
+      compress: false,
+      alive,
+      consecutiveFail: alive ? 0 : 2,
+      consecutiveOk: alive ? 1 : 0,
+      lastFlipAt: Date.now(),
+      headerWaiters: new Set(),
+      selfLoop: false,
+    },
+  });
+  return port;
+}
+
 async function ask(
   port: number,
   model: string,
   route = "/v1/messages"
-): Promise<{ status: number; raw: any }> {
+): Promise<{ status: number; raw: any; headers: Headers }> {
   const res = await fetch(`http://127.0.0.1:${port}${route}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -127,7 +154,27 @@ async function ask(
   });
   let raw: any;
   try { raw = await res.json(); } catch { raw = null; }
-  return { status: res.status, raw };
+  return { status: res.status, raw, headers: res.headers };
+}
+
+// OpenAI ingress shape for #1405 test D — same pipeline, translated wire.
+async function askOpenAI(
+  port: number,
+  model: string
+): Promise<{ status: number; raw: any; headers: Headers }> {
+  const res = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model,
+      max_tokens: 16,
+      stream: false,
+      messages: [{ role: "user", content: "hi" }],
+    }),
+  });
+  let raw: any;
+  try { raw = await res.json(); } catch { raw = null; }
+  return { status: res.status, raw, headers: res.headers };
 }
 
 // #593/#622 — no test in this file may depend on an outbound socket. Every
@@ -284,6 +331,69 @@ describe("S4-d lot A: RoutingError → terminal 400 (bbb448f6)", () => {
 
     expect(res.status).toBe(500);
     expect(raw?.error?.type).toBe("api_error");
+  });
+});
+
+// ---- #1405: a relay seat refuses a hub-only model with 503, not a 400 --------
+//
+// On a relay seat whose forward fell through or whose relay is AUTONOMOUS, the
+// LOCAL pipeline answers with no credential for a hub-only model — BY DESIGN.
+// The terminal 400 (bbb448f6) tells the caller its request is invalid and no
+// Anthropic SDK retries it; the seat should answer 503 + retry-after so the
+// client retries against the hub that can serve. The control that proves the
+// relay is the variable is the "bare name with no credentialed route" test
+// above: same config, no relay → still a terminal 400.
+describe("#1405 relay seat: a missing-credential routing failure is a retryable 503", () => {
+  const BARE = "totally-unknown-model-xyz-9f3a";
+  const relayOnlyRouting = { routing: { [BARE]: ["google@gemini-2.0-flash"] } };
+
+  test("RED PIN: AUTONOMOUS relay seat → 503 overloaded_error + retry-after naming the model and the mode", async () => {
+    writeConfig(relayOnlyRouting);
+    const port = await spinRelay(false);
+    const { status, raw, headers } = await ask(port, BARE);
+
+    expect(status).toBe(503);
+    expect(raw?.type).toBe("error");
+    expect(raw?.error?.type).toBe("overloaded_error");
+    expect(headers.get("retry-after")).toBeTruthy();
+    // Names the model AND why this seat answered locally (AUTONOMOUS), and the
+    // router's own reason is kept for an operator reading the body.
+    expect(raw?.error?.message).toContain(BARE);
+    expect(raw?.error?.message).toContain("AUTONOMOUS");
+    expect(raw?.error?.message).toContain("No credentialed providers in chain for");
+  });
+
+  test("an EXPLICIT provider@model with a missing credential stays a terminal 400 even on a relay seat", async () => {
+    // The #1405 class is the chain miss, not the explicit-provider miss: there
+    // an operator named a provider this seat was asked to serve, which is a
+    // wiring fact the actionable 400 should surface.
+    const port = await spinRelay(false);
+    const { status, raw } = await ask(port, "zai@gm-4.6");
+
+    expect(status).toBe(400);
+    expect(raw?.error?.type).toBe("invalid_request_error");
+    expect(raw?.error?.message).toContain("could not be routed");
+  });
+
+  test("the kill switch CLAUDISH_RELAY_LOCAL_REFUSAL_503=0 restores the pre-#1405 terminal 400", async () => {
+    process.env.CLAUDISH_RELAY_LOCAL_REFUSAL_503 = "0";
+    writeConfig(relayOnlyRouting);
+    const port = await spinRelay(false);
+    const { status, raw } = await ask(port, BARE);
+
+    expect(status).toBe(400);
+    expect(raw?.error?.type).toBe("invalid_request_error");
+  });
+
+  test("the OpenAI ingress carries the same 503 + retry-after, translated to its error shape", async () => {
+    writeConfig(relayOnlyRouting);
+    const port = await spinRelay(false);
+    const { status, raw, headers } = await askOpenAI(port, BARE);
+
+    expect(status).toBe(503);
+    expect(raw?.error?.type).toBe("overloaded_error");
+    expect(raw?.error?.message).toContain(BARE);
+    expect(headers.get("retry-after")).toBeTruthy();
   });
 });
 
