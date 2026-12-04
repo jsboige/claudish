@@ -80,12 +80,21 @@ if exist "%SHIM_DIR%\ps_out.txt" type "%SHIM_DIR%\ps_out.txt"
 exit /b 0
 
 :inspect
+echo %* | findstr /C:"com.docker.compose.project.working_dir" >nul
+if not errorlevel 1 goto :inspect_workingdir
 echo %* | findstr /C:"State.StartedAt" >nul
 if not errorlevel 1 goto :inspect_startedat
 if exist "%SHIM_DIR%\inspect_out.txt" (type "%SHIM_DIR%\inspect_out.txt") else (echo true)
 if not exist "%SHIM_DIR%\inspect_exit.txt" exit /b 0
 set /p IE=<"%SHIM_DIR%\inspect_exit.txt"
 exit /b %IE%
+
+:inspect_workingdir
+:: #1411 -- the live container's compose project label. A fixture file names
+:: it; NO file means an EMPTY label (a container compose did not create),
+:: which the guard reads as "nothing to compare" and leaves alone.
+if exist "%SHIM_DIR%\workingdir_out.txt" type "%SHIM_DIR%\workingdir_out.txt"
+exit /b 0
 
 :inspect_startedat
 :: StartedAt is read TWICE by the clock-free no-op verdict (before the verb,
@@ -186,7 +195,7 @@ exit /b %CE%
 
     function Reset-DrainFixture {
         Remove-Item -LiteralPath $script:CallsLog -Force -ErrorAction SilentlyContinue
-        foreach ($f in 'ps_out.txt', 'inspect_out.txt', 'inspect_exit.txt', 'compose_exit.txt', 'compose_stderr.txt', 'image_out.txt', 'port_out.txt', 'start_exit.txt', 'rm_exit.txt', 'restart_exit.txt', 'startedat_out.txt', 'startedat2_out.txt', 'startedat_used.flag') {
+        foreach ($f in 'ps_out.txt', 'inspect_out.txt', 'inspect_exit.txt', 'compose_exit.txt', 'compose_stderr.txt', 'image_out.txt', 'port_out.txt', 'start_exit.txt', 'rm_exit.txt', 'restart_exit.txt', 'startedat_out.txt', 'startedat2_out.txt', 'startedat_used.flag', 'workingdir_out.txt') {
             Remove-Item -LiteralPath (Join-Path $script:ShimDir $f) -Force -ErrorAction SilentlyContinue
         }
         Remove-Item -LiteralPath $script:TestLog -Force -ErrorAction SilentlyContinue
@@ -292,6 +301,101 @@ Describe 'Invoke-ClaudishDrainedRestart — -Recreate guards (#233)' {
         $calls | Should -Not -Match '(?m)^rm'
         $calls | Should -Not -Match '(?m)^compose'
         (Get-DrainLogText) | Should -Match 'only covers Created-state twins'
+    }
+}
+
+Describe 'Invoke-ClaudishDrainedRestart — the recreate targets the container''s compose project (#1411)' {
+    # The po-2026 shape, measured 03/12: the watchdog runs this script from one
+    # clone while the container was created from another. `docker compose up -d`
+    # is scoped to the directory it runs in, so the wrong one creates a SECOND
+    # project (no local override, no that-project .env) instead of replacing
+    # the running container — on that seat it would come back as a HUB with no
+    # captures. The #141/#716 guards compare cascade SETS, which match here.
+    It 'refuses when -ComposeDir is not the container''s compose project — both paths named, nothing stopped' {
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), "claudish-proxy running", (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'workingdir_out.txt'), "C:\dev\claudish", (New-Object System.Text.ASCIIEncoding))
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'wrong-dir' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile -ComposeDir 'D:\Dev\claudish'
+        $r | Should -BeFalse
+        $log = Get-DrainLogText
+        $log | Should -Match 'RECREATE REFUSED'
+        $log | Should -Match ([regex]::Escape("-ComposeDir 'D:\Dev\claudish'"))
+        $log | Should -Match ([regex]::Escape("com.docker.compose.project.working_dir = 'C:\dev\claudish'"))
+        $log | Should -Match 'SECOND compose project'
+        $log | Should -Match 'OUTCOME refused'
+        # Refused BEFORE the drain: no compose call ever left the shim.
+        Get-CallsText | Should -Not -Match '(?m)^compose'
+    }
+
+    It 'refuses the DEFAULT -ComposeDir when the container lives in another clone (the po-2026 shape)' {
+        # No -ComposeDir at all: the default is the clone this script sits in.
+        # The container names a different one — exactly the shape that would
+        # have recreated the seat from D: while it lives in C:.
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), "claudish-proxy running", (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'workingdir_out.txt'), 'C:\dev\claudish', (New-Object System.Text.ASCIIEncoding))
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'default-dir' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile
+        $r | Should -BeFalse
+        (Get-DrainLogText) | Should -Match 'RECREATE REFUSED'
+        Get-CallsText | Should -Not -Match '(?m)^compose'
+    }
+
+    It 'passes when -ComposeDir matches the label, case-insensitively and with a trailing separator' {
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), "claudish-proxy running", (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'workingdir_out.txt'), 'C:\dev\claudish', (New-Object System.Text.ASCIIEncoding))
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'right-dir' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile -ComposeDir 'c:\DEV\claudish\'
+        $r | Should -BeTrue
+        (Get-DrainLogText) | Should -Not -Match 'RECREATE REFUSED'
+        Get-CallsText | Should -Match '(?m)^compose'
+    }
+
+    It 'an EMPTY label (a container compose did not create) leaves the guard out of the way' {
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), "claudish-proxy running", (New-Object System.Text.ASCIIEncoding))
+        # No workingdir_out.txt: the shim answers an empty line, as docker does
+        # for a missing label.
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'no-label' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile -ComposeDir 'D:\Dev\claudish'
+        $r | Should -BeTrue -Because ((Get-DrainLogText) -replace "`n", ' | ')
+        (Get-DrainLogText) | Should -Not -Match 'RECREATE REFUSED'
+        Get-CallsText | Should -Match '(?m)^compose'
+    }
+
+    It 'the detached child is told the -ComposeDir — the forwarded argument list carries it' {
+        # A -ComposeDir that only lives in the parent's scope dies with it: the
+        # -Detach child re-binds its own defaults and would recreate from the
+        # clone the script sits in.
+        $parts = Get-DrainDetachForwardedArguments -ScriptPath 'C:\some where\claudish-drain.ps1' `
+            -Reason 'deploy' -ContainerName 'claudish-proxy' -ProxyUrl 'http://localhost:3000' `
+            -MaxWaitSec 600 -LogPath 'C:\home\drain.log' -ClaudishHome 'C:\home' `
+            -EnvFile 'C:\dev\claudish\.env' -ComposeDir 'C:\dev\claudish' -Recreate
+        $idx = [array]::IndexOf($parts, '-ComposeDir')
+        ($idx -ge 0) | Should -BeTrue -Because 'the child must re-bind the compose dir explicitly'
+        $parts[$idx + 1] | Should -Be 'C:\dev\claudish'
+    }
+
+    It 'the source pins the guard and the forwarding (mutation targets)' {
+        # M1: delete the label read or the comparison — the two refusal tests
+        # above go red (the recreate would pass). This pin additionally
+        # catches a guard that survives in name only: the label read replaced
+        # by a constant, or the comparison dropped while the refusal text
+        # stays.
+        # M2: drop -ComposeDir from the forwarded list or from the standalone
+        # call — the detached child silently falls back to its own default,
+        # and no fixture above can see it (the forwarding test binds the
+        # parameter directly; this pin covers the two call sites).
+        $lines = Get-Content -LiteralPath $script:DrainScript
+        $labelReads = @($lines | Where-Object { $_ -match 'docker inspect --format .*com\.docker\.compose\.project\.working_dir' })
+        $labelReads.Count | Should -Be 1 -Because 'one inspect, one label: a second read would be a different guard'
+        @($lines | Where-Object { $_ -match 'if \(\$effDir -ne \$contDir\)' }).Count | Should -Be 1
+        @($lines | Where-Object { $_ -match 'RECREATE REFUSED.*-ComposeDir' }).Count | Should -BeGreaterOrEqual 1
+        @($lines | Where-Object { $_ -match 'parts \+= @\(''-ComposeDir'', \$ComposeDir\)' }).Count | Should -Be 1 -Because 'the -Detach child re-binds its own defaults'
+        @($lines | Where-Object { $_ -match '-ComposeDir \$ComposeDir' }).Count | Should -Be 2 -Because 'the detach launch and the standalone call both carry it'
+
     }
 }
 

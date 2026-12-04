@@ -178,16 +178,19 @@ the cascades. Post-mortem: workspace dashboard 14:01Z (format of reference).
 | customEndpoints | `vllm-myia` (key rotated 06/09, fp only), `qwen-token-plan` | VERIFIED (config.json) |
 | Capture | on (outage trail) | VERIFIED |
 
-## po-2026 — SIDECAR (bypassed by its own client)
+## po-2026 — SIDECAR (relay seat; two clones, C: is the compose home)
 
 | Item | Value | Status |
 | --- | --- | --- |
-| Sidecar | `claudish-proxy`, `0.0.0.0:3000`, healthy, image pre-#159 (`role` absent from `/health`) | VERIFIED 23/09 (docker inspect + `/health`) |
-| Compose dir | **`C:\dev\claudish` — a second clone, not the dev tree `D:\Dev\claudish`**; the `.env` that governs the container lives there | VERIFIED 23/09 (container label `com.docker.compose.project.working_dir`) |
-| Upstream | `CLAUDISH_RELAY_UPSTREAM=http://192.168.0.46:3000` (po-2023, the pre-migration hub) in **both** the compose `.env` (mtime 26/07) **and** the live container env — the runbook's "repointed `.46`→`.50` by hand on 2026-09-13" never landed on this machine | VERIFIED 23/09 (file read + `docker inspect` env) |
-| Cascades | **0 armed by value** (`grep -cE 'CLAUDISH_FAILOVER_[A-Z0-9_]+=.+'` on container env = 0); `ROLE_MODELS` empty | VERIFIED 23/09 |
-| Client | `ANTHROPIC_BASE_URL=http://192.168.0.50:3000` **direct to hub** (settings.json + live process env) — the sidecar serves zero streams; the stale upstream is latent, not load-bearing | VERIFIED 23/09 (process env + `activeStreams=0`) |
-| Plan | repoint `.46`→`.50` at the next **planned drained recreate**, via `[PROPOSAL]` + single ACK (coordinator arbitration 22/09 23:36Z) — never as an isolated gesture on an unused container | DECLARED (coordinator dispatch) |
+| Sidecar | `claudish-proxy`, `0.0.0.0:3000`, healthy; `.Image` `ff9fea76ec1b…` (built 27/11 21:21:50Z), container born 27/11 21:39:02Z, `RestartCount` 0. A machine reboot restarted it at 04/12 00:25:06Z (`StartedAt`, `RestartCount` still 0) | VERIFIED 04/12 00:35Z (`docker inspect`) |
+| **Files the create actually reads** | **`C:\dev\claudish`**, not the dev tree `D:\Dev\claudish` (label `com.docker.compose.project.working_dir`). `config_files` = `C:\dev\claudish\docker-compose.yml` **+ `docker-compose.override.yml`** — the override exists **only in C:** (gitignored): `SEARXNG_URL` and the binds `C:\Users\jsboi\.claudish`→`/root/.claudish` (ro) and `C:\claudish-captures`→`/captures`. `environment_file` = `C:\dev\claudish\.env` (3 names: `CLAUDISH_RELAY_UPSTREAM`, `CLAUDISH_NO_ANTHROPIC`, `CLAUDISH_PROXY_KEY`; the dev clone's `.env` holds only `CLAUDISH_PROXY_KEY`) | VERIFIED 04/12 (container labels + both files read) |
+| **Recreate (the only correct form on this seat)** | `claudish-drain.ps1 -Recreate -EnvFile C:\dev\claudish\.env -ComposeDir C:\dev\claudish` — agent callers `-Detach` + poll `OUTCOME`. A recreate on the drain's DEFAULT compose dir (`D:\Dev\claudish`) would create a **second compose project** (no override, no `CLAUDISH_RELAY_UPSTREAM`) instead of replacing the container, i.e. the seat back as a HUB with no captures. `start-claudish-proxy.ps1` (repo root) is **not** this container's launcher — it is a bun wrapper on `:3000` that kills the port's owner; never run it here | VERIFIED 04/12 (script defaults + container label; since #1411 `-Recreate` refuses a `-ComposeDir` that differs from the label, and the standalone/`-Detach` form carries the parameter) |
+| Upstream | `CLAUDISH_RELAY_UPSTREAM=http://192.168.0.50:3000` (the migrated hub) — the 23/09 `.46` reading is superseded. `CLAUDISH_NO_ANTHROPIC=1` is still set (Q56 b withdrawal happens at a drained recreate) | VERIFIED 04/12 (container env, names the value of which is not a secret) |
+| Cascades | **0 armed by value** (`grep -cE '^CLAUDISH_FAILOVER_[A-Z0-9_]+=.+'` = 0); `ROLE_MODELS` empty. The #711 cascade dry-run is **posted, not applied**, suspended until Q92 arbitrates the Sol/Astra/Luna canon | VERIFIED 04/12 (container env, names only) |
+| **Machine attribution** | `CLAUDISH_MACHINE` is **EMPTY** in the container env ⇒ the relay sends **no** `X-Claudish-Machine` (#345), so the hub cannot attribute this seat at all (po-2025 measured 266 `machine=-` hits and zero `myia-po-2026` in its windows). Fix: `CLAUDISH_MACHINE=myia-po-2026` in `C:\dev\claudish\.env` at the next drained recreate — it also gates the `role@machine` `STEP_EXCLUDE` pieces | VERIFIED 04/12 (env by name; the #345 contract pinned in `relay.test.ts`) |
+| Capture | on: `C:\claudish-captures` → `/captures` (from the C:-only override) | VERIFIED 04/12 (override read) |
+| Client | `ANTHROPIC_BASE_URL=http://127.0.0.1:3000` — this relay (the 23/09 "direct to hub" reading is superseded: the relay serves live traffic — 70 AUTONOMOUS episodes / 140.2 h measured 03/12) | VERIFIED 04/12 (`settings.json`, base URL only) |
+| Plan | repoint/rotation gestures go through the drained recreate named above; cascade `apply` stays suspended until Q92. The key migration (Q92) writes `C:\dev\claudish\.env` — never a repo, dashboard or message body | DECLARED (coordinator file 20261203c) |
 
 ## po-2024 — SIDECAR (**harmonized** — standard container, #531 closed)
 
