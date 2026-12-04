@@ -25,6 +25,10 @@ METHOD (stated so the numbers are falsifiable)
     (`req-<pid>-<counter>-<ts>-<src>.json`) is fixed-width UTC, so its plain
     string order is time order. Window membership is decided on the NAME, so
     a file still being written is never half-read.
+    The bound is NORMALISED to that fixed-width shape before the compare
+    (`normalize_bound`): the colon-ISO habit (`2026-12-03T18:00:00Z`) sorts
+    AFTER the dashed capture form and would silently select the wrong window.
+    A bound that is not a capture timestamp is refused (exit 2), never guessed.
   * SLICE (the concurrency proxy): requests whose ts lands in the same
     `--slice-seconds` window are treated as concurrent. Default 60 s. This is
     a proxy for simultaneity, not simultaneity: arrival times are stamped to
@@ -37,6 +41,10 @@ METHOD (stated so the numbers are falsifiable)
     without a session key is not a session. A request without a `system` field
     is counted apart too (`without_system`): it has no system prompt to
     compare, and inside a group it would only collapse the prefix to zero.
+    Two counts must not be read as one: `unattributed` names requests
+    WITHOUT a session key (kept out of every group), while a cut labelled
+    `(no-machine)` holds ordinary attributed sessions whose envelope carries
+    no machine name.
   * GROUP PREFIX (the head-figure number): inside a slice and a group, the
     longest prefix shared by ALL attributed requests of that group - the one
     cache entry the whole concurrent set could share. It is MIN-BOUNDED: one
@@ -58,8 +66,11 @@ METHOD (stated so the numbers are falsifiable)
     reaches it; the session key sits inside the body too. Nothing is kept but
     the derived fields (and, for the sampled files, the canonical body).
   * CUTS: per (machine, model) - the cut of the 24/10 census, machine and
-    model read from the capture envelope - per machine over its models, and a
-    fleet row over every machine.
+    model read from the capture ENVELOPE HEAD (the first 2048 bytes of the
+    file), per machine over its models, and a fleet row over every machine.
+    The head is the whole rule: a capture whose envelope machine/model sits
+    past it is UNATTRIBUTED, and a body that carries its own `machine` key
+    never overrides the envelope's.
   * REPRESENTATIVE (`--representative`):
       `all`  - every request of the slice counts (the instant reading: the
                requests that were really in flight together);
@@ -91,13 +102,45 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
 REQ_RE = re.compile(r"^req-(\d+)-(\d+)-(\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d\d\dZ)-(.+)\.json$")
+# A window bound: the ISO habit (T18:00:00, T18:00:00.500, optional Z) and the
+# capture form (T18-00-00-000Z) are the same instant; both are normalised.
+BOUND_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})T(\d{2})[:-](\d{2})[:-](\d{2})(?:[-.](\d{1,3}))?Z?$")
+BOUND_FORMS = ("YYYY-MM-DDTHH:MM:SS[.mmm][Z] or the capture form "
+               "YYYY-MM-DDTHH-MM-SS[-mmm][Z]")
 MACHINE_RE = re.compile(r'"machine"\s*:\s*"([^"]*)"')
 MODEL_RE = re.compile(r'"model"\s*:\s*"([^"]*)"')
+ENVELOPE_HEAD_BYTES = 2048
 BODY_SAMPLE_RATE = 0.25
 DEFAULT_WORKERS = 8
 PROGRESS_EVERY = 30
-UNATTRIBUTED = "(unattributed)"
+# Label of a cut whose envelope carries no machine name. Deliberately NOT
+# "(unattributed)": on the live corpus (04/12 09Z) a row "(unattributed)
+# glm-5.3 | 174 reqs" sat beside the header "287 unattributed", and the two
+# numbers are different populations - the row's requests ARE sessions.
+NO_MACHINE = "(no-machine)"
 UNKNOWN_MODEL = "(unknown)"
+
+
+def normalize_bound(value):
+    """A window bound -> the fixed-width FILENAME ts form.
+
+    The window test is a plain string compare against the filename ts group,
+    so the bound has to wear the very same shape. It does not by habit: the
+    colon-ISO spelling (`2026-12-03T18:00:00Z`) sorts AFTER the dashed
+    capture form ('-' is 0x2D, ':' is 0x3A), which on a raw compare EXCLUDES
+    the whole lower-bound hour and INCLUDES the whole upper-bound hour, with
+    no error (measured 04/12 on a 4-file probe: 2 of 4 selected instead of
+    3 - both 18:xx files dropped, the 20:00 one admitted). Both spellings
+    are normalised here; anything else raises ValueError and the caller
+    exits 2 - a bound is never guessed.
+    """
+    m = BOUND_RE.match(value.strip())
+    if not m:
+        raise ValueError("window bound %r is not a capture timestamp; expected %s"
+                         % (value, BOUND_FORMS))
+    day, hh, mm, ss, ms = m.groups()
+    return "%sT%s-%s-%s-%sZ" % (day, hh, mm, ss, (ms or "0").ljust(3, "0"))
 
 
 def parse_ts(ts):
@@ -225,7 +268,8 @@ def read_capture(path, want_body):
     body = doc.get("body")
     if not isinstance(body, dict):
         body = {}
-    machine, model = envelope_fields(raw[:2048].decode("utf-8", "replace"))
+    machine, model = envelope_fields(
+        raw[:ENVELOPE_HEAD_BYTES].decode("utf-8", "replace"))
     return {
         "machine": machine,
         "model": model,
@@ -237,7 +281,13 @@ def read_capture(path, want_body):
 
 
 def enumerate_window(dirpath, since, until):
-    """[(name, ts)] of the req files of the window, oldest first."""
+    """[(name, ts)] of the req files of the window, oldest first.
+
+    Both bounds are normalised to the filename ts form first, so a caller
+    passing the colon-ISO spelling gets the window it named.
+    """
+    since = normalize_bound(since) if since else None
+    until = normalize_bound(until) if until else None
     picked = []
     for entry in os.scandir(dirpath):
         m = REQ_RE.match(entry.name)
@@ -255,7 +305,7 @@ def enumerate_window(dirpath, since, until):
 
 def labels_of(rec):
     """The three groups a record belongs to."""
-    machine = rec["machine"] or UNATTRIBUTED
+    machine = rec["machine"] or NO_MACHINE
     model = rec["model"] or UNKNOWN_MODEL
     return [("machine_model", machine, model), ("machine", machine, ""), ("fleet", "", "")]
 
@@ -501,8 +551,10 @@ def print_report(report):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--dir", required=True, help="capture dir (req-*.json)")
-    ap.add_argument("--since", default=None, help="filename ts lower bound (inclusive)")
-    ap.add_argument("--until", default=None, help="filename ts upper bound (exclusive)")
+    ap.add_argument("--since", default=None,
+                    help="filename ts lower bound (inclusive); %s" % BOUND_FORMS)
+    ap.add_argument("--until", default=None,
+                    help="filename ts upper bound (exclusive); same forms as --since")
     ap.add_argument("--slice-seconds", type=int, default=60,
                     help="concurrency slice width in seconds (default 60)")
     ap.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
@@ -522,6 +574,27 @@ def main(argv=None):
         return 2
     if args.workers < 1:
         print("--workers must be >= 1")
+        return 2
+    if not os.path.isdir(args.dir):
+        # A missing directory is a wrong invocation, not an instrument
+        # failure: exit 2 with a readable line, like payg-by-role.py, never
+        # a traceback.
+        print("--dir %s is not a directory (expected the capture dir of req-*.json)"
+              % args.dir)
+        return 2
+    try:
+        # Normalised here too, so the report prints the bound that was
+        # APPLIED and a malformed bound exits 2 before any file is read.
+        if args.since:
+            args.since = normalize_bound(args.since)
+        if args.until:
+            args.until = normalize_bound(args.until)
+    except ValueError as exc:
+        print(exc)
+        return 2
+    if args.since and args.until and args.since >= args.until:
+        print("--since must be earlier than --until (got %s -> %s)"
+              % (args.since, args.until))
         return 2
     report = run_census(args)
     if args.json_out:

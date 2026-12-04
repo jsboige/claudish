@@ -266,3 +266,226 @@ def test_percentiles_follow_the_census_index_convention():
     assert out["p10"] == 10 and out["p90"] == 40
     empty = pc.percentiles(pc.histogram([]))
     assert empty["n"] == 0 and empty["p50"] is None
+
+
+# ---------------------------------------------------------------------------
+# The pins the 04/12 review asked for (CHANGES-NEEDED on PR #1413, c.7404302896).
+# Each of the six survivors it reported was a definition of the BODY's own
+# figures that no test held: a mutant could change the reported number and
+# the suite stayed green.
+# ---------------------------------------------------------------------------
+
+
+def test_window_bound_is_normalised_to_the_filename_form():
+    # Guard: the window bound is compared as a RAW STRING against the
+    # filename ts group, so it must be normalised to that exact shape first.
+    # The colon-ISO habit sorts AFTER the dashed capture form ('-' 0x2D,
+    # ':' 0x3A) and would silently select the wrong window.
+    assert pc.normalize_bound("2026-12-03T18:00:00Z") == "2026-12-03T18-00-00-000Z"
+    assert pc.normalize_bound("2026-12-03T18:00:00") == "2026-12-03T18-00-00-000Z"
+    assert pc.normalize_bound("2026-12-03T18:00:00.500Z") == "2026-12-03T18-00-00-500Z"
+    assert pc.normalize_bound("2026-12-03T18-00-00-000Z") == "2026-12-03T18-00-00-000Z"
+    assert pc.normalize_bound("2026-12-03T18-00-00") == "2026-12-03T18-00-00-000Z"
+    # A bound that is not a capture timestamp is REFUSED, never guessed.
+    for bad in ("2026-12-03", "2026-12-03T18:00", "18:00:00", "not-a-time", ""):
+        try:
+            pc.normalize_bound(bad)
+        except ValueError:
+            continue
+        raise AssertionError("bound %r must be refused" % bad)
+
+
+def test_colon_form_bound_selects_the_same_window_as_the_capture_form():
+    # Guard: the two spellings of the same instant select the same files.
+    # On a raw compare the colon form drops the whole 18:xx hour (its ':'
+    # sorts after the capture form's '-') and ADMITS the upper-bound hour:
+    # 2 of 4 files instead of 3, with no error.
+    stamps = ("2026-12-03T18-00-30-000Z", "2026-12-03T18-30-00-000Z",
+              "2026-12-03T19-00-00-000Z", "2026-12-03T20-00-00-000Z")
+    files = [("req-1-%d-%s-direct.json" % (i, ts), b"{}")
+             for i, ts in enumerate(stamps, start=1)]
+    with tempfile.TemporaryDirectory() as td:
+        _write(td, files)
+        colon = [n for n, _ in pc.enumerate_window(
+            td, "2026-12-03T18:00:00Z", "2026-12-03T20:00:00Z")]
+        dashed = [n for n, _ in pc.enumerate_window(
+            td, "2026-12-03T18-00-00-000Z", "2026-12-03T20-00-00-000Z")]
+    assert colon == dashed, "the two spellings must select the same window"
+    assert len(colon) == 3, "18:00:30, 18:30 and 19:00 - 20:00 is excluded"
+
+
+def test_main_refuses_a_missing_dir_without_a_traceback():
+    # Guard: a wrong invocation is exit 2 with a readable line, like
+    # payg-by-role.py. A FileNotFoundError traceback reads as a broken
+    # instrument.
+    with tempfile.TemporaryDirectory() as td:
+        missing = os.path.join(td, "no-such-capture-dir")
+        rc = pc.main(["--dir", missing])
+    assert rc == 2, "a missing capture dir must exit 2, not raise"
+
+
+def test_main_refuses_a_malformed_bound_with_exit_2():
+    # Guard: a bound that is not a capture timestamp exits 2 with a
+    # message, BEFORE any file is read - it must never be silently
+    # interpreted as a raw string compare.
+    with tempfile.TemporaryDirectory() as td:
+        rc = pc.main(["--dir", td, "--since", "2026-12-03", "--until", "2026-12-04"])
+    assert rc == 2, "a malformed bound must exit 2"
+
+
+def test_sessions_counts_the_distinct_sessions_of_each_slice():
+    # Guard: `sessions` is the SUM of the DISTINCT sessions of each slice. A
+    # session that lives across two slices is counted in each slice it
+    # appears in; two sessions of one slice count two. Counting one session
+    # per slice would make the figure the number of slices - and the body's
+    # definition ("the sum of distinct sessions per slice") was a number no
+    # test held.
+    one = _capture("S1", "shared", ts="2026-12-03T22-00-00-000Z", counter=1)
+    one_bis = _capture("S1", "shared", ts="2026-12-03T22-10-00-000Z", counter=2)
+    two = _capture("S2", "shared", ts="2026-12-03T22-10-00-000Z", counter=3)
+    args = argparse.Namespace(
+        dir=None, since=None, until=None, slice_seconds=60, workers=2,
+        body_sample_rate=1.0, seed="pin", representative="all")
+    with tempfile.TemporaryDirectory() as td:
+        _write(td, [one, one_bis, two])
+        args.dir = td
+        report = pc.run_census(args)
+    fleet = [r for r in report["groups"] if r["group"]["kind"] == "fleet"][0]
+    assert fleet["requests"] == 3
+    assert fleet["sessions"] == 3, "1 distinct session in the first slice + 2 in the second"
+
+
+def test_a_request_without_system_is_counted_apart():
+    # Guard: a request without a `system` field has no system prompt to
+    # compare - it is counted apart (`without_system`), never mixed into the
+    # prefix population. The body reports "0 request without system", which
+    # is exactly what an always-true detector would also print.
+    name, raw = _capture("S1", "hello", ts="2026-12-03T22-00-00-000Z", counter=1)
+    doc = json.loads(raw.decode("utf-8"))
+    del doc["body"]["system"]
+    args = argparse.Namespace(
+        dir=None, since=None, until=None, slice_seconds=60, workers=2,
+        body_sample_rate=1.0, seed="pin", representative="all")
+    with tempfile.TemporaryDirectory() as td:
+        _write(td, [(name, json.dumps(doc).encode("utf-8"))])
+        args.dir = td
+        report = pc.run_census(args)
+    assert report["attributed"] == 1
+    assert report["without_system"] == 1, "the request without a system must be counted apart"
+
+
+def test_the_machine_model_row_exists():
+    # Guard: the (machine, model) cut is the cut of the 24/10 census and the
+    # body's conclusion rests on it ("the lever is per machine"). Dropping
+    # that row leaves the fleet and per-machine rows intact - the suite
+    # stayed green and the per-(machine, model) table silently vanished.
+    one = _capture("S1", "shared", ts="2026-12-03T22-00-00-000Z", counter=1)
+    args = argparse.Namespace(
+        dir=None, since=None, until=None, slice_seconds=60, workers=2,
+        body_sample_rate=1.0, seed="pin", representative="all")
+    with tempfile.TemporaryDirectory() as td:
+        _write(td, [one])
+        args.dir = td
+        report = pc.run_census(args)
+    kinds = {(r["group"]["kind"], r["group"]["machine"], r["group"]["model"])
+             for r in report["groups"]}
+    assert ("machine_model", "myia-po-2024", "claude-sonnet-5-5") in kinds, kinds
+    assert ("machine", "myia-po-2024", "") in kinds, kinds
+    assert ("fleet", "", "") in kinds, kinds
+
+
+def test_body_sample_rate_selects_in_both_directions():
+    # Guard: the body figures are SAMPLED, and the sample rate is a knob.
+    # A rate that kept every file or no file at all passed the suite; both
+    # directions are now held.
+    one = _capture("S1", "shared", ts="2026-12-03T22-00-00-000Z", counter=1)
+    two = _capture("S2", "shared", ts="2026-12-03T22-00-10-000Z", counter=2)
+    base = dict(since=None, until=None, slice_seconds=60, workers=2,
+                seed="pin", representative="all")
+    with tempfile.TemporaryDirectory() as td:
+        _write(td, [one, two])
+        keep_all = pc.run_census(argparse.Namespace(
+            dir=td, body_sample_rate=1.0, **base))
+        keep_none = pc.run_census(argparse.Namespace(
+            dir=td, body_sample_rate=0.0, **base))
+    fleet_all = [r for r in keep_all["groups"]
+                 if r["group"]["kind"] == "fleet"][0]
+    fleet_none = [r for r in keep_none["groups"]
+                  if r["group"]["kind"] == "fleet"][0]
+    assert fleet_all["body_pairs"] == 1, "rate 1.0 keeps the body of every file"
+    assert fleet_none["body_pairs"] == 0, "rate 0.0 keeps no body at all"
+    assert fleet_none["body_pairwise_prefix"]["n"] == 0
+
+
+def test_pairs_below_300_is_counted_exactly():
+    # Guard: the "<300 B" column is a count, and the body's share is derived
+    # from it. Halving the count left every test green.
+    one = _capture("S1", "x" * 1000, ts="2026-12-03T22-00-00-000Z", counter=1)
+    two = _capture("S2", "x" * 1000, ts="2026-12-03T22-00-10-000Z", counter=2)
+    three = _capture("S3", "y" * 1000, ts="2026-12-03T22-00-20-000Z", counter=3)
+    args = argparse.Namespace(
+        dir=None, since=None, until=None, slice_seconds=60, workers=2,
+        body_sample_rate=1.0, seed="pin", representative="all")
+    with tempfile.TemporaryDirectory() as td:
+        _write(td, [one, two, three])
+        args.dir = td
+        report = pc.run_census(args)
+    fleet = [r for r in report["groups"] if r["group"]["kind"] == "fleet"][0]
+    assert fleet["pairs"] == 3, "S1xS2, S1xS3, S2xS3"
+    assert fleet["pairs_below_300"] == 2, "only the S1xS2 pair shares 300 B or more"
+    assert abs(fleet["share_pairs_below_300"] - 2.0 / 3.0) < 0.01
+
+
+def test_envelope_is_read_from_the_head_only():
+    # Guard: the machine and the model are read from the capture ENVELOPE
+    # HEAD (the first 2048 bytes), not from anywhere in the file. A capture
+    # whose envelope fields sit past the head is UNATTRIBUTED, and a body
+    # carrying its own `machine` key never overrides the envelope's.
+    uid = json.dumps({"device_id": "d1", "account_uuid": "a1", "session_id": "S1"})
+    doc = {
+        "ts": "2026-12-03T22:00:00.000Z",
+        "note": "x" * 4000,
+        "machine": "myia-po-2024",
+        "model": "claude-sonnet-5-5",
+        "body": {"model": "claude-sonnet-5-5",
+                 "messages": [{"role": "user", "content": "turn one"}],
+                 "system": [{"type": "text", "text": "hello"}],
+                 "metadata": {"user_id": uid}},
+    }
+    name = "req-1-1-2026-12-03T22-00-00-000Z-direct.json"
+    with tempfile.TemporaryDirectory() as td:
+        _write(td, [(name, json.dumps(doc).encode("utf-8"))])
+        rec = pc.read_capture(os.path.join(td, name), False)
+    assert rec["machine"] == "", "the envelope fields are past the 2048-byte head"
+    assert rec["model"] == ""
+    assert rec["session"] == "S1", "the body is read in full"
+
+    del doc["note"]
+    doc["body"]["machine"] = "body-machine"
+    with tempfile.TemporaryDirectory() as td:
+        _write(td, [(name, json.dumps(doc).encode("utf-8"))])
+        rec = pc.read_capture(os.path.join(td, name), False)
+    assert rec["machine"] == "myia-po-2024", "the envelope wins over the body"
+
+
+def test_a_session_without_an_envelope_machine_is_not_the_unattributed_count():
+    # Guard: two different populations wore the same word. `unattributed`
+    # counts requests WITHOUT a session key (kept out of every group); a
+    # capture that has a session but no machine name in its envelope is an
+    # ordinary session, cut under `(no-machine)`. On the live corpus a row
+    # "(unattributed) glm-5.3 | 174 reqs" sat beside "287 unattributed".
+    name, raw = _capture("S1", "hello", machine="", ts="2026-12-03T22-00-00-000Z",
+                         counter=1)
+    args = argparse.Namespace(
+        dir=None, since=None, until=None, slice_seconds=60, workers=2,
+        body_sample_rate=1.0, seed="pin", representative="all")
+    with tempfile.TemporaryDirectory() as td:
+        _write(td, [(name, raw)])
+        args.dir = td
+        report = pc.run_census(args)
+    assert report["unattributed"] == 0, "the request HAS a session"
+    assert report["attributed"] == 1
+    machines = {r["group"]["machine"] for r in report["groups"]
+                if r["group"]["kind"] == "machine"}
+    assert machines == {"(no-machine)"}, machines
+    assert "(unattributed)" not in machines
