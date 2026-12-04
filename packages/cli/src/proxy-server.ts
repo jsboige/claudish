@@ -3336,6 +3336,26 @@ export async function createProxyServer(
         );
       }
 
+      // #1422 — a VALID JSON body with no `model` used to reach the cascade
+      // unchanged and die THERE: `requestedModel.toLowerCase()` threw a
+      // TypeError, the handler's catch mapped it to a 500, and two such 500s
+      // flip a NOMINAL sidecar to AUTONOMOUS (measured 04/12 07:50:06Z on
+      // po-2026 — `{}` is the natural minimal body of an auth probe, and a
+      // NOMINAL sidecar forwards BEFORE it serves, so the hub paid the 500
+      // too). A missing / non-string model is the CLIENT's error: terminal
+      // 400, never a throw, never a forward — the same placement as the
+      // body-shape guard above, which is the precedent for this shape. The
+      // wording is count_tokens' own and contains no word isQuotaExhaustion
+      // matches (the #296 / #412 doctrine). No SSE stream is open at this
+      // point, so there is nothing to close: the client gets the ordinary
+      // error envelope, not a half-open stream.
+      if (typeof body.model !== "string" || body.model.length === 0) {
+        return c.json(
+          wrapAnthropicError(400, "missing required field: model", "invalid_request_error"),
+          400
+        );
+      }
+
       // #306 — opt-in admission freeze, BEFORE the relay branch: the freeze
       // belongs to THIS container's restart, so a frozen admission must not
       // be forwarded either (a forward would die mid-body when the local

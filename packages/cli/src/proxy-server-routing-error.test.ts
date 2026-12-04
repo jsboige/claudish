@@ -260,13 +260,25 @@ describe("S4-d lot A: RoutingError → terminal 400 (bbb448f6)", () => {
 
   test("non-routing errors keep their 500 (handler error on a parseable body)", async () => {
     // #548: an unparseable body is now a terminal 400 (proxy-server-malformed-body
-    // .test.ts). `{}` parses but fails inside the handler — a genuine non-routing
-    // error, whose 500 mapping is deliberately unchanged.
+    // .test.ts). #1422: so is a PARSEABLE body with no usable `model` — and this
+    // test used to pin the 500 by posting `{}`, which WAS the crash (a model-less
+    // body reached the cascade and `requestedModel.toLowerCase()` threw). The pin
+    // now needs a body that passes admission and still throws OUTSIDE routing: a
+    // non-array `tools` reaches `(body.tools || []).map(...)` in the handler, a
+    // plain TypeError whose 500 mapping is deliberately unchanged (measured
+    // 2026-12-04: 500 api_error, "TypeError: (body.tools || []).map is not a
+    // function" — thrown before any credential check or upstream fetch).
     const port = await spin();
     const res = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: "{}",
+      body: JSON.stringify({
+        model: "claude-sonnet-5",
+        max_tokens: 16,
+        stream: false,
+        tools: "not-an-array",
+        messages: [{ role: "user", content: "hi" }],
+      }),
     });
     const raw: any = await res.json();
 
