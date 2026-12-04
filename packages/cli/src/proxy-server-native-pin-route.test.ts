@@ -29,6 +29,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { credentials } from "./auth/credentials/authority.js";
 import { createProxyServer } from "./proxy-server.js";
 import type { ProxyServer } from "./types.js";
 
@@ -91,6 +92,12 @@ beforeEach(() => {
     savedEnv[k] = process.env[k];
     delete process.env[k];
   }
+  // #1370 — the native credential authority is a singleton shared by every
+  // file of the group's ONE process, and the provider memoizes its resolution
+  // per INSTANCE. Invalidate at the START too: this file sets its own
+  // `ANTHROPIC_API_KEY` per test, and an empty memo left by a predecessor
+  // would make that key unreadable (the #1389 direction).
+  credentials.invalidate("native-anthropic");
   globalThis.fetch = (async (input: any, init: any) => {
     const url = typeof input === "string" ? input : String(input?.url ?? input?.href ?? "");
     if (url.includes("api.anthropic.com")) {
@@ -112,6 +119,14 @@ afterEach(async () => {
     if (savedEnv[k] === undefined) delete process.env[k];
     else process.env[k] = savedEnv[k];
   }
+  // #1370 — THE EXIT, and the load-bearing half for the group: the last test
+  // arms the memo with `test-native-key`, so without this call the singleton
+  // keeps signing with it long after the env was restored, and any later file
+  // that resolves the native credential with no key of its own inherits that
+  // key (measured: the ordered pair [this file, a keyless reader] is red
+  // without this line and green with it). Releasing here cannot affect
+  // production: only tests run under this hook.
+  credentials.invalidate("native-anthropic");
 });
 
 async function spin(
