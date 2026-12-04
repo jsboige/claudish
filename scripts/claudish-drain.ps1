@@ -1108,6 +1108,17 @@ function Invoke-ClaudishDrainedRestartImpl {
         # path is a refusal that names both. Paths are normalized (relative
         # resolved, trailing separators dropped) and compared
         # case-insensitively, as Windows path equality is.
+        #
+        # The template carries NO double quote, deliberately: Windows
+        # PowerShell 5.1 strips the embedded quotes when it hands a
+        # single-quoted argument to a native exe, so `{{index .Config.Labels
+        # "…"}}` reaches docker as `{{index .Config.Labels …}}` and dies with
+        # `function "com" not defined` (exit 64) — MEASURED on the live seat
+        # 04/12: the -Detach child (always powershell.exe) refused its first
+        # real recreate while the same line was green under pwsh 7 and green
+        # against the suite's docker shim (the shim matches on text, so it
+        # never saw the stripped argv). `{{json .Config.Labels}}` survives
+        # both interpreters (measured, exit 0 on 5.1.26100 and 7.6.10).
         $wdExit = 0
         $contComposeDir = ''
         $prevEapWd = $ErrorActionPreference
@@ -1117,9 +1128,22 @@ function Invoke-ClaudishDrainedRestartImpl {
             # that turns the .Trim() below into "method on a null-valued
             # expression" (a throw here would surface as OUTCOME exception,
             # not as the refusal this guard owes).
-            $wdLines = @(docker inspect --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' $Container 2>$null)
+            $wdLines = @(docker inspect --format '{{json .Config.Labels}}' $Container 2>$null)
             $wdExit = $LASTEXITCODE
-            if ($wdLines.Count -gt 0) { $contComposeDir = [string]$wdLines[0] }
+            if ($wdExit -eq 0 -and $wdLines.Count -gt 0) {
+                $labelJson = ([string]$wdLines[0]).Trim()
+                if (-not [string]::IsNullOrWhiteSpace($labelJson) -and $labelJson -ne 'null') {
+                    try {
+                        $labels = $labelJson | ConvertFrom-Json
+                        $wd = $labels.PSObject.Properties['com.docker.compose.project.working_dir']
+                        if ($null -ne $wd) { $contComposeDir = [string]$wd.Value }
+                    } catch {
+                        # Unparseable label block: the same "could not read"
+                        # verdict as a failed inspect — never a silent no-op.
+                        $wdExit = -1
+                    }
+                }
+            }
         } finally { $ErrorActionPreference = $prevEapWd }
         if ($wdExit -ne 0) {
             Write-DrainLog "RECREATE REFUSED ($Reason): docker inspect could not read the compose project label of container '$Container' (exit $wdExit) — cannot verify the recreate targets the same compose project; nothing stopped (#1411)."
