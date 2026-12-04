@@ -408,6 +408,26 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual(report[1]["verdict"], "BLOCKED")
             self.assertIn("target-in-main", report[1]["reasons"])
 
+    def test_blocks_when_the_target_moved_in_the_pinned_tree(self):
+        """04/12, #27439/#27440: #27397 moved Complexity/ under InformationCalcul/.
+        Their C# twins were delivered at the new path (#28331, #28197) and both
+        issues closed, but the recycled traces named the deleted directory -- leg
+        (a) read a path, so the bar said FREE, and two batches paid 3 then 6 model
+        rounds per grain on a dead path. The basename elsewhere IS the notebook."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = make_repo(root)
+            add_claim_script(repo, 0)
+            (repo / "Moved").mkdir()
+            (repo / "Moved" / "T-01-CSharp.ipynb").write_text("{}", encoding="utf-8")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "moved twin")
+            report = ns.run_preflight(repo, FakeIdentity(self.routes()), [1],
+                                      "myia-po-2028:claudish", [], root, pin="HEAD")
+            self.assertEqual(report[1]["verdict"], "BLOCKED")
+            self.assertEqual(report[1]["reasons"], ["target-moved:Moved/T-01-CSharp.ipynb"])
+            self.assertEqual(report[1]["moved_to"], ["Moved/T-01-CSharp.ipynb"])
+
     def test_blocks_on_a_delivered_marker_from_my_own_lane(self):
         """Founding case (20/11, #27508/#27509): the marker is MY lane's, and the
         claim registry said CLEAR. The bar must still block."""

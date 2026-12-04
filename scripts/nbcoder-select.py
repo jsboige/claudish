@@ -318,6 +318,23 @@ def delivered_covers(body: str, path: str) -> bool:
     return base in body or stem in body
 
 
+def moved_twin_paths(files: set[str], target: str) -> list[str]:
+    """The target's basename living in the pinned tree under ANOTHER directory.
+
+    Measured 04/12 (po-2028:claudish): #27397 moved Complexity/ under
+    InformationCalcul/. The C# twins of #27439 and #27440 were delivered THERE
+    (#28331, #28197) and both issues closed, but the traces of the recycled
+    grains still named the deleted directory. Leg (a) reads a path, the path
+    was absent, so the bar answered FREE twice -- and two batches paid 3 then 6
+    model rounds per grain on a dead path, each ending `source-drifted:deleted`
+    (#27439's last verdict was an APPROVE nobody can deliver). A notebook's
+    basename is its identity in this repo: the same basename elsewhere is the
+    same notebook, moved. It names where, so the operator re-points or closes.
+    """
+    base = target.rsplit("/", 1)[-1]
+    return sorted(p for p in files if p != target and p.rsplit("/", 1)[-1] == base)
+
+
 def parse_preflight_arg(raw: str) -> tuple[list[int], dict[int, str]]:
     """`N[,N...]` with an optional `=path` per entry, for a path of a lot issue."""
     issues: list[int] = []
@@ -344,7 +361,9 @@ def run_preflight(repo: Path, identity: Identity, issues: list[int], lane: str,
     #27515 already carried their targets; two duplicate drivers were launched and
     killed. This mode closes that gap and names, per issue:
       (a) the target already present in the PINNED tree (read_pinned_tree — a
-          failed Git read refuses, it never reads as 'absent from main');
+          failed Git read refuses, it never reads as 'absent from main'), or
+          its basename present under another directory (`target-moved:<path>`:
+          the notebook was moved and the grain's path is stale);
       (b) a [DELIVERED] marker in the thread (ANY lane, my own included);
       (c) the target in an OPEN PR's changed files, ALL pages (api_all);
       (d) the lane registry's claim verdict.
@@ -414,6 +433,11 @@ def run_preflight(repo: Path, identity: Identity, issues: list[int], lane: str,
         else:
             if target in files:
                 reasons.append("target-in-main")
+            elif moved := moved_twin_paths(files, target):
+                # The path is gone from the pinned tree and the notebook lives
+                # elsewhere: a grain queued on the stale path pays model rounds
+                # for a delivery the source-drift gate then refuses.
+                reasons.append(f"target-moved:{moved[0]}")
             if target in taken_pr:
                 reasons.append(f"target-in-open-pr#{taken_pr[target]}")
             if target in inflight:
@@ -463,6 +487,8 @@ def run_preflight(repo: Path, identity: Identity, issues: list[int], lane: str,
                         if path is not None else {}),
                      "verdict": "FREE" if not reasons else "BLOCKED",
                      "reasons": reasons,
+                     **({"moved_to": moved_twin_paths(files, target)}
+                        if target and target not in files else {}),
                      "claim": claim_verdict,
                      **({"claim_note": claim_note} if claim_note else {}),
                      "last_delivered": delivered[-1]["created_at"] if delivered else None}
@@ -527,6 +553,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="refusal self-test: expect exit 3 on an unavailable App, zero network calls")
     ap.add_argument("--preflight", metavar="N[=PATH][,N[=PATH]...]",
                     help="bar a named issue list before queueing grains: target-in-main (pinned tree), "
+                         "target-moved (same basename elsewhere in the tree), "
                          "[DELIVERED] marker, target in an open PR (all pages), claim verdict; "
                          "N=PATH bars ONE path of a lot issue (target = PATH, path-scoped "
                          "[DELIVERED], claim organ called with --paths)")
