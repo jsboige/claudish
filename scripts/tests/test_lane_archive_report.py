@@ -193,15 +193,15 @@ def test_envelope():
 def test_identity():
     req = lar.parse_request("req-%d-%d-%s-direct.json" % (PID, REQN, TS),
                             req_text())
-    req["_head"] = req_text(ts="2026-12-03T10-00-00-000Z")
-    problems = lar.identity_problems("req-x.json", req, None)
+    problems = lar.identity_problems(
+        "req-x.json", req, None,
+        req_text(ts="2026-12-03T10-00-00-000Z"))
     check("identity/a shifted request is caught", len(problems) == 1,
           str(problems))
 
     req2 = lar.parse_request("req-%d-%d-%s-direct.json" % (PID, REQN, TS),
                              req_text())
-    req2["_head"] = req_text(pid=99)
-    problems = lar.identity_problems("req-x.json", req2, None)
+    problems = lar.identity_problems("req-x.json", req2, None, req_text(pid=99))
     check("identity/a shifted process is caught", len(problems) == 1,
           str(problems))
 
@@ -210,6 +210,12 @@ def test_identity():
     problems = lar.identity_problems("resp-x.sse", None, resp)
     check("identity/a shifted response process is caught", len(problems) == 1,
           str(problems))
+
+    # The member's text is NEVER retained: a head text kept per request is
+    # gigabytes on a 48k-request day (the run died with a MemoryError on the
+    # 2026-12-02 archive before this pin existed).
+    check("identity/the request record keeps no member text",
+          "_head" not in req and "text" not in req, str(sorted(req)))
 
 
 # ------------------------------------------- 4. the equivalence with the loose

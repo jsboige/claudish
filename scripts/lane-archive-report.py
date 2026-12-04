@@ -271,17 +271,21 @@ def aggregate(reqs, resps, lane_filter=None):
 # --------------------------------------------------------------- the identity
 
 
-def identity_problems(name, req, resp):
+def identity_problems(name, req, resp, head_text=""):
     """What the member's CONTENT says against what its NAME says.
 
     A stream read in the wrong order, or with a size that does not match the
     header, would otherwise be rendered as a number. Every member is checked
-    instead, and the first disagreements abort the run."""
+    instead, and the first disagreements abort the run.
+
+    `head_text` is passed, never kept: the request records are held for the
+    whole day (one per request), and a head text retained per request is
+    gigabytes on a 48k-request day (measured: the run died with a
+    MemoryError on 2026-12-02's archive)."""
     problems = []
     if req is not None:
-        head = req["_head"]
-        tsm = ENV_TS.search(head[:4096])
-        pm = ENV_PID.search(head[:4096])
+        tsm = ENV_TS.search(head_text[:4096])
+        pm = ENV_PID.search(head_text[:4096])
         # The name's ts group carries the `-<source>` suffix; the envelope
         # carries the bare sample.
         ts = req["ts"]
@@ -316,8 +320,9 @@ def read_stream(header, stream, lane_filter=None):
         text = reader.member(size)
         req = parse_request(name, text)
         if req is not None:
-            req["_head"] = text
-            problems.extend(identity_problems(name, req, None))
+            # Checked NOW, with the text still a local — nothing of the member
+            # is retained (see identity_problems).
+            problems.extend(identity_problems(name, req, None, text))
             reqs[(req["pid"], req["reqn"])].append(req)
             n_req += 1
             continue
@@ -334,6 +339,9 @@ def read_stream(header, stream, lane_filter=None):
     for v in reqs.values():
         v.sort(key=lambda d: d["ts"])
     report = aggregate(reqs, resps, lane_filter)
+    # Only the lane table leaves this function: the per-request records are a
+    # day's worth of memory and are released here.
+    del reqs, resps
     report.update({
         "members": len(header),
         "req_members": n_req,
