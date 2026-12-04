@@ -16,17 +16,21 @@
  * the Ollama text-only lane.
  */
 
-// Port note (#641 R3c, v14). Tests-only port to `replatform/v14`. Kept: 4 tests
-// (green on v14 `3dbb16bc1` by execution, names verbatim): the reproduced shape on
-// the OpenAI wire, Codex/Responses, and the two Ollama text-only pins. Deferred: 5
-// — the 4 "media the hoist cannot express" pins are RED on v14, and the non-vision
-// pin needs two absent exports. Each cut carries its own note. The header above is
-// main's: what it says this file pins is main's list, not v14's.
-// Tracker: #1360.
+// Port note (#641 R3c, completed by #1360). Tests-only port to
+// `replatform/v14`. R3c kept 4 rows and deferred 5: the 4 "#224 — media the
+// hoist cannot express" pins were red, and the non-vision pin needed two
+// exports the branch did not have. #1360 re-attached main's delta in
+// `openai-messages.ts` (media the wire cannot express is counted and named,
+// never serialized) and the exported strip in `composed-handler.ts`, so the
+// rows below are main's again, verbatim.
 
 import { describe, expect, test } from "bun:test";
 import { CodexAPIFormat } from "../../../adapters/codex-api-format.js";
 import { OllamaAPIFormat } from "../../../adapters/ollama-api-format.js";
+import {
+  STRIPPED_IMAGE_PLACEHOLDER,
+  stripImageBlocksFromMessages,
+} from "../../composed-handler.js";
 import { convertMessagesToOpenAI } from "./openai-messages.js";
 
 const B64 = "A".repeat(200_000);
@@ -75,27 +79,141 @@ describe("#224 — the reproduced shape on the OpenAI wire", () => {
     expect(imgMsg?.content[0].image_url.url).toBe(`data:image/png;base64,${B64}`);
   });
 
-  // COVERAGE DEFERRED (#641 R3c, v14). Main's file holds one more test here,
-  // "on a non-vision model the #223 notice replaces the hoisted image"
-  // (ComposedHandler's convert->strip order). It calls
-  // `stripImageBlocksFromMessages` and reads `STRIPPED_IMAGE_PLACEHOLDER`; neither
-  // is exported by handlers/composed-handler.ts on v14 (the file does not load with
-  // them), so the test is not ported. Whether v14's own non-vision strip
-  // ("Stripping image/document blocks (vision not supported)") keeps the notice is
-  // not measured.
-  // Tracker: #1360.
+  test("on a non-vision model the #223 notice replaces the hoisted image (ComposedHandler's convert→strip order)", () => {
+    // Exactly the order ComposedHandler runs: convertMessages (l. 311), then
+    // the non-vision strip over the CONVERTED messages (l. 388). The hoisted
+    // user message is array content, so the scan the defect used to miss now
+    // sees the image.
+    const messages = convertMessagesToOpenAI(claudeRequestWithImageResult(), "glm-5.3");
+    stripImageBlocksFromMessages(messages, ["image_url", "image", "document"]);
+
+    const imgMsg = messages.find((m: any) => m.content === STRIPPED_IMAGE_PLACEHOLDER);
+    expect(imgMsg?.role).toBe("user");
+    // The base64 is gone from the WHOLE conversation…
+    expect(JSON.stringify(messages)).not.toContain("AAAA");
+    // …while the tool message still names what was returned.
+    expect(messages.find((m: any) => m.role === "tool")?.content).toBe(
+      "[image returned; see following message]"
+    );
+  });
 });
 
-// COVERAGE DEFERRED (#641 R3c, v14) — RED on v14 `3dbb16bc1` by execution. Main's
-// file holds one more describe here, "#224 — media the hoist cannot express" — 4
-// tests (a document beside text; an image block with no source; one forwarded and
-// one unforwardable image; the simpleFormat wire). Measured on v14: a PDF document
-// beside text rides as JSON text with its base64, an image with no source rides as
-// a JSON-stringified `[{"type":"image"}]`, the mixed result rides that same string
-// and loses the forwarded marker, and the simpleFormat result is an empty
-// "[Tool Result]: ". `convertMessagesToOpenAI` names a dropped image only inside
-// `if (!resultText)`. It returns with main's delta, or is dropped with a decision.
-// Tracker: #1360.
+describe("#224 — media the hoist cannot express", () => {
+  test("a document (PDF base64) beside text: text rides, the omission is named, nothing is serialized", () => {
+    const out = convertMessagesToOpenAI(
+      {
+        messages: [
+          {
+            role: "assistant",
+            content: [{ type: "tool_use", id: "t1", name: "Read", input: {} }],
+          },
+          {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "t1",
+                content: [
+                  { type: "text", text: "file dumped" },
+                  {
+                    type: "document",
+                    source: { type: "base64", media_type: "application/pdf", data: B64 },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      "glm-5.3"
+    );
+    const tool = out.find((m: any) => m.role === "tool");
+    expect(tool?.content).toContain("file dumped");
+    expect(tool?.content).toContain("[document returned, but this wire cannot forward it]");
+    expect(JSON.stringify(out)).not.toContain("AAAA");
+    // Nothing was hoisted: the hoist has no part for a document.
+    expect(out.some((m: any) => JSON.stringify(m).includes("image_url"))).toBe(false);
+  });
+
+  test("an image block with no source is named as dropped, not JSON.stringify'd", () => {
+    const out = convertMessagesToOpenAI(
+      {
+        messages: [
+          {
+            role: "assistant",
+            content: [{ type: "tool_use", id: "t1", name: "shot", input: {} }],
+          },
+          {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "t1",
+                content: [{ type: "image" }],
+              },
+            ],
+          },
+        ],
+      },
+      "glm-5.3"
+    );
+    const tool = out.find((m: any) => m.role === "tool");
+    expect(tool?.content).toBe("[image returned, but its source could not be forwarded]");
+    expect(JSON.stringify(tool)).not.toContain('"type":"image"'); // not the serialized block
+  });
+
+  test("one forwarded and one unforwardable image: both are named, the drop is not silent", () => {
+    const out = convertMessagesToOpenAI(
+      {
+        messages: [
+          {
+            role: "assistant",
+            content: [{ type: "tool_use", id: "t1", name: "shots", input: {} }],
+          },
+          {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "t1",
+                content: [
+                  {
+                    type: "image",
+                    source: { type: "base64", media_type: "image/png", data: "AAAA" },
+                  },
+                  { type: "image" },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      "glm-5.3"
+    );
+    const tool = out.find((m: any) => m.role === "tool");
+    expect(tool?.content).toBe(
+      "[image returned; see following message]\n[image returned, but its source could not be forwarded]"
+    );
+    const hoisted = out.filter((m: any) => m.role === "user" && Array.isArray(m.content));
+    expect(hoisted.at(-1)?.content.filter((p: any) => p.type === "image_url")).toHaveLength(1);
+  });
+
+  test("the simpleFormat wire names the omission instead of emitting an empty tool result", () => {
+    // simpleFormat has no part for ANY image: before the fix the image branch
+    // contributed nothing and the result came out "[Tool Result]: " — empty.
+    const out = convertMessagesToOpenAI(
+      claudeRequestWithImageResult(),
+      "glm-4.5-air",
+      undefined,
+      true
+    );
+    const user = out.find((m: any) => m.role === "user");
+    // The source is fine here; the WIRE has no part for it, and the marker
+    // says so rather than blaming the source.
+    expect(user?.content).toBe("[Tool Result]: [image returned, but this wire cannot forward it]");
+    expect(JSON.stringify(out)).not.toContain("AAAA");
+  });
+});
 
 describe("#224 — Codex/Responses inherits the hoist", () => {
   test("the hoisted image survives buildPayload as input_image; function_call_output stays text", () => {
