@@ -53,6 +53,8 @@ A lane never deletes another session's cron: it asks. Two sessions of the same l
 
 **The first-reader relay.** A mandate that must reach every session of a machine is posted once on `global` (crossPost to the machine dashboards). The first session of each machine that reads it relays it by Claude-Code session message to every other session on its machine (`ListAgents`), and says on its dashboard that it did. A sleeping machine is reached when the first of its lanes wakes on its own cron.
 
+**A stopped session stays reachable, and a message wakes it.** A session stopped for handover keeps its window open until the user closes it, and `ListAgents` still lists it. A Claude-Code message wakes it at its full floor. Measured on 05/12 on the hub machine, two stopped sessions were woken by relays and replies. One condensed at once and ran a whole work cycle beside its lane's live session. The other condensed four times in 35 minutes, partly on PAYG. So a relay or a reply goes only to the **live** session of each lane: in `ListAgents`, the one started after that lane's restart. Never send to every session of a machine while stopped sessions are open. A stopped session that is woken anyway answers in one line, naming its lane's live session, and does no work.
+
 ## The global relay of user gestures
 
 The coordinator keeps **one** entry on `global`, tag `ASK-USER`, titled for the lanes that wait for the user. It is updated only when it changes. One line per lane:
