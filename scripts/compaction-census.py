@@ -247,7 +247,11 @@ def per_session(cdir, since, until, min_req=30, out=sys.stdout):
     an idle gap (`nosid#N`, see `nosid_chains`), never merged into one row.
     """
     reqs, resps = scan(cdir, since, until)
-    items = []   # (machine, session id or NOSID, req_ts, pid, reqN, path, body)
+    # Only what the pass needs survives the read: the session id and the
+    # compaction verdict. Keeping every decoded body held the whole window's
+    # prompts in memory at once (#1467 review) - a 2 h hub window is hundreds
+    # of MB of JSON; the verdict is one bool per request.
+    items = []   # (machine, session id or NOSID, req_ts, pid, reqN, is_compaction)
     for req_ts, pid, n, p in reqs:
         try:
             with open(p, encoding="utf-8", errors="replace") as f:
@@ -257,11 +261,13 @@ def per_session(cdir, since, until, min_req=30, out=sys.stdout):
         body = env.get("body") if isinstance(env, dict) else None
         if not isinstance(body, dict):
             continue
-        items.append((env.get("machine") or "?", session_of(body), req_ts, pid, n, p, body))
-    chains = nosid_chains((mach, t) for (mach, sid, t, _pid, _n, _p, _b) in items if sid == NOSID)
+        items.append((env.get("machine") or "?", session_of(body), req_ts, pid, n,
+                      is_compaction(body)))
+        del env, body
+    chains = nosid_chains((mach, t) for (mach, sid, t, _pid, _n, _c) in items if sid == NOSID)
 
     per = defaultdict(lambda: {"req": [], "comp": []})
-    for mach, raw_sid, req_ts, pid, n, p, body in items:
+    for mach, raw_sid, req_ts, pid, n, comp in items:
         key = (mach, chains[(mach, req_ts)] if raw_sid == NOSID else raw_sid)
         rp = pick(resps, pid, n, req_ts)
         u = (usage(rp[0]) if rp else None) or {}
@@ -269,7 +275,7 @@ def per_session(cdir, since, until, min_req=30, out=sys.stdout):
                   + (u.get("cache_creation_input_tokens") or 0))
         priced = prompt > 0
         per[key]["req"].append((req_ts, prompt, priced, u.get("output_tokens") or 0))
-        if is_compaction(body):
+        if comp:
             per[key]["comp"].append((req_ts, prompt, u.get("output_tokens") or 0, priced))
 
     rows = []
@@ -334,16 +340,25 @@ def per_session(cdir, since, until, min_req=30, out=sys.stdout):
           f"req counts priced requests only (u=unpriced, excluded); "
           f"{NOSID}#N = requests without metadata.user_id, split per machine on a "
           f">{NOSID_CHAIN_GAP_S // 60} min idle gap (a lower bound: two clients interleaving inside "
-          f"one gap stay merged)", file=out)
+          f"one gap stay merged, so a chain never earns THRASH or SAT)", file=out)
     rows.sort(key=lambda r: -(r["comp_cost"] + r["floor_cost"]))
     shown = 0
+    def is_anon(r):
+        # A `nosid#N` chain is a LOWER BOUND on sessions, never one session: two
+        # clients interleaving inside one idle gap share it. A verdict word on it
+        # would name a session nobody can restart (#1467 review). Its costs and
+        # compactions still count; its verdicts never do.
+        return r["sid"].startswith(NOSID)
+
     def is_sat(r):
         # ONE definition for the row flag and the TOTAL (#1433 follow-up 2).
+        if is_anon(r):
+            return False
         return r["floor_share"] is not None and r["floor_share"] >= SAT_FLOOR_SHARE
 
     def thrash_of(r):
         # A zero span has NO rate: such a session is one moment, not a thrashing one.
-        if r["rate"] is None:
+        if r["rate"] is None or is_anon(r):
             return ""
         return "THRASH" if (r["ncomp"] >= 2 and r["rate"] >= 1.0 and r["priced"] >= min_req) else ""
 
@@ -371,6 +386,7 @@ def per_session(cdir, since, until, min_req=30, out=sys.stdout):
             print("  ... (truncated at 40 rows)", file=out)
             break
     n_thrash = sum(1 for r in rows if thrash_of(r))
+    anon = [r for r in rows if is_anon(r)]
     n_sat = sum(1 for r in rows if is_sat(r))
     tot_comp = sum(r["comp_cost"] for r in rows)
     tot_comp_prompt = sum(r["comp_prompt_cost"] for r in rows)
@@ -393,6 +409,8 @@ def per_session(cdir, since, until, min_req=30, out=sys.stdout):
           f"paid_by_compactions_output={tot_comp_out} paid_by_floors={tot_floor} "
           f"share_of_window_prompt={100.0 * (tot_comp_prompt + tot_floor) / max(1, tot_prompt):.1f}% "
           f"share_of_window_output={100.0 * tot_comp_out / max(1, tot_out):.1f}%"
+          f" anonymous_chains={len(anon)} "
+          f"anonymous_compactions={sum(r['ncomp'] for r in anon)} (no verdict: no session id)"
           f"{extra}",
           file=out)
 
@@ -460,6 +478,7 @@ def self_test():
         assert "paid_by_compactions_output=100" in txt, txt
         assert "paid_by_floors=1300" in txt, txt           # 400x2 + 500x1
         assert "cccccccc" in txt and "THRASH" in txt, txt
+        assert "anonymous_chains=0 anonymous_compactions=0 " in txt, txt   # a named session is not one
 
         # Two anonymous sessions (no metadata.user_id), one compaction each, 40 min
         # apart: TWO chains, neither THRASH — merged they read comp=2 THRASH (#1433 f-u 1).
@@ -486,8 +505,43 @@ def self_test():
             txt = buf.getvalue()
             assert "nosid#1" in txt and "nosid#2" in txt, txt
             assert txt.count("comp=  1 ") == 2, txt
-            assert "THRASH" not in txt, txt
+            assert "THRASH" not in txt.split("\n", 1)[1], txt   # the legend names the word
             assert "TOTAL compactions=2 " in txt, txt
+            assert "anonymous_chains=2 anonymous_compactions=2 " in txt, txt
+
+        # ONE anonymous chain that compacts twice in 20 min, every request inside
+        # the idle gap: as a session it would read comp=2 THRASH (and SAT, its
+        # floor is its peak). Two clients may share the chain, so it earns NO
+        # verdict word and is counted apart - its compactions still count
+        # (#1467 review).
+        with tempfile.TemporaryDirectory() as d3:
+            def req3(n, t, msgs):
+                _write(d3, f"req-1-{n}-{t}-000Z-x.json", {"machine": "m1", "model": "claude-opus-5-5",
+                                                          "body": {"messages": msgs}})
+
+            def resp3(n, t):
+                _write(d3, f"resp-1-r{n}-{t}-000Z-native-x.sse", [
+                    {"type": "message_start", "message": {"usage": {"input_tokens": 10,
+                                                                  "cache_read_input_tokens": 990}}},
+                    {"type": "message_delta", "usage": {"output_tokens": 50}}], sse=True)
+            req3(1, "2026-11-07T12-00-00", [u("hello"), a, u(instr)])
+            resp3(1, "2026-11-07T12-00-04")
+            req3(2, "2026-11-07T12-10-00", [u("hello")])
+            resp3(2, "2026-11-07T12-10-04")
+            req3(3, "2026-11-07T12-20-00", [u("hello"), a, u(instr)])
+            resp3(3, "2026-11-07T12-20-04")
+            req3(4, "2026-11-07T12-30-00", [u("hello")])
+            resp3(4, "2026-11-07T12-30-04")
+            buf = io.StringIO()
+            per_session(d3, "2026-11-07T12-00-00", "2026-11-07T13-00-00", min_req=1, out=buf)
+            txt = buf.getvalue()
+            assert "nosid#1" in txt and "nosid#2" not in txt, txt
+            assert "comp=  2 " in txt, txt
+            assert "THRASH" not in txt.split("\n", 1)[1], txt
+            assert " SAT" not in txt.split("\n", 1)[1], txt
+            assert "sessions_thrashing=0 sessions_saturated=0 " in txt, txt
+            assert "TOTAL compactions=2 " in txt, txt
+            assert "anonymous_chains=1 anonymous_compactions=2 " in txt, txt
     print("self-test OK")
 
 
