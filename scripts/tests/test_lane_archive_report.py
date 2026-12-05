@@ -45,10 +45,10 @@ The fixture is built so that the equivalence pin is NOT vacuous:
 
 Run: python scripts/tests/test_lane_archive_report.py
 
-The pins are `check()` calls, not `assert`s. Under pytest the six `test_*`
-functions report `passed` whatever they found (6 passed, always): a red pin
-fails only the OWN runner above — exit 1, `FAILED: n -> [...]`. The runner is
-the gate; pytest only proves the file imports.
+The pins are `check()` calls that RAISE (#1471 form). Both legs judge them:
+the own runner reports `FAILED: n -> [...]` and exits 1, and under pytest a
+red pin fails its `test_*` function instead of leaving a green leg over a
+broken pin (review of #1473).
 """
 
 import contextlib
@@ -59,6 +59,7 @@ import lzma
 import os
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -81,11 +82,15 @@ FAILS = []
 
 
 def check(name, cond, detail=""):
+    """RAISES on failure (#1471 form, asked by the review of #1473): pytest
+    collects `test_*` functions and never runs `__main__`, so a check that
+    only appends to FAILS leaves the leg green whatever the code does."""
     if cond:
         print("ok   %s" % name)
     else:
         print("FAIL %s%s" % (name, (" -- " + detail) if detail else ""))
         FAILS.append(name)
+        raise AssertionError(("%s -- %s" % (name, detail)) if detail else name)
 
 
 # ------------------------------------------------------------- the fixtures
@@ -685,11 +690,14 @@ def test_main_exits():
 # ------------------------------------- 7. the child: exit code and stderr drain
 
 
-def _fake_sevenz(tmp, stream_path, tag, code=0, flood=0, flood_first=False):
+def _fake_sevenz(tmp, stream_path, tag, code=0, flood=0, flood_first=False,
+                 hang=0):
     """A stand-in for the `7z` binary: `find_7z` accepts any EXISTING path, so
     a launcher is enough. The payload writes `flood` bytes to stderr (before
     or after the stream) and exits `code` — the two facts the real child
-    carries and that used to be ignored or read too late."""
+    carries and that used to be ignored or read too late. `hang` > 0 closes
+    stdout after the stream and then SLEEPS, the shape a bounded wait must
+    kill rather than follow."""
     payload = os.path.join(tmp, "fake7z_%s.py" % tag)
     with open(payload, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(
@@ -700,12 +708,16 @@ def _fake_sevenz(tmp, stream_path, tag, code=0, flood=0, flood_first=False):
             "    sys.stderr.buffer.flush()\n"
             "sys.stdout.buffer.write(open(%r, 'rb').read())\n"
             "sys.stdout.buffer.flush()\n"
+            "if %r:\n"
+            "    sys.stdout.buffer.close()\n"
+            "    import time\n"
+            "    time.sleep(%r)\n"
             "if not %r:\n"
             "    sys.stderr.buffer.write(flood)\n"
             "    sys.stderr.buffer.flush()\n"
             "sys.exit(%d)\n"
             % (max(1, flood // 50), bool(flood_first), stream_path,
-               bool(flood_first), code))
+               bool(hang), float(hang), bool(flood_first), code))
     if os.name == "nt":
         shim = os.path.join(tmp, "fake7z_%s.bat" % tag)
         with open(shim, "w", newline="\r\n") as fh:
@@ -773,7 +785,6 @@ def test_the_child_is_reaped():
         #    this deadlocks; drained concurrently, the run completes.
         flooder = _fake_sevenz(tmp, stream_path, "flood", code=0,
                                flood=256 * 1024, flood_first=True)
-        import subprocess
         try:
             p = subprocess.run(
                 [sys.executable,
@@ -793,6 +804,28 @@ def test_the_child_is_reaped():
               "rc=%s out=%r err=%r" % (rc, out[:200], err[:200]))
         check("child/the flood does not swallow the table",
               LANE_A in out or "nb-coder" in out, out[:200])
+
+        # 3. A child that emits its stream then NEVER exits: the wait is
+        #    BOUNDED (review of #1473). The bound is a module constant, so the
+        #    pin spends 0.4 s instead of the real 30 s — and the lingerer
+        #    exits by itself 2 s later, so even the unbounded form finishes
+        #    (red on the message pin) instead of hanging the suite.
+        lingerer = _fake_sevenz(tmp, stream_path, "hang", code=0, hang=2)
+        saved = lar.EXIT_TIMEOUT_S
+        lar.EXIT_TIMEOUT_S = 0.4
+        try:
+            try:
+                lar.read_archive(archive, "2026-12-02", sevenz=lingerer)
+                verdict = None
+            except ValueError as exc:
+                verdict = str(exc)
+        finally:
+            lar.EXIT_TIMEOUT_S = saved
+        check("child/a child that never exits is killed at the bound",
+              verdict is not None, "read_archive returned a report")
+        check("child/the bound says so in one line",
+              verdict is not None and "\n" not in verdict
+              and "did not exit within 0.4 s" in verdict, repr(verdict))
     except Exception as exc:                          # pragma: no cover
         check("child/the fixture builds", False,
               "%s: %s" % (type(exc).__name__, exc))
