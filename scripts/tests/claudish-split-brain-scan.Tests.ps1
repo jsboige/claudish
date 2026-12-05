@@ -53,6 +53,31 @@ BeforeAll {
         '{"parentUuid":null,"isSidechain":false,"toolUseInput":{"cron":"' + $cron + '","prompt":"' + $prompt + '"},"timestamp":"' + $tsIso + '"}'
     }
 
+    # The REAL transcript lines of one arming (#1459), both measured on a live
+    # transcript 2026-12-05: the assistant line — the CronCreate tool_use
+    # block, its own "id" BEFORE the pair, then the line's wireToolInputs copy
+    # of the same pair — and the RESULT line, where "tool_use_id" and
+    # toolUseResult.id ("humanSchedule") sit together. The pair alone carries
+    # NO cron id: New-CronLine (above) is the id-less shape.
+    function New-CronArmingLines([string]$tsIso, [string]$callId, [string]$cronId, [string]$cron, [string]$prompt) {
+        @(
+            ('{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"' + $callId + '","name":"CronCreate","input":{"cron":"' + $cron + '","prompt":"' + $prompt + '"}}]},"wireToolInputs":{"' + $callId + '":{"cron":"' + $cron + '","prompt":"' + $prompt + '"}},"timestamp":"' + $tsIso + '"}'),
+            ('{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"' + $callId + '","content":"Scheduled recurring job ' + $cronId + ' (Every 6 hours at :07)."}]},"timestamp":"' + $tsIso + '","toolUseResult":{"id":"' + $cronId + '","humanSchedule":"Every 6 hours at :07","recurring":true,"durable":false}}')
+        )
+    }
+
+    # The session_cron_carry attachment (resume reinjection): the cron id sits
+    # right before the pair. Same shape, same id as the arming it carries.
+    function New-CronCarryLine([string]$tsIso, [string]$cronId, [string]$cron, [string]$prompt) {
+        '{"type":"attachment","attachment":{"type":"session_cron_carry","tasks":[{"id":"' + $cronId + '","cron":"' + $cron + '","prompt":"' + $prompt + '"}]},"timestamp":"' + $tsIso + '"}'
+    }
+
+    # The CronDelete result — the ONLY trace a suppression leaves (a session
+    # that dies takes its crons with it and writes nothing).
+    function New-CronDeleteLine([string]$tsIso, [string]$callId, [string]$cronId) {
+        '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"' + $callId + '","content":"Cancelled job ' + $cronId + '.\n\n"}]},"timestamp":"' + $tsIso + '"}'
+    }
+
     # Fixture transcript: old mtime on purpose — the roster must read armings
     # NO transcript mtime window covers (a stale arming is by definition old),
     # and the live-session section must stay quiet so the roster drives the
@@ -617,6 +642,171 @@ Describe 'split-brain-scan' {
             $r.Out | Should -Match '/coordinate-adjoint'
             # no third root invented, no DOUBLON across DIFFERENT roots
             $r.Out | Should -Not -Match 'SESSION-ROSTER DOUBLON'
+            $r.Code | Should -Be 0
+        }
+
+        # #1459 measured shape 1 (po-2025, 2026-12-05): "Cycle CONTINUE lane
+        # myia-po-2025:CoursIA ..." and "Cycle ADJOINT lane myia-po-2025:
+        # CoursIA-2 ..." are two DISTINCT lanes sharing the leading word. The
+        # old first-token root made them collide at every scan (8 false
+        # DOUBLON lines in session-watch.log between 05:04Z and 07:38Z).
+        It 'no DOUBLON for two distinct lanes whose prompts share the leading word (#1459)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-coursia'), (Join-Path $root 'ws-coursia-2') -Force | Out-Null
+            New-CronTranscript (Join-Path $root 'ws-coursia\s-3b.jsonl') (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-2).ToString('o')) 'call_00_aaa111' '6238a311' '11,41 * * * *' 'Cycle CONTINUE lane myia-po-2025:CoursIA surveille le hub')
+            New-CronTranscript (Join-Path $root 'ws-coursia-2\s-41.jsonl') (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-1).ToString('o')) 'call_00_bbb222' 'e97c6ea1' '43 */2 * * *' 'Cycle ADJOINT lane myia-po-2025:CoursIA-2 relance les grains')
+            $r = Invoke-Scan $root
+            # anti-vacuous: both armings were read, and they made TWO roots
+            $r.Out | Should -Match 'roster: 2 distinct armings \| 2 workspace dirs \| 2 prompt roots'
+            $r.Out | Should -Not -Match 'SESSION-ROSTER DOUBLON'
+            $r.Out | Should -Not -Match 'SESSION-ROSTER INTRA-DIR'
+            # each root names ITS lane, lowercased — the token is the identity
+            $r.Out | Should -Match 'lane myia-po-2025:coursia-2'
+            $r.Out | Should -Match 'lane myia-po-2025:coursia\s'
+            # the body is never echoed: at most three words of prose
+            $r.Out | Should -Not -Match 'surveille le hub'
+            $r.Out | Should -Not -Match 'relance les grains'
+            $r.Code | Should -Be 0
+        }
+
+        It 'DOUBLON still fires when the SAME lane is armed from two dirs (the true positive is kept)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-lane'), (Join-Path $root 'ws-lane-wt') -Force | Out-Null
+            New-CronTranscript (Join-Path $root 'ws-lane\s1.jsonl') (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-2).ToString('o')) 'call_00_ccc333' 'aaaaaaaa' '7 */6 * * *' 'Cycle worker claudish (lane myia-po-2023:claudish) premier')
+            New-CronTranscript (Join-Path $root 'ws-lane-wt\s2.jsonl') (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-1).ToString('o')) 'call_00_ddd444' 'bbbbbbbb' '7 */6 * * *' 'Cycle adjoint lane myia-po-2023:claudish autre formulation')
+            $r = Invoke-Scan $root
+            $r.Out | Should -Match 'WARN SESSION-ROSTER DOUBLON: prompt-root lane myia-po-2023:claudish armed from 2 workspace dirs within 48h'
+            $r.Out | Should -Match 'FLAG\s+SESSION-ROSTER DOUBLON'
+            $r.Code | Should -Be 1
+        }
+
+        It 'a prose prompt roots on its first three words, lowercased (and separates on the third)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-p1'), (Join-Path $root 'ws-p2') -Force | Out-Null
+            New-CronTranscript (Join-Path $root 'ws-p1\s1.jsonl') (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-2).ToString('o')) 'call_00_kkk111' '555555ee' '5 * * * *' 'Vigie EMBEDDINGS relance du service')
+            New-CronTranscript (Join-Path $root 'ws-p2\s2.jsonl') (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-1).ToString('o')) 'call_00_lll222' '666666ff' '5 * * * *' 'vigie embeddings relance apres panne')
+            $r = Invoke-Scan $root
+            $r.Out | Should -Match 'WARN SESSION-ROSTER DOUBLON: prompt-root vigie embeddings relance armed from 2 workspace dirs'
+            # only the root is printed, never the words behind it
+            $r.Out | Should -Not -Match 'du service'
+            $r.Out | Should -Not -Match 'apres panne'
+        }
+
+        It 'a differing third word is enough to keep two prose loops apart' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-p1'), (Join-Path $root 'ws-p2') -Force | Out-Null
+            New-CronTranscript (Join-Path $root 'ws-p1\s1.jsonl') (New-CronLine ((Get-Date).ToUniversalTime().AddHours(-2).ToString('o')) '5 * * * *' 'Vigie embeddings relance')
+            New-CronTranscript (Join-Path $root 'ws-p2\s2.jsonl') (New-CronLine ((Get-Date).ToUniversalTime().AddHours(-1).ToString('o')) '5 * * * *' 'Vigie embeddings controle')
+            $r = Invoke-Scan $root
+            $r.Out | Should -Match 'roster: 2 distinct armings \| 2 workspace dirs \| 2 prompt roots'
+            $r.Out | Should -Not -Match 'SESSION-ROSTER DOUBLON'
+            $r.Code | Should -Be 0
+        }
+
+        # #1459 measured shape 2: CoursIA, 2026-12-05 — 6238a311 armed
+        # 04:04:18Z in one session, d2dc094e armed 04:17:10Z in another, same
+        # dir, same prompt, same expression. The lane fired twice per period
+        # for 3h56 and the dir-counting DOUBLON never saw it.
+        It 'flags INTRA-DIR: two distinct cron ids for one prompt-root inside ONE dir within 48h (exit 1)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-coursia') -Force | Out-Null
+            $p = 'Cycle CONTINUE lane myia-po-2025:CoursIA surveille le hub'
+            New-CronTranscript (Join-Path $root 'ws-coursia\s-3b.jsonl') (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-4).ToString('o')) 'call_00_eee555' '6238a311' '11,41 * * * *' $p)
+            New-CronTranscript (Join-Path $root 'ws-coursia\s-41.jsonl') (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-2).ToString('o')) 'call_00_fff666' 'd2dc094e' '11,41 * * * *' $p)
+            $r = Invoke-Scan $root
+            $r.Out | Should -Match 'WARN SESSION-ROSTER INTRA-DIR: prompt-root lane myia-po-2025:coursia armed as 2 distinct cron ids in ONE workspace dir within 48h: ws-coursia:'
+            $r.Out | Should -Match '6238a311 \(11,41 \* \* \* \*, last '
+            $r.Out | Should -Match 'd2dc094e \(11,41 \* \* \* \*, last '
+            # registered as a flag, not merely printed — the verdict recaps it
+            $r.Out | Should -Match 'FLAG\s+SESSION-ROSTER INTRA-DIR'
+            # one dir is never a DOUBLON: the two classes do not overlap
+            $r.Out | Should -Not -Match 'SESSION-ROSTER DOUBLON'
+            $r.Code | Should -Be 1
+        }
+
+        It 'no INTRA-DIR when the same cron id is re-armed and carried along (session restarts)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-one') -Force | Out-Null
+            $p = 'Cycle worker claudish (lane myia-po-2023:claudish) suite'
+            New-CronTranscript (Join-Path $root 'ws-one\s1.jsonl') @(
+                (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-6).ToString('o')) 'call_00_ggg777' 'dafb5b13' '7 */6 * * *' $p)
+                (New-CronCarryLine ((Get-Date).ToUniversalTime().AddHours(-1).ToString('o')) 'dafb5b13' '7 */6 * * *' $p)
+            )
+            $r = Invoke-Scan $root
+            $r.Out | Should -Match 'roster: 1 distinct armings'   # anti-vacuous: the fixture was read
+            $r.Out | Should -Not -Match 'SESSION-ROSTER INTRA-DIR'
+            $r.Code | Should -Be 0
+        }
+
+        It 'no INTRA-DIR when the earlier id was cancelled AFTER its last arming (delete, then re-arm)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-re') -Force | Out-Null
+            $p = 'Cycle worker claudish (lane myia-po-2023:claudish) relance'
+            New-CronTranscript (Join-Path $root 'ws-re\s1.jsonl') @(
+                (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-8).ToString('o')) 'call_00_hhh888' '111111aa' '7 */6 * * *' $p)
+                (New-CronDeleteLine ((Get-Date).ToUniversalTime().AddHours(-5).ToString('o')) 'call_00_iii999' '111111aa')
+                (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-4).ToString('o')) 'call_00_jjj000' '222222bb' '7 */6 * * *' $p)
+            )
+            $r = Invoke-Scan $root
+            $r.Out | Should -Match 'roster: 1 distinct armings'   # anti-vacuous
+            $r.Out | Should -Not -Match 'SESSION-ROSTER INTRA-DIR'
+            $r.Code | Should -Be 0
+        }
+
+        It 'INTRA-DIR still fires when the deletion trace PRECEDES a later re-arm of that id' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-re') -Force | Out-Null
+            $p = 'Cycle worker claudish (lane myia-po-2023:claudish) reprise'
+            New-CronTranscript (Join-Path $root 'ws-re\s1.jsonl') @(
+                (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-9).ToString('o')) 'call_00_mmm111' '333333cc' '7 */6 * * *' $p)
+                (New-CronDeleteLine ((Get-Date).ToUniversalTime().AddHours(-8).ToString('o')) 'call_00_nnn222' '333333cc')
+                (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-4).ToString('o')) 'call_00_ooo333' '333333cc' '7 */6 * * *' $p)
+                (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-3).ToString('o')) 'call_00_ppp444' '444444dd' '7 */6 * * *' $p)
+            )
+            $r = Invoke-Scan $root
+            # retirement is judged against EACH id's LAST arming: deleted at
+            # -8h, re-armed at -4h -> live candidate again
+            $r.Out | Should -Match 'SESSION-ROSTER INTRA-DIR: prompt-root lane myia-po-2023:claudish armed as 2 distinct cron ids'
+            $r.Code | Should -Be 1
+        }
+
+        It 'no INTRA-DIR when the two ids last armed more than 48h apart (history)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-hist') -Force | Out-Null
+            $p = 'Cycle worker claudish (lane myia-po-2023:claudish) ancien'
+            New-CronTranscript (Join-Path $root 'ws-hist\s1.jsonl') @(
+                (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-72).ToString('o')) 'call_00_qqq555' '777777aa' '7 */6 * * *' $p)
+                (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-2).ToString('o')) 'call_00_rrr666' '888888bb' '7 */6 * * *' $p)
+            )
+            $r = Invoke-Scan $root
+            $r.Out | Should -Not -Match 'SESSION-ROSTER INTRA-DIR'
+            $r.Code | Should -Be 0
+        }
+
+        It 'no INTRA-DIR for two DIFFERENT loops in one dir (a dir may hold several crons)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-two') -Force | Out-Null
+            New-CronTranscript (Join-Path $root 'ws-two\s1.jsonl') @(
+                (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-3).ToString('o')) 'call_00_sss777' '999999cc' '7 */6 * * *' 'Cycle worker claudish (lane myia-po-2023:claudish) a')
+                (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-2).ToString('o')) 'call_00_ttt888' 'aaaaaa11' '5 * * * *' 'Cycle hub (lane myia-po-2023:vllm) b')
+            )
+            $r = Invoke-Scan $root
+            $r.Out | Should -Match 'roster: 2 distinct armings'   # anti-vacuous
+            $r.Out | Should -Not -Match 'SESSION-ROSTER INTRA-DIR'
+            $r.Out | Should -Not -Match 'SESSION-ROSTER DOUBLON'
+            $r.Code | Should -Be 0
+        }
+
+        It 'no INTRA-DIR when the pair carries no cron id (an unbound arming never counts)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-noid') -Force | Out-Null
+            New-CronTranscript (Join-Path $root 'ws-noid\s1.jsonl') @(
+                (New-CronLine ((Get-Date).ToUniversalTime().AddHours(-4).ToString('o')) '7 */6 * * *' 'Cycle worker claudish (lane myia-po-2023:claudish) x')
+                (New-CronLine ((Get-Date).ToUniversalTime().AddHours(-2).ToString('o')) '7 */6 * * *' 'Cycle worker claudish (lane myia-po-2023:claudish) x')
+            )
+            $r = Invoke-Scan $root
+            $r.Out | Should -Match 'roster: 1 distinct armings'   # anti-vacuous
+            $r.Out | Should -Not -Match 'SESSION-ROSTER INTRA-DIR'
             $r.Code | Should -Be 0
         }
     }

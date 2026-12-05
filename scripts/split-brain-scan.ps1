@@ -55,22 +55,39 @@
        test could not see.
 
     4. Which cron armings live in the session transcripts, and did two
-       workspaces arm the same loop? (mandate #362, P2)
+       sessions — in one dir or in two — arm the same loop? (mandate #362 P2,
+       #1459)
        Source: the CronCreate traces inside EVERY transcript under
        <ProjectsRoot>\<ws-dir>\<session>.jsonl — each arming is a
        "cron":"<expr>","prompt":"<text>" pair on a line that carries its own
        "timestamp". The roster keyed on (ws-dir, cron, prompt) keeps the LATEST
        arming per key: last= is what separates history from the living.
-       Flags: DOUBLON — one prompt-root (first token of the prompt, e.g.
-       /coordinate-adjoint) armed from MORE THAN ONE workspace dir with the
-       dirs' latest armings within 48h of each other (the 2026-10-01 shape:
-       CoursIA-2 worktrees armed their own /coordinate-adjoint while the main
-       workspace held its — two simultaneous adjoint loops, the OpenAI burn).
-       STALE — a prompt-root the CALLER declares alive (-AliveRoles) whose last
-       arming exceeds -StaleDays (the /executor */30 secretary believed alive
-       but last armed 2026-08-24). STALE is INFO and never flips the exit code:
-       "reputed alive" is a belief the caller asserts, not something this scan
-       measures, and an empty -AliveRoles (default) means the class never fires.
+       The prompt-root names the LOOP. A slash command as typed
+       (/coordinate-adjoint); else an explicit "lane <machine>[:<workspace>]"
+       token; else the first three words, lowercased. The first token alone
+       rooted every prose loop of the fleet on the word "Cycle" — two distinct
+       lanes in permanent false DOUBLON (#1459). At most three words of a
+       prompt are ever printed; the body never is.
+       Flags: DOUBLON — one prompt-root armed from MORE THAN ONE workspace dir
+       with the dirs' latest armings within 48h of each other (the 2026-10-01
+       shape: CoursIA-2 worktrees armed their own /coordinate-adjoint while the
+       main workspace held its — two simultaneous adjoint loops, the OpenAI
+       burn). INTRA-DIR — one prompt-root armed as MORE THAN ONE distinct cron
+       id INSIDE one workspace dir, latest armings within 48h of the newest:
+       two sessions of the same dir, which a dir count can never see (the
+       2026-12-05 CoursIA shape). The cron id is read from the CronCreate
+       result line, bound to the arming through the call's tool_use id (or
+       from a session_cron_carry attachment); an id whose "Cancelled job"
+       trace is later than its last arming is retired; an unbound arming is
+       rostered but never counted here.
+       The roster says ARMED, never ALIVE: INTRA-DIR names candidates, the
+       nominative check (CronList / CronDelete) stays with the carrying
+       session. STALE — a prompt-root the CALLER declares alive (-AliveRoles)
+       whose last arming exceeds -StaleDays (the /executor */30 secretary
+       believed alive but last armed 2026-08-24). STALE is INFO and never
+       flips the exit code: "reputed alive" is a belief the caller asserts,
+       not something this scan measures, and an empty -AliveRoles (default)
+       means the class never fires.
 
   READ-ONLY. No process, service, task or file is modified. A detector that
   acts on what it finds is the #173 shape (teardown without rebuild). The
@@ -381,8 +398,67 @@ foreach ($t in $info) {
 #             running simultaneously = the OpenAI burn);
 #   STALE   — the /executor */30 secretary believed alive, whose last arming
 #             dates from 2026-08-24.
+#   INTRA-DIR (#1459) — TWO sessions of ONE dir armed the same loop (CoursIA,
+#             2026-12-05: 6238a311 at 04:04:18Z and d2dc094e at 04:17:10Z);
+#             DOUBLON counts DIRS, so it never saw it.
+#
+# Prompt-root identity (#1459). The rule used to be "first token of the
+# prompt", and every prose loop of the fleet starts with the same word:
+# "Cycle CONTINUE lane myia-po-2025:CoursIA" and "Cycle ADJOINT lane
+# myia-po-2025:CoursIA-2" both rooted on "Cycle" — two distinct lanes in
+# permanent DOUBLON (8 false lines in po-2025's session-watch.log, 05:04Z to
+# 07:38Z). Three shapes, most specific first:
+#   1. a slash command, as typed — the loop's own name and the -AliveRoles
+#      vocabulary (/coordinate-adjoint, /executor); never cut;
+#   2. an explicit lane token, "lane <machine>[:<workspace>]" — the identity
+#      the issue asks for: the same loop wherever the prompt was typed;
+#   3. otherwise the first THREE words, lowercased — one word is too coarse.
+# The root is printed: shapes 2 and 3 echo at most three words of a prompt,
+# never its body.
+function Get-PromptRoot([string]$prompt) {
+    $words = @($prompt -split '\s+' | Where-Object { $_ })
+    if ($words.Count -eq 0) { return '' }
+    if ($words[0] -like '/*') { return $words[0] }
+    if ($prompt -match '(?i)\blane\s+([a-z0-9][a-z0-9._-]*(?::[a-z0-9][a-z0-9._-]*)?)') {
+        return ('lane ' + $Matches[1].ToLowerInvariant())
+    }
+    $n = [Math]::Min(3, $words.Count)
+    return ((@($words[0..($n - 1)] | ForEach-Object { $_.ToLowerInvariant() })) -join ' ')
+}
+
+# The capture of the LAST match of $pattern that sits BEFORE $index on $line:
+# the transcript puts a block's own "id" ahead of the fields that follow it,
+# and one line can carry several blocks (parallel tool calls) — the nearest
+# preceding id is the one that owns the text at $index.
+function Get-NearestPrecedingId([string]$line, [int]$index, [string]$pattern) {
+    if (-not $line -or $index -le 0) { return $null }
+    $ms = [regex]::Matches($line.Substring(0, $index), $pattern)
+    if ($ms.Count -eq 0) { return $null }
+    return $ms[$ms.Count - 1].Groups[1].Value
+}
+
 Write-Section "SESSION-ROSTER (cron armings traced in transcripts)"
 $roster = @{}
+$idArmings = @{}   # (ws|prompt-root|cron id) -> latest bound arming of that id; feeds INTRA-DIR
+$deleted = @{}     # cron id -> timestamp of its latest "Cancelled job" trace
+# ONE pass per file over the four compact-JSON shapes a cron leaves in a
+# transcript (all measured on live transcripts, 2026-12-05, #1459):
+#   ARMING   "cron":"<expr>","prompt":"<text>" — inside the CronCreate tool_use
+#            block (and a second time in the line's wireToolInputs copy); the
+#            line holds the tool_use id, never the cron id;
+#   CARRY    {"id":"<cron id>","cron":"<expr>","prompt":"<text>"} — a
+#            session_cron_carry attachment (resume reinjection), the id
+#            sitting right before the pair;
+#   RESULT   "toolUseResult":{"id":"<cron id>","humanSchedule":… — the
+#            CronCreate result line, which also carries its "tool_use_id";
+#   DELETE   "Cancelled job <cron id>" — the CronDelete result.
+# The arming is bound to its cron id through its tool_use id and the result
+# line of the same call. An arming that binds to nothing is still rostered
+# (DOUBLON and STALE never needed an id); it simply never counts for INTRA-DIR.
+$rosterPattern = '"id":"([0-9a-z]{6,16})","cron":"([^"]+)","prompt":"([^"]{0,90})"' +
+    '|"cron":"([^"]+)","prompt":"([^"]{0,90})"' +
+    '|"toolUseResult":\{"id":"([0-9a-z]{6,16})","humanSchedule"' +
+    '|Cancelled job ([0-9a-z]{6,16})'
 if (Test-Path -LiteralPath $ProjectsRoot) {
     foreach ($proj in (Get-ChildItem -LiteralPath $ProjectsRoot -Directory -ErrorAction SilentlyContinue)) {
         foreach ($f in (Get-ChildItem -LiteralPath $proj.FullName -Filter '*.jsonl' -File -ErrorAction SilentlyContinue)) {
@@ -392,7 +468,9 @@ if (Test-Path -LiteralPath $ProjectsRoot) {
             # terminator '","' (defensive: the regex excludes quotes, so the
             # cut is a no-op on well-formed input) — the FULL prompt is never
             # kept, never printed: it is instruction text, not schedule data.
-            foreach ($mi in (Select-String -LiteralPath $f.FullName -Pattern '"cron":"([^"]+)","prompt":"([^"]{0,90})"' -AllMatches -ErrorAction SilentlyContinue)) {
+            $armed = @()
+            $callToCron = @{}
+            foreach ($mi in (Select-String -LiteralPath $f.FullName -Pattern $rosterPattern -AllMatches -ErrorAction SilentlyContinue)) {
                 $tsRaw = ''
                 if ($mi.Line -match '"timestamp":"([^"]+)"') { $tsRaw = $Matches[1] }
                 $ts = [datetime]::MinValue
@@ -400,25 +478,68 @@ if (Test-Path -LiteralPath $ProjectsRoot) {
                     try { $ts = [datetime]::Parse($tsRaw, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() } catch {}
                 }
                 foreach ($g in $mi.Matches) {
-                    $pCut = $g.Groups[2].Value
-                    # cut at the JSON terminator '","' (defensive: the capture's
-                    # character class excludes quotes, so on well-formed input
-                    # the cut never fires — it exists so the dedup key cannot
-                    # grow a neighbor field even if the pattern is widened)
-                    $cutIx = $pCut.IndexOf('","')
-                    if ($cutIx -ge 0) { $pCut = $pCut.Substring(0, $cutIx) }
-                    $pRoot = ($pCut -split '\s+')[0]
-                    if (-not $pRoot) { continue }
-                    $key = $proj.Name + '|' + $g.Groups[1].Value + '|' + $pCut
-                    $e = $roster[$key]
-                    if ($null -eq $e) {
-                        $roster[$key] = [pscustomobject]@{ Ws = $proj.Name; Cron = $g.Groups[1].Value; Root = $pRoot; LastRaw = $tsRaw; Last = $ts }
-                    } elseif ($ts -ge $e.Last) {
-                        # LATEST arming wins per key — last= separates history
-                        # from the living. An unparseable timestamp (MinValue)
-                        # never displaces a good one.
-                        $e.LastRaw = $tsRaw
-                        $e.Last = $ts
+                    if ($g.Groups[6].Success) {
+                        $callId = Get-NearestPrecedingId $mi.Line $g.Index '"tool_use_id":"(call_[^"]+)"'
+                        if ($callId) { $callToCron[$callId] = $g.Groups[6].Value }
+                        continue
+                    }
+                    if ($g.Groups[7].Success) {
+                        # a session that dies takes its crons with it and
+                        # leaves NOTHING — only CronDelete is traced; keep the
+                        # latest trace per id
+                        $did = $g.Groups[7].Value
+                        if ((-not $deleted.ContainsKey($did)) -or ($ts -gt $deleted[$did])) { $deleted[$did] = $ts }
+                        continue
+                    }
+                    $isCarry = $g.Groups[1].Success
+                    $armed += [pscustomobject]@{
+                        Line   = $mi.Line
+                        Index  = $g.Index
+                        Cron   = $(if ($isCarry) { $g.Groups[2].Value } else { $g.Groups[4].Value })
+                        Prompt = $(if ($isCarry) { $g.Groups[3].Value } else { $g.Groups[5].Value })
+                        CronId = $(if ($isCarry) { $g.Groups[1].Value } else { $null })
+                        TsRaw  = $tsRaw
+                        Ts     = $ts
+                    }
+                }
+            }
+            foreach ($a in $armed) {
+                $pCut = $a.Prompt
+                # cut at the JSON terminator '","' (defensive: the capture's
+                # character class excludes quotes, so on well-formed input
+                # the cut never fires — it exists so the dedup key cannot
+                # grow a neighbor field even if the pattern is widened)
+                $cutIx = $pCut.IndexOf('","')
+                if ($cutIx -ge 0) { $pCut = $pCut.Substring(0, $cutIx) }
+                $pRoot = Get-PromptRoot $pCut
+                if (-not $pRoot) { continue }
+                if (-not $a.CronId) {
+                    $callId = Get-NearestPrecedingId $a.Line $a.Index '"id":"(call_[^"]+)"'
+                    if ($callId -and $callToCron.ContainsKey($callId)) { $a.CronId = $callToCron[$callId] }
+                }
+                $key = $proj.Name + '|' + $a.Cron + '|' + $pCut
+                $e = $roster[$key]
+                if ($null -eq $e) {
+                    $roster[$key] = [pscustomobject]@{ Ws = $proj.Name; Cron = $a.Cron; Root = $pRoot; LastRaw = $a.TsRaw; Last = $a.Ts }
+                } elseif ($a.Ts -ge $e.Last) {
+                    # LATEST arming wins per key — last= separates history
+                    # from the living. An unparseable timestamp (MinValue)
+                    # never displaces a good one.
+                    $e.LastRaw = $a.TsRaw
+                    $e.Last = $a.Ts
+                }
+                if ($a.CronId) {
+                    # keyed on (dir, prompt-root, cron id): INTRA-DIR counts
+                    # DISTINCT ids, which the (dir, cron, prompt) roster key
+                    # above cannot hold — two ids, same prompt, same
+                    # expression collapse into ONE roster row
+                    $ik = $proj.Name + '|' + $pRoot + '|' + $a.CronId
+                    $ia = $idArmings[$ik]
+                    if ($null -eq $ia) {
+                        $idArmings[$ik] = [pscustomobject]@{ Ws = $proj.Name; Root = $pRoot; CronId = $a.CronId; Cron = $a.Cron; LastRaw = $a.TsRaw; Last = $a.Ts }
+                    } elseif ($a.Ts -ge $ia.Last) {
+                        $ia.LastRaw = $a.TsRaw
+                        $ia.Last = $a.Ts
                     }
                 }
             }
@@ -468,7 +589,8 @@ if ($rootRows.Count -eq 0) {
 # armings within 48h of the root's newest: two loops armed in the same window,
 # the double-adjoint burn shape. A sibling dir whose last arming slid out of
 # that 48h window is HISTORY, not a live double — that is what last= is for.
-# Re-arming inside ONE dir (session restarts) is never a doublon.
+# Re-arming inside ONE dir (session restarts) is never a DOUBLON: the same-dir
+# double is INTRA-DIR's, right below.
 foreach ($row in $rootRows) {
     $dirs = $rootDirs[$row.Root]
     if ($dirs.Count -lt 2) { continue }
@@ -476,6 +598,40 @@ foreach ($row in $rootRows) {
     if ($live.Count -lt 2) { continue }
     $names = ($live | ForEach-Object { '{0} (last {1})' -f $_.Key, $_.Value.ToString('o') }) -join '; '
     $msg = 'SESSION-ROSTER DOUBLON: prompt-root {0} armed from {1} workspace dirs within 48h: {2}' -f $row.Root, $live.Count, $names
+    Write-Output ('  WARN ' + $msg)
+    $flags.Add($msg)
+}
+
+# INTRA-DIR (#1459) — ONE workspace dir, ONE prompt-root, MORE THAN ONE
+# distinct cron id whose latest armings sit within 48h of the newest: two
+# sessions of the same dir each armed the loop. Measured 2026-12-05 on
+# po-2025 (CoursIA): 6238a311 armed 04:04:18Z and d2dc094e armed 04:17:10Z,
+# same prompt, same expression — the lane fired twice per period for 3h56,
+# and DOUBLON never said a word, because it counts DIRS.
+# Keyed on (dir, prompt-root), never the dir alone: one dir legitimately
+# holds several DIFFERENT loops. An id whose latest "Cancelled job" trace is
+# LATER than its last arming is retired — delete, then re-arm is the everyday
+# "re-arm my cron" gesture, not a split brain. The roster says ARMED, never
+# ALIVE: a session that dies takes its crons with it and leaves no trace, so
+# the ids printed here are CANDIDATES and the nominative decision (CronList,
+# CronDelete) stays with the session that carries them. An arming whose cron
+# id could not be bound is not counted.
+$intraGroups = @{}
+foreach ($ia in $idArmings.Values) {
+    if ($deleted.ContainsKey($ia.CronId) -and ($deleted[$ia.CronId] -ge $ia.Last)) { continue }
+    $ig = $ia.Ws + '|' + $ia.Root
+    if (-not $intraGroups.ContainsKey($ig)) { $intraGroups[$ig] = @() }
+    $intraGroups[$ig] += $ia
+}
+foreach ($ig in $intraGroups.Keys) {
+    $cands = @($intraGroups[$ig])
+    if ($cands.Count -lt 2) { continue }
+    $newest = [datetime]::MinValue
+    foreach ($c in $cands) { if ($c.Last -gt $newest) { $newest = $c.Last } }
+    $live = @($cands | Where-Object { ($newest - $_.Last).TotalHours -le 48 } | Sort-Object Last -Descending)
+    if ($live.Count -lt 2) { continue }
+    $names = ($live | ForEach-Object { '{0} ({1}, last {2})' -f $_.CronId, $_.Cron, $_.Last.ToString('o') }) -join '; '
+    $msg = 'SESSION-ROSTER INTRA-DIR: prompt-root {0} armed as {1} distinct cron ids in ONE workspace dir within 48h: {2}: {3}' -f $live[0].Root, $live.Count, $live[0].Ws, $names
     Write-Output ('  WARN ' + $msg)
     $flags.Add($msg)
 }
@@ -514,7 +670,7 @@ if ($incomplete.Count -gt 0) {
 if ($flags.Count -eq 0) {
     # Scoped claim: this scan checks defined signatures; absence of a flag is
     # absence OF THOSE SIGNATURES, never proof that no split-brain exists.
-    Write-Output "  OK - none of the checked signatures found (duplicate session, double-fired command, duplicate/direct launcher, failing task result, duplicate cron arming)."
+    Write-Output "  OK - none of the checked signatures found (duplicate session, double-fired command, duplicate/direct launcher, failing task result, duplicate cron arming across dirs or inside one)."
 }
 Write-Output ""
 Write-Output "  Sources: transcripts (live sessions), Win32_Process (bursts), Get-ScheduledTask (launchers), transcripts again (cron roster, #362)."
