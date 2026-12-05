@@ -137,6 +137,8 @@ import {
   withCallSignal,
 } from "./shared/call-context.js";
 import { sseResponseToJson } from "./shared/collect-sse-message.js";
+// #431 AC3 — the bounded-wait rejection the cascade answers with a skip.
+import { StepBusyError } from "./shared/concurrency-limiter.js";
 import type { ConnectionErrorKind } from "./shared/connection-error.js";
 import {
   buildConnectionErrorMessage,
@@ -200,12 +202,13 @@ import {
 } from "./shared/responses-leg-issuer.js";
 import { setServedModel } from "./shared/served-model-header.js";
 // #431: the skip-wire header — read by exactly one consumer (the cascade
-// loop) and set here on TWO handler-side emitters: the `media` refusal
-// (#575, row 7a) and the `busy` concurrency refusal (#679/#684, row 7b).
-// Wire contract: shared/step-skip.ts.
+// loop) and set here on THREE handler-side emitters: the `media` refusal
+// (#575), the `busy` plan-concurrency refusal (#679/#684) and the `busy`
+// bounded-wait skip (#641). Wire contract: shared/step-skip.ts.
 import {
   CONCURRENCY_REFUSAL_SKIP_DETAIL,
   STEP_SKIP_HEADER,
+  cascadeStepBusyWaitMs,
   classifyConcurrencyRefusal,
   encodeStepSkipHeader,
 } from "./shared/step-skip.js";
@@ -899,6 +902,32 @@ export class ComposedHandler implements ModelHandler {
       // Stats must never crash claudish
     }
     return abortedResponse();
+  }
+
+  /**
+   * #431 AC3 — the bounded concurrency wait expired on a marked cascade step.
+   * A labeled 529 carrying `x-claudish-step-skip: busy` (the same vocabulary as
+   * the plan-concurrency refusal path) so the cascade advances past a non-last
+   * step with no failure mark. The last step and non-cascade callers surface it
+   * as an ordinary retryable overload.
+   */
+  private buildBusySkipResponse(err: StepBusyError): Response {
+    const response = new Response(
+      JSON.stringify(
+        wrapAnthropicError(
+          529,
+          `${this.provider.displayName} busy — no concurrency slot within the bounded wait (${err.waitedMs}ms)`,
+          "overloaded_error"
+        )
+      ),
+      { status: 529, headers: { "Content-Type": "application/json" } }
+    );
+    response.headers.set("Retry-After", "2");
+    response.headers.set(
+      STEP_SKIP_HEADER,
+      encodeStepSkipHeader("busy", `wait=${err.waitedMs}ms label=${err.label}`)
+    );
+    return response;
   }
 
   /**
@@ -2190,10 +2219,14 @@ export class ComposedHandler implements ModelHandler {
     // Every queue admission of this request: with the call's signal when one
     // is installed, so a queue that honours it drops the call while it waits;
     // called exactly as before otherwise.
+    // #431 AC3: only a loop-marked CASCADE STEP attempt carries a busy budget —
+    // nominal, walk and non-cascade callers read undefined and keep today's
+    // unbounded FIFO.
     const enqueue = (fn: () => Promise<Response>): Promise<Response> =>
-      callSignal
-        ? this.provider.enqueueRequest!(fn, { signal: callSignal })
-        : this.provider.enqueueRequest!(fn);
+      this.provider.enqueueRequest!(fn, {
+        ...(callSignal ? { signal: callSignal } : {}),
+        busyWaitMs: cascadeStepBusyWaitMs(c),
+      });
 
     let response: Response;
     try {
@@ -2207,6 +2240,19 @@ export class ComposedHandler implements ModelHandler {
     } catch (error: any) {
       // A stopped call first: no classification, no stderr, no recovery.
       if (callAborted(c)) return this.respondCallAborted(startTime, fallbackMeta);
+      // #431 AC3: the bounded busy wait expired on a marked cascade step.
+      // Never confuse this with a connection error — the retry below would
+      // re-queue behind the same saturated limiter and pay the whole ladder
+      // again. Answer the labeled 529 with the skip header: the cascade
+      // advances past a non-last step with no failure mark, and every other
+      // caller surfaces it as an ordinary retryable overload.
+      if (error instanceof StepBusyError) {
+        log(
+          `[StepBusy] provider=${this.provider.displayName} model=${this.targetModel} waited=${error.waitedMs}ms — no concurrency slot (#431)`,
+          true // forceConsole — operational event
+        );
+        return this.buildBusySkipResponse(error);
+      }
       // A failure to even REACH the provider (DNS can't resolve, connection
       // refused, host unreachable) is a LOCAL network problem, not an upstream
       // server error. Surface it as a connection_error with an honest,

@@ -496,7 +496,12 @@ function buildSimpleHandler(
       headers: ctx.provider.headers,
       authScheme: "bearer",
     };
-    const transport = new OpenAIProviderTransport(remoteProvider, finalModel, apiKey);
+    const transport = new OpenAIProviderTransport(
+      remoteProvider,
+      finalModel,
+      apiKey,
+      ep.maxConcurrency
+    );
     return new ComposedHandler(transport, ctx.targetModel, finalModel, ctx.port, {
       adapter: openAiFamilyAdapter(wire.api, finalModel),
       tokenStrategy: "delta-aware",
@@ -516,7 +521,7 @@ function buildSimpleHandler(
     headers: ctx.provider.headers,
     authScheme: ctx.provider.authScheme ?? "x-api-key",
   };
-  const transport = new AnthropicProviderTransport(remoteProvider, apiKey);
+  const transport = new AnthropicProviderTransport(remoteProvider, apiKey, ep.maxConcurrency);
   const adapter = new AnthropicAPIFormat(finalModel, ctx.provider.name);
   return new ComposedHandler(transport, ctx.targetModel, finalModel, ctx.port, {
     adapter,
@@ -568,7 +573,12 @@ function buildComplexHandler(
         authScheme: ep.authScheme ?? "bearer",
         streamFormatOverride: ep.streamFormat,
       };
-      const transport = new OpenAIProviderTransport(remoteProvider, finalModel, apiKey);
+      const transport = new OpenAIProviderTransport(
+        remoteProvider,
+        finalModel,
+        apiKey,
+        ep.maxConcurrency
+      );
       return new ComposedHandler(transport, ctx.targetModel, finalModel, ctx.port, {
         adapter: openAiFamilyAdapter(wire.api, finalModel),
         tokenStrategy: "delta-aware",
@@ -588,7 +598,7 @@ function buildComplexHandler(
         authScheme: ep.authScheme ?? "x-api-key",
         streamFormatOverride: ep.streamFormat,
       };
-      const transport = new AnthropicProviderTransport(remoteProvider, apiKey);
+      const transport = new AnthropicProviderTransport(remoteProvider, apiKey, ep.maxConcurrency);
       const adapter = new AnthropicAPIFormat(finalModel, ctx.provider.name);
       return new ComposedHandler(transport, ctx.targetModel, finalModel, ctx.port, {
         adapter,
