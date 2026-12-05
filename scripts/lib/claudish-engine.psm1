@@ -3059,6 +3059,81 @@ function Get-CaptureArchivePolicy {
     }
 }
 
+function Test-OffsiteOwnDeposit {
+    <#
+        Is the off-site destination at DestBytes THIS seat's own earlier deposit?
+
+        #1402: the size guard of Get-OffsiteWriteVerdict states its cause as
+        "another producer owns this name". On the hub (2026-12-03/04) all four
+        refused destinations were the seat's OWN deposits - the sha manifest the
+        same script writes recorded each name at the destination's exact size -
+        and the local canonical had been appended to after the deposit by the
+        pre-#1355 code. The refusal is right (a verified archive is never
+        replaced by an unverified one); only its wording was wrong, and it sent
+        an operator looking for a foreign writer that did not exist.
+
+        The evidence is the #389 record: a manifest entry for this archive name
+        whose recorded byte count equals the destination's. It ATTRIBUTES the
+        destination (name and size match); it does not compare contents. Absent
+        a record, or a record at another size, the answer is "not proven own"
+        and the caller keeps the #208 wording - an unrecorded name is never
+        claimed as this seat's own.
+
+        Pure: takes the entries hashtable Read-ShaManifest returns. A malformed
+        record answers "not proven own", never throws: bytes must be a whole
+        number (an integral JSON value, or a string of ASCII digits) - a null
+        is not zero and 1.4 is not one byte (#1476 review).
+    #>
+    param(
+        [hashtable]$Entries = @{},
+        [Parameter(Mandatory)] [string]$Archive,
+        [long]$DestBytes = 0
+    )
+    $rec = $null
+    if ($Entries -and $Entries.ContainsKey($Archive)) { $rec = $Entries[$Archive] }
+    if (-not $rec) {
+        return [pscustomobject]@{ IsOwn = $false; RecordedUtc = ''; Reason = 'no manifest record for this name' }
+    }
+    # Strict: [long] alone would read 1.4 as 1 byte and $null as 0 bytes, and a
+    # 0-byte record would then "prove" a 0-byte destination own.
+    $recBytes = $null
+    $rawBytes = $rec.bytes
+    try {
+        if ($rawBytes -is [long] -or $rawBytes -is [int] -or $rawBytes -is [int16] -or
+            $rawBytes -is [byte] -or $rawBytes -is [uint16] -or $rawBytes -is [uint32] -or $rawBytes -is [uint64]) {
+            $recBytes = [long]$rawBytes
+        } elseif ($rawBytes -is [string] -and $rawBytes -match '^[0-9]+\z') {
+            $recBytes = [long]::Parse($rawBytes, [System.Globalization.CultureInfo]::InvariantCulture)
+        }
+    } catch { $recBytes = $null }
+    if ($null -eq $recBytes) {
+        return [pscustomobject]@{ IsOwn = $false; RecordedUtc = ''; Reason = 'manifest record carries no whole byte count' }
+    }
+    if ($recBytes -ne $DestBytes) {
+        return [pscustomobject]@{ IsOwn = $false; RecordedUtc = ''; Reason = ('manifest record is at {0} bytes, destination is {1} bytes' -f $recBytes, $DestBytes) }
+    }
+    # A manifest parsed by ConvertFrom-Json hands the ISO string back as a
+    # [datetime]; [string] on it renders the HOST culture (11/01/2026 02:56:25),
+    # which is locale-dependent and unreadable in a journal line. Render the
+    # record's own UTC instant invariantly instead, and never shift a value the
+    # manifest gave without a zone (an Unspecified kind is this seat's UTC).
+    $whenRaw = $rec.recorded
+    if ($whenRaw -is [datetime]) {
+        $dtWhen = [datetime]$whenRaw
+        if ($dtWhen.Kind -eq [System.DateTimeKind]::Unspecified) { $dtWhen = [datetime]::SpecifyKind($dtWhen, [System.DateTimeKind]::Utc) }
+        # The format string alone is NOT invariant: 'yyyy' follows the host
+        # calendar (th-TH renders 2569 for 2026), ':' the host time separator.
+        $when = $dtWhen.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+    } else {
+        $when = [string]$whenRaw
+    }
+    return [pscustomobject]@{
+        IsOwn      = $true
+        RecordedUtc = $when
+        Reason     = ('manifest attributes this name at these exact {0} bytes to this seat''s own deposit{1}' -f $DestBytes, $(if ($when) { " (recorded $when)" } else { '' }))
+    }
+}
+
 function Get-OffsiteWriteVerdict {
     <#
         Decides whether THIS run may overwrite a file that already exists at the
@@ -3083,11 +3158,23 @@ function Get-OffsiteWriteVerdict {
                                          refusing below (#1113).
           - Same size as this run's   -> idempotent re-upload, fine as-is (a
                                          retried night must not start failing).
-          - Different size            -> REFUSE, naming both sizes. A different
-                                         size on a name this run owns means
-                                         another producer wrote it; there is no
-                                         benign interpretation, and the correct
-                                         action is never to overwrite.
+          - Different size            -> REFUSE, naming both sizes. The size
+                                         guard holds in EVERY case; only the
+                                         cause it names is decided by the
+                                         sha manifest (#1402), through
+                                         Test-OffsiteOwnDeposit: a record for
+                                         this name AT THE DESTINATION'S SIZE
+                                         attributes it to this seat's own
+                                         earlier deposit - most likely the
+                                         local archive was appended to or
+                                         re-packed after deposit (pre-#1355).
+                                         That is attribution, not a content
+                                         check: which entries differ is NOT
+                                         verified here. No
+                                         record at that size keeps the #208
+                                         reading: another producer owns the
+                                         name. Both refuse; neither
+                                         overwrites.
 
         Returns an object (Action: write | idempotent | refuse) rather than
         throwing, same contract as Get-CaptureArchivePolicy.
@@ -3095,7 +3182,9 @@ function Get-OffsiteWriteVerdict {
     param(
         [bool]$DestExists = $false,
         [long]$DestBytes = 0,
-        [long]$LocalBytes = 0
+        [long]$LocalBytes = 0,
+        [bool]$DestIsOwnDeposit = $false,
+        [string]$DepositRecordedUtc = ''
     )
     if (-not $DestExists) {
         return [pscustomobject]@{ Action = 'write'; Reason = 'destination absent' }
@@ -3112,9 +3201,16 @@ function Get-OffsiteWriteVerdict {
             Reason = ("destination already holds these exact {0} bytes" -f $LocalBytes)
         }
     }
+    if ($DestIsOwnDeposit) {
+        $when = if ($DepositRecordedUtc) { " (recorded $DepositRecordedUtc)" } else { '' }
+        return [pscustomobject]@{
+            Action = 'refuse'
+            Reason = ("destination exists with a DIFFERENT size (dest {0} bytes vs this run {1} bytes) and the sha manifest attributes that destination to THIS seat's own deposit{2} - name and size match, an attribution clue, not a content check; the likely cause is a local archive appended to or re-packed AFTER its deposit (pre-#1355 code), and whether it holds entries the off-site copy lacks is NOT verified - compare both copies before any action; overwriting would replace a verified archive with an unverified one" -f $DestBytes, $LocalBytes, $when)
+        }
+    }
     return [pscustomobject]@{
         Action = 'refuse'
-        Reason = ("destination exists with a DIFFERENT size (dest {0} bytes vs this run {1} bytes) - another producer owns this name; overwriting would destroy it" -f $DestBytes, $LocalBytes)
+        Reason = ("destination exists with a DIFFERENT size (dest {0} bytes vs this run {1} bytes) - no sha manifest record at that size proves it this seat's own deposit, so another producer is assumed to own this name; overwriting would destroy it" -f $DestBytes, $LocalBytes)
     }
 }
 # --- off-site sha256 manifest (#389) -----------------------------------------
@@ -3852,6 +3948,7 @@ Export-ModuleMember -Function @(
     'Get-CapturePartialInfo'
     'Get-CaptureArchivePolicy'
     'Get-OffsiteWriteVerdict'
+    'Test-OffsiteOwnDeposit'
     'Get-ShaManifestPath'
     'Read-ShaManifest'
     'Update-ShaManifest'

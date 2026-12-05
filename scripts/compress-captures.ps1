@@ -687,6 +687,14 @@ foreach ($day in $daysToArchive) {
           $destItem = Get-Item -LiteralPath $dest -ErrorAction SilentlyContinue
           $destBytes = 0L
           if ($destItem) { $destBytes = $destItem.Length }
+          # #1402: the sha manifest decides the WORDING of a size refusal, never
+          # the action. THIS site is already shielded by #1355 above: when the
+          # destination is this seat's own deposit at its recorded size, $ownCopy
+          # is true, the loose files go to a fresh day part and no refusal is
+          # reached at all. Measured (05/12): the four hub nights that said
+          # "another producer owns this name" came from the re-upload pass, which
+          # carries the own-deposit wording; adding it here was unreachable and
+          # was removed rather than kept as dead code.
           $verdict = Get-OffsiteWriteVerdict -DestExists ([bool]$destItem) -DestBytes $destBytes -LocalBytes $archBytes
           if ($verdict.Action -eq 'refuse') {
             $errors++
@@ -856,7 +864,13 @@ if ($GDriveDir -and (Test-Path -LiteralPath $ArchiveDir) -and (Test-Path -Litera
     $destItem = Get-Item -LiteralPath $dest -ErrorAction SilentlyContinue
     $destBytes = 0L
     if ($destItem) { $destBytes = $destItem.Length }
-    $verdict = Get-OffsiteWriteVerdict -DestExists ([bool]$destItem) -DestBytes $destBytes -LocalBytes $arch.Length
+    # #1402: same manifest-first WORDING as the in-loop upload above - read per
+    # archive, because this pass itself updates the manifest on a successful
+    # re-upload. The action is unchanged: never overwrite a different size.
+    $ownDepManifest = Read-ShaManifest -Path (Get-ShaManifestPath -GDriveDir $GDriveDir -MachineTag $MachineTag)
+    $ownDep = Test-OffsiteOwnDeposit -Entries $ownDepManifest.Entries -Archive $arch.Name -DestBytes $destBytes
+    $verdict = Get-OffsiteWriteVerdict -DestExists ([bool]$destItem) -DestBytes $destBytes -LocalBytes $arch.Length `
+                 -DestIsOwnDeposit ([bool]$ownDep.IsOwn) -DepositRecordedUtc $ownDep.RecordedUtc
     if ($verdict.Action -eq 'refuse') {
       $errors++
       Log ("REFUSE {0}: off-site {1} -> local kept, NOT overwritten" -f $arch.BaseName, $verdict.Reason)
