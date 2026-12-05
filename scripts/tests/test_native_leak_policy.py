@@ -557,6 +557,77 @@ def test_session_axis_unreadable_body_is_counted_nowhere():
     assert "(corps illisible):1" in po, po
 
 
+def test_phase5_reads_each_opus_body_exactly_once():
+    """C.1 (#1453) — the session key is read on the SAME bytes phase 5 already
+    holds: one body read per Opus, never a second pass over the corpus.
+
+    The mutant this pin exists for re-reads the body ("corps relu une 2ᵉ
+    fois"): it would double the corpus I/O silently — phase 5 already holds
+    the whole body, thousands of MB on a 7-day window — and the values would
+    be identical, so no output-level pin can see it. The spy counts the
+    (path, size) pairs: a head read at 1024 B per Opus (phase 3, deduped) and
+    ONE whole-body read (size None). 40 Opus = two 32-path lots, so the lot
+    boundary is crossed too.
+    """
+    _spec = importlib.util.spec_from_file_location("nc", _SCRIPT)
+    nc = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(nc)
+
+    class _SpyPool:
+        def __init__(self):
+            self.calls = collections.defaultdict(list)
+
+        def read_heads(self, paths, size, workers=16):
+            out = []
+            for p in paths:
+                self.calls[p].append(size)
+                try:
+                    with open(p, "rb") as fh:
+                        data = fh.read() if size is None else fh.read(size)
+                    out.append(data.decode("utf-8", errors="replace"))
+                except OSError:
+                    out.append(None)
+            return out
+
+    d = tempfile.mkdtemp(prefix="leak-once-")
+    _anchor(d)
+    resps, req_index, req_paths = [], {}, []
+    for i in range(40):
+        counter = 100 + i
+        ts_req = f"2026-11-09T06-{i:02d}-00-000Z"
+        ts_resp = f"2026-11-09T06-{i:02d}-05-000Z"
+        _req(d, 1, counter, ts_req, "myia-po-2024", device="0b9b0d8c",
+             body=_session_body(_SID_A, _cwd_text("dir-a")))
+        _resp(d, 1, 500 + i, ts_resp, "claude-opus-5-5", counter)
+        req_path = os.path.join(d, f"req-1-{counter}-{ts_req}-direct.json")
+        req_paths.append(req_path)
+        req_index[("1", counter)] = [(datetime(2026, 11, 9, 6, i, 0), req_path)]
+        resps.append((datetime(2026, 11, 9, 6, i, 5), "1",
+                      os.path.join(d, f"resp-1-r{500 + i}-{ts_resp}"
+                                      "-native-claude-opus-5-5.sse")))
+    req_index[("9", 1)] = [(datetime(2026, 11, 9, 1, 0, 0),
+                            os.path.join(d, "req-9-1-2026-11-09T01-00-00-000Z-direct.json"))]
+    spy = _SpyPool()
+    nc._load_blind_spot = lambda: spy
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = nc.leak_policy(resps, req_index, "myia-ai-01", workers=1)
+    text = out.getvalue()
+    assert code == 0, text
+    po = _row(text, "myia-po-2024")
+    assert po.split()[1:3] == ["40", "40"], po
+    assert "lanes=dir-a:40" in po and "sessions=1 " in po, po
+    # Each Opus: ONE envelope head (1024 B) and ONE whole body (None) —
+    # in that phase order, and exactly once each.
+    for p in req_paths:
+        assert spy.calls[p] == [1024, None], \
+            "an Opus body must be read exactly once (C.1): %s -> %r" \
+            % (os.path.basename(p), spy.calls[p])
+    whole_body_reads = [p for p, sizes in spy.calls.items() if None in sizes]
+    assert len(whole_body_reads) == 40, \
+        "one whole-body read per Opus, no more: %d" % len(whole_body_reads)
+
+
 def test_session_control_refuses_on_disagreement():
     """C.5 fourth pin — an axis that does not add up to the Opus figure is a
     refusal that NAMES the machine and both figures, never a PASS."""

@@ -126,6 +126,7 @@ Usage:
 """
 import argparse
 import datetime
+import importlib.util
 import json
 import os
 import random
@@ -134,6 +135,25 @@ import sys
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+
+
+def _load_lib(name):
+    """Charge une lib de scripts/lib/ — une copie par semantique, pas deux."""
+    from pathlib import Path
+
+    p = Path(__file__).resolve().parent / "lib" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# #1453 suite — le parseur de session n'est PAS defini ici. Une seule copie
+# vit dans lib/session_key.py (JSON `{"session_id":…}`, forme plate
+# `user_…_session_…`, enveloppe ou corps nu, dernier recours borne) : la
+# troisieme copie privee de ce script ne lisait que la forme JSON et nommait
+# une AUTRE session que les deux autres instruments sur les formes plates.
+_SESSION_KEY = _load_lib("session_key")
 
 REQ_RE = re.compile(r"^req-(\d+)-(\d+)-(\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d\d\dZ)-(.+)\.json$")
 # A window bound: the ISO habit (T18:00:00, T18:00:00.500, optional Z) and the
@@ -290,28 +310,24 @@ def pairwise_prefix_stats(items):
     return pairs, hist
 
 
-def session_key(body):
-    """Session key from body.metadata.user_id, None when unattributed.
+def session_key(raw):
+    """Session key of one capture — `lib/session_key.py`, pas une copie (#1453).
 
-    `user_id` is a JSON STRING whose `session_id` field is the session key
-    (measured on the live corpus: its keys are device_id, account_uuid,
-    session_id).
+    Le corps est deja en memoire ici (`read_capture` l'a decode) ; la lib le
+    RELECTURE depuis les octets, un `json.loads` de plus, parce que le
+    predicat doit rester UN (les deux autres appelants lui passent aussi des
+    octets). La forme plate `user_…_session_…` etait absente de la copie privee
+    d'ici : 175 requetes du corpus du 02/12 se lisaient sous une AUTRE session
+    que le parseur canonique.
+
+    `structural_only=True` (revue #1472) : cet axe DOIT laisser non attribuee
+    une requete dont le corps cite un identifiant de session sans le porter
+    dans `metadata.user_id`. Le dernier recours de la lib scannerait les
+    octets et l'attribuerait a une session qu'elle ne fait que mentionner —
+    la copie privee d'ici n'avait aucun scan, et ce mode conserve ce
+    comportement par choix, pas par oubli.
     """
-    metadata = body.get("metadata")
-    if not isinstance(metadata, dict):
-        return None
-    raw = metadata.get("user_id")
-    if not isinstance(raw, str):
-        return None
-    try:
-        inner = json.loads(raw)
-    except ValueError:
-        return None
-    if isinstance(inner, dict):
-        sid = inner.get("session_id")
-        if isinstance(sid, str) and sid:
-            return sid
-    return None
+    return _SESSION_KEY.session_key(raw, structural_only=True)
 
 
 def envelope_fields(head_text):
@@ -514,7 +530,7 @@ def read_capture(path, want_body, lane=LANE_UNKNOWN):
     return {
         "machine": machine,
         "model": model,
-        "session": session_key(body),
+        "session": session_key(raw),
         "has_system": has_system,
         "system": canon(body["system"]) if has_system else b"",
         "body": canon(body) if want_body else None,
@@ -530,6 +546,11 @@ def enumerate_window(dirpath, since, until):
 
     Both bounds are normalised to the filename ts form first, so a caller
     passing the colon-ISO spelling gets the window it named.
+
+    The COUNT is over the window, not the directory: a corpus directory holds
+    every day it kept (hundreds of thousands of names), and only the names
+    whose ts falls in [since, until) belong to this run — `len(...)` is the
+    window's request count, never a count of the folder.
     """
     since = normalize_bound(since) if since else None
     until = normalize_bound(until) if until else None

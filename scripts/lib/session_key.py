@@ -31,6 +31,13 @@ tourne QUE quand la lecture structuree n'a rien trouve : un identifiant cite
 dans une transcription est un hazard reel (le piege 3 du marqueur cwd), et
 c'est pourquoi il ne passe jamais en premier.
 
+`structural_only=True` le COUPE : un corps sans metadata rend None au lieu du
+premier jeton de forme session trouve n'importe ou dans les octets. C'est le
+mode des appelants dont l'axe est construit sur la requete elle-meme
+(`prefix-concurrent.py`, revue #1472) : son ancien parseur prive n'avait aucun
+scan, et le scan transformerait une requete NON ATTRIBUEE en attribution a une
+session qu'elle se contente de citer.
+
 `raw` accepte bytes (lecture fichier de l'instrument canonique) et str (le pool
 de lecture de blind_spot rend du texte decode) : le motif porte sur des octets,
 la coercition est sans perte pour les formes ASCII qu'il cherche.
@@ -43,7 +50,7 @@ SESSION_JSON = re.compile(rb'"session_id"\s*:\s*"([0-9a-fA-F-]{8,})"')
 SESSION_FLAT = re.compile(rb"_session_([0-9a-f-]{8,})")
 
 
-def session_key(raw: bytes | str) -> str | None:
+def session_key(raw: bytes | str, structural_only: bool = False) -> str | None:
     """The request's session id, from `metadata.user_id` — or None.
 
     A capture file is an ENVELOPE (`{"body": {…the request…}}`); before the
@@ -52,6 +59,11 @@ def session_key(raw: bytes | str) -> str | None:
     "session_id":…}`) or the flat `user_<hash>_account_<uuid>_session_<uuid>`.
     A body without metadata is NOT an error: non-CC traffic has none, and a
     missing session stays `None` rather than a fake bucket.
+
+    `structural_only=True` never runs the last-ditch scan: with no
+    `metadata.user_id` the answer is None, never a session id quoted in the
+    transcript bytes. A `metadata` that is not a dict (a list, a string) is
+    the same absence, not an AttributeError.
     """
     rawb = raw.encode("utf-8", "replace") if isinstance(raw, str) else raw
     payload = None
@@ -62,7 +74,10 @@ def session_key(raw: bytes | str) -> str | None:
     except ValueError:
         payload = None
     if isinstance(payload, dict):
-        uid = (payload.get("metadata") or {}).get("user_id")
+        metadata = payload.get("metadata")
+        # A non-dict `metadata` (a list, a string) is an absence like any
+        # other: `(list or {}).get` raised AttributeError on that shape.
+        uid = metadata.get("user_id") if isinstance(metadata, dict) else None
         if isinstance(uid, str):
             if uid.lstrip().startswith("{"):
                 try:
@@ -77,6 +92,9 @@ def session_key(raw: bytes | str) -> str | None:
             return None
     # Envelope unparseable or metadata absent: last-ditch scan. Quoted session
     # ids inside transcript content are a real hazard (the marker's TRAP 3),
-    # which is why this path only runs when the structured read found nothing.
+    # which is why this path only runs when the structured read found nothing
+    # — and why a caller can switch it off entirely.
+    if structural_only:
+        return None
     m = SESSION_JSON.search(rawb) or SESSION_FLAT.search(rawb)
     return m.group(1).decode("ascii", "replace") if m else None
