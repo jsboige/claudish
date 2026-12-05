@@ -628,6 +628,7 @@ if "%1"=="inspect" goto :inspect
 exit /b 0
 :logs
 if "%3"=="--tail" goto :tail
+if exist "%FE_SHIM_DIR%\argv.txt" >>"%FE_SHIM_DIR%\argv.txt" echo %*
 if exist "%FE_SHIM_DIR%\since_out.txt" type "%FE_SHIM_DIR%\since_out.txt"
 if exist "%FE_SHIM_DIR%\since_hang.flag" ping -n 9 127.0.0.1 >nul 2>&1
 exit /b 0
@@ -656,7 +657,7 @@ exit /b 0
             }
 
             function Initialize-FeFixture([string]$Mode) {
-                foreach ($f in @('since_out.txt', 'since_hang.flag', 'tail_out.txt', 'tail_err.txt', 'tail_exit.txt')) {
+                foreach ($f in @('since_out.txt', 'since_hang.flag', 'tail_out.txt', 'tail_err.txt', 'tail_exit.txt', 'argv.txt')) {
                     Remove-Item -LiteralPath (Join-Path $script:FeShimDir $f) -Force -ErrorAction SilentlyContinue
                 }
                 foreach ($f in @('failover-events-state.json', 'failover-events.log')) {
@@ -825,6 +826,111 @@ exit /b 0
             $out | Should -Not -Match '\[failover-events\] ok '
             (Read-FeShared (Join-Path $script:FeHome 'failover-events-state.json')) | Should -Be $fx.StateText
         }
+
+        It '#1446: a read killed at its bound costs ONE SLICE — the next tick closes its window at since+slice, not at now' {
+            # The spiral this pins: the window used to be open-ended (`--since`
+            # alone), so a tick killed at its docker bound did not shrink the
+            # next window — it GREW it, and the collector stayed in a burst
+            # until a lucky fast read swallowed the backlog (04/12: 46 of 96
+            # ticks not measured, four bursts up to 25, catch-ups of 287 895
+            # lines). Red against that script, in two places: the shim receives
+            # no `--until`, and the watermark jumps from the held instant to
+            # now instead of advancing one slice.
+            $null = Initialize-FeFixture -Mode 'hang'
+            $now = (Get-Date).ToUniversalTime()
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $fmt = 'yyyy-MM-ddTHH:mm:ss.fffZ'
+            $backlogSince = $now.AddMinutes(-60).ToString($fmt, $inv)
+            $state = '{"SinceUtc":"' + $backlogSince + '","Seen":[],"InstanceId":"","History":[]}'
+            [System.IO.File]::WriteAllText((Join-Path $script:FeHome 'failover-events-state.json'), $state, (New-Object System.Text.UTF8Encoding($false)))
+
+            # Tick 1: the docker CLI hangs past its 6 s bound and is killed.
+            $run1 = Start-FeCollector -Tag 'spiral-killed' -BudgetSec 6
+            $run1.Process.WaitForExit(45000) | Should -Be $true
+            $run1.Process.ExitCode | Should -Be 1
+            $st1 = (Read-FeShared (Join-Path $script:FeHome 'failover-events-state.json')) | ConvertFrom-Json
+            $st1.WatermarkReason | Should -Be 'held-not-measured'
+            (ConvertTo-DockerSinceInstant $st1.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $backlogSince)
+
+            # Tick 2: docker answers again, the backlog is still 60 min deep and
+            # both lines sit inside the FIRST slice (so the coherence probe sees
+            # the current segment).
+            Remove-Item -LiteralPath (Join-Path $script:FeShimDir 'since_hang.flag') -Force
+            $w = $now.AddMinutes(-50).ToString('yyyy-MM-ddTHH:mm:ss.fffffff', $inv) + '00Z'
+            $t = $now.AddMinutes(-46).ToString('yyyy-MM-ddTHH:mm:ss.fffffff', $inv) + '00Z'
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'since_out.txt'), ('{0} [Failover] ARMED bucket backlog (sonnet nominal) ttl=10min' -f $w) + "`r`n")
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'tail_out.txt'), ('{0} [Request] pid=1 reqN=9 model=x' -f $t) + "`r`n")
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'argv.txt'), '')
+
+            $run2 = Start-FeCollector -Tag 'spiral-bounded'
+            $run2.Process.WaitForExit(60000) | Should -Be $true
+            $run2.Process.ExitCode | Should -Be 0
+            $out2 = Read-FeShared $run2.Out
+            $out2 | Should -Match 'until='
+
+            $argv = Read-FeShared (Join-Path $script:FeShimDir 'argv.txt')
+            $argv | Should -Match '--until'
+            $m = [regex]::Match($argv, '--until\s+(\S+)')
+            $m.Success | Should -Be $true
+            $untilText = $m.Groups[1].Value.Trim('"')
+            $sinceDt = [datetime]::Parse($backlogSince, $inv, ([System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal))
+            $expectedUntil = $sinceDt.AddMinutes(15).ToString($fmt, $inv)
+            # One slice, not the backlog: the close is since+15 min, well before now.
+            $untilText | Should -Be $expectedUntil
+            [string]::CompareOrdinal($untilText, $now.AddMinutes(-30).ToString($fmt, $inv)) | Should -BeLessThan 0
+
+            $st2 = (Read-FeShared (Join-Path $script:FeHome 'failover-events-state.json')) | ConvertFrom-Json
+            $st2.WatermarkReason | Should -Be 'window-start'
+            (ConvertTo-DockerSinceInstant $st2.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $untilText)
+            # ConvertFrom-Json hands back a [datetime]: render both sides the
+            # way the collector does, never compare the object to its text.
+            (ConvertTo-DockerSinceInstant $st2.Last.UntilUtc) | Should -Be (ConvertTo-DockerSinceInstant $untilText)
+            $st2.Last.SliceSaturated | Should -Be $true
+            (Read-FeShared (Join-Path $script:FeHome 'failover-events.log')) | Should -Match '\[Failover\] ARMED bucket backlog'
+        }
+    }
+}
+
+Describe 'the docker-logs window is bounded to one slice (#1446)' {
+    # An open-ended `--since` window turns one slow (killed) read into a burst:
+    # the next window is bigger, not smaller, and only a lucky fast read ends
+    # the burst (04/12: 46 of 96 ticks not measured). The close is
+    # `until = min(window start, since + SliceMinutes)`; a measured tick moves
+    # the watermark to that close, so a backlog catches up one slice per tick.
+    BeforeAll {
+        $script:BoundCollectorPath = Join-Path $script:ScriptsRoot 'failover-events-collect.ps1'
+        $tk = $null; $pe = $null
+        $script:BoundAst = [System.Management.Automation.Language.Parser]::ParseFile($script:BoundCollectorPath, [ref]$tk, [ref]$pe)
+        $script:BoundParseErrors = @($pe).Count
+    }
+
+    It 'until = since + slice when the backlog is deeper than a slice' {
+        (Get-FailoverWindowUntil -SinceUtc '2026-12-04T20:00:00.000Z' -WindowStartUtc '2026-12-04T22:00:00.000Z' -SliceMinutes 15) | Should -Be '2026-12-04T20:15:00.000Z'
+    }
+
+    It 'an up-to-date collector keeps the old window shape: until IS the pre-invocation instant' {
+        (Get-FailoverWindowUntil -SinceUtc '2026-12-04T21:50:00.000Z' -WindowStartUtc '2026-12-04T22:00:00.000Z' -SliceMinutes 15) | Should -Be '2026-12-04T22:00:00.000Z'
+    }
+
+    It 'the boundary is inclusive-safe: since + slice == start still closes at the start' {
+        (Get-FailoverWindowUntil -SinceUtc '2026-12-04T21:45:00.000Z' -WindowStartUtc '2026-12-04T22:00:00.000Z' -SliceMinutes 15) | Should -Be '2026-12-04T22:00:00.000Z'
+    }
+
+    It 'an unreadable since, a future since or a non-positive slice never invents an earlier close' {
+        (Get-FailoverWindowUntil -SinceUtc 'not-a-date' -WindowStartUtc '2026-12-04T22:00:00.000Z' -SliceMinutes 15) | Should -Be '2026-12-04T22:00:00.000Z'
+        (Get-FailoverWindowUntil -SinceUtc '2026-12-05T23:00:00.000Z' -WindowStartUtc '2026-12-04T22:00:00.000Z' -SliceMinutes 15) | Should -Be '2026-12-04T22:00:00.000Z'
+        (Get-FailoverWindowUntil -SinceUtc '2026-12-04T20:00:00.000Z' -WindowStartUtc '2026-12-04T22:00:00.000Z' -SliceMinutes 0) | Should -Be '2026-12-04T22:00:00.000Z'
+    }
+
+    It 'the collector CLOSES its window with --until and moves the watermark to that close (red if --until goes away)' {
+        $script:BoundParseErrors | Should -Be 0
+        $logs = @($script:BoundAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Invoke-DockerEventsBounded' }, $true) |
+            Where-Object { $_.Extent.Text -match "'--since'" })
+        $logs.Count | Should -Be 1
+        $logs[0].Extent.Text | Should -Match '--until.,\s*\$untilUtc'
+        $w = @($script:BoundAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Get-FailoverNextSince' }, $true))
+        $w.Count | Should -Be 1
+        $w[0].Extent.Text | Should -Match '-WindowStartUtc\s+\$untilUtc'
     }
 }
 
