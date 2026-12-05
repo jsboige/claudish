@@ -562,6 +562,22 @@ function logUpstreamNonOk(
  */
 export const HOPS_HEADER = "x-claudish-hops";
 
+/**
+ * #1445 — the consumer's own credential, carried beside the cluster key.
+ *
+ * The relay authenticates the HOP with `x-proxy-key`; the credential that
+ * decides a scoped allowlist is the client's. `authorization` already travels
+ * verbatim, but a client that authenticated with `x-api-key` had it deleted on
+ * this branch (a stale copy of the cluster key would re-arm the hub's
+ * proxyKey→Anthropic swap). Rather than conditionally keeping `x-api-key` —
+ * which would need the relay to know every key the HUB accepts, including the
+ * previous one during a rotation — the value is re-homed into this dedicated
+ * header before the delete, and the hub reads it for the scope decision only.
+ * Stripped before api.anthropic.com with every other `x-claudish-*` header
+ * (native-handler.ts), so a consumer secret never reaches a provider.
+ */
+export const CONSUMER_KEY_HEADER = "x-claudish-consumer-key";
+
 export function parseHops(value: string | undefined | null): string[] {
   if (!value) return [];
   return value.split(",").map((s) => s.trim()).filter((s) => s.length > 0);
@@ -639,6 +655,22 @@ export async function forwardToUpstream(
     // Anthropic key of its own, so the x-api-key swap path would 401. Executors
     // (glm/minimax) are unaffected — they carry no OAuth, and the gate still
     // passes on x-proxy-key. See memory proxy-key-custom-header-auth.
+    // #1445 — the client's OWN credential must not vanish with the delete
+    // below. A consumer authenticating with a scoped inbound key reaches the
+    // hub as "fleet" unless the hub can still see that key, and the hub
+    // decides every scope (#1427's pin included) from it. Re-homed, not kept
+    // in place: a client x-api-key equal to a proxy key is exactly what the
+    // delete exists for, and the relay cannot know every key the hub accepts
+    // (the previous one during a rotation) — so no value it does not own is
+    // judged, and none is re-presented as x-api-key. See CONSUMER_KEY_HEADER.
+    const clientApiKey = headers["x-api-key"];
+    if (
+      typeof clientApiKey === "string" &&
+      clientApiKey.length > 0 &&
+      clientApiKey !== state.proxyKey
+    ) {
+      headers[CONSUMER_KEY_HEADER] = clientApiKey;
+    }
     delete headers["x-api-key"]; // a stale client x-api-key==proxyKey would re-arm the hub swap
     headers["x-proxy-key"] = state.proxyKey;
     // KEEP authorization — preserves the client OAuth for native passthrough.
