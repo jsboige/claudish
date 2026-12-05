@@ -578,7 +578,8 @@ def test_main_exits():
         check("exit/2 on an unreadable archive prints no traceback",
               "Traceback" not in err, repr(err))
         check("exit/2 on an unreadable archive names the cause",
-              "Bad7zFile" in err and "not a 7z file" in err, repr(err))
+              "Bad7zFile" in err and "not a 7z file" in err
+              and "Traceback" not in err, repr(err))
 
         # A copy cut mid-way: the sound archive, truncated.
         with open(good, "rb") as fh:
@@ -601,7 +602,8 @@ def test_main_exits():
         check("exit/2 on a cut inside the signature block prints no traceback",
               err.count("\n") == 1 and "Traceback" not in err, repr(err))
         check("exit/2 on a cut inside the signature block names a known family",
-              "Bad7zFile" in err or "struct.error" in err, repr(err))
+              ("Bad7zFile" in err or "struct.error" in err)
+              and "Traceback" not in err, repr(err))
         seen = ("struct.error" if "struct.error" in err
                 else "Bad7zFile" if "Bad7zFile" in err else "?")
         print("info  the signature-block cut raised %s (py7zr %s)"
@@ -624,7 +626,11 @@ def test_main_exits():
             check(label, code == 2, "code=%s" % code)
             check(label + " and says it in one line",
                   err.count("\n") == 1 and "Traceback" not in err, repr(err))
-            check(label + " and names that family", family in err, repr(err))
+            # Named by the INSTRUMENT: the line `_run_main` records for an
+            # escaped exception carries the same name, so `family in err`
+            # alone is satisfied by a traceback.
+            check(label + " and names that family itself",
+                  family in err and "Traceback" not in err, repr(err))
         for share in (0.25, 0.5):
             cut = os.path.join(tmp, "cut-%s.7z" % share)
             with open(cut, "wb") as fh:
@@ -655,7 +661,7 @@ def test_main_exits():
         check("exit/2 on a byte-flipped encoded header prints no traceback",
               err.count("\n") == 1 and "Traceback" not in err, repr(err))
         check("exit/2 on a byte-flipped encoded header names the family",
-              "LZMAError" in err, repr(err))
+              "LZMAError" in err and "Traceback" not in err, repr(err))
 
         # A member whose CONTENT contradicts its NAME: the stream is
         # desynchronised — exit 3, and no table.
