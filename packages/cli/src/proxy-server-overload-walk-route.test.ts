@@ -60,7 +60,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createProxyServer } from "./proxy-server.js";
-import { isOverloadWalkClass } from "./handlers/composed-handler.js";
+import { isOverloadWalkClass, setPatientBackoffTimingsForTests } from "./handlers/composed-handler.js";
 import { hangUntilAborted } from "./test-support/stub-fetch.js";
 import {
   armFailover,
@@ -548,6 +548,32 @@ describe("#299 B — nominal transient overload walks the cascade once, zero fai
     expect(isBucketWalled(bucketOfNominal())).toBe(false);
     expect(failoverLog.some((l) => l.includes("WALK sonnet one-shot"))).toBe(false);
   }, 60_000);
+
+  // #1477 scope — pin contributed by the #1478 review (po-2028). The
+  // `concurrencyRefusal &&` gate on `walkOwnsIt` (composed-handler.ts) keeps a
+  // NON-1302 overload on its pre-#1477 path: patience first, then the walk.
+  // Without the gate every other pin stayed green (174 / 174 in that review),
+  // because the walk pins drive the nominal with a direct 529, which never
+  // enters the patience. Mutation: drop the gate ⇒ red here (nm=6, no
+  // `patient retry` line). Pays the transport's 429 ladder (~60 s).
+  test("W1477: a NON-1302 overload on the nominal pays the patience BEFORE the walk (#1477 scope)", async () => {
+    await spin();
+    resetWalk();
+    endpointStatus.nm = 429; // the mock answers overload429(): isTransientOverload
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    const inner = console.log;
+    const seen: string[] = [];
+    console.log = ((...a: any[]) => { seen.push(a.join(" ")); inner(...a); }) as typeof console.log;
+    try {
+      const r1 = await postMessage("claude-sonnet-5");
+      expect(r1.status).toBe(200);
+      expect(calls.s0).toBe(1);
+      expect(seen.some(l => l.includes("patient retry"))).toBe(true);
+    } finally {
+      console.log = inner;
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 150_000);
 
   // #28 Groupe A — CHARACTERIZATION, not a fix: a BARE 502/504 from the
   // nominal is outside isOverloadWalkClass (503/429-worded/529/400-conn only),

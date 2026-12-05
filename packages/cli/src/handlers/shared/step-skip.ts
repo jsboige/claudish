@@ -122,6 +122,10 @@ export function concurrencyWalkDisabled(env: NodeJS.ProcessEnv = process.env): b
  * #781 (user answer to Q68, 01/11: status quo only while the client's own
  * retries outlast the burst, otherwise option b — walk). Measured 17/11: the
  * bursts outlast them, and clients stop their turn on the bare 429.
+ * #1477 (user arbitration 05/12, option b there) supersedes the LAST-RUNG
+ * part: when the only servable rung is the last one, the nominal waits
+ * (patience, then the annotated 529) and the walk site withholds that rung.
+ * Q68 still governs a walk onto a non-last rung.
  *
  * Read from the #679 annotation, never from the body: by the time the cascade
  * loop sees the nominal's response, ComposedHandler has re-enveloped the body

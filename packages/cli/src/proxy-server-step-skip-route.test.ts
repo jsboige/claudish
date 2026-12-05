@@ -91,6 +91,8 @@ const SANDBOX_ENV_KEYS = [
   "CLAUDISH_FAILOVER_1302_WALK",
   "CLAUDISH_FAILOVER_1302_PATIENCE",
   "CLAUDISH_FAILOVER_OVERLOAD_WALK",
+  // K1477f shrinks the walk budget; a host value must not leak into the pins.
+  "CLAUDISH_FAILOVER_WALK_BUDGET_MS",
   "CLAUDISH_CONTEXT_ADMISSION",
   "CLAUDISH_HEALTH_ARRIVAL_LOG",
 ];
@@ -1880,7 +1882,62 @@ describe("#679 — plan concurrency refusal skips, the usage wall stays a wall",
       expect(r.status).toBe(529);
       expect(calls.nm).toBeGreaterThan(1);
       expect(calls.s0 ?? 0).toBe(0);
-      expect(markerLog.some(l => l.includes("WALK sonnet withheld") && l.includes("#1477"))).toBe(true);
+      const withheld = markerLog.find(l => l.includes("WALK sonnet withheld") && l.includes("#1477"));
+      expect(withheld).toBeDefined();
+      // The patience is shrunk to milliseconds here, so it fits inside the
+      // walk budget and the withheld branch is reached; 529 = the patience
+      // ran, 429 would be the probe-versus-walk race. At the real timings the
+      // budget check prints instead (K1477f).
+      expect(withheld).toContain("HTTP 529");
+    } finally { setPatientBackoffTimingsForTests(null); }
+  }, 30_000);
+
+  // #1478 review (po-2028, measured at the real timings: 308.7 s, no
+  // withheld line): an exhausted patience (>= 305 s) is past the default
+  // 300 s walk budget, so the budget check runs first and is the line a
+  // deploy actually prints. The budget is shrunk to 1 ms here to put the
+  // shrunk patience past it. Mutation: drop the concurrency note from the
+  // budget line ⇒ red here.
+  test("K1477f: past the walk budget, the skipped line names the 1302 and says the nominal waited", async () => {
+    await spin();
+    resetFailoverForTests({ CLAUDISH_FAILOVER_SONNET: "s0-ep@fake-s0" });
+    setRoleNominalResolver(r => r === "sonnet" ? SONNET_NOMINAL : undefined);
+    process.env.CLAUDISH_FAILOVER_WALK_BUDGET_MS = "1";
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    try {
+      upstreamAnswer.nm = () => zai1302();
+      const r = await postMessage({ session: "k1477f" });
+      expect(r.status).toBe(529);
+      expect(calls.nm).toBeGreaterThan(1); // the patience ran
+      expect(calls.s0 ?? 0).toBe(0);
+      const skipped = markerLog.find(l => l.includes("WALK sonnet skipped — budget"));
+      expect(skipped).toBeDefined();
+      expect(skipped).toContain("HTTP 529");
+      expect(skipped).toContain("concurrency refusal (code 1302), the nominal waited (#1477)");
+      expect(markerLog.some(l => l.includes("WALK sonnet withheld"))).toBe(false);
+    } finally {
+      delete process.env.CLAUDISH_FAILOVER_WALK_BUDGET_MS;
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
+
+  // #1478 review §4: the #781 kill switch alone no longer restores the bare
+  // 429 when only the last rung is servable — patience (default on) owns that
+  // shape, so the client gets the annotated 529 after the wait. Mutation: make
+  // hasNonLastWalkTarget answer true ⇒ the bare 429 surfaces at once, red here.
+  test("K1477e: _1302_WALK=0 with only the last rung servable waits, then 529 — not the bare 429", async () => {
+    await spin();
+    resetFailoverForTests({ CLAUDISH_FAILOVER_SONNET: "s0-ep@fake-s0" });
+    setRoleNominalResolver(r => r === "sonnet" ? SONNET_NOMINAL : undefined);
+    process.env.CLAUDISH_FAILOVER_1302_WALK = "0";
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    try {
+      upstreamAnswer.nm = () => zai1302();
+      const r = await postMessage({ session: "k1477e" });
+      expect(r.status).toBe(529);
+      expect(r.headers.get("x-claudish-step-skip") ?? "").toContain("code=1302");
+      expect(calls.nm).toBeGreaterThan(1); // the patience retried the nominal
+      expect(calls.s0 ?? 0).toBe(0); // never walked onto the last rung
     } finally { setPatientBackoffTimingsForTests(null); }
   }, 30_000);
 
