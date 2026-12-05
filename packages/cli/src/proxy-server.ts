@@ -480,8 +480,10 @@ export function isNativeTarget(target: string): boolean {
  *  repointing it. `subagent` is not a request keyword: it never names a model.
  *  Mirrors the substring tier match the serving resolution applies at
  *  `resolveHandlerForRequest` and `resolveNominalTarget`, which is also why a
- *  role keyword anywhere in the name counts. */
-function resolveRoleMappedTarget(
+ *  role keyword anywhere in the name counts.
+ *  Exported for the ported role-map pins (#1361); main's file carries the same
+ *  body as `resolveRoleMappedModel`, exported there too. */
+export function resolveRoleMappedTarget(
   requestedModel: string,
   modelMap?: { opus?: string; sonnet?: string; haiku?: string; fable?: string }
 ): string | undefined {
