@@ -61,6 +61,7 @@ BOUND_S = 180
 
 # The declaration set, measured 2026-12-04. Sorted, repository-relative.
 EXPECTED = sorted([
+    "scripts/compaction-census.py",
     "scripts/harness-mobilization-measure.py",
     "scripts/inbound-key-usage.py",
     "scripts/native-consumption.py",

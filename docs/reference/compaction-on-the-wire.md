@@ -82,3 +82,29 @@ python scripts/compaction-census.py --self-test
   last-message-only detection on a synthetic corpus.
 - Output: one line per compaction (time, machine, 8-char session id, requested and served model,
   message count, token usage, idle gap), then per served lane. It never prints prompt or tool content.
+
+## The per-session mode (`--per-session`)
+
+```text
+python scripts/compaction-census.py D:\claudish-captures 2026-11-05T08-00-00 2026-11-05T12-30-00 --per-session [--min-req 30]
+```
+
+It answers the question the census cannot: **which SESSION pays, and how much**. One row per
+session, and three costs kept apart:
+
+- `comp_cost` — the compaction request itself: the whole context re-sent as input, plus the summary
+  it produces as output. The TOTAL prints the two sides separately (`paid_by_compactions_prompt` /
+  `paid_by_compactions_output`) because the window's prompt denominator holds **prompts only**:
+  mixing output tokens into it made the share read above 100 %.
+- `floor_cost` — the floor the compaction installs, paid again on EVERY request until the next one
+  (the smallest priced prompt of the stretch, times the number of requests in that stretch).
+- `floor` / `peak` / `band` describe the **LAST** stretch (the priced requests after the last
+  compaction): `band = peak - floor` is the context actually FREE before the next compaction, and
+  `fl% = floor/peak ≥ 75 %` is the saturation a session sits in.
+
+A session is flagged **THRASH** when it compacts at least twice, at least once an hour **of its own
+span**, with at least `--min-req` priced requests. A session whose requests all carry the same second
+has a zero span: its rate is undefined, printed `n/a`, and it is never THRASH.
+
+Only a **priced** request counts (response captured, prompt > 0): a request still in flight has no
+prompt yet, and a compaction that never got a response is one event, not two (`u=` / `ucomp=`).
