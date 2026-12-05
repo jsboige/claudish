@@ -58,9 +58,13 @@ FAILS = []
 
 
 def check(name, cond, detail=""):
+    """RAISES on failure (#1457): pytest collects test_* functions and never
+    runs __main__, so a check that only appends to FAILS leaves the leg green
+    whatever the code does. Same fix as #333/#378."""
     print("%s %s%s" % ("ok  " if cond else "FAIL", name, (" — " + detail) if detail else ""))
     if not cond:
         FAILS.append(name)
+        raise AssertionError(("%s — %s" % (name, detail)) if detail else name)
 
 
 # ---------------------------------------------------------------- fixtures
