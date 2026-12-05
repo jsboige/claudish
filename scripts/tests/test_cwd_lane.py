@@ -30,6 +30,7 @@ Run: python scripts/tests/test_cwd_lane.py
 """
 
 import importlib.util
+import json
 import os
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -90,6 +91,50 @@ check("str and bytes agree",
 # 8. a real leaf ending in ')' keeps it
 key, _ = cl.lane_key(b"Primary working directory: d:\\\\dev\\\\stage-2 (bis)")
 check("legitimate ')' kept", key == "stage-2 (bis)", f"got {key!r}")
+
+
+# 9. #1453 — the FOUR measured forms that minted a lane on the 02/12 archive.
+# Reproduced on synthetic bodies from the 05/12 comment of #1452 (9/9 there).
+# A request body is built here: a REAL preamble (LF-terminated) first, then a
+# quoted text that comes AFTER it, so "last marker wins" hands the parser the
+# quoted fragment — exactly what the corpus holds.
+def _body(last_text):
+    real = "Primary working directory: d:\\dev\\real-lane\n"
+    return json.dumps({"system": real,
+                       "messages": [{"role": "user", "content": last_text}]},
+                      ensure_ascii=False).encode("utf-8")
+
+
+_QUOTED = (
+    # form 1 (26 reqs on 02/12): the first char after unescaping is a LONE
+    # backslash; ABSOLUTE used to accept it, and the leaf was `s*([^`.
+    ("{0,N} bound",
+     'r"Primary working directory:\\s*([^\\\\"\\\\\\n]{0,999})"'),
+    # form 2 (3 reqs): same leading backslash; the `[\\r\\n]` tail became the
+    # last path segment, so the lane was `n]`.
+    ("[\\r\\n] tail",
+     'cwd_map = re.compile(r"Primary working directory:\\s*(.+?)[\\r\\n]")'),
+    # form 3 (43 reqs): the escaped `\\\\n` survives the unescape, the line
+    # never gets its line feed, and the last segment is `n`.
+    ("escaped \\\\n tail",
+     'm = re.search(r"Primary working directory:\\s*(.+?)\\\\n", text)'),
+)
+for _name, _text in _QUOTED:
+    _key, _cc = cl.lane_key(_body(_text))
+    check(f"quoted regex source -> (unparsed) [{_name}]",
+          (_key, _cc) == (cl.UNPARSED, True), f"got {(_key, _cc)!r}")
+
+# form 4 (15 reqs): a REAL marker line terminated by CRLF. `marker_line`
+# unescaped `\n`, `\t` and `\"` but not `\r`, so the CR survived as a
+# backslash + `r` and became the lane `r` — with and without `(was ...)`.
+for _name, _text in (
+    ("with the (was ...) suffix",
+     "Primary working directory: e:\\dev\\crlf-lane (was f:\\dev\\old-lane)\r\n"),
+    ("without it", "Primary working directory: e:\\dev\\crlf-lane\r\n"),
+):
+    _key, _cc = cl.lane_key(_body(_text))
+    check(f"CRLF-terminated marker -> its directory [{_name}]",
+          (_key, _cc) == ("crlf-lane", True), f"got {(_key, _cc)!r}")
 
 if __name__ == "__main__":
     bad = [c for c in CHECKS if not c[1]]

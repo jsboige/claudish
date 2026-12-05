@@ -21,15 +21,24 @@ Pinned on a synthetic corpus:
   8. an unpaired response whose 35 min window starts before the first live
      request (the nightly compaction archived its request) is declared
      apart, outside the verdict -- but only inside that window.
+  9. (#1453) the SESSION axis: `sessions=N multi-lane=M max-lanes=K
+     (no session):R`, read by the canonical parser (lib/session_key.py) from
+     the SAME phase-5 body read. `(unparsed)` is not a basename, an
+     unreadable body is in none of the four counts, and a per-machine
+     control refuses (exit 3) when sessions + (no session) + (corps
+     illisible) does not equal the machine's Opus figure. No session key
+     reaches the printed table.
 
 Run: python scripts/tests/test_native_leak_policy.py
 """
 
+import collections
 import contextlib
 import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -407,6 +416,178 @@ def test_unreadable_opus_body_lands_in_visible_bucket():
     po = _row(text, "myia-po-2024")
     assert po.split()[1:3] == ["1", "1"], \
         "native/opus counts must not move on an unreadable body:\n" + text
+
+
+# ---------------------------------------------------------------------------
+# #1453 — the session axis. Bodies are synthetic; the session id is the one
+# shape a real capture carries in `metadata.user_id`.
+# ---------------------------------------------------------------------------
+
+def _cwd_text(leaf):
+    """A cwd preamble as the JSON body holds it: ONE backslash per separator
+    once json.dump has escaped it (a real capture writes `d:\\\\Dev\\\\x`)."""
+    return "Primary working directory: d:\\Dev\\" + leaf
+
+
+_QUOTED_SOURCE = 'regex = re.compile(rb"Primary working directory: n]+\') {")'
+_SID_A = "aaaaaaaa-1111-4111-8111-111111111111"
+_SID_B = "bbbbbbbb-2222-4222-8222-222222222222"
+
+
+def _session_body(sid, cwd_text):
+    body = {"system": [{"type": "text", "text": cwd_text}], "messages": []}
+    if sid is not None:
+        body["metadata"] = {"user_id": json.dumps(
+            {"device_id": "0b9b0d8c", "session_id": sid})}
+    return body
+
+
+def _session_corpus():
+    """Four Opus on ONE machine: session A in two directories, session B in
+    one, and one body without metadata."""
+    d = tempfile.mkdtemp(prefix="leak-sess-")
+    _anchor(d)
+    _req(d, 1, 30, "2026-11-09T06-00-00-000Z", "myia-ai-01",
+         body=_session_body(_SID_A, _cwd_text("dir-a")))
+    _resp(d, 1, 30, "2026-11-09T06-00-03-000Z", "claude-opus-5-5", 30)
+    _req(d, 1, 31, "2026-11-09T06-01-00-000Z", "myia-ai-01",
+         body=_session_body(_SID_A, _cwd_text("dir-b")))
+    _resp(d, 1, 31, "2026-11-09T06-01-03-000Z", "claude-opus-5-5", 31)
+    _req(d, 1, 32, "2026-11-09T06-02-00-000Z", "myia-ai-01",
+         body=_session_body(_SID_B, _cwd_text("dir-c")))
+    _resp(d, 1, 32, "2026-11-09T06-02-03-000Z", "claude-opus-5-5", 32)
+    _req(d, 1, 33, "2026-11-09T06-03-00-000Z", "myia-ai-01",
+         body=_session_body(None, _cwd_text("dir-d")))
+    _resp(d, 1, 33, "2026-11-09T06-03-03-000Z", "claude-opus-5-5", 33)
+    return d
+
+
+def test_session_axis_counts_sessions_not_requests():
+    """C.5 first pin — two sessions, one of them in two directories, one body
+    without metadata. The axis reads `sessions=2 multi-lane=1 max-lanes=2
+    (no session):1`; the lane axis still counts all four requests."""
+    d = _session_corpus()
+    code, out = _run(d, "--since", "2026-11-09T00")
+    assert code == 0, out
+    ai = _row(out, "myia-ai-01")
+    assert ai.split()[1:3] == ["4", "4"], ai
+    assert "sessions=2 multi-lane=1 max-lanes=2 (no session):1" in ai, ai
+
+
+def test_session_axis_unparsed_is_not_a_basename():
+    """C.5 second pin — a session seen under one directory and under
+    `(unparsed)` is NOT multi-lane: the visible bucket is not a directory."""
+    d = tempfile.mkdtemp(prefix="leak-sess-unp-")
+    _anchor(d)
+    _req(d, 1, 40, "2026-11-09T06-00-00-000Z", "myia-ai-01",
+         body=_session_body(_SID_A, _cwd_text("dir-a")))
+    _resp(d, 1, 40, "2026-11-09T06-00-03-000Z", "claude-opus-5-5", 40)
+    _req(d, 1, 41, "2026-11-09T06-01-00-000Z", "myia-ai-01",
+         body=_session_body(_SID_A, _QUOTED_SOURCE))
+    _resp(d, 1, 41, "2026-11-09T06-01-03-000Z", "claude-opus-5-5", 41)
+    code, out = _run(d, "--since", "2026-11-09T00")
+    assert code == 0, out
+    ai = _row(out, "myia-ai-01")
+    assert "sessions=1 multi-lane=0 max-lanes=1 (no session):0" in ai, ai
+    assert "(unparsed):1" in ai, ai
+
+
+def test_session_axis_unreadable_body_is_counted_nowhere():
+    """C.5 third pin — an unreadable body enters neither `sessions` nor
+    `(no session)`: it stays in `(corps illisible)` and the control still
+    adds up (1 keyed + 0 no-session + 1 unreadable = 2 Opus)."""
+    _spec = importlib.util.spec_from_file_location("nc", _SCRIPT)
+    nc = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(nc)
+
+    class _StubPool:
+        """Real heads; the WHOLE body (size None) dies on the dead paths."""
+
+        def __init__(self, dead):
+            self.dead = set(dead)
+
+        def read_heads(self, paths, size, workers=16):
+            out = []
+            for p in paths:
+                if size is None and os.path.basename(p) in self.dead:
+                    out.append(None)
+                else:
+                    out.append(self._read(p, size))
+            return out
+
+        @staticmethod
+        def _read(p, size):
+            try:
+                with open(p, "rb") as fh:
+                    data = fh.read() if size is None else fh.read(size)
+                return data.decode("utf-8", errors="replace")
+            except OSError:
+                return None
+
+    d = tempfile.mkdtemp(prefix="leak-sess-unread-")
+    _anchor(d)
+    _req(d, 1, 80, "2026-11-09T06-00-00-000Z", "myia-po-2024", device="0b9b0d8c",
+         body=_session_body(_SID_A, _cwd_text("dir-a")))
+    _resp(d, 1, 90, "2026-11-09T06-00-05-000Z", "claude-opus-5-5", 80)
+    _req(d, 1, 81, "2026-11-09T06-05-00-000Z", "myia-po-2024", device="0b9b0d8c",
+         body=_session_body(_SID_B, _cwd_text("dir-b")))
+    _resp(d, 1, 91, "2026-11-09T06-05-05-000Z", "claude-opus-5-5", 81)
+    req80 = os.path.join(d, "req-1-80-2026-11-09T06-00-00-000Z-direct.json")
+    req81 = os.path.join(d, "req-1-81-2026-11-09T06-05-00-000Z-direct.json")
+    resps = [
+        (datetime(2026, 11, 9, 6, 0, 5), 1,
+         os.path.join(d, "resp-1-r90-2026-11-09T06-00-05-000Z-native-claude-opus-5-5.sse")),
+        (datetime(2026, 11, 9, 6, 5, 5), 1,
+         os.path.join(d, "resp-1-r91-2026-11-09T06-05-05-000Z-native-claude-opus-5-5.sse")),
+    ]
+    req_index = {
+        ("1", 80): [(datetime(2026, 11, 9, 6, 0, 0), req80)],
+        ("1", 81): [(datetime(2026, 11, 9, 6, 5, 0), req81)],
+        ("9", 1): [(datetime(2026, 11, 9, 1, 0, 0),
+                    os.path.join(d, "req-9-1-2026-11-09T01-00-00-000Z-direct.json"))],
+    }
+    nc._load_blind_spot = lambda: _StubPool({os.path.basename(req81)})
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = nc.leak_policy(resps, req_index, "myia-ai-01", workers=1)
+    text = out.getvalue()
+    assert code == 0, text
+    po = _row(text, "myia-po-2024")
+    assert "sessions=1 multi-lane=0 max-lanes=1 (no session):0" in po, po
+    assert "(corps illisible):1" in po, po
+
+
+def test_session_control_refuses_on_disagreement():
+    """C.5 fourth pin — an axis that does not add up to the Opus figure is a
+    refusal that NAMES the machine and both figures, never a PASS."""
+    _spec = importlib.util.spec_from_file_location("nc", _SCRIPT)
+    nc = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(nc)
+
+    coherent = {"myia-ai-01": {
+        "opus": 3, "sess": collections.Counter({"s": 2}), "nosess": 0,
+        "lanes": collections.Counter({nc.UNREAD_LANE: 1})}}
+    assert nc.session_control_offenders(coherent) == []
+
+    broken = {"myia-po-2024": {
+        "opus": 5, "sess": collections.Counter({"s": 2}), "nosess": 1,
+        "lanes": collections.Counter({nc.UNREAD_LANE: 1})}}
+    offenders = nc.session_control_offenders(broken)
+    assert offenders == [("myia-po-2024", 4, 5)], offenders
+    line = nc._session_refusal(offenders)
+    assert "myia-po-2024" in line and "impute 4 Opus sur 5" in line, line
+
+
+def test_session_axis_prints_no_session_token():
+    """C.5 fifth pin — the table carries COUNTS, never a session key: a
+    uuid-shaped token in the output would be a private id on a shared
+    dashboard."""
+    d = _session_corpus()
+    code, out = _run(d, "--since", "2026-11-09T00")
+    assert code == 0, out
+    for sid in (_SID_A, _SID_B):
+        assert sid not in out, out
+    assert not re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}", out), out
 
 
 def test_full_mode_and_leak_policy_agree_on_sub():

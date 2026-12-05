@@ -8,7 +8,7 @@ copie PRIVEE du parsing — c'est exactement la divergence que lib/subagent_flag
 (#1051) a fermee pour `cc_is_subagent` : deux copies d'un predicat a pieges
 divergent, et celle qui diverge ment sans lever d'erreur.
 
-Les trois pieges, mesures sur corpus :
+Les quatre pieges, mesures sur corpus :
 
   * SUFFIXE `(was ...)` — depuis ~2026-09-08 le preambule peut lire
     `d:\\dev\\alpha-lane (was c:\\dev\\alpha-lane)`. Couper sur le
@@ -20,6 +20,11 @@ Les trois pieges, mesures sur corpus :
   * DERNIER MARQUEUR GAGNE — un corps peut citer un preambule plus ancien
     (tool_result, resume de compaction) ; le repertoire de la requete est
     le DERNIER.
+  * CR LF EN FIN DE LIGNE — `marker_line` dezappait `\\n`, `\\t` et `\\"`
+    mais pas l'echappement de CR : une ligne terminee par CRLF gardait
+    antislash + `r` comme dernier segment, donc la lane `r` (15 requetes
+    mesurees le 02/12, reproduites sur corps synthetique avec et sans
+    suffixe `(was ...)`).
 
 Et la regle de sortie, qui n'est pas du parsing : le basename du cwd,
 JAMAIS le chemin (arbitrage coordinateur 15/11). Un chemin est prive
@@ -32,7 +37,13 @@ import re
 MARKER = b"Primary working directory:"
 WINDOW = 400
 PREVIOUS = re.compile(r"\s+\((?:was|previously)\b[^)]*\)", re.IGNORECASE)
-ABSOLUTE = re.compile(r"^(?:[A-Za-z]:[\\/]|[/\\])")
+# Un chemin absolu : une lettre de lecteur suivie d'un separateur, une racine
+# POSIX, ou un prefixe UNC `\\serveur\...`. Un ANTISLASH SEUL n'en est pas un
+# (#1453) : mesure 02/12 sur 45 810 lignes de marqueur, les 72 qui commencent
+# par un antislash seul sont TOUTES des sources de regex citees, aucune n'est
+# un chemin ecrit par un client. Ce garde les acceptait, et le fragment cite
+# devenait une lane (`s*([^`, `n]`, `n`).
+ABSOLUTE = re.compile(r"^(?:[A-Za-z]:[\\/]|/|\\\\)")
 ROOT = "(root)"
 UNPARSED = "(unparsed)"
 
@@ -51,7 +62,8 @@ def marker_line(body: bytes | str) -> str | None:
         return None
     chunk = body[idx + len(MARKER): idx + len(MARKER) + WINDOW].decode("utf-8", "replace")
     chunk = chunk.replace("\\\\", "\x00")          # a literal path separator
-    chunk = chunk.replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"')
+    chunk = (chunk.replace("\\n", "\n").replace("\\t", "\t")
+             .replace('\\"', '"').replace("\\r", "\r"))
     chunk = chunk.replace("\x00", "\\")
     line = chunk.split("\n", 1)[0].split('"', 1)[0]
     return line.strip().rstrip("\\").strip()
