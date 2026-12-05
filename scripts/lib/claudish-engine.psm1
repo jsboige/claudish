@@ -3807,8 +3807,12 @@ function Get-CompactionLockDecision {
                                                  and the live hub task carries
                                                  PT12H, so a legitimate long night
                                                  CAN outlive it. Start a manual
-                                                 run from the night's END line,
-                                                 never from a clock.
+                                                 run only once the night's lock
+                                                 is gone (file absent, or its
+                                                 pid dead), never from a clock
+                                                 and never from a bare END line:
+                                                 a run that meets a live lock
+                                                 also logs END.
 
         Action is 'take' | 'wait' | 'steal', never an exception: a lock that
         cannot be interpreted must not be able to wedge the night forever.
