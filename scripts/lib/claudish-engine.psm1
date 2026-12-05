@@ -2264,7 +2264,8 @@ function Get-DockerEventsSilentWindowVerdict {
         say, and false when the engine cannot answer at all -- and the
         invocation verdict cannot tell the two apart by construction (empty
         stdout, empty stderr, killed). So the caller probes liveness and reads
-        `StartedAt` for the containers it already tracks, and this function
+        `StartedAt` for **every** container the daemon reports (`docker ps -aq`)
+        -- not only those the journal already tracks -- and this function
         decides:
 
           - probe unanswered                      -> not read (Ok=$false), hold;
