@@ -3543,6 +3543,65 @@ function Get-FailoverNextSince {
     return @{ SinceUtc = $WindowStartUtc; Reason = 'window-start' }
 }
 
+function Get-FailoverWindowUntil {
+    <#
+    .SYNOPSIS
+        The upper bound of one failover-events window: a slice, never the
+        whole backlog (#1446). PURE.
+    .DESCRIPTION
+        The window used to be open-ended — `docker logs --since <watermark>`
+        with no `--until` — so its size was "everything since the watermark".
+        A tick killed at its docker bound holds the watermark (rightly: a
+        window nobody read to its end must not be certified), and the next
+        window was therefore not shrunk, it was RE-READ BIGGER. One slow read
+        became a burst: on the hub seat, 04/12, 46 of 96 ticks were not
+        measured, in four bursts of up to 25, each ended by one catch-up read
+        of 116 000-287 000 lines that outran the tick's own budget.
+
+        Closing each window at `until = min(window start, since + SliceMinutes)`
+        bounds the read:
+          - an up-to-date collector still reads exactly what it did before —
+            the slice ends after the window start, so until IS the window
+            start (the pre-invocation instant Get-FailoverNextSince anchors on);
+          - a backlog is caught up ONE SLICE PER TICK: a measured tick moves
+            the watermark to its `until`;
+          - a killed read still holds the watermark, and now costs one slice.
+
+        SliceMinutes must be >= the schedule (15 min), or an up-to-date
+        collector would read less than one schedule period per tick.
+
+        Never returns an instant BEFORE SinceUtc: an unreadable `since`, a
+        `since` in the future (clock skew) or a non-positive slice falls back
+        to the window start — the old open-ended shape, which is always a
+        valid upper bound. All instants are UTC, rendered invariant, the same
+        fixed-width form on both sides so they stay comparable as strings.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$SinceUtc,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$WindowStartUtc,
+        [int]$SliceMinutes = 15
+    )
+    if ([string]::IsNullOrWhiteSpace($WindowStartUtc)) { return $SinceUtc }
+    if ([string]::IsNullOrWhiteSpace($SinceUtc) -or $SliceMinutes -lt 1) { return $WindowStartUtc }
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+    $since = [datetime]::MinValue
+    $start = [datetime]::MinValue
+    try {
+        $since = [datetime]::Parse($SinceUtc, $inv, $styles)
+        $start = [datetime]::Parse($WindowStartUtc, $inv, $styles)
+    } catch {
+        return $WindowStartUtc
+    }
+    $sliceEnd = $since.AddMinutes($SliceMinutes)
+    if ($sliceEnd -lt $start) {
+        return $sliceEnd.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
+    }
+    # The window start is returned as GIVEN, not re-rendered: on an up-to-date
+    # collector the watermark then stays byte-identical to the old behaviour.
+    return $WindowStartUtc
+}
+
 function Test-DockerLogsSinceCoherence {
     <#
     .SYNOPSIS
@@ -3882,6 +3941,7 @@ Export-ModuleMember -Function @(
     'Get-FailoverLineFingerprint'
     'Select-NewFailoverLines'
     'Get-FailoverNextSince'
+    'Get-FailoverWindowUntil'
     'ConvertTo-Rfc3339NanoKey'
     'Get-FailoverInstanceAttribution'
     'Test-DockerLogsSinceCoherence'

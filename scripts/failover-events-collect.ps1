@@ -20,6 +20,12 @@
 # the daemon hands back. Widening the capture to other markers is deliberately
 # out of scope: each marker needs its own allowlist review.
 #
+# THE WINDOW IS ONE SLICE, NOT THE WHOLE BACKLOG (#1446). Each read is closed
+# with `--until` at min(window start, since + -SliceMinutes), so a tick killed
+# at its docker bound costs ONE slice on the next tick, and a backlog catches
+# up one slice per tick instead of in a single unbounded catch-up that outran
+# the tick's own budget (04/12: 46 of 96 ticks not measured, four bursts).
+#
 # THERE IS NO ACTUATOR HERE, deliberately. Collecting is not acting (#173).
 # A static test in scripts/tests/claudish-failover-events.Tests.ps1 walks
 # this file's AST and refuses any Restart-*/Stop-*/docker stop|restart|kill|
@@ -92,6 +98,13 @@ param(
     # line "skipped: budget exhausted"), the tick ends NOT MEASURED with its
     # watermark held, and it ends on its own instead of being killed.
     [int]$BudgetSec = 100,
+
+    # The window is closed at `since + SliceMinutes` (#1446). Must stay >= the
+    # task's schedule (15 min): an up-to-date collector then reads exactly its
+    # own window (`until` = the pre-invocation instant), while a backlog is
+    # caught up one slice per tick. A smaller slice would read less than one
+    # schedule period per tick and fall behind a live proxy.
+    [int]$SliceMinutes = 15,
 
     [long]$MaxLogBytes = 5242880,
     [int]$KeepRotated = 5,
@@ -233,11 +246,25 @@ if ([string]::IsNullOrWhiteSpace($sinceUtc)) {
 # the pre-invocation instant instead makes the next window overlap this one by
 # the call's own latency, and Select-NewFailoverLines' ring drops the re-read.
 $windowStartUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $Invariant)
+# ...AND THE WINDOW IS CLOSED AT ITS END (#1446). `--since` alone read
+# "everything since the watermark", so a tick killed at its bound — which
+# holds the watermark, rightly — made the NEXT window bigger, not smaller: one
+# slow read spiralled into a burst until a lucky fast read swallowed the log
+# (hub, 04/12: 46 of 96 ticks not measured, bursts up to 25, catch-ups of
+# 116 000-287 000 lines that outran the tick's own budget). The close is
+# min(window start, since + SliceMinutes): an up-to-date collector reads
+# exactly the window it read before, a backlog catches up one slice per tick.
+# Both bounds are rendered before the call, so a line written during it is
+# neither read twice nor skipped (the ring drops a boundary re-read).
+$untilUtc = Get-FailoverWindowUntil -SinceUtc $sinceUtc -WindowStartUtc $windowStartUtc -SliceMinutes $SliceMinutes
+# Both forms are fixed-width UTC: ordinal order is chronological order. True =
+# this tick read a whole slice and left backlog behind for the next one.
+$sliceSaturated = ([string]::CompareOrdinal($untilUtc, $windowStartUtc) -lt 0)
 $budgetExhausted = $false
 $logsBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
 if ($logsBound.Run) {
-    Write-Output (Format-CollectorStepLine -Step 'docker-logs-since' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s since={1}({2})' -f $logsBound.TimeoutSec, $sinceUtc, $sinceSource))
-    $res = Invoke-DockerEventsBounded -DockerArgs @('logs', $Container, '--since', $sinceUtc, '--timestamps') -TimeoutSec $logsBound.TimeoutSec
+    Write-Output (Format-CollectorStepLine -Step 'docker-logs-since' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s since={1}({2}) until={3}' -f $logsBound.TimeoutSec, $sinceUtc, $sinceSource, $untilUtc))
+    $res = Invoke-DockerEventsBounded -DockerArgs @('logs', $Container, '--since', $sinceUtc, '--until', $untilUtc, '--timestamps') -TimeoutSec $logsBound.TimeoutSec
     # A KILLED `docker logs` IS A TRUNCATED WINDOW, NOT A CLOSED ONE (#1247).
     # Invoke-DockerEventsBounded carries the `docker events` semantics, where
     # the kill is how a healthy window closes (closed-by-kill = Ok). `docker
@@ -401,7 +428,10 @@ if ($measured -and $new.Kept.Count -gt 0) {
 # the NOT MEASURED line below ("watermark held") and the probe's own contract
 # ("an inconclusive probe holds the watermark"). Keying on $measured holds it
 # in every not-measured case; 'stale' still wins with its own reason.
-$watermark = Get-FailoverNextSince -InvocationOk $measured -WindowStartUtc $windowStartUtc -PreviousSinceUtc $sinceUtc -CoherenceVerdict $coherence.Verdict
+# The candidate is the window's CLOSE ($untilUtc), not its open instant
+# (#1446): on an up-to-date tick both are the same instant, and on a backlog
+# tick the watermark advances by exactly the slice that was read.
+$watermark = Get-FailoverNextSince -InvocationOk $measured -WindowStartUtc $untilUtc -PreviousSinceUtc $sinceUtc -CoherenceVerdict $coherence.Verdict
 
 $record = [PSCustomObject]@{
     AtUtc            = $tickStart.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $Invariant)
@@ -414,6 +444,12 @@ $record = [PSCustomObject]@{
     CoherenceReason  = $coherence.Reason
     SinceUtc         = $sinceUtc
     SinceSource      = $sinceSource
+    # #1446: the close this tick asked for, and whether it was a slice of a
+    # deeper backlog (true) or the window's own end (false). A run of
+    # SliceSaturated=True records is a backlog being caught up, one tick at a
+    # time — readable days later, when the burst itself is long over.
+    UntilUtc         = $untilUtc
+    SliceSaturated   = $sliceSaturated
     LinesSeen        = $pool.Count
     FailoverLines    = $failover.Count
     # Dropped = allowlist refusals. Counted, never written: a number here says
