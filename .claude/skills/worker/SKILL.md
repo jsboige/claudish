@@ -49,7 +49,8 @@ skill **`worker-issues`**.
 
 Demandé par le coordinateur (lane mesurée saturée ou en thrashing) : l'exécuter **dans le
 tour** — passation, `CronDelete` puis `CronList` vide, `[DONE]` + `[HANDOVER]` avec la
-phrase de reprise, plus de tâche nouvelle. Procédure et relais aux sessions locales :
+phrase de reprise, plus de tâche nouvelle. Réveillée ensuite par un message : une ligne
+(la session vivante de la lane), aucun travail. Procédure et relais aux sessions locales :
 `docs/reference/lane-surveillance.md`.
 
 ## Pièges du périmètre hub — décisions (preuves : `reference.md` §« Pièges »)
