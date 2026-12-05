@@ -15,6 +15,7 @@ FIRST response with the same (pid, reqN) that ends at or after the request, with
 Prints counts, token numbers, served lane and idle gap. Never prints prompt or tool content.
 
     python scripts/compaction-census.py D:\\claudish-captures 2026-11-05T08-00-00 2026-11-05T12-30-00 --denominator
+    python scripts/compaction-census.py D:\\claudish-captures 2026-11-05T08-00-00 2026-11-05T12-30-00 --per-session
     python scripts/compaction-census.py --self-test
 """
 import argparse
@@ -31,6 +32,15 @@ RESP = re.compile(r"^resp-(\d+)-r(\d+)-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})[^-]
 MARKS = ("conversation so far", "do not call any tools")
 JOIN_WINDOW_S = 1800
 IDLE_MIN = 50
+# fl% at or above which the floor eats the band (saturation). ONE constant: the row
+# flag and the TOTAL must never disagree (#1433 follow-up 2 — two copies of 0.75,
+# each surviving the other's mutation).
+SAT_FLOOR_SHARE = 0.75
+# A request with no metadata.user_id has NO session identity. Keying all of them on
+# the bare string below merged two quiet sessions into one row that then read
+# `comp=2 rate=3.00/h THRASH SAT` — a verdict word on a non-event (#1433 follow-up 1).
+NOSID = "nosid"
+NOSID_CHAIN_GAP_S = JOIN_WINDOW_S
 
 
 def ts(s):
@@ -55,7 +65,30 @@ def is_compaction(body):
 def session_of(body):
     uid = (body.get("metadata") or {}).get("user_id") or ""
     m = re.search(r'"session_id":\s*"([0-9a-f]{8})', uid) or re.search(r"session_([0-9a-f]{8})", uid)
-    return m.group(1) if m else "nosid"
+    return m.group(1) if m else NOSID
+
+
+def nosid_chains(stamps):
+    """`{(machine, ts): 'nosid#N'}` for requests that carry no session id.
+
+    Without an id two requests cannot be proven to be ONE session, so none of them
+    may be merged into a row that then earns a verdict. They are split per machine
+    on an idle gap (NOSID_CHAIN_GAP_S): the Nth chain of a machine, in time order.
+    Two clients interleaving inside one gap still land in the same chain — the
+    split is a lower bound on the number of sessions, and the legend says so.
+    """
+    per_mach = defaultdict(list)
+    for mach, t in stamps:
+        per_mach[mach].append(t)
+    out = {}
+    for mach, tss in per_mach.items():
+        last, n = None, 0
+        for t in sorted(set(tss)):
+            if last is None or (ts(t) - ts(last)).total_seconds() > NOSID_CHAIN_GAP_S:
+                n += 1
+            out[(mach, t)] = f"{NOSID}#{n}"
+            last = t
+    return out
 
 
 def usage(path):
@@ -191,9 +224,10 @@ def per_session(cdir, since, until, min_req=30, out=sys.stdout):
                         prompt observed between two compactions, multiplied by
                         the number of requests in that stretch.
 
-    A session is flagged THRASH when it compacts at least once an hour AND has
-    enough requests to matter (min_req). The rate is per hour of the session's
-    own span inside the window, so a long session is not punished for lasting.
+    A session is flagged THRASH when it compacts TWICE OR MORE, at least once an
+    hour, with enough priced requests to matter (min_req) — all three, never two.
+    The rate is per hour of the session's own span inside the window, so a long
+    session is not punished for lasting.
 
     Only a PRICED request (response captured, prompt > 0) enters a floor or the
     request count: a request still in flight has no prompt yet, and letting its
@@ -202,14 +236,18 @@ def per_session(cdir, since, until, min_req=30, out=sys.stdout):
     never in the rate — a failed-then-relaunched compaction is ONE event, and
     it installed no floor. Both exclusions can only under-count.
 
-    floor/peak/band describe the LAST stretch (the priced requests after the
-    last compaction), not the whole session: a session compacts several times,
-    and only the last stretch's floor is the one the next compaction will
-    re-install. A session whose requests all carry the SAME second has a ZERO
-    span: its rate is undefined, printed `n/a`, and it is never THRASH.
+    floor/peak/band describe the LAST stretch ONLY — the priced requests after
+    the LAST compaction, i.e. the floor that compaction actually installed and
+    the next one will replace. A session whose last compaction has no priced
+    request after it prints `-` for the three (an EARLIER stretch is not the
+    installed floor; printing it was #1433 follow-up 3). The `floor_cost` total
+    still sums every stretch. A session whose requests all carry the SAME
+    second has a ZERO span: its rate is undefined, printed `n/a`, and it is
+    never THRASH. A request without `metadata.user_id` is keyed per machine on
+    an idle gap (`nosid#N`, see `nosid_chains`), never merged into one row.
     """
     reqs, resps = scan(cdir, since, until)
-    per = defaultdict(lambda: {"req": [], "comp": []})
+    items = []   # (machine, session id or NOSID, req_ts, pid, reqN, path, body)
     for req_ts, pid, n, p in reqs:
         try:
             with open(p, encoding="utf-8", errors="replace") as f:
@@ -219,8 +257,12 @@ def per_session(cdir, since, until, min_req=30, out=sys.stdout):
         body = env.get("body") if isinstance(env, dict) else None
         if not isinstance(body, dict):
             continue
-        mach = env.get("machine") or "?"
-        key = (mach, session_of(body))
+        items.append((env.get("machine") or "?", session_of(body), req_ts, pid, n, p, body))
+    chains = nosid_chains((mach, t) for (mach, sid, t, _pid, _n, _p, _b) in items if sid == NOSID)
+
+    per = defaultdict(lambda: {"req": [], "comp": []})
+    for mach, raw_sid, req_ts, pid, n, p, body in items:
+        key = (mach, chains[(mach, req_ts)] if raw_sid == NOSID else raw_sid)
         rp = pick(resps, pid, n, req_ts)
         u = (usage(rp[0]) if rp else None) or {}
         prompt = ((u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0)
@@ -245,47 +287,60 @@ def per_session(cdir, since, until, min_req=30, out=sys.stdout):
         comp_out_cost = sum(c[2] for c in comps)
         comp_cost = comp_prompt_cost + comp_out_cost
         floor_cost = 0
-        floors, bands, peaks = [], [], []
+        tail = None   # (floor, peak, band) of the stretch after the LAST compaction, if it has one
         for i, (cts, _cp, _co, _ok) in enumerate(comps):
             nxt = comps[i + 1][0] if i + 1 < len(comps) else "9999"
             stretch = [p for (t, p) in priced if cts < t < nxt]
+            # An empty stretch after a compaction installs no MEASURED floor: an earlier
+            # stretch is not the floor that compaction left behind (#1433 follow-up 3).
+            tail = None
             if not stretch:
                 continue
             fl = min(stretch)
-            floors.append(fl)
             floor_cost += fl * len(stretch)
             # The context a session actually had to work with between two
             # compactions: what it grew to (peak) minus what the compaction
             # left behind (floor). A band squeezed by a big floor is the
             # saturation the user asked the tools to name -- the session
             # compacts, and has almost nothing free before compacting again.
-            peaks.append(max(stretch))
-            bands.append(max(stretch) - fl)
+            pk = max(stretch)
+            tail = (fl, pk, pk - fl)
+        floor, peak, band = tail if tail else (None, None, None)
         total_prompt = sum(p for _t, p in priced)
         total_out = sum(o for (_t, _p, ok, o) in reqs_sorted if ok)
         rate = (len(comps) / span_h) if span_h > 0 else None
-        floor = floors[-1] if floors else 0
-        peak = peaks[-1] if peaks else 0
-        band = bands[-1] if bands else 0
         rows.append({
             "mach": mach, "sid": sid, "n": len(reqs_sorted), "span": span_h,
             "ncomp": len(comps), "rate": rate, "comp_cost": comp_cost,
             "comp_prompt_cost": comp_prompt_cost, "comp_out_cost": comp_out_cost,
             "floor": floor, "floor_cost": floor_cost, "peak": peak, "band": band,
-            "floor_share": (floor / peak) if peak else 0.0,
+            "floor_share": (floor / peak) if peak else None,
             "total": total_prompt, "total_out": total_out,
             "priced": len(priced), "unpriced": len(reqs_sorted) - len(priced),
             "comp_unpriced": len(d["comp"]) - len(comps),
         })
 
+    def num(v, width):
+        """`-` for a value the session could not measure, right-aligned like a number."""
+        return f"{v:{width}d}" if v is not None else "-".rjust(width)
+
     print(f"PER-SESSION | window {since} -> {until} | sessions={len(rows)} | "
-          f"floor/peak/band describe the LAST stretch (the priced requests after the last compaction): "
+          f"floor/peak/band describe the LAST stretch ONLY (the priced requests after the last "
+          f"compaction; `-` = none measured after it): "
           f"floor = the smallest PRICED prompt of that stretch, peak = its largest, band = peak - floor, "
-          f"the context FREE before the next compaction; fl% = floor/peak (SAT = >=75%, the floor eats "
-          f"the band); rate = compactions per hour of the session's own span (n/a when the span is zero); "
-          f"req counts priced requests only (u=unpriced, excluded)", file=out)
+          f"the context FREE before the next compaction; fl% = floor/peak "
+          f"(SAT = >={100 * SAT_FLOOR_SHARE:.0f}%, the floor eats the band); "
+          f"rate = PRICED compactions per hour of the session's own span (n/a when the span is zero); "
+          f"req counts priced requests only (u=unpriced, excluded); "
+          f"{NOSID}#N = requests without metadata.user_id, split per machine on a "
+          f">{NOSID_CHAIN_GAP_S // 60} min idle gap (a lower bound: two clients interleaving inside "
+          f"one gap stay merged)", file=out)
     rows.sort(key=lambda r: -(r["comp_cost"] + r["floor_cost"]))
     shown = 0
+    def is_sat(r):
+        # ONE definition for the row flag and the TOTAL (#1433 follow-up 2).
+        return r["floor_share"] is not None and r["floor_share"] >= SAT_FLOOR_SHARE
+
     def thrash_of(r):
         # A zero span has NO rate: such a session is one moment, not a thrashing one.
         if r["rate"] is None:
@@ -294,7 +349,7 @@ def per_session(cdir, since, until, min_req=30, out=sys.stdout):
 
     def flags_of(r):
         f = thrash_of(r)
-        if r["floor_share"] >= 0.75:
+        if is_sat(r):
             f = (f + " SAT").strip()
         return f
 
@@ -304,17 +359,19 @@ def per_session(cdir, since, until, min_req=30, out=sys.stdout):
         unp = f" u={r['unpriced']}" if r["unpriced"] else ""
         ucomp = f" ucomp={r['comp_unpriced']}" if r["comp_unpriced"] else ""
         rate_txt = "n/a" if r["rate"] is None else f"{r['rate']:4.2f}/h"
+        fl_txt = "  -" if r["floor_share"] is None else f"{100 * r['floor_share']:3.0f}"
         print(f"  {r['mach']:13} {r['sid']:8} req={r['priced']:5d}{unp} span={r['span']:5.1f}h "
               f"comp={r['ncomp']:3d}{ucomp} rate={rate_txt} "
-              f"comp_cost={r['comp_cost']:9d} floor={r['floor']:7d} floor_cost={r['floor_cost']:10d} "
-              f"band={r['band']:7d} fl%={100 * r['floor_share']:3.0f} peak={r['peak']:7d} "
+              f"comp_cost={r['comp_cost']:9d} floor={num(r['floor'], 7)} "
+              f"floor_cost={r['floor_cost']:10d} "
+              f"band={num(r['band'], 7)} fl%={fl_txt} peak={num(r['peak'], 7)} "
               f"total={r['total']:10d} {flags_of(r)}", file=out)
         shown += 1
         if shown >= 40:
             print("  ... (truncated at 40 rows)", file=out)
             break
     n_thrash = sum(1 for r in rows if thrash_of(r))
-    n_sat = sum(1 for r in rows if r["floor_share"] >= 0.75)
+    n_sat = sum(1 for r in rows if is_sat(r))
     tot_comp = sum(r["comp_cost"] for r in rows)
     tot_comp_prompt = sum(r["comp_prompt_cost"] for r in rows)
     tot_comp_out = sum(r["comp_out_cost"] for r in rows)
@@ -399,8 +456,38 @@ def self_test():
         txt = buf.getvalue()
         assert "sessions_thrashing=1" in txt, txt
         assert "paid_by_compactions=2100" in txt, txt      # (1000+50) x 2
+        assert "paid_by_compactions_prompt=2000" in txt, txt   # the split stays separable
+        assert "paid_by_compactions_output=100" in txt, txt
         assert "paid_by_floors=1300" in txt, txt           # 400x2 + 500x1
         assert "cccccccc" in txt and "THRASH" in txt, txt
+
+        # Two anonymous sessions (no metadata.user_id), one compaction each, 40 min
+        # apart: TWO chains, neither THRASH — merged they read comp=2 THRASH (#1433 f-u 1).
+        with tempfile.TemporaryDirectory() as d2:
+            def req2(n, t, msgs):
+                _write(d2, f"req-1-{n}-{t}-000Z-x.json", {"machine": "m1", "model": "claude-opus-5-5",
+                                                          "body": {"messages": msgs}})
+
+            def resp2(n, t):
+                _write(d2, f"resp-1-r{n}-{t}-000Z-native-x.sse", [
+                    {"type": "message_start", "message": {"usage": {"input_tokens": 10,
+                                                                  "cache_read_input_tokens": 990}}},
+                    {"type": "message_delta", "usage": {"output_tokens": 50}}], sse=True)
+            req2(1, "2026-11-06T12-00-00", [u("hello"), a, u(instr)])
+            resp2(1, "2026-11-06T12-00-04")
+            req2(2, "2026-11-06T12-10-00", [u("hello")])
+            resp2(2, "2026-11-06T12-10-04")
+            req2(3, "2026-11-06T13-00-00", [u("hello"), a, u(instr)])
+            resp2(3, "2026-11-06T13-00-04")
+            req2(4, "2026-11-06T13-10-00", [u("hello")])
+            resp2(4, "2026-11-06T13-10-04")
+            buf = io.StringIO()
+            per_session(d2, "2026-11-06T12-00-00", "2026-11-06T14-00-00", min_req=1, out=buf)
+            txt = buf.getvalue()
+            assert "nosid#1" in txt and "nosid#2" in txt, txt
+            assert txt.count("comp=  1 ") == 2, txt
+            assert "THRASH" not in txt, txt
+            assert "TOTAL compactions=2 " in txt, txt
     print("self-test OK")
 
 
@@ -412,7 +499,8 @@ def main():
     ap.add_argument("--denominator", action="store_true", help="also total every request of the window per served lane")
     ap.add_argument("--per-session", action="store_true",
                     help="per session: compaction rate, what each compaction pays, and the floor it re-installs")
-    ap.add_argument("--min-req", type=int, default=30, help="requests a session needs before it can be flagged THRASH")
+    ap.add_argument("--min-req", type=int, default=30,
+                    help="requests a session needs before it can be flagged THRASH (default: %(default)s)")
     ap.add_argument("--self-test", "--selftest", action="store_true", dest="self_test",
                     help="run the synthetic pins (--selftest is the alias #1410 calls)")
     args = ap.parse_args()

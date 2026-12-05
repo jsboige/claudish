@@ -12,6 +12,15 @@ So the pins are a boundary table on BOTH sides of each clause, plus the two
 zero-prompt shapes. All fixtures are SYNTHETIC (2026-11-05 dates, tiny token
 counts); no measured console or capture value is reproduced here.
 
+The #1433 follow-ups are pinned the same way: an anonymous request never earns
+a verdict (`nosid#N`), the SAT threshold is ONE constant for the row and the
+TOTAL, floor/peak/band describe the stretch AFTER the last compaction only,
+the rate counts priced compactions only, the cost split stays separable, the
+CLI default is 30, and the grouping key is (machine, session).
+
+`check()` RAISES on failure: pytest imports the test functions and never runs
+`main()`, so a non-raising check left every mutant green under pytest.
+
 Run standalone:  python scripts/tests/test_compaction_census.py
 Or under pytest: pytest scripts/tests/test_compaction_census.py
 """
@@ -42,11 +51,18 @@ DAY = "2026-11-05"
 
 
 def check(name, cond, detail=""):
+    """RAISES on failure: a check that only appends to FAILS is green under pytest.
+
+    #1433's merge review measured it: 28 mutants, 8 survived, and under pytest
+    EVERY mutant read `12 passed` — pytest imports the test functions and never
+    runs `main()`, so a non-raising check cannot turn a pytest leg red.
+    """
     if cond:
         print(f"  ok   {name}")
     else:
         print(f"  FAIL {name} {detail}")
         FAILS.append(name)
+        raise AssertionError(f"{name} {detail}")
 
 
 def u(text):
@@ -64,15 +80,20 @@ class Corpus:
         self.dir = self._tmp.name
         self.n = 0
 
-    def request(self, hhmm, sid="aaaaaaaa", compaction=False):
-        """Write a request file; returns its (pid, reqN) so a response can join it."""
+    def request(self, hhmm, sid="aaaaaaaa", compaction=False, machine="m1"):
+        """Write a request file; returns its (pid, reqN) so a response can join it.
+
+        `sid=None` writes NO `metadata.user_id`: the request carries no session
+        identity at all (the `nosid` shape of #1433 follow-up 1).
+        """
         self.n += 1
         msgs = [u("hello"), A, u(INSTR)] if compaction else [u("hello")]
+        body = {"messages": msgs}
+        if sid is not None:
+            body["metadata"] = {"user_id": json.dumps({"session_id": sid + "-0000"})}
         name = f"req-1-{self.n}-{DAY}T{hhmm}-00-000Z-x.json"
         with open(os.path.join(self.dir, name), "w", encoding="utf-8") as f:
-            json.dump({"machine": "m1", "model": "claude-opus-5-5", "body": {
-                "metadata": {"user_id": json.dumps({"session_id": sid + "-0000"})},
-                "messages": msgs}}, f)
+            json.dump({"machine": machine, "model": "claude-opus-5-5", "body": body}, f)
         return self.n
 
     def response(self, n, hhmm, prompt, out=5):
@@ -344,6 +365,200 @@ def test_missing_captures_dir_exits_2():
     check("répertoire absent : une ligne, pas de traceback",
           "Traceback" not in (r.stderr or "") and (r.stderr or "").strip().count("\n") == 0,
           (r.stderr or "")[-400:])
+
+
+def test_nosid_requests_never_merge_into_a_verdict():
+    """#1433 follow-up 1: two quiet sessions with NO user_id must not merge.
+
+    Merged (the bare `nosid` key), the two one-compaction sessions read
+    `comp=2 rate=1.50/h ... THRASH` — a verdict on a session that does not
+    exist. Split on the idle gap, each is `comp=1` and neither is THRASH.
+    """
+    c = Corpus()
+    try:
+        n = c.request("12-00", sid=None, compaction=True)
+        c.response(n, "12-00-04", 1000, 50)
+        for hh in ("12-10", "12-20"):
+            c.response(c.request(hh, sid=None), hh + "-04", 400)
+        # 40 min of silence: past NOSID_CHAIN_GAP_S -> a second anonymous chain
+        n = c.request("13-00", sid=None, compaction=True)
+        c.response(n, "13-00-04", 1000, 50)
+        for hh in ("13-10", "13-20"):
+            c.response(c.request(hh, sid=None), hh + "-04", 400)
+        txt = c.run(min_req=3)
+        check("nosid#1 = une seule compaction", "comp=  1 " in _line(txt, "nosid#1"), txt)
+        check("nosid#2 = une seule compaction", "comp=  1 " in _line(txt, "nosid#2"), txt)
+        check("aucune ligne nosid n'est THRASH",
+              _thrash(txt, "nosid#1") is False and _thrash(txt, "nosid#2") is False, txt)
+        check("sessions_thrashing=0", "sessions_thrashing=0" in txt, txt)
+        check("les deux compactions restent comptées", "TOTAL compactions=2 " in txt, txt)
+        check("la légende déclare la borne basse", "lower bound" in txt, txt)
+
+        # The DECLARED limit: two anonymous clients interleaving inside one gap
+        # stay one chain. Pinned so a move to per-request keying is deliberate.
+        c2 = Corpus()
+        try:
+            n = c2.request("14-00", sid=None, compaction=True)
+            c2.response(n, "14-00-04", 1000, 50)
+            c2.response(c2.request("14-05", sid=None), "14-05-04", 400)
+            txt2 = c2.run(min_req=1)
+            check("dans un même gap : une seule chaîne, et c'est ce qui est dit",
+                  txt2.count("nosid#") >= 1 and "nosid#2" not in txt2, txt2)
+        finally:
+            c2.close()
+    finally:
+        c.close()
+
+
+def test_sat_threshold_is_one_constant():
+    """#1433 follow-up 2: fl% 0.75 is the boundary, and the row flag and the TOTAL agree.
+
+    Three sessions at 0.74 / 0.75 / 0.76: exactly the two last are SAT, and
+    `sessions_saturated=2`. Mutating ONE of the two copies of the threshold makes
+    the row and the TOTAL disagree -> red.
+    """
+    c = Corpus()
+    try:
+        for sid, fl in (("aaaaaa21", 740), ("aaaaaa22", 750), ("aaaaaa23", 760)):
+            n = c.request("12-00", sid, compaction=True)
+            c.response(n, "12-00-04", 1000, 50)
+            c.response(c.request("12-10", sid), "12-10-04", fl)
+            c.response(c.request("12-20", sid), "12-20-04", 1000)
+        txt = c.run(min_req=1)
+        check("fl% 74 -> pas SAT", _sat(txt, "aaaaaa21") is False, _line(txt, "aaaaaa21"))
+        check("fl% 75 -> SAT (borne incluse)", _sat(txt, "aaaaaa22") is True, _line(txt, "aaaaaa22"))
+        check("fl% 76 -> SAT", _sat(txt, "aaaaaa23") is True, _line(txt, "aaaaaa23"))
+        check("le TOTAL compte exactement les deux", "sessions_saturated=2" in txt, txt)
+        check("la légende porte le seuil", "SAT = >=75%" in txt, txt)
+    finally:
+        c.close()
+
+
+def test_last_stretch_is_the_one_after_the_last_compaction():
+    """#1433 follow-up 3: an EARLIER stretch is not the floor the last compaction installed.
+
+    comp@12:00 + requests 400/500 + comp@13:00 and nothing after: the old code
+    printed `floor=400`, an earlier stretch, under a header claiming "the last".
+    Now the three print `-`, while floor_cost still sums every stretch.
+    """
+    c = Corpus()
+    try:
+        n = c.request("12-00", "aaaaaa31", compaction=True)
+        c.response(n, "12-00-04", 1000, 50)
+        c.response(c.request("12-10", "aaaaaa31"), "12-10-04", 400)
+        c.response(c.request("12-20", "aaaaaa31"), "12-20-04", 500)
+        n = c.request("13-00", "aaaaaa31", compaction=True)
+        c.response(n, "13-00-04", 1000, 50)
+        line = _line(c.run(min_req=1), "aaaaaa31")
+        check("floor non mesuré après la dernière compaction -> `-`", "floor=      -" in line, line)
+        check("peak `-`", "peak=      -" in line, line)
+        check("band `-`", "band=      -" in line, line)
+        check("fl% `-`", "fl%=  -" in line, line)
+        check("pas de SAT sur une queue non mesurée", "SAT" not in line, line)
+        check("floor_cost somme quand même les stretches", "floor_cost=       800" in line, line)
+
+        # Control: a priced stretch after the last compaction -> THAT is the floor,
+        # and it replaces the earlier 400 rather than being averaged with it.
+        c.response(c.request("13-10", "aaaaaa31"), "13-10-04", 700)
+        c.response(c.request("13-20", "aaaaaa31"), "13-20-04", 1000)
+        line = _line(c.run(min_req=1), "aaaaaa31")
+        check("la queue mesurée donne floor=700, pas 400", "floor=    700" in line, line)
+        check("et fl% revient à 70", "fl%= 70" in line, line)
+        check("band = 1000 - 700", "band=    300" in line, line)
+    finally:
+        c.close()
+
+
+def test_rate_numerator_counts_priced_compactions_only():
+    """#1433 follow-up 4: an unanswered compaction must not inflate the rate.
+
+    ONE priced compaction over 1.167 h is 0.86/h; counting the failed attempt
+    too would print 1.71/h.
+    """
+    c = Corpus()
+    try:
+        c.request("12-00", "aaaaaa41", compaction=True)       # attempt 1: no response
+        n = c.request("12-02", "aaaaaa41", compaction=True)
+        c.response(n, "12-02-04", 1000, 50)
+        c.response(c.request("12-10", "aaaaaa41"), "12-10-04", 400)
+        c.response(c.request("13-10", "aaaaaa41"), "13-10-04", 400)
+        line = _line(c.run(min_req=1), "aaaaaa41")
+        check("rate = 1 compaction payée / 1.167 h = 0.86/h", "rate=0.86/h" in line, line)
+        check("pas 1.71/h", "rate=1.71/h" not in line, line)
+    finally:
+        c.close()
+
+
+def test_cost_split_prompt_against_output():
+    """#1433 follow-up 4: the two halves of what a compaction pays stay separable."""
+    c = Corpus()
+    try:
+        for hh in ("12-00", "12-30"):
+            n = c.request(hh, "aaaaaa51", compaction=True)
+            c.response(n, hh + "-04", 1000, 50)
+        c.response(c.request("13-00", "aaaaaa51"), "13-00-04", 400)
+        txt = c.run(min_req=1)
+        check("paid_by_compactions=2100", "paid_by_compactions=2100" in txt, txt)
+        check("dont prompt=2000", "paid_by_compactions_prompt=2000" in txt, txt)
+        check("dont output=100", "paid_by_compactions_output=100" in txt, txt)
+    finally:
+        c.close()
+
+
+def test_min_req_default_is_30():
+    """#1433 follow-up 4: the CLI default is 30 — not 3, not 31.
+
+    30 priced requests qualify at the default; 29 do not (but do at --min-req 29).
+    """
+    c = Corpus()
+    try:
+        def session(sid, filler):
+            n = c.request("12-00", sid, compaction=True)
+            c.response(n, "12-00-04", 1000, 50)
+            for i in range(filler):
+                c.response(c.request("12-30", sid), "12-30-04", 400)
+            n = c.request("13-30", sid, compaction=True)
+            c.response(n, "13-30-04", 1000, 50)
+        session("aaaaaa61", 28)   # 2 compactions + 28 = 30 priced requests
+        session("aaaaaa62", 27)   # 29
+        base = (c.dir, f"{DAY}T00-00-00", "2026-11-06T00-00-00", "--per-session")
+        r = _cli(*base)
+        check("30 requêtes payées -> THRASH au défaut",
+              r.returncode == 0 and _flag(r.stdout, "aaaaaa61", "THRASH") is True,
+              (r.stdout + r.stderr)[-400:])
+        check("29 requêtes payées -> pas THRASH au défaut",
+              r.returncode == 0 and _flag(r.stdout, "aaaaaa62", "THRASH") is False,
+              (r.stdout + r.stderr)[-400:])
+        r29 = _cli(*base, "--min-req", "29")
+        check("le même 29 -> THRASH à --min-req 29",
+              _flag(r29.stdout, "aaaaaa62", "THRASH") is True, (r29.stdout + r29.stderr)[-400:])
+    finally:
+        c.close()
+
+
+def test_same_session_id_on_two_machines_is_two_rows():
+    """#1433 follow-up 4: the grouping key is (machine, session), not the session.
+
+    A hub sees several seats; one 8-hex id reused on two machines is two
+    different conversations and must never be summed into one row.
+    """
+    c = Corpus()
+    try:
+        n = c.request("12-00", "aaaaaa71", compaction=True, machine="m1")
+        c.response(n, "12-00-04", 1000, 50)
+        c.response(c.request("12-10", "aaaaaa71", machine="m1"), "12-10-04", 400)
+        n = c.request("12-20", "aaaaaa71", compaction=True, machine="m2")
+        c.response(n, "12-20-04", 1000, 50)
+        c.response(c.request("12-30", "aaaaaa71", machine="m2"), "12-30-04", 400)
+        txt = c.run(min_req=1)
+        rows = [ln for ln in txt.splitlines() if " aaaaaa71 " in ln]
+        check("deux lignes, pas une", len(rows) == 2, "\n".join(rows))
+        check("chacune porte sa machine", any("m1" in ln for ln in rows) and any("m2" in ln for ln in rows),
+              "\n".join(rows))
+        check("chacune comp=  1", all("comp=  1 " in ln for ln in rows), "\n".join(rows))
+        check("sessions=2 dans l'en-tête", "sessions=2" in txt, txt)
+    finally:
+        c.close()
 
 
 def main():
