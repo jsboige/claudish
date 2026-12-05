@@ -24,6 +24,12 @@
       3. THE DRY RUN WRITES NOTHING, and the real path removes its launcher
          again when the registration is refused -- a denied gesture must leave
          no orphan file and no task pointing at nothing.
+      4. THE cmd.exe /c WRAPPER IS KEPT. The host watchdog is born as
+         cmd.exe /c powershell.exe ... -File <script> ... 1>>task.out 2>&1:
+         cmd.exe owns the %VAR% expansion and the redirect that keeps
+         launch-time output (ops-scripts.md lesson (c)), so it stays the
+         hidden child with its command tail verbatim. Pinned on the command
+         embedded in the launcher, and on a REAL wscript.exe + cmd.exe run.
 
     Fixtures are per-It under TestDrive; the launcher runs as a CHILD process
     (wscript calls exit); the fixture guard records its parsed arguments and its
@@ -80,6 +86,16 @@ $Body
         $err = $p.StandardError.ReadToEnd()
         $p.WaitForExit($TimeoutMs) | Out-Null
         return @{ Code = $p.ExitCode; Out = $out; Err = $err }
+    }
+
+    function script:Get-EmbeddedCommand([string]$Vbs) {
+        # the command a generated launcher will run, read from the FILE: the
+        # generator splits a long one over concatenated literals (rejoined
+        # here) and escapes a quote by doubling it (undone here)
+        $raw = Get-Content -LiteralPath $Vbs -Raw
+        $block = [regex]::Match($raw, '(?s)command = (.*?)\r?\nOn Error Resume Next').Groups[1].Value
+        $literal = $block -replace '"\s*&\s*_\s*"', ''
+        return (($literal.Substring(1, $literal.Length - 2)) -replace '""', '"')
     }
 
     # ---- scheduler functions (never touch the machine's real task store) ----
@@ -308,5 +324,142 @@ Describe 'Set-HiddenTaskLauncher (mocked scheduler)' {
     It 'refuses an action that is not a PowerShell host' {
         $global:Mock.Current = New-MockTask -Execute 'C:\Windows\System32\cmd.exe' -Arguments '/c echo hi' -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
         { & $script:SetPath -TaskName 'FixtureTask' -LauncherDir $script:MockDir -DryRun } | Should -Throw '*not powershell*'
+    }
+}
+
+Describe 'Set-HiddenTaskLauncher (cmd.exe /c wrapper)' {
+    # Birth shape of claudish-sidecar-host-watchdog.ps1. The guard is a REAL
+    # file reached through an environment variable, the way the live task
+    # reaches %USERPROFILE%: the mock scheduler stands in for the task store
+    # only, nothing here touches the machine's real tasks.
+    BeforeEach {
+        $global:Mock = @{ Current = $null; Registered = $null; Refuse = $false; Drift = $null }
+        $script:WrapDir = Join-Path $TestDrive ('wrap-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $script:WrapDir -Force | Out-Null
+        $env:HLTVAR = $script:WrapDir
+        $guardText = "Write-Output 'GUARD-SPEAKS'`r`nexit 7`r`n"
+        [System.IO.File]::WriteAllText((Join-Path $script:WrapDir 'guard.ps1'), $guardText, (New-Object System.Text.UTF8Encoding($false)))
+        $script:WrapArgs = '/c powershell.exe -NoProfile -ExecutionPolicy Bypass -File %HLTVAR%\guard.ps1 -ContainerName claudish-proxy 1>>%HLTVAR%\guard.task.out 2>&1'
+        # 'cmd.exe' unrooted: the shape the seat's task is registered with
+        $global:Mock.Current = New-MockTask -Execute 'cmd.exe' -Arguments $script:WrapArgs `
+            -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
+    }
+    AfterEach {
+        Remove-Item Env:\HLTVAR -ErrorAction SilentlyContinue
+    }
+
+    It 'dry run accepts the wrapper: cmd.exe stays the child, the tail is verbatim, the guard is found through %HLTVAR%' {
+        # no -LauncherDir: the default is the guard's own directory, expanded
+        $out = (& $script:SetPath -TaskName 'FixtureTask' -DryRun 2>&1) -join "`n"
+        # the launcher command line is compared WHOLE: the BEFORE line carries
+        # the registered arguments too, a substring match would pass on it
+        $cmdLine = (($out -split "`n") | Where-Object { $_ -match 'launcher command :' }) -join ''
+        $cmdLine | Should -Be ('launcher command : {0} {1}' -f (Join-Path $env:SystemRoot 'System32\cmd.exe'), $script:WrapArgs)
+        $out | Should -Match 'guard script\s+: %HLTVAR%\\guard\.ps1\s+\(exists: True\)'
+        $out | Should -Match ('files\s+: ' + [regex]::Escape((Join-Path $script:WrapDir 'FixtureTask.vbs')))
+        $out | Should -Match 'DRY-RUN'
+        (Test-Path -LiteralPath (Join-Path $script:WrapDir 'FixtureTask.vbs')) | Should -Be $false
+        $global:Mock.Registered | Should -BeNullOrEmpty
+    }
+
+    It 'real run: embeds System32 cmd.exe and the UNEXPANDED tail, nothing written outside the guard directory' {
+        $out = (& $script:SetPath -TaskName 'FixtureTask' 2>&1) -join "`n"
+        $out | Should -Match 'OK -- the next trigger runs without allocating a console'
+        $vbs = Join-Path $script:WrapDir 'FixtureTask.vbs'
+        (Test-Path -LiteralPath $vbs) | Should -Be $true
+        $global:Mock.Registered.Execute | Should -Be (Join-Path $env:SystemRoot 'System32\wscript.exe')
+        $global:Mock.Registered.Arguments | Should -Be ('//B //Nologo "{0}"' -f $vbs)
+        # read from the FILE, not from the dry-run line: the launcher is what
+        # runs. The %VAR% expansion and the redirect are cmd.exe's job, at
+        # trigger time, in the task's own environment: the caller's value must
+        # not be baked in, or a task would follow the session that hardened it
+        $embedded = Get-EmbeddedCommand $vbs
+        $embedded | Should -Be ('"{0}" {1}' -f (Join-Path $env:SystemRoot 'System32\cmd.exe'), $script:WrapArgs)
+        # the log path is the ONE thing legitimately expanded: it is the
+        # launcher's own file, beside the guard
+        $vbsRaw = Get-Content -LiteralPath $vbs -Raw
+        $vbsRaw | Should -Match ([regex]::Escape('"' + (Join-Path $script:WrapDir 'FixtureTask.launcher.log') + '", 8, True'))
+    }
+
+    It 'REAL wscript.exe + cmd.exe: the exit code, the redirected output and the launcher trace all survive' {
+        # what the SETTER decided (dry run) is exactly what is executed here
+        $out = (& $script:SetPath -TaskName 'FixtureTask' -DryRun 2>&1) -join "`n"
+        $m = [regex]::Match($out, 'launcher command : (\S+) (.*)')
+        $m.Success | Should -Be $true
+        $launcher = Join-Path $script:WrapDir 'real.vbs'
+        & $script:GenPath -LauncherPath $launcher -Execute $m.Groups[1].Value -Arguments $m.Groups[2].Value.Trim() | Out-Null
+        $r = Invoke-Wscript -Vbs $launcher
+        # lesson (c): the redirect is owned by cmd.exe and still captures the
+        # launch-time output -- the only thing naming a module that did not import
+        $outFile = Join-Path $script:WrapDir 'guard.task.out'
+        (Test-Path -LiteralPath $outFile) | Should -Be $true
+        (Get-Content -LiteralPath $outFile -Raw) | Should -Match 'GUARD-SPEAKS'
+        # the guard's own exit code still reaches the scheduler
+        $r.Code | Should -Be 7
+        (Get-Content -LiteralPath (Join-Path $script:WrapDir 'real.launcher.log') -Raw) | Should -Match 'rc=7'
+    }
+
+    It 'keeps a rooted cmd.exe exactly as registered, in the launcher itself' {
+        $global:Mock.Current = New-MockTask -Execute 'D:\Tools\cmd.exe' -Arguments $script:WrapArgs `
+            -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
+        $out = (& $script:SetPath -TaskName 'FixtureTask' 2>&1) -join "`n"
+        $out | Should -Match 'OK -- the next trigger runs without allocating a console'
+        (Get-EmbeddedCommand (Join-Path $script:WrapDir 'FixtureTask.vbs')) | Should -Be ('"D:\Tools\cmd.exe" {0}' -f $script:WrapArgs)
+    }
+
+    It 'refuses /k (the console would stay open) and any arguments that do not start with /c' {
+        $global:Mock.Current = New-MockTask -Execute 'cmd.exe' -Arguments ($script:WrapArgs -replace '^/c ', '/k ') `
+            -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
+        { & $script:SetPath -TaskName 'FixtureTask' -LauncherDir $script:WrapDir -DryRun } | Should -Throw '*do not start with /c*'
+        $global:Mock.Current = New-MockTask -Execute 'cmd.exe' -Arguments '/d /c powershell.exe -File x.ps1' `
+            -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
+        { & $script:SetPath -TaskName 'FixtureTask' -LauncherDir $script:WrapDir -DryRun } | Should -Throw '*do not start with /c*'
+    }
+
+    It 'refuses a /c command that is not a PowerShell host, quoted as a whole or not' {
+        $global:Mock.Current = New-MockTask -Execute 'cmd.exe' -Arguments '/c cscript.exe //B %HLTVAR%\guard.ps1' `
+            -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
+        { & $script:SetPath -TaskName 'FixtureTask' -LauncherDir $script:WrapDir -DryRun } | Should -Throw '*not powershell*'
+        # a quote around a WHOLE command is cmd.exe's own syntax: not re-parsed
+        # here, refused rather than guessed. A quoted token is a host PATH,
+        # never a command line -- so this one, which merely ENDS with the
+        # host's name and carries a -File, is refused too: without the
+        # "starts with the host" rule it would be accepted and run verbatim.
+        $global:Mock.Current = New-MockTask -Execute 'cmd.exe' -Arguments ('/c "powershell.exe -File %HLTVAR%\guard.ps1"') `
+            -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
+        { & $script:SetPath -TaskName 'FixtureTask' -LauncherDir $script:WrapDir -DryRun } | Should -Throw '*not powershell*'
+        $global:Mock.Current = New-MockTask -Execute 'cmd.exe' -Arguments '/c "copy -File a.ps1 powershell.exe"' `
+            -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
+        { & $script:SetPath -TaskName 'FixtureTask' -LauncherDir $script:WrapDir -DryRun } | Should -Throw '*not powershell*'
+    }
+
+    It 'refuses the wrapper when no -File argument follows the host' {
+        $global:Mock.Current = New-MockTask -Execute 'cmd.exe' -Arguments '/c powershell.exe -NoProfile -Command Get-Date' `
+            -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
+        { & $script:SetPath -TaskName 'FixtureTask' -LauncherDir $script:WrapDir -DryRun } | Should -Throw '*no -File*'
+    }
+
+    It 'refuses an executable that is neither a PowerShell host nor cmd.exe' {
+        # cmd.exe has its own branch now: the general gate must not have
+        # become a dead letter for every OTHER executable
+        $global:Mock.Current = New-MockTask -Execute 'C:\Windows\System32\cscript.exe' -Arguments '//B //Nologo %HLTVAR%\guard.ps1' `
+            -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
+        { & $script:SetPath -TaskName 'FixtureTask' -LauncherDir $script:WrapDir -DryRun } | Should -Throw '*not powershell*'
+    }
+
+    It 'accepts a quoted host PATH with spaces, and a host written in mixed case' {
+        # a quoted token is a PATH: 'C:\Program Files\PowerShell\7\pwsh.exe' is
+        # a host even though it has spaces. Refusing it would refuse the
+        # default install of PowerShell 7.
+        $global:Mock.Current = New-MockTask -Execute 'cmd.exe' -Arguments '/c "C:\Program Files\PowerShell\7\pwsh.exe" -File %HLTVAR%\guard.ps1' `
+            -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
+        $out = (& $script:SetPath -TaskName 'FixtureTask' -LauncherDir $script:WrapDir -DryRun 2>&1) -join "`n"
+        $out | Should -Match 'launcher command : '
+        $out | Should -Not -Match 'not powershell'
+        $global:Mock.Current = New-MockTask -Execute 'cmd.exe' -Arguments '/c PowerShell.EXE -NoProfile -File %HLTVAR%\guard.ps1' `
+            -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
+        $out = (& $script:SetPath -TaskName 'FixtureTask' -LauncherDir $script:WrapDir -DryRun 2>&1) -join "`n"
+        $out | Should -Match 'launcher command : '
+        $out | Should -Not -Match 'not powershell'
     }
 }

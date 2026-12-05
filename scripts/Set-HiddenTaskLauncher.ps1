@@ -12,6 +12,17 @@
   the child and exits with its exit code, so a failing guard still fails the
   task.
 
+  A second accepted shape is the one claudish-sidecar-host-watchdog.ps1 is
+  born with: cmd.exe /c powershell.exe ... -File <script> ... 1>>task.out 2>&1
+  (ops-scripts.md, lesson (c): the redirect keeps the launch-time output).
+  There cmd.exe STAYS the child and its command tail is carried verbatim --
+  the %VAR% expansion and the redirect are cmd.exe's job, and dropping the
+  wrapper would lose that output again. The -File path is expanded with the
+  caller's environment for two purposes only: to say whether the guard exists,
+  and to default -LauncherDir. The command written into the launcher is the
+  registered one -- nothing expanded from it is baked in.
+  An unrooted cmd.exe is started from its System32 path.
+
   Scope is deliberately narrow, per the UAC discipline (one named task per
   call, dry run first, read-back after):
     - refuses a task with no action or several actions;
@@ -20,7 +31,8 @@
       changes a service's privilege path);
     - refuses a task owned by another account (re-registering under the caller
       would silently change whose session the guard runs in);
-    - refuses an action that is not powershell.exe/pwsh.exe -File <script>;
+    - refuses an action that is not powershell.exe/pwsh.exe -File <script>,
+      and a cmd.exe action whose /c command does not start with such a host;
     - preserves triggers, principal, settings, description -- only the action
       is replaced;
     - writes the launcher BEFORE registering the change, and removes it again
@@ -41,6 +53,11 @@
 
 .EXAMPLE
   powershell.exe -NoProfile -File scripts\Set-HiddenTaskLauncher.ps1 -TaskName ClaudishRelayPo2025 -DryRun
+
+.EXAMPLE
+  The host watchdog keeps its cmd.exe /c ... 1>>task.out 2>&1 wrapper.
+
+  powershell.exe -NoProfile -File scripts\Set-HiddenTaskLauncher.ps1 -TaskName ClaudishSidecarHostWatchdog -DryRun
 #>
 [CmdletBinding()]
 param(
@@ -63,7 +80,33 @@ $actions = @($task.Actions)
 if ($actions.Count -ne 1) { throw "expected exactly one action on '$TaskName', found $($actions.Count) -- refusing to guess" }
 $action = $actions[0]
 $exeName = [System.IO.Path]::GetFileName([string]$action.Execute).ToLowerInvariant()
-if ($exeName -notin @('powershell.exe', 'pwsh.exe')) {
+$argString = [string]$action.Arguments
+# The executable the launcher starts hidden: the registered one, except for
+# the cmd.exe wrapper below.
+$childExe = [string]$action.Execute
+if ($exeName -eq 'cmd.exe') {
+    # Birth shape of claudish-sidecar-host-watchdog.ps1: cmd.exe /c powershell.exe
+    # ... -File <script> ... 1>>task.out 2>&1. cmd.exe owns the %VAR% expansion
+    # and the redirect, so it STAYS the child -- dropping the wrapper would lose
+    # the launch-time output again (ops-scripts.md, lesson (c)). Accepted only
+    # when its /c command starts with a PowerShell host.
+    $wrapper = [regex]::Match($argString, '(?i)^\s*/c\s+(?:"(?<q>[^"]+)"|(?<b>\S+))')
+    if (-not $wrapper.Success) {
+        throw "action is cmd.exe and its arguments do not start with /c <powershell.exe|pwsh.exe>: not powershell.exe/pwsh.exe -File -- this script only re-routes a PowerShell -File action (arguments: $argString)"
+    }
+    $hostToken = if ($wrapper.Groups['q'].Success) { $wrapper.Groups['q'].Value } else { $wrapper.Groups['b'].Value }
+    # The FILE NAME decides, not the whole token: a quoted token is a host
+    # PATH (C:\Program Files\PowerShell\7\pwsh.exe is a host, "powershell.exe
+    # -File x.ps1" is a command line) and only the last segment tells them
+    # apart. A token ending in the host's name but carrying a command around
+    # it is not a host.
+    $hostLeaf = ($hostToken -split '[\\/]')[-1].ToLowerInvariant()
+    if ($hostLeaf -notin @('powershell.exe', 'pwsh.exe')) {
+        throw "cmd.exe runs '$hostToken', not powershell.exe/pwsh.exe -- this script only re-routes a PowerShell -File action"
+    }
+    if (-not [System.IO.Path]::IsPathRooted($childExe)) { $childExe = Join-Path $env:SystemRoot 'System32\cmd.exe' }
+}
+elseif ($exeName -notin @('powershell.exe', 'pwsh.exe')) {
     throw "action executable is '$($action.Execute)', not powershell.exe/pwsh.exe -- this script only re-routes a PowerShell -File action"
 }
 
@@ -79,10 +122,15 @@ if ($owner -and ($owner -ine $currentUser) -and ($owner -ine $short)) {
     throw "task runs as '$owner', caller is '$currentUser' -- refusing to take over another account's interactive task"
 }
 
-$argString = [string]$action.Arguments
 $m = [regex]::Match($argString, '(?i)-File\s+(?:"(?<q>[^"]+)"|(?<b>\S+))')
 if (-not $m.Success) { throw "no -File <script> found in the action arguments: $argString" }
 $guardScript = if ($m.Groups['q'].Success) { $m.Groups['q'].Value } else { $m.Groups['b'].Value }
+
+# Expanded with the CALLER's environment, and used for two things only: saying
+# whether the guard exists, and defaulting -LauncherDir. The command embedded
+# in the launcher is the registered one, never this one (the launcher's own
+# log path, beside the guard, is the one expanded value it carries).
+$guardScriptLocal = [Environment]::ExpandEnvironmentVariables($guardScript)
 
 # The task's arguments were already a valid command tail for that executable:
 # they are carried VERBATIM, except the switch that caused the flash. Nothing
@@ -90,7 +138,7 @@ $guardScript = if ($m.Groups['q'].Success) { $m.Groups['q'].Value } else { $m.Gr
 $newArguments = [regex]::Replace($argString, '(?i)\s*-WindowStyle\s+\w+', '')
 if ($newArguments -match '(?i)-WindowStyle') { throw "could not remove -WindowStyle from: $argString" }
 
-if (-not $LauncherDir) { $LauncherDir = Split-Path -Parent $guardScript }
+if (-not $LauncherDir) { $LauncherDir = Split-Path -Parent $guardScriptLocal }
 $vbsPath = Join-Path $LauncherDir ($TaskName + '.vbs')
 $logPath = Join-Path $LauncherDir ($TaskName + '.launcher.log')
 $newActionArguments = '//B //Nologo "{0}"' -f $vbsPath
@@ -100,8 +148,8 @@ Write-Output ("state            : {0}" -f $task.State)
 Write-Output ("principal        : {0} / {1} / {2}" -f $principal.UserId, $principal.LogonType, $principal.RunLevel)
 Write-Output ("action BEFORE    : {0} {1}" -f $action.Execute, $action.Arguments)
 Write-Output ("action AFTER     : {0} {1}" -f $wscript, $newActionArguments)
-Write-Output ("launcher command : {0} {1}" -f $action.Execute, $newArguments)
-Write-Output ("guard script     : {0}  (exists: {1})" -f $guardScript, (Test-Path -LiteralPath $guardScript))
+Write-Output ("launcher command : {0} {1}" -f $childExe, $newArguments)
+Write-Output ("guard script     : {0}  (exists: {1})" -f $guardScript, (Test-Path -LiteralPath $guardScriptLocal))
 Write-Output ("working directory: [{0}]" -f ([string]$action.WorkingDirectory))
 Write-Output ("files            : {0} ; log {1}" -f $vbsPath, $logPath)
 Write-Output 'preserved        : triggers, principal, settings, description, working directory (only the action changes)'
@@ -117,7 +165,7 @@ if (Test-Path -LiteralPath $vbsPath) { throw "refusing to overwrite an existing 
 
 # The launcher is written first: a task pointing at a missing .vbs would die
 # silently at its next trigger, which is the failure this gesture avoids.
-$generated = . $generator -LauncherPath $vbsPath -Execute ([string]$action.Execute) -Arguments $newArguments -LogPath $logPath
+$generated = . $generator -LauncherPath $vbsPath -Execute $childExe -Arguments $newArguments -LogPath $logPath
 if (-not (Test-Path -LiteralPath $vbsPath)) { throw "generator did not write $vbsPath" }
 
 try {
