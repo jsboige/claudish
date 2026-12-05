@@ -33,6 +33,7 @@ def _load(name, relative_path):
 sk = _load("session_key_lib", os.path.join("lib", "session_key.py"))
 wsattr = _load("capture_workspace_attribution", "capture-workspace-attribution.py")
 nc = _load("native_consumption", "native-consumption.py")
+pc = _load("prefix_concurrent", "prefix-concurrent.py")
 
 # The three shapes the canonical parser reads (synthetic bodies, no capture).
 JSON_UID = (b'{"body":{"metadata":{"user_id":"{\\"device_id\\":\\"d\\",\\"session_id\\":\\"'
@@ -64,6 +65,31 @@ assert sk.session_key(b'{"body":{"messages":[]}}') is None
 assert sk.session_key(b'{"body":{"metadata":{}}}') is None
 assert sk.session_key(b'{"body":{"metadata":{"user_id":"opaque-not-a-session"}}}') is None
 
+# A `metadata` that is not a dict is the same absence, never an AttributeError
+# (review #1472): `(metadata or {}).get` raised on a non-empty LIST.
+assert sk.session_key(b'{"body":{"metadata":["a"],"messages":[]}}') is None
+assert sk.session_key(b'{"body":{"metadata":"not-a-mapping","messages":[]}}') is None
+
+# STRUCTURAL MODE (review #1472). A body whose TRANSCRIPT quotes a session id
+# is not a request of that session: the canonical lib's last-ditch scan would
+# attribute it, the structural mode must not. `prefix-concurrent.py` builds its
+# session axis on the request itself, so it calls the structural mode — and
+# this pin loads that caller, not just the lib: dropping the flag from the
+# wrapper turns `pc.session_key` from None into the quoted id and dies here.
+QUOTED_FLAT = (b'{"body":{"metadata":{},"messages":[{"role":"user",'
+               b'"content":"the earlier run was user_ab12_account_'
+               b'c2608888-1234-4abc-9def-001122334455_'
+               b'session_11223344-5566-7788-99aa-bbccddeeff00"}]}}')
+assert sk.session_key(QUOTED_FLAT) == "11223344-5566-7788-99aa-bbccddeeff00", \
+    "the last-ditch scan is what sees a quoted id — the mode below must be what stops it"
+assert sk.session_key(QUOTED_FLAT, structural_only=True) is None
+assert pc.session_key(QUOTED_FLAT) is None, "the caller must opt out of the scan"
+
+# The structural mode must not LOSE the structured reads it keeps: the three
+# shapes still parse, so the flag is a scan switch, not a parser switch.
+for body, want in SHAPES:
+    assert sk.session_key(body, structural_only=True) == want, ("structural", body)
+
 # BOTH callers return the SAME key for the same three bodies (#1453 B.2).
 # A private parser in the leak-policy — one that returns None on the flat
 # form, say — dies on the third comparison; so does a second copy whose
@@ -75,4 +101,5 @@ for body, want in SHAPES:
             == sk.session_key(body) == want), body
 
 print(f"ok — {len(SHAPES)} shapes (JSON uid, flat uid, bare body), "
-      "3 absences, 2 callers agree")
+      "5 absences (2 of them non-dict metadata), 3 callers agree, "
+      "structural mode stops the scan without losing a shape")

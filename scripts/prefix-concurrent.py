@@ -316,11 +316,18 @@ def session_key(raw):
     Le corps est deja en memoire ici (`read_capture` l'a decode) ; la lib le
     RELECTURE depuis les octets, un `json.loads` de plus, parce que le
     predicat doit rester UN (les deux autres appelants lui passent aussi des
-    octets). La forme plate `user_…_session_…` et le dernier recours borne
-    etaient absents de la copie privee d'ici : 175 requetes du corpus du
-    02/12 se lisaient sous une AUTRE session que le parseur canonique.
+    octets). La forme plate `user_…_session_…` etait absente de la copie privee
+    d'ici : 175 requetes du corpus du 02/12 se lisaient sous une AUTRE session
+    que le parseur canonique.
+
+    `structural_only=True` (revue #1472) : cet axe DOIT laisser non attribuee
+    une requete dont le corps cite un identifiant de session sans le porter
+    dans `metadata.user_id`. Le dernier recours de la lib scannerait les
+    octets et l'attribuerait a une session qu'elle ne fait que mentionner —
+    la copie privee d'ici n'avait aucun scan, et ce mode conserve ce
+    comportement par choix, pas par oubli.
     """
-    return _SESSION_KEY.session_key(raw)
+    return _SESSION_KEY.session_key(raw, structural_only=True)
 
 
 def envelope_fields(head_text):
