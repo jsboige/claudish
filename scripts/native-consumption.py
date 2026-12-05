@@ -221,7 +221,14 @@ def leak_policy(resps, req_index, opus_home, workers=16):
     ne peut pas la voir, il le dit, comme la ligne BLIND de #933."""
     rows = collections.defaultdict(lambda: {
         "nat": 0, "opus": 0, "sub": 0, "dev": collections.Counter(),
-        "hours": collections.Counter(), "lanes": collections.Counter()})
+        "hours": collections.Counter(), "lanes": collections.Counter(),
+        # #1453 — l'axe SESSION, lu sur les MEMES octets que l'axe lane
+        # (phase 5). `sess` compte les requetes par cle de session ;
+        # `sess_lanes` retient les basenames vus par chaque session (jamais
+        # un seau visible) ; `nosess` compte les corps sans identifiant. Un
+        # corps illisible n'entre dans aucun des trois (C.3).
+        "sess": collections.Counter(),
+        "sess_lanes": collections.defaultdict(set), "nosess": 0})
     unp = {"nat": 0, "opus": 0}
     trunc = {"nat": 0, "opus": 0}
     corpus_start = min((c[0] for lst in req_index.values() for c in lst),
@@ -287,14 +294,14 @@ def leak_policy(resps, req_index, opus_home, workers=16):
     # plus pour la signature sous-agent) : lecture ENTIERE mais PAR LOTS —
     # le rejeu 7 jours (15/11) a fait MemoryError sur le dict tenant TOUS
     # les corps d'un coup (des milliers d'Opus x des Mo chacun). Le lot
-    # (32 chemins) paie le pool borne ; SEUL le verdict (axe lane, drapeau
-    # sous-agent) survit au lot, le corps est jete. Un corps illisible ne
-    # signe rien (le serie faisait except OSError: pass) mais reste
-    # VISIBLE dans l'axe lane : un zero mesure et un zero devine ne se
-    # lisent pas pareil.
+    # (32 chemins) paie le pool borne ; SEUL le verdict (axe lane, cle de
+    # session #1453, drapeau sous-agent) survit au lot, le corps est jete.
+    # Un corps illisible ne signe rien (le serie faisait except OSError:
+    # pass) mais reste VISIBLE dans l'axe lane : un zero mesure et un zero
+    # devine ne se lisent pas pareil.
     _UNREAD = _Unread()
     off_home_paths = {p for (_m, p, off) in opus_reads if off}
-    verdicts = {}  # req_path -> ((lane, cc), sub|None) ou _UNREAD
+    verdicts = {}  # req_path -> ((lane, cc), sub|None, session) ou _UNREAD
     opus_paths = sorted({p for (_m, p, _o) in opus_reads})
     for i in range(0, len(opus_paths), 32):
         chunk = opus_paths[i:i + 32]
@@ -302,17 +309,28 @@ def leak_policy(resps, req_index, opus_home, workers=16):
             if body is None:
                 verdicts[p] = _UNREAD
             else:
+                # La session se lit sur CES octets-la : aucune seconde
+                # lecture du corpus (#1453 C.1).
                 verdicts[p] = (_lane_key(body),
-                               _subagent_flag(body) if p in off_home_paths else None)
+                               _subagent_flag(body) if p in off_home_paths else None,
+                               _session_key(body))
     for machine, req_path, off_home in opus_reads:
         v = verdicts.get(req_path, _UNREAD)
         if v is _UNREAD:
-            rows[machine]["lanes"]["(corps illisible)"] += 1
+            rows[machine]["lanes"][UNREAD_LANE] += 1
             continue
-        (lane, _cc), sub = v
-        rows[machine]["lanes"][lane if lane is not None else NON_CC_LANE] += 1
+        (lane, _cc), sub, sess = v
+        r = rows[machine]
+        lane_name = lane if lane is not None else NON_CC_LANE
+        r["lanes"][lane_name] += 1
+        if sess is None:
+            r["nosess"] += 1
+        else:
+            r["sess"][sess] += 1
+            if _is_basename(lane_name):
+                r["sess_lanes"][sess].add(lane_name)
         if off_home and sub is True:
-            rows[machine]["sub"] += 1
+            r["sub"] += 1
 
     print("Leak-policy (#445) — reponses natives par machine "
           "(enveloppe req, appariement en-tete reqN+pid) :")
@@ -321,7 +339,13 @@ def leak_policy(resps, req_index, opus_home, workers=16):
         detail = ""
         if r["opus"]:
             lanes = " ".join(f"{k}:{v}" for k, v in r["lanes"].most_common(5))
-            detail = f"lanes={lanes}"
+            # #1453 C.2 — sessions=N, sessions vues sous >= 2 basenames=M,
+            # plus grand nombre de basenames d'une session=K, Opus sans
+            # identifiant de session=R. Aucune cle de session ne s'imprime.
+            multi = sum(1 for names in r["sess_lanes"].values() if len(names) >= 2)
+            max_lanes = max((len(names) for names in r["sess_lanes"].values()), default=0)
+            detail = (f"lanes={lanes} sessions={len(r['sess'])} multi-lane={multi} "
+                      f"max-lanes={max_lanes} {NO_SESSION_LANE}:{r['nosess']}")
             if machine != opus_home:
                 devs = " ".join(f"{d}:{c}" for d, c in r["dev"].most_common(4))
                 hrs = " ".join(f"{k}:{v}" for k, v in sorted(r["hours"].items()))
@@ -334,13 +358,48 @@ def leak_policy(resps, req_index, opus_home, workers=16):
               f"{corpus_start:%Y-%m-%dT%H:%M:%S}Z, archivee par la compaction) : "
               f"natives={trunc['nat']} opus={trunc['opus']} — non attribuees, "
               "hors verdict")
+    refused = False
+    offenders = session_control_offenders(rows)
+    if offenders:
+        print(_session_refusal(offenders))
+        refused = True
     if empty_opus or unp["opus"]:
         print(f"VERDICT REFUSE : {empty_opus} Opus sans machine, {unp['opus']} Opus "
               "non apparie(s) — l'attribution ne couvre pas tout l'Opus servi")
+        refused = True
+    if refused:
         return 3
     print("Seau sans machine : 0 Opus, tout Opus apparie -> verdict valide "
           "(corpus hub seulement : « a travers claudish »)")
     return 0
+
+
+def session_control_offenders(rows):
+    """#1453 C.4 — le controle de coherence de l'axe session, par machine.
+
+    Requetes des sessions (celles qui portent une cle) + `(no session)` +
+    `(corps illisible)` doit egaler la figure Opus de la machine. Rend
+    [(machine, imputes, opus)] pour chaque machine incoherente ; vide =
+    coherent. Un axe qui ne s'additionne pas ne se lit pas : l'appelant
+    refuse le verdict (exit 3) et nomme la machine et les deux figures,
+    jamais un PASS.
+    """
+    bad = []
+    for machine, r in sorted(rows.items()):
+        if not r["opus"]:
+            continue
+        imputes = sum(r["sess"].values()) + r["nosess"] + r["lanes"].get(UNREAD_LANE, 0)
+        if imputes != r["opus"]:
+            bad.append((machine, imputes, r["opus"]))
+    return bad
+
+
+def _session_refusal(offenders):
+    """La ligne de refus, machine par machine, avec les DEUX figures."""
+    return "\n".join(
+        f"VERDICT REFUSE : axe session — {m} impute {n} Opus sur {o} "
+        "(sessions + (no session) + (corps illisible) ne couvre pas l'Opus)"
+        for m, n, o in offenders)
 
 
 def _load_lib(name):
@@ -369,7 +428,21 @@ def _load_partial_parts():
 
 _SF = None
 _CWD = None
+_SESSION = None
 NON_CC_LANE = "(non-cc)"
+UNPARSED_LANE = "(unparsed)"      # reflet de lib/cwd_lane.UNPARSED
+UNREAD_LANE = "(corps illisible)"
+NO_SESSION_LANE = "(no session)"
+
+
+def _is_basename(lane):
+    """Un BASENAME est un nom de repertoire (#1453 C.2).
+
+    `(unparsed)` (code cite, ou fragment que le garde refuse) et `(non-cc)`
+    (aucun preambule cwd) sont des seaux VISIBLES, pas des repertoires : ils
+    ne font jamais d'une session une session multi-lane.
+    """
+    return lane not in (UNPARSED_LANE, NON_CC_LANE)
 
 
 class _Unread:
@@ -392,6 +465,21 @@ def _lane_key(raw):
     if _CWD is None:
         _CWD = _load_lib("cwd_lane")
     return _CWD.lane_key(raw)
+
+
+def _session_key(raw):
+    """L'identifiant de session (#1453) — charge une fois par processus depuis
+    lib/session_key.py, le MEME parseur que l'instrument d'attribution
+    (une copie par semantique, pattern lib/cwd_lane.py).
+
+    La phase 5 tient deja le corps de l'Opus : la cle se lit sur CES octets,
+    jamais par une seconde lecture du corpus (le rejeu 7 jours du 15/11 a fait
+    MemoryError en tenant tous les corps a la fois).
+    """
+    global _SESSION
+    if _SESSION is None:
+        _SESSION = _load_lib("session_key")
+    return _SESSION.session_key(raw)
 
 
 def _subagent_flag(raw):

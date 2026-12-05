@@ -158,8 +158,6 @@ from datetime import date, timedelta
 
 REQ = re.compile(r"req-\d+-\d+-\d{4}-\d{2}-\d{2}T[\d-]+Z-.+\.json$")
 REQNO = re.compile(r"^req-(\d+)-(\d+)-")          # req-<shard>-<N>-…  (N as written)
-SESSION_JSON = re.compile(rb'"session_id"\s*:\s*"([0-9a-fA-F-]{8,})"')
-SESSION_FLAT = re.compile(rb"_session_([0-9a-f-]{8,})")
 NON_CC = "(non-cc)"
 UNPARSED = "(unparsed)"
 ROOT = "(root)"
@@ -197,6 +195,17 @@ _CWD = _load_lib("cwd_lane")
 MARKER = _CWD.MARKER
 UNPARSED = _CWD.UNPARSED
 ROOT = _CWD.ROOT
+
+# #1453 — l'identifiant de session n'est PAS defini ici non plus. Une seule
+# copie vit dans lib/session_key.py, lue par cet instrument ET par la
+# leak-policy de native-consumption.py : lire les deux formes de l'identifiant
+# n'importe ou dans le corps nomme une session differente du parseur canonique
+# sur 175 requetes du 02/12. Un axe bati sur la forme attribue donc une
+# requete a une session qui ne l'a pas emise.
+_SESSION = _load_lib("session_key")
+SESSION_JSON = _SESSION.SESSION_JSON
+SESSION_FLAT = _SESSION.SESSION_FLAT
+session_key = _SESSION.session_key
 
 
 def marker_line(body: bytes) -> str | None:
@@ -264,44 +273,6 @@ def workspace_key(body: bytes) -> tuple[str, bool]:
     if lane is None:
         return non_cc_key(body), False
     return lane, cc
-
-
-def session_key(raw: bytes) -> str | None:
-    """The request's session id, from `metadata.user_id` — or None.
-
-    A capture file is an ENVELOPE (`{"body": {…the request…}}`); before the
-    envelope existed the file was the bare body, so both shapes are read. The
-    user_id is either a JSON string (Claude Code >= 2.1: `{"device_id":…,
-    "session_id":…}`) or the flat `user_<hash>_account_<uuid>_session_<uuid>`.
-    A body without metadata is NOT an error: non-CC traffic has none, and a
-    missing session stays `None` rather than a fake bucket.
-    """
-    payload = None
-    try:
-        env = json.loads(raw)
-        if isinstance(env, dict):
-            payload = env.get("body") if isinstance(env.get("body"), dict) else env
-    except ValueError:
-        payload = None
-    if isinstance(payload, dict):
-        uid = (payload.get("metadata") or {}).get("user_id")
-        if isinstance(uid, str):
-            if uid.lstrip().startswith("{"):
-                try:
-                    sid = (json.loads(uid) or {}).get("session_id")
-                    if isinstance(sid, str) and sid:
-                        return sid
-                except ValueError:
-                    pass
-            m = re.search(r"_session_([0-9a-f-]{8,})", uid)
-            if m:
-                return m.group(1)
-            return None
-    # Envelope unparseable or metadata absent: last-ditch scan. Quoted session
-    # ids inside transcript content are a real hazard (the marker's TRAP 3),
-    # which is why this path only runs when the structured read found nothing.
-    m = SESSION_JSON.search(raw) or SESSION_FLAT.search(raw)
-    return m.group(1).decode("ascii", "replace") if m else None
 
 
 def resp_prefix_for(req_name: str) -> str | None:
