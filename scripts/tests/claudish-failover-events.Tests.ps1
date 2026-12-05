@@ -305,6 +305,66 @@ Describe 'Test-DockerLogsSinceCoherence (stale-segment probe)' {
         $c.Verdict | Should -Be 'untested'
     }
 
+    It 'CLOSED WINDOW (#1454): an empty slice whose newest line is at-or-after --until => untested + DepthProbeNeeded, NOT stale — a quiet slice and a stale segment read the same' {
+        # Review of #1446, round 2. Without -UntilUtc this exact input reads
+        # 'stale' (the pin above, "stale ALSO fires on an EMPTY window…").
+        # Closed, an empty slice is THE slice, re-read for as long as the
+        # verdict says stale: on a quiet slice that is a watermark held for
+        # good, on a seat that has no stale-segment defect at all. The newest
+        # line lies AFTER the slice here; it says nothing about the slice.
+        $since = '2026-10-05T19:30:00.000Z'
+        $until = '2026-10-05T19:45:00.000Z'
+        $tailProbe = @{ Exited = $true; Code = 0; Lines = @('2026-10-05T20:32:40.000000000Z [Request] pid=1 reqN=5002 model=glm-5.3 msgs=4 bytes=6789 ttft=400ms'); ErrorText = '' }
+        $c = Test-DockerLogsSinceCoherence -TailProbe $tailProbe -WindowLines @() -SinceUtc $since -UntilUtc $until
+        $c.Verdict | Should -Be 'untested'
+        ($c['DepthProbeNeeded']) | Should -Be $true
+        $c.Reason | Should -Match ([regex]::Escape('--until 2026-10-05T19:45:00.000Z'))
+    }
+
+    It 'CLOSED WINDOW: a newest line exactly AT the close is already past the slice — the depth probe decides, never stale on proof' {
+        $tailProbe = @{ Exited = $true; Code = 0; Lines = @('2026-10-05T19:45:00.000000000Z [Request] pid=1 reqN=5002 model=glm-5.3'); ErrorText = '' }
+        $c = Test-DockerLogsSinceCoherence -TailProbe $tailProbe -WindowLines @() -SinceUtc '2026-10-05T19:30:00.000Z' -UntilUtc '2026-10-05T19:45:00.000Z'
+        $c.Verdict | Should -Be 'untested'
+        ($c['DepthProbeNeeded']) | Should -Be $true
+    }
+
+    It 'CLOSED WINDOW: the newest line INSIDE the slice is stale on PROOF, watermark held — the detection the probe exists for stays armed' {
+        # SinceUtc <= newest < UntilUtc and the --since window holds none of
+        # it: the tail path sees a line of the slice that --since does not.
+        $since = '2026-10-05T19:30:00.000Z'
+        $until = '2026-10-05T19:45:00.000Z'
+        $tailProbe = @{ Exited = $true; Code = 0; Lines = @('2026-10-05T19:32:40.000000000Z [Request] pid=1 reqN=5002 model=glm-5.3 msgs=4 bytes=6789 ttft=400ms'); ErrorText = '' }
+        $c = Test-DockerLogsSinceCoherence -TailProbe $tailProbe -WindowLines @() -SinceUtc $since -UntilUtc $until
+        $c.Verdict | Should -Be 'stale'
+        ($c.Keys -contains 'DepthProbeNeeded') | Should -Be $false
+        $c.Reason | Should -Match ([regex]::Escape('lies inside [--since 2026-10-05T19:30:00.000Z, --until 2026-10-05T19:45:00.000Z)'))
+        $w = Get-FailoverNextSince -InvocationOk $true -WindowStartUtc $until -PreviousSinceUtc $since -CoherenceVerdict $c.Verdict
+        $w.SinceUtc | Should -Be $since
+        $w.Reason | Should -Be 'held-since-served-stale-segment'
+    }
+
+    It 'CLOSED WINDOW: that proof holds when the tail line lands on the container STDERR (exit code + merged streams)' {
+        $tailProbe = @{ Exited = $true; Code = 0; Lines = @(); ErrorText = '2026-10-05T19:32:40.000000000Z [Failover] ARMED bucket glm-coding (sonnet nominal) ttl=10min' }
+        $c = Test-DockerLogsSinceCoherence -TailProbe $tailProbe -WindowLines @() -SinceUtc '2026-10-05T19:30:00.000Z' -UntilUtc '2026-10-05T19:45:00.000Z'
+        $c.Verdict | Should -Be 'stale'
+    }
+
+    It 'CLOSED WINDOW: a newest line BEFORE --since is still coherent-silent, a window holding a line is still coherent — the close changes neither' {
+        $quiet = @{ Exited = $true; Code = 0; Lines = @('2026-10-05T19:14:59.000000000Z [Failover] DISARMED bucket glm-coding -> probing nominals'); ErrorText = '' }
+        (Test-DockerLogsSinceCoherence -TailProbe $quiet -WindowLines @() -SinceUtc '2026-10-05T19:30:00.000Z' -UntilUtc '2026-10-05T19:45:00.000Z').Verdict | Should -Be 'coherent-silent'
+        $busy = @{ Exited = $true; Code = 0; Lines = @('2026-10-05T20:32:40.000000000Z [Request] pid=1 reqN=5002 model=glm-5.3'); ErrorText = '' }
+        $window = @('2026-10-05T19:30:41.000000000Z [Failover] ARMED bucket glm-coding (sonnet nominal) ttl=20min')
+        (Test-DockerLogsSinceCoherence -TailProbe $busy -WindowLines $window -SinceUtc '2026-10-05T19:30:00.000Z' -UntilUtc '2026-10-05T19:45:00.000Z').Verdict | Should -Be 'coherent'
+    }
+
+    It 'no -UntilUtc keeps the open-window rule, and an unparseable close falls back to it: the same input reads stale (closed-window behaviour is opt-in)' {
+        $tailProbe = @{ Exited = $true; Code = 0; Lines = @('2026-10-05T20:32:40.000000000Z [Request] pid=1 reqN=5002 model=glm-5.3'); ErrorText = '' }
+        $open = Test-DockerLogsSinceCoherence -TailProbe $tailProbe -WindowLines @() -SinceUtc '2026-10-05T19:30:00.000Z'
+        $open.Verdict | Should -Be 'stale'
+        ($open.Keys -contains 'DepthProbeNeeded') | Should -Be $false
+        (Test-DockerLogsSinceCoherence -TailProbe $tailProbe -WindowLines @() -SinceUtc '2026-10-05T19:30:00.000Z' -UntilUtc 'not-a-date').Verdict | Should -Be 'stale'
+    }
+
     It 'the glue CONSULTS the probe on every read window and CARRIES the verdict into the watermark decision (red if the probe is unwired)' {
         # The pure pins above stay green if someone deletes the glue's probe
         # call — this static pin is what goes red. Same discipline as the
@@ -316,6 +376,13 @@ Describe 'Test-DockerLogsSinceCoherence (stale-segment probe)' {
 
         $probeCalls = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Test-DockerLogsSinceCoherence' }, $true))
         $probeCalls.Count | Should -Be 1
+        # #1454: the verdict is given the window's CLOSE — without it the
+        # closed-window rule above never runs and a quiet slice reads stale.
+        $givenUntil = $false
+        foreach ($el in $probeCalls[0].CommandElements) {
+            if ($el -is [System.Management.Automation.Language.CommandParameterAst] -and $el.ParameterName -eq 'UntilUtc') { $givenUntil = $true }
+        }
+        $givenUntil | Should -Be $true
 
         $nextCalls = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Get-FailoverNextSince' }, $true))
         $nextCalls.Count | Should -Be 1
@@ -329,6 +396,126 @@ Describe 'Test-DockerLogsSinceCoherence (stale-segment probe)' {
         # the docker verdict alone.
         $text = [System.IO.File]::ReadAllText($path)
         ($text -match '\$measured\s*=\s*\$res\.Ok\s*-and') | Should -Be $true
+    }
+}
+
+Describe 'Test-DockerLogsEmptySlice (an empty closed slice adjudicated through the tail path, #1454)' {
+    # Review of #1446, round 2 — the discriminator the re-review asked for.
+    # `docker logs --tail K` takes its depth BEFORE the time filter (measured
+    # po-2023, 05/12), so a tail-bounded slice read answers "no line in the
+    # slice" twice: for a quiet slice, and for a K that does not reach back
+    # to it. A depth probe (the oldest line of the newest K) tells the two
+    # apart. Everything here is injected data: the verdict is pure.
+    BeforeAll {
+        $script:SliceSince = '2026-10-05T19:30:00.000Z'
+        $script:SliceUntil = '2026-10-05T19:45:00.000Z'
+        $script:SliceArmed = '2026-10-05T19:31:02.000000000Z [Failover] ARMED bucket glm-coding (sonnet nominal) ttl=10min'
+    }
+
+    It 'QUIET HALF: the depth reaches the close and the tail-path slice read is empty => coherent-silent, and the watermark ADVANCES to the close' {
+        # The reviewer's blocking case: before, this tick read stale and the
+        # same empty slice was re-read and held forever.
+        $oldest = @{ Ok = $true; FirstTs = '2026-10-05T19:44:10.000000000Z'; Depth = 100; Reason = 'first line' }
+        $slice = @{ Exited = $true; Code = 0; Lines = @(); ErrorText = '' }
+        $c = Test-DockerLogsEmptySlice -TailOldest $oldest -SliceProbe $slice -SinceUtc $script:SliceSince -UntilUtc $script:SliceUntil
+        $c.Verdict | Should -Be 'coherent-silent'
+        $c.Depth | Should -Be 100
+        $w = Get-FailoverNextSince -InvocationOk $true -WindowStartUtc $script:SliceUntil -PreviousSinceUtc $script:SliceSince -CoherenceVerdict $c.Verdict
+        $w.SinceUtc | Should -Be $script:SliceUntil
+        $w.Reason | Should -Be 'window-start'
+    }
+
+    It 'STALE HALF: the depth reaches the close and the tail path holds lines of the slice that the --since read lacks => stale, watermark held under its own reason' {
+        $oldest = @{ Ok = $true; FirstTs = '2026-10-05T19:44:10.000000000Z'; Depth = 100; Reason = 'first line' }
+        $slice = @{ Exited = $true; Code = 0; Lines = @($script:SliceArmed); ErrorText = '' }
+        $c = Test-DockerLogsEmptySlice -TailOldest $oldest -SliceProbe $slice -SinceUtc $script:SliceSince -UntilUtc $script:SliceUntil
+        $c.Verdict | Should -Be 'stale'
+        ($c.Keys -contains 'DepthProbeNeeded') | Should -Be $false
+        $c.Reason | Should -Match '1 line\(s\)'
+        $w = Get-FailoverNextSince -InvocationOk $true -WindowStartUtc $script:SliceUntil -PreviousSinceUtc $script:SliceSince -CoherenceVerdict $c.Verdict
+        $w.SinceUtc | Should -Be $script:SliceSince
+        $w.Reason | Should -Be 'held-since-served-stale-segment'
+    }
+
+    It 'STALE HALF: a slice line that lands on the container STDERR counts — the exit code is the transport truth, both streams are merged' {
+        $oldest = @{ Ok = $true; FirstTs = '2026-10-05T19:44:10.000000000Z'; Depth = 100; Reason = 'first line' }
+        $slice = @{ Exited = $true; Code = 0; Lines = @(); ErrorText = $script:SliceArmed }
+        $c = Test-DockerLogsEmptySlice -TailOldest $oldest -SliceProbe $slice -SinceUtc $script:SliceSince -UntilUtc $script:SliceUntil
+        $c.Verdict | Should -Be 'stale'
+    }
+
+    It 'a depth that does not reach the close (the oldest of its newest lines is AFTER --until) => untested + DepthProbeNeeded: the slice read was empty because it read too shallow' {
+        $oldest = @{ Ok = $true; FirstTs = '2026-10-05T19:46:00.000000000Z'; Depth = 100; Reason = 'first line' }
+        $slice = @{ Exited = $true; Code = 0; Lines = @(); ErrorText = '' }
+        $c = Test-DockerLogsEmptySlice -TailOldest $oldest -SliceProbe $slice -SinceUtc $script:SliceSince -UntilUtc $script:SliceUntil
+        $c.Verdict | Should -Be 'untested'
+        ($c['DepthProbeNeeded']) | Should -Be $true
+        $c.Depth | Should -Be 100
+        $c.Reason | Should -Match 'depth 100 does not reach'
+    }
+
+    It 'the boundary is on the covered side: an oldest line exactly AT the close reaches the slice' {
+        $oldest = @{ Ok = $true; FirstTs = '2026-10-05T19:45:00.000000000Z'; Depth = 100; Reason = 'first line' }
+        $slice = @{ Exited = $true; Code = 0; Lines = @(); ErrorText = '' }
+        (Test-DockerLogsEmptySlice -TailOldest $oldest -SliceProbe $slice -SinceUtc $script:SliceSince -UntilUtc $script:SliceUntil).Verdict | Should -Be 'coherent-silent'
+    }
+
+    It 'a quiet answer requires BOTH reads: at a covering depth, a slice read that is absent, killed, refused or unparseable is untested' {
+        $oldest = @{ Ok = $true; FirstTs = '2026-10-05T19:44:10.000000000Z'; Depth = 100; Reason = 'first line' }
+        $bad = @(
+            @{ Name = 'absent'; Probe = $null }
+            @{ Name = 'killed at its bound'; Probe = @{ Exited = $false; Code = -1; Lines = @(); ErrorText = '' } }
+            @{ Name = 'refused'; Probe = @{ Exited = $true; Code = 1; Lines = @(); ErrorText = 'Error response from daemon: No such container: claudish-proxy' } }
+            @{ Name = 'lines that do not parse'; Probe = @{ Exited = $true; Code = 0; Lines = @('no timestamp on this line'); ErrorText = '' } }
+        )
+        foreach ($b in $bad) {
+            $c = Test-DockerLogsEmptySlice -TailOldest $oldest -SliceProbe $b.Probe -SinceUtc $script:SliceSince -UntilUtc $script:SliceUntil
+            $c.Verdict | Should -Be 'untested' -Because ('a slice read {0} is not a measurement' -f $b.Name)
+        }
+    }
+
+    It 'a depth probe that gave no answer is untested WITHOUT DepthProbeNeeded — the ladder stops, nothing deeper is asked on a silent docker' {
+        $oldest = @{ Ok = $false; FirstTs = ''; Depth = 100; Reason = 'no stamped line before the 3s bound' }
+        $slice = @{ Exited = $true; Code = 0; Lines = @(); ErrorText = '' }
+        $c = Test-DockerLogsEmptySlice -TailOldest $oldest -SliceProbe $slice -SinceUtc $script:SliceSince -UntilUtc $script:SliceUntil
+        $c.Verdict | Should -Be 'untested'
+        ($c.Keys -contains 'DepthProbeNeeded') | Should -Be $false
+        $c.Reason | Should -Match ([regex]::Escape('no stamped line before the 3s bound'))
+        (Test-DockerLogsEmptySlice -TailOldest $null -SliceProbe $slice -SinceUtc $script:SliceSince -UntilUtc $script:SliceUntil).Verdict | Should -Be 'untested'
+    }
+
+    It 'whole retained log (depth 0): its oldest line is AFTER the close => quiet — nothing at-or-before the close exists any more (a recreated container)' {
+        $oldest = @{ Ok = $true; FirstTs = '2026-10-05T19:50:00.000000000Z'; Depth = 0; Reason = 'first line' }
+        $c = Test-DockerLogsEmptySlice -TailOldest $oldest -SliceProbe $null -SinceUtc $script:SliceSince -UntilUtc $script:SliceUntil
+        $c.Verdict | Should -Be 'coherent-silent'
+        $c.Depth | Should -Be 0
+    }
+
+    It 'whole retained log (depth 0): oldest line at-or-before the close and no rung covered it => untested, NOT quiet — deeper than the ladder is not an answer' {
+        $oldest = @{ Ok = $true; FirstTs = '2026-10-05T19:00:00.000000000Z'; Depth = 0; Reason = 'first line' }
+        $c = Test-DockerLogsEmptySlice -TailOldest $oldest -SliceProbe $null -SinceUtc $script:SliceSince -UntilUtc $script:SliceUntil
+        $c.Verdict | Should -Be 'untested'
+        ($c.Keys -contains 'DepthProbeNeeded') | Should -Be $false
+        $c.Reason | Should -Match 'deeper than the ladder'
+    }
+
+    It 'an unparseable since, until or probe instant is untested' {
+        $oldest = @{ Ok = $true; FirstTs = '2026-10-05T19:44:10.000000000Z'; Depth = 100; Reason = 'first line' }
+        $slice = @{ Exited = $true; Code = 0; Lines = @(); ErrorText = '' }
+        (Test-DockerLogsEmptySlice -TailOldest $oldest -SliceProbe $slice -SinceUtc 'not-a-date' -UntilUtc $script:SliceUntil).Verdict | Should -Be 'untested'
+        (Test-DockerLogsEmptySlice -TailOldest $oldest -SliceProbe $slice -SinceUtc $script:SliceSince -UntilUtc 'not-a-date').Verdict | Should -Be 'untested'
+        $badOldest = @{ Ok = $true; FirstTs = 'garbage'; Depth = 100; Reason = 'first line' }
+        (Test-DockerLogsEmptySlice -TailOldest $badOldest -SliceProbe $slice -SinceUtc $script:SliceSince -UntilUtc $script:SliceUntil).Verdict | Should -Be 'untested'
+    }
+
+    It 'a probe object that carries no Depth is a rung, never the whole log ([int]$null is 0 on both interpreters)' {
+        # Depth 0 means "the whole retained log" and changes the verdict
+        # (uncovered => quiet). An absent Depth cast to int would read 0.
+        $oldest = @{ Ok = $true; FirstTs = '2026-10-05T19:46:00.000000000Z'; Reason = 'first line' }
+        $slice = @{ Exited = $true; Code = 0; Lines = @(); ErrorText = '' }
+        $c = Test-DockerLogsEmptySlice -TailOldest $oldest -SliceProbe $slice -SinceUtc $script:SliceSince -UntilUtc $script:SliceUntil
+        $c.Verdict | Should -Be 'untested'
+        ($c['DepthProbeNeeded']) | Should -Be $true
     }
 }
 
@@ -509,9 +696,32 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
         $b.RemainingSec | Should -Be 0
     }
 
-    It 'the worst case of the four bounded calls, each burning its whole bound, fits the budget (it was 185 s)' {
+    It 'the worst case of EVERY bounded call, each burning its whole bound, still fits the budget — whatever their number (it was 185 s)' {
+        # #1454: the empty-slice ladder took the bounded calls from four to
+        # eleven. The caps are read from the collector's own AST so the pin
+        # does not depend on knowing the count: a call added without a
+        # literal cap turns it red instead of staying uncounted.
+        $caps = @()
+        # The ladder (#1454) passes -CapSec $DockerTimeoutSec rather than a
+        # literal: resolve that parameter's own default from the collector's
+        # text, so the count stays honest instead of skipping three calls.
+        $dockerCap = $null
+        $dp = @($script:CollectorAst.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'DockerTimeoutSec' })
+        if ($dp.Count -eq 1) { $dockerCap = [int]$dp[0].DefaultValue.Value }
+        foreach ($c in @(Get-CollectorCommands 'Get-CollectorCallBound')) {
+            $raw = Get-ArgumentAfter $c 'CapSec'
+            $raw | Should -Not -BeNullOrEmpty
+            if ($raw -eq '$DockerTimeoutSec') {
+                $dockerCap | Should -Not -BeNullOrEmpty
+                $caps += $dockerCap
+            } else {
+                $raw | Should -Match '^\d+$'
+                $caps += [int]$raw
+            }
+        }
+        $caps.Count | Should -BeGreaterOrEqual 4
         $elapsed = 0.0
-        foreach ($cap in @(60, 60, 5, 60)) {
+        foreach ($cap in $caps) {
             $b = Get-CollectorCallBound -BudgetSec 100 -ElapsedSec $elapsed -CapSec $cap
             if ($b.Run) { $elapsed += $b.TimeoutSec }
         }
@@ -554,18 +764,59 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
 
     It 'every external call takes a bound derived from the budget left, never the raw cap (red if one goes back to $DockerTimeoutSec)' {
         $calls = @(Get-CollectorCommands 'Invoke-DockerEventsBounded')
-        $calls.Count | Should -Be 3
+        $calls.Count | Should -Be 4
         $used = @()
         foreach ($c in $calls) {
             $arg = Get-ArgumentAfter $c 'TimeoutSec'
-            $arg | Should -Match '^\$(logs|tail|inspect)Bound\.TimeoutSec$'
+            $arg | Should -Match '^\$(logs|tail|slice|inspect)Bound\.TimeoutSec$'
             $used += $arg
         }
-        @($used | Sort-Object -Unique).Count | Should -Be 3
+        @($used | Sort-Object -Unique).Count | Should -Be 4
         $health = @(Get-CollectorCommands 'Get-InstanceId')
         $health.Count | Should -Be 1
         (Get-ArgumentAfter $health[0] 'TimeoutSec') | Should -Be '$healthBound.TimeoutSec'
-        @(Get-CollectorCommands 'Get-CollectorCallBound').Count | Should -Be 4
+        # since, tail, slice, depth, whole, health, inspect.
+        @(Get-CollectorCommands 'Get-CollectorCallBound').Count | Should -Be 7
+        # #1454: the depth probes (one per rung, one for the whole retained
+        # log) are bounded the same way — a wedged docker CLI is killed at a
+        # bound derived from what is left, never read as an answer.
+        $probes = @(Get-CollectorCommands 'Get-DockerTailOldestLine')
+        $probes.Count | Should -Be 2
+        $probeBounds = @()
+        foreach ($probe in $probes) {
+            $arg = Get-ArgumentAfter $probe 'TimeoutSec'
+            $arg | Should -Match '^\$(depth|whole)Bound\.TimeoutSec$'
+            $probeBounds += $arg
+        }
+        @($probeBounds | Sort-Object -Unique).Count | Should -Be 2
+    }
+
+    It '#1454: the ORDER of a rung is pinned — the tail-path slice read runs BEFORE the depth probe of the same depth' {
+        # The newest-K set only moves forward (lines are appended, the oldest
+        # are rotated away), so "covered after the read" implies "covered at
+        # the read": in this order an empty slice read is exact. Swapped, the
+        # lines that arrive between the two calls can push the set past the
+        # close and a non-quiet slice reads as empty.
+        $sliceReads = @(Get-CollectorCommands 'Invoke-DockerEventsBounded' | Where-Object { $_.Extent.Text.Contains('"$depth"') -and $_.Extent.Text.Contains("'--since'") })
+        $sliceReads.Count | Should -Be 1
+        $depthProbes = @(Get-CollectorCommands 'Get-DockerTailOldestLine' | Where-Object { $_.Extent.Text.Contains('-Depth $depth ') })
+        $depthProbes.Count | Should -Be 1
+        $loopOf = {
+            param($node)
+            $p = $node.Parent
+            while ($null -ne $p -and $p -isnot [System.Management.Automation.Language.ForEachStatementAst]) { $p = $p.Parent }
+            return $p
+        }
+        $sliceLoop = & $loopOf $sliceReads[0]
+        $probeLoop = & $loopOf $depthProbes[0]
+        $sliceLoop | Should -Not -BeNullOrEmpty
+        $probeLoop | Should -Be $sliceLoop
+        ($sliceLoop.Variable.Extent.Text) | Should -Be '$depth'
+        $sliceReads[0].Extent.StartOffset | Should -BeLessThan $depthProbes[0].Extent.StartOffset
+        # The slice read carries the rung's depth on BOTH ends: the tail that
+        # bounds it and the close that names the slice.
+        $tailArgs = '@(''logs'', $Container, ''--tail'', "$depth", ''--since'', $sinceUtc, ''--until'', $untilUtc, ''--timestamps'')'
+        $sliceReads[0].Extent.Text.Contains($tailArgs) | Should -Be $true
     }
 
     It 'one step line per step, at script level and on the output stream (inside an assigned function it would be captured, never flushed)' {
@@ -580,7 +831,7 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
             $onOutput | Should -Be $true
             $names += (Get-ArgumentAfter $s 'Step').Trim("'")
         }
-        foreach ($n in @('docker-logs-since', 'docker-logs-tail', 'parse', 'health', 'docker-inspect', 'state-write')) { $names | Should -Contain $n }
+        foreach ($n in @('docker-logs-since', 'docker-logs-tail', 'docker-logs-tail-slice', 'docker-logs-tail-depth', 'parse', 'health', 'docker-inspect', 'state-write')) { $names | Should -Contain $n }
     }
 
     It 'the watermark only moves on a MEASURED tick: Get-FailoverNextSince takes -InvocationOk $measured (red if it goes back to $res.Ok)' {
@@ -619,6 +870,17 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
             #                    hang shorter than its bound would just be a
             #                    slow call, not a kill)
             #   tail_out.txt / tail_err.txt / tail_exit.txt   the `--tail 1` probe
+            #   slice_out.txt / slice_err.txt / slice_exit.txt / slice_hang.flag
+            #                    the tail-path slice read `--tail K --since S
+            #                    --until U` (#1454); slice_argv.txt records it
+            #   depth_<K>_out.txt, or depth_out.txt for any depth without its
+            #                    own file, + depth_err.txt / depth_hang.flag
+            #                    the depth probe `--tail K` (#1454)
+            #   whole_out.txt / whole_err.txt / whole_hang.flag
+            #                    the whole retained log `logs <c> --timestamps`
+            # A depth of 100000000 answers the same way as any other: the
+            # shim has no log to position in, the files say what docker
+            # "holds" at each rung.
             # Labels, not parenthesized blocks: %TE% inside an `if (...)` block
             # expands before `set /p` runs (same trap as the drain suite's shim).
             $shim = @'
@@ -628,16 +890,40 @@ if "%1"=="inspect" goto :inspect
 exit /b 0
 :logs
 if "%3"=="--tail" goto :tail
+if "%3"=="--timestamps" goto :whole
 if exist "%FE_SHIM_DIR%\argv.txt" >>"%FE_SHIM_DIR%\argv.txt" echo %*
 if exist "%FE_SHIM_DIR%\since_out.txt" type "%FE_SHIM_DIR%\since_out.txt"
 if exist "%FE_SHIM_DIR%\since_hang.flag" ping -n 9 127.0.0.1 >nul 2>&1
 exit /b 0
 :tail
+if "%5"=="--since" goto :slice
+if not "%4"=="1" goto :depth
 if exist "%FE_SHIM_DIR%\tail_err.txt" type "%FE_SHIM_DIR%\tail_err.txt" 1>&2
 if exist "%FE_SHIM_DIR%\tail_out.txt" type "%FE_SHIM_DIR%\tail_out.txt"
 if not exist "%FE_SHIM_DIR%\tail_exit.txt" exit /b 0
 set /p TE=<"%FE_SHIM_DIR%\tail_exit.txt"
 exit /b %TE%
+:slice
+if exist "%FE_SHIM_DIR%\slice_argv.txt" >>"%FE_SHIM_DIR%\slice_argv.txt" echo %*
+if exist "%FE_SHIM_DIR%\slice_hang.flag" ping -n 9 127.0.0.1 >nul 2>&1
+if exist "%FE_SHIM_DIR%\slice_err.txt" type "%FE_SHIM_DIR%\slice_err.txt" 1>&2
+if exist "%FE_SHIM_DIR%\slice_out.txt" type "%FE_SHIM_DIR%\slice_out.txt"
+if not exist "%FE_SHIM_DIR%\slice_exit.txt" exit /b 0
+set /p SE=<"%FE_SHIM_DIR%\slice_exit.txt"
+exit /b %SE%
+:depth
+set "DF=%FE_SHIM_DIR%\depth_out.txt"
+if exist "%FE_SHIM_DIR%\depth_%4_out.txt" set "DF=%FE_SHIM_DIR%\depth_%4_out.txt"
+if exist "%FE_SHIM_DIR%\depth_hang.flag" ping -n 9 127.0.0.1 >nul 2>&1
+if exist "%FE_SHIM_DIR%\depth_err.txt" type "%FE_SHIM_DIR%\depth_err.txt" 1>&2
+if exist "%DF%" type "%DF%"
+exit /b 0
+:whole
+if exist "%FE_SHIM_DIR%\whole_argv.txt" >>"%FE_SHIM_DIR%\whole_argv.txt" echo %*
+if exist "%FE_SHIM_DIR%\whole_hang.flag" ping -n 9 127.0.0.1 >nul 2>&1
+if exist "%FE_SHIM_DIR%\whole_err.txt" type "%FE_SHIM_DIR%\whole_err.txt" 1>&2
+if exist "%FE_SHIM_DIR%\whole_out.txt" type "%FE_SHIM_DIR%\whole_out.txt"
+exit /b 0
 :inspect
 echo 2026-11-28T00:00:00.000000000Z
 exit /b 0
@@ -656,10 +942,15 @@ exit /b 0
                 throw "docker resolves to '$($dockerCmd.Source)' - expected the suite's shim in $script:FeShimDir. Aborting before any run can read a real container."
             }
 
-            function Initialize-FeFixture([string]$Mode) {
-                foreach ($f in @('since_out.txt', 'since_hang.flag', 'tail_out.txt', 'tail_err.txt', 'tail_exit.txt', 'argv.txt')) {
-                    Remove-Item -LiteralPath (Join-Path $script:FeShimDir $f) -Force -ErrorAction SilentlyContinue
+            function Clear-FeShimFiles {
+                # Every fixture file but the shim itself.
+                foreach ($f in @(Get-ChildItem -LiteralPath $script:FeShimDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'docker.cmd' })) {
+                    Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
                 }
+            }
+
+            function Initialize-FeFixture([string]$Mode) {
+                Clear-FeShimFiles
                 foreach ($f in @('failover-events-state.json', 'failover-events.log')) {
                     Remove-Item -LiteralPath (Join-Path $script:FeHome $f) -Force -ErrorAction SilentlyContinue
                 }
@@ -682,7 +973,7 @@ exit /b 0
                 return [PSCustomObject]@{ Since = $since; StateText = $state }
             }
 
-            function Start-FeCollector([string]$Tag, [int]$BudgetSec = 0, [string]$HealthUrl = 'http://127.0.0.1:1/health') {
+            function Start-FeCollector([string]$Tag, [int]$BudgetSec = 0, [string]$HealthUrl = 'http://127.0.0.1:1/health', [int]$DockerTimeoutSec = 0) {
                 $out = Join-Path $script:FeScratch ('fe-{0}.out.log' -f $Tag)
                 $err = Join-Path $script:FeScratch ('fe-{0}.err.log' -f $Tag)
                 [void]$script:FeLaunched.Add($out)
@@ -695,11 +986,53 @@ exit /b 0
                     '-Container', 'claudish-proxy', '-ClaudishHome', $script:FeHome,
                     '-HealthUrl', $HealthUrl)
                 if ($BudgetSec -gt 0) { $a += @('-BudgetSec', "$BudgetSec") }
+                if ($DockerTimeoutSec -gt 0) { $a += @('-DockerTimeoutSec', "$DockerTimeoutSec") }
                 $argLine = (@($a | ForEach-Object { '"' + $_ + '"' })) -join ' '
                 $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -WindowStyle Hidden `
                     -WorkingDirectory $script:ScriptsRoot -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
                 $null = $p.Handle
                 return [PSCustomObject]@{ Process = $p; Out = $out; Err = $err; Clock = [System.Diagnostics.Stopwatch]::StartNew() }
+            }
+
+            # ---- helpers of the empty-slice pins (#1454) ----------------------
+            # All instants are UTC, rendered the way the collector and docker
+            # render theirs: the watermark at millisecond width, a container
+            # line at nanosecond width.
+            function Get-FeStamp([datetime]$AtUtc) {
+                return $AtUtc.ToString('yyyy-MM-ddTHH:mm:ss.fffffff', [System.Globalization.CultureInfo]::InvariantCulture) + '00Z'
+            }
+            function Write-FeShimLines([string]$Name, [object[]]$Lines) {
+                $path = Join-Path $script:FeShimDir $Name
+                Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+                if (@($Lines).Count -gt 0) {
+                    [System.IO.File]::WriteAllText($path, ((@($Lines) | ForEach-Object { [string]$_ }) -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+                }
+            }
+            function Set-FeWatermark([datetime]$SinceUtc) {
+                $state = '{"SinceUtc":"' + $SinceUtc.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [System.Globalization.CultureInfo]::InvariantCulture) + '","Seen":[],"InstanceId":"","History":[]}'
+                [System.IO.File]::WriteAllText((Join-Path $script:FeHome 'failover-events-state.json'), $state, (New-Object System.Text.UTF8Encoding($false)))
+            }
+            function Read-FeState {
+                return ((Read-FeShared (Join-Path $script:FeHome 'failover-events-state.json')) | ConvertFrom-Json)
+            }
+            function Initialize-FeBacklogFixture([int]$BacklogMinutes, [object[]]$SliceLines, [object[]]$TailLines = @()) {
+                # A watermark $BacklogMinutes deep, an EMPTY --since window,
+                # and a newest container line one minute ago: the --since read
+                # says nothing about the first slice, the tail-1 line is past
+                # its close — the ambiguous case the ladder exists for.
+                # NOTE `= @()` on TailLines: an omitted array parameter is
+                # $null, and @($null).Count is 1 — the old guard then wrote an
+                # EMPTY tail line and every pin below read 'tail probe line not
+                # parseable' for the wrong reason (measured, first run of this
+                # suite: seven e2e pins red on that single line).
+                $null = Initialize-FeFixture -Mode 'ok'
+                $now = (Get-Date).ToUniversalTime()
+                Set-FeWatermark ($now.AddMinutes(-1 * $BacklogMinutes))
+                Write-FeShimLines 'since_out.txt' @()
+                if ($TailLines.Count -eq 0) { $TailLines = @((Get-FeStamp ($now.AddMinutes(-1))) + ' [Request] pid=1 reqN=9 model=x') }
+                Write-FeShimLines 'tail_out.txt' $TailLines
+                Write-FeShimLines 'slice_out.txt' $SliceLines
+                return $now
             }
 
             # The child's output file may still be held by the shim's orphaned
@@ -874,10 +1207,22 @@ exit /b 0
             $m.Success | Should -Be $true
             $untilText = $m.Groups[1].Value.Trim('"')
             $sinceDt = [datetime]::Parse($backlogSince, $inv, ([System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal))
-            $expectedUntil = $sinceDt.AddMinutes(15).ToString($fmt, $inv)
-            # One slice, not the backlog: the close is since+15 min, well before now.
+            # The slice is the collector's own default, read from its text,
+            # and it is strictly more than one schedule period (the header's
+            # /mo N): this one measured tick of a 60-min backlog therefore
+            # leaves LESS than 60 - N minutes behind. At slice == schedule it
+            # leaves exactly 60 - N: caught up never, one slice per tick for
+            # good.
+            $collectorText = [System.IO.File]::ReadAllText($script:CollectorPath)
+            $mo = [int][regex]::Match($collectorText, '/sc minute /mo (\d+)').Groups[1].Value
+            $sliceMin = [int][regex]::Match($collectorText, '\[int\]\$SliceMinutes\s*=\s*(\d+)').Groups[1].Value
+            $sliceMin | Should -BeGreaterThan $mo
+            $sliceMin | Should -BeLessThan 60
+            $expectedUntil = $sinceDt.AddMinutes($sliceMin).ToString($fmt, $inv)
+            # One slice, not the backlog: the close is since+slice, more than
+            # one cadence before now.
             $untilText | Should -Be $expectedUntil
-            [string]::CompareOrdinal($untilText, $now.AddMinutes(-30).ToString($fmt, $inv)) | Should -BeLessThan 0
+            [string]::CompareOrdinal($untilText, $now.AddMinutes($mo - 60).ToString($fmt, $inv)) | Should -BeGreaterThan 0
 
             $st2 = (Read-FeShared (Join-Path $script:FeHome 'failover-events-state.json')) | ConvertFrom-Json
             $st2.WatermarkReason | Should -Be 'window-start'
@@ -887,6 +1232,307 @@ exit /b 0
             (ConvertTo-DockerSinceInstant $st2.Last.UntilUtc) | Should -Be (ConvertTo-DockerSinceInstant $untilText)
             $st2.Last.SliceSaturated | Should -Be $true
             (Read-FeShared (Join-Path $script:FeHome 'failover-events.log')) | Should -Match '\[Failover\] ARMED bucket backlog'
+        }
+
+        # ---- #1454 round 2: an empty slice is adjudicated, not assumed -------
+        # Every pin below is the ambiguous case: the --since window is EMPTY
+        # while the container's newest line is past the slice's close. On the
+        # real container (po-2023, 05/12, which has no stale-segment defect)
+        # the pre-round collector read exactly this input 'stale' on two
+        # consecutive ticks and held the watermark both times.
+
+        It '#1454 QUIET HALF: an empty slice inside a backlog ADVANCES to its close — the tail path proves it quiet (it read stale, and held for good, before)' {
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $now = Initialize-FeBacklogFixture -BacklogMinutes 90 -SliceLines @()
+            # The newest 100 lines reach back one minute before the close of
+            # the first slice ([now-90, now-60)): rung 100 covers it.
+            Write-FeShimLines 'depth_out.txt' @((Get-FeStamp ($now.AddMinutes(-61))) + ' [Request] pid=1 reqN=8 model=x')
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'slice_argv.txt'), '')
+
+            $run = Start-FeCollector -Tag 'quiet-slice'
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            $out | Should -Match '\[failover-events\] ok since=.* coherence=coherent-silent'
+            $out | Should -Not -Match 'NOT MEASURED'
+            $out | Should -Match 'step docker-logs-tail-slice t=\d+\.\ds timeout=\d+s depth=100'
+            $out | Should -Match 'step docker-logs-tail-depth t=\d+\.\ds timeout=\d+s depth=100'
+            # the slice read ran BEFORE the depth probe, and one rung decided
+            $out.IndexOf('step docker-logs-tail-slice') | Should -BeLessThan $out.IndexOf('step docker-logs-tail-depth')
+            ([regex]::Matches($out, 'step docker-logs-tail-slice ')).Count | Should -Be 1
+            ([regex]::Matches($out, 'step docker-logs-tail-depth ')).Count | Should -Be 1
+            # the slice read went through the tail path, bounded by the close
+            $sinceText = $now.AddMinutes(-90).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
+            $untilText = $now.AddMinutes(-60).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
+            $argv = (Read-FeShared (Join-Path $script:FeShimDir 'slice_argv.txt')).Trim()
+            $argv | Should -Be ('logs claudish-proxy --tail 100 --since {0} --until {1} --timestamps' -f $sinceText, $untilText)
+
+            $st = Read-FeState
+            $st.WatermarkReason | Should -Be 'window-start'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $untilText)
+            $st.Last.Coherence | Should -Be 'coherent-silent'
+            $st.Last.CoherenceReason | Should -Match 'newest 100 lines reach back'
+            $st.Last.TailDepth | Should -Be 100
+            $st.Last.SliceSaturated | Should -Be $true
+            # quiet: nothing to write, and nothing was
+            (Test-Path -LiteralPath (Join-Path $script:FeHome 'failover-events.log')) | Should -Be $false
+        }
+
+        It '#1454 STALE HALF: the tail path returns a line of the slice that the --since window lacks => stale, exit 1, watermark held — the detection stays armed' {
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $t0 = (Get-Date).ToUniversalTime()
+            $now = Initialize-FeBacklogFixture -BacklogMinutes 90 -SliceLines @((Get-FeStamp ($t0.AddMinutes(-70))) + ' [Failover] ARMED bucket glm-coding (sonnet nominal) ttl=10min')
+            Write-FeShimLines 'depth_out.txt' @((Get-FeStamp ($now.AddMinutes(-61))) + ' [Request] pid=1 reqN=8 model=x')
+
+            $run = Start-FeCollector -Tag 'stale-slice'
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 1
+            $out = Read-FeShared $run.Out
+            $out | Should -Match 'NOT MEASURED'
+            $out | Should -Match 'coherence=stale'
+            $out | Should -Match 'step docker-logs-tail-slice t=\d+\.\ds timeout=\d+s depth=100'
+            ([regex]::Matches($out, 'step docker-logs-tail-slice ')).Count | Should -Be 1
+
+            $st = Read-FeState
+            $st.WatermarkReason | Should -Be 'held-since-served-stale-segment'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant ($now.AddMinutes(-90).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)))
+            $st.Last.Coherence | Should -Be 'stale'
+            $st.Last.CoherenceReason | Should -Match 'tail path holds 1 line'
+            $st.Last.TailDepth | Should -Be 100
+            # the line the tail path saw is NOT written off a window nobody
+            # certified — the tick is held, the next one re-reads
+            (Test-Path -LiteralPath (Join-Path $script:FeHome 'failover-events.log')) | Should -Be $false
+        }
+
+        It '#1454 STALE HALF, proof without the ladder: the newest line lies INSIDE the empty slice => stale on the spot, no depth read' {
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $t0 = (Get-Date).ToUniversalTime()
+            $now = Initialize-FeBacklogFixture -BacklogMinutes 90 -SliceLines @() -TailLines @((Get-FeStamp ($t0.AddMinutes(-70))) + ' [Request] pid=1 reqN=7 model=x')
+
+            $run = Start-FeCollector -Tag 'stale-proof'
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 1
+            $out = Read-FeShared $run.Out
+            $out | Should -Match 'NOT MEASURED'
+            $out | Should -Match 'coherence=stale'
+            $out | Should -Not -Match 'step docker-logs-tail-slice'
+            $out | Should -Not -Match 'step docker-logs-tail-depth'
+
+            $st = Read-FeState
+            $st.WatermarkReason | Should -Be 'held-since-served-stale-segment'
+            $st.Last.Coherence | Should -Be 'stale'
+            $st.Last.TailDepth | Should -Be -1
+        }
+
+        It '#1454: a line logged DURING the tick (newest just past the close, watermark up to date) is a quiet tick that ADVANCES — the second way the old rule held a healthy seat' {
+            $null = Initialize-FeFixture -Mode 'ok'
+            $t0 = (Get-Date).ToUniversalTime()
+            Set-FeWatermark ($t0.AddMinutes(-10))
+            Write-FeShimLines 'since_out.txt' @()
+            # the line arrives between the window read and the tail-1 probe:
+            # its instant is past the pre-invocation close
+            Write-FeShimLines 'tail_out.txt' @((Get-FeStamp ($t0.AddMinutes(5))) + ' [Request] pid=1 reqN=9 model=x')
+            Write-FeShimLines 'slice_out.txt' @()
+            Write-FeShimLines 'depth_out.txt' @((Get-FeStamp ($t0.AddMinutes(-5))) + ' [Request] pid=1 reqN=8 model=x')
+
+            $run = Start-FeCollector -Tag 'gap'
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            $out | Should -Match '\[failover-events\] ok since=.* coherence=coherent-silent'
+            $st = Read-FeState
+            $st.WatermarkReason | Should -Be 'window-start'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -BeGreaterThan (ConvertTo-DockerSinceInstant ($t0.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [System.Globalization.CultureInfo]::InvariantCulture)))
+            $st.Last.SliceSaturated | Should -Be $false
+            $st.Last.TailDepth | Should -Be 100
+        }
+
+        It '#1454: a watermark older than a RECREATED container''s first line — no rung reaches the close, the whole retained log starts after it => quiet, the empty slices advance' {
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $now = Initialize-FeBacklogFixture -BacklogMinutes 90 -SliceLines @()
+            # the new container's log starts five minutes ago: at every depth,
+            # and at depth 0
+            Write-FeShimLines 'depth_out.txt' @((Get-FeStamp ($now.AddMinutes(-5))) + ' [Request] pid=1 reqN=1 model=x')
+            Write-FeShimLines 'whole_out.txt' @((Get-FeStamp ($now.AddMinutes(-5))) + ' [claudish] proxy listening')
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'whole_argv.txt'), '')
+
+            $run = Start-FeCollector -Tag 'recreated'
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            $out | Should -Match '\[failover-events\] ok since=.* coherence=coherent-silent'
+            # the whole ladder, then the retained log: three rungs of two
+            # reads, one whole-log read
+            ([regex]::Matches($out, 'step docker-logs-tail-slice ')).Count | Should -Be 3
+            ([regex]::Matches($out, 'step docker-logs-tail-depth ')).Count | Should -Be 4
+            $out | Should -Match 'step docker-logs-tail-slice t=\d+\.\ds timeout=\d+s depth=100000000'
+            $out | Should -Match 'step docker-logs-tail-depth t=\d+\.\ds timeout=\d+s depth=0 \(whole retained log\)'
+            $wholeArgv = (Read-FeShared (Join-Path $script:FeShimDir 'whole_argv.txt')).Trim()
+            $wholeArgv | Should -Be 'logs claudish-proxy --timestamps'
+
+            $st = Read-FeState
+            $st.WatermarkReason | Should -Be 'window-start'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant ($now.AddMinutes(-60).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)))
+            $st.Last.TailDepth | Should -Be 0
+            $st.Last.CoherenceReason | Should -Match 'retained log starts at'
+        }
+
+        It '#1454: deeper than the ladder is NOT a quiet — the whole retained log reaches the close and no rung covered it => NOT MEASURED, watermark held' {
+            $now = Initialize-FeBacklogFixture -BacklogMinutes 90 -SliceLines @()
+            # every rung starts after the close, but the retained log does reach it
+            Write-FeShimLines 'depth_out.txt' @((Get-FeStamp ($now.AddMinutes(-59))) + ' [Request] pid=1 reqN=1 model=x')
+            Write-FeShimLines 'whole_out.txt' @((Get-FeStamp ($now.AddMinutes(-100))) + ' [claudish] proxy listening')
+
+            $run = Start-FeCollector -Tag 'deeper'
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 1
+            $out = Read-FeShared $run.Out
+            $out | Should -Match 'NOT MEASURED'
+            $out | Should -Match 'coherence=untested'
+            $st = Read-FeState
+            $st.WatermarkReason | Should -Be 'held-not-measured'
+            $st.Last.Coherence | Should -Be 'untested'
+            $st.Last.TailDepth | Should -Be 0
+            $st.Last.CoherenceReason | Should -Match 'deeper than the ladder'
+        }
+
+        It '#1454: a WEDGED depth probe is not a measurement — killed at its bound, the tick ends inside its budget, NOT MEASURED, watermark held' {
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $now = Initialize-FeBacklogFixture -BacklogMinutes 90 -SliceLines @()
+            # no depth answer at all, and the CLI does not return
+            Write-FeShimLines 'depth_hang.flag' @('x')
+
+            $run = Start-FeCollector -Tag 'wedged-depth' -DockerTimeoutSec 3
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Clock.Elapsed.TotalSeconds | Should -BeLessThan 30
+            $run.Process.ExitCode | Should -Be 1
+            $out = Read-FeShared $run.Out
+            $out | Should -Match 'NOT MEASURED'
+            $out | Should -Match 'coherence=untested'
+            $out | Should -Match 'budget-exhausted=False'
+            # one rung only: a silent docker stops the ladder, nothing deeper is asked
+            ([regex]::Matches($out, 'step docker-logs-tail-depth ')).Count | Should -Be 1
+            $st = Read-FeState
+            $st.WatermarkReason | Should -Be 'held-not-measured'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant ($now.AddMinutes(-90).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)))
+            $st.Last.TailDepth | Should -Be 100
+            $st.Last.CoherenceReason | Should -Match 'no stamped line before the 3s bound'
+            ([double]$st.Last.ElapsedSec) | Should -BeLessThan 15
+        }
+
+        It '#1454: a KILLED slice read is not a measurement, even where the depth covers the slice' {
+            $now = Initialize-FeBacklogFixture -BacklogMinutes 90 -SliceLines @()
+            Write-FeShimLines 'depth_out.txt' @((Get-FeStamp ($now.AddMinutes(-61))) + ' [Request] pid=1 reqN=8 model=x')
+            Write-FeShimLines 'slice_hang.flag' @('x')
+
+            $run = Start-FeCollector -Tag 'killed-slice' -DockerTimeoutSec 3
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 1
+            $out = Read-FeShared $run.Out
+            $out | Should -Match 'NOT MEASURED'
+            $out | Should -Match 'coherence=untested'
+            $st = Read-FeState
+            $st.WatermarkReason | Should -Be 'held-not-measured'
+            $st.Last.CoherenceReason | Should -Match 'slice read failed'
+        }
+
+        It '#1454: a backlog goes DOWN over successive ticks — one slice per tick, 90 min are gone in three (at slice == schedule it never shrank)' {
+            # The reviewer's second blocking point, end to end: every tick
+            # below is the quiet-slice case, measured through the ladder.
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+            $now = Initialize-FeBacklogFixture -BacklogMinutes 90 -SliceLines @()
+            # every depth reaches back before the whole backlog
+            Write-FeShimLines 'depth_out.txt' @((Get-FeStamp ($now.AddMinutes(-91))) + ' [Request] pid=1 reqN=0 model=x')
+            # The tail-1 line is FIXED while the slices move: keep it past
+            # every close this walk produces (a line logged during the tick),
+            # so each tick takes the ladder instead of a proof that belongs to
+            # an earlier slice — a mid-slice tail line would be correctly
+            # stale on the third tick.
+            Write-FeShimLines 'tail_out.txt' @((Get-FeStamp ($now.AddMinutes(60))) + ' [Request] pid=1 reqN=99 model=x')
+
+            $remaining = @()
+            for ($tick = 1; $tick -le 5; $tick++) {
+                $run = Start-FeCollector -Tag ('catchup-{0}' -f $tick)
+                $run.Process.WaitForExit(60000) | Should -Be $true
+                $run.Process.ExitCode | Should -Be 0
+                $st = Read-FeState
+                $st.WatermarkReason | Should -Be 'window-start'
+                $at = [datetime]::Parse((ConvertTo-DockerSinceInstant $st.Last.AtUtc), $inv, $styles)
+                $until = [datetime]::Parse((ConvertTo-DockerSinceInstant $st.Last.UntilUtc), $inv, $styles)
+                $remaining += ($at - $until).TotalMinutes
+                if (-not $st.Last.SliceSaturated) { break }
+            }
+            # 90 -> 60 -> 30 -> 0: three saturated ticks, then the fourth
+            # reads its own window.
+            $remaining.Count | Should -Be 4
+            $remaining[0] | Should -BeGreaterThan 59
+            $remaining[0] | Should -BeLessOrEqual 60.5
+            for ($i = 1; $i -lt $remaining.Count; $i++) {
+                ($remaining[$i] -lt $remaining[$i - 1]) | Should -Be $true -Because ('tick {0} did not shrink the backlog' -f ($i + 1))
+            }
+            # nothing meaningful left: the tick's own start and its window
+            # start are two readings of the same instant, milliseconds apart
+            # (measured: -36 ms — the start line is written first)
+            [Math]::Abs($remaining[-1]) | Should -BeLessThan 0.01
+        }
+
+        It 'Get-DockerTailOldestLine answers the OLDEST line across both streams, whatever the depth (first line, then the CLI is killed)' {
+            $now = (Get-Date).ToUniversalTime()
+            Write-FeShimLines 'depth_1000_out.txt' @(
+                (Get-FeStamp ($now.AddMinutes(-3))) + ' [Request] pid=1 reqN=1 model=x'
+                (Get-FeStamp ($now.AddMinutes(-2))) + ' [Request] pid=1 reqN=2 model=x'
+                (Get-FeStamp ($now.AddMinutes(-1))) + ' [Request] pid=1 reqN=3 model=x'
+            )
+            # a stderr line OLDER than stdout's first: docker gives no
+            # cross-stream ordering, the oldest instant wins
+            Write-FeShimLines 'depth_err.txt' @((Get-FeStamp ($now.AddMinutes(-4))) + ' [Failover] DWELL sonnet session 8f2c…9a yielded')
+
+            $r = Get-DockerTailOldestLine -Container 'claudish-proxy' -Depth 1000 -TimeoutSec 20
+            $r.Ok | Should -Be $true
+            $r.FirstTs | Should -Be (Get-FeStamp ($now.AddMinutes(-4)))
+            $r.Depth | Should -Be 1000
+            $r.Reason | Should -Be 'first line'
+            $r.ElapsedMs | Should -BeLessThan 15000
+        }
+
+        It 'Get-DockerTailOldestLine at depth 0 reads the whole retained log: no --tail on the command line' {
+            $now = (Get-Date).ToUniversalTime()
+            Write-FeShimLines 'depth_1000_out.txt' @((Get-FeStamp ($now.AddMinutes(-3))) + ' [Request] pid=1 reqN=1 model=x')
+            Write-FeShimLines 'depth_err.txt' @()
+            Write-FeShimLines 'whole_out.txt' @((Get-FeStamp ($now.AddMinutes(-300))) + ' [claudish] proxy listening')
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'whole_argv.txt'), '')
+
+            $r = Get-DockerTailOldestLine -Container 'claudish-proxy' -Depth 0 -TimeoutSec 20
+            $r.Ok | Should -Be $true
+            $r.FirstTs | Should -Be (Get-FeStamp ($now.AddMinutes(-300)))
+            $r.Depth | Should -Be 0
+            ((Read-FeShared (Join-Path $script:FeShimDir 'whole_argv.txt')).Trim()) | Should -Be 'logs claudish-proxy --timestamps'
+        }
+
+        It 'Get-DockerTailOldestLine: a docker that exits WITHOUT a stamped line gave no answer — Ok false, the exit code in the reason' {
+            # every depth file, the fallback included: a line left by an earlier
+            # pin would be this pin's "stupidly true" positive control
+            Write-FeShimLines 'depth_1000_out.txt' @()
+            Write-FeShimLines 'depth_out.txt' @()
+            Write-FeShimLines 'depth_err.txt' @('Error response from daemon: No such container: claudish-proxy')
+            $r = Get-DockerTailOldestLine -Container 'claudish-proxy' -Depth 1000 -TimeoutSec 20
+            $r.Ok | Should -Be $false
+            $r.FirstTs | Should -Be ''
+            $r.Reason | Should -Match 'no stamped line in the answer \(docker exit 0\)'
+        }
+
+        It 'Get-DockerTailOldestLine: a WEDGED docker is killed at its bound and gave no answer — never a line guessed' {
+            Write-FeShimLines 'depth_1000_out.txt' @()
+            Write-FeShimLines 'depth_out.txt' @()
+            Write-FeShimLines 'depth_err.txt' @()
+            Write-FeShimLines 'depth_hang.flag' @('x')
+            $clock = [System.Diagnostics.Stopwatch]::StartNew()
+            $r = Get-DockerTailOldestLine -Container 'claudish-proxy' -Depth 1000 -TimeoutSec 2
+            $clock.Elapsed.TotalSeconds | Should -BeLessThan 10
+            $r.Ok | Should -Be $false
+            $r.FirstTs | Should -Be ''
+            $r.Reason | Should -Match 'no stamped line before the 2s bound'
         }
     }
 }
@@ -932,27 +1578,56 @@ Describe 'the docker-logs window is bounded to one slice (#1446)' {
         (Get-FailoverWindowUntil -SinceUtc '2026-12-04T21:45:00Z' -WindowStartUtc '2026-12-04T22:00:00Z' -SliceMinutes 15) | Should -Be '2026-12-04T22:00:00Z'
     }
 
-    It 'the slice default equals the schedule the header registers (/mo N) -- collector AND module' {
-        # The doc's "SliceMinutes must stay >= the schedule" is prose only: a
-        # 30-min schedule and a 15-min slice would fall behind a live proxy for
-        # good, silently. Pin the three numbers to each other.
+    It 'the slice default is STRICTLY above the schedule the header registers (/mo N) -- collector AND module, a whole multiple' {
+        # At slice == schedule a backlog never closes: every tick adds one
+        # cadence of new lines and takes one slice (#1454 review, 05/12). The
+        # old pin here read "equal to /mo N", and it was the pin OF the defect.
+        # The default stays a whole multiple of the schedule, so an on-time
+        # tick keeps landing on the cadence grid.
         $collectorText = Get-Content -LiteralPath $script:BoundCollectorPath -Raw
         $moduleText = Get-Content -LiteralPath (Join-Path $script:ScriptsRoot 'lib\claudish-engine.psm1') -Raw
-        $mo = [regex]::Match($collectorText, '/sc minute /mo (\d+)').Groups[1].Value
-        $mo | Should -Not -BeNullOrEmpty
-        $collectorSlice = [regex]::Match($collectorText, '\[int\]\$SliceMinutes\s*=\s*(\d+)').Groups[1].Value
-        $moduleSlice = [regex]::Match($moduleText, '\[int\]\$SliceMinutes\s*=\s*(\d+)').Groups[1].Value
-        $collectorSlice | Should -Be $mo
-        $moduleSlice | Should -Be $mo
-        [int]$collectorSlice -ge 1 | Should -BeTrue
+        $mo = [int][regex]::Match($collectorText, '/sc minute /mo (\d+)').Groups[1].Value
+        $mo | Should -BeGreaterThan 0
+        $collectorSlice = [int][regex]::Match($collectorText, '\[int\]\$SliceMinutes\s*=\s*(\d+)').Groups[1].Value
+        $moduleSlice = [int][regex]::Match($moduleText, '\[int\]\$SliceMinutes\s*=\s*(\d+)').Groups[1].Value
+        $collectorSlice | Should -Be $moduleSlice
+        $collectorSlice | Should -BeGreaterThan $mo
+        ($collectorSlice % $mo) | Should -Be 0
+    }
+
+    It 'a backlog goes DOWN tick after tick at the DEFAULT slice (at slice == schedule it never moves)' {
+        # Pure walk of the watermark, one tick = one call: every tick reads
+        # [since, until) and moves to the close. Six hours behind, on time.
+        $inv = [System.Globalization.CultureInfo]::InvariantCulture
+        $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+        $scheduleMin = [int][regex]::Match((Get-Content -LiteralPath $script:BoundCollectorPath -Raw), '/sc minute /mo (\d+)').Groups[1].Value
+        $t0 = [datetime]::Parse('2026-12-05T00:00:00.000Z', $inv, $styles)
+        $since = $t0.AddHours(-6).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
+        $remaining = @()
+        for ($tick = 1; $tick -le 40; $tick++) {
+            $start = $t0.AddMinutes($scheduleMin * $tick)
+            $until = Get-FailoverWindowUntil -SinceUtc $since -WindowStartUtc ($start.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv))
+            $remaining += ($start - [datetime]::Parse($until, $inv, $styles)).TotalMinutes
+            $since = $until
+        }
+        # one cadence net per tick while there is a backlog
+        $remaining[0] | Should -Be (360 - $scheduleMin)
+        for ($i = 1; $i -lt $remaining.Count; $i++) {
+            if ($remaining[$i - 1] -gt 0) { ($remaining[$i] -lt $remaining[$i - 1]) | Should -Be $true -Because ('tick {0} left {1} min, the tick before left {2}' -f ($i + 1), $remaining[$i], $remaining[$i - 1]) }
+        }
+        # caught up in 360 / schedule ticks, and it stays caught up
+        @($remaining | Where-Object { $_ -gt 0.001 }).Count | Should -Be ((360 / $scheduleMin) - 1)
     }
 
     It 'the collector CLOSES its window with --until and moves the watermark to that close (red if --until goes away)' {
         $script:BoundParseErrors | Should -Be 0
-        $logs = @($script:BoundAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Invoke-DockerEventsBounded' }, $true) |
+        $withSince = @($script:BoundAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Invoke-DockerEventsBounded' }, $true) |
             Where-Object { $_.Extent.Text -match "'--since'" })
+        # the window read, and the tail-path slice read of #1454: BOTH closed
+        $withSince.Count | Should -Be 2
+        foreach ($c in $withSince) { $c.Extent.Text | Should -Match '--until.,\s*\$untilUtc' }
+        $logs = @($withSince | Where-Object { $_.Extent.Text -notmatch "'--tail'" })
         $logs.Count | Should -Be 1
-        $logs[0].Extent.Text | Should -Match '--until.,\s*\$untilUtc'
         $w = @($script:BoundAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Get-FailoverNextSince' }, $true))
         $w.Count | Should -Be 1
         $w[0].Extent.Text | Should -Match '-WindowStartUtc\s+\$untilUtc'
