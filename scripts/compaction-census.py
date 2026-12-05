@@ -201,6 +201,12 @@ def per_session(cdir, since, until, min_req=30, out=sys.stdout):
     compaction that never got a response is counted apart (`unpriced_comp`) and
     never in the rate — a failed-then-relaunched compaction is ONE event, and
     it installed no floor. Both exclusions can only under-count.
+
+    floor/peak/band describe the LAST stretch (the priced requests after the
+    last compaction), not the whole session: a session compacts several times,
+    and only the last stretch's floor is the one the next compaction will
+    re-install. A session whose requests all carry the SAME second has a ZERO
+    span: its rate is undefined, printed `n/a`, and it is never THRASH.
     """
     reqs, resps = scan(cdir, since, until)
     per = defaultdict(lambda: {"req": [], "comp": []})
@@ -220,7 +226,7 @@ def per_session(cdir, since, until, min_req=30, out=sys.stdout):
         prompt = ((u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0)
                   + (u.get("cache_creation_input_tokens") or 0))
         priced = prompt > 0
-        per[key]["req"].append((req_ts, prompt, priced))
+        per[key]["req"].append((req_ts, prompt, priced, u.get("output_tokens") or 0))
         if is_compaction(body):
             per[key]["comp"].append((req_ts, prompt, u.get("output_tokens") or 0, priced))
 
@@ -229,10 +235,15 @@ def per_session(cdir, since, until, min_req=30, out=sys.stdout):
         if not d["req"]:
             continue
         reqs_sorted = sorted(d["req"])
-        priced = [(t, p) for (t, p, ok) in reqs_sorted if ok]
+        priced = [(t, p) for (t, p, ok, _o) in reqs_sorted if ok]
         comps = sorted(c for c in d["comp"] if c[3])
-        span_h = ((ts(reqs_sorted[-1][0]) - ts(reqs_sorted[0][0])).total_seconds() / 3600.0) or 1e-9
-        comp_cost = sum(c[1] + c[2] for c in comps)
+        # A session whose requests all carry the SAME second has a ZERO span: its
+        # rate is undefined, not infinite. The old `or 1e-9` printed 1000000000.00/h
+        # for it (#1433 CR) — a number nobody can read as a rate.
+        span_h = (ts(reqs_sorted[-1][0]) - ts(reqs_sorted[0][0])).total_seconds() / 3600.0
+        comp_prompt_cost = sum(c[1] for c in comps)
+        comp_out_cost = sum(c[2] for c in comps)
+        comp_cost = comp_prompt_cost + comp_out_cost
         floor_cost = 0
         floors, bands, peaks = [], [], []
         for i, (cts, _cp, _co, _ok) in enumerate(comps):
@@ -251,28 +262,34 @@ def per_session(cdir, since, until, min_req=30, out=sys.stdout):
             peaks.append(max(stretch))
             bands.append(max(stretch) - fl)
         total_prompt = sum(p for _t, p in priced)
-        rate = len(comps) / span_h
+        total_out = sum(o for (_t, _p, ok, o) in reqs_sorted if ok)
+        rate = (len(comps) / span_h) if span_h > 0 else None
         floor = floors[-1] if floors else 0
         peak = peaks[-1] if peaks else 0
         band = bands[-1] if bands else 0
         rows.append({
             "mach": mach, "sid": sid, "n": len(reqs_sorted), "span": span_h,
             "ncomp": len(comps), "rate": rate, "comp_cost": comp_cost,
+            "comp_prompt_cost": comp_prompt_cost, "comp_out_cost": comp_out_cost,
             "floor": floor, "floor_cost": floor_cost, "peak": peak, "band": band,
             "floor_share": (floor / peak) if peak else 0.0,
-            "total": total_prompt,
+            "total": total_prompt, "total_out": total_out,
             "priced": len(priced), "unpriced": len(reqs_sorted) - len(priced),
             "comp_unpriced": len(d["comp"]) - len(comps),
         })
 
     print(f"PER-SESSION | window {since} -> {until} | sessions={len(rows)} | "
-          f"floor = smallest PRICED prompt between two compactions; band = peak - floor, the context "
-          f"FREE between two compactions; fl% = floor/peak (SAT = >=75%, the floor eats the band); "
-          f"rate = compactions per hour of the session's own span; req counts priced requests only "
-          f"(u=unpriced, excluded)", file=out)
+          f"floor/peak/band describe the LAST stretch (the priced requests after the last compaction): "
+          f"floor = the smallest PRICED prompt of that stretch, peak = its largest, band = peak - floor, "
+          f"the context FREE before the next compaction; fl% = floor/peak (SAT = >=75%, the floor eats "
+          f"the band); rate = compactions per hour of the session's own span (n/a when the span is zero); "
+          f"req counts priced requests only (u=unpriced, excluded)", file=out)
     rows.sort(key=lambda r: -(r["comp_cost"] + r["floor_cost"]))
     shown = 0
     def thrash_of(r):
+        # A zero span has NO rate: such a session is one moment, not a thrashing one.
+        if r["rate"] is None:
+            return ""
         return "THRASH" if (r["ncomp"] >= 2 and r["rate"] >= 1.0 and r["priced"] >= min_req) else ""
 
     def flags_of(r):
@@ -286,8 +303,9 @@ def per_session(cdir, since, until, min_req=30, out=sys.stdout):
             continue
         unp = f" u={r['unpriced']}" if r["unpriced"] else ""
         ucomp = f" ucomp={r['comp_unpriced']}" if r["comp_unpriced"] else ""
+        rate_txt = "n/a" if r["rate"] is None else f"{r['rate']:4.2f}/h"
         print(f"  {r['mach']:13} {r['sid']:8} req={r['priced']:5d}{unp} span={r['span']:5.1f}h "
-              f"comp={r['ncomp']:3d}{ucomp} rate={r['rate']:4.2f}/h "
+              f"comp={r['ncomp']:3d}{ucomp} rate={rate_txt} "
               f"comp_cost={r['comp_cost']:9d} floor={r['floor']:7d} floor_cost={r['floor_cost']:10d} "
               f"band={r['band']:7d} fl%={100 * r['floor_share']:3.0f} peak={r['peak']:7d} "
               f"total={r['total']:10d} {flags_of(r)}", file=out)
@@ -298,17 +316,26 @@ def per_session(cdir, since, until, min_req=30, out=sys.stdout):
     n_thrash = sum(1 for r in rows if thrash_of(r))
     n_sat = sum(1 for r in rows if r["floor_share"] >= 0.75)
     tot_comp = sum(r["comp_cost"] for r in rows)
+    tot_comp_prompt = sum(r["comp_prompt_cost"] for r in rows)
+    tot_comp_out = sum(r["comp_out_cost"] for r in rows)
     tot_floor = sum(r["floor_cost"] for r in rows)
+    tot_prompt = sum(r["total"] for r in rows)
+    tot_out = sum(r["total_out"] for r in rows)
     unpriced_req = sum(r["unpriced"] for r in rows)
     unpriced_comp = sum(r["comp_unpriced"] for r in rows)
     extra = ""
     if unpriced_req or unpriced_comp:
         extra = (f" unpriced_requests={unpriced_req} unpriced_compactions={unpriced_comp}"
                  f" (excluded: no response captured, prompt unknown)")
+    # The two ratios stay APART: a compaction pays a prompt AND an output, but the
+    # window's prompt denominator holds prompts only (#1433 CR — the old single
+    # ratio put output tokens over a prompt-only denominator and read above 100%).
     print(f"TOTAL compactions={sum(r['ncomp'] for r in rows)} sessions_thrashing={n_thrash} "
           f"sessions_saturated={n_sat} "
-          f"paid_by_compactions={tot_comp} paid_by_floors={tot_floor} "
-          f"share_of_window_prompt={100.0 * (tot_comp + tot_floor) / max(1, sum(r['total'] for r in rows)):.1f}%"
+          f"paid_by_compactions={tot_comp} paid_by_compactions_prompt={tot_comp_prompt} "
+          f"paid_by_compactions_output={tot_comp_out} paid_by_floors={tot_floor} "
+          f"share_of_window_prompt={100.0 * (tot_comp_prompt + tot_floor) / max(1, tot_prompt):.1f}% "
+          f"share_of_window_output={100.0 * tot_comp_out / max(1, tot_out):.1f}%"
           f"{extra}",
           file=out)
 
@@ -394,11 +421,17 @@ def main():
         return
     if not (args.captures and args.since and args.until):
         ap.error("captures, since and until are required")
+    if not os.path.isdir(args.captures):
+        # A capture dir that is not there is a READ failure, not a crash: the
+        # sibling #1372 exits 2 on one line (#1433 CR).
+        print(f"[compaction-census] ERROR: could not read captures: {args.captures}", file=sys.stderr)
+        return 2
     if args.per_session:
         per_session(args.captures, args.since, args.until, args.min_req)
-        return
+        return 0
     census(args.captures, args.since, args.until, args.denominator)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

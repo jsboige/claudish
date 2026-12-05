@@ -248,6 +248,104 @@ def test_selftest_alias_is_wired():
     check("--selftest imprime self-test OK", "self-test OK" in r.stdout, r.stdout[-200:])
 
 
+def _cli(*args, timeout=180):
+    """Run the script the way a reader does: as a PROCESS, not as an import."""
+    return subprocess.run([sys.executable, "-I", _SCRIPT, *args],
+                          capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", timeout=timeout)
+
+
+def _flag(txt, sid, word):
+    """True/False when the session line is there, None when the session is ABSENT."""
+    for line in txt.splitlines():
+        if line.startswith("PER-SESSION"):
+            continue
+        if (" " + sid + " ") in line:
+            return word in line
+    return None
+
+
+def test_cli_per_session_dispatch_is_pinned():
+    """The mode's ENTRY POINT is pinned, as a process.
+
+    The CR's surviving mutant deleted the `--per-session` dispatch in main():
+    the CLI then printed the CENSUS table, every other pin still passed (they
+    all called per_session() in-process), and CI stayed green. Only a
+    subprocess can see that the dispatch is gone.
+    """
+    c = Corpus()
+    try:
+        n = c.request("12-00", "aaaaaa11", compaction=True)
+        c.response(n, "12-00-04", 1000, 50)
+        c.response(c.request("12-10", "aaaaaa11"), "12-10-04", 400)
+        base = (c.dir, f"{DAY}T00-00-00", "2026-11-06T00-00-00")
+        r = _cli(*base, "--per-session")
+        check("--per-session sort 0", r.returncode == 0, r.stderr[-400:])
+        check("--per-session imprime l'en-tête PER-SESSION", "PER-SESSION" in r.stdout, r.stdout[-400:])
+        check("--per-session n'imprime PAS la sortie census", "req files" not in r.stdout, r.stdout[-400:])
+        plain = _cli(*base)
+        check("sans --per-session : la sortie census", "req files" in plain.stdout, plain.stdout[-300:])
+        check("sans --per-session : PAS l'en-tête PER-SESSION", "PER-SESSION" not in plain.stdout, plain.stdout[-300:])
+    finally:
+        c.close()
+
+
+def test_cli_min_req_flag_is_pinned():
+    """`--min-req` is the threshold the CLI applies — the CR's mutant replaced
+    `args.min_req` by a constant 3 and every in-process pin missed it."""
+    c = Corpus()
+    try:
+        n = c.request("12-00", "aaaaaa12", compaction=True)
+        c.response(n, "12-00-04", 1000, 50)
+        n = c.request("12-10", "aaaaaa12", compaction=True)
+        c.response(n, "12-10-04", 1000, 50)
+        c.response(c.request("12-20", "aaaaaa12"), "12-20-04", 400)
+        base = (c.dir, f"{DAY}T00-00-00", "2026-11-06T00-00-00", "--per-session")
+        r3 = _cli(*base, "--min-req", "3")
+        r4 = _cli(*base, "--min-req", "4")
+        check("--min-req 3 : 3 requêtes payées -> THRASH",
+              r3.returncode == 0 and _flag(r3.stdout, "aaaaaa12", "THRASH") is True,
+              (r3.stdout + r3.stderr)[-400:])
+        check("--min-req 4 : 3 requêtes payées -> PAS THRASH",
+              r4.returncode == 0 and _flag(r4.stdout, "aaaaaa12", "THRASH") is False,
+              (r4.stdout + r4.stderr)[-400:])
+    finally:
+        c.close()
+
+
+def test_zero_span_session_has_no_rate():
+    """Two requests in the SAME second plus one compaction: the span is zero, so
+    the rate is undefined. The old guard printed 1000000000.00/h.
+
+    The pin runs the CLI: dropping the guard must turn it RED — a
+    ZeroDivisionError has to be VISIBLE, not a silent wrong number.
+    """
+    c = Corpus()
+    try:
+        n = c.request("12-00", "aaaaaa13", compaction=True)
+        c.response(n, "12-00-04", 1000, 50)
+        n = c.request("12-00", "aaaaaa13", compaction=True)   # the very same second
+        c.response(n, "12-00-04", 1000, 50)
+        c.response(c.request("12-00", "aaaaaa13"), "12-00-04", 400)
+        r = _cli(c.dir, f"{DAY}T00-00-00", "2026-11-06T00-00-00", "--per-session")
+        check("span nul : le script sort 0 (pas de ZeroDivisionError)", r.returncode == 0, r.stderr[-400:])
+        check("span nul : le taux est n/a", "rate=n/a" in r.stdout, r.stdout[-400:])
+        check("span nul : pas de THRASH", _flag(r.stdout, "aaaaaa13", "THRASH") is False, r.stdout[-400:])
+    finally:
+        c.close()
+
+
+def test_missing_captures_dir_exits_2():
+    """A capture dir that is not there is a READ failure (exit 2, one line),
+    not a traceback — the sibling #1372's convention."""
+    missing = os.path.join(tempfile.gettempdir(), "compaction-census-absent-dir")
+    r = _cli(missing, f"{DAY}T00-00-00", "2026-11-06T00-00-00")
+    check("répertoire absent : exit 2", r.returncode == 2, f"rc={r.returncode} {(r.stderr or '')[-300:]}")
+    check("répertoire absent : une ligne, pas de traceback",
+          "Traceback" not in (r.stderr or "") and (r.stderr or "").strip().count("\n") == 0,
+          (r.stderr or "")[-400:])
+
+
 def main():
     cases = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
     for case in cases:
