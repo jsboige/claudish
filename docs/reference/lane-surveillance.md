@@ -28,10 +28,11 @@ Instrument notes:
 - The census is slow (roughly ten minutes per hour of captures) and the captures take one reader at a time. Run it once per window, in the background, with its output in a file.
 - The census names a session id. The seat behind it is read from the capture body (`Primary working directory:`), or, on the session's own machine, from `~/.claude/projects/*/<first 8 chars of the id>*`.
 - A floor of 0 is an instrument defect, never a free session.
+- The SAT share reads the session's **last** stretch, which the window end cuts short while the session is still live: the peak is under-read and the share inflated. The robust figures are the **absolute floor** (the first request after a condensation) and the **rate**. Before asking for a stop, read the floor after each condensation in the session's own transcript (`compact_boundary` entries, then the next assistant usage).
 
 ## The stop-for-handover
 
-When a session is measured THRASH or SAT, the coordinator asks its lane to stop and hand over, so that the user restarts it on a fresh conversation.
+When a session is measured THRASH or SAT, the coordinator asks its lane to stop and hand over, so that the user restarts it on a fresh conversation — **but only when its floor is clearly above the floor of a fresh session of the same lane.** A session that condenses often from its very first condensation, with a floor already high, carries a structural floor (harness and repository layer): a restart does not lower it, and the lever is slimming, not a stop. Measured on 05/12: two sessions born the same minute condensed every 7 to 20 minutes with a floor of about 100k tokens from their first condensation on.
 
 1. **The coordinator asks.** It names the seat, the session id and the measure (rate per hour, floor as a share of peak, the window). It posts on the lane's workspace dashboard with a mention of `machine:workspace`, which lands in that lane's inbox as HIGH. When the session runs on the coordinator's machine, it also sends a Claude-Code session message.
 2. **The lane executes.** It writes its handover file (format: `docs/reference/handover.md`), commits or saves what is in flight, deletes its cron (`CronDelete`, then `CronList` must be empty), posts `[DONE]` + `[HANDOVER]` on its workspace dashboard with the resume phrase, and takes no new task.
