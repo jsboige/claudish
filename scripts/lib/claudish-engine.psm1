@@ -3071,14 +3071,17 @@ function Test-OffsiteOwnDeposit {
         replaced by an unverified one); only its wording was wrong, and it sent
         an operator looking for a foreign writer that did not exist.
 
-        The proof is the #389 record: a manifest entry for this archive name
-        whose recorded byte count equals the destination's. Absent a record, or
-        a record at another size, the answer is "not proven own" and the caller
-        keeps the #208 wording - an unrecorded name is never claimed as this
-        seat's own.
+        The evidence is the #389 record: a manifest entry for this archive name
+        whose recorded byte count equals the destination's. It ATTRIBUTES the
+        destination (name and size match); it does not compare contents. Absent
+        a record, or a record at another size, the answer is "not proven own"
+        and the caller keeps the #208 wording - an unrecorded name is never
+        claimed as this seat's own.
 
         Pure: takes the entries hashtable Read-ShaManifest returns. A malformed
-        record (bytes not a number) answers "not proven own", never throws.
+        record answers "not proven own", never throws: bytes must be a whole
+        number (an integral JSON value, or a string of ASCII digits) - a null
+        is not zero and 1.4 is not one byte (#1476 review).
     #>
     param(
         [hashtable]$Entries = @{},
@@ -3090,9 +3093,22 @@ function Test-OffsiteOwnDeposit {
     if (-not $rec) {
         return [pscustomobject]@{ IsOwn = $false; RecordedUtc = ''; Reason = 'no manifest record for this name' }
     }
+    # Strict: [long] alone would read 1.4 as 1 byte and $null as 0 bytes, and a
+    # 0-byte record would then "prove" a 0-byte destination own.
     $recBytes = $null
-    try { $recBytes = [long]$rec.bytes } catch { $recBytes = $null }
-    if ($null -eq $recBytes -or $recBytes -ne $DestBytes) {
+    $rawBytes = $rec.bytes
+    try {
+        if ($rawBytes -is [long] -or $rawBytes -is [int] -or $rawBytes -is [int16] -or
+            $rawBytes -is [byte] -or $rawBytes -is [uint16] -or $rawBytes -is [uint32] -or $rawBytes -is [uint64]) {
+            $recBytes = [long]$rawBytes
+        } elseif ($rawBytes -is [string] -and $rawBytes -match '^[0-9]+\z') {
+            $recBytes = [long]::Parse($rawBytes, [System.Globalization.CultureInfo]::InvariantCulture)
+        }
+    } catch { $recBytes = $null }
+    if ($null -eq $recBytes) {
+        return [pscustomobject]@{ IsOwn = $false; RecordedUtc = ''; Reason = 'manifest record carries no whole byte count' }
+    }
+    if ($recBytes -ne $DestBytes) {
         return [pscustomobject]@{ IsOwn = $false; RecordedUtc = ''; Reason = ('manifest record is at {0} bytes, destination is {1} bytes' -f $recBytes, $DestBytes) }
     }
     # A manifest parsed by ConvertFrom-Json hands the ISO string back as a
@@ -3104,14 +3120,16 @@ function Test-OffsiteOwnDeposit {
     if ($whenRaw -is [datetime]) {
         $dtWhen = [datetime]$whenRaw
         if ($dtWhen.Kind -eq [System.DateTimeKind]::Unspecified) { $dtWhen = [datetime]::SpecifyKind($dtWhen, [System.DateTimeKind]::Utc) }
-        $when = $dtWhen.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        # The format string alone is NOT invariant: 'yyyy' follows the host
+        # calendar (th-TH renders 2569 for 2026), ':' the host time separator.
+        $when = $dtWhen.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
     } else {
         $when = [string]$whenRaw
     }
     return [pscustomobject]@{
         IsOwn      = $true
         RecordedUtc = $when
-        Reason     = ('manifest records this name as this seat''s own deposit at these exact {0} bytes{1}' -f $DestBytes, $(if ($when) { " (recorded $when)" } else { '' }))
+        Reason     = ('manifest attributes this name at these exact {0} bytes to this seat''s own deposit{1}' -f $DestBytes, $(if ($when) { " (recorded $when)" } else { '' }))
     }
 }
 
@@ -3145,11 +3163,13 @@ function Get-OffsiteWriteVerdict {
                                          sha manifest (#1402), through
                                          Test-OffsiteOwnDeposit: a record for
                                          this name AT THE DESTINATION'S SIZE
-                                         is this seat's own earlier deposit -
-                                         the local archive was appended to or
-                                         re-packed after deposit (pre-#1355),
-                                         so it holds entries the off-site copy
-                                         lacks, and nothing ships them. No
+                                         attributes it to this seat's own
+                                         earlier deposit - most likely the
+                                         local archive was appended to or
+                                         re-packed after deposit (pre-#1355).
+                                         That is attribution, not a content
+                                         check: which entries differ is NOT
+                                         verified here. No
                                          record at that size keeps the #208
                                          reading: another producer owns the
                                          name. Both refuse; neither
@@ -3184,7 +3204,7 @@ function Get-OffsiteWriteVerdict {
         $when = if ($DepositRecordedUtc) { " (recorded $DepositRecordedUtc)" } else { '' }
         return [pscustomobject]@{
             Action = 'refuse'
-            Reason = ("destination exists with a DIFFERENT size (dest {0} bytes vs this run {1} bytes) and the sha manifest records that destination as THIS seat's own deposit{2} - the local archive was appended to or re-packed AFTER its deposit (pre-#1355 code), so it holds entries the off-site copy lacks; overwriting would replace a verified archive with an unverified one, and nothing ships the late entries" -f $DestBytes, $LocalBytes, $when)
+            Reason = ("destination exists with a DIFFERENT size (dest {0} bytes vs this run {1} bytes) and the sha manifest attributes that destination to THIS seat's own deposit{2} - name and size match, an attribution clue, not a content check; the likely cause is a local archive appended to or re-packed AFTER its deposit (pre-#1355 code), and whether it holds entries the off-site copy lacks is NOT verified - compare both copies before any action; overwriting would replace a verified archive with an unverified one" -f $DestBytes, $LocalBytes, $when)
         }
     }
     return [pscustomobject]@{

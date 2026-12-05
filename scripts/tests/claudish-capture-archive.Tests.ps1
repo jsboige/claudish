@@ -309,6 +309,31 @@ Describe 'Test-OffsiteOwnDeposit (#1402)' {
     It 'answers NOT own on an empty manifest (first run after the change)' {
         (Test-OffsiteOwnDeposit -Entries @{} -Archive 'x.7z' -DestBytes 5).IsOwn | Should -BeFalse
     }
+    # #1476 review: a bare [long] cast read 1.4 as 1 byte and $null as 0 bytes.
+    It 'answers NOT own on a fractional byte count (1.4 is not 1 byte)' {
+        $e = @{ 'f.7z' = [pscustomobject]@{ archive = 'f.7z'; sha256 = 'AB'; bytes = 1.4; recorded = '' } }
+        (Test-OffsiteOwnDeposit -Entries $e -Archive 'f.7z' -DestBytes 1).IsOwn | Should -BeFalse
+    }
+    It 'answers NOT own on a null byte count (null is not 0 bytes)' {
+        $e = @{ 'n.7z' = [pscustomobject]@{ archive = 'n.7z'; sha256 = 'AB'; bytes = $null; recorded = '' } }
+        $v = Test-OffsiteOwnDeposit -Entries $e -Archive 'n.7z' -DestBytes 0
+        $v.IsOwn | Should -BeFalse
+        $v.Reason | Should -Match 'no whole byte count'
+    }
+    It 'renders a [datetime] deposit time invariantly, whatever the host culture (th-TH is year 2569)' {
+        $e = @{ 'd.7z' = [pscustomobject]@{ archive = 'd.7z'; sha256 = 'AB'; bytes = 7
+                                            recorded = [datetime]::new(2026, 10, 28, 6, 15, 15, [System.DateTimeKind]::Utc) } }
+        $thread = [System.Threading.Thread]::CurrentThread
+        $saved = $thread.CurrentCulture
+        try {
+            $thread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('th-TH')
+            $v = Test-OffsiteOwnDeposit -Entries $e -Archive 'd.7z' -DestBytes 7
+        } finally {
+            $thread.CurrentCulture = $saved
+        }
+        $v.IsOwn | Should -BeTrue
+        $v.RecordedUtc | Should -Be '2026-10-28T06:15:15Z'
+    }
 }
 
 Describe 'compress-captures.ps1 off-site overwrite guard (#208)' {
