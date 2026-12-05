@@ -19,7 +19,7 @@ The user reasons by seat (`machine:workspace`). An aggregate by machine or by pr
 | Watch | Instrument | What triggers an action |
 |---|---|---|
 | Cron journal | each lane's own post (cron id, expression, model) on its workspace dashboard; `CronList` and the local transcripts on the coordinator's machine | a lane with no cron that should have one; two crons on one lane (split-brain); a cron still firing on a lane that announced a stop |
-| Condensations and saturation | `scripts/compaction-census.py --per-session <captures> <since> <until>` over the window since the previous cycle | a session flagged **THRASH** (at least two condensations, at least one per hour, at least 30 priced requests) or **SAT** (its floor is at least 75 % of its peak) |
+| Condensations and saturation | `scripts/compaction-census.py --per-session <captures> <since> <until>` over the window since the previous cycle (dates as `2026-12-05T16-00-00`, hyphens in the time) | a session flagged **THRASH** (at least two condensations, at least one per hour, at least 30 priced requests) or **SAT**, since #1467 (its floor is at least 75 % of its peak) |
 | Who pays | `scripts/payg-by-role.py --hours 2`, and the `[Failover] WALK` lines of the hub log | the PAYG share of a role moving up; walks landing on the PAYG rung |
 | Hub health | `/health` and the coordinator skill's checks | as in the skill |
 
@@ -66,7 +66,7 @@ A line leaves the entry when its effect is measured, for example when the restar
 
 ## User questions
 
-User questions live **only** on `global`, mutualised across lanes (user mandate of 05/12). Each lane keeps one `ASK-USER` entry there, updated on change, and an answer is marked there. Any lane can restitute everyone's open questions by reading the `ASK-USER` entries of `global`, or with the roo-extensions read-only organ `scripts/diagnostic/collect_open_user_questions.py` (run from a roo-extensions checkout). A lane's local file, if it still exists, is only a pointer.
+User questions live **only** on `global`, mutualised across lanes (the user's mandate, posted on `global` on 05/12 at 15:48Z; sources: `.claude/skills/claudish-coordinate/reference.md` § Mandats du 05/12). Each lane keeps one `ASK-USER` entry there, updated on change, and an answer is marked there. Any lane can restitute everyone's open questions by reading the `ASK-USER` entries of `global`, or with the roo-extensions read-only organ `scripts/diagnostic/collect_open_user_questions.py` (run from a roo-extensions checkout). A claudish lane's local file, if it still exists, is only a pointer. The fleet text in `~/.claude/CLAUDE.md` (§ User Arbitration, deployed from roo-extensions) still prescribes a per-machine registry: until roo-extensions updates it, this rule binds the claudish lanes only.
 
 ## Who does what
 

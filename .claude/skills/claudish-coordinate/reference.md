@@ -734,8 +734,22 @@ Le 05/12 le user a déplacé le siège coordinateur d'ai-01 vers le hub (po-2025
 
 - Cadence : `37 */6 * * *` (heure locale, user 22/11 : reculer le mur Opus ; remplace le 4 h du 19/11). Modèles successifs : Opus depuis le 13/11 vers 13:15Z (même session, modèle changé au sélecteur), Fable le 13/11 au matin (id de rôle `claude-fable[1m]`, sans version), Opus du 04/11 au 13/11. La cadence appartenait au user (arbitrage de dépense) : ne jamais la changer seul.
 - Cycle manuel du user avec un tir déjà en attente (`CronList` : prochain tir < 30 min) : `CronDelete` + `CronCreate` à l'identique retire ce tir, un cycle économisé (#445, mesure : § Phase 0).
-- Sidecar : `localhost:3002`, conteneur `claudish-sidecar`, upstream `.50` ; client `ANTHROPIC_BASE_URL` = `http://127.0.0.1:3002` (mesuré 12/10) : le sidecar portait toutes les sessions du coordinateur → recreate seulement par gate 5b. Captures du hub lues en SMB, lecture seule : `\192.168.0.50\d$\claudish-captures`.
+- Sidecar : `localhost:3002`, conteneur `claudish-sidecar`, upstream `.50` ; client `ANTHROPIC_BASE_URL` = `http://127.0.0.1:3002` (mesuré 12/10) : le sidecar portait toutes les sessions du coordinateur → recreate seulement par gate 5b. Captures du hub lues en SMB, lecture seule : `\\192.168.0.50\d$\claudish-captures`.
 - Phase 3 : jamais de leak-policy depuis les logs du sidecar (en NOMINAL, il est muet sur le trafic propre du siège) ; la source est le corpus hub ; écrire « à travers claudish », jamais « ailleurs ». Politique Opus : les 5 lanes d'ai-01 (`CoursIA`, `roo-extensions`, `2025-Epita-Intelligence-Symbolique`, `Argumentum`, `d--claudish`), plus 2 promues sans signal (`Maintenance` ai-01 ; `CoursIA-3` po-2024, `device_id8=0b9b0d8c`).
 - Burst ou mur : le code `1308` est un mur (il arme la cascade), `1302` un burst (il ne l'arme pas). Depuis #781, un `1302` fait marcher la cascade une fois ; quand les étages intermédiaires sont murés, cette marche atterrit sur l'étage PAYG (mesuré sur le hub le 05/12). Compter par la phrase du fournisseur.
 - Phase 4b : `C:\Users\MYIA\.claudish-browser\provider-consoles-reader.py` lancé détaché ; relevé valide seulement si `read` = 11 dans `readings\_pass.txt`, puis `python scripts/console-tabs.py publish`.
-- Phase 5 : registre `memory/open-questions-ledger.md` — remplacé le 05/12 par les entrées `ASK-USER` du dashboard `global` (mandat user du même jour).
+- Phase 5 : registre `memory/open-questions-ledger.md` — remplacé le 05/12 par les entrées `ASK-USER` du dashboard `global` (mandat user du même jour, voir § Mandats du 05/12).
+
+## Mandats du 05/12 — sources
+
+Les paroles du user sont en français et restent hors du dépôt. Chaque mandat est cité ici par sa source, consultable sur le siège po-2025 : le journal des paroles du user du workspace (`~/.claude/projects/d--dev-claudish/memory/user-words-journal.jsonl`, une ligne JSON par message humain, repérée par `ts` et `key`) ou le dashboard `global`.
+
+| Mandat | Source |
+|---|---|
+| Siège coordinateur déplacé d'ai-01 vers le hub (Opus) ; ai-01 passe worker et remplace son cron de coordinateur par un cron de worker ; ce siège définit le cron du coordinateur | journal, `ts` 2026-12-05T16:15:15.156Z, `key` `695c9daf` |
+| Surveillance des crons, des condensations et de la saturation de chaque lane, journal des crons, arrêt d'une lane pour passation quand la saturation est mesurée, messages de session Claude-Code en plus de `[WAKE-CLAUDE]`, relais au `global` des passations qui attendent le user et des lanes arrêtées, surveillance continue des coûts PAYG de chaque lane, le thrashing d'abord | même message (16:15:15Z) |
+| Autorisation explicite : demander à une lane d'arrêter son cron et d'organiser la passation quand la saturation est détectée, puis faire signaler au user le besoin de la redémarrer | journal, `ts` 2026-12-05T16:33:35.897Z, `key` `418dbc20` |
+| Questions au user : uniquement sur le dashboard `global`, mutualisées, chaque lane capable de restituer celles de tout le monde | post `mandate-user-user-questions-global-only-20261205T1600Z` sur le `global`, 05/12 15:48:15Z ; rappelé dans le message de 16:15:15Z |
+| Redémarrage drainé de quelques minutes sans redemander (annoncé, vérifié ; n'autorise ni un changement de cascade ni une interruption plus longue) | journal, `ts` 2026-11-15T12:32:01.707Z, `key` `d6d63549` |
+
+Le texte flotte de `~/.claude/CLAUDE.md` (§ User Arbitration, déployé depuis roo-extensions) prescrit encore un registre par machine : jusqu'à sa mise à jour côté roo-extensions, la règle « aucun registre local » ne vaut que pour les lanes claudish.

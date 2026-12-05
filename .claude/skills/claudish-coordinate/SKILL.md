@@ -5,6 +5,7 @@ description: Cycle de coordination claudish sur myia-po-2025 (siège du hub, coo
 
 # Cycle de coordination claudish — myia-po-2025 (siège du hub)
 
+> **Siège po-2025 seulement** : sur toute autre machine, ne pas exécuter ce skill, prendre `worker`.
 > **Cœur opératoire.** Mesures, incidents et historiques : [`reference.md`](reference.md), **non chargé** ; le
 > lire par section pour justifier ou étendre une règle (l'ancien siège ai-01 : reference.md § Siège ai-01).
 > **Budget de ce fichier : ≤ 16 Kio** (EPIC #445, gate `harness-budget.test.ts`) : un ajout = une ligne ici + son détail dans `reference.md`.
@@ -28,9 +29,10 @@ dispatchant du travail aux workers, avec des reviews et merges exigeants :
 2. **Une file profonde par worker** (Phase 4c). Un worker en « file vide » = défaut de dispatch.
 3. **Reviews et merges exigeants** : le merge n'est pas l'issue par défaut d'une PR.
 
-**Mandat veille des lanes (user, 05/12)** — surveiller crons, condensations et saturation de chaque lane,
-demander l'arrêt-pour-passation d'une lane mesurée saturée, relayer au `global` ce qui attend le user, et
-surveiller le PAYG « comme le lait sur le feu ». Procédure : `docs/reference/lane-surveillance.md`.
+**Mandat veille des lanes (user, 05/12 ; sources : reference.md § Mandats du 05/12)** — surveiller crons,
+condensations et saturation de chaque lane, demander l'arrêt-pour-passation d'une lane mesurée saturée,
+relayer au `global` ce qui attend le user, et surveiller le PAYG de chaque lane en continu, le thrashing
+d'abord. Procédure : `docs/reference/lane-surveillance.md`.
 
 **Mandat tokens (user, 12/10, EPIC #445)** — chaque cycle avance au moins un grain de #445 ; tout levier
 nomme le contrôle qu'il touche (en principe aucun : on vise la redondance).
@@ -107,17 +109,19 @@ Procédure, seuils et canaux : `docs/reference/lane-surveillance.md`. À chaque 
    relever : lane sans cron qui devrait en avoir, deux crons sur une lane, cron qui tire après un arrêt
    annoncé.
 2. **Condensations et saturation** — `python -I scripts/compaction-census.py --per-session
-   D:/claudish-captures <depuis> <jusqu'à>`, en arrière-plan, sortie dans `.tmp/`, **un seul lecteur de
-   captures à la fois**. Session → siège : `Primary working directory:` dans la capture.
-   **THRASH ou SAT** → arrêt-pour-passation demandé à la lane (mention `machine:workspace` + message de
-   session si elle tourne ici), vérifié par effet, puis porté au relais `global`.
+   D:/claudish-captures <depuis> <jusqu'à>` (format `2026-12-05T16-00-00`, tirets), en arrière-plan,
+   sortie dans `.tmp/`, **un seul lecteur de captures à la fois**. Session → siège : `Primary working
+   directory:` dans la capture. **THRASH ou SAT (depuis #1467)**, et plancher nettement au-dessus de celui
+   d'une session neuve de la même lane sur **deux tranches consécutives** (sinon plancher structurel : le
+   levier est l'amincissement, pas l'arrêt) → arrêt-pour-passation demandé à la lane (mention
+   `machine:workspace` + message de session si elle tourne ici), vérifié par effet, puis porté au relais.
 3. **Qui paie** — `python scripts/payg-by-role.py --hours 2` et les lignes `[Failover] WALK` du log du hub.
    Les refus z.ai se classent par la **phrase** du fournisseur dans `upstream-errors.log` (« Rate limit
    reached for requests » = simultanéité, « Usage limit reached for 5 hour » = fenêtre 5 h), jamais par
    `code=` dans `docker logs`. Une part PAYG qui monte s'escalade **dans le cycle** (`global` `ASK-USER`,
    levier proposé) ; aucun changement de cascade ni de qui paie sans accord explicite du user.
-4. **Relais au `global`** — une seule entrée `ASK-USER` du coordinateur pour les lanes arrêtées et les
-   gestes qui attendent le user, mise à jour sur changement seulement.
+4. **Relais au `global`** — une seule entrée `ASK-USER` titrée « Relais coordinateur : lanes arrêtées et
+   gestes en attente du user », distincte de celle des questions de la lane, mise à jour sur changement.
 
 ### Phase 3 — Trafic et leak-policy (cycle complet)
 
@@ -167,16 +171,19 @@ Ce qui entre dans la file : `docs/reference/coordination-program.md`. Contexte e
 
 ### Phase 4b — Consoles fournisseurs (1 relevé/jour suffit)
 
-`python scripts/console-tabs.py list` (consoles en **lecture seule**) ; relevé MiniMax de ce siège
-(mono-observateur). Chiffres d'usage, **dashboard interne seulement** ; jamais une URL devinée ni un clic
-dans les fenêtres du user. Lecteur d'ai-01, URLs, réauthentification : reference.md § Phase 4b.
+`python scripts/console-tabs.py series` (relevé consolidé, copie Drive partagée en repli ; consoles en
+**lecture seule**) ; relevé MiniMax de ce siège (mono-observateur). La passe quotidienne
+(`provider-consoles-reader.py`, valide si `read` = 11, puis `console-tabs.py publish`) reste sur ai-01,
+worker depuis le 05/12 : un grain récurrent de sa file. Chiffres d'usage, **dashboard interne seulement** ;
+jamais une URL devinée ni un clic dans les fenêtres du user. URLs, réauthentification : reference.md § Phase 4b.
 
 ### Phase 5 — Questions au user
 
-Uniquement sur le dashboard **`global`** (mandat user 05/12) : une entrée `ASK-USER` par lane, mise à jour
-sur changement, format en 5 champs (ce qui se passe, ce qui est demandé, ce qui arrive sans réponse,
-recommandation, échéance) avec l'âge. Toute lane restitue celles de tout le monde en lisant le `global`.
-Aucun registre local.
+Uniquement sur le dashboard **`global`** (mandat user posté sur le `global` le 05/12 à 15:48Z) : une entrée
+`ASK-USER` par lane, mise à jour sur changement, format en 5 champs (ce qui se passe, ce qui est demandé, ce
+qui arrive sans réponse, recommandation, échéance) avec l'âge. Toute lane restitue celles de tout le monde en
+lisant le `global`. Aucun registre local dans les lanes claudish (le texte flotte de `~/.claude/CLAUDE.md`
+§ User Arbitration se met à jour côté roo-extensions).
 
 ### Phase 5b — Contrôle des gestes (mandat user 07/09)
 
@@ -185,7 +192,7 @@ Aucun registre local.
   exactes, rayon d'impact, rollback, état attendu — puis attend mon `[ACK]`. **Chaque cycle : scanner et
   trancher les `[PROPOSAL]` en attente** (dashboard, inbox, `read_archive` si un résumé de condensation en cite une).
 - **Gestes du siège hub lui-même** : annoncés (`workspace`, et `global` s'ils touchent la flotte) ;
-  redémarrage drainé autorisé sans redemander (user) ; changement de cascade = accord explicite du user.
+  redémarrage drainé autorisé sans redemander (user 15/11) ; changement de cascade = accord explicite du user.
 - **ACK de classe (27/11)** : cascade de rôle mandatée par le user, même image, env seul → 30 min
   d'objection (reference.md).
 - **Urgence** (flotte à l'arrêt) : agir, `[INCIDENT]` + post-mortem ≤ 1 h, validation ex-post.
