@@ -21,6 +21,13 @@ Pinned here:
   6. the exit codes of `main()`: 0 (sound archive), 2 (absent archive, absent
      7z binary, absent `py7zr`, UNREADABLE archive), 3 (desynchronised stream).
 
+The three unreadable families are pinned off a MADE raise (the open is
+monkeypatched to raise each of them), not off a broken file: which family
+py7zr raises for a given broken file moved with its version (the same 6-byte
+cut answers `struct.error` on 1.1.3 and `Bad7zFile` on 1.1.4), and CI
+installs py7zr unpinned. A real broken file pins the BAND (exit 2, one line,
+no traceback); the family is pinned by the made raise.
+
 The fixture is built so that the equivalence pin is NOT vacuous:
   * the responses are stamped 2 s AFTER their requests — `pick_request` keeps
     a candidate only when `request.ts <= response.ts`, and the request's ts
@@ -48,8 +55,10 @@ import contextlib
 import importlib.util
 import io
 import json
+import lzma
 import os
 import shutil
+import struct
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -451,15 +460,49 @@ def test_sevenz_pipeline():
 
 def _run_main(argv):
     """`main(argv)` with its output captured: the exit code is the pin, the
-    rendering is not."""
+    rendering is not.
+
+    An exception that ESCAPES `main()` is what the CLI shows as a traceback,
+    so it is recorded as `code=None` with one stderr line naming it, and it
+    is never re-raised. A raise here would abort the whole function and the
+    runner would book the death under the name of whichever check came first
+    (review of `9e327870c`: the LZMAError mutant died as "exit/0 on a sound
+    archive"). A red line names its own cause."""
     out = io.StringIO()
     err = io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        code = lar.main(argv)
+        try:
+            code = lar.main(argv)
+        except Exception as exc:
+            code = None
+            # Module-qualified: `struct.error` is named "error" by its class,
+            # which reads as a typo on a red line.
+            print("Traceback (most recent call last): %s.%s: %s"
+                  % (type(exc).__module__, type(exc).__name__, exc),
+                  file=sys.stderr)
     return code, out.getvalue(), err.getvalue()
 
 
+@contextlib.contextmanager
+def _open_raises(exc_type, message):
+    """`py7zr.SevenZipFile` raises `exc_type(message)` at the open, restored
+    on exit. The module is the one `read_header` imports, so the patched
+    attribute is the one it calls."""
+    import py7zr
+    saved = py7zr.SevenZipFile
+
+    def boom(_archive, **_kwargs):
+        raise exc_type(message)
+
+    py7zr.SevenZipFile = boom
+    try:
+        yield
+    finally:
+        py7zr.SevenZipFile = saved
+
+
 def test_main_exits():
+    import py7zr
     tmp = tempfile.mkdtemp(prefix="lane-archive-exit-")
     try:
         cdir = os.path.join(tmp, "corpus")
@@ -540,13 +583,15 @@ def test_main_exits():
         # A copy cut mid-way: the sound archive, truncated.
         with open(good, "rb") as fh:
             sound = fh.read()
-        # A cut that lands in the SIGNATURE BLOCK raises a different family:
-        # py7zr reads the 6-byte signature and then wants 4 more bytes, so the
-        # open raises `struct.error` ("unpack requires a buffer of 4 bytes"),
-        # not `Bad7zFile`. It is the case the re-review reproduced on a real
-        # archive ("next header size 23 exceeds the archive size"), and the
-        # fix has to catch that family too - pinned here, or removing
-        # `struct.error` from the caught tuple would go unnoticed.
+        # A copy cut INSIDE the signature block: py7zr reads the 6-byte
+        # signature and then wants 4 more bytes. It is the case the re-review
+        # reproduced on a real archive ("next header size 23 exceeds the
+        # archive size"). WHICH family answers the cut is py7zr's business,
+        # and it moved: `struct.error` ("unpack requires a buffer of 4 bytes")
+        # on 1.1.3, `Bad7zFile` ("truncated archive: expected 4 bytes for a
+        # uint32") on 1.1.4, for the same 6 bytes. CI installs py7zr unpinned,
+        # so a real file pins the BAND here and nothing more; each family is
+        # pinned below, off a made raise.
         cut = os.path.join(tmp, "cut-signature.7z")
         with open(cut, "wb") as fh:
             fh.write(sound[:6])
@@ -555,8 +600,31 @@ def test_main_exits():
               "code=%s" % code)
         check("exit/2 on a cut inside the signature block prints no traceback",
               err.count("\n") == 1 and "Traceback" not in err, repr(err))
-        check("exit/2 on a cut inside the signature block names the family",
-              "struct.error" in err, repr(err))
+        check("exit/2 on a cut inside the signature block names a known family",
+              "Bad7zFile" in err or "struct.error" in err, repr(err))
+        seen = ("struct.error" if "struct.error" in err
+                else "Bad7zFile" if "Bad7zFile" in err else "?")
+        print("info  the signature-block cut raised %s (py7zr %s)"
+              % (seen, py7zr.__version__))
+
+        # Each family of the caught tuple, pinned WITHOUT py7zr: the open is
+        # MADE to raise, so the pin holds on every version. A family read off
+        # a real broken file is proven only on the version that raises it —
+        # on 1.1.4 nothing reaches `struct.error` through the cut above.
+        for family, raised in (
+                ("ArchiveError",
+                 (py7zr.exceptions.ArchiveError, "not a 7z file")),
+                ("struct.error",
+                 (struct.error, "unpack requires a buffer of 4 bytes")),
+                ("LZMAError",
+                 (lzma.LZMAError, "Corrupt input data"))):
+            label = "exit/2 when the open raises %s" % family
+            with _open_raises(*raised):
+                code, _out, err = _run_main(["--archive", good])
+            check(label, code == 2, "code=%s" % code)
+            check(label + " and says it in one line",
+                  err.count("\n") == 1 and "Traceback" not in err, repr(err))
+            check(label + " and names that family", family in err, repr(err))
         for share in (0.25, 0.5):
             cut = os.path.join(tmp, "cut-%s.7z" % share)
             with open(cut, "wb") as fh:
@@ -602,7 +670,7 @@ def test_main_exits():
         check("exit/3 on a desynchronised stream", code == 3, "code=%s" % code)
         check("exit/3 renders no table", "nb-coder" not in out, out[:120])
     except Exception as exc:                          # pragma: no cover
-        check("exit/0 on a sound archive", False,
+        check("exit/the fixture builds and the files are written", False,
               "%s: %s" % (type(exc).__name__, exc))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
