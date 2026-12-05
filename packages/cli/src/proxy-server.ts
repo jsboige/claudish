@@ -2530,7 +2530,11 @@ export async function createProxyServer(
             machine: machineHeader,
           }).catch(() => null);
           if (walk && !concurrencyPatienceDisabled() && isAnnotatedConcurrencyRefusal(response) && walk.stepIndex === rule.steps.length - 1) {
-            log(`[Failover] WALK ${role} withheld — concurrency refusal (code 1302), only the last rung is servable; the nominal waited instead (#1477)`, true);
+            // HTTP status on the line: 529 is the normal path (patience ran and
+            // was exhausted); 429 is the narrow race where the handler's probe
+            // saw a non-last target servable and this resolution, moments
+            // later, only the last rung — no patience ran (#1478 review §4).
+            log(`[Failover] WALK ${role} withheld — concurrency refusal (code 1302, HTTP ${response.status} on nominal ${requestedModel}), only the last rung is servable; the nominal waited instead (#1477)`, true);
             return response;
           }
           if (walk) {

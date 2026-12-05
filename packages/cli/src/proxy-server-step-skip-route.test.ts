@@ -1880,7 +1880,31 @@ describe("#679 — plan concurrency refusal skips, the usage wall stays a wall",
       expect(r.status).toBe(529);
       expect(calls.nm).toBeGreaterThan(1);
       expect(calls.s0 ?? 0).toBe(0);
-      expect(markerLog.some(l => l.includes("WALK sonnet withheld") && l.includes("#1477"))).toBe(true);
+      const withheld = markerLog.find(l => l.includes("WALK sonnet withheld") && l.includes("#1477"));
+      expect(withheld).toBeDefined();
+      // The status tells the normal path (529, patience exhausted) from the
+      // probe-versus-walk race (429, no patience ran) — #1478 review §4.
+      expect(withheld).toContain("HTTP 529");
+    } finally { setPatientBackoffTimingsForTests(null); }
+  }, 30_000);
+
+  // #1478 review §4: the #781 kill switch alone no longer restores the bare
+  // 429 when only the last rung is servable — patience (default on) owns that
+  // shape, so the client gets the annotated 529 after the wait. Mutation: make
+  // hasNonLastWalkTarget answer true ⇒ the bare 429 surfaces at once, red here.
+  test("K1477e: _1302_WALK=0 with only the last rung servable waits, then 529 — not the bare 429", async () => {
+    await spin();
+    resetFailoverForTests({ CLAUDISH_FAILOVER_SONNET: "s0-ep@fake-s0" });
+    setRoleNominalResolver(r => r === "sonnet" ? SONNET_NOMINAL : undefined);
+    process.env.CLAUDISH_FAILOVER_1302_WALK = "0";
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    try {
+      upstreamAnswer.nm = () => zai1302();
+      const r = await postMessage({ session: "k1477e" });
+      expect(r.status).toBe(529);
+      expect(r.headers.get("x-claudish-step-skip") ?? "").toContain("code=1302");
+      expect(calls.nm).toBeGreaterThan(1); // the patience retried the nominal
+      expect(calls.s0 ?? 0).toBe(0); // never walked onto the last rung
     } finally { setPatientBackoffTimingsForTests(null); }
   }, 30_000);
 
