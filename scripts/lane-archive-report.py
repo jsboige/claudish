@@ -52,6 +52,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 from collections import defaultdict
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -409,8 +410,10 @@ def read_stream(header, stream, lane_filter=None):
 
 def read_archive(archive, day=None, lane_filter=None, sevenz=None, tmpdir=None):
     """The report of one archive. Raises `RuntimeError` on a desynchronised
-    stream (the caller turns that into exit 3) and `InstrumentMissing` when a
-    dependency is absent (exit 2).
+    stream (the caller turns that into exit 3), `InstrumentMissing` when a
+    dependency is absent and `ValueError` when the archive cannot be read
+    (both exit 2), including a `7z` that exits non-zero: its exit code is
+    checked, never ignored.
 
     The member list is a scratch file: inside `tmpdir` when the caller gives
     one (the caller owns it), in a temporary directory removed here otherwise
@@ -433,16 +436,46 @@ def read_archive(archive, day=None, lane_filter=None, sevenz=None, tmpdir=None):
                 fh.write(stored + "\n")
         proc = subprocess.Popen([exe, "e", "-so", archive, "@" + listfile],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        # stderr is drained WHILE the stream is read, not after. `7z` talks on
+        # stderr as it goes (a member it cannot extract, one warning per
+        # file); once that pipe's buffer is full the child blocks on its next
+        # write, its stdout stops, and the reader waits on a stream that will
+        # never resume - both sides wait on each other. Reading stderr only
+        # after `read_stream()` returns is that deadlock. The thread is a
+        # daemon and the join is bounded: a stuck reader never hangs the run.
+        err_chunks = []
+        drain = threading.Thread(
+            target=lambda: err_chunks.append(proc.stderr.read()), daemon=True)
+        drain.start()
+        failure = None
         try:
             report = read_stream(header, proc.stdout, lane_filter)
-        finally:
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
-            err = proc.stderr.read()
-            proc.wait()
+        except BaseException as exc:      # re-raised below, after the reaping
+            failure = exc
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        proc.wait()
+        drain.join(30)
+        try:
             proc.stderr.close()
+        except OSError:
+            pass
+        err = b"".join(err_chunks)
+        # The child's exit code is a verdict of its own. A non-zero exit after
+        # a stream the reader found consistent still means the archive did not
+        # yield what its own header listed (7-Zip: 1 = warning, a member not
+        # processed; 2 = fatal): rendering that table would report a number
+        # the archive does not support. Exit 2's band - the archive could not
+        # be read - not exit 3's (a stream that ran and disagreed).
+        if proc.returncode:
+            tail = " | ".join(
+                err.decode("utf-8", "replace").strip().splitlines()[-3:]) or "no stderr"
+            raise ValueError("7z exited %d - the archive did not yield every "
+                             "member its header lists (%s)" % (proc.returncode, tail))
+        if failure is not None:
+            raise failure
     finally:
         if own_tmp:
             shutil.rmtree(tmp, ignore_errors=True)
