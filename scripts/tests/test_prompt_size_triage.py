@@ -70,9 +70,9 @@ def _out(root, *extra):
     return out.getvalue()
 
 
-def _req(root, pid, n, stamp, machine, payload):
+def _req(root, pid, n, stamp, machine, payload, workload="interactive"):
     doc = {"ts": stamp, "src": "direct", "machine": machine, "model": "claude-haiku-4-5",
-           "pid": pid, "workload": "interactive",
+           "pid": pid, "workload": workload,
            "body": {"model": "claude-haiku-4-5",
                     "messages": [{"role": "user", "content": payload}]}}
     name = f"req-{pid}-{n:04d}-{stamp.replace(':', '-')}-direct.json"
@@ -80,14 +80,15 @@ def _req(root, pid, n, stamp, machine, payload):
         json.dump(doc, f)
 
 
-def _resp(root, pid, n, end_dash, billed):
+def _resp(root, pid, n, end_dash, billed, start=None, delta=None):
     """A response capture whose usage bills `billed` prompt tokens in total."""
     fresh = billed // 10
     cache_read = billed - fresh
+    default_usage = {"input_tokens": fresh, "cache_read_input_tokens": cache_read,
+                     "cache_creation_input_tokens": 0}
     lines = [
-        {"type": "message_start",
-         "message": {"usage": {"input_tokens": fresh, "cache_read_input_tokens": cache_read}}},
-        {"type": "message_delta", "usage": {"output_tokens": 5}},
+        {"type": "message_start", "message": {"usage": default_usage if start is None else start}},
+        {"type": "message_delta", "usage": {"output_tokens": 5, **(default_usage if delta is None else delta)}},
     ]
     name = f"resp-{pid}-r{n}-{end_dash}-500Z-anthropic-replay.sse"
     with open(os.path.join(root, name), "w", encoding="utf-8", newline="\n") as f:
@@ -175,12 +176,91 @@ def test_billed_prompt_sums_the_three_input_counters():
           psd.billed_prompt({"output_tokens": 5}) == 0)
 
 
+def test_later_life_is_bounded_and_window_constant_matters():
+    with tempfile.TemporaryDirectory() as d:
+        _req(d, 1, 7, "2026-10-26T09:00:00", "syn-a", HEAVY)
+        _resp(d, 1, 7, "2026-10-26T09-31-00", 777777)
+        out = _out(d, "--with-usage")
+        check("later life is not paired", "777777" not in out and "no-response 1" in out, out)
+        original = psd.JOIN_WINDOW_S
+        try:
+            psd.JOIN_WINDOW_S = 10**9
+            out = _out(d, "--with-usage")
+            check("widened window pairs later life", "777777" in out and "no-response 0" in out, out)
+        finally:
+            psd.JOIN_WINDOW_S = original
+
+
+def test_terminal_delta_overrides_start_usage():
+    with tempfile.TemporaryDirectory() as d:
+        _req(d, 1, 7, "2026-10-26T09:00:00", "syn-a", HEAVY)
+        _resp(d, 1, 7, "2026-10-26T09-00-01", 0,
+              start={"input_tokens": 151621, "cache_read_input_tokens": 0},
+              delta={"input_tokens": 4365, "cache_read_input_tokens": 151552,
+                     "cache_creation_input_tokens": 0})
+        out = _out(d, "--with-usage")
+        check("terminal delta wins", "155917" in out and "151621" not in out, out)
+
+
+def test_per_machine_usage_and_workload_splits():
+    with tempfile.TemporaryDirectory() as d:
+        for pid, machine, value in ((1, "syn-a", 1234), (2, "syn-b", 5678)):
+            _req(d, pid, 1, "2026-10-26T09:00:00", machine, HEAVY, "cron")
+            _resp(d, pid, 1, "2026-10-26T09-00-01", value)
+            _req(d, pid, 2, "2026-10-26T09:01:00", machine, "hi")
+        out = _out(d, "--with-usage", "--per-machine")
+        for machine, value in (("syn-a", "1234"), ("syn-b", "5678")):
+            section = out.split("== " + machine + ":", 1)[1].split("==", 1)[1].split("\n==", 1)[0]
+            check(machine + " billed and unpaired", "billed p50=" in section and value in section
+                  and "no-response 1" in section, section)
+            check(machine + " split", "cron n=" in section and "intr n=" in section, section)
+
+
+def test_unpriced_is_distinct_from_no_response():
+    with tempfile.TemporaryDirectory() as d:
+        for n in range(1, 5):
+            _req(d, 1, n, "2026-10-26T09:00:00", "syn-a", HEAVY)
+        _resp(d, 1, 1, "2026-10-26T09-00-01", 1000)
+        _resp(d, 1, 2, "2026-10-26T09-00-01", 0)
+        _resp(d, 1, 3, "2026-10-26T09-00-01", 0, start={}, delta={})
+        out = _out(d, "--with-usage")
+        check("priced, unpriced and missing separated", "1000" in out and "unpriced 2, no-response 1" in out, out)
+    with tempfile.TemporaryDirectory() as d:
+        _req(d, 1, 1, "2026-10-26T09:00:00", "syn-a", HEAVY)
+        _resp(d, 1, 1, "2026-10-26T09-00-01", 0)
+        out = _out(d, "--with-usage")
+        check("all unpriced", "no priced response" in out and "unpriced 1, no-response 0" in out, out)
+
+
+def test_usage_absent_is_unpriced_never_missing():
+    """A paired response carrying no usage at all is unpriced, not 'no response'.
+
+    The fixture must be a file with NO usage line: every `_resp` writes an
+    `output_tokens` in its message_delta, which keeps the usage dict truthy and
+    makes `billed_prompt` answer 0 -- the absent-usage path would stay unpinned.
+    """
+    print("case: a response with no usage line is unpriced, never 'no response'")
+    with tempfile.TemporaryDirectory() as d:
+        _req(d, 1, 1, "2026-10-26T09:00:00", "syn-a", HEAVY)
+        name = "resp-1-r1-2026-10-26T09-00-01-500Z-anthropic-replay.sse"
+        with open(os.path.join(d, name), "w", encoding="utf-8", newline="\n") as f:
+            f.write('data: {"type":"content_block_delta","delta":{"text":"hi"}}\n\n')
+        out = _out(d, "--with-usage")
+    check("usage absent -> unpriced, not no-response",
+          "unpriced 1, no-response 0" in out and "no priced response" in out, out)
+
+
 def main():
     for t in (test_the_tok_line_is_labelled_a_triage_figure,
               test_the_join_is_the_pid_reqn_pair_never_the_ordinal_alone,
               test_a_response_ending_before_the_request_is_not_picked,
               test_without_the_flag_the_default_output_is_unchanged,
-              test_billed_prompt_sums_the_three_input_counters):
+              test_billed_prompt_sums_the_three_input_counters,
+              test_later_life_is_bounded_and_window_constant_matters,
+              test_terminal_delta_overrides_start_usage,
+              test_per_machine_usage_and_workload_splits,
+              test_unpriced_is_distinct_from_no_response,
+              test_usage_absent_is_unpriced_never_missing):
         t()
     print()
     if FAILS:

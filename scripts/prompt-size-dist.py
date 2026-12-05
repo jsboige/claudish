@@ -258,7 +258,9 @@ def billed_prompt(usage):
 def pick(resps, pid, n, req_ts):
     """First response with the same (pid, reqN) ENDING at or after the request, in window.
 
-    Never the ordinal alone: `(pid, n)` is what survives a container restart.
+    PID and reqN can both repeat after a restart (PID is 1 in each container).
+    The end-time and 30-minute bounds exclude later responses outside that window;
+    a later life within the window can still pair with the earlier request.
     """
     best = None
     for end, path in resps.get((pid, n), ()):
@@ -301,15 +303,20 @@ def report(title, vals, bpt, billed=None):
         cells.append(f"{lab}: {c} ({100 * c // n}%)")
     print("  bands ~tok: " + " · ".join(cells))
     if billed is not None:
-        paired = [(v, b) for v, b in zip(vals, billed) if b]
+        paired = [(v, b) for v, b in zip(vals, billed) if b is not None and b > 0]
+        unpriced = sum(b == 0 for b in billed)
+        no_response = sum(b is None for b in billed)
         if not paired:
-            print(f"  billed: no response paired ({n} requests)")
+            if not unpriced:
+                print(f"  billed: no response paired ({n} requests)   (unpriced 0, no-response {no_response})")
+            else:
+                print(f"  billed: no priced response   (unpriced {unpriced}, no-response {no_response})")
             return
         bt = [b for _, b in paired]
         print(
             f"  billed p50={pct(bt, 50):8d}  p90={pct(bt, 90):8d}"
             f"  p99={pct(bt, 99):8d}  max={max(bt):8d}"
-            f"   (no-response {n - len(paired)})"
+            f"   (unpriced {unpriced}, no-response {no_response})"
         )
         ratio = [v / b for v, b in paired]
         print(
@@ -404,14 +411,15 @@ def main(argv=None):
             size = len(json.dumps(body, ensure_ascii=False).encode("utf-8", "replace"))
             billed = None
             if args.with_usage:
-                # The filename carries (pid, reqN, stamp): the same key the
-                # response is filed under. No key or no response -> None, and
-                # None is counted, never replaced by the estimate.
+                # PID and reqN can repeat on restart (PID 1 in each life).
+                # End >= request and the 30-minute bound constrain the join;
+                # a later life within that window can still pair. No response
+                # is None; a paired response without usable usage is unpriced.
                 m = REQ_NAME.match(name)
                 if m:
                     rp = pick(resps, m.group(1), int(m.group(2)), m.group(3))
                     if rp:
-                        billed = billed_prompt(resp_usage(rp))
+                        billed = billed_prompt(resp_usage(rp)) or 0
             samples.append((doc.get("machine") or "?", doc.get("workload") or "?",
                             model, size, billed))
             spellings[model] += 1
