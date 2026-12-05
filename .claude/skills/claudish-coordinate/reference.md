@@ -727,3 +727,15 @@ vérifié présent **à cette heure** », jamais « cron garanti jusqu'au procha
 ## Hors périmètre
 
 Actions dans les consoles fournisseurs : le relevé est en Phase 4b, mais tout clic qui engage le compte (réinitialisation de quota, achat, changement de forfait) revient au user · arbitrages de coût et de souscription · reboots de machines tierces · bugs harness d'autres workspaces (relayer, ne pas instruire).
+
+## Siège ai-01 (jusqu'au 05/12)
+
+Le 05/12 le user a déplacé le siège coordinateur d'ai-01 vers le hub (po-2025) ; ai-01 est devenu worker. Lignes du cœur opératoire propres à ai-01, retirées de `SKILL.md` à cette date et conservées ici telles quelles :
+
+- Cadence : `37 */6 * * *` (heure locale, user 22/11 : reculer le mur Opus ; remplace le 4 h du 19/11). Modèles successifs : Opus depuis le 13/11 vers 13:15Z (même session, modèle changé au sélecteur), Fable le 13/11 au matin (id de rôle `claude-fable[1m]`, sans version), Opus du 04/11 au 13/11. La cadence appartenait au user (arbitrage de dépense) : ne jamais la changer seul.
+- Cycle manuel du user avec un tir déjà en attente (`CronList` : prochain tir < 30 min) : `CronDelete` + `CronCreate` à l'identique retire ce tir, un cycle économisé (#445, mesure : § Phase 0).
+- Sidecar : `localhost:3002`, conteneur `claudish-sidecar`, upstream `.50` ; client `ANTHROPIC_BASE_URL` = `http://127.0.0.1:3002` (mesuré 12/10) : le sidecar portait toutes les sessions du coordinateur → recreate seulement par gate 5b. Captures du hub lues en SMB, lecture seule : `\192.168.0.50\d$\claudish-captures`.
+- Phase 3 : jamais de leak-policy depuis les logs du sidecar (en NOMINAL, il est muet sur le trafic propre du siège) ; la source est le corpus hub ; écrire « à travers claudish », jamais « ailleurs ». Politique Opus : les 5 lanes d'ai-01 (`CoursIA`, `roo-extensions`, `2025-Epita-Intelligence-Symbolique`, `Argumentum`, `d--claudish`), plus 2 promues sans signal (`Maintenance` ai-01 ; `CoursIA-3` po-2024, `device_id8=0b9b0d8c`).
+- Burst ou mur : le code `1308` est un mur (il arme la cascade), `1302` un burst (il ne l'arme pas). Depuis #781, un `1302` fait marcher la cascade une fois ; quand les étages intermédiaires sont murés, cette marche atterrit sur l'étage PAYG (mesuré sur le hub le 05/12). Compter par la phrase du fournisseur.
+- Phase 4b : `C:\Users\MYIA\.claudish-browser\provider-consoles-reader.py` lancé détaché ; relevé valide seulement si `read` = 11 dans `readings\_pass.txt`, puis `python scripts/console-tabs.py publish`.
+- Phase 5 : registre `memory/open-questions-ledger.md` — remplacé le 05/12 par les entrées `ASK-USER` du dashboard `global` (mandat user du même jour).

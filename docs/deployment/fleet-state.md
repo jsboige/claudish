@@ -11,7 +11,8 @@ Rules:
   file **plus** a note on the workspace dashboard.
 - Qualifiers: `VERIFIED` (who measured, when) vs `DECLARED` (operator statement, date).
   A declaration is accepted until contradicted; the coordinator corroborates what is
-  measurable from ai-01 (`/health` of hub/relay/sidecar, sidecar logs).
+  measurable from its seat (po-2025, the hub, since 05/12: the hub's `/health`, logs and
+  corpus, the relay's `/health`).
 - The coordinator validates infra/traffic-affecting changes **ex-ante** (`[PROPOSAL]` →
   `[ACK]` on the dashboard); emergencies are validated ex-post with a post-mortem ≤ 1h.
   Post-restart/recreate proof obligations (≤ 15 min): startup line

@@ -90,8 +90,10 @@ condition de reprise est une passation incomplète, et l'agent qui reprend ne pe
 
 | Décision | Porteur | Forme |
 |---|---|---|
-| La fenêtre (heure) par machine | **mainteneur** | question au registre des questions, jamais dans le fil |
-| Le calendrier flotte, la prise en charge des crons orphelins | **coordinateur** (ai-01) | dashboard global, annoncé |
+| La fenêtre (heure) par machine | **mainteneur** | question sur le dashboard `global` (entrée `ASK-USER` de la lane), jamais dans le fil |
+| Le calendrier flotte, la prise en charge des crons orphelins | **coordinateur** (po-2025, siège du hub depuis le 05/12) | dashboard global, annoncé |
+| L'arrêt-pour-passation d'une lane mesurée saturée ou en thrashing | le **coordinateur** demande, **la lane** exécute | mention `machine:workspace` sur le dashboard `workspace`, plus un message de session Claude-Code sur la même machine (`docs/reference/lane-surveillance.md`) |
+| Le relais des lanes arrêtées qui attendent le redémarrage | **coordinateur** | une seule entrée `ASK-USER` sur le `global`, une ligne par lane |
 | La commande | **roo-extensions** | `~/.claude/commands/handover.md` (harnais global) |
 | Le fichier de passation, le cron de la lane | **la lane** | le répertoire mémoire du projet + le cron de session |
 
@@ -99,6 +101,11 @@ condition de reprise est une passation incomplète, et l'agent qui reprend ne pe
 
 Le « un seul gros job par machine, annoncé avec heures » est déjà une décision du coordinateur :
 le rendez-vous de handover l'étend, il ne la remplace pas.
+
+**L'arrêt-pour-passation ne ferme pas la session.** La lane écrit sa passation, supprime son cron
+(`CronList` vide), poste son message final avec la phrase de reprise, et ne prend plus de tâche. La
+session reste ouverte jusqu'à ce que le user la redémarre sur une conversation neuve ; le
+coordinateur la porte entre-temps dans son entrée `ASK-USER` du `global`.
 
 ## Limites connues
 

@@ -19,6 +19,7 @@ Planned-but-unimplemented work lives in `ROADMAP.md` (upstream-shaped) and `ROAD
 | Channel mode (MCP, `claude/channel`): wire rules and rendering gates, full contract | `.claude/rules/proxy-internals.md` · `docs/reference/channel-mode.md` |
 | Delegating a grain to a cloud agent or a worker — read before writing a work order or accepting its pull request | `docs/reference/delegation-protocol.md` · `.github/ISSUE_TEMPLATE/grain.md` |
 | Coordination program — objectives and the issues that carry them, consolidation, issue upkeep, what goes in a queue; read before building a queue or taking over the coordinator seat | `docs/reference/coordination-program.md` |
+| Lane surveillance (coordinator seat on the hub since 05/12) — crons, condensations, saturation, stop-for-handover, channel ladder, relay to `global` of what waits for the user | `docs/reference/lane-surveillance.md` |
 | Ops runbook — watchdog, drain/recreate, events, compaction, archive | `docs/reference/ops-scripts.md` |
 | Conversation handover on an agreed window — the command (global harness), the passation file, who owns the window | `~/.claude/commands/handover.md` (global, once deployed by roo-extensions) · `docs/reference/handover.md` |
 | Review / test / merge protocol — read before reviewing, merging or closing an issue | `docs/reference/review-protocol.md` |
