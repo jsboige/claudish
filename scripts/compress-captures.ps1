@@ -42,6 +42,17 @@
   name (measured 27->28/10: the loser died rc=2 in 93 s and the night produced
   no archive at all).
 
+  TWO PACK PRESETS (#1403): the 7z METHOD switches of a pack are chosen by the
+  RAW size of the set being packed, never by the archive's. Up to
+  -SmallSetMaxMB (default 128) of raw text takes the small preset
+  (-mx=3 -md=8m -mfb=64 -mmt=1); anything larger keeps the day preset
+  (-mx=9 -md=32m -mfb=273 -mmt=8), which was sized for a 30 GB day and spends
+  the same per-byte search on a 35 MB set. -SmallSetMaxMB 0 restores one
+  preset for every pack. Each pack writes one PRESET line to the journal, so
+  a seat's compaction.log says which preset it used and on what size. The
+  decision itself is Get-CapturePackPreset, in lib\claudish-engine.psm1;
+  the measured figures of both presets are beside the pack site.
+
 .PARAMETER CaptureDir
   Directory holding the loose req-*/resp-* capture files.
 
@@ -54,6 +65,12 @@
 .PARAMETER KeepDays
   Number of most-recent UTC days to leave loose (including today).
   1 = archive everything strictly before today (default).
+
+.PARAMETER SmallSetMaxMB
+  #1403: a set of at most this many MB (1 MB = 1 048 576 bytes) of RAW text
+  takes the small pack preset; a larger one takes the day preset. Default 128.
+  0 = off: every pack takes the day preset. A negative value is warned about
+  and read as 0 - never a failed night.
 
 .PARAMETER WhatIf
   Show what would be archived/deleted without changing anything.
@@ -156,6 +173,15 @@ param(
   # resp-*.sse may still be open (the writer holds it; CPython's open() does
   # not share FILE_SHARE_DELETE). 30 minutes per the decision.
   [int]$MinLooseAgeMinutes = 30,
+  # --- #1403: the pack preset, by the set's RAW size --------------------------
+  # Up to this many MB of raw text takes the small preset; more takes the day
+  # preset. 0 = off (one preset for every pack, as before #1403). Default 128:
+  # the largest set measured on ONE thread under the day preset was 112 MB
+  # (process CPU / wall 1.03-1.09 at 24-112 MB, 2.7-3.0 at 355-368 MB - po-2026,
+  # 05/12, 7-Zip 26.00). Under the ceiling that preset pays its per-byte search
+  # serially; nothing between 112 and 355 MB was measured. The decision is
+  # Get-CapturePackPreset.
+  [int]$SmallSetMaxMB = 128,
   # --- #1337: lane x day series ingestion (opt-in per seat) -------------------
   # The hub's lane-series store (scripts/lane-matrix.py, #118) went a month
   # stale because nothing ingested it after the night. Path of the sqlite
@@ -425,6 +451,13 @@ Log ("SEVENZIP {0} (source={1})" -f $SevenZip, $sevenZipResolved.Source)
 if (-not (Test-Path -LiteralPath $CaptureDir)) { Log "FATAL: capture dir not found: $CaptureDir"; exit 2 }
 if (-not (Test-Path -LiteralPath $ArchiveDir)) { New-Item -ItemType Directory -Path $ArchiveDir -Force | Out-Null }
 
+# #1403: a negative preset ceiling is a misconfigured seat, never a failed
+# night. Read as 0 (off), so every pack takes the proven day preset.
+if ($SmallSetMaxMB -lt 0) {
+  Log ("WARN  -SmallSetMaxMB {0} is negative -> read as 0 (the day preset for every pack)" -f $SmallSetMaxMB)
+  $SmallSetMaxMB = 0
+}
+
 # --- mode selection (#1152 c) -------------------------------------------------
 # Nightly (the default, unchanged): archive any day strictly older than
 # (todayUTC - (KeepDays-1)). Slot mode: archive the loose captures OLDER than
@@ -619,25 +652,44 @@ foreach ($day in $daysToArchive) {
 
     Push-Location $CaptureDir
     try {
-      # LZMA2, max compression, with a BOUND on dictionary and threads: an
-      # unattended nightly job must never starve the machine. Measured 06/11
-      # (jsboige/Maintenance#281): -md=128m -mmt=on reached 15.2 G of commit
-      # (99.8 % charge, pagefile pushed 80 -> 91.8 GB, machine unresponsive ~3 h,
-      # user reboot) — the "~1.5 GB" the old comment claimed was refuted by
-      # measurement (4th occurrence of the signature, first fatal one).
-      # -md=32m -mmt=8 measured on ai-01 06/11 (629 MB of real captures, 1 315
-      # files): peak private bytes 2.46 G, working set 1.83 G, ratio 91.6:1.
-      # The thread count is fixed, so the peak does not grow with the core
-      # count. That is ~6x under the incident and under the 4 G guard below,
-      # but NOT "under 1 G": re-measure before writing a smaller figure here.
-      # The cost is a lower ratio on redundancy farther apart than 32 MB,
-      # visible in the SUMMARY ratio line. Maintenance's commit-famine guard (armed 06/11,
-      # kills a claudish-captures 7z >= 4 G in famine) stays the backstop, not
-      # the fix.
+      # LZMA2, with a BOUND on dictionary and threads: an unattended nightly job
+      # must never starve the machine. Measured 06/11 (jsboige/Maintenance#281):
+      # -md=128m -mmt=on reached 15.2 G of commit (99.8 % charge, pagefile
+      # pushed 80 -> 91.8 GB, machine unresponsive ~3 h, user reboot) — the
+      # "~1.5 GB" the old comment claimed was refuted by measurement (4th
+      # occurrence of the signature, first fatal one).
+      # #1403: the METHOD switches are Get-CapturePackPreset's, chosen by this
+      # set's RAW size (never the archive's: an append is a pack of the appended
+      # bytes). Measured figures of both presets:
+      #   DAY   -mx=9 -md=32m -mfb=273 -mmt=8 (a set over -SmallSetMaxMB).
+      #     ai-01 06/11, 629 MB of real captures, 1 315 files: peak private
+      #     bytes 2.46 G, working set 1.83 G, ratio 91.6:1.
+      #     po-2026 05/12, real captures, mean of 2 runs: 24 MB 6.4 s / 303 MB /
+      #     28:1; 105 MB 29.9 s / 378 MB / 48:1; 355 MB 42.9 s / 1750 MB / 121:1.
+      #     ONE thread from 24 to 112 MB (process CPU / wall 1.03-1.09), 2.7-3.0
+      #     at 355-368 MB.
+      #   SMALL -mx=3 -md=8m -mfb=64 -mmt=1 (a set up to -SmallSetMaxMB).
+      #     Same sets, same runs: 24 MB 0.9 s / 62 MB / 21:1; 105 MB 3.2 s /
+      #     62 MB / 35:1; 355 MB 7.2 s / 62 MB / 101:1. One thread whatever the
+      #     set, so 62 MB is the whole peak.
+      # (wall / peak private bytes in MB / ratio. `scripts/capture-preset-bench.ps1`
+      # measures them again on any set.) On a set up to the ceiling the small
+      # archive is 31-41 % larger than the day one - at most 0.81 MB more on
+      # the sets measured - for a pack 7-14x faster.
+      # The thread count is fixed in both, so the peak does not grow with the
+      # core count. That is ~6x under the incident and under the 4 G guard
+      # below, but NOT "under 1 G" for the day preset: re-measure before writing
+      # a smaller figure here.
+      # The cost is a lower ratio on redundancy farther apart than the dictionary,
+      # visible in the SUMMARY ratio line. Maintenance's commit-famine guard (armed
+      # 06/11, kills a claudish-captures 7z >= 4 G in famine) stays the backstop,
+      # not the fix.
       # NB: no `--` here — 7-Zip's `--` stops @listfile parsing too, which would
       # make it treat the list as a literal filename. The archive path and the
       # @list arg are both safe (no leading `-`), so `--` is unnecessary.
-      $addRc  = Invoke-SevenZipLogged -Label ("pack {0}" -f $day) -Argv @('a', '-t7z', '-m0=lzma2', '-mx=9', '-md=32m', '-mfb=273', '-mmt=8', '-bso0', '-bsp0', $archivePath, "@$listFile")
+      $packPreset = Get-CapturePackPreset -RawBytes $rawBytes -SmallSetMaxMB $SmallSetMaxMB
+      Log ("PRESET {0}: {1} (raw {2:N1} MB, small-set ceiling {3} MB)" -f $day, $packPreset.Name, ($rawBytes/1MB), $SmallSetMaxMB)
+      $addRc  = Invoke-SevenZipLogged -Label ("pack {0}" -f $day) -Argv (@('a', '-t7z') + $packPreset.Switches + @('-bso0', '-bsp0', $archivePath, "@$listFile"))
       $testRc = Invoke-SevenZipLogged -Label ("verify {0}" -f $day) -Argv @('t', '-bso0', '-bsp0', $archivePath)
     } finally {
       Pop-Location

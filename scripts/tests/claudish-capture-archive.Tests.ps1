@@ -152,6 +152,81 @@ Describe 'compress-captures.ps1 wiring' {
             $LASTEXITCODE | Should -Be 2
         } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
     }
+
+    It 'carries no second copy of the pack switches: they live in Get-CapturePackPreset only (#1403)' {
+        $text = Get-Content -LiteralPath $script:ScriptPath -Raw
+        # Prose may name a switch; a QUOTED literal at the call site is a second
+        # copy that drifts from the module's the day someone edits one of them.
+        foreach ($literal in @("'-mx=9'", "'-md=32m'", "'-mfb=273'", "'-mmt=8'", "'-mx=3'", "'-md=8m'", "'-mfb=64'", "'-mmt=1'")) {
+            $text.IndexOf($literal) | Should -Be -1
+        }
+        $text.IndexOf('$packPreset.Switches') | Should -BeGreaterThan 0
+    }
+
+    It 'journals the preset BEFORE the pack call that applies it (#1403)' {
+        $text = Get-Content -LiteralPath $script:ScriptPath -Raw
+        $decide = $text.IndexOf('Log ("PRESET {0}')
+        $pack   = $text.IndexOf('-Label ("pack {0}" -f $day)')
+        $decide | Should -BeGreaterThan 0
+        $decide | Should -BeLessThan $pack
+    }
+}
+
+Describe 'Get-CapturePackPreset (#1403)' {
+    It 'gives a set OVER the ceiling the day preset, switch for switch (the argv before #1403)' {
+        $p = Get-CapturePackPreset -RawBytes (256MB + 1) -SmallSetMaxMB 256
+        $p.Name | Should -Be 'day'
+        @($p.Switches) | Should -Be @('-m0=lzma2', '-mx=9', '-md=32m', '-mfb=273', '-mmt=8')
+    }
+
+    It 'gives a set UNDER the ceiling the small preset (shallower search, smaller dictionary, fewer threads)' {
+        $p = Get-CapturePackPreset -RawBytes 1 -SmallSetMaxMB 256
+        $p.Name | Should -Be 'small'
+        @($p.Switches) | Should -Be @('-m0=lzma2', '-mx=3', '-md=8m', '-mfb=64', '-mmt=1')
+    }
+
+    It 'gives the boundary to the small preset, and reads the ceiling in 1 048 576-byte MB - the journal MB' {
+        # 1 000 000 bytes is "under 1 MB" under either reading. 1 048 576 is
+        # exactly 1 MiB and 1 048 577 is over it: a decimal reading calls both small.
+        (Get-CapturePackPreset -RawBytes 1048576 -SmallSetMaxMB 1).Name | Should -Be 'small'
+        (Get-CapturePackPreset -RawBytes 1048577 -SmallSetMaxMB 1).Name | Should -Be 'day'
+    }
+
+    It 'ceiling 0 = off: every pack takes the day preset, a one-byte set included' {
+        (Get-CapturePackPreset -RawBytes 1 -SmallSetMaxMB 0).Name | Should -Be 'day'
+    }
+
+    It 'ceiling 0 = off even for an EMPTY set: 0 bytes is the one size the comparison alone would read small' {
+        # Without the -gt 0 guard: 0 <= 0 * 1MB is true, so a day of zero-byte
+        # files would take the small preset on a seat that switched it off.
+        (Get-CapturePackPreset -RawBytes 0 -SmallSetMaxMB 0).Name | Should -Be 'day'
+        # ...while an ARMED ceiling does take it: 0 is under any positive ceiling.
+        (Get-CapturePackPreset -RawBytes 0 -SmallSetMaxMB 128).Name | Should -Be 'small'
+    }
+
+    It 'keys on RAW bytes only: two small sets of different sizes get the same switches' {
+        $a = (Get-CapturePackPreset -RawBytes 1 -SmallSetMaxMB 256).Switches -join ' '
+        $b = (Get-CapturePackPreset -RawBytes (256 * 1MB) -SmallSetMaxMB 256).Switches -join ' '
+        $a | Should -Be $b
+    }
+
+    It 'concatenates into the argv as the caller builds it (an array, never a joined string)' {
+        $p = Get-CapturePackPreset -RawBytes 1 -SmallSetMaxMB 256
+        (@('a', '-t7z') + $p.Switches + @('-bso0')) | Should -Be @('a', '-t7z', '-m0=lzma2', '-mx=3', '-md=8m', '-mfb=64', '-mmt=1', '-bso0')
+    }
+
+    It 'refuses a negative ceiling (a caller bug, not an off switch)' {
+        { Get-CapturePackPreset -RawBytes 1 -SmallSetMaxMB -1 } | Should -Throw
+    }
+
+    It 'refuses a negative raw size' {
+        { Get-CapturePackPreset -RawBytes -1 -SmallSetMaxMB 256 } | Should -Throw
+    }
+
+    It 'takes both numbers as MANDATORY (no silent default ceiling)' {
+        { Get-CapturePackPreset -SmallSetMaxMB 256 } | Should -Throw
+        { Get-CapturePackPreset -RawBytes 1 }      | Should -Throw
+    }
 }
 
 Describe 'Get-SevenZipCandidates' {
@@ -1841,5 +1916,145 @@ exit /b 0
         # so an end-to-end night cannot pin it without simulating a missing copy.
         @([regex]::Matches($text, 'Update-ShaManifest')).Count | Should -Be 2
         @([regex]::Matches($text, "-Extra @\{ source = 'deposit' \}")).Count | Should -Be 2
+    }
+}
+
+Describe 'compress-captures.ps1 pack preset by set size (#1403) -- end to end' {
+    BeforeAll {
+        # The #208 guard's fake 7z minus what no test here needs (the listfile
+        # read, the sleep): `a` writes a 6-byte archive, `t` answers from
+        # existence. The switches under test never reach the fake. What is
+        # pinned is the JOURNAL the script writes before the call - which is
+        # what a seat's compaction.log carries.
+        $script:PresetFakeDir = New-Item -ItemType Directory -Path (Join-Path ([System.IO.Path]::GetTempPath()) ("cc-preset-" + [guid]::NewGuid().ToString('N')))
+        $script:PresetFake7z = Join-Path $script:PresetFakeDir 'fake7z.cmd'
+        $fakeBody = @(
+            '@echo off'
+            'setlocal'
+            'set "MODE=%~1"'
+            'set "TARGET="'
+            'for %%F in (%*) do if /i "%%~xF"==".7z" set "TARGET=%%~fF"'
+            'if /i "%MODE%"=="a" goto add'
+            'if /i "%MODE%"=="t" goto test'
+            'exit /b 1'
+            ':add'
+            'if not defined TARGET exit /b 1'
+            'echo fake> "%TARGET%"'
+            'exit /b 0'
+            ':test'
+            'if not defined TARGET exit /b 2'
+            'if not exist "%TARGET%" exit /b 2'
+            'exit /b 0'
+            ''
+        ) -join "`r`n"
+        [System.IO.File]::WriteAllText($script:PresetFake7z, $fakeBody, (New-Object System.Text.ASCIIEncoding))
+
+        # ONE run of the REAL script under the CURRENT interpreter, with ONE
+        # loose capture of $Bytes for yesterday, and no off-site directory.
+        # Answers the capture day, the exit code, the journal lines (empty when
+        # -WhatIf suppressed every write, the file included) and the number of
+        # archives left behind.
+        function Invoke-PresetRun {
+            param([int]$Bytes, [string[]]$ExtraArgs = @())
+            $tmp = New-Item -ItemType Directory -Path (Join-Path ([System.IO.Path]::GetTempPath()) ("cc-preset-run-" + [guid]::NewGuid().ToString('N')))
+            try {
+                $cap  = Join-Path $tmp 'captures'
+                $arch = Join-Path $tmp 'arch'
+                New-Item -ItemType Directory -Force -Path $cap, $arch | Out-Null
+                $day = (Get-Date).ToUniversalTime().Date.AddDays(-1).ToString('yyyy-MM-dd')
+                [System.IO.File]::WriteAllBytes((Join-Path $cap "req-1-1-$($day)T00-00-00-000Z-preset.json"), (New-Object byte[] $Bytes))
+                # The child writes to stderr on some paths; under EAP='Stop' 5.1
+                # promotes the first redirected line to a terminating error
+                # (#1096/#1103 motif). 'Continue' keeps the child's stderr data.
+                $prevEap = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                try {
+                    $runArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script:ScriptPath,
+                                 '-CaptureDir', $cap, '-ArchiveDir', $arch, '-MachineTag', 'pintest',
+                                 '-KeepDays', '1', '-ShaCheckCount', '0', '-SevenZip', $script:PresetFake7z,
+                                 '-ProgressHeartbeatSec', '0') + $ExtraArgs
+                    & (Get-Process -Id $PID).Path @runArgs *> $null
+                    $rc = $LASTEXITCODE
+                } finally { $ErrorActionPreference = $prevEap }
+                $lines = @()
+                $journal = Join-Path $cap 'compaction.log'
+                if (Test-Path -LiteralPath $journal) { $lines = @(Get-Content -LiteralPath $journal) }
+                $archives = @(Get-ChildItem -LiteralPath $arch -Filter '*.7z' -File -ErrorAction SilentlyContinue).Count
+                return [pscustomobject]@{ Day = $day; Rc = $rc; Log = $lines; Archives = $archives }
+            } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+
+        # The journal lines that match a pattern, with their position. Never
+        # `$lines | Should -Match`: on a collection that asserts EVERY element,
+        # and the NAMESPACE line fails it each time.
+        function Get-JournalLine {
+            param([string[]]$Lines, [string]$Pattern)
+            $hits = @()
+            for ($i = 0; $i -lt $Lines.Count; $i++) {
+                if ($Lines[$i] -match $Pattern) { $hits += [pscustomobject]@{ Index = $i; Line = $Lines[$i] } }
+            }
+            return ,$hits
+        }
+    }
+    AfterAll {
+        Remove-Item -Recurse -Force $script:PresetFakeDir -ErrorAction SilentlyContinue
+    }
+
+    It 'a set under the default ceiling takes the SMALL preset, journaled before the call that applies it' {
+        $r = Invoke-PresetRun -Bytes 200
+        $r.Rc | Should -Be 0
+        $r.Archives | Should -Be 1
+        $preset = Get-JournalLine $r.Log ("PRESET {0}: small \(raw [\d,.]+ MB, small-set ceiling 128 MB\)" -f $r.Day)
+        $pack   = Get-JournalLine $r.Log ("PROGRESS pack {0}: 7z a -t7z -m0=lzma2 -mx=3 -md=8m -mfb=64 -mmt=1 -bso0 -bsp0 .+ @" -f $r.Day)
+        $ok     = Get-JournalLine $r.Log ("OK +{0}:" -f $r.Day)
+        $preset.Count | Should -Be 1
+        $pack.Count   | Should -Be 1
+        $ok.Count     | Should -Be 1
+        $preset[0].Index | Should -BeLessThan $pack[0].Index
+        $pack[0].Index   | Should -BeLessThan $ok[0].Index
+    }
+
+    It '-SmallSetMaxMB 0 restores ONE preset for every pack: the argv before #1403, verbatim' {
+        $r = Invoke-PresetRun -Bytes 200 -ExtraArgs @('-SmallSetMaxMB', '0')
+        $r.Rc | Should -Be 0
+        $r.Archives | Should -Be 1
+        (Get-JournalLine $r.Log ("PRESET {0}: day \(raw [\d,.]+ MB, small-set ceiling 0 MB\)" -f $r.Day)).Count | Should -Be 1
+        (Get-JournalLine $r.Log ("PROGRESS pack {0}: 7z a -t7z -m0=lzma2 -mx=9 -md=32m -mfb=273 -mmt=8 -bso0 -bsp0 .+ @" -f $r.Day)).Count | Should -Be 1
+        (Get-JournalLine $r.Log '-mx=3 ').Count | Should -Be 0
+    }
+
+    It '-SmallSetMaxMB 0 keeps an EMPTY set on the day preset too (off is off at 0 bytes)' {
+        $r = Invoke-PresetRun -Bytes 0 -ExtraArgs @('-SmallSetMaxMB', '0')
+        $r.Rc | Should -Be 0
+        $r.Archives | Should -Be 1
+        (Get-JournalLine $r.Log ("PRESET {0}: day \(raw [\d,.]+ MB, small-set ceiling 0 MB\)" -f $r.Day)).Count | Should -Be 1
+        (Get-JournalLine $r.Log '7z a -t7z -m0=lzma2 -mx=9 -md=32m -mfb=273 -mmt=8 ').Count | Should -Be 1
+    }
+
+    It 'reads the ceiling on the REAL size of the set: 1 MB exactly is small, one byte more is day' {
+        $under = Invoke-PresetRun -Bytes 1048576 -ExtraArgs @('-SmallSetMaxMB', '1')
+        $over  = Invoke-PresetRun -Bytes 1048577 -ExtraArgs @('-SmallSetMaxMB', '1')
+        $under.Rc | Should -Be 0
+        $over.Rc  | Should -Be 0
+        (Get-JournalLine $under.Log ("PRESET {0}: small \(raw [\d,.]+ MB, small-set ceiling 1 MB\)" -f $under.Day)).Count | Should -Be 1
+        (Get-JournalLine $under.Log '7z a -t7z -m0=lzma2 -mx=3 -md=8m -mfb=64 -mmt=1 ').Count | Should -Be 1
+        (Get-JournalLine $over.Log ("PRESET {0}: day \(raw [\d,.]+ MB, small-set ceiling 1 MB\)" -f $over.Day)).Count | Should -Be 1
+        (Get-JournalLine $over.Log '7z a -t7z -m0=lzma2 -mx=9 -md=32m -mfb=273 -mmt=8 ').Count | Should -Be 1
+    }
+
+    It 'a NEGATIVE ceiling is a WARN read as 0 - the night still completes on the day preset' {
+        $r = Invoke-PresetRun -Bytes 200 -ExtraArgs @('-SmallSetMaxMB', '-1')
+        $r.Rc | Should -Be 0
+        $r.Archives | Should -Be 1
+        (Get-JournalLine $r.Log 'WARN +-SmallSetMaxMB -1 is negative -> read as 0 \(the day preset for every pack\)').Count | Should -Be 1
+        (Get-JournalLine $r.Log ("PRESET {0}: day \(raw [\d,.]+ MB, small-set ceiling 0 MB\)" -f $r.Day)).Count | Should -Be 1
+        (Get-JournalLine $r.Log 'END \(errors=0\)').Count | Should -Be 1
+    }
+
+    It '-WhatIf journals no PRESET line and leaves no archive: a dry run must not read as a pack' {
+        $r = Invoke-PresetRun -Bytes 200 -ExtraArgs @('-WhatIf')
+        (Get-JournalLine $r.Log 'PRESET').Count | Should -Be 0
+        (Get-JournalLine $r.Log 'PROGRESS pack').Count | Should -Be 0
+        $r.Archives | Should -Be 0
     }
 }
