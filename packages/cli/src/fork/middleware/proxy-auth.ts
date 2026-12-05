@@ -20,8 +20,10 @@ import {
   acquireInboundSlot,
   inboundInFlight,
   inboundModelAllowed,
+  isAllowlistedExplicitPin,
   matchesInboundKey,
   markInboundKey,
+  markInboundModelPin,
   releaseInboundSlot,
   type InboundKeyEntry,
 } from "../../handlers/shared/inbound-keys.js";
@@ -114,6 +116,17 @@ export function createProxyAuthMiddleware(
             ),
             403
           );
+        }
+        // #1427 — the allowlist IS the operator's decision about the model this
+        // consumer may reach. When the client asked for the explicit
+        // `provider@model` the allowlist names exactly, the routing core must
+        // serve THAT id: the role mapping (`modelMap[role]`) and the role's
+        // config-arm are decisions about a ROLE, and this key already decided
+        // about the MODEL. Marked HERE — the scoped entry, the client-sent
+        // model and the allowlist verdict are all in hand at this one site;
+        // the routing core reads the mark, never the key's name.
+        if (isAllowlistedExplicitPin(scoped, model)) {
+          markInboundModelPin(c.req.raw, model);
         }
         // Per-key in-flight cap (ASK FROGNANO-ACCESS): acquired BEFORE the
         // handler does any work. Wording deliberately avoids every word
