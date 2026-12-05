@@ -265,6 +265,50 @@ Describe 'Get-OffsiteWriteVerdict' {
         (Get-OffsiteWriteVerdict -DestExists $true -DestBytes 0 -LocalBytes 0).Action |
             Should -Be 'idempotent'
     }
+    It 'the OWN-DEPOSIT refusal (#1402) names this seat and its deposit time, never a foreign producer' {
+        $v = Get-OffsiteWriteVerdict -DestExists $true -DestBytes 42 -LocalBytes 6 `
+                -DestIsOwnDeposit $true -DepositRecordedUtc '2026-10-28T06:15:15Z'
+        $v.Action | Should -Be 'refuse'
+        $v.Reason | Should -Match "THIS seat's own deposit"
+        $v.Reason | Should -Match '42 bytes'
+        $v.Reason | Should -Match '6 bytes'
+        $v.Reason | Should -Match '2026-10-28T06:15:15Z'
+        $v.Reason | Should -Not -Match 'another producer'
+    }
+}
+
+Describe 'Test-OffsiteOwnDeposit (#1402)' {
+    BeforeAll {
+        $script:OwnEntries = @{
+            'captures-2026-10-27.7z' = [pscustomobject]@{ archive = 'captures-2026-10-27.7z'; sha256 = 'AB'; bytes = 131705615; recorded = '2026-10-28T06:15:15Z' }
+            'captures-2026-10-30.7z' = [pscustomobject]@{ archive = 'captures-2026-10-30.7z'; sha256 = 'CD'; bytes = '900123402'; recorded = '' }
+            'captures-broken.7z'     = [pscustomobject]@{ archive = 'captures-broken.7z'; sha256 = 'EF'; bytes = 'not-a-number'; recorded = '' }
+        }
+    }
+    It 'proves own when the record sits at the destination size, and carries the deposit time' {
+        $v = Test-OffsiteOwnDeposit -Entries $script:OwnEntries -Archive 'captures-2026-10-27.7z' -DestBytes 131705615
+        $v.IsOwn | Should -BeTrue
+        $v.RecordedUtc | Should -Be '2026-10-28T06:15:15Z'
+    }
+    It 'reads a JSON string byte count as a number (ConvertFrom-Json yields strings for large ints)' {
+        (Test-OffsiteOwnDeposit -Entries $script:OwnEntries -Archive 'captures-2026-10-30.7z' -DestBytes 900123402).IsOwn |
+            Should -BeTrue
+    }
+    It 'answers NOT own with no record for the name - the #208 cause stays available' {
+        (Test-OffsiteOwnDeposit -Entries $script:OwnEntries -Archive 'captures-2026-11-30.7z' -DestBytes 10).IsOwn |
+            Should -BeFalse
+    }
+    It 'answers NOT own when the record is at ANOTHER size (a foreign name is never claimed as own)' {
+        (Test-OffsiteOwnDeposit -Entries $script:OwnEntries -Archive 'captures-2026-10-27.7z' -DestBytes 131705616).IsOwn |
+            Should -BeFalse
+    }
+    It 'answers NOT own on a malformed byte count, never throws' {
+        (Test-OffsiteOwnDeposit -Entries $script:OwnEntries -Archive 'captures-broken.7z' -DestBytes 5).IsOwn |
+            Should -BeFalse
+    }
+    It 'answers NOT own on an empty manifest (first run after the change)' {
+        (Test-OffsiteOwnDeposit -Entries @{} -Archive 'x.7z' -DestBytes 5).IsOwn | Should -BeFalse
+    }
 }
 
 Describe 'compress-captures.ps1 off-site overwrite guard (#208)' {
@@ -419,6 +463,67 @@ exit /b 0
         } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
     }
 
+    It '(#1402) the re-upload refusal names THIS seat''s own earlier deposit when the sha manifest vouches for the destination' {
+        # Hub, 03->04/12: four nights logged "another producer owns this name" on
+        # destinations the seat's own manifest had recorded at exactly that size
+        # (the local canonical had been appended to after deposit, pre-#1355).
+        # The refusal was right; the cause it named sent an operator after a
+        # foreign writer that did not exist. Mutation: drop the manifest record
+        # below -> the line falls back to "another producer" and this goes red.
+        $tmp = New-GuardSandbox
+        try {
+            $cap = Join-Path $tmp 'cap'; $gd = Join-Path $tmp 'gd'
+            $null = Add-LooseCapture -CaptureDir $cap -DaysBack 1      # today's work: uploads normally
+            $oldDay = (Get-Date).ToUniversalTime().Date.AddDays(-2).ToString('yyyy-MM-dd')
+            [System.IO.File]::WriteAllText((Join-Path $cap "archive\captures-$($oldDay)-testbox.7z"), ('y' * 30))
+            [System.IO.File]::WriteAllText((Join-Path $gd "captures-$($oldDay)-testbox.7z"), ('z' * 7))
+            # The seat's own #389 deposit record, at the destination's 7 bytes.
+            $rec = '{"archive":"captures-' + $oldDay + '-testbox.7z","sha256":"ABCDEF01","bytes":7,"recorded":"2026-11-01T02:56:25Z"}'
+            [System.IO.File]::WriteAllText((Join-Path $gd 'captures-sha256-testbox.jsonl'), $rec + "`n")
+            Invoke-CompactionRun -CaptureDir $cap -GDriveDir $gd
+            $log = Get-Content (Join-Path $cap 'compaction.log') -Raw
+            $LASTEXITCODE | Should -BeGreaterThan 0              # still an error: the action did not change
+            $log | Should -Match "REFUSE captures-$($oldDay)-testbox"
+            $log | Should -Match "THIS seat's own deposit"
+            $log | Should -Match 'dest 7 bytes vs this run 30 bytes'
+            $log | Should -Match '2026-11-01T02:56:25Z'
+            $log | Should -Not -Match 'another producer'
+            (Get-Item -LiteralPath (Join-Path $gd "captures-$($oldDay)-testbox.7z")).Length | Should -Be 7   # untouched
+            Get-Item (Join-Path $cap "archive\captures-$($oldDay)-testbox.7z") | Should -Not -BeNullOrEmpty
+        } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    It '(#1402) an own deposit never reaches a refusal in the compress loop: #1355 sends the loose files to a fresh part' {
+        # Reachability, measured 05/12: at this site a manifest record at the
+        # destination's size makes $ownCopy true BEFORE the pack, so the loose
+        # files are rebased onto a fresh day part and the #208 guard never sees
+        # the canonical. The four hub nights that said "another producer owns
+        # this name" came from the re-upload pass (the test above) - the only
+        # site where the own-deposit wording is reachable.
+        # Mutation: make the LATE branch ignore an own copy -> the canonical is
+        # appended to, the guard refuses with the #208 wording, and this is red.
+        $tmp = New-GuardSandbox
+        try {
+            $cap = Join-Path $tmp 'cap'; $gd = Join-Path $tmp 'gd'
+            $day  = Add-LooseCapture -CaptureDir $cap -DaysBack 1
+            $dest = Join-Path $gd "captures-$($day)-testbox.7z"
+            [System.IO.File]::WriteAllText($dest, ('x' * 42))   # this seat's own deposit: 42 bytes, manifest-recorded
+            $sha = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash   # a real hash: no drift noise
+            $rec = '{"archive":"captures-' + $day + '-testbox.7z","sha256":"' + $sha + '","bytes":42,"recorded":"2026-11-01T02:56:25Z"}'
+            [System.IO.File]::WriteAllText((Join-Path $gd 'captures-sha256-testbox.jsonl'), $rec + "`n")
+            Invoke-CompactionRun -CaptureDir $cap -GDriveDir $gd
+            $log = Get-Content (Join-Path $cap 'compaction.log') -Raw
+            $LASTEXITCODE | Should -Be 0                       # nothing refused: the day shipped, in a part
+            $log | Should -Match "LATE $($day): captures-$($day)-testbox.7z already off-site -> 1 file\(s\) go to a fresh part captures-$($day)-p\d{4}-testbox\.7z"
+            $log | Should -Not -Match 'REFUSE'
+            $log | Should -Not -Match 'another producer'
+            (Get-Item -LiteralPath $dest).Length | Should -Be 42    # the deposited canonical is never touched
+            @(Get-ChildItem -LiteralPath $gd -Filter "captures-$($day)-p????-testbox.7z").Count | Should -Be 1   # shipped off-site as a fresh part
+            $log | Should -Match "GDRIVE $($day): uploaded"
+            Test-Path (Join-Path $cap "req-1-1-$($day)T00-00-00.json") | Should -BeFalse   # purged after the CONFIRMED copy
+        } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
     It 'wiring: the verdict is consulted BEFORE the Copy-Item at BOTH write sites' {
         $text = Get-Content -LiteralPath $script:ScriptPath -Raw
         @([regex]::Matches($text, 'Get-OffsiteWriteVerdict')).Count | Should -Be 2
@@ -432,6 +537,20 @@ exit /b 0
         $v2 | Should -BeGreaterThan 0
         $c2 | Should -BeGreaterThan 0
         $v2 | Should -BeLessThan $c2
+    }
+
+    It 'wiring (#1402): the re-upload pass - the only reachable site - consults the sha manifest BEFORE wording the verdict' {
+        # The compress loop does NOT carry the own-deposit wording: #1355 rebases
+        # an own deposit onto a fresh day part before its guard runs (test
+        # above), so a second call site there would be unreachable dead code.
+        $text = Get-Content -LiteralPath $script:ScriptPath -Raw
+        @([regex]::Matches($text, 'Test-OffsiteOwnDeposit')).Count | Should -Be 1
+        @([regex]::Matches($text, '-DestIsOwnDeposit')).Count | Should -Be 1
+        $v1 = $text.IndexOf('Get-OffsiteWriteVerdict')            # the compress loop's verdict
+        $o1 = $text.IndexOf('Test-OffsiteOwnDeposit')
+        $v2 = $text.IndexOf('Get-OffsiteWriteVerdict', $v1 + 1)   # the re-upload pass's verdict
+        $o1 | Should -BeGreaterThan $v1
+        $o1 | Should -BeLessThan $v2
     }
 
     It 'AC3 wiring: the purge still requires an exact destination size match before any local delete' {
@@ -1682,12 +1801,13 @@ exit /b 0
 
     It 'wiring: the sha-deposit consult (Get-ShaManifestPath) exists at every site that needs it' {
         $text = Get-Content -LiteralPath $script:ScriptPath -Raw
-        # 2 deposits (fresh + re-upload) + 3 readers: the nightly re-check, the
-        # #418 quarantine purge (deposit record as its proof), and the #1355
+        # 2 deposits (fresh + re-upload) + 4 readers: the nightly re-check, the
+        # #418 quarantine purge (deposit record as its proof), the #1355
         # late-file routing (the deposit record is what proves an off-site copy
         # is THIS archive's own, so the late file gets a fresh part instead of
-        # a REFUSE against our own upload).
-        @([regex]::Matches($text, 'Get-ShaManifestPath')).Count | Should -Be 5
+        # a REFUSE against our own upload), and the #1402 own-deposit consult at
+        # the re-upload pass (the record decides the CAUSE a size refusal names).
+        @([regex]::Matches($text, 'Get-ShaManifestPath')).Count | Should -Be 6
     }
 
     It 'wiring: BOTH deposit sites declare source=deposit (#872)' {
