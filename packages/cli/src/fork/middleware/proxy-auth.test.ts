@@ -260,6 +260,158 @@ describe("proxy-auth middleware — relayed requests (#1445)", () => {
   });
 });
 
+// ── #1445 review — two different scoped keys ────────────────────────────────
+// A scope can only NARROW what a request reaches. Taking the first scoped hit
+// in carrier order let the WIDER key win by header choice (wide in an earlier
+// carrier: served on the wide allowlist; narrow first: a refusal that named
+// the wrong key). Two different scoped keys presented together are refused,
+// whichever carriers they ride. One pin per ordered carrier pair — the pairs
+// are the point: no carrier is privileged over another.
+describe("proxy-auth middleware — two different scoped keys are refused (#1445)", () => {
+  const fleetKeys = ["fleet-key"];
+  const narrow: InboundKeyEntry = {
+    name: "narrow",
+    key: "narrow-secret",
+    allowModels: ["swift-1.5-27b"],
+  };
+  const wide: InboundKeyEntry = {
+    name: "wide",
+    key: "wide-secret",
+    allowModels: ["swift-1.5-27b", "glm-5.3"],
+  };
+  const scoped = [narrow, wide];
+  const carriers: [string, (key: string) => string][] = [
+    ["x-proxy-key", (key) => key],
+    ["x-api-key", (key) => key],
+    ["authorization", (key) => `Bearer ${key}`],
+    ["x-claudish-consumer-key", (key) => key],
+  ];
+
+  /** The refusal, checked once: status, type, both NAMES, never a value, no quota-class word. */
+  async function expectConflict(res: Response): Promise<void> {
+    expect(res.status).toBe(403);
+    const body = (await res.json()) as { error: { type: string; message: string } };
+    expect(body.error.type).toBe("permission_error");
+    expect(body.error.message).toContain("conflicting keys");
+    expect(body.error.message).toContain("narrow");
+    expect(body.error.message).toContain("wide");
+    expect(body.error.message).not.toContain("narrow-secret");
+    expect(body.error.message).not.toContain("wide-secret");
+    // Same doctrine as the #400 refusal: pinned against the real predicate.
+    expect(isQuotaExhaustion(res.status, body.error.message)).toBe(false);
+  }
+
+  for (const [carrierA, wrapA] of carriers) {
+    for (const [carrierB, wrapB] of carriers) {
+      if (carrierA === carrierB) continue;
+
+      it(`${carrierA} (narrow) + ${carrierB} (wide): refused on every model`, async () => {
+        const app = buildApp(fleetKeys, scoped);
+        const headers = { [carrierA]: wrapA("narrow-secret"), [carrierB]: wrapB("wide-secret") };
+        // A model BOTH keys allow: before the rule, the carrier order alone
+        // decided which key served (the wide one when it came first).
+        await expectConflict(await post(app, headers, "swift-1.5-27b"));
+        // A model only the wide key allows: before the rule, the refusal named
+        // whichever key came first instead of naming the conflict.
+        await expectConflict(await post(app, headers, "glm-5.3"));
+        // The reversed roles refuse too — the rule reads keys, not an order.
+        await expectConflict(
+          await post(app, { [carrierA]: wrapA("wide-secret"), [carrierB]: wrapB("narrow-secret") }, "swift-1.5-27b")
+        );
+      });
+    }
+  }
+
+  it("the SAME key in two carriers is one credential — served on its own scope, attributed once", async () => {
+    const app = new Hono();
+    app.use("/v1/*", createProxyAuthMiddleware(fleetKeys, scoped));
+    const seen: (string | undefined)[] = [];
+    app.post("/v1/messages", (c) => {
+      seen.push(inboundKeyFor(c.req.raw));
+      return c.json({ ok: true });
+    });
+    const headers = {
+      "x-proxy-key": "narrow-secret",
+      "x-api-key": "narrow-secret",
+      authorization: "Bearer narrow-secret",
+      "x-claudish-consumer-key": "narrow-secret",
+    };
+    expect((await post(app, headers, "swift-1.5-27b")).status).toBe(200);
+    expect(seen).toEqual(["narrow"]);
+    // And still only its own scope.
+    expect((await post(app, headers, "glm-5.3")).status).toBe(403);
+  });
+
+  it("credentials that are NOT scoped keys beside a scoped one are not a conflict (the relayed shape)", async () => {
+    const app = buildApp(fleetKeys, scoped);
+    // Cluster key, a stranger and a foreign bearer: none is a second scope.
+    const headers = {
+      "x-proxy-key": "fleet-key",
+      "x-api-key": "someone-elses",
+      authorization: "Bearer sk-ant-oat-ai01",
+      "x-claudish-consumer-key": "narrow-secret",
+    };
+    expect((await post(app, headers, "swift-1.5-27b")).status).toBe(200);
+    expect((await post(app, headers, "glm-5.3")).status).toBe(403);
+  });
+
+  it("the relay's list form (two carried values in the consumer header) is read as two credentials", async () => {
+    const app = buildApp(fleetKeys, scoped);
+    await expectConflict(
+      await post(app, { "x-proxy-key": "fleet-key", "x-claudish-consumer-key": "narrow-secret,wide-secret" }, "swift-1.5-27b")
+    );
+    // One carried value beside a scoped authorization: two keys, same refusal.
+    await expectConflict(
+      await post(app, { authorization: "Bearer narrow-secret", "x-claudish-consumer-key": "wide-secret" }, "swift-1.5-27b")
+    );
+  });
+
+  it("a key whose value contains a comma still authenticates — alone and inside a carried list", async () => {
+    // A key value is an opaque string. The consumer header is an HTTP list
+    // once the relay carries two values, so a naive split would cut such a
+    // key in two and serve the request on the fleet lane (the scope lost).
+    const comma: InboundKeyEntry = { name: "comma", key: "part-a,part-b", allowModels: ["swift-1.5-27b"] };
+    const app = buildApp(fleetKeys, [comma]);
+    // Alone, in the three single-value carriers.
+    const singleCarriers: Record<string, string>[] = [
+      { "x-api-key": "part-a,part-b" },
+      { "x-proxy-key": "part-a,part-b" },
+      { authorization: "Bearer part-a,part-b" },
+      { "x-claudish-consumer-key": "part-a,part-b" },
+    ];
+    for (const headers of singleCarriers) {
+      expect((await post(app, headers, "swift-1.5-27b")).status).toBe(200);
+      const refused = await post(app, headers, "glm-5.3");
+      expect(refused.status).toBe(403); // its scope, not the fleet's
+      const body = (await refused.json()) as { error: { message: string } };
+      expect(body.error.message).toContain("'comma'");
+    }
+    // Inside a list the relay built with a second, non-scoped carried value —
+    // on either side of it.
+    for (const list of ["part-a,part-b,sk-ant-other", "sk-ant-other,part-a,part-b"]) {
+      expect((await post(app, { "x-claudish-consumer-key": list }, "swift-1.5-27b")).status).toBe(200);
+      expect((await post(app, { "x-claudish-consumer-key": list }, "glm-5.3")).status).toBe(403);
+    }
+  });
+
+  it("a refused conflict is not admitted: the scoped slot is not taken", async () => {
+    // The conflict returns before the per-key cap is acquired, so nothing is
+    // held for a request that was never served (a leak would bench the key).
+    // Counter names are unique to this test: the counters are module-level
+    // process state shared with the other blocks of this file.
+    const capped: InboundKeyEntry[] = [
+      { name: "capped-narrow", key: "narrow-secret", allowModels: ["swift-1.5-27b"], maxConcurrency: 1 },
+      { name: "capped-wide", key: "wide-secret", allowModels: ["swift-1.5-27b"], maxConcurrency: 1 },
+    ];
+    const app = buildApp(fleetKeys, capped);
+    for (let i = 0; i < 3; i++) {
+      expect((await post(app, { "x-api-key": "narrow-secret", authorization: "Bearer wide-secret" }, "swift-1.5-27b")).status).toBe(403);
+    }
+    expect(inboundInFlight("capped-narrow")).toBe(0);
+    expect(inboundInFlight("capped-wide")).toBe(0);
+  });
+});
+
 // ── Per-key concurrency cap (ASK FROGNANO-ACCESS 08/10) ──────────────────────
 // Route-level, with the REAL tracker mounted between the middleware and the
 // handler (same order as proxy-server: auth on /v1/*, then the tracker on *).

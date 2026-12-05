@@ -6,6 +6,7 @@ import {
   readRequestBody,
   forwardToUpstream,
   CONSUMER_KEY_HEADER,
+  parseConsumerKeys,
   deepProbe,
   heartbeat,
   proberTick,
@@ -189,6 +190,31 @@ describe("readRequestBody", () => {
   });
 });
 
+describe("parseConsumerKeys (#1445)", () => {
+  it("empty and absent values carry nothing", () => {
+    expect(parseConsumerKeys(undefined)).toEqual([]);
+    expect(parseConsumerKeys(null)).toEqual([]);
+    expect(parseConsumerKeys("")).toEqual([]);
+    expect(parseConsumerKeys("   ")).toEqual([]);
+    expect(parseConsumerKeys(" , ")).toEqual([]);
+  });
+
+  it("a single value is one credential, trimmed", () => {
+    expect(parseConsumerKeys("consumer-key")).toEqual(["consumer-key"]);
+    expect(parseConsumerKeys("  consumer-key  ")).toEqual(["consumer-key"]);
+  });
+
+  it("a list yields every item AND every contiguous run — a key containing a comma is never cut", () => {
+    // Two carried values: each one, and their join (the join IS a credential
+    // when the key itself contains a comma).
+    expect(parseConsumerKeys("a,b")).toEqual(["a", "a,b", "b"]);
+    // Three: 3 singles + 2 pairs + the whole run.
+    expect(parseConsumerKeys("a, b ,c")).toEqual(["a", "a,b", "a,b,c", "b", "b,c", "c"]);
+    // An empty item is dropped, not turned into an empty credential.
+    expect(parseConsumerKeys("a,,b")).toEqual(["a", "a,b", "b"]);
+  });
+});
+
 describe("forwardToUpstream — header building", () => {
   it("preserves X-Claudish-Machine, injects x-proxy-key (not x-api-key), strips hop-by-hop", async () => {
     fetchImpl = async () =>
@@ -312,7 +338,72 @@ describe("forwardToUpstream — header building", () => {
 
     const h = lastFetch!.init.headers as Record<string, string>;
     expect(h["x-api-key"]).toBeUndefined(); // unchanged: never re-presented as x-api-key
+    expect(h["x-proxy-key"]).toBe("cluster-key"); // the hop's own authentication
     expect(h[CONSUMER_KEY_HEADER]).toBe("consumer-scoped-key"); // the hub still sees it
+  });
+
+  it("#1445 — a client's OWN x-proxy-key is re-homed too: overwriting it alone lost the scope on the same path", async () => {
+    // Review of #1464: the keyed branch re-homed only x-api-key, then
+    // overwrote x-proxy-key with the cluster key. A scoped key presented in
+    // x-proxy-key — the fleet's own carrier, the shape a relay-configured
+    // consumer naturally sends — vanished at the hop and the hub served the
+    // request as fleet. Before the fix this header was undefined.
+    fetchImpl = async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    const state = createRelayState({ upstream: "http://hub:3000", proxyKey: "cluster-key" });
+    const c = mockForwardContext({
+      "x-claudish-machine": "myia-po-2024",
+      "x-proxy-key": "consumer-scoped-key",
+    });
+
+    await forwardToUpstream(c, { model: "glm-5.2" }, state);
+
+    const h = lastFetch!.init.headers as Record<string, string>;
+    expect(h["x-proxy-key"]).toBe("cluster-key"); // overwritten, as before
+    expect(h[CONSUMER_KEY_HEADER]).toBe("consumer-scoped-key"); // and no longer lost
+  });
+
+  it("#1445 — two client values ride the hop as one list, in header order, deduped", async () => {
+    fetchImpl = async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    const state = createRelayState({ upstream: "http://hub:3000", proxyKey: "cluster-key" });
+    await forwardToUpstream(
+      mockForwardContext({ "x-proxy-key": "value-a", "x-api-key": "value-b" }),
+      { model: "glm-5.2" },
+      state
+    );
+    let h = lastFetch!.init.headers as Record<string, string>;
+    expect(h[CONSUMER_KEY_HEADER]).toBe("value-a,value-b");
+    expect(h["x-api-key"]).toBeUndefined();
+    expect(h["x-proxy-key"]).toBe("cluster-key");
+
+    // The same value in both headers is one credential — carried once.
+    await forwardToUpstream(
+      mockForwardContext({ "x-proxy-key": "value-a", "x-api-key": "value-a" }),
+      { model: "glm-5.2" },
+      state
+    );
+    h = lastFetch!.init.headers as Record<string, string>;
+    expect(h[CONSUMER_KEY_HEADER]).toBe("value-a");
+
+    // A chained relay: what an upstream hop already carried is kept and merged.
+    await forwardToUpstream(
+      mockForwardContext({
+        "x-proxy-key": "cluster-key",
+        "x-api-key": "value-a",
+        [CONSUMER_KEY_HEADER]: "carried-earlier,value-a",
+      }),
+      { model: "glm-5.2" },
+      state
+    );
+    h = lastFetch!.init.headers as Record<string, string>;
+    expect(h[CONSUMER_KEY_HEADER]).toBe("carried-earlier,value-a");
   });
 
   it("#1445 — a stale copy of OUR cluster key is not re-homed (nothing new to carry)", async () => {
@@ -322,7 +413,7 @@ describe("forwardToUpstream — header building", () => {
         headers: { "content-type": "application/json" },
       });
     const state = createRelayState({ upstream: "http://hub:3000", proxyKey: "cluster-key" });
-    const c = mockForwardContext({ "x-api-key": "cluster-key" });
+    const c = mockForwardContext({ "x-proxy-key": "cluster-key", "x-api-key": "cluster-key" });
 
     await forwardToUpstream(c, { model: "glm-5.2" }, state);
 
