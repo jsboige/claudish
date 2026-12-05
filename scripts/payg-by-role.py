@@ -295,6 +295,12 @@ def scan(captures: str, since_ts: float, until_ts: float, max_pairs: int = 4000,
     # a process lifetime reads as a per-seat fact. The blind spot was 41 %.
     reqs = defaultdict(list)   # (pid, N) -> [(ts, path, raw_ts)]
     resps = defaultdict(list)  # (pid, N) -> [(ts, model, raw_ts)]
+    # Requests in (until_ts, until_ts + MAX_STREAM_S]: OUTSIDE the window, so
+    # never paired nor counted, but kept as SHADOWS. A response just past the
+    # upper bound may belong to a request that is itself past it; without its
+    # time, the older in-window request of the same (pid, N) would take that
+    # response (independent finding on #1469, 05/12).
+    margin = defaultdict(list)  # (pid, N) -> [ts]
     try:
         entries = os.scandir(captures)
     except OSError as e:
@@ -313,9 +319,13 @@ def scan(captures: str, since_ts: float, until_ts: float, max_pairs: int = 4000,
                 if not m:
                     continue
                 ts = parse_ts(m.group(3))
-                if ts is None or ts < since_ts or ts > until_ts:
+                if ts is None or ts < since_ts or ts > until_ts + MAX_STREAM_S:
                     continue
-                reqs[m.group(1), m.group(2).lstrip("0") or "0"].append((ts, entry.path, m.group(3)))
+                key = m.group(1), m.group(2).lstrip("0") or "0"
+                if ts > until_ts:
+                    margin[key].append(ts)
+                    continue
+                reqs[key].append((ts, entry.path, m.group(3)))
             elif name.startswith("resp-"):
                 m = RESP_RE.match(name)
                 if not m:
@@ -346,8 +356,9 @@ def scan(captures: str, since_ts: float, until_ts: float, max_pairs: int = 4000,
         # AFTER items[i] (None when there is none); a candidate at or after
         # it belongs to that later request, never to this one.
         first_later = None
-        if len(items) > 1:
-            times = sorted(t for t, _p, _r in items)
+        shadows = margin.get(key, [])
+        if len(items) + len(shadows) > 1:
+            times = sorted([t for t, _p, _r in items] + shadows)
             first_later = []
             for t, _p, _r in items:
                 j = bisect_right(times, t)
@@ -1039,6 +1050,18 @@ def _selftest_pins(fails):
                    env("myia-po-2030", "", {"model": "claude-sonnet-5-5"}))
             write4("resp-2-r0004-2026-12-03T09-12-00-000Z-openai-deepseek-flash.sse",
                    b"data: {}\n\n")
+            # The same replay ACROSS the window's upper bound (independent
+            # finding on #1469, 05/12): the dead request sits 10 s before the
+            # bound, its successor 30 s after it, the response 60 s after it.
+            # The successor is outside the window, so it is neither paired nor
+            # counted - but it still SHADOWS the dead request: the response is
+            # not the dead request's, which stays UNMATCHED.
+            write4("req-2-0005-2026-12-03T23-59-50-000Z-direct.json",
+                   env("myia-po-2031", "", {"model": "claude-haiku-5-5"}))
+            write4("req-2-0005-2026-12-04T00-00-30-000Z-direct.json",
+                   env("myia-po-2030", "", {"model": "claude-sonnet-5-5"}))
+            write4("resp-2-r0005-2026-12-04T00-01-00-000Z-openai-deepseek-flash.sse",
+                   b"data: {}\n\n")
 
             s4 = parse_ts("2026-12-03T00-00-00-000Z")
             u4 = parse_ts("2026-12-04T00-00-00-000Z")
@@ -1055,17 +1078,19 @@ def _selftest_pins(fails):
             if stats4["ambiguous"] != 1:
                 fails.append(f"pairing guards: expected 1 ambiguous, got {stats4['ambiguous']} "
                              "(two responses for the same request must never be a pair)")
-            if stats4["unmatched"] != 2:
-                fails.append(f"pairing guards: expected 2 unmatched, got {stats4['unmatched']} "
+            if stats4["unmatched"] != 3:
+                fails.append(f"pairing guards: expected 3 unmatched, got {stats4['unmatched']} "
                              "(a response at ts+301 s is outside the 300 s window, and the "
-                             "request whose process died before its response is one of them)")
+                             "two requests whose process died before their response - one "
+                             "of them shadowed by a successor past the window's end)")
             # The sentinel: an envelope that parses and names no machine.
             if agg4["seat_n"].get(f"{NO_MACHINE}:nb-coder") != 1:
                 fails.append(f"pairing guards: a pair whose envelope carries no machine must "
                              f"land under {NO_MACHINE}:<lane>, got {dict(agg4['seat_n'])}")
             # ...and every request is COUNTED, not dropped.
-            if stats4["requests"] != 5:
-                fails.append(f"pairing guards: expected 5 requests counted, got {stats4['requests']}")
+            if stats4["requests"] != 6:
+                fails.append(f"pairing guards: expected 6 requests counted, got {stats4['requests']} "
+                             "(a request past the window's end shadows, it is never counted)")
             # The shared response goes to the LATEST request: its own seat
             # holds the pair, the dead request's seat holds none.
             if agg4["seat_n"].get("myia-po-2030:-") != 1:
@@ -1077,6 +1102,15 @@ def _selftest_pins(fails):
                 fails.append(f"pairing guards: po-2029 sent 3 requests (ambiguous, past the "
                              f"window, dead) and coverage must count all three, got "
                              f"{stats4['seat_requests'].get('myia-po-2029:-')}")
+            # The shadow past the window's end: the dead request takes no pair,
+            # and the successor is not a request of this window at all.
+            if "myia-po-2031:-" in agg4["seat_n"]:
+                fails.append("pairing guards: a request took a response that belongs to its "
+                             "successor past the window's end (the margin shadow is missing)")
+            if stats4["seat_requests"].get("myia-po-2030:-") != 1:
+                fails.append(f"pairing guards: the successor past the window's end must never be "
+                             f"counted as a request of the window; po-2030 coverage expected 1, "
+                             f"got {stats4['seat_requests'].get('myia-po-2030:-')}")
 
 
 def main(argv=None):
