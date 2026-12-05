@@ -114,20 +114,39 @@ def test_pairwise_prefix_stats_does_not_materialise_the_pairs():
     assert len(hist) == 1, "one distinct length for one distinct prefix"
 
 
+def _body_bytes(uid):
+    return json.dumps({"metadata": {"user_id": uid}, "messages": []}).encode("utf-8")
+
+
 def test_session_key_reads_user_id_json():
     # Guard: the session key is the `session_id` INSIDE metadata.user_id
     # (user_id is a JSON string). Reading the raw string would compare
     # device_id and account_uuid, and two sessions of one account would
     # look like one session.
-    body = {"metadata": {"user_id": json.dumps(
-        {"device_id": "d1", "account_uuid": "a1", "session_id": "S7"})}}
-    assert pc.session_key(body) == "S7"
-    other = {"metadata": {"user_id": json.dumps(
-        {"device_id": "d1", "account_uuid": "a1", "session_id": "S8"})}}
-    assert pc.session_key(other) == "S8"
-    assert pc.session_key({"metadata": {}}) is None
-    assert pc.session_key({}) is None
-    assert pc.session_key({"metadata": {"user_id": "not json"}}) is None
+    assert pc.session_key(_body_bytes(json.dumps(
+        {"device_id": "d1", "account_uuid": "a1", "session_id": "S7"}))) == "S7"
+    assert pc.session_key(_body_bytes(json.dumps(
+        {"device_id": "d1", "account_uuid": "a1", "session_id": "S8"}))) == "S8"
+    assert pc.session_key(_body_bytes("not json")) is None
+    assert pc.session_key(b'{"metadata": {}}') is None
+    assert pc.session_key(b"{}") is None
+
+
+def test_session_key_is_the_canonical_parser_not_a_private_copy():
+    # Guard (#1453 suite): three forms the private copy here could not read.
+    # Measured 02/12: 175 requests of the hub corpus named a DIFFERENT session
+    # under the form-reading parser than under the canonical one.
+    #   (1) flat form `user_<hash>_account_<uuid>_session_<uuid>`;
+    #   (2) the capture ENVELOPE `{"body": {…}}` (the shape read_capture gets);
+    #   (3) a user_id with no session fragment -> None, never a fake key.
+    flat = ("user_03a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f"
+            "_account_11111111-2222-3333-4444-555555555555"
+            "_session_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+    assert pc.session_key(_body_bytes(flat)) == "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    env = json.dumps({"body": {"metadata": {"user_id": json.dumps(
+        {"device_id": "d1", "session_id": "S-env"})}}}).encode("utf-8")
+    assert pc.session_key(env) == "S-env"
+    assert pc.session_key(_body_bytes("device-only")) is None
 
 
 def test_read_capture_extracts_envelope_body_and_system():
@@ -896,3 +915,72 @@ def test_the_census_counts_an_impossible_date_instead_of_crashing():
     assert clean["unparsed_req_names"] == 0 and clean["unparsed_resp_names"] == 0
     clean_out, clean_err = _printed(clean)
     assert "UNPARSED" not in clean_out and "UNPARSED" not in clean_err
+
+
+def test_a_window_where_nothing_can_be_dated_exits_1_without_a_traceback():
+    # Guard: `return 0 if report["requests_read"] else 1`. A corpus whose
+    # every name carries an impossible date reads ZERO requests: that is a
+    # blind run (exit 1), not a healthy zero (exit 0) - and it says so
+    # instead of dying. A main() that returned 0 here would report "no
+    # concurrency" on a corpus it never read; a main() that let the
+    # unparsed name through would die on the TypeError.
+    bad, raw = _capture("S1", BILLING_A, counter=1, ts=IMPOSSIBLE_TS)
+    stdout, stderr = io.StringIO(), io.StringIO()
+    with tempfile.TemporaryDirectory() as td:
+        _write(td, [(bad, raw), (_resp(1, "openai", ts=IMPOSSIBLE_TS), b"")])
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            # --engine-view so that BOTH name kinds are enumerated and
+            # counted (the response names are listed for the lane only).
+            rc = pc.main(["--dir", td, "--engine-view"])
+    out, err = stdout.getvalue(), stderr.getvalue()
+    assert rc == 1, "a window read as zero requests must not answer 0"
+    assert "Traceback" not in out + err
+    assert "UNPARSED: 1 request name(s) and 1 response name(s)" in out
+    assert "UNPARSED: 2 capture name(s)" in err  # the request name and the response name
+
+
+def test_json_output_carries_the_two_unparsed_counters():
+    # Guard: the two keys are in the REPORT, so `--json` carries them
+    # without a second code path. A reader that has to re-derive "was any
+    # name unreadable?" from the printed line would miss them in a
+    # machine-read report (the machine:workspace tables are consumed that
+    # way).
+    good, raw = _capture("S1", BILLING_A, counter=1)
+    bad, raw_bad = _capture("S2", BILLING_A, counter=2, ts=IMPOSSIBLE_TS)
+    with tempfile.TemporaryDirectory() as td:
+        _write(td, [(good, raw), (bad, raw_bad),
+                    (_resp(1, "openai"), b""),
+                    (_resp(2, "openai", ts=IMPOSSIBLE_TS), b"")])
+        out_path = os.path.join(td, "report.json")
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc = pc.main(["--dir", td, "--engine-view", "--json", out_path])
+        with open(out_path, encoding="utf-8") as fh:
+            dumped = json.load(fh)
+    assert rc == 0
+    assert dumped["unparsed_req_names"] == 1
+    assert dumped["unparsed_resp_names"] == 1
+    assert dumped["requests_read"] == 1
+
+
+if __name__ == "__main__":
+    # pytest never runs this block: it collects the `test_*` functions. The
+    # standalone runner (CI's per-file leg) runs THIS block - so the two
+    # legs judge the same list, and a new pin cannot be collected by one
+    # and skipped by the other (#1457).
+    import sys
+
+    failed = 0
+    for _name, _fn in sorted(globals().items()):
+        if _name.startswith("test_") and callable(_fn):
+            try:
+                _fn()
+            except Exception as exc:  # noqa: BLE001 - a pin's failure is the report
+                failed += 1
+                print("FAIL %s — %s: %s" % (_name, type(exc).__name__, exc))
+            else:
+                print("ok   %s" % _name)
+    print()
+    if failed:
+        print("%d pin(s) failed" % failed)
+    sys.exit(1 if failed else 0)
