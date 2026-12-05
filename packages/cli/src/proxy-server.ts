@@ -2548,7 +2548,12 @@ export async function createProxyServer(
             // servable and this resolution, moments later, only the last rung
             // (then 429, no patience ran). At the default timings an exhausted
             // patience is skipped by the budget check above (#1478 review).
-            log(`[Failover] WALK ${role} withheld — concurrency refusal (code 1302, HTTP ${response.status} on nominal ${requestedModel}), only the last rung is servable; the nominal waited instead (#1477)`, true);
+            // The clause follows the same rule as the budget line above (#1483):
+            // a 529 means the patience ran, an unconverted 429 means it did not
+            // — the probe-versus-walk race. Never claim a wait that did not
+            // happen.
+            const waitedClause = response.status === 529 ? "the nominal waited instead" : "no patience ran";
+            log(`[Failover] WALK ${role} withheld — concurrency refusal (code 1302, HTTP ${response.status} on nominal ${requestedModel}), only the last rung is servable; ${waitedClause} (#1477)`, true);
             return response;
           }
           if (walk) {

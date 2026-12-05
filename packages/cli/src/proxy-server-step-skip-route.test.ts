@@ -1889,6 +1889,11 @@ describe("#679 — plan concurrency refusal skips, the usage wall stays a wall",
       // ran, 429 would be the probe-versus-walk race. At the real timings the
       // budget check prints instead (K1477f).
       expect(withheld).toContain("HTTP 529");
+      // #1483 item 1: the clause follows the status — a 529 is the shape
+      // where the patience ran, so it must say so (the 429 arm, a
+      // probe-versus-walk race, says the opposite; pinned by K1477h on the
+      // budget line, same rule).
+      expect(withheld).toContain("the nominal waited instead");
     } finally { setPatientBackoffTimingsForTests(null); }
   }, 30_000);
 
@@ -1939,6 +1944,66 @@ describe("#679 — plan concurrency refusal skips, the usage wall stays a wall",
       expect(calls.nm).toBeGreaterThan(1); // the patience retried the nominal
       expect(calls.s0 ?? 0).toBe(0); // never walked onto the last rung
     } finally { setPatientBackoffTimingsForTests(null); }
+  }, 30_000);
+
+  // #1483 item 2 (doc citation): the doc used to pin `K1477e` on the
+  // both-switches-at-0 sentence, but K1477e only covers _1302_WALK=0 with
+  // patience ON. Both at `0` is the pre-#781 shape: no walk, no patience —
+  // the annotated 429 surfaces bare, the nominal called once.
+  // Mutation: make concurrencyPatienceDisabled answer false ⇒ the patience
+  // runs, the response is a 529 and this pin goes red.
+  test("K1477g: both kill switches at 0 restore the bare annotated 429", async () => {
+    await spin();
+    resetFailoverForTests({ CLAUDISH_FAILOVER_SONNET: "s0-ep@fake-s0" });
+    setRoleNominalResolver(r => r === "sonnet" ? SONNET_NOMINAL : undefined);
+    process.env.CLAUDISH_FAILOVER_1302_WALK = "0";
+    process.env.CLAUDISH_FAILOVER_1302_PATIENCE = "0";
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    try {
+      upstreamAnswer.nm = () => zai1302();
+      const r = await postMessage({ session: "k1477g" });
+      expect(r.status).toBe(429);
+      expect(r.headers.get("x-claudish-step-skip") ?? "").toContain("code=1302");
+      expect(calls.nm).toBe(1); // no patience: one call, no retry
+      expect(calls.s0 ?? 0).toBe(0); // no walk
+      expect(markerLog.some(l => l.includes("WALK sonnet"))).toBe(false);
+    } finally { setPatientBackoffTimingsForTests(null); }
+  }, 30_000);
+
+  // #1483 item 3: the budget note's 429 arm. With a non-last rung servable the
+  // walk owns the refusal, so no patience runs and the response stays the
+  // annotated 429; a 1 ms budget puts the walk past it. The line must name the
+  // 1302 and must NOT claim a wait that never happened.
+  // Mutation: drop the 529/429 branch (always "the nominal waited") ⇒ red here.
+  test("K1477h: past the walk budget, an annotated 429 drops the waited clause", async () => {
+    await spin();
+    resetFailoverForTests({ CLAUDISH_FAILOVER_SONNET: TWO_STEP });
+    setRoleNominalResolver(r => r === "sonnet" ? SONNET_NOMINAL : undefined);
+    process.env.CLAUDISH_FAILOVER_WALK_BUDGET_MS = "1";
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    try {
+      // A deliberate 10 ms on the nominal, so the elapsed time past the 1 ms
+      // budget is a fact of the run and not of Date.now()'s resolution: a
+      // 0 ms elapsed walks onto s0 and the pin goes green-on-the-wrong-shape.
+      upstreamAnswer.nm = async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return zai1302();
+      };
+      const r = await postMessage({ session: "k1477h" });
+      expect(r.status).toBe(429); // the unconverted refusal, not a 529
+      expect(calls.nm).toBe(1); // the walk owned it: no patience
+      expect(calls.s0 ?? 0).toBe(0);
+      expect(markerLog.some(l => l.includes("patient retry"))).toBe(false);
+      const skipped = markerLog.find(l => l.includes("WALK sonnet skipped — budget"));
+      expect(skipped).toBeDefined();
+      expect(skipped).toContain("HTTP 429");
+      expect(skipped).toContain("concurrency refusal (code 1302)");
+      expect(skipped).not.toContain("the nominal waited");
+      expect(markerLog.some(l => l.includes("WALK sonnet withheld"))).toBe(false);
+    } finally {
+      delete process.env.CLAUDISH_FAILOVER_WALK_BUDGET_MS;
+      setPatientBackoffTimingsForTests(null);
+    }
   }, 30_000);
 
   test("K1477c: no servable step, nominal waits", async () => {
