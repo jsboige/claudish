@@ -5,6 +5,7 @@ import {
   createRelayState,
   readRequestBody,
   forwardToUpstream,
+  CONSUMER_KEY_HEADER,
   deepProbe,
   heartbeat,
   proberTick,
@@ -285,6 +286,49 @@ describe("forwardToUpstream — header building", () => {
     expect(h["x-proxy-key"]).toBe("cluster-key"); // gate passes on this (NativeHandler ignores it → no swap)
     expect(h["x-api-key"]).toBeUndefined(); // stale client x-api-key dropped so hub won't swap
     expect(h["authorization"]).toBe("Bearer sk-ant-oat-ai01-oauth"); // OAuth traverses → Anthropic passthrough
+  });
+
+  it("#1445 — a client's OWN x-api-key is re-homed, never dropped silently", async () => {
+    // The delete below exists so a stale copy of the CLUSTER key cannot re-arm
+    // the hub's proxyKey→Anthropic swap. A consumer's scoped key is a different
+    // value with a different job: it decides the allowlist (#400) and the
+    // explicit pin (#1427) at the HUB. Dropping it turned every relayed
+    // consumer into a fleet-key request. Re-homed instead of kept in place: the
+    // relay cannot know every key the hub accepts (the previous one during a
+    // rotation), so it never re-presents an x-api-key it does not own.
+    fetchImpl = async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    const state = createRelayState({ upstream: "http://hub:3000", proxyKey: "cluster-key" });
+    const c = mockForwardContext({
+      "x-claudish-machine": "myia-po-2024",
+      "x-proxy-key": "cluster-key",
+      "x-api-key": "consumer-scoped-key",
+    });
+
+    await forwardToUpstream(c, { model: "glm-5.2" }, state);
+
+    const h = lastFetch!.init.headers as Record<string, string>;
+    expect(h["x-api-key"]).toBeUndefined(); // unchanged: never re-presented as x-api-key
+    expect(h[CONSUMER_KEY_HEADER]).toBe("consumer-scoped-key"); // the hub still sees it
+  });
+
+  it("#1445 — a stale copy of OUR cluster key is not re-homed (nothing new to carry)", async () => {
+    fetchImpl = async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    const state = createRelayState({ upstream: "http://hub:3000", proxyKey: "cluster-key" });
+    const c = mockForwardContext({ "x-api-key": "cluster-key" });
+
+    await forwardToUpstream(c, { model: "glm-5.2" }, state);
+
+    const h = lastFetch!.init.headers as Record<string, string>;
+    expect(h["x-api-key"]).toBeUndefined();
+    expect(h[CONSUMER_KEY_HEADER]).toBeUndefined();
   });
 
   it("compress=true → gzips the body and sets content-encoding: gzip", async () => {

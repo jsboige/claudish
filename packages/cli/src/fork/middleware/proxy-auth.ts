@@ -32,7 +32,7 @@ import { noteProxyAuthRefusal } from "./proxy-auth-refusals.js";
 import { logStderr } from "../../logger.js";
 import { parseModelSpec } from "../../providers/model-parser.js";
 import type { ClaudishProfileConfig } from "../../profile-config.js";
-import { readRequestBody } from "../server/relay.js";
+import { CONSUMER_KEY_HEADER, readRequestBody } from "../server/relay.js";
 
 /**
  * #410 — the bare model names that leave the native lane: routing-map keys
@@ -88,6 +88,9 @@ export function createProxyAuthMiddleware(
     const authHeader = c.req.header("authorization");
     const apiKeyHeader = c.req.header("x-api-key");
     const proxyKeyHeader = c.req.header("x-proxy-key");
+    // #1445 — the relay's carrier for the consumer's own x-api-key, which the
+    // hop deletes from its own header (relay.ts forwardToUpstream).
+    const consumerKeyHeader = c.req.header(CONSUMER_KEY_HEADER);
 
     const bearerToken = authHeader?.startsWith("Bearer ")
       ? authHeader.slice(7)
@@ -95,11 +98,37 @@ export function createProxyAuthMiddleware(
 
     const provided = proxyKeyHeader || apiKeyHeader || bearerToken;
 
+    // #1445 — the credential that AUTHENTICATED the hop is not always the
+    // credential that DECIDES the scope. A relayed request carries the
+    // cluster key in `x-proxy-key` (injected by the sidecar, see
+    // relay.ts forwardToUpstream) AND the consumer's own key in
+    // `authorization` (kept) or CONSUMER_KEY_HEADER (re-homed from a deleted
+    // x-api-key). Reading only `provided` made every relayed request a
+    // fleet-key request: the scoped allowlist was not merely bypassed, it was
+    // never consulted, and the #1427 explicit pin never applied either.
+    //
+    // So EVERY credential presented is evaluated for a scope hit, and a
+    // scoped hit governs the scope decision whatever the cluster key says.
+    // `provided` stays untouched below: it still decides the fleet-key
+    // checks (the native exemption's keyless mark and the 401), where the
+    // hop's own authentication is the right reading.
+    const presented = [proxyKeyHeader, apiKeyHeader, bearerToken, consumerKeyHeader].filter(
+      (cred, index, all): cred is string =>
+        typeof cred === "string" && cred.length > 0 && all.indexOf(cred) === index
+    );
+
     // #400 — scoped inbound keys: gate BEFORE the native exemption. A scoped
     // key sees only its allowlist, on every ingress route this middleware
     // covers (/v1/messages, /v1/chat/completions, count_tokens included).
     if (inboundKeys.length > 0 && typeof model === "string" && model.length > 0) {
-      const scoped = matchesInboundKey(provided, inboundKeys);
+      let scoped: InboundKeyEntry | null = null;
+      for (const cred of presented) {
+        const hit = matchesInboundKey(cred, inboundKeys);
+        if (hit) {
+          scoped = hit;
+          break;
+        }
+      }
       if (scoped) {
         markInboundKey(c.req.raw, scoped.name);
         if (!inboundModelAllowed(scoped, model)) {

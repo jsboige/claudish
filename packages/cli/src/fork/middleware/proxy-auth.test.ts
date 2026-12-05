@@ -188,6 +188,78 @@ describe("proxy-auth middleware — scoped inbound keys (#400)", () => {
   });
 });
 
+// ── #1445 — a relayed request carries TWO credentials ────────────────────────
+// The sidecar authenticates the HOP with the cluster key in `x-proxy-key` and
+// forwards the consumer's own credential beside it (`authorization` verbatim,
+// or CONSUMER_KEY_HEADER for a client that used x-api-key). Reading only the
+// first credential made every relayed request a fleet-key request: the
+// allowlist was never consulted (#400) and an allowlisted explicit pin never
+// applied (#1427). The scope decision therefore reads EVERY credential
+// presented; the fleet-key checks keep reading the hop's own.
+describe("proxy-auth middleware — relayed requests (#1445)", () => {
+  const fleetKeys = ["fleet-key"];
+  const scoped: InboundKeyEntry[] = [
+    { name: "external", key: "scoped-secret", allowModels: ["swift-1.5-27b"] },
+  ];
+  const build = () => buildApp(fleetKeys, scoped);
+
+  it("the consumer's key in `authorization` governs even when the cluster key authenticated the hop", async () => {
+    const app = build();
+    const res = await post(
+      app,
+      { "x-proxy-key": "fleet-key", authorization: "Bearer scoped-secret" },
+      "or@glm-5.3"
+    );
+    // Before #1445 this was 200: `provided` was the cluster key, so the scoped
+    // branch never ran and the fleet routed the model freely.
+    expect(res.status).toBe(403);
+    const body = (await res.json()) as { error: { type: string; message: string } };
+    expect(body.error.type).toBe("permission_error");
+    expect(body.error.message).toContain("'external'");
+    expect(body.error.message).toContain("or@glm-5.3");
+  });
+
+  it("an allowlisted model passes, and the request is attributed to the scoped key", async () => {
+    const app = new Hono();
+    app.use("/v1/*", createProxyAuthMiddleware(fleetKeys, scoped));
+    const seen: (string | undefined)[] = [];
+    app.post("/v1/messages", (c) => {
+      seen.push(inboundKeyFor(c.req.raw));
+      return c.json({ ok: true });
+    });
+    const res = await post(
+      app,
+      { "x-proxy-key": "fleet-key", authorization: "Bearer scoped-secret" },
+      "swift-1.5-27b"
+    );
+    expect(res.status).toBe(200);
+    expect(seen).toEqual(["external"]);
+  });
+
+  it("the relay's re-homed x-api-key (CONSUMER_KEY_HEADER) is a third carrier, and it is scope-only", async () => {
+    const app = build();
+    // Non-allowlisted → the scope is enforced on the re-homed value alone.
+    expect((await post(app, { "x-proxy-key": "fleet-key", "x-claudish-consumer-key": "scoped-secret" }, "or@glm-5.3")).status).toBe(403);
+    // Allowlisted → passes (same result as the authorization carrier).
+    expect((await post(app, { "x-proxy-key": "fleet-key", "x-claudish-consumer-key": "scoped-secret" }, "swift-1.5-27b")).status).toBe(200);
+    // A value that is NOT a scoped key does not authenticate on its own: the
+    // header is a scope carrier, never a credential of the fleet lane.
+    expect((await post(app, { "x-claudish-consumer-key": "fleet-key" }, "or@glm-5.3")).status).toBe(401);
+  });
+
+  it("with no scoped key presented, the cluster key keeps the fleet behaviour unchanged (regression)", async () => {
+    const app = build();
+    expect((await post(app, { "x-proxy-key": "fleet-key" }, "or@glm-5.3")).status).toBe(200);
+    // A foreign x-api-key beside the cluster key is still just a fleet request.
+    expect((await post(app, { "x-proxy-key": "fleet-key", "x-api-key": "someone-elses" }, "or@glm-5.3")).status).toBe(200);
+  });
+
+  it("the native lane stays exempt for a relayed client whose own key is not scoped", async () => {
+    const app = build();
+    expect((await post(app, { "x-proxy-key": "fleet-key", authorization: "Bearer sk-ant-oat-ai01" }, "claude-opus-5-5")).status).toBe(200);
+  });
+});
+
 // ── Per-key concurrency cap (ASK FROGNANO-ACCESS 08/10) ──────────────────────
 // Route-level, with the REAL tracker mounted between the middleware and the
 // handler (same order as proxy-server: auth on /v1/*, then the tracker on *).
