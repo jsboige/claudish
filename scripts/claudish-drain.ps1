@@ -126,7 +126,13 @@
 # that shape (#233). Full invocation:
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\claudish-drain.ps1 `
-#       -Detach -Reason <why> [-Recreate -EnvFile <path> [-ComposeDir <dir>]] [-ClaudishHome <dir>]
+#       -Detach -Reason <why> [-Recreate -EnvFile <path> [-ComposeDir <dir>]] `
+#           [-AllowCascadeChange] [-AllowImageChange] [-ClaudishHome <dir>]
+#
+# -AllowCascadeChange (#716) and -AllowImageChange (#1395) are the two
+# deliberate-edit escapes: a recreate that changes the armed cascade, or the
+# image compose would deploy, is REFUSED unless the operator says so. They
+# are separate switches on purpose — they change different things.
 #
 # -Detach relaunches this script as a hidden child (always powershell.exe,
 # the interpreter the scheduled tasks run) with every argument quoted,
@@ -288,18 +294,29 @@ function Get-DrainComposeImageListing {
         recreate of such a project on "names no image", having measured
         nothing. Compose itself prints the name it would use, so ask compose.
 
-        The listing is POSITIONAL, so it is paired with `compose config
-        --services` and VALIDATED against every service that DOES declare an
-        image in the JSON: if compose's own two listings disagree with the
-        project they were read from, the pairing is not a fact — and a guess
-        is not a measurement. An unmeasurable probe is a refusal.
+        The listing is asked PER SERVICE: `compose config --images
+        <service>`. It is NOT positional — the earlier form paired the index
+        of a service in `config --services` with the image at the SAME index
+        in `config --images`, and compose does not order those two lists the
+        same way twice: measured by ai-01 on 05/12, 12 runs of ONE project
+        returned 8 in one order and 4 in the other. Half the time the probe
+        named the OTHER service's image, and the guard then passed while
+        measuring the wrong thing. Asking compose for the one service
+        removes the pairing entirely: `config --images <service>` prints that
+        service's image (exit 0) or refuses a service it does not know
+        (exit 1, "no such service").
+
+        The project read and compose's own answer must still describe the
+        SAME project: every service that DOES declare an image in the JSON
+        must carry the SAME name in compose's own per-service answer. A
+        disagreement means the two reads do not describe one project — refuse
+        rather than guess. An unmeasurable probe is a refusal.
 
         Returns: Ok, Name (the image for the service; '' when compose names
         none for it), Refusal.
     #>
     param(
         [string]$ComposeDir = ".",
-        [string]$EnvFile = "",
         [string[]]$EnvArgs = @(),
         [string]$Service = "",
         $ServiceNames = $null
@@ -308,60 +325,57 @@ function Get-DrainComposeImageListing {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
+        if ([string]::IsNullOrWhiteSpace($Service)) {
+            $out.Refusal = "docker compose was asked for the image of NO service in '$ComposeDir' — the image compose would deploy is unknown"
+            return $out
+        }
         # Capture first, read the exit code, THEN filter: piping docker into
         # a cmdlet loses the shape this probe depends on (the #1395 lesson
         # from the 5.1 `Select-Object -First` incident).
-        $svcRaw = @()
         $imgRaw = @()
-        $svcCode = 0
         $imgCode = 0
         Push-Location $ComposeDir
         try {
-            $svcRaw = @(docker compose @EnvArgs config --services 2>$null)
-            $svcCode = $LASTEXITCODE
-            $imgRaw = @(docker compose @EnvArgs config --images 2>$null)
+            $imgRaw = @(docker compose @EnvArgs config --images $Service 2>$null)
             $imgCode = $LASTEXITCODE
         } finally { Pop-Location }
-        if ($svcCode -ne 0 -or $imgCode -ne 0) {
-            $out.Refusal = "docker compose could not list the project's services and images in '$ComposeDir' (exit services=$svcCode images=$imgCode) — the image compose would deploy is unknown"
-            return $out
-        }
-        $svcList = @($svcRaw | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-        $imgList = @($imgRaw | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-        if ($svcList.Count -eq 0) {
-            $out.Refusal = "docker compose lists no service in '$ComposeDir' — the image compose would deploy is unknown"
-            return $out
-        }
-        $idx = [array]::IndexOf($svcList, $Service)
-        if ($idx -lt 0) {
-            $out.Refusal = "docker compose lists no service '$Service' in '$ComposeDir' (it lists: $($svcList -join ', ')) — the image compose would deploy is unknown"
+        if ($imgCode -ne 0) {
+            $out.Refusal = "docker compose could not list the project's image for service '$Service' in '$ComposeDir' (exit $imgCode) — the image compose would deploy is unknown"
             return $out
         }
         # Validation: every service that DOES declare an image in the JSON
-        # must carry the same name in compose's own listing. A disagreement
-        # means the two listings do not describe the same project — refuse
-        # rather than pair them wrongly.
+        # must carry the same name in compose's own per-service answer. A
+        # disagreement means the two reads do not describe the same project.
         # $ServiceNames is the ARRAY of service properties the caller read
         # (`$cfg.services.PSObject.Properties`). It is iterated as what it
         # is: `.PSObject.Properties` on an ARRAY is the array's own members
         # (Length, Count...), never the services — measured 04/12, the loop
         # below then validated nothing and let a disagreeing listing through.
         if ($null -ne $ServiceNames) {
-            for ($i = 0; $i -lt $svcList.Count; $i++) {
+            foreach ($prop in @($ServiceNames)) {
                 $declared = ''
-                $prop = @($ServiceNames | Where-Object { $_.Name -eq $svcList[$i] })
-                if ($prop.Count -eq 1 -and $null -ne $prop[0].Value.image) {
-                    $declared = [string]$prop[0].Value.image
+                if ($null -ne $prop.Value.image) { $declared = [string]$prop.Value.image }
+                if ([string]::IsNullOrWhiteSpace($declared)) { continue }
+                $ownRaw = @()
+                $ownCode = 0
+                Push-Location $ComposeDir
+                try {
+                    $ownRaw = @(docker compose @EnvArgs config --images $prop.Name 2>$null)
+                    $ownCode = $LASTEXITCODE
+                } finally { Pop-Location }
+                $ownName = ''
+                if ($ownCode -eq 0) {
+                    $ownFirst = @($ownRaw | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) | Select-Object -First 1
+                    if ($null -ne $ownFirst) { $ownName = ([string]$ownFirst).Trim() }
                 }
-                if (-not [string]::IsNullOrWhiteSpace($declared)) {
-                    if ($i -ge $imgList.Count -or $imgList[$i].Trim() -ne $declared.Trim()) {
-                        $out.Refusal = "compose's own image listing does not agree with the project read from '$ComposeDir' (service '$($svcList[$i])' declares '$declared') — the image compose would deploy is unknown"
-                        return $out
-                    }
+                if ($ownCode -ne 0 -or $ownName -ne $declared.Trim()) {
+                    $out.Refusal = "compose's own image listing does not agree with the project read from '$ComposeDir' (service '$($prop.Name)' declares '$declared') — the image compose would deploy is unknown"
+                    return $out
                 }
             }
         }
-        if ($idx -ge $imgList.Count) {
+        $imgList = @($imgRaw | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        if ($imgList.Count -eq 0) {
             # compose names the service but lists NO image for it: the caller's
             # "names no image" refusal owns that verdict.
             $out.Ok = $true
@@ -369,7 +383,7 @@ function Get-DrainComposeImageListing {
             return $out
         }
         $out.Ok = $true
-        $out.Name = ([string]$imgList[$idx]).Trim()
+        $out.Name = ([string]$imgList[0]).Trim()
         return $out
     } finally { $ErrorActionPreference = $prevEap }
 }
@@ -488,12 +502,14 @@ function Get-DrainDeployImageProbe {
             # the name it would use, so ask compose: `config --images`, in
             # the same shell, the same dir and the same env file.
             #
-            # The listing is positional, so it is PAIRED with `config
-            # --services` and VALIDATED against the services that DO declare
-            # an image in the JSON: if compose's own two listings disagree
-            # with the project it was read from, the pairing is not a fact
-            # and the probe refuses rather than guesses.
-            $listed = Get-DrainComposeImageListing -ComposeDir $ComposeDir -EnvFile $EnvFile `
+            # The listing is asked PER SERVICE (`config --images <service>`),
+            # never paired by index with `config --services`: compose does not
+            # order those two lists the same way twice (#1401 CR, ai-01
+            # 05/12 — 8 runs one order, 4 the other on ONE project). The
+            # answer is VALIDATED against the services that DO declare an
+            # image in the JSON: if compose's own answer disagrees with the
+            # project it was read from, the probe refuses rather than guesses.
+            $listed = Get-DrainComposeImageListing -ComposeDir $ComposeDir `
                 -EnvArgs $composeEnvArgs -Service $svc -ServiceNames $svcProps
             if (-not $listed.Ok) {
                 $out.Refusal = $listed.Refusal
