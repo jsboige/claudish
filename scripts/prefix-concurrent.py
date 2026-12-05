@@ -203,19 +203,33 @@ def normalize_bound(value):
 
 
 def parse_ts(ts):
-    """Filename ts group -> epoch seconds (UTC). The group is fixed-width
-    ISO: YYYY-MM-DDTHH-MM-SS-mmmZ."""
-    dt = datetime.datetime(
-        int(ts[0:4]), int(ts[5:7]), int(ts[8:10]),
-        int(ts[11:13]), int(ts[14:16]), int(ts[17:19]),
-        tzinfo=datetime.timezone.utc,
-    )
+    """Filename ts group -> epoch seconds (UTC), or None when the group is
+    not a real date.
+
+    The group is fixed-width ISO: YYYY-MM-DDTHH-MM-SS-mmmZ. The proxy only
+    writes real dates, but a NAME is data: month 13 and the 31st of
+    February are names this instrument cannot place in time. It answers
+    None and the CALLER counts the name apart - it never guesses a date
+    (a guessed date would put a request in a slice it does not belong to)
+    and it never raises (a traceback on one bad name was the whole of
+    #1435's follow-up point).
+    """
+    try:
+        dt = datetime.datetime(
+            int(ts[0:4]), int(ts[5:7]), int(ts[8:10]),
+            int(ts[11:13]), int(ts[14:16]), int(ts[17:19]),
+            tzinfo=datetime.timezone.utc,
+        )
+    except ValueError:
+        return None
     return int(dt.timestamp())
 
 
 def slice_index(ts, slice_seconds):
-    """Slice index of a filename ts group."""
-    return parse_ts(ts) // slice_seconds
+    """Slice index of a filename ts group, or None when the group is not a
+    real date (the caller counts the name apart)."""
+    epoch = parse_ts(ts)
+    return None if epoch is None else epoch // slice_seconds
 
 
 def canon(value):
@@ -378,7 +392,9 @@ class LaneIndex:
     wins".
 
     `files` counts the response FILES seen, not the keys: two lives write
-    two files under one key.
+    two files under one key. `unparsed` counts the response names whose
+    date is not a real one: they are files (they count in `files`) that can
+    never be placed in time, so they never become candidates.
 
     The rule is the one of `docs/reference/measurement-protocol.md`: keep a
     list of candidates per key, filter on the time window, and REFUSE to
@@ -388,6 +404,7 @@ class LaneIndex:
     def __init__(self):
         self.candidates = defaultdict(list)
         self.files = 0
+        self.unparsed = 0
 
     @property
     def keys(self):
@@ -408,6 +425,10 @@ def lane_map(dirpath):
     `resp-<pid>-r<counter>-<ts>-<label>-<model>.sse`, paired with
     `req-<pid>-<counter>-...` by pid and counter. Names only - no response
     file is opened.
+
+    A response name whose date is not a real one is counted (`unparsed`)
+    and never becomes a candidate: a candidate needs a time to be paired
+    by, and the time is never guessed.
     """
     index = LaneIndex()
     try:
@@ -419,8 +440,12 @@ def lane_map(dirpath):
             m = RESP_RE.match(entry.name)
             if m:
                 index.files += 1
+                ts = parse_ts(m.group(3))
+                if ts is None:
+                    index.unparsed += 1
+                    continue
                 index.candidates[(m.group(1), int(m.group(2)))].append(
-                    (parse_ts(m.group(3)), m.group(4)))
+                    (ts, m.group(4)))
     return index
 
 
@@ -431,13 +456,16 @@ def lane_of(name, index):
     `0 <= ts_resp - ts_req <= PAIR_WINDOW_SECONDS`. A key with no candidate
     in that window (no response, or a response of another life) and a key
     with SEVERAL candidates in it (two lives close enough to overlap) both
-    give LANE_UNKNOWN: the lane is NEVER guessed.
+    give LANE_UNKNOWN: the lane is NEVER guessed. A request name whose date
+    is not a real one has no window to pair in: LANE_UNKNOWN as well.
     """
     m = REQ_RE.match(name)
     if m:
+        t_req = parse_ts(m.group(3))
+        if t_req is None:
+            return LANE_UNKNOWN
         cands = index.candidates.get((m.group(1), int(m.group(2))))
         if cands:
-            t_req = parse_ts(m.group(3))
             hits = [label for ts, label in cands
                     if 0 <= ts - t_req <= PAIR_WINDOW_SECONDS]
             if len(hits) == 1:
@@ -709,6 +737,7 @@ def run_census(args):
         "without_system": 0, "read_errors": 0, "cold_representatives": 0,
         "engine_view": engine_view,
         "resp_names": 0, "lane_keys": 0, "lane_collisions": 0,
+        "unparsed_req_names": 0, "unparsed_resp_names": 0,
         "groups": [],
     }
     if not names:
@@ -718,17 +747,27 @@ def run_census(args):
     # NAME: one directory listing, no response opened. `resp_names` counts
     # the response FILES, `lane_keys` the distinct (pid, counter) keys and
     # `lane_collisions` the keys carrying more than one candidate - two
-    # lives of the hub write the same keys.
+    # lives of the hub write the same keys. `unparsed_resp_names` counts the
+    # response names whose date is not a real one (never candidates), and
+    # `unparsed_req_names`, in the slicing loop below, the request names of
+    # that kind: both are counted apart, never guessed.
     lanes = lane_map(args.dir) if engine_view else LaneIndex()
     report["resp_names"] = lanes.files
     report["lane_keys"] = lanes.keys
     report["lane_collisions"] = lanes.collisions
+    report["unparsed_resp_names"] = lanes.unparsed
 
     rng = random.Random(args.seed)
     slices = defaultdict(list)
     body_flags = {}
     for fn, ts in names:
-        slices[slice_index(ts, args.slice_seconds)].append(fn)
+        sindex = slice_index(ts, args.slice_seconds)
+        if sindex is None:
+            # A name whose date is not a real one cannot be placed in a
+            # slice: it is counted apart, never read, never guessed.
+            report["unparsed_req_names"] += 1
+            continue
+        slices[sindex].append(fn)
         body_flags[fn] = rng.random() < args.body_sample_rate
     report["slices"] = len(slices)
 
@@ -803,6 +842,19 @@ def print_report(report):
     print("read   : %d requests | %d attributed | %d unattributed | %d without system | %d errors"
           % (report["requests_read"], report["attributed"], report["unattributed"],
              report["without_system"], report["read_errors"]))
+    unparsed_req = report.get("unparsed_req_names", 0)
+    unparsed_resp = report.get("unparsed_resp_names", 0)
+    if unparsed_req or unparsed_resp:
+        # The #933 shape: the line names what could not be read, it never
+        # hides it behind a zero.
+        print("UNPARSED: %d request name(s) and %d response name(s) carry a date that"
+              " is not real - counted apart, never read, never paired"
+              % (unparsed_req, unparsed_resp))
+        sys.stderr.write(
+            "UNPARSED: %d capture name(s) carry an impossible date - they are counted"
+            " apart, never placed in a slice, never paired.\n"
+            % (unparsed_req + unparsed_resp))
+        sys.stderr.flush()
     print("slices : %d" % report.get("slices", 0))
     if not report["groups"]:
         print("no group with an attributed request carrying a system prompt")
@@ -878,9 +930,9 @@ def print_engine_view(report):
     print("  requests of KNOWN lane (the lane is read from the paired resp-*.sse NAME:")
     print("  no response is opened). The strip is modelled; what an adapter adds or")
     print("  merges after the capture is not.")
-    print("  resp-* files read: %d | keys=%d | collisions=%d" % (
+    print("  resp-* files read: %d | keys=%d | collisions=%d | unparsed=%d" % (
         report.get("resp_names", 0), report.get("lane_keys", 0),
-        report.get("lane_collisions", 0)))
+        report.get("lane_collisions", 0), report.get("unparsed_resp_names", 0)))
     fleet = next((r for r in report["groups"] if r["group"]["kind"] == "fleet"), None)
     ev = fleet.get("engine_view") if fleet else None
     if ev:
