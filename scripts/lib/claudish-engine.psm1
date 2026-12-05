@@ -2637,6 +2637,128 @@ function Invoke-DockerEventsBounded {
     }
 }
 
+function Get-FirstStampedDockerLine {
+    # PRIVATE helper of Get-DockerTailOldestLine (not exported). The OLDEST
+    # stamped line so far across the redirected files: docker emits a tail
+    # chronologically, so within each stream it is the first line; across the
+    # two streams docker gives no ordering guarantee, hence the comparison.
+    # A file still empty, locked for a moment or holding a half-written line
+    # reads as "no line yet" — the caller polls.
+    param([string[]]$Paths)
+    $oldest = $null
+    $oldestDt = $null
+    $styles = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    foreach ($path in $Paths) {
+        $line = $null
+        try {
+            $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+            try {
+                $sr = New-Object System.IO.StreamReader($fs)
+                try { $line = $sr.ReadLine() } finally { $sr.Dispose() }
+            } finally { $fs.Dispose() }
+        } catch { $line = $null }
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        $e = ConvertFrom-DockerLogLine -Line $line
+        if ($null -eq $e) { continue }
+        $dt = $null
+        try { $dt = [datetime]::Parse($e.Ts, $inv, $styles) } catch { $dt = $null }
+        if ($null -eq $dt) { continue }
+        if ($null -eq $oldestDt -or $dt -lt $oldestDt) { $oldest = $e.Ts; $oldestDt = $dt }
+    }
+    return $oldest
+}
+
+function Get-DockerTailOldestLine {
+    <#
+    .SYNOPSIS
+        The OLDEST line of `docker logs --tail <Depth>` — Depth 0 = the whole
+        retained log — read at O(1): first line, then the CLI is killed.
+        I/O, bounded by -TimeoutSec.
+    .DESCRIPTION
+        The coverage oracle of the failover-events collector's empty-slice
+        adjudication (#1454, round 2). `docker logs --tail K` takes its depth
+        BEFORE the --since/--until filter (measured po-2023, Docker 29.9.3,
+        log driver `local`, 05/12: `--tail 200 --since S --until U` returns 0
+        lines where `--tail 20000` returns the same 132 lines as the unbounded
+        read), so a tail-bounded slice read answers "no line in the slice"
+        twice — when the slice is quiet, and when K does not reach back to
+        it. This function tells the two apart: it answers "how far back does
+        the newest-K set reach?", the instant of its OLDEST line.
+
+        Docker streams a tail chronologically, so the first line the CLI
+        emits is the oldest of the set; the CLI is killed right after it,
+        whatever the depth. Measured against po-2023's claudish-proxy
+        container (45 726 retained lines) under Windows PowerShell 5.1 and
+        pwsh 7: 77-192 ms at depths 1, 100, 1000, 20 000, 1 000 000 and the
+        whole log, and the depth-1000 answer equals the first line of a full
+        `--tail 1000` read.
+
+        Read-only: one `docker logs` CLI and nothing else. A killed CLI is
+        the NORMAL end of every call that answers (the answer is the stamped
+        line, not the exit). A call that exits without a stamped line, or
+        finds none before its bound, gave no answer: Ok = $false and Reason
+        says which of the two — never a quiet guessed from a silent docker.
+
+        Measured on the `local` driver only. The json-file seats (ai-01,
+        po-2025, .46) carry the stale-segment defect this ladder exists for;
+        their tail ordering is the same daemon code path, not a measurement.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Container,
+        [int]$Depth = 0,
+        [int]$TimeoutSec = 20
+    )
+    $outFile = [System.IO.Path]::GetTempFileName()
+    $errFile = [System.IO.Path]::GetTempFileName()
+    $result = @{ Ok = $false; FirstTs = ''; Depth = $Depth; Reason = 'not run'; ElapsedMs = 0; Code = $null }
+    $p = $null
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        $dArgs = @('logs', $Container)
+        if ($Depth -gt 0) { $dArgs += @('--tail', "$Depth") }
+        $dArgs += '--timestamps'
+        $p = Start-Process -FilePath 'docker' -ArgumentList $dArgs -NoNewWindow -PassThru `
+            -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        $null = $p.Handle
+        $first = $null
+        while ($null -eq $first -and -not $p.HasExited -and $clock.Elapsed.TotalSeconds -lt $TimeoutSec) {
+            $first = Get-FirstStampedDockerLine -Paths @($outFile, $errFile)
+            if ($null -eq $first) { Start-Sleep -Milliseconds 50 }
+        }
+        # The CLI may have exited between the last poll and here: one final
+        # read, so a fast answer is never reported as "no line".
+        if ($null -eq $first) { $first = Get-FirstStampedDockerLine -Paths @($outFile, $errFile) }
+        $result.ElapsedMs = [int]$clock.Elapsed.TotalMilliseconds
+        if ($null -ne $first) {
+            $result.Ok = $true
+            $result.FirstTs = $first
+            $result.Reason = 'first line'
+        } elseif ($p.HasExited) {
+            $code = -1
+            try { $code = $p.ExitCode } catch { $code = -1 }
+            $result.Code = $code
+            $result.Reason = ('no stamped line in the answer (docker exit {0})' -f $code)
+        } else {
+            $result.Reason = ('no stamped line before the {0}s bound' -f $TimeoutSec)
+        }
+    }
+    catch {
+        # docker never launched: absent from PATH, or the CLI cannot start.
+        return @{ Ok = $false; FirstTs = ''; Depth = $Depth; Reason = ('docker not launchable: ' + $_.Exception.Message); ElapsedMs = [int]$clock.Elapsed.TotalMilliseconds; Code = $null }
+    }
+    finally {
+        if ($null -ne $p) {
+            try {
+                if (-not $p.HasExited) { $p.Kill() }
+                $null = $p.WaitForExit(5000)
+            } catch { }
+        }
+        foreach ($f in @($outFile, $errFile)) { try { [System.IO.File]::Delete($f) } catch { } }
+    }
+    return $result
+}
+
 function Invoke-DockerProbeBounded {
     <#
     .SYNOPSIS
@@ -3640,6 +3762,69 @@ function Get-FailoverNextSince {
     return @{ SinceUtc = $WindowStartUtc; Reason = 'window-start' }
 }
 
+function Get-FailoverWindowUntil {
+    <#
+    .SYNOPSIS
+        The upper bound of one failover-events window: a slice, never the
+        whole backlog (#1446). PURE.
+    .DESCRIPTION
+        The window used to be open-ended — `docker logs --since <watermark>`
+        with no `--until` — so its size was "everything since the watermark".
+        A tick killed at its docker bound holds the watermark (rightly: a
+        window nobody read to its end must not be certified), and the next
+        window was therefore not shrunk, it was RE-READ BIGGER. One slow read
+        became a burst: on the hub seat, 04/12, 46 of 96 ticks were not
+        measured, in four bursts of up to 25, each ended by one catch-up read
+        of 116 000-287 000 lines that outran the tick's own budget.
+
+        Closing each window at `until = min(window start, since + SliceMinutes)`
+        bounds the read:
+          - an up-to-date collector still reads exactly what it did before —
+            the slice ends after the window start, so until IS the window
+            start (the pre-invocation instant Get-FailoverNextSince anchors on);
+          - a backlog is caught up ONE SLICE PER TICK: a measured tick moves
+            the watermark to its `until`;
+          - a killed read still holds the watermark, and now costs one slice.
+
+        SliceMinutes must be STRICTLY greater than the schedule (15 min).
+        Each tick reads one slice while one schedule period passes: a slice
+        EQUAL to the cadence moves the watermark exactly as fast as time
+        moves, so a backlog is never caught up — it is re-read one slice per
+        tick, forever (review of #1446, #1454 round 2). The default is 30 =
+        twice the cadence: every backlog tick nets one cadence.
+
+        Never returns an instant BEFORE SinceUtc: an unreadable `since`, a
+        `since` in the future (clock skew) or a non-positive slice falls back
+        to the window start — the old open-ended shape, which is always a
+        valid upper bound. All instants are UTC, rendered invariant, the same
+        fixed-width form on both sides so they stay comparable as strings.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$SinceUtc,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$WindowStartUtc,
+        [int]$SliceMinutes = 30
+    )
+    if ([string]::IsNullOrWhiteSpace($WindowStartUtc)) { return $SinceUtc }
+    if ([string]::IsNullOrWhiteSpace($SinceUtc) -or $SliceMinutes -lt 1) { return $WindowStartUtc }
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+    $since = [datetime]::MinValue
+    $start = [datetime]::MinValue
+    try {
+        $since = [datetime]::Parse($SinceUtc, $inv, $styles)
+        $start = [datetime]::Parse($WindowStartUtc, $inv, $styles)
+    } catch {
+        return $WindowStartUtc
+    }
+    $sliceEnd = $since.AddMinutes($SliceMinutes)
+    if ($sliceEnd -lt $start) {
+        return $sliceEnd.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
+    }
+    # The window start is returned as GIVEN, not re-rendered: on an up-to-date
+    # collector the watermark then stays byte-identical to the old behaviour.
+    return $WindowStartUtc
+}
+
 function Test-DockerLogsSinceCoherence {
     <#
     .SYNOPSIS
@@ -3679,6 +3864,28 @@ function Test-DockerLogsSinceCoherence {
             tick; a swallowed window costs the history — so an inconclusive
             probe is NEVER read as coherent.
 
+        CLOSED WINDOW (#1446, and #1454 round 2): pass -UntilUtc whenever the
+        window was closed. "Window empty, newest line at-or-after --since"
+        then has a SECOND reading, and the rule above conflated them. With
+        the close, an empty slice is no longer one skipped tick that the
+        next open window absorbs — it is THE slice, re-read as long as the
+        verdict says stale. So the slice [SinceUtc, UntilUtc) is split on
+        the tail-1 instant:
+          - newest line INSIDE the slice (at-or-after SinceUtc, strictly
+            before UntilUtc) and the --since window holds none -> 'stale':
+            proof, the same verdict and the same hold as above;
+          - newest line AT-OR-AFTER UntilUtc -> 'untested' plus
+            DepthProbeNeeded = $true: the line lies AFTER the slice, so it
+            says nothing about the slice itself. A quiet slice (a backlog
+            tick over calm minutes, a line logged between the window read
+            and this probe, a watermark older than a recreated container's
+            first line) and a stale segment read EXACTLY the same here.
+            The caller resolves it through the tail path:
+            Test-DockerLogsEmptySlice.
+          - no UntilUtc, or one that cannot be parsed: the open-window rule
+            above ('stale') — closed-window behaviour is opt-in, and an
+            unreadable close must not quietly certify anything.
+
         TRANSPORT TRUTH IS THE EXIT CODE, NOT Invoke-DockerEventsBounded's
         verdict Ok. That verdict was built for `docker events`, where error
         text means docker refused; `docker logs` DEMUXES the container's
@@ -3699,7 +3906,10 @@ function Test-DockerLogsSinceCoherence {
         [Parameter(Mandatory = $true)]$TailProbe,   # the RAW Invoke-DockerEventsBounded result of `logs --tail 1 --timestamps` (@{ Exited; Code; Lines; ErrorText })
         [Parameter(Mandatory = $true)]$WindowLines, # string[] — the MERGED raw lines of the --since window (stdout + stderr, pre-parse)
         [Parameter(Mandatory = $true)][string]$SinceUtc,
-        [int]$ToleranceSec = 3
+        [int]$ToleranceSec = 3,
+        # The window's close, when it has one (#1446). '' = an open window,
+        # adjudicated by the original rule alone.
+        [string]$UntilUtc = ''
     )
 
     if ($null -eq $TailProbe) {
@@ -3760,7 +3970,181 @@ function Test-DockerLogsSinceCoherence {
         }
     }
 
+    # Closed window: the newest line says "stale" only while it lies INSIDE
+    # the slice. At-or-after the close it is AFTER the slice — a quiet slice
+    # and a stale segment read the same, and only the tail path can tell
+    # them apart (see the header).
+    $untilDt = $null
+    if (-not [string]::IsNullOrWhiteSpace($UntilUtc)) {
+        try { $untilDt = [datetime]::Parse($UntilUtc, $inv, $styles) } catch { $untilDt = $null }
+    }
+    if ($null -ne $untilDt -and $tailDt -ge $untilDt) {
+        return @{
+            Verdict          = 'untested'
+            DepthProbeNeeded = $true
+            Reason           = ('newest container line {0} is at-or-after --until {1} and the --since window holds no line in [{2}, {3}) — a quiet slice and a stale segment read the same here, a tail-depth read decides' -f $tailParsed.Ts, $UntilUtc, $SinceUtc, $UntilUtc)
+        }
+    }
+    if ($null -ne $untilDt) {
+        return @{ Verdict = 'stale'; Reason = ('newest container line {0} lies inside [--since {1}, --until {2}) and the --since window holds no such line — the pre-rotation segment was served' -f $tailParsed.Ts, $SinceUtc, $UntilUtc) }
+    }
     return @{ Verdict = 'stale'; Reason = ('newest container line {0} is at-or-after --since {1}, but the --since window holds no such line — the pre-rotation segment was served' -f $tailParsed.Ts, $SinceUtc) }
+}
+
+function Test-DockerLogsEmptySlice {
+    <#
+    .SYNOPSIS
+        Adjudicate an EMPTY closed `--since` window through the tail path: a
+        quiet slice, or a stale segment. PURE.
+    .DESCRIPTION
+        The second half of the closed-window coherence probe (#1454 round 2).
+        Test-DockerLogsSinceCoherence hands over whenever the newest container
+        line lies at-or-after --until while the --since window is empty: from
+        there, a quiet slice and a stale segment read the same. Two tail-path
+        reads of ONE depth decide, both fed here as data:
+
+          - TailOldest: Get-DockerTailOldestLine's answer at depth K (K = 0:
+            the whole retained log) — the instant of the OLDEST line among
+            the newest K lines;
+          - SliceProbe: the RAW Invoke-DockerEventsBounded result of
+            `logs --tail K --since S --until U --timestamps`.
+
+        `docker logs --tail K` takes its depth BEFORE the time filter
+        (measured po-2023, Docker 29.9.3, 05/12), so the slice read answers
+        "no line in the slice" twice: when the slice is quiet, and when K
+        does not reach back to it. TailOldest tells the two apart:
+
+          - the oldest of the newest K lines is AFTER UntilUtc -> the depth
+            does not reach the slice: 'untested' + DepthProbeNeeded, the
+            caller tries a deeper rung;
+          - it is at-or-before UntilUtc (covered) and the slice read holds a
+            line at-or-after SinceUtc -> 'stale': the tail path sees lines
+            of the slice that the --since read lacks — the pre-rotation
+            segment was served. Same verdict, same hold;
+          - covered and the slice read holds none -> 'coherent-silent': a
+            genuinely quiet slice, the watermark advances;
+          - depth 0 (the whole retained log): its oldest line after UntilUtc
+            -> nothing at-or-before the close exists, 'coherent-silent'; at
+            or before it while no rung covered -> deeper than the ladder,
+            'untested' without DepthProbeNeeded (held, loud — never a
+            quiet guessed from a read that did not reach);
+          - a probe that gave no answer, a slice read that was killed,
+            refused or unparseable -> 'untested'. Not measured.
+
+        ORDER IS PART OF THE CONTRACT. The caller runs the slice read
+        BEFORE the depth probe of the same rung. The newest-K set only ever
+        moves forward (lines are appended, the oldest are rotated away), so
+        "covered after the read" implies "covered at the read": the slice
+        read is then exact. Reading in the other order leaves a window in
+        which lines arriving between the two calls can push the set past the
+        close and make a non-quiet slice read as empty.
+
+        TRANSPORT TRUTH IS THE EXIT CODE (Exited + Code 0), for the reason
+        spelled out in Test-DockerLogsSinceCoherence: `docker logs` demuxes
+        the container's stderr to the CLI's stderr, so the slice read's
+        ErrorText is merged into its lines before counting.
+    #>
+    param(
+        $TailOldest,   # the Get-DockerTailOldestLine result (@{ Ok; FirstTs; Depth; Reason })
+        $SliceProbe,   # the RAW Invoke-DockerEventsBounded result of `logs --tail <K> --since S --until U --timestamps`, or $null at depth 0
+        [Parameter(Mandatory = $true)][string]$SinceUtc,
+        [Parameter(Mandatory = $true)][string]$UntilUtc,
+        [int]$ToleranceSec = 3
+    )
+
+    # Depth 0 = the whole retained log; anything else is a rung. `[int]$null`
+    # is 0 under both interpreters, so an absent Depth must not be cast: it
+    # stays -1 and is read as a rung (the slice read then decides).
+    $depth = -1
+    try { if ($null -ne $TailOldest -and $null -ne $TailOldest.Depth) { $depth = [int]$TailOldest.Depth } } catch { $depth = -1 }
+    $isWhole = ($depth -eq 0)
+
+    if ($null -eq $TailOldest) {
+        return @{ Verdict = 'untested'; Depth = $depth; Reason = 'depth probe absent — treated as not measured' }
+    }
+    $probeOk = $false
+    try { $probeOk = [bool]$TailOldest.Ok } catch { $probeOk = $false }
+    if (-not $probeOk) {
+        $why = ''
+        try { $why = [string]$TailOldest.Reason } catch { $why = '' }
+        return @{ Verdict = 'untested'; Depth = $depth; Reason = ('depth probe gave no answer — treated as not measured: {0}' -f $why) }
+    }
+
+    $styles = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $sinceDt = $null
+    $untilDt = $null
+    $oldestDt = $null
+    try {
+        $sinceDt = [datetime]::Parse($SinceUtc, $inv, $styles)
+        $untilDt = [datetime]::Parse($UntilUtc, $inv, $styles)
+        $oldestDt = [datetime]::Parse([string]$TailOldest.FirstTs, $inv, $styles)
+    } catch {
+        return @{ Verdict = 'untested'; Depth = $depth; Reason = 'since, until or the probe instant not parseable — treated as not measured' }
+    }
+    if ($null -eq $sinceDt -or $null -eq $untilDt -or $null -eq $oldestDt) {
+        return @{ Verdict = 'untested'; Depth = $depth; Reason = 'since, until or the probe instant not parseable — treated as not measured' }
+    }
+
+    $oldestTs = [string]$TailOldest.FirstTs
+    if ($oldestDt -gt $untilDt) {
+        if ($isWhole) {
+            return @{ Verdict = 'coherent-silent'; Depth = 0; Reason = ('the retained log starts at {0}, after --until {1}: no line exists at-or-before the close — a quiet slice' -f $oldestTs, $UntilUtc) }
+        }
+        return @{
+            Verdict          = 'untested'
+            DepthProbeNeeded = $true
+            Depth            = $depth
+            Reason           = ('depth {0} does not reach --until {1} (the oldest of its newest lines is {2}) — a deeper read decides' -f $depth, $UntilUtc, $oldestTs)
+        }
+    }
+    if ($isWhole) {
+        # The whole retained log reaches back at-or-before the close and no
+        # rung of the ladder covered it: the slice is inside the log, deeper
+        # than the ladder reads. Not a quiet answer.
+        return @{ Verdict = 'untested'; Depth = 0; Reason = ('the retained log starts at {0}, at-or-before --until {1}, and no tail depth reached the slice — deeper than the ladder, not measured' -f $oldestTs, $UntilUtc) }
+    }
+
+    # Covered at this depth: the slice read itself decides.
+    if ($null -eq $SliceProbe) {
+        return @{ Verdict = 'untested'; Depth = $depth; Reason = 'slice read absent — treated as not measured' }
+    }
+    $transportOk = $false
+    try { $transportOk = ([bool]$SliceProbe.Exited -and [int]$SliceProbe.Code -eq 0) } catch { $transportOk = $false }
+    if (-not $transportOk) {
+        return @{ Verdict = 'untested'; Depth = $depth; Reason = 'slice read failed (not exited or non-zero) — treated as not measured' }
+    }
+    $pool = @($SliceProbe.Lines)
+    $sliceErr = ''
+    try { $sliceErr = [string]$SliceProbe.ErrorText } catch { $sliceErr = '' }
+    if (-not [string]::IsNullOrWhiteSpace($sliceErr)) {
+        $pool += @($sliceErr -split "`r?`n" | Where-Object { $_ })
+    }
+
+    $threshold = $sinceDt.AddSeconds(-1 * [Math]::Abs($ToleranceSec))
+    $raw = 0
+    $inSlice = 0
+    $firstInSlice = $null
+    foreach ($l in @($pool)) {
+        if ([string]::IsNullOrWhiteSpace([string]$l)) { continue }
+        $raw++
+        $p = ConvertFrom-DockerLogLine -Line ([string]$l)
+        if ($null -eq $p) { continue }
+        $dt = $null
+        try { $dt = [datetime]::Parse($p.Ts, $inv, $styles) } catch { $dt = $null }
+        if ($null -eq $dt) { continue }
+        if ($dt -ge $threshold) {
+            $inSlice++
+            if ($null -eq $firstInSlice) { $firstInSlice = $p }
+        }
+    }
+    if ($inSlice -gt 0) {
+        return @{ Verdict = 'stale'; Depth = $depth; Reason = ('the tail path holds {0} line(s) at-or-after --since {1} before --until {2} (first at {3}) that the --since read lacks — the pre-rotation segment was served' -f $inSlice, $SinceUtc, $UntilUtc, $firstInSlice.Ts) }
+    }
+    if ($raw -gt 0) {
+        return @{ Verdict = 'untested'; Depth = $depth; Reason = ('the tail-path slice read returned {0} line(s), none parseable — treated as not measured' -f $raw) }
+    }
+    return @{ Verdict = 'coherent-silent'; Depth = $depth; Reason = ('no line in [--since {0}, --until {1}): the newest {2} lines reach back to {3} and none falls in the slice — a quiet slice' -f $SinceUtc, $UntilUtc, $depth, $oldestTs) }
 }
 
 function Test-ClaudishRestartWasNoOp {
@@ -3990,9 +4374,12 @@ Export-ModuleMember -Function @(
     'Get-FailoverLineFingerprint'
     'Select-NewFailoverLines'
     'Get-FailoverNextSince'
+    'Get-FailoverWindowUntil'
     'ConvertTo-Rfc3339NanoKey'
     'Get-FailoverInstanceAttribution'
     'Test-DockerLogsSinceCoherence'
+    'Test-DockerLogsEmptySlice'
+    'Get-DockerTailOldestLine'
     'Get-ClaudishServingBase'
     'Resolve-ClaudishProbeUrl'
     'Get-ClaudishProbeCandidates'

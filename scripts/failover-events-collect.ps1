@@ -20,6 +20,21 @@
 # the daemon hands back. Widening the capture to other markers is deliberately
 # out of scope: each marker needs its own allowlist review.
 #
+# THE WINDOW IS ONE SLICE, NOT THE WHOLE BACKLOG (#1446). Each read is closed
+# with `--until` at min(window start, since + -SliceMinutes), so a tick killed
+# at its docker bound costs ONE slice on the next tick, and a backlog catches
+# up one slice per tick instead of in a single unbounded catch-up that outran
+# the tick's own budget (04/12: 46 of 96 ticks not measured, four bursts).
+# The slice is TWICE the schedule (30 min for /mo 15): each tick then reads
+# two cadences while one passes, and a backlog shrinks by one cadence per
+# tick. A slice equal to the cadence would re-read the backlog one slice per
+# tick, forever (review of #1446, #1454).
+#
+# AN EMPTY SLICE IS ADJUDICATED, NOT ASSUMED (#1454). Closed at `until`, an
+# empty window is THE slice, re-read for as long as its verdict says stale —
+# so "quiet slice" and "stale segment" are told apart through the tail path
+# (see the coherence block below), never conflated.
+#
 # THERE IS NO ACTUATOR HERE, deliberately. Collecting is not acting (#173).
 # A static test in scripts/tests/claudish-failover-events.Tests.ps1 walks
 # this file's AST and refuses any Restart-*/Stop-*/docker stop|restart|kill|
@@ -91,7 +106,29 @@ param(
     # inside the drain's bound; a call that no longer fits is SKIPPED (step
     # line "skipped: budget exhausted"), the tick ends NOT MEASURED with its
     # watermark held, and it ends on its own instead of being killed.
+    # The tail-depth ladder below adds up to seven docker calls to that
+    # worst case (three rungs of two, then the whole-log probe): each takes
+    # its bound from what is left of the SAME budget, so the sum cannot.
     [int]$BudgetSec = 100,
+
+    # The window is closed at `since + SliceMinutes` (#1446). Must stay
+    # STRICTLY above the task's schedule (15 min): an up-to-date collector
+    # reads exactly its own window (`until` = the pre-invocation instant),
+    # and a backlog tick reads one slice while one schedule period passes.
+    # 30 = twice the cadence, so a backlog shrinks by one cadence per tick.
+    # Equal to the cadence, a backlog would be re-read one slice per tick
+    # and never caught up (measured on the review of #1446: 15 min of
+    # watermark for 15 min of clock). Same default in the module's
+    # Get-FailoverWindowUntil; a pin holds the two together.
+    [int]$SliceMinutes = 30,
+
+    # Tail depths of the empty-slice ladder (#1454), shallowest first. Each
+    # rung is one slice read and one depth probe through the tail path. The
+    # last is larger than any retained log (1e8 lines is 2 GB at the
+    # smallest line docker writes): the whole retained log, read the way
+    # --since cannot lie. Shallower rungs exist only to spare the daemon a
+    # full backward scan on the common cases.
+    [int[]]$TailDepths = @(100, 10000, 100000000),
 
     [long]$MaxLogBytes = 5242880,
     [int]$KeepRotated = 5,
@@ -233,11 +270,26 @@ if ([string]::IsNullOrWhiteSpace($sinceUtc)) {
 # the pre-invocation instant instead makes the next window overlap this one by
 # the call's own latency, and Select-NewFailoverLines' ring drops the re-read.
 $windowStartUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $Invariant)
+# ...AND THE WINDOW IS CLOSED AT ITS END (#1446). `--since` alone read
+# "everything since the watermark", so a tick killed at its bound — which
+# holds the watermark, rightly — made the NEXT window bigger, not smaller: one
+# slow read spiralled into a burst until a lucky fast read swallowed the log
+# (hub, 04/12: 46 of 96 ticks not measured, bursts up to 25, catch-ups of
+# 116 000-287 000 lines that outran the tick's own budget). The close is
+# min(window start, since + SliceMinutes): an up-to-date collector reads
+# exactly the window it read before, a backlog catches up one slice — two
+# cadences — per tick.
+# Both bounds are rendered before the call, so a line written during it is
+# neither read twice nor skipped (the ring drops a boundary re-read).
+$untilUtc = Get-FailoverWindowUntil -SinceUtc $sinceUtc -WindowStartUtc $windowStartUtc -SliceMinutes $SliceMinutes
+# Both forms are fixed-width UTC: ordinal order is chronological order. True =
+# this tick read a whole slice and left backlog behind for the next one.
+$sliceSaturated = ([string]::CompareOrdinal($untilUtc, $windowStartUtc) -lt 0)
 $budgetExhausted = $false
 $logsBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
 if ($logsBound.Run) {
-    Write-Output (Format-CollectorStepLine -Step 'docker-logs-since' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s since={1}({2})' -f $logsBound.TimeoutSec, $sinceUtc, $sinceSource))
-    $res = Invoke-DockerEventsBounded -DockerArgs @('logs', $Container, '--since', $sinceUtc, '--timestamps') -TimeoutSec $logsBound.TimeoutSec
+    Write-Output (Format-CollectorStepLine -Step 'docker-logs-since' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s since={1}({2}) until={3}' -f $logsBound.TimeoutSec, $sinceUtc, $sinceSource, $untilUtc))
+    $res = Invoke-DockerEventsBounded -DockerArgs @('logs', $Container, '--since', $sinceUtc, '--until', $untilUtc, '--timestamps') -TimeoutSec $logsBound.TimeoutSec
     # A KILLED `docker logs` IS A TRUNCATED WINDOW, NOT A CLOSED ONE (#1247).
     # Invoke-DockerEventsBounded carries the `docker events` semantics, where
     # the kill is how a healthy window closes (closed-by-kill = Ok). `docker
@@ -283,17 +335,90 @@ $pool = @($pool | Where-Object { $_ })
 # a healthy one-line tail can land entirely on the container's stderr.
 # 'stale' or an inconclusive probe both hold the watermark and exit 1 — a
 # tick not measured costs one tick, a swallowed window costs the history.
+#
+# CLOSED WINDOW, EMPTY SLICE (#1454 round 2). The verdict carries -UntilUtc.
+# A newest container line INSIDE the slice is 'stale' on proof, as before. A
+# newest line at-or-after the close says nothing about the slice itself: a
+# QUIET slice (calm minutes inside a backlog, a line logged between the
+# window read and the tail-1 probe, a watermark older than a recreated
+# container's first line) and a stale segment read exactly the same — and
+# with a closed window a false 'stale' is no longer one skipped tick, since
+# the same empty slice is re-read and held for good. The verdict then asks
+# for a depth probe, and the tail path decides rung by rung (-TailDepths,
+# then the whole retained log):
+#   1. the SLICE read, `logs --tail K --since S --until U` — through the
+#      tail path, which does not lie where --since can;
+#   2. the DEPTH probe, `logs --tail K` (Get-DockerTailOldestLine): how far
+#      back the newest K lines reach, read at O(1).
+# docker takes --tail BEFORE the time filter (measured po-2023, 05/12:
+# `--tail 200 --since S --until U` answers 0 lines where `--tail 20000`
+# answers the slice's 132), so the slice read says "nothing" both for a
+# quiet slice and for a depth that does not reach it — hence the pair.
+# Covered and empty = quiet (measured); covered and not empty = stale
+# (proof); not covered = the next rung. The ORDER is part of the contract:
+# the slice read runs BEFORE the depth probe, because the newest-K set only
+# moves forward — covered after the read means covered at the read
+# (Test-DockerLogsEmptySlice). Every verdict here is pure logic; every call
+# is bounded from the tick's budget.
 $coherence = @{ Verdict = 'untested'; Reason = 'not run' }
+# The depth whose reads produced the verdict: -1 = the ladder was not
+# consulted, 0 = the whole retained log, K = that rung.
+$tailDepth = -1
 if ($res.Ok) {
     $tailBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
     if ($tailBound.Run) {
         Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s window-lines={1}' -f $tailBound.TimeoutSec, $pool.Count))
         $tailProbe = Invoke-DockerEventsBounded -DockerArgs @('logs', $Container, '--tail', '1', '--timestamps') -TimeoutSec $tailBound.TimeoutSec
-        $coherence = Test-DockerLogsSinceCoherence -TailProbe $tailProbe -WindowLines $pool -SinceUtc $sinceUtc
+        $coherence = Test-DockerLogsSinceCoherence -TailProbe $tailProbe -WindowLines $pool -SinceUtc $sinceUtc -UntilUtc $untilUtc
     } else {
         $budgetExhausted = $true
         Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail' -ElapsedSec (Get-CollectorElapsedSec) -Detail 'skipped: budget exhausted')
         $coherence = @{ Verdict = 'untested'; Reason = 'budget exhausted before the tail probe' }
+    }
+}
+if ($coherence['DepthProbeNeeded']) {
+    foreach ($depth in @($TailDepths)) {
+        $tailDepth = $depth
+        # 1. the slice read, at this rung's depth.
+        $sliceBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
+        if (-not $sliceBound.Run) {
+            $budgetExhausted = $true
+            Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-slice' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('depth={0} skipped: budget exhausted' -f $depth))
+            $coherence = @{ Verdict = 'untested'; Reason = 'budget exhausted before the tail-path slice read' }
+            break
+        }
+        Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-slice' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s depth={1}' -f $sliceBound.TimeoutSec, $depth))
+        $sliceProbe = Invoke-DockerEventsBounded -DockerArgs @('logs', $Container, '--tail', "$depth", '--since', $sinceUtc, '--until', $untilUtc, '--timestamps') -TimeoutSec $sliceBound.TimeoutSec
+        # 2. the depth probe of the SAME rung — after the slice read (see
+        # the ORDER note above).
+        $depthBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
+        if (-not $depthBound.Run) {
+            $budgetExhausted = $true
+            Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-depth' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('depth={0} skipped: budget exhausted' -f $depth))
+            $coherence = @{ Verdict = 'untested'; Reason = 'budget exhausted before the tail-depth probe' }
+            break
+        }
+        Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-depth' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s depth={1}' -f $depthBound.TimeoutSec, $depth))
+        $tailOldest = Get-DockerTailOldestLine -Container $Container -Depth $depth -TimeoutSec $depthBound.TimeoutSec
+        $coherence = Test-DockerLogsEmptySlice -TailOldest $tailOldest -SliceProbe $sliceProbe -SinceUtc $sinceUtc -UntilUtc $untilUtc
+        if (-not $coherence['DepthProbeNeeded']) { break }
+    }
+    if ($coherence['DepthProbeNeeded']) {
+        # No rung reaches back to the close. The whole retained log says
+        # which: its oldest line after the close = nothing at-or-before it
+        # exists, a quiet slice; at-or-before it = the slice sits deeper
+        # than the ladder reads, NOT MEASURED (held, and the record says so).
+        $tailDepth = 0
+        $wholeBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
+        if ($wholeBound.Run) {
+            Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-depth' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s depth=0 (whole retained log)' -f $wholeBound.TimeoutSec))
+            $tailOldest = Get-DockerTailOldestLine -Container $Container -Depth 0 -TimeoutSec $wholeBound.TimeoutSec
+            $coherence = Test-DockerLogsEmptySlice -TailOldest $tailOldest -SliceProbe $null -SinceUtc $sinceUtc -UntilUtc $untilUtc
+        } else {
+            $budgetExhausted = $true
+            Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-depth' -ElapsedSec (Get-CollectorElapsedSec) -Detail 'depth=0 skipped: budget exhausted')
+            $coherence = @{ Verdict = 'untested'; Reason = 'budget exhausted before the whole-log depth probe' }
+        }
     }
 }
 $measured = $res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence.Verdict -eq 'coherent-silent')
@@ -401,7 +526,10 @@ if ($measured -and $new.Kept.Count -gt 0) {
 # the NOT MEASURED line below ("watermark held") and the probe's own contract
 # ("an inconclusive probe holds the watermark"). Keying on $measured holds it
 # in every not-measured case; 'stale' still wins with its own reason.
-$watermark = Get-FailoverNextSince -InvocationOk $measured -WindowStartUtc $windowStartUtc -PreviousSinceUtc $sinceUtc -CoherenceVerdict $coherence.Verdict
+# The candidate is the window's CLOSE ($untilUtc), not its open instant
+# (#1446): on an up-to-date tick both are the same instant, and on a backlog
+# tick the watermark advances by exactly the slice that was read.
+$watermark = Get-FailoverNextSince -InvocationOk $measured -WindowStartUtc $untilUtc -PreviousSinceUtc $sinceUtc -CoherenceVerdict $coherence.Verdict
 
 $record = [PSCustomObject]@{
     AtUtc            = $tickStart.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $Invariant)
@@ -412,8 +540,21 @@ $record = [PSCustomObject]@{
     # separates "stale segment served" from "quiet log" when reading this
     # record days later.
     CoherenceReason  = $coherence.Reason
+    # #1454: the tail depth whose reads produced the coherence verdict.
+    # -1 = the empty-slice ladder was not consulted (the window held lines,
+    # the tail-1 line was before --since, or it lay INSIDE the slice: stale
+    # on proof); 0 = the whole retained log adjudicated; K = that rung of
+    # -TailDepths. With CoherenceReason it replays an empty-slice tick days
+    # later: which depth, how far back it reached, what was decided.
+    TailDepth        = $tailDepth
     SinceUtc         = $sinceUtc
     SinceSource      = $sinceSource
+    # #1446: the close this tick asked for, and whether it was a slice of a
+    # deeper backlog (true) or the window's own end (false). A run of
+    # SliceSaturated=True records is a backlog being caught up, one tick at a
+    # time — readable days later, when the burst itself is long over.
+    UntilUtc         = $untilUtc
+    SliceSaturated   = $sliceSaturated
     LinesSeen        = $pool.Count
     FailoverLines    = $failover.Count
     # Dropped = allowlist refusals. Counted, never written: a number here says
