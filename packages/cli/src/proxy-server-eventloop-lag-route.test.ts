@@ -10,7 +10,8 @@
  * synchronous block is recorded, and a windowed read RETIRES.
  */
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { setDiagOutput, setStderrQuiet } from "./logger.js";
 import { createProxyServer, lagProbeWindows } from "./proxy-server.js";
 import type { ProxyServer } from "./types.js";
 
@@ -107,6 +108,88 @@ describe("#587/#615 — the instrument measures a real block and retires by wind
       expect(retired.eventLoopMaxMs as number).toBeGreaterThanOrEqual(200);
     } finally {
       Object.assign(lagProbeWindows, saved);
+    }
+  });
+});
+
+// CR #1456 point 3. The line is the instrument a flip segment joins on, so it
+// is pinned on BOTH sides of its 250 ms threshold: a silent loss and a
+// sub-threshold line are each a red test. `logStderr` writes to stderr only
+// when no DiagOutput is attached and stderr is not quiet — two module-level
+// flags another test file may have set (and `setStderrQuiet` has no getter),
+// so the capture resets both to their defaults and says so.
+function captureStderr(): { writes: string[]; restore: () => void } {
+  const writes: string[] = [];
+  const orig = process.stderr.write;
+  (process.stderr.write as unknown) = ((s: unknown) => {
+    writes.push(String(s));
+    return true;
+  }) as typeof process.stderr.write;
+  return {
+    writes,
+    restore: () => {
+      (process.stderr.write as unknown) = orig;
+    },
+  };
+}
+
+const blockFor = (ms: number) => {
+  const t0 = performance.now();
+  while (performance.now() - t0 < ms) {
+    // spin
+  }
+};
+
+const lagLines = (writes: string[]) => writes.filter((w) => w.includes("[EventLoop] lag="));
+
+describe("#587/#615 — the [EventLoop] log line is pinned on both sides of 250 ms", () => {
+  beforeEach(() => {
+    setDiagOutput(null);
+    setStderrQuiet(false);
+  });
+
+  test("one line for a ≥250 ms block, none for a sub-threshold one", async () => {
+    const cap = captureStderr();
+    try {
+      await startProxy();
+      await sleep(120); // a few idle ticks; nothing over 250 ms yet
+      cap.writes.length = 0;
+
+      blockFor(350);
+      await sleep(80); // let the 20 ms tick observe the block
+      const after = lagLines(cap.writes);
+      expect(after).toHaveLength(1);
+      // The value is the block itself: `[claudish] [EventLoop] lag=NNNms`.
+      const value = Number(/lag=(\d+)ms/.exec(after[0])?.[1]);
+      expect(Number.isFinite(value)).toBe(true);
+      expect(value).toBeGreaterThanOrEqual(250);
+
+      cap.writes.length = 0;
+      blockFor(80);
+      await sleep(80);
+      expect(lagLines(cap.writes)).toHaveLength(0);
+    } finally {
+      cap.restore();
+    }
+  });
+
+  test("a shut-down server's probe is dead — a block after shutdown logs nothing", async () => {
+    const cap = captureStderr();
+    try {
+      const proxy = await startProxy();
+      await sleep(60);
+      await proxy.shutdown();
+      activeProxy = null; // already shut down: afterEach must not repeat it
+      cap.writes.length = 0;
+
+      blockFor(350);
+      await sleep(80);
+      // v14 builds and tears down servers in-process. Without the
+      // `clearInterval` in `shutdown`, every built server keeps a live timer
+      // and this block prints one line per server ever built in this process.
+      expect(lagLines(cap.writes)).toHaveLength(0);
+    } finally {
+      cap.restore();
     }
   });
 });

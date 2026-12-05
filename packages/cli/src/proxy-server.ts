@@ -2984,9 +2984,14 @@ export async function createProxyServer(
         //
         // NB on the replatform /health: the #587 event-loop lag counters are
         // published again (#641 R1, ported verbatim from main); the flip
-        // segment can date its flips on `eventLoopMax60sMs` once more. 0 on a
-        // fresh process; the fields retire by window, so a stale non-zero
-        // reading cannot pin an episode.
+        // segment can date its flips on `eventLoopMax60sMs` once more. Not
+        // necessarily 0 on a fresh process — a cold Windows seat measured
+        // ~18.5 ms of pure timer granularity (CR #1456 point 2). The TWO
+        // WINDOWED fields (`eventLoopMax60sMs`, `eventLoopBlockedMs5m`) retire
+        // by window, so a stale non-zero reading there cannot pin an episode;
+        // `eventLoopMaxMs` does NOT retire — it is the cumulative high-water
+        // mark, so one GC pause can pin it forever. Date episodes with the
+        // windowed max.
         eventLoopMax60sMs: lagWindowed(lagProbeWindows.maxMs, "max"),
         eventLoopBlockedMs5m: lagWindowed(lagProbeWindows.blockedMs, "blockedSum"),
         eventLoopMaxMs: Math.round(lagMaxCumulative * 10) / 10,
@@ -3882,6 +3887,11 @@ export async function createProxyServer(
     getActiveStreams: () => streamTracker.getActiveStreams(),
     ...(advisorPanel ? { advisorPanel } : {}),
     shutdown: async () => {
+      // CR #1456 point 1: v14 builds and tears down servers IN-PROCESS, so a
+      // timer left running would outlive its server and print one
+      // `[EventLoop] lag=` line per block PER BUILT SERVER (main's design is
+      // one line per block). First statement here, as on main.
+      clearInterval(lagTimer);
       // #631, ported to the Bun.serve stack (#641 G2). On the fork's
       // @hono/node-server the shutdown gate polled each connection's Node
       // handles (`req.complete && !res.writableEnded`): count CONSUMABLE
