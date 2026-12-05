@@ -682,6 +682,124 @@ def test_main_exits():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ------------------------------------- 7. the child: exit code and stderr drain
+
+
+def _fake_sevenz(tmp, stream_path, tag, code=0, flood=0, flood_first=False):
+    """A stand-in for the `7z` binary: `find_7z` accepts any EXISTING path, so
+    a launcher is enough. The payload writes `flood` bytes to stderr (before
+    or after the stream) and exits `code` — the two facts the real child
+    carries and that used to be ignored or read too late."""
+    payload = os.path.join(tmp, "fake7z_%s.py" % tag)
+    with open(payload, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(
+            "import sys\n"
+            "flood = b'7z: warning, a member could not be extracted\\n' * %d\n"
+            "if %r:\n"
+            "    sys.stderr.buffer.write(flood)\n"
+            "    sys.stderr.buffer.flush()\n"
+            "sys.stdout.buffer.write(open(%r, 'rb').read())\n"
+            "sys.stdout.buffer.flush()\n"
+            "if not %r:\n"
+            "    sys.stderr.buffer.write(flood)\n"
+            "    sys.stderr.buffer.flush()\n"
+            "sys.exit(%d)\n"
+            % (max(1, flood // 50), bool(flood_first), stream_path,
+               bool(flood_first), code))
+    if os.name == "nt":
+        shim = os.path.join(tmp, "fake7z_%s.bat" % tag)
+        with open(shim, "w", newline="\r\n") as fh:
+            fh.write('@echo off\n"%s" "%s" %%*\n' % (sys.executable, payload))
+    else:
+        shim = os.path.join(tmp, "fake7z_%s.sh" % tag)
+        with open(shim, "w", newline="\n") as fh:
+            fh.write('#!/bin/sh\nexec "%s" "%s" "$@"\n'
+                     % (sys.executable, payload))
+        os.chmod(shim, 0o755)
+    return shim
+
+
+def test_the_child_is_reaped():
+    """The `7z` child's TWO properties the streaming reader depends on.
+
+    1. Its EXIT CODE is a verdict: a child that exits non-zero after emitting
+       a stream the reader found consistent still did not yield every member
+       the header listed (7-Zip 1 = warning "a member not processed"). That
+       table is not the day's: exit 2's band (unreadable), one line, no
+       traceback — never a rendered number.
+    2. Its STDERR is drained WHILE the stream is read. `7z` talks on stderr
+       as it goes; once that pipe's buffer is full the child blocks on its
+       next write, its stdout stops, and a reader that only reads stderr
+       after `read_stream()` returns waits on a stream that never resumes
+       (deadlock). The flood pin writes the noise BEFORE the stream, so a
+       late reader cannot finish at all — it is bounded by a timeout, never
+       left to hang CI.
+    """
+    import py7zr
+    tmp = tempfile.mkdtemp(prefix="lane-archive-child-")
+    try:
+        cdir = os.path.join(tmp, "corpus")
+        build_corpus(cdir)
+        archive = build_archive(os.path.join(tmp, "captures-2026-12-02.7z"), cdir)
+        header = lar.read_header(archive, "2026-12-02")
+        outdir = os.path.join(tmp, "out")
+        with py7zr.SevenZipFile(archive, "r") as z:
+            z.extractall(path=outdir)
+        stream_path = os.path.join(tmp, "stream.bin")
+        size_sum = 0
+        with open(stream_path, "wb") as fh:
+            for stored, _name, size in header:
+                with open(os.path.join(outdir, stored.replace("/", os.sep)),
+                          "rb") as member:
+                    fh.write(member.read())
+                size_sum += size
+        check("child/the stand-in stream is the day's members",
+              size_sum > 0 and size_sum == os.path.getsize(stream_path),
+              "%d != %d" % (size_sum, os.path.getsize(stream_path)))
+
+        # 1. A non-zero exit with a consistent stream: exit 2, one line.
+        failing = _fake_sevenz(tmp, stream_path, "exit1", code=1)
+        code, out, err = _run_main(["--archive", archive, "--sevenz", failing])
+        check("child/a non-zero 7z exit is refused (exit 2)", code == 2,
+              "code=%s err=%r" % (code, err))
+        check("child/a non-zero 7z exit says it in one line",
+              err.count("\n") == 1 and "Traceback" not in err, repr(err))
+        check("child/a non-zero 7z exit names the exit code",
+              "7z exited 1" in err, repr(err))
+        check("child/a non-zero 7z exit renders no table",
+              LANE_A not in out, out[:200])
+
+        # 2. A chatty child: >64 KiB of stderr BEFORE the stream. Read late,
+        #    this deadlocks; drained concurrently, the run completes.
+        flooder = _fake_sevenz(tmp, stream_path, "flood", code=0,
+                               flood=256 * 1024, flood_first=True)
+        import subprocess
+        try:
+            p = subprocess.run(
+                [sys.executable,
+                 os.path.join(_HERE, "..", "lane-archive-report.py"),
+                 "--archive", archive, "--sevenz", flooder],
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=120,
+                env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+            rc, out, err = p.returncode, p.stdout or "", p.stderr or ""
+            timed_out = False
+        except subprocess.TimeoutExpired as exc:
+            rc, out, err, timed_out = None, "", str(exc), True
+        check("child/a 256 KiB stderr flood before the stream does not deadlock",
+              not timed_out, "timed out (the stderr pipe was read too late)")
+        check("child/a flooded child still renders the day (exit 0)",
+              rc == 0 and "Traceback" not in out + err,
+              "rc=%s out=%r err=%r" % (rc, out[:200], err[:200]))
+        check("child/the flood does not swallow the table",
+              LANE_A in out or "nb-coder" in out, out[:200])
+    except Exception as exc:                          # pragma: no cover
+        check("child/the fixture builds", False,
+              "%s: %s" % (type(exc).__name__, exc))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_windows()
     test_envelope()
@@ -689,6 +807,7 @@ if __name__ == "__main__":
     test_equivalence()
     test_sevenz_pipeline()
     test_main_exits()
+    test_the_child_is_reaped()
     if FAILS:
         print("FAILED: %d -> %s" % (len(FAILS), FAILS))
         sys.exit(1)
