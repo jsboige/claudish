@@ -502,6 +502,53 @@ def _pin_a_bracketed_folder_is_a_folder(root):
         assert ids == ["aaaa1111"], (args, ids)
 
 
+def _pin_compact_json_is_read(root):
+    # Claude Code writes COMPACT JSON; the helpers above emit spaced JSON.
+    # The real wire form is pinned here line by line, arming, result, queue
+    # line and deletion, so the reader's needles are proven on both forms.
+    projects = pathlib.Path(root) / "projects"
+    _write(projects / "lane-a" / "s-1.jsonl", [
+        '{"parentUuid":"p1","isSidechain":false,"userType":"external",'
+        '"cwd":"/w","sessionId":"s-1","version":"2.1.153","gitBranch":"main",'
+        '"message":{"id":"msg_01","type":"message","role":"assistant",'
+        '"model":"m","content":[{"type":"tool_use","id":"toolu_01",'
+        '"name":"CronCreate","input":{"cron":"37 */5 * * *","prompt":"P",'
+        '"recurring":true}}],"stop_reason":null},'
+        '"timestamp":"2026-12-05T04:00:00.000Z","type":"assistant"}',
+        '{"parentUuid":"p2","message":{"role":"user","content":[{"tool_use_id":'
+        '"toolu_01","type":"tool_result","content":"Scheduled recurring job '
+        '75e40001 (Every 5 hours at :37). Session-only (not written to disk, '
+        'dies when Claude exits)."}]},"timestamp":"2026-12-05T04:00:00.500Z",'
+        '"type":"user","toolUseResult":{"id":"75e40001","humanSchedule":'
+        '"Every 5 hours at :37","recurring":true,"durable":false}}',
+        '{"type":"queue-operation","operation":"enqueue",'
+        '"timestamp":"2026-12-05T04:05:00.000Z","content":"Q","sessionId":"s-1"}',
+        '{"parentUuid":"p3","message":{"role":"assistant","content":[{"type":'
+        '"tool_use","id":"toolu_02","name":"CronDelete","input":'
+        '{"id":"75e40001"}}]},"timestamp":"2026-12-05T05:00:00.000Z",'
+        '"type":"assistant"}',
+        '{"parentUuid":"p4","message":{"role":"user","content":[{"tool_use_id":'
+        '"toolu_02","type":"tool_result","content":"Cancelled job '
+        '75e40001.\\n\\n"}]},"timestamp":"2026-12-05T05:00:00.500Z",'
+        '"type":"user","toolUseResult":{"id":"75e40001"}}',
+    ])
+    done, data = _json(["--projects-dir", projects])
+    ws = _workspace(data)
+    assert ws["transcripts"] == 1, ws["transcripts"]
+    assert ws["live"] == [], ws["live"]
+    assert [d["id"] for d in ws["deletions"]] == ["75e40001"], ws["deletions"]
+    assert ws["deletions"][0]["deleted_at"] == "2026-12-05T05:00:00.500Z", (
+        ws["deletions"])
+    assert ws["bad_lines"] == 0, ws["bad_lines"]
+    # The queue line and the assistant records were read on the compact form.
+    assert [s["session"] for s in ws["sessions_without_cron"]] == ["s-1"], (
+        ws["sessions_without_cron"])
+    firing = ws["sessions_without_cron"][0]
+    assert firing["queue_operations"] == 1, firing
+    assert firing["assistant_messages"] == 2, firing
+    assert done.returncode == 1, done.returncode
+
+
 def _pin_text_and_json_agree(root):
     projects = pathlib.Path(root) / "projects"
     _write(projects / "lane-a" / "s-1.jsonl",
@@ -671,6 +718,10 @@ def test_a_bracketed_folder_is_a_folder(tmp_path):
     _pin_a_bracketed_folder_is_a_folder(tmp_path)
 
 
+def test_compact_json_is_read(tmp_path):
+    _pin_compact_json_is_read(tmp_path)
+
+
 def test_text_and_json_agree(tmp_path):
     _pin_text_and_json_agree(tmp_path)
 
@@ -706,6 +757,7 @@ PINS = (
     test_input_errors_exit_2,
     test_arguments_agree,
     test_a_bracketed_folder_is_a_folder,
+    test_compact_json_is_read,
     test_text_and_json_agree,
     test_mutant_a_dumping_every_block_breaks_non_disclosure,
     test_mutant_b_text_id_only_breaks_the_id_pin,
