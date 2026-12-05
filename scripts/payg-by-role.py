@@ -16,16 +16,20 @@ Counting traps this script exists to avoid
 1. reqN RESTARTS, so `N` alone is NOT a key (#48, measured). Two resp files named
    `r10100` exist — one from 27/10, one from 28/10. A pair is accepted only when
    both halves name the same `N` AND the response timestamp falls inside
-   [req_ts, req_ts + MAX_STREAM_S]; everything else is reported UNMATCHED, never
-   guessed.
+   [req_ts, req_ts + MAX_STREAM_S] AND no later request with the same key
+   precedes that response (a response is credited ONCE — trap 6); everything
+   else is reported UNMATCHED, never guessed.
 2. The capture directory is FLAT and holds ~145k files. `glob` dies there (>120 s,
    and returns an EMPTY set under write load — silence is not "no traffic").
    One `os.scandir` pass, no glob, no recursion — and NO `is_file()`: on a
    Docker-Desktop bind mount each stat costs ~14 ms, measured 2026-10-28 as
    5.6 s of CPU inside 35 min of wall clock for a 24 h run (I/O-blocked on
    145k per-entry stats, not on work). The name decides; the regexes already
-   require a .json/.sse suffix. Body reads are bounded by --max-pairs and the
-   overflow is REPORTED, never silently dropped.
+   require a .json/.sse suffix. By role, the request opens are bounded by
+   --max-pairs and the overflow is REPORTED, never silently dropped. Under
+   --by-seat EVERY request in the window is opened (HEAD_BYTES each, matched
+   or not): a seat's coverage is resolved pairs over its REQUESTS, so there
+   --max-pairs bounds the pairs, not the opens.
 3. A role is read from the request BODY, never inferred from the served model:
    `glm-5.3` serves sonnet, fable and haiku requests alike.
 4. PAYG is decided by an explicit MODEL -> PLAN table (below), never by "not
@@ -35,13 +39,23 @@ Counting traps this script exists to avoid
 5. Request bodies can be megabytes (msgs=446). Only the first HEAD_BYTES of each
    request file is read — the `model` field is at the top of the JSON object.
 6. The capture counter is PER PROCESS and ZERO-PADDED on both halves
-   (`req-1-0001-…` / `resp-1-r0001-…`). Key the pairing on `(pid, int(N))`:
-   normalising ONE side only hides the first 999 requests of every process
-   START (measured 03/12 — the pairing missed 41 % of that window; measured
-   04/12 on the hub's last 24 h: 3 starts, 2 997 requests, 3.4 % of 88 572 —
-   so the blind spot is per RESTART, not a fixed share, and it reads as a
-   per-seat fact). The repo already applies this rule elsewhere:
-   `native-consumption.py` keys on `(pid, int(N))` for the same reason.
+   (`req-1-0001-…` / `resp-1-r0001-…`). The key is `(pid, N)`, normalised the
+   SAME way on both halves — literally `N.lstrip("0") or "0"`: `"0001"` reads
+   `"1"` and `"0000"` reads `"0"`. The regexes have already made `N`
+   digits-only, so this equals `int(N)` without parsing one. Normalising ONE
+   side only hides the first 999 requests of every process START (measured
+   03/12 — the pairing missed 41 % of that window; measured 04/12 on the
+   hub's last 24 h: 3 starts, 2 997 requests, 3.4 % of 88 572 — so the blind
+   spot is per RESTART, not a fixed share, and it reads as a per-seat fact).
+   The repo already applies the rule elsewhere: `native-consumption.py` keys
+   on `(pid, int(N))` for the same reason.
+   The pid is `1` for every container life, so a restart REPLAYS the counter:
+   a request whose process died before its response landed shares its key
+   with the next life's request, and while the two windows overlap that one
+   response would make two pairs. It is credited to the LATEST request at or
+   before it; the dead one is UNMATCHED. Measured on the hub corpus
+   02/12–05/12 (3.6 days, 142 299 pairs): 0 such shapes — the rule changes
+   nothing measured.
 
 By seat (--by-seat)
 -------------------
@@ -70,6 +84,7 @@ Exit: 0 ok, 2 nothing in the window, an unreadable capture dir, or selftest fail
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import io
 import json
@@ -78,6 +93,8 @@ import re
 import sys
 import tempfile
 import time
+import traceback
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 
@@ -214,9 +231,10 @@ def read_request_meta(path: str) -> dict:
 
     The envelope is PARSED, never regexed: a `"lane"` inside a tool result or a
     message must not win (the trap `traffic-consumption.py` pins on its side).
-    Only the envelope keys are read — the body is never parsed here.
+    Only the envelope keys the seat table uses are read — the body is never
+    parsed here.
     """
-    meta = {"model": "", "machine": "", "lane": "", "entrypoint": "", "device_id8": "",
+    meta = {"model": "", "machine": "", "lane": "", "entrypoint": "",
             "meta_fail": ""}
     try:
         with open(path, "rb") as f:
@@ -231,7 +249,7 @@ def read_request_meta(path: str) -> dict:
         try:
             env = json.loads(head[:i].rstrip().rstrip(",") + "}")
             if isinstance(env, dict):
-                for k in ("machine", "lane", "entrypoint", "device_id8"):
+                for k in ("machine", "lane", "entrypoint"):
                     v = env.get(k)
                     meta[k] = "" if v is None else str(v)
             else:
@@ -277,6 +295,12 @@ def scan(captures: str, since_ts: float, until_ts: float, max_pairs: int = 4000,
     # a process lifetime reads as a per-seat fact. The blind spot was 41 %.
     reqs = defaultdict(list)   # (pid, N) -> [(ts, path, raw_ts)]
     resps = defaultdict(list)  # (pid, N) -> [(ts, model, raw_ts)]
+    # Requests in (until_ts, until_ts + MAX_STREAM_S]: OUTSIDE the window, so
+    # never paired nor counted, but kept as SHADOWS. A response just past the
+    # upper bound may belong to a request that is itself past it; without its
+    # time, the older in-window request of the same (pid, N) would take that
+    # response (independent finding on #1469, 05/12).
+    margin = defaultdict(list)  # (pid, N) -> [ts]
     try:
         entries = os.scandir(captures)
     except OSError as e:
@@ -295,9 +319,13 @@ def scan(captures: str, since_ts: float, until_ts: float, max_pairs: int = 4000,
                 if not m:
                     continue
                 ts = parse_ts(m.group(3))
-                if ts is None or ts < since_ts or ts > until_ts:
+                if ts is None or ts < since_ts or ts > until_ts + MAX_STREAM_S:
                     continue
-                reqs[m.group(1), m.group(2).lstrip("0") or "0"].append((ts, entry.path, m.group(3)))
+                key = m.group(1), m.group(2).lstrip("0") or "0"
+                if ts > until_ts:
+                    margin[key].append(ts)
+                    continue
+                reqs[key].append((ts, entry.path, m.group(3)))
             elif name.startswith("resp-"):
                 m = RESP_RE.match(name)
                 if not m:
@@ -319,13 +347,33 @@ def scan(captures: str, since_ts: float, until_ts: float, max_pairs: int = 4000,
     by_seat_mode = reader is read_request_meta
     for key, items in reqs.items():
         cand = sorted(resps.get(key, []))
-        for ts, path, raw in items:
-            ok = [c for c in cand if ts <= c[0] <= ts + MAX_STREAM_S]
+        # A response is credited to ONE request — the latest one at or before
+        # it (#1400 follow-up 6). The pid is `1` for every container life, so
+        # a restart replays the counter: a request whose process died before
+        # its response landed shares its `(pid, N)` with the next life's
+        # request, and while the two windows overlap the one response made
+        # two pairs. `first_later[i]` is the first request of the same key
+        # AFTER items[i] (None when there is none); a candidate at or after
+        # it belongs to that later request, never to this one.
+        first_later = None
+        shadows = margin.get(key, [])
+        if len(items) + len(shadows) > 1:
+            times = sorted([t for t, _p, _r in items] + shadows)
+            first_later = []
+            for t, _p, _r in items:
+                j = bisect_right(times, t)
+                first_later.append(times[j] if j < len(times) else None)
+        for i, (ts, path, raw) in enumerate(items):
+            shadow = first_later[i] if first_later else None
+            ok = [c for c in cand if ts <= c[0] <= ts + MAX_STREAM_S
+                  and not (shadow is not None and shadow <= c[0])]
             if len(ok) == 1:
-                # The body read is the other measured cost (one open per pair).
-                # Past the bound the pair is counted as capped, NEVER silently
-                # dropped: a truncated window that reports itself complete is
-                # the same lie as a glob returning an empty set.
+                # The body read is the other measured cost. By role it is one
+                # open per pair, so --max-pairs bounds it; under --by-seat
+                # every request of the window is opened, whatever becomes of
+                # it. Past the bound the pair is counted as capped, NEVER
+                # silently dropped: a truncated window that reports itself
+                # complete is the same lie as a glob returning an empty set.
                 if len(pairs) >= max_pairs:
                     capped += 1
                     if by_seat_mode:
@@ -488,7 +536,12 @@ def render_by_seat(agg, stats, hours, since=None, until=None):
             rn = sum(plans.values())
             rp = plans.get("payg", 0)
             detail = " · ".join(f"{k}={v}" for k, v in plans.most_common())
-            out.append(f"      {role:22} n={rn:5d} payg={rp:5d} ({100.0 * rp / rn:5.1f}%)  {detail}")
+            # The seat row's own rule, one level down: no pair, no share. The
+            # renderer is TOTAL — a zero-count role must not divide by zero
+            # (05/12 mutation run: three mutants died here by the crash,
+            # naming nothing).
+            share = f"{100.0 * rp / rn:5.1f}%" if rn else "  n/a"
+            out.append(f"      {role:22} n={rn:5d} payg={rp:5d} ({share})  {detail}")
     return "\n".join(out)
 
 
@@ -560,6 +613,87 @@ def render(by_role, served, stats, hours, since=None, until=None):
 
 
 def selftest():
+    """The verdict around `_selftest_pins`: a red is NAMED, never a traceback.
+
+    A selftest that dies on an exception exits 1 and names nothing: in the
+    05/12 mutation run on #1400 seven mutants were caught by the crash alone,
+    which cannot tell the headline fix from a typo. The checks that already
+    failed are printed, then the raise with its line — and that line says the
+    checks after it did NOT run (the full traceback goes to stderr).
+    """
+    fails = []
+    raised = None
+    try:
+        _selftest_pins(fails)
+    except Exception as e:  # noqa: BLE001 — the red is REPORTED, never hidden
+        traceback.print_exc()
+        raised = e
+    counts = _checks_per_corpus()
+    total = sum(counts) if counts else None
+    if fails or raised is not None:
+        red = len(fails) + (1 if raised is not None else 0)
+        print(f"SELFTEST FAIL — {red} red of {total or '?'} checks")
+        for f in fails:
+            print("  -", f)
+        if raised is not None:
+            frame = raised.__traceback__
+            while frame.tb_next is not None:
+                frame = frame.tb_next
+            where = f"{os.path.basename(frame.tb_frame.f_code.co_filename)}:{frame.tb_lineno}"
+            print(f"  - selftest raised {type(raised).__name__}: {raised} at {where} — "
+                  "the checks after that line did NOT run (traceback on stderr)")
+        return 2
+    print(f"SELFTEST OK — {total} checks in {len(counts)} synthetic corpora "
+          f"({' · '.join(str(c) for c in counts)}): by-role, by-seat, "
+          "padded/shape, pairing guards")
+    return 0
+
+
+def _checks_per_corpus():
+    """`fails.append` calls per synthetic corpus, counted on THIS file's own AST.
+
+    The OK line used to carry hand-counted groups and drifted at every edit
+    (#1400 merge review: "9 pairing-shape pins" over ten labels). A number
+    read from the source cannot drift. `None` when the source cannot be read.
+    """
+    try:
+        with open(os.path.abspath(__file__), encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+    except (OSError, SyntaxError, ValueError):
+        return None
+    fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef)
+               and n.name == "_selftest_pins"), None)
+    if fn is None:
+        return None
+
+    def is_corpus(node):
+        first = node.items[0].context_expr if isinstance(node, ast.With) and node.items else None
+        return (isinstance(first, ast.Call)
+                and getattr(first.func, "attr", "") == "TemporaryDirectory")
+
+    def is_check(node):
+        return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "append" and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "fails")
+
+    def count(node):
+        # A corpus nested in another counts its OWN checks only (the corpora
+        # are written one inside the first one's `with` for brevity).
+        total, stack = 0, list(node.body)
+        while stack:
+            n = stack.pop()
+            if isinstance(n, ast.With) and is_corpus(n):
+                continue
+            total += is_check(n)
+            stack.extend(ast.iter_child_nodes(n))
+        return total
+
+    return [count(n) for n in sorted((n for n in ast.walk(fn)
+                                      if isinstance(n, ast.With) and is_corpus(n)),
+                                     key=lambda n: n.lineno)]
+
+
+def _selftest_pins(fails):
     """Synthetic corpus: one clean pair, one cross-day impostor (#48), one unmatched."""
     with tempfile.TemporaryDirectory() as d:
         def write(name, body=b""):
@@ -585,7 +719,6 @@ def selftest():
         pairs, stats = scan(d, since, until)
         by_role, _served = aggregate(pairs)
 
-        fails = []
         if stats["matched"] != 2:
             fails.append(f"expected 2 matched pairs, got {stats['matched']}")
         if stats["unmatched"] != 1:
@@ -698,6 +831,16 @@ def selftest():
                 fails.append("by-seat trap: a lane inside the body won over the envelope")
             if sum(agg2["seat_payg"].values()) != 3:
                 fails.append("by-seat: the grand PAYG total must be 3 (the seat shares are computed on it)")
+            # --max-pairs under --by-seat bounds the PAIRS, not the opens:
+            # coverage is resolved pairs over REQUESTS, so every request is
+            # opened whatever becomes of it. 5 pairable requests here: 2 kept,
+            # 3 CAPPED, and all 6 requests still counted for their seats.
+            capped_pairs, capped_stats = scan(d2, s2, u2, max_pairs=2, reader=read_request_meta)
+            capped_got = (len(capped_pairs), capped_stats["capped"], capped_stats["unmatched"],
+                          sum(capped_stats["seat_requests"].values()))
+            if capped_got != (2, 3, 1, 6):
+                fails.append(f"--max-pairs under --by-seat: expected 2 pairs kept, 3 capped, "
+                             f"1 unmatched and 6 requests counted for coverage, got {capped_got}")
 
             # The by-role totals of a --by-seat run ARE the stock ones: same
             # scan, same aggregate, only the reader differs.
@@ -716,9 +859,30 @@ def selftest():
                 fails.append("by-seat render: an all-empty lane column was not declared per MACHINE")
             if "attributed per machine only" not in render_by_seat(agg2, stats2, 24):
                 fails.append("by-seat render: a partly-empty lane column was not declared")
+            # The renderer is TOTAL: a role row with no pair prints no share
+            # instead of dividing by zero. `aggregate_by_seat` never builds an
+            # empty counter — the shape is what a mutant leaves behind when an
+            # earlier pin reads a missing role — so it is built by hand.
+            hollow = {"by_seat": {"x:-": {"sonnet": Counter()}}, "seat_n": Counter({"x:-": 0}),
+                      "seat_payg": Counter(), "machine": Counter(), "lane": Counter(),
+                      "entrypoint": Counter(), "meta_fail": Counter()}
+            try:
+                hollow_txt = render_by_seat(
+                    hollow, {"matched": 0, "requests": 0, "unmatched": 0, "ambiguous": 0}, 24)
+            except ZeroDivisionError:
+                # The pin NAMES the guard; the blanket wrapper would say only
+                # "raised … at render_by_seat".
+                hollow_txt = ""
+            hollow_row = [ln for ln in hollow_txt.splitlines() if ln.startswith("      sonnet")]
+            if len(hollow_row) != 1 or "n/a" not in hollow_row[0]:
+                fails.append(f"by-seat render: a role with no pair must print no share (n/a), "
+                             f"got {hollow_row}")
             doc = by_seat_json(agg2, stats2)
-            if doc["seats"]["myia-po-2028:nb-coder"]["payg"] != 1:
-                fails.append("by-seat json: the po-2028 PAYG pair is missing")
+            # `.get`, never a bare subscript: under a seat-key mutant the key
+            # is what moved, and a KeyError names nothing.
+            seat28 = doc["seats"].get("myia-po-2028:nb-coder")
+            if not seat28 or seat28["payg"] != 1:
+                fails.append(f"by-seat json: the po-2028 PAYG pair is missing (got {seat28})")
             if doc["envelope"]["meta_fail"].get("no-body-key-in-head") != 1:
                 fails.append("by-seat json: the unreadable envelope is not reported")
             # #1400 CR: the seat with NO resolved pair is LISTED — n=0, its
@@ -745,8 +909,12 @@ def selftest():
             # Through main(): the flag must reach the output and the exit
             # contract (the pins above call the helpers directly).
             out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                rc = main(["--captures", d2, "--as-of", "2026-12-04T00:00:00Z", "--hours", "24", "--by-seat"])
+            try:
+                with contextlib.redirect_stdout(out):
+                    rc = main(["--captures", d2, "--as-of", "2026-12-04T00:00:00Z", "--hours", "24",
+                               "--by-seat"])
+            except Exception as e:  # noqa: BLE001 — a main() that raises is a NAMED red
+                rc = f"raised {type(e).__name__}: {e}"
             if rc != 0 or "PAYG by seat" not in out.getvalue() or "PAYG by role" not in out.getvalue():
                 fails.append(f"main(--by-seat) rc={rc}: the two tables were not both printed")
             if zero not in out.getvalue():
@@ -831,9 +999,9 @@ def selftest():
                     fails.append(f"by-seat render: the seat PAYG share must be computed on the "
                                  f"PAIRS (1 of 2 = 50.0 %), got {f3[4:6]}")
             doc3 = by_seat_json(agg3, stats3)
-            if doc3["seats"]["myia-po-2025:-"]["coverage"] != 66.7:
-                fails.append(f"by-seat json: the per-seat coverage is wrong "
-                             f"({doc3['seats']['myia-po-2025:-']['coverage']})")
+            seat25 = doc3["seats"].get("myia-po-2025:-")
+            if not seat25 or seat25["coverage"] != 66.7:
+                fails.append(f"by-seat json: the per-seat coverage is wrong (got {seat25})")
 
         # A FOURTH synthetic corpus: the two pairing GUARDS, each pinned from
         # the side ai-01's CR named (04/12). These two lines decide whether a
@@ -868,49 +1036,81 @@ def selftest():
                    env("myia-po-2029", "", {"model": "claude-haiku-5-5"}))
             write4("resp-2-r0003-2026-12-03T09-05-01-000Z-openai-deepseek-flash.sse",
                    b"data: {}\n\n")
+            # #1400 follow-up 6: a restart between a request and its response
+            # replays the counter, so the SAME (pid, N) is requested twice.
+            # The first process died before its response landed; the second
+            # request's response (120 s after the first request, 20 s after
+            # its own) falls inside BOTH windows. It is credited ONCE — to
+            # the latest request, its real owner — and the dead one is
+            # UNMATCHED. The two requests come from different seats, so a
+            # wrong owner is a named red too.
+            write4("req-2-0004-2026-12-03T09-10-00-000Z-direct.json",
+                   env("myia-po-2029", "", {"model": "claude-haiku-5-5"}))
+            write4("req-2-0004-2026-12-03T09-11-40-000Z-direct.json",
+                   env("myia-po-2030", "", {"model": "claude-sonnet-5-5"}))
+            write4("resp-2-r0004-2026-12-03T09-12-00-000Z-openai-deepseek-flash.sse",
+                   b"data: {}\n\n")
+            # The same replay ACROSS the window's upper bound (independent
+            # finding on #1469, 05/12): the dead request sits 10 s before the
+            # bound, its successor 30 s after it, the response 60 s after it.
+            # The successor is outside the window, so it is neither paired nor
+            # counted - but it still SHADOWS the dead request: the response is
+            # not the dead request's, which stays UNMATCHED.
+            write4("req-2-0005-2026-12-03T23-59-50-000Z-direct.json",
+                   env("myia-po-2031", "", {"model": "claude-haiku-5-5"}))
+            write4("req-2-0005-2026-12-04T00-00-30-000Z-direct.json",
+                   env("myia-po-2030", "", {"model": "claude-sonnet-5-5"}))
+            write4("resp-2-r0005-2026-12-04T00-01-00-000Z-openai-deepseek-flash.sse",
+                   b"data: {}\n\n")
 
             s4 = parse_ts("2026-12-03T00-00-00-000Z")
             u4 = parse_ts("2026-12-04T00-00-00-000Z")
             pairs4, stats4 = scan(d4, s4, u4, reader=read_request_meta)
             agg4 = aggregate_by_seat(pairs4)
-            # Two responses in the window are AMBIGUOUS (never a pair), and a
-            # response at ts + 301 s is outside it (the request is UNMATCHED).
-            if stats4["matched"] != 1:
-                fails.append(f"pairing guards: expected 1 matched, got {stats4['matched']} "
-                             "(two responses in the window are AMBIGUOUS, and a response "
-                             "at ts+301 s is outside it)")
+            # Two responses in the window are AMBIGUOUS (never a pair), a
+            # response at ts + 301 s is outside it (the request is UNMATCHED),
+            # and a response two requests of the same key both see is one pair.
+            if stats4["matched"] != 2:
+                fails.append(f"pairing guards: expected 2 matched, got {stats4['matched']} "
+                             "(two responses in the window are AMBIGUOUS, a response at "
+                             "ts+301 s is outside it, and a response two requests of the "
+                             "same (pid, N) both see is credited ONCE)")
             if stats4["ambiguous"] != 1:
                 fails.append(f"pairing guards: expected 1 ambiguous, got {stats4['ambiguous']} "
                              "(two responses for the same request must never be a pair)")
-            if stats4["unmatched"] != 1:
-                fails.append(f"pairing guards: expected 1 unmatched, got {stats4['unmatched']} "
-                             "(a response at ts+301 s is outside the 300 s window)")
+            if stats4["unmatched"] != 3:
+                fails.append(f"pairing guards: expected 3 unmatched, got {stats4['unmatched']} "
+                             "(a response at ts+301 s is outside the 300 s window, and the "
+                             "two requests whose process died before their response - one "
+                             "of them shadowed by a successor past the window's end)")
             # The sentinel: an envelope that parses and names no machine.
             if agg4["seat_n"].get(f"{NO_MACHINE}:nb-coder") != 1:
                 fails.append(f"pairing guards: a pair whose envelope carries no machine must "
                              f"land under {NO_MACHINE}:<lane>, got {dict(agg4['seat_n'])}")
-            # ...and it is COUNTED, not dropped.
-            if stats4["requests"] != 3:
-                fails.append(f"pairing guards: expected 3 requests counted, got {stats4['requests']}")
-
-        if fails:
-            print("SELFTEST FAIL")
-            for f in fails:
-                print("  -", f)
-            return 2
-        print("SELFTEST OK — 11 pins (2 pairs, 1 unmatched, trap #48, alias, "
-              "condensation, z-ai_glm prefix, as-of window end, as-of tz refusal, "
-              "as-of before corpus, as-of refusal through main) + 21 by-seat pins "
-              "(5 pairs, seat key x2, lane kept, <no-envelope>, unreadable counted, "
-              "body-lane trap, grand total, stock totals, declared blind spot x2, "
-              "json x2, main, zero-resolved seat x7) + 9 pairing-shape pins "
-              "(padded N pairs, native shape, responses shape, unmatched counted, "
-              "PAYG count, native not PAYG, seat request totals x2, coverage line, "
-              "coverage value, json coverage) + 7 guard pins "
-              "(one pair only, ambiguous not paired, unmatched past the 300 s window, "
-              "<no-machine> reached, requests counted, global coverage value, "
-              "seat PAYG share on the pairs)")
-        return 0
+            # ...and every request is COUNTED, not dropped.
+            if stats4["requests"] != 6:
+                fails.append(f"pairing guards: expected 6 requests counted, got {stats4['requests']} "
+                             "(a request past the window's end shadows, it is never counted)")
+            # The shared response goes to the LATEST request: its own seat
+            # holds the pair, the dead request's seat holds none.
+            if agg4["seat_n"].get("myia-po-2030:-") != 1:
+                fails.append("pairing guards: a response two requests of the same (pid, N) "
+                             "both see must be credited to the LATEST one")
+            if "myia-po-2029:-" in agg4["seat_n"]:
+                fails.append("pairing guards: the request that died with its process took a pair")
+            if stats4["seat_requests"].get("myia-po-2029:-") != 3:
+                fails.append(f"pairing guards: po-2029 sent 3 requests (ambiguous, past the "
+                             f"window, dead) and coverage must count all three, got "
+                             f"{stats4['seat_requests'].get('myia-po-2029:-')}")
+            # The shadow past the window's end: the dead request takes no pair,
+            # and the successor is not a request of this window at all.
+            if "myia-po-2031:-" in agg4["seat_n"]:
+                fails.append("pairing guards: a request took a response that belongs to its "
+                             "successor past the window's end (the margin shadow is missing)")
+            if stats4["seat_requests"].get("myia-po-2030:-") != 1:
+                fails.append(f"pairing guards: the successor past the window's end must never be "
+                             f"counted as a request of the window; po-2030 coverage expected 1, "
+                             f"got {stats4['seat_requests'].get('myia-po-2030:-')}")
 
 
 def main(argv=None):
@@ -923,15 +1123,18 @@ def main(argv=None):
                          "DAY out of an archive, where 'the last 24 h' would be empty "
                          "and the emptiness would read as 'no PAYG'")
     ap.add_argument("--max-pairs", type=int, default=4000,
-                    help="bound on request-body reads (one open per pair); "
-                         "overflow is reported as CAPPED, never dropped silently")
+                    help="bound on the PAIRS kept; overflow is reported as CAPPED, "
+                         "never dropped silently. By role this also bounds the "
+                         "request opens (one per pair). Under --by-seat EVERY "
+                         "request in the window is opened for the coverage, so "
+                         "there the opens are NOT bounded here")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--by-seat", action="store_true",
                     help="also attribute each pair to its seat (machine:lane, from the "
                          "capture envelope) and print the per-seat table after the "
                          "by-role one. The by-role totals are unchanged — they are "
-                         "the cross-check. Raise --max-pairs: a seat table is read "
-                         "on a whole episode, not on a sample")
+                         "the cross-check. Raise --max-pairs: a seat table is "
+                         "computed on a whole episode, not on a sample")
     ap.add_argument("--print-table", action="store_true")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args(argv)
