@@ -14,6 +14,28 @@ bytes / --bpt, with 3.75 the measured p50 bytes-per-token on the local engine
 (1111-response sample, 2026-10; range 3.75-4.5 across providers — quote the band,
 never a single token figure, when the number drives a decision).
 
+THE `~tok` LINE IS A TRIAGE FIGURE, NOT A CONTEXT SIZE
+------------------------------------------------------
+bytes / bpt ranks who overflows; it is only as good as the bytes-per-token of
+the body it divides. Ordinary prose measures 3.75-4.5; a body that carries one
+big tool result measures far fewer tokens per byte. Measured 2026-12-04, window
+20:57->22:07Z, myia-po-2027, session 2bc6ea64: 94 requests of 3.1-3.9 MB, each
+re-sending the SAME 3,001,299-byte tool_result in its history. This instrument
+answered `p50=173.3k p90=963.8k max=1042.1k`, 19 % of the fleet above 330k; the
+response captures were billed 153,004-266,354 prompt tokens (p50 230,096), i.e.
+**15.01 bytes per billed token** — a "~1 Mt context" that did not exist (#1447).
+Quote the `~tok` line as a rank, never as the size of a context.
+
+`--with-usage` prints the BILLED prompt size next to the estimate, for the same
+selection. It joins each request to its response capture the way
+`compaction-census.py` does — on the `(pid, reqN)` pair, the first response
+ENDING at or after the request within 30 min, never on the `reqN` ordinal alone
+(that ordinal restarts with the container: see the paragraph below) — and reads
+`input_tokens + cache_read_input_tokens + cache_creation_input_tokens` from the
+`message_start` usage merged with the terminal `message_delta` (the delta wins).
+A request whose response is absent is COUNTED as such, never guessed. The
+default output is unchanged apart from one legend line.
+
 WHY THIS INSTRUMENT EXISTS AS A SEPARATE, CAPTURE-ONLY TOOL
 -----------------------------------------------------------
 It is deliberately free of any `[Request]` -> `reqN` ordinal join. `reqN` is a
@@ -38,6 +60,7 @@ Usage:
         --since 2026-10-26T09:00 --until 2026-10-26T11:00        # the vllm window
     python scripts/prompt-size-dist.py --role haiku --per-machine
     python scripts/prompt-size-dist.py --bpt 4.0 --captures /captures
+    python scripts/prompt-size-dist.py --with-usage          # billed size beside ~tok
 
 Windows are compared on the capture `ts` string's first 16 chars, i.e. they are
 MINUTE-wide: `2026-10-26T09:00` and `2026-10-26T09:00:00Z` are the same bound, and
@@ -100,6 +123,19 @@ BANDS = [
 # `req-<pid>-<reqN>-<YYYY-MM-DD>T<HH-MM-SS-mmm>Z-<src>.json` — milliseconds in the
 # time segment, hence `[\d-]+` for seconds (see module docstring).
 TS_IN_NAME = re.compile(r"(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})")
+
+# The response join (#1447). `req-<pid>-<reqN>-<stamp>Z-<src>.json` carries the
+# request's own number; `resp-<pid>-r<reqN>-<end>-<ms>Z-<lane>.sse` carries the
+# same pair on the response. The key is the PAIR: reqN is a per-process counter
+# that restarts with the container, so an ordinal-only join shifts every index.
+REQ_NAME = re.compile(r"^req-(\d+)-(\d+)-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})")
+RESP_NAME = re.compile(r"^resp-(\d+)-r(\d+)-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})")
+JOIN_WINDOW_S = 1800     # same window as compaction-census.py: the request's own response
+
+# One line, printed once: the estimate ranks, it does not size a context.
+TRIAGE_NOTE = ("~tok = bytes / bpt: a TRIAGE figure -- it ranks who overflows, it is NOT"
+               " a billed context size; a body heavy in whitespace/repetition measures"
+               " ~15 o/token, not 3.75 (#1447)")
 
 # The envelope's requested model sits in the first few hundred bytes; the body can
 # be megabytes. Reading only the head lets the role filter run BEFORE the parse —
@@ -177,6 +213,65 @@ def head_model(path):
 
 
 
+def _dash_ts(s):
+    """`2026-10-26T09-00-10` (the captures' own stamp form) -> datetime."""
+    return datetime.strptime(s, "%Y-%m-%dT%H-%M-%S")
+
+
+def resp_usage(path):
+    """message_start usage merged with the terminal message_delta usage (the delta wins).
+
+    Same reading as compaction-census.py: the three input counters ship together
+    on the terminal message_delta, and a delta that omits one leaves the start's
+    value in place. Returns None when the file cannot be read.
+    """
+    st, dl = None, None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.startswith("data:"):
+                    continue
+                try:
+                    o = json.loads(line[5:])
+                except ValueError:
+                    continue
+                if o.get("type") == "message_start":
+                    st = (o.get("message") or {}).get("usage")
+                elif o.get("type") == "message_delta":
+                    dl = o.get("usage")
+    except OSError:
+        return None
+    u = dict(st or {})
+    u.update(dl or {})
+    return u
+
+
+def billed_prompt(usage):
+    """The prompt tokens a request was actually billed: fresh + cache read + cache write."""
+    if not usage:
+        return None
+    return ((usage.get("input_tokens") or 0)
+            + (usage.get("cache_read_input_tokens") or 0)
+            + (usage.get("cache_creation_input_tokens") or 0))
+
+
+def pick(resps, pid, n, req_ts):
+    """First response with the same (pid, reqN) ENDING at or after the request, in window.
+
+    Never the ordinal alone: `(pid, n)` is what survives a container restart.
+    """
+    best = None
+    for end, path in resps.get((pid, n), ()):
+        if end >= req_ts:
+            try:
+                gap = (_dash_ts(end) - _dash_ts(req_ts)).total_seconds()
+            except ValueError:
+                continue
+            if 0 <= gap <= JOIN_WINDOW_S and (best is None or end < best[0]):
+                best = (end, path)
+    return best[1] if best else None
+
+
 def pct(vals, p):
     vals = sorted(vals)
     if not vals:
@@ -185,7 +280,7 @@ def pct(vals, p):
     return vals[k]
 
 
-def report(title, vals, bpt):
+def report(title, vals, bpt, billed=None):
     n = len(vals)
     if not n:
         print(f"\n== {title}: n=0 ==")
@@ -205,6 +300,22 @@ def report(title, vals, bpt):
         c = sum(1 for t in toks if lo <= t < hi)
         cells.append(f"{lab}: {c} ({100 * c // n}%)")
     print("  bands ~tok: " + " · ".join(cells))
+    if billed is not None:
+        paired = [(v, b) for v, b in zip(vals, billed) if b]
+        if not paired:
+            print(f"  billed: no response paired ({n} requests)")
+            return
+        bt = [b for _, b in paired]
+        print(
+            f"  billed p50={pct(bt, 50):8d}  p90={pct(bt, 90):8d}"
+            f"  p99={pct(bt, 99):8d}  max={max(bt):8d}"
+            f"   (no-response {n - len(paired)})"
+        )
+        ratio = [v / b for v, b in paired]
+        print(
+            f"  o/tok  p50={pct(ratio, 50):5.2f}  p90={pct(ratio, 90):5.2f}"
+            f"  max={max(ratio):5.2f}   bytes per BILLED prompt token"
+        )
 
 
 def main(argv=None):
@@ -222,6 +333,9 @@ def main(argv=None):
     ap.add_argument("--per-machine", action="store_true",
                     help="per-machine distributions and cron/interactive split")
     ap.add_argument("--top", type=int, default=12, help="max machines listed (default 12)")
+    ap.add_argument("--with-usage", action="store_true",
+                    help="print the BILLED prompt size beside the ~tok estimate, from the "
+                         "response captures joined on (pid, reqN) (#1447)")
     args = ap.parse_args(argv)
 
     since, until = bound_key(args.since, "--since"), bound_key(args.until, "--until")
@@ -229,10 +343,22 @@ def main(argv=None):
         print(f"capture directory not found: {args.captures}", file=sys.stderr)
         return 2
 
-    samples = []          # (machine, workload, requested model, body bytes)
+    samples = []          # (machine, workload, requested model, body bytes, billed or None)
     n_files = n_unreadable = n_no_ts = n_out_of_window = n_ts_mismatch = 0
     n_out_of_role = 0
     spellings = collections.Counter()
+    resps = {}            # (pid, reqN) -> [(end stamp, path)], only under --with-usage
+
+    if args.with_usage:
+        # Pass 1 indexes every response BEFORE any request is read: directory
+        # order is arbitrary, and a response is listed after its request as
+        # often as before it. A response file is never counted as a capture.
+        with os.scandir(args.captures) as it:
+            for entry in it:
+                m = RESP_NAME.match(entry.name)
+                if m:
+                    resps.setdefault((m.group(1), int(m.group(2))), []).append(
+                        (m.group(3), entry.path))
 
     with os.scandir(args.captures) as it:     # scandir: 33k+ loose files, no shell glob
         for entry in it:
@@ -276,8 +402,18 @@ def main(argv=None):
                 continue
             body = doc.get("body") or {}
             size = len(json.dumps(body, ensure_ascii=False).encode("utf-8", "replace"))
+            billed = None
+            if args.with_usage:
+                # The filename carries (pid, reqN, stamp): the same key the
+                # response is filed under. No key or no response -> None, and
+                # None is counted, never replaced by the estimate.
+                m = REQ_NAME.match(name)
+                if m:
+                    rp = pick(resps, m.group(1), int(m.group(2)), m.group(3))
+                    if rp:
+                        billed = billed_prompt(resp_usage(rp))
             samples.append((doc.get("machine") or "?", doc.get("workload") or "?",
-                            model, size))
+                            model, size, billed))
             spellings[model] += 1
 
     window = f"{since or '-'} .. {until or '(now]'}"
@@ -290,31 +426,36 @@ def main(argv=None):
         print(f"  WARN filename/envelope timestamp disagreements: {n_ts_mismatch}"
               f" (envelope used)")
     print(f"role: {role}   window: {window}   bpt: {args.bpt}")
+    print(f"  {TRIAGE_NOTE}")
     print(f"requests selected: {len(samples)}")
 
     if not samples:
         return 0
 
-    by_machine = collections.Counter((m, w) for m, w, _, _ in samples)
+    by_machine = collections.Counter((m, w) for m, w, _, _, _ in samples)
     print("\n-- volume machine x workload --")
     for (m, w), c in sorted(by_machine.items(), key=lambda kv: -kv[1])[:args.top]:
         print(f"  {m:16s} {w:12s} {c:6d}")
 
     if args.per_machine:
         print("\n-- per-machine distribution --")
-        machines = [m for m, _ in collections.Counter(m for m, _, _, _ in samples).most_common(args.top)]
+        machines = [m for m, _ in collections.Counter(
+            m for m, _, _, _, _ in samples).most_common(args.top)]
         for m in machines:
-            vals = [s for mm, _, _, s in samples if mm == m]
-            report(m, vals, args.bpt)
-            cron = [s for mm, w, _, s in samples if mm == m and w == "cron"]
-            inter = [s for mm, w, _, s in samples if mm == m and w != "cron"]
+            rows = [(s, b) for mm, _, _, s, b in samples if mm == m]
+            vals = [s for s, _ in rows]
+            report(m, vals, args.bpt,
+                   [b for _, b in rows] if args.with_usage else None)
+            cron = [s for mm, w, _, s, _ in samples if mm == m and w == "cron"]
+            inter = [s for mm, w, _, s, _ in samples if mm == m and w != "cron"]
             for lab, sub in (("cron", cron), ("intr", inter)):
                 if sub:
                     toks = [v / args.bpt for v in sub]
                     print(f"    {lab} n={len(sub):5d} ~tok p50={pct(toks, 50) / 1000:6.1f}k"
                           f" p90={pct(toks, 90) / 1000:6.1f}k max={max(toks) / 1000:6.1f}k")
 
-    report(f"FLEET {role}", [s for _, _, _, s in samples], args.bpt)
+    report(f"FLEET {role}", [s for _, _, _, s, _ in samples], args.bpt,
+           [b for _, _, _, _, b in samples] if args.with_usage else None)
 
     print("\n-- requested model spellings --")
     for mo, c in spellings.most_common(10):
