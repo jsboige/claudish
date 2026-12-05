@@ -2496,8 +2496,20 @@ export async function createProxyServer(
           const walkBudgetMs = readWalkBudgetMs();
           const walkElapsedMs = Date.now() - cascadeStartedAtMs;
           if (walkBudgetMs > 0 && walkElapsedMs > walkBudgetMs) {
+            // #1477: at the default timings this is the line a nominal 1302
+            // prints, not `withheld` — an exhausted patience lasts >= 305 s,
+            // past the 300 s budget, so the walk is skipped here before the
+            // withheld branch below is reached. Name the refusal so the
+            // deploy stays countable: an annotated 529 means the patience ran
+            // (the handler converts a 1302 to 529 only when the walk does not
+            // own it); an annotated 429 means it did not.
+            const concurrencyNote = isAnnotatedConcurrencyRefusal(response)
+              ? response.status === 529
+                ? " — concurrency refusal (code 1302), the nominal waited (#1477)"
+                : " — concurrency refusal (code 1302)"
+              : "";
             log(
-              `[Failover] WALK ${role} skipped — budget ${walkElapsedMs}ms > ${walkBudgetMs}ms (HTTP ${response.status} on nominal ${requestedModel})`,
+              `[Failover] WALK ${role} skipped — budget ${walkElapsedMs}ms > ${walkBudgetMs}ms (HTTP ${response.status} on nominal ${requestedModel})${concurrencyNote}`,
               true
             );
             return response;
@@ -2530,10 +2542,12 @@ export async function createProxyServer(
             machine: machineHeader,
           }).catch(() => null);
           if (walk && !concurrencyPatienceDisabled() && isAnnotatedConcurrencyRefusal(response) && walk.stepIndex === rule.steps.length - 1) {
-            // HTTP status on the line: 529 is the normal path (patience ran and
-            // was exhausted); 429 is the narrow race where the handler's probe
-            // saw a non-last target servable and this resolution, moments
-            // later, only the last rung — no patience ran (#1478 review §4).
+            // Reached only inside the walk budget: with the budget off (`0`) or
+            // raised past the patience (then 529, the patience ran), or in the
+            // narrow race where the handler's probe saw a non-last target
+            // servable and this resolution, moments later, only the last rung
+            // (then 429, no patience ran). At the default timings an exhausted
+            // patience is skipped by the budget check above (#1478 review).
             log(`[Failover] WALK ${role} withheld — concurrency refusal (code 1302, HTTP ${response.status} on nominal ${requestedModel}), only the last rung is servable; the nominal waited instead (#1477)`, true);
             return response;
           }
