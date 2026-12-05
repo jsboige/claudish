@@ -1,0 +1,84 @@
+# Lane surveillance — crons, condensations, saturation, and the stop-for-handover
+
+Written 05/12/2026. Read it at the start of every coordinator cycle, and before asking a lane to stop. It holds no state: the cron journal, the measured lists and the open user gestures live on the dashboards and in the coordinator seat's memory.
+
+## Why this page exists
+
+- On 05/12 the user moved the coordinator seat to the hub machine (po-2025). The evidence (hub corpus, cascade by value, capture census) and the decisions now sit on the same machine. ai-01 became a worker.
+- The fleet-wide handover of 05/12 confirmed what the census measured on 04/12 (#1433, #700): saturated conversations and condensation thrashing are the largest avoidable cost, and they are fixed by restarting the conversation, not by routing.
+- A drift on the PAYG rung of a cascade compounds within hours. It is watched every cycle, not once a day.
+
+## Scope
+
+A **lane** is a `machine:workspace` pair. Every lane whose traffic reaches the hub is measured. The claudish lanes are the coordinator's direct reports: it queues them, reviews them, and asks them to stop. A lane of another workspace is addressed through its own dashboard and its owner; the coordinator measures it and asks, it never acts inside it.
+
+The user reasons by seat (`machine:workspace`). An aggregate by machine or by provider is never the answer to "who is burning".
+
+## What the coordinator watches, every cycle
+
+| Watch | Instrument | What triggers an action |
+|---|---|---|
+| Cron journal | each lane's own post (cron id, expression, model) on its workspace dashboard; `CronList` and the local transcripts on the coordinator's machine | a lane with no cron that should have one; two crons on one lane (split-brain); a cron still firing on a lane that announced a stop |
+| Condensations and saturation | `scripts/compaction-census.py --per-session <captures> <since> <until>` over the window since the previous cycle (dates as `2026-12-05T16-00-00`, hyphens in the time) | a session flagged **THRASH** (at least two condensations, at least one per hour, at least 30 priced requests) or **SAT**, since #1467 (its floor is at least 75 % of its peak) |
+| Who pays | `scripts/payg-by-role.py --hours 2`, and the `[Failover] WALK` lines of the hub log | the PAYG share of a role moving up; walks landing on the PAYG rung |
+| Hub health | `/health` and the coordinator skill's checks | as in the skill |
+
+Instrument notes:
+
+- The census is slow (roughly ten minutes per hour of captures) and the captures take one reader at a time. Run it once per window, in the background, with its output in a file.
+- The census names a session id. The seat behind it is read from the capture body (`Primary working directory:`), or, on the session's own machine, from `~/.claude/projects/*/<first 8 chars of the id>*`.
+- A floor of 0 is an instrument defect, never a free session.
+- The SAT share reads the session's **last** stretch, which the window end cuts short while the session is still live: the peak is under-read and the share inflated. The robust figures are the **absolute floor** (the first request after a condensation) and the **rate**. Before asking for a stop, read the floor after each condensation in the session's own transcript (`compact_boundary` entries, then the next assistant usage).
+
+## The stop-for-handover
+
+When a session is measured THRASH or SAT, the coordinator asks its lane to stop and hand over, so that the user restarts it on a fresh conversation — **but only when its floor is clearly above the floor of a fresh session of the same lane.** A session that condenses often from its very first condensation, with a floor already high, carries a structural floor (harness and repository layer): a restart does not lower it, and the lever is slimming, not a stop. Measured on 05/12: two sessions born the same minute condensed every 7 to 20 minutes with a floor of about 100k tokens from their first condensation on.
+
+1. **The coordinator asks.** It names the seat, the session id and the measure (rate per hour, floor as a share of peak, the window). It posts on the lane's workspace dashboard with a mention of `machine:workspace`, which lands in that lane's inbox as HIGH. When the session runs on the coordinator's machine, it also sends a Claude-Code session message.
+2. **The lane executes.** It writes its handover file (format: `docs/reference/handover.md`), commits or saves what is in flight, deletes its cron (`CronDelete`, then `CronList` must be empty), posts `[DONE]` + `[HANDOVER]` on its workspace dashboard with the resume phrase, and takes no new task.
+3. **The coordinator verifies by effect.** It reads the lane's post and the empty cron, and checks that the hub no longer sees new requests from that session. Then it adds the lane to the global relay (next section).
+4. **The user restarts the lane.** The new session arms one cron and posts its id. The coordinator removes the line from the relay entry.
+
+A lane never deletes another session's cron: it asks. Two sessions of the same lane never receive contradictory instructions. The split-brain rule holds: the session that keeps the cron arms first, and the other one yields.
+
+## Reaching a lane fast: the channel ladder
+
+| Channel | Reaches | Latency | Wakes an idle interactive session |
+|---|---|---|---|
+| Claude-Code session message (`ListAgents`, `SendMessage`) | sessions on the **same machine** only | immediate | yes |
+| RooSync DM, or a dashboard mention of `machine:workspace` | that lane's inbox, as HIGH (a machine-only mention reaches every lane of the machine) | the lane's next tool call | no |
+| `global` post | every lane, through the notification footer on its next tool call | the lane's next tool call | no |
+| `machine` dashboard post | the lanes of that machine that read it | pull only: unlike `global`, the machine dashboards carry no notification footer today | no |
+| `[WAKE-CLAUDE] machine:workspace` | starts a **new headless** `claude -p` in that workspace | about 20 s (the listener polls every 20 s) | no: it never resumes the interactive conversation, and it refuses to run inside a live interactive tree |
+
+**The first-reader relay.** A mandate that must reach every session of a machine is posted once on `global` (crossPost to the machine dashboards). The first session of each machine that reads it relays it by Claude-Code session message to every other session on its machine (`ListAgents`), and says on its dashboard that it did. A sleeping machine is reached when the first of its lanes wakes on its own cron.
+
+## The global relay of user gestures
+
+The coordinator keeps **one** entry on `global`, tag `ASK-USER`, titled for the lanes that wait for the user. It is updated only when it changes. One line per lane:
+
+- the seat (`machine:workspace`);
+- since when (UTC);
+- what is awaited (a restart on a fresh conversation, an elevation window, a key, a click);
+- the resume phrase, or the command the lane gave.
+
+A line leaves the entry when its effect is measured, for example when the restarted lane posts its new cron.
+
+## User questions
+
+User questions live **only** on `global`, mutualised across lanes (the user's mandate, posted on `global` on 05/12 at 15:48Z; sources: `.claude/skills/claudish-coordinate/reference.md` § Mandats du 05/12). Each lane keeps one `ASK-USER` entry there, updated on change, and an answer is marked there. Any lane can restitute everyone's open questions by reading the `ASK-USER` entries of `global`, or with the roo-extensions read-only organ `scripts/diagnostic/collect_open_user_questions.py` (run from a roo-extensions checkout). A claudish lane's local file, if it still exists, is only a pointer. The fleet text in `~/.claude/CLAUDE.md` (§ User Arbitration, deployed from roo-extensions) still prescribes a per-machine registry: until roo-extensions updates it, this rule binds the claudish lanes only.
+
+## Who does what
+
+| | Coordinator (po-2025) | claudish worker | Any lane of the fleet |
+|---|---|---|---|
+| Measure saturation, condensations, PAYG | every cycle | its own seat's evidence, on request | — |
+| Publish its own cron | yes | at every arm and delete | at every arm and delete |
+| Stop for handover | asks | executes | executes when its coordinator or the claudish coordinator asks |
+| Relay user gestures to `global` | yes | no | no |
+
+## Known limits
+
+- The `machine` dashboards carry no pull notification: only `global` has the footer. Adding one belongs to roo-extensions.
+- No instrument yet builds the cron journal of the whole fleet from one place: the coordinator assembles it from the lanes' posts and from its own machine's transcripts.
+- A Claude-Code session message does not cross machines: remote control is disabled on the fleet.

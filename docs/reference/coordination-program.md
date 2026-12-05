@@ -16,6 +16,7 @@ All from the user. The original words are French; where an issue quotes them, it
 | 13/11 | Protocols that let the fleet move forward with or without cloud assistance; the durable work is in git | `docs/reference/delegation-protocol.md`, `docs/reference/review-protocol.md`, `docs/reference/measurement-protocol.md`, `docs/reference/relay-diagnosis-protocol.md` |
 | 13/11 | Every claudish workspace and sidecar is wired for the Fable role | `docs/deployment/fleet-state.md` §Fable role |
 | 13/11 | Correct and complete the issues, keep the coordinator seat and the workers productive on strategic objectives for the coming weeks, finish the consolidation missions, extend the gestures of the rationalisation issues, and see with the Open WebUI lane how access to claudish can be governed by its accounts | This page, and #1031 |
+| 05/12 | The coordinator seat moves to the hub machine; watching every lane's crons, condensations and saturation becomes a standing duty, with the stop-for-handover on measured saturation and the relay to `global` of what waits for the user; user questions live only on `global`, mutualised (sources, message by message: `.claude/skills/claudish-coordinate/reference.md` § Mandats du 05/12) | `docs/reference/lane-surveillance.md` |
 
 ## The objectives
 
@@ -96,10 +97,9 @@ Details and current values: `docs/deployment/fleet-state.md`. This table is only
 
 | Seat | It is the one that can read |
 |---|---|
-| Hub (po-2025) | The hub's corpus and logs, the canonical cascade by value, the request-level attribution of every seat that relays |
+| Hub and coordinator (po-2025) | The hub's corpus and logs, the canonical cascade by value, the request-level attribution of every seat that relays, the captures the compaction census reads. Since 05/12 it is also the coordinator seat: reviews, merges and arbitrations, the lane surveillance (`docs/reference/lane-surveillance.md`), the provider-console readings through `scripts/console-tabs.py series` (the daily reader pass and its `publish` stay with ai-01, a worker since 05/12) |
 | Relay (po-2023) | The relay path and its tunnel, the hub's `/health` as a relay sees it |
-| Sidecar seats (po-2024, po-2027, po-2028) | Their own container (environment by value, bounds, image date), their client settings, what AUTONOMOUS serves on that machine. po-2027 reaches the hub over the WAN, so it is the seat that reads that path |
-| Coordinator (ai-01) | Reviews, merges and arbitrations; its own sidecar; the provider consoles through the console reader (`.claude/skills/claudish-coordinate/SKILL.md`, Phase 4b); the question registry for the user |
+| Sidecar seats (ai-01, po-2024, po-2027, po-2028) | Their own container (environment by value, bounds, image date), their client settings, what AUTONOMOUS serves on that machine. po-2027 reaches the hub over the WAN, so it is the seat that reads that path. ai-01 is a worker since 05/12; it reviews the pull requests the hub seat produces, because the producer is never its own verifier |
 
 A seat reports what it read on its own machine. A figure about another seat is quoted from that seat, with its date.
 
@@ -107,7 +107,7 @@ po-2026 has its own section in the fleet-state page (a sidecar bypassed by its o
 
 ## What only the user decides
 
-The coordinator prepares these and never settles them. They go to the coordinator's question registry — a file in the coordinator seat's local memory, outside this repository — and its open entries are restated on the dashboard at the end of each session; they are never a blocking question in an issue thread.
+The coordinator prepares these and never settles them. They go to the `global` dashboard, in the lane's single `ASK-USER` entry, where every lane can read everyone's open questions (`docs/reference/lane-surveillance.md` §User questions); they are never a blocking question in an issue thread, and no claudish lane keeps them in a local registry.
 
 - Any change of rung in a cascade needs the user's explicit agreement (a rule of 28/10, restated in #700); aligning a seat on the hub's canon is the fleet's own mandate.
 - Any threshold of the session budget (same section).

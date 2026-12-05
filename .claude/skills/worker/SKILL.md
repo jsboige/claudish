@@ -1,6 +1,6 @@
 ---
 name: worker
-description: Running règle le rôle de worker du cluster claudish — boucle de cycle (dashboard → inbox → exécution → commit+PR → rapport DONE), ré-armement cadence, et pièges du périmètre hub observé par un worker. Équivalent côté exécutant du skill de coordination d'ai-01.
+description: Running règle le rôle de worker du cluster claudish — boucle de cycle (dashboard → inbox → exécution → commit+PR → rapport DONE), ré-armement cadence, et pièges du périmètre hub observé par un worker. Équivalent côté exécutant du skill de coordination (siège po-2025 depuis le 05/12 ; ai-01 est worker).
 ---
 
 # Worker — Cluster Claudish
@@ -20,18 +20,10 @@ skill **`worker-issues`**.
    lecture intégrale.
 3. **Exécution** : ton périmètre. Règle HARD : lire le body complet + commentaires +
    diff avant tout comment/review/merge/fix.
-   - **Relais journaux** (si les fichiers existent) : `~/.claudish/{model-version-events,session-watch}.log`
-     (NDJSON) — relayer sur le dashboard les événements **plus récents que le
-     watermark** (`~/.claudish/*-relay.ts`, une ligne ISO-UTC ; absent ⇒ tout relayer).
-     **Mappings complets : `reference.md` §« Cycle »** —
-     résumé : `major-ask`, `role-alias-ask`, `new-model`/`model-gone` touchant une
-     cascade → **ASK** (un seul ask par (id, alias), le journal déduplique) ;
-     `killed` (crossPost global), `kill-blocked-no-consent`, `rogue-schtasks`,
-     `probe-fail`, `error`, `catalog-error` → WARN ; `exempt`, `skip-*`, `*-skip`,
-     agrégats `*-majority`/`*-minority`/`no-binding-*` (sauf volume anormal) →
-     silence ; le reste → INFO. Dures : watermark mis à jour après relais ; **JAMAIS tronquer les
-     journaux** (trace durable des éditions d'infra) ; consent kill
-     (`session-watch.kill.enabled`) : ≥24 h de journal sain avant armement, consigné.
+   - **Relais journaux** (`~/.claudish/{model-version-events,session-watch}.log`,
+     NDJSON, watermark `~/.claudish/*-relay.ts`) : mappings ASK/WARN/INFO/silence et
+     règles dures dans `reference.md` §« Cycle ». Dures : watermark après relais,
+     **JAMAIS tronquer les journaux**, consent kill après ≥24 h de journal sain.
    - **Journal proactive-restarts (#1321)** (jamais tronqué) : relayer avec
      `scripts/relay-journal.ps1 -TagField`, poster, PUIS `-CommitWatermark -Through
      <jeton>` (le jeton imprimé par la lecture) — détail : `reference.md` §« Relais
@@ -47,11 +39,18 @@ skill **`worker-issues`**.
    `git pull origin main` d'abord ; conventional commits. Body PR/commentaire :
    `--body-file <f>` — `--body @f` publie le chemin (6 corps vides au 13/10) ;
    relire le body publié avant de le citer.
-5. **Rapport [DONE] sur le dashboard workspace** — faits, métriques, décisions.
-   Tags : `DONE`, `ASK` si arbitrage user.
-6. **Ré-armement** (si session interactive coord/worker) :
-   `ScheduleWakeup(delaySeconds: 3540, …)`. Cadence portée par cron externe
-   (tâche planifiée, `/hub-cron`) → NE PAS ré-armer.
+5. **Rapport [DONE] sur le dashboard workspace** — faits, métriques, décisions. Une
+   question au user : l'entrée `ASK-USER` de la lane sur le `global`, jamais un registre local.
+6. **Cron** : un seul par lane (`CronCreate`, minute hors :00) ; id et expression postés
+   sur le dashboard workspace à chaque armement et suppression (le coordinateur en tient
+   le journal). Cadence portée par cron externe (tâche planifiée, `/hub-cron`) → NE PAS ré-armer.
+
+## Arrêt-pour-passation
+
+Demandé par le coordinateur (lane mesurée saturée ou en thrashing) : l'exécuter **dans le
+tour** — passation, `CronDelete` puis `CronList` vide, `[DONE]` + `[HANDOVER]` avec la
+phrase de reprise, plus de tâche nouvelle. Procédure et relais aux sessions locales :
+`docs/reference/lane-surveillance.md`.
 
 ## Pièges du périmètre hub — décisions (preuves : `reference.md` §« Pièges »)
 
