@@ -129,10 +129,15 @@ export interface ProviderTransport {
    * bounds the wrong thing: the caller's wall clock then includes a wait
    * governed by whatever the ACTIVE request's own timeout is. On the local
    * queue that number is ten minutes.
+   *
+   * `opts.busyWaitMs` (#431 AC3) bounds the wait for a concurrency SLOT on a
+   * marked cascade-step attempt: on expiry the transport rejects with
+   * `StepBusyError` and ComposedHandler answers a labeled 529 + skip header.
+   * Undefined (nominal, walk, non-cascade, tests) keeps the unbounded FIFO.
    */
   enqueueRequest?(
     fetchFn: () => Promise<Response>,
-    opts?: { signal?: AbortSignal }
+    opts?: { signal?: AbortSignal; busyWaitMs?: number }
   ): Promise<Response>;
 
   /**

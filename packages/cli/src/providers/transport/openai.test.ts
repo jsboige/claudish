@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { StepBusyError } from "../../handlers/shared/concurrency-limiter.js";
 import type { RemoteProvider } from "../../handlers/shared/remote-provider-types.js";
 import { OpenAIProviderTransport } from "./openai.js";
 
@@ -219,3 +220,80 @@ test.each(["codex-mini-latest", "gpt-5-codex", "plain-model"])(
     expect(custom.getEndpoint()).toBe("https://fixture.invalid/custom/endpoint");
   }
 );
+
+/**
+ * #641 / #431 AC3 — the declared cap is what bounds a cascade step's wait.
+ *
+ * Three sides, because each one alone can be green for the wrong reason: a
+ * capped transport rejects a bounded admission once its single slot is held
+ * (the limiter exists AND the first-admission gate reads the budget); an
+ * uncapped transport resolves the same call (absence means unbounded, AC4);
+ * and the bound is charged on the FIRST admission only, so a 429 retry is never
+ * charged a second time.
+ */
+describe("#641 — a declared cap bounds a step's first admission only", () => {
+  const ok = () => Promise.resolve(new Response("{}", { status: 200 }));
+
+  test("cap 1 + busyWaitMs: the second admission rejects with StepBusyError", async () => {
+    const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key", 1);
+    let release!: (response: Response) => void;
+    const first = transport.enqueueRequest(
+      () =>
+        new Promise<Response>((resolve) => {
+          release = resolve;
+        })
+    );
+    await new Promise((r) => setTimeout(r, 20)); // let the first admission take the slot
+
+    await expect(transport.enqueueRequest(ok, { busyWaitMs: 50 })).rejects.toBeInstanceOf(
+      StepBusyError
+    );
+
+    release(new Response("{}", { status: 200 }));
+    await first;
+  }, 15000);
+
+  test("no cap declared: the same call resolves — behaviour unchanged (AC4)", async () => {
+    const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key");
+    const response = await transport.enqueueRequest(ok, { busyWaitMs: 50 });
+    expect(response.status).toBe(200);
+  }, 15000);
+
+  test("a 429-retry admission is unbounded — the bound never rides the ladder", async () => {
+    const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key", 1);
+    let calls = 0;
+    const b = transport
+      .enqueueRequest(
+        () => {
+          calls++;
+          if (calls === 1) {
+            // While B backs off (Retry-After: 0), A takes the only slot and
+            // holds it ~400 ms — B's RETRY admission finds the limiter full.
+            void transport
+              .enqueueRequest(
+                () =>
+                  new Promise<Response>((resolve) => {
+                    setTimeout(() => resolve(new Response("{}", { status: 200 })), 400);
+                  })
+              )
+              .then(() => {});
+            return Promise.resolve(
+              new Response('{"error":"rate limited"}', {
+                status: 429,
+                headers: { "Retry-After": "0" },
+              })
+            );
+          }
+          return ok();
+        },
+        { busyWaitMs: 100 }
+      )
+      .then((r) => r.status);
+
+    // Pre-fix (main's CR S1): the retry's gate re-applied the 100 ms bound and
+    // rejected with StepBusyError — a skip-shaped failure for a request the
+    // backend had ALREADY answered 429 on. Post-fix the retry admits unbounded
+    // and waits out A's lease.
+    await expect(b).resolves.toBe(200);
+  }, 15000);
+});

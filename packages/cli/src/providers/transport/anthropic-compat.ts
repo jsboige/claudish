@@ -9,6 +9,8 @@
 import { credentials } from "../../auth/credentials/authority.js";
 import { terminalCredentialError } from "../../auth/credentials/credential-error.js";
 import { callAbortError, sleepUnlessAborted } from "../../handlers/shared/call-context.js";
+import { ConcurrencyLimiter } from "../../handlers/shared/concurrency-limiter.js";
+import { LocalModelQueue } from "../../handlers/shared/local-queue.js";
 import type { RemoteProvider } from "../../handlers/shared/remote-provider-types.js";
 import { classifyConcurrencyRefusal } from "../../handlers/shared/step-skip.js";
 import { log } from "../../logger.js";
@@ -25,12 +27,29 @@ export class AnthropicProviderTransport implements ProviderTransport {
 
   private provider: RemoteProvider;
   private apiKey: string;
+  /** #641 — the endpoint's declared cap; 0 = unlimited, undefined = no cap. */
+  private maxConcurrency?: number;
+  private limiter?: ConcurrencyLimiter;
 
-  constructor(provider: RemoteProvider, apiKey: string) {
+  constructor(provider: RemoteProvider, apiKey: string, maxConcurrency?: number) {
     this.provider = provider;
     this.apiKey = apiKey;
+    this.maxConcurrency = maxConcurrency;
     this.name = provider.name;
     this.displayName = AnthropicProviderTransport.formatDisplayName(provider.name);
+
+    if (this.maxConcurrency !== undefined) {
+      log(
+        `[${this.displayName}] Concurrency: ${this.maxConcurrency === 0 ? "unlimited" : this.maxConcurrency}`
+      );
+    }
+    // Per-instance cap (independent per endpoint — see ConcurrencyLimiter docs).
+    // 0 = unlimited (no limiter). Gated by CLAUDISH_LOCAL_QUEUE_ENABLED.
+    const capped =
+      this.maxConcurrency !== undefined && this.maxConcurrency > 0 && LocalModelQueue.isEnabled();
+    if (capped) {
+      this.limiter = new ConcurrencyLimiter(this.maxConcurrency!, this.displayName);
+    }
   }
 
   getEndpoint(): string {
@@ -170,13 +189,23 @@ export class AnthropicProviderTransport implements ProviderTransport {
    */
   async enqueueRequest(
     fetchFn: () => Promise<Response>,
-    opts?: { signal?: AbortSignal }
+    opts?: { signal?: AbortSignal; busyWaitMs?: number }
   ): Promise<Response> {
+    // opts.busyWaitMs (#431 AC3) — same contract as the openai ladder: the
+    // bound rides the FIRST admission only, so a StepBusyError can never be
+    // charged after the backend already answered 429 on this request.
+    let firstAdmission = true;
+    const gate = (fn: () => Promise<Response>): Promise<Response> => {
+      const budget = firstAdmission ? opts?.busyWaitMs : undefined;
+      firstAdmission = false;
+      return this.limiter ? this.limiter.run(fn, budget) : fn();
+    };
+
     const maxRetries = 2;
     let lastResponse: Response | null = null;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      const response = await fetchFn();
+      const response = await gate(fetchFn);
 
       if (response.status === 429 && attempt < maxRetries) {
         const bodyText = await response

@@ -7,6 +7,8 @@
  */
 
 import { callAbortError, sleepUnlessAborted } from "../../handlers/shared/call-context.js";
+import { ConcurrencyLimiter } from "../../handlers/shared/concurrency-limiter.js";
+import { LocalModelQueue } from "../../handlers/shared/local-queue.js";
 import { isQuotaExhaustionError } from "../../handlers/shared/quota-exhaustion.js";
 import type { RemoteProvider } from "../../handlers/shared/remote-provider-types.js";
 import { classifyConcurrencyRefusal } from "../../handlers/shared/step-skip.js";
@@ -23,16 +25,39 @@ export class OpenAIProviderTransport implements ProviderTransport {
   protected provider: RemoteProvider;
   private apiKey: string;
   protected modelName: string;
+  /** #641 — the endpoint's declared cap; 0 = unlimited, undefined = no cap. */
+  private maxConcurrency?: number;
+  private limiter?: ConcurrencyLimiter;
 
-  constructor(provider: RemoteProvider, modelName: string, apiKey: string) {
+  constructor(
+    provider: RemoteProvider,
+    modelName: string,
+    apiKey: string,
+    maxConcurrency?: number
+  ) {
     this.provider = provider;
     this.modelName = modelName;
     this.apiKey = apiKey;
+    this.maxConcurrency = maxConcurrency;
     this.name = provider.name;
     this.displayName = OpenAIProviderTransport.formatDisplayName(provider.name);
 
     // Declarative only: the parser is the adapter's (`wire.api` chooses it).
     this.streamFormat = "openai-sse";
+
+    if (this.maxConcurrency !== undefined) {
+      log(
+        `[${this.displayName}] Concurrency: ${this.maxConcurrency === 0 ? "unlimited" : this.maxConcurrency}`
+      );
+    }
+    // Per-instance cap (independent per endpoint — see ConcurrencyLimiter docs).
+    // 0 = unlimited (no limiter). Gated by CLAUDISH_LOCAL_QUEUE_ENABLED so that
+    // env var also disables remote caps.
+    const capped =
+      this.maxConcurrency !== undefined && this.maxConcurrency > 0 && LocalModelQueue.isEnabled();
+    if (capped) {
+      this.limiter = new ConcurrencyLimiter(this.maxConcurrency!, this.displayName);
+    }
   }
 
   getEndpoint(): string {
@@ -114,14 +139,30 @@ export class OpenAIProviderTransport implements ProviderTransport {
    */
   async enqueueRequest(
     fetchFn: () => Promise<Response>,
-    opts?: { signal?: AbortSignal }
+    opts?: { signal?: AbortSignal; busyWaitMs?: number }
   ): Promise<Response> {
+    // opts.busyWaitMs (#431 AC3): a bounded wait for a socket on a CASCADE STEP
+    // attempt. On expiry ConcurrencyLimiter rejects with StepBusyError and
+    // ComposedHandler answers the labeled 529 + skip header. Undefined = the
+    // unbounded FIFO every nominal, walk and non-cascade caller keeps.
+    //
+    // The bound applies to the FIRST admission only: `gate` runs on every
+    // iteration of the 429 ladder below, and a StepBusyError on a retry would
+    // charge the budget twice and surface a skip for a request the backend had
+    // already answered 429 on.
+    let firstAdmission = true;
+    const gate = (fn: () => Promise<Response>): Promise<Response> => {
+      const budget = firstAdmission ? opts?.busyWaitMs : undefined;
+      firstAdmission = false;
+      return this.limiter ? this.limiter.run(fn, budget) : fn();
+    };
+
     const maxRetries = 2;
     let lastResponse: Response | null = null;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       try {
-        const response = await fetchFn();
+        const response = await gate(fetchFn);
 
         if (response.status === 429 && attempt < maxRetries) {
           // Sniff body for terminal billing/quota errors. Clone first so the

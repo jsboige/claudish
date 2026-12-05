@@ -155,6 +155,19 @@ export const CustomEndpointSimpleSchema = z
     modelPrefix: z.string().optional(),
     models: z.array(z.string()).optional(),
     /**
+     * #641 — max concurrent in-flight requests to this endpoint (0 = unlimited,
+     * 1 = sequential). Only meaningful for capacity-limited backends (a single
+     * GPU vLLM server, a shared plan) where parallel prefills wedge the engine.
+     * A declared cap > 0 builds one `ConcurrencyLimiter` per transport; a
+     * cascade step that cannot get a socket within
+     * `CLAUDISH_FAILOVER_STEP_BUSY_WAIT_MS` skips forward on the #431 `busy`
+     * wire instead of queueing behind it. Omit for unbounded (default).
+     *
+     * The cap is a typo guard, not a capacity statement: 32 keeps headroom
+     * over the measured fleet values (the FrogNano-4B endpoint runs 16).
+     */
+    maxConcurrency: z.number().int().min(0).max(32).optional(),
+    /**
      * #565 — the endpoint's DECLARED total context window, in tokens. Read by
      * the admission census (`handlers/shared/context-overflow.ts`): a request
      * the estimate says is larger than EVERY window declared on its resolved
@@ -221,6 +234,11 @@ export const CustomEndpointComplexSchema = z
       .optional(),
     modelPrefix: z.string().optional(),
     models: z.array(z.string()).optional(),
+    /**
+     * Max concurrent in-flight requests to this endpoint (0 = unlimited,
+     * 1 = sequential). See CustomEndpointSimpleSchema.maxConcurrency (#641).
+     */
+    maxConcurrency: z.number().int().min(0).max(32).optional(),
     /** See CustomEndpointSimpleSchema.contextLimit (#565 admission census). */
     contextLimit: z.number().int().min(1).optional(),
     /** See CustomEndpointSimpleSchema.deriveContextLimit (#651 derivation). */
