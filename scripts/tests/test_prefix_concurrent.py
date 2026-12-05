@@ -813,3 +813,86 @@ def test_the_main_tables_are_labelled_as_the_hub_plane():
     out, _err = _printed(report)
     assert "HUB PLANE - every request of the window" in out
     assert "computed on the PAIRED" in out
+
+
+# --- a name whose date is not a real one ------------------------------------
+# The proxy only writes real dates, but a NAME is data. Each of the three
+# sites that read a date out of a name counts an impossible one apart: a
+# traceback on one bad name was #1435's follow-up point, and a guessed date
+# would put a request in a slice it does not belong to.
+IMPOSSIBLE_TS = "2026-13-04T10-20-00-000Z"
+
+
+def test_parse_ts_refuses_a_date_that_is_not_real():
+    # Guard: the `except ValueError` of parse_ts. Month 13 and the 31st of
+    # February are not dates: the instrument answers None. Remove the guard
+    # and this raises instead - the test goes red on the exception.
+    assert pc.parse_ts(IMPOSSIBLE_TS) is None
+    assert pc.parse_ts("2026-02-31T22-00-00-000Z") is None
+    assert pc.parse_ts(TS_A) is not None
+    assert pc.slice_index(IMPOSSIBLE_TS, 60) is None
+    assert pc.slice_index(TS_A, 60) is not None
+
+
+def test_a_response_name_with_an_impossible_date_never_becomes_a_candidate():
+    # Guard: the `if ts is None` of lane_map. A response that cannot be
+    # placed in time must not enter the index: as a candidate it would pair
+    # with whichever request sits near the guessed time. It is a FILE
+    # (counted) and it is UNPARSED (counted), and it is no candidate.
+    name, raw = _capture("S1", BILLING_A, counter=7, ts=TS_A)
+    with tempfile.TemporaryDirectory() as td:
+        _write(td, [(name, raw), (_resp(7, "native", ts=IMPOSSIBLE_TS), b"")])
+        index = pc.lane_map(td)
+        report = pc.run_census(_args(td, engine_view=True))
+    assert index.files == 1 and index.unparsed == 1
+    assert index.keys == 0 and index.collisions == 0
+    # The request has no candidate in its window: unknown, never guessed.
+    assert pc.lane_of(name, index) == pc.LANE_UNKNOWN
+    assert report["resp_names"] == 1 and report["unparsed_resp_names"] == 1
+    out, _err = _printed(report)
+    assert "resp-* files read: 1 | keys=0 | collisions=0 | unparsed=1" in out, out
+
+
+def test_a_request_name_with_an_impossible_date_is_unknown_never_guessed():
+    # Guard: the `if t_req is None` of lane_of. A request that cannot be
+    # placed in time has no window to pair in. The response sits one minute
+    # after the epoch: a guard that GUESSED a time (epoch 0 is the handy
+    # one) would pair the two - remove the guard and this goes red, on the
+    # TypeError first, on a guess next.
+    bad, _raw = _capture("S1", BILLING_A, counter=7, ts=IMPOSSIBLE_TS)
+    with tempfile.TemporaryDirectory() as td:
+        _write(td, [(_resp(7, "native", ts="1970-01-01T00-01-00-000Z"), b"")])
+        index = pc.lane_map(td)
+    assert index.keys == 1
+    assert pc.lane_of(bad, index) == pc.LANE_UNKNOWN
+
+
+def test_the_census_counts_an_impossible_date_instead_of_crashing():
+    # Guard: the `if sindex is None` of run_census. A request that cannot be
+    # placed in a slice is counted apart and the OTHER requests are read:
+    # before the guard this was a traceback and exit 1 on the whole run.
+    good, raw = _capture("S1", BILLING_A, counter=1)
+    bad, raw_bad = _capture("S2", BILLING_A, counter=2, ts="2026-13-03T22-00-00-000Z")
+    with tempfile.TemporaryDirectory() as td:
+        _write(td, [(good, raw), (bad, raw_bad), (_resp(1, "openai"), b"")])
+        report = pc.run_census(_args(td, engine_view=True))
+        out, err = _printed(report)
+        # main() itself: exit 0, a report, and no traceback.
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc = pc.main(["--dir", td])
+    assert rc == 0
+    assert "Traceback" not in stdout.getvalue() + stderr.getvalue()
+    assert report["unparsed_req_names"] == 1 and report["requests_read"] == 1
+    assert report["window"]["files_in_window"] == 2
+    assert "UNPARSED: 1 request name(s) and 0 response name(s)" in out
+    assert "UNPARSED: 1 capture name(s)" in err
+    assert "UNPARSED: 1 request name(s)" in stdout.getvalue()
+    # A corpus with real dates only says nothing about it: the line is not
+    # printed, and the two keys are there, at zero.
+    with tempfile.TemporaryDirectory() as td:
+        _write(td, [(good, raw), (_resp(1, "openai"), b"")])
+        clean = pc.run_census(_args(td))
+    assert clean["unparsed_req_names"] == 0 and clean["unparsed_resp_names"] == 0
+    clean_out, clean_err = _printed(clean)
+    assert "UNPARSED" not in clean_out and "UNPARSED" not in clean_err
