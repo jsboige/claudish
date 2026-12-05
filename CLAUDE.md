@@ -20,7 +20,7 @@ Planned-but-unimplemented work lives in `ROADMAP.md` (upstream-shaped) and `ROAD
 | Delegating a grain to a cloud agent or a worker — read before writing a work order or accepting its pull request | `docs/reference/delegation-protocol.md` · `.github/ISSUE_TEMPLATE/grain.md` |
 | Coordination program — objectives and the issues that carry them, consolidation, issue upkeep, what goes in a queue; read before building a queue or taking over the coordinator seat | `docs/reference/coordination-program.md` |
 | Ops runbook — watchdog, drain/recreate, events, compaction, archive | `docs/reference/ops-scripts.md` |
-| Conversation handover on an agreed window — the command (global harness), the passation file, who owns the window | `~/.claude/commands/handover.md` (global) · `docs/reference/handover.md` |
+| Conversation handover on an agreed window — the command (global harness), the passation file, who owns the window | `~/.claude/commands/handover.md` (global, once deployed by roo-extensions) · `docs/reference/handover.md` |
 | Review / test / merge protocol — read before reviewing, merging or closing an issue | `docs/reference/review-protocol.md` |
 | Measurement protocol — read before a number or a verdict leaves the session | `docs/reference/measurement-protocol.md` |
 | Relay / hub diagnosis protocol — read before naming a mode, an outage or a validated change | `docs/reference/relay-diagnosis-protocol.md` |

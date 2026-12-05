@@ -30,7 +30,7 @@ Trois faits mesurés le 04/12 justifient de le traiter :
    deux historiques.
 3. **Le rythme de consommation du 04/12 est plusieurs fois le pic d'octobre** (calcul po-2025 du
    04/12, prix publics, pas la facture ; le détail chiffré reste dans les enregistrements
-   intérieurs du cluster) ; 43,3 % des réponses sont servies sur le modèle PAYG de secours.
+   intérieurs du cluster) ; 43,3 % (8 332 / 19 244, lecture 5 h de po-2025 du 04/12) des réponses sont servies sur le modèle PAYG de secours.
 
 ## Ce que le handover fait, et ce qu'il ne fait pas
 
@@ -64,7 +64,7 @@ metadata:
 
 # Passation <lane> — <date UTC>
 
-**Reprise** : /handover reprise. **Fenêtre** : <ISO-UTC ou « aucune »>. **Cron** : <id> (cadence <expr>).
+**Reprise** : /reprise. **Fenêtre** : <ISO-UTC ou « aucune »>. **Cron** : <id> (cadence <expr>).
 
 ## À faire, dans l'ordre
 1. <action, cible, critère de fin>
@@ -92,14 +92,17 @@ condition de reprise est une passation incomplète, et l'agent qui reprend ne pe
 |---|---|---|
 | La fenêtre (heure) par machine | **mainteneur** | question au registre des questions, jamais dans le fil |
 | Le calendrier flotte, la prise en charge des crons orphelins | **coordinateur** (ai-01) | dashboard global, annoncé |
-| La commande, le fichier de passation, le cron de la lane | **la lane** | ce dépôt (harness partagé) |
+| La commande | **roo-extensions** | `~/.claude/commands/handover.md` (harnais global) |
+| Le fichier de passation, le cron de la lane | **la lane** | le répertoire mémoire du projet + le cron de session |
+
+**Règle de sécurité — la seule qu'un agent ne doit pas rater : rien ne se ferme sans une heure confirmée.** Chaque lane arme un one-shot à H−10 min de son créneau ; il ne ferme la lane **que si** `[HANDOVER-RDV CONFIRMÉ]` du coordinateur est sur le `global`, avec l'heure verbatim. Sinon il ne fait rien — une lane qui se ferme sans visite resterait morte.
 
 Le « un seul gros job par machine, annoncé avec heures » est déjà une décision du coordinateur :
 le rendez-vous de handover l'étend, il ne la remplace pas.
 
 ## Limites connues
 
-- **Un cron de session est session-only** : il meurt avec la session. Le mode reprise le recrée ;
+- **Un cron de session est session-only** : il meurt avec la session. `/reprise` le recrée ;
   une lane qui démarre sans cron le dit dans son rapport.
 - **Une tâche planifiée extérieure** (tâche Windows, cron du hub) ne se ferme pas depuis
   `/handover` : c'est un geste à privilèges, avec dry-run préalable.
