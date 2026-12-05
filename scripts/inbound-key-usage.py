@@ -19,14 +19,33 @@ explained, never replaced.
 
 Where the data sits
 -------------------
-    req-1-<N>-<ts>-<src>.json     envelope: ts, src, machine, inbound_key, model
-    resp-1-r<N>-<ts>-<fmt>-<served>.sse   the served stream: usage counters
+    req-<pid>-<N>-<ts>-<src>.json     envelope: ts, src, machine, inbound_key, model
+    resp-<pid>-r<N>-<ts>-<fmt>-<served>.sse   the served stream: usage counters
 
 `inbound_key` is written by request-logger.ts (#400) only for a request
 authenticated by a scoped key; it is a key NAME, never a key value. Pairing
-follows payg-by-role.py (#41/#48): same N AND response time inside
-[req_ts, req_ts + MAX_STREAM_S]; anything else is UNMATCHED, never guessed.
-One `os.scandir` pass, no glob, no per-entry stat.
+follows payg-by-role.py (#41/#48): the key is (pid, int(N)) on BOTH sides and
+the response time must fall inside [req_ts, req_ts + MAX_STREAM_S]; anything
+else is UNMATCHED, never guessed. One `os.scandir` pass, no glob, no
+per-entry stat.
+
+The counter is the trap (#1442). BOTH writers pad to FOUR
+(`request-logger.ts:238`, `response-capture.ts:134`): the request file carries
+"0087" and the response file carries "r0087". This script's request side kept
+the RAW string ("0087") while its response side stripped the zeros ("87"), so
+the two halves of a pair met only from N >= 1000 — every process start hid
+its first 999 requests. Measured 04/12 on the hub's last 24 h: 2 997 requests
+with N < 1000 out of 88 572 (3.4 %), exactly 3 x 999 for the 3 counter
+starts of the window. The key is now (pid, int(N)) on both sides, and the
+zero-padded class is reported (paired of total) so the reader sees it
+measured instead of assumed.
+
+The `responses` lane (the OpenAI Responses API) is a shape the hub writes
+and this script's alternation did NOT accept: measured 04/12 on the live
+capture dir, 3 857 response files (`responses-gpt-6-luna.sse` and friends)
+were invisible to the pairing. A lane absent from the alternation is not a
+quiet lane, it is an unmeasured one — and an unmeasured lane reads as a
+clean one.
 
 Usage
 -----
@@ -63,8 +82,12 @@ TS_PAT = r"\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z"
 TS_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z$")
 REQ_RE = re.compile(r"^req-(\d+)-(\d+)-(" + TS_PAT + r")-(.+)\.json$")
 # Longer formats first: `openai-responses` must win over `openai`.
+# `responses` (the OpenAI Responses API) is a lane the hub writes: measured
+# 04/12 on the live capture dir, 3 857 response files (`responses-gpt-6-luna`,
+# `responses-gpt-6.1-*`, `responses-gpt-6.2-*`) were invisible to the pairing
+# before it was added (#1442).
 RESP_RE = re.compile(r"^resp-(\d+)-r(\d+)-(" + TS_PAT +
-                     r")-(openai-responses|openai|anthropic|native|gemini|ollama)-(.+)\.sse$")
+                     r")-(openai-responses|openai|anthropic|native|gemini|ollama|responses)-(.+)\.sse$")
 _DECODER = json.JSONDecoder()
 _WS = re.compile(r"[ \t\n\r]*")
 COUNTERS = ("input_tokens", "cache_creation_input_tokens",
@@ -167,8 +190,16 @@ def is_haiku(model: str) -> bool:
 
 def scan(captures: str, since_ts: float, until_ts: float, key_filter=None,
          max_reads: int = 50000):
-    reqs = defaultdict(list)   # N -> [(ts, path)]
-    resps = defaultdict(list)  # N -> [(ts, served, path)]
+    # The pairing key is (pid, int(N)) on BOTH sides. The counter is padded to
+    # FOUR digits by both writers, so the request file says "0087" and the
+    # response file says "r0087": the old join kept the raw string on the
+    # request side and stripped the zeros on the response side, and the two
+    # halves of a pair met only from N >= 1000 (every process start hid its
+    # first 999 requests — measured 04/12, see the docstring). The pid is in
+    # the key because two processes count from 1 and would otherwise share a
+    # counter (#48).
+    reqs = defaultdict(list)   # (pid, N) -> [(ts, path, raw_n)]
+    resps = defaultdict(list)  # (pid, N) -> [(ts, served, path)]
     try:
         entries = os.scandir(captures)
     except OSError as e:
@@ -185,7 +216,7 @@ def scan(captures: str, since_ts: float, until_ts: float, key_filter=None,
                 ts = parse_ts(m.group(3))
                 if ts is None or ts < since_ts or ts > until_ts:
                     continue
-                reqs[m.group(2)].append((ts, entry.path))
+                reqs[int(m.group(1)), int(m.group(2))].append((ts, entry.path, m.group(2)))
             elif name.startswith("resp-"):
                 m = RESP_RE.match(name)
                 if not m:
@@ -193,14 +224,15 @@ def scan(captures: str, since_ts: float, until_ts: float, key_filter=None,
                 ts = parse_ts(m.group(3))
                 if ts is None or ts < since_ts or ts > until_ts + MAX_STREAM_S:
                     continue
-                resps[m.group(2).lstrip("0") or "0"].append((ts, m.group(5), entry.path))
+                resps[int(m.group(1)), int(m.group(2))].append((ts, m.group(5), entry.path))
     stats = Counter(requests=sum(len(v) for v in reqs.values()))
-    all_ts = [ts for items in reqs.values() for ts, _ in items]
+    all_ts = [ts for items in reqs.values() for ts, _, _ in items]
     # The live dir only holds what the nightly compaction has not archived yet:
     # the window asked for is not the window covered, so the covered one is said.
     stats["first_seen"] = iso(min(all_ts)) if all_ts else None
     stats["last_seen"] = iso(max(all_ts)) if all_ts else None
-    todo = [(n, ts, path) for n, items in reqs.items() for ts, path in items]
+    todo = [(pair_key, ts, path, raw) for pair_key, items in reqs.items()
+            for ts, path, raw in items]
     todo.sort(key=lambda t: t[1])
     if len(todo) > max_reads:
         stats["capped"] = len(todo) - max_reads
@@ -210,15 +242,22 @@ def scan(captures: str, since_ts: float, until_ts: float, key_filter=None,
     with ThreadPoolExecutor(max_workers=16) as pool:
         envelopes = list(pool.map(lambda t: read_envelope(t[2]), todo))
     rows = []
-    for (n, ts, _path), (key, model) in zip(todo, envelopes):
+    for (pair_key, ts, _path, raw_n), (key, model) in zip(todo, envelopes):
         if key is None or (key_filter and key != key_filter):
             continue
         stats["scoped"] += 1
-        ok = [c for c in sorted(resps.get(n, [])) if ts <= c[0] <= ts + MAX_STREAM_S]
+        # The class the old join hid: a zero-padded counter (N < 1000). It is
+        # counted and reported, so the reader sees it measured, not assumed.
+        padded = raw_n != str(int(raw_n))
+        if padded:
+            stats["padded"] += 1
+        ok = [c for c in sorted(resps.get(pair_key, [])) if ts <= c[0] <= ts + MAX_STREAM_S]
         if len(ok) != 1:
             stats["unmatched" if not ok else "ambiguous"] += 1
             rows.append((key, model, None, None))
             continue
+        if padded:
+            stats["padded_paired"] += 1
         usage = read_usage(ok[0][2])
         if usage is None or not any(usage.values()):
             stats["usage_missing"] += 1
@@ -262,7 +301,9 @@ def render(keys, stats, since_ts, until_ts) -> str:
              f"older days sit in the nightly archives) | requests scanned "
              f"{stats.get('requests', 0)}, scoped {stats.get('scoped', 0)}, "
              f"unmatched {stats.get('unmatched', 0)}, ambiguous {stats.get('ambiguous', 0)}, "
-             f"usage_missing {stats.get('usage_missing', 0)}, capped {stats.get('capped', 0)}"]
+             f"usage_missing {stats.get('usage_missing', 0)}, capped {stats.get('capped', 0)}, "
+             f"zero-padded counter paired {stats.get('padded_paired', 0)} "
+             f"of {stats.get('padded', 0)}"]
     if not stats.get('requests', 0):
         lines.append("window not measured: no request captures in the window")
         return "\n".join(lines)
@@ -291,6 +332,8 @@ def selftest() -> int:
                 f.write(body)
         t = "2026-12-01T10-00-00-000Z"
         t2 = "2026-12-01T10-00-05-000Z"
+        t3 = "2026-12-01T10-00-10-000Z"
+        t4 = "2026-12-01T10-05-01-000Z"   # t + 301 s: past MAX_STREAM_S
         env = '{"ts":"x","src":"direct","machine":"m",%s"model":"%s","body":{}}'
         sse = ('event: message_start\ndata: {"usage":{"input_tokens":100,'
                '"cache_creation_input_tokens":10,"cache_read_input_tokens":1000,'
@@ -326,14 +369,45 @@ def selftest() -> int:
           '"model":"oai-payg@gpt-6-luna","lane":"","body":{"inbound_key":"ghost-key",'
           '"model":"ghost-model"}}')
         w(f"resp-1-r7-{t2}-openai-responses-gpt-6-luna.sse", sse % 3)
+        # 8-13 (#1442). From here the counter is written the way BOTH writers
+        #    write it: padded to FOUR digits. The first seven use a bare "1".."7",
+        #    a shape the hub never produces — and the shape on which the old
+        #    join happened to work.
+        # 8. zero-padded pair: the request says "0087", the response "r0087".
+        #    The old join compared "0087" with "87": unmatched, usage lost.
+        w(f"req-1-0087-{t}-direct.json", env % ('"inbound_key":"kp",', "anthropic-payg-coursia@claude-haiku-5-5"))
+        w(f"resp-1-r0087-{t2}-anthropic-claude-haiku-5-5.sse", sse % 11)
+        # 9. TWO responses for one request, both inside the window: ambiguous,
+        #    never a pair — the first one is not "the" answer.
+        w(f"req-1-0088-{t}-direct.json", env % ('"inbound_key":"kq",', "anthropic-payg-coursia@claude-sonnet-5-5"))
+        w(f"resp-1-r0088-{t2}-anthropic-claude-sonnet-5-5.sse", sse % 12)
+        w(f"resp-1-r0088-{t3}-anthropic-claude-sonnet-5-5.sse", sse % 13)
+        # 10. a response PAST the window (t + 301 s): unmatched. The file is
+        #     scanned (until + MAX_STREAM_S admits it) and still never paired.
+        w(f"req-1-0089-{t}-direct.json", env % ('"inbound_key":"kr",', "anthropic-payg-coursia@claude-sonnet-5-5"))
+        w(f"resp-1-r0089-{t4}-anthropic-claude-sonnet-5-5.sse", sse % 14)
+        # 11. the `responses` lane (OpenAI Responses API): a shape the hub
+        #     writes and the alternation did NOT accept.
+        w(f"req-1-0090-{t}-direct.json", env % ('"inbound_key":"ks",', "oai-payg@gpt-6-luna"))
+        w(f"resp-1-r0090-{t2}-responses-gpt-6-luna.sse", sse % 15)
+        # 12. two processes at the same counter: the pid keeps them apart.
+        w(f"req-1-0091-{t}-direct.json", env % ('"inbound_key":"kt",', "anthropic-payg-coursia@claude-haiku-5-5"))
+        w(f"resp-1-r0091-{t2}-anthropic-claude-haiku-5-5.sse", sse % 16)
+        w(f"req-2-0091-{t}-direct.json", env % ('"inbound_key":"ku",', "anthropic-payg-coursia@claude-haiku-5-5"))
+        w(f"resp-2-r0091-{t2}-anthropic-claude-haiku-5-5.sse", sse % 17)
+        # 13. a response under ANOTHER pid: never a pair, however close the clock.
+        w(f"req-3-0092-{t}-direct.json", env % ('"inbound_key":"kv",', "anthropic-payg-coursia@claude-haiku-5-5"))
+        w(f"resp-2-r0092-{t2}-anthropic-claude-haiku-5-5.sse", sse % 18)
         since = parse_ts(t) - 60
         until = parse_ts(t) + 60
         rows, stats = scan(d, since, until)
         keys = aggregate(rows)
+        haiku = "anthropic-payg-coursia@claude-haiku-5-5"
         checks = [
-            ("scoped count", stats.get("scoped") == 4),
-            ("unmatched", stats.get("unmatched") == 1),
-            ("unscoped ignored", set(keys) == {"ka", "kb", "kc"}),
+            ("scoped count", stats.get("scoped") == 11),
+            ("unmatched", stats.get("unmatched") == 3),
+            ("unscoped ignored", set(keys) == {"ka", "kb", "kc", "kp", "kq", "kr",
+                                               "ks", "kt", "ku", "kv"}),
             ("nested body key never attributed", "ghost-key" not in keys),
             ("string value never re-read as a field", "ghost-str" not in keys),
             ("envelope model wins over body model",
@@ -347,11 +421,32 @@ def selftest() -> int:
             ("filter", set(aggregate(scan(d, since, until, key_filter="kb")[0])) == {"kb"}),
             ("empty window", scan(d, until + 3600, until + 7200)[1].get("scoped", 0) == 0),
             ("coverage said", stats.get("first_seen") == "2026-12-01T10:00Z"),
-            ("cap keeps recent", scan(d, since, until, max_reads=1)[1].get("capped") == 6),
+            ("cap keeps recent", scan(d, since, until, max_reads=1)[1].get("capped") == 13),
             ("truncated head keeps what was read",
              envelope_fields('{"ts":"x","inbound_key":"kd","model":"claude-hai')
              == {"ts": "x", "inbound_key": "kd"}),
             ("not an object", envelope_fields('["inbound_key","x"]') == {}),
+            # --- the pairing key and the lane alternation (#1442) ---
+            ("zero-padded pair resolves",
+             keys["kp"]["models"][haiku]["paired"] == 1
+             and keys["kp"]["models"][haiku]["output_tokens"] == 11),
+            ("zero-padded class counted",
+             stats.get("padded") == 7 and stats.get("padded_paired") == 4),
+            ("ambiguous is never a pair",
+             stats.get("ambiguous") == 1 and keys["kq"]["models"]["anthropic-payg-coursia@claude-sonnet-5-5"]["paired"] == 0),
+            ("past the window is unmatched",
+             keys["kr"]["models"]["anthropic-payg-coursia@claude-sonnet-5-5"]["paired"] == 0),
+            ("responses lane counted",
+             keys["ks"]["models"]["oai-payg@gpt-6-luna"]["paired"] == 1
+             and keys["ks"]["served"] == {"gpt-6-luna": 1}),
+            ("pid keeps two counters apart",
+             keys["kt"]["models"][haiku]["paired"] == 1 and keys["kt"]["served"] == {"claude-haiku-5-5": 1}
+             and keys["ku"]["models"][haiku]["paired"] == 1 and keys["ku"]["served"] == {"claude-haiku-5-5": 1}
+             and keys["ku"]["models"][haiku]["output_tokens"] == 17),
+            ("a response of another pid never pairs",
+             keys["kv"]["models"][haiku]["paired"] == 0),
+            ("the padded class is said in the window line",
+             "zero-padded counter paired 4 of 7" in render(keys, stats, since, until)),
         ]
         empty_rows, empty_stats = scan(d, until + 3600, until + 7200)
         checks.append(("empty window not measured", "not measured" in render(aggregate(empty_rows), empty_stats, since, until)
