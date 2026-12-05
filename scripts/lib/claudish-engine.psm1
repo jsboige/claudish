@@ -3894,12 +3894,22 @@ function Get-CompactionLockDecision {
           - Lock carries no attributable pid  -> steal: nothing to wait on.
           - Holder pid not running            -> steal: the run died.
           - Holder pid running, within ceiling-> wait.
-          - Holder pid running, past ceiling  -> steal: Windows recycles pids,
-                                                 and the default ceiling (4 h)
-                                                 already exceeds the scheduled
-                                                 task's 3 h ExecutionTimeLimit,
-                                                 so a live pid on an older lock
-                                                 is a recycled number, not a run.
+          - Holder pid running, past ceiling  -> steal: Windows recycles pids, so a
+                                                 pid on a lock this old is more
+                                                 likely a recycled number than a
+                                                 run. The ceiling (StaleAgeSec,
+                                                 4 h by default) is a RECYCLING
+                                                 guard, not a night-length budget:
+                                                 -Install registers a 6 h limit
+                                                 and the live hub task carries
+                                                 PT12H, so a legitimate long night
+                                                 CAN outlive it. Start a manual
+                                                 run only once the night's lock
+                                                 is gone (file absent, or its
+                                                 pid dead), never from a clock
+                                                 and never from a bare END line:
+                                                 a run that meets a live lock
+                                                 also logs END.
 
         Action is 'take' | 'wait' | 'steal', never an exception: a lock that
         cannot be interpreted must not be able to wedge the night forever.
