@@ -75,7 +75,7 @@ import json
 import os
 import re
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 
 CRON_PREFIX = "Cron"
 
@@ -101,14 +101,22 @@ def _clean(value, limit=120):
 
 
 def _parse_ts(raw):
-    """The line's ISO stamp as a datetime, or None -- ordering only."""
+    """The line's ISO stamp as a datetime, or None -- ordering only.
+
+    A stamp WITHOUT a timezone is read as UTC: the transcripts are UTC-stamped,
+    and a naive stamp beside an aware one made the comparison raise
+    `TypeError` (measured: 16 naive stamps on a seat's 4.9 M, written by the
+    harness on MCP result records). A journal must not die on a field.
+    """
     if not isinstance(raw, str) or not raw:
         return None
     try:
-        return datetime.fromisoformat(
+        stamp = datetime.fromisoformat(
             raw[:-1] + "+00:00" if raw.endswith("Z") else raw)
     except ValueError:
         return None
+    return stamp if stamp.tzinfo is not None else stamp.replace(
+        tzinfo=timezone.utc)
 
 
 def _text_of(block):

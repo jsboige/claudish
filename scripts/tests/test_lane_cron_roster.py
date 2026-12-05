@@ -309,6 +309,35 @@ def _pin_non_json_line_is_tolerated(root):
     assert "1 unparsable line(s)" in text.stdout, text.stdout
 
 
+def _pin_naive_timestamp_is_utc(root):
+    # A stamp without a timezone is written by the harness itself (16 on this
+    # seat's 4.9 M timestamps, on MCP result records). Beside an aware stamp
+    # the comparison used to raise `TypeError`, killing the whole run with a
+    # traceback -- the reader must read a naive stamp as UTC instead.
+    projects = pathlib.Path(root) / "projects"
+    _write(projects / "lane-a" / "s-1.jsonl", [
+        _use("call_1", "CronCreate",
+             {"cron": "*/15 * * * *", "prompt": "CRON-PROMPT"},
+             "2026-12-05T04:00:00"),
+        _result("call_1",
+                "Scheduled recurring job aaaa1111 (Every 15 minutes).",
+                "2026-12-05T04:00:00",
+                tool_use_result={"id": "aaaa1111", "recurring": True}),
+        _use("call_2", "CronDelete", {"id": "aaaa1111"},
+             "2026-12-05T05:00:00Z"),
+        _result("call_2", "Cancelled job aaaa1111.", "2026-12-05T05:00:00Z",
+                tool_use_result={"id": "aaaa1111"}),
+    ])
+    done, data = _json(["--projects-dir", projects])
+    assert "Traceback" not in done.stderr, done.stderr
+    ws = _workspace(data)
+    assert ws["live"] == [], ws["live"]
+    assert [d["id"] for d in ws["deletions"]] == ["aaaa1111"], ws["deletions"]
+    text = _run(["--projects-dir", projects])
+    assert "Traceback" not in text.stderr, text.stderr
+    assert "  deleted aaaa1111" in text.stdout, text.stdout
+
+
 def _pin_structured_id_is_primary(root):
     projects = pathlib.Path(root) / "projects"
     # (1) text and structured id DISAGREE: the structured one is the truth.
@@ -690,6 +719,10 @@ def test_non_json_line_is_tolerated(tmp_path):
     _pin_non_json_line_is_tolerated(tmp_path)
 
 
+def test_naive_timestamp_is_utc(tmp_path):
+    _pin_naive_timestamp_is_utc(tmp_path)
+
+
 def test_structured_id_is_primary(tmp_path):
     _pin_structured_id_is_primary(tmp_path)
 
@@ -750,6 +783,7 @@ PINS = (
     test_session_without_cron,
     test_orphan_result_is_counted_not_applied,
     test_non_json_line_is_tolerated,
+    test_naive_timestamp_is_utc,
     test_structured_id_is_primary,
     test_one_shot_is_not_paired,
     test_different_cadences_are_not_a_duplicate,
