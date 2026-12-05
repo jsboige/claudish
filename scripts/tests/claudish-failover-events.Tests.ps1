@@ -922,6 +922,31 @@ Describe 'the docker-logs window is bounded to one slice (#1446)' {
         (Get-FailoverWindowUntil -SinceUtc '2026-12-04T20:00:00.000Z' -WindowStartUtc '2026-12-04T22:00:00.000Z' -SliceMinutes 0) | Should -Be '2026-12-04T22:00:00.000Z'
     }
 
+    It 'the window start is returned AS GIVEN, not re-rendered (non-canonical start, boundary input)' {
+        # since + slice == start exactly, and the start is written in a form
+        # ToString() would not produce: the close must come back as the
+        # caller's own string, or an up-to-date collector's watermark is
+        # silently re-rendered behind its back. A `-le` mutant on the boundary
+        # comparison SURVIVES every canonical pin above; this input is what
+        # kills it (the mutant answers 2026-12-04T22:00:00.000Z).
+        (Get-FailoverWindowUntil -SinceUtc '2026-12-04T21:45:00Z' -WindowStartUtc '2026-12-04T22:00:00Z' -SliceMinutes 15) | Should -Be '2026-12-04T22:00:00Z'
+    }
+
+    It 'the slice default equals the schedule the header registers (/mo N) -- collector AND module' {
+        # The doc's "SliceMinutes must stay >= the schedule" is prose only: a
+        # 30-min schedule and a 15-min slice would fall behind a live proxy for
+        # good, silently. Pin the three numbers to each other.
+        $collectorText = Get-Content -LiteralPath $script:BoundCollectorPath -Raw
+        $moduleText = Get-Content -LiteralPath (Join-Path $script:ScriptsRoot 'lib\claudish-engine.psm1') -Raw
+        $mo = [regex]::Match($collectorText, '/sc minute /mo (\d+)').Groups[1].Value
+        $mo | Should -Not -BeNullOrEmpty
+        $collectorSlice = [regex]::Match($collectorText, '\[int\]\$SliceMinutes\s*=\s*(\d+)').Groups[1].Value
+        $moduleSlice = [regex]::Match($moduleText, '\[int\]\$SliceMinutes\s*=\s*(\d+)').Groups[1].Value
+        $collectorSlice | Should -Be $mo
+        $moduleSlice | Should -Be $mo
+        [int]$collectorSlice -ge 1 | Should -BeTrue
+    }
+
     It 'the collector CLOSES its window with --until and moves the watermark to that close (red if --until goes away)' {
         $script:BoundParseErrors | Should -Be 0
         $logs = @($script:BoundAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Invoke-DockerEventsBounded' }, $true) |
