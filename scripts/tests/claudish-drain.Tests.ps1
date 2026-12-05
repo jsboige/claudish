@@ -80,38 +80,69 @@ if exist "%SHIM_DIR%\ps_out.txt" type "%SHIM_DIR%\ps_out.txt"
 exit /b 0
 
 :inspect
-:: #1411 -- match on the QUOTE-FREE template `{{json .Config.Labels}}`. A
-:: branch keyed on the label name cannot work any more: the name lives in the
-:: JSON output, not in the argv. And an argv-keyed branch on a quoted template
-:: would be blind to the 5.1 defect this shim exists beside -- Windows
-:: PowerShell 5.1 strips the embedded quotes before the .cmd sees them, so a
-:: `{{index .Config.Labels "…"}}` read dies on the real docker with exit 64
-:: while this shim happily matched it (measured 04/12 on the live seat).
+:: #1411 x #1395 -- ONE label read serves BOTH guards: the compose PROJECT
+:: guard (com.docker.compose.project.working_dir) and the image probe
+:: (com.docker.compose.service). The source reads this block exactly once
+:: (#1411's pin), so the shim routes the ONE argv to ONE branch. Match on the
+:: QUOTE-FREE template `{{json .Config.Labels}}`: a branch keyed on the label
+:: name cannot work -- the name lives in the JSON output, not in the argv.
+:: And an argv-keyed branch on a quoted template would be blind to the 5.1
+:: defect this shim exists beside -- Windows PowerShell 5.1 strips the
+:: embedded quotes before the .cmd sees them, so a `{{index .Config.Labels
+:: "…"}}` read dies on the real docker with exit 64 while this shim happily
+:: matched it (measured 04/12 on the live seat).
 echo %* | findstr /C:"json .Config.Labels" >nul
-if not errorlevel 1 goto :inspect_workingdir
+if not errorlevel 1 goto :inspect_labels
 echo %* | findstr /C:"State.StartedAt" >nul
 if not errorlevel 1 goto :inspect_startedat
+echo %* | findstr /C:"{{.Image}}" >nul
+if not errorlevel 1 goto :inspect_image
 if exist "%SHIM_DIR%\inspect_out.txt" (type "%SHIM_DIR%\inspect_out.txt") else (echo true)
 if not exist "%SHIM_DIR%\inspect_exit.txt" exit /b 0
 set /p IE=<"%SHIM_DIR%\inspect_exit.txt"
 exit /b %IE%
 
-:inspect_workingdir
-:: #1411 -- the live container's compose project label, as the JSON object
-:: `docker inspect --format '{{json .Config.Labels}}'` prints. A fixture file
-:: carries it; NO file means no output at all (a container compose did not
-:: create), which the guard reads as "nothing to compare" and leaves alone.
+:: The label block, as `docker inspect --format '{{json .Config.Labels}}'`
+:: prints it. Whichever fixture a test wrote is served, in this order:
+::   inspect_labels_out.txt -- a SHAPED block (#1395: '{}' = no service
+::                              label while the project declares several
+::                              services)
+::   workingdir_out.txt     -- the po-2026 shape (#1411: the container was
+::                              created from another clone)
+::   neither                -- NO output at all: a container compose did not
+::                              create, which #1411 reads as "nothing to
+::                              compare" and #1395 as "fall back to the
+::                              project's own shape".
 :: workingdir_exit.txt forces a FAILED read (stderr message, no stdout, that
 :: exit code) -- the shape `docker inspect` has when the container is gone or
 :: when the template itself is rejected: on 5.1 a quoted template answered
 :: `function "com" not defined` with exit 64 (measured 04/12).
-if exist "%SHIM_DIR%\workingdir_exit.txt" goto :inspect_workingdir_fail
-if exist "%SHIM_DIR%\workingdir_out.txt" type "%SHIM_DIR%\workingdir_out.txt"
+:inspect_labels
+if exist "%SHIM_DIR%\workingdir_exit.txt" goto :inspect_labels_fail
+if exist "%SHIM_DIR%\inspect_labels_out.txt" goto :inspect_labels_shaped
+if exist "%SHIM_DIR%\workingdir_out.txt" goto :inspect_labels_workingdir
 exit /b 0
-:inspect_workingdir_fail
+:inspect_labels_shaped
+type "%SHIM_DIR%\inspect_labels_out.txt"
+exit /b 0
+:inspect_labels_workingdir
+type "%SHIM_DIR%\workingdir_out.txt"
+exit /b 0
+:inspect_labels_fail
 set /p WDE=<"%SHIM_DIR%\workingdir_exit.txt"
 echo Error response from daemon: No such object: claudish-proxy 1>&2
 exit /b %WDE%
+
+:: #1395 -- the image guard's read of the RUNNING side. Its own fixture, so
+:: a test can shape the image without touching the env probe the cascade
+:: guards read through inspect_out.txt. No file = the default below, and it
+:: is the SAME id as :image_id's: a test that shapes nothing measures
+:: "image unchanged".
+:inspect_image
+if exist "%SHIM_DIR%\inspect_image_out.txt" (type "%SHIM_DIR%\inspect_image_out.txt") else (echo sha256:running-default)
+if not exist "%SHIM_DIR%\inspect_image_exit.txt" exit /b 0
+set /p IIE=<"%SHIM_DIR%\inspect_image_exit.txt"
+exit /b %IIE%
 
 :inspect_startedat
 :: StartedAt is read TWICE by the clock-free no-op verdict (before the verb,
@@ -131,8 +162,19 @@ if not exist "%SHIM_DIR%\startedat2_out.txt" if exist "%SHIM_DIR%\startedat_out.
 exit /b 0
 
 :image
+echo %* | findstr /C:"{{.Id}}" >nul
+if not errorlevel 1 goto :image_id
 if exist "%SHIM_DIR%\image_out.txt" (type "%SHIM_DIR%\image_out.txt") else (echo 2026-09-24T22:47:44.000000000Z)
 exit /b 0
+
+:: #1395 -- `docker image inspect --format {{.Id}} <name>`: the CANDIDATE
+:: side of the image guard. A non-zero exit is the "not present locally"
+:: shape (compose would pull it).
+:image_id
+if exist "%SHIM_DIR%\image_id_out.txt" (type "%SHIM_DIR%\image_id_out.txt") else (echo sha256:running-default)
+if not exist "%SHIM_DIR%\image_id_exit.txt" exit /b 0
+set /p IID=<"%SHIM_DIR%\image_id_exit.txt"
+exit /b %IID%
 
 :port
 :: #1295 -- `docker port <container> 3000/tcp`. A fixture file names the
@@ -168,11 +210,87 @@ echo %4
 exit /b 0
 
 :compose
+:: #1395 -- the image guard's READ-ONLY probes come before the `up -d` they
+:: guard: `docker compose config --format json`, and -- for a service that
+:: declares only `build:` (ai-01 CR, 04/12) -- `config --images <service>`.
+:: They have their own fixtures and never write the
+:: "compose-stopping-old-container" marker: that marker is what the suite's
+:: "compose never ran" assertions read (Assert-NoComposeDeploy). A blanket
+:: "no line starts with compose" would forbid that probe and fail on a guard
+:: that did nothing wrong.
+:: #1401 -- the shim records the directory compose was called IN
+:: (compose_cwd.txt): the probe must ask compose in the compose dir, and
+:: nothing else asserted that (the mutant `Push-Location $ComposeDir` ->
+:: `Push-Location "."` kept 15/15 green).
+echo %CD% >> "%SHIM_DIR%\compose_cwd.txt"
+echo %* | findstr /C:"config --format json" >nul
+if not errorlevel 1 goto :compose_config
+echo %* | findstr /C:"config --images" >nul
+if not errorlevel 1 goto :compose_images
 echo compose-stopping-old-container >> "%SHIM_LOG%"
 if exist "%SHIM_DIR%\compose_stderr.txt" type "%SHIM_DIR%\compose_stderr.txt" 1>&2
 if not exist "%SHIM_DIR%\compose_exit.txt" exit /b 0
 set /p CE=<"%SHIM_DIR%\compose_exit.txt"
 exit /b %CE%
+
+:compose_config
+if exist "%SHIM_DIR%\compose_config_exit.txt" goto :compose_config_exit
+if exist "%SHIM_DIR%\compose_config.json" (type "%SHIM_DIR%\compose_config.json") else (echo {"services":{"claudish-proxy":{"image":"test-image:tag"}}})
+exit /b 0
+:compose_config_exit
+set /p CCE=<"%SHIM_DIR%\compose_config_exit.txt"
+exit /b %CCE%
+
+:: #1395 CR -- `compose config --format json` omits the `image` key of a
+:: `build:`-only service (measured 04/12 on the repo's own compose file read
+:: without its override); `config --images` names it.
+:: #1401 -- compose is asked for THE service: `config --images <service>`.
+:: The OLD form paired the index of a service in `config --services` with the
+:: image at the same index in `config --images`, and compose does not order
+:: those two lists the same way twice (ai-01, 05/12: 8 runs one order, 4 the
+:: other on ONE project). The answer comes from
+:: compose_images_by_service.txt (lines "service=image"); a service with NO
+:: line there has NO image (compose names none) -- a real shape, exit 0. A
+:: service compose does not know exits 1 ("no such service"): those are
+:: named in compose_unknown_service.txt. No fixture at all = the one image
+:: the default JSON declares. compose_listing_exit.txt fails the call.
+:compose_images
+if exist "%SHIM_DIR%\compose_listing_exit.txt" goto :compose_listing_fail
+shift
+set "SVC="
+:compose_images_find
+if "%~1"=="" goto :compose_images_have
+if "%~1"=="--images" (
+    set "SVC=%~2"
+    goto :compose_images_have
+)
+shift
+goto :compose_images_find
+:compose_images_have
+if "%SVC%"=="" goto :compose_images_none
+if exist "%SHIM_DIR%\compose_unknown_service.txt" goto :compose_images_unknown
+:compose_images_map
+if not exist "%SHIM_DIR%\compose_images_by_service.txt" (
+    echo test-image:tag
+    exit /b 0
+)
+for /f "usebackq tokens=1,* delims==" %%A in ("%SHIM_DIR%\compose_images_by_service.txt") do (
+    if "%%A"=="%SVC%" (
+        echo %%B
+        exit /b 0
+    )
+)
+goto :compose_images_none
+:compose_images_none
+exit /b 0
+:compose_images_unknown
+findstr /B /C:"%SVC%" "%SHIM_DIR%\compose_unknown_service.txt" >nul
+if errorlevel 1 goto :compose_images_map
+echo no such service: %SVC% 1>&2
+exit /b 1
+:compose_listing_fail
+set /p CLE=<"%SHIM_DIR%\compose_listing_exit.txt"
+exit /b %CLE%
 '@
     # A .cmd batch file MUST carry CRLF: cmd.exe's `goto :label` search fails
     # on LF-only files ("Le système ne trouve pas le nom de fichier de
@@ -212,7 +330,7 @@ exit /b %CE%
 
     function Reset-DrainFixture {
         Remove-Item -LiteralPath $script:CallsLog -Force -ErrorAction SilentlyContinue
-        foreach ($f in 'ps_out.txt', 'inspect_out.txt', 'inspect_exit.txt', 'compose_exit.txt', 'compose_stderr.txt', 'image_out.txt', 'port_out.txt', 'start_exit.txt', 'rm_exit.txt', 'restart_exit.txt', 'startedat_out.txt', 'startedat2_out.txt', 'startedat_used.flag', 'workingdir_out.txt', 'workingdir_exit.txt') {
+        foreach ($f in 'ps_out.txt', 'inspect_out.txt', 'inspect_exit.txt', 'compose_exit.txt', 'compose_stderr.txt', 'image_out.txt', 'port_out.txt', 'start_exit.txt', 'rm_exit.txt', 'restart_exit.txt', 'startedat_out.txt', 'startedat2_out.txt', 'startedat_used.flag', 'workingdir_out.txt', 'workingdir_exit.txt', 'inspect_image_out.txt', 'inspect_image_exit.txt', 'inspect_labels_out.txt', 'image_id_out.txt', 'image_id_exit.txt', 'compose_config.json', 'compose_config_exit.txt', 'compose_images_by_service.txt', 'compose_unknown_service.txt', 'compose_listing_exit.txt', 'compose_cwd.txt') {
             Remove-Item -LiteralPath (Join-Path $script:ShimDir $f) -Force -ErrorAction SilentlyContinue
         }
         Remove-Item -LiteralPath $script:TestLog -Force -ErrorAction SilentlyContinue
@@ -226,6 +344,17 @@ exit /b %CE%
     function Get-CallsText {
         if (Test-Path -LiteralPath $script:CallsLog) { return (Get-Content -LiteralPath $script:CallsLog) -join "`n" }
         return ''
+    }
+
+    function Assert-NoComposeDeploy {
+        # #1395 -- the image guard READS compose before it deploys:
+        # `docker compose ... config --format json` asks compose what it WOULD
+        # deploy. That read is not a stop, and the shim knows it: it writes the
+        # marker "compose-stopping-old-container" on every compose call EXCEPT
+        # that read. So the marker is the exact "a deploy compose ran" signal,
+        # and "compose never ran" must be asserted against it -- a blanket
+        # "no line starts with compose" forbids the guard's own probe.
+        (Get-CallsText) | Should -Not -Match 'compose-stopping-old-container'
     }
 
     function Wait-WatchLogMatch {
@@ -283,7 +412,7 @@ Describe 'Invoke-ClaudishDrainedRestart — -Recreate guards (#233)' {
         # AC2: refuse BEFORE stopping anything. compose is where the stop
         # happens; it must never have been invoked.
         $calls = Get-CallsText
-        $calls | Should -Not -Match '(?m)^compose'
+        Assert-NoComposeDeploy
         $calls | Should -Not -Match '(?m)^rm'
     }
 
@@ -316,7 +445,7 @@ Describe 'Invoke-ClaudishDrainedRestart — -Recreate guards (#233)' {
         $r | Should -BeFalse
         $calls = Get-CallsText
         $calls | Should -Not -Match '(?m)^rm'
-        $calls | Should -Not -Match '(?m)^compose'
+        Assert-NoComposeDeploy
         (Get-DrainLogText) | Should -Match 'only covers Created-state twins'
     }
 }
@@ -360,14 +489,31 @@ Describe 'Invoke-ClaudishDrainedRestart — the recreate targets the container''
     }
 
     It 'passes when -ComposeDir matches the label, case-insensitively and with a trailing separator' {
+        # The directory is REAL (created here): since #1395 the image probe
+        # asks compose in -ComposeDir exactly as the recreate does, so a path
+        # that exists on no seat can no longer stand in for it. Measured
+        # 04/12 with the former `c:\DEV\claudish\`: the project guard passed,
+        # the image probe refused "does not exist" — on this seat and on every
+        # one without that clone. The re-cased form is passed only where the
+        # file system is case-insensitive: elsewhere the re-cased directory
+        # does not exist, for the probe and for compose alike.
         Reset-DrainFixture
+        $realDir = Join-Path $script:TestDir 'ComposeDir'
+        New-Item -ItemType Directory -Path $realDir -Force | Out-Null
+        $caseInsensitive = ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT)
+        $passedDir = $(if ($caseInsensitive) { $realDir.ToUpperInvariant() } else { $realDir })
+        $passedDir = $passedDir + [System.IO.Path]::DirectorySeparatorChar
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), "claudish-proxy running", (New-Object System.Text.ASCIIEncoding))
-        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'workingdir_out.txt'), '{"com.docker.compose.project.working_dir":"C:\\dev\\claudish"}', (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'workingdir_out.txt'), ('{"com.docker.compose.project.working_dir":"' + ($realDir -replace '\\', '\\') + '"}'), (New-Object System.Text.ASCIIEncoding))
 
-        $r = Invoke-ClaudishDrainedRestart -Reason 'right-dir' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile -ComposeDir 'c:\DEV\claudish\'
-        $r | Should -BeTrue
-        (Get-DrainLogText) | Should -Not -Match 'RECREATE REFUSED'
+        $r = Invoke-ClaudishDrainedRestart -Reason 'right-dir' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile -ComposeDir $passedDir
+        $r | Should -BeTrue -Because ((Get-DrainLogText) -replace "`n", ' | ')
+        $log = Get-DrainLogText
+        $log | Should -Not -Match 'RECREATE REFUSED'
         Get-CallsText | Should -Match '(?m)^compose'
+        # The matched directory is the one the probe then worked in: the
+        # positive control of the refusal below is a probe that DID run.
+        (Get-CallsText) | Should -Match 'config --format json'
     }
 
     It 'an EMPTY label (a container compose did not create) leaves the guard out of the way' {
@@ -375,8 +521,13 @@ Describe 'Invoke-ClaudishDrainedRestart — the recreate targets the container''
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), "claudish-proxy running", (New-Object System.Text.ASCIIEncoding))
         # No workingdir_out.txt: the shim answers an empty line, as docker does
         # for a missing label.
+        # The directory is real for the same reason as above: nothing is
+        # compared against the label, but the image probe still reads compose
+        # there, so the directory the recreate is pointed at must exist.
+        $realDir = Join-Path $script:TestDir 'ComposeDirNoLabel'
+        New-Item -ItemType Directory -Path $realDir -Force | Out-Null
 
-        $r = Invoke-ClaudishDrainedRestart -Reason 'no-label' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile -ComposeDir 'D:\Dev\claudish'
+        $r = Invoke-ClaudishDrainedRestart -Reason 'no-label' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile -ComposeDir $realDir
         $r | Should -BeTrue -Because ((Get-DrainLogText) -replace "`n", ' | ')
         (Get-DrainLogText) | Should -Not -Match 'RECREATE REFUSED'
         Get-CallsText | Should -Match '(?m)^compose'
@@ -457,7 +608,14 @@ Describe 'Invoke-ClaudishDrainedRestart — the recreate targets the container''
         @($lines | Where-Object { $_ -match 'if \(\$effDir -ne \$contDir\)' }).Count | Should -Be 1
         @($lines | Where-Object { $_ -match 'RECREATE REFUSED.*-ComposeDir' }).Count | Should -BeGreaterOrEqual 1
         @($lines | Where-Object { $_ -match 'parts \+= @\(''-ComposeDir'', \$ComposeDir\)' }).Count | Should -Be 1 -Because 'the -Detach child re-binds its own defaults'
-        @($lines | Where-Object { $_ -match '-ComposeDir \$ComposeDir' }).Count | Should -Be 2 -Because 'the detach launch and the standalone call both carry it'
+        # M2 (#1411 x #1395): the source now carries `-ComposeDir $ComposeDir`
+        # on FOUR lines -- the two RELAY sites below, and the two READS the
+        # image probe makes (its own call, and the listing helper's). A bare
+        # count of the pattern therefore no longer names the relays, and a
+        # dropped relay would be hidden by a new reader. Each relay is pinned
+        # by its own shape instead.
+        @($lines | Where-Object { $_ -match '-EnvFile \$EnvFile -ComposeDir \$ComposeDir -Recreate:\$Recreate' }).Count | Should -Be 1 -Because 'the detach launch carries it'
+        @($lines | Where-Object { $_ -match 'Invoke-ClaudishDrainedRestart -Reason \$Reason .*-ComposeDir \$ComposeDir' }).Count | Should -Be 1 -Because 'the standalone call carries it'
 
     }
 }
@@ -486,7 +644,7 @@ Describe 'Invoke-ClaudishDrainedRestart — twin shape and return value (#233 re
 
         $r = Invoke-ClaudishDrainedRestart -Reason 'rm-fails' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile -RemoveCreatedTwins
         $r | Should -BeFalse
-        Get-CallsText | Should -Not -Match '(?m)^compose'
+        Assert-NoComposeDeploy
         $log = Get-DrainLogText
         $log | Should -Match "could not remove twin 'abc123def456_claudish-proxy'"
         $log | Should -Not -Match 'removed Created-state twin'
@@ -644,7 +802,7 @@ Describe 'armed-cascade guard counts CASCADES, not knobs (#141 x #304)' {
             $log | Should -Match 'OUTCOME refused'
             # Refused BEFORE stopping anything: compose is where the stop
             # happens and must never have been invoked.
-            (Get-CallsText) | Should -Not -Match '(?m)^compose'
+            Assert-NoComposeDeploy
         } finally {
             [System.IO.File]::WriteAllText($script:EnvFile, $saved, (New-Object System.Text.UTF8Encoding($false)))
         }
@@ -717,7 +875,7 @@ Describe 'armed-cascade guard compares SETS, not cardinalities (#716)' {
         $log | Should -Match 'rewrites CLAUDISH_FAILOVER_SONNET'
         $log | Should -Match 'same-cardinality swap'
         $log | Should -Match 'OUTCOME refused'
-        (Get-CallsText) | Should -Not -Match '(?m)^compose'
+        Assert-NoComposeDeploy
     }
 
     It 'REFUSES a REMOVAL masked by an addition (container 2, file 2, one name lost)' {
@@ -730,7 +888,7 @@ Describe 'armed-cascade guard compares SETS, not cardinalities (#716)' {
         $log | Should -Match 'removes CLAUDISH_FAILOVER_OPUS'
         # The added name is not the reason to refuse — it is reported separately.
         $log | Should -Not -Match 'rewrites'
-        (Get-CallsText) | Should -Not -Match '(?m)^compose'
+        Assert-NoComposeDeploy
     }
 
     It '-AllowCascadeChange lets the deliberate edit through and logs names ONLY (never a value)' {
@@ -781,6 +939,289 @@ Describe 'armed-cascade guard compares SETS, not cardinalities (#716)' {
         $drainText = [System.IO.File]::ReadAllText($script:DrainScript)
         (@([regex]::Matches($drainText, $rolePattern)).Count) | Should -Be 1
         $drainText | Should -Match 'Get-ArmedCascadeMap'
+    }
+}
+
+Describe 'the image guard: a recreate may not silently change the running image (#1395)' {
+    # Hub, 03/12 14:21Z: a drained recreate deployed `claudish-claudish-proxy:latest`
+    # (a 09/11 build) instead of the pinned image, because the pin lived only in
+    # $env:COMPOSE_FILE and the shell that ran the recreate did not carry it.
+    # Three weeks of server fixes left the hub, and NOTHING said so: the drain
+    # logged a success and the container answered /health. The guard asks
+    # compose itself what it WOULD deploy — in the same shell, the same compose
+    # dir, the same environment — and refuses when that is not the image the
+    # container runs.
+    BeforeEach {
+        Reset-DrainFixture
+        $script:SavedEnv1387 = [System.IO.File]::ReadAllText($script:EnvFile)
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        # The cascade guards must PASS first, so the image guard is the one
+        # under test: the file and the container carry the SAME armed name.
+        [System.IO.File]::WriteAllText($script:EnvFile, "CLAUDISH_FAILOVER_SONNET=gc@glm-5.3`n", $utf8)
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`nCLAUDISH_FAILOVER_SONNET=gc@glm-5.3`n", (New-Object System.Text.ASCIIEncoding))
+    }
+    AfterEach {
+        [System.IO.File]::WriteAllText($script:EnvFile, $script:SavedEnv1387, (New-Object System.Text.UTF8Encoding($false)))
+    }
+
+    It 'REFUSES when compose would deploy an image the container does not run' {
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'image_id_out.txt'), 'sha256:other-image', (New-Object System.Text.ASCIIEncoding))
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'image-change' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile
+        $r | Should -BeFalse
+        $log = Get-DrainLogText
+        $log | Should -Match 'RECREATE REFUSED'
+        $log | Should -Match 'would change the running image'
+        $log | Should -Match 'AllowImageChange'
+        $log | Should -Match 'OUTCOME refused'
+        # Refused BEFORE anything was stopped: no compose up, no restart.
+        $calls = Get-CallsText
+        Assert-NoComposeDeploy
+        $calls | Should -Not -Match '(?m)^restart'
+        # ...and the probe DID run: a refusal that never measured anything
+        # would be a different defect, and the positive control pins it.
+        $calls | Should -Match 'config --format json'
+    }
+
+    It 'REFUSES when the candidate image is not present locally (compose would pull it)' {
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'image_id_exit.txt'), '1', (New-Object System.Text.ASCIIEncoding))
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'image-pull' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile
+        $r | Should -BeFalse
+        $log = Get-DrainLogText
+        $log | Should -Match 'RECREATE REFUSED'
+        $log | Should -Match 'not present locally'
+        $log | Should -Match 'OUTCOME refused'
+        Assert-NoComposeDeploy
+        # The probe ran and MEASURED before refusing: a refusal without a
+        # measurement would be a different defect.
+        (Get-CallsText) | Should -Match 'config --format json'
+    }
+
+    It 'REFUSES when compose config cannot be read — an unmeasurable probe is not a pass' {
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'compose_config_exit.txt'), '1', (New-Object System.Text.ASCIIEncoding))
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'image-unknown' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile
+        $r | Should -BeFalse
+        $log = Get-DrainLogText
+        $log | Should -Match 'RECREATE REFUSED'
+        $log | Should -Match 'docker compose config failed'
+        $log | Should -Match 'OUTCOME refused'
+        Assert-NoComposeDeploy
+        (Get-CallsText) | Should -Match 'config --format json'
+    }
+
+    It 'REFUSES when the container carries no compose service label and the project declares several services' {
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_labels_out.txt'), '{}', (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'compose_config.json'), '{"services":{"claudish-proxy":{"image":"test-image:tag"},"other-svc":{"image":"other:1"}}}', (New-Object System.Text.ASCIIEncoding))
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'image-nosvc' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile
+        $r | Should -BeFalse
+        $log = Get-DrainLogText
+        $log | Should -Match 'RECREATE REFUSED'
+        $log | Should -Match 'carries no compose service label'
+        $log | Should -Match 'OUTCOME refused'
+        Assert-NoComposeDeploy
+        (Get-CallsText) | Should -Match 'config --format json'
+    }
+
+    It 'REFUSES when the image the container runs cannot be read' {
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_image_exit.txt'), '1', (New-Object System.Text.ASCIIEncoding))
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'image-noread' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile
+        $r | Should -BeFalse
+        $log = Get-DrainLogText
+        $log | Should -Match 'RECREATE REFUSED'
+        $log | Should -Match 'could not read the image of container'
+        $log | Should -Match 'OUTCOME refused'
+        Assert-NoComposeDeploy
+    }
+
+    It 'a service that declares ONLY build: is measured through compose config --images, not refused on an unread JSON key (CR point 1)' {
+        # Measured 04/12 on this repo's OWN compose file, read without the
+        # override that carries the pin: `config --format json` has NO
+        # 'image' key for claudish-proxy, and `config --images` names
+        # claudish-claudish-proxy -- the very image the 03/12 recreate
+        # deployed. Reading the JSON key alone refused EVERY recreate of such
+        # a project on "names no image", having measured nothing, and the
+        # only way through was -AllowImageChange, i.e. the guard switched off.
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'compose_config.json'), '{"name":"claudish","services":{"claudish-proxy":{"build":{"context":"."}}}}', (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'compose_images_by_service.txt'), "claudish-proxy=claudish-claudish-proxy`n", (New-Object System.Text.ASCIIEncoding))
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'image-build-only' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile
+        $r | Should -BeTrue -Because ((Get-DrainLogText) -replace "`n", ' | ')
+        $log = Get-DrainLogText
+        $log | Should -Match 'image unchanged'
+        $log | Should -Match ([regex]::Escape("compose would deploy 'claudish-claudish-proxy'"))
+        $log | Should -Not -Match 'RECREATE REFUSED'
+        $calls = Get-CallsText
+        # #1401 -- compose is asked for THE service. The old form paired two
+        # listings by index and compose does not order them the same way
+        # twice, so the whole-project listing is gone.
+        $calls | Should -Match ([regex]::Escape('config --images claudish-proxy'))
+        $calls | Should -Not -Match 'config --services'
+        # The listing is read in the recreate's OWN project and env file --
+        # the same shell, the same directory, the same interpolation.
+        $listing = @(($calls -split "`n") | Where-Object { $_ -match 'config --images' })
+        $listing.Count | Should -Be 1
+        @($listing | Where-Object { $_ -notmatch [regex]::Escape($script:EnvFile) }).Count | Should -Be 0 -Because 'the listing must be read with the env file the recreate would use'
+    }
+
+    It 'a build-only service is resolved BY NAME: two services, the second one is the container''s' {
+        # #1401 (ai-01 CR, 05/12) -- the OLD pin paired the two listings by
+        # INDEX: the index of the service in `config --services` selected the
+        # image in `config --images`. Compose does not order those two lists
+        # the same way twice -- measured on the reviewer's own machine, 12
+        # runs of ONE project gave 8 in one order and 4 in the other -- so
+        # half the time the probe named the OTHER service's image and the
+        # guard passed while measuring the wrong thing. Compose is now asked
+        # for the ONE service: `config --images <service>`.
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_labels_out.txt'), '{"com.docker.compose.service":"claudish-proxy"}', (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'compose_config.json'), '{"services":{"sidecar":{"image":"side:1"},"claudish-proxy":{"build":{"context":"."}}}}', (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'compose_images_by_service.txt'), "sidecar=side:1`nclaudish-proxy=claudish-claudish-proxy`n", (New-Object System.Text.ASCIIEncoding))
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'image-build-second' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile
+        $r | Should -BeTrue -Because ((Get-DrainLogText) -replace "`n", ' | ')
+        $log = Get-DrainLogText
+        $log | Should -Match ([regex]::Escape("compose would deploy 'claudish-claudish-proxy'"))
+        $log | Should -Not -Match ([regex]::Escape("'side:1'")) -Because 'the other service''s image must not be named'
+        # The image was asked BY NAME, never selected by index.
+        (Get-CallsText) | Should -Match ([regex]::Escape('config --images claudish-proxy'))
+    }
+
+    It 'the probe asks compose IN the compose dir -- the dir is pinned, not assumed' {
+        # #1401 (ai-01 CR, 05/12): the mutant `Push-Location $ComposeDir` ->
+        # `Push-Location "."` kept 15/15 green -- NOTHING asserted WHERE the
+        # probe asked compose. The shim records the directory each compose
+        # call was made in; every one of them must be the compose dir.
+        $probeDir = Join-Path $script:TestDir 'compose-dir'
+        New-Item -ItemType Directory -Path $probeDir -Force | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_labels_out.txt'), '{"com.docker.compose.service":"claudish-proxy"}', (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'compose_config.json'), '{"services":{"claudish-proxy":{"build":{"context":"."}}}}', (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'compose_images_by_service.txt'), "claudish-proxy=claudish-claudish-proxy`n", (New-Object System.Text.ASCIIEncoding))
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'image-probe-dir' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile -ComposeDir $probeDir
+        $r | Should -BeTrue -Because ((Get-DrainLogText) -replace "`n", ' | ')
+
+        $cwdFile = Join-Path $script:ShimDir 'compose_cwd.txt'
+        Test-Path -LiteralPath $cwdFile | Should -BeTrue -Because 'the probe must have asked compose'
+        $expected = ([System.IO.Path]::GetFullPath($probeDir)).TrimEnd('\', '/')
+        $cwds = @(Get-Content -LiteralPath $cwdFile | ForEach-Object { ([System.IO.Path]::GetFullPath($_.Trim())).TrimEnd('\', '/') })
+        $cwds.Count | Should -BeGreaterThan 0
+        @($cwds | Where-Object { $_ -ne $expected }).Count | Should -Be 0 -Because 'compose must be asked IN the compose dir, not in whatever directory the caller happened to be in'
+    }
+
+    It 'REFUSES when compose''s own answer disagrees with the project -- the two reads must describe one project' {
+        # 'sidecar' DECLARES side:1 in the JSON; compose''s own answer for
+        # that service is another name. The two reads then do not describe
+        # one project, and the probe refuses rather than guesses.
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_labels_out.txt'), '{"com.docker.compose.service":"claudish-proxy"}', (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'compose_config.json'), '{"services":{"sidecar":{"image":"side:1"},"claudish-proxy":{"build":{"context":"."}}}}', (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'compose_images_by_service.txt'), "sidecar=side:OTHER`nclaudish-proxy=claudish-claudish-proxy`n", (New-Object System.Text.ASCIIEncoding))
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'image-listing-mismatch' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile
+        $r | Should -BeFalse
+        $log = Get-DrainLogText
+        $log | Should -Match 'RECREATE REFUSED'
+        $log | Should -Match 'does not agree with the project'
+        $log | Should -Match 'OUTCOME refused'
+        Assert-NoComposeDeploy
+    }
+
+    It 'REFUSES with "names no image" when neither the project nor compose names the service''s image (CR point 2: the branch must be reachable, and measured)' {
+        # ai-01 mutated this branch to `if ($false)` and 8/8 stayed green:
+        # the refusal that would freeze every deploy was never exercised.
+        # Here compose is asked for the service and names NO image for it.
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'compose_config.json'), '{"services":{"claudish-proxy":{"build":{"context":"."}}}}', (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'compose_images_by_service.txt'), "other=other:1`n", (New-Object System.Text.ASCIIEncoding))
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'image-no-name' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile
+        $r | Should -BeFalse
+        $log = Get-DrainLogText
+        $log | Should -Match 'RECREATE REFUSED'
+        $log | Should -Match 'names no image'
+        $log | Should -Match 'OUTCOME refused'
+        Assert-NoComposeDeploy
+        # Nothing was guessed: no name was ever resolved by id.
+        (Get-CallsText) | Should -Not -Match 'image inspect'
+    }
+
+    It 'REFUSES a build-only service whose image is absent locally -- compose would BUILD it, not pull it' {
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'compose_config.json'), '{"services":{"claudish-proxy":{"build":{"context":"."}}}}', (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'compose_images_by_service.txt'), "claudish-proxy=claudish-claudish-proxy`n", (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'image_id_exit.txt'), '1', (New-Object System.Text.ASCIIEncoding))
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'image-build-missing' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile
+        $r | Should -BeFalse
+        $log = Get-DrainLogText
+        $log | Should -Match 'RECREATE REFUSED'
+        $log | Should -Match 'not present locally'
+        $log | Should -Match 'compose would build it'
+        $log | Should -Not -Match 'compose would pull it'
+        $log | Should -Match 'OUTCOME refused'
+        Assert-NoComposeDeploy
+    }
+
+    It 'REFUSES when compose cannot name the service''s image -- an unmeasurable probe is not a pass' {
+        # #1401: `config --images <service>` exits non-zero for a service
+        # compose does not know ("no such service") and for a project it
+        # cannot read. Both are a probe that measured nothing.
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'compose_config.json'), '{"services":{"claudish-proxy":{"build":{"context":"."}}}}', (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'compose_listing_exit.txt'), '1', (New-Object System.Text.ASCIIEncoding))
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'image-listing-unread' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile
+        $r | Should -BeFalse
+        $log = Get-DrainLogText
+        $log | Should -Match 'RECREATE REFUSED'
+        $log | Should -Match 'could not list the project'
+        $log | Should -Match 'OUTCOME refused'
+        Assert-NoComposeDeploy
+    }
+
+    It 'the probe takes the service from the guard''s ONE label read -- no second read of the same block' {
+        # #1411 x #1395: both guards need the container's labels. Two reads of
+        # the same block would be two sources of truth for one value, and the
+        # collision showed in the shim -- one argv, two fixtures. The first
+        # assertion is #1411's own pin, repeated where it is load-bearing.
+        $lines = Get-Content -LiteralPath $script:DrainScript
+        @($lines | Where-Object { $_ -match "docker inspect --format '\{\{json \.Config\.Labels\}\}'" }).Count | Should -Be 1
+        @($lines | Where-Object { $_ -match 'Get-DrainDeployImageProbe -Container \$Container .*-Service \$contService' }).Count | Should -Be 1 -Because 'a probe that stops receiving the service label silently falls back to "the project''s single service"'
+        @($lines | Where-Object { $_ -match "PSObject.Properties\['com.docker.compose.service'\]" }).Count | Should -Be 1
+    }
+
+    It 'ALLOWS the recreate when the image is the one the container runs, and names it' {
+        $r = Invoke-ClaudishDrainedRestart -Reason 'image-same' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile
+        $r | Should -BeTrue
+        $log = Get-DrainLogText
+        $log | Should -Match 'image unchanged'
+        $log | Should -Match 'test-image:tag'
+        $log | Should -Not -Match 'RECREATE REFUSED'
+        $log | Should -Match 'OUTCOME success'
+    }
+
+    It '-AllowImageChange lets the deliberate image change through, and says so' {
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'image_id_out.txt'), 'sha256:other-image', (New-Object System.Text.ASCIIEncoding))
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'image-deliberate' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile -AllowImageChange
+        $r | Should -BeTrue
+        $log = Get-DrainLogText
+        $log | Should -Match 'AllowImageChange'
+        $log | Should -Not -Match 'image unchanged'
+        $log | Should -Match 'OUTCOME success'
+    }
+
+    It 'forwards -AllowImageChange to the detached child (the guard runs THERE)' {
+        $parts = Get-DrainDetachForwardedArguments -ScriptPath 'C:\some where\claudish-drain.ps1' `
+            -Reason 'why not' -ContainerName 'claudish-proxy' -ProxyUrl 'http://localhost:3000' `
+            -MaxWaitSec 600 -LogPath 'C:\logs with space\drain.log' -ClaudishHome 'C:\home dir' `
+            -EnvFile 'D:\env dir\hub.env' -Recreate -AllowImageChange
+        $parts | Should -Contain '-AllowImageChange'
+        $without = Get-DrainDetachForwardedArguments -ScriptPath 'C:\some where\claudish-drain.ps1' `
+            -Reason 'why not' -ContainerName 'claudish-proxy' -ProxyUrl 'http://localhost:3000' `
+            -MaxWaitSec 600 -LogPath 'C:\logs with space\drain.log' -ClaudishHome 'C:\home dir' `
+            -EnvFile 'D:\env dir\hub.env' -Recreate
+        $without | Should -Not -Contain '-AllowImageChange'
     }
 }
 
@@ -904,7 +1345,7 @@ Describe 'drain targets derived from the env file (#372)' {
         $log | Should -Match 'RECREATE REFUSED'
         $log | Should -Match ([regex]::Escape("container 'claudish-proxy' unreadable by inspect"))
         $log | Should -Match 'OUTCOME refused'
-        (Get-CallsText) | Should -Not -Match '(?m)^compose'
+        Assert-NoComposeDeploy
     }
 
     It 'entry e2e: -EnvFile alone retargets the whole run — the guard inspects the FILE container, and a disagreeing explicit target exits 1 before any docker call' {
@@ -1162,7 +1603,12 @@ Describe 'Invoke-ClaudishDrainedRestart — compose stderr and deployed-image at
     It 'the RECREATE log names the deployed image and its build timestamp' {
         Reset-DrainFixture
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), "claudish-proxy running", (New-Object System.Text.ASCIIEncoding))
-        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "sha256:aaaabbbbccccdddd000011112222333344445555666677778888999aaabbbcccdd", (New-Object System.Text.ASCIIEncoding))
+        # #1395 — `docker inspect --format {{.Image}}` now answers from its own
+        # fixture (the image guard reads the same value), and the candidate
+        # side answers the SAME id: the guard must see "unchanged" and let the
+        # recreate through, so the attestation below is reached.
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_image_out.txt'), "sha256:aaaabbbbccccdddd000011112222333344445555666677778888999aaabbbcccdd", (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'image_id_out.txt'), "sha256:aaaabbbbccccdddd000011112222333344445555666677778888999aaabbbcccdd", (New-Object System.Text.ASCIIEncoding))
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'image_out.txt'), "2026-09-24T22:47:44.000000000Z", (New-Object System.Text.ASCIIEncoding))
 
         $r = Invoke-ClaudishDrainedRestart -Reason 'image-log' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile
