@@ -258,26 +258,32 @@ export function isStepSkipEligible(c: object): boolean {
 // ── #1111 × #1109 — the patience gate yields to the #781 walk ─────────────────
 
 /**
- * Whether THIS attempt is the nominal of a walk-armed cascade — the one case
- * where a plain 1302 must NOT enter composed-handler's patient backoff: the
- * #781 walk (proxy-server, `isConcurrencyRefusalWalk`) reads a 429 plus the
- * #679 annotation and diverts to the first servable step in seconds. Patience
- * first would starve the walk of its trigger (~5 min), and the 529 the
- * patience path converts to would defeat the walk's 429-reading predicate.
- *
- * The mark is STRUCTURAL (nominal attempt, steps exist, not the excluded
- * native/keyless lanes) and deliberately reads no kill switch: with the walk
- * switches off, K1302g's contract is the bare 429 again, so patience must
- * stay out of the way there too. The paths the walk cannot take (no cascade,
- * last rung, keyless, native) keep the #1111 patience + 529.
+ * Structural eligibility marks a nominal attempt with a cascade, excluding
+ * native and keyless lanes. The lazy probe selects patience when the only
+ * servable target is the last rung, or none is servable (#1477).
  */
-const cascadeWalkEligibleContexts = new WeakSet<object>();
+const cascadeWalkEligibleContexts = new WeakMap<object, () => Promise<boolean>>();
 
-export function markCascadeWalkEligible(c: object, on: boolean): void {
-  if (on) cascadeWalkEligibleContexts.add(c);
+export function markCascadeWalkEligible(c: object, on: boolean, probe: () => Promise<boolean> = async () => false): void {
+  if (on) cascadeWalkEligibleContexts.set(c, probe);
   else cascadeWalkEligibleContexts.delete(c);
 }
 
 export function isCascadeWalkEligible(c: object): boolean {
   return cascadeWalkEligibleContexts.has(c);
+}
+
+export function concurrencyPatienceDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (env.CLAUDISH_FAILOVER_1302_PATIENCE || "").trim() === "0";
+}
+
+export async function hasNonLastWalkTarget(c: object): Promise<boolean> {
+  try { return await cascadeWalkEligibleContexts.get(c)?.() ?? false; }
+  catch { return false; }
+}
+
+export function isAnnotatedConcurrencyRefusal(response: Response): boolean {
+  if (response.status !== 429 && response.status !== 529) return false;
+  const skip = readStepSkip(response);
+  return skip?.reason === "busy" && !!skip.detail?.split(";").map(t => t.trim()).includes(CONCURRENCY_REFUSAL_SKIP_DETAIL);
 }

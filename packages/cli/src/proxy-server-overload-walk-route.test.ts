@@ -95,7 +95,7 @@ const SANDBOX_ENV_KEYS = [
   "MINIMAX_API_KEY", "MINIMAX_CODING_API_KEY", "LITELLM_API_KEY", "POE_API_KEY",
   "DEEPSEEK_API_KEY", "CLAUDE_API_KEY", "ANTHROPIC_API_KEY",
   "CLAUDISH_NO_ANTHROPIC", "CLAUDISH_FAILOVER_ACTIVE",
-  "CLAUDISH_FAILOVER_OVERLOAD_WALK", "CLAUDISH_FAILOVER_WALK_BUDGET_MS",
+  "CLAUDISH_FAILOVER_OVERLOAD_WALK", "CLAUDISH_FAILOVER_WALK_BUDGET_MS", "CLAUDISH_FAILOVER_1302_PATIENCE",
   "CLAUDISH_FAILOVER_SONNET", "CLAUDISH_FAILOVER_OPUS",
   "CLAUDISH_FAILOVER_HAIKU",
   "CLAUDISH_FAILOVER_AUTO", "CLAUDISH_FAILOVER_ARM_AFTER",
@@ -1383,6 +1383,7 @@ describe("#598 — a walk into a connection-dead step advances once (RED until t
 // advance in THIS request; the NEXT one skips the benched rung.
 describe("#1124 — the walk's rung-0 quota wall benches the rung, not the role", () => {
   test("W35: walk rung 0 answers a quota wall → rung marked (WALK-MARK), next request serves rung 1", async () => {
+    process.env.CLAUDISH_FAILOVER_1302_PATIENCE = "0"; // retain the #1124 last-rung walk control
     await spin();
     resetWalk();
     endpointStatus.nm = 1302;

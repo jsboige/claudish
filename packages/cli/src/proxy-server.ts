@@ -151,6 +151,8 @@ import {
   markStepSkipEligible,
   markCascadeWalkEligible,
   isConcurrencyRefusalWalk,
+  concurrencyPatienceDisabled,
+  isAnnotatedConcurrencyRefusal,
 } from "./handlers/shared/step-skip.js";
 import {
   endpointPrefixOf,
@@ -2072,7 +2074,16 @@ export async function createProxyServer(
           rule != null &&
           rule.steps.length > 0 &&
           !keylessNative &&
-          !(bucket ?? "").startsWith(`${NATIVE_BUCKET}/`)
+          !(bucket ?? "").startsWith(`${NATIVE_BUCKET}/`),
+        async () => {
+          if (!role || !rule) return false;
+          const target = await resolveTransientStep(role, {
+            bucketOf: concreteStepBucketOf,
+            nominalBucket: bucket ?? undefined,
+            machine: machineHeader,
+          });
+          return target != null && target.stepIndex < rule.steps.length - 1;
+        }
       );
       // #654 — in-flight token budget per endpoint, evaluated BEFORE the
       // upstream call: a local engine saturates on CONTEXT, not request count
@@ -2518,6 +2529,10 @@ export async function createProxyServer(
             nominalBucket: bucket ?? undefined,
             machine: machineHeader,
           }).catch(() => null);
+          if (walk && !concurrencyPatienceDisabled() && isAnnotatedConcurrencyRefusal(response) && walk.stepIndex === rule.steps.length - 1) {
+            log(`[Failover] WALK ${role} withheld — concurrency refusal (code 1302), only the last rung is servable; the nominal waited instead (#1477)`, true);
+            return response;
+          }
           if (walk) {
             log(
               `[Failover] WALK ${role} one-shot (HTTP ${response.status} on nominal ${requestedModel}) → ${walk.concrete} (step ${walk.stepIndex})`,
