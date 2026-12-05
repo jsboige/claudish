@@ -51,6 +51,9 @@ les fichiers d'une PR ouverte. Le fil ne doit (c) porter aucun `[DELIVERED]`, et
 de `check_lane_claim.py` doit être rendu depuis le checkout CoursIA. `--require-free` sort en
 `4` dès qu'une issue n'est pas `FREE`.
 
+La jambe `target-moved` bloque aussi si le même nom de fichier existe ailleurs dans
+l'arbre épinglé : la [review de #1434](https://github.com/jsboige/claudish/pull/1434#issuecomment-7420763725) mesure 9 noms dupliqués couvrant 120 carnets sur 2 422, mais aucun doublon parmi les 622 jumeaux `-CSharp`/`-Rust` visés ; un nom générique peut donc bloquer visiblement sur un carnet sans rapport. Un renommage sur place, un déplacement avec renommage ou un déplacement avant livraison du jumeau restent `FREE` en l'absence d'un autre blocage. Dans les deux exemples de la review, le marqueur de livraison vise le nouveau chemin : en mode chemin de lot, seule la jambe `target-moved` bloque l'ancien chemin.
+
 **Un chemin d'une issue-lot : `N=CHEMIN`** (28/11, #27133). Le corps d'un lot n'a pas de ligne
 `Cible`, et chaque carnet y est attribué par un marqueur borné. Au niveau de l'issue, la barre
 refusait MGS-27 de trois façons à la fois : pas de cible dans le corps, le `[DELIVERED]` de

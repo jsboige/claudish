@@ -428,6 +428,38 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual(report[1]["reasons"], ["target-moved:Moved/T-01-CSharp.ipynb"])
             self.assertEqual(report[1]["moved_to"], ["Moved/T-01-CSharp.ipynb"])
 
+    def test_moved_reason_names_first_sorted_candidate(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = make_repo(root)
+            add_claim_script(repo, 0)
+            for directory in ("Zulu", "Alpha"):
+                (repo / directory).mkdir()
+                (repo / directory / "T-01-CSharp.ipynb").write_text("{}", encoding="utf-8")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "two candidates")
+            report = ns.run_preflight(repo, FakeIdentity(self.routes()), [1],
+                                      "myia-po-2028:claudish", [], root, pin="HEAD")
+            self.assertEqual(report[1]["verdict"], "BLOCKED")
+            self.assertEqual(report[1]["moved_to"], ["Alpha/T-01-CSharp.ipynb", "Zulu/T-01-CSharp.ipynb"])
+            self.assertEqual(report[1]["reasons"], ["target-moved:Alpha/T-01-CSharp.ipynb"])
+
+    def test_target_in_main_takes_precedence_over_moved(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = make_repo(root)
+            add_claim_script(repo, 0)
+            (repo / "Series" / "T-01-CSharp.ipynb").write_text("{}", encoding="utf-8")
+            (repo / "Moved").mkdir()
+            (repo / "Moved" / "T-01-CSharp.ipynb").write_text("{}", encoding="utf-8")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "target and duplicate")
+            report = ns.run_preflight(repo, FakeIdentity(self.routes()), [1],
+                                      "myia-po-2028:claudish", [], root, pin="HEAD")
+            self.assertEqual(report[1]["verdict"], "BLOCKED")
+            self.assertEqual(report[1]["reasons"], ["target-in-main"])
+            self.assertNotIn("moved_to", report[1])
+
     def test_blocks_on_a_delivered_marker_from_my_own_lane(self):
         """Founding case (20/11, #27508/#27509): the marker is MY lane's, and the
         claim registry said CLEAR. The bar must still block."""
