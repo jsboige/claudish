@@ -51,6 +51,10 @@ Measured 03/12 on the hub corpus, 8 671 pairs: `lane` is EMPTY on every one, so
 the attribution is per MACHINE, not per `machine:workspace` — the output says so
 instead of printing a lane column that reads as filled. Pairs without a machine
 land under `<no-machine>`, and are counted: 5.8 % of that corpus.
+A seat is LISTED when the window saw at least one of its REQUESTS, matched or
+not: a seat whose requests all went unmatched prints with n=0 and its request
+count, and its share is `n/a` — the seat with the worst coverage is not the one
+the table drops (#1400 CR).
 
 Usage
 -----
@@ -403,8 +407,19 @@ def aggregate_by_seat(pairs):
             "meta_fail": meta_fail}
 
 
-def _seat_order(agg):
-    return sorted(agg["seat_n"], key=lambda s: (-agg["seat_payg"][s], -agg["seat_n"][s], s))
+def _seat_order(agg, seat_requests=None):
+    """Every seat the window SAW — the union of the resolved pairs and the
+    requests (#1400 CR, ai-01 05/12).
+
+    `seat_n` only holds a seat once one of its pairs is RESOLVED, so a seat
+    whose requests all went unmatched had n=0 and simply vanished from the
+    table — the seat with the worst coverage was the one not printed. It is
+    listed with n=0 and its request count; its share is `n/a`, never 0 %
+    (nothing was measured about it).
+    """
+    seats = set(agg["seat_n"]) | set(seat_requests or {})
+    return sorted(seats, key=lambda s: (-agg["seat_payg"][s], -agg["seat_n"][s],
+                                        -(seat_requests or {}).get(s, 0), s))
 
 
 def render_by_seat(agg, stats, hours, since=None, until=None):
@@ -450,22 +465,26 @@ def render_by_seat(agg, stats, hours, since=None, until=None):
     out.append(f"{'seat (machine:lane)':24} {'reqs':>6} {'n':>6} {'payg':>6} {'payg%':>6} "
                f"{'cover':>6} {'%ofPAYG':>7}  "
                + " ".join(f"{r:>11}" for r in SEAT_ROLE_ORDER) + "   (role cell = n/payg)")
-    for seat in _seat_order(agg):
+    for seat in _seat_order(agg, seat_requests):
         n = agg["seat_n"][seat]
         payg = agg["seat_payg"][seat]
         reqs = seat_requests.get(seat, n)
         cells = []
+        roles_here = agg["by_seat"].get(seat) or {}
         for role in SEAT_ROLE_ORDER:
-            c = agg["by_seat"][seat].get(role)
+            c = roles_here.get(role)
             cells.append(f"{sum(c.values()):>4}/{c.get('payg', 0):<6}" if c else f"{'-':>11}")
-        out.append(f"{seat:24} {reqs:6d} {n:6d} {payg:6d} {(100.0 * payg / n if n else 0):5.1f}% "
+        # A seat with NO resolved pair has no share: 0 % would read as "all
+        # forfait" where nothing was measured.
+        share = f"{100.0 * payg / n:5.1f}%" if n else "  n/a"
+        out.append(f"{seat:24} {reqs:6d} {n:6d} {payg:6d} {share} "
                    f"{(100.0 * n / reqs if reqs else 0):5.1f}% "
                    f"{(100.0 * payg / grand_payg if grand_payg else 0):6.1f}%  " + " ".join(cells))
     out.append("")
     out.append("per seat x role x plan:")
-    for seat in _seat_order(agg):
+    for seat in _seat_order(agg, seat_requests):
         out.append(f"  [{seat}] n={agg['seat_n'][seat]} payg={agg['seat_payg'][seat]}")
-        for role, plans in sorted(agg["by_seat"][seat].items(), key=lambda kv: -sum(kv[1].values())):
+        for role, plans in sorted((agg["by_seat"].get(seat) or {}).items(), key=lambda kv: -sum(kv[1].values())):
             rn = sum(plans.values())
             rp = plans.get("payg", 0)
             detail = " · ".join(f"{k}={v}" for k, v in plans.most_common())
@@ -476,15 +495,18 @@ def render_by_seat(agg, stats, hours, since=None, until=None):
 def by_seat_json(agg, stats=None):
     seat_requests = (stats or {}).get("seat_requests") or {}
     seats = {}
-    for seat in _seat_order(agg):
+    for seat in _seat_order(agg, seat_requests):
         n = agg["seat_n"][seat]
         reqs = seat_requests.get(seat, n)
         seats[seat] = {
             "n": n,
             "payg": agg["seat_payg"][seat],
+            # null when no pair was resolved: a 0 here would read as "all
+            # forfait" for a seat nothing was measured about.
+            "payg_pct": (round(100.0 * agg["seat_payg"][seat] / n, 1) if n else None),
             "requests": reqs,
             "coverage": (round(100.0 * n / reqs, 1) if reqs else None),
-            "roles": {role: dict(plans) for role, plans in agg["by_seat"][seat].items()},
+            "roles": {role: dict(plans) for role, plans in (agg["by_seat"].get(seat) or {}).items()},
         }
     return {"seats": seats,
             "coverage": {"requests": sum(seat_requests.values()) if seat_requests else None,
@@ -649,6 +671,12 @@ def selftest():
                    env("myia-po-2023", "", {"model": "claude-sonnet-5-5",
                                             "messages": [{"role": "user", "content": '{"lane":"evil"}'}]}))
             write2(f"resp-1-r20104-{t_resp}-openai-glm-5.3.sse", b"data: {}\n\n")
+            # #1400 CR (ai-01, 05/12): a seat whose request was never
+            # answered — the response never landed. It has NO resolved pair,
+            # and the table used to drop exactly that seat: n was counted
+            # from the resolved pairs only.
+            write2(f"req-1-20105-{t_req}-direct.json",
+                   env("myia-po-2024", "coursia", {"model": "claude-sonnet-5-5", "max_tokens": 1000}))
 
             s2 = parse_ts("2026-12-03T00-00-00-000Z")
             u2 = parse_ts("2026-12-04T00-00-00-000Z")
@@ -688,11 +716,31 @@ def selftest():
                 fails.append("by-seat render: an all-empty lane column was not declared per MACHINE")
             if "attributed per machine only" not in render_by_seat(agg2, stats2, 24):
                 fails.append("by-seat render: a partly-empty lane column was not declared")
-            doc = by_seat_json(agg2)
+            doc = by_seat_json(agg2, stats2)
             if doc["seats"]["myia-po-2028:nb-coder"]["payg"] != 1:
                 fails.append("by-seat json: the po-2028 PAYG pair is missing")
             if doc["envelope"]["meta_fail"].get("no-body-key-in-head") != 1:
                 fails.append("by-seat json: the unreadable envelope is not reported")
+            # #1400 CR: the seat with NO resolved pair is LISTED — n=0, its
+            # request count, and no share (0 % would read as "all forfait"
+            # where nothing was measured).
+            zero = "myia-po-2024:coursia"
+            if zero in agg2["seat_n"]:
+                fails.append("by-seat zero-resolved: an unanswered request must not be counted as a pair")
+            if stats2["seat_requests"].get(zero) != 1:
+                fails.append("by-seat zero-resolved: the unanswered request must be counted in its seat's requests")
+            row_zero = [ln for ln in render_by_seat(agg2, stats2, 24).splitlines() if ln.startswith(zero)]
+            if len(row_zero) != 1:
+                fails.append(f"by-seat zero-resolved: the seat with no resolved pair is not in the table ({len(row_zero)} row)")
+            elif "n/a" not in row_zero[0]:
+                fails.append("by-seat zero-resolved: a seat with n=0 must print no share (n/a), never 0 %")
+            if zero not in doc["seats"]:
+                fails.append("by-seat json: the seat with no resolved pair is missing")
+            else:
+                z = doc["seats"][zero]
+                if z["n"] != 0 or z["requests"] != 1 or z["payg_pct"] is not None or z["coverage"] != 0.0:
+                    fails.append("by-seat json: the zero-resolved seat must carry n=0, requests=1, "
+                                 f"payg_pct=null, coverage=0.0 (got {z})")
 
             # Through main(): the flag must reach the output and the exit
             # contract (the pins above call the helpers directly).
@@ -701,6 +749,8 @@ def selftest():
                 rc = main(["--captures", d2, "--as-of", "2026-12-04T00:00:00Z", "--hours", "24", "--by-seat"])
             if rc != 0 or "PAYG by seat" not in out.getvalue() or "PAYG by role" not in out.getvalue():
                 fails.append(f"main(--by-seat) rc={rc}: the two tables were not both printed")
+            if zero not in out.getvalue():
+                fails.append("main(--by-seat): the seat with no resolved pair is not in the printed table")
 
         # A THIRD synthetic corpus for the two shapes the pairing used to
         # refuse. Both were measured on the real corpus 03/12: the capture
@@ -850,10 +900,10 @@ def selftest():
             return 2
         print("SELFTEST OK — 11 pins (2 pairs, 1 unmatched, trap #48, alias, "
               "condensation, z-ai_glm prefix, as-of window end, as-of tz refusal, "
-              "as-of before corpus, as-of refusal through main) + 14 by-seat pins "
+              "as-of before corpus, as-of refusal through main) + 21 by-seat pins "
               "(5 pairs, seat key x2, lane kept, <no-envelope>, unreadable counted, "
               "body-lane trap, grand total, stock totals, declared blind spot x2, "
-              "json x2, main) + 9 pairing-shape pins "
+              "json x2, main, zero-resolved seat x7) + 9 pairing-shape pins "
               "(padded N pairs, native shape, responses shape, unmatched counted, "
               "PAYG count, native not PAYG, seat request totals x2, coverage line, "
               "coverage value, json coverage) + 7 guard pins "
