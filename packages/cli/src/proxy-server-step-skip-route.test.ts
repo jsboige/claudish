@@ -51,6 +51,7 @@ import { join } from "node:path";
 import { createProxyServer, lagProbeWindows } from "./proxy-server.js";
 import {
   resetFailoverForTests,
+  markStepFailed,
   setRoleNominalResolver,
   getSessionDwellPinForTests,
 } from "./fork/failover.js";
@@ -88,6 +89,7 @@ const SANDBOX_ENV_KEYS = [
   "CLAUDISH_FAILOVER_STEP_SKIP", "CLAUDISH_FAILOVER_STEP_BUSY_WAIT_MS",
   // #781 — the nominal-1302 walk switch and the walk switch it rides on.
   "CLAUDISH_FAILOVER_1302_WALK",
+  "CLAUDISH_FAILOVER_1302_PATIENCE",
   "CLAUDISH_FAILOVER_OVERLOAD_WALK",
   "CLAUDISH_CONTEXT_ADMISSION",
   "CLAUDISH_HEALTH_ARRIVAL_LOG",
@@ -1851,6 +1853,65 @@ describe("#679 — plan concurrency refusal skips, the usage wall stays a wall",
   // Mutation proofs: drop `|| isConcurrencyRefusalWalk(response)` from the
   // walk predicate ⇒ K1302f red (429 to the client); drop the kill-switch
   // check in isConcurrencyRefusalWalk ⇒ K1302g red (the walk fires anyway).
+  test("K1477a: last rung only, nominal recovers", async () => {
+    await spin();
+    resetFailoverForTests({ CLAUDISH_FAILOVER_SONNET: "s0-ep@fake-s0" });
+    setRoleNominalResolver(r => r === "sonnet" ? SONNET_NOMINAL : undefined);
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    try {
+      let n = 0;
+      upstreamAnswer.nm = () => ++n === 1 ? zai1302() : okSse("recovered", "fake-nom");
+      const r = await postMessage({ session: "k1477a" });
+      expect(r.status).toBe(200);
+      expect(await responseText(r)).toContain("recovered");
+      expect(n).toBeGreaterThan(1);
+      expect(calls.s0 ?? 0).toBe(0);
+    } finally { setPatientBackoffTimingsForTests(null); }
+  }, 30_000);
+
+  test("K1477b: last rung only, exhausted patience withholds walk", async () => {
+    await spin();
+    resetFailoverForTests({ CLAUDISH_FAILOVER_SONNET: "s0-ep@fake-s0" });
+    setRoleNominalResolver(r => r === "sonnet" ? SONNET_NOMINAL : undefined);
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    try {
+      upstreamAnswer.nm = () => zai1302();
+      const r = await postMessage({ session: "k1477b" });
+      expect(r.status).toBe(529);
+      expect(calls.nm).toBeGreaterThan(1);
+      expect(calls.s0 ?? 0).toBe(0);
+      expect(markerLog.some(l => l.includes("WALK sonnet withheld") && l.includes("#1477"))).toBe(true);
+    } finally { setPatientBackoffTimingsForTests(null); }
+  }, 30_000);
+
+  test("K1477c: no servable step, nominal waits", async () => {
+    await spin();
+    resetFailoverForTests({ CLAUDISH_FAILOVER_SONNET: "s0-ep@fake-s0" });
+    markStepFailed("sonnet", 0, "test wall");
+    setRoleNominalResolver(r => r === "sonnet" ? SONNET_NOMINAL : undefined);
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    try {
+      upstreamAnswer.nm = () => zai1302();
+      const r = await postMessage({ session: "k1477c" });
+      expect(r.status).toBe(529);
+      expect(calls.nm).toBeGreaterThan(1);
+      expect(calls.s0 ?? 0).toBe(0);
+    } finally { setPatientBackoffTimingsForTests(null); }
+  }, 30_000);
+
+  test("K1477d: patience kill switch permits the last rung", async () => {
+    await spin();
+    resetFailoverForTests({ CLAUDISH_FAILOVER_SONNET: "s0-ep@fake-s0" });
+    setRoleNominalResolver(r => r === "sonnet" ? SONNET_NOMINAL : undefined);
+    process.env.CLAUDISH_FAILOVER_1302_PATIENCE = "0";
+    upstreamAnswer.nm = () => zai1302();
+    const r = await postMessage({ session: "k1477d" });
+    expect(r.status).toBe(200);
+    expect(await responseText(r)).toContain("ok-from-s0");
+    expect(calls.nm).toBe(1);
+    expect(calls.s0).toBe(1);
+  }, 30_000);
+
   test("K1302f (#781): a NOMINAL 1302 walks once — s0 serves, no state, the next request re-probes the nominal", async () => {
     await spin();
     // NO auto-arm (B6 shape): attempt 0 IS the nominal.
@@ -1904,6 +1965,7 @@ describe("#679 — plan concurrency refusal skips, the usage wall stays a wall",
   // r3 re-pays s0 and the 429 surfaces again — this pin alone goes red.
   test("K1302i (#1124): a WALK-MARK bench survives a nominal success — the next burst skips the dead rung", async () => {
     await spin();
+    process.env.CLAUDISH_FAILOVER_1302_PATIENCE = "0"; // preserve the #1124 last-rung walk subject
     resetFailoverForTests({ CLAUDISH_FAILOVER_SONNET: TWO_STEP });
     setRoleNominalResolver((r) => (r === "sonnet" ? SONNET_NOMINAL : undefined));
     upstreamAnswer.nm = () => zai1302();

@@ -318,6 +318,7 @@ services:
       # #781 — a nominal 1302 (z.ai plan concurrency) joins that walk; "0"
       # restores the bare 429. Read per request, same container rule.
       - CLAUDISH_FAILOVER_1302_WALK=${CLAUDISH_FAILOVER_1302_WALK:-}
+      - CLAUDISH_FAILOVER_1302_PATIENCE=${CLAUDISH_FAILOVER_1302_PATIENCE:-}
       # #1124 — a walk step's QUOTA-class death benches that step (WALK-MARK);
       # "0" restores the fully stateless walk. Read per request.
       - CLAUDISH_FAILOVER_WALK_MARK=${CLAUDISH_FAILOVER_WALK_MARK:-}

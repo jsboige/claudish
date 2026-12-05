@@ -81,6 +81,8 @@ import {
   CONCURRENCY_REFUSAL_SKIP_DETAIL,
   isStepSkipEligible,
   isCascadeWalkEligible,
+  concurrencyPatienceDisabled,
+  hasNonLastWalkTarget,
 } from "./shared/step-skip.js";
 import { StepBusyError } from "./shared/concurrency-limiter.js";
 import { extractSessionKey, isQuotaExhaustion } from "../fork/failover.js";
@@ -1545,6 +1547,7 @@ export class ComposedHandler implements ModelHandler {
     // before surfacing 529. The in-stream [1305] variant (HTTP 200 + SSE error)
     // is handled by the peek loop below. Worst case bounded: transport 60s +
     // patient loop ~5 min ≈ 6 min, well under the 10-min client timeout.
+    let walkOwnsIt = false;
     if (!response.ok) {
       let probeText = "";
       try {
@@ -1574,18 +1577,12 @@ export class ComposedHandler implements ModelHandler {
       // frees in seconds and the first retry is 5s out.
       const transientContention =
         isTransientOverload(response.status, probeText) || concurrencyRefusal;
-      // #1111 × #1109: on the nominal of a walk-armed cascade, a plain 1302
-      // belongs to the #781 walk — proxy-server diverts to the first servable
-      // step in SECONDS once this response surfaces. Patience here would
-      // starve the walk of its trigger (~5 min), and the 529 the patience
-      // path converts to would defeat the walk's 429-reading predicate. The
-      // mark is structural (never set on keyless/native/no-cascade/last-rung
-      // attempts), so the #1111 patience keeps exactly the paths the walk
-      // cannot take. Scope: the concurrency-refusal class only — the overload
-      // class keeps its patience-before-walk order, which the walk budget
-      // already accounts for (#348, ~365 s).
-      const walkOwnsIt =
-        concurrencyRefusal && isCascadeWalkEligible(c as unknown as object);
+      // #1477: probe lazily only for a nominal 1302. Yield to the walk when
+      // a non-last target is servable; otherwise wait on the nominal. The
+      // kill switch preserves the previous unconditional walk eligibility.
+      walkOwnsIt =
+        concurrencyRefusal && isCascadeWalkEligible(c as unknown as object) &&
+        (concurrencyPatienceDisabled() || await hasNonLastWalkTarget(c as unknown as object));
       if (transientContention && !stepConcurrencyRefusal && !walkOwnsIt) {
         const recovered = await this.patientOverloadBackoff(doFetch, clientGone);
         // #1209 (2/2) — the client left during the patience. The overload was
@@ -1955,8 +1952,11 @@ export class ComposedHandler implements ModelHandler {
         // other through the 529's own walk-class. The overload class keeps
         // the conversion: its patience-then-529 order is what the walk
         // budget already accounts for (#348).
-        const walkOwnsRefusal =
-          concurrencyRefusal && isCascadeWalkEligible(c as unknown as object);
+        // #1477: `walkOwnsIt` is false when only the last rung (or nothing)
+        // is servable — the patience above ran, and the 1302 converts to the
+        // annotated 529 here; the walk site reads that annotation and
+        // withholds the last rung.
+        const walkOwnsRefusal = concurrencyRefusal && walkOwnsIt;
         if (isTransientOverload(response.status, errorText) || (concurrencyRefusal && !walkOwnsRefusal)) {
           logStderr(
             `[Overload] [${this.provider.displayName}] HTTP ${response.status} transient overload → returning 529 overloaded_error (patient ~5min backoff exhausted)`
