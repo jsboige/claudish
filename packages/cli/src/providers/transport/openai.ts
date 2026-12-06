@@ -9,7 +9,13 @@
 import type { ExactPromptCount, ProviderTransport, StreamFormat } from "./types.js";
 import type { RemoteProvider } from "../../handlers/shared/remote-provider-types.js";
 import { LocalModelQueue } from "../../handlers/shared/local-queue.js";
-import { ConcurrencyLimiter } from "../../handlers/shared/concurrency-limiter.js";
+import {
+  ConcurrencyLimiter,
+  describeConcurrencyCap,
+  holdSlotForResponseBody,
+  releaseHeldSlot,
+  slotHoldDisabled,
+} from "../../handlers/shared/concurrency-limiter.js";
 import { log } from "../../logger.js";
 import { isQuotaWall } from "./quota-wall.js";
 import { isConcurrencyRefusalResponse } from "../../handlers/shared/step-skip.js";
@@ -46,6 +52,8 @@ export class OpenAIProviderTransport implements ProviderTransport {
   private modelName: string;
   private maxConcurrency?: number;
   private limiter?: ConcurrencyLimiter;
+  /** #1487 — false under `CLAUDISH_CONCURRENCY_HOLD=0`: the slot goes back at the headers. */
+  private holdForBody: boolean;
 
   constructor(
     provider: RemoteProvider,
@@ -66,17 +74,18 @@ export class OpenAIProviderTransport implements ProviderTransport {
       ? "openai-responses-sse"
       : "openai-sse";
 
-    if (this.maxConcurrency !== undefined) {
-      log(
-        `[${this.displayName}] Concurrency: ${this.maxConcurrency === 0 ? "unlimited" : this.maxConcurrency}`
-      );
-    }
     // Per-instance cap (independent per provider — see ConcurrencyLimiter docs).
     // 0 = unlimited (no limiter). Gated by CLAUDISH_LOCAL_QUEUE_ENABLED so that env
-    // var also disables remote caps.
-    if (this.maxConcurrency !== undefined && this.maxConcurrency > 0 && LocalModelQueue.isEnabled()) {
+    // var also disables remote caps. #1487 (2): the cap is announced only as
+    // applied — the banner is derived from whether a limiter was BUILT, never
+    // from the declared value alone.
+    const gateOpen = LocalModelQueue.isEnabled();
+    this.holdForBody = !slotHoldDisabled();
+    if (this.maxConcurrency !== undefined && this.maxConcurrency > 0 && gateOpen) {
       this.limiter = new ConcurrencyLimiter(this.maxConcurrency, this.displayName);
     }
+    const banner = describeConcurrencyCap(this.maxConcurrency, gateOpen, this.displayName);
+    if (banner) log(banner.line, banner.forceConsole);
   }
 
   getEndpoint(): string {
@@ -211,6 +220,12 @@ export class OpenAIProviderTransport implements ProviderTransport {
    * Re-acquiring puts a retry at the BACK of the FIFO queue, which is wanted: a
    * request the backend just throttled should not cut ahead of traffic it has
    * not. Patience is unchanged — same maxRetries, same delays, same responses.
+   *
+   * #1487 — "in flight" means to the END of the response body. A stream keeps
+   * its slot while its body is read and gives it back on the last read, on a
+   * read error or on a cancel (`holdSlotForResponseBody`); a response this
+   * ladder decides not to read is released by name. Kill switch
+   * `CLAUDISH_CONCURRENCY_HOLD=0` restores the release at the headers.
    */
   async enqueueRequest(fetchFn: () => Promise<Response>, opts?: { busyWaitMs?: number }): Promise<Response> {
     // opts.busyWaitMs (#431): bounded queue wait for a cascade step attempt —
@@ -225,10 +240,29 @@ export class OpenAIProviderTransport implements ProviderTransport {
     // gating matches the knob's meaning ("waited for a slot before the FIRST
     // attempt"); retries admit unbounded, like every pre-#431 caller.
     let firstAdmission = true;
-    const gate = (fn: () => Promise<Response>): Promise<Response> => {
+    const gate = async (fn: () => Promise<Response>): Promise<Response> => {
       const budget = firstAdmission ? opts?.busyWaitMs : undefined;
       firstAdmission = false;
-      return this.limiter ? this.limiter.run(fn, budget) : fn();
+      if (!this.limiter) return fn();
+      // #1487 — the slot is held for the response BODY, not for the headers.
+      // `fn` settles when the headers arrive, which is when `limiter.run(fn)`
+      // used to give the slot back — while the SSE body was still streaming.
+      // The body now carries the release: it frees the slot on its last read,
+      // a read error or a cancel, and this ladder releases by name any response
+      // it decides not to read.
+      const release = await this.limiter.acquire(budget);
+      let response: Response;
+      try {
+        response = await fn();
+      } catch (err) {
+        release();
+        throw err;
+      }
+      if (!this.holdForBody) {
+        release();
+        return response;
+      }
+      return holdSlotForResponseBody(response, release, this.displayName);
     };
 
     const runWith429Retry = async (): Promise<Response> => {
@@ -251,6 +285,12 @@ export class OpenAIProviderTransport implements ProviderTransport {
             // the fetch abort, which destroys the body the cascade needs to skip
             // on. The 429 surfaces intact; ComposedHandler annotates it busy.
             if (await isConcurrencyRefusalResponse(response)) return response;
+            // #1487 — discarded unread: the sleep below holds nothing in flight
+            // (see the cap rationale above), and nothing will ever read this
+            // body, so its slot goes back now rather than at the hold ceiling.
+            // The wall check reads a CLONE, which frees the slot only if that
+            // body arrives whole; a body that never does must not wait it out.
+            releaseHeldSlot(response);
             // Parse Retry-After header if present
             const retryAfter = response.headers.get("Retry-After");
             let delayMs: number;
