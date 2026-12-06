@@ -105,6 +105,28 @@ so only the body-parsed path (Qwen) worked; Mistral's silent 402 fell back to a 
 was re-probed in a loop instead of being held until its real reset date. Verify with
 `docker exec <container> printenv CLAUDISH_FAILOVER_SONNET_RESET`.
 
+### Per-machine nominal (#1490)
+
+A shared proxy (the hub) normally gives a role ONE nominal for the whole fleet, so a machine that must run a substitute *as its nominal* — the 06/12 arbitration: Terra becomes the sonnet nominal of `myia-po-2025` ONLY, with no failover arm anywhere else — used to have no expression: a cascade step would have been a substitution (announced, arm-dependent, walked by every machine), and a role mapping would have moved the whole fleet.
+
+`CLAUDISH_MACHINE_NOMINAL=<role>@<machine>=<target>[, …]` (read at startup, compose-passthrough) adds that expression. For a request of `<role>` carrying `X-Claudish-Machine: <machine>`, the candidates are, in order:
+
+1. **the override target** — served as the machine's nominal: not announced, books no failover, no `servedUnderWall`;
+2. **the role's fleet nominal** (`modelMap[role]` / `--model`) when the override's bucket is WALLED — announced like any substitution, recorded with `machineNominal` so the notice names the exhausted override, and its wall/refusal/success is booked on the FLEET bucket (`attemptBucket`), so one machine's Terra exhaustion never arms or voids the fleet meter and vice versa (N4b–N4e, N5);
+3. **the role's cascade** when an arm holds or both buckets are walled — unchanged walk.
+
+**The phase is a pure function of state, re-read every attempt** (`machineNominalPhaseOf`): `nominal` while the override's bucket is free, `fleet` when it is walled and the fleet's is not, `cascade` when an arm holds. So the machine returns to its own nominal by itself when its wall lifts — no gesture, no timer — and a fleet-metric wall alone never diverts it (N5).
+
+**An explicit arm outranks the override** — `configArmHolding(role, bucket)` is tested against the request's bucket before anything else, so a role-wide or `role@machine` `CLAUDISH_FAILOVER_ACTIVE` keeps the request on the cascade (N6, including a stream-arm wording assertion and the arm-plus-walled-override case where the fleet nominal is never offered).
+
+**Bookkeeping** — the loop's cap grows by one for a machine with an override (three candidates: nominal, fleet nominal, cascade; N4e), the fleet-nominal serve reuses the delegation `forceTarget` seam so the 2a swap cannot pin a session the loop never pinned, and the #681 jump re-resolves the override for `sonnet` (N13). **An unroutable override** (#769 class: a `RoutingError` at construction) is skipped with one `[Nominal] SKIP machine override …` line and maps `nominal → fleet`, the attempt being SPENT — a mis-set flag cannot loop, and the mutant that drops the flag fails N10 by name rather than hanging the suite.
+
+**Guards that keep it inert**: unset/empty is byte-identical (every piece of the non-override path keys off `machineNominal === undefined`); a malformed piece (unknown role, machine with a structural character, empty target) is warned and skipped, the others applying (N8); the header is trimmed and lower-cased and no header never matches (N3); an explicit pin is untouched — `aliasOnlyExplicitPin` (#1150 b, N11) and a scoped inbound key's pin (#1427, which returns before any role resolution); a ruleless role is accepted and the startup line says nothing sits beneath it (N8b). OpenAI ingress carries the same behaviour, the phase-F notice as the `x-claudish-failover-notice` header (N12).
+
+**Declared boundaries** (in the PR body rather than left to be discovered): the transient overload walk on the override goes to the cascade's first servable step, not through the fleet nominal; returning from the fleet nominal to the override emits no recovery banner; a post-#681-jump phase-F serve is announced under the #681 wording; a stale `recovering` entry can win over the phase-F banner (the existing race class); the lane-budget read stays machine-blind.
+
+Narrative rules: `docs/settings-reference.md` §7.7 · `docs/reference/model-routing.md`. Pins: `proxy-server-machine-nominal-route.test.ts` (N1–N13), 15 mutants killed by the named test (mutation script replayed in the PR body).
+
 ## Resolution and the cascade loop
 
 **Resolution is a single source of truth.** `resolveFailoverTarget(role)` walks the rule's steps,

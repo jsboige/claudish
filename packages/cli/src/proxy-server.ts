@@ -103,6 +103,10 @@ import {
   roleFromModelName,
   getFailoverRule,
   machineArmBucket,
+  machineNominalFor,
+  configArmHolding,
+  isFailoverActive,
+  aliasOnlyExplicitPin,
   classifyNominalBucket,
   providerBucketOf,
   resolveFailoverTargetForSession,
@@ -130,6 +134,7 @@ import {
   buildServingNoteForRequest,
   type FailoverRole,
   type FailoverRule,
+  type FailoverStep,
 } from "./fork/failover.js";
 import {
   admitSessionBudget,
@@ -1056,6 +1061,20 @@ export async function createProxyServer(
     async shutdown() {},
   };
 
+  /**
+   * #1490 — the machine nominal THIS request resolves to, if any: the piece of
+   * `CLAUDISH_MACHINE_NOMINAL` matching the request's role and its
+   * X-Claudish-Machine. Undefined for a request without the header (it never
+   * matches), a model with no role, and an alias-only explicit pin — the same
+   * #1150(b) exemption as a config-arm: a pin is a client's decision about a
+   * model, an override is an operator's decision about a role.
+   */
+  const machineNominalForRequest = (requestedModel: string, machine?: string | null): string | undefined => {
+    if (machine == null || machine === "") return undefined;
+    if (aliasOnlyExplicitPin(requestedModel)) return undefined;
+    return machineNominalFor(roleFromModelName(requestedModel), machine);
+  };
+
   /** Steps 1-2 of getHandlerForRequest's target resolution, extracted so the
    * cascade loop can derive the SAME pre-failover nominal target without
    * re-implementing the mapping priority (drift between the two would mis-bucket
@@ -1065,10 +1084,17 @@ export async function createProxyServer(
    * neither the role mapping nor the `--model` default may rewrite it (both
    * are the operator's decisions about a role, and the allowlist already
    * decided about the model). `scopedPin` is the request's marked pin (see
-   * `scopedPinFor`); undefined for every other request. */
+   * `scopedPinFor`); undefined for every other request.
+   *
+   * #1490: with `machine`, a request whose machine carries an override for its
+   * role resolves to THAT target — its own nominal, `mapped: true`, exactly as
+   * a modelMap entry would. Undefined for every machine-blind reader (the
+   * aggregates, the lane ledger): those speak about the fleet's role and keep
+   * the fleet nominal. */
   const resolveNominalTarget = (
     requestedModel: string,
-    scopedPin?: string | null
+    scopedPin?: string | null,
+    machine?: string | null
   ): { target: string; mapped: boolean } => {
     if (isScopedPinTarget(requestedModel, scopedPin)) return { target: requestedModel, mapped: false };
     let target = requestedModel;
@@ -1087,6 +1113,8 @@ export async function createProxyServer(
       // No role mappings at all - use default model
       target = model;
     }
+    const machineNominal = machineNominalForRequest(requestedModel, machine);
+    if (machineNominal) return { target: machineNominal, mapped: true };
     return { target, mapped };
   };
 
@@ -1099,9 +1127,14 @@ export async function createProxyServer(
    * `route()` call. This is the request-side half of the per-bucket failover:
    * the wall itself is recorded by the cascade loop against the refusing
    * request's bucket.
+   *
+   * #1490: with `machine`, the bucket of the nominal that machine's request
+   * actually resolves to — its override's, so a wall keyed on it is the wall
+   * the diversion test must read (`resolveNominalTarget()` and this function
+   * see the override's real bucket).
    */
-  const nominalBucketOfModel = async (requestedModel: string): Promise<string> => {
-    const { target } = resolveNominalTarget(requestedModel);
+  const nominalBucketOfModel = async (requestedModel: string, machine?: string | null): Promise<string> => {
+    const { target } = resolveNominalTarget(requestedModel, undefined, machine);
     const decision = classifyNominalBucket(target, (m) =>
       matchUserRoutingOverride(m, userRoutingRules)
     );
@@ -1128,6 +1161,9 @@ export async function createProxyServer(
    *
    * #1427: a scoped inbound key's allowlisted explicit pin has no role, hence
    * no bucket — the config-arm's `haiku@machine` must not reach it.
+   *
+   * #1490: else the bucket of the nominal THIS machine resolves to — its
+   * override's when it carries one, the fleet's otherwise.
    */
   const requestBucketOf = async (c: Context, requestedModel: string): Promise<string | undefined> => {
     const role = roleOfRequest(requestedModel, scopedPinFor(c));
@@ -1138,7 +1174,7 @@ export async function createProxyServer(
       // grant — machineArmBucket returns undefined so the pin's real
       // provider bucket (nominalBucketOfModel below) stays what walls read.
       machineArmBucket(role, c.req.header("x-claudish-machine"), requestedModel) ??
-      (await nominalBucketOfModel(requestedModel))
+      (await nominalBucketOfModel(requestedModel, c.req.header("x-claudish-machine")))
     );
   };
 
@@ -1189,6 +1225,84 @@ export async function createProxyServer(
   // actually draws on — the route() primary, not anything the failover module
   // can classify alone. Registered next to the nominal resolver's twin.
   setRoleNominalBucketResolver(concreteStepBucketOfSync);
+
+  /** #1490 — one override machine's request path, for a role with a cascade.
+   * `target`/`bucket`: the machine's own nominal and the meter it draws on.
+   * `fleetTarget`/`fleetBucket`: the role's fleet nominal (`modelMap[role]`) —
+   * the FIRST substitute when the override's bucket walls, ahead of every
+   * cascade step. */
+  interface MachineNominalContext {
+    target: string;
+    bucket: string;
+    fleetTarget: string;
+    fleetBucket: string;
+  }
+
+  /**
+   * #1490 — which of the three candidates an override machine's attempt serves,
+   * from failover state ALONE (re-read per attempt: an attempt arms a wall):
+   *  - `nominal`: the machine's own nominal (a live dwell pin may still hold a
+   *    cascade step — that is the resolver's call, as for any nominal);
+   *  - `fleet`: that nominal's bucket is walled and the fleet nominal's is not
+   *    — the fleet nominal serves, ANNOUNCED (a substitution for this machine);
+   *  - `cascade`: an explicit arm holds (role-wide, or `role@machine` — then
+   *    `bucket` is `machine:<name>`: it wins as today), or both buckets are
+   *    walled — the role's cascade, unchanged.
+   * Walls only (`armExempt`): the arm is tested on the request's own bucket.
+   */
+  const machineNominalPhaseOf = (
+    mn: MachineNominalContext,
+    role: FailoverRole,
+    bucket: string | undefined
+  ): "nominal" | "fleet" | "cascade" => {
+    if (bucket !== undefined && configArmHolding(role, bucket)) return "cascade";
+    if (!isFailoverActive(role, mn.bucket, true)) return "nominal";
+    return isFailoverActive(role, mn.fleetBucket, true) ? "cascade" : "fleet";
+  };
+
+  /**
+   * #1490 — the override path of a request, or undefined when none applies: no
+   * role, no cascade for it (a role without a cascade serves its machine
+   * nominal as a plain nominal — nothing beneath it, no state read), no
+   * override for (role, machine), or no mapped fleet nominal to fall back to
+   * (`modelMap[role]` unset — then the override IS the role's only nominal
+   * everywhere, or equals it: byte-identical to an unset variable).
+   *
+   * ONE definition, read by the 2a swap and the cascade loop so the two cannot
+   * resolve one request to different candidates. Async: the buckets need the
+   * warm catalog exactly like `concreteStepBucketOf`.
+   */
+  const machineNominalContextOf = async (
+    role: FailoverRole | null,
+    requestedModel: string,
+    scopedPin: string | null | undefined,
+    machine: string | null | undefined,
+    /** #681: the nominal-mapping input — the role keyword once jumped. */
+    mappingInput: string = requestedModel
+  ): Promise<MachineNominalContext | undefined> => {
+    if (!role || !getFailoverRule(role)) return undefined;
+    // The override is keyed on the role the mapping input resolves to — the
+    // client's spelling pre-jump, the `sonnet` keyword once #681 has jumped.
+    const target = machineNominalForRequest(mappingInput, machine);
+    if (!target) return undefined;
+    const fleet = resolveNominalTarget(mappingInput, scopedPin);
+    if (!fleet.mapped || fleet.target === target) return undefined;
+    const [bucket, fleetBucket] = await Promise.all([
+      concreteStepBucketOf(target),
+      concreteStepBucketOf(fleet.target),
+    ]);
+    return { target, bucket, fleetTarget: fleet.target, fleetBucket };
+  };
+
+  /** #1490 — the fleet nominal as the notice builders' `FailoverStep` shape: a
+   * nominal-class serve (index -1), lateral by construction (the fleet's own
+   * choice for the role — no capability claim is being made), labelled by its
+   * target as the #681 synthesized record is. */
+  const fleetNominalStep = (target: string): FailoverStep => ({
+    target,
+    label: target,
+    direction: "lateral",
+  });
 
   /**
    * #412 (review ai-01 08/10, point 1) — is this request's NOMINAL target the
@@ -1314,7 +1428,8 @@ export async function createProxyServer(
       // role's own.
       const { target: mappedTarget, mapped } = resolveNominalTarget(
         roleOverride ?? requestedModel,
-        scopedPin
+        scopedPin,
+        machine
       );
       target = mappedTarget;
       wasFromModelMap = mapped;
@@ -1346,13 +1461,24 @@ export async function createProxyServer(
     if (!forceTarget && !suppressFailover && role && getFailoverRule(role)) {
       // #275: the diversion test is bucket-scoped — compute this request's
       // nominal bucket (unless the caller — the cascade loop — already did).
-      const bucket = nominalBucket ?? (await nominalBucketOfModel(requestedModel));
-      // #1150(b): arms never divert an alias-only explicit pin — requestedModel
-      // threads down so resolveFailoverTarget can exempt it (walls still apply).
-      const resolved = resolveFailoverTargetForSession(role, sessionKey, bucket, skipSteps, machine, requestedModel);
+      const bucket = nominalBucket ?? (await nominalBucketOfModel(requestedModel, machine));
+      // #1490: an override machine whose own nominal is walled serves the role's
+      // FLEET nominal first — ahead of every cascade step. That candidate is not
+      // in the cascade, so the resolver must not run for it: it would swap to a
+      // step, and this is no dry run — it would pin the session there.
+      const machineNominal = machine
+        ? await machineNominalContextOf(role, requestedModel, scopedPin, machine, roleOverride ?? requestedModel)
+        : undefined;
+      const resolved =
+        machineNominal && machineNominalPhaseOf(machineNominal, role, bucket) === "fleet"
+          ? { step: fleetNominalStep(machineNominal.fleetTarget), stepIndex: -1 }
+          : resolveFailoverTargetForSession(role, sessionKey, bucket, skipSteps, machine, requestedModel);
       if (resolved.step && resolved.step.target !== target) {
         log(
-          `[Proxy] Failover: role '${role}' [${bucket}] ${target} → ${resolved.step.target} step[${resolved.stepIndex}] (${resolved.step.label})`
+          resolved.stepIndex < 0
+            ? // #1490: a -1 here is the fleet nominal standing in for the machine's own.
+              `[Proxy] Failover: role '${role}' [${bucket}] ${target} → ${resolved.step.target} fleet nominal — the machine nominal is walled (#1490)`
+            : `[Proxy] Failover: role '${role}' [${bucket}] ${target} → ${resolved.step.target} step[${resolved.stepIndex}] (${resolved.step.label})`
         );
         target = resolved.step.target;
         wasFromModelMap = true;
@@ -1611,6 +1737,10 @@ export async function createProxyServer(
     // attempt's `getHandlerForRequest` — the cascade re-resolves per attempt,
     // so a pin decided only at the route would be lost on the re-entry.
     const scopedPin = scopedPinFor(c);
+    // #317: the machine half of the budget key — same attribution header the
+    // capture pipeline and the proxy-key rotation bucketizer read. Read HERE
+    // (#1490): the nominal bucket and the admission census below key on it too.
+    const machineHeader = c.req.header("x-claudish-machine") ?? null;
     // #681: role/rule/bucket/maxAttempts are `let` — a context-skip can JUMP the
     // whole loop into the sonnet cascade mid-request (see the #431 consumer
     // below), and every subsequent resolution must key on the TARGET role's
@@ -1628,7 +1758,8 @@ export async function createProxyServer(
     // failover decision below — the arm, the resolution and the success callback
     // must all key on the same bucket or the diversion test lies.
     let bucket =
-      nominalBucket ?? (rule ? await nominalBucketOfModel(requestedModel) : undefined);
+      nominalBucket ??
+      (rule ? await nominalBucketOfModel(requestedModel, machineHeader) : undefined);
     // ── #565 — admission census over DECLARED windows ──────────────────────
     // Placed HERE, before the loop and before any handler is built, because the
     // decision needs the whole PATH (nominal + every cascade step), not the
@@ -1686,6 +1817,12 @@ export async function createProxyServer(
       // #1427: a pinned request is weighed on the window of the model it NAMED,
       // never on the role lane's it must not reach.
       collectWindow(resolveNominalTarget(requestedModel, scopedPin).target);
+      // #1490: an override machine's path starts at its own nominal — a candidate
+      // the fleet mapping does not name. Weighed like the rest (ADDED, never
+      // removing: the fleet nominal on the line above stays in the census — it
+      // is that machine's first substitute).
+      const requestMachineNominal = machineNominalForRequest(requestedModel, machineHeader);
+      if (requestMachineNominal) collectWindow(requestMachineNominal);
       if (role) {
         seen.add(role);
         collectSteps(role);
@@ -1707,6 +1844,9 @@ export async function createProxyServer(
       const jump = sonnetJumpTarget(role, modelMap);
       if (jump && !seen.has("sonnet")) {
         collectWindow(resolveNominalTarget(jump.nominal).target);
+        // #1490: on an override machine the jump lands on that machine's sonnet nominal.
+        const jumpMachineNominal = machineNominalFor("sonnet", machineHeader);
+        if (jumpMachineNominal) collectWindow(jumpMachineNominal);
         collectSteps("sonnet");
       }
       const admission: ContextAdmissionDecision = decideContextAdmission(body, windows, undeclared);
@@ -1732,6 +1872,15 @@ export async function createProxyServer(
     // writes NO fleet state (no arm, no step mark, no dwell pin): a request
     // that may not spend fleet budget must not shape the fleet's failover.
     const keylessNative = keylessNativeRequest(c, requestedModel);
+    // #1490 — the machine-nominal path of THIS request (undefined for every
+    // machine without an override, a request without the header, a pin): the
+    // override is that machine's nominal, then the fleet nominal, then the
+    // cascade — one candidate more than any other machine's walk.
+    let machineNominal = await machineNominalContextOf(role, requestedModel, scopedPin, machineHeader);
+    // Set when the override proved UNROUTABLE on this host in this request
+    // (#769 class: construction threw, zero calls paid) — the request then
+    // takes the fleet nominal for the rest of its walk, never the override.
+    let machineNominalUnroutable = false;
     // #416 review (ai-01, non-blocking): there used to be a second belt here —
     // `keylessNative ? 1 : …` — capping the loop at one attempt. It was
     // UNREACHABLE, and measured as such: widening it back changes no test
@@ -1744,12 +1893,11 @@ export async function createProxyServer(
     // early return is the guard, it is observable (it emits the countable
     // marker) and it is pinned (T3/T4); this line is subtraction, not a new
     // promise.
-    let maxAttempts = rule ? rule.steps.length + 1 : 1; // nominal + each step
+    let maxAttempts = rule
+      ? rule.steps.length + 1 + (machineNominal ? 1 : 0) // nominal (+ a machine's own, #1490) + each step
+      : 1;
     const armGraceMs = getArmGraceMs();
     const sessionKey = extractSessionKey(body); // #91 point 4: per-session dwell
-    // #317: the machine half of the budget key — same attribution header the
-    // capture pipeline and the proxy-key rotation bucketizer read.
-    const machineHeader = c.req.header("x-claudish-machine") ?? null;
     let graceRetried = false; // #91: one wait-and-retry on the nominal per request
     // #263/#331: concretes this request already paid, per step index. A
     // concurrent nominal success (onNominalSuccess → resetAllStepFailures) can
@@ -1814,12 +1962,42 @@ export async function createProxyServer(
       // to skip forward instead of surfacing a terminal 400. Same source of
       // truth as the swap inside getHandlerForRequest (the walk's contract
       // above): nothing mutates between these synchronous reads.
-      const resolved = override && rule
-        ? { step: rule.steps[override.stepIndex], stepIndex: override.stepIndex }
-        : role && !keylessNative
-          ? resolveFailoverTargetForSession(role, sessionKey, bucket, skippedSteps, machineHeader, requestedModel)
-          : { step: null, stepIndex: -1 };
+      // #1490 — which candidate an override machine's attempt serves, read from
+      // failover state per attempt (an attempt arms). Null for every other
+      // request, for a keyless native one (it is never substituted, #412), and
+      // on a #609 delegation override (the walk chose the concrete).
+      const mnPhase = (() => {
+        if (override || !machineNominal || !role || keylessNative) return null;
+        const phase = machineNominalPhaseOf(machineNominal, role, bucket);
+        // An override this host cannot route is skipped for the rest of THIS
+        // request's walk — the fleet nominal takes its place (`fleet` exists
+        // only with that bucket free, which the phase just established).
+        return phase === "nominal" && machineNominalUnroutable ? "fleet" : phase;
+      })();
+      const servingFleetNominal = mnPhase === "fleet";
+      const resolved =
+        override && rule
+          ? { step: rule.steps[override.stepIndex], stepIndex: override.stepIndex }
+          : servingFleetNominal
+            ? { step: fleetNominalStep(machineNominal!.fleetTarget), stepIndex: -1 }
+            : role && !keylessNative
+              ? resolveFailoverTargetForSession(
+                  role,
+                  sessionKey,
+                  bucket,
+                  skippedSteps,
+                  machineHeader,
+                  requestedModel
+                )
+              : { step: null, stepIndex: -1 };
       const { stepIndex } = resolved;
+      // #1490: a fleet-nominal serve is nominal-CLASS (no rung, never pinned —
+      // its phase is derived from the walls, so every request of the machine
+      // flips back the moment the override's bucket reopens). Its bookkeeping
+      // keys on the fleet nominal's OWN bucket: a refusal there walls that
+      // meter, a success there is that meter's verified recovery. Every other
+      // attempt keeps `bucket`.
+      const attemptBucket = servingFleetNominal ? machineNominal!.fleetBucket : bucket;
       // #274 (review 29/09): when this attempt serves a role-step's DELEGATION,
       // the concrete model belongs to another cascade, and failover bookkeeping
       // must reach the OWNING side — a delegated wall of the target's nominal
@@ -1866,7 +2044,18 @@ export async function createProxyServer(
       try {
         handler = override
           ? await getHandlerForRequest(override.concrete, 0, sessionKey, bucket, override.concrete)
-          : await getHandlerForRequest(
+          : servingFleetNominal
+            ? // #1490: the fleet nominal verbatim (the #299-B forceTarget seam) —
+              // the 2a swap would read the override's wall and jump to a cascade
+              // step, past the candidate that outranks it, and pin the session there.
+              await getHandlerForRequest(
+                machineNominal!.fleetTarget,
+                0,
+                sessionKey,
+                bucket,
+                machineNominal!.fleetTarget
+              )
+            : await getHandlerForRequest(
               requestedModel,
               0,
               sessionKey,
@@ -1883,6 +2072,29 @@ export async function createProxyServer(
               scopedPin
             );
       } catch (err) {
+        // #1490: a machine override this host cannot route (no credential for its
+        // provider, no custom endpoint) is not the machine's role dying — the
+        // operator pointed one machine at a model this particular host cannot
+        // serve (an AUTONOMOUS sidecar is the measured shape). Construction
+        // threw before any call: skip it like an unroutable step (#769) — no
+        // mark, no wall, no arm — and let the fleet nominal answer, announced.
+        // The attempt is SPENT, not refunded: the override's slot of the
+        // machine's walk is the one it would have used, and a refund would let
+        // a mis-set flag re-enter this branch until the loop's bound.
+        if (
+          err instanceof RoutingError &&
+          machineNominal &&
+          mnPhase === "nominal" &&
+          stepIndex === -1 &&
+          role
+        ) {
+          machineNominalUnroutable = true;
+          log(
+            `[Nominal] SKIP machine override ${machineNominal.target} for ${role}@${machineHeader ?? "?"} — unroutable on this host: ${err.message} — the fleet nominal serves, announced (#1490)`,
+            true // forceConsole — operational event, countable marker
+          );
+          continue;
+        }
         if (!(err instanceof RoutingError) || !role || stepIndex < 0 || !rule) throw err;
         const concrete = delegation?.concrete ?? resolved.step?.target ?? requestedModel;
         // The dead concrete was never PAID (construction threw before any
@@ -2001,7 +2213,10 @@ export async function createProxyServer(
         // nothing about which credential the request resolved to, and an
         // operator reading the marker needs the target (`glm-5.3`,
         // `frognano-4b`) to know what would have been spent.
-        const lane = resolved.step?.target ?? resolveNominalTarget(requestedModel).target;
+        // #1490: machine-aware — the lane this machine's request would spend is
+        // its override's, not the fleet nominal's.
+        const lane =
+          resolved.step?.target ?? resolveNominalTarget(requestedModel, undefined, machineHeader).target;
         if (response) return response;
         logStderr(
           `[ProxyAuth] keyless request for ${requestedModel} resolves to a server-held credential (${lane}) — refused, zero upstream fetch`
@@ -2075,12 +2290,12 @@ export async function createProxyServer(
           rule != null &&
           rule.steps.length > 0 &&
           !keylessNative &&
-          !(bucket ?? "").startsWith(`${NATIVE_BUCKET}/`),
+          !(attemptBucket ?? "").startsWith(`${NATIVE_BUCKET}/`),
         async () => {
           if (!role || !rule) return false;
           const target = await resolveTransientStep(role, {
             bucketOf: concreteStepBucketOf,
-            nominalBucket: bucket ?? undefined,
+            nominalBucket: attemptBucket ?? undefined,
             machine: machineHeader,
           });
           return target != null && target.stepIndex < rule.steps.length - 1;
@@ -2103,7 +2318,12 @@ export async function createProxyServer(
       // the budget bounds admission, it never refuses a servable request.
       const budgetPrefix = endpointPrefixOf(
         attemptConcreteNow ??
-          (stepIndex === -1 ? resolveNominalTarget(requestedModel, scopedPin).target : undefined)
+          (stepIndex === -1
+            ? // #1490: an override machine's nominal attempt calls ITS endpoint.
+              machineNominal && !cascadeRoleJumped
+              ? machineNominal.target
+              : resolveNominalTarget(requestedModel, scopedPin).target
+            : undefined)
       );
       const budgetDecision = budgetPrefix
         ? evaluateEndpointTokenBudget(
@@ -2152,7 +2372,7 @@ export async function createProxyServer(
             rule != null &&
             rule.steps.length > 0 &&
             !keylessNative &&
-            !(bucket ?? "").startsWith(`${NATIVE_BUCKET}/`) &&
+            !(attemptBucket ?? "").startsWith(`${NATIVE_BUCKET}/`) &&
             (process.env.CLAUDISH_FAILOVER_OVERLOAD_WALK || "").trim() !== "0";
           if (canWalkNominal) {
             // Same wire shape as ComposedHandler's bounded busy 529: the
@@ -2223,10 +2443,22 @@ export async function createProxyServer(
         // restore-on-failure pattern as the native pin above — the mutation
         // never outlives the attempt that earned it. Nominal attempts
         // (stepIndex -1) carry no note. Kill switch: CLAUDISH_FAILOVER_REQUEST_NOTE=0.
+        // #1490: the exception is a fleet nominal standing in for a machine's
+        // own — nominal-class by index, a substitution by fact: it carries the
+        // note like any substitute.
         const servingNote =
-          role && stepIndex >= 0 && resolved.step &&
-          (process.env.CLAUDISH_FAILOVER_REQUEST_NOTE || "").trim() !== "0"
-            ? buildServingNoteForRequest(role, resolved.step, stepIndex, bucket)
+          role && resolved.step && (process.env.CLAUDISH_FAILOVER_REQUEST_NOTE || "").trim() !== "0"
+            ? servingFleetNominal && machineNominal
+              ? buildServingNoteForRequest(
+                  role,
+                  resolved.step,
+                  stepIndex,
+                  bucket,
+                  { target: machineNominal.target, label: machineNominal.target }
+                )
+              : stepIndex >= 0
+                ? buildServingNoteForRequest(role, resolved.step, stepIndex, bucket)
+                : null
             : null;
         const systemBeforeNote = body.system;
         if (servingNote) appendSystemNote(body, servingNote);
@@ -2299,12 +2531,25 @@ export async function createProxyServer(
               skippedSteps.clear(); // haiku/opus indexes must not filter sonnet's steps
               role = "sonnet";
               rule = jump.rule;
-              jumpNominal = jump.nominal;
+              // #1490: on an override machine the jump lands on THAT machine's
+              // sonnet nominal, and the sonnet phase walks the same three
+              // candidates as any sonnet request of its own.
+              machineNominal = await machineNominalContextOf(
+                role,
+                requestedModel,
+                scopedPin,
+                machineHeader,
+                "sonnet"
+              );
+              machineNominalUnroutable = false; // it named the ORIGIN role's override
+              jumpNominal = machineNominal?.target ?? jump.nominal;
               // #367 class: sonnet's nominal is already concrete — classify it,
               // never run the request-side mapping (the walls arm on the bucket
               // the nominal ACTUALLY draws on).
-              bucket = await concreteStepBucketOf(jump.nominal);
-              maxAttempts = jump.rule.steps.length + 1;
+              bucket = machineNominal
+                ? machineNominal.bucket
+                : await concreteStepBucketOf(jump.nominal);
+              maxAttempts = jump.rule.steps.length + (machineNominal ? 2 : 1);
               attempt = -1; // restart the bounded loop for the sonnet phase
               cascadeRoleJumped = true;
               try {
@@ -2366,10 +2611,17 @@ export async function createProxyServer(
               clientRole ?? role,
               resolved.step,
               stepIndex,
-              cascadeRoleJumped ? role : undefined
+              cascadeRoleJumped ? role : undefined,
+              // #1490: the fleet nominal standing in for the machine's own is a
+              // -1 record of its own — announced, never read as a plain nominal.
+              servingFleetNominal && machineNominal
+                ? { target: machineNominal.target, label: machineNominal.target }
+                : undefined
             );
           }
-          if (stepIndex === -1) onNominalSuccess(role, bucket); // nominal healthy → fresh episode + maybe recovery
+          // #1490: a fleet-nominal serve books on the fleet nominal's bucket —
+          // its refusal run is voided, its recovery verified, by the meter it drew on.
+          if (stepIndex === -1) onNominalSuccess(role, attemptBucket); // nominal healthy → fresh episode + maybe recovery
           else resetStepSuccess(role, stepIndex);
           // #274: the concrete model succeeded — clear the OWNING side too,
           // in the owner's vocabulary: the TARGET's bucket when the delegated
@@ -2445,7 +2697,7 @@ export async function createProxyServer(
           !walkDisabled &&
           rule != null &&
           rule.steps.length > 0 &&
-          !(bucket ?? "").startsWith(`${NATIVE_BUCKET}/`) &&
+          !(attemptBucket ?? "").startsWith(`${NATIVE_BUCKET}/`) &&
           // #412 (review ai-01 08/10, point 3): the native lane is excluded
           // ABOVE by its bucket prefix — but that predicate is a property of
           // `nominalBucketOfModel`, and a future bucketing change would reopen
@@ -2552,7 +2804,7 @@ export async function createProxyServer(
           // the PR body.)
           const walk = await resolveTransientStep(role, {
             bucketOf: concreteStepBucketOf,
-            nominalBucket: bucket ?? undefined,
+            nominalBucket: attemptBucket ?? undefined,
             machine: machineHeader,
           }).catch(() => null);
           if (walk && !concurrencyPatienceDisabled() && isAnnotatedConcurrencyRefusal(response) && walk.stepIndex === rule.steps.length - 1) {
@@ -2738,7 +2990,7 @@ export async function createProxyServer(
             if ("budgetRefused" in firstAttempt && firstAttempt.budgetRefused) {
               const budgetSkip = await resolveTransientStep(role, {
                 bucketOf: concreteStepBucketOf,
-                nominalBucket: bucket ?? undefined,
+                nominalBucket: attemptBucket ?? undefined,
                 afterStepIndex: walk.stepIndex,
                 machine: machineHeader,
               }).catch(() => null);
@@ -2756,7 +3008,7 @@ export async function createProxyServer(
             if ("unroutable" in firstAttempt && firstAttempt.unroutable) {
               const unroutableSkip = await resolveTransientStep(role, {
                 bucketOf: concreteStepBucketOf,
-                nominalBucket: bucket ?? undefined,
+                nominalBucket: attemptBucket ?? undefined,
                 afterStepIndex: walk.stepIndex,
                 machine: machineHeader,
               }).catch(() => null);
@@ -2802,7 +3054,7 @@ export async function createProxyServer(
             } else if (isConnectionWalkClass(firstFailure.status, firstFailure.errBody)) {
               const nextWalk = await resolveTransientStep(role, {
                 bucketOf: concreteStepBucketOf,
-                nominalBucket: bucket ?? undefined,
+                nominalBucket: attemptBucket ?? undefined,
                 afterStepIndex: walk.stepIndex,
                 machine: machineHeader,
               }).catch(() => null);
@@ -2937,7 +3189,10 @@ export async function createProxyServer(
         // cascade instead of surfacing a raw 429 (production 2026-08-20: the
         // disarm-probe window at each 10-min TTL raced two opus requests; the
         // loser died client-side with "API Error").
-        const verdict = onNominalRefusal(role, reason, response.headers.get("retry-after"), errBody, bucket);
+        // #1490: `attemptBucket` — a fleet nominal standing in for a machine's
+        // own walls ITS meter when it refuses (the wall is a fact about the meter
+        // that answered, and the cascade below then walks past both nominals).
+        const verdict = onNominalRefusal(role, reason, response.headers.get("retry-after"), errBody, attemptBucket);
         if (verdict.outcome === "burst") {
           // A short retry-after names a burst: surface it, the client ladder
           // absorbs it, the role never exiles for a 10-min TTL off a blip.
@@ -3397,7 +3652,9 @@ export async function createProxyServer(
       // would spend the FLEET's credential. No cascade on this route, so there
       // is no prior attempt to surface — it is always the labeled 401.
       if (isKeylessExempt(c.req.raw) && !(handler instanceof NativeHandler)) {
-        const lane = resolveNominalTarget(body.model).target;
+        // #1490: machine-aware — the lane an override machine's request would
+        // spend is its own nominal's.
+        const lane = resolveNominalTarget(body.model, undefined, c.req.header("x-claudish-machine")).target;
         logStderr(
           `[ProxyAuth] keyless request for ${body.model} resolves to a server-held credential (${lane}) — refused, zero upstream fetch (count_tokens)`
         );

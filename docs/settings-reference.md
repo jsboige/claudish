@@ -115,6 +115,7 @@ Claudish automatically loads `.env` from the current working directory at startu
 | `CLAUDISH_MODEL_HAIKU` | Override model for Haiku role | none |
 | `CLAUDISH_MODEL_FABLE` | Override model for Fable role | none |
 | `CLAUDISH_MODEL_SUBAGENT` | Override model for sub-agents | none |
+| `CLAUDISH_MACHINE_NOMINAL` | Per-machine role **nominal** — `<role>@<machine>=<target>`, comma-separated. That machine's requests resolve here first, then the fleet nominal, then the cascade. A routing choice, **not an arm**; unset/empty is inert. Read at startup (§7.7) | none |
 | `CLAUDISH_SUMMARIZE_TOOLS` | Summarize tool descriptions (`true` or `1` to enable) | false |
 | `CLAUDISH_TELEMETRY` | Override telemetry (`0`, `false`, or `off` to disable) | from config |
 | `CLAUDISH_ACTIVE_MODEL_NAME` | (Internal) Set by Claudish to display model name in status line | auto |
@@ -680,6 +681,36 @@ Semantics (resolved in `handlers/shared/inbound-keys.ts`):
 Validation doctrine (same as `customEndpoints`): an entry failing validation — missing/empty key, unresolvable `${VAR}`, empty `allowModels`, a key value equal to a full-access proxy key or duplicated across entries — is **skipped with one stderr warning, never a crash**. Inert with no `inboundKeys` config: zero behavior change. An entry may also carry a `maxConcurrency` (#406) capping that key's concurrent in-flight requests: acquired at authentication, released on the response lifecycle (immediately for a non-SSE response, on stream close/cancel for SSE); at the cap the refusal is a labeled `429` whose wording deliberately never arms `isQuotaExhaustion`. An unreadable cap (`0`, negative, non-integer, `null`) **skips the entry** — never "unlimited".
 
 Requires a proxy restart to take effect (config read once per proxy lifetime — same lifecycle as `customEndpoints`).
+
+---
+
+## 7.7 Per-Machine Nominal (#1490)
+
+`CLAUDISH_MACHINE_NOMINAL` gives ONE machine its own **nominal** for a role, on a shared proxy (typically the hub), without an arm and without touching the role's fleet resolution:
+
+```bash
+CLAUDISH_MACHINE_NOMINAL=sonnet@myia-po-2025=cx@gpt-6.1-terra
+```
+
+Comma-separated pieces, each `<role>@<machine>=<target>`; role is one of `opus|sonnet|haiku|fable` (case-insensitive), target any spec `getHandlerForRequest` accepts (`provider@model` included, so `@` is legal inside the target).
+
+Resolution for a request of that role carrying `X-Claudish-Machine: <machine>` (no header → never matches; header value is trimmed and lower-cased):
+
+1. the machine's override target (served as the nominal — **not announced**);
+2. the fleet nominal (`modelMap[role]` / `--model`, announcement rules as before) when the override's bucket is walled;
+3. the role's cascade `CLAUDISH_FAILOVER_<ROLE>` when an arm holds or both buckets are walled.
+
+Rules:
+
+- **Not an arm.** Nothing is armed by configuring it, and an explicit `CLAUDISH_FAILOVER_ACTIVE` (role-wide or `role@machine`) still wins over the override: while an arm holds, the cascade serves and the override is not offered.
+- **The fleet nominal IS a failover** — when it serves in place of an exhausted override it is announced like any substitution (`the fleet \`sonnet\` nominal …, in place of this machine's own nominal X`), and its wall is counted on its OWN bucket (#275), so a fleet-metric wall never diverts the override machine.
+- **Phase is derived from walls, re-read every attempt**: when the override's bucket wall lifts, the machine returns to its own nominal by itself — no gesture, no timer.
+- **Malformed piece / unknown role → one stderr warning and the piece is skipped** (`[Nominal] Ignoring malformed CLAUDISH_MACHINE_NOMINAL piece …`); the others still apply. One `[Nominal] machine override <role>@<machine> = <target>` line per accepted piece at startup.
+- **An unroutable override is skipped, not fatal** (#769 class): one `[Nominal] SKIP machine override …` line, and that machine is served by the fleet nominal (announced) for the request.
+- Order of precedence with the other mechanisms: a scoped inbound key's explicit pin (#1427) and an alias-only explicit `provider@model` (#1150 b) are untouched — the override applies to a role request, not to a model the client named as a model.
+- Read at proxy **startup** (like every failover knob): a flip needs a recreate (#310). Compose passes it through (`CLAUDISH_MACHINE_NOMINAL=${CLAUDISH_MACHINE_NOMINAL:-}`).
+
+Narrative, design and measurements: `docs/reference/budget-failover.md` §Per-machine nominal (#1490).
 
 ---
 
