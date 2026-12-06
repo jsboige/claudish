@@ -3533,6 +3533,44 @@ function Resolve-SevenZipPath {
     return [pscustomobject]@{ Path = ''; Source = 'none'; Tried = @($tried); ExplicitMissing = $explicitMissing }
 }
 
+# --- pack preset (#1403) ------------------------------------------------------
+# The day preset (-mx=9 -md=32m -mfb=273 -mmt=8) was sized for a 30 GB day and
+# spends the same per-byte effort on a 35 MB set. Which METHOD switches a pack
+# gets is decided HERE, by numbers only, so the choice is pinnable and the
+# script stays glue.
+
+function Get-CapturePackPreset {
+    <#
+        The 7z METHOD switches of one pack, chosen by the RAW size of the set
+        being packed - never by the archive's size: an append of 35 MB to a
+        664 MB canonical is a 35 MB pack.
+
+        Contract:
+          - SmallSetMaxMB = 0: off. Every pack takes the day preset, which is
+            the behaviour before #1403.
+          - RawBytes <= SmallSetMaxMB * 1MB: the small preset. The boundary is
+            the small preset's.
+          - anything larger: the day preset, unchanged.
+          - a negative argument is a caller bug and throws (the script normalises
+            its own parameter before calling).
+        The switches are returned, never applied: the caller builds the argv, so
+        the journal's PROGRESS line keeps printing the whole command.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][long]$RawBytes,
+        [Parameter(Mandatory = $true)][int]$SmallSetMaxMB
+    )
+    if ($SmallSetMaxMB -lt 0) { throw ("SmallSetMaxMB must be 0 (off) or positive; got {0}" -f $SmallSetMaxMB) }
+    if ($RawBytes -lt 0) { throw ("RawBytes must be 0 or positive; got {0}" -f $RawBytes) }
+    $day   = @('-m0=lzma2', '-mx=9', '-md=32m', '-mfb=273', '-mmt=8')
+    $small = @('-m0=lzma2', '-mx=3', '-md=8m', '-mfb=64', '-mmt=1')
+    $isSmall = ($SmallSetMaxMB -gt 0 -and $RawBytes -le ([long]$SmallSetMaxMB * 1MB))
+    return [pscustomobject]@{
+        Name     = $(if ($isSmall) { 'small' } else { 'day' })
+        Switches = $(if ($isSmall) { $small } else { $day })
+    }
+}
+
 #region failover-events collector (#347, pure logic)
 # Companion of the docker-events block above, for the proxy's own [Failover]
 # log lines (ARMED / DISARMED / walled / failed / DWELL / CLOSED / RECOVERED).
@@ -4349,6 +4387,7 @@ Export-ModuleMember -Function @(
     'Select-ShaRotation'
     'Get-SevenZipCandidates'
     'Resolve-SevenZipPath'
+    'Get-CapturePackPreset'
     'Invoke-GitBounded'
     'ConvertFrom-DockerEventLine'
     'Get-DockerEventFingerprint'
