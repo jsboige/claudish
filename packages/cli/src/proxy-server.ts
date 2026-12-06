@@ -2923,6 +2923,24 @@ export async function createProxyServer(
                   };
                 }
                 if (targetResp.ok) {
+                  // #1515: this request WAS substituted — the WALK served it —
+                  // and a substitution is announced (doctrine). The loop's own
+                  // record site sits below it; the walk mirrors it here so the
+                  // notice builders name the step that actually answered, and
+                  // the `walk` mark lets the stream gate announce a serve that
+                  // by #299 B's no-state contract left nothing armed. Role =
+                  // the client's, as everywhere: a post-jump walk records under
+                  // the role the client asked for, `via` naming the cascade
+                  // that served.
+                  recordServedStepForNotices(
+                    c,
+                    clientRole ?? walkRole,
+                    target.step,
+                    target.stepIndex,
+                    cascadeRoleJumped ? walkRole : undefined,
+                    undefined,
+                    { walk: true }
+                  );
                   // The step proved itself — mirror the loop's success
                   // bookkeeping (a success resets a step's failure count; it
                   // never arms).

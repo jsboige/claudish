@@ -2795,6 +2795,12 @@ export interface ServedStepRecord {
    * is walled, or this host cannot route it. stepIndex is -1 (a nominal-class
    * serve, never a cascade rung) and `step` carries the fleet target itself. */
   machineNominal?: { target: string; label: string };
+  /** #1515: served by the #299-B one-shot OVERLOAD WALK — a substitution that
+   * by contract writes NO state (no arm, mark, wall or pin). The stream-notice
+   * gate keys on `isFailoverActive`, so such a serve would stay silent even
+   * with a record; only a `walk` record opens that gate while nothing is
+   * armed. Every other unarmed recorded step keeps the pre-#1515 silence. */
+  walk?: boolean;
 }
 
 /**
@@ -2820,7 +2826,11 @@ export function recordServedStepForNotices(
   /** #1490: the machine nominal this serve substitutes for (a -1 record of
    * its own: the fleet nominal is not a rung, and no other role's cascade is
    * involved, so `via` would misname it). */
-  machineNominal?: { target: string; label: string }
+  machineNominal?: { target: string; label: string },
+  /** #1515: this serve came from the #299-B one-shot overload walk. The record
+   * says so, which is what lets `consumeStreamNotice` announce a substitution
+   * that wrote no state — nothing else changes. */
+  opts?: { walk?: boolean }
 ): void {
   // No step, no via: the plain nominal produced this response. That is the
   // normal path of every unarmed request — nothing to announce, silent on
@@ -2843,7 +2853,14 @@ export function recordServedStepForNotices(
     );
     return;
   }
-  servedStepRecords.set(c, { role, step: step as FailoverStep, stepIndex, via, machineNominal });
+  servedStepRecords.set(c, {
+    role,
+    step: step as FailoverStep,
+    stepIndex,
+    via,
+    machineNominal,
+    ...(opts?.walk ? { walk: true } : {}),
+  });
 }
 
 /** Notice-side read: this request's served step, when it reports `role` (else undefined). */
@@ -3184,6 +3201,27 @@ export function buildServingNoteForRequest(
   return buildStreamNoticeText(role, step, stepIndex, configArmHolding(role, bucket), machineNominal);
 }
 
+/**
+ * #1515: the notice text for an ANONYMOUS header-only consumer. The header
+ * channel (#229, the OpenAI-compatible ingress) is per-response metadata, so a
+ * WALK-served request must announce itself even when the client sent no
+ * `metadata.user_id` — the measured incident's consumers (sk-agent class) send
+ * none, and `consumeStreamNotice`'s no-session skip would have silenced them
+ * again. The per-session dedup cannot apply without a session: the caller uses
+ * this ONLY where the notice rides a header, never the content, so nothing is
+ * appended to a conversation. Returns null unless the record is a walk record
+ * for `role` — every other shape stays as silent as before #1515.
+ */
+export function walkNoticeTextForAnonymous(
+  role: FailoverRole,
+  served?: ServedStepRecord,
+  bucket?: string
+): string | null {
+  const rec = served && served.role === role ? served : undefined;
+  if (!rec?.walk) return null;
+  return buildStreamNoticeText(role, rec.step, rec.stepIndex, configArmHolding(role, bucket), rec.machineNominal);
+}
+
 /** One-time stream notice for a RECOVERING role: the nominal is back. */
 function buildStreamRecoveryText(role: FailoverRole, st: RecoveryState): string {
   const roleLabel = role.charAt(0).toUpperCase() + role.slice(1);
@@ -3225,14 +3263,21 @@ export function consumeStreamNotice(
     return buildStreamRecoveryText(role, rec);
   }
 
-  // #1490: a fleet nominal standing in for a machine nominal is announced even
-  // with no wall anywhere — an override this host cannot route hands the turn
-  // to the fleet nominal the same way, and it is still a substitution.
-  if (!isFailoverActive(role, bucket) && !served?.machineNominal) return null;
   // #431 CR B1: prefer what actually served this request — same rationale as
   // buildFailoverNotice. The announced-depth dedup below then keys on the
   // SERVED depth, so a skip-induced depth change still announces once.
   const servedRec = served && served.role === role ? served : undefined;
+  // #1490: a fleet nominal standing in for a machine nominal is announced even
+  // with no wall anywhere — an override this host cannot route hands the turn
+  // to the fleet nominal the same way, and it is still a substitution.
+  // #1515: a WALK-served turn is a substitution by contract stateless — the
+  // #299-B walk writes no arm, so the gate below could never fire for it and
+  // the substitution went unannounced on both ingresses. Doctrine says every
+  // substitution is announced: the walk record is the licence, and the
+  // per-session/per-step dedup below keeps it to ONE notice per step (the
+  // banner-storm objection). A non-walk record with nothing armed keeps the
+  // pre-#1515 silence.
+  if (!isFailoverActive(role, bucket) && !served?.machineNominal && !servedRec?.walk) return null;
   const { step, stepIndex } = servedRec ?? resolveFailoverTarget(role, bucket);
   if (!step) return null;
   const key = roleBucketKey(role, bucket);

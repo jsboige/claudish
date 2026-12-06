@@ -21,11 +21,12 @@
  */
 
 import {
+  type FailoverRole,
+  type ServedStepRecord,
   appendFailoverNoticeToMessage,
   buildFailoverNotice,
   consumeStreamNotice,
-  type FailoverRole,
-  type ServedStepRecord,
+  walkNoticeTextForAnonymous,
 } from "../../fork/failover.js";
 import { isClientGoneResponse } from "./client-gone.js";
 
@@ -264,7 +265,14 @@ export async function applyFailoverNotices(
   // `remaining -= 1`); nothing is announced for an answer nobody received.
   if (isClientGoneResponse(response)) return response;
   if (wantsStreaming) {
-    const text = consumeStreamNotice(role, sessionKey, nominalBucket, served);
+    // #1515: the header channel is per-response metadata and needs no session
+    // — a WALK-served ANONYMOUS request (the OpenAI ingress, whose consumers
+    // send no `metadata.user_id`) must still say the model changed. The
+    // no-session skip stays for the in-content banner, where the per-session
+    // dedup is the only thing bounding the storm.
+    const text =
+      consumeStreamNotice(role, sessionKey, nominalBucket, served) ??
+      (!policy.inContent ? walkNoticeTextForAnonymous(role, served, nominalBucket) : null);
     if (!text) return response;
     if (!policy.inContent) {
       return responseWithNoticeHeader(response, text);

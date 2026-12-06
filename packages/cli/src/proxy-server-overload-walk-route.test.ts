@@ -316,6 +316,41 @@ async function postMessage(
   });
 }
 
+/** #1515: the OpenAI-compatible ingress — the notice rides the response
+ *  header there (#229), never the content. */
+async function postChat(model: string, stream = false): Promise<Response> {
+  return realFetch(`http://127.0.0.1:${PROXY_PORT}/v1/chat/completions`, {
+    method: "POST",
+    headers: { connection: "close", "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model,
+      max_tokens: 64,
+      stream,
+      messages: [{ role: "user", content: "say hi" }],
+    }),
+  });
+}
+
+/** #1515: a STREAMING `/v1/messages` turn of a named session — the banner
+ *  (block 0) path, which needs a session key to dedup per step. */
+async function postMessageStream(model: string, sessionId: string): Promise<Response> {
+  return realFetch(`http://127.0.0.1:${PROXY_PORT}/v1/messages`, {
+    method: "POST",
+    headers: {
+      connection: "close",
+      "Content-Type": "application/json",
+      "anthropic-version": "2023-06-01",
+    },
+    body: JSON.stringify({
+      model,
+      max_tokens: 64,
+      stream: true,
+      metadata: { user_id: JSON.stringify({ session_id: sessionId }) },
+      messages: [{ role: "user", content: "say hi" }],
+    }),
+  });
+}
+
 beforeEach(() => {
   calls = { nm: 0, s0: 0, s1: 0, native: 0 };
   failoverLog = [];
@@ -1287,6 +1322,74 @@ describe("#299 B — nominal transient overload walks the cascade once, zero fai
 //    are already today's behavior.
 // NOT proposed (issue #598): writing plan state on a transport failure, or
 // an unbounded walk — the one-advance bound and the W15 budget pin hold.
+// ── #1515 — the WALK substitutes the model, and says so ──────────────────────
+// Measured on ai-01 (06/12, 19:22Z, AUTONOMOUS sidecar): a client asked
+// `glm-5.3` and got `deepseek-flash` back with NO notice header and no banner.
+// The serve was the #299 B walk, which by contract writes no arm — so the
+// stream-notice gate (`isFailoverActive`) could never fire for it. Doctrine:
+// every substitution is announced. The walk now records the served step with a
+// `walk` mark, which is the one licence the gate honours while nothing is armed.
+describe("#1515 — a WALK-served turn is announced (header and banner), state unchanged", () => {
+  test("W38: OpenAI ingress, streamed — the walk-served response carries the notice header", async () => {
+    await spin();
+    resetWalk();
+    const r = await postChat("claude-sonnet-5", true);
+    expect(r.status).toBe(200);
+    await r.text(); // drain the SSE so the server can close
+    expect(calls.nm).toBe(1);
+    expect(calls.s0).toBe(1);
+    const raw = r.headers.get("x-claudish-failover-notice");
+    expect(raw).toBeTruthy();
+    const text = Buffer.from(raw!, "base64").toString("utf-8");
+    // Names the step that ACTUALLY served, not the nominal that refused.
+    expect(text).toContain("s0-ep@fake-s0");
+    // The announcement changes nothing in the failover state (#299 B).
+    expect(isFailoverActive("sonnet")).toBe(false);
+    expect(isBucketWalled(bucketOfNominal())).toBe(false);
+  }, 30_000);
+
+  test("W38 control: the walk does NOT serve (step 500) → original 529, no notice header", async () => {
+    await spin();
+    resetWalk();
+    endpointStatus.s0 = 500;
+    const r = await postChat("claude-sonnet-5", true);
+    expect(r.status).toBe(529);
+    await r.text();
+    expect(r.headers.get("x-claudish-failover-notice")).toBeNull();
+  }, 30_000);
+
+  test("W38b: the same turn NON-streamed (JSON) carries the header too", async () => {
+    await spin();
+    resetWalk();
+    const r = await postChat("claude-sonnet-5", false);
+    expect(r.status).toBe(200);
+    const body: any = await r.json();
+    expect(body.choices?.[0]?.message?.content ?? "").toContain("Hello from the cascade.");
+    const raw = r.headers.get("x-claudish-failover-notice");
+    expect(raw).toBeTruthy();
+    expect(Buffer.from(raw!, "base64").toString("utf-8")).toContain("s0-ep@fake-s0");
+    expect(isFailoverActive("sonnet")).toBe(false);
+  }, 30_000);
+
+  test("W39: /v1/messages, streamed — the banner rides block 0, once per session and step", async () => {
+    await spin();
+    resetWalk();
+    const r1 = await postMessageStream("claude-sonnet-5", "walk-notice-sess");
+    expect(r1.status).toBe(200);
+    const sse1 = await r1.text();
+    expect(sse1).toContain("[claudish]");
+    expect(sse1).toContain("s0-ep@fake-s0");
+    expect(calls.s0).toBe(1);
+    // The NEXT turn of the same session walks again but does not repeat it.
+    const r2 = await postMessageStream("claude-sonnet-5", "walk-notice-sess");
+    expect(r2.status).toBe(200);
+    const sse2 = await r2.text();
+    expect(sse2).not.toContain("[claudish]");
+    expect(calls.s0).toBe(2);
+    expect(isFailoverActive("sonnet")).toBe(false);
+  }, 30_000);
+});
+
 describe("#598 — a walk into a connection-dead step advances once (RED until the fix)", () => {
   test("W30: walk step 0 dies connection_error → step 1 serves in the SAME request", async () => {
     await spin();

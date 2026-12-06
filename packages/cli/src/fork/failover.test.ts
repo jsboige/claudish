@@ -54,6 +54,7 @@ import {
   NATIVE_BUCKET,
   recordServedStepForNotices,
   servedStepForNotices,
+  walkNoticeTextForAnonymous,
   aliasOnlyExplicitPin,
   isBucketWalled,
 } from "./failover.js";
@@ -3964,6 +3965,58 @@ describe("#681 — NOTICE-RECORD DROP is visible, the nominal path stays silent"
     expect(rec!.stepIndex).toBe(-1);
     // The read is keyed on the client's role: asking as sonnet finds nothing.
     expect(servedStepForNotices(ctx, "sonnet")).toBeUndefined();
+  });
+});
+
+// ── #1515 — a WALK-served substitution is announced while nothing is armed ────
+// The #299 B walk serves a turn and writes no arm, so `consumeStreamNotice`'s
+// `isFailoverActive` gate could never fire for it and the substitution reached
+// the client silently (measured on ai-01, 06/12 19:22Z). The walk's record
+// carries a `walk` mark — the ONE licence the gate honours while unarmed; every
+// other unarmed record keeps the pre-#1515 silence.
+describe("#1515 — the walk's own record is the licence the stream gate honours", () => {
+  const STEP: FailoverStep = { target: "ds@deepseek-flash", label: "deepseek-flash", direction: "degraded" };
+
+  beforeEach(() => {
+    initFailover({ CLAUDISH_FAILOVER_SONNET: "s0@x>s1@y", CLAUDISH_FAILOVER_AUTO: "1" } as NodeJS.ProcessEnv);
+  });
+
+  it("a walk record opens the gate while nothing is armed, and dedups per step", () => {
+    const ctx = {};
+    expect(isFailoverActive("sonnet")).toBe(false);
+    recordServedStepForNotices(ctx, "sonnet", STEP, 0, undefined, undefined, { walk: true });
+    const rec = servedStepForNotices(ctx, "sonnet");
+    expect(rec).toBeDefined();
+    expect(rec!.walk).toBe(true);
+    const first = consumeStreamNotice("sonnet", "walk-sess", undefined, rec);
+    expect(first).toContain("deepseek-flash");
+    // One notice per session and step — the banner-storm objection.
+    expect(consumeStreamNotice("sonnet", "walk-sess", undefined, rec)).toBeNull();
+  });
+
+  it("the same record WITHOUT the walk mark keeps the pre-#1515 silence", () => {
+    const ctx = {};
+    recordServedStepForNotices(ctx, "sonnet", STEP, 0);
+    const rec = servedStepForNotices(ctx, "sonnet");
+    expect(rec).toBeDefined();
+    expect(rec!.walk).toBeUndefined();
+    expect(consumeStreamNotice("sonnet", "plain-sess", undefined, rec)).toBeNull();
+  });
+
+  it("an ANONYMOUS header-only consumer is told — by a walk record, and only by one", () => {
+    // The OpenAI ingress's consumers send no metadata.user_id: the header
+    // channel must not depend on a session (the measured incident's shape).
+    const walkCtx = {};
+    recordServedStepForNotices(walkCtx, "sonnet", STEP, 0, undefined, undefined, { walk: true });
+    expect(walkNoticeTextForAnonymous("sonnet", servedStepForNotices(walkCtx, "sonnet"))).toContain(
+      "deepseek-flash"
+    );
+    // A plain record (no walk) — pre-#1515 silence, header included.
+    const plainCtx = {};
+    recordServedStepForNotices(plainCtx, "sonnet", STEP, 0);
+    expect(walkNoticeTextForAnonymous("sonnet", servedStepForNotices(plainCtx, "sonnet"))).toBeNull();
+    // No record at all — nothing to say.
+    expect(walkNoticeTextForAnonymous("sonnet", undefined)).toBeNull();
   });
 });
 
