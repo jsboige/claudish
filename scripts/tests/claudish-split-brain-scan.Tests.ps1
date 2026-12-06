@@ -809,6 +809,49 @@ Describe 'split-brain-scan' {
             $r.Out | Should -Not -Match 'SESSION-ROSTER INTRA-DIR'
             $r.Code | Should -Be 0
         }
+
+        It 'INTRA-DIR on a months-old pair is INFO (history), not WARN + FLAG (review 6205333469 point 2)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-old') -Force | Out-Null
+            $p = 'Cycle worker claudish (lane myia-po-2023:claudish) vieux'
+            New-CronTranscript (Join-Path $root 'ws-old\s1.jsonl') @(
+                (New-CronArmingLines ((Get-Date).ToUniversalTime().AddDays(-60).ToString('o')) 'call_00_uuu999' 'bbbbbb22' '7 */6 * * *' $p)
+                (New-CronArmingLines ((Get-Date).ToUniversalTime().AddDays(-60).AddHours(1).ToString('o')) 'call_00_vvv000' 'cccccc33' '7 */6 * * *' $p)
+            )
+            $r = Invoke-Scan $root
+            # intra-48h of EACH OTHER, but the whole group is 60 days old
+            $r.Out | Should -Match 'INFO SESSION-ROSTER INTRA-DIR \(history\)'
+            $r.Out | Should -Not -Match 'WARN SESSION-ROSTER INTRA-DIR'
+            $r.Out | Should -Not -Match 'FLAG\s+SESSION-ROSTER INTRA-DIR'
+            $r.Code | Should -Be 0
+        }
+
+        It 'DOUBLON on a months-old pair is INFO (history), not WARN + FLAG (review 6205333469 point 2)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-o1'), (Join-Path $root 'ws-o2') -Force | Out-Null
+            $t = (Get-Date).ToUniversalTime().AddDays(-45).ToString('o')
+            New-CronTranscript (Join-Path $root 'ws-o1\s.jsonl') @((New-CronLine $t '17 * * * *' '/coordinate-adjoint vieux main'))
+            New-CronTranscript (Join-Path $root 'ws-o2\s.jsonl') @((New-CronLine $t '33 * * * *' '/coordinate-adjoint vieux worktree'))
+            $r = Invoke-Scan $root
+            $r.Out | Should -Match 'INFO SESSION-ROSTER DOUBLON \(history\)'
+            $r.Out | Should -Not -Match 'WARN SESSION-ROSTER DOUBLON'
+            $r.Code | Should -Be 0
+        }
+
+        It 'rosters a prompt LONGER than 90 chars with no quote (review 6205333469 point 1)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-long-a'), (Join-Path $root 'ws-long-b') -Force | Out-Null
+            # 133 chars, no quote: the old pattern required the closing quote
+            # INSIDE the <=90 capture and skipped this arming without a word.
+            $p = 'Cycle worker claudish lane myia-po-2025:claudish deroule le skill worker puis rends compte au dashboard workspace sans interruption'
+            $t = (Get-Date).ToUniversalTime().AddHours(-1).ToString('o')
+            New-CronTranscript (Join-Path $root 'ws-long-a\s.jsonl') @((New-CronLine $t '7 */2 * * *' $p))
+            New-CronTranscript (Join-Path $root 'ws-long-b\s.jsonl') @((New-CronLine $t '7 */2 * * *' $p))
+            $r = Invoke-Scan $root
+            $r.Out | Should -Match 'roster: 2 distinct armings'   # anti-vacuous: both dirs seen, not skipped
+            $r.Out | Should -Match 'WARN SESSION-ROSTER DOUBLON: prompt-root lane myia-po-2025:claudish armed from 2 workspace dirs'
+            $r.Code | Should -Be 1
+        }
     }
 }
 

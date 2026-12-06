@@ -455,8 +455,8 @@ $deleted = @{}     # cron id -> timestamp of its latest "Cancelled job" trace
 # The arming is bound to its cron id through its tool_use id and the result
 # line of the same call. An arming that binds to nothing is still rostered
 # (DOUBLON and STALE never needed an id); it simply never counts for INTRA-DIR.
-$rosterPattern = '"id":"([0-9a-z]{6,16})","cron":"([^"]+)","prompt":"([^"]{0,90})"' +
-    '|"cron":"([^"]+)","prompt":"([^"]{0,90})"' +
+$rosterPattern = '"id":"([0-9a-z]{6,16})","cron":"([^"]+)","prompt":"([^"]{0,90})' +
+    '|"cron":"([^"]+)","prompt":"([^"]{0,90})' +
     '|"toolUseResult":\{"id":"([0-9a-z]{6,16})","humanSchedule"' +
     '|Cancelled job ([0-9a-z]{6,16})'
 if (Test-Path -LiteralPath $ProjectsRoot) {
@@ -464,10 +464,14 @@ if (Test-Path -LiteralPath $ProjectsRoot) {
         foreach ($f in (Get-ChildItem -LiteralPath $proj.FullName -Filter '*.jsonl' -File -ErrorAction SilentlyContinue)) {
             # Deliberately NOT bounded by the mtime window of section 1: an
             # arming months old is exactly what the STALE class must see. The
-            # prompt capture is capped at 90 chars and cut at the JSON
-            # terminator '","' (defensive: the regex excludes quotes, so the
-            # cut is a no-op on well-formed input) — the FULL prompt is never
-            # kept, never printed: it is instruction text, not schedule data.
+            # prompt capture is the first <=90 non-quote characters and does
+            # NOT require the JSON terminator: a prompt longer than 90 chars
+            # with no quote in that prefix would otherwise never match at all
+            # (measured on po-2025: 50.3 % of the cron/prompt pairs were
+            # invisible, the coordinator's own cron among them — review
+            # 6205333469). The cap and the defensive '","' cut below stay, so
+            # the FULL prompt is never kept, never printed: it is instruction
+            # text, not schedule data.
             $armed = @()
             $callToCron = @{}
             foreach ($mi in (Select-String -LiteralPath $f.FullName -Pattern $rosterPattern -AllMatches -ErrorAction SilentlyContinue)) {
@@ -597,6 +601,16 @@ foreach ($row in $rootRows) {
     $live = @($dirs.GetEnumerator() | Where-Object { ($row.NewestLast - $_.Value).TotalHours -le 48 } | Sort-Object Value -Descending)
     if ($live.Count -lt 2) { continue }
     $names = ($live | ForEach-Object { '{0} (last {1})' -f $_.Key, $_.Value.ToString('o') }) -join '; '
+    # The 48h window above is relative to the root's NEWEST arming; a group
+    # whose newest arming is itself months old is history, not a live double.
+    # Without this bound the pair fires WARN + FLAG on every run, forever —
+    # the permanent-false-positive shape this PR removes elsewhere (review
+    # 6205333469 point 2; measured: /coordinate-adjoint 06/10, /continue 22/08).
+    $ageHours = ([datetime]::UtcNow - $row.NewestLast).TotalHours
+    if ($ageHours -gt 48) {
+        Write-Output ('  INFO SESSION-ROSTER DOUBLON (history): prompt-root {0} armed from {1} workspace dirs, newest arming {2:N0}h ago (threshold 48h): {3}' -f $row.Root, $live.Count, $ageHours, $names)
+        continue
+    }
     $msg = 'SESSION-ROSTER DOUBLON: prompt-root {0} armed from {1} workspace dirs within 48h: {2}' -f $row.Root, $live.Count, $names
     Write-Output ('  WARN ' + $msg)
     $flags.Add($msg)
@@ -631,6 +645,14 @@ foreach ($ig in $intraGroups.Keys) {
     $live = @($cands | Where-Object { ($newest - $_.Last).TotalHours -le 48 } | Sort-Object Last -Descending)
     if ($live.Count -lt 2) { continue }
     $names = ($live | ForEach-Object { '{0} ({1}, last {2})' -f $_.CronId, $_.Cron, $_.Last.ToString('o') }) -join '; '
+    # Same now-bound as DOUBLON: the 48h above is relative to the group's
+    # newest arming, so a pair armed months ago (intra-48h of EACH OTHER)
+    # would otherwise WARN + FLAG on every run forever. History stays INFO.
+    $ageHours = ([datetime]::UtcNow - $newest).TotalHours
+    if ($ageHours -gt 48) {
+        Write-Output ('  INFO SESSION-ROSTER INTRA-DIR (history): prompt-root {0} armed as {1} distinct cron ids in ONE workspace dir, newest arming {2:N0}h ago (threshold 48h): {3}: {4}' -f $live[0].Root, $live.Count, $ageHours, $live[0].Ws, $names)
+        continue
+    }
     $msg = 'SESSION-ROSTER INTRA-DIR: prompt-root {0} armed as {1} distinct cron ids in ONE workspace dir within 48h: {2}: {3}' -f $live[0].Root, $live.Count, $live[0].Ws, $names
     Write-Output ('  WARN ' + $msg)
     $flags.Add($msg)
