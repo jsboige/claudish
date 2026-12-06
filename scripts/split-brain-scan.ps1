@@ -78,11 +78,18 @@
        2026-12-05 CoursIA shape). The cron id is read from the CronCreate
        result line, bound to the arming through the call's tool_use id (or
        from a session_cron_carry attachment); an id whose "Cancelled job"
-       trace is later than its last arming is retired, and so is a dated
-       one-shot whose fire time has passed (#1507 — a lane's successive
-       wake-ups are not a loop armed twice); a one-shot still due keeps
-       counting; an unbound arming is
-       rostered but never counted here.
+       trace is later than its last arming is retired, and so is a one-shot
+       that has already FIRED (#1507 — a lane's successive wake-ups are not a
+       loop armed twice). Its fire time is read from the scheduler's own
+       instant first (nextFireAt on the CronCreate result line, where the
+       result also says "recurring":false — the job is a one-shot by the
+       trace's word, whatever its expression), else from the expression's
+       literal minute/hour/day/month — read on the clock of the seat that
+       armed it, since a cron names LOCAL wall-clock minutes. A one-shot
+       still due keeps counting, a recurring job is never retired this way,
+       and an unbound arming is
+       rostered but never counted here. -AsOf freezes the clock all of this
+       is judged against.
        The roster says ARMED, never ALIVE: INTRA-DIR names candidates, the
        nominative check (CronList / CronDelete) stays with the carrying
        session. STALE — a prompt-root the CALLER declares alive (-AliveRoles)
@@ -103,7 +110,8 @@
 
   Exit codes: 0 = all three sources read, no flag · 1 = flags found ·
   2 = INCOMPLETE — a source was unreadable (ProjectsRoot absent, Win32_Process
-  query failed, Get-ScheduledTask failed), so its section is blind and "no
+  query failed, Get-ScheduledTask failed), or -AsOf was given and could not be
+  read, so its section is blind and "no
   flag" there is a non-verdict. 2 outranks 1: a cron wrapper must never
   mistake blindness for clean.
 
@@ -137,6 +145,16 @@
   many seconds. Default 3. A machine-wide co-birth count is ALSO printed
   unconditionally — raw visibility, no threshold.
 
+.PARAMETER AsOf
+  The SESSION-ROSTER's clock: an ISO 8601 instant (UTC, or carrying its
+  offset — one without an offset is read on this seat's clock) the roster
+  answers for, like the sibling roster's --as-of. Empty (default) = now. The
+  one-shot retirement and the 48h windows of DOUBLON and INTRA-DIR are judged
+  against it, so a pin can freeze them; the session, process and task
+  sections keep the real clock. An unreadable value is an input error (exit
+  2, INCOMPLETE): the roster then answers on the real clock and says so,
+  never a silent "now".
+
 .EXAMPLE
   pwsh -File scripts/split-brain-scan.ps1
   powershell -ExecutionPolicy Bypass -File scripts/split-brain-scan.ps1 -ActiveMinutes 120
@@ -148,7 +166,8 @@ param(
     [string]$ProjectsRoot = (Join-Path $env:USERPROFILE '.claude\projects'),
     [int]$BurstWindowSec = 3,
     [int]$StaleDays = 14,
-    [string[]]$AliveRoles = @()
+    [string[]]$AliveRoles = @(),
+    [string]$AsOf = ''
 )
 
 $ErrorActionPreference = 'Continue'
@@ -449,16 +468,36 @@ function Get-PromptFp([string]$prompt) {
 # wake-ups ("27 13 3 12 *"): each arming gets its own cron id, every one of
 # them shares the lane's prompt root, so INTRA-DIR counted them as a loop
 # armed twice — five ids on ai-01's seat, all already fired, and the
-# coordinator's CronList could only answer "nothing armed". The expression
-# alone tells a dated one-shot from a recurring loop: minute, hour,
-# day-of-month and month all literal. Such an arming is retired once its FIRE
-# TIME — anchored on the arming itself, since a cron carries no year — is at
-# or before $nowUtc: armed before the fire, scanned after it. A wildcard
-# month/day ("7 3 * * *" = every day at 03:07) is a recurring loop and is
-# never adjudicated here; an arming whose timestamp could not be parsed never
-# reaches the census on its own (the 48h window drops it), so it is not
-# special-cased.
-function Test-FiredOneShot([string]$expr, [datetime]$armedAt, [datetime]$nowUtc) {
+# coordinator's CronList could only answer "nothing armed". Such an arming
+# is retired once its FIRE TIME is at or before $nowUtc. Two sources, the
+# scheduler's first (review of ai-01 on #1511):
+#   1. $nextFireAt — the instant the scheduler itself announced for the job
+#      (nextFireAt on the CronCreate result line; measured 2026-12-06 on two
+#      seats). It is passed only for an arming whose result line also says
+#      "recurring":false, so the job is a one-shot by the trace's own word,
+#      whatever its expression looks like, and the scheduler's instant
+#      outranks any reading of that expression (it may shift a fire: the
+#      #1498 note in ops-scripts.md).
+#   2. the expression, when the trace carries no instant (a session_cron_carry
+#      attachment, an older client): minute, hour, day-of-month and month all
+#      literal name a dated one-shot, anchored on the arming itself since a
+#      cron carries no year. A cron expression names minutes on the CLOCK OF
+#      THE SEAT THAT ARMED IT — Claude Code reads one in local time (UTC+1
+#      here in winter) — so the candidate is built on that clock from the
+#      arming's own local date, then compared in UTC. The first cut built it
+#      as UTC: a one-shot fired 30 minutes earlier stayed "due" for an hour
+#      (the scan contradicting the roster #1507 exists to agree with), and
+#      west of Greenwich the reverse retires a wake-up before it fires. The
+#      SCANNING seat's clock is used: a corpus copied from a seat in another
+#      zone is read on the wrong clock.
+# A wildcard month/day ("7 3 * * *" = every day at 03:07) is a recurring
+# loop on the expression path and is never adjudicated there. An arming
+# with no readable timestamp cannot anchor a fire time and is never retired
+# here — an unknown fire time is information; a wrong one would retire a
+# wake-up that has not fired. (The 48h window drops it from the census.)
+function Test-FiredOneShot([string]$expr, [datetime]$armedAt, [datetime]$nowUtc, [datetime]$nextFireAt = [datetime]::MinValue, [System.TimeZoneInfo]$seatClock = [System.TimeZoneInfo]::Local) {
+    $nowU = $nowUtc.ToUniversalTime()
+    if ($nextFireAt.Ticks -gt [datetime]::MinValue.Ticks) { return ($nextFireAt.ToUniversalTime() -le $nowU) }
     $f = @((("" + $expr).Trim()) -split '\s+')
     if ($f.Count -ne 5) { return $false }
     $nums = @(0, 0, 0, 0)
@@ -469,11 +508,32 @@ function Test-FiredOneShot([string]$expr, [datetime]$armedAt, [datetime]$nowUtc)
     $mi = $nums[0]; $h = $nums[1]; $d = $nums[2]; $mo = $nums[3]
     if ($mi -gt 59 -or $h -gt 23 -or $d -lt 1 -or $d -gt 31 -or $mo -lt 1 -or $mo -gt 12) { return $false }
     $base = $armedAt.ToUniversalTime()
-    try { $cand = [datetime]::SpecifyKind([datetime]::new($base.Year, $mo, $d, $h, $mi, 0), [System.DateTimeKind]::Utc) } catch { return $false }
-    if ($cand -lt $base) {
-        try { $cand = [datetime]::SpecifyKind([datetime]::new(($base.Year + 1), $mo, $d, $h, $mi, 0), [System.DateTimeKind]::Utc) } catch { return $false }
+    if ($base.Ticks -le [datetime]::MinValue.Ticks) { return $false }
+    $armedLocal = [System.TimeZoneInfo]::ConvertTimeFromUtc($base, $seatClock)
+    try { $cand = [datetime]::new($armedLocal.Year, $mo, $d, $h, $mi, 0) } catch { return $false }
+    if ($cand -lt $armedLocal) {
+        try { $cand = [datetime]::new(($armedLocal.Year + 1), $mo, $d, $h, $mi, 0) } catch { return $false }
     }
-    return ($cand -le $nowUtc)
+    try { $candUtc = [System.TimeZoneInfo]::ConvertTimeToUtc($cand, $seatClock) } catch { return $false }
+    return ($candUtc -le $nowU)
+}
+
+# The fire instant the scheduler announced for a ONE-SHOT, read from the
+# CronCreate RESULT line at $at (the index of its "toolUseResult":{"id":
+# opening — the shape the roster pattern already requires). The result object
+# is flat and closed by its first "}", and the instant counts only when that
+# same object says "recurring":false: a RECURRING job's nextFireAt passes
+# all the time without the job being over. Absent, recurring, malformed or
+# out of range: [datetime]::MinValue — which Test-FiredOneShot never takes as
+# an instant, so the expression decides. nextFireAt is UTC epoch ms (a
+# fractional tail is tolerated: measured on live transcripts).
+function Get-OneShotFireAt([string]$line, [int]$at) {
+    $end = $line.IndexOf('}', $at)
+    if ($end -lt $at) { return [datetime]::MinValue }
+    $frag = $line.Substring($at, $end - $at)
+    if ($frag -notmatch '"recurring":false') { return [datetime]::MinValue }
+    if ($frag -notmatch '"nextFireAt":(\d{12,14})(?:\.\d+)?') { return [datetime]::MinValue }
+    try { return ([System.DateTimeOffset]::FromUnixTimeMilliseconds([long]$Matches[1])).UtcDateTime } catch { return [datetime]::MinValue }
 }
 
 # The capture of the LAST match of $pattern that sits BEFORE $index on $line:
@@ -503,8 +563,10 @@ $deleted = @{}     # cron id -> timestamp of its latest "Cancelled job" trace
 #            CronCreate result line, which also carries its "tool_use_id";
 #   DELETE   "Cancelled job <cron id>" — the CronDelete result.
 # The arming is bound to its cron id through its tool_use id and the result
-# line of the same call. An arming that binds to nothing is still rostered
-# (DOUBLON and STALE never needed an id); it simply never counts for INTRA-DIR.
+# line of the same call — and, on that result line, to the fire instant the
+# scheduler announced when the job is a one-shot (Get-OneShotFireAt above).
+# An arming that binds to nothing is still rostered (DOUBLON and STALE never
+# needed an id); it simply never counts for INTRA-DIR.
 $rosterPattern = '"id":"([0-9a-z]{6,16})","cron":"([^"]+)","prompt":"([^"]*)"' +
     '|"cron":"([^"]+)","prompt":"([^"]*)"' +
     '|"toolUseResult":\{"id":"([0-9a-z]{6,16})","humanSchedule"' +
@@ -535,7 +597,9 @@ if (Test-Path -LiteralPath $ProjectsRoot) {
                 foreach ($g in $mi.Matches) {
                     if ($g.Groups[6].Success) {
                         $callId = Get-NearestPrecedingId $mi.Line $g.Index '"tool_use_id":"(call_[^"]+)"'
-                        if ($callId) { $callToCron[$callId] = $g.Groups[6].Value }
+                        if ($callId) {
+                            $callToCron[$callId] = [pscustomobject]@{ CronId = $g.Groups[6].Value; NextFire = (Get-OneShotFireAt $mi.Line $g.Index) }
+                        }
                         continue
                     }
                     if ($g.Groups[7].Success) {
@@ -553,6 +617,9 @@ if (Test-Path -LiteralPath $ProjectsRoot) {
                         Cron   = $(if ($isCarry) { $g.Groups[2].Value } else { $g.Groups[4].Value })
                         Prompt = $(if ($isCarry) { $g.Groups[3].Value } else { $g.Groups[5].Value })
                         CronId = $(if ($isCarry) { $g.Groups[1].Value } else { $null })
+                        # the scheduler's fire instant for a one-shot, once
+                        # the arming is bound to its result line below
+                        NextFire = [datetime]::MinValue
                         TsRaw  = $tsRaw
                         Ts     = $ts
                     }
@@ -573,7 +640,10 @@ if (Test-Path -LiteralPath $ProjectsRoot) {
                 if (-not $pRoot) { continue }
                 if (-not $a.CronId) {
                     $callId = Get-NearestPrecedingId $a.Line $a.Index '"id":"(call_[^"]+)"'
-                    if ($callId -and $callToCron.ContainsKey($callId)) { $a.CronId = $callToCron[$callId] }
+                    if ($callId -and $callToCron.ContainsKey($callId)) {
+                        $a.CronId = $callToCron[$callId].CronId
+                        $a.NextFire = $callToCron[$callId].NextFire
+                    }
                 }
                 # the KEY carries a fingerprint of the WHOLE prompt: a 90-
                 # character prefix would merge two long prompts that share it
@@ -596,10 +666,16 @@ if (Test-Path -LiteralPath $ProjectsRoot) {
                     $ik = $proj.Name + '|' + $pRoot + '|' + $a.CronId
                     $ia = $idArmings[$ik]
                     if ($null -eq $ia) {
-                        $idArmings[$ik] = [pscustomobject]@{ Ws = $proj.Name; Root = $pRoot; CronId = $a.CronId; Cron = $a.Cron; LastRaw = $a.TsRaw; Last = $a.Ts }
-                    } elseif ($a.Ts -ge $ia.Last) {
-                        $ia.LastRaw = $a.TsRaw
-                        $ia.Last = $a.Ts
+                        $idArmings[$ik] = [pscustomobject]@{ Ws = $proj.Name; Root = $pRoot; CronId = $a.CronId; Cron = $a.Cron; LastRaw = $a.TsRaw; Last = $a.Ts; NextFire = $a.NextFire }
+                    } else {
+                        # the fire instant is a property of the cron id, not of
+                        # one line: a later CARRY of the same id carries none,
+                        # so a known instant is never overwritten by MinValue
+                        if ($a.NextFire.Ticks -gt [datetime]::MinValue.Ticks) { $ia.NextFire = $a.NextFire }
+                        if ($a.Ts -ge $ia.Last) {
+                            $ia.LastRaw = $a.TsRaw
+                            $ia.Last = $a.Ts
+                        }
                     }
                 }
             }
@@ -609,6 +685,25 @@ if (Test-Path -LiteralPath $ProjectsRoot) {
     # Section 1 already flagged the absent root as INCOMPLETE — its blindness
     # covers this section too; do not double-count the source.
     Write-Output "  (skipped — no ProjectsRoot; already flagged INCOMPLETE above)"
+}
+
+# The roster's clock. -AsOf fixes it (ISO 8601 instant): the one-shot
+# retirement and every 48h window below are judged against it, so a pin can
+# freeze them (the sibling roster's --as-of) — without it a pin's verdict
+# rides on the hour the suite runs. Empty = now. An unreadable value is an
+# input error, never a silent "now": the roster answers on the real clock and
+# the scan says so (exit 2, the non-verdict code). The value is not echoed.
+$scanNow = [datetime]::UtcNow
+$scanClock = 'now'
+if ($AsOf) {
+    $asOfUtc = [datetime]::MinValue
+    try { $asOfUtc = [datetime]::Parse('' + $AsOf, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() } catch { $asOfUtc = [datetime]::MinValue }
+    if ($asOfUtc.Ticks -le [datetime]::MinValue.Ticks) {
+        $incomplete.Add('-AsOf unreadable (the session roster answered on the real clock)')
+    } else {
+        $scanNow = $asOfUtc
+        $scanClock = '-AsOf'
+    }
 }
 
 # Per-root rollup: Dirs = distinct workspace dirs that ever armed the root,
@@ -662,7 +757,7 @@ foreach ($row in $rootRows) {
     # Without this bound the pair fires WARN + FLAG on every run, forever —
     # the permanent-false-positive shape this PR removes elsewhere (review
     # 6205333469 point 2; measured: /coordinate-adjoint 06/10, /continue 22/08).
-    $ageHours = ([datetime]::UtcNow - $row.NewestLast).TotalHours
+    $ageHours = ($scanNow - $row.NewestLast).TotalHours
     if ($ageHours -gt 48) {
         Write-Output ('  INFO SESSION-ROSTER DOUBLON (history): prompt-root {0} armed from {1} workspace dirs, newest arming {2:N0}h ago (threshold 48h): {3}' -f $row.Root, $live.Count, $ageHours, $names)
         continue
@@ -686,18 +781,20 @@ foreach ($row in $rootRows) {
 # cron id each time, all on one prompt root, and counting them as a double
 # armed loop costs the coordinator a CronList that can only answer "nothing
 # armed" (five such ids on ai-01's seat, all fired). Test-FiredOneShot above
-# decides it from the expression and the arming time; a one-shot still DUE
-# (fire time after the scan) keeps counting, and any wildcard month/day stays
-# a recurring loop. The roster says ARMED, never
+# decides it — from the scheduler's own fire instant when the result line
+# carries one, else from the expression read on the seat's clock; a one-shot
+# still DUE (fire time after the scan) keeps counting, a recurring job is
+# never retired, and any wildcard month/day stays
+# a recurring loop on the expression path. The roster says ARMED, never
 # ALIVE: a session that dies takes its crons with it and leaves no trace, so
 # the ids printed here are CANDIDATES and the nominative decision (CronList,
 # CronDelete) stays with the session that carries them. An arming whose cron
 # id could not be bound is not counted.
 $intraGroups = @{}
-$nowUtc = [datetime]::UtcNow
+$nowUtc = $scanNow
 foreach ($ia in $idArmings.Values) {
     if ($deleted.ContainsKey($ia.CronId) -and ($deleted[$ia.CronId] -ge $ia.Last)) { continue }
-    if (Test-FiredOneShot $ia.Cron $ia.Last $nowUtc) { continue }
+    if (Test-FiredOneShot $ia.Cron $ia.Last $nowUtc $ia.NextFire) { continue }
     $ig = $ia.Ws + '|' + $ia.Root
     if (-not $intraGroups.ContainsKey($ig)) { $intraGroups[$ig] = @() }
     $intraGroups[$ig] += $ia
@@ -713,7 +810,7 @@ foreach ($ig in $intraGroups.Keys) {
     # Same now-bound as DOUBLON: the 48h above is relative to the group's
     # newest arming, so a pair armed months ago (intra-48h of EACH OTHER)
     # would otherwise WARN + FLAG on every run forever. History stays INFO.
-    $ageHours = ([datetime]::UtcNow - $newest).TotalHours
+    $ageHours = ($scanNow - $newest).TotalHours
     if ($ageHours -gt 48) {
         Write-Output ('  INFO SESSION-ROSTER INTRA-DIR (history): prompt-root {0} armed as {1} distinct cron ids in ONE workspace dir, newest arming {2:N0}h ago (threshold 48h): {3}: {4}' -f $live[0].Root, $live.Count, $ageHours, $live[0].Ws, $names)
         continue
@@ -737,12 +834,12 @@ foreach ($role in @($AliveRoles)) {
         continue
     }
     $newest = ($entries | Sort-Object Last -Descending | Select-Object -First 1)
-    $ageDays = ([datetime]::UtcNow - $newest.Last).TotalDays
+    $ageDays = ($scanNow - $newest.Last).TotalDays
     if ($ageDays -gt $StaleDays) {
         Write-Output ('  INFO SESSION-ROSTER STALE: prompt-root {0} declared alive (-AliveRoles) but last arming {1} ({2:N0} days ago, threshold {3} days)' -f $r, $newest.LastRaw, $ageDays, $StaleDays)
     }
 }
-Write-Output ('  roster: {0} distinct armings | {1} workspace dirs | {2} prompt roots (stale threshold {3} days, alive roles declared: {4})' -f $roster.Count, @($roster.Values | Select-Object -ExpandProperty Ws -Unique).Count, $rootRows.Count, $StaleDays, @($AliveRoles).Count)
+Write-Output ('  roster: {0} distinct armings | {1} workspace dirs | {2} prompt roots (stale threshold {3} days, alive roles declared: {4}) | roster clock {5}' -f $roster.Count, @($roster.Values | Select-Object -ExpandProperty Ws -Unique).Count, $rootRows.Count, $StaleDays, @($AliveRoles).Count, ($scanNow.ToString('yyyy-MM-ddTHH:mm:ssZ') + ' (' + $scanClock + ')'))
 
 # ----------------------------------------------------------------- 5. verdict
 Write-Section "VERDICT"

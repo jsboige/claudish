@@ -40,9 +40,54 @@ BeforeAll {
         return (Join-Path $dir 'projects')
     }
 
-    function Invoke-Scan([string]$ProjectsRoot, [int]$ActiveMinutes = 30, [int]$StaleDays = 14, [string[]]$AliveRoles = @()) {
-        $out = & $script:ScanPath -ProjectsRoot $ProjectsRoot -ActiveMinutes $ActiveMinutes -StaleDays $StaleDays -AliveRoles $AliveRoles 2>&1 | Out-String
+    function Invoke-Scan([string]$ProjectsRoot, [int]$ActiveMinutes = 30, [int]$StaleDays = 14, [string[]]$AliveRoles = @(), [string]$AsOf = '') {
+        # -AsOf '' is the script's own default (the real clock), so passing it
+        # always is the same call the pins without a frozen clock always made.
+        $out = & $script:ScanPath -ProjectsRoot $ProjectsRoot -ActiveMinutes $ActiveMinutes -StaleDays $StaleDays -AliveRoles $AliveRoles -AsOf $AsOf 2>&1 | Out-String
         [pscustomobject]@{ Out = $out; Code = $LASTEXITCODE }
+    }
+
+    # An ISO instant read as the instant it names, Kind preserved (a bare
+    # [datetime] cast would hand back the LOCAL reading of a "...Z" string).
+    function New-Utc([string]$iso) {
+        [datetime]::Parse($iso, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+    }
+
+    # ONE function lifted out of the scanner, its text unmodified, so a pin
+    # can call it directly with an input the script never takes from a caller:
+    # a seat clock that is not this host's (review of ai-01 on #1511 did this
+    # by hand; the pin does it on every run).
+    function Get-ScanFunction([string]$Name) {
+        $tokens = $null; $errs = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($script:ScanPath, [ref]$tokens, [ref]$errs)
+        $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $Name }, $false)
+        if (-not $fn) { throw ("function " + $Name + " not found in the scanner") }
+        return $fn.Extent.Text
+    }
+
+    # A seat clock at a FIXED offset — UTC+1, Paris in winter. Built from the
+    # offset and not from a zone id: the pin must mean the same thing on a
+    # seat, on a UTC runner, under either interpreter.
+    function New-SeatClock([int]$offsetHours) {
+        $off = [TimeSpan]::FromHours($offsetHours)
+        [System.TimeZoneInfo]::CreateCustomTimeZone(('Seat' + $offsetHours), $off, ('Seat' + $offsetHours), ('Seat' + $offsetHours))
+    }
+
+    # A scan clock FROZEN on the seat's own clock: 14:01 local, eleven days
+    # back, handed to the scan as -AsOf. Anchored on LOCAL time because a cron
+    # expression names local minutes: the pins below build their expressions
+    # from the same local fields, so a pin means the same on a UTC runner and
+    # on a seat at any offset (a fixed UTC hour would put one of the instants
+    # on the wrong side of the seat's midnight somewhere on earth). Eleven
+    # days back: a scan that IGNORED -AsOf would read these groups as history,
+    # older than 48h on the real clock, and the WARN they ask for would never
+    # print — the 'roster clock … (-AsOf)' line is what says the clock was
+    # frozen. 14:01 local is outside the 02:00-03:00 window in which the
+    # fleet's clock (Paris) changes, and 14:01 - 61 min is the same local date.
+    function Get-FrozenScan {
+        $local = (Get-Date).Date.AddDays(-11).AddHours(14).AddMinutes(1)
+        $utc = $local.ToUniversalTime()
+        [pscustomobject]@{ Local = $local; Utc = $utc; Text = $utc.ToString("yyyy-MM-ddTHH:mm:ssZ") }
     }
 
     # One transcript line carrying exactly what the roster reads: a CronCreate
@@ -59,11 +104,41 @@ BeforeAll {
     # of the same pair — and the RESULT line, where "tool_use_id" and
     # toolUseResult.id ("humanSchedule") sit together. The pair alone carries
     # NO cron id: New-CronLine (above) is the id-less shape.
-    function New-CronArmingLines([string]$tsIso, [string]$callId, [string]$cronId, [string]$cron, [string]$prompt) {
+    function New-CronArmingLines([string]$tsIso, [string]$callId, [string]$cronId, [string]$cron, [string]$prompt, [long]$NextFireAtMs = 0) {
+        # -NextFireAtMs: the result line also carries the scheduler's next
+        # fire instant. On this seat 2026-12-06, of 167 live result objects
+        # 139 ended with it and 28 (the newer client) went on with
+        # "maxAgeMs" — the reader must not need the brace right after the
+        # number (see New-CronOneShotLines -MaxAgeMs).
+        $result = '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"' + $callId + '","content":"Scheduled recurring job ' + $cronId + ' (Every 6 hours at :07)."}]},"timestamp":"' + $tsIso + '","toolUseResult":{"id":"' + $cronId + '","humanSchedule":"Every 6 hours at :07","recurring":true,"durable":false'
+        if ($NextFireAtMs -gt 0) { $result += ',"nextFireAt":' + $NextFireAtMs.ToString([System.Globalization.CultureInfo]::InvariantCulture) }
         @(
             ('{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"' + $callId + '","name":"CronCreate","input":{"cron":"' + $cron + '","prompt":"' + $prompt + '"}}]},"wireToolInputs":{"' + $callId + '":{"cron":"' + $cron + '","prompt":"' + $prompt + '"}},"timestamp":"' + $tsIso + '"}'),
-            ('{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"' + $callId + '","content":"Scheduled recurring job ' + $cronId + ' (Every 6 hours at :07)."}]},"timestamp":"' + $tsIso + '","toolUseResult":{"id":"' + $cronId + '","humanSchedule":"Every 6 hours at :07","recurring":true,"durable":false}}')
+            ($result + '}}')
         )
+    }
+
+    # The REAL transcript lines of a ONE-SHOT arming (#1507/#1511), measured
+    # 2026-12-06 on two seats: the result text says "Scheduled one-shot task
+    # <id> (<expression>)", humanSchedule holds the raw expression, and the
+    # result object says "recurring":false and carries nextFireAt — the
+    # instant the scheduler itself announced, UTC epoch ms.
+    # -MaxAgeMs: one more key AFTER nextFireAt. Measured on the recurring
+    # result lines of the newer client (28 of 167, same seat, same day); no
+    # one-shot line of that client has been seen yet — the pin that passes it
+    # guards the reader against needing the brace, it does not claim the shape.
+    function New-CronOneShotLines([string]$tsIso, [string]$callId, [string]$cronId, [string]$cron, [string]$prompt, [long]$NextFireAtMs, [long]$MaxAgeMs = 0) {
+        $tail = ''
+        if ($MaxAgeMs -gt 0) { $tail = ',"maxAgeMs":' + $MaxAgeMs.ToString([System.Globalization.CultureInfo]::InvariantCulture) }
+        @(
+            ('{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"' + $callId + '","name":"CronCreate","input":{"cron":"' + $cron + '","prompt":"' + $prompt + '"}}]},"wireToolInputs":{"' + $callId + '":{"cron":"' + $cron + '","prompt":"' + $prompt + '"}},"timestamp":"' + $tsIso + '"}'),
+            ('{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"' + $callId + '","content":"Scheduled one-shot task ' + $cronId + ' (' + $cron + ')."}]},"timestamp":"' + $tsIso + '","toolUseResult":{"id":"' + $cronId + '","humanSchedule":"' + $cron + '","recurring":false,"durable":false,"nextFireAt":' + $NextFireAtMs.ToString([System.Globalization.CultureInfo]::InvariantCulture) + $tail + '}}')
+        )
+    }
+
+    # Epoch ms of an instant — what a result line's nextFireAt carries.
+    function Get-EpochMs([datetime]$at) {
+        ([System.DateTimeOffset]::new($at.ToUniversalTime())).ToUnixTimeMilliseconds()
     }
 
     # The session_cron_carry attachment (resume reinjection): the cron id sits
@@ -768,19 +843,216 @@ Describe 'split-brain-scan' {
 
         # A wildcard month/day is a RECURRING loop ("0 0 * * *" = every day at
         # midnight), never a dated one-shot: two ids for it stay the #1459
-        # shape. The clock is fixed at midnight so a mutant that reads a
-        # wildcard as "today" excludes the group at ANY run hour.
+        # shape. The clock is FROZEN (-AsOf, 02:10Z) over armings at 22:10Z
+        # the day before and 00:10Z (review of ai-01 on #1511). There a mutant
+        # that reads a wildcard as "today" (the scan's local date at midnight)
+        # judges the first arming fired and drops its id — from UTC-2, where it
+        # drops both, to UTC+14 — so the WARN goes and this pin goes red on it
+        # on every seat east of UTC-2 whatever the hour of the run (derived
+        # from the offsets of the two armings to local midnight; measured on
+        # UTC+1, see the mutant table of the PR). West of UTC-2 this pin alone
+        # lets it live: the direct-call pin below passes a UTC+1 seat clock
+        # and kills it everywhere. On the real clock — the armings were now-4h
+        # and now-2h when the pin was first written — the mutant died only
+        # between 00:00Z and 04:00Z and survived the rest of the day.
         It 'no one-shot exemption for a wildcard month/day (a daily loop stays INTRA-DIR)' {
             $root = New-ScanRoot
             New-Item -ItemType Directory (Join-Path $root 'ws-daily') -Force | Out-Null
             $p = 'Cycle CONTINUE lane myia-po-2025:coursia quotidien'
             New-CronTranscript (Join-Path $root 'ws-daily\s1.jsonl') @(
-                (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-4).ToString('o')) 'call_00_day111' 'd00dfeed' '0 0 * * *' $p)
-                (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-2).ToString('o')) 'call_00_day222' 'beefcafe' '0 0 * * *' $p)
+                (New-CronArmingLines '2026-12-05T22:10:00.0000000Z' 'call_00_day111' 'd00dfeed' '0 0 * * *' $p)
+                (New-CronArmingLines '2026-12-06T00:10:00.0000000Z' 'call_00_day222' 'beefcafe' '0 0 * * *' $p)
             )
-            $r = Invoke-Scan $root
+            $r = Invoke-Scan $root -AsOf '2026-12-06T02:10:00Z'
+            # anti-vacuous: the clock this pin froze is the one the roster used
+            $r.Out | Should -Match 'roster clock 2026-12-06T02:10:00Z \(-AsOf\)'
             $r.Out | Should -Match 'WARN SESSION-ROSTER INTRA-DIR: prompt-root lane myia-po-2025:coursia armed as 2 distinct cron ids'
             $r.Code | Should -Be 1
+        }
+
+        # #1511 (review of ai-01 on #1507) — THE CLOCK OF AN EXPRESSION. A cron
+        # names LOCAL wall-clock minutes; the first cut built the fire time in
+        # UTC, so on a UTC+1 seat a one-shot fired 30 minutes earlier was
+        # still "due" for an hour and this scan kept contradicting the roster
+        # #1507 exists to agree with. The pins below freeze the scan clock
+        # (Get-FrozenScan) and derive every expression from the seat's own
+        # local fields, the way a lane really arms one — the first cut's pins
+        # derived them from UTC fields, which is why its suite could not see
+        # the hour. "distinct armings" counts roster rows, keyed on
+        # dir | expression | prompt fingerprint: two ids on one expression are
+        # ONE row, so the count an anti-vacuous line asks for is not the
+        # number of ids.
+        It 'a one-shot fired 30 minutes ago on the SEAT clock leaves INTRA-DIR when the trace carries no instant (#1511)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-clock') -Force | Out-Null
+            $p = 'Cycle CONTINUE lane myia-ai-01:roo-extensions horloge'
+            $frozen = Get-FrozenScan
+            $asOf = $frozen.Utc
+            $fireLocal = $frozen.Local.AddMinutes(-30)
+            $e1 = '{0} {1} {2} {3} *' -f $fireLocal.Minute, $fireLocal.Hour, $fireLocal.Day, $fireLocal.Month
+            # the session_cron_carry shape: a cron id and a pair, no result
+            # line, so no fire instant — the expression alone decides
+            New-CronTranscript (Join-Path $root 'ws-clock\s1.jsonl') @(
+                (New-CronCarryLine ($asOf.AddMinutes(-61).ToString('o')) 'aaaa1111' $e1 $p)
+                (New-CronCarryLine ($asOf.AddHours(-5).ToString('o')) 'bbbb2222' '23 */2 * * *' $p)
+                (New-CronCarryLine ($asOf.AddHours(-3).ToString('o')) 'cccc3333' '23 */2 * * *' $p)
+            )
+            $r = Invoke-Scan $root -AsOf $frozen.Text
+            # anti-vacuous: the frozen clock is the one the roster used, and
+            # all three armings were read (one row per expression)
+            $r.Out | Should -Match ('roster clock ' + [regex]::Escape($frozen.Text) + ' \(-AsOf\)')
+            $r.Out | Should -Match 'roster: 2 distinct armings \| 1 workspace dirs'
+            # the WARN names the two ids of the REAL recurring loop, and only them
+            $r.Out | Should -Match 'WARN SESSION-ROSTER INTRA-DIR: prompt-root lane myia-ai-01:roo-extensions armed as 2 distinct cron ids in ONE workspace dir within 48h: ws-clock:'
+            $r.Out | Should -Match 'WARN SESSION-ROSTER INTRA-DIR:[^\r\n]*bbbb2222 \(23 \*/2 \* \* \*, last '
+            $r.Out | Should -Match 'WARN SESSION-ROSTER INTRA-DIR:[^\r\n]*cccc3333 \(23 \*/2 \* \* \*, last '
+            $r.Out | Should -Not -Match 'WARN SESSION-ROSTER INTRA-DIR:[^\r\n]*aaaa1111'
+            $r.Code | Should -Be 1
+        }
+
+        # The scheduler's own instant outranks the expression. The two are
+        # made to disagree on purpose — the real one-shot shape, its result
+        # line saying "recurring":false and carrying a nextFireAt 30 minutes
+        # before the scan, while the expression names 04:01 local three days
+        # later, ahead of the scan on the seat's own clock whatever its offset.
+        # The result object carries one key after nextFireAt (maxAgeMs): the
+        # reader must not need the closing brace right after the number.
+        It 'the scheduler''s own nextFireAt retires a one-shot the expression still calls due (#1511)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-fire') -Force | Out-Null
+            $p = 'Cycle CONTINUE lane myia-ai-01:roo-extensions instant'
+            $frozen = Get-FrozenScan
+            $asOf = $frozen.Utc
+            $aheadLocal = $frozen.Local.AddDays(3).AddHours(-10)
+            $e1 = '{0} {1} {2} {3} *' -f $aheadLocal.Minute, $aheadLocal.Hour, $aheadLocal.Day, $aheadLocal.Month
+            New-CronTranscript (Join-Path $root 'ws-fire\s1.jsonl') @(
+                (New-CronOneShotLines ($asOf.AddMinutes(-61).ToString('o')) 'call_00_fire11' 'dddd4444' $e1 $p (Get-EpochMs $asOf.AddMinutes(-30)) 2592000000)
+                (New-CronArmingLines ($asOf.AddHours(-5).ToString('o')) 'call_00_rec555' 'eeee5555' '23 */2 * * *' $p)
+                (New-CronArmingLines ($asOf.AddHours(-3).ToString('o')) 'call_00_rec666' 'ffff6666' '23 */2 * * *' $p)
+            )
+            $r = Invoke-Scan $root -AsOf $frozen.Text
+            # anti-vacuous: frozen clock; the one-shot was read — two roster
+            # rows means two expressions, its own and the recurring pair's —
+            # so it is absent from the WARN because it was RETIRED, not
+            # because it went unread
+            $r.Out | Should -Match ('roster clock ' + [regex]::Escape($frozen.Text) + ' \(-AsOf\)')
+            $r.Out | Should -Match 'roster: 2 distinct armings \| 1 workspace dirs'
+            $r.Out | Should -Match 'WARN SESSION-ROSTER INTRA-DIR: prompt-root lane myia-ai-01:roo-extensions armed as 2 distinct cron ids in ONE workspace dir within 48h: ws-fire:'
+            $r.Out | Should -Match 'WARN SESSION-ROSTER INTRA-DIR:[^\r\n]*eeee5555 \(23 \*/2 \* \* \*, last '
+            $r.Out | Should -Match 'WARN SESSION-ROSTER INTRA-DIR:[^\r\n]*ffff6666 \(23 \*/2 \* \* \*, last '
+            $r.Out | Should -Not -Match 'WARN SESSION-ROSTER INTRA-DIR:[^\r\n]*dddd4444'
+            $r.Code | Should -Be 1
+        }
+
+        # A RECURRING job's nextFireAt passes all the time without the job
+        # being over (a sleeping session, a late tick): the instant retires a
+        # one-shot only — "recurring":false on the same result line.
+        It 'a RECURRING job is never retired by a nextFireAt in the past (#1511)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-late') -Force | Out-Null
+            $p = 'Cycle CONTINUE lane myia-ai-01:roo-extensions tardif'
+            $frozen = Get-FrozenScan
+            $asOf = $frozen.Utc
+            New-CronTranscript (Join-Path $root 'ws-late\s1.jsonl') @(
+                (New-CronArmingLines ($asOf.AddHours(-5).ToString('o')) 'call_00_late777' '121212aa' '23 */2 * * *' $p (Get-EpochMs $asOf.AddMinutes(-30)))
+                (New-CronArmingLines ($asOf.AddHours(-3).ToString('o')) 'call_00_late888' '343434bb' '23 */2 * * *' $p (Get-EpochMs $asOf.AddMinutes(-20)))
+            )
+            $r = Invoke-Scan $root -AsOf $frozen.Text
+            # anti-vacuous: frozen clock; two ids, one expression = ONE roster row
+            $r.Out | Should -Match ('roster clock ' + [regex]::Escape($frozen.Text) + ' \(-AsOf\)')
+            $r.Out | Should -Match 'roster: 1 distinct armings \| 1 workspace dirs'
+            $r.Out | Should -Match 'WARN SESSION-ROSTER INTRA-DIR: prompt-root lane myia-ai-01:roo-extensions armed as 2 distinct cron ids in ONE workspace dir within 48h: ws-late:'
+            $r.Out | Should -Match 'WARN SESSION-ROSTER INTRA-DIR:[^\r\n]*121212aa \(23 \*/2 \* \* \*, last '
+            $r.Out | Should -Match 'WARN SESSION-ROSTER INTRA-DIR:[^\r\n]*343434bb \(23 \*/2 \* \* \*, last '
+            $r.Code | Should -Be 1
+        }
+
+        # The real one-shot shape binds its cron id: the id is read on the
+        # result line, where "toolUseResult":{"id":…,"humanSchedule" sit in
+        # that order, and carried back to the arming through the tool_use id.
+        # While its fire is still ahead the one-shot is an armed wake-up and
+        # counts like any other id — the pin above cannot tell "retired by the
+        # instant" from "never bound", this one can.
+        It 'a one-shot in the REAL result shape binds its cron id and counts while its fire is still ahead (#1511)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-bound') -Force | Out-Null
+            $p = 'Cycle CONTINUE lane myia-ai-01:roo-extensions lie'
+            $frozen = Get-FrozenScan
+            $asOf = $frozen.Utc
+            $dueLocal = $frozen.Local.AddMinutes(30)
+            $e1 = '{0} {1} {2} {3} *' -f $dueLocal.Minute, $dueLocal.Hour, $dueLocal.Day, $dueLocal.Month
+            New-CronTranscript (Join-Path $root 'ws-bound\s1.jsonl') @(
+                (New-CronOneShotLines ($asOf.AddMinutes(-61).ToString('o')) 'call_00_due333' '565656cc' $e1 $p (Get-EpochMs $asOf.AddMinutes(30)))
+                (New-CronArmingLines ($asOf.AddHours(-3).ToString('o')) 'call_00_rec444' '787878dd' '23 */2 * * *' $p)
+            )
+            $r = Invoke-Scan $root -AsOf $frozen.Text
+            $r.Out | Should -Match ('roster clock ' + [regex]::Escape($frozen.Text) + ' \(-AsOf\)')
+            $r.Out | Should -Match 'WARN SESSION-ROSTER INTRA-DIR: prompt-root lane myia-ai-01:roo-extensions armed as 2 distinct cron ids in ONE workspace dir within 48h: ws-bound:'
+            $r.Out | Should -Match ('WARN SESSION-ROSTER INTRA-DIR:[^\r\n]*565656cc \(' + [regex]::Escape($e1) + ', last ')
+            $r.Out | Should -Match 'WARN SESSION-ROSTER INTRA-DIR:[^\r\n]*787878dd \(23 \*/2 \* \* \*, last '
+            $r.Code | Should -Be 1
+        }
+
+        # The frozen clock is an INPUT: a value the scan cannot read is an
+        # error, never a quiet "now" — the roster answers on the real clock
+        # and the scan says which (exit 2, the non-verdict code).
+        It 'an unreadable -AsOf is an input error: INCOMPLETE, exit 2 — never a silent "now"' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-asof') -Force | Out-Null
+            New-CronTranscript (Join-Path $root 'ws-asof\s1.jsonl') @(
+                (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-3).ToString('o')) 'call_00_asof11' '0a0f0011' '7 */6 * * *' 'Cycle worker claudish (lane myia-po-2023:claudish) asof')
+            )
+            $r = Invoke-Scan $root -AsOf 'not-a-date'
+            $r.Out | Should -Match 'INCOMPLETE SOURCE  -AsOf unreadable \(the session roster answered on the real clock\)'
+            $r.Out | Should -Match 'roster: 1 distinct armings \| 1 workspace dirs'   # the roster still answered …
+            $r.Out | Should -Match 'roster clock \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \(now\)'   # … on the real clock, and names it
+            $r.Code | Should -Be 2
+        }
+
+        # The function itself, called with a seat clock that is NOT this
+        # host's — UTC+1, Paris in winter — so each verdict below means the
+        # same on a seat, on a UTC runner and under either interpreter. An
+        # end-to-end pin cannot tell UTC from local on a seat that sits on
+        # Greenwich: that is what the direct call is for.
+        It 'Test-FiredOneShot reads the expression on the seat clock: a fire 30 minutes ago is FIRED (UTC+1)' {
+            Invoke-Expression (Get-ScanFunction 'Test-FiredOneShot')
+            $clock = New-SeatClock 1
+            # armed 14:00 local (13:00Z) for 14:31 local = 13:31Z; scanned 15:01 local
+            (Test-FiredOneShot '31 14 6 12 *' (New-Utc '2026-12-06T13:00:00Z') (New-Utc '2026-12-06T14:01:00Z') ([datetime]::MinValue) $clock) | Should -Be $true
+        }
+
+        It 'Test-FiredOneShot: a time already passed when armed names NEXT YEAR — a wake-up still armed is not retired' {
+            Invoke-Expression (Get-ScanFunction 'Test-FiredOneShot')
+            $clock = New-SeatClock 1
+            # armed 14:10 local (13:10Z) for "45 13 6 12 *" = 13:45 local = 12:45Z,
+            # passed 25 minutes before the arming: its next occurrence is a
+            # year out. Read as UTC the candidate is 13:45Z, "fired" at 14:01Z
+            # — the opposite error, which retires a wake-up before it fires.
+            (Test-FiredOneShot '45 13 6 12 *' (New-Utc '2026-12-06T13:10:00Z') (New-Utc '2026-12-06T14:01:00Z') ([datetime]::MinValue) $clock) | Should -Be $false
+        }
+
+        It 'Test-FiredOneShot: the scheduler''s instant outranks the expression, both ways' {
+            Invoke-Expression (Get-ScanFunction 'Test-FiredOneShot')
+            $clock = New-SeatClock 1
+            $armed = New-Utc '2026-12-06T13:00:00Z'
+            $scan = New-Utc '2026-12-06T14:01:00Z'
+            # the expression says 16:01 (ahead); the trace says the fire was 13:31Z
+            (Test-FiredOneShot '1 16 6 12 *' $armed $scan (New-Utc '2026-12-06T13:31:00Z') $clock) | Should -Be $true
+            # the expression says 12:31 (passed); the trace says the fire is still ahead
+            (Test-FiredOneShot '31 12 6 12 *' $armed $scan (New-Utc '2026-12-06T14:31:00Z') $clock) | Should -Be $false
+        }
+
+        It 'Test-FiredOneShot: an arming with no readable time is never retired, and a wildcard is never adjudicated' {
+            Invoke-Expression (Get-ScanFunction 'Test-FiredOneShot')
+            $clock = New-SeatClock 1
+            $scan = New-Utc '2026-12-06T02:10:00Z'
+            # no timestamp to anchor a fire time on: an unknown is not a fire
+            (Test-FiredOneShot '0 0 6 12 *' ([datetime]::MinValue) $scan ([datetime]::MinValue) $clock) | Should -Be $false
+            # "every day at midnight", armed the evening before and after
+            # midnight: a mutant reading the wildcard as "today" (06/12 here)
+            # judges the first one fired
+            (Test-FiredOneShot '0 0 * * *' (New-Utc '2026-12-05T22:10:00Z') $scan ([datetime]::MinValue) $clock) | Should -Be $false
+            (Test-FiredOneShot '0 0 * * *' (New-Utc '2026-12-06T00:10:00Z') $scan ([datetime]::MinValue) $clock) | Should -Be $false
         }
 
         It 'no INTRA-DIR when the same cron id is re-armed and carried along (session restarts)' {
