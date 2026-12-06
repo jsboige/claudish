@@ -889,6 +889,35 @@ Describe 'split-brain-scan' {
             $r.Code | Should -Be 1
         }
 
+        # #1518 — THE 5th FIELD. "m h d mo 1" is a MONDAY recurrence, not a
+        # dated one-shot: its four literal fields are in the past, so the
+        # pre-#1518 check read it as FIRED and retired BOTH ids — a live
+        # weekly loop vanished from the census, and the coordinator's CronList
+        # then answered "nothing armed". The expression path no longer
+        # adjudicates such a cron, and the candidate says so by name instead of
+        # being silently read as a dated one-shot.
+        It 'a day-of-week cron is NOT read as a dated one-shot: it keeps counting and is reported NOT CLASSIFIED (#1518)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-dow') -Force | Out-Null
+            $p = 'Cycle CONTINUE lane myia-ai-01:roo-extensions hebdo'
+            $frozen = Get-FrozenScan
+            $fire1 = $frozen.Local.AddHours(-20)
+            $fire2 = $fire1.AddHours(6)
+            $e1 = '{0} {1} {2} {3} 1' -f $fire1.Minute, $fire1.Hour, $fire1.Day, $fire1.Month
+            $e2 = '{0} {1} {2} {3} 1' -f $fire2.Minute, $fire2.Hour, $fire2.Day, $fire2.Month
+            # the carry shape: no scheduler instant, the expression alone would decide
+            New-CronTranscript (Join-Path $root 'ws-dow\s1.jsonl') @(
+                (New-CronCarryLine ($frozen.Utc.AddHours(-23).ToString('o')) 'a1b2c3d4' $e1 $p)
+                (New-CronCarryLine ($frozen.Utc.AddHours(-17).ToString('o')) 'e5f6a7b8' $e2 $p)
+            )
+            $r = Invoke-Scan $root -AsOf $frozen.Text
+            $r.Out | Should -Match ('roster clock ' + [regex]::Escape($frozen.Text) + ' \(-AsOf\)')
+            $r.Out | Should -Match 'roster: 2 distinct armings \| 1 workspace dirs'   # anti-vacuous: both read
+            $r.Out | Should -Match 'WARN SESSION-ROSTER INTRA-DIR: prompt-root lane myia-ai-01:roo-extensions armed as 2 distinct cron ids'
+            $r.Out | Should -Match 'NOT CLASSIFIED: day-of-week field "1" is not "\*"'
+            $r.Code | Should -Be 1
+        }
+
         # #1511 (review of ai-01 on #1507) — THE CLOCK OF AN EXPRESSION. A cron
         # names LOCAL wall-clock minutes; the first cut built the fire time in
         # UTC, so on a UTC+1 seat a one-shot fired 30 minutes earlier was
@@ -1072,6 +1101,32 @@ Describe 'split-brain-scan' {
             # judges the first one fired
             (Test-FiredOneShot '0 0 * * *' (New-Utc '2026-12-05T22:10:00Z') $scan ([datetime]::MinValue) $clock) | Should -Be $false
             (Test-FiredOneShot '0 0 * * *' (New-Utc '2026-12-06T00:10:00Z') $scan ([datetime]::MinValue) $clock) | Should -Be $false
+        }
+
+        # #1518 — the 5th field, at the function's own boundary. The first
+        # four fields are literal and in the past, so the pre-#1518 reading
+        # called this FIRED; "0 9 * * 1" fires every Monday, so retiring it
+        # retires a live loop. The scheduler's instant is not an expression
+        # reading and still decides on its own.
+        It 'Test-FiredOneShot never adjudicates a non-"*" day-of-week field on the expression path (#1518)' {
+            Invoke-Expression (Get-ScanFunction 'Test-FiredOneShot')
+            $clock = New-SeatClock 1
+            (Test-FiredOneShot '31 13 6 12 1' (New-Utc '2026-11-01T12:00:00Z') (New-Utc '2026-12-06T14:01:00Z') ([datetime]::MinValue) $clock) | Should -Be $false
+            (Test-FiredOneShot '31 13 6 12 1' (New-Utc '2026-12-06T13:00:00Z') (New-Utc '2026-12-06T14:01:00Z') (New-Utc '2026-12-06T13:31:00Z') $clock) | Should -Be $true
+        }
+
+        # #1518 — the doc row must name the clock the CODE reads. #1511 wrote
+        # "the clock of the seat that armed it"; the code converts with
+        # TimeZoneInfo::Local, i.e. the seat RUNNING the scan, and its own
+        # comment says a corpus copied from another zone is read on the wrong
+        # clock. A reader trusting the row would look for the bug on the wrong
+        # machine.
+        It 'the traffic-analysis row names the clock the code reads: the seat running the scan (#1518)' {
+            $doc = Join-Path $PSScriptRoot '..\..\docs\reference\traffic-analysis.md'
+            (Test-Path -LiteralPath $doc) | Should -Be $true
+            $text = Get-Content -Raw -LiteralPath $doc
+            $text | Should -Match 'clock of the seat \*\*running the scan\*\*'
+            $text | Should -Not -Match 'clock of the seat that armed it'
         }
 
         It 'no INTRA-DIR when the same cron id is re-armed and carried along (session restarts)' {
