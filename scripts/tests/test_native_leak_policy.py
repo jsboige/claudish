@@ -816,6 +816,39 @@ def test_session_control_accepts_a_session_less_request_in_a_shared_bucket():
     assert "(no session):1" in ai, ai
 
 
+def test_review_five_corpora_are_a_valid_verdict():
+    """The five corpora of the review (po-2026, 06/12, measured on the first
+    head), replayed end to end: each carries a request without a session key,
+    and C2, C3, C4 put it in a bucket a session also touches. `main` answered
+    exit 0 on the five; the first head refused three of them."""
+    corpora = (
+        # C1 — session x3 in dir-a, session-less x1 in dir-b
+        ("C1", [(_SID_A, _cwd_text("dir-a"))] * 3 + [(None, _cwd_text("dir-b"))],
+         "lanes=dir-a:1s/3r dir-b:0s/1r"),
+        # C2 — session x3 in dir-a, session-less x1 ALSO in dir-a
+        ("C2", [(_SID_A, _cwd_text("dir-a"))] * 3 + [(None, _cwd_text("dir-a"))],
+         "lanes=dir-a:1s/4r"),
+        # C3 — session x2 without a preamble, session-less x1 (same bucket)
+        ("C3", [(_SID_A, "Tu es Hermes")] * 2 + [(None, "Tu es Hermes")],
+         "lanes=(non-cc):1s/3r"),
+        # C4 — session x2 in dir-a and 1 in (unparsed), session-less x1 in
+        # (unparsed)
+        ("C4", [(_SID_A, _cwd_text("dir-a"))] * 2
+               + [(_SID_A, _QUOTED_SOURCE), (None, _QUOTED_SOURCE)],
+         "lanes=dir-a:1s/2r (unparsed):0s/2r"),
+        # C5 — session x3 in dir-a, session-less x1 without a preamble
+        ("C5", [(_SID_A, _cwd_text("dir-a"))] * 3 + [(None, "Tu es Hermes")],
+         "lanes=dir-a:1s/3r (non-cc):0s/1r"),
+    )
+    for name, entries, row in corpora:
+        d = _build(entries, prefix=f"leak-{name.lower()}-")
+        code, out = _run(d, "--since", "2026-11-09T00")
+        assert code == 0, (name, out)
+        ai = _row(out, "myia-ai-01")
+        assert row in ai, (name, ai)
+        assert "(no session):1" in ai, (name, ai)
+
+
 def test_session_axis_dominant_is_the_most_requested_directory():
     """The PRIMARY rule of the dominant directory is held by a test (review
     po-2026, 06/12): most REQUESTS, the most recent one only on a tie.
