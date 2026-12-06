@@ -562,9 +562,51 @@ function logUpstreamNonOk(
  */
 export const HOPS_HEADER = "x-claudish-hops";
 
-export function parseHops(value: string | undefined | null): string[] {
+/**
+ * #1445 — the consumer's own credential, carried beside the cluster key.
+ *
+ * The relay authenticates the HOP with `x-proxy-key`; the credential that
+ * decides a scoped allowlist is the client's. `authorization` already travels
+ * verbatim, but this branch overwrites `x-proxy-key` with the cluster key and
+ * deletes `x-api-key` (a stale copy of the cluster key there would re-arm the
+ * hub's proxyKey→Anthropic swap). Rather than conditionally keeping either —
+ * which would need the relay to know every key the HUB accepts, including the
+ * previous one during a rotation — every client value that is not THIS relay's
+ * cluster key is re-homed into this dedicated header first, and the hub reads
+ * it for the scope decision only. An HTTP list: a client may hold two such
+ * values (one per header), and a chained relay merges into what arrived.
+ * Stripped before api.anthropic.com with every other `x-claudish-*` header
+ * (native-handler.ts), so a consumer secret never reaches a provider.
+ */
+export const CONSUMER_KEY_HEADER = "x-claudish-consumer-key";
+
+/** Split an HTTP list header into its trimmed, non-empty items. */
+function splitList(value: string | undefined | null): string[] {
   if (!value) return [];
   return value.split(",").map((s) => s.trim()).filter((s) => s.length > 0);
+}
+
+/**
+ * #1445 — the credentials carried in CONSUMER_KEY_HEADER, as the hub presents
+ * them to the scope decision. A key value is an opaque string and may itself
+ * contain a comma, so every contiguous run of list items is a candidate too:
+ * a comma-bearing key still authenticates after the hop, and is never dropped
+ * from the scope decision. (Only the relay writes a list here, joining with a
+ * bare comma — the shape this recovers.)
+ */
+export function parseConsumerKeys(value: string | undefined | null): string[] {
+  const items = splitList(value);
+  const candidates: string[] = [];
+  for (let i = 0; i < items.length; i++) {
+    for (let j = i + 1; j <= items.length; j++) {
+      candidates.push(items.slice(i, j).join(","));
+    }
+  }
+  return candidates;
+}
+
+export function parseHops(value: string | undefined | null): string[] {
+  return splitList(value);
 }
 
 /** Append `id` to the incoming hop list, preserving whatever arrived. */
@@ -639,6 +681,32 @@ export async function forwardToUpstream(
     // Anthropic key of its own, so the x-api-key swap path would 401. Executors
     // (glm/minimax) are unaffected — they carry no OAuth, and the gate still
     // passes on x-proxy-key. See memory proxy-key-custom-header-auth.
+    // #1445 — the client's OWN credential must not vanish with the two lines
+    // below. A consumer authenticating with a scoped inbound key reaches the
+    // hub as "fleet" unless the hub can still see that key, and the hub
+    // decides every scope (#1427's pin included) from it. Re-homed, not kept
+    // in place: a client value equal to a proxy key is exactly what the delete
+    // and the overwrite exist for, and the relay cannot know every key the hub
+    // accepts (the previous one during a rotation) — so no value it does not
+    // own is judged, and none is re-presented as x-api-key or x-proxy-key.
+    // BOTH headers: a scoped key presented in `x-proxy-key` is the shape a
+    // relay-configured consumer naturally sends (the fleet's own carrier), and
+    // overwriting it alone lost the scope on the same path the delete did.
+    // See CONSUMER_KEY_HEADER.
+    const carried: string[] = [];
+    for (const name of ["x-proxy-key", "x-api-key"]) {
+      const value = headers[name];
+      if (typeof value === "string" && value.length > 0 && value !== state.proxyKey) {
+        carried.push(value);
+      }
+    }
+    if (carried.length > 0) {
+      // A list, deduped, merged with whatever arrived in the carrier (a chained
+      // relay re-homes into it the same way).
+      headers[CONSUMER_KEY_HEADER] = [
+        ...new Set([...splitList(headers[CONSUMER_KEY_HEADER]), ...carried]),
+      ].join(",");
+    }
     delete headers["x-api-key"]; // a stale client x-api-key==proxyKey would re-arm the hub swap
     headers["x-proxy-key"] = state.proxyKey;
     // KEEP authorization — preserves the client OAuth for native passthrough.
