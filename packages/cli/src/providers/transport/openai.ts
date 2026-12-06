@@ -224,6 +224,15 @@ export class OpenAIProviderTransport implements ProviderTransport {
           // drains the source and frees the slot too; one that never arrives
           // costs the read's deadline (2 s, #1510), never the ceiling.
           releaseHeldSlot(response);
+          // #1519 — giving the slot back is not closing the answer: the body of
+          // this discarded 429 would stay open on the provider's socket until
+          // the provider ended it. Cancel it: the bounded read above cancelled
+          // its own clone branch at its deadline, so this one closes the tee
+          // and the cancel reaches the upstream source. `void` + `catch`: the
+          // ladder is about to sleep, and a cancel rejection must never escape
+          // into the retry path. A response RETURNED to the caller (the two
+          // short-circuits above) is never touched.
+          void response.body?.cancel().catch(() => {});
           lastResponse = response;
           const retryAfter = response.headers.get("Retry-After");
           let delayMs: number;
