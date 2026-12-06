@@ -233,9 +233,14 @@ def leak_policy(resps, req_index, opus_home, workers=16):
         # DERNIERE requete de la session dans chaque seau (le departage a
         # egalite du dossier dominant, #1452) ; `nosess` compte les corps
         # sans identifiant. Un corps illisible n'entre dans aucun (C.3).
+        # `nosess_dirs` compte les corps SANS identifiant par seau : sans
+        # lui, la jambe `dossier` du controle ne peut pas distinguer
+        # « une requete sans session dans ce seau » d'« un attribut ecrit
+        # sous le mauvais nom » (revue po-2026, 06/12).
         "sess": collections.Counter(),
         "sess_dirs": collections.defaultdict(collections.Counter),
-        "sess_rank": collections.defaultdict(dict), "nosess": 0})
+        "sess_rank": collections.defaultdict(dict), "nosess": 0,
+        "nosess_dirs": collections.Counter()})
     unp = {"nat": 0, "opus": 0}
     trunc = {"nat": 0, "opus": 0}
     corpus_start = min((c[0] for lst in req_index.values() for c in lst),
@@ -335,6 +340,7 @@ def leak_policy(resps, req_index, opus_home, workers=16):
         r["lanes"][lane_name] += 1
         if sess is None:
             r["nosess"] += 1
+            r["nosess_dirs"][lane_name] += 1
         else:
             r["sess"][sess] += 1
             r["sess_dirs"][sess][lane_name] += 1
@@ -420,19 +426,27 @@ def leak_policy(resps, req_index, opus_home, workers=16):
 def session_control_offenders(rows):
     """#1453 C.4 + #1452 AC5 — le controle de coherence de l'axe session.
 
-    Quatre legs, tous par machine, tous nourris de compteurs tenus
-    SEPAREMENT (le controle ne relit pas ce qu'il verifie) :
+    Quatre legs, tous par machine. Trois sont nourris de compteurs tenus
+    SEPAREMENT de ce qu'ils verifient ; le deuxieme relit la fonction qui
+    produit l'axe, et le dit :
 
     * `imputation` — requetes des sessions + `(no session)` + `(corps
       illisible)` egale la figure Opus (C.4, inchange) ;
-    * `partition` — la somme des appartenances seau->sessions vaut le
-      nombre de sessions distinctes, et leur union aussi : chaque session
-      apparait sous UN seul dossier (AC5) ;
+    * `partition` — RELIT `session_lanes(r)`, la fonction qui imprime
+      l'axe : il prouve que la structure rendue est une partition (chaque
+      session sous UN seul dossier, AC5), il n'est pas une lecture
+      independante de l'axe. Sa moitie `union` ne peut pas echouer tant
+      que `spread` tient (`out` est un dict cle par session) : elle est
+      tenue comme filet, pas comme mesure ;
     * `dossiers` — les attributs des sessions totalisent les requetes de
       session (un attribut perdu ou compte deux fois se voit) ;
-    * `dossier` — pour chaque seau, `sess_dirs` et le compteur de requetes
-      `lanes`, tenus separement, donnent le MEME compte : sans ce leg, un
-      attribut ecrit sous le mauvais nom passerait tous les totaux.
+    * `dossier` — pour chaque seau, `sess_dirs` + `nosess_dirs` (requetes
+      de session + requetes sans session, tenus separement) donnent le
+      MEME compte que `lanes` : sans ce leg, un attribut ecrit sous le
+      mauvais nom passerait tous les totaux. L'egalite est EXACTE et dans
+      les deux sens — une requete sans session dans un seau qu'une
+      session touche aussi n'est pas une incoherence (revue po-2026,
+      06/12 : la forme `<` laisse passer un attribut perdu).
 
     Rend [(machine, cause, figures)] ; vide = coherent. Un axe qui ne
     s'additionne pas ne se lit pas : l'appelant refuse le verdict (exit 3)
@@ -460,9 +474,15 @@ def session_control_offenders(rows):
         total = sum(seen.values())
         if total != sum(r["sess"].values()):
             bad.append((machine, "dossiers", (total, sum(r["sess"].values()))))
-        for name, n in seen.items():
-            if r["lanes"].get(name, 0) != n:
-                bad.append((machine, "dossier", (name, n, r["lanes"].get(name, 0))))
+        nosess_dirs = r.get("nosess_dirs") or collections.Counter()
+        # Les seaux que les sessions ou les corps sans session connaissent :
+        # `lanes` y doit porter le MEME compte. Un seau que personne ne
+        # revendique n'est pas juge ici (il n'existe pas sur un corpus
+        # reel : toute requete lisible est l'une ou l'autre).
+        for name in sorted(set(seen) | set(nosess_dirs)):
+            n, k, c = seen.get(name, 0), nosess_dirs.get(name, 0), r["lanes"].get(name, 0)
+            if c != n + k:
+                bad.append((machine, "dossier", (name, n, k, c)))
     return bad
 
 
@@ -484,9 +504,9 @@ def _session_refusal(offenders):
             out.append(f"VERDICT REFUSE : axe session — {m} : dossiers des sessions "
                        f"{a} requetes, requetes de session {b}")
         else:
-            name, a, b = fig
+            name, a, k, b = fig
             out.append(f"VERDICT REFUSE : axe session — {m} : seau {name!r} compte "
-                       f"{a} requetes cote sessions, {b} cote requetes")
+                       f"{a} requetes cote sessions + {k} sans session, {b} cote requetes")
     return "\n".join(out)
 
 
