@@ -1,25 +1,51 @@
 #!/usr/bin/env python3
-"""Pins for scripts/lane-cron-roster.py (#1480).
+"""Pins for scripts/lane-cron-roster.py (#1480, #1485).
 
-The roster journals a machine's crons from Claude Code transcripts. Three
-properties are worth more than its section list, and each has a named mutant:
+The roster journals a machine's crons from Claude Code transcripts. Some
+properties are worth more than its section list, and each has a named mutant,
+applied to a COPY of the reader:
 
-  * PRIVACY. The reader may run over every transcript of a seat, so a cron
-    PROMPT or a user text must never reach stdout, in text mode as in JSON.
-    Mutant A dumps every content block; the non-disclosure pin turns red.
-  * THE STRUCTURED ID. `toolUseResult.id` is the primary source: the text
+  * PRIVACY (A). The reader may run over every transcript of a seat, so a
+    cron PROMPT or a user text must never reach stdout, in text mode as in
+    JSON. Mutant A dumps every content block; the non-disclosure pin turns red.
+  * THE STRUCTURED ID (B). `toolUseResult.id` is the primary source: the text
     prints `Scheduled one-shot task <id>` for a one-shot and a
     `<tool_use_error>` for a failed delete (measured on the 2026-12-05
     corpus: 109 and 9 traces). Mutant B reads only the text; the id pin turns
     red on a fixture whose text and structured id disagree.
-  * LIVENESS. A `Cancelled job <id>` retires the arming; delete-then-re-arm is
-    the everyday gesture, not a split brain. Mutant C keeps a cancelled job
-    armed; the arm/delete/re-arm pin and the resolved-duplicate pin turn red.
+  * ARMED, NOT CANCELLED (C). A `Cancelled job <id>` retires the arming;
+    delete-then-re-arm is the everyday gesture, not a split brain. Mutant C
+    keeps a cancelled job armed; the arm/delete/re-arm pin and the
+    resolved-group pin turn red.
+  * A FIRED ONE-SHOT RETIRES (D, K; #1485). Due before `--as-of`, a one-shot
+    has fired by construction. Mutant D never retires it; mutant K reads the
+    day fields as AND where cron says EITHER.
+  * THE GROUP WINDOW (E, L, #1485). Same-expression armings older than the
+    window before `--as-of` are history, in no group. Mutant E ignores the
+    window; mutant L anchors it on the workspace's newest arming again.
+  * THE CLOCK OF AN EXPRESSION (M, N, O, #1498). An expression names minutes
+    on the clock of the seat that armed it: `--tz` pins fixed clocks, one
+    pin reads this host's. Mutant M reads a wall time as UTC; mutant N
+    projects the instant on UTC's wall.
+  * EXIT 1 IS FOR WHAT TO ACT ON (F, #1485). Sessions without a cron are
+    information. Mutant F counts them again.
+  * ARMED IS THE WORD (G, #1485). No `live` in the roster: the section is
+    named for what it measures. Mutant G writes `live` again.
+  * A REPLAYED RESULT COUNTS ONCE (H, #1485). Mutant H applies it again.
+  * THE UNPARSABLE NOTE IS A FLOOR (I, #1485). Lines without a cron needle
+    are never parsed, so the note cannot be a tally. Mutant I drops the words.
+  * A CRASH IS EXIT 2, NOT 1 (J, #1485). Mutant J removes the guard.
 
 Every fixture is synthetic, written under the directory each pin is given
 (pytest's `tmp_path`, a fresh temporary directory standalone). No transcript
 content of a real seat enters this file; the workspace labels are `lane-a`
 and `lane-b`.
+
+Every pinned roster is read at AS_OF, 2026-12-05T12:00:00Z, passed as
+`--as-of`. Without it the reader uses the wall clock, and a one-shot armed on
+05/12 for 06/12 04:00 would turn `fired` the moment the clock passed it: a
+pin that depended on today would go red on its own. One pin reads without it,
+on purpose.
 
 Run standalone (no pytest needed):
     python -I scripts/tests/test_lane_cron_roster.py
@@ -28,6 +54,7 @@ Or under pytest:
 """
 
 import hashlib
+import importlib.util
 import json
 import os
 import pathlib
@@ -35,6 +62,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timedelta, timezone
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _SCRIPT = pathlib.Path(os.path.join(_HERE, "..", "lane-cron-roster.py"))
@@ -125,14 +153,30 @@ def _write(path, lines):
     path.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
 
 
-def _run(args):
+AS_OF = "2026-12-05T12:00:00Z"
+
+
+def _module():
+    """The script under test as a module (one pin reads a function)."""
+    spec = importlib.util.spec_from_file_location(
+        "lane_cron_roster_under_test", _TARGET)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _run(args, as_of=AS_OF, tz="Z"):
+    # Every pin names its clock (`Z`) except the one whose subject is the
+    # host's own: a hand-computed fire time must not depend on the seat.
+    extra = (["--as-of", as_of] if as_of else []) + (
+        ["--tz", tz] if tz else [])
     return subprocess.run(
-        [sys.executable, "-I", str(_TARGET)] + [str(a) for a in args],
+        [sys.executable, "-I", str(_TARGET)] + extra + [str(a) for a in args],
         capture_output=True, encoding="utf-8", errors="replace")
 
 
-def _json(args):
-    done = _run(list(args) + ["--json"])
+def _json(args, as_of=AS_OF, tz="Z"):
+    done = _run(list(args) + ["--json"], as_of=as_of, tz=tz)
     assert done.returncode in (0, 1), (done.returncode, done.stderr)
     try:
         data = json.loads(done.stdout)
@@ -163,25 +207,25 @@ def _pin_arm_delete_rearm(root):
 
     done, data = _json(["--projects-dir", projects])
     ws = _workspace(data)
-    assert [c["id"] for c in ws["live"]] == ["cccc3333"], ws["live"]
-    assert ws["live"][0]["session"] == "s-1", ws["live"]
+    assert [c["id"] for c in ws["armed"]] == ["cccc3333"], ws["armed"]
+    assert ws["armed"][0]["session"] == "s-1", ws["armed"]
     assert [d["id"] for d in ws["deletions"]] == ["aaaa1111"], ws["deletions"]
-    assert ws["duplicates"] == [], ws["duplicates"]
+    assert ws["groups"] == [], ws["groups"]
     assert ws["sessions_without_cron"] == [], ws["sessions_without_cron"]
     assert data["anomalies"] == 0, data
     assert done.returncode == 0, done.returncode
 
     text = _run(["--projects-dir", projects])
     assert text.returncode == 0, text.returncode
-    assert ("  live    cccc3333  */15 * * * *  armed 2026-12-05T06:00:00Z"
+    assert ("  armed   cccc3333  */15 * * * *  armed 2026-12-05T06:00:00Z"
             "  session s-1") in text.stdout, text.stdout
     assert "  deleted aaaa1111  at 2026-12-05T05:00:00Z  session s-1" \
         in text.stdout, text.stdout
     assert "DUPLICATE" not in text.stdout, text.stdout
-    assert "NO-CRON" not in text.stdout, text.stdout
+    assert "  NO-CRON" not in text.stdout, text.stdout
 
 
-def _pin_duplicate_is_one_line_per_pair(root):
+def _pin_group_is_one_line_with_its_ids(root):
     projects = pathlib.Path(root) / "projects"
     expression = "11,41 * * * *"
     for index, cron_id in enumerate(("a1a1a1a1", "b2b2b2b2", "c3c3c3c3"), 1):
@@ -190,22 +234,29 @@ def _pin_duplicate_is_one_line_per_pair(root):
                     "2026-12-05T0%d:00:00Z" % index))
     done, data = _json(["--projects-dir", projects])
     ws = _workspace(data)
-    assert len(ws["live"]) == 3, ws["live"]
-    pairs = sorted(tuple(d["ids"]) for d in ws["duplicates"])
-    assert pairs == [("a1a1a1a1", "b2b2b2b2"), ("a1a1a1a1", "c3c3c3c3"),
-                     ("b2b2b2b2", "c3c3c3c3")], pairs
-    assert all(d["expression"] == expression for d in ws["duplicates"])
-    assert data["anomalies"] == 3, data
+    assert len(ws["armed"]) == 3, ws["armed"]
+    # Three armings of one expression inside 48 h are ONE group, oldest
+    # first -- not the three pairs n(n-1)/2 used to print.
+    assert len(ws["groups"]) == 1, ws["groups"]
+    group = ws["groups"][0]
+    assert group["expression"] == expression, group
+    assert [m["id"] for m in group["members"]] == [
+        "a1a1a1a1", "b2b2b2b2", "c3c3c3c3"], group
+    assert [m["session"] for m in group["members"]] == [
+        "s-1", "s-2", "s-3"], group
+    assert ws["armed_before_window"] == 0, ws["armed_before_window"]
+    assert data["anomalies"] == 1, data
     assert done.returncode == 1, done.returncode
 
+    # The roster's header names a GROUP too: a group is a LINE labelled so.
     text = _run(["--projects-dir", projects])
     assert text.returncode == 1, text.returncode
-    duplicate_lines = [line for line in text.stdout.splitlines()
-                       if "DUPLICATE" in line]
-    assert len(duplicate_lines) == 3, text.stdout
-    for a, b in pairs:
-        assert any(a in line and b in line for line in duplicate_lines), (
-            a, b, duplicate_lines)
+    group_lines = [line for line in text.stdout.splitlines()
+                   if line.startswith("  GROUP   ")]
+    assert len(group_lines) == 1, text.stdout
+    for cron_id in ("a1a1a1a1", "b2b2b2b2", "c3c3c3c3"):
+        assert cron_id in group_lines[0], (cron_id, group_lines)
+    assert "DUPLICATE" not in text.stdout, text.stdout
 
 
 def _pin_resolved_duplicate_retires(root):
@@ -218,14 +269,14 @@ def _pin_resolved_duplicate_retires(root):
            _arm("call_3", "bbbb2222", expression, "2026-12-05T04:10:00Z"))
     done, data = _json(["--projects-dir", projects])
     ws = _workspace(data)
-    assert [c["id"] for c in ws["live"]] == ["bbbb2222"], ws["live"]
-    assert ws["duplicates"] == [], ws["duplicates"]
-    # s-1 armed and deleted: it works and holds no live cron now. That is the
-    # fourth section of the roster, not a duplicate.
+    assert [c["id"] for c in ws["armed"]] == ["bbbb2222"], ws["armed"]
+    assert ws["groups"] == [], ws["groups"]
+    # s-1 armed and deleted: it works and holds no armed cron now. It is
+    # listed in the last section -- information, not an anomaly (#1485).
     assert [s["session"] for s in ws["sessions_without_cron"]] == ["s-1"], (
         ws["sessions_without_cron"])
-    assert data["anomalies"] == 1, data
-    assert done.returncode == 1, done.returncode
+    assert data["anomalies"] == 0, data
+    assert done.returncode == 0, done.returncode
 
 
 def _pin_session_without_cron(root):
@@ -255,10 +306,13 @@ def _pin_session_without_cron(root):
     assert sessions["s-quiet"]["assistant_messages"] == 0
     assert sessions["s-busy"]["assistant_messages"] == 2, sessions["s-busy"]
     assert sessions["s-tool"]["assistant_messages"] == 1, sessions["s-tool"]
-    assert data["anomalies"] == 3, data
-    assert done.returncode == 1, done.returncode
+    # Information, never an exit (#1485): on a real seat this section is the
+    # journal of every unscheduled session, and it made exit 1 the usual
+    # answer.
+    assert data["anomalies"] == 0, data
+    assert done.returncode == 0, done.returncode
     text = _run(["--projects-dir", projects])
-    assert text.returncode == 1, text.returncode
+    assert text.returncode == 0, text.returncode
     for stem in ("s-quiet", "s-busy", "s-tool"):
         assert "  NO-CRON %s  (" % stem in text.stdout, text.stdout
     for marker in (MARKER_QUEUE, MARKER_BASH_ARG, MARKER_BASH_RESULT):
@@ -281,7 +335,7 @@ def _pin_orphan_result_is_counted_not_applied(root):
     _write(projects / "lane-a" / "s-1.jsonl", lines)
     done, data = _json(["--projects-dir", projects])
     ws = _workspace(data)
-    assert [c["id"] for c in ws["live"]] == ["aaaa1111"], ws["live"]
+    assert [c["id"] for c in ws["armed"]] == ["aaaa1111"], ws["armed"]
     assert ws["deletions"] == [], ws["deletions"]
     assert ws["orphan_results"] == 2, ws["orphan_results"]
     assert data["anomalies"] == 0, data
@@ -297,16 +351,24 @@ def _pin_non_json_line_is_tolerated(root):
     lines.append('{"type": "assistant", "message": {"content": ['
                  '{"type": "tool_use", "name": "CronCreate"')
     lines += _cancel("call_2", "aaaa1111", "2026-12-05T05:00:00Z")
+    # Two more unreadable lines, with no cron needle: the reader never parses
+    # them, so the note's count cannot include them -- a floor, not a tally.
+    lines.append("not json at all")
+    lines.append("neither is this one")
     _write(projects / "lane-a" / "s-1.jsonl", lines)
     done, data = _json(["--projects-dir", projects])
     ws = _workspace(data)
     assert ws["bad_lines"] == 1, ws["bad_lines"]
-    assert ws["live"] == [], ws["live"]
+    assert ws["armed"] == [], ws["armed"]
     assert [d["id"] for d in ws["deletions"]] == ["aaaa1111"], ws["deletions"]
-    assert done.returncode == 1, done.returncode  # s-1 works, holds nothing
+    assert done.returncode == 0, done.returncode  # s-1 works, holds nothing
     text = _run(["--projects-dir", projects])
     assert "Traceback" not in text.stderr, text.stderr
-    assert "1 unparsable line(s)" in text.stdout, text.stdout
+    # The note says it is a floor (#1485): lines without a cron needle are
+    # skipped, so the count is the least it can be.
+    assert ("at least 1 unparsable line(s) read (lines without a cron "
+            "needle are not parsed)") in text.stdout, text.stdout
+    assert "\n  note: 1 unparsable" not in text.stdout, text.stdout
 
 
 def _pin_naive_timestamp_is_utc(root):
@@ -331,7 +393,7 @@ def _pin_naive_timestamp_is_utc(root):
     done, data = _json(["--projects-dir", projects])
     assert "Traceback" not in done.stderr, done.stderr
     ws = _workspace(data)
-    assert ws["live"] == [], ws["live"]
+    assert ws["armed"] == [], ws["armed"]
     assert [d["id"] for d in ws["deletions"]] == ["aaaa1111"], ws["deletions"]
     text = _run(["--projects-dir", projects])
     assert "Traceback" not in text.stderr, text.stderr
@@ -372,12 +434,12 @@ def _pin_structured_id_is_primary(root):
     ])
     done, data = _json(["--projects-dir", projects])
     ws = _workspace(data)
-    live = {c["id"]: c for c in ws["live"]}
-    assert set(live) == {"struct02", "oneshot3", "wired0004"}, live
-    assert live["struct02"]["expression"] == "27 */4 * * *", live["struct02"]
-    assert live["struct02"]["recurring"] is True, live["struct02"]
-    assert live["oneshot3"]["recurring"] is False, live["oneshot3"]
-    assert live["wired0004"]["expression"] == "7 */6 * * *", live["wired0004"]
+    armed = {c["id"]: c for c in ws["armed"]}
+    assert set(armed) == {"struct02", "oneshot3", "wired0004"}, armed
+    assert armed["struct02"]["expression"] == "27 */4 * * *", armed["struct02"]
+    assert armed["struct02"]["recurring"] is True, armed["struct02"]
+    assert armed["oneshot3"]["recurring"] is False, armed["oneshot3"]
+    assert armed["wired0004"]["expression"] == "7 */6 * * *", armed["wired0004"]
     assert "text0001" not in done.stdout, "the text id won over the field"
     assert MARKER_CRON_PROMPT not in done.stdout, done.stdout
     assert '"prompt"' not in done.stdout, done.stdout
@@ -393,14 +455,17 @@ def _pin_one_shot_is_not_paired(root):
                 recurring=False))
     done, data = _json(["--projects-dir", projects])
     ws = _workspace(data)
-    assert [c["id"] for c in ws["live"]] == ["aaaa1111", "bbbb2222"], (
-        ws["live"])
-    assert [c["recurring"] for c in ws["live"]] == [True, False], ws["live"]
-    assert ws["duplicates"] == [], ws["duplicates"]
+    assert [c["id"] for c in ws["armed"]] == ["aaaa1111", "bbbb2222"], (
+        ws["armed"])
+    assert [c["recurring"] for c in ws["armed"]] == [True, False], ws["armed"]
+    assert ws["groups"] == [], ws["groups"]
+    assert ws["fired"] == [], ws["fired"]
     assert data["anomalies"] == 0, data
     assert done.returncode == 0, done.returncode
     text = _run(["--projects-dir", projects])
-    assert text.stdout.count("(one-shot)") == 1, text.stdout
+    # Read at AS_OF (12:00Z): due the next day at 04:00, so still armed.
+    assert text.stdout.count("(one-shot, due 2026-12-06T04:00:00Z)") == 1, (
+        text.stdout)
     assert "bbbb2222  0 4 * * *" in text.stdout, text.stdout
 
 
@@ -413,8 +478,8 @@ def _pin_different_cadences_are_not_a_duplicate(root):
                 "2026-12-05T04:10:00Z"))
     done, data = _json(["--projects-dir", projects])
     ws = _workspace(data)
-    assert len(ws["live"]) == 2, ws["live"]
-    assert ws["duplicates"] == [], ws["duplicates"]
+    assert len(ws["armed"]) == 2, ws["armed"]
+    assert ws["groups"] == [], ws["groups"]
     assert data["anomalies"] == 0, data
     assert done.returncode == 0, done.returncode
 
@@ -463,7 +528,7 @@ def _pin_non_disclosure(root):
         assert marker not in text.stdout, (marker, text.stdout)
     # The control: the roster did read the arming, so an empty stdout cannot
     # make this pin green by accident.
-    assert "  live    feed0001  7 */6 * * *  armed 2026-12-05T04:00:00.100Z" \
+    assert "  armed   feed0001  7 */6 * * *  armed 2026-12-05T04:00:00.100Z" \
         in text.stdout, text.stdout
     assert text.returncode == 0, text.returncode
 
@@ -472,7 +537,7 @@ def _pin_non_disclosure(root):
         assert marker not in done.stdout, (marker, done.stdout)
         assert marker not in done.stderr, (marker, done.stderr)
     assert '"prompt"' not in done.stdout, done.stdout
-    assert [c["id"] for c in _workspace(data)["live"]] == ["feed0001"], data
+    assert [c["id"] for c in _workspace(data)["armed"]] == ["feed0001"], data
 
 
 def _pin_input_errors_exit_2(root):
@@ -502,7 +567,7 @@ def _pin_arguments_agree(root):
     _, explicit = _json(["--projects-dir", projects])
     labels = [ws["workspace"] for ws in explicit["workspaces"]]
     assert labels == ["lane-a", "lane-b"], labels
-    ids = [c["id"] for ws in explicit["workspaces"] for c in ws["live"]]
+    ids = [c["id"] for ws in explicit["workspaces"] for c in ws["armed"]]
     assert ids == ["aaaa1111", "bbbb2222"], ids
 
     # The projects root as a positional directory: the same roster.
@@ -513,7 +578,7 @@ def _pin_arguments_agree(root):
         _, single = _json(args)
         labels = [ws["workspace"] for ws in single["workspaces"]]
         assert labels == ["lane-a"], (args, labels)
-        ids = [c["id"] for c in single["workspaces"][0]["live"]]
+        ids = [c["id"] for c in single["workspaces"][0]["armed"]]
         assert ids == ["aaaa1111"], (args, ids)
 
 
@@ -527,7 +592,7 @@ def _pin_a_bracketed_folder_is_a_folder(root):
         done, data = _json(args)
         labels = [ws["workspace"] for ws in data["workspaces"]]
         assert labels == ["lane [a]"], (args, labels)
-        ids = [c["id"] for c in data["workspaces"][0]["live"]]
+        ids = [c["id"] for c in data["workspaces"][0]["armed"]]
         assert ids == ["aaaa1111"], (args, ids)
 
 
@@ -564,7 +629,7 @@ def _pin_compact_json_is_read(root):
     done, data = _json(["--projects-dir", projects])
     ws = _workspace(data)
     assert ws["transcripts"] == 1, ws["transcripts"]
-    assert ws["live"] == [], ws["live"]
+    assert ws["armed"] == [], ws["armed"]
     assert [d["id"] for d in ws["deletions"]] == ["75e40001"], ws["deletions"]
     assert ws["deletions"][0]["deleted_at"] == "2026-12-05T05:00:00.500Z", (
         ws["deletions"])
@@ -575,7 +640,7 @@ def _pin_compact_json_is_read(root):
     firing = ws["sessions_without_cron"][0]
     assert firing["queue_operations"] == 1, firing
     assert firing["assistant_messages"] == 2, firing
-    assert done.returncode == 1, done.returncode
+    assert done.returncode == 0, done.returncode  # no armed cron
 
 
 def _pin_text_and_json_agree(root):
@@ -589,12 +654,464 @@ def _pin_text_and_json_agree(root):
     assert text.returncode == done.returncode == 0, (
         text.returncode, done.returncode)
     ws = _workspace(data)
-    assert [c["id"] for c in ws["live"]] == ["cccc3333"], ws["live"]
-    assert "  live    cccc3333" in text.stdout, text.stdout
+    assert [c["id"] for c in ws["armed"]] == ["cccc3333"], ws["armed"]
+    assert "  armed   cccc3333" in text.stdout, text.stdout
     assert "  deleted aaaa1111" in text.stdout, text.stdout
     assert ("anomalies: %d" % data["anomalies"]) in text.stdout, text.stdout
     again = _run(["--projects-dir", projects])
     assert again.stdout == text.stdout, "the roster is not deterministic"
+
+
+def _pin_fired_one_shot_retires(root):
+    projects = pathlib.Path(root) / "projects"
+    _write(projects / "lane-a" / "s-1.jsonl",
+           # A recurring loop: the clock never retires it.
+           _arm("call_1", "aaaa1111", "23 */2 * * *", "2026-12-05T04:00:00Z")
+           # A one-shot armed on 28/09 at 10:00 for 17:37 that day.
+           + _arm("call_9", "9b9b0001", "37 17 28 9 *",
+                  "2026-09-28T10:00:00Z", recurring=False)
+           # A one-shot armed on 05/12 for 07/06/2027: not due at AS_OF.
+           + _arm("call_2", "d4d4d4d4", "30 14 7 6 *",
+                  "2026-12-05T05:00:00Z", recurring=False))
+    done, data = _json(["--projects-dir", projects])
+    ws = _workspace(data)
+    assert [c["id"] for c in ws["armed"]] == ["aaaa1111", "d4d4d4d4"], (
+        ws["armed"])
+    assert [c["id"] for c in ws["fired"]] == ["9b9b0001"], ws["fired"]
+    assert ws["fired"][0]["due_at"] == "2026-09-28T17:37:00Z", ws["fired"]
+    assert ws["fired"][0]["session"] == "s-1", ws["fired"]
+    assert ws["armed"][1]["due_at"] == "2027-06-07T14:30:00Z", ws["armed"]
+    assert ws["armed"][1]["recurring"] is False, ws["armed"]
+    # It fired: nobody deleted it, and a one-shot is not a loop.
+    assert ws["deletions"] == [], ws["deletions"]
+    assert ws["groups"] == [], ws["groups"]
+    assert data["anomalies"] == 0, data
+    assert done.returncode == 0, done.returncode
+    text = _run(["--projects-dir", projects])
+    assert ("  fired   9b9b0001  37 17 28 9 *  armed 2026-09-28T10:00:00Z"
+            "  session s-1  (one-shot, was due 2026-09-28T17:37:00Z)"
+            ) in text.stdout, text.stdout
+    assert ("  armed   d4d4d4d4  30 14 7 6 *  armed 2026-12-05T05:00:00Z"
+            "  session s-1  (one-shot, due 2027-06-07T14:30:00Z)"
+            ) in text.stdout, text.stdout
+    assert text.stdout.count("9b9b0001") == 1, text.stdout
+    assert "1 fired one-shot(s)" in text.stdout, text.stdout
+
+
+def _pin_fire_time_follows_the_expression(root):
+    projects = pathlib.Path(root) / "projects"
+    # (expression, armed at, due at). The due dates are read off a calendar
+    # by hand, so the reader's cron arithmetic is checked against something
+    # other than itself. The stamp is the result's, written after the call:
+    # the minute of the arming itself is never a fire time.
+    cases = (
+        ("37 17 28 9 *", "2026-09-28T10:00:00Z", "2026-09-28T17:37:00Z"),
+        ("0 4 * * *", "2026-12-05T04:10:00Z", "2026-12-06T04:00:00Z"),
+        ("*/15 * * * *", "2026-12-05T04:00:00.500Z", "2026-12-05T04:15:00Z"),
+        ("*/15 * * * *", "2026-12-05T04:00:00Z", "2026-12-05T04:15:00Z"),
+        ("20,40 8-10 * * *", "2026-12-05T08:30:00Z", "2026-12-05T08:40:00Z"),
+        # The 1st is a Tuesday; the first Monday is two days after a Saturday.
+        ("0 12 1 * mon", "2026-12-05T05:00:00Z", "2026-12-07T12:00:00Z"),
+        ("0 0 31 * *", "2026-12-05T05:00:00Z", "2026-12-31T00:00:00Z"),
+        ("0 9 * * 7", "2026-12-05T05:00:00Z", "2026-12-06T09:00:00Z"),
+        ("0 6 * * sat", "2026-12-05T05:00:00Z", "2026-12-05T06:00:00Z"),
+        ("30 14 7 6 *", "2026-12-05T05:00:00Z", "2027-06-07T14:30:00Z"),
+        ("0 0 1 jan *", "2026-12-05T05:00:00Z", "2027-01-01T00:00:00Z"),
+        ("0 0 29 2 *", "2026-12-05T05:00:00Z", "2028-02-29T00:00:00Z"),
+    )
+    lines = []
+    for index, (expression, armed_at, _) in enumerate(cases, 1):
+        lines += _arm("call_%d" % index, "ff%06d" % index, expression,
+                      armed_at, recurring=False)
+    _write(projects / "lane-a" / "s-1.jsonl", lines)
+    # Read in 2030: every one-shot above has fired, and its printed fire time
+    # is the date a calendar gives.
+    done, data = _json(["--projects-dir", projects], as_of="2030-01-01T00:00:00Z")
+    ws = _workspace(data)
+    assert ws["armed"] == [], ws["armed"]
+    fired = {c["id"]: c["due_at"] for c in ws["fired"]}
+    for index, (expression, armed_at, due_at) in enumerate(cases, 1):
+        assert fired["ff%06d" % index] == due_at, (expression, armed_at, fired)
+
+
+def _pin_expression_is_read_on_the_given_clock(root):
+    projects = pathlib.Path(root) / "projects"
+    # Armed on 31/12 at 12:00Z. The fire times below are read off a calendar
+    # in each clock, by hand; the reader must land on the same instant.
+    _write(projects / "lane-a" / "s-1.jsonl",
+           # 09:00 at -05:00 on 01/01 is 14:00Z the same day.
+           _arm("call_1", "c1000001", "0 9 1 1 *",
+                "2025-12-31T12:00:00Z", recurring=False)
+           # 23:30 at -05:00 on 31/12 is 04:30Z on 01/01: the date moves.
+           + _arm("call_2", "c1000002", "30 23 31 12 *",
+                  "2025-12-31T12:00:00Z", recurring=False))
+    # The row measured on a seat at UTC+1 (2026-12-06): armed for 13:27
+    # local, a one-shot fires at 12:27Z -- never at 13:27Z, where a UTC
+    # reading of the expression has it.
+    _write(projects / "lane-b" / "s-2.jsonl",
+           _arm("call_3", "c1000003", "27 13 3 12 *",
+                "2026-12-03T09:41:49Z", recurring=False))
+
+    done, data = _json([projects / "lane-a"],
+                       as_of="2026-01-01T04:00:00Z", tz="-05:00")
+    ws = _workspace(data, "lane-a")
+    assert {c["id"]: c["due_at"] for c in ws["armed"]} == {
+        "c1000001": "2026-01-01T14:00:00Z",
+        "c1000002": "2026-01-01T04:30:00Z"}, ws["armed"]
+    assert ws["fired"] == [], ws["fired"]
+    done, data = _json([projects / "lane-a"],
+                       as_of="2026-01-01T14:30:00Z", tz="-05:00")
+    ws = _workspace(data, "lane-a")
+    assert ws["armed"] == [], ws["armed"]
+    assert [c["id"] for c in ws["fired"]] == ["c1000002", "c1000001"], ws["fired"]
+    assert data["clock"] == "-05:00 (--tz)", data
+
+    # The arming instant is projected on the seat's clock too: armed at
+    # 12:30Z (07:30 at -05:00 on 01/01), 09:00 that day is still ahead.
+    _write(projects / "lane-c" / "s-3.jsonl",
+           _arm("call_4", "c1000004", "0 9 1 1 *",
+                "2026-01-01T12:30:00Z", recurring=False))
+    done, data = _json([projects / "lane-c"],
+                       as_of="2026-01-01T13:30:00Z", tz="-05:00")
+    ws = _workspace(data, "lane-c")
+    assert [c["id"] for c in ws["armed"]] == ["c1000004"], ws["armed"]
+    assert ws["armed"][0]["due_at"] == "2026-01-01T14:00:00Z", ws["armed"]
+    done, data = _json([projects / "lane-c"],
+                       as_of="2026-01-01T14:30:00Z", tz="-05:00")
+    assert [c["id"] for c in _workspace(data, "lane-c")["fired"]] == [
+        "c1000004"], data
+
+    # Half an hour either side of 12:27Z on the seat at UTC+1.
+    done, data = _json([projects / "lane-b"],
+                       as_of="2026-12-03T12:00:00Z", tz="+01:00")
+    ws = _workspace(data, "lane-b")
+    assert [c["id"] for c in ws["armed"]] == ["c1000003"], ws["armed"]
+    assert ws["armed"][0]["due_at"] == "2026-12-03T12:27:00Z", ws["armed"]
+    assert ws["fired"] == [], ws["fired"]
+    done, data = _json([projects / "lane-b"],
+                       as_of="2026-12-03T12:30:00Z", tz="+01:00")
+    ws = _workspace(data, "lane-b")
+    assert [c["id"] for c in ws["fired"]] == ["c1000003"], ws
+    assert ws["fired"][0]["due_at"] == "2026-12-03T12:27:00Z", ws["fired"]
+    # The header names the clock: a fire time printed without its clock is
+    # how the defect hid.
+    assert data["clock"] == "+01:00 (--tz)", data
+    text = _run([projects / "lane-b"], as_of="2026-12-03T12:00:00Z", tz="+01:00")
+    assert "clock: +01:00 (--tz)" in text.stdout, text.stdout
+    assert "(one-shot, due 2026-12-03T12:27:00Z)" in text.stdout, text.stdout
+
+
+def _pin_default_clock_is_this_hosts(root):
+    # Without --tz the expressions are read on THIS host's clock -- the
+    # default every seat runs. The fixture is built on the host's own wall
+    # time, so the pin is green on any seat; on a seat that is not on UTC it
+    # is what kills a reader that reads every clock as UTC (a UTC host sees
+    # no difference: the given-clock pin kills it there).
+    def iso(moment):
+        return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    as_of = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+    due_wall = (as_of + timedelta(hours=1)).astimezone().replace(tzinfo=None)
+    expression = "%d %d %d %d *" % (
+        due_wall.minute, due_wall.hour, due_wall.day, due_wall.month)
+    expected = iso(due_wall.astimezone(timezone.utc))
+    offset = as_of.astimezone().strftime("%z")
+    projects = pathlib.Path(root) / "projects"
+    _write(projects / "lane-a" / "s-1.jsonl",
+           _arm("call_1", "c2000001", expression, "2026-12-05T09:00:00Z",
+                recurring=False))
+
+    done, data = _json(["--projects-dir", projects], tz=None)
+    ws = _workspace(data)
+    assert [c["id"] for c in ws["armed"]] == ["c2000001"], (expression, ws)
+    assert ws["armed"][0]["due_at"] == expected, (expression, ws["armed"])
+    assert data["clock"] == "this host's (%s:%s)" % (offset[:3], offset[3:]), data
+    # Half an hour before that instant it is armed; half an hour after, it
+    # has fired -- on this host's clock.
+    due_at = datetime.fromisoformat(expected.replace("Z", "+00:00"))
+    done, data = _json(["--projects-dir", projects],
+                       as_of=iso(due_at - timedelta(minutes=30)), tz=None)
+    assert [c["id"] for c in _workspace(data)["armed"]] == ["c2000001"], data
+    done, data = _json(["--projects-dir", projects],
+                       as_of=iso(due_at + timedelta(minutes=30)), tz=None)
+    assert [c["id"] for c in _workspace(data)["fired"]] == ["c2000001"], data
+    text = _run(["--projects-dir", projects],
+                as_of=iso(due_at + timedelta(minutes=30)), tz=None)
+    assert "clock: this host's (" in text.stdout, text.stdout
+
+
+def _pin_a_clock_it_cannot_read_is_an_input_error(root):
+    projects = pathlib.Path(root) / "projects"
+    _write(projects / "lane-a" / "s-1.jsonl",
+           _arm("call_1", "c3000001", "0 9 1 1 *",
+                "2025-12-31T12:00:00Z", recurring=False))
+    # Not an offset: ONE stderr line and exit 2 -- never the anomaly code,
+    # and nothing on stdout.
+    for bad in ("plusone", "+25:00", "+5", "1"):
+        done = _run(["--projects-dir", projects, "--json"], tz=bad)
+        assert done.returncode == 2, (bad, done.returncode, done.stderr)
+        assert len(done.stderr.strip().splitlines()) == 1, (bad, done.stderr)
+        assert "--tz is not a UTC offset" in done.stderr, (bad, done.stderr)
+        assert done.stdout == "", (bad, done.stdout)
+    # Every accepted spelling names its clock in the header.
+    for text, clock in (("-0500", "-05:00"), ("+05", "+05:00"),
+                        ("-00:30", "-00:30"), ("Z", "Z")):
+        done, data = _json(["--projects-dir", projects], tz=text)
+        assert data["clock"] == clock + " (--tz)", (text, data)
+    # `--tz -05:00` is two tokens on a command line, and to argparse a
+    # value that starts with `-` is an option before Python 3.14:
+    # Python 3.12.16 (the CI runner) and 3.13.14 (the hub seat) refused
+    # the two-token spelling where a 3.14 host read it. The reader joins
+    # them, so both spellings are one clock.
+    joined = subprocess.run(
+        [sys.executable, "-I", str(_TARGET), "--json", "--as-of", AS_OF,
+         "--projects-dir", str(projects), "--tz=-05:00"], capture_output=True,
+        encoding="utf-8", errors="replace")
+    assert joined.returncode == 0, joined.stderr
+    done, two_tokens = _json(["--projects-dir", projects], tz="-05:00")
+    assert json.loads(joined.stdout) == two_tokens, (
+        joined.stdout, two_tokens)
+    join = _module()._one_token_clock
+    assert join(["--tz", "-05:00", "x"]) == ["--tz=-05:00", "x"]
+    assert join(["a", "--tz", "Z", "--json"]) == ["a", "--tz", "Z", "--json"]
+    assert join(["a", "--tz"]) == ["a", "--tz"]
+    assert join(["--tz=-05:00"]) == ["--tz=-05:00"]
+
+
+def _pin_one_shot_fire_time_defaults_to_now(root):
+    # Without --as-of the roster is read at the wall clock. A one-shot armed
+    # for every five minutes, two hours ago, has fired at any minute of any
+    # day: the pin does not depend on when it runs.
+    two_hours_ago = datetime.now(timezone.utc) - timedelta(hours=2)
+    projects = pathlib.Path(root) / "projects"
+    _write(projects / "lane-a" / "s-1.jsonl",
+           _arm("call_1", "a1a10001", "*/5 * * * *",
+                two_hours_ago.strftime("%Y-%m-%dT%H:%M:%SZ"), recurring=False))
+    done, data = _json(["--projects-dir", projects], as_of=None)
+    ws = _workspace(data)
+    assert [c["id"] for c in ws["fired"]] == ["a1a10001"], ws["fired"]
+    assert ws["armed"] == [], ws["armed"]
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    assert data["as_of"][:10] in (today, two_hours_ago.strftime("%Y-%m-%d")), (
+        data["as_of"])
+
+
+def _pin_one_shot_without_a_fire_time_stays_armed(root):
+    projects = pathlib.Path(root) / "projects"
+    # (1) No timestamp on either line of the arming.
+    lines = _arm("call_1", "0d0d0001", "37 17 28 9 *", None, recurring=False)
+    # (2) Words no calendar reads, on an arming a year old.
+    lines += _arm("call_2", "0d0d0002", "at noon every day",
+                  "2025-01-01T00:00:00Z", recurring=False)
+    # (3) A minute out of its field, on the same old arming.
+    lines += _arm("call_3", "0d0d0003", "0 67 * * *",
+                  "2025-01-01T00:00:00Z", recurring=False)
+    # (4) A date no year has.
+    lines += _arm("call_4", "0d0d0004", "0 0 30 2 *",
+                  "2025-01-01T00:00:00Z", recurring=False)
+    _write(projects / "lane-a" / "s-1.jsonl", lines)
+    # The reader never retires a cron on a guess: read five years later,
+    # all four are still armed, and none claims a fire time.
+    done, data = _json(["--projects-dir", projects], as_of="2030-01-01T00:00:00Z")
+    ws = _workspace(data)
+    assert ws["fired"] == [], ws["fired"]
+    assert [c["id"] for c in ws["armed"]] == [
+        "0d0d0001", "0d0d0002", "0d0d0003", "0d0d0004"], ws["armed"]
+    assert [c["due_at"] for c in ws["armed"]] == [None, None, None, None], (
+        ws["armed"])
+    text = _run(["--projects-dir", projects], as_of="2030-01-01T00:00:00Z")
+    assert text.stdout.count("(one-shot, fire time unknown)") == 4, text.stdout
+    assert "  fired   " not in text.stdout, text.stdout
+
+
+def _pin_group_needs_the_window(root):
+    projects = pathlib.Path(root) / "projects"
+    expression = "11,41 * * * *"
+    # lane-a: one arming 15 days old, then two inside the window.
+    _write(projects / "lane-a" / "s-1.jsonl",
+           _arm("call_1", "aaaa1111", expression, "2026-11-20T04:00:00Z"))
+    _write(projects / "lane-a" / "s-2.jsonl",
+           _arm("call_2", "bbbb2222", expression, "2026-12-05T05:00:00Z"))
+    _write(projects / "lane-a" / "s-3.jsonl",
+           _arm("call_3", "cccc3333", expression, "2026-12-05T06:00:00Z"))
+    # lane-b: the seat the coordinator measured -- same-expression armings,
+    # all older than the window, beside a loop armed this week on another
+    # cadence. History, not a split brain.
+    _write(projects / "lane-b" / "s-4.jsonl",
+           _arm("call_4", "dddd4444", expression, "2026-11-01T04:00:00Z"))
+    _write(projects / "lane-b" / "s-5.jsonl",
+           _arm("call_5", "eeee5555", expression, "2026-11-02T04:00:00Z"))
+    _write(projects / "lane-b" / "s-6.jsonl",
+           _arm("call_6", "ffff6666", "5 * * * *", "2026-12-05T07:00:00Z"))
+    done, data = _json(["--projects-dir", projects])
+    lane_a, lane_b = _workspace(data, "lane-a"), _workspace(data, "lane-b")
+    assert lane_a["newest_armed_at"] == "2026-12-05T06:00:00Z", lane_a
+    assert [[m["id"] for m in g["members"]] for g in lane_a["groups"]] == [
+        ["bbbb2222", "cccc3333"]], lane_a["groups"]
+    assert lane_a["armed_before_window"] == 1, lane_a["armed_before_window"]
+    # aaaa1111 is history: still armed, in no group.
+    assert [c["id"] for c in lane_a["armed"]] == [
+        "aaaa1111", "bbbb2222", "cccc3333"], lane_a["armed"]
+    assert lane_b["groups"] == [], lane_b["groups"]
+    assert lane_b["armed_before_window"] == 2, lane_b["armed_before_window"]
+    assert data["anomalies"] == 1, data
+    assert done.returncode == 1, done.returncode
+
+    text = _run(["--projects-dir", projects])
+    assert sum(line.startswith("  GROUP   ")
+               for line in text.stdout.splitlines()) == 1, text.stdout
+    assert ("  GROUP   11,41 * * * *  2 armed inside the window: bbbb2222 "
+            "(s-2, 2026-12-05T05:00:00Z) + cccc3333 (s-3, 2026-12-05T06:00:00Z)"
+            ) in text.stdout, text.stdout
+
+    # lane-b alone: nothing to act on. Its old armings are counted, not
+    # grouped, and the exit code says so.
+    alone, alone_data = _json([projects / "lane-b"])
+    assert _workspace(alone_data, "lane-b")["groups"] == [], alone_data
+    assert alone_data["anomalies"] == 0, alone_data
+    assert alone.returncode == 0, alone.returncode
+    alone_text = _run([projects / "lane-b"])
+    assert ("  note: 2 armed recurring cron(s) before the window, in no group "
+            "(--window 0 groups them)") in alone_text.stdout, alone_text.stdout
+
+    # The whole journal behind the flag: every arming is grouped, and the
+    # exit code follows what is shown.
+    whole, whole_data = _json(["--projects-dir", projects, "--window", "0"])
+    assert whole_data["window_hours"] == 0, whole_data["window_hours"]
+    assert [[m["id"] for m in g["members"]]
+            for g in _workspace(whole_data, "lane-a")["groups"]] == [
+        ["aaaa1111", "bbbb2222", "cccc3333"]], whole_data
+    assert [[m["id"] for m in g["members"]]
+            for g in _workspace(whole_data, "lane-b")["groups"]] == [
+        ["dddd4444", "eeee5555"]], whole_data
+    assert whole_data["anomalies"] == 2, whole_data
+    assert whole.returncode == 1, whole.returncode
+
+
+def _pin_group_window_ends_at_as_of(root):
+    # The window must end at the instant the roster is read at, never at
+    # the newest arming of the workspace it measures (#1479's second
+    # hole, found in this very file before review). A pair armed months
+    # ago is history: armed, in no group, exit 0.
+    projects = pathlib.Path(root) / "projects"
+    expression = "11,41 * * * *"
+    # lane-a: the shape po-2025 measured on the hub seat -- two armings
+    # months old, both far before AS_OF (48 h of it at most).
+    _write(projects / "lane-a" / "s-1.jsonl",
+           _arm("call_1", "aaaa1111", expression, "2026-06-10T04:00:00Z"))
+    _write(projects / "lane-a" / "s-2.jsonl",
+           _arm("call_2", "bbbb2222", expression, "2026-06-11T04:00:00Z"))
+    # lane-b: a live pair 7 h and 6 h before AS_OF -- the split brain
+    # this reader exists to name, still named.
+    _write(projects / "lane-b" / "s-3.jsonl",
+           _arm("call_3", "cccc3333", expression, "2026-12-05T05:00:00Z"))
+    _write(projects / "lane-b" / "s-4.jsonl",
+           _arm("call_4", "dddd4444", expression, "2026-12-05T06:00:00Z"))
+
+    done, data = _json(["--projects-dir", projects])
+    lane_a, lane_b = _workspace(data, "lane-a"), _workspace(data, "lane-b")
+    assert lane_a["groups"] == [], lane_a["groups"]
+    assert lane_a["armed_before_window"] == 2, (
+        lane_a["armed_before_window"])
+    assert [[m["id"] for m in g["members"]] for g in lane_b["groups"]] == [
+        ["cccc3333", "dddd4444"]], lane_b["groups"]
+    assert data["anomalies"] == 1, data
+    assert done.returncode == 1, done.returncode
+
+    # lane-a alone: nothing to act on.
+    alone, alone_data = _json([projects / "lane-a"])
+    assert _workspace(alone_data, "lane-a")["groups"] == [], alone_data
+    assert alone_data["anomalies"] == 0, alone_data
+    assert alone.returncode == 0, alone.returncode
+
+    # The header names the anchor the window works from.
+    text = _run(["--projects-dir", projects])
+    assert ("window: 48 h ending at 2026-12-05T12:00:00Z (--as-of)"
+            ) in text.stdout, text.stdout
+    assert "2026-06-10T04:00:00Z" in text.stdout, text.stdout
+
+
+def _pin_armed_is_the_word(root):
+    # The section says what it measures (#1485): a cron in the journal is
+    # ARMED and not cancelled. `live` promised a liveness no transcript has.
+    projects = pathlib.Path(root) / "projects"
+    _write(projects / "lane-a" / "s-1.jsonl",
+           _arm("call_1", "aaaa1111", "5 * * * *", "2026-12-05T04:00:00Z"))
+    done, data = _json(["--projects-dir", projects])
+    ws = _workspace(data)
+    assert "live" not in ws, sorted(ws)
+    assert "duplicates" not in ws, sorted(ws)
+    assert "groups" in ws and "fired" in ws, sorted(ws)
+    assert [c["id"] for c in ws["armed"]] == ["aaaa1111"], ws["armed"]
+    assert '"armed"' in done.stdout and '"live"' not in done.stdout
+    text = _run(["--projects-dir", projects])
+    assert ("  armed   aaaa1111  5 * * * *  armed 2026-12-05T04:00:00Z"
+            "  session s-1") in text.stdout, text.stdout
+    assert not any(line.startswith("  live")
+                   for line in text.stdout.splitlines()), text.stdout
+    assert "1 armed cron(s)" in text.stdout, text.stdout
+    assert "never alive" in text.stdout, text.stdout
+
+
+def _pin_replayed_result_counts_once(root):
+    projects = pathlib.Path(root) / "projects"
+    lines = _arm("call_1", "aaaa1111", "5 * * * *", "2026-12-05T04:00:00Z")
+    cancel = _cancel("call_2", "aaaa1111", "2026-12-05T05:00:00Z")
+    # The deletion's RESULT line is in the transcript twice. Whatever writes
+    # a line twice, the roster journals the deletion once.
+    lines += cancel + [cancel[1], cancel[1]]
+    _write(projects / "lane-a" / "s-1.jsonl", lines)
+    done, data = _json(["--projects-dir", projects])
+    ws = _workspace(data)
+    assert ws["armed"] == [], ws["armed"]
+    assert [d["id"] for d in ws["deletions"]] == ["aaaa1111"], ws["deletions"]
+    text = _run(["--projects-dir", projects])
+    assert text.stdout.count("  deleted aaaa1111") == 1, text.stdout
+
+
+def _pin_crash_exits_2_not_1(root):
+    # A line no JSON reader survives: 5 000 nested arrays, carrying a cron
+    # needle so that the reader does parse it. Before #1485 the reader exited
+    # 1 -- the anomaly code -- with a traceback.
+    projects = pathlib.Path(root) / "projects"
+    # Deep OBJECTS, not arrays: the JSON scanner walks arrays iteratively but
+    # recurses into objects (measured: 20 000 deep raises RecursionError).
+    deep = ('{"type": "assistant", "name": "CronCreate", "message": '
+            + '{"a": ' * 20000 + '1' + '}' * 20000 + '}')
+    _write(projects / "lane-a" / "s-1.jsonl",
+           _arm("call_1", "aaaa1111", "5 * * * *", "2026-12-05T04:00:00Z")
+           + [deep])
+    for args in (["--projects-dir", projects],
+                 ["--projects-dir", projects, "--json"]):
+        done = _run(args)
+        assert done.returncode == 2, (done.returncode, done.stderr[-400:])
+        assert done.stdout.strip() == "", done.stdout
+        assert "Traceback" not in done.stderr, done.stderr
+        # One line, naming the error and saying it is not an anomaly.
+        assert len(done.stderr.strip().splitlines()) == 1, done.stderr
+        assert "RecursionError" in done.stderr, done.stderr
+        assert "not an anomaly" in done.stderr, done.stderr
+
+
+def _pin_as_of_and_window_are_validated(root):
+    projects = pathlib.Path(root) / "projects"
+    _write(projects / "lane-a" / "s-1.jsonl",
+           _arm("call_1", "aaaa1111", "5 * * * *", "2026-12-05T04:00:00Z"))
+    for option, bad in (("--as-of", "yesterday"),
+                        ("--as-of", "2026-13-45T00:00:00Z"),
+                        ("--window", "two"), ("--window", "-5"),
+                        ("--window", "nan"), ("--window", "inf")):
+        done = _run(["--projects-dir", projects, option, bad], as_of=None)
+        assert done.returncode == 2, (option, bad, done.returncode)
+        assert done.stdout.strip() == "", (option, bad, done.stdout)
+        assert "Traceback" not in done.stderr, done.stderr
+        # An input error is ONE line naming the option, and a code.
+        assert len(done.stderr.strip().splitlines()) == 1, done.stderr
+        assert option in done.stderr, done.stderr
+    done, data = _json(["--projects-dir", projects, "--as-of",
+                        "2026-12-05T11:00:00Z", "--window", "168"], as_of=None)
+    assert data["as_of"] == "2026-12-05T11:00:00Z", data["as_of"]
+    assert data["window_hours"] == 168, data["window_hours"]
 
 
 # --------------------------------------------------------------------------
@@ -691,6 +1208,165 @@ def _mutant_c(tmp_path):
           % digest[:16])
 
 
+MUTANT_FIRED_ONE_SHOT_STAYS_ARMED = (
+    "            if due is not None and as_of is not None and due < as_of:",
+    "            if False:  # MUTANT: a fired one-shot is never retired")
+
+MUTANT_WINDOW_IGNORED = (
+    "        return (moment <= as_of\n"
+    "                and as_of - moment <= timedelta(hours=window_hours))",
+    "        return True  # MUTANT: the window is ignored")
+
+MUTANT_WINDOW_ANCHORED_ON_HISTORY = (
+    "        return (moment <= as_of\n"
+    "                and as_of - moment <= timedelta(hours=window_hours))",
+    "        return (newest is not None\n"
+    "                and newest[\"dt\"] - moment <= timedelta(hours=window_hours))"
+    "  # MUTANT: the window ends at the newest arming again")
+
+MUTANT_CLOCK_IGNORED = (
+    "    return wall.replace(tzinfo=zone or _host_zone(wall))"
+    ".astimezone(timezone.utc)",
+    "    return wall.replace(tzinfo=timezone.utc)"
+    "  # MUTANT: the wall time is read as UTC")
+MUTANT_INSTANT_ON_UTC_WALL = (
+    "    wall = moment.astimezone(zone or _host_zone(moment))",
+    "    wall = moment.astimezone(timezone.utc)"
+    "  # MUTANT: the instant is projected on UTC's wall")
+
+MUTANT_CLOCK_NOT_JOINED = (
+    "def _one_token_clock(argv):\n",
+    "def _one_token_clock(argv):\n"
+    "    return list(argv)  # MUTANT: the two tokens are left to argparse\n")
+
+MUTANT_NO_CRON_COUNTS_AGAIN = (
+    "    return sum(len(ws[\"groups\"]) for ws in report.values())",
+    "    return sum(len(ws[\"groups\"]) + len(ws[\"sessions_without_cron\"])\n"
+    "               for ws in report.values())  # MUTANT")
+
+MUTANT_ARMED_READS_LIVE = (
+    "        \"armed\": armed,",
+    "        \"live\": armed,  # MUTANT")
+
+MUTANT_REPLAY_APPLIED_AGAIN = (
+    "                if call_id in state[\"seen\"]:",
+    "                if False:  # MUTANT: a replayed result is applied again")
+
+MUTANT_UNPARSABLE_NOTE_NOT_A_FLOOR = (
+    "                \"at least %d unparsable line(s) read (lines without a cron \"",
+    "                \"%d unparsable line(s) read (lines without a cron \"  # MUTANT")
+
+MUTANT_NO_GUARD = (
+    "    sys.exit(_run_guarded())",
+    "    sys.exit(main())  # MUTANT: a crash is exit 1 again")
+
+MUTANT_DAY_RULE_IS_AND = (
+    "            if ((on_month_day or on_weekday) if either_day",
+    "            if ((on_month_day and on_weekday) if either_day  # MUTANT")
+
+
+def _mutant_d(tmp_path):
+    digest = _assert_mutant_killed(
+        tmp_path, "fired-one-shot-armed", *MUTANT_FIRED_ONE_SHOT_STAYS_ARMED,
+        pin=_pin_fired_one_shot_retires)
+    print("     mutant D (a fired one-shot never retired) -> pin "
+          "fired-one-shot-retires RED; original sha256 %s" % digest[:16])
+
+
+def _mutant_e(tmp_path):
+    digest = _assert_mutant_killed(
+        tmp_path, "window-ignored", *MUTANT_WINDOW_IGNORED,
+        pin=_pin_group_needs_the_window)
+    print("     mutant E (the window ignored) -> pin group-needs-the-window "
+          "RED; original sha256 %s" % digest[:16])
+
+
+def _mutant_l(tmp_path):
+    digest = _assert_mutant_killed(
+        tmp_path, "window-anchored-on-history",
+        *MUTANT_WINDOW_ANCHORED_ON_HISTORY,
+        pin=_pin_group_window_ends_at_as_of)
+    print("     mutant L (the window ends at the newest arming again) -> "
+          "pin group-window-ends-at-as-of RED; original sha256 %s"
+          % digest[:16])
+
+
+def _mutant_m(tmp_path):
+    digest = _assert_mutant_killed(
+        tmp_path, "clock-read-as-utc", *MUTANT_CLOCK_IGNORED,
+        pin=_pin_expression_is_read_on_the_given_clock)
+    print("     mutant M (a wall time is read as UTC) -> pin "
+          "expression-is-read-on-the-given-clock RED; original sha256 %s"
+          % digest[:16])
+
+
+def _mutant_n(tmp_path):
+    digest = _assert_mutant_killed(
+        tmp_path, "instant-on-utc-wall", *MUTANT_INSTANT_ON_UTC_WALL,
+        pin=_pin_expression_is_read_on_the_given_clock)
+    print("     mutant N (the instant is projected on UTC's wall) -> pin "
+          "expression-is-read-on-the-given-clock RED; original sha256 %s"
+          % digest[:16])
+
+
+def _mutant_o(tmp_path):
+    digest = _assert_mutant_killed(
+        tmp_path, "clock-not-joined", *MUTANT_CLOCK_NOT_JOINED,
+        pin=_pin_a_clock_it_cannot_read_is_an_input_error)
+    print("     mutant O (the clock's two tokens are left to argparse) -> "
+          "pin a-clock-it-cannot-read RED; original sha256 %s" % digest[:16])
+
+
+def _mutant_f(tmp_path):
+    digest = _assert_mutant_killed(
+        tmp_path, "no-cron-counts-again", *MUTANT_NO_CRON_COUNTS_AGAIN,
+        pin=_pin_session_without_cron)
+    print("     mutant F (sessions without a cron counted again) -> pin "
+          "session-without-cron RED; original sha256 %s" % digest[:16])
+
+
+def _mutant_g(tmp_path):
+    digest = _assert_mutant_killed(
+        tmp_path, "armed-reads-live", *MUTANT_ARMED_READS_LIVE,
+        pin=_pin_armed_is_the_word)
+    print("     mutant G (the section reads live again) -> pin "
+          "armed-is-the-word RED; original sha256 %s" % digest[:16])
+
+
+def _mutant_h(tmp_path):
+    digest = _assert_mutant_killed(
+        tmp_path, "replayed-result-applied-again", *MUTANT_REPLAY_APPLIED_AGAIN,
+        pin=_pin_replayed_result_counts_once)
+    print("     mutant H (a replayed result applied again) -> pin "
+          "replayed-result-counts-once RED; original sha256 %s" % digest[:16])
+
+
+def _mutant_i(tmp_path):
+    digest = _assert_mutant_killed(
+        tmp_path, "unparsable-note-not-a-floor",
+        *MUTANT_UNPARSABLE_NOTE_NOT_A_FLOOR,
+        pin=_pin_non_json_line_is_tolerated)
+    print("     mutant I (the note drops its floor) -> pin "
+          "non-json-line-is-tolerated RED; original sha256 %s" % digest[:16])
+
+
+def _mutant_j(tmp_path):
+    digest = _assert_mutant_killed(
+        tmp_path, "no-guard", *MUTANT_NO_GUARD,
+        pin=_pin_crash_exits_2_not_1)
+    print("     mutant J (no guard) -> pin crash-exits-2-not-1 RED; "
+          "original sha256 %s" % digest[:16])
+
+
+def _mutant_k(tmp_path):
+    digest = _assert_mutant_killed(
+        tmp_path, "day-rule-is-and", *MUTANT_DAY_RULE_IS_AND,
+        pin=_pin_fire_time_follows_the_expression)
+    print("     mutant K (day of month AND day of week) -> pin "
+          "fire-time-follows-the-expression RED; original sha256 %s"
+          % digest[:16])
+
+
 # --------------------------------------------------------------------------
 # The pytest entry points: one per pin, each on pytest's own tmp_path.
 # --------------------------------------------------------------------------
@@ -699,15 +1375,15 @@ def test_arm_delete_rearm(tmp_path):
     _pin_arm_delete_rearm(tmp_path)
 
 
-def test_duplicate_is_one_line_per_pair(tmp_path):
-    _pin_duplicate_is_one_line_per_pair(tmp_path)
+def test_group_is_one_line_with_its_ids(tmp_path):
+    _pin_group_is_one_line_with_its_ids(tmp_path)
 
 
 def test_resolved_duplicate_retires(tmp_path):
     _pin_resolved_duplicate_retires(tmp_path)
 
 
-def test_session_without_cron(tmp_path):
+def test_session_without_cron_is_information(tmp_path):
     _pin_session_without_cron(tmp_path)
 
 
@@ -771,6 +1447,106 @@ def test_mutant_c_cancelled_counted_alive_breaks_liveness(tmp_path):
     _mutant_c(tmp_path)
 
 
+def test_fired_one_shot_retires(tmp_path):
+    _pin_fired_one_shot_retires(tmp_path)
+
+
+def test_fire_time_follows_the_expression(tmp_path):
+    _pin_fire_time_follows_the_expression(tmp_path)
+
+
+def test_one_shot_fire_time_defaults_to_now(tmp_path):
+    _pin_one_shot_fire_time_defaults_to_now(tmp_path)
+
+
+def test_one_shot_without_a_fire_time_stays_armed(tmp_path):
+    _pin_one_shot_without_a_fire_time_stays_armed(tmp_path)
+
+
+def test_group_needs_the_window(tmp_path):
+    _pin_group_needs_the_window(tmp_path)
+
+
+def test_group_window_ends_at_as_of(tmp_path):
+    _pin_group_window_ends_at_as_of(tmp_path)
+
+
+def test_armed_is_the_word(tmp_path):
+    _pin_armed_is_the_word(tmp_path)
+
+
+def test_replayed_result_counts_once(tmp_path):
+    _pin_replayed_result_counts_once(tmp_path)
+
+
+def test_crash_exits_2_not_1(tmp_path):
+    _pin_crash_exits_2_not_1(tmp_path)
+
+
+def test_as_of_and_window_are_validated(tmp_path):
+    _pin_as_of_and_window_are_validated(tmp_path)
+
+
+def test_mutant_d_fired_one_shot_never_retired(tmp_path):
+    _mutant_d(tmp_path)
+
+
+def test_mutant_e_window_ignored(tmp_path):
+    _mutant_e(tmp_path)
+
+
+def test_mutant_l_window_anchored_on_history(tmp_path):
+    _mutant_l(tmp_path)
+
+
+def test_expression_is_read_on_the_given_clock(tmp_path):
+    _pin_expression_is_read_on_the_given_clock(tmp_path)
+
+
+def test_default_clock_is_this_hosts(tmp_path):
+    _pin_default_clock_is_this_hosts(tmp_path)
+
+
+def test_a_clock_it_cannot_read_is_an_input_error(tmp_path):
+    _pin_a_clock_it_cannot_read_is_an_input_error(tmp_path)
+
+
+def test_mutant_m_clock_ignored(tmp_path):
+    _mutant_m(tmp_path)
+
+
+def test_mutant_n_instant_on_utc_wall(tmp_path):
+    _mutant_n(tmp_path)
+
+
+def test_mutant_o_clock_not_joined(tmp_path):
+    _mutant_o(tmp_path)
+
+
+def test_mutant_f_no_cron_counts_again(tmp_path):
+    _mutant_f(tmp_path)
+
+
+def test_mutant_g_armed_reads_live(tmp_path):
+    _mutant_g(tmp_path)
+
+
+def test_mutant_h_replayed_result_applied_again(tmp_path):
+    _mutant_h(tmp_path)
+
+
+def test_mutant_i_unparsable_note_not_a_floor(tmp_path):
+    _mutant_i(tmp_path)
+
+
+def test_mutant_j_crash_exits_1_again(tmp_path):
+    _mutant_j(tmp_path)
+
+
+def test_mutant_k_day_rule_is_and(tmp_path):
+    _mutant_k(tmp_path)
+
+
 # --------------------------------------------------------------------------
 # Standalone runner (no pytest): each pin gets a fresh temporary directory --
 # the role of pytest's tmp_path -- and every failure is reported.
@@ -778,9 +1554,9 @@ def test_mutant_c_cancelled_counted_alive_breaks_liveness(tmp_path):
 
 PINS = (
     test_arm_delete_rearm,
-    test_duplicate_is_one_line_per_pair,
+    test_group_is_one_line_with_its_ids,
     test_resolved_duplicate_retires,
-    test_session_without_cron,
+    test_session_without_cron_is_information,
     test_orphan_result_is_counted_not_applied,
     test_non_json_line_is_tolerated,
     test_naive_timestamp_is_utc,
@@ -793,9 +1569,34 @@ PINS = (
     test_a_bracketed_folder_is_a_folder,
     test_compact_json_is_read,
     test_text_and_json_agree,
+    test_fired_one_shot_retires,
+    test_fire_time_follows_the_expression,
+    test_one_shot_fire_time_defaults_to_now,
+    test_one_shot_without_a_fire_time_stays_armed,
+    test_group_needs_the_window,
+    test_group_window_ends_at_as_of,
+    test_expression_is_read_on_the_given_clock,
+    test_default_clock_is_this_hosts,
+    test_a_clock_it_cannot_read_is_an_input_error,
+    test_armed_is_the_word,
+    test_replayed_result_counts_once,
+    test_crash_exits_2_not_1,
+    test_as_of_and_window_are_validated,
     test_mutant_a_dumping_every_block_breaks_non_disclosure,
     test_mutant_b_text_id_only_breaks_the_id_pin,
     test_mutant_c_cancelled_counted_alive_breaks_liveness,
+    test_mutant_d_fired_one_shot_never_retired,
+    test_mutant_e_window_ignored,
+    test_mutant_f_no_cron_counts_again,
+    test_mutant_g_armed_reads_live,
+    test_mutant_h_replayed_result_applied_again,
+    test_mutant_i_unparsable_note_not_a_floor,
+    test_mutant_j_crash_exits_1_again,
+    test_mutant_k_day_rule_is_and,
+    test_mutant_l_window_anchored_on_history,
+    test_mutant_m_clock_ignored,
+    test_mutant_n_instant_on_utc_wall,
+    test_mutant_o_clock_not_joined,
 )
 
 
