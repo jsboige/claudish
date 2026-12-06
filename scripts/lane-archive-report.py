@@ -420,7 +420,8 @@ def read_archive(archive, day=None, lane_filter=None, sevenz=None, tmpdir=None):
     dependency is absent and `ValueError` when the archive cannot be read
     (both exit 2), including a `7z` that exits non-zero: its exit code is
     checked, never ignored, and a `7z` that does not exit at all: it is killed
-    at `EXIT_TIMEOUT_S`, never waited on indefinitely.
+    at `EXIT_TIMEOUT_S`, never waited on indefinitely. Both verdicts of the
+    child come after the reader's: a read that failed keeps its own cause.
 
     The member list is a scratch file: inside `tmpdir` when the caller gives
     one (the caller owns it), in a temporary directory removed here otherwise
@@ -476,6 +477,9 @@ def read_archive(archive, day=None, lane_filter=None, sevenz=None, tmpdir=None):
             except subprocess.TimeoutExpired:
                 pass                      # a child SIGKILL does not reap is not ours to wait on
             drain.join(30)
+            # A reader that already failed keeps its cause (the rule below).
+            if failure is not None:
+                raise failure from None
             raise ValueError(
                 "7z did not exit within %g s of closing its stdout - killed, "
                 "no table is rendered" % EXIT_TIMEOUT_S)
@@ -485,6 +489,13 @@ def read_archive(archive, day=None, lane_filter=None, sevenz=None, tmpdir=None):
         except OSError:
             pass
         err = b"".join(err_chunks)
+        # The reader's own failure is the cause and comes first. An exception
+        # raised MID-stream closes stdout early; the child then dies on the
+        # broken pipe (or lingers, above) and its verdict would replace the
+        # real cause. So the child's exit code is read only after a stream the
+        # reader found consistent (review of #1473).
+        if failure is not None:
+            raise failure
         # The child's exit code is a verdict of its own. A non-zero exit after
         # a stream the reader found consistent still means the archive did not
         # yield what its own header listed (7-Zip: 1 = warning, a member not
@@ -496,8 +507,6 @@ def read_archive(archive, day=None, lane_filter=None, sevenz=None, tmpdir=None):
                 err.decode("utf-8", "replace").strip().splitlines()[-3:]) or "no stderr"
             raise ValueError("7z exited %d - the archive did not yield every "
                              "member its header lists (%s)" % (proc.returncode, tail))
-        if failure is not None:
-            raise failure
     finally:
         if own_tmp:
             shutil.rmtree(tmp, ignore_errors=True)
