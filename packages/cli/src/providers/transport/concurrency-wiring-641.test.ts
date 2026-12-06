@@ -28,10 +28,21 @@ describe("#641 — a declared cap builds one limiter per transport", () => {
       expect(src).toContain("new ConcurrencyLimiter(this.maxConcurrency");
       expect(src).toContain("LocalModelQueue.isEnabled()");
       // The log line is not decoration: it is how an operator sees a cap take
-      // effect without reading `/health`. It must name `unlimited` for 0.
-      expect(src).toContain('"unlimited"');
+      // effect without reading `/health`. #1487 moved its text into
+      // `describeConcurrencyCap`, derived from whether a limiter was BUILT and
+      // not from the declared value alone — so this file must call it with the
+      // gate's answer, and the `unlimited` wording must still exist where the
+      // text now lives.
+      expect(src).toContain(
+        "describeConcurrencyCap(this.maxConcurrency, gateOpen, this.displayName)"
+      );
     });
   }
+
+  test("concurrency-limiter: the banner still names `unlimited` for 0", () => {
+    const src = read("../../handlers/shared/concurrency-limiter.ts");
+    expect(src).toContain("Concurrency: unlimited");
+  });
 
   test("proxy-server: the cascade loop marks a non-last step with the budget, and clears it otherwise", () => {
     // The producer half. The consumer half (the handler turns the budget into a
