@@ -17,8 +17,9 @@
 
   A header block is a string of `Name: value` lines separated by "\n" (the
   install-sidecar convention) -- possibly "\r\n" on a hand-edited file. A
-  rewrite preserves the separator and every character that does not belong to
-  the targeted value.
+  rewrite keeps the separator the block carries ("\r\n" as soon as it has one,
+  so a block that mixes both is re-joined with "\r\n") and every line but the
+  rewritten one: that one keeps its name and takes the form `Name: value`.
 #>
 
 Set-StrictMode -Version 2.0
@@ -84,22 +85,23 @@ function Join-HeaderLines {
     return ($Lines -join $Separator)
 }
 
-function Get-HeaderEntry {
+function Get-HeaderEntries {
     <#
     .SYNOPSIS
-      Finds a header line by name (case-insensitive). Returns Index, Value, ValueStart and Raw, or $null.
+      Every header line of that name (case-insensitive), in order. None when the name is absent.
     .DESCRIPTION
-      A line "x-proxy-key:" with nothing after the colon yields Value = '' and a
-      non-null entry: 'the line is there but empty' is not 'the line is missing'.
-      A matching name must be followed by a colon; a line that merely contains
-      the name is not a header.
+      A block can carry a header twice (a hand edit on a block that already had the
+      line). The client sends the LAST occurrence, so a reader that stops at the
+      first one certifies a value the client never sends. A caller that must not
+      choose between them counts these.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Position = 0)][AllowEmptyCollection()][string[]]$Lines,
         [Parameter(Position = 1)][string]$Name
     )
-    if ($null -eq $Lines) { return $null }
+    $found = @()
+    if ($null -eq $Lines) { return $found }
     for ($i = 0; $i -lt $Lines.Count; $i++) {
         $line = $Lines[$i]
         if ($null -eq $line) { continue }
@@ -110,14 +112,35 @@ function Get-HeaderEntry {
         while ($start -lt $line.Length -and $line[$start] -eq ' ') { $start++ }
         $value = ''
         if ($start -lt $line.Length) { $value = $line.Substring($start) }
-        return [pscustomobject]@{
+        $found += [pscustomobject]@{
             Index      = $i
             Value      = $value
             ValueStart = $start
             Raw        = $line
         }
     }
-    return $null
+    return $found
+}
+
+function Get-HeaderEntry {
+    <#
+    .SYNOPSIS
+      The FIRST header line of that name (case-insensitive). Returns Index, Value, ValueStart and Raw, or $null.
+    .DESCRIPTION
+      A line "x-proxy-key:" with nothing after the colon yields Value = '' and a
+      non-null entry: 'the line is there but empty' is not 'the line is missing'.
+      A matching name must be followed by a colon; a line that merely contains
+      the name is not a header. A block that carries the name more than once is
+      not decided here: a caller that must not choose counts Get-HeaderEntries.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Position = 0)][AllowEmptyCollection()][string[]]$Lines,
+        [Parameter(Position = 1)][string]$Name
+    )
+    $all = @(Get-HeaderEntries -Lines $Lines -Name $Name)
+    if ($all.Count -eq 0) { return $null }
+    return $all[0]
 }
 
 function Set-HeaderValue {
@@ -125,11 +148,15 @@ function Set-HeaderValue {
     .SYNOPSIS
       Returns the header lines with one value replaced (or the line appended when it is missing).
     .DESCRIPTION
-      The line's prefix up to the value is preserved byte for byte, so a rewrite
-      changes the value and nothing else. Other lines are untouched, in order.
+      The rewritten line keeps its name as it was written and takes the colon-space
+      form "Name: value": the whitespace that stood around the old value (a tab,
+      several spaces, none) is not kept -- it is not part of the value, as the
+      client reads it. Other lines are untouched, in order.
       An appended line goes after the last non-empty line: the empty line(s) a
       trailing separator leaves are removed, so no empty line ends up between two
       headers. An empty line that is NOT trailing is content and stays where it is.
+      A header the block carries more than once throws: this function rewrites
+      one line and does not choose between two.
     #>
     [CmdletBinding()]
     param(
@@ -137,19 +164,21 @@ function Set-HeaderValue {
         [Parameter(Position = 1)][string]$Name,
         [Parameter(Position = 2)][AllowEmptyString()][string]$Value
     )
-    $entry = Get-HeaderEntry -Lines $Lines -Name $Name
+    $entries = @(Get-HeaderEntries -Lines $Lines -Name $Name)
+    if ($entries.Count -gt 1) {
+        throw ("The header '{0}' occurs {1} times: this function rewrites one line and does not choose between them." -f $Name, $entries.Count)
+    }
+    $entry = $null
+    if ($entries.Count -eq 1) { $entry = $entries[0] }
     $newLines = @()
     if ($null -eq $Lines) { $newLines = @() } else { $newLines = @($Lines) }
     if ($null -ne $entry) {
         $line = $newLines[$entry.Index]
-        if ($entry.ValueStart -ge $line.Length) {
-            # An empty value ("x-proxy-key:"): write "Name: value", the colon-space form
-            # the wiring guard greps for (^x-proxy-key: <value>).
-            $newLines[$entry.Index] = $line + ' ' + $Value
-        }
-        else {
-            $newLines[$entry.Index] = $line.Substring(0, $entry.ValueStart) + $Value
-        }
+        # The rewritten line takes the colon-space form, "Name: value" -- the form
+        # install-sidecar writes and the wiring guard greps for (^x-proxy-key: <value>).
+        # The name stays as it was written; the whitespace that stood around the old
+        # value (a tab, several spaces, none) is not kept: it is not part of the value.
+        $newLines[$entry.Index] = $line.Substring(0, $line.IndexOf(':') + 1) + ' ' + $Value
     }
     else {
         # A block that ends with its separator keeps empty last line(s) (Get-HeaderLines).
@@ -205,6 +234,9 @@ function Get-KeyAlignmentVerdict {
       'container-key-unreadable'   the reference itself is unknown -- nothing can be concluded
       'client-env-missing'         settings.json has no env block (or no header string) -- out of this tool's scope
       'client-header-missing'      the env block has no x-proxy-key line -- the 04/12 shape, repairable
+      'client-header-duplicated'   the env block carries the x-proxy-key line more than once (a hand edit):
+                                   the client sends the LAST one; this tool rewrites one line and does not
+                                   choose -- repair by hand
       'client-value-empty'         the line is there, its value is empty -- repairable
       'aligned'                    the client presents the container's current key
       'aligned-with-previous'      the client presents the key the container still accepts as PREVIOUS:
@@ -217,10 +249,12 @@ function Get-KeyAlignmentVerdict {
         [Parameter(Position = 1)][AllowNull()][AllowEmptyString()][string]$ContainerValue,
         [Parameter(Position = 2)][AllowNull()][AllowEmptyString()][string]$PreviousValue,
         [Parameter(Position = 3)][bool]$ClientLinePresent = $true,
-        [Parameter(Position = 4)][bool]$ClientEnvPresent = $true
+        [Parameter(Position = 4)][bool]$ClientEnvPresent = $true,
+        [Parameter(Position = 5)][int]$ClientLineCount = 1
     )
     if (-not $ClientEnvPresent) { return 'client-env-missing' }
     if ($null -eq $ContainerValue -or $ContainerValue -eq '') { return 'container-key-unreadable' }
+    if ($ClientLineCount -gt 1) { return 'client-header-duplicated' }
     if (-not $ClientLinePresent) { return 'client-header-missing' }
     if ($null -eq $ClientValue -or $ClientValue -eq '') { return 'client-value-empty' }
     if ($ClientValue -ceq $ContainerValue) { return 'aligned' }
@@ -241,4 +275,4 @@ function Test-KeyAlignmentActionable {
 }
 
 Export-ModuleMember -Function Get-KeyFingerprint, Get-HeaderSeparator, Get-HeaderLines, Join-HeaderLines,
-    Get-HeaderEntry, Set-HeaderValue, Get-EnvValue, Get-KeyAlignmentVerdict, Test-KeyAlignmentActionable
+    Get-HeaderEntries, Get-HeaderEntry, Set-HeaderValue, Get-EnvValue, Get-KeyAlignmentVerdict, Test-KeyAlignmentActionable

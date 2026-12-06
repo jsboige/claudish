@@ -28,7 +28,8 @@
     1  unreadable -- the container env, the settings file or its JSON could not be
        read, or this tool would have to create the env block (out of its scope)
     2  -Apply refused or failed (nothing written; the backup is intact)
-    3  the client key needs alignment (report mode; -Apply would repair it)
+    3  the client key needs attention (report mode; -Apply repairs every verdict
+       but client-header-duplicated, which it refuses)
 
 .PARAMETER Container
   Container name to read the reference key from. Default: claudish-proxy.
@@ -65,6 +66,12 @@
   byte of the new file is a byte of the old one. A file that is not valid UTF-8
   is reported with a WARN line and never rewritten.
   An absent header line is appended after the last non-empty line of the block.
+  The value is read trimmed (spaces or a tab around it are not part of it, as
+  the client reads it). A block that carries the header more than once is
+  refused by name, in the report and under -Apply: the client sends the LAST
+  line, this tool rewrites one line, and it does not choose between two.
+  Inside the block the lines are re-joined with the separator the block carries
+  ("\r\n" as soon as it has one), so a block mixing both is re-joined with "\r\n".
 #>
 [CmdletBinding()]
 param(
@@ -161,13 +168,22 @@ if ($envPresent) {
 
 $separator = Get-HeaderSeparator $block
 $lines = @(Get-HeaderLines $block)
+# Every line of the header: a block can carry it twice (a hand edit on a block
+# that already had it), and the client sends the LAST one. This tool rewrites
+# one line and does not choose, so it counts them.
+$entries = @()
+if ($headerPresent) { $entries = @(Get-HeaderEntries -Lines $lines -Name $HeaderName) }
 $entry = $null
-if ($headerPresent) { $entry = Get-HeaderEntry -Lines $lines -Name $HeaderName }
+if ($entries.Count -gt 0) { $entry = $entries[0] }
 $clientKey = $null
-if ($null -ne $entry) { $clientKey = $entry.Value }
+if ($null -ne $entry) {
+    # Trimmed, as the client reads it: spaces or a tab around the value are not part of it.
+    $clientKey = $entry.Value.Trim()
+}
 
 $verdict = Get-KeyAlignmentVerdict -ClientValue $clientKey -ContainerValue $containerKey `
-    -PreviousValue $containerPrevious -ClientLinePresent ($null -ne $entry) -ClientEnvPresent $headerPresent
+    -PreviousValue $containerPrevious -ClientLinePresent ($entries.Count -gt 0) -ClientEnvPresent $headerPresent `
+    -ClientLineCount $entries.Count
 
 # ---------------------------------------------------------------- report
 $bomLabel = 'no BOM'
@@ -191,12 +207,24 @@ $previousFp = Get-KeyFingerprint $containerPrevious
 $previousReading = 'accepted window'
 if ($null -eq $previousFp) { $previousFp = 'ABSENT'; $previousReading = 'no accepted window' }
 $report += [pscustomobject]@{ Carrier = ("container " + $PreviousKeyName); Fp = $previousFp; Reading = $previousReading }
-$clientFp = Get-KeyFingerprint $clientKey
-$clientReading = $verdict
-if (-not $headerPresent) { $clientFp = 'ABSENT'; $clientReading = 'no header block' }
-elseif ($null -eq $entry) { $clientFp = 'ABSENT'; $clientReading = 'no ' + $HeaderName + ' line' }
-elseif ($null -eq $clientFp) { $clientFp = 'EMPTY'; $clientReading = 'empty value' }
-$report += [pscustomobject]@{ Carrier = ("client " + $HeaderName); Fp = $clientFp; Reading = $clientReading }
+if ($entries.Count -gt 1) {
+    # One row per line: the report does not choose either.
+    for ($i = 0; $i -lt $entries.Count; $i++) {
+        $report += [pscustomobject]@{
+            Carrier = ("client {0}, line {1} of {2}" -f $HeaderName, ($i + 1), $entries.Count)
+            Fp      = (Get-KeyFingerprint $entries[$i].Value.Trim())
+            Reading = 'duplicated line'
+        }
+    }
+}
+else {
+    $clientFp = Get-KeyFingerprint $clientKey
+    $clientReading = $verdict
+    if (-not $headerPresent) { $clientFp = 'ABSENT'; $clientReading = 'no header block' }
+    elseif ($null -eq $entry) { $clientFp = 'ABSENT'; $clientReading = 'no ' + $HeaderName + ' line' }
+    elseif ($null -eq $clientFp) { $clientFp = 'EMPTY'; $clientReading = 'empty value' }
+    $report += [pscustomobject]@{ Carrier = ("client " + $HeaderName); Fp = $clientFp; Reading = $clientReading }
+}
 
 if ($EnvFile) {
     $envFp = 'ABSENT'
@@ -247,6 +275,18 @@ switch ($verdict) {
         }
         elseif ($verdict -eq 'client-value-empty') {
             $message = 'VERDICT client-value-empty - the ' + $HeaderName + ' line has no value'
+        }
+        elseif ($verdict -eq 'client-header-duplicated') {
+            $message = ("VERDICT client-header-duplicated - '{0}' occurs {1} times in ANTHROPIC_CUSTOM_HEADERS; the client sends the LAST one, so only that line counts; remove the other(s) by hand - this tool rewrites one line and does not choose" -f $HeaderName, $entries.Count)
+        }
+        if ($verdict -eq 'client-header-duplicated') {
+            # Never repaired here: choosing a line is the operator's call.
+            if ($Apply) {
+                Write-Output ("APPLY REFUSED - '{0}' occurs {1} times in the header block: this tool rewrites one line and does not choose between them; nothing written" -f $HeaderName, $entries.Count)
+                exit 2
+            }
+            Write-Output $message
+            exit 3
         }
         if (-not $Apply) {
             Write-Output ($message + '; run with -Apply to set it to the container key')

@@ -185,6 +185,27 @@ Describe 'claudish-key module' {
             $new.Count | Should -Be 2
             $new[1] | Should -Be ('x-proxy-key: ' + $script:KeyCurrent)
         }
+        It 'writes the rewritten line in the colon-space form, whatever stood around the old value' {
+            # The name stays as written; the whitespace around the old value is not kept:
+            # it is not part of the value, and "^x-proxy-key: <value>" is the form the
+            # wiring guard greps for.
+            $current = $script:KeyCurrent
+            $cases = @(
+                @{ Line = ('x-proxy-key: ' + $script:KeyOld); Expected = ('x-proxy-key: ' + $current) },
+                @{ Line = ('x-proxy-key:  ' + $script:KeyOld); Expected = ('x-proxy-key: ' + $current) },
+                @{ Line = ('x-proxy-key:' + $script:KeyOld); Expected = ('x-proxy-key: ' + $current) },
+                @{ Line = ("x-proxy-key:`t" + $script:KeyOld); Expected = ('x-proxy-key: ' + $current) },
+                @{ Line = ('x-proxy-key: ' + $script:KeyOld + '  '); Expected = ('x-proxy-key: ' + $current) },
+                @{ Line = 'x-proxy-key:'; Expected = ('x-proxy-key: ' + $current) },
+                @{ Line = 'x-proxy-key:   '; Expected = ('x-proxy-key: ' + $current) },
+                @{ Line = "x-proxy-key:`t"; Expected = ('x-proxy-key: ' + $current) },
+                @{ Line = ('X-Proxy-Key: ' + $script:KeyOld); Expected = ('X-Proxy-Key: ' + $current) }
+            )
+            foreach ($case in $cases) {
+                $new = @(Set-HeaderValue -Lines @('X-Claudish-Machine: seat', $case.Line) -Name 'x-proxy-key' -Value $current)
+                ($new -join '|') | Should -Be ('X-Claudish-Machine: seat|' + $case.Expected) -Because ('the line as written is ' + $case.Line.Length + ' characters long')
+            }
+        }
         It 'appends a missing line in the place of the empty line(s) a trailing separator leaves' {
             # Get-HeaderLines keeps an empty last line when a block ends with its
             # separator: a header appended after it would sit behind an empty line.
@@ -198,6 +219,22 @@ Describe 'claudish-key module' {
             # An empty line that is not trailing is content: it stays where it is.
             $new = @(Set-HeaderValue -Lines @('A: b', '', 'C: d') -Name 'x-proxy-key' -Value $script:KeyCurrent)
             ($new -join '|') | Should -Be ('A: b||C: d|' + $keyLine)
+        }
+        It 'lists every line of a name: a block can carry a header twice' {
+            $lines = @(('x-proxy-key: ' + $script:KeyCurrent), ('X-Proxy-Key: ' + $script:KeyOther), 'X-Claudish-Machine: seat')
+            $all = @(Get-HeaderEntries -Lines $lines -Name 'x-proxy-key')
+            $all.Count | Should -Be 2
+            $all[0].Index | Should -Be 0
+            $all[0].Value | Should -Be $script:KeyCurrent
+            $all[1].Index | Should -Be 1
+            $all[1].Value | Should -Be $script:KeyOther
+            @(Get-HeaderEntries -Lines @('X-Claudish-Machine: seat') -Name 'x-proxy-key').Count | Should -Be 0
+            (Get-HeaderEntry -Lines $lines -Name 'x-proxy-key').Index | Should -Be 0
+        }
+        It 'refuses to rewrite a header the block carries twice' {
+            $lines = @(('x-proxy-key: ' + $script:KeyOld), ('x-proxy-key: ' + $script:KeyOther))
+            { Set-HeaderValue -Lines $lines -Name 'x-proxy-key' -Value $script:KeyCurrent } | Should -Throw -ExpectedMessage '*occurs 2 times*'
+            $lines[0] | Should -Be ('x-proxy-key: ' + $script:KeyOld)
         }
         It 'preserves a CRLF separator through split and join' {
             $block = "X-Claudish-Machine: seat`r`nx-proxy-key: " + $script:KeyOld
@@ -237,6 +274,8 @@ Describe 'claudish-key module' {
             (Get-KeyAlignmentVerdict -ClientValue '' -ContainerValue $script:KeyCurrent -PreviousValue $script:KeyPrevious -ClientLinePresent $true) | Should -Be 'client-value-empty'
             (Get-KeyAlignmentVerdict -ClientValue $script:KeyCurrent -ContainerValue '' -PreviousValue '' ) | Should -Be 'container-key-unreadable'
             (Get-KeyAlignmentVerdict -ClientValue $null -ContainerValue $script:KeyCurrent -ClientEnvPresent $false) | Should -Be 'client-env-missing'
+            # Whatever the first line holds, a header carried twice is named, not read.
+            (Get-KeyAlignmentVerdict -ClientValue $script:KeyCurrent -ContainerValue $script:KeyCurrent -PreviousValue $script:KeyPrevious -ClientLineCount 2) | Should -Be 'client-header-duplicated'
         }
         It 'marks exactly the repairable verdicts actionable' {
             Test-KeyAlignmentActionable 'aligned' | Should -BeFalse
@@ -246,6 +285,7 @@ Describe 'claudish-key module' {
             Test-KeyAlignmentActionable 'aligned-with-previous' | Should -BeTrue
             Test-KeyAlignmentActionable 'client-header-missing' | Should -BeTrue
             Test-KeyAlignmentActionable 'client-value-empty' | Should -BeTrue
+            Test-KeyAlignmentActionable 'client-header-duplicated' | Should -BeFalse
         }
     }
 }
@@ -547,6 +587,143 @@ Describe 'claudish-key-alignment.ps1' {
             ([string]$obj.lookalike).IndexOf([char]0x00AD) | Should -BeGreaterOrEqual 0
             ([string]$obj.lookalike).EndsWith($script:KeyOld) | Should -BeTrue
             $script:CreatedFiles += @(Get-ChildItem -LiteralPath $script:TempRoot -Filter 'apply-shy.json.bak-*' | ForEach-Object { $_.FullName })
+        }
+        It 're-joins a block that mixes separators with the one it carries (\r\n here): said, and pinned as it is' {
+            $settings = Write-TestSettings -Name 'apply-mixed.json' -Block ("X-Claudish-Machine: test-seat`r`nx-proxy-key: " + $script:KeyOld + "`nX-Extra: 1")
+            $dump = Write-TestDump -Name 'apply-mixed.env'
+            $r = Invoke-Tool -Settings $settings -Dump $dump -Apply
+            $r.Exit | Should -Be 0
+            $newBlock = [string]([System.IO.File]::ReadAllText($settings) | ConvertFrom-Json).env.ANTHROPIC_CUSTOM_HEADERS
+            ([regex]::Matches($newBlock, "`r`n")).Count | Should -Be 2
+            (($newBlock -replace "`r`n", '').Contains("`n")) | Should -BeFalse
+            ($newBlock -split "`r`n")[1] | Should -Be ('x-proxy-key: ' + $script:KeyCurrent)
+            $script:CreatedFiles += @(Get-ChildItem -LiteralPath $script:TempRoot -Filter 'apply-mixed.json.bak-*' | ForEach-Object { $_.FullName })
+        }
+        It 'prints fingerprints only on a successful -Apply: no key value, no run of 32 or more hex digits' {
+            # Every successful apply reaches the APPLIED line. The test directory's own
+            # name carries a GUID (32 hex digits), masked out here.
+            $dump = Write-TestDump -Name 'leak-apply.env'
+            $index = 0
+            $blocks = @((New-Block $script:KeyOld), (New-Block -NoKeyLine), (New-Block -EmptyKeyValue), ((New-Block -NoKeyLine) + "`n"))
+            foreach ($block in $blocks) {
+                $name = 'leak-apply-' + $index + '.json'
+                $settings = Write-TestSettings -Name $name -Block $block
+                $r = Invoke-Tool -Settings $settings -Dump $dump -Apply
+                $r.Exit | Should -Be 0
+                $r.Output | Should -Match 'APPLIED'
+                $screened = $r.Output.Replace($script:TempRoot, '<tmp>')
+                foreach ($key in @($script:KeyOld, $script:KeyCurrent, $script:KeyPrevious, $script:KeyOther)) {
+                    $screened.Contains($key) | Should -BeFalse
+                }
+                ($screened -match '[0-9A-Fa-f]{32,}') | Should -BeFalse
+                $script:CreatedFiles += @(Get-ChildItem -LiteralPath $script:TempRoot -Filter ($name + '.bak-*') | ForEach-Object { $_.FullName })
+                $index++
+            }
+        }
+    }
+
+    Context 'a header carried twice' {
+        It 'is refused by name whatever the two lines hold: report exit 3 without inviting -Apply, -Apply exit 2, the file untouched' {
+            # The client sends the LAST line (measured 06/12 on client 2.1.283): a reader
+            # that stops at the first one certifies a key the client never sends.
+            $dump = Write-TestDump -Name 'twice.env'
+            $shapes = @(
+                @{ Name = 'current-then-foreign'; First = $script:KeyCurrent; Second = $script:KeyOther },
+                @{ Name = 'stale-then-foreign'; First = $script:KeyOld; Second = $script:KeyOther },
+                @{ Name = 'same-twice'; First = $script:KeyCurrent; Second = $script:KeyCurrent }
+            )
+            foreach ($shape in $shapes) {
+                $name = 'twice-' + $shape.Name + '.json'
+                $block = 'X-Claudish-Machine: test-seat' + "`n" + 'x-proxy-key: ' + $shape.First + "`n" + 'x-proxy-key: ' + $shape.Second
+                $settings = Write-TestSettings -Name $name -Block $block
+                $before = [System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))
+                $r = Invoke-Tool -Settings $settings -Dump $dump
+                $r.Exit | Should -Be 3
+                $r.Output | Should -Match 'VERDICT client-header-duplicated'
+                # One row per line, and neither value chosen.
+                $r.Output | Should -Match 'line 1 of 2'
+                $r.Output | Should -Match 'line 2 of 2'
+                $r.Output.Contains((Get-KeyFingerprint $shape.First)) | Should -BeTrue
+                $r.Output.Contains((Get-KeyFingerprint $shape.Second)) | Should -BeTrue
+                # It does not send the operator to a command that will refuse.
+                $r.Output.Contains('run with -Apply') | Should -BeFalse
+                # And it prints the two lines as fingerprints, like everything else.
+                foreach ($key in @($script:KeyOld, $script:KeyCurrent, $script:KeyPrevious, $script:KeyOther)) {
+                    $r.Output.Contains($key) | Should -BeFalse
+                }
+                $r = Invoke-Tool -Settings $settings -Dump $dump -Apply
+                $r.Exit | Should -Be 2
+                $r.Output | Should -Match 'APPLY REFUSED'
+                $r.Output | Should -Match 'occurs 2 times'
+                foreach ($key in @($script:KeyOld, $script:KeyCurrent, $script:KeyPrevious, $script:KeyOther)) {
+                    $r.Output.Contains($key) | Should -BeFalse
+                }
+                ([System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))) -ceq $before | Should -BeTrue
+                @(Get-ChildItem -LiteralPath $script:TempRoot -Filter ($name + '.bak-*')).Count | Should -Be 0
+            }
+        }
+        It 'counts the two lines whatever their case' {
+            $dump = Write-TestDump -Name 'twice-case.env'
+            $settings = Write-TestSettings -Name 'twice-case.json' -Block ('X-Proxy-Key: ' + $script:KeyCurrent + "`n" + 'x-proxy-key: ' + $script:KeyOther)
+            $r = Invoke-Tool -Settings $settings -Dump $dump
+            $r.Exit | Should -Be 3
+            $r.Output | Should -Match 'VERDICT client-header-duplicated'
+        }
+    }
+
+    Context 'whitespace around the value' {
+        It 'reads the value trimmed, as the client does: trailing spaces or a tab do not make a working file divergent' {
+            # Measured by the reviewer on client 2.1.283: it trims what stands around the value.
+            $dump = Write-TestDump -Name 'ws-aligned.env'
+            $index = 0
+            foreach ($line in @(('x-proxy-key: ' + $script:KeyCurrent + '   '), ("x-proxy-key:`t" + $script:KeyCurrent))) {
+                $name = 'ws-aligned-' + $index + '.json'
+                $settings = Write-TestSettings -Name $name -Block ('X-Claudish-Machine: test-seat' + "`n" + $line)
+                $before = [System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))
+                $r = Invoke-Tool -Settings $settings -Dump $dump
+                $r.Exit | Should -Be 0
+                $r.Output | Should -Match 'VERDICT aligned'
+                # Under -Apply too: a working file is left exactly as it is.
+                $r = Invoke-Tool -Settings $settings -Dump $dump -Apply
+                $r.Exit | Should -Be 0
+                ([System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))) -ceq $before | Should -BeTrue
+                @(Get-ChildItem -LiteralPath $script:TempRoot -Filter ($name + '.bak-*')).Count | Should -Be 0
+                $index++
+            }
+        }
+        It 'names a whitespace-only value as empty, and fills it in the colon-space form' {
+            $dump = Write-TestDump -Name 'ws-empty.env'
+            $index = 0
+            foreach ($line in @('x-proxy-key:   ', "x-proxy-key:`t")) {
+                $name = 'ws-empty-' + $index + '.json'
+                $settings = Write-TestSettings -Name $name -Block ("X-Claudish-Machine: test-seat`n" + $line)
+                $r = Invoke-Tool -Settings $settings -Dump $dump
+                $r.Exit | Should -Be 3
+                $r.Output | Should -Match 'VERDICT client-value-empty'
+                $r = Invoke-Tool -Settings $settings -Dump $dump -Apply
+                $r.Exit | Should -Be 0
+                $lines = @(Get-HeaderLines ([string]([System.IO.File]::ReadAllText($settings) | ConvertFrom-Json).env.ANTHROPIC_CUSTOM_HEADERS))
+                ($lines -join '|') | Should -Be ('X-Claudish-Machine: test-seat|x-proxy-key: ' + $script:KeyCurrent)
+                $script:CreatedFiles += @(Get-ChildItem -LiteralPath $script:TempRoot -Filter ($name + '.bak-*') | ForEach-Object { $_.FullName })
+                $index++
+            }
+        }
+        It 'writes the colon-space form when it rewrites a stale value that stood behind a tab or left spaces behind' {
+            $dump = Write-TestDump -Name 'ws-stale.env'
+            $index = 0
+            foreach ($line in @(("x-proxy-key:`t" + $script:KeyOld), ('x-proxy-key: ' + $script:KeyOld + '  '))) {
+                $name = 'ws-stale-' + $index + '.json'
+                $settings = Write-TestSettings -Name $name -Block ('X-Claudish-Machine: test-seat' + "`n" + $line)
+                $r = Invoke-Tool -Settings $settings -Dump $dump
+                $r.Exit | Should -Be 3
+                $r.Output | Should -Match 'VERDICT divergent'
+                $r = Invoke-Tool -Settings $settings -Dump $dump -Apply
+                $r.Exit | Should -Be 0
+                $lines = @(Get-HeaderLines ([string]([System.IO.File]::ReadAllText($settings) | ConvertFrom-Json).env.ANTHROPIC_CUSTOM_HEADERS))
+                ($lines -join '|') | Should -Be ('X-Claudish-Machine: test-seat|x-proxy-key: ' + $script:KeyCurrent)
+                $script:CreatedFiles += @(Get-ChildItem -LiteralPath $script:TempRoot -Filter ($name + '.bak-*') | ForEach-Object { $_.FullName })
+                $index++
+            }
         }
     }
 }
