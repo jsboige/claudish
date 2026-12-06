@@ -415,6 +415,10 @@ foreach ($t in $info) {
 #   3. otherwise the first THREE words, lowercased — one word is too coarse.
 # The root is printed: shapes 2 and 3 echo at most three words of a prompt,
 # never its body.
+# Roots are COMPARED case-insensitively (the rollup's Group-Object is): "as
+# typed" and "lower case" govern the PRINTED form only. Measured 2026-12-06
+# on #1479: /Executor and /executor are one loop — a detector over-merges,
+# it never misses a double on a capital letter.
 function Get-PromptRoot([string]$prompt) {
     $words = @($prompt -split '\s+' | Where-Object { $_ })
     if ($words.Count -eq 0) { return '' }
@@ -424,6 +428,18 @@ function Get-PromptRoot([string]$prompt) {
     }
     $n = [Math]::Min(3, $words.Count)
     return ((@($words[0..($n - 1)] | ForEach-Object { $_.ToLowerInvariant() })) -join ' ')
+}
+
+# The roster key's prompt fingerprint: SHA-256 of the WHOLE prompt. The root
+# reads the first 90 characters, the key must still tell two long prompts
+# that share them apart (review ai-01 on #1479). The body is hashed and
+# dropped: a fingerprint is not the prompt, and nothing prints it.
+function Get-PromptFp([string]$prompt) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $h = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($prompt))
+    } finally { $sha.Dispose() }
+    return (([System.BitConverter]::ToString($h)) -replace '-', '').ToLowerInvariant().Substring(0, 32)
 }
 
 # The capture of the LAST match of $pattern that sits BEFORE $index on $line:
@@ -455,8 +471,8 @@ $deleted = @{}     # cron id -> timestamp of its latest "Cancelled job" trace
 # The arming is bound to its cron id through its tool_use id and the result
 # line of the same call. An arming that binds to nothing is still rostered
 # (DOUBLON and STALE never needed an id); it simply never counts for INTRA-DIR.
-$rosterPattern = '"id":"([0-9a-z]{6,16})","cron":"([^"]+)","prompt":"([^"]{0,90})' +
-    '|"cron":"([^"]+)","prompt":"([^"]{0,90})' +
+$rosterPattern = '"id":"([0-9a-z]{6,16})","cron":"([^"]+)","prompt":"([^"]*)"' +
+    '|"cron":"([^"]+)","prompt":"([^"]*)"' +
     '|"toolUseResult":\{"id":"([0-9a-z]{6,16})","humanSchedule"' +
     '|Cancelled job ([0-9a-z]{6,16})'
 if (Test-Path -LiteralPath $ProjectsRoot) {
@@ -464,14 +480,15 @@ if (Test-Path -LiteralPath $ProjectsRoot) {
         foreach ($f in (Get-ChildItem -LiteralPath $proj.FullName -Filter '*.jsonl' -File -ErrorAction SilentlyContinue)) {
             # Deliberately NOT bounded by the mtime window of section 1: an
             # arming months old is exactly what the STALE class must see. The
-            # prompt capture is the first <=90 non-quote characters and does
-            # NOT require the JSON terminator: a prompt longer than 90 chars
-            # with no quote in that prefix would otherwise never match at all
-            # (measured on po-2025: 50.3 % of the cron/prompt pairs were
-            # invisible, the coordinator's own cron among them — review
-            # 6205333469). The cap and the defensive '","' cut below stay, so
-            # the FULL prompt is never kept, never printed: it is instruction
-            # text, not schedule data.
+            # prompt is captured WHOLE (the terminator is not required within
+            # 90 characters: a longer prompt with no quote in that prefix was
+            # skipped silently — 50.3 % of one seat's pairs, po-2025, review
+            # 6205333469) only to be cut below: the ROOT reads its first 90
+            # non-quote characters, the roster KEY reads a SHA-256 fingerprint
+            # of the whole text (two long prompts sharing their first 90
+            # characters on one cadence are two armings, review of ai-01).
+            # The prompt body itself is never kept, never printed: it is
+            # instruction text, not schedule data.
             $armed = @()
             $callToCron = @{}
             foreach ($mi in (Select-String -LiteralPath $f.FullName -Pattern $rosterPattern -AllMatches -ErrorAction SilentlyContinue)) {
@@ -508,20 +525,25 @@ if (Test-Path -LiteralPath $ProjectsRoot) {
                 }
             }
             foreach ($a in $armed) {
-                $pCut = $a.Prompt
+                $pFull = $a.Prompt
                 # cut at the JSON terminator '","' (defensive: the capture's
                 # character class excludes quotes, so on well-formed input
-                # the cut never fires — it exists so the dedup key cannot
-                # grow a neighbor field even if the pattern is widened)
-                $cutIx = $pCut.IndexOf('","')
-                if ($cutIx -ge 0) { $pCut = $pCut.Substring(0, $cutIx) }
+                # the cut never fires — it exists so neither the key nor the
+                # root can grow a neighbor field even if the pattern is widened)
+                $cutIx = $pFull.IndexOf('","')
+                if ($cutIx -ge 0) { $pFull = $pFull.Substring(0, $cutIx) }
+                # the ROOT reads the first 90 characters only
+                $pCut = $pFull
+                if ($pCut.Length -gt 90) { $pCut = $pCut.Substring(0, 90) }
                 $pRoot = Get-PromptRoot $pCut
                 if (-not $pRoot) { continue }
                 if (-not $a.CronId) {
                     $callId = Get-NearestPrecedingId $a.Line $a.Index '"id":"(call_[^"]+)"'
                     if ($callId -and $callToCron.ContainsKey($callId)) { $a.CronId = $callToCron[$callId] }
                 }
-                $key = $proj.Name + '|' + $a.Cron + '|' + $pCut
+                # the KEY carries a fingerprint of the WHOLE prompt: a 90-
+                # character prefix would merge two long prompts that share it
+                $key = $proj.Name + '|' + $a.Cron + '|' + (Get-PromptFp $pFull)
                 $e = $roster[$key]
                 if ($null -eq $e) {
                     $roster[$key] = [pscustomobject]@{ Ws = $proj.Name; Cron = $a.Cron; Root = $pRoot; LastRaw = $a.TsRaw; Last = $a.Ts }

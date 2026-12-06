@@ -852,6 +852,92 @@ Describe 'split-brain-scan' {
             $r.Out | Should -Match 'WARN SESSION-ROSTER DOUBLON: prompt-root lane myia-po-2025:claudish armed from 2 workspace dirs'
             $r.Code | Should -Be 1
         }
+
+        It 'two LONG prompts sharing their first 90 characters stay two armings (the key reads the whole prompt)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-key') -Force | Out-Null
+            # one cadence, one dir, same first 90 characters (the whole $head
+            # is longer than 90): only the tail differs, and the tail is what
+            # a prefix-keyed roster would throw away (ai-01 review on #1479)
+            $head = 'Cycle worker claudish lane myia-po-2025:claudish deroule le skill worker puis rends compte au dashboard workspace'
+            $t = (Get-Date).ToUniversalTime().AddHours(-1).ToString('o')
+            New-CronTranscript (Join-Path $root 'ws-key\s.jsonl') @(
+                (New-CronLine $t '7 */2 * * *' ($head + ' sans interruption numero un'))
+                (New-CronLine $t '7 */2 * * *' ($head + ' sans interruption numero deux'))
+            )
+            $r = Invoke-Scan $root
+            $r.Out | Should -Match 'roster: 2 distinct armings \| 1 workspace dirs'
+            $r.Code | Should -Be 0
+        }
+
+        It 'the lane token is matched case-insensitively and PRINTED in lower case (survived mutant, ai-01 review)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-case-a'), (Join-Path $root 'ws-case-b') -Force | Out-Null
+            $t = (Get-Date).ToUniversalTime().AddHours(-1).ToString('o')
+            # both dirs in upper case: whichever root the rollup names first
+            # (hashtable order is not defined), an un-lower-cased root is
+            # ALWAYS upper case here — the kill does not depend on order
+            New-CronTranscript (Join-Path $root 'ws-case-a\s.jsonl') @((New-CronLine $t '11,41 * * * *' 'Cycle worker (lane Myia-Po-2025:CoursIA) du matin'))
+            New-CronTranscript (Join-Path $root 'ws-case-b\s.jsonl') @((New-CronLine $t '11,41 * * * *' 'Cycle worker (lane MYIA-PO-2025:coursia) du soir'))
+            $r = Invoke-Scan $root
+            # -cmatch, not -match: a case-INsensitive assertion passes on the
+            # upper-cased root too, which is exactly why this mutant survived
+            $r.Out -cmatch 'WARN SESSION-ROSTER DOUBLON: prompt-root lane myia-po-2025:coursia armed from 2 workspace dirs' | Should -BeTrue
+        }
+
+        It 'a slash command is PRINTED as typed (survived mutant, ai-01 review)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-slash-a'), (Join-Path $root 'ws-slash-b') -Force | Out-Null
+            $t = (Get-Date).ToUniversalTime().AddHours(-1).ToString('o')
+            New-CronTranscript (Join-Path $root 'ws-slash-a\s.jsonl') @((New-CronLine $t '17 * * * *' '/Executor boucle du main'))
+            New-CronTranscript (Join-Path $root 'ws-slash-b\s.jsonl') @((New-CronLine $t '33 * * * *' '/Executor boucle du worktree'))
+            $r = Invoke-Scan $root
+            $r.Out -cmatch 'WARN SESSION-ROSTER DOUBLON: prompt-root /Executor armed from 2 workspace dirs' | Should -BeTrue
+        }
+
+        It 'roots are COMPARED case-insensitively: /Executor and /executor are one loop (a detector over-merges, never misses)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-cmp-a'), (Join-Path $root 'ws-cmp-b') -Force | Out-Null
+            $t = (Get-Date).ToUniversalTime().AddHours(-1).ToString('o')
+            New-CronTranscript (Join-Path $root 'ws-cmp-a\s.jsonl') @((New-CronLine $t '17 * * * *' '/Executor boucle du main'))
+            New-CronTranscript (Join-Path $root 'ws-cmp-b\s.jsonl') @((New-CronLine $t '33 * * * *' '/executor boucle en minuscules'))
+            $r = Invoke-Scan $root
+            $r.Out | Should -Match 'WARN SESSION-ROSTER DOUBLON: prompt-root /executor armed from 2 workspace dirs'
+            $r.Code | Should -Be 1
+        }
+
+        It 'a session_cron_carry line rosters a LONG prompt as well (the second alternative, review point 1)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-carry-a'), (Join-Path $root 'ws-carry-b') -Force | Out-Null
+            # 141 chars, no quote: the carry alternative had the same
+            # terminator-inside-90 requirement as the arming one
+            $p = 'Cycle worker claudish lane myia-po-2025:coursia deroule le skill worker puis rends compte au dashboard workspace sans interruption'
+            $t = (Get-Date).ToUniversalTime().AddHours(-1).ToString('o')
+            New-CronTranscript (Join-Path $root 'ws-carry-a\s.jsonl') @((New-CronCarryLine $t 'aaaaaa11' '7 */2 * * *' $p))
+            New-CronTranscript (Join-Path $root 'ws-carry-b\s.jsonl') @((New-CronCarryLine $t 'bbbbbb22' '7 */2 * * *' $p))
+            $r = Invoke-Scan $root
+            $r.Out | Should -Match 'roster: 2 distinct armings'   # anti-vacuous
+            $r.Out | Should -Match 'WARN SESSION-ROSTER DOUBLON: prompt-root lane myia-po-2025:coursia armed from 2 workspace dirs'
+        }
+
+        It 'INTRA-DIR still binds the cron id when the CARRY line carries a LONG prompt (the first alternative is the one that carries the id)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-carry1') -Force | Out-Null
+            # one dir, two ids, the same 141-char prompt: only the first
+            # alternative reads the id before the pair — if it demanded the
+            # terminator inside 90 again, the pair would still be rostered by
+            # the second alternative, UNBOUND, and INTRA-DIR would stay mute
+            $p = 'Cycle worker claudish lane myia-po-2025:coursia deroule le skill worker puis rends compte au dashboard workspace sans interruption'
+            $t = (Get-Date).ToUniversalTime().AddHours(-1).ToString('o')
+            New-CronTranscript (Join-Path $root 'ws-carry1\s.jsonl') @(
+                (New-CronCarryLine $t 'cccccc33' '7 */2 * * *' $p)
+                (New-CronCarryLine $t 'dddddd44' '7 */2 * * *' $p)
+            )
+            $r = Invoke-Scan $root
+            $r.Out | Should -Match 'WARN SESSION-ROSTER INTRA-DIR: prompt-root lane myia-po-2025:coursia armed as 2 distinct cron ids'
+            $r.Out | Should -Match 'cccccc33'
+            $r.Out | Should -Match 'dddddd44'
+        }
     }
 }
 
