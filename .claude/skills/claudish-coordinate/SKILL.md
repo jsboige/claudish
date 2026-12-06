@@ -130,7 +130,10 @@ rend `UNKNOWN` sur un corpus roté : croiser avec `--tail N` (N ≤ 800) et born
 
 - **Verdict leak-policy** : `python scripts/native-consumption.py --leak-policy --since <J>T<HH> --until <+1 h>
   --captures-dir D:/claudish-captures`, **un lot ≤ 1 h par cycle, jamais relancé**. Facturé = backend qui a
-  servi (`resp-*-native-*`). **Exit 3 = verdict refusé** (reference.md § Phase 3).
+  servi (`resp-*-native-*`). **Exit 3 = verdict refusé** (reference.md § Phase 3). Depuis #1452 l'axe lane
+  compte des **sessions** (`lanes=<dossier>:<sessions>s/<requêtes>r`, chaque session sous son dossier
+  dominant ; le dossier est un attribut) : un seau à `0s` n'est qu'un passage, et `sessions (top 3)` donne
+  le mélange de dossiers des plus grosses sessions.
 - **Politique Opus** (user 31/08, 20/10) : Opus réservé aux lanes d'ai-01, plus les exceptions datées
   (CoursIA-3 po-2024 ; ce siège coordinateur sous Opus, décision user du 05/12). Signaler un Opus qui
   **dure** ailleurs, pas un usage ponctuel. Signature d'un leak, boucle de détection : reference.md § Phase 3.
