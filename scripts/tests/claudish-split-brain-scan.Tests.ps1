@@ -805,39 +805,58 @@ Describe 'split-brain-scan' {
         # them all `fired`, `armed` held none, and the CronList the WARN cost
         # could only answer "nothing armed". Each wake-up gets its own cron
         # id — the loop is not armed twice.
+        # Rewritten on #1511 with the frozen clock and the seat's LOCAL
+        # fields (Get-FrozenScan). As first written these two derived their
+        # expressions from UTC fields on the real clock; measured 2026-12-06
+        # by calling Test-FiredOneShot with fixed seat clocks (UTC-8 … UTC+12):
+        # on those inputs the function reads right up to UTC+3 and wrong from
+        # UTC+4 — a fired one-shot no longer retired (its candidate lands
+        # before the arming and names next year), and at UTC+6 the due one
+        # retired. On the local-field inputs below it reads right on all 9.
         It 'no INTRA-DIR for a lane''s dated one-shots already fired (#1507)' {
             $root = New-ScanRoot
             New-Item -ItemType Directory (Join-Path $root 'ws-oneshot') -Force | Out-Null
             $p = 'Cycle CONTINUE lane myia-ai-01:roo-extensions veille'
-            $fire1 = (Get-Date).ToUniversalTime().AddHours(-20)
+            $frozen = Get-FrozenScan
+            $fire1 = $frozen.Local.AddHours(-20)
             $fire2 = $fire1.AddHours(6)
             $e1 = '{0} {1} {2} {3} *' -f $fire1.Minute, $fire1.Hour, $fire1.Day, $fire1.Month
             $e2 = '{0} {1} {2} {3} *' -f $fire2.Minute, $fire2.Hour, $fire2.Day, $fire2.Month
+            # the carry shape: no instant on the trace, the expression alone
+            # decides — this pin is the EXPRESSION path's "fired" boundary
             New-CronTranscript (Join-Path $root 'ws-oneshot\s1.jsonl') @(
-                (New-CronArmingLines ($fire1.AddHours(-3).ToString('o')) 'call_00_one111' 'a1b2c3d4' $e1 $p)
-                (New-CronArmingLines ($fire2.AddHours(-3).ToString('o')) 'call_00_one222' 'e5f6a7b8' $e2 $p)
+                (New-CronCarryLine ($frozen.Utc.AddHours(-23).ToString('o')) 'a1b2c3d4' $e1 $p)
+                (New-CronCarryLine ($frozen.Utc.AddHours(-17).ToString('o')) 'e5f6a7b8' $e2 $p)
             )
-            $r = Invoke-Scan $root
-            $r.Out | Should -Match 'roster: 2 distinct armings'   # anti-vacuous: both read
+            $r = Invoke-Scan $root -AsOf $frozen.Text
+            $r.Out | Should -Match ('roster clock ' + [regex]::Escape($frozen.Text) + ' \(-AsOf\)')
+            $r.Out | Should -Match 'roster: 2 distinct armings \| 1 workspace dirs'   # anti-vacuous: both read
             $r.Out | Should -Not -Match 'SESSION-ROSTER INTRA-DIR'
             $r.Code | Should -Be 0
         }
 
         # #1507 boundary — a one-shot whose fire time is still AHEAD is an
         # armed wake-up, not history: it keeps counting toward INTRA-DIR.
+        # Frozen clock and local fields too (#1511); the expression path's
+        # "due" boundary.
         It 'a dated one-shot still DUE at scan time keeps counting (#1507 boundary)' {
             $root = New-ScanRoot
             New-Item -ItemType Directory (Join-Path $root 'ws-due') -Force | Out-Null
             $p = 'Cycle CONTINUE lane myia-ai-01:roo-extensions relance'
-            $fire = (Get-Date).ToUniversalTime().AddHours(6)
+            $frozen = Get-FrozenScan
+            $fire = $frozen.Local.AddHours(6)
             $e1 = '{0} {1} {2} {3} *' -f $fire.Minute, $fire.Hour, $fire.Day, $fire.Month
             New-CronTranscript (Join-Path $root 'ws-due\s1.jsonl') @(
-                (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-1).ToString('o')) 'call_00_due111' 'c0ffee01' $e1 $p)
-                (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-2).ToString('o')) 'call_00_rec222' 'c0ffee02' '7 */6 * * *' $p)
+                (New-CronCarryLine ($frozen.Utc.AddHours(-3).ToString('o')) 'c0ffee01' $e1 $p)
+                (New-CronCarryLine ($frozen.Utc.AddHours(-2).ToString('o')) 'c0ffee02' '7 */6 * * *' $p)
             )
-            $r = Invoke-Scan $root
+            $r = Invoke-Scan $root -AsOf $frozen.Text
+            $r.Out | Should -Match ('roster clock ' + [regex]::Escape($frozen.Text) + ' \(-AsOf\)')
+            $r.Out | Should -Match 'roster: 2 distinct armings \| 1 workspace dirs'
+            # the WARN names BOTH ids: the one-shot still due and the loop
             $r.Out | Should -Match 'WARN SESSION-ROSTER INTRA-DIR: prompt-root lane myia-ai-01:roo-extensions armed as 2 distinct cron ids'
             $r.Out | Should -Match 'c0ffee01 \('
+            $r.Out | Should -Match 'c0ffee02 \('
             $r.Code | Should -Be 1
         }
 
