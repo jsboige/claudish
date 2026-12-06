@@ -408,6 +408,12 @@ services:
       - CLAUDISH_CONNECT_RETRY_LINK=${CLAUDISH_CONNECT_RETRY_LINK:-}
       - CLAUDISH_CONNECT_RETRY_LINK_MAX=${CLAUDISH_CONNECT_RETRY_LINK_MAX:-}
       - CLAUDISH_CONNECT_RETRY_LINK_DELAYS_MS=${CLAUDISH_CONNECT_RETRY_LINK_DELAYS_MS:-}
+      # #1487 — concurrency-slot hold kill switch: "0" gives a transport's
+      # maxConcurrency slot back when the response HEADERS arrive (the
+      # pre-#1487 behaviour: an SSE body was then read outside the slot). Empty
+      # = the slot is held to the end of the body. Read when the transport is
+      # built, so a flip enters a container only at its next recreate.
+      - CLAUDISH_CONCURRENCY_HOLD=${CLAUDISH_CONCURRENCY_HOLD:-}
       # #909 — gzip REQUEST bodies toward providers whose ingress decodes them
       # (capability is per-transport, probed; anthropic native lane only for
       # now). Kill switch (0 = off everywhere) and size floor in bytes

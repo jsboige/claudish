@@ -259,7 +259,15 @@ export function holdSlotForResponseBody(
         controller.enqueue(value);
       } catch (err) {
         releaseOnce();
-        controller.error(err);
+        // Never-hang (#641): no `controller.error(` in a production source.
+        // This is the UPSTREAM body as the parser reads it, not the client's
+        // response: an upstream read error must reach the parser as a rejected
+        // read — what the raw body does when its socket dies — and the parser's
+        // finalizer owns the terminal turn. A rejected `pull` errors the stream
+        // with the same reason. Closing here instead (the #663 r1 wrapper can:
+        // that one is client-facing) would turn every upstream death on a
+        // capped endpoint into a silent end of stream.
+        throw err;
       }
     },
     cancel(reason) {
