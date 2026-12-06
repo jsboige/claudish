@@ -159,3 +159,27 @@ What would be built: a refresh that changes the catalogue drops the cached chain
 
 ---
 
+## Key-alignment tool — five header forms and two carriers nobody has measured (#1512, parked 06/12)
+
+Status: not started. The pins #1512 asked for are delivered; what it asked to *measure* was measured only as far as a read allows. The rest is parked here.
+
+What is measured (06/12; detail in `docs/reference/ops-scripts.md`, section "Seat proxy-key alignment"):
+
+- The tool reads seven non-normal forms of the `x-proxy-key` line as `aligned`; the CI wiring guard fails all seven; the client 2.1.283 normalises two of them (`x-proxy-key : <v>`, leading blanks).
+- On po-2026 the only carrier of the header block is `~/.claude/settings.json`.
+
+What is not measured:
+
+- The client's reading of the other five forms (a tab before the name, `X-Proxy-Key`, `X-PROXY-KEY`, `x-proxy-key:\t<v>`, `x-proxy-key:<v>`). The installed client is a compiled binary: a read of it yields string tables, not logic. Only a live probe answers.
+- Which carrier the client sends when the block is also carried by a `settings.local.json` or by the process environment. The tool reads the user settings file only: on a seat where another carrier wins, it would read `aligned` while every request 401s — the 04/12 failure in another place.
+
+What would be built, each part only on its own measurement: a WARN line in the report when the `x-proxy-key` line is not in the normal form **and** the client is measured not sending it; an informational line for a process-environment carrier **and** the client is measured letting it win over the file. Neither is a rewrite — the tool keeps rewriting the line it read.
+
+**Trigger condition**: a seat is found carrying a non-normal `x-proxy-key` line or a second carrier of the block; or a drained window on a seat where a `claude -p` probe against a loopback capture server is acceptable — the probe costs nothing on the wire when that server answers itself, but it opens a conversation on the seat, and `~/.claude/settings.json` is rewritten when one opens (measured 06/12).
+
+**Effort**: small — one live probe with dummy keys, then one line of report and one pin per measured case.
+
+**Reference**: #1512 (the pins and the measurement), #1504 (the two reviews and the client-side probe), `docs/reference/ops-scripts.md` section "Seat proxy-key alignment".
+
+---
+

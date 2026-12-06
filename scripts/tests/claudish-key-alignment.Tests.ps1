@@ -99,21 +99,70 @@ BeforeAll {
     function Invoke-Tool {
         # Named binding only: an ARRAY splat binds positionally (a trailing '-Apply'
         # lands in the next positional parameter), a hashtable splat binds by name.
-        param([string]$Settings, [string]$Dump, [switch]$Apply, [string]$EnvFile = '')
+        param([string]$Settings, [string]$Dump, [switch]$Apply, [string]$EnvFile = '', [string]$ToolPath = '')
         $bound = @{ SettingsPath = $Settings; ContainerEnvDump = $Dump }
         if ($Apply) { $bound['Apply'] = $true }
         if ($EnvFile) { $bound['EnvFile'] = $EnvFile }
-        $output = (& $script:ScriptPath @bound 2>&1) -join "`n"
+        if (-not $ToolPath) { $ToolPath = $script:ScriptPath }
+        $output = (& $ToolPath @bound 2>&1) -join "`n"
         return [pscustomobject]@{ Exit = $LASTEXITCODE; Output = $output }
+    }
+
+    function New-SandboxTool {
+        # A copy of the tool whose module is ONE exact edit away from the delivered
+        # one: a fault put there on purpose, to see a guard refuse it. The copy
+        # imports the module that sits next to it, under the module's own name --
+        # Restore-DeliveredModule puts the delivered one back on top afterwards.
+        # It fails loudly when the anchor is not found exactly once: a fault that
+        # lands elsewhere is not the fault the test is about.
+        param([string]$Name, [string]$Anchor, [string]$With)
+        $sandbox = Join-Path $script:TempRoot $Name
+        $lib = Join-Path $sandbox 'lib'
+        New-Item -ItemType Directory -Path $lib | Out-Null
+        $module = [System.IO.File]::ReadAllText($script:ModulePath)
+        $found = ([regex]::Matches($module, [regex]::Escape($Anchor))).Count
+        if ($found -ne 1) {
+            throw ("the anchor is found {0} time(s) in the module, expected exactly 1: {1}" -f $found, $Anchor.Trim())
+        }
+        [System.IO.File]::WriteAllText((Join-Path $lib 'claudish-key.psm1'), $module.Replace($Anchor, $With), $script:Utf8NoBom)
+        Copy-Item -LiteralPath $script:ScriptPath -Destination (Join-Path $sandbox 'claudish-key-alignment.ps1')
+        return (Join-Path $sandbox 'claudish-key-alignment.ps1')
+    }
+
+    function Restore-DeliveredModule {
+        # Measured 06/12 on pwsh 7.6 and Windows PowerShell 5.1: once a tool copy has
+        # run in this session, both modules are loaded and the copy's is the one
+        # Set-HeaderValue resolves to. The copy's is removed, the delivered one is
+        # imported again.
+        Get-Module -Name 'claudish-key' | Where-Object { $_.Path -ne $script:ModulePath } | Remove-Module -Force
+        Import-Module $script:ModulePath -Force
+    }
+
+    function Remove-TreeByLiteralPath {
+        # Empties a directory OF THIS SUITE from its leaves up: its subdirectories,
+        # then its files, then the directory itself, each addressed by its literal
+        # path -- no wildcard, no -Recurse, and nothing outside the suite's own GUID
+        # directory.
+        param([string]$Path)
+        $root = $script:TempRoot.TrimEnd('\') + '\'
+        if (-not $Path.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw ('refusing to remove anything outside ' + $root + ': ' + $Path)
+        }
+        foreach ($dir in @(Get-ChildItem -LiteralPath $Path -Directory -Force)) { Remove-TreeByLiteralPath -Path $dir.FullName }
+        foreach ($file in @(Get-ChildItem -LiteralPath $Path -File -Force)) { Remove-Item -LiteralPath $file.FullName -Force }
+        Remove-Item -LiteralPath $Path -Force
     }
 }
 
 AfterAll {
-    # Named files first (backups included), then the GUID directory itself: no recursive delete.
+    # Named files first (backups included), then a tool copy's directory (its
+    # files, then itself, by literal path), then the GUID directory itself: no
+    # recursive delete.
     if (Test-Path -LiteralPath $script:TempRoot) {
         $leftovers = @(Get-ChildItem -LiteralPath $script:TempRoot -Force)
         foreach ($item in $leftovers) {
             if (-not $item.PSIsContainer) { Remove-Item -LiteralPath $item.FullName -Force }
+            else { Remove-TreeByLiteralPath -Path $item.FullName }
         }
         Remove-Item -LiteralPath $script:TempRoot -Force
     }
@@ -668,6 +717,112 @@ Describe 'claudish-key-alignment.ps1' {
             $r = Invoke-Tool -Settings $settings -Dump $dump
             $r.Exit | Should -Be 3
             $r.Output | Should -Match 'VERDICT client-header-duplicated'
+        }
+        It 'counts two lines that are not neighbours: an unrelated header between them hides nothing' {
+            # Same danger as above, easier to miss: the first line can read "aligned"
+            # while the LAST one -- the one the client sends -- is a foreign key.
+            $dump = Write-TestDump -Name 'twice-apart.env'
+            $shapes = @(
+                @{ Name = 'twice-apart-current-then-foreign'; First = ('x-proxy-key: ' + $script:KeyCurrent); Second = ('x-proxy-key: ' + $script:KeyOther); FirstKey = $script:KeyCurrent; SecondKey = $script:KeyOther },
+                @{ Name = 'twice-apart-foreign-then-stale'; First = ('x-proxy-key: ' + $script:KeyOther); Second = ('x-proxy-key: ' + $script:KeyOld); FirstKey = $script:KeyOther; SecondKey = $script:KeyOld },
+                @{ Name = 'twice-apart-case-apart'; First = ('x-proxy-key: ' + $script:KeyCurrent); Second = ('X-Proxy-Key: ' + $script:KeyOther); FirstKey = $script:KeyCurrent; SecondKey = $script:KeyOther }
+            )
+            foreach ($shape in $shapes) {
+                $name = $shape.Name + '.json'
+                $block = 'X-Claudish-Machine: test-seat' + "`n" + $shape.First + "`n" + 'X-Extra: 1' + "`n" + $shape.Second
+                $settings = Write-TestSettings -Name $name -Block $block
+                $before = [System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))
+                $r = Invoke-Tool -Settings $settings -Dump $dump
+                $r.Exit | Should -Be 3
+                $r.Output | Should -Match 'VERDICT client-header-duplicated'
+                $r.Output | Should -Match 'occurs 2 times'
+                $r.Output | Should -Match 'line 1 of 2'
+                $r.Output | Should -Match 'line 2 of 2'
+                $r.Output.Contains((Get-KeyFingerprint $shape.FirstKey)) | Should -BeTrue
+                $r.Output.Contains((Get-KeyFingerprint $shape.SecondKey)) | Should -BeTrue
+                $r.Output.Contains('run with -Apply') | Should -BeFalse
+                foreach ($key in @($script:KeyOld, $script:KeyCurrent, $script:KeyPrevious, $script:KeyOther)) {
+                    $r.Output.Contains($key) | Should -BeFalse
+                }
+                $r = Invoke-Tool -Settings $settings -Dump $dump -Apply
+                $r.Exit | Should -Be 2
+                $r.Output | Should -Match 'APPLY REFUSED'
+                $r.Output | Should -Match 'occurs 2 times'
+                foreach ($key in @($script:KeyOld, $script:KeyCurrent, $script:KeyPrevious, $script:KeyOther)) {
+                    $r.Output.Contains($key) | Should -BeFalse
+                }
+                ([System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))) -ceq $before | Should -BeTrue
+                @(Get-ChildItem -LiteralPath $script:TempRoot -Filter ($name + '.bak-*')).Count | Should -Be 0
+            }
+        }
+    }
+
+    Context 'a fault put in the module on purpose' {
+        # The delivered module rewrites exactly the line it read, so with it the two
+        # guards below never refuse. Each is exercised against a copy of the tool
+        # whose module is one edit away: a guard must hold because it is written,
+        # not because nothing is wrong.
+        BeforeAll {
+            $faultAnchor = '        $newLines[$entry.Index] = $line.Substring(0, $line.IndexOf('':'') + 1) + '' '' + $Value'
+            # The key line (stale) first, and a line after it that carries trailing
+            # spaces: a fault has exactly one other line to touch.
+            $faultBlock = 'x-proxy-key: ' + $script:KeyOld + "`n" + 'X-Claudish-Machine: test-seat   '
+        }
+
+        It 'is not the file that refuses: on the delivered module the same file is rewritten on its key line only' {
+            $dump = Write-TestDump -Name 'fault-control.env'
+            $settings = Write-TestSettings -Name 'fault-control.json' -Block $faultBlock
+            $r = Invoke-Tool -Settings $settings -Dump $dump -Apply
+            $r.Exit | Should -Be 0
+            $r.Output | Should -Match 'APPLIED'
+            $lines = @(Get-HeaderLines ([string]([System.IO.File]::ReadAllText($settings) | ConvertFrom-Json).env.ANTHROPIC_CUSTOM_HEADERS))
+            # The line that was not read keeps its bytes, trailing spaces included.
+            ($lines -join '|') | Should -Be ('x-proxy-key: ' + $script:KeyCurrent + '|X-Claudish-Machine: test-seat   ')
+            $script:CreatedFiles += @(Get-ChildItem -LiteralPath $script:TempRoot -Filter 'fault-control.json.bak-*' | ForEach-Object { $_.FullName })
+        }
+        It 'refuses a rewrite that would change two header lines, and writes nothing' {
+            $dump = Write-TestDump -Name 'fault-two.env'
+            # The key line is rewritten AND the last line is trimmed: two changed lines.
+            $fault = $faultAnchor + "`n" + '        $newLines[$newLines.Count - 1] = $newLines[$newLines.Count - 1].TrimEnd()'
+            $copy = New-SandboxTool -Name 'fault-two' -Anchor $faultAnchor -With $fault
+            try {
+                $settings = Write-TestSettings -Name 'fault-two.json' -Block $faultBlock
+                $before = [System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))
+                $r = Invoke-Tool -Settings $settings -Dump $dump -Apply -ToolPath $copy
+                $r.Exit | Should -Be 2
+                $r.Output | Should -Match 'APPLY REFUSED - the rewrite would change 2 header line\(s\), expected exactly 1; nothing written'
+                ([System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))) -ceq $before | Should -BeTrue
+                @(Get-ChildItem -LiteralPath $script:TempRoot -Filter 'fault-two.json.bak-*').Count | Should -Be 0
+                foreach ($key in @($script:KeyOld, $script:KeyCurrent, $script:KeyPrevious, $script:KeyOther)) {
+                    $r.Output.Contains($key) | Should -BeFalse
+                }
+            }
+            finally { Restore-DeliveredModule }
+            # The copy's module does not outlive the test.
+            (Get-Command Set-HeaderValue).Module.Path | Should -Be $script:ModulePath
+        }
+        It 'refuses a rewrite that changes another line than the one it read, and writes nothing' {
+            $dump = Write-TestDump -Name 'fault-other.env'
+            # The key line is left as it was (stale) and the last line is trimmed:
+            # ONE changed line, and not the one that was read.
+            $fault = '        $newLines[$newLines.Count - 1] = $newLines[$newLines.Count - 1].TrimEnd()'
+            $copy = New-SandboxTool -Name 'fault-other' -Anchor $faultAnchor -With $fault
+            try {
+                $settings = Write-TestSettings -Name 'fault-other.json' -Block $faultBlock
+                $before = [System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))
+                $r = Invoke-Tool -Settings $settings -Dump $dump -Apply -ToolPath $copy
+                $r.Exit | Should -Be 2
+                $r.Output | Should -Match 'APPLY REFUSED - the changed line is not the one that was read; nothing written'
+                ([System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))) -ceq $before | Should -BeTrue
+                @(Get-ChildItem -LiteralPath $script:TempRoot -Filter 'fault-other.json.bak-*').Count | Should -Be 0
+                foreach ($key in @($script:KeyOld, $script:KeyCurrent, $script:KeyPrevious, $script:KeyOther)) {
+                    $r.Output.Contains($key) | Should -BeFalse
+                }
+            }
+            finally { Restore-DeliveredModule }
+            # Without this guard the file would be written (and only the read-back
+            # would catch it, after the fact, with a backup left behind).
+            (Get-Command Set-HeaderValue).Module.Path | Should -Be $script:ModulePath
         }
     }
 
