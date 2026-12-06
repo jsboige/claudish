@@ -1,5 +1,7 @@
 /**
- * Countable trace of proxy-key refusals (the 401 of proxy-auth.ts).
+ * Countable trace of proxy-key refusals (the 401 of proxy-auth.ts), and of the
+ * exempt-lane counterpart: an Anthropic request that PRESENTED a proxy
+ * credential which did not match.
  *
  * Until now the 401 "invalid proxy authentication" left nothing behind: no
  * capture (the route never runs), no log line. A seat failing to authenticate
@@ -11,6 +13,7 @@
  * with debug off, where log() is file-only — #212 lesson):
  *
  *   [ProxyAuth] refused 401 bucket=<b> n=<cumulative> used=<header> present=<headers> model=<id>
+ *   [ProxyAuth] exempt key mismatch bucket=<b> n=<cumulative> used=<header> present=<headers> model=<id>
  *
  * - bucket: same rule as the #439 rotation tracker (`proxyKeyAuthBucket`) —
  *   the machine header, else the User-Agent product token, else `unknown`.
@@ -20,13 +23,23 @@
  * - present: every credential-carrying header on the request, by NAME.
  * - model: the requested id when it is a short inert token, else `other`.
  *
+ * The `exempt key mismatch` line exists for the 04/12 shape: a seat whose
+ * client still sends the PREVIOUS cluster key after a rotation. The native
+ * lane admits such a request (the exemption is #412's), the keyless mark is
+ * set, and the request is refused later at resolution — leaving, before this
+ * line, no trace at the door that a WRONG key was presented rather than none.
+ * It fires only when `x-proxy-key` or `x-api-key` was sent: a bare
+ * `authorization` is the client's own Anthropic login, which the exemption
+ * exists to pass through (#412), and counting it would flag every OAuth seat.
+ *
  * Never key material: no value, no prefix, no length, no fingerprint — a
  * refusal log must not become a key oracle for whoever reads `docker logs`.
- * State is in-memory and bounded (MAX_BUCKETS); a restart resets the counts.
- * The bound has a known cost: an unauthenticated client can mint MAX_BUCKETS
- * machine names, after which every NEW bucket (a real seat included) counts
- * under `overflow` until the process restarts. The line still says
- * `bucket=overflow`, so a reader knows the attribution was lost, not wrong.
+ * State is in-memory and bounded (MAX_BUCKETS per family); a restart resets
+ * the counts. The bound has a known cost: an unauthenticated client can mint
+ * MAX_BUCKETS machine names, after which every NEW bucket (a real seat
+ * included) counts under `overflow` until the process restarts. The line still
+ * says `bucket=overflow`, so a reader knows the attribution was lost, not
+ * wrong.
  */
 
 import { proxyKeyAuthBucket } from "../../handlers/shared/proxy-key-rotation.js";
@@ -48,6 +61,7 @@ interface RefusalBucket {
 }
 
 const buckets = new Map<string, RefusalBucket>();
+const exemptBuckets = new Map<string, RefusalBucket>();
 
 export interface RefusalHeaders {
   "x-proxy-key"?: string;
@@ -77,6 +91,28 @@ function safeModel(model: unknown): string {
 }
 
 /**
+ * Count one event in `map` and say whether a marker is due for its bucket.
+ * Returns the bucket and its entry when due, null when rate-limited.
+ */
+function bump(
+  map: Map<string, RefusalBucket>,
+  headers: RefusalHeaders,
+  now: number
+): { bucket: string; entry: RefusalBucket } | null {
+  let bucket = proxyKeyAuthBucket({
+    "x-claudish-machine": headers["x-claudish-machine"],
+    "user-agent": headers["user-agent"],
+  });
+  if (!map.has(bucket) && map.size >= MAX_BUCKETS) bucket = OVERFLOW_BUCKET;
+  const entry = map.get(bucket) ?? { count: 0, lastMarkerAt: Number.NEGATIVE_INFINITY };
+  entry.count += 1;
+  map.set(bucket, entry);
+  if (now - entry.lastMarkerAt < REFUSAL_MARKER_INTERVAL_MS) return null;
+  entry.lastMarkerAt = now;
+  return { bucket, entry };
+}
+
+/**
  * Count one refusal and, when one is due for this bucket, log the marker
  * through logStderr. Returns the marker line it logged, else null. Never throws.
  */
@@ -86,19 +122,39 @@ export function noteProxyAuthRefusal(
   now: number = Date.now()
 ): string | null {
   try {
-    let bucket = proxyKeyAuthBucket({
-      "x-claudish-machine": headers["x-claudish-machine"],
-      "user-agent": headers["user-agent"],
-    });
-    if (!buckets.has(bucket) && buckets.size >= MAX_BUCKETS) bucket = OVERFLOW_BUCKET;
-    const entry = buckets.get(bucket) ?? { count: 0, lastMarkerAt: Number.NEGATIVE_INFINITY };
-    entry.count += 1;
-    buckets.set(bucket, entry);
-    if (now - entry.lastMarkerAt < REFUSAL_MARKER_INTERVAL_MS) return null;
-    entry.lastMarkerAt = now;
+    const due = bump(buckets, headers, now);
+    if (!due) return null;
     const line =
-      `[ProxyAuth] refused 401 bucket=${bucket} n=${entry.count}` +
+      `[ProxyAuth] refused 401 bucket=${due.bucket} n=${due.entry.count}` +
       ` used=${usedHeader(headers)} present=${presentHeaders(headers)} model=${safeModel(model)}`;
+    logStderr(line);
+    return line;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The exempt lane's counterpart: an Anthropic request that presented a proxy
+ * credential (`x-proxy-key` / `x-api-key`) which did not match. Journal only —
+ * it changes no decision. Returns the marker line, else null. Never throws.
+ *
+ * A bare `authorization` never produces one: that is the client's own login,
+ * which the exemption is for (#412). This is the 04/12 stale-key signature.
+ */
+export function noteExemptKeyMismatch(
+  headers: RefusalHeaders,
+  model: unknown,
+  now: number = Date.now()
+): string | null {
+  try {
+    const used = usedHeader(headers);
+    if (used !== "x-proxy-key" && used !== "x-api-key") return null;
+    const due = bump(exemptBuckets, headers, now);
+    if (!due) return null;
+    const line =
+      `[ProxyAuth] exempt key mismatch bucket=${due.bucket} n=${due.entry.count}` +
+      ` used=${used} present=${presentHeaders(headers)} model=${safeModel(model)}`;
     logStderr(line);
     return line;
   } catch {
@@ -113,7 +169,15 @@ export function proxyAuthRefusalCounts(): Record<string, number> {
   return out;
 }
 
+/** Cumulative exempt-lane mismatches per bucket (tests). */
+export function proxyAuthExemptMismatchCounts(): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [bucket, entry] of exemptBuckets) out[bucket] = entry.count;
+  return out;
+}
+
 /** Test-only: module state is process-wide. */
 export function _resetProxyAuthRefusalsForTest(): void {
   buckets.clear();
+  exemptBuckets.clear();
 }

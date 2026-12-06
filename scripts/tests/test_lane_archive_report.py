@@ -48,7 +48,9 @@ Run: python scripts/tests/test_lane_archive_report.py
 The pins are `check()` calls that RAISE (#1471 form). Both legs judge them:
 the own runner reports `FAILED: n -> [...]` and exits 1, and under pytest a
 red pin fails its `test_*` function instead of leaving a green leg over a
-broken pin (review of #1473).
+broken pin (review of #1473). A red is booked ONCE, under its own name: the
+fixture guard (`_fixture`) lets a red pin through and books only an exception
+of the fixture itself.
 """
 
 import contextlib
@@ -91,6 +93,42 @@ def check(name, cond, detail=""):
         print("FAIL %s%s" % (name, (" -- " + detail) if detail else ""))
         FAILS.append(name)
         raise AssertionError(("%s -- %s" % (name, detail)) if detail else name)
+
+
+@contextlib.contextmanager
+def _fixture(label):
+    """The guard around a test's fixture. An exception of the FIXTURE (a
+    directory that does not build, a library that does not import) is booked
+    under `label`. A red pin is not: `check()` raises `AssertionError` since
+    #1471, and catching it here booked a real red a second time, under the
+    fixture's name (review of #1473)."""
+    try:
+        yield
+    except AssertionError:
+        raise
+    except Exception as exc:                          # pragma: no cover
+        check(label, False, "%s: %s" % (type(exc).__name__, exc))
+
+
+def test_a_red_pin_keeps_its_own_name():
+    """The fixture guard books a red pin ONCE, under its own name. The red is
+    MADE here on a pin of this file's own making, printed nowhere, and taken
+    out of `FAILS` right after the measure: the own runner does not book it."""
+    before = len(FAILS)
+    raised = None
+    with contextlib.redirect_stdout(io.StringIO()):
+        try:
+            with _fixture("child/the fixture builds"):
+                check("child/a red made for the measure", False, "made")
+        except AssertionError as exc:
+            raised = exc
+    booked = list(FAILS[before:])
+    del FAILS[before:]
+    check("guard/a red pin is booked once, under its own name",
+          raised is not None
+          and str(raised) == "child/a red made for the measure -- made"
+          and booked == ["child/a red made for the measure"],
+          "raised=%r booked=%r" % (raised, booked))
 
 
 # ------------------------------------------------------------- the fixtures
@@ -423,6 +461,8 @@ def test_equivalence():
         except RuntimeError as exc:
             check("desync/a shifted member aborts the read",
                   "desynchronised" in str(exc), str(exc)[:120])
+        except AssertionError:                         # a red pin: already booked
+            raise
         except Exception as exc:                      # pragma: no cover
             check("desync/a shifted member aborts the read", False,
                   "%s: %s" % (type(exc).__name__, exc))
@@ -440,22 +480,20 @@ def test_sevenz_pipeline():
         return
     tmp = tempfile.mkdtemp(prefix="lane-archive-7z-")
     try:
-        cdir = os.path.join(tmp, "corpus")
-        other = os.path.join(tmp, "other")
-        build_corpus(cdir)
-        build_other_day(other)
-        archive = build_archive(os.path.join(tmp, "captures-2026-12-02.7z"),
-                                cdir, other)
-        cutoff = datetime(2026, 12, 1, tzinfo=timezone.utc)
-        loose = ldr.build_report(cdir, cutoff, None)
-        report = lar.read_archive(archive, "2026-12-02", None, exe)
-        check("sevenz/pipeline == the loose table", table(report) == table(loose),
-              "%s != %s" % (table(report), table(loose)))
-        check("sevenz/pipeline counts the members", report["members"] == 8,
-              str(report["members"]))
-    except Exception as exc:                          # pragma: no cover
-        check("sevenz/pipeline == the loose table", False,
-              "%s: %s" % (type(exc).__name__, exc))
+        with _fixture("sevenz/pipeline == the loose table"):
+            cdir = os.path.join(tmp, "corpus")
+            other = os.path.join(tmp, "other")
+            build_corpus(cdir)
+            build_other_day(other)
+            archive = build_archive(os.path.join(tmp, "captures-2026-12-02.7z"),
+                                    cdir, other)
+            cutoff = datetime(2026, 12, 1, tzinfo=timezone.utc)
+            loose = ldr.build_report(cdir, cutoff, None)
+            report = lar.read_archive(archive, "2026-12-02", None, exe)
+            check("sevenz/pipeline == the loose table", table(report) == table(loose),
+                  "%s != %s" % (table(report), table(loose)))
+            check("sevenz/pipeline counts the members", report["members"] == 8,
+                  str(report["members"]))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -510,179 +548,177 @@ def test_main_exits():
     import py7zr
     tmp = tempfile.mkdtemp(prefix="lane-archive-exit-")
     try:
-        cdir = os.path.join(tmp, "corpus")
-        build_corpus(cdir)
-        good = build_archive(os.path.join(tmp, "captures-2026-12-02.7z"), cdir)
+        with _fixture("exit/the fixture builds and the files are written"):
+            cdir = os.path.join(tmp, "corpus")
+            build_corpus(cdir)
+            good = build_archive(os.path.join(tmp, "captures-2026-12-02.7z"), cdir)
 
-        code, _out, _err = _run_main(["--archive", good, "--json"])
-        check("exit/0 on a sound archive", code == 0, "code=%s" % code)
+            code, _out, _err = _run_main(["--archive", good, "--json"])
+            check("exit/0 on a sound archive", code == 0, "code=%s" % code)
 
-        code, _out, err = _run_main(["--archive", os.path.join(tmp, "absent.7z")])
-        check("exit/2 on an absent archive", code == 2, "code=%s" % code)
-        check("exit/2 on an absent archive says it in one line",
-              err.count("\n") == 1, repr(err))
+            code, _out, err = _run_main(["--archive", os.path.join(tmp, "absent.7z")])
+            check("exit/2 on an absent archive", code == 2, "code=%s" % code)
+            check("exit/2 on an absent archive says it in one line",
+                  err.count("\n") == 1, repr(err))
 
-        # An explicit 7z path that does not exist is a MISSING BINARY, not a
-        # broken archive: exit 2, never the desynchronised band (3).
-        code, _out, err = _run_main(["--archive", good, "--sevenz",
-                                     os.path.join(tmp, "absent.exe")])
-        check("exit/2 on an absent 7z binary", code == 2, "code=%s" % code)
-        check("exit/2 on an absent 7z binary says it in one line",
-              err.count("\n") == 1, repr(err))
+            # An explicit 7z path that does not exist is a MISSING BINARY, not a
+            # broken archive: exit 2, never the desynchronised band (3).
+            code, _out, err = _run_main(["--archive", good, "--sevenz",
+                                         os.path.join(tmp, "absent.exe")])
+            check("exit/2 on an absent 7z binary", code == 2, "code=%s" % code)
+            check("exit/2 on an absent 7z binary says it in one line",
+                  err.count("\n") == 1, repr(err))
 
-        # `py7zr` absent: the instrument cannot run — exit 2 as well.
-        saved = sys.modules.get("py7zr", None)
-        sys.modules["py7zr"] = None
-        try:
-            code, _out, err = _run_main(["--archive", good])
-        finally:
-            if saved is None:
-                sys.modules.pop("py7zr", None)
-            else:
-                sys.modules["py7zr"] = saved
-        check("exit/2 when py7zr is absent", code == 2, "code=%s" % code)
-        check("exit/2 when py7zr is absent says it in one line",
-              err.count("\n") == 1, repr(err))
-
-        # The ORDER of the except clauses. `InstrumentMissing` is documented
-        # as "not a RuntimeError" (exit 2, never the desynchronised band 3);
-        # what makes that true is that main() catches it FIRST. Derive the
-        # class from RuntimeError and the band must not move: swap the two
-        # clauses in main() and this reads 3.
-        base = lar.InstrumentMissing
-
-        class InstrumentAsRuntimeError(base, RuntimeError):
-            pass
-
-        lar.InstrumentMissing = InstrumentAsRuntimeError
-        saved = sys.modules.get("py7zr", None)
-        sys.modules["py7zr"] = None
-        try:
-            code, _out, err = _run_main(["--archive", good])
-        finally:
-            if saved is None:
-                sys.modules.pop("py7zr", None)
-            else:
-                sys.modules["py7zr"] = saved
-            lar.InstrumentMissing = base
-        check("exit/2 for a missing instrument, even as a RuntimeError",
-              code == 2, "code=%s" % code)
-
-        # An archive that is NOT a 7z file. py7zr answers Bad7zFile, which
-        # derives from Exception - neither OSError nor ValueError: unwrapped,
-        # the reader died with a TRACEBACK and exit 1. The realistic case is a
-        # replica cut mid-copy (21/09), pinned right below with a truncation.
-        junk = os.path.join(tmp, "junk.7z")
-        with open(junk, "wb") as fh:
-            fh.write(bytes((i * 37 + 11) % 256 for i in range(4096)))
-        code, _out, err = _run_main(["--archive", junk])
-        check("exit/2 on a file that is not a 7z archive", code == 2,
-              "code=%s" % code)
-        check("exit/2 on an unreadable archive says it in one line",
-              err.count("\n") == 1, repr(err))
-        check("exit/2 on an unreadable archive prints no traceback",
-              "Traceback" not in err, repr(err))
-        check("exit/2 on an unreadable archive names the cause",
-              "Bad7zFile" in err and "not a 7z file" in err
-              and "Traceback" not in err, repr(err))
-
-        # A copy cut mid-way: the sound archive, truncated.
-        with open(good, "rb") as fh:
-            sound = fh.read()
-        # A copy cut INSIDE the signature block: py7zr reads the 6-byte
-        # signature and then wants 4 more bytes. It is the case the re-review
-        # reproduced on a real archive ("next header size 23 exceeds the
-        # archive size"). WHICH family answers the cut is py7zr's business,
-        # and it moved: `struct.error` ("unpack requires a buffer of 4 bytes")
-        # on 1.1.3, `Bad7zFile` ("truncated archive: expected 4 bytes for a
-        # uint32") on 1.1.4, for the same 6 bytes. CI installs py7zr unpinned,
-        # so a real file pins the BAND here and nothing more; each family is
-        # pinned below, off a made raise.
-        cut = os.path.join(tmp, "cut-signature.7z")
-        with open(cut, "wb") as fh:
-            fh.write(sound[:6])
-        code, _out, err = _run_main(["--archive", cut])
-        check("exit/2 on a cut inside the signature block", code == 2,
-              "code=%s" % code)
-        check("exit/2 on a cut inside the signature block prints no traceback",
-              err.count("\n") == 1 and "Traceback" not in err, repr(err))
-        check("exit/2 on a cut inside the signature block names a known family",
-              ("Bad7zFile" in err or "struct.error" in err)
-              and "Traceback" not in err, repr(err))
-        seen = ("struct.error" if "struct.error" in err
-                else "Bad7zFile" if "Bad7zFile" in err else "?")
-        print("info  the signature-block cut raised %s (py7zr %s)"
-              % (seen, py7zr.__version__))
-
-        # Each family of the caught tuple, pinned WITHOUT py7zr: the open is
-        # MADE to raise, so the pin holds on every version. A family read off
-        # a real broken file is proven only on the version that raises it —
-        # on 1.1.4 nothing reaches `struct.error` through the cut above.
-        for family, raised in (
-                ("ArchiveError",
-                 (py7zr.exceptions.ArchiveError, "not a 7z file")),
-                ("struct.error",
-                 (struct.error, "unpack requires a buffer of 4 bytes")),
-                ("LZMAError",
-                 (lzma.LZMAError, "Corrupt input data"))):
-            label = "exit/2 when the open raises %s" % family
-            with _open_raises(*raised):
+            # `py7zr` absent: the instrument cannot run — exit 2 as well.
+            saved = sys.modules.get("py7zr", None)
+            sys.modules["py7zr"] = None
+            try:
                 code, _out, err = _run_main(["--archive", good])
-            check(label, code == 2, "code=%s" % code)
-            check(label + " and says it in one line",
-                  err.count("\n") == 1 and "Traceback" not in err, repr(err))
-            # Named by the INSTRUMENT: the line `_run_main` records for an
-            # escaped exception carries the same name, so `family in err`
-            # alone is satisfied by a traceback.
-            check(label + " and names that family itself",
-                  family in err and "Traceback" not in err, repr(err))
-        for share in (0.25, 0.5):
-            cut = os.path.join(tmp, "cut-%s.7z" % share)
-            with open(cut, "wb") as fh:
-                fh.write(sound[:int(len(sound) * share)])
-            code, _out, err = _run_main(["--archive", cut])
-            check("exit/2 on a truncated archive (%s of the file)" % share,
+            finally:
+                if saved is None:
+                    sys.modules.pop("py7zr", None)
+                else:
+                    sys.modules["py7zr"] = saved
+            check("exit/2 when py7zr is absent", code == 2, "code=%s" % code)
+            check("exit/2 when py7zr is absent says it in one line",
+                  err.count("\n") == 1, repr(err))
+
+            # The ORDER of the except clauses. `InstrumentMissing` is documented
+            # as "not a RuntimeError" (exit 2, never the desynchronised band 3);
+            # what makes that true is that main() catches it FIRST. Derive the
+            # class from RuntimeError and the band must not move: swap the two
+            # clauses in main() and this reads 3.
+            base = lar.InstrumentMissing
+
+            class InstrumentAsRuntimeError(base, RuntimeError):
+                pass
+
+            lar.InstrumentMissing = InstrumentAsRuntimeError
+            saved = sys.modules.get("py7zr", None)
+            sys.modules["py7zr"] = None
+            try:
+                code, _out, err = _run_main(["--archive", good])
+            finally:
+                if saved is None:
+                    sys.modules.pop("py7zr", None)
+                else:
+                    sys.modules["py7zr"] = saved
+                lar.InstrumentMissing = base
+            check("exit/2 for a missing instrument, even as a RuntimeError",
                   code == 2, "code=%s" % code)
-            check("exit/2 on a truncated archive (%s) prints no traceback" % share,
+
+            # An archive that is NOT a 7z file. py7zr answers Bad7zFile, which
+            # derives from Exception - neither OSError nor ValueError: unwrapped,
+            # the reader died with a TRACEBACK and exit 1. The realistic case is a
+            # replica cut mid-copy (21/09), pinned right below with a truncation.
+            junk = os.path.join(tmp, "junk.7z")
+            with open(junk, "wb") as fh:
+                fh.write(bytes((i * 37 + 11) % 256 for i in range(4096)))
+            code, _out, err = _run_main(["--archive", junk])
+            check("exit/2 on a file that is not a 7z archive", code == 2,
+                  "code=%s" % code)
+            check("exit/2 on an unreadable archive says it in one line",
+                  err.count("\n") == 1, repr(err))
+            check("exit/2 on an unreadable archive prints no traceback",
+                  "Traceback" not in err, repr(err))
+            check("exit/2 on an unreadable archive names the cause",
+                  "Bad7zFile" in err and "not a 7z file" in err
+                  and "Traceback" not in err, repr(err))
+
+            # A copy cut mid-way: the sound archive, truncated.
+            with open(good, "rb") as fh:
+                sound = fh.read()
+            # A copy cut INSIDE the signature block: py7zr reads the 6-byte
+            # signature and then wants 4 more bytes. It is the case the re-review
+            # reproduced on a real archive ("next header size 23 exceeds the
+            # archive size"). WHICH family answers the cut is py7zr's business,
+            # and it moved: `struct.error` ("unpack requires a buffer of 4 bytes")
+            # on 1.1.3, `Bad7zFile` ("truncated archive: expected 4 bytes for a
+            # uint32") on 1.1.4, for the same 6 bytes. CI installs py7zr unpinned,
+            # so a real file pins the BAND here and nothing more; each family is
+            # pinned below, off a made raise.
+            cut = os.path.join(tmp, "cut-signature.7z")
+            with open(cut, "wb") as fh:
+                fh.write(sound[:6])
+            code, _out, err = _run_main(["--archive", cut])
+            check("exit/2 on a cut inside the signature block", code == 2,
+                  "code=%s" % code)
+            check("exit/2 on a cut inside the signature block prints no traceback",
                   err.count("\n") == 1 and "Traceback" not in err, repr(err))
+            check("exit/2 on a cut inside the signature block names a known family",
+                  ("Bad7zFile" in err or "struct.error" in err)
+                  and "Traceback" not in err, repr(err))
+            seen = ("struct.error" if "struct.error" in err
+                    else "Bad7zFile" if "Bad7zFile" in err else "?")
+            print("info  the signature-block cut raised %s (py7zr %s)"
+                  % (seen, py7zr.__version__))
 
-        # The third family: a byte-flipped payload. py7zr writes the header
-        # LZMA-COMPRESSED at the end of the file, so corrupting the bytes that
-        # end 32 B before the end makes the OPEN raise `lzma.LZMAError`
-        # ("Corrupt input data") - not `Bad7zFile`, not `struct.error`. The
-        # offset is taken FROM THE END on purpose: the archive is not
-        # byte-identical from one build to the next (794-803 B measured over
-        # four builds of this corpus), and an offset from the start would
-        # drift out of the header.
-        flip = bytearray(sound)
-        for i in range(len(flip) - 40, len(flip) - 32):
-            flip[i] ^= 0xFF
-        flipped = os.path.join(tmp, "flipped.7z")
-        with open(flipped, "wb") as fh:
-            fh.write(bytes(flip))
-        code, _out, err = _run_main(["--archive", flipped])
-        check("exit/2 on a byte-flipped encoded header", code == 2,
-              "code=%s" % code)
-        check("exit/2 on a byte-flipped encoded header prints no traceback",
-              err.count("\n") == 1 and "Traceback" not in err, repr(err))
-        check("exit/2 on a byte-flipped encoded header names the family",
-              "LZMAError" in err and "Traceback" not in err, repr(err))
+            # Each family of the caught tuple, pinned WITHOUT py7zr: the open is
+            # MADE to raise, so the pin holds on every version. A family read off
+            # a real broken file is proven only on the version that raises it —
+            # on 1.1.4 nothing reaches `struct.error` through the cut above.
+            for family, raised in (
+                    ("ArchiveError",
+                     (py7zr.exceptions.ArchiveError, "not a 7z file")),
+                    ("struct.error",
+                     (struct.error, "unpack requires a buffer of 4 bytes")),
+                    ("LZMAError",
+                     (lzma.LZMAError, "Corrupt input data"))):
+                label = "exit/2 when the open raises %s" % family
+                with _open_raises(*raised):
+                    code, _out, err = _run_main(["--archive", good])
+                check(label, code == 2, "code=%s" % code)
+                check(label + " and says it in one line",
+                      err.count("\n") == 1 and "Traceback" not in err, repr(err))
+                # Named by the INSTRUMENT: the line `_run_main` records for an
+                # escaped exception carries the same name, so `family in err`
+                # alone is satisfied by a traceback.
+                check(label + " and names that family itself",
+                      family in err and "Traceback" not in err, repr(err))
+            for share in (0.25, 0.5):
+                cut = os.path.join(tmp, "cut-%s.7z" % share)
+                with open(cut, "wb") as fh:
+                    fh.write(sound[:int(len(sound) * share)])
+                code, _out, err = _run_main(["--archive", cut])
+                check("exit/2 on a truncated archive (%s of the file)" % share,
+                      code == 2, "code=%s" % code)
+                check("exit/2 on a truncated archive (%s) prints no traceback" % share,
+                      err.count("\n") == 1 and "Traceback" not in err, repr(err))
 
-        # A member whose CONTENT contradicts its NAME: the stream is
-        # desynchronised — exit 3, and no table.
-        bad_dir = os.path.join(tmp, "bad")
-        os.makedirs(bad_dir, exist_ok=True)
-        with open(os.path.join(bad_dir, "req-%d-%d-%s-direct.json"
-                               % (PID, 7, TS)), "w",
-                  encoding="utf-8", newline="\n") as fh:
-            fh.write(req_text(ts=OTHER_DAY))
-        bad = build_archive(os.path.join(tmp, "captures-2026-12-02.7z"), bad_dir)
-        code, out, err = _run_main(["--archive", bad])
-        check("exit/3 on a desynchronised stream", code == 3, "code=%s" % code)
-        check("exit/3 renders no table", "nb-coder" not in out, out[:120])
-    except Exception as exc:                          # pragma: no cover
-        check("exit/the fixture builds and the files are written", False,
-              "%s: %s" % (type(exc).__name__, exc))
+            # The third family: a byte-flipped payload. py7zr writes the header
+            # LZMA-COMPRESSED at the end of the file, so corrupting the bytes that
+            # end 32 B before the end makes the OPEN raise `lzma.LZMAError`
+            # ("Corrupt input data") - not `Bad7zFile`, not `struct.error`. The
+            # offset is taken FROM THE END on purpose: the archive is not
+            # byte-identical from one build to the next (794-803 B measured over
+            # four builds of this corpus), and an offset from the start would
+            # drift out of the header.
+            flip = bytearray(sound)
+            for i in range(len(flip) - 40, len(flip) - 32):
+                flip[i] ^= 0xFF
+            flipped = os.path.join(tmp, "flipped.7z")
+            with open(flipped, "wb") as fh:
+                fh.write(bytes(flip))
+            code, _out, err = _run_main(["--archive", flipped])
+            check("exit/2 on a byte-flipped encoded header", code == 2,
+                  "code=%s" % code)
+            check("exit/2 on a byte-flipped encoded header prints no traceback",
+                  err.count("\n") == 1 and "Traceback" not in err, repr(err))
+            check("exit/2 on a byte-flipped encoded header names the family",
+                  "LZMAError" in err and "Traceback" not in err, repr(err))
+
+            # A member whose CONTENT contradicts its NAME: the stream is
+            # desynchronised — exit 3, and no table.
+            bad_dir = os.path.join(tmp, "bad")
+            os.makedirs(bad_dir, exist_ok=True)
+            with open(os.path.join(bad_dir, "req-%d-%d-%s-direct.json"
+                                   % (PID, 7, TS)), "w",
+                      encoding="utf-8", newline="\n") as fh:
+                fh.write(req_text(ts=OTHER_DAY))
+            bad = build_archive(os.path.join(tmp, "captures-2026-12-02.7z"), bad_dir)
+            code, out, err = _run_main(["--archive", bad])
+            check("exit/3 on a desynchronised stream", code == 3, "code=%s" % code)
+            check("exit/3 renders no table", "nb-coder" not in out, out[:120])
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -750,85 +786,121 @@ def test_the_child_is_reaped():
     import py7zr
     tmp = tempfile.mkdtemp(prefix="lane-archive-child-")
     try:
-        cdir = os.path.join(tmp, "corpus")
-        build_corpus(cdir)
-        archive = build_archive(os.path.join(tmp, "captures-2026-12-02.7z"), cdir)
-        header = lar.read_header(archive, "2026-12-02")
-        outdir = os.path.join(tmp, "out")
-        with py7zr.SevenZipFile(archive, "r") as z:
-            z.extractall(path=outdir)
-        stream_path = os.path.join(tmp, "stream.bin")
-        size_sum = 0
-        with open(stream_path, "wb") as fh:
-            for stored, _name, size in header:
-                with open(os.path.join(outdir, stored.replace("/", os.sep)),
-                          "rb") as member:
-                    fh.write(member.read())
-                size_sum += size
-        check("child/the stand-in stream is the day's members",
-              size_sum > 0 and size_sum == os.path.getsize(stream_path),
-              "%d != %d" % (size_sum, os.path.getsize(stream_path)))
+        with _fixture("child/the fixture builds"):
+            cdir = os.path.join(tmp, "corpus")
+            build_corpus(cdir)
+            archive = build_archive(os.path.join(tmp, "captures-2026-12-02.7z"), cdir)
+            header = lar.read_header(archive, "2026-12-02")
+            outdir = os.path.join(tmp, "out")
+            with py7zr.SevenZipFile(archive, "r") as z:
+                z.extractall(path=outdir)
+            stream_path = os.path.join(tmp, "stream.bin")
+            size_sum = 0
+            with open(stream_path, "wb") as fh:
+                for stored, _name, size in header:
+                    with open(os.path.join(outdir, stored.replace("/", os.sep)),
+                              "rb") as member:
+                        fh.write(member.read())
+                    size_sum += size
+            check("child/the stand-in stream is the day's members",
+                  size_sum > 0 and size_sum == os.path.getsize(stream_path),
+                  "%d != %d" % (size_sum, os.path.getsize(stream_path)))
 
-        # 1. A non-zero exit with a consistent stream: exit 2, one line.
-        failing = _fake_sevenz(tmp, stream_path, "exit1", code=1)
-        code, out, err = _run_main(["--archive", archive, "--sevenz", failing])
-        check("child/a non-zero 7z exit is refused (exit 2)", code == 2,
-              "code=%s err=%r" % (code, err))
-        check("child/a non-zero 7z exit says it in one line",
-              err.count("\n") == 1 and "Traceback" not in err, repr(err))
-        check("child/a non-zero 7z exit names the exit code",
-              "7z exited 1" in err, repr(err))
-        check("child/a non-zero 7z exit renders no table",
-              LANE_A not in out, out[:200])
+            # 1. A non-zero exit with a consistent stream: exit 2, one line.
+            failing = _fake_sevenz(tmp, stream_path, "exit1", code=1)
+            code, out, err = _run_main(["--archive", archive, "--sevenz", failing])
+            check("child/a non-zero 7z exit is refused (exit 2)", code == 2,
+                  "code=%s err=%r" % (code, err))
+            check("child/a non-zero 7z exit says it in one line",
+                  err.count("\n") == 1 and "Traceback" not in err, repr(err))
+            check("child/a non-zero 7z exit names the exit code",
+                  "7z exited 1" in err, repr(err))
+            check("child/a non-zero 7z exit renders no table",
+                  LANE_A not in out, out[:200])
 
-        # 2. A chatty child: >64 KiB of stderr BEFORE the stream. Read late,
-        #    this deadlocks; drained concurrently, the run completes.
-        flooder = _fake_sevenz(tmp, stream_path, "flood", code=0,
-                               flood=256 * 1024, flood_first=True)
-        try:
-            p = subprocess.run(
-                [sys.executable,
-                 os.path.join(_HERE, "..", "lane-archive-report.py"),
-                 "--archive", archive, "--sevenz", flooder],
-                capture_output=True, text=True, encoding="utf-8",
-                errors="replace", timeout=120,
-                env={**os.environ, "PYTHONIOENCODING": "utf-8"})
-            rc, out, err = p.returncode, p.stdout or "", p.stderr or ""
-            timed_out = False
-        except subprocess.TimeoutExpired as exc:
-            rc, out, err, timed_out = None, "", str(exc), True
-        check("child/a 256 KiB stderr flood before the stream does not deadlock",
-              not timed_out, "timed out (the stderr pipe was read too late)")
-        check("child/a flooded child still renders the day (exit 0)",
-              rc == 0 and "Traceback" not in out + err,
-              "rc=%s out=%r err=%r" % (rc, out[:200], err[:200]))
-        check("child/the flood does not swallow the table",
-              LANE_A in out or "nb-coder" in out, out[:200])
-
-        # 3. A child that emits its stream then NEVER exits: the wait is
-        #    BOUNDED (review of #1473). The bound is a module constant, so the
-        #    pin spends 0.4 s instead of the real 30 s — and the lingerer
-        #    exits by itself 2 s later, so even the unbounded form finishes
-        #    (red on the message pin) instead of hanging the suite.
-        lingerer = _fake_sevenz(tmp, stream_path, "hang", code=0, hang=2)
-        saved = lar.EXIT_TIMEOUT_S
-        lar.EXIT_TIMEOUT_S = 0.4
-        try:
+            # 2. A chatty child: >64 KiB of stderr BEFORE the stream. Read late,
+            #    this deadlocks; drained concurrently, the run completes.
+            flooder = _fake_sevenz(tmp, stream_path, "flood", code=0,
+                                   flood=256 * 1024, flood_first=True)
             try:
-                lar.read_archive(archive, "2026-12-02", sevenz=lingerer)
-                verdict = None
-            except ValueError as exc:
-                verdict = str(exc)
-        finally:
-            lar.EXIT_TIMEOUT_S = saved
-        check("child/a child that never exits is killed at the bound",
-              verdict is not None, "read_archive returned a report")
-        check("child/the bound says so in one line",
-              verdict is not None and "\n" not in verdict
-              and "did not exit within 0.4 s" in verdict, repr(verdict))
-    except Exception as exc:                          # pragma: no cover
-        check("child/the fixture builds", False,
-              "%s: %s" % (type(exc).__name__, exc))
+                p = subprocess.run(
+                    [sys.executable,
+                     os.path.join(_HERE, "..", "lane-archive-report.py"),
+                     "--archive", archive, "--sevenz", flooder],
+                    capture_output=True, text=True, encoding="utf-8",
+                    errors="replace", timeout=120,
+                    env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+                rc, out, err = p.returncode, p.stdout or "", p.stderr or ""
+                timed_out = False
+            except subprocess.TimeoutExpired as exc:
+                rc, out, err, timed_out = None, "", str(exc), True
+            check("child/a 256 KiB stderr flood before the stream does not deadlock",
+                  not timed_out, "timed out (the stderr pipe was read too late)")
+            check("child/a flooded child still renders the day (exit 0)",
+                  rc == 0 and "Traceback" not in out + err,
+                  "rc=%s out=%r err=%r" % (rc, out[:200], err[:200]))
+            check("child/the flood does not swallow the table",
+                  LANE_A in out or "nb-coder" in out, out[:200])
+
+            # 3. A child that emits its stream then NEVER exits: the wait is
+            #    BOUNDED (review of #1473). The bound is a module constant, so the
+            #    pin spends 0.4 s instead of the real 30 s — and the lingerer
+            #    exits by itself 2 s later, so even the unbounded form finishes
+            #    (red on the message pin) instead of hanging the suite.
+            lingerer = _fake_sevenz(tmp, stream_path, "hang", code=0, hang=2)
+            saved = lar.EXIT_TIMEOUT_S
+            lar.EXIT_TIMEOUT_S = 0.4
+            try:
+                try:
+                    lar.read_archive(archive, "2026-12-02", sevenz=lingerer)
+                    verdict = None
+                except ValueError as exc:
+                    verdict = str(exc)
+            finally:
+                lar.EXIT_TIMEOUT_S = saved
+            check("child/a child that never exits is killed at the bound",
+                  verdict is not None, "read_archive returned a report")
+            check("child/the bound says so in one line",
+                  verdict is not None and "\n" not in verdict
+                  and "did not exit within 0.4 s" in verdict, repr(verdict))
+
+            # 4. A reader that fails MID-stream keeps its own cause (review of
+            #    #1473). Its exception closes stdout early; the child then
+            #    dies on the broken pipe or exits non-zero, and its verdict
+            #    used to replace the real cause. The reader is MADE to fail
+            #    after a few bytes of a stream the stand-in delivers in full.
+            class ReaderGaveUp(Exception):
+                pass
+
+            def quitting_reader(_header, stream, _lane_filter=None):
+                stream.read(16)
+                raise ReaderGaveUp("made: the reader failed mid-stream")
+
+            real_read_stream = lar.read_stream
+            lar.read_stream = quitting_reader
+            try:
+                caught = None
+                try:
+                    lar.read_archive(archive, "2026-12-02", sevenz=failing)
+                except Exception as exc:
+                    caught = exc
+                check("child/a reader that failed mid-stream keeps its cause",
+                      isinstance(caught, ReaderGaveUp),
+                      "read_archive raised %s: %s" % (type(caught).__name__, caught))
+                lar.EXIT_TIMEOUT_S = 0.4
+                try:
+                    caught = None
+                    try:
+                        lar.read_archive(archive, "2026-12-02", sevenz=lingerer)
+                    except Exception as exc:
+                        caught = exc
+                    check("child/a failed reader is not answered by the bound's verdict",
+                          isinstance(caught, ReaderGaveUp),
+                          "read_archive raised %s: %s" % (type(caught).__name__, caught))
+                finally:
+                    lar.EXIT_TIMEOUT_S = saved
+            finally:
+                lar.read_stream = real_read_stream
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -841,6 +913,7 @@ if __name__ == "__main__":
     test_sevenz_pipeline()
     test_main_exits()
     test_the_child_is_reaped()
+    test_a_red_pin_keeps_its_own_name()
     if FAILS:
         print("FAILED: %d -> %s" % (len(FAILS), FAILS))
         sys.exit(1)

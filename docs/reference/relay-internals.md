@@ -687,6 +687,16 @@ unmarked — same shape, not measured here; a follow-up grain.
 with `forward failed (hub HTTP`. With both ends on the new image a dead model
 produces the former only, and never `forward-http-502`.
 
+**#1239 (2026-12-06) — the liveness probe's fast answer rides the same line.**
+A seat's watchdog now names its probe (`x-claudish-probe: 1`); the relay copies
+the inbound headers to the hub, so the header crosses with no relay change, and
+the hub answers a probe at once with a 529 MARKED `x-claudish-upstream-error: 1`
+(the provider answered busy — the same fact #1213 names, sooner). A marked 529
+is passed through on the `(#1213)` line alone, marker intact: the `(#299)` line
+is now the UNMARKED 529's — a patience that ran to its end. Before this a
+marked 529 would have written both, one line per probe under every sustained
+overload. Pins: `relay.test.ts`, "#1239".
+
 **Rollout.** A seat needs its container recreated to produce the marker (hub) or
 to honour it (sidecar). A hub recreated first changes nothing for old relays
 (they ignore the header); a relay recreated first changes nothing against an old

@@ -100,8 +100,18 @@ export interface ProviderTransport {
    * STEP attempt — on expiry the call rejects with StepBusyError so the
    * cascade can skip forward. Undefined (nominal, walk, non-cascade callers)
    * keeps the unbounded FIFO of today.
+   *
+   * `opts.livenessProbe` (#1239): the request named itself a liveness probe
+   * (`x-claudish-probe: 1`, handlers/shared/liveness-probe.ts). A transport
+   * that retries a plain 429 on its own ladder gives the first 429 back AT
+   * ONCE instead — the ladder is a wait for a busy provider, like the
+   * handler's overload patience, and a probe forgoes both. It does not touch
+   * the concurrency-slot wait (`busyWaitMs`).
    */
-  enqueueRequest?(fetchFn: () => Promise<Response>, opts?: { busyWaitMs?: number }): Promise<Response>;
+  enqueueRequest?(
+    fetchFn: () => Promise<Response>,
+    opts?: { busyWaitMs?: number; livenessProbe?: boolean }
+  ): Promise<Response>;
 
   /**
    * Optional exact prompt count from the provider's own tokenizer (#674).

@@ -12,7 +12,13 @@ import { homedir } from "node:os";
 import type { ProviderTransport, StreamFormat } from "./types.js";
 import type { RemoteProvider } from "../../handlers/shared/remote-provider-types.js";
 import { LocalModelQueue } from "../../handlers/shared/local-queue.js";
-import { ConcurrencyLimiter } from "../../handlers/shared/concurrency-limiter.js";
+import {
+  ConcurrencyLimiter,
+  describeConcurrencyCap,
+  holdSlotForResponseBody,
+  releaseHeldSlot,
+  slotHoldDisabled,
+} from "../../handlers/shared/concurrency-limiter.js";
 import { log } from "../../logger.js";
 import { KimiOAuth } from "../../auth/kimi-oauth.js";
 import { isQuotaWall } from "./quota-wall.js";
@@ -29,6 +35,8 @@ export class AnthropicProviderTransport implements ProviderTransport {
   private apiKey: string;
   private maxConcurrency?: number;
   private limiter?: ConcurrencyLimiter;
+  /** #1487 — false under `CLAUDISH_CONCURRENCY_HOLD=0`: the slot goes back at the headers. */
+  private holdForBody: boolean;
 
   constructor(provider: RemoteProvider, apiKey: string, maxConcurrency?: number) {
     this.provider = provider;
@@ -38,16 +46,17 @@ export class AnthropicProviderTransport implements ProviderTransport {
     this.displayName = AnthropicProviderTransport.formatDisplayName(provider.name);
     this.clientAttribution = provider.clientAttribution === true;
 
-    if (this.maxConcurrency !== undefined) {
-      log(
-        `[${this.displayName}] Concurrency: ${this.maxConcurrency === 0 ? "unlimited" : this.maxConcurrency}`
-      );
-    }
     // Per-instance cap (independent per provider — see ConcurrencyLimiter docs).
     // 0 = unlimited (no limiter). Gated by CLAUDISH_LOCAL_QUEUE_ENABLED.
-    if (this.maxConcurrency !== undefined && this.maxConcurrency > 0 && LocalModelQueue.isEnabled()) {
+    // #1487 (2): the cap is announced only as applied — the banner is derived
+    // from whether a limiter was BUILT, never from the declared value alone.
+    const gateOpen = LocalModelQueue.isEnabled();
+    this.holdForBody = !slotHoldDisabled();
+    if (this.maxConcurrency !== undefined && this.maxConcurrency > 0 && gateOpen) {
       this.limiter = new ConcurrencyLimiter(this.maxConcurrency, this.displayName);
     }
+    const banner = describeConcurrencyCap(this.maxConcurrency, gateOpen, this.displayName);
+    if (banner) log(banner.line, banner.forceConsole);
   }
 
   getEndpoint(): string {
@@ -123,7 +132,10 @@ export class AnthropicProviderTransport implements ProviderTransport {
    * backoff-retry + cross-provider fallback), since it isn't visible from the
    * Response status alone.
    */
-  async enqueueRequest(fetchFn: () => Promise<Response>, opts?: { busyWaitMs?: number }): Promise<Response> {
+  async enqueueRequest(
+    fetchFn: () => Promise<Response>,
+    opts?: { busyWaitMs?: number; livenessProbe?: boolean }
+  ): Promise<Response> {
     // Gates the fetch, not the backoff sleep — see OpenAIProviderTransport for
     // the full rationale. A slot held across a backoff blocks the lane while the
     // backend is idle; here that matters most, because these providers share one
@@ -134,10 +146,25 @@ export class AnthropicProviderTransport implements ProviderTransport {
     // iteration, and a bound riding a retry surfaces as a skip for a request
     // the backend already 429'd (see OpenAIProviderTransport for the full text).
     let firstAdmission = true;
-    const gate = (fn: () => Promise<Response>): Promise<Response> => {
+    const gate = async (fn: () => Promise<Response>): Promise<Response> => {
       const budget = firstAdmission ? opts?.busyWaitMs : undefined;
       firstAdmission = false;
-      return this.limiter ? this.limiter.run(fn, budget) : fn();
+      if (!this.limiter) return fn();
+      // #1487 — the slot is held for the response BODY, not for the headers
+      // (see OpenAIProviderTransport for the full text).
+      const release = await this.limiter.acquire(budget);
+      let response: Response;
+      try {
+        response = await fn();
+      } catch (err) {
+        release();
+        throw err;
+      }
+      if (!this.holdForBody) {
+        release();
+        return response;
+      }
+      return holdSlotForResponseBody(response, release, this.displayName);
     };
 
     const runWith429Retry = async (): Promise<Response> => {
@@ -148,7 +175,9 @@ export class AnthropicProviderTransport implements ProviderTransport {
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         const response = await gate(fetchFn);
 
-        if (response.status === 429 && attempt < maxRetries) {
+        // #1239: a liveness probe does not climb this ladder — the first 429
+        // goes back at once (see OpenAIProviderTransport.enqueueRequest).
+        if (response.status === 429 && attempt < maxRetries && !opts?.livenessProbe) {
           lastResponse = response;
           // A wall will still be a wall after the ladder — give up now so the
           // caller's deadline is not spent asleep. Bursts still retry (narrow predicate).
@@ -159,6 +188,10 @@ export class AnthropicProviderTransport implements ProviderTransport {
           // the fetch abort, which destroys the body the cascade needs to skip
           // on. The 429 surfaces intact; ComposedHandler annotates it busy.
           if (await isConcurrencyRefusalResponse(response)) return response;
+          // #1487 — discarded unread: nothing will ever read this body, so its
+          // slot goes back now rather than at the hold ceiling (see
+          // OpenAIProviderTransport for the full text).
+          releaseHeldSlot(response);
           const retryAfter = response.headers.get("Retry-After");
           let delayMs: number;
           if (retryAfter && !Number.isNaN(Number(retryAfter))) {
@@ -188,7 +221,8 @@ export class AnthropicProviderTransport implements ProviderTransport {
         // At most one forced line per affected request, mutually exclusive with
         // the quota-wall short-circuit above — so WHICH line appears is how you
         // tell from outside whether that short-circuit fired.
-        if (response.status === 429) {
+        // #1239: not for a probe either — nothing was slept.
+        if (response.status === 429 && !opts?.livenessProbe) {
           log(
             `[${this.displayName}] 429 ladder exhausted after ${maxRetries} retries / ` +
               `${(sleptMs / 1000).toFixed(1)}s asleep — returning the last 429`,

@@ -29,6 +29,7 @@ import { clientRequestedThinking } from "./shared/client-thinking.js";
 import { clientAttributionEnabled, clientAttributionHeaders } from "./shared/client-attribution.js";
 import { setServedModel } from "./shared/served-model-header.js";
 import { CLIENT_GONE_HEADER } from "./shared/client-gone.js";
+import { isLivenessProbe } from "./shared/liveness-probe.js";
 import { UPSTREAM_ERROR_HEADER, UPSTREAM_ERROR_MARKER } from "./shared/upstream-error-marker.js";
 import { compressUpstreamRequestBody } from "./shared/upstream-compression.js";
 import { transformOpenAIToClaude } from "../transform.js";
@@ -1380,6 +1381,10 @@ export class ComposedHandler implements ModelHandler {
             // budget — nominal / walk / non-cascade callers read undefined and
             // keep today's unbounded FIFO.
             busyWaitMs: cascadeStepBusyWaitMs(c),
+            // #1239: the third wait a busy provider triggers — the transport's
+            // own 429 ladder (up to 60 s, 150 s under `Retry-After: 30`) runs
+            // BEFORE the patience below is ever reached.
+            livenessProbe: isLivenessProbe(c),
           })
         : await doFetch();
     } catch (error: any) {
@@ -1583,7 +1588,19 @@ export class ComposedHandler implements ModelHandler {
       walkOwnsIt =
         concurrencyRefusal && isCascadeWalkEligible(c as unknown as object) &&
         (concurrencyPatienceDisabled() || await hasNonLastWalkTarget(c as unknown as object));
-      if (transientContention && !stepConcurrencyRefusal && !walkOwnsIt) {
+      // #1239 — a liveness probe does not wait. The provider HAS answered busy;
+      // that is what opened this branch. The patience exists so a real turn
+      // outlives a busy minute, and a probe's caller carries a bound of its own
+      // that the patience outlasts (90 s on every seat's watchdog, against
+      // ~305 s here): two probes dying inside this wait restarted a healthy
+      // sidecar on myia-po-2026, 2026-12-06 00:21Z. The branch below answers the
+      // probe instead; every other request keeps the full ladder.
+      if (
+        transientContention &&
+        !stepConcurrencyRefusal &&
+        !walkOwnsIt &&
+        !isLivenessProbe(c)
+      ) {
         const recovered = await this.patientOverloadBackoff(doFetch, clientGone);
         // #1209 (2/2) — the client left during the patience. The overload was
         // real and was logged as such; but a 529 answered here would walk the
@@ -1598,6 +1615,14 @@ export class ComposedHandler implements ModelHandler {
         }
         if (recovered) response = recovered;
         // null = exhausted → response stays the overload → !response.ok below → 529
+      } else if (transientContention && !stepConcurrencyRefusal && !walkOwnsIt) {
+        // #1239 — reached only by a liveness probe (the first branch took every
+        // other waiting request). `response` stays the overload: nothing is
+        // retried, and the !response.ok path below converts it to the 529.
+        log(
+          `[Overload] [${this.provider.displayName}] liveness probe under HTTP ${response.status} - patience skipped (#1239)`,
+          true // forceConsole — operational event
+        );
       } else if (stepConcurrencyRefusal) {
         log(
           `[Overload] [${this.provider.displayName}] concurrency refusal (code 1302) on a cascade step — skipping the patient backoff, the successor serves (#679)`,
@@ -1959,7 +1984,9 @@ export class ComposedHandler implements ModelHandler {
         const walkOwnsRefusal = concurrencyRefusal && walkOwnsIt;
         if (isTransientOverload(response.status, errorText) || (concurrencyRefusal && !walkOwnsRefusal)) {
           logStderr(
-            `[Overload] [${this.provider.displayName}] HTTP ${response.status} transient overload → returning 529 overloaded_error (patient ~5min backoff exhausted)`
+            isLivenessProbe(c)
+              ? `[Overload] [${this.provider.displayName}] HTTP ${response.status} transient overload → returning 529 overloaded_error at once (liveness probe, patience skipped #1239)`
+              : `[Overload] [${this.provider.displayName}] HTTP ${response.status} transient overload → returning 529 overloaded_error (patient ~5min backoff exhausted)`
           );
           c.header("Retry-After", "5");
           const overloaded = c.json(
@@ -1970,6 +1997,17 @@ export class ComposedHandler implements ModelHandler {
             ),
             529 as any
           );
+          // #1239 — a liveness probe's 529 carries the #1213 marker, and this
+          // is the same fact #1213 names, sooner: the provider DID answer busy
+          // (that is what opened this branch), and only the patience that would
+          // have preceded this answer was skipped above — for the probe alone.
+          // Marked, so a watchdog on the far side of a relay reads "the pipeline
+          // spoke, its provider is busy" where it used to time out. A non-probe
+          // 529 stays unmarked: it is the hub's own conversion, and the pinned
+          // #1213 rule is unchanged for it.
+          if (isLivenessProbe(c)) {
+            overloaded.headers.set(UPSTREAM_ERROR_HEADER, UPSTREAM_ERROR_MARKER);
+          }
           // #679 — same wire the bounded busy 529 rides: a cascade step
           // advances with no mark; everyone else sees the 529 unchanged.
           if (concurrencyRefusal) {
@@ -2128,7 +2166,13 @@ export class ComposedHandler implements ModelHandler {
         const maxRlRetries = 6;
         let rlAttempt = 0;
         let peeked = await peekStreamStart(response);
-        while (peeked.cls === "rate-limit" && rlAttempt < maxRlRetries) {
+        // #1239 — a liveness probe does not temporize either. This is the same
+        // wait as the HTTP patience above, delivered on a 200: the headers
+        // arrive at once and the error only after the spread, so a probe's
+        // caller still times out inside it. The loop is skipped for the probe
+        // only, and the "still rate-limited" branch below answers the 529.
+        const probeSkipsTemporize = isLivenessProbe(c);
+        while (peeked.cls === "rate-limit" && rlAttempt < maxRlRetries && !probeSkipsTemporize) {
           // Same base as the HTTP patient loop, so the one test hook
           // (`setPatientBackoffTimingsForTests`) drives both spreads; at the
           // production base (5000 ms) this is the unchanged 5000 × 2ⁿ.
@@ -2187,7 +2231,9 @@ export class ComposedHandler implements ModelHandler {
             );
           }
           log(
-            `[Overload] [${this.provider.displayName}] in-stream overload persisted after ${rlAttempt} retr${rlAttempt === 1 ? "y" : "ies"} → returning 529 overloaded_error (patient backoff exhausted)`,
+            probeSkipsTemporize
+              ? `[Overload] [${this.provider.displayName}] in-stream rate limit on a liveness probe - temporizing skipped (#1239)`
+              : `[Overload] [${this.provider.displayName}] in-stream overload persisted after ${rlAttempt} retr${rlAttempt === 1 ? "y" : "ies"} → returning 529 overloaded_error (patient backoff exhausted)`,
             true // forceConsole — operational event, must be visible without --debug
           );
           try {
@@ -2222,14 +2268,22 @@ export class ComposedHandler implements ModelHandler {
           // own backoff. Retry-After nudges impatient clients to wait rather
           // than hammer a server that already warned us.
           c.header("Retry-After", "5");
-          return c.json(
+          const overloaded = c.json(
             wrapAnthropicError(
               529,
-              `${this.provider.displayName} temporarily overloaded (concurrency limit); ${rlAttempt} retr${rlAttempt === 1 ? "y" : "ies"} exhausted — please retry shortly`,
+              probeSkipsTemporize
+                ? `${this.provider.displayName} temporarily overloaded (concurrency limit) — liveness probe, patience skipped`
+                : `${this.provider.displayName} temporarily overloaded (concurrency limit); ${rlAttempt} retr${rlAttempt === 1 ? "y" : "ies"} exhausted — please retry shortly`,
               "overloaded_error"
             ),
             529 as any
           );
+          // #1239 — the same marker, for the same reason, as the HTTP overload
+          // conversion above: the provider answered busy in its first frame.
+          if (probeSkipsTemporize) {
+            overloaded.headers.set(UPSTREAM_ERROR_HEADER, UPSTREAM_ERROR_MARKER);
+          }
+          return overloaded;
         }
         // healthy or other-error → use the peeked (tee'd, full) stream below.
         response = peeked.response;
