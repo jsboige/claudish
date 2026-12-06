@@ -2286,9 +2286,10 @@ function Get-DockerEventsSilentWindowVerdict {
             block was dropped as incomplete (`ConvertFrom-DockerStartedAtProbe`
             never guesses one), and a PARTIALLY read window is not a
             measurement: it is the #1399 miss in a rarer shape (#1424 review).
-            -1 disables the gate for callers that do not know the count. A
-            hole already proven by the readings outranks it -- the verdict is
-            the same (not read, hold), and the hole is the actionable half.
+            The count is MANDATORY: a default would let a caller switch the
+            gate off without saying so (#1424 review). A hole already proven
+            by the readings outranks it -- the verdict is the same (not read,
+            hold), and the hole is the actionable half.
     #>
     param(
         [bool]$ProbeAnswered,
@@ -2296,7 +2297,7 @@ function Get-DockerEventsSilentWindowVerdict {
         $Readings = @(),
         [string]$SinceUtc,
         [string]$WindowEndUtc,
-        [int]$ExpectedCount = -1
+        [Parameter(Mandatory = $true)][int]$ExpectedCount
     )
 
     if (-not $ProbeAnswered) {
@@ -2308,7 +2309,6 @@ function Get-DockerEventsSilentWindowVerdict {
             Reason           = 'silent-window-engine-unresponsive'
             Note             = ('docker events returned nothing and the liveness probe did not answer ({0}) -- an unanswered engine is not a quiet one' -f $why)
             Holes            = @()
-            AdvanceWatermark = $false
             Uncovered        = 0
         }
     }
@@ -2327,7 +2327,6 @@ function Get-DockerEventsSilentWindowVerdict {
             Reason           = 'silent-window-window-unreadable'
             Note             = ('cannot compare StartedAt against an unreadable window (since={0}, end={1}) -- refusing to call the silence consistent' -f $SinceUtc, $WindowEndUtc)
             Holes            = @()
-            AdvanceWatermark = $false
             Uncovered        = 0
         }
     }
@@ -2357,7 +2356,6 @@ function Get-DockerEventsSilentWindowVerdict {
             Reason           = 'silent-window-but-container-restarted'
             Note             = ('docker events returned nothing, yet {0} container(s) started inside the window: {1} -- the event stream lost them; the watermark is held so the next tick re-reads the range' -f $holes.Count, $names)
             Holes            = @($holes)
-            AdvanceWatermark = $false
             Uncovered        = 0
         }
     }
@@ -2365,7 +2363,7 @@ function Get-DockerEventsSilentWindowVerdict {
     # Count gate, AFTER the holes: a hole the readings did prove is the
     # actionable half and carries the same verdict (not read, hold).
     $readingCount = @($Readings | Where-Object { $null -ne $_ }).Count
-    if ($ExpectedCount -ge 0 -and $readingCount -lt $ExpectedCount) {
+    if ($readingCount -lt $ExpectedCount) {
         $missing = $ExpectedCount - $readingCount
         return [PSCustomObject]@{
             Ok               = $false
@@ -2373,7 +2371,6 @@ function Get-DockerEventsSilentWindowVerdict {
             Reason           = 'silent-window-probe-incomplete'
             Note             = ('{0} of {1} container(s) answered the StartedAt probe ({2} block(s) dropped as incomplete) -- a partially read silent window is not a measurement; the watermark is held' -f $readingCount, $ExpectedCount, $missing)
             Holes            = @()
-            AdvanceWatermark = $false
             Uncovered        = $missing
         }
     }
@@ -2384,7 +2381,6 @@ function Get-DockerEventsSilentWindowVerdict {
         Reason           = 'silent-window-consistent'
         Note             = ('{0} container(s) probed, none started inside the window -- the silence is a measurement' -f $readingCount)
         Holes            = @()
-        AdvanceWatermark = $true
         Uncovered        = 0
     }
 }
