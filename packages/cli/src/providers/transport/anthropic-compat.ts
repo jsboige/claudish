@@ -192,6 +192,11 @@ export class AnthropicProviderTransport implements ProviderTransport {
           // slot goes back now rather than at the hold ceiling (see
           // OpenAIProviderTransport for the full text).
           releaseHeldSlot(response);
+          // #1519 — and the slot is not the answer: cancel the discarded body
+          // so the provider's socket is freed instead of staying open until the
+          // provider ends a response nobody will read (same chain as the OpenAI
+          // transport: each clone-reader above already cancelled its branch).
+          void response.body?.cancel().catch(() => {});
           const retryAfter = response.headers.get("Retry-After");
           let delayMs: number;
           if (retryAfter && !Number.isNaN(Number(retryAfter))) {
