@@ -28,7 +28,7 @@ import {
   type InboundKeyEntry,
 } from "../../handlers/shared/inbound-keys.js";
 import { markKeylessExempt } from "../../handlers/shared/keyless-exempt.js";
-import { noteProxyAuthRefusal } from "./proxy-auth-refusals.js";
+import { noteExemptKeyMismatch, noteProxyAuthRefusal } from "./proxy-auth-refusals.js";
 import { logStderr } from "../../logger.js";
 import { parseModelSpec } from "../../providers/model-parser.js";
 import type { ClaudishProfileConfig } from "../../profile-config.js";
@@ -190,6 +190,22 @@ export function createProxyAuthMiddleware(
         // A scoped inbound key never reaches this line (handled and returned
         // above), so `provided` here is a cluster key or nothing/foreign.
         if (!matchesProxyKey(provided, proxyKeys)) {
+          // 06/12 (04/12 incident) — a WRONG proxy key on this lane used to
+          // leave nothing at all: the exemption admitted it silently, so the
+          // door could not tell "no credential" from "the previous cluster key"
+          // after a rotation (the shape that took a seat's clients down for six
+          // hours). Journal only, by header NAME, same bound as the refusal
+          // marker; a bare authorization never trips it (proxy-auth-refusals.ts).
+          noteExemptKeyMismatch(
+            {
+              "x-proxy-key": proxyKeyHeader,
+              "x-api-key": apiKeyHeader,
+              authorization: authHeader,
+              "x-claudish-machine": c.req.header("x-claudish-machine"),
+              "user-agent": c.req.header("user-agent"),
+            },
+            model
+          );
           markKeylessExempt(c.req.raw);
         }
         // #439 — the exemption branch AUTHENTICATES as much as the enforce
