@@ -78,7 +78,10 @@
        2026-12-05 CoursIA shape). The cron id is read from the CronCreate
        result line, bound to the arming through the call's tool_use id (or
        from a session_cron_carry attachment); an id whose "Cancelled job"
-       trace is later than its last arming is retired; an unbound arming is
+       trace is later than its last arming is retired, and so is a dated
+       one-shot whose fire time has passed (#1507 — a lane's successive
+       wake-ups are not a loop armed twice); a one-shot still due keeps
+       counting; an unbound arming is
        rostered but never counted here.
        The roster says ARMED, never ALIVE: INTRA-DIR names candidates, the
        nominative check (CronList / CronDelete) stays with the carrying
@@ -442,6 +445,37 @@ function Get-PromptFp([string]$prompt) {
     return (([System.BitConverter]::ToString($h)) -replace '-', '').ToLowerInvariant().Substring(0, 32)
 }
 
+# A FIRED one-shot is not an armed loop (#1507). A lane schedules dated
+# wake-ups ("27 13 3 12 *"): each arming gets its own cron id, every one of
+# them shares the lane's prompt root, so INTRA-DIR counted them as a loop
+# armed twice — five ids on ai-01's seat, all already fired, and the
+# coordinator's CronList could only answer "nothing armed". The expression
+# alone tells a dated one-shot from a recurring loop: minute, hour,
+# day-of-month and month all literal. Such an arming is retired once its FIRE
+# TIME — anchored on the arming itself, since a cron carries no year — is at
+# or before $nowUtc: armed before the fire, scanned after it. A wildcard
+# month/day ("7 3 * * *" = every day at 03:07) is a recurring loop and is
+# never adjudicated here; an arming whose timestamp could not be parsed never
+# reaches the census on its own (the 48h window drops it), so it is not
+# special-cased.
+function Test-FiredOneShot([string]$expr, [datetime]$armedAt, [datetime]$nowUtc) {
+    $f = @((("" + $expr).Trim()) -split '\s+')
+    if ($f.Count -ne 5) { return $false }
+    $nums = @(0, 0, 0, 0)
+    for ($i = 0; $i -lt 4; $i++) {
+        if ($f[$i] -notmatch '^\d{1,2}$') { return $false }
+        $nums[$i] = [int]$f[$i]
+    }
+    $mi = $nums[0]; $h = $nums[1]; $d = $nums[2]; $mo = $nums[3]
+    if ($mi -gt 59 -or $h -gt 23 -or $d -lt 1 -or $d -gt 31 -or $mo -lt 1 -or $mo -gt 12) { return $false }
+    $base = $armedAt.ToUniversalTime()
+    try { $cand = [datetime]::SpecifyKind([datetime]::new($base.Year, $mo, $d, $h, $mi, 0), [System.DateTimeKind]::Utc) } catch { return $false }
+    if ($cand -lt $base) {
+        try { $cand = [datetime]::SpecifyKind([datetime]::new(($base.Year + 1), $mo, $d, $h, $mi, 0), [System.DateTimeKind]::Utc) } catch { return $false }
+    }
+    return ($cand -le $nowUtc)
+}
+
 # The capture of the LAST match of $pattern that sits BEFORE $index on $line:
 # the transcript puts a block's own "id" ahead of the fields that follow it,
 # and one line can carry several blocks (parallel tool calls) — the nearest
@@ -647,14 +681,23 @@ foreach ($row in $rootRows) {
 # Keyed on (dir, prompt-root), never the dir alone: one dir legitimately
 # holds several DIFFERENT loops. An id whose latest "Cancelled job" trace is
 # LATER than its last arming is retired — delete, then re-arm is the everyday
-# "re-arm my cron" gesture, not a split brain. The roster says ARMED, never
+# "re-arm my cron" gesture, not a split brain. A FIRED dated one-shot is
+# retired too (#1507): a lane scheduling wake-ups ("27 13 3 12 *") arms a new
+# cron id each time, all on one prompt root, and counting them as a double
+# armed loop costs the coordinator a CronList that can only answer "nothing
+# armed" (five such ids on ai-01's seat, all fired). Test-FiredOneShot above
+# decides it from the expression and the arming time; a one-shot still DUE
+# (fire time after the scan) keeps counting, and any wildcard month/day stays
+# a recurring loop. The roster says ARMED, never
 # ALIVE: a session that dies takes its crons with it and leaves no trace, so
 # the ids printed here are CANDIDATES and the nominative decision (CronList,
 # CronDelete) stays with the session that carries them. An arming whose cron
 # id could not be bound is not counted.
 $intraGroups = @{}
+$nowUtc = [datetime]::UtcNow
 foreach ($ia in $idArmings.Values) {
     if ($deleted.ContainsKey($ia.CronId) -and ($deleted[$ia.CronId] -ge $ia.Last)) { continue }
+    if (Test-FiredOneShot $ia.Cron $ia.Last $nowUtc) { continue }
     $ig = $ia.Ws + '|' + $ia.Root
     if (-not $intraGroups.ContainsKey($ig)) { $intraGroups[$ig] = @() }
     $intraGroups[$ig] += $ia
