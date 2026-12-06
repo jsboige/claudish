@@ -211,9 +211,16 @@ window:
   table above.
 - **Count episodes by lines that END with `AUTONOMOUS`** — the word mid-line is not a transition
   (the ~6× overcount rule of `traffic-analysis.md` applies verbatim).
-- **`(aborted-on-autonomous)` lines are the trip cost, not client errors.** In-flight forwards
-  aborted when the mode armed are re-served locally (`this request served LOCALLY [n/2 before
-  AUTONOMOUS]` — the counter is the arming count this forward fed, the #80 precondition in action).
+- **`(aborted-on-autonomous)` lines are the trip cost, not client errors.** The flip releases only
+  forwards still WAITING for response headers (`RelayState.headerWaiters`): the controller leaves the
+  set in the same microtask its headers land, so a forward whose body is already streaming is never
+  aborted — it must still reach `message_stop` (#1437, pinned both ways: a released waiter and a
+  surviving stream). Each released forward then falls through a SECOND, local attempt (`this request
+  served LOCALLY [n/2 before AUTONOMOUS]` — the counter is the arming count this forward fed; the
+  #80 precondition in action). Measured: po-2027, 72 h — 117 flips, 89 aborts, every one 0.000–0.074 s
+  after its flip and back in the local pipeline within 16 ms; po-2023, 48 h — 6 aborts, 5 of them then
+  refused 401 (keyless `claude-haiku-4-5` probes). "Served locally" is therefore a re-attempt, never a
+  guarantee of service.
 - **Recovery is two lines, and the second is the verdict.** `deep probe OK — message_stop after
   <n>ms` then `healthy again → NOMINAL (relay resumed)`: the deep probe (a real tool-call stream)
   is the gate; the heartbeats only earned it a hearing. Measured 31/10 on po-2024: hub entry down
@@ -790,8 +797,9 @@ included: that one is a wiring fact). `count_tokens` keeps the 400.
   the opposite. `CLAUDISH_FAILOVER_OVERLOAD_WALK=0` governs the walk where it does apply.
 - **It becomes live at each seat's next recreate**, with the image that carries it. A seat on the
   previous image still answers the 400.
-- **Not covered:** the flip aborts the forwards already in flight (`aborted-on-autonomous`), which
-  discards paid generations on the hub. That is a probe-budget question, not a status question.
+- **Not covered:** the flip aborts the forwards still waiting for headers (`aborted-on-autonomous`),
+  which discards generations the hub may already have paid for. That is a probe-budget question, not
+  a status question.
 
 
 ---

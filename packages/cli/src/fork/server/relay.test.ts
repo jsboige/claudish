@@ -1058,6 +1058,83 @@ describe("#320 CLAUDISH_RELAY_HEADER_TIMEOUT_MS — configurable, empty-safe, bo
     }
   }, 20_000);
 
+  it("a flip does not touch a forward whose headers already arrived — the body reaches message_stop (#1437)", async () => {
+    // Post-visible class of #1437. A forward sits in headerWaiters ONLY while
+    // its fetch awaits headers: the finally below the await removes the
+    // controller in the same microtask the headers land, before the caller can
+    // have written a client byte. A flip therefore cannot reach a streaming
+    // forward — the client must still read the upstream's own message_stop.
+    // Measured on po-2027 over 72h: 117 flips, 89 aborted header waits, all
+    // 0.000-0.074s after their flip and all re-entering the LOCAL pipeline
+    // within 16ms — 0/89 post-visible.
+    // Mutation pins: (a) keep the controller in the set after the headers
+    // (drop the `headerWaiters.delete`) → the flip aborts the body and this
+    // test reads an error instead of message_stop; (b) drop markFail's abort
+    // loop → the pre-visible test above times out instead.
+    const FRAMES = [
+      'event: message_start\ndata: {"type":"message_start"}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta"}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta"}\n\n',
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ];
+    let bodyAborted = false;
+    fetchImpl = (url: any, init: any) => {
+      if (String(url).endsWith("/health")) throw new Error("probe refused");
+      const enc = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        async start(ctl) {
+          // Real fetch errors the body when the request signal aborts; the
+          // stub must do the same or mutant (a) could not go red.
+          init?.signal?.addEventListener("abort", () => {
+            bodyAborted = true;
+            ctl.error(new Error("upstream aborted"));
+          });
+          for (const f of FRAMES) {
+            ctl.enqueue(enc.encode(f));
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          ctl.close();
+        },
+      });
+      return Promise.resolve(
+        new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } })
+      );
+    };
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    const consoleLines: string[] = [];
+    const origLog = console.log;
+    console.log = (...a: unknown[]) => {
+      consoleLines.push(a.join(" "));
+    };
+    try {
+      const res = await forwardToUpstream(mockForwardContext({}), { model: "m" }, state, 60_000);
+      expect(res).not.toBeNull();
+      // The mechanism itself: no header waiter outlives its own headers.
+      expect(state.headerWaiters?.size ?? 0).toBe(0);
+      const reader = res!.body!.getReader();
+      const dec = new TextDecoder();
+      const chunks: string[] = [];
+      const first = await reader.read();
+      expect(first.done).toBe(false);
+      chunks.push(dec.decode(first.value));
+      // Flip mid-body, exactly as the prober delivers it (2 heartbeat failures).
+      await proberTick(state);
+      await proberTick(state);
+      expect(state.alive).toBe(false);
+      for (;;) {
+        const r = await reader.read();
+        if (r.done) break;
+        chunks.push(dec.decode(r.value));
+      }
+      const body = chunks.join("");
+      expect(bodyAborted).toBe(false);
+      expect(body).toContain("message_stop");
+      expect(consoleLines.some((l) => l.includes("aborted-on-autonomous"))).toBe(false);
+    } finally {
+      console.log = origLog;
+    }
+  }, 20_000);
+
   it("a re-forward draws on the turn's ONE header deadline, not a fresh budget (#323 B2)", async () => {
     // Original forward: headers arrive instantly, the body dies pre-visible
     // (#170's trigger). The re-forward target is mute — only its abort ends it.
