@@ -1,12 +1,27 @@
 import { describe, test, expect, beforeEach } from "bun:test";
 import { OpenAIProviderTransport, resetTokenizerMemoForTests } from "./openai.js";
 import type { RemoteProvider } from "../../handlers/shared/remote-provider-types.js";
+import { StepBusyError } from "../../handlers/shared/concurrency-limiter.js";
+import { settleWithin } from "../../test-support/settle-within.js";
 
 const mockProvider = {
   name: "opencode-zen",
   baseUrl: "https://opencode.ai/zen",
   apiPath: "/v1/chat/completions",
 } as RemoteProvider;
+
+/**
+ * #1487 — a capped transport holds its slot until the response BODY ends, not
+ * until its headers arrive. A consumer that never reads the body therefore
+ * keeps the slot (the limiter's own pins hold that half of the contract). Every
+ * real consumer reads or cancels what it is served; the capped pins below do
+ * the same, so none of them leaves a lease dangling across a test.
+ */
+const drained = async (p: Promise<Response>): Promise<Response> => {
+  const r = await p;
+  await r.text();
+  return r;
+};
 
 describe("OpenAIProviderTransport 429 retry (#66)", () => {
   test("retries on 429 with exponential backoff", async () => {
@@ -87,8 +102,10 @@ describe("OpenAIProviderTransport 429 backoff releases the concurrency slot", ()
     const order: string[] = [];
 
     let aCalls = 0;
-    const a = transport
-      .enqueueRequest(() => {
+    // #1487 — each consumer reads its body: the slot is held until the body
+    // ends, so a pin that never read it would park the only slot for good.
+    const a = drained(
+      transport.enqueueRequest(() => {
         aCalls++;
         // Retry-After: 1 → a 1s backoff, long enough for B to overtake.
         if (aCalls === 1) {
@@ -101,14 +118,14 @@ describe("OpenAIProviderTransport 429 backoff releases the concurrency slot", ()
         }
         return Promise.resolve(new Response('{"ok":true}', { status: 200 }));
       })
-      .then(() => order.push("A"));
+    ).then(() => order.push("A"));
 
     // Let A receive its 429 and enter the backoff before B asks for the slot.
     await new Promise((r) => setTimeout(r, 100));
 
-    const b = transport
-      .enqueueRequest(() => Promise.resolve(new Response('{"ok":true}', { status: 200 })))
-      .then(() => order.push("B"));
+    const b = drained(
+      transport.enqueueRequest(() => Promise.resolve(new Response('{"ok":true}', { status: 200 })))
+    ).then(() => order.push("B"));
 
     await Promise.all([a, b]);
 
@@ -124,13 +141,15 @@ describe("OpenAIProviderTransport 429 backoff releases the concurrency slot", ()
     let peak = 0;
 
     const fire = () =>
-      transport.enqueueRequest(async () => {
-        inFlight++;
-        peak = Math.max(peak, inFlight);
-        await new Promise((r) => setTimeout(r, 30));
-        inFlight--;
-        return new Response('{"ok":true}', { status: 200 });
-      });
+      drained(
+        transport.enqueueRequest(async () => {
+          inFlight++;
+          peak = Math.max(peak, inFlight);
+          await new Promise((r) => setTimeout(r, 30));
+          inFlight--;
+          return new Response('{"ok":true}', { status: 200 });
+        })
+      );
 
     await Promise.all([fire(), fire(), fire(), fire(), fire()]);
 
@@ -162,36 +181,80 @@ describe("OpenAIProviderTransport busy bound applies to the first admission only
 
     let bCalls = 0;
     const b = transport
-      .enqueueRequest(() => {
-        bCalls++;
-        if (bCalls === 1) {
-          // While B backs off (Retry-After: 0), A takes the only slot and
-          // holds it ~400 ms — B's RETRY admission finds the limiter full.
-          void transport
-            .enqueueRequest(
-              () =>
-                new Promise<Response>((resolve) => {
-                  setTimeout(() => resolve(new Response('{"ok":true}', { status: 200 })), 400);
-                })
-            )
-            .then(() => {});
-          return Promise.resolve(
-            new Response('{"error":"rate limited"}', {
-              status: 429,
-              headers: { "Retry-After": "0" },
-            })
-          );
-        }
-        return Promise.resolve(new Response('{"ok":true}', { status: 200 }));
-      }, { busyWaitMs: 100 })
+      .enqueueRequest(
+        () => {
+          bCalls++;
+          if (bCalls === 1) {
+            // While B backs off (Retry-After: 0), A takes the only slot and
+            // holds it ~400 ms — B's RETRY admission finds the limiter full.
+            // #1487 — A reads its body as it arrives: the lease it hands back is
+            // the one its 400 ms fetch held, not a body left open.
+            void drained(
+              transport.enqueueRequest(
+                () =>
+                  new Promise<Response>((resolve) => {
+                    setTimeout(() => resolve(new Response('{"ok":true}', { status: 200 })), 400);
+                  })
+              )
+            ).then(() => {});
+            return Promise.resolve(
+              new Response('{"error":"rate limited"}', {
+                status: 429,
+                headers: { "Retry-After": "0" },
+              })
+            );
+          }
+          return Promise.resolve(new Response('{"ok":true}', { status: 200 }));
+        },
+        { busyWaitMs: 100 }
+      )
       .then((r) => r.status);
 
     // Pre-fix, the retry's gate call re-applied the 100 ms bound and rejected
     // with StepBusyError — a skip-shaped failure for a request the backend had
     // already 429'd. Post-fix the retry admits unbounded and waits out A's
     // lease (the pre-#431 behavior of every unbounded caller).
-    await expect(b).resolves.toBe(200);
+    // #1487: `settleWithin`, not `expect(b).resolves` — under a mutant that
+    // parks B for good (a discarded 429 keeping its slot) this line goes red by
+    // name instead of suspending the file.
+    expect(await settleWithin(b, 12000)).toEqual({ status: "fulfilled", value: 200 });
   }, 15000);
+
+  // The other half of CR S1: the FIRST admission is bounded. #1487 replaced
+  // `limiter.run(fn, budget)` with `acquire(budget)` and a release the response
+  // body carries; this pins that the bound survived the rewrite. The mutant:
+  // the budget not handed to `acquire` ⇒ the waiter waits unbounded ⇒ it is
+  // still pending when the assertion's own budget runs out.
+  test("the first admission keeps its bound: an expired busy wait rejects with StepBusyError", async () => {
+    const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key", 1);
+    let upstream!: ReadableStreamDefaultController<Uint8Array>;
+    // The holder's body stays open and unread: under #1487 that alone keeps the
+    // only slot taken while the waiter's budget runs out.
+    const holder = await transport.enqueueRequest(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              upstream = c;
+            },
+          }),
+          { status: 200 }
+        )
+    );
+    try {
+      const waiter = transport.enqueueRequest(
+        async () => new Response('{"ok":true}', { status: 200 }),
+        { busyWaitMs: 50 }
+      );
+      expect(await settleWithin(waiter, 2000)).toEqual({
+        status: "rejected",
+        reason: expect.any(StepBusyError),
+      });
+    } finally {
+      upstream.close();
+      await holder.text(); // the holder's slot goes back on its last read
+    }
+  }, 5000);
 });
 
 describe("OpenAIProviderTransport 429 quota-wall short-circuit", () => {
@@ -483,4 +546,221 @@ describe("OpenAIProviderTransport.countPromptTokens (#674)", () => {
       s.restore();
     }
   });
+});
+
+// ── #1487: maxConcurrency holds its slot to the response BODY ───────────────
+//
+// `fetch` settles when the headers arrive. The gate used to give the slot back
+// at that moment and the SSE body was streamed outside it, so on a backend
+// that answers headers on admission (vLLM's OpenAI server does) a cap of N
+// bounded admissions per header round-trip, not concurrent generations.
+// The same pins stand in anthropic-compat.test.ts — a drift between the two
+// transports must not hide behind the other's green test.
+describe("OpenAIProviderTransport holds the concurrency slot for the response body (#1487)", () => {
+  // The pin the issue asks for. The mutant it exists for: the slot released at
+  // the task's settle (the pre-#1487 `finally`) ⇒ the second request starts
+  // while the first stream is open ⇒ this goes red.
+  test("PIN — cap 1: a second streaming request does not start while the first stream is open", async () => {
+    const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key", 1);
+    let upstream!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        upstream = c;
+      },
+    });
+    const encoder = new TextEncoder();
+    let calls = 0;
+    let secondStarted = false;
+
+    const first = await transport.enqueueRequest(async () => {
+      calls++;
+      return new Response(stream, { status: 200 });
+    });
+    expect(calls).toBe(1); // the first request's HEADERS are in hand
+    const reader = first.body!.getReader();
+    upstream.enqueue(encoder.encode("data: first frame\n\n"));
+    expect((await reader.read()).done).toBe(false); // its body is flowing — and far from over
+
+    const second = transport.enqueueRequest(async () => {
+      secondStarted = true;
+      calls++;
+      return new Response('{"ok":true}', { status: 200 });
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(secondStarted).toBe(false); // ← the pin
+    expect(calls).toBe(1);
+
+    upstream.enqueue(encoder.encode("data: [DONE]\n\n"));
+    upstream.close();
+    while (!(await reader.read()).done) {
+      // drain to the last read — the release
+    }
+    const r2 = await second;
+    expect(secondStarted).toBe(true);
+    expect(calls).toBe(2);
+    expect(r2.status).toBe(200);
+    expect(await r2.text()).toBe('{"ok":true}');
+  }, 5000);
+
+  // "The cap gates the fetch, NOT the backoff sleep" (2026-08-24) survives the
+  // hold: a 429 the ladder is about to retry is discarded UNREAD, and a body
+  // that never arrives cannot be waited out — its slot goes back by name.
+  // The mutant: no release on the discard ⇒ the only slot stays taken ⇒ the
+  // second request never starts and this times out.
+  test("a 429 the ladder discards gives its slot back before the backoff — even when its body never arrives", async () => {
+    const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key", 1);
+    let calls = 0;
+    let secondStartedAt: number | null = null;
+    const t0 = Date.now();
+
+    const first = transport.enqueueRequest(() => {
+      calls++;
+      if (calls === 1) {
+        const neverEnds = new ReadableStream({
+          start() {
+            /* no enqueue, no close */
+          },
+        });
+        return Promise.resolve(
+          new Response(neverEnds, { status: 429, headers: { "Retry-After": "0" } })
+        );
+      }
+      return Promise.resolve(new Response('{"ok":true}', { status: 200 }));
+    });
+    // Queued behind the first while it holds the slot; ahead of its retry.
+    const second = transport.enqueueRequest(() => {
+      calls++;
+      secondStartedAt = Date.now() - t0;
+      return Promise.resolve(new Response('{"ok":true}', { status: 200 }));
+    });
+
+    const r2 = await second;
+    expect(await r2.text()).toBe('{"ok":true}');
+    const r1 = await first;
+    expect(r1.status).toBe(200);
+    expect(calls).toBe(3); // the 429, the overtaking request, the retry
+    // The 2s wall-check deadline on the never-arriving body, then the slot was
+    // free at once — nowhere near the 30-minute hold ceiling.
+    expect(secondStartedAt).toBeGreaterThanOrEqual(1900);
+    expect(secondStartedAt).toBeLessThan(10_000);
+  }, 20000);
+
+  // The pre-#1487 `run()` released in its `finally`, so a fetch that rejected
+  // after taking its slot never kept it; the gate now releases by hand on that
+  // path. The mutant: no release on the throw ⇒ the only slot stays taken ⇒
+  // the next request never starts and this times out.
+  test("a fetch that throws gives its slot back — the next request does not queue behind it", async () => {
+    const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key", 1);
+    let calls = 0;
+    const failed = transport.enqueueRequest(async () => {
+      calls++;
+      throw new Error("connection reset");
+    });
+    expect(await settleWithin(failed, 2000)).toEqual({
+      status: "rejected",
+      reason: new Error("connection reset"),
+    });
+    expect(calls).toBe(1);
+
+    const next = await transport.enqueueRequest(async () => {
+      calls++;
+      return new Response('{"ok":true}', { status: 200 });
+    });
+    expect(calls).toBe(2);
+    expect(await next.text()).toBe('{"ok":true}');
+  }, 5000);
+
+  test("#1487 (2): a declared cap the gate disables is announced NOT applied, and is not in force", async () => {
+    const lines: string[] = [];
+    const realLog = console.log;
+    const prev = process.env.CLAUDISH_LOCAL_QUEUE_ENABLED;
+    process.env.CLAUDISH_LOCAL_QUEUE_ENABLED = "0";
+    console.log = (...a: unknown[]) => void lines.push(a.join(" "));
+    try {
+      const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key", 1);
+      expect(lines.some((l) => /\] Concurrency: 1 declared, NOT applied/.test(l))).toBe(true);
+      expect(lines.some((l) => l.includes("CLAUDISH_LOCAL_QUEUE_ENABLED=0"))).toBe(true);
+
+      // No limiter was built: two open streams at once under a declared cap of 1.
+      const open = () =>
+        new ReadableStream<Uint8Array>({
+          start() {
+            /* open, never closed here */
+          },
+        });
+      const a = await transport.enqueueRequest(async () => new Response(open(), { status: 200 }));
+      const b = await transport.enqueueRequest(async () => new Response(open(), { status: 200 }));
+      expect(a.status).toBe(200);
+      expect(b.status).toBe(200);
+      void a.body?.cancel().catch(() => {});
+      void b.body?.cancel().catch(() => {});
+    } finally {
+      console.log = realLog;
+      if (prev === undefined) Reflect.deleteProperty(process.env, "CLAUDISH_LOCAL_QUEUE_ENABLED");
+      else process.env.CLAUDISH_LOCAL_QUEUE_ENABLED = prev;
+    }
+  });
+
+  test("#1487 (2): with the gate open the same cap IS in force", async () => {
+    const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key", 1);
+    let upstream!: ReadableStreamDefaultController<Uint8Array>;
+    const first = await transport.enqueueRequest(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              upstream = c;
+            },
+          }),
+          { status: 200 }
+        )
+    );
+    const reader = first.body!.getReader();
+    let secondStarted = false;
+    const second = transport.enqueueRequest(async () => {
+      secondStarted = true;
+      return new Response('{"ok":true}', { status: 200 });
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(secondStarted).toBe(false);
+    upstream.close();
+    while (!(await reader.read()).done) {
+      // drain
+    }
+    expect((await second).status).toBe(200);
+  }, 5000);
+
+  // The escape hatch: an explicit `0` restores the pre-#1487 release at the
+  // headers — the second request starts while the first body is still open.
+  test("CLAUDISH_CONCURRENCY_HOLD=0 gives the slot back at the headers", async () => {
+    const prev = process.env.CLAUDISH_CONCURRENCY_HOLD;
+    process.env.CLAUDISH_CONCURRENCY_HOLD = "0";
+    try {
+      const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key", 1);
+      const first = await transport.enqueueRequest(
+        async () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start() {
+                /* open, never closed here */
+              },
+            }),
+            { status: 200 }
+          )
+      );
+      let secondStarted = false;
+      const second = transport.enqueueRequest(async () => {
+        secondStarted = true;
+        return new Response('{"ok":true}', { status: 200 });
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      expect(secondStarted).toBe(true); // the first body is open and unread
+      expect((await second).status).toBe(200);
+      // The stream is still the upstream's: closing it is this test's cleanup.
+      await first.body!.cancel();
+    } finally {
+      if (prev === undefined) Reflect.deleteProperty(process.env, "CLAUDISH_CONCURRENCY_HOLD");
+      else process.env.CLAUDISH_CONCURRENCY_HOLD = prev;
+    }
+  }, 5000);
 });
