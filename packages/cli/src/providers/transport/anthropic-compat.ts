@@ -24,6 +24,7 @@ import { getProviderByName } from "../provider-definitions.js";
 import { isTerminal429 } from "./openai.js";
 import type { DiscoveryOutcome } from "./probe-discovery.js";
 import { discoverProviderProbeModel } from "./provider-model-discovery.js";
+import { readLadderBody } from "./quota-wall.js";
 import type { ProviderTransport, StreamFormat } from "./types.js";
 
 export class AnthropicProviderTransport implements ProviderTransport {
@@ -236,10 +237,10 @@ export class AnthropicProviderTransport implements ProviderTransport {
       const response = await gate(fetchFn);
 
       if (response.status === 429 && attempt < maxRetries) {
-        const bodyText = await response
-          .clone()
-          .text()
-          .catch(() => "");
+        // The read is a CLONE and it is BOUNDED (#1510): this is the HELD
+        // response (#1487), so a read that waited on a body would park the
+        // endpoint's slot with it.
+        const bodyText = await readLadderBody(response, this.displayName);
         if (isTerminal429(bodyText)) {
           log(`[${this.displayName}] 429 is terminal (billing/quota), not retrying`);
           return response;
@@ -251,8 +252,9 @@ export class AnthropicProviderTransport implements ProviderTransport {
           return response;
         }
         // #1487 — discarded unread: nothing will ever read this body, so its
-        // slot goes back now rather than at the hold ceiling (see
-        // OpenAIProviderTransport for the full text, the #679 bound included).
+        // slot goes back now rather than at the hold ceiling. A body that
+        // never arrives costs the read's deadline (2 s, #1510), never the
+        // ceiling (see OpenAIProviderTransport for the full text).
         releaseHeldSlot(response);
         lastResponse = response;
         const retryAfter = response.headers.get("Retry-After");

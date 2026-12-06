@@ -458,7 +458,15 @@ describe("holdSlotForResponseBody (#1487)", () => {
     expect(waiterRan).toBe(false);
 
     releaseHeldSlot(held);
-    await waiter;
+    // `settleWithin`, not `await waiter`: if the explicit release stops working
+    // — the L6 mutant (the held response is not registered, so
+    // `releaseHeldSlot` is a no-op) — the waiter never runs. Bounded, that is a
+    // red NAMED by this pin; unbounded, the file never finishes and the
+    // failure is a CI timeout nobody can read (review of ai-01 on #1510).
+    const settled = await settleWithin(waiter, 2000);
+    expect(settled.status).toBe("fulfilled");
+    if (settled.status !== "fulfilled")
+      throw new Error("the explicit release did not free the slot");
     expect(waiterRan).toBe(true);
     expect(limiter.activeCount).toBe(0);
   });

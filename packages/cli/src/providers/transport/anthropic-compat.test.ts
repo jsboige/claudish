@@ -322,6 +322,37 @@ describe("AnthropicProviderTransport holds the concurrency slot for the response
     expect(secondStartedAt).toBeLessThan(900); // started during the 1 s backoff
   }, 20000);
 
+  // #1510 — the ladder's body read is BOUNDED. The sniffed response is the
+  // HELD one (#1487): an unbounded `clone().text()` on a body that never
+  // completes parks the endpoint's slot until the hold ceiling (30 min), and
+  // the request itself never returns. The mutant: the read back to
+  // `.clone().text()` ⇒ the ladder never returns ⇒ `settleWithin` reports
+  // "pending" and this pin goes red BY NAME, not as a hung file.
+  it("a 429 whose body never arrives: the ladder does not wait on the read — it retries and the slot comes back", async () => {
+    const transport = new AnthropicProviderTransport(provider, TEST_API_KEY, 1);
+    let calls = 0;
+    let upstream!: ReadableStreamDefaultController<Uint8Array>;
+    const never = new ReadableStream<Uint8Array>({
+      start(c) {
+        upstream = c;
+      },
+    });
+    const first = transport.enqueueRequest(async () => {
+      calls++;
+      if (calls === 1) return new Response(never, { status: 429 });
+      return new Response('{"ok":true}', { status: 200 });
+    });
+    // The read is bounded at 2 s; the ladder then reads that body as an
+    // unreadable one and retries.
+    const settled = await settleWithin(first, 10000);
+    expect(settled.status).toBe("fulfilled");
+    if (settled.status !== "fulfilled")
+      throw new Error("the ladder waited on a body that never arrives");
+    expect((settled.value as Response).status).toBe(200);
+    expect(calls).toBe(2); // the 429 and its retry
+    upstream.close(); // the discarded body ends — nothing is left pending
+  }, 20000);
+
   // Same pin as OpenAIProviderTransport's: a fetch that rejected after taking
   // its slot must not keep it — the pre-#1487 `run()` released in its `finally`.
   // The mutant: no release on the throw ⇒ the only slot stays taken ⇒ the next

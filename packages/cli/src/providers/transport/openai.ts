@@ -21,6 +21,7 @@ import { classifyConcurrencyRefusal } from "../../handlers/shared/step-skip.js";
 import { log } from "../../logger.js";
 import type { DiscoveryOutcome } from "./probe-discovery.js";
 import { discoverProviderProbeModel } from "./provider-model-discovery.js";
+import { readLadderBody } from "./quota-wall.js";
 import type { ProviderTransport, StreamFormat } from "./types.js";
 
 export class OpenAIProviderTransport implements ProviderTransport {
@@ -198,12 +199,10 @@ export class OpenAIProviderTransport implements ProviderTransport {
         const response = await gate(fetchFn);
 
         if (response.status === 429 && attempt < maxRetries) {
-          // Sniff body for terminal billing/quota errors. Clone first so the
-          // caller still gets a readable body if we return this response.
-          const bodyText = await response
-            .clone()
-            .text()
-            .catch(() => "");
+          // Sniff body for terminal billing/quota errors. The read is a CLONE
+          // and it is BOUNDED (#1510): this is the HELD response (#1487), so a
+          // read that waited on a body would park the endpoint's slot with it.
+          const bodyText = await readLadderBody(response, this.displayName);
           if (isTerminal429(bodyText)) {
             log(`[${this.displayName}] 429 is terminal (billing/quota), not retrying`);
             return response;
@@ -211,9 +210,7 @@ export class OpenAIProviderTransport implements ProviderTransport {
           // #679: a plan REQUEST-concurrency refusal (429 + error.code 1302) is
           // a busy slot, not a rate this ladder can wait out. Retrying burns the
           // caller's deadline on the one signal only the cascade can act on —
-          // the busy skip (#684). Classified from the text already read above;
-          // main re-reads the body through a bounded helper this base does not
-          // carry (see step-skip.ts).
+          // the busy skip (#684). Classified from the text already read above.
           if (classifyConcurrencyRefusal(response.status, bodyText)) {
             log(
               `[${this.displayName}] 429 is a plan-concurrency refusal (code 1302), not retrying`
@@ -223,10 +220,9 @@ export class OpenAIProviderTransport implements ProviderTransport {
           // #1487 — discarded unread: the sleep below holds nothing in flight
           // (see the cap rationale above), and nothing will ever read this
           // body, so its slot goes back now rather than at the hold ceiling.
-          // The 429 sniff above reads a CLONE, which drains the source and
-          // frees the slot too — but v14's sniff is UNBOUNDED, so a body that
-          // never arrives stalls the ladder before this line: covered by #679's
-          // bounded helper on main, out of this tranche on v14.
+          // The 429 sniff above reads a CLONE: a body that arrives whole
+          // drains the source and frees the slot too; one that never arrives
+          // costs the read's deadline (2 s, #1510), never the ceiling.
           releaseHeldSlot(response);
           lastResponse = response;
           const retryAfter = response.headers.get("Retry-After");
