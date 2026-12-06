@@ -724,6 +724,65 @@ Describe 'split-brain-scan' {
             $r.Code | Should -Be 1
         }
 
+        # #1507 — ai-01, 2026-12-06: five DATED one-shots of ONE lane
+        # ("27 13 3 12 *", "17 17 3 12 *", …), all fired, all armed from one
+        # session, printed as INTRA-DIR WARN + exit 1; lane-cron-roster read
+        # them all `fired`, `armed` held none, and the CronList the WARN cost
+        # could only answer "nothing armed". Each wake-up gets its own cron
+        # id — the loop is not armed twice.
+        It 'no INTRA-DIR for a lane''s dated one-shots already fired (#1507)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-oneshot') -Force | Out-Null
+            $p = 'Cycle CONTINUE lane myia-ai-01:roo-extensions veille'
+            $fire1 = (Get-Date).ToUniversalTime().AddHours(-20)
+            $fire2 = $fire1.AddHours(6)
+            $e1 = '{0} {1} {2} {3} *' -f $fire1.Minute, $fire1.Hour, $fire1.Day, $fire1.Month
+            $e2 = '{0} {1} {2} {3} *' -f $fire2.Minute, $fire2.Hour, $fire2.Day, $fire2.Month
+            New-CronTranscript (Join-Path $root 'ws-oneshot\s1.jsonl') @(
+                (New-CronArmingLines ($fire1.AddHours(-3).ToString('o')) 'call_00_one111' 'a1b2c3d4' $e1 $p)
+                (New-CronArmingLines ($fire2.AddHours(-3).ToString('o')) 'call_00_one222' 'e5f6a7b8' $e2 $p)
+            )
+            $r = Invoke-Scan $root
+            $r.Out | Should -Match 'roster: 2 distinct armings'   # anti-vacuous: both read
+            $r.Out | Should -Not -Match 'SESSION-ROSTER INTRA-DIR'
+            $r.Code | Should -Be 0
+        }
+
+        # #1507 boundary — a one-shot whose fire time is still AHEAD is an
+        # armed wake-up, not history: it keeps counting toward INTRA-DIR.
+        It 'a dated one-shot still DUE at scan time keeps counting (#1507 boundary)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-due') -Force | Out-Null
+            $p = 'Cycle CONTINUE lane myia-ai-01:roo-extensions relance'
+            $fire = (Get-Date).ToUniversalTime().AddHours(6)
+            $e1 = '{0} {1} {2} {3} *' -f $fire.Minute, $fire.Hour, $fire.Day, $fire.Month
+            New-CronTranscript (Join-Path $root 'ws-due\s1.jsonl') @(
+                (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-1).ToString('o')) 'call_00_due111' 'c0ffee01' $e1 $p)
+                (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-2).ToString('o')) 'call_00_rec222' 'c0ffee02' '7 */6 * * *' $p)
+            )
+            $r = Invoke-Scan $root
+            $r.Out | Should -Match 'WARN SESSION-ROSTER INTRA-DIR: prompt-root lane myia-ai-01:roo-extensions armed as 2 distinct cron ids'
+            $r.Out | Should -Match 'c0ffee01 \('
+            $r.Code | Should -Be 1
+        }
+
+        # A wildcard month/day is a RECURRING loop ("0 0 * * *" = every day at
+        # midnight), never a dated one-shot: two ids for it stay the #1459
+        # shape. The clock is fixed at midnight so a mutant that reads a
+        # wildcard as "today" excludes the group at ANY run hour.
+        It 'no one-shot exemption for a wildcard month/day (a daily loop stays INTRA-DIR)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-daily') -Force | Out-Null
+            $p = 'Cycle CONTINUE lane myia-po-2025:coursia quotidien'
+            New-CronTranscript (Join-Path $root 'ws-daily\s1.jsonl') @(
+                (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-4).ToString('o')) 'call_00_day111' 'd00dfeed' '0 0 * * *' $p)
+                (New-CronArmingLines ((Get-Date).ToUniversalTime().AddHours(-2).ToString('o')) 'call_00_day222' 'beefcafe' '0 0 * * *' $p)
+            )
+            $r = Invoke-Scan $root
+            $r.Out | Should -Match 'WARN SESSION-ROSTER INTRA-DIR: prompt-root lane myia-po-2025:coursia armed as 2 distinct cron ids'
+            $r.Code | Should -Be 1
+        }
+
         It 'no INTRA-DIR when the same cron id is re-armed and carried along (session restarts)' {
             $root = New-ScanRoot
             New-Item -ItemType Directory (Join-Path $root 'ws-one') -Force | Out-Null
