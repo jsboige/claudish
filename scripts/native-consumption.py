@@ -111,10 +111,11 @@ def parse_args():
     ap.add_argument("--leak-policy", action="store_true",
                     help="verdict leak-policy rapide (#445) : reponses natives et Opus "
                          "par machine (enveloppe req), seau sans machine, axe lane "
-                         "Opus (#1055 : basename du cwd, jamais le chemin), sous-agents "
+                         "Opus (#1452 : SESSIONS par dossier dominant, le basename du "
+                         "cwd en attribut, jamais le chemin), sous-agents "
                          "Opus hors --opus-home ; tetes pour tout, le corps ENTIER des "
                          "seuls Opus. Exit 3 = verdict refuse (Opus sans machine ou "
-                         "non apparie)")
+                         "non apparie, controle de l'axe session incoherent)")
     ap.add_argument("--opus-home", default="myia-ai-01",
                     help="machine dont l'Opus n'est pas detaille (defaut myia-ai-01)")
     ap.add_argument("--workers", type=int, default=16,
@@ -195,7 +196,10 @@ def leak_policy(resps, req_index, opus_home, workers=16):
     dans les ~1 Ko de tete de l'enveloppe req ; le corps entier n'est lu que
     pour un OPUS (axe lane #1055 item 2 : le basename du cwd, jamais le
     chemin — parsing partage lib/cwd_lane.py ; signature sous-agent pour les
-    hors `opus_home` seulement).
+    hors `opus_home` seulement). Depuis #1452 cet axe compte des SESSIONS :
+    une session apparait sous UN seul dossier, son dominant (le plus de
+    requetes, la plus recente a egalite), et ses autres dossiers restent des
+    attributs ; le controle AC5 refuse un axe qui ne s'additionne pas.
 
     #997 : chaque lecture passe par le pool borne de la lib blind_spot
     (`workers` threads, defaut 16 — sur UNC une ouverture coute ~95 ms et la
@@ -224,11 +228,14 @@ def leak_policy(resps, req_index, opus_home, workers=16):
         "hours": collections.Counter(), "lanes": collections.Counter(),
         # #1453 — l'axe SESSION, lu sur les MEMES octets que l'axe lane
         # (phase 5). `sess` compte les requetes par cle de session ;
-        # `sess_lanes` retient les basenames vus par chaque session (jamais
-        # un seau visible) ; `nosess` compte les corps sans identifiant. Un
-        # corps illisible n'entre dans aucun des trois (C.3).
+        # `sess_dirs` retient les attributs de chaque session — ses
+        # dossiers (seau -> requetes) — et `sess_rank` le rang de la
+        # DERNIERE requete de la session dans chaque seau (le departage a
+        # egalite du dossier dominant, #1452) ; `nosess` compte les corps
+        # sans identifiant. Un corps illisible n'entre dans aucun (C.3).
         "sess": collections.Counter(),
-        "sess_lanes": collections.defaultdict(set), "nosess": 0})
+        "sess_dirs": collections.defaultdict(collections.Counter),
+        "sess_rank": collections.defaultdict(dict), "nosess": 0})
     unp = {"nat": 0, "opus": 0}
     trunc = {"nat": 0, "opus": 0}
     corpus_start = min((c[0] for lst in req_index.values() for c in lst),
@@ -314,7 +321,10 @@ def leak_policy(resps, req_index, opus_home, workers=16):
                 verdicts[p] = (_lane_key(body),
                                _subagent_flag(body) if p in off_home_paths else None,
                                _session_key(body))
-    for machine, req_path, off_home in opus_reads:
+    # `rank` suit l'ordre serie des reponses : deux requetes d'une meme
+    # session n'y ont jamais le meme rang, donc le departage du dossier
+    # dominant est total — et identique en serie et en pool.
+    for rank, (machine, req_path, off_home) in enumerate(opus_reads):
         v = verdicts.get(req_path, _UNREAD)
         if v is _UNREAD:
             rows[machine]["lanes"][UNREAD_LANE] += 1
@@ -327,30 +337,63 @@ def leak_policy(resps, req_index, opus_home, workers=16):
             r["nosess"] += 1
         else:
             r["sess"][sess] += 1
-            if _is_basename(lane_name):
-                r["sess_lanes"][sess].add(lane_name)
+            r["sess_dirs"][sess][lane_name] += 1
+            r["sess_rank"][sess][lane_name] = rank
         if off_home and sub is True:
             r["sub"] += 1
 
     print("Leak-policy (#445) — reponses natives par machine "
           "(enveloppe req, appariement en-tete reqN+pid) :")
-    print(f"  {'machine':18s} {'natives':>7s} {'opus':>5s}  lanes Opus (basename cwd) · detail hors {opus_home}")
+    print(f"  {'machine':18s} {'natives':>7s} {'opus':>5s}  lanes Opus (sessions / dossier dominant)"
+          f" · requetes · detail hors {opus_home}")
+    print("  lanes=<seau>:<sessions>s/<requetes>r — une session compte sous SON dossier dominant")
+    print("  (le plus de requetes, la plus recente a egalite) ; `dirs/session` est l'histogramme")
+    print("  complet du nombre de dossiers par session ; un seau a 0s n'est qu'un passage (#1452).")
     for machine, r in sorted(rows.items(), key=lambda kv: -kv[1]["opus"]):
         detail = ""
+        attrs = ""
         if r["opus"]:
-            lanes = " ".join(f"{k}:{v}" for k, v in r["lanes"].most_common(5))
-            # #1453 C.2 — sessions=N, sessions vues sous >= 2 basenames=M,
-            # plus grand nombre de basenames d'une session=K, Opus sans
-            # identifiant de session=R. Aucune cle de session ne s'imprime.
-            multi = sum(1 for names in r["sess_lanes"].values() if len(names) >= 2)
-            max_lanes = max((len(names) for names in r["sess_lanes"].values()), default=0)
-            detail = (f"lanes={lanes} sessions={len(r['sess'])} multi-lane={multi} "
-                      f"max-lanes={max_lanes} {NO_SESSION_LANE}:{r['nosess']}")
+            by_lane = session_lanes(r)
+            lane_sess = {lane: len(m) for lane, m in by_lane.items()}
+            # #1452 AC1 — l'axe compte des SESSIONS ; les requetes restent
+            # visibles par seau (le compte par requete de #1055 n'est pas
+            # perdu : un seau a 0s est le passage d'une session comptee
+            # ailleurs). Aucune cle de session ne s'imprime (#1453 C.2).
+            order = sorted(r["lanes"], key=lambda n: (-lane_sess.get(n, 0), -r["lanes"][n]))
+            lanes = " ".join(f"{n}:{lane_sess.get(n, 0)}s/{r['lanes'][n]}r"
+                             for n in order[:5])
+            if len(order) > 5:
+                lanes += f" (+{len(order) - 5} autres)"
+            dirs_of = {s: _dirs_of(d) for s, d in r["sess_dirs"].items()}
+            multi = sum(1 for d in dirs_of.values() if len(d) >= 2)
+            max_dirs = max((len(d) for d in dirs_of.values()), default=0)
+            inside = sum(sum(m.values()) for m in by_lane.values())
+            outside = (r["opus"] - r["nosess"]
+                       - r["lanes"].get(UNREAD_LANE, 0) - inside)
+            hist = collections.Counter(len(d) for d in dirs_of.values())
+            hist_txt = " ".join(f"{k}x{v}" for k, v in sorted(hist.items())) or "-"
+            detail = (f"lanes={lanes} sessions={sum(lane_sess.values())} multi-dir={multi} "
+                      f"max-dirs={max_dirs} hors-dominant={outside} "
+                      f"dirs/session:{hist_txt} {NO_SESSION_LANE}:{r['nosess']}")
+            if r["sess"]:
+                # Les attributs des plus grosses sessions (dossier:requetes) :
+                # de quoi retrouver une session qui derive sur son siege, sans
+                # jamais imprimer sa cle.
+                tops = " ".join(
+                    f"{n}r=" + ",".join(
+                        f"{d}:{c}" for d, c in sorted(
+                            r["sess_dirs"][s].items(),
+                            key=lambda kv: (-kv[1], -r["sess_rank"].get(s, {}).get(
+                                kv[0], -1)))[:4])
+                    for s, n in sorted(r["sess"].items(), key=lambda kv: -kv[1])[:3])
+                attrs = f"sessions (top {min(3, len(r['sess']))}): {tops}"
             if machine != opus_home:
                 devs = " ".join(f"{d}:{c}" for d, c in r["dev"].most_common(4))
                 hrs = " ".join(f"{k}:{v}" for k, v in sorted(r["hours"].items()))
                 detail += f" sub={r['sub']}/{r['opus']} dev={devs} heures={hrs}"
         print(f"  {machine:18s} {r['nat']:7d} {r['opus']:5d}  {detail}")
+        if attrs:
+            print(f"      {attrs}")
     empty_opus = rows[NO_MACHINE]["opus"] if NO_MACHINE in rows else 0
     print(f"Non appariees : natives={unp['nat']} opus={unp['opus']}")
     if trunc["nat"]:
@@ -375,31 +418,76 @@ def leak_policy(resps, req_index, opus_home, workers=16):
 
 
 def session_control_offenders(rows):
-    """#1453 C.4 — le controle de coherence de l'axe session, par machine.
+    """#1453 C.4 + #1452 AC5 — le controle de coherence de l'axe session.
 
-    Requetes des sessions (celles qui portent une cle) + `(no session)` +
-    `(corps illisible)` doit egaler la figure Opus de la machine. Rend
-    [(machine, imputes, opus)] pour chaque machine incoherente ; vide =
-    coherent. Un axe qui ne s'additionne pas ne se lit pas : l'appelant
-    refuse le verdict (exit 3) et nomme la machine et les deux figures,
-    jamais un PASS.
+    Quatre legs, tous par machine, tous nourris de compteurs tenus
+    SEPAREMENT (le controle ne relit pas ce qu'il verifie) :
+
+    * `imputation` — requetes des sessions + `(no session)` + `(corps
+      illisible)` egale la figure Opus (C.4, inchange) ;
+    * `partition` — la somme des appartenances seau->sessions vaut le
+      nombre de sessions distinctes, et leur union aussi : chaque session
+      apparait sous UN seul dossier (AC5) ;
+    * `dossiers` — les attributs des sessions totalisent les requetes de
+      session (un attribut perdu ou compte deux fois se voit) ;
+    * `dossier` — pour chaque seau, `sess_dirs` et le compteur de requetes
+      `lanes`, tenus separement, donnent le MEME compte : sans ce leg, un
+      attribut ecrit sous le mauvais nom passerait tous les totaux.
+
+    Rend [(machine, cause, figures)] ; vide = coherent. Un axe qui ne
+    s'additionne pas ne se lit pas : l'appelant refuse le verdict (exit 3)
+    et nomme la machine et les deux figures, jamais un PASS.
     """
     bad = []
     for machine, r in sorted(rows.items()):
         if not r["opus"]:
             continue
-        imputes = sum(r["sess"].values()) + r["nosess"] + r["lanes"].get(UNREAD_LANE, 0)
+        unread = r["lanes"].get(UNREAD_LANE, 0)
+        imputes = sum(r["sess"].values()) + r["nosess"] + unread
         if imputes != r["opus"]:
-            bad.append((machine, imputes, r["opus"]))
+            bad.append((machine, "imputation", (imputes, r["opus"])))
+        dirs = r.get("sess_dirs")
+        if dirs is None:      # rangee sans attributs : seul C.4 la juge
+            continue
+        members = [set(m) for m in session_lanes(r).values()]
+        spread = sum(len(m) for m in members)
+        union = len(set().union(*members)) if members else 0
+        if spread != len(r["sess"]) or union != len(r["sess"]):
+            bad.append((machine, "partition", (spread, union, len(r["sess"]))))
+        seen = collections.Counter()
+        for dd in dirs.values():
+            seen.update(dd)
+        total = sum(seen.values())
+        if total != sum(r["sess"].values()):
+            bad.append((machine, "dossiers", (total, sum(r["sess"].values()))))
+        for name, n in seen.items():
+            if r["lanes"].get(name, 0) != n:
+                bad.append((machine, "dossier", (name, n, r["lanes"].get(name, 0))))
     return bad
 
 
 def _session_refusal(offenders):
-    """La ligne de refus, machine par machine, avec les DEUX figures."""
-    return "\n".join(
-        f"VERDICT REFUSE : axe session — {m} impute {n} Opus sur {o} "
-        "(sessions + (no session) + (corps illisible) ne couvre pas l'Opus)"
-        for m, n, o in offenders)
+    """Une ligne de refus par incoherence, machine et figures nommees."""
+    out = []
+    for m, cause, fig in offenders:
+        if cause == "imputation":
+            n, o = fig
+            out.append(f"VERDICT REFUSE : axe session — {m} impute {n} Opus sur {o} "
+                       "(sessions + (no session) + (corps illisible) ne couvre pas l'Opus)")
+        elif cause == "partition":
+            spread, union, nsess = fig
+            out.append(f"VERDICT REFUSE : axe session — {m} : {spread} appartenances "
+                       f"pour {union} sessions distinctes et {nsess} sessions — une "
+                       "session doit apparaitre sous UN seul dossier")
+        elif cause == "dossiers":
+            a, b = fig
+            out.append(f"VERDICT REFUSE : axe session — {m} : dossiers des sessions "
+                       f"{a} requetes, requetes de session {b}")
+        else:
+            name, a, b = fig
+            out.append(f"VERDICT REFUSE : axe session — {m} : seau {name!r} compte "
+                       f"{a} requetes cote sessions, {b} cote requetes")
+    return "\n".join(out)
 
 
 def _load_lib(name):
@@ -440,9 +528,45 @@ def _is_basename(lane):
 
     `(unparsed)` (code cite, ou fragment que le garde refuse) et `(non-cc)`
     (aucun preambule cwd) sont des seaux VISIBLES, pas des repertoires : ils
-    ne font jamais d'une session une session multi-lane.
+    ne font jamais d'une session une session multi-dossier.
     """
     return lane not in (UNPARSED_LANE, NON_CC_LANE)
+
+
+def _dirs_of(dirs):
+    """Les DOSSIERS d'une session — ses seaux visibles exclus (#1452)."""
+    return {d: n for d, n in dirs.items() if _is_basename(d)}
+
+
+def _dominant_dir(dirs, ranks):
+    """Le dossier DOMINANT d'une session — celui de ses requetes le plus
+    compte ; a egalite, le DERNIER vu (le plus grand rang).
+
+    Les seaux visibles ne sont candidats que si la session n'a AUCUN dossier
+    nomme : sinon une session dont la derniere requete tombe en `(unparsed)`
+    disparaitrait de l'axe, alors que ses dossiers sont connus. Un rang
+    absent ne departage rien (defaultdict laisse incomplet par un appelant
+    synthetique) : -1, donc l'ordre d'insertion tranche.
+    """
+    pool = _dirs_of(dirs) or dirs
+    return max(pool, key=lambda d: (pool[d], ranks.get(d, -1)))
+
+
+def session_lanes(r):
+    """{seau: {cle de session: requetes dans CE seau}} — la partition de
+    l'axe session (#1452 AC1).
+
+    Chaque session apparait sous UN seul seau, son dossier dominant : c'est
+    l'unite de compte ; ses autres dossiers restent des attributs
+    (`sess_dirs`) et ses requetes y restent visibles au niveau requete.
+    La partition n'est pas supposee : `session_control_offenders` la
+    revalide contre des compteurs tenus separement.
+    """
+    out = collections.defaultdict(dict)
+    for sess, dirs in r["sess_dirs"].items():
+        lane = _dominant_dir(dirs, r.get("sess_rank", {}).get(sess, {}))
+        out[lane][sess] = dirs[lane]
+    return out
 
 
 class _Unread:

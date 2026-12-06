@@ -21,13 +21,17 @@ Pinned on a synthetic corpus:
   8. an unpaired response whose 35 min window starts before the first live
      request (the nightly compaction archived its request) is declared
      apart, outside the verdict -- but only inside that window.
-  9. (#1453) the SESSION axis: `sessions=N multi-lane=M max-lanes=K
-     (no session):R`, read by the canonical parser (lib/session_key.py) from
-     the SAME phase-5 body read. `(unparsed)` is not a basename, an
-     unreadable body is in none of the four counts, and a per-machine
-     control refuses (exit 3) when sessions + (no session) + (corps
-     illisible) does not equal the machine's Opus figure. No session key
-     reaches the printed table.
+  9. (#1453, #1452) the SESSION axis, and the lane axis now counts it:
+     `lanes=<bucket>:<sessions>s/<requests>r` — a session appears under
+     exactly ONE bucket, its dominant directory (most requests, the most
+     recent one on a tie); its other directories stay readable as
+     attributes (`multi-dir`, `max-dirs`, `hors-dominant`, `dirs/session`)
+     and its requests stay counted per bucket. The key is read by the
+     canonical parser (lib/session_key.py) from the SAME phase-5 body read.
+     `(unparsed)` is not a directory, an unreadable body is in none of the
+     counts, and a per-machine control refuses (exit 3) when the axes do
+     not add up — requests (C.4), partition (AC5), attributes, per-bucket.
+     No session key reaches the printed table.
 
 Run: python scripts/tests/test_native_leak_policy.py
 """
@@ -316,10 +320,13 @@ def test_lane_axis_basename_only():
     assert code == 0, out
     po = _row(out, "myia-po-2024")
     assert po.split()[1:3] == ["3", "2"], f"po-2024 natives/opus wrong: {po}\n{out}"
-    assert "lanes=alpha-lane-2:1 (non-cc):1" in po, f"lane axis wrong off-home: {po}"
+    assert "lanes=alpha-lane-2:0s/1r (non-cc):0s/1r" in po, \
+        f"lane axis wrong off-home: {po}"
+    assert "sessions=0" in po and "(no session):2" in po, \
+        f"a body without metadata has no lane: {po}"
     assert "sub=0/2" in po and "dev=0b9b0d8c:2" in po, f"off-home detail lost: {po}"
     ai = _row(out, "myia-ai-01")
-    assert "lanes=alpha-lane:1" in ai, f"lane axis wrong on home row: {ai}"
+    assert "lanes=alpha-lane:0s/1r" in ai, f"lane axis wrong on home row: {ai}"
     assert "sub=" not in ai, f"home row must not carry off-home detail: {ai}"
     # LE CHEMIN NE SORT JAMAIS (arbitrage coordinateur 15/11) : ni le
     # dossier parent, ni l'unite, ni le marqueur plus ancien
@@ -352,7 +359,7 @@ def test_phase5_chunked_bodies_survive_lot_boundary():
     assert "sub=20/40" in po, f"chunk lost sub flags: {po}"
     assert "(corps illisible)" not in po, po
     for lane, n in (("alpha-lane-0", 13), ("alpha-lane-1", 14), ("alpha-lane-2", 13)):
-        assert f"{lane}:{n}" in po, f"lane {lane} miscounted: {po}"
+        assert f"{lane}:0s/{n}r" in po, f"lane {lane} miscounted: {po}"
 
 
 def test_unreadable_opus_body_lands_in_visible_bucket():
@@ -410,7 +417,7 @@ def test_unreadable_opus_body_lands_in_visible_bucket():
         code = nc.leak_policy(resps, req_index, "myia-ai-01", workers=1)
     text = out.getvalue()
     assert code == 0, text
-    assert "(corps illisible):1" in text, \
+    assert "(corps illisible):0s/1r" in text, \
         "an unreadable Opus body must land in its visible bucket:\n" + text
     assert "(non-cc)" not in text, "unreadable is NOT 'no preamble':\n" + text
     po = _row(text, "myia-po-2024")
@@ -464,19 +471,29 @@ def _session_corpus():
 
 def test_session_axis_counts_sessions_not_requests():
     """C.5 first pin — two sessions, one of them in two directories, one body
-    without metadata. The axis reads `sessions=2 multi-lane=1 max-lanes=2
-    (no session):1`; the lane axis still counts all four requests."""
+    without metadata. The lane axis COUNTS SESSIONS (#1452 AC1): session A
+    has one request in dir-a and one in dir-b — a tie, so the LAST one wins
+    and A sits under dir-b; dir-a keeps its request with 0 session (`a
+    passage`). The printed count is therefore a number of sessions, and the
+    old request figure is still readable beside it."""
     d = _session_corpus()
     code, out = _run(d, "--since", "2026-11-09T00")
     assert code == 0, out
     ai = _row(out, "myia-ai-01")
     assert ai.split()[1:3] == ["4", "4"], ai
-    assert "sessions=2 multi-lane=1 max-lanes=2 (no session):1" in ai, ai
+    assert "lanes=dir-b:1s/1r dir-c:1s/1r dir-a:0s/1r dir-d:0s/1r" in ai, ai
+    assert ("sessions=2 multi-dir=1 max-dirs=2 hors-dominant=1 "
+            "dirs/session:1x1 2x1 (no session):1") in ai, ai
+    # the attribute line names the biggest sessions' directories, counts
+    # only — never the key (#1453 C.2)
+    assert "sessions (top 2): 2r=dir-b:1,dir-a:1 1r=dir-c:1" in out, out
 
 
 def test_session_axis_unparsed_is_not_a_basename():
     """C.5 second pin — a session seen under one directory and under
-    `(unparsed)` is NOT multi-lane: the visible bucket is not a directory."""
+    `(unparsed)` is NOT multi-dir, and its lane is the directory it has:
+    the visible bucket is not a directory, it only receives the session
+    when there is no named one at all (next pin)."""
     d = tempfile.mkdtemp(prefix="leak-sess-unp-")
     _anchor(d)
     _req(d, 1, 40, "2026-11-09T06-00-00-000Z", "myia-ai-01",
@@ -488,8 +505,28 @@ def test_session_axis_unparsed_is_not_a_basename():
     code, out = _run(d, "--since", "2026-11-09T00")
     assert code == 0, out
     ai = _row(out, "myia-ai-01")
-    assert "sessions=1 multi-lane=0 max-lanes=1 (no session):0" in ai, ai
-    assert "(unparsed):1" in ai, ai
+    assert "lanes=dir-a:1s/1r (unparsed):0s/1r" in ai, ai
+    assert ("sessions=1 multi-dir=0 max-dirs=1 hors-dominant=1 "
+            "dirs/session:1x1 (no session):0") in ai, ai
+
+
+def test_session_lane_falls_back_to_the_visible_bucket():
+    """#1452 AC1 third pin — a session with NO named directory still sits
+    somewhere: its dominant visible bucket. Without that fallback the
+    dominant lookup gets an empty pool and raises on any corpus where a
+    CC client sent no preamble, killing the whole verdict."""
+    d = tempfile.mkdtemp(prefix="leak-sess-nocc-")
+    _anchor(d)
+    for i, n in enumerate((50, 51)):
+        _req(d, 1, n, f"2026-11-09T06-0{i}-00-000Z", "myia-ai-01",
+             body=_session_body(_SID_A, "Tu es Hermes"))
+        _resp(d, 1, n, f"2026-11-09T06-0{i}-03-000Z", "claude-opus-5-5", n)
+    code, out = _run(d, "--since", "2026-11-09T00")
+    assert code == 0, out
+    ai = _row(out, "myia-ai-01")
+    assert "lanes=(non-cc):1s/2r" in ai, ai
+    assert ("sessions=1 multi-dir=0 max-dirs=0 hors-dominant=0 "
+            "dirs/session:0x1 (no session):0") in ai, ai
 
 
 def test_session_axis_unreadable_body_is_counted_nowhere():
@@ -553,8 +590,9 @@ def test_session_axis_unreadable_body_is_counted_nowhere():
     text = out.getvalue()
     assert code == 0, text
     po = _row(text, "myia-po-2024")
-    assert "sessions=1 multi-lane=0 max-lanes=1 (no session):0" in po, po
-    assert "(corps illisible):1" in po, po
+    assert ("sessions=1 multi-dir=0 max-dirs=1 hors-dominant=0 "
+            "dirs/session:1x1 (no session):0") in po, po
+    assert "(corps illisible):0s/1r" in po, po
 
 
 def test_phase5_reads_each_opus_body_exactly_once():
@@ -616,7 +654,7 @@ def test_phase5_reads_each_opus_body_exactly_once():
     assert code == 0, text
     po = _row(text, "myia-po-2024")
     assert po.split()[1:3] == ["40", "40"], po
-    assert "lanes=dir-a:40" in po and "sessions=1 " in po, po
+    assert "dir-a:1s/40r" in po and "sessions=1 " in po, po
     # Each Opus: ONE envelope head (1024 B) and ONE whole body (None) —
     # in that phase order, and exactly once each.
     for p in req_paths:
@@ -629,24 +667,57 @@ def test_phase5_reads_each_opus_body_exactly_once():
 
 
 def test_session_control_refuses_on_disagreement():
-    """C.5 fourth pin — an axis that does not add up to the Opus figure is a
-    refusal that NAMES the machine and both figures, never a PASS."""
+    """C.5 fourth pin + #1452 AC5 — an axis that does not add up is a refusal
+    that NAMES the machine and both figures, never a PASS.
+
+    One pin per leg, each on a row where the OTHER legs add up: a control
+    that only restates what the producer computed would be decoration.
+    """
     _spec = importlib.util.spec_from_file_location("nc", _SCRIPT)
     nc = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(nc)
 
-    coherent = {"myia-ai-01": {
-        "opus": 3, "sess": collections.Counter({"s": 2}), "nosess": 0,
-        "lanes": collections.Counter({nc.UNREAD_LANE: 1})}}
-    assert nc.session_control_offenders(coherent) == []
+    def rows(**kw):
+        base = {"opus": 2, "sess": collections.Counter({"s": 2}), "nosess": 0,
+                "lanes": collections.Counter({"dir-a": 2}),
+                "sess_dirs": {"s": collections.Counter({"dir-a": 2})},
+                "sess_rank": {"s": {"dir-a": 0}}}
+        base.update(kw)
+        return {"myia-ai-01": base}
 
-    broken = {"myia-po-2024": {
-        "opus": 5, "sess": collections.Counter({"s": 2}), "nosess": 1,
-        "lanes": collections.Counter({nc.UNREAD_LANE: 1})}}
-    offenders = nc.session_control_offenders(broken)
-    assert offenders == [("myia-po-2024", 4, 5)], offenders
-    line = nc._session_refusal(offenders)
-    assert "myia-po-2024" in line and "impute 4 Opus sur 5" in line, line
+    # the coherent witness: every leg holds at once
+    assert nc.session_control_offenders(rows()) == []
+
+    # leg 1 — imputation: 2 session requests + 0 + 0 != 3 Opus
+    off = nc.session_control_offenders(rows(opus=3))
+    assert off == [("myia-ai-01", "imputation", (2, 3))], off
+    line = nc._session_refusal(off)
+    assert "myia-ai-01" in line and "impute 2 Opus sur 3" in line, line
+
+    # leg 2 — partition: two session keys, only one carries attributes, and
+    # the other legs still add up (2 = 2 requests, 1 bucket = 2)
+    off = nc.session_control_offenders(rows(
+        sess=collections.Counter({"s": 1, "t": 1}),
+        sess_dirs={"s": collections.Counter({"dir-a": 2})},
+        sess_rank={"s": {"dir-a": 0}}))
+    assert ("myia-ai-01", "partition", (1, 1, 2)) in off, off
+    assert "apparaitre sous UN seul dossier" in nc._session_refusal(off)
+
+    # leg 3 — dossiers: the session attributes total 1 request, the session
+    # axis counts 2
+    off = nc.session_control_offenders(rows(
+        sess_dirs={"s": collections.Counter({"dir-a": 1})},
+        lanes=collections.Counter({"dir-a": 1})))
+    assert off == [("myia-ai-01", "dossiers", (1, 2))], off
+    assert "dossiers des sessions 1 requetes, requetes de session 2" \
+        in nc._session_refusal(off)
+
+    # leg 4 — dossier: the two independent counters name different buckets
+    off = nc.session_control_offenders(rows(
+        sess_dirs={"s": collections.Counter({"dir-b": 2})},
+        lanes=collections.Counter({"dir-a": 2})))
+    assert off == [("myia-ai-01", "dossier", ("dir-b", 2, 0))], off
+    assert "'dir-b'" in nc._session_refusal(off)
 
 
 def test_session_axis_prints_no_session_token():
