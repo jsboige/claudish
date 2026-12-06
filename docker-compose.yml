@@ -287,6 +287,14 @@ services:
       # must never spill onto the local engine when the haiku nominal walls).
       # Startup read — a flip needs a recreate.
       - CLAUDISH_FAILOVER_STEP_EXCLUDE=${CLAUDISH_FAILOVER_STEP_EXCLUDE:-}
+      # #1490 — per-machine role NOMINAL, a routing choice and NOT an arm:
+      # "role@machine=target,…" (e.g. sonnet@myia-po-2025=cx@gpt-6.1-terra).
+      # That machine's requests for the role resolve to the target as the
+      # role's own nominal (unannounced); when its bucket walls, the role's
+      # fleet nominal serves first (announced), then the cascade. An explicit
+      # CLAUDISH_FAILOVER_ACTIVE arm still wins; unset = inert.
+      # Startup read — a flip needs a recreate.
+      - CLAUDISH_MACHINE_NOMINAL=${CLAUDISH_MACHINE_NOMINAL:-}
       # #685/#687 — read-per-request knobs whose compose lines were missing at
       # merge (compose-env-coverage red on main); same allowlist rule as above.
       - CLAUDISH_EXACT_COUNT=${CLAUDISH_EXACT_COUNT:-}
