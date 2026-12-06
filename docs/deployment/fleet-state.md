@@ -174,6 +174,7 @@ the cascades. Post-mortem: workspace dashboard 14:01Z (format of reference).
 | Item | Value | Status |
 | --- | --- | --- |
 | Role | Relay → po-2025 via host TCP forwarder `:18182` | VERIFIED (settings + relay logs) |
+| **`ClaudishSidecarHostWatchdog` stable copy** | `~/.claudish/bin/claudish-sidecar-host-watchdog.ps1` **38 409 B, mtime 22/11 06:43 local, sha256 `49C4557D…94FC85`**; task `\ClaudishSidecarHostWatchdog` (per-user, `InteractiveToken`, `/SC MINUTE /MO 5`) runs `ClaudishSidecarHostWatchdog.vbs`, one `local rc=0` line per trigger in `ClaudishSidecarHostWatchdog.launcher.log` | **VERIFIED 06/12** (`schtasks /query` = Prêt, prochain 02:30 local; `launcher.log` 02:20:05 local). `stable-copy-drift.py` 06/12: deployed copy = **the blob of `582eea95` (21/11)**, 3 commits behind; `copy_mtime=2026-11-22T05:43:08Z` names the script that last ran. ⚠ The repo's NOTES recipe was amended 06/12 (#1463) ⇒ **this copy predates it**: refreshed at the next deployment, which records the new sha256 and its date **in this row** |
 | Endpoint | `192.168.0.46:3000` (LAN) | VERIFIED 07/09 (ai-01 `/health`) |
 | `ClaudishDailyRestart` 04:00 | DISABLED (05/09, user UAC) | VERIFIED 09/10 (po-2023: `State=Disabled`, `LastRunTime 05/09 04:00:01`, `LastTaskResult 0`) |
 | Cascade | auto; haiku→DeepSeek v4 Flash PAYG observed armed + recovered 07/09 | VERIFIED (po-203 cycles) |
