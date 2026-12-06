@@ -217,8 +217,10 @@ window:
   aborted — it must still reach `message_stop` (#1437, pinned both ways: a released waiter and a
   surviving stream). Each released forward then falls through a SECOND, local attempt (`this request
   served LOCALLY [n/2 before AUTONOMOUS]` — the counter is the arming count this forward fed; the
-  #80 precondition in action). Measured: po-2027, 72 h — 117 flips, 89 aborts, every one 0.000–0.074 s
-  after its flip and back in the local pipeline within 16 ms; po-2023, 48 h — 6 aborts, 5 of them then
+  #80 precondition in action). Measured: po-2027 — 117 flips and 89 aborts over a 72 h window whose
+  **tail carries no relayed traffic at all** (this seat's client stopped traversing the relay at
+  04/12 17:03:19Z; no abort can exist without a forward), every abort 0.000–0.074 s after its flip and
+  back in the local pipeline within 16 ms; po-2023, 48 h — 6 aborts, 5 of them then
   refused 401 (keyless `claude-haiku-4-5` probes). "Served locally" is therefore a re-attempt, never a
   guarantee of service.
 - **Recovery is two lines, and the second is the verdict.** `deep probe OK — message_stop after
