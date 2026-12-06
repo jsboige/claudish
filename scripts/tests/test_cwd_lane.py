@@ -142,6 +142,28 @@ def test_cwd_lane_pins():
         _key, _cc = cl.lane_key(_body(_text))
         check(f"CRLF-terminated marker -> its directory [{_name}]",
               (_key, _cc) == ("crlf-lane", True), f"got {(_key, _cc)!r}")
+
+    # 10. #1452 AC4, the FIFTH form met on live traffic (ai-01's comment of
+    # 05/12: 20 requests on po-2025 between 21 and 22Z). A body quoting the
+    # documentation example makes `<lane-workspace>` a lane. Same fixture as
+    # items 9: a real preamble first, the quoted example last.
+    for _name, _text in (
+        ("the documentation example, with the (was ...) suffix",
+         "Primary working directory: d:\\dev\\<lane-workspace> "
+         "(was c:\\dev\\<lane-workspace>)\n"),
+        ("the live shape, no suffix",
+         "Primary working directory: d:\\dev\\<lane-workspace>\n"),
+        ("a POSIX example",
+         "Primary working directory: /home/dev/<lane-workspace>\n"),
+    ):
+        _key, _cc = cl.lane_key(_body(_text))
+        check(f"angle-bracket example -> (unparsed) [{_name}]",
+              (_key, _cc) == (cl.UNPARSED, True), f"got {(_key, _cc)!r}")
+    # The guard is on the PATH, not on the line: a real directory keeps its
+    # leaf even in a body that contains other text.
+    _key, _cc = cl.lane_key(b"Primary working directory: g:\\\\Mon Drive\\\\alpha-lane")
+    check("a real path with no angle bracket keeps its leaf",
+          (_key, _cc) == ("alpha-lane", True), f"got {(_key, _cc)!r}")
     bad = [c for c in CHECKS if not c[1]]
     print(f"{len(CHECKS) - len(bad)}/{len(CHECKS)} pins pass")
     assert not bad, "%d/%d pins failed: %s" % (
