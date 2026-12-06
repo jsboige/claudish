@@ -276,3 +276,61 @@ describe("custom endpoint declared wire", () => {
     });
   }
 });
+
+/**
+ * #641 — `maxConcurrency` is a DECLARED key on v14, not a silently dropped one.
+ *
+ * Before this row the replatform's schema had no such field: a fleet config
+ * carrying `maxConcurrency: 16` (the FrogNano vLLM lane) still validated, zod
+ * stripped the unknown key, and the endpoint ran unbounded with no warning —
+ * the exact shape the audit of #1460 measured. A `safeParse` pin is what makes
+ * the key's ABSENCE red rather than invisible.
+ */
+describe("#641 — maxConcurrency is a validated, declared cap", () => {
+  const simple = (extra: Record<string, unknown>) => ({
+    kind: "simple" as const,
+    url: "https://api.example.com/v1",
+    format: "openai" as const,
+    apiKey: "sk-test-1234",
+    ...extra,
+  });
+
+  test("simple: 0, 1, 16 and 32 parse and keep their value; 33 and a fraction are refused", () => {
+    for (const n of [0, 1, 16, 32]) {
+      const r = CustomEndpointSimpleSchema.safeParse(simple({ maxConcurrency: n }));
+      expect(r.success).toBe(true);
+      if (r.success) expect(r.data.maxConcurrency).toBe(n);
+    }
+    // 32 is the typo guard (the fleet value is 16); 33 must fail the WHOLE
+    // entry, which is what tells an operator their config was rejected rather
+    // than silently downgraded to unbounded.
+    expect(CustomEndpointSimpleSchema.safeParse(simple({ maxConcurrency: 33 })).success).toBe(
+      false
+    );
+    expect(CustomEndpointSimpleSchema.safeParse(simple({ maxConcurrency: 1.5 })).success).toBe(
+      false
+    );
+  });
+
+  test("simple: absent reads undefined — absence means unbounded, never '0'", () => {
+    const r = CustomEndpointSimpleSchema.safeParse(simple({}));
+    expect(r.success).toBe(true);
+    if (r.success) expect(r.data.maxConcurrency).toBeUndefined();
+  });
+
+  test("complex: the same cap rides the full-profile shape", () => {
+    const base = {
+      kind: "complex" as const,
+      displayName: "Capped Gateway",
+      transport: "openai" as const,
+      baseUrl: "https://gw.example.com/v1",
+      apiKey: "sk-test-1234",
+    };
+    const ok = CustomEndpointComplexSchema.safeParse({ ...base, maxConcurrency: 16 });
+    expect(ok.success).toBe(true);
+    if (ok.success) expect(ok.data.maxConcurrency).toBe(16);
+    expect(CustomEndpointComplexSchema.safeParse({ ...base, maxConcurrency: 33 }).success).toBe(
+      false
+    );
+  });
+});

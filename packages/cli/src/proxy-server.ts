@@ -199,6 +199,8 @@ import {
 import {
   encodeStepSkipHeader,
   isConcurrencyRefusalWalk,
+  markCascadeStepAttempt,
+  readStepBusyWaitMs,
   readStepSkip,
   stepSkipDisabled,
 } from "./handlers/shared/step-skip.js";
@@ -2215,6 +2217,20 @@ export async function createProxyServer(
           requestedModel,
           process.env
         );
+        // #431 AC3 — a NON-LAST cascade step attempt carries a bounded wait for
+        // a concurrency slot; on the last step (and on the nominal) the 529-skip
+        // has no successor to advance to, so the bound there would convert a
+        // long-but-finite queue wait into an empty skip. The unbounded re-mark
+        // (0) matters for the SAME request: the marking lives on the Context,
+        // per ATTEMPT, so an earlier attempt's bound must not survive into the
+        // final one. Kill switch gates both sides: off = no bound anywhere.
+        if (role && !stepSkipDisabled()) {
+          if (stepIndex >= 0 && rule != null && stepIndex < rule.steps.length - 1) {
+            markCascadeStepAttempt(c, readStepBusyWaitMs());
+          } else {
+            markCascadeStepAttempt(c, 0);
+          }
+        }
         response = await handler.handle(c, body);
         if (pinnedModel && !response.ok) body.model = modelBeforePin;
         if (servingNote && !response.ok) body.system = systemBeforeNote;

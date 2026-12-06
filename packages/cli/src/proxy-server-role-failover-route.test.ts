@@ -77,6 +77,11 @@ let overflowEndpoints = new Set<string>();
 let busyEndpoints = new Set<string>();
 /** Endpoints answering the z.ai USAGE wall control (#679: 429 + code 1308 — real quota, not a busy slot). */
 let usageEndpoints = new Set<string>();
+/** Legs whose NEXT fetch parks until released (#1487 CR): the fetch is where a
+ *  transport's limiter task lives, so a parked leg holds its slot for as long
+ *  as the pin needs — the only way to observe real saturation. */
+let parkedEndpoints = new Set<string>();
+let releaseParked: Record<string, () => void> = {};
 
 const SANDBOX_ENV_KEYS = [
   "ZAI_API_KEY",
@@ -112,6 +117,8 @@ const SANDBOX_ENV_KEYS = [
   "CLAUDISH_FAILOVER_ARM_AFTER",
   "CLAUDISH_FAILOVER_ARM_GRACE_MS",
   "CLAUDISH_FAILOVER_STEP_SKIP",
+  "CLAUDISH_FAILOVER_STEP_BUSY_WAIT_MS",
+  "CLAUDISH_LOCAL_QUEUE_ENABLED",
 ];
 const savedEnv: Record<string, string | undefined> = {};
 
@@ -231,22 +238,26 @@ async function postMessage(model: string): Promise<Response> {
   });
 }
 
-/** The fake provider shape the tests register (see registerFakeEndpoints). */
-const fakeEp = (name: string) => ({
+/** The fake provider shape the tests register (see registerFakeEndpoints).
+ *  `extra` carries declared endpoint fields — the pins below use it for
+ *  `maxConcurrency`, the only way a cascade step can be genuinely full. */
+const fakeEp = (name: string, extra: Record<string, unknown> = {}) => ({
   kind: "simple",
   url: `http://fake.invalid/${name}/v1`,
   format: "openai",
   apiKey: "test-key",
+  ...extra,
 });
 
 /** Register the fake providers through the SAME entry point the proxy uses,
  *  with an explicit config: no file is written, so a crashed run cannot leave
  *  a machine's real `~/.claudish/config.json` overwritten. */
 function registerFakeEndpoints(
-  endpoints: Record<string, string> = { "nom-ep": "nm", "s0-ep": "s0", "s1-ep": "s1" }
+  endpoints: Record<string, string> = { "nom-ep": "nm", "s0-ep": "s0", "s1-ep": "s1" },
+  extras: Record<string, Record<string, unknown>> = {}
 ): void {
   const customEndpoints: Record<string, ReturnType<typeof fakeEp>> = {};
-  for (const [id, leg] of Object.entries(endpoints)) customEndpoints[id] = fakeEp(leg);
+  for (const [id, leg] of Object.entries(endpoints)) customEndpoints[id] = fakeEp(leg, extras[id]);
   ensureEndpointsRegistered({
     config: {
       version: "1.0.0",
@@ -266,6 +277,8 @@ beforeEach(() => {
   overflowEndpoints = new Set();
   busyEndpoints = new Set();
   usageEndpoints = new Set();
+  parkedEndpoints = new Set();
+  releaseParked = {};
   registerFakeEndpoints();
   for (const k of SANDBOX_ENV_KEYS) {
     savedEnv[k] = process.env[k];
@@ -284,6 +297,17 @@ beforeEach(() => {
     if (overflowEndpoints.has(which)) return contextOverflow();
     if (busyEndpoints.has(which)) return concurrencyRefusal();
     if (usageEndpoints.has(which)) return usageWall();
+    if (parkedEndpoints.has(which)) {
+      // #1487 CR: park this leg's fetch so the limiter's task — and therefore
+      // its slot — stays occupied. Parked ONCE (the delete): the queued request
+      // that later receives the slot must be answered, not parked again.
+      // The fetch sits DOWNSTREAM of admission, so parking here holds a slot
+      // that has already been granted — exactly the seam this pin needs.
+      parkedEndpoints.delete(which);
+      await new Promise<void>((resolve) => {
+        releaseParked[which] = resolve;
+      });
+    }
     return healthySSE();
   }) as typeof fetch;
   // #681: capture every [Failover] line — logStderr goes to stderr, the
@@ -337,6 +361,26 @@ async function spin(modelMap?: Record<string, string>): Promise<void> {
 /** The #681/J-series response body as flat text (banner pins read it). */
 async function responseText(r: Response): Promise<string> {
   return JSON.stringify(await r.json());
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Poll a fixture counter. The fetch is where the limiter's slot is taken, so
+ *  "reached the fetch" is the only honest signal that the slot is held. */
+async function waitFor(pred: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!pred()) {
+    if (Date.now() > deadline) throw new Error("waitFor: the fixture state was not reached");
+    await sleep(10);
+  }
+}
+
+/** Release a parked leg: its fetch resolves and the limiter hands the slot on. */
+function releaseParkedLeg(which: string): void {
+  const release = releaseParked[which];
+  if (!release) throw new Error(`releaseParkedLeg: '${which}' was never parked`);
+  delete releaseParked[which];
+  release();
 }
 
 // ---- the pins -------------------------------------------------------------------
@@ -772,5 +816,126 @@ describe("#681 — a context-skip jumps the request into the sonnet cascade", ()
     expect(text3).toContain("served by **s1-ep@fake-s1**");
     expect(text3).not.toContain("served by **h0-ep@fake-h0**");
     expect(text3).not.toContain("served by **s0-ep@fake-s0**");
+  }, 30_000);
+});
+
+// ---------------------------------------------------------------------------
+// #1487 CR (po-2025, comment 7444678441) — the LIMITER's saturation is pinned
+// BEHAVIOURALLY, through the real route, both halves on one fixture. The
+// wiring-to-code pin (concurrency-wiring-641.test.ts) proves the call sites
+// exist; these two prove the CONTRACT they serve, and each dies on one of the
+// two mutants the review named:
+//
+//   (a) a NON-LAST step whose single slot is taken answers the busy skip, the
+//       walk advances to its successor, and nothing benches the step
+//       → mutant "marking condition always false" makes the second request
+//         queue on the slot instead of skipping (S8 red);
+//   (b) the SAME saturation on the LAST step WAITS and is served — a last step
+//       has no successor to skip to, so a bounded wait would refuse a request
+//         the step could have taken moments later
+//       → mutant "last step marked with the budget" makes it a 529 (S9 red).
+//
+// The saturation is real, not simulated: both fixture legs declare
+// `maxConcurrency: 1` (the endpoint-declared cap of #641), and the first
+// request's fetch parks inside the limiter's task, so its slot is still taken
+// when the second request arrives.
+// ---------------------------------------------------------------------------
+describe("G9 — #1487 CR: a saturated step obeys the step-skip contract", () => {
+  /** Both legs capped at ONE in-flight request — the declared cap, not a stub. */
+  function registerCappedEndpoints(
+    endpoints: Record<string, string> = { "nom-ep": "nm", "s0-ep": "s0", "s1-ep": "s1" }
+  ): void {
+    registerFakeEndpoints(endpoints, {
+      "s0-ep": { maxConcurrency: 1 },
+      "s1-ep": { maxConcurrency: 1 },
+    });
+  }
+
+  test("S8 (#1487 CR a): a NON-LAST step with its slot taken → busy skip, successor serves, step NOT benched", async () => {
+    registerCappedEndpoints();
+    // 150 ms: long enough for the second request to actually queue, short
+    // enough that a saturated step reports "busy" instead of stalling a turn.
+    process.env.CLAUDISH_FAILOVER_STEP_BUSY_WAIT_MS = "150";
+    await spin();
+    armCascade();
+    parkedEndpoints.add("s0");
+
+    // A pays the nominal's wall once, then takes s0's ONLY slot and keeps it.
+    const a = postMessage("claude-sonnet-5");
+    await waitFor(() => calls.s0 === 1);
+    expect(calls.nm).toBe(1);
+
+    // B arrives while the slot is held. As a NON-LAST step, s0 must say
+    // "cannot take this request" rather than queue it behind a slow one.
+    const b = postMessage("claude-sonnet-5");
+    const early = await Promise.race([
+      b.then((r) => ({ kind: "settled" as const, r })),
+      sleep(2_500).then(() => ({ kind: "pending" as const })),
+    ]);
+    // Always release, so a red assertion cannot leave the fixture wedged on a
+    // parked fetch (shutdown would then hang instead of reporting).
+    releaseParkedLeg("s0");
+    const ra = await a;
+    const rb = early.kind === "settled" ? early.r : await b;
+
+    // The skip is the CONTRACT: bounded wait, labeled refusal, the successor
+    // serves, and the step is paid exactly once (B never reached its fetch).
+    expect(early.kind).toBe("settled");
+    expect(rb.status).toBe(200);
+    expect(JSON.stringify(await rb.json())).toContain("s1-ep@fake-s1");
+    expect(calls.s0).toBe(1);
+    expect(calls.s1).toBe(1);
+    expect(calls.nm).toBe(1); // the bucket stayed walled: B did not re-pay it
+    expect(wallLog.some((l) => l.includes("STEP-SKIP sonnet[0]") && l.includes("busy"))).toBe(true);
+    // "no markStepFailed" is observable as: no STEP-ADVANCE line for this step
+    // (that branch is where the mark is written), and — below — the step is
+    // still where the next request lands instead of a 10-minute bench.
+    expect(wallLog.some((l) => l.includes("STEP-ADVANCE sonnet"))).toBe(false);
+
+    // A was served by the step whose slot it held; nothing was revoked from it.
+    expect(ra.status).toBe(200);
+    expect(JSON.stringify(await ra.json())).toContain("s0-ep@fake-s0");
+
+    // The step stayed HEALTHY: the next request walks straight back onto it. A
+    // mark would have benched it on the first backoff rung and sent C to s1.
+    const c = await postMessage("claude-sonnet-5");
+    expect(c.status).toBe(200);
+    expect(calls.s0).toBe(2);
+    expect(calls.s1).toBe(1);
+    expect(JSON.stringify(await c.json())).toContain("s0-ep@fake-s0");
+  }, 30_000);
+
+  test("S9 (#1487 CR b): the SAME saturation on the LAST step waits for the slot and is served — no 529", async () => {
+    // Only the walled nominal and ONE step are registered, BEFORE the spin
+    // (S7's lesson: the walk's resolution snapshots the registry). s0 IS the
+    // last step — there is no successor to skip to, so its refusal is what the
+    // client would see; queueing is the only correct answer.
+    registerCappedEndpoints({ "nom-ep": "nm", "s0-ep": "s0" });
+    process.env.CLAUDISH_FAILOVER_STEP_BUSY_WAIT_MS = "150";
+    await spin();
+    armCascade({ CLAUDISH_FAILOVER_SONNET: "s0-ep@fake-s0" });
+    parkedEndpoints.add("s0");
+
+    const a = postMessage("claude-sonnet-5");
+    await waitFor(() => calls.s0 === 1);
+
+    const b = postMessage("claude-sonnet-5");
+    // 600 ms is 4x the budget: a bounded LAST step has long answered its 529.
+    const early = await Promise.race([
+      b.then((r) => ({ kind: "settled" as const, r })),
+      sleep(600).then(() => ({ kind: "pending" as const })),
+    ]);
+    releaseParkedLeg("s0");
+    const ra = await a;
+    const rb = early.kind === "settled" ? early.r : await b;
+
+    expect(early.kind).toBe("pending"); // mutant: last step marked with the budget → 529 at ~150 ms
+    expect(ra.status).toBe(200);
+    expect(rb.status).toBe(200);
+    expect(rb.headers.get("x-claudish-step-skip")).toBeNull();
+    expect(calls.nm).toBe(1);
+    expect(calls.s0).toBe(2); // queued on the slot, then served by the same step
+    expect(JSON.stringify(await rb.json())).toContain("s0-ep@fake-s0");
+    expect(wallLog.some((l) => l.includes("STEP-SKIP"))).toBe(false);
   }, 30_000);
 });
