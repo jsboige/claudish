@@ -46,8 +46,9 @@ retired on a guess: it stays `armed`, its fire time unknown.
 GROUPS, INSIDE ONE WINDOW (#1485)
 ---------------------------------
 The anomaly is one EXPRESSION armed more than once in one workspace by armed
-RECURRING crons, inside the `--window` hours (default 48) that end at the
-workspace's newest arming -- the `INTRA-DIR` window of #1459 / #1479. The
+RECURRING crons, inside the `--window` hours (default 48) that end at
+`--as-of` (default: now) -- the `INTRA-DIR` window of #1459 / #1479,
+bounded by the reader's clock and never by the workspace's own history. The
 split brain measured on 2026-12-05 had this shape: one lane, one expression,
 two sessions, the lane fired twice per period for 3 h 56. Each such group
 prints as ONE line listing its ids. An older arming is HISTORY: a session that
@@ -464,7 +465,11 @@ def _summarize(state, as_of, window_hours):
             })
     deletions.sort(key=lambda hit: (hit["deleted_at"] or "", hit["id"]))
     # The window is the one #1479 calls INTRA-DIR: the last `window_hours`
-    # hours before this workspace's newest arming, whatever became of it.
+    # hours before the instant the roster is read at (`--as-of`, default:
+    # now). Anchored on the workspace's own newest arming instead -- that
+    # file's second hole -- a pair armed months ago fires as a live group on
+    # every run, forever. `newest` is still reported: it dates the workspace,
+    # it no longer sizes the window.
     newest = None
     for events in state["arms"].values():
         for event in events:
@@ -473,9 +478,12 @@ def _summarize(state, as_of, window_hours):
                 newest = event
 
     def inside_window(moment):
-        return (window_hours <= 0
-                or (moment is not None and newest is not None
-                    and newest["dt"] - moment <= timedelta(hours=window_hours)))
+        if window_hours <= 0:
+            return True
+        if moment is None or as_of is None:
+            return False
+        return (moment <= as_of
+                and as_of - moment <= timedelta(hours=window_hours))
 
     # One expression armed more than once by armed RECURRING crons inside the
     # window is the split brain the fleet measured (2026-12-05: same lane,
@@ -639,8 +647,8 @@ def render_text(report, as_of_text, window_hours):
         "window: %s -- a GROUP is one expression armed more than once inside "
         "it" % ("none, the whole journal is grouped (--window 0)"
                 if window_hours <= 0 else
-                "%g h ending at each workspace's newest arming"
-                % window_hours))
+                "%g h ending at %s (--as-of)"
+                % (window_hours, as_of_text)))
     for label in sorted(report):
         ws = report[label]
         lines.append("")
@@ -750,8 +758,8 @@ def main(argv=None):
     parser.add_argument(
         "--window", metavar="HOURS", default="48",
         help="a group is one expression armed more than once inside this many "
-             "hours before each workspace's newest arming (default 48, the "
-             "#1479 window; 0 = the whole journal)")
+             "hours before --as-of (default 48, the #1479 window; 0 = the "
+             "whole journal)")
     parser.add_argument(
         "--json", action="store_true",
         help="machine-readable output instead of the text roster")

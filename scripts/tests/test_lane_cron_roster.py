@@ -20,8 +20,9 @@ applied to a COPY of the reader:
   * A FIRED ONE-SHOT RETIRES (D, K; #1485). Due before `--as-of`, a one-shot
     has fired by construction. Mutant D never retires it; mutant K reads the
     day fields as AND where cron says EITHER.
-  * THE GROUP WINDOW (E, #1485). Same-expression armings older than the
-    window are history, in no group. Mutant E ignores the window.
+  * THE GROUP WINDOW (E, L, #1485). Same-expression armings older than the
+    window before `--as-of` are history, in no group. Mutant E ignores the
+    window; mutant L anchors it on the workspace's newest arming again.
   * EXIT 1 IS FOR WHAT TO ACT ON (F, #1485). Sessions without a cron are
     information. Mutant F counts them again.
   * ARMED IS THE WORD (G, #1485). No `live` in the roster: the section is
@@ -826,6 +827,49 @@ def _pin_group_needs_the_window(root):
     assert whole.returncode == 1, whole.returncode
 
 
+def _pin_group_window_ends_at_as_of(root):
+    # The window must end at the instant the roster is read at, never at
+    # the newest arming of the workspace it measures (#1479's second
+    # hole, found in this very file before review). A pair armed months
+    # ago is history: armed, in no group, exit 0.
+    projects = pathlib.Path(root) / "projects"
+    expression = "11,41 * * * *"
+    # lane-a: the shape po-2025 measured on the hub seat -- two armings
+    # months old, both far before AS_OF (48 h of it at most).
+    _write(projects / "lane-a" / "s-1.jsonl",
+           _arm("call_1", "aaaa1111", expression, "2026-06-10T04:00:00Z"))
+    _write(projects / "lane-a" / "s-2.jsonl",
+           _arm("call_2", "bbbb2222", expression, "2026-06-11T04:00:00Z"))
+    # lane-b: a live pair 7 h and 6 h before AS_OF -- the split brain
+    # this reader exists to name, still named.
+    _write(projects / "lane-b" / "s-3.jsonl",
+           _arm("call_3", "cccc3333", expression, "2026-12-05T05:00:00Z"))
+    _write(projects / "lane-b" / "s-4.jsonl",
+           _arm("call_4", "dddd4444", expression, "2026-12-05T06:00:00Z"))
+
+    done, data = _json(["--projects-dir", projects])
+    lane_a, lane_b = _workspace(data, "lane-a"), _workspace(data, "lane-b")
+    assert lane_a["groups"] == [], lane_a["groups"]
+    assert lane_a["armed_before_window"] == 2, (
+        lane_a["armed_before_window"])
+    assert [[m["id"] for m in g["members"]] for g in lane_b["groups"]] == [
+        ["cccc3333", "dddd4444"]], lane_b["groups"]
+    assert data["anomalies"] == 1, data
+    assert done.returncode == 1, done.returncode
+
+    # lane-a alone: nothing to act on.
+    alone, alone_data = _json([projects / "lane-a"])
+    assert _workspace(alone_data, "lane-a")["groups"] == [], alone_data
+    assert alone_data["anomalies"] == 0, alone_data
+    assert alone.returncode == 0, alone.returncode
+
+    # The header names the anchor the window works from.
+    text = _run(["--projects-dir", projects])
+    assert ("window: 48 h ending at 2026-12-05T12:00:00Z (--as-of)"
+            ) in text.stdout, text.stdout
+    assert "2026-06-10T04:00:00Z" in text.stdout, text.stdout
+
+
 def _pin_armed_is_the_word(root):
     # The section says what it measures (#1485): a cron in the journal is
     # ARMED and not cancelled. `live` promised a liveness no transcript has.
@@ -1008,8 +1052,16 @@ MUTANT_FIRED_ONE_SHOT_STAYS_ARMED = (
     "            if False:  # MUTANT: a fired one-shot is never retired")
 
 MUTANT_WINDOW_IGNORED = (
-    "                    and newest[\"dt\"] - moment <= timedelta(hours=window_hours)))",
-    "                    and True))  # MUTANT: the window is ignored")
+    "        return (moment <= as_of\n"
+    "                and as_of - moment <= timedelta(hours=window_hours))",
+    "        return True  # MUTANT: the window is ignored")
+
+MUTANT_WINDOW_ANCHORED_ON_HISTORY = (
+    "        return (moment <= as_of\n"
+    "                and as_of - moment <= timedelta(hours=window_hours))",
+    "        return (newest is not None\n"
+    "                and newest[\"dt\"] - moment <= timedelta(hours=window_hours))"
+    "  # MUTANT: the window ends at the newest arming again")
 
 MUTANT_NO_CRON_COUNTS_AGAIN = (
     "    return sum(len(ws[\"groups\"]) for ws in report.values())",
@@ -1051,6 +1103,16 @@ def _mutant_e(tmp_path):
         pin=_pin_group_needs_the_window)
     print("     mutant E (the window ignored) -> pin group-needs-the-window "
           "RED; original sha256 %s" % digest[:16])
+
+
+def _mutant_l(tmp_path):
+    digest = _assert_mutant_killed(
+        tmp_path, "window-anchored-on-history",
+        *MUTANT_WINDOW_ANCHORED_ON_HISTORY,
+        pin=_pin_group_window_ends_at_as_of)
+    print("     mutant L (the window ends at the newest arming again) -> "
+          "pin group-window-ends-at-as-of RED; original sha256 %s"
+          % digest[:16])
 
 
 def _mutant_f(tmp_path):
@@ -1203,6 +1265,10 @@ def test_group_needs_the_window(tmp_path):
     _pin_group_needs_the_window(tmp_path)
 
 
+def test_group_window_ends_at_as_of(tmp_path):
+    _pin_group_window_ends_at_as_of(tmp_path)
+
+
 def test_armed_is_the_word(tmp_path):
     _pin_armed_is_the_word(tmp_path)
 
@@ -1225,6 +1291,10 @@ def test_mutant_d_fired_one_shot_never_retired(tmp_path):
 
 def test_mutant_e_window_ignored(tmp_path):
     _mutant_e(tmp_path)
+
+
+def test_mutant_l_window_anchored_on_history(tmp_path):
+    _mutant_l(tmp_path)
 
 
 def test_mutant_f_no_cron_counts_again(tmp_path):
@@ -1278,6 +1348,7 @@ PINS = (
     test_one_shot_fire_time_defaults_to_now,
     test_one_shot_without_a_fire_time_stays_armed,
     test_group_needs_the_window,
+    test_group_window_ends_at_as_of,
     test_armed_is_the_word,
     test_replayed_result_counts_once,
     test_crash_exits_2_not_1,
@@ -1293,6 +1364,7 @@ PINS = (
     test_mutant_i_unparsable_note_not_a_floor,
     test_mutant_j_crash_exits_1_again,
     test_mutant_k_day_rule_is_and,
+    test_mutant_l_window_anchored_on_history,
 )
 
 
