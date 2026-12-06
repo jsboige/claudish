@@ -227,7 +227,10 @@ export class OpenAIProviderTransport implements ProviderTransport {
    * ladder decides not to read is released by name. Kill switch
    * `CLAUDISH_CONCURRENCY_HOLD=0` restores the release at the headers.
    */
-  async enqueueRequest(fetchFn: () => Promise<Response>, opts?: { busyWaitMs?: number }): Promise<Response> {
+  async enqueueRequest(
+    fetchFn: () => Promise<Response>,
+    opts?: { busyWaitMs?: number; livenessProbe?: boolean }
+  ): Promise<Response> {
     // opts.busyWaitMs (#431): bounded queue wait for a cascade step attempt —
     // StepBusyError propagates to ComposedHandler's skip response; undefined =
     // today's unbounded FIFO.
@@ -274,7 +277,13 @@ export class OpenAIProviderTransport implements ProviderTransport {
         try {
           const response = await gate(fetchFn);
 
-          if (response.status === 429 && attempt < maxRetries) {
+          // #1239: a liveness probe does not climb this ladder. It is a wait
+          // for a busy provider like the handler's overload patience, and the
+          // probe's caller carries a shorter bound of its own; the first 429
+          // goes back at once and the handler answers it. (A transport that
+          // honours `opts.livenessProbe` must skip its 429 ladder only — never
+          // the concurrency-slot wait, which `busyWaitMs` bounds.)
+          if (response.status === 429 && attempt < maxRetries && !opts?.livenessProbe) {
             lastResponse = response;
             // A wall will still be a wall after the ladder — give up now so the
             // caller's deadline is not spent asleep. Bursts still retry (narrow predicate).
@@ -318,7 +327,9 @@ export class OpenAIProviderTransport implements ProviderTransport {
           // At most one forced line per affected request, mutually exclusive with
           // the quota-wall short-circuit above — so WHICH line appears is how you
           // tell from outside whether that short-circuit fired.
-          if (response.status === 429) {
+          // #1239: not for a probe either — nothing was slept, the ladder was
+          // skipped, and the handler's own line says so.
+          if (response.status === 429 && !opts?.livenessProbe) {
             log(
               `[${this.displayName}] 429 ladder exhausted after ${maxRetries} retries / ` +
                 `${(sleptMs / 1000).toFixed(1)}s asleep — returning the last 429`,
