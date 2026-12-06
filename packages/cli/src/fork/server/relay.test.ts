@@ -713,6 +713,76 @@ describe("forwardToUpstream — failover hysteresis (FAIL path)", () => {
     expect(lines.some((l) => l.includes("hub HTTP 502") && l.includes("served LOCALLY"))).toBe(true);
   });
 
+  // ── #1239: the liveness probe's fast 529 ────────────────────────────────────
+  // A seat's watchdog probes its SIDECAR; the relay copies the inbound headers
+  // to the hub (forwardToUpstream builds them from the request), so the probe
+  // header crosses with no relay change, and the hub answers a probe at once
+  // with a MARKED 529 — the #1213 marker, because the provider DID answer
+  // busy. What the relay does with it: passed through, marker intact, ONE
+  // countable line. The #299 line stays for the unmarked 529 (a patience that
+  // ran to its end); a marked one logging both would double every probe.
+  it("a MARKED 529 — the liveness probe's answer — passes through with its marker and writes exactly ONE line, the #1213 one (#1239)", async () => {
+    const realConsoleLog = console.log;
+    const lines: string[] = [];
+    console.log = ((m: unknown) => {
+      lines.push(String(m));
+    }) as typeof console.log;
+    let r: Response | null = null;
+    const state = deadState();
+    try {
+      fetchImpl = async () => new Response(OVERLOAD_529_BODY, { status: 529, headers: UPSTREAM_502_HEADERS });
+      r = await forwardToUpstream(mockForwardContext({}), { model: "m", stream: false }, state);
+    } finally {
+      console.log = realConsoleLog;
+    }
+
+    expect(r).not.toBeNull();
+    expect(r!.status).toBe(529);
+    expect(await r!.text()).toBe(OVERLOAD_529_BODY);
+    expect(r!.headers.get("x-claudish-upstream-error")).toBe("1"); // survives the non-streaming rebuild
+    expect(state.consecutiveFail).toBe(0); // the hub answered: liveness evidence, never a failure
+    const own = lines.filter((l) => l.includes("#1213") || l.includes("#299)"));
+    expect(own.length).toBe(1); // one event, one line
+    expect(own[0]).toContain("#1213");
+    expect(own[0]).toContain("hub HTTP 529");
+    expect(lines.some((l) => l.includes("served LOCALLY"))).toBe(false);
+  });
+
+  it("CONTROL — the UNMARKED 529 keeps its #299 line, and writes no #1213 line (unchanged by #1239)", async () => {
+    const realConsoleLog = console.log;
+    const lines: string[] = [];
+    console.log = ((m: unknown) => {
+      lines.push(String(m));
+    }) as typeof console.log;
+    try {
+      fetchImpl = async () =>
+        new Response(OVERLOAD_529_BODY, { status: 529, headers: { "content-type": "application/json" } });
+      await forwardToUpstream(mockForwardContext({}), { model: "m", stream: false }, deadState());
+    } finally {
+      console.log = realConsoleLog;
+    }
+    const own = lines.filter((l) => l.includes("#1213") || l.includes("#299)"));
+    expect(own.length).toBe(1);
+    expect(own[0]).toContain("#299)");
+  });
+
+  it("the probe header crosses the relay untouched — it rides the copied inbound headers (#1239)", async () => {
+    let seen: Headers | null = null;
+    fetchImpl = async (_input: any, init?: any) => {
+      seen = new Headers(init?.headers);
+      return new Response(OVERLOAD_529_BODY, { status: 529, headers: UPSTREAM_502_HEADERS });
+    };
+    const r = await forwardToUpstream(
+      mockForwardContext({ "x-claudish-probe": "1", "x-claudish-machine": "myia-po-2026" }),
+      { model: "m", stream: false },
+      deadState()
+    );
+    expect(r).not.toBeNull();
+    expect(seen).not.toBeNull();
+    expect(seen!.get("x-claudish-probe")).toBe("1"); // the hub keys on this exact value
+    expect(seen!.get("x-claudish-machine")).toBe("myia-po-2026"); // positive control: the copy works
+  });
+
   it("a 4xx carrying the header stays on its ordinary 4xx path — passed through, unmarked, streak reset (#1213)", async () => {
     fetchImpl = async () =>
       new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "bad" } }), {
@@ -2900,6 +2970,21 @@ describe("forwardToUpstream — upstream-nonok marker (#763)", () => {
     fetchImpl = async () =>
       new Response(JSON.stringify({ type: "error", error: { type: "api_error" } }), {
         status: 502,
+        headers: { "content-type": "application/json", "x-claudish-upstream-error": "1" },
+      });
+    const state = createRelayState({ upstream: "http://hub:3000" });
+
+    const lines = await captureStderr(async () => {
+      await forwardToUpstream(mockForwardContext({}), { model: "m", stream: false }, state);
+    });
+
+    expect(markers(lines).length).toBe(0);
+  });
+
+  it("a MARKED 529 — the liveness probe's answer — keeps its own single line too (#1239)", async () => {
+    fetchImpl = async () =>
+      new Response(JSON.stringify({ type: "error", error: { type: "overloaded_error" } }), {
+        status: 529,
         headers: { "content-type": "application/json", "x-claudish-upstream-error": "1" },
       });
     const state = createRelayState({ upstream: "http://hub:3000" });

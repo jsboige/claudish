@@ -189,6 +189,7 @@ import {
   withServedModelHeader,
 } from "./handlers/shared/served-model-header.js";
 import { carryUpstreamErrorMarker } from "./handlers/shared/upstream-error-marker.js";
+import { isLivenessProbe } from "./handlers/shared/liveness-probe.js";
 import { isClientGoneResponse } from "./handlers/shared/client-gone.js";
 import {
   getClientGoneDetection,
@@ -2489,6 +2490,19 @@ export async function createProxyServer(
           if (syncClientAbortSignal(c, body)?.aborted) {
             log(
               `[Failover] WALK ${role} skipped — stream:false client gone (HTTP ${response.status} on nominal ${requestedModel})`,
+              true // forceConsole — operational event, countable marker
+            );
+            return response;
+          }
+          // #1239: the walk is paid recovery work for a client's turn, and a
+          // liveness probe is none — same rule as the departure above. Its
+          // verdict is the nominal's own answer, already marked; a step's slow
+          // ladder must not stretch the probe past the watchdog's bound a second
+          // time, and a probe must neither spend a cascade step nor add a
+          // `WALK one-shot` line to a countable marker.
+          if (isLivenessProbe(c)) {
+            log(
+              `[Failover] WALK ${role} skipped — liveness probe (HTTP ${response.status} on nominal ${requestedModel}) (#1239)`,
               true // forceConsole — operational event, countable marker
             );
             return response;

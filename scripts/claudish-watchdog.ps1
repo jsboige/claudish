@@ -205,6 +205,18 @@ function Test-ProxyWithTools {
     $machineId = Get-ClaudishMachineName $env:COMPUTERNAME
     if ($machineId) { $headers["X-Claudish-Machine"] = $machineId }
 
+    # #1239: this request IS a liveness probe, and says so. The hub's overload
+    # patience answers a busy provider only after ~305 s (six rungs, 5 s to
+    # 150 s) - deliberately, so a real turn outlives a busy minute. This
+    # probe's own bound is shorter, so two probes in a row died inside that
+    # wait while the local process was healthy, and the 2/2 confirmation
+    # restarted a healthy container (myia-po-2026, 2026-12-06 00:21Z, eight
+    # clients cut). A request carrying this header is answered at once with
+    # what the provider already said: a 529 marked x-claudish-upstream-error,
+    # which the verdict below reads as "alive, upstream busy". An older proxy
+    # ignores the header and behaves exactly as before.
+    $headers["x-claudish-probe"] = "1"
+
     # Wall-clock bound — and why this is NOT `Invoke-WebRequest -TimeoutSec`.
     # That parameter bounds only *establishing* the response; it does not bound
     # reading a streaming body. The proxy sends headers immediately and then
@@ -248,12 +260,31 @@ function Test-ProxyWithTools {
         # correctly answers 429/402, and GLM walls ~2x/day (median 57 min).
         # Restarting the container cannot lift an upstream quota wall - it only
         # drops every agent mid-stream.
+        #
+        # #1239: the 5xx twin of that rule. A 5xx carrying
+        # x-claudish-upstream-error: 1 (#1213) is the PROXY ANSWERING - the
+        # status is its provider's (busy, or relayed from a provider that
+        # failed), not a local hang. Before this, only the bare 529 was read
+        # that way, and a marked 5xx counted as a hang. The exact value only,
+        # like the relay: a foreign value is ignored. The marker is read on a
+        # 5xx alone - a marked 4xx keeps its client/wiring verdict above.
         if ($status -ge 400) {
             if ($status -eq 402 -or $status -eq 429 -or $status -eq 529) {
                 return @{ Ok = $false; Hang = $false; Detail = "upstream wall HTTP $status - not a hang, no restart" }
             }
             if ($status -lt 500) {
                 return @{ Ok = $false; Hang = $false; Detail = "client/wiring error HTTP $status - a restart would not fix it" }
+            }
+            $markedUpstream = $false
+            foreach ($header in $response.Headers) {
+                if ($header.Key -eq "x-claudish-upstream-error") {
+                    foreach ($value in $header.Value) {
+                        if ($value -and "$value".Trim() -eq "1") { $markedUpstream = $true }
+                    }
+                }
+            }
+            if ($markedUpstream) {
+                return @{ Ok = $false; Hang = $false; Detail = "upstream error HTTP $status (marked) - the proxy answered, not a hang, no restart" }
             }
             return @{ Ok = $false; Hang = $true; Detail = "HTTP error $status" }
         }

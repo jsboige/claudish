@@ -242,7 +242,10 @@ export class GeminiCodeAssistProviderTransport implements ProviderTransport {
    * - QUOTA_EXHAUSTED → terminal, return error (daily limit)
    * - Unknown 429 → retry with backoff
    */
-  async enqueueRequest(fetchFn: () => Promise<Response>): Promise<Response> {
+  async enqueueRequest(
+    fetchFn: () => Promise<Response>,
+    opts?: { busyWaitMs?: number; livenessProbe?: boolean }
+  ): Promise<Response> {
     const queue = GeminiRequestQueue.getInstance();
 
     // Retry loop for RATE_LIMIT_EXCEEDED (transient per-minute limits)
@@ -251,6 +254,12 @@ export class GeminiCodeAssistProviderTransport implements ProviderTransport {
       const response = attempt === 1 ? await queue.enqueue(fetchFn) : await queue.enqueue(fetchFn);
 
       if (response.status !== 429) {
+        return response;
+      }
+      // #1239: a liveness probe does not retry a 429 here — no backoff, no
+      // capacity fallback, no quota-info fetch. The 429 goes back at once and
+      // the handler answers it (see OpenAIProviderTransport.enqueueRequest).
+      if (opts?.livenessProbe) {
         return response;
       }
 

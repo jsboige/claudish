@@ -123,7 +123,10 @@ export class AnthropicProviderTransport implements ProviderTransport {
    * backoff-retry + cross-provider fallback), since it isn't visible from the
    * Response status alone.
    */
-  async enqueueRequest(fetchFn: () => Promise<Response>, opts?: { busyWaitMs?: number }): Promise<Response> {
+  async enqueueRequest(
+    fetchFn: () => Promise<Response>,
+    opts?: { busyWaitMs?: number; livenessProbe?: boolean }
+  ): Promise<Response> {
     // Gates the fetch, not the backoff sleep — see OpenAIProviderTransport for
     // the full rationale. A slot held across a backoff blocks the lane while the
     // backend is idle; here that matters most, because these providers share one
@@ -148,7 +151,9 @@ export class AnthropicProviderTransport implements ProviderTransport {
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         const response = await gate(fetchFn);
 
-        if (response.status === 429 && attempt < maxRetries) {
+        // #1239: a liveness probe does not climb this ladder — the first 429
+        // goes back at once (see OpenAIProviderTransport.enqueueRequest).
+        if (response.status === 429 && attempt < maxRetries && !opts?.livenessProbe) {
           lastResponse = response;
           // A wall will still be a wall after the ladder — give up now so the
           // caller's deadline is not spent asleep. Bursts still retry (narrow predicate).
@@ -188,7 +193,8 @@ export class AnthropicProviderTransport implements ProviderTransport {
         // At most one forced line per affected request, mutually exclusive with
         // the quota-wall short-circuit above — so WHICH line appears is how you
         // tell from outside whether that short-circuit fired.
-        if (response.status === 429) {
+        // #1239: not for a probe either — nothing was slept.
+        if (response.status === 429 && !opts?.livenessProbe) {
           log(
             `[${this.displayName}] 429 ladder exhausted after ${maxRetries} retries / ` +
               `${(sleptMs / 1000).toFixed(1)}s asleep — returning the last 429`,

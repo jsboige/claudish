@@ -344,6 +344,81 @@ describe("OpenAIProviderTransport 429 ladder exhaustion", () => {
   }, 15000);
 });
 
+// #1239 — a liveness probe (`x-claudish-probe: 1`) forgoes the ladder: the
+// first 429 goes back AT ONCE and the handler answers it. The ladder is a wait
+// for a busy provider like the handler's overload patience (2+4+8+16+30 s
+// here, 150 s under `Retry-After: 30`), and a probe's caller — every seat's
+// watchdog, 90 s — carries a shorter bound of its own: two probes dying inside
+// those waits restarted a healthy sidecar (myia-po-2026, 2026-12-06 00:21Z).
+describe("OpenAIProviderTransport 429 ladder — skipped for a liveness probe (#1239)", () => {
+  const burst = (headers: Record<string, string> = {}) =>
+    Promise.resolve(
+      // No quota/plan wording: the shape that walks the full ladder.
+      new Response('{"error":"rate limit: 10 requests per minute"}', { status: 429, headers })
+    );
+
+  test("the first 429 goes back AT ONCE: one call, no sleep, no ladder line — no timing hook", async () => {
+    const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key");
+    const lines: string[] = [];
+    const realLog = console.log;
+    console.log = (...a: unknown[]) => void lines.push(a.join(" "));
+    try {
+      let callCount = 0;
+      const startedAt = Date.now();
+      // No Retry-After: the PRODUCTION spread, 2 s on the first rung.
+      const response = await transport.enqueueRequest(
+        () => {
+          callCount++;
+          return burst();
+        },
+        { livenessProbe: true }
+      );
+
+      expect(callCount).toBe(1); // a ladder not skipped would pay 6
+      expect(response.status).toBe(429); // the provider's own answer, intact
+      expect(await response.text()).toContain("rate limit"); // body still readable
+      expect(Date.now() - startedAt).toBeLessThan(1500); // one rung alone is 2000
+    } finally {
+      console.log = realLog;
+    }
+    expect(lines.filter((l) => l.includes("ladder exhausted") || l.includes("429 rate limited"))).toEqual([]);
+  }, 15000);
+
+  test("control: the same 429 WITHOUT the flag still walks the ladder", async () => {
+    const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key");
+    let callCount = 0;
+    const response = await transport.enqueueRequest(
+      () => {
+        callCount++;
+        return burst({ "Retry-After": "0.01" });
+      },
+      {}
+    );
+    expect(callCount).toBe(6);
+    expect(response.status).toBe(429);
+  }, 15000);
+
+  test("the flag does not touch the concurrency-slot wait: a saturated cap still bounds a probe (busyWaitMs)", async () => {
+    const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key", 1);
+    const { StepBusyError } = await import("../../handlers/shared/concurrency-limiter.js");
+
+    // A holds the only slot ~400 ms.
+    void transport
+      .enqueueRequest(
+        () =>
+          new Promise<Response>((resolve) => {
+            setTimeout(() => resolve(new Response('{"ok":true}', { status: 200 })), 400);
+          })
+      )
+      .then(() => {});
+    await new Promise((r) => setTimeout(r, 20));
+
+    await expect(
+      transport.enqueueRequest(() => burst(), { livenessProbe: true, busyWaitMs: 50 })
+    ).rejects.toBeInstanceOf(StepBusyError);
+  }, 15000);
+});
+
 describe("OpenAIProviderTransport.countPromptTokens (#674)", () => {
   // Measured 25/10 on the shipping vLLM, from inside the hub container:
   // POST {root}/tokenize → 200 {count, max_model_len}; `{model, messages}` is

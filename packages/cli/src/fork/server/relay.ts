@@ -871,7 +871,10 @@ export async function forwardToUpstream(
   // reads a reqN seen >= 6 times as a stuck loop.
   assignRequestNumber(c.req.raw);
 
-  if (res.status === 529) {
+  // #1239 — a MARKED 529 is the liveness probe's fast answer, and the marked
+  // branch below already speaks for it: one event, one line. The status alone
+  // (an unmarked 529) keeps this one, exactly as before.
+  if (res.status === 529 && !upstreamError5xx) {
     // #299 A — provider overload relayed by a LIVE hub. The hub answered, so it
     // is healthy: 529 is the upstream provider saying "overloaded", the same
     // principle the header deadline established ("a throttled provider must not
