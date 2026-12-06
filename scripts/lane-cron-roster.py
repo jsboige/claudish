@@ -2,9 +2,10 @@
 """lane-cron-roster.py -- the cron roster of every lane, read BY EFFECT (#1480).
 
 Per workspace (a Claude Code projects folder, `~/.claude/projects/<dir>`),
-this reader journals which crons are still armed, which were deleted, whether
-a lane carries TWO armed loops on one cadence (split brain), and which
-sessions did work while holding no armed cron (their next tick never comes).
+this reader journals which crons are armed, which one-shots have already
+fired, which were deleted, whether one expression is armed more than once
+inside the recent window (split brain), and which sessions did work while
+holding no armed cron (their next tick never comes).
 It is a READER: no actuator, no network, nothing is armed or deleted.
 
 WHY the structured id, and why the text is second
@@ -24,32 +25,48 @@ which must never be applied as a deletion. The expression is read from the
 call's `cron` input -- the text is never parsed for it. An arming is bound to
 its id by `tool_use_id`.
 
-A one-shot is kept in the roster (it IS armed) and is excluded from the
-duplicate pairing: a task that fires once is not a loop.
-
-Liveness
---------
-A cron is ALIVE when its newest arming is not followed by a `Cancelled job
+ARMED is not alive (#1485)
+--------------------------
+A cron is ARMED when its newest arming is not followed by a `Cancelled job
 <id>` on a `CronDelete` result. Timestamps decide when both sides carry one;
-the line order decides otherwise and breaks a tie. ALIVE means ARMED AND NOT
+the line order decides otherwise and breaks a tie. ARMED means ARMED AND NOT
 CANCELLED -- never more: a session that dies takes its crons with it and
-leaves no trace, and `CronList` in the carrying session is what decides.
+leaves no trace, and `CronList` in the carrying session is what decides. The
+section is named for what it measures; the word it bore before, `live`,
+promised the rest.
 
-Duplicates
-----------
-A pair is two live RECURRING crons of one workspace sharing one expression:
-the split brain measured on 2026-12-05 (one lane, same expression, two
-sessions, the lane fired twice per period for 3 h 56). The expression is
-what makes two ids the same loop -- a workspace legitimately holds several
-loops on different cadences, and pairing those would make the roster cry on
-every healthy seat, the false positive of #1459. An arming with no readable
-expression is never paired: it cannot be proven the same loop.
+A ONE-SHOT FIRES ONCE AND DELETES ITSELF (#1485)
+------------------------------------------------
+A one-shot (`recurring: false`) is due at the first minute its expression
+names strictly after its arming. Due before `--as-of` (default: now), it has
+fired by construction: the roster lists it as `fired`, never as `armed`. An
+arming that cannot be dated, or whose expression cannot be read, is never
+retired on a guess: it stays `armed`, its fire time unknown.
 
-The fourth section, sessions that fired with no live cron, is read as
-written: any session holding a `queue-operation` line or an assistant
-message and no live cron of that workspace is listed. On a real seat that
-section is long -- it is the journal of every session that works without a
-schedule -- and it is what makes exit 1 the common answer.
+GROUPS, INSIDE ONE WINDOW (#1485)
+---------------------------------
+The anomaly is one EXPRESSION armed more than once in one workspace by armed
+RECURRING crons, inside the `--window` hours (default 48) that end at the
+workspace's newest arming -- the `INTRA-DIR` window of #1459 / #1479. The
+split brain measured on 2026-12-05 had this shape: one lane, one expression,
+two sessions, the lane fired twice per period for 3 h 56. Each such group
+prints as ONE line listing its ids. An older arming is HISTORY: a session that
+re-arms without deleting leaves ids behind, and successive re-arms of one loop
+printed n(n-1)/2 pair lines. It stays under `armed`, joins no group and is
+counted. `--window 0` removes the window: every arming is grouped -- the
+whole journal -- and the exit code follows what is shown.
+
+The expression is what makes two ids the same loop -- a workspace legitimately
+holds several loops on different cadences, and pairing those made the roster
+cry on every healthy seat, the false positive of #1459. A one-shot is not a
+loop, and an arming with no readable expression is never grouped: it cannot be
+proven the same loop.
+
+The last section, sessions that fired with no armed cron, is read as written:
+any session holding a `queue-operation` line or an assistant message and no
+armed cron of that workspace is listed. On a real seat that section is long --
+it is the journal of every session that works without a schedule (1 321 rows
+on one seat, 05/12). It is INFORMATION: it never sets the exit code.
 
 Privacy -- a hard property, pinned by the tests
 -----------------------------------------------
@@ -61,21 +78,26 @@ reader runs over a whole machine's transcripts, and a roster that echoes
 prompts is a disclosure channel. A result with no known Cron call is COUNTED
 as orphan, never applied -- the pairing is what makes a text a `CronDelete`.
 
-Exit codes: 0 = no anomaly; 1 = at least one duplicate pair or one session
-firing with no live cron; 2 = the input could not be read (missing path,
-unreadable transcript) -- one line per error on stderr, never a traceback.
+Exit codes: 0 = no group inside the window; 1 = at least one such group; 2 =
+the input could not be read (a missing path, an unreadable transcript, an
+unreadable `--as-of` or `--window`) OR the reader crashed -- one line per
+error on stderr, never a traceback. A crash is never exit 1: a caller reading
+the code alone must not take one for an anomaly.
 
     python scripts/lane-cron-roster.py ~/.claude/projects
     python scripts/lane-cron-roster.py --projects-dir <root> --json
+    python scripts/lane-cron-roster.py --projects-dir <root> --as-of 2026-12-06T00:00:00Z --window 0
 """
+
 
 import argparse
 import glob
 import json
+import math
 import os
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 CRON_PREFIX = "Cron"
 
@@ -153,6 +175,100 @@ def _at_or_after(later, earlier):
         if later["dt"] != earlier["dt"]:
             return later["dt"] >= earlier["dt"]
     return later["ordinal"] >= earlier["ordinal"]
+
+
+_MONTHS = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+           "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
+_DAYS = {"sun": 0, "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6}
+
+# Eight years hold every date a cron expression can name, across the leap day
+# that 2100 does not have: 29 February waits at most eight years.
+_MATCH_HORIZON_DAYS = 366 * 8
+
+
+def _field_values(field, low, high, names=None):
+    """The numbers one cron field names, sorted -- or None when unreadable.
+
+    `*`, one number, a range, a list and a step (`*/15`, `10-40/5`) are read.
+    A value out of the field's bounds, a name this reader does not know,
+    anything else: the expression is unreadable. An unknown fire time is
+    information; a wrong one would retire a one-shot that has not fired.
+    """
+    def number(token):
+        token = token.strip().lower()
+        if token.isdigit():
+            return int(token)
+        return names.get(token) if names else None
+
+    values = set()
+    for part in field.split(","):
+        head, _, step_text = part.partition("/")
+        step_text = step_text.strip()
+        if step_text and (not step_text.isdigit() or int(step_text) < 1):
+            return None
+        step = int(step_text) if step_text else 1
+        head = head.strip()
+        if head == "*":
+            first, last = low, high
+        elif "-" in head:
+            bound_a, _, bound_b = head.partition("-")
+            first, last = number(bound_a), number(bound_b)
+            if first is None or last is None:
+                return None
+        else:
+            first = number(head)
+            if first is None:
+                return None
+            last = first
+        if first < low or last > high or first > last:
+            return None
+        values.update(range(first, last + 1, step))
+    return sorted(values) or None
+
+
+def _next_match(expression, after):
+    """The first minute a 5-field cron expression names strictly after `after`.
+
+    `after` is a datetime; the answer is the same, to the minute, in UTC.
+    None when the expression cannot be read, when `after` is undated, or
+    when no match exists inside the horizon. Standard cron: the day of month
+    and the day of week both restricted means EITHER of them, and 0 and 7
+    are both Sunday.
+    """
+    if not isinstance(expression, str) or after is None:
+        return None
+    fields = expression.split()
+    if len(fields) != 5:
+        return None
+    minutes = _field_values(fields[0], 0, 59)
+    hours = _field_values(fields[1], 0, 23)
+    days = _field_values(fields[2], 1, 31)
+    months = _field_values(fields[3], 1, 12, _MONTHS)
+    weekdays = _field_values(fields[4], 0, 7, _DAYS)
+    if None in (minutes, hours, days, months, weekdays):
+        return None
+    weekdays = {value % 7 for value in weekdays}
+    either_day = fields[2] != "*" and fields[4] != "*"
+    clock = sorted(hour * 60 + minute for hour in hours for minute in minutes)
+    day = after.date()
+    for _ in range(_MATCH_HORIZON_DAYS):
+        if day.month in months:
+            on_month_day = day.day in days
+            on_weekday = (day.weekday() + 1) % 7 in weekdays
+            if ((on_month_day or on_weekday) if either_day
+                    else (on_month_day and on_weekday)):
+                for tick in clock:
+                    when = datetime(day.year, day.month, day.day,
+                                    tick // 60, tick % 60,
+                                    tzinfo=timezone.utc)
+                    if when > after:
+                        return when
+        day += timedelta(days=1)
+    return None
+
+
+def _minute_text(when):
+    return when.strftime("%Y-%m-%dT%H:%M:%SZ") if when else None
 
 
 def _new_state():
@@ -300,9 +416,10 @@ def _last_event(events):
     return last
 
 
-def _summarize(state):
-    """Fold one workspace's events into the four roster sections."""
-    live = []
+def _summarize(state, as_of, window_hours):
+    """Fold one workspace's events into the roster sections."""
+    armed = []
+    fired = []
     for cron_id in sorted(state["arms"]):
         last = _last_event(state["arms"][cron_id])
         retired = any(
@@ -310,14 +427,33 @@ def _summarize(state):
             for deletion in state["deletions"].get(cron_id, []))
         if retired:
             continue
-        live.append({
+        due = None
+        if not last["recurring"]:
+            # A one-shot fires once and deletes itself (#1485). Due before
+            # the instant the roster is read at, it is gone by construction.
+            # An undated arming or an unreadable expression keeps it ARMED:
+            # the reader never retires a cron on a guess.
+            due = _next_match(last["expression"], last["dt"])
+            if due is not None and as_of is not None and due < as_of:
+                fired.append({
+                    "id": cron_id,
+                    "expression": last["expression"],
+                    "armed_at": last["ts"],
+                    "session": last["session"],
+                    "due_at": _minute_text(due),
+                })
+                continue
+        armed.append({
             "id": cron_id,
             "expression": last["expression"],
             "armed_at": last["ts"],
             "session": last["session"],
             "recurring": last["recurring"],
+            "due_at": _minute_text(due),
+            "_dt": last["dt"],
         })
-    live.sort(key=lambda cron: (cron["armed_at"] or "", cron["id"]))
+    armed.sort(key=lambda cron: (cron["armed_at"] or "", cron["id"]))
+    fired.sort(key=lambda cron: (cron["due_at"] or "", cron["id"]))
     deletions = []
     for cron_id in sorted(state["deletions"]):
         for event in state["deletions"][cron_id]:
@@ -327,26 +463,55 @@ def _summarize(state):
                 "session": event["session"],
             })
     deletions.sort(key=lambda hit: (hit["deleted_at"] or "", hit["id"]))
-    # Two live crons on ONE cadence in ONE workspace is the split brain the
-    # fleet measured (2026-12-05: same lane, same expression, two sessions,
-    # the lane fired twice per period for 3 h 56). The expression is what
-    # makes two ids the same loop: a workspace legitimately holds SEVERAL
-    # loops on different cadences, and pairing those would make the roster
-    # cry on every healthy seat -- the false positive of issue #1459. An
-    # arming with no readable expression is never paired: it cannot be
-    # proven the same loop.
+    # The window is the one #1479 calls INTRA-DIR: the last `window_hours`
+    # hours before this workspace's newest arming, whatever became of it.
+    newest = None
+    for events in state["arms"].values():
+        for event in events:
+            if event["dt"] is not None and (
+                    newest is None or _after(event, newest)):
+                newest = event
+
+    def inside_window(moment):
+        return (window_hours <= 0
+                or (moment is not None and newest is not None
+                    and newest["dt"] - moment <= timedelta(hours=window_hours)))
+
+    # One expression armed more than once by armed RECURRING crons inside the
+    # window is the split brain the fleet measured (2026-12-05: same lane,
+    # same expression, two sessions, the lane fired twice per period for
+    # 3 h 56). It prints as ONE group. An arming before the window is HISTORY
+    # -- a session that re-arms without deleting leaves ids behind: it stays
+    # under `armed` and joins no group. The expression is what makes two ids
+    # the same loop: a workspace legitimately holds SEVERAL loops on different
+    # cadences, and pairing those made the roster cry on every healthy seat,
+    # the false positive of issue #1459. An arming with no readable expression
+    # is never grouped: it cannot be proven the same loop. A one-shot is not
+    # a loop.
     by_expression = {}
-    for cron in live:
-        if cron["expression"] and cron["recurring"]:
-            by_expression.setdefault(cron["expression"], []).append(cron["id"])
-    duplicates = []
+    before_window = 0
+    for cron in armed:
+        if not cron["recurring"]:
+            continue
+        if not inside_window(cron["_dt"]):
+            before_window += 1
+            continue
+        if cron["expression"]:
+            by_expression.setdefault(cron["expression"], []).append(cron)
+    for cron in armed:
+        del cron["_dt"]
+    groups = []
     for expression in sorted(by_expression):
-        ids = by_expression[expression]
-        for i in range(len(ids)):
-            for j in range(i + 1, len(ids)):
-                duplicates.append({"ids": [ids[i], ids[j]],
-                                   "expression": expression})
-    holders = {cron["session"] for cron in live}
+        members = sorted(by_expression[expression],
+                         key=lambda cron: (cron["armed_at"] or "", cron["id"]))
+        if len(members) < 2:
+            continue
+        groups.append({
+            "expression": expression,
+            "members": [{"id": cron["id"], "session": cron["session"],
+                         "armed_at": cron["armed_at"]} for cron in members],
+        })
+    holders = {cron["session"] for cron in armed}
     firing = []
     for session in sorted(state["sessions"]):
         counts = state["sessions"][session]
@@ -361,9 +526,12 @@ def _summarize(state):
             "assistant_messages": assistant,
         })
     return {
-        "live": live,
+        "newest_armed_at": newest["ts"] if newest else None,
+        "armed": armed,
+        "fired": fired,
+        "armed_before_window": before_window,
         "deletions": deletions,
-        "duplicates": duplicates,
+        "groups": groups,
         "sessions_without_cron": firing,
         "unbound_armings": state["unbound_armings"],
         "unbound_deletions": state["unbound_deletions"],
@@ -427,7 +595,7 @@ def discover(paths, projects_dir=None):
     return unique, errors
 
 
-def collect(paths, projects_dir=None):
+def collect(paths, projects_dir=None, as_of=None, window_hours=48):
     """Read every transcript; returns (report by workspace, input errors)."""
     files, errors = discover(paths, projects_dir)
     workspaces = {}
@@ -444,51 +612,81 @@ def collect(paths, projects_dir=None):
             _walk_transcript(path, session, state, counter)
         except OSError as exc:
             errors.append("cannot read transcript %s: %s" % (path, exc))
-    report = {label: _summarize(workspaces[label])
+    report = {label: _summarize(workspaces[label], as_of, window_hours)
               for label in sorted(workspaces)}
     return report, errors
 
 
 def _anomalies(report):
-    return sum(len(ws["duplicates"]) + len(ws["sessions_without_cron"])
-               for ws in report.values())
+    """What an operator must act on: one count per group inside the window."""
+    return sum(len(ws["groups"]) for ws in report.values())
 
 
-def render_text(report):
+def render_text(report, as_of_text, window_hours):
     lines = []
     lines.append(
-        "lane cron roster -- %d workspace(s), %d transcript(s), %d live "
-        "cron(s), %d deletion(s)" % (
+        "lane cron roster -- %d workspace(s), %d transcript(s), %d armed "
+        "cron(s), %d fired one-shot(s), %d deletion(s)" % (
             len(report),
             sum(ws["transcripts"] for ws in report.values()),
-            sum(len(ws["live"]) for ws in report.values()),
+            sum(len(ws["armed"]) for ws in report.values()),
+            sum(len(ws["fired"]) for ws in report.values()),
             sum(len(ws["deletions"]) for ws in report.values())))
+    lines.append(
+        "as of %s -- armed means armed and not cancelled, never alive: "
+        "CronList in the carrying session decides" % as_of_text)
+    lines.append(
+        "window: %s -- a GROUP is one expression armed more than once inside "
+        "it" % ("none, the whole journal is grouped (--window 0)"
+                if window_hours <= 0 else
+                "%g h ending at each workspace's newest arming"
+                % window_hours))
     for label in sorted(report):
         ws = report[label]
         lines.append("")
         lines.append("== %s (%d transcript(s))" % (label, ws["transcripts"]))
-        if ws["live"]:
-            for cron in ws["live"]:
-                lines.append("  live    %s  %s  armed %s  session %s%s" % (
+        if ws["newest_armed_at"]:
+            lines.append("  newest arming %s" % ws["newest_armed_at"])
+        if ws["armed"]:
+            for cron in ws["armed"]:
+                tail = ""
+                if not cron["recurring"]:
+                    tail = ("  (one-shot, due %s)" % cron["due_at"]
+                            if cron["due_at"]
+                            else "  (one-shot, fire time unknown)")
+                lines.append("  armed   %s  %s  armed %s  session %s%s" % (
                     cron["id"], cron["expression"] or "(expression unknown)",
-                    cron["armed_at"] or "(undated)", cron["session"],
-                    "" if cron["recurring"] else "  (one-shot)"))
+                    cron["armed_at"] or "(undated)", cron["session"], tail))
         else:
-            lines.append("  live    (none)")
+            lines.append("  armed   (none)")
+        for cron in ws["fired"]:
+            lines.append(
+                "  fired   %s  %s  armed %s  session %s  (one-shot, was due "
+                "%s)" % (cron["id"],
+                         cron["expression"] or "(expression unknown)",
+                         cron["armed_at"] or "(undated)", cron["session"],
+                         cron["due_at"]))
         for deletion in ws["deletions"]:
             lines.append("  deleted %s  at %s  session %s" % (
                 deletion["id"], deletion["deleted_at"] or "(undated)",
                 deletion["session"]))
-        for duplicate in ws["duplicates"]:
-            lines.append("  DUPLICATE %s <-> %s  (%s)" % (
-                duplicate["ids"][0], duplicate["ids"][1],
-                duplicate["expression"]))
+        for group in ws["groups"]:
+            lines.append("  GROUP   %s  %d armed inside the window: %s" % (
+                group["expression"], len(group["members"]),
+                " + ".join("%s (%s, %s)" % (
+                    member["id"], member["session"],
+                    member["armed_at"] or "(undated)")
+                           for member in group["members"])))
         for firing in ws["sessions_without_cron"]:
             lines.append(
                 "  NO-CRON %s  (%d queue-operation, %d assistant message(s))"
                 % (firing["session"], firing["queue_operations"],
                    firing["assistant_messages"]))
         notes = []
+        if ws["armed_before_window"]:
+            notes.append("%d armed recurring cron(s) before the window, in "
+                         "no group (--window 0 groups them)"
+                         % ws["armed_before_window"])
         if ws["unbound_armings"]:
             notes.append("%d arming result(s) without an id"
                          % ws["unbound_armings"])
@@ -498,21 +696,39 @@ def render_text(report):
         if ws["orphan_results"]:
             notes.append("%d orphan Cron result(s)" % ws["orphan_results"])
         if ws["bad_lines"]:
-            notes.append("%d unparsable line(s)" % ws["bad_lines"])
+            # A floor, not a tally (#1485): a line with no cron needle is
+            # never parsed, so it cannot be counted here.
+            notes.append(
+                "at least %d unparsable line(s) read (lines without a cron "
+                "needle are not parsed)" % ws["bad_lines"])
         if notes:
             lines.append("  note: " + ", ".join(notes))
     lines.append("")
-    lines.append("anomalies: %d (duplicate pairs + sessions firing without a "
-                 "cron)" % _anomalies(report))
+    lines.append("anomalies: %d (group(s) of one expression armed inside the "
+                 "window); NO-CRON lines are information"
+                 % _anomalies(report))
     return "\n".join(lines)
 
 
-def render_json(report):
+def render_json(report, as_of_text, window_hours):
     return json.dumps({
+        "as_of": as_of_text,
+        "window_hours": (int(window_hours)
+                         if window_hours == int(window_hours)
+                         else window_hours),
         "workspaces": [dict({"workspace": label}, **report[label])
                        for label in sorted(report)],
         "anomalies": _anomalies(report),
     }, indent=2)
+
+
+def _hours(text):
+    """`--window`'s value: a finite number of hours, 0 or more, or None."""
+    try:
+        hours = float(text)
+    except ValueError:
+        return None
+    return hours if math.isfinite(hours) and hours >= 0 else None
 
 
 def main(argv=None):
@@ -528,6 +744,15 @@ def main(argv=None):
         "--projects-dir", metavar="DIR",
         help="a Claude Code projects root: every child dir is one workspace")
     parser.add_argument(
+        "--as-of", metavar="WHEN",
+        help="the instant the roster is read at, ISO 8601 (default: now). It "
+             "dates one judgement only: a one-shot due before it has fired")
+    parser.add_argument(
+        "--window", metavar="HOURS", default="48",
+        help="a group is one expression armed more than once inside this many "
+             "hours before each workspace's newest arming (default 48, the "
+             "#1479 window; 0 = the whole journal)")
+    parser.add_argument(
         "--json", action="store_true",
         help="machine-readable output instead of the text roster")
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
@@ -537,13 +762,45 @@ def main(argv=None):
         print("lane-cron-roster: give at least one transcript, one directory "
               "or --projects-dir", file=sys.stderr)
         return 2
-    report, errors = collect(args.paths, args.projects_dir)
+    as_of = (datetime.now(timezone.utc) if args.as_of is None
+             else _parse_ts(args.as_of))
+    if as_of is None:
+        print("lane-cron-roster: --as-of is not an ISO 8601 instant: %s"
+              % (_clean(args.as_of, 40) or ""), file=sys.stderr)
+        return 2
+    window_hours = _hours(args.window)
+    if window_hours is None:
+        print("lane-cron-roster: --window is not a number of hours >= 0: %s"
+              % (_clean(args.window, 40) or ""), file=sys.stderr)
+        return 2
+    report, errors = collect(args.paths, args.projects_dir, as_of,
+                             window_hours)
     if errors:
         for message in errors:
             print("lane-cron-roster: %s" % message, file=sys.stderr)
         return 2
-    print(render_json(report) if args.json else render_text(report))
+    as_of_text = as_of.strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(render_json(report, as_of_text, window_hours) if args.json
+          else render_text(report, as_of_text, window_hours))
     return 1 if _anomalies(report) else 0
+
+
+def _run_guarded(argv=None):
+    """`main`, with a crash mapped to exit 2 and ONE stderr line (#1485).
+
+    Uncaught, an exception made the reader exit 1 -- the anomaly code -- with
+    a traceback: a caller reading the code alone took a crash for an anomaly.
+    KeyboardInterrupt and SystemExit are not Exception: they pass through.
+    """
+    try:
+        return main(argv)
+    except Exception as exc:
+        print("lane-cron-roster: unexpected error (%s): %s -- the reader "
+              "crashed; exit 2, not an anomaly; nothing was armed, changed "
+              "or deleted" % (type(exc).__name__,
+                              _clean(str(exc), 160) or "no message"),
+              file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
@@ -556,4 +813,4 @@ if __name__ == "__main__":
                 reconfigure(encoding="utf-8", errors="replace")
             except (ValueError, OSError):
                 pass
-    sys.exit(main())
+    sys.exit(_run_guarded())
