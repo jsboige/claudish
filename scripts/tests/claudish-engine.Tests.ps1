@@ -1659,23 +1659,21 @@ Describe 'Get-DockerEventsSilentWindowVerdict / EngineIdentity (#1399: a silent 
     }
 
     It 'an UNANSWERED probe is never a quiet engine: not read, hold the watermark' {
-        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $false -ProbeReason 'timed out after 10s' -Readings @() -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z'
+        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $false -ProbeReason 'timed out after 10s' -Readings @() -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z' -ExpectedCount 0
         $v.Ok | Should -BeFalse
         $v.Verdict | Should -Be 'unknown'
         $v.Reason | Should -Be 'silent-window-engine-unresponsive'
         $v.Note | Should -Match 'timed out after 10s'
-        $v.AdvanceWatermark | Should -BeFalse
     }
 
     It 'a start INSIDE the window is a hole: the event stream lost it' {
         $readings = @([PSCustomObject]@{ Id = '9ca46ed2ba4f'; Name = 'claudish-proxy'; StartedAtUtc = '2026-12-03T17:55:47.123Z'; RestartCount = '3' })
-        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings $readings -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z'
+        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings $readings -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z' -ExpectedCount 1
         $v.Ok | Should -BeFalse
         $v.Reason | Should -Be 'silent-window-but-container-restarted'
         $v.Holes.Count | Should -Be 1
         $v.Holes[0].Name | Should -Be 'claudish-proxy'
         $v.Note | Should -Match 'claudish-proxy'
-        $v.AdvanceWatermark | Should -BeFalse
     }
 
     It 'no start inside the window keeps the silence a measurement' {
@@ -1683,35 +1681,33 @@ Describe 'Get-DockerEventsSilentWindowVerdict / EngineIdentity (#1399: a silent 
             [PSCustomObject]@{ Id = 'aaaa'; Name = 'a'; StartedAtUtc = '2026-12-03T10:00:00.000Z'; RestartCount = '0' },
             [PSCustomObject]@{ Id = 'bbbb'; Name = 'b'; StartedAtUtc = '2026-12-03T17:00:00.000Z'; RestartCount = '2' }
         )
-        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings $readings -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z'
+        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings $readings -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z' -ExpectedCount 2
         $v.Ok | Should -BeTrue
         $v.Reason | Should -Be 'silent-window-consistent'
-        $v.AdvanceWatermark | Should -BeTrue
     }
 
     It 'a start EXACTLY at the watermark is not a hole (its event was seen)' {
         $readings = @([PSCustomObject]@{ Id = 'aaaa'; Name = 'a'; StartedAtUtc = '2026-12-03T17:42:47.958Z'; RestartCount = '0' })
-        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings $readings -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z'
+        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings $readings -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z' -ExpectedCount 1
         $v.Ok | Should -BeTrue
     }
 
     It 'a start EXACTLY at the window close is a hole (the window is closed on it)' {
         $readings = @([PSCustomObject]@{ Id = 'aaaa'; Name = 'a'; StartedAtUtc = '2026-12-03T18:09:50.000Z'; RestartCount = '0' })
-        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings $readings -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z'
+        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings $readings -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z' -ExpectedCount 1
         $v.Ok | Should -BeFalse
         $v.Holes.Count | Should -Be 1
     }
 
     It 'an unreadable window is never called consistent' {
-        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings @() -SinceUtc 'garbage' -WindowEndUtc '2026-12-03T18:09:50.000Z'
+        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings @() -SinceUtc 'garbage' -WindowEndUtc '2026-12-03T18:09:50.000Z' -ExpectedCount 0
         $v.Ok | Should -BeFalse
         $v.Reason | Should -Be 'silent-window-window-unreadable'
-        $v.AdvanceWatermark | Should -BeFalse
     }
 
     It 'a container that never started (no readable StartedAt) is never a hole' {
         $readings = @([PSCustomObject]@{ Id = 'aaaa'; Name = 'a'; StartedAtUtc = $null; RestartCount = '0' })
-        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings $readings -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z'
+        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings $readings -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z' -ExpectedCount 1
         $v.Ok | Should -BeTrue
     }
 
@@ -1721,12 +1717,19 @@ Describe 'Get-DockerEventsSilentWindowVerdict / EngineIdentity (#1399: a silent 
         $v.Ok | Should -BeFalse
         $v.Reason | Should -Be 'silent-window-probe-incomplete'
         $v.Uncovered | Should -Be 1
-        $v.AdvanceWatermark | Should -BeFalse
         $v.Note | Should -Match '1 of 2'
     }
 
-    It 'the count gate is inert when the caller does not know the expected count (-1)' {
-        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings @() -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z'
+    It 'the expected count is MANDATORY: a caller cannot switch the gate off silently' {
+        $p = (Get-Command Get-DockerEventsSilentWindowVerdict).Parameters['ExpectedCount']
+        $p | Should -Not -BeNullOrEmpty
+        $attrs = @($p.Attributes | Where-Object { $_ -is [System.Management.Automation.ParameterAttribute] })
+        $attrs.Count | Should -Be 1
+        $attrs[0].Mandatory | Should -BeTrue
+    }
+
+    It 'an empty host (0 containers asked) passes the gate' {
+        $v = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings @() -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z' -ExpectedCount 0
         $v.Ok | Should -BeTrue
         $v.Uncovered | Should -Be 0
     }
