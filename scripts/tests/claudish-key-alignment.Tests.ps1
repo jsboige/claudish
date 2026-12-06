@@ -185,6 +185,20 @@ Describe 'claudish-key module' {
             $new.Count | Should -Be 2
             $new[1] | Should -Be ('x-proxy-key: ' + $script:KeyCurrent)
         }
+        It 'appends a missing line in the place of the empty line(s) a trailing separator leaves' {
+            # Get-HeaderLines keeps an empty last line when a block ends with its
+            # separator: a header appended after it would sit behind an empty line.
+            $keyLine = 'x-proxy-key: ' + $script:KeyCurrent
+            $new = @(Set-HeaderValue -Lines @('X-Claudish-Machine: seat', '') -Name 'x-proxy-key' -Value $script:KeyCurrent)
+            ($new -join '|') | Should -Be ('X-Claudish-Machine: seat|' + $keyLine)
+            $new = @(Set-HeaderValue -Lines @('X-Claudish-Machine: seat', '', '') -Name 'x-proxy-key' -Value $script:KeyCurrent)
+            ($new -join '|') | Should -Be ('X-Claudish-Machine: seat|' + $keyLine)
+            $new = @(Set-HeaderValue -Lines @('', '') -Name 'x-proxy-key' -Value $script:KeyCurrent)
+            ($new -join '|') | Should -Be $keyLine
+            # An empty line that is not trailing is content: it stays where it is.
+            $new = @(Set-HeaderValue -Lines @('A: b', '', 'C: d') -Name 'x-proxy-key' -Value $script:KeyCurrent)
+            ($new -join '|') | Should -Be ('A: b||C: d|' + $keyLine)
+        }
         It 'preserves a CRLF separator through split and join' {
             $block = "X-Claudish-Machine: seat`r`nx-proxy-key: " + $script:KeyOld
             $sep = Get-HeaderSeparator $block
@@ -402,6 +416,137 @@ Describe 'claudish-key-alignment.ps1' {
             $r.Exit | Should -Be 1
             ([System.IO.File]::ReadAllText($settings)) -ceq $before | Should -BeTrue
             @(Get-ChildItem -LiteralPath $script:TempRoot -Filter 'apply-bad.json.bak-*').Count | Should -Be 0
+        }
+        It 'adds the missing line in the place of the empty line a trailing separator leaves (\n, then \r\n)' {
+            $index = 0
+            foreach ($separator in @("`n", "`r`n")) {
+                $name = 'apply-trail-' + $index + '.json'
+                $settings = Write-TestSettings -Name $name -Block ((New-Block -NoKeyLine) + $separator)
+                $dump = Write-TestDump -Name 'apply-trail.env'
+                $originalText = [System.IO.File]::ReadAllText($settings)
+                $r = Invoke-Tool -Settings $settings -Dump $dump -Apply
+                $r.Exit | Should -Be 0
+                $r.Output | Should -Match 'APPLIED'
+                # Exactly two lines: no empty one between the two headers.
+                $lines = @(Get-HeaderLines ([string]([System.IO.File]::ReadAllText($settings) | ConvertFrom-Json).env.ANTHROPIC_CUSTOM_HEADERS))
+                ($lines -join '|') | Should -Be ('X-Claudish-Machine: test-seat|x-proxy-key: ' + $script:KeyCurrent)
+                $backups = @(Get-ChildItem -LiteralPath $script:TempRoot -Filter ($name + '.bak-*'))
+                $backups.Count | Should -Be 1
+                ([System.IO.File]::ReadAllText($backups[0].FullName)) -ceq $originalText | Should -BeTrue
+                $script:CreatedFiles += $backups[0].FullName
+                $index++
+            }
+        }
+        It 'does the same behind two trailing separators' {
+            $settings = Write-TestSettings -Name 'apply-trail2.json' -Block ((New-Block -NoKeyLine) + "`n`n")
+            $dump = Write-TestDump -Name 'apply-trail2.env'
+            $r = Invoke-Tool -Settings $settings -Dump $dump -Apply
+            $r.Exit | Should -Be 0
+            $lines = @(Get-HeaderLines ([string]([System.IO.File]::ReadAllText($settings) | ConvertFrom-Json).env.ANTHROPIC_CUSTOM_HEADERS))
+            ($lines -join '|') | Should -Be ('X-Claudish-Machine: test-seat|x-proxy-key: ' + $script:KeyCurrent)
+            $script:CreatedFiles += @(Get-ChildItem -LiteralPath $script:TempRoot -Filter 'apply-trail2.json.bak-*' | ForEach-Object { $_.FullName })
+        }
+        It 'fills an empty key line in place, in the colon-space form' {
+            $settings = Write-TestSettings -Name 'apply-emptyvalue.json' -Block (New-Block -EmptyKeyValue)
+            $dump = Write-TestDump -Name 'apply-emptyvalue.env'
+            $originalText = [System.IO.File]::ReadAllText($settings)
+            $r = Invoke-Tool -Settings $settings -Dump $dump -Apply
+            $r.Exit | Should -Be 0
+            # The report names the shape it repaired (an apply prints no VERDICT line).
+            $r.Output | Should -Match 'empty value'
+            $lines = @(Get-HeaderLines ([string]([System.IO.File]::ReadAllText($settings) | ConvertFrom-Json).env.ANTHROPIC_CUSTOM_HEADERS))
+            ($lines -join '|') | Should -Be ('X-Claudish-Machine: test-seat|x-proxy-key: ' + $script:KeyCurrent)
+            # The old text in place of the new value gives the original file back.
+            ([System.IO.File]::ReadAllText($settings).Replace('x-proxy-key: ' + $script:KeyCurrent, 'x-proxy-key:')) -ceq $originalText | Should -BeTrue
+            $script:CreatedFiles += @(Get-ChildItem -LiteralPath $script:TempRoot -Filter 'apply-emptyvalue.json.bak-*' | ForEach-Object { $_.FullName })
+        }
+        It 'refuses, writing nothing, when the file escapes a character the running PowerShell does not' {
+            # 5.1 writes < and ' as backslash-u escapes; 7 writes them as they are. A
+            # file written by the other engine holds a form this one does not reproduce.
+            $tail = 'x-proxy-key: ' + $script:KeyOld
+            $escape = [string][char]0x5C
+            $asSeven = '"X-Claudish-Machine: test<b''c\n' + $tail + '"'
+            $asFiveOne = '"X-Claudish-Machine: test' + $escape + 'u003cb' + $escape + 'u0027c\n' + $tail + '"'
+            $mine = ConvertTo-Json ("X-Claudish-Machine: test<b'c" + "`n" + $tail) -Compress
+            $other = @($asSeven, $asFiveOne) | Where-Object { $_ -cne $mine } | Select-Object -First 1
+            $dump = Write-TestDump -Name 'apply-escape.env'
+            $settings = Write-TestSettings -Name 'apply-escape.json' -RawText ('{"env": {"ANTHROPIC_CUSTOM_HEADERS": ' + $other + '}, "model": "sonnet"}')
+            $before = [System.IO.File]::ReadAllBytes($settings)
+            $r = Invoke-Tool -Settings $settings -Dump $dump -Apply
+            $r.Exit | Should -Be 2
+            $r.Output | Should -Match 'not found verbatim'
+            ([System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))) -ceq ([System.BitConverter]::ToString($before)) | Should -BeTrue
+            @(Get-ChildItem -LiteralPath $script:TempRoot -Filter 'apply-escape.json.bak-*').Count | Should -Be 0
+            # Control: the same block in the form this engine writes is repaired.
+            $own = Write-TestSettings -Name 'apply-escape-own.json' -RawText ('{"env": {"ANTHROPIC_CUSTOM_HEADERS": ' + $mine + '}, "model": "sonnet"}')
+            $r = Invoke-Tool -Settings $own -Dump $dump -Apply
+            $r.Exit | Should -Be 0
+            $r.Output | Should -Match 'APPLIED'
+            $script:CreatedFiles += @(Get-ChildItem -LiteralPath $script:TempRoot -Filter 'apply-escape-own.json.bak-*' | ForEach-Object { $_.FullName })
+        }
+        It 'refuses an empty header block by name: an empty string cannot be told from any other in the file' {
+            $settings = Write-TestSettings -Name 'apply-emptyblock.json' -RawText '{"a": "", "env": {"ANTHROPIC_CUSTOM_HEADERS": ""}, "model": "sonnet"}'
+            $dump = Write-TestDump -Name 'apply-emptyblock.env'
+            $before = [System.IO.File]::ReadAllText($settings)
+            $r = Invoke-Tool -Settings $settings -Dump $dump -Apply
+            $r.Exit | Should -Be 2
+            $r.Output | Should -Match 'header block is empty'
+            ([System.IO.File]::ReadAllText($settings)) -ceq $before | Should -BeTrue
+            @(Get-ChildItem -LiteralPath $script:TempRoot -Filter 'apply-emptyblock.json.bak-*').Count | Should -Be 0
+        }
+        It 'reports a file that is not valid UTF-8, and refuses to rewrite it' {
+            # Outside the header block, a byte that is not UTF-8. A lenient decode
+            # reads it as U+FFFD; writing that back would change the file elsewhere.
+            $path = Join-Path $script:TempRoot 'apply-latin1.json'
+            $bytes = [byte[]]([System.Text.Encoding]::ASCII.GetBytes('{"note": "caf') + [byte]0xE9 + [System.Text.Encoding]::ASCII.GetBytes('", "env": {"ANTHROPIC_CUSTOM_HEADERS": "X-Claudish-Machine: test-seat\nx-proxy-key: ' + $script:KeyOld + '"}, "model": "sonnet"}'))
+            [System.IO.File]::WriteAllBytes($path, $bytes)
+            $script:CreatedFiles += $path
+            $dump = Write-TestDump -Name 'apply-latin1.env'
+            $r = Invoke-Tool -Settings $path -Dump $dump
+            $r.Exit | Should -Be 3
+            $r.Output | Should -Match 'VERDICT divergent'
+            $r.Output | Should -Match 'not valid UTF-8'
+            $r = Invoke-Tool -Settings $path -Dump $dump -Apply
+            $r.Exit | Should -Be 2
+            $r.Output | Should -Match 'a byte outside the header block \(the file is not valid UTF-8\)'
+            ([System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($path))) -ceq ([System.BitConverter]::ToString($bytes)) | Should -BeTrue
+            @(Get-ChildItem -LiteralPath $script:TempRoot -Filter 'apply-latin1.json.bak-*').Count | Should -Be 0
+        }
+        It 'writes atomically: a reader that holds the file without sharing delete refuses the write, and the file is untouched' {
+            $settings = Write-TestSettings -Name 'apply-held.json' -Block (New-Block $script:KeyOld)
+            $dump = Write-TestDump -Name 'apply-held.env'
+            $before = [System.IO.File]::ReadAllBytes($settings)
+            # An in-place write would go through this reader; a replace cannot.
+            $held = [System.IO.File]::Open($settings, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            try {
+                $r = Invoke-Tool -Settings $settings -Dump $dump -Apply
+                $r.Exit | Should -Be 2
+                $r.Output | Should -Match 'APPLY FAILED'
+                $r.Output | Should -Match 'was not touched'
+            }
+            finally { $held.Dispose() }
+            ([System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))) -ceq ([System.BitConverter]::ToString($before)) | Should -BeTrue
+            @(Get-ChildItem -LiteralPath $script:TempRoot -Force -Filter '.claudish-key-align-*.tmp').Count | Should -Be 0
+            # The reader gone, the same command goes through and leaves no temporary file.
+            $r = Invoke-Tool -Settings $settings -Dump $dump -Apply
+            $r.Exit | Should -Be 0
+            $r.Output | Should -Match 'APPLIED'
+            @(Get-ChildItem -LiteralPath $script:TempRoot -Force -Filter '.claudish-key-align-*.tmp').Count | Should -Be 0
+            $script:CreatedFiles += @(Get-ChildItem -LiteralPath $script:TempRoot -Filter 'apply-held.json.bak-*' | ForEach-Object { $_.FullName })
+        }
+        It 'finds the block verbatim: a look-alike with a soft hyphen in another property is not the header block' {
+            # A culture-sensitive search reads "a<soft hyphen>bc" as "abc": the block
+            # would be found twice and refused. An ordinal one finds the header only.
+            $lookalike = '"X-Claudish-Machine' + [char]0x00AD + ': test-seat\nx-proxy-key: ' + $script:KeyOld + '"'
+            $settings = Write-TestSettings -Name 'apply-shy.json' -RawText ('{"lookalike": ' + $lookalike + ', "env": {"ANTHROPIC_CUSTOM_HEADERS": ' + (ConvertTo-Json (New-Block $script:KeyOld) -Compress) + '}, "model": "sonnet"}')
+            $dump = Write-TestDump -Name 'apply-shy.env'
+            $r = Invoke-Tool -Settings $settings -Dump $dump -Apply
+            $r.Exit | Should -Be 0
+            $r.Output | Should -Match 'APPLIED'
+            $obj = [System.IO.File]::ReadAllText($settings) | ConvertFrom-Json
+            ([string]$obj.lookalike).IndexOf([char]0x00AD) | Should -BeGreaterOrEqual 0
+            ([string]$obj.lookalike).EndsWith($script:KeyOld) | Should -BeTrue
+            $script:CreatedFiles += @(Get-ChildItem -LiteralPath $script:TempRoot -Filter 'apply-shy.json.bak-*' | ForEach-Object { $_.FullName })
         }
     }
 }

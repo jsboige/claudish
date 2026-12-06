@@ -127,6 +127,9 @@ function Set-HeaderValue {
     .DESCRIPTION
       The line's prefix up to the value is preserved byte for byte, so a rewrite
       changes the value and nothing else. Other lines are untouched, in order.
+      An appended line goes after the last non-empty line: the empty line(s) a
+      trailing separator leaves are removed, so no empty line ends up between two
+      headers. An empty line that is NOT trailing is content and stays where it is.
     #>
     [CmdletBinding()]
     param(
@@ -149,6 +152,12 @@ function Set-HeaderValue {
         }
     }
     else {
+        # A block that ends with its separator keeps empty last line(s) (Get-HeaderLines).
+        # The new header takes their place: never a place AFTER an empty line.
+        while ($newLines.Count -gt 0 -and $newLines[$newLines.Count - 1] -ceq '') {
+            if ($newLines.Count -eq 1) { $newLines = @() }
+            else { $newLines = @($newLines[0..($newLines.Count - 2)]) }
+        }
         $newLines = @($newLines + ("{0}: {1}" -f $Name, $Value))
     }
     return $newLines

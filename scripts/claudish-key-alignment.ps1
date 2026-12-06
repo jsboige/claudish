@@ -19,13 +19,15 @@
   Default mode is a REPORT: it reads and prints fingerprints (sha256, first 8 hex
   digits). No key value is ever printed -- not the value, not a prefix of it.
   -Apply writes the container's key into the client file, with a timestamped
-  backup next to it, and re-reads the file to verify the write.
+  backup next to it, and re-reads the file to verify the write. The write is
+  atomic (a temporary file replaces the settings file): a program of the seat
+  reads the old file or the new one, never an empty one.
 
   Exit codes:
     0  aligned (report mode), or applied and verified (-Apply)
     1  unreadable -- the container env, the settings file or its JSON could not be
        read, or this tool would have to create the env block (out of its scope)
-    2  -Apply failed (write refused or verification failed; the backup is intact)
+    2  -Apply refused or failed (nothing written; the backup is intact)
     3  the client key needs alignment (report mode; -Apply would repair it)
 
 .PARAMETER Container
@@ -59,6 +61,10 @@
   header value and nothing else -- the file is edited as text (one verbatim
   replacement of the JSON-encoded header block), its BOM state and line endings
   are preserved, and the backup is a byte-for-byte copy of the original.
+  Before writing, the tool proves it on bytes: outside the encoded block, every
+  byte of the new file is a byte of the old one. A file that is not valid UTF-8
+  is reported with a WARN line and never rewritten.
+  An absent header line is appended after the last non-empty line of the block.
 #>
 [CmdletBinding()]
 param(
@@ -90,15 +96,12 @@ function Get-BytePrefixIsBom {
     return ($Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF)
 }
 
-function Get-MaskedSettingsJson {
-    param([string]$Text)
-    $obj = $Text | ConvertFrom-Json
-    $envProp = $obj.PSObject.Properties['env']
-    if ($null -ne $envProp -and $null -ne $envProp.Value) {
-        $headerProp = $envProp.Value.PSObject.Properties['ANTHROPIC_CUSTOM_HEADERS']
-        if ($null -ne $headerProp) { $headerProp.Value = '<masked>' }
-    }
-    return ($obj | ConvertTo-Json -Depth 20 -Compress)
+function Get-ByteRangeHex {
+    # Hex of a byte range, as one string: two ranges are equal iff their strings are.
+    # An empty range is '' (BitConverter.ToString refuses a zero length at the end).
+    param([byte[]]$Bytes, [int]$Start, [int]$Length)
+    if ($Length -le 0) { return '' }
+    return [System.BitConverter]::ToString($Bytes, $Start, $Length)
 }
 
 # ---------------------------------------------------------------- container side
@@ -130,6 +133,15 @@ $offset = 0
 if ($hasBom) { $offset = 3 }
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $text = $utf8.GetString($originalBytes, $offset, $originalBytes.Length - $offset)
+# That decode is lenient -- a byte that is not UTF-8 reads as U+FFFD -- so the
+# report still answers. -Apply refuses such a file: re-encoding it would change a
+# byte outside the header block.
+$validUtf8 = $true
+try {
+    $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
+    $null = $strictUtf8.GetString($originalBytes, $offset, $originalBytes.Length - $offset)
+}
+catch { $validUtf8 = $false }
 
 $obj = $null
 try { $obj = $text | ConvertFrom-Json }
@@ -166,6 +178,9 @@ if ($separator -eq "`r`n") { $sepLabel = '\r\n' }
 Write-Output 'claudish key alignment'
 Write-Output ("  settings  : {0} ({1} bytes, {2}, separator '{3}', {4} header line(s))" -f `
         $SettingsPath, $originalBytes.Length, $bomLabel, $sepLabel, $lines.Count)
+if (-not $validUtf8) {
+    Write-Output '               WARN: the file is not valid UTF-8 -- -Apply will refuse to rewrite it'
+}
 Write-Output ("  reference : {0}" -f $containerSource)
 if ($EnvFile) { Write-Output ("  env file  : {0}" -f $EnvFile) }
 Write-Output ''
@@ -239,51 +254,85 @@ switch ($verdict) {
         }
 
         # ------------------------------------------------------------ apply
+        if ($block -ceq '') {
+            Write-Output ("APPLY REFUSED - the header block is empty: an empty string cannot be told from any other in the file; add the '{0}: <value>' line by hand; nothing written" -f $HeaderName)
+            exit 2
+        }
+
         $newLines = @(Set-HeaderValue -Lines $lines -Name $HeaderName -Value $containerKey)
         $newBlock = Join-HeaderLines -Lines $newLines -Separator $separator
 
-        $changed = @()
-        $max = [math]::Max($lines.Count, $newLines.Count)
-        for ($i = 0; $i -lt $max; $i++) {
-            $a = '<absent>'
-            $b = '<absent>'
-            if ($i -lt $lines.Count) { $a = $lines[$i] }
-            if ($i -lt $newLines.Count) { $b = $newLines[$i] }
-            if ($a -cne $b) { $changed += $i }
+        if ($null -eq $entry) {
+            # Appended: the new line takes the place of the empty line(s) a trailing
+            # separator leaves, so no other line of the block moves.
+            $kept = $lines.Count
+            while ($kept -gt 0 -and $lines[$kept - 1] -ceq '') { $kept-- }
+            $holds = ($newLines.Count -eq $kept + 1)
+            for ($i = 0; $holds -and $i -lt $kept; $i++) {
+                if ($newLines[$i] -cne $lines[$i]) { $holds = $false }
+            }
+            if ($holds -and $newLines[$kept] -cne ("{0}: {1}" -f $HeaderName, $containerKey)) { $holds = $false }
+            if (-not $holds) {
+                Write-Output 'APPLY REFUSED - the appended line would not be the only change in the header block; nothing written'
+                exit 2
+            }
         }
-        if ($changed.Count -ne 1) {
-            Write-Output ("APPLY REFUSED - the rewrite would change {0} header line(s), expected exactly 1" -f $changed.Count)
-            exit 2
-        }
-        $changedIndex = $changed[0]
-        if ($null -ne $entry -and $entry.Index -ne $changedIndex) {
-            Write-Output 'APPLY REFUSED - the changed line is not the one that was read'
-            exit 2
+        else {
+            $changed = @()
+            $max = [math]::Max($lines.Count, $newLines.Count)
+            for ($i = 0; $i -lt $max; $i++) {
+                $a = '<absent>'
+                $b = '<absent>'
+                if ($i -lt $lines.Count) { $a = $lines[$i] }
+                if ($i -lt $newLines.Count) { $b = $newLines[$i] }
+                if ($a -cne $b) { $changed += $i }
+            }
+            if ($changed.Count -ne 1) {
+                Write-Output ("APPLY REFUSED - the rewrite would change {0} header line(s), expected exactly 1; nothing written" -f $changed.Count)
+                exit 2
+            }
+            if ($entry.Index -ne $changed[0]) {
+                Write-Output 'APPLY REFUSED - the changed line is not the one that was read; nothing written'
+                exit 2
+            }
         }
 
         $oldBlockEncoded = ConvertTo-Json $block -Compress
         $newBlockEncoded = ConvertTo-Json $newBlock -Compress
-        $at = $text.IndexOf($oldBlockEncoded)
+        # Ordinal: "verbatim" is an exact claim, not a cultural equivalence.
+        $at = $text.IndexOf($oldBlockEncoded, [System.StringComparison]::Ordinal)
         if ($at -lt 0) {
             Write-Output 'APPLY REFUSED - the header block is not found verbatim in the file (unexpected JSON escaping); nothing written'
             exit 2
         }
-        if ($text.IndexOf($oldBlockEncoded, $at + 1) -ge 0) {
+        if ($text.IndexOf($oldBlockEncoded, $at + 1, [System.StringComparison]::Ordinal) -ge 0) {
             Write-Output 'APPLY REFUSED - the header block occurs more than once in the file; nothing written'
             exit 2
         }
         $newText = $text.Substring(0, $at) + $newBlockEncoded + $text.Substring($at + $oldBlockEncoded.Length)
 
-        $beforeMasked = Get-MaskedSettingsJson $text
+        # Byte-exact: outside the encoded block, the new file is the old file.
+        $bodyBytes = $utf8.GetBytes($newText)
+        $prefixBytes = $utf8.GetByteCount($text.Substring(0, $at))
+        $oldBlockBytes = $utf8.GetByteCount($oldBlockEncoded)
+        $newBlockBytes = $utf8.GetByteCount($newBlockEncoded)
+        $suffixBytes = $originalBytes.Length - $offset - $prefixBytes - $oldBlockBytes
+        $holds = ($suffixBytes -ge 0 -and $bodyBytes.Length -eq $prefixBytes + $newBlockBytes + $suffixBytes)
+        if ($holds) {
+            $holds = ((Get-ByteRangeHex $originalBytes $offset $prefixBytes) -ceq (Get-ByteRangeHex $bodyBytes 0 $prefixBytes)) -and
+                ((Get-ByteRangeHex $originalBytes ($offset + $prefixBytes + $oldBlockBytes) $suffixBytes) -ceq (Get-ByteRangeHex $bodyBytes ($prefixBytes + $newBlockBytes) $suffixBytes))
+        }
+        if (-not $holds) {
+            $cause = 'the block is not where it was read'
+            if (-not $validUtf8) { $cause = 'the file is not valid UTF-8' }
+            Write-Output ('APPLY REFUSED - rewriting would change a byte outside the header block (' + $cause + '); nothing written')
+            exit 2
+        }
+
         $afterObj = $null
         try { $afterObj = $newText | ConvertFrom-Json }
         catch {
             Write-Output 'APPLY REFUSED - the rewritten text is not valid JSON; nothing written'
-            exit 2
-        }
-        $afterMasked = Get-MaskedSettingsJson $newText
-        if ($beforeMasked -cne $afterMasked) {
-            Write-Output 'APPLY REFUSED - the rewrite would change something outside the header block; nothing written'
             exit 2
         }
         $afterBlock = [string]$afterObj.PSObject.Properties['env'].Value.PSObject.Properties['ANTHROPIC_CUSTOM_HEADERS'].Value
@@ -292,29 +341,64 @@ switch ($verdict) {
             exit 2
         }
 
+        $outBytes = $null
+        if ($hasBom) {
+            $outBytes = New-Object byte[] ($bodyBytes.Length + 3)
+            $outBytes[0] = 0xEF
+            $outBytes[1] = 0xBB
+            $outBytes[2] = 0xBF
+            [System.Array]::Copy($bodyBytes, 0, $outBytes, 3, $bodyBytes.Length)
+        }
+        else { $outBytes = $bodyBytes }
+
+        # Atomic: the new content goes to a temporary file next to the settings file,
+        # then replaces it. A reader sees the old file or the new one, never an empty
+        # one. A program that holds the file open without sharing delete refuses the
+        # replace for as long as it holds it: a few short retries, then a failure
+        # that leaves the file as it was.
         $stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
         $backup = $SettingsPath + '.bak-' + $stamp
+        $temp = Join-Path (Split-Path -Parent $SettingsPath) ('.claudish-key-align-' + [guid]::NewGuid().ToString('N') + '.tmp')
+        $replaced = $false
+        $failure = ''
         try {
             [System.IO.File]::WriteAllBytes($backup, $originalBytes)
             $backupBytes = [System.IO.File]::ReadAllBytes($backup)
-            if ($backupBytes.Length -ne $originalBytes.Length) {
-                Write-Output ('APPLY FAILED - backup ' + $backup + ' does not match the original length; nothing written')
-                exit 2
+            if ((Get-ByteRangeHex $backupBytes 0 $backupBytes.Length) -cne (Get-ByteRangeHex $originalBytes 0 $originalBytes.Length)) {
+                throw ('backup ' + $backup + ' is not a byte-for-byte copy of the original')
             }
-            $bodyBytes = $utf8.GetBytes($newText)
-            $outBytes = $null
-            if ($hasBom) {
-                $outBytes = New-Object byte[] ($bodyBytes.Length + 3)
-                $outBytes[0] = 0xEF
-                $outBytes[1] = 0xBB
-                $outBytes[2] = 0xBF
-                [System.Array]::Copy($bodyBytes, 0, $outBytes, 3, $bodyBytes.Length)
+            [System.IO.File]::WriteAllBytes($temp, $outBytes)
+            for ($attempt = 1; $attempt -le 6; $attempt++) {
+                try {
+                    [System.IO.File]::Replace($temp, $SettingsPath, [NullString]::Value)
+                    $replaced = $true
+                    break
+                }
+                catch [System.IO.IOException] {
+                    if ($attempt -eq 6) { throw }
+                    Start-Sleep -Milliseconds 150
+                }
             }
-            else { $outBytes = $bodyBytes }
-            [System.IO.File]::WriteAllBytes($SettingsPath, $outBytes)
         }
-        catch {
-            Write-Output ('APPLY FAILED - ' + $_.Exception.Message)
+        catch { $failure = $_.Exception.Message }
+        if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
+        if (-not $replaced) {
+            if (Test-Path -LiteralPath $SettingsPath) {
+                Write-Output ('APPLY FAILED - ' + $failure + '; the settings file was not touched; the backup is')
+                Write-Output ('  ' + $backup)
+            }
+            else {
+                # ReplaceFile's documented partial failure: the replaced file is gone
+                # and the replacement still sits under its temporary name.
+                try {
+                    [System.IO.File]::Copy($backup, $SettingsPath)
+                    Write-Output ('APPLY FAILED - ' + $failure + '; the settings file was missing after the failed replace and was put back from its backup')
+                }
+                catch {
+                    Write-Output ('APPLY FAILED - ' + $failure + '; THE SETTINGS FILE IS MISSING -- restore it from')
+                }
+                Write-Output ('  ' + $backup)
+            }
             exit 2
         }
 
