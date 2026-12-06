@@ -142,8 +142,31 @@
         1>>%USERPROFILE%\.claudish\sidecar-host-watchdog.task.out 2>&1"
         /SC MINUTE /MO 5 /F
 
+    That registration births a CONSOLE task: at every trigger cmd.exe opens a
+    console frame. Re-point it IN THE SAME BREATH as the hidden child of a
+    wscript.exe launcher (#1463, #1382):
+
+      powershell.exe -NoProfile -File scripts\Set-HiddenTaskLauncher.ps1 -TaskName ClaudishSidecarHostWatchdog
+
+    (add -DryRun and post its output first if you want to see the gesture
+    before it is written; the real call is the one without it). The command
+    tail is embedded VERBATIM - the caller's value of %USERPROFILE% is never
+    baked in, so it still expands at trigger time; an unrooted cmd.exe is
+    started from its System32 path; and the -File path is expanded only to
+    say whether the guard exists and to default -LauncherDir. A task being
+    BORN takes both gestures in one breath: the registration above, then this
+    setter - the console frame only exists between the two.
+
+    Proof, read off the scheduler's own writing: one `local rc=0` line per
+    trigger in <ClaudishHome>\bin\ClaudishSidecarHostWatchdog.launcher.log,
+    `LastTaskResult = 0`, and the journal still ticking with the same
+    `copy_mtime=`.
+
     Refresh the copy after any change to this file or the module; the log's
-    `copy_mtime=` field names WHICH file actually executed.
+    `copy_mtime=` field names WHICH file actually executed. A repo edit and
+    the copy refresh are ONE gesture: `stable-copy-drift.py` dates a copy by
+    content, so an edit merged alone reports drift on every seat until each
+    copy is refreshed.
 #>
 [CmdletBinding()]
 param(
