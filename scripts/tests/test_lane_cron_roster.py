@@ -23,7 +23,7 @@ applied to a COPY of the reader:
   * THE GROUP WINDOW (E, L, #1485). Same-expression armings older than the
     window before `--as-of` are history, in no group. Mutant E ignores the
     window; mutant L anchors it on the workspace's newest arming again.
-  * THE CLOCK OF AN EXPRESSION (M, N, #1498). An expression names minutes
+  * THE CLOCK OF AN EXPRESSION (M, N, O, #1498). An expression names minutes
     on the clock of the seat that armed it: `--tz` pins fixed clocks, one
     pin reads this host's. Mutant M reads a wall time as UTC; mutant N
     projects the instant on UTC's wall.
@@ -54,6 +54,7 @@ Or under pytest:
 """
 
 import hashlib
+import importlib.util
 import json
 import os
 import pathlib
@@ -153,6 +154,15 @@ def _write(path, lines):
 
 
 AS_OF = "2026-12-05T12:00:00Z"
+
+
+def _module():
+    """The script under test as a module (one pin reads a function)."""
+    spec = importlib.util.spec_from_file_location(
+        "lane_cron_roster_under_test", _TARGET)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _run(args, as_of=AS_OF, tz="Z"):
@@ -848,6 +858,23 @@ def _pin_a_clock_it_cannot_read_is_an_input_error(root):
                         ("-00:30", "-00:30"), ("Z", "Z")):
         done, data = _json(["--projects-dir", projects], tz=text)
         assert data["clock"] == clock + " (--tz)", (text, data)
+    # `--tz -05:00` is two tokens on a command line, and to argparse a
+    # value that starts with `-` is an option until Python 3.13: the CI
+    # runner (3.12.16) refused the two-token spelling where a 3.14 host
+    # read it. The reader joins them, so both spellings are one clock.
+    joined = subprocess.run(
+        [sys.executable, "-I", str(_TARGET), "--json", "--as-of", AS_OF,
+         "--projects-dir", str(projects), "--tz=-05:00"], capture_output=True,
+        encoding="utf-8", errors="replace")
+    assert joined.returncode == 0, joined.stderr
+    done, two_tokens = _json(["--projects-dir", projects], tz="-05:00")
+    assert json.loads(joined.stdout) == two_tokens, (
+        joined.stdout, two_tokens)
+    join = _module()._one_token_clock
+    assert join(["--tz", "-05:00", "x"]) == ["--tz=-05:00", "x"]
+    assert join(["a", "--tz", "Z", "--json"]) == ["a", "--tz", "Z", "--json"]
+    assert join(["a", "--tz"]) == ["a", "--tz"]
+    assert join(["--tz=-05:00"]) == ["--tz=-05:00"]
 
 
 def _pin_one_shot_fire_time_defaults_to_now(root):
@@ -1206,6 +1233,11 @@ MUTANT_INSTANT_ON_UTC_WALL = (
     "    wall = moment.astimezone(timezone.utc)"
     "  # MUTANT: the instant is projected on UTC's wall")
 
+MUTANT_CLOCK_NOT_JOINED = (
+    "def _one_token_clock(argv):\n",
+    "def _one_token_clock(argv):\n"
+    "    return list(argv)  # MUTANT: the two tokens are left to argparse\n")
+
 MUTANT_NO_CRON_COUNTS_AGAIN = (
     "    return sum(len(ws[\"groups\"]) for ws in report.values())",
     "    return sum(len(ws[\"groups\"]) + len(ws[\"sessions_without_cron\"])\n"
@@ -1274,6 +1306,14 @@ def _mutant_n(tmp_path):
     print("     mutant N (the instant is projected on UTC's wall) -> pin "
           "expression-is-read-on-the-given-clock RED; original sha256 %s"
           % digest[:16])
+
+
+def _mutant_o(tmp_path):
+    digest = _assert_mutant_killed(
+        tmp_path, "clock-not-joined", *MUTANT_CLOCK_NOT_JOINED,
+        pin=_pin_a_clock_it_cannot_read_is_an_input_error)
+    print("     mutant O (the clock's two tokens are left to argparse) -> "
+          "pin a-clock-it-cannot-read RED; original sha256 %s" % digest[:16])
 
 
 def _mutant_f(tmp_path):
@@ -1478,6 +1518,10 @@ def test_mutant_n_instant_on_utc_wall(tmp_path):
     _mutant_n(tmp_path)
 
 
+def test_mutant_o_clock_not_joined(tmp_path):
+    _mutant_o(tmp_path)
+
+
 def test_mutant_f_no_cron_counts_again(tmp_path):
     _mutant_f(tmp_path)
 
@@ -1551,6 +1595,7 @@ PINS = (
     test_mutant_l_window_anchored_on_history,
     test_mutant_m_clock_ignored,
     test_mutant_n_instant_on_utc_wall,
+    test_mutant_o_clock_not_joined,
 )
 
 

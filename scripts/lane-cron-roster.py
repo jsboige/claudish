@@ -54,7 +54,10 @@ and retired an hour late; on a seat west of UTC it would have retired a
 one-shot BEFORE it fired. The expression is now read on the seat's clock
 -- this host's by default, `--tz OFFSET` for a corpus copied from another
 seat -- and the fire time is printed in UTC. Inside a daylight-saving
-transition hour the answer can be one hour off.
+transition hour the answer can be one hour off. `--tz -05:00` and
+`--tz=-05:00` are one clock: the reader joins the two tokens itself
+(argparse reads a value that starts with `-` as an option before
+Python 3.13).
 
 The 30 minutes the same seat measured on a RECURRING job are the
 scheduler's own shift, not the reader's: this build's CronCreate contract
@@ -831,6 +834,25 @@ def _clock_text(zone, as_of):
     return _offset_text(zone.utcoffset(None)) + " (--tz)"
 
 
+def _one_token_clock(argv):
+    """`--tz -05:00` as ONE token, whatever the Python. To argparse a
+    value that starts with `-` is an option until Python 3.13: the two
+    tokens were "expected one argument" on the CI runner (3.12.16,
+    2026-12-06) and read as a clock on a 3.14 host."""
+    out = []
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if (token == "--tz" and index + 1 < len(argv)
+                and argv[index + 1][:1] == "-"):
+            out.append("--tz=" + argv[index + 1])
+            index += 2
+            continue
+        out.append(token)
+        index += 1
+    return out
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="lane-cron-roster.py",
@@ -861,7 +883,8 @@ def main(argv=None):
     parser.add_argument(
         "--json", action="store_true",
         help="machine-readable output instead of the text roster")
-    args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    args = parser.parse_args(
+        _one_token_clock(sys.argv[1:] if argv is None else argv))
 
     if not args.paths and args.projects_dir is None:
         parser.print_usage(sys.stderr)
