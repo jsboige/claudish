@@ -8,7 +8,7 @@ copie PRIVEE du parsing — c'est exactement la divergence que lib/subagent_flag
 (#1051) a fermee pour `cc_is_subagent` : deux copies d'un predicat a pieges
 divergent, et celle qui diverge ment sans lever d'erreur.
 
-Les quatre pieges, mesures sur corpus :
+Les cinq pieges, mesures sur corpus :
 
   * SUFFIXE `(was ...)` — depuis ~2026-09-08 le preambule peut lire
     `d:\\dev\\alpha-lane (was c:\\dev\\alpha-lane)`. Couper sur le
@@ -25,6 +25,13 @@ Les quatre pieges, mesures sur corpus :
     antislash + `r` comme dernier segment, donc la lane `r` (15 requetes
     mesurees le 02/12, reproduites sur corps synthetique avec et sans
     suffixe `(was ...)`).
+  * EXEMPLE EN CHEVRONS — un corps qui cite `Primary working directory:
+    d:\\dev\\<lane-workspace>` (l'exemple de doc de
+    capture-workspace-attribution.py, un prompt, un journal) fait du nom
+    `<lane-workspace>` une lane : la lettre de lecteur fait passer le garde
+    ABSOLUTE, et les chevrons ne sont refuses par rien. 20 requetes
+    mesurees le 05/12 21->22Z sur po-2025 (commentaire de #1452). Aucun nom
+    de fichier Windows ne porte `<` ni `>` : c'est une citation.
 
 Et la regle de sortie, qui n'est pas du parsing : le basename du cwd,
 JAMAIS le chemin (arbitrage coordinateur 15/11). Un chemin est prive
@@ -88,6 +95,14 @@ def lane_key(body: bytes | str):
         return None, False
     path = PREVIOUS.sub("", line).strip()
     if not ABSOLUTE.match(path):
+        return UNPARSED, True
+    if "<" in path or ">" in path:
+        # Un exemple en chevrons n'est pas un repertoire : `<lane-workspace>`
+        # (20 requetes mesurees le 05/12 21->22Z sur po-2025) et
+        # `<your-workspace>` (l'exemple de ce module et de
+        # capture-workspace-attribution.py) passent le garde ABSOLUTE par
+        # leur lettre de lecteur. Aucun nom de fichier Windows ne peut porter
+        # ces deux caracteres (#1452 AC4, cinquieme forme).
         return UNPARSED, True
     path = path.replace("\\", "/").rstrip("/")
     leaf = path.split("/")[-1].strip() if path else ""
