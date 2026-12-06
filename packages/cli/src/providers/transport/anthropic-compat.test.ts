@@ -14,6 +14,7 @@
 import { describe, expect, it } from "bun:test";
 import { AnthropicAPIFormat } from "../../adapters/anthropic-api-format.js";
 import type { RemoteProvider } from "../../handlers/shared/remote-provider-types.js";
+import { settleWithin } from "../../test-support/settle-within.js";
 import { AnthropicProviderTransport } from "./anthropic-compat.js";
 
 const TEST_API_KEY = "test-key-abc123";
@@ -221,4 +222,258 @@ describe("AnthropicAPIFormat — tool_reference stripping", () => {
     const messages = adapter.convertMessages(request);
     expect(messages[0].content).toBe("plain string");
   });
+});
+
+// ── #1487: maxConcurrency holds its slot to the response BODY ───────────────
+//
+// Same copy of the gate as OpenAIProviderTransport — same pins, so a drift
+// between the two files cannot hide behind the other's green test. `fetch`
+// settles when the headers arrive; the gate used to give the slot back at that
+// moment and the SSE body was streamed outside it, so on a backend that answers
+// headers on admission a cap of N bounded admissions per header round-trip,
+// not concurrent generations.
+describe("AnthropicProviderTransport holds the concurrency slot for the response body (#1487)", () => {
+  const provider = {
+    name: "glm",
+    baseUrl: "https://api.z.ai",
+    apiPath: "/api/anthropic/v1/messages",
+  } as RemoteProvider;
+
+  // The pin the issue asks for. The mutant it exists for: the slot released at
+  // the task's settle (the pre-#1487 `finally`) ⇒ the second request starts
+  // while the first stream is open ⇒ this goes red.
+  it("PIN — cap 1: a second streaming request does not start while the first stream is open", async () => {
+    const transport = new AnthropicProviderTransport(provider, TEST_API_KEY, 1);
+    let upstream!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        upstream = c;
+      },
+    });
+    const encoder = new TextEncoder();
+    let calls = 0;
+    let secondStarted = false;
+
+    const first = await transport.enqueueRequest(async () => {
+      calls++;
+      return new Response(stream, { status: 200 });
+    });
+    expect(calls).toBe(1); // the first request's HEADERS are in hand
+    const reader = first.body!.getReader();
+    upstream.enqueue(encoder.encode("event: message_start\ndata: {}\n\n"));
+    expect((await reader.read()).done).toBe(false); // its body is flowing — and far from over
+
+    const second = transport.enqueueRequest(async () => {
+      secondStarted = true;
+      calls++;
+      return new Response('{"ok":true}', { status: 200 });
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(secondStarted).toBe(false); // ← the pin
+    expect(calls).toBe(1);
+
+    upstream.enqueue(encoder.encode("event: message_stop\ndata: {}\n\n"));
+    upstream.close();
+    while (!(await reader.read()).done) {
+      // drain to the last read — the release
+    }
+    const r2 = await second;
+    expect(secondStarted).toBe(true);
+    expect(calls).toBe(2);
+    expect(r2.status).toBe(200);
+    expect(await r2.text()).toBe('{"ok":true}');
+  }, 5000);
+
+  // "The cap gates the fetch, NOT the backoff sleep" survives the hold: a 429
+  // the ladder is about to retry is discarded, and its slot is not held across
+  // the backoff. On v14 the 429 sniff above reads a CLONE to completion, which
+  // drains the source and frees the slot as well; `releaseHeldSlot` is kept for
+  // parity with main, where that sniff is bounded (#679) and a body that never
+  // arrives must not wait out the hold ceiling. The pin asserts the observable
+  // contract: the queued request starts BEFORE the retry's backoff elapses.
+  it("a 429 the ladder discards releases its slot before the backoff", async () => {
+    const transport = new AnthropicProviderTransport(provider, TEST_API_KEY, 1);
+    let calls = 0;
+    let secondStartedAt: number | null = null;
+    const t0 = Date.now();
+
+    const first = transport.enqueueRequest(() => {
+      calls++;
+      if (calls === 1) {
+        return Promise.resolve(
+          new Response("rate limited", { status: 429, headers: { "Retry-After": "1" } })
+        );
+      }
+      return Promise.resolve(new Response('{"ok":true}', { status: 200 }));
+    });
+    // Queued behind the first while it holds the slot; ahead of its retry.
+    const second = transport.enqueueRequest(() => {
+      calls++;
+      secondStartedAt = Date.now() - t0;
+      return Promise.resolve(new Response('{"ok":true}', { status: 200 }));
+    });
+
+    const r2 = await second;
+    expect(await r2.text()).toBe('{"ok":true}');
+    const r1 = await first;
+    expect(r1.status).toBe(200);
+    expect(await r1.text()).toBe('{"ok":true}'); // drain the held body: the release
+    expect(calls).toBe(3); // the 429, the overtaking request, the retry
+    expect(secondStartedAt).toBeLessThan(900); // started during the 1 s backoff
+  }, 20000);
+
+  // #1510 — the ladder's body read is BOUNDED. The sniffed response is the
+  // HELD one (#1487): an unbounded `clone().text()` on a body that never
+  // completes parks the endpoint's slot until the hold ceiling (30 min), and
+  // the request itself never returns. The mutant: the read back to
+  // `.clone().text()` ⇒ the ladder never returns ⇒ `settleWithin` reports
+  // "pending" and this pin goes red BY NAME, not as a hung file.
+  it("a 429 whose body never arrives: the ladder does not wait on the read — it retries and the slot comes back", async () => {
+    const transport = new AnthropicProviderTransport(provider, TEST_API_KEY, 1);
+    let calls = 0;
+    let upstream!: ReadableStreamDefaultController<Uint8Array>;
+    const never = new ReadableStream<Uint8Array>({
+      start(c) {
+        upstream = c;
+      },
+    });
+    const first = transport.enqueueRequest(async () => {
+      calls++;
+      if (calls === 1) return new Response(never, { status: 429 });
+      return new Response('{"ok":true}', { status: 200 });
+    });
+    // The read is bounded at 2 s; the ladder then reads that body as an
+    // unreadable one and retries.
+    const settled = await settleWithin(first, 10000);
+    expect(settled.status).toBe("fulfilled");
+    if (settled.status !== "fulfilled")
+      throw new Error("the ladder waited on a body that never arrives");
+    expect((settled.value as Response).status).toBe(200);
+    expect(calls).toBe(2); // the 429 and its retry
+    upstream.close(); // the discarded body ends — nothing is left pending
+  }, 20000);
+
+  // Same pin as OpenAIProviderTransport's: a fetch that rejected after taking
+  // its slot must not keep it — the pre-#1487 `run()` released in its `finally`.
+  // The mutant: no release on the throw ⇒ the only slot stays taken ⇒ the next
+  // request never starts and this times out.
+  it("a fetch that throws gives its slot back — the next request does not queue behind it", async () => {
+    const transport = new AnthropicProviderTransport(provider, TEST_API_KEY, 1);
+    let calls = 0;
+    const failed = transport.enqueueRequest(async () => {
+      calls++;
+      throw new Error("connection reset");
+    });
+    expect(await settleWithin(failed, 2000)).toEqual({
+      status: "rejected",
+      reason: new Error("connection reset"),
+    });
+    expect(calls).toBe(1);
+
+    const next = transport.enqueueRequest(async () => {
+      calls++;
+      return new Response('{"ok":true}', { status: 200 });
+    });
+    // `settleWithin`, not `await next`: a mutant that drops the release on the
+    // throw must fail this line BY NAME instead of suspending the whole file.
+    const settled = await settleWithin(next, 2000);
+    expect(settled.status).toBe("fulfilled");
+    if (settled.status !== "fulfilled") throw new Error("the slot was never released");
+    expect(calls).toBe(2);
+    expect(await (settled.value as Response).text()).toBe('{"ok":true}');
+  }, 5000);
+
+  it("#1487 (2): a declared cap the gate disables is announced NOT applied, and is not in force", async () => {
+    const lines: string[] = [];
+    const realLog = console.log;
+    const prev = process.env.CLAUDISH_LOCAL_QUEUE_ENABLED;
+    process.env.CLAUDISH_LOCAL_QUEUE_ENABLED = "0";
+    console.log = (...a: unknown[]) => void lines.push(a.join(" "));
+    try {
+      const transport = new AnthropicProviderTransport(provider, TEST_API_KEY, 1);
+      expect(lines.some((l) => /\] Concurrency: 1 declared, NOT applied/.test(l))).toBe(true);
+      expect(lines.some((l) => l.includes("CLAUDISH_LOCAL_QUEUE_ENABLED=0"))).toBe(true);
+
+      // No limiter was built: two open streams at once under a declared cap of 1.
+      const open = () =>
+        new ReadableStream<Uint8Array>({
+          start() {
+            /* open, never closed here */
+          },
+        });
+      const a = await transport.enqueueRequest(async () => new Response(open(), { status: 200 }));
+      const b = await transport.enqueueRequest(async () => new Response(open(), { status: 200 }));
+      expect(a.status).toBe(200);
+      expect(b.status).toBe(200);
+      void a.body?.cancel().catch(() => {});
+      void b.body?.cancel().catch(() => {});
+    } finally {
+      console.log = realLog;
+      if (prev === undefined) Reflect.deleteProperty(process.env, "CLAUDISH_LOCAL_QUEUE_ENABLED");
+      else process.env.CLAUDISH_LOCAL_QUEUE_ENABLED = prev;
+    }
+  });
+
+  it("#1487 (2): with the gate open the same cap IS in force", async () => {
+    const transport = new AnthropicProviderTransport(provider, TEST_API_KEY, 1);
+    let upstream!: ReadableStreamDefaultController<Uint8Array>;
+    const first = await transport.enqueueRequest(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              upstream = c;
+            },
+          }),
+          { status: 200 }
+        )
+    );
+    const reader = first.body!.getReader();
+    let secondStarted = false;
+    const second = transport.enqueueRequest(async () => {
+      secondStarted = true;
+      return new Response('{"ok":true}', { status: 200 });
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(secondStarted).toBe(false);
+    upstream.close();
+    while (!(await reader.read()).done) {
+      // drain
+    }
+    expect((await second).status).toBe(200);
+  }, 5000);
+
+  // The escape hatch: an explicit `0` restores the pre-#1487 release at the
+  // headers — the second request starts while the first body is still open.
+  it("CLAUDISH_CONCURRENCY_HOLD=0 gives the slot back at the headers", async () => {
+    const prev = process.env.CLAUDISH_CONCURRENCY_HOLD;
+    process.env.CLAUDISH_CONCURRENCY_HOLD = "0";
+    try {
+      const transport = new AnthropicProviderTransport(provider, TEST_API_KEY, 1);
+      const first = await transport.enqueueRequest(
+        async () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start() {
+                /* open, never closed here */
+              },
+            }),
+            { status: 200 }
+          )
+      );
+      let secondStarted = false;
+      const second = transport.enqueueRequest(async () => {
+        secondStarted = true;
+        return new Response('{"ok":true}', { status: 200 });
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      expect(secondStarted).toBe(true); // the first body is open and unread
+      expect((await second).status).toBe(200);
+      // The stream is still the upstream's: closing it is this test's cleanup.
+      await first.body!.cancel();
+    } finally {
+      if (prev === undefined) Reflect.deleteProperty(process.env, "CLAUDISH_CONCURRENCY_HOLD");
+      else process.env.CLAUDISH_CONCURRENCY_HOLD = prev;
+    }
+  }, 5000);
 });

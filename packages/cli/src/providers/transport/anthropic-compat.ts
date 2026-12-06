@@ -9,7 +9,13 @@
 import { credentials } from "../../auth/credentials/authority.js";
 import { terminalCredentialError } from "../../auth/credentials/credential-error.js";
 import { callAbortError, sleepUnlessAborted } from "../../handlers/shared/call-context.js";
-import { ConcurrencyLimiter } from "../../handlers/shared/concurrency-limiter.js";
+import {
+  ConcurrencyLimiter,
+  describeConcurrencyCap,
+  holdSlotForResponseBody,
+  releaseHeldSlot,
+  slotHoldDisabled,
+} from "../../handlers/shared/concurrency-limiter.js";
 import { LocalModelQueue } from "../../handlers/shared/local-queue.js";
 import type { RemoteProvider } from "../../handlers/shared/remote-provider-types.js";
 import { classifyConcurrencyRefusal } from "../../handlers/shared/step-skip.js";
@@ -18,6 +24,7 @@ import { getProviderByName } from "../provider-definitions.js";
 import { isTerminal429 } from "./openai.js";
 import type { DiscoveryOutcome } from "./probe-discovery.js";
 import { discoverProviderProbeModel } from "./provider-model-discovery.js";
+import { readLadderBody } from "./quota-wall.js";
 import type { ProviderTransport, StreamFormat } from "./types.js";
 
 export class AnthropicProviderTransport implements ProviderTransport {
@@ -30,6 +37,8 @@ export class AnthropicProviderTransport implements ProviderTransport {
   /** #641 — the endpoint's declared cap; 0 = unlimited, undefined = no cap. */
   private maxConcurrency?: number;
   private limiter?: ConcurrencyLimiter;
+  /** #1487 — false under `CLAUDISH_CONCURRENCY_HOLD=0`: the slot goes back at the headers. */
+  private holdForBody: boolean;
 
   constructor(provider: RemoteProvider, apiKey: string, maxConcurrency?: number) {
     this.provider = provider;
@@ -38,18 +47,18 @@ export class AnthropicProviderTransport implements ProviderTransport {
     this.name = provider.name;
     this.displayName = AnthropicProviderTransport.formatDisplayName(provider.name);
 
-    if (this.maxConcurrency !== undefined) {
-      log(
-        `[${this.displayName}] Concurrency: ${this.maxConcurrency === 0 ? "unlimited" : this.maxConcurrency}`
-      );
-    }
     // Per-instance cap (independent per endpoint — see ConcurrencyLimiter docs).
     // 0 = unlimited (no limiter). Gated by CLAUDISH_LOCAL_QUEUE_ENABLED.
-    const capped =
-      this.maxConcurrency !== undefined && this.maxConcurrency > 0 && LocalModelQueue.isEnabled();
+    // #1487 (2): the cap is announced only as applied — the banner is derived
+    // from whether a limiter was BUILT, never from the declared value alone.
+    const gateOpen = LocalModelQueue.isEnabled();
+    this.holdForBody = !slotHoldDisabled();
+    const capped = this.maxConcurrency !== undefined && this.maxConcurrency > 0 && gateOpen;
     if (capped) {
       this.limiter = new ConcurrencyLimiter(this.maxConcurrency!, this.displayName);
     }
+    const banner = describeConcurrencyCap(this.maxConcurrency, gateOpen, this.displayName);
+    if (banner) log(banner.line, banner.forceConsole);
   }
 
   getEndpoint(): string {
@@ -186,6 +195,11 @@ export class AnthropicProviderTransport implements ProviderTransport {
    *
    * Terminal 429s (billing/quota) skip the retry chain — see isTerminal429
    * in transport/openai.ts for the patterns matched.
+   *
+   * #1487 — "in flight" means to the END of the response body; the long text
+   * lives on OpenAIProviderTransport.enqueueRequest, this ladder copies the
+   * gate exactly so a drift between the two cannot hide behind the other's
+   * green test.
    */
   async enqueueRequest(
     fetchFn: () => Promise<Response>,
@@ -195,10 +209,25 @@ export class AnthropicProviderTransport implements ProviderTransport {
     // bound rides the FIRST admission only, so a StepBusyError can never be
     // charged after the backend already answered 429 on this request.
     let firstAdmission = true;
-    const gate = (fn: () => Promise<Response>): Promise<Response> => {
+    const gate = async (fn: () => Promise<Response>): Promise<Response> => {
       const budget = firstAdmission ? opts?.busyWaitMs : undefined;
       firstAdmission = false;
-      return this.limiter ? this.limiter.run(fn, budget) : fn();
+      if (!this.limiter) return fn();
+      // #1487 — the slot is held for the response BODY, not for the headers
+      // (see OpenAIProviderTransport for the full text).
+      const release = await this.limiter.acquire(budget);
+      let response: Response;
+      try {
+        response = await fn();
+      } catch (err) {
+        release();
+        throw err;
+      }
+      if (!this.holdForBody) {
+        release();
+        return response;
+      }
+      return holdSlotForResponseBody(response, release, this.displayName);
     };
 
     const maxRetries = 2;
@@ -208,10 +237,10 @@ export class AnthropicProviderTransport implements ProviderTransport {
       const response = await gate(fetchFn);
 
       if (response.status === 429 && attempt < maxRetries) {
-        const bodyText = await response
-          .clone()
-          .text()
-          .catch(() => "");
+        // The read is a CLONE and it is BOUNDED (#1510): this is the HELD
+        // response (#1487), so a read that waited on a body would park the
+        // endpoint's slot with it.
+        const bodyText = await readLadderBody(response, this.displayName);
         if (isTerminal429(bodyText)) {
           log(`[${this.displayName}] 429 is terminal (billing/quota), not retrying`);
           return response;
@@ -222,6 +251,11 @@ export class AnthropicProviderTransport implements ProviderTransport {
           log(`[${this.displayName}] 429 is a plan-concurrency refusal (code 1302), not retrying`);
           return response;
         }
+        // #1487 — discarded unread: nothing will ever read this body, so its
+        // slot goes back now rather than at the hold ceiling. A body that
+        // never arrives costs the read's deadline (2 s, #1510), never the
+        // ceiling (see OpenAIProviderTransport for the full text).
+        releaseHeldSlot(response);
         lastResponse = response;
         const retryAfter = response.headers.get("Retry-After");
         let delayMs: number;

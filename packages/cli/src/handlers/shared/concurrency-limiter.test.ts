@@ -1,5 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { ConcurrencyLimiter, StepBusyError } from "./concurrency-limiter.js";
+import { settleWithin } from "../../test-support/settle-within.js";
+import {
+  ConcurrencyLimiter,
+  StepBusyError,
+  describeConcurrencyCap,
+  holdSlotForResponseBody,
+  releaseHeldSlot,
+  setSlotHoldCeilingForTests,
+  slotHoldDisabled,
+} from "./concurrency-limiter.js";
 
 /**
  * ConcurrencyLimiter — per-instance async semaphore for remote transports.
@@ -81,7 +90,13 @@ describe("ConcurrencyLimiter", () => {
     const first = limiter.run(async () => {
       throw new Error("boom");
     });
-    await expect(first).rejects.toThrow("boom");
+    // `settleWithin`, not `expect(first).rejects`: under a mutant that leaves
+    // `first` pending this line goes red by name instead of suspending the run
+    // (the helper's comment has the measurement).
+    expect(await settleWithin(first, 1000)).toEqual({
+      status: "rejected",
+      reason: new Error("boom"),
+    });
 
     // Slot must have been released despite the throw.
     await limiter.run(async () => {
@@ -105,7 +120,11 @@ describe("ConcurrencyLimiter", () => {
     await new Promise((r) => setTimeout(r, 5)); // holder has the slot
 
     const t0 = Date.now();
-    await expect(limiter.run(async () => "never", 50)).rejects.toBeInstanceOf(StepBusyError);
+    const outcome = await settleWithin(
+      limiter.run(async () => "never", 50),
+      1000
+    );
+    expect(outcome).toEqual({ status: "rejected", reason: expect.any(StepBusyError) });
     expect(Date.now() - t0).toBeGreaterThanOrEqual(45); // it really waited
     releaseHolder();
     await holder;
@@ -125,7 +144,11 @@ describe("ConcurrencyLimiter", () => {
     // The abandoned waiter's resolver must be GONE from the queue: a freed
     // slot that wakes it would decrement `active` for a waiter that never
     // increments — the slot disappears for every later task.
-    await expect(limiter.run(async () => "x", 20)).rejects.toBeInstanceOf(StepBusyError);
+    const outcome = await settleWithin(
+      limiter.run(async () => "x", 20),
+      1000
+    );
+    expect(outcome).toEqual({ status: "rejected", reason: expect.any(StepBusyError) });
     releaseHolder();
     await holder;
 
@@ -231,5 +254,324 @@ describe("ConcurrencyLimiter", () => {
     await holder;
     expect(limiter.activeCount).toBe(0);
     expect(limiter.queuedCount).toBe(0);
+  });
+});
+
+// ── #1487: the slot covers the response BODY, not the headers ───────────────
+//
+// `fetch` settles when the headers arrive. `limiter.run(fetch)` gave the slot
+// back at that moment, and the SSE body was streamed outside it — on a backend
+// that answers headers on admission, a cap of N bounded admissions per header
+// round-trip, not the concurrent generations. These pins hold the three ends
+// of a held body (last read, error, cancel), the single release, and the two
+// abandonments this proxy actually performs on a held body: a non-ok probe
+// that reads a CLONE and leaves the original, and a rate-limit peek that
+// cancels both branches of a tee. A slot either abandonment left taken would
+// park every later request to the endpoint in the unbounded FIFO.
+describe("ConcurrencyLimiter.acquire (#1487)", () => {
+  test("hands out an idempotent release: a double release frees no slot", async () => {
+    const limiter = new ConcurrencyLimiter(1, "acquire");
+    const first = await limiter.acquire();
+    expect(limiter.activeCount).toBe(1);
+
+    let secondGranted = false;
+    const secondP = limiter.acquire().then((r) => {
+      secondGranted = true;
+      return r;
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(secondGranted).toBe(false); // the only slot is taken
+
+    first();
+    first(); // a second call — by a ceiling firing after a read, or a discard after an end
+    const second = await secondP;
+    expect(limiter.activeCount).toBe(1); // the SECOND holder's slot: `first` freed exactly one
+    expect(limiter.queuedCount).toBe(0);
+    second();
+    expect(limiter.activeCount).toBe(0);
+  });
+
+  test("keeps #431's budget: an expired bounded wait rejects with StepBusyError", async () => {
+    const limiter = new ConcurrencyLimiter(1, "acquire-busy");
+    const release = await limiter.acquire();
+    try {
+      expect(await settleWithin(limiter.acquire(20), 1000)).toEqual({
+        status: "rejected",
+        reason: expect.any(StepBusyError),
+      });
+    } finally {
+      release();
+    }
+    // The abandoned waiter is gone from the queue: the freed slot is the next task's.
+    await limiter.run(async () => {}, 20);
+    expect(limiter.activeCount).toBe(0);
+  });
+});
+
+/** A body whose chunks, end and failure the test drives by hand. */
+function openBody() {
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({
+    start(c) {
+      controller = c;
+    },
+  });
+  const encoder = new TextEncoder();
+  return {
+    body,
+    push: (text: string) => controller.enqueue(encoder.encode(text)),
+    close: () => controller.close(),
+    fail: (err: unknown) => controller.error(err),
+  };
+}
+
+const decode = (chunk: Uint8Array | undefined) => new TextDecoder().decode(chunk);
+
+describe("holdSlotForResponseBody (#1487)", () => {
+  test("the slot stays taken through the last read, and frees on it", async () => {
+    const limiter = new ConcurrencyLimiter(1, "body");
+    const release = await limiter.acquire();
+    const up = openBody();
+    const held = holdSlotForResponseBody(new Response(up.body, { status: 200 }), release, "body");
+
+    const reader = held.body!.getReader();
+    up.push("first frame\n");
+    expect(decode((await reader.read()).value)).toBe("first frame\n");
+    // Headers arrived AND a chunk was read: the generation is still running.
+    await new Promise((r) => setTimeout(r, 20));
+    expect(limiter.activeCount).toBe(1);
+
+    up.push("last frame\n");
+    up.close();
+    expect(decode((await reader.read()).value)).toBe("last frame\n");
+    expect(limiter.activeCount).toBe(1); // one chunk short of the end
+    expect((await reader.read()).done).toBe(true);
+    expect(limiter.activeCount).toBe(0); // the last read
+  });
+
+  test("the held response is the upstream's: status, headers and bytes unchanged", async () => {
+    const limiter = new ConcurrencyLimiter(1, "same");
+    const release = await limiter.acquire();
+    const up = openBody();
+    const held = holdSlotForResponseBody(
+      new Response(up.body, {
+        status: 200,
+        headers: { "content-type": "text/event-stream", "x-up": "1" },
+      }),
+      release,
+      "same"
+    );
+    expect(held.status).toBe(200);
+    expect(held.headers.get("content-type")).toBe("text/event-stream");
+    expect(held.headers.get("x-up")).toBe("1");
+    up.push("data: a\n\ndata: b\n\n");
+    up.close();
+    expect(await held.text()).toBe("data: a\n\ndata: b\n\n");
+    expect(limiter.activeCount).toBe(0);
+  });
+
+  test("a read error releases the slot and reaches the consumer unchanged", async () => {
+    const limiter = new ConcurrencyLimiter(1, "error");
+    const release = await limiter.acquire();
+    const up = openBody();
+    const held = holdSlotForResponseBody(new Response(up.body), release, "error");
+    const reader = held.body!.getReader();
+    up.fail(new Error("socket died"));
+
+    // A mutant that swallows the error leaves this read pending: the red is
+    // then `status: "pending"`, by this test's name.
+    expect(await settleWithin(reader.read(), 1000)).toEqual({
+      status: "rejected",
+      reason: new Error("socket died"),
+    });
+    expect(limiter.activeCount).toBe(0);
+  });
+
+  test("a cancel releases the slot and reaches the upstream body", async () => {
+    const limiter = new ConcurrencyLimiter(1, "cancel");
+    const release = await limiter.acquire();
+    const cancelled: unknown[] = [];
+    // One underlying source: `start` and `cancel` are its two callbacks. (The
+    // constructor's SECOND argument is a queuing strategy — a `cancel` there is
+    // never registered, which is how this pin first read a clean `[]`.)
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new Uint8Array([1]));
+      },
+      cancel(reason: unknown) {
+        cancelled.push(reason ?? "no reason");
+      },
+    });
+    const held = holdSlotForResponseBody(new Response(body), release, "cancel");
+    await held.body!.getReader().cancel("client left");
+
+    expect(limiter.activeCount).toBe(0);
+    expect(cancelled).toEqual(["client left"]); // the upstream generation is stopped, not left running
+  });
+
+  test("releases exactly once: an ended body, then an explicit release, frees one slot", async () => {
+    const limiter = new ConcurrencyLimiter(1, "once");
+    let releaseCalls = 0;
+    const release = await limiter.acquire();
+    const up = openBody();
+    const held = holdSlotForResponseBody(
+      new Response(up.body),
+      () => {
+        releaseCalls++;
+        release();
+      },
+      "once"
+    );
+    up.push("x");
+    up.close();
+    await held.text();
+    expect(releaseCalls).toBe(1);
+    releaseHeldSlot(held); // the ladder's discard, arriving after the fact
+    expect(releaseCalls).toBe(1);
+    expect(limiter.activeCount).toBe(0);
+  });
+
+  test("a response without a body releases its slot before it is returned", async () => {
+    const limiter = new ConcurrencyLimiter(1, "no-body");
+    const release = await limiter.acquire();
+    const held = holdSlotForResponseBody(new Response(null, { status: 204 }), release, "no-body");
+    expect(held.status).toBe(204);
+    expect(limiter.activeCount).toBe(0);
+  });
+
+  test("an explicit release frees a discarded body nobody will read", async () => {
+    const limiter = new ConcurrencyLimiter(1, "discard");
+    const release = await limiter.acquire();
+    const up = openBody();
+    const held = holdSlotForResponseBody(
+      new Response(up.body, { status: 429 }),
+      release,
+      "discard"
+    );
+
+    // The 429 ladder's case: a body that never arrives is never read.
+    let waiterRan = false;
+    const waiter = limiter.run(async () => {
+      waiterRan = true;
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(waiterRan).toBe(false);
+
+    releaseHeldSlot(held);
+    // `settleWithin`, not `await waiter`: if the explicit release stops working
+    // — the L6 mutant (the held response is not registered, so
+    // `releaseHeldSlot` is a no-op) — the waiter never runs. Bounded, that is a
+    // red NAMED by this pin; unbounded, the file never finishes and the
+    // failure is a CI timeout nobody can read (review of ai-01 on #1510).
+    const settled = await settleWithin(waiter, 2000);
+    expect(settled.status).toBe("fulfilled");
+    if (settled.status !== "fulfilled")
+      throw new Error("the explicit release did not free the slot");
+    expect(waiterRan).toBe(true);
+    expect(limiter.activeCount).toBe(0);
+  });
+
+  // The handler's non-ok probe reads `response.clone()` and may then replace
+  // the response without reading the original (patient backoff, policy retry,
+  // 401 re-auth). The clone is a tee: reading ONE branch to its end must drain
+  // the held source — a tee that stalled behind the unread branch would leak
+  // every non-ok response's slot to the ceiling.
+  test("a clone read to its end releases the slot; the original stays readable", async () => {
+    const limiter = new ConcurrencyLimiter(1, "clone");
+    const release = await limiter.acquire();
+    const up = openBody();
+    up.push('{"error":"rate limited"}');
+    up.close();
+    const held = holdSlotForResponseBody(new Response(up.body, { status: 429 }), release, "clone");
+
+    expect(await held.clone().text()).toBe('{"error":"rate limited"}');
+    expect(limiter.activeCount).toBe(0);
+    expect(await held.text()).toBe('{"error":"rate limited"}'); // the error path still has its body
+  });
+
+  // `peekStreamStart` tees's the body, sniffs one branch, and on a rate limit
+  // cancels BOTH — the tee cancels its source only once every branch is gone.
+  test("both branches of a tee cancelled release the slot; one does not", async () => {
+    const limiter = new ConcurrencyLimiter(1, "tee");
+    const release = await limiter.acquire();
+    const up = openBody();
+    up.push("event: error\n");
+    const held = holdSlotForResponseBody(new Response(up.body), release, "tee");
+    const [sniff, full] = held.body!.tee();
+
+    // A tee hands the source its cancel only once EVERY branch is gone, so the
+    // first branch's promise settles with the second's — awaiting it here would
+    // wait on the very assertion the next line makes.
+    const sniffCancelled = sniff.cancel();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(limiter.activeCount).toBe(1); // the full-stream branch may still be handed downstream
+    await full.cancel();
+    await sniffCancelled;
+    expect(limiter.activeCount).toBe(0);
+  });
+
+  test("the ceiling releases a slot nobody reads, and the body stays readable", async () => {
+    const limiter = new ConcurrencyLimiter(1, "ceiling");
+    const release = await limiter.acquire();
+    setSlotHoldCeilingForTests(20);
+    const lines: string[] = [];
+    const realLog = console.log;
+    console.log = (...a: unknown[]) => void lines.push(a.join(" "));
+    try {
+      const up = openBody();
+      const held = holdSlotForResponseBody(new Response(up.body), release, "ceiling");
+      await new Promise((r) => setTimeout(r, 60));
+      expect(limiter.activeCount).toBe(0);
+      const ceilingLines = lines.filter((l) => l.includes("[Concurrency] ceiling:"));
+      expect(ceilingLines.some((l) => l.includes("(#1487)"))).toBe(true);
+
+      up.push("still open\n");
+      up.close();
+      expect(await held.text()).toBe("still open\n"); // confined, not severed
+    } finally {
+      console.log = realLog;
+      setSlotHoldCeilingForTests(null);
+    }
+  });
+});
+
+describe("describeConcurrencyCap (#1487 (2))", () => {
+  test("says nothing when no cap is declared", () => {
+    expect(describeConcurrencyCap(undefined, true, "GLM")).toBeNull();
+    expect(describeConcurrencyCap(undefined, false, "GLM")).toBeNull();
+  });
+
+  test("announces the cap exactly as before when a limiter is built", () => {
+    expect(describeConcurrencyCap(6, true, "GLM")).toEqual({
+      line: "[GLM] Concurrency: 6",
+      forceConsole: false,
+    });
+  });
+
+  test("a declared cap the gate disables gets its own, forced line — never the applied one", () => {
+    const banner = describeConcurrencyCap(6, false, "GLM");
+    expect(banner?.forceConsole).toBe(true);
+    expect(banner?.line).toContain("[GLM] Concurrency: 6 declared, NOT applied");
+    expect(banner?.line).toContain("CLAUDISH_LOCAL_QUEUE_ENABLED=0");
+    expect(banner?.line).not.toMatch(/\] Concurrency: 6$/); // the pre-#1487 line read as enforced
+  });
+
+  test("an explicit 0 stays 'unlimited' — a declared value, truthfully announced", () => {
+    expect(describeConcurrencyCap(0, true, "GLM")).toEqual({
+      line: "[GLM] Concurrency: unlimited",
+      forceConsole: false,
+    });
+    expect(describeConcurrencyCap(0, false, "GLM")?.line).toBe("[GLM] Concurrency: unlimited");
+  });
+});
+
+describe("slotHoldDisabled (#1487 kill switch)", () => {
+  test("only an explicit 0 disarms the hold — unset, empty and any other value keep it", () => {
+    expect(slotHoldDisabled({})).toBe(false);
+    expect(slotHoldDisabled({ CLAUDISH_CONCURRENCY_HOLD: "" })).toBe(false);
+    expect(slotHoldDisabled({ CLAUDISH_CONCURRENCY_HOLD: "1" })).toBe(false);
+    expect(slotHoldDisabled({ CLAUDISH_CONCURRENCY_HOLD: "false" })).toBe(false);
+    expect(slotHoldDisabled({ CLAUDISH_CONCURRENCY_HOLD: "0" })).toBe(true);
+    expect(slotHoldDisabled({ CLAUDISH_CONCURRENCY_HOLD: " 0 " })).toBe(true);
   });
 });

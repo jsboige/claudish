@@ -91,6 +91,39 @@ export async function readBodyWithDeadline(
 }
 
 /**
+ * The 429 ladders' ONE body read, bounded.
+ *
+ * #1487 holds the endpoint's slot until the response body ends, and the ladder
+ * sniffs that HELD response before it decides to discard it. An unbounded
+ * `clone().text()` on a body that never completes therefore parks the slot
+ * until the hold ceiling — 30 minutes, for every later request to that
+ * endpoint. Before #1487 the same read hung the request alone.
+ *
+ * Returns "" when the body does not arrive within `BODY_READ_DEADLINE_MS` or
+ * cannot be read: the ladder then retries, which is what it always did with a
+ * body it could not read. The difference is that it no longer WAITS. One read
+ * feeds both classifiers here (`isTerminal429` and
+ * `classifyConcurrencyRefusal`); main reads twice, through `isQuotaWall` and
+ * `isConcurrencyRefusalResponse`.
+ */
+export async function readLadderBody(response: Response, displayName: string): Promise<string> {
+  try {
+    const body = await readBodyWithDeadline(response.clone(), BODY_READ_DEADLINE_MS);
+    if (body === null) {
+      log(
+        `[${displayName}] 429 body did not arrive within ${BODY_READ_DEADLINE_MS}ms — ` +
+          "reading it as a burst and retrying, rather than holding the endpoint's slot for it"
+      );
+      return "";
+    }
+    return body;
+  } catch {
+    // Unreadable (already consumed, stream error, …). Retry as before.
+    return "";
+  }
+}
+
+/**
  * True when this response is a wall worth giving up on immediately.
  *
  * `clone()` is required: the caller still returns this Response to its own
