@@ -43,6 +43,27 @@ fired by construction: the roster lists it as `fired`, never as `armed`. An
 arming that cannot be dated, or whose expression cannot be read, is never
 retired on a guess: it stays `armed`, its fire time unknown.
 
+THE CLOCK OF AN EXPRESSION (found 2026-12-06 in this very reader)
+------------------------------------------------------------------------
+A cron expression names minutes on the clock of the seat that armed it:
+Claude Code reads one in the user's local time zone (its `CronCreate`
+contract), and a seat at UTC+1 fired `23 */2 * * *` at 19:53Z, 21:53Z and
+23:53Z -- even LOCAL hours. This reader had every expression as UTC: a
+one-shot armed for 13:27 local was dated 13:27Z where it fires at 12:27Z,
+and retired an hour late; on a seat west of UTC it would have retired a
+one-shot BEFORE it fired. The expression is now read on the seat's clock
+-- this host's by default, `--tz OFFSET` for a corpus copied from another
+seat -- and the fire time is printed in UTC. Inside a daylight-saving
+transition hour the answer can be one hour off.
+
+The 30 minutes the same seat measured on a RECURRING job are the
+scheduler's own shift, not the reader's: this build's CronCreate contract
+delays a recurring job by a fixed per-job offset ("up to 50% of its period
+late, max 30 min"; `23 */2` fired at :53 on six fires) and moves a one-shot
+only when it is named :00 or :30 ("up to 90 s early"). So a one-shot's
+fire time is the expression's own within 90 s, and the reader retires it
+at most 90 s after its real fire.
+
 GROUPS, INSIDE ONE WINDOW (#1485)
 ---------------------------------
 The anomaly is one EXPRESSION armed more than once in one workspace by armed
@@ -227,14 +248,36 @@ def _field_values(field, low, high, names=None):
     return sorted(values) or None
 
 
-def _next_match(expression, after):
+def _host_zone(wall):
+    """This host's clock at a wall time: the offset the OS gives it there."""
+    return wall.astimezone().tzinfo
+
+
+def _to_wall(moment, zone):
+    """The same instant, read on the clock `zone` names (None: this host's)."""
+    wall = moment.astimezone(zone or _host_zone(moment))
+    return wall.replace(tzinfo=None)
+
+
+def _from_wall(wall, zone):
+    """The instant a wall-clock time names on the clock `zone` (None: host's)."""
+    return wall.replace(tzinfo=zone or _host_zone(wall)).astimezone(timezone.utc)
+
+
+def _next_match(expression, after, zone=None):
     """The first minute a 5-field cron expression names strictly after `after`.
 
-    `after` is a datetime; the answer is the same, to the minute, in UTC.
+    `after` is a datetime; the answer is the same instant, in UTC. The
+    expression is read on the clock `zone` names -- None is this host's
+    clock -- because that is the clock a cron is armed on: Claude Code
+    reads an expression in the seat's local time zone (measured
+    2026-12-06 on one seat at UTC+1: `23 */2 * * *` fired at 19:53Z,
+    21:53Z, 23:53Z -- even LOCAL hours). Read as UTC instead, a one-shot
+    armed for 13:27 local was dated 13:27Z where it fires at 12:27Z.
     None when the expression cannot be read, when `after` is undated, or
-    when no match exists inside the horizon. Standard cron: the day of month
-    and the day of week both restricted means EITHER of them, and 0 and 7
-    are both Sunday.
+    when no match exists inside the horizon. Standard cron: the day of
+    month and the day of week both restricted means EITHER of them, and
+    0 and 7 are both Sunday.
     """
     if not isinstance(expression, str) or after is None:
         return None
@@ -251,7 +294,8 @@ def _next_match(expression, after):
     weekdays = {value % 7 for value in weekdays}
     either_day = fields[2] != "*" and fields[4] != "*"
     clock = sorted(hour * 60 + minute for hour in hours for minute in minutes)
-    day = after.date()
+    after_wall = _to_wall(after, zone)
+    day = after_wall.date()
     for _ in range(_MATCH_HORIZON_DAYS):
         if day.month in months:
             on_month_day = day.day in days
@@ -260,10 +304,9 @@ def _next_match(expression, after):
                     else (on_month_day and on_weekday)):
                 for tick in clock:
                     when = datetime(day.year, day.month, day.day,
-                                    tick // 60, tick % 60,
-                                    tzinfo=timezone.utc)
-                    if when > after:
-                        return when
+                                    tick // 60, tick % 60)
+                    if when > after_wall:
+                        return _from_wall(when, zone)
         day += timedelta(days=1)
     return None
 
@@ -417,7 +460,7 @@ def _last_event(events):
     return last
 
 
-def _summarize(state, as_of, window_hours):
+def _summarize(state, as_of, window_hours, zone=None):
     """Fold one workspace's events into the roster sections."""
     armed = []
     fired = []
@@ -434,7 +477,7 @@ def _summarize(state, as_of, window_hours):
             # the instant the roster is read at, it is gone by construction.
             # An undated arming or an unreadable expression keeps it ARMED:
             # the reader never retires a cron on a guess.
-            due = _next_match(last["expression"], last["dt"])
+            due = _next_match(last["expression"], last["dt"], zone)
             if due is not None and as_of is not None and due < as_of:
                 fired.append({
                     "id": cron_id,
@@ -603,7 +646,8 @@ def discover(paths, projects_dir=None):
     return unique, errors
 
 
-def collect(paths, projects_dir=None, as_of=None, window_hours=48):
+def collect(paths, projects_dir=None, as_of=None, window_hours=48,
+            zone=None):
     """Read every transcript; returns (report by workspace, input errors)."""
     files, errors = discover(paths, projects_dir)
     workspaces = {}
@@ -620,7 +664,8 @@ def collect(paths, projects_dir=None, as_of=None, window_hours=48):
             _walk_transcript(path, session, state, counter)
         except OSError as exc:
             errors.append("cannot read transcript %s: %s" % (path, exc))
-    report = {label: _summarize(workspaces[label], as_of, window_hours)
+    report = {label: _summarize(workspaces[label], as_of, window_hours,
+                                zone)
               for label in sorted(workspaces)}
     return report, errors
 
@@ -630,7 +675,7 @@ def _anomalies(report):
     return sum(len(ws["groups"]) for ws in report.values())
 
 
-def render_text(report, as_of_text, window_hours):
+def render_text(report, as_of_text, window_hours, clock_text="host"):
     lines = []
     lines.append(
         "lane cron roster -- %d workspace(s), %d transcript(s), %d armed "
@@ -643,6 +688,9 @@ def render_text(report, as_of_text, window_hours):
     lines.append(
         "as of %s -- armed means armed and not cancelled, never alive: "
         "CronList in the carrying session decides" % as_of_text)
+    lines.append(
+        "clock: %s -- a cron expression is read on the clock of the seat "
+        "that armed it; fire times are printed in UTC" % clock_text)
     lines.append(
         "window: %s -- a GROUP is one expression armed more than once inside "
         "it" % ("none, the whole journal is grouped (--window 0)"
@@ -718,9 +766,10 @@ def render_text(report, as_of_text, window_hours):
     return "\n".join(lines)
 
 
-def render_json(report, as_of_text, window_hours):
+def render_json(report, as_of_text, window_hours, clock_text="host"):
     return json.dumps({
         "as_of": as_of_text,
+        "clock": clock_text,
         "window_hours": (int(window_hours)
                          if window_hours == int(window_hours)
                          else window_hours),
@@ -737,6 +786,49 @@ def _hours(text):
     except ValueError:
         return None
     return hours if math.isfinite(hours) and hours >= 0 else None
+
+
+_OFFSET = re.compile(r"^(Z|[+-]\d{2}(?::?\d{2})?)$")
+
+
+def _parse_zone(text):
+    """`--tz`'s value as a fixed-offset clock: `Z`, `+HH`, `+HH:MM`, `-HHMM`.
+
+    A corpus copied from another seat is read on THAT seat's clock; a
+    zone with daylight-saving time is given as its offset at the dates
+    read. None when the text is not one.
+    """
+    clean = _clean(text, 16)
+    if not clean or not _OFFSET.match(clean):
+        return None
+    if clean == "Z":
+        return timezone.utc
+    sign = -1 if clean[0] == "-" else 1
+    digits = clean[1:].replace(":", "")
+    try:
+        return timezone(sign * timedelta(hours=int(digits[:2]),
+                                         minutes=int(digits[2:] or 0)))
+    except ValueError:
+        return None
+
+
+def _offset_text(delta):
+    """A UTC offset as `+HH:MM`; `?` when the clock cannot be read."""
+    if delta is None:
+        return "?"
+    minutes = int(delta.total_seconds()) // 60
+    return "%s%02d:%02d" % ("-" if minutes < 0 else "+",
+                            abs(minutes) // 60, abs(minutes) % 60)
+
+
+def _clock_text(zone, as_of):
+    """What the header prints for the clock the expressions were read on."""
+    if zone is None:
+        return "this host's (%s)" % _offset_text(
+            as_of.astimezone().utcoffset())
+    if zone == timezone.utc:
+        return "Z (--tz)"
+    return _offset_text(zone.utcoffset(None)) + " (--tz)"
 
 
 def main(argv=None):
@@ -761,6 +853,12 @@ def main(argv=None):
              "hours before --as-of (default 48, the #1479 window; 0 = the "
              "whole journal)")
     parser.add_argument(
+        "--tz", metavar="OFFSET",
+        help="the clock the cron expressions were armed on: Z, +HH, +HH:MM "
+             "or -HHMM (default: this host's clock). Claude Code reads a "
+             "cron in the seat's local time zone; pass the seat's offset "
+             "for a corpus copied from another seat")
+    parser.add_argument(
         "--json", action="store_true",
         help="machine-readable output instead of the text roster")
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
@@ -781,15 +879,22 @@ def main(argv=None):
         print("lane-cron-roster: --window is not a number of hours >= 0: %s"
               % (_clean(args.window, 40) or ""), file=sys.stderr)
         return 2
+    zone = _parse_zone(args.tz)
+    if args.tz is not None and zone is None:
+        print("lane-cron-roster: --tz is not a UTC offset (Z, +HH, +HH:MM, "
+              "-HHMM): %s" % (_clean(args.tz, 40) or ""), file=sys.stderr)
+        return 2
     report, errors = collect(args.paths, args.projects_dir, as_of,
-                             window_hours)
+                             window_hours, zone)
     if errors:
         for message in errors:
             print("lane-cron-roster: %s" % message, file=sys.stderr)
         return 2
     as_of_text = as_of.strftime("%Y-%m-%dT%H:%M:%SZ")
-    print(render_json(report, as_of_text, window_hours) if args.json
-          else render_text(report, as_of_text, window_hours))
+    clock_text = _clock_text(zone, as_of)
+    print(render_json(report, as_of_text, window_hours, clock_text)
+          if args.json
+          else render_text(report, as_of_text, window_hours, clock_text))
     return 1 if _anomalies(report) else 0
 
 

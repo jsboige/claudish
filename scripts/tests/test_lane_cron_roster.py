@@ -23,6 +23,10 @@ applied to a COPY of the reader:
   * THE GROUP WINDOW (E, L, #1485). Same-expression armings older than the
     window before `--as-of` are history, in no group. Mutant E ignores the
     window; mutant L anchors it on the workspace's newest arming again.
+  * THE CLOCK OF AN EXPRESSION (M, N, #1498). An expression names minutes
+    on the clock of the seat that armed it: `--tz` pins fixed clocks, one
+    pin reads this host's. Mutant M reads a wall time as UTC; mutant N
+    projects the instant on UTC's wall.
   * EXIT 1 IS FOR WHAT TO ACT ON (F, #1485). Sessions without a cron are
     information. Mutant F counts them again.
   * ARMED IS THE WORD (G, #1485). No `live` in the roster: the section is
@@ -151,15 +155,18 @@ def _write(path, lines):
 AS_OF = "2026-12-05T12:00:00Z"
 
 
-def _run(args, as_of=AS_OF):
-    extra = ["--as-of", as_of] if as_of else []
+def _run(args, as_of=AS_OF, tz="Z"):
+    # Every pin names its clock (`Z`) except the one whose subject is the
+    # host's own: a hand-computed fire time must not depend on the seat.
+    extra = (["--as-of", as_of] if as_of else []) + (
+        ["--tz", tz] if tz else [])
     return subprocess.run(
         [sys.executable, "-I", str(_TARGET)] + extra + [str(a) for a in args],
         capture_output=True, encoding="utf-8", errors="replace")
 
 
-def _json(args, as_of=AS_OF):
-    done = _run(list(args) + ["--json"], as_of=as_of)
+def _json(args, as_of=AS_OF, tz="Z"):
+    done = _run(list(args) + ["--json"], as_of=as_of, tz=tz)
     assert done.returncode in (0, 1), (done.returncode, done.stderr)
     try:
         data = json.loads(done.stdout)
@@ -717,6 +724,132 @@ def _pin_fire_time_follows_the_expression(root):
         assert fired["ff%06d" % index] == due_at, (expression, armed_at, fired)
 
 
+def _pin_expression_is_read_on_the_given_clock(root):
+    projects = pathlib.Path(root) / "projects"
+    # Armed on 31/12 at 12:00Z. The fire times below are read off a calendar
+    # in each clock, by hand; the reader must land on the same instant.
+    _write(projects / "lane-a" / "s-1.jsonl",
+           # 09:00 at -05:00 on 01/01 is 14:00Z the same day.
+           _arm("call_1", "c1000001", "0 9 1 1 *",
+                "2025-12-31T12:00:00Z", recurring=False)
+           # 23:30 at -05:00 on 31/12 is 04:30Z on 01/01: the date moves.
+           + _arm("call_2", "c1000002", "30 23 31 12 *",
+                  "2025-12-31T12:00:00Z", recurring=False))
+    # The row measured on a seat at UTC+1 (2026-12-06): armed for 13:27
+    # local, a one-shot fires at 12:27Z -- never at 13:27Z, where a UTC
+    # reading of the expression has it.
+    _write(projects / "lane-b" / "s-2.jsonl",
+           _arm("call_3", "c1000003", "27 13 3 12 *",
+                "2026-12-03T09:41:49Z", recurring=False))
+
+    done, data = _json([projects / "lane-a"],
+                       as_of="2026-01-01T04:00:00Z", tz="-05:00")
+    ws = _workspace(data, "lane-a")
+    assert {c["id"]: c["due_at"] for c in ws["armed"]} == {
+        "c1000001": "2026-01-01T14:00:00Z",
+        "c1000002": "2026-01-01T04:30:00Z"}, ws["armed"]
+    assert ws["fired"] == [], ws["fired"]
+    done, data = _json([projects / "lane-a"],
+                       as_of="2026-01-01T14:30:00Z", tz="-05:00")
+    ws = _workspace(data, "lane-a")
+    assert ws["armed"] == [], ws["armed"]
+    assert [c["id"] for c in ws["fired"]] == ["c1000002", "c1000001"], ws["fired"]
+    assert data["clock"] == "-05:00 (--tz)", data
+
+    # The arming instant is projected on the seat's clock too: armed at
+    # 12:30Z (07:30 at -05:00 on 01/01), 09:00 that day is still ahead.
+    _write(projects / "lane-c" / "s-3.jsonl",
+           _arm("call_4", "c1000004", "0 9 1 1 *",
+                "2026-01-01T12:30:00Z", recurring=False))
+    done, data = _json([projects / "lane-c"],
+                       as_of="2026-01-01T13:30:00Z", tz="-05:00")
+    ws = _workspace(data, "lane-c")
+    assert [c["id"] for c in ws["armed"]] == ["c1000004"], ws["armed"]
+    assert ws["armed"][0]["due_at"] == "2026-01-01T14:00:00Z", ws["armed"]
+    done, data = _json([projects / "lane-c"],
+                       as_of="2026-01-01T14:30:00Z", tz="-05:00")
+    assert [c["id"] for c in _workspace(data, "lane-c")["fired"]] == [
+        "c1000004"], data
+
+    # Half an hour either side of 12:27Z on the seat at UTC+1.
+    done, data = _json([projects / "lane-b"],
+                       as_of="2026-12-03T12:00:00Z", tz="+01:00")
+    ws = _workspace(data, "lane-b")
+    assert [c["id"] for c in ws["armed"]] == ["c1000003"], ws["armed"]
+    assert ws["armed"][0]["due_at"] == "2026-12-03T12:27:00Z", ws["armed"]
+    assert ws["fired"] == [], ws["fired"]
+    done, data = _json([projects / "lane-b"],
+                       as_of="2026-12-03T12:30:00Z", tz="+01:00")
+    ws = _workspace(data, "lane-b")
+    assert [c["id"] for c in ws["fired"]] == ["c1000003"], ws
+    assert ws["fired"][0]["due_at"] == "2026-12-03T12:27:00Z", ws["fired"]
+    # The header names the clock: a fire time printed without its clock is
+    # how the defect hid.
+    assert data["clock"] == "+01:00 (--tz)", data
+    text = _run([projects / "lane-b"], as_of="2026-12-03T12:00:00Z", tz="+01:00")
+    assert "clock: +01:00 (--tz)" in text.stdout, text.stdout
+    assert "(one-shot, due 2026-12-03T12:27:00Z)" in text.stdout, text.stdout
+
+
+def _pin_default_clock_is_this_hosts(root):
+    # Without --tz the expressions are read on THIS host's clock -- the
+    # default every seat runs. The fixture is built on the host's own wall
+    # time, so the pin is green on any seat; on a seat that is not on UTC it
+    # is what kills a reader that reads every clock as UTC (a UTC host sees
+    # no difference: the given-clock pin kills it there).
+    def iso(moment):
+        return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    as_of = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+    due_wall = (as_of + timedelta(hours=1)).astimezone().replace(tzinfo=None)
+    expression = "%d %d %d %d *" % (
+        due_wall.minute, due_wall.hour, due_wall.day, due_wall.month)
+    expected = iso(due_wall.astimezone(timezone.utc))
+    offset = as_of.astimezone().strftime("%z")
+    projects = pathlib.Path(root) / "projects"
+    _write(projects / "lane-a" / "s-1.jsonl",
+           _arm("call_1", "c2000001", expression, "2026-12-05T09:00:00Z",
+                recurring=False))
+
+    done, data = _json(["--projects-dir", projects], tz=None)
+    ws = _workspace(data)
+    assert [c["id"] for c in ws["armed"]] == ["c2000001"], (expression, ws)
+    assert ws["armed"][0]["due_at"] == expected, (expression, ws["armed"])
+    assert data["clock"] == "this host's (%s:%s)" % (offset[:3], offset[3:]), data
+    # Half an hour before that instant it is armed; half an hour after, it
+    # has fired -- on this host's clock.
+    due_at = datetime.fromisoformat(expected.replace("Z", "+00:00"))
+    done, data = _json(["--projects-dir", projects],
+                       as_of=iso(due_at - timedelta(minutes=30)), tz=None)
+    assert [c["id"] for c in _workspace(data)["armed"]] == ["c2000001"], data
+    done, data = _json(["--projects-dir", projects],
+                       as_of=iso(due_at + timedelta(minutes=30)), tz=None)
+    assert [c["id"] for c in _workspace(data)["fired"]] == ["c2000001"], data
+    text = _run(["--projects-dir", projects],
+                as_of=iso(due_at + timedelta(minutes=30)), tz=None)
+    assert "clock: this host's (" in text.stdout, text.stdout
+
+
+def _pin_a_clock_it_cannot_read_is_an_input_error(root):
+    projects = pathlib.Path(root) / "projects"
+    _write(projects / "lane-a" / "s-1.jsonl",
+           _arm("call_1", "c3000001", "0 9 1 1 *",
+                "2025-12-31T12:00:00Z", recurring=False))
+    # Not an offset: ONE stderr line and exit 2 -- never the anomaly code,
+    # and nothing on stdout.
+    for bad in ("plusone", "+25:00", "+5", "1"):
+        done = _run(["--projects-dir", projects, "--json"], tz=bad)
+        assert done.returncode == 2, (bad, done.returncode, done.stderr)
+        assert len(done.stderr.strip().splitlines()) == 1, (bad, done.stderr)
+        assert "--tz is not a UTC offset" in done.stderr, (bad, done.stderr)
+        assert done.stdout == "", (bad, done.stdout)
+    # Every accepted spelling names its clock in the header.
+    for text, clock in (("-0500", "-05:00"), ("+05", "+05:00"),
+                        ("-00:30", "-00:30"), ("Z", "Z")):
+        done, data = _json(["--projects-dir", projects], tz=text)
+        assert data["clock"] == clock + " (--tz)", (text, data)
+
+
 def _pin_one_shot_fire_time_defaults_to_now(root):
     # Without --as-of the roster is read at the wall clock. A one-shot armed
     # for every five minutes, two hours ago, has fired at any minute of any
@@ -1063,6 +1196,16 @@ MUTANT_WINDOW_ANCHORED_ON_HISTORY = (
     "                and newest[\"dt\"] - moment <= timedelta(hours=window_hours))"
     "  # MUTANT: the window ends at the newest arming again")
 
+MUTANT_CLOCK_IGNORED = (
+    "    return wall.replace(tzinfo=zone or _host_zone(wall))"
+    ".astimezone(timezone.utc)",
+    "    return wall.replace(tzinfo=timezone.utc)"
+    "  # MUTANT: the wall time is read as UTC")
+MUTANT_INSTANT_ON_UTC_WALL = (
+    "    wall = moment.astimezone(zone or _host_zone(moment))",
+    "    wall = moment.astimezone(timezone.utc)"
+    "  # MUTANT: the instant is projected on UTC's wall")
+
 MUTANT_NO_CRON_COUNTS_AGAIN = (
     "    return sum(len(ws[\"groups\"]) for ws in report.values())",
     "    return sum(len(ws[\"groups\"]) + len(ws[\"sessions_without_cron\"])\n"
@@ -1112,6 +1255,24 @@ def _mutant_l(tmp_path):
         pin=_pin_group_window_ends_at_as_of)
     print("     mutant L (the window ends at the newest arming again) -> "
           "pin group-window-ends-at-as-of RED; original sha256 %s"
+          % digest[:16])
+
+
+def _mutant_m(tmp_path):
+    digest = _assert_mutant_killed(
+        tmp_path, "clock-read-as-utc", *MUTANT_CLOCK_IGNORED,
+        pin=_pin_expression_is_read_on_the_given_clock)
+    print("     mutant M (a wall time is read as UTC) -> pin "
+          "expression-is-read-on-the-given-clock RED; original sha256 %s"
+          % digest[:16])
+
+
+def _mutant_n(tmp_path):
+    digest = _assert_mutant_killed(
+        tmp_path, "instant-on-utc-wall", *MUTANT_INSTANT_ON_UTC_WALL,
+        pin=_pin_expression_is_read_on_the_given_clock)
+    print("     mutant N (the instant is projected on UTC's wall) -> pin "
+          "expression-is-read-on-the-given-clock RED; original sha256 %s"
           % digest[:16])
 
 
@@ -1297,6 +1458,26 @@ def test_mutant_l_window_anchored_on_history(tmp_path):
     _mutant_l(tmp_path)
 
 
+def test_expression_is_read_on_the_given_clock(tmp_path):
+    _pin_expression_is_read_on_the_given_clock(tmp_path)
+
+
+def test_default_clock_is_this_hosts(tmp_path):
+    _pin_default_clock_is_this_hosts(tmp_path)
+
+
+def test_a_clock_it_cannot_read_is_an_input_error(tmp_path):
+    _pin_a_clock_it_cannot_read_is_an_input_error(tmp_path)
+
+
+def test_mutant_m_clock_ignored(tmp_path):
+    _mutant_m(tmp_path)
+
+
+def test_mutant_n_instant_on_utc_wall(tmp_path):
+    _mutant_n(tmp_path)
+
+
 def test_mutant_f_no_cron_counts_again(tmp_path):
     _mutant_f(tmp_path)
 
@@ -1349,6 +1530,9 @@ PINS = (
     test_one_shot_without_a_fire_time_stays_armed,
     test_group_needs_the_window,
     test_group_window_ends_at_as_of,
+    test_expression_is_read_on_the_given_clock,
+    test_default_clock_is_this_hosts,
+    test_a_clock_it_cannot_read_is_an_input_error,
     test_armed_is_the_word,
     test_replayed_result_counts_once,
     test_crash_exits_2_not_1,
@@ -1365,6 +1549,8 @@ PINS = (
     test_mutant_j_crash_exits_1_again,
     test_mutant_k_day_rule_is_and,
     test_mutant_l_window_anchored_on_history,
+    test_mutant_m_clock_ignored,
+    test_mutant_n_instant_on_utc_wall,
 )
 
 
