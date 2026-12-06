@@ -859,9 +859,10 @@ def _pin_a_clock_it_cannot_read_is_an_input_error(root):
         done, data = _json(["--projects-dir", projects], tz=text)
         assert data["clock"] == clock + " (--tz)", (text, data)
     # `--tz -05:00` is two tokens on a command line, and to argparse a
-    # value that starts with `-` is an option until Python 3.13: the CI
-    # runner (3.12.16) refused the two-token spelling where a 3.14 host
-    # read it. The reader joins them, so both spellings are one clock.
+    # value that starts with `-` is an option before Python 3.14:
+    # Python 3.12.16 (the CI runner) and 3.13.14 (the hub seat) refused
+    # the two-token spelling where a 3.14 host read it. The reader joins
+    # them, so both spellings are one clock.
     joined = subprocess.run(
         [sys.executable, "-I", str(_TARGET), "--json", "--as-of", AS_OF,
          "--projects-dir", str(projects), "--tz=-05:00"], capture_output=True,

@@ -57,7 +57,7 @@ seat -- and the fire time is printed in UTC. Inside a daylight-saving
 transition hour the answer can be one hour off. `--tz -05:00` and
 `--tz=-05:00` are one clock: the reader joins the two tokens itself
 (argparse reads a value that starts with `-` as an option before
-Python 3.13).
+Python 3.14).
 
 The 30 minutes the same seat measured on a RECURRING job are the
 scheduler's own shift, not the reader's: this build's CronCreate contract
@@ -836,9 +836,10 @@ def _clock_text(zone, as_of):
 
 def _one_token_clock(argv):
     """`--tz -05:00` as ONE token, whatever the Python. To argparse a
-    value that starts with `-` is an option until Python 3.13: the two
-    tokens were "expected one argument" on the CI runner (3.12.16,
-    2026-12-06) and read as a clock on a 3.14 host."""
+    value that starts with `-` is an option before Python 3.14: the two
+    tokens were "expected one argument" on Python 3.12.16 (the CI
+    runner, 2026-12-06) and 3.13.14 (the hub seat), and read as a
+    clock on a 3.14 host."""
     out = []
     index = 0
     while index < len(argv):
