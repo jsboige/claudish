@@ -245,6 +245,10 @@ export function holdSlotForResponseBody(
       );
       releaseOnce();
     }, ceilingMs);
+    // A body nobody reads must not keep the PROCESS alive for the ceiling: the
+    // timer is a safety net, not work in flight. (Same class as a `bun test`
+    // run whose every test passed and whose process never exits.)
+    (timer as { unref?: () => void }).unref?.();
   }
 
   const body = new ReadableStream<Uint8Array>({
