@@ -195,7 +195,11 @@ import {
 } from "./handlers/shared/served-model-header.js";
 import { carryUpstreamErrorMarker } from "./handlers/shared/upstream-error-marker.js";
 import { isLivenessProbe } from "./handlers/shared/liveness-probe.js";
-import { isClientGoneResponse } from "./handlers/shared/client-gone.js";
+import { isClientGoneResponse, buildClientGoneResponse } from "./handlers/shared/client-gone.js";
+import {
+  acquireLastStepCapSlot,
+  readLastStepCap,
+} from "./handlers/shared/last-step-rate-cap.js";
 import {
   getClientGoneDetection,
   startClientGoneDetectionProbe,
@@ -2419,6 +2423,68 @@ export async function createProxyServer(
       if (budgetSynthResponse) {
         response = budgetSynthResponse;
       } else {
+        // ── #1505 — the LAST-step throughput cap (DISARMED by default) ──────
+        // A walled cascade lands every request of the wall on its last step
+        // (measured 06/12: ×4.5–×6 arrivals on `ds@deepseek-flash` the moment
+        // the z.ai nominal walled, because PAYG released the GLM latency the
+        // agent loops were bound by). With a cap armed for this role's last
+        // step, the attempt reserves a slot at the configured rate and waits
+        // for it — bounded, abort-aware, BEFORE any upstream call (nothing
+        // client-visible was emitted; the first-event watchdog starts with the
+        // response). Unset ⇒ `readLastStepCap` returns null on the kill-switch
+        // read alone: no added routing decision, no added bytes.
+        const lastCap =
+          role != null && rule != null && stepIndex >= 0 && stepIndex === rule.steps.length - 1
+            ? readLastStepCap(role, attemptConcreteNow, stepIndex, rule.steps.length)
+            : null;
+        if (lastCap) {
+          const slot = await acquireLastStepCapSlot(lastCap, syncClientAbortSignal(c, body));
+          if (slot.outcome === "aborted") {
+            // #1209 class: a departed client's answer is a NON-state — the
+            // marked turn (shared/client-gone.ts), which the loop's
+            // isClientGoneResponse guard returns before any bookkeeping.
+            log(
+              `[Failover] LAST-CAP ${role}[${stepIndex}] (${attemptConcreteNow}) — client left ${slot.waitedMs}ms into the wait, slot released, no upstream call (#1505)`,
+              true // forceConsole — operational event, countable marker
+            );
+            return buildClientGoneResponse(requestedModel);
+          }
+          if (slot.outcome === "bound") {
+            // Past the bound the request is answered the way #1477 answers:
+            // 529 overloaded_error, retry shortly. The wording names the CAP,
+            // never a quota (isQuotaExhaustion must not match it — pinned by
+            // the route test), and the step keeps its health: no
+            // markStepFailed, no wall, no arm — the throttle is OURS, not the
+            // step's.
+            log(
+              `[Failover] LAST-CAP ${role}[${stepIndex}] (${attemptConcreteNow}) would wait ${slot.requiredWaitMs}ms > bound ${lastCap.maxWaitMs}ms at ${lastCap.rpm}/min — answering 529 (#1505)`,
+              true // forceConsole — operational event, countable marker
+            );
+            return new Response(
+              JSON.stringify(
+                wrapAnthropicError(
+                  529,
+                  `Cascade ${role} last step ${attemptConcreteNow} is throughput-capped at ${lastCap.rpm} req/min — its slot is ${slot.requiredWaitMs}ms out, past the ${lastCap.maxWaitMs}ms bound; retry shortly (#1505)`,
+                  "overloaded_error"
+                )
+              ),
+              {
+                status: 529,
+                headers: {
+                  "Content-Type": "application/json",
+                  "Retry-After": "5",
+                  "x-claudish-last-cap": `${attemptConcreteNow}; rpm=${lastCap.rpm}; bound=${lastCap.maxWaitMs}ms; wait=${slot.requiredWaitMs}ms`,
+                },
+              }
+            );
+          }
+          if (slot.waitedMs > 0) {
+            log(
+              `[Failover] LAST-CAP ${role}[${stepIndex}] (${attemptConcreteNow}) waited ${slot.waitedMs}ms at ${lastCap.rpm}/min — serving (#1505)`,
+              true // forceConsole — operational event, countable marker
+            );
+          }
+        }
         if (budgetDecision) releaseBudget = budgetDecision.commit();
         openSessionBudgetAttempt(c.req.raw, machineHeader, sessionKey, process.env);
         // #1055 g2 — the same attempt feeds the lane ledger (inert without a

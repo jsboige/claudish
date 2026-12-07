@@ -28,7 +28,7 @@ import { TokenTracker, type UsageCacheDetail } from "./shared/token-tracker.js";
 import { clientRequestedThinking } from "./shared/client-thinking.js";
 import { clientAttributionEnabled, clientAttributionHeaders } from "./shared/client-attribution.js";
 import { setServedModel } from "./shared/served-model-header.js";
-import { CLIENT_GONE_HEADER } from "./shared/client-gone.js";
+import { buildClientGoneResponse } from "./shared/client-gone.js";
 import { isLivenessProbe } from "./shared/liveness-probe.js";
 import { UPSTREAM_ERROR_HEADER, UPSTREAM_ERROR_MARKER } from "./shared/upstream-error-marker.js";
 import { compressUpstreamRequestBody } from "./shared/upstream-compression.js";
@@ -641,32 +641,11 @@ export class ComposedHandler implements ModelHandler {
    * a hang, never a throw), and the client's departure is never answered with
    * a 5xx a cascade would walk — for a client that is gone.
    *
-   * `x-claudish-served-model` is deliberately ABSENT: the header's contract
-   * (#1128) names the concrete that served, and an answer nobody received
-   * served no one. `x-claudish-client-gone` names the situation instead — and
-   * names it to the cascade too: that mark makes the answer a NON-state for
-   * every `response.ok` consumer (shared/client-gone.ts), so a cancelled attempt
-   * is never booked as the recovery that brings a dead rung back.
+   * The wire shape lives in ONE builder (shared/client-gone.ts), because the
+   * cascade loop's #1505 wait answers the same situation with the same mark.
    */
   private buildClientGoneResponse(c: Context): Response {
-    return c.json(
-      {
-        id: `msg_client_gone_${Date.now().toString(36)}`,
-        type: "message",
-        role: "assistant",
-        model: this.bareModelName,
-        content: [],
-        stop_reason: "end_turn",
-        stop_sequence: null,
-        usage: { input_tokens: 0, output_tokens: 0 },
-      },
-      200,
-      {
-        "Content-Type": "application/json",
-        "anthropic-version": "2023-06-01",
-        [CLIENT_GONE_HEADER]: "1",
-      }
-    );
+    return buildClientGoneResponse(this.bareModelName);
   }
 
   /**
