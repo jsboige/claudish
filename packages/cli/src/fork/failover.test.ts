@@ -54,6 +54,8 @@ import {
   NATIVE_BUCKET,
   recordServedStepForNotices,
   servedStepForNotices,
+  walkNoticeTextForAnonymous,
+  buildWalkNoticeText,
   aliasOnlyExplicitPin,
   isBucketWalled,
 } from "./failover.js";
@@ -3964,6 +3966,203 @@ describe("#681 — NOTICE-RECORD DROP is visible, the nominal path stays silent"
     expect(rec!.stepIndex).toBe(-1);
     // The read is keyed on the client's role: asking as sonnet finds nothing.
     expect(servedStepForNotices(ctx, "sonnet")).toBeUndefined();
+  });
+});
+
+// ── #1515 — a WALK-served substitution is announced while nothing is armed ────
+// The #299 B walk serves a turn and writes no arm, so `consumeStreamNotice`'s
+// `isFailoverActive` gate could never fire for it and the substitution reached
+// the client silently (measured on ai-01, 06/12 19:22Z). The walk's record
+// carries a `walk` mark — the ONE licence honoured while unarmed; every other
+// unarmed record keeps the pre-#1515 silence.
+//
+// The text is the walk's own, not the armed cascade's (review of #1522,
+// blocking finding 1): a walk opens on an overload-class answer — a 529, a
+// 400 connection_error, a 1302 — and steps over rungs it never called (benched,
+// walled, closed by a future _RESET, unroutable). So it cannot say that any
+// plan is "temporarily exhausted", and it must not instruct (doctrine
+// 2026-08-23: facts, never instructions).
+describe("#1515 — the walk's own record is the licence the stream gate honours", () => {
+  const STEP: FailoverStep = { target: "ds@deepseek-flash", label: "deepseek-flash", direction: "degraded" };
+  const WALK_529 = { triggerStatus: 529 };
+  /** What no walk notice may claim or say. */
+  const BANNED = [/exhaust/i, /continue the work/i, /keep working/i, /Failover model active/i];
+
+  beforeEach(() => {
+    initFailover({ CLAUDISH_FAILOVER_SONNET: "s0@x>s1@y", CLAUDISH_FAILOVER_AUTO: "1" } as NodeJS.ProcessEnv);
+  });
+
+  it("a walk record opens the gate while nothing is armed, and dedups per step", () => {
+    const ctx = {};
+    expect(isFailoverActive("sonnet")).toBe(false);
+    recordServedStepForNotices(ctx, "sonnet", STEP, 0, undefined, undefined, { walk: WALK_529 });
+    const rec = servedStepForNotices(ctx, "sonnet");
+    expect(rec).toBeDefined();
+    expect(rec!.walk).toEqual({ triggerStatus: 529 });
+    const first = consumeStreamNotice("sonnet", "walk-sess", undefined, rec);
+    expect(first).toContain("deepseek-flash");
+    // One notice per session and step — the banner-storm objection.
+    expect(consumeStreamNotice("sonnet", "walk-sess", undefined, rec)).toBeNull();
+    // Depth-keyed like an armed cascade: a NEW step of the same session is told.
+    recordServedStepForNotices(ctx, "sonnet", { ...STEP, target: "s1@y" }, 1, undefined, undefined, { walk: WALK_529 });
+    expect(consumeStreamNotice("sonnet", "walk-sess", undefined, servedStepForNotices(ctx, "sonnet"))).toContain("2nd fallback");
+  });
+
+  it("the same record WITHOUT the walk mark keeps the pre-#1515 silence", () => {
+    const ctx = {};
+    recordServedStepForNotices(ctx, "sonnet", STEP, 0);
+    const rec = servedStepForNotices(ctx, "sonnet");
+    expect(rec).toBeDefined();
+    expect(rec!.walk).toBeUndefined();
+    expect(consumeStreamNotice("sonnet", "plain-sess", undefined, rec)).toBeNull();
+  });
+
+  it("an ANONYMOUS header-only consumer is told — by a walk record, and only by one", () => {
+    // The OpenAI ingress's consumers send no metadata.user_id: the header
+    // channel must not depend on a session (the measured incident's shape).
+    const walkCtx = {};
+    recordServedStepForNotices(walkCtx, "sonnet", STEP, 0, undefined, undefined, { walk: WALK_529 });
+    expect(walkNoticeTextForAnonymous("sonnet", servedStepForNotices(walkCtx, "sonnet"))).toContain(
+      "deepseek-flash"
+    );
+    // A plain record (no walk) — pre-#1515 silence, header included.
+    const plainCtx = {};
+    recordServedStepForNotices(plainCtx, "sonnet", STEP, 0);
+    expect(walkNoticeTextForAnonymous("sonnet", servedStepForNotices(plainCtx, "sonnet"))).toBeNull();
+    // No record at all — nothing to say.
+    expect(walkNoticeTextForAnonymous("sonnet", undefined)).toBeNull();
+    // A record of ANOTHER role is not this request's substitution.
+    expect(walkNoticeTextForAnonymous("opus", servedStepForNotices(walkCtx, "sonnet"))).toBeNull();
+  });
+
+  it("the walk text states the measured facts only — who served, its rank, the status, this request", () => {
+    const text = buildWalkNoticeText("sonnet", STEP, 1, { triggerStatus: 400 });
+    expect(text).toContain(
+      "[claudish] You are serving this session as deepseek-flash (`ds@deepseek-flash`) — the 2nd fallback of the `sonnet` cascade, for this request only."
+    );
+    // The nominal's status is stated as the nominal ATTEMPT's outcome — the
+    // proxy's 529 may be synthesized (a budget skip, an exhausted backoff), so
+    // "the nominal answered 529" would already be more than was measured.
+    expect(text).toContain(
+      "The nominal Sonnet model did not serve this request (HTTP 400 on the nominal attempt). The 1st fallback did not serve this request either."
+    );
+    expect(text).toContain(
+      "This substitution recorded no failure state; it says nothing about the availability of any model beyond this request."
+    );
+    expect(text).toContain(
+      "Capability note: deepseek-flash is weaker than the nominal Sonnet model; the inherited context may reflect the nominal's stronger output."
+    );
+    for (const re of BANNED) expect(text).not.toMatch(re);
+  });
+
+  it("no rung ahead: the text names the nominal alone; two rungs ahead: both are named", () => {
+    expect(buildWalkNoticeText("sonnet", STEP, 0, WALK_529)).not.toContain("did not serve this request either");
+    expect(buildWalkNoticeText("sonnet", STEP, 2, WALK_529)).toContain(
+      "The 1st and 2nd fallbacks did not serve this request either."
+    );
+    // Three ahead: a comma join with one final " and" (review nit #1522).
+    expect(buildWalkNoticeText("sonnet", STEP, 3, WALK_529)).toContain(
+      "The 1st, 2nd and 3rd fallbacks did not serve this request either."
+    );
+  });
+
+  it("the equivalent and improved tails are facts — no instruction in any direction", () => {
+    const improved = buildWalkNoticeText("sonnet", { ...STEP, direction: "improved" }, 0, WALK_529);
+    expect(improved).toContain("Capability note: deepseek-flash is stronger than the nominal Sonnet model.");
+    const equivalent = buildWalkNoticeText("sonnet", { ...STEP, direction: "lateral" }, 0, WALK_529);
+    expect(equivalent).toContain("Capability is roughly equivalent to the nominal Sonnet model's.");
+    for (const text of [improved, equivalent]) for (const re of BANNED) expect(text).not.toMatch(re);
+  });
+
+  it("a #681 jumped walk names the cascade that served, under the client's role", () => {
+    const text = buildWalkNoticeText("opus", STEP, 0, WALK_529, "sonnet");
+    expect(text).toContain("the 1st fallback of the `sonnet` cascade (context re-route #681)");
+    // The nominal that did not serve is the WALKED cascade's, not the client's.
+    expect(text).toContain("The nominal Sonnet model did not serve this request");
+    expect(text).toContain("weaker than the nominal Sonnet model");
+  });
+
+  it("the operator's step note rides after the tail", () => {
+    const text = buildWalkNoticeText("sonnet", { ...STEP, note: "Extended thinking is disabled on this target." }, 0, WALK_529);
+    expect(text.endsWith("Extended thinking is disabled on this target.")).toBe(true);
+  });
+
+  it("every channel reads the same text — the non-streamed builder returns the walk text, never the armed form", () => {
+    const ctx = {};
+    recordServedStepForNotices(ctx, "sonnet", STEP, 0, undefined, undefined, { walk: WALK_529 });
+    const rec = servedStepForNotices(ctx, "sonnet")!;
+    const walkText = buildWalkNoticeText("sonnet", STEP, 0, WALK_529);
+    expect(walkNoticeTextForAnonymous("sonnet", rec)).toBe(walkText);
+    expect(consumeStreamNotice("sonnet", "walk-sess", undefined, rec)).toBe(walkText);
+    // The condensation form describes an ARMED role ("the requests that follow
+    // it are not being served by the nominal model") — false for a walk.
+    const nonStreamed = buildFailoverNotice("sonnet", undefined, rec)!;
+    expect(nonStreamed).toBe(walkText);
+    expect(nonStreamed).not.toContain("requests that follow it");
+    // No side effect on the recovery budget: the walk text is not a condensation.
+    expect(buildFailoverNotice("sonnet", undefined, rec)).toBe(walkText);
+  });
+
+  it("a walk record outranks the recovery banner — and leaves the recovery's one-shot unspent", async () => {
+    // A recovering role (nominal back) whose nominal answers an overload: the
+    // walk serves THIS turn. "You are back on the nominal" would be false for
+    // it, and taking the recovery one-shot here would spend it on a turn it
+    // does not describe.
+    const realNow = Date.now;
+    let clock = 1_000_000;
+    Date.now = () => clock;
+    try {
+      resetFailoverForTests({ ...OPUS_CASCADE, CLAUDISH_FAILOVER_AUTO: "1" });
+      expect(armFailover("opus", "weekly wall")).toBe(true);
+      clock += 11 * 60 * 1000;
+      expect(isFailoverActive("opus")).toBe(false);
+      onNominalSuccess("opus");
+      expect(isRecovering("opus")).toBe(true);
+      const served = await resolveTransientStep("opus");
+      expect(served).not.toBeNull();
+      const rec = {
+        role: "opus" as const,
+        step: served!.step,
+        stepIndex: served!.stepIndex,
+        walk: { triggerStatus: 529 },
+      };
+      const thisTurn = consumeStreamNotice("opus", "sess-recovering", undefined, rec)!;
+      expect(thisTurn).toContain("for this request only");
+      expect(thisTurn).not.toContain("back on the nominal");
+      // The next turn, served by the nominal, still gets its recovery banner.
+      expect(consumeStreamNotice("opus", "sess-recovering")).toContain("back on the nominal Opus");
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
+  it("#1522 — a walk at depth N does not consume the ARMED notice at depth N", () => {
+    // Measured in the review of #1522: the nightly 1302 ladder walks to step 0;
+    // the 5 h wall then arms that same step for the same session. With one shared
+    // dedup space that session's only notice was the walk's "for this request
+    // only", and the persistent substitution that followed was never announced.
+    const ctx = {};
+    recordServedStepForNotices(ctx, "sonnet", STEP, 0, undefined, undefined, { walk: WALK_529 });
+    const walkText = consumeStreamNotice("sonnet", "ladder-sess", undefined, servedStepForNotices(ctx, "sonnet"))!;
+    expect(walkText).toContain("for this request only");
+
+    expect(armFailover("sonnet", "HTTP 429 weekly limit")).toBe(true);
+    recordServedStepForNotices(ctx, "sonnet", STEP, 0);
+    const armed = consumeStreamNotice("sonnet", "ladder-sess", undefined, servedStepForNotices(ctx, "sonnet"))!;
+    expect(armed).toContain("temporarily exhausted");
+    expect(armed).not.toContain("for this request only");
+    // The armed notice keeps its OWN one-per-depth dedup.
+    expect(consumeStreamNotice("sonnet", "ladder-sess", undefined, servedStepForNotices(ctx, "sonnet"))).toBeNull();
+
+    // The reverse order holds too: an armed depth does not swallow a walk.
+    recordServedStepForNotices(ctx, "sonnet", { ...STEP, target: "s1@y" }, 1);
+    expect(consumeStreamNotice("sonnet", "ladder-sess", undefined, servedStepForNotices(ctx, "sonnet"))).toContain(
+      "temporarily exhausted"
+    );
+    recordServedStepForNotices(ctx, "sonnet", { ...STEP, target: "s1@y" }, 1, undefined, undefined, { walk: WALK_529 });
+    expect(consumeStreamNotice("sonnet", "ladder-sess", undefined, servedStepForNotices(ctx, "sonnet"))).toContain(
+      "for this request only"
+    );
   });
 });
 

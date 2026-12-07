@@ -20,6 +20,7 @@ import { describe, expect, test } from "bun:test";
 import {
   stripServingNoticeSegments,
   stripServingNoticesFromRequestBody,
+  buildWalkNoticeText,
 } from "./fork/failover.js";
 
 // ─── real banner shapes (verbatim tails from buildStreamNoticeText) ──────────
@@ -167,5 +168,65 @@ describe("#747 stripServingNoticesFromRequestBody", () => {
     expect(() => stripServingNoticesFromRequestBody(undefined)).not.toThrow();
     expect(() => stripServingNoticesFromRequestBody({ messages: "nope" })).not.toThrow();
     expect(() => stripServingNoticesFromRequestBody({ messages: [null, 7, { role: "assistant" }] })).not.toThrow();
+  });
+});
+
+// ─── #1515 — the WALK banner is a fourth serving shape, and it must strip ─────
+// The walk's notice keeps the `[claudish] You are serving this session as …`
+// prefix and a fixed capability tail, but its equivalent tail is a FACT (no
+// "continue the work as normal" instruction — review of #1522, finding 1). A
+// tail the regex does not know would leave every walk banner in assistant
+// history as an imitation source — the very thing #747 (b) removed.
+describe("#1515 — the WALK banner strips from history like an armed one", () => {
+  const step = (direction: "degraded" | "improved" | "lateral"): any => ({
+    target: "ds@deepseek-flash",
+    label: "deepseek-flash",
+    direction,
+  });
+  const walkText = (direction: "degraded" | "improved" | "lateral") =>
+    buildWalkNoticeText("sonnet", step(direction), 1, { triggerStatus: 529 });
+
+  test("all three walk tails strip to nothing — the walk's own equivalent tail included", () => {
+    for (const direction of ["degraded", "improved", "lateral"] as const) {
+      const text = walkText(direction);
+      expect(text.startsWith("[claudish] You are serving this session as ")).toBe(true);
+      // The walk banner leaves no instruction behind, whichever its tail.
+      expect(text).not.toMatch(/continue the work|keep working/i);
+      expect(stripServingNoticeSegments(text)).toBe("");
+    }
+  });
+
+  test("a walk banner fused to model text loses the banner only", () => {
+    for (const direction of ["degraded", "improved", "lateral"] as const) {
+      const text = walkText(direction);
+      expect(stripServingNoticeSegments(text + "Je vérifie.")).toBe("Je vérifie.");
+      expect(stripServingNoticeSegments("Summary.\n" + text)).toBe("Summary.\n");
+    }
+  });
+
+  test("the banner-only block 0 of a walk-served turn drops from the request body", () => {
+    const body = {
+      messages: [
+        { role: "user", content: "go" },
+        {
+          role: "assistant",
+          content: [{ type: "text", text: walkText("lateral") }, { type: "text", text: "Real answer." }],
+        },
+      ],
+    };
+    stripServingNoticesFromRequestBody(body);
+    expect(body.messages[1].content).toEqual([{ type: "text", text: "Real answer." }]);
+  });
+
+  test("the operator note after the tail stays, as for an armed banner", () => {
+    const withNote = buildWalkNoticeText(
+      "sonnet",
+      { ...step("lateral"), note: "Extended thinking is disabled on this target." },
+      0,
+      { triggerStatus: 529 }
+    );
+    // The separator space stays, exactly as after an armed banner: the note
+    // is free-form operator text the strip deliberately never cuts into.
+    expect(stripServingNoticeSegments(withNote)).toBe(" Extended thinking is disabled on this target.");
   });
 });
