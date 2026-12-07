@@ -124,9 +124,14 @@ RESP_RE = re.compile(r"^resp-(\d+)-r(\d+)-(" + TS_PAT +
 ROLE_RE = re.compile(r'^claude-(opus|sonnet|haiku|fable)')
 
 # MODEL -> PLAN. Prepaid = a subscription/forfait pays it; local = our own engine
-# (no per-token bill); payg = metered money. Anything not listed reads UNKNOWN and
-# is reported as such — an unclassified model must never be silently counted as
-# prepaid (that is how a PAYG leak stays invisible).
+# (no per-token bill); payg = metered money. An unlisted name reads UNKNOWN and is
+# reported as such — an unclassified model must never be silently counted as
+# prepaid (that is how a PAYG leak stays invisible). One deliberate exception: the
+# narrow family fallback in plan_of() classifies an unlisted `deepseek-*` as payg
+# (#1542). A new DeepSeek id used to read `unknown`, so a metered turn silently
+# left the PAYG share low until someone noticed (#1532) — the fallback catches the
+# next id the day it appears. The explicit table still wins: the Qwen prepaid
+# alias below is spelled like a PAYG id, which is exactly why the order matters.
 PLAN = {
     # --- forfaits ---
     "glm-5.3": "prepaid",
@@ -190,6 +195,13 @@ def plan_of(model: str) -> str:
     if model.startswith("claude-"):
         return "native"
     # family fallbacks, deliberately narrow
+    # `deepseek-*` is metered money (#1542). This MUST stay below the PLAN
+    # lookup: `deepseek-v4.1-flash-1017` is the Qwen Token Plan alias and reads
+    # prepaid from the table, even though its name looks like a PAYG id. Without
+    # the fallback the next unlisted DeepSeek id reads `unknown` and drops out of
+    # the PAYG share, which is how #1532 stayed invisible for 18 responses.
+    if model.startswith("deepseek-"):
+        return "payg"
     if model.startswith("glm-") or model.startswith("zai-glm-"):
         return "prepaid"
     # `z-ai_glm-*` is the OpenRouter CATALOGUE spelling (`z-ai/glm-4.5-air`,
@@ -759,6 +771,16 @@ def _selftest_pins(fails):
             if mid.startswith("deepseek-") and mid != "deepseek-v4.1-flash-1017" \
                     and PLAN[mid] != "payg":
                 fails.append(f"{mid} is {PLAN[mid]}, not payg — add the deepseek id to PLAN as payg")
+        # #1542: the family fallback is what catches the NEXT unlisted DeepSeek
+        # id — the table sweep above only guards the ids already written down.
+        # Pinned both ways: an invented id reads payg, and the Qwen prepaid alias
+        # still reads prepaid. The second pin is what a fallback placed BEFORE the
+        # PLAN lookup turns red, so the ordering is pinned, not assumed.
+        if plan_of("deepseek-v9-test") != "payg":
+            fails.append("an unlisted deepseek-* served name read unknown (#1542)")
+        if plan_of("deepseek-v4.1-flash-1017") != "prepaid":
+            fails.append("the deepseek-* fallback outranked PLAN and swallowed the "
+                         "qwen prepaid alias (#1542)")
         # z-ai_glm-* = the OpenRouter catalogue spelling, measured 14/11:
         # per-token money. Misreading it prepaid would hide a metered leak —
         # the exact blindness the unknown bucket exists to prevent.
