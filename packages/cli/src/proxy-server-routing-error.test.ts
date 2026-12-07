@@ -22,7 +22,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
@@ -748,6 +748,165 @@ describe("#1534: §6b names an unknown provider instead of a missing credential"
     expect(openai.status).toBe(400);
     expect(openai.headers.get("retry-after")).toBeNull();
     expect(openai.raw?.error?.message).toContain(`did you mean "${CORRECT}"?`);
+  });
+});
+
+// ---- #1544: a prototype-key provider is UNKNOWN — never a 500, never "known" --
+//
+// `PROVIDER_SHORTCUTS` and `API_KEY_MAP` are plain objects, and both were read
+// with the request's own provider half: `PROVIDER_SHORTCUTS[providerPart] ||
+// providerPart` (model-parser.ts) and §6b's `API_KEY_MAP[name] !== undefined`.
+// A plain object owns no `constructor` and no `__proto__` — but it INHERITS
+// both. For those two names (the only Object.prototype members that survive
+// the parser's lowercasing) the bracket read answered an inherited member: the
+// `Object` function, `Object.prototype`. parseModelSpec then returned a
+// non-string `provider`, and the first `.toLowerCase()` on it threw — a
+// retryable 500 where the request deserves #1534's terminal "unknown provider"
+// 400. Had the name reached §6b as a string, `API_KEY_MAP["constructor"] !==
+// undefined` would have counted it as a KNOWN provider and answered "no
+// credential" for a provider that does not exist.
+describe("#1544: a prototype-key provider half is an unknown provider — never a 500", () => {
+  // The three names the issue pins. Only the first two are live hazards: the
+  // parser lowercases the provider half, and `toString` becomes `tostring`, a
+  // name no prototype owns. It stays as the issue's third pin — and as the
+  // proof that the fix is not "lowercase harder".
+  const PROTOTYPE_KEYS = ["constructor", "__proto__", "toString"] as const;
+
+  // The contract, stated once: the exact #1534 text for an unknown provider.
+  // Anything else is the regression — the 500 of a non-string provider, or the
+  // "no credential" text §6b gives a KNOWN one.
+  function expectUnknownProvider(
+    result: { status: number; raw: any; headers: Headers },
+    key: string
+  ): void {
+    expect(result.status).toBe(400);
+    expect(result.headers.get("retry-after")).toBeNull();
+    expect(result.raw?.error?.message).toBe(
+      `Explicit model "${key}@x" could not be routed — unknown provider "${key.toLowerCase()}".`
+    );
+  }
+
+  const INGRESSES = [
+    { label: "/v1/messages", send: (port: number, model: string) => ask(port, model) },
+    {
+      label: "/v1/chat/completions",
+      send: (port: number, model: string) => askOpenAI(port, model),
+    },
+  ] as const;
+
+  for (const { label, send } of INGRESSES) {
+    describe(`on ${label}`, () => {
+      for (const key of PROTOTYPE_KEYS) {
+        test(`"${key}@x" → the terminal 400 "unknown provider"`, async () => {
+          const port = await spin();
+          expectUnknownProvider(await send(port, `${key}@x`), key);
+          // Never a fallthrough to the OpenRouter handler: no provider socket
+          // is opened for a spec that names no provider.
+          expect(egress.filter((u) => !CATALOG_URL.test(u))).toEqual([]);
+        });
+      }
+    });
+  }
+
+  test("on a relay seat answering locally, both ingresses — terminal, no retry-after", async () => {
+    // Same AUTONOMOUS shape as the #1534 pin above: the local pipeline, no
+    // forward. Before the fix the seat answered its own clients the 500.
+    const port = await spinRelay(false);
+    for (const key of ["constructor", "__proto__"] as const) {
+      expectUnknownProvider(await ask(port, `${key}@x`), key);
+      expectUnknownProvider(await askOpenAI(port, `${key}@x`), key);
+    }
+  });
+
+  test("CONTROL — a real shortcut is unchanged: it resolves to its provider and routes PAST §6b", async () => {
+    // `g` → google, `oai` → openai, resolved by the very lookup #1544 changed.
+    // With a credential in place each is a KNOWN provider: §6b lets the request
+    // through to that provider's handler. count_tokens is answered locally (an
+    // estimate, no upstream fetch) — "it routed" is observable without a
+    // provider socket.
+    const savedGemini = process.env.GEMINI_API_KEY;
+    const savedOpenai = process.env.OPENAI_API_KEY;
+    process.env.GEMINI_API_KEY = "test-key-1544";
+    process.env.OPENAI_API_KEY = "test-key-1544";
+    try {
+      const port = await spin();
+      for (const spec of ["g@gemini-2.0-flash", "oai@gpt-4o"]) {
+        const routed = await ask(port, spec, "/v1/messages/count_tokens");
+        expect(routed.status).toBe(200);
+        expect(typeof routed.raw?.input_tokens).toBe("number");
+      }
+
+      // The same two shortcuts WITHOUT the credential (other model names: a
+      // handler built above stays cached per spec): still a known provider — the
+      // pre-#1544 text, naming the provider each shortcut resolved to and its
+      // env var. "unknown provider" here would mean the lookup stopped resolving.
+      // Removed, never assigned: `process.env.X = undefined` writes the STRING
+      // "undefined" (a truthy credential), and biome's noDelete autofix would
+      // have written exactly that.
+      Reflect.deleteProperty(process.env, "GEMINI_API_KEY");
+      Reflect.deleteProperty(process.env, "OPENAI_API_KEY");
+      const google = await ask(port, "g@gemini-2.5-flash");
+      expect(google.status).toBe(400);
+      expect(google.raw?.error?.message).toBe(
+        'Explicit model "g@gemini-2.5-flash" could not be routed — its provider has no credential. ' +
+          'No API key for provider "google". Set GEMINI_API_KEY (env, config, or 1Password import).'
+      );
+      const openai = await ask(port, "oai@gpt-4.1");
+      expect(openai.status).toBe(400);
+      expect(openai.raw?.error?.message).toBe(
+        'Explicit model "oai@gpt-4.1" could not be routed — its provider has no credential. ' +
+          'No API key for provider "openai". Set OPENAI_API_KEY (env, config, or 1Password import).'
+      );
+      expect(egress.filter((u) => !CATALOG_URL.test(u))).toEqual([]);
+    } finally {
+      for (const [name, saved] of [
+        ["GEMINI_API_KEY", savedGemini],
+        ["OPENAI_API_KEY", savedOpenai],
+      ] as const) {
+        if (saved === undefined) Reflect.deleteProperty(process.env, name);
+        else process.env[name] = saved;
+      }
+    }
+  });
+
+  test("the origin: parseModelSpec answers a STRING provider for every Object.prototype member", () => {
+    for (const key of Object.getOwnPropertyNames(Object.prototype)) {
+      const parsed = parseModelSpec(`${key}@x`);
+      expect(typeof parsed.provider, key).toBe("string");
+      // No shortcut matches, so the name comes back lowercased, as typed.
+      expect(parsed.provider, key).toBe(key.toLowerCase());
+      expect(parsed.isExplicitProvider, key).toBe(true);
+    }
+  });
+
+  test("structural — no production source bracket-reads API_KEY_MAP or PROVIDER_SHORTCUTS", () => {
+    // The issue's own acceptance grep, made permanent: every read of the two
+    // maps goes through ownEntry() (providers/own-entry.ts). Detector controls
+    // first, so the pin cannot pass by matching nothing.
+    const re = /\b(?:API_KEY_MAP|PROVIDER_SHORTCUTS)\s*\[/;
+    expect(re.test("const keyInfo = API_KEY_MAP[name];")).toBe(true);
+    expect(re.test("PROVIDER_SHORTCUTS[providerPart] || providerPart")).toBe(true);
+    expect(re.test("ownEntry(API_KEY_MAP, name) !== undefined")).toBe(false);
+
+    const files = readdirSync(import.meta.dir, { recursive: true })
+      .filter(
+        (f): f is string =>
+          typeof f === "string" &&
+          f.endsWith(".ts") &&
+          !f.endsWith(".test.ts") &&
+          !f.endsWith(".d.ts") &&
+          !/^(?:test-support|test-fixtures)[/\\]/.test(f)
+      )
+      .map((f) => join(import.meta.dir, f));
+    // The walk saw the files the defect lived in — never an empty list.
+    expect(files.map((f) => f.replace(/\\/g, "/"))).toEqual(
+      expect.arrayContaining([
+        join(import.meta.dir, "proxy-server.ts").replace(/\\/g, "/"),
+        join(import.meta.dir, "providers", "model-parser.ts").replace(/\\/g, "/"),
+      ])
+    );
+    const offenders = files.filter((f) => re.test(readFileSync(f, "utf-8")));
+    expect(offenders).toEqual([]);
   });
 });
 

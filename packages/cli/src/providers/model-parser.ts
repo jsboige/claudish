@@ -64,6 +64,7 @@ export interface ParsedModel {
  * Provider shortcut mappings — derived from BUILTIN_PROVIDERS.
  * Re-exported for backward compatibility.
  */
+import { ownEntry } from "./own-entry.js";
 import {
   getShortcuts as _getShortcuts,
   getLegacyPrefixPatterns as _getLegacyPrefixPatterns,
@@ -140,8 +141,11 @@ export function parseModelSpec(modelSpec: string): ParsedModel {
       concurrency = parseInt(concurrencyMatch[2], 10);
     }
 
-    // Resolve provider shortcut
-    const provider = PROVIDER_SHORTCUTS[providerPart] || providerPart;
+    // Resolve provider shortcut. Own property only (#1544): the provider half
+    // is the client's, and a plain object inherits `constructor` and
+    // `__proto__` — a bracket read answers a function or a prototype object
+    // where a string is expected.
+    const provider = ownEntry(PROVIDER_SHORTCUTS, providerPart) || providerPart;
 
     return {
       provider,
