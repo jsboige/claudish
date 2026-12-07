@@ -339,6 +339,11 @@ services:
       # restores the bare 429. Read per request, same container rule.
       - CLAUDISH_FAILOVER_1302_WALK=${CLAUDISH_FAILOVER_1302_WALK:-}
       - CLAUDISH_FAILOVER_1302_PATIENCE=${CLAUDISH_FAILOVER_1302_PATIENCE:-}
+      # #1545 — cumulative bound (ms) on that patience: the ladder stops
+      # before any retry that would pass it (155000 = 5 retries, the last at
+      # ~155 s), then the walk may pay the last rung. Empty = the whole
+      # ladder. Read per request, same container rule.
+      - CLAUDISH_FAILOVER_1302_PATIENCE_MS=${CLAUDISH_FAILOVER_1302_PATIENCE_MS:-}
       # #1124 — a walk step's QUOTA-class death benches that step (WALK-MARK);
       # "0" restores the fully stateless walk. Read per request.
       - CLAUDISH_FAILOVER_WALK_MARK=${CLAUDISH_FAILOVER_WALK_MARK:-}

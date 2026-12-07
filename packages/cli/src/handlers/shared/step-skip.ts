@@ -281,6 +281,44 @@ export function concurrencyPatienceDisabled(env: NodeJS.ProcessEnv = process.env
   return (env.CLAUDISH_FAILOVER_1302_PATIENCE || "").trim() === "0";
 }
 
+// ── #1545 — a bounded #1477 patience releases the last rung ──────────────────
+
+/**
+ * `CLAUDISH_FAILOVER_1302_PATIENCE_MS` — the cumulative backoff, in ms, at
+ * which the #1477 patience ladder stops. Read per request, like the switches
+ * around it. Returns 0 — "no bound", the whole ladder exactly as before #1545
+ * — for unset, empty (compose injects the name as `""`), invalid and `<= 0`.
+ * `CLAUDISH_FAILOVER_1302_PATIENCE=0` still outranks any value read here: it
+ * switches the patience off before a ladder exists to bound.
+ */
+export function read1302PatienceBoundMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = (env.CLAUDISH_FAILOVER_1302_PATIENCE_MS || "").trim();
+  if (!raw) return 0;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * Request-scoped: THIS request's #1477 patience was cut short by the bound and
+ * the contention persisted. The handler sets it with the bound that was in
+ * force, the walk site reads it and does not withhold the last rung — the
+ * request has waited as long as the operator allowed. A WeakMap, so the mark
+ * dies with the context; set only when the bound actually removed a rung (a
+ * bound the whole ladder fits under is not a bounded exhaustion, and keeps
+ * today's outcome). The walk site prints the value carried here, never a
+ * re-read of the environment.
+ */
+const boundedPatienceExhaustedContexts = new WeakMap<object, number>();
+
+export function markBoundedPatienceExhausted(c: object, boundMs: number): void {
+  boundedPatienceExhaustedContexts.set(c, boundMs);
+}
+
+/** The bound (ms) that cut this request's patience, or 0 when none did. */
+export function boundedPatienceExhaustedMs(c: object): number {
+  return boundedPatienceExhaustedContexts.get(c) ?? 0;
+}
+
 export async function hasNonLastWalkTarget(c: object): Promise<boolean> {
   try { return await cascadeWalkEligibleContexts.get(c)?.() ?? false; }
   catch { return false; }

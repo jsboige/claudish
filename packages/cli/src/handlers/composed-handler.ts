@@ -84,6 +84,8 @@ import {
   isCascadeWalkEligible,
   concurrencyPatienceDisabled,
   hasNonLastWalkTarget,
+  read1302PatienceBoundMs,
+  markBoundedPatienceExhausted,
 } from "./shared/step-skip.js";
 import { StepBusyError } from "./shared/concurrency-limiter.js";
 import { extractSessionKey, isQuotaExhaustion } from "../fork/failover.js";
@@ -1580,7 +1582,19 @@ export class ComposedHandler implements ModelHandler {
         !walkOwnsIt &&
         !isLivenessProbe(c)
       ) {
-        const recovered = await this.patientOverloadBackoff(doFetch, clientGone);
+        // #1545 — a cumulative bound on the #1477 patience, and on that one
+        // only: read per request, applied only to the walk-eligible 1302 the
+        // gate above selected. A non-1302 overload keeps the whole ladder, as
+        // do the in-stream loop, a cascade step and a probe (never here).
+        const patienceBoundMs =
+          concurrencyRefusal && isCascadeWalkEligible(c as unknown as object)
+            ? read1302PatienceBoundMs()
+            : 0;
+        // The ladder's full height, read once: what "the bound removed a rung"
+        // is measured against when the patience returns.
+        const ladderHeight = patientBackoffTimings.maxRetries;
+        const rungsWithin = patienceBoundMs > 0 ? patientRungsWithin(patienceBoundMs) : ladderHeight;
+        const recovered = await this.patientOverloadBackoff(doFetch, clientGone, rungsWithin);
         // #1209 (2/2) — the client left during the patience. The overload was
         // real and was logged as such; but a 529 answered here would walk the
         // cascade onto a paid step (and move the session pin) for a client
@@ -1594,6 +1608,18 @@ export class ComposedHandler implements ModelHandler {
         }
         if (recovered) response = recovered;
         // null = exhausted → response stays the overload → !response.ok below → 529
+        // #1545 — exhausted AFTER the bound removed a rung: the request has
+        // waited as long as the operator allowed. The annotated 529 goes on
+        // exactly as above; the mark tells the walk site not to withhold the
+        // last rung behind it. Without the mark (no bound, or the whole
+        // ladder fit under it) today's outcome stands.
+        else if (rungsWithin < ladderHeight) {
+          markBoundedPatienceExhausted(c as unknown as object, patienceBoundMs);
+          log(
+            `[Overload] [${this.provider.displayName}] bounded patience exhausted — ${rungsWithin}/${ladderHeight} retries fit within ${patienceBoundMs}ms, still HTTP ${response.status} (#1545)`,
+            true // forceConsole — operational event
+          );
+        }
       } else if (transientContention && !stepConcurrencyRefusal && !walkOwnsIt) {
         // #1239 — reached only by a liveness probe (the first branch took every
         // other waiting request). `response` stays the overload: nothing is
@@ -2732,10 +2758,17 @@ export class ComposedHandler implements ModelHandler {
      * logged as a failed retry. Undefined for streaming clients (and for the
      * in-stream caller below) — no behaviour change there.
      */
-    clientGone?: AbortSignal
+    clientGone?: AbortSignal,
+    /**
+     * #1545 — how many rungs THIS request may climb: the whole ladder, or
+     * fewer when a cumulative bound cut it (`patientRungsWithin`). The log
+     * line below keeps naming the ladder's full height, so a bounded run is
+     * readable as `n/<full>`.
+     */
+    maxRungs: number = patientBackoffTimings.maxRetries
   ): Promise<Response | null> {
     const maxRetries = patientBackoffTimings.maxRetries;
-    for (let attempt = 0; attempt < maxRetries; attempt++) {
+    for (let attempt = 0; attempt < Math.min(maxRetries, maxRungs); attempt++) {
       const backoffMs =
         Math.min(patientBackoffTimings.baseDelayMs * 2 ** attempt, 150000) +
         // Jitter capped at 20% of the base so the test hook (base in
@@ -2833,6 +2866,34 @@ export function setPatientBackoffTimingsForTests(
 ): void {
   if (t) Object.assign(patientBackoffTimings, t);
   else Object.assign(patientBackoffTimings, { maxRetries: 6, baseDelayMs: 5000 });
+}
+
+/**
+ * #1545 — how many rungs of the patience ladder fit under a cumulative bound.
+ * A retry is issued only when the NOMINAL backoff accumulated before it (each
+ * rung's delay capped at 150 s, as in the loop) does not exceed the bound; so
+ * the ladder stops BEFORE any retry that would push the total past it. At the
+ * production timings the cumulative is 5 / 15 / 35 / 75 / 155 / 305 s:
+ * `155000` ⇒ 5 retries, the last issued at ~155 s. Jitter is not counted — it
+ * never excludes a rung, so the wait may overrun the bound by at most the last
+ * rung's jitter (1 s at the production base). `0` = no bound, the whole ladder.
+ *
+ * Pure in the timings it is handed: the route pins call it with the
+ * production values directly, without paying them.
+ */
+export function patientRungsWithin(
+  boundMs: number,
+  timings: { maxRetries: number; baseDelayMs: number } = patientBackoffTimings
+): number {
+  let cumulative = 0;
+  let rungs = 0;
+  for (let attempt = 0; attempt < timings.maxRetries; attempt++) {
+    const next = cumulative + Math.min(timings.baseDelayMs * 2 ** attempt, 150000);
+    if (boundMs > 0 && next > boundMs) break;
+    cumulative = next;
+    rungs++;
+  }
+  return rungs;
 }
 
 /**

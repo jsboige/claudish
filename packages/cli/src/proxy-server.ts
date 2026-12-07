@@ -160,6 +160,7 @@ import {
   isConcurrencyRefusalWalk,
   concurrencyPatienceDisabled,
   isAnnotatedConcurrencyRefusal,
+  boundedPatienceExhaustedMs,
 } from "./handlers/shared/step-skip.js";
 import {
   endpointPrefixOf,
@@ -304,7 +305,10 @@ function relayLocalRefusal(
  * boot (`fork/client-gone-detect.ts`, published as `/health` `clientGoneDetect`:
  * bun 1.3.14 never surfaces it pre-write, bun >= 1.4 does).
  */
-const WALK_BUDGET_DEFAULT_MS = 300_000;
+// Exported for the #1545 arithmetic pin only: a bounded patience is sized
+// against THIS number, and a pin that retyped 300 000 would keep passing after
+// a change to the default.
+export const WALK_BUDGET_DEFAULT_MS = 300_000;
 function readWalkBudgetMs(): number {
   const raw = Number.parseInt((process.env.CLAUDISH_FAILOVER_WALK_BUDGET_MS || "").trim(), 10);
   return Number.isFinite(raw) && raw >= 0 ? raw : WALK_BUDGET_DEFAULT_MS;
@@ -2912,7 +2916,13 @@ export async function createProxyServer(
             nominalBucket: attemptBucket ?? undefined,
             machine: machineHeader,
           }).catch(() => null);
-          if (walk && !concurrencyPatienceDisabled() && isAnnotatedConcurrencyRefusal(response) && walk.stepIndex === rule.steps.length - 1) {
+          // #1545 — the handler's patience was cut by
+          // CLAUDISH_FAILOVER_1302_PATIENCE_MS and the contention persisted:
+          // the request has waited as long as the operator allowed, so the
+          // last rung is no longer withheld behind a longer wait. 0 = the
+          // patience ran whole (or never ran): the #1477 rule stands.
+          const boundedPatienceMs = boundedPatienceExhaustedMs(c as unknown as object);
+          if (walk && !concurrencyPatienceDisabled() && isAnnotatedConcurrencyRefusal(response) && walk.stepIndex === rule.steps.length - 1 && boundedPatienceMs <= 0) {
             // Reached only inside the walk budget: with the budget off (`0`) or
             // raised past the patience (then 529, the patience ran), or in the
             // narrow race where the handler's probe saw a non-last target
@@ -2929,7 +2939,7 @@ export async function createProxyServer(
           }
           if (walk) {
             log(
-              `[Failover] WALK ${role} one-shot (HTTP ${response.status} on nominal ${requestedModel}) → ${walk.concrete} (step ${walk.stepIndex})`,
+              `[Failover] WALK ${role} one-shot (HTTP ${response.status} on nominal ${requestedModel}) → ${walk.concrete} (step ${walk.stepIndex})${boundedPatienceMs > 0 ? ` (#1477 bounded patience ${boundedPatienceMs}ms exhausted)` : ""}`,
               true
             );
             // #598: ONE paid walk attempt, factored so the connection-class
