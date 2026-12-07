@@ -283,6 +283,7 @@ These are only needed if you want to use your own Google Cloud OAuth application
   - **`askedAt`**: ISO 8601 timestamp of when the user was last prompted. Absent means never prompted.
   - **`promptedVersion`**: Claudish version string at time of prompting.
 - **`routing`**: Custom routing rules (see Section 7). Absent means use default auto-routing chain.
+- **`apiKeys`** / **`endpoints`** (this fork's shared reader, `fork/server/stored-keys.ts`): maps of environment-variable name → value, copied into the environment when the CLI or the container proxy starts; an already-set variable wins. The container proxy prints **one line at its start, names and counts only, never a value**: `[Keys] loaded 3 stored key(s): DEEPSEEK_API_KEY, ZAI_API_KEY, ZAI_API_KEY2`. A profile it cannot read (unreadable file, empty, invalid JSON, not a JSON object) prints `[Keys] profile unreadable (<reason>) — 0 stored key loaded` and the start goes on — every stored key is then absent, which is what the line is for (#1525). The reason comes from a closed vocabulary, never from the parser's message (it quotes the text around the fault). The CLI prints nothing when the profile reads fine and the unreadable line on stderr. Pins K1525a–m: `fork/server/stored-keys.test.ts`.
 
 ### 4.2 `.claudish.json` (Local/Project Configuration)
 

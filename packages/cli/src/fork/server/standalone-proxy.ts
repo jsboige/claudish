@@ -12,39 +12,11 @@
 import { config } from "dotenv";
 config({ quiet: true });
 
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { loadStoredApiKeys } from "./stored-keys.js";
 
-// Load stored API keys from ~/.claudish/config.json
-function loadStoredApiKeys(): void {
-  try {
-    const configPath = process.env.CLAUDISH_CONFIG_PATH ?? join(homedir(), ".claudish", "config.json");
-    if (!existsSync(configPath)) return;
-    const raw = readFileSync(configPath, "utf-8");
-    const cfg = JSON.parse(raw) as {
-      apiKeys?: Record<string, string>;
-      endpoints?: Record<string, string>;
-    };
-    if (cfg.apiKeys) {
-      for (const [envVar, value] of Object.entries(cfg.apiKeys)) {
-        if (!process.env[envVar] && typeof value === "string") {
-          process.env[envVar] = value;
-        }
-      }
-    }
-    if (cfg.endpoints) {
-      for (const [envVar, value] of Object.entries(cfg.endpoints)) {
-        if (!process.env[envVar] && typeof value === "string") {
-          process.env[envVar] = value;
-        }
-      }
-    }
-  } catch {
-    // Silently ignore
-  }
-}
-
+// Stored profile keys → the environment (#1525): one line at the start, names
+// and counts only. A profile that cannot be read says so instead of taking
+// every stored key with it in silence — the start is not stopped.
 loadStoredApiKeys();
 
 // Parse --port and --host from args
