@@ -48,6 +48,7 @@ import { parseModelSpec } from "./providers/model-parser.js";
 import { API_KEY_MAP } from "./providers/api-key-map.js";
 import { resolveRemoteProvider } from "./providers/remote-provider-registry.js";
 import { resolveModelProvider } from "./providers/provider-resolver.js";
+import { getProviderByName } from "./providers/provider-definitions.js";
 import { warmPricingCache } from "./services/pricing-cache.js";
 import { warmRecommendedModels } from "./model-loader.js";
 import {
@@ -1674,6 +1675,29 @@ export async function createProxyServer(
       // openrouter@... (and its or@ shortcut — parseModelSpec normalizes both)
       // legitimately uses the OpenRouter handler below.
       if (parsedExplicit.provider !== "openrouter") {
+        // #1534 — "no credential" is only the right reading for a provider this
+        // proxy KNOWS. An unknown name lands here exactly the same way (nothing
+        // to build a handler from), and the usual way to write one is a
+        // REVERSED spec: `model@endpoint` where `endpoint@model` was meant. The
+        // old wording then sent the operator hunting a credential that was in
+        // place. Known = a keyed builtin (API_KEY_MAP), any other builtin
+        // definition, or a custom endpoint registered at startup
+        // (getProviderByName reads the builtin cache, then the runtime
+        // registry). `custom-url` is a URL model, not a provider spec: its
+        // wording is not this issue's.
+        const isKnownProvider = (name: string): boolean =>
+          API_KEY_MAP[name] !== undefined || getProviderByName(name) !== undefined;
+        if (parsedExplicit.provider !== "custom-url" && !isKnownProvider(parsedExplicit.provider)) {
+          // The swapped spec is offered only when ITS provider half is one this
+          // proxy knows — never a guess assembled from two unknown names.
+          const swapped = parseModelSpec(`${parsedExplicit.model}@${parsedExplicit.provider}`);
+          const suggestion = isKnownProvider(swapped.provider)
+            ? ` — did you mean "${parsedExplicit.model}@${parsedExplicit.provider}"?`
+            : "";
+          throw new RoutingError(
+            `Explicit model "${target}" could not be routed — unknown provider "${parsedExplicit.provider}".${suggestion}`
+          );
+        }
         const keyInfo = API_KEY_MAP[parsedExplicit.provider];
         const keyNames = keyInfo
           ? [keyInfo.envVar, ...(keyInfo.aliases ?? [])].join(" or ")

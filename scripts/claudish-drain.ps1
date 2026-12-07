@@ -127,12 +127,25 @@
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\claudish-drain.ps1 `
 #       -Detach -Reason <why> [-Recreate -EnvFile <path> [-ComposeDir <dir>]] `
-#           [-AllowCascadeChange] [-AllowImageChange] [-ClaudishHome <dir>]
+#           [-AllowCascadeChange] [-AllowImageChange] [-RequireZero] `
+#           [-ClaudishHome <dir>]
 #
 # -AllowCascadeChange (#716) and -AllowImageChange (#1395) are the two
 # deliberate-edit escapes: a recreate that changes the armed cascade, or the
 # image compose would deploy, is REFUSED unless the operator says so. They
 # are separate switches on purpose — they change different things.
+#
+# -RequireZero (#1466) is "only on a zero". An ACK that accepts the gesture
+# ONLY on a true zero (nothing streaming AND nothing awaiting its first
+# byte) is written as this switch. The WHOLE wait budget (-MaxWaitSec) is
+# spent waiting for one — there is no quietest-moment phase — and a run
+# that sees none by then performs NO gesture: no restart, no recreate, no
+# admission freeze, not one docker call. It writes
+#   OUTCOME aborted (<reason>: no zero within <N>s, quietest was <K> stream(s) - nothing restarted)
+# and the standalone form exits 2. A lost /health signal is the same
+# abort: a zero nobody observed is not a zero. Without the switch the drain
+# always lands, exactly as before — the nightly restart must keep landing
+# on a busy night. Forwarded to the -Detach child.
 #
 # -Detach relaunches this script as a hidden child (always powershell.exe,
 # the interpreter the scheduled tasks run) with every argument quoted,
@@ -146,6 +159,9 @@
 #   exit 4 = no START line within -DetachStartupTimeoutSec while the child
 #            may STILL be running — do NOT relaunch, inspect the stderr
 #            capture named in the output.
+# Those are the LAUNCHER's codes. The child itself exits 0 (the gesture
+# happened), 1 (it failed, was refused, deferred or was a no-op) or, with
+# -RequireZero only, 2 (no zero was observed, nothing was done — #1466).
 # Known limit, loud by design: a -Reason VALUE that starts like a parameter
 # name ("-Recreate …") makes the child die at parameter binding — exit 3 with
 # the binding error in the stderr capture, never a silent no-op.
@@ -195,6 +211,13 @@ param(
     # three-week-old build on 03/12). This switch says the image change is
     # deliberate — the sanctioned path is an explicit switch.
     [switch]$AllowImageChange,
+    # #1466 — "only on a zero": the gesture happens ONLY on a true zero that
+    # the drain observed. The whole wait budget (-MaxWaitSec) goes to that
+    # wait; no zero by its end means no restart, no recreate and no
+    # admission freeze — one `OUTCOME aborted` line, and the standalone
+    # form exits 2. Forwarded to the -Detach child. Without the switch
+    # nothing changes: the drain always lands.
+    [switch]$RequireZero,
     # #312 — detached launch for agent callers: re-launch this script as a
     # hidden child with EVERY argument quoted, stdout+stderr captured to
     # per-run files under $ClaudishHome, and return on the child's proof of
@@ -1290,6 +1313,10 @@ function Invoke-ClaudishDrainedRestartImpl {
         [switch]$AllowCascadeChange,
         # #1395 — forwarded to the impl; the image guard's deliberate escape.
         [switch]$AllowImageChange,
+        # #1466 — the gesture happens ONLY on an observed true zero (see the
+        # wait loop). No zero within the budget: no docker call, one OUTCOME
+        # "aborted", $false.
+        [switch]$RequireZero,
         # #368 — collector script for the pre-gesture failover-events tick.
         # Default reads the script-scope $DrainFailoverTickCollector (the
         # suite sets it to '' after dot-sourcing, skipping the tick).
@@ -1609,7 +1636,10 @@ function Invoke-ClaudishDrainedRestartImpl {
     # not just the watchdog. The hang path (MaxWait 120) gains the same
     # dip-picking at observe 60 — strictly earlier than the cap, never
     # later: $MaxWait still gates the loop.
-    if ($ObserveSec -ge $MaxWait -and $MaxWait -gt 0) {
+    # #1466 — no clamp under -RequireZero: that mode has no quietest-moment
+    # phase to give a window to. $ObserveSec plays no part in it at all —
+    # the whole budget is the zero wait.
+    if ($ObserveSec -ge $MaxWait -and $MaxWait -gt 0 -and -not $RequireZero) {
         $clampedObserve = [int]($MaxWait / 2)
         Write-DrainLog "DRAIN ($Reason): ObserveSec ${ObserveSec}s >= MaxWait ${MaxWait}s — clamping observe to ${clampedObserve}s so the quietest-moment phase gets a window (#925)"
         $ObserveSec = $clampedObserve
@@ -1627,6 +1657,15 @@ function Invoke-ClaudishDrainedRestartImpl {
         $script:DrainDeferral = [pscustomobject]@{ NoSignal = $true; Streams = 0; Pending = 0; Quietest = $null; Cap = $MaxCut; Waited = 0 }
         Write-DrainLog "RESTART DEFERRED ($Reason): no activeStreams signal from any door ($($probeDoors -join ', ')) for container '$Container' - an elective restart does not cut an unknown number of clients (cap $MaxCut, #1291) - nothing restarted"
         Write-DrainOutcome "deferred" "${Reason}: no /health signal, cap $MaxCut - nothing restarted"
+        return $false
+    }
+    if ($null -eq $health -and $RequireZero) {
+        # #1466 — no counter at all, so no zero was ever observed. The
+        # default path below restarts undrained; this one does nothing: a
+        # gesture bound "only on a zero" has no zero to stand on, and a
+        # silent /health is not a quiet proxy.
+        Write-DrainLog "RESTART ABORTED ($Reason): no activeStreams signal from any door ($($probeDoors -join ', ')) for container '$Container' — no true zero was observed, nothing restarted (-RequireZero, #1466)"
+        Write-DrainOutcome "aborted" "${Reason}: no /health signal from any door — no zero observed, nothing restarted"
         return $false
     }
     if ($null -eq $health) {
@@ -1694,6 +1733,15 @@ function Invoke-ClaudishDrainedRestartImpl {
                     Write-DrainOutcome "deferred" "${Reason}: /health signal lost after ${waited}s, cap $MaxCut - nothing restarted"
                     return $false
                 }
+                if ($RequireZero) {
+                    # #1466 — the counters went away mid-wait: from here on
+                    # nobody can say whether a zero came (a zero seen BEFORE
+                    # the loss would already have ended the wait). The
+                    # default path proceeds, below; this one stops.
+                    Write-DrainLog "RESTART ABORTED ($Reason): lost the activeStreams signal after ${waited}s — every door silent ($($probeDoors -join ', ')) — no true zero was observed, nothing restarted (-RequireZero, #1466) (wall $([int][math]::Floor($drainClock.Elapsed.TotalSeconds))s)"
+                    Write-DrainOutcome "aborted" "${Reason}: /health signal lost after ${waited}s — no zero observed, nothing restarted"
+                    return $false
+                }
                 Write-DrainLog "RESTART ($Reason): lost the activeStreams signal after ${waited}s — every door silent ($($probeDoors -join ', ')) — proceeding (wall $([int][math]::Floor($drainClock.Elapsed.TotalSeconds))s)"
                 $active = $null
                 break
@@ -1707,7 +1755,15 @@ function Invoke-ClaudishDrainedRestartImpl {
             }
             if ($active -lt $seenMin) { $seenMin = $active }
 
-            if ($target -lt 0) {
+            if ($RequireZero) {
+                # #1466 — the strict phase for the WHOLE budget: there is no
+                # quietest-moment give-up and no relax. A true zero ends the
+                # wait right here, BEFORE the loop's own bound is asked
+                # again, so a zero read on the very last poll counts. No
+                # zero means the budget ends the loop, and what follows it
+                # is the abort below.
+                if ($active -le 0 -and $pending -le 0) { break }
+            } elseif ($target -lt 0) {
                 if ($waited -ge $ObserveSec) {
                     $target = $seenMin
                     $sinceRelax = 0
@@ -1733,6 +1789,22 @@ function Invoke-ClaudishDrainedRestartImpl {
             # The clock ran out before the poll count did: a read cost more
             # than its poll interval (a silent door costs up to 5 s per read).
             Write-DrainLog "DRAIN ($Reason): wall-clock budget reached at ${wallSec}s (${waited} nominal poll(s) of $MaxWait) - a read cost more than its poll interval, the wait stops on the clock (#1310 point 2)"
+        }
+        if ($RequireZero) {
+            # #1466 — the wait is over. It ended on a true-zero sample (the
+            # loop broke on one) or on the budget ($MaxWait, or the wall
+            # clock, #1310) with no zero: the LAST SAMPLE tells which — never
+            # a flag, a poll count or a relaxed target. No zero: no gesture
+            # at all. Nothing was armed yet (the admission freeze is taken
+            # after the wait, below), so there is nothing to release either.
+            # The predicate is the loop's own, on the sample it ended with.
+            if (-not ($active -le 0 -and $pending -le 0)) {
+                $pendingNote = ''
+                if ($pending -gt 0) { $pendingNote = " + $pending client(s) awaiting their first byte" }
+                Write-DrainLog "RESTART ABORTED ($Reason): started at $initial stream(s), waited ${waited}s, no true zero — quietest was $seenMin stream(s)$pendingNote — nothing restarted (-RequireZero, #1466)$wallTag"
+                Write-DrainOutcome "aborted" "${Reason}: no zero within ${waited}s, quietest was $seenMin stream(s) — nothing restarted"
+                return $false
+            }
         }
         # Decision instant: loop exit. Instrumented 2026-08-25 per the replay
         # study (msg 14:41/14:47) — the decision->action delay d dominates the
@@ -2005,6 +2077,8 @@ function Invoke-ClaudishDrainedRestart {
         [switch]$AllowCascadeChange,
         # #1395 — forwarded to the impl; the image guard's deliberate escape.
         [switch]$AllowImageChange,
+        # #1466 — forwarded to the impl: "only on a zero".
+        [switch]$RequireZero,
         # #368 — forwarded to the impl when bound (unbound callers fall to
         # the impl's own defaults, which read the script-scope collector path).
         [string]$FailoverTickCollectorPath,
@@ -2413,7 +2487,11 @@ function Get-DrainDetachForwardedArguments {
         # #1395 — forwarded to the child, like #716's consent: the guard runs
         # in the child, and dropping the consent would turn every detached
         # deliberate image change into a refusal.
-        [switch]$AllowImageChange
+        [switch]$AllowImageChange,
+        # #1466 — "only on a zero", forwarded to the child. Dropping it here
+        # would turn every detached conditional ACK into an unconditional
+        # restart: the switch is the whole consent.
+        [switch]$RequireZero
     )
     $parts = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ScriptPath,
         '-Reason', $Reason,
@@ -2432,6 +2510,9 @@ function Get-DrainDetachForwardedArguments {
     if ($AllowCascadeChange) { $parts += '-AllowCascadeChange' }
     # #1395 — same rule for the image guard's consent.
     if ($AllowImageChange) { $parts += '-AllowImageChange' }
+    # #1466 — same rule for the conditional consent: an ACK "only on a zero"
+    # that loses its switch in the child becomes a plain drain, and lands.
+    if ($RequireZero) { $parts += '-RequireZero' }
     return $parts
 }
 
@@ -2483,7 +2564,7 @@ if ($MyInvocation.InvocationName -ne '.') {
             -Reason $Reason -ContainerName $ContainerName -ProxyUrl $ProxyUrl `
             -MaxWaitSec $MaxWaitSec -LogPath $LogPath -ClaudishHome $ClaudishHome `
             -EnvFile $EnvFile -ComposeDir $ComposeDir -Recreate:$Recreate -RemoveCreatedTwins:$RemoveCreatedTwins `
-            -AllowCascadeChange:$AllowCascadeChange -AllowImageChange:$AllowImageChange
+            -AllowCascadeChange:$AllowCascadeChange -AllowImageChange:$AllowImageChange -RequireZero:$RequireZero
         $detachResult = Start-DrainDetached -ArgumentString (Join-DrainDetachArguments $detachParts) `
             -ClaudishHomeDir $ClaudishHome -WatchLogPath $LogPath -TimeoutSec $DetachStartupTimeoutSec
         if ($detachResult.Ok) {
@@ -2514,6 +2595,11 @@ if ($MyInvocation.InvocationName -ne '.') {
     # observe window — and the -Detach parent above treats this line (matched
     # on this child's pid) as the only proof that the launch worked.
     Write-DrainLog "START pid $PID — drained restart begins (reason: $Reason)"
-    $ok = Invoke-ClaudishDrainedRestart -Reason $Reason -Recreate:$Recreate -EnvFile $EnvFile -ComposeDir $ComposeDir -RemoveCreatedTwins:$RemoveCreatedTwins -AllowCascadeChange:$AllowCascadeChange -AllowImageChange:$AllowImageChange
-    exit $(if ($ok) { 0 } else { 1 })
+    $ok = Invoke-ClaudishDrainedRestart -Reason $Reason -Recreate:$Recreate -EnvFile $EnvFile -ComposeDir $ComposeDir -RemoveCreatedTwins:$RemoveCreatedTwins -AllowCascadeChange:$AllowCascadeChange -AllowImageChange:$AllowImageChange -RequireZero:$RequireZero
+    if ($ok) { exit 0 }
+    # #1466 — "only on a zero" that saw none is not a failure: nothing was
+    # attempted. Its own code, so a caller never reads a refused consent as
+    # a broken drain (1) — the terminal line names the cause either way.
+    if ($script:DrainOutcome -like 'aborted:*') { exit 2 }
+    exit 1
 }

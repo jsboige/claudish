@@ -1,9 +1,11 @@
 ﻿# claudish-model-version-watch.Tests.ps1 — pins for the version-watch organ
 #
 # Run under BOTH interpreters (bun run test:scripts / test:scripts:win51) —
-# production runs 5.1. Pure logic: no network, no docker, no scheduled task.
-# The networked runner is exercised by its -DryRun mode + the live arming
-# procedure, not by this suite.
+# production runs 5.1. The module pins are pure; the RUNNER is exercised end
+# to end (#1513) through scripts/tests/model-version-watch-sandbox.ps1, which
+# shadows both HTTP cmdlets the watch can reach with and fakes the internet
+# keyed by host: no network leaves the process, no credential is read, no
+# container is touched. Backups, refusals and reloads are asserted on DISK.
 #
 # Pester 5/6 structure: fixtures live in BeforeAll ($script: scope) — a
 # Describe-level plain variable is NOT visible inside It blocks, which is
@@ -47,8 +49,45 @@ Describe 'ConvertTo-ModelVersion parsing' {
         $v.Major | Should -Be 5
         $v.Minor | Should -Be 3
     }
+    It 'parses the MiniMax M shape: the M is a SERIES that stays in the family (#1513)' {
+        # Before #1513 this whole lane did not parse — `MiniMax-M3` was pinned
+        # unversioned here — so a MiniMax bump produced not one event.
+        $v = ConvertTo-ModelVersion -Id 'MiniMax-M3.1-Flash'
+        $v.Family | Should -Be 'MiniMax-M-Flash'
+        $v.Parent | Should -Be 'MiniMax-M'
+        $v.Tier | Should -Be '-Flash'
+        $v.Major | Should -Be 3
+        $v.Minor | Should -Be 1
+        $m4 = ConvertTo-ModelVersion -Id 'MiniMax-M4'
+        $m4.Family | Should -Be 'MiniMax-M'
+        [string]::IsNullOrEmpty($m4.Tier) | Should -Be $true
+        $m4.Minor | Should -Be 0
+        (ConvertTo-ModelVersion -Id 'MiniMax-M3').Major | Should -Be 3
+    }
+    It 'keeps `v` a version MARKER, never a series: deepseek-v4.1-flash stays deepseek-flash' {
+        $v = ConvertTo-ModelVersion -Id 'deepseek-v4.1-flash'
+        $v.Family | Should -Be 'deepseek-flash'
+        $v.Parent | Should -Be 'deepseek'
+    }
+    It 'never compares two series of one base: M and N are different families' {
+        (ConvertTo-ModelVersion -Id 'MiniMax-N3').Family | Should -Be 'MiniMax-N'
+        (ConvertTo-ModelVersion -Id 'MiniMax-N3').Family | Should -Not -Be (ConvertTo-ModelVersion -Id 'MiniMax-M3').Family
+    }
+    It 'names the parent and the tier of every versioned id' {
+        $v = ConvertTo-ModelVersion -Id 'gpt-6.1-sol'
+        $v.Parent | Should -Be 'gpt'
+        $v.Tier | Should -Be '-sol'
+        $g = ConvertTo-ModelVersion -Id 'glm-5.4'
+        $g.Parent | Should -Be 'glm'
+        [string]::IsNullOrEmpty($g.Tier) | Should -Be $true
+    }
+    It 'Get-LatestFamilyVersion reads the MiniMax shape: a newer minor of the TIER family, never the next major' {
+        $ids = @('MiniMax-M4', 'MiniMax-M3.1-Flash', 'MiniMax-M3.2-Flash')
+        (Get-LatestFamilyVersion -Family 'MiniMax-M-Flash' -AvailableIds $ids).Id | Should -Be 'MiniMax-M3.2-Flash'
+        (Get-LatestFamilyVersion -Family 'MiniMax-M' -AvailableIds $ids).Id | Should -Be 'MiniMax-M4'
+    }
     It 'returns null for rolling/unversioned ids' {
-        foreach ($id in @('gpt-reserve', 'MiniMax-M3', 'kimi-for-coding', 'mistral-medium-latest', 'deepseek-flash', 'codex-auto-review')) {
+        foreach ($id in @('gpt-reserve', 'kimi-for-coding', 'mistral-medium-latest', 'deepseek-flash', 'codex-auto-review')) {
             (ConvertTo-ModelVersion -Id $id) | Should -BeNullOrEmpty
         }
     }
@@ -149,7 +188,13 @@ Describe 'Compare-RoutingToFamilies decisions' {
     }
 }
 
-Describe 'Edit-RoutingForMinor surgery' {
+Describe 'Edit-ConfigForMinor surgery (#1513 - every pinned value, on disk, in place)' {
+    # Replaces Edit-RoutingForMinor (#307), which re-serialized the WHOLE
+    # config.json — the on-disk diff was every line of the file (indent and key
+    # order rewritten) — and never reached the profile role models. The edit
+    # now replaces the string tokens where they sit: this block keeps the #307
+    # pins (as a result object instead of a bare backup path) and adds what the
+    # in-place edit and the profile surface demand.
     BeforeAll {
         $script:tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("mvw-{0}.json" -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
         $script:config = @{
@@ -161,9 +206,11 @@ Describe 'Edit-RoutingForMinor surgery' {
             }
             profiles = @{ default = @{ models = @{ sonnet = 'glm-5.3' } } }
         }
+        $script:noBom = New-Object System.Text.UTF8Encoding($false)
+        $script:withBom = New-Object System.Text.UTF8Encoding($true)
     }
     BeforeEach {
-        [System.IO.File]::WriteAllText($script:tmp, ($script:config | ConvertTo-Json -Depth 16), (New-Object System.Text.UTF8Encoding($false)))
+        [System.IO.File]::WriteAllText($script:tmp, ($script:config | ConvertTo-Json -Depth 16), $script:noBom)
     }
     AfterAll {
         if (Test-Path $script:tmp) { Remove-Item $script:tmp -Force }
@@ -171,54 +218,65 @@ Describe 'Edit-RoutingForMinor surgery' {
     }
 
     It 'repins each spelling to its OWN target and registers the new spelling' {
-        $backup = Edit-RoutingForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
+        $r = Edit-ConfigForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
             -Repins @{ 'gpt-6-sol' = 'cx@gpt-6.1-sol'; 'gpt-5.6-sol' = 'cx@gpt-6.1-sol' } `
             -NewSpelling 'gpt-6.1-sol' -NewSpellingTarget 'cx@gpt-6.1-sol' -ProviderPrefixes @('cx@')
-        $backup | Should -Not -BeNullOrEmpty
-        (Test-Path $backup) | Should -Be $true
+        $r.Status | Should -Be 'applied'
+        $r.Backup | Should -Not -BeNullOrEmpty
+        (Test-Path -LiteralPath $r.Backup) | Should -Be $true
+        $r.Registered | Should -Be 'gpt-6.1-sol'
         $after = [System.IO.File]::ReadAllText($script:tmp) | ConvertFrom-Json
         $after.routing.'gpt-6-sol' | Should -Be 'cx@gpt-6.1-sol'
         $after.routing.'gpt-5.6-sol' | Should -Be 'cx@gpt-6.1-sol'
         $after.routing.'gpt-6.1-sol' | Should -Be 'cx@gpt-6.1-sol'
     }
-    It 'LEAVES a bare member in place — report-only, never edited (B1)' {
+    It 'the backup holds the PRE-edit file, byte for byte' {
+        $before = [System.IO.File]::ReadAllText($script:tmp)
+        $r = Edit-ConfigForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
+            -Repins @{ 'gpt-6-sol' = 'cx@gpt-6.1-sol' } -NewSpelling 'gpt-6.1-sol' -NewSpellingTarget 'cx@gpt-6.1-sol' -ProviderPrefixes @('cx@')
+        [System.IO.File]::ReadAllText($r.Backup) | Should -BeExactly $before
+    }
+    It 'LEAVES a bare member in place - report-only, never edited (B1)' {
         # A bare value resolves through the default chain, which this runner
         # does not list/probe; editing it would enter an unprobeable target.
-        $r = @{ routing = @{ 'gpt-6-sol' = @('gpt-6-sol') } }
-        [System.IO.File]::WriteAllText($script:tmp, ($r | ConvertTo-Json -Depth 16), (New-Object System.Text.UTF8Encoding($false)))
-        $null = Edit-RoutingForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
+        $routing = @{ routing = @{ 'gpt-6-sol' = @('gpt-6-sol') } }
+        [System.IO.File]::WriteAllText($script:tmp, ($routing | ConvertTo-Json -Depth 16), $script:noBom)
+        $r = Edit-ConfigForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
             -Repins @{ 'gpt-6-sol' = 'gpt-6.1-sol' } -NewSpelling 'gpt-6.1-sol' -NewSpellingTarget 'gpt-6.1-sol' `
             -ProviderPrefixes @('cx@')
         $after = [System.IO.File]::ReadAllText($script:tmp) | ConvertFrom-Json
         $after.routing.'gpt-6-sol' | Should -Be 'gpt-6-sol'   # untouched
+        @($r.Touched) -notcontains 'routing.gpt-6-sol' | Should -Be $true
     }
     It 'moves ONLY the watched-provider member of a same-family chain; the other stays in place (B2)' {
-        # The defect this pins: a single target per spelling was written into
-        # EVERY member of the family, duplicating the survivor and deleting the
-        # oai@ lane (cx@gpt-6-sol, oai@gpt-6-sol -> oai@gpt-6.1-sol x2).
-        $r = @{ routing = @{ 'sonnet' = @('cx@gpt-6-sol', 'oai@gpt-6-sol') } }
-        [System.IO.File]::WriteAllText($script:tmp, ($r | ConvertTo-Json -Depth 16), (New-Object System.Text.UTF8Encoding($false)))
-        $null = Edit-RoutingForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
+        # The #307 defect this keeps: a single target per spelling was written
+        # into EVERY member of the family, duplicating the survivor and deleting
+        # the oai@ lane (cx@gpt-6-sol, oai@gpt-6-sol -> oai@gpt-6.1-sol x2).
+        $routing = @{ routing = @{ 'sonnet' = @('cx@gpt-6-sol', 'oai@gpt-6-sol') } }
+        [System.IO.File]::WriteAllText($script:tmp, ($routing | ConvertTo-Json -Depth 16), $script:noBom)
+        $r = Edit-ConfigForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
             -Repins @{ 'sonnet' = 'cx@gpt-6.1-sol' } -NewSpelling 'gpt-6.1-sol' -NewSpellingTarget 'cx@gpt-6.1-sol' `
             -ProviderPrefixes @('cx@')
         $after = [System.IO.File]::ReadAllText($script:tmp) | ConvertFrom-Json
         @($after.routing.sonnet).Count | Should -Be 2
         @($after.routing.sonnet)[0] | Should -Be 'cx@gpt-6.1-sol'   # cx@ member moved
         @($after.routing.sonnet)[1] | Should -Be 'oai@gpt-6-sol'    # oai@ member untouched, in place
+        @($r.Touched) | Should -Contain 'routing.sonnet[0]'
+        @($r.Touched) -notcontains 'routing.sonnet[1]' | Should -Be $true
     }
     It 'keeps the member OWN prefix when it differs from the repin (codex@ stays codex@)' {
-        $r = @{ routing = @{ 'gpt-6-sol' = @('codex@gpt-6-sol') } }
-        [System.IO.File]::WriteAllText($script:tmp, ($r | ConvertTo-Json -Depth 16), (New-Object System.Text.UTF8Encoding($false)))
-        $null = Edit-RoutingForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
+        $routing = @{ routing = @{ 'gpt-6-sol' = @('codex@gpt-6-sol') } }
+        [System.IO.File]::WriteAllText($script:tmp, ($routing | ConvertTo-Json -Depth 16), $script:noBom)
+        $null = Edit-ConfigForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
             -Repins @{ 'gpt-6-sol' = 'cx@gpt-6.1-sol' } -NewSpelling 'gpt-6.1-sol' -NewSpellingTarget 'cx@gpt-6.1-sol' `
             -ProviderPrefixes @('cx@', 'codex@')
         $after = [System.IO.File]::ReadAllText($script:tmp) | ConvertFrom-Json
         $after.routing.'gpt-6-sol' | Should -Be 'codex@gpt-6.1-sol'
     }
     It 'preserves the OTHER-family member of a multi-target spelling' {
-        $r = @{ routing = @{ 'sonnet' = @('cx@gpt-6-sol', 'gc@glm-5.3') } }
-        [System.IO.File]::WriteAllText($script:tmp, ($r | ConvertTo-Json -Depth 16), (New-Object System.Text.UTF8Encoding($false)))
-        $null = Edit-RoutingForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
+        $routing = @{ routing = @{ 'sonnet' = @('cx@gpt-6-sol', 'gc@glm-5.3') } }
+        [System.IO.File]::WriteAllText($script:tmp, ($routing | ConvertTo-Json -Depth 16), $script:noBom)
+        $null = Edit-ConfigForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
             -Repins @{ 'sonnet' = 'cx@gpt-6.1-sol' } -NewSpelling 'gpt-6.1-sol' -NewSpellingTarget 'cx@gpt-6.1-sol' -ProviderPrefixes @('cx@')
         $after = [System.IO.File]::ReadAllText($script:tmp) | ConvertFrom-Json
         @($after.routing.sonnet).Count | Should -Be 2
@@ -226,39 +284,268 @@ Describe 'Edit-RoutingForMinor surgery' {
         @($after.routing.sonnet)[1] | Should -Be 'gc@glm-5.3'       # glm member preserved in place
     }
     It 'leaves other families, apiKeys and profiles intact in value' {
-        $null = Edit-RoutingForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
+        $null = Edit-ConfigForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
             -Repins @{ 'gpt-6-sol' = 'cx@gpt-6.1-sol' } -NewSpelling 'gpt-6.1-sol' -NewSpellingTarget 'cx@gpt-6.1-sol' -ProviderPrefixes @('cx@')
         $after = [System.IO.File]::ReadAllText($script:tmp) | ConvertFrom-Json
         $after.routing.'glm-5.3' | Should -Be 'gc@glm-5.3'
         $after.apiKeys.DEMO_KEY | Should -Be 'value-that-must-survive'
-        $after.profiles.default.models.sonnet | Should -Be 'glm-5.3'
+        $after.profiles.default.models.sonnet | Should -Be 'glm-5.3'   # bare: never eligible
     }
-    It 'refuses on unparseable config (returns null, file untouched)' {
-        [System.IO.File]::WriteAllText($script:tmp, 'this is not json {{{', (New-Object System.Text.UTF8Encoding($false)))
-        $before = [System.IO.File]::ReadAllText($script:tmp)
-        $r = Edit-RoutingForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
-            -Repins @{ 'gpt-6-sol' = 'cx@gpt-6.1-sol' } -NewSpelling 'gpt-6.1-sol' -NewSpellingTarget 'cx@gpt-6.1-sol' -ProviderPrefixes @('cx@')
-        $r | Should -BeNullOrEmpty
-        [System.IO.File]::ReadAllText($script:tmp) | Should -Be $before
+    It 'repins a PROFILE role model on the probed provider, by its key (z.ai glm-5.N on gc@)' {
+        $cfg = @{
+            routing  = @{ 'glm-5.3' = @('gc@glm-5.3') }
+            profiles = @{ hub = @{ models = @{ sonnet = 'gc@glm-5.3'; haiku = 'mmc@MiniMax-M3.1-Flash' } } }
+        }
+        [System.IO.File]::WriteAllText($script:tmp, ($cfg | ConvertTo-Json -Depth 16), $script:noBom)
+        $r = Edit-ConfigForMinor -ConfigPath $script:tmp -Family 'glm' `
+            -Repins @{ 'glm-5.3' = 'gc@glm-5.4' } `
+            -ProfileRepins @{ 'profiles.hub.models.sonnet' = 'gc@glm-5.4' } `
+            -NewSpelling 'glm-5.4' -NewSpellingTarget 'gc@glm-5.4' -ProviderPrefixes @('gc@')
+        $r.Status | Should -Be 'applied'
+        @($r.Touched) | Should -Contain 'profiles.hub.models.sonnet'
+        $after = [System.IO.File]::ReadAllText($script:tmp) | ConvertFrom-Json
+        $after.profiles.hub.models.sonnet | Should -Be 'gc@glm-5.4'
+        $after.profiles.hub.models.haiku | Should -Be 'mmc@MiniMax-M3.1-Flash'   # other family, other provider
     }
-    It 'refuses on a missing file' {
-        (Edit-RoutingForMinor -ConfigPath "$($script:tmp)-absent" -Family 'gpt-sol' `
-            -Repins @{ 'gpt-6-sol' = 'cx@gpt-6.1-sol' } -NewSpelling 'gpt-6.1-sol' -NewSpellingTarget 'cx@gpt-6.1-sol' -ProviderPrefixes @('cx@')) | Should -BeNullOrEmpty
+    It 'the MiniMax M3.1 shape: routing and profile move together, the M stays in the family' {
+        $cfg = @{
+            routing  = @{ 'mini' = @('mmc@MiniMax-M3.1-Flash') }
+            profiles = @{ hub = @{ models = @{ haiku = 'mmc@MiniMax-M3.1-Flash' } } }
+        }
+        [System.IO.File]::WriteAllText($script:tmp, ($cfg | ConvertTo-Json -Depth 16), $script:noBom)
+        $null = Edit-ConfigForMinor -ConfigPath $script:tmp -Family 'MiniMax-M-Flash' `
+            -Repins @{ 'mini' = 'mmc@MiniMax-M3.2-Flash' } `
+            -ProfileRepins @{ 'profiles.hub.models.haiku' = 'mmc@MiniMax-M3.2-Flash' } `
+            -NewSpelling 'MiniMax-M3.2-Flash' -NewSpellingTarget 'mmc@MiniMax-M3.2-Flash' -ProviderPrefixes @('mmc@')
+        $after = [System.IO.File]::ReadAllText($script:tmp) | ConvertFrom-Json
+        $after.routing.mini | Should -Be 'mmc@MiniMax-M3.2-Flash'
+        $after.profiles.hub.models.haiku | Should -Be 'mmc@MiniMax-M3.2-Flash'
+        $after.routing.'MiniMax-M3.2-Flash' | Should -Be 'mmc@MiniMax-M3.2-Flash'
     }
-    It 'is idempotent when the target already holds the value (no diff, no backup)' {
-        $null = Edit-RoutingForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
+    It 'a profile entry on ANOTHER provider is never moved, even when listed in -ProfileRepins' {
+        $cfg = @{
+            routing  = @{ 'glm-5.3' = @('gc@glm-5.3') }
+            profiles = @{ hub = @{ models = @{ opus = 'zai@glm-5.3' } } }
+        }
+        [System.IO.File]::WriteAllText($script:tmp, ($cfg | ConvertTo-Json -Depth 16), $script:noBom)
+        $r = Edit-ConfigForMinor -ConfigPath $script:tmp -Family 'glm' `
+            -Repins @{ 'glm-5.3' = 'gc@glm-5.4' } `
+            -ProfileRepins @{ 'profiles.hub.models.opus' = 'gc@glm-5.4' } `
+            -NewSpelling 'glm-5.4' -NewSpellingTarget 'gc@glm-5.4' -ProviderPrefixes @('gc@')
+        $after = [System.IO.File]::ReadAllText($script:tmp) | ConvertFrom-Json
+        $after.profiles.hub.models.opus | Should -Be 'zai@glm-5.3'
+        @($r.Touched) -notcontains 'profiles.hub.models.opus' | Should -Be $true
+    }
+    It 'an existing new-spelling key that already serves the new model through ANOTHER provider is left alone' {
+        # The fix a first draft needed: the key exists (registered by another
+        # provider on an earlier tick) and already holds the new model.
+        $cfg = @{ routing = @{ 'glm-5.3' = @('gc@glm-5.3'); 'glm-5.4' = @('mistral@glm-5.4') } }
+        [System.IO.File]::WriteAllText($script:tmp, ($cfg | ConvertTo-Json -Depth 16), $script:noBom)
+        $r = Edit-ConfigForMinor -ConfigPath $script:tmp -Family 'glm' `
+            -Repins @{ 'glm-5.3' = 'gc@glm-5.4' } -NewSpelling 'glm-5.4' -NewSpellingTarget 'gc@glm-5.4' -ProviderPrefixes @('gc@')
+        $r.Status | Should -Be 'applied'
+        $r.Registered | Should -Be ''                                   # not overwritten
+        @($r.Touched) -notcontains 'routing.glm-5.4' | Should -Be $true
+        $after = [System.IO.File]::ReadAllText($script:tmp) | ConvertFrom-Json
+        $after.routing.'glm-5.4' | Should -Be 'mistral@glm-5.4'
+    }
+    It 'an existing new-spelling key that does NOT hold the new model is corrected' {
+        $cfg = @{ routing = @{ 'gpt-6-sol' = @('cx@gpt-6-sol'); 'gpt-6.1-sol' = @('cx@gpt-6-sol') } }
+        [System.IO.File]::WriteAllText($script:tmp, ($cfg | ConvertTo-Json -Depth 16), $script:noBom)
+        $r = Edit-ConfigForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
             -Repins @{ 'gpt-6-sol' = 'cx@gpt-6.1-sol' } -NewSpelling 'gpt-6.1-sol' -NewSpellingTarget 'cx@gpt-6.1-sol' -ProviderPrefixes @('cx@')
-        $b1 = (Get-ChildItem "$($script:tmp).bak-*").Count
-        # Second call with the same targets: every spelling and the new-spelling
-        # entry already hold the value — $changed stays false, null returned,
-        # NO second backup. (Pinned because the first draft set $changed
-        # unconditionally and wrote a fresh backup every run.)
-        $r2 = Edit-RoutingForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
+        $r.Registered | Should -Be 'gpt-6.1-sol'
+        $after = [System.IO.File]::ReadAllText($script:tmp) | ConvertFrom-Json
+        $after.routing.'gpt-6.1-sol' | Should -Be 'cx@gpt-6.1-sol'
+    }
+    It 'an existing new-spelling key NEVER shrinks: the eligible member moves, another provider''s target survives (#1533 B2)' {
+        # The defect: the whole value used to be replaced by the single target,
+        # silently dropping the other provider's fallback, and the round-trip
+        # check could not see it because the loss was in $expected too.
+        $cfg = @{ routing = @{
+            'gpt-6-sol'   = @('cx@gpt-6-sol')
+            'gpt-6.1-sol' = @('cx@gpt-6-sol', 'or@openai/gpt-6-sol')
+        } }
+        [System.IO.File]::WriteAllText($script:tmp, ($cfg | ConvertTo-Json -Depth 16), $script:noBom)
+        $r = Edit-ConfigForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
             -Repins @{ 'gpt-6-sol' = 'cx@gpt-6.1-sol' } -NewSpelling 'gpt-6.1-sol' -NewSpellingTarget 'cx@gpt-6.1-sol' -ProviderPrefixes @('cx@')
-        $r2 | Should -BeNullOrEmpty
-        (Get-ChildItem "$($script:tmp).bak-*").Count | Should -Be $b1
+        $r.Status | Should -Be 'applied'
+        $after = [System.IO.File]::ReadAllText($script:tmp) | ConvertFrom-Json
+        @($after.routing.'gpt-6.1-sol').Count | Should -Be 2                                  # not shrunk
+        (@($after.routing.'gpt-6.1-sol') -contains 'cx@gpt-6.1-sol') | Should -Be $true       # ours moved
+        (@($after.routing.'gpt-6.1-sol') -contains 'or@openai/gpt-6-sol') | Should -Be $true  # theirs untouched
+        @($r.Left) -contains 'or@openai/gpt-6-sol' | Should -Be $true                          # and NAMED
+    }
+    It 'a vendor-path target of the same model counts as holding it — the list is left alone (#1533 B2)' {
+        # po-2025's exact case: `openai/gpt-6.1-sol` differs from `gpt-6.1-sol`
+        # only by the vendor prefix, and that was enough to wipe the list.
+        $cfg = @{ routing = @{
+            'gpt-6-sol'   = @('cx@gpt-6-sol')
+            'gpt-6.1-sol' = @('cx@gpt-6.1-sol', 'or@openai/gpt-6.1-sol')
+        } }
+        [System.IO.File]::WriteAllText($script:tmp, ($cfg | ConvertTo-Json -Depth 16), $script:noBom)
+        $r = Edit-ConfigForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
+            -Repins @{ 'gpt-6-sol' = 'cx@gpt-6.1-sol' } -NewSpelling 'gpt-6.1-sol' -NewSpellingTarget 'cx@gpt-6.1-sol' -ProviderPrefixes @('cx@')
+        $after = [System.IO.File]::ReadAllText($script:tmp) | ConvertFrom-Json
+        @($after.routing.'gpt-6.1-sol').Count | Should -Be 2
+        (@($after.routing.'gpt-6.1-sol') -contains 'or@openai/gpt-6.1-sol') | Should -Be $true
+        @($r.Touched) -notcontains 'routing.gpt-6.1-sol[0]' | Should -Be $true     # nothing to move
+        @($r.Touched) -notcontains 'routing.gpt-6.1-sol[1]' | Should -Be $true
+    }
+    It 'the on-disk diff is limited to the targeted values: every other byte of the file survives (indent, a compact array, key order, BOM, line endings)' {
+        $before = @'
+{
+    "apiKeys": {
+        "DEMO_KEY": "value-that-must-survive"
+    },
+    "routing": {
+        "gpt-6-sol": "cx@gpt-6-sol",
+        "chain": ["cx@gpt-6-sol", "oai@gpt-6-sol"],
+        "gpt-6-astra": "cx@gpt-6-astra"
+    },
+    "meta": {
+        "since": "2026-10-05T00:00:00Z",
+        "label": "café"
+    },
+    "profiles": {
+        "default": {
+            "models": {
+                "sonnet": "cx@gpt-6-sol",
+                "haiku": "gc@glm-5.3"
+            }
+        }
     }
 }
+'@ -replace "`r`n", "`n"
+        $expected = @'
+{
+    "apiKeys": {
+        "DEMO_KEY": "value-that-must-survive"
+    },
+    "routing": {
+        "gpt-6-sol": "cx@gpt-6.1-sol",
+        "chain": ["cx@gpt-6.1-sol", "oai@gpt-6-sol"],
+        "gpt-6-astra": "cx@gpt-6-astra",
+        "gpt-6.1-sol": "cx@gpt-6.1-sol"
+    },
+    "meta": {
+        "since": "2026-10-05T00:00:00Z",
+        "label": "café"
+    },
+    "profiles": {
+        "default": {
+            "models": {
+                "sonnet": "cx@gpt-6.1-sol",
+                "haiku": "gc@glm-5.3"
+            }
+        }
+    }
+}
+'@ -replace "`r`n", "`n"
+        [System.IO.File]::WriteAllText($script:tmp, $before, $script:withBom)
+        $r = Edit-ConfigForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
+            -Repins @{ 'gpt-6-sol' = 'cx@gpt-6.1-sol'; 'chain' = 'cx@gpt-6.1-sol' } `
+            -ProfileRepins @{ 'profiles.default.models.sonnet' = 'cx@gpt-6.1-sol' } `
+            -NewSpelling 'gpt-6.1-sol' -NewSpellingTarget 'cx@gpt-6.1-sol' -ProviderPrefixes @('cx@')
+        $r.Status | Should -Be 'applied'
+        $after = [System.IO.File]::ReadAllText($script:tmp)
+        $after | Should -BeExactly $expected
+        # and the two readers agree on the bytes: the BOM is still there
+        $bytes = [System.IO.File]::ReadAllBytes($script:tmp)
+        ($bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) | Should -Be $true
+    }
+    It 'a one-element array stays an array (the old surgery turned it into a scalar)' {
+        $cfg = @{ routing = @{ 'one' = @('cx@gpt-6-sol') } }
+        [System.IO.File]::WriteAllText($script:tmp, ($cfg | ConvertTo-Json -Depth 16), $script:noBom)
+        $text = [System.IO.File]::ReadAllText($script:tmp)
+        # ConvertTo-Json writes `"one": [ "cx@gpt-6-sol" ]` on several lines in
+        # pwsh 7 and on one line in 5.1: normalise through the array shape only.
+        $null = Edit-ConfigForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
+            -Repins @{ 'one' = 'cx@gpt-6.1-sol' } -NewSpelling 'gpt-6.1-sol' -NewSpellingTarget 'cx@gpt-6.1-sol' -ProviderPrefixes @('cx@')
+        $after = [System.IO.File]::ReadAllText($script:tmp) | ConvertFrom-Json
+        ($after.routing.one -is [System.Array]) | Should -Be $true
+        @($after.routing.one).Count | Should -Be 1
+        @($after.routing.one)[0] | Should -Be 'cx@gpt-6.1-sol'
+    }
+    It 'an empty routing object receives its first member' {
+        [System.IO.File]::WriteAllText($script:tmp, '{"routing": {}}', $script:noBom)
+        $r = Edit-ConfigForMinor -ConfigPath $script:tmp -Family 'gpt-sol' -Repins @{} `
+            -NewSpelling 'gpt-6.1-sol' -NewSpellingTarget 'cx@gpt-6.1-sol' -ProviderPrefixes @('cx@')
+        $r.Status | Should -Be 'applied'
+        $after = [System.IO.File]::ReadAllText($script:tmp) | ConvertFrom-Json
+        $after.routing.'gpt-6.1-sol' | Should -Be 'cx@gpt-6.1-sol'
+    }
+    It 'is idempotent when every target already holds the value (no diff, no backup)' {
+        $null = Edit-ConfigForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
+            -Repins @{ 'gpt-6-sol' = 'cx@gpt-6.1-sol' } -NewSpelling 'gpt-6.1-sol' -NewSpellingTarget 'cx@gpt-6.1-sol' -ProviderPrefixes @('cx@')
+        $b1 = @(Get-ChildItem "$($script:tmp).bak-*").Count
+        $r2 = Edit-ConfigForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
+            -Repins @{ 'gpt-6-sol' = 'cx@gpt-6.1-sol' } -NewSpelling 'gpt-6.1-sol' -NewSpellingTarget 'cx@gpt-6.1-sol' -ProviderPrefixes @('cx@')
+        $r2.Status | Should -Be 'no-diff'
+        $r2.Backup | Should -Be ''
+        @(Get-ChildItem "$($script:tmp).bak-*").Count | Should -Be $b1
+    }
+    It 'two families repinned within the SAME SECOND keep TWO backups, and the first holds the pre-run file' {
+        # Measured in the sandbox 07/12: a backup name stamped to the second
+        # was overwritten by the second family's backup and the pre-run file
+        # was lost — the common case on the first tick after arming.
+        $before = [System.IO.File]::ReadAllText($script:tmp)
+        $r1 = Edit-ConfigForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
+            -Repins @{ 'gpt-6-sol' = 'cx@gpt-6.1-sol' } -NewSpelling 'gpt-6.1-sol' -NewSpellingTarget 'cx@gpt-6.1-sol' -ProviderPrefixes @('cx@')
+        $mid = [System.IO.File]::ReadAllText($script:tmp)
+        $r2 = Edit-ConfigForMinor -ConfigPath $script:tmp -Family 'glm' `
+            -Repins @{ 'glm-5.3' = 'gc@glm-5.4' } -NewSpelling 'glm-5.4' -NewSpellingTarget 'gc@glm-5.4' -ProviderPrefixes @('gc@')
+        $r1.Status | Should -Be 'applied'
+        $r2.Status | Should -Be 'applied'
+        $r1.Backup | Should -Not -Be $r2.Backup
+        [System.IO.File]::ReadAllText($r1.Backup) | Should -BeExactly $before
+        [System.IO.File]::ReadAllText($r2.Backup) | Should -BeExactly $mid
+    }
+    It 'refuses on unparseable config - nothing written, and the reason carries no config content' {
+        [System.IO.File]::WriteAllText($script:tmp, 'this is not json {{{ "apiKeys": "SECRET-IN-CONFIG"', $script:noBom)
+        $before = [System.IO.File]::ReadAllText($script:tmp)
+        $r = Edit-ConfigForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
+            -Repins @{ 'gpt-6-sol' = 'cx@gpt-6.1-sol' } -NewSpelling 'gpt-6.1-sol' -NewSpellingTarget 'cx@gpt-6.1-sol' -ProviderPrefixes @('cx@')
+        $r.Status | Should -Be 'refused'
+        $r.Reason | Should -Match 'unparseable'
+        $r.Reason | Should -Not -Match 'SECRET-IN-CONFIG'
+        [System.IO.File]::ReadAllText($script:tmp) | Should -BeExactly $before
+    }
+    It 'refuses on a missing file' {
+        $r = Edit-ConfigForMinor -ConfigPath "$($script:tmp)-absent" -Family 'gpt-sol' `
+            -Repins @{ 'gpt-6-sol' = 'cx@gpt-6.1-sol' } -NewSpelling 'gpt-6.1-sol' -NewSpellingTarget 'cx@gpt-6.1-sol' -ProviderPrefixes @('cx@')
+        $r.Status | Should -Be 'refused'
+        $r.Reason | Should -Be 'config file absent'
+    }
+    It 'refuses when the text map cannot be built (a JSON comment: pwsh 7 parses it, 5.1 does not) - nothing written either way' {
+        [System.IO.File]::WriteAllText($script:tmp, '{ "routing": { "a": "cx@gpt-6-sol" } // note' + "`n}", $script:noBom)
+        $before = [System.IO.File]::ReadAllText($script:tmp)
+        $r = Edit-ConfigForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
+            -Repins @{ 'a' = 'cx@gpt-6.1-sol' } -NewSpelling 'gpt-6.1-sol' -NewSpellingTarget 'cx@gpt-6.1-sol' -ProviderPrefixes @('cx@')
+        $r.Status | Should -Be 'refused'
+        $r.Reason | Should -Match 'unparseable|not well-formed JSON for the text map'
+        [System.IO.File]::ReadAllText($script:tmp) | Should -BeExactly $before
+    }
+    It 'a config without a routing object is refused, not half-edited' {
+        [System.IO.File]::WriteAllText($script:tmp, '{"profiles": {"a": {"models": {"x": "gc@glm-5.3"}}}}', $script:noBom)
+        $before = [System.IO.File]::ReadAllText($script:tmp)
+        $r = Edit-ConfigForMinor -ConfigPath $script:tmp -Family 'glm' -Repins @{} `
+            -NewSpelling 'glm-5.4' -NewSpellingTarget 'gc@glm-5.4' -ProviderPrefixes @('gc@')
+        $r.Status | Should -Be 'refused'
+        $r.Reason | Should -Be 'no routing object'
+        [System.IO.File]::ReadAllText($script:tmp) | Should -BeExactly $before
+    }
+    It 'the config is written ATOMICALLY: a temp file beside it, swapped in (#1533 NB)' {
+        # config.json is bind-mounted into the hub: a truncating WriteAllText
+        # that dies mid-way leaves a partial JSON and a dead hub until someone
+        # restores the backup. Structural pin — a fault cannot be injected.
+        $m = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\lib\claudish-model-version.psm1'))
+        $m | Should -Match '\[System\.IO\.File\]::Replace\(\$tmp, \$ConfigPath'
+        $m | Should -Match 'NullString'
+        $m | Should -Not -Match '\[System\.IO\.File\]::WriteAllText\(\$ConfigPath'
+    }
+}
+
 
 Describe 'Test-ProbeAccepted (B3/D5 acceptance gate, extracted from the runner)' {
     It 'refuses a 200 whose body has no terminal response.completed (in-stream error, #65 class)' {
@@ -316,11 +603,23 @@ Describe 'model-version-watch.ps1 runner wiring (B1/B3)' {
         # the old status-only acceptance glue must be gone
         $text | Should -Not -Match '\$resp\.Content -notmatch'
     }
-    It 'scopes eligibility and the edit to the watched providers (B1)' {
+    It 'scopes eligibility to the watched providers and binds the edit to the decisions'' OWN providers (B1)' {
         $text = Get-Content -LiteralPath $script:RunnerPath -Raw
         $text | Should -Match '-WatchedProviders \$watchedProviders'
-        $text | Should -Match '-ProviderPrefixes \$watchedProviders'
+        # #1513: a PROBED provider is watched too, so the edit is bound to the
+        # providers the decisions were carried on — never to a list of its own.
+        $text | Should -Match '\$prefixes = @\(\$list \| ForEach-Object \{ \$_\.Provider \}'
+        $text | Should -Match '-ProviderPrefixes \$prefixes'
+        $text | Should -Not -Match '-ProviderPrefixes \$watchedProviders'
         $text | Should -Match 'REPORT-ONLY'
+    }
+    It 'never groups a decision by property NAME - under 5.1 that is ONE group with an EMPTY family' {
+        # The pre-#1513 shape, measured inert on the 5.1 lane: Group-Object
+        # -Property Family over hashtables yields one group named '' and every
+        # mandatory -Family binding refuses. All six sites key by SCRIPTBLOCK.
+        $text = Get-Content -LiteralPath $script:RunnerPath -Raw
+        $text | Should -Not -Match 'Group-Object\s+[A-Za-z]'
+        ([regex]::Matches($text, 'Group-Object \{ \$_\.Family \}')).Count | Should -Be 6
     }
     It 'role-alias drift check runs BEFORE the first OAuth early-exit - checked on every run (CR c.6005492851 M1)' {
         # The check needs only config + env. If its call sat after the OAuth /
@@ -1518,47 +1817,988 @@ Describe 'Split-ProbeDecisions (#635 AC 2 - minor is a report, major is an ASK)'
     }
 }
 
-Describe 'model-version-watch.ps1 - the probe runs before the Codex network phase, report-only' {
-    It 'probes before section 3 and never applies a probe decision' {
-        $text = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\model-version-watch.ps1'))
-        $probeAt = $text.IndexOf('Format-ProviderProbeLine')
-        $netAt = $text.IndexOf('--- 3. Available versions')
+Describe 'Get-JsonLayout (#1513 - the text map a text-level edit needs)' {
+    BeforeAll {
+        # `\\` and `\"` are JSON escapes; `é` is é. Single-quoted on
+        # purpose: PowerShell must not touch a character of it.
+        $script:j = '{"routing": {"sol": "cx@gpt-6-sol", "chain": ["a\"b", "c\\d", "e\nf", "été"], "n": 4, "on": true, "none": null}, "profiles": {"hub": {"models": {}}}}'
+        $script:layout = Get-JsonLayout -Text $script:j
+        $script:eacute = [string][char]0x00e9
+    }
+    It 'lists every string VALUE by path, in document order, and never the property names' {
+        $paths = @($script:layout.Strings | ForEach-Object { (@($_.Path) | ForEach-Object { [string]$_ }) -join '|' })
+        $paths.Count | Should -Be 5
+        ($paths -join ';') | Should -Be 'routing|sol;routing|chain|0;routing|chain|1;routing|chain|2;routing|chain|3'
+    }
+    It 'gives each token WITH its quotes, so replacing the span replaces exactly the token' {
+        foreach ($s in $script:layout.Strings) {
+            $raw = $script:j.Substring($s.Start, $s.End - $s.Start)
+            $raw.StartsWith('"') | Should -Be $true
+            $raw.EndsWith('"') | Should -Be $true
+            ($raw -match '[{},]') | Should -Be $false
+        }
+    }
+    It 'decodes the escapes the way a JSON reader does' {
+        $vals = @($script:layout.Strings | ForEach-Object { $_.Value })
+        $vals[1] | Should -Be 'a"b'
+        $vals[2] | Should -Be 'c\d'
+        $vals[3] | Should -Be ("e" + [char]10 + "f")
+        $vals[4] | Should -Be ($script:eacute + 't' + $script:eacute)
+    }
+    It 'records every container with its member count and the spans of its LAST member' {
+        $routing = Find-JsonSpan -Layout $script:layout -Want @('routing')
+        ($null -eq $routing) | Should -Be $false
+        $routing.Members | Should -Be 5
+        $script:j.Substring($routing.LastKeyStart, $routing.LastKeyEnd - $routing.LastKeyStart) | Should -Be '"none"'
+        $script:j.Substring($routing.LastValueStart, $routing.LastValueEnd - $routing.LastValueStart) | Should -Be 'null'
+        $script:j[$routing.Open] | Should -Be '{'
+        $script:j[$routing.Close - 1] | Should -Be '}'
+        (Find-JsonSpan -Layout $script:layout -Want @('profiles', 'hub', 'models')).Members | Should -Be 0
+        (Find-JsonSpan -Layout $script:layout -Want @('routing', 'chain')).Members | Should -Be 4
+    }
+    It 'throws on anything that is not well-formed JSON - the caller refuses instead of guessing' {
+        foreach ($bad in @('{ "a": }', '{"a":"b",}', '[1,2', '{"a":"unterminated', '{"a":1} trailing', '{"a" 1}', '{"a":1 "b":2}')) {
+            { Get-JsonLayout -Text $bad } | Should -Throw
+        }
+    }
+    It 'Test-JsonPathEqual is case-sensitive on names and exact on indexes; Find-JsonSpan returns $null for an absent path' {
+        (Test-JsonPathEqual -Path @('routing', 'A') -Want @('routing', 'a')) | Should -Be $false
+        (Test-JsonPathEqual -Path @('routing', 'chain', 0) -Want @('routing', 'chain', '0')) | Should -Be $true
+        (Test-JsonPathEqual -Path @('routing', 'chain', 0) -Want @('routing', 'chain')) | Should -Be $false
+        ($null -eq (Find-JsonSpan -Layout $script:layout -Want @('routing', 'nope'))) | Should -Be $true
+        (Find-JsonSpan -Layout $script:layout -Want @('routing', 'chain', 3)).Value | Should -Be ($script:eacute + 't' + $script:eacute)
+    }
+    It 'Get-CanonicalJson: the same document parsed twice is equal; a changed value is not' {
+        $a = '{"x":1,"y":["p","q"],"z":"s"}' | ConvertFrom-Json
+        $b = '{"x":1,"y":["p","q"],"z":"s"}' | ConvertFrom-Json
+        (Get-CanonicalJson -Object $a) | Should -BeExactly (Get-CanonicalJson -Object $b)
+        $c = '{"x":1,"y":["q","p"],"z":"s"}' | ConvertFrom-Json
+        (Get-CanonicalJson -Object $a) | Should -Not -BeExactly (Get-CanonicalJson -Object $c)
+    }
+    It 'ConvertTo-JsonStringLiteral escapes only what JSON requires' {
+        (ConvertTo-JsonStringLiteral -Value 'a"b\c') | Should -BeExactly '"a\"b\\c"'
+        (ConvertTo-JsonStringLiteral -Value ("x" + [char]9 + "y")) | Should -BeExactly '"x\ty"'
+        (ConvertTo-JsonStringLiteral -Value '') | Should -BeExactly '""'
+        (ConvertTo-JsonStringLiteral -Value ('caf' + [char]0x00e9)) | Should -BeExactly ('"caf' + [char]0x00e9 + '"')
+    }
+}
+
+Describe 'Get-GenerationMajorAsks (#1513 - a major of the PARENT family is news for a tier entry)' {
+    BeforeAll {
+        $script:gpinned = [pscustomobject]@{
+            'mini'       = 'mmc@MiniMax-M3.1-Flash'
+            'gpt'        = 'cx@gpt-6-sol'
+            'other-pref' = 'zai@MiniMax-M3.1-Flash'
+        }
+        $script:gprofs = [pscustomobject]@{ hub = [pscustomobject]@{ models = [pscustomobject]@{ haiku = 'mmc@MiniMax-M3.1-Flash' } } }
+    }
+    It 'MiniMax-M4 listed, MiniMax-M3.1-Flash pinned (routing AND profile): one row per entry, never an apply' {
+        $rows = @(Get-GenerationMajorAsks -Routing $script:gpinned -AvailableIds @('MiniMax-M4', 'MiniMax-M3.1-Flash') -WatchedProviders @('cx@', 'mmc@') -Profiles $script:gprofs)
+        $rows.Count | Should -Be 2
+        foreach ($r in $rows) {
+            $r.Family | Should -Be 'MiniMax-M-Flash'
+            $r.Parent | Should -Be 'MiniMax-M'
+            $r.Tier | Should -Be '-Flash'
+            $r.CurrentId | Should -Be 'MiniMax-M3.1-Flash'
+            $r.LatestId | Should -Be 'MiniMax-M4'
+            $r.Provider | Should -Be 'mmc@'
+        }
+        (@($rows | Where-Object { $_.Surface -eq 'profile' })).Count | Should -Be 1
+        (@($rows | Where-Object { $_.Surface -eq 'profile' })[0].Spelling) | Should -Be 'profiles.hub.models.haiku'
+        (@($rows | Where-Object { $_.Surface -eq 'routing' })[0].Spelling) | Should -Be 'mini'
+    }
+    It 'nothing is asked when the parent has no newer major (a minor of the tier family is the ordinary diff''s job)' {
+        @(Get-GenerationMajorAsks -Routing $script:gpinned -AvailableIds @('MiniMax-M3.2-Flash', 'MiniMax-M3.1-Flash') -WatchedProviders @('mmc@') -Profiles $script:gprofs).Count | Should -Be 0
+    }
+    It 'an entry whose OWN family already has a newer major is left to the ordinary major decision' {
+        # MiniMax-M4-Flash is the same family (MiniMax-M-Flash), one major up.
+        @(Get-GenerationMajorAsks -Routing $script:gpinned -AvailableIds @('MiniMax-M4-Flash', 'MiniMax-M4') -WatchedProviders @('mmc@')).Count | Should -Be 0
+    }
+    It 'an entry without a tier is an ordinary family entry: M3 -> M4 is the ordinary major, not a generation ask' {
+        $r = [pscustomobject]@{ 'plain' = 'mmc@MiniMax-M3' }
+        @(Get-GenerationMajorAsks -Routing $r -AvailableIds @('MiniMax-M4') -WatchedProviders @('mmc@')).Count | Should -Be 0
+        (@(Compare-RoutingToFamilies -Routing $r -AvailableIds @('MiniMax-M4') -WatchedProviders @('mmc@'))[0].Action) | Should -Be 'major'
+    }
+    It 'an id listed by ANOTHER provider is not news: only the entry''s own provider counts' {
+        @(Get-GenerationMajorAsks -Routing $script:gpinned -AvailableIds @('MiniMax-M4') -WatchedProviders @('gc@') -Profiles $script:gprofs).Count | Should -Be 0
+    }
+}
+
+Describe 'Compare-CascadeStepsToListings (#1513 AC 4 - the exact step to change, never an edit)' {
+    BeforeAll {
+        $script:casc = @(ConvertFrom-FailoverCascadeEnv -Values @{ haiku = 'vllm-myia@swift-1.5-27b!own > gc@glm-5.3:2 > mmc@MiniMax-M3.1 > role:sonnet' })
+    }
+    It 'names the step by its position, keeps the concurrency limit and the class: the suggestion is the exact step to write' {
+        $outcomes = @(
+            @{ Prefix = 'gc@'; Status = 'probed'; Ids = @('glm-5.4', 'glm-5.3'); Reason = '' },
+            @{ Prefix = 'vllm-myia@'; Status = 'probed'; Ids = @('swift-1.5-27b', 'swift-1.6-27b'); Reason = '' }
+        )
+        $rows = @(Compare-CascadeStepsToListings -Cascades $script:casc -Outcomes $outcomes)
+        $rows.Count | Should -Be 2
+        $glm = @($rows | Where-Object { $_.Provider -eq 'gc@' })[0]
+        $glm.Role | Should -Be 'haiku'
+        $glm.Index | Should -Be 2
+        $glm.Step | Should -Be 'gc@glm-5.3:2'
+        $glm.Suggested | Should -Be 'gc@glm-5.4:2'
+        $glm.Action | Should -Be 'minor'
+        $glm.Family | Should -Be 'glm'
+        $swift = @($rows | Where-Object { $_.Provider -eq 'vllm-myia@' })[0]
+        $swift.Step | Should -Be 'vllm-myia@swift-1.5-27b!own'
+        $swift.Suggested | Should -Be 'vllm-myia@swift-1.6-27b!own'
+        $swift.Action | Should -Be 'minor'
+    }
+    It 'a MAJOR on a step is a major row - suggested, never applied' {
+        $outcomes = @(@{ Prefix = 'mmc@'; Status = 'probed'; Ids = @('MiniMax-M4', 'MiniMax-M3.1', 'MiniMax-M3.1-Flash'); Reason = '' })
+        $rows = @(Compare-CascadeStepsToListings -Cascades $script:casc -Outcomes $outcomes)
+        $rows.Count | Should -Be 1
+        $rows[0].Action | Should -Be 'major'
+        $rows[0].CurrentId | Should -Be 'MiniMax-M3.1'
+        $rows[0].Suggested | Should -Be 'mmc@MiniMax-M4'
+    }
+    It 'a step whose provider was NOT probed yields no row - a blind spot, never read as "current"' {
+        @(Compare-CascadeStepsToListings -Cascades $script:casc -Outcomes @(@{ Prefix = 'gc@'; Status = 'not probed'; Ids = @(); Reason = 'HTTP 401' })).Count | Should -Be 0
+    }
+}
+
+Describe 'acceptance probe on a provider''s OWN wire (#1513)' {
+    BeforeAll {
+        # 5.1 does not have System.Net.Http loaded by default; the
+        # failure-shape fixture below builds a StringContent to mimic the
+        # pwsh-7 exception shape.
+        Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue
+        $script:gcT = [pscustomobject]@{ Prefix = 'gc@'; ChatUrl = 'https://api.z.ai/api/coding/paas/v4/chat/completions'; Wire = 'openai'; AuthScheme = 'bearer'; ExtraHeaders = $null; KeyName = 'GLM_CODING_API_KEY' }
+        $script:mmcT = [pscustomobject]@{ Prefix = 'mmc@'; ChatUrl = 'https://api.minimax.io/anthropic/v1/messages'; Wire = 'anthropic'; AuthScheme = 'bearer'; ExtraHeaders = $null; KeyName = 'MINIMAX_CODING_API_KEY' }
+        $script:okOpenAi = '{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}'
+        $script:okAnthropic = '{"type":"message","content":[{"type":"text","text":"ok"}]}'
+    }
+    It 'Get-ChatProbeUrl: a simple endpoint, a complex one, a builtin apiPath, no base' {
+        (Get-ChatProbeUrl -BaseUrl 'http://h:8000/v1/' -Simple) | Should -Be 'http://h:8000/v1/chat/completions'
+        (Get-ChatProbeUrl -BaseUrl 'https://h') | Should -Be 'https://h/v1/chat/completions'
+        (Get-ChatProbeUrl -BaseUrl 'https://h' -ApiPath '/v1/chat/completions') | Should -Be 'https://h/v1/chat/completions'
+        (Get-ChatProbeUrl -BaseUrl 'https://h' -ApiPath 'v1/chat/completions') | Should -Be 'https://h/v1/chat/completions'
+        (Get-ChatProbeUrl -BaseUrl 'https://api.z.ai' -ApiPath '/api/coding/paas/v4/chat/completions') | Should -Be 'https://api.z.ai/api/coding/paas/v4/chat/completions'
+        (Get-ChatProbeUrl -BaseUrl '') | Should -Be ''
+    }
+    It 'Get-ProbeWire: anthropic by transport or by a /messages path, openai otherwise' {
+        (Get-ProbeWire -Transport 'anthropic') | Should -Be 'anthropic'
+        (Get-ProbeWire -ApiPath '/anthropic/v1/messages') | Should -Be 'anthropic'
+        (Get-ProbeWire -ApiPath '/anthropic/v1/messages/') | Should -Be 'anthropic'
+        (Get-ProbeWire -ApiPath '/v1/chat/completions') | Should -Be 'openai'
+        (Get-ProbeWire) | Should -Be 'openai'
+    }
+    It 'the request is the SMALLEST that proves the id serves: 16 tokens at most, no thinking control, the key in the HEADER only' {
+        $r = Get-AcceptanceProbeRequest -Target $script:gcT -Key 'SECRET-KEY-VALUE' -Id 'glm-5.4'
+        $r.Url | Should -Be 'https://api.z.ai/api/coding/paas/v4/chat/completions'
+        $r.Headers['Authorization'] | Should -Be 'Bearer SECRET-KEY-VALUE'
+        $r.Headers['Content-Type'] | Should -Be 'application/json'
+        $body = $r.Body | ConvertFrom-Json
+        $body.model | Should -Be 'glm-5.4'
+        $body.max_tokens | Should -Be 16
+        $body.stream | Should -Be $false
+        @($body.messages).Count | Should -Be 1
+        $r.Body | Should -Not -Match 'thinking'      # M3.1-Flash refuses `thinking.type: disabled` (400/2013)
+        $r.Body | Should -Not -Match 'SECRET-KEY-VALUE'
+        $a = Get-AcceptanceProbeRequest -Target $script:mmcT -Key 'SECRET-KEY-VALUE' -Id 'MiniMax-M3.1-Flash' -Wire 'anthropic'
+        $a.Headers['anthropic-version'] | Should -Be '2023-06-01'
+        $ab = $a.Body | ConvertFrom-Json
+        $ab.max_tokens | Should -Be 16
+        $ab.model | Should -Be 'MiniMax-M3.1-Flash'
+        $a.Body | Should -Not -Match 'thinking'
+    }
+    It 'Get-ProbeCredential: the inline literal, then config .apiKeys, then the environment - and the reason of a miss is a NAME' {
+        $inline = [pscustomobject]@{ KeyInline = 'LITERAL' }
+        (Get-ProbeCredential -Target $inline -ApiKeys $null).Key | Should -Be 'LITERAL'
+        $named = [pscustomobject]@{ KeyName = 'GLM_CODING_API_KEY' }
+        (Get-ProbeCredential -Target $named -ApiKeys @{ GLM_CODING_API_KEY = 'FROM-CONFIG' }).Key | Should -Be 'FROM-CONFIG'
+        $envLookup = { param($n) if ($n -eq 'GLM_CODING_API_KEY') { 'FROM-ENV' } else { '' } }
+        (Get-ProbeCredential -Target $named -ApiKeys @{} -EnvLookup $envLookup).Key | Should -Be 'FROM-ENV'
+        $miss = Get-ProbeCredential -Target $named -ApiKeys @{ OTHER = 'SECRET-OTHER' }
+        $miss.Key | Should -Be ''
+        $miss.Missing | Should -Be 'no credential (GLM_CODING_API_KEY is neither in config.apiKeys nor in the environment)'
+        $open = Get-ProbeCredential -Target ([pscustomobject]@{}) -ApiKeys $null
+        $open.Key | Should -Be ''
+        $open.Missing | Should -Be ''
+    }
+    It 'Test-ChatProbeAccepted: a 200 is accepted only when the body is a COMPLETED answer of THAT wire' {
+        (Test-ChatProbeAccepted -StatusCode 200 -Content $script:okOpenAi) | Should -Be $true
+        (Test-ChatProbeAccepted -StatusCode 200 -Content $script:okAnthropic -Wire 'anthropic') | Should -Be $true
+    }
+    It 'refuses a 200 carrying an error (#65 class), an empty answer, a non-JSON body, or any other status' {
+        (Test-ChatProbeAccepted -StatusCode 200 -Content '{"error":{"message":"model not found"}}') | Should -Be $false
+        # An error object ALONGSIDE a plausible answer: the answer shape alone
+        # would pass, so this is what makes the error check load-bearing.
+        (Test-ChatProbeAccepted -StatusCode 200 -Content '{"error":{"message":"partial"},"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}') | Should -Be $false
+        (Test-ChatProbeAccepted -StatusCode 200 -Content '{"error":{"message":"partial"},"type":"message","content":[{"type":"text","text":"ok"}]}' -Wire 'anthropic') | Should -Be $false
+        (Test-ChatProbeAccepted -StatusCode 200 -Content '{"choices":[]}') | Should -Be $false
+        (Test-ChatProbeAccepted -StatusCode 200 -Content '{"object":"list"}') | Should -Be $false
+        (Test-ChatProbeAccepted -StatusCode 200 -Content '<html>gateway</html>') | Should -Be $false
+        (Test-ChatProbeAccepted -StatusCode 200 -Content '') | Should -Be $false
+        (Test-ChatProbeAccepted -StatusCode 429 -Content $script:okOpenAi) | Should -Be $false
+        (Test-ChatProbeAccepted -StatusCode 0 -Content $script:okOpenAi) | Should -Be $false
+        (Test-ChatProbeAccepted -StatusCode 200 -Content '{"type":"message"}' -Wire 'anthropic') | Should -Be $false
+        (Test-ChatProbeAccepted -StatusCode 200 -Content '{"type":"error","error":{"message":"x"}}' -Wire 'anthropic') | Should -Be $false
+    }
+    It 'Invoke-AcceptanceProbe sends the pure request through the transport it is given' {
+        $script:seen = @{}
+        $fetch = { param($u, $h, $b, $t) $script:seen.Url = $u; $script:seen.Auth = $h['Authorization']; $script:seen.Body = $b; $script:seen.Timeout = $t; return @{ Status = 200; Body = $script:okOpenAi } }
+        $r = Invoke-AcceptanceProbe -Target $script:gcT -Id 'glm-5.4' -ApiKeys @{ GLM_CODING_API_KEY = 'K-FROM-CONFIG' } -Fetcher $fetch
+        $r.StatusCode | Should -Be 200
+        $r.Sent | Should -Be $true
+        $script:seen.Url | Should -Be 'https://api.z.ai/api/coding/paas/v4/chat/completions'
+        $script:seen.Auth | Should -Be 'Bearer K-FROM-CONFIG'
+        ($script:seen.Body | ConvertFrom-Json).model | Should -Be 'glm-5.4'
+        $script:seen.Timeout | Should -Be 30
+    }
+    It 'never sends, and never names a value, when the credential is missing: the reason carries the key NAME only' {
+        $script:calledFlag = @{ Called = $false }
+        $fetch = { param($u, $h, $b, $t) $script:calledFlag.Called = $true; return @{ Status = 200; Body = $script:okOpenAi } }
+        $r = Invoke-AcceptanceProbe -Target $script:gcT -Id 'glm-5.4' -ApiKeys @{ OTHER_KEY = 'SECRET-OTHER-VALUE' } -Fetcher $fetch
+        $r.Sent | Should -Be $false
+        $r.StatusCode | Should -Be 0
+        $r.Reason | Should -Match 'no credential \(GLM_CODING_API_KEY'
+        $r.Reason | Should -Not -Match 'SECRET-OTHER-VALUE'
+        $script:calledFlag.Called | Should -Be $false
+    }
+    It 'never sends when no chat surface is declared' {
+        $r = Invoke-AcceptanceProbe -Target ([pscustomobject]@{ Prefix = 'x@' }) -Id 'x-1' -ApiKeys @{ K = 'v' }
+        $r.Sent | Should -Be $false
+        $r.Reason | Should -Be 'no chat surface declared'
+    }
+    It 'reads the status and the body of a transport failure (both interpreter shapes) and never throws' {
+        $script:r7 = New-Object System.Exception('The response status code does not indicate success: 404.')
+        $resp = [pscustomobject]@{ StatusCode = [System.Net.HttpStatusCode]404 }
+        $resp | Add-Member -MemberType NoteProperty -Name Content -Value (New-Object System.Net.Http.StringContent('{"error":{"message":"no such surface"}}'))
+        $script:r7 | Add-Member -MemberType NoteProperty -Name Response -Value $resp
+        $p7 = Invoke-AcceptanceProbe -Target $script:gcT -Id 'glm-5.4' -ApiKeys @{ GLM_CODING_API_KEY = 'K' } -Fetcher { param($u, $h, $b, $t) throw $script:r7 }
+        $p7.Sent | Should -Be $true
+        $p7.StatusCode | Should -Be 404
+        $p7.Content | Should -Be '{"error":{"message":"no such surface"}}'
+        (Test-ModelRetired -StatusCode $p7.StatusCode -ModelId 'glm-5.4' -Content $p7.Content) | Should -Be $false
+
+        $script:r5 = New-Object System.Exception('The remote server returned an error: (404) Not Found.')
+        $resp5 = [pscustomobject]@{ StatusCode = [System.Net.HttpStatusCode]404 }
+        $resp5 | Add-Member -MemberType ScriptMethod -Name GetResponseStream -Value { $bytes = [System.Text.Encoding]::UTF8.GetBytes('{"detail":"model glm-5.4 not found"}'); return (New-Object System.IO.MemoryStream -ArgumentList (, $bytes)) }
+        $script:r5 | Add-Member -MemberType NoteProperty -Name Response -Value $resp5
+        $p5 = Invoke-AcceptanceProbe -Target $script:gcT -Id 'glm-5.4' -ApiKeys @{ GLM_CODING_API_KEY = 'K' } -Fetcher { param($u, $h, $b, $t) throw $script:r5 }
+        $p5.StatusCode | Should -Be 404
+        (Test-ModelRetired -StatusCode $p5.StatusCode -ModelId 'glm-5.4' -Content $p5.Content) | Should -Be $true
+
+        $p0 = Invoke-AcceptanceProbe -Target $script:gcT -Id 'glm-5.4' -ApiKeys @{ GLM_CODING_API_KEY = 'K' } -Fetcher { param($u, $h, $b, $t) throw (New-Object System.Net.WebException('The operation has timed out')) }
+        $p0.Sent | Should -Be $true
+        $p0.StatusCode | Should -Be 0
+        $p0.Reason | Should -Match 'request failed'
+    }
+}
+
+Describe 'profiles in the per-provider diff (#1513 AC 1 - every entry that pins the older id)' {
+    BeforeAll {
+        $script:pr = [pscustomobject]@{ hub = [pscustomobject]@{ models = [pscustomobject]@{ sonnet = 'gc@glm-5.3'; haiku = 'mmc@MiniMax-M3.1-Flash'; opus = 'cx@gpt-6-sol'; bare = 'glm-5.2' }; apiKey = 'SECRET-PROFILE-KEY' } }
+        $script:rt = [pscustomobject]@{ 'glm-5.3' = 'gc@glm-5.3' }
+        $script:none = [pscustomobject]@{ 'none' = 'ds@x' }
+    }
+    It 'Get-ProfileEntriesRouting gives the role models as routing-shaped entries keyed by their path - and nothing else' {
+        $p = Get-ProfileEntriesRouting -Profiles $script:pr
+        (@($p.PSObject.Properties.Name) -join ',') | Should -Be 'profiles.hub.models.sonnet,profiles.hub.models.haiku,profiles.hub.models.opus,profiles.hub.models.bare'
+        $p.'profiles.hub.models.haiku' | Should -Be 'mmc@MiniMax-M3.1-Flash'
+        # the config-chrome fields (a credential among them) never enter the map
+        @($p.PSObject.Properties | Where-Object { [string]$_.Value -match 'SECRET-PROFILE-KEY' }).Count | Should -Be 0
+        ($null -eq (Get-ProfileEntriesRouting -Profiles $null)) | Should -Be $true
+    }
+    It 'a newer minor on the probed provider yields a decision for the routing entry AND the profile role model, each tagged with its surface' {
+        $o = @(@{ Prefix = 'gc@'; Status = 'probed'; Ids = @('glm-5.4', 'glm-5.3'); Reason = '' })
+        $d = @(Compare-ProbedProviderToFamilies -Routing $script:rt -Outcomes $o -Profiles $script:pr)
+        $d.Count | Should -Be 2
+        $prof = @($d | Where-Object { $_.Surface -eq 'profile' })[0]
+        $prof.Spelling | Should -Be 'profiles.hub.models.sonnet'
+        $prof.Action | Should -Be 'minor'
+        $prof.NewTarget | Should -Be 'gc@glm-5.4'
+        $prof.Eligible | Should -Be $true
+        (@($d | Where-Object { $_.Surface -eq 'routing' })).Count | Should -Be 1
+    }
+    It 'the MiniMax M3.1 shape on mmc@: a minor of the tier family is a minor decision' {
+        $o = @(@{ Prefix = 'mmc@'; Status = 'probed'; Ids = @('MiniMax-M3.2-Flash', 'MiniMax-M3.1-Flash'); Reason = '' })
+        $d = @(Compare-ProbedProviderToFamilies -Routing $script:none -Outcomes $o -Profiles $script:pr)
+        $d.Count | Should -Be 1
+        $d[0].Spelling | Should -Be 'profiles.hub.models.haiku'
+        $d[0].NewTarget | Should -Be 'mmc@MiniMax-M3.2-Flash'
+    }
+    It 'a bare profile value and a value on an UNPROBED provider are never eligible - no decision at all' {
+        $o = @(@{ Prefix = 'gc@'; Status = 'probed'; Ids = @('glm-5.4', 'glm-5.3', 'glm-5.2'); Reason = '' })
+        $d = @(Compare-ProbedProviderToFamilies -Routing $script:none -Outcomes $o -Profiles $script:pr)
+        @($d | Where-Object { $_.Spelling -eq 'profiles.hub.models.bare' }).Count | Should -Be 0
+        @($d | Where-Object { $_.Spelling -eq 'profiles.hub.models.opus' }).Count | Should -Be 0
+    }
+}
+
+Describe 'Test-VersionEventEmitted -SinceUtc (#1513 AC 2 - an unresolved fact is re-reported daily, not once forever)' {
+    BeforeAll {
+        $script:dd = Join-Path ([System.IO.Path]::GetTempPath()) ("mvwsince-" + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $script:dd -Force | Out-Null
+        $script:sinceEv = Join-Path $script:dd 'events.log'
+        $script:sinceQ = @{ EventsPath = $script:sinceEv; Kind = 'major-available'; Family = 'MiniMax-M-Flash'; From = 'MiniMax-M3.1-Flash'; To = 'MiniMax-M4'; Provider = 'mmc@' }
+        $script:dayAgo = [datetimeoffset]::Parse('2026-12-07T05:00:00Z').AddHours(-24)
+        $script:writeAt = { param([string]$ts)
+            $line = @{ ts = $ts; kind = 'major-available'; family = 'MiniMax-M-Flash'; from = 'MiniMax-M3.1-Flash'; to = 'MiniMax-M4'; provider = 'mmc@'; detail = 'x' } | ConvertTo-Json -Compress
+            [System.IO.File]::AppendAllText($script:sinceEv, $line + "`n", (New-Object System.Text.UTF8Encoding($false))) }
+    }
+    AfterAll { Remove-Item $script:dd -Recurse -Force -ErrorAction SilentlyContinue }
+    It 'a fact written inside the window is suppressed; the SAME fact written before it is re-emitted' {
+        [System.IO.File]::WriteAllText($script:sinceEv, '')
+        & $script:writeAt '2026-12-07T04:30:00.0000000Z'
+        (Test-VersionEventEmitted @script:sinceQ -SinceUtc $script:dayAgo) | Should -Be $true
+        [System.IO.File]::WriteAllText($script:sinceEv, '')
+        & $script:writeAt '2026-12-05T04:00:00.0000000Z'
+        (Test-VersionEventEmitted @script:sinceQ -SinceUtc $script:dayAgo) | Should -Be $false
+        # without a cutoff, the old rule stands: once written, a known fact
+        (Test-VersionEventEmitted @script:sinceQ) | Should -Be $true
+    }
+    It 'a line whose ts cannot be read is an OLD fact - it never keeps a new one silent' {
+        [System.IO.File]::WriteAllText($script:sinceEv, '{"kind":"major-available","family":"MiniMax-M-Flash","from":"MiniMax-M3.1-Flash","to":"MiniMax-M4","provider":"mmc@"}' + "`n" + '{"ts":"not-a-date","kind":"major-available","family":"MiniMax-M-Flash","from":"MiniMax-M3.1-Flash","to":"MiniMax-M4","provider":"mmc@"}' + "`n")
+        (Test-VersionEventEmitted @script:sinceQ -SinceUtc $script:dayAgo) | Should -Be $false
+    }
+    It 'a different fact of the same kind is never silenced by a fresh one' {
+        [System.IO.File]::WriteAllText($script:sinceEv, '')
+        & $script:writeAt '2026-12-07T04:30:00.0000000Z'
+        $q2 = @{ EventsPath = $script:sinceEv; Kind = 'major-available'; Family = 'MiniMax-M-Flash'; From = 'MiniMax-M3.1-Flash'; To = 'MiniMax-M5'; Provider = 'mmc@' }
+        (Test-VersionEventEmitted @q2 -SinceUtc $script:dayAgo) | Should -Be $false
+    }
+}
+
+Describe 'the tick summary (#1513 AC 3 - one line per tick, to the coordinator''s sink)' {
+    BeforeAll {
+        $script:sd = Join-Path ([System.IO.Path]::GetTempPath()) ("mvwsum-" + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $script:sd -Force | Out-Null
+        $script:emptyLine = '[summary] model versions — applied 0 / majors pending 0 / still-behind 0 / blind 0 of 0 providers'
+    }
+    AfterAll { Remove-Item $script:sd -Recurse -Force -ErrorAction SilentlyContinue }
+    It 'states the four counts with their items, and the blind providers as a share of every provider SEEN' {
+        $s = New-WatchSummary
+        $s.Applied = @('glm glm-5.3->5.4 on gc@')
+        $s.Majors = @('MiniMax-M-Flash on mmc@: MiniMax-M3.1-Flash->MiniMax-M4')
+        $s.Behind = @('glm on gc@: gc@glm-5.3->gc@glm-5.4')
+        $s.Blind = @('ds@: no credential (DEEPSEEK_API_KEY ...)', 'kc@: no probe surface')
+        $s.Probed = @('gc@', 'mmc@', 'cx@')
+        $line = Format-WatchSummaryLine -Summary $s
+        $line | Should -Match '^\[summary\] model versions'
+        $line | Should -Match 'applied 1 \(glm glm-5\.3->5\.4 on gc@\)'
+        $line | Should -Match 'majors pending 1 \(MiniMax-M-Flash on mmc@'
+        $line | Should -Match 'still-behind 1 \(glm on gc@'
+        $line | Should -Match 'blind 2 of 5 providers \(ds@: no credential'
+    }
+    It 'an empty ledger is four zeros and an empty share - still one line' {
+        (Format-WatchSummaryLine -Summary (New-WatchSummary)) | Should -BeExactly $script:emptyLine
+    }
+    It 'more than five items are summarised as +N more' {
+        (Format-CountTail -Items @('a', 'b', 'c', 'd', 'e', 'f', 'g')) | Should -BeExactly ' (a; b; c; d; e; +2 more)'
+        (Format-CountTail -Items @()) | Should -BeExactly ''
+    }
+    It 'Write-WatchSummary rewrites the state file, appends ONE summary event and returns the line' {
+        $state = Join-Path $script:sd 'summary.json'
+        $evts = Join-Path $script:sd 'events.log'
+        $s = New-WatchSummary
+        $s.Applied = @('glm 5.3->5.4 on gc@')
+        $line = Write-WatchSummary -Summary $s -SummaryPath $state -EventsPath $evts
+        $line | Should -BeExactly (Format-WatchSummaryLine -Summary $s)
+        $onDisk = [System.IO.File]::ReadAllText($state) | ConvertFrom-Json
+        @($onDisk.applied).Count | Should -Be 1
+        $onDisk.applied[0] | Should -Be 'glm 5.3->5.4 on gc@'
+        (@($onDisk.PSObject.Properties.Name) -join ',') | Should -Be 'ts,applied,majors_pending,still_behind,blind,probed'
+        $lines = @(Get-Content $evts)
+        $lines.Count | Should -Be 1
+        ($lines[0] | ConvertFrom-Json).kind | Should -Be 'summary'
+        # a second tick REPLACES the state - it is the current state, not a journal
+        $s2 = New-WatchSummary
+        $null = Write-WatchSummary -Summary $s2 -SummaryPath $state -EventsPath $evts
+        @(([System.IO.File]::ReadAllText($state) | ConvertFrom-Json).applied).Count | Should -Be 0
+        @(Get-Content $evts).Count | Should -Be 2
+    }
+    It 'writes nothing when no sink is given, and no event under -NoEvent' {
+        $state = Join-Path $script:sd 'noevent.json'
+        $evts = Join-Path $script:sd 'noevent.log'
+        $null = Write-WatchSummary -Summary (New-WatchSummary) -SummaryPath $state -EventsPath $evts -NoEvent
+        (Test-Path -LiteralPath $evts) | Should -Be $false
+        (Test-Path -LiteralPath $state) | Should -Be $true
+        (Write-WatchSummary -Summary (New-WatchSummary)) | Should -BeExactly $script:emptyLine
+    }
+}
+
+
+Describe 'model-version-watch.ps1 - probe/apply topology, daily gate, one summary (#1513)' {
+    BeforeAll { $script:text = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\model-version-watch.ps1')) }
+
+    It 'probes and APPLIES on the probe path, BEFORE the Codex network phase; the Codex lane edits after its own listing' {
+        $probeAt = $script:text.IndexOf('Format-ProviderProbeLine')
+        $netAt = $script:text.IndexOf('--- 3. Available versions')
         $probeAt | Should -BeGreaterThan 0
         $netAt | Should -BeGreaterThan 0
         $probeAt | Should -BeLessThan $netAt
-        # report-only this grain: the probe's decisions may be logged, never edited
-        $text | Should -Match 'would-repin'
-        $probeDecisionsAt = $text.IndexOf('Compare-ProbedProviderToFamilies')
-        $probeDecisionsAt | Should -BeGreaterThan $probeAt
-        $applyAt = $text.IndexOf('Edit-RoutingForMinor -ConfigPath', $probeDecisionsAt)
-        if ($applyAt -gt 0) { $applyAt | Should -BeGreaterThan $netAt }
-        # AC 2's second half: a major on a probed provider is an ASK, emitted in
-        # this same report-only section (before the Codex network phase), never
-        # an edit.
-        $splitAt = $text.IndexOf('Split-ProbeDecisions')
-        $splitAt | Should -BeGreaterThan $probeAt
-        $askAt = $text.IndexOf('-Kind major-ask', $splitAt)
-        $askAt | Should -BeGreaterThan $splitAt
-        $askAt | Should -BeLessThan $netAt
-        # bounded to the probe section: the Codex path legitimately edits later
-        $probeSection = $text.Substring($splitAt, $netAt - $splitAt)
-        $probeSection | Should -Not -Match 'Edit-RoutingForMinor'
+        # #1513: the probe path no longer only reports — it applies, before the
+        # Codex phase (whose own exit may never be reached).
+        $providerApplyAt = $script:text.IndexOf('-ProbeKind provider')
+        $providerApplyAt | Should -BeGreaterThan $probeAt
+        $providerApplyAt | Should -BeLessThan $netAt
+        $codexApplyAt = $script:text.IndexOf('-ProbeKind codex')
+        $codexApplyAt | Should -BeGreaterThan $netAt
+        # the edit is per family, carrying that family's decisions, once
+        ([regex]::Matches($script:text, 'Invoke-MinorApply -Family')).Count | Should -Be 2
+        $script:text | Should -Match 'DRYRUN would repin'
     }
 
-    It 'every report-only event site is dedup-gated; the observation log lines stay (#661 b)' {
-        $text = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\model-version-watch.ps1'))
-        # four re-observed report-only sites, each gated on (kind, family,
-        # from, to, provider):
-        # probe major-ask, probe would-repin info, Codex ineligible info, Codex major-ask
-        ([regex]::Matches($text, 'Test-VersionEventEmitted -EventsPath \$eventsPath')).Count | Should -Be 4
-        # the gate suppressed the EVENT, never the per-run LOG observation — an
-        # operator reading the run log still sees every cycle's state
-        $text | Should -Match '\[probe\] would-repin'
-        $text | Should -Match 'REPORT-ONLY'
-        $text | Should -Match 'MAJOR available'
-        # gating did not remove or duplicate any event site (anchored on the
-        # WRITE call — the gate calls carry the same -Kind argument)
-        ([regex]::Matches($text, 'Write-VersionEvent -EventsPath \$eventsPath -Kind major-ask')).Count | Should -Be 2
-        ([regex]::Matches($text, 'Write-VersionEvent -EventsPath \$eventsPath -Kind info')).Count | Should -Be 2
+    It 'a Codex lane with nothing pending still reaches the reload: no exit between the Codex diff and section 6' {
+        # The defect the sandbox found: a provider-path repin decided restart-now,
+        # the Codex lane had nothing pending, and the runner exited at the old
+        # `$pending.Count -eq 0` guard — section 6 never launched the drain, so
+        # the hub kept serving a retired id.
+        $pendingAt = $script:text.IndexOf('$pending = @($decisions')
+        $reloadAt = $script:text.IndexOf('Invoke-ReloadIfNeeded', $pendingAt)
+        $pendingAt | Should -BeGreaterThan 0
+        $reloadAt | Should -BeGreaterThan $pendingAt
+        $between = $script:text.Substring($pendingAt, $reloadAt - $pendingAt)
+        $between | Should -Not -Match '(?m)^\s*exit '
+        $script:text | Should -Not -Match 'if \(\$pending\.Count -eq 0\) \{ exit 0 \}'
+        $script:text | Should -Not -Match 'if \(\$actionable\.Count -eq 0\) \{ exit 0 \}'
+    }
+
+    It 'every exit inside the try lands in the ONE summary emitted from the finally' {
+        $finallyAt = $script:text.IndexOf('} finally {')
+        $finallyAt | Should -BeGreaterThan 0
+        $tail = $script:text.Substring($finallyAt)
+        $tail | Should -Match 'Write-WatchSummary'
+        ([regex]::Matches($tail, '(?m)^\s*exit ')).Count | Should -Be 1
+        # the try holds early exits (OAuth, listing, pending) — that is the point
+        $head = $script:text.Substring(0, $finallyAt)
+        ([regex]::Matches($head, '(?m)^\s*exit ')).Count | Should -BeGreaterThan 4
+        $script:text | Should -Match '\(\$restartWhy -join ''; ''\)'
+    }
+
+    It 'an unresolved fact goes through ONE daily gate — never a Write-VersionEvent on every tick' {
+        $script:text | Should -Match 'function Write-DailyEvent'
+        $script:text | Should -Match 'Test-VersionEventEmitted -EventsPath \$eventsPath -Kind \$Kind'
+        $script:text | Should -Match '-SinceUtc \$dayAgo'
+        # the facts that stay true: 5 major-available sites, 2 still-behind
+        # WRITES + the probe gate's READ of the same fact (#1533 — the gate
+        # asks whether this candidate was already refused)
+        ([regex]::Matches($script:text, '-Kind major-available')).Count | Should -Be 5
+        ([regex]::Matches($script:text, '-Kind still-behind')).Count | Should -Be 3
+        # the kind #1513 retired: a major is 'major-available' now
+        $script:text | Should -Not -Match "-Kind major-ask"
+        # the report-only info event stays a direct write (dedup on the old rule)
+        ([regex]::Matches($script:text, 'Write-VersionEvent[^\n]*-Kind info')).Count | Should -Be 1
+    }
+
+    It 'a dry run returns BEFORE the acceptance probe: no completion is paid for a preview' {
+        $dryAt = $script:text.IndexOf('DRYRUN would repin')
+        $probeAt = $script:text.IndexOf('$accept = & $probeOne')
+        $dryAt | Should -BeGreaterThan 0
+        $probeAt | Should -BeGreaterThan $dryAt
+        # and the reload is under the same -DryRun guard (the guard moved into
+        # Invoke-ReloadIfNeeded so the Codex failure exits share it, #1533 B1)
+        $script:text | Should -Match 'function Invoke-ReloadIfNeeded \{'
+        $script:text | Should -Match 'if \(\$DryRun -or -not \$restartNow\) \{ return \}'
+    }
+
+    It 'every Codex failure exit calls Invoke-ReloadIfNeeded first (#1533 B1)' {
+        # Five failure exits sit between the provider apply and section 6: no
+        # OAuth file, unparseable OAuth, no access_token, models list failed,
+        # 0 ids. Each must run the reload before leaving, or a provider repin
+        # whose old id was retired leaves the hub on a dead id until the
+        # nightly restart — and the next tick cannot see it any more.
+        $guarded = 0
+        foreach ($m in [regex]::Matches($script:text, '(?m)^\s*exit [01]\b')) {
+            $start = [Math]::Max(0, $m.Index - 260)
+            $window = $script:text.Substring($start, $m.Index - $start)
+            if ($window -match 'Invoke-ReloadIfNeeded') { $guarded++ }
+        }
+        $guarded | Should -Be 5
+    }
+
+    It 'the config is never printed: no log or event line interpolates it (#1513 AC)' {
+        ([regex]::Matches($script:text, '(?s)& \$logTs[^\n]*\$config')).Count | Should -Be 0
+        ([regex]::Matches($script:text, '(?s)-Detail[^\n]*\$config')).Count | Should -Be 0
+        $script:text | Should -Not -Match 'ConvertTo-Json[^\n]*\$config'
     }
 }
+
+Describe 'model-version-watch.ps1 - end to end, hermetic sandbox (#1513)' {
+    BeforeAll {
+        $script:sandboxScript = Join-Path $PSScriptRoot 'model-version-watch-sandbox.ps1'
+        $script:hostExe = (Get-Process -Id $PID).Path
+        $script:cfgSentinelKeys = @('SENTINEL-GLM-KEY', 'SENTINEL-MMAX-KEY', 'SENTINEL-OAUTH-TOKEN')
+        $script:e2eRoots = @()
+
+        function script:Write-E2eText {
+            param([string]$Path, [string]$Text)
+            [System.IO.File]::WriteAllText($Path, $Text, (New-Object System.Text.UTF8Encoding($false)))
+        }
+
+        function script:Set-E2eConfig {
+            # Hand-written on purpose: 4-space indent and a COMPACT chain array
+            # are the formatting the surgical edit must preserve byte for byte.
+            param([string]$Root, [switch]$NoCodexPending)
+            $text = @'
+{
+    "apiKeys": {
+        "GLM_CODING_API_KEY": "SENTINEL-GLM-KEY",
+        "MINIMAX_CODING_API_KEY": "SENTINEL-MMAX-KEY"
+    },
+    "routing": {
+        "glm-5.3": "gc@glm-5.3",
+        "sol": ["cx@gpt-6-sol", "oai@gpt-6-sol"],
+        "sol-legacy": "cx@gpt-5.6-sol",
+        "mini": "mmc@MiniMax-M3.1-Flash",
+        "astra": "cx@gpt-6-astra"
+    },
+    "profiles": {
+        "hub": {
+            "models": {
+                "sonnet": "gc@glm-5.3",
+                "haiku": "mmc@MiniMax-M3.1-Flash",
+                "opus": "cx@gpt-6-sol"
+            }
+        }
+    }
+}
+'@
+            $text = $text -replace "`r`n", "`n"
+            if ($NoCodexPending) {
+                # Nothing the Codex diff could act on: the reload test must be
+                # decided by the PROVIDER path alone (mutation M2 depends on it).
+                $text = $text.Replace("        `"sol-legacy`": `"cx@gpt-5.6-sol`",`n", "")
+            }
+            Write-E2eText -Path (Join-Path $Root 'config.json') -Text $text
+        }
+
+        function script:Set-E2eWorld {
+            # The fake internet, keyed by HOST. `serving` is what answers a
+            # completion: an id listed but not serving answers 404 naming the
+            # model — the retirement shape.
+            param([string]$Root, [switch]$RetireGlmOld, [switch]$NothingNewer, [switch]$RefuseGlmNew)
+            $glm = @('glm-5.4', 'glm-5.3')
+            $glmServe = @('glm-5.4', 'glm-5.3')
+            $mm = @('MiniMax-M4', 'MiniMax-M3.1-Flash')
+            $mmServe = @('MiniMax-M3.1-Flash')
+            $gpt = @('gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-astra')
+            $gptServe = @('gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-astra')
+            if ($RefuseGlmNew) {
+                # #1533: LISTED but not serving — the refusal the probe gate
+                # must remember instead of re-paying every tick.
+                $glmServe = @('glm-5.3')
+                $gpt = @('gpt-6-sol', 'gpt-6-astra')
+                $gptServe = @('gpt-6-sol', 'gpt-6-astra')
+            }
+            if ($RetireGlmOld) {
+                $glmServe = @('glm-5.4')
+                $gpt = @('gpt-6-sol', 'gpt-6-astra')
+                $gptServe = @('gpt-6-sol', 'gpt-6-astra')
+            }
+            if ($NothingNewer) {
+                $glm = @('glm-5.3'); $glmServe = @('glm-5.3')
+                $mm = @('MiniMax-M3.1-Flash'); $mmServe = @('MiniMax-M3.1-Flash')
+                $gpt = @('gpt-6-sol', 'gpt-6-astra'); $gptServe = @('gpt-6-sol', 'gpt-6-astra')
+            }
+            $world = [ordered]@{
+                models  = [ordered]@{ 'api.z.ai' = $glm; 'api.minimax.io' = $mm; 'chatgpt.com' = $gpt }
+                serving = [ordered]@{ 'api.z.ai' = $glmServe; 'api.minimax.io' = $mmServe; 'chatgpt.com' = $gptServe }
+            }
+            Write-E2eText -Path (Join-Path $Root 'world.json') -Text ($world | ConvertTo-Json -Depth 6)
+        }
+
+        function script:New-E2eSandbox {
+            param([string]$Tag, [switch]$NoOAuth, [switch]$NothingNewer, [switch]$NoCodexPending)
+            $root = Join-Path ([System.IO.Path]::GetTempPath()) ("mvwe2e-$Tag-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+            New-Item -ItemType Directory -Path $root -Force | Out-Null
+            New-Item -ItemType Directory -Path (Join-Path $root 'home') -Force | Out-Null
+            Write-E2eText -Path (Join-Path $root 'home\model-version-watch.enabled') -Text 'enabled'
+            Set-E2eConfig -Root $root -NoCodexPending:$NoCodexPending
+            Set-E2eWorld -Root $root -NothingNewer:$NothingNewer
+            if (-not $NoOAuth) {
+                Write-E2eText -Path (Join-Path $root 'codex-oauth.json') -Text '{"tokens":{"access_token":"SENTINEL-OAUTH-TOKEN"},"account_id":"acct-1"}'
+            }
+            # NAMES only ever leave this file in production; the fixture values
+            # here are what the acceptance probe must send from CONFIG.
+            $envText = @'
+CLAUDISH_FAILOVER_HAIKU=vllm-myia@swift-1.5-27b!own > mmc@MiniMax-M3.1-Flash > gc@glm-5.3:2
+CLAUDISH_FAILOVER_ROLE_MODELS=gpt-6-sol:sonnet,gpt-6-astra:sonnet
+CLAUDISH_FAILOVER_ACTIVE=
+CLAUDISH_FAILOVER_AUTO=1
+'@
+            Write-E2eText -Path (Join-Path $root 'hub.env') -Text ($envText -replace "`r`n", "`n")
+            # The drain fixture: accepts the -Detach contract and EXITS 0 only
+            # when every forwarded argument arrived intact — the #352 shape.
+            $drain = @'
+param(
+    [switch]$Detach,
+    [string]$Reason = '',
+    [string]$ClaudishHome = '',
+    [string]$LogPath = ''
+)
+$ok = ($Detach -and $Reason -and $ClaudishHome -and $LogPath)
+$record = [ordered]@{ ok = $ok; detach = [bool]$Detach; reason = $Reason; claudishHome = $ClaudishHome; logPath = $LogPath } | ConvertTo-Json -Compress
+[System.IO.File]::WriteAllText((Join-Path $PSScriptRoot 'drain-args.json'), $record, (New-Object System.Text.UTF8Encoding($false)))
+if (-not $ok) { Write-Output 'FIXTURE: an argument did not arrive'; exit 3 }
+Write-Output 'START model-version-watch drain fixture'
+exit 0
+'@
+            Write-E2eText -Path (Join-Path $root 'drain-fixture.ps1') -Text ($drain -replace "`r`n", "`n")
+            $script:e2eRoots += $root
+            return $root
+        }
+
+        function script:Invoke-E2eRun {
+            # Off the wire: the sandbox shadows BOTH cmdlets the watch can reach
+            # with, and clears every provider credential in the child process.
+            param([string]$Root, [switch]$DryRun, [int]$MaxProbes = 0)
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $script:hostExe
+            $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$($script:sandboxScript)`" -Sandbox `"$Root`""
+            if ($DryRun) { $psi.Arguments += ' -DryRun' }
+            if ($MaxProbes -gt 0) { $psi.Arguments += " -MaxProbes $MaxProbes" }
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $o = $p.StandardOutput.ReadToEndAsync()
+            $e = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(240000)) {
+                try { $p.Kill() } catch { }
+                throw "sandbox run under $($script:hostExe) timed out"
+            }
+            $out = $o.GetAwaiter().GetResult()
+            $err = $e.GetAwaiter().GetResult()
+            $log = Join-Path $Root 'run.log'
+            $existing = ''
+            if (Test-Path -LiteralPath $log) { $existing = [System.IO.File]::ReadAllText($log) }
+            Write-E2eText -Path $log -Text ($existing + $out + $err)
+            if (-not $out.Trim()) { throw "sandbox printed no exit code; stderr: $err" }
+            return [int](($out.Trim() | ConvertFrom-Json).exit)
+        }
+
+        function script:Get-E2eText {
+            param([string]$Root, [string]$Name)
+            $p = Join-Path $Root $Name
+            if (-not (Test-Path -LiteralPath $p)) { return '' }
+            # BOM-aware: a 5.1 redirection writes UTF-16LE, and a log read as
+            # UTF-8 then interleaves NULs and matches nothing.
+            $bytes = [System.IO.File]::ReadAllBytes($p)
+            if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+                return [System.Text.Encoding]::Unicode.GetString($bytes, 2, $bytes.Length - 2)
+            }
+            if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+                return [System.Text.Encoding]::UTF8.GetString($bytes, 3, $bytes.Length - 3)
+            }
+            return [System.Text.Encoding]::UTF8.GetString($bytes)
+        }
+
+        function script:Get-E2eEvents {
+            param([string]$Root)
+            $p = Join-Path $Root 'home\model-version-events.log'
+            if (-not (Test-Path -LiteralPath $p)) { return @() }
+            return @([System.IO.File]::ReadAllLines($p) | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json })
+        }
+
+        function script:Get-E2eHttp {
+            param([string]$Root)
+            $p = Join-Path $Root 'http.log'
+            if (-not (Test-Path -LiteralPath $p)) { return @() }
+            return @([System.IO.File]::ReadAllLines($p) | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json })
+        }
+
+        function script:Get-E2eSummary {
+            param([string]$Root)
+            $p = Join-Path $Root 'home\model-version-summary.json'
+            if (-not (Test-Path -LiteralPath $p)) { return $null }
+            return ([System.IO.File]::ReadAllText($p) | ConvertFrom-Json)
+        }
+
+        function script:Assert-E2eNoSentinel {
+            param([string]$Root)
+            $forbidden = @('SENTINEL-GLM-KEY', 'SENTINEL-MMAX-KEY', 'SENTINEL-OAUTH-TOKEN')
+            foreach ($name in @('run.log', 'home\model-version-events.log', 'home\model-version-summary.json')) {
+                $t = Get-E2eText -Root $Root -Name $name
+                foreach ($s in $forbidden) {
+                    ($t.Contains($s)) | Should -Be $false
+                }
+            }
+        }
+    }
+
+    AfterAll {
+        foreach ($r in @($script:e2eRoots)) {
+            if ($r -and (Test-Path -LiteralPath $r)) { Remove-Item -LiteralPath $r -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
+    It 'tick 1: applies the minor on the probed provider AND the Codex lane, asks for majors, never edits a cascade step' {
+        $script:A = New-E2eSandbox -Tag 'a'
+        $cfgBefore = Get-E2eText -Root $script:A -Name 'config.json'
+        $code = Invoke-E2eRun -Root $script:A
+        $code | Should -Be 0
+        $log = Get-E2eText -Root $script:A -Name 'run.log'
+        $cfg = Get-E2eText -Root $script:A -Name 'config.json'
+
+        # --- routing and profile, on disk, in place ---
+        $cfg | Should -Match '"glm-5\.3": "gc@glm-5\.4"'
+        $cfg | Should -Match '"glm-5\.4": "gc@glm-5\.4"'
+        $cfg | Should -Match '"sonnet": "gc@glm-5\.4"'
+        # the oai@ member of the chain stays put; the cx@ member moved; the
+        # COMPACT single-line array survived the edit
+        $cfg | Should -Match '\["cx@gpt-6\.1-sol", "oai@gpt-6-sol"\]'
+        $cfg | Should -Match '"gpt-6\.1-sol": "cx@gpt-6\.1-sol"'
+        # a major on the Codex lane is an ASK: never edited
+        $cfg | Should -Match '"sol-legacy": "cx@gpt-5\.6-sol"'
+        # untouched neighbours, byte-level formatting intact
+        $cfg | Should -Match '"haiku": "mmc@MiniMax-M3\.1-Flash"'
+        $cfg | Should -Match '"astra": "cx@gpt-6-astra"'
+        $cfg | Should -Match '"GLM_CODING_API_KEY": "SENTINEL-GLM-KEY"'
+        ($cfg -split "`n").Count | Should -Be (($cfgBefore -split "`n").Count + 2)   # two new-spelling keys
+        $cfg | Should -Match '(?m)^    "profiles": \{'
+
+        # --- a backup holds the PRE-edit file ---
+        $backups = @(Get-ChildItem -LiteralPath $script:A -Filter 'config.json.bak-*' -ErrorAction SilentlyContinue)
+        $backups.Count | Should -BeGreaterThan 0
+        ([System.IO.File]::ReadAllText($backups[0].FullName)) | Should -Match '"glm-5\.3": "gc@glm-5\.3"'
+
+        # --- events ---
+        $evts = Get-E2eEvents -Root $script:A
+        @($evts | Where-Object { $_.kind -eq 'minor-applied' }).Count | Should -Be 2
+        @($evts | Where-Object { $_.kind -eq 'minor-applied' -and $_.family -eq 'glm' -and $_.provider -eq 'gc@' }).Count | Should -Be 1
+        @($evts | Where-Object { $_.kind -eq 'minor-applied' -and $_.family -eq 'gpt-sol' }).Count | Should -Be 1
+        @($evts | Where-Object { $_.kind -eq 'major-available' }).Count | Should -Be 2
+        @($evts | Where-Object { $_.kind -eq 'major-available' -and $_.family -eq 'MiniMax-M-Flash' }).Count | Should -Be 1
+        @($evts | Where-Object { $_.kind -eq 'still-behind' -and $_.family -eq 'glm' }).Count | Should -Be 1
+        @($evts | Where-Object { $_.kind -eq 'summary' }).Count | Should -Be 1
+        @($evts | Where-Object { $_.kind -eq 'major-ask' }).Count | Should -Be 0
+
+        # --- the cascade step is NAMED, never edited ---
+        # the step number counts EVERY step of the role (vllm #1, mmc #2, gc #3)
+        $log | Should -Match 'CASCADE-STEP BEHIND: CLAUDISH_FAILOVER_HAIKU step #3: gc@glm-5\.3:2 -> gc@glm-5\.4:2'
+        $log | Should -Match 'operator act, never edited here'
+        $envAfter = Get-E2eText -Root $script:A -Name 'hub.env'
+        $envAfter | Should -Match 'gc@glm-5\.3:2'   # the env still pins the old step
+
+        # --- the budgeted calls: 16 tokens, majors never probed ---
+        $http = Get-E2eHttp -Root $script:A
+        $posts = @($http | Where-Object { $_.method -eq 'POST' })
+        $postModels = @($posts | ForEach-Object { [string]$_.model })
+        ($postModels -contains 'glm-5.4') | Should -Be $true
+        ($postModels -contains 'gpt-6.1-sol') | Should -Be $true
+        ($postModels -contains 'MiniMax-M4') | Should -Be $false      # a major is never probed
+        ($postModels -contains 'glm-5.3') | Should -Be $true         # the old id's reload probe
+        ($postModels -contains 'gpt-6-sol') | Should -Be $true
+        # the provider wire carries the 16-token cap (the Codex wire takes no
+        # token cap — its probe sends stream=true and no max_output_tokens)
+        foreach ($p in @($posts | Where-Object { $_.model -eq 'glm-5.4' })) {
+            [string]$p.max_tokens | Should -Be '16'
+        }
+        @($http | Where-Object { $_.method -eq 'GET' -and $_.host -eq 'api.z.ai' }).Count | Should -BeGreaterThan 0
+        @($http | Where-Object { $_.method -eq 'GET' -and $_.host -eq 'api.minimax.io' }).Count | Should -BeGreaterThan 0
+        @($http | Where-Object { $_.method -eq 'GET' -and $_.host -eq 'chatgpt.com' }).Count | Should -BeGreaterThan 0
+
+        # --- one summary line, to the state file ---
+        $log | Should -Match '\[summary\] model versions — applied 2'
+        $log | Should -Match 'majors pending 2'
+        $log | Should -Match 'still-behind 1'
+        $log | Should -Match 'blind 2 of 5 providers'
+        $log | Should -Match 'oai@: no probe surface'
+        $log | Should -Match 'vllm-myia@: no probe surface'
+        $sum = Get-E2eSummary -Root $script:A
+        $null -eq $sum | Should -Be $false
+        @($sum.applied).Count | Should -Be 2
+        @($sum.majors_pending).Count | Should -Be 2
+        @($sum.still_behind).Count | Should -Be 1
+        @($sum.blind).Count | Should -Be 2
+
+        Assert-E2eNoSentinel -Root $script:A
+    }
+
+    It 'tick 2 on the same sandbox: nothing re-applied, no daily fact re-emitted, the repin''s own alias hole asked once' {
+        $cfgAfterTick1 = Get-E2eText -Root $script:A -Name 'config.json'
+        $code = Invoke-E2eRun -Root $script:A
+        $code | Should -Be 0
+        # no edit: the file is byte-identical
+        (Get-E2eText -Root $script:A -Name 'config.json') | Should -BeExactly $cfgAfterTick1
+        $evts = Get-E2eEvents -Root $script:A
+        # the unresolved facts were re-OBSERVED (the log says so) but not re-EMITTED
+        @($evts | Where-Object { $_.kind -eq 'minor-applied' }).Count | Should -Be 2
+        @($evts | Where-Object { $_.kind -eq 'major-available' }).Count | Should -Be 2
+        @($evts | Where-Object { $_.kind -eq 'still-behind' }).Count | Should -Be 1
+        # the new spelling the repin registered is a client-nameable id the alias
+        # table does not cover: exactly one ask, and a summary per tick
+        @($evts | Where-Object { $_.kind -eq 'role-alias-ask' -and $_.to -eq 'gpt-6.1-sol' }).Count | Should -Be 1
+        @($evts | Where-Object { $_.kind -eq 'summary' }).Count | Should -Be 2
+        $log = Get-E2eText -Root $script:A -Name 'run.log'
+        $log | Should -Match 'ROLE-ALIAS DRIFT: a client naming ''gpt-6\.1-sol'''
+        $sum = Get-E2eSummary -Root $script:A
+        @($sum.applied).Count | Should -Be 0
+        @($sum.majors_pending).Count | Should -Be 2
+    }
+
+    It 'an old id that stopped serving: the drained restart is launched through -Detach, with the production reason' {
+        # -NoCodexPending: the Codex diff has NOTHING to act on, so the restart
+        # can only be reached because the reload is not gated on it (M2 pin).
+        $b = New-E2eSandbox -Tag 'b' -NoCodexPending
+        Set-E2eWorld -Root $b -RetireGlmOld
+        $code = Invoke-E2eRun -Root $b
+        $code | Should -Be 0
+        $log = Get-E2eText -Root $b -Name 'run.log'
+        $log | Should -Match 'drain -Detach: child alive'
+        $args = (Get-E2eText -Root $b -Name 'drain-args.json') | ConvertFrom-Json
+        $args.ok | Should -Be $true
+        $args.detach | Should -Be $true
+        $args.reason | Should -Be 'model-version-watch minor repin (old id retired): glm: old id(s) retired: glm-5.3'
+        $args.claudishHome | Should -Be (Join-Path $b 'home')
+        $args.logPath | Should -Be (Join-Path $b 'home\drain.log')
+        $sum = Get-E2eSummary -Root $b
+        @($sum.applied).Count | Should -Be 1
+        Assert-E2eNoSentinel -Root $b
+    }
+
+    It 'a dry run sends no completion, edits nothing, writes no event - and still prints the summary' {
+        $c = New-E2eSandbox -Tag 'c'
+        $cfgBefore = Get-E2eText -Root $c -Name 'config.json'
+        $code = Invoke-E2eRun -Root $c -DryRun
+        $code | Should -Be 0
+        $log = Get-E2eText -Root $c -Name 'run.log'
+        $log | Should -Match 'DRYRUN would repin glm'
+        $log | Should -Match 'DRYRUN would repin gpt-sol'
+        $log | Should -Match '\[summary\] model versions — applied 0'
+        (Get-E2eText -Root $c -Name 'config.json') | Should -BeExactly $cfgBefore
+        @(Get-E2eHttp -Root $c | Where-Object { $_.method -eq 'POST' }).Count | Should -Be 0
+        (Test-Path -LiteralPath (Join-Path $c 'home\model-version-events.log')) | Should -Be $false
+        (Test-Path -LiteralPath (Join-Path $c 'home\model-version-summary.json')) | Should -Be $false
+    }
+
+    It 'no OAuth file: the early exit still emits the summary and names the blind prefix with its reason' {
+        $d = New-E2eSandbox -Tag 'd' -NoOAuth -NothingNewer
+        $cfgBefore = Get-E2eText -Root $d -Name 'config.json'
+        $code = Invoke-E2eRun -Root $d
+        $code | Should -Be 0
+        $log = Get-E2eText -Root $d -Name 'run.log'
+        $log | Should -Match 'no OAuth file'
+        $log | Should -Match '\[summary\] model versions'
+        $log | Should -Match 'cx@: no OAuth file at '
+        (Get-E2eText -Root $d -Name 'config.json') | Should -BeExactly $cfgBefore
+        $sum = Get-E2eSummary -Root $d
+        $null -eq $sum | Should -Be $false
+        @($sum.blind).Count | Should -BeGreaterThan 0
+    }
+
+    It 'a REFUSED candidate is probed once, not every tick — a NEWER one is still probed (#1533)' {
+        # po-2025's criterion: an acceptance probe is paid for a NEW candidate
+        # id, not at every tick. The daily still-behind event only paced the
+        # RECORD; before #1533 the probe itself ran unconditionally, so a
+        # listed-but-not-serving id cost one completion every 6 h, forever.
+        $e = New-E2eSandbox -Tag 'e'
+        Set-E2eWorld -Root $e -RefuseGlmNew
+        $code = Invoke-E2eRun -Root $e
+        $code | Should -Be 0
+        $log = Get-E2eText -Root $e -Name 'run.log'
+        $http = Get-E2eHttp -Root $e
+        @($http | Where-Object { $_.method -eq 'POST' -and $_.model -eq 'glm-5.4' }).Count | Should -Be 1
+        $log | Should -Match 'probe REFUSED for glm-5\.4 on gc@'
+        (Get-E2eText -Root $e -Name 'config.json') | Should -Match '"glm-5\.3": "gc@glm-5\.3"'
+        $evts = Get-E2eEvents -Root $e
+        @($evts | Where-Object { $_.kind -eq 'still-behind' -and $_.family -eq 'glm' -and $_.to -eq 'glm-5.4' }).Count | Should -Be 1
+        $postsAfterTick1 = @($http | Where-Object { $_.method -eq 'POST' }).Count
+
+        # tick 2, same world: the same candidate must NOT be paid again.
+        # (The sandbox REWRITES run.log per run rather than appending, so a
+        # tick-2 line is read off the whole log — tick 1 never emits SKIPPED.)
+        $code = Invoke-E2eRun -Root $e
+        $code | Should -Be 0
+        $tick2 = Get-E2eText -Root $e -Name 'run.log'
+        $tick2 | Should -Match 'probe SKIPPED for glm-5\.4 on gc@ — the same candidate was refused within 24 h'
+        @((Get-E2eHttp -Root $e) | Where-Object { $_.method -eq 'POST' }).Count | Should -Be $postsAfterTick1
+        # the fact is still reported (re-observed, never re-paid)
+        $sum = Get-E2eSummary -Root $e
+        @($sum.still_behind | Where-Object { $_ -match 'refused within 24 h, probe not re-sent' }).Count | Should -Be 1
+
+        # tick 3, a NEWER candidate: no matching refusal, so it is probed
+        $world = [ordered]@{
+            models  = [ordered]@{
+                'api.z.ai' = @('glm-5.5', 'glm-5.4', 'glm-5.3'); 'api.minimax.io' = @('MiniMax-M3.1-Flash')
+                'chatgpt.com' = @('gpt-6-sol', 'gpt-6-astra')
+            }
+            serving = [ordered]@{
+                'api.z.ai' = @('glm-5.5', 'glm-5.3'); 'api.minimax.io' = @('MiniMax-M3.1-Flash')
+                'chatgpt.com' = @('gpt-6-sol', 'gpt-6-astra')
+            }
+        }
+        Write-E2eText -Path (Join-Path $e 'world.json') -Text ($world | ConvertTo-Json -Depth 6)
+        $code = Invoke-E2eRun -Root $e
+        $code | Should -Be 0
+        @((Get-E2eHttp -Root $e) | Where-Object { $_.method -eq 'POST' -and $_.model -eq 'glm-5.5' }).Count | Should -Be 1
+        (Get-E2eText -Root $e -Name 'config.json') | Should -Match '"glm-5\.5": "gc@glm-5\.5"'
+        Assert-E2eNoSentinel -Root $e
+    }
+
+    It 'one tick never sends more acceptance probes than -MaxProbesPerTick; the rest is DEFERRED, not dropped (#1533)' {
+        $f = New-E2eSandbox -Tag 'f'
+        $code = Invoke-E2eRun -Root $f -MaxProbes 1
+        $code | Should -Be 0
+        $log = Get-E2eText -Root $f -Name 'run.log'
+        $http = Get-E2eHttp -Root $f
+        # the ONE paid acceptance probe went to the provider lane (it runs
+        # before the Codex lane); the old-id reload probe is outside the
+        # ceiling — it only exists because that one apply succeeded
+        $newProbes = @($http | Where-Object { $_.method -eq 'POST' -and ($_.model -eq 'glm-5.4' -or $_.model -eq 'gpt-6.1-sol') } | ForEach-Object { [string]$_.model })
+        $newProbes.Count | Should -Be 1
+        $newProbes[0] | Should -Be 'glm-5.4'
+        $log | Should -Match 'probe DEFERRED for gpt-6\.1-sol on codex — the tick''s ceiling of 1 acceptance probes is spent'
+        (Get-E2eText -Root $f -Name 'config.json') | Should -Match '"sol": \["cx@gpt-6-sol", "oai@gpt-6-sol"\]'
+        $sum = Get-E2eSummary -Root $f
+        @($sum.still_behind | Where-Object { $_ -match 'deferred: probe ceiling 1/tick' }).Count | Should -Be 1
+
+        # tick 2: the ceiling is per tick — the deferred candidate is taken
+        $code = Invoke-E2eRun -Root $f
+        $code | Should -Be 0
+        @((Get-E2eHttp -Root $f) | Where-Object { $_.method -eq 'POST' -and $_.model -eq 'gpt-6.1-sol' }).Count | Should -Be 1
+        (Get-E2eText -Root $f -Name 'config.json') | Should -Match '"gpt-6\.1-sol": "cx@gpt-6\.1-sol"'
+        Assert-E2eNoSentinel -Root $f
+    }
+
+    It 'a provider repin whose old id is retired still launches the drain when the Codex phase then fails (#1533 B1)' {
+        # The five Codex failure exits used to `exit` past section 6. Here the
+        # provider phase applies the minor, the old id 404s (restart-now), and
+        # the Codex phase dies at its FIRST check — no OAuth file.
+        $g = New-E2eSandbox -Tag 'g' -NoOAuth
+        Set-E2eWorld -Root $g -RetireGlmOld
+        $code = Invoke-E2eRun -Root $g
+        $code | Should -Be 0
+        $log = Get-E2eText -Root $g -Name 'run.log'
+        $log | Should -Match 'no OAuth file at '
+        $log | Should -Match 'drain -Detach: child alive'
+        $args = (Get-E2eText -Root $g -Name 'drain-args.json') | ConvertFrom-Json
+        $args.ok | Should -Be $true
+        $args.detach | Should -Be $true
+        $args.reason | Should -Be 'model-version-watch minor repin (old id retired): glm: old id(s) retired: glm-5.3'
+        Assert-E2eNoSentinel -Root $g
+    }
+
+    It 'a malformed config or OAuth file leaves no trace of its content (#1533 B3)' {
+        # Measured by po-2025 under 5.1: ConvertFrom-Json's message EMBEDS the
+        # whole input, i.e. every provider key / the OAuth token.
+        $h = New-E2eSandbox -Tag 'h'
+        Write-E2eText -Path (Join-Path $h 'config.json') -Text '{"apiKeys": {"GLM_CODING_API_KEY": "SENTINEL-GLM-KEY"'
+        $code = Invoke-E2eRun -Root $h
+        $code | Should -Be 1
+        $log = Get-E2eText -Root $h -Name 'run.log'
+        $log | Should -Match 'FATAL config parse: .* \([0-9]+ bytes\) — the message is not logged'
+        $log.Contains('SENTINEL-GLM-KEY') | Should -Be $false
+        # the exit is BEFORE the main try: it writes its own summary
+        $log | Should -Match '\[summary\] model versions'
+        $sum = Get-E2eSummary -Root $h
+        @($sum.blind | Where-Object { $_ -match 'config: unparseable' }).Count | Should -Be 1
+
+        $i2 = New-E2eSandbox -Tag 'i'
+        Write-E2eText -Path (Join-Path $i2 'codex-oauth.json') -Text '{"tokens": {"access_token": "SENTINEL-OAUTH-TOKEN"'
+        $code = Invoke-E2eRun -Root $i2
+        $code | Should -Be 1
+        $log2 = Get-E2eText -Root $i2 -Name 'run.log'
+        $log2 | Should -Match 'FATAL oauth parse: .* \([0-9]+ bytes\) — the message is not logged'
+        $log2.Contains('SENTINEL-OAUTH-TOKEN') | Should -Be $false
+        Assert-E2eNoSentinel -Root $i2
+    }
+}
+

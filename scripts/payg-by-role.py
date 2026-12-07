@@ -158,6 +158,7 @@ PLAN = {
     "deepseek-v4-flash": "payg",     # the RSM condensation client names it directly (#713)
     "deepseek-chat": "payg",
     "deepseek-reasoner": "payg",
+    "deepseek-v4-pro": "payg",       # 18 responses 04:10-04:29Z on 07/12 read `unknown` (#1532)
     # --- prepaid alias whose NAME looks PAYG: never classify by name ---
     "deepseek-v4.1-flash-1017": "prepaid",  # qwen-token-plan alias (Qwen plan, walled until 11/11)
 }
@@ -713,14 +714,19 @@ def _selftest_pins(fails):
         # unmatched request: no response at all
         write("req-1-10102-2026-10-28T00-51-00-000Z-direct.json",
               b'{"model":"claude-opus-5-5","max_tokens":64000}')
+        # #1532: a clean pair served by deepseek-v4-pro — its absence from PLAN
+        # read it as `unknown`, so a metered turn left the PAYG share under-counted.
+        write("req-1-10103-2026-10-28T00-52-00-000Z-direct.json",
+              b'{"model":"claude-opus-5-5","max_tokens":64000}')
+        write("resp-1-r10103-2026-10-28T00-52-02-000Z-openai-deepseek-v4-pro.sse", b"data: {}\n\n")
 
         since = parse_ts("2026-10-28T00-00-00-000Z")
         until = parse_ts("2026-10-29T00-00-00-000Z")
         pairs, stats = scan(d, since, until)
         by_role, _served = aggregate(pairs)
 
-        if stats["matched"] != 2:
-            fails.append(f"expected 2 matched pairs, got {stats['matched']}")
+        if stats["matched"] != 3:
+            fails.append(f"expected 3 matched pairs, got {stats['matched']}")
         if stats["unmatched"] != 1:
             fails.append(f"expected 1 unmatched, got {stats['unmatched']}")
         if stats["ambiguous"] != 0:
@@ -729,6 +735,12 @@ def _selftest_pins(fails):
             fails.append("sonnet must be 1 prepaid (glm-5.3)")
         if by_role["haiku"].get("payg") != 1:
             fails.append("haiku must be 1 payg (deepseek-flash)")
+        # #1532: the fixture whose served model was missing from PLAN must land
+        # in payg, never in unknown (unknown is the bucket that stays visible).
+        if by_role["opus"].get("payg") != 1:
+            fails.append("deepseek-v4-pro pair not counted as payg")
+        if by_role["opus"].get("unknown"):
+            fails.append("deepseek-v4-pro served name read unknown (a PAYG turn hidden)")
         # the cross-day resp must not leak into sonnet as payg
         if by_role["sonnet"].get("payg"):
             fails.append("trap #48: the 27/10 impostor was paired")
@@ -737,6 +749,16 @@ def _selftest_pins(fails):
             fails.append("qwen prepaid alias classified as PAYG")
         if plan_of("deepseek-v4-flash") != "payg":
             fails.append("condensation model not classified as PAYG")
+        if plan_of("deepseek-v4-pro") != "payg":
+            fails.append("deepseek-v4-pro not classified as PAYG (#1532)")
+        # #1532, table-wide: the next new DeepSeek id must be caught the day it
+        # appears. Every deepseek-* served name is metered money except the Qwen
+        # prepaid alias — an unlisted one reads `unknown`, which is visible but
+        # still under-counts the PAYG share.
+        for mid in sorted(PLAN):
+            if mid.startswith("deepseek-") and mid != "deepseek-v4.1-flash-1017" \
+                    and PLAN[mid] != "payg":
+                fails.append(f"{mid} is {PLAN[mid]}, not payg — add the deepseek id to PLAN as payg")
         # z-ai_glm-* = the OpenRouter catalogue spelling, measured 14/11:
         # per-token money. Misreading it prepaid would hide a metered leak —
         # the exact blindness the unknown bucket exists to prevent.
