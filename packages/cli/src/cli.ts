@@ -45,6 +45,7 @@ import {
   type KeyProvenance,
 } from "./providers/api-key-provenance.js";
 import { API_KEY_MAP } from "./providers/api-key-map.js";
+import { ownEntry } from "./providers/own-entry.js";
 import {
   probeLink,
   resolveProbeProxyKey,
@@ -1211,7 +1212,7 @@ async function probeModelRouting(
     })();
 
     const chainDetails = chain.routes.map((route) => {
-      const keyInfo = API_KEY_MAP[route.provider];
+      const keyInfo = ownEntry(API_KEY_MAP, route.provider);
       let hasCredentials = false;
       let credentialHint: string | undefined;
       let provenance: KeyProvenance | undefined;
@@ -1359,7 +1360,7 @@ async function probeModelRouting(
         // Direct probe
         let directProbeResult: ProbeResult | undefined;
         if (liveProxy && chain.source === "direct") {
-          const directKeyInfo = API_KEY_MAP[parsed.provider];
+          const directKeyInfo = ownEntry(API_KEY_MAP, parsed.provider);
           const directHasCreds = directKeyInfo?.envVar
             ? !!process.env[directKeyInfo.envVar] ||
               (directKeyInfo.aliases?.some((a) => !!process.env[a]) ?? false)
@@ -1530,7 +1531,7 @@ async function probeModelRouting(
 
       for (const { modelInput, parsed, chain, chainDetails } of modelChains) {
         if (chain.source === "direct") {
-          const directKeyInfo = API_KEY_MAP[parsed.provider];
+          const directKeyInfo = ownEntry(API_KEY_MAP, parsed.provider);
           const directHasCreds = directKeyInfo?.envVar
             ? !!process.env[directKeyInfo.envVar] ||
               (directKeyInfo.aliases?.some((a) => !!process.env[a]) ?? false)

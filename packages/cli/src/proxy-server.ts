@@ -46,6 +46,7 @@ import {
 } from "./providers/provider-registry.js";
 import { parseModelSpec } from "./providers/model-parser.js";
 import { API_KEY_MAP } from "./providers/api-key-map.js";
+import { ownEntry } from "./providers/own-entry.js";
 import { resolveRemoteProvider } from "./providers/remote-provider-registry.js";
 import { resolveModelProvider } from "./providers/provider-resolver.js";
 import { getProviderByName } from "./providers/provider-definitions.js";
@@ -1685,8 +1686,11 @@ export async function createProxyServer(
         // (getProviderByName reads the builtin cache, then the runtime
         // registry). `custom-url` is a URL model, not a provider spec: its
         // wording is not this issue's.
+        // Own property only (#1544): a bracket read of API_KEY_MAP would
+        // answer the inherited `Object` function for `constructor`, counting a
+        // provider that does not exist as a KNOWN one.
         const isKnownProvider = (name: string): boolean =>
-          API_KEY_MAP[name] !== undefined || getProviderByName(name) !== undefined;
+          ownEntry(API_KEY_MAP, name) !== undefined || getProviderByName(name) !== undefined;
         if (parsedExplicit.provider !== "custom-url" && !isKnownProvider(parsedExplicit.provider)) {
           // The swapped spec is offered only when ITS provider half is one this
           // proxy knows — never a guess assembled from two unknown names.
@@ -1698,7 +1702,7 @@ export async function createProxyServer(
             `Explicit model "${target}" could not be routed — unknown provider "${parsedExplicit.provider}".${suggestion}`
           );
         }
-        const keyInfo = API_KEY_MAP[parsedExplicit.provider];
+        const keyInfo = ownEntry(API_KEY_MAP, parsedExplicit.provider);
         const keyNames = keyInfo
           ? [keyInfo.envVar, ...(keyInfo.aliases ?? [])].join(" or ")
           : undefined;

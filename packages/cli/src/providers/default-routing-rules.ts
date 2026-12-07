@@ -22,6 +22,7 @@
  */
 import type { RoutingRules } from "../profile-config.js";
 import { PROVIDER_SHORTCUTS } from "./model-parser.js";
+import { ownEntry } from "./own-entry.js";
 import { getProviderByName } from "./provider-definitions.js";
 
 export const DEFAULT_ROUTING_RULES: RoutingRules = {
@@ -87,7 +88,8 @@ export function validateRoutingRulesAgainstProviders(rules: RoutingRules): void 
     for (const entry of entries) {
       const atIdx = entry.indexOf("@");
       const providerRaw = atIdx === -1 ? entry : entry.slice(0, atIdx);
-      const canonical = PROVIDER_SHORTCUTS[providerRaw.toLowerCase()] ?? providerRaw.toLowerCase();
+      const canonical =
+        ownEntry(PROVIDER_SHORTCUTS, providerRaw.toLowerCase()) ?? providerRaw.toLowerCase();
       if (!getProviderByName(canonical)) {
         unknown.push({ rule: ruleKey, entry, provider: canonical });
       }

@@ -7,6 +7,7 @@ import { DEFAULT_ROUTING_RULES } from "./default-routing-rules.js";
 import { resolveModelNameSync } from "./model-catalog-resolver.js";
 import { PROVIDER_SHORTCUTS } from "./model-parser.js";
 import { parseModelSpec } from "./model-parser.js";
+import { ownEntry } from "./own-entry.js";
 import {
   getProviderByName,
   isLocalTransport,
@@ -174,7 +175,7 @@ function ruleTableProblems(rules: RoutingRules, scope: "global" | "project"): Ro
 function ruleEntryProvider(entry: RoutingEntry): string {
   const atIdx = entry.indexOf("@");
   const providerRaw = atIdx === -1 ? entry : entry.slice(0, atIdx);
-  return PROVIDER_SHORTCUTS[providerRaw.toLowerCase()] ?? providerRaw.toLowerCase();
+  return ownEntry(PROVIDER_SHORTCUTS, providerRaw.toLowerCase()) ?? providerRaw.toLowerCase();
 }
 
 /** A built-in provider or a runtime-registered custom endpoint. */
@@ -252,7 +253,8 @@ export function buildRoutingChain(entries: RoutingEntry[], originalModelName: st
     }
 
     // Resolve shortcut
-    const provider = PROVIDER_SHORTCUTS[providerRaw.toLowerCase()] ?? providerRaw.toLowerCase();
+    const provider =
+      ownEntry(PROVIDER_SHORTCUTS, providerRaw.toLowerCase()) ?? providerRaw.toLowerCase();
 
     // Build modelSpec
     let modelSpec: string;
@@ -407,11 +409,12 @@ function routeBare(
 
   if (defaultProvider && defaultProvider.length > 0) {
     const canonicalDefault =
-      PROVIDER_SHORTCUTS[defaultProvider.toLowerCase()] ?? defaultProvider.toLowerCase();
+      ownEntry(PROVIDER_SHORTCUTS, defaultProvider.toLowerCase()) ?? defaultProvider.toLowerCase();
     const alreadyPresent = entries.some((e) => {
       const atIdx = e.indexOf("@");
       const providerRaw = atIdx === -1 ? e : e.slice(0, atIdx);
-      const canonical = PROVIDER_SHORTCUTS[providerRaw.toLowerCase()] ?? providerRaw.toLowerCase();
+      const canonical =
+        ownEntry(PROVIDER_SHORTCUTS, providerRaw.toLowerCase()) ?? providerRaw.toLowerCase();
       return canonical === canonicalDefault;
     });
     if (!alreadyPresent) entries.push(defaultProvider);
