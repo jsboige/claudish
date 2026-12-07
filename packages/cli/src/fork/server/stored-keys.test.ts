@@ -17,19 +17,30 @@
  *
  * Every planted value in this file is a fake; the sweep at the end asserts
  * that none of them ever reached a log line.
+ *
+ * Two halves were added by the cross-seat review. The loader half: the config
+ * loader reads the same file just after the reader, at every start, and its
+ * warning printed the parser's own message — K1525o runs the REAL proxy entry
+ * under Bun against an UNQUOTED value (the token a runtime quotes in full) and
+ * reads everything the start printed. The name half: a name is printed only in
+ * a variable's shape (K1525n), and every environment name the sources read has
+ * it (K1525q).
  */
 
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type StoredKeysReport, jsonShapeFailure, loadStoredApiKeys } from "./stored-keys.js";
+import { jsonShapeFailure } from "../../profile-shape.js";
+import { type StoredKeysReport, loadStoredApiKeys } from "./stored-keys.js";
 
 const PLANT = {
   DEEPSEEK: "sk-plant-deepseek-5f1e9cVALUE",
   ZAI: "sk-plant-zai-7a3b0dVALUE",
   ZAI2: "sk-plant-zai2-c4d8e1VALUE",
   OLLAMA: "http://plant-endpoint.invalid:11434",
+  // Letters and digits only, no dash: the token a runtime quotes IN FULL.
+  UNQUOTED: "skPLANTEDunquoted5f1e9cVALUE",
 };
 const PLANT_VALUES = Object.values(PLANT);
 
@@ -76,6 +87,106 @@ function run(
 
 const written = (env: Record<string, string | undefined>) =>
   Object.entries(env).filter(([, v]) => v !== undefined);
+
+/** The proxy entry's own readiness line: seeing it beats sleeping, and a start that dies is not waited for. */
+const PROXY_READY = "Standalone proxy running";
+/** An unusual port: the pin needs the entry to reach its readiness line, nothing else. */
+const PROXY_PORT = "39197";
+/** What a start needs from the seat's environment — and nothing else: no key, no relay upstream. */
+const START_ENV = [
+  "PATH",
+  "SYSTEMROOT",
+  "WINDIR",
+  "COMSPEC",
+  "PATHEXT",
+  "TEMP",
+  "TMP",
+  "TMPDIR",
+  "HOME",
+  "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "PROGRAMFILES",
+  "USERNAME",
+  "LANG",
+];
+
+interface Started {
+  out: string;
+  err: string;
+  /** The entry reached its readiness line before it was stopped. */
+  ready: boolean;
+  /** The lines, on either stream, that carry `needle`. */
+  of: (needle: string) => string[];
+}
+
+/**
+ * The REAL container proxy entry, started under Bun against a sandbox profile
+ * and stopped at its readiness line: everything it printed until then.
+ */
+async function runProxyEntry(profile: string): Promise<Started> {
+  const dir = sandboxDir(); // cwd too: the entry runs dotenv, and no .env of the seat must be read
+  const configPath = join(dir, "config.json");
+  writeFileSync(configPath, profile, "utf-8");
+  const env: Record<string, string> = { CLAUDISH_CONFIG_PATH: configPath, NO_COLOR: "1" };
+  for (const name of START_ENV) {
+    const value =
+      process.env[name] ?? process.env[name.toUpperCase()] ?? process.env[name.toLowerCase()];
+    if (value !== undefined) env[name] = value;
+  }
+  const proc = Bun.spawn(
+    [
+      process.execPath,
+      "--no-env-file",
+      "run",
+      join(import.meta.dir, "standalone-proxy.ts"),
+      "--port",
+      PROXY_PORT,
+      "--host",
+      "127.0.0.1",
+    ],
+    { cwd: dir, env, stdout: "pipe", stderr: "pipe" }
+  );
+  const text = { out: "", err: "" };
+  const pump = async (stream: ReadableStream<Uint8Array>, key: "out" | "err"): Promise<void> => {
+    const decoder = new TextDecoder();
+    for await (const chunk of stream) text[key] += decoder.decode(chunk);
+  };
+  const pumped = Promise.all([pump(proc.stdout, "out"), pump(proc.stderr, "err")]);
+  let ready = false;
+  for (const deadline = Date.now() + 30_000; Date.now() < deadline; await Bun.sleep(25)) {
+    if (text.out.includes(PROXY_READY)) {
+      ready = true;
+      break;
+    }
+    if (proc.exitCode !== null) break; // it died on its own: nothing more will be printed
+  }
+  proc.kill();
+  await proc.exited;
+  await pumped;
+  return {
+    ...text,
+    ready,
+    of: (needle) =>
+      [...text.out.split(/\r?\n/), ...text.err.split(/\r?\n/)].filter((l) => l.includes(needle)),
+  };
+}
+
+/** Every production TypeScript file under `dir` — tests and test-support excluded. */
+function productionSources(dir: string): string[] {
+  const files: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name !== "test-support" && entry.name !== "node_modules") {
+        files.push(...productionSources(path));
+      }
+    } else if (path.endsWith(".ts") && !path.endsWith(".test.ts")) {
+      files.push(path);
+    }
+  }
+  return files;
+}
 
 describe("#1525 — a stored profile that cannot be read is said, not swallowed", () => {
   test("K1525a — the issue's case: a profile with a hand-added comment starts with zero key and ONE warning line", () => {
@@ -148,7 +259,14 @@ describe("#1525 — a stored profile that cannot be read is said, not swallowed"
   test("K1525d — no profile file: nothing loaded, nothing printed (as before the fix)", () => {
     const { report, lines, env } = run(null);
     expect(written(env)).toEqual([]);
-    expect(report).toEqual({ keys: [], endpoints: [], notLoaded: [], empty: [], malformed: [] });
+    expect(report).toEqual({
+      keys: [],
+      endpoints: [],
+      notLoaded: [],
+      empty: [],
+      malformed: [],
+      hidden: 0,
+    });
     expect(lines).toEqual([]);
   });
 
@@ -331,6 +449,12 @@ describe("#1525 — a stored profile that cannot be read is said, not swallowed"
     // One parse, in the reader, behind the line that says so.
     expect(reader.match(/JSON\.parse\(/g)).toHaveLength(1);
     expect(reader).not.toMatch(/catch \{\s*\}/); // no empty catch: each names its reason
+
+    // The config loader reads the same file just after the reader: its two
+    // warnings carry the same closed reason, and never an error's message.
+    const loader = readFileSync(join(import.meta.dir, "..", "..", "profile-config.ts"), "utf8");
+    expect(loader.match(/profileFailureReason\(content, error\)/g)).toHaveLength(2);
+    expect(loader).not.toMatch(/\$\{(error|err|e)\}/);
   });
 
   test("K1525l — CLI end to end: silent on a readable profile, one stderr line on an unreadable one", () => {
@@ -380,8 +504,135 @@ describe("#1525 — a stored profile that cannot be read is said, not swallowed"
     for (const value of PLANT_VALUES) expect(unreadable.stderr).not.toContain(value);
   });
 
-  test("K1525m — sweep: no line this file produced ever carried a stored value", () => {
-    expect(everyLine.length).toBeGreaterThan(10);
+  test("K1525n — a name is printed only in a variable's shape; the others are written as before and counted", () => {
+    // A value pasted in a key's place would ride the name. Each shape here is one a real token has.
+    const RIDES = {
+      DASH: "sk-plant-rideshename-5f1e9cVALUE",
+      // Letters, digits, underscore: it PASSES the grammar the review suggested.
+      UNDERSCORE: "ghp_plantRidesTheName5f1e9cVALUE",
+      // Lower case: a variable on some seats, not one of the names the sources read.
+      LOWER: "deepseek_api_key",
+      DOT: "plant.name",
+    };
+    const rides = Object.values(RIDES);
+    const profile = JSON.stringify({
+      apiKeys: {
+        DEEPSEEK_API_KEY: PLANT.DEEPSEEK,
+        [RIDES.DASH]: PLANT.ZAI,
+        [RIDES.UNDERSCORE]: PLANT.ZAI2,
+        ZAI_API_KEY: 12345,
+      },
+      endpoints: { [RIDES.LOWER]: PLANT.OLLAMA, OLLAMA_HOST: PLANT.OLLAMA },
+    });
+    const { report, lines, env } = run(profile);
+    // Written like any other entry: the rule is about the line, not the copy.
+    expect(env[RIDES.DASH]).toBe(PLANT.ZAI);
+    expect(env[RIDES.UNDERSCORE]).toBe(PLANT.ZAI2);
+    expect(env[RIDES.LOWER]).toBe(PLANT.OLLAMA);
+    expect(env.OLLAMA_HOST).toBe(PLANT.OLLAMA);
+    expect(env.ZAI_API_KEY).toBeUndefined();
+    // The report stays complete; only the line filters.
+    expect(report.keys).toEqual(["DEEPSEEK_API_KEY", RIDES.DASH, RIDES.UNDERSCORE]);
+    expect(report.endpoints).toEqual([RIDES.LOWER, "OLLAMA_HOST"]);
+    expect(report.hidden).toBe(3);
+    expect(lines).toHaveLength(1);
+    expect(lines[0].warn).toBe(true); // an entry that cannot be named is worth a look
+    expect(lines[0].line).toBe(
+      "[Keys] loaded 3 stored key(s): DEEPSEEK_API_KEY · 2 endpoint(s): OLLAMA_HOST — not loaded: ZAI_API_KEY (not a string) — 3 entries with a non-variable name, not shown"
+    );
+    for (const value of [...rides, ...PLANT_VALUES]) expect(lines[0].line).not.toContain(value);
+
+    // Singular; and the count stays true when nothing printed is left after a clause.
+    const single = run(JSON.stringify({ apiKeys: { [RIDES.DASH]: PLANT.DEEPSEEK } }));
+    expect(single.report.hidden).toBe(1);
+    // Nothing else is wrong in this profile: the hidden name alone makes the warning.
+    expect(single.lines[0].warn).toBe(true);
+    expect(single.lines[0].line).toBe(
+      "[Keys] loaded 1 stored key(s) — 1 entry with a non-variable name, not shown"
+    );
+
+    // Every clause a name can ride: an empty value, a value not written.
+    const clauses = run(
+      JSON.stringify({ apiKeys: { [RIDES.UNDERSCORE]: "", [RIDES.DOT]: 12345, KIMI_API_KEY: "" } })
+    );
+    expect(clauses.report.hidden).toBe(2);
+    expect(clauses.lines[0].line).toBe(
+      "[Keys] loaded 2 stored key(s): KIMI_API_KEY — empty value: KIMI_API_KEY — 2 entries with a non-variable name, not shown"
+    );
+    for (const value of rides) expect(clauses.lines[0].line).not.toContain(value);
+
+    // What the rule is NOT: a secret detector. Upper case and digits is a variable's shape, and is printed.
+    expect(run(JSON.stringify({ apiKeys: { AKIAPLANT000000000000: "x" } })).lines[0].line).toBe(
+      "[Keys] loaded 1 stored key(s): AKIAPLANT000000000000"
+    );
+  });
+
+  test("K1525o — whole startup path under Bun: the real proxy entry, an UNQUOTED value, nothing of it printed", async () => {
+    // The token a runtime quotes IN FULL: a key pasted without its quotes is
+    // the likeliest malformed profile, and the config loader's warning used to
+    // print the parser's message about it.
+    const planted = PLANT.UNQUOTED;
+    const started = await runProxyEntry(`{\n  "apiKeys": { "DEEPSEEK_API_KEY": ${planted} }\n}\n`);
+
+    // The fallbacks hold on the real entry: an unreadable profile never stops a start.
+    expect(started.ready).toBe(true);
+    expect(started.of("[Keys]")).toEqual([
+      "[Keys] profile unreadable (invalid JSON) — 0 stored key loaded",
+    ]);
+    // One warning per loadConfig() call, and every one of them the closed reason.
+    const warnings = started.of("Warning: Failed to load config");
+    expect(warnings.length).toBeGreaterThan(0);
+    for (const warning of warnings) {
+      expect(warning).toBe("Warning: Failed to load config, using defaults: invalid JSON");
+    }
+    // The whole of what the start printed, both streams: no substring of the value.
+    for (const fragment of [planted, planted.slice(0, 8), planted.slice(-8)]) {
+      expect(started.out).not.toContain(fragment);
+      expect(started.err).not.toContain(fragment);
+    }
+  });
+
+  test("K1525q — structural: every environment name the sources read has the shape the line prints", () => {
+    const sources = productionSources(join(import.meta.dir, "..", ".."));
+    expect(sources.length).toBeGreaterThan(100);
+
+    const names = new Set<string>();
+    for (const file of sources) {
+      for (const m of readFileSync(file, "utf8").matchAll(
+        /\b(?:process\.env|env)\.([A-Za-z_][A-Za-z0-9_]*)/g
+      )) {
+        names.add(m[1]!);
+      }
+    }
+    // So the filter hides no name the code reads. COMSPEC is Windows' own
+    // variable, read lower-case on a case-insensitive environment.
+    expect([...names].filter((name) => !/^[A-Z_][A-Z0-9_]*$/.test(name))).toEqual(["comspec"]);
+  });
+
+  test("K1525m — sweep: no line ever carried a stored value", () => {
+    // The sweep produces lines of its own: what it saw must not depend on how
+    // far another pin got before it went red. So it goes red on CONTENT only.
+    for (const content of [
+      `{\n  // a comment ${PLANT.ZAI}\n  "apiKeys": { "DEEPSEEK_API_KEY": "${PLANT.DEEPSEEK}" }\n}`,
+      `{"apiKeys": {"DEEPSEEK_API_KEY": "${PLANT.DEEPSEEK}`,
+      `{"apiKeys": {"K": ${PLANT.UNQUOTED}}}`, // the token a runtime quotes in full
+      `{"apiKeys": {"K": ${PLANT.DEEPSEEK}}}`,
+      `// ${PLANT.ZAI}\n{"apiKeys": {}}`,
+      `"${PLANT.ZAI2}"`,
+      JSON.stringify({ apiKeys: PLANT.DEEPSEEK, endpoints: { OLLAMA_HOST: PLANT.OLLAMA } }),
+      JSON.stringify({
+        apiKeys: {
+          DEEPSEEK_API_KEY: PLANT.DEEPSEEK,
+          ZAI_API_KEY: 7,
+          KIMI_API_KEY: "",
+          "sk-plant-rideshename-5f1e9cVALUE": PLANT.ZAI,
+        },
+        endpoints: { OLLAMA_HOST: PLANT.OLLAMA },
+      }),
+    ]) {
+      run(content);
+    }
+    expect(everyLine.length).toBeGreaterThan(0); // a sweep over nothing certifies nothing
     for (const line of everyLine) {
       for (const value of PLANT_VALUES) expect(line).not.toContain(value);
       expect(line).not.toMatch(/sk-plant-/);

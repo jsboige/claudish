@@ -14,25 +14,29 @@
  * closed vocabulary and the file's SHAPE, never from the parser's message: a
  * JSON error quotes the text around the fault, and that text can be a key.
  *
- * Only `node:` imports. The CLI entry runs this on every invocation before
- * anything heavy is loaded (`index.ts`, silent unless something is wrong), and
- * the container proxy runs it once at its start (`standalone-proxy.ts`, one
- * line either way). One reader, two logging policies.
+ * Nothing heavy is loaded: `node:` modules and `profile-shape.ts` (pure
+ * functions, no imports), which the config loader shares — it reads the same
+ * file just after this reader, and its warning used to print the parser's own
+ * message. The CLI entry runs this on every invocation before anything heavy
+ * is loaded (`index.ts`, silent unless something is wrong), and the container
+ * proxy runs it once at its start (`standalone-proxy.ts`, one line either
+ * way). One reader, two logging policies.
  */
 
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { jsonShapeFailure, readFailure } from "../../profile-shape.js";
 
 const SECTIONS = ["apiKeys", "endpoints"] as const;
 type Section = (typeof SECTIONS)[number];
 
 export interface StoredKeysReport {
-  /** The file exists but was not read as a JSON object: nothing was loaded. A reason from the closed vocabulary below. */
+  /** The file exists but was not read as a JSON object: nothing was loaded. A reason from the closed vocabulary of `profile-shape.ts`. */
   unreadable?: string;
-  /** Variable names written into the environment from `apiKeys`, in profile order. */
+  /** Names written into the environment from `apiKeys`, in profile order — every one of them, printed or not. */
   keys: string[];
-  /** Variable names written into the environment from `endpoints`, in profile order. */
+  /** Names written into the environment from `endpoints`, in profile order — every one of them, printed or not. */
   endpoints: string[];
   /** Stored names left untouched, and why. */
   notLoaded: { name: string; reason: "already set in the environment" | "not a string" }[];
@@ -40,6 +44,12 @@ export interface StoredKeysReport {
   empty: string[];
   /** Sections present in the file but not objects: skipped whole. */
   malformed: Section[];
+  /**
+   * Entries whose name is not in a variable's shape. Written (or skipped) like
+   * any other, but never printed: a value pasted in a key's place would ride
+   * the name. The line says how many.
+   */
+  hidden: number;
 }
 
 export interface StoredKeysOptions {
@@ -58,26 +68,14 @@ type Log = (line: string, warn: boolean) => void;
 
 const defaultLog: Log = (line, warn) => (warn ? console.warn(line) : console.log(line));
 
-/** The errno code is a closed vocabulary of its own (EISDIR, EACCES…); anything else stays unnamed. */
-function readFailure(err: unknown): string {
-  const code = (err as { code?: unknown } | null)?.code;
-  return typeof code === "string" && /^[A-Z0-9_]{1,32}$/.test(code)
-    ? `cannot read file (${code})`
-    : "cannot read file";
-}
-
 /**
- * Why a text is not a JSON object — from its shape, never from its content.
- * Exported for the pins: each branch is one fixture.
+ * The one shape of name the line prints. Every environment name the sources
+ * read has it (K1525q), so nothing the code reads is ever hidden — while the
+ * looser `[A-Za-z_]…` grammar lets most token shapes through (`ghp_…`,
+ * `AIza…`, a 32-character key): measured, and the reason this is stricter
+ * than the grammar the review suggested.
  */
-export function jsonShapeFailure(raw: string): string {
-  if (raw.startsWith("\uFEFF")) return "invalid JSON (byte-order mark)";
-  const text = raw.trim();
-  if (text === "") return "empty file";
-  if (text[0] !== "{") return "not a JSON object";
-  if (!text.endsWith("}")) return "invalid JSON (the text does not end with '}')";
-  return "invalid JSON";
-}
+const isVariableName = (name: string): boolean => /^[A-Z_][A-Z0-9_]*$/.test(name);
 
 /** The file's text, or why it could not be read. */
 function readProfileText(configPath: string): { raw?: string; unreadable?: string } {
@@ -107,6 +105,7 @@ function loadSection(
   report: StoredKeysReport
 ): void {
   for (const [name, value] of Object.entries(table)) {
+    if (!isVariableName(name)) report.hidden++; // written or skipped like any other — only the line stays silent
     if (typeof value !== "string") {
       report.notLoaded.push({ name, reason: "not a string" });
     } else if (env[name]) {
@@ -119,16 +118,29 @@ function loadSection(
   }
 }
 
-/** The one startup line of a profile that WAS read: names and counts, never a value. */
+/**
+ * The one startup line of a profile that WAS read: names and counts, never a
+ * value. The counts are complete; a NAME is printed only in a variable's
+ * shape (K1525n) — the others are counted, not shown.
+ */
 export function storedKeysLine(r: StoredKeysReport): string {
+  const printed = (list: string[]) => list.filter(isVariableName).join(", ");
   let line = `[Keys] loaded ${r.keys.length} stored key(s)`;
-  if (r.keys.length > 0) line += `: ${r.keys.join(", ")}`;
+  const keys = printed(r.keys);
+  if (keys) line += `: ${keys}`;
   if (r.endpoints.length > 0) {
-    line += ` · ${r.endpoints.length} endpoint(s): ${r.endpoints.join(", ")}`;
+    line += ` · ${r.endpoints.length} endpoint(s)`;
+    const endpoints = printed(r.endpoints);
+    if (endpoints) line += `: ${endpoints}`;
   }
-  if (r.empty.length > 0) line += ` — empty value: ${r.empty.join(", ")}`;
-  if (r.notLoaded.length > 0) {
-    line += ` — not loaded: ${r.notLoaded.map((n) => `${n.name} (${n.reason})`).join(", ")}`;
+  const empty = printed(r.empty);
+  if (empty) line += ` — empty value: ${empty}`;
+  const notLoaded = r.notLoaded.filter((n) => isVariableName(n.name));
+  if (notLoaded.length > 0) {
+    line += ` — not loaded: ${notLoaded.map((n) => `${n.name} (${n.reason})`).join(", ")}`;
+  }
+  if (r.hidden > 0) {
+    line += ` — ${r.hidden} ${r.hidden === 1 ? "entry" : "entries"} with a non-variable name, not shown`;
   }
   if (r.malformed.length > 0) {
     line += ` — ${r.malformed.join(", ")} is not an object, section skipped`;
@@ -136,9 +148,11 @@ export function storedKeysLine(r: StoredKeysReport): string {
   return line;
 }
 
-/** Something stored did not make it into the environment as stored. */
+/** Something stored did not make it into the environment as stored — or could not be named. */
 function isWarning(r: StoredKeysReport): boolean {
-  return r.malformed.length > 0 || r.notLoaded.some((n) => n.reason === "not a string");
+  return (
+    r.hidden > 0 || r.malformed.length > 0 || r.notLoaded.some((n) => n.reason === "not a string")
+  );
 }
 
 export function loadStoredApiKeys(options: StoredKeysOptions = {}): StoredKeysReport {
@@ -152,6 +166,7 @@ export function loadStoredApiKeys(options: StoredKeysOptions = {}): StoredKeysRe
     notLoaded: [],
     empty: [],
     malformed: [],
+    hidden: 0,
   };
 
   // No file is the ordinary case on a seat without a stored profile: nothing to say.
