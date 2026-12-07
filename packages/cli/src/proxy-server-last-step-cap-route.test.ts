@@ -29,13 +29,17 @@
  *  - C7 (#1239) a liveness probe (`x-claudish-probe: 1`) is served UNCAPPED —
  *    a probe forgoes every wait, and a 529 with no upstream answer would read
  *    as a hang at the watchdog. The control in the same minute proves the gate
- *    is still armed for non-probe requests.
+ *    is still armed for non-probe requests;
+ *  - C8 (never-hang) the first-event watchdog is armed with the upstream
+ *    RESPONSE, never with the request: after a cap wait, a pings-only upstream
+ *    still gets its full window and ends in the labelled turn — the wait is
+ *    outside that window (measured ~1000 ms of wait + ~400 ms of window).
  *
  * Mutation proof (measured, counters in the PR): delete the single
  * `await waitForSlot(requiredWaitMs, signal)` inside `acquireLastStepCapSlot`
- * (return `{outcome:"admitted", waitedMs:0}` instead) ⇒ C1, C3(armed), C5 and
- * C7's control go red at their spacing/no-call assertions while C2, C4 and C6
- * stay green. Disable the
+ * (return `{outcome:"admitted", waitedMs:0}` instead) ⇒ C1, C3(armed), C5,
+ * C7's control and C8 go red at their spacing/no-call assertions while C2, C4
+ * and C6 stay green. Disable the
  * non-last placement check in `parseLastStepCaps` ⇒ C4 goes red at its warning
  * assertion.
  *
@@ -111,6 +115,8 @@ const SANDBOXED_KEYS = [
   "CLAUDISH_FAILOVER_STEP_EXCLUDE",
   // The subject of this file.
   "CLAUDISH_FAILOVER_LAST_CAP",
+  // Set by C8 only: the first-event watchdog's window must be this test's own.
+  "CLAUDISH_FIRST_EVENT_TIMEOUT_MS",
 ];
 const savedEnv: Record<string, string | undefined> = {};
 
@@ -122,6 +128,8 @@ const isLoopback = (url: string) => /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\]
 let calls: Record<string, number> = {};
 /** `performance.now()` of every hit per endpoint — the spacing measurement. */
 let hits: Record<string, number[]> = {};
+/** C8: while set, the `s1` stub answers 200 + pings only (no useful event). */
+let stallS1 = false;
 
 const realConsoleLog = console.log.bind(console);
 /** `log(msg, true)` (the #1505 markers and load-time refusals) prints here. */
@@ -146,6 +154,36 @@ function healthySSE(): Response {
     }),
     { status: 200, headers: { "content-type": "text/event-stream" } }
   );
+}
+
+/**
+ * An upstream admitted with 200 that never produces a useful event — only
+ * `event: ping` frames, the exact shape the first-event watchdog confines
+ * (#1098). Open until the watchdog cancels it; the timer is unref'd and
+ * cleared on cancel so nothing holds the process open.
+ */
+function stalledPingStream(): Response {
+  const encoder = new TextEncoder();
+  let timer: ReturnType<typeof setInterval> | null = null;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      timer = setInterval(() => {
+        try {
+          controller.enqueue(encoder.encode('event: ping\ndata: {"type":"ping"}\n\n'));
+        } catch {
+          if (timer) clearInterval(timer); // consumer gone
+        }
+      }, 50);
+      timer.unref?.();
+    },
+    cancel() {
+      if (timer) clearInterval(timer);
+    },
+  });
+  return new Response(body, {
+    status: 200,
+    headers: { "content-type": "text/event-stream" },
+  });
 }
 
 function writeTestConfig(): void {
@@ -298,6 +336,7 @@ beforeEach(() => {
   calls = { nm: 0, s0: 0, s1: 0 };
   hits = { nm: [], s0: [], s1: [] };
   printed = [];
+  stallS1 = false;
   console.log = (...args: unknown[]) => {
     printed.push(args.map(String).join(" "));
   };
@@ -317,6 +356,7 @@ beforeEach(() => {
     calls[name] = (calls[name] ?? 0) + 1;
     if (!hits[name]) hits[name] = [];
     hits[name].push(performance.now());
+    if (stallS1 && name === "s1") return stalledPingStream();
     return healthySSE();
   });
 });
@@ -580,6 +620,39 @@ describe("#1505 — LAST-step throughput cap, through the real cascade loop", ()
     await post();
     expect(performance.now() - t1).toBeGreaterThanOrEqual(800);
     expect(calls.s1).toBe(5);
+  }, 20_000);
+
+  test("C8 (never-hang): the first-event watchdog confines a stalled upstream AFTER a cap wait — the wait is outside its window", async () => {
+    process.env.CLAUDISH_FIRST_EVENT_TIMEOUT_MS = "400";
+    // 60 rpm = one slot per second.
+    await start(capEnv("sonnet:s1-ep@fake-s1:60:5000"));
+    const first = await post(); // slot 0, on the healthy stub
+    expect(first.status).toBe(200);
+    // The next arrival waits ~1000 ms for its slot; once served, its upstream
+    // is pings-only: admitted with 200, no useful event.
+    stallS1 = true;
+    const t0 = performance.now();
+    const second = await post();
+    const elapsed = performance.now() - t0;
+    const text = messageText(await second.json());
+
+    // The wait was paid BEFORE the upstream call (the stub's own hit times).
+    expect(calls.s1).toBe(2);
+    expect(hits.s1[1] - hits.s1[0]).toBeGreaterThanOrEqual(800);
+    // The watchdog is armed with the upstream RESPONSE, never with the
+    // request: its 400 ms window ran in full after the wait — ~1400 ms in
+    // all. Had the window started at arrival, the stream would have been
+    // confined at ~400 ms, before the upstream was ever called.
+    expect(elapsed).toBeGreaterThanOrEqual(1200);
+    expect(elapsed).toBeLessThan(3500); // bounded: no hang on either side
+    // And the confined stream ends in the labelled turn, not in a cut stream.
+    expect(second.status).toBe(200);
+    expect(text).toContain("The model returned an empty response");
+    expect(isQuotaExhaustion(200, text)).toBe(false);
+    expect(second.headers.get("x-claudish-last-cap")).toBeNull();
+    expect(
+      printed.filter((l) => l.includes("[Failover] LAST-CAP") && l.includes("waited")).length
+    ).toBe(1);
   }, 20_000);
 });
 

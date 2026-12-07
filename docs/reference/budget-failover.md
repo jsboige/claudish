@@ -1086,6 +1086,18 @@ The last step surfaces the 529 unchanged (`!isIntermediateStep ⇒ return`), and
   `… client left <n>ms into the wait, slot released, no upstream call (#1505)`;
   `… skipped — liveness probe (#1505)`.
 
+## The wait is outside the first-event watchdog's window
+
+A waiting request has emitted nothing client-visible, and the first-useful-event
+watchdog (`withFirstUsefulEventWatchdog`) is armed with the upstream
+**response** inside `ComposedHandler.handle` — that is, strictly after the cap
+wait, which sits in the route. So the wait never eats the window: a request
+that waited 1 000 ms and then met a pings-only upstream still got its full
+400 ms window and ended in the labelled empty-response turn (measured ≈1 404 ms
+in all, 200, `message_stop` — never a cut stream, never a hang). Pinned by C8
+(`CLAUDISH_FIRST_EVENT_TIMEOUT_MS=400` on a live process). The client-gone
+path during the wait is C5.
+
 ## A liveness probe forgoes the cap (#1239)
 
 A request carrying `x-claudish-probe: 1` is **served uncapped**: no slot is
@@ -1119,13 +1131,14 @@ point in PR for #1505, not a silent hole.
 ## Mutation evidence (PR #1505)
 
 Deleting the single `await waitForSlot(…)` in `acquireLastStepCapSlot` (admitting
-every reservation at once) turns **C1** red (gap 21 ms vs ≥150 ms), **C3**'s
-armed half red (4 ms vs ≥300 ms), **C5** red (the departed client paid one
-upstream call: `calls.s1` 2, expected 1) and **C7**'s control red (its arrival
-after the first non-probe waited 4.96 ms, expected ≥800 ms), while C2 (bound),
-C4 (refusal) and C6 (kill switch) stay green — **13 pass / 4 fail** on bun
-1.4.2. The module was restored from a byte copy and its git blob hash is
-identical before and after (`57eb12a7…`).
+every reservation at once) turns **C1** red (gap 13 ms vs ≥150 ms), **C3**'s
+armed half red (3 ms vs ≥300 ms), **C5** red (the departed client paid one
+upstream call: `calls.s1` 2, expected 1), **C7**'s control red (its arrival
+after the first non-probe waited 2.77 ms, expected ≥800 ms) and **C8** red (its
+upstream was hit 4.87 ms after the first, expected ≥800 ms — no wait was paid),
+while C2 (bound), C4 (refusal) and C6 (kill switch) stay green — **13 pass /
+5 fail** on bun 1.4.2. The module was restored from a byte copy and its git
+blob hash is identical before and after (`8004e09e…`).
 
 ## Deployment note
 
