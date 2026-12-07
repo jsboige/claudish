@@ -204,8 +204,8 @@ Every verdict line is a decision the relay made under its own arming rules — t
 relay concluded, never why the conclusion is true. Reading rules, each anchored to a measured
 window:
 
-- **The transition line names its TRIGGER, and the trigger is not the cause.** `DOWN after 2
-  failure(s) (heartbeat) → AUTONOMOUS` arms on the heartbeat channel; `DOWN after 2 failure(s)
+- **The transition line names its TRIGGER, and the trigger is not the cause.** `DOWN after 3
+  failure(s) (heartbeat) → AUTONOMOUS` arms on the heartbeat channel; `DOWN after 3 failure(s)
   (forward-connect: …)` arms on forwarded requests. The parenthetical says which channel tripped —
   deciding between client-side transport and hub-end availability still takes the two-signatures
   table above.
@@ -477,9 +477,9 @@ Reading rule: **a missed heartbeat is an observer event until the hub journal
 corroborates it.** Before calling a heartbeat miss a hub outage, read (1)
 per-minute log density over the window, (2) whether `[Request]` lines —
 including from the observing machine's host — kept landing, (3) upstream
-ttfts and the loop gauges. Two consecutive `/health` failures → AUTONOMOUS is
-the designed hysteresis doing its job; episode 2's total cost was one request
-served locally.
+ttfts and the loop gauges. Three consecutive `/health` failures → AUTONOMOUS
+(two when this was measured) is the designed hysteresis doing its job;
+episode 2's total cost was one request served locally.
 
 The instrument gap that kept the residual question open on 01/11: **`/health`
 arrivals were not logged hub-side** — a case-insensitive grep for "health"
@@ -788,10 +788,11 @@ which is how `CLAUDISH_FAILOVER_*_RESET` was inert until `ffb7f39`.
 ## A hub-only model refused by a seat that answered locally (#1405)
 
 A relay seat holds no credential for a model only the hub serves. That is by design, and it stays
-invisible while the forward succeeds. When the seat answers locally instead (AUTONOMOUS after two
-heartbeat failures, or a forward that fell through), the local router used to throw the plain-seat
-`RoutingError`, and the client got a **terminal 400** `No credentialed providers in chain for "…"`
-with a `claudish login …` hint meant for a machine that owns the routing. No SDK retries a 400.
+invisible while the forward succeeds. When the seat answers locally instead (AUTONOMOUS after
+`FAIL_THRESHOLD` heartbeat failures (2 when this was measured, 3 since #1526) or a forward that
+fell through), the local router used to throw the plain-seat `RoutingError`, and the client got a
+**terminal 400** `No credentialed providers in chain for "…"` with a `claudish login …` hint meant
+for a machine that owns the routing. No SDK retries a 400.
 Measured on po-2028, 03/12: three flips, each followed 20 to 32 s later by a 400 on `gpt-6.1-terra`,
 and a 4 s probe timeout was enough to buy about 110 s of AUTONOMOUS.
 

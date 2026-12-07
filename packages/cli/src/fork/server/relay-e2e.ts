@@ -113,7 +113,10 @@ async function main() {
     // ── Phase 2: FAILOVER — hub /health fails → autonomous ───────────────────
     console.log("\n[Phase 2] FAILOVER (hub /health → 503)");
     hubHealthy = false;
-    const flipped = await waitFor("autonomous", () => state.alive === false, 45_000);
+    // FAIL_THRESHOLD failing ticks of 10s. This mock answers 503 at once, so the
+    // flip lands 20-30s later (24-34s for a mute hub at the 4s default; bounds in
+    // relay.ts). 60s keeps 30s of margin on a loaded laptop.
+    const flipped = await waitFor("autonomous", () => state.alive === false, 60_000);
     check(flipped, `prober flipped to AUTONOMOUS (alive=false, consecutiveFail=${state.consecutiveFail})`);
 
     // ── Phase 3: RECOVERY — hub /health recovers → deep probe → nominal ──────

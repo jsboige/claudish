@@ -274,7 +274,7 @@ docker exec <ContainerName> wget -qO- --timeout=8 https://models.myia.io/health 
 
 Leave `-Compress` off on a machine that is physically on the LAN: the uplink is not the constrained direction there, and the hub inflates either way.
 
-**Related sharp edge — the first request after a restart may be served locally.** `forwardToUpstream` bounds the *header* phase at 5s; a cold DNS+TLS handshake to a WAN upstream can exceed that, so the request falls through to local (by design — never hang). It logs nothing, because `markFail` only logs on the 2-failure transition. Warm up before judging the mode; the installer now does exactly that.
+**Related sharp edge — the first request after a restart may be served locally.** `forwardToUpstream` bounds the *header* phase at 5s; a cold DNS+TLS handshake to a WAN upstream can exceed that, so the request falls through to local (by design — never hang). `markFail` only logs on the 3-failure transition (`FAIL_THRESHOLD`, 3 since #1526); the fallthrough itself is logged by `logFallthrough`. Warm up before judging the mode; the installer now does exactly that.
 
 **How to tell NOMINAL from AUTONOMOUS** (the only reliable test): in NOMINAL the relay branch sits *before* `logRequest`/capture, so a relayed request emits **no** `[claudish] [Request]` line and writes **no** capture file. Either artifact appearing means the request was served locally.
 

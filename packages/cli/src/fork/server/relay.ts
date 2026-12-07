@@ -122,9 +122,12 @@ export interface RelayState {
 // ── Hysteresis tuning ──────────────────────────────────────────────
 // Failover FAST (the 2026-07-02 outage cost hours); recover SLOW (anti-flap on a
 // degraded LAN). In-band forward failures and heartbeat failures feed the same
-// counter, so a hard hub crash flips on the third failing tick — ~20-30s after
-// the crash by arithmetic on the 10s tick, one interval more than the 2-failure
-// arming this replaces. Only the flip waits: a forward that fails is re-served
+// counter, so a hard hub death flips on the third failing tick. Arithmetic on
+// the prober alone (one tick every HEARTBEAT_INTERVAL_MS; a mute heartbeat
+// ends at its HEARTBEAT_TIMEOUT_MS, a refused one at once): 20-30s after the
+// death on an instant refusal, 24-34s on a mute hub at the 4s default
+// (29-39s at the 9s maximum) — one interval more than the 2-failure arming
+// this replaces. Only the flip waits: a forward that fails is re-served
 // locally in the same request, whatever the counter holds.
 /**
  * 3, not 2 (#1526 — user decision 2026-12-06, Q9 a). Two slow answers are not a
