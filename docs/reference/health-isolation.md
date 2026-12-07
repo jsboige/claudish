@@ -11,9 +11,10 @@ produced the observed relay flips, and what to build if it does again.
 
 A relay sidecar probes its upstream hub every `HEARTBEAT_INTERVAL_MS = 10_000`
 with a `HEARTBEAT_TIMEOUT_MS = 4_000` budget (`fork/server/relay.ts:86-87`).
-Two consecutive failures (`FAIL_THRESHOLD = 2`, `relay.ts:294-311`) flip the
+`FAIL_THRESHOLD` consecutive failures (`FAIL_THRESHOLD = 3` since #1526, 2 before it;
+`markFail` in `relay.ts`) flip the
 relay NOMINAL → AUTONOMOUS. A flip therefore requires the hub's loop to be
-**mute for ~14+ seconds across two heartbeat windows** — a merely *slow* (1-3 s)
+**mute for ~24+ seconds across three heartbeat windows** — a merely *slow* (1-3 s)
 `/health` never flips anything. Any proposed cause must scale to that bar.
 
 ## Anatomy of the current path

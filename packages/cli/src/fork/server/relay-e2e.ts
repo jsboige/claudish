@@ -21,7 +21,7 @@
  * behavior), already covered elsewhere.
  *
  * Run:  bun run packages/cli/src/fork/server/relay-e2e.ts
- * ~2-3 min (heartbeat 10s, fail threshold 2, recovery cooldown 60s).
+ * ~2-3 min (heartbeat 10s, fail threshold 3, recovery cooldown 60s).
  */
 
 import { createRelayState, forwardToUpstream, startUpstreamProber } from "./relay.js";

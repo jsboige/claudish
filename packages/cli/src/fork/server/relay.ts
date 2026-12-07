@@ -65,7 +65,7 @@ export interface RelayState {
   /**
    * #323 (review B1): the header-phase AbortControllers currently waiting on
    * upstream headers. The prober's NOMINAL→AUTONOMOUS flip aborts every one of
-   * them: at a 360s budget the flip (~200s: stall detector 180s + 2 heartbeats)
+   * them: at a 360s budget the flip (~210s: stall detector 180s + 3 heartbeats)
    * is the FIRST thing that knows the waits are dead, and without this release
    * every forward dispatched inside the detection window would sit out the full
    * budget — ~160s of pure dead time per request, per machine, on the exact
@@ -122,9 +122,20 @@ export interface RelayState {
 // ── Hysteresis tuning ──────────────────────────────────────────────
 // Failover FAST (the 2026-07-02 outage cost hours); recover SLOW (anti-flap on a
 // degraded LAN). In-band forward failures and heartbeat failures feed the same
-// counter, so a hard hub crash flips within ~10-20s (or immediately per-request
-// for pre-stream connection-refused, which falls through to local at once).
-const FAIL_THRESHOLD = 2; // consecutive failures → autonomous
+// counter, so a hard hub crash flips on the third failing tick — ~20-30s after
+// the crash by arithmetic on the 10s tick, one interval more than the 2-failure
+// arming this replaces. Only the flip waits: a forward that fails is re-served
+// locally in the same request, whatever the counter holds.
+/**
+ * 3, not 2 (#1526 — user decision 2026-12-06, Q9 a). Two slow answers are not a
+ * dead hub: on myia-po-2027 the heartbeat was killed at its 9 001ms budget while
+ * the hub→seat leg had measured 1 098-5 904ms, and 03/12→06/12 the relay flipped
+ * 117 times in 72h, each flip re-serving locally ~0.76 request whose header wait
+ * it had aborted (never an already-visible stream, pinned both ways by #1494).
+ * The cost of the third tick is ~10s more before AUTONOMOUS on a real hub death.
+ * No kill switch: changing the threshold is a fleet decision, not a knob.
+ */
+const FAIL_THRESHOLD = 3; // consecutive failures → autonomous
 const OK_THRESHOLD = 3; // consecutive OK heartbeats before attempting a deep probe
 const RECOVERY_COOLDOWN_MS = 60_000; // min time autonomous before returning to relay
 const HEARTBEAT_INTERVAL_MS = 10_000;
@@ -171,16 +182,18 @@ export function resolveHeartbeatTimeoutMs(): number {
 }
 /**
  * Pre-stream deadline (the body stream itself is unbounded). This is NOT a liveness
- * detector — the heartbeat prober owns that (10s interval, 2 failures → AUTONOMOUS).
+ * detector — the heartbeat prober owns that (10s interval, FAIL_THRESHOLD
+ * consecutive failures → AUTONOMOUS).
  * Its only job is to stop a black-holed connection from hanging a request forever,
  * so it must sit ABOVE the hub's normal header latency, not inside it.
  *
  * Measured on ai-01 → models.myia.io, 2026-08-10, ordinary glm-5.2 streaming POSTs:
  * first byte at 2.5s / 3.1s / 3.4s / **8.3s**. The former 5s bound sat in the middle
  * of that distribution, so routine upstream latency aborted the forward and the
- * request fell through to the local pipeline — silently (markFail only logs on its
- * second consecutive failure) and expensively (the hub's in-flight provider call is
- * orphaned but still billed, then the sidecar re-runs the same prompt locally).
+ * request fell through to the local pipeline — silently (markFail only speaks
+ * once the failure count reaches FAIL_THRESHOLD) and expensively (the hub's
+ * in-flight provider call is orphaned but still billed, then the sidecar
+ * re-runs the same prompt locally).
  * Worse, on a CLAUDISH_NO_ANTHROPIC machine that fallthrough reroutes a native
  * target to the budget model — a policy-visible behavior change caused by latency.
  *
@@ -208,7 +221,7 @@ export function resolveHeartbeatTimeoutMs(): number {
  *
  * Abort-on-AUTONOMOUS-flip IS wired (#323 review B1). The residual without it is
  * not "one request": a wedged-but-/health-answering hub (the 2026-09-02 shape,
- * 2h27 fleet-wide) is detected in ~200s (stall detector 180s + 2 heartbeats) —
+ * 2h27 fleet-wide) is detected in ~210s (stall detector 180s + 3 heartbeats) —
  * every forward dispatched inside that window (a sidecar holds 7-10 in flight,
  * plus each new arrival) would otherwise sit out the full 360s budget, ~160s of
  * dead time per request after the flip already knew. markFail's transition now
@@ -275,10 +288,10 @@ export const DEEP_PROBE_TIMEOUT_MS = 30_000;
  * between this budget and 30 s while the fallback fails on a non-quota error
  * (a quota wall already counts as liveness). That probe now reads false and
  * the gate waits for 3 more OK heartbeats. Every expired first attempt
- * measured on po-2027 was followed by a passing fallback. The armement (2 heartbeat
- * failures) and the cooldown (60 s, the anti-flap) are NOT touched by this
- * constant — that separation is the whole point of putting the cap on the
- * attempt, not on the recovery loop.
+ * measured on po-2027 was followed by a passing fallback. The arming
+ * (FAIL_THRESHOLD heartbeat failures) and the cooldown (60 s, the anti-flap)
+ * are NOT touched by this constant — that separation is the whole point of
+ * putting the cap on the attempt, not on the recovery loop.
  *
  * Successful haiku first attempts measured at 11–16 s DO get preempted by this
  * cap; that is the accepted trade. The alternative (raising the whole probe to
@@ -474,7 +487,7 @@ function markFail(state: RelayState, reason: string): void {
     publishRelayMode({ mode: "autonomous", downTrigger: triggerFromReason(reason) });
     // #323 (review B1) — release the in-flight header waits on the flip. The
     // flip is the earliest trustworthy verdict that those waits are dead (the
-    // stall detector + 2 heartbeats ≈ 200s, vs a 360s budget they would each
+    // stall detector + 3 heartbeats ≈ 210s, vs a 360s budget they would each
     // otherwise sit out). Flag BEFORE aborting so forwardToUpstream's catch can
     // tell a flip-abort from its own deadline (distinct fallthrough label, no
     // second markFail, no pointless retry).
@@ -492,9 +505,9 @@ function markFail(state: RelayState, reason: string): void {
 }
 
 /**
- * Log EVERY per-request fallthrough. `markFail` only speaks on its second
- * consecutive failure, so a single forward failure used to be completely invisible
- * while still changing behavior: the request is served by the local pipeline, so it
+ * Log EVERY per-request fallthrough. `markFail` only speaks once the failure
+ * count reaches FAIL_THRESHOLD, so a single forward failure used to be
+ * completely invisible while still changing behavior: the request is served by the local pipeline, so it
  * escapes central capture (attribution hole) and, on a CLAUDISH_NO_ANTHROPIC
  * machine, a native target is rerouted to the budget model. Silent degradation of
  * that kind is the one thing a relay must never do.

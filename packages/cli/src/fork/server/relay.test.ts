@@ -470,15 +470,52 @@ describe("forwardToUpstream — failover hysteresis (FAIL path)", () => {
     expect(state.alive).toBe(true); // 1 failure < threshold, still nominal
   });
 
-  it("2 consecutive failures → alive flips to false (AUTONOMOUS)", async () => {
+  it("3 consecutive failures → alive flips to false (AUTONOMOUS)", async () => {
     fetchImpl = async () => {
       throw new Error("timeout");
     };
     const state = deadState();
     await forwardToUpstream(mockForwardContext({}), { model: "m" }, state);
     await forwardToUpstream(mockForwardContext({}), { model: "m" }, state);
-    expect(state.consecutiveFail).toBe(2);
+    expect(state.alive).toBe(true); // 2 < threshold
+    await forwardToUpstream(mockForwardContext({}), { model: "m" }, state);
+    expect(state.consecutiveFail).toBe(3);
     expect(state.alive).toBe(false);
+  });
+
+  // #1526 (user decision 2026-12-06, Q9 a) — two slow answers are not a dead
+  // hub. Pinned the other way round from the test above: after exactly two
+  // consecutive failures the relay is still NOMINAL, the counter reads 2 of 3,
+  // and the mode snapshot the capture layer joins on has not moved.
+  it("2 consecutive failures leave the relay NOMINAL — the third one flips it (#1526, Q9 a)", async () => {
+    const realConsoleLog = console.log;
+    const lines: string[] = [];
+    console.log = ((m: unknown) => {
+      lines.push(String(m));
+    }) as typeof console.log;
+    let state: RelayState;
+    try {
+      fetchImpl = async () => {
+        throw new Error("timeout");
+      };
+      state = deadState();
+      await forwardToUpstream(mockForwardContext({}), { model: "m" }, state);
+      await forwardToUpstream(mockForwardContext({}), { model: "m" }, state);
+    } finally {
+      console.log = realConsoleLog;
+    }
+    expect(state!.consecutiveFail).toBe(2);
+    expect(state!.alive).toBe(true);
+    expect(getRelayModeSnapshot()?.mode).toBe("nominal");
+    setRelayModeSnapshot(null); // hygiene: the bun process is shared across files
+    // The per-request fallthrough lines carry the arming count over the
+    // threshold: a log reads `[n/3 before AUTONOMOUS]` since this change
+    // (`[n/2 …]` in every corpus before it), and no flip line was written.
+    const counted = lines.filter((l) => l.includes("before AUTONOMOUS]"));
+    expect(counted.length).toBe(2);
+    expect(counted[0]).toContain("[1/3 before AUTONOMOUS]");
+    expect(counted[1]).toContain("[2/3 before AUTONOMOUS]");
+    expect(lines.some((l) => l.includes("→ AUTONOMOUS"))).toBe(false);
   });
 
   it("the flip publishes the mode snapshot the capture layer reads (#877)", async () => {
@@ -491,6 +528,9 @@ describe("forwardToUpstream — failover hysteresis (FAIL path)", () => {
     expect(getRelayModeSnapshot()).toEqual({ mode: "nominal", downTrigger: "" });
     await forwardToUpstream(mockForwardContext({}), { model: "m" }, state);
     // 1 failure < threshold: no verdict change to publish.
+    expect(getRelayModeSnapshot()?.mode).toBe("nominal");
+    await forwardToUpstream(mockForwardContext({}), { model: "m" }, state);
+    // 2 failures < threshold since #1526 (3): still nothing to publish.
     expect(getRelayModeSnapshot()?.mode).toBe("nominal");
     await forwardToUpstream(mockForwardContext({}), { model: "m" }, state);
     expect(state.alive).toBe(false);
@@ -1076,7 +1116,8 @@ describe("forwardToUpstream — a header deadline is not liveness evidence", () 
 
   it("a genuinely refused connection still marks the hub down", async () => {
     // The other half of the split: this one IS liveness evidence and must keep
-    // driving the hysteresis exactly as before.
+    // driving the hysteresis exactly as before — to FAIL_THRESHOLD (3 since
+    // #1526), like every other failure source.
     fetchImpl = async () => {
       throw new Error("ECONNREFUSED");
     };
@@ -1084,6 +1125,9 @@ describe("forwardToUpstream — a header deadline is not liveness evidence", () 
     await forwardToUpstream(mockForwardContext({}), { model: "m" }, state);
     await forwardToUpstream(mockForwardContext({}), { model: "m" }, state);
     expect(state.consecutiveFail).toBe(2);
+    expect(state.alive).toBe(true); // 2 < FAIL_THRESHOLD
+    await forwardToUpstream(mockForwardContext({}), { model: "m" }, state);
+    expect(state.consecutiveFail).toBe(3);
     expect(state.alive).toBe(false);
   });
 });
@@ -1220,7 +1264,7 @@ describe("#320 CLAUDISH_RELAY_HEADER_TIMEOUT_MS — configurable, empty-safe, bo
   it("the NOMINAL→AUTONOMOUS flip releases in-flight header waits with their own label (#323 B1)", async () => {
     // /health probes fail fast (the prober's evidence); /v1/messages stays mute,
     // so the forward sits in the header phase when the flip lands. At a 360s
-    // budget the flip (~200s in production) is the FIRST thing that knows those
+    // budget the flip (~210s in production) is the FIRST thing that knows those
     // waits are dead — without the abort, every forward dispatched inside the
     // detection window sits out the full budget (review B1). Mutation pin: drop
     // the abort loop in markFail and this test times out red (60s budget never
@@ -1245,15 +1289,18 @@ describe("#320 CLAUDISH_RELAY_HEADER_TIMEOUT_MS — configurable, empty-safe, bo
       );
       await new Promise((r) => setTimeout(r, 30)); // reach the header wait
       await proberTick(state); // heartbeat failure #1
-      await proberTick(state); // #2 → flip → the waiter is released
+      await proberTick(state); // #2 — still NOMINAL since #1526 (FAIL_THRESHOLD = 3)
+      expect(state.alive).toBe(true);
+      await proberTick(state); // #3 → flip → the waiter is released
       const r = await pending;
       const dt = Date.now() - t0;
       expect(r).toBeNull();
       expect(dt).toBeLessThan(5_000); // released at the flip (~30ms), not the 60s budget
       expect(state.alive).toBe(false);
-      // The two prober failures set consecutiveFail=2; the abort itself must not
-      // count as a third failure — the flip already spoke, it is not new evidence.
-      expect(state.consecutiveFail).toBe(2);
+      // The three prober failures set consecutiveFail=3; the abort itself must
+      // not count as a further failure — the flip already spoke, it is not new
+      // evidence.
+      expect(state.consecutiveFail).toBe(3);
       // Distinct label: not "header-timeout" (that reads as latency) and not
       // "connect:" (that reads as transport and would feed the hysteresis).
       expect(consoleLines.some((l) => l.includes("aborted-on-autonomous"))).toBe(true);
@@ -1322,8 +1369,11 @@ describe("#320 CLAUDISH_RELAY_HEADER_TIMEOUT_MS — configurable, empty-safe, bo
       const first = await reader.read();
       expect(first.done).toBe(false);
       chunks.push(dec.decode(first.value));
-      // Flip mid-body, exactly as the prober delivers it (2 heartbeat failures).
+      // Flip mid-body, exactly as the prober delivers it (FAIL_THRESHOLD = 3
+      // heartbeat failures since #1526; two leave the relay NOMINAL).
       await proberTick(state);
+      await proberTick(state);
+      expect(state.alive).toBe(true);
       await proberTick(state);
       expect(state.alive).toBe(false);
       for (;;) {
@@ -2144,8 +2194,9 @@ describe("recovery episode line (#867 AC2)", () => {
           ? Promise.resolve(new Response("native lane refused", { status: 503 }))
           : Promise.resolve(okStream());
       };
-      await proberTick(s); // heartbeat failure 1/2 — episode opens
-      await proberTick(s); // failure 2/2 → AUTONOMOUS, lastFlipAt = now
+      await proberTick(s); // heartbeat failure 1/3 — episode opens
+      await proberTick(s); // failure 2/3 — relay still NOMINAL
+      await proberTick(s); // failure 3/3 → AUTONOMOUS, lastFlipAt = now
       expect(s.alive).toBe(false);
       s.lastFlipAt -= 61_000; // the 60 s cooldown is long past (no wall-clock wait)
       healthDown = false;
@@ -2219,7 +2270,7 @@ describe("recovery episode line (#867 AC2)", () => {
         return Promise.resolve(okStream());
       };
       // ai-01's own sidecar today: FAILED 06:53:10Z, RECOVERED 06:53:17Z, NO flip.
-      await proberTick(s); // heartbeat failure 1/2 — episode opens, relay still NOMINAL
+      await proberTick(s); // heartbeat failure 1/3 — episode opens, relay still NOMINAL
       expect(s.alive).toBe(true);
       healthDown = false;
       await proberTick(s); // ok 1/3 → RECOVERED line while still NOMINAL
@@ -2411,10 +2462,13 @@ describe("heartbeat — self-loop detection (#156)", () => {
         headers: { "content-type": "application/json" },
       });
     const state = createRelayState({ upstream: "https://models.myia.io" });
-    await proberTick(state); // failure 1/2 — still nominal, marker fired
+    await proberTick(state); // failure 1/3 — still nominal, marker fired
     expect(state.alive).toBe(true);
     expect(selfMarkers()).toHaveLength(1);
-    await proberTick(state); // failure 2/2 → AUTONOMOUS
+    await proberTick(state); // failure 2/3 — still NOMINAL, no repeated marker
+    expect(state.alive).toBe(true);
+    expect(selfMarkers()).toHaveLength(1);
+    await proberTick(state); // failure 3/3 → AUTONOMOUS
     expect(state.alive).toBe(false);
     expect(relayHealthFields(state).role).toBe("relay-autonomous");
     // every further tick keeps failing (the upstream is still ourselves) —
