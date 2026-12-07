@@ -12,6 +12,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { profileFailureReason } from "./profile-shape.js";
 
 // Config directory and file paths.
 // CLAUDISH_CONFIG_PATH overrides the file location (#791). It is read per
@@ -280,12 +281,18 @@ export function loadConfig(): ClaudishProfileConfig {
     return { ...DEFAULT_CONFIG };
   }
 
+  // #1525 — `content` is kept for the warning. The reason comes from the
+  // file's shape, never from the error's message: a JSON error quotes the text
+  // around the fault, and on an unquoted value Bun prints the whole token.
+  let content: string | undefined;
   try {
-    const content = readFileSync(configFilePath(), "utf-8");
+    content = readFileSync(configFilePath(), "utf-8");
     const config = JSON.parse(content) as ClaudishProfileConfig;
     return mergeLoadedConfig(config);
   } catch (error) {
-    console.error(`Warning: Failed to load config, using defaults: ${error}`);
+    console.error(
+      `Warning: Failed to load config, using defaults: ${profileFailureReason(content, error)}`
+    );
     return { ...DEFAULT_CONFIG };
   }
 }
@@ -349,8 +356,10 @@ export function loadLocalConfig(): ClaudishProfileConfig | null {
     return null;
   }
 
+  // #1525 — same file family, same warning rule as loadConfig().
+  let content: string | undefined;
   try {
-    const content = readFileSync(localPath, "utf-8");
+    content = readFileSync(localPath, "utf-8");
     const config = JSON.parse(content) as ClaudishProfileConfig;
 
     const local: ClaudishProfileConfig = {
@@ -364,7 +373,7 @@ export function loadLocalConfig(): ClaudishProfileConfig | null {
     }
     return local;
   } catch (error) {
-    console.error(`Warning: Failed to load local config: ${error}`);
+    console.error(`Warning: Failed to load local config: ${profileFailureReason(content, error)}`);
     return null;
   }
 }

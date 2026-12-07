@@ -1,14 +1,18 @@
-import { describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { afterAll, describe, expect, it } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  type ClaudishProfileConfig,
   configExists,
   configFilePath,
   getConfigPath,
   getModelMapping,
+  loadConfig,
+  loadLocalConfig,
   mergeLoadedConfig,
 } from "./profile-config.js";
+import { profileFailureReason } from "./profile-shape.js";
 
 // #410 — loadConfig() is a hand-rolled field-by-field copy; a field present in
 // the interface but missing from the copy list is silently dropped from every
@@ -113,5 +117,148 @@ describe("getModelMapping (#1246)", () => {
       else process.env.CLAUDISH_CONFIG_PATH = prev;
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+// #1525 — the config loader reads the same file as the stored-key reader, just
+// after it, at every start. Its warning used to print the parser's own message:
+// on a value pasted without its quotes, Bun quotes the whole token — the key,
+// in the journal, once per loadConfig() call. The reason is now the closed
+// vocabulary of profile-shape.ts, built from the file's shape.
+describe("loadConfig / loadLocalConfig warning (#1525)", () => {
+  // Letters and digits only: the token a runtime quotes in full.
+  const PLANTED = "skPLANTEDunquoted5f1e9cVALUE";
+  const FRAGMENTS = [PLANTED, PLANTED.slice(0, 8), PLANTED.slice(-8)];
+  const GLOBAL = "Warning: Failed to load config, using defaults: ";
+  const LOCAL = "Warning: Failed to load local config: ";
+  /** Every sandbox this block made; each removed by name at the end of the block. */
+  const sandboxes: string[] = [];
+  afterAll(() => {
+    for (const dir of sandboxes) rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** What console.error printed while `fn` ran. */
+  function errorLines(fn: () => unknown): string[] {
+    const lines: string[] = [];
+    const original = console.error;
+    console.error = (...args: unknown[]) => {
+      lines.push(args.map(String).join(" "));
+    };
+    try {
+      fn();
+    } finally {
+      console.error = original;
+    }
+    return lines;
+  }
+
+  /** A sandbox dir with a profile in it; `asDirectory` puts a directory where the file should be. */
+  function sandbox(content: string | null, asDirectory = false): { dir: string; path: string } {
+    const dir = mkdtempSync(join(tmpdir(), "claudish-1525-"));
+    sandboxes.push(dir);
+    const path = join(dir, "config.json");
+    if (asDirectory) mkdirSync(path);
+    else if (content !== null) writeFileSync(path, content, "utf-8");
+    return { dir, path };
+  }
+
+  function loadAgainst(path: string): { config: unknown; lines: string[] } {
+    const prev = process.env.CLAUDISH_CONFIG_PATH;
+    process.env.CLAUDISH_CONFIG_PATH = path;
+    let config: unknown;
+    try {
+      const lines = errorLines(() => {
+        config = loadConfig();
+      });
+      return { config, lines };
+    } finally {
+      // biome-ignore lint/performance/noDelete: the variable must return to UNSET — any value would be read as a path
+      if (prev === undefined) delete process.env.CLAUDISH_CONFIG_PATH;
+      else process.env.CLAUDISH_CONFIG_PATH = prev;
+    }
+  }
+
+  it("K1525p — an UNQUOTED value: one closed reason, the defaults, and no fragment of the value", () => {
+    const { path } = sandbox(
+      `{\n  "apiKeys": { "DEEPSEEK_API_KEY": ${PLANTED} },\n  "defaultProfile": "plant"\n}\n`
+    );
+    const { config, lines } = loadAgainst(path);
+    expect(lines).toEqual([`${GLOBAL}invalid JSON`]);
+    for (const fragment of FRAGMENTS) expect(lines.join("\n")).not.toContain(fragment);
+    // The fallback is the old one: the defaults, whole.
+    expect((config as ClaudishProfileConfig).apiKeys).toBeUndefined();
+    expect((config as ClaudishProfileConfig).defaultProfile).toBe("default");
+  });
+
+  it("K1525p — the issue's own fixture, a comment: the same reason", () => {
+    const { path } = sandbox(
+      `{\n  // added while adding a key ${PLANTED}\n  "apiKeys": { "DEEPSEEK_API_KEY": "${PLANTED}" }\n}\n`
+    );
+    const { lines } = loadAgainst(path);
+    expect(lines).toEqual([`${GLOBAL}invalid JSON`]);
+    for (const fragment of FRAGMENTS) expect(lines.join("\n")).not.toContain(fragment);
+  });
+
+  it("K1525p — a JSON null: the throw is a TypeError, and its message is not printed either", () => {
+    const { lines } = loadAgainst(sandbox("null").path);
+    expect(lines).toEqual([`${GLOBAL}not a JSON object`]);
+  });
+
+  it("K1525p — a file that cannot be read at all names the errno code, never the path", () => {
+    const { dir, path } = sandbox(null, true);
+    const { lines } = loadAgainst(path);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(
+      /^Warning: Failed to load config, using defaults: cannot read file( \([A-Z0-9_]{1,32}\))?$/
+    );
+    expect(lines[0]).not.toContain(dir);
+  });
+
+  it("K1525p — a readable profile prints nothing and keeps its keys", () => {
+    const { path } = sandbox(JSON.stringify({ apiKeys: { DEEPSEEK_API_KEY: PLANTED } }));
+    const { config, lines } = loadAgainst(path);
+    expect(lines).toEqual([]);
+    expect((config as ClaudishProfileConfig).apiKeys).toEqual({ DEEPSEEK_API_KEY: PLANTED });
+  });
+
+  it("K1525p — the LOCAL loader (a .claudish.json in the working directory) follows the same rule", () => {
+    const { dir } = sandbox(null);
+    writeFileSync(
+      join(dir, ".claudish.json"),
+      `{\n  "profiles": { "plant": {} },\n  "routing": { "x": ${PLANTED} }\n}\n`,
+      "utf-8"
+    );
+    const cwd = process.cwd();
+    process.chdir(dir);
+    let config: unknown;
+    try {
+      const lines = errorLines(() => {
+        config = loadLocalConfig();
+      });
+      expect(lines).toEqual([`${LOCAL}invalid JSON`]);
+      for (const fragment of FRAGMENTS) expect(lines.join("\n")).not.toContain(fragment);
+      expect(config).toBeNull();
+    } finally {
+      process.chdir(cwd);
+    }
+  });
+
+  it("K1525r — profileFailureReason is pure: one branch per case, and an error's message is never read", () => {
+    // The read itself failed: an errno code, or nothing.
+    expect(profileFailureReason(undefined, { code: "EACCES" })).toBe("cannot read file (EACCES)");
+    expect(
+      profileFailureReason(undefined, new Error(`EACCES: permission denied, open '/x/${PLANTED}'`))
+    ).toBe("cannot read file");
+    expect(profileFailureReason(undefined, { code: PLANTED })).toBe("cannot read file"); // not a code
+    // A parse failure: the text's shape.
+    expect(profileFailureReason(`{"K": ${PLANTED}}`, new SyntaxError(PLANTED))).toBe(
+      "invalid JSON"
+    );
+    expect(profileFailureReason("{", new SyntaxError(PLANTED))).toBe(
+      "invalid JSON (the text does not end with '}')"
+    );
+    expect(profileFailureReason("", new SyntaxError(PLANTED))).toBe("empty file");
+    // The text parses: the throw came from using something that is not a table.
+    expect(profileFailureReason("null", new TypeError(PLANTED))).toBe("not a JSON object");
   });
 });

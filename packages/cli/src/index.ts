@@ -4,45 +4,21 @@
 import { config } from "dotenv";
 config({ quiet: true }); // Loads .env from current working directory
 
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { loadStoredApiKeys } from "./fork/server/stored-keys.js";
 
 /**
  * Load API keys and custom endpoints from ~/.claudish/config.json into process.env.
  * Environment variables already set take precedence over stored values.
- * Uses raw fs reads (no profile-config.ts import) to avoid loading heavy dependencies
- * on every CLI invocation.
+ * The reader uses raw fs reads only (no profile-config.ts import) to avoid
+ * loading heavy dependencies on every CLI invocation.
+ *
+ * The CLI is silent when the stored profile reads fine — a line on every
+ * invocation would be noise in a terminal — and says so on stderr when it does
+ * not (#1525): names and counts, never a value.
  */
-function loadStoredApiKeys(): void {
-  try {
-    const configPath = process.env.CLAUDISH_CONFIG_PATH ?? join(homedir(), ".claudish", "config.json");
-    if (!existsSync(configPath)) return;
-    const raw = readFileSync(configPath, "utf-8");
-    const cfg = JSON.parse(raw) as {
-      apiKeys?: Record<string, string>;
-      endpoints?: Record<string, string>;
-    };
-    if (cfg.apiKeys) {
-      for (const [envVar, value] of Object.entries(cfg.apiKeys)) {
-        if (!process.env[envVar] && typeof value === "string") {
-          process.env[envVar] = value;
-        }
-      }
-    }
-    if (cfg.endpoints) {
-      for (const [envVar, value] of Object.entries(cfg.endpoints)) {
-        if (!process.env[envVar] && typeof value === "string") {
-          process.env[envVar] = value;
-        }
-      }
-    }
-  } catch {
-    // Silently ignore config load failures
-  }
-}
-
-loadStoredApiKeys();
+loadStoredApiKeys({ log: (line, warn) => void (warn && console.error(line)) });
 
 // `--default-provider <name>`: strip it from argv and export it as
 // CLAUDISH_DEFAULT_PROVIDER before parseArgs and every subcommand dispatch
