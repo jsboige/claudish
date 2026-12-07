@@ -644,7 +644,7 @@ export class ComposedHandler implements ModelHandler {
    * The wire shape lives in ONE builder (shared/client-gone.ts), because the
    * cascade loop's #1505 wait answers the same situation with the same mark.
    */
-  private buildClientGoneResponse(c: Context): Response {
+  private buildClientGoneResponse(_c: Context): Response {
     return buildClientGoneResponse(this.bareModelName);
   }
 

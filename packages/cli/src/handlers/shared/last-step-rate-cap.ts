@@ -142,11 +142,7 @@ function entryFlaw(parts: string[], lookup: CapLookup): string | null {
 }
 
 /** Placement verdict of a shape-valid entry against the role's cascade. */
-function placementFlaw(
-  role: string,
-  target: string,
-  steps: readonly CapCascadeStep[]
-): string | null {
+function placementFlaw(target: string, steps: readonly CapCascadeStep[]): string | null {
   const last = steps[steps.length - 1];
   if (last.roleRef || /^role:/i.test(last.target)) {
     // A delegation's concrete is resolved per request (a role keyword at
@@ -215,7 +211,7 @@ export function parseLastStepCaps(raw: string | undefined, lookup: CapLookup): P
       );
       continue;
     }
-    const placement = placementFlaw(role, target, steps);
+    const placement = placementFlaw(target, steps);
     if (placement) {
       warnings.push(`[Failover] LAST-CAP ${role}: ${placement}`);
       continue;
