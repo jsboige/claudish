@@ -572,6 +572,40 @@ describe("AnthropicProviderTransport holds the concurrency slot for the response
     expect(secondStartedAt).toBeLessThan(10_000);
   }, 20000);
 
+  // #1519 — same pin as the OpenAI transport's: the discarded 429's body is
+  // cancelled, so the provider's socket is freed instead of staying open until
+  // the provider ends an answer nobody will read. The test never closes this
+  // stream itself (`upstream.close()` / `cancel()` absent) — the transport is
+  // the caller under test. Mutant: remove the cancel on the discard ⇒ red here.
+  test("a 429 the ladder discards has its BODY cancelled — the upstream stream is closed, not abandoned", async () => {
+    const transport = new AnthropicProviderTransport(provider, TEST_API_KEY, 1);
+    let cancelled = false;
+    let calls = 0;
+
+    const first = transport.enqueueRequest(() => {
+      calls++;
+      if (calls === 1) {
+        const neverEnds = new ReadableStream({
+          start() {
+            /* no enqueue, no close — this body never ends on its own */
+          },
+          cancel() {
+            cancelled = true;
+          },
+        });
+        return Promise.resolve(
+          new Response(neverEnds, { status: 429, headers: { "Retry-After": "0" } })
+        );
+      }
+      return Promise.resolve(new Response('{"ok":true}', { status: 200 }));
+    });
+
+    const r1 = await first;
+    expect(r1.status).toBe(200);
+    expect(calls).toBe(2);
+    expect(cancelled).toBe(true);
+  }, 20000);
+
   // Same pin as OpenAIProviderTransport's: a fetch that rejected after taking
   // its slot must not keep it — the pre-#1487 `run()` released in its `finally`.
   // The mutant: no release on the throw ⇒ the only slot stays taken ⇒ the next

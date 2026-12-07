@@ -720,6 +720,41 @@ describe("OpenAIProviderTransport holds the concurrency slot for the response bo
     expect(secondStartedAt).toBeLessThan(10_000);
   }, 20000);
 
+  // #1519 — releasing the slot is not closing the answer. The body of a 429 the
+  // ladder discards must be CANCELLED: otherwise the provider's socket stays
+  // open until the provider ends an answer nobody will ever read. The test
+  // never closes this stream itself — no `upstream.close()`, no `cancel()` —
+  // because the transport is the caller under test. Mutant: remove the
+  // `response.body?.cancel()` on the discard ⇒ `cancelled` stays false.
+  test("a 429 the ladder discards has its BODY cancelled — the upstream stream is closed, not abandoned", async () => {
+    const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key", 1);
+    let cancelled = false;
+    let calls = 0;
+
+    const first = transport.enqueueRequest(() => {
+      calls++;
+      if (calls === 1) {
+        const neverEnds = new ReadableStream({
+          start() {
+            /* no enqueue, no close — this body never ends on its own */
+          },
+          cancel() {
+            cancelled = true;
+          },
+        });
+        return Promise.resolve(
+          new Response(neverEnds, { status: 429, headers: { "Retry-After": "0" } })
+        );
+      }
+      return Promise.resolve(new Response('{"ok":true}', { status: 200 }));
+    });
+
+    const r1 = await first;
+    expect(r1.status).toBe(200);
+    expect(calls).toBe(2);
+    expect(cancelled).toBe(true);
+  }, 20000);
+
   // The pre-#1487 `run()` released in its `finally`, so a fetch that rejected
   // after taking its slot never kept it; the gate now releases by hand on that
   // path. The mutant: no release on the throw ⇒ the only slot stays taken ⇒
