@@ -4945,7 +4945,10 @@ Describe 'Invoke-ClaudishDrainedRestart — -RequireZero, the gesture only on a 
         # last — reads the true zero. Two trailing values feed the
         # decision->action and post-verb probes. (A first head wrote nine
         # 4s in all and measured the zero at w9: the initial sample counts.)
-        $script:HealthSeries1466 = @(4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 0, 6, 6)
+        # The decision->action sample reads the zero AGAIN: since #1541 a
+        # stream at that sample is an abort of its own (the #1541 block
+        # pins that series), not this success.
+        $script:HealthSeries1466 = @(4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 6)
 
         $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1466-last-poll' -ProbeClaudishHome $script:ProbeHome1466 -Url 'http://127.0.0.1:1' -MaxWait 10 -PollSec 1 -RequireZero -FreezeClaudishHome $freezeHome
         $r | Should -BeTrue
@@ -5085,5 +5088,452 @@ Describe 'Invoke-ClaudishDrainedRestart — -RequireZero, the gesture only on a 
         $raw = [string](Read-SharedRaw1466 -Path $log)
         $raw | Should -Match 'OUTCOME refused \(pin-1466-refused: -Recreate without -EnvFile'
         (Get-CallsText) | Should -Be ''
+    }
+}
+
+<#
+    #1541 — the zero is asked TWICE, and the terminal line names the real wait.
+
+    Part 1 (po-2026's note 1 on PR #1528, measured with T8's series): the drain
+    reads a sample at the ACTION instant and logs it — `decision->action <ms>;
+    streams at decision 0, at action 6` — but decided on the wait's sample
+    only. Under -RequireZero the wait could end on a true zero and the gesture
+    still land with 6 streams at the verb: exactly what a consent of "only on
+    a zero" exists to refuse. Since #1541 that second sample is a gate of its
+    own: a stream OR a client awaiting its first byte at the action instant is
+    the #1466 abort — the same OUTCOME kind, the standalone form exits 2 on
+    it — and so is a door that answers nothing at that instant (the wait's
+    own rule: a dead door is not a zero). Written BEFORE the admission freeze
+    is taken, so there is none to release.
+
+    Part 2 (note 3, measured on po-2026: a door answering in 3 s under a 6 s
+    budget — `wall-clock budget reached at 12s (3 nominal poll(s) of 6)`, the
+    RESTART ABORTED line carrying `(wall 12s)`, the OUTCOME line saying
+    `no zero within 3s`): a reader of the OUTCOME line alone under-read the
+    wait fourfold. Every OUTCOME line that names the NOMINAL wait now ends
+    with the wall tag its RESTART line already carried. The tag goes after
+    the closing paren: the record ($script:DrainOutcome, "Kind: Detail") and
+    the #1321 invariant it is pinned by are untouched, and so is the text the
+    #1466 and #1291 pins assert inside the parens.
+
+    HOW THE STUB WORKS: the #1466 shape (a series popped one value per read;
+    an int = streams with nothing pending, an object = both counters, an
+    exhausted series = "no signal"), plus $ReadDelayMs1541 — the cost of ONE
+    read, for the slow door of part 2 — and $Reads1541, its counter.
+
+    The real child (the exit code) cannot have the reader shadowed across a
+    process boundary: a real listener answers a true zero to its FIRST
+    /health request (the initial sample) and 6 streams to every later one
+    (the decision->action sample).
+#>
+Describe 'Invoke-ClaudishDrainedRestart — -RequireZero: the action sample is a gate of its own, and OUTCOME names the wall-clock wait (#1541)' {
+    BeforeAll {
+        $script:OrigHealthProbe1541 = (Get-Command Get-ClaudishProxyHealth).ScriptBlock
+        $script:HealthSeries1541 = @()
+        $script:ReadDelayMs1541 = 0
+        $script:Reads1541 = 0
+        $script:WatchFreezeFlag1541 = $null
+        $script:FlagSeen1541 = $false
+        function Get-ClaudishProxyHealth {
+            param([string]$Url = $ProxyUrl)
+            # The door's cost, paid before the answer, as a slow door pays it.
+            if ($script:ReadDelayMs1541 -gt 0) { Start-Sleep -Milliseconds $script:ReadDelayMs1541 }
+            $script:Reads1541++
+            # #1466 — while a wait is on, every read also watches the #306
+            # flag: an aborted run must never have taken the freeze, not
+            # even between two reads, where an end-state assertion cannot
+            # look. Inert unless an It names the flag it watches.
+            if ($script:WatchFreezeFlag1541 -and (Test-Path -LiteralPath $script:WatchFreezeFlag1541)) { $script:FlagSeen1541 = $true }
+            if ($script:HealthSeries1541.Count -gt 0) {
+                $v = $script:HealthSeries1541[0]
+                if ($script:HealthSeries1541.Count -gt 1) {
+                    $script:HealthSeries1541 = $script:HealthSeries1541[1..($script:HealthSeries1541.Count - 1)]
+                } else {
+                    $script:HealthSeries1541 = @()
+                }
+                if ($v -is [int]) {
+                    return [pscustomobject]@{ ActiveStreams = $v; PendingRequests = 0; Status = 'ok' }
+                }
+                return [pscustomobject]@{ ActiveStreams = [int]$v.A; PendingRequests = [int]$v.P; Status = 'ok' }
+            }
+            return $null
+        }
+        function Reset-DrainFixture1541 {
+            Reset-DrainFixture
+            [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), "claudish-proxy running", (New-Object System.Text.ASCIIEncoding))
+            $script:HealthSeries1541 = @()
+            $script:ReadDelayMs1541 = 0
+            $script:Reads1541 = 0
+            $script:WatchFreezeFlag1541 = $null
+            $script:FlagSeen1541 = $false
+            # #1295 - a probe home without base-url.txt, so the seat's real
+            # door list never steers the order: one stub value is one read.
+            $script:ProbeHome1541 = Join-Path $script:ShimDir 'probe-home-1541'
+            $null = New-Item -ItemType Directory -Force -Path $script:ProbeHome1541
+        }
+        function New-ConsentHome1541 {
+            # #306 consent: with this file present the drain TAKES the freeze
+            # for a gesture. Nothing is opted in without it.
+            param([string]$Name)
+            $consentHome = Join-Path $TestDrive $Name
+            $null = New-Item -ItemType Directory -Force -Path $consentHome
+            [System.IO.File]::WriteAllText((Join-Path $consentHome 'drain-freeze.enabled'), 'enabled', (New-Object System.Text.UTF8Encoding($false)))
+            return $consentHome
+        }
+        # The two reads the real-child pin does while a child may still be
+        # appending: FileShare ReadWrite, so the reader never refuses the
+        # writer (#1230's measured shape).
+        function Read-SharedRaw1541 {
+            param([string]$Path)
+            if (-not (Test-Path -LiteralPath $Path)) { return '' }
+            $fs = $null
+            try {
+                $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                $sr = New-Object System.IO.StreamReader($fs)
+                return $sr.ReadToEnd()
+            } catch {
+                return ''
+            } finally {
+                if ($fs) { $fs.Dispose() }
+            }
+        }
+        # A real /health for the REAL child, by COUNT: a true zero to the
+        # first /health request (the initial sample), 6 streams to every
+        # later one (the decision->action sample) — the measured shape.
+        function New-FakeZeroThenBusyProxy1541 {
+            $attempts = 3
+            for ($attempt = 1; $attempt -le $attempts; $attempt++) {
+                # An EPHEMERAL port per fixture plus a per-instance NONCE
+                # echoed by /__nonce: readiness proves it reached ITS OWN
+                # listener (#351) - a foreign 200 can never pass for ours.
+                $probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+                $probe.Start()
+                $port = ([System.Net.IPEndPoint]$probe.LocalEndpoint).Port
+                $probe.Stop()
+                $nonce = [guid]::NewGuid().ToString('N')
+                $url = "http://127.0.0.1:$port"
+                $job = Start-Job -ScriptBlock {
+                    param($streams, $port, $nonce)
+                    $l = [System.Net.HttpListener]::new()
+                    $l.Prefixes.Add("http://127.0.0.1:$port/")
+                    try { $l.Start() } catch { Write-Output ("BIND-ERR: " + $_.Exception.Message); return }
+                    $healthServed = 0
+                    try {
+                        while ($true) {
+                            # Blocking GetContext on purpose: the Begin/End
+                            # form never serves here (measured, #351).
+                            $ctx = $l.GetContext()
+                            $path = $ctx.Request.Url.AbsolutePath
+                            if ($path -eq '/__stop') { $text = '{"stopping":true}' }
+                            elseif ($path -eq '/__nonce') { $text = $nonce }
+                            else {
+                                $healthServed++
+                                $text = '{"status":"ok","activeStreams":0,"pendingRequests":0}'
+                                if ($healthServed -gt 1) { $text = '{"status":"ok","activeStreams":' + $streams + ',"pendingRequests":0}' }
+                            }
+                            $buf = [System.Text.Encoding]::UTF8.GetBytes($text)
+                            $ctx.Response.ContentType = 'application/json'
+                            $ctx.Response.ContentLength64 = $buf.Length
+                            $ctx.Response.OutputStream.Write($buf, 0, $buf.Length)
+                            $ctx.Response.Close()
+                            if ($path -eq '/__stop') { break }
+                        }
+                    } catch { } finally { try { $l.Stop(); $l.Close() } catch { } }
+                } -ArgumentList 6, $port, $nonce
+                $ready = $false
+                for ($i = 0; $i -lt 60; $i++) {
+                    try {
+                        $resp = Invoke-WebRequest -Uri "$url/__nonce" -TimeoutSec 2 -UseBasicParsing
+                        if ("$($resp.Content)" -match $nonce) { $ready = $true; break }
+                    } catch { }
+                    Start-Sleep -Milliseconds 200
+                }
+                if ($ready) { return [pscustomobject]@{ Job = $job; Port = $port; Url = $url; Nonce = $nonce } }
+                Stop-Job -Job $job -ErrorAction SilentlyContinue
+                Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+            }
+            throw "fake zero-then-busy proxy never answered its own nonce after $attempts attempts (#1541)"
+        }
+        # A COOPERATIVE stop through the listener ITSELF (#351): the job
+        # answers /__stop, breaks out and runs its own finally.
+        function Remove-FakeZeroThenBusyProxy1541($fake) {
+            if (-not $fake) { return }
+            try { $null = Invoke-WebRequest -Uri "$($fake.Url)/__stop" -TimeoutSec 3 -UseBasicParsing } catch { }
+            $null = Wait-Job -Job $fake.Job -Timeout 5
+            Stop-Job -Job $fake.Job -ErrorAction SilentlyContinue
+            Remove-Job -Job $fake.Job -Force -ErrorAction SilentlyContinue
+        }
+        function New-ChildHome1541 {
+            param([string]$Name)
+            $childHome = Join-Path $script:TestDir $Name
+            $null = New-Item -ItemType Directory -Force -Path $childHome
+            return $childHome
+        }
+        # A sandboxed real child ALWAYS names both: -ClaudishHome alone
+        # leaves the journal at $USERPROFILE\.claudish\drain.log, i.e.
+        # PRODUCTION (header note of the script).
+        function Invoke-RealChild1541 {
+            param([string[]]$ChildArgs)
+            $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script:DrainScript @ChildArgs 2>&1
+            return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Text = (@($out) -join "`n") }
+        }
+    }
+    AfterAll {
+        Set-Item -Path Function:\Get-ClaudishProxyHealth -Value $script:OrigHealthProbe1541
+    }
+
+    It 'zero at the decision, 6 streams at the action sample: the same abort as #1466 — no verb, no freeze, returns false, one OUTCOME aborted (AC1)' {
+        Reset-DrainFixture1541
+        # w0 = the initial sample (6). The poll at 1 s reads 6; the poll at
+        # 2 s reads the TRUE ZERO and the wait ends on it. The next read is
+        # the decision->action sample — po-2026's shape: 0 at the decision,
+        # 6 at the action. What follows is spare.
+        $script:HealthSeries1541 = @(6, 6, 0, 6, 6, 6, 6, 6)
+        # Consent is GIVEN: an aborted run must leave no freeze behind.
+        $freezeHome = New-ConsentHome1541 -Name 'rq1541-abort-home'
+        # Every /health read watches the flag: the freeze must not be taken
+        # even between two reads, where the end-state assertions cannot look.
+        $script:WatchFreezeFlag1541 = Join-Path $freezeHome 'drain-freeze'
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1541-abort' -ProbeClaudishHome $script:ProbeHome1541 -Url 'http://127.0.0.1:1' -MaxWait 4 -ObserveSec 3 -PollSec 1 -RequireZero -FreezeClaudishHome $freezeHome
+        $r | Should -BeFalse
+        $script:FlagSeen1541 | Should -BeFalse -Because 'consent was given: the flag was never on disk during a read'
+        # reads only: nothing was stopped or restarted
+        Get-CallsText | Should -Not -Match '(?m)^(?!port )\S'
+        $log = Get-DrainLogText
+        ([regex]::Matches($log, 'OUTCOME')).Count | Should -Be 1
+        # The wait ended on a true zero, as asked.
+        $log | Should -Match 'waited 2s, 0 in flight'
+        # The sample was always logged. Since #1541 it decides.
+        $log | Should -Match 'decision->action \d+ms; streams at decision 0, at action 6'
+        $log | Should -Match 'RESTART ABORTED \(pin-1541-abort\): waited 2s for a true zero, read 0 at decision — the action sample read 6 stream\(s\) — nothing restarted \(-RequireZero, #1541\) \(wall \d+s\)'
+        $log | Should -Match 'OUTCOME aborted \(pin-1541-abort: zero at decision, 6 stream\(s\) at action — nothing restarted\) \(wall \d+s\)'
+        # A zero WAS observed: never the #1466 "no zero" wording.
+        $log | Should -Not -Match 'no zero within'
+        # The whole record, for a caller that journals its cycle (#1321). Its
+        # readers test the kind — the standalone entry exits 2 on "aborted:".
+        $script:DrainOutcome | Should -Be 'aborted: pin-1541-abort: zero at decision, 6 stream(s) at action — nothing restarted'
+        # The freeze (#306) is taken AFTER this gate, so this abort never
+        # arms one: no FREEZE line (armed OR not honored — either would name
+        # an arming), no flag, nothing armed. A gate moved below the arming
+        # writes one of those lines here, and goes red on it.
+        $log | Should -Not -Match 'FREEZE'
+        Test-Path -LiteralPath (Join-Path $freezeHome 'drain-freeze') | Should -BeFalse
+        $script:DrainFreezeArmed | Should -BeFalse
+        $script:DrainFreezeConfirmed | Should -BeFalse
+        $script:DrainPerformed | Should -BeFalse
+        # Nothing was cut: the count a performed gesture journals stays unset.
+        $script:DrainCutClients | Should -BeNullOrEmpty
+        $script:DrainDeferral | Should -BeNullOrEmpty
+        # POSITIVE CONTROL of the watcher: with a flag on disk, the very
+        # same read sees it — so the assertion above measured something.
+        [System.IO.File]::WriteAllText($script:WatchFreezeFlag1541, 'enabled', (New-Object System.Text.UTF8Encoding($false)))
+        $script:FlagSeen1541 = $false
+        $script:HealthSeries1541 = @(1)
+        $null = Get-ClaudishProxyHealth
+        $script:FlagSeen1541 | Should -BeTrue
+        $script:WatchFreezeFlag1541 = $null
+        Remove-Item -LiteralPath (Join-Path $freezeHome 'drain-freeze') -Force
+    }
+
+    It 'zero at the decision, a client awaiting its first byte at the action sample: the same abort — the predicate is the wait own one, both counters (#1262)' {
+        Reset-DrainFixture1541
+        # Busy, busy, the true zero at 2 s, then a stream count of 0 with ONE
+        # client waiting for its first byte: not a zero (#1262).
+        $script:HealthSeries1541 = @(
+            @{ A = 6; P = 0 }, @{ A = 6; P = 0 }, @{ A = 0; P = 0 }, @{ A = 0; P = 1 },
+            @{ A = 0; P = 1 }, @{ A = 0; P = 1 }, @{ A = 0; P = 1 }, @{ A = 0; P = 1 }
+        )
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1541-pending' -ProbeClaudishHome $script:ProbeHome1541 -Url 'http://127.0.0.1:1' -MaxWait 4 -ObserveSec 3 -PollSec 1 -RequireZero
+        $r | Should -BeFalse
+        Get-CallsText | Should -Not -Match '(?m)^(?!port )\S'
+        $log = Get-DrainLogText
+        ([regex]::Matches($log, 'OUTCOME')).Count | Should -Be 1
+        $log | Should -Match 'decision->action \d+ms; streams at decision 0, at action 0'
+        $log | Should -Match 'RESTART ABORTED \(pin-1541-pending\): waited 2s for a true zero, read 0 at decision — the action sample read 0 stream\(s\) \+ 1 client\(s\) awaiting their first byte — nothing restarted \(-RequireZero, #1541\) \(wall \d+s\)'
+        $log | Should -Match 'OUTCOME aborted \(pin-1541-pending: zero at decision, 0 stream\(s\) at action \+ 1 client\(s\) awaiting their first byte — nothing restarted\) \(wall \d+s\)'
+        $script:DrainOutcome | Should -Be 'aborted: pin-1541-pending: zero at decision, 0 stream(s) at action + 1 client(s) awaiting their first byte — nothing restarted'
+        $script:DrainCutClients | Should -BeNullOrEmpty
+        $script:DrainPerformed | Should -BeFalse
+    }
+
+    It 'control: the SAME series WITHOUT the switch still lands — the nightly drain is untouched (AC1 control)' {
+        Reset-DrainFixture1541
+        $script:HealthSeries1541 = @(6, 6, 0, 6, 6, 6, 6, 6)
+
+        # The abort pin call, minus the switch. ObserveSec 3 under MaxWait 4
+        # keeps the #925 clamp out of the way, and the zero read at 2 s ends
+        # the strict phase: the decision is the same true zero.
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1541-default' -ProbeClaudishHome $script:ProbeHome1541 -Url 'http://127.0.0.1:1' -MaxWait 4 -ObserveSec 3 -PollSec 1
+        $r | Should -BeTrue
+        Get-CallsText | Should -Match '(?m)^restart -t 120 claudish-proxy'
+        $log = Get-DrainLogText
+        $log | Should -Match 'waited 2s, 0 in flight'
+        # Still measured, still logged — and no longer anything the default
+        # path acts on.
+        $log | Should -Match 'decision->action \d+ms; streams at decision 0, at action 6'
+        $log | Should -Match 'OUTCOME success'
+        $log | Should -Not -Match 'OUTCOME aborted'
+        $log | Should -Not -Match '#1541'
+        $script:DrainOutcome | Should -BeLike 'success:*'
+        $script:DrainPerformed | Should -BeTrue
+        # Read at the decision instant (#1321): the zero that was seen there.
+        $script:DrainCutClients | Should -Be 0
+    }
+
+    It 'a slow door: the OUTCOME line of a #1466 abort names the wall-clock wait, the same one its RESTART ABORTED line carries (AC2)' {
+        Reset-DrainFixture1541
+        # Every read costs 1 s, on top of the 1 s poll: the initial sample
+        # plus three nominal polls of a 3 s budget are 7 s of clock, under
+        # the 9 s wall bound (#1310: budget + one poll + one read timeout).
+        # Busy from start to end, so the budget ends the wait and the #1466
+        # abort is what writes OUTCOME.
+        $script:ReadDelayMs1541 = 1000
+        $script:HealthSeries1541 = @(6, 6, 6, 6, 6, 6, 6, 6)
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1541-wall' -ProbeClaudishHome $script:ProbeHome1541 -Url 'http://127.0.0.1:1' -MaxWait 3 -PollSec 1 -RequireZero
+        $r | Should -BeFalse
+        Get-CallsText | Should -Not -Match '(?m)^(?!port )\S'
+        $log = Get-DrainLogText
+        # POSITIVE CONTROL of the slow door: the initial sample plus one read
+        # per nominal poll, each one paid for.
+        $script:Reads1541 | Should -Be 4
+        # The text the #1466 pins assert, and then — LAST on the line — the
+        # wall tag. (?m): the line is matched on its own, wherever it sits in
+        # the journal.
+        $outcomePattern = '(?m)OUTCOME aborted \(pin-1541-wall: no zero within (\d+)s, quietest was 6 stream\(s\) — nothing restarted\) \(wall (\d+)s\)\r?$'
+        $log | Should -Match $outcomePattern
+        $m = [regex]::Match($log, $outcomePattern)
+        $nominal = [int]$m.Groups[1].Value
+        $wall = [int]$m.Groups[2].Value
+        # Three polls, or two on a machine slow enough to hit the wall bound
+        # (which then says so on a DRAIN line): either way well under half
+        # the clock.
+        $nominal | Should -BeLessOrEqual 3
+        # At least twice the nominal count: the tag is a CLOCK, not the poll
+        # count repeated under another name.
+        $wall | Should -BeGreaterOrEqual (2 * $nominal)
+        # One reading for both lines of the run.
+        $abortedPattern = '(?m)RESTART ABORTED \(pin-1541-wall\): [^\r\n]*\(wall (\d+)s\)\r?$'
+        $log | Should -Match $abortedPattern
+        $m2 = [regex]::Match($log, $abortedPattern)
+        [int]$m2.Groups[1].Value | Should -Be $wall
+        # The record is unchanged: "Kind: Detail" (#1321).
+        $script:DrainOutcome | Should -BeLike "aborted: pin-1541-wall: no zero within ${nominal}s, quietest was 6 stream(s) — nothing restarted"
+        # The tag itself is absent — the reason's own name is no proof either way.
+        $script:DrainOutcome | Should -Not -Match '\(wall \d+s\)'
+    }
+
+    It 'a slow door: the OUTCOME line of the mid-wait #1466 abort names the wall-clock wait too' {
+        Reset-DrainFixture1541
+        # Every read costs 1.5 s. Busy at the initial sample and at the first
+        # poll, then the series runs out: the signal is lost on the second
+        # poll — 2 s nominal, and three reads of 1.5 s plus two sleeps of 1 s
+        # are 6.5 s of clock.
+        $script:ReadDelayMs1541 = 1500
+        $script:HealthSeries1541 = @(12, 12)
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1541-lost' -ProbeClaudishHome $script:ProbeHome1541 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -PollSec 1 -RequireZero
+        $r | Should -BeFalse
+        Get-CallsText | Should -Not -Match '(?m)^(?!port )\S'
+        $log = Get-DrainLogText
+        # POSITIVE CONTROL of the slow door: the initial sample plus one read
+        # per nominal poll, each one paid for.
+        $script:Reads1541 | Should -Be 3
+        $outcomePattern = '(?m)OUTCOME aborted \(pin-1541-lost: /health signal lost after (\d+)s — no zero observed, nothing restarted\) \(wall (\d+)s\)\r?$'
+        $log | Should -Match $outcomePattern
+        $m = [regex]::Match($log, $outcomePattern)
+        $nominal = [int]$m.Groups[1].Value
+        $wall = [int]$m.Groups[2].Value
+        $nominal | Should -Be 2
+        $wall | Should -BeGreaterOrEqual 5
+        # One reading for both lines of the run.
+        $log | Should -Match ('RESTART ABORTED \(pin-1541-lost\): lost the activeStreams signal after 2s — every door silent \(http://127\.0\.0\.1:1\) — no true zero was observed, nothing restarted \(-RequireZero, #1466\) \(wall {0}s\)' -f $wall)
+    }
+
+    It 'a slow door: the OUTCOME line of the #1291 mid-wait deferral names the wall-clock wait — both lines fixed, neither alone' {
+        Reset-DrainFixture1541
+        # The run above, with the cap and without the switch: the #1291
+        # deferral takes precedence over the abort when the signal goes
+        # missing on a capped run. Same door, same series, same clock.
+        $script:ReadDelayMs1541 = 1500
+        $script:HealthSeries1541 = @(12, 12)
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1541-lostcap' -ProbeClaudishHome $script:ProbeHome1541 -Url 'http://127.0.0.1:1' -MaxWait 6 -ObserveSec 4 -PollSec 1 -MaxCut 10
+        $r | Should -BeFalse
+        Get-CallsText | Should -Not -Match '(?m)^(?!port )\S'
+        $log = Get-DrainLogText
+        $script:Reads1541 | Should -Be 3
+        $outcomePattern = '(?m)OUTCOME deferred \(pin-1541-lostcap: /health signal lost after (\d+)s, cap 10 - nothing restarted\) \(wall (\d+)s\)\r?$'
+        $log | Should -Match $outcomePattern
+        $m = [regex]::Match($log, $outcomePattern)
+        $nominal = [int]$m.Groups[1].Value
+        $wall = [int]$m.Groups[2].Value
+        $nominal | Should -Be 2
+        $wall | Should -BeGreaterOrEqual 5
+        $log | Should -Match ('RESTART DEFERRED \(pin-1541-lostcap\): lost the activeStreams signal after 2s - an elective restart does not cut an unknown number of clients \(cap 10, #1291\) - nothing restarted \(wall {0}s\)' -f $wall)
+        # The deferral record the watchdog reads (#1291), untouched.
+        $script:DrainDeferral.NoSignal | Should -BeTrue
+        $script:DrainOutcome | Should -Be 'deferred: pin-1541-lostcap: /health signal lost after 2s, cap 10 - nothing restarted'
+        $script:DrainOutcome | Should -Not -Match '\(wall \d+s\)'
+    }
+
+    It 'a door silent at the action instant: the same abort — one zero was read, the second ask got no answer (#1466 rule)' {
+        Reset-DrainFixture1541
+        # The initial sample IS the true zero (the wait ends at once) and the
+        # series is exhausted for the action read: every door silent at the
+        # instant the gesture is about to happen. The wait's own lost-signal
+        # branch (#1466) does not read a dead door as a zero; the second ask
+        # follows the same rule.
+        $script:HealthSeries1541 = @(0)
+        $freezeHome = New-ConsentHome1541 -Name 'freeze1541-silent'
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1541-silent' -ProbeClaudishHome $script:ProbeHome1541 -Url 'http://127.0.0.1:1' -MaxWait 4 -ObserveSec 3 -PollSec 1 -RequireZero -FreezeClaudishHome $freezeHome
+        $r | Should -BeFalse
+        Get-CallsText | Should -Not -Match '(?m)^(?!port )\S'
+        $log = Get-DrainLogText
+        # POSITIVE CONTROL: the zero, then the silent action sample — the
+        # second read happened and it is what the abort answers.
+        $script:Reads1541 | Should -Be 2
+        ([regex]::Matches($log, '(?m)OUTCOME ')).Count | Should -Be 1
+        $abortedPattern = '(?m)RESTART ABORTED \(pin-1541-silent\): waited 0s for a true zero, read 0 at decision — the action sample came back silent \(no door answered: http://127\.0\.0\.1:1\) — nothing restarted \(-RequireZero, #1541\) \(wall \d+s\)\r?$'
+        $log | Should -Match $abortedPattern
+        $outcomePattern = '(?m)OUTCOME aborted \(pin-1541-silent: zero at decision, no /health signal at action — nothing restarted\) \(wall \d+s\)\r?$'
+        $log | Should -Match $outcomePattern
+        $log | Should -Not -Match 'FREEZE'
+        # Nothing was armed, so nothing had to be released — and the consent
+        # file was present, so an arming moved earlier would have shown.
+        Test-Path -LiteralPath (Join-Path $freezeHome 'drain-freeze.enabled') | Should -BeTrue
+        $script:DrainFreezeArmed | Should -BeFalse
+        $script:DrainFreezeConfirmed | Should -BeFalse
+        $script:DrainPerformed | Should -BeFalse
+        # No gesture, no count.
+        $script:DrainCutClients | Should -BeNullOrEmpty
+        $script:DrainDeferral | Should -BeNullOrEmpty
+        # The record is "Kind: Detail" (#1321), the wall tag on the log line only.
+        $script:DrainOutcome | Should -Be 'aborted: pin-1541-silent: zero at decision, no /health signal at action — nothing restarted'
+    }
+
+    It 'the real entry point: zero at the decision, 6 streams at the action sample — exit 2, no verb (AC1)' {
+        Reset-DrainFixture1541
+        # The reader cannot be shadowed across a process boundary: a real
+        # listener answers a true zero to the child's first /health request
+        # and 6 streams to the next one, so the wait ends at once and the
+        # action sample is the gate that speaks.
+        $fake = New-FakeZeroThenBusyProxy1541
+        try {
+            $childHome = New-ChildHome1541 -Name 'rq1541-exit-home'
+            $log = Join-Path $childHome 'drain.log'
+            $res = Invoke-RealChild1541 -ChildArgs @('-Reason', 'pin-1541-exit', '-ClaudishHome', $childHome, '-LogPath', $log,
+                '-ProxyUrl', $fake.Url, '-MaxWaitSec', 4, '-RequireZero')
+            $raw = [string](Read-SharedRaw1541 -Path $log)
+            $evidence = "exit $($res.ExitCode)`njournal:`n$raw`nchild said: $($res.Text)"
+            $res.ExitCode | Should -Be 2 -Because $evidence
+            $raw | Should -Match 'decision->action \d+ms; streams at decision 0, at action 6' -Because $evidence
+            $raw | Should -Match 'OUTCOME aborted \(pin-1541-exit: zero at decision, 6 stream\(s\) at action — nothing restarted\) \(wall \d+s\)' -Because $evidence
+            # The shim is on the child's PATH too: nothing was restarted.
+            Get-CallsText | Should -Not -Match '(?m)^(?!port )\S' -Because $evidence
+        } finally { Remove-FakeZeroThenBusyProxy1541 $fake }
     }
 }
