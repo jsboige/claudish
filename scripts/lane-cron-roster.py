@@ -67,20 +67,30 @@ only when it is named :00 or :30 ("up to 90 s early"). So a one-shot's
 fire time is the expression's own within 90 s, and the reader retires it
 at most 90 s after its real fire.
 
-A SILENT SESSION IS NOT AN ARMED ONE (#1509)
---------------------------------------------
+A SILENT SESSION IS NOT AN ARMED ONE (#1509, #1529)
+---------------------------------------------------
 A session that holds a recurring cron writes to its transcript at
-least once per period. When its transcript's own lines have not been
-written for longer than the period plus the scheduler's offset -- up
-to half the period, 30 min at most (the CronCreate contract measured
-above) -- that cron is not firing: it keeps its `armed` line as
+least once per period. The tick it OWED is the first minute its own
+expression names after the later of its arming and its last write,
+plus the scheduler's offset -- up to half the period, 30 min at most
+(the CronCreate contract measured above). Past that tick the cron is
+not firing: it keeps its `armed` line as
 `armed (session silent since <ts>)`, carries `silent_since` in JSON,
 joins no group and leaves the anomaly count, because two ids of one
 expression where one session is provably silent are not a split
-brain. The last write is the MAXIMUM `timestamp` read on the
-transcript's lines, never the file's mtime: a copied corpus carries
-a fresh mtime. A one-shot is never retired by silence -- its fire
-time decides -- and an undated arming, an unreadable expression or a
+brain. The tick is read from the expression, never from a measured
+period (#1529): `0 9,17 * * 1-5` is 8 h apart on a workday and 64 h
+across the weekend, so a period-plus-offset rule retired a healthy
+carrier every Saturday and turned its real split brain into exit 0.
+The last write is the stamp of the transcript's LAST timestamped line
+in a bounded tail, never the file's mtime: a copied corpus carries a
+fresh mtime. Limits: the stamp search keeps the last timestamp-shaped
+token on that line, so a structured `toolUseResult` carrying its own
+`timestamp` after the record's would be read instead (rare, and
+unmeasured: an escaped string does not match); and with `--as-of` in
+the past a `last_write` later than `as_of` reads as alive, which is
+conservative. A one-shot is never retired by silence -- its fire time
+decides -- and an undated arming, an unreadable expression or a
 session with no readable stamp is never retired on a guess.
 
 GROUPS, INSIDE ONE WINDOW (#1485)
@@ -342,11 +352,14 @@ def _period(expression, after, zone=None):
     """The interval between two consecutive ticks, in seconds, or None.
 
     Two ticks, not a table: `*/2` names a 2-hour period on any clock,
-    a day expression a day, a week expression a week. Read on the same
-    clock as `_next_match` -- the seat that armed the expression.
-    None when the expression cannot be read or names no two ticks
-    inside the horizon: a period this reader cannot prove retires
-    nothing.
+    a day expression a day. Read on the same clock as `_next_match`
+    -- the seat that armed the expression. Since #1529 the period no
+    longer decides silence -- the NEXT tick does, because the gap
+    between ticks varies (`0 9,17 * * 1-5` is 8 h on a workday and
+    64 h across the weekend). It only sizes the scheduler's jitter
+    allowance, half the period capped at 30 min. None when the
+    expression cannot be read or names no two ticks inside the
+    horizon: an offset this reader cannot prove retires nothing.
     """
     first = _next_match(expression, after, zone)
     if first is None:
@@ -587,14 +600,18 @@ def _summarize(state, as_of, window_hours, zone=None):
     # A RECURRING cron whose carrying session stopped writing is not
     # firing (#1509): a session holding a recurring cron writes at
     # least once per period. Measured on the transcript's OWN lines
-    # -- never the file's mtime, which a copied corpus makes fresh --
-    # against period + the scheduler's offset (up to half the period,
-    # 30 min at most, the CronCreate contract measured in #1498). It
-    # keeps its line as `armed (session silent since ...)`, joins no
-    # group and leaves the anomaly count: two ids of one expression
-    # where one session is provably silent are not a split brain. An
-    # undated arming, an unreadable expression, an unreadable period or
-    # a session with no readable stamp is never retired on a guess --
+    # -- never the file's mtime, which a copied corpus makes fresh.
+    # The tick it owed is the first the expression names after the
+    # LATER of its arming and its last write; past that tick plus the
+    # scheduler's offset (up to half the period, 30 min at most, the
+    # CronCreate contract measured in #1498) it is not firing. Reading
+    # a measured PERIOD instead retired a live carrier (#1529):
+    # `0 9,17 * * 1-5` is 8 h apart on a workday and 64 h across the
+    # weekend. It keeps its line as `armed (session silent since
+    # ...)`, joins no group and leaves the anomaly count: two ids of
+    # one expression where one session is provably silent are not a
+    # split brain. An undated arming, an unreadable expression or a
+    # session with no readable stamp is never retired on a guess --
     # and a one-shot is never retired by silence: its fire time
     # decides.
     retired_silent = 0
@@ -608,11 +625,15 @@ def _summarize(state, as_of, window_hours, zone=None):
         last_write = counts.get("last_write")
         if last_write is None:
             continue
+        anchor = max(last_write, cron["_dt"])
+        next_tick = _next_match(cron["expression"], anchor, zone)
+        if next_tick is None:
+            continue
         period = _period(cron["expression"], cron["_dt"], zone)
         if period is None:
             continue
-        limit = timedelta(seconds=period + min(period / 2.0, 1800.0))
-        if as_of - last_write > limit:
+        offset = timedelta(seconds=min(period / 2.0, 1800.0))
+        if next_tick + offset < as_of:
             cron["silent_since"] = _minute_text(last_write)
             retired_silent += 1
     fired.sort(key=lambda cron: (cron["due_at"] or "", cron["id"]))
@@ -822,9 +843,9 @@ def render_text(report, as_of_text, window_hours, clock_text="host"):
                 % (window_hours, as_of_text)))
     lines.append(
         "silence: %d recurring cron(s) retired from the anomaly count "
-        "-- the carrying session wrote nothing for period + offset (up "
-        "to half the period, 30 min at most); printed 'armed (session "
-        "silent since ...)'"
+        "-- the carrying session wrote nothing before its next tick + "
+        "the scheduler's offset (up to half the period, 30 min at "
+        "most); printed 'armed (session silent since ...)'"
         % sum(ws["retired_silent"] for ws in report.values()))
     for label in sorted(report):
         ws = report[label]

@@ -35,10 +35,15 @@ applied to a COPY of the reader:
   * THE UNPARSABLE NOTE IS A FLOOR (I, #1485). Lines without a cron needle
     are never parsed, so the note cannot be a tally. Mutant I drops the words.
   * A CRASH IS EXIT 2, NOT 1 (J, #1485). Mutant J removes the guard.
-  * A SILENT SESSION IS NOT AN ARMED ONE (P, #1509). A recurring cron
-    whose carrying session wrote nothing for period + offset prints
-    `armed (session silent since ...)`, carries `silent_since`, and joins
-    no group. Mutant P removes the silence test.
+  * A SILENT SESSION IS NOT AN ARMED ONE (P, Q, R; #1509, #1529). A
+    recurring cron whose carrying session wrote nothing before the tick
+    it owed -- its expression's first match after the later of its
+    arming and its last write, plus the scheduler's offset -- prints
+    `armed (session silent since ...)`, carries `silent_since`, and
+    joins no group. Mutant P removes the silence test; mutant Q decides
+    it on a measured PERIOD, which retires a live carrier on an
+    irregular expression; mutant R anchors on the last write alone,
+    which retires a cron armed after a rewound stamp.
 
 Every fixture is synthetic, written under the directory each pin is given
 (pytest's `tmp_path`, a fresh temporary directory standalone). No transcript
@@ -1153,9 +1158,9 @@ def _pin_silence_retires_a_dead_carrier(root):
     fresh = _arm("call_2", "live2222", expression, "2026-12-05T11:00:00Z")
     fresh.append(_queue("2026-12-05T11:59:00Z"))   # still writing
     _write(projects / "lane-a" / "s-live.jsonl", fresh)
-    # Half a period quiet, on a 2-hour expression: period + offset = 2.5 h.
+    # Quiet for an hour on a 2-hour expression: its next tick is 12:37Z.
     half = _arm("call_3", "warm3333", "37 */2 * * *", "2026-12-05T04:00:00Z")
-    half.append(_queue("2026-12-05T11:00:00Z"))    # 1 h ago < 2.5 h
+    half.append(_queue("2026-12-05T11:00:00Z"))    # before its 12:37Z tick
     _write(projects / "lane-b" / "s-warm.jsonl", half)
 
     done, data = _json(["--projects-dir", projects])
@@ -1214,8 +1219,11 @@ def _pin_silence_reads_lines_not_mtime(root):
     _write(stale, _arm("call_1", "copy5555", expression,
                        "2026-12-02T00:00:00Z"))
     fresh = projects / "lane-b" / "s-replayed.jsonl"
+    # Its own tick is due at 11:11Z: written at 11:59Z, it is alive (#1529
+    # reads the NEXT tick, so a line before that tick would be silent).
     _write(fresh, _arm("call_2", "warm6666", expression,
-                       "2026-12-05T11:00:00Z"))
+                       "2026-12-05T11:00:00Z")
+           + [_queue("2026-12-05T11:59:00Z")])
 
     def stamp(when):
         return datetime.strptime(when, "%Y-%m-%dT%H:%M:%SZ").replace(
@@ -1233,6 +1241,66 @@ def _pin_silence_reads_lines_not_mtime(root):
     lane_b = _workspace(data, "lane-b")
     assert lane_b["armed"][0]["silent_since"] is None, lane_b
     assert lane_b["retired_silent"] == 0, lane_b
+
+
+def _pin_silence_reads_the_next_tick_not_a_period(root):
+    """#1529: an IRREGULAR expression is judged by its NEXT tick.
+
+    The probe of po-2025's review: `0 9,17 * * 1-5` is 8 h apart on a
+    workday and 64 h across the weekend. A carrier that fired Friday
+    09:00 and 17:00 and is quiet on Saturday has nothing to fire until
+    Monday 09:00: it is armed, and its same-expression twin is a real
+    split brain. A rule that added a measured PERIOD to the last write
+    retired it on every Saturday and turned that split brain into exit 0.
+    """
+    projects = pathlib.Path(root) / "projects"
+    expression = "0 9,17 * * 1-5"
+    weekend = _arm("call_1", "week1111", expression, "2026-12-04T08:00:00Z")
+    weekend.append(_queue("2026-12-04T09:00:00Z"))   # fired both Friday ticks
+    weekend.append(_queue("2026-12-04T17:00:00Z"))   # nothing due till Monday
+    _write(projects / "lane-a" / "s-weekend.jsonl", weekend)
+    twin = _arm("call_2", "twin2222", expression, "2026-12-04T10:00:00Z")
+    twin.append(_queue("2026-12-05T11:59:00Z"))      # alive, as its own probe
+    _write(projects / "lane-a" / "s-twin.jsonl", twin)
+
+    done, data = _json(["--projects-dir", projects])
+    ws = _workspace(data)
+    by_id = {cron["id"]: cron for cron in ws["armed"]}
+    assert by_id["week1111"]["silent_since"] is None, ws["armed"]
+    assert by_id["twin2222"]["silent_since"] is None, ws["armed"]
+    assert ws["retired_silent"] == 0, ws["retired_silent"]
+    # Both armings are provably between two ticks: the group is real and
+    # stays the anomaly (the old rule hid it behind a false silence).
+    assert [sorted(member["id"] for member in group["members"])
+            for group in ws["groups"]] == [["twin2222", "week1111"]], (
+                ws["groups"])
+    assert data["anomalies"] == 1, data
+    assert done.returncode == 1, (done.returncode, done.stderr)
+
+    text = _run(["--projects-dir", projects])
+    assert text.returncode == 1, (text.returncode, text.stdout)
+    armed_lines = [line for line in text.stdout.splitlines()
+                   if line.startswith("  armed   ")]
+    assert not any("silent since" in line for line in armed_lines), (
+        text.stdout)
+    assert "silence: 0 recurring cron(s) retired" in text.stdout, text.stdout
+
+    # A transcript that REWINDS: its last stamp predates its arming (the
+    # reader assumes no line order, so it anchors on the LATER of the two).
+    # Anchored on the last write alone, the tick it would ask for (09:11Z)
+    # already passed, and a cron armed at 10:00Z reads silent at 10:20Z.
+    rewind = pathlib.Path(root) / "rewind"
+    lines = _arm("call_8", "rewind88", "11 * * * *",
+                 "2026-12-05T10:00:00Z")
+    lines.append(_queue("2026-12-05T09:00:00Z"))
+    _write(rewind / "lane-a" / "s-1.jsonl", lines)
+    done, data = _json(["--projects-dir", rewind],
+                       as_of="2026-12-05T10:20:00Z")
+    ws = _workspace(data)
+    assert ws["armed"][0]["silent_since"] is None, ws["armed"]
+    assert ws["retired_silent"] == 0, ws["retired_silent"]
+    assert data["anomalies"] == 0, data
+    assert done.returncode == 0, (done.returncode, done.stderr)
 
 
 # --------------------------------------------------------------------------
@@ -1263,8 +1331,33 @@ MUTANT_CANCELLED_COUNTED_ALIVE = (
 )
 
 MUTANT_SILENCE_NEVER_RETIRES = (
-    "        if as_of - last_write > limit:",
+    "        if next_tick + offset < as_of:",
     "        if False:  # MUTANT: silence never retires",
+)
+
+# The decision the review of #1529 named: a measured PERIOD plus the offset.
+# On `0 9,17 * * 1-5` the first gap is 8 h and the weekend gap 64 h, so a
+# carrier between two ticks is retired and its split brain reads as exit 0.
+MUTANT_SILENCE_ANCHORED_ON_LAST_WRITE = (
+    "        anchor = max(last_write, cron[\"_dt\"])",
+    "        anchor = last_write",
+)
+
+MUTANT_SILENCE_BY_PERIOD = (
+    "        anchor = max(last_write, cron[\"_dt\"])\n"
+    "        next_tick = _next_match(cron[\"expression\"], anchor, zone)\n"
+    "        if next_tick is None:\n"
+    "            continue\n"
+    "        period = _period(cron[\"expression\"], cron[\"_dt\"], zone)\n"
+    "        if period is None:\n"
+    "            continue\n"
+    "        offset = timedelta(seconds=min(period / 2.0, 1800.0))\n"
+    "        if next_tick + offset < as_of:",
+    "        period = _period(cron[\"expression\"], cron[\"_dt\"], zone)\n"
+    "        if period is None:\n"
+    "            continue\n"
+    "        limit = timedelta(seconds=period + min(period / 2.0, 1800.0))\n"
+    "        if as_of - last_write > limit:",
 )
 
 
@@ -1319,6 +1412,23 @@ def _mutant_p(tmp_path):
         pin=_pin_silence_retires_a_dead_carrier)
     print("     mutant P (silence test removed) -> pin silence RED; "
           "original sha256 %s" % digest[:16])
+
+
+def _mutant_q(tmp_path):
+    digest = _assert_mutant_killed(
+        tmp_path, "silence-by-period", *MUTANT_SILENCE_BY_PERIOD,
+        pin=_pin_silence_reads_the_next_tick_not_a_period)
+    print("     mutant Q (silence by measured period) -> pin next-tick RED; "
+          "original sha256 %s" % digest[:16])
+
+
+def _mutant_r(tmp_path):
+    digest = _assert_mutant_killed(
+        tmp_path, "silence-anchored-on-last-write",
+        *MUTANT_SILENCE_ANCHORED_ON_LAST_WRITE,
+        pin=_pin_silence_reads_the_next_tick_not_a_period)
+    print("     mutant R (anchor on the last write alone) -> pin next-tick "
+          "RED; original sha256 %s" % digest[:16])
 
 
 def _mutant_b(tmp_path):
@@ -1581,8 +1691,20 @@ def test_silence_reads_lines_not_mtime(tmp_path):
     _pin_silence_reads_lines_not_mtime(tmp_path)
 
 
+def test_silence_reads_the_next_tick_not_a_period(tmp_path):
+    _pin_silence_reads_the_next_tick_not_a_period(tmp_path)
+
+
 def test_mutant_p_silence_never_retires(tmp_path):
     _mutant_p(tmp_path)
+
+
+def test_mutant_q_silence_by_period(tmp_path):
+    _mutant_q(tmp_path)
+
+
+def test_mutant_r_silence_anchored_on_last_write(tmp_path):
+    _mutant_r(tmp_path)
 
 
 def test_mutant_a_dumping_every_block_breaks_non_disclosure(tmp_path):
@@ -1735,6 +1857,7 @@ PINS = (
     test_silence_retires_a_dead_carrier,
     test_silence_never_retires_a_one_shot,
     test_silence_reads_lines_not_mtime,
+    test_silence_reads_the_next_tick_not_a_period,
     test_mutant_a_dumping_every_block_breaks_non_disclosure,
     test_mutant_b_text_id_only_breaks_the_id_pin,
     test_mutant_c_cancelled_counted_alive_breaks_liveness,
@@ -1748,6 +1871,8 @@ PINS = (
     test_mutant_k_day_rule_is_and,
     test_mutant_l_window_anchored_on_history,
     test_mutant_p_silence_never_retires,
+    test_mutant_q_silence_by_period,
+    test_mutant_r_silence_anchored_on_last_write,
     test_mutant_m_clock_ignored,
     test_mutant_n_instant_on_utc_wall,
     test_mutant_o_clock_not_joined,
