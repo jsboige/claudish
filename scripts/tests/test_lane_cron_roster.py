@@ -35,6 +35,10 @@ applied to a COPY of the reader:
   * THE UNPARSABLE NOTE IS A FLOOR (I, #1485). Lines without a cron needle
     are never parsed, so the note cannot be a tally. Mutant I drops the words.
   * A CRASH IS EXIT 2, NOT 1 (J, #1485). Mutant J removes the guard.
+  * A SILENT SESSION IS NOT AN ARMED ONE (P, #1509). A recurring cron
+    whose carrying session wrote nothing for period + offset prints
+    `armed (session silent since ...)`, carries `silent_since`, and joins
+    no group. Mutant P removes the silence test.
 
 Every fixture is synthetic, written under the directory each pin is given
 (pytest's `tmp_path`, a fresh temporary directory standalone). No transcript
@@ -203,6 +207,8 @@ def _pin_arm_delete_rearm(root):
     lines = _arm("call_1", "aaaa1111", "*/15 * * * *", "2026-12-05T04:00:00Z")
     lines += _cancel("call_2", "aaaa1111", "2026-12-05T05:00:00Z")
     lines += _arm("call_3", "cccc3333", "*/15 * * * *", "2026-12-05T06:00:00Z")
+    # the carrier is alive (#1509)
+    lines.append(_queue("2026-12-05T11:59:00Z"))
     _write(projects / "lane-a" / "s-1.jsonl", lines)
 
     done, data = _json(["--projects-dir", projects])
@@ -229,9 +235,13 @@ def _pin_group_is_one_line_with_its_ids(root):
     projects = pathlib.Path(root) / "projects"
     expression = "11,41 * * * *"
     for index, cron_id in enumerate(("a1a1a1a1", "b2b2b2b2", "c3c3c3c3"), 1):
+        # The carrying sessions are alive (#1509): a session silent past
+        # its period is retired as `armed (session silent since ...)` and
+        # joins no group -- a different subject than this pin.
         _write(projects / "lane-a" / ("s-%d.jsonl" % index),
                _arm("call_%d" % index, cron_id, expression,
-                    "2026-12-05T0%d:00:00Z" % index))
+                    "2026-12-05T0%d:00:00Z" % index)
+               + [_queue("2026-12-05T11:59:00Z")])
     done, data = _json(["--projects-dir", projects])
     ws = _workspace(data)
     assert len(ws["armed"]) == 3, ws["armed"]
@@ -928,21 +938,29 @@ def _pin_group_needs_the_window(root):
     projects = pathlib.Path(root) / "projects"
     expression = "11,41 * * * *"
     # lane-a: one arming 15 days old, then two inside the window.
+    # Every carrier is alive (#1509): grouping is this pin's subject, not
+    # silence -- a quiet session would be retired before the window test.
     _write(projects / "lane-a" / "s-1.jsonl",
-           _arm("call_1", "aaaa1111", expression, "2026-11-20T04:00:00Z"))
+           _arm("call_1", "aaaa1111", expression, "2026-11-20T04:00:00Z")
+           + [_queue("2026-12-05T11:59:00Z")])
     _write(projects / "lane-a" / "s-2.jsonl",
-           _arm("call_2", "bbbb2222", expression, "2026-12-05T05:00:00Z"))
+           _arm("call_2", "bbbb2222", expression, "2026-12-05T05:00:00Z")
+           + [_queue("2026-12-05T11:59:00Z")])
     _write(projects / "lane-a" / "s-3.jsonl",
-           _arm("call_3", "cccc3333", expression, "2026-12-05T06:00:00Z"))
+           _arm("call_3", "cccc3333", expression, "2026-12-05T06:00:00Z")
+           + [_queue("2026-12-05T11:59:00Z")])
     # lane-b: the seat the coordinator measured -- same-expression armings,
     # all older than the window, beside a loop armed this week on another
     # cadence. History, not a split brain.
     _write(projects / "lane-b" / "s-4.jsonl",
-           _arm("call_4", "dddd4444", expression, "2026-11-01T04:00:00Z"))
+           _arm("call_4", "dddd4444", expression, "2026-11-01T04:00:00Z")
+           + [_queue("2026-12-05T11:59:00Z")])
     _write(projects / "lane-b" / "s-5.jsonl",
-           _arm("call_5", "eeee5555", expression, "2026-11-02T04:00:00Z"))
+           _arm("call_5", "eeee5555", expression, "2026-11-02T04:00:00Z")
+           + [_queue("2026-12-05T11:59:00Z")])
     _write(projects / "lane-b" / "s-6.jsonl",
-           _arm("call_6", "ffff6666", "5 * * * *", "2026-12-05T07:00:00Z"))
+           _arm("call_6", "ffff6666", "5 * * * *", "2026-12-05T07:00:00Z")
+           + [_queue("2026-12-05T11:59:00Z")])
     done, data = _json(["--projects-dir", projects])
     lane_a, lane_b = _workspace(data, "lane-a"), _workspace(data, "lane-b")
     assert lane_a["newest_armed_at"] == "2026-12-05T06:00:00Z", lane_a
@@ -998,15 +1016,19 @@ def _pin_group_window_ends_at_as_of(root):
     # lane-a: the shape po-2025 measured on the hub seat -- two armings
     # months old, both far before AS_OF (48 h of it at most).
     _write(projects / "lane-a" / "s-1.jsonl",
-           _arm("call_1", "aaaa1111", expression, "2026-06-10T04:00:00Z"))
+           _arm("call_1", "aaaa1111", expression, "2026-06-10T04:00:00Z")
+           + [_queue("2026-12-05T11:59:00Z")])
     _write(projects / "lane-a" / "s-2.jsonl",
-           _arm("call_2", "bbbb2222", expression, "2026-06-11T04:00:00Z"))
+           _arm("call_2", "bbbb2222", expression, "2026-06-11T04:00:00Z")
+           + [_queue("2026-12-05T11:59:00Z")])
     # lane-b: a live pair 7 h and 6 h before AS_OF -- the split brain
     # this reader exists to name, still named.
     _write(projects / "lane-b" / "s-3.jsonl",
-           _arm("call_3", "cccc3333", expression, "2026-12-05T05:00:00Z"))
+           _arm("call_3", "cccc3333", expression, "2026-12-05T05:00:00Z")
+           + [_queue("2026-12-05T11:59:00Z")])
     _write(projects / "lane-b" / "s-4.jsonl",
-           _arm("call_4", "dddd4444", expression, "2026-12-05T06:00:00Z"))
+           _arm("call_4", "dddd4444", expression, "2026-12-05T06:00:00Z")
+           + [_queue("2026-12-05T11:59:00Z")])
 
     done, data = _json(["--projects-dir", projects])
     lane_a, lane_b = _workspace(data, "lane-a"), _workspace(data, "lane-b")
@@ -1036,7 +1058,8 @@ def _pin_armed_is_the_word(root):
     # ARMED and not cancelled. `live` promised a liveness no transcript has.
     projects = pathlib.Path(root) / "projects"
     _write(projects / "lane-a" / "s-1.jsonl",
-           _arm("call_1", "aaaa1111", "5 * * * *", "2026-12-05T04:00:00Z"))
+           _arm("call_1", "aaaa1111", "5 * * * *", "2026-12-05T04:00:00Z")
+           + [_queue("2026-12-05T11:59:00Z")])  # alive (#1509)
     done, data = _json(["--projects-dir", projects])
     ws = _workspace(data)
     assert "live" not in ws, sorted(ws)
@@ -1114,6 +1137,104 @@ def _pin_as_of_and_window_are_validated(root):
     assert data["window_hours"] == 168, data["window_hours"]
 
 
+def _pin_silence_retires_a_dead_carrier(root):
+    """#1509: a recurring cron whose session went quiet leaves the anomalies.
+
+    One expression, two sessions: s-dead armed it and its transcript stops;
+    s-live armed it an hour later and is still writing. Without the rule the
+    two ids are one GROUP (exit 1). With it, s-dead is retired as
+    `armed (session silent since ...)` and there is nothing to group.
+    A third session, quiet for HALF a period, stays a live holder.
+    """
+    projects = pathlib.Path(root) / "projects"
+    expression = "11 * * * *"          # hourly: dead is 36 h quiet
+    _write(projects / "lane-a" / "s-dead.jsonl",
+           _arm("call_1", "dead1111", expression, "2026-12-04T00:00:00Z"))
+    fresh = _arm("call_2", "live2222", expression, "2026-12-05T11:00:00Z")
+    fresh.append(_queue("2026-12-05T11:59:00Z"))   # still writing
+    _write(projects / "lane-a" / "s-live.jsonl", fresh)
+    # Half a period quiet, on a 2-hour expression: period + offset = 2.5 h.
+    half = _arm("call_3", "warm3333", "37 */2 * * *", "2026-12-05T04:00:00Z")
+    half.append(_queue("2026-12-05T11:00:00Z"))    # 1 h ago < 2.5 h
+    _write(projects / "lane-b" / "s-warm.jsonl", half)
+
+    done, data = _json(["--projects-dir", projects])
+    lane_a = _workspace(data)
+    by_id = {cron["id"]: cron for cron in lane_a["armed"]}
+    assert by_id["dead1111"]["silent_since"] == "2026-12-04T00:00:00Z", by_id
+    assert by_id["live2222"]["silent_since"] is None, by_id
+    assert lane_a["retired_silent"] == 1, lane_a["retired_silent"]
+    # The pair is NOT a split brain: one of the two provably never fired.
+    assert lane_a["groups"] == [], lane_a["groups"]
+    assert data["anomalies"] == 0, data
+    assert done.returncode == 0, (done.returncode, done.stderr)
+
+    lane_b = _workspace(data, "lane-b")
+    assert lane_b["armed"][0]["silent_since"] is None, lane_b["armed"]
+    assert lane_b["retired_silent"] == 0, lane_b
+
+    text = _run(["--projects-dir", projects])
+    assert text.returncode == 0, (text.returncode, text.stdout)
+    assert "1 recurring cron(s) retired from the anomaly count" in text.stdout
+    assert ("  armed   dead1111  %s  armed 2026-12-04T00:00:00Z  session "
+            "s-dead  (session silent since 2026-12-04T00:00:00Z)"
+            % expression) in text.stdout, text.stdout
+    armed_lines = [line for line in text.stdout.splitlines()
+                   if line.startswith("  armed   ")]
+    assert not any("warm3333" in line and "silent since" in line
+                   for line in armed_lines), text.stdout
+
+
+def _pin_silence_never_retires_a_one_shot(root):
+    """#1509: a one-shot's fire time decides; silence never retires it."""
+    projects = pathlib.Path(root) / "projects"
+    # Due AFTER AS_OF (20:00Z), armed 8 h earlier: silent, still armed.
+    lines = _arm("call_1", "once4444", "0 20 * * *", "2026-12-05T04:00:00Z",
+                 recurring=False)
+    _write(projects / "lane-a" / "s-1.jsonl", lines)
+    done, data = _json(["--projects-dir", projects])
+    ws = _workspace(data)
+    assert [cron["id"] for cron in ws["armed"]] == ["once4444"], ws["armed"]
+    assert ws["armed"][0]["recurring"] is False, ws["armed"]
+    assert ws["armed"][0]["silent_since"] is None, ws["armed"]
+    assert ws["retired_silent"] == 0, ws["retired_silent"]
+    assert data["anomalies"] == 0, data
+
+
+def _pin_silence_reads_lines_not_mtime(root):
+    """#1509: the last write is the transcript's OWN lines, never its mtime.
+
+    Both directions: a transcript whose lines are old but whose mtime is
+    fresh (the copied corpus) is still silent; one whose lines are fresh but
+    whose mtime is old is not.
+    """
+    projects = pathlib.Path(root) / "projects"
+    expression = "11 * * * *"
+    stale = projects / "lane-a" / "s-copied.jsonl"
+    _write(stale, _arm("call_1", "copy5555", expression,
+                       "2026-12-02T00:00:00Z"))
+    fresh = projects / "lane-b" / "s-replayed.jsonl"
+    _write(fresh, _arm("call_2", "warm6666", expression,
+                       "2026-12-05T11:00:00Z"))
+
+    def stamp(when):
+        return datetime.strptime(when, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc).timestamp()
+
+    # The copied corpus: mtime at AS_OF, lines from three days before.
+    os.utime(stale, (stamp(AS_OF), stamp(AS_OF)))
+    # The replayed one: mtime three days old, lines from an hour ago.
+    os.utime(fresh, (stamp("2026-12-02T00:00:00Z"),
+                     stamp("2026-12-02T00:00:00Z")))
+    done, data = _json(["--projects-dir", projects])
+    lane_a = _workspace(data)
+    assert lane_a["armed"][0]["silent_since"] == "2026-12-02T00:00:00Z", lane_a
+    assert lane_a["retired_silent"] == 1, lane_a
+    lane_b = _workspace(data, "lane-b")
+    assert lane_b["armed"][0]["silent_since"] is None, lane_b
+    assert lane_b["retired_silent"] == 0, lane_b
+
+
 # --------------------------------------------------------------------------
 # Mutation proofs. Each mutation is applied to a COPY of the script; the pin
 # is replayed against the copy and must turn red; the original is proven
@@ -1139,6 +1260,11 @@ MUTANT_TEXT_ID_ONLY = (
 MUTANT_CANCELLED_COUNTED_ALIVE = (
     "_at_or_after(deletion, last)",
     "False  # MUTANT: a cancelled job stays armed",
+)
+
+MUTANT_SILENCE_NEVER_RETIRES = (
+    "        if as_of - last_write > limit:",
+    "        if False:  # MUTANT: silence never retires",
 )
 
 
@@ -1184,6 +1310,14 @@ def _mutant_a(tmp_path):
                                    *MUTANT_DUMP_EVERY_BLOCK,
                                    pin=_pin_non_disclosure)
     print("     mutant A (every block dumped) -> pin non-disclosure RED; "
+          "original sha256 %s" % digest[:16])
+
+
+def _mutant_p(tmp_path):
+    digest = _assert_mutant_killed(
+        tmp_path, "silence-never-retires", *MUTANT_SILENCE_NEVER_RETIRES,
+        pin=_pin_silence_retires_a_dead_carrier)
+    print("     mutant P (silence test removed) -> pin silence RED; "
           "original sha256 %s" % digest[:16])
 
 
@@ -1435,6 +1569,22 @@ def test_text_and_json_agree(tmp_path):
     _pin_text_and_json_agree(tmp_path)
 
 
+def test_silence_retires_a_dead_carrier(tmp_path):
+    _pin_silence_retires_a_dead_carrier(tmp_path)
+
+
+def test_silence_never_retires_a_one_shot(tmp_path):
+    _pin_silence_never_retires_a_one_shot(tmp_path)
+
+
+def test_silence_reads_lines_not_mtime(tmp_path):
+    _pin_silence_reads_lines_not_mtime(tmp_path)
+
+
+def test_mutant_p_silence_never_retires(tmp_path):
+    _mutant_p(tmp_path)
+
+
 def test_mutant_a_dumping_every_block_breaks_non_disclosure(tmp_path):
     _mutant_a(tmp_path)
 
@@ -1582,6 +1732,9 @@ PINS = (
     test_replayed_result_counts_once,
     test_crash_exits_2_not_1,
     test_as_of_and_window_are_validated,
+    test_silence_retires_a_dead_carrier,
+    test_silence_never_retires_a_one_shot,
+    test_silence_reads_lines_not_mtime,
     test_mutant_a_dumping_every_block_breaks_non_disclosure,
     test_mutant_b_text_id_only_breaks_the_id_pin,
     test_mutant_c_cancelled_counted_alive_breaks_liveness,
@@ -1594,6 +1747,7 @@ PINS = (
     test_mutant_j_crash_exits_1_again,
     test_mutant_k_day_rule_is_and,
     test_mutant_l_window_anchored_on_history,
+    test_mutant_p_silence_never_retires,
     test_mutant_m_clock_ignored,
     test_mutant_n_instant_on_utc_wall,
     test_mutant_o_clock_not_joined,

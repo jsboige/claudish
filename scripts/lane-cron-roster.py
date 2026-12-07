@@ -67,6 +67,22 @@ only when it is named :00 or :30 ("up to 90 s early"). So a one-shot's
 fire time is the expression's own within 90 s, and the reader retires it
 at most 90 s after its real fire.
 
+A SILENT SESSION IS NOT AN ARMED ONE (#1509)
+--------------------------------------------
+A session that holds a recurring cron writes to its transcript at
+least once per period. When its transcript's own lines have not been
+written for longer than the period plus the scheduler's offset -- up
+to half the period, 30 min at most (the CronCreate contract measured
+above) -- that cron is not firing: it keeps its `armed` line as
+`armed (session silent since <ts>)`, carries `silent_since` in JSON,
+joins no group and leaves the anomaly count, because two ids of one
+expression where one session is provably silent are not a split
+brain. The last write is the MAXIMUM `timestamp` read on the
+transcript's lines, never the file's mtime: a copied corpus carries
+a fresh mtime. A one-shot is never retired by silence -- its fire
+time decides -- and an undated arming, an unreadable expression or a
+session with no readable stamp is never retired on a guess.
+
 GROUPS, INSIDE ONE WINDOW (#1485)
 ---------------------------------
 The anomaly is one EXPRESSION armed more than once in one workspace by armed
@@ -130,6 +146,14 @@ CRON_PREFIX = "Cron"
 CREATE_TEXT_ID = re.compile(
     r"Scheduled (?:recurring job|one-shot task) ([0-9A-Za-z_-]{4,64})")
 DELETE_TEXT_ID = re.compile(r"Cancelled job ([0-9A-Za-z_-]{4,64})")
+
+# A transcript line's own stamp, read WITHOUT parsing the line: the
+# silence rule (#1509) needs every line's date, and the walker parses
+# only the lines that can carry a cron fact. The field is written
+# compact or spaced; the LAST match on a line is the record's own
+# `timestamp` in every observed trace (a tool result may quote one
+# earlier in the line).
+LINE_STAMP = re.compile(r'"timestamp"\s*:\s*"([^"]{10,40})"')
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]+")
 
@@ -314,6 +338,26 @@ def _next_match(expression, after, zone=None):
     return None
 
 
+def _period(expression, after, zone=None):
+    """The interval between two consecutive ticks, in seconds, or None.
+
+    Two ticks, not a table: `*/2` names a 2-hour period on any clock,
+    a day expression a day, a week expression a week. Read on the same
+    clock as `_next_match` -- the seat that armed the expression.
+    None when the expression cannot be read or names no two ticks
+    inside the horizon: a period this reader cannot prove retires
+    nothing.
+    """
+    first = _next_match(expression, after, zone)
+    if first is None:
+        return None
+    second = _next_match(expression, first, zone)
+    if second is None:
+        return None
+    seconds = (second - first).total_seconds()
+    return seconds if seconds > 0 else None
+
+
 def _minute_text(when):
     return when.strftime("%Y-%m-%dT%H:%M:%SZ") if when else None
 
@@ -333,8 +377,48 @@ def _new_state():
     }
 
 
+_TAIL_BYTES = 262144
+
+
+def _last_write(path):
+    """The stamp of the transcript's last timestamped line, or None.
+
+    Read from the transcript's OWN lines, never the file's mtime (#1509):
+    a corpus copied from another seat carries a fresh mtime. A bounded tail
+    read -- the recorder appends, so the last write sits at the end -- and
+    every line without a stamp (a `summary` record, prose) is skipped
+    backwards. On a block read from mid-file the first line is partial and
+    is dropped. A period this reader cannot date retires nothing, so an
+    unreadable file answers None.
+    """
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            start = max(0, size - _TAIL_BYTES)
+            handle.seek(start)
+            block = handle.read()
+    except OSError:
+        return None
+    lines = block.decode("utf-8", "replace").splitlines()
+    if start > 0 and lines:
+        lines = lines[1:]
+    for line in reversed(lines):
+        if '"timestamp"' not in line:
+            continue
+        stamp = None
+        for candidate in LINE_STAMP.findall(line):
+            parsed = _parse_ts(candidate)
+            if parsed is not None:
+                stamp = parsed
+        if stamp is not None:
+            return stamp
+    return None
+
+
 def _walk_transcript(path, session, state, counter):
-    """Read ONE transcript, touching only the Cron calls and queue lines."""
+    """Read ONE transcript: the Cron calls and queue lines, plus each
+    line's own stamp -- the silence rule (#1509) dates the session."""
     with open(path, "r", encoding="utf-8", errors="replace") as handle:
         for line_no, raw in enumerate(handle, 1):
             # A line that cannot carry a fact this roster prints is not even
@@ -500,6 +584,37 @@ def _summarize(state, as_of, window_hours, zone=None):
             "_dt": last["dt"],
         })
     armed.sort(key=lambda cron: (cron["armed_at"] or "", cron["id"]))
+    # A RECURRING cron whose carrying session stopped writing is not
+    # firing (#1509): a session holding a recurring cron writes at
+    # least once per period. Measured on the transcript's OWN lines
+    # -- never the file's mtime, which a copied corpus makes fresh --
+    # against period + the scheduler's offset (up to half the period,
+    # 30 min at most, the CronCreate contract measured in #1498). It
+    # keeps its line as `armed (session silent since ...)`, joins no
+    # group and leaves the anomaly count: two ids of one expression
+    # where one session is provably silent are not a split brain. An
+    # undated arming, an unreadable expression, an unreadable period or
+    # a session with no readable stamp is never retired on a guess --
+    # and a one-shot is never retired by silence: its fire time
+    # decides.
+    retired_silent = 0
+    for cron in armed:
+        cron["silent_since"] = None
+        if not cron["recurring"] or as_of is None:
+            continue
+        if cron["_dt"] is None or not cron["expression"]:
+            continue
+        counts = state["sessions"].get(cron["session"]) or {}
+        last_write = counts.get("last_write")
+        if last_write is None:
+            continue
+        period = _period(cron["expression"], cron["_dt"], zone)
+        if period is None:
+            continue
+        limit = timedelta(seconds=period + min(period / 2.0, 1800.0))
+        if as_of - last_write > limit:
+            cron["silent_since"] = _minute_text(last_write)
+            retired_silent += 1
     fired.sort(key=lambda cron: (cron["due_at"] or "", cron["id"]))
     deletions = []
     for cron_id in sorted(state["deletions"]):
@@ -547,6 +662,8 @@ def _summarize(state, as_of, window_hours, zone=None):
     for cron in armed:
         if not cron["recurring"]:
             continue
+        if cron["silent_since"]:
+            continue
         if not inside_window(cron["_dt"]):
             before_window += 1
             continue
@@ -584,6 +701,7 @@ def _summarize(state, as_of, window_hours, zone=None):
         "armed": armed,
         "fired": fired,
         "armed_before_window": before_window,
+        "retired_silent": retired_silent,
         "deletions": deletions,
         "groups": groups,
         "sessions_without_cron": firing,
@@ -661,7 +779,9 @@ def collect(paths, projects_dir=None, as_of=None, window_hours=48,
             state = workspaces[label] = _new_state()
         session = _clean(os.path.splitext(os.path.basename(path))[0], 160)
         state["sessions"].setdefault(
-            session, {"queue": 0, "assistant_ids": set()})
+            session, {"queue": 0, "assistant_ids": set(),
+                      "last_write": None})
+        state["sessions"][session]["last_write"] = _last_write(path)
         state["transcripts"] += 1
         try:
             _walk_transcript(path, session, state, counter)
@@ -700,6 +820,12 @@ def render_text(report, as_of_text, window_hours, clock_text="host"):
                 if window_hours <= 0 else
                 "%g h ending at %s (--as-of)"
                 % (window_hours, as_of_text)))
+    lines.append(
+        "silence: %d recurring cron(s) retired from the anomaly count "
+        "-- the carrying session wrote nothing for period + offset (up "
+        "to half the period, 30 min at most); printed 'armed (session "
+        "silent since ...)'"
+        % sum(ws["retired_silent"] for ws in report.values()))
     for label in sorted(report):
         ws = report[label]
         lines.append("")
@@ -709,7 +835,10 @@ def render_text(report, as_of_text, window_hours, clock_text="host"):
         if ws["armed"]:
             for cron in ws["armed"]:
                 tail = ""
-                if not cron["recurring"]:
+                if cron["recurring"] and cron.get("silent_since"):
+                    tail = ("  (session silent since %s)"
+                            % cron["silent_since"])
+                elif not cron["recurring"]:
                     tail = ("  (one-shot, due %s)" % cron["due_at"]
                             if cron["due_at"]
                             else "  (one-shot, fire time unknown)")
