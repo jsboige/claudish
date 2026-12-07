@@ -32,6 +32,8 @@ import { getInstanceId } from "./instance-id.js";
 import { parseModelSpec } from "./providers/model-parser.js";
 import { wrapAnthropicError } from "./handlers/shared/anthropic-error.js";
 import { resetOpenRouterCatalogForTests } from "./providers/catalog-resolvers/openrouter.js";
+import { getRuntimeProfiles, getRuntimeProviders } from "./providers/runtime-providers.js";
+import { isQuotaExhaustion } from "./fork/failover.js";
 import { installStubFetch } from "./test-support/stub-fetch.js";
 import type { ProxyServer } from "./types.js";
 
@@ -593,6 +595,159 @@ describe("S4-d lot A: RoutingError is PRE-STREAM — composes with the #65 mid-s
     expect(raw?.error?.type).toBe("invalid_request_error");
     // And never the #65 surfacing marker:
     expect(JSON.stringify(raw)).not.toContain("[Upstream policy refusal");
+  });
+});
+
+// ---- #1534: an unknown or REVERSED provider@model is not a credential problem --
+//
+// §6b threw ONE RoutingError for two different causes. For a provider this
+// proxy knows and whose key did not resolve, "its provider has no credential"
+// is right. For a provider it has never heard of — most often a REVERSED
+// spec, `model@endpoint` typed where `endpoint@model` was meant — the same
+// text sent the operator hunting a credential that was in place (issue
+// #1534, measured 2026-12-07 on the hub: correct order 200 in 2.7 s, reversed
+// order the "no credential" 400 in 18 ms).
+//
+// The custom endpoint below is registered the way an operator declares one
+// (config.customEndpoints, read once per createProxyServer) and removed
+// afterwards by name: the runtime registry is module-level and CI runs the
+// whole suite in ONE process (#921), so a leaked endpoint would answer
+// "known" in a later file. By name, never clearRuntimeRegistry() — that would
+// also drop what files running after this one have registered.
+describe("#1534: §6b names an unknown provider instead of a missing credential", () => {
+  const EP = "ep-mellum-1534";
+  const EP_MODEL = "po2026-mellum-awq";
+  const REVERSED = `${EP_MODEL}@${EP}`;
+  const CORRECT = `${EP}@${EP_MODEL}`;
+
+  function registerEndpoint(): void {
+    writeConfig({
+      customEndpoints: {
+        [EP]: { kind: "simple", url: "http://127.0.0.1:9/v1", format: "openai", apiKey: "test-key" },
+      },
+    });
+  }
+
+  function unregisterEndpoint(): void {
+    // The registry exposes a ReadonlyMap view of its own Map; removal has no
+    // public helper, and this is the narrowest honest write.
+    (getRuntimeProviders() as Map<string, unknown>).delete(EP);
+    (getRuntimeProfiles() as Map<string, unknown>).delete(EP);
+  }
+
+  afterEach(() => { unregisterEndpoint(); });
+
+  test("an unknown provider is named as unknown — never as a missing credential", async () => {
+    const port = await spin();
+    const { status, raw } = await ask(port, "no-such-provider-1534@gm-4.6");
+
+    expect(status).toBe(400);
+    expect(raw?.error?.type).toBe("invalid_request_error");
+    expect(raw?.error?.message).toBe(
+      'Explicit model "no-such-provider-1534@gm-4.6" could not be routed — unknown provider "no-such-provider-1534".'
+    );
+    // The regression this pins: the old text claimed a credential was missing
+    // and pointed at an env var that has nothing to do with the request.
+    expect(raw?.error?.message).not.toContain("no credential");
+    expect(raw?.error?.message).not.toContain("No API key");
+    // Nothing to suggest: the model half names no provider this proxy knows.
+    expect(raw?.error?.message).not.toContain("did you mean");
+    // Still the routing contract: never a fallthrough to the OpenRouter handler.
+    expect(egress.filter((u) => !CATALOG_URL.test(u))).toEqual([]);
+  });
+
+  test("a REVERSED spec of a registered custom endpoint is told the order it meant", async () => {
+    registerEndpoint();
+    const port = await spin();
+    const { status, raw } = await ask(port, REVERSED);
+
+    expect(status).toBe(400);
+    expect(raw?.error?.type).toBe("invalid_request_error");
+    expect(raw?.error?.message).toContain(`unknown provider "${EP_MODEL}"`);
+    expect(raw?.error?.message).toContain(`did you mean "${CORRECT}"?`);
+    expect(raw?.error?.message).not.toContain("no credential");
+    expect(egress.filter((u) => !CATALOG_URL.test(u))).toEqual([]);
+
+    // CONTROL — the credential was in place all along: the correct order
+    // resolves PAST the 6b guard. count_tokens is answered locally by a
+    // non-native handler (an estimate, no upstream fetch), which is what makes
+    // "it routed" observable without a provider socket.
+    const control = await ask(port, CORRECT, "/v1/messages/count_tokens");
+    expect(control.status).toBe(200);
+    expect(typeof control.raw?.input_tokens).toBe("number");
+    expect(egress.filter((u) => !CATALOG_URL.test(u))).toEqual([]);
+  });
+
+  test("a known provider without a key keeps the existing text, byte for byte — and earns no suggestion", async () => {
+    const port = await spin();
+    const { status, raw } = await ask(port, "zai@gm-4.6");
+
+    expect(status).toBe(400);
+    // The pre-#1534 wording, unchanged: provider known, key missing.
+    expect(raw?.error?.message).toBe(
+      'Explicit model "zai@gm-4.6" could not be routed — its provider has no credential. ' +
+        'No API key for provider "zai". Set ZAI_API_KEY (env, config, or 1Password import).'
+    );
+
+    // The suggestion is built for an UNKNOWN provider only. Here the model
+    // half names a known provider ("openai"), which is exactly the shape a
+    // suggestion rule applied to every spec would get wrong.
+    const twin = await ask(port, "zai@openai");
+    expect(twin.status).toBe(400);
+    expect(twin.raw?.error?.message).toBe(
+      'Explicit model "zai@openai" could not be routed — its provider has no credential. ' +
+        'No API key for provider "zai". Set ZAI_API_KEY (env, config, or 1Password import).'
+    );
+    expect(twin.raw?.error?.message).not.toContain("unknown provider");
+    expect(twin.raw?.error?.message).not.toContain("did you mean");
+  });
+
+  test("a URL model is not a provider spec — the unknown-provider wording is not applied to it", async () => {
+    // `http://…@…` parses to the pseudo-provider `custom-url` and, when the
+    // URL resolves to no local handler, reaches the same guard. It is not a
+    // provider NAME, so #1534 leaves its older wording alone. This pins the
+    // SCOPE of the new branch: a provider spec, nothing else.
+    const port = await spin();
+    const { status, raw } = await ask(port, "http://a@b");
+
+    expect(status).toBe(400);
+    expect(raw?.error?.message).not.toContain("unknown provider");
+    expect(raw?.error?.message).not.toContain("did you mean");
+  });
+
+  test("the new wording is never read as a quota wall", async () => {
+    // The constraint, as the issue states it: the words must not match the
+    // classifier that arms a cascade. Pinned on the classifier itself, with
+    // the one status on which it reads the body — a 400 never reaches it.
+    registerEndpoint();
+    const port = await spin();
+    const reversed = await ask(port, REVERSED);
+    const unknown = await ask(port, "no-such-provider-1534@gm-4.6");
+
+    expect(reversed.status).toBe(400);
+    expect(unknown.status).toBe(400);
+    expect(isQuotaExhaustion(429, String(reversed.raw?.error?.message))).toBe(false);
+    expect(isQuotaExhaustion(429, String(unknown.raw?.error?.message))).toBe(false);
+    // Positive control — the predicate is not vacuous on this call shape.
+    expect(isQuotaExhaustion(429, "Rate limited: weekly usage limit reached")).toBe(true);
+  });
+
+  test("an unknown provider stays a terminal 400 on a relay seat answering locally, on both ingresses", async () => {
+    // #1405 turns ONE routing class into a retryable 503 on a seat that
+    // answers locally: the chain miss ("No credentialed providers in chain
+    // for …"). A spec that can never route is not that class — a retry-after
+    // would send the client back into a request no hub can serve either.
+    registerEndpoint();
+    const port = await spinRelay(false);
+    const native = await ask(port, REVERSED);
+    expect(native.status).toBe(400);
+    expect(native.headers.get("retry-after")).toBeNull();
+    expect(native.raw?.error?.message).toContain(`did you mean "${CORRECT}"?`);
+
+    const openai = await askOpenAI(port, REVERSED);
+    expect(openai.status).toBe(400);
+    expect(openai.headers.get("retry-after")).toBeNull();
+    expect(openai.raw?.error?.message).toContain(`did you mean "${CORRECT}"?`);
   });
 });
 
