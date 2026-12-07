@@ -35,11 +35,12 @@ export function isClientGoneResponse(response: Response): boolean {
 }
 
 /**
- * The marked answer itself — ONE builder, so every departed-client path of
- * ComposedHandler (#1209 2/2) agrees on its shape. `x-claudish-served-model`
- * is deliberately ABSENT: an answer nobody received served no one (#1128).
- * `model` is the model the client asked for; the marked answer is a NON-state
- * for every `ok` consumer.
+ * The marked answer itself — ONE builder, two sites that must agree on its
+ * shape: ComposedHandler's departed-client paths (#1209 2/2) and the cascade
+ * loop's #1505 wait (a client that leaves while its last-step slot is
+ * reserved). `x-claudish-served-model` is deliberately ABSENT: an answer
+ * nobody received served no one (#1128). `model` is the model the client
+ * asked for; the marked answer is a NON-state for every `ok` consumer.
  */
 export function buildClientGoneResponse(model: string): Response {
   return new Response(
