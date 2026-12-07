@@ -267,12 +267,16 @@ export async function applyFailoverNotices(
   if (wantsStreaming) {
     // #1515: the header channel is per-response metadata and needs no session
     // — a WALK-served ANONYMOUS request (the OpenAI ingress, whose consumers
-    // send no `metadata.user_id`) must still say the model changed. The
-    // no-session skip stays for the in-content banner, where the per-session
+    // send no `metadata.user_id`) must still say the model changed, and
+    // `consumeStreamNotice` returns null at its no-session skip. The fallback
+    // is keyed on the ABSENCE of a session and nothing else: a named session
+    // keeps that function's one-notice-per-step dedup exactly as an armed
+    // cascade does (a `null` from an already-announced depth is not re-served).
+    // The in-content banner keeps the no-session skip — there the per-session
     // dedup is the only thing bounding the storm.
     const text =
       consumeStreamNotice(role, sessionKey, nominalBucket, served) ??
-      (!policy.inContent ? walkNoticeTextForAnonymous(role, served, nominalBucket) : null);
+      (sessionKey === null && !policy.inContent ? walkNoticeTextForAnonymous(role, served) : null);
     if (!text) return response;
     if (!policy.inContent) {
       return responseWithNoticeHeader(response, text);
@@ -297,7 +301,9 @@ export async function applyFailoverNotices(
   }
   if (!policy.inContent) {
     // Same notice text and side effects (recovery-budget decrement) as the
-    // content path — only the channel differs.
+    // content path — only the channel differs. #1515: a walk-served record
+    // yields the walk's own text there (no side effect, no dedup — the
+    // non-streamed header has never carried one).
     const text = buildFailoverNotice(role, nominalBucket, served);
     if (text) return responseWithNoticeHeader(response, text);
     return response;

@@ -142,6 +142,45 @@ describe("prependNoticeToAnthropicStream", () => {
     expect(out).toContain("{not valid json");
     expect(out).toContain('"type":"message_stop"');
   });
+
+  // #1515 review (non-blocking finding 3): the walk newly routes streams
+  // through this wrapper, so its failure contract is pinned rather than
+  // assumed. A source whose reader THROWS — a stream already broken underneath,
+  // since the handlers finalize their own errors upstream of here
+  // (`finalizeWithError`) — ends the client's stream: it never hangs and never
+  // rejects, and relays only the events delivered before the error. The wrapper
+  // synthesizes NO terminal frame of its own (there is no `message_stop` in
+  // what follows). That is the measured limit, stated — not a claim that this
+  // path satisfies "every terminating path emits message_stop".
+  test("a source whose reader throws mid-stream: the wrapper ends the stream (never hangs, never rejects), relays what came before, adds no terminal frame", async () => {
+    const enc = new TextEncoder();
+    const cut = TEXT_STREAM.indexOf("content_block_delta");
+    let pulls = 0;
+    const dying = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulls++ === 0) {
+          controller.enqueue(enc.encode(TEXT_STREAM.slice(0, cut)));
+          return;
+        }
+        controller.error(new Error("upstream died mid-stream"));
+      },
+    });
+    const out = await drain(prependNoticeToAnthropicStream(dying, NOTICE)); // resolves — the never-hang contract
+    expect(out).toContain('"type":"message_start"');
+    expect(out).toContain(NOTICE); // the first block's start was seen — the notice led it
+    expect(out).not.toContain("Hello"); // nothing after the error
+    expect(out).not.toContain('"type":"message_stop"');
+  });
+
+  test("a source ALREADY errored: the wrapper resolves with an empty stream — no rejection, no frame", async () => {
+    const errored = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(new Error("gone before the first read"));
+      },
+    });
+    const out = await drain(prependNoticeToAnthropicStream(errored, NOTICE));
+    expect(out).toBe("");
+  });
 });
 
 describe("consumeStreamNotice", () => {
@@ -297,6 +336,107 @@ describe("#229 — notice ingress policy", () => {
       noticePolicyForIngress("/v1/chat/completions")
     );
     expect(again.headers.get(NOTICE_HEADER)).toBeNull();
+  });
+
+  // ─── #1515 — a walk-served record on each ingress ──────────────────────────
+  // The walk writes no arm, so nothing here is "armed": the record alone is the
+  // licence. The header channel needs no session, but its fallback is keyed on
+  // the ABSENCE of one and nothing else (review of #1522, non-blocking finding
+  // 1): a named session keeps the one-notice-per-step dedup an armed cascade has.
+  describe("#1515 — a walk-served record on each ingress", () => {
+    const WALK_REC = {
+      role: "sonnet" as const,
+      step: { target: "ds@deepseek-flash", label: "deepseek-flash", direction: "degraded" as const },
+      stepIndex: 0,
+      walk: { triggerStatus: 529 },
+    };
+    const oai = noticePolicyForIngress("/v1/chat/completions");
+    const native = noticePolicyForIngress("/v1/messages");
+    const reset = () => resetFailoverForTests({ CLAUDISH_FAILOVER_SONNET: "s0@x>s1@y", CLAUDISH_FAILOVER_AUTO: "1" });
+
+    test("OpenAI ingress, ANONYMOUS and streamed: the walk header rides the response, the body stays the model's own", async () => {
+      reset();
+      const out = await applyFailoverNotices(armedResponse(true, TEXT_STREAM), "sonnet", null, true, oai, undefined, WALK_REC);
+      expect(await out.text()).toBe(TEXT_STREAM);
+      const header = out.headers.get(NOTICE_HEADER);
+      expect(header).toBeTruthy();
+      const text = noticeFromHeaderValue(header!);
+      expect(text).toContain("for this request only");
+      expect(text).not.toMatch(/exhaust|continue the work/i);
+      // No session ⇒ no dedup: the next anonymous response is announced again.
+      const again = await applyFailoverNotices(
+        armedResponse(true, TEXT_STREAM),
+        "sonnet",
+        null,
+        true,
+        oai,
+        undefined,
+        WALK_REC
+      );
+      expect(again.headers.get(NOTICE_HEADER)).toBeTruthy();
+    });
+
+    test("OpenAI ingress, NAMED session: the per-step dedup holds — no fallback header on the second response", async () => {
+      reset();
+      const first = await applyFailoverNotices(
+        armedResponse(true, TEXT_STREAM),
+        "sonnet",
+        "sess-walk",
+        true,
+        oai,
+        undefined,
+        WALK_REC
+      );
+      expect(first.headers.get(NOTICE_HEADER)).toBeTruthy();
+      const second = await applyFailoverNotices(
+        armedResponse(true, TEXT_STREAM),
+        "sonnet",
+        "sess-walk",
+        true,
+        oai,
+        undefined,
+        WALK_REC
+      );
+      // `consumeStreamNotice` returned null — already announced — and that null
+      // is NOT re-served by the anonymous fallback.
+      expect(second.headers.get(NOTICE_HEADER)).toBeNull();
+    });
+
+    test("native ingress, ANONYMOUS and streamed: no banner — the no-session skip is unchanged in content", async () => {
+      reset();
+      const out = await applyFailoverNotices(
+        armedResponse(true, TEXT_STREAM),
+        "sonnet",
+        null,
+        true,
+        native,
+        undefined,
+        WALK_REC
+      );
+      expect(await out.text()).toBe(TEXT_STREAM);
+      expect(out.headers.get(NOTICE_HEADER)).toBeNull();
+    });
+
+    test("non-streamed on the OpenAI ingress: the header carries the walk text, never the armed condensation form", async () => {
+      reset();
+      const message = { id: "msg_walk", content: [{ type: "text", text: "answer" }] };
+      const out = await applyFailoverNotices(
+        new Response(JSON.stringify(message), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+        "sonnet",
+        null,
+        false,
+        oai,
+        undefined,
+        WALK_REC
+      );
+      expect(await out.json()).toEqual(message); // nothing appended
+      const text = noticeFromHeaderValue(out.headers.get(NOTICE_HEADER)!);
+      expect(text).toContain("for this request only");
+      expect(text).not.toMatch(/exhaust|Failover model active|requests that follow it/i);
+    });
   });
 
   test("streaming on the native ingress still prepends block 0 and sets no header", async () => {

@@ -2796,11 +2796,15 @@ export interface ServedStepRecord {
    * serve, never a cascade rung) and `step` carries the fleet target itself. */
   machineNominal?: { target: string; label: string };
   /** #1515: served by the #299-B one-shot OVERLOAD WALK — a substitution that
-   * by contract writes NO state (no arm, mark, wall or pin). The stream-notice
-   * gate keys on `isFailoverActive`, so such a serve would stay silent even
-   * with a record; only a `walk` record opens that gate while nothing is
-   * armed. Every other unarmed recorded step keeps the pre-#1515 silence. */
-  walk?: boolean;
+   * by contract writes NO failure state (no arm, mark, wall or pin). The
+   * stream-notice gate keys on `isFailoverActive`, so such a serve would stay
+   * silent even with a record; only a `walk` record is announced while nothing
+   * is armed. Every other unarmed recorded step keeps the pre-#1515 silence.
+   * `triggerStatus` is the HTTP status the nominal answered this request with
+   * (529, an exhausted 429/503, a 400 connection_error, a 1302 concurrency
+   * refusal): the walk notice states THAT and nothing beyond it — a walk proves
+   * one request was not served, never that a plan is exhausted. */
+  walk?: { triggerStatus: number };
 }
 
 /**
@@ -2828,9 +2832,10 @@ export function recordServedStepForNotices(
    * involved, so `via` would misname it). */
   machineNominal?: { target: string; label: string },
   /** #1515: this serve came from the #299-B one-shot overload walk. The record
-   * says so, which is what lets `consumeStreamNotice` announce a substitution
-   * that wrote no state — nothing else changes. */
-  opts?: { walk?: boolean }
+   * says so, which is what lets the notice builders announce a substitution
+   * that wrote no failure state — nothing else changes. `triggerStatus` is the
+   * status the nominal answered with (see `ServedStepRecord.walk`). */
+  opts?: { walk: { triggerStatus: number } }
 ): void {
   // No step, no via: the plain nominal produced this response. That is the
   // normal path of every unarmed request — nothing to announce, silent on
@@ -2859,7 +2864,7 @@ export function recordServedStepForNotices(
     stepIndex,
     via,
     machineNominal,
-    ...(opts?.walk ? { walk: true } : {}),
+    ...(opts?.walk ? { walk: opts.walk } : {}),
   });
 }
 
@@ -2894,6 +2899,13 @@ export function buildFailoverNotice(
     via?: FailoverRole;
     machineNominal?: ServedStepRecord["machineNominal"];
   })[] = [];
+  // #1515: a WALK-served turn gets the walk's own text. The condensation form
+  // below describes an ARMED role ("the requests that follow it are not being
+  // served by the nominal model", "the nominal plan is exhausted") — both false
+  // for a one-request substitution that wrote no failure state.
+  if (served?.walk && served.role === role) {
+    return buildWalkNoticeText(served.role, served.step, served.stepIndex, served.walk, served.via);
+  }
   if (role) {
     // One session, one (role, bucket): only ITS OWN bucket's diversion is "the
     // model actually serving you" — a sibling bucket's wall is someone else's
@@ -3098,10 +3110,11 @@ export function configArmHolding(role: FailoverRole, bucket?: string): { machine
 
 /**
  * The serving-banner segment as it sits in ASSISTANT history — the exact
- * shapes `buildStreamNoticeText` emits (three capability tails), matched from
- * the `[claudish]` prefix to the tail's closing period so a FORGED copy that
- * runs straight into model text ("…stronger output.Je vérifie", #747 case 1)
- * strips whole. Labels contain periods ("Kimi K3.1 Pro"), so the tail anchors
+ * shapes `buildStreamNoticeText` (armed cascade) and `buildWalkNoticeText`
+ * (#1515 walk) emit: the `[claudish]` prefix, then up to a fixed capability
+ * tail, matched from the prefix to the tail's closing period so a FORGED copy
+ * that runs straight into model text ("…stronger output.Je vérifie", #747 case
+ * 1) strips whole. Labels contain periods ("Kimi K3.1 Pro"), so the tail anchors
  * on the fixed sentences, never on the first `.`. The apostrophe in
  * "nominal's" is matched with `.` — models re-type it as U+2019 when forging.
  *
@@ -3115,7 +3128,12 @@ const SERVING_NOTICE_SEGMENT = new RegExp(
   `\\[claudish\\] You are serving this session as [^\\n]*?` +
     `(?:Capability note: [^\\n]*?is weaker than the nominal [A-Za-z]+ model; the inherited context may reflect the nominal.s stronger output\\.` +
     `|Capability note: [^\\n]*?is stronger than the nominal [A-Za-z]+ model\\.` +
-    `|Capability is roughly equivalent; continue the work as normal\\.)`,
+    `|Capability is roughly equivalent; continue the work as normal\\.` +
+    // #1515: the WALK banner's equivalent tail — a fact, no instruction. The
+    // armed tail above keeps its wording (a fleet-visible banner is not
+    // changed by a walk fix); both must strip, or a walk banner left in
+    // history becomes an imitation source again.
+    `|Capability is roughly equivalent to the nominal [A-Za-z]+ model.s\\.)`,
   "g"
 );
 
@@ -3202,24 +3220,84 @@ export function buildServingNoteForRequest(
 }
 
 /**
- * #1515: the notice text for an ANONYMOUS header-only consumer. The header
+ * #1515: the notice for a WALK-served turn — ONE text for every channel (the
+ * stream banner, the response header, the non-streamed append) and for the
+ * #747 request-side note the serving model reads.
+ *
+ * FACTS ONLY, and only the ones the walk measured (review of #1522, blocking
+ * finding 1). The #299-B walk opens on an overload-class answer from the
+ * nominal — a 529, an exhausted 429/503, a 400 connection_error, a 1302
+ * concurrency refusal, even a proxy-synthesized busy 529 — and it steps over
+ * rungs it never called (benched, walled, closed by a future `_RESET`,
+ * unroutable, budget-refused) or that died connection-class. About every step
+ * ahead of the serving one it therefore knows exactly one thing: that step did
+ * not serve THIS request. The armed-cascade wording ("… are also temporarily
+ * exhausted") is a claim about state the walk never wrote and cannot observe —
+ * a healthy rung closed by a future `_RESET` is skipped exactly like a dead
+ * one (route pin W13). So the text names who serves, its rank, the status the
+ * nominal attempt ended with, that the substitution is for this request only,
+ * and that it recorded no failure state. No instruction (doctrine 2026-08-23:
+ * notices state facts, never instructions) — hence the walk's own equivalent
+ * tail instead of the armed one's `continue the work as normal`.
+ * Keeps the `[claudish] You are serving this session as …` + fixed capability
+ * tail shape, so the #747 history strip (`SERVING_NOTICE_SEGMENT`) removes it
+ * from assistant history and the request-side note can hand the serving model
+ * the same facts (`attemptWalkStep`).
+ *
+ * @param role the CLIENT's role (the record's `role`)
+ * @param walk  the record's `walk` mark — `triggerStatus` is the status the
+ *   nominal attempt ended with
+ * @param via   the #681 cascade that served, when it is not the client's own
+ */
+export function buildWalkNoticeText(
+  role: FailoverRole,
+  step: FailoverStep,
+  stepIndex: number,
+  walk: NonNullable<ServedStepRecord["walk"]>,
+  via?: FailoverRole
+): string {
+  // The cascade that served: the client's own role, or the #681 target's.
+  const cascade = via ?? role;
+  const cascadeLabel = cascade.charAt(0).toUpperCase() + cascade.slice(1);
+  const jumped = via != null && via !== role;
+  const rank = `the ${ordinal(stepIndex)} fallback of the \`${cascade}\` cascade${jumped ? " (context re-route #681)" : ""}`;
+  const aheadOrdinals = Array.from({ length: stepIndex }, (_, i) => ordinal(i)).join(" and ");
+  const ahead =
+    stepIndex > 0
+      ? ` The ${aheadOrdinals} ${stepIndex === 1 ? "fallback" : "fallbacks"} did not serve this request either.`
+      : "";
+  const head =
+    `[claudish] You are serving this session as ${step.label} (\`${step.target}\`) — ${rank}, for this request only. ` +
+    `The nominal ${cascadeLabel} model did not serve this request (HTTP ${walk.triggerStatus} on the nominal attempt).` +
+    ahead +
+    ` This substitution recorded no failure state; it says nothing about the availability of any model beyond this request. `;
+  // The degraded / improved sentences are the armed banner's verbatim (the
+  // strip anchors on them); only the equivalent tail differs — no instruction.
+  const tail =
+    step.direction === "degraded"
+      ? `Capability note: ${step.label} is weaker than the nominal ${cascadeLabel} model; the inherited context may reflect the nominal's stronger output.`
+      : step.direction === "improved"
+        ? `Capability note: ${step.label} is stronger than the nominal ${cascadeLabel} model.`
+        : `Capability is roughly equivalent to the nominal ${cascadeLabel} model's.`;
+  return head + tail + (step.note ? ` ${step.note}` : "");
+}
+
+/**
+ * #1515: the walk notice for an ANONYMOUS header-only consumer. The header
  * channel (#229, the OpenAI-compatible ingress) is per-response metadata, so a
  * WALK-served request must announce itself even when the client sent no
  * `metadata.user_id` — the measured incident's consumers (sk-agent class) send
  * none, and `consumeStreamNotice`'s no-session skip would have silenced them
- * again. The per-session dedup cannot apply without a session: the caller uses
- * this ONLY where the notice rides a header, never the content, so nothing is
- * appended to a conversation. Returns null unless the record is a walk record
- * for `role` — every other shape stays as silent as before #1515.
+ * again. No session means no dedup: the caller uses this ONLY where the notice
+ * rides a header AND the session is absent (a named session keeps the armed
+ * channel's one-notice-per-step dedup), so nothing is appended to a
+ * conversation. Returns null unless the record is a walk record for `role` —
+ * every other shape stays as silent as before #1515.
  */
-export function walkNoticeTextForAnonymous(
-  role: FailoverRole,
-  served?: ServedStepRecord,
-  bucket?: string
-): string | null {
+export function walkNoticeTextForAnonymous(role: FailoverRole, served?: ServedStepRecord): string | null {
   const rec = served && served.role === role ? served : undefined;
   if (!rec?.walk) return null;
-  return buildStreamNoticeText(role, rec.step, rec.stepIndex, configArmHolding(role, bucket), rec.machineNominal);
+  return buildWalkNoticeText(rec.role, rec.step, rec.stepIndex, rec.walk, rec.via);
 }
 
 /** One-time stream notice for a RECOVERING role: the nominal is back. */
@@ -3238,7 +3316,9 @@ function buildStreamRecoveryText(role: FailoverRole, st: RecoveryState): string 
 /**
  * Return the one-time stream notice for this role+session, marking the session
  * notified at the current depth. Returns null when there is nothing to announce.
- * Recovery takes precedence (a recovering role is not armed). For an armed role, the
+ * Recovery takes precedence over the armed branch (a recovering role is not
+ * armed); a WALK record takes precedence over both — it describes the turn
+ * actually being served (#1515). For an armed role, the
  * notice fires ONCE PER DISTINCT STEP per session (Qwen→GLM mid-session still
  * announces the new substitute), so the agent recalibrates to a change without a
  * re-probe that drops back to an already-announced step re-spamming the notice.
@@ -3248,38 +3328,13 @@ function buildStreamRecoveryText(role: FailoverRole, st: RecoveryState): string 
  * that return fired a fresh notice every time the resolver oscillated. Atomic
  * (check + mark in one call) so two concurrent in-flight requests can't both win.
  */
-export function consumeStreamNotice(
+function announceDepthOnce(
   role: FailoverRole,
-  sessionKey: string | null,
-  bucket?: string,
-  served?: ServedStepRecord
+  bucket: string | undefined,
+  sessionKey: string,
+  stepIndex: number,
+  text: string
 ): string | null {
-  if (!sessionKey) return null;
-
-  const rec = recoveringEntries(role, bucket)[0]?.state;
-  if (rec) {
-    if (rec.notifiedSessions.has(sessionKey)) return null;
-    rec.notifiedSessions.add(sessionKey);
-    return buildStreamRecoveryText(role, rec);
-  }
-
-  // #431 CR B1: prefer what actually served this request — same rationale as
-  // buildFailoverNotice. The announced-depth dedup below then keys on the
-  // SERVED depth, so a skip-induced depth change still announces once.
-  const servedRec = served && served.role === role ? served : undefined;
-  // #1490: a fleet nominal standing in for a machine nominal is announced even
-  // with no wall anywhere — an override this host cannot route hands the turn
-  // to the fleet nominal the same way, and it is still a substitution.
-  // #1515: a WALK-served turn is a substitution by contract stateless — the
-  // #299-B walk writes no arm, so the gate below could never fire for it and
-  // the substitution went unannounced on both ingresses. Doctrine says every
-  // substitution is announced: the walk record is the licence, and the
-  // per-session/per-step dedup below keeps it to ONE notice per step (the
-  // banner-storm objection). A non-walk record with nothing armed keeps the
-  // pre-#1515 silence.
-  if (!isFailoverActive(role, bucket) && !served?.machineNominal && !servedRec?.walk) return null;
-  const { step, stepIndex } = servedRec ?? resolveFailoverTarget(role, bucket);
-  if (!step) return null;
   const key = roleBucketKey(role, bucket);
   let perPair = notifiedSessions.get(key);
   if (!perPair) {
@@ -3293,7 +3348,60 @@ export function consumeStreamNotice(
   }
   if (announced.has(stepIndex)) return null; // already announced this depth in this session
   announced.add(stepIndex);
-  return buildStreamNoticeText(role, step, stepIndex, configArmHolding(role, bucket), servedRec?.machineNominal);
+  return text;
+}
+
+export function consumeStreamNotice(
+  role: FailoverRole,
+  sessionKey: string | null,
+  bucket?: string,
+  served?: ServedStepRecord
+): string | null {
+  if (!sessionKey) return null;
+
+  const servedRec = served && served.role === role ? served : undefined;
+  // #1515: a WALK-served turn was served by a substitute, here and now, so it
+  // is announced BEFORE the recovery branch: while a role is recovering, its
+  // nominal can still answer an overload and hand the turn to the walk — the
+  // recovery banner ("You are back on the nominal") would then be false for
+  // THIS turn, and taking it here would spend the recovery's one-shot on a
+  // turn it does not describe. The walk writes no arm, so `isFailoverActive`
+  // could never open the gate below for it: the record's `walk` mark is the
+  // licence, and the same per-session, per-step dedup bounds it to ONE notice
+  // per step (the banner-storm objection).
+  if (servedRec?.walk) {
+    return announceDepthOnce(
+      role,
+      bucket,
+      sessionKey,
+      servedRec.stepIndex,
+      buildWalkNoticeText(servedRec.role, servedRec.step, servedRec.stepIndex, servedRec.walk, servedRec.via)
+    );
+  }
+
+  const rec = recoveringEntries(role, bucket)[0]?.state;
+  if (rec) {
+    if (rec.notifiedSessions.has(sessionKey)) return null;
+    rec.notifiedSessions.add(sessionKey);
+    return buildStreamRecoveryText(role, rec);
+  }
+
+  // #431 CR B1: prefer what actually served this request — same rationale as
+  // buildFailoverNotice. The announced-depth dedup then keys on the
+  // SERVED depth, so a skip-induced depth change still announces once.
+  // #1490: a fleet nominal standing in for a machine nominal is announced even
+  // with no wall anywhere — an override this host cannot route hands the turn
+  // to the fleet nominal the same way, and it is still a substitution.
+  if (!isFailoverActive(role, bucket) && !served?.machineNominal) return null;
+  const { step, stepIndex } = servedRec ?? resolveFailoverTarget(role, bucket);
+  if (!step) return null;
+  return announceDepthOnce(
+    role,
+    bucket,
+    sessionKey,
+    stepIndex,
+    buildStreamNoticeText(role, step, stepIndex, configArmHolding(role, bucket), servedRec?.machineNominal)
+  );
 }
 
 /**
