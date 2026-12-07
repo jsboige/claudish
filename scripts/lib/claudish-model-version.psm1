@@ -6,15 +6,19 @@
 # actually offers, auto-repins ROUTING on MINOR bumps (same major), escalates
 # MAJOR bumps for user arbitration, and notifies in every case.
 #
-# Scope, phase 1: the Codex/ChatGPT backend lane (the family where minor churn
-# actually bites — gpt-6-sol -> gpt-6.1-sol measured 2026-10-02). The module's
-# parsing/diff/edit logic is provider-agnostic; the runner adds providers as
-# their /models surfaces are probed. Cascades (container env) and profiles are
-# REPORT-ONLY here: repinning those needs a recreate and stays an operator act.
+# Scope (#1513): EVERY provider this seat can list. The watch keeps the
+# pinned model ids — routing targets and profile role models — on the latest
+# minor of each family, each provider judged against its OWN catalogue and
+# probed on its OWN wire. Cascades (container env) stay REPORT-ONLY: they are
+# reported with the exact step to change and never edited, because repinning
+# one needs a drained recreate and stays an operator act.
 #
 # Safety rules encoded (each one is load-bearing):
-#   - Only the `routing` object of config.json is ever written; apiKeys and the
-#     rest round-trip untouched, and a backup is taken before any write.
+#   - Only the targeted values of config.json are ever rewritten — routing
+#     targets and profile role models — IN PLACE: apiKeys and every other
+#     byte of the file round-trip untouched. A backup is taken before the
+#     write, a second reader checks the edited text against the intended
+#     document, and the file written is read back and compared (#1513).
 #   - A new id is repinned ONLY after an acceptance probe answered 200 — a
 #     listed-but-unprobeable id never enters routing (deepseek lesson: probe
 #     before trusting either direction).
@@ -31,21 +35,42 @@ Set-StrictMode -Version 2
 # --- Id parsing -------------------------------------------------------------
 
 function ConvertTo-ModelVersion {
-    # 'gpt-6.1-sol' -> @{ Family='gpt-sol'; Major=6; Minor=1; Id='gpt-6.1-sol' }
+    # 'gpt-6.1-sol' -> @{ Family='gpt-sol'; Parent='gpt'; Tier='-sol'; Major=6; Minor=1; Id='gpt-6.1-sol' }
     # 'gpt-6-sol'   -> gpt-sol 6.0   'glm-5.3' -> glm 5.3
     # 'deepseek-v4.1-flash' -> deepseek-flash 4.1   'qwen3.8-max' -> qwen-max 3.8
-    # Non-versioned ids (gpt-reserve, MiniMax-M3, kimi-for-coding, mistral-
-    # medium-latest, the rolling deepseek-flash alias) -> $null: no family, no
-    # bump policy. A rolling alias is already "latest" by construction.
+    # 'MiniMax-M3.1-Flash' -> MiniMax-M-Flash 3.1   'MiniMax-M4' -> MiniMax-M 4.0
+    # Non-versioned ids (gpt-reserve, kimi-for-coding, mistral-medium-latest,
+    # the rolling deepseek-flash alias) -> $null: no family, no bump policy. A
+    # rolling alias is already "latest" by construction.
+    #
+    # A version MARKER is the single letter some vendors put between the base
+    # and the number. `v` only says "version" and is dropped from the family
+    # (deepseek-v4.1-flash stays deepseek-flash, as pinned since #307); any
+    # other letter names a SERIES and stays in it — the `M` of MiniMax (#1513).
+    # Before this the M shape did not parse at all: the whole MiniMax lane was
+    # invisible to the watch, and `MiniMax-M4` produced not one event. Two
+    # series of one base are never compared with each other.
+    #
+    # Tier and Parent (#1513): what follows the number is the TIER (`-Flash`,
+    # `-sol`); the family without it is the PARENT (`MiniMax-M`, `gpt`). A
+    # minor is applied inside a family. A MAJOR of the parent family is news
+    # for an entry pinned on a tier of the previous major — `MiniMax-M4` for
+    # `MiniMax-M3.1-Flash` — and is asked about (Get-GenerationMajorAsks).
     param([Parameter(Mandatory = $true)][string]$Id)
 
-    if ($Id -match '^(?<base>[a-z]+)-?v?(?<maj>\d+)(?:\.(?<min>\d+))?(?<suffix>-[a-z0-9.-]+)?$') {
-        $family = $Matches['base']
-        if ($Matches['suffix']) { $family = $family + $Matches['suffix'] }
+    if ($Id -match '^(?<base>[a-z]+)-?(?:(?<mark>v)|(?<mark>[a-z]))?(?<maj>\d+)(?:\.(?<min>\d+))?(?<suffix>-[a-z0-9.-]+)?$') {
+        $series = $Matches['base']
+        if ($Matches.ContainsKey('mark') -and $Matches['mark'] -and $Matches['mark'] -ne 'v') {
+            $series = $series + '-' + $Matches['mark']
+        }
+        $suffix = ''
+        if ($Matches['suffix']) { $suffix = $Matches['suffix'] }
         $minor = 0
         if ($Matches['min']) { $minor = [int]$Matches['min'] }
         return @{
-            Family = $family
+            Family = $series + $suffix
+            Parent = $series
+            Tier   = $suffix
             Major  = [int]$Matches['maj']
             Minor  = $minor
             Id     = $Id
@@ -264,44 +289,298 @@ function Test-RoleAliasAskEmitted {
 
 # --- Config surgery ---------------------------------------------------------
 
-function Edit-RoutingForMinor {
-    # Repin ONE family in routing. $Repins maps each requested-spelling of that
-    # family to its own new target (per-spelling, review #307: a bare spelling
-    # repins bare, a provider-qualified one keeps its prefix — one uniform
-    # $NewTarget fabricated 'gpt-6-sol@gpt-6.1-sol' for a bare entry). Surgical
-    # per family: within a spelling that holds SEVERAL targets (multi-lane
-    # routing entries), only the members whose model id parses to $Family move;
-    # the other families' members are preserved in place — a whole-array
-    # overwrite would silently drop them. The new id is registered as its own
-    # spelling. One timestamped backup per call. Returns the backup path, or
-    # $null on any refusal (parse failure, missing file, empty diff).
+function ConvertTo-JsonStringLiteral {
+    # A JSON string literal for one value — only the escapes JSON REQUIRES:
+    # quote, backslash and control characters. A model id or target is ASCII;
+    # anything else is written as itself (the file is UTF-8).
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Value)
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    foreach ($ch in $Value.ToCharArray()) {
+        $code = [int]$ch
+        if ($ch -eq '"') { [void]$sb.Append('\"') }
+        elseif ($ch -eq '\') { [void]$sb.Append('\\') }
+        elseif ($code -eq 10) { [void]$sb.Append('\n') }
+        elseif ($code -eq 13) { [void]$sb.Append('\r') }
+        elseif ($code -eq 9) { [void]$sb.Append('\t') }
+        elseif ($code -lt 0x20) { [void]$sb.Append('\u{0:x4}' -f $code) }
+        else { [void]$sb.Append($ch) }
+    }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
+function Get-JsonLayout {
+    # WHERE every value of a JSON text sits, by PATH — the map a text-level
+    # edit needs (#1513). Two lists:
+    #   Strings    : every string VALUE token —
+    #               @{ Path = @(<segments>); Start; End; Value }
+    #               (a segment is a property name, or the index inside an
+    #               array; [Start, End) is the token WITH its quotes)
+    #   Containers : every object and array —
+    #               @{ Path; Open; Close; Members; LastSepAfter; LastKeyStart;
+    #                  LastKeyEnd; LastValueStart; LastValueEnd }
+    # Replacing one token leaves every OTHER character of the file untouched.
+    # Throws on anything that is not well-formed JSON: the caller refuses on a
+    # throw and never guesses. Property NAMES are read and skipped, not listed.
     #
-    # A member moves only when its family matches AND its provider prefix is in
-    # $ProviderPrefixes (review #307 B1/B2). Two members of one family on
-    # different providers in the same spelling stay independent: the watched
-    # one moves to <its own prefix><new model>, the other is left in place —
-    # the old single-target-per-spelling write duplicated the survivor and
-    # deleted the lane. The target is rebuilt per member from $Repins' model id
-    # so a codex@ member keeps codex@, not the cx@ the repin named.
+    # Why a second reader next to ConvertFrom-Json: that one re-serializes the
+    # WHOLE document (and, under pwsh 7, turns date-shaped strings into
+    # dates), so "only the targeted keys differ" could not be true on disk.
+    # This one edits the text in place; ConvertFrom-Json then CHECKS the
+    # result (Edit-ConfigForMinor) — two readers, one writer.
+    param([Parameter(Mandatory = $true)][string]$Text)
+    $strings = New-Object System.Collections.Generic.List[object]
+    $containers = New-Object System.Collections.Generic.List[object]
+    $n = $Text.Length
+    $state = @{ Pos = 0 }
+    $opt = [System.Text.RegularExpressions.RegexOptions]::Compiled
+    $rxWs = New-Object System.Text.RegularExpressions.Regex('\G[ \t\r\n]*', $opt)
+    $rxNum = New-Object System.Text.RegularExpressions.Regex('\G-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?', $opt)
+    $rxLit = New-Object System.Text.RegularExpressions.Regex('\G(?:true|false|null)', $opt)
+    $rxEsc = New-Object System.Text.RegularExpressions.Regex('\\(u[0-9a-fA-F]{4}|.)', $opt)
+
+    function Skip-Ws {
+        $m = $rxWs.Match($Text, $state.Pos)
+        $state.Pos = $m.Index + $m.Length
+    }
+
+    function Read-StringToken {
+        # $state.Pos is ON the opening quote. Returns the decoded value and
+        # leaves $state.Pos just after the closing quote — the first quote not
+        # preceded by an odd number of backslashes.
+        $i = $state.Pos + 1
+        while ($true) {
+            $j = $Text.IndexOf([char]'"', $i)
+            if ($j -lt 0) { throw 'unterminated string' }
+            $backslashes = 0
+            $k = $j - 1
+            while ($k -ge $i -and $Text[$k] -eq '\') { $backslashes++; $k-- }
+            if (($backslashes % 2) -eq 0) { break }
+            $i = $j + 1
+        }
+        $raw = $Text.Substring($state.Pos + 1, $j - $state.Pos - 1)
+        $state.Pos = $j + 1
+        if (-not $raw.Contains('\')) { return $raw }
+        return $rxEsc.Replace($raw, {
+            param($m)
+            $e = $m.Groups[1].Value
+            if ($e.StartsWith('u')) { return [string][char][System.Convert]::ToInt32($e.Substring(1), 16) }
+            if ($e -eq 'n') { return "`n" }
+            if ($e -eq 'r') { return "`r" }
+            if ($e -eq 't') { return "`t" }
+            if ($e -eq 'b') { return [string][char]8 }
+            if ($e -eq 'f') { return [string][char]12 }
+            # A single-character escape (`\"`, `\\`, `\/`): group 1 IS the
+            # character. Substring(1) stripped it to '' — `a\"b` decoded as
+            # `ab` (found by the suite).
+            return $e
+        })
+    }
+
+    function Read-Value {
+        param($Path)
+        Skip-Ws
+        if ($state.Pos -ge $n) { throw 'unexpected end of JSON' }
+        $c = $Text[$state.Pos]
+        if ($c -eq '"') {
+            $start = $state.Pos
+            $value = Read-StringToken
+            $strings.Add(@{ Path = @($Path); Start = $start; End = $state.Pos; Value = $value })
+            return
+        }
+        if ($c -eq '{') { Read-Object -Path $Path; return }
+        if ($c -eq '[') { Read-Array -Path $Path; return }
+        $m = $rxNum.Match($Text, $state.Pos)
+        if ($m.Success) { $state.Pos = $state.Pos + $m.Length; return }
+        $m = $rxLit.Match($Text, $state.Pos)
+        if ($m.Success) { $state.Pos = $state.Pos + $m.Length; return }
+        throw 'unexpected character'
+    }
+
+    function Read-Object {
+        param($Path)
+        $open = $state.Pos
+        $state.Pos++
+        Skip-Ws
+        if ($state.Pos -lt $n -and $Text[$state.Pos] -eq '}') {
+            $state.Pos++
+            $containers.Add(@{ Path = @($Path); Open = $open; Close = $open + 1; Members = 0; LastSepAfter = 0; LastKeyStart = 0; LastKeyEnd = 0; LastValueStart = 0; LastValueEnd = 0 })
+            return
+        }
+        $count = 0
+        $lastSepAfter = $open + 1
+        $lastKeyStart = 0
+        $lastKeyEnd = 0
+        $lastValueStart = 0
+        $lastValueEnd = 0
+        while ($true) {
+            Skip-Ws
+            if ($state.Pos -ge $n -or $Text[$state.Pos] -ne '"') { throw 'property name expected' }
+            $lastKeyStart = $state.Pos
+            $name = Read-StringToken
+            $lastKeyEnd = $state.Pos
+            Skip-Ws
+            if ($state.Pos -ge $n -or $Text[$state.Pos] -ne ':') { throw "':' expected" }
+            $state.Pos++
+            Skip-Ws
+            $lastValueStart = $state.Pos
+            Read-Value -Path ($Path + @($name))
+            $count++
+            $lastValueEnd = $state.Pos
+            Skip-Ws
+            if ($state.Pos -ge $n) { throw 'unterminated object' }
+            if ($Text[$state.Pos] -eq ',') { $state.Pos++; $lastSepAfter = $state.Pos; continue }
+            if ($Text[$state.Pos] -eq '}') { $state.Pos++; break }
+            throw "',' or '}' expected"
+        }
+        $containers.Add(@{ Path = @($Path); Open = $open; Close = $state.Pos; Members = $count; LastSepAfter = $lastSepAfter; LastKeyStart = $lastKeyStart; LastKeyEnd = $lastKeyEnd; LastValueStart = $lastValueStart; LastValueEnd = $lastValueEnd })
+    }
+
+    function Read-Array {
+        param($Path)
+        $open = $state.Pos
+        $state.Pos++
+        Skip-Ws
+        if ($state.Pos -lt $n -and $Text[$state.Pos] -eq ']') {
+            $state.Pos++
+            $containers.Add(@{ Path = @($Path); Open = $open; Close = $open + 1; Members = 0; LastSepAfter = 0; LastKeyStart = 0; LastKeyEnd = 0; LastValueStart = 0; LastValueEnd = 0 })
+            return
+        }
+        $i = 0
+        while ($true) {
+            Read-Value -Path ($Path + @($i))
+            $i++
+            Skip-Ws
+            if ($state.Pos -ge $n) { throw 'unterminated array' }
+            if ($Text[$state.Pos] -eq ',') { $state.Pos++; continue }
+            if ($Text[$state.Pos] -eq ']') { $state.Pos++; break }
+            throw "',' or ']' expected"
+        }
+        $containers.Add(@{ Path = @($Path); Open = $open; Close = $state.Pos; Members = $i; LastSepAfter = 0; LastKeyStart = 0; LastKeyEnd = 0; LastValueStart = 0; LastValueEnd = 0 })
+    }
+
+    Read-Value -Path @()
+    Skip-Ws
+    if ($state.Pos -ne $n) { throw 'trailing content after the JSON value' }
+    return @{ Strings = $strings; Containers = $containers }
+}
+
+function Test-JsonPathEqual {
+    # Two JSON paths (arrays of segments) are the same path — case-SENSITIVE
+    # on names, exact on indexes.
+    param($Path, $Want)
+    $a = @($Path)
+    $b = @($Want)
+    if ($a.Count -ne $b.Count) { return $false }
+    for ($i = 0; $i -lt $a.Count; $i++) {
+        if ("$($a[$i])" -cne "$($b[$i])") { return $false }
+    }
+    return $true
+}
+
+function Find-JsonSpan {
+    # The string token, or the container, sitting at EXACTLY this path.
+    param($Layout, $Want)
+    foreach ($s in $Layout.Strings) {
+        if (Test-JsonPathEqual -Path $s.Path -Want $Want) { return $s }
+    }
+    foreach ($c in $Layout.Containers) {
+        if (Test-JsonPathEqual -Path $c.Path -Want $Want) { return $c }
+    }
+    return $null
+}
+
+function Get-CanonicalJson {
+    # One serialized form for one parsed document, whatever interpreter parsed
+    # it: parse, serialize, parse again, serialize. Two documents are equal in
+    # VALUE when their canonical forms are equal byte for byte.
+    param($Object)
+    try {
+        $once = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $Object -Depth 64)
+        return (ConvertTo-Json -InputObject $once -Depth 64)
+    } catch {
+        return $null
+    }
+}
+
+function Edit-ConfigForMinor {
+    <#
+        .SYNOPSIS
+        Repin ONE family's older minor, on ONE set of providers, everywhere
+        the config pins it — routing targets and profile role models — by
+        editing the file's TEXT in place.
+
+        .DESCRIPTION
+        Routing (per spelling, review #307): $Repins maps each requested
+        spelling of the family to its own new target. Within a spelling that
+        holds SEVERAL targets, only the members whose model id parses to
+        $Family move; the other families' members stay in place. A member moves
+        only when its family matches AND its provider prefix is in
+        $ProviderPrefixes (B1/B2), and it keeps its OWN prefix (a codex@
+        member keeps codex@). The new id is registered as its own spelling —
+        a client naming the current id resolves it.
+
+        Profiles (#1513): $ProfileRepins maps 'profiles.<name>.models.<role>'
+        to its new target, under the same family + prefix test.
+
+        Three guarantees, in order:
+          - the on-disk diff is limited to the targeted values: a string token
+            is replaced where it sits, a key is inserted where the routing
+            object ends — indentation, key order and every other byte survive;
+          - a backup is taken before the write, and a SECOND reader
+            (ConvertFrom-Json) checks that the edited text equals the intended
+            document and nothing else — a mismatch refuses, nothing is written;
+          - after the write the file is read back and compared character by
+            character; a difference restores the backup.
+
+        Returns @{ Status = 'applied' | 'no-diff' | 'refused'; Backup; Reason;
+        Touched (the key paths that moved); Registered (the new spelling) }.
+        No value of the config is ever printed or placed in $Reason — only key
+        paths and model ids.
+    #>
     param(
         [Parameter(Mandatory = $true)][string]$ConfigPath,
         [Parameter(Mandatory = $true)][string]$Family,
-        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Repins,      # spelling -> new target
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Repins,      # routing spelling -> new target
         [Parameter(Mandatory = $true)][string]$NewSpelling,                        # e.g. 'gpt-6.1-sol'
         [Parameter(Mandatory = $true)][string]$NewSpellingTarget,                  # target for the new entry
-        [Parameter(Mandatory = $true)][string[]]$ProviderPrefixes                  # e.g. @('cx@','codex@')
+        [Parameter(Mandatory = $true)][string[]]$ProviderPrefixes,                 # e.g. @('cx@','codex@')
+        [System.Collections.IDictionary]$ProfileRepins = @{}                       # profiles.<name>.models.<role> -> new target
     )
+    $touched = New-Object System.Collections.Generic.List[string]
+    $refused = {
+        param($why)
+        return @{ Status = 'refused'; Backup = ''; Reason = $why; Touched = @($touched); Registered = '' }
+    }
 
-    if (-not (Test-Path -LiteralPath $ConfigPath)) { return $null }
-    $raw = [System.IO.File]::ReadAllText($ConfigPath)
-    try { $config = $raw | ConvertFrom-Json } catch { return $null }
-    if ($null -eq $config.routing) { return $null }
+    if (-not (Test-Path -LiteralPath $ConfigPath)) { return (& $refused 'config file absent') }
+    $hasBom = $false
+    $raw = ''
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($ConfigPath)
+        if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $hasBom = $true }
+        $raw = [System.Text.Encoding]::UTF8.GetString($bytes)
+    } catch { return (& $refused 'config file unreadable') }
+    if ($hasBom) { $raw = $raw.Substring(1) }
+    try { $config = $raw | ConvertFrom-Json } catch { return (& $refused 'config unparseable') }
+    if ($null -eq $config -or $null -eq $config.PSObject.Properties['routing']) { return (& $refused 'no routing object') }
+    try { $layout = Get-JsonLayout -Text $raw } catch { return (& $refused 'config is not well-formed JSON for the text map') }
 
+    # $expected = the document AFTER the edit, computed in memory the way the
+    # watch always did. It is the reference the edited text is checked against.
+    try { $expected = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $config -Depth 64) }
+    catch { return (& $refused 'config does not round-trip under this interpreter') }
+
+    $edits = New-Object System.Collections.Generic.List[object]   # @{ Kind = 'replace' | 'insert'; Path; Old; New; Label }
     $changed = $false
+
+    # --- routing targets ------------------------------------------------------
     foreach ($sp in @($Repins.Keys)) {
-        if ($config.routing.PSObject.Properties.Name -notcontains $sp) { continue }
+        if ($expected.routing.PSObject.Properties.Name -notcontains $sp) { continue }
         $newModel = (([string]$Repins[$sp]) -split '@')[-1]   # model id, prefix-free
-        $vals = @($config.routing.$sp)
+        $isArray = ($expected.routing.PSObject.Properties[$sp].Value -is [System.Array])
+        $vals = @($expected.routing.$sp)
         for ($i = 0; $i -lt $vals.Count; $i++) {
             $member = [string]$vals[$i]
             $memberModel = ($member -split '@')[-1]
@@ -312,31 +591,151 @@ function Edit-RoutingForMinor {
             if ($null -ne $mv -and $mv.Family -eq $Family -and
                 ($ProviderPrefixes -contains $memberPrefix)) {
                 $want = $memberPrefix + $newModel
-                if ($member -ne $want) { $vals[$i] = $want; $changed = $true }
+                if ($member -ne $want) {
+                    $vals[$i] = $want
+                    $changed = $true
+                    # The shape on disk is preserved: an array stays an array
+                    # (one token moves), a scalar stays a scalar.
+                    $path = @('routing', $sp)
+                    $label = "routing.$sp"
+                    if ($isArray) { $path = @('routing', $sp, $i); $label = "routing.$sp[$i]" }
+                    $edits.Add(@{ Kind = 'replace'; Path = $path; Old = $member; New = $want; Label = $label })
+                    $touched.Add($label)
+                }
             }
         }
-        if ($vals.Count -eq 1) {
-            $config.routing.$sp = $vals[0]   # keep single-entry spellings scalar
-        } else {
-            $config.routing.$sp = $vals
+        if ($isArray) { $expected.routing.$sp = $vals } else { $expected.routing.$sp = $vals[0] }
+    }
+
+    # --- profile role models --------------------------------------------------
+    foreach ($key in @($ProfileRepins.Keys)) {
+        if (([string]$key) -notmatch '^profiles\.(.+)\.models\.([A-Za-z0-9_-]+)$') { continue }
+        $parts = @($Matches[1], $Matches[2])
+        $node = $expected.PSObject.Properties['profiles']
+        if ($null -eq $node) { continue }
+        $node = $node.Value.PSObject.Properties[$parts[0]]
+        if ($null -eq $node) { continue }
+        $node = $node.Value.PSObject.Properties['models']
+        if ($null -eq $node) { continue }
+        $node = $node.Value.PSObject.Properties[$parts[1]]
+        if ($null -eq $node -or $node.Value -is [System.Array]) { continue }
+        $cur = [string]$node.Value
+        $curModel = ($cur -split '@')[-1]
+        $curPrefix = ''
+        $at = $cur.IndexOf('@')
+        if ($at -gt 0) { $curPrefix = $cur.Substring(0, $at + 1) }
+        $mv = ConvertTo-ModelVersion -Id $curModel
+        if ($null -ne $mv -and $mv.Family -eq $Family -and ($ProviderPrefixes -contains $curPrefix)) {
+            $want = $curPrefix + (([string]$ProfileRepins[$key]) -split '@')[-1]
+            if ($cur -ne $want) {
+                $node.Value = $want
+                $changed = $true
+                $label = "profiles.$($parts[0]).models.$($parts[1])"
+                $edits.Add(@{ Kind = 'replace'; Path = @('profiles', $parts[0], 'models', $parts[1]); Old = $cur; New = $want; Label = $label })
+                $touched.Add($label)
+            }
         }
     }
-    if ($config.routing.PSObject.Properties.Name -contains $NewSpelling) {
-        if ((@($config.routing.$NewSpelling) -join '|') -ne $NewSpellingTarget) {
-            $config.routing.$NewSpelling = @($NewSpellingTarget)
+
+    # --- the new id gets its own routing key ----------------------------------
+    $registered = ''
+    $existing = $expected.routing.PSObject.Properties[$NewSpelling]
+    if ($null -ne $existing) {
+        # Already registered — possibly through ANOTHER provider that lists
+        # the same id: untouched as long as every target serves the new model.
+        $newModelOfTarget = ($NewSpellingTarget -split '@')[-1]
+        $holdsNewModel = $true
+        foreach ($t in @($existing.Value)) {
+            if ((([string]$t -split '@')[-1]) -cne $newModelOfTarget) { $holdsNewModel = $false }
+        }
+        if (-not $holdsNewModel) {
+            $expected.routing.$NewSpelling = $NewSpellingTarget
             $changed = $true
+            $registered = $NewSpelling
+            $edits.Add(@{ Kind = 'replace-whole'; Path = @('routing', $NewSpelling); Old = (@($existing.Value) -join '|'); New = $NewSpellingTarget; Label = "routing.$NewSpelling" })
+            $touched.Add("routing.$NewSpelling")
         }
     } else {
-        $config.routing | Add-Member -MemberType NoteProperty -Name $NewSpelling -Value @($NewSpellingTarget)
+        $expected.routing | Add-Member -MemberType NoteProperty -Name $NewSpelling -Value $NewSpellingTarget
         $changed = $true
+        $registered = $NewSpelling
+        $edits.Add(@{ Kind = 'insert'; Path = @('routing', $NewSpelling); Old = ''; New = $NewSpellingTarget; Label = "routing.$NewSpelling" })
+        $touched.Add("routing.$NewSpelling")
     }
-    if (-not $changed) { return $null }
+    if (-not $changed) { return @{ Status = 'no-diff'; Backup = ''; Reason = ''; Touched = @($touched); Registered = '' } }
 
-    $backup = "$ConfigPath.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
-    Copy-Item -LiteralPath $ConfigPath -Destination $backup -Force
-    $out = $config | ConvertTo-Json -Depth 64
-    [System.IO.File]::WriteAllText($ConfigPath, $out, (New-Object System.Text.UTF8Encoding($false)))
-    return $backup
+    # --- place the edits on the text ------------------------------------------
+    $pieces = New-Object System.Collections.Generic.List[object]   # @{ At; End (-1 = pure insertion); Text }
+    $newText = $null
+    try {
+        foreach ($e in $edits) {
+            if ($e.Kind -eq 'insert') {
+                # Appended as the LAST member of the routing object, on the
+                # layout of the member before it (same indent, same ':').
+                $obj = Find-JsonSpan -Layout $layout -Want @('routing')
+                if ($null -eq $obj -or -not $obj.Contains('Open')) { throw 'no routing object in the text' }
+                $keyLiteral = ConvertTo-JsonStringLiteral -Value $NewSpelling
+                $valueLiteral = ConvertTo-JsonStringLiteral -Value $NewSpellingTarget
+                if ($obj.Members -gt 0) {
+                    $lead = $raw.Substring($obj.LastSepAfter, $obj.LastKeyStart - $obj.LastSepAfter)
+                    $sep = $raw.Substring($obj.LastKeyEnd, $obj.LastValueStart - $obj.LastKeyEnd)
+                    $pieces.Add(@{ At = $obj.LastValueEnd; End = -1; Text = (',' + $lead + $keyLiteral + $sep + $valueLiteral) })
+                } else {
+                    $pieces.Add(@{ At = ($obj.Open + 1); End = -1; Text = ($keyLiteral + ': ' + $valueLiteral) })
+                }
+                continue
+            }
+            $span = Find-JsonSpan -Layout $layout -Want $e.Path
+            if ($e.Kind -eq 'replace-whole') {
+                # The whole value (a string, an array or an object) gives way
+                # to the single target.
+                if ($null -eq $span) { throw "no value at $($e.Label)" }
+                if ($span.Contains('Start')) { $pieces.Add(@{ At = $span.Start; End = $span.End; Text = (ConvertTo-JsonStringLiteral -Value $e.New) }) }
+                else { $pieces.Add(@{ At = $span.Open; End = $span.Close; Text = (ConvertTo-JsonStringLiteral -Value $e.New) }) }
+                continue
+            }
+            if ($null -eq $span -or -not $span.Contains('Start')) { throw "no string value at $($e.Label)" }
+            if ($span.Value -cne $e.Old) { throw "the value at $($e.Label) is no longer the one the decision saw" }
+            $pieces.Add(@{ At = $span.Start; End = $span.End; Text = (ConvertTo-JsonStringLiteral -Value $e.New) })
+        }
+        # From the end of the file backwards: the offsets before an edit stay valid.
+        $ordered = @($pieces | Sort-Object -Property @{ Expression = { $_.At } }, @{ Expression = { $_.End } } -Descending)
+        $text = $raw
+        foreach ($p in $ordered) {
+            if ($p.End -lt 0) { $text = $text.Substring(0, $p.At) + $p.Text + $text.Substring($p.At) }
+            else { $text = $text.Substring(0, $p.At) + $p.Text + $text.Substring($p.End) }
+        }
+        $newText = $text
+    } catch { return (& $refused "the text edit could not be placed: $($_.Exception.Message)") }
+
+    # --- check 1: the edited text IS the intended document, and nothing else ---
+    try { $parsed = $newText | ConvertFrom-Json } catch { return (& $refused 'the edited text does not parse — nothing written') }
+    $canonText = Get-CanonicalJson -Object $parsed
+    $canonExpected = Get-CanonicalJson -Object $expected
+    if ($null -eq $canonText -or $null -eq $canonExpected -or $canonText -cne $canonExpected) {
+        return (& $refused 'round-trip check failed before the write: a non-targeted value would differ — nothing written')
+    }
+
+    # --- backup, write, check 2: what is on disk is what was meant ------------
+    # Two families can be repinned in ONE tick, within the same second: a
+    # name stamped to the second was overwritten by the second family's
+    # backup and the PRE-RUN file was lost (measured in the sandbox run —
+    # the common case on the first run after arming, when several families
+    # are behind at once). Milliseconds, then a suffix while the name is
+    # taken; an existing backup is never overwritten (no -Force).
+    $backupBase = "$ConfigPath.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss-fff')"
+    $backup = $backupBase
+    $taken = 0
+    while (Test-Path -LiteralPath $backup) { $taken++; $backup = "$backupBase-$taken" }
+    try { Copy-Item -LiteralPath $ConfigPath -Destination $backup } catch { return (& $refused 'backup could not be written — nothing written') }
+    [System.IO.File]::WriteAllText($ConfigPath, $newText, (New-Object System.Text.UTF8Encoding($hasBom)))
+    $back = ''
+    try { $back = [System.IO.File]::ReadAllText($ConfigPath) } catch { $back = '' }
+    if ($back -cne $newText) {
+        try { Copy-Item -LiteralPath $backup -Destination $ConfigPath -Force } catch {}
+        return (& $refused 'the written file did not read back identical — restored from the backup')
+    }
+    return @{ Status = 'applied'; Backup = $backup; Reason = ''; Touched = @($touched); Registered = $registered }
 }
 
 # --- Events & state ---------------------------------------------------------
@@ -348,10 +747,17 @@ function Write-VersionEvent {
     # `provider` (#665 r1) is part of the fact's identity for the per-provider
     # report-only kinds: the same transition on two providers is TWO facts.
     # Family-grouped sites (Codex major-ask) leave it ''.
+    #
+    # Kinds written since #1513: minor-applied (a repin was written),
+    # major-available and still-behind (facts that stay true until someone
+    # acts — re-emitted at most once a day each, see Test-VersionEventEmitted
+    # -SinceUtc) and summary (one per tick). `major-ask` and `probe-fail` are
+    # no longer written; they stay accepted so the lines already in the log
+    # remain readable facts.
     param(
         [Parameter(Mandatory = $true)][string]$EventsPath,
-        [Parameter(Mandatory = $true)][ValidateSet('minor-applied', 'major-ask', 'role-alias-ask', 'probe-fail', 'error', 'info')][string]$Kind,
-        [Parameter(Mandatory = $true)][string]$Family,
+        [Parameter(Mandatory = $true)][ValidateSet('minor-applied', 'major-ask', 'major-available', 'still-behind', 'role-alias-ask', 'probe-fail', 'error', 'info', 'summary')][string]$Kind,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Family,
         [string]$From = '',
         [string]$To = '',
         [string]$Provider = '',
@@ -383,14 +789,25 @@ function Test-VersionEventEmitted {
     # Legacy lines written before the field existed read as provider '' via the
     # guarded property access — a missing property must not throw under
     # Set-StrictMode, and a legacy fact stays a fact.
+    #
+    # -SinceUtc (#1513): an UNRESOLVED fact is re-reported at a bounded
+    # cadence, not once forever. With a cutoff, only a matching event written
+    # at or after it counts — the runner passes "24 h ago" for the facts that
+    # stay true until someone acts (a major, an entry still behind). A line
+    # whose ts cannot be read is an old fact: it never counts as fresh.
     param(
         [Parameter(Mandatory = $true)][string]$EventsPath,
         [Parameter(Mandatory = $true)][string]$Kind,
         [Parameter(Mandatory = $true)][string]$Family,
         [string]$From = '',
         [string]$To = '',
-        [string]$Provider = ''
+        [string]$Provider = '',
+        $SinceUtc = $null
     )
+    $since = $null
+    if ($null -ne $SinceUtc) {
+        try { $since = [datetimeoffset]$SinceUtc } catch { $since = $null }
+    }
     if (-not (Test-Path -LiteralPath $EventsPath)) { return $false }
     foreach ($line in @([System.IO.File]::ReadAllLines($EventsPath))) {
         $t = $line.Trim()
@@ -401,6 +818,13 @@ function Test-VersionEventEmitted {
         $prop = $evt.PSObject.Properties['provider']
         if ($null -ne $prop) { $evtProvider = "$($prop.Value)" }
         if ("$($evt.kind)" -eq $Kind -and "$($evt.family)" -eq $Family -and "$($evt.from)" -eq $From -and "$($evt.to)" -eq $To -and $evtProvider -eq $Provider) {
+            if ($null -ne $since) {
+                $tsProp = $evt.PSObject.Properties['ts']
+                if ($null -eq $tsProp) { continue }
+                $written = [datetimeoffset]::MinValue
+                try { $written = [datetimeoffset]::Parse([string]$tsProp.Value, [System.Globalization.CultureInfo]::InvariantCulture) } catch { continue }
+                if ($written -lt $since) { continue }
+            }
             return $true
         }
     }
@@ -690,6 +1114,11 @@ function ConvertFrom-FailoverCascadeEnv {
     # something outside the four roles is `unknown-role #k` (the operator meant
     # a delegation — the most confusable mistake), anything else
     # `unnamed-step #k`.
+    #
+    # #1513: each `provider@model` step is also returned as DATA (`Models`):
+    # its position, its provider prefix, its model id without the concurrency
+    # limit, so Compare-CascadeStepsToListings can name the exact step to
+    # change. A value that does not parse is still never echoed.
     param($Values)   # role -> raw cascade value (the caller read the env)
     $roles = @('fable', 'opus', 'sonnet', 'haiku')
     $out = @()
@@ -707,6 +1136,7 @@ function ConvertFrom-FailoverCascadeEnv {
         $prefixes = @()
         $delegations = @()
         $unparsed = 0
+        $models = @()
         $k = 0
         foreach ($piece in ($raw -split '>')) {
             $t = $piece.Trim()
@@ -734,8 +1164,19 @@ function ConvertFrom-FailoverCascadeEnv {
             }
             if ($t -match '^(?<p>[A-Za-z0-9._-]+)@(?<m>[A-Za-z0-9._:/-]+)$') {
                 $p = $Matches['p'] + '@'
-                $steps += ("{0}{1}{2}" -f $p, $Matches['m'], $class)
+                $model = $Matches['m']
+                $steps += ("{0}{1}{2}" -f $p, $model, $class)
                 $prefixes += $p
+                # A trailing `:<n>` is the concurrency limit, not part of the
+                # id; the class (`!own`) is kept, so a suggested step is the
+                # exact one to write.
+                $bare = $model
+                $concurrency = ''
+                if ($model -match '^(?<m>.+):(?<n>[0-9]+)$') {
+                    $bare = $Matches['m']
+                    $concurrency = ':' + $Matches['n']
+                }
+                $models += , @{ Index = $k; Prefix = $p; Model = $bare; Concurrency = $concurrency; Class = $class }
                 continue
             }
             if ($t -match '^[A-Za-z0-9._:/-]+$') {
@@ -752,6 +1193,7 @@ function ConvertFrom-FailoverCascadeEnv {
             Prefixes    = @($prefixes | Select-Object -Unique)
             Delegations = @($delegations | Select-Object -Unique)
             Unparsed    = $unparsed
+            Models      = @($models)
         }
     }
     return $out
@@ -816,6 +1258,51 @@ function Format-CascadeCoverageLine {
         if ($AutoEnv.Trim() -match '^(1|true|yes|on)$') { $rendered += ' (auto=on)' } else { $rendered += ' (auto=off)' }
     }
     return $rendered
+}
+
+function Compare-CascadeStepsToListings {
+    # Which cascade env steps pin an id that the provider they call lists a
+    # newer version of. REPORT-ONLY by construction: this function returns
+    # rows and edits nothing — a cascade step lives in the container's env and
+    # needs a drained recreate, an operator act (#1513 AC 4). Each row names
+    # the EXACT step to write instead.
+    #   @{ Role; Index; Step (as declared, class included); Suggested;
+    #      Family; CurrentId; LatestId; Provider; Action = 'minor' | 'major' }
+    # A step is judged only against the listing of ITS OWN provider, and only
+    # when that provider was probed: an unprobed one is a blind spot — named
+    # as such in the summary, never read as "up to date".
+    param($Cascades, $Outcomes)
+    $rows = @()
+    $listings = @{}
+    foreach ($o in @($Outcomes)) {
+        if ($null -ne $o -and $o.Status -eq 'probed') { $listings[$o.Prefix] = @($o.Ids) }
+    }
+    foreach ($c in @($Cascades)) {
+        if ($null -eq $c -or -not ($c -is [System.Collections.IDictionary]) -or -not $c.Contains('Models')) { continue }
+        foreach ($m in @($c.Models)) {
+            if (-not $listings.ContainsKey($m.Prefix)) { continue }
+            $v = ConvertTo-ModelVersion -Id $m.Model
+            if ($null -eq $v) { continue }
+            $latest = Get-LatestFamilyVersion -Family $v.Family -AvailableIds $listings[$m.Prefix]
+            if ($null -eq $latest) { continue }
+            $action = 'current'
+            if ($latest.Major -gt $v.Major) { $action = 'major' }
+            elseif ($latest.Major -eq $v.Major -and $latest.Minor -gt $v.Minor) { $action = 'minor' }
+            if ($action -eq 'current') { continue }
+            $rows += @{
+                Role      = $c.Role
+                Index     = $m.Index
+                Action    = $action
+                Family    = $v.Family
+                Step      = $m.Prefix + $m.Model + $m.Concurrency + $m.Class
+                Suggested = $m.Prefix + $latest.Id + $m.Concurrency + $m.Class
+                CurrentId = $m.Model
+                LatestId  = $latest.Id
+                Provider  = $m.Prefix
+            }
+        }
+    }
+    return $rows
 }
 
 # --- Provider probe layer (#635 AC 2) ---------------------------------------
@@ -1006,6 +1493,8 @@ function Get-ProviderProbeTargets {
                     ExtraHeaders = $null
                     Source       = $source
                     Reason       = ''
+                    ChatUrl      = (Get-ChatProbeUrl -BaseUrl $builtin.BaseUrl -ApiPath $builtin.ApiPath)
+                    Wire         = (Get-ProbeWire -ApiPath $builtin.ApiPath)
                 }
                 continue
             }
@@ -1040,6 +1529,7 @@ function Get-ProviderProbeTargets {
         # buildProviderDefinition — neither shape exists on the hub today; if
         # one appears, align the probe with the TRANSPORT, not the config.
         $wire = ''
+        $isSimple = ($null -ne $entry.PSObject.Properties['format'])
         if ($entry.PSObject.Properties['format']) { $wire = [string]$entry.format }
         elseif ($entry.PSObject.Properties['transport']) { $wire = [string]$entry.transport }
         $authScheme = ''
@@ -1074,6 +1564,8 @@ function Get-ProviderProbeTargets {
             ExtraHeaders = $extraHeaders
             Source       = $source
             Reason       = ''
+            ChatUrl      = (Get-ChatProbeUrl -BaseUrl $baseUrl -ApiPath $apiPath -Simple:$isSimple)
+            Wire         = (Get-ProbeWire -Transport $wire -ApiPath $apiPath)
         }
     }
     return $targets
@@ -1177,38 +1669,14 @@ function Invoke-ProviderCatalogProbe {
             continue
         }
 
-        $key = ''
-        if (-not [string]::IsNullOrEmpty($t.KeyInline)) { $key = $t.KeyInline }
-        else {
-            # #892 — a surface may declare ALIASES (gc@ answers to
-            # GLM_CODING_API_KEY or ZAI_CODING_API_KEY). Try them in order and
-            # keep the first that resolves; a name absent from the config is
-            # not an error, the next one may be the one this seat holds.
-            $keyNames = @()
-            if (-not [string]::IsNullOrEmpty($t.KeyName)) { $keyNames += $t.KeyName }
-            $declared = $null
-            if ($t -is [System.Collections.IDictionary]) {
-                if ($t.Contains('KeyNames')) { $declared = $t['KeyNames'] }
-            } else {
-                $kp = $t.PSObject.Properties['KeyNames']
-                if ($null -ne $kp) { $declared = $kp.Value }
+        $cred = Get-ProbeCredential -Target $t -ApiKeys $ApiKeys -EnvLookup $EnvLookup
+        $key = $cred.Key
+        if ([string]::IsNullOrEmpty($key) -and -not [string]::IsNullOrEmpty($cred.Missing)) {
+            $outcomes += @{
+                Prefix = $t.Prefix; Status = 'not probed'; Ids = @(); Kind = $t.Kind
+                Reason = $cred.Missing
             }
-            foreach ($n in @($declared)) {
-                $s = [string]$n
-                if (-not [string]::IsNullOrWhiteSpace($s) -and $keyNames -notcontains $s) { $keyNames += $s }
-            }
-            foreach ($n in $keyNames) {
-                if ($null -ne $ApiKeys) { $key = Get-ApiKeyValue -ApiKeys $ApiKeys -Name $n }
-                if ([string]::IsNullOrEmpty($key) -and $null -ne $EnvLookup) { $key = [string](& $EnvLookup $n) }
-                if (-not [string]::IsNullOrEmpty($key)) { break }
-            }
-            if ([string]::IsNullOrEmpty($key) -and $keyNames.Count -gt 0) {
-                $outcomes += @{
-                    Prefix = $t.Prefix; Status = 'not probed'; Ids = @(); Kind = $t.Kind
-                    Reason = "no credential ($($keyNames -join ' / ') is neither in config.apiKeys nor in the environment)"
-                }
-                continue
-            }
+            continue
         }
 
         try {
@@ -1291,6 +1759,219 @@ function Invoke-ProviderCatalogProbe {
     return $outcomes
 }
 
+function Get-Field {
+    # One named field of a hashtable or an object, or $null — the shape-safe
+    # read under Set-StrictMode for values a fixture may legitimately lack.
+    param($Object, [Parameter(Mandatory = $true)][string]$Name)
+    if ($null -eq $Object) { return $null }
+    if ($Object -is [System.Collections.IDictionary]) {
+        if ($Object.Contains($Name)) { return $Object[$Name] }
+        return $null
+    }
+    $p = $Object.PSObject.Properties[$Name]
+    if ($null -ne $p) { return $p.Value }
+    return $null
+}
+
+function Get-ProbeCredential {
+    # The credential a probe target authenticates with: the literal the
+    # endpoint carries, or the first of its key NAMES that resolves (config
+    # .apiKeys, then the environment). NEVER logged — only returned. $Missing
+    # is the refusal reason when a declared name resolves nowhere; a surface
+    # that declares no name is probed unauthenticated, as it always was.
+    # One resolver for the catalogue probe and the acceptance probe (#1513).
+    param($Target, $ApiKeys, [scriptblock]$EnvLookup = $null)
+    $out = @{ Key = ''; Missing = '' }
+    $inline = [string](Get-Field -Object $Target -Name 'KeyInline')
+    if (-not [string]::IsNullOrEmpty($inline)) { $out.Key = $inline; return $out }
+
+    $keyNames = @()
+    foreach ($n in @((Get-Field -Object $Target -Name 'KeyName'), (Get-Field -Object $Target -Name 'KeyNames'))) {
+        foreach ($one in @($n)) {
+            $s = [string]$one
+            if (-not [string]::IsNullOrWhiteSpace($s) -and $keyNames -notcontains $s) { $keyNames += $s }
+        }
+    }
+    foreach ($n in $keyNames) {
+        $key = ''
+        if ($null -ne $ApiKeys) { $key = Get-ApiKeyValue -ApiKeys $ApiKeys -Name $n }
+        if ([string]::IsNullOrEmpty($key) -and $null -ne $EnvLookup) { $key = [string](& $EnvLookup $n) }
+        if (-not [string]::IsNullOrEmpty($key)) { $out.Key = $key; return $out }
+    }
+    if ($keyNames.Count -gt 0) {
+        $out.Missing = "no credential ($($keyNames -join ' / ') is neither in config.apiKeys nor in the environment)"
+    }
+    return $out
+}
+
+function Get-ChatProbeUrl {
+    # Where ONE completion goes — the URL the proxy itself sends to, read the
+    # way custom-endpoints-loader.ts builds it: a SIMPLE endpoint is
+    # `<url>/chat/completions`; a complex one carries its own `apiPath`
+    # (`/v1/chat/completions` when it declares none); a builtin carries the
+    # apiPath of the authored table. Never a guess beyond those three.
+    param([string]$BaseUrl, [string]$ApiPath, [switch]$Simple)
+    if ([string]::IsNullOrWhiteSpace($BaseUrl)) { return '' }
+    $base = $BaseUrl.TrimEnd('/')
+    if ($Simple) { return $base + '/chat/completions' }
+    if (-not [string]::IsNullOrWhiteSpace($ApiPath)) {
+        $path = $ApiPath.Trim()
+        if (-not $path.StartsWith('/')) { $path = '/' + $path }
+        return $base + $path
+    }
+    return $base + '/v1/chat/completions'
+}
+
+function Get-ProbeWire {
+    # The request shape a provider takes: 'anthropic' (`/v1/messages`) or
+    # 'openai' (`/chat/completions`). Declared by the transport/format, or by
+    # a chat path that ends in /messages.
+    param([string]$Transport = '', [string]$ApiPath = '')
+    if ($Transport -eq 'anthropic') { return 'anthropic' }
+    if (-not [string]::IsNullOrWhiteSpace($ApiPath) -and $ApiPath.TrimEnd('/').EndsWith('/messages')) { return 'anthropic' }
+    return 'openai'
+}
+
+function Get-AcceptanceProbeRequest {
+    # The SMALLEST request that proves an id serves on its own wire (pure, so
+    # the suite pins it off the wire): 16 output tokens at most, no thinking
+    # control — a control one provider rejects (M3.1-Flash refuses
+    # `thinking.type: disabled` with 400/2013) would read as "not serving".
+    # Headers are the transport's own (Get-ProbeHeaders): the auth scheme and
+    # the endpoint's extra headers.
+    param(
+        $Target,
+        [Parameter(Mandatory = $true)][string]$Key,
+        [Parameter(Mandatory = $true)][string]$Id,
+        [string]$Wire = 'openai',
+        [int]$MaxTokens = 16
+    )
+    $headers = Get-ProbeHeaders -Key $Key -AuthScheme ([string](Get-Field -Object $Target -Name 'AuthScheme')) -ExtraHeaders (Get-Field -Object $Target -Name 'ExtraHeaders')
+    $headers['Content-Type'] = 'application/json'
+    $prompt = 'Reply with exactly: ok'
+    if ($Wire -eq 'anthropic') {
+        $headers['anthropic-version'] = '2023-06-01'
+        $body = @{ model = $Id; max_tokens = $MaxTokens; messages = @(@{ role = 'user'; content = $prompt }) } | ConvertTo-Json -Depth 8 -Compress
+    } else {
+        $body = @{ model = $Id; messages = @(@{ role = 'user'; content = $prompt }); max_tokens = $MaxTokens; stream = $false } | ConvertTo-Json -Depth 8 -Compress
+    }
+    return @{ Url = ([string](Get-Field -Object $Target -Name 'ChatUrl')); Headers = $headers; Body = $body; Wire = $Wire }
+}
+
+function Test-ChatProbeAccepted {
+    # Acceptance for a NEW id on a provider's own wire (#1513) — the sibling
+    # of Test-ProbeAccepted (Codex). A 200 alone is not acceptance: the body
+    # must be a COMPLETED answer of that wire — a non-empty `choices` array on
+    # the OpenAI wire, a `message` carrying a `content` array on the Anthropic
+    # one. A 200 whose body is an error object is refused (#65 class).
+    param(
+        [Parameter(Mandatory = $true)][int]$StatusCode,
+        [AllowEmptyString()][string]$Content = '',
+        [string]$Wire = 'openai'
+    )
+    if ($StatusCode -ne 200) { return $false }
+    if ([string]::IsNullOrWhiteSpace($Content)) { return $false }
+    try { $parsed = $Content | ConvertFrom-Json } catch { return $false }
+    if ($null -eq $parsed) { return $false }
+    if ($null -ne $parsed.PSObject.Properties['error']) { return $false }
+    if ($Wire -eq 'anthropic') {
+        if ("$($parsed.type)" -ne 'message') { return $false }
+        # NOT `$content`: that is the PARAMETER (a [string]) — assigning a
+        # PSPropertyInfo to it converts the object ToString() and the next
+        # `.Value` read throws PropertyNotFound (caught only because the
+        # module runs with Continue), so the acceptance silently passed on
+        # shape drift. Found by the suite; name it for what it is.
+        $contentProp = $parsed.PSObject.Properties['content']
+        if ($null -eq $contentProp -or $contentProp.Value -isnot [System.Array]) { return $false }
+        return $true
+    }
+    $choices = $parsed.PSObject.Properties['choices']
+    if ($null -eq $choices -or $choices.Value -isnot [System.Array]) { return $false }
+    return (@($choices.Value).Count -gt 0)
+}
+
+function Get-FailedHttpStatus {
+    # What an Invoke-WebRequest failure carries: the HTTP status and the body
+    # when the interpreter exposes them (5.1 HttpWebResponse.GetResponseStream,
+    # pwsh 7 HttpResponseMessage.Content) — so a 4xx naming the model is read.
+    # A plain transport failure (timeout, DNS) yields @{ Status = 0 }.
+    param($ErrorRecord)
+    $out = @{ Status = 0; Content = '' }
+    $r = $null
+    if ($null -ne $ErrorRecord -and $null -ne $ErrorRecord.Exception) {
+        $responseProp = $ErrorRecord.Exception.PSObject.Properties['Response']
+        if ($null -ne $responseProp -and $null -ne $responseProp.Value) { $r = $responseProp.Value }
+    }
+    if ($null -eq $r) { return $out }
+    try { $out.Status = [int]$r.StatusCode } catch {}
+    try {
+        if ($null -ne $r.PSObject.Methods['GetResponseStream']) {
+            $sr = New-Object System.IO.StreamReader($r.GetResponseStream())
+            $out.Content = $sr.ReadToEnd()
+        } elseif ($null -ne $r.PSObject.Properties['Content'] -and $null -ne $r.Content) {
+            $out.Content = $r.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        }
+    } catch {}
+    return $out
+}
+
+function Invoke-ProbeHttpPost {
+    # Default transport of the acceptance probe. Separated so the suite can
+    # inject a fake and stay off the wire (production: 5.1, hence
+    # -UseBasicParsing). Throws on any non-2xx — the caller reads the status
+    # from the failure.
+    param(
+        [string]$Url,
+        $Headers,
+        [string]$Body,
+        [int]$TimeoutSec = 30
+    )
+    $resp = Invoke-WebRequest -Uri $Url -Headers $Headers -Method Post -ContentType 'application/json' -Body $Body -TimeoutSec $TimeoutSec -UseBasicParsing
+    return @{ Status = [int]$resp.StatusCode; Body = [string]$resp.Content }
+}
+
+function Invoke-AcceptanceProbe {
+    # One acceptance completion for ONE id on ONE provider's own wire (#1513).
+    # Never throws: a failed probe is @{ StatusCode = 0 }, which no
+    # acceptance predicate accepts — listed but not serving is never repinned.
+    #   @{ StatusCode; Content; Sent; Reason }
+    # Sent = $false: nothing went out (no chat surface, or no credential —
+    # Reason says which, by NAME).
+    param(
+        $Target,
+        [Parameter(Mandatory = $true)][string]$Id,
+        $ApiKeys,
+        [scriptblock]$EnvLookup = $null,
+        [scriptblock]$Fetcher = $null,
+        [int]$TimeoutSec = 30
+    )
+    $probe = @{ StatusCode = 0; Content = ''; Sent = $false; Reason = '' }
+    $url = [string](Get-Field -Object $Target -Name 'ChatUrl')
+    if ([string]::IsNullOrWhiteSpace($url)) { $probe.Reason = 'no chat surface declared'; return $probe }
+    $cred = Get-ProbeCredential -Target $Target -ApiKeys $ApiKeys -EnvLookup $EnvLookup
+    if ([string]::IsNullOrEmpty($cred.Key) -and -not [string]::IsNullOrEmpty($cred.Missing)) {
+        $probe.Reason = $cred.Missing
+        return $probe
+    }
+    $req = Get-AcceptanceProbeRequest -Target $Target -Key $cred.Key -Id $Id -Wire ([string](Get-Field -Object $Target -Name 'Wire'))
+    if ($null -eq $Fetcher) {
+        $Fetcher = { param($u, $h, $b, $t) Invoke-ProbeHttpPost -Url $u -Headers $h -Body $b -TimeoutSec $t }
+    }
+    try {
+        $r = & $Fetcher $req.Url $req.Headers $req.Body $TimeoutSec
+        $probe.Sent = $true
+        $probe.StatusCode = [int](Get-Field -Object $r -Name 'Status')
+        $probe.Content = [string](Get-Field -Object $r -Name 'Body')
+    } catch {
+        $probe.Sent = $true
+        $f = Get-FailedHttpStatus -ErrorRecord $_
+        $probe.StatusCode = [int]$f.Status
+        $probe.Content = [string]$f.Content
+        if ($f.Status -eq 0) { $probe.Reason = "request failed: $($_.Exception.Message)" }
+    }
+    return $probe
+}
+
 function Format-ProviderProbeLine {
     # The run-log line (#635 AC 2). Contract is on the TEXT: every prefix is
     # accounted for, a failure names its reason in the refusal vocabulary, and
@@ -1308,29 +1989,140 @@ function Format-ProviderProbeLine {
             $probed.Count, $all.Count, $idCount, $tail)
 }
 
+function Get-ProfileEntriesRouting {
+    # The profile role models (`profiles.<name>.models.<role>` -> a full
+    # model spec) as a routing-shaped object, so the SAME per-entry diff
+    # judges them (#1513). Key: 'profiles.<name>.models.<role>' — the key
+    # Edit-ConfigForMinor takes. $null when the config declares none.
+    param($Profiles)
+    $out = $null
+    if ($null -eq $Profiles) { return $null }
+    $pairs = @()   # @( name, role, value )
+    if ($Profiles -is [System.Collections.IDictionary]) {
+        foreach ($name in @($Profiles.Keys)) {
+            $models = Get-Field -Object $Profiles[$name] -Name 'models'
+            if ($null -eq $models) { continue }
+            if ($models -is [System.Collections.IDictionary]) {
+                foreach ($role in @($models.Keys)) { $pairs += , @($name, $role, $models[$role]) }
+            } else {
+                foreach ($r in @($models.PSObject.Properties)) { $pairs += , @($name, $r.Name, $r.Value) }
+            }
+        }
+    } else {
+        foreach ($p in @($Profiles.PSObject.Properties)) {
+            if ($null -eq $p.Value) { continue }
+            $models = Get-Field -Object $p.Value -Name 'models'
+            if ($null -eq $models) { continue }
+            foreach ($r in @($models.PSObject.Properties)) { $pairs += , @($p.Name, $r.Name, $r.Value) }
+        }
+    }
+    foreach ($trip in $pairs) {
+        if ($null -eq $trip[2]) { continue }
+        if ($null -eq $out) { $out = New-Object pscustomobject }
+        $out | Add-Member -MemberType NoteProperty -Name ("profiles.{0}.models.{1}" -f $trip[0], $trip[1]) -Value $trip[2]
+    }
+    return $out
+}
+
 function Compare-ProbedProviderToFamilies {
     # Decisions from a set of probe outcomes, each provider judged against ITS
     # OWN catalogue only. This is where "an id probed on one backend is never
     # written under another" stops being a rule and becomes impossible: the
     # only ids handed to the diff are the ones that provider just listed, and
     # the diff itself drops members whose prefix differs (`Eligible`).
-    param($Routing, $Outcomes)
+    #
+    # Two surfaces since #1513: the routing targets AND the profile role
+    # models (-Profiles), each decision carrying `Surface` = 'routing' |
+    # 'profile'. A bare profile value (no provider to bind to) is report-only
+    # like a bare routing member: never eligible, never edited.
+    param($Routing, $Outcomes, $Profiles = $null)
     $decisions = @()
+    $profileRouting = Get-ProfileEntriesRouting -Profiles $Profiles
     foreach ($o in @($Outcomes)) {
-        if ($o.Status -ne 'probed') { continue }
+        if ($null -eq $o -or $o.Status -ne 'probed') { continue }
         $ids = @($o.Ids)
         if ($ids.Count -eq 0) { continue }
         $d = Compare-RoutingToFamilies -Routing $Routing -AvailableIds $ids -WatchedProviders @($o.Prefix)
-        $decisions += @($d | Where-Object { $_.Eligible })
+        foreach ($x in @($d | Where-Object { $_.Eligible })) {
+            $x['Surface'] = 'routing'
+            $decisions += $x
+        }
+        if ($null -ne $profileRouting) {
+            $pd = Compare-RoutingToFamilies -Routing $profileRouting -AvailableIds $ids -WatchedProviders @($o.Prefix)
+            foreach ($x in @($pd | Where-Object { $_.Eligible })) {
+                $x['Surface'] = 'profile'
+                $decisions += $x
+            }
+        }
     }
     return $decisions
 }
 
+function Get-PinnedEntries {
+    # Every place the config PINS a model id — the routing targets and the
+    # profile role models — flattened: @{ Surface; Spelling; Target }, one
+    # row per value.
+    param($Routing, $Profiles = $null)
+    $rows = @()
+    foreach ($pair in @(@('routing', $Routing), @('profile', (Get-ProfileEntriesRouting -Profiles $Profiles)))) {
+        if ($null -eq $pair[1]) { continue }
+        foreach ($prop in @($pair[1].PSObject.Properties)) {
+            foreach ($target in @($prop.Value)) {
+                if ($null -eq $target -or [string]::IsNullOrWhiteSpace([string]$target)) { continue }
+                $rows += @{ Surface = $pair[0]; Spelling = $prop.Name; Target = [string]$target }
+            }
+        }
+    }
+    return $rows
+}
+
+function Get-GenerationMajorAsks {
+    # A MAJOR of the PARENT family is news for an entry pinned on one of the
+    # previous major's tiers (#1513): `MiniMax-M4` is listed and the config
+    # pins `MiniMax-M3.1-Flash`. Not the same family — the minor rule would
+    # never see it — so it gets its own row, and it is a major: reported,
+    # never applied.
+    #   @{ Family (the entry's own); Parent; Spelling; Surface; CurrentId;
+    #      Provider; LatestId }
+    # An entry whose OWN family already has a newer major is left out: the
+    # ordinary major decision asks for it. Judged against ONE provider's
+    # listing, for that provider's entries only — an id listed by backend A
+    # is never news for an entry served by backend B.
+    param(
+        $Routing,
+        [AllowEmptyCollection()][string[]]$AvailableIds = @(),
+        [string[]]$WatchedProviders = @('cx@', 'codex@'),
+        $Profiles = $null
+    )
+    $rows = @()
+    $latestByFamily = @{}
+    foreach ($e in (Get-PinnedEntries -Routing $Routing -Profiles $Profiles)) {
+        $prefix = ''
+        $at = $e.Target.IndexOf('@')
+        if ($at -gt 0) { $prefix = $e.Target.Substring(0, $at + 1) }
+        if ($WatchedProviders -notcontains $prefix) { continue }
+        $model = ($e.Target -split '@')[-1]
+        $v = ConvertTo-ModelVersion -Id $model
+        if ($null -eq $v -or -not $v.Tier) { continue }
+        foreach ($fam in @($v.Family, $v.Parent)) {
+            if (-not $latestByFamily.ContainsKey($fam)) {
+                $latestByFamily[$fam] = Get-LatestFamilyVersion -Family $fam -AvailableIds $AvailableIds
+            }
+        }
+        $own = $latestByFamily[$v.Family]
+        if ($null -ne $own -and $own.Major -gt $v.Major) { continue }
+        $parent = $latestByFamily[$v.Parent]
+        if ($null -eq $parent -or $parent.Major -le $v.Major) { continue }
+        $rows += @{ Family = $v.Family; Parent = $v.Parent; Tier = $v.Tier; Spelling = $e.Spelling; Surface = $e.Surface; CurrentId = $model; Provider = $prefix; LatestId = $parent.Id }
+    }
+    return $rows
+}
+
 function Split-ProbeDecisions {
-    # The SAME policy the Codex path applies, stated once for the probe: a minor
-    # becomes a report-only 'would-repin' (this grain never edits routing), a
-    # major becomes an ASK ('major-ask' event) because a major bump is never
-    # auto-applied, and 'current' yields nothing at all. Keeping the split here
+    # The SAME policy the Codex path applies, stated once for the probe: a
+    # minor is APPLIED after its acceptance probe (#1513 — report-only until
+    # then), a major becomes an ASK ('major-available') because a major bump
+    # is never auto-applied, and 'current' yields nothing at all. Keeping the split here
     # — rather than as a Where-Object inline in the runner — is what lets it be
     # pinned: a runner-shaped filter can only be grepped, never exercised.
     #
@@ -1348,10 +2140,94 @@ function Split-ProbeDecisions {
     return @{ Minors = $minors; Majors = $majors }
 }
 
+function New-WatchSummary {
+    # The tick's ledger (#1513 AC 3). The runner fills it as it goes and
+    # closes it in its `finally`: whatever the phases found is in it even when
+    # a later phase exits early.
+    return @{
+        Ts      = (Get-Date).ToUniversalTime().ToString('o')
+        Applied = @()   # 'glm 5.3->5.4 on gc@'
+        Majors  = @()   # 'MiniMax-M-Flash on mmc@: MiniMax-M3.1-Flash->MiniMax-M4'
+        Behind  = @()   # a newer minor is listed and something still pins the old one
+        Blind   = @()   # 'kc@: no probe surface declared ...'
+        Probed  = @()   # the prefixes whose catalogue was read this tick
+    }
+}
+
+function Format-CountTail {
+    # '' for an empty list; ' (a; b; +N more)' otherwise — the first five
+    # items inline, so a non-zero count says what it is about on the same
+    # line.
+    param([AllowEmptyCollection()][object[]]$Items = @())
+    $all = @($Items)
+    if ($all.Count -eq 0) { return '' }
+    $shown = @($all | Select-Object -First 5)
+    $tail = ''
+    if ($all.Count -gt 5) { $tail = ("; +{0} more" -f ($all.Count - 5)) }
+    return (' (' + (($shown | ForEach-Object { [string]$_ }) -join '; ') + $tail + ')')
+}
+
+function Format-WatchSummaryLine {
+    # ONE line: the coordinator's reading of the tick. Four counts, each
+    # followed by its items. Provider names, model ids and refusal reasons
+    # only — a provider the watch could not list is named with WHY, so "no
+    # event" is never read as "up to date". No value of the config and no
+    # credential can appear: the ledger only ever receives names.
+    param([Parameter(Mandatory = $true)]$Summary)
+    $applied = @($Summary.Applied)
+    $majors = @($Summary.Majors)
+    $behind = @($Summary.Behind)
+    $blind = @($Summary.Blind)
+    $probed = @($Summary.Probed)
+    $providers = @(@($probed) + @($blind) | Select-Object -Unique).Count
+    return ("[summary] model versions — applied {0}{1} / majors pending {2}{3} / still-behind {4}{5} / blind {6} of {7} providers{8}" -f `
+        $applied.Count, (Format-CountTail -Items $applied), `
+        $majors.Count, (Format-CountTail -Items $majors), `
+        $behind.Count, (Format-CountTail -Items $behind), `
+        $blind.Count, $providers, (Format-CountTail -Items $blind))
+}
+
+function Write-WatchSummary {
+    # The coordinator's sink (#1513 AC 3): the state file — REWRITTEN, it is
+    # the current state, not a journal — and one 'summary' event the worker
+    # cycle relays like any other. Both from the same ledger, in one call.
+    # Returns the line.
+    param(
+        [Parameter(Mandatory = $true)]$Summary,
+        [string]$SummaryPath = '',
+        [string]$EventsPath = '',
+        [switch]$NoEvent
+    )
+    $line = Format-WatchSummaryLine -Summary $Summary
+    if (-not [string]::IsNullOrWhiteSpace($SummaryPath)) {
+        $state = [ordered]@{
+            ts             = $Summary.Ts
+            applied        = @($Summary.Applied)
+            majors_pending = @($Summary.Majors)
+            still_behind   = @($Summary.Behind)
+            blind          = @($Summary.Blind)
+            probed         = @($Summary.Probed)
+        }
+        try {
+            $tmp = "$SummaryPath.tmp"
+            [System.IO.File]::WriteAllText($tmp, (ConvertTo-Json -InputObject $state -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+            Move-Item -LiteralPath $tmp -Destination $SummaryPath -Force
+        } catch {
+            # A sink that cannot be written is a lost line, never an incident
+            # on a scheduled watch: the event below still carries it.
+        }
+    }
+    if (-not $NoEvent -and -not [string]::IsNullOrWhiteSpace($EventsPath)) {
+        Write-VersionEvent -EventsPath $EventsPath -Kind summary -Family '' -Detail $line
+    }
+    return $line
+}
+
 Export-ModuleMember -Function `
     ConvertTo-ModelVersion, Get-LatestFamilyVersion, Compare-RoutingToFamilies, `
     Compare-RoleModelsToRouting, Test-RoleAliasAskEmitted, `
-    Edit-RoutingForMinor, Write-VersionEvent, Test-ClaudishOptIn, `
+    Edit-ConfigForMinor, Get-JsonLayout, Find-JsonSpan, Test-JsonPathEqual, ConvertTo-JsonStringLiteral, Get-CanonicalJson, `
+    Write-VersionEvent, Test-ClaudishOptIn, `
     Test-ProbeAccepted, Test-ModelRetired, Get-ReloadMode, `
     Get-RoutingCoverage, Format-RoutingCoverageLine, `
     Get-ModelsUrl, Get-ProviderProbeTargets, Invoke-ProviderCatalogProbe, `
@@ -1359,5 +2235,10 @@ Export-ModuleMember -Function `
     Split-ProbeDecisions, Get-ApiKeyValue, `
     Get-ProbeHeaders, Test-VersionEventEmitted, `
     Read-EnvFileValues, ConvertFrom-FailoverCascadeEnv, Format-CascadeCoverageLine, `
+    Compare-CascadeStepsToListings, `
     Get-BuiltinProbeSurfaces, `
+    Get-ProbeCredential, Get-ChatProbeUrl, Get-ProbeWire, Get-AcceptanceProbeRequest, `
+    Test-ChatProbeAccepted, Get-FailedHttpStatus, Invoke-ProbeHttpPost, Invoke-AcceptanceProbe, `
+    Get-ProfileEntriesRouting, Get-PinnedEntries, Get-GenerationMajorAsks, `
+    New-WatchSummary, Format-WatchSummaryLine, Format-CountTail, Write-WatchSummary, `
     Invoke-DrainDetachedRestart

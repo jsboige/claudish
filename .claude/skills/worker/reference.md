@@ -38,8 +38,22 @@ voir le skill **`worker-issues`** — cycle complémentaire à celui-ci, même m
      (`~/.claudish/model-version-relay.ts`, une ligne ISO-UTC : dernier `ts`
      relayé ; fichier absent ⇒ tout relayer) — `minor-applied` → tag INFO (le
      champ `detail` dit si le reload a été différé au restart quotidien ou
-     déclenché immédiatement : ancien id retiré amont), `major-ask` → tag
-     **ASK** (arbitrage user, la majeure seule n'arme rien),
+     déclenché immédiatement : ancien id retiré amont), **`major-available`**
+     → tag **ASK** (arbitrage user, la majeure seule n'arme rien ; #1513 : ce
+     kind remplace `major-ask`, et la règle generation-major couvre le cas d'une
+     majeure de la famille PARENTE face à une entrée épinglée sur une
+     déclinaison de la précédente — `MiniMax-M4` listé, `MiniMax-M3.1-Flash`
+     épinglé ; ré-émis **au plus une fois par 24 h** tant qu'il n'est pas
+     résolu, inutile de le re-signaler au cycle suivant),
+     **`still-behind`** → tag **WARN** (un barreau de cascade pin une mineure
+     plus ancienne que celle que SON provider liste ; le champ `from` porte
+     `CLAUDISH_FAILOVER_<ROLE>#<n>=<step>` et le `detail` la consigne exacte
+     « set … step #n to '…' » — geste opérateur env + recreate drainé, jamais
+     édité par la montre ; ré-émis au plus une fois par 24 h),
+     **`summary`** → tag **INFO** (une ligne par tick : `applied N / majors
+     pending N / still-behind N / blind N of M providers` — c'est elle qui
+     rend l'organe vivant quand rien ne change ; la lire avant de conclure
+     « aucun événement donc rien à voir »),
      `role-alias-ask` → tag **ASK** (un nom demandable par un client — clé de
      routage — n'est couvert par aucun motif de `CLAUDISH_FAILOVER_ROLE_MODELS`
      ni mot-clé de rôle : un client nommant cet id résout **aucun rôle** et
@@ -48,8 +62,10 @@ voir le skill **`worker-issues`** — cycle complémentaire à celui-ci, même m
      ask par (id, alias suggéré)**, le journal d'événements déduplique — ne pas
      re-signaler un identifiant déjà relayé),
      `probe-fail`/`error` → tag WARN, `info` → tag INFO (membre d'une famille sur
-     un provider **non surveillé** — `oai@`, ou nu : non sondé, non touché, une
-     ligne d'information, pas une action). Après relais, mettre à jour le watermark
+     un provider **non sondé** — `oai@`, ou nu : non sondé, non touché, une
+     ligne d'information, pas une action). `major-ask` et `probe-fail` ne sont
+     **plus écrits** depuis #1513 (les lignes déjà présentes restent lisibles :
+     relayer comme avant). Après relais, mettre à jour le watermark
      avec le dernier `ts` relayé. **Ne JAMAIS tronquer ni vider le fichier** :
      il est la seule trace durable des éditions automatiques de l'infra
      partagée (post-mortem après incident), et une troncature détruirait les
