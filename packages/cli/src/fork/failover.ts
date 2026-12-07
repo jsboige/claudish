@@ -320,12 +320,20 @@ const recovering = new Map<string, RecoveryState>();
 const servedUnderWall = new Map<string, { label: string; direction: FailoverDirection; stepIndex: number }>();
 /**
  * Sessions that have already received the "moment of failover" stream notice, per
- * (role|bucket), mapped to the set of step indices they were notified at. Re-notify
+ * (role|bucket), mapped to the set of depth MARKS they were notified at. Re-notify
  * when the resolved step CHANGES (Qwen→GLM mid-session) so the agent recalibrates
  * to the new substitute. Cleared on wall TTL expiry (a fresh episode re-notifies)
  * and on full reset. Condensation notices are independent of this map.
+ *
+ * #1522: a mark carries its NAMESPACE — an armed depth is `N`, a walk depth is
+ * `walk:N`. They describe different facts with different lifetimes ("this request
+ * only, no failure state recorded" against "this bucket is walled"), so a walk
+ * must never consume the armed notice at the same depth. Measured in the review:
+ * the nightly 1302 ladder walks to step 0, the 5 h wall then arms that same step
+ * for the same session, and the persistent substitution went unannounced. The
+ * per-(role|bucket) key is unchanged, so wall-expiry cleanup still matches.
  */
-const notifiedSessions = new Map<string, Map<string, Set<number>>>();
+const notifiedSessions = new Map<string, Map<string, Set<string>>>();
 
 function roleBucketKey(role: FailoverRole, bucket: string | undefined): string {
   return `${role}|${bucket ?? LEGACY_ROLE_WIDE_BUCKET}`;
@@ -3261,7 +3269,9 @@ export function buildWalkNoticeText(
   const cascadeLabel = cascade.charAt(0).toUpperCase() + cascade.slice(1);
   const jumped = via != null && via !== role;
   const rank = `the ${ordinal(stepIndex)} fallback of the \`${cascade}\` cascade${jumped ? " (context re-route #681)" : ""}`;
-  const aheadOrdinals = Array.from({ length: stepIndex }, (_, i) => ordinal(i)).join(" and ");
+  const aheadList = Array.from({ length: stepIndex }, (_, i) => ordinal(i));
+  const aheadOrdinals =
+    aheadList.length > 1 ? `${aheadList.slice(0, -1).join(", ")} and ${aheadList[aheadList.length - 1]}` : aheadList.join("");
   const ahead =
     stepIndex > 0
       ? ` The ${aheadOrdinals} ${stepIndex === 1 ? "fallback" : "fallbacks"} did not serve this request either.`
@@ -3333,7 +3343,9 @@ function announceDepthOnce(
   bucket: string | undefined,
   sessionKey: string,
   stepIndex: number,
-  text: string
+  text: string,
+  /** #1522: the dedup space. A walk's depth mark never consumes an armed one. */
+  namespace: "armed" | "walk" = "armed"
 ): string | null {
   const key = roleBucketKey(role, bucket);
   let perPair = notifiedSessions.get(key);
@@ -3346,8 +3358,9 @@ function announceDepthOnce(
     announced = new Set();
     perPair.set(sessionKey, announced);
   }
-  if (announced.has(stepIndex)) return null; // already announced this depth in this session
-  announced.add(stepIndex);
+  const mark = namespace === "walk" ? `walk:${stepIndex}` : `${stepIndex}`;
+  if (announced.has(mark)) return null; // already announced this depth, in this namespace, in this session
+  announced.add(mark);
   return text;
 }
 
@@ -3375,7 +3388,8 @@ export function consumeStreamNotice(
       bucket,
       sessionKey,
       servedRec.stepIndex,
-      buildWalkNoticeText(servedRec.role, servedRec.step, servedRec.stepIndex, servedRec.walk, servedRec.via)
+      buildWalkNoticeText(servedRec.role, servedRec.step, servedRec.stepIndex, servedRec.walk, servedRec.via),
+      "walk"
     );
   }
 

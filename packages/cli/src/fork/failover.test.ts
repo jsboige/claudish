@@ -4060,6 +4060,10 @@ describe("#1515 — the walk's own record is the licence the stream gate honours
     expect(buildWalkNoticeText("sonnet", STEP, 2, WALK_529)).toContain(
       "The 1st and 2nd fallbacks did not serve this request either."
     );
+    // Three ahead: a comma join with one final " and" (review nit #1522).
+    expect(buildWalkNoticeText("sonnet", STEP, 3, WALK_529)).toContain(
+      "The 1st, 2nd and 3rd fallbacks did not serve this request either."
+    );
   });
 
   it("the equivalent and improved tails are facts — no instruction in any direction", () => {
@@ -4130,6 +4134,35 @@ describe("#1515 — the walk's own record is the licence the stream gate honours
     } finally {
       Date.now = realNow;
     }
+  });
+
+  it("#1522 — a walk at depth N does not consume the ARMED notice at depth N", () => {
+    // Measured in the review of #1522: the nightly 1302 ladder walks to step 0;
+    // the 5 h wall then arms that same step for the same session. With one shared
+    // dedup space that session's only notice was the walk's "for this request
+    // only", and the persistent substitution that followed was never announced.
+    const ctx = {};
+    recordServedStepForNotices(ctx, "sonnet", STEP, 0, undefined, undefined, { walk: WALK_529 });
+    const walkText = consumeStreamNotice("sonnet", "ladder-sess", undefined, servedStepForNotices(ctx, "sonnet"))!;
+    expect(walkText).toContain("for this request only");
+
+    expect(armFailover("sonnet", "HTTP 429 weekly limit")).toBe(true);
+    recordServedStepForNotices(ctx, "sonnet", STEP, 0);
+    const armed = consumeStreamNotice("sonnet", "ladder-sess", undefined, servedStepForNotices(ctx, "sonnet"))!;
+    expect(armed).toContain("temporarily exhausted");
+    expect(armed).not.toContain("for this request only");
+    // The armed notice keeps its OWN one-per-depth dedup.
+    expect(consumeStreamNotice("sonnet", "ladder-sess", undefined, servedStepForNotices(ctx, "sonnet"))).toBeNull();
+
+    // The reverse order holds too: an armed depth does not swallow a walk.
+    recordServedStepForNotices(ctx, "sonnet", { ...STEP, target: "s1@y" }, 1);
+    expect(consumeStreamNotice("sonnet", "ladder-sess", undefined, servedStepForNotices(ctx, "sonnet"))).toContain(
+      "temporarily exhausted"
+    );
+    recordServedStepForNotices(ctx, "sonnet", { ...STEP, target: "s1@y" }, 1, undefined, undefined, { walk: WALK_529 });
+    expect(consumeStreamNotice("sonnet", "ladder-sess", undefined, servedStepForNotices(ctx, "sonnet"))).toContain(
+      "for this request only"
+    );
   });
 });
 
