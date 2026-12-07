@@ -535,7 +535,9 @@ function Edit-ConfigForMinor {
             character; a difference restores the backup.
 
         Returns @{ Status = 'applied' | 'no-diff' | 'refused'; Backup; Reason;
-        Touched (the key paths that moved); Registered (the new spelling) }.
+        Touched (the key paths that moved); Registered (the new spelling);
+        Left (targets of an existing new-spelling key deliberately left
+        untouched — another provider's, or another family's, #1533 B2) }.
         No value of the config is ever printed or placed in $Reason — only key
         paths and model ids.
     #>
@@ -549,9 +551,12 @@ function Edit-ConfigForMinor {
         [System.Collections.IDictionary]$ProfileRepins = @{}                       # profiles.<name>.models.<role> -> new target
     )
     $touched = New-Object System.Collections.Generic.List[string]
+    # Declared HERE, not in the registration branch: every refusal path returns
+    # it, and StrictMode raises on an undefined variable (#1533 B2).
+    $left = New-Object System.Collections.Generic.List[string]
     $refused = {
         param($why)
-        return @{ Status = 'refused'; Backup = ''; Reason = $why; Touched = @($touched); Registered = '' }
+        return @{ Status = 'refused'; Backup = ''; Reason = $why; Touched = @($touched); Registered = ''; Left = @($left) }
     }
 
     if (-not (Test-Path -LiteralPath $ConfigPath)) { return (& $refused 'config file absent') }
@@ -642,18 +647,51 @@ function Edit-ConfigForMinor {
     $existing = $expected.routing.PSObject.Properties[$NewSpelling]
     if ($null -ne $existing) {
         # Already registered — possibly through ANOTHER provider that lists
-        # the same id: untouched as long as every target serves the new model.
+        # the same id. #1533 B2: NEVER SHRINK THE LIST. The pre-#1533 code
+        # compared each target's model to the new one, and on any mismatch
+        # replaced the WHOLE value by the single $NewSpellingTarget — silently
+        # dropping another provider's fallback (`["cx@gpt-6.2",
+        # "or@openai/gpt-6.2"]` became `cx@gpt-6.2`; the round-trip check
+        # could not see the loss because it was written into $expected too).
+        # Now: a target that already serves the new model is left byte-for-
+        # byte alone (a vendor-path id such as `openai/gpt-6.2` IS that model
+        # — same leaf after the last '/'); a target still on the OLD minor of
+        # this family, on a prefix this run repinned, is moved in place; any
+        # other target is LEFT AS IS and named in the result, never removed.
         $newModelOfTarget = ($NewSpellingTarget -split '@')[-1]
-        $holdsNewModel = $true
-        foreach ($t in @($existing.Value)) {
-            if ((([string]$t -split '@')[-1]) -cne $newModelOfTarget) { $holdsNewModel = $false }
+        $isArr = ($existing.Value -is [System.Array])
+        $vals = @($existing.Value)
+        for ($i = 0; $i -lt $vals.Count; $i++) {
+            $member = [string]$vals[$i]
+            $memberModel = ($member -split '@')[-1]
+            $memberLeaf = ($memberModel -split '/')[-1]
+            if ($memberLeaf -ceq $newModelOfTarget) { continue }   # already the new model
+            $memberPrefix = ''
+            $at = $member.IndexOf('@')
+            if ($at -gt 0) { $memberPrefix = $member.Substring(0, $at + 1) }
+            $mv = ConvertTo-ModelVersion -Id $memberLeaf
+            if ($null -ne $mv -and $mv.Family -eq $Family -and ($ProviderPrefixes -contains $memberPrefix)) {
+                $vendorPath = $memberModel.Substring(0, $memberModel.Length - $memberLeaf.Length)
+                $want = $memberPrefix + $vendorPath + $newModelOfTarget
+                if ($member -cne $want) {
+                    $vals[$i] = $want
+                    $changed = $true
+                    $registered = $NewSpelling
+                    if ($isArr) {
+                        $edits.Add(@{ Kind = 'replace'; Path = @('routing', $NewSpelling, $i); Old = $member; New = $want; Label = "routing.$NewSpelling[$i]" })
+                        $touched.Add("routing.$NewSpelling[$i]")
+                    } else {
+                        $edits.Add(@{ Kind = 'replace'; Path = @('routing', $NewSpelling); Old = $member; New = $want; Label = "routing.$NewSpelling" })
+                        $touched.Add("routing.$NewSpelling")
+                    }
+                }
+                continue
+            }
+            # Another provider's target, or another family: not ours to move.
+            $left.Add($member)
         }
-        if (-not $holdsNewModel) {
-            $expected.routing.$NewSpelling = $NewSpellingTarget
-            $changed = $true
-            $registered = $NewSpelling
-            $edits.Add(@{ Kind = 'replace-whole'; Path = @('routing', $NewSpelling); Old = (@($existing.Value) -join '|'); New = $NewSpellingTarget; Label = "routing.$NewSpelling" })
-            $touched.Add("routing.$NewSpelling")
+        if ($changed) {
+            if ($isArr) { $expected.routing.$NewSpelling = $vals } else { $expected.routing.$NewSpelling = $vals[0] }
         }
     } else {
         $expected.routing | Add-Member -MemberType NoteProperty -Name $NewSpelling -Value $NewSpellingTarget
@@ -662,7 +700,7 @@ function Edit-ConfigForMinor {
         $edits.Add(@{ Kind = 'insert'; Path = @('routing', $NewSpelling); Old = ''; New = $NewSpellingTarget; Label = "routing.$NewSpelling" })
         $touched.Add("routing.$NewSpelling")
     }
-    if (-not $changed) { return @{ Status = 'no-diff'; Backup = ''; Reason = ''; Touched = @($touched); Registered = '' } }
+    if (-not $changed) { return @{ Status = 'no-diff'; Backup = ''; Reason = ''; Touched = @($touched); Registered = ''; Left = @($left) } }
 
     # --- place the edits on the text ------------------------------------------
     $pieces = New-Object System.Collections.Generic.List[object]   # @{ At; End (-1 = pure insertion); Text }
@@ -686,14 +724,10 @@ function Edit-ConfigForMinor {
                 continue
             }
             $span = Find-JsonSpan -Layout $layout -Want $e.Path
-            if ($e.Kind -eq 'replace-whole') {
-                # The whole value (a string, an array or an object) gives way
-                # to the single target.
-                if ($null -eq $span) { throw "no value at $($e.Label)" }
-                if ($span.Contains('Start')) { $pieces.Add(@{ At = $span.Start; End = $span.End; Text = (ConvertTo-JsonStringLiteral -Value $e.New) }) }
-                else { $pieces.Add(@{ At = $span.Open; End = $span.Close; Text = (ConvertTo-JsonStringLiteral -Value $e.New) }) }
-                continue
-            }
+            # No 'replace-whole' kind any more (#1533 B2): a whole value is
+            # never replaced by a single target — that is how a key's other
+            # targets got dropped. Every edit is one array ELEMENT or one
+            # scalar, checked against the old bytes.
             if ($null -eq $span -or -not $span.Contains('Start')) { throw "no string value at $($e.Label)" }
             if ($span.Value -cne $e.Old) { throw "the value at $($e.Label) is no longer the one the decision saw" }
             $pieces.Add(@{ At = $span.Start; End = $span.End; Text = (ConvertTo-JsonStringLiteral -Value $e.New) })
@@ -728,14 +762,35 @@ function Edit-ConfigForMinor {
     $taken = 0
     while (Test-Path -LiteralPath $backup) { $taken++; $backup = "$backupBase-$taken" }
     try { Copy-Item -LiteralPath $ConfigPath -Destination $backup } catch { return (& $refused 'backup could not be written — nothing written') }
-    [System.IO.File]::WriteAllText($ConfigPath, $newText, (New-Object System.Text.UTF8Encoding($hasBom)))
+    # #1533 NB: the write is ATOMIC. A truncating WriteAllText on the LIVE
+    # file leaves a partial JSON if the write dies mid-way (config.json is
+    # bind-mounted into the hub: a partial file is a dead hub until the
+    # backup is restored). Written beside, then swapped in on the same volume.
+    $tmp = "$ConfigPath.tmp-$PID-" + [guid]::NewGuid().ToString('N').Substring(0, 8)
+    try {
+        [System.IO.File]::WriteAllText($tmp, $newText, (New-Object System.Text.UTF8Encoding($hasBom)))
+        # [NullString]::Value, not $null: PowerShell binds $null to '' for a
+        # [string] parameter and File.Replace then throws "the path is empty"
+        # (measured on both interpreters). We keep our own backup, so no
+        # destination-backup file is asked for.
+        [System.IO.File]::Replace($tmp, $ConfigPath, [System.Management.Automation.Language.NullString]::Value)
+    } catch {
+        try { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force } } catch {}
+        $restored = $false
+        try { Copy-Item -LiteralPath $backup -Destination $ConfigPath -Force; $restored = $true } catch {}
+        if ($restored) { return (& $refused "atomic write failed ($($_.Exception.GetType().Name)) — the live file was restored from the backup") }
+        return (& $refused "atomic write failed ($($_.Exception.GetType().Name)) AND the restore failed — the backup $backup is the only intact copy")
+    }
     $back = ''
     try { $back = [System.IO.File]::ReadAllText($ConfigPath) } catch { $back = '' }
     if ($back -cne $newText) {
-        try { Copy-Item -LiteralPath $backup -Destination $ConfigPath -Force } catch {}
-        return (& $refused 'the written file did not read back identical — restored from the backup')
+        # #1533 NB: never claim a restore that did not happen.
+        $restored = $false
+        try { Copy-Item -LiteralPath $backup -Destination $ConfigPath -Force; $restored = $true } catch {}
+        if ($restored) { return (& $refused 'the written file did not read back identical — restored from the backup') }
+        return (& $refused "the written file did not read back identical AND the restore failed — the backup $backup is the only intact copy")
     }
-    return @{ Status = 'applied'; Backup = $backup; Reason = ''; Touched = @($touched); Registered = $registered }
+    return @{ Status = 'applied'; Backup = $backup; Reason = ''; Touched = @($touched); Registered = $registered; Left = @($left) }
 }
 
 # --- Events & state ---------------------------------------------------------

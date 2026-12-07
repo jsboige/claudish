@@ -43,7 +43,11 @@
 #     <ClaudishHome>\model-version-summary.json and to the events log as
 #     'summary'. A provider the watch could not list is named there with the
 #     reason, so "no event" is never read as "up to date". The line is
-#     emitted from a `finally`: a phase that exits early never silences it.
+#     emitted from a `finally`: no exit INSIDE the tick silences it, and a
+#     config parse failure — the one exit that sits before the `finally`
+#     because nothing can be compared without it — writes its own (#1533).
+#     A tick that never enrolled, or whose module fails to load, has no state
+#     to summarise and says so on stdout only.
 #
 # The diff and edit logic is provider-agnostic (scripts/lib/claudish-model-
 # version.psm1); each provider is judged against ITS OWN catalogue, and an id
@@ -125,8 +129,18 @@ if (-not (Test-ClaudishOptIn -ClaudishHome $ClaudishHome -Token 'enabled')) {
 
 if (-not (Test-Path -LiteralPath $ConfigPath)) { & $logTs "no config at $ConfigPath"; exit 0 }
 try { $config = [System.IO.File]::ReadAllText($ConfigPath) | ConvertFrom-Json } catch {
-    & $logTs "FATAL config parse: $($_.Exception.Message)"
+    # #1533 B3: under 5.1 ConvertFrom-Json's message EMBEDS the whole input —
+    # this file holds every provider key. Type and size only, never the message.
+    $cfgLen = 'unknown'
+    try { $cfgLen = (Get-Item -LiteralPath $ConfigPath).Length } catch {}
+    & $logTs ("FATAL config parse: {0} at {1} ({2} bytes) — the message is not logged: 5.1 embeds the file" -f $_.Exception.GetType().Name, $ConfigPath, $cfgLen)
     Write-VersionEvent -EventsPath $eventsPath -Kind error -Family config -Detail "config parse failed — refusing to touch anything"
+    # A failed config is exactly the tick worth summarising: this exit is
+    # BEFORE the main try (it needs the config to do anything), so it writes
+    # its own one-line summary instead of inheriting the `finally` (#1533).
+    $cs = New-WatchSummary
+    $cs.Blind += ("config: unparseable at {0} — nothing compared" -f $ConfigPath)
+    if (-not $DryRun) { & $logTs (Write-WatchSummary -Summary $cs -SummaryPath $summaryPath -EventsPath $eventsPath) }
     exit 1
 }
 
@@ -338,9 +352,14 @@ function Invoke-MinorApply {
         $reloadDetail = "deferred-to-daily-restart (old id status unknown: $($unknownOld -join ','))"
     }
 
+    # #1533 B2: any target of the new-spelling key that was NOT ours to move
+    # (another provider, another family) is named here — left in place, never
+    # replaced by a single value.
+    $leftNote = ''
+    if (@($r.Left).Count -gt 0) { $leftNote = "; left untouched: $(@($r.Left) -join ',')" }
     Write-VersionEvent -EventsPath $eventsPath -Kind minor-applied -Family $Family -From $fromIds -To $latestId -Provider $lane `
-        -Detail "entries repinned: $(@($r.Touched) -join ','); reload: $reloadDetail; backup: $($r.Backup); cascade env steps untouched (operator act)"
-    & $logTs "MINOR applied: $Family $fromIds -> $latestId on $lane (entries: $(@($r.Touched) -join ','); reload: $reloadDetail; backup $($r.Backup))"
+        -Detail "entries repinned: $(@($r.Touched) -join ',')$leftNote; reload: $reloadDetail; backup: $($r.Backup); cascade env steps untouched (operator act)"
+    & $logTs "MINOR applied: $Family $fromIds -> $latestId on $lane (entries: $(@($r.Touched) -join ',')$leftNote; reload: $reloadDetail; backup $($r.Backup))"
     $script:watch.Applied += ("{0} {1}->{2} on {3}" -f $Family, $fromIds, $latestId, $lane)
     return $true
 }
@@ -549,17 +568,62 @@ if ($roleModels) {
     & $logTs "role aliases: no CLAUDISH_FAILOVER_ROLE_MODELS line in $EnvFile (absent or unreadable) — drift check skipped"
 }
 
+# --- 2c. The reload decision, callable from ANY exit after the provider phase
+#        (#1533 B1) ----------------------------------------------------------
+#
+# The provider phase (2b) runs BEFORE the Codex phase and can already have
+# decided restart-now: a repin landed and its old id answered 404 naming the
+# model. The Codex phase has five failure exits of its own (no OAuth file,
+# unparsable OAuth, no access_token, models list failed, 0 ids) — each used to
+# `exit` past section 6, so the repin stayed on disk while the hub kept
+# serving a retired id until the nightly restart, and the NEXT tick could not
+# recover it (the config already holds the new id, so there is no gap left to
+# see). Every one of those exits now goes through this function first.
+function Invoke-ReloadIfNeeded {
+    if ($DryRun -or -not $restartNow) { return }
+    if (-not (Test-Path -LiteralPath $DrainScript)) {
+        & $logTs "old id retired but drain script not found at $DrainScript — reload deferred, escalate"
+        Write-VersionEvent -EventsPath $eventsPath -Kind error -Family reload `
+            -Detail "restart-now decided ($($restartWhy -join '; ')) but drain script absent — routing repinned, hub still on old id"
+        return
+    }
+    # Through the drain's OWN -Detach path (#352): the previous inline
+    # Start-Process passed -Reason unquoted in -ArgumentList, the child
+    # died at parameter binding, and the log still said "launching" —
+    # the restart never happened. -Detach quotes every forwarded argument
+    # itself and hands back a countable exit code; the OUTCOME is logged
+    # and evented, never just the attempt. -ClaudishHome/-LogPath are
+    # forwarded EXPLICITLY (CR #377): the drain otherwise resolves its
+    # home from $env:USERPROFILE, which under this task's account is a
+    # different directory — the probe URL, the freeze consent, drain.log
+    # and the detach captures would all land where nobody reads them.
+    $null = Invoke-DrainDetachedRestart -DrainScript $DrainScript `
+        -Reason ("model-version-watch minor repin (old id retired): " + ($restartWhy -join '; ')) `
+        -ClaudishHome $ClaudishHome `
+        -LogPath (Join-Path $ClaudishHome 'drain.log') `
+        -Log $logTs `
+        -WriteEvent { param($kind, $family, $detail)
+            Write-VersionEvent -EventsPath $eventsPath -Kind $kind -Family $family -Detail $detail }
+}
+
 # --- 3. Available versions (Codex backend, OAuth; token never logged) -------
 
 if (-not (Test-Path -LiteralPath $OAuthPath)) {
     & $logTs "no OAuth file at $OAuthPath — provider skipped, nothing to compare"
     $codexNote = "no OAuth file at $OAuthPath"
+    Invoke-ReloadIfNeeded   # #1533 B1: a provider repin's restart-now must not die here
     exit 0
 }
 try { $oauth = [System.IO.File]::ReadAllText($OAuthPath) | ConvertFrom-Json } catch {
-    & $logTs "FATAL oauth parse: $($_.Exception.Message)"
+    # #1533 B3: under 5.1 ConvertFrom-Json's message EMBEDS the whole input —
+    # this file carries the Codex OAuth token, so the type and the size are
+    # logged, never the message (measured by po-2025 on two synthetic files).
+    $oauthLen = 'unknown'
+    try { $oauthLen = (Get-Item -LiteralPath $OAuthPath).Length } catch {}
+    & $logTs ("FATAL oauth parse: {0} at {1} ({2} bytes) — the message is not logged: 5.1 embeds the file" -f $_.Exception.GetType().Name, $OAuthPath, $oauthLen)
     Write-VersionEvent -EventsPath $eventsPath -Kind error -Family codex -Detail "oauth parse failed"
     $codexNote = 'oauth file unparseable'
+    Invoke-ReloadIfNeeded   # #1533 B1
     exit 1
 }
 $token = $null; $accountId = $null
@@ -570,6 +634,7 @@ elseif ($oauth.tokens -and $oauth.tokens.account_id) { $accountId = $oauth.token
 if (-not $token) {
     & $logTs "oauth file holds no access_token (keys: $($oauth.PSObject.Properties.Name -join ','))"
     $codexNote = 'oauth file holds no access_token'
+    Invoke-ReloadIfNeeded   # #1533 B1
     exit 0
 }
 
@@ -583,6 +648,7 @@ try {
     & $logTs "models list failed: $($_.Exception.Message)"
     Write-VersionEvent -EventsPath $eventsPath -Kind error -Family codex -Detail "models list: $($_.Exception.Message)"
     $codexNote = "models list failed: $($_.Exception.Message)"
+    Invoke-ReloadIfNeeded   # #1533 B1
     exit 0   # a failed watch is a no-op, never an incident
 }
 # Unwrap the listing (measured shape: a wrapper object — unwrap .data/.models
@@ -596,6 +662,7 @@ if ($available.Count -eq 0) {
     & $logTs "models listing parsed to 0 ids — treating as no-signal, no-op"
     Write-VersionEvent -EventsPath $eventsPath -Kind error -Family codex -Detail "models listing parsed to 0 ids (shape drifted?)"
     $codexNote = 'models listing parsed to 0 ids'
+    Invoke-ReloadIfNeeded   # #1533 B1
     exit 0
 }
 & $logTs "provider lists $($available.Count) ids: $($available -join ', ')"
@@ -690,32 +757,10 @@ foreach ($fam in @($minors | Group-Object { $_.Family })) {
 
 # --- 6. Reload (config.json is bind-mounted: a drained docker RESTART re-reads
 #        it; env is preserved, so cascades are safe — measured 2026-09-15) ----
-
-if (-not $DryRun -and $restartNow) {
-    if (-not (Test-Path -LiteralPath $DrainScript)) {
-        & $logTs "old id retired but drain script not found at $DrainScript — reload deferred, escalate"
-        Write-VersionEvent -EventsPath $eventsPath -Kind error -Family reload `
-            -Detail "restart-now decided ($($restartWhy -join '; ')) but drain script absent — routing repinned, hub still on old id"
-    } else {
-        # Through the drain's OWN -Detach path (#352): the previous inline
-        # Start-Process passed -Reason unquoted in -ArgumentList, the child
-        # died at parameter binding, and the log still said "launching" —
-        # the restart never happened. -Detach quotes every forwarded argument
-        # itself and hands back a countable exit code; the OUTCOME is logged
-        # and evented, never just the attempt. -ClaudishHome/-LogPath are
-        # forwarded EXPLICITLY (CR #377): the drain otherwise resolves its
-        # home from $env:USERPROFILE, which under this task's account is a
-        # different directory — the probe URL, the freeze consent, drain.log
-        # and the detach captures would all land where nobody reads them.
-        $null = Invoke-DrainDetachedRestart -DrainScript $DrainScript `
-            -Reason ("model-version-watch minor repin (old id retired): " + ($restartWhy -join '; ')) `
-            -ClaudishHome $ClaudishHome `
-            -LogPath (Join-Path $ClaudishHome 'drain.log') `
-            -Log $logTs `
-            -WriteEvent { param($kind, $family, $detail)
-                Write-VersionEvent -EventsPath $eventsPath -Kind $kind -Family $family -Detail $detail }
-    }
-}
+#
+# Since #1533 B1 the body lives in Invoke-ReloadIfNeeded (section 2c) so the
+# Codex phase's own failure exits cannot swallow a provider repin's decision.
+Invoke-ReloadIfNeeded
 
 } finally {
     # --- 7. The tick's one summary line (#1513 AC 3) --------------------------

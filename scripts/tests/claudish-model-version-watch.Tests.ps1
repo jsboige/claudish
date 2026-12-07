@@ -358,6 +358,40 @@ Describe 'Edit-ConfigForMinor surgery (#1513 - every pinned value, on disk, in p
         $after = [System.IO.File]::ReadAllText($script:tmp) | ConvertFrom-Json
         $after.routing.'gpt-6.1-sol' | Should -Be 'cx@gpt-6.1-sol'
     }
+    It 'an existing new-spelling key NEVER shrinks: the eligible member moves, another provider''s target survives (#1533 B2)' {
+        # The defect: the whole value used to be replaced by the single target,
+        # silently dropping the other provider's fallback, and the round-trip
+        # check could not see it because the loss was in $expected too.
+        $cfg = @{ routing = @{
+            'gpt-6-sol'   = @('cx@gpt-6-sol')
+            'gpt-6.1-sol' = @('cx@gpt-6-sol', 'or@openai/gpt-6-sol')
+        } }
+        [System.IO.File]::WriteAllText($script:tmp, ($cfg | ConvertTo-Json -Depth 16), $script:noBom)
+        $r = Edit-ConfigForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
+            -Repins @{ 'gpt-6-sol' = 'cx@gpt-6.1-sol' } -NewSpelling 'gpt-6.1-sol' -NewSpellingTarget 'cx@gpt-6.1-sol' -ProviderPrefixes @('cx@')
+        $r.Status | Should -Be 'applied'
+        $after = [System.IO.File]::ReadAllText($script:tmp) | ConvertFrom-Json
+        @($after.routing.'gpt-6.1-sol').Count | Should -Be 2                                  # not shrunk
+        (@($after.routing.'gpt-6.1-sol') -contains 'cx@gpt-6.1-sol') | Should -Be $true       # ours moved
+        (@($after.routing.'gpt-6.1-sol') -contains 'or@openai/gpt-6-sol') | Should -Be $true  # theirs untouched
+        @($r.Left) -contains 'or@openai/gpt-6-sol' | Should -Be $true                          # and NAMED
+    }
+    It 'a vendor-path target of the same model counts as holding it — the list is left alone (#1533 B2)' {
+        # po-2025's exact case: `openai/gpt-6.1-sol` differs from `gpt-6.1-sol`
+        # only by the vendor prefix, and that was enough to wipe the list.
+        $cfg = @{ routing = @{
+            'gpt-6-sol'   = @('cx@gpt-6-sol')
+            'gpt-6.1-sol' = @('cx@gpt-6.1-sol', 'or@openai/gpt-6.1-sol')
+        } }
+        [System.IO.File]::WriteAllText($script:tmp, ($cfg | ConvertTo-Json -Depth 16), $script:noBom)
+        $r = Edit-ConfigForMinor -ConfigPath $script:tmp -Family 'gpt-sol' `
+            -Repins @{ 'gpt-6-sol' = 'cx@gpt-6.1-sol' } -NewSpelling 'gpt-6.1-sol' -NewSpellingTarget 'cx@gpt-6.1-sol' -ProviderPrefixes @('cx@')
+        $after = [System.IO.File]::ReadAllText($script:tmp) | ConvertFrom-Json
+        @($after.routing.'gpt-6.1-sol').Count | Should -Be 2
+        (@($after.routing.'gpt-6.1-sol') -contains 'or@openai/gpt-6.1-sol') | Should -Be $true
+        @($r.Touched) -notcontains 'routing.gpt-6.1-sol[0]' | Should -Be $true     # nothing to move
+        @($r.Touched) -notcontains 'routing.gpt-6.1-sol[1]' | Should -Be $true
+    }
     It 'the on-disk diff is limited to the targeted values: every other byte of the file survives (indent, a compact array, key order, BOM, line endings)' {
         $before = @'
 {
@@ -500,6 +534,15 @@ Describe 'Edit-ConfigForMinor surgery (#1513 - every pinned value, on disk, in p
         $r.Status | Should -Be 'refused'
         $r.Reason | Should -Be 'no routing object'
         [System.IO.File]::ReadAllText($script:tmp) | Should -BeExactly $before
+    }
+    It 'the config is written ATOMICALLY: a temp file beside it, swapped in (#1533 NB)' {
+        # config.json is bind-mounted into the hub: a truncating WriteAllText
+        # that dies mid-way leaves a partial JSON and a dead hub until someone
+        # restores the backup. Structural pin — a fault cannot be injected.
+        $m = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\lib\claudish-model-version.psm1'))
+        $m | Should -Match '\[System\.IO\.File\]::Replace\(\$tmp, \$ConfigPath'
+        $m | Should -Match 'NullString'
+        $m | Should -Not -Match '\[System\.IO\.File\]::WriteAllText\(\$ConfigPath'
     }
 }
 
@@ -2207,7 +2250,7 @@ Describe 'model-version-watch.ps1 - probe/apply topology, daily gate, one summar
         # `$pending.Count -eq 0` guard — section 6 never launched the drain, so
         # the hub kept serving a retired id.
         $pendingAt = $script:text.IndexOf('$pending = @($decisions')
-        $reloadAt = $script:text.IndexOf('if (-not $DryRun -and $restartNow)')
+        $reloadAt = $script:text.IndexOf('Invoke-ReloadIfNeeded', $pendingAt)
         $pendingAt | Should -BeGreaterThan 0
         $reloadAt | Should -BeGreaterThan $pendingAt
         $between = $script:text.Substring($pendingAt, $reloadAt - $pendingAt)
@@ -2248,8 +2291,25 @@ Describe 'model-version-watch.ps1 - probe/apply topology, daily gate, one summar
         $probeAt = $script:text.IndexOf('$accept = & $probeOne')
         $dryAt | Should -BeGreaterThan 0
         $probeAt | Should -BeGreaterThan $dryAt
-        # and the reload is under the same -DryRun guard
-        $script:text | Should -Match 'if \(-not \$DryRun -and \$restartNow\)'
+        # and the reload is under the same -DryRun guard (the guard moved into
+        # Invoke-ReloadIfNeeded so the Codex failure exits share it, #1533 B1)
+        $script:text | Should -Match 'function Invoke-ReloadIfNeeded \{'
+        $script:text | Should -Match 'if \(\$DryRun -or -not \$restartNow\) \{ return \}'
+    }
+
+    It 'every Codex failure exit calls Invoke-ReloadIfNeeded first (#1533 B1)' {
+        # Five failure exits sit between the provider apply and section 6: no
+        # OAuth file, unparseable OAuth, no access_token, models list failed,
+        # 0 ids. Each must run the reload before leaving, or a provider repin
+        # whose old id was retired leaves the hub on a dead id until the
+        # nightly restart — and the next tick cannot see it any more.
+        $guarded = 0
+        foreach ($m in [regex]::Matches($script:text, '(?m)^\s*exit [01]\b')) {
+            $start = [Math]::Max(0, $m.Index - 260)
+            $window = $script:text.Substring($start, $m.Index - $start)
+            if ($window -match 'Invoke-ReloadIfNeeded') { $guarded++ }
+        }
+        $guarded | Should -Be 5
     }
 
     It 'the config is never printed: no log or event line interpolates it (#1513 AC)' {
@@ -2696,6 +2756,49 @@ exit 0
         @((Get-E2eHttp -Root $f) | Where-Object { $_.method -eq 'POST' -and $_.model -eq 'gpt-6.1-sol' }).Count | Should -Be 1
         (Get-E2eText -Root $f -Name 'config.json') | Should -Match '"gpt-6\.1-sol": "cx@gpt-6\.1-sol"'
         Assert-E2eNoSentinel -Root $f
+    }
+
+    It 'a provider repin whose old id is retired still launches the drain when the Codex phase then fails (#1533 B1)' {
+        # The five Codex failure exits used to `exit` past section 6. Here the
+        # provider phase applies the minor, the old id 404s (restart-now), and
+        # the Codex phase dies at its FIRST check — no OAuth file.
+        $g = New-E2eSandbox -Tag 'g' -NoOAuth
+        Set-E2eWorld -Root $g -RetireGlmOld
+        $code = Invoke-E2eRun -Root $g
+        $code | Should -Be 0
+        $log = Get-E2eText -Root $g -Name 'run.log'
+        $log | Should -Match 'no OAuth file at '
+        $log | Should -Match 'drain -Detach: child alive'
+        $args = (Get-E2eText -Root $g -Name 'drain-args.json') | ConvertFrom-Json
+        $args.ok | Should -Be $true
+        $args.detach | Should -Be $true
+        $args.reason | Should -Be 'model-version-watch minor repin (old id retired): glm: old id(s) retired: glm-5.3'
+        Assert-E2eNoSentinel -Root $g
+    }
+
+    It 'a malformed config or OAuth file leaves no trace of its content (#1533 B3)' {
+        # Measured by po-2025 under 5.1: ConvertFrom-Json's message EMBEDS the
+        # whole input, i.e. every provider key / the OAuth token.
+        $h = New-E2eSandbox -Tag 'h'
+        Write-E2eText -Path (Join-Path $h 'config.json') -Text '{"apiKeys": {"GLM_CODING_API_KEY": "SENTINEL-GLM-KEY"'
+        $code = Invoke-E2eRun -Root $h
+        $code | Should -Be 1
+        $log = Get-E2eText -Root $h -Name 'run.log'
+        $log | Should -Match 'FATAL config parse: .* \([0-9]+ bytes\) — the message is not logged'
+        $log.Contains('SENTINEL-GLM-KEY') | Should -Be $false
+        # the exit is BEFORE the main try: it writes its own summary
+        $log | Should -Match '\[summary\] model versions'
+        $sum = Get-E2eSummary -Root $h
+        @($sum.blind | Where-Object { $_ -match 'config: unparseable' }).Count | Should -Be 1
+
+        $i2 = New-E2eSandbox -Tag 'i'
+        Write-E2eText -Path (Join-Path $i2 'codex-oauth.json') -Text '{"tokens": {"access_token": "SENTINEL-OAUTH-TOKEN"'
+        $code = Invoke-E2eRun -Root $i2
+        $code | Should -Be 1
+        $log2 = Get-E2eText -Root $i2 -Name 'run.log'
+        $log2 | Should -Match 'FATAL oauth parse: .* \([0-9]+ bytes\) — the message is not logged'
+        $log2.Contains('SENTINEL-OAUTH-TOKEN') | Should -Be $false
+        Assert-E2eNoSentinel -Root $i2
     }
 }
 
