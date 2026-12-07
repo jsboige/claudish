@@ -402,10 +402,9 @@ describe("OpenAIProviderTransport holds the concurrency slot for the response bo
   test("a 429 whose body never arrives: the ladder does not wait on the read — it retries and the slot comes back", async () => {
     const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key", 1);
     let calls = 0;
-    let upstream!: ReadableStreamDefaultController<Uint8Array>;
     const never = new ReadableStream<Uint8Array>({
-      start(c) {
-        upstream = c;
+      start() {
+        /* no enqueue, no close — the body never ends on its own */
       },
     });
     const first = transport.enqueueRequest(async () => {
@@ -421,7 +420,47 @@ describe("OpenAIProviderTransport holds the concurrency slot for the response bo
       throw new Error("the ladder waited on a body that never arrives");
     expect((settled.value as Response).status).toBe(200);
     expect(calls).toBe(2); // the 429 and its retry
-    upstream.close(); // the discarded body ends — nothing is left pending
+    // #1519 — nothing to close here: the transport cancelled the discarded body
+    // itself, which left that stream closed (closing it again throws
+    // "Controller is already closed", measured). The next pin asserts the
+    // cancellation by name.
+  }, 20000);
+
+  // #1519 — releasing the slot is not closing the answer. The body of a 429 the
+  // ladder discards must be CANCELLED: otherwise the provider's socket stays
+  // open until the provider ends an answer nobody will ever read. The test never
+  // closes this stream itself — no `upstream.close()`, no `cancel()` — because
+  // the transport is the caller under test. Mutant: remove the
+  // `response.body?.cancel()` on the discard ⇒ `cancelled` stays false.
+  test("a 429 the ladder discards has its BODY cancelled — the upstream stream is closed, not abandoned", async () => {
+    const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key", 1);
+    let cancelled = false;
+    let calls = 0;
+
+    const first = transport.enqueueRequest(() => {
+      calls++;
+      if (calls === 1) {
+        const neverEnds = new ReadableStream({
+          start() {
+            /* no enqueue, no close — this body never ends on its own */
+          },
+          cancel() {
+            cancelled = true;
+          },
+        });
+        return Promise.resolve(
+          new Response(neverEnds, { status: 429, headers: { "Retry-After": "0" } })
+        );
+      }
+      return Promise.resolve(new Response('{"ok":true}', { status: 200 }));
+    });
+
+    const settled = await settleWithin(first, 10000);
+    expect(settled.status).toBe("fulfilled");
+    if (settled.status !== "fulfilled") throw new Error("the ladder never returned");
+    expect((settled.value as Response).status).toBe(200);
+    expect(calls).toBe(2);
+    expect(cancelled).toBe(true);
   }, 20000);
 
   // Same pin as AnthropicProviderTransport's: a fetch that rejected after

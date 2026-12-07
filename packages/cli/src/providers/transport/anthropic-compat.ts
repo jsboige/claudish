@@ -256,6 +256,11 @@ export class AnthropicProviderTransport implements ProviderTransport {
         // never arrives costs the read's deadline (2 s, #1510), never the
         // ceiling (see OpenAIProviderTransport for the full text).
         releaseHeldSlot(response);
+        // #1519 — giving the slot back is not closing the answer: the body of
+        // this discarded 429 would stay open on the provider's socket until the
+        // provider ended it (same chain as the OpenAI transport: the bounded
+        // read above already cancelled its own clone branch at its deadline).
+        void response.body?.cancel().catch(() => {});
         lastResponse = response;
         const retryAfter = response.headers.get("Retry-After");
         let delayMs: number;
