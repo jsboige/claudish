@@ -8,12 +8,21 @@ native lane the #218 pin rewrites a bare role to `claude-*`, but an unpinned
 native request serves the bare role verbatim. Both spellings must classify as
 native-anthropic, and a role keyword inside a budget id must not.
 
+#1547: every id the hub serves names its lane. An alias spelled like a PAYG id
+(`deepseek-v4.1-flash-1017`) is read from an explicit table BEFORE the family
+rules; the Codex variants Terra and Luna, the local engine (`swift-*`) and
+Kimi Coding (`k3*` / `kimi*`) are named lanes instead of their own served id.
+Each row of the #1547 table is pinned twice: on lane_for(), then through the
+reader's own scan (collect()), which is its only production caller here.
+
 Run: python scripts/tests/test_traffic_consumption_lanes.py
 """
 
 import importlib.util
 import os
 import sys
+import tempfile
+from datetime import datetime, timedelta, timezone
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _SPEC = importlib.util.spec_from_file_location(
@@ -41,7 +50,9 @@ print("lane_for — budget lanes untouched")
 for served, lane in (
     ("glm-5.3", "gc@ GLM Coding"),
     ("MiniMax-M3.1-Flash", "mmc@ MiniMax"),
-    ("deepseek-v4.1-flash-1017", "ds@ PAYG"),
+    # `deepseek-v4.1-flash-1017` left this block on #1547: it is the Qwen plan
+    # alias, and its pin here (`-> ds@ PAYG`) pinned the defect. It is pinned
+    # in the #1547 table below, on its real lane.
     ("qwen3.8-max", "qwen-token-plan"),
     # #564: the Sol pattern must survive version bumps — the pre-fix regex
     # `^gpt-5\.6-sol` missed the post-#307 served id `gpt-6.1-sol`.
@@ -56,6 +67,70 @@ print("lane_for — a role keyword INSIDE another id is not native")
 for served in ("my-sonnet-finetune", "opus-local", "gpt-6.1-sol"):
     got = tc.lane_for(served)
     check(f"{served} -> not native", got != "native-anthropic", f"(got {got!r})")
+
+# The 5 ids #1547 corrects, then the 4 whose lane was already right and must stay
+# byte-identical. One check per id, so a mutant turns exactly its own pin(s)
+# red and nothing else.
+TABLE_1547 = (
+    ("deepseek-v4.1-flash-1017", "qwen-token-plan"),
+    ("gpt-6.1-terra", "cx@ Terra (OpenAI Pro)"),
+    ("gpt-6-luna", "cx@ Luna (OpenAI Pro)"),
+    ("swift-1.5-27b", "vllm@ swift (local)"),
+    ("k3.1-pro", "kc@ Kimi Coding"),
+    ("gpt-6.2-sol", "cx@ Sol (OpenAI Pro)"),
+    ("deepseek-v4-pro", "ds@ PAYG"),
+    ("glm-5.4", "gc@ GLM Coding"),
+    ("MiniMax-M3.1-Flash", "mmc@ MiniMax"),
+)
+
+print("lane_for — #1547 table: one pin per served id")
+for served, lane in TABLE_1547:
+    got = tc.lane_for(served)
+    check(f"{served} -> {lane}", got == lane, f"(got {got!r})")
+
+print("lane_for — #1547: what the new rules must NOT swallow")
+# The alias lookup is exact: a DeepSeek id that merely looks like it stays PAYG.
+# An id no rule names is still its own lane — visible, never hidden.
+for served, lane in (
+    ("deepseek-v4.1-flash-1018", "ds@ PAYG"),
+    ("gpt-6.1-other", "gpt-6.1-other"),
+    ("my-model-x", "my-model-x"),
+):
+    got = tc.lane_for(served)
+    check(f"{served} -> {lane}", got == lane, f"(got {got!r})")
+
+print("lane_for — #1547: the families behind the new lanes")
+for served, lane in (
+    ("swift-1.5-27b-no-thinking", "vllm@ swift (local)"),
+    ("kimi-k3", "kc@ Kimi Coding"),
+):
+    got = tc.lane_for(served)
+    check(f"{served} -> {lane}", got == lane, f"(got {got!r})")
+
+print("reader — #1547 table through the scan: the same ids, counted under their lane")
+# lane_for() has one production caller in this reader: collect() reads the served
+# id from the resp header (`lane = lane_for(model)`). The pins above prove the
+# function; these prove the reader. One response per SCAN: a shared corpus would
+# let a neighbour's misclassification (the alias read as PAYG) turn the pin of
+# the PAYG row red, and a mutant must turn exactly its own pins red.
+_stamp = datetime.now(timezone.utc).replace(microsecond=0).strftime(
+    "%Y-%m-%dT%H-%M-%S") + "-000Z"
+_cutoff = datetime.now(timezone.utc) - timedelta(hours=1)
+read = 0
+with tempfile.TemporaryDirectory() as td:
+    for i, (served, lane) in enumerate(TABLE_1547, start=1):
+        fn = os.path.join(td, f"resp-1-r{i}-{_stamp}-x-{served}.sse")
+        with open(fn, "w", encoding="utf-8") as fh:
+            fh.write(f"# parser=openai model={served} reqN={i} pid=1\n")
+        res = tc.collect([td], _cutoff)
+        os.remove(fn)
+        read += res["files"]["resp"]
+        scanned = res["lanes"]
+        got_n = scanned.get(lane, {}).get("other", {}).get("n", 0)
+        check(f"scan: {served} counted under {lane}",
+              got_n == 1 and served not in scanned,
+              f"(n={got_n}, lanes {sorted(scanned)!r})")
+check("each of the 9 scans read its one response", read == 9, f"(got {read})")
 
 print()
 if FAILS:
