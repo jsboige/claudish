@@ -140,12 +140,23 @@
 # byte) is written as this switch. The WHOLE wait budget (-MaxWaitSec) is
 # spent waiting for one — there is no quietest-moment phase — and a run
 # that sees none by then performs NO gesture: no restart, no recreate, no
-# admission freeze, not one docker call. It writes
-#   OUTCOME aborted (<reason>: no zero within <N>s, quietest was <K> stream(s) - nothing restarted)
+# admission freeze, no docker verb (the read-only door probe aside). It writes
+#   OUTCOME aborted (<reason>: no zero within <N>s, quietest was <K> stream(s) - nothing restarted) (wall <W>s)
 # and the standalone form exits 2. A lost /health signal is the same
-# abort: a zero nobody observed is not a zero. Without the switch the drain
-# always lands, exactly as before — the nightly restart must keep landing
-# on a busy night. Forwarded to the -Detach child.
+# abort: a zero nobody observed is not a zero.
+# #1541 - the zero is asked for TWICE. The sample read at the action
+# instant is a gate of its own: under -RequireZero a true zero at the
+# decision followed by ANY stream or awaiting client at the action is the
+# same abort, written before the admission freeze is taken:
+#   OUTCOME aborted (<reason>: zero at decision, <K> stream(s) at action [+ <P> client(s) awaiting their first byte] - nothing restarted) (wall <W>s)
+# A SILENT action sample (no door answers at that instant) is the same
+# abort: the wait's own rule, a dead door is not a zero.
+# <W> is the WALL-CLOCK wait and <N> the nominal poll count the line has
+# always carried (#1310): a slow door makes the two differ, and a reader
+# of the OUTCOME line alone must see the real one.
+# Without the switch the drain always lands, exactly as before — the
+# nightly restart must keep landing on a busy night. Forwarded to the
+# -Detach child.
 #
 # -Detach relaunches this script as a hidden child (always powershell.exe,
 # the interpreter the scheduled tasks run) with every argument quoted,
@@ -161,7 +172,8 @@
 #            capture named in the output.
 # Those are the LAUNCHER's codes. The child itself exits 0 (the gesture
 # happened), 1 (it failed, was refused, deferred or was a no-op) or, with
-# -RequireZero only, 2 (no zero was observed, nothing was done — #1466).
+# -RequireZero only, 2 (no zero was observed, nothing was done — #1466; or
+# the zero was gone at the action sample — #1541).
 # Known limit, loud by design: a -Reason VALUE that starts like a parameter
 # name ("-Recreate …") makes the child die at parameter binding — exit 3 with
 # the binding error in the stderr capture, never a silent no-op.
@@ -736,12 +748,21 @@ function Write-DrainOutcome {
         "still running" from "died mid-compose". Every path out of
         Invoke-ClaudishDrainedRestart now writes exactly one OUTCOME line.
     #>
-    param([string]$Kind, [string]$Detail)
+    param([string]$Kind, [string]$Detail, [string]$WallTag = '')
     # #1321 (CR) - the terminal line, kept for a caller that journals its cycle:
     # a restart that neither happened nor deferred is named by THIS cause, never
     # read as "no /health signal".
     $script:DrainOutcome = "${Kind}: $Detail"
-    Write-DrainLog "OUTCOME ${Kind} ($Detail)"
+    # #1541 - $WallTag is the wait's WALL-CLOCK suffix (" (wall 12s)"), the one
+    # the RESTART lines of the same run end with. Every OUTCOME line that
+    # names the NOMINAL wait ("no zero within 3s", "signal lost after 3s")
+    # names the real one too: a door that answers in 3 s made a 6 s budget
+    # wait 12 s while this line said "within 3s" (po-2026), and a caller that
+    # reads THIS line alone under-reads the wait. It goes AFTER the detail, in
+    # the position it holds on every RESTART line, so the nominal counter
+    # stays where the log lines have always carried it. The record keeps
+    # "Kind: Detail": its readers test the prefix (aborted:, deferred:).
+    Write-DrainLog "OUTCOME ${Kind} ($Detail)$WallTag"
 }
 
 function Get-DrainLogMessageTail {
@@ -1314,7 +1335,7 @@ function Invoke-ClaudishDrainedRestartImpl {
         # #1395 — forwarded to the impl; the image guard's deliberate escape.
         [switch]$AllowImageChange,
         # #1466 — the gesture happens ONLY on an observed true zero (see the
-        # wait loop). No zero within the budget: no docker call, one OUTCOME
+        # wait loop). No zero within the budget: no docker verb, one OUTCOME
         # "aborted", $false.
         [switch]$RequireZero,
         # #368 — collector script for the pre-gesture failover-events tick.
@@ -1729,8 +1750,12 @@ function Invoke-ClaudishDrainedRestartImpl {
                     # the first read: an elective restart cuts nothing it
                     # cannot count.
                     $script:DrainDeferral = [pscustomobject]@{ NoSignal = $true; Streams = 0; Pending = 0; Quietest = $seenMin; Cap = $MaxCut; Waited = $waited }
-                    Write-DrainLog "RESTART DEFERRED ($Reason): lost the activeStreams signal after ${waited}s - an elective restart does not cut an unknown number of clients (cap $MaxCut, #1291) - nothing restarted (wall $([int][math]::Floor($drainClock.Elapsed.TotalSeconds))s)"
-                    Write-DrainOutcome "deferred" "${Reason}: /health signal lost after ${waited}s, cap $MaxCut - nothing restarted"
+                    # #1541 - one wall reading for both lines: the nominal
+                    # waited counter under-counts a slow door (#1310), so
+                    # the terminal line names the clock too.
+                    $lostWallTag = " (wall $([int][math]::Floor($drainClock.Elapsed.TotalSeconds))s)"
+                    Write-DrainLog "RESTART DEFERRED ($Reason): lost the activeStreams signal after ${waited}s - an elective restart does not cut an unknown number of clients (cap $MaxCut, #1291) - nothing restarted$lostWallTag"
+                    Write-DrainOutcome "deferred" "${Reason}: /health signal lost after ${waited}s, cap $MaxCut - nothing restarted" $lostWallTag
                     return $false
                 }
                 if ($RequireZero) {
@@ -1738,8 +1763,10 @@ function Invoke-ClaudishDrainedRestartImpl {
                     # nobody can say whether a zero came (a zero seen BEFORE
                     # the loss would already have ended the wait). The
                     # default path proceeds, below; this one stops.
-                    Write-DrainLog "RESTART ABORTED ($Reason): lost the activeStreams signal after ${waited}s — every door silent ($($probeDoors -join ', ')) — no true zero was observed, nothing restarted (-RequireZero, #1466) (wall $([int][math]::Floor($drainClock.Elapsed.TotalSeconds))s)"
-                    Write-DrainOutcome "aborted" "${Reason}: /health signal lost after ${waited}s — no zero observed, nothing restarted"
+                    # #1541 - the same wall tag on the terminal line.
+                    $lostWallTag = " (wall $([int][math]::Floor($drainClock.Elapsed.TotalSeconds))s)"
+                    Write-DrainLog "RESTART ABORTED ($Reason): lost the activeStreams signal after ${waited}s — every door silent ($($probeDoors -join ', ')) — no true zero was observed, nothing restarted (-RequireZero, #1466)$lostWallTag"
+                    Write-DrainOutcome "aborted" "${Reason}: /health signal lost after ${waited}s — no zero observed, nothing restarted" $lostWallTag
                     return $false
                 }
                 Write-DrainLog "RESTART ($Reason): lost the activeStreams signal after ${waited}s — every door silent ($($probeDoors -join ', ')) — proceeding (wall $([int][math]::Floor($drainClock.Elapsed.TotalSeconds))s)"
@@ -1802,7 +1829,10 @@ function Invoke-ClaudishDrainedRestartImpl {
                 $pendingNote = ''
                 if ($pending -gt 0) { $pendingNote = " + $pending client(s) awaiting their first byte" }
                 Write-DrainLog "RESTART ABORTED ($Reason): started at $initial stream(s), waited ${waited}s, no true zero — quietest was $seenMin stream(s)$pendingNote — nothing restarted (-RequireZero, #1466)$wallTag"
-                Write-DrainOutcome "aborted" "${Reason}: no zero within ${waited}s, quietest was $seenMin stream(s) — nothing restarted"
+                # #1541 - $wallTag on the terminal line: "within ${waited}s"
+                # is the NOMINAL poll count, $wallSec the clock that ended
+                # the wait (#1310). The two differ on a slow door.
+                Write-DrainOutcome "aborted" "${Reason}: no zero within ${waited}s, quietest was $seenMin stream(s) — nothing restarted" $wallTag
                 return $false
             }
         }
@@ -1864,6 +1894,50 @@ function Invoke-ClaudishDrainedRestartImpl {
         $preRestartAt = Get-Date
         $scriptDelayMs = [int](($preRestartAt - $decisionAt).TotalMilliseconds)
         Write-DrainLog "RESTART ($Reason): decision->action ${scriptDelayMs}ms; streams at decision $decisionCount, at action $($preRestartCount)"
+        if ($RequireZero) {
+            # #1541 — the action sample is a SECOND gate, not only a
+            # measurement. "Only on a zero" is asked of the wait AND of the
+            # instant the gesture is about to happen: a client admitted
+            # between the decision read and this one (measured by po-2026: 0
+            # at decision, 6 at action — and the gesture landed) is exactly
+            # what that consent exists to refuse. The predicate is the wait's
+            # own (#1262): a client awaiting its first byte is not a zero
+            # either. Same abort as #1466 — the standalone form exits 2 on
+            # it — and nothing was armed yet: the admission freeze is taken
+            # below, so there is none to release.
+            # A SILENT action sample aborts too: the wait's own lost-signal
+            # branch does not read a dead door as a zero, and this is the
+            # same ask. A single last refusal, milliseconds after a zero was
+            # read, is not worth a cut nobody can see (the #1466 first-read
+            # abort is the same rule).
+            # NOT decided here, on purpose: a client admitted AFTER this
+            # sample, during the tick below (on a consenting seat the freeze
+            # shuts that window; elsewhere it stays open for the tick's
+            # length — a second sample right before the verb would be the
+            # complete form, out of this grain's scope).
+            $actionSilent = $null -eq $preHealth
+            $actionActive = $null
+            $actionPending = $null
+            if (-not $actionSilent) {
+                $actionActive = $preHealth.ActiveStreams
+                $actionPending = $preHealth.PendingRequests
+            }
+            if ($actionSilent -or -not ($actionActive -le 0 -and $actionPending -le 0)) {
+                $pendingNote = ''
+                if ($null -ne $actionPending -and $actionPending -gt 0) { $pendingNote = " + $actionPending client(s) awaiting their first byte" }
+                if ($actionSilent) {
+                    Write-DrainLog "RESTART ABORTED ($Reason): waited ${waited}s for a true zero, read $decisionCount at decision — the action sample came back silent (no door answered: $($probeDoors -join ', ')) — nothing restarted (-RequireZero, #1541)$wallTag"
+                    Write-DrainOutcome "aborted" "${Reason}: zero at decision, no /health signal at action — nothing restarted" $wallTag
+                } else {
+                    Write-DrainLog "RESTART ABORTED ($Reason): waited ${waited}s for a true zero, read $decisionCount at decision — the action sample read $actionActive stream(s)$pendingNote — nothing restarted (-RequireZero, #1541)$wallTag"
+                    Write-DrainOutcome "aborted" "${Reason}: zero at decision, $actionActive stream(s) at action$pendingNote — nothing restarted" $wallTag
+                }
+                # #1321 - "what this gesture cuts" is unset when there is no
+                # gesture (the decision instant above wrote the zero it read).
+                $script:DrainCutClients = $null
+                return $false
+            }
+        }
     }
     # #306 — opt-in admission freeze for the gesture window: new admissions
     # get 503 + Retry-After from the proxy while the restart runs. Consent-
