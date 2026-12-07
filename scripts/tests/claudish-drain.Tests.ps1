@@ -5053,4 +5053,37 @@ Describe 'Invoke-ClaudishDrainedRestart — -RequireZero, the gesture only on a 
             ([string](Read-SharedRaw1466 -Path $out[0].FullName)) | Should -Match 'OUTCOME aborted' -Because $evidence
         } finally { Remove-FakeBusyProxy1466 $fake }
     }
+
+    It '-MaxCut keeps precedence on a signal lost MID-wait too: deferred, never aborted (#1291 unchanged)' {
+        Reset-DrainFixture1466
+        # w0 = the initial sample; w1 and w2 answer 6; the poll at w3 finds
+        # every door silent. The first-read half is pinned above; this is the
+        # other site of the same ordering.
+        $script:HealthSeries1466 = @(6, 6, 6)
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1466-capped-lost' -ProbeClaudishHome $script:ProbeHome1466 -Url 'http://127.0.0.1:1' -MaxWait 8 -PollSec 1 -RequireZero -MaxCut 10
+        $r | Should -BeFalse
+        Get-CallsText | Should -Not -Match '(?m)^(?!port )\S'
+        $log = Get-DrainLogText
+        $log | Should -Match 'OUTCOME deferred \(pin-1466-capped-lost: /health signal lost after 3s, cap 10 - nothing restarted\)'
+        $log | Should -Not -Match 'OUTCOME aborted'
+        $script:DrainOutcome | Should -BeLike 'deferred:*'
+        $script:DrainDeferral.NoSignal | Should -BeTrue
+    }
+
+    It 'the real entry point: -RequireZero on a run REFUSED for another cause still exits 1 - code 2 is the abort alone' {
+        Reset-DrainFixture1466
+        # -Recreate without -EnvFile refuses at the impl's first guard: no
+        # network read, no verb. A caller that branches on 2 ("nothing was
+        # attempted, relaunch when quieter") must never read a refusal - or a
+        # FAILED recreate - as that.
+        $childHome = New-ChildHome1466 -Name 'rq-refused-home'
+        $log = Join-Path $childHome 'drain.log'
+        $res = Invoke-RealChild1466 -ChildArgs @('-Reason', 'pin-1466-refused', '-ClaudishHome', $childHome, '-LogPath', $log,
+            '-ProxyUrl', 'http://127.0.0.1:1', '-MaxWaitSec', 2, '-RequireZero', '-Recreate')
+        $res.ExitCode | Should -Be 1 -Because $res.Text
+        $raw = [string](Read-SharedRaw1466 -Path $log)
+        $raw | Should -Match 'OUTCOME refused \(pin-1466-refused: -Recreate without -EnvFile'
+        (Get-CallsText) | Should -Be ''
+    }
 }
