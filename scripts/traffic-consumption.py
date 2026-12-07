@@ -144,6 +144,13 @@ _LOT = _load_lane_out_trend()
 
 
 # Lane provider par nom de modele servit (l'en-tete resp porte le modele FINAL).
+# #1547: a PREPAID id spelled like a PAYG family is read from EXACT_LANES,
+# BEFORE the family rules — the #1543 ordering of plan_of() in payg-by-role.py
+# (explicit lookup first, family fallback second). The served name alone does
+# not tell the two apart, so the order is what classifies the alias.
+EXACT_LANES = {
+    "deepseek-v4.1-flash-1017": "qwen-token-plan",  # alias of the Qwen plan (prepaid)
+}
 LANES = [
     (re.compile(r"^glm-"), "gc@ GLM Coding"),
     (re.compile(r"^MiniMax", re.I), "mmc@ MiniMax"),
@@ -152,6 +159,18 @@ LANES = [
     # #564: survives minor/major bumps — `gpt-5.6-sol` pinned the lane, `gpt-6.1-sol`
     # (post-#307 served id) fell through to an unnamed lane.
     (re.compile(r"^gpt-[5-9][.\d]*-sol|^codex", re.I), "cx@ Sol (OpenAI Pro)"),
+    # #1547: one lane per Codex variant — Terra and Luna were unnamed lanes (the
+    # served id stood as its own lane name). Same plan as Sol: payg-by-role.py's
+    # PLAN serves them from "the same account as gpt-6.1-sol".
+    (re.compile(r"^gpt-[5-9][.\d]*-terra", re.I), "cx@ Terra (OpenAI Pro)"),
+    (re.compile(r"^gpt-[5-9][.\d]*-luna", re.I), "cx@ Luna (OpenAI Pro)"),
+    # #1547: the local engine lane (`vllm` is the built-in vLLM provider; the plan
+    # is spelled as in payg-by-role.py). 19 chars: the lane column is 24 wide.
+    (re.compile(r"^swift", re.I), "vllm@ swift (local)"),
+    # #1547: Kimi Coding (`kc`). FALSIFICATION: a `kimi-*` id served by the
+    # metered Moonshot API would read as the Coding plan — the served name alone
+    # cannot tell the two; split this row the day that lane exists.
+    (re.compile(r"^k3|^kimi", re.I), "kc@ Kimi Coding"),
     (re.compile(r"^claude-"), "native-anthropic"),
     # #555: a bare role name as the SERVED model only happens on the native lane
     # (every other lane serves its resolved target id); the native pin (#218)
@@ -165,6 +184,10 @@ NO_CACHE_LANES = {"gc@ GLM Coding", "ds@ PAYG"}
 
 
 def lane_for(model):
+    # #1547: explicit lookup first, family fallback second (the #1543 ordering).
+    exact = EXACT_LANES.get(model)
+    if exact is not None:
+        return exact
     for rx, lane in LANES:
         if rx.match(model):
             return lane
