@@ -109,24 +109,44 @@ BeforeAll {
     }
 
     function New-SandboxTool {
-        # A copy of the tool whose module is ONE exact edit away from the delivered
-        # one: a fault put there on purpose, to see a guard refuse it. The copy
-        # imports the module that sits next to it, under the module's own name --
+        # A copy of the tool ONE exact edit away from the delivered one: a fault put
+        # there on purpose, to see a guard refuse it. By default the edit is in the
+        # copy's MODULE, the one it imports, under the module's own name --
         # Restore-DeliveredModule puts the delivered one back on top afterwards.
+        # -InScript puts the edit in the copy's SCRIPT instead, its module being the
+        # delivered one: for a guard that lives in the script and has nothing to
+        # refuse unless the script itself is at fault.
         # It fails loudly when the anchor is not found exactly once: a fault that
         # lands elsewhere is not the fault the test is about.
-        param([string]$Name, [string]$Anchor, [string]$With)
+        param([string]$Name, [string]$Anchor, [string]$With, [switch]$InScript)
         $sandbox = Join-Path $script:TempRoot $Name
         $lib = Join-Path $sandbox 'lib'
         New-Item -ItemType Directory -Path $lib | Out-Null
         $module = [System.IO.File]::ReadAllText($script:ModulePath)
-        $found = ([regex]::Matches($module, [regex]::Escape($Anchor))).Count
-        if ($found -ne 1) {
-            throw ("the anchor is found {0} time(s) in the module, expected exactly 1: {1}" -f $found, $Anchor.Trim())
+        $tool = Join-Path $sandbox 'claudish-key-alignment.ps1'
+        if ($InScript) {
+            # Decoded with its BOM, if it has one, as a first character: written back
+            # without one, it comes out as the same three bytes.
+            $source = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($script:ScriptPath))
+            $target = 'script'
         }
-        [System.IO.File]::WriteAllText((Join-Path $lib 'claudish-key.psm1'), $module.Replace($Anchor, $With), $script:Utf8NoBom)
-        Copy-Item -LiteralPath $script:ScriptPath -Destination (Join-Path $sandbox 'claudish-key-alignment.ps1')
-        return (Join-Path $sandbox 'claudish-key-alignment.ps1')
+        else {
+            $source = $module
+            $target = 'module'
+        }
+        $found = ([regex]::Matches($source, [regex]::Escape($Anchor))).Count
+        if ($found -ne 1) {
+            throw ("the anchor is found {0} time(s) in the {1}, expected exactly 1: {2}" -f $found, $target, $Anchor.Trim())
+        }
+        if ($InScript) {
+            [System.IO.File]::WriteAllText((Join-Path $lib 'claudish-key.psm1'), $module, $script:Utf8NoBom)
+            [System.IO.File]::WriteAllText($tool, $source.Replace($Anchor, $With), $script:Utf8NoBom)
+        }
+        else {
+            [System.IO.File]::WriteAllText((Join-Path $lib 'claudish-key.psm1'), $source.Replace($Anchor, $With), $script:Utf8NoBom)
+            Copy-Item -LiteralPath $script:ScriptPath -Destination $tool
+        }
+        return $tool
     }
 
     function Restore-DeliveredModule {
@@ -822,6 +842,243 @@ Describe 'claudish-key-alignment.ps1' {
             finally { Restore-DeliveredModule }
             # Without this guard the file would be written (and only the read-back
             # would catch it, after the fact, with a backup left behind).
+            (Get-Command Set-HeaderValue).Module.Path | Should -Be $script:ModulePath
+        }
+    }
+
+    Context 'a fault put in the module on purpose, when the key line is appended' {
+        # The append branch's guard: the new line must be the only change in the
+        # header block. The delivered module appends exactly the line it was asked
+        # for and touches nothing else, so with it the guard never refuses. It is
+        # exercised once per condition -- the count of lines, the other lines, the
+        # appended line itself -- against a copy whose module is one edit away.
+        # Without the guard the file is written, and only the read-back catches it
+        # afterwards, with a backup left behind; for the first fault the file then
+        # holds a key the container refuses.
+        BeforeAll {
+            # The append branch's last statement: the new line goes after the last
+            # kept one.
+            $appendAnchor = '$newLines = @($newLines + ("{0}: {1}" -f $Name, $Value))'
+            # No key line, and trailing spaces on the other header: a fault has
+            # exactly one other line to touch.
+            $appendBlock = 'X-Claudish-Machine: test-seat   '
+        }
+
+        It 'is not the file that refuses: on the delivered module the same file gets its key line appended, and the other line keeps its bytes' {
+            $dump = Write-TestDump -Name 'append-control.env'
+            $settings = Write-TestSettings -Name 'append-control.json' -Block $appendBlock
+            $r = Invoke-Tool -Settings $settings -Dump $dump -Apply
+            $r.Exit | Should -Be 0
+            $r.Output | Should -Match 'APPLIED'
+            $lines = @(Get-HeaderLines ([string]([System.IO.File]::ReadAllText($settings) | ConvertFrom-Json).env.ANTHROPIC_CUSTOM_HEADERS))
+            ($lines -join '|') | Should -Be ('X-Claudish-Machine: test-seat   |x-proxy-key: ' + $script:KeyCurrent)
+            $script:CreatedFiles += @(Get-ChildItem -LiteralPath $script:TempRoot -Filter 'append-control.json.bak-*' | ForEach-Object { $_.FullName })
+        }
+        It 'refuses an appended line that is not the container key, and writes nothing' {
+            $dump = Write-TestDump -Name 'append-key.env'
+            # The line is appended in the key's upper-case form: one line more, the
+            # other line intact -- and not the key that was asked for.
+            $fault = '$newLines = @($newLines + ("{0}: {1}" -f $Name, $Value.ToUpperInvariant()))'
+            $copy = New-SandboxTool -Name 'append-key' -Anchor $appendAnchor -With $fault
+            try {
+                $settings = Write-TestSettings -Name 'append-key.json' -Block $appendBlock
+                $before = [System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))
+                $r = Invoke-Tool -Settings $settings -Dump $dump -Apply -ToolPath $copy
+                $r.Exit | Should -Be 2
+                $r.Output | Should -Match 'APPLY REFUSED - the appended line would not be the only change in the header block; nothing written'
+                ([System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))) -ceq $before | Should -BeTrue
+                @(Get-ChildItem -LiteralPath $script:TempRoot -Filter 'append-key.json.bak-*').Count | Should -Be 0
+                foreach ($key in @($script:KeyOld, $script:KeyCurrent, $script:KeyPrevious, $script:KeyOther, $script:KeyCurrent.ToUpperInvariant())) {
+                    $r.Output.Contains($key) | Should -BeFalse
+                }
+            }
+            finally { Restore-DeliveredModule }
+            # The copy's module does not outlive the test.
+            (Get-Command Set-HeaderValue).Module.Path | Should -Be $script:ModulePath
+        }
+        It 'refuses an append that changes another line of the block, and writes nothing' {
+            $dump = Write-TestDump -Name 'append-other.env'
+            # The line is appended as asked AND the other header is trimmed: its
+            # trailing spaces are gone.
+            $fault = $appendAnchor + "`n" + '        $newLines[0] = $newLines[0].TrimEnd()'
+            $copy = New-SandboxTool -Name 'append-other' -Anchor $appendAnchor -With $fault
+            try {
+                $settings = Write-TestSettings -Name 'append-other.json' -Block $appendBlock
+                $before = [System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))
+                $r = Invoke-Tool -Settings $settings -Dump $dump -Apply -ToolPath $copy
+                $r.Exit | Should -Be 2
+                $r.Output | Should -Match 'APPLY REFUSED - the appended line would not be the only change in the header block; nothing written'
+                ([System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))) -ceq $before | Should -BeTrue
+                @(Get-ChildItem -LiteralPath $script:TempRoot -Filter 'append-other.json.bak-*').Count | Should -Be 0
+                foreach ($key in @($script:KeyOld, $script:KeyCurrent, $script:KeyPrevious, $script:KeyOther)) {
+                    $r.Output.Contains($key) | Should -BeFalse
+                }
+            }
+            finally { Restore-DeliveredModule }
+            (Get-Command Set-HeaderValue).Module.Path | Should -Be $script:ModulePath
+        }
+        It 'refuses an append that brings one line too many, and writes nothing' {
+            $dump = Write-TestDump -Name 'append-extra.env'
+            # The line is appended as asked, the other line intact -- and an empty
+            # line follows it: the block gains two lines, not one.
+            $fault = '$newLines = @($newLines + ("{0}: {1}" -f $Name, $Value), '''')'
+            $copy = New-SandboxTool -Name 'append-extra' -Anchor $appendAnchor -With $fault
+            try {
+                $settings = Write-TestSettings -Name 'append-extra.json' -Block $appendBlock
+                $before = [System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))
+                $r = Invoke-Tool -Settings $settings -Dump $dump -Apply -ToolPath $copy
+                $r.Exit | Should -Be 2
+                $r.Output | Should -Match 'APPLY REFUSED - the appended line would not be the only change in the header block; nothing written'
+                ([System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))) -ceq $before | Should -BeTrue
+                @(Get-ChildItem -LiteralPath $script:TempRoot -Filter 'append-extra.json.bak-*').Count | Should -Be 0
+                foreach ($key in @($script:KeyOld, $script:KeyCurrent, $script:KeyPrevious, $script:KeyOther)) {
+                    $r.Output.Contains($key) | Should -BeFalse
+                }
+            }
+            finally { Restore-DeliveredModule }
+            (Get-Command Set-HeaderValue).Module.Path | Should -Be $script:ModulePath
+        }
+    }
+
+    Context 'a fault put in the script on purpose' {
+        # Five guards live in the script and have nothing to refuse unless the script
+        # itself is at fault. Two read the rewritten text before the first write: it
+        # must parse, and the block it decodes to must be the block that was meant.
+        # One checks the backup before the replace: a byte-for-byte copy of the
+        # original, or nothing is written. Two read the file back after the write:
+        # it must parse, and it must hold the container key. Each is exercised
+        # against a copy of the tool whose SCRIPT is one edit away; the module of
+        # that copy is the delivered one.
+        BeforeAll {
+            # The one line that encodes the block about to be written.
+            $encodeAnchor = '$newBlockEncoded = ConvertTo-Json $newBlock -Compress'
+            # The one line that writes the original to its backup.
+            $backupAnchor = '[System.IO.File]::WriteAllBytes($backup, $originalBytes)'
+            # The one line that writes the new content to the temporary file.
+            $writeAnchor = '[System.IO.File]::WriteAllBytes($temp, $outBytes)'
+        }
+
+        It 'refuses a rewritten text that does not parse, and writes nothing' {
+            $dump = Write-TestDump -Name 'fault-parse.env'
+            # A quote too many in front of the encoded block: every length still adds
+            # up, so the proof on bytes passes -- and the text is no longer JSON.
+            $fault = '$newBlockEncoded = ''"'' + (ConvertTo-Json $newBlock -Compress)'
+            $copy = New-SandboxTool -Name 'fault-parse' -Anchor $encodeAnchor -With $fault -InScript
+            try {
+                $settings = Write-TestSettings -Name 'fault-parse.json' -Block (New-Block $script:KeyOld)
+                $before = [System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))
+                $r = Invoke-Tool -Settings $settings -Dump $dump -Apply -ToolPath $copy
+                $r.Exit | Should -Be 2
+                $r.Output | Should -Match 'APPLY REFUSED - the rewritten text is not valid JSON; nothing written'
+                ([System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))) -ceq $before | Should -BeTrue
+                @(Get-ChildItem -LiteralPath $script:TempRoot -Filter 'fault-parse.json.bak-*').Count | Should -Be 0
+                foreach ($key in @($script:KeyOld, $script:KeyCurrent, $script:KeyPrevious, $script:KeyOther)) {
+                    $r.Output.Contains($key) | Should -BeFalse
+                }
+            }
+            finally { Restore-DeliveredModule }
+            (Get-Command Set-HeaderValue).Module.Path | Should -Be $script:ModulePath
+        }
+        It 'refuses a block that does not decode back to the one that was meant, and writes nothing' {
+            $dump = Write-TestDump -Name 'fault-decode.env'
+            # The block is encoded with a space where it carried a hyphen: the text
+            # parses, and no longer says what the tool meant to write. Without the
+            # guard the file is written that way, and the read-back does not see it:
+            # the key line is intact.
+            $fault = '$newBlockEncoded = (ConvertTo-Json $newBlock -Compress).Replace(''test-seat'', ''test seat'')'
+            $copy = New-SandboxTool -Name 'fault-decode' -Anchor $encodeAnchor -With $fault -InScript
+            try {
+                $settings = Write-TestSettings -Name 'fault-decode.json' -Block (New-Block $script:KeyOld)
+                $before = [System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))
+                $r = Invoke-Tool -Settings $settings -Dump $dump -Apply -ToolPath $copy
+                $r.Exit | Should -Be 2
+                $r.Output | Should -Match 'APPLY REFUSED - the rewritten header block does not read back as expected; nothing written'
+                ([System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))) -ceq $before | Should -BeTrue
+                @(Get-ChildItem -LiteralPath $script:TempRoot -Filter 'fault-decode.json.bak-*').Count | Should -Be 0
+                foreach ($key in @($script:KeyOld, $script:KeyCurrent, $script:KeyPrevious, $script:KeyOther)) {
+                    $r.Output.Contains($key) | Should -BeFalse
+                }
+            }
+            finally { Restore-DeliveredModule }
+            (Get-Command Set-HeaderValue).Module.Path | Should -Be $script:ModulePath
+        }
+        It 'says FAILED, and names the backup, when the backup is not a copy of the original, and the settings file is untouched' {
+            $dump = Write-TestDump -Name 'fault-backup.env'
+            # The backup gets the NEW content where the original was meant to go. It is
+            # read back and compared before the replace: without the comparison the
+            # replace goes through on a backup that holds no original.
+            $fault = '[System.IO.File]::WriteAllBytes($backup, $outBytes)'
+            $copy = New-SandboxTool -Name 'fault-backup' -Anchor $backupAnchor -With $fault -InScript
+            try {
+                $settings = Write-TestSettings -Name 'fault-backup.json' -Block (New-Block $script:KeyOld)
+                $before = [System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))
+                $r = Invoke-Tool -Settings $settings -Dump $dump -Apply -ToolPath $copy
+                $r.Exit | Should -Be 2
+                $r.Output | Should -Match 'APPLY FAILED - backup .* is not a byte-for-byte copy of the original; the settings file was not touched; the backup is'
+                $r.Output.Contains('APPLIED') | Should -BeFalse
+                ([System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))) -ceq $before | Should -BeTrue
+                $backups = @(Get-ChildItem -LiteralPath $script:TempRoot -Filter 'fault-backup.json.bak-*')
+                $backups.Count | Should -Be 1
+                # The fault was in place: what the backup holds is not the original.
+                ([System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($backups[0].FullName))) -cne $before | Should -BeTrue
+                $r.Output.Contains($backups[0].FullName) | Should -BeTrue
+                $script:CreatedFiles += $backups[0].FullName
+                foreach ($key in @($script:KeyOld, $script:KeyCurrent, $script:KeyPrevious, $script:KeyOther)) {
+                    $r.Output.Contains($key) | Should -BeFalse
+                }
+            }
+            finally { Restore-DeliveredModule }
+            (Get-Command Set-HeaderValue).Module.Path | Should -Be $script:ModulePath
+        }
+        It 'says FAILED, and names the backup, when the written file does not parse' {
+            $dump = Write-TestDump -Name 'fault-written-parse.env'
+            # The temporary file gets a brace where the new content was meant to go.
+            $fault = '[System.IO.File]::WriteAllBytes($temp, $utf8.GetBytes(''{''))'
+            $copy = New-SandboxTool -Name 'fault-written-parse' -Anchor $writeAnchor -With $fault -InScript
+            try {
+                $settings = Write-TestSettings -Name 'fault-written-parse.json' -Block (New-Block $script:KeyOld)
+                $before = [System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))
+                $r = Invoke-Tool -Settings $settings -Dump $dump -Apply -ToolPath $copy
+                $r.Exit | Should -Be 2
+                $r.Output | Should -Match 'APPLY FAILED - the written file does not parse; restore from'
+                $r.Output.Contains('APPLIED') | Should -BeFalse
+                # The backup is where the guard says: a byte-for-byte copy of the original.
+                $backups = @(Get-ChildItem -LiteralPath $script:TempRoot -Filter 'fault-written-parse.json.bak-*')
+                $backups.Count | Should -Be 1
+                ([System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($backups[0].FullName))) -ceq $before | Should -BeTrue
+                $r.Output.Contains($backups[0].FullName) | Should -BeTrue
+                $script:CreatedFiles += $backups[0].FullName
+                foreach ($key in @($script:KeyOld, $script:KeyCurrent, $script:KeyPrevious, $script:KeyOther)) {
+                    $r.Output.Contains($key) | Should -BeFalse
+                }
+            }
+            finally { Restore-DeliveredModule }
+            (Get-Command Set-HeaderValue).Module.Path | Should -Be $script:ModulePath
+        }
+        It 'says FAILED, not APPLIED, when the file does not read back as the container key, and leaves the backup' {
+            $dump = Write-TestDump -Name 'fault-written-key.env'
+            # The temporary file gets the ORIGINAL content: the replace goes through,
+            # and the file still holds the stale key.
+            $fault = '[System.IO.File]::WriteAllBytes($temp, $originalBytes)'
+            $copy = New-SandboxTool -Name 'fault-written-key' -Anchor $writeAnchor -With $fault -InScript
+            try {
+                $settings = Write-TestSettings -Name 'fault-written-key.json' -Block (New-Block $script:KeyOld)
+                $before = [System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))
+                $r = Invoke-Tool -Settings $settings -Dump $dump -Apply -ToolPath $copy
+                $r.Exit | Should -Be 2
+                $r.Output | Should -Match 'APPLY FAILED - the client key does not read back as the container key; restore from'
+                $r.Output.Contains('APPLIED') | Should -BeFalse
+                ([System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($settings))) -ceq $before | Should -BeTrue
+                $backups = @(Get-ChildItem -LiteralPath $script:TempRoot -Filter 'fault-written-key.json.bak-*')
+                $backups.Count | Should -Be 1
+                ([System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($backups[0].FullName))) -ceq $before | Should -BeTrue
+                $r.Output.Contains($backups[0].FullName) | Should -BeTrue
+                $script:CreatedFiles += $backups[0].FullName
+                foreach ($key in @($script:KeyOld, $script:KeyCurrent, $script:KeyPrevious, $script:KeyOther)) {
+                    $r.Output.Contains($key) | Should -BeFalse
+                }
+            }
+            finally { Restore-DeliveredModule }
             (Get-Command Set-HeaderValue).Module.Path | Should -Be $script:ModulePath
         }
     }
