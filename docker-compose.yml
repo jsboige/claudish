@@ -287,6 +287,18 @@ services:
       # must never spill onto the local engine when the haiku nominal walls).
       # Startup read — a flip needs a recreate.
       - CLAUDISH_FAILOVER_STEP_EXCLUDE=${CLAUDISH_FAILOVER_STEP_EXCLUDE:-}
+      # #1505 — throughput cap on a cascade's LAST step:
+      # "role:stepTarget:rpm:maxWaitMs,…" (the split is positional from the END,
+      # so a colon-bearing target survives). Only the role's LAST step can be
+      # capped; any other placement is refused at load with a stderr warning and
+      # the entry is ignored. The attempt reserves a slot at the rate and WAITS
+      # for it (bounded, abort-aware, before any upstream call) — a slot past
+      # the bound is answered at once with the labelled 529 the #1477 patience
+      # answers with. Unset = inert. The whole value "0"/"none"/"off" is a kill
+      # switch read PER REQUEST; the parameters themselves are a startup read —
+      # a flip needs a recreate. Arming it is an explicit maintainer decision
+      # (issue #1505, arbitration 06/12).
+      - CLAUDISH_FAILOVER_LAST_CAP=${CLAUDISH_FAILOVER_LAST_CAP:-}
       # #1490 — per-machine role NOMINAL, a routing choice and NOT an arm:
       # "role@machine=target,…" (e.g. sonnet@myia-po-2025=cx@gpt-6.1-terra).
       # That machine's requests for the role resolve to the target as the

@@ -47,6 +47,7 @@
  * Friday-03h-style resets self-detect.
  */
 
+import { initLastStepRateCap, resetLastStepRateCapForTests } from "../handlers/shared/last-step-rate-cap.js";
 import { logStderr } from "../logger.js";
 import { parseModelSpec } from "../providers/model-parser.js";
 
@@ -842,6 +843,16 @@ export function initFailover(env: NodeJS.ProcessEnv = process.env): void {
       }`
     );
   }
+
+  // #1505 — the last-step throughput cap. Parsed AFTER the cascade rules exist:
+  // an entry names the role's LAST step and is validated against it (any other
+  // placement is refused here, with a stderr warning, and the proxy starts).
+  // Disarmed by default: unset = zero entries, and the cascade loop's read is a
+  // single null test. The kill switch (`=0`) is read per request by the module.
+  initLastStepRateCap(env, {
+    roles: FAILOVER_ROLES,
+    stepsOf: (role) => rules.get(role as FailoverRole)?.steps,
+  });
 
   if (configArmedRoles.size > 0 || walled.size > 0 || rules.size > 0) {
     const parts: string[] = [];
@@ -3470,6 +3481,7 @@ export function resetFailoverForTests(env?: NodeJS.ProcessEnv): void {
     dwellYieldTombstones.clear();
     roleNominalResolver = null;
     roleNominalBucketResolver = null;
+    resetLastStepRateCapForTests();
     armAfterRefusals = 2;
     armGraceMs = 0;
     armRetryAfterCeilingMs = 120_000;

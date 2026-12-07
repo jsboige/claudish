@@ -996,3 +996,161 @@ Both refusals (budget and stop) log a `[Lane…] REFUSE` **stdout** line
 streams, but an operator capturing `2> file` would read a false zero) — the
 lane report's refusal feed, since a refused request writes no capture (it
 never reaches `logRequest`).
+
+# #1505 — throughput cap on a cascade's LAST step (2026-12-07)
+
+A cap on the **rate at which a cascade's last step is asked**, disarmed by
+default. Implementation: `packages/cli/src/handlers/shared/last-step-rate-cap.ts`;
+the one call site is the top of the serve branch in `proxy-server.ts`
+(`handleWithCascade`, immediately before the upstream attempt), so the wait sits
+**before** any upstream call and before the budget/session ledgers open.
+
+## The constat it answers
+
+Hub po-2025, 06/12: the sonnet nominal (z.ai `glm-5.4`) hit its 5-hour wall and
+every request of the wall landed on the cascade's LAST step (`ds@deepseek-flash`,
+PAYG). Arrivals multiplied **×4.5 to ×6** on every machine at once (213 → 1 244
+requests per 10 min, 89.5 % of sonnet responses on PAYG). The cause is a rate
+jump, not a price one: under the nominal, agent loops were bound by GLM latency
+(p50 10.8 s, p90 164.7 s, the hub's 1302 patience included); PAYG released that
+bound (p50 1.6 s, p90 4.8 s), so every loop turned faster and billed more.
+Most of a wall's cost is that jump.
+
+The #654 endpoint token budget cannot bound this: it rides the #431 busy skip,
+and a **last step has no successor to skip to**. Hence a cap that **waits**,
+in the manner of the #1477 patience, and never skips.
+
+## Semantics: a slot reserved on arrival
+
+- One synchronous reservation per arrival shapes the burst: a request arriving
+  at or after the step's next free slot is served **at once** (the step is
+  below its rate); one whose slot lies inside its bound **waits** for that
+  slot; one whose slot lies **beyond** the bound is answered at once with the
+  labelled 529 below. There is no queue, no FIFO, no wake-order race.
+- A refused (bound) or abandoned (abort) reservation is **released** — the
+  refusal costs the next arrival nothing.
+- The wait is abort-aware through `syncClientAbortSignal(c, body)`: a
+  `stream:false` client that leaves ends it and gets the marked client-gone turn
+  (`handlers/shared/client-gone.ts`, #1209 2/2 — a NON-state for every `ok`
+  consumer). `stream:true` requests are not bound to the client signal (#1209's
+  scope): their wait is bounded by `maxWaitMs` alone.
+- Never-hang: one **unref'd** timer carries the wait (never holds the process
+  open, never leaks); nothing client-visible has been emitted while waiting, so
+  the first-useful-event watchdog is not yet armed; the bound keeps the hold
+  inside the client's own 600 s timeout.
+
+## Configuration
+
+```
+CLAUDISH_FAILOVER_LAST_CAP=<role>:<stepTarget>:<rpm>:<maxWaitMs>[,<role>:…]
+# e.g.
+CLAUDISH_FAILOVER_LAST_CAP=sonnet:ds@deepseek-flash:12:30000
+```
+
+- The split is positional **from the END** (two numbers last), so a target that
+  carries a colon survives (`ollama@llama3.2:3`).
+- The step is **named**, and only the role's **LAST** step can be capped. A
+  non-last step, a target absent from the role's cascade, a role with no
+  cascade, and a **delegation** last step (`role:<r>`, whose concrete is
+  resolved per request) are **refused at load**: one `[Failover] LAST-CAP …`
+  line each on `console.log` (`log(w, true)`), the entry is ignored, the proxy
+  starts. A duplicate role keeps the last entry with a warning.
+- `maxWaitMs` is clamped to `600000` **with a warning** (past the client's own
+  timeout a hold can only answer a client that left).
+- **Parameters are a startup read** (parsed in `initFailover`, validated against
+  the rules just parsed) — changing them needs a recreate (#310).
+- **Kill switch**: the WHOLE value `0` (also `none` / `off`) disarms every
+  entry, read **per request** (`lastCapDisarmed()` re-reads the raw value), so
+  the fleet can disarm an armed cap mid-flight without a recreate.
+- **Unset = inert**: no entry, `readLastStepCap` returns null on the
+  kill-switch read alone, and the cascade loop takes not one added branch.
+  Pinned differentially by `proxy-server-last-step-cap-route.test.ts` (C3):
+  same burst, same statuses, same served-model header, same text — unspaced
+  unset, spaced armed, no cap header and no marker in either.
+
+## The refusal is the #1477 shape
+
+Past the bound the request gets HTTP **529** `overloaded_error`, `Retry-After: 5`,
+header `x-claudish-last-cap: <target>; rpm=…; bound=…ms; wait=…ms`, and a body
+naming the CAP (`Cascade <role> last step <target> is throughput-capped at <rpm>
+req/min … (#1505)`). The wording is load-bearing: **`isQuotaExhaustion` never
+matches it** (pinned with the real classifier on the body), so no bucket wall
+arms and no step is benched — the throttle is the proxy's, not the provider's.
+The last step surfaces the 529 unchanged (`!isIntermediateStep ⇒ return`), and
+`isWiringError` is false for 529.
+
+## Markers (countable in `docker logs`)
+
+- boot: `[Failover] LAST-CAP <role>: last step '<target>' paced at <rpm> req/min,
+  wait bound <ms>ms — ARMED (#1505)`; or `LAST-CAP disarmed — …=0`.
+- load refusals: `[Failover] LAST-CAP <role>: … Entry ignored (#1505)`.
+- per request: `LAST-CAP <role>[<i>] (<target>) waited <n>ms … — serving (#1505)`;
+  `… would wait <n>ms > bound <b>ms … — answering 529 (#1505)`;
+  `… client left <n>ms into the wait, slot released, no upstream call (#1505)`;
+  `… skipped — liveness probe (#1505)`.
+
+## The wait is outside the first-event watchdog's window
+
+A waiting request has emitted nothing client-visible, and the first-useful-event
+watchdog (`withFirstUsefulEventWatchdog`) is armed with the upstream
+**response** inside `ComposedHandler.handle` — that is, strictly after the cap
+wait, which sits in the route. So the wait never eats the window: a request
+that waited 1 000 ms and then met a pings-only upstream still got its full
+400 ms window and ended in the labelled empty-response turn (measured ≈1 404 ms
+in all, 200, `message_stop` — never a cut stream, never a hang). Pinned by C8
+(`CLAUDISH_FIRST_EVENT_TIMEOUT_MS=400` on a live process). The client-gone
+path during the wait is C5.
+
+## A liveness probe forgoes the cap (#1239)
+
+A request carrying `x-claudish-probe: 1` is **served uncapped**: no slot is
+reserved, no bound 529 is sent, and the skip is countable (marker above).
+`liveness-probe.ts` already states the rule — *every wait a busy provider
+triggers is forgone for a probe* — and this cap is one more wait, on our side.
+Two bounds never met here either: a seat's watchdog probes with a **90 s** bound
+where this cap's clamp is **600 s**, so a probe could die inside the wait while
+the hub was healthy and its 2/2 confirmation would restart a healthy sidecar —
+the exact #1239 incident. A 529 is not a substitute: the watchdog reads only a
+**marked** 5xx as "the proxy answered, a provider refused" (#1213), and a cap
+529 has no upstream answer behind it, so it would read as a *hang*.
+
+The exemption is per request; every other request in the same minute keeps the
+cap. Pinned by C7, whose control proves the gate is still armed right after the
+probes (a non-probe takes a slot; the arrival after it pays the interval).
+**Not covered**: the relay's own deep liveness probe does not send the header
+(`docs/reference/ops-scripts.md`), so on a hub whose last step is saturated past
+the bound it can read the cap 529 as `ok:false` and stay in AUTONOMOUS while the
+hub is alive — a stale-mode question, not a stream or availability one, and it
+needs a hub-served cascade plus a saturated cap to arise.
+
+## Out of scope on purpose
+
+The one-shot #299-B overload walk site is **not** gated: it fires once per
+request, much later (after the nominal's patient backoff, ≈305 s), on a nominal
+529 — not the wall-driven arrival rate this cap exists for. A walk onto a capped
+last step therefore pays one uncapped attempt per request. Stated as an open
+point in PR for #1505, not a silent hole.
+
+## Mutation evidence (PR #1505)
+
+Deleting the single `await waitForSlot(…)` in `acquireLastStepCapSlot` (admitting
+every reservation at once) turns **C1** red (gap 13 ms vs ≥150 ms), **C3**'s
+armed half red (3 ms vs ≥300 ms), **C5** red (the departed client paid one
+upstream call: `calls.s1` 2, expected 1), **C7**'s control red (its arrival
+after the first non-probe waited 2.77 ms, expected ≥800 ms) and **C8** red (its
+upstream was hit 4.87 ms after the first, expected ≥800 ms — no wait was paid),
+while C2 (bound), C4 (refusal) and C6 (kill switch) stay green — **13 pass /
+5 fail** on bun 1.4.2. The module was restored from a byte copy and its git
+blob hash is identical before and after (`8004e09e…`).
+
+## Deployment note
+
+`docker-compose.yml` carries the name (`compose-env-coverage.test.ts` requires
+every env name read in non-test sources to be injected or exempt). On a
+compose-deployed container the value is fixed at create time: arming or changing
+the parameters needs a **drained recreate**; only the `0`/`none`/`off` kill
+switch moves without one. `claudish-drain.ps1`'s #716 armed-cascade guard reads
+an explicit role-only list (`CLAUDISH_FAILOVER_(OPUS|SONNET|HAIKU|FABLE)`) and is
+therefore blind to this knob by design — a cap is runtime policy, not an armed
+cascade; a Pester pin holds that (`claudish-drain.Tests.ps1`).
+
