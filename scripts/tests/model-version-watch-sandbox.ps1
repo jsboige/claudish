@@ -24,6 +24,8 @@
 
 param(
     [Parameter(Mandatory = $true)][string]$Sandbox,
+    # #1533: forwarded to the runner's probe ceiling. 0 = the runner's default.
+    [int]$MaxProbes = 0,
     [switch]$DryRun
 )
 
@@ -130,6 +132,7 @@ $params = @{
     DrainScript  = (Join-Path $Sandbox 'drain-fixture.ps1')
 }
 if ($DryRun) { $params.DryRun = $true }
+if ($MaxProbes -gt 0) { $params.MaxProbesPerTick = $MaxProbes }
 # Captured as ONE string then written UTF-8 no BOM: the `*>` form writes
 # UTF-16LE under 5.1, and the suite reads these logs back as text.
 # -Width: Out-String wraps at the console width by default (~100), which cut

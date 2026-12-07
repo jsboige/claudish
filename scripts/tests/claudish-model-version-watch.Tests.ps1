@@ -2233,8 +2233,10 @@ Describe 'model-version-watch.ps1 - probe/apply topology, daily gate, one summar
         $script:text | Should -Match 'Test-VersionEventEmitted -EventsPath \$eventsPath -Kind \$Kind'
         $script:text | Should -Match '-SinceUtc \$dayAgo'
         # the facts that stay true: 5 major-available sites, 2 still-behind
+        # WRITES + the probe gate's READ of the same fact (#1533 — the gate
+        # asks whether this candidate was already refused)
         ([regex]::Matches($script:text, '-Kind major-available')).Count | Should -Be 5
-        ([regex]::Matches($script:text, '-Kind still-behind')).Count | Should -Be 2
+        ([regex]::Matches($script:text, '-Kind still-behind')).Count | Should -Be 3
         # the kind #1513 retired: a major is 'major-available' now
         $script:text | Should -Not -Match "-Kind major-ask"
         # the report-only info event stays a direct write (dedup on the old rule)
@@ -2310,13 +2312,20 @@ Describe 'model-version-watch.ps1 - end to end, hermetic sandbox (#1513)' {
             # The fake internet, keyed by HOST. `serving` is what answers a
             # completion: an id listed but not serving answers 404 naming the
             # model — the retirement shape.
-            param([string]$Root, [switch]$RetireGlmOld, [switch]$NothingNewer)
+            param([string]$Root, [switch]$RetireGlmOld, [switch]$NothingNewer, [switch]$RefuseGlmNew)
             $glm = @('glm-5.4', 'glm-5.3')
             $glmServe = @('glm-5.4', 'glm-5.3')
             $mm = @('MiniMax-M4', 'MiniMax-M3.1-Flash')
             $mmServe = @('MiniMax-M3.1-Flash')
             $gpt = @('gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-astra')
             $gptServe = @('gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-astra')
+            if ($RefuseGlmNew) {
+                # #1533: LISTED but not serving — the refusal the probe gate
+                # must remember instead of re-paying every tick.
+                $glmServe = @('glm-5.3')
+                $gpt = @('gpt-6-sol', 'gpt-6-astra')
+                $gptServe = @('gpt-6-sol', 'gpt-6-astra')
+            }
             if ($RetireGlmOld) {
                 $glmServe = @('glm-5.4')
                 $gpt = @('gpt-6-sol', 'gpt-6-astra')
@@ -2378,11 +2387,12 @@ exit 0
         function script:Invoke-E2eRun {
             # Off the wire: the sandbox shadows BOTH cmdlets the watch can reach
             # with, and clears every provider credential in the child process.
-            param([string]$Root, [switch]$DryRun)
+            param([string]$Root, [switch]$DryRun, [int]$MaxProbes = 0)
             $psi = New-Object System.Diagnostics.ProcessStartInfo
             $psi.FileName = $script:hostExe
             $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$($script:sandboxScript)`" -Sandbox `"$Root`""
             if ($DryRun) { $psi.Arguments += ' -DryRun' }
+            if ($MaxProbes -gt 0) { $psi.Arguments += " -MaxProbes $MaxProbes" }
             $psi.UseShellExecute = $false
             $psi.CreateNoWindow = $true
             $psi.RedirectStandardOutput = $true
@@ -2612,6 +2622,80 @@ exit 0
         $sum = Get-E2eSummary -Root $d
         $null -eq $sum | Should -Be $false
         @($sum.blind).Count | Should -BeGreaterThan 0
+    }
+
+    It 'a REFUSED candidate is probed once, not every tick — a NEWER one is still probed (#1533)' {
+        # po-2025's criterion: an acceptance probe is paid for a NEW candidate
+        # id, not at every tick. The daily still-behind event only paced the
+        # RECORD; before #1533 the probe itself ran unconditionally, so a
+        # listed-but-not-serving id cost one completion every 6 h, forever.
+        $e = New-E2eSandbox -Tag 'e'
+        Set-E2eWorld -Root $e -RefuseGlmNew
+        $code = Invoke-E2eRun -Root $e
+        $code | Should -Be 0
+        $log = Get-E2eText -Root $e -Name 'run.log'
+        $http = Get-E2eHttp -Root $e
+        @($http | Where-Object { $_.method -eq 'POST' -and $_.model -eq 'glm-5.4' }).Count | Should -Be 1
+        $log | Should -Match 'probe REFUSED for glm-5\.4 on gc@'
+        (Get-E2eText -Root $e -Name 'config.json') | Should -Match '"glm-5\.3": "gc@glm-5\.3"'
+        $evts = Get-E2eEvents -Root $e
+        @($evts | Where-Object { $_.kind -eq 'still-behind' -and $_.family -eq 'glm' -and $_.to -eq 'glm-5.4' }).Count | Should -Be 1
+        $postsAfterTick1 = @($http | Where-Object { $_.method -eq 'POST' }).Count
+
+        # tick 2, same world: the same candidate must NOT be paid again.
+        # (The sandbox REWRITES run.log per run rather than appending, so a
+        # tick-2 line is read off the whole log — tick 1 never emits SKIPPED.)
+        $code = Invoke-E2eRun -Root $e
+        $code | Should -Be 0
+        $tick2 = Get-E2eText -Root $e -Name 'run.log'
+        $tick2 | Should -Match 'probe SKIPPED for glm-5\.4 on gc@ — the same candidate was refused within 24 h'
+        @((Get-E2eHttp -Root $e) | Where-Object { $_.method -eq 'POST' }).Count | Should -Be $postsAfterTick1
+        # the fact is still reported (re-observed, never re-paid)
+        $sum = Get-E2eSummary -Root $e
+        @($sum.still_behind | Where-Object { $_ -match 'refused within 24 h, probe not re-sent' }).Count | Should -Be 1
+
+        # tick 3, a NEWER candidate: no matching refusal, so it is probed
+        $world = [ordered]@{
+            models  = [ordered]@{
+                'api.z.ai' = @('glm-5.5', 'glm-5.4', 'glm-5.3'); 'api.minimax.io' = @('MiniMax-M3.1-Flash')
+                'chatgpt.com' = @('gpt-6-sol', 'gpt-6-astra')
+            }
+            serving = [ordered]@{
+                'api.z.ai' = @('glm-5.5', 'glm-5.3'); 'api.minimax.io' = @('MiniMax-M3.1-Flash')
+                'chatgpt.com' = @('gpt-6-sol', 'gpt-6-astra')
+            }
+        }
+        Write-E2eText -Path (Join-Path $e 'world.json') -Text ($world | ConvertTo-Json -Depth 6)
+        $code = Invoke-E2eRun -Root $e
+        $code | Should -Be 0
+        @((Get-E2eHttp -Root $e) | Where-Object { $_.method -eq 'POST' -and $_.model -eq 'glm-5.5' }).Count | Should -Be 1
+        (Get-E2eText -Root $e -Name 'config.json') | Should -Match '"glm-5\.5": "gc@glm-5\.5"'
+        Assert-E2eNoSentinel -Root $e
+    }
+
+    It 'one tick never sends more acceptance probes than -MaxProbesPerTick; the rest is DEFERRED, not dropped (#1533)' {
+        $f = New-E2eSandbox -Tag 'f'
+        $code = Invoke-E2eRun -Root $f -MaxProbes 1
+        $code | Should -Be 0
+        $log = Get-E2eText -Root $f -Name 'run.log'
+        $http = Get-E2eHttp -Root $f
+        # the ONE paid acceptance probe went to the provider lane (it runs
+        # before the Codex lane); the old-id reload probe is outside the
+        # ceiling — it only exists because that one apply succeeded
+        $newProbes = @($http | Where-Object { $_.method -eq 'POST' -and ($_.model -eq 'glm-5.4' -or $_.model -eq 'gpt-6.1-sol') } | ForEach-Object { [string]$_.model })
+        $newProbes.Count | Should -Be 1
+        $newProbes[0] | Should -Be 'glm-5.4'
+        $log | Should -Match 'probe DEFERRED for gpt-6\.1-sol on codex — the tick''s ceiling of 1 acceptance probes is spent'
+        (Get-E2eText -Root $f -Name 'config.json') | Should -Match '"sol": \["cx@gpt-6-sol", "oai@gpt-6-sol"\]'
+        $sum = Get-E2eSummary -Root $f
+        @($sum.still_behind | Where-Object { $_ -match 'deferred: probe ceiling 1/tick' }).Count | Should -Be 1
+
+        # tick 2: the ceiling is per tick — the deferred candidate is taken
+        $code = Invoke-E2eRun -Root $f
+        $code | Should -Be 0
+        @((Get-E2eHttp -Root $f) | Where-Object { $_.method -eq 'POST' -and $_.model -eq 'gpt-6.1-sol' }).Count | Should -Be 1
+        (Get-E2eText -Root $f -Name 'config.json') | Should -Match '"gpt-6\.1-sol": "cx@gpt-6\.1-sol"'
+        Assert-E2eNoSentinel -Root $f
     }
 }
 

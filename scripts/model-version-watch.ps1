@@ -9,6 +9,14 @@
 #     profile role model that pins the older id ON THAT PROVIDER. The config
 #     is edited in place (the on-disk diff is limited to those values), a
 #     timestamped backup is taken first, and the result is round-trip checked.
+#   - the probe is the ONLY budgeted call this organ makes, so it is bounded
+#     twice (#1533): a candidate (family, from, to, provider) already REFUSED
+#     within 24 h is NOT re-probed — the same listed-but-not-serving id would
+#     otherwise be paid on every tick, forever; and one tick sends at most
+#     -MaxProbesPerTick acceptance probes, the rest DEFERRED to the next tick.
+#     Both skips are logged and land in the summary's still-behind list, so a
+#     skipped probe is never read as "up to date". Old-id reload probes are
+#     outside the ceiling: they run once, after an edit has been applied.
 #   - reload: DEFERRED to the daily drained restart while the old id still
 #     serves; immediate detached drained restart only when the old id fails
 #     its own probe (the minor was retired upstream — every request on the
@@ -53,7 +61,7 @@
 # Usage (scheduled task, every 6h):
 #   powershell -ExecutionPolicy Bypass -File scripts\model-version-watch.ps1
 # Optional: -DryRun (print the decisions and the summary line, write nothing)
-#           · -ConfigPath · -ClaudishHome
+#           · -ConfigPath · -ClaudishHome · -MaxProbesPerTick (default 20)
 #
 # Task account: non-elevated jsboi (InteractiveToken / Limited) — the armed
 # ClaudishModelVersionWatch task. The drained restart it launches targets the
@@ -75,6 +83,10 @@ param(
     # also holds CLAUDISH_PROXY_KEY and must never be dumped. Cascade values
     # are printed as parsed step NAMES, never as the raw value.
     [string]$EnvFile = 'D:\claudish-shadow\.env',
+    # #1533: acceptance probes SENT per tick — a listing that returns more
+    # candidates than this is drained over the following ticks, never in one
+    # burst. The default is above every listing this fleet has produced.
+    [int]$MaxProbesPerTick = 20,
     [switch]$DryRun
 )
 
@@ -92,6 +104,10 @@ $summaryPath = Join-Path $ClaudishHome 'model-version-summary.json'
 # The re-report cadence of an UNRESOLVED fact (#1513): at most one event per
 # fact per 24 h — bounded, and seen again every day until someone acts on it.
 $dayAgo = (Get-Date).ToUniversalTime().AddHours(-24)
+# The tick's probe ceiling (#1533): written ONLY by Invoke-MinorApply, read
+# there too — a script-scope counter so a provider listing and the Codex lane
+# share ONE pool instead of one each.
+$script:probeBudget = $MaxProbesPerTick
 
 try {
     Import-Module (Join-Path $PSScriptRoot 'lib\claudish-model-version.psm1') -Force
@@ -232,6 +248,28 @@ function Invoke-MinorApply {
         & $logTs ("DRYRUN would repin {0} on {1}: {2} + register {3} -> {4} (after an acceptance probe)" -f $Family, $lane, $entries, $latestId, $newTarget)
         return $false
     }
+
+    # #1533 — the probe is paid ONCE per candidate, not once per tick. A
+    # candidate this same (family, from, to, provider) already refused in the
+    # last 24 h is not re-sent: the daily still-behind event paces the RECORD,
+    # but until #1533 the PROBE ran unconditionally, so a listed-but-not-
+    # serving id cost a completion every 6 h for as long as it stayed listed.
+    # A NEWER candidate (/another from/to/provider) has no matching refusal and
+    # is probed normally; 24 h is the re-try window.
+    if (Test-VersionEventEmitted -EventsPath $eventsPath -Kind still-behind -Family $Family -From $fromIds -To $latestId -Provider $lane -SinceUtc $dayAgo) {
+        & $logTs "probe SKIPPED for $latestId on $lane — the same candidate was refused within 24 h; not re-paid this tick"
+        $script:watch.Behind += ("{0} on {1}: {2}->{3} (refused within 24 h, probe not re-sent)" -f $Family, $lane, $fromIds, $latestId)
+        return $false
+    }
+    # ... and ONE tick sends at most $MaxProbesPerTick acceptance probes. The
+    # rest is DEFERRED, not dropped: a listing that suddenly doubles is drained
+    # over the following ticks instead of in a burst.
+    if ($script:probeBudget -le 0) {
+        & $logTs "probe DEFERRED for $latestId on $lane — the tick's ceiling of $MaxProbesPerTick acceptance probes is spent; the next tick takes it"
+        $script:watch.Behind += ("{0} on {1}: {2}->{3} (deferred: probe ceiling {4}/tick)" -f $Family, $lane, $fromIds, $latestId, $MaxProbesPerTick)
+        return $false
+    }
+    $script:probeBudget = $script:probeBudget - 1
 
     # Acceptance probe BEFORE any edit — a listed id that does not serve never
     # enters the config (deepseek lesson: probe before trusting either
