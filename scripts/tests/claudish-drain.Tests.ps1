@@ -5086,4 +5086,70 @@ Describe 'Invoke-ClaudishDrainedRestart — -RequireZero, the gesture only on a 
         $raw | Should -Match 'OUTCOME refused \(pin-1466-refused: -Recreate without -EnvFile'
         (Get-CallsText) | Should -Be ''
     }
+    # #1548 - the exit contract on the other non-abort outcomes. A caller
+    # branches on 2 ("nothing was attempted, relaunch when quieter"): a
+    # FAILED gesture, a NO-OP and an EXCEPTION must never be read as one.
+    # Each pin drives the REAL entry point to its verb under -RequireZero;
+    # widening the whitelist at the script tail (the mutant) turns it red.
+    # ('deferred' has no entry-point switch: every producer is gated on
+    # -MaxCut, a function parameter only - reported, not forced.)
+    It 'the real entry point: a FAILED docker restart under -RequireZero exits 1, never 2 (#1548)' {
+        Reset-DrainFixture1466
+        # A true zero on the first sample: the gesture is reached at once,
+        # and the shim's docker restart fails (exit 1) underneath it.
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'restart_exit.txt'), "1", (New-Object System.Text.ASCIIEncoding))
+        $fake = New-FakeBusyProxy1466 -ActiveStreams 0
+        try {
+            $childHome = New-ChildHome1466 -Name 'rq-failed-home'
+            $log = Join-Path $childHome 'drain.log'
+            $res = Invoke-RealChild1466 -ChildArgs @('-Reason', 'pin-1548-failed', '-ClaudishHome', $childHome, '-LogPath', $log,
+                '-ProxyUrl', $fake.Url, '-MaxWaitSec', 4, '-RequireZero')
+            $res.ExitCode | Should -Be 1 -Because $res.Text
+            $raw = [string](Read-SharedRaw1466 -Path $log)
+            $raw | Should -Match 'OUTCOME failed \(pin-1548-failed: docker restart exit 1\)' -Because $res.Text
+            Get-CallsText | Should -Match '(?m)^restart -t 120 claudish-proxy'
+        } finally { Remove-FakeBusyProxy1466 $fake }
+    }
+
+    It 'the real entry point: a NO-OP recreate under -RequireZero exits 1, never 2 (#1548)' {
+        Reset-DrainFixture1466
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), "claudish-proxy running", (New-Object System.Text.ASCIIEncoding))
+        # No startedat2 file: the shim answers the SAME StartedAt before and
+        # after a `compose up -d` that returned 0 - the container was never
+        # replaced, which is the no-op verdict (2026-10-22 shape).
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'startedat_out.txt'), "2026-09-01T00:00:00.000000000Z", (New-Object System.Text.ASCIIEncoding))
+        $fake = New-FakeBusyProxy1466 -ActiveStreams 0
+        try {
+            $childHome = New-ChildHome1466 -Name 'rq-noop-home'
+            $log = Join-Path $childHome 'drain.log'
+            $res = Invoke-RealChild1466 -ChildArgs @('-Reason', 'pin-1548-noop', '-ClaudishHome', $childHome, '-LogPath', $log,
+                '-ProxyUrl', $fake.Url, '-MaxWaitSec', 4, '-RequireZero', '-Recreate', '-EnvFile', $script:EnvFile)
+            $res.ExitCode | Should -Be 1 -Because $res.Text
+            $raw = [string](Read-SharedRaw1466 -Path $log)
+            $raw | Should -Match 'OUTCOME no-op \(pin-1548-noop: docker compose up -d left the container untouched' -Because $res.Text
+        } finally { Remove-FakeBusyProxy1466 $fake }
+    }
+
+    It 'the real entry point: an EXCEPTION under -RequireZero exits 1, never 2 (#1548)' {
+        Reset-DrainFixture1466
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), "claudish-proxy running", (New-Object System.Text.ASCIIEncoding))
+        # #1411 reads the container's compose label from the shim; an ILLEGAL
+        # character in -ComposeDir then makes its GetFullPath throw INSIDE the
+        # impl (5.1: "Illegal characters in path") - after the guards, before
+        # any verb. The wrapper's OUTCOME exception path is what the exit code
+        # must carry: 1, never the abort's 2.
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'workingdir_out.txt'), '{"com.docker.compose.project.working_dir":"C:\\dev\\claudish"}', (New-Object System.Text.ASCIIEncoding))
+        $fake = New-FakeBusyProxy1466 -ActiveStreams 0
+        try {
+            $childHome = New-ChildHome1466 -Name 'rq-exc-home'
+            $log = Join-Path $childHome 'drain.log'
+            $res = Invoke-RealChild1466 -ChildArgs @('-Reason', 'pin-1548-exception', '-ClaudishHome', $childHome, '-LogPath', $log,
+                '-ProxyUrl', $fake.Url, '-MaxWaitSec', 4, '-RequireZero', '-Recreate', '-EnvFile', $script:EnvFile,
+                '-ComposeDir', 'C:\bad|dir')
+            $res.ExitCode | Should -Be 1 -Because $res.Text
+            $raw = [string](Read-SharedRaw1466 -Path $log)
+            $raw | Should -Match 'OUTCOME exception \(pin-1548-exception: ' -Because $res.Text
+            Get-CallsText | Should -Not -Match '(?m)^(compose|restart)'
+        } finally { Remove-FakeBusyProxy1466 $fake }
+    }
 }
