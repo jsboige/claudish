@@ -84,8 +84,10 @@
        instant first (nextFireAt on the CronCreate result line, where the
        result also says "recurring":false — the job is a one-shot by the
        trace's word, whatever its expression), else from the expression's
-       literal minute/hour/day/month — read on the clock of the seat that
-       armed it, since a cron names LOCAL wall-clock minutes. A one-shot
+       literal minute/hour/day/month — read on the clock of the seat RUNNING
+       THE SCAN, since a cron names LOCAL wall-clock minutes and this is the
+       clock the process has; a day-of-week field other than "*" is not
+       evaluated and the candidate is reported NOT CLASSIFIED (#1518). A one-shot
        still due keeps counting, a recurring job is never retired this way,
        and an unbound arming is
        rostered but never counted here. -AsOf freezes the clock all of this
@@ -491,7 +493,10 @@ function Get-PromptFp([string]$prompt) {
 #      SCANNING seat's clock is used: a corpus copied from a seat in another
 #      zone is read on the wrong clock.
 # A wildcard month/day ("7 3 * * *" = every day at 03:07) is a recurring
-# loop on the expression path and is never adjudicated there. An arming
+# loop on the expression path and is never adjudicated there. A day-of-week
+# field other than "*" ("0 9 * * 1" = every Monday) is not evaluated by this
+# scan at all: such an arming is never retired here and is REPORTED as NOT
+# CLASSIFIED (#1518). An arming
 # with no readable timestamp cannot anchor a fire time and is never retired
 # here — an unknown fire time is information; a wrong one would retire a
 # wake-up that has not fired. (The 48h window drops it from the census.)
@@ -507,6 +512,13 @@ function Test-FiredOneShot([string]$expr, [datetime]$armedAt, [datetime]$nowUtc,
     }
     $mi = $nums[0]; $h = $nums[1]; $d = $nums[2]; $mo = $nums[3]
     if ($mi -gt 59 -or $h -gt 23 -or $d -lt 1 -or $d -gt 31 -or $mo -lt 1 -or $mo -gt 12) { return $false }
+    # #1518 — the 5th field is NOT reasoned about here. "0 9 * * 1" fires
+    # every Monday and looks like a dated one-shot to the four fields above;
+    # reading it as one would retire a live weekly loop once its next Monday
+    # is past. Such an expression is never adjudicated on this path: the
+    # caller reports it NOT CLASSIFIED (Get-OneShotUnclassified) and it keeps
+    # counting. Only the scheduler's own instant above may retire it.
+    if ($f[4] -ne '*') { return $false }
     $base = $armedAt.ToUniversalTime()
     if ($base.Ticks -le [datetime]::MinValue.Ticks) { return $false }
     $armedLocal = [System.TimeZoneInfo]::ConvertTimeFromUtc($base, $seatClock)
@@ -516,6 +528,21 @@ function Test-FiredOneShot([string]$expr, [datetime]$armedAt, [datetime]$nowUtc,
     }
     try { $candUtc = [System.TimeZoneInfo]::ConvertTimeToUtc($cand, $seatClock) } catch { return $false }
     return ($candUtc -le $nowU)
+}
+
+# #1518 — WHY the expression path refuses to adjudicate an arming, or '' when
+# it does. The retirement above reads four literal fields; a 5th field other
+# than '*' makes the cron a day-of-week recurrence ("0 9 * * 1" = every
+# Monday), which this scan does not evaluate. Such an arming is REPORTED —
+# the INTRA-DIR candidate carries "NOT CLASSIFIED: day-of-week field … is not
+# \"*\"" — instead of being silently read as a dated one-shot. Never a blank
+# refusal: an unclassified id looks exactly like a live one in CronList, so
+# the operator has to be told why the census kept it.
+function Get-OneShotUnclassified([string]$expr) {
+    $f = @((("" + $expr).Trim()) -split '\s+')
+    if ($f.Count -ne 5) { return '' }
+    if ($f[4] -ne '*') { return ('day-of-week field "' + $f[4] + '" is not "*"') }
+    return ''
 }
 
 # The fire instant the scheduler announced for a ONE-SHOT, read from the
@@ -785,7 +812,9 @@ foreach ($row in $rootRows) {
 # carries one, else from the expression read on the seat's clock; a one-shot
 # still DUE (fire time after the scan) keeps counting, a recurring job is
 # never retired, and any wildcard month/day stays
-# a recurring loop on the expression path. The roster says ARMED, never
+# a recurring loop on the expression path; a day-of-week field other than
+# "*" is not evaluated — the candidate carries "NOT CLASSIFIED" and keeps
+# counting (#1518). The roster says ARMED, never
 # ALIVE: a session that dies takes its crons with it and leaves no trace, so
 # the ids printed here are CANDIDATES and the nominative decision (CronList,
 # CronDelete) stays with the session that carries them. An arming whose cron
@@ -806,7 +835,14 @@ foreach ($ig in $intraGroups.Keys) {
     foreach ($c in $cands) { if ($c.Last -gt $newest) { $newest = $c.Last } }
     $live = @($cands | Where-Object { ($newest - $_.Last).TotalHours -le 48 } | Sort-Object Last -Descending)
     if ($live.Count -lt 2) { continue }
-    $names = ($live | ForEach-Object { '{0} ({1}, last {2})' -f $_.CronId, $_.Cron, $_.Last.ToString('o') }) -join '; '
+    $names = ($live | ForEach-Object {
+        # #1518 — the marker is about the EXPRESSION path only: an arming the
+        # scheduler's own instant classified carries no "not classified" tag.
+        $why = ''
+        if ($_.NextFire.Ticks -le [datetime]::MinValue.Ticks) { $why = Get-OneShotUnclassified $_.Cron }
+        if ($why) { '{0} ({1}, last {2}, NOT CLASSIFIED: {3})' -f $_.CronId, $_.Cron, $_.Last.ToString('o'), $why }
+        else { '{0} ({1}, last {2})' -f $_.CronId, $_.Cron, $_.Last.ToString('o') }
+    }) -join '; '
     # Same now-bound as DOUBLON: the 48h above is relative to the group's
     # newest arming, so a pair armed months ago (intra-48h of EACH OTHER)
     # would otherwise WARN + FLAG on every run forever. History stays INFO.
