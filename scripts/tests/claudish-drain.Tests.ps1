@@ -825,6 +825,29 @@ Describe 'armed-cascade guard counts CASCADES, not knobs (#141 x #304)' {
         (Get-DrainLogText) | Should -Match 'OUTCOME success'
     }
 
+    It 'a LAST_CAP knob differing between file and container is NOT a cascade rewrite (#1505)' {
+        Reset-DrainFixture
+        # #1505 adds a runtime-policy knob of the CLAUDISH_FAILOVER_* family.
+        # It is not a cascade: the guard must neither count it as armed nor read
+        # a changed value as a rewrite the operator did not intend. Same cascade
+        # in both places, DIFFERENT cap values -> the run proceeds.
+        $saved = [System.IO.File]::ReadAllText($script:EnvFile)
+        try {
+            [System.IO.File]::WriteAllText($script:EnvFile, "CLAUDISH_FAILOVER_SONNET=example@model`nCLAUDISH_FAILOVER_LAST_CAP=sonnet:example@model:6:1000`n", (New-Object System.Text.UTF8Encoding($false)))
+            [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), "claudish-proxy running", (New-Object System.Text.ASCIIEncoding))
+            [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`nCLAUDISH_FAILOVER_SONNET=example@model`nCLAUDISH_FAILOVER_LAST_CAP=sonnet:example@model:12:30000`n", (New-Object System.Text.ASCIIEncoding))
+
+            $r = Invoke-ClaudishDrainedRestart -Reason 'last-cap-knob' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:EnvFile
+            $r | Should -BeTrue
+            (Get-DrainLogText) | Should -Not -Match 'RECREATE REFUSED'
+            (Get-DrainLogText) | Should -Not -Match 'carries no armed'
+            (Get-DrainLogText) | Should -Not -Match 'rewrites CLAUDISH_FAILOVER_LAST_CAP'
+            (Get-DrainLogText) | Should -Match 'OUTCOME success'
+        } finally {
+            [System.IO.File]::WriteAllText($script:EnvFile, $saved, (New-Object System.Text.UTF8Encoding($false)))
+        }
+    }
+
     It 'drift pin: both scripts count armed with the same role-only pattern' {
         # Two copies of the armed-count exist (Get-ArmedCascadeCount in
         # install-sidecar.ps1, inline x2 in claudish-drain.ps1). Nothing
