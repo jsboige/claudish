@@ -25,12 +25,17 @@
  *    upstream call, and its reservation is RELEASED (the next arrival does not
  *    inherit the dead slot);
  *  - C6 (AC f) the kill switch is read PER REQUEST: flip `…LAST_CAP=0` on a live
- *    process and the next burst is served at once, with no reservation at all.
+ *    process and the next burst is served at once, with no reservation at all;
+ *  - C7 (#1239) a liveness probe (`x-claudish-probe: 1`) is served UNCAPPED —
+ *    a probe forgoes every wait, and a 529 with no upstream answer would read
+ *    as a hang at the watchdog. The control in the same minute proves the gate
+ *    is still armed for non-probe requests.
  *
  * Mutation proof (measured, counters in the PR): delete the single
  * `await waitForSlot(requiredWaitMs, signal)` inside `acquireLastStepCapSlot`
- * (return `{outcome:"admitted", waitedMs:0}` instead) ⇒ C1 and C3(armed) go
- * red at their spacing assertions while C2, C4, C5, C6 stay green. Disable the
+ * (return `{outcome:"admitted", waitedMs:0}` instead) ⇒ C1, C3(armed), C5 and
+ * C7's control go red at their spacing/no-call assertions while C2, C4 and C6
+ * stay green. Disable the
  * non-last placement check in `parseLastStepCaps` ⇒ C4 goes red at its warning
  * assertion.
  *
@@ -209,7 +214,7 @@ async function stop(): Promise<void> {
   await p.shutdown();
 }
 
-function post(opts: { signal?: AbortSignal } = {}): Promise<Response> {
+function post(opts: { signal?: AbortSignal; probe?: boolean } = {}): Promise<Response> {
   if (!proxy) throw new Error("proxy not started");
   return nativeFetch(`http://127.0.0.1:${proxy.port}/v1/messages`, {
     method: "POST",
@@ -217,6 +222,7 @@ function post(opts: { signal?: AbortSignal } = {}): Promise<Response> {
       connection: "close",
       "Content-Type": "application/json",
       "anthropic-version": "2023-06-01",
+      ...(opts.probe ? { "x-claudish-probe": "1" } : {}),
     },
     body: JSON.stringify({
       model: "claude-sonnet-4-5",
@@ -539,6 +545,41 @@ describe("#1505 — LAST-step throughput cap, through the real cascade loop", ()
     expect(
       printed.filter((l) => l.includes("[Failover] LAST-CAP") && l.includes("waited"))
     ).toEqual([]);
+  }, 20_000);
+
+  test("C7 (#1239): a liveness probe is served UNCAPPED — no slot, no bound 529", async () => {
+    // 60 rpm = one slot per second: three capped arrivals would take slots at
+    // +0 / +1000 / +2000 ms. The probes must land at once.
+    await start(capEnv("sonnet:s1-ep@fake-s1:60:5000"));
+    const t0 = performance.now();
+    const burst = await Promise.all([
+      post({ probe: true }),
+      post({ probe: true }),
+      post({ probe: true }),
+    ]);
+    const elapsed = performance.now() - t0;
+    expect(burst.map((r) => r.status)).toEqual([200, 200, 200]);
+    expect(calls.s1).toBe(3);
+    expect(elapsed).toBeLessThan(1500); // the cap would have cost >= 2000 ms
+    expect(gapsOf(hits.s1).every((g) => g < 500)).toBe(true);
+    // Stronger than timing: the probes never entered the pacer, so no state
+    // exists for the step at all.
+    expect(lastCapStateForTests("sonnet", "s1-ep@fake-s1")).toBeUndefined();
+    expect(printed.filter((l) => l.includes("skipped — liveness probe")).length).toBe(3);
+    expect(
+      printed.filter((l) => l.includes("[Failover] LAST-CAP") && l.includes("waited"))
+    ).toEqual([]);
+
+    // The control: a NON-probe arrival in the same minute does take a slot,
+    // and the arrival after it pays the interval.
+    const armed = await post();
+    expect(armed.status).toBe(200);
+    expect(calls.s1).toBe(4);
+    expect(lastCapStateForTests("sonnet", "s1-ep@fake-s1")).toBeDefined();
+    const t1 = performance.now();
+    await post();
+    expect(performance.now() - t1).toBeGreaterThanOrEqual(800);
+    expect(calls.s1).toBe(5);
   }, 20_000);
 });
 

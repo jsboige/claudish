@@ -1083,7 +1083,30 @@ The last step surfaces the 529 unchanged (`!isIntermediateStep ⇒ return`), and
 - load refusals: `[Failover] LAST-CAP <role>: … Entry ignored (#1505)`.
 - per request: `LAST-CAP <role>[<i>] (<target>) waited <n>ms … — serving (#1505)`;
   `… would wait <n>ms > bound <b>ms … — answering 529 (#1505)`;
-  `… client left <n>ms into the wait, slot released, no upstream call (#1505)`.
+  `… client left <n>ms into the wait, slot released, no upstream call (#1505)`;
+  `… skipped — liveness probe (#1505)`.
+
+## A liveness probe forgoes the cap (#1239)
+
+A request carrying `x-claudish-probe: 1` is **served uncapped**: no slot is
+reserved, no bound 529 is sent, and the skip is countable (marker above).
+`liveness-probe.ts` already states the rule — *every wait a busy provider
+triggers is forgone for a probe* — and this cap is one more wait, on our side.
+Two bounds never met here either: a seat's watchdog probes with a **90 s** bound
+where this cap's clamp is **600 s**, so a probe could die inside the wait while
+the hub was healthy and its 2/2 confirmation would restart a healthy sidecar —
+the exact #1239 incident. A 529 is not a substitute: the watchdog reads only a
+**marked** 5xx as "the proxy answered, a provider refused" (#1213), and a cap
+529 has no upstream answer behind it, so it would read as a *hang*.
+
+The exemption is per request; every other request in the same minute keeps the
+cap. Pinned by C7, whose control proves the gate is still armed right after the
+probes (a non-probe takes a slot; the arrival after it pays the interval).
+**Not covered**: the relay's own deep liveness probe does not send the header
+(`docs/reference/ops-scripts.md`), so on a hub whose last step is saturated past
+the bound it can read the cap 529 as `ok:false` and stay in AUTONOMOUS while the
+hub is alive — a stale-mode question, not a stream or availability one, and it
+needs a hub-served cascade plus a saturated cap to arise.
 
 ## Out of scope on purpose
 
@@ -1096,10 +1119,13 @@ point in PR for #1505, not a silent hole.
 ## Mutation evidence (PR #1505)
 
 Deleting the single `await waitForSlot(…)` in `acquireLastStepCapSlot` (admitting
-every reservation at once) turns **C1** red (gaps 16 ms vs ≥150 ms), **C3**'s
-armed half red (2 ms vs ≥300 ms) and **C5** red (the departed client paid one
-upstream call: `calls.s1` 2, expected 1), while C2 (bound), C4 (refusal) and C6
-(kill switch) stay green — 13 pass / 3 fail.
+every reservation at once) turns **C1** red (gap 21 ms vs ≥150 ms), **C3**'s
+armed half red (4 ms vs ≥300 ms), **C5** red (the departed client paid one
+upstream call: `calls.s1` 2, expected 1) and **C7**'s control red (its arrival
+after the first non-probe waited 4.96 ms, expected ≥800 ms), while C2 (bound),
+C4 (refusal) and C6 (kill switch) stay green — **13 pass / 4 fail** on bun
+1.4.2. The module was restored from a byte copy and its git blob hash is
+identical before and after (`57eb12a7…`).
 
 ## Deployment note
 

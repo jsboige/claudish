@@ -2437,7 +2437,21 @@ export async function createProxyServer(
           role != null && rule != null && stepIndex >= 0 && stepIndex === rule.steps.length - 1
             ? readLastStepCap(role, attemptConcreteNow, stepIndex, rule.steps.length)
             : null;
-        if (lastCap) {
+        // #1239 — a probe forgoes EVERY wait, this one included. A probe
+        // carries its own 90 s bound where the clamp here is 600 s, and it
+        // would read a 529 we sent without any upstream answer as a hang (the
+        // marked-5xx rule reads only a provider's own refusal). So a probe is
+        // served UNCAPPED — no slot reserved, no bound 529 — and the skip is
+        // countable. The rule is per request: every other request in the same
+        // minute keeps the full cap.
+        const probeRequest = lastCap != null && isLivenessProbe(c);
+        if (probeRequest) {
+          log(
+            `[Failover] LAST-CAP ${role}[${stepIndex}] (${attemptConcreteNow}) skipped — liveness probe (#1505)`,
+            true // forceConsole — operational event, countable marker
+          );
+        }
+        if (lastCap && !probeRequest) {
           const slot = await acquireLastStepCapSlot(lastCap, syncClientAbortSignal(c, body));
           if (slot.outcome === "aborted") {
             // #1209 class: a departed client's answer is a NON-state — the
