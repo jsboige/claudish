@@ -102,6 +102,16 @@ export class LocalTransport implements ProviderTransport {
   }
 
   /**
+   * #1568 — this queue IS the gate and holds nothing else: no retry ladder, no
+   * policy. A mid-turn re-issue therefore takes exactly the same admission as
+   * the first attempt, and a response the caller abandons keeps its slot until
+   * its body ends (#1567).
+   */
+  async gateRequest(fetchFn: () => Promise<Response>): Promise<Response> {
+    return this.enqueueRequest(fetchFn);
+  }
+
+  /**
    * Health check + context window fetch on first request.
    * Throws on failure so ComposedHandler can return an error response.
    */
