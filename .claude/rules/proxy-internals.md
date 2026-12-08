@@ -40,6 +40,7 @@ Backend fallback chain (SearXNG → direct HTTP → error text), retries, size c
 - **A failover notice never rides the content here (#229)** — it arrives in the `x-claudish-failover-notice` response header (base64 UTF-8), streaming and JSON alike. The gate is the route (`noticePolicyForIngress`), never a user-agent. `/v1/messages` keeps the in-content block 0 for the Claude Code agent loop.
 - **Request-side thinking controls are mapped (#435)** — `enable_thinking` / `reasoning_effort` land on the house `thinking` object, always as a legal block (budget rules: reference §Request-side thinking controls).
 - **`content: null` + `finish_reason:"length"` is a reasoning model that spent `max_tokens` before any text** — no error is raised. Raise the budget, send `enable_thinking:false` (#435), or use `/v1/messages`.
+- **`usage.prompt_tokens` on the way out is the WHOLE prompt** (#1578 C) — `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`, both translators; `input_tokens` alone is the uncached remainder, and `0` on a fully cached turn. Detail: reference §Response translators.
 - **The relay is path-aware** — a sidecar forwards to the same route the client hit; the deep liveness probe stays on `/v1/messages`.
 
 ## Channel Mode (MCP, v6.4.0+)

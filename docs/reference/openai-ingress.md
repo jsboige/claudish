@@ -121,6 +121,24 @@ ingress. Pins: `openai-request-to-anthropic.test.ts` (mapping matrix),
 `stop_reason` maps to `finish_reason`: `end_turn`/`stop_sequence` → `stop`, `tool_use` →
 `tool_calls`, `max_tokens` → `length`.
 
+**`prompt_tokens` is the WHOLE prompt — uncached input plus both cache counters** (#1578 C,
+2026-12-08). On the Anthropic wire a prompt is split across `input_tokens` (the uncached part),
+`cache_creation_input_tokens` and `cache_read_input_tokens`; `mapUsage` sums the three, on both
+translators. Copying `input_tokens` alone reported only the uncached remainder — and exactly `0`
+on a turn served entirely from cache, which an Epita seat reported as `prompt_tokens: 0` on
+`k3.1-pro`. Measured on the hub's `k3.1-pro` response captures of 2026-12-07 (archive
+`captures-2026-12-07.7z`, 2 822 streams, 2 816 of them completed, between 20:44Z and midnight):
+**93.4 % of the prompt volume sat in the cache counters**, 2 795 carried a split, **14 ended
+with `input_tokens: 0`** (cache-read 323 to 153 662), and the provider moves the split between
+frames — 323 uncached at `message_start`, 0 + 323 cached at `message_delta`. Neither the relay
+nor the parser: a capture is the translated stream taken at the hub, and it already holds the
+split. The same defect under-reported every cache-enabled provider on this ingress, each by its
+own cache share. Pins: `anthropic-to-openai.test.ts` (#1578 C), mutation-checked; the
+non-streaming pin replays the trimmed capture through the production collector. A live probe of
+the fix needs a served model — on 2026-12-08 `kc@k3.1-pro` answered 429 (weekly limit) on both
+the hub and a sidecar path, and a `ds@deepseek-flash` control carried its `prompt_tokens`
+unchanged through both.
+
 **A reasoning model can spend the whole `max_tokens` budget before any text** (measured
 2026-10-22, RSM condensation probe): `/v1/chat/completions` with `model: "claude-sonnet-5-5"`
 served by the GLM lane at `max_tokens: 2000` returned **no text with `finish_reason: "length"`**

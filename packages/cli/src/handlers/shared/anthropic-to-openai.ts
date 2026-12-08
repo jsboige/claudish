@@ -33,9 +33,34 @@ function finishReason(stopReason: string | null | undefined): string | null {
   }
 }
 
-/** Anthropic usage {input_tokens,output_tokens} → OpenAI usage (+total_tokens). */
+/**
+ * Anthropic usage → OpenAI usage (+total_tokens).
+ *
+ * `prompt_tokens` is the FULL context the model read. On the Anthropic wire
+ * that total is split across three counters: the uncached `input_tokens`, plus
+ * the `cache_creation_input_tokens` and `cache_read_input_tokens` the provider
+ * served from its prompt cache — Claude Code itself re-derives the context size
+ * by summing them. Sum them here too.
+ *
+ * Copying `input_tokens` alone reports only the uncached remainder, and exactly
+ * `0` on a turn served entirely from cache (#1578 C). That is not a corner
+ * case: on the hub captures of 2026-12-07, 93.4 % of the prompt volume carried
+ * by `k3.1-pro` sat in the cache counters, and 14 of 2 816 completed streams
+ * ended with `input_tokens: 0` — a 323-token prompt reported as
+ * `prompt_tokens: 0`. A provider may also move the split between frames (323
+ * uncached at `message_start`, 0 + 323 cached at `message_delta`); only the sum
+ * is stable, so the terminal frame is the one that matters.
+ *
+ * Every parser hands this function parts that add back up: the OpenAI-wire
+ * parsers net the cached share out of `input_tokens` themselves
+ * (`splitPromptTokens` — the three sum to the provider's `prompt_tokens`), and
+ * an Anthropic-wire provider already reports the split. No double count.
+ */
 function mapUsage(usage: any): { prompt_tokens: number; completion_tokens: number; total_tokens: number } {
-  const input = Number(usage?.input_tokens) || 0;
+  const input =
+    (Number(usage?.input_tokens) || 0) +
+    (Number(usage?.cache_creation_input_tokens) || 0) +
+    (Number(usage?.cache_read_input_tokens) || 0);
   const output = Number(usage?.output_tokens) || 0;
   return { prompt_tokens: input, completion_tokens: output, total_tokens: input + output };
 }
