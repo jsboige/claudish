@@ -1125,6 +1125,13 @@ export async function forwardToUpstream(
         modelName: String(model),
         capture: false,
         retryUpstream: reforward,
+        // #1578 B — the OpenAI ingress answers OpenAI SSE. Wrapping it in the
+        // Anthropic framing injected `event: ping` keepalives and a terminal
+        // message_delta/message_stop pair into the client's chunk stream
+        // (measured by Epita through the ai-01 sidecar; a direct hub call shows
+        // zero `event:` lines). The passthrough keeps the never-hang contract
+        // either way: `: ping` comment keepalives, and `data: [DONE]` as the end.
+        framing: reqPath.startsWith("/v1/chat/completions") ? "openai" : "anthropic",
         // Relay-side TTFT: fetch dispatch → hub headers. The [ttft] marker this
         // feeds is the measurement that splits "upstream slow to first byte"
         // from "long generation" — the exact question the header deadline raises.

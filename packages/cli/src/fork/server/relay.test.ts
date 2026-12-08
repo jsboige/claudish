@@ -2770,8 +2770,13 @@ describe("forwardToUpstream — wire-agnostic re-forward predicates (#286)", () 
     expect(out.split("FROM-THE-HUB").length - 1).toBe(1);
     expect(out).toContain("[DONE]");
     expect(out).not.toContain("empty response");
-    // never-hang intact: the stream still terminates (synthetic terminal tail).
-    expect(out).toContain("message_stop");
+    // #1578 B — never-hang intact AND no Anthropic frame on this wire (the
+    // defect measured through the ai-01 sidecar): the stream terminates with
+    // its own marker, and carries no `event:` line and no message_* type.
+    expect(out).not.toContain("message_stop");
+    expect(out).not.toContain("message_delta");
+    expect(out).not.toMatch(/^event: /m);
+    expect(out).not.toContain('"type":"ping"');
   });
 
   it("OpenAI wire: hub death BEFORE any chunk → the #170 recovery still fires across wires", async () => {
@@ -2810,10 +2815,51 @@ describe("forwardToUpstream — wire-agnostic re-forward predicates (#286)", () 
     expect(calls).toBe(1); // content already visible → the retry gate must stay shut
     expect(out).toContain("PARTIAL-CONTENT");
     expect(out.split("PARTIAL-CONTENT").length - 1).toBe(1);
-    // The persistent refusal surfaces labeled (#65), and the turn terminates.
-    expect(out.toLowerCase()).toContain("policy refusal");
-    expect(out).toContain("message_stop");
+    // #1578 B — on this wire the refusal rides its own dialect: the hub's error
+    // chunk is forwarded verbatim (#65's "never silent"), then [DONE]. An
+    // Anthropic notice here is a frame the client cannot parse.
+    expect(out).toContain("invalid_prompt");
+    expect(out).toContain("[DONE]");
+    expect(out).not.toContain("policy refusal");
+    expect(out).not.toContain("message_stop");
   });
+});
+
+// ── #1578 B: a relayed OpenAI route is framed as OpenAI, never as Anthropic ──
+// Measured by Epita through the ai-01 sidecar (NOMINAL): `event: ping` /
+// {"type":"ping"} lines and a terminal message_delta/message_stop pair mixed
+// into the client's chat.completion.chunk stream, while a direct hub call on
+// the same route shows zero `event:` lines. Cause: forwardToUpstream wrapped
+// EVERY streamed response in createAnthropicPassthroughStream.
+describe("forwardToUpstream — OpenAI wire framing (#1578 B)", () => {
+  it("the keepalive is an SSE comment (`: ping`), never an Anthropic event frame", async () => {
+    fetchImpl = async () => sseResponse(openaiChunkSse("CHUNK"));
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    const c = mockForwardContext({});
+    c.req.path = "/v1/chat/completions";
+    const out = await drainResponse(await forwardToUpstream(c, { model: "m" }, state));
+
+    // The passthrough pings once at stream start (and every idle second): on
+    // this wire it must be the comment form, which an SSE client ignores.
+    expect(out.startsWith(": ping")).toBe(true);
+    expect(out).not.toContain("event: ping");
+    expect(out).not.toContain('"type":"ping"');
+    expect(out).toContain("[DONE]");
+  });
+
+  it("a dead hub that cannot be re-forwarded still ends with [DONE], not message_stop", async () => {
+    // Every attempt dies before any event: the #170 recovery runs out (bounded
+    // ladder) and the stream must still terminate — in this wire's own dialect.
+    fetchImpl = async () => sseDyingResponse();
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    const c = mockForwardContext({});
+    c.req.path = "/v1/chat/completions";
+    const out = await drainResponse(await forwardToUpstream(c, { model: "m" }, state));
+
+    expect(out).not.toContain("message_start");
+    expect(out).not.toContain("message_stop");
+    expect(out.trimEnd().endsWith("data: [DONE]")).toBe(true);
+  }, 20_000);
 });
 
 // ── #229 review: the relay must not be where the hub's notice header dies ────
