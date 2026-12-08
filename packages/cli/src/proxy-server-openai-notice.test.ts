@@ -28,8 +28,13 @@
  * ingress converter maps the standard OpenAI `user` field onto it
  * (openai-request-to-anthropic.ts). The streaming test sends `user` so the
  * one-per-session stream notice fires; without it, consumeStreamNotice skips
- * (dedup impossible → skip rather than spam) and only the non-streaming notice,
- * which needs no session key, would reach the client.
+ * (dedup impossible → skip rather than spam).
+ *
+ * #1578 A (08/12): that made "anonymous" a blind spot rather than a corner —
+ * an OpenAI consumer that never opts into `user` got NO header at all on a
+ * streamed diversion, while the JSON branch answered it from
+ * `buildFailoverNotice` unconditionally. Measured on the hub at 09:57:32Z.
+ * The anonymous streaming test below is that case.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -204,6 +209,28 @@ describe("#229 — the notice header survives to the CLIENT on the OpenAI ingres
 
     const text = await res.text();
     // The content is EXACTLY the model's own — the notice never rides it (#229).
+    expect(text).not.toContain("[claudish]");
+    expect(text).toContain("Hello from the substitute.");
+    expect(text).toContain("[DONE]");
+  }, 30_000);
+
+  // #1578 A: the anonymous fallback used to be the WALK text alone (null unless
+  // the served record is a walk), so a request diverted by a BUCKET WALL — the
+  // common diversion, and the one the hub probe measured at 09:57:32Z — carried
+  // no header on the streaming path while the non-streamed branch carried it.
+  // An OpenAI consumer sends no `user` field unless it opts in, so this is the
+  // default shape of a programmatic client, not an edge.
+  test("streaming, ANONYMOUS (no `user` field): a diverted request still carries the header", async () => {
+    await spinArmed();
+    const res = await askOpenAI(true); // no `user` -> sessionKey null
+
+    expect(res.status).toBe(200);
+    const header = res.headers.get(NOTICE_HEADER);
+    expect(header).toBeTruthy();
+    expect(noticeFromHeaderValue(header!)).toContain("[claudish]");
+
+    const text = await res.text();
+    // The header channel is the ONLY channel here: the content stays the model's.
     expect(text).not.toContain("[claudish]");
     expect(text).toContain("Hello from the substitute.");
     expect(text).toContain("[DONE]");

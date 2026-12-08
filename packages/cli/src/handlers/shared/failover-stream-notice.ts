@@ -276,7 +276,15 @@ export async function applyFailoverNotices(
     // dedup is the only thing bounding the storm.
     const text =
       consumeStreamNotice(role, sessionKey, nominalBucket, served) ??
-      (sessionKey === null && !policy.inContent ? walkNoticeTextForAnonymous(role, served) : null);
+      (sessionKey === null && !policy.inContent
+        ? (walkNoticeTextForAnonymous(role, served) ??
+          // #1578 A: a WALL-diverted (or config-armed) anonymous request has no
+          // walk record, so the walk-only fallback returned null and the header
+          // went missing while the non-streamed branch answered it. Same text as
+          // that branch: the bucket wall DIVERTING this request is as much a
+          // model change as a walk, and the header channel needs no session.
+          buildFailoverNotice(role, nominalBucket, served))
+        : null);
     if (!text) return response;
     if (!policy.inContent) {
       return responseWithNoticeHeader(response, text);
