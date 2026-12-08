@@ -507,6 +507,42 @@ describe("holdSlotForResponseBody (#1487)", () => {
       setSlotHoldCeilingForTests(null);
     }
   });
+
+  // `main` (#1497) and `replatform/v14` (#1510) carry the same hold, but only
+  // v14 unref'd the ceiling timer. Measured on bun 1.3.13: a ref'd timer is
+  // what keeps a process alive (a bare script with one 3 s timer lived
+  // 3 359 ms; the same timer unref'd, 155 ms). The ceiling is a safety net,
+  // not work in flight: an abandoned body must hold a SLOT, never the process.
+  test("the ceiling timer is unref'd: an abandoned body holds a slot, not the process", async () => {
+    const limiter = new ConcurrencyLimiter(1, "unref");
+    const release = await limiter.acquire();
+    const CEILING_MS = 7_654_321; // distinctive: the only timer armed this long
+    setSlotHoldCeilingForTests(CEILING_MS);
+    // The handle is private to the wrapper, so read it where it is minted.
+    const realSetTimeout = setTimeout;
+    const minted: Array<{ hasRef?: () => boolean }> = [];
+    globalThis.setTimeout = ((fn: () => void, ms?: number) => {
+      const handle = realSetTimeout(fn, ms) as unknown as { hasRef?: () => boolean };
+      if (ms === CEILING_MS) minted.push(handle);
+      return handle;
+    }) as unknown as typeof setTimeout;
+    let held: Response | undefined;
+    try {
+      const up = openBody();
+      held = holdSlotForResponseBody(new Response(up.body), release, "unref");
+      expect(minted.length).toBe(1);
+      // The probe is real, not vacuous: bun and node both answer hasRef().
+      expect(typeof minted[0].hasRef).toBe("function");
+      expect(minted[0].hasRef!()).toBe(false);
+      expect(limiter.activeCount).toBe(1); // unref'd is NOT released: the slot is still held
+    } finally {
+      // Runs on the red path too: a ref'd timer must never outlive this test.
+      await held?.body?.cancel().catch(() => {});
+      globalThis.setTimeout = realSetTimeout;
+      setSlotHoldCeilingForTests(null);
+    }
+    expect(limiter.activeCount).toBe(0);
+  });
 });
 
 describe("describeConcurrencyCap (#1487 (2))", () => {
