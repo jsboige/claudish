@@ -5612,10 +5612,20 @@ Describe 'Invoke-ClaudishDrainedRestart — -RequireZero: the action sample is a
         # defer on), and the action sample aborts exactly as #1541 asks. A cap
         # that took precedence would write a deferral and leave the gate mute.
         $script:HealthSeries1541 = @(6, 6, 0, 6, 6, 6, 6, 6)
+        # Consent is GIVEN (#306), exactly as in the #1541 abort pin: the
+        # home is passed to the drain, so a freeze taken before the gate - or
+        # by a cap path that spoke first - would leave a FREEZE line or the
+        # flag behind. Without -FreezeClaudishHome the drain reads its default
+        # home, which never consented, and the freeze assertions below would
+        # hold whatever the ordering.
         $freezeHome = New-ConsentHome1541 -Name 'rq1555-both-home'
+        # Every /health read watches the flag: the freeze must not be taken
+        # even between two reads, where the end-state assertions cannot look.
+        $script:WatchFreezeFlag1541 = Join-Path $freezeHome 'drain-freeze'
 
-        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1555-both' -ProbeClaudishHome $script:ProbeHome1541 -Url 'http://127.0.0.1:1' -MaxWait 4 -ObserveSec 3 -PollSec 1 -RequireZero -MaxCut 10
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1555-both' -ProbeClaudishHome $script:ProbeHome1541 -Url 'http://127.0.0.1:1' -MaxWait 4 -ObserveSec 3 -PollSec 1 -RequireZero -MaxCut 10 -FreezeClaudishHome $freezeHome
         $r | Should -BeFalse
+        $script:FlagSeen1541 | Should -BeFalse -Because 'consent was given: the flag was never on disk during a read'
         # reads only: nothing was stopped or restarted
         Get-CallsText | Should -Not -Match '(?m)^(?!port )\S'
         $log = Get-DrainLogText
@@ -5626,9 +5636,13 @@ Describe 'Invoke-ClaudishDrainedRestart — -RequireZero: the action sample is a
         $script:DrainPerformed | Should -BeFalse
         $script:DrainCutClients | Should -BeNullOrEmpty
         $log | Should -Not -Match 'RESTART DEFERRED'
+        # The consent WAS offered (its file is still there), so the freeze
+        # assertions measured something: no arming line (armed OR not honored
+        # - either names an arming), no flag left at the end.
+        Test-Path -LiteralPath (Join-Path $freezeHome 'drain-freeze.enabled') | Should -BeTrue
         $log | Should -Not -Match 'FREEZE'
-        $log | Should -Not -Match 'no zero within'
         Test-Path -LiteralPath (Join-Path $freezeHome 'drain-freeze') | Should -BeFalse
+        $log | Should -Not -Match 'no zero within'
     }
 
     It 'both switches, the action sample read ABOVE the cap: still the abort, never the deferral (#1555)' {
