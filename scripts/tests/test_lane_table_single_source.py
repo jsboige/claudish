@@ -23,6 +23,11 @@ What is pinned here, per acceptance criterion:
   (f) the two halves of a row agree: a LITERAL lane -> plans map, written in
       the test and not derived from the table, checked over every row
       (coordinator review on #1569 — its mutant B survived (a) to (e)).
+  (g) #1571 closed the one written exception: `qwen3.6-35b-a3b`, a local
+      engine, carries `vllm@ swift (local)`, so `qwen-token-plan` allows
+      {prepaid} only. A pin feeds the row predicate a SYNTHETIC `local` row
+      under that label and requires a refusal — reading the data alone would
+      let the exception come back without any pin moving.
 
 Run: python scripts/tests/test_lane_table_single_source.py
 """
@@ -70,7 +75,9 @@ for mid, (lane, plan) in sorted(lt.EXACT_ROWS.items()):
           f"lt=({lt.lane_for(mid)!r},{lt.plan_of(mid)!r}) "
           f"tc={tc.lane_for(mid)!r} pr={pr.plan_of(mid)!r}")
 
-# (b) the #1547 lane labels are unchanged, families included (no rename).
+# (b) the #1547 lane labels are unchanged, families included — with one
+# deliberate exception since #1571: `qwen3.6-35b-a3b`, a local engine, reads
+# `vllm@ swift (local)` (pinned here AND in (g)).
 print("#1556 — the #1547 lane table, reproduced through the new module")
 LANE_PINS = {
     "deepseek-v4.1-flash-1017": "qwen-token-plan",
@@ -78,6 +85,7 @@ LANE_PINS = {
     "glm-5.4": "gc@ GLM Coding",
     "MiniMax-M3.1-Flash": "mmc@ MiniMax",
     "qwen3.8-flash": "qwen-token-plan",
+    "qwen3.6-35b-a3b": "vllm@ swift (local)",   # #1571: a local engine id
     "deepseek-flash": "ds@ PAYG",
     "deepseek-v4-pro": "ds@ PAYG",
     "gpt-5.6-sol": "cx@ Sol (OpenAI Pro)",
@@ -170,22 +178,41 @@ LANE_PLANS = {
     "vllm@ swift (local)": {"local"},
     # an unnamed lane: the served id stands as its own label
     "frognano-4b": {"local"},
-    # Kept decision (coordinator review, 08/12): the label carries the Qwen
-    # Token Plan alias (prepaid) AND the local engine id `qwen3.6-35b-a3b`,
-    # which the `^qwen` family rule names `qwen-token-plan`. Renaming a lane
-    # label is out of the #1556 scope; the label itself: #1571.
-    "qwen-token-plan": {"prepaid", "local"},
+    # The Qwen Token Plan endpoint: its prepaid alias only (#1571 — the local
+    # engine id that briefly shared this label now reads its own lane).
+    "qwen-token-plan": {"prepaid"},
 }
 _row_lanes = {lane for lane, _plan in lt.EXACT_ROWS.values()}
 check("LANE_PLANS lists exactly the lanes the rows carry",
       set(LANE_PLANS) == _row_lanes,
       f"map labels no row carries={sorted(set(LANE_PLANS) - _row_lanes)} "
       f"row labels absent from the map={sorted(_row_lanes - set(LANE_PLANS))}")
+
+
+def _row_is_coherent(lane, plan):
+    """The #1556 rule, applied one row at a time: the label must list the plan."""
+    allowed = LANE_PLANS.get(lane)
+    return allowed is not None and plan in allowed
+
+
 for mid, (lane, plan) in sorted(lt.EXACT_ROWS.items()):
     allowed = LANE_PLANS.get(lane)
     check(f"row {mid!r}: plan {plan!r} is allowed under lane {lane!r}",
-          allowed is not None and plan in allowed,
+          _row_is_coherent(lane, plan),
           f"lane allows {sorted(allowed) if allowed is not None else 'nothing: label not listed'}")
+
+# (g) #1571: the exception is gone. A pin that only reads the data would go
+# green again the day the row comes back, so the predicate itself is fed a
+# SYNTHETIC local row under `qwen-token-plan` and must refuse it.
+print("#1571 — a local-plan row under qwen-token-plan is refused")
+check("the row predicate refuses a synthetic local row under qwen-token-plan",
+      not _row_is_coherent("qwen-token-plan", "local"),
+      "the label still admits the `local` plan: the #1571 exception survived")
+check("... and still accepts the prepaid alias it does carry",
+      _row_is_coherent("qwen-token-plan", "prepaid"))
+check("the local engine id reads the local-engine lane",
+      lt.EXACT_ROWS.get("qwen3.6-35b-a3b") == ("vllm@ swift (local)", "local"),
+      f"row={lt.EXACT_ROWS.get('qwen3.6-35b-a3b')!r}")
 
 print()
 if FAILS:
