@@ -1038,8 +1038,12 @@ in the manner of the #1477 patience, and never skips.
   scope): their wait is bounded by `maxWaitMs` alone.
 - Never-hang: one **unref'd** timer carries the wait (never holds the process
   open, never leaks); nothing client-visible has been emitted while waiting, so
-  the first-useful-event watchdog is not yet armed; the bound keeps the hold
-  inside the client's own 600 s timeout.
+  the first-useful-event watchdog is not yet armed. The **useful** bound is the
+  relay's, not the client's: a sidecar abandons a forward whose hub headers have
+  not arrived after `FORWARD_HEADERS_TIMEOUT_MS` = **360 000 ms** and replays the
+  request locally (double execution, off the central capture), so a hold must
+  stay well below 360 s **minus whatever cascade time the request already spent** —
+  the client's own 600 s timeout is the outer wall, not the operating point.
 
 ## Configuration
 
@@ -1058,7 +1062,10 @@ CLAUDISH_FAILOVER_LAST_CAP=sonnet:ds@deepseek-flash:12:30000
   line each on `console.log` (`log(w, true)`), the entry is ignored, the proxy
   starts. A duplicate role keeps the last entry with a warning.
 - `maxWaitMs` is clamped to `600000` **with a warning** (past the client's own
-  timeout a hold can only answer a client that left).
+  timeout a hold can only answer a client that left), and a bound above
+  `300000` gets its **own** load-time warning naming that ceiling: the useful
+  bound is the relay's 360 s forward budget minus the cascade time already
+  spent (#1535), and nothing here can know how much of it a request burned.
 - **Parameters are a startup read** (parsed in `initFailover`, validated against
   the rules just parsed) — changing them needs a recreate (#310).
 - **Kill switch**: the WHOLE value `0` (also `none` / `off`) disarms every

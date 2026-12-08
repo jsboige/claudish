@@ -23,7 +23,9 @@
  *    no reservation was ever made for that step;
  *  - C5 (never-hang) a `stream:false` client that leaves during the wait gets no
  *    upstream call, and its reservation is RELEASED (the next arrival does not
- *    inherit the dead slot);
+ *    inherit the dead slot). **Departure detection needs bun ≥ 1.4** (#1535): on
+ *    a seat still running 1.3.x this test reads red at its "client left" wait,
+ *    which is a runtime gap, not a regression of the cap;
  *  - C6 (AC f) the kill switch is read PER REQUEST: flip `…LAST_CAP=0` on a live
  *    process and the next burst is served at once, with no reservation at all;
  *  - C7 (#1239) a liveness probe (`x-claudish-probe: 1`) is served UNCAPPED —
@@ -33,7 +35,10 @@
  *  - C8 (never-hang) the first-event watchdog is armed with the upstream
  *    RESPONSE, never with the request: after a cap wait, a pings-only upstream
  *    still gets its full window and ends in the labelled turn — the wait is
- *    outside that window (measured ~1000 ms of wait + ~400 ms of window).
+ *    outside that window (measured ~1000 ms of wait + ~400 ms of window);
+ *  - C9 (#1535) a BOUND refusal releases the slot it had reserved: the step's
+ *    next free slot falls back to the refused arrival's own slot, so the next
+ *    request is not charged for a request nobody served.
  *
  * Mutation proof (measured, counters in the PR): delete the single
  * `await waitForSlot(requiredWaitMs, signal)` inside `acquireLastStepCapSlot`
@@ -654,6 +659,34 @@ describe("#1505 — LAST-step throughput cap, through the real cascade loop", ()
       printed.filter((l) => l.includes("[Failover] LAST-CAP") && l.includes("waited")).length
     ).toBe(1);
   }, 20_000);
+
+  test("C9 (#1535): a BOUND refusal releases its slot — the next arrival is not charged for it", async () => {
+    // 120 rpm = one slot every 500 ms, and a bound of 0 makes every request that
+    // would have to wait a refusal at once — the measurement needs no waiting.
+    await start(capEnv("sonnet:s1-ep@fake-s1:120:0"));
+    const first = await post();
+    expect(first.status).toBe(200);
+    expect(calls.s1).toBe(1);
+    const afterFirst = lastCapStateForTests("sonnet", "s1-ep@fake-s1")!;
+
+    // Second arrival: its slot lies 500 ms out, past the 0 ms bound ⇒ refused
+    // with the labelled 529, and its reservation given back.
+    const refused = await post();
+    expect(refused.status).toBe(529);
+    expect(calls.s1).toBe(1); // a refusal pays nothing upstream
+    const afterRefusal = lastCapStateForTests("sonnet", "s1-ep@fake-s1")!;
+    // RELEASED, not leaked: the step's next free slot is the one the refused
+    // arrival had taken (≈ afterFirst), never its END (≈ afterFirst + 500).
+    expect(afterRefusal.nextFreeAt).toBeLessThanOrEqual(afterFirst.nextFreeAt + 50);
+
+    // The proof that matters to the next client: once the step's real interval
+    // has elapsed, a new arrival is SERVED. A leaked reservation would still
+    // answer 529 here — its slot would sit ~400 ms further out.
+    await sleep(600);
+    const next = await post();
+    expect(next.status).toBe(200);
+    expect(calls.s1).toBe(2);
+  }, 20_000);
 });
 
 // ---- the module: shape, placement, per-request read --------------------------
@@ -762,6 +795,26 @@ describe("#1505 — parseLastStepCaps / readLastStepCap", () => {
     const clamped = parseLastStepCaps("sonnet:s1-ep@fake-s1:60:900000", lookup);
     expect(clamped.caps.get("sonnet")?.maxWaitMs).toBe(600_000);
     expect(clamped.warnings[0]).toContain("clamped to 600000ms");
+  });
+
+  // #1535: the clamp is not the only fact a bound can contradict. The relay
+  // abandons a forward after FORWARD_HEADERS_TIMEOUT_MS = 360 000 ms and replays
+  // it locally, so a hold above 300 000 ms leaves too little room under that
+  // deadline once cascade time is spent — warned at LOAD, never clamped.
+  test("a bound above the relay's forward budget is warned, never clamped (#1535)", () => {
+    const warned = parseLastStepCaps("sonnet:s1-ep@fake-s1:60:400000", lookup);
+    expect(warned.caps.get("sonnet")?.maxWaitMs).toBe(400_000); // NOT clamped
+    const relayLine = warned.warnings.filter((w) => w.includes("360000ms"));
+    expect(relayLine.length).toBe(1);
+    expect(relayLine[0]).toContain("#1535");
+    expect(warned.warnings.some((w) => w.includes("clamped"))).toBe(false); // a distinct fact
+
+    // At the threshold itself: silent.
+    expect(parseLastStepCaps("sonnet:s1-ep@fake-s1:60:300000", lookup).warnings).toEqual([]);
+    // Past the ceiling BOTH facts are said — the clamp does not absorb the warning.
+    const both = parseLastStepCaps("sonnet:s1-ep@fake-s1:60:700000", lookup);
+    expect(both.warnings.some((w) => w.includes("clamped to 600000ms"))).toBe(true);
+    expect(both.warnings.some((w) => w.includes("360000ms"))).toBe(true);
   });
 
   test("a duplicate role keeps the LAST entry and says so", () => {
