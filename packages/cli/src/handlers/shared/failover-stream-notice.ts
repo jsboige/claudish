@@ -26,6 +26,7 @@ import {
   appendFailoverNoticeToMessage,
   buildFailoverNotice,
   consumeStreamNotice,
+  isFailoverActive,
   walkNoticeTextForAnonymous,
 } from "../../fork/failover.js";
 import { isClientGoneResponse } from "./client-gone.js";
@@ -283,7 +284,19 @@ export async function applyFailoverNotices(
           // went missing while the non-streamed branch answered it. Same text as
           // that branch: the bucket wall DIVERTING this request is as much a
           // model change as a walk, and the header channel needs no session.
-          buildFailoverNotice(role, nominalBucket, served))
+          //
+          // GATED on an ACTIVE diversion, the way `consumeStreamNotice` gates
+          // the named path. `buildFailoverNotice` is not a pure builder: for a
+          // RECOVERING role it spends one unit of the recovery budget, which is
+          // shared per role|bucket by every session (`RECOVERY_CONDENSATIONS`),
+          // and nothing dedups an anonymous stream. Ungated, three anonymous
+          // streams deleted the recovery entry and a named session that had not
+          // been told yet got null instead of its "back on the nominal" note
+          // (coordinator review, measured on 3c4fa630f vs main). A
+          // machine-nominal stand-in (#1490) writes no wall: it is announced.
+          (isFailoverActive(role, nominalBucket) || served?.machineNominal
+            ? buildFailoverNotice(role, nominalBucket, served)
+            : null))
         : null);
     if (!text) return response;
     if (!policy.inContent) {

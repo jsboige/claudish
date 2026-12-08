@@ -1,4 +1,4 @@
-import { describe, test, expect } from "bun:test";
+import { afterEach, describe, test, expect } from "bun:test";
 import {
   prependNoticeToAnthropicStream,
   applyFailoverNotices,
@@ -7,7 +7,15 @@ import {
   noticeFromHeaderValue,
   NOTICE_HEADER,
 } from "./failover-stream-notice.js";
-import { resetFailoverForTests, consumeStreamNotice } from "../../fork/failover.js";
+import {
+  resetFailoverForTests,
+  consumeStreamNotice,
+  initFailover,
+  armFailover,
+  isFailoverActive,
+  onNominalSuccess,
+  isRecovering,
+} from "../../fork/failover.js";
 
 const NOTICE = "[claudish] You are a budget substitute.";
 
@@ -537,3 +545,68 @@ describe("#229 — notice ingress policy", () => {
 });
 
 resetFailoverForTests();
+
+// ─── #1578 A review: the anonymous streamed fallback must not spend a shared budget ───
+//
+// Regression test from the coordinator's probe (08/12, measured on the PR head
+// against main): `buildFailoverNotice` decrements the RECOVERY budget for a
+// recovering role, and that budget is shared per role|bucket by every session
+// (RECOVERY_CONDENSATIONS = 3). An anonymous stream has no session, so nothing
+// dedups it: three of them deleted the recovery entry, and a named session that
+// had not been told yet received null instead of its "back on the nominal" note.
+// The fallback is therefore gated on an ACTIVE diversion, like the named path.
+describe("#1578 A — anonymous OpenAI-ingress streams leave a recovery intact", () => {
+  const OPUS_CASCADE = {
+    CLAUDISH_FAILOVER_OPUS: "qwen-token-plan@qwen3.8-max>gc@glm-5.2>deepseek@deepseek-payg",
+    CLAUDISH_FAILOVER_OPUS_LABEL: "Qwen 3.8 Max>GLM-5.2>DeepSeek PAYG",
+    CLAUDISH_FAILOVER_OPUS_DIRECTION: "degraded>degraded>improved",
+    CLAUDISH_FAILOVER_AUTO: "1",
+  } as NodeJS.ProcessEnv;
+  const realNow = Date.now;
+  afterEach(() => {
+    Date.now = realNow;
+    resetFailoverForTests();
+  });
+  const sse = (): Response =>
+    new Response('data: {"x":1}\n\ndata: [DONE]\n\n', {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+
+  test("three anonymous streams during a recovery neither spend the budget nor starve a named session", async () => {
+    let clock = 1_000_000;
+    Date.now = () => clock;
+    resetFailoverForTests();
+    initFailover(OPUS_CASCADE);
+    armFailover("opus", "weekly wall");
+    clock += 11 * 60 * 1000;
+    isFailoverActive("opus");
+    onNominalSuccess("opus");
+    expect(isRecovering("opus")).toBe(true);
+
+    for (let i = 0; i < 3; i++) {
+      const r = await applyFailoverNotices(sse(), "opus", null, true, { inContent: false });
+      await r.text();
+    }
+
+    // The recovery entry survives …
+    expect(isRecovering("opus")).toBe(true);
+    // … so a Claude Code session that has not been told yet still gets its note.
+    expect(consumeStreamNotice("opus", "sess-A")).toContain("back on the nominal Opus");
+  });
+
+  test("the gate stays open where it must: an ACTIVE diversion is still announced on an anonymous stream", async () => {
+    const clock = 1_000_000;
+    Date.now = () => clock;
+    resetFailoverForTests();
+    initFailover(OPUS_CASCADE);
+    armFailover("opus", "weekly wall");
+    expect(isFailoverActive("opus")).toBe(true);
+
+    const r = await applyFailoverNotices(sse(), "opus", null, true, { inContent: false });
+    const header = r.headers.get(NOTICE_HEADER);
+    expect(header).toBeTruthy();
+    expect(noticeFromHeaderValue(header!)).toContain("[claudish]");
+    await r.text();
+  });
+});
