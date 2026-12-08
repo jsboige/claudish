@@ -132,9 +132,11 @@ FORWARD_RETRY_RE = re.compile(_TAG + r"\[Relay\] forward connect failed")
 # `episodes: 0`, and a surveillance that reads only that count concludes
 # "nothing happened". This bar names the burst. It is a threshold, not a
 # measurement: 37 local replays in 10 min 02 s on the myia-ai-01 sidecar on
-# 08/12 (36 inside the densest 600 s; the hub's provider held its headers
-# 300-623 s, read hub-side in #1590); the corpus read after the recovery had
-# none. Re-tuned with data, and printed with the line it gates.
+# 08/12 (36 inside the densest 600 s; each forward waited past ~300 s for the
+# hub's headers and bun's default fetch timeout killed it, re-POSTed by the
+# relay -- #1590); the corpus read after the recovery had none. Re-tuned with
+# data, and printed with the line it gates. The bar is INCLUSIVE and the
+# window EXACTLY 600 s, both pinned in test_relay_episodes.py (T19).
 STORM_LINES_PER_10MIN = 10
 DOCKER_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s")
 TSV_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")

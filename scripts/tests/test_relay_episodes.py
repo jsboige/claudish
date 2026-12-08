@@ -38,6 +38,11 @@ THE TRAPS EACH PIN HOLDS (the wrong-but-plausible row it produces):
      no healthy-again line proves nothing about its image, so it never makes
      an image change; one proof of each still does; a captured body that
      QUOTES a gauged line proves nothing.
+  T19 a per-request fallthrough storm is COUNTED, never inferred from the
+     episode count: the retry line is anchored, a quoted body counts nothing,
+     a replay inside an episode is not a fallthrough; the bar is INCLUSIVE
+     (exactly 10 is a storm) and its window is EXACTLY 600 s (a span of 600 s
+     counts whole, 601 s does not; 12 replays over 14 min are not a storm).
 """
 from __future__ import annotations
 
@@ -490,6 +495,39 @@ check("T19: --since/--until bound the storm view (5 locals of 12, 5 retries)",
 check("T19: under the bar the storm word is absent, and the counts still print",
       "FALLBACK-STORM" not in sel_out and "forward connect failed lines (selection" in sel_out,
       sel_out[-400:])
+
+# --- the bar and its window, pinned at their edges (review 7532028307: both
+# survived as mutants -- the only storm fixture spanned 88 s, so any width
+# passed, and nothing held the tool to its printed `>=10`).
+# Sparse: 12 replays 70 s apart (first to last 770 s = 12 min 50 s). At most 9
+# fall inside any 600 s (9 x 70 = 560 < 600; the 10th is 630 s away).
+sparse_text = verdict(storm(12, step=70))
+check("T19: 12 replays 70 s apart are NOT a storm -- at most 9 inside any 600 s",
+      "densest 10 min: local=9 from 2026-11-27T00:10:01.000Z to 2026-11-27T00:19:21.000Z"
+      in sparse_text and "FALLBACK-STORM" not in sparse_text, sparse_text)
+# At the bar: exactly 10 replays inside 600 s (first to last 540 s).
+at_bar_text = verdict(storm(10, step=60))
+check("T19: exactly 10 replays inside 600 s ARE a storm -- the bar is inclusive",
+      "FALLBACK-STORM: 10 local replays outside any episode within 10 min" in at_bar_text, at_bar_text)
+
+
+def replays_at(offsets: list[int]) -> list[tuple[str, str]]:
+    """local replays at 00:10:00 + each offset (seconds); no retry line."""
+    return [at(0, STARTUP)] + [at(600 + off, LOCAL_LINE) for off in offsets]
+
+
+# The window is INCLUSIVE: 11 replays 60 s apart span exactly 600 s (00:10:00
+# to 00:20:00) and all 11 are inside.
+edge_text = verdict(replays_at([60 * k for k in range(11)]))
+check("T19: a first-to-last span of exactly 600 s counts whole",
+      "densest 10 min: local=11 from 2026-11-27T00:10:00.000Z to 2026-11-27T00:20:00.000Z"
+      in edge_text and "FALLBACK-STORM: 11 local replays" in edge_text, edge_text)
+# One second wider: 10 replays spanning 601 s (00:10:00 to 00:20:01). The
+# first leaves the window of the last one -- 9 remain, under the bar.
+beyond_text = verdict(replays_at([0, 66, 132, 198, 264, 330, 396, 462, 528, 601]))
+check("T19: a first-to-last span of 601 s is NOT within 10 min -- 9 remain",
+      "densest 10 min: local=9 from 2026-11-27T00:10:00.000Z to 2026-11-27T00:18:48.000Z"
+      in beyond_text and "FALLBACK-STORM" not in beyond_text, beyond_text)
 
 shutil.rmtree(tmp, ignore_errors=True)  # named scratch of THIS run, never a repo path
 print()
