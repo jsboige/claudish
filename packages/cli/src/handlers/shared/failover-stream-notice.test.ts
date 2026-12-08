@@ -8,6 +8,7 @@ import {
   NOTICE_HEADER,
 } from "./failover-stream-notice.js";
 import {
+  type ServedStepRecord,
   resetFailoverForTests,
   consumeStreamNotice,
   initFailover,
@@ -608,5 +609,69 @@ describe("#1578 A — anonymous OpenAI-ingress streams leave a recovery intact",
     expect(header).toBeTruthy();
     expect(noticeFromHeaderValue(header!)).toContain("[claudish]");
     await r.text();
+  });
+
+  // #1490: the FLEET nominal standing in for a machine's own nominal
+  // (`CLAUDISH_MACHINE_NOMINAL`) that cannot serve. The loop hands the notice a
+  // -1 record carrying `machineNominal`. Live on the hub: Terra is po-2025's
+  // machine nominal for sonnet.
+  const STAND_IN: ServedStepRecord = {
+    role: "opus",
+    step: { target: "gpt-6-astra", label: "Astra", direction: "lateral" },
+    stepIndex: -1,
+    machineNominal: { target: "gc@glm-5.2", label: "GLM-5.2" },
+  };
+
+  // Coordinator re-review (mutant M3): dropping the stand-in arm of the gate
+  // brought main's silence back for this case, with the whole suite green.
+  test("a machine-nominal stand-in is announced on an anonymous stream — no diversion, no recovery", async () => {
+    resetFailoverForTests();
+    initFailover(OPUS_CASCADE);
+    expect(isFailoverActive("opus")).toBe(false);
+    expect(isRecovering("opus")).toBe(false);
+
+    const r = await applyFailoverNotices(sse(), "opus", null, true, { inContent: false }, undefined, STAND_IN);
+
+    const header = r.headers.get(NOTICE_HEADER);
+    expect(header).toBeTruthy();
+    const text = noticeFromHeaderValue(header!);
+    expect(text).toContain("**Astra** (`gpt-6-astra`)");
+    expect(text).toContain("the fleet `opus` nominal");
+    expect(text).toContain("this machine's own nominal GLM-5.2 is temporarily exhausted");
+    const body = await r.text();
+    expect(body).not.toContain("[claudish]");
+    expect(body).toContain("[DONE]");
+    // The header announces; it changes nothing.
+    expect(isFailoverActive("opus")).toBe(false);
+    expect(isRecovering("opus")).toBe(false);
+  });
+
+  // A stand-in writes no wall, so it can meet a RECOVERING role — where
+  // `buildFailoverNotice` spends the shared recovery budget on every call, and
+  // an anonymous stream has no dedup. Same three-stream probe as the recovery
+  // test above, with a stand-in record on each stream.
+  test("a stand-in announcement during a recovery spends none of the shared budget", async () => {
+    let clock = 1_000_000;
+    Date.now = () => clock;
+    resetFailoverForTests();
+    initFailover(OPUS_CASCADE);
+    armFailover("opus", "weekly wall");
+    clock += 11 * 60 * 1000;
+    isFailoverActive("opus");
+    onNominalSuccess("opus");
+    expect(isRecovering("opus")).toBe(true);
+
+    for (let i = 0; i < 3; i++) {
+      const r = await applyFailoverNotices(sse(), "opus", null, true, { inContent: false }, undefined, STAND_IN);
+      const text = noticeFromHeaderValue(r.headers.get(NOTICE_HEADER)!);
+      // The substitution is announced, the recovery is not: this is a stream's
+      // header, not the per-session "back on the nominal" note.
+      expect(text).toContain("**Astra**");
+      expect(text).not.toContain("back on the nominal");
+      await r.text();
+    }
+
+    expect(isRecovering("opus")).toBe(true);
+    expect(consumeStreamNotice("opus", "sess-A")).toContain("back on the nominal Opus");
   });
 });

@@ -226,6 +226,42 @@ export function carryNoticeHeader(from: Response, to: Response): Response {
 }
 
 /**
+ * #1578 A: the notice for an ANONYMOUS stream on the header-only ingress (#229,
+ * `/v1/chat/completions`), for the requests the walk fallback has nothing to say
+ * about. A WALL-diverted (or config-armed) anonymous request has no walk record,
+ * so before this the header went missing on a stream while the non-streamed
+ * branch answered it: the bucket wall DIVERTING this request is as much a model
+ * change as a walk, and the header channel needs no session. Same text as that
+ * branch.
+ *
+ * GATED on an ACTIVE diversion or a #1490 machine-nominal stand-in, the way
+ * `consumeStreamNotice` gates the named path. `buildFailoverNotice` is not a pure
+ * builder: for a RECOVERING role it spends one unit of the recovery budget, which
+ * is shared per role|bucket by every session (`RECOVERY_CONDENSATIONS`), and
+ * nothing dedups an anonymous stream. Ungated, three anonymous streams deleted
+ * the recovery entry and a named session that had not been told yet got null
+ * instead of its "back on the nominal" note (coordinator review, measured on
+ * 3c4fa630f vs main).
+ *
+ * The stand-in arm cannot rest on that gate alone: a stand-in writes no wall, so
+ * it CAN meet a recovering role (a wall arm clears the role's recovery entries —
+ * `armFailover` — which is why the ACTIVE arm never does), and on 37609625c the
+ * same three stand-in streams spent the budget again. So the stand-in's text is
+ * built with the recovery entries left out AND left untouched: an anonymous
+ * stream announces the substitution that serves it, never a recovery.
+ */
+function anonymousStreamNoticeText(
+  role: FailoverRole,
+  nominalBucket: string | undefined,
+  served?: ServedStepRecord
+): string | null {
+  const standIn = served && served.role === role && served.machineNominal ? served : undefined;
+  if (!isFailoverActive(role, nominalBucket) && !standIn) return null;
+  if (standIn) return buildFailoverNotice(role, nominalBucket, standIn, { skipRecovery: true });
+  return buildFailoverNotice(role, nominalBucket, served);
+}
+
+/**
  * Inject failover/recovery notices into a successful Anthropic-shape response,
  * per the route's NoticeIngressPolicy.
  *
@@ -279,24 +315,7 @@ export async function applyFailoverNotices(
       consumeStreamNotice(role, sessionKey, nominalBucket, served) ??
       (sessionKey === null && !policy.inContent
         ? (walkNoticeTextForAnonymous(role, served) ??
-          // #1578 A: a WALL-diverted (or config-armed) anonymous request has no
-          // walk record, so the walk-only fallback returned null and the header
-          // went missing while the non-streamed branch answered it. Same text as
-          // that branch: the bucket wall DIVERTING this request is as much a
-          // model change as a walk, and the header channel needs no session.
-          //
-          // GATED on an ACTIVE diversion, the way `consumeStreamNotice` gates
-          // the named path. `buildFailoverNotice` is not a pure builder: for a
-          // RECOVERING role it spends one unit of the recovery budget, which is
-          // shared per role|bucket by every session (`RECOVERY_CONDENSATIONS`),
-          // and nothing dedups an anonymous stream. Ungated, three anonymous
-          // streams deleted the recovery entry and a named session that had not
-          // been told yet got null instead of its "back on the nominal" note
-          // (coordinator review, measured on 3c4fa630f vs main). A
-          // machine-nominal stand-in (#1490) writes no wall: it is announced.
-          (isFailoverActive(role, nominalBucket) || served?.machineNominal
-            ? buildFailoverNotice(role, nominalBucket, served)
-            : null))
+          anonymousStreamNoticeText(role, nominalBucket, served))
         : null);
     if (!text) return response;
     if (!policy.inContent) {
