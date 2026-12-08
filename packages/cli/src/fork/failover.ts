@@ -2911,7 +2911,11 @@ export function servedStepForNotices(c: object, role?: FailoverRole | null): Ser
 export function buildFailoverNotice(
   role?: FailoverRole | null,
   bucket?: string,
-  served?: ServedStepRecord
+  served?: ServedStepRecord,
+  /** #1578 A: `skipRecovery` — the recovery entries are neither announced nor
+   * spent (no decrement, no delete). For a caller with no session to dedup, which
+   * must not consume a budget shared with the named sessions. */
+  opts: { skipRecovery?: boolean } = {}
 ): string | null {
   const active: (ResolvedFailover & {
     bucket: string;
@@ -2988,6 +2992,7 @@ export function buildFailoverNotice(
     lines.push(bits.join("\n"));
   }
   for (const r of rec) {
+    if (opts.skipRecovery) continue;
     const roleLabel = r.role.charAt(0).toUpperCase() + r.role.slice(1);
     const recal =
       r.state.prevDirection === "improved"
