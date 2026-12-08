@@ -17,7 +17,7 @@
  *     core serves that id, and the mark that carries the decision travels on
  *     the raw Request (never the key's name).
  */
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import type { ClaudishProfileConfig } from "../../profile-config.js";
 import {
   acquireInboundSlot,
@@ -27,6 +27,7 @@ import {
   inboundModelAllowed,
   inboundModelPinFor,
   isAllowlistedExplicitPin,
+  logBareRoleIdReadings,
   markInboundKey,
   markInboundModelPin,
   matchesInboundKey,
@@ -34,6 +35,7 @@ import {
   resolveInboundKeys,
   type InboundKeyEntry,
 } from "./inbound-keys.js";
+import { isQuotaExhaustion } from "../../fork/failover.js";
 
 function cfg(inboundKeys: unknown, apiKeys?: Record<string, string>): ClaudishProfileConfig {
   return {
@@ -306,25 +308,45 @@ describe("bare role id in a scoped allowlist — the reading is named at startup
     key: `secret-${name}`,
     allowModels,
   });
+  // What a node maps (models.<role>). Mapped vs unmapped decides the reading.
+  const MAP = { sonnet: "glm@glm-5.3", haiku: "mmc@MiniMax-M3" };
 
-  it("names key, id and the role mapping the request will actually take", () => {
-    const lines = bareRoleIdReadings([mk("rsm-po-2023", ["claude-sonnet-5-5"])]);
+  it("MAPPED: names key, id, the role mapping and the target it resolves to", () => {
+    const lines = bareRoleIdReadings([mk("rsm-po-2023", ["claude-sonnet-5-5"])], MAP);
     expect(lines).toHaveLength(1);
     expect(lines[0]).toContain("key 'rsm-po-2023'");
     expect(lines[0]).toContain("bare role id 'claude-sonnet-5-5'");
-    expect(lines[0]).toContain("served by modelMap[sonnet]");
+    expect(lines[0]).toContain("served by modelMap[sonnet] (glm@glm-5.3)");
     expect(lines[0]).toContain("write provider@claude-sonnet-5-5 for an exact pin");
-    // #296 doctrine: the wording must never arm isQuotaExhaustion.
-    expect(lines[0].toLowerCase()).not.toContain("quota");
-    expect(lines[0].toLowerCase()).not.toContain("exhaust");
+  });
+
+  // #1580 review: the line must state a fact the config supports. With the role
+  // unset, `resolveRoleMappedModel` returns undefined and the bare id is served
+  // AS NAMED by NativeHandler — measured on the real route (403 "no Anthropic
+  // credential to send"). Claiming modelMap[role] there would name the opposite
+  // reading. The shape is not hypothetical: the ai-01 profile maps no `fable`.
+  it("UNMAPPED: states the native reading instead of a mapping that does not exist", () => {
+    const lines = bareRoleIdReadings([mk("k", ["claude-fable-5-2"])], MAP);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("modelMap[fable] is unset on this node");
+    expect(lines[0]).toContain("served as named");
+    expect(lines[0]).toContain("native lane");
+    expect(lines[0]).not.toContain("served by modelMap[fable]");
+    // A node that maps nothing at all reads the same way.
+    expect(bareRoleIdReadings([mk("k", ["claude-fable-5-2"])])).toEqual([
+      expect.stringContaining("modelMap[fable] is unset on this node"),
+    ]);
   });
 
   it("names EVERY role-shaped entry, and nothing else", () => {
-    const lines = bareRoleIdReadings([
-      mk("rsm-a", ["claude-sonnet-5-5"]),
-      mk("rsm-b", ["claude-haiku-4-5-20251001", "claude-sonnet-5-5"]),
-      mk("other", ["frognano-4b", "gpt-5-mini"]),
-    ]);
+    const lines = bareRoleIdReadings(
+      [
+        mk("rsm-a", ["claude-sonnet-5-5"]),
+        mk("rsm-b", ["claude-haiku-4-5-20251001", "claude-sonnet-5-5"]),
+        mk("other", ["frognano-4b", "gpt-5-mini"]),
+      ],
+      MAP
+    );
     expect(lines).toHaveLength(3);
     expect(lines.filter((l) => l.includes("modelMap[haiku]"))).toHaveLength(1);
     expect(lines.filter((l) => l.includes("modelMap[sonnet]"))).toHaveLength(2);
@@ -332,12 +354,66 @@ describe("bare role id in a scoped allowlist — the reading is named at startup
 
   it("is SILENT for the pin spelling — the operator wrote that reading explicitly", () => {
     expect(
-      bareRoleIdReadings([mk("coursia-anthropic", ["anthropic-payg-coursia@claude-haiku-5-5"])])
+      bareRoleIdReadings([mk("coursia-anthropic", ["anthropic-payg-coursia@claude-haiku-5-5"])], MAP)
     ).toEqual([]);
   });
 
   it("is silent for a legacy `prefix/model` form and for a bare id without a role keyword", () => {
-    expect(bareRoleIdReadings([mk("k", ["ep/model", "zai/claude-haiku", "frognano-4b"])])).toEqual([]);
+    expect(bareRoleIdReadings([mk("k", ["ep/model", "zai/claude-haiku", "frognano-4b"])], MAP)).toEqual(
+      []
+    );
+  });
+
+  // #296 doctrine, on BOTH wordings and against the REAL predicate: a message we
+  // wrote must never be able to arm the fleet's budget failover.
+  it("neither wording arms isQuotaExhaustion", () => {
+    const lines = [
+      ...bareRoleIdReadings([mk("a", ["claude-sonnet-5-5"])], MAP),
+      ...bareRoleIdReadings([mk("b", ["claude-fable-5-2"])], MAP),
+    ];
+    expect(lines).toHaveLength(2);
+    for (const line of lines) {
+      for (const status of [400, 403, 429, 500]) {
+        expect(isQuotaExhaustion(status, line)).toBe(false);
+      }
+    }
+  });
+});
+
+describe("the startup emission is pinned (#1580 review)", () => {
+  let spy: ReturnType<typeof spyOn> | null = null;
+  afterEach(() => {
+    spy?.mockRestore();
+    spy = null;
+  });
+
+  it("logBareRoleIdReadings writes every reading to stderr — deleting the call is visible", () => {
+    const written: string[] = [];
+    spy = spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
+      written.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write);
+
+    logBareRoleIdReadings(
+      [{ name: "rsm-po-2023", key: "s", allowModels: ["claude-sonnet-5-5"] }],
+      { sonnet: "glm@glm-5.3" }
+    );
+
+    const joined = written.join("");
+    expect(joined).toContain("allowlists bare role id 'claude-sonnet-5-5'");
+    expect(joined).toContain("served by modelMap[sonnet] (glm@glm-5.3)");
+  });
+
+  it("writes nothing when there is no bare role id to report", () => {
+    const written: string[] = [];
+    spy = spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
+      written.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write);
+
+    logBareRoleIdReadings([{ name: "k", key: "s", allowModels: ["or@claude-haiku-5-5"] }], {});
+
+    expect(written.filter((w) => w.includes("bare role id"))).toEqual([]);
   });
 });
 

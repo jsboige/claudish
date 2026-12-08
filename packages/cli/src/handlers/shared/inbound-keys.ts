@@ -28,6 +28,13 @@ import { logStderr } from "../../logger.js";
 import type { ClaudishProfileConfig } from "../../profile-config.js";
 import { parseModelSpec } from "../../providers/model-parser.js";
 
+/**
+ * The role targets a node maps (`models.<role>`): as much of the proxy's
+ * RoleModelMap as this module needs to read a role's lane. Structural, so the
+ * config layer does not import the routing core.
+ */
+export type RoleTargets = Partial<Record<"opus" | "sonnet" | "haiku" | "fable", string>>;
+
 export interface InboundKeyEntry {
   /** Config-declared name — what refusals, markers and the capture envelope carry. NEVER the key value. */
   name: string;
@@ -126,8 +133,6 @@ export function resolveInboundKeys(
     seenKeyValues.add(key);
     entries.push({ name, key, allowModels, ...(maxConcurrency !== undefined ? { maxConcurrency } : {}) });
   }
-  // #1444 (option 3, coordinator arbitration 08/12): name the READING at startup.
-  logBareRoleIdReadings(entries);
   return entries;
 }
 
@@ -150,9 +155,19 @@ export function resolveInboundKeys(
  * `provider@model` spelling (the pin, #1427) is silent — the operator wrote the
  * reading there explicitly.
  *
- * Wording free of quota-class words: `isQuotaExhaustion` must never arm on it.
+ * The line states a fact the config must support (#1580 review): whether
+ * `modelMap[role]` is SET decides the reading. Mapped, the request takes the
+ * role lane and the line names its target. UNMAPPED, `resolveRoleMappedModel`
+ * returns undefined, the bare id is served as named by NativeHandler, and #296
+ * refuses a client that presents no Anthropic credential — measured on the real
+ * route (403 "no Anthropic credential to send"). A line claiming a mapping
+ * that does not exist would name the opposite reading, so both cases are
+ * stated as what they are.
+ *
+ * Wording free of quota-class words: `isQuotaExhaustion` must never arm on it
+ * (pinned against the real predicate, on both wordings).
  */
-export function bareRoleIdReadings(entries: InboundKeyEntry[]): string[] {
+export function bareRoleIdReadings(entries: InboundKeyEntry[], modelMap?: RoleTargets): string[] {
   const lines: string[] = [];
   for (const entry of entries) {
     for (const model of entry.allowModels) {
@@ -160,17 +175,26 @@ export function bareRoleIdReadings(entries: InboundKeyEntry[]): string[] {
       if (model.includes("@") || model.includes("/")) continue;
       const role = roleKeywordOf(model.toLowerCase());
       if (!role) continue;
+      const target = modelMap?.[role];
       lines.push(
-        `[InboundKey] key '${entry.name}' allowlists bare role id '${model}' — served by modelMap[${role}]; write provider@${model} for an exact pin`
+        target
+          ? `[InboundKey] key '${entry.name}' allowlists bare role id '${model}' — served by modelMap[${role}] (${target}); write provider@${model} for an exact pin`
+          : `[InboundKey] key '${entry.name}' allowlists bare role id '${model}' — modelMap[${role}] is unset on this node: served as named, on the native lane (#296 refuses a client presenting no Anthropic credential)`
       );
     }
   }
   return lines;
 }
 
-/** Startup glue: one stderr line per bare role-shaped allowlist reading. */
-function logBareRoleIdReadings(entries: InboundKeyEntry[]): void {
-  for (const line of bareRoleIdReadings(entries)) logStderr(line);
+/**
+ * Startup glue — one stderr line per bare role-shaped allowlist reading.
+ * Called ONCE per proxy lifetime from the site that holds `modelMap`
+ * (`createProxyServer`): this module's resolver does not see the role map.
+ * Exported so a test can pin that the reading is actually emitted (#1580
+ * review: the feature's only observable effect is this line).
+ */
+export function logBareRoleIdReadings(entries: InboundKeyEntry[], modelMap?: RoleTargets): void {
+  for (const line of bareRoleIdReadings(entries, modelMap)) logStderr(line);
 }
 
 /** The entry whose secret the client presented, or null (falls back to the full-access check). */
