@@ -1072,6 +1072,75 @@ describe("forwardToUpstream — connect retry (#80 part 2)", () => {
   });
 });
 
+describe("forwardToUpstream — a runtime fetch timeout is a header deadline (#1590)", () => {
+  // Bun bounds the wait for the response headers itself (~300 s on 1.4.5,
+  // enforced by a sweep about every 60 s — measured on the ai-01 sidecar image)
+  // and reports `TimeoutError`, not the `AbortError` our own controller raises.
+  // On 08/12 the catch read that as a connect failure: each slow request was
+  // re-POSTed to a hub whose provider was already slow, then replayed locally at
+  // the 360 s deadline — 37 duplicate requests in 11 minutes (16:15-16:26Z).
+  function freshState(): RelayState {
+    return createRelayState({ upstream: "http://hub:3000" });
+  }
+  const runtimeTimeout = async () => {
+    throw new DOMException("The operation timed out.", "TimeoutError");
+  };
+
+  it("is NOT retried — one upstream call only (a re-POST doubles a stalled request)", async () => {
+    let calls = 0;
+    fetchImpl = async () => {
+      calls++;
+      throw new DOMException("The operation timed out.", "TimeoutError");
+    };
+    const state = freshState();
+    const r = await forwardToUpstream(mockForwardContext({}), { model: "m" }, state);
+    expect(calls).toBe(1);
+    expect(r).toBeNull();
+  });
+
+  it("is not liveness evidence — no markFail, the relay stays NOMINAL", async () => {
+    fetchImpl = runtimeTimeout;
+    const state = freshState();
+    await forwardToUpstream(mockForwardContext({}), { model: "m" }, state);
+    expect(state.consecutiveFail).toBe(0);
+    expect(state.alive).toBe(true);
+  });
+
+  it("is labelled a header timeout, with the wait it actually spent, never `connect:`", async () => {
+    fetchImpl = runtimeTimeout;
+    const state = freshState();
+    const consoleLines: string[] = [];
+    const origLog = console.log;
+    console.log = (...a: unknown[]) => {
+      consoleLines.push(a.join(" "));
+    };
+    try {
+      await forwardToUpstream(mockForwardContext({}), { model: "m" }, state);
+    } finally {
+      console.log = origLog;
+    }
+    const line = consoleLines.find((l) => l.includes("header-timeout after"));
+    expect(line).toBeDefined();
+    expect(line).toContain("runtime fetch timeout");
+    // The configured 360 000 ms is a number this request never reached.
+    expect(line).not.toContain("360000ms");
+    expect(consoleLines.some((l) => l.includes("connect:"))).toBe(false);
+    expect(consoleLines.some((l) => l.includes("forward connect failed"))).toBe(false);
+  });
+
+  it("both forward legs disable the runtime bound — `timeout: false` on the wire", async () => {
+    let calls = 0;
+    fetchImpl = async () => {
+      calls++;
+      return calls === 1 ? sseDyingResponse() : sseResponse(RECOVERED_SSE);
+    };
+    const state = freshState();
+    await drainResponse(await forwardToUpstream(mockForwardContext({}), { model: "m" }, state));
+    expect(calls).toBe(2); // original + the #170 re-forward
+    expect(fetchCalls.map((c) => c.init.timeout)).toEqual([false, false]);
+  });
+});
+
 describe("forwardToUpstream — a header deadline is not liveness evidence", () => {
   // The bound documents itself as "NOT a liveness detector — the heartbeat prober
   // owns that", yet its abort used to call markFail. So a slow PROVIDER drove the
