@@ -791,9 +791,23 @@ export async function forwardToUpstream(
   // never sees, and which may bill PAYG the hub's subscriptions would have
   // covered). A header deadline is NOT retried (that would double the budgeted
   // stall), and neither is an HTTP 5xx (the hub answered; hysteresis owns it).
+  //
+  // #1590 — a runtime header timeout is a header deadline, not a connect failure.
+  // Bun's own fetch timeout bounds the wait for the headers at ~300 s (measured
+  // on 1.4.5: a per-request deadline enforced by a sweep about every 60 s — 9
+  // staggered fetches died at the same millisecond, ages 304-360 s), so it fires
+  // before our 360 s. It surfaces as `TimeoutError`, which this catch did not
+  // recognise: the whole request was re-POSTed to a hub whose provider was
+  // already slow (37 duplicates measured on the ai-01 sidecar, 08/12
+  // 16:15-16:26Z) and markFail fed the hysteresis from a slow provider. Both legs
+  // now pass `timeout: false` so headerTimer is the only bound, and a
+  // `TimeoutError` that slips through anyway is classified like our own deadline
+  // (no retry, no markFail).
   let res: Response | null = null;
   let lastErr: unknown = null;
   let lastWasHeaderDeadline = false;
+  let lastWasRuntimeTimeout = false;
+  let lastHeaderElapsedMs = 0;
   let lastWasFlipAbort = false;
   let fetchStartedAt = performance.now();
   // Path-aware forward: relay to the SAME route the client hit, so an OpenAI
@@ -825,23 +839,35 @@ export async function forwardToUpstream(
     // not be aborted by a later flip (the body is unbounded by design).
     (state.headerWaiters ??= new Set()).add(headerController);
     try {
-      res = await fetch(`${state.upstream}${reqPath}`, {
+      // `timeout` is a Bun extension absent from bun-types 1.3.x; `false`
+      // disables the runtime's own header bound so headerTimer is the only one
+      // (#1590).
+      const forwardInit: RequestInit & { timeout?: number | false } = {
         method: "POST",
         headers,
         body: payload,
         signal: headerController.signal,
-      });
+        timeout: false,
+      };
+      res = await fetch(`${state.upstream}${reqPath}`, forwardInit);
       clearTimeout(headerTimer); // headers in → stop bounding; body is unbounded
       lastErr = null;
       break;
     } catch (e) {
       clearTimeout(headerTimer);
       lastErr = e;
+      const errName = (e as { name?: unknown } | null)?.name;
       lastWasFlipAbort = (headerController as any)._relayFlipAbort === true;
-      lastWasHeaderDeadline = (e as any)?.name === "AbortError" && !lastWasFlipAbort;
+      lastWasHeaderDeadline = errName === "AbortError" && !lastWasFlipAbort;
+      lastWasRuntimeTimeout = errName === "TimeoutError" && !lastWasFlipAbort;
+      lastHeaderElapsedMs =
+        lastWasRuntimeTimeout || lastWasHeaderDeadline
+          ? Math.round(performance.now() - fetchStartedAt)
+          : 0;
       // A slow upstream or a flipped hub: retrying either doubles the stall or
-      // forwards to a hub we just declared dead.
-      if (lastWasHeaderDeadline || lastWasFlipAbort) break;
+      // forwards to a hub we just declared dead. A runtime header timeout is the
+      // same nature (#1590) — it must not re-POST the request.
+      if (lastWasHeaderDeadline || lastWasRuntimeTimeout || lastWasFlipAbort) break;
       if (attempt < CONNECT_RETRIES) {
         log(
           `[Relay] forward connect failed (${String(e).slice(0, 80)}) — retrying ${attempt + 1}/${CONNECT_RETRIES}`,
@@ -896,18 +922,22 @@ export async function forwardToUpstream(
     // The request itself still falls through, and every fallthrough is still logged.
     // Only the machine-wide contagion is removed.
     const detail = String(lastErr).slice(0, 80);
-    if (!lastWasHeaderDeadline && !lastWasFlipAbort) {
+    if (!lastWasHeaderDeadline && !lastWasRuntimeTimeout && !lastWasFlipAbort) {
       markFail(state, `forward-connect: ${detail}`);
     }
     // Label the natures apart. Reporting a header deadline as `connect:` is what hid
-    // this: the log named a connection failure while the cause was latency.
+    // this: the log named a connection failure while the cause was latency. The
+    // runtime's own timeout reports the wait it actually spent — printing the
+    // configured 360 000 ms for it would be a number the request never reached.
     logFallthrough(
       state,
       lastWasFlipAbort
         ? "aborted-on-autonomous"
-        : lastWasHeaderDeadline
-          ? `header-timeout after ${headerTimeoutMs}ms`
-          : `connect: ${detail}`
+        : lastWasRuntimeTimeout
+          ? `header-timeout after ${lastHeaderElapsedMs}ms (runtime fetch timeout)`
+          : lastWasHeaderDeadline
+            ? `header-timeout after ${headerTimeoutMs}ms`
+            : `connect: ${detail}`
     );
     return null;
   }
@@ -1098,12 +1128,14 @@ export async function forwardToUpstream(
     );
     (state.headerWaiters ??= new Set()).add(reforwardController);
     try {
-      return await fetch(`${state.upstream}${reqPath}`, {
+      const reforwardInit: RequestInit & { timeout?: number | false } = {
         method: "POST",
         headers,
         body: payload,
         signal: reforwardController.signal,
-      });
+        timeout: false, // #1590 — same reason as the initial leg
+      };
+      return await fetch(`${state.upstream}${reqPath}`, reforwardInit);
     } catch {
       return null; // refused / reset / deadline / flip-abort → the parser surfaces the original death
     } finally {
