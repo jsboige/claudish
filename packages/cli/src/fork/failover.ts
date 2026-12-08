@@ -924,7 +924,7 @@ export function areFailoverRulesLoaded(): boolean {
  * speaks in ("claude-opus-5", "claude-3-5-haiku-…"). Shared by the classifier
  * and the #1150(b) pin test so the two can never drift on what a keyword is.
  */
-function roleKeywordOf(m: string): FailoverRole | null {
+export function roleKeywordOf(m: string): FailoverRole | null {
   if (m.includes("opus")) return "opus";
   if (m.includes("sonnet")) return "sonnet";
   if (m.includes("haiku")) return "haiku";

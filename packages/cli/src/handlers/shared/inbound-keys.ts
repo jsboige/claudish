@@ -23,6 +23,7 @@
  * core — never the reverse.
  */
 
+import { roleKeywordOf } from "../../fork/failover.js";
 import { logStderr } from "../../logger.js";
 import type { ClaudishProfileConfig } from "../../profile-config.js";
 import { parseModelSpec } from "../../providers/model-parser.js";
@@ -125,7 +126,51 @@ export function resolveInboundKeys(
     seenKeyValues.add(key);
     entries.push({ name, key, allowModels, ...(maxConcurrency !== undefined ? { maxConcurrency } : {}) });
   }
+  // #1444 (option 3, coordinator arbitration 08/12): name the READING at startup.
+  logBareRoleIdReadings(entries);
   return entries;
+}
+
+/**
+ * #1444 (option 3) — the bare role-shaped ids a scoped allowlist reads as a ROLE.
+ *
+ * A bare id that carries a role keyword (`claude-sonnet-5-5`,
+ * `claude-haiku-4-5-20251001`) is NOT a pin: the request is served by
+ * `modelMap[role]`, exactly as it was before #1444. That reading is deliberate,
+ * not an oversight — seven live `rsm-*` keys list such ids, and
+ * `claude-sonnet-5-5` is the LAST link of their `FALLBACK_LLM_MODEL_ID` chain:
+ * treating it as a pin would send it to the native lane, where #296 refuses a
+ * client that presents no Anthropic credential, and the chain's last resort
+ * would fall to truncation (measured 08/12: 17 requests in 24 h across five
+ * seats).
+ *
+ * What was missing is not the behaviour but its VISIBILITY: nothing in the
+ * config tells the operator which of the two readings a bare id gets. This
+ * returns one line per such allowlist entry, logged once at startup. The
+ * `provider@model` spelling (the pin, #1427) is silent — the operator wrote the
+ * reading there explicitly.
+ *
+ * Wording free of quota-class words: `isQuotaExhaustion` must never arm on it.
+ */
+export function bareRoleIdReadings(entries: InboundKeyEntry[]): string[] {
+  const lines: string[] = [];
+  for (const entry of entries) {
+    for (const model of entry.allowModels) {
+      // `provider@model` is the pin (#1427); `prefix/model` is a routing form.
+      if (model.includes("@") || model.includes("/")) continue;
+      const role = roleKeywordOf(model.toLowerCase());
+      if (!role) continue;
+      lines.push(
+        `[InboundKey] key '${entry.name}' allowlists bare role id '${model}' — served by modelMap[${role}]; write provider@${model} for an exact pin`
+      );
+    }
+  }
+  return lines;
+}
+
+/** Startup glue: one stderr line per bare role-shaped allowlist reading. */
+function logBareRoleIdReadings(entries: InboundKeyEntry[]): void {
+  for (const line of bareRoleIdReadings(entries)) logStderr(line);
 }
 
 /** The entry whose secret the client presented, or null (falls back to the full-access check). */

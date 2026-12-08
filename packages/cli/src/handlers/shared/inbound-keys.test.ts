@@ -21,6 +21,7 @@ import { describe, expect, it } from "bun:test";
 import type { ClaudishProfileConfig } from "../../profile-config.js";
 import {
   acquireInboundSlot,
+  bareRoleIdReadings,
   inboundInFlight,
   inboundKeyFor,
   inboundModelAllowed,
@@ -279,6 +280,12 @@ describe("isAllowlistedExplicitPin (#1427)", () => {
   it("false for a bare name, even an allowlisted one — a bare id names no provider to pin", () => {
     expect(isAllowlistedExplicitPin(e, "frognano-4b")).toBe(false);
     expect(isAllowlistedExplicitPin(e, "swift-1.5-27b")).toBe(false);
+    // #1444 (option 3, 08/12): the ROLE-SHAPED bare id is the case the issue is
+    // about, and the arbitration kept it a role reading rather than a pin —
+    // seven live rsm-* keys list `claude-sonnet-5-5` and depend on modelMap.
+    expect(isAllowlistedExplicitPin({ ...e, allowModels: ["claude-sonnet-5-5"] }, "claude-sonnet-5-5")).toBe(
+      false
+    );
   });
 
   it("false for the legacy `prefix/model` spelling", () => {
@@ -290,6 +297,47 @@ describe("isAllowlistedExplicitPin (#1427)", () => {
     expect(isAllowlistedExplicitPin(e, "anthropic-payg-coursia@claude-haiku-5-4")).toBe(false);
     // The probing shape the allowlist rule exists for: same id, other wire.
     expect(isAllowlistedExplicitPin(e, "or@frognano-4b")).toBe(false);
+  });
+});
+
+describe("bare role id in a scoped allowlist — the reading is named at startup (#1444 option 3)", () => {
+  const mk = (name: string, allowModels: string[]): InboundKeyEntry => ({
+    name,
+    key: `secret-${name}`,
+    allowModels,
+  });
+
+  it("names key, id and the role mapping the request will actually take", () => {
+    const lines = bareRoleIdReadings([mk("rsm-po-2023", ["claude-sonnet-5-5"])]);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("key 'rsm-po-2023'");
+    expect(lines[0]).toContain("bare role id 'claude-sonnet-5-5'");
+    expect(lines[0]).toContain("served by modelMap[sonnet]");
+    expect(lines[0]).toContain("write provider@claude-sonnet-5-5 for an exact pin");
+    // #296 doctrine: the wording must never arm isQuotaExhaustion.
+    expect(lines[0].toLowerCase()).not.toContain("quota");
+    expect(lines[0].toLowerCase()).not.toContain("exhaust");
+  });
+
+  it("names EVERY role-shaped entry, and nothing else", () => {
+    const lines = bareRoleIdReadings([
+      mk("rsm-a", ["claude-sonnet-5-5"]),
+      mk("rsm-b", ["claude-haiku-4-5-20251001", "claude-sonnet-5-5"]),
+      mk("other", ["frognano-4b", "gpt-5-mini"]),
+    ]);
+    expect(lines).toHaveLength(3);
+    expect(lines.filter((l) => l.includes("modelMap[haiku]"))).toHaveLength(1);
+    expect(lines.filter((l) => l.includes("modelMap[sonnet]"))).toHaveLength(2);
+  });
+
+  it("is SILENT for the pin spelling — the operator wrote that reading explicitly", () => {
+    expect(
+      bareRoleIdReadings([mk("coursia-anthropic", ["anthropic-payg-coursia@claude-haiku-5-5"])])
+    ).toEqual([]);
+  });
+
+  it("is silent for a legacy `prefix/model` form and for a bare id without a role keyword", () => {
+    expect(bareRoleIdReadings([mk("k", ["ep/model", "zai/claude-haiku", "frognano-4b"])])).toEqual([]);
   });
 });
 
