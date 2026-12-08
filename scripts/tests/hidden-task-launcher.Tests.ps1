@@ -191,7 +191,7 @@ Describe 'New-HiddenTaskLauncher' {
         $f = New-GuardFixture -Name 'gen-trailing-bs' -Body 'exit 0'
         # "\\\\" ends a quoted argument with one literal backslash, per the
         # CommandLineToArgvW rules every native command line follows
-        & $script:GenPath -LauncherPath $f.Launcher -Execute $script:PS51 -Arguments ('-NoProfile -File "' + $f.Guard + '" -Label "C:\some dir\\"') | Out-Null
+        & $script:GenPath -LauncherPath $f.Launcher -Execute $script:PS51 -Arguments ('-NoProfile -ExecutionPolicy Bypass -File "' + $f.Guard + '" -Label "C:\some dir\\"') | Out-Null
         $r = Invoke-Wscript -Vbs $f.Launcher
         $r.Code | Should -Be 0
         (Get-Content -LiteralPath $f.Argv -Raw) | Should -Match ([regex]::Escape('Label=C:\some dir\'))
@@ -200,7 +200,7 @@ Describe 'New-HiddenTaskLauncher' {
     It 'splits a command longer than a VBScript line (1023) and still runs it' {
         $f = New-GuardFixture -Name 'gen-long' -Body 'exit 0'
         $long = ('x' * 1400)
-        & $script:GenPath -LauncherPath $f.Launcher -Execute $script:PS51 -Arguments ('-NoProfile -File "' + $f.Guard + '" -Extra "' + $long + '"') | Out-Null
+        & $script:GenPath -LauncherPath $f.Launcher -Execute $script:PS51 -Arguments ('-NoProfile -ExecutionPolicy Bypass -File "' + $f.Guard + '" -Extra "' + $long + '"') | Out-Null
         $vbs = Get-Content -LiteralPath $f.Launcher -Raw
         ($vbs -split "`n" | Where-Object { $_.Length -gt 1023 }).Count | Should -Be 0
         $r = Invoke-Wscript -Vbs $f.Launcher
@@ -210,7 +210,7 @@ Describe 'New-HiddenTaskLauncher' {
 
     It 'records a throw as a nonzero exit, not as a silent success' {
         $f = New-GuardFixture -Name 'gen-throw' -Body "throw 'guard exploded'"
-        & $script:GenPath -LauncherPath $f.Launcher -Execute $script:PS51 -Arguments ('-NoProfile -File "' + $f.Guard + '"') | Out-Null
+        & $script:GenPath -LauncherPath $f.Launcher -Execute $script:PS51 -Arguments ('-NoProfile -ExecutionPolicy Bypass -File "' + $f.Guard + '"') | Out-Null
         $r = Invoke-Wscript -Vbs $f.Launcher
         $r.Code | Should -Not -Be 0
         (Get-Content -LiteralPath $f.Log -Raw) | Should -Match 'rc=-?\d+'

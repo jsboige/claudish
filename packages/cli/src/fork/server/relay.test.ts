@@ -1630,6 +1630,24 @@ describe("deep probe: quota wall vs hub death", () => {
     expect(lastFetch!.init.headers["x-api-key"]).toBeUndefined();
   });
 
+  // #1535 (follow-up of the #1505 review): the deep probe IS a liveness probe,
+  // so it must say so. A hub whose last step is saturated past its bound answers
+  // a request WITHOUT `x-claudish-probe: 1` with a cap 529 (or holds it inside the
+  // cap's wait); both read as "hub not alive", and the sidecar stays AUTONOMOUS
+  // while the hub is fine — the exact #1239 failure. With the header the hub
+  // serves the probe uncapped (C7 of proxy-server-last-step-cap-route.test.ts
+  // pins that hub-side half).
+  it("names itself a liveness probe on BOTH attempts, so the hub serves it uncapped (#1535)", async () => {
+    fetchImpl = async () => new Response("nope", { status: 500 });
+    await deepProbe(state()); // the first attempt fails, so the fallback one runs too
+    expect(lastFetch!.init.headers["x-claudish-probe"]).toBe("1");
+    const probes = fetchCalls.map(
+      (c) => (c.init.headers as Record<string, string>)["x-claudish-probe"]
+    );
+    expect(probes.length).toBeGreaterThanOrEqual(2);
+    for (const v of probes) expect(v).toBe("1");
+  });
+
   // #345: the probe is claudish's OWN traffic and must not arrive header-less —
   // it read as a phantom attribution lane until verify-machine-header.py learned
   // to separate it by shape.

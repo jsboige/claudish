@@ -41,6 +41,7 @@ import {
 } from "../../handlers/shared/upstream-error-marker.js";
 import { isQuotaExhaustion } from "../failover.js";
 import { isKeylessExempt } from "../../handlers/shared/keyless-exempt.js";
+import { PROBE_HEADER, PROBE_MARKER } from "../../handlers/shared/liveness-probe.js";
 import { assignRequestNumber } from "../middleware/request-logger.js";
 
 /** Headers we must not blindly forward to the upstream. */
@@ -1499,6 +1500,15 @@ async function probeAttempt(
     // before, which is the hub's case (no relay branch, so no probe at all).
     const machine = machineName();
     if (machine) headers["X-Claudish-Machine"] = machine;
+    // #1535 (follow-up of the #1505 review): the deep probe IS a liveness probe,
+    // so it says so. The hub serves a request carrying `x-claudish-probe: 1`
+    // UNCAPPED (#1239 C7) and without the recovery walk: against a last step
+    // saturated past its bound, a probe without this header would read the cap's
+    // 529 as a dead hub, or expire inside the cap's hold — the sidecar would then
+    // stay AUTONOMOUS while the hub is alive, which is the #1239 failure shape
+    // this header exists to prevent. Not on the forwarded client path, which
+    // already carries whatever the client sent.
+    headers[PROBE_HEADER] = PROBE_MARKER;
     const body = JSON.stringify({
       model,
       max_tokens: 100,
