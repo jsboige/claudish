@@ -103,3 +103,29 @@ export function wallMarkerLine(
 ): string {
   return `Error [${providerDisplayName}]: HTTP ${status} reqN=${reqNumber}. ${hint}`;
 }
+
+/**
+ * #1208: the Responses lane's reasoning tally — emitted once per stream at close
+ * (`  [ResponsesSSE] REASONING model=<model> reqN=<n> items=<k> encrypted=<e> encChars=<c> summary=<s>`).
+ *
+ * Answers a question the `resp-*.sse` capture CANNOT: that file is the parser's
+ * OUTPUT (Anthropic frames), so a reasoning item — and any `encrypted_content`
+ * a backend puts on it — never reaches it. This line counts the RAW upstream
+ * events while they are in hand: `items` reasoning items observed (deduped by
+ * id when the wire states one), `encrypted` how many carried a non-empty
+ * `encrypted_content`, `encChars` their total length, `summary` the
+ * reasoning_summary deltas seen.
+ *
+ * Same family and indentation as `[ResponsesSSE] CONTEXT-OVERFLOW`: NOT a
+ * `[resp]` line, so traffic-live's /\[resp\]/ count is unchanged.
+ */
+export function responsesReasoningMarkerLine(
+  model: string,
+  reqNumber: number,
+  items: number,
+  encrypted: number,
+  encChars: number,
+  summary: number
+): string {
+  return `  [ResponsesSSE] REASONING model=${model} reqN=${reqNumber} items=${items} encrypted=${encrypted} encChars=${encChars} summary=${summary}\n`;
+}
