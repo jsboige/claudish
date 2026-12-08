@@ -50,10 +50,14 @@ _DAY_DIR = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 # Ordre d'affichage des lanes connues (celles de la flotte au moment du jalon) ;
 # toute lane inconnue du corpus est appended, triee — le tableau reste stable
 # d'un run a l'autre tant que le corpus ne fait pas apparaitre de lane nouvelle.
+# #1557: the four served ids of #1547 replaced four names no id maps to any
+# more (k3.1-pro, swift-1.5-27b, gpt-6-luna, gpt-6.1-terra). The three cx@
+# lanes are kept next to each other in display order.
 KNOWN_LANES = [
     "gc@ GLM Coding", "ds@ PAYG", "mmc@ MiniMax", "native-anthropic",
-    "cx@ Sol (OpenAI Pro)", "k3.1-pro", "swift-1.5-27b", "gpt-6-luna",
-    "gpt-6.1-terra", "qwen-token-plan",
+    "cx@ Sol (OpenAI Pro)", "cx@ Terra (OpenAI Pro)",
+    "cx@ Luna (OpenAI Pro)", "kc@ Kimi Coding", "vllm@ swift (local)",
+    "qwen-token-plan",
 ]
 
 DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
@@ -168,8 +172,11 @@ def parse_band(spec):
 def print_hour_table(label, per_hour, lanes):
     print("\n== %s: %d hour rows (UTC) ==" % (label, 24))
     cols = ["hour", "resp", "out_tok", "cron", "inter", "sdk"]
-    cols += [l.split(" ")[0] + ".n" for l in lanes]
-    cols += [l.split(" ")[0] + ".out" for l in lanes]
+    # #1557: the first word is not a column identity — three cx@ lanes share
+    # it. Full labels are unique by construction, and the table is
+    # tab-separated, so the spaces inside a label do not move a column.
+    cols += [l + ".n" for l in lanes]
+    cols += [l + ".out" for l in lanes]
     print("\t".join(cols))
     for h in range(24):
         t = per_hour[h]

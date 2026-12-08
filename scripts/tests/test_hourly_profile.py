@@ -22,7 +22,10 @@ pins the semantics the landmark's conclusions rest on:
   (h) a response counted in `resp` but dropped before the cross-tab
       (unreadable, or no HDR line) is counted in `dropped`, in no bucket,
       and the conservation resp == sum(bucket) + dropped is printed and
-      checked (#1305) — the verdict word is measured, not a constant.
+      checked (#1305) — the verdict word is measured, not a constant;
+  (i) the hour table's column names are distinct — the first word of a lane
+      label is not an identity (three cx@ lanes share it) — and KNOWN_LANES
+      carries the four lanes of #1547 and none of the four dead names (#1557).
 
 Mutation proof (measured 2026-11-30, scratch copy per mutant, baseline 0 red;
 a mutant that crashes the run counts as KILLED, never as survived):
@@ -333,6 +336,37 @@ def test_conservation_line_says_broken_when_it_is():
               % (expect, resp, dropped),
               "resp=%d	in_bucket=1	dropped=%d	%s" % (resp, dropped, expect)
               in buf.getvalue(), buf.getvalue().strip().splitlines()[-1])
+
+
+def test_hour_table_column_names_are_distinct():
+    """#1557: the first word of a label is not a column identity — three cx@
+    lanes share it. Full labels are unique by construction."""
+    lanes = [
+        "gc@ GLM Coding", "ds@ PAYG", "mmc@ MiniMax", "native-anthropic",
+        "cx@ Sol (OpenAI Pro)", "cx@ Terra (OpenAI Pro)",
+        "cx@ Luna (OpenAI Pro)", "kc@ Kimi Coding", "vllm@ swift (local)",
+        "qwen-token-plan",
+    ]
+    per_hour = {h: hp.blank_cell() for h in range(24)}
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        hp.print_hour_table("T", per_hour, lanes)
+    header = next(line for line in buf.getvalue().splitlines()
+                  if "\t" in line).split("\t")
+    check("(i) hour table: as many distinct column names as columns",
+          len(header) == 6 + 2 * len(lanes) and len(set(header)) == len(header),
+          "%d cols, %d distinct: %s" % (len(header), len(set(header)), header))
+
+
+def test_known_lanes_match_the_current_lane_table():
+    """#1557: the four #1547 lanes replace four names no served id maps to."""
+    for label in ("cx@ Terra (OpenAI Pro)", "cx@ Luna (OpenAI Pro)",
+                  "kc@ Kimi Coding", "vllm@ swift (local)"):
+        check("(i) KNOWN_LANES carries %s" % label, label in hp.KNOWN_LANES,
+              str(hp.KNOWN_LANES))
+    for dead in ("k3.1-pro", "swift-1.5-27b", "gpt-6-luna", "gpt-6.1-terra"):
+        check("(i) KNOWN_LANES no longer carries %s" % dead,
+              dead not in hp.KNOWN_LANES, str(hp.KNOWN_LANES))
 
 
 def test_missing_corpus_is_refused():
