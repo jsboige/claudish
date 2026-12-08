@@ -117,6 +117,39 @@ export class AnthropicProviderTransport implements ProviderTransport {
   }
 
   /**
+   * #1568 — the concurrency slot alone, with the #1487 body lease.
+   *
+   * `enqueueRequest` wraps this in its 429 ladder; `gateRequest` gives a
+   * mid-turn re-issue the slot WITHOUT the ladder (see ProviderTransport).
+   * #1487: the slot is held for the response BODY, not for the headers —
+   * `fetch` settles at the headers, which is when `limiter.run(fn)` used to
+   * give the slot back while the SSE body was still streaming.
+   * `budgetMs` is the #431 bound on the slot WAIT — undefined = unbounded FIFO,
+   * which is what every retry after the first admission uses (CR S1).
+   */
+  private async admit(fetchFn: () => Promise<Response>, budgetMs?: number): Promise<Response> {
+    if (!this.limiter) return fetchFn();
+    const release = await this.limiter.acquire(budgetMs);
+    let response: Response;
+    try {
+      response = await fetchFn();
+    } catch (err) {
+      release();
+      throw err;
+    }
+    if (!this.holdForBody) {
+      release();
+      return response;
+    }
+    return holdSlotForResponseBody(response, release, this.displayName);
+  }
+
+  /** #1568 — gate-only admission for a mid-turn re-issue (no 429 ladder). */
+  async gateRequest(fetchFn: () => Promise<Response>): Promise<Response> {
+    return this.admit(fetchFn);
+  }
+
+  /**
    * Retry HTTP 429 responses with jittered exponential backoff.
    *
    * The anthropic-compat providers (Z.AI, MiniMax, Kimi) previously had NO
@@ -149,22 +182,7 @@ export class AnthropicProviderTransport implements ProviderTransport {
     const gate = async (fn: () => Promise<Response>): Promise<Response> => {
       const budget = firstAdmission ? opts?.busyWaitMs : undefined;
       firstAdmission = false;
-      if (!this.limiter) return fn();
-      // #1487 — the slot is held for the response BODY, not for the headers
-      // (see OpenAIProviderTransport for the full text).
-      const release = await this.limiter.acquire(budget);
-      let response: Response;
-      try {
-        response = await fn();
-      } catch (err) {
-        release();
-        throw err;
-      }
-      if (!this.holdForBody) {
-        release();
-        return response;
-      }
-      return holdSlotForResponseBody(response, release, this.displayName);
+      return this.admit(fn, budget);
     };
 
     const runWith429Retry = async (): Promise<Response> => {

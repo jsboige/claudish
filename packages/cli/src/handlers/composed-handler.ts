@@ -1354,6 +1354,16 @@ export class ComposedHandler implements ModelHandler {
       });
     };
 
+    // #1568 — every mid-turn RE-ISSUE below goes through this closure instead
+    // of the bare `doFetch`: the retry needs the provider's concurrency slot,
+    // and it must not re-enter `enqueueRequest` (whose 429 ladder would
+    // compound with the handler's own patience into an unbounded wait — the
+    // reason these sites called the bare closure in the first place).
+    // `gateRequest` is gate-only; a transport that holds no gate omits it and
+    // we fall back to today's bare closure.
+    const gatedFetch = (): Promise<Response> =>
+      this.provider.gateRequest ? this.provider.gateRequest(doFetch) : doFetch();
+
     let response: Response;
     try {
       response = this.provider.enqueueRequest
@@ -1594,7 +1604,7 @@ export class ComposedHandler implements ModelHandler {
         // is measured against when the patience returns.
         const ladderHeight = patientBackoffTimings.maxRetries;
         const rungsWithin = patienceBoundMs > 0 ? patientRungsWithin(patienceBoundMs) : ladderHeight;
-        const recovered = await this.patientOverloadBackoff(doFetch, clientGone, rungsWithin);
+        const recovered = await this.patientOverloadBackoff(gatedFetch, clientGone, rungsWithin);
         // #1209 (2/2) — the client left during the patience. The overload was
         // real and was logged as such; but a 529 answered here would walk the
         // cascade onto a paid step (and move the session pin) for a client
@@ -1650,7 +1660,7 @@ export class ComposedHandler implements ModelHandler {
             : format.includes("responses")
               ? "responses"
               : "openai";
-          const retried = await preStreamPolicyRetry(doFetch, {
+          const retried = await preStreamPolicyRetry(gatedFetch, {
             lane,
             model: this.bareModelName,
             provider: this.provider.name,
@@ -2202,7 +2212,7 @@ export class ComposedHandler implements ModelHandler {
           try {
             // doFetch direct (not enqueueRequest): the transport's 429-retry
             // would compound with this patient loop into an unbounded wait.
-            retryResp = await doFetch();
+            retryResp = await gatedFetch();
           } catch (e: any) {
             // #1209 (2/2) — the client left during this retry fetch: not a
             // failed retry. The check right after the loop answers it.
@@ -2350,12 +2360,14 @@ export class ComposedHandler implements ModelHandler {
       onStreamComplete,
       latencyMs,
       // Transparent in-stream retry (openai-responses-sse, 2026-09-02 Sol
-      // crashes): re-issues the SAME upstream request via doFetch DIRECTLY —
-      // not enqueueRequest, same rationale as the rate-limit peek loop: the
-      // transport's own retry must not compound with this one.
+      // crashes): re-issues the SAME upstream request through `gatedFetch` —
+      // NOT `enqueueRequest`, same rationale as the rate-limit peek loop (the
+      // transport's own retry must not compound with this one), but it does
+      // take the concurrency slot (#1568). The upstream it replaces died on a
+      // read error, so that slot was already given back by the body wrapper.
       async (): Promise<Response | null> => {
         try {
-          return await doFetch();
+          return await gatedFetch();
         } catch {
           return null;
         }
@@ -2734,9 +2746,9 @@ export class ComposedHandler implements ModelHandler {
 
   /**
    * Patient backoff for transient provider overload (HTTP 429/503 whose body
-   * indicates concurrency/overload — NOT a quota wall). Retries the SAME provider
-   * via `doFetch` directly (bypassing the transport's own 429-retry so the two
-   * don't compound) with a ~5-minute exponential spread (5s/10s/20s/40s/80s/150s
+   * indicates concurrency/overload — NOT a quota wall). Retries the SAME
+   * provider through `gatedFetch` (#1568: the slot, never the transport's own
+   * 429-retry, so the two don't compound) with a ~5-minute exponential spread (5s/10s/20s/40s/80s/150s
    * + jitter ≈ 305s), which fits comfortably in the 600s client request timeout.
    *
    * Returns:

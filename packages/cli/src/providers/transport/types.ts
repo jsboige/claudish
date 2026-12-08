@@ -114,6 +114,28 @@ export interface ProviderTransport {
   ): Promise<Response>;
 
   /**
+   * Optional GATE-ONLY admission (#1568): the transport's concurrency slot,
+   * and nothing else.
+   *
+   * `enqueueRequest` welds two things together — the concurrency gate and the
+   * transport's own 429 ladder. A handler that re-issues the SAME upstream
+   * request mid-turn (the patient overload backoff, the in-stream rate-limit
+   * temporize, the policy-refusal retry, the post-death recovery) wants the
+   * first and must not re-enter the second: the two ladders would compound
+   * into an unbounded wait. Those sites called the bare fetch closure instead,
+   * which took no slot at all — so after #1487 made a slot live until the end
+   * of the body, a capped endpoint could carry more than its cap in concurrent
+   * generations through the retry paths.
+   *
+   * Same lease as `enqueueRequest`: where the transport holds the slot for the
+   * body, the returned Response carries that hold. A caller that decides not
+   * to read a response releases it by name (`releaseHeldSlot`) — the same
+   * obligation `enqueueRequest`'s callers already have. Absent on transports
+   * that hold no gate, where callers fall back to their bare closure.
+   */
+  gateRequest?(fetchFn: () => Promise<Response>): Promise<Response>;
+
+  /**
    * Optional exact prompt count from the provider's own tokenizer (#674).
    *
    * vLLM: `POST {root}/tokenize` with `{model, messages[, tools]}` — the chat
