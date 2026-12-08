@@ -62,6 +62,13 @@ EXACT_ROWS = {
     # explicit id is read before every family rule (#1543/#1547).
     "qwen3.6-35b-a3b": ("vllm@ swift (local)", "local"),
     "frognano-4b": ("frognano-4b", "local"),
+    # Mellum on myia-po-2026 (`:5027`, custom endpoint `mellum`) — a local
+    # engine with no metered plan. #1583 measured it on the hub: 240 requests
+    # in the window 11:51:17Z -> 13:51:17Z on 08/12 (the po-2028:vllm pilot
+    # for vllm#663) read `unknown` — no row here, no family rule either. The
+    # bare id answers 403 at the hub by design; `mellum@po2026-mellum-awq` is
+    # the documented form there.
+    "po2026-mellum-awq": ("mellum@po2026 (local)", "local"),
     # --- PAYG (metered) ---
     "deepseek-flash": ("ds@ PAYG", "payg"),
     # the RSM condensation client names it directly (#713)

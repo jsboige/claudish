@@ -28,6 +28,8 @@ What is pinned here, per acceptance criterion:
       {prepaid} only. A pin feeds the row predicate a SYNTHETIC `local` row
       under that label and requires a refusal — reading the data alone would
       let the exception come back without any pin moving.
+  (h) #1583: `po2026-mellum-awq`, the Mellum engine local to myia-po-2026,
+      reads plan `local` through BOTH readers — red when its row is removed.
 
 Run: python scripts/tests/test_lane_table_single_source.py
 """
@@ -178,6 +180,7 @@ LANE_PLANS = {
     "vllm@ swift (local)": {"local"},
     # an unnamed lane: the served id stands as its own label
     "frognano-4b": {"local"},
+    "mellum@po2026 (local)": {"local"},   # #1583: Mellum on myia-po-2026
     # The Qwen Token Plan endpoint: its prepaid alias only (#1571 — the local
     # engine id that briefly shared this label now reads its own lane).
     "qwen-token-plan": {"prepaid"},
@@ -213,6 +216,21 @@ check("... and still accepts the prepaid alias it does carry",
 check("the local engine id reads the local-engine lane",
       lt.EXACT_ROWS.get("qwen3.6-35b-a3b") == ("vllm@ swift (local)", "local"),
       f"row={lt.EXACT_ROWS.get('qwen3.6-35b-a3b')!r}")
+
+# (h) #1583: the Mellum engine local to myia-po-2026 read `unknown` on the hub
+# (240 requests, 11:51:17Z -> 13:51:17Z on 08/12). Resolved through BOTH
+# readers' public names; removing the row leaves no family rule to catch it,
+# so both halves of this pin go red.
+print("#1583 — the Mellum local engine id reads plan `local`")
+check("po2026-mellum-awq reads `local` through both readers",
+      lt.plan_of("po2026-mellum-awq") == "local"
+      and pr.plan_of("po2026-mellum-awq") == "local",
+      f"lt={lt.plan_of('po2026-mellum-awq')!r} "
+      f"pr={pr.plan_of('po2026-mellum-awq')!r}")
+check("po2026-mellum-awq carries the Mellum lane label in both readers",
+      tc.lane_for("po2026-mellum-awq") == "mellum@po2026 (local)"
+      and tc.EXACT_LANES.get("po2026-mellum-awq") == "mellum@po2026 (local)",
+      f"tc={tc.lane_for('po2026-mellum-awq')!r}")
 
 print()
 if FAILS:
