@@ -26,6 +26,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import net from "node:net";
 import {
   armFailover,
   earliestWalledReprobeAt,
@@ -34,6 +35,7 @@ import {
   markStepFailed,
   providerBucketOf,
   resetFailoverForTests,
+  resetStepSuccess,
   resolveTransientStep,
   setRoleNominalBucketResolver,
   setRoleNominalResolver,
@@ -57,7 +59,10 @@ const realConsoleLog = console.log.bind(console);
 const realStderrWrite = (process.stderr as any).write.bind(process.stderr);
 
 /** #769 pins read the marker lines; the call counts alone cannot tell a SKIP
- *  from a step that was never resolved. */
+ *  from a step that was never resolved. #1209 (2/2) adds `[ClientGone]`: the
+ *  marked answer's own line is the countable proof that the terminal answer
+ *  came from the handler's cancellation site and not from a provider. */
+const CAPTURED_MARKERS = ["[Failover]", "[EndpointBudget]", "[MediaCap]", "[ClientGone]"];
 let failoverLog: string[] = [];
 
 let calls: Record<string, number> = {};
@@ -68,6 +73,11 @@ let endpointDelayMs: Record<string, number> = {};
 /** W33 (#628): when set to a bucket, the next `tr` hit walls it BEFORE
  *  answering — a concurrent request changing the delegation owner mid-attempt. */
 let wallOnTrHit: string | null = null;
+/** #1209 (2/2) W23: when set to an endpoint name, that endpoint benches sonnet
+ *  step 0 BEFORE answering — the state the walk's own success path clears via
+ *  `resetStepSuccess`. A DEPARTED answer must leave it benched; a LIVE one must
+ *  clear it. */
+let benchOnHit: string | null = null;
 /** #654 B3/B4/B5: the FIRST call to this endpoint is HELD until the test
  *  resolves it — the holder's lease stays in flight while another request is
  *  evaluated against the same Σ. */
@@ -87,6 +97,13 @@ let plainWall402 = false;
  *  engine's verbatim per-prompt image-cap 400 (fixture body) instead of
  *  `errorBodyFor` — the handler-side `media` skip emitter classifies it. */
 let mediaCapOn: string | null = null;
+
+/** #1209 (2/2) W22/W23: per-endpoint HOLD until the test releases it — the
+ *  upstream is "still generating" while the client leaves. The release resolves
+ *  the pending fetch with the endpoint's CURRENT status answer. Kept separate
+ *  from #654's `holdFirstHit`, which parks the request and never answers it. */
+let endpointHang: Record<string, boolean> = {};
+const hangReleases = new Map<string, () => void>();
 /** #575 — the engine's per-prompt image cap, verbatim from
  * `test-fixtures/upstream-errors/vllm-image-cap-400.json` (10 hits, 12–20/10). */
 function vllmImageCap400(): Response {
@@ -200,6 +217,7 @@ function errorBodyFor(status: number): string {
 }
 
 const SONNET_NOMINAL = "nm-ep@fake-nm";
+const bucketOfNominal = () => providerBucketOf(SONNET_NOMINAL);
 
 /** sonnet: nominal nm → two steps s0, s1. NOT armed by default — the walk is
  *  precisely the path that serves a substitute without arming the role. */
@@ -234,10 +252,14 @@ async function postMessage(
     content?: string;
     /** #575: an explicit content-blocks array (image blocks for the cap pins). */
     contentBlocks?: unknown[];
+    /** #1209 (2/2): the CLIENT's own abort — a departing caller. The fetch
+     *  rejects; the pin reads what the route booked on the marked answer. */
+    signal?: AbortSignal;
   } = {}
 ): Promise<Response> {
   return realFetch(`${activeProxy!.url}/v1/messages`, {
     method: "POST",
+    signal: opts.signal,
     headers: {
       "Content-Type": "application/json",
       "anthropic-version": "2023-06-01",
@@ -290,11 +312,14 @@ beforeEach(() => {
   endpointStatus = { nm: 529, native: 529 };
   endpointDelayMs = {};
   wallOnTrHit = null;
+  benchOnHit = null;
   holdFirstHit = null;
   heldResolve = null;
   endpointText = {};
   plainWall402 = false;
   mediaCapOn = null;
+  endpointHang = {};
+  hangReleases.clear();
   // #654: the endpoint-budget family is per-endpoint-named, so it cannot sit
   // in SANDBOX_ENV_KEYS — sweep the whole family AND the module's global lease
   // registry; a leaked holder lease would phantom-Σ every later pin.
@@ -306,24 +331,14 @@ beforeEach(() => {
   (process.stderr as any).write = ((chunk: any, ...rest: any[]) => {
     const text = typeof chunk === "string" ? chunk : String(chunk);
     for (const line of text.split("\n")) {
-      if (
-        line.includes("[Failover]") ||
-        line.includes("[EndpointBudget]") ||
-        line.includes("[MediaCap]")
-      )
-        failoverLog.push(line);
+      if (CAPTURED_MARKERS.some((marker) => line.includes(marker))) failoverLog.push(line);
     }
     return realStderrWrite(chunk, ...rest);
   }) as any;
   console.log = ((...args: any[]) => {
     const text = args.map((a) => (typeof a === "string" ? a : String(a))).join(" ");
     for (const line of text.split("\n")) {
-      if (
-        line.includes("[Failover]") ||
-        line.includes("[EndpointBudget]") ||
-        line.includes("[MediaCap]")
-      )
-        failoverLog.push(line);
+      if (CAPTURED_MARKERS.some((marker) => line.includes(marker))) failoverLog.push(line);
     }
     // Re-emit so a failing run still shows the proxy's operator markers.
     realConsoleLog(...args);
@@ -341,7 +356,7 @@ beforeEach(() => {
     savedFailoverEnv[k] = process.env[k];
     delete process.env[k];
   }
-  globalThis.fetch = (async (input: any) => {
+  globalThis.fetch = (async (input: any, init?: any) => {
     // Request / URL instances reach here too (the native lane builds a
     // Request); reading only `input.url` would silently fall through to the
     // catch-all 200 and make a native 529 look like a healthy answer.
@@ -372,6 +387,12 @@ beforeEach(() => {
       );
       wallOnTrHit = null;
     }
+    if (which === benchOnHit) {
+      // W23 (#1209): the step is benched while its OWN attempt is in flight, so
+      // the answer's bookkeeping is what decides whether it stays benched.
+      benchOnHit = null;
+      markStepFailed("sonnet", 0, "W23: step 0 benched during its attempt");
+    }
     const delay = endpointDelayMs[which] ?? 0;
     if (delay > 0) await new Promise((r) => setTimeout(r, delay));
     // #654 B3/B4/B5: hold the FIRST call to `holdFirstHit` — the holder's
@@ -381,6 +402,44 @@ beforeEach(() => {
       return new Promise<Response>((resolve) => {
         heldResolve = resolve;
       });
+    }
+    if (endpointHang[which]) {
+      // #1209 (2/2): "still generating, no headers yet" until the test releases
+      // it — the only shape where a client departure lands MID-answer. The
+      // wait must honour the request's own signal: a real fetch rejects on
+      // abort, and a promise that never settles would park the handler (and
+      // the afterEach's shutdown) for good. The signal arrives on `init` from
+      // the transport, or on the Request the native lane builds.
+      const signal: AbortSignal | undefined =
+        init?.signal ?? (input instanceof Request ? input.signal : undefined);
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          hangReleases.delete(which);
+          const err = new Error("The operation was aborted.");
+          err.name = "AbortError";
+          reject(err);
+        };
+        if (!signal) {
+          hangReleases.set(which, resolve);
+          return;
+        }
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+        hangReleases.set(which, () => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        });
+      });
+      const hungStatus = endpointStatus[which] ?? 200;
+      return hungStatus === 200
+        ? healthySSE(endpointText[which])
+        : new Response(errorBodyFor(hungStatus), {
+            status: hungStatus,
+            headers: { "content-type": "application/json" },
+          });
     }
     const status = endpointStatus[which] ?? 200;
     // #575: the image-cap body beats the status map — the emitter classifies
@@ -540,6 +599,192 @@ describe("#299-B — resolveTransientStep is read-only resolution, no last-step 
 // ─── route pins ──────────────────────────────────────────────────────────────
 
 describe("#299-B — a nominal overload walks the cascade ONCE, writing zero failure state", () => {
+  // #1209 (2/2) — the marked answer is a NON-STATE, at the two `ok` consumers
+  // the cascade owns. Main pins these as W22/W23 in its own walk suite; they
+  // were never on this base, so the rule gets its own cases here rather than
+  // renumbering W3..W21 (the issue's ledger names those ids).
+  //
+  // W22 shape: the NOMINAL is the recovery probe (a wall whose TTL expired),
+  // the client leaves while it generates, and the handler answers the marked
+  // 200. `response.ok` used to book a VERIFIED NOMINAL RECOVERY on an answer no
+  // provider produced — the wall lifts, the dwell pins release, a dead nominal
+  // comes back. The pin has a WITNESS: a live probe on the state the departed
+  // one left must still recover.
+  test("W22 (#1209): the marked nominal answer books NO recovery — the live probe on the same state still recovers", async () => {
+    await spin();
+    armCascade();
+    // A wall whose TTL is short enough to expire inside the pin. v14's
+    // armFailover takes no resetAt argument (main's #875 does) and reads no
+    // role-level `_RESET` for a wall: the only clock lever on this base is
+    // `Date.now`, restored in the finally below. The arm SEEDS
+    // `servedUnderWall` itself, so the recovery breadcrumb is in place without
+    // a request having been served under the wall.
+    const realNow = Date.now;
+    let clock = 1_700_000_000_000;
+    Date.now = () => clock;
+    try {
+      expect(armFailover("sonnet", "W22: a wall that lifts by itself", bucketOfNominal())).toBe(
+        true
+      );
+      expect(isBucketWalled(bucketOfNominal())).toBe(true);
+      clock += 11 * 60 * 1000; // past the first TTL rung (10 min): the probe may run
+      expect(isBucketWalled(bucketOfNominal())).toBe(false);
+
+      // (1) the DEPARTED recovery probe: the nominal generates, the client
+      // leaves at 150 ms, the attempt is cancelled, the marked 200 is answered.
+      endpointHang.nm = true;
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 150);
+      try {
+        await postMessage({ signal: ac.signal });
+      } catch {
+        // expected — the client-side fetch rejects on abort
+      }
+      await new Promise((r) => setTimeout(r, 400));
+      expect(calls.nm).toBe(1); // the probe reached the nominal (the wall was down)
+      expect(failoverLog.some((l) => l.includes("[ClientGone]"))).toBe(true); // the marked answer was produced
+      expect(calls.s0).toBe(0); // nothing re-issued, nothing walked
+      expect(failoverLog.some((l) => l.includes("RECOVERED sonnet"))).toBe(false); // ← the contract
+      expect(failoverLog.some((l) => l.includes("WALK sonnet"))).toBe(false);
+
+      // (2) the LIVE probe, on the state (1) left untouched. Without this side,
+      // (1) would also pass on a route that never recovers anything.
+      hangReleases.get("nm")?.();
+      endpointHang.nm = false;
+      endpointStatus.nm = 200;
+      const live = await postMessage();
+      expect(live.status).toBe(200);
+      expect(calls.nm).toBe(2);
+      expect(failoverLog.some((l) => l.includes("RECOVERED sonnet"))).toBe(true); // ← the witness
+    } finally {
+      Date.now = realNow;
+    }
+  }, 30_000);
+
+  // #1209 (2/2) — the SAME non-state rule one level deeper: the marked answer
+  // may be a WALK STEP's, not the nominal's. The step's success block credits
+  // `resetStepSuccess(walkRole, target.stepIndex)` on the very response the
+  // guard now intercepts, so the pin benches step 0 DURING its own attempt —
+  // the state that block owns. A DEPARTED answer must leave it benched (the
+  // next resolution moves past it); a LIVE answer must clear it.
+  test("W23 (#1209): a marked WALK-step answer books NO step success — the bench it would clear stays", async () => {
+    await spin();
+    armCascade();
+    benchOnHit = "s0";
+    // The walk's ONLY servable target is still generating when the client
+    // leaves: before the guard its marked 200 was credited as served.
+    endpointHang.s0 = true;
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 150);
+    try {
+      await postMessage({ signal: ac.signal });
+    } catch {
+      // expected — the client-side fetch rejects on abort
+    }
+    await new Promise((r) => setTimeout(r, 400));
+    expect(calls.nm).toBe(1); // the nominal's 529 arrived before the departure
+    expect(calls.s0).toBe(1); // the walk DID fire — this pin is about its bookkeeping
+    expect(calls.s1).toBe(0);
+    expect(failoverLog.some((l) => l.includes("[ClientGone]"))).toBe(true);
+    // ← the contract: the bench survived, so resolution moves PAST step 0
+    expect((await resolveTransientStep("sonnet"))?.stepIndex).toBe(1);
+    expect(isFailoverActive("sonnet")).toBe(false); // a walk writes no plan state
+
+    // The LIVE witness on the same state: a live step-0 answer IS credited.
+    // Without it this pin would pass on a route that never resets anything.
+    resetStepSuccess("sonnet", 0);
+    endpointHang.s0 = false;
+    benchOnHit = "s0";
+    const r2 = await postMessage();
+    expect(r2.status).toBe(200);
+    expect(calls.nm).toBe(2);
+    expect(calls.s0).toBe(2); // served the live request
+    expect(calls.s1).toBe(0);
+    expect((await resolveTransientStep("sonnet"))?.stepIndex).toBe(0); // the live credit cleared it
+    expect(isFailoverActive("sonnet")).toBe(false);
+  }, 30_000);
+
+  test("W24 (#1209): a stream:false client that has LEFT is owed no walk — zero steps called, one skip line", async () => {
+    await spin();
+    armCascade();
+    // A raw socket is the only client that can actually close. The nominal is
+    // held (no headers yet) while the client leaves, then answers its 529: the
+    // cascade's walk decision is therefore taken AFTER the departure, on a
+    // walk-class status. The gate is `syncClientAbortSignal(c, body)?.aborted`
+    // — and the WALK skip line is the countable proof it ran.
+    const port = activeProxy!.port;
+    // One-shot override: hold the nominal until this test releases it.
+    let releaseNominal!: () => void;
+    const nominalHeld = new Promise<void>((r) => {
+      releaseNominal = r;
+    });
+    const fileStub = globalThis.fetch;
+    let arrived = false;
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : String(input?.url ?? "");
+      if (url === "http://fake.invalid/nm/v1/chat/completions" && !arrived) {
+        arrived = true;
+        calls.nm += 1;
+        await nominalHeld;
+        return new Response(errorBodyFor(529), {
+          status: 529,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return fileStub(input, init);
+    }) as typeof fetch;
+    try {
+      const payload = JSON.stringify({
+        model: "claude-sonnet-5",
+        max_tokens: 16,
+        stream: false,
+        messages: [{ role: "user", content: "hi" }],
+      });
+      const sock = net.connect(port, "127.0.0.1");
+      await new Promise<void>((resolve, reject) => {
+        sock.once("connect", () => resolve());
+        sock.once("error", reject);
+      });
+      sock.write(
+        [
+          "POST /v1/messages HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Content-Type: application/json",
+          `Content-Length: ${Buffer.byteLength(payload)}`,
+          "Connection: close",
+          "",
+          "",
+        ].join("\r\n") + payload
+      );
+      // The upstream call is in flight and has produced no headers: the shape
+      // where this runtime DOES abort the request signal on a client close.
+      const deadline = Date.now() + 5000;
+      while (!arrived && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
+      expect(arrived).toBe(true);
+      await new Promise<void>((r) => setTimeout(r, 150));
+      sock.destroy();
+      // Let the server observe the close BEFORE the nominal answers.
+      await new Promise<void>((r) => setTimeout(r, 300));
+      releaseNominal();
+      await new Promise<void>((r) => setTimeout(r, 600));
+      expect(calls.s0).toBe(0); // THE PIN: no paid walk for a client that is gone
+      expect(calls.s1).toBe(0);
+      expect(calls.nm).toBe(1);
+      expect(isFailoverActive("sonnet")).toBe(false);
+      const skipLines = failoverLog.filter((l) =>
+        l.includes("[Failover] WALK sonnet skipped — stream:false client gone")
+      );
+      expect(skipLines.length).toBe(1);
+    } finally {
+      globalThis.fetch = fileStub;
+    }
+  }, 30_000);
+
   test("W1: nominal 529 → step 0 serves; no arm, no bucket wall", async () => {
     await spin();
     armCascade();

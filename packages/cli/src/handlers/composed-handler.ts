@@ -136,8 +136,10 @@ import {
   sleepUnlessAborted,
   withCallSignal,
 } from "./shared/call-context.js";
-import { sseResponseToJson } from "./shared/collect-sse-message.js";
 // #431 AC3 — the bounded-wait rejection the cascade answers with a skip.
+// #1209 (2/2) — the marked answer to a client that closed its connection.
+import { buildClientGoneResponse } from "./shared/client-gone.js";
+import { sseResponseToJson } from "./shared/collect-sse-message.js";
 import { StepBusyError } from "./shared/concurrency-limiter.js";
 import type { ConnectionErrorKind } from "./shared/connection-error.js";
 import {
@@ -522,6 +524,78 @@ export interface ComposedHandlerOptions {
   requestRole?: "advisor";
 }
 
+/**
+ * #1209 (2/2) — the client-gone signal for a NON-streaming request, or
+ * `undefined` when this call must keep the streaming path's own contract.
+ *
+ * The inbound request's own signal is the one client-gone this proxy can
+ * trust: `Bun.serve` aborts it when the client closes its connection before
+ * the response was written. The measured cost of not reading it on the sync
+ * path is paid generations finishing after the client's own budget had
+ * expired (issue #1209: 6 paid generations, ≈90 K completion tokens, 12-359 s
+ * late). Whether the abort fires before the first write is a property of the
+ * RUNTIME, which the process measures at boot (`fork/client-gone-detect.ts` →
+ * `/health` `clientGoneDetect`); where it does not, the signal simply never
+ * reads aborted and every path below behaves exactly as before.
+ *
+ * Streaming requests are deliberately excluded: their path has its own contract
+ * (relay passthrough, never-hang, the parser's `cancel()` capture marker).
+ *
+ * Distinct from `callAbortSignal` (`call-context.ts`), which is an INTERNAL
+ * call's deadline and `undefined` on every request from Claude Code.
+ *
+ * Exported for the pins in `proxy-server-client-gone.test.ts` (the scoping is
+ * a decision, and a decision needs a test that names it) and read by the
+ * cascade loop, which owes no walk to a client that has left.
+ */
+export function syncClientAbortSignal(
+  c: Context,
+  payload: { stream?: boolean } | undefined
+): AbortSignal | undefined {
+  if (payload?.stream === true) return undefined;
+  return c.req?.raw?.signal;
+}
+
+/**
+ * Merge two abort signals into one. Either input may be absent; the surviving
+ * single signal is returned as is (no wrapper listener is installed when there
+ * is nothing to combine), and an input that is already aborted resolves the
+ * pair to itself — it would never fire its "abort" listener again.
+ */
+export function combineAbortSignals(
+  a: AbortSignal | undefined,
+  b: AbortSignal | undefined
+): AbortSignal | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  if (a.aborted) return a;
+  if (b.aborted) return b;
+  const combined = new AbortController();
+  const detach = () => {
+    a.removeEventListener("abort", onA);
+    b.removeEventListener("abort", onB);
+  };
+  const onA = () => {
+    detach();
+    combined.abort(a.reason);
+  };
+  const onB = () => {
+    detach();
+    combined.abort(b.reason);
+  };
+  a.addEventListener("abort", onA, { once: true });
+  b.addEventListener("abort", onB, { once: true });
+  return combined.signal;
+}
+
+/** The rejection of a fetch refused for a client that is gone: a DOM `AbortError`. */
+function clientGoneAbortError(): Error {
+  return new DOMException(
+    "the client closed its connection; claudish cancelled its upstream call",
+    "AbortError"
+  );
+}
+
 export class ComposedHandler implements ModelHandler {
   private provider: ProviderTransport;
   /** The dialect resolved for this model, or the OpenAI-shaped default. */
@@ -866,6 +940,27 @@ export class ComposedHandler implements ModelHandler {
         ? binding?.auth?.arm === "oauth"
         : isSubscriptionProvider(name),
     };
+  }
+
+  /**
+   * #1209 (2/2) — the operational marker, then the terminal answer to a
+   * `stream:false` client that closed its connection before its answer was
+   * written. Nobody reads it; its job is to keep every invariant downstream
+   * intact: the route always answers (never a hang, never a throw), and the
+   * client's departure is never answered with a non-ok a cascade would walk —
+   * for a client that is gone. A cancelled attempt is a NON-state: no stats
+   * event, no failure report, no failure mark (contrast `respondCallAborted`,
+   * whose internal caller is still waiting and counts its attempt).
+   *
+   * One `[ClientGone]` line format for every site that stops for a departed
+   * client; `detail` says which one, so the line tells WHERE it came from.
+   */
+  private answerClientGone(detail: string, elapsedMs: number): Response {
+    log(
+      `[ClientGone] provider=${this.provider.displayName} model=${this.targetModel} ${detail} after ${Math.round(elapsedMs)}ms`,
+      true // forceConsole — operational event
+    );
+    return buildClientGoneResponse(this.bareModelName);
   }
 
   /**
@@ -1357,8 +1452,18 @@ export class ComposedHandler implements ModelHandler {
           ctx.recovery
         );
         // Nobody reads this. It exists so Hono has an object to return for a
-        // socket that is already gone.
-        return { kind: "respond", response: new Response(null, { status: 499 }) };
+        // socket that is already gone — as the marked answer (#1209 2/2), not
+        // as a 499: `ok` is what the route and FallbackHandler read, and a
+        // non-ok answer to a departed client walked a cascade onto a paid step
+        // for nobody. The marked answer is a NON-state; the route returns it
+        // before any bookkeeping.
+        return {
+          kind: "respond",
+          response: this.answerClientGone(
+            `left during the connect-retry ladder after ${result.attempts} attempt(s) — remaining retries not issued`,
+            performance.now() - ctx.startTime
+          ),
+        };
       default: {
         // THE LEASE IS READ HERE AND NOWHERE ELSE, at the instant the status is
         // chosen — never cached off the result object, which would be stale by
@@ -1502,6 +1607,12 @@ export class ComposedHandler implements ModelHandler {
     // Undefined on every request from Claude Code, and then every use below
     // collapses to the expression that ran before it existed.
     const callSignal = callAbortSignal(c);
+    // #1209 (2/2) — a NON-streaming client's own signal (`undefined` for a
+    // streaming request; see `syncClientAbortSignal`). It rides every fetch
+    // this call issues, so the upstream is cancelled the moment the client
+    // closes its connection — and every site that used to answer only the
+    // call's deadline also answers the client's departure.
+    const clientGone = syncClientAbortSignal(c, payload);
     // This hop's entry in an internal call's hop log (advisor gateway only):
     // pushed on entry, so the log lists every hop whose handle() ran, and
     // filled with the signing arm once 5b has signed.
@@ -2201,8 +2312,22 @@ export class ComposedHandler implements ModelHandler {
     // check, so a queue that admits it late (or a transport retry that calls it
     // again) never starts a fetch, and the signal on the fetch, which also
     // governs the body read after `clamp.disarm()`.
+    //
+    // #1209 (2/2): every fetch this call issues carries the same three
+    // signals — the attempt's own ceiling, the call's deadline and the
+    // client's departure. Each one absent leaves the expression that ran
+    // before it existed, so a streaming request's fetch is unchanged.
+    const requestSignal = (sig?: AbortSignal): AbortSignal | undefined =>
+      combineAbortSignals(withCallSignal(sig, callSignal), clientGone);
     const doFetch = () => {
       if (callSignal?.aborted) return Promise.reject(callAbortError());
+      // #1209 (2/2) — a client that is gone is issued nothing at all: not even
+      // a call an already-aborted signal would refuse. This is the ONE
+      // chokepoint of every re-issue that goes through this closure (the
+      // recovery ladder, the policy retry). The gate stays on the SIGNAL,
+      // never on the error class: transports re-label an abort on their way
+      // out, and an error-name test would miss the very case this fixes.
+      if (clientGone?.aborted) return Promise.reject(clientGoneAbortError());
       return fetch(
         endpoint,
         mergeSignalIntoInit(
@@ -2212,7 +2337,7 @@ export class ComposedHandler implements ModelHandler {
             body: wireBody,
             ...requestInit,
           },
-          withCallSignal(clamp.signal, callSignal)
+          requestSignal(clamp.signal)
         )
       );
     };
@@ -2240,6 +2365,22 @@ export class ComposedHandler implements ModelHandler {
     } catch (error: any) {
       // A stopped call first: no classification, no stderr, no recovery.
       if (callAborted(c)) return this.respondCallAborted(startTime, fallbackMeta);
+      // #1209 (2/2) — OUR cancel, not the provider's: the client closed the
+      // connection before any headers arrived. Nothing was served and nothing
+      // will be read, so no stats event, no failure report, no failure mark —
+      // and no recovery: re-issuing the body for a client that is gone is the
+      // waste this exists to stop. The gate is the SIGNAL, never the error
+      // class (the class is still named in the line, which keeps a genuine
+      // provider failure legible when the client happened to leave at the same
+      // moment).
+      if (clientGone?.aborted) {
+        return this.answerClientGone(
+          `upstream cancelled — stream:false client closed the connection before headers (${
+            error?.name ?? String(error)
+          })`,
+          performance.now() - startTime
+        );
+      }
       // #431 AC3: the bounded busy wait expired on a marked cascade step.
       // Never confuse this with a connection error — the retry below would
       // re-queue behind the same saturated limiter and pay the whole ladder
@@ -2407,16 +2548,23 @@ export class ComposedHandler implements ModelHandler {
           lane,
           model: this.bareModelName,
           provider: this.provider.name,
-          // #1209 (2/2) — a client that left gets no retry of the identical
+          // #1209 (2/2) — a caller that left gets no retry of the identical
           // body: the ledger (#41/#60 count these lines per provider/model)
-          // stays about refusals, never about departures. v14 shape: the call's
-          // abort signal, not main's clientGone ledger.
-          shouldStop: () => callSignal?.aborted === true,
+          // stays about refusals, never about departures. Two stop conditions,
+          // two answers below: the CALL's abort signal (an internal call's
+          // deadline) and the CLIENT's departure (`syncClientAbortSignal`).
+          shouldStop: () => callSignal?.aborted === true || clientGone?.aborted === true,
         });
         // #1209 (2/2) — and it gets no labeled refusal either: the refusal
         // was real, but this answer belongs to nobody.
         if (callAborted(c)) {
           return this.respondCallAborted(startTime, fallbackMeta);
+        }
+        if (clientGone?.aborted) {
+          return this.answerClientGone(
+            "left during the policy-refusal retry",
+            performance.now() - startTime
+          );
         }
         if (retried.response) {
           // ok → normal stream path below (own watchdog wrap); foreign
@@ -2538,6 +2686,9 @@ export class ComposedHandler implements ModelHandler {
           // out of here is untouched.
           const doParamRetry = async (sig?: AbortSignal): Promise<Response> => {
             if (callSignal?.aborted) throw callAbortError();
+            // #1209 (2/2) — the re-issue is still for the same client: one that
+            // left is re-issued nothing (see `doFetch`).
+            if (clientGone?.aborted) throw clientGoneAbortError();
             const retryHeaders = await raceCallAbort(fetchHeaders(binding), callSignal);
             retryHeaders["Content-Type"] = retrySerialized?.contentType ?? "application/json";
             // #924 — fresh headers, so the body must be (re)compressed to
@@ -2560,7 +2711,7 @@ export class ComposedHandler implements ModelHandler {
                   body: retryWireBody,
                   ...(this.provider.getRequestInit?.() || {}),
                 },
-                withCallSignal(sig, callSignal)
+                requestSignal(sig)
               )
             );
           };
@@ -2569,6 +2720,14 @@ export class ComposedHandler implements ModelHandler {
             retryResp = await doParamRetry();
           } catch (err: any) {
             if (callAborted(c)) return this.respondCallAborted(startTime, fallbackMeta);
+            // #1209 (2/2) — our cancel is not a connection fault: the ladder
+            // below would re-issue for a client that is gone.
+            if (clientGone?.aborted) {
+              return this.answerClientGone(
+                "left during the parameter-recovery retry",
+                performance.now() - startTime
+              );
+            }
             const conn = classifyConnectionError(err);
             if (!conn) {
               // The re-fetch re-reads the headers, so a credential failure can
@@ -2681,6 +2840,11 @@ export class ComposedHandler implements ModelHandler {
             if (hop) this.markHopSigned(hop, binding);
             endpoint = this.provider.getEndpoint(this.targetModel, binding);
           }
+          // #1209 (2/2) — the re-auth fetch is still for the same client. The
+          // refresh above is a cheap auth-maintenance call of its own and was
+          // left to finish; the paid generation this retry would issue never
+          // starts for a client that left.
+          if (clientGone?.aborted) throw clientGoneAbortError();
           const retryHeaders = await raceCallAbort(fetchHeaders(binding), callSignal);
           // Same serialization as the primary request — this is a separate call
           // site and the easy one to forget, which is why both are pinned by
@@ -2705,7 +2869,7 @@ export class ComposedHandler implements ModelHandler {
                 body: retryWireBody,
                 ...retryInit,
               },
-              withCallSignal(sig, callSignal)
+              requestSignal(sig)
             )
           );
         };
@@ -2838,6 +3002,15 @@ export class ComposedHandler implements ModelHandler {
           if (answered) return answered;
         } catch (err: any) {
           if (callAborted(c)) return this.respondCallAborted(startTime, fallbackMeta);
+          // #1209 (2/2) — OUR cancel during the refresh or the retry fetch is
+          // not an authentication failure: nothing is reported, nothing
+          // advances the chain — for a client that will never read it.
+          if (clientGone?.aborted) {
+            return this.answerClientGone(
+              "left during the 401 re-auth retry",
+              performance.now() - startTime
+            );
+          }
           // CLASSIFY FIRST, exactly as in the refreshAuth catch above, and for a
           // sharper reason: this path covers BOTH `forceRefreshAuth()` AND the
           // raw retry `fetch` that follows it, so "the network dropped while we
@@ -3581,6 +3754,19 @@ export class ComposedHandler implements ModelHandler {
     }
 
     const jsonResponse = await sseResponseToJson(streamed, this.bareModelName);
+    // #1209 (2/2) — the client left while the answer was being generated: our
+    // signal cut the upstream mid-body, and the parser turned that cut into a
+    // well-formed turn carrying an "[Upstream stream error …]" notice. That
+    // turn is discarded here — nobody will read it, and publishing it would
+    // blame the provider for our cancel while claiming a served model. The
+    // tokens the upstream DID produce stay in the stats: they were generated
+    // and paid for, which is exactly the cost this stops growing.
+    if (clientGone?.aborted) {
+      return this.answerClientGone(
+        "stream:false client left mid-answer — partial turn discarded, upstream cancelled",
+        performance.now() - startTime
+      );
+    }
     this.markServedModel(jsonResponse);
     return jsonResponse;
   }

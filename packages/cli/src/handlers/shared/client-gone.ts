@@ -22,13 +22,44 @@
  * — a header test, so a rebuilt Response that copies its headers (the #229
  * pattern) keeps the mark.
  *
- * The mark is set by exactly one producer (ComposedHandler.buildClientGoneResponse)
- * and read by position: a provider can never emit it, the response headers of an
- * upstream answer are not copied wholesale onto the client's (#296 class).
+ * The mark is set by exactly one producer (ComposedHandler's `answerClientGone`,
+ * through the one builder below) and read by position: a provider can never
+ * emit it, the response headers of an upstream answer are not copied wholesale
+ * onto the client's (#296 class).
  */
 
 export const CLIENT_GONE_HEADER = "x-claudish-client-gone";
 
 export function isClientGoneResponse(response: Response): boolean {
   return response.headers.get(CLIENT_GONE_HEADER) === "1";
+}
+
+/**
+ * The marked answer itself — ONE builder, so every departed-client path of
+ * ComposedHandler (#1209 2/2) agrees on its shape. `x-claudish-served-model`
+ * is deliberately ABSENT: an answer nobody received served no one (#1128).
+ * `model` is the model the client asked for; the marked answer is a NON-state
+ * for every `ok` consumer.
+ */
+export function buildClientGoneResponse(model: string): Response {
+  return new Response(
+    JSON.stringify({
+      id: `msg_client_gone_${Date.now().toString(36)}`,
+      type: "message",
+      role: "assistant",
+      model,
+      content: [],
+      stop_reason: "end_turn",
+      stop_sequence: null,
+      usage: { input_tokens: 0, output_tokens: 0 },
+    }),
+    {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json",
+        "anthropic-version": "2023-06-01",
+        [CLIENT_GONE_HEADER]: "1",
+      },
+    }
+  );
 }
