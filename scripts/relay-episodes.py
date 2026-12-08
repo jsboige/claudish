@@ -125,6 +125,17 @@ HUB_SEG_RE = re.compile(r"hub-last(?:=none\b| instanceId=)")
 RELAY_LINE_RE = re.compile(_TAG + r"\[Relay\] ")
 HBF_SITE_RE = re.compile(_TAG + r"\[Relay\] heartbeat FAILED after")
 LOCAL_RE = re.compile(r"served LOCALLY")
+# #1590: the per-request forward's retry line. Anchored like the other relay
+# lines, so a captured request body that QUOTES it is not counted.
+FORWARD_RETRY_RE = re.compile(_TAG + r"\[Relay\] forward connect failed")
+# A per-request fallthrough is NOT a mode switch (#5201): a burst of them leaves
+# `episodes: 0`, and a surveillance that reads only that count concludes
+# "nothing happened". This bar names the burst. It is a threshold, not a
+# measurement: 37 local replays in 10 min 02 s on the myia-ai-01 sidecar on
+# 08/12 (36 inside the densest 600 s; the hub's provider held its headers
+# 300-623 s, read hub-side in #1590); the corpus read after the recovery had
+# none. Re-tuned with data, and printed with the line it gates.
+STORM_LINES_PER_10MIN = 10
 DOCKER_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s")
 TSV_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
 ISO_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?$")
@@ -312,12 +323,17 @@ def build(rows: list[tuple[str | None, str]]) -> dict:
 
     spans = [(e["i0"], e["i1"]) for e in eps]
     local_in = local_out = 0
+    local_out_ts: list[str] = []
+    fwd_ts: list[str] = []
     for i, (ts, text) in enumerate(rows):
+        if ts is not None and FORWARD_RETRY_RE.match(text):
+            fwd_ts.append(ts)
         if ts is not None and LOCAL_RE.search(text):
             if any(a <= i <= b for a, b in spans):
                 local_in += 1
             else:
                 local_out += 1
+                local_out_ts.append(ts)
     return {
         "lives": lives,
         "episodes": eps,
@@ -327,6 +343,9 @@ def build(rows: list[tuple[str | None, str]]) -> dict:
         "undated_flips": undated_flips,
         "local_inside": local_in,
         "local_outside": local_out,
+        "fwd_failed": len(fwd_ts),
+        "fwd_ts": fwd_ts,
+        "local_out_ts": local_out_ts,
         "life_hub": life_hub,
         "first_ts": first_ts,
         "last_ts": last_ts,
@@ -420,6 +439,51 @@ def summarise(res: dict, blind: list[tuple[str, str]]) -> str:
     # counted over the WHOLE corpus even under a selection: said, never implied
     add("served LOCALLY lines%s: inside episodes=%d outside=%d"
         % (" (whole corpus)" if sel0 else "", res["local_inside"], res["local_outside"]))
+    # #1590: the retry lines and the local replays OUTSIDE any episode, per
+    # 10-minute bucket, the densest 10 minutes, and a named verdict above the
+    # bar. Bounded by the selection when one is given (the reader of --since
+    # wants that window), and said so on every line.
+    kept_lo = _bind(sel0) if sel0 else None
+    kept_hi = _bind(sel1) if sel0 else None
+
+    def _kept(ts: str) -> bool:
+        if kept_lo is None:
+            return True
+        t = _instant(ts)
+        return kept_lo <= t <= kept_hi
+
+    scope = ("selection %s .. %s" % (sel0, sel1)) if sel0 else "whole corpus"
+    fwd = [ts for ts in res.get("fwd_ts", []) if _kept(ts)]
+    outp = [ts for ts in res.get("local_out_ts", []) if _kept(ts)]
+    add("forward connect failed lines (%s): %d" % (scope, len(fwd)))
+    if not outp and not fwd:
+        add("per-request fallthrough outside episodes (%s): none -- 0 local replay,"
+            " 0 forward connect failed" % scope)
+    else:
+        add("per-request fallthrough outside episodes (%s): local=%d forward-connect-failed=%d"
+            " -- the episode count above does NOT carry these" % (scope, len(outp), len(fwd)))
+        buckets: dict[str, list[int]] = {}
+        for ts in outp:
+            buckets.setdefault(ts[:14] + "%02d" % (int(ts[14:16]) - int(ts[14:16]) % 10), [0, 0])[0] += 1
+        for ts in fwd:
+            buckets.setdefault(ts[:14] + "%02d" % (int(ts[14:16]) - int(ts[14:16]) % 10), [0, 0])[1] += 1
+        # `bucket` first: a line starting with `  <date>T` is an episode-table
+        # row to every reader of --table (the T16 pin reads them that way).
+        add("  10-min buckets UTC: local | forward-connect-failed")
+        for k in sorted(buckets):
+            add("  bucket %s  local=%d | forward-connect-failed=%d" % (k, buckets[k][0], buckets[k][1]))
+        best, best_a, best_b, j = 0, "", "", 0
+        for i2, ts in enumerate(outp):
+            while j <= i2 and _instant(ts) - _instant(outp[j]) > 600:
+                j += 1
+            if i2 - j + 1 > best:
+                best, best_a, best_b = i2 - j + 1, outp[j], ts
+        add("densest 10 min: local=%d from %s to %s" % (best, best_a or "(none)", best_b or "(none)"))
+        if best >= STORM_LINES_PER_10MIN:
+            add("FALLBACK-STORM: %d local replays outside any episode within 10 min"
+                " (bar >=%d; 37 measured in 10 min 02 s on the ai-01 sidecar on 08/12)"
+                " -- the episode count"
+                " above does NOT carry this window" % (best, STORM_LINES_PER_10MIN))
     per: dict[str, list] = {}
     for e in eps:
         cell = per.setdefault(e["start"][:10], [0, 0.0])
@@ -533,6 +597,10 @@ def main(argv: list[str] | None = None) -> int:
         for e in eps:
             e.pop("i0", None)
             e.pop("i1", None)
+        # the buckets and the densest window are summarise()'s reading; the
+        # count travels, the raw timestamp lists stay out of the payload
+        res.pop("fwd_ts", None)
+        res.pop("local_out_ts", None)
         sys.stdout.write(json.dumps(res, indent=1) + "\n")
     else:
         if args.table:

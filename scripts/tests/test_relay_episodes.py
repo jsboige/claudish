@@ -431,6 +431,66 @@ h = verdict([at(0, STARTUP), at(10, DOWN_FWD), at(60, AGAIN + NO_BODY)])
 check("T18 (h): a segment without a value read on the closing line alone is `segment-no-value`",
       hub_line(h, BY_LIFE) == WRITES_ONE and hub_line(h, BY_EPISODE) == ONE_NO_VALUE, detail(h))
 
+# --- T19 (#1590) a per-request fallthrough storm is counted, not inferred -----
+RETRY = "[Relay] forward connect failed (TimeoutError: The operation timed out.) — retrying 1/1"
+LOCAL_LINE = ("  [Relay] forward failed (connect: TimeoutError)"
+              " → this request served LOCALLY [0/2 before AUTONOMOUS]")
+
+
+def storm(n: int, step: int = 8) -> list[tuple[str, str]]:
+    rows = [at(0, STARTUP)]
+    for k in range(n):
+        rows.append(at(600 + k * step, RETRY))
+        rows.append(at(601 + k * step, LOCAL_LINE))
+    return rows
+
+
+storm_rows = storm(12)
+storm_text = verdict(storm_rows)
+check("T19: a storm of per-request replays leaves the episode count at 0",
+      "episodes: 0" in storm_text, storm_text[:200])
+check("T19: the retry lines are counted, named, and anchored to the relay",
+      "forward connect failed lines (whole corpus): 12" in storm_text, storm_text)
+check("T19: the local replays outside episodes are counted beside the episodes",
+      "per-request fallthrough outside episodes (whole corpus): local=12 forward-connect-failed=12" in storm_text,
+      storm_text)
+check("T19: the 10-minute bucket carries both counts",
+      any(line.strip().startswith("bucket 2026-11-27T00:10")
+          and line.rstrip().endswith("local=12 | forward-connect-failed=12")
+          for line in storm_text.splitlines()), storm_text)
+check("T19: no summary line is shaped like an episode-table row (`  <date>T` without `bucket`)",
+      all(line.startswith("  bucket ") for line in storm_text.splitlines()
+          if line.startswith("  20") and line[12:13] == "T"), storm_text)
+check("T19: the densest 10 minutes name their window (storm spanning two minutes)",
+      "densest 10 min: local=12 from 2026-11-27T00:10:01.000Z to 2026-11-27T00:11:29.000Z"
+      in storm_text, storm_text)
+check("T19: above the bar the summary names FALLBACK-STORM",
+      "FALLBACK-STORM: 12 local replays outside any episode within 10 min" in storm_text, storm_text)
+quiet_text = verdict([at(0, STARTUP), at(60, TTFT)])
+check("T19: a quiet window says none, and never the storm word",
+      "per-request fallthrough outside episodes (whole corpus): none" in quiet_text
+      and "FALLBACK-STORM" not in quiet_text, quiet_text)
+quoted = verdict([at(0, STARTUP),
+                  at(10, '  [msg:7] {"role":"user","content":"[Relay] forward connect failed (x)"}'),
+                  at(60, TTFT)])
+check("T19: a captured request body that QUOTES the retry line is not counted",
+      "forward connect failed lines (whole corpus): 0" in quoted, quoted)
+check("T19: a replay INSIDE an episode is not counted as a fallthrough",
+      "local=1 forward-connect-failed=0" in text, text)
+check("T19: --json carries the retry count and not the timestamp lists",
+      payload.get("fwd_failed") == 0 and "fwd_ts" not in payload and "local_out_ts" not in payload,
+      str(sorted(payload))[:300])
+storm_path = os.path.join(tmp, "storm.log")
+pathlib.Path(storm_path).write_text(as_docker(storm_rows), encoding="utf-8")
+code, sel_out, _ = run(["--log", storm_path, "--since", "2026-11-27T00:10:20",
+                        "--until", "2026-11-27T00:11:00"])
+check("T19: --since/--until bound the storm view (5 locals of 12, 5 retries)",
+      code == 0 and "per-request fallthrough outside episodes (selection" in sel_out
+      and "local=5 forward-connect-failed=5" in sel_out, f"rc={code} {sel_out[-700:]}")
+check("T19: under the bar the storm word is absent, and the counts still print",
+      "FALLBACK-STORM" not in sel_out and "forward connect failed lines (selection" in sel_out,
+      sel_out[-400:])
+
 shutil.rmtree(tmp, ignore_errors=True)  # named scratch of THIS run, never a repo path
 print()
 print(f"{CHECKS[0]} checks, {len(FAILURES)} failed")
