@@ -1611,6 +1611,73 @@ describe("#1208 — the reasoning tally reads the RAW wire, exactly once per str
     expect([f.items, f.encrypted]).toEqual(["1", "1"]);
   });
 
+  test("the cancel path ALONE prints the tally (upstream silent for good)", async () => {
+    // The client's cancel is the ONLY close here: the upstream goes silent for
+    // good, so no api-error, EOF or normal close can print the line on the
+    // cancel path's behalf. This is the production case the tally exists for —
+    // a client walks away from a stalled stream and the count is still kept.
+    const upstream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(
+          new TextEncoder().encode(
+            sseChunks([
+              {
+                type: "response.output_item.done",
+                item: { type: "reasoning", id: "rs_silent", encrypted_content: "Z" },
+              },
+              { type: "response.output_text.delta", delta: "partial" },
+            ])
+          )
+        );
+      },
+    });
+    const response = new Response(upstream, { headers: new Headers(SSE_HEADERS) });
+    const lines = await captureStdout(async () => {
+      const result = createResponsesStreamHandler(mockContext(), response, {
+        modelName: "gpt-5.6-sol",
+      }) as Response;
+      const reader = result.body!.getReader();
+      const decoder = new TextDecoder();
+      // Read until the parser has relayed the text delta: the item is tallied
+      // BEFORE the client cancels, whatever the microtask order.
+      let seen = "";
+      for (let i = 0; i < 20 && !seen.includes("partial"); i++) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        seen += decoder.decode(chunk.value, { stream: true });
+      }
+      expect(seen).toContain("partial");
+      await reader.cancel();
+      await Bun.sleep(80);
+    });
+    const f = numericFields(lines);
+    expect([f.items, f.encrypted, f.encChars]).toEqual(["1", "1", "1"]);
+  });
+
+  test("a reasoning item carried ONLY by the terminal response.output is counted", async () => {
+    // Some Responses backends describe their reasoning items in the completed
+    // payload alone — no output_item.done ever announces them. An item without
+    // an id is counted each time it is seen (nothing to dedupe on); a
+    // non-reasoning item in the same array is not.
+    const { lines, output } = await runStream([
+      { type: "response.output_text.delta", delta: "ok" },
+      {
+        type: "response.completed",
+        response: {
+          output: [
+            { type: "reasoning", id: "rs_term", encrypted_content: "TERMONLY" },
+            { type: "reasoning" },
+            { type: "web_search_call", id: "ws_1", status: "completed" },
+          ],
+          usage: { input_tokens: 1, output_tokens: 1 },
+        },
+      },
+    ]);
+    const f = numericFields(lines);
+    expect([f.items, f.encrypted, f.encChars]).toEqual(["2", "1", "8"]);
+    expect(output).not.toContain("TERMONLY");
+  });
+
   test("client cancel still prints the tally — ONCE, even when the dead upstream talks again", async () => {
     // Upstream never closes: the client walks away (same shape as the #90 pin).
     // A client abort does NOT cancel the upstream reader here, so the upstream
