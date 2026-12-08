@@ -70,12 +70,21 @@ voir le skill **`worker-issues`** — cycle complémentaire à celui-ci, même m
      il est la seule trace durable des éditions automatiques de l'infra
      partagée (post-mortem après incident), et une troncature détruirait les
      événements arrivés pendant le relai.
-   - **Relais proactive-restarts (#1321)** : `~/.claudish/proactive-restarts.log` est
+   - **Relais proactive-restarts (#1321, #1591)** : `~/.claudish/proactive-restarts.log` est
      écrit par le watchdog (tâche SYSTEM : pas de clé RooSync) — une ligne par issue
      du redémarrage électif : `<ts UTC>  <performed|deferred|failed>  uptime_h=<n>  <détail>
      reason=<texte>`. `performed` = un redémarrage a eu lieu (`clients_cut=`) ;
      `deferred` = reporté (`would_cut=`, `waited_s=`) ; `failed` = ni effectué ni
      reporté, avec la cause donnée par le drain (voir aussi `drain.log`).
+     Depuis #1591 le **même fichier** porte aussi les issues du chemin de gel :
+     `hang-restarted` (`clients_cut=`), `hang-deferred` (`deferred: no /health
+     signal; waited_s=`), `hang-failed` (ligne terminale du drain aplatie) et
+     `upstream-slow` (`streak=<n>; health=<…>` — une sonde muette sur un siège
+     `relay-nominal` dont `/health` répond : relais vivant qui attend son hub,
+     **aucun redémarrage**). Ces cinq issues sortent toutes en **WARN** : une par
+     ligne, la même recette de relais ci-dessous. Une série `upstream-slow` qui
+     monte = à signaler (classe résiduelle : relais qui répond sur `/health` mais
+     dont les forwards sont bloqués) ; une issue isolée = information.
      Geste, dans cet ordre — deux appels, et le second nomme ce que le premier a
      imprimé :
      `$lines = & scripts/relay-journal.ps1 -Path ~/.claudish/proactive-restarts.log

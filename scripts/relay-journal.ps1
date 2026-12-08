@@ -40,12 +40,16 @@
     The last record is relayed only once it is complete: an unterminated final
     line is held back until the writer closes it.
 
-    For ~/.claudish/proactive-restarts.log, one record per elective restart:
-        <UTC timestamp>  <performed|deferred|failed>  uptime_h=<n>  <detail>  reason=<text>
-    printed as  <tag><TAB><record>, tag INFO for performed, WARN for deferred
-    and for failed. With -TagField the tag is derived from any journal whose
-    second tab-separated field is performed/deferred/failed; without it, lines
-    are printed as written under INFO.
+    For ~/.claudish/proactive-restarts.log, one record per restart verdict:
+        <UTC timestamp>  <outcome>  uptime_h=<n>  <detail>  reason=<text>
+    printed as  <tag><TAB><record>. The elective restart's outcomes (#1321):
+    INFO for performed, WARN for deferred and for failed. The hang path's
+    (#1591): WARN for hang-restarted, hang-deferred, hang-failed and
+    upstream-slow - each one names a container that was restarted on a hang
+    verdict, or a relay left alone because its hub was slow, and a seat wants
+    to see every one of them. With -TagField the tag is derived from any
+    journal whose second tab-separated field is one of these names; without
+    it, lines are printed as written under INFO.
 
     The records go to the OUTPUT stream and the NOTE lines to the host, so a
     caller captures them (`$lines = & scripts/relay-journal.ps1 ...`). A write
@@ -98,6 +102,12 @@ function Get-RelayTag([string]$Record) {
         "performed" { return "INFO" }
         "deferred" { return "WARN" }
         "failed" { return "WARN" }
+        # #1591 - the hang path's names, spelled out so the contract is read
+        # here and not inferred from the default below.
+        "hang-restarted" { return "WARN" }
+        "hang-deferred" { return "WARN" }
+        "hang-failed" { return "WARN" }
+        "upstream-slow" { return "WARN" }
         default { return "WARN" }
     }
 }
