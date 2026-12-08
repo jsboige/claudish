@@ -88,6 +88,11 @@ $ProactiveRestartHours = 11
 # outage.
 $DrainMaxWaitProactiveSec = 300
 $DrainMaxWaitHangSec = 120
+# #1591 - that premise holds for a hub seat and not for a relay that is
+# waiting on its hub: a relay-nominal container whose /health answers is
+# serving, so a probe that TIMED OUT there is classified before it counts as
+# a hang (Test-UpstreamSlow). This is how long /health has to answer.
+$SeatRoleTimeoutSec = 10
 # #1291 - the elective restart must not cut a busy night. When the drain finds
 # no zero, it restarts "at or below the quietest moment seen", whatever that
 # number is: on 30/11 the hub restarted electively at 134 streams (every night
@@ -125,9 +130,15 @@ function Write-Log($msg) {
 #   <UTC timestamp>  <performed|deferred|failed>  uptime_h=<n>  <detail>  reason=<text>
 # A write failure never stops the watchdog: one line in watchdog.log, and the
 # cycle goes on (hang detection must not go dark over a journal).
-function Write-ProactiveJournal {
+#
+# #1591 - the hang path keeps its records in the same journal, through its own
+# writer (Write-HangJournal) and the one append below. Two names on purpose:
+# the #1321 AST guard reads every Write-ProactiveJournal call that is not one
+# of the three elective outcomes as a finding, and stays exactly that strict.
+function Add-RestartJournalRecord {
     param(
-        [Parameter(Mandatory = $true)][ValidateSet("performed", "deferred", "failed")][string]$Outcome,
+        [Parameter(Mandatory = $true)][string]$Label,
+        [Parameter(Mandatory = $true)][string]$Outcome,
         [Parameter(Mandatory = $true)][string]$Reason,
         [Parameter(Mandatory = $true)][double]$UptimeHours,
         [string]$Detail = ""
@@ -140,8 +151,43 @@ function Write-ProactiveJournal {
         $line = "{0}`t{1}`tuptime_h={2}`t{3}`treason={4}" -f $ts, $Outcome, $uptimeText, $Detail, $Reason
         Add-Content -Path (Join-Path $ClaudishHome "proactive-restarts.log") -Value $line -Encoding UTF8 -ErrorAction Stop
     } catch {
-        Write-Log "PROACTIVE-JOURNAL: write failed ($($_.Exception.GetType().Name))"
+        Write-Log "${Label}: write failed ($($_.Exception.GetType().Name))"
     }
+}
+
+function Write-ProactiveJournal {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet("performed", "deferred", "failed")][string]$Outcome,
+        [Parameter(Mandatory = $true)][string]$Reason,
+        [Parameter(Mandatory = $true)][double]$UptimeHours,
+        [string]$Detail = ""
+    )
+    Add-RestartJournalRecord -Label "PROACTIVE-JOURNAL" -Outcome $Outcome -Reason $Reason -UptimeHours $UptimeHours -Detail $Detail
+}
+
+# #1591 - what the hang path did, in the journal the seat's cycle already
+# relays. Before this a hang recovery left a trace in watchdog.log and
+# nowhere a cycle read: three restarts of a healthy relay on 08/12/2026 were
+# known fleet-wide only as "restarted, actor not verified".
+#   hang-restarted  the drain restarted the container (clients_cut= what it
+#                   cut at its decision instant; unknown without a /health
+#                   signal). Named for the gesture, never for a recovery: the
+#                   probe that follows is not known yet, and its verdict
+#                   stays in watchdog.log (RECOVERED / CRITICAL / UPSTREAM-SLOW)
+#   hang-deferred   the drain restarted nothing (no /health signal)
+#   hang-failed     neither, with the drain's own terminal line as the cause
+#   upstream-slow   the probe timed out on a relay-nominal seat whose /health
+#                   answers: the relay is alive, waiting on its hub - logged,
+#                   never restarted
+# The elective outcomes are written by Write-ProactiveJournal alone.
+function Write-HangJournal {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet("hang-restarted", "hang-deferred", "hang-failed", "upstream-slow")][string]$Outcome,
+        [Parameter(Mandatory = $true)][string]$Reason,
+        [Parameter(Mandatory = $true)][double]$UptimeHours,
+        [string]$Detail = ""
+    )
+    Add-RestartJournalRecord -Label "HANG-JOURNAL" -Outcome $Outcome -Reason $Reason -UptimeHours $UptimeHours -Detail $Detail
 }
 
 function Test-ProxyWithTools {
@@ -249,7 +295,9 @@ function Test-ProxyWithTools {
         if (-not $sendTask.Wait(($TimeoutSec + 15) * 1000)) {
             # The ceiling fired, so the client's own timer did not. Reporting a
             # hang beats blocking here forever, which is the failure being fixed.
-            return @{ Ok = $false; Hang = $true; Detail = "TIMEOUT after ${TimeoutSec}s (hard ceiling) - stream hung" }
+            # TimedOut names the KIND of hang (#1591): only a probe that
+            # waited on an answer can be a relay waiting on its hub.
+            return @{ Ok = $false; Hang = $true; TimedOut = $true; Detail = "TIMEOUT after ${TimeoutSec}s (hard ceiling) - stream hung" }
         }
         $response = $sendTask.Result
         $status = [int]$response.StatusCode
@@ -328,7 +376,7 @@ function Test-ProxyWithTools {
         foreach ($e in $chain) { if ($e -is [System.OperationCanceledException]) { $timedOut = $true } }
         $msg = $chain[$chain.Count - 1].Message   # innermost: the informative one
         if ($timedOut -or $msg -match "timed? ?out" -or $msg -match "timeout") {
-            return @{ Ok = $false; Hang = $true; Detail = "TIMEOUT after ${TimeoutSec}s - stream hung" }
+            return @{ Ok = $false; Hang = $true; TimedOut = $true; Detail = "TIMEOUT after ${TimeoutSec}s - stream hung" }
         }
         # Connection refused / socket reset land here: the proxy is not answering
         # at all, which a restart CAN fix.
@@ -399,6 +447,12 @@ function Set-State {
         # file as the other counters because a threshold that cannot survive a
         # cycle can never confirm anything (see the merge rationale below).
         [Nullable[int]]$ConsecutiveEngineFatal = $null,
+        # #1591: consecutive cycles that ended UPSTREAM-SLOW (a relay-nominal
+        # seat, its probe unanswered, /health answering). A reading for the
+        # log line and the journal record: no threshold, and no restart,
+        # keys on it - the 08/12/2026 plateau lasted five hours, and every
+        # one of its cycles was a healthy relay.
+        [Nullable[int]]$ConsecutiveUpstreamSlow = $null,
         # #185: UTC yyyy-MM-dd of the last MEASURED relaunch-preflight verdict.
         # '' (the default) leaves the stored value untouched — strings cannot
         # use the Nullable trick, and '' is never a valid stored date.
@@ -410,11 +464,13 @@ function Set-State {
         consecutiveWedge     = [int](Get-StateField $cur 'consecutiveWedge' 0)
         consecutiveGuiZombie = [int](Get-StateField $cur 'consecutiveGuiZombie' 0)
         consecutiveEngineFatal = [int](Get-StateField $cur 'consecutiveEngineFatal' 0)
+        consecutiveUpstreamSlow = [int](Get-StateField $cur 'consecutiveUpstreamSlow' 0)
     }
     if ($null -ne $ConsecutiveHangs)     { $obj.consecutiveHangs = [int]$ConsecutiveHangs }
     if ($null -ne $ConsecutiveWedge)     { $obj.consecutiveWedge = [int]$ConsecutiveWedge }
     if ($null -ne $ConsecutiveGuiZombie) { $obj.consecutiveGuiZombie = [int]$ConsecutiveGuiZombie }
     if ($null -ne $ConsecutiveEngineFatal) { $obj.consecutiveEngineFatal = [int]$ConsecutiveEngineFatal }
+    if ($null -ne $ConsecutiveUpstreamSlow) { $obj.consecutiveUpstreamSlow = [int]$ConsecutiveUpstreamSlow }
     $prevProbe = [string](Get-StateField $cur 'relaunchProbeDate' '')
     if ($prevProbe) { $obj.relaunchProbeDate = $prevProbe }
     if (-not [string]::IsNullOrEmpty($RelaunchProbeDate)) { $obj.relaunchProbeDate = $RelaunchProbeDate }
@@ -580,6 +636,111 @@ function Test-HealthAnswers {
     try {
         return ((Invoke-WebRequest -Uri "$Url/health" -TimeoutSec $TimeoutSec -UseBasicParsing).StatusCode -eq 200)
     } catch { return $false }
+}
+
+function Get-ProxySeatRole {
+    <#
+        #1591 - what does the proxy's own /health say it IS, right now?
+
+        The role is published since #157: "hub" (serves locally), "relay-nominal"
+        (forwards to a hub its own heartbeats find alive) or "relay-autonomous".
+        The hang rule was written for the first: no complete stream inside the
+        budget means the local pipeline is stuck, and a restart can unstick
+        it. A relay-nominal container has no local pipeline to unstick. It
+        forwards, and its own deadline towards a hub that never answers is
+        360 s (#320) - four times this script's probe budget.
+
+        Measured 08/12/2026: the hub held each glm-* request ~150 s, by design
+        (its bounded 1302 patience, #1545). po-2023's relay answered all 14
+        probes the watchdog declared hung - after the budget had expired - and
+        was restarted 3 times; po-2026's was restarted twice, cutting 14
+        clients that were awaiting their first byte.
+
+        ANY status code is an answer: /health says 503 "stalled" while a
+        stream is in flight (#1263), and the fact wanted here is that the
+        process answered at all. No answer inside the bound - a relay that is
+        really stalled, a door that is shadowed - keeps the hang path as it
+        was.
+
+        HttpClient, like Test-ProxyWithTools: it does not throw on a non-2xx,
+        so a 503 is read like a 200, under both interpreters. Never throws.
+    #>
+    param([string]$Url, [int]$TimeoutSec = $SeatRoleTimeoutSec)
+
+    Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue
+    $client = $null
+    try {
+        $client = [System.Net.Http.HttpClient]::new()
+        $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
+        $sendTask = $client.GetAsync("$Url/health")
+        if (-not $sendTask.Wait(($TimeoutSec + 5) * 1000)) {
+            return @{ Answers = $false; Role = ''; Detail = "no answer within ${TimeoutSec}s" }
+        }
+        $response = $sendTask.Result
+        $status = [int]$response.StatusCode
+        $body = ""
+        try { $body = $response.Content.ReadAsStringAsync().Result } catch {}
+        if ($null -eq $body) { $body = "" }
+        $role = ''
+        if ($body) {
+            try {
+                $json = $body | ConvertFrom-Json
+                $candidate = $json.PSObject.Properties['role']
+                if ($null -ne $candidate -and $candidate.Value -is [string]) { $role = $candidate.Value.Trim() }
+            } catch {}
+        }
+        if (-not $role) { return @{ Answers = $true; Role = ''; Detail = "HTTP $status, no role in the body" } }
+        return @{ Answers = $true; Role = $role; Detail = "HTTP $status" }
+    }
+    catch {
+        # Connection refused or reset: the proxy is not answering, which is
+        # what the hang path is for.
+        $ex = $_.Exception
+        while ($ex.InnerException) { $ex = $ex.InnerException }
+        return @{ Answers = $false; Role = ''; Detail = "error: $($ex.Message)" }
+    }
+    finally {
+        if ($client) { $client.Dispose() }
+    }
+}
+
+function Test-UpstreamSlow {
+    <#
+        #1591 - is this failed probe a RELAY THAT IS ALIVE and waiting on its hub?
+
+        Three facts, all required; anything else is not this class:
+          1. the probe TIMED OUT. A stream that came back incomplete, an
+             unmarked 5xx, a connection error: none of them waited on an
+             answer, and none of them says "the upstream is slow";
+          2. the proxy answered /health inside a short bound;
+          3. the role it published is relay-nominal. A hub seat keeps the hang
+             rule it always had (its pipeline is local), and so does a relay
+             in AUTONOMOUS (then it is serving locally too).
+        Returns the reading when all three hold, $null otherwise, so the caller
+        falls through to the hang path it always had.
+
+        Nothing here restarts anything, and nothing here ever will: the cause
+        sits upstream of the relay. What the class does NOT cover, said once,
+        here: a relay whose /health answers and whose forwards are wedged for
+        a reason of its own would now be logged UPSTREAM-SLOW on every cycle
+        instead of being restarted. Never observed (the two seats of 08/12
+        were measured against their relay's own journal); visible as a streak
+        in watchdog.log and in the journal; and a restart under a five-hour
+        upstream plateau cuts live clients for nothing.
+    #>
+    param($Result, [string]$Url, [int]$BudgetSec)
+
+    if ($null -eq $Result) { return $null }
+    # A verdict without the field (every verdict that is not a timeout, and
+    # a proxy older than this change) is not this class.
+    if ($Result.Ok -or -not $Result.TimedOut) { return $null }
+    $seat = Get-ProxySeatRole -Url $Url
+    if (-not $seat.Answers -or $seat.Role -ne 'relay-nominal') { return $null }
+    return @{
+        IsSlow = $true
+        Health = "$($seat.Detail) role=$($seat.Role)"
+        Line   = "probe unanswered after ${BudgetSec}s; /health answers role=relay-nominal ($($seat.Detail)) - the relay is alive and waiting on its hub, not hung"
+    }
 }
 
 function Invoke-LoopbackWedgeWatch {
@@ -1292,7 +1453,7 @@ $consecutive = [int]$state.consecutiveHangs
 
 if ($result.Ok) {
     Write-Log "OK (uptime=${uptimeHours}h). $($result.Detail)"
-    Set-State -ConsecutiveHangs 0
+    Set-State -ConsecutiveHangs 0 -ConsecutiveUpstreamSlow 0
     Invoke-LoopbackWedgeWatch -ServingHealthy $true
     # #185: the healthy cycle is the only moment the execute probe of the
     # relaunch preflight CAN run — it needs the Desktop GUI up, the exact
@@ -1305,9 +1466,26 @@ if ($result.Ok) {
 if (-not $result.Hang) {
     # Real failure, wrong remedy. Log it loudly and leave the container alone.
     Write-Log "DEGRADED (uptime=${uptimeHours}h): $($result.Detail) — NO restart (a restart cannot fix this)"
-    Set-State -ConsecutiveHangs 0
+    Set-State -ConsecutiveHangs 0 -ConsecutiveUpstreamSlow 0
     # No engine-FATAL accounting: the engine answered (inspect + a real
     # streaming probe reached the proxy) — the early reset already ran.
+    exit 0
+}
+
+# #1591 - classify before counting a hang. On a relay-nominal seat whose
+# /health answers, a probe that timed out is the relay WAITING on its hub:
+# there is no local pipeline to unstick, and the restart would cut the very
+# clients that are waiting on the same answer (po-2026, 08/12/2026: 14 of
+# them). Logged and journaled on every cycle it lasts, never counted towards
+# the 2/2 confirmation. The hang path below stays armed for everything else
+# - a /health that does not answer included (Test-UpstreamSlow).
+$slow = Test-UpstreamSlow -Result $result -Url $ProxyUrl -BudgetSec $StreamTimeoutSec
+if ($slow) {
+    $slowStreak = [int](Get-StateField $state 'consecutiveUpstreamSlow' 0) + 1
+    Write-Log "UPSTREAM-SLOW (uptime=${uptimeHours}h): $($slow.Line) — NO restart (a restart cannot fix this; streak $slowStreak)"
+    Write-HangJournal -Outcome "upstream-slow" -Reason "probe unanswered after ${StreamTimeoutSec}s on a relay-nominal seat" `
+        -UptimeHours $uptimeHours -Detail "streak=$slowStreak; health=$($slow.Health)"
+    Set-State -ConsecutiveHangs 0 -ConsecutiveUpstreamSlow $slowStreak
     exit 0
 }
 
@@ -1319,20 +1497,48 @@ $consecutive = $consecutive + 1
 if ($consecutive -lt 2) {
     Write-Log "HANG SIGNAL 1/2 (uptime=${uptimeHours}h): $($result.Detail) — waiting for confirmation next cycle, NO restart"
     Write-DiagLine "hang-signal"
-    Set-State -ConsecutiveHangs $consecutive
+    Set-State -ConsecutiveHangs $consecutive -ConsecutiveUpstreamSlow 0
     exit 0
 }
 
 Write-Log "HANG CONFIRMED 2/2 (uptime=${uptimeHours}h): $($result.Detail)"
 Write-DiagLine "hang-confirmed"
 Invoke-ClaudishDrainedRestart -Reason "confirmed hang" -Container $ContainerName -Url $ProxyUrl -MaxWait $DrainMaxWaitHangSec
-Set-State -ConsecutiveHangs 0
+# #1591 - journal the gesture BEFORE the probe that follows it. A restart that
+# happened is a fact now, and the record must not depend on the cycle living
+# through one more 60 s probe. The outcome is read from the drain's own
+# states, never from the absence of a deferral (#1321 CR: a restart the CLI
+# refused must not read as one that happened).
+$hangReason = "confirmed hang: $($result.Detail)"
+if ($script:DrainPerformed) {
+    $cutField = if ($null -ne $script:DrainCutClients) { "$($script:DrainCutClients)" } else { "unknown (no /health signal)" }
+    Write-HangJournal -Outcome "hang-restarted" -Reason $hangReason -UptimeHours $uptimeHours -Detail "clients_cut=$cutField"
+} elseif ($script:DrainDeferral) {
+    Write-HangJournal -Outcome "hang-deferred" -Reason $hangReason -UptimeHours $uptimeHours -Detail "deferred: no /health signal; waited_s=$($script:DrainDeferral.Waited)"
+} else {
+    $cause = if ($script:DrainOutcome) { "$($script:DrainOutcome)" } else { "no OUTCOME line from the drain" }
+    $cause = ($cause -replace '[\t\r\n]+', ' ').Trim()
+    Write-HangJournal -Outcome "hang-failed" -Reason $hangReason -UptimeHours $uptimeHours -Detail $cause
+}
+Set-State -ConsecutiveHangs 0 -ConsecutiveUpstreamSlow 0
 
 $result2 = Test-ProxyWithTools -Url $ProxyUrl -TimeoutSec 60
 if ($result2.Ok) {
     Write-Log "RECOVERED: $($result2.Detail)"
 } else {
-    Write-Log "CRITICAL: Still broken after restart: $($result2.Detail)"
-    Write-DiagLine "post-restart-fail"
-    exit 1
+    # #1591 - same classification after the restart, for the same reason: a
+    # relay that answers /health and is waiting on its hub is not "still
+    # broken", and this branch's `exit 1` painted a serving container
+    # CRITICAL three times on 08/12/2026 (po-2023) and twice on po-2026.
+    $slow2 = Test-UpstreamSlow -Result $result2 -Url $ProxyUrl -BudgetSec 60
+    if ($slow2) {
+        Write-Log "UPSTREAM-SLOW after restart: $($slow2.Line) — the relay is not still broken (a restart cannot fix this)"
+        Write-HangJournal -Outcome "upstream-slow" -Reason "probe unanswered after 60s after a hang restart, on a relay-nominal seat" `
+            -UptimeHours 0 -Detail "after=hang-restart; health=$($slow2.Health)"
+        Set-State -ConsecutiveUpstreamSlow 1
+    } else {
+        Write-Log "CRITICAL: Still broken after restart: $($result2.Detail)"
+        Write-DiagLine "post-restart-fail"
+        exit 1
+    }
 }
