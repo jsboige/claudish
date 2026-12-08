@@ -267,17 +267,19 @@ describe("acquire/release in-flight slots (#400)", () => {
 //     not what it means;
 //   - an EXACT raw hit — the allowlist semantics above already make an
 //     explicit form pass only on an exact match, so a parsed-id coincidence
-//     can never pin.
+//     can never pin. #1444 extends that exact-hit rule to the bare spelling,
+//     including a bare id carrying a role keyword.
 
 describe("isAllowlistedExplicitPin (#1427)", () => {
-  const e = entry({ allowModels: ["anthropic-payg-coursia@claude-haiku-5-5", "frognano-4b"] });
+  const e = entry({ allowModels: ["anthropic-payg-coursia@claude-haiku-5-5", "claude-haiku-5-5", "frognano-4b"] });
 
   it("true for the exact allowlisted `provider@model`", () => {
     expect(isAllowlistedExplicitPin(e, "anthropic-payg-coursia@claude-haiku-5-5")).toBe(true);
   });
 
-  it("false for a bare name, even an allowlisted one — a bare id names no provider to pin", () => {
-    expect(isAllowlistedExplicitPin(e, "frognano-4b")).toBe(false);
+  it("true for the exact allowlisted bare id, including one carrying a role keyword (#1444)", () => {
+    expect(isAllowlistedExplicitPin(e, "frognano-4b")).toBe(true);
+    expect(isAllowlistedExplicitPin(e, "claude-haiku-5-5")).toBe(true);
     expect(isAllowlistedExplicitPin(e, "swift-1.5-27b")).toBe(false);
   });
 

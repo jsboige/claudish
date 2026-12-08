@@ -447,11 +447,37 @@ describe("#416 T5 — authorized shapes are untouched", () => {
     expect(markers.filter((m) => m.includes("[ProxyAuth] keyless request"))).toHaveLength(0);
   });
 
-  test("scoped inbound key on an allowlisted model ⇒ its own gate, not the keyless 401", async () => {
+  // #1444 moved this reading: the allowlist names the MODEL, so an allowlisted
+  // bare role id is served AS NAMED — it is no longer rewritten to
+  // modelMap[role]. (Before #1444 this very request was answered by the budget
+  // target behind a SERVER-held key: a model the allowlist never named.) T5's
+  // point is unchanged — a scoped key never meets the keyless 401; what
+  // "served" means on this lane is the native one, which rides the client's
+  // own credential (this harness stores none).
+  test("scoped inbound key on an allowlisted model ⇒ its own gate, not the keyless 401 (#1444: served as named)", async () => {
+    await spin();
+    const res = await post("/v1/messages", SONNET, {
+      "x-api-key": SCOPED_KEY,
+      authorization: OAUTH_BEARER,
+    });
+    expect(res.status).toBe(200);
+    expect(calls.anthropic).toBe(1);
+    expect(calls.bud).toBe(0); // the role's budget target is no longer reached
+    expect(res.headers.get("x-claudish-served-model")).toBe(SONNET);
+    expect(markers.filter((m) => m.includes("[ProxyAuth] keyless request"))).toHaveLength(0);
+  });
+
+  test("scoped inbound key on an allowlisted native id, no credential of its own ⇒ the native lane's own 403, still not the keyless 401", async () => {
     await spin();
     const res = await post("/v1/messages", SONNET, { "x-api-key": SCOPED_KEY });
-    expect(res.status).toBe(200);
-    expect(calls.bud).toBe(1);
+    expect(res.status).toBe(403);
+    const raw: any = await res.json();
+    expect(raw.error.message).toContain(`native model ${SONNET}`);
+    expect(raw.error.message).not.toContain("keyless request");
+    expect(raw.error.message).not.toContain("[InboundKey]"); // its allowlist DID admit it
+    expect(calls.bud).toBe(0);
+    expect(calls.anthropic).toBe(0); // refused locally, zero upstream fetch
+    expect(markers.filter((m) => m.includes("[ProxyAuth] keyless request"))).toHaveLength(0);
   });
 
   test("scoped inbound key off its allowlist ⇒ its OWN 403, still not the keyless 401", async () => {

@@ -539,11 +539,22 @@ export function sonnetJumpTarget(
  * truthiness test (an empty `CLAUDISH_NO_ANTHROPIC`, ai-01's exemption,
  * materialized empty by compose, must never reach this function) and
  * {@link isNativeTarget}.
+ *
+ * #1444: when the native target IS the request's scoped pin (a scoped inbound
+ * key's allowlist named this exact id), the answer is `refuse`, whatever the
+ * sonnet mapping says. The reroute is the FLEET's answer — it keeps an agent
+ * alive on a seat that never reaches api.anthropic.com — but for a pin it is
+ * the substitution #1444 removes: the consumer would be answered by a model
+ * its allowlist does not name. The pin fails there instead. Both branches hold
+ * the leak policy; neither ever reaches api.anthropic.com.
  */
 export function noAnthropicDecision(
   modelMap: RoleModelMap | undefined,
-  opts: { depth: number }
-): { kind: "allow" } | { kind: "reroute"; to: string } | { kind: "refuse" } {
+  opts: { depth: number; target?: string; scopedPin?: string | null }
+): { kind: "allow" } | { kind: "reroute"; to: string } | { kind: "refuse"; reason?: "scoped-pin" } {
+  if (opts.target !== undefined && isScopedPinTarget(opts.target, opts.scopedPin)) {
+    return { kind: "refuse", reason: "scoped-pin" };
+  }
   if (opts.depth === 0 && modelMap?.sonnet) return { kind: "reroute", to: modelMap.sonnet };
   // depth > 0 (the budget mapping itself resolved native → misconfig) or no
   // sonnet mapping: fail closed. Never leak.
@@ -565,12 +576,12 @@ export function resolveRoleMappedModel(
 }
 
 /**
- * #1427 — is THIS request's model a scoped inbound key's allowlisted explicit
- * pin?
+ * #1427/#1444 — is THIS request's model a scoped inbound key's allowlisted pin?
  *
  * The pin is the model's own spelling: the auth middleware marked the raw
- * Request when the scoped key's allowlist named the client's exact
- * `provider@model` (see handlers/shared/inbound-keys.ts), and the mark carries
+ * Request when the scoped key's allowlist named the client's exact model — an
+ * explicit `provider@model` (#1427), or a bare id (#1444); see
+ * handlers/shared/inbound-keys.ts — and the mark carries
  * that id. The comparison keeps the pin attached to the model it was granted
  * for — a request whose model differs from the marked one is not pinned.
  */
@@ -642,6 +653,10 @@ export function roleOfRequest(
  *  - the REQUESTED model is bare too, so an explicit `zai@claude-opus-5` — a
  *    deliberate provider route that merely contains a role keyword — is left alone.
  *
+ *  - #1444: a SCOPED pin (the allowlisted bare id, verified against the model
+ *    being resolved) never takes the role's version either. Its allowlist
+ *    already named the exact model the consumer may reach.
+ *
  * Kill switch `CLAUDISH_NATIVE_MODEL_PIN=0` restores the pre-pin passthrough. It is
  * read per request, on purpose: the same rationale as the thinking flags — the fleet
  * must be able to flip it without restarting the proxy that is at that moment keeping
@@ -650,9 +665,11 @@ export function roleOfRequest(
 export function resolveNativeModelPin(
   requestedModel: string,
   modelMap?: RoleModelMap,
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  scopedPin?: string | null
 ): string | undefined {
   if (env.CLAUDISH_NATIVE_MODEL_PIN === "0") return undefined;
+  if (isScopedPinTarget(requestedModel, scopedPin)) return undefined;
   if (requestedModel.includes("@") || requestedModel.includes("/")) return undefined;
   const roleTarget = resolveRoleMappedModel(requestedModel.toLowerCase(), modelMap);
   if (!roleTarget || !roleTarget.startsWith("claude-")) return undefined;
@@ -1073,6 +1090,30 @@ export async function createProxyServer(
   };
 
   /**
+   * #1444 — the scoped pin's own refusal on a CLAUDISH_NO_ANTHROPIC seat (the
+   * native branch of `getHandlerForRequest`, via `noAnthropicDecision`). Same
+   * status and envelope as the sibling above, a wording that states the actual
+   * cause: there IS a budget mapping here, and the pin may not take it.
+   *
+   * ⚠ Load-bearing wording, like every refusal here: no word
+   * `isQuotaExhaustion` arms on (the real predicate, pinned by test). 503, not
+   * a 4xx: on a relay seat this is the local answer of a sidecar whose hub may
+   * well serve the model — the client retries against it (#1405's reading).
+   */
+  const scopedNativePinRefusal = (target: string): ModelHandler => ({
+    async handle(c) {
+      return c.json(
+        wrapAnthropicError(
+          503,
+          `claudish: model '${target}' is not served on this proxy: CLAUDISH_NO_ANTHROPIC is set here, so this seat never reaches api.anthropic.com. A scoped key's allowlist named this model, and it is served by the model it names or fails there — no other model is substituted for it.`
+        ),
+        503
+      );
+    },
+    async shutdown() {},
+  });
+
+  /**
    * #1490 — the machine nominal THIS request resolves to, if any: the piece of
    * `CLAUDISH_MACHINE_NOMINAL` matching the request's role and its
    * X-Claudish-Machine. Undefined for a request without the header (it never
@@ -1344,10 +1385,11 @@ export async function createProxyServer(
     isKeylessExempt(c.req.raw) && nominalIsNative(requestedModel);
 
   /**
-   * #1427 — the explicit `provider@model` a SCOPED inbound key allowlisted for
-   * this request (the mark the auth middleware set); undefined for every other
-   * request (no scoped key, a bare name, an id the allowlist does not name
-   * exactly). Whether the id being RESOLVED is that pin is `isScopedPinTarget`'s
+   * #1427/#1444 — the model a SCOPED inbound key's allowlist names exactly for
+   * this request: an explicit `provider@model`, or a bare id (the mark the auth
+   * middleware set); undefined for every other request (no scoped key, a
+   * `prefix/model` form, an id the allowlist does not name exactly). Whether
+   * the id being RESOLVED is that pin is `isScopedPinTarget`'s
    * one decision — the mark stays attached to the model it was granted for.
    *
    * Decided from the request alone: the auth middleware marked the raw Request
@@ -1414,12 +1456,13 @@ export async function createProxyServer(
      */
     roleOverride?: FailoverRole,
     /**
-     * #1427: the explicit `provider@model` a SCOPED inbound key allowlisted for
-     * this request (`scopedPinFor`), threaded from the sites that hold the
-     * Context. When it is the model being resolved, the target IS that id (no
-     * role mapping, no `--model` default) and the request has NO role, so the
-     * 2a swap below cannot divert it. Undefined for every other request —
-     * byte-identical to the pre-#1427 resolution.
+     * #1427/#1444: the model a SCOPED inbound key's allowlist names exactly for
+     * this request — `provider@model`, or a bare id (`scopedPinFor`), threaded
+     * from the sites that hold the Context. When it is the model being
+     * resolved, the target IS that id (no role mapping, no `--model` default)
+     * and the request has NO role, so the 2a swap below cannot divert it.
+     * Undefined for every other request — byte-identical to the pre-#1427
+     * resolution.
      */
     scopedPin?: string | null
   ): Promise<ModelHandler> => {
@@ -1650,13 +1693,22 @@ export async function createProxyServer(
       // nothing (compose re-creates it empty), and flipping this to a
       // `!== undefined` test would silently kill ai-01 native Opus lane.
       if (process.env.CLAUDISH_NO_ANTHROPIC) {
-        const guard = noAnthropicDecision(modelMap, { depth });
+        const guard = noAnthropicDecision(modelMap, { depth, target, scopedPin });
         if (guard.kind === "reroute") {
           log(
             `[Proxy] NO_ANTHROPIC: rerouting native '${target}' → budget '${guard.to}'`,
             true
           );
           return getHandlerForRequest(guard.to, depth + 1, sessionKey, undefined, undefined, undefined, undefined, machine);
+        }
+        if (guard.kind === "refuse" && guard.reason === "scoped-pin") {
+          // #1444 — never this seat's sonnet mapping: a scoped key's pin is
+          // served by the model it named or fails there.
+          log(
+            `[Proxy] NO_ANTHROPIC: refusing native '${target}' (a scoped key's pin is never handed to another model)`,
+            true
+          );
+          return scopedNativePinRefusal(target);
         }
         // depth > 0 (the budget mapping itself resolved native → misconfig) or no
         // sonnet mapping: fail closed. Never leak.
@@ -2270,7 +2322,7 @@ export async function createProxyServer(
       // mutation can never outlive the attempt that earned it (ComposedHandler reads
       // payload.model for its `originalModel` telemetry).
       const pinnedModel = handler instanceof NativeHandler
-        ? resolveNativeModelPin(body.model, modelMap)
+        ? resolveNativeModelPin(body.model, modelMap, process.env, scopedPin)
         : undefined;
       const modelBeforePin = body.model;
       if (pinnedModel) {
@@ -3840,7 +3892,12 @@ export async function createProxyServer(
       if (handler instanceof NativeHandler) {
         // Same pin as the serving path: counting against a different model than the
         // one that will answer makes the client's own context accounting drift.
-        const pinnedModel = resolveNativeModelPin(body.model, modelMap);
+        const pinnedModel = resolveNativeModelPin(
+          body.model,
+          modelMap,
+          process.env,
+          scopedPinFor(c)
+        );
         if (pinnedModel) body.model = pinnedModel;
         const HOP_BY_HOP = new Set([
           "host", "connection", "keep-alive", "transfer-encoding", "te",
@@ -4128,10 +4185,10 @@ export async function createProxyServer(
       // #275: the nominal bucket computed once for the failover cascade AND the
       // notices — both must key on the same meter or a notice announces a
       // diversion the session never took.
-      // #1427 — a scoped inbound key's allowlisted explicit `provider@model`:
-      // served as named, and NOT a role request (no mapping, no cascade, no
-      // config-arm). The mark was set by the auth middleware; the pin is the
-      // model's own spelling, so it applies to THIS id only.
+      // #1427/#1444 — a scoped inbound key's allowlisted model (`provider@model`
+      // or a bare id): served as named, and NOT a role request (no mapping, no
+      // cascade, no config-arm). The mark was set by the auth middleware; the
+      // pin is the model's own spelling, so it applies to THIS id only.
       const scopedPin = scopedPinFor(c);
       const requestRole = roleOfRequest(body.model, scopedPin);
       const requestBucket = await requestBucketOf(c, body.model);

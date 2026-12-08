@@ -7,6 +7,7 @@ import { matchesProxyKey, resolveProxyKeys } from "../../handlers/shared/proxy-k
 import {
   inboundInFlight,
   inboundKeyFor,
+  inboundModelPinFor,
   type InboundKeyEntry,
 } from "../../handlers/shared/inbound-keys.js";
 import { createStreamTracker } from "../server/stream-registry.js";
@@ -19,6 +20,7 @@ function buildApp(
 ): Hono {
   const app = new Hono();
   app.use("/v1/*", createProxyAuthMiddleware(keys, inboundKeys, routedBareNames));
+  app.post("/v1/pin", (c) => c.json({ pin: inboundModelPinFor(c.req.raw) ?? null }));
   app.post("/v1/messages", (c) => c.json({ ok: true }));
   app.get("/v1/models", (c) => c.json({ ok: true }));
   return app;
@@ -111,7 +113,7 @@ describe("proxy-auth middleware — scoped inbound keys (#400)", () => {
     {
       name: "external",
       key: "scoped-secret",
-      allowModels: ["swift-1.5-27b", "qwen3.6-35b-a3b", "frognano-4b"],
+      allowModels: ["swift-1.5-27b", "qwen3.6-35b-a3b", "frognano-4b", "claude-haiku-5-5"],
     },
   ];
   const build = () => buildApp(fleetKeys, scoped);
@@ -135,6 +137,25 @@ describe("proxy-auth middleware — scoped inbound keys (#400)", () => {
       // wording is load-bearing and pinned here against the real predicate.
       expect(body.error.message).not.toMatch(/quota|usage limit|credit|balance/i);
     }
+  });
+
+  it("an allowlisted bare id is marked as the pin too (#1444); an alias or an unlisted id is not", async () => {
+    const app = build();
+    for (const model of ["claude-haiku-5-5", "swift-1.5-27b", "frognano-4b"]) {
+      const res = await app.request("/v1/pin", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-api-key": "scoped-secret" },
+        body: JSON.stringify({ model }),
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ pin: model });
+    }
+    const alias = await app.request("/v1/pin", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": "scoped-secret" },
+      body: JSON.stringify({ model: "claude-haiku-latest" }),
+    });
+    expect(alias.status).toBe(403);
   });
 
   it("a scoped key naming a native model is refused 403 — it never rides the Anthropic passthrough exemption", async () => {

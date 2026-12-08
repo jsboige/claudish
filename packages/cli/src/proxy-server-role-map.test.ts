@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { getActiveFailovers, getSessionDwellPinForTests, resetFailoverForTests } from "./fork/failover.js";
+import { gunzipSync } from "node:zlib";
+import { getActiveFailovers, getSessionDwellPinForTests, isQuotaExhaustion, resetFailoverForTests } from "./fork/failover.js";
 import {
   createProxyServer,
   isNativeTarget,
@@ -56,6 +57,17 @@ describe("resolveNativeModelPin", () => {
 
   test("never rewrites a no-op", () => {
     expect(resolveNativeModelPin("claude-opus-5-5", pinMap)).toBeUndefined();
+  });
+
+  test("a scoped allowlisted bare id is NOT version-pinned through its role (#1444)", () => {
+    const pinMapHaiku = { haiku: "claude-haiku-4-5" };
+    expect(resolveNativeModelPin("claude-haiku-5-5", pinMapHaiku, process.env, "claude-haiku-5-5")).toBeUndefined();
+    expect(resolveNativeModelPin("claude-opus-5", pinMap, process.env, "claude-opus-5")).toBeUndefined();
+    // A mark attached to another model is not this request's pin.
+    expect(resolveNativeModelPin("claude-haiku-5-5", pinMapHaiku, process.env, "other-model")).toBe("claude-haiku-4-5");
+    // An unmarked fleet request keeps the existing version pin, byte for byte.
+    expect(resolveNativeModelPin("claude-opus-5", pinMap, process.env)).toBe("claude-opus-5-5");
+    expect(resolveNativeModelPin("claude-haiku-5-5", pinMapHaiku)).toBe("claude-haiku-4-5");
   });
 
   test("leaves the budget lane alone — a provider target never reaches NativeHandler", () => {
@@ -136,6 +148,22 @@ describe("hub target for a role-shaped probe (#613 precondition)", () => {
 
   test("the guard fails closed below depth 0", () => {
     expect(noAnthropicDecision({ sonnet: "glm-5.3" }, { depth: 1 })).toEqual({ kind: "refuse" });
+  });
+
+  test("#1444: a scoped pin is refused, never rerouted to the sonnet mapping", () => {
+    const map = { sonnet: "glm-5.3" };
+    expect(
+      noAnthropicDecision(map, { depth: 0, target: "claude-haiku-5-5", scopedPin: "claude-haiku-5-5" })
+    ).toEqual({ kind: "refuse", reason: "scoped-pin" });
+    // A mark attached to another model is not this target's pin, and a caller
+    // that names no target keeps the fleet reading, byte for byte.
+    expect(
+      noAnthropicDecision(map, { depth: 0, target: "claude-haiku-5-5", scopedPin: "other-model" })
+    ).toEqual({ kind: "reroute", to: "glm-5.3" });
+    expect(noAnthropicDecision(map, { depth: 0, scopedPin: "claude-haiku-5-5" })).toEqual({
+      kind: "reroute",
+      to: "glm-5.3",
+    });
   });
 });
 
@@ -247,12 +275,41 @@ const SANDBOX_ENV_KEYS = [
   "CLAUDISH_PROXY_KEY_PREVIOUS",
   "CLAUDISH_CAPTURE_DIR",
   "CLAUDISH_ENDPOINT_TOKEN_BUDGET_RL_EP",
+  "CLAUDISH_NATIVE_MODEL_PIN",
+  "CLAUDISH_NATIVE_PIN_AUTO",
+  "CLAUDISH_NATIVE_FOREIGN_TOKEN_GUARD",
 ];
 const savedEnv: Record<string, string | undefined> = {};
 
 let activeProxy: ProxyServer | null = null;
 const realFetch = globalThis.fetch;
 let calls: Record<string, number> = {};
+/**
+ * Every call the proxy made toward api.anthropic.com: its path and the model
+ * it SENT on the wire — the observation the native pins below assert on.
+ */
+let nativeCalls: { path: string; model: string }[] = [];
+
+const ANTHROPIC_ORIGIN = "https://api.anthropic.com";
+/** A non-stream message answer in Anthropic's own envelope. */
+const NATIVE_MESSAGE = {
+  id: "msg_native_pin",
+  type: "message",
+  role: "assistant",
+  model: "as-answered",
+  content: [{ type: "text", text: "ok" }],
+  stop_reason: "end_turn",
+  stop_sequence: null,
+  usage: { input_tokens: 4, output_tokens: 2 },
+};
+function anthropicJSON(payload: unknown): Response {
+  return new Response(JSON.stringify(payload), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
+}
+/** The client's own Anthropic credential a native request carries (never a value that exists). */
+const CLIENT_OAUTH = "sk-ant-oat01-client-own-token";
 
 /** The operator's allowlist names THIS exact id. */
 const PINNED_ID = "pn-ep@claude-haiku-5-5";
@@ -315,7 +372,17 @@ function healthySSE(): Response {
 }
 
 async function postMessage(
-  opts: { key?: string; model?: string; session?: string; path?: string; content?: string } = {}
+  opts: {
+    key?: string;
+    /** The cluster key on its own carrier (`x-proxy-key`) — the fleet's own OAuth passthrough shape. */
+    proxyKey?: string;
+    /** The client's own Anthropic credential, on `authorization`. */
+    auth?: string;
+    model?: string;
+    session?: string;
+    path?: string;
+    content?: string;
+  } = {}
 ): Promise<Response> {
   return realFetch(`http://127.0.0.1:${PROXY_PORT}${opts.path ?? "/v1/messages"}`, {
     method: "POST",
@@ -324,6 +391,8 @@ async function postMessage(
       "Content-Type": "application/json",
       "anthropic-version": "2023-06-01",
       ...(opts.key ? { "x-api-key": opts.key } : {}),
+      ...(opts.proxyKey ? { "x-proxy-key": opts.proxyKey } : {}),
+      ...(opts.auth ? { authorization: `Bearer ${opts.auth}` } : {}),
     },
     body: JSON.stringify({
       model: opts.model ?? "claude-haiku-4-5",
@@ -375,6 +444,20 @@ async function captureStderr<T>(fn: () => Promise<T>): Promise<{ result: T; stde
 const messageText = (msg: any): string =>
   (msg?.content ?? []).map((b: any) => (b?.type === "text" ? b.text : "")).join("\n");
 
+/** What `log(msg, true)` wrote while `fn` ran — that family goes to stdout. */
+async function captureConsoleLog<T>(fn: () => Promise<T>): Promise<{ result: T; out: string }> {
+  const real = console.log;
+  let out = "";
+  console.log = ((...args: unknown[]) => {
+    out += `${args.map(String).join(" ")}\n`;
+  }) as typeof console.log;
+  try {
+    return { result: await fn(), out };
+  } finally {
+    console.log = real;
+  }
+}
+
 function writeConfig(config: Record<string, unknown>): void {
   mkdirSync(CONFIG_DIR, { recursive: true });
   writeFileSync(REAL_CONFIG_PATH, JSON.stringify(config), "utf-8");
@@ -390,15 +473,33 @@ function endpoint(name: string, extra: Record<string, unknown> = {}): Record<str
   };
 }
 
+/** A bare id allowlisted by the scoped key that carries the haiku role keyword (#1444). */
+const BARE_PIN = "claude-haiku-5-5";
+/** A bare role keyword on an operator-declared remote endpoint, allowlisted exactly (#1444). */
+const BARE_ROUTED_PIN = "haiku-local";
+/**
+ * The role's NATIVE mapping (#218): with this map the keyword alone would put
+ * the request on the Anthropic wire pinned to `claude-haiku-4-5`. A scoped
+ * pin must still send the id the allowlist names (#1444).
+ */
+const NATIVE_ROLE_MAP: RoleModelMap = { haiku: "claude-haiku-4-5" };
+
 beforeEach(() => {
   calls = { pn: 0, rl: 0, st: 0, cy: 0, cx: 0 };
+  nativeCalls = [];
   wallUpstream = false;
   configExisted = existsSync(REAL_CONFIG_PATH);
   configBackup = configExisted ? readFileSync(REAL_CONFIG_PATH, "utf-8") : null;
   writeConfig({
-    customEndpoints: { "pn-ep": endpoint("pn"), "rl-ep": endpoint("rl"), "st-ep": endpoint("st") },
+    routing: { [BARE_ROUTED_PIN]: ["pn-bare-ep"] },
+    customEndpoints: {
+      "pn-ep": endpoint("pn"),
+      "rl-ep": endpoint("rl"),
+      "st-ep": endpoint("st"),
+      "pn-bare-ep": endpoint("pn", { models: [BARE_ROUTED_PIN] }),
+    },
     // The operator's decision about the model this consumer may reach.
-    inboundKeys: { coursia: { key: SCOPED_KEY, allowModels: [PINNED_ID] } },
+    inboundKeys: { coursia: { key: SCOPED_KEY, allowModels: [PINNED_ID, BARE_PIN, BARE_ROUTED_PIN] } },
   });
   for (const k of SANDBOX_ENV_KEYS) {
     savedEnv[k] = process.env[k];
@@ -409,6 +510,31 @@ beforeEach(() => {
   process.env.CLAUDISH_PROXY_KEY = FLEET_KEY;
   globalThis.fetch = (async (input: any, init: any) => {
     const url = typeof input === "string" ? input : String(input?.url ?? "");
+    if (url.startsWith(ANTHROPIC_ORIGIN)) {
+      // Hermetic by construction: no request in this file may reach the real
+      // API, and the model on the wire is what the native pins assert on. The
+      // body goes out plain below the compression floor; a gzipped one is read
+      // back through the encoding its own header declares (#909).
+      let sent: any = {};
+      try {
+        const hdrs: Record<string, string> = Object.fromEntries(
+          Object.entries((init?.headers ?? {}) as Record<string, string>).map(([k, v]) => [
+            k.toLowerCase(),
+            String(v),
+          ])
+        );
+        const text =
+          hdrs["content-encoding"] === "gzip"
+            ? gunzipSync(new Uint8Array(init.body as ArrayBuffer | Uint8Array)).toString("utf-8")
+            : String(init?.body ?? "");
+        sent = JSON.parse(text);
+      } catch {
+        /* a body that is not JSON records an empty model — the pin then fails by name */
+      }
+      const path = url.slice(ANTHROPIC_ORIGIN.length);
+      nativeCalls.push({ path, model: String(sent?.model ?? "") });
+      return anthropicJSON(path.endsWith("/count_tokens") ? { input_tokens: 42 } : NATIVE_MESSAGE);
+    }
     if (!url.startsWith(UPSTREAM_BASE)) return realFetch(input, init);
     const which = url.slice(UPSTREAM_BASE.length + 1, UPSTREAM_BASE.length + 3);
     calls[which] = (calls[which] ?? 0) + 1;
@@ -474,6 +600,33 @@ describe("a scoped inbound key's allowlisted explicit pin (#1427)", () => {
     expect(calls.pn).toBe(1);
     expect(calls.rl).toBe(0);
     expect(calls.st).toBe(0);
+  });
+
+  test("B1: a scoped key's bare role-shaped id is a pin, not a role-lane request (#1444)", async () => {
+    await spin(ARM_ENV);
+    const r = await postMessage({ key: SCOPED_KEY, model: BARE_ROUTED_PIN, session: "sess-bare" });
+    expect(r.status).toBe(200);
+    expect(calls.pn).toBe(1);
+    expect(calls.rl).toBe(0);
+    expect(calls.st).toBe(0);
+    expect(getSessionDwellPinForTests("haiku", "sess-bare")).toBeNull();
+    expect(messageText(await r.json())).not.toContain("[claudish]");
+    // The gate and the pin read the same raw form: a bare id that only
+    // resolves to the same endpoint through the routing map is NOT admitted.
+    const unlisted = await postMessage({ key: SCOPED_KEY, model: "pn-ep/claude-haiku-5-5" });
+    expect(unlisted.status).toBe(403);
+  });
+
+  test("B2: a bare pin's wall surfaces without walking the role's cascade", async () => {
+    await spin(WALL_ENV);
+    wallUpstream = true;
+    const r = await postMessage({ key: SCOPED_KEY, model: BARE_ROUTED_PIN, session: "sess-bare-wall" });
+    expect(r.status).toBe(429);
+    expect(calls.pn).toBe(1);
+    expect(calls.rl).toBe(0);
+    expect(calls.st).toBe(0);
+    expect(getActiveFailovers()).toEqual([]);
+    expect(getSessionDwellPinForTests("haiku", "sess-bare-wall")).toBeNull();
   });
 
   test("P2: the role's config-arm does not divert the pin", async () => {
@@ -667,5 +820,121 @@ describe("a scoped inbound key's allowlisted explicit pin (#1427)", () => {
     expect(calls.st).toBe(1);
     expect(getActiveFailovers().length).toBe(1);
     expect(fleet.stderr).toContain("[Failover] ARMED");
+  });
+});
+
+// ── #1444: the native lane — the model SENT is the one the allowlist names ──
+// Two sites can substitute a version on the Anthropic wire: the serving
+// path's native pin (handleWithCascade) and count_tokens' own. Each reads the
+// scoped mark through a PARAMETER. A call site that drops that parameter
+// keeps a correct predicate (every unit pin stays green) and still rewrites
+// the id on the wire — so the observation here is the wire itself: the model
+// api.anthropic.com receives. The role's NATIVE mapping is what makes the
+// rewrite possible at all (no `claude-*` role target, no pin), and the fleet
+// control shows it really happens whenever the mark is absent.
+//
+// The client authenticates twice, as a native request must on a proxy that
+// holds no Anthropic credential (#296): the scoped key on `x-api-key`, its
+// own credential on `authorization` (#305 strips the foreign sibling before
+// the wire). The fleet control carries the cluster key on `x-proxy-key` —
+// on `x-api-key` the native swap would delete both headers (shape A).
+
+describe("a scoped key's bare native id is sent as named — no role version on the wire (#1444)", () => {
+  const sentModels = (path: string): string[] =>
+    nativeCalls.filter((c) => c.path === path).map((c) => c.model);
+
+  test("N1: /v1/messages sends the pinned id to api.anthropic.com", async () => {
+    await spin(undefined, NATIVE_ROLE_MAP);
+    const r = await postMessage({
+      key: SCOPED_KEY,
+      auth: CLIENT_OAUTH,
+      model: BARE_PIN,
+      session: "sess-n1",
+    });
+    expect(r.status).toBe(200);
+    expect(sentModels("/v1/messages")).toEqual([BARE_PIN]);
+    expect(r.headers.get("x-claudish-served-model")).toBe(BARE_PIN);
+    expect(getSessionDwellPinForTests("haiku", "sess-n1")).toBeNull();
+    // Control: the same id WITHOUT the scoped mark takes the role's version.
+    const fleet = await postMessage({
+      proxyKey: FLEET_KEY,
+      auth: CLIENT_OAUTH,
+      model: BARE_PIN,
+      session: "sess-n1-fleet",
+    });
+    expect(fleet.status).toBe(200);
+    expect(sentModels("/v1/messages")).toEqual([BARE_PIN, "claude-haiku-4-5"]);
+    expect(fleet.headers.get("x-claudish-served-model")).toBe("claude-haiku-4-5");
+  });
+
+  test("N2: count_tokens sends the pinned id — the same model as the serving path", async () => {
+    await spin(undefined, NATIVE_ROLE_MAP);
+    const COUNT_PATH = "/v1/messages/count_tokens";
+    const counted = await postMessage({
+      key: SCOPED_KEY,
+      auth: CLIENT_OAUTH,
+      model: BARE_PIN,
+      session: "sess-n2",
+      path: COUNT_PATH,
+    });
+    expect(counted.status).toBe(200);
+    expect(((await counted.json()) as any).input_tokens).toBe(42);
+    expect(sentModels(COUNT_PATH)).toEqual([BARE_PIN]);
+    expect(getSessionDwellPinForTests("haiku", "sess-n2")).toBeNull();
+    // Control: without the scoped mark the count is asked for the role's version.
+    const fleetCounted = await postMessage({
+      proxyKey: FLEET_KEY,
+      auth: CLIENT_OAUTH,
+      model: BARE_PIN,
+      session: "sess-n2-fleet",
+      path: COUNT_PATH,
+    });
+    expect(fleetCounted.status).toBe(200);
+    expect(sentModels(COUNT_PATH)).toEqual([BARE_PIN, "claude-haiku-4-5"]);
+  });
+
+  // The other site that can hand a scoped pin another model: the
+  // CLAUDISH_NO_ANTHROPIC leak backstop reroutes every native target to
+  // modelMap.sonnet — for the FLEET, the thing that keeps an agent alive on a
+  // seat that never reaches api.anthropic.com. For a pin that reroute is the
+  // same substitution #1444 removes: the consumer would be answered by a model
+  // its allowlist does not name. The pin fails there instead (the #1427
+  // reading: served by the model it named, or fails there). The leak policy
+  // holds on both branches — neither ever reaches api.anthropic.com.
+
+  test("N3: on a CLAUDISH_NO_ANTHROPIC seat a bare native pin FAILS THERE — the leak backstop never reroutes it", async () => {
+    process.env.CLAUDISH_NO_ANTHROPIC = "1";
+    // The backstop's reroute target exists (modelMap.sonnet), and the role the
+    // keyword names has no mapping of its own — so the pin lands native.
+    await spin(undefined, { sonnet: "rl-ep@fake-role" });
+    const pinned = await captureConsoleLog(async () =>
+      postMessage({ key: SCOPED_KEY, auth: CLIENT_OAUTH, model: BARE_PIN, session: "sess-n3" })
+    );
+    expect(pinned.result.status).toBe(503);
+    const raw: any = await pinned.result.json();
+    expect(raw.error.message).toContain(BARE_PIN);
+    expect(raw.error.message).not.toContain("no budget model mapping");
+    // The real predicate, not a copied keyword list: this refusal must never
+    // arm a cascade.
+    expect(isQuotaExhaustion(pinned.result.status, JSON.stringify(raw))).toBe(false);
+    expect(pinned.out).toContain(
+      `NO_ANTHROPIC: refusing native '${BARE_PIN}' (a scoped key's pin is never handed to another model)`
+    );
+    expect(nativeCalls).toEqual([]); // never api.anthropic.com
+    expect(calls.rl).toBe(0); // and never the sonnet budget mapping
+    expect(calls.st).toBe(0);
+    expect(calls.pn).toBe(0);
+    expect(pinned.out).not.toContain("NO_ANTHROPIC: rerouting");
+    expect(getActiveFailovers()).toEqual([]);
+    expect(getSessionDwellPinForTests("haiku", "sess-n3")).toBeNull();
+    // Control: the same seat, a FLEET request for the same id IS rerouted —
+    // the backstop keeps its fleet role, and the pin above is not vacuous.
+    const fleet = await captureConsoleLog(async () =>
+      postMessage({ proxyKey: FLEET_KEY, auth: CLIENT_OAUTH, model: BARE_PIN, session: "sess-n3-fleet" })
+    );
+    expect(fleet.result.status).toBe(200);
+    expect(calls.rl).toBe(1);
+    expect(nativeCalls).toEqual([]);
+    expect(fleet.out).toContain("NO_ANTHROPIC: rerouting native 'claude-haiku-5-5'");
   });
 });
