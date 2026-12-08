@@ -225,9 +225,17 @@ export function createAnthropicPassthroughStream(
          * A frame that is already coherent is forwarded byte-for-byte.
          */
         const emitDataLine = (text: string, parsedType?: string) => {
-          const frame = coherenceEnabled
-            ? reconcileFrame(pendingEventLine, text)
-            : passthroughFrame(pendingEventLine, text);
+          // #1578 B — never under the OpenAI framing: the #772 repair SYNTHESISES
+          // an `event:` line in front of a chunk whose top-level `type` names an
+          // Anthropic frame (e.g. `{"type":"ping"}`), which is precisely the
+          // foreign line this framing branch exists to keep off that wire.
+          // Skipping it here makes "no event line under OpenAI framing" hold by
+          // construction, not by the hub translator's behaviour (review nit,
+          // pinned by the event-line test in relay.test.ts).
+          const frame =
+            coherenceEnabled && !openAiFraming
+              ? reconcileFrame(pendingEventLine, text)
+              : passthroughFrame(pendingEventLine, text);
           if (frame.changed) {
             log(
               `[AnthropicSSE] Frame coherence repair (${frame.reason}): event="${frame.eventName ?? "-"}" json_type="${frame.jsonType ?? "-"}" (model=${opts.modelName})`

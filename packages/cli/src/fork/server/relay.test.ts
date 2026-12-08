@@ -2860,6 +2860,76 @@ describe("forwardToUpstream — OpenAI wire framing (#1578 B)", () => {
     expect(out).not.toContain("message_stop");
     expect(out.trimEnd().endsWith("data: [DONE]")).toBe(true);
   }, 20_000);
+
+  // ── Review pins (po-2025, 08/12): one per guard a mutant walked through ──
+  // Each is red against its own mutant; the bench is in the PR #1582 thread.
+
+  it("an upstream stream that already ends with [DONE] reaches the client with EXACTLY one", async () => {
+    // Mutant: the upstream-`[DONE]` tracking dropped → the finalisation appends
+    // its own marker and the client reads two end-of-stream lines.
+    fetchImpl = async () => sseResponse(openaiChunkSse("ONE-ANSWER"));
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    const c = mockForwardContext({});
+    c.req.path = "/v1/chat/completions";
+    const out = await drainResponse(await forwardToUpstream(c, { model: "m" }, state));
+
+    expect(out.split("ONE-ANSWER").length - 1).toBe(1);
+    expect(out.split("data: [DONE]").length - 1).toBe(1);
+  });
+
+  it("an `event:` line never reaches an OpenAI client: every frame is a data line or a comment", async () => {
+    // An Anthropic-framed stream on the OpenAI route (older hub, provider
+    // quirk). Mutants: the event-line drop removed → the held `event:` line is
+    // flushed in front of its data line; the #772 coherence repair NOT skipped
+    // under this framing → an `event:` line is synthesised in front of a chunk
+    // whose top-level `type` names an Anthropic frame. Both halves, one pin.
+    const anthropicFramed =
+      'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_old","content":[]}}\n\n' +
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n' +
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OLD-HUB-FRAME"}}\n\n' +
+      'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n' +
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n';
+    fetchImpl = async () => sseResponse(anthropicFramed);
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    const c = mockForwardContext({});
+    c.req.path = "/v1/chat/completions";
+    const out = await drainResponse(await forwardToUpstream(c, { model: "m" }, state));
+
+    expect(out).not.toMatch(/^event: /m);
+    // The data lines themselves still go through: the guard removes the header,
+    // never the payload.
+    expect(out.split("OLD-HUB-FRAME").length - 1).toBe(1);
+    const lines = out.split("\n").filter((l) => l.trim() !== "");
+    expect(lines.length).toBeGreaterThan(0);
+    for (const line of lines) {
+      expect(line.startsWith("data: ") || line.startsWith(":")).toBe(true);
+    }
+    expect(out.split("data: [DONE]").length - 1).toBe(1);
+  });
+
+  it("a generic (non-policy) in-stream error chunk is forwarded verbatim, before the final [DONE]", async () => {
+    // Mutant: the generic branch's `emitDataLine(rawLine)` dropped → the error
+    // chunk is swallowed and the stream just ends, an unlabeled truncation.
+    const chunks = openaiChunkSse("BEFORE-ERROR");
+    const errLine = `data: ${JSON.stringify({ error: { type: "server_error", message: "BOOM-GENERIC" } })}`;
+    let calls = 0;
+    fetchImpl = async () => {
+      calls++;
+      return sseResponse(`${chunks.slice(0, chunks.indexOf("data: [DONE]"))}${errLine}\n\n`);
+    };
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    const c = mockForwardContext({});
+    c.req.path = "/v1/chat/completions";
+    const out = await drainResponse(await forwardToUpstream(c, { model: "m" }, state));
+
+    expect(calls).toBe(1); // a generic error is never retried (only a policy refusal is)
+    expect(out.split("BEFORE-ERROR").length - 1).toBe(1);
+    expect(out).toContain(errLine);
+    expect(out.indexOf(errLine)).toBeLessThan(out.indexOf("data: [DONE]"));
+    expect(out.split("data: [DONE]").length - 1).toBe(1);
+    expect(out).not.toContain("message_stop");
+    expect(out).not.toContain("message_delta");
+  });
 });
 
 // ── #229 review: the relay must not be where the hub's notice header dies ────
