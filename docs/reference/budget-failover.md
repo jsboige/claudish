@@ -317,6 +317,13 @@ recovered silently.
    `onNominalSuccess` seeds a `recovering` state (`RECOVERY_CONDENSATIONS=3`) carrying the step it WAS
    serving. Re-arming a role clears stale recovery — we are back in failover, and a stale recovery
    notice would mislead. Config-arms do not self-probe, so their recovery is the operator lifting them.
+   **The budget is shared, so a channel with no session never spends it** (#1578 A for the streamed
+   header, #1588 for the non-streamed one): the `RECOVERY_CONDENSATIONS` units belong to the
+   `role|bucket`, for every session. On `/v1/chat/completions` an anonymous consumer sends no
+   `metadata.user_id`, so nothing dedups it — `anonymousHeaderNoticeText` answers it only for an
+   ACTIVE diversion or a machine-nominal stand-in, and a stand-in's text is built with
+   `skipRecovery: true`. A recovery is announced to a session, never to a header. Pins: the
+   `#1578 A` and `#1588` blocks of `handlers/shared/failover-stream-notice.test.ts`.
 
 The three compose: one stream notice at the moment of failover (per resolved step), then one at each
 condensation for the rest of the window, then recovery notices when nominal returns.

@@ -249,12 +249,22 @@ export function carryNoticeHeader(from: Response, to: Response): Response {
  * same three stand-in streams spent the budget again. So the stand-in's text is
  * built with the recovery entries left out AND left untouched: an anonymous
  * stream announces the substitution that serves it, never a recovery.
+ *
+ * #1588: the same rule for the NON-streamed anonymous response. That branch
+ * (`if (!policy.inContent)` below) called `buildFailoverNotice` with no gate at
+ * all, so an anonymous `stream: false` response announced the recovery AND spent
+ * one unit each — measured on the unmodified branch: five of them deleted the
+ * recovery entry and a named session that had not been told yet got null. One
+ * builder for both anonymous header channels; a WALK record keeps precedence
+ * (#1515: it writes no arm, so neither gate below would open for it).
  */
-function anonymousStreamNoticeText(
+function anonymousHeaderNoticeText(
   role: FailoverRole,
   nominalBucket: string | undefined,
   served?: ServedStepRecord
 ): string | null {
+  const walk = walkNoticeTextForAnonymous(role, served);
+  if (walk) return walk;
   const standIn = served && served.role === role && served.machineNominal ? served : undefined;
   if (!isFailoverActive(role, nominalBucket) && !standIn) return null;
   if (standIn) return buildFailoverNotice(role, nominalBucket, standIn, { skipRecovery: true });
@@ -314,8 +324,7 @@ export async function applyFailoverNotices(
     const text =
       consumeStreamNotice(role, sessionKey, nominalBucket, served) ??
       (sessionKey === null && !policy.inContent
-        ? (walkNoticeTextForAnonymous(role, served) ??
-          anonymousStreamNoticeText(role, nominalBucket, served))
+        ? anonymousHeaderNoticeText(role, nominalBucket, served)
         : null);
     if (!text) return response;
     if (!policy.inContent) {
@@ -344,7 +353,14 @@ export async function applyFailoverNotices(
     // content path — only the channel differs. #1515: a walk-served record
     // yields the walk's own text there (no side effect, no dedup — the
     // non-streamed header has never carried one).
-    const text = buildFailoverNotice(role, nominalBucket, served);
+    // #1588: that decrement is for a SESSION's notice. Without a session nothing
+    // dedups this channel, so an anonymous response takes the streamed rule
+    // (anonymousHeaderNoticeText): a recovery is never announced nor spent here;
+    // a named session keeps the behaviour above.
+    const text =
+      sessionKey === null
+        ? anonymousHeaderNoticeText(role, nominalBucket, served)
+        : buildFailoverNotice(role, nominalBucket, served);
     if (text) return responseWithNoticeHeader(response, text);
     return response;
   }

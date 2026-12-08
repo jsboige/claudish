@@ -13,6 +13,7 @@ import {
   consumeStreamNotice,
   initFailover,
   armFailover,
+  buildFailoverNotice,
   isFailoverActive,
   onNominalSuccess,
   isRecovering,
@@ -673,5 +674,136 @@ describe("#1578 A — anonymous OpenAI-ingress streams leave a recovery intact",
 
     expect(isRecovering("opus")).toBe(true);
     expect(consumeStreamNotice("opus", "sess-A")).toContain("back on the nominal Opus");
+  });
+});
+
+// ─── #1588: the anonymous NON-streamed header spends no shared budget either ───
+//
+// #1579 gated the anonymous STREAMED header (the block above). The non-streamed
+// branch of the same ingress — `if (!policy.inContent)` after the streaming one —
+// kept calling `buildFailoverNotice` with no gate at all, so an anonymous
+// `stream: false` response spent one unit of the shared recovery budget each:
+// same leak, other branch. Read in the code by the #1579 review, not measured on
+// the wire; reproduced here on the unmodified branch before the fix.
+describe("#1588 — anonymous OpenAI-ingress NON-streamed responses leave a recovery intact", () => {
+  const OPUS_CASCADE = {
+    CLAUDISH_FAILOVER_OPUS: "qwen-token-plan@qwen3.8-max>gc@glm-5.2>deepseek@deepseek-payg",
+    CLAUDISH_FAILOVER_OPUS_LABEL: "Qwen 3.8 Max>GLM-5.2>DeepSeek PAYG",
+    CLAUDISH_FAILOVER_OPUS_DIRECTION: "degraded>degraded>improved",
+    CLAUDISH_FAILOVER_AUTO: "1",
+  } as NodeJS.ProcessEnv;
+  const STAND_IN: ServedStepRecord = {
+    role: "opus",
+    step: { target: "gpt-6-astra", label: "Astra", direction: "lateral" },
+    stepIndex: -1,
+    machineNominal: { target: "gc@glm-5.2", label: "GLM-5.2" },
+  };
+  const MESSAGE = { id: "msg_ns", content: [{ type: "text", text: "answer" }] };
+  const realNow = Date.now;
+  afterEach(() => {
+    Date.now = realNow;
+    resetFailoverForTests();
+  });
+  const json = (): Response =>
+    new Response(JSON.stringify(MESSAGE), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  const oai = { inContent: false };
+
+  /** Armed on a wall at `t0`, nominal answers 11 min later: the role RECOVERS
+   * (wall TTL elapsed + a nominal success) with the full budget of
+   * RECOVERY_CONDENSATIONS (3) notices. */
+  function armThenRecover(): void {
+    let clock = 1_000_000;
+    Date.now = () => clock;
+    resetFailoverForTests();
+    initFailover(OPUS_CASCADE);
+    armFailover("opus", "weekly wall");
+    clock += 11 * 60 * 1000;
+    isFailoverActive("opus");
+    onNominalSuccess("opus");
+    expect(isRecovering("opus")).toBe(true);
+  }
+
+  /** Spend the recovery budget through the builder itself and count how many
+   * notices it still holds — the only reading of `remaining` a test has. */
+  function recoveryNoticesLeft(): number {
+    let n = 0;
+    for (let i = 0; i < 10; i++) {
+      if (buildFailoverNotice("opus")?.includes("back on the nominal Opus")) n++;
+      else break;
+    }
+    return n;
+  }
+
+  test("N anonymous non-streamed responses during a recovery neither spend the budget nor starve a named session", async () => {
+    armThenRecover();
+
+    for (let i = 0; i < 5; i++) {
+      const r = await applyFailoverNotices(json(), "opus", null, false, oai);
+      // Nothing is substituted for this response — the nominal is back and it
+      // serves — so the header channel has nothing to announce.
+      expect(r.headers.get(NOTICE_HEADER)).toBeNull();
+      expect(await r.json()).toEqual(MESSAGE);
+    }
+
+    // The recovery entry survives …
+    expect(isRecovering("opus")).toBe(true);
+    // … with its budget WHOLE: three notices, the fourth finds the entry gone.
+    expect(recoveryNoticesLeft()).toBe(3);
+    expect(isRecovering("opus")).toBe(false);
+  });
+
+  test("a named session that has not been told yet still gets its recovery note after N anonymous non-streamed responses", async () => {
+    armThenRecover();
+    for (let i = 0; i < 5; i++) {
+      await (await applyFailoverNotices(json(), "opus", null, false, oai)).text();
+    }
+    expect(consumeStreamNotice("opus", "sess-A")).toContain("back on the nominal Opus");
+  });
+
+  test("a stand-in-served non-streamed response leaves the recovery entries untouched while its header still names the substitution", async () => {
+    armThenRecover();
+
+    for (let i = 0; i < 5; i++) {
+      const r = await applyFailoverNotices(json(), "opus", null, false, oai, undefined, STAND_IN);
+      const text = noticeFromHeaderValue(r.headers.get(NOTICE_HEADER)!);
+      expect(text).toContain("**Astra** (`gpt-6-astra`)");
+      expect(text).toContain("the fleet `opus` nominal");
+      expect(text).not.toContain("back on the nominal");
+      expect(await r.json()).toEqual(MESSAGE);
+    }
+
+    expect(isRecovering("opus")).toBe(true);
+    expect(recoveryNoticesLeft()).toBe(3);
+  });
+
+  // ── The gate must not close what it does not own ──
+
+  test("a NAMED session on the non-streamed header keeps today's recovery note", async () => {
+    armThenRecover();
+    const r = await applyFailoverNotices(json(), "opus", "sess-N", false, oai);
+    const text = noticeFromHeaderValue(r.headers.get(NOTICE_HEADER)!);
+    expect(text).toContain("back on the nominal Opus");
+    expect(await r.json()).toEqual(MESSAGE);
+    // One unit for the named response, as before.
+    expect(recoveryNoticesLeft()).toBe(2);
+  });
+
+  test("an ACTIVE diversion is still announced to an anonymous non-streamed consumer", async () => {
+    const clock = 1_000_000;
+    Date.now = () => clock;
+    resetFailoverForTests();
+    initFailover(OPUS_CASCADE);
+    armFailover("opus", "weekly wall");
+    expect(isFailoverActive("opus")).toBe(true);
+
+    const r = await applyFailoverNotices(json(), "opus", null, false, oai);
+    const text = noticeFromHeaderValue(r.headers.get(NOTICE_HEADER)!);
+    expect(text).toContain("Failover model active");
+    expect(await r.json()).toEqual(MESSAGE);
+    // An arm spends nothing: there is no recovery entry to debit.
+    expect(isRecovering("opus")).toBe(false);
   });
 });
