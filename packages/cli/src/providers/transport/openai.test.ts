@@ -874,3 +874,52 @@ describe("OpenAIProviderTransport holds the concurrency slot for the response bo
     }
   }, 5000);
 });
+
+/**
+ * #1568 — `gateRequest` is the concurrency gate ALONE.
+ *
+ * A mid-turn re-issue needs the slot and must not re-enter this transport's
+ * 429 ladder: the handler runs a patient spread of its own, and two ladders
+ * compound into an unbounded wait. These two pins hold both halves — no
+ * ladder, same lease.
+ */
+describe("OpenAIProviderTransport gateRequest (#1568)", () => {
+  test("does not climb the 429 ladder — one fetch, the 429 returned as-is", async () => {
+    const transport = new OpenAIProviderTransport(mockProvider, "minimax-m2.5-free", "test-key");
+    let callCount = 0;
+
+    const response = await transport.gateRequest!(() => {
+      callCount++;
+      return Promise.resolve(new Response('{"error":"rate limited"}', { status: 429 }));
+    });
+
+    expect(response.status).toBe(429);
+    // enqueueRequest would have climbed its 5-rung ladder here.
+    expect(callCount).toBe(1);
+  });
+
+  test("takes the same body lease: a cap of 1 serialises two gate admissions", async () => {
+    const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key", 1);
+    const first = await transport.gateRequest!(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start() {
+              /* open, never closed here: the slot must stay held */
+            },
+          }),
+          { status: 200 }
+        )
+    );
+    let secondStarted = false;
+    const second = transport.gateRequest!(async () => {
+      secondStarted = true;
+      return new Response('{"ok":true}', { status: 200 });
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(secondStarted).toBe(false); // the first body is open and unread
+
+    await first.body!.cancel(); // the consumer walked away: the slot frees
+    expect((await drained(second)).status).toBe(200);
+  }, 5000);
+});
