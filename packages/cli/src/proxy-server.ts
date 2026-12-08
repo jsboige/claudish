@@ -88,7 +88,7 @@ import { getRuntimeProviders, getDeclaredContextLimit } from "./providers/runtim
 import { loadConfig } from "./profile-config.js";
 import { createStreamTracker, stallThresholdMs } from "./fork/server/stream-registry";
 import { registerForkExtensions, resolveInboundKeys, stripBillingHeaderFromBody, logRequest, createHostnameConfig } from "./fork/index.js";
-import { inboundModelPinFor } from "./handlers/shared/inbound-keys.js";
+import { inboundModelPinFor, logBareRoleIdReadings } from "./handlers/shared/inbound-keys.js";
 import { collectRoutedBareNames } from "./fork/middleware/proxy-auth.js";
 import { forwardToUpstream, readRequestBody, relayHealthFields, requestLoopedBack, HOPS_HEADER, type RelayState } from "./fork/server/relay.js";
 import { getInstanceId } from "./instance-id.js";
@@ -706,6 +706,11 @@ export async function createProxyServer(
   // proxy lifetime (bind-mounted config.json, picked up at restart/recreate).
   // Invalid entries were already warned+skipped inside the resolver.
   const inboundKeys = resolveInboundKeys(loadedConfig, proxyKeys);
+  // #1444 (option 3): name, once per proxy lifetime, each scoped allowlist that
+  // holds a bare id carrying a role keyword — served by modelMap[role] when the
+  // role is mapped here, as named on the native lane when it is not. Logged
+  // HERE because this is the one site holding both the entries and `modelMap`.
+  logBareRoleIdReadings(inboundKeys, modelMap);
 
   // #410 — bare names that resolve to a non-native route; keeps them off the
   // Anthropic pass-through exemption in the auth middleware.

@@ -669,3 +669,57 @@ describe("a scoped inbound key's allowlisted explicit pin (#1427)", () => {
     expect(fleet.stderr).toContain("[Failover] ARMED");
   });
 });
+
+// ─── #1444 option 3: the bare-role-id reading is named at startup, where modelMap lives ───
+//
+// The feature's only observable effect is one stderr line per scoped allowlist
+// that holds a bare id carrying a role keyword. The pure builder is pinned in
+// inbound-keys.test.ts; THESE pins watch the real emission site
+// (`createProxyServer`, right after `resolveInboundKeys`) — the one place that
+// holds both the entries and `modelMap`, which decides the reading:
+//   mapped   → the request takes the role lane; the line names its target;
+//   unmapped → the bare id is served as named by NativeHandler (#296).
+// Coordinator review 08/12: the first cut said "served by modelMap[role]" in
+// both cases, which named the opposite reading on a node that maps no such
+// role (this seat's own profile maps no `fable`).
+describe("a bare role id in a scoped allowlist is named at startup (#1444 option 3)", () => {
+  const readingLines = (stderr: string): string[] =>
+    stderr.split(String.fromCharCode(10)).filter((l) => l.includes("allowlists bare role id"));
+
+  test("S1: MAPPED role — the line names the role mapping and the target this node serves", async () => {
+    writeConfig({
+      inboundKeys: { rsm: { key: SCOPED_KEY, allowModels: ["claude-haiku-4-5-20251001"] } },
+    });
+    const { stderr } = await captureStderr(() => spin());
+
+    const lines = readingLines(stderr);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("key 'rsm'");
+    expect(lines[0]).toContain("bare role id 'claude-haiku-4-5-20251001'");
+    expect(lines[0]).toContain("served by modelMap[haiku] (rl-ep@fake-role)");
+  });
+
+  test("S2: UNMAPPED role — the line states the native reading, not a mapping that does not exist", async () => {
+    writeConfig({
+      inboundKeys: { rsm: { key: SCOPED_KEY, allowModels: ["claude-fable-5-2"] } },
+    });
+    // ROLE_MODEL_MAP maps haiku only: `fable` is unset on this node.
+    const { stderr } = await captureStderr(() => spin());
+
+    const lines = readingLines(stderr);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("modelMap[fable] is unset on this node");
+    expect(lines[0]).toContain("served as named");
+    expect(lines[0]).toContain("native lane");
+    expect(lines[0]).not.toContain("served by modelMap[fable]");
+  });
+
+  test("S3: no bare role id anywhere — the startup is silent about it (the inert path stays inert)", async () => {
+    writeConfig({
+      inboundKeys: { rsm: { key: SCOPED_KEY, allowModels: ["or@claude-haiku-5-5"] } },
+    });
+    const { stderr } = await captureStderr(() => spin());
+
+    expect(readingLines(stderr)).toEqual([]);
+  });
+});
