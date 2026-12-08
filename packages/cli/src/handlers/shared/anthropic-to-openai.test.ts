@@ -3,6 +3,7 @@ import {
   anthropicMessageToChatCompletion,
   createOpenAIChatStreamFromAnthropic,
 } from "./anthropic-to-openai.js";
+import { collectAnthropicSseToMessage } from "./collect-sse-message.js";
 
 /** Build a Response carrying an Anthropic SSE byte stream from a string. */
 function sseResponse(sse: string): Response {
@@ -44,6 +45,38 @@ async function drainOpenAIStream(resp: Response): Promise<{ chunks: any[]; done:
   }
   return { chunks, done: sawDone, raw: text };
 }
+
+/**
+ * Trimmed from hub capture `resp-1-r68954-2026-12-07T23-10-12-478Z-anthropic-k3.1-pro.sse`
+ * (archive `captures-2026-12-07.7z`, 2026-12-07): event order and both usage frames verbatim,
+ * the thinking deltas shortened to their first, the signature_delta dropped. A 323-token
+ * prompt that the provider moved from "uncached" to "cache read" between the two frames —
+ * the shape that reached an OpenAI client as `prompt_tokens: 0` (#1578 C).
+ */
+const FULLY_CACHED_KIMI_SSE = [
+  "event: ping",
+  'data: {"type":"ping"}',
+  "",
+  "event:message_start",
+  'data: {"type":"message_start","message":{"id":"msg_SW55DUgAHhFx2pv3yLBFbedY","type":"message","role":"assistant","content":[],"model":"k3.1-pro","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":323,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0,"service_tier":"standard","inference_geo":"not_available"}}}',
+  "",
+  "event:content_block_start",
+  'data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}',
+  "",
+  "event:content_block_delta",
+  'data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"I"}}',
+  "",
+  "event:content_block_stop",
+  'data: {"type":"content_block_stop","index":0}',
+  "",
+  "event:message_delta",
+  'data: {"type":"message_delta","delta":{"stop_reason":"max_tokens","stop_sequence":null},"usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":323,"output_tokens":100,"output_tokens_details":{"thinking_tokens":84}}}',
+  "",
+  "event:message_stop",
+  'data: {"type":"message_stop"}',
+  "",
+  "",
+].join("\n");
 
 // ── Non-streaming: message → chat.completion ────────────────────────────────
 
@@ -107,11 +140,70 @@ describe("anthropicMessageToChatCompletion", () => {
     expect(cc.choices[0].finish_reason).toBe("stop");
     expect(cc.usage.total_tokens).toBe(0);
   });
+
+  // ── #1578 C: prompt_tokens is the WHOLE prompt, cache counters included ──
+  // Usage blocks are read verbatim from the hub's response captures of 2026-12-07
+  // (archive captures-2026-12-07.7z, parser=anthropic, model=k3.1-pro).
+
+  test("a turn served entirely from cache reports its prompt, not prompt_tokens: 0 (#1578 C)", () => {
+    // resp-1-r68954-2026-12-07T23-10-12-478Z-anthropic-k3.1-pro.sse, terminal message_delta.
+    const cc = anthropicMessageToChatCompletion({
+      id: "msg_SW55DUgAHhFx2pv3yLBFbedY",
+      model: "k3.1-pro",
+      stop_reason: "max_tokens",
+      content: [{ type: "thinking", thinking: "I" }],
+      usage: {
+        input_tokens: 0,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 323,
+        output_tokens: 100,
+      },
+    });
+    expect(cc.choices[0].finish_reason).toBe("length");
+    expect(cc.usage).toEqual({ prompt_tokens: 323, completion_tokens: 100, total_tokens: 423 });
+  });
+
+  test("an uncached remainder and its cache counters add back to the whole prompt (#1578 C)", () => {
+    // resp-1-r71545-2026-12-07T23-43-50-537Z-anthropic-k3.1-pro.sse, terminal message_delta.
+    const mix = anthropicMessageToChatCompletion({
+      id: "msg_1x2Mw2Xz7HeQRii9bBVpV1Ar",
+      model: "k3.1-pro",
+      stop_reason: "tool_use",
+      content: [],
+      usage: {
+        input_tokens: 716,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 45729,
+        output_tokens: 237,
+      },
+    });
+    expect(mix.usage).toEqual({ prompt_tokens: 46445, completion_tokens: 237, total_tokens: 46682 });
+    // The native lane's shape: a turn that also WROTE to the cache.
+    const creating = anthropicMessageToChatCompletion({
+      id: "m",
+      model: "m",
+      content: [],
+      usage: { input_tokens: 3, cache_creation_input_tokens: 1000, cache_read_input_tokens: 2000, output_tokens: 5 },
+    });
+    expect(creating.usage).toEqual({ prompt_tokens: 3003, completion_tokens: 5, total_tokens: 3008 });
+  });
+
+  test("stream:false through the production collector: same prompt, same total (#1578 C)", async () => {
+    // The route's non-streaming path is collector → translator (proxy-server.ts, /v1/chat/completions).
+    const message = await collectAnthropicSseToMessage(sseResponse(FULLY_CACHED_KIMI_SSE), "k3.1-pro");
+    expect(message.stop_reason).toBe("max_tokens");
+    expect(message.usage).toMatchObject({ input_tokens: 0, cache_read_input_tokens: 323 });
+    const cc = anthropicMessageToChatCompletion(message, "k3.1-pro");
+    expect(cc.choices[0].finish_reason).toBe("length");
+    expect(cc.usage).toEqual({ prompt_tokens: 323, completion_tokens: 100, total_tokens: 423 });
+  });
 });
 
 // ── Streaming: Anthropic SSE → OpenAI chunk SSE ─────────────────────────────
 
 describe("createOpenAIChatStreamFromAnthropic", () => {
+  // #1578 C: the fixture FULLY_CACHED_KIMI_SSE sits at module scope — the non-streaming
+  // suite replays it through the production collector.
   const TEXT_SSE = [
     'event: message_start',
     'data: {"type":"message_start","message":{"id":"msg_42","model":"glm-5.2","usage":{"input_tokens":7,"output_tokens":0}}}',
@@ -148,6 +240,37 @@ describe("createOpenAIChatStreamFromAnthropic", () => {
     expect(terminal.choices[0].finish_reason).toBe("stop");
     expect(terminal.model).toBe("glm-5.2");
     expect(terminal.usage).toEqual({ prompt_tokens: 7, completion_tokens: 2, total_tokens: 9 });
+  });
+
+  test("a stream served entirely from cache ends with prompt_tokens = its prompt, not 0 (#1578 C)", async () => {
+    const out = await drainOpenAIStream(
+      createOpenAIChatStreamFromAnthropic(sseResponse(FULLY_CACHED_KIMI_SSE), "k3.1-pro")
+    );
+    expect(out.done).toBe(true);
+    const terminal = out.chunks[out.chunks.length - 1];
+    expect(terminal.choices[0].finish_reason).toBe("length");
+    expect(terminal.usage).toEqual({ prompt_tokens: 323, completion_tokens: 100, total_tokens: 423 });
+  });
+
+  test("a message_delta carrying only output_tokens keeps the start frame's input counters (#1578 C)", async () => {
+    const sse = [
+      "event: message_start",
+      'data: {"type":"message_start","message":{"id":"m","model":"k3.1-pro","usage":{"input_tokens":716,"cache_creation_input_tokens":0,"cache_read_input_tokens":45729,"output_tokens":0}}}',
+      "",
+      "event: message_delta",
+      'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":237}}',
+      "",
+      "event: message_stop",
+      'data: {"type":"message_stop"}',
+      "",
+      "",
+    ].join("\n");
+    const out = await drainOpenAIStream(createOpenAIChatStreamFromAnthropic(sseResponse(sse)));
+    expect(out.chunks[out.chunks.length - 1].usage).toEqual({
+      prompt_tokens: 46445,
+      completion_tokens: 237,
+      total_tokens: 46682,
+    });
   });
 
   const TOOL_SSE = [
