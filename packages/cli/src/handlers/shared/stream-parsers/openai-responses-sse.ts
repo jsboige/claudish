@@ -17,7 +17,7 @@ import { wrapAnthropicError } from "../anthropic-error.js";
 import { requestNumberFor } from "../../../fork/middleware/request-logger.js";
 import { overflowReportedTokens, overflowReportFloor } from "../overflow-report-floor.js";
 import { createResponseCapture } from "../response-capture.js";
-import { ttftMarkerLine } from "../traffic-markers.js";
+import { responsesReasoningMarkerLine, ttftMarkerLine } from "../traffic-markers.js";
 import { isPolicyRefusal, logPolicyRefusal } from "./policy-refusal.js";
 import { sseDataPayload } from "./sse-line.js";
 import { toAnthropicUsage } from "./usage-cache-split.js";
@@ -159,6 +159,77 @@ export function createResponsesStreamHandler(
   // from the capture, at CLOSE — the one position that also fires on a hung
   // stream, where the old completion-only marker never did.
   const cap = createResponseCapture("responses", opts.modelName, true, reqN);
+  // #1208: what the RAW Responses wire offered as reasoning — counted HERE, where
+  // the upstream events still exist. A resp-*.sse capture cannot answer it: the
+  // file holds this parser's OUTPUT (Anthropic frames), which never carry a
+  // reasoning item, so "0 captures hold encrypted_content" says nothing about
+  // the backend (that reading was published on 2026-12-06 and retracted on the
+  // issue on 08/12). `items` = reasoning items observed (deduped by id when the
+  // wire states one — the terminal response.output repeats them), `encrypted` =
+  // how many carried a NON-EMPTY encrypted_content, `encChars` = their total
+  // length, `summary` = reasoning_summary deltas seen.
+  const reasoning: {
+    itemIds: Set<string>;
+    items: number;
+    encrypted: number;
+    encChars: number;
+    summary: number;
+    emitted: boolean;
+  } = {
+    itemIds: new Set<string>(),
+    items: 0,
+    encrypted: 0,
+    encChars: 0,
+    summary: 0,
+    emitted: false,
+  };
+  const tallyReasoningItem = (item: Record<string, unknown> | undefined): void => {
+    if (!item || item.type !== "reasoning") return;
+    if (typeof item.id === "string" && item.id) {
+      if (reasoning.itemIds.has(item.id)) return;
+      reasoning.itemIds.add(item.id);
+    }
+    reasoning.items++;
+    const enc = item.encrypted_content;
+    if (typeof enc === "string" && enc.length > 0) {
+      reasoning.encrypted++;
+      reasoning.encChars += enc.length;
+    }
+  };
+  // A transparent retry replaces the upstream attempt: the numbers must describe
+  // the attempt that SERVED this stream, not the one that died before it.
+  const resetReasoningTally = (): void => {
+    reasoning.itemIds.clear();
+    reasoning.items = 0;
+    reasoning.encrypted = 0;
+    reasoning.encChars = 0;
+    reasoning.summary = 0;
+  };
+  const emitReasoningMarker = (): void => {
+    if (reasoning.emitted) return;
+    reasoning.emitted = true;
+    try {
+      process.stdout.write(
+        responsesReasoningMarkerLine(
+          opts.modelName,
+          reqN,
+          reasoning.items,
+          reasoning.encrypted,
+          reasoning.encChars,
+          reasoning.summary
+        )
+      );
+    } catch {
+      // A diagnostic line never finalizes (or fails) a stream.
+    }
+  };
+  // Every close path already goes through the capture's done() — normal,
+  // api-error, interrupted, client-cancel — so the tally rides that hook and is
+  // emitted exactly once per stream.
+  const closeCapture = (extra?: Record<string, unknown>): void => {
+    cap.done(extra);
+    emitReasoningMarker();
+  };
   // Populated on a context-overflow refusal so the capture file carries the same
   // reported/synthetic counts the live marker prints.
   let overflowInfo: Record<string, unknown> | undefined;
@@ -342,7 +413,7 @@ export function createResponsesStreamHandler(
 
         isClosed = true;
         if (opts.onTokenUpdate) opts.onTokenUpdate(inputTokens, outputTokens);
-        cap.done({
+        closeCapture({
           closed: true,
           stop_reason: "interrupted",
           path: "interrupted",
@@ -400,6 +471,7 @@ export function createResponsesStreamHandler(
         reader = retryResp.body.getReader();
         buffer = "";
         decoder = new TextDecoder();
+        resetReasoningTally();
         return true;
       };
 
@@ -559,6 +631,7 @@ export function createResponsesStreamHandler(
                   // full string.
                 }
               } else if (event.type === "response.reasoning_summary_text.delta") {
+                reasoning.summary++;
                 if (textBlockIndex === null) {
                   textBlockIndex = nextBlockIndex++;
                   send("content_block_start", {
@@ -644,6 +717,7 @@ export function createResponsesStreamHandler(
                   );
                 }
               } else if (event.type === "response.output_item.done") {
+                tallyReasoningItem(event.item);
                 if (event.item?.type === "function_call") {
                   const fnCall = resolveFunctionCall({
                     callId: event.item.call_id,
@@ -717,6 +791,7 @@ export function createResponsesStreamHandler(
                 const completedOutput = event.response?.output ?? event.output;
                 if (Array.isArray(completedOutput)) {
                   for (const item of completedOutput) {
+                    tallyReasoningItem(item);
                     if (item?.type !== "function_call") continue;
                     const fnCall = resolveFunctionCall({
                       callId: item.call_id,
@@ -868,7 +943,7 @@ export function createResponsesStreamHandler(
                   pingInterval = null;
                 }
                 if (opts.onTokenUpdate) opts.onTokenUpdate(inputTokens, outputTokens);
-                cap.done({
+                closeCapture({
                   closed: true,
                   stop_reason: "end_turn",
                   path: "api-error",
@@ -918,7 +993,7 @@ export function createResponsesStreamHandler(
 
         isClosed = true;
         if (opts.onTokenUpdate) opts.onTokenUpdate(inputTokens, outputTokens);
-        cap.done({
+        closeCapture({
           closed: true,
           stop_reason: stopReason,
           path: "normal",
@@ -936,7 +1011,7 @@ export function createResponsesStreamHandler(
     // missing from it — and the ping interval is cleared here, which it was not
     // before (it kept firing for the life of the process).
     cancel() {
-      cap.done({ closed: false, stop_reason: "client-cancel", path: "cancel" });
+      closeCapture({ closed: false, stop_reason: "client-cancel", path: "cancel" });
       isClosed = true;
       if (pingInterval) {
         clearInterval(pingInterval);

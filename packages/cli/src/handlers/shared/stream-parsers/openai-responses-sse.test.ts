@@ -1504,3 +1504,257 @@ describe("#1039 — multi-call: every tool_use block reaches the client with com
     expect(lines.some((l) => l.includes("ARG-DONE-MISMATCH"))).toBe(false);
   });
 });
+
+describe("#1208 — the reasoning tally reads the RAW wire, exactly once per stream", () => {
+  // A resp-*.sse capture holds this parser's OUTPUT, so it can never answer
+  // "did the provider send encrypted reasoning?". These pins hold the tally that
+  // can: measured on the upstream events, printed at close, invisible to the
+  // client. They also hold the line OUT of traffic-live's /\[resp\]/ count.
+  const REASONING_RE =
+    /^ {2}\[ResponsesSSE\] REASONING model=(\S+) reqN=(\d+) items=(\d+) encrypted=(\d+) encChars=(\d+) summary=(\d+)$/;
+
+  const markers = (lines: string[]) => lines.filter((l) => l.includes("] REASONING "));
+  function numericFields(lines: string[]) {
+    const found = markers(lines);
+    expect(found.length, `exactly one REASONING line, got: ${JSON.stringify(found)}`).toBe(1);
+    const m = REASONING_RE.exec(found[0].trimEnd());
+    expect(m, `line must match the contract: "${found[0]}"`).not.toBeNull();
+    return { model: m![1], reqN: m![2], items: m![3], encrypted: m![4], encChars: m![5], summary: m![6] };
+  }
+
+  test("a reasoning item carrying encrypted_content is counted (length too) and never reaches the client", async () => {
+    const base = [
+      { type: "response.output_text.delta", delta: "ok" },
+      { type: "response.completed", response: { usage: { input_tokens: 3, output_tokens: 1 } } },
+    ];
+    const withReasoning = [
+      {
+        type: "response.output_item.done",
+        item: { type: "reasoning", id: "rs_1", encrypted_content: "BLOB123" },
+      },
+      ...base,
+    ];
+    const a = await runStream(withReasoning);
+    const b = await runStream(base);
+    const f = numericFields(a.lines);
+    expect([f.model, f.items, f.encrypted, f.encChars, f.summary]).toEqual([
+      "gpt-5.6-sol",
+      "1",
+      "1",
+      "7",
+      "0",
+    ]);
+    // The tally READS: the client-visible stream is byte-identical with and
+    // without the reasoning item (message ids differ, so compare the frames).
+    const norm = (out: string) => out.replace(/msg_[a-z0-9]+/g, "msg_X");
+    expect(norm(a.output)).toBe(norm(b.output));
+    expect(a.output).not.toContain("BLOB123");
+    expect(a.output).not.toContain("encrypted_content");
+  });
+
+  test("a reasoning item WITHOUT the field counts as an item and zero encrypted", async () => {
+    const { lines } = await runStream([
+      { type: "response.output_item.done", item: { type: "reasoning", id: "rs_2", summary: [] } },
+      { type: "response.output_text.delta", delta: "ok" },
+      { type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 1 } } },
+    ]);
+    const f = numericFields(lines);
+    expect([f.items, f.encrypted, f.encChars]).toEqual(["1", "0", "0"]);
+  });
+
+  test("an empty encrypted_content is not a field — encrypted stays 0", async () => {
+    const { lines } = await runStream([
+      {
+        type: "response.output_item.done",
+        item: { type: "reasoning", id: "rs_3", encrypted_content: "" },
+      },
+      { type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 1 } } },
+    ]);
+    const f = numericFields(lines);
+    expect([f.items, f.encrypted]).toEqual(["1", "0"]);
+  });
+
+  test("the same item on output_item.done AND in response.output is counted once", async () => {
+    const item = { type: "reasoning", id: "rs_4", encrypted_content: "XYZ" };
+    const { lines } = await runStream([
+      { type: "response.output_item.done", item },
+      {
+        type: "response.completed",
+        response: { output: [item], usage: { input_tokens: 1, output_tokens: 1 } },
+      },
+    ]);
+    const f = numericFields(lines);
+    expect([f.items, f.encrypted, f.encChars]).toEqual(["1", "1", "3"]);
+  });
+
+  test("reasoning_summary deltas are counted, and the zero case still prints", async () => {
+    const withSummary = await runStream([
+      { type: "response.reasoning_summary_text.delta", delta: "a" },
+      { type: "response.reasoning_summary_text.delta", delta: "b" },
+      { type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 1 } } },
+    ]);
+    expect(numericFields(withSummary.lines).summary).toBe("2");
+    const plain = await runStream([
+      { type: "response.output_text.delta", delta: "ok" },
+      { type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 1 } } },
+    ]);
+    const f = numericFields(plain.lines);
+    expect([f.items, f.encrypted, f.encChars, f.summary]).toEqual(["0", "0", "0", "0"]);
+  });
+
+  test("one more close path: an API error still prints the tally, exactly once", async () => {
+    const { lines } = await runStream([
+      { type: "response.output_item.done", item: { type: "reasoning", id: "rs_5", encrypted_content: "Q" } },
+      { type: "error", error: { code: "invalid_request_error", message: "nope" } },
+    ]);
+    const f = numericFields(lines);
+    expect([f.items, f.encrypted]).toEqual(["1", "1"]);
+  });
+
+  test("the cancel path ALONE prints the tally (upstream silent for good)", async () => {
+    // The client's cancel is the ONLY close here: the upstream goes silent for
+    // good, so no api-error, EOF or normal close can print the line on the
+    // cancel path's behalf. This is the production case the tally exists for —
+    // a client walks away from a stalled stream and the count is still kept.
+    const upstream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(
+          new TextEncoder().encode(
+            sseChunks([
+              {
+                type: "response.output_item.done",
+                item: { type: "reasoning", id: "rs_silent", encrypted_content: "Z" },
+              },
+              { type: "response.output_text.delta", delta: "partial" },
+            ])
+          )
+        );
+      },
+    });
+    const response = new Response(upstream, { headers: new Headers(SSE_HEADERS) });
+    const lines = await captureStdout(async () => {
+      const result = createResponsesStreamHandler(mockContext(), response, {
+        modelName: "gpt-5.6-sol",
+      }) as Response;
+      const reader = result.body!.getReader();
+      const decoder = new TextDecoder();
+      // Read until the parser has relayed the text delta: the item is tallied
+      // BEFORE the client cancels, whatever the microtask order.
+      let seen = "";
+      for (let i = 0; i < 20 && !seen.includes("partial"); i++) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        seen += decoder.decode(chunk.value, { stream: true });
+      }
+      expect(seen).toContain("partial");
+      await reader.cancel();
+      await Bun.sleep(80);
+    });
+    const f = numericFields(lines);
+    expect([f.items, f.encrypted, f.encChars]).toEqual(["1", "1", "1"]);
+  });
+
+  test("a reasoning item carried ONLY by the terminal response.output is counted", async () => {
+    // Some Responses backends describe their reasoning items in the completed
+    // payload alone — no output_item.done ever announces them. An item without
+    // an id is counted each time it is seen (nothing to dedupe on); a
+    // non-reasoning item in the same array is not.
+    const { lines, output } = await runStream([
+      { type: "response.output_text.delta", delta: "ok" },
+      {
+        type: "response.completed",
+        response: {
+          output: [
+            { type: "reasoning", id: "rs_term", encrypted_content: "TERMONLY" },
+            { type: "reasoning" },
+            { type: "web_search_call", id: "ws_1", status: "completed" },
+          ],
+          usage: { input_tokens: 1, output_tokens: 1 },
+        },
+      },
+    ]);
+    const f = numericFields(lines);
+    expect([f.items, f.encrypted, f.encChars]).toEqual(["2", "1", "8"]);
+    expect(output).not.toContain("TERMONLY");
+  });
+
+  test("client cancel still prints the tally — ONCE, even when the dead upstream talks again", async () => {
+    // Upstream never closes: the client walks away (same shape as the #90 pin).
+    // A client abort does NOT cancel the upstream reader here, so the upstream
+    // can still deliver an `error` event afterwards, and the api-error branch
+    // calls the close hook a SECOND time. The tally must stay one line — this is
+    // the path the once-guard exists for.
+    let push: ((event: Record<string, unknown>) => void) | null = null;
+    const upstream = new ReadableStream({
+      start(controller) {
+        push = (event) => controller.enqueue(new TextEncoder().encode(sseChunks([event])));
+        controller.enqueue(
+          new TextEncoder().encode(
+            sseChunks([
+              { type: "response.output_item.done", item: { type: "reasoning", id: "rs_6" } },
+              { type: "response.output_text.delta", delta: "partial" },
+            ])
+          )
+        );
+      },
+    });
+    const response = new Response(upstream, { headers: new Headers(SSE_HEADERS) });
+    const lines = await captureStdout(async () => {
+      const result = createResponsesStreamHandler(mockContext(), response, {
+        modelName: "gpt-5.6-sol",
+      }) as Response;
+      const reader = result.body!.getReader();
+      await reader.read();
+      await reader.cancel();
+      await Bun.sleep(40);
+      push!({ type: "error", error: { code: "invalid_request_error", message: "after cancel" } });
+      await Bun.sleep(80);
+    });
+    const f = numericFields(lines);
+    expect([f.items, f.encrypted]).toEqual(["1", "0"]);
+  });
+
+  test("a transparent retry restarts the tally — the numbers describe the attempt that served", async () => {
+    // Upstream attempt 1 offers reasoning, then dies on a retryable error before
+    // any client-visible block; attempt 2 serves without reasoning. The marker
+    // must describe the stream the client got (zeros), not the dead attempt.
+    const resp = (events: Array<Record<string, unknown>>) =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(sseChunks(events)));
+            controller.close();
+          },
+        }),
+        { headers: new Headers(SSE_HEADERS) }
+      );
+    const first = resp([
+      {
+        type: "response.output_item.done",
+        item: { type: "reasoning", id: "rs_dead", encrypted_content: "DEAD" },
+      },
+      { type: "error", error: { code: "server_error", message: "boom once" } },
+    ]);
+    let calls = 0;
+    const lines = await captureStdout(() => {
+      const result = createResponsesStreamHandler(mockContext(), first, {
+        modelName: "gpt-5.6-sol",
+        retryUpstream: async () => {
+          calls++;
+          return resp([
+            { type: "response.output_text.delta", delta: "recovered" },
+            {
+              type: "response.completed",
+              response: { usage: { input_tokens: 9, output_tokens: 3 } },
+            },
+          ]);
+        },
+        retryBackoffMs: [1],
+      }) as Response;
+      return result.body?.pipeTo(new WritableStream({ write() {} }));
+    });
+    expect(calls).toBe(1);
+    const f = numericFields(lines);
+    expect([f.items, f.encrypted, f.encChars, f.summary]).toEqual(["0", "0", "0", "0"]);
+  });
+});
