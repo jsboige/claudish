@@ -35,6 +35,7 @@ import type { Context } from "hono";
 import type { ProviderTransport } from "../providers/transport/types.js";
 import { ComposedHandler, setPatientBackoffTimingsForTests } from "./composed-handler.js";
 import { holdSlotForResponseBody } from "./shared/concurrency-limiter.js";
+import { setPolicyRetryBackoffForTests } from "./shared/stream-parsers/policy-refusal.js";
 
 const realFetch = globalThis.fetch;
 
@@ -203,6 +204,28 @@ data: ${JSON.stringify(data)}
   return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
 }
 
+/** Headers arrive, then the socket dies having delivered nothing (#170). */
+function dyingSse(): Response {
+  return new Response(
+    new ReadableStream({
+      start(controller) {
+        controller.error(new Error("ECONNRESET (simulated upstream death)"));
+      },
+    }),
+    { status: 200, headers: { "content-type": "text/event-stream" } }
+  );
+}
+
+/** HTTP 400 naming the usage-policy class — the pre-stream refusal (#155). */
+function policyRefusal(): Response {
+  return new Response(
+    JSON.stringify({
+      error: { code: "invalid_prompt", message: "prompt flagged as violating usage policy" },
+    }),
+    { status: 400, headers: { "content-type": "application/json" } }
+  );
+}
+
 /** HTTP 200 whose first bytes are a burst-limit error — the peek's rate-limit class. */
 function rateLimitedSse(): Response {
   const err = `event: error\ndata: ${JSON.stringify({
@@ -286,5 +309,69 @@ describe("a mid-turn re-issue takes the concurrency slot (#1568)", () => {
 
     expect(calls).toBe(2);
     expect(await res.text()).toContain("pong");
+  });
+});
+
+/**
+ * The two sites the merged PR left unpinned (#1576). Same shape, same
+ * assertions: a guard that survives its own removal is a guard nobody is
+ * watching, and a later refactor could put either site back on the slot-less
+ * closure without a single test turning red.
+ */
+describe("the two unpinned re-issue sites (#1576)", () => {
+  afterEach(() => setPolicyRetryBackoffForTests(null));
+
+  test("the policy-refusal retry is admitted through the gate", async () => {
+    const gate = new FakeGate();
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      return calls === 1 ? policyRefusal() : healthySse();
+    }) as unknown as typeof fetch;
+    // The production spread is 1 s + 3 s; this pin is about the lease.
+    setPolicyRetryBackoffForTests([1]);
+
+    const res = (await new ComposedHandler(
+      makeTransport(gate),
+      "test-model",
+      "test-model",
+      8464,
+      {}
+    ).handle(makeContext(), PAYLOAD)) as Response;
+    const text = await res.text();
+
+    expect(calls).toBe(2);
+    // Pre-#1575 this was 1: the retry went around the gate through doFetch.
+    expect(gate.acquires).toBe(2);
+    expect(gate.blocked).toBe(false);
+    expect(gate.peak).toBe(1);
+    expect(text).toContain("pong");
+  });
+
+  test("the post-death recovery is admitted through the gate, the dead slot already freed", async () => {
+    const gate = new FakeGate();
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      return calls === 1 ? dyingSse() : healthyAnthropicSse();
+    }) as unknown as typeof fetch;
+
+    const res = (await new ComposedHandler(
+      makeTransport(gate, "anthropic-sse"),
+      "test-model",
+      "test-model",
+      8464,
+      {}
+    ).handle(makeContext(), PAYLOAD)) as Response;
+    const text = await res.text();
+
+    expect(calls).toBe(2);
+    // Pre-#1575 this was 1: the replacement ran outside the gate.
+    expect(gate.acquires).toBe(2);
+    // The dead upstream's read error releases its lease; if it did not, the
+    // replacement would block on the cap-1 gate and this would be true.
+    expect(gate.blocked).toBe(false);
+    expect(gate.peak).toBe(1);
+    expect(text).toContain("pong");
   });
 });
