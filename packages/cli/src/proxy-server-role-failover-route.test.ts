@@ -886,7 +886,9 @@ describe("G9 — #1487 CR: a saturated step obeys the step-skip contract", () =>
     expect(calls.s0).toBe(1);
     expect(calls.s1).toBe(1);
     expect(calls.nm).toBe(1); // the bucket stayed walled: B did not re-pay it
-    expect(wallLog.some((l) => l.includes("STEP-SKIP sonnet[0]") && l.includes("busy"))).toBe(true);
+    expect(
+      wallLog.some((l) => l.includes("[Failover] SKIP sonnet[0]") && l.includes("reason=busy"))
+    ).toBe(true);
     // "no markStepFailed" is observable as: no STEP-ADVANCE line for this step
     // (that branch is where the mark is written), and — below — the step is
     // still where the next request lands instead of a 10-minute bench.
@@ -936,6 +938,6 @@ describe("G9 — #1487 CR: a saturated step obeys the step-skip contract", () =>
     expect(calls.nm).toBe(1);
     expect(calls.s0).toBe(2); // queued on the slot, then served by the same step
     expect(JSON.stringify(await rb.json())).toContain("s0-ep@fake-s0");
-    expect(wallLog.some((l) => l.includes("STEP-SKIP"))).toBe(false);
+    expect(wallLog.some((l) => l.includes("[Failover] SKIP"))).toBe(false);
   }, 30_000);
 });

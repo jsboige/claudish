@@ -39,6 +39,7 @@ import { formatProvenanceLog, resolveCredentialProvenance } from "./api-key-prov
 import { ensureRouteRegistryReady } from "./catalog-client.js";
 import { declaredConnection, declaredWire } from "./declared-wire.js";
 import { ownerWireForModel } from "./meta-muse/muse-wire.js";
+import { providerConcurrencyCap } from "./provider-concurrency.js";
 import { getProviderByName } from "./provider-definitions.js";
 import { getRuntimeProfiles } from "./runtime-providers.js";
 import { AnthropicProviderTransport } from "./transport/anthropic-compat.js";
@@ -325,10 +326,24 @@ export const anthropicCompatProfile: ProviderProfile = {
   },
 };
 
-/** GLM and GLM Coding Plan use the OpenAI-compatible API */
+/**
+ * GLM and GLM Coding Plan use the OpenAI-compatible API.
+ *
+ * Honours an optional per-provider concurrency cap from config
+ * (`providerConcurrency["glm-coding"]`, main's `glmProfile`): a slow period
+ * cannot pile up unbounded slow streams. The catalog-routed half of the same
+ * lane is built in `wire-handler.ts`'s `transportFor` and reads the same cap
+ * (`provider-concurrency.ts`) — this profile serves only what the catalog
+ * does not route.
+ */
 export const glmProfile: ProviderProfile = {
   createHandler(ctx) {
-    const transport = new OpenAIProviderTransport(ctx.provider, ctx.modelName, ctx.apiKey);
+    const transport = new OpenAIProviderTransport(
+      ctx.provider,
+      ctx.modelName,
+      ctx.apiKey,
+      providerConcurrencyCap(ctx.provider.name)
+    );
     const adapter = new OpenAIAPIFormat(ctx.modelName);
     const handler = new ComposedHandler(transport, ctx.targetModel, ctx.modelName, ctx.port, {
       adapter,

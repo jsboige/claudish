@@ -1486,14 +1486,13 @@ export async function createProxyServer(
   // in-request is followed by the next concrete of the TARGET's path on the same
   // delegating step, before the caller's next step — outside the attempt budget,
   // bounded by the target path's candidate count.
-  // #431 IS wired below too (the STEP-SKIP block in the non-quota branch): a
-  // non-last step that cannot TAKE this request advances without a failure mark.
-  // Its `context` producer is the loop's own reading of the step's error body
-  // (`isContextOverflowError`); the header contract is ported and read, but no
-  // handler-side emitter exists on this base yet (media cap and concurrency
-  // refusal are the producers still absent; the #565 recovery-turn constructors
-  // landed with row 1 in context-overflow.ts, but nothing emits them as a step
-  // answer here yet).
+  // #431 IS wired below too (the `[Failover] SKIP … reason=` block in the
+  // non-quota branch, main's label since #641 R3c): a non-last step that cannot
+  // TAKE this request advances without a failure mark. Its `context` producer is
+  // the loop's own reading of the step's error body (`isContextOverflowError`);
+  // the handler-side `media` (#575) and `busy` (#679/#684) emitters reach it
+  // through the `x-claudish-step-skip` header (measured 08/12 on this base:
+  // main's K8, K1302a and K1302e reach the skip line).
   // #747 IS wired below as well (both halves of the (b) arbitration): the
   // serving banners are stripped from assistant history right after the
   // attempt-0 capture (v14's logRequest lives inside the loop, so the strip
@@ -2669,9 +2668,8 @@ export async function createProxyServer(
         }
         // #431 — a step that cannot TAKE this request is skipped, not failed.
         // Two producers feed one decision: the wire (`x-claudish-step-skip`,
-        // what a handler-side emitter sets on main and what this loop will read
-        // unchanged when v14 gains one) and, today, the loop's own reading of
-        // the step's error body. Only a NON-LAST step with a successor is
+        // what a handler-side emitter sets — `media` #575, `busy` #679/#684)
+        // and the loop's own reading of the step's error body. Only a NON-LAST step with a successor is
         // eligible (the last step has nothing to advance to, and its own refusal
         // is what the client must see); `continue` WITHOUT `attempt--` pays the
         // attempt exactly as a step attempt does, and `skippedSteps` keeps the
@@ -2729,10 +2727,15 @@ export async function createProxyServer(
               // fall through to today's local advance.
             }
             skippedSteps.add(stepIndex);
+            // Main's label (#641 R3c): the fourth skip site rejoins the
+            // `[Failover] SKIP <role>[<step>] reason=…` family its three
+            // siblings already speak, so the markers stay countable with ONE
+            // pattern on both branches.
             log(
-              `[Failover] STEP-SKIP ${role}[${stepIndex}] — ${skip.reason}${skip.detail ? ` (${skip.detail})` : ""}; ` +
-                "step stays healthy, trying next step",
-              true // forceConsole — operational event, countable marker
+              `[Failover] SKIP ${role}[${stepIndex}] reason=${skip.reason}` +
+                (skip.detail ? ` ${skip.detail}` : "") +
+                ` (${delegation?.concrete ?? resolved.step?.target ?? serveModel}) — advancing to next step, no failure mark`,
+              true // forceConsole — operational event (#431 AC4)
             );
             try {
               await response.body?.cancel();
