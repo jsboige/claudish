@@ -258,6 +258,20 @@ export interface ClaudishProfileConfig {
   predefinedEndpoints?: Record<string, unknown>;
 
   /**
+   * Per-provider concurrency caps for BUILTIN providers, keyed by provider
+   * name (custom endpoints use per-endpoint `maxConcurrency` instead). The
+   * transport runs at most N requests in flight to that provider and queues
+   * the rest, which bounds pile-up during a slow-provider period. On this base
+   * a cascade STEP gives up its wait after the #431 busy bound and skips
+   * forward; every other caller waits.
+   *
+   * Fork extension (#641 R3c, ported from main so the hub's `glm-coding` cap
+   * survives the v14 landing): read for `glm` and `glm-coding` ONLY — the one
+   * reader is `providers/provider-concurrency.ts`, which says why.
+   */
+  providerConcurrency?: Record<string, number>;
+
+  /**
    * The pre-hook-system `behavior` block. The hook system never reads it: its
    * only reader there is the reporter in hooks/config.ts, which tells the user
    * what to move into `hooks`.
@@ -451,6 +465,12 @@ export function loadConfig(): ClaudishProfileConfig {
     }
     if (config.customEndpoints !== undefined) {
       merged.customEndpoints = config.customEndpoints;
+    }
+    // #641 R3c (fork extension): main's per-provider concurrency caps. Same trap
+    // as keychain below — dropped HERE, the key ships dead (no transport is
+    // capped) AND vanishes at the first global save.
+    if (config.providerConcurrency !== undefined) {
+      merged.providerConcurrency = config.providerConcurrency;
     }
     // Without this line the block survives on disk until the first global save
     // and is then silently dropped — the trap `onepasswordEnvironments` hit.

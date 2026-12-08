@@ -32,6 +32,7 @@ import {
 } from "./connection-resolver.js";
 import { type KnownWire, type WireApi, wireRequestUrl } from "./connection-wire.js";
 import { MUSE_CODE_BASE_URL } from "./meta-muse/muse-mint.js";
+import { providerConcurrencyCap } from "./provider-concurrency.js";
 import { getProviderByName } from "./provider-definitions.js";
 import type { ProfileContext } from "./provider-profiles.js";
 import { AnthropicProviderTransport } from "./transport/anthropic-compat.js";
@@ -177,6 +178,10 @@ function transportFor(
   if (definitionName === "meta-muse-code" && api === "responses") {
     return withEndpoint(new MuseCodeTransport(ctx.provider, ctx.modelName, ""), url);
   }
+  // `providerConcurrency` (main's `glmProfile`, #641 R3c): the cap rides the
+  // two transports that take one. Every other transport built here has no cap
+  // parameter, and a definition other than `glm` / `glm-coding` reads `undefined`.
+  const cap = providerConcurrencyCap(definitionName);
   let inner: ProviderTransport;
   if (api === "anthropic-messages") {
     const provider: RemoteProvider = OPENCODE.has(definitionName)
@@ -184,7 +189,7 @@ function transportFor(
       : ctx.provider;
     inner = OPENCODE.has(definitionName)
       ? new OpenCodeZenMessagesTransport(provider, ctx.apiKey)
-      : new AnthropicProviderTransport(provider, ctx.apiKey);
+      : new AnthropicProviderTransport(provider, ctx.apiKey, cap);
   } else if (api === "gemini" && definitionName === "google") {
     inner = new GeminiProviderTransport(ctx.provider, ctx.modelName, ctx.apiKey);
   } else if (OPENCODE.has(definitionName)) {
@@ -194,7 +199,7 @@ function transportFor(
   } else if (definitionName === "poe") {
     inner = new PoeProvider();
   } else {
-    inner = new OpenAIProviderTransport(ctx.provider, ctx.modelName, ctx.apiKey);
+    inner = new OpenAIProviderTransport(ctx.provider, ctx.modelName, ctx.apiKey, cap);
   }
   return withEndpoint(inner, url);
 }

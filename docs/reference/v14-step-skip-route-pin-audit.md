@@ -6,6 +6,9 @@ port: nothing in `packages/` is changed by it. The rows it informs live in
 [`v14-landing-plan.md`](v14-landing-plan.md) and [`v14-landing-dep-431.md`](v14-landing-dep-431.md)
 — the owner of those rows decides what lands and in which order.
 
+**Re-read on 2026-12-08 (#641 R3c)** for the rows that grain touches: §9. Everything between
+this line and §9 reads as measured on 12/05.
+
 ## 1. Method
 
 - **Played, not read.** Main's file (2 034 lines, 55 tests, 8 describes) was copied into a
@@ -124,5 +127,19 @@ production behaviour, and of the three, only the lag probe had a behaviour to re
 (`composed-handler.ts:4373-4376`, `composed-handler-error.test.ts:676-680`,
 `exact-count.ts:29-30`). Exporting them would have produced names that resolve and pins that
 fail, or worse, pass for the wrong reason (§4).
+
+## 9. Re-read on 2026-12-08 — the rows #641 R3c touches
+
+Same instrument as §1 (main's file transplanted into a v14 worktree, each pin alone in its own
+`-t` process, the pattern checked to select exactly one test), on `bc1023ba` + #641 R3c. Only
+the rows this grain touches were replayed; rows 2–5, 7, 8 and 10 were not, and still read as
+measured on 12/05.
+
+| Row | Pins | 08/12 |
+| --- | --- | --- |
+| 1 — marker wording | K1, K2, K25 (#575) | **K2 and K25 green**: the #431 site speaks main's `[Failover] SKIP … reason=…` label again. **K1 stays red, for another reason** — its line reads `reason=context status=400` where the pin wants `est=`: the row-2 cause (no derived-window census on this base), not the label. |
+| 6 — no per-endpoint limiter | K8, K9, K12 | **green** — the limiter and the #431 busy-skip landed with #1470 and #1510 |
+| 9 — 1302 skip and conversion | K1302a, K1302e, K1302d, K1302h | **K1302a and K1302e green** (they had stopped on the label). **K1302d red** (`529` expected, `429` received — no 529 conversion on this base, a recorded decision: port map row 7b) and **K1302h red** (`200` expected, `429` received — no patient backoff on this base; the transplant also stubs main's timing seam). Both are #1111. |
+| §5 — "`providerConcurrency` is main-only" | — | **No longer**: #641 R3c ports the key for `glm` and `glm-coding` at both sites that build their transport (`providers/provider-concurrency.ts`). The other half of §5, `customEndpoints.*.maxConcurrency`, landed with #1470 / #1510. |
 
 Lane: myia-po-2023:claudish

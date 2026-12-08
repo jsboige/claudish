@@ -1722,11 +1722,11 @@ describe("#575 — the vLLM image cap skips forward (#431 row 7a)", () => {
     expect(await responseText(r1)).toContain("ok-from-s1");
     expect(calls.s0).toBe(1);
     expect(calls.s1).toBe(1);
-    // The loop's skip marker (v14 wording: STEP-SKIP): reason and the exact
-    // countable detail the emitter put on the wire.
-    const skipLine = failoverLog.find((l) => l.includes("[Failover] STEP-SKIP sonnet[0]"));
+    // The loop's skip marker (main's label since #641 R3c): reason and the
+    // exact countable detail the emitter put on the wire.
+    const skipLine = failoverLog.find((l) => l.includes("[Failover] SKIP sonnet[0]"));
     expect(skipLine).toBeDefined();
-    expect(skipLine).toContain("media");
+    expect(skipLine).toContain("reason=media");
     expect(skipLine).toContain("images=5");
     expect(skipLine).toContain("cap=4");
     expect(skipLine).toContain("param=image");
@@ -1767,6 +1767,6 @@ describe("#575 — the vLLM image cap skips forward (#431 row 7a)", () => {
     expect(message).not.toContain("Request format may be incompatible");
     // Single round-trip, no skip: there is no successor to advance to.
     expect(calls.s0).toBe(1);
-    expect(failoverLog.some((l) => l.includes("[Failover] STEP-SKIP"))).toBe(false);
+    expect(failoverLog.some((l) => l.includes("[Failover] SKIP"))).toBe(false);
   }, 30_000);
 });
