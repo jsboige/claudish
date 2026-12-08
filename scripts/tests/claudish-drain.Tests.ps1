@@ -5602,4 +5602,51 @@ Describe 'Invoke-ClaudishDrainedRestart — -RequireZero: the action sample is a
             Get-CallsText | Should -Not -Match '(?m)^(?!port )\S' -Because $evidence
         } finally { Remove-FakeZeroThenBusyProxy1541 $fake }
     }
+
+    It 'both switches, -RequireZero -MaxCut: the abort wins over the cap - one OUTCOME aborted, no deferral record, no verb (#1555)' {
+        Reset-DrainFixture1541
+        # po-2026's shape: 6 at the initial sample and at the 1 s poll, the
+        # TRUE ZERO at 2 s ends the wait, and the decision->action sample
+        # reads 6 again. -MaxCut is set and does not swallow the gate: the cap
+        # is weighed at the DECISION instant (0 streams there, so nothing to
+        # defer on), and the action sample aborts exactly as #1541 asks. A cap
+        # that took precedence would write a deferral and leave the gate mute.
+        $script:HealthSeries1541 = @(6, 6, 0, 6, 6, 6, 6, 6)
+        $freezeHome = New-ConsentHome1541 -Name 'rq1555-both-home'
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1555-both' -ProbeClaudishHome $script:ProbeHome1541 -Url 'http://127.0.0.1:1' -MaxWait 4 -ObserveSec 3 -PollSec 1 -RequireZero -MaxCut 10
+        $r | Should -BeFalse
+        # reads only: nothing was stopped or restarted
+        Get-CallsText | Should -Not -Match '(?m)^(?!port )\S'
+        $log = Get-DrainLogText
+        ([regex]::Matches($log, '(?m)OUTCOME ')).Count | Should -Be 1
+        $log | Should -Match 'OUTCOME aborted \(pin-1555-both: zero at decision, 6 stream\(s\) at action[^)]*nothing restarted\)'
+        # The cap's own record stays empty: this run is not a deferral.
+        $script:DrainDeferral | Should -BeNullOrEmpty
+        $script:DrainPerformed | Should -BeFalse
+        $script:DrainCutClients | Should -BeNullOrEmpty
+        $log | Should -Not -Match 'RESTART DEFERRED'
+        $log | Should -Not -Match 'FREEZE'
+        $log | Should -Not -Match 'no zero within'
+        Test-Path -LiteralPath (Join-Path $freezeHome 'drain-freeze') | Should -BeFalse
+    }
+
+    It 'both switches, the action sample read ABOVE the cap: still the abort, never the deferral (#1555)' {
+        Reset-DrainFixture1541
+        # Same series with -MaxCut 3: the 6 streams of the action instant are
+        # above the cap, so a cap that spoke there would defer. It is weighed
+        # at the decision (0 there), so it does not - the abort is what both
+        # the log and the record carry.
+        $script:HealthSeries1541 = @(6, 6, 0, 6, 6, 6, 6, 6)
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1555-above' -ProbeClaudishHome $script:ProbeHome1541 -Url 'http://127.0.0.1:1' -MaxWait 4 -ObserveSec 3 -PollSec 1 -RequireZero -MaxCut 3
+        $r | Should -BeFalse
+        Get-CallsText | Should -Not -Match '(?m)^(?!port )\S'
+        $log = Get-DrainLogText
+        ([regex]::Matches($log, '(?m)OUTCOME ')).Count | Should -Be 1
+        $log | Should -Match 'OUTCOME aborted \(pin-1555-above: zero at decision, 6 stream\(s\) at action[^)]*nothing restarted\)'
+        $script:DrainDeferral | Should -BeNullOrEmpty
+        $script:DrainPerformed | Should -BeFalse
+        $log | Should -Not -Match 'RESTART DEFERRED'
+    }
 }
