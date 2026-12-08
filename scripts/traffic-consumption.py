@@ -88,6 +88,20 @@ TAIL_BYTES = 100_000
 REQ_HEAD_BYTES = 150_000
 
 
+def _load_lane_table():
+    """La table voies/plans unique (#1556) — une seule copie pour
+    traffic-consumption.py et payg-by-role.py, chargement par chemin comme
+    lib/bare_roles.py."""
+    import importlib.util
+    from pathlib import Path
+
+    p = Path(__file__).resolve().parent / "lib" / "lane_table.py"
+    spec = importlib.util.spec_from_file_location("lane_table", p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def _load_bare_roles():
     import importlib.util
     from pathlib import Path
@@ -144,54 +158,14 @@ _LOT = _load_lane_out_trend()
 
 
 # Lane provider par nom de modele servit (l'en-tete resp porte le modele FINAL).
-# #1547: a PREPAID id spelled like a PAYG family is read from EXACT_LANES,
-# BEFORE the family rules — the #1543 ordering of plan_of() in payg-by-role.py
-# (explicit lookup first, family fallback second). The served name alone does
-# not tell the two apart, so the order is what classifies the alias.
-EXACT_LANES = {
-    "deepseek-v4.1-flash-1017": "qwen-token-plan",  # alias of the Qwen plan (prepaid)
-}
-LANES = [
-    (re.compile(r"^glm-"), "gc@ GLM Coding"),
-    (re.compile(r"^MiniMax", re.I), "mmc@ MiniMax"),
-    (re.compile(r"^qwen", re.I), "qwen-token-plan"),
-    (re.compile(r"^deepseek", re.I), "ds@ PAYG"),
-    # #564: survives minor/major bumps — `gpt-5.6-sol` pinned the lane, `gpt-6.1-sol`
-    # (post-#307 served id) fell through to an unnamed lane.
-    (re.compile(r"^gpt-[5-9][.\d]*-sol|^codex", re.I), "cx@ Sol (OpenAI Pro)"),
-    # #1547: one lane per Codex variant — Terra and Luna were unnamed lanes (the
-    # served id stood as its own lane name). Same plan as Sol: payg-by-role.py's
-    # PLAN serves them from "the same account as gpt-6.1-sol".
-    (re.compile(r"^gpt-[5-9][.\d]*-terra", re.I), "cx@ Terra (OpenAI Pro)"),
-    (re.compile(r"^gpt-[5-9][.\d]*-luna", re.I), "cx@ Luna (OpenAI Pro)"),
-    # #1547: the local engine lane (`vllm` is the built-in vLLM provider; the plan
-    # is spelled as in payg-by-role.py). 19 chars: the lane column is 24 wide.
-    (re.compile(r"^swift", re.I), "vllm@ swift (local)"),
-    # #1547: Kimi Coding (`kc`). FALSIFICATION: a `kimi-*` id served by the
-    # metered Moonshot API would read as the Coding plan — the served name alone
-    # cannot tell the two; split this row the day that lane exists.
-    (re.compile(r"^k3|^kimi", re.I), "kc@ Kimi Coding"),
-    (re.compile(r"^claude-"), "native-anthropic"),
-    # #555: a bare role name as the SERVED model only happens on the native lane
-    # (every other lane serves its resolved target id); the native pin (#218)
-    # normally rewrites it to `claude-*`, this catches the unpinned case.
-    # Vocabulaire canonique partagé avec harness-injection-measure.py
-    # (lib/bare_roles.py) — muter la constante rougit les deux suites (#583 note).
-    (_load_bare_roles().BARE_ROLE_RE, "native-anthropic"),
-]
-# Les lanes wire-openai ne rapportent aucun champ de cache (piege 3).
-NO_CACHE_LANES = {"gc@ GLM Coding", "ds@ PAYG"}
-
-
-def lane_for(model):
-    # #1547: explicit lookup first, family fallback second (the #1543 ordering).
-    exact = EXACT_LANES.get(model)
-    if exact is not None:
-        return exact
-    for rx, lane in LANES:
-        if rx.match(model):
-            return lane
-    return model
+# #1556 : la table vit dans lib/lane_table.py, partagee avec payg-by-role.py —
+# une seule copie des id explicites, des familles et de NO_CACHE_LANES. Les
+# noms publics ci-dessous restent ceux de ce lecteur (aucun appelant ne change).
+_LT = _load_lane_table()
+EXACT_LANES = _LT.EXACT_LANES
+LANES = _LT.FAMILY_ROWS
+NO_CACHE_LANES = _LT.NO_CACHE_LANES
+lane_for = _LT.lane_for
 
 
 def capture_dt(ts):

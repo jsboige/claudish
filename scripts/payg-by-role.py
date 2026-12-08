@@ -98,6 +98,24 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 
+
+def _load_lane_table():
+    """La table voies/plans unique (#1556) — une seule copie pour
+    traffic-consumption.py et payg-by-role.py, chargement par chemin comme
+    lib/bare_roles.py. `PLAN` et `plan_of` ci-dessous restent les noms publics
+    de ce lecteur (aucun appelant ne change)."""
+    import importlib.util
+    from pathlib import Path
+
+    p = Path(__file__).resolve().parent / "lib" / "lane_table.py"
+    spec = importlib.util.spec_from_file_location("lane_table", p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_LT = _load_lane_table()
+
 # Generous upper bound for "this response belongs to that request": the capture
 # name carries the FIRST-BYTE time, measured 8.6 s after the request on a real
 # pair; a long stream can push it further, but past MAX_STREAM_S the same-N
@@ -132,41 +150,13 @@ ROLE_RE = re.compile(r'^claude-(opus|sonnet|haiku|fable)')
 # left the PAYG share low until someone noticed (#1532) — the fallback catches the
 # next id the day it appears. The explicit table still wins: the Qwen prepaid
 # alias below is spelled like a PAYG id, which is exactly why the order matters.
-PLAN = {
-    # --- forfaits ---
-    "glm-5.3": "prepaid",
-    "glm-5.2": "prepaid",
-    "glm-5.4": "prepaid",      # GLM Coding plan (the direct z.ai lane, same account as 5.3)
-    "glm-4.5-air": "prepaid",
-    "MiniMax-M3.1-Flash": "prepaid",
-    "MiniMax-M3": "prepaid",
-    "gpt-6.1-sol": "prepaid",
-    # The OpenAI Responses lane (capture tag `responses`), served from the
-    # Codex/subscription account whose weekly credits the fleet tracks (the
-    # same account as gpt-6.1-sol above). FALSIFICATION: if one of these is
-    # ever served by a metered OpenAI API key, this row hides a PAYG leak and
-    # must be split — the captured model name alone cannot tell the two.
-    "gpt-6-luna": "prepaid",
-    "gpt-6.1-terra": "prepaid",
-    "gpt-6.2-sol": "prepaid",
-    # Kimi forfait is cancelled (27/10) but the rung still exists on some seats:
-    # labelled apart so it can never be read as "forfait still paying".
-    "k3.1-pro": "forfait-cancelled",
-    "kimi-k3": "forfait-cancelled",
-    # --- local engines (free) ---
-    "swift-1.5-27b": "local",
-    "swift-1.5-27b-no-thinking": "local",
-    "qwen3.6-35b-a3b": "local",
-    "frognano-4b": "local",
-    # --- PAYG (metered) ---
-    "deepseek-flash": "payg",
-    "deepseek-v4-flash": "payg",     # the RSM condensation client names it directly (#713)
-    "deepseek-chat": "payg",
-    "deepseek-reasoner": "payg",
-    "deepseek-v4-pro": "payg",       # 18 responses 04:10-04:29Z on 07/12 read `unknown` (#1532)
-    # --- prepaid alias whose NAME looks PAYG: never classify by name ---
-    "deepseek-v4.1-flash-1017": "prepaid",  # qwen-token-plan alias (Qwen plan, walled until 11/11)
-}
+# #1556 : la table vit dans lib/lane_table.py (EXACT_ROWS), partagee avec
+# traffic-consumption.py — une seule copie des id explicites et des familles.
+# Les noms publics `PLAN` et `plan_of` restent ceux de ce lecteur ; la doc
+# de plan_of() et les familles sont documentees dans le module partage.
+PLAN = _LT.PLAN
+
+
 
 
 def parse_ts(s: str):
@@ -187,36 +177,7 @@ def role_of(model: str) -> str:
     return m.group(1) if m else "other:" + model
 
 
-def plan_of(model: str) -> str:
-    if not model:
-        return "unknown"
-    if model in PLAN:
-        return PLAN[model]
-    if model.startswith("claude-"):
-        return "native"
-    # family fallbacks, deliberately narrow
-    # `deepseek-*` is metered money (#1542). This MUST stay below the PLAN
-    # lookup: `deepseek-v4.1-flash-1017` is the Qwen Token Plan alias and reads
-    # prepaid from the table, even though its name looks like a PAYG id. Without
-    # the fallback the next unlisted DeepSeek id reads `unknown` and drops out of
-    # the PAYG share, which is how #1532 stayed invisible for 18 responses.
-    if model.startswith("deepseek-"):
-        return "payg"
-    if model.startswith("glm-") or model.startswith("zai-glm-"):
-        return "prepaid"
-    # `z-ai_glm-*` is the OpenRouter CATALOGUE spelling (`z-ai/glm-4.5-air`,
-    # `/` flattened to `_` in capture filenames), not the z.ai forfait lane.
-    # Measured on the wire 14/11 (review c.6891755835): the client sends bare
-    # `glm-4.5-air`, the hub's vendor-prefix resolution maps it to the
-    # OpenRouter entry, and the response is served `z-ai_glm-4.5-air` with
-    # parser=openai (req-1-18737-2026-11-14T15-20-21-500Z-direct.json, an RSM
-    # condensation checkpoint). OpenRouter bills per token: PAYG. The bare
-    # `glm-4.5-air` above stays prepaid — that spelling is the z.ai direct lane.
-    if model.startswith("z-ai_glm-"):
-        return "payg"
-    if model.startswith("MiniMax-"):
-        return "prepaid"
-    return "unknown"
+plan_of = _LT.plan_of
 
 
 def read_requested_model(path: str) -> str:
