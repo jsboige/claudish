@@ -1411,6 +1411,14 @@ function probeFallbackModel(): string {
  * still reads as "not proven alive", and 401/404 never qualify, so a bad proxy key
  * or a bad model id can never be laundered into a health verdict.
  *
+ * **A MARKED 529 is liveness too (#1535).** The probe names itself
+ * (`x-claudish-probe: 1`, so the hub serves it uncapped), and that same name
+ * makes the hub answer a BUSY nominal at once with a 529 carrying the #1213
+ * marker — patience and recovery walk are skipped for a probe. Read as death,
+ * that answer holds the recovery gate shut through every provider-busy minute;
+ * `claudish-watchdog.ps1` already reads it as "the proxy answered". So does
+ * the probe — on the exact marker alone: a bare 529 still fails it.
+ *
  * Bounded like the rest of the probe: the `fetch` carries an
  * `AbortSignal.timeout` — the short first-attempt budget, the full
  * `DEEP_PROBE_TIMEOUT_MS` on the fallback (#867) — which covers the
@@ -1551,6 +1559,25 @@ async function probeAttempt(
           true
         );
         return { ok: true, reason: "quota wall = liveness", ms: Date.now() - startedAt };
+      }
+      // #1535 retouche: naming itself (the header set below) opts the probe
+      // into more than the uncapped path. On the hub the same header makes a
+      // BUSY nominal answer at once — overload patience skipped
+      // (composed-handler.ts, #1239), recovery walk skipped (proxy-server.ts)
+      // — with a 529 carrying the #1213 marker: "the pipeline spoke, its
+      // provider is busy". `claudish-watchdog.ps1` reads that as alive; a probe
+      // that did not would hold the sidecar AUTONOMOUS, the worse place to
+      // wait, for exactly as long as the provider stays busy. Same reasoning as
+      // the quota branch, same shared predicate. Narrow on purpose: the status
+      // keeps a marked 4xx on its wiring verdict, and a BARE 529 (the hub's own
+      // conversion, or an old hub that never heard of the header) stays a
+      // failure — only the exact marker says a provider answered.
+      if (res.status === 529 && isMarkedUpstreamError(res)) {
+        log(
+          `[Relay] deep probe: upstream answered 529 marked ${UPSTREAM_ERROR_HEADER}: ${UPSTREAM_ERROR_MARKER} — that IS liveness (it routed the request, its provider answered busy), returning to NOMINAL (model=${model}, attempt ${attemptNo}/2)`,
+          true
+        );
+        return { ok: true, reason: "marked 529 = liveness", ms: Date.now() - startedAt };
       }
       return { ok: false, reason: `upstream HTTP ${res.status}`, ms: Date.now() - startedAt };
     }

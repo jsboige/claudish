@@ -39,6 +39,10 @@ import {
   noticeToHeaderValue,
 } from "../../handlers/shared/failover-stream-notice.js";
 import { SERVED_MODEL_HEADER } from "../../handlers/shared/served-model-header.js";
+import {
+  UPSTREAM_ERROR_HEADER,
+  UPSTREAM_ERROR_MARKER,
+} from "../../handlers/shared/upstream-error-marker.js";
 import { requestNumberFor } from "../middleware/request-logger.js";
 
 // ── fetch mock ─────────────────────────────────────────────────────
@@ -1646,6 +1650,76 @@ describe("deep probe: quota wall vs hub death", () => {
     );
     expect(probes.length).toBeGreaterThanOrEqual(2);
     for (const v of probes) expect(v).toBe("1");
+  });
+
+  // #1535 retouche (coordinator review): naming itself opts the probe into
+  // MORE than the uncapped path. On the hub the same header makes a busy
+  // nominal answer at once — overload patience skipped (composed-handler.ts,
+  // #1239), recovery walk skipped (proxy-server.ts) — with a 529 carrying the
+  // #1213 marker: "the pipeline spoke, its provider is busy". The watchdog
+  // reads that as alive (claudish-watchdog.ps1); a probe that read it as death
+  // would hold the sidecar AUTONOMOUS — the worse place to wait — through every
+  // provider-busy minute, the defect the quota pins above fix for walls. Three
+  // pins, one per conjunct of "status 529 AND the exact marker".
+  const marked529 = (marker?: string) => {
+    const headers: Record<string, string> = {};
+    if (marker !== undefined) headers[UPSTREAM_ERROR_HEADER] = marker;
+    return new Response(
+      JSON.stringify({
+        error: {
+          type: "overloaded_error",
+          message: "z.ai temporarily overloaded (concurrency limit) — please retry shortly",
+        },
+      }),
+      { status: 529, headers }
+    );
+  };
+
+  it("reads a MARKED 529 as liveness — the hub routed the request, its provider answered busy (#1535)", async () => {
+    const lines: string[] = [];
+    const origLog = console.log;
+    console.log = (...a: unknown[]) => {
+      lines.push(a.join(" "));
+    };
+    let probeState: ReturnType<typeof state> | undefined;
+    try {
+      fetchImpl = async () => marked529(UPSTREAM_ERROR_MARKER);
+      probeState = state();
+      expect(await deepProbe(probeState)).toBe(true);
+    } finally {
+      console.log = origLog;
+    }
+    // Liveness on the FIRST answer: no fallback request is spent on it.
+    expect(fetchCalls.length).toBe(1);
+    expect(probeState!.probeAttempts?.[0]?.reason).toBe("marked 529 = liveness");
+    // Same shape as the quota line: names the marker, the model and the attempt.
+    const verdict = lines.filter((l) => l.includes("deep probe: upstream answered 529 marked"));
+    expect(verdict.length).toBe(1);
+    expect(verdict[0]).toContain(`${UPSTREAM_ERROR_HEADER}: ${UPSTREAM_ERROR_MARKER}`);
+    expect(verdict[0]).toContain("attempt 1/2");
+    expect(verdict[0]).toMatch(/model=\S+, attempt 1\/2/);
+  });
+
+  it("still reads an UNMARKED 529 as a failure — the hub's own conversion is not a provider's answer (#1535)", async () => {
+    fetchImpl = async () => marked529();
+    expect(await deepProbe(state())).toBe(false);
+    // Both attempts were spent looking for a real answer.
+    expect(fetchCalls.length).toBe(2);
+  });
+
+  it("keeps a MARKED 5xx that is not a 529 a failure — the status conjunct is load-bearing (#1535)", async () => {
+    // The shape #1213 was founded on: ONE provider dead on a live hub, its 502
+    // relayed with the marker. The hub spoke, but its provider is down rather
+    // than busy, and the hub only converts an overload to a 529 — so this is
+    // not the answer the probe's own name bought. It stays a failure: the
+    // fallback attempt still runs (a marked 502 alone would make this pass).
+    fetchImpl = async () =>
+      new Response("upstream connect error", {
+        status: 502,
+        headers: { [UPSTREAM_ERROR_HEADER]: UPSTREAM_ERROR_MARKER },
+      });
+    expect(await deepProbe(state())).toBe(false);
+    expect(fetchCalls.length).toBe(2);
   });
 
   // #345: the probe is claudish's OWN traffic and must not arrive header-less —
