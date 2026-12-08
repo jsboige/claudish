@@ -19,7 +19,10 @@ What is pinned here, per acceptance criterion:
       in the PR body;
   (d) `qwen-token-plan` belongs to NO_CACHE_LANES (trap 3 of the reader's
       header: the Qwen wire is OpenAI-compatible and reports no cache field);
-  (e) family fallbacks stay narrow and below the explicit lookup (#1542).
+  (e) family fallbacks stay narrow and below the explicit lookup (#1542);
+  (f) the two halves of a row agree: a LITERAL lane -> plans map, written in
+      the test and not derived from the table, checked over every row
+      (coordinator review on #1569 — its mutant B survived (a) to (e)).
 
 Run: python scripts/tests/test_lane_table_single_source.py
 """
@@ -147,6 +150,42 @@ check("zai-glm-* (z.ai direct lane) reads prepaid",
       pr.plan_of("zai-glm-5-3") == "prepaid")
 check("an unknown id stays visible as unknown",
       pr.plan_of("weird-thing") == "unknown" and pr.plan_of("") == "unknown")
+
+# (f) the two halves of a row agree — the #1556 drift, now inside ONE row.
+# Coordinator review on #1569: a row reading `ds@ PAYG` / `prepaid` survived
+# the whole suite, because (a) compares the table with itself. This map is a
+# LITERAL: lane label -> the plans that label may carry, written here and not
+# derived from the table. A row whose lane says one plan and whose plan says
+# another turns red; so does a row under a label this map does not list, and
+# a label no row carries any more — both are decisions, taken here.
+print("#1556 — the two halves of every row agree (lane -> plans it may carry)")
+LANE_PLANS = {
+    "ds@ PAYG": {"payg"},
+    "gc@ GLM Coding": {"prepaid"},
+    "mmc@ MiniMax": {"prepaid"},
+    "cx@ Sol (OpenAI Pro)": {"prepaid"},
+    "cx@ Terra (OpenAI Pro)": {"prepaid"},
+    "cx@ Luna (OpenAI Pro)": {"prepaid"},
+    "kc@ Kimi Coding": {"forfait-cancelled"},
+    "vllm@ swift (local)": {"local"},
+    # an unnamed lane: the served id stands as its own label
+    "frognano-4b": {"local"},
+    # Kept decision (coordinator review, 08/12): the label carries the Qwen
+    # Token Plan alias (prepaid) AND the local engine id `qwen3.6-35b-a3b`,
+    # which the `^qwen` family rule names `qwen-token-plan`. Renaming a lane
+    # label is out of the #1556 scope; the label itself: #1571.
+    "qwen-token-plan": {"prepaid", "local"},
+}
+_row_lanes = {lane for lane, _plan in lt.EXACT_ROWS.values()}
+check("LANE_PLANS lists exactly the lanes the rows carry",
+      set(LANE_PLANS) == _row_lanes,
+      f"map labels no row carries={sorted(set(LANE_PLANS) - _row_lanes)} "
+      f"row labels absent from the map={sorted(_row_lanes - set(LANE_PLANS))}")
+for mid, (lane, plan) in sorted(lt.EXACT_ROWS.items()):
+    allowed = LANE_PLANS.get(lane)
+    check(f"row {mid!r}: plan {plan!r} is allowed under lane {lane!r}",
+          allowed is not None and plan in allowed,
+          f"lane allows {sorted(allowed) if allowed is not None else 'nothing: label not listed'}")
 
 print()
 if FAILS:

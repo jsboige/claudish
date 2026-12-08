@@ -157,8 +157,6 @@ ROLE_RE = re.compile(r'^claude-(opus|sonnet|haiku|fable)')
 PLAN = _LT.PLAN
 
 
-
-
 def parse_ts(s: str):
     m = TS_RE.match(s)
     if not m:

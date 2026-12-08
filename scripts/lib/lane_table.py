@@ -15,6 +15,12 @@ import os
 import re
 import sys
 
+# `bare_roles` is a sibling file, and the readers load THIS module by path
+# (spec_from_file_location), which puts no directory on sys.path for it: the
+# line below puts scripts/lib first for whoever loads the module. Harmless
+# today because no module there shadows a standard-library name (measured
+# 08/12 on #1556: 8 modules, 0 stdlib names). A file named like a stdlib
+# module added to scripts/lib would then shadow it in every reader process.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from bare_roles import BARE_ROLE_RE
@@ -48,6 +54,12 @@ EXACT_ROWS = {
     # --- local engines (free) ---
     "swift-1.5-27b": ("vllm@ swift (local)", "local"),
     "swift-1.5-27b-no-thinking": ("vllm@ swift (local)", "local"),
+    # A local engine since #746 (payg-by-role.py). Its LANE label is the
+    # traffic reader's: the `^qwen` family rule below names it
+    # `qwen-token-plan`. The two halves of this row do not agree on the plan
+    # a name suggests — the row is a kept decision, pinned as an allowed pair
+    # (LANE_PLANS in the test); renaming a label is out of #1556's scope.
+    # Follow-up (measure, then relabel or keep): #1571.
     "qwen3.6-35b-a3b": ("qwen-token-plan", "local"),
     "frognano-4b": ("frognano-4b", "local"),
     # --- PAYG (metered) ---
@@ -100,8 +112,12 @@ PLAN_FAMILY = [
     (re.compile(r"^(?:glm-|zai-glm-)"), "prepaid"),
     # `z-ai_glm-*` is the OpenRouter CATALOGUE spelling (`z-ai/glm-4.5-air`,
     # `/` flattened to `_` in capture filenames), not the z.ai forfait lane.
-    # Measured on the wire 14/11 (review c.6891755835): served
-    # `z-ai_glm-4.5-air` with parser=openai. OpenRouter bills per token: PAYG.
+    # Measured on the wire 14/11 (review c.6891755835): the client sends bare
+    # `glm-4.5-air`, the hub's vendor-prefix resolution maps it to the
+    # OpenRouter entry, and the response is served `z-ai_glm-4.5-air` with
+    # parser=openai (req-1-18737-2026-11-14T15-20-21-500Z-direct.json, an RSM
+    # condensation checkpoint). OpenRouter bills per token: PAYG. The bare
+    # `glm-4.5-air` above stays prepaid — that spelling is the z.ai direct lane.
     (re.compile(r"^z-ai_glm-"), "payg"),
     (re.compile(r"^MiniMax-"), "prepaid"),
 ]
