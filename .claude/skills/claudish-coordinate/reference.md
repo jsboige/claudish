@@ -245,7 +245,7 @@ Lecture :
   vLLM sur GPU : 189 événements pilote en 1,5 s ont provoqué un hard hang le 30/08, `Bugcheck=0`, sans dump).
   Isolé = action ciblée, et **seulement là** la question « qui ? » a un sens.
 - Sidecar `/health` **sans** `activeStreams` = image antérieure à #37 → court-circuit 429 et failover absents.
-- Un fichier récent dans `D:\claudish-captures` prouve seulement que la requête a été **servie localement**, ce qui recouvre **deux** cas : (a) le sidecar était en AUTONOMOUS, (b) un échec de forward **isolé**, servi localement au compteur `[1/2]`, sans jamais franchir l'hystérésis — le sidecar est resté NOMINAL. **Une capture ne prouve donc PAS un basculement.** Corrigé le 28/08 après m'être trompé sur ce point dans ce runbook même : la capture de 03:17:51Z était un `AbortError` isolé en pleine santé du hub.
+- Un fichier récent dans `D:\claudish-captures` prouve seulement que la requête a été **servie localement**, ce qui recouvre **deux** cas : (a) le sidecar était en AUTONOMOUS, (b) un échec de forward **isolé**, servi localement au compteur `[1/3]` (corpus antérieurs à #1526 : `[1/2]`), sans jamais franchir l'hystérésis — le sidecar est resté NOMINAL. **Une capture ne prouve donc PAS un basculement.** Corrigé le 28/08 après m'être trompé sur ce point dans ce runbook même : la capture de 03:17:51Z était un `AbortError` isolé en pleine santé du hub.
 - **Le discriminant est le log, jamais le fichier.** Trancher avec :
   ```bash
   docker logs claudish-sidecar --since 14h --timestamps 2>&1 | grep -E "\[Relay\] (upstream|forward failed)"
@@ -253,8 +253,9 @@ Lecture :
   **Compter les épisodes, pas seulement les repérer** : un `DOWN` isolé et quatorze bascules en
   47 min ne se lisent pas pareil. Le 28/08 19:47:30Z→20:42:51Z : **14 `DOWN` / 14 `NOMINAL`**, chaque
   `DOWN` tombant **21-33 s** après le retour précédent — soit les deux premières sondes suivantes.
-  Mécanique : `HEARTBEAT_INTERVAL_MS=10_000`, `HEARTBEAT_TIMEOUT_MS=4_000`, `FAIL_THRESHOLD=2`
-  (`relay.ts`) → 20 s suffisent. **Ce n'était pas une mort du hub** : la sonde profonde (appel modèle
+  Mécanique : `HEARTBEAT_INTERVAL_MS=10_000`, `HEARTBEAT_TIMEOUT_MS=4_000`, `FAIL_THRESHOLD=2` au
+  moment de cette mesure (3 depuis #1526)
+  (`relay.ts`) → 20 s suffisaient, 20-30 s désormais. **Ce n'était pas une mort du hub** : la sonde profonde (appel modèle
   complet jusqu'à `message_stop`) a réussi 14 fois dans la même fenêtre, le hub servait ma session
   en continu et répondait à po-2023 à 19:55:36Z. Une bascule mesure la **latence/joignabilité** du
   hub, pas sa vie. Ne pas rapporter « le hub est tombé N fois ».
@@ -272,7 +273,7 @@ Lecture :
   la charge I/O de la compaction (timing concordant, **non prouvé**), le second le restart drainé.
   Avant d'ouvrir une enquête sur un épisode 00:47→03:05Z : lire `compaction.log`, vérifier que le run
   couvre l'heure de l'épisode, et qualifier « candidat compaction, non prouvé » plutôt qu'attribuer.
-  `DOWN after 2 failure(s) → AUTONOMOUS` puis `healthy again → NOMINAL` borne un vrai épisode ; `served LOCALLY [1/2 before AUTONOMOUS]` est un incident isolé sans basculement. Rapprocher ensuite chaque épisode d'une cause externe (deploy, restart drainé, crash backend Docker, reboot hôte) — un épisode **sans** cause identifiée est le seul qui mérite une enquête.
+  `DOWN after N failure(s) → AUTONOMOUS` (N = `FAIL_THRESHOLD`, 3 depuis #1526) puis `healthy again → NOMINAL` borne un vrai épisode ; `served LOCALLY [1/3 before AUTONOMOUS]` (corpus antérieurs : `[1/2]`) est un incident isolé sans basculement. Rapprocher ensuite chaque épisode d'une cause externe (deploy, restart drainé, crash backend Docker, reboot hôte) — un épisode **sans** cause identifiée est le seul qui mérite une enquête.
 
 **Matrice `settings.json` de la flotte (mandat user 20/10, « une bonne dizaine de fois »).** Le coordinateur doit savoir ce que contient le `~/.claude/settings.json` de chaque machine du roster.
 

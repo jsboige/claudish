@@ -74,8 +74,8 @@ that order would read a future field order as a missing value.
 
 The AUTONOMOUS transitions are NOT counted here: that table is
 `relay-episodes.py` (PR #1255), and counting them by grepping `AUTONOMOUS`
-overcounts ~6x (the word also appears in the `[x/2 before AUTONOMOUS]` suffix
-of every fallback line).
+overcounts ~6x (the word also appears in the `[x/3 before AUTONOMOUS]` suffix
+of every fallback line; `[x/2]` on corpora written before #1526).
 
 A control line is always printed (`looks` / `parsed` / `unparsed`): an
 instrument that measures nothing must say so.

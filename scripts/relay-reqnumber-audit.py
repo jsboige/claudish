@@ -53,8 +53,9 @@ TRAPS (each one produces a wrong-but-plausible acceptance row):
   T1 A whole-life window on a seat that ever served locally reports several
      distinct reqN — read as "the fix works". It does not: `[Request]` lines
      are the tell, and they must be 0 for the row to mean anything.
-  T2 A per-request relay line ("→ this request served LOCALLY [2/2 before
-     AUTONOMOUS]") mentions AUTONOMOUS without being a transition. Counting the
+  T2 A per-request relay line ("→ this request served LOCALLY [2/3 before
+     AUTONOMOUS]"; "[2/2]" on corpora written before #1526) mentions AUTONOMOUS
+     without being a transition. Counting the
      word instead of the transition inflates the episode count and moves the
      trim point; the anchors are the mode name at END of line, the arrow form,
      and a no-arrow fallback for a log whose arrow did not survive encoding —

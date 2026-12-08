@@ -86,8 +86,9 @@ TRAPS (each one produces a wrong-but-plausible answer if you skip it):
   T6 The seat's role vocabulary is NOT the hub's: the hub answers role=hub, a
      sidecar answers role=relay-nominal|relay-autonomous. Reading the seat's
      role as the entry form's would make the probe call a sidecar "the hub".
-  T7 A per-request relay line ("→ this request served LOCALLY [1/2 before
-     AUTONOMOUS]") MENTIONS a mode without BEING a transition. Reading those
+  T7 A per-request relay line ("→ this request served LOCALLY [1/3 before
+     AUTONOMOUS]"; "[1/2]" on corpora written before #1526) MENTIONS a mode
+     without BEING a transition. Reading those
      as transitions dates the outage to a per-request failure instead of the
      mode change, and the report then claims a transition that never happened.
   T8 A single large `docker logs --tail N` can return **0 lines** on a
@@ -176,9 +177,9 @@ def scan_relay_log(text: str) -> dict:
     """Read the seat's relay log: last TRANSITION (mode + when), last served.
 
     T7: a transition carries the arrow and a mode name. The per-request lines
-    ("→ this request served LOCALLY [1/2 before AUTONOMOUS]") mention a mode
-    without being one — reading them as transitions dates the outage to the
-    wrong second.
+    ("→ this request served LOCALLY [1/3 before AUTONOMOUS]", "[1/2]" on
+    corpora written before #1526) mention a mode without being one — reading
+    them as transitions dates the outage to the wrong second.
     """
     mode = None
     since = None

@@ -5,8 +5,9 @@
  * "Il faudra des tests unitaires pour s'assurer que la prochaine fois que
  * po-2025 crashe, le cluster continue à tourner sans lui."
  *
- * relay.test.ts already pins the state machine — two consecutive heartbeat
- * failures flip `alive` to false, recovery needs 3 OK + 60 s + a deep probe.
+ * relay.test.ts already pins the state machine — FAIL_THRESHOLD (3 since
+ * #1526) consecutive heartbeat failures flip `alive` to false, recovery needs
+ * 3 OK + 60 s + a deep probe.
  * What it cannot pin is the property that matters to a CLIENT: with the hub
  * dead, does a real turn still terminate? That is this file's job, on a real
  * listening sidecar (same harness as relay-keyless-forward.test.ts, and for
@@ -185,16 +186,19 @@ describe("hub death — the client turn must still terminate", () => {
     await res.text();
     expect(state.consecutiveFail).toBeGreaterThan(0);
     // ONE failure is not a flip: an ordinary hiccup must not cost the fleet a
-    // second of relay mode. The threshold is two.
+    // second of relay mode. The threshold is FAIL_THRESHOLD (3 since #1526).
     expect(state.alive).toBe(true);
   }, 30_000);
 
-  test("D4 two dead-hub turns flip the state, and /health stops claiming `relay-nominal`", async () => {
+  test("D4 three dead-hub turns flip the state, and /health stops claiming `relay-nominal`", async () => {
     const state = await spinSidecarOnDeadHub();
     // Drive it the way production does — through real forwards, never by
     // poking the state. (The 10 s prober tick calls markFail internally and is
     // not exported; faking the internals would pin a private detail instead of
-    // the behaviour.)
+    // the behaviour.) Three turns since #1526 (FAIL_THRESHOLD = 3): each one
+    // adds a failure, so a heartbeat tick landing in between can only make the
+    // flip arrive sooner — never later than the third.
+    await (await postMessages(true)).text();
     await (await postMessages(true)).text();
     await (await postMessages(true)).text();
     expect(state.alive).toBe(false);

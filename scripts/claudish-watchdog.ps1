@@ -1312,8 +1312,9 @@ if (-not $result.Hang) {
 }
 
 # Hang signal. One failed 90s probe is not proof: the proxy may simply be under
-# load. Require two consecutive cycles (~15 min apart), mirroring the relay's own
-# failover hysteresis, before paying the cost of dropping every live stream.
+# load. Require two consecutive cycles (~15 min apart) before paying the cost of
+# dropping every live stream. Same consecutive-failure shape as the relay's own
+# hysteresis, not the same number: the relay arms on three failures (#1526).
 $consecutive = $consecutive + 1
 if ($consecutive -lt 2) {
     Write-Log "HANG SIGNAL 1/2 (uptime=${uptimeHours}h): $($result.Detail) — waiting for confirmation next cycle, NO restart"

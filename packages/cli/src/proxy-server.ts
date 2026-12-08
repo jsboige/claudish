@@ -3660,7 +3660,7 @@ export async function createProxyServer(
   // "never observed"; it has been observed once now, fleet-wide.
   //
   // So: streams in flight and nothing moving → 503, which is the signal the
-  // probers already act on (2 failures, 10s apart → AUTONOMOUS). `status` stays
+  // probers already act on (3 failures, 10s apart → AUTONOMOUS). `status` stays
   // first and the body keeps `activeStreams`, so the drain script and the
   // watchdog are unaffected; the two new fields explain a demotion after the fact.
   //
