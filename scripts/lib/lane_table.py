@@ -54,13 +54,13 @@ EXACT_ROWS = {
     # --- local engines (free) ---
     "swift-1.5-27b": ("vllm@ swift (local)", "local"),
     "swift-1.5-27b-no-thinking": ("vllm@ swift (local)", "local"),
-    # A local engine since #746 (payg-by-role.py). Its LANE label is the
-    # traffic reader's: the `^qwen` family rule below names it
-    # `qwen-token-plan`. The two halves of this row do not agree on the plan
-    # a name suggests — the row is a kept decision, pinned as an allowed pair
-    # (LANE_PLANS in the test); renaming a label is out of #1556's scope.
-    # Follow-up (measure, then relabel or keep): #1571.
-    "qwen3.6-35b-a3b": ("qwen-token-plan", "local"),
+    # A local engine since #746 (payg-by-role.py). The `^qwen` family rule
+    # below would name it `qwen-token-plan`; #1571 measured it on the hub:
+    # 3 requests in 24 h to 08/12 10:05Z, each served as `swift-1.5-27b` by
+    # `vllm-myia@swift-1.5-27b`, no cache field, id absent from the Token
+    # Plan's model list. The row now carries the local-engine label — an
+    # explicit id is read before every family rule (#1543/#1547).
+    "qwen3.6-35b-a3b": ("vllm@ swift (local)", "local"),
     "frognano-4b": ("frognano-4b", "local"),
     # --- PAYG (metered) ---
     "deepseek-flash": ("ds@ PAYG", "payg"),
