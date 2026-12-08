@@ -1,28 +1,33 @@
 /**
  * #1209 (2/2) — the client-gone seam, on v14.
  *
- * `main`'s `proxy-server-client-gone.test.ts` (49 KB) was never on this
- * branch, and most of it needs machinery this base does not have: the mark's
- * PRODUCER (ComposedHandler's answer to a client that closed its connection),
- * the patient's backoff ladder, and `syncClientAbortSignal` /
- * `combineAbortSignals` — all part of #1209/#1216, which the #641 R1 sync
- * does NOT port (see the R1 PR body: the #1216 answer shape and the boot
- * probe are named gaps).
+ * `main`'s `proxy-server-client-gone.test.ts` (49 KB) was never on this branch.
+ * The #641 R1 sync brought only the READ half: `handlers/shared/client-gone.ts`
+ * (the mark and its one predicate) plus the two guards that read it —
+ * `FallbackHandler` (a candidate that "served" a client who is gone must not be
+ * credited) and `applyFailoverNotices` (a recovery notice must not be spent on
+ * an answer nobody received). Those guards were inert until a producer existed.
  *
- * What the merge DID bring to this base is the READ half, and it is real code
- * here now: `handlers/shared/client-gone.ts` (the mark and its one predicate)
- * plus the two guards that read it — `FallbackHandler` (a candidate that
- * "served" a client who is gone must not be credited) and
- * `applyFailoverNotices` (a recovery notice must not be spent on an answer
- * nobody received). Those guards are inert until a producer exists, so this
- * file pins them at the unit level: the guard, the mark, and the two
- * consequences.
+ * #641 R3a (this file's second half) PORTS THE PRODUCER:
+ *   - `syncClientAbortSignal` / `combineAbortSignals` in ComposedHandler — the
+ *     client's own signal rides every fetch of a NON-streaming request;
+ *   - `answerClientGone` — ONE builder for the marked 200 turn, used at every
+ *     site where the client can leave: before headers (whatever NAME the abort
+ *     arrives under), in the connect-retry ladder (the old 499 becomes the
+ *     marked turn), the policy-refusal retry, the parameter-recovery retry, the
+ *     401 re-auth retry, and the `stream:false` condensation mid-answer;
+ *   - the route's own guards: the cascade's `response.ok` bookkeeping, the
+ *     walk's served credit, the refusal to WALK for a departed client, and the
+ *     capability condensation's question budget. The first three are pinned in
+ *     `proxy-server-overload-walk-route.test.ts` (W22/W23/W24), where the walk
+ *     harness already lives.
  *
- * Dropped from main's file, and why:
- *   - `syncClientAbortSignal` / `combineAbortSignals` pins — neither export
- *     exists on this base (they arrive with #1216).
- *   - the terminal-answer describe (the marked 200, the cancellation at each
- *     re-issue site) — it needs the producer and the patient ladder.
+ * Not ported, because this base has no such site: main's patient overload
+ * backoff, its in-stream rate-limit temporizing, and the #1505 last-step cap.
+ *
+ * The scoping is a decision, so it has its own pin: streaming requests are NOT
+ * bound to the client signal (the relay passthrough and the never-hang contract
+ * own that path; #1209 scopes this fix to the sync path).
  *
  * #641 R3a: the boot capability probe is BACK on this base. The R1 sync had
  * dropped `fork/client-gone-detect.ts` ("nothing reads it here"); it is ported
@@ -31,10 +36,21 @@
  * of main's file. The main-side runtime matrix was measured on a different
  * adapter: on this seat's bun 1.3.13, Bun.serve reports "detected". The probe
  * measures the adapter actually used here, not the version in isolation.
+ *
+ * Harness shape copied from the sibling route suites: the real proxy in-process
+ * via `createProxyServer()` (port 0 → ephemeral, returned as `proxy.port`), a
+ * raw `net.Socket` as the client, and `installStubFetch` for the upstream —
+ * never `Bun.serve` (#604: a Bun.serve created after any node:http server in
+ * the same `bun test` process is unreachable).
  */
 
-import { describe, expect, test } from "bun:test";
-import { Hono } from "hono";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import net from "node:net";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { type Context, Hono } from "hono";
+import { resetCapabilityVocabForTests } from "./fork/capability-vocabulary.js";
 import {
   getClientGoneDetection,
   probeClientGoneDetection,
@@ -44,6 +60,11 @@ import {
 } from "./fork/client-gone-detect.js";
 import type { ClientGoneDetection } from "./fork/client-gone-detect.js";
 import { armFailover, resetFailoverForTests } from "./fork/failover.js";
+import {
+  ComposedHandler,
+  combineAbortSignals,
+  syncClientAbortSignal,
+} from "./handlers/composed-handler.js";
 import { FallbackHandler } from "./handlers/fallback-handler.js";
 import { CLIENT_GONE_HEADER, isClientGoneResponse } from "./handlers/shared/client-gone.js";
 import { applyFailoverNotices } from "./handlers/shared/failover-stream-notice.js";
@@ -52,12 +73,260 @@ import {
   setPolicyRetryBackoffForTests,
 } from "./handlers/shared/stream-parsers/policy-refusal.js";
 import type { ModelHandler } from "./handlers/types.js";
+import type { ProviderTransport } from "./providers/transport/types.js";
 import { createProxyServer } from "./proxy-server.js";
+import { hangUntilAborted, installStubFetch } from "./test-support/stub-fetch.js";
 import type { ProxyServer } from "./types.js";
+
+// ---- harness (route-level cases) --------------------------------------------
+//
+// Same hermeticism contract as the sibling route suites: the real
+// `~/.claudish/config.json` is backed up and replaced with `{}` for the run and
+// restored afterwards (byte-for-byte), every credential/relay/capture knob is
+// cleared, and the capture dir is a throwaway. A crashed run leaves nothing
+// behind that a later request could read as this machine's own config.
+
+const CONFIG_DIR = join(homedir(), ".claudish");
+const REAL_CONFIG_PATH = join(CONFIG_DIR, "config.json");
+let configBackup: string | null = null;
+let configExisted = false;
+
+const SANDBOXED_KEYS = [
+  "OPENAI_API_KEY",
+  "OPENAI_CODEX_API_KEY",
+  "OPENROUTER_API_KEY",
+  "ZAI_API_KEY",
+  "GEMINI_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "DEEPSEEK_API_KEY",
+  "MINIMAX_API_KEY",
+  "LITELLM_API_KEY",
+  "CLAUDISH_PROXY_KEY",
+  "CLAUDISH_PROXY_KEY_PREVIOUS",
+  "CLAUDISH_RELAY_UPSTREAM",
+  "CLAUDISH_NO_ANTHROPIC",
+  "CLAUDISH_FAILOVER_ACTIVE",
+  "CLAUDISH_CAPTURE_DIR",
+  // The cloud-models warm paginates while it has a nextCursor; a stub that
+  // answers every page 503 keeps `ensureCatalogReady(5000)` pending past this
+  // pin's 5 s bound, so the request never reaches its upstream. These pins
+  // measure the client-gone seam, not the warm-up: the documented kill switch
+  // (independent of `skipBackgroundWarmers`, which would also skip the
+  // `/health` capability probe this suite is required to read) + a seeded
+  // in-memory catalog below.
+  "CLAUDISH_DISABLE_CATALOG_WARM",
+  // #83 knobs: a host that has the vocabulary ON must not leak it into a
+  // test's condensation rail (the pin below sets its own values).
+  "CLAUDISH_CAPABILITY_VOCAB",
+  "CLAUDISH_CAPABILITY_QUERY_MAX_ASKS",
+];
+const savedEnv: Record<string, string | undefined> = {};
+
+let proxy: ProxyServer | null = null;
+let restoreFetch: (() => void) | null = null;
+let restoreConsoleLog: (() => void) | null = null;
+let capDir = "";
+
+const nativeFetch = globalThis.fetch;
+const isLoopback = (url: string) => /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/)/.test(url);
+
+/** The custom endpoint the route-level cases call. A catalog provider cannot be
+ *  used here: `openai@gpt-4o` is WIRE-routed, and with no cloud catalog on a
+ *  sandboxed HOME the route refuses it with a 400 before any upstream call
+ *  (`wire-handler.ts` — measured: the handler answered 400, zero fetch). A
+ *  custom endpoint is resolved from config alone, so the pin measures the
+ *  client-gone seam and nothing else. */
+const CG_ENDPOINT = "cg-ep";
+const CG_MODEL = `${CG_ENDPOINT}@test-model`;
+const CG_UPSTREAM = "http://upstream.test/cg/v1/chat/completions";
+
+function sandbox(): void {
+  configExisted = existsSync(REAL_CONFIG_PATH);
+  configBackup = configExisted ? readFileSync(REAL_CONFIG_PATH, "utf-8") : null;
+  mkdirSync(CONFIG_DIR, { recursive: true });
+  writeFileSync(
+    REAL_CONFIG_PATH,
+    JSON.stringify({
+      version: "1.0.0",
+      defaultProfile: "default",
+      profiles: {},
+      customEndpoints: {
+        [CG_ENDPOINT]: {
+          kind: "simple",
+          url: "http://upstream.test/cg/v1",
+          format: "openai",
+          apiKey: "test-key",
+        },
+      },
+    }),
+    "utf-8"
+  );
+  for (const k of SANDBOXED_KEYS) {
+    savedEnv[k] = process.env[k];
+    delete process.env[k];
+  }
+  process.env.OPENAI_API_KEY = "sk-test-client-gone";
+  process.env.CLAUDISH_DISABLE_CATALOG_WARM = "1";
+  capDir = join(tmpdir(), `claudish-client-gone-${process.pid}-${Date.now()}`);
+  process.env.CLAUDISH_CAPTURE_DIR = capDir;
+}
+
+function restore(): void {
+  if (configBackup !== null) {
+    writeFileSync(REAL_CONFIG_PATH, configBackup, "utf-8");
+  } else if (!configExisted && existsSync(REAL_CONFIG_PATH)) {
+    try {
+      rmSync(REAL_CONFIG_PATH);
+    } catch {}
+  }
+  configBackup = null;
+  configExisted = false;
+  for (const k of SANDBOXED_KEYS) {
+    if (savedEnv[k] === undefined) delete process.env[k];
+    else process.env[k] = savedEnv[k];
+  }
+  try {
+    rmSync(capDir, { recursive: true, force: true });
+  } catch {}
+}
+
+beforeEach(() => {
+  sandbox();
+});
+
+afterEach(async () => {
+  // The restore must not depend on the shutdown succeeding: a `finally` keeps
+  // the fetch stub from leaking into whatever file runs next in this process.
+  try {
+    if (proxy) await proxy.shutdown();
+  } finally {
+    proxy = null;
+    if (restoreFetch) {
+      restoreFetch();
+      restoreFetch = null;
+    }
+  }
+  if (restoreConsoleLog) {
+    restoreConsoleLog();
+    restoreConsoleLog = null;
+  }
+  // Module-global test hooks: never let one test's timings leak into the next.
+  setPolicyRetryBackoffForTests(null);
+  resetCapabilityVocabForTests();
+  setClientGoneDetectionForTests("pending");
+  restore();
+});
+
+function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`timeout after ${ms} ms — ${what}`)), ms);
+    p.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      }
+    );
+  });
+}
+
+/** A promise the test resolves by hand, at a chosen moment of the handler's run. */
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+/** One raw HTTP/1.1 POST over a real socket — the only way to close a client. */
+async function openPost(port: number, body: Record<string, unknown>): Promise<net.Socket> {
+  const sock = net.connect(port, "127.0.0.1");
+  await new Promise<void>((resolve, reject) => {
+    sock.once("connect", () => resolve());
+    sock.once("error", reject);
+  });
+  const payload = JSON.stringify(body);
+  const head = [
+    "POST /v1/messages HTTP/1.1",
+    `Host: 127.0.0.1:${port}`,
+    "Content-Type: application/json",
+    `Content-Length: ${Buffer.byteLength(payload)}`,
+    "Connection: keep-alive",
+    "",
+    "",
+  ].join("\r\n");
+  sock.write(`${head}${payload}`);
+  return sock;
+}
+
+/** Captures what `log(…, true)` prints (console.log) until `restore` runs. */
+function captureConsoleLog(): { lines: string[]; restore: () => void } {
+  const lines: string[] = [];
+  const real = console.log;
+  console.log = (...args: unknown[]) => {
+    lines.push(args.map(String).join(" "));
+  };
+  return {
+    lines,
+    restore: () => {
+      console.log = real;
+    },
+  };
+}
 
 // ---- the seams (scoping is a decision, so it is pinned by name) --------------
 
 describe("#1209 (2/2) — the client-gone seam", () => {
+  test("syncClientAbortSignal: bound for stream:false, undefined for stream:true", () => {
+    const ac = new AbortController();
+    const c = { req: { raw: { signal: ac.signal } } } as unknown as Context;
+    expect(syncClientAbortSignal(c, { stream: false })).toBe(ac.signal);
+    expect(syncClientAbortSignal(c, {})).toBe(ac.signal);
+    expect(syncClientAbortSignal(c, undefined)).toBe(ac.signal);
+    expect(syncClientAbortSignal(c, { stream: true })).toBeUndefined();
+    // No request to read a signal from (non-HTTP callers): nothing to bind.
+    expect(syncClientAbortSignal({} as unknown as Context, { stream: false })).toBeUndefined();
+  });
+
+  test("combineAbortSignals: a lone signal is returned as is; either input aborts the pair", () => {
+    const a = new AbortController();
+    const b = new AbortController();
+    expect(combineAbortSignals(undefined, undefined)).toBeUndefined();
+    expect(combineAbortSignals(a.signal, undefined)).toBe(a.signal);
+    expect(combineAbortSignals(undefined, b.signal)).toBe(b.signal);
+    const both = combineAbortSignals(a.signal, b.signal)!;
+    expect(both.aborted).toBe(false);
+    b.abort("client gone");
+    expect(both.aborted).toBe(true);
+    expect(both.reason).toBe("client gone");
+    // and the other direction, on a fresh pair
+    const c2 = new AbortController();
+    const d2 = new AbortController();
+    const both2 = combineAbortSignals(c2.signal, d2.signal)!;
+    c2.abort("call deadline");
+    expect(both2.aborted).toBe(true);
+    expect(both2.reason).toBe("call deadline");
+  });
+
+  test("combineAbortSignals: an input aborted BEFORE the call is not silently dropped", () => {
+    const a = new AbortController();
+    const b = new AbortController();
+    a.abort("already gone");
+    // An already-aborted input would never fire its "abort" listener again —
+    // the pair must resolve to it directly, not to a signal that never aborts.
+    const combined = combineAbortSignals(a.signal, b.signal)!;
+    expect(combined.aborted).toBe(true);
+    expect(combined.reason).toBe("already gone");
+    const b2 = new AbortController();
+    b2.abort("other side already gone");
+    expect(combineAbortSignals(new AbortController().signal, b2.signal)!.aborted).toBe(true);
+  });
+
   test("preStreamPolicyRetry: shouldStop is consulted BEFORE the attempt is counted", async () => {
     setPolicyRetryBackoffForTests([1, 1]);
     // Witness first (a zero is only a verdict next to a positive): with no stop
@@ -88,6 +357,507 @@ describe("#1209 (2/2) — the client-gone seam", () => {
     expect(stopped.attempts).toBe(0);
     expect(stopped.response).toBeNull();
   });
+});
+
+// ---- the handler's terminal answer (#641 R3a: the producer) -----------------
+//
+// Each test below is one place the client can leave on THIS base. The upstream
+// fetch must be cancelled at that moment, and nothing downstream may re-issue
+// for a client that is gone — the re-issue sites (the connect ladder, the
+// policy-refusal retry, the parameter-recovery retry, the 401 re-auth) would
+// otherwise each pay the body again, or end in a non-ok a cascade would walk
+// onto a paid step. The connect-ladder case lives in
+// composed-handler-recovery.test.ts (C-9, against a REAL refused port).
+
+/** One OpenAI chat-completion SSE frame. */
+function oaiChunk(delta: Record<string, unknown>, finish: string | null = null): string {
+  return `data: ${JSON.stringify({
+    id: "x",
+    object: "chat.completion.chunk",
+    created: 1,
+    model: "test-model",
+    choices: [{ index: 0, delta, finish_reason: finish }],
+  })}\n\n`;
+}
+
+/** A complete, ordinary answer — what a live client is owed at the end of a ladder. */
+function okSse(): Response {
+  const body = `${oaiChunk({ role: "assistant" })}${oaiChunk({ content: "ok" }, "stop")}data: [DONE]\n\n`;
+  return new Response(body, {
+    status: 200,
+    headers: { "content-type": "text/event-stream" },
+  });
+}
+
+/** The refusal class of #155: a plain 4xx carrying `invalid_prompt`. */
+const POLICY_REFUSAL_BODY = JSON.stringify({
+  error: {
+    code: "invalid_prompt",
+    message: "Invalid prompt: your prompt was flagged as potentially violating our usage policy.",
+  },
+});
+
+function abortError(): Error {
+  const err = new Error("The operation was aborted.");
+  err.name = "AbortError";
+  return err;
+}
+
+/** The three facts every client-gone answer shares. */
+function expectClientGone(res: Response): void {
+  expect(res.status).toBe(200);
+  expect(res.headers.get(CLIENT_GONE_HEADER)).toBe("1");
+  // Omitted on purpose (#1128): an answer nobody received served no one.
+  expect(res.headers.get("x-claudish-served-model")).toBeNull();
+}
+
+describe("#1209 (2/2) — the terminal answer to a client that left (#641 R3a)", () => {
+  const encoder = new TextEncoder();
+  const UPSTREAM = "http://upstream.test/v1/chat/completions";
+  type MessageBody = { type: string; content: unknown[]; stop_reason: string };
+
+  /** Runs one handled request over a Hono app; the fetch is the caller's. */
+  async function drive(
+    fetchImpl: (req: Request) => Response | Promise<Response>,
+    opts: {
+      signal?: AbortSignal;
+      requestInit?: Record<string, unknown>;
+      streamFormat?: "openai-sse" | "anthropic-sse";
+      stream?: boolean;
+      forceRefreshAuth?: () => void | Promise<void>;
+    } = {}
+  ): Promise<Response> {
+    const restoreStub = installStubFetch((req) => {
+      // A pin counts its OWN upstream only (#1076): CI runs the whole suite in
+      // one process, and work left behind by an earlier file may still fetch.
+      if (!req.url.startsWith(UPSTREAM)) {
+        return new Response("{}", { status: 503, headers: { "content-type": "application/json" } });
+      }
+      return fetchImpl(req);
+    });
+    try {
+      // Transport shape copied from policy-refusal-prestream.test.ts: a bare
+      // `streamFormat` field does not select the anthropic lane (#102) — the
+      // override does.
+      const transport = {
+        name: "test-provider",
+        displayName: "Test",
+        streamFormat: "openai-sse",
+        ...(opts.streamFormat ? { overrideStreamFormat: () => opts.streamFormat } : {}),
+        ...(opts.forceRefreshAuth ? { forceRefreshAuth: opts.forceRefreshAuth } : {}),
+        getEndpoint: () => UPSTREAM,
+        getHeaders: () => ({}),
+        ...(opts.requestInit ? { getRequestInit: () => opts.requestInit } : {}),
+      } as unknown as ProviderTransport;
+      const payload = {
+        model: "test-model",
+        max_tokens: 64,
+        stream: opts.stream ?? false,
+        messages: [{ role: "user", content: "hello" }],
+      };
+      const handler = new ComposedHandler(transport, "test-model", "test-model", 8462, {});
+      const app = new Hono();
+      app.post("/v1/messages", (c: Context) => handler.handle(c, payload));
+      return await app.request("/v1/messages", {
+        method: "POST",
+        body: JSON.stringify(payload),
+        headers: { "content-type": "application/json" },
+        ...(opts.signal ? { signal: opts.signal } : {}),
+      });
+    } finally {
+      restoreStub();
+    }
+  }
+
+  test("a client that aborts before headers gets a well-formed 200, marked, never a 500", async () => {
+    const ac = new AbortController();
+    let upstreamSignal: AbortSignal | undefined;
+    const reached = deferred();
+    const pending = drive(
+      (req) => {
+        upstreamSignal = req.signal;
+        reached.resolve();
+        // "thinking, no headers yet" — the measured shape of the incident.
+        return hangUntilAborted(req);
+      },
+      { signal: ac.signal }
+    );
+    await withTimeout(reached.promise, 5000, "the handler never reached the upstream");
+    expect(upstreamSignal).toBeDefined();
+    expect(upstreamSignal!.aborted).toBe(false);
+    ac.abort("client gone");
+
+    const res = await withTimeout(pending, 5000, "the handler never answered the aborted call");
+    expect(upstreamSignal!.aborted).toBe(true); // the upstream fetch WAS cancelled
+    expectClientGone(res);
+    const body = (await res.json()) as MessageBody;
+    expect(body.type).toBe("message");
+    expect(body.content).toEqual([]);
+    expect(body.stop_reason).toBe("end_turn");
+  }, 20000);
+
+  test("a client that leaves is answered whatever NAME the abort arrives under", async () => {
+    // The gate is the SIGNAL, never the error class: transports re-label an
+    // abort on their way out (main's OpenAIProviderTransport turns every
+    // AbortError into OpenAITimeoutError), so an error-name test would miss the
+    // very case this fixes. Here the rejection comes from the UPSTREAM side,
+    // with the request's own signal doing the firing — the shape the stub can
+    // produce without a transport.
+    const ac = new AbortController();
+    let calls = 0;
+    const pending = drive(
+      (req) =>
+        new Promise<Response>((_resolve, reject) => {
+          calls += 1;
+          req.signal.addEventListener("abort", () => reject(abortError()), { once: true });
+        }),
+      { signal: ac.signal }
+    );
+    await waitFor(() => calls >= 1, 5000, "the handler never reached the upstream");
+    ac.abort("client gone");
+
+    const res = await withTimeout(pending, 5000, "the handler never answered the aborted call");
+    expectClientGone(res);
+  }, 20000);
+
+  test("a transport's own signal is preserved, not replaced", async () => {
+    // LocalProviderTransport hands a 10-minute AbortSignal.timeout(): dropping
+    // it would trade a client-abort fix for an unbounded upstream.
+    const providerAbort = new AbortController();
+    let observed: AbortSignal | undefined;
+    const reached = deferred();
+    const pending = drive(
+      (req) => {
+        observed = req.signal;
+        reached.resolve();
+        // A plain 4xx: no patience, no retry — the handler answers at once.
+        return new Response("{}", { status: 404 });
+      },
+      { requestInit: { signal: providerAbort.signal } }
+    );
+    await withTimeout(reached.promise, 5000, "the handler never reached the upstream");
+    expect(observed).toBeDefined();
+    expect(observed).not.toBe(providerAbort.signal); // combined…
+    expect(observed!.aborted).toBe(false);
+    providerAbort.abort("transport timeout");
+    expect(observed!.aborted).toBe(true); // …and still carrying the transport's
+    await withTimeout(pending, 5000, "the handler never answered");
+  }, 20000);
+
+  test("a client that leaves MID-GENERATION cancels the upstream and gets no partial turn", async () => {
+    // Headers arrived long ago and the meter is running: this is where the
+    // incident's ≈90 K completion tokens were spent (generations finishing
+    // 12–359 s after the client's budget had expired).
+    const ac = new AbortController();
+    let upstreamSignal: AbortSignal | undefined;
+    const pending = drive(
+      (req) => {
+        upstreamSignal = req.signal;
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(oaiChunk({ role: "assistant" }) + oaiChunk({ content: "partial" }))
+            );
+            // What a real fetch does to a body when its signal fires.
+            req.signal.addEventListener("abort", () => controller.error(abortError()), {
+              once: true,
+            });
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+      { signal: ac.signal }
+    );
+    await waitFor(() => upstreamSignal !== undefined, 5000, "the upstream never started answering");
+    await sleepMs(50); // the parser has consumed the first tokens
+    expect(upstreamSignal!.aborted).toBe(false);
+    ac.abort("client gone");
+
+    const res = await withTimeout(pending, 5000, "the handler never answered the aborted call");
+    expect(upstreamSignal!.aborted).toBe(true); // the generation was cut, not left to finish
+    expectClientGone(res);
+    const body = (await res.json()) as MessageBody;
+    expect(body.content).toEqual([]); // not the parser's "[Upstream stream error …]" turn
+  }, 20000);
+
+  test("a client that leaves during the POLICY-REFUSAL RETRY gets no retry and no labeled refusal", async () => {
+    setPolicyRetryBackoffForTests([400, 400]);
+    const ac = new AbortController();
+    let calls = 0;
+    const pending = drive(
+      () => {
+        calls += 1;
+        return new Response(POLICY_REFUSAL_BODY, {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        });
+      },
+      { signal: ac.signal }
+    );
+    await waitFor(() => calls >= 1, 5000, "the handler never reached the upstream");
+    await sleepMs(100); // inside the first retry backoff (400 ms)
+    ac.abort("client gone");
+
+    const res = await withTimeout(
+      pending,
+      3000,
+      "the handler kept retrying for a client that is gone"
+    );
+    expect(calls).toBe(1); // no identical-body re-issue
+    expectClientGone(res);
+    expect(await res.text()).not.toContain("policy refusal");
+  }, 20000);
+
+  test("a client that leaves during the 401 re-auth retry is not an authentication failure", async () => {
+    const ac = new AbortController();
+    let calls = 0;
+    const refreshStarted = deferred();
+    const releaseRefresh = deferred();
+    const pending = drive(
+      () => {
+        calls += 1;
+        return new Response("unauthorized", { status: 401 });
+      },
+      {
+        signal: ac.signal,
+        // A token refresh takes seconds in production: hold it open.
+        forceRefreshAuth: () => {
+          refreshStarted.resolve();
+          return releaseRefresh.promise;
+        },
+      }
+    );
+    await withTimeout(refreshStarted.promise, 5000, "the auth refresh never started");
+    ac.abort("client gone"); // the client's budget expires while the token refreshes
+    releaseRefresh.resolve();
+
+    const res = await withTimeout(pending, 3000, "the handler never answered the aborted call");
+    expectClientGone(res); // neither the 401 envelope nor a reported auth failure
+  }, 20000);
+
+  test("NEGATIVE: a streaming client's signal is NOT the upstream's — relay and never-hang own that path", async () => {
+    const ac = new AbortController();
+    let upstreamSignal: AbortSignal | undefined;
+    let finishBody!: () => void;
+    const pending = drive(
+      (req) => {
+        upstreamSignal = req.signal;
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(oaiChunk({ role: "assistant" })));
+            finishBody = () => {
+              try {
+                controller.enqueue(encoder.encode(`${oaiChunk({}, "stop")}data: [DONE]\n\n`));
+                controller.close();
+              } catch {
+                // already closed
+              }
+            };
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+      { signal: ac.signal, stream: true }
+    );
+    const res = await withTimeout(pending, 5000, "the streaming response never opened");
+    expect(res.headers.get(CLIENT_GONE_HEADER)).toBeNull();
+    expect(upstreamSignal).toBeDefined();
+    expect(upstreamSignal).not.toBe(ac.signal); // never the client's own
+
+    ac.abort("client gone");
+    await sleepMs(100);
+    expect(upstreamSignal!.aborted).toBe(false); // this fix leaves that path alone
+
+    finishBody();
+    await res.text().catch(() => {}); // drain: the pump finalizes and clears its ping
+  }, 20000);
+
+  test("WITNESS: a client that STAYS is served the ordinary turn, unmarked", async () => {
+    // Every zero above is only a verdict next to a positive: same harness, same
+    // stub, the client simply does not leave — the answer is the upstream's.
+    const res = await withTimeout(
+      drive(() => okSse()),
+      5000,
+      "the handler never answered a live client"
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get(CLIENT_GONE_HEADER)).toBeNull();
+    const body = (await res.json()) as MessageBody;
+    expect(JSON.stringify(body.content)).toContain("ok");
+  }, 20000);
+});
+
+// ---- the route: a real socket closes while the upstream is thinking ----------
+
+describe("#1209 (2/2) — a stream:false client that hangs up (#641 R3a end to end)", () => {
+  test("cancels the upstream fetch, issues no retry, and leaves the proxy healthy", async () => {
+    const arrivals: Request[] = [];
+    let aborts = 0;
+    const reached = deferred();
+    // Every terminator of the handler prints through console.log (forceConsole),
+    // so the answer's own line tells WHERE it came from — the afterEach restores
+    // it if an assertion throws first.
+    const printed = captureConsoleLog();
+    restoreConsoleLog = printed.restore;
+
+    restoreFetch = installStubFetch((req) => {
+      if (isLoopback(req.url)) return nativeFetch(req);
+      // Only THIS pin's own upstream counts (#1076): the boot warmers are
+      // answered, never counted — and never allowed to page forever.
+      if (req.url !== CG_UPSTREAM) {
+        return new Response("{}", {
+          status: 503,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      arrivals.push(req);
+      req.signal.addEventListener(
+        "abort",
+        () => {
+          aborts += 1;
+        },
+        { once: true }
+      );
+      reached.resolve();
+      // "thinking, no headers yet" — the measured shape of the incident.
+      return hangUntilAborted(req);
+    });
+
+    proxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
+      quiet: true,
+    });
+    const port = proxy.port;
+
+    const sock = await openPost(port, {
+      model: CG_MODEL,
+      max_tokens: 16,
+      stream: false,
+      messages: [{ role: "user", content: "hi" }],
+    });
+
+    await withTimeout(reached.promise, 5000, "the proxy never reached the upstream");
+    expect(arrivals.length).toBe(1);
+    expect(arrivals[0].signal.aborted).toBe(false);
+
+    // The client's own budget expires: it closes its socket. The server sees
+    // the departure with the response unwritten and aborts the request.
+    sock.destroy();
+
+    await waitFor(
+      () => aborts >= 1,
+      5000,
+      "the upstream fetch was never cancelled after the client closed its socket"
+    );
+
+    // Settle window: the connect-retry ladder (and every other re-issue) must
+    // NOT run for a client that is gone — re-paying the body is the waste.
+    await sleepMs(400);
+    expect(arrivals.length).toBe(1);
+    expect(aborts).toBe(1);
+
+    // ONE operational line for ONE departure, naming the site that answered.
+    const gone = printed.lines.filter((line) => line.includes("[ClientGone]"));
+    expect(gone.length).toBe(1);
+    expect(gone[0]).toContain("before headers");
+    expect(gone[0]).not.toContain("connect-retry ladder");
+
+    const health = await fetch(`http://127.0.0.1:${port}/health`);
+    expect(health.status).toBe(200);
+    // #1209 2/2 — the runtime capability is published, not assumed. On THIS
+    // base the probe measures Bun.serve (the adapter the proxy serves on); this
+    // seat's bun 1.3.13 reports "detected" (see the boot-probe pins below). A
+    // runtime that loses the property must fail here rather than pass inert.
+    const settleUntil = Date.now() + 4000;
+    let verdict = ((await health.json()) as { clientGoneDetect?: string }).clientGoneDetect;
+    while (verdict !== "detected" && Date.now() < settleUntil) {
+      await sleepMs(100);
+      const again = await fetch(`http://127.0.0.1:${port}/health`);
+      verdict = ((await again.json()) as { clientGoneDetect?: string }).clientGoneDetect;
+    }
+    expect(verdict).toBe("detected");
+  }, 20000);
+
+  // The condensation rail (#83) is the LAST `response.ok` consumer on the
+  // answer's path, and it writes state BEFORE it appends anything
+  // (`state.asks++`, then the query). With the vocabulary ON, a marked answer
+  // used to spend one of the session's few questions on a client that had
+  // left — and the live request on that session found the cap reached.
+  // Route level, because the rail is a closure inside the route.
+  test("the marked answer spends none of the session's capability-question budget — the live request still gets it", async () => {
+    process.env.CLAUDISH_CAPABILITY_VOCAB = "1";
+    process.env.CLAUDISH_CAPABILITY_QUERY_MAX_ASKS = "1"; // ONE ask per session
+    resetCapabilityVocabForTests();
+    const session = { metadata: { user_id: "cg-capability-pin" } };
+    const printed = captureConsoleLog();
+    restoreConsoleLog = printed.restore;
+    const reached = deferred();
+    let upstreamCalls = 0;
+    restoreFetch = installStubFetch((req) => {
+      if (isLoopback(req.url)) return nativeFetch(req);
+      if (req.url !== CG_UPSTREAM) {
+        return new Response("{}", {
+          status: 503,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      upstreamCalls += 1;
+      if (upstreamCalls === 1) {
+        reached.resolve();
+        return hangUntilAborted(req); // "thinking" until the client leaves
+      }
+      return okSse(); // the live request is owed an ordinary answer
+    });
+    const liveBody = {
+      model: CG_MODEL,
+      max_tokens: 16,
+      stream: false,
+      messages: [{ role: "user", content: "hi" }],
+      ...session,
+    };
+    proxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
+      quiet: true,
+    });
+    const port = proxy.port;
+
+    // (1) the DEPARTED request: its marked answer walks the whole route.
+    const sock = await openPost(port, liveBody);
+    await withTimeout(reached.promise, 5000, "the proxy never reached the upstream");
+    sock.destroy();
+    await waitFor(
+      () => printed.lines.some((line) => line.includes("[ClientGone]")),
+      5000,
+      "no marked answer was produced"
+    );
+    await sleepMs(100); // the route's own tail is microtask work — let it land
+
+    // (2) the LIVE request on the same session: the ask is still unspent.
+    const live = await nativeFetch(`http://127.0.0.1:${port}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(liveBody),
+    });
+    expect(live.status).toBe(200);
+    const text = await live.text();
+    expect(text).toContain('"text":"ok'); // the upstream really served
+    expect(text).toContain("[claudish] Capability query"); // ← the contract
+
+    // (3) and the cap is REAL: a second live request on the same session gets
+    // nothing, so exactly ONE ask was spent — by the live answer above. Without
+    // this side, (2) would also pass if the cap were simply not wired.
+    const again = await nativeFetch(`http://127.0.0.1:${port}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(liveBody),
+    });
+    expect(again.status).toBe(200);
+    expect(await again.text()).not.toContain("[claudish] Capability query");
+  }, 20000);
 });
 
 // ---- the no-state rule -------------------------------------------------------

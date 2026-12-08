@@ -8,6 +8,9 @@
  *   C-9  — a client disconnect stops the loop and releases the request within
  *          a second. Reachable because `Request.signal` was measured firing in
  *          0.49–0.86 ms in the HELD shape (handler awaiting, no headers sent).
+ *          #1209 (2/2): the release is the MARKED 200 turn (`x-claudish-client-
+ *          gone`), never a 499 — a non-ok answer walked the cascade onto a paid
+ *          step for a client that is gone.
  *   C-11 — `--probe` and the config TUI's Test All still fail fast. Without the
  *          `x-claudish-no-recovery` guard this feature breaks both tools for
  *          exactly the fault they exist to diagnose, and misreports it as
@@ -32,6 +35,7 @@ import {
 } from "../recovery/test-helpers/capture-log.js";
 import { FakeClock } from "../recovery/test-helpers/fake-clock.js";
 import { ComposedHandler } from "./composed-handler.js";
+import { CLIENT_GONE_HEADER } from "./shared/client-gone.js";
 import { classifyConnectionError, markOwnTimeout } from "./shared/connection-error.js";
 
 /** A port nothing is listening on, taken and released so it is VERIFIED free. */
@@ -128,7 +132,8 @@ describe("C-9 — a client disconnect stops the retry loop within a second", () 
     // after the 120 s handoff grace, which is for a DELIBERATE tier-2 handoff.
     expect(releasedAt - abortedAt).toBeLessThan(1_000);
     expect(releasedAt - started).toBeLessThan(5_000);
-    expect(response.status).toBe(499);
+    expect(response.status).toBe(200);
+    expect(response.headers.get(CLIENT_GONE_HEADER)).toBe("1");
 
     // The loop exited and the episode released its timer at once.
     expect(episodeCount()).toBe(0);
@@ -161,7 +166,8 @@ describe("C-9 — a client disconnect stops the retry loop within a second", () 
     const started = performance.now();
     const response = await handler.handle(c, PAYLOAD);
     expect(performance.now() - started).toBeLessThan(1_000);
-    expect(response.status).toBe(499);
+    expect(response.status).toBe(200);
+    expect(response.headers.get(CLIENT_GONE_HEADER)).toBe("1");
     expect(episodeCount()).toBe(0);
   });
 });

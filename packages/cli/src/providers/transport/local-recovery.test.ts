@@ -314,7 +314,8 @@ describe("C-17 — a stopped local provider enters the ladder through refreshAut
 
     ac.abort(new DOMException("client gone", "AbortError"));
     const response = await p;
-    expect(response.status).toBe(499);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-claudish-client-gone")).toBe("1");
     expect(captured.status).not.toBe(401);
     expect(episodeCount()).toBe(0);
   });

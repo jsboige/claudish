@@ -111,6 +111,7 @@ import {
   isConnectionWalkClass,
   isOverloadWalkClass,
   setVisionAuthPolicy,
+  syncClientAbortSignal,
 } from "./handlers/composed-handler.js";
 import type { ComposedHandlerOptions } from "./handlers/composed-handler.js";
 import { FallbackHandler } from "./handlers/fallback-handler.js";
@@ -140,6 +141,7 @@ import {
 // #291 / #1057 — /health publishes the verdict of an ACTUAL write+unlink into
 // CLAUDISH_CAPTURE_DIR (async-refreshed cache, never a sync write here).
 import { captureBindWriteVerdict } from "./handlers/shared/capture-bind-probe.js";
+import { isClientGoneResponse } from "./handlers/shared/client-gone.js";
 // #565 (port-map row 1) — the admission census and the recoverable-turn
 // constructors its refusal answers with. See handlers/shared/context-overflow.ts.
 import {
@@ -1266,7 +1268,7 @@ export async function createProxyServer(
     sessionKey: string | null,
     wantsStreaming: boolean
   ): Promise<Response> => {
-    if (wantsStreaming || !response.ok) return response;
+    if (wantsStreaming || !response.ok || isClientGoneResponse(response)) return response;
     if (!sessionKey || !isCapabilityVocabEnabled(process.env)) return response;
     try {
       const message = await response.clone().json();
@@ -2243,6 +2245,14 @@ export async function createProxyServer(
         // walk, notice wrap, return — carries the tracked body or drains it.
         response = withBudgetRelease(response, releaseBudget);
       }
+      // #1209 (2/2): the client left — the marked answer is a NON-STATE. Every
+      // `response.ok` consumer below (nominal success: walls lifted, dwell pins
+      // released; step success: backoff cleared; a served step recorded for the
+      // notices) would book a verified recovery on an answer NO provider
+      // produced, for a client that will never read it. Return before any
+      // bookkeeping; the notices and the capability condensation read the same
+      // mark and pass it through.
+      if (isClientGoneResponse(response)) return response;
       if (response.ok) {
         if (role) {
           // #431 CR B1: name the step that actually served, for the notices.
@@ -2347,6 +2357,21 @@ export async function createProxyServer(
           (isOverloadWalkClass(response.status, errBody) || isConcurrencyRefusalWalk(response))
         ) {
           overloadWalked = true;
+          // #1209 (2/2): the walk is paid recovery work for a client — a
+          // `stream:false` client that has already left gets none. The
+          // predicate is the request's own signal (`syncClientAbortSignal`);
+          // whether it fires before the first write is a runtime property the
+          // process measures at boot (`fork/client-gone-detect.ts` → `/health`
+          // `clientGoneDetect`). Where the runtime never surfaces the
+          // departure the signal reads false and the walk proceeds exactly as
+          // before, bounded by the budget alone.
+          if (syncClientAbortSignal(c, body)?.aborted) {
+            log(
+              `[Failover] WALK ${role} skipped — stream:false client gone (HTTP ${response.status} on nominal ${requestedModel})`,
+              true // forceConsole — operational event, countable marker
+            );
+            return response;
+          }
           // #348: the walk is a recovery attempt paid out of the client's
           // REMAINING patience — CLAUDISH_FAILOVER_WALK_BUDGET_MS (default
           // 300 s, 0 = off, read per request) keeps the nominal attempt plus
@@ -2468,6 +2493,16 @@ export async function createProxyServer(
                   process.env
                 );
                 const targetResp = await targetHandler.handle(c, body);
+                // #1209 (2/2): the client left mid-attempt — the marked answer
+                // is a NON-state. Mirror the served return's shape (the lease
+                // is carried, so it is released with the bytes) but skip the
+                // success bookkeeping: a step that answered nobody proved
+                // nothing.
+                if (isClientGoneResponse(targetResp)) {
+                  return {
+                    served: walkRelease ? withBudgetRelease(targetResp, walkRelease) : targetResp,
+                  };
+                }
                 if (targetResp.ok) {
                   if (!target.step.roleRef) resetStepSuccess(walkRole, target.stepIndex);
                   // Only credit the owner that actually served: a delegation
