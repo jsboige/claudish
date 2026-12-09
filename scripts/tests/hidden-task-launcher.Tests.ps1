@@ -418,7 +418,7 @@ Describe 'Set-HiddenTaskLauncher (cmd.exe /c wrapper)' {
         $global:Mock.Current = New-MockTask -Execute 'cmd.exe' -Arguments ($script:WrapArgs -replace '^/c ', '/k ') `
             -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
         { & $script:SetPath -TaskName 'FixtureTask' -LauncherDir $script:WrapDir -DryRun } | Should -Throw '*do not start with /c*'
-        $global:Mock.Current = New-MockTask -Execute 'cmd.exe' -Arguments '/d /c powershell.exe -File x.ps1' `
+        $global:Mock.Current = New-MockTask -Execute 'cmd.exe' -Arguments '/d /c powershell.exe -NoProfile -ExecutionPolicy Bypass -File x.ps1' `
             -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
         { & $script:SetPath -TaskName 'FixtureTask' -LauncherDir $script:WrapDir -DryRun } | Should -Throw '*do not start with /c*'
     }
@@ -432,7 +432,7 @@ Describe 'Set-HiddenTaskLauncher (cmd.exe /c wrapper)' {
         # never a command line -- so this one, which merely ENDS with the
         # host's name and carries a -File, is refused too: without the
         # "starts with the host" rule it would be accepted and run verbatim.
-        $global:Mock.Current = New-MockTask -Execute 'cmd.exe' -Arguments ('/c "powershell.exe -File %HLTVAR%\guard.ps1"') `
+        $global:Mock.Current = New-MockTask -Execute 'cmd.exe' -Arguments ('/c "powershell.exe -NoProfile -ExecutionPolicy Bypass -File %HLTVAR%\guard.ps1"') `
             -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
         { & $script:SetPath -TaskName 'FixtureTask' -LauncherDir $script:WrapDir -DryRun } | Should -Throw '*not powershell*'
         $global:Mock.Current = New-MockTask -Execute 'cmd.exe' -Arguments '/c "copy -File a.ps1 powershell.exe"' `
@@ -458,7 +458,7 @@ Describe 'Set-HiddenTaskLauncher (cmd.exe /c wrapper)' {
         # a quoted token is a PATH: 'C:\Program Files\PowerShell\7\pwsh.exe' is
         # a host even though it has spaces. Refusing it would refuse the
         # default install of PowerShell 7.
-        $global:Mock.Current = New-MockTask -Execute 'cmd.exe' -Arguments '/c "C:\Program Files\PowerShell\7\pwsh.exe" -File %HLTVAR%\guard.ps1' `
+        $global:Mock.Current = New-MockTask -Execute 'cmd.exe' -Arguments '/c "C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -ExecutionPolicy Bypass -File %HLTVAR%\guard.ps1' `
             -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
         $out = (& $script:SetPath -TaskName 'FixtureTask' -LauncherDir $script:WrapDir -DryRun 2>&1) -join "`n"
         $out | Should -Match 'launcher command : '
