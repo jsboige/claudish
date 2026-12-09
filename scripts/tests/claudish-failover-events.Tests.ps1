@@ -1389,6 +1389,87 @@ exit /b 0
             $st.SliceMinutes | Should -Be 30
         }
 
+        # ---- #1605: the stored slice is read through the CALLER's bounds ----
+        # Get-FailoverNextSlice clamps an out-of-range stored value, but that
+        # clamp governs the NEXT slice only. The slice THIS tick closes its
+        # window with is read at the glue, and Get-FailoverWindowUntil does
+        # not clamp its caller: a stored 120 under a default of 30 would read
+        # a 120-minute window - four times the bound the operator set, the
+        # #1446 kill this PR exists to avoid - and a stored 3 under a floor
+        # of 5 would read below the floor the parameter promises. The glue's
+        # own comment says "an absent or out-of-range value reads as the
+        # default": both pins hold THAT reading, asserted on the width
+        # actually asked for (the step line and the stubbed --until), not on
+        # the record's SliceMinutes alone.
+
+        It '#1605: a state whose stored slice is ABOVE the default reads as the DEFAULT - the window asked for is the default width, never the stored one' {
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $fmt = 'yyyy-MM-ddTHH:mm:ss.fffZ'
+            # The two bounds the glue reads through, taken from the collector's
+            # own text so a future default change moves the pin with them.
+            $collectorText = [System.IO.File]::ReadAllText($script:CollectorPath)
+            $sliceMin = [int][regex]::Match($collectorText, '\[int\]\$SliceMinutes\s*=\s*(\d+)').Groups[1].Value
+            $floorMin = [int][regex]::Match($collectorText, '\[int\]\$MinSliceMinutes\s*=\s*(\d+)').Groups[1].Value
+            $sliceMin | Should -BeGreaterThan $floorMin
+            $now = Initialize-FeSlowReadFixture -SliceMinutes ($sliceMin * 4)
+            # The width is the behaviour at stake, not the read speed: drop
+            # the slow flag the fixture arms.
+            Remove-Item -LiteralPath (Join-Path $script:FeShimDir 'since_slow.flag') -Force
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'argv.txt'), '')
+
+            $run = Start-FeCollector -Tag 'adaptive-state-above'
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            # The step line asks for the default, and nowhere does the run say
+            # the stored four-times width.
+            $out | Should -Match ('step docker-logs-since t=\d+\.\ds timeout=\d+s slice={0}m since=' -f $sliceMin)
+            $out | Should -Not -Match ('slice={0}m' -f ($sliceMin * 4))
+            # The stub was handed a default-width window: the watermark is 60
+            # minutes deep, so the close sits one default before now - not the
+            # 4x close (the window start), not anything narrower.
+            $argv = Read-FeShared (Join-Path $script:FeShimDir 'argv.txt')
+            $untilText = ([regex]::Match($argv, '--until\s+(\S+)')).Groups[1].Value.Trim('"')
+            $untilText | Should -Be ($now.AddMinutes(-1 * $sliceMin).ToString($fmt, $inv))
+            # The record agrees - the tick itself was measured on that width.
+            $st = Read-FeState
+            $st.Last.SliceMinutes | Should -Be $sliceMin
+            $st.Last.SliceSaturated | Should -Be $true
+            $st.WatermarkReason | Should -Be 'window-start'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $untilText)
+        }
+
+        It '#1605: a state whose stored slice is BELOW the floor reads as the DEFAULT - never the stored width, never a clamp to the floor' {
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $fmt = 'yyyy-MM-ddTHH:mm:ss.fffZ'
+            $collectorText = [System.IO.File]::ReadAllText($script:CollectorPath)
+            $sliceMin = [int][regex]::Match($collectorText, '\[int\]\$SliceMinutes\s*=\s*(\d+)').Groups[1].Value
+            $floorMin = [int][regex]::Match($collectorText, '\[int\]\$MinSliceMinutes\s*=\s*(\d+)').Groups[1].Value
+            $sliceMin | Should -BeGreaterThan $floorMin
+            $below = [Math]::Max(1, $floorMin - 2)
+            $below | Should -BeLessThan $floorMin
+            $now = Initialize-FeSlowReadFixture -SliceMinutes $below
+            Remove-Item -LiteralPath (Join-Path $script:FeShimDir 'since_slow.flag') -Force
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'argv.txt'), '')
+
+            $run = Start-FeCollector -Tag 'adaptive-state-below'
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            # The default: neither the stored below-floor width nor a clamp to
+            # the floor itself ("reads as the default", the glue's comment).
+            $out | Should -Match ('step docker-logs-since t=\d+\.\ds timeout=\d+s slice={0}m since=' -f $sliceMin)
+            $out | Should -Not -Match ('slice={0}m|slice={1}m' -f $below, $floorMin)
+            $argv = Read-FeShared (Join-Path $script:FeShimDir 'argv.txt')
+            $untilText = ([regex]::Match($argv, '--until\s+(\S+)')).Groups[1].Value.Trim('"')
+            $untilText | Should -Be ($now.AddMinutes(-1 * $sliceMin).ToString($fmt, $inv))
+            $st = Read-FeState
+            $st.Last.SliceMinutes | Should -Be $sliceMin
+            $st.Last.SliceSaturated | Should -Be $true
+            $st.WatermarkReason | Should -Be 'window-start'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $untilText)
+        }
+
         # ---- #1454 round 2: an empty slice is adjudicated, not assumed -------
         # Every pin below is the ambiguous case: the --since window is EMPTY
         # while the container's newest line is past the slice's close. On the
