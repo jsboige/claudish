@@ -65,6 +65,7 @@ import { describeMuseSigningSource } from "./providers/meta-muse/muse-credential
 import { parseModelChain, parseModelSpec } from "./providers/model-parser.js";
 import { NATIVE_NOT_PROBED } from "./providers/native-route.js";
 import { fetchOllamaModels } from "./providers/ollama-discovery.js";
+import { ownEntry } from "./providers/own-entry.js";
 import {
   type ProbeResult,
   describeProbeState,
@@ -1689,7 +1690,7 @@ async function probeModelRouting(
       if (getProviderByName(provider)?.isLocal) return "enable local provider in global config";
       // A dropped no-login muse@ row names the login fix, not an env var it has none of.
       if (provider === "meta-muse-code") return describeMuseSigningSource().detail;
-      const keyInfo = API_KEY_MAP[provider];
+      const keyInfo = ownEntry(API_KEY_MAP, provider);
       if (!keyInfo?.envVar) return undefined;
       return credentialHintFrom(
         resolveCredentialProvenance(provider, keyInfo.envVar, keyInfo.aliases),
@@ -1701,7 +1702,7 @@ async function probeModelRouting(
       // source and the tier (contract §4.3 item 5), from files and process
       // state only, so a probe in role `never` asks no Keychain question.
       if (provider === "meta-muse-code") return museKeyProvenance();
-      const keyInfo = API_KEY_MAP[provider];
+      const keyInfo = ownEntry(API_KEY_MAP, provider);
       return keyInfo?.envVar
         ? resolveCredentialProvenance(provider, keyInfo.envVar, keyInfo.aliases)
         : undefined;

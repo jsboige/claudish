@@ -15,6 +15,7 @@ import { providerServesModel } from "./model-availability.js";
 import { AUTO_ROUTE_PROVIDER, PROVIDER_SHORTCUTS } from "./model-parser.js";
 import { parseModelSpec } from "./model-parser.js";
 import { type NativeRoute, proxyRouteDecision } from "./native-route.js";
+import { ownEntry } from "./own-entry.js";
 import { PREDEFINED_ENDPOINTS } from "./predefined-catalog.js";
 import { type RouteTier, getProviderByName } from "./provider-definitions.js";
 import {
@@ -201,7 +202,10 @@ function ruleTableProblems(rules: RoutingRules, scope: RuleScope): RoutingRulePr
 function ruleEntryProvider(entry: RoutingEntry): string {
   const atIdx = entry.indexOf("@");
   const providerRaw = atIdx === -1 ? entry : entry.slice(0, atIdx);
-  return PROVIDER_SHORTCUTS[providerRaw.toLowerCase()] ?? providerRaw.toLowerCase();
+  // Own property only (#1544): `constructor` and `__proto__` are inherited by
+  // every plain object — a bracket read would answer a function or the
+  // prototype where a provider name is expected.
+  return ownEntry(PROVIDER_SHORTCUTS, providerRaw.toLowerCase()) ?? providerRaw.toLowerCase();
 }
 
 /** A built-in provider, a registered endpoint, or a bundled endpoint's catalog row. */
@@ -363,7 +367,8 @@ function resolveRoutingEntries(
     }
 
     // Resolve shortcut
-    const provider = PROVIDER_SHORTCUTS[providerRaw.toLowerCase()] ?? providerRaw.toLowerCase();
+    const provider =
+      ownEntry(PROVIDER_SHORTCUTS, providerRaw.toLowerCase()) ?? providerRaw.toLowerCase();
 
     // Subscription endpoints speak their own wire ids (Kimi Code serves `k3`,
     // not the catalog's `kimi-k3`). When the entry didn't pin a model
@@ -842,7 +847,7 @@ function explainUnknownShortcut(
 function fallbackProviderFor(defaultProvider: string | undefined): string | null {
   if (defaultProvider !== undefined && defaultProvider.length === 0) return null;
   const named = defaultProvider ?? DEFAULT_FALLBACK_PROVIDER;
-  return PROVIDER_SHORTCUTS[named.toLowerCase()] ?? named.toLowerCase();
+  return ownEntry(PROVIDER_SHORTCUTS, named.toLowerCase()) ?? named.toLowerCase();
 }
 
 /**

@@ -15,6 +15,7 @@
  */
 import { loadConfig } from "../profile-config.js";
 import { ensureEndpointsRegistered } from "./endpoint-registration.js";
+import { ownEntry } from "./own-entry.js";
 import { PREDEFINED_ENDPOINTS } from "./predefined-catalog.js";
 import { getProviderByName, getShortcuts, getShortestPrefix } from "./provider-definitions.js";
 import { gatherRouteCandidates } from "./route-candidates.js";
@@ -38,7 +39,8 @@ export function isKnownProviderName(name: string): boolean {
   // Latched and config-only; routing calls it on the same path.
   ensureEndpointsRegistered();
   if (getProviderByName(lower)) return true;
-  const viaShortcut = getShortcuts()[lower];
+  // Own property only (#1544): a prototype name must not read as a shortcut.
+  const viaShortcut = ownEntry(getShortcuts(), lower);
   if (viaShortcut !== undefined && getProviderByName(viaShortcut)) return true;
   if (PREDEFINED_ENDPOINTS.some((endpoint) => endpoint.name === lower)) return true;
   const custom = loadConfig().customEndpoints;

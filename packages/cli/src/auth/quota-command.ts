@@ -28,6 +28,7 @@
  * which reads as a typo.
  */
 
+import { ownEntry } from "../providers/own-entry.js";
 import { getShortcuts } from "../providers/provider-definitions.js";
 import { cliAnsi } from "../theme/ansi.js";
 import type { QuotaAdapter } from "./quota/adapter.js";
@@ -135,13 +136,14 @@ function resolveAdapterFromInput(input: string): QuotaAdapter | undefined {
   // not routing shortcuts at all, and "gemini" routes to the direct-API provider
   // (which has no quota adapter) rather than to the subscription one. All of
   // these worked before this command was rewritten, so they are kept working.
-  const friendly = FRIENDLY_NAMES[raw];
+  const friendly = ownEntry(FRIENDLY_NAMES, raw);
   if (friendly) {
     const viaFriendly = resolveQuotaAdapter(friendly);
     if (viaFriendly) return viaFriendly;
   }
 
-  const canonical = getShortcuts()[raw];
+  // Own property only (#1544): `constructor` and `__proto__` are inherited.
+  const canonical = ownEntry(getShortcuts(), raw);
   if (canonical) {
     const viaShortcut = resolveQuotaAdapter(canonical);
     if (viaShortcut) return viaShortcut;
