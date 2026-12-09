@@ -94,6 +94,25 @@
 #    both listings agree.
 #    It refuses BEFORE anything is stopped, like the two cascade guards.
 #
+#    Since #1617 a fourth guard refuses a recreate that would lose the
+#    proxy's [Failover] markers. A recreate destroys the old container's log,
+#    and only what the failover-events collector has persisted survives it.
+#    On the hub (09/12 11:44Z) the pre-gesture tick wrote `FAILOVER-TICK ok`
+#    while the collector was 26 h behind: it had read ONE 30-min slice. Now:
+#      - the tick writes `ok` ONLY on a measured watermark within one slice
+#        of now; otherwise `behind`, naming the lag and the range at stake;
+#      - more than one slice behind: the drain runs the collector itself to
+#        catch up, bounded by a wall budget, a round count and one tick bound
+#        per round (never hangs);
+#      - still over -FailoverTickMaxLagMinutes (120): REFUSED unless
+#        -AllowFailoverLag — the deliberate-loss escape, like the two above.
+#    A plain restart never refuses on lag: `docker restart` keeps the log.
+#    No collector STATE at all (arbitration 09/12): the tick does not run and
+#    writes neither `ok` nor a refusal — one `FAILOVER-TICK absent` line naming
+#    the path it read: `no collector on this seat` (a WAN sidecar's normal
+#    state) or `collector task present, state missing` (the hub — NOT normal,
+#    it reads at grep). An absent collector never refuses.
+#
 # Targets PowerShell 5.1: scheduled tasks run `powershell`, not `pwsh`.
 #
 # READING drain.log
@@ -127,13 +146,15 @@
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\claudish-drain.ps1 `
 #       -Detach -Reason <why> [-Recreate -EnvFile <path> [-ComposeDir <dir>]] `
-#           [-AllowCascadeChange] [-AllowImageChange] [-RequireZero] `
-#           [-ClaudishHome <dir>]
+#           [-AllowCascadeChange] [-AllowImageChange] [-AllowFailoverLag] `
+#           [-RequireZero] [-ClaudishHome <dir>]
 #
-# -AllowCascadeChange (#716) and -AllowImageChange (#1395) are the two
-# deliberate-edit escapes: a recreate that changes the armed cascade, or the
-# image compose would deploy, is REFUSED unless the operator says so. They
-# are separate switches on purpose — they change different things.
+# -AllowCascadeChange (#716), -AllowImageChange (#1395) and
+# -AllowFailoverLag (#1617) are the three deliberate escapes: a recreate
+# that changes the armed cascade, the image compose would deploy, or that
+# loses [Failover] markers the collector has not persisted, is REFUSED
+# unless the operator says so. They are separate switches on purpose — they
+# accept different losses.
 #
 # -RequireZero (#1466) is "only on a zero". An ACK that accepts the gesture
 # ONLY on a true zero (nothing streaming AND nothing awaiting its first
@@ -223,6 +244,13 @@ param(
     # three-week-old build on 03/12). This switch says the image change is
     # deliberate — the sanctioned path is an explicit switch.
     [switch]$AllowImageChange,
+    # #1617 — the failover-lag guard. A recreate destroys the old container's
+    # log; when the failover-events collector is still more than
+    # -FailoverTickMaxLagMinutes behind after the drain's own bounded
+    # catch-up, that recreate is REFUSED — the markers of the unread range
+    # would be lost for good. This switch says the loss is deliberate.
+    # Forwarded to the -Detach child, like the two escapes above.
+    [switch]$AllowFailoverLag,
     # #1466 — "only on a zero": the gesture happens ONLY on a true zero that
     # the drain observed. The whole wait budget (-MaxWaitSec) goes to that
     # wait; no zero by its end means no restart, no recreate and no
@@ -590,6 +618,14 @@ function Get-DrainDeployImageProbe {
 # suite test then skips the tick instead of spawning a real child, and the
 # dedicated #368 tests bind -FailoverTickCollectorPath to a fixture.
 $DrainFailoverTickCollector = Join-Path $PSScriptRoot 'failover-events-collect.ps1'
+
+# #1617 — the collector INSTALLATION's fingerprint on a seat: the scheduled
+# task docs/reference/ops-scripts.md documents (installed on the hub host,
+# absent on WAN sidecars). When the tick finds no collector state, this is
+# what tells the seat's normal no-collector state (`absent — no collector on
+# this seat`) from a hub whose collector LOST its state (`absent — collector
+# task present, state missing`). Script-scope like the line above.
+$DrainFailoverTickTaskName = 'ClaudishFailoverEvents'
 
 # #1230 / #1278 — how long Write-DrainLog keeps retrying an append that a
 # concurrent reader REFUSES (a sharing violation: another handle open without
@@ -1342,9 +1378,33 @@ function Invoke-ClaudishDrainedRestartImpl {
         # Default reads the script-scope $DrainFailoverTickCollector (the
         # suite sets it to '' after dot-sourcing, skipping the tick).
         [string]$FailoverTickCollectorPath = $DrainFailoverTickCollector,
+        # #1617 — the collector's scheduled task, the installation's
+        # fingerprint: it decides which of the two `FAILOVER-TICK absent`
+        # lines the tick writes when it finds no state.
+        [string]$FailoverTickTaskName = $DrainFailoverTickTaskName,
         # #368 — hard bound on the tick: the drain must never wait on a
         # wedged collector invocation. Tests shrink it to prove the kill.
         [int]$FailoverTickTimeoutSec = 120,
+        # #1617 — a recreate REFUSES when the collector's REMAINING lag
+        # (measured after the tick and the bounded catch-up below) exceeds
+        # this many minutes: that much of the [Failover] markers would not
+        # survive the recreate (the founding measurement: the hub's tick
+        # wrote `ok` on 09/12 11:44Z while 26 h of markers were unpersisted —
+        # the collector had read ONE 30-min slice of a 26 h backlog). 0 or
+        # negative disables the refusal entirely; the catch-up still runs.
+        # Deliberate loss: -AllowFailoverLag.
+        [int]$FailoverTickMaxLagMinutes = 120,
+        # #1617 — wall budget for the WHOLE catch-up phase, on top of each
+        # round's own -FailoverTickTimeoutSec bound: rounds stop when the
+        # budget is spent, when a round makes no watermark progress (a held
+        # watermark — the collector's NOT-MEASURED semantics), or when the
+        # lag is within one slice. Worst case tick + catch-up =
+        # 120 + 240 = 360 s, inside the proxy's 900 s freeze expiry.
+        [int]$FailoverTickCatchupBudgetSec = 240,
+        # #1617 — the deliberate-loss escape, like #716/#1395's consents: a
+        # recreate over the lag threshold is REFUSED without it, never with
+        # it. Forwarded to the -Detach child (the guard runs there).
+        [switch]$AllowFailoverLag,
         # #1291 - cap on what an ELECTIVE restart may cut: the clients in
         # flight at the decision instant (streams + clients awaiting their
         # first byte). Above it, nothing is restarted: the function returns
@@ -1999,7 +2059,26 @@ function Invoke-ClaudishDrainedRestartImpl {
     }
     $tickHealthUrl = "$tickDoor/health" -replace '^http://localhost:', 'http://127.0.0.1:'
     Invoke-DrainFailoverEventsTick -CollectorPath $FailoverTickCollectorPath -Container $Container `
-        -ClaudishHome $FreezeClaudishHome -TimeoutSec $FailoverTickTimeoutSec -HealthUrl $tickHealthUrl
+        -ClaudishHome $FreezeClaudishHome -TimeoutSec $FailoverTickTimeoutSec -HealthUrl $tickHealthUrl `
+        -CatchupBudgetSec $FailoverTickCatchupBudgetSec -TaskName $FailoverTickTaskName
+
+    # #1617 — the lag refusal. Fires here, inside the freeze window, BEFORE
+    # the verb: "nothing stopped" is literal — the drain wait cut no client,
+    # the gesture has not run, and the freeze the wrapper clears on every
+    # exit covers this return. Gated on -Recreate (a plain restart keeps the
+    # container log — nothing is lost), on a MEASURED lag (unknown never
+    # refuses), and on the threshold (0 disables); -AllowFailoverLag is the
+    # deliberate-loss escape, like #716/#1395's consents.
+    if ($Recreate -and $FailoverTickMaxLagMinutes -gt 0 -and $script:DrainFailoverTickBehind `
+            -and $null -ne $script:DrainFailoverTickLag -and $script:DrainFailoverTickLag -gt $FailoverTickMaxLagMinutes) {
+        if ($AllowFailoverLag) {
+            Write-DrainLog "RECREATE ($Reason): -AllowFailoverLag — the collector is $([int]$script:DrainFailoverTickLag) min behind (watermark $script:DrainFailoverTickWatermark); the unread [Failover] range is lost deliberately (#1617)."
+        } else {
+            Write-DrainLog "RECREATE REFUSED ($Reason): the failover-events collector is $([int]$script:DrainFailoverTickLag) min behind (watermark $script:DrainFailoverTickWatermark, over the ${FailoverTickMaxLagMinutes}-min threshold after the drain's bounded catch-up) — a recreate destroys the old container's log and that much of the [Failover] markers with it. Nothing was stopped. Re-run with -AllowFailoverLag if the loss is deliberate (#1617)."
+            Write-DrainOutcome "refused" "${Reason}: failover-events lag $([int]$script:DrainFailoverTickLag) min over threshold — nothing stopped"
+            return $false
+        }
+    }
 
     $restartAt = Get-Date
     # No-op detection is CLOCK-FREE (review 2026-10-22): this StartedAt and the
@@ -2157,6 +2236,10 @@ function Invoke-ClaudishDrainedRestart {
         # the impl's own defaults, which read the script-scope collector path).
         [string]$FailoverTickCollectorPath,
         [int]$FailoverTickTimeoutSec = 120,
+        # #1617 — forwarded to the impl; see its own comment there.
+        [int]$FailoverTickMaxLagMinutes = 120,
+        [int]$FailoverTickCatchupBudgetSec = 240,
+        [switch]$AllowFailoverLag,
         # #1291 - forwarded to the impl; see its own comment. A parameter of the
         # wrapper only: -Detach builds its argument list without it
         # (Get-DrainDetachForwardedArguments), so a detached run always drains
@@ -2267,49 +2350,122 @@ function Resolve-DrainTargetsFromEnvFile {
     return $out
 }
 
-function Invoke-DrainFailoverEventsTick {
-    <#
-        #368 — one collection tick against the OLD container, right before the
-        gesture, so the final minutes of its [Failover] markers survive the
-        recreate that destroys the container log (the founding loss of #347:
-        the 04/10 window died at the 05/10 07:58:44Z recreate). At the PT15M
-        cadence every recreate loses up to one tick interval — and that
-        interval is exactly the interesting one: drain cutover, recovery
-        probes, first walls of the new instance.
+# #1617 — measured by the tick, read by the impl's recreate guard. Cleared
+# on every tick entry (a caller never reads a previous drain's lag).
+#   DrainFailoverTickLag       remaining lag in minutes ([double]); $null when
+#                              never measured (no readable state)
+#   DrainFailoverTickWatermark the normalized watermark instant (invariant
+#                              RFC3339); '' when unreadable
+#   DrainFailoverTickBehind    $true only when the lag was MEASURED above one
+#                              slice after the bounded catch-up — the only
+#                              shape the refusal consults; an unmeasurable
+#                              lag never refuses (unknown is not "over")
+#   DrainFailoverTickCatchupRounds how many catch-up collector rounds ran
+$script:DrainFailoverTickLag = $null
+$script:DrainFailoverTickWatermark = ''
+$script:DrainFailoverTickBehind = $false
+$script:DrainFailoverTickCatchupRounds = 0
 
-        The drain's critical path gains NO dependency here: the tick is
-        bounded ($TimeoutSec, then the child is killed), every collector exit
-        code is swallowed-and-logged — and so is a FAILED LAUNCH: preparation,
-        Start-Process, handle, wait and cleanup all sit under one catch, so
-        the collector's own NOT-MEASURED / held-watermark semantics never hold
-        the drain and neither does a powershell.exe that cannot even start —
-        and the tick writes only the collector's own state, which the drain
-        never reads back.
-    #>
+function Test-DrainFailoverCollectorTask {
+    # #1617 — is the collector INSTALLED on this seat? Its scheduled task is
+    # the installation's fingerprint ($TaskName — the name
+    # docs/reference/ops-scripts.md documents; hub host yes, WAN sidecars
+    # no). A read-only query, never a write. The task runs as the logged-on
+    # user (InteractiveToken), so a same-user query sees it — the UAC rule's
+    # blind spot (a SYSTEM/Highest task reads "absent" to a standard token)
+    # does not apply to this one. A query that fails or finds nothing reads
+    # as ABSENT — the seat's normal state, never a refusal. Never throws.
+    param([string]$TaskName)
+    if ([string]::IsNullOrWhiteSpace($TaskName)) { return $false }
+    try {
+        $t = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        return ($null -ne $t)
+    } catch {
+        return $false
+    }
+}
+
+function Write-DrainFailoverTickAbsent {
+    # #1617 arbitration (09/12) — the ONE place the no-state verdict is
+    # written: neither `ok` nor a refusal. Two shapes, told apart by the
+    # collector's scheduled task, both naming the path that was read — one
+    # family for grep (`FAILOVER-TICK absent`):
+    #   - no task (a WAN sidecar): the seat's normal state;
+    #   - task present but state missing (the hub): NOT normal — a hub whose
+    #     collector lost its state, it must read at grep. Still no refusal:
+    #     an unknown range cannot be weighed, and unknown is not "over".
+    param([string]$ClaudishHome, [string]$TaskName)
+    $statePath = Join-Path $ClaudishHome 'failover-events-state.json'
+    if (Test-DrainFailoverCollectorTask -TaskName $TaskName) {
+        Write-DrainLog "FAILOVER-TICK absent — collector task present, state missing at '$statePath' — not normal; the drain proceeds and never refuses on it (#1617)"
+    } else {
+        Write-DrainLog "FAILOVER-TICK absent — no collector on this seat (no state at '$statePath') — the normal sidecar shape; the drain proceeds (#1617)"
+    }
+}
+
+function Get-DrainFailoverTickState {
+    # #1617 — read the collector's state file WITHOUT ever straying from the
+    # collector's own conventions. SinceUtc must go through
+    # ConvertTo-DockerSinceInstant, never [string]$state.SinceUtc: the
+    # culture round-trip broke the docker-events collector on its second
+    # tick (measured 2026-09-20, collector comment at its own read site) and
+    # the two interpreters disagree on the JSON type itself — pwsh 7 types
+    # an ISO date [datetime] (Kind=Utc), PS 5.1 keeps [string] (measured
+    # 09/12 on both). SliceMinutes follows the collector's own clamp
+    # (in-range else the 30-min default; floor 5).
+    # Returns $null when absent or unparseable; otherwise a pscustomobject
+    # with WatermarkUtc (invariant string, '' when unreadable) and
+    # SliceMinutes ([int]).
+    param([string]$ClaudishHome)
+    $path = Join-Path $ClaudishHome 'failover-events-state.json'
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    $state = $null
+    try {
+        $raw = Get-Content -LiteralPath $path -Raw -ErrorAction Stop
+        if (-not [string]::IsNullOrWhiteSpace($raw)) { $state = $raw | ConvertFrom-Json }
+    } catch {
+        # A corrupt state is the collector's own not-measured shape: report
+        # unreadable, never throw into the drain.
+        return $null
+    }
+    if ($null -eq $state) { return $null }
+    $wm = ''
+    try { if ($state.PSObject.Properties['SinceUtc'] -and $state.SinceUtc) { $wm = ConvertTo-DockerSinceInstant -Value $state.SinceUtc } } catch { $wm = '' }
+    $slice = 0
+    try { $slice = [int]$state.SliceMinutes } catch { $slice = 0 }
+    if ($slice -lt 5 -or $slice -gt 240) { $slice = 30 }
+    return [pscustomobject]@{ WatermarkUtc = "$wm"; SliceMinutes = $slice }
+}
+
+function Get-DrainFailoverLagMinutes {
+    # #1617 — minutes between the collector's watermark and NOW, both ends
+    # invariant. UtcNow (never Get-Date -Format u, a LOCAL time suffixed Z),
+    # the watermark re-parsed with the invariant culture; a watermark that
+    # does not parse reads as unmeasured ($null), never as zero lag.
+    param([string]$WatermarkUtc)
+    if ([string]::IsNullOrWhiteSpace($WatermarkUtc)) { return $null }
+    try {
+        $wm = [DateTimeOffset]::Parse($WatermarkUtc, [System.Globalization.CultureInfo]::InvariantCulture,
+            [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal)
+        return ([DateTimeOffset]::UtcNow - $wm).TotalMinutes
+    } catch {
+        return $null
+    }
+}
+
+function Invoke-DrainFailoverCollectorRun {
+    # #368/#1617 — ONE bounded collector invocation: capture retention, the
+    # quoted launch (#422 forwarding included), the held handle, the wait.
+    # Returns '' on exit 0, 'exit:<n>' on a non-zero exit, 'killed' at the
+    # bound, 'failed:<Type>:<first line>' on a throw — every shape a STRING,
+    # so the caller's logging stays line-shaped. Never throws.
     param(
         [string]$CollectorPath,
         [string]$Container,
         [string]$ClaudishHome,
-        # #422 — the address the collector should probe for the per-process
-        # instanceId. Empty leaves the collector's own default, which is what
-        # the tick used to get unconditionally on the one call path that
-        # already knows the derived port. The call site passes the
-        # #372-derived "$Url/health" with the host normalized to 127.0.0.1
-        # (the collector's own default host — a derived localhost:3000 is NOT
-        # byte-identical to it, see the call site's #422 CR note).
         [string]$HealthUrl,
         [int]$TimeoutSec = 120
     )
-    if (-not $CollectorPath -or -not (Test-Path -LiteralPath $CollectorPath)) {
-        Write-DrainLog "FAILOVER-TICK skipped — no collector at '$CollectorPath'"
-        return
-    }
-    # Review 09/10 (c6070969008): the three swallowed shapes below (absent
-    # collector, exit != 0, timeout) only cover a launch that SUCCEEDED — a
-    # throwing Start-Process escaped to the wrapper as OUTCOME exception, so a
-    # collector failure BLOCKED the drain, the exact coupling this function
-    # exists to prevent. One catch wraps preparation, launch, handle, wait and
-    # cleanup alike: every step here is the passenger's, never the drain's.
     try {
         if (-not (Test-Path -LiteralPath $ClaudishHome)) { New-Item -ItemType Directory -Path $ClaudishHome -Force | Out-Null }
         # Retention (R2, file 09/10): the tick's per-run capture pair accumulates
@@ -2353,19 +2509,201 @@ function Invoke-DrainFailoverEventsTick {
         $null = $p.Handle
         if (-not $p.WaitForExit($TimeoutSec * 1000)) {
             try { $p.Kill() } catch { }
-            Write-DrainLog "FAILOVER-TICK killed after ${TimeoutSec}s bound (wedged collector invocation) — swallowed, drain proceeds"
-            return
+            return 'killed'
         }
         $code = $p.ExitCode
-        if ($code -eq 0) {
-            Write-DrainLog "FAILOVER-TICK ok — the old container's final markers persisted before the gesture"
-        } else {
-            Write-DrainLog "FAILOVER-TICK collector exit $code (its own NOT-MEASURED / held-watermark semantics) — swallowed, drain proceeds"
-        }
+        if ($code -eq 0) { return '' }
+        return ("exit:{0}" -f $code)
     } catch {
         # Log safely: the drain log is line-shaped, so keep the first line of
         # the exception message and cap its length — a multi-line or very long
         # message must not break the log the wrapper's OUTCOME depends on.
+        $first = ($_.Exception.Message -split "`r?`n")[0]
+        if ($first.Length -gt 160) { $first = $first.Substring(0, 160) }
+        return ("failed:{0}:{1}" -f $_.Exception.GetType().Name, $first)
+    }
+}
+
+function Invoke-DrainFailoverEventsTick {
+    <#
+        #368 — one collection tick against the OLD container, right before the
+        gesture, so the final minutes of its [Failover] markers survive the
+        recreate that destroys the container log (the founding loss of #347:
+        the 04/10 window died at the 05/10 07:58:44Z recreate). At the PT15M
+        cadence every recreate loses up to one tick interval — and that
+        interval is exactly the interesting one: drain cutover, recovery
+        probes, first walls of the new instance.
+
+        The drain's critical path gains NO dependency here: the tick is
+        bounded ($TimeoutSec per collector round), every collector exit
+        code is swallowed-and-logged — and so is a FAILED LAUNCH: preparation,
+        Start-Process, handle, wait and cleanup all sit under one catch, so
+        the collector's own NOT-MEASURED / held-watermark semantics never hold
+        the drain and neither does a powershell.exe that cannot even start.
+
+        #1617 — `ok` is MEASURED, not assumed. The founding incident: the
+        hub's pre-gesture tick wrote `ok` on 09/12 11:44Z while the collector
+        was 26 h behind (it had read one 30-min slice of a 26 h backlog), and
+        the recreate destroyed the rest. Now:
+          - exit 0 + a readable state: lag = now - watermark (invariant,
+            both interpreters' JSON typing handled by the state reader).
+            Within one slice (the state's own SliceMinutes, collector
+            default 30): `FAILOVER-TICK ok` — now naming the watermark and
+            the lag it measured.
+          - more than one slice behind: bounded catch-up — the drain
+            launches the collector itself, one slice per round, until the
+            lag is within one slice, the watermark stops advancing (a held
+            watermark — the collector's NOT-MEASURED semantics), or
+            $CatchupBudgetSec is spent (worst case 120 + 240 = 360 s, inside
+            the proxy's 900 s freeze expiry). Each round's markers land in
+            the collector's own store, deduped there.
+          - still behind: `FAILOVER-TICK behind — watermark <ts>, <X h> of
+            markers will not survive this recreate`. The IMPL refuses a
+            RECREATE over -MaxLagMinutes without -AllowFailoverLag (the
+            deliberate-loss escape); a plain restart never refuses.
+        #1617 arbitration (09/12) — NO collector state: the state is read
+        FIRST, and without it the tick does not run at all. It writes neither
+        `ok` nor a refusal — one `FAILOVER-TICK absent` line naming the path
+        it read, in one of two shapes told apart by the collector's scheduled
+        task (the installation's fingerprint):
+          - no task (a WAN sidecar): `absent — no collector on this seat`,
+            the seat's normal state;
+          - task present but state missing (the hub): `absent — collector
+            task present, state missing` — NOT normal, it reads at grep.
+        Either way the drain proceeds: an unknown range cannot be weighed,
+        and unknown is not "over" — it never refuses.
+    #>
+    param(
+        [string]$CollectorPath,
+        [string]$Container,
+        [string]$ClaudishHome,
+        # #422 — the address the collector should probe for the per-process
+        # instanceId. Empty leaves the collector's own default, which is what
+        # the tick used to get unconditionally on the one call path that
+        # already knows the derived port. The call site passes the
+        # #372-derived "$Url/health" with the host normalized to 127.0.0.1
+        # (the collector's own default host — a derived localhost:3000 is NOT
+        # byte-identical to it, see the call site's #422 CR note).
+        [string]$HealthUrl,
+        [int]$TimeoutSec = 120,
+        # #1617 — wall budget for the whole catch-up phase, ON TOP of each
+        # round's own $TimeoutSec bound.
+        [int]$CatchupBudgetSec = 240,
+        # #1617 — the collector's scheduled task name: decides which of the
+        # two `FAILOVER-TICK absent` lines the tick writes without a state.
+        [string]$TaskName = $DrainFailoverTickTaskName
+    )
+    $script:DrainFailoverTickLag = $null
+    $script:DrainFailoverTickWatermark = ''
+    $script:DrainFailoverTickBehind = $false
+    $script:DrainFailoverTickCatchupRounds = 0
+    if (-not $CollectorPath -or -not (Test-Path -LiteralPath $CollectorPath)) {
+        Write-DrainLog "FAILOVER-TICK skipped — no collector at '$CollectorPath'"
+        return
+    }
+    # Review 09/10 (c6070969008): the three swallowed shapes below (absent
+    # collector, exit != 0, timeout) only cover a launch that SUCCEEDED — a
+    # throwing Start-Process escaped to the wrapper as OUTCOME exception, so a
+    # collector failure BLOCKED the drain, the exact coupling this function
+    # exists to prevent. One catch wraps preparation, launch, handle, wait and
+    # cleanup alike: every step here is the passenger's, never the drain's.
+    try {
+        # #1617 arbitration — the state read comes FIRST. No readable state:
+        # no tick, no `ok`, no refusal (the lag gates stay unmeasured, so the
+        # impl's recreate guard cannot fire).
+        $st = Get-DrainFailoverTickState -ClaudishHome $ClaudishHome
+        if ($null -eq $st -or [string]::IsNullOrWhiteSpace($st.WatermarkUtc)) {
+            Write-DrainFailoverTickAbsent -ClaudishHome $ClaudishHome -TaskName $TaskName
+            return
+        }
+        $run = Invoke-DrainFailoverCollectorRun -CollectorPath $CollectorPath -Container $Container `
+            -ClaudishHome $ClaudishHome -HealthUrl $HealthUrl -TimeoutSec $TimeoutSec
+        if ($run -eq 'killed') {
+            Write-DrainLog "FAILOVER-TICK killed after ${TimeoutSec}s bound (wedged collector invocation) — swallowed, drain proceeds"
+            return
+        }
+        if ($run -like 'failed:*') {
+            Write-DrainLog ("FAILOVER-TICK failed ({0}) — swallowed, drain proceeds" -f $run.Substring('failed:'.Length))
+            return
+        }
+        if ($run -like 'exit:*') {
+            Write-DrainLog "FAILOVER-TICK collector exit $($run.Substring('exit:'.Length)) (its own NOT-MEASURED / held-watermark semantics) — swallowed, drain proceeds"
+            return
+        }
+        # exit 0 — measure before ANY verdict (#1617). The lag gate re-reads
+        # the state the collector just touched.
+        $st = Get-DrainFailoverTickState -ClaudishHome $ClaudishHome
+        if ($null -eq $st -or [string]::IsNullOrWhiteSpace($st.WatermarkUtc)) {
+            # Readable before the tick, not after it (the collector removed or
+            # corrupted its own state): the drain holds no watermark, so the
+            # same no-state verdict — never the retired `ok`.
+            Write-DrainFailoverTickAbsent -ClaudishHome $ClaudishHome -TaskName $TaskName
+            return
+        }
+        $script:DrainFailoverTickWatermark = $st.WatermarkUtc
+        $script:DrainFailoverTickLag = Get-DrainFailoverLagMinutes -WatermarkUtc $st.WatermarkUtc
+        if ($null -eq $script:DrainFailoverTickLag) {
+            # No measurement, no verdict: a watermark that does not parse is
+            # not-measured (the collector's own shape), never `ok`.
+            Write-DrainLog "FAILOVER-TICK lag unmeasured (watermark '$($st.WatermarkUtc)' does not parse) — swallowed, drain proceeds"
+            return
+        }
+        if ($script:DrainFailoverTickLag -le $st.SliceMinutes) {
+            $shown = ([Math]::Round($script:DrainFailoverTickLag, 1)).ToString('0.0', [System.Globalization.CultureInfo]::InvariantCulture)
+            Write-DrainLog "FAILOVER-TICK ok — watermark $($st.WatermarkUtc), lag ${shown}m within slice $($st.SliceMinutes)m — the old container's final markers persisted before the gesture"
+            return
+        }
+        # Behind: bounded catch-up. One slice per round; stop on a round that
+        # does not advance the watermark (held — the collector's
+        # NOT-MEASURED semantics: retrying cannot help within this gesture),
+        # on a kill, on a failure, or when the wall budget is spent.
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $prevWm = $st.WatermarkUtc
+        while ($true) {
+            if ($sw.Elapsed.TotalSeconds -ge $CatchupBudgetSec) {
+                Write-DrainLog ("FAILOVER-TICK catch-up stopped after {0} round(s), budget {1}s spent — still behind" -f $script:DrainFailoverTickCatchupRounds, $CatchupBudgetSec)
+                break
+            }
+            $round = Invoke-DrainFailoverCollectorRun -CollectorPath $CollectorPath -Container $Container `
+                -ClaudishHome $ClaudishHome -HealthUrl $HealthUrl -TimeoutSec $TimeoutSec
+            $script:DrainFailoverTickCatchupRounds += 1
+            if ($round -ne '') {
+                Write-DrainLog ("FAILOVER-TICK catch-up round {0}: {1} — watermark held, stop" -f $script:DrainFailoverTickCatchupRounds, $round)
+                break
+            }
+            $st2 = Get-DrainFailoverTickState -ClaudishHome $ClaudishHome
+            $wm2 = if ($null -ne $st2) { $st2.WatermarkUtc } else { '' }
+            if ([string]::IsNullOrWhiteSpace($wm2) -or $wm2 -eq $prevWm) {
+                Write-DrainLog ("FAILOVER-TICK catch-up round {0}: watermark held at {1} — stop" -f $script:DrainFailoverTickCatchupRounds, $prevWm)
+                break
+            }
+            $prevWm = $wm2
+            $script:DrainFailoverTickWatermark = $wm2
+            $script:DrainFailoverTickLag = Get-DrainFailoverLagMinutes -WatermarkUtc $wm2
+            if ($null -ne $script:DrainFailoverTickLag -and $script:DrainFailoverTickLag -le $st.SliceMinutes) {
+                $okLag = ([Math]::Round($script:DrainFailoverTickLag, 1)).ToString('0.0', [System.Globalization.CultureInfo]::InvariantCulture)
+                Write-DrainLog ("FAILOVER-TICK catch-up round {0}: caught up — watermark {1}, lag {2}m within slice {3}m" -f $script:DrainFailoverTickCatchupRounds, $wm2, $okLag, $st.SliceMinutes)
+                Write-DrainLog "FAILOVER-TICK ok — watermark $wm2, lag ${okLag}m within slice $($st.SliceMinutes)m — the old container's final markers persisted before the gesture"
+                return
+            }
+        }
+        # Still behind after the bounded catch-up: name the lag and the range
+        # at stake (the issue's line, the mutation pin). $Behind — not the
+        # lag alone — is what the impl's recreate refusal consults.
+        if ($null -ne $script:DrainFailoverTickLag -and $script:DrainFailoverTickLag -gt $st.SliceMinutes) {
+            $script:DrainFailoverTickBehind = $true
+            $hours = ([Math]::Round($script:DrainFailoverTickLag / 60.0, 1)).ToString('0.0', [System.Globalization.CultureInfo]::InvariantCulture)
+            Write-DrainLog ("FAILOVER-TICK behind — watermark {0}, {1} h of markers will not survive this recreate (lag {2} min, {3} catch-up round(s), budget {4}s)" -f `
+                $script:DrainFailoverTickWatermark, $hours, ([int]$script:DrainFailoverTickLag), $script:DrainFailoverTickCatchupRounds, $CatchupBudgetSec)
+        } else {
+            # Catch-up stopped without a measured verdict (unreadable state
+            # mid-loop, held watermark on the very first round): not
+            # measured — the legacy swallow, never a refusal on unknown.
+            Write-DrainLog ("FAILOVER-TICK lag unmeasured after {0} catch-up round(s) — swallowed, drain proceeds" -f $script:DrainFailoverTickCatchupRounds)
+        }
+    } catch {
+        # Belt for the helper's own catch: anything escaping still must not
+        # hold the drain. Same line-shape rule as the run helper's.
         $first = ($_.Exception.Message -split "`r?`n")[0]
         if ($first.Length -gt 160) { $first = $first.Substring(0, 160) }
         Write-DrainLog "FAILOVER-TICK failed ($($_.Exception.GetType().Name): $first) — swallowed, drain proceeds"
@@ -2565,7 +2903,12 @@ function Get-DrainDetachForwardedArguments {
         # #1466 — "only on a zero", forwarded to the child. Dropping it here
         # would turn every detached conditional ACK into an unconditional
         # restart: the switch is the whole consent.
-        [switch]$RequireZero
+        [switch]$RequireZero,
+        # #1617 — the failover-lag guard's consent, forwarded to the child
+        # like the two above: the guard runs in the child, and dropping the
+        # consent would turn every detached deliberate-loss recreate into a
+        # refusal.
+        [switch]$AllowFailoverLag
     )
     $parts = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ScriptPath,
         '-Reason', $Reason,
@@ -2587,6 +2930,8 @@ function Get-DrainDetachForwardedArguments {
     # #1466 — same rule for the conditional consent: an ACK "only on a zero"
     # that loses its switch in the child becomes a plain drain, and lands.
     if ($RequireZero) { $parts += '-RequireZero' }
+    # #1617 — same rule for the lag guard's consent.
+    if ($AllowFailoverLag) { $parts += '-AllowFailoverLag' }
     return $parts
 }
 
@@ -2638,7 +2983,8 @@ if ($MyInvocation.InvocationName -ne '.') {
             -Reason $Reason -ContainerName $ContainerName -ProxyUrl $ProxyUrl `
             -MaxWaitSec $MaxWaitSec -LogPath $LogPath -ClaudishHome $ClaudishHome `
             -EnvFile $EnvFile -ComposeDir $ComposeDir -Recreate:$Recreate -RemoveCreatedTwins:$RemoveCreatedTwins `
-            -AllowCascadeChange:$AllowCascadeChange -AllowImageChange:$AllowImageChange -RequireZero:$RequireZero
+            -AllowCascadeChange:$AllowCascadeChange -AllowImageChange:$AllowImageChange -RequireZero:$RequireZero `
+            -AllowFailoverLag:$AllowFailoverLag
         $detachResult = Start-DrainDetached -ArgumentString (Join-DrainDetachArguments $detachParts) `
             -ClaudishHomeDir $ClaudishHome -WatchLogPath $LogPath -TimeoutSec $DetachStartupTimeoutSec
         if ($detachResult.Ok) {
@@ -2669,7 +3015,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     # observe window — and the -Detach parent above treats this line (matched
     # on this child's pid) as the only proof that the launch worked.
     Write-DrainLog "START pid $PID — drained restart begins (reason: $Reason)"
-    $ok = Invoke-ClaudishDrainedRestart -Reason $Reason -Recreate:$Recreate -EnvFile $EnvFile -ComposeDir $ComposeDir -RemoveCreatedTwins:$RemoveCreatedTwins -AllowCascadeChange:$AllowCascadeChange -AllowImageChange:$AllowImageChange -RequireZero:$RequireZero
+    $ok = Invoke-ClaudishDrainedRestart -Reason $Reason -Recreate:$Recreate -EnvFile $EnvFile -ComposeDir $ComposeDir -RemoveCreatedTwins:$RemoveCreatedTwins -AllowCascadeChange:$AllowCascadeChange -AllowImageChange:$AllowImageChange -AllowFailoverLag:$AllowFailoverLag -RequireZero:$RequireZero
     if ($ok) { exit 0 }
     # #1466 — "only on a zero" that saw none is not a failure: nothing was
     # attempted. Its own code, so a caller never reads a refused consent as

@@ -1449,12 +1449,24 @@ Start-Sleep -Seconds 45
         [System.IO.File]::WriteAllText($script:TickEnv, "CLAUDISH_FAILOVER_SONNET=example@model`n", $utf8)
         $script:TickHome = Join-Path $TestDrive 'tick-home'
         New-Item -ItemType Directory -Path $script:TickHome -Force | Out-Null
+
+        # #1617 arbitration (09/12): the tick reads the collector state FIRST
+        # and, without one, runs NOTHING (it writes `FAILOVER-TICK absent` —
+        # pinned in the #1617 Describe below). These #368 pins are about the
+        # RUN — launch, bound, exit codes, #422 forwarding — so each seeds a
+        # fresh state right before its call: lag ~0, the measured `ok` path.
+        function Write-TickFreshState {
+            $wm = [DateTimeOffset]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [System.Globalization.CultureInfo]::InvariantCulture)
+            $json = "{`n  `"AtUtc`": `"$wm`",`n  `"SinceUtc`": `"$wm`",`n  `"SliceMinutes`": 30,`n  `"InstanceId`": `"abcdef123456`",`n  `"Seen`": []`n}"
+            [System.IO.File]::WriteAllText((Join-Path $script:TickHome 'failover-events-state.json'), $json, (New-Object System.Text.UTF8Encoding($false)))
+        }
     }
 
     It 'a normal tick persists the markers and the drain completes with a normal OUTCOME' {
         Reset-DrainFixture
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`n", (New-Object System.Text.ASCIIEncoding))
+        Write-TickFreshState
         $r = Invoke-ClaudishDrainedRestart -Reason 'tick-ok' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:TickEnv `
             -FreezeClaudishHome $script:TickHome `
             -FailoverTickCollectorPath (Join-Path $tickDir 'tick-ok.ps1') -FailoverTickTimeoutSec 30
@@ -1475,6 +1487,7 @@ Start-Sleep -Seconds 45
         Reset-DrainFixture
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`n", (New-Object System.Text.ASCIIEncoding))
+        Write-TickFreshState
         $r = Invoke-ClaudishDrainedRestart -Reason 'tick-exit1' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:TickEnv `
             -FreezeClaudishHome $script:TickHome `
             -FailoverTickCollectorPath (Join-Path $tickDir 'tick-exit1.ps1') -FailoverTickTimeoutSec 30
@@ -1490,6 +1503,7 @@ Start-Sleep -Seconds 45
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`n", (New-Object System.Text.ASCIIEncoding))
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        Write-TickFreshState
         $r = Invoke-ClaudishDrainedRestart -Reason 'tick-hang' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:TickEnv `
             -FreezeClaudishHome $script:TickHome `
             -FailoverTickCollectorPath (Join-Path $tickDir 'tick-hang.ps1') -FailoverTickTimeoutSec 3
@@ -1517,6 +1531,7 @@ Start-Sleep -Seconds 45
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`n", (New-Object System.Text.ASCIIEncoding))
         Mock Start-Process { throw [System.ComponentModel.Win32Exception]::new(2, 'mocked launch failure') } `
             -ParameterFilter { "$FilePath" -eq 'powershell.exe' }
+        Write-TickFreshState
         $r = Invoke-ClaudishDrainedRestart -Reason 'tick-throw' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:TickEnv `
             -FreezeClaudishHome $script:TickHome `
             -FailoverTickCollectorPath (Join-Path $tickDir 'tick-ok.ps1') -FailoverTickTimeoutSec 30
@@ -1544,6 +1559,7 @@ Start-Sleep -Seconds 45
         }
         (Get-Item -LiteralPath $staleOut).LastWriteTime = (Get-Date).AddDays(-30)
         (Get-Item -LiteralPath $staleErr).LastWriteTime = (Get-Date).AddDays(-30)
+        Write-TickFreshState
         $r = Invoke-ClaudishDrainedRestart -Reason 'tick-retention' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:TickEnv `
             -FreezeClaudishHome $script:TickHome `
             -FailoverTickCollectorPath (Join-Path $tickDir 'tick-ok.ps1') -FailoverTickTimeoutSec 30
@@ -1569,6 +1585,7 @@ Start-Sleep -Seconds 45
         Reset-DrainFixture
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`n", (New-Object System.Text.ASCIIEncoding))
+        Write-TickFreshState
         $r = Invoke-ClaudishDrainedRestart -Reason 'tick-healthurl' -Url 'http://127.0.0.1:19191' -Recreate -EnvFile $script:TickEnv `
             -FreezeClaudishHome $script:TickHome `
             -FailoverTickCollectorPath (Join-Path $tickDir 'tick-ok.ps1') -FailoverTickTimeoutSec 30
@@ -1594,6 +1611,7 @@ Start-Sleep -Seconds 45
         Reset-DrainFixture
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`n", (New-Object System.Text.ASCIIEncoding))
+        Write-TickFreshState
         $r = Invoke-ClaudishDrainedRestart -Reason 'tick-healthurl-loopback' -Url 'http://localhost:3000' -Recreate -EnvFile $script:TickEnv `
             -FreezeClaudishHome $script:TickHome `
             -FailoverTickCollectorPath (Join-Path $tickDir 'tick-ok.ps1') -FailoverTickTimeoutSec 30
@@ -1601,6 +1619,351 @@ Start-Sleep -Seconds 45
         Get-DrainLogText | Should -Match 'FAILOVER-TICK ok'
         $recorded = Get-Content -LiteralPath (Join-Path $script:TickHome 'tick-ok.healthurl') -Raw
         $recorded.Trim() | Should -Be 'http://127.0.0.1:3000/health'
+    }
+}
+
+Describe 'pre-gesture tick measures the collector lag — ok / catch-up / refuse (#1617)' {
+    BeforeAll {
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        $lagTickDir = Join-Path $TestDrive 'lag-tick'
+        New-Item -ItemType Directory -Path $lagTickDir -Force | Out-Null
+        $script:LagHome = Join-Path $TestDrive 'lag-home'
+        New-Item -ItemType Directory -Path $script:LagHome -Force | Out-Null
+        $script:LagEnv = Join-Path $TestDrive 'lag.env'
+        [System.IO.File]::WriteAllText($script:LagEnv, "CLAUDISH_FAILOVER_SONNET=example@model`n", $utf8)
+
+        # Write a collector state file the way the collector writes it (no
+        # BOM, ConvertTo-Json shape) with a watermark N minutes old. The
+        # interpreter typing difference (pwsh7 DateTime / 5.1 string) is why
+        # the watermark renders invariant here: the drain must read BOTH the
+        # same. <0 minutes = in the future, the fresh-watermark shape.
+        function Write-LagState {
+            param([int]$BehindMinutes, [int]$Slice = 30)
+            $wm = [DateTimeOffset]::UtcNow.AddMinutes(-1 * $BehindMinutes).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [System.Globalization.CultureInfo]::InvariantCulture)
+            $json = "{`n  `"AtUtc`": `"$wm`",`n  `"SinceUtc`": `"$wm`",`n  `"SliceMinutes`": $Slice,`n  `"InstanceId`": `"abcdef123456`",`n  `"Seen`": [`"fp1`", `"fp2`"]`n}"
+            [System.IO.File]::WriteAllText((Join-Path $script:LagHome 'failover-events-state.json'), $json, $utf8)
+        }
+
+        # No state file at all: since the 09/12 arbitration the drain runs no
+        # tick and writes `FAILOVER-TICK absent` (pinned below) — never `ok`.
+        function Remove-LagState { Remove-Item -LiteralPath (Join-Path $script:LagHome 'failover-events-state.json') -Force -ErrorAction SilentlyContinue }
+
+        # The catch-up fixture: a collector that, per invocation, advances
+        # the state's watermark by one 30-min slice over its PREVIOUS
+        # watermark (counter file, not wall clock, so a re-run is
+        # deterministic). Accepts the arguments the drain passes, like the
+        # #368 fixtures.
+        $script:AdvancesBody = @'
+param([string]$Container, [string]$ClaudishHome, [string]$HealthUrl)
+$statePath = Join-Path $ClaudishHome 'failover-events-state.json'
+$counterPath = Join-Path $ClaudishHome 'advances.count'
+$n = 0
+if (Test-Path -LiteralPath $counterPath) { $n = [int](Get-Content -LiteralPath $counterPath -Raw) }
+Set-Content -LiteralPath $counterPath -Value ($n + 1)
+if (-not (Test-Path -LiteralPath $statePath)) { Set-Content -LiteralPath $statePath -Value '{"SinceUtc": "2026-01-01T00:00:00.000Z", "SliceMinutes": 30}'; exit 0 }
+$raw = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+$wm = [DateTimeOffset]::Parse($raw.SinceUtc, [System.Globalization.CultureInfo]::InvariantCulture).AddMinutes(30)
+$next = '{"SinceUtc": "' + $wm.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [System.Globalization.CultureInfo]::InvariantCulture) + '", "SliceMinutes": 30}'
+[System.IO.File]::WriteAllText($statePath, $next, (New-Object System.Text.UTF8Encoding($false)))
+exit 0
+'@
+        [System.IO.File]::WriteAllText((Join-Path $lagTickDir 'tick-advance.ps1'), $script:AdvancesBody, $utf8)
+    }
+
+    It 'a FRESH watermark (within one slice) still produces FAILOVER-TICK ok — now naming the watermark and lag' {
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`n", (New-Object System.Text.ASCIIEncoding))
+        Write-LagState -BehindMinutes (-5)
+        $r = Invoke-ClaudishDrainedRestart -Reason 'lag-fresh' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:LagEnv `
+            -FreezeClaudishHome $script:LagHome `
+            -FailoverTickCollectorPath (Join-Path $lagTickDir 'tick-advance.ps1') -FailoverTickTimeoutSec 30
+        $r | Should -BeTrue
+        $log = Get-DrainLogText
+        $log | Should -Match 'FAILOVER-TICK ok'
+        $log | Should -Match 'lag .*m within slice 30m'
+        $log | Should -Match 'OUTCOME success'
+        $log | Should -Not -Match 'behind'
+        $log | Should -Not -Match 'REFUSED'
+    }
+
+    It 'a 26 h-old watermark NEVER produces ok — the behind line names the watermark and the range at stake' {
+        # The founding measurement (hub 09/12 11:44Z): the tick wrote `ok`
+        # while the collector was 26 h behind — it had read ONE slice of a
+        # 26 h backlog, and the recreate destroyed the rest. The catch-up
+        # fixture advances one slice per round, so 26 h (1560 min) spends the
+        # 6 s budget long before it catches up: the run must end on the
+        # issue's line, with the watermark instant in it. The lag REFUSAL is
+        # disabled here (-FailoverTickMaxLagMinutes 0): this pin is the LINE;
+        # the refusal has its own two Its below.
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`n", (New-Object System.Text.ASCIIEncoding))
+        Write-LagState -BehindMinutes 1560
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $r = Invoke-ClaudishDrainedRestart -Reason 'lag-behind' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:LagEnv `
+            -FreezeClaudishHome $script:LagHome `
+            -FailoverTickCollectorPath (Join-Path $lagTickDir 'tick-advance.ps1') -FailoverTickTimeoutSec 30 `
+            -FailoverTickCatchupBudgetSec 6 -FailoverTickMaxLagMinutes 0
+        $sw.Stop()
+        $r | Should -BeTrue
+        $log = Get-DrainLogText
+        $log | Should -Match ([regex]::Escape('FAILOVER-TICK behind — watermark '))
+        $log | Should -Match 'of markers will not survive this recreate'
+        $log | Should -Not -Match 'FAILOVER-TICK ok'
+        $log | Should -Not -Match 'RECREATE REFUSED'
+        $log | Should -Match 'OUTCOME success'
+        # Budget bounded, not slice-count bounded: the budget line proves the
+        # bound fired (a mutant without the budget runs 51 rounds ≈ 130 s).
+        # The wall assert is loose (45 s): each round is a powershell.exe
+        # spawn (~2.6 s measured) and a loaded CI seat stretches it — what
+        # matters is ONE budget-bound stop, not a fast machine. Far outside
+        # one 300 s freeze window either way.
+        $log | Should -Match 'budget 6s spent'
+        $sw.Elapsed.TotalSeconds | Should -BeLessThan 45
+    }
+
+    It 'the catch-up writes markers from the WHOLE range, not only the first slice — round count proves multi-slice progress' {
+        # The issue's pin: a log stub spanning MORE than two slices. The
+        # fixture advances exactly one 30-min slice per invocation and marks
+        # every invocation; a drain that ran the collector only once (the
+        # old single-tick shape, or a mutated one-round catch-up) leaves the
+        # marker count below the slices a 26 h backlog needs to come within
+        # one slice.
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`n", (New-Object System.Text.ASCIIEncoding))
+        Write-LagState -BehindMinutes 1560
+        # The counter is reset FIRST: the fixture accumulates it in the home
+        # the Describe shares, and the earlier Its advanced it too (measured
+        # 66 on the first run — 1 + 13 from them, 52 from this very run).
+        Remove-Item -LiteralPath (Join-Path $script:LagHome 'advances.count') -Force -ErrorAction SilentlyContinue
+        $r = Invoke-ClaudishDrainedRestart -Reason 'lag-catchup' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:LagEnv `
+            -FreezeClaudishHome $script:LagHome `
+            -FailoverTickCollectorPath (Join-Path $lagTickDir 'tick-advance.ps1') -FailoverTickTimeoutSec 30 `
+            -FailoverTickCatchupBudgetSec 600
+        $r | Should -BeTrue
+        $log = Get-DrainLogText
+        # From 26 h behind, each advance closes 30 min: lag after k advances
+        # is (now - setup) + 1560 - 30k, and ok needs lag <= 30. With the
+        # test's own runtime epsilon > 0, that takes k = 52 — the initial
+        # tick plus 51 catch-up rounds (51 advances would leave 30 min +
+        # epsilon, outside one slice). A single read (the old shape) or a
+        # one-round mutant stops far short.
+        $log | Should -Match 'caught up — watermark'
+        $log | Should -Match 'FAILOVER-TICK ok'
+        $advances = [int](Get-Content -LiteralPath (Join-Path $script:LagHome 'advances.count') -Raw)
+        $advances | Should -BeGreaterThan 2 -Because 'a >2-slice backlog demands more than the first slice'
+        $advances | Should -Be 52
+    }
+
+    It 'a recreate over the threshold is REFUSED before anything stopped, WITHOUT the switch' {
+        # The threshold is 120 min by default; the fixture pins a small one
+        # (30). The backlog is 600 min = 20 slices: the catch-up needs 19
+        # rounds, every round a powershell.exe spawn, so the 3 s budget fits
+        # a handful on ANY machine — measured 5 in 2.8 s on a fast seat. The
+        # lag stays far over the threshold when the budget is spent. (180 min
+        # was NOT enough: 5 rounds closed it inside the budget and the
+        # recreate went through — the test was machine-speed dependent.)
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`n", (New-Object System.Text.ASCIIEncoding))
+        Write-LagState -BehindMinutes 600
+        $r = Invoke-ClaudishDrainedRestart -Reason 'lag-refuse' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:LagEnv `
+            -FreezeClaudishHome $script:LagHome `
+            -FailoverTickCollectorPath (Join-Path $lagTickDir 'tick-advance.ps1') -FailoverTickTimeoutSec 30 `
+            -FailoverTickMaxLagMinutes 30 -FailoverTickCatchupBudgetSec 3
+        $r | Should -BeFalse
+        $log = Get-DrainLogText
+        $log | Should -Match 'RECREATE REFUSED'
+        $log | Should -Match 'min behind'
+        $log | Should -Match ([regex]::Escape('Re-run with -AllowFailoverLag'))
+        $log | Should -Match 'OUTCOME refused'
+        $log | Should -Match 'nothing stopped'
+        Assert-NoComposeDeploy
+    }
+
+    It 'the SAME lag with -AllowFailoverLag proceeds — the deliberate-loss escape, and it says so' {
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`n", (New-Object System.Text.ASCIIEncoding))
+        Write-LagState -BehindMinutes 600
+        $r = Invoke-ClaudishDrainedRestart -Reason 'lag-deliberate' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:LagEnv `
+            -FreezeClaudishHome $script:LagHome `
+            -FailoverTickCollectorPath (Join-Path $lagTickDir 'tick-advance.ps1') -FailoverTickTimeoutSec 30 `
+            -FailoverTickMaxLagMinutes 30 -FailoverTickCatchupBudgetSec 3 -AllowFailoverLag
+        $r | Should -BeTrue
+        $log = Get-DrainLogText
+        $log | Should -Match 'AllowFailoverLag'
+        $log | Should -Match 'lost deliberately'
+        $log | Should -Not -Match 'RECREATE REFUSED'
+        $log | Should -Match 'OUTCOME success'
+    }
+
+    It 'a plain RESTART never refuses on lag (the container log survives a restart)' {
+        # -Recreate is the lag refusal's only scope: `docker restart` keeps
+        # the log, so a behind collector must not block it. No -Recreate on
+        # the call: the run goes through the whole drain and succeeds.
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`n", (New-Object System.Text.ASCIIEncoding))
+        Write-LagState -BehindMinutes 600
+        $r = Invoke-ClaudishDrainedRestart -Reason 'lag-restart' -Url 'http://127.0.0.1:1' `
+            -FreezeClaudishHome $script:LagHome `
+            -FailoverTickCollectorPath (Join-Path $lagTickDir 'tick-advance.ps1') -FailoverTickTimeoutSec 30 `
+            -FailoverTickMaxLagMinutes 30 -FailoverTickCatchupBudgetSec 3
+        $r | Should -BeTrue
+        $log = Get-DrainLogText
+        $log | Should -Match 'FAILOVER-TICK behind'
+        $log | Should -Not -Match 'RECREATE REFUSED'
+        $log | Should -Match 'OUTCOME success'
+    }
+
+    It 'NO state and NO collector task — FAILOVER-TICK absent "no collector on this seat": no tick, no ok, never a refusal (the sidecar normal shape)' {
+        # Arbitration 09/12 (a): without collector state the drain runs NO
+        # tick and writes neither `ok` nor a refusal. A seat without the
+        # collector's scheduled task (a WAN sidecar) is the NORMAL case. The
+        # task query is mocked so the pin holds on any host — the hub seat
+        # runs this suite with the real task present. The fixture leaves a
+        # marker IF the collector is ever launched: no marker = no tick ran.
+        $touchBody = @'
+param([string]$Container, [string]$ClaudishHome, [string]$HealthUrl)
+Set-Content -LiteralPath (Join-Path $ClaudishHome 'touch.marker') -Value 'launched'
+exit 0
+'@
+        [System.IO.File]::WriteAllText((Join-Path $lagTickDir 'tick-touch.ps1'), $touchBody, $utf8)
+        Mock Get-ScheduledTask { $null }
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`n", (New-Object System.Text.ASCIIEncoding))
+        Remove-LagState
+        $r = Invoke-ClaudishDrainedRestart -Reason 'lag-absent-seat' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:LagEnv `
+            -FreezeClaudishHome $script:LagHome `
+            -FailoverTickCollectorPath (Join-Path $lagTickDir 'tick-touch.ps1') -FailoverTickTimeoutSec 30
+        $r | Should -BeTrue
+        $log = Get-DrainLogText
+        $log | Should -Match ([regex]::Escape('FAILOVER-TICK absent — no collector on this seat'))
+        # The line names the path that was read.
+        $log | Should -Match ([regex]::Escape((Join-Path $script:LagHome 'failover-events-state.json')))
+        $log | Should -Not -Match 'collector task present'
+        $log | Should -Not -Match 'FAILOVER-TICK ok'
+        $log | Should -Not -Match 'REFUSED'
+        $log | Should -Match 'OUTCOME success'
+        Test-Path -LiteralPath (Join-Path $script:LagHome 'touch.marker') | Should -BeFalse
+    }
+
+    It 'NO state but the collector task IS present — FAILOVER-TICK absent "collector task present, state missing": not normal, still no refusal (the hub)' {
+        # The second absent shape (arbitration 09/12): the collector IS
+        # installed here (its scheduled task exists — the hub) but its state
+        # file is gone. NOT normal, the line must read at grep — and the
+        # drain still passes: an unknown range cannot be weighed, so it never
+        # refuses. The two shapes are told apart by the task query alone; a
+        # mutant that confuses them turns this pin AND the one above red
+        # (each asserts the other's phrase absent).
+        $touchBody = @'
+param([string]$Container, [string]$ClaudishHome, [string]$HealthUrl)
+Set-Content -LiteralPath (Join-Path $ClaudishHome 'touch.marker') -Value 'launched'
+exit 0
+'@
+        [System.IO.File]::WriteAllText((Join-Path $lagTickDir 'tick-touch.ps1'), $touchBody, $utf8)
+        Mock Get-ScheduledTask { [pscustomobject]@{ TaskName = 'ClaudishFailoverEvents'; State = 'Ready' } }
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`n", (New-Object System.Text.ASCIIEncoding))
+        Remove-LagState
+        $r = Invoke-ClaudishDrainedRestart -Reason 'lag-absent-hub' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:LagEnv `
+            -FreezeClaudishHome $script:LagHome `
+            -FailoverTickCollectorPath (Join-Path $lagTickDir 'tick-touch.ps1') -FailoverTickTimeoutSec 30
+        $r | Should -BeTrue
+        $log = Get-DrainLogText
+        $log | Should -Match ([regex]::Escape('FAILOVER-TICK absent — collector task present, state missing'))
+        $log | Should -Match ([regex]::Escape((Join-Path $script:LagHome 'failover-events-state.json')))
+        $log | Should -Not -Match 'no collector on this seat'
+        $log | Should -Not -Match 'FAILOVER-TICK ok'
+        $log | Should -Not -Match 'REFUSED'
+        $log | Should -Match 'OUTCOME success'
+        Test-Path -LiteralPath (Join-Path $script:LagHome 'touch.marker') | Should -BeFalse
+    }
+
+    It 'a state READABLE before the tick and gone after it never reads ok — the absent line; an unmeasurable lag never refuses' {
+        # The fixture deletes the state and exits 0 (a collector that removes
+        # its own state): the drain held a watermark, then holds none. The
+        # retired behavior wrote `ok` here — a verdict with nothing measured
+        # behind it. Now: the absent line (task query mocked absent), and the
+        # recreate is NOT refused even under a 30-min threshold — unknown is
+        # not "over".
+        $deleteBody = @'
+param([string]$Container, [string]$ClaudishHome, [string]$HealthUrl)
+Remove-Item -LiteralPath (Join-Path $ClaudishHome 'failover-events-state.json') -Force -ErrorAction SilentlyContinue
+exit 0
+'@
+        [System.IO.File]::WriteAllText((Join-Path $lagTickDir 'tick-delete.ps1'), $deleteBody, $utf8)
+        Mock Get-ScheduledTask { $null }
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`n", (New-Object System.Text.ASCIIEncoding))
+        Write-LagState -BehindMinutes 5
+        $r = Invoke-ClaudishDrainedRestart -Reason 'lag-unreadable' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:LagEnv `
+            -FreezeClaudishHome $script:LagHome `
+            -FailoverTickCollectorPath (Join-Path $lagTickDir 'tick-delete.ps1') -FailoverTickTimeoutSec 30 `
+            -FailoverTickMaxLagMinutes 30
+        $r | Should -BeTrue
+        $log = Get-DrainLogText
+        $log | Should -Match 'FAILOVER-TICK absent'
+        $log | Should -Not -Match 'FAILOVER-TICK ok'
+        $log | Should -Not -Match 'REFUSED'
+        $log | Should -Match 'OUTCOME success'
+    }
+
+    It 'a held watermark stops the catch-up on the FIRST non-advancing round — no retry storm' {
+        # No collector read advances the watermark: the fixture only counts
+        # its own launches (exit 0, state untouched — the collector's own
+        # held shape, a backlog it cannot read). The initial tick counts 1,
+        # the first catch-up round finds the watermark unchanged and must
+        # STOP there and report behind; a mutant that keeps looping on a
+        # held watermark runs to the 600 s budget and leaves a far higher
+        # count. The lag REFUSAL is disabled
+        # (-FailoverTickMaxLagMinutes 0): this pin is the held STOP; the
+        # refusal has its own Its. The counter is reset first (shared home).
+        $holdBody = @'
+param([string]$Container, [string]$ClaudishHome, [string]$HealthUrl)
+$counterPath = Join-Path $ClaudishHome 'advances.count'
+$n = 0
+if (Test-Path -LiteralPath $counterPath) { $n = [int](Get-Content -LiteralPath $counterPath -Raw) }
+Set-Content -LiteralPath $counterPath -Value ($n + 1)
+exit 0
+'@
+        [System.IO.File]::WriteAllText((Join-Path $lagTickDir 'tick-hold.ps1'), $holdBody, $utf8)
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`n", (New-Object System.Text.ASCIIEncoding))
+        Remove-Item -LiteralPath (Join-Path $script:LagHome 'advances.count') -Force -ErrorAction SilentlyContinue
+        Write-LagState -BehindMinutes 1560
+        $r = Invoke-ClaudishDrainedRestart -Reason 'lag-held' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:LagEnv `
+            -FreezeClaudishHome $script:LagHome `
+            -FailoverTickCollectorPath (Join-Path $lagTickDir 'tick-hold.ps1') -FailoverTickTimeoutSec 30 `
+            -FailoverTickCatchupBudgetSec 600 -FailoverTickMaxLagMinutes 0
+        $r | Should -BeTrue
+        $log = Get-DrainLogText
+        $log | Should -Match 'watermark held'
+        $log | Should -Match 'FAILOVER-TICK behind'
+        $log | Should -Not -Match 'RECREATE REFUSED'
+        $advances = [int](Get-Content -LiteralPath (Join-Path $script:LagHome 'advances.count') -Raw)
+        # Initial tick + exactly ONE catch-up round before the held stop.
+        $advances | Should -Be 2
+    }
+
+    It 'forwards -AllowFailoverLag to the detached child (the guard runs THERE), never without it' {
+        $parts = Get-DrainDetachForwardedArguments -ScriptPath 'C:\some where\claudish-drain.ps1' `
+            -Reason 'why not' -ContainerName 'claudish-proxy' -ProxyUrl 'http://localhost:3000' `
+            -MaxWaitSec 600 -LogPath 'C:\logs with space\drain.log' -ClaudishHome 'C:\home dir' `
+            -EnvFile 'D:\env dir\hub.env' -Recreate -AllowFailoverLag
+        $parts | Should -Contain '-AllowFailoverLag'
+        $without = Get-DrainDetachForwardedArguments -ScriptPath 'C:\some where\claudish-drain.ps1' `
+            -Reason 'why not' -ContainerName 'claudish-proxy' -ProxyUrl 'http://localhost:3000' `
+            -MaxWaitSec 600 -LogPath 'C:\logs with space\drain.log' -ClaudishHome 'C:\home dir' `
+            -EnvFile 'D:\env dir\hub.env' -Recreate
+        $without | Should -Not -Contain '-AllowFailoverLag'
     }
 }
 
