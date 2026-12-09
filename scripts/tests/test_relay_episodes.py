@@ -615,6 +615,17 @@ cut_payload = json.loads(out) if code == 0 else {}
 check("T20: --json under that selection carries 0 / 0 / 2",
       code == 0 and cut_payload.get("local_requests_inside") == 0 and cut_payload.get("local_requests_outside") == 0
       and cut_payload.get("local_requests_unkept") == 2, f"rc={code} {out[-300:]}")
+# a life-end episode closes on its last dated row: a [Request] line that IS that
+# row is inside the episode, like the `served LOCALLY` count (a <= i <= b).
+for tail in ([], [at(40, STARTUP)]):
+    r = build_text(as_docker([at(0, STARTUP), at(10, FAILED), at(20, DOWN_HB),
+                              at(25, REQ), at(30, REQ)] + tail))
+    check("T20: a [Request] line on the closing row of a life-end episode is inside it (%s)"
+          % ("restart" if tail else "end of corpus"),
+          [e["local_requests"] for e in r["episodes"]] == [2]
+          and (r["local_requests_inside"], r["local_requests_outside"]) == (2, 0),
+          str([e["local_requests"] for e in r["episodes"]])
+          + " %s/%s" % (r["local_requests_inside"], r["local_requests_outside"]))
 served_csv = os.path.join(tmp, "served.csv")
 code, _, err = run(["--log", served_path, "--csv", served_csv])
 with open(served_csv, encoding="ascii") as f:
