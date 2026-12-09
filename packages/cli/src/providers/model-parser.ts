@@ -77,6 +77,7 @@ export interface ParsedModel {
  * Re-exported for backward compatibility.
  */
 import { isClaudeCodeModelName } from "./claude-code-aliases.js";
+import { ownEntry } from "./own-entry.js";
 import {
   getLegacyPrefixPatterns as _getLegacyPrefixPatterns,
   getNativeModelPatterns as _getNativeModelPatterns,
@@ -260,8 +261,11 @@ function parseModelSpecWithoutMarkers(modelSpec: string): ParsedModel {
       concurrency = Number.parseInt(concurrencyMatch[2], 10);
     }
 
-    // Resolve provider shortcut
-    const provider = PROVIDER_SHORTCUTS[providerPart] || providerPart;
+    // Resolve provider shortcut. Own property only (#1544): the provider half
+    // is the client's, and a plain object inherits `constructor` and
+    // `__proto__` — a bracket read answers a function or a prototype object
+    // where a string is expected.
+    const provider = ownEntry(PROVIDER_SHORTCUTS, providerPart) || providerPart;
 
     return {
       provider,
