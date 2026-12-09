@@ -58,8 +58,37 @@ Describe 'capture-preset-bench.ps1 (#1403)' {
         @([regex]::Matches($text, '\(Get-CapturePackPreset -RawBytes')).Count | Should -Be 1
     }
 
-    It 'takes InputDir, ListFile and OutCsv as MANDATORY' {
-        { & $script:BenchPath -InputDir $script:InDir -ListFile $script:ListFile *> $null } | Should -Throw
+    # Read the contract WITHOUT running the script (#1596). Invoking the bench
+    # with a mandatory parameter missing does not throw when stdin is a console:
+    # PowerShell prints "Supply values for the following parameters:" and waits
+    # forever (measured 08/12, 8 min on `bun run test:scripts`). Get-Command
+    # parses the file and never executes a line.
+    It 'declares InputDir, ListFile and OutCsv as MANDATORY' {
+        $params = (Get-Command -Name $script:BenchPath).Parameters
+        foreach ($name in 'InputDir', 'ListFile', 'OutCsv') {
+            $mandatory = @($params[$name].Attributes |
+                Where-Object { $_ -is [System.Management.Automation.ParameterAttribute] } |
+                Where-Object { $_.Mandatory })
+            $mandatory.Count | Should -BeGreaterOrEqual 1 -Because "$name must be mandatory"
+        }
+    }
+
+    It 'never CALLS the bench without all three mandatory values: a console-attached stdin would turn the mistake into an endless prompt' {
+        # A call is ANY line that runs the bench -- `& $script:BenchPath` alone
+        # or wrapped (`{ & $script:BenchPath ... } | Should -Throw`, the shape
+        # that blocked in #1596); a comment line is not a call. Every call must
+        # name the three mandatory parameters on that same line. The pin reads
+        # this file's own text, so it cannot prompt and cannot hang -- and it
+        # covers calls added after it was written.
+        $text  = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'capture-preset-bench.Tests.ps1') -Raw
+        $calls = @([regex]::Matches($text, '(?m)^(?![ \t]*#)[^\r\n]*&\s*\$script:BenchPath\b[^\r\n]*'))
+        $calls.Count | Should -BeGreaterOrEqual 6
+        $bare = @($calls | Where-Object {
+                $_.Value -notmatch '-InputDir\b' -or
+                $_.Value -notmatch '-ListFile\b' -or
+                $_.Value -notmatch '-OutCsv\b'
+            } | ForEach-Object { $_.Value.Trim() })
+        ($bare -join ' || ') | Should -Be ''
     }
 
     It 'refreshes the Process before every sample: .NET caches its counters, so an unrefreshed peak is the first sample written large' {
