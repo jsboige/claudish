@@ -116,7 +116,9 @@ Describe 'compress-captures progress lines (#1138)' {
             $logTxt | Should -Match 'PROGRESS pack 2026-11-01: 7z a -t7z -m0=lzma2'
             # 2. WHILE a call runs: at least one heartbeat line (fake sleeps ~2 s,
             #    interval 1 s — measured margin, no wall-clock dependence beyond it).
-            $logTxt | Should -Match 'PROGRESS pack 2026-11-01: still running \(\d+ s elapsed\)'
+            #    Since #1613 the line carries a detail ("read N.N MB" and/or
+            #    "archive N.N MB") before the closing parenthesis.
+            $logTxt | Should -Match 'PROGRESS pack 2026-11-01: still running \(\d+ s elapsed[,)]'
             # 3. Order: the announcement precedes the day's outcome line.
             $packIdx = ($logLines | Select-String -Pattern 'PROGRESS pack 2026-11-01: 7z a ').LineNumber
             $okIdx   = ($logLines | Select-String -Pattern 'OK +2026-11-01:').LineNumber

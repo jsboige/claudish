@@ -72,6 +72,16 @@
   0 = off: every pack takes the day preset. A negative value is warned about
   and read as 0 - never a failed night.
 
+.PARAMETER PackPriority
+  #1613: the 7z child's CPU priority class, BelowNormal or Normal (default
+  Normal). The scheduled task's inherited BelowNormal measured 0.52-0.91 MB/s
+  on the hub 09/12; Normal, same process, measured 6.09 MB/s. The memory
+  bound (-md=32m -mmt=8) is unchanged.
+
+.PARAMETER LooseProgressEvery
+  #1613: log a PROGRESS line every N loose deletions during the purge (a
+  measured 57 min block for 109 k files). 0 disables it.
+
 .PARAMETER WhatIf
   Show what would be archived/deleted without changing anything.
 
@@ -154,6 +164,22 @@ param(
   # made a healthy run read as stalled. 0 disables the during-call heartbeat
   # (the before-call line stays). Tests set 1 to pin it without waiting.
   [int]$ProgressHeartbeatSec = 3600,
+  # --- #1613: the pack's CPU priority, an explicit bounded choice -------------
+  # Inherited from the scheduled task it was BelowNormal (task priority 7):
+  # measured on the hub 09/12, 0.52-0.91 MB/s on 0.38-0.42 cores with three
+  # threads READY (runnable, not running); the SAME process raised to Normal
+  # read 6.09 MB/s on 2.45 cores, x7-12. Normal is the default because it is
+  # what the hub night was measured at; BelowNormal stays available for a seat
+  # that shares a loaded host on purpose; High is deliberately absent -- the
+  # night must never outrank the hub's serving path. The memory bound
+  # (-md=32m -mmt=8, Maintenance#281) is unchanged: this is CPU scheduling,
+  # not commit.
+  [ValidateSet('BelowNormal', 'Normal')]
+  [string]$PackPriority = 'Normal',
+  # #1613 (2): one PROGRESS line every N loose deletions. The purge is a
+  # second long phase (57 min for 109 k files, measured 09/12) and used to be
+  # journal-silent. 0 disables the during-purge line.
+  [int]$LooseProgressEvery = 5000,
   # --- #1152 (c): slot mode, the rolling loose window -------------------------
   # OFF by default: the nightly day archive is the fleet's proven path and
   # stays exactly what a run without -SlotMode does. When set, this run packs
@@ -220,6 +246,50 @@ function Log([string]$msg) {
   try { Add-Content -LiteralPath $logFile -Value $line -Encoding utf8 } catch {}
 }
 
+# --- #1613: the pack's CPU priority, applied to the 7z CHILD -----------------
+# Measured on the hub 09/12 (issue #1613): the nightly 7z inherited the
+# scheduled task's BelowNormal (task priority 7) and read 0.52-0.91 MB/s on
+# 0.38-0.42 cores while three of its threads sat READY (runnable, not
+# running). The SAME process raised to Normal read 6.09 MB/s on 2.45 cores,
+# x7-12, and finished the remaining ~7.5 GiB in 20 min instead of 2.5-4 h.
+# A refusal (an already-exited child, a policy that forbids the class) is a
+# WARN, never a failed night. The class is read BACK after the assignment:
+# a log line built from the intent alone would keep printing "-> Normal"
+# after a mutation that never assigned anything.
+function Set-ProcessPriorityClass([System.Diagnostics.Process]$Proc, [string]$Target, [string]$Who) {
+  $current = 'unknown'
+  try { $current = $Proc.PriorityClass.ToString() } catch {}
+  try {
+    $Proc.PriorityClass = [System.Enum]::Parse([System.Diagnostics.ProcessPriorityClass], $Target)
+    $after = $Proc.PriorityClass.ToString()
+    if ($current -eq $after) { Log ("PRIORITY {0}: already {1}" -f $Who, $after) }
+    else { Log ("PRIORITY {0}: {1} -> {2} (#1613)" -f $Who, $current, $after) }
+  } catch {
+    try {
+      if (-not $Proc.HasExited) { Log ("WARN  PRIORITY {0}: could not set {1} ({2}) - continuing" -f $Who, $Target, $_.Exception.Message) }
+    } catch {}
+  }
+}
+
+# --- #1613 (2): the heartbeat says HOW FAR, not just how long ----------------
+# "still running (N s elapsed)" cannot separate a slow pack from a stuck one.
+# The issue offered two readings; this takes the ARCHIVE SIZE, read from the
+# local filesystem: 7z writes its output progressively, so a growing archive
+# is exactly the "how far" signal, and Get-Item costs nothing.
+# The child's own read counter (Win32_Process.ReadTransferCount) was tried
+# first and measured out: Get-CimInstance took ~3 s inside the heartbeat loop
+# (a WMI warm-up, stalling a loop whose whole point is cadence) and returned
+# nothing for the child on the pin host. Optional by construction: a call
+# whose archive does not exist yet simply omits the detail -- never a throw.
+function Get-PackProgressDetail([string]$ArchiveCandidate) {
+  try {
+    if ($ArchiveCandidate -and (Test-Path -LiteralPath $ArchiveCandidate)) {
+      return ("archive {0:N1} MB" -f ((Get-Item -LiteralPath $ArchiveCandidate).Length / 1MB))
+    }
+  } catch {}
+  return ''
+}
+
 # --- #1138: every 7z call is announced, and a long one beats a heartbeat ------
 # Why Start-Process + poll instead of `& $SevenZip ...`: an engine event or
 # timer cannot fire while the pipeline is blocked on a native call under
@@ -229,6 +299,9 @@ function Log([string]$msg) {
 # spaces are pre-quoted: PS 5.1's -ArgumentList joins with spaces verbatim.
 function Invoke-SevenZipLogged([string]$Label, [string[]]$Argv) {
   Log ("PROGRESS {0}: 7z {1}" -f $Label, ($Argv -join ' '))
+  # The archive this call writes or verifies (every call site passes it), used
+  # only to report its size in the heartbeat below.
+  $archiveCandidate = $Argv | Where-Object { $_ -like '*.7z' } | Select-Object -First 1
   $quoted = $Argv | ForEach-Object { if ($_ -match '\s') { '"{0}"' -f $_ } else { $_ } }
   $argString = $quoted -join ' '
   # A .cmd/.bat 7z (a stub, or a seat's shim) cannot be exec'd by
@@ -266,12 +339,24 @@ function Invoke-SevenZipLogged([string]$Label, [string[]]$Argv) {
   # $ErrorActionPreference = Stop).
   $t0 = Get-Date
   $p = [System.Diagnostics.Process]::Start($psi)
+  # #1613: an explicit, bounded class instead of the scheduled task's
+  # inherited BelowNormal. Measured 09/12 on the hub: 0.52-0.91 MB/s inherited
+  # vs 6.09 MB/s at Normal, same process.
+  Set-ProcessPriorityClass -Proc $p -Target $PackPriority -Who ('7z {0}' -f $Label)
   $lastHb = $t0
   while (-not $p.HasExited) {
     Start-Sleep -Milliseconds 250
     if ($ProgressHeartbeatSec -gt 0 -and ((Get-Date) - $lastHb).TotalSeconds -ge $ProgressHeartbeatSec) {
       $lastHb = Get-Date
-      Log ("PROGRESS {0}: still running ({1:N0} s elapsed)" -f $Label, [int]((Get-Date) - $t0).TotalSeconds)
+      $elapsed = [int]((Get-Date) - $t0).TotalSeconds
+      # #1613 (2): a heartbeat that only counts seconds cannot tell a slow pack
+      # from a stuck one; carry the archive size (7z grows it progressively).
+      $detail = Get-PackProgressDetail -ArchiveCandidate $archiveCandidate
+      if ($detail) {
+        Log ("PROGRESS {0}: still running ({1:N0} s elapsed, {2})" -f $Label, $elapsed, $detail)
+      } else {
+        Log ("PROGRESS {0}: still running ({1:N0} s elapsed)" -f $Label, $elapsed)
+      }
     }
   }
   # WaitForExit synchronizes the exit code (instant here -- the loop already
@@ -827,9 +912,18 @@ foreach ($day in $daysToArchive) {
         Log ("LOOSE {0}: {1} loose file(s) KEPT - {2}; the archive is verified locally, but its only copy is local, so the purge waits for a confirmed off-site copy (#1355)" -f $day, $files.Count, $offsiteWhy)
       } else {
         $looseHeld = 0
+        $purgeDone = 0
+        $purgeTotal = @($files).Count
         foreach ($f in $files) {
           try { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop }
           catch { $looseHeld++ }
+          # #1613 (2): the purge is a second long phase (57 min for 109 k files,
+          # 09/12) and used to be journal-silent. One line per N deletions makes
+          # its progress readable from compaction.log alone.
+          $purgeDone++
+          if ($LooseProgressEvery -gt 0 -and ($purgeDone % $LooseProgressEvery) -eq 0) {
+            Log ("PROGRESS loose {0}: {1}/{2} deleted" -f $day, $purgeDone, $purgeTotal)
+          }
         }
         if ($looseHeld -gt 0) {
           Log ("WARN  {0}: {1} loose file(s) held open -> kept (archive verified, nothing lost), retried next run" -f $day, $looseHeld)
