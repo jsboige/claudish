@@ -13,9 +13,11 @@
 
     These pins run the REAL script end to end against a fake 7z, as the #1138
     pins do: no real binary is needed on the seat. The priority pins force the
-    run's own priority to Normal first ((Get-Process -Id $PID).PriorityClass),
+    run's own priority first ((Get-Process -Id $PID).PriorityClass): Normal,
     so the CHILD's inherited class is deterministic on any host, whatever the
-    scheduler started this suite at. Every fixture pins -GDriveDir to a temp
+    scheduler started this suite at -- and BelowNormal for the night-transition
+    pin, the hub's own starting class. The class itself is read twice: from the
+    journal, and from the child (the fake writes its own class to a file). Every fixture pins -GDriveDir to a temp
     directory: a seat with CLAUDISH_GDRIVE_ROOT set would otherwise send these
     6-byte archives into the real shared off-site namespace.
 #>
@@ -26,9 +28,11 @@ BeforeAll {
     $script:Host_ = (Get-Process -Id $PID).Path
     $script:PrioDir = New-Item -ItemType Directory -Path (Join-Path ([System.IO.Path]::GetTempPath()) ("cc-prio-" + [guid]::NewGuid().ToString('N')))
     $script:Prio7z = Join-Path $script:PrioDir 'fake7z.cmd'
-    # Sleeps ~2 s on 'a' AND on 't' (ping stops after ~2 s): the pack heartbeat
-    # can only report the bytes read (no archive exists yet), the verify
-    # heartbeat only the archive size (the archive exists by then).
+    # Sleeps ~2 s on 'a' AND on 't' (ping stops after ~2 s). The add branch
+    # writes the archive BEFORE sleeping (like a real 7z, which grows it
+    # progressively), so both heartbeats can report its size; after the sleep
+    # it writes its OWN priority class to '<archive>.prio' -- the one reading
+    # of the class that comes from outside the script's journal.
     $body = @(
         '@echo off'
         'setlocal EnableDelayedExpansion'
@@ -54,6 +58,7 @@ BeforeAll {
         'if not defined TARGET exit /b 1'
         'echo partial> "!TARGET!"'
         'ping -n 3 127.0.0.1 >nul'
+        'powershell -NoProfile -ExecutionPolicy Bypass -Command "(Get-Process -Id $PID).PriorityClass" > "!TARGET!.prio"'
         'echo fake>> "!TARGET!"'
         'exit /b 0'
         ':test'
@@ -86,11 +91,12 @@ BeforeAll {
         return $LASTEXITCODE
     }
 
-    # -Command route: the run's own priority is forced to Normal, then the
+    # -Command route: the run's own priority is forced to $OwnClass, then the
     # script is invoked in-process (a .ps1 called with & shares $PID), so the
-    # 7z child starts from a KNOWN class on every host.
-    function Invoke-PrioCommand([hashtable]$F, [string]$Extra) {
-        $cmd = "(Get-Process -Id `$PID).PriorityClass = 'Normal'; " +
+    # 7z child starts from a KNOWN class on every host, whatever the scheduler
+    # started this suite at.
+    function Invoke-PrioCommand([hashtable]$F, [string]$Extra, [string]$OwnClass = 'Normal') {
+        $cmd = "(Get-Process -Id `$PID).PriorityClass = '$OwnClass'; " +
                "& '$($script:CompactionScript)' -CaptureDir '$($F.Cap)' -ArchiveDir '$($F.Arch)' " +
                "-GDriveDir '$($F.G)' -MachineTag 'pintest' -KeepDays 1 -ShaCheckCount 0 " +
                "-SevenZip '$($script:Prio7z)' $Extra"
@@ -138,6 +144,54 @@ Describe 'compress-captures pack priority (#1613)' {
             $rc | Should -Not -Be 0
             $log | Should -Match 'PackPriority'
             $log | Should -Not -Match 'PROGRESS pack'
+        }
+        finally { Remove-Item -Recurse -Force $f.Tmp -ErrorAction SilentlyContinue }
+    }
+
+    It 'the CHILD really runs at BelowNormal: its own class, read from outside the journal' {
+        $f = New-PrioFixture 1
+        try {
+            $rc = Invoke-PrioCommand $f "-ProgressHeartbeatSec 0 -PackPriority BelowNormal"
+            $rc | Should -Be 0
+            # The fake 7z writes its OWN (inherited) class after the sleep. A
+            # mutant that drops the assignment and builds $after from the
+            # intent still prints "Normal -> BelowNormal"; only this file says
+            # the child never left Normal.
+            $prio = @(Get-ChildItem -LiteralPath $f.Arch -Filter '*.prio' -ErrorAction SilentlyContinue)
+            $prio.Count | Should -Be 1
+            (Get-Content -LiteralPath $prio[0].FullName -Raw).Trim() | Should -Be 'BelowNormal'
+        }
+        finally { Remove-Item -Recurse -Force $f.Tmp -ErrorAction SilentlyContinue }
+    }
+
+    It 'defaults to Normal: the child runs at Normal, its own class read from outside the journal' {
+        $f = New-PrioFixture 1
+        try {
+            $rc = Invoke-PrioCommand $f "-ProgressHeartbeatSec 0"
+            $rc | Should -Be 0
+            $prio = @(Get-ChildItem -LiteralPath $f.Arch -Filter '*.prio' -ErrorAction SilentlyContinue)
+            $prio.Count | Should -Be 1
+            (Get-Content -LiteralPath $prio[0].FullName -Raw).Trim() | Should -Be 'Normal'
+        }
+        finally { Remove-Item -Recurse -Force $f.Tmp -ErrorAction SilentlyContinue }
+    }
+
+    It 'the NIGHT transition: a BelowNormal run raises the child to Normal; the journal names the class it LEFT' {
+        $f = New-PrioFixture 1
+        try {
+            # The hub's own shape: the scheduled task starts the script at
+            # BelowNormal (priority 7), and the pack must leave it. This is the
+            # direction the fix exists for -- the pins above walk the reverse.
+            $rc = Invoke-PrioCommand $f "-ProgressHeartbeatSec 0 -PackPriority Normal" -OwnClass 'BelowNormal'
+            $log = Get-Content -LiteralPath $f.Out -Raw
+            # Both ends of the transition are read from the process. A journal
+            # that hardcodes the starting class prints the true line on a
+            # Normal seat and a false one on the hub.
+            $log | Should -Match 'PRIORITY 7z pack 2026-11-01: BelowNormal -> Normal \(#1613\)'
+            $prio = @(Get-ChildItem -LiteralPath $f.Arch -Filter '*.prio' -ErrorAction SilentlyContinue)
+            $prio.Count | Should -Be 1
+            (Get-Content -LiteralPath $prio[0].FullName -Raw).Trim() | Should -Be 'Normal'
+            $rc | Should -Be 0
         }
         finally { Remove-Item -Recurse -Force $f.Tmp -ErrorAction SilentlyContinue }
     }
