@@ -30,6 +30,11 @@ import {
   walkNoticeTextForAnonymous,
 } from "../../fork/failover.js";
 import { isClientGoneResponse } from "./client-gone.js";
+import {
+  type NativeSubstitution,
+  buildNativeSubstitutionNotice,
+  nativeSubstitutionForNotices,
+} from "./native-substitute-notice.js";
 
 export function prependNoticeToAnthropicStream(
   source: ReadableStream<Uint8Array>,
@@ -371,6 +376,81 @@ export async function applyFailoverNotices(
     headers.set("Content-Type", "application/json");
     return new Response(JSON.stringify(message), { status: response.status, headers });
   } catch {
+    return response;
+  }
+}
+
+/**
+ * #1259 C — announce a request the `CLAUDISH_NO_ANTHROPIC` backstop rerouted to
+ * a budget model, on the ingress's own channel (`noticePolicyForIngress`):
+ * block 0 of the content on `/v1/messages`, the NOTICE_HEADER on
+ * `/v1/chat/completions`.
+ *
+ * Read off the Context, which the cascade loop writes after the attempt that
+ * served (`setNativeSubstitutionForNotices`) — so a response is announced
+ * only when a rerouted attempt actually produced it. Separate from
+ * `applyFailoverNotices` on purpose: that builder keys on a ROLE, and the ids
+ * that reach the backstop usually carry none (`nb-minimax`), where it returns
+ * the response untouched before any notice is built.
+ *
+ * Ordered after `applyFailoverNotices` at both routes, and composes with it:
+ * the header channel keeps a failover notice already set and appends this one
+ * (one header carries every notice of the response — never an overwrite); the
+ * content channel takes this notice as block 0 ahead of any failover notice.
+ * An error answer is returned untouched: its own body already says what
+ * happened, and a refusal must never be masked (#65). Never throws.
+ */
+export async function applyNativeSubstitutionNotice(
+  response: Response,
+  c: object,
+  policy: NoticeIngressPolicy = { inContent: true },
+  wantsStreaming: boolean
+): Promise<Response> {
+  const sub: NativeSubstitution | undefined = nativeSubstitutionForNotices(c);
+  if (!sub) return response;
+  // #1209 (2/2): the client left — the marked answer is a NON-state, nothing
+  // is announced for an answer nobody received.
+  if (isClientGoneResponse(response) || !response.ok) return response;
+  const text = buildNativeSubstitutionNotice(sub);
+  if (!policy.inContent) {
+    const existing = response.headers.get(NOTICE_HEADER);
+    return responseWithNoticeHeader(
+      response,
+      existing ? `${noticeFromHeaderValue(existing)}\n\n${text}` : text
+    );
+  }
+  if (wantsStreaming) {
+    if (!response.body) return response;
+    try {
+      const wrapped = prependNoticeToAnthropicStream(
+        response.body as ReadableStream<Uint8Array>,
+        text
+      );
+      return new Response(wrapped as any, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: new Headers(response.headers),
+      });
+    } catch {
+      // Never hang: fall through to the unmodified response.
+      return response;
+    }
+  }
+  try {
+    const message: any = await response.clone().json();
+    if (!message || typeof message !== "object") return response;
+    const own = Array.isArray(message.content)
+      ? message.content
+      : typeof message.content === "string"
+        ? [{ type: "text", text: message.content }]
+        : null;
+    if (!own) return response;
+    message.content = [{ type: "text", text }, ...own];
+    const headers = new Headers(response.headers);
+    headers.set("Content-Type", "application/json");
+    return new Response(JSON.stringify(message), { status: response.status, headers });
+  } catch {
+    // Never hang: a body that is not a message passes through unannounced.
     return response;
   }
 }

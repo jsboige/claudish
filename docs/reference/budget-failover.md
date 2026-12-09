@@ -402,6 +402,65 @@ per request remains model-visible — an instruction-shaped line in `system`, no
 assistant turns opening with banners, which is the pattern that triggered imitation. The operator
 `..._NOTE` tail is not stripped (free-form text; no fleet step carries one).
 
+## The `CLAUDISH_NO_ANTHROPIC` reroute is announced too (#1259 C, 09/12)
+
+A bare id the local routing does not map — `nb-minimax` on a seat that forbids api.anthropic.com —
+is rerouted to `modelMap.sonnet` by the backstop (`getHandlerForRequest`, step 6) and SERVED. Until
+this landed the client was told a model answered and never told the model changed: measured on
+po-2028, 28/11 — 25 `nb-minimax` requests answered by `glm-5.3`, 11 cut at `max_tokens`, the
+harness filing content verdicts on answers no requested model had produced.
+
+It is **not** a failover notice, and the builders above cannot cover it: they key on a ROLE, a
+bucket and a served step, while this substitution writes no arm, no mark, no wall and no pin — and
+the asked id often carries no role at all (`nb-minimax` → `applyFailoverNotices` returns before
+building anything). So it has its own leaf module,
+`handlers/shared/native-substitute-notice.ts`, applied by `applyNativeSubstitutionNotice` on each
+ingress's own channel (`noticePolicyForIngress`): **block 0** on `/v1/messages`, the
+`x-claudish-failover-notice` header on `/v1/chat/completions` (a failover notice already set is
+kept and this one follows it). The text states facts — which model answered, in place of what, and
+why ("this seat does not reach Anthropic models") — and its words never match
+`isQuotaExhaustion` (pinned against the real classifier at 400/403/429/500).
+
+- **The record rides the attempt that served.** The backstop tags the handler it returns (a
+  WeakMap-backed transparent Proxy: `constructor.name` and `instanceof` read the inner handler, so
+  the capture's `handler=` field and the #412 keyless guard are unchanged); the cascade loop reads
+  the tag BEFORE the attempt and writes the Context AFTER it. A reroute whose attempt failed (a
+  wall, an overload) is never announced — the step or the walk that serves next keeps its own
+  announcement.
+- **The write is unconditional, and that is load-bearing (#1259 review, 09/12).** One ok attempt is
+  not the answer: a `context` step-skip (#431) rides an HTTP 200 and the loop continues past it. A
+  cascade rung that is a `claude-*` id is rerouted by the backstop too (a step resolves through
+  `getHandlerForRequest(concrete, 0, …)`), so that rung is tagged and its skip answer is ok. A
+  record written "when tagged and ok" and never cleared would label the successor's answer "served
+  by <sonnet nominal> instead of <claude-\*>": a false fact. Every attempt overwrites — an untagged
+  attempt writes `undefined`.
+- **Not deduped**: the cascade's stream banner is one per session because it is written for the
+  MODEL to read from its own prior turn; this notice labels an ANSWER for the client. Every
+  rerouted answer carries it — an unlabelled later answer is the same silent substitution.
+- **The history strip covers it** (`stripServingNoticeSegments`, #747): it enters the assistant turn
+  on `/v1/messages`, so the next request must not carry it back — on chat turns. With
+  `stream: false` the notice is block 0 of the answer, and a `/compact` caller re-injects that
+  text as a **user** turn, out of the strip's reach; the failover notice has the same exposure
+  there, and a condensation request rarely carries an unmapped id.
+- **No request-side `system` note**: the asked id is often unknown to the proxy and no capability
+  delta can be stated.
+- **No kill switch**: every substitution is announced. Inert wherever `CLAUDISH_NO_ANTHROPIC` is
+  falsy (unset, or EMPTY — the ai-01 exemption). An error answer is returned untouched, and the
+  refuse path (503) is not announced — its own body says what happened (#65).
+- The #299-B walk cannot serve after a reroute: it is excluded by the NATIVE bucket prefix, and a
+  bare id — the only shape that reaches the backstop — always buckets native.
+
+Pins: `handlers/shared/native-substitute-notice.test.ts` (35 unit) and
+`proxy-server-native-reroute-notice-route.test.ts` (10 route, both ingresses). Mutation bench: 18
+mutants, 17 killed. Route pin R7 is the one that holds the unconditional write: a tagged non-last
+rung answers a `context` skip, the successor serves, and that answer carries no reroute notice. It
+kills both "written only when tagged AND ok, no clear" (the coordinator's first bench had it
+surviving, misclassified as equivalent) and "an untagged attempt leaves the record alone". The one
+survivor — writing the record regardless of `ok`, clear kept — is equivalent on this code: the
+#299-B walk only follows the nominal, and a bare native nominal buckets native, so no walk step
+follows a reroute; a failed LAST attempt is `!ok` and `applyNativeSubstitutionNotice` returns it
+untouched.
+
 ## `CLAUDISH_GLM_THINKING` measurements
 
 Probed 2026-08-20 against the `gc@` Coding Plan (`glm-5.3`, prompt "Reponds exactement: ok",
