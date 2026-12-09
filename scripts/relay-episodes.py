@@ -52,6 +52,17 @@ rule -- never who is at fault:
 For an episode the per-request forward path opened, the class is read on the
 DOWN line's own reason (`forward-connect:`, `forward-http-<code>`).
 
+THE LOCAL REQUESTS OF AN EPISODE were UNDER-READ by the fallthrough count
+(#1606): `served LOCALLY` is written only for a forward aborted at the flip,
+while a request the seat serves through its own pipeline writes a `[Request]`
+line (`logRequest`, request-logger.ts -- the relay branch returns before it).
+Measured on the myia-ai-01 sidecar on 09/12 (01:57 -> 03:54Z): 4 episodes, 11
+fallthrough lines inside them, 69 `[Request]` lines (18/11/14/26) -- 6.3x on
+that corpus, 6x to 21x over the three corpora read in #1606.
+Both are printed, side by side, and the per-episode count travels in the JSON
+and the CSV. On a HUB corpus every request is one, so the count there says
+nothing about episodes, and the summary says so.
+
 A SELECTION (--since/--until) keeps the episodes by their START and prints its
 own line: the autonomous share is taken on the part of each episode INSIDE the
 selection, so a 24 h series never reports a share of a 20 day corpus.
@@ -128,6 +139,10 @@ LOCAL_RE = re.compile(r"served LOCALLY")
 # #1590: the per-request forward's retry line. Anchored like the other relay
 # lines, so a captured request body that QUOTES it is not counted.
 FORWARD_RETRY_RE = re.compile(_TAG + r"\[Relay\] forward connect failed")
+# #1606: a request the proxy logged as served by its OWN pipeline. Anchored at
+# the line start like the relay lines: a captured request body that QUOTES one
+# is not counted.
+REQUEST_LINE_RE = re.compile(_TAG + r"\[Request\] ")
 # A per-request fallthrough is NOT a mode switch (#5201): a burst of them leaves
 # `episodes: 0`, and a surveillance that reads only that count concludes
 # "nothing happened". This bar names the burst. It is a threshold, not a
@@ -310,6 +325,9 @@ def build(rows: list[tuple[str | None, str]]) -> dict:
                 "close_hub_instance": None, "close_loop_ms": None,
                 "hub_seg": hb_seg or seg,
                 "life": lives - 1, "i0": i, "i1": None,
+                # #1606: the `[Request]` lines whose index falls inside this
+                # episode (in-memory timestamps; dropped before --json)
+                "local_requests": 0, "local_req_ts": [],
             }
             hb_ms = hb_shape = None
             hb_gauge = None
@@ -326,7 +344,9 @@ def build(rows: list[tuple[str | None, str]]) -> dict:
     spans = [(e["i0"], e["i1"]) for e in eps]
     local_in = local_out = 0
     local_out_ts: list[str] = []
+    req_out_ts: list[str] = []
     fwd_ts: list[str] = []
+    k = 0  # #1606: the episode a `[Request]` line is being placed in
     for i, (ts, text) in enumerate(rows):
         if ts is not None and FORWARD_RETRY_RE.match(text):
             fwd_ts.append(ts)
@@ -336,6 +356,18 @@ def build(rows: list[tuple[str | None, str]]) -> dict:
             else:
                 local_out += 1
                 local_out_ts.append(ts)
+        if ts is not None and REQUEST_LINE_RE.match(text):
+            # #1606: by INDEX, like the episode bounds themselves. The spans
+            # are ordered and never overlap, so a line lands in exactly ONE
+            # episode -- the one whose span holds it; a line in none of them
+            # is counted outside, never dropped.
+            while k < len(eps) and i > eps[k]["i1"]:
+                k += 1
+            if k < len(eps) and i >= eps[k]["i0"]:
+                eps[k]["local_requests"] += 1
+                eps[k]["local_req_ts"].append(ts)
+            else:
+                req_out_ts.append(ts)
     return {
         "lives": lives,
         "episodes": eps,
@@ -345,9 +377,15 @@ def build(rows: list[tuple[str | None, str]]) -> dict:
         "undated_flips": undated_flips,
         "local_inside": local_in,
         "local_outside": local_out,
+        "local_requests_inside": sum(e["local_requests"] for e in eps),
+        "local_requests_outside": len(req_out_ts),
+        # only a selection can leave request lines in an episode it does not
+        # keep (that episode started outside it): 0 on the whole corpus
+        "local_requests_unkept": 0,
         "fwd_failed": len(fwd_ts),
         "fwd_ts": fwd_ts,
         "local_out_ts": local_out_ts,
+        "req_out_ts": req_out_ts,
         "life_hub": life_hub,
         "first_ts": first_ts,
         "last_ts": last_ts,
@@ -441,6 +479,19 @@ def summarise(res: dict, blind: list[tuple[str, str]]) -> str:
     # counted over the WHOLE corpus even under a selection: said, never implied
     add("served LOCALLY lines%s: inside episodes=%d outside=%d"
         % (" (whole corpus)" if sel0 else "", res["local_inside"], res["local_outside"]))
+    # #1606: what the seat actually served through its own pipeline. The line
+    # above counts the forwards aborted at the flip ONLY; a request served
+    # locally writes a `[Request]` line. Per episode, in the table's order.
+    req_scope = "selection %s .. %s" % (sel0, sel1) if sel0 else "whole corpus"
+    add("requests served by the local pipeline ([Request] lines, %s): inside episodes=%d outside=%d -- per episode: %s"
+        % (req_scope, res["local_requests_inside"], res["local_requests_outside"],
+           "/".join(str(e["local_requests"]) for e in eps) or "(none)"))
+    if not eps and (res["local_requests_inside"] or res["local_requests_outside"]):
+        add("  no episode kept (%s) to attribute them to -- on a HUB corpus every request is one:"
+            " this count says nothing about episodes" % req_scope)
+    if res.get("local_requests_unkept"):
+        add("  %d more inside an episode the selection does NOT keep (it started outside it): in neither count"
+            % res["local_requests_unkept"])
     # #1590: the retry lines and the local replays OUTSIDE any episode, per
     # 10-minute bucket, the densest 10 minutes, and a named verdict above the
     # bar. Bounded by the selection when one is given (the reader of --since
@@ -569,6 +620,7 @@ def main(argv: list[str] | None = None) -> int:
     # The state machine always reads the WHOLE corpus (a life may start before
     # --since); the window keeps the episodes by their START.
     eps = res["episodes"]
+    all_eps = eps  # #1606: the ones a selection does not keep are still accounted
     if args.since:
         eps = [e for e in eps if _key(e["start"]) >= _key(args.since)]
     if args.until:
@@ -581,17 +633,36 @@ def main(argv: list[str] | None = None) -> int:
         hi_s = (args.until + ("" if args.until.endswith("Z") else "Z")) if args.until else res["last_ts"]
         res["sel_start"] = lo_s if _bind(lo_s) >= first else res["first_ts"]
         res["sel_end"] = hi_s if _bind(hi_s) <= last else res["last_ts"]
+        # #1606: the local-request counts are bounded by the selection, like
+        # the #1590 lines -- the reader of --since wants that window, and the
+        # top-level `inside` must stay the sum of the episodes it is printed
+        # with. The lines of a kept episode are taken INSIDE the selection, as
+        # its autonomous time is.
+        lo, hi = _bind(res["sel_start"]), _bind(res["sel_end"])
+        for e in eps:
+            e["local_req_ts"] = [ts for ts in e["local_req_ts"] if lo <= _instant(ts) <= hi]
+            e["local_requests"] = len(e["local_req_ts"])
+        res["req_out_ts"] = [ts for ts in res["req_out_ts"] if lo <= _instant(ts) <= hi]
+        res["local_requests_inside"] = sum(e["local_requests"] for e in eps)
+        res["local_requests_outside"] = len(res["req_out_ts"])
+        # An episode that started before --since is not kept (its time is not
+        # counted either): its request lines inside the selection are named,
+        # never silently folded into either count above.
+        kept = {id(e) for e in eps}
+        res["local_requests_unkept"] = sum(1 for e in all_eps if id(e) not in kept
+                                           for ts in e["local_req_ts"] if lo <= _instant(ts) <= hi)
     if args.csv:
         try:
             with open(args.csv, "w", encoding="ascii", errors="replace", newline="") as f:
                 w = csv.writer(f)
                 w.writerow(["start", "end", "dur_s", "close", "trigger", "class", "reason", "first_hb_ms",
-                            "first_hb_shape", "fail_loop_ms", "close_loop_ms", "close_hub_instance", "hub_cover", "life"])
+                            "first_hb_shape", "fail_loop_ms", "close_loop_ms", "close_hub_instance", "hub_cover", "life",
+                            "local_requests"])
                 for e in eps:
                     w.writerow([e["start"], e["end"], e["dur_s"], e["close"], e["trigger"], e["class"], e["reason"],
                                 "" if e["first_hb_ms"] is None else e["first_hb_ms"], e["first_hb_shape"] or "",
                                 e["fail_loop_ms"] or "", e["close_loop_ms"] or "",
-                                e["close_hub_instance"] or "", hub_cover(e), e["life"]])
+                                e["close_hub_instance"] or "", hub_cover(e), e["life"], e["local_requests"]])
         except OSError as exc:
             _err("relay-episodes: unreadable: cannot write --csv: %s" % exc.__class__.__name__)
             return 1
@@ -599,10 +670,12 @@ def main(argv: list[str] | None = None) -> int:
         for e in eps:
             e.pop("i0", None)
             e.pop("i1", None)
+            e.pop("local_req_ts", None)  # #1606: the count travels, not the instants
         # the buckets and the densest window are summarise()'s reading; the
         # count travels, the raw timestamp lists stay out of the payload
         res.pop("fwd_ts", None)
         res.pop("local_out_ts", None)
+        res.pop("req_out_ts", None)
         sys.stdout.write(json.dumps(res, indent=1) + "\n")
     else:
         if args.table:

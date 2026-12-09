@@ -43,6 +43,11 @@ THE TRAPS EACH PIN HOLDS (the wrong-but-plausible row it produces):
      a replay inside an episode is not a fallthrough; the bar is INCLUSIVE
      (exactly 10 is a storm) and its window is EXACTLY 600 s (a span of 600 s
      counts whole, 601 s does not; 12 replays over 14 min are not a storm).
+  T20 (#1606) what an episode actually SERVED: `served LOCALLY` counts only
+     the forwards aborted at the flip, so the `[Request]` lines are counted
+     apart, per episode (attributed by index span, one episode each), outside
+     ones kept, quoted bodies ignored, the old line unchanged; a selection
+     bounds them and NAMES the lines of an episode it does not keep.
 """
 from __future__ import annotations
 
@@ -528,6 +533,98 @@ beyond_text = verdict(replays_at([0, 66, 132, 198, 264, 330, 396, 462, 528, 601]
 check("T19: a first-to-last span of 601 s is NOT within 10 min -- 9 remain",
       "densest 10 min: local=9 from 2026-11-27T00:10:00.000Z to 2026-11-27T00:18:48.000Z"
       in beyond_text and "FALLBACK-STORM" not in beyond_text, beyond_text)
+
+# --- T20 (#1606) what an episode actually served ----------------------------------
+# `served LOCALLY` is written only for a forward aborted at the flip. A request
+# the seat serves through its own pipeline writes a `[Request]` line (the relay
+# branch returns before logRequest). Expected values, by hand, from the rows:
+#   episode 1 (DOWN at :20, AGAIN at :60): requests at :25 :30 :50  = 3
+#   episode 2 (DOWN at 02:00, AGAIN at 02:15): requests at 02:05 02:10 = 2
+#   outside every episode: :70 :80 03:20 = 3
+REQ = "[claudish] [Request] model=m handler=X src=direct stream=true msgs=2 max_tokens=8000 ua=probe"
+QUOTED_REQ = ('  [msg:7] {"role":"user","content":"[claudish] [Request] model=m handler=X'
+              ' src=direct stream=true msgs=2 max_tokens=8000"}')
+served_rows = [
+    at(0, STARTUP), at(10, FAILED), at(20, DOWN_HB),
+    at(25, REQ), at(30, REQ),
+    at(40, QUOTED_REQ),  # a captured request body that QUOTES a [Request] line
+    at(45, LOCAL_LINE),  # the forward aborted at the flip: the OLD counter alone
+    at(50, REQ),
+    at(60, AGAIN),
+    at(70, REQ), at(80, REQ),
+    at(120, DOWN_FWD), at(125, REQ), at(130, REQ), at(135, AGAIN),
+    at(200, REQ),
+]
+served = build_text(as_docker(served_rows))
+served_text = mod.summarise(served, [])
+REQ_WRITTEN = sum(1 for _, line in served_rows if line == REQ)  # 8 lines, not counting the quoted one
+check("T20: each episode carries the [Request] lines inside it, and only those",
+      [e["local_requests"] for e in served["episodes"]] == [3, 2]
+      and (served["local_requests_inside"], served["local_requests_outside"]) == (5, 3),
+      str([(e["local_requests"]) for e in served["episodes"]])
+      + " %s/%s" % (served["local_requests_inside"], served["local_requests_outside"]))
+check("T20: every [Request] line written is in exactly one count -- inside + outside = %d" % REQ_WRITTEN,
+      served["local_requests_inside"] + served["local_requests_outside"] == REQ_WRITTEN == 8,
+      "%s" % (served["local_requests_inside"] + served["local_requests_outside"],))
+check("T20: the summary prints both counts and the per-episode series",
+      "requests served by the local pipeline ([Request] lines, whole corpus): inside episodes=5 outside=3"
+      " -- per episode: 3/2" in served_text, served_text[served_text.find("requests served"):][:300])
+check("T20: a captured request body that QUOTES a [Request] line counts nothing (3 in episode 1, not 4)",
+      served["episodes"][0]["local_requests"] == 3
+      and served["local_requests_inside"] + served["local_requests_outside"] == REQ_WRITTEN,
+      str([(e["local_requests"]) for e in served["episodes"]]))
+check("T20: the fallthrough line keeps its OWN count beside the requests (1 beside 5)",
+      served["local_inside"] == 1 and "served LOCALLY lines: inside episodes=1 outside=0" in served_text,
+      served_text[served_text.find("served LOCALLY"):][:120])
+served_path = os.path.join(tmp, "served.log")
+pathlib.Path(served_path).write_text(as_docker(served_rows), encoding="utf-8")
+code, out, _ = run(["--log", served_path, "--json"])
+served_payload = json.loads(out) if code == 0 else {}
+check("T20: --json carries the per-episode count and the two totals, not the instants",
+      code == 0 and [e.get("local_requests") for e in served_payload.get("episodes", [])] == [3, 2]
+      and served_payload.get("local_requests_inside") == 5 and served_payload.get("local_requests_outside") == 3
+      and served_payload.get("local_requests_unkept") == 0
+      and "local_req_ts" not in served_payload["episodes"][0] and "req_out_ts" not in served_payload,
+      f"rc={code} {out[:300]}")
+hub_text = verdict([at(0, STARTUP), at(10, REQ), at(20, REQ)])
+check("T20: with no episode the lines are all outside, and the line says it says nothing about episodes",
+      "requests served by the local pipeline ([Request] lines, whole corpus): inside episodes=0 outside=2"
+      " -- per episode: (none)" in hub_text
+      and "no episode kept (whole corpus) to attribute them to -- on a HUB corpus every request is one" in hub_text,
+      hub_text[hub_text.find("requests served"):][:400])
+check("T20: the caveat is printed only when there is no episode",
+      "says nothing about episodes" not in served_text, served_text[served_text.find("requests served"):][:300])
+# a selection bounds the counts like the #1590 lines, and says so.
+code, out, _ = run(["--log", served_path, "--since", "2026-11-27T00:00:20", "--until", "2026-11-27T00:01:30"])
+check("T20: under a selection the counts are bounded by it (episode 1 and its 3 requests, 2 outside)",
+      code == 0 and "requests served by the local pipeline ([Request] lines, selection"
+      " 2026-11-27T00:00:20Z .. 2026-11-27T00:01:30Z): inside episodes=3 outside=2 -- per episode: 3" in out
+      and "neither count" not in out, f"rc={code} {out[out.find('requests served'):][:300]}")
+code, out, _ = run(["--log", served_path, "--since", "2026-11-27T00:00:20", "--until", "2026-11-27T00:00:40"])
+check("T20: a selection shorter than its episode takes the requests INSIDE it (:25 :30, not :50)",
+      code == 0 and "inside episodes=2 outside=0 -- per episode: 2" in out, f"rc={code} {out[out.find('requests served'):][:300]}")
+# the selection opens INSIDE episode 1: by START it is not kept, so its 2
+# requests inside the window are in neither count -- and are named, not dropped.
+code, out, _ = run(["--log", served_path, "--since", "2026-11-27T00:00:30", "--until", "2026-11-27T00:00:50"])
+check("T20: the requests inside an episode the selection does not keep are NAMED, never silently dropped",
+      code == 0 and "episodes: 0" in out and "inside episodes=0 outside=0 -- per episode: (none)" in out
+      and "  2 more inside an episode the selection does NOT keep (it started outside it): in neither count" in out,
+      f"rc={code} {out[out.find('requests served'):][:400]}")
+code, out, _ = run(["--log", served_path, "--json", "--since", "2026-11-27T00:00:30", "--until", "2026-11-27T00:00:50"])
+cut_payload = json.loads(out) if code == 0 else {}
+check("T20: --json under that selection carries 0 / 0 / 2",
+      code == 0 and cut_payload.get("local_requests_inside") == 0 and cut_payload.get("local_requests_outside") == 0
+      and cut_payload.get("local_requests_unkept") == 2, f"rc={code} {out[-300:]}")
+served_csv = os.path.join(tmp, "served.csv")
+code, _, err = run(["--log", served_path, "--csv", served_csv])
+with open(served_csv, encoding="ascii") as f:
+    served_rows_csv = list(csv.DictReader(f))
+check("T20: --csv ends each episode row with its local_requests (3, 2) after the 14 columns read by name",
+      code == 0 and list(served_rows_csv[0])[-1] == "local_requests"
+      and [r["local_requests"] for r in served_rows_csv] == ["3", "2"]
+      and list(served_rows_csv[0])[:14] == ["start", "end", "dur_s", "close", "trigger", "class", "reason", "first_hb_ms",
+                                            "first_hb_shape", "fail_loop_ms", "close_loop_ms", "close_hub_instance",
+                                            "hub_cover", "life"], f"rc={code} {err[:200]}")
 
 shutil.rmtree(tmp, ignore_errors=True)  # named scratch of THIS run, never a repo path
 print()
