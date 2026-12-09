@@ -143,6 +143,12 @@ Merge in the order of the stack and re-measure the next PR's perimeter: after #1
 
 **Apply.** Compile each mutant (`compile(text, name, "exec")`) before any test runs, and record one that does not compile as a driver error — never as a kill, never as a survival. A removed guard is a dedent, not only a deleted line: build the replacement by taking one indentation level off the block. Dry-check the whole list first (anchor found exactly once, mutant compiles), and run the pass on an unmutated control — both suites green, or no verdict may be read from it. When the tree is deliberately dirty (the fix is still uncommitted), the invariant at the end is "identical to before the pass" — status lines and the hash of each mutated file — not "clean".
 
+### Read which pins killed each mutant — a pin built from the same code cannot die on its own mutant
+
+**Why.** On 2026-12-09, on PR #1607 (#1606), the pin guarding "a captured body that quotes a `[Request]` line counts nothing" compared two runs of the same code (with and without the quoted line) and expected equal counts. Both sides went through the mutated code, so a mutant counting the quoted line moved both sides alike and the pin stayed green — the mutant still died, killed by its absolute-count neighbours, and the driver said KILLED. Only printing, mutant by mutant, WHICH pins died showed the dedicated pin missing from the list. Second gap, same PR: the reviewer's loop-bound mutant (`i > i1` → `i >=`) survived the whole suite, because no fixture placed a `[Request]` line on the closing row of a life-end episode — the edge the mutation removed was empty in every input. The supplied fixture killed it (2 failed, both from that one pin), and on the same pass four mutants each died on exactly ONE named pin: the driver can say which.
+
+**Apply.** Write every pin from a literal the fixture promises (a count or a line, written out), never as a relation between two values the mutated code computes. Print, per mutant, the names of the failing pins, and read them: a mutant condemned only by a pin that existed before the guard proves nothing about the new guard. When a mutant survives, ask first which input the removed boundary needs — a loop bound, an inclusive edge, an empty corpus, a closing row — and add that fixture before rewriting an assertion. A mutation with no observable effect (an equivalent) is classified as such on the record, never left in the survivor count.
+
 ### Replay the whole mutation pass after adding an exception
 
 **Why.** On 2026-11-09 #953 added a tolerated "truncated window" case; replaying all mutations, the old `string-key` mutation survived because the pairing test's request was also the first of its corpus, so its now-unmatched response fell into the new tolerated window and the verdict passed anyway. The fix was an anchor request much earlier in the corpus, plus `assert "Fenetre tronquee" not in out`.
@@ -244,6 +250,7 @@ Merge in the order of the stack and re-measure the next PR's perimeter: after #1
 | Mutate transported guards and promised mutations | `behavior-identical-extraction-hides-unpinned-guards` · `a-noop-fix-can-carry-a-false-claim` | 29/09/2026 · 24/10/2026 · 27/10/2026 |
 | A mutation counts only if it proves it applied | `a-mutation-must-prove-it-applied` | 13/11/2026 |
 | A mutant that does not compile tests nothing | `a-mutant-that-does-not-compile-tests-nothing` | 25/11/2026 |
+| Read which pins killed each mutant | `differential-pin-cannot-die-on-its-own-mutant` | 09/12/2026 |
 | Replay the whole mutation pass after an exception | `an-exception-path-can-mask-an-existing-guard` | 09/11/2026 |
 | A strict guard and the residue of its kill | `a-correct-guard-can-make-a-transient-failure-permanent` | 22/09/2026 |
 | Every commit goes through every gate | no note: PR #1020, commits `7af5bffd` → `d92fa0f9` | 13/11/2026 |
