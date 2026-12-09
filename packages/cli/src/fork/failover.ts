@@ -48,6 +48,7 @@
  */
 
 import { initLastStepRateCap, resetLastStepRateCapForTests } from "../handlers/shared/last-step-rate-cap.js";
+import { stripNativeSubstitutionNoticeSegments } from "../handlers/shared/native-substitute-notice.js";
 import { logStderr } from "../logger.js";
 import { parseModelSpec } from "../providers/model-parser.js";
 
@@ -3162,9 +3163,13 @@ const SERVING_NOTICE_SEGMENT = new RegExp(
 );
 
 /** Remove every serving-banner segment from a text (#747). Never throws;
- * text without a full-shape match passes through unchanged. */
+ * text without a full-shape match passes through unchanged.
+ *
+ * #1259 C: the NO_ANTHROPIC reroute's notice is a serving banner too — it
+ * enters the assistant turn on `/v1/messages`, so it strips here like the
+ * others, or every rerouted turn leaves one more imitation source in history. */
 export function stripServingNoticeSegments(text: string): string {
-  return text.replace(SERVING_NOTICE_SEGMENT, "");
+  return stripNativeSubstitutionNoticeSegments(text.replace(SERVING_NOTICE_SEGMENT, ""));
 }
 
 /**

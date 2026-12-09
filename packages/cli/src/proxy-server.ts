@@ -190,9 +190,15 @@ import { convertOpenAIRequestToAnthropic } from "./handlers/shared/format/openai
 import { anthropicMessageToChatCompletion, createOpenAIChatStreamFromAnthropic } from "./handlers/shared/anthropic-to-openai.js";
 import {
   applyFailoverNotices,
+  applyNativeSubstitutionNotice,
   carryNoticeHeader,
   noticePolicyForIngress,
 } from "./handlers/shared/failover-stream-notice.js";
+import {
+  markNativeSubstitution,
+  nativeSubstitutionOfHandler,
+  setNativeSubstitutionForNotices,
+} from "./handlers/shared/native-substitute-notice.js";
 import {
   carryServedModelHeader,
   withServedModelHeader,
@@ -1661,7 +1667,18 @@ export async function createProxyServer(
             `[Proxy] NO_ANTHROPIC: rerouting native '${target}' → budget '${guard.to}'`,
             true
           );
-          return getHandlerForRequest(guard.to, depth + 1, sessionKey, undefined, undefined, undefined, undefined, machine);
+          // #1259 C — the reroute is a substitution, and every substitution is
+          // announced. The handler that will serve carries the record (the
+          // loop reads it where the attempt is served, `nativeSubstitutionOfHandler`);
+          // the tag is transparent to the capture's `handler=` field and to
+          // every `instanceof NativeHandler` test.
+          const substitute = await getHandlerForRequest(guard.to, depth + 1, sessionKey, undefined, undefined, undefined, undefined, machine);
+          return markNativeSubstitution(substitute, {
+            requested: target,
+            served: guard.to,
+            // `noAnthropicDecision` reroutes to `modelMap.sonnet` and nowhere else.
+            role: "sonnet",
+          });
         }
         // depth > 0 (the budget mapping itself resolved native → misconfig) or no
         // sonnet mapping: fail closed. Never leak.
@@ -2580,7 +2597,13 @@ export async function createProxyServer(
             : null;
         const systemBeforeNote = body.system;
         if (servingNote) appendSystemNote(body, servingNote);
+        // #1259 C — read the tag BEFORE the attempt, write the Context AFTER it:
+        // the entry then describes the attempt whose response goes back. A
+        // reroute that failed is cleared here, so a later cascade step that
+        // serves is never announced as a substitution that did not happen.
+        const nativeSubstitution = nativeSubstitutionOfHandler(handler);
         response = await handler.handle(c, body);
+        setNativeSubstitutionForNotices(c, nativeSubstitution && response.ok ? nativeSubstitution : undefined);
         if (servingNote && !response.ok) body.system = systemBeforeNote;
         if (pinnedModel && !response.ok) body.model = modelBeforePin;
       }
@@ -4191,10 +4214,18 @@ export async function createProxyServer(
         requestBucket,
         servedStepForNotices(c, requestRole) // #431 CR B1: name the step that actually served
       );
+      // #1259 C: a CLAUDISH_NO_ANTHROPIC reroute is a substitution too, and the
+      // builders above key on a role the asked id usually does not carry.
+      const rerouteNoticed = await applyNativeSubstitutionNotice(
+        noticed,
+        c,
+        noticePolicyForIngress(c.req.path),
+        body.stream === true
+      );
       // The `await` is load-bearing (218c3586): `return promise` hands it back
       // BEFORE it settles, so a rejection escapes this try/catch entirely and
       // lands in the app.onError backstop instead of the mapped handler below.
-      return await applyCapabilityQueryAtCondensation(noticed, sessionKey, body.stream === true);
+      return await applyCapabilityQueryAtCondensation(rerouteNoticed, sessionKey, body.stream === true);
     } catch (e) {
       log(`[Proxy] Error: ${e}`);
       // Routing failures are terminal — surface as a non-retryable 400 so the
@@ -4427,6 +4458,15 @@ export async function createProxyServer(
         noticePolicyForIngress(c.req.path),
         requestBucket,
         servedStepForNotices(c, requestRole) // #431 CR B1: name the step that actually served
+      );
+      // #1259 C: same channel as the notice above (the header — never the
+      // content on this ingress); set before the translation below, which
+      // rebuilds its headers and carries it with `carryNoticeHeader`.
+      response = await applyNativeSubstitutionNotice(
+        response,
+        c,
+        noticePolicyForIngress(c.req.path),
+        wantsStream
       );
 
       // Translate the final Anthropic response to OpenAI shape.
