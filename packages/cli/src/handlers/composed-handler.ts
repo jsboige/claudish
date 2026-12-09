@@ -2351,6 +2351,20 @@ export class ComposedHandler implements ModelHandler {
       }
     };
 
+    // Non-streaming clients (notably Claude Code's `/compact`, and any caller that
+    // sent `stream: false`) expect a single JSON `message` body, NOT SSE. Every
+    // adapter drives the upstream provider in streaming mode and the whole pipeline
+    // emits Claude SSE, so we buffer that translated SSE back into one Anthropic
+    // message here. Mirrors request-logger.ts's `stream` definition exactly
+    // (`body.stream === true` ⇒ streaming; anything else ⇒ sync). NativeHandler
+    // already honors this for Anthropic-direct; this closes the same gap for every
+    // proxied/composed model. See collect-sse-message.ts.
+    //
+    // #1566: declared BEFORE handleStream because it is ONE predicate with two
+    // readers — whether the stream is buffered just below, and whether its
+    // `[ttft]` marker carries ` sync`. The marker therefore cannot disagree with
+    // what the client actually received.
+    const wantsStreaming = payload?.stream === true;
     const streamResponse = this.handleStream(
       c,
       response,
@@ -2371,18 +2385,10 @@ export class ComposedHandler implements ModelHandler {
         } catch {
           return null;
         }
-      }
+      },
+      !wantsStreaming
     );
 
-    // Non-streaming clients (notably Claude Code's `/compact`, and any caller that
-    // sent `stream: false`) expect a single JSON `message` body, NOT SSE. Every
-    // adapter drives the upstream provider in streaming mode and the whole pipeline
-    // emits Claude SSE, so we buffer that translated SSE back into one Anthropic
-    // message here. Mirrors request-logger.ts's `stream` definition exactly
-    // (`body.stream === true` ⇒ streaming; anything else ⇒ sync). NativeHandler
-    // already honors this for Anthropic-direct; this closes the same gap for every
-    // proxied/composed model. See collect-sse-message.ts.
-    const wantsStreaming = payload?.stream === true;
     if (wantsStreaming) {
       this.markServedModel(streamResponse);
       return streamResponse;
@@ -2532,7 +2538,11 @@ export class ComposedHandler implements ModelHandler {
     toolNameMap?: Map<string, string>,
     onComplete?: (input: number, output: number) => void,
     headerLatencyMs?: number, // dispatch → upstream headers (for the [ttft] marker)
-    retryUpstream?: () => Promise<Response | null> // transparent in-stream retry (#65: responses + openai-sse + anthropic-sse lanes)
+    retryUpstream?: () => Promise<Response | null>, // transparent in-stream retry (#65: responses + openai-sse + anthropic-sse lanes)
+    // #1566 — the client asked `stream:false`: the answer is buffered (the single
+    // `wantsStreaming` predicate at the call site) and the [ttft] marker says so
+    // (` sync`). Absent = streamed, the marker byte-identical to before.
+    clientSync?: boolean
   ): Response {
     // #518: the seed identity. Same extractor as the dwell seam (#91 p4) so
     // "a session" means the same thing here as everywhere else in the proxy.
@@ -2637,7 +2647,8 @@ export class ComposedHandler implements ModelHandler {
           // invalid_prompt transparent retry (#65) — same doFetch re-issue the
           // responses lane uses; the marker carries the provider for counting.
           { retryUpstream: retryUpstreamBounded, providerName: this.provider.name },
-          priorInputTokens
+          priorInputTokens,
+          clientSync
         );
 
       case "openai-responses-sse":
@@ -2658,6 +2669,7 @@ export class ComposedHandler implements ModelHandler {
           headerLatencyMs,
           retryUpstream: retryUpstreamBounded,
           providerName: this.provider.name,
+          clientSync,
         });
 
       case "anthropic-sse":
@@ -2679,6 +2691,7 @@ export class ComposedHandler implements ModelHandler {
           headerLatencyMs,
           retryUpstream: retryUpstreamBounded,
           providerName: this.provider.name,
+          clientSync,
         });
 
       case "gemini-sse": {

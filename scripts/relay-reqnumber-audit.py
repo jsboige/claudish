@@ -67,7 +67,11 @@ TRAPS (each one produces a wrong-but-plausible acceptance row):
   T4 `reqN` numbers forwards that PRODUCED a [ttft] line in ONE process life: a
      `stream: false` answer prints none, and a forward dying before its first
      useful event prints none either. So `distinct == numbered` is a comparison
-     inside one life, never "distinct == requests relayed".
+     inside one life, never "distinct == requests relayed". A [ttft] line ending
+     in the bare ` sync` token (#1566) is a LOCAL serving, not a forward: it
+     takes the local counter's number, so it is counted apart
+     (`ttft_local_sync`) and excluded from the numbering stats and per-model
+     control.
   T5 Per-model distinct counts are the control that catches a mis-read: on a
      frozen counter the same value appears for every model, on a fixed one they
      differ. `--by-model` prints it; it never changes a verdict.
@@ -115,6 +119,10 @@ RELAY_TRANSITION_RE = re.compile(r"(?:→|->)\s*(NOMINAL|AUTONOMOUS)\b")
 RELAY_FALLBACK = (("healthy again", "NOMINAL"), ("DOWN after", "AUTONOMOUS"))
 TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?Z\s")
 TTFT_RE = re.compile(r"\[ttft\]")
+# The #1566 local-serving marker: a [ttft] line ending in the bare ` sync`
+# token. Such a line is NOT a forward -- it carries the local counter's number,
+# so it must not enter the numbering stats.
+TTFT_SYNC_RE = re.compile(r"\bsync\s*$")
 REQN_RE = re.compile(r"reqN=(\d+)")
 MODEL_RE = re.compile(r"model=(\S+)")
 STARTUP_MARKER = "[Relay] sidecar mode:"
@@ -165,11 +173,13 @@ def _transition(line: str) -> str | None:
 
 def _window_stats(lines: list[str]) -> dict:
     ttft = [l for l in lines if TTFT_RE.search(l)]
+    local_sync = [l for l in ttft if TTFT_SYNC_RE.search(l.rstrip())]
+    relayed = [l for l in ttft if not TTFT_SYNC_RE.search(l.rstrip())]
     requests = [l for l in lines if "[Request]" in l]
     numbers: dict[str, int] = {}
     per_model: dict[str, set[str]] = {}
     numbered = 0
-    for line in ttft:
+    for line in relayed:
         hit = REQN_RE.search(line)
         if hit:
             numbered += 1
@@ -185,8 +195,10 @@ def _window_stats(lines: list[str]) -> dict:
     return {
         "lines": len(lines),
         "ttft": len(ttft),
+        "ttft_relayed": len(relayed),
+        "ttft_local_sync": len(local_sync),
         "ttft_numbered": numbered,
-        "ttft_without_reqN": len(ttft) - numbered,
+        "ttft_without_reqN": len(relayed) - numbered,
         "request_lines": len(requests),
         "distinct_reqN": len(numbers),
         "reqN_counts": numbers,

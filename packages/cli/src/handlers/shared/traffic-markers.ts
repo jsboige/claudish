@@ -21,10 +21,30 @@
  */
 
 /**
+ * #1566 — the trailing flags of the `[ttft]` line. Additive by construction: a
+ * streamed answer passes nothing (or a false flag) and its line is
+ * byte-identical to the pre-#1566 shape; a flag is appended only when true.
+ */
+export interface TtftMarkerFlags {
+  /**
+   * The client asked for a buffered answer (`stream` absent or not `true`).
+   * The upstream stream this line measures was never forwarded as it arrived:
+   * ComposedHandler collects it into one JSON `message`
+   * (`collectAnthropicSseToMessage`). The upstream is still driven in streaming
+   * mode, so the marker fires exactly as for a streamed answer — which is why
+   * the line needed to say it. Without the flag a local sync answer read as a
+   * relayed stream: on a NOMINAL sidecar a header-deadline fallthrough is
+   * served LOCALLY and still logs `[ttft] openai` for a client that never
+   * asked to stream (#1566 class 2).
+   */
+  sync?: boolean;
+}
+
+/**
  * First-upstream-event marker. Emitted once per stream, on the first `data:`
  * line the parser sees.
  *
- *   `  [ttft] <label> model=<model> reqN=<n> headers=<hdr>ms firstEvent=<fe>ms total=<hdr+fe>ms`
+ *   `  [ttft] <label> model=<model> reqN=<n> headers=<hdr>ms firstEvent=<fe>ms total=<hdr+fe>ms[ sync]`
  *
  * - `label` is the PARSER id (openai | anthropic | responses), not the
  *   provider billed — a GLM on the anthropic wire logs `[ttft] anthropic`.
@@ -33,18 +53,23 @@
  * - On a NOMINAL relay these are the ONLY per-request volume lines (a forwarded
  *   request writes no capture and no [Request] line) — the field order and
  *   units are load-bearing for every latency histogram built from them.
+ * - ` sync` (#1566) is the ONE optional token, always LAST: every reader that
+ *   ignores it keeps parsing the line exactly as before. Absent = the answer
+ *   was streamed to the client — or the line was written by an image built
+ *   before #1566.
  */
 export function ttftMarkerLine(
   label: string,
   model: string,
   reqN: number,
   headerLatencyMs: number | null | undefined,
-  firstEventMs: number
+  firstEventMs: number,
+  flags?: TtftMarkerFlags
 ): string {
   const hdr = headerLatencyMs ?? -1;
   return `  [ttft] ${label} model=${model} reqN=${reqN} headers=${hdr}ms firstEvent=${firstEventMs}ms total=${
     hdr >= 0 ? hdr + firstEventMs : -1
-  }ms\n`;
+  }ms${flags?.sync === true ? " sync" : ""}\n`;
 }
 
 /**

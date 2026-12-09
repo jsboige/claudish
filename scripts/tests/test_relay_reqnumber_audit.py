@@ -109,6 +109,20 @@ fixed = audit([startup(0)] + [ttft(i, i) for i in range(1, 6)])
 check("FIXED: one number per [ttft] line", fixed["verdict"] == "FIXED", str(fixed["verdict"]))
 check("FIXED: distinct == numbered lines", fixed["distinct_reqN"] == fixed["ttft_numbered"] == 5, f"{fixed['distinct_reqN']} vs {fixed['ttft_numbered']}")
 
+# --- #1566: a local sync serving is not a forward -----------------------------
+# A `[ttft] … sync` line is the LOCAL pipeline answering a buffered client;
+# its reqN comes from the local counter and must not enter the relayed
+# numbering stats -- otherwise one local serving turns a FIXED window AMBIGUOUS.
+
+sync_line = ttft(3, 0) + " sync"
+mixed = audit([startup(0), ttft(1, 1), ttft(2, 2), sync_line])
+check("#1566: the sync line is counted apart", mixed["ttft_local_sync"] == 1 and mixed["ttft_relayed"] == 2, f"{mixed['ttft_local_sync']} / {mixed['ttft_relayed']}")
+check("#1566: the sync line's number is not a relayed number", mixed["distinct_reqN"] == 2 and mixed["verdict"] == "FIXED", f"{mixed['distinct_reqN']} {mixed['verdict']}")
+check("#1566: the total still counts every [ttft] line", mixed["ttft"] == 3, str(mixed["ttft"]))
+check("#1566: a sync line is never 'unnumbered'", mixed["ttft_without_reqN"] == 0, str(mixed["ttft_without_reqN"]))
+sync_only = audit([startup(0), sync_line, request_line(3)])
+check("#1566: a window of local servings is LOCAL-SERVING, not NO-TRAFFIC", sync_only["window_verdict"] == "LOCAL-SERVING", str(sync_only["window_verdict"]))
+
 # --- INCONCLUSIVE / NO-TRAFFIC ------------------------------------------------
 
 one = audit([startup(0), ttft(1, 7)])

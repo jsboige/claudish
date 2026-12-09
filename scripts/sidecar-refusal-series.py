@@ -42,7 +42,10 @@ Five rules this reader enforces, each one a mistake already made:
    22:00Z -> 24:00Z on the first day and 00:00Z -> 03:00Z on the next.
 3. **The ratio is not a failure rate.** A refused request writes NO `[ttft]`
    line, so it is absent from the denominator: the printed number is refusals
-   per 100 requests that reached a first event. It can exceed 100.
+   per 100 requests that reached a first event. It can exceed 100. A `[ttft]`
+   line ending in the bare ` sync` token (#1566) is a LOCAL serving, not a
+   relayed forward: it is counted apart (`ttft_local_sync`, and `local_sync=`
+   on the control line) and never enters the denominator.
 4. **A day with no line at all is named `absent`.** A corpus that writes on
    the 26/11 and on the 28/11 says nothing about the 27/11: the table would
    jump from one row to the other and a reader would take the 26/11 for the
@@ -104,6 +107,10 @@ DOCKER_TS = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?Z ")
 KV = re.compile(r"(\w+)=(\S+)")
 NONOK = re.compile(r"upstream-nonok\b")
 TTFT = re.compile(r"\[ttft\]")
+# A `[ttft]` line ending in the bare ` sync` token (#1566) is a LOCAL serving --
+# the client asked for a buffered answer and the relay did not serve it -- so it
+# is not relayed volume and never enters the denominator.
+TTFT_SYNC = re.compile(r"\[ttft\].*\bsync\s*$")
 REQUEST = re.compile(r"\[Request\]")
 
 # The refusal shape this series counts: a 429 whose body is 96 bytes.
@@ -150,6 +157,7 @@ def _new_row():
     return {
         "lines": 0,
         "ttft": 0,
+        "ttft_local_sync": 0,
         "request": 0,
         "nonok": 0,
         "refusal_429_96": 0,
@@ -229,7 +237,10 @@ def scan(lines):
         row["lines"] += 1
         row["stamps"].append(stamp)
         if TTFT.search(line):
-            row["ttft"] += 1
+            if TTFT_SYNC.search(line):
+                row["ttft_local_sync"] += 1
+            else:
+                row["ttft"] += 1
         if REQUEST.search(line):
             row["request"] += 1
         if NONOK.search(line):
@@ -371,9 +382,13 @@ def verdict_for(day, row, now, gap_minutes):
 def render(rows, control, now, gap_minutes, path):
     out = []
     absent = sum(1 for row in rows.values() if row["lines"] == 0)
+    local_sync = sum(row["ttft_local_sync"] for row in rows.values())
     out.append(
-        "sidecar-refusal-series: input=%s days=%d absent=%d looks=%d parsed=%d unparsed=%d"
-        % (path, len(rows), absent, control["looks"], control["parsed"], control["unparsed"])
+        "sidecar-refusal-series: input=%s days=%d absent=%d looks=%d parsed=%d unparsed=%d local_sync=%d"
+        % (
+            path, len(rows), absent, control["looks"], control["parsed"],
+            control["unparsed"], local_sync,
+        )
     )
     out.append(
         "day (UTC) | verdict | first | last | lines | [ttft] | refusals | 429/96 | other | per 100 [ttft] | [Request] | max gap min"
@@ -408,6 +423,10 @@ def render(rows, control, now, gap_minutes, path):
         "not a failure rate: a refused request writes no [ttft])"
     )
     out.append(
+        "(a [ttft] line ending in ` sync` is a LOCAL serving (#1566), not a relayed "
+        "forward: it is counted apart and is not in the denominator)"
+    )
+    out.append(
         "(only a `closed` row's ratio is comparable with another closed row; "
         "`open` = the day is not over, `holed` = a gap over %d min, "
         "`partial` = the corpus does not cover the whole day (its start: no line "
@@ -439,6 +458,7 @@ def as_json(rows, control, now, gap_minutes):
                 "last": row["last"].isoformat() if row["last"] else None,
                 "lines": row["lines"],
                 "ttft": row["ttft"],
+                "ttft_local_sync": row["ttft_local_sync"],
                 "request": row["request"],
                 "refusals": row["nonok"],
                 "refusal_429_96": row["refusal_429_96"],

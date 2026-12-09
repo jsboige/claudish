@@ -3,15 +3,21 @@
 # NOMINAL relay these are the ONLY per-request volume lines), future field-parsing in
 # the RSM claudish_traffic tool (roo-extensions #3391).
 # Grammar (two leading spaces; label = PARSER, not provider billed):
-#   [ttft] <label> model=<model> reqN=<n> headers=<hdr|-1>ms firstEvent=<fe>ms total=<hdr+fe|-1>ms
+#   [ttft] <label> model=<model> reqN=<n> headers=<hdr|-1>ms firstEvent=<fe>ms total=<hdr+fe|-1>ms[ sync]
+# ` sync` (#1566) is the ONE optional token, always LAST: the answer was buffered
+# for a `stream:false` client (locally served) instead of being forwarded as it
+# arrived. Absent = streamed — or an image built before #1566. Readers ignore it.
 # Guard: change the builder -> traffic-format-producer.test.ts fails HERE, in the
 # emitting repo. Update the consumer regexes in lockstep.
 # Provenance: lines 1-2 are WILD (relay .46 myia-po-2023 docker logs 2026-10-07,
-# docker-timestamp prefix stripped); lines 3-4 are PRODUCER-BUILT to pin the
-# `responses` label (no Codex traffic on that corpus) and the unknown-latency
-# shape headers=-1 -> total=-1 (never a bogus sum).
+# docker-timestamp prefix stripped); lines 3-6 are PRODUCER-BUILT to pin the
+# `responses` label (no Codex traffic on that corpus), the unknown-latency
+# shape headers=-1 -> total=-1 (never a bogus sum), and the #1566 ` sync` flag
+# (no wild corpus predates it).
 
   [ttft] anthropic model=glm-5.2 reqN=0 headers=2881ms firstEvent=3ms total=2884ms
   [ttft] openai model=glm-5.2 reqN=1 headers=4335ms firstEvent=3ms total=4338ms
   [ttft] responses model=gpt-5.6-sol reqN=42 headers=1204ms firstEvent=87ms total=1291ms
   [ttft] anthropic model=glm-5.2 reqN=7 headers=-1ms firstEvent=903ms total=-1ms
+  [ttft] openai model=glm-5.4 reqN=12 headers=360001ms firstEvent=3ms total=360004ms sync
+  [ttft] anthropic model=glm-5.2 reqN=13 headers=-1ms firstEvent=942ms total=-1ms sync
