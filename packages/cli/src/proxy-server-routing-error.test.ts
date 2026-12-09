@@ -882,10 +882,14 @@ describe("#1544: a prototype-key provider half is an unknown provider — never 
   test("structural — no production source bracket-reads API_KEY_MAP or PROVIDER_SHORTCUTS", () => {
     // The issue's own acceptance grep, made permanent: every read of the two
     // maps goes through ownEntry() (providers/own-entry.ts). Detector controls
-    // first, so the pin cannot pass by matching nothing.
-    const re = /\b(?:API_KEY_MAP|PROVIDER_SHORTCUTS)\s*\[/;
+    // first, so the pin cannot pass by matching nothing. `?.[k]` is a bracket
+    // read too (#1610): it answers the same inherited `constructor` and
+    // `__proto__` as `X[k]`, so both forms have a positive control.
+    const re = /\b(?:API_KEY_MAP|PROVIDER_SHORTCUTS)\s*(?:\?\.)?\s*\[/;
     expect(re.test("const keyInfo = API_KEY_MAP[name];")).toBe(true);
     expect(re.test("PROVIDER_SHORTCUTS[providerPart] || providerPart")).toBe(true);
+    expect(re.test("const keyInfo = API_KEY_MAP?.[name];")).toBe(true);
+    expect(re.test("PROVIDER_SHORTCUTS?.[providerPart] || providerPart")).toBe(true);
     expect(re.test("ownEntry(API_KEY_MAP, name) !== undefined")).toBe(false);
 
     const files = readdirSync(import.meta.dir, { recursive: true })
