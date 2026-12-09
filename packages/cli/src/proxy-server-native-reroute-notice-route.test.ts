@@ -28,16 +28,24 @@
  *          the NATIVE bucket prefix, and a bare id — the only shape that
  *          reaches the backstop — always buckets native. Measured while
  *          writing these pins; the walk path needs no reroute pin.)
+ *   R7     an ok attempt the loop CONTINUES past: a tagged non-last rung
+ *          answers a `context` step-skip (HTTP 200, #431), the successor
+ *          serves — no reroute notice on that answer (coordinator review
+ *          09/12: R6 cannot see a record that is never cleared, because its
+ *          failed attempt was a 402)
  *   R8     the history strip (#747): the notice of turn N never reaches the
  *          upstream on turn N+1
  *   R9     the keyless guard still refuses a reroute (#412): the tag changed
  *          the object the backstop returns, the guard must read it the same
  *
- * Mutation proof — EXECUTED: 17 mutants over the four source files, each run
+ * Mutation proof — EXECUTED: 18 mutants over the four source files, each run
  * against this file and the unit file. The pins that went red, per mutant:
  *  - tag removed at the reroute site ⇒ R1 R2 R3 R4 R8
  *  - record write removed ⇒ R1 R2 R3 R4 R8
- *  - record written only when tagged — no ok test, no clear ⇒ R6
+ *  - "record written only when tagged AND ok, no clear" ⇒ R7 (first bench:
+ *    SURVIVED, misclassified EQUIVALENT — "no control path continues after a
+ *    successful attempt" is false: the #431 context skip is such a path)
+ *  - "an untagged attempt leaves the record alone" (the clear alone) ⇒ R7
  *  - /v1/messages wiring removed ⇒ R1 R2 R8; OpenAI wiring removed ⇒ R3 R4
  *  - `constructor` bound again ⇒ the unit constructor.name pin AND R1 (the
  *    capture's `handler=` field would read "bound ComposedHandler"); methods
@@ -48,12 +56,11 @@
  *    announced ⇒ the unit #65 pin; client-gone answers announced ⇒ the unit
  *    #1209 pin; header channel ignored ⇒ 3 unit pins + R3 R4; content channel
  *    ignored ⇒ 7 unit pins + R1 R2 R8; history strip removed ⇒ 3 unit pins + R8
- *  - SURVIVED, two, classified EQUIVALENT on the record: "record written
- *    regardless of ok, clear kept" and "written only when tagged AND ok, no
- *    clear". No control path continues after a SUCCESSFUL attempt, and every
- *    attempt overwrites, so the entry never describes an attempt that did not
- *    produce the response. The unconditional overwrite is what makes that a
- *    property of the write rather than of the loop — named, not implied.
+ *  - SURVIVED, one, classified EQUIVALENT on the record: "record written
+ *    regardless of ok, clear kept". The walk only follows the nominal, and a
+ *    bare native nominal buckets native (#299-B), so no walk step follows a
+ *    reroute; a failed LAST attempt is `!ok`, which `applyNativeSubstitutionNotice`
+ *    returns untouched.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -61,6 +68,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { isFailoverActive, resetFailoverForTests } from "./fork/failover.js";
+import { resetOverflowCapsForTests } from "./handlers/shared/context-overflow.js";
 import { NOTICE_HEADER, noticeFromHeaderValue } from "./handlers/shared/failover-stream-notice.js";
 import { createProxyServer } from "./proxy-server.js";
 import type { ProxyServer } from "./types.js";
@@ -117,6 +125,10 @@ const SANDBOX_ENV_KEYS = [
   "CLAUDISH_FAILOVER_1302_PATIENCE",
   "CLAUDISH_FAILOVER_1302_PATIENCE_MS",
   "CLAUDISH_RELAY_UPSTREAM",
+  // R7 depends on the #431 skip being ON and on no admission refusal.
+  "CLAUDISH_FAILOVER_STEP_SKIP",
+  "CLAUDISH_CONTEXT_ADMISSION",
+  "CLAUDISH_EXACT_COUNT",
 ];
 const savedEnv: Record<string, string | undefined> = {};
 
@@ -142,9 +154,14 @@ const NOTICE_HEAD = "[claudish] This request was served by ";
 const BUDGET_TEXT = "Hello from the substitute.";
 const STEP_TEXT = "Hello from the cascade step.";
 
-type Answer = "ok" | "overload" | "wall";
+type Answer = "ok" | "overload" | "wall" | "overflow";
 let budgetAnswer: Answer = "ok";
 let stepAnswer: Answer = "ok";
+/** R7 scripts the reroute endpoint call by call: its answers differ per
+ * attempt of ONE request. Shifted on each call; empty = `budgetAnswer`. */
+let budgetScript: Answer[] = [];
+const nextBudgetAnswer = (): Answer =>
+  budgetScript.length > 0 ? (budgetScript.shift() as Answer) : budgetAnswer;
 
 let activeProxy: ProxyServer | null = null;
 const realFetch = globalThis.fetch;
@@ -243,6 +260,21 @@ function anthropicNative(init: any): Response {
 
 function answer(kind: Answer, text: string): Response {
   if (kind === "ok") return stream(sseOf(text));
+  // The vLLM refusal, verbatim family (same text as the #431 route pin): the
+  // upstream's own word that the prompt does not fit. On a non-last cascade
+  // step it becomes the #431 `context` skip — which rides an HTTP 200.
+  if (kind === "overflow")
+    return new Response(
+      JSON.stringify({
+        object: "error",
+        message:
+          "This model's maximum context length is 262144 tokens. However, you requested 294816 tokens (294816 in the prompt and 0 in the completion), which exceeds the maximum context length.",
+        type: "BadRequestError",
+        param: null,
+        code: 400,
+      }),
+      { status: 400, headers: { "content-type": "application/json" } }
+    );
   // MiniMax's real 02/10 shape (the #299-B walk's driver).
   if (kind === "overload")
     return new Response(
@@ -268,6 +300,7 @@ beforeEach(() => {
   sent = [];
   budgetAnswer = "ok";
   stepAnswer = "ok";
+  budgetScript = [];
   configExisted = existsSync(REAL_CONFIG_PATH);
   configBackup = configExisted ? readFileSync(REAL_CONFIG_PATH, "utf-8") : null;
   mkdirSync(CONFIG_DIR, { recursive: true });
@@ -308,7 +341,7 @@ beforeEach(() => {
       if (url.includes("/bud/")) {
         calls.bud++;
         sent.push(typeof init?.body === "string" ? init.body : "");
-        return answer(budgetAnswer, BUDGET_TEXT);
+        return answer(nextBudgetAnswer(), BUDGET_TEXT);
       }
       calls.step++;
       return answer(stepAnswer, STEP_TEXT);
@@ -348,6 +381,9 @@ afterEach(async () => {
   }
   configBackup = null;
   configExisted = false;
+  // R7 teaches the reroute endpoint an overflow cap (the #431 learned cap is
+  // process state): no later test in this file may inherit it.
+  resetOverflowCapsForTests();
   for (const k of SANDBOX_ENV_KEYS) {
     // biome-ignore lint/performance/noDelete: a variable that was UNSET returns to UNSET — "" is a different value for CLAUDISH_NO_ANTHROPIC
     if (savedEnv[k] === undefined) delete process.env[k];
@@ -592,6 +628,54 @@ describe("#1259 C — a reroute whose attempt failed is not announced", () => {
     expect(blockText(events, 0)).toContain("step-ep@fake-step");
     expect(blockText(events, 1)).toBe(STEP_TEXT);
     // …and the reroute, whose attempt was the 402, is nowhere in the answer.
+    expect(sse).not.toContain(NOTICE_HEAD);
+    expect(res.headers.get(NOTICE_HEADER)).toBeNull();
+  }, 30_000);
+});
+
+// ---- R7: an ok attempt the loop CONTINUES past ------------------------------------
+
+describe("#1259 C — a tagged step that answers a context SKIP did not serve", () => {
+  test("R7 the successor's answer carries no reroute notice, only its own step announcement", async () => {
+    await spinWithFlag("1");
+    // The haiku cascade's FIRST rung is a native id. On this seat it never
+    // reaches the native lane: a cascade step resolves through
+    // `getHandlerForRequest(concrete, 0, …)`, which meets the backstop and
+    // reroutes it to the sonnet mapping — a TAGGED handler.
+    resetFailoverForTests({
+      CLAUDISH_FAILOVER_HAIKU: `claude-sonnet-5-5>${STEP_TARGET}`,
+      CLAUDISH_FAILOVER_AUTO: "1",
+      CLAUDISH_FAILOVER_ARM_AFTER: "1",
+    });
+    // Attempt 1 (the nominal, rerouted): the wall that arms the cascade.
+    // Attempt 2 (haiku[0], rerouted and tagged): the vLLM overflow. On a
+    // non-last step that is the #431 `context` skip, and it rides an HTTP 200
+    // the loop continues past — an ok attempt whose response is NOT the answer.
+    budgetScript = ["wall", "overflow"];
+    // Same request shape as the #431 route pin (its K1).
+    const big = "x".repeat(400_000);
+    const res = await postMessages(ASKED_HAIKU, true, {
+      messages: [{ role: "user", content: `read: ${big}` }],
+    });
+    const sse = await res.text();
+
+    expect(res.status).toBe(200);
+    // The path under test, by its calls: nominal walled, the rung answered
+    // the overflow, the successor served — one call each.
+    expect(calls).toEqual({ anthropic: 0, bud: 2, step: 1 });
+    expect(isFailoverActive("haiku")).toBe(true);
+    expect(output.join("")).toContain("[Failover] SKIP haiku[0] reason=context");
+
+    const events = dataEvents(sse);
+    // The step that served is announced as the cascade's step…
+    expect(blockText(events, 0)).toContain("[claudish] You are serving this session as");
+    expect(blockText(events, 0)).toContain("step-ep@fake-step");
+    expect(blockText(events, 1)).toBe(STEP_TEXT);
+    // …and the rung that answered the SKIP is nowhere in the answer. A record
+    // written on that ok attempt and never cleared would label THIS answer
+    // "served by bud-ep@fake-bud instead of claude-sonnet-5-5": a false fact,
+    // on the channel whose doctrine is facts only. R6 cannot see it — there
+    // the skipped attempt was a 402, never ok.
     expect(sse).not.toContain(NOTICE_HEAD);
     expect(res.headers.get(NOTICE_HEADER)).toBeNull();
   }, 30_000);
