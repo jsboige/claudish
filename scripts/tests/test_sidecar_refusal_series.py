@@ -146,6 +146,21 @@ def test_the_429_96_shape_is_counted_and_another_status_counted_apart():
     assert cells[8] == "1", rows[0]
 
 
+def test_a_local_sync_serving_is_counted_apart_and_never_in_the_denominator():
+    # #1566: a `[ttft] … sync` line is the seat's own pipeline answering a
+    # buffered client, never a relayed forward. In the denominator it would
+    # deflate the ratio (and read as relayed volume); it is counted apart.
+    sync = _ttft("2026-11-27T22:38:44.900000000Z") + " sync"
+    path = _log([NONOK_429_96, _ttft("2026-11-27T22:38:40.000000000Z"), sync])
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-29T00:00:00Z", "--json"])
+    assert rc == 0, out
+    doc = json.loads(out)
+    day = [d for d in doc["days"] if d["day"] == "2026-11-27"][0]
+    assert day["ttft"] == 1, day
+    assert day["ttft_local_sync"] == 1, day
+    assert day["per_100_ttft"] == 100.0, day
+
+
 # 2. The kv pairs are read by name.
 
 def test_the_field_order_of_the_refusal_line_is_not_assumed():

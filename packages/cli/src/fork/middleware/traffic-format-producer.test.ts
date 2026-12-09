@@ -36,8 +36,9 @@ import {
 // `headers` and `total` may be -1 ("not measured" — never a bogus sum with -1).
 // `closed`/`stop` may be `?`. Field order is load-bearing for latency
 // histograms and (pid, reqN) joins; units are suffixed on every numeric field.
+// #1566: ` sync` is the ONE optional trailing token (a buffered local answer).
 const TTFT_RE =
-  /^  \[ttft\] (\S+) model=(\S+) reqN=(\d+) headers=(-?\d+)ms firstEvent=(\d+)ms total=(-?\d+)ms$/;
+  /^  \[ttft\] (\S+) model=(\S+) reqN=(\d+) headers=(-?\d+)ms firstEvent=(\d+)ms total=(-?\d+)ms( sync)?$/;
 const RESP_RE =
   /^  \[resp\] (\S+) model=(\S+) reqN=(\d+) events~=(\d+) bytes=(\d+) closed=(\S+) stop=(\S+) (\d+)ms -> (\S+)$/;
 
@@ -69,19 +70,55 @@ describe("ttftMarkerLine — the [ttft] producer", () => {
 
   test("every fixture line matches the contract AND is builder-reproducible", () => {
     // Inputs per fixture line, in order (see provenance in the fixture header).
-    const inputs: Array<[string, string, number, number | undefined, number]> = [
+    const inputs: Array<[string, string, number, number | undefined, number, { sync: boolean }?]> = [
       ["anthropic", "glm-5.2", 0, 2881, 3],
       ["openai", "glm-5.2", 1, 4335, 3],
       ["responses", "gpt-5.6-sol", 42, 1204, 87],
       ["anthropic", "glm-5.2", 7, undefined, 903],
+      // #1566 — PRODUCER-BUILT: no wild corpus predates the flag.
+      ["openai", "glm-5.4", 12, 360001, 3, { sync: true }],
+      ["anthropic", "glm-5.2", 13, undefined, 942, { sync: true }],
     ];
     const lines = fixtureLines("ttft-lines.txt");
     expect(lines.length).toBe(inputs.length);
     lines.forEach((line, i) => {
-      expect(TTFT_RE.test(line), `fixture line must match contract: "${line}"`).toBe(true);
-      const [label, model, reqN, hdr, fe] = inputs[i];
-      expect(ttftMarkerLine(label, model, reqN, hdr, fe)).toBe(line + "\n");
+      const m = TTFT_RE.exec(line);
+      expect(m, `fixture line must match contract: "${line}"`).not.toBeNull();
+      const [label, model, reqN, hdr, fe, flags] = inputs[i];
+      expect(ttftMarkerLine(label, model, reqN, hdr, fe, flags)).toBe(`${line}\n`);
+      // The flag is present on the line iff the caller asked for it.
+      expect(m![7] === " sync").toBe(flags?.sync === true);
     });
+  });
+
+  test("#1566 — the sync flag is purely additive: absent/false is byte-identical", () => {
+    const streamed = "  [ttft] anthropic model=glm-5.2 reqN=0 headers=2881ms firstEvent=3ms total=2884ms\n";
+    expect(ttftMarkerLine("anthropic", "glm-5.2", 0, 2881, 3)).toBe(streamed);
+    expect(ttftMarkerLine("anthropic", "glm-5.2", 0, 2881, 3, {})).toBe(streamed);
+    expect(ttftMarkerLine("anthropic", "glm-5.2", 0, 2881, 3, { sync: false })).toBe(streamed);
+    expect(ttftMarkerLine("anthropic", "glm-5.2", 0, 2881, 3, { sync: true })).toBe(
+      "  [ttft] anthropic model=glm-5.2 reqN=0 headers=2881ms firstEvent=3ms total=2884ms sync\n"
+    );
+  });
+
+  test("#1566 — every consumer still reads the flagged line: the contract moves together", () => {
+    const flagged = ttftMarkerLine("openai", "glm-5.4", 12, 360001, 3, { sync: true }).trimEnd();
+    // roo-state-manager claudish_traffic (roo-extensions #3391) — TTFT_RE there
+    // reads label + model and nothing else, so the extra token is inert.
+    expect(/\[ttft\] (\S+) model=(\S+)/.exec(flagged)?.slice(1)).toEqual(["openai", "glm-5.4"]);
+    // scripts/relay-reqnumber-audit.py + scripts/sidecar-refusal-series.py —
+    // substring + reqN/model extraction, never anchored on the line end.
+    expect(/\[ttft\]/.test(flagged)).toBe(true);
+    expect(/reqN=(\d+)/.exec(flagged)?.[1]).toBe("12");
+    expect(/model=(\S+)/.exec(flagged)?.[1]).toBe("glm-5.4");
+    // A reader that keys the line by its LAST field (`total=…ms`) would break:
+    // that is exactly why the flag is a token appended AFTER it, and why this
+    // producer pin (the one anchored reader) is the only one that had to move.
+    expect(flagged.endsWith(" sync")).toBe(true);
+    expect(flagged.replace(/ sync$/, "")).toBe(
+      ttftMarkerLine("openai", "glm-5.4", 12, 360001, 3).trimEnd()
+    );
+    expect(TTFT_RE.test(flagged)).toBe(true);
   });
 });
 
@@ -183,6 +220,15 @@ describe("emission sites use the shared builders (anti-re-inlining guard)", () =
       src("../../handlers/shared/response-capture.ts"),
       "response-capture.ts must call respMarkerLine"
     ).toContain("respMarkerLine(");
+    // #1566 — the flag is THREADED into the shared builder, never re-invented
+    // as a second template at a call site.
+    expect(src("../../handlers/shared/stream-parsers/openai-sse.ts")).toContain("{ sync: clientSync }");
+    for (const rel of [
+      "../../handlers/shared/stream-parsers/anthropic-sse.ts",
+      "../../handlers/shared/stream-parsers/openai-responses-sse.ts",
+    ]) {
+      expect(src(rel), `${rel} must thread clientSync`).toContain("{ sync: opts.clientSync }");
+    }
   });
 });
 

@@ -102,6 +102,13 @@ interface AnthropicPassthroughOpts {
   retryBackoffMs?: readonly number[];
   /** Provider id for the [PolicyRefusal] counting marker (#65 AC2). */
   providerName?: string;
+  /**
+   * #1566 — the client asked `stream:false`: ComposedHandler buffers this upstream
+   * stream into one JSON message instead of forwarding it. The [ttft] marker says
+   * so (` sync`); absent = streamed, the line byte-identical to before. Never set
+   * by the relay's nominal forward, which streams what the hub sends.
+   */
+  clientSync?: boolean;
 }
 
 /**
@@ -813,7 +820,14 @@ export function createAnthropicPassthroughStream(
               if (!ttftLogged && line.startsWith("data: ")) {
                 ttftLogged = true;
                 process.stdout.write(
-                  ttftMarkerLine("anthropic", opts.modelName, reqN, opts.headerLatencyMs, Math.round(performance.now() - tHeaders))
+                  ttftMarkerLine(
+                    "anthropic",
+                    opts.modelName,
+                    reqN,
+                    opts.headerLatencyMs,
+                    Math.round(performance.now() - tHeaders),
+                    { sync: opts.clientSync }
+                  )
                 );
               }
 

@@ -281,7 +281,11 @@ export function createStreamingResponseHandler(
   toolNameMap?: Map<string, string>, // Truncated → original tool name mapping
   headerLatencyMs?: number, // dispatch → upstream headers, from ComposedHandler
   retryOpts?: PolicyRetryOpts, // invalid_prompt transparent retry (#65) — absent = inert
-  priorInputTokens?: number // Last request's context size — seeds message_start.usage (S4-b ae8c07f)
+  priorInputTokens?: number, // Last request's context size — seeds message_start.usage (S4-b ae8c07f)
+  // #1566 — the client asked `stream:false`: ComposedHandler buffers this upstream
+  // stream into one JSON message instead of forwarding it. The [ttft] marker says
+  // so (` sync`); absent = streamed, the line byte-identical to before.
+  clientSync?: boolean
 ): Response {
   log(`[Streaming] ===== HANDLER STARTED for ${target} =====`);
   let isClosed = false;
@@ -985,7 +989,14 @@ export function createStreamingResponseHandler(
               if (!ttftLogged) {
                 ttftLogged = true;
                 process.stdout.write(
-                  ttftMarkerLine("openai", target, reqN, headerLatencyMs, Math.round(performance.now() - tHeaders))
+                  ttftMarkerLine(
+                    "openai",
+                    target,
+                    reqN,
+                    headerLatencyMs,
+                    Math.round(performance.now() - tHeaders),
+                    { sync: clientSync }
+                  )
                 );
               }
               // Verbatim: this line IS the fixture source (see SSE_LOG_MAX_CHARS, S4-b 333026b).

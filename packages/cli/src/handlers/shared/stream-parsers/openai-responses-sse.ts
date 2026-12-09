@@ -132,6 +132,12 @@ export function createResponsesStreamHandler(
     retryBackoffMs?: readonly number[];
     /** Provider id for the [PolicyRefusal] counting marker (#65 AC2, #41/#60). */
     providerName?: string;
+    /**
+     * #1566 — the client asked `stream:false`: ComposedHandler buffers this upstream
+     * stream into one JSON message instead of forwarding it. The [ttft] marker says
+     * so (` sync`); absent = streamed, the line byte-identical to before.
+     */
+    clientSync?: boolean;
   }
 ): Response {
   let reader = response.body?.getReader();
@@ -547,7 +553,14 @@ export function createResponsesStreamHandler(
             if (!ttftLogged) {
               ttftLogged = true;
               process.stdout.write(
-                ttftMarkerLine("responses", opts.modelName, reqN, opts.headerLatencyMs, Math.round(performance.now() - tHeaders))
+                ttftMarkerLine(
+                  "responses",
+                  opts.modelName,
+                  reqN,
+                  opts.headerLatencyMs,
+                  Math.round(performance.now() - tHeaders),
+                  { sync: opts.clientSync }
+                )
               );
             }
             if (data === "[DONE]") continue;
