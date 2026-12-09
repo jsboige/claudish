@@ -408,6 +408,10 @@ services:
       # wire on the cx@ lane (a fresh x-session-id per request, no session-id
       # header, no prompt_cache_key). Empty = affinity ON. Read per request.
       - CLAUDISH_CODEX_SESSION_AFFINITY=${CLAUDISH_CODEX_SESSION_AFFINITY:-}
+      # #1208 — the Codex round-trip kill switch: "0" restores the pre-#1208
+      # wire on the cx@ lane (the parser hands no encrypted reasoning to the
+      # client, the adapter replays none). Empty = replay ON. Read per request.
+      - CLAUDISH_CODEX_REASONING_REPLAY=${CLAUDISH_CODEX_REASONING_REPLAY:-}
       # Anthropic-compatible wire — "0" forwards Claude Code's `defer_loading`
       # flags untouched. Empty = flags dropped (every tool visible), because the
       # tool_reference blocks that would load a deferred tool are stripped on this

@@ -35,6 +35,7 @@ import { compressUpstreamRequestBody } from "./shared/upstream-compression.js";
 import { transformOpenAIToClaude } from "../transform.js";
 import { filterIdentity } from "./shared/openai-compat.js";
 import { stripReasoningContent } from "./shared/format/openai-messages.js";
+import { countReplayedReasoningItems } from "../adapters/codex-api-format.js";
 import { resolveInlineSystemMessages } from "./shared/format/inline-system.js";
 import { createStreamingResponseHandler } from "./shared/stream-parsers/openai-sse.js";
 import { createResponsesStreamHandler } from "./shared/stream-parsers/openai-responses-sse.js";
@@ -2386,7 +2387,13 @@ export class ComposedHandler implements ModelHandler {
           return null;
         }
       },
-      !wantsStreaming
+      !wantsStreaming,
+      // #1208 — how many `reasoning` items THIS request replayed with their
+      // `encrypted_content` (the reader leg of the round trip, on the Codex
+      // wire). The parser prints it on the REASONING marker, beside what the
+      // backend gives: the two together are what is read on the hub after
+      // deployment.
+      countReplayedReasoningItems(requestPayload)
     );
 
     if (wantsStreaming) {
@@ -2542,7 +2549,9 @@ export class ComposedHandler implements ModelHandler {
     // #1566 — the client asked `stream:false`: the answer is buffered (the single
     // `wantsStreaming` predicate at the call site) and the [ttft] marker says so
     // (` sync`). Absent = streamed, the marker byte-identical to before.
-    clientSync?: boolean
+    clientSync?: boolean,
+    // #1208 — how many `reasoning` items the request replayed (the reader leg).
+    replayedReasoning?: number
   ): Response {
     // #518: the seed identity. Same extractor as the dwell seam (#91 p4) so
     // "a session" means the same thing here as everywhere else in the proxy.
@@ -2670,6 +2679,7 @@ export class ComposedHandler implements ModelHandler {
           retryUpstream: retryUpstreamBounded,
           providerName: this.provider.name,
           clientSync,
+          replayedReasoning,
         });
 
       case "anthropic-sse":

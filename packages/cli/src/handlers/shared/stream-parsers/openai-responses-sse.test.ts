@@ -1511,7 +1511,7 @@ describe("#1208 — the reasoning tally reads the RAW wire, exactly once per str
   // can: measured on the upstream events, printed at close, invisible to the
   // client. They also hold the line OUT of traffic-live's /\[resp\]/ count.
   const REASONING_RE =
-    /^ {2}\[ResponsesSSE\] REASONING model=(\S+) reqN=(\d+) items=(\d+) encrypted=(\d+) encChars=(\d+) summary=(\d+)$/;
+    /^ {2}\[ResponsesSSE\] REASONING model=(\S+) reqN=(\d+) items=(\d+) encrypted=(\d+) encChars=(\d+) summary=(\d+) replayed=(\d+)$/;
 
   const markers = (lines: string[]) => lines.filter((l) => l.includes("] REASONING "));
   function numericFields(lines: string[]) {
@@ -1519,10 +1519,18 @@ describe("#1208 — the reasoning tally reads the RAW wire, exactly once per str
     expect(found.length, `exactly one REASONING line, got: ${JSON.stringify(found)}`).toBe(1);
     const m = REASONING_RE.exec(found[0].trimEnd());
     expect(m, `line must match the contract: "${found[0]}"`).not.toBeNull();
-    return { model: m![1], reqN: m![2], items: m![3], encrypted: m![4], encChars: m![5], summary: m![6] };
+    return {
+      model: m![1],
+      reqN: m![2],
+      items: m![3],
+      encrypted: m![4],
+      encChars: m![5],
+      summary: m![6],
+      replayed: m![7],
+    };
   }
 
-  test("a reasoning item carrying encrypted_content is counted (length too) and never reaches the client", async () => {
+  test("a reasoning item carrying encrypted_content is counted (length too) and reaches the client ONLY as the carried signature of an empty thinking block", async () => {
     const base = [
       { type: "response.output_text.delta", delta: "ok" },
       { type: "response.completed", response: { usage: { input_tokens: 3, output_tokens: 1 } } },
@@ -1537,19 +1545,34 @@ describe("#1208 — the reasoning tally reads the RAW wire, exactly once per str
     const a = await runStream(withReasoning);
     const b = await runStream(base);
     const f = numericFields(a.lines);
-    expect([f.model, f.items, f.encrypted, f.encChars, f.summary]).toEqual([
+    expect([f.model, f.items, f.encrypted, f.encChars, f.summary, f.replayed]).toEqual([
       "gpt-5.6-sol",
       "1",
       "1",
       "7",
       "0",
+      "0",
     ]);
-    // The tally READS: the client-visible stream is byte-identical with and
-    // without the reasoning item (message ids differ, so compare the frames).
-    const norm = (out: string) => out.replace(/msg_[a-z0-9]+/g, "msg_X");
-    expect(norm(a.output)).toBe(norm(b.output));
-    expect(a.output).not.toContain("BLOB123");
+    // The tally itself reads; the hand-over changes ONLY the thinking block:
+    // the visible text (message ids differ, so compare the text frames) is
+    // byte-identical with and without the reasoning item.
+    const texts = (out: string) =>
+      out
+        .split("\n")
+        .filter((l) => l.includes('"type":"text_delta"'))
+        .join("\n");
+    expect(texts(a.output)).toBe(texts(b.output));
+    // never as text, never under the wire's own key
     expect(a.output).not.toContain("encrypted_content");
+    expect(a.output).not.toMatch(/"type": ?"thinking_delta"/);
+    // the blob rides the signature of ONE thinking block, under the namespace
+    // the native path strips (#1221) — that is the round trip's carrier
+    expect(a.output).toContain(
+      `"delta":{"type":"signature_delta","signature":"claudish-carried:v1:BLOB123"}`
+    );
+    expect(a.output.match(/"content_block":{"type":"thinking","thinking":""}/g)).toEqual([
+      '"content_block":{"type":"thinking","thinking":""}'
+    ]);
   });
 
   test("a reasoning item WITHOUT the field counts as an item and zero encrypted", async () => {
@@ -1599,7 +1622,13 @@ describe("#1208 — the reasoning tally reads the RAW wire, exactly once per str
       { type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 1 } } },
     ]);
     const f = numericFields(plain.lines);
-    expect([f.items, f.encrypted, f.encChars, f.summary]).toEqual(["0", "0", "0", "0"]);
+    expect([f.items, f.encrypted, f.encChars, f.summary, f.replayed]).toEqual([
+      "0",
+      "0",
+      "0",
+      "0",
+      "0",
+    ]);
   });
 
   test("one more close path: an API error still prints the tally, exactly once", async () => {
@@ -1675,7 +1704,11 @@ describe("#1208 — the reasoning tally reads the RAW wire, exactly once per str
     ]);
     const f = numericFields(lines);
     expect([f.items, f.encrypted, f.encChars]).toEqual(["2", "1", "8"]);
-    expect(output).not.toContain("TERMONLY");
+    // (#1208 writer) a terminal-only item is handed over too — under the carried
+    // namespace, never as text, never under the wire's own key
+    expect(output).toContain('"signature":"claudish-carried:v1:TERMONLY"');
+    expect(output).not.toContain("TERMONLY\\n");
+    expect(output).not.toContain('"type":"text_delta","text":"TERMONLY"');
   });
 
   test("client cancel still prints the tally — ONCE, even when the dead upstream talks again", async () => {
@@ -1755,6 +1788,12 @@ describe("#1208 — the reasoning tally reads the RAW wire, exactly once per str
     });
     expect(calls).toBe(1);
     const f = numericFields(lines);
-    expect([f.items, f.encrypted, f.encChars, f.summary]).toEqual(["0", "0", "0", "0"]);
+    expect([f.items, f.encrypted, f.encChars, f.summary, f.replayed]).toEqual([
+      "0",
+      "0",
+      "0",
+      "0",
+      "0",
+    ]);
   });
 });

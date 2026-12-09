@@ -333,22 +333,22 @@ describe("responsesReasoningMarkerLine — the #1208 reasoning tally", () => {
   // same one the [ttft]/[resp] pins defend: the template lives HERE, so a drift
   // fails in the emitting repo, not in the replicating one weeks later.
   const REASONING_RE =
-    /^ {2}\[ResponsesSSE\] REASONING model=(\S+) reqN=(\d+) items=(\d+) encrypted=(\d+) encChars=(\d+) summary=(\d+)$/;
+    /^ {2}\[ResponsesSSE\] REASONING model=(\S+) reqN=(\d+) items=(\d+) encrypted=(\d+) encChars=(\d+) summary=(\d+) replayed=(\d+)$/;
 
   test("exact shape", () => {
-    expect(responsesReasoningMarkerLine("gpt-6-luna", 42, 3, 1, 1572, 2)).toBe(
-      "  [ResponsesSSE] REASONING model=gpt-6-luna reqN=42 items=3 encrypted=1 encChars=1572 summary=2\n"
+    expect(responsesReasoningMarkerLine("gpt-6-luna", 42, 3, 1, 1572, 2, 1)).toBe(
+      "  [ResponsesSSE] REASONING model=gpt-6-luna reqN=42 items=3 encrypted=1 encChars=1572 summary=2 replayed=1\n"
     );
   });
 
   test("the zero case is a verdict and prints zeros, not nothing", () => {
-    expect(responsesReasoningMarkerLine("gpt-6.1-terra", 7, 0, 0, 0, 0)).toBe(
-      "  [ResponsesSSE] REASONING model=gpt-6.1-terra reqN=7 items=0 encrypted=0 encChars=0 summary=0\n"
+    expect(responsesReasoningMarkerLine("gpt-6.1-terra", 7, 0, 0, 0, 0, 0)).toBe(
+      "  [ResponsesSSE] REASONING model=gpt-6.1-terra reqN=7 items=0 encrypted=0 encChars=0 summary=0 replayed=0\n"
     );
   });
 
   test("NOT a [resp] line and NOT a [ttft] line — traffic-live's counts are untouched", () => {
-    const line = responsesReasoningMarkerLine("m", 1, 0, 0, 0, 0);
+    const line = responsesReasoningMarkerLine("m", 1, 0, 0, 0, 0, 0);
     expect(REASONING_RE.test(line.trimEnd())).toBe(true);
     expect(line).not.toMatch(/\[resp\]/);
     expect(line).not.toMatch(/\[ttft\]/);

@@ -5,6 +5,34 @@
  */
 
 import { log } from "../../../logger.js";
+import { carriedBlob } from "../thinking-signature.js";
+
+/**
+ * #1208 — the carried reasoning of each CONVERTED assistant message.
+ *
+ * `processAssistantMessage` flattens an assistant turn for the OpenAI chat
+ * wire (`content` + `tool_calls` + `reasoning_content`): a thinking block's
+ * `signature` has no place on that wire and is not kept. The Codex (Responses)
+ * adapter needs it back — a Claudish-carried signature holds the
+ * `encrypted_content` of a reasoning item it must replay
+ * (`replayedReasoningItems`, codex-api-format.ts).
+ *
+ * Keyed by the converted message OBJECT, so nothing enumerable ever exists for
+ * a wire to serialize: the same array feeds the chat wire, where an unknown
+ * field is a refusal (Mistral answers 422 `extra_forbidden`). It survives
+ * `normalizeMessageSequence`, which never rebuilds an assistant message.
+ */
+const carriedByMessage = new WeakMap<object, readonly string[]>();
+const NO_CARRIED: readonly string[] = [];
+
+/**
+ * The carried blobs recorded for a converted assistant message (#1208), in the
+ * order its thinking blocks carried them. Empty for every other object.
+ */
+export function carriedSignaturesOf(message: unknown): readonly string[] {
+  if (!message || typeof message !== "object") return NO_CARRIED;
+  return carriedByMessage.get(message) ?? NO_CARRIED;
+}
 
 /**
  * Convert Claude/Anthropic messages to OpenAI format
@@ -555,6 +583,8 @@ function processAssistantMessage(msg: any, messages: any[], simpleFormat = false
     const seen = new Set<string>();
     let reasoningContent = "";
     let hasThinking = false;
+    // #1208: what the turn's thinking blocks CARRY (never their text).
+    const carried: string[] = [];
 
     for (const block of msg.content) {
       if (block.type === "text") {
@@ -567,6 +597,8 @@ function processAssistantMessage(msg: any, messages: any[], simpleFormat = false
         if (!simpleFormat) {
           hasThinking = true;
           reasoningContent += block.thinking || "";
+          const blob = carriedBlob(block.signature);
+          if (blob !== null) carried.push(blob);
         }
       } else if (block.type === "tool_use") {
         if (seen.has(block.id)) continue;
@@ -602,7 +634,12 @@ function processAssistantMessage(msg: any, messages: any[], simpleFormat = false
       // requires the field on recent assistant messages of a thinking-mode
       // conversation (empty string satisfies the presence check).
       if (hasThinking || reasoningRoundtrip) m.reasoning_content = reasoningContent;
-      if (m.content !== undefined || m.tool_calls) messages.push(m);
+      if (m.content !== undefined || m.tool_calls) {
+        // Recorded only for a message that IS emitted: a turn the wire drops
+        // carries nothing to replay (no orphan reasoning item downstream).
+        if (carried.length > 0) carriedByMessage.set(m, carried);
+        messages.push(m);
+      }
     }
   } else {
     messages.push({ role: "assistant", content: msg.content });
