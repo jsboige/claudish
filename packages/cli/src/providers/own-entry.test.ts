@@ -19,7 +19,9 @@
  *      pristine v14: `constructor@model` parsed to the `Object` function and
  *      the gate threw `TypeError: name.toLowerCase is not a function`;
  *   3. structure — no production source under this directory bracket-reads one
- *      of the maps named below. A new bracket read fails here, not in a 500.
+ *      of the maps named below, in either form (`X[k]` or the optional-chained
+ *      `X?.[k]`, which answers the same inherited keys). A new bracket read
+ *      fails here, not in a 500.
  *
  * What this file cannot pin: the HTTP status the proxy answers downstream of
  * that refusal. v14's gate is `isKnownProviderName`, not main's §6b guard,
@@ -79,7 +81,11 @@ describe("the proxy gate's call shape — isKnownProviderName(parsed.provider)",
 
 describe("structure — no production source bracket-reads these maps", () => {
   const ROOT = join(import.meta.dir, "..");
-  const BRACKET_READ = /(?:PROVIDER_SHORTCUTS|API_KEY_MAP|FRIENDLY_NAMES|getShortcuts\(\))\s*\[/;
+  const MAP_NAMES = ["PROVIDER_SHORTCUTS", "API_KEY_MAP", "FRIENDLY_NAMES", "getShortcuts()"];
+  // `?.[k]` is a bracket read too: it answers the same inherited `constructor`
+  // and `__proto__` as `X[k]`, so the scan must see both forms.
+  const BRACKET_READ =
+    /(?:PROVIDER_SHORTCUTS|API_KEY_MAP|FRIENDLY_NAMES|getShortcuts\(\))\s*(?:\?\.)?\s*\[/;
 
   function sources(dir: string): string[] {
     const out: string[] = [];
@@ -93,6 +99,27 @@ describe("structure — no production source bracket-reads these maps", () => {
     }
     return out;
   }
+
+  describe("the scan's own regex — pinned in both forms, per map", () => {
+    for (const name of MAP_NAMES) {
+      test(`'${name}[k]' is a bracket read`, () => {
+        expect(BRACKET_READ.test(`${name}[key]`)).toBe(true);
+      });
+      test(`'${name}?.[k]' is a bracket read`, () => {
+        expect(BRACKET_READ.test(`${name}?.[key]`)).toBe(true);
+      });
+    }
+
+    test("negative — ownEntry(X, k) is not a bracket read", () => {
+      for (const name of MAP_NAMES) {
+        expect(BRACKET_READ.test(`ownEntry(${name}, key)`)).toBe(false);
+      }
+    });
+
+    test("negative — Object.keys(getShortcuts()) is not a bracket read", () => {
+      expect(BRACKET_READ.test("Object.keys(getShortcuts())")).toBe(false);
+    });
+  });
 
   test("the walk sees a production tree (a broken scan cannot pass)", () => {
     expect(sources(ROOT).length).toBeGreaterThan(100);
