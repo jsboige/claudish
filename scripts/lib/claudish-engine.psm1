@@ -3780,7 +3780,13 @@ function Get-FailoverNextSince {
         [Parameter(Mandatory = $true)][bool]$InvocationOk,
         [string]$WindowStartUtc = '',
         [string]$PreviousSinceUtc = '',
-        [string]$CoherenceVerdict = 'untested'
+        [string]$CoherenceVerdict = 'untested',
+        # The instant the container's retained log begins (#1619). '' = not
+        # known. It is read only under the verdict the whole-log probe gives
+        # when that start lies AFTER the close (Test-DockerLogsEmptySlice,
+        # depth 0).
+        [string]$RetainedStartUtc = '',
+        [int]$RetainedStartMarginSec = 60
     )
     if ($CoherenceVerdict -eq 'stale') {
         return @{ SinceUtc = $PreviousSinceUtc; Reason = 'held-since-served-stale-segment' }
@@ -3789,11 +3795,95 @@ function Get-FailoverNextSince {
     if ([string]::IsNullOrWhiteSpace($WindowStartUtc)) {
         return @{ SinceUtc = $PreviousSinceUtc; Reason = 'held-no-window-start' }
     }
+    # A QUIET SLICE OLDER THAN THE LOG ITSELF JUMPS TO THE LOG (#1619). The
+    # holds above come FIRST: a stale segment or a tick not measured never
+    # moves, whatever it is told about the log. Pure decision, own reason,
+    # skipped range in the answer - see Get-FailoverRetainedLogJump.
+    $jump = Get-FailoverRetainedLogJump -CloseUtc $WindowStartUtc -RetainedStartUtc $RetainedStartUtc -PreviousSinceUtc $PreviousSinceUtc -CoherenceVerdict $CoherenceVerdict -MarginSec $RetainedStartMarginSec
+    if ($null -ne $jump) { return $jump }
     if (-not [string]::IsNullOrWhiteSpace($PreviousSinceUtc) -and
         $WindowStartUtc -lt $PreviousSinceUtc) {
         return @{ SinceUtc = $PreviousSinceUtc; Reason = 'held-never-backwards' }
     }
     return @{ SinceUtc = $WindowStartUtc; Reason = 'window-start' }
+}
+
+function Get-FailoverRetainedLogJump {
+    <#
+    .SYNOPSIS
+        The watermark for a slice the retained log never held - the log's own
+        start, less a margin - or $null when the slice must not jump. PURE.
+    .DESCRIPTION
+        #1619 b. A recreate destroys the container log, and the new one begins
+        at the new container's first line. A watermark older than that line
+        then asks for slices in which nothing can exist, and the collector,
+        correctly, reads each one as quiet: read on the hub, 09/12 11:44Z,
+        the watermark stood 25 h behind a log one hour old. A tick moves it
+        30 minutes while 15 minutes of new log arrive, so the lag closes at
+        a NET 15 minutes per tick: about 100 ticks (25 h) before the
+        collector would have read the live hub's first line - and a second
+        recreate inside that window would have taken the new log unread.
+
+        The collector already PROVES the condition that makes a jump safe and
+        writes it in its own reason: the whole-log probe found the retained
+        log's oldest line AFTER the slice's close (Test-DockerLogsEmptySlice at
+        depth 0, verdict 'coherent-silent', RetainedStartUtc set). Nothing
+        at-or-before the close is readable any more, so re-reading that range
+        cannot bring anything back. The next watermark becomes the log's start
+        minus -MarginSec - the next tick reads the new log from its first line
+        - and the answer names the range that was skipped, so a reader sees it
+        was NEVER READABLE, not that it was quiet.
+
+        WHAT NEVER JUMPS:
+          - any verdict but 'coherent-silent': 'stale' and 'untested' are not
+            measurements, 'coherent' means the window held lines;
+          - a start at-or-before the close: the log covers the slice, so it is
+            a genuinely quiet one - the ordinary 'window-start' answer;
+          - a start, or a close, that does not parse.
+
+        NEVER BACKWARDS, HERE TOO - by clamping, not by holding. A target
+        before the previous watermark is raised to that watermark. Holding
+        instead would re-read the same empty slice forever (nothing in it can
+        change), and the clamp stays at-or-before the log's start, so no
+        existing line is skipped.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$CloseUtc,
+        [string]$RetainedStartUtc = '',
+        [string]$PreviousSinceUtc = '',
+        [string]$CoherenceVerdict = 'untested',
+        [int]$MarginSec = 60
+    )
+    if ($CoherenceVerdict -ne 'coherent-silent') { return $null }
+    if ([string]::IsNullOrWhiteSpace($RetainedStartUtc) -or [string]::IsNullOrWhiteSpace($CloseUtc)) { return $null }
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+    $closeDt = $null
+    $startDt = $null
+    try {
+        $closeDt = [datetime]::Parse($CloseUtc, $inv, $styles)
+        $startDt = [datetime]::Parse($RetainedStartUtc, $inv, $styles)
+    } catch {
+        return $null
+    }
+    # The log covers the slice: a quiet slice, not a vanished one.
+    if ($startDt -le $closeDt) { return $null }
+    $targetDt = $startDt.AddSeconds(-1 * [Math]::Abs($MarginSec))
+    if (-not [string]::IsNullOrWhiteSpace($PreviousSinceUtc)) {
+        $prevDt = $null
+        try { $prevDt = [datetime]::Parse($PreviousSinceUtc, $inv, $styles) } catch { $prevDt = $null }
+        # Raised to the previous watermark only while that stays BEFORE the
+        # log's start: a previous watermark past the start would skip lines.
+        if ($null -ne $prevDt -and $prevDt -lt $startDt -and $prevDt -gt $targetDt) { $targetDt = $prevDt }
+    }
+    $startText = $startDt.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
+    return @{
+        SinceUtc         = $targetDt.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
+        Reason           = 'retained-log-start'
+        RetainedStartUtc = $startText
+        SkippedFromUtc   = $CloseUtc
+        SkippedToUtc     = $startText
+    }
 }
 
 function Get-FailoverWindowUntil {
@@ -4162,6 +4252,14 @@ function Test-DockerLogsEmptySlice {
           - a probe that gave no answer, a slice read that was killed,
             refused or unparseable -> 'untested'. Not measured.
 
+        WHERE THE LOG BEGINS (#1619). On the whole-log answer, and on it
+        alone, the verdict also carries RetainedStartUtc: the instant the
+        retained log's first line was written. It is the one fact that lets
+        the caller move a watermark OLDER than the log to the log itself
+        (Get-FailoverRetainedLogJump) instead of reading empty slices for a
+        day. No rung carries it, and no other verdict does: a depth that does
+        not reach the close knows nothing about where the log begins.
+
         ORDER IS PART OF THE CONTRACT. The caller runs the slice read
         BEFORE the depth probe of the same rung. The newest-K set only ever
         moves forward (lines are appended, the oldest are rotated away), so
@@ -4220,7 +4318,10 @@ function Test-DockerLogsEmptySlice {
     $oldestTs = [string]$TailOldest.FirstTs
     if ($oldestDt -gt $untilDt) {
         if ($isWhole) {
-            return @{ Verdict = 'coherent-silent'; Depth = 0; Reason = ('the retained log starts at {0}, after --until {1}: no line exists at-or-before the close — a quiet slice' -f $oldestTs, $UntilUtc) }
+            # #1619: WHERE the log begins, for the caller's watermark
+            # (Get-FailoverRetainedLogJump). Only this depth can say it - a
+            # rung that does not reach the close knows nothing about it.
+            return @{ Verdict = 'coherent-silent'; Depth = 0; RetainedStartUtc = $oldestDt.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv); Reason = ('the retained log starts at {0}, after --until {1}: no line exists at-or-before the close — a quiet slice' -f $oldestTs, $UntilUtc) }
         }
         return @{
             Verdict          = 'untested'
@@ -4461,6 +4562,134 @@ function Get-CompactionLockDecision {
 }
 #endregion
 
+# ---- process I/O priority (#1619) --------------------------------------------
+# A scheduled task runs at Task Scheduler priority 7 by default
+# (New-ScheduledTaskSettingsSet), which starts its process with LOW I/O
+# priority, and every child inherits it. Measured on the hub, 09/12 13:45Z:
+# the failover-events collector's own `docker logs` call, 3 509 lines, read in
+# 0.6 s interactively and 10.4 s at I/O priority Low - 56 to 62 s, killed at
+# its bound, under the task itself. I/O priority is a property of the PROCESS,
+# so only the process that spawns `docker` can change what `docker` gets.
+# Raising it to Normal needs no privilege: measured 09/12 on po-2026 under an
+# account that is not an administrator, Low -> Normal answers 0x00000000,
+# while High is refused 0xC0000061 (STATUS_PRIVILEGE_NOT_HELD).
+
+function Test-ClaudishIoPriorityNative {
+    <#
+    .SYNOPSIS
+        Are the two ntdll calls this process needs compiled and loaded? NOT
+        pure: the first call compiles them (one small Add-Type per process).
+    .DESCRIPTION
+        $false, and no exception, wherever they cannot be had - a host that is
+        not Windows, a compiler the host refuses. The callers turn that into
+        an honest "not read" (-1) and a WARN in the step line (#1619): never
+        into a failed tick.
+    #>
+    [CmdletBinding()]
+    param()
+    if ('Claudish.NativeIoPriority' -as [type]) { return $true }
+    if ([System.Environment]::OSVersion.Platform -ne [System.PlatformID]::Win32NT) { return $false }
+    try {
+        # C# 5 on purpose: Windows PowerShell 5.1 compiles this with the
+        # .NET Framework compiler, which knows nothing newer.
+        Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace Claudish {
+    public static class NativeIoPriority {
+        [DllImport("kernel32.dll")] private static extern IntPtr GetCurrentProcess();
+        [DllImport("ntdll.dll")] private static extern int NtQueryInformationProcess(IntPtr processHandle, int informationClass, out int information, int length, out int returnLength);
+        [DllImport("ntdll.dll")] private static extern int NtSetInformationProcess(IntPtr processHandle, int informationClass, ref int information, int length);
+        // The pseudo-handle of the calling process: valid for the life of the process, never closed.
+        public static int Query(int informationClass, out int value) { int returned; return NtQueryInformationProcess(GetCurrentProcess(), informationClass, out value, 4, out returned); }
+        public static int Set(int informationClass, int value) { return NtSetInformationProcess(GetCurrentProcess(), informationClass, ref value, 4); }
+    }
+}
+'@
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Get-ClaudishProcessIoPriority {
+    <#
+    .SYNOPSIS
+        The I/O priority of THIS process as the kernel reports it - 0 VeryLow,
+        1 Low, 2 Normal, 3 High - or -1 when it cannot be read.
+    .DESCRIPTION
+        Read with NtQueryInformationProcess(ProcessIoPriority): the value the
+        kernel's I/O scheduler acts on, and the one a child process inherits
+        at creation. -1 means "not read" and is never a default: a caller that
+        logs this must be able to tell Normal from unknown (#1619).
+    #>
+    [CmdletBinding()]
+    param()
+    if (-not (Test-ClaudishIoPriorityNative)) { return -1 }
+    $value = -1
+    $status = -1
+    try {
+        $status = [Claudish.NativeIoPriority]::Query(0x21, [ref]$value)
+    } catch {
+        return -1
+    }
+    if ($status -ne 0) { return -1 }
+    return [int]$value
+}
+
+function Set-ClaudishProcessIoPriority {
+    <#
+    .SYNOPSIS
+        Set THIS process's I/O priority, read it back, and never throw.
+    .DESCRIPTION
+        #1619 a. The failover-events collector runs from a scheduled task at
+        priority 7, so it starts with I/O priority Low and hands that to every
+        `docker.exe` it spawns. I/O priority is a property of the process, so
+        the collector raises its OWN at start - no privilege, no `schtasks`
+        gesture, no UAC - and every docker child then inherits Normal.
+
+        The answer is what the KERNEL says afterwards, never what was asked
+        for: After is a second read through Get-ClaudishProcessIoPriority, and
+        Ok is $true only when the call returned success AND the read-back
+        equals -Priority. A caller that logs After therefore logs a
+        measurement. Anything that goes wrong - the native calls missing, a
+        refused call (High, to an unprivileged process: 0xC0000061), a
+        read-back that disagrees - comes back as Ok = $false with the reason
+        in Reason. This function is where the collector's "a failure is a
+        WARN, never a missed tick" (#1619) is decided: nothing here throws.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][ValidateRange(0, 3)][int]$Priority
+    )
+    $result = [PSCustomObject]@{ Ok = $false; Requested = $Priority; Before = -1; After = -1; Status = $null; Reason = 'not run' }
+    if (-not (Test-ClaudishIoPriorityNative)) {
+        $result.Reason = 'the native calls could not be compiled on this host'
+        return $result
+    }
+    $status = -1
+    try {
+        $result.Before = Get-ClaudishProcessIoPriority
+        $status = [Claudish.NativeIoPriority]::Set(0x21, $Priority)
+        $result.Status = $status
+        $result.After = Get-ClaudishProcessIoPriority
+    } catch {
+        $result.Reason = $_.Exception.Message
+        return $result
+    }
+    if ($status -ne 0) {
+        $result.Reason = ('NtSetInformationProcess(ProcessIoPriority) refused 0x{0:X8}' -f $status)
+        return $result
+    }
+    if ($result.After -ne $Priority) {
+        $result.Reason = ('the call succeeded but the kernel reads back {0}' -f $result.After)
+        return $result
+    }
+    $result.Ok = $true
+    $result.Reason = 'set and read back'
+    return $result
+}
+
 Export-ModuleMember -Function @(
     'Get-ScriptProvenance'
     'ConvertFrom-CompactionLockContent'
@@ -4506,6 +4735,7 @@ Export-ModuleMember -Function @(
     'Get-FailoverLineFingerprint'
     'Select-NewFailoverLines'
     'Get-FailoverNextSince'
+    'Get-FailoverRetainedLogJump'
     'Get-FailoverWindowUntil'
     'Get-FailoverNextSlice'
     'ConvertTo-Rfc3339NanoKey'
@@ -4549,4 +4779,7 @@ Export-ModuleMember -Function @(
     'Get-ClaudishOptInToken'
     'Get-ClaudishMachineName'
     'Test-ClaudishRestartWasNoOp'
+    'Test-ClaudishIoPriorityNative'
+    'Get-ClaudishProcessIoPriority'
+    'Set-ClaudishProcessIoPriority'
 )

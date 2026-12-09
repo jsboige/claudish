@@ -50,6 +50,28 @@
 # so "quiet slice" and "stale segment" are told apart through the tail path
 # (see the coherence block below), never conflated.
 #
+# THE COLLECTOR RAISES ITS OWN I/O PRIORITY (#1619 a). The task runs at
+# priority 7, which starts its process with LOW I/O priority, and every
+# `docker.exe` it spawns inherits that. Measured on the hub, 09/12: the same
+# 3 509-line read took 0.6 s interactively, 10.4 s at low I/O priority, and
+# 56 to 62 s - killed at its bound - under the task. I/O priority belongs to
+# the PROCESS, so it is raised here, at start, before the first docker call:
+# Normal (2), and no privilege is needed. The step line carries the value
+# read BACK from the kernel, never the one asked for. A refusal is a WARN on
+# that line and the tick runs on unchanged. -IoPriority -1 leaves the
+# inherited priority alone.
+#
+# A QUIET SLICE OLDER THAN THE LOG JUMPS TO THE LOG (#1619 b). A recreate
+# starts the container log over. A watermark older than the new log's first
+# line asks for slices in which nothing can exist; a tick moves it 30
+# minutes while 15 minutes of new log arrive, so on the hub it would have
+# taken ~100 ticks (25 h) at that net rate to reach the live log. The whole-log
+# probe already proves when that is so (depth 0: the retained log starts
+# after the close). The watermark then moves to the log's start less
+# -RetainedStartMarginSec, under its own reason ('retained-log-start'), and
+# the record names the range that was never readable. Never on a killed,
+# stale or untested read - see Get-FailoverRetainedLogJump.
+#
 # THERE IS NO ACTUATOR HERE, deliberately. Collecting is not acting (#173).
 # A static test in scripts/tests/claudish-failover-events.Tests.ps1 walks
 # this file's AST and refuses any Restart-*/Stop-*/docker stop|restart|kill|
@@ -157,7 +179,24 @@ param(
 
     # Bounded tick history (96 ticks = 24 h at 15 min) and dedup ring size.
     [int]$HistoryCap = 96,
-    [int]$SeenCap = 200
+    [int]$SeenCap = 200,
+
+    # The I/O priority the collector raises ITS OWN process to at start,
+    # #1619 a: 0 VeryLow, 1 Low, 2 Normal (the default), 3 High (refused for
+    # a process without the privilege: a WARN, and the tick runs on). -1
+    # leaves the inherited priority alone - the kill switch. The task keeps
+    # its own settings; nothing here needs a schtasks gesture. Deliberately
+    # NOT a [ValidateRange]: a binding error here would land before the START
+    # line and cost the tick, and a value out of range is a WARN like any
+    # other refusal. (A comment line in a param block must not BEGIN with a
+    # parenthesis after a trailing comma: the parser reads it as the next
+    # element - measured 09/12, three parse errors, zero ticks.)
+    [int]$IoPriority = 2,
+
+    # #1619 b: how many seconds BEFORE the retained log's first line the
+    # watermark lands after a jump, so the next window opens a little ahead
+    # of that first line rather than exactly on it.
+    [int]$RetainedStartMarginSec = 60
 )
 
 $ErrorActionPreference = "Stop"
@@ -200,6 +239,46 @@ function Get-CollectorCallBound {
     return [PSCustomObject]@{ Run = $true; TimeoutSec = $t; RemainingSec = [int][Math]::Floor($remaining) }
 }
 
+function Get-CollectorIoPriorityResult {
+    # The ONE decision about this process's I/O priority (#1619 a). NEVER
+    # THROWS: the priority is a gain, and a host that refuses it is owed its
+    # tick all the same. Before and After are the kernel's own readings
+    # (Set-ClaudishProcessIoPriority reads the value back after the call), -1
+    # = not read; Ok is $true only when the read-back equals the request.
+    # A value outside -1..3 is a misuse: said as a WARN, nothing is attempted.
+    param([int]$Priority)
+    $r = @{ Attempted = $false; Requested = $Priority; Before = -1; After = -1; Ok = $false; Warning = '' }
+    if ($Priority -eq -1) { return $r }
+    if ($Priority -lt 0 -or $Priority -gt 3) {
+        $r.Warning = ('-IoPriority {0} is outside 0..3: the inherited priority was left alone' -f $Priority)
+        return $r
+    }
+    try {
+        $r.Attempted = $true
+        $set = Set-ClaudishProcessIoPriority -Priority $Priority
+        $r.Before = [int]$set.Before
+        $r.After = [int]$set.After
+        $r.Ok = [bool]$set.Ok
+        if (-not $r.Ok) { $r.Warning = [string]$set.Reason }
+    } catch {
+        $r.Warning = $_.Exception.Message
+    }
+    return $r
+}
+
+function Format-CollectorIoPriorityDetail {
+    # PURE: the detail of the 'io-priority' step line (#1619 a). The value
+    # printed is the one read BACK from the kernel, never the one asked for.
+    param($Result)
+    if ($Result.Attempted) {
+        $text = 'requested={0} before={1} after={2}' -f $Result.Requested, $Result.Before, $Result.After
+        if ([string]::IsNullOrWhiteSpace($Result.Warning)) { return $text }
+        return 'WARN {0}: {1}' -f $text, $Result.Warning
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Result.Warning)) { return 'WARN {0}' -f $Result.Warning }
+    return 'skipped: -IoPriority -1 leaves the inherited priority alone'
+}
+
 Write-Output ('[failover-events] start pid={0} container={1} budget={2}s docker-cap={3}s at={4}' -f `
     $PID, $Container, $BudgetSec, $DockerTimeoutSec, (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $Invariant))
 
@@ -208,6 +287,15 @@ if (-not (Test-Path -LiteralPath $ClaudishHome)) {
 }
 
 Import-Module (Join-Path $PSScriptRoot 'lib\claudish-engine.psm1') -Force
+
+# OWN I/O PRIORITY, BEFORE THE FIRST DOCKER CALL (#1619 a). Nothing below
+# acts on the outcome - a refusal is said on this line and the tick runs on
+# with the priority it inherited. $ioResult feeds the step line and the tick
+# record only. NOT $ioPriority: variables ignore case, that is the [int]
+# parameter itself, and assigning it a table fails every tick (measured
+# 09/12 on the dry run).
+$ioResult = Get-CollectorIoPriorityResult -Priority $IoPriority
+Write-Output (Format-CollectorStepLine -Step 'io-priority' -ElapsedSec (Get-CollectorElapsedSec) -Detail (Format-CollectorIoPriorityDetail -Result $ioResult))
 
 $LogPath   = Join-Path $ClaudishHome 'failover-events.log'
 $StatePath = Join-Path $ClaudishHome 'failover-events-state.json'
@@ -587,7 +675,27 @@ if ($measured -and $new.Kept.Count -gt 0) {
 # The candidate is the window's CLOSE ($untilUtc), not its open instant
 # (#1446): on an up-to-date tick both are the same instant, and on a backlog
 # tick the watermark advances by exactly the slice that was read.
-$watermark = Get-FailoverNextSince -InvocationOk $measured -WindowStartUtc $untilUtc -PreviousSinceUtc $sinceUtc -CoherenceVerdict $coherence.Verdict
+# #1619 b: WHEN THE SLICE IS OLDER THAN THE LOG, THE WATERMARK JUMPS TO THE
+# LOG. The depth-0 answer above carries the retained log's first line, and
+# only it does (Test-DockerLogsEmptySlice). The decision is the module's
+# (Get-FailoverRetainedLogJump, behind the holds), the range that no read
+# could ever have reached is written in the record, and the next tick reads
+# the log from its own beginning instead of walking up to it for a day.
+$retainedStartUtc = ''
+try { if ($coherence.ContainsKey('RetainedStartUtc')) { $retainedStartUtc = [string]$coherence['RetainedStartUtc'] } } catch { $retainedStartUtc = '' }
+$watermark = Get-FailoverNextSince -InvocationOk $measured -WindowStartUtc $untilUtc -PreviousSinceUtc $sinceUtc -CoherenceVerdict $coherence.Verdict -RetainedStartUtc $retainedStartUtc -RetainedStartMarginSec $RetainedStartMarginSec
+$skipFromUtc = ''
+$skipToUtc = ''
+if ($watermark.Reason -eq 'retained-log-start') {
+    $skipFromUtc = [string]$watermark.SkippedFromUtc
+    $skipToUtc = [string]$watermark.SkippedToUtc
+}
+$jumpNote = ''
+$skipNote = ''
+if (-not [string]::IsNullOrWhiteSpace($skipToUtc)) {
+    $skipNote = ' skipped={0}..{1}' -f $skipFromUtc, $skipToUtc
+    $jumpNote = ' watermark=retained-log-start' + $skipNote
+}
 
 $record = [PSCustomObject]@{
     AtUtc            = $tickStart.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $Invariant)
@@ -621,6 +729,20 @@ $record = [PSCustomObject]@{
     SliceMinutes     = $currentSlice
     NextSliceMinutes = $nextSlice.SliceMinutes
     NextSliceReason  = $nextSlice.Reason
+    # #1619 a: the I/O priority the KERNEL read back for this process at
+    # start, the one it started from, and the refusal when the raise was not
+    # honoured ('' when it was, and when -IoPriority -1 skipped it). -1 =
+    # not read. Days later, a run of IoPriority = 1 says the raise stopped
+    # working, and every LogsReadSec beside it is a low-priority number.
+    IoPriority       = $ioResult.After
+    IoPriorityBefore = $ioResult.Before
+    IoPriorityWarning = $ioResult.Warning
+    # #1619 b: why the watermark moved as it did, and - for a jump to the
+    # retained log's start - the range no read could ever have reached (''
+    # otherwise). CoherenceReason beside it says where the log begins.
+    WatermarkReason  = $watermark.Reason
+    SkippedFromUtc   = $skipFromUtc
+    SkippedToUtc     = $skipToUtc
     LogsReadSec      = [Math]::Round($logsReadSec, 1)
     LinesSeen        = $pool.Count
     FailoverLines    = $failover.Count
@@ -664,7 +786,7 @@ if ($healthSkipped) {
 } else {
     $newState | Add-Member NoteProperty InstanceId "$instanceId" -Force
 }
-Write-Output (Format-CollectorStepLine -Step 'state-write' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('measured={0} watermark={1}' -f $measured, $watermark.Reason))
+Write-Output (Format-CollectorStepLine -Step 'state-write' -ElapsedSec (Get-CollectorElapsedSec) -Detail (('measured={0} watermark={1}' -f $measured, $watermark.Reason) + $skipNote))
 Write-CollectorState -State $newState
 
 # Rotation, same discipline as docker-events (size-based, newest N kept,
@@ -695,8 +817,8 @@ if (Test-Path -LiteralPath $LogPath) {
 }
 
 if ($measured) {
-    Write-Output ("[failover-events] ok since={0}({1}) lines={2} failover={3} dropped={4} written={5} skipped={6} instance={7} changed={8} coherence={9} -> next={10} t={11}s budget-exhausted={12} slice={13}m->{14}m read={15}s" -f `
-        $sinceUtc, $sinceSource, $pool.Count, $failover.Count, $sel.Dropped, $written, @($new.Skipped).Count, ("$instanceId").Substring(0, [Math]::Min(8, ("$instanceId").Length)), $instanceChanged, $coherence.Verdict, $watermark.SinceUtc, (Get-CollectorElapsedSec).ToString('0.0', $Invariant), $budgetExhausted, $currentSlice, $nextSlice.SliceMinutes, $logsReadText)
+    Write-Output ("[failover-events] ok since={0}({1}) lines={2} failover={3} dropped={4} written={5} skipped={6} instance={7} changed={8} coherence={9} -> next={10} t={11}s budget-exhausted={12} slice={13}m->{14}m read={15}s{16}" -f `
+        $sinceUtc, $sinceSource, $pool.Count, $failover.Count, $sel.Dropped, $written, @($new.Skipped).Count, ("$instanceId").Substring(0, [Math]::Min(8, ("$instanceId").Length)), $instanceChanged, $coherence.Verdict, $watermark.SinceUtc, (Get-CollectorElapsedSec).ToString('0.0', $Invariant), $budgetExhausted, $currentSlice, $nextSlice.SliceMinutes, $logsReadText, $jumpNote)
     exit 0
 }
 # A failed invocation OR an incoherent window is NOT a measurement: the

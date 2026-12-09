@@ -38,6 +38,26 @@ BeforeAll {
     $script:BodyPreview   = '2026-10-05T19:20:33.000000000Z [msg:0] "…user asks about D:\dev\claudish routing…"'
     $script:AuthLooking   = '2026-10-05T19:20:34.000000000Z authorization: Bearer sk-ant-api03-EXAMPLENOTAREALKEY0000000000000000'
     $script:DockerOwnErr  = 'Error response from daemon: No such container: claudish-proxy'
+
+    # #1619 a: the suite's OWN reading of a process's I/O priority - a second
+    # P/Invoke, sharing no code with the module under test (the verifier is
+    # not the producer). The module pins compare against it; the end-to-end
+    # pins use it to start the collector at I/O Low, the state the scheduled
+    # task gives it. C# 5: the 5.1 lane compiles this with the Framework
+    # compiler.
+    if (-not ('FeIoOracle' -as [type])) {
+        Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class FeIoOracle {
+    [DllImport("kernel32.dll")] private static extern IntPtr GetCurrentProcess();
+    [DllImport("ntdll.dll")] private static extern int NtQueryInformationProcess(IntPtr h, int cls, out int info, int len, out int retLen);
+    [DllImport("ntdll.dll")] private static extern int NtSetInformationProcess(IntPtr h, int cls, ref int info, int len);
+    public static int Get() { int v; int rl; int s = NtQueryInformationProcess(GetCurrentProcess(), 0x21, out v, 4, out rl); if (s != 0) { throw new InvalidOperationException("NtQueryInformationProcess refused 0x" + s.ToString("X8")); } return v; }
+    public static int Set(int priority) { return NtSetInformationProcess(GetCurrentProcess(), 0x21, ref priority, 4); }
+}
+'@
+    }
 }
 
 Describe 'ConvertFrom-DockerLogLine' {
@@ -174,6 +194,191 @@ Describe 'Get-FailoverNextSince (watermark)' {
             $w.SinceUtc | Should -Be '2026-10-05T19:30:00.000Z'
             $w.Reason | Should -Be 'window-start'
         }
+    }
+
+    It '#1619 b: a MEASURED quiet slice whose close lies before the retained log''s first line JUMPS the watermark to the log''s start less the margin, under its own reason, and names the range that was never readable' {
+        # The hub, 09/12 11:44Z: a watermark 25 h behind a log one hour old.
+        # A tick moves it 30 minutes while 15 minutes of new log arrive, so
+        # the lag closes at a net 15 minutes per tick: about 100 ticks (25 h)
+        # before the collector would have read the live log's first line -
+        # and a second recreate inside that time would have taken the new log
+        # unread.
+        $w = Get-FailoverNextSince -InvocationOk $true -WindowStartUtc '2026-12-08T11:14:00.000Z' -PreviousSinceUtc '2026-12-08T10:44:00.000Z' -CoherenceVerdict 'coherent-silent' -RetainedStartUtc '2026-12-09T10:44:00.000Z'
+        $w.SinceUtc | Should -Be '2026-12-09T10:43:00.000Z'
+        $w.Reason | Should -Be 'retained-log-start'
+        $w.SkippedFromUtc | Should -Be '2026-12-08T11:14:00.000Z'
+        $w.SkippedToUtc | Should -Be '2026-12-09T10:44:00.000Z'
+        # the margin is the caller's
+        $w = Get-FailoverNextSince -InvocationOk $true -WindowStartUtc '2026-12-08T11:14:00.000Z' -PreviousSinceUtc '2026-12-08T10:44:00.000Z' -CoherenceVerdict 'coherent-silent' -RetainedStartUtc '2026-12-09T10:44:00.000Z' -RetainedStartMarginSec 300
+        $w.SinceUtc | Should -Be '2026-12-09T10:39:00.000Z'
+        $w.Reason | Should -Be 'retained-log-start'
+    }
+
+    It '#1619 b: the holds come FIRST - a stale segment or a tick not measured never jumps, whatever it is told about the log' {
+        $w = Get-FailoverNextSince -InvocationOk $false -WindowStartUtc '2026-12-08T11:14:00.000Z' -PreviousSinceUtc '2026-12-08T10:44:00.000Z' -CoherenceVerdict 'untested' -RetainedStartUtc '2026-12-09T10:44:00.000Z'
+        $w.SinceUtc | Should -Be '2026-12-08T10:44:00.000Z'
+        $w.Reason | Should -Be 'held-not-measured'
+        ($w.Keys -contains 'SkippedToUtc') | Should -Be $false
+        $w = Get-FailoverNextSince -InvocationOk $true -WindowStartUtc '2026-12-08T11:14:00.000Z' -PreviousSinceUtc '2026-12-08T10:44:00.000Z' -CoherenceVerdict 'stale' -RetainedStartUtc '2026-12-09T10:44:00.000Z'
+        $w.SinceUtc | Should -Be '2026-12-08T10:44:00.000Z'
+        $w.Reason | Should -Be 'held-since-served-stale-segment'
+    }
+
+    It '#1619 b: a log that COVERS the slice, or no word of where it begins, keeps the ordinary answer - the close, and no skipped range' {
+        $w = Get-FailoverNextSince -InvocationOk $true -WindowStartUtc '2026-12-08T11:14:00.000Z' -PreviousSinceUtc '2026-12-08T10:44:00.000Z' -CoherenceVerdict 'coherent-silent' -RetainedStartUtc '2026-12-08T11:00:00.000Z'
+        $w.SinceUtc | Should -Be '2026-12-08T11:14:00.000Z'
+        $w.Reason | Should -Be 'window-start'
+        ($w.Keys -contains 'SkippedToUtc') | Should -Be $false
+        $w = Get-FailoverNextSince -InvocationOk $true -WindowStartUtc '2026-12-08T11:14:00.000Z' -PreviousSinceUtc '2026-12-08T10:44:00.000Z' -CoherenceVerdict 'coherent-silent'
+        $w.SinceUtc | Should -Be '2026-12-08T11:14:00.000Z'
+        $w.Reason | Should -Be 'window-start'
+    }
+}
+
+Describe 'Get-FailoverRetainedLogJump (#1619 b — a slice older than the retained log jumps the watermark to the log)' {
+    # Pure decision, sitting behind the holds of Get-FailoverNextSince. The
+    # numbers are the hub's own of 09/12 11:44Z: a watermark 25 h behind a
+    # log one hour old.
+    BeforeAll {
+        $script:OldClose = '2026-12-08T11:14:00.000Z'      # the close of the slice read: watermark + one 30 min slice
+        $script:OldPrev = '2026-12-08T10:44:00.000Z'       # the watermark
+        $script:LogStart = '2026-12-09T10:44:00.000Z'      # the recreated container's first line
+    }
+
+    It 'JUMPS: the retained log starts AFTER the close => the log''s start less the margin, under its own reason, with the range that was never readable' {
+        $j = Get-FailoverRetainedLogJump -CloseUtc $script:OldClose -RetainedStartUtc $script:LogStart -PreviousSinceUtc $script:OldPrev -CoherenceVerdict 'coherent-silent'
+        $j | Should -Not -BeNullOrEmpty
+        $j.SinceUtc | Should -Be '2026-12-09T10:43:00.000Z'
+        $j.Reason | Should -Be 'retained-log-start'
+        $j.RetainedStartUtc | Should -Be $script:LogStart
+        $j.SkippedFromUtc | Should -Be $script:OldClose
+        $j.SkippedToUtc | Should -Be $script:LogStart
+    }
+
+    It 'the margin is -MarginSec seconds BEFORE the first line (0 lands on it; the default is 60), never past it' {
+        (Get-FailoverRetainedLogJump -CloseUtc $script:OldClose -RetainedStartUtc $script:LogStart -CoherenceVerdict 'coherent-silent' -MarginSec 300).SinceUtc | Should -Be '2026-12-09T10:39:00.000Z'
+        (Get-FailoverRetainedLogJump -CloseUtc $script:OldClose -RetainedStartUtc $script:LogStart -CoherenceVerdict 'coherent-silent' -MarginSec 0).SinceUtc | Should -Be $script:LogStart
+        (Get-FailoverRetainedLogJump -CloseUtc $script:OldClose -RetainedStartUtc $script:LogStart -CoherenceVerdict 'coherent-silent' -MarginSec -60).SinceUtc | Should -Be '2026-12-09T10:43:00.000Z'
+    }
+
+    It 'NEVER jumps on a verdict that is not the depth-0 quiet one: stale, untested, coherent - and not on the default, which is untested' {
+        foreach ($v in @('stale', 'untested', 'coherent')) {
+            $j = Get-FailoverRetainedLogJump -CloseUtc $script:OldClose -RetainedStartUtc $script:LogStart -PreviousSinceUtc $script:OldPrev -CoherenceVerdict $v
+            $j | Should -BeNullOrEmpty -Because ('the verdict {0} did not prove a quiet slice' -f $v)
+        }
+        (Get-FailoverRetainedLogJump -CloseUtc $script:OldClose -RetainedStartUtc $script:LogStart -PreviousSinceUtc $script:OldPrev) | Should -BeNullOrEmpty
+    }
+
+    It 'NEVER jumps when the log COVERS the slice: a start at-or-before the close is a genuinely quiet slice (the boundary is on the covered side)' {
+        (Get-FailoverRetainedLogJump -CloseUtc $script:OldClose -RetainedStartUtc $script:OldClose -CoherenceVerdict 'coherent-silent') | Should -BeNullOrEmpty
+        (Get-FailoverRetainedLogJump -CloseUtc $script:OldClose -RetainedStartUtc '2026-12-08T11:13:59.999Z' -CoherenceVerdict 'coherent-silent') | Should -BeNullOrEmpty
+    }
+
+    It 'NEVER jumps on an unknown or unparseable start or close' {
+        (Get-FailoverRetainedLogJump -CloseUtc $script:OldClose -RetainedStartUtc '' -CoherenceVerdict 'coherent-silent') | Should -BeNullOrEmpty
+        (Get-FailoverRetainedLogJump -CloseUtc '' -RetainedStartUtc $script:LogStart -CoherenceVerdict 'coherent-silent') | Should -BeNullOrEmpty
+        (Get-FailoverRetainedLogJump -CloseUtc $script:OldClose -RetainedStartUtc 'not-a-date' -CoherenceVerdict 'coherent-silent') | Should -BeNullOrEmpty
+        (Get-FailoverRetainedLogJump -CloseUtc 'garbage' -RetainedStartUtc $script:LogStart -CoherenceVerdict 'coherent-silent') | Should -BeNullOrEmpty
+    }
+
+    It 'NEVER BACKWARDS, by clamping: a previous watermark inside the margin is kept, and the answer never lands past the log''s first line' {
+        # 20 s before the first line: the 60 s margin would land before the watermark
+        $j = Get-FailoverRetainedLogJump -CloseUtc $script:OldClose -RetainedStartUtc $script:LogStart -PreviousSinceUtc '2026-12-09T10:43:40.000Z' -CoherenceVerdict 'coherent-silent'
+        $j.SinceUtc | Should -Be '2026-12-09T10:43:40.000Z'
+        $j.Reason | Should -Be 'retained-log-start'
+        $j.SkippedToUtc | Should -Be $script:LogStart
+        # a previous watermark that does not parse does not block the jump
+        (Get-FailoverRetainedLogJump -CloseUtc $script:OldClose -RetainedStartUtc $script:LogStart -PreviousSinceUtc 'garbage' -CoherenceVerdict 'coherent-silent').SinceUtc | Should -Be '2026-12-09T10:43:00.000Z'
+        # a previous watermark at-or-past the first line cannot come from the
+        # collector (it is the slice's own --since); should it, the answer
+        # still opens BEFORE the first line - no existing line is skipped
+        (Get-FailoverRetainedLogJump -CloseUtc $script:OldClose -RetainedStartUtc $script:LogStart -PreviousSinceUtc $script:LogStart -CoherenceVerdict 'coherent-silent').SinceUtc | Should -Be '2026-12-09T10:43:00.000Z'
+        (Get-FailoverRetainedLogJump -CloseUtc $script:OldClose -RetainedStartUtc $script:LogStart -PreviousSinceUtc '2026-12-09T10:45:00.000Z' -CoherenceVerdict 'coherent-silent').SinceUtc | Should -Be '2026-12-09T10:43:00.000Z'
+    }
+}
+
+Describe 'process I/O priority (#1619 a — the collector raises its OWN, and the answer is what the kernel reads back)' {
+    # Measured on the hub, 09/12 13:45Z: one and the same `docker logs` read
+    # took 0.6 s interactively, 10.4 s at I/O priority Low, and 56 to 62 s
+    # under the scheduled task - which starts its process at Low (priority
+    # 7), and `docker.exe` inherits it. Raising needs no privilege: Low ->
+    # Normal answers 0x00000000 under an account that is not an
+    # administrator, High is refused 0xC0000061 (measured on po-2026, both
+    # interpreters). The verifier is FeIoOracle (the file's BeforeAll): it
+    # shares no code with the module.
+
+    It 'Get-ClaudishProcessIoPriority answers what the kernel holds for THIS process - 0..3, the oracle''s own reading' {
+        (Test-ClaudishIoPriorityNative) | Should -Be $true
+        (Test-ClaudishIoPriorityNative) | Should -Be $true
+        $v = Get-ClaudishProcessIoPriority
+        $v | Should -BeIn 0, 1, 2, 3
+        $v | Should -Be ([FeIoOracle]::Get())
+    }
+
+    It 'to Normal: the kernel holds the new value (read by the ORACLE), and the answer carries before and after as the kernel had them' {
+        $before = [FeIoOracle]::Get()
+        $r = Set-ClaudishProcessIoPriority -Priority 2
+        $r | Should -Not -BeNullOrEmpty
+        $r.Ok | Should -Be $true
+        $r.Requested | Should -Be 2
+        $r.Before | Should -Be $before
+        $r.After | Should -Be 2
+        $r.Reason | Should -Be 'set and read back'
+        [FeIoOracle]::Get() | Should -Be 2
+    }
+
+    It 'from LOW - lowered by the oracle, so the starting point is measured: before=1 after=2, and a child of this process would inherit 2' {
+        # High cannot be given back by this test (it needs a privilege), so
+        # the starting point is Normalised first when some parent left 3.
+        $cur = [FeIoOracle]::Get()
+        if ($cur -eq 3) { [void][FeIoOracle]::Set(2); $cur = 2 }
+        [FeIoOracle]::Set(1) | Should -Be 0
+        try {
+            [FeIoOracle]::Get() | Should -Be 1
+            $r = Set-ClaudishProcessIoPriority -Priority 2
+            $r.Ok | Should -Be $true
+            $r.Before | Should -Be 1
+            $r.After | Should -Be 2
+            $r.Status | Should -Be 0
+            # THE measurement: the oracle, not the module, reads the kernel
+            [FeIoOracle]::Get() | Should -Be 2
+        } finally {
+            [void][FeIoOracle]::Set($cur)
+        }
+        [FeIoOracle]::Get() | Should -Be $cur
+    }
+
+    It 'Lowering is allowed too (VeryLow 0, Low 1): the answer follows the kernel' {
+        foreach ($p in @(0, 1, 2)) {
+            $r = Set-ClaudishProcessIoPriority -Priority $p
+            $r.Ok | Should -Be $true
+            [FeIoOracle]::Get() | Should -Be $p
+        }
+    }
+
+    It 'High is never CLAIMED: either the kernel holds 3 afterwards, or Ok is $false with the refusal and the unchanged value - and nothing throws' {
+        { Set-ClaudishProcessIoPriority -Priority 3 } | Should -Not -Throw
+        $r = Set-ClaudishProcessIoPriority -Priority 3
+        if ($r.Ok) {
+            [FeIoOracle]::Get() | Should -Be 3
+        } else {
+            # measured on po-2026, 09/12, under an account that is not an
+            # administrator: 0xC0000061 STATUS_PRIVILEGE_NOT_HELD
+            $r.After | Should -Be ([FeIoOracle]::Get())
+            $r.Reason | Should -Match 'refused 0x[0-9A-F]{8}'
+        }
+        # back to Normal whatever happened (lowering needs no privilege)
+        [void][FeIoOracle]::Set(2)
+    }
+
+    It 'the native calls are about THIS process alone: the pseudo-handle of the calling process, never a handle to another one' {
+        $src = Get-Content -LiteralPath $script:ModulePath -Raw
+        $i = $src.IndexOf('namespace Claudish')
+        $i | Should -BeGreaterOrEqual 0
+        $native = $src.Substring($i, [Math]::Min(2500, $src.Length - $i))
+        $native | Should -Match 'NtSetInformationProcess\(GetCurrentProcess\(\)'
+        $native | Should -Match 'NtQueryInformationProcess\(GetCurrentProcess\(\)'
+        $native | Should -Not -Match 'OpenProcess|Pid|ProcessId'
     }
 }
 
@@ -489,6 +694,29 @@ Describe 'Test-DockerLogsEmptySlice (an empty closed slice adjudicated through t
         $c = Test-DockerLogsEmptySlice -TailOldest $oldest -SliceProbe $null -SinceUtc $script:SliceSince -UntilUtc $script:SliceUntil
         $c.Verdict | Should -Be 'coherent-silent'
         $c.Depth | Should -Be 0
+        $c.Reason | Should -Match 'retained log starts at 2026-10-05T19:50:00\.000000000Z, after --until 2026-10-05T19:45:00\.000Z'
+    }
+
+    It '#1619 b: WHERE the log begins is said by the depth-0 quiet answer ALONE, at millisecond width - no rung, no stale, no untested verdict carries it' {
+        $quiet = @{ Exited = $true; Code = 0; Lines = @(); ErrorText = '' }
+        $stale = @{ Exited = $true; Code = 0; Lines = @($script:SliceArmed); ErrorText = '' }
+        $wholeAfter = @{ Ok = $true; FirstTs = '2026-10-05T19:50:00.000000000Z'; Depth = 0; Reason = 'first line' }
+        (Test-DockerLogsEmptySlice -TailOldest $wholeAfter -SliceProbe $null -SinceUtc $script:SliceSince -UntilUtc $script:SliceUntil)['RetainedStartUtc'] | Should -Be '2026-10-05T19:50:00.000Z'
+        # every other answer: no such key. A depth that does not reach the
+        # close knows nothing about where the log begins, and a verdict that
+        # is not a measurement has no business moving anything.
+        $others = @(
+            @{ Name = 'a rung that does not reach the close'; Oldest = @{ Ok = $true; FirstTs = '2026-10-05T19:46:00.000000000Z'; Depth = 100; Reason = 'first line' }; Slice = $quiet }
+            @{ Name = 'a rung that covers a quiet slice'; Oldest = @{ Ok = $true; FirstTs = '2026-10-05T19:44:10.000000000Z'; Depth = 100; Reason = 'first line' }; Slice = $quiet }
+            @{ Name = 'a rung that covers a stale slice'; Oldest = @{ Ok = $true; FirstTs = '2026-10-05T19:44:10.000000000Z'; Depth = 100; Reason = 'first line' }; Slice = $stale }
+            @{ Name = 'the whole log, deeper than the ladder'; Oldest = @{ Ok = $true; FirstTs = '2026-10-05T19:00:00.000000000Z'; Depth = 0; Reason = 'first line' }; Slice = $null }
+            @{ Name = 'the whole log, a probe that gave no answer'; Oldest = @{ Ok = $false; FirstTs = ''; Depth = 0; Reason = 'no stamped line before the 3s bound' }; Slice = $null }
+            @{ Name = 'the whole log, absent'; Oldest = $null; Slice = $null }
+        )
+        foreach ($o in $others) {
+            $c = Test-DockerLogsEmptySlice -TailOldest $o.Oldest -SliceProbe $o.Slice -SinceUtc $script:SliceSince -UntilUtc $script:SliceUntil
+            ($c.Keys -contains 'RetainedStartUtc') | Should -Be $false -Because $o.Name
+        }
     }
 
     It 'whole retained log (depth 0): oldest line at-or-before the close and no rung covered it => untested, NOT quiet — deeper than the ladder is not an answer' {
@@ -646,7 +874,7 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
         $script:CollectorParseErrorCount = @($pe).Count
         # The two pure helpers are lifted from the collector's own text, so the
         # pins below exercise the code that runs, not a copy of it.
-        foreach ($fnName in @('Get-CollectorCallBound', 'Format-CollectorStepLine')) {
+        foreach ($fnName in @('Get-CollectorCallBound', 'Format-CollectorStepLine', 'Get-CollectorIoPriorityResult', 'Format-CollectorIoPriorityDetail')) {
             $fn = $script:CollectorAst.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $fnName }, $true)
             if ($null -eq $fn) { throw ("collector function '{0}' not found - the #1247 pins below would test nothing" -f $fnName) }
             . ([scriptblock]::Create($fn.Extent.Text))
@@ -831,13 +1059,131 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
             $onOutput | Should -Be $true
             $names += (Get-ArgumentAfter $s 'Step').Trim("'")
         }
-        foreach ($n in @('docker-logs-since', 'docker-logs-tail', 'docker-logs-tail-slice', 'docker-logs-tail-depth', 'parse', 'health', 'docker-inspect', 'state-write')) { $names | Should -Contain $n }
+        foreach ($n in @('io-priority', 'docker-logs-since', 'docker-logs-tail', 'docker-logs-tail-slice', 'docker-logs-tail-depth', 'parse', 'health', 'docker-inspect', 'state-write')) { $names | Should -Contain $n }
     }
 
     It 'the watermark only moves on a MEASURED tick: Get-FailoverNextSince takes -InvocationOk $measured (red if it goes back to $res.Ok)' {
         $c = @(Get-CollectorCommands 'Get-FailoverNextSince')
         $c.Count | Should -Be 1
         (Get-ArgumentAfter $c[0] 'InvocationOk') | Should -Be '$measured'
+    }
+
+    It '#1619 a: the I/O priority is raised ONCE, at script level, after the START line and the module import, and BEFORE the first docker read' {
+        $raise = @(Get-CollectorCommands 'Get-CollectorIoPriorityResult')
+        $raise.Count | Should -Be 1
+        (Test-InsideFunction $raise[0]) | Should -Be $false
+        (Get-ArgumentAfter $raise[0] 'Priority') | Should -Be '$IoPriority'
+        # its value is ASSIGNED - a call made inside a condition would be a
+        # decision, and #1619 makes none
+        $assignment = $raise[0].Parent
+        while ($null -ne $assignment -and $assignment -isnot [System.Management.Automation.Language.AssignmentStatementAst]) { $assignment = $assignment.Parent }
+        $assignment | Should -Not -BeNullOrEmpty
+        $assignment.Left.Extent.Text | Should -Be '$ioResult'
+        $start = @(Get-CollectorCommands 'Write-Output' | Where-Object { $_.Extent.Text -match '\[failover-events\] start ' })[0]
+        $import = @(Get-CollectorCommands 'Import-Module')[0]
+        $ioStep = @(Get-CollectorCommands 'Format-CollectorStepLine' | Where-Object { (Get-ArgumentAfter $_ 'Step') -eq "'io-priority'" })
+        $ioStep.Count | Should -Be 1
+        $firstDockerStep = @(Get-CollectorCommands 'Format-CollectorStepLine' | Where-Object { (Get-ArgumentAfter $_ 'Step') -eq "'docker-logs-since'" })[0]
+        $firstDocker = @(Get-CollectorCommands 'Invoke-DockerEventsBounded' | Sort-Object { $_.Extent.StartOffset })[0]
+        $start.Extent.StartOffset | Should -BeLessThan $import.Extent.StartOffset
+        $import.Extent.StartOffset | Should -BeLessThan $raise[0].Extent.StartOffset
+        $raise[0].Extent.StartOffset | Should -BeLessThan $ioStep[0].Extent.StartOffset
+        $ioStep[0].Extent.StartOffset | Should -BeLessThan $firstDockerStep.Extent.StartOffset
+        $firstDockerStep.Extent.StartOffset | Should -BeLessThan $firstDocker.Extent.StartOffset
+        # the native call is the module's, and this is its only site
+        $native = @(Get-CollectorCommands 'Set-ClaudishProcessIoPriority')
+        $native.Count | Should -Be 1
+        (Get-ArgumentAfter $native[0] 'Priority') | Should -Be '$Priority'
+    }
+
+    It '#1619 a: nothing ACTS on the outcome - the result feeds the step line and the tick record, and no condition, loop, throw or exit reads it' {
+        $refs = @($script:CollectorAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.VariableExpressionAst] -and $x.VariablePath.UserPath -eq 'ioResult' }, $true))
+        # the assignment, the step line's argument, three record fields
+        $refs.Count | Should -Be 5
+        $verdicts = @()
+        foreach ($r in $refs) {
+            $p = $r.Parent
+            $verdict = ''
+            while ($null -ne $p) {
+                $n = $p.GetType().Name
+                if ($n -in @('IfStatementAst', 'SwitchStatementAst', 'CatchClauseAst', 'TrapStatementAst', 'ThrowStatementAst', 'ExitStatementAst', 'WhileStatementAst', 'DoWhileStatementAst', 'DoUntilStatementAst', 'ForStatementAst', 'ForEachStatementAst', 'ReturnStatementAst')) { $verdict = 'inside a ' + $n; break }
+                if ($n -eq 'CommandAst') { $verdict = 'argument of ' + $p.GetCommandName(); break }
+                if ($n -eq 'AssignmentStatementAst') { $verdict = 'assignment'; break }
+                if ($n -eq 'HashtableAst') { $verdict = 'record field'; break }
+                $p = $p.Parent
+            }
+            $verdict | Should -Not -Be '' -Because ('$ioResult at offset {0} is used in a shape this pin does not know' -f $r.Extent.StartOffset)
+            $verdicts += $verdict
+        }
+        @($verdicts | Where-Object { $_ -eq 'assignment' }).Count | Should -Be 1
+        @($verdicts | Where-Object { $_ -eq 'argument of Format-CollectorIoPriorityDetail' }).Count | Should -Be 1
+        @($verdicts | Where-Object { $_ -eq 'record field' }).Count | Should -Be 3
+    }
+
+    It '#1619 a: the io-priority step line prints the value read BACK from the kernel - never the one asked for - and a refusal is a WARN on the same line' {
+        Format-CollectorIoPriorityDetail -Result @{ Attempted = $true; Requested = 2; Before = 1; After = 2; Ok = $true; Warning = '' } | Should -Be 'requested=2 before=1 after=2'
+        # refused (High, to a process without the privilege): asked 3, held 2
+        Format-CollectorIoPriorityDetail -Result @{ Attempted = $true; Requested = 3; Before = 2; After = 2; Ok = $false; Warning = 'NtSetInformationProcess(ProcessIoPriority) refused 0xC0000061' } | Should -Be 'WARN requested=3 before=2 after=2: NtSetInformationProcess(ProcessIoPriority) refused 0xC0000061'
+        # the kill switch, and a value out of range
+        Format-CollectorIoPriorityDetail -Result @{ Attempted = $false; Requested = -1; Before = -1; After = -1; Ok = $false; Warning = '' } | Should -Be 'skipped: -IoPriority -1 leaves the inherited priority alone'
+        Format-CollectorIoPriorityDetail -Result @{ Attempted = $false; Requested = 9; Before = -1; After = -1; Ok = $false; Warning = '-IoPriority 9 is outside 0..3: the inherited priority was left alone' } | Should -Be 'WARN -IoPriority 9 is outside 0..3: the inherited priority was left alone'
+    }
+
+    It '#1619 a: the kill switch attempts nothing, and a value out of range is a WARN, not an exception' {
+        $r = Get-CollectorIoPriorityResult -Priority -1
+        $r.Attempted | Should -Be $false
+        $r.Warning | Should -Be ''
+        $r.Ok | Should -Be $false
+        $r.Before | Should -Be -1
+        $r.After | Should -Be -1
+        $r = Get-CollectorIoPriorityResult -Priority 9
+        $r.Attempted | Should -Be $false
+        $r.Warning | Should -Match 'outside 0\.\.3'
+    }
+
+    It '#1619 a: a REFUSED raise is carried as a warning with the values read - and a setter that THROWS is swallowed: never a missed tick' {
+        # The refusal is injected here: the setter is shadowed by one that
+        # answers like the kernel does for High without the privilege. (The
+        # real refusal is taken from the kernel by the end-to-end pins.) The
+        # shadows live in child scopes, so the module's own function is the
+        # one the last block meets.
+        & {
+            function Set-ClaudishProcessIoPriority { param($Priority) return [PSCustomObject]@{ Ok = $false; Requested = $Priority; Before = 1; After = 1; Status = -1073741727; Reason = 'NtSetInformationProcess(ProcessIoPriority) refused 0xC0000061' } }
+            { Get-CollectorIoPriorityResult -Priority 2 } | Should -Not -Throw
+            $r = Get-CollectorIoPriorityResult -Priority 2
+            $r.Attempted | Should -Be $true
+            $r.Ok | Should -Be $false
+            $r.Before | Should -Be 1
+            $r.After | Should -Be 1
+            $r.Warning | Should -Be 'NtSetInformationProcess(ProcessIoPriority) refused 0xC0000061'
+            (Format-CollectorIoPriorityDetail -Result $r) | Should -Be 'WARN requested=2 before=1 after=1: NtSetInformationProcess(ProcessIoPriority) refused 0xC0000061'
+        }
+        # ... and so is one that throws
+        & {
+            function Set-ClaudishProcessIoPriority { param($Priority) throw 'the native calls blew up' }
+            { Get-CollectorIoPriorityResult -Priority 2 } | Should -Not -Throw
+            $r = Get-CollectorIoPriorityResult -Priority 2
+            $r.Attempted | Should -Be $true
+            $r.Ok | Should -Be $false
+            $r.Warning | Should -Be 'the native calls blew up'
+        }
+        # the honoured path, through the same function, against the real kernel
+        $r = Get-CollectorIoPriorityResult -Priority 2
+        $r.Attempted | Should -Be $true
+        $r.Ok | Should -Be $true
+        $r.After | Should -Be 2
+        $r.Warning | Should -Be ''
+    }
+
+    It '#1619 b: the watermark decision is TOLD where the retained log begins - the depth-0 answer''s own key; nothing is re-decided here' {
+        $c = @(Get-CollectorCommands 'Get-FailoverNextSince')
+        $c.Count | Should -Be 1
+        (Get-ArgumentAfter $c[0] 'RetainedStartUtc') | Should -Be '$retainedStartUtc'
+        (Get-ArgumentAfter $c[0] 'RetainedStartMarginSec') | Should -Be '$RetainedStartMarginSec'
+        @(Get-CollectorCommands 'Get-FailoverRetainedLogJump').Count | Should -Be 0
+        # nor is the I/O priority read or compiled by the collector itself
+        @(Get-CollectorCommands 'Test-ClaudishIoPriorityNative').Count | Should -Be 0
+        @(Get-CollectorCommands 'Get-ClaudishProcessIoPriority').Count | Should -Be 0
     }
 
     Context 'end to end: the collector launched the way the drain launches it, against a docker shim' {
@@ -882,6 +1228,11 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
             #                    the depth probe `--tail K` (#1454)
             #   whole_out.txt / whole_err.txt / whole_hang.flag
             #                    the whole retained log `logs <c> --timestamps`
+            #   ioprio.flag + ioprio.ps1 => ioprio.txt   (#1619 a) present =
+            #                    every docker call first launches a
+            #                    powershell.exe of its own - a DESCENDANT of
+            #                    the collector - which prints the I/O priority
+            #                    it inherited, `io=<0..3> ps=<5|7>`
             # A depth of 100000000 answers the same way as any other: the
             # shim has no log to position in, the files say what docker
             # "holds" at each rung.
@@ -889,6 +1240,7 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
             # expands before `set /p` runs (same trap as the drain suite's shim).
             $shim = @'
 @echo off
+if exist "%FE_SHIM_DIR%\ioprio.flag" powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%FE_SHIM_DIR%\ioprio.ps1" >>"%FE_SHIM_DIR%\ioprio.txt" 2>&1
 if "%1"=="logs" goto :logs
 if "%1"=="inspect" goto :inspect
 exit /b 0
@@ -978,7 +1330,7 @@ exit /b 0
                 return [PSCustomObject]@{ Since = $since; StateText = $state }
             }
 
-            function Start-FeCollector([string]$Tag, [int]$BudgetSec = 0, [string]$HealthUrl = 'http://127.0.0.1:1/health', [int]$DockerTimeoutSec = 0) {
+            function Start-FeCollector([string]$Tag, [int]$BudgetSec = 0, [string]$HealthUrl = 'http://127.0.0.1:1/health', [int]$DockerTimeoutSec = 0, [int]$IoPriority = -99) {
                 $out = Join-Path $script:FeScratch ('fe-{0}.out.log' -f $Tag)
                 $err = Join-Path $script:FeScratch ('fe-{0}.err.log' -f $Tag)
                 [void]$script:FeLaunched.Add($out)
@@ -992,6 +1344,9 @@ exit /b 0
                     '-HealthUrl', $HealthUrl)
                 if ($BudgetSec -gt 0) { $a += @('-BudgetSec', "$BudgetSec") }
                 if ($DockerTimeoutSec -gt 0) { $a += @('-DockerTimeoutSec', "$DockerTimeoutSec") }
+                # -99 = "not passed": 0 (VeryLow) and -1 (the kill switch) are
+                # real values of the collector's parameter (#1619 a).
+                if ($IoPriority -ne -99) { $a += @('-IoPriority', "$IoPriority") }
                 $argLine = (@($a | ForEach-Object { '"' + $_ + '"' })) -join ' '
                 $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -WindowStyle Hidden `
                     -WorkingDirectory $script:ScriptsRoot -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
@@ -1055,6 +1410,26 @@ exit /b 0
                 return $now
             }
 
+            function Enable-FeIoDescendantProbe {
+                # #1619 a. While ioprio.flag exists, every docker call of the
+                # shim first launches a powershell.exe of its own - a
+                # DESCENDANT of the collector - that prints the I/O priority
+                # it inherited. Its P/Invoke is the suite's own: it shares no
+                # code with the module under test. Read the answers with
+                # Read-FeIoDescendantReadings.
+                $probe = @'
+$src = 'using System; using System.Runtime.InteropServices; public static class FeIoDescendant { [DllImport("kernel32.dll")] private static extern IntPtr GetCurrentProcess(); [DllImport("ntdll.dll")] private static extern int NtQueryInformationProcess(IntPtr h, int cls, out int info, int len, out int retLen); public static int Io() { int v; int rl; int s = NtQueryInformationProcess(GetCurrentProcess(), 0x21, out v, 4, out rl); if (s != 0) { return -1; } return v; } }'
+Add-Type -TypeDefinition $src
+Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersion.Major)
+'@
+                [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'ioprio.ps1'), ($probe -replace "`r?`n", "`r`n"), (New-Object System.Text.ASCIIEncoding))
+                [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'ioprio.flag'), 'x')
+            }
+            function Read-FeIoDescendantReadings {
+                $text = Read-FeShared (Join-Path $script:FeShimDir 'ioprio.txt')
+                return ,@($text -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            }
+
             # The child's output file may still be held by the shim's orphaned
             # `ping` (handles are inherited): read it with full sharing.
             function Read-FeShared([string]$Path) {
@@ -1104,12 +1479,24 @@ exit /b 0
             $out | Should -Match '\[failover-events\] ok since=.* t=\d+\.\ds budget-exhausted=False'
             $out.IndexOf('[failover-events] start') | Should -BeLessThan $out.IndexOf('step docker-logs-since')
             $out.IndexOf('step state-write') | Should -BeLessThan $out.IndexOf('[failover-events] ok ')
+            # #1619 a: the first step of the tick says the I/O priority as the
+            # kernel read it back (this child inherits the test's own), and
+            # the tick record carries it
+            $out | Should -Match '\[failover-events\] step io-priority t=\d+\.\ds requested=2 before=\d after=2'
+            $out.IndexOf('[failover-events] start') | Should -BeLessThan $out.IndexOf('step io-priority')
+            $out.IndexOf('step io-priority') | Should -BeLessThan $out.IndexOf('step docker-logs-since')
             $st = (Read-FeShared (Join-Path $script:FeHome 'failover-events-state.json')) | ConvertFrom-Json
             $st.WatermarkReason | Should -Be 'window-start'
             (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -BeGreaterThan (ConvertTo-DockerSinceInstant $fx.Since)
             $st.Last.BudgetSec | Should -Be 100
             $st.Last.BudgetExhausted | Should -Be $false
             ([double]$st.Last.ElapsedSec) | Should -BeGreaterThan 0
+            # #1619: and the tick record carries what the step line said
+            $st.Last.IoPriority | Should -Be 2
+            $st.Last.IoPriorityWarning | Should -Be ''
+            $st.Last.WatermarkReason | Should -Be 'window-start'
+            $st.Last.SkippedFromUtc | Should -Be ''
+            $st.Last.SkippedToUtc | Should -Be ''
             (Read-FeShared (Join-Path $script:FeHome 'failover-events.log')) | Should -Match '\[Failover\] ARMED bucket test'
         }
 
@@ -1583,7 +1970,7 @@ exit /b 0
             $st.Last.TailDepth | Should -Be 100
         }
 
-        It '#1454: a watermark older than a RECREATED container''s first line — no rung reaches the close, the whole retained log starts after it => quiet, the empty slices advance' {
+        It '#1619 b: a watermark older than a RECREATED container''s first line — no rung reaches the close, the whole retained log starts after it => quiet, and the watermark JUMPS to the log instead of walking up to it slice by slice' {
             $inv = [System.Globalization.CultureInfo]::InvariantCulture
             $now = Initialize-FeBacklogFixture -BacklogMinutes 90 -SliceLines @()
             # the new container's log starts five minutes ago: at every depth,
@@ -1607,10 +1994,168 @@ exit /b 0
             $wholeArgv | Should -Be 'logs claudish-proxy --timestamps'
 
             $st = Read-FeState
-            $st.WatermarkReason | Should -Be 'window-start'
-            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant ($now.AddMinutes(-60).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)))
+            # NOT the close of the slice read (90 - 30 = 60 min back): the
+            # log's first line less the 60 s default margin, five minutes
+            # back less one. Before #1619 the watermark moved 30 min per
+            # tick over a range in which nothing could exist - a net 15 min
+            # per tick, about 100 ticks (25 h) on the hub.
+            $st.WatermarkReason | Should -Be 'retained-log-start'
+            $expected = $now.AddMinutes(-5).AddSeconds(-60).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $expected)
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Not -Be (ConvertTo-DockerSinceInstant ($now.AddMinutes(-60).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)))
+            $st.Last.Ok | Should -Be $true
             $st.Last.TailDepth | Should -Be 0
             $st.Last.CoherenceReason | Should -Match 'retained log starts at'
+            # the record names the range no read could ever have reached:
+            # from the close of the slice just read to the log's first line
+            $st.Last.WatermarkReason | Should -Be 'retained-log-start'
+            $st.Last.SkippedFromUtc | Should -Be $st.Last.UntilUtc
+            (ConvertTo-DockerSinceInstant $st.Last.SkippedFromUtc) | Should -Be (ConvertTo-DockerSinceInstant ($now.AddMinutes(-60).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)))
+            (ConvertTo-DockerSinceInstant $st.Last.SkippedToUtc) | Should -Be (ConvertTo-DockerSinceInstant ($now.AddMinutes(-5).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)))
+            # ... and says it on both lines, for the one who reads only the
+            # log. The record's instants come back from JSON as [datetime]:
+            # render them the collector's own way, never through the culture.
+            $skipNote = 'watermark=retained-log-start skipped={0}..{1}' -f (ConvertTo-DockerSinceInstant $st.Last.SkippedFromUtc), (ConvertTo-DockerSinceInstant $st.Last.SkippedToUtc)
+            $out | Should -Match ('\[failover-events\] ok since=.* coherence=coherent-silent .*read=[\d.]+s ' + [regex]::Escape($skipNote) + '\r?\n')
+            $out | Should -Match ('step state-write t=[\d.]+s measured=True ' + [regex]::Escape($skipNote) + '\r?\n')
+        }
+
+        It '#1619 b: the tick AFTER the jump opens on the log''s beginning - an ordinary window, no second jump' {
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $now = Initialize-FeBacklogFixture -BacklogMinutes 90 -SliceLines @()
+            Write-FeShimLines 'depth_out.txt' @((Get-FeStamp ($now.AddMinutes(-5))) + ' [Request] pid=1 reqN=1 model=x')
+            Write-FeShimLines 'whole_out.txt' @((Get-FeStamp ($now.AddMinutes(-5))) + ' [claudish] proxy listening')
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'argv.txt'), '')
+
+            $run1 = Start-FeCollector -Tag 'jump-1'
+            $run1.Process.WaitForExit(60000) | Should -Be $true
+            $run1.Process.ExitCode | Should -Be 0
+            $st1 = Read-FeState
+            $st1.WatermarkReason | Should -Be 'retained-log-start'
+            $jumped = (ConvertTo-DockerSinceInstant $st1.SinceUtc)
+            $jumped | Should -Be (ConvertTo-DockerSinceInstant ($now.AddMinutes(-5).AddSeconds(-60).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)))
+
+            # the log now holds a line INSIDE the next window, past its first line
+            $t1 = (Get-Date).ToUniversalTime()
+            Write-FeShimLines 'since_out.txt' @((Get-FeStamp ($t1.AddMinutes(-2))) + ' [Request] pid=1 reqN=3 model=x')
+            Write-FeShimLines 'tail_out.txt' @((Get-FeStamp ($t1.AddMinutes(-1))) + ' [Request] pid=1 reqN=4 model=x')
+            $run2 = Start-FeCollector -Tag 'jump-2'
+            $run2.Process.WaitForExit(60000) | Should -Be $true
+            $run2.Process.ExitCode | Should -Be 0
+            $out2 = Read-FeShared $run2.Out
+            $out2 | Should -Match '\[failover-events\] ok since='
+            # what docker was ASKED, both ticks: the 90-minute-old watermark,
+            # then the jump's landing point
+            $argv = @((Read-FeShared (Join-Path $script:FeShimDir 'argv.txt')) -split "`r?`n" | Where-Object { $_ })
+            $argv.Count | Should -Be 2
+            $argv[0] | Should -Match ('^logs claudish-proxy --since {0} ' -f [regex]::Escape((ConvertTo-DockerSinceInstant ($now.AddMinutes(-90).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)))))
+            $argv[1] | Should -Match ('^logs claudish-proxy --since {0} --until .+ --timestamps$' -f [regex]::Escape($jumped))
+            $st2 = Read-FeState
+            $st2.WatermarkReason | Should -Be 'window-start'
+            $st2.Last.SinceUtc | Should -Be $st1.SinceUtc
+            $st2.Last.Coherence | Should -Be 'coherent'
+            $st2.Last.SkippedFromUtc | Should -Be ''
+            $st2.Last.SkippedToUtc | Should -Be ''
+            $out2 | Should -Not -Match 'retained-log-start'
+        }
+
+        It '#1619 a KILLING PIN: started at I/O Low - the state the scheduled task gives, reproduced from this test process - the collector raises ITSELF to Normal before the first docker read: before=1 after=2 on its step line, and a process it spawns AFTER that inherits 2' {
+            $fx = Initialize-FeFixture -Mode 'ok'
+            Enable-FeIoDescendantProbe
+            $orig = [FeIoOracle]::Get()
+            $run = $null
+            try {
+                # A child inherits its parent's I/O priority at creation. The
+                # collector is created while THIS process is at Low - lowered
+                # through the suite's own call, so the starting point is a
+                # measurement, not an assumption.
+                [FeIoOracle]::Set(1) | Should -Be 0
+                [FeIoOracle]::Get() | Should -Be 1
+                $run = Start-FeCollector -Tag 'io-low'
+            } finally {
+                [void][FeIoOracle]::Set($orig)
+            }
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            [FeIoOracle]::Get() | Should -Be $orig
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            $out | Should -Match '\[failover-events\] step io-priority t=\d+\.\ds requested=2 before=1 after=2'
+            $out.IndexOf('[failover-events] start') | Should -BeLessThan $out.IndexOf('step io-priority')
+            $out.IndexOf('step io-priority') | Should -BeLessThan $out.IndexOf('step docker-logs-since')
+            # THE measurement: what the collector's own descendants (the
+            # docker shim, then a powershell.exe of ITS own) inherited. Two
+            # docker calls in this tick: the window read and the tail probe.
+            $readings = Read-FeIoDescendantReadings
+            $readings.Count | Should -Be 2
+            $readings | Should -Match '^io=2 ps=5$'
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $true
+            $st.Last.IoPriority | Should -Be 2
+            $st.Last.IoPriorityBefore | Should -Be 1
+            $st.Last.IoPriorityWarning | Should -Be ''
+        }
+
+        It '#1619 a: the kill switch leaves the inherited priority alone - "skipped" on its step line, -1 in the record, and the collector''s children still inherit Low' {
+            $fx = Initialize-FeFixture -Mode 'ok'
+            Enable-FeIoDescendantProbe
+            $orig = [FeIoOracle]::Get()
+            $run = $null
+            try {
+                [FeIoOracle]::Set(1) | Should -Be 0
+                [FeIoOracle]::Get() | Should -Be 1
+                $run = Start-FeCollector -Tag 'io-skip' -IoPriority -1
+            } finally {
+                [void][FeIoOracle]::Set($orig)
+            }
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            $out | Should -Match '\[failover-events\] step io-priority t=\d+\.\ds skipped: -IoPriority -1 leaves the inherited priority alone'
+            $out | Should -Not -Match 'step io-priority [^\r\n]*requested='
+            $readings = Read-FeIoDescendantReadings
+            $readings.Count | Should -Be 2
+            $readings | Should -Match '^io=1 ps=5$'
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $true
+            $st.Last.IoPriority | Should -Be -1
+            $st.Last.IoPriorityBefore | Should -Be -1
+            $st.Last.IoPriorityWarning | Should -Be ''
+        }
+
+        It '#1619 a: a value out of range is a WARN on the step line, never a missed tick - the window is read, measured, and its line written' {
+            $fx = Initialize-FeFixture -Mode 'ok'
+            $run = Start-FeCollector -Tag 'io-misuse' -IoPriority 9
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            $out | Should -Match '\[failover-events\] step io-priority t=\d+\.\ds WARN -IoPriority 9 is outside 0\.\.3: the inherited priority was left alone'
+            $out | Should -Match '\[failover-events\] ok since='
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $true
+            $st.Last.IoPriority | Should -Be -1
+            $st.Last.IoPriorityBefore | Should -Be -1
+            $st.Last.IoPriorityWarning | Should -Match 'outside 0\.\.3'
+            (Read-FeShared (Join-Path $script:FeHome 'failover-events.log')) | Should -Match '\[Failover\] ARMED bucket test'
+        }
+
+        It '#1619 a: HIGH is asked for and NOT granted to a process without the privilege - a WARN carrying the values read back (asked 3, held 2), and the tick is still measured' {
+            $elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+            $fx = Initialize-FeFixture -Mode 'ok'
+            $run = Start-FeCollector -Tag 'io-high' -IoPriority 3
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            $out | Should -Match '\[failover-events\] ok since='
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $true
+            if ($elevated) {
+                # a token that holds the privilege may be granted High
+                $out | Should -Match '\[failover-events\] step io-priority t=\d+\.\ds requested=3 before=\d after=3'
+            } else {
+                $out | Should -Match '\[failover-events\] step io-priority t=\d+\.\ds WARN requested=3 before=(\d) after=\1: NtSetInformationProcess\(ProcessIoPriority\) refused 0x[0-9A-F]{8}'
+                $st.Last.IoPriority | Should -Be $st.Last.IoPriorityBefore
+                $st.Last.IoPriorityWarning | Should -Match 'refused 0x[0-9A-F]{8}'
+            }
         }
 
         It '#1454: deeper than the ladder is NOT a quiet — the whole retained log reaches the close and no rung covered it => NOT MEASURED, watermark held' {
@@ -1630,6 +2175,10 @@ exit /b 0
             $st.Last.Coherence | Should -Be 'untested'
             $st.Last.TailDepth | Should -Be 0
             $st.Last.CoherenceReason | Should -Match 'deeper than the ladder'
+            # #1619 b: a held tick never jumps, and names no skipped range
+            $st.Last.WatermarkReason | Should -Be 'held-not-measured'
+            $st.Last.SkippedFromUtc | Should -Be ''
+            $st.Last.SkippedToUtc | Should -Be ''
         }
 
         It '#1454: a WEDGED depth probe is not a measurement — killed at its bound, the tick ends inside its budget, NOT MEASURED, watermark held' {
@@ -1694,6 +2243,11 @@ exit /b 0
                 $run.Process.ExitCode | Should -Be 0
                 $st = Read-FeState
                 $st.WatermarkReason | Should -Be 'window-start'
+                # #1619 b: the log covers every one of these slices - a quiet
+                # backlog is still walked, never jumped over
+                $st.Last.SkippedToUtc | Should -Be ''
+                $out = Read-FeShared $run.Out
+                $out | Should -Not -Match 'retained-log-start'
                 $at = [datetime]::Parse((ConvertTo-DockerSinceInstant $st.Last.AtUtc), $inv, $styles)
                 $until = [datetime]::Parse((ConvertTo-DockerSinceInstant $st.Last.UntilUtc), $inv, $styles)
                 $remaining += ($at - $until).TotalMinutes
@@ -1995,16 +2549,28 @@ Describe 'the collector contains no actuator' {
     # is not acting (#173). Note: Remove-Item is deliberately NOT in the
     # forbidden set — rotation deletes the collector's OWN rotated files
     # (failover-events-*.log), filtered by name; that is housekeeping of its
-    # own outputs, not an actuator.
+    # own outputs, not an actuator. #1619 a added ONE named exception to the
+    # verb rule, Set-ClaudishProcessIoPriority: the I/O priority of the
+    # collector's own process. It is spelled out in Get-ActuatorOffenders
+    # and pinned below - by exact name, nothing else.
 
     # Pester 6: a function defined in the Describe BODY dies at discovery
     # (each It runs in a new script scope) — define it in BeforeAll.
     BeforeAll {
         function Get-ActuatorOffenders([System.Management.Automation.Language.Ast]$Ast) {
+            # #1619 a: the ONE command the verb rule lets through, by exact
+            # name. It changes the I/O priority of the collector's OWN process
+            # - the thing doing the collecting, nothing collected from - as
+            # the rotation's Remove-Item touches only the collector's own
+            # outputs. Acting (#173) is acting on the proxy, its container, a
+            # task or a service; nothing of that kind is exempted, and a
+            # module pin holds that the native call takes no process handle
+            # but the calling process's own.
+            $ownProcess = @('Set-ClaudishProcessIoPriority')
             $offenders = @()
             foreach ($n in $Ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true)) {
                 $name = $n.GetCommandName()
-                if ($name -match '^(Restart|Stop|Start|Register|Unregister|Set|Suspend|Disable)-') {
+                if ($name -match '^(Restart|Stop|Start|Register|Unregister|Set|Suspend|Disable)-' -and $ownProcess -notcontains $name) {
                     $offenders += ('{0}: {1}' -f $n.Extent.StartLineNumber, $name)
                 }
                 if ($n.Extent.Text -match 'docker\s+(stop|restart|kill|rm|compose)\b') { $offenders += ('{0}: docker stop/restart/kill/rm/compose' -f $n.Extent.StartLineNumber) }
@@ -2062,5 +2628,24 @@ schtasks /run /tn X
         ($offenders -match 'docker stop/restart/kill/rm/compose').Count | Should -Be 3
         ($offenders -match 'schtasks actuator').Count | Should -Be 1
         ($offenders -match '-Verb RunAs').Count | Should -Be 1
+    }
+
+    It '#1619 a: the one exception of the verb rule is the collector''s own I/O priority and NOTHING ELSE - every other Set-* is still an actuator' {
+        $tokens = $null; $errs = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput('Set-ClaudishProcessIoPriority -Priority 2', [ref]$tokens, [ref]$errs)
+        @(Get-ActuatorOffenders $ast) | Should -BeNullOrEmpty
+        # command names ignore case in PowerShell: the exception does too
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput('set-claudishprocessiopriority -Priority 2', [ref]$tokens, [ref]$errs)
+        @(Get-ActuatorOffenders $ast) | Should -BeNullOrEmpty
+        foreach ($stillAnActuator in @(
+                'Set-Service claudish -StartupType Disabled',
+                'Set-ItemProperty HKLM:\SOFTWARE\X -Name Y -Value Z',
+                'Set-ClaudishProcessIoPriorityExtra -Priority 2',
+                'Set-ClaudishProcessPriority -Id 4',
+                'Set-ClaudishServiceIoPriority -Priority 2',
+                'Set-ClaudishProcessIoPriority; Stop-Service claudish')) {
+            $ast = [System.Management.Automation.Language.Parser]::ParseInput($stillAnActuator, [ref]$tokens, [ref]$errs)
+            @(Get-ActuatorOffenders $ast).Count | Should -Be 1 -Because $stillAnActuator
+        }
     }
 }
