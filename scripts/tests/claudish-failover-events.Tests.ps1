@@ -2153,8 +2153,7 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
             (Read-FeShared (Join-Path $script:FeHome 'failover-events.log')) | Should -Match '\[Failover\] ARMED bucket test'
         }
 
-        It '#1619 a: HIGH is asked for and NOT granted to a process without the privilege - a WARN carrying the values read back (asked 3, held 2), and the tick is still measured' {
-            $elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        It '#1619 a: HIGH is asked for - either answer is honest: granted (after=3) or refused (WARN, the unchanged value), the tick is measured, and High is never CLAIMED' {
             $fx = Initialize-FeFixture -Mode 'ok'
             $run = Start-FeCollector -Tag 'io-high' -IoPriority 3
             $run.Process.WaitForExit(60000) | Should -Be $true
@@ -2163,13 +2162,17 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
             $out | Should -Match '\[failover-events\] ok since='
             $st = Read-FeState
             $st.Last.Ok | Should -Be $true
-            if ($elevated) {
-                # a token that holds the privilege may be granted High
-                $out | Should -Match '\[failover-events\] step io-priority t=\d+\.\ds requested=3 before=\d after=3'
-            } else {
-                $out | Should -Match '\[failover-events\] step io-priority t=\d+\.\ds WARN requested=3 before=(\d) after=\1: NtSetInformationProcess\(ProcessIoPriority\) refused 0x[0-9A-F]{8}'
+            # The pin follows the kernel's ANSWER, not the role: a token that
+            # holds the privilege may be granted High, but sitting in the
+            # Administrators group predicts nothing (CI runner 09/12: role
+            # $true, the raise still refused 0xC0000061). Either way the tick
+            # is measured and nothing throws; High is never CLAIMED.
+            if ($out -match '\[failover-events\] step io-priority t=\d+\.\ds WARN requested=3 before=(\d) after=\1: NtSetInformationProcess\(ProcessIoPriority\) refused 0x[0-9A-F]{8}') {
                 $st.Last.IoPriority | Should -Be $st.Last.IoPriorityBefore
                 $st.Last.IoPriorityWarning | Should -Match 'refused 0x[0-9A-F]{8}'
+            } else {
+                $out | Should -Match '\[failover-events\] step io-priority t=\d+\.\ds requested=3 before=\d after=3'
+                $st.Last.IoPriority | Should -Be 3
             }
         }
 
