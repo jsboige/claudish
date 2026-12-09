@@ -3859,6 +3859,103 @@ function Get-FailoverWindowUntil {
     return $WindowStartUtc
 }
 
+function Get-FailoverNextSlice {
+    <#
+    .SYNOPSIS
+        The slice of the NEXT tick: halved after a read killed at its bound,
+        grown back only by a read that finished with room to spare. PURE.
+    .DESCRIPTION
+        #1446 closed every window at `since + SliceMinutes`, on the premise
+        that ONE slice is always readable inside a tick. Measured on the hub
+        (myia-po-2025), 09/12 03:44Z: that premise has a hole. Thirty-one
+        consecutive ticks stayed on the SAME 30-minute slice, each killed at
+        its 60 s bound after delivering 895 to 11 102 of the slice's 13 608
+        lines (15 to 185 lines/s). A killed read correctly holds the
+        watermark (#1247), so the collector re-read the same unreadable
+        window forever: 7.5 h, and the durable `[Failover]` record fell ~19 h
+        behind. A manual replay at a warm cache read the slice in 1.9 s.
+
+        The slice is therefore carried in the STATE, not only in a parameter:
+          - a read killed at its bound HALVES it (floor of half), never below
+            MinSlice. The kills above delivered up to 11 102 of 13 608 lines,
+            so half a slice would have closed the window on several of them;
+          - a MEASURED tick whose window was still a slice of a deeper
+            backlog DOUBLES it back (min(Default, current * 2)) only when
+            RoomToDouble is set, and HOLDS it otherwise;
+          - a MEASURED tick that read its own window (nothing left behind)
+            resets it to Default;
+          - any OTHER not-measured tick leaves it alone: a refused docker, an
+            untested coherence probe or a stale segment does not get faster
+            with a smaller window, and shrinking on those would drive a seat
+            with a rotation defect to the floor for nothing.
+
+        RoomToDouble IS the rule, not a refinement. "A clean saturated tick
+        doubles" reads as "the read rate recovered", and one clean read says
+        no such thing when half a slice fits and the whole one does not. On
+        the measured night the slice needed 227 lines/s to fit its bound and
+        half of it 113, and the reads ran at 15 to 185. Doubling on every
+        clean tick there is an oscillation - 30 killed, 15 clean, 30 killed -
+        one tick in two not measured, and the backlog grows by 7.5 minutes per
+        tick where holding at 15 breaks even. So the caller sets RoomToDouble
+        only when the read it just made finished in at most HALF its bound.
+        Under either cost model that is the condition for the doubled slice
+        to fit: a cost per line doubles with the slice, a fixed walk to
+        `--since` less than doubles. A size is thus re-entered only when it is
+        projected to fit, and a kill followed by a slow half-slice reads as
+        "this size does not fit", not as "try again".
+
+        Below the schedule the LAG grows (a 5-minute slice read while 15
+        minutes of new lines arrive), so the floor is not a place to live:
+        once the reads are fast again, 5 -> 10 -> 20 -> 30 is climbed in three
+        clean ticks, each rung entered only when the read before it shows the
+        rung fits. A read too slow to show that holds instead - that is the
+        point. MinSlice is deliberately NOT validated against the cadence:
+        during a degraded read the choice is slow progress or none at all.
+
+        An absent or out-of-range stored value reads as Default, never as the
+        floor: a state file written by an older collector carries no
+        SliceMinutes field and must not start at 5 minutes.
+    #>
+    param(
+        [int]$CurrentSlice = 0,
+        [int]$DefaultSlice = 30,
+        [int]$MinSlice = 5,
+        [bool]$LogsKilled = $false,
+        [bool]$Measured = $true,
+        [bool]$SliceSaturated = $false,
+        [bool]$RoomToDouble = $false
+    )
+    $cap = [Math]::Max(1, $DefaultSlice)
+    $floor = [Math]::Max(1, [Math]::Min($MinSlice, $cap))
+    # 0 is "the state does not carry the field" (an old file, or [int]$null),
+    # never "the floor".
+    if ($CurrentSlice -lt 1) { $current = $cap }
+    elseif ($CurrentSlice -lt $floor) { $current = $floor }
+    elseif ($CurrentSlice -gt $cap) { $current = $cap }
+    else { $current = $CurrentSlice }
+
+    if ($LogsKilled) {
+        $next = [int][Math]::Floor($current / 2)
+        if ($next -lt $floor) { $next = $floor }
+        $reason = if ($next -lt $current) { 'halved-after-killed-read' } else { 'held-at-floor-after-killed-read' }
+        return [PSCustomObject]@{ SliceMinutes = $next; Reason = $reason }
+    }
+    if (-not $Measured) {
+        return [PSCustomObject]@{ SliceMinutes = $current; Reason = 'unchanged-not-a-killed-read' }
+    }
+    if ($SliceSaturated) {
+        # No room shown for the doubled slice: a clean read that used more than
+        # half its bound would see its double killed. Hold - never ping-pong.
+        if (-not $RoomToDouble) {
+            return [PSCustomObject]@{ SliceMinutes = $current; Reason = 'held-no-room-to-double' }
+        }
+        $next = [int][Math]::Min($cap, $current * 2)
+        $reason = if ($next -gt $current) { 'grown-after-clean-slice' } else { 'held-at-default' }
+        return [PSCustomObject]@{ SliceMinutes = $next; Reason = $reason }
+    }
+    return [PSCustomObject]@{ SliceMinutes = $cap; Reason = 'reset-to-default' }
+}
+
 function Test-DockerLogsSinceCoherence {
     <#
     .SYNOPSIS
@@ -4410,6 +4507,7 @@ Export-ModuleMember -Function @(
     'Select-NewFailoverLines'
     'Get-FailoverNextSince'
     'Get-FailoverWindowUntil'
+    'Get-FailoverNextSlice'
     'ConvertTo-Rfc3339NanoKey'
     'Get-FailoverInstanceAttribution'
     'Test-DockerLogsSinceCoherence'

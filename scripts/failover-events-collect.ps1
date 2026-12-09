@@ -30,6 +30,21 @@
 # tick. A slice equal to the cadence would re-read the backlog one slice per
 # tick, forever (review of #1446, #1454).
 #
+# THE SLICE ADAPTS TO THE READ RATE (#1605). #1446 assumed one slice is always
+# readable inside a tick. Measured on the hub, 09/12 03:44Z: it is not. 31
+# consecutive ticks stayed on the SAME 30-minute slice, each killed at its
+# 60 s bound after delivering 895 to 11 102 of the slice's 13 608 lines (15 to
+# 185 lines/s); a killed read holds the watermark (rightly, #1247), so the
+# window was re-read forever for 7.5 h and the durable [Failover] record fell
+# ~19 h behind. The slice now lives in the state: a kill at the bound halves
+# it (floor -MinSliceMinutes), a clean saturated tick doubles it back toward
+# -SliceMinutes ONLY when its own read finished in at most half its bound, and
+# a clean tick that read its own window resets it. The other not-measured
+# verdicts (refused docker, stale segment, untested probe) do NOT shrink it -
+# see Get-FailoverNextSlice for why, for why doubling needs room (half a slice
+# fitting while the whole one does not must not become a ping-pong), and for
+# why the floor is not a place to live.
+#
 # AN EMPTY SLICE IS ADJUDICATED, NOT ASSUMED (#1454). Closed at `until`, an
 # empty window is THE slice, re-read for as long as its verdict says stale —
 # so "quiet slice" and "stale segment" are told apart through the tail path
@@ -111,16 +126,23 @@ param(
     # its bound from what is left of the SAME budget, so the sum cannot.
     [int]$BudgetSec = 100,
 
-    # The window is closed at `since + SliceMinutes` (#1446). Must stay
-    # STRICTLY above the task's schedule (15 min): an up-to-date collector
-    # reads exactly its own window (`until` = the pre-invocation instant),
-    # and a backlog tick reads one slice while one schedule period passes.
-    # 30 = twice the cadence, so a backlog shrinks by one cadence per tick.
-    # Equal to the cadence, a backlog would be re-read one slice per tick
-    # and never caught up (measured on the review of #1446: 15 min of
-    # watermark for 15 min of clock). Same default in the module's
+    # The window is closed at `since + slice` (#1446). This is the DEFAULT and
+    # the CEILING: the slice actually used is carried in the state and can be
+    # smaller after a read killed at its bound (#1605, Get-FailoverNextSlice).
+    # As a default it stays STRICTLY above the task's schedule (15 min): an
+    # up-to-date collector reads exactly its own window (`until` = the
+    # pre-invocation instant), and a backlog tick reads one slice while one
+    # schedule period passes. 30 = twice the cadence, so a backlog shrinks by
+    # one cadence per tick. Equal to the cadence, a backlog would be re-read
+    # one slice per tick and never caught up (measured on the review of #1446:
+    # 15 min of watermark for 15 min of clock). Same default in the module's
     # Get-FailoverWindowUntil; a pin holds the two together.
     [int]$SliceMinutes = 30,
+
+    # Floor of the adaptive slice (#1605). A read killed at its bound halves
+    # the slice down to here and no further: below a few minutes one tick
+    # buys less backlog than the schedule adds, so the ladder must stop.
+    [int]$MinSliceMinutes = 5,
 
     # Tail depths of the empty-slice ladder (#1454), shallowest first. Each
     # rung is one slice read and one depth probe through the tail path. The
@@ -237,6 +259,18 @@ function Get-InstanceId {
 $tickStart = (Get-Date).ToUniversalTime()
 $state = Read-CollectorState
 
+# THE SLICE THIS TICK ASKS FOR (#1605). Carried in the state, because a read
+# killed at its bound must shrink the NEXT window and nothing else can pass
+# that across runs. An absent or out-of-range value reads as the default: a
+# state file written by an older collector carries no SliceMinutes field, and
+# a corrupt one must not land on the floor.
+$currentSlice = $SliceMinutes
+if ($null -ne $state) {
+    $storedSlice = 0
+    try { $storedSlice = [int]$state.SliceMinutes } catch { $storedSlice = 0 }
+    if ($storedSlice -ge $MinSliceMinutes -and $storedSlice -le $SliceMinutes) { $currentSlice = $storedSlice }
+}
+
 # NEVER `[string]$state.SinceUtc` — the culture round-trip broke the
 # docker-events collector on its second tick (measured 2026-09-20):
 # ConvertFrom-Json hands back a [datetime], [string] renders it in the
@@ -281,15 +315,30 @@ $windowStartUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fff
 # cadences — per tick.
 # Both bounds are rendered before the call, so a line written during it is
 # neither read twice nor skipped (the ring drops a boundary re-read).
-$untilUtc = Get-FailoverWindowUntil -SinceUtc $sinceUtc -WindowStartUtc $windowStartUtc -SliceMinutes $SliceMinutes
+$untilUtc = Get-FailoverWindowUntil -SinceUtc $sinceUtc -WindowStartUtc $windowStartUtc -SliceMinutes $currentSlice
 # Both forms are fixed-width UTC: ordinal order is chronological order. True =
 # this tick read a whole slice and left backlog behind for the next one.
 $sliceSaturated = ([string]::CompareOrdinal($untilUtc, $windowStartUtc) -lt 0)
 $budgetExhausted = $false
+# "This tick killed its own window read" - the ONLY signal that shrinks the
+# slice (#1605). A refused docker or an inconclusive probe is not a read-rate
+# measurement and must not touch it.
+$logsKilled = $false
+# Seconds the window read itself took, and whether that leaves ROOM for a
+# doubled slice: the ONLY signal that grows the slice back (#1605). The read
+# is timed around the call; 2 x read <= the bound it was given is the
+# projection that a double still fits (a cost per line doubles with the slice,
+# a fixed walk to `--since` less than doubles). Growing on any clean read
+# instead would ping-pong whenever half a slice fits and the whole one does
+# not - the measured night's own regime.
+$logsReadSec = 0.0
+$roomToDouble = $false
 $logsBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
 if ($logsBound.Run) {
-    Write-Output (Format-CollectorStepLine -Step 'docker-logs-since' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s since={1}({2}) until={3}' -f $logsBound.TimeoutSec, $sinceUtc, $sinceSource, $untilUtc))
+    Write-Output (Format-CollectorStepLine -Step 'docker-logs-since' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s slice={1}m since={2}({3}) until={4}' -f $logsBound.TimeoutSec, $currentSlice, $sinceUtc, $sinceSource, $untilUtc))
+    $logsT0 = Get-CollectorElapsedSec
     $res = Invoke-DockerEventsBounded -DockerArgs @('logs', $Container, '--since', $sinceUtc, '--until', $untilUtc, '--timestamps') -TimeoutSec $logsBound.TimeoutSec
+    $logsReadSec = (Get-CollectorElapsedSec) - $logsT0
     # A KILLED `docker logs` IS A TRUNCATED WINDOW, NOT A CLOSED ONE (#1247).
     # Invoke-DockerEventsBounded carries the `docker events` semantics, where
     # the kill is how a healthy window closes (closed-by-kill = Ok). `docker
@@ -299,7 +348,10 @@ if ($logsBound.Run) {
     # re-reads the range.
     if ($res.Ok -and -not $res.Exited) {
         $res.Ok = $false
+        $logsKilled = $true
         $res.Reason = ('docker logs killed at its {0}s bound - window not read to its end ({1} line(s) before the kill)' -f $logsBound.TimeoutSec, @($res.Lines).Count)
+    } elseif ($res.Ok) {
+        $roomToDouble = ((2 * $logsReadSec) -le $logsBound.TimeoutSec)
     }
 } else {
     $budgetExhausted = $true
@@ -422,6 +474,12 @@ if ($coherence['DepthProbeNeeded']) {
     }
 }
 $measured = $res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence.Verdict -eq 'coherent-silent')
+
+# THE NEXT TICK'S SLICE (#1605), decided from what THIS tick managed. Pure
+# decision in the module; the state carries it, so the behaviour is readable
+# days later from the tick record (slice, next slice, reason, read seconds).
+$nextSlice = Get-FailoverNextSlice -CurrentSlice $currentSlice -DefaultSlice $SliceMinutes -MinSlice $MinSliceMinutes -LogsKilled $logsKilled -Measured $measured -SliceSaturated $sliceSaturated -RoomToDouble $roomToDouble
+$logsReadText = $logsReadSec.ToString('0.0', $Invariant)
 
 # SPLIT FIRST, ALLOWLIST SECOND — both are pure functions from the module:
 # the split drops docker's own non-prefixed noise, the allowlist drops
@@ -555,6 +613,15 @@ $record = [PSCustomObject]@{
     # time — readable days later, when the burst itself is long over.
     UntilUtc         = $untilUtc
     SliceSaturated   = $sliceSaturated
+    # #1605: the slice this tick asked for, the one the next tick will ask
+    # for, why it moved, and how long the window read took. A run of
+    # NextSliceMinutes < SliceMinutes is a degraded read being survived;
+    # 'held-no-room-to-double' says the read is too slow to prove a double
+    # fits; kills at the floor say the floor is too high.
+    SliceMinutes     = $currentSlice
+    NextSliceMinutes = $nextSlice.SliceMinutes
+    NextSliceReason  = $nextSlice.Reason
+    LogsReadSec      = [Math]::Round($logsReadSec, 1)
     LinesSeen        = $pool.Count
     FailoverLines    = $failover.Count
     # Dropped = allowlist refusals. Counted, never written: a number here says
@@ -578,6 +645,10 @@ $record = [PSCustomObject]@{
 $newState = Add-DockerEventsTickRecord -State $state -Record $record -HistoryCap $HistoryCap
 $newState | Add-Member NoteProperty SinceUtc $watermark.SinceUtc -Force
 $newState | Add-Member NoteProperty WatermarkReason $watermark.Reason -Force
+# #1605: the slice the next tick starts from. It moves on a KILLED read (not
+# on the other not-measured verdicts) and grows back only on a clean read
+# that finished with room to spare; see Get-FailoverNextSlice.
+$newState | Add-Member NoteProperty SliceMinutes $nextSlice.SliceMinutes -Force
 # The ring advances ONLY on a measured tick. Ingesting fingerprints from a
 # window whose lines were never written (probe untested, stale segment, failed
 # invocation) would make the re-read a skip on the next tick — the window
@@ -624,8 +695,8 @@ if (Test-Path -LiteralPath $LogPath) {
 }
 
 if ($measured) {
-    Write-Output ("[failover-events] ok since={0}({1}) lines={2} failover={3} dropped={4} written={5} skipped={6} instance={7} changed={8} coherence={9} -> next={10} t={11}s budget-exhausted={12}" -f `
-        $sinceUtc, $sinceSource, $pool.Count, $failover.Count, $sel.Dropped, $written, @($new.Skipped).Count, ("$instanceId").Substring(0, [Math]::Min(8, ("$instanceId").Length)), $instanceChanged, $coherence.Verdict, $watermark.SinceUtc, (Get-CollectorElapsedSec).ToString('0.0', $Invariant), $budgetExhausted)
+    Write-Output ("[failover-events] ok since={0}({1}) lines={2} failover={3} dropped={4} written={5} skipped={6} instance={7} changed={8} coherence={9} -> next={10} t={11}s budget-exhausted={12} slice={13}m->{14}m read={15}s" -f `
+        $sinceUtc, $sinceSource, $pool.Count, $failover.Count, $sel.Dropped, $written, @($new.Skipped).Count, ("$instanceId").Substring(0, [Math]::Min(8, ("$instanceId").Length)), $instanceChanged, $coherence.Verdict, $watermark.SinceUtc, (Get-CollectorElapsedSec).ToString('0.0', $Invariant), $budgetExhausted, $currentSlice, $nextSlice.SliceMinutes, $logsReadText)
     exit 0
 }
 # A failed invocation OR an incoherent window is NOT a measurement: the
@@ -633,5 +704,5 @@ if ($measured) {
 # scheduler sees a non-zero exit. The stale-segment verdict is FATAL (never
 # swallowed): a "measured" tick built on the previous rotation's segment is
 # strictly worse than a held one — it certifies a window nobody read.
-Write-Output ("[failover-events] NOT MEASURED — watermark held ({0}); coherence={1}; docker said: {2}; probe said: {3}; t={4}s budget-exhausted={5}" -f $watermark.Reason, $coherence.Verdict, $res.Reason, $coherence.Reason, (Get-CollectorElapsedSec).ToString('0.0', $Invariant), $budgetExhausted)
+Write-Output ("[failover-events] NOT MEASURED — watermark held ({0}); coherence={1}; docker said: {2}; probe said: {3}; t={4}s budget-exhausted={5}; slice={6}m->{7}m read={8}s" -f $watermark.Reason, $coherence.Verdict, $res.Reason, $coherence.Reason, (Get-CollectorElapsedSec).ToString('0.0', $Invariant), $budgetExhausted, $currentSlice, $nextSlice.SliceMinutes, $logsReadText)
 exit 1

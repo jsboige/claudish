@@ -869,6 +869,10 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
             #                    (LONGER than the bound the suite gives it: a
             #                    hang shorter than its bound would just be a
             #                    slow call, not a kill)
+            #   since_slow.flag  present = `docker logs --since` answers, then
+            #                    takes ~4 s to exit: a SLOW read that still
+            #                    fits its bound (#1605 - neither instant, nor a
+            #                    kill)
             #   tail_out.txt / tail_err.txt / tail_exit.txt   the `--tail 1` probe
             #   slice_out.txt / slice_err.txt / slice_exit.txt / slice_hang.flag
             #                    the tail-path slice read `--tail K --since S
@@ -894,6 +898,7 @@ if "%3"=="--timestamps" goto :whole
 if exist "%FE_SHIM_DIR%\argv.txt" >>"%FE_SHIM_DIR%\argv.txt" echo %*
 if exist "%FE_SHIM_DIR%\since_out.txt" type "%FE_SHIM_DIR%\since_out.txt"
 if exist "%FE_SHIM_DIR%\since_hang.flag" ping -n 9 127.0.0.1 >nul 2>&1
+if exist "%FE_SHIM_DIR%\since_slow.flag" ping -n 5 127.0.0.1 >nul 2>&1
 exit /b 0
 :tail
 if "%5"=="--since" goto :slice
@@ -1032,6 +1037,21 @@ exit /b 0
                 if ($TailLines.Count -eq 0) { $TailLines = @((Get-FeStamp ($now.AddMinutes(-1))) + ' [Request] pid=1 reqN=9 model=x') }
                 Write-FeShimLines 'tail_out.txt' $TailLines
                 Write-FeShimLines 'slice_out.txt' $SliceLines
+                return $now
+            }
+            function Initialize-FeSlowReadFixture([int]$SliceMinutes = 15) {
+                # A watermark 60 min deep, a state that ALREADY carries a
+                # reduced slice, and a window read that answers but takes ~4 s
+                # to exit (since_slow.flag): slow, and not a kill.
+                $null = Initialize-FeFixture -Mode 'ok'
+                $inv = [System.Globalization.CultureInfo]::InvariantCulture
+                $now = (Get-Date).ToUniversalTime()
+                $sinceText = $now.AddMinutes(-60).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
+                $state = '{"SinceUtc":"' + $sinceText + '","Seen":[],"InstanceId":"","History":[],"SliceMinutes":' + $SliceMinutes + '}'
+                [System.IO.File]::WriteAllText((Join-Path $script:FeHome 'failover-events-state.json'), $state, (New-Object System.Text.UTF8Encoding($false)))
+                Write-FeShimLines 'since_out.txt' @((Get-FeStamp ($now.AddMinutes(-50))) + ' [Failover] ARMED bucket backlog (sonnet nominal) ttl=10min')
+                Write-FeShimLines 'tail_out.txt' @((Get-FeStamp ($now.AddMinutes(-46))) + ' [Request] pid=1 reqN=9 model=x')
+                [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'since_slow.flag'), 'x')
                 return $now
             }
 
@@ -1207,22 +1227,24 @@ exit /b 0
             $m.Success | Should -Be $true
             $untilText = $m.Groups[1].Value.Trim('"')
             $sinceDt = [datetime]::Parse($backlogSince, $inv, ([System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal))
-            # The slice is the collector's own default, read from its text,
-            # and it is strictly more than one schedule period (the header's
-            # /mo N): this one measured tick of a 60-min backlog therefore
-            # leaves LESS than 60 - N minutes behind. At slice == schedule it
-            # leaves exactly 60 - N: caught up never, one slice per tick for
-            # good.
+            # The slice is the collector's own ADAPTIVE value: tick 1 was
+            # killed at its bound, so tick 2 asks for HALF the default (#1605).
+            # The default is read from the collector's text, and it is strictly
+            # more than one schedule period (the header's /mo N), so this one
+            # measured tick of a 60-min backlog still leaves LESS than 60 min
+            # behind: the backlog shrinks instead of being read whole.
             $collectorText = [System.IO.File]::ReadAllText($script:CollectorPath)
             $mo = [int][regex]::Match($collectorText, '/sc minute /mo (\d+)').Groups[1].Value
             $sliceMin = [int][regex]::Match($collectorText, '\[int\]\$SliceMinutes\s*=\s*(\d+)').Groups[1].Value
             $sliceMin | Should -BeGreaterThan $mo
             $sliceMin | Should -BeLessThan 60
-            $expectedUntil = $sinceDt.AddMinutes($sliceMin).ToString($fmt, $inv)
-            # One slice, not the backlog: the close is since+slice, more than
-            # one cadence before now.
+            $st1 | Should -Not -BeNullOrEmpty
+            $st1.SliceMinutes | Should -Be ([int][Math]::Floor($sliceMin / 2))
+            $expectedUntil = $sinceDt.AddMinutes([int][Math]::Floor($sliceMin / 2)).ToString($fmt, $inv)
+            # Half a slice, not the backlog: the close is well before now, and
+            # the watermark still advances by it.
             $untilText | Should -Be $expectedUntil
-            [string]::CompareOrdinal($untilText, $now.AddMinutes($mo - 60).ToString($fmt, $inv)) | Should -BeGreaterThan 0
+            [string]::CompareOrdinal($untilText, $now.ToString($fmt, $inv)) | Should -BeLessThan 0
 
             $st2 = (Read-FeShared (Join-Path $script:FeHome 'failover-events-state.json')) | ConvertFrom-Json
             $st2.WatermarkReason | Should -Be 'window-start'
@@ -1232,6 +1254,220 @@ exit /b 0
             (ConvertTo-DockerSinceInstant $st2.Last.UntilUtc) | Should -Be (ConvertTo-DockerSinceInstant $untilText)
             $st2.Last.SliceSaturated | Should -Be $true
             (Read-FeShared (Join-Path $script:FeHome 'failover-events.log')) | Should -Match '\[Failover\] ARMED bucket backlog'
+        }
+
+        # ---- #1605: progress under a slow read ------------------------------
+        # The hub signature: the shim emits its lines and then sleeps past the
+        # bound, so the window is killed. What the fix changes is the window
+        # the NEXT tick asks for - before it, the same slice was re-read for
+        # good (31 ticks, 7.5 h); after, half a slice closes and the watermark
+        # moves.
+
+        It '#1605: a tick killed at its bound HALVES the slice; the next clean tick reads that half and makes PROGRESS' {
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $fmt = 'yyyy-MM-ddTHH:mm:ss.fffZ'
+            $null = Initialize-FeFixture -Mode 'hang'
+            $now = (Get-Date).ToUniversalTime()
+            $backlogSince = $now.AddMinutes(-60).ToString($fmt, $inv)
+            Set-FeWatermark $now.AddMinutes(-60)
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'argv.txt'), '')
+
+            # Tick 1: the CLI emits its lines, then sleeps past its bound (the
+            # tick's 6 s budget, less its start-up).
+            $run1 = Start-FeCollector -Tag 'adaptive-killed' -BudgetSec 6
+            $run1.Process.WaitForExit(45000) | Should -Be $true
+            $run1.Process.ExitCode | Should -Be 1
+            $out1 = Read-FeShared $run1.Out
+            $out1 | Should -Match 'killed at its \d+s bound'
+            $out1 | Should -Match 'slice=30m->15m read=\d+\.\ds'
+            $out1 | Should -Match 'step docker-logs-since t=\d+\.\ds timeout=\d+s slice=30m'
+            $st1 = Read-FeState
+            $st1.WatermarkReason | Should -Be 'held-not-measured'
+            (ConvertTo-DockerSinceInstant $st1.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $backlogSince)
+            $st1.SliceMinutes | Should -Be 15
+            $st1.Last.SliceMinutes | Should -Be 30
+            $st1.Last.NextSliceMinutes | Should -Be 15
+            $st1.Last.NextSliceReason | Should -Be 'halved-after-killed-read'
+            # the read ran to its bound, and the record says so: the bound is
+            # read from the step line (the budget less the start-up, never
+            # assumed), and the kill lands on it - not before, not a second after
+            $bound = [int]([regex]::Match($out1, 'step docker-logs-since t=\d+\.\ds timeout=(\d+)s')).Groups[1].Value
+            $bound | Should -BeGreaterThan 0
+            $st1.Last.LogsReadSec | Should -BeGreaterOrEqual ($bound - 0.3)
+            $st1.Last.LogsReadSec | Should -BeLessThan ($bound + 1)
+
+            # Tick 2: docker answers. The window asked for is HALF a slice, and
+            # it is measured - the watermark finally moves, by 15 minutes.
+            # argv.txt is cleared so the line read below is tick 2's own.
+            Remove-Item -LiteralPath (Join-Path $script:FeShimDir 'since_hang.flag') -Force
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'argv.txt'), '')
+            Write-FeShimLines 'since_out.txt' @((Get-FeStamp ($now.AddMinutes(-50))) + ' [Failover] ARMED bucket backlog (sonnet nominal) ttl=10min')
+            Write-FeShimLines 'tail_out.txt' @((Get-FeStamp ($now.AddMinutes(-46))) + ' [Request] pid=1 reqN=9 model=x')
+
+            $run2 = Start-FeCollector -Tag 'adaptive-progress'
+            $run2.Process.WaitForExit(60000) | Should -Be $true
+            $run2.Process.ExitCode | Should -Be 0
+            $out2 = Read-FeShared $run2.Out
+            $argv = Read-FeShared (Join-Path $script:FeShimDir 'argv.txt')
+            $untilText = ([regex]::Match($argv, '--until\s+(\S+)')).Groups[1].Value.Trim('"')
+            $untilText | Should -Be ($now.AddMinutes(-45).ToString($fmt, $inv))
+            $st2 = Read-FeState
+            $st2.WatermarkReason | Should -Be 'window-start'
+            (ConvertTo-DockerSinceInstant $st2.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $untilText)
+            $st2.Last.SliceMinutes | Should -Be 15
+            # clean, still saturated, and INSTANT (far inside half its bound):
+            # the ladder climbs back one rung
+            $st2.Last.NextSliceMinutes | Should -Be 30
+            $st2.Last.NextSliceReason | Should -Be 'grown-after-clean-slice'
+            $st2.SliceMinutes | Should -Be 30
+            $out2 | Should -Match 'slice=15m->30m read=\d+\.\ds'
+            (Read-FeShared (Join-Path $script:FeHome 'failover-events.log')) | Should -Match '\[Failover\] ARMED bucket backlog'
+        }
+
+        It '#1605: a tick NOT MEASURED for another reason leaves the slice ALONE (a refused probe does not get faster with a smaller window)' {
+            $null = Initialize-FeFixture -Mode 'tailfail'
+            $run = Start-FeCollector -Tag 'adaptive-refused'
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 1
+            $out = Read-FeShared $run.Out
+            $out | Should -Match 'coherence=untested'
+            $out | Should -Match 'slice=30m->30m'
+            $st = Read-FeState
+            $st.SliceMinutes | Should -Be 30
+            $st.Last.NextSliceMinutes | Should -Be 30
+            $st.Last.NextSliceReason | Should -Be 'unchanged-not-a-killed-read'
+        }
+
+        # ---- #1605: the growth needs ROOM -----------------------------------
+        # Doubling on every clean saturated tick reads as "the read rate
+        # recovered", and one clean read says no such thing when half a slice
+        # fits and the whole one does not - the measured night's own regime
+        # (the slice needed 227 lines/s, half of it 113, the reads ran at 15
+        # to 185). There it is a ping-pong: 30 killed, 15 clean, 30 killed -
+        # one tick in two not measured, the backlog growing 7.5 min per tick
+        # where holding at 15 breaks even. The slice grows only when the read
+        # that just happened finished in at most HALF its bound.
+
+        It '#1605: a clean saturated tick whose read used more than HALF its bound HOLDS the slice - half fitting while the whole does not is not a ping-pong' {
+            $null = Initialize-FeSlowReadFixture -SliceMinutes 15
+
+            # ~4 s read under a 7 s bound: it fits, its double does not.
+            $run = Start-FeCollector -Tag 'adaptive-slow-hold' -DockerTimeoutSec 7
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            $out | Should -Not -Match 'killed at its'
+            $out | Should -Match '\[failover-events\] ok '
+            $out | Should -Match 'slice=15m->15m'
+            $st = Read-FeState
+            # measured, so the watermark DID move (by one 15-minute slice)
+            $st.WatermarkReason | Should -Be 'window-start'
+            $st.Last.SliceSaturated | Should -Be $true
+            $st.Last.SliceMinutes | Should -Be 15
+            $st.Last.NextSliceMinutes | Should -Be 15
+            $st.Last.NextSliceReason | Should -Be 'held-no-room-to-double'
+            $st.SliceMinutes | Should -Be 15
+            # the read is timed, and the record carries the number the
+            # decision was made on
+            $st.Last.LogsReadSec | Should -BeGreaterThan 3.5
+            $st.Last.LogsReadSec | Should -BeLessThan 7
+        }
+
+        It '#1605: the SAME slow read under a WIDE bound has room and climbs one rung - holding is a judgement on the bound, not on slowness' {
+            $null = Initialize-FeSlowReadFixture -SliceMinutes 15
+
+            # ~4 s read under a 20 s bound: twice it still fits.
+            $run = Start-FeCollector -Tag 'adaptive-slow-room' -DockerTimeoutSec 20
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            $out | Should -Match 'slice=15m->30m'
+            $st = Read-FeState
+            $st.Last.SliceMinutes | Should -Be 15
+            $st.Last.NextSliceMinutes | Should -Be 30
+            $st.Last.NextSliceReason | Should -Be 'grown-after-clean-slice'
+            $st.SliceMinutes | Should -Be 30
+        }
+
+        # ---- #1605: the stored slice is read through the CALLER's bounds ----
+        # Get-FailoverNextSlice clamps an out-of-range stored value, but that
+        # clamp governs the NEXT slice only. The slice THIS tick closes its
+        # window with is read at the glue, and Get-FailoverWindowUntil does
+        # not clamp its caller: a stored 120 under a default of 30 would read
+        # a 120-minute window - four times the bound the operator set, the
+        # #1446 kill this PR exists to avoid - and a stored 3 under a floor
+        # of 5 would read below the floor the parameter promises. The glue's
+        # own comment says "an absent or out-of-range value reads as the
+        # default": both pins hold THAT reading, asserted on the width
+        # actually asked for (the step line and the stubbed --until), not on
+        # the record's SliceMinutes alone.
+
+        It '#1605: a state whose stored slice is ABOVE the default reads as the DEFAULT - the window asked for is the default width, never the stored one' {
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $fmt = 'yyyy-MM-ddTHH:mm:ss.fffZ'
+            # The two bounds the glue reads through, taken from the collector's
+            # own text so a future default change moves the pin with them.
+            $collectorText = [System.IO.File]::ReadAllText($script:CollectorPath)
+            $sliceMin = [int][regex]::Match($collectorText, '\[int\]\$SliceMinutes\s*=\s*(\d+)').Groups[1].Value
+            $floorMin = [int][regex]::Match($collectorText, '\[int\]\$MinSliceMinutes\s*=\s*(\d+)').Groups[1].Value
+            $sliceMin | Should -BeGreaterThan $floorMin
+            $now = Initialize-FeSlowReadFixture -SliceMinutes ($sliceMin * 4)
+            # The width is the behaviour at stake, not the read speed: drop
+            # the slow flag the fixture arms.
+            Remove-Item -LiteralPath (Join-Path $script:FeShimDir 'since_slow.flag') -Force
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'argv.txt'), '')
+
+            $run = Start-FeCollector -Tag 'adaptive-state-above'
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            # The step line asks for the default, and nowhere does the run say
+            # the stored four-times width.
+            $out | Should -Match ('step docker-logs-since t=\d+\.\ds timeout=\d+s slice={0}m since=' -f $sliceMin)
+            $out | Should -Not -Match ('slice={0}m' -f ($sliceMin * 4))
+            # The stub was handed a default-width window: the watermark is 60
+            # minutes deep, so the close sits one default before now - not the
+            # 4x close (the window start), not anything narrower.
+            $argv = Read-FeShared (Join-Path $script:FeShimDir 'argv.txt')
+            $untilText = ([regex]::Match($argv, '--until\s+(\S+)')).Groups[1].Value.Trim('"')
+            $untilText | Should -Be ($now.AddMinutes(-1 * $sliceMin).ToString($fmt, $inv))
+            # The record agrees - the tick itself was measured on that width.
+            $st = Read-FeState
+            $st.Last.SliceMinutes | Should -Be $sliceMin
+            $st.Last.SliceSaturated | Should -Be $true
+            $st.WatermarkReason | Should -Be 'window-start'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $untilText)
+        }
+
+        It '#1605: a state whose stored slice is BELOW the floor reads as the DEFAULT - never the stored width, never a clamp to the floor' {
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $fmt = 'yyyy-MM-ddTHH:mm:ss.fffZ'
+            $collectorText = [System.IO.File]::ReadAllText($script:CollectorPath)
+            $sliceMin = [int][regex]::Match($collectorText, '\[int\]\$SliceMinutes\s*=\s*(\d+)').Groups[1].Value
+            $floorMin = [int][regex]::Match($collectorText, '\[int\]\$MinSliceMinutes\s*=\s*(\d+)').Groups[1].Value
+            $sliceMin | Should -BeGreaterThan $floorMin
+            $below = [Math]::Max(1, $floorMin - 2)
+            $below | Should -BeLessThan $floorMin
+            $now = Initialize-FeSlowReadFixture -SliceMinutes $below
+            Remove-Item -LiteralPath (Join-Path $script:FeShimDir 'since_slow.flag') -Force
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'argv.txt'), '')
+
+            $run = Start-FeCollector -Tag 'adaptive-state-below'
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            # The default: neither the stored below-floor width nor a clamp to
+            # the floor itself ("reads as the default", the glue's comment).
+            $out | Should -Match ('step docker-logs-since t=\d+\.\ds timeout=\d+s slice={0}m since=' -f $sliceMin)
+            $out | Should -Not -Match ('slice={0}m|slice={1}m' -f $below, $floorMin)
+            $argv = Read-FeShared (Join-Path $script:FeShimDir 'argv.txt')
+            $untilText = ([regex]::Match($argv, '--until\s+(\S+)')).Groups[1].Value.Trim('"')
+            $untilText | Should -Be ($now.AddMinutes(-1 * $sliceMin).ToString($fmt, $inv))
+            $st = Read-FeState
+            $st.Last.SliceMinutes | Should -Be $sliceMin
+            $st.Last.SliceSaturated | Should -Be $true
+            $st.WatermarkReason | Should -Be 'window-start'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $untilText)
         }
 
         # ---- #1454 round 2: an empty slice is adjudicated, not assumed -------
@@ -1631,6 +1867,126 @@ Describe 'the docker-logs window is bounded to one slice (#1446)' {
         $w = @($script:BoundAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Get-FailoverNextSince' }, $true))
         $w.Count | Should -Be 1
         $w[0].Extent.Text | Should -Match '-WindowStartUtc\s+\$untilUtc'
+    }
+
+    It 'the window close uses the ADAPTIVE slice, not the raw parameter (#1605 - red if the state value is bypassed)' {
+        $calls = @($script:BoundAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Get-FailoverWindowUntil' }, $true))
+        $calls.Count | Should -Be 1
+        $calls[0].Extent.Text | Should -Match '-SliceMinutes\s+\$currentSlice'
+    }
+
+    It 'the glue feeds the kill flag, the verdict, the saturation and the ROOM into the slice decision and PERSISTS it (#1605)' {
+        $calls = @($script:BoundAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Get-FailoverNextSlice' }, $true))
+        $calls.Count | Should -Be 1
+        foreach ($p in @('CurrentSlice', 'DefaultSlice', 'MinSlice', 'LogsKilled', 'Measured', 'SliceSaturated', 'RoomToDouble')) {
+            $calls[0].Extent.Text | Should -Match ('-' + $p + '\s+\$')
+        }
+        $text = [System.IO.File]::ReadAllText($script:BoundCollectorPath)
+        # the state carries it across runs, and the record names both integers
+        ($text -match 'Add-Member NoteProperty SliceMinutes') | Should -Be $true
+        ($text -match 'NextSliceMinutes') | Should -Be $true
+        # the room to double is judged on TWICE the read's own duration against
+        # the bound that read WAS GIVEN (never the cap: a short remaining budget
+        # must not lend room it does not have), and on nothing else: exactly
+        # two assignment sites, the initial value and that one expression
+        ([regex]::Matches($text, [regex]::Escape('$roomToDouble = $false'))).Count | Should -Be 1
+        ([regex]::Matches($text, [regex]::Escape('$roomToDouble = ((2 * $logsReadSec) -le $logsBound.TimeoutSec)'))).Count | Should -Be 1
+        ([regex]::Matches($text, '\$roomToDouble\s*=[^=]')).Count | Should -Be 2
+        # ONLY the killed-read site sets the flag: a refused docker or an
+        # inconclusive probe must not shrink the window (one occurrence).
+        ([regex]::Matches($text, '\$logsKilled = \$true')).Count | Should -Be 1
+        ($text -match '\$res\.Ok = \$false\s*\r?\n\s*\$logsKilled = \$true') | Should -Be $true
+    }
+}
+
+Describe 'Get-FailoverNextSlice (the slice adapts to the read rate, #1605)' {
+    # Measured on the hub, 09/12 03:44Z: 31 consecutive ticks on ONE 30-minute
+    # slice, each killed at its 60 s bound (895 to 11 102 of 13 608 lines
+    # delivered, 15 to 185 lines/s). A killed read holds the watermark, so the
+    # same window was re-read for 7.5 h. The slice is now a state: halved after
+    # a kill, doubled back only by a clean saturated read that finished with
+    # room to spare, reset once the collector reads its own window - and left
+    # alone by every other not-measured verdict. Pure, so each decision has
+    # its own pin.
+
+    It 'a read KILLED at its bound halves the slice: 30 -> 15 -> 7 -> the ladder floors, it never rounds up' {
+        $r = Get-FailoverNextSlice -CurrentSlice 30 -DefaultSlice 30 -MinSlice 5 -LogsKilled $true -Measured $false -SliceSaturated $true
+        $r.SliceMinutes | Should -Be 15
+        $r.Reason | Should -Be 'halved-after-killed-read'
+        (Get-FailoverNextSlice -CurrentSlice 15 -DefaultSlice 30 -MinSlice 5 -LogsKilled $true -Measured $false).SliceMinutes | Should -Be 7
+    }
+
+    It 'halving stops at the floor: 7 -> 5 (not 3), and 5 stays 5 under its own reason' {
+        (Get-FailoverNextSlice -CurrentSlice 7 -DefaultSlice 30 -MinSlice 5 -LogsKilled $true -Measured $false).SliceMinutes | Should -Be 5
+        $r = Get-FailoverNextSlice -CurrentSlice 5 -DefaultSlice 30 -MinSlice 5 -LogsKilled $true -Measured $false
+        $r.SliceMinutes | Should -Be 5
+        $r.Reason | Should -Be 'held-at-floor-after-killed-read'
+    }
+
+    It 'a CLEAN saturated tick with ROOM doubles it back, never above the default: 5 -> 10 -> 20 -> 30 -> 30' {
+        $s = 5
+        foreach ($expected in @(10, 20, 30, 30)) {
+            $r = Get-FailoverNextSlice -CurrentSlice $s -DefaultSlice 30 -MinSlice 5 -LogsKilled $false -Measured $true -SliceSaturated $true -RoomToDouble $true
+            $r.SliceMinutes | Should -Be $expected
+            $s = $r.SliceMinutes
+        }
+        (Get-FailoverNextSlice -CurrentSlice 30 -DefaultSlice 30 -MinSlice 5 -Measured $true -SliceSaturated $true -RoomToDouble $true).Reason | Should -Be 'held-at-default'
+    }
+
+    It 'a CLEAN saturated tick with NO room HOLDS - and room is not the default' {
+        $r = Get-FailoverNextSlice -CurrentSlice 15 -DefaultSlice 30 -MinSlice 5 -LogsKilled $false -Measured $true -SliceSaturated $true -RoomToDouble $false
+        $r.SliceMinutes | Should -Be 15
+        $r.Reason | Should -Be 'held-no-room-to-double'
+        (Get-FailoverNextSlice -CurrentSlice 15 -DefaultSlice 30 -MinSlice 5 -Measured $true -SliceSaturated $true).SliceMinutes | Should -Be 15
+        # every rung of the ladder: no room, no climb
+        (Get-FailoverNextSlice -CurrentSlice 10 -DefaultSlice 30 -MinSlice 5 -Measured $true -SliceSaturated $true -RoomToDouble $false).SliceMinutes | Should -Be 10
+    }
+
+    It 'the measured night, tick by tick: 30 killed, 15 clean but slow - and 15 STAYS (no ping-pong) until a read shows room' {
+        # Doubling on any clean saturated tick walks 30 -> 15 -> 30 -> 15...:
+        # one tick in two not measured, the backlog growing 7.5 min per tick
+        # where holding at 15 breaks even.
+        $s = 30
+        $path = @()
+        $r = Get-FailoverNextSlice -CurrentSlice $s -DefaultSlice 30 -MinSlice 5 -LogsKilled $true -Measured $false
+        $s = $r.SliceMinutes; $path += $s
+        foreach ($i in 1..4) {
+            $r = Get-FailoverNextSlice -CurrentSlice $s -DefaultSlice 30 -MinSlice 5 -LogsKilled $false -Measured $true -SliceSaturated $true -RoomToDouble $false
+            $s = $r.SliceMinutes; $path += $s
+        }
+        ($path -join ',') | Should -Be '15,15,15,15,15'
+        # the rate recovers: the half-slice read now finishes in a quarter of
+        # its bound, the whole one is projected to fit, and it is re-entered
+        $r = Get-FailoverNextSlice -CurrentSlice 15 -DefaultSlice 30 -MinSlice 5 -LogsKilled $false -Measured $true -SliceSaturated $true -RoomToDouble $true
+        $r.SliceMinutes | Should -Be 30
+        $r.Reason | Should -Be 'grown-after-clean-slice'
+    }
+
+    It 'a clean tick that read its own window RESETS the slice to the default - the degraded episode is over' {
+        $r = Get-FailoverNextSlice -CurrentSlice 5 -DefaultSlice 30 -MinSlice 5 -Measured $true -SliceSaturated $false
+        $r.SliceMinutes | Should -Be 30
+        $r.Reason | Should -Be 'reset-to-default'
+    }
+
+    It 'a NOT MEASURED tick that was NOT a killed read leaves the slice alone (refused docker, stale segment, untested probe)' {
+        $r = Get-FailoverNextSlice -CurrentSlice 15 -DefaultSlice 30 -MinSlice 5 -LogsKilled $false -Measured $false -SliceSaturated $true
+        $r.SliceMinutes | Should -Be 15
+        $r.Reason | Should -Be 'unchanged-not-a-killed-read'
+    }
+
+    It 'an ABSENT stored slice (0 — an older state file has no field) reads as the DEFAULT, never as the floor' {
+        (Get-FailoverNextSlice -CurrentSlice 0 -DefaultSlice 30 -MinSlice 5 -Measured $true -SliceSaturated $true).SliceMinutes | Should -Be 30
+        (Get-FailoverNextSlice -CurrentSlice 0 -DefaultSlice 30 -MinSlice 5 -Measured $false).SliceMinutes | Should -Be 30
+    }
+
+    It 'an out-of-range stored slice is clamped into [floor, default]' {
+        (Get-FailoverNextSlice -CurrentSlice 120 -DefaultSlice 30 -MinSlice 5 -Measured $false).SliceMinutes | Should -Be 30
+        (Get-FailoverNextSlice -CurrentSlice 3 -DefaultSlice 30 -MinSlice 5 -Measured $false).SliceMinutes | Should -Be 5
+    }
+
+    It 'a floor above the default is clamped TO it: there is no floor above the ceiling' {
+        (Get-FailoverNextSlice -CurrentSlice 10 -DefaultSlice 10 -MinSlice 30 -Measured $false).SliceMinutes | Should -Be 10
+        (Get-FailoverNextSlice -CurrentSlice 10 -DefaultSlice 10 -MinSlice 30 -LogsKilled $true -Measured $false).SliceMinutes | Should -Be 10
     }
 }
 
