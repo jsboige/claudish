@@ -24,7 +24,7 @@
  * First-upstream-event marker. Emitted once per stream, on the first `data:`
  * line the parser sees.
  *
- *   `  [ttft] <label> model=<model> reqN=<n> headers=<hdr>ms firstEvent=<fe>ms total=<hdr+fe>ms`
+ *   `  [ttft] <label> model=<model> reqN=<n> headers=<hdr>ms firstEvent=<fe>ms total=<hdr+fe>ms[ sync]`
  *
  * - `label` is the PARSER id (openai | anthropic | responses), not the
  *   provider billed — a GLM on the anthropic wire logs `[ttft] anthropic`.
@@ -33,18 +33,44 @@
  * - On a NOMINAL relay these are the ONLY per-request volume lines (a forwarded
  *   request writes no capture and no [Request] line) — the field order and
  *   units are load-bearing for every latency histogram built from them.
+ * - ` sync` (#1566) is a trailing flag with no value, present ONLY when the
+ *   parser's output is buffered into one JSON message for a `stream:false`
+ *   client (`opts.buffered`, set by ComposedHandler). Such an answer is
+ *   served by the LOCAL pipeline and is never a forward — the relay
+ *   pass-through streams what the hub sends and buffers nothing — so until
+ *   this flag a fall-through `stream:false` serving was indistinguishable
+ *   from a relayed stream on a sidecar row. A streamed answer's line is
+ *   byte-for-byte what it was before the flag existed: absence means
+ *   "streamed to the client as parsed" and nothing else — a locally STREAMED
+ *   serving still reads like a relayed one (the relay line of #1566 grain 2).
+ *   The word is the `[Request]` line's own, under its own predicate
+ *   (`request-logger.ts`: `body.stream === true ? "stream" : "sync"`), so the
+ *   two lines of one local buffered serving agree.
+ * - On a buffered answer `firstEvent`/`total` time the UPSTREAM, not the
+ *   client: a `stream:false` client receives everything at close, whose time
+ *   is the `[resp]` line of the same reqN.
  */
+export interface TtftMarkerOpts {
+  /**
+   * True when the caller collects this parser's output into a single JSON
+   * message (a `stream:false` client) instead of streaming it as parsed.
+   * Absent/false = streamed — the line carries no flag.
+   */
+  buffered?: boolean;
+}
+
 export function ttftMarkerLine(
   label: string,
   model: string,
   reqN: number,
   headerLatencyMs: number | null | undefined,
-  firstEventMs: number
+  firstEventMs: number,
+  opts: TtftMarkerOpts = {}
 ): string {
   const hdr = headerLatencyMs ?? -1;
   return `  [ttft] ${label} model=${model} reqN=${reqN} headers=${hdr}ms firstEvent=${firstEventMs}ms total=${
     hdr >= 0 ? hdr + firstEventMs : -1
-  }ms\n`;
+  }ms${opts.buffered ? " sync" : ""}\n`;
 }
 
 /**

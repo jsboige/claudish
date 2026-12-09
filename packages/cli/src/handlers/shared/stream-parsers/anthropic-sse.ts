@@ -102,6 +102,12 @@ interface AnthropicPassthroughOpts {
   retryBackoffMs?: readonly number[];
   /** Provider id for the [PolicyRefusal] counting marker (#65 AC2). */
   providerName?: string;
+  /**
+   * #1566 — true when ComposedHandler buffers this stream into one JSON message
+   * for a `stream:false` client: the [ttft] line then carries `sync`. Absent =
+   * streamed as parsed (the relay pass-through never sets it), line unchanged.
+   */
+  buffered?: boolean;
 }
 
 /**
@@ -813,7 +819,14 @@ export function createAnthropicPassthroughStream(
               if (!ttftLogged && line.startsWith("data: ")) {
                 ttftLogged = true;
                 process.stdout.write(
-                  ttftMarkerLine("anthropic", opts.modelName, reqN, opts.headerLatencyMs, Math.round(performance.now() - tHeaders))
+                  ttftMarkerLine(
+                    "anthropic",
+                    opts.modelName,
+                    reqN,
+                    opts.headerLatencyMs,
+                    Math.round(performance.now() - tHeaders),
+                    { buffered: opts.buffered }
+                  )
                 );
               }
 

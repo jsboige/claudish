@@ -4,7 +4,8 @@ requests that reached a first event (#445, the AC 5 follow-up).
 
 A relay seat in NOMINAL mode serves the client from the hub, so its own journal
 holds no capture and no `[Request]` line: the volume that really went through is
-the `[ttft]` lines, one per relayed request that produced a first event. The
+the `[ttft]` lines, one per relayed request that produced a first event (the
+lines flagged `sync` are local buffered answers, not relays: rule 6). The
 refusals are the `[relay] upstream-nonok` lines, one per upstream call that was
 refused (measured shape, 27/11 and 28/11 on this seat):
 
@@ -14,7 +15,7 @@ The `bytes_out=96` is the upstream's error payload; `status=429` with that body
 is the shape this series counts (the other shape measured, `status=400
 bytes_out=253`, is a resolution failure, not a wall, and is counted apart).
 
-Five rules this reader enforces, each one a mistake already made:
+Six rules this reader enforces, each one a mistake already made:
 
 1. **A closed day only.** A day is `closed` when the corpus covers it from
    00:00:00Z to 24:00:00Z and the day is over. The journal of a container starts
@@ -66,6 +67,22 @@ Five rules this reader enforces, each one a mistake already made:
    line: every part but the first is not the head of the stream, and a
    strip on the first line only would cost that part its first line. No
    journal line starts with U+FEFF otherwise, so the strip eats no content.
+6. **A `[ttft]` line that ends `sync` is not a relay.** Since #1566 the
+   `[ttft]` line of an answer BUFFERED into one JSON message for a
+   `stream:false` client ends with the flag `sync` -- the grammar's last token:
+   `  [ttft] <label> model=<model> reqN=<n> headers=<hdr>ms firstEvent=<fe>ms
+   total=<total>ms[ sync]`. Such an answer is served by the seat's OWN
+   pipeline, never forwarded: the relay pass-through streams what the hub sends
+   and buffers nothing. The line IS a request that reached a first event, so it
+   stays in the `[ttft]` column and in the ratio's denominator -- the ratio's
+   definition does not move, and a row published before the flag was computed
+   that way -- and it is ALSO counted apart: `ttft_sync` in the JSON, one note
+   under the table when the corpus holds one. A reader who wants "what reached
+   the hub" subtracts it. `[ttft]` minus `ttft_sync` is forwards PLUS locally
+   streamed servings, which the flag does not separate. The shape is anchored
+   on the end of the line: a `sync` anywhere else (a model id) is a name. On a
+   journal written by an image built before #1566 the count is 0, which means
+   "none flagged", never "none buffered".
 
 The `upstream-nonok` fields are parsed ORDER-INDEPENDENTLY (the kv pairs are
 read as pairs, the order in the line is not assumed): the field order in the
@@ -104,6 +121,9 @@ DOCKER_TS = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?Z ")
 KV = re.compile(r"(\w+)=(\S+)")
 NONOK = re.compile(r"upstream-nonok\b")
 TTFT = re.compile(r"\[ttft\]")
+# #1566 (rule 6): the flag is the grammar's LAST token, so the match is
+# anchored on the end of the line -- never on the bare word.
+TTFT_SYNC = re.compile(r"\[ttft\].* total=-?\d+ms sync\s*$")
 REQUEST = re.compile(r"\[Request\]")
 
 # The refusal shape this series counts: a 429 whose body is 96 bytes.
@@ -150,6 +170,9 @@ def _new_row():
     return {
         "lines": 0,
         "ttft": 0,
+        # (#1566) the `[ttft]` lines that end `sync`: local buffered answers,
+        # already inside `ttft` -- a count apart, never a second population.
+        "ttft_sync": 0,
         "request": 0,
         "nonok": 0,
         "refusal_429_96": 0,
@@ -230,6 +253,8 @@ def scan(lines):
         row["stamps"].append(stamp)
         if TTFT.search(line):
             row["ttft"] += 1
+            if TTFT_SYNC.search(line):
+                row["ttft_sync"] += 1
         if REQUEST.search(line):
             row["request"] += 1
         if NONOK.search(line):
@@ -417,6 +442,17 @@ def render(rows, control, now, gap_minutes, path):
         "`absent` = no line at all that day, between two days of the corpus: "
         "the whole day is the hole and no ratio is printed)" % (gap_minutes, EDGE_SLACK_MINUTES, EDGE_SLACK_MINUTES, gap_minutes)
     )
+    # Printed only when the corpus holds a flagged line: a journal written
+    # before #1566 reads exactly as it did (rule 6).
+    total_sync = sum(row["ttft_sync"] for row in rows.values())
+    if total_sync:
+        out.append(
+            "(%d [ttft] line(s) end `sync` (#1566): `stream:false` answers BUFFERED by "
+            "this seat's own pipeline -- a LOCAL serving, never a relay. They stay in the "
+            "[ttft] column and in the ratio's denominator; subtract them for what reached "
+            "the hub. `[ttft]` minus `sync` = forwards + locally streamed servings, which "
+            "the flag does not separate)" % total_sync
+        )
     return "\n".join(out)
 
 
@@ -439,6 +475,9 @@ def as_json(rows, control, now, gap_minutes):
                 "last": row["last"].isoformat() if row["last"] else None,
                 "lines": row["lines"],
                 "ttft": row["ttft"],
+                # (#1566) the `[ttft]` lines flagged `sync` -- local buffered
+                # answers, already counted in `ttft`.
+                "ttft_sync": row["ttft_sync"],
                 "request": row["request"],
                 "refusals": row["nonok"],
                 "refusal_429_96": row["refusal_429_96"],

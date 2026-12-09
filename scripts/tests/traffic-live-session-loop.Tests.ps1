@@ -32,6 +32,13 @@ Three shapes, one per branch of the check:
   loop verdict stays;
 - fixed relay image (0 [Request] lines, distinct reqN per [ttft]) -> no
   suspects at all.
+
+And the consumer side of #1566 (grain 1), on the FROZEN branch - the one
+place this script calls [ttft] lines "relayed":
+- a [ttft] line that ends ` sync` is a `stream:false` answer BUFFERED by the
+  seat's own pipeline (a LOCAL serving, never a relay) -> left out of the
+  relayed volume and named on a line of its own;
+- a `sync` that is not the trailing flag (inside a model id) -> still relayed.
 #>
 
 BeforeAll {
@@ -92,6 +99,42 @@ Describe 'traffic-live Session Loop Check - relay sidecar vs locally served' {
         $r.Out | Should -Match 'reqN=74 x8 - FROZEN request counter, NOT a loop'
         $r.Out | Should -Match 'all 11 relayed \[ttft\] lines'
         $r.Out | Should -Not -Match 'review for loop'
+    }
+
+    It 'leaves the [ttft] lines that end `sync` (#1566) out of the relayed volume and names them' {
+        # 8 frozen relayed lines under reqN=74, then 2 lines flagged `sync`,
+        # each under its own number (a local serving takes one). Three counts
+        # that must not be confused: the suspect group (8), every [ttft] line
+        # (10), the relayed ones (8). The flag is written by ttftMarkerLine in
+        # the producer repo; the producer-built line is the one pinned in
+        # packages/cli/__fixtures__/traffic-format/ttft-lines.txt.
+        $frozen = @(1..8 | ForEach-Object { New-Line -Hour ($_ - 1) -Body '[ttft] model=claude-sonnet-5-5 reqN=74 pid=1' })
+        $sync = @(
+            (New-Line -Hour 0 -Body '[ttft] anthropic model=glm-5.4 reqN=75 headers=42117ms firstEvent=12ms total=42129ms sync'),
+            (New-Line -Hour 1 -Body '[ttft] openai model=glm-5.4 reqN=76 headers=10ms firstEvent=12ms total=22ms sync')
+        )
+        $r = Invoke-TrafficLive -Logs @($frozen + $sync)
+        $r.Code | Should -Be 0
+        $r.Out | Should -Match 'reqN=74 x8 - FROZEN request counter, NOT a loop'
+        $r.Out | Should -Match 'all 8 relayed \[ttft\] lines'
+        $r.Out | Should -Not -Match 'all 10 relayed'
+        $r.Out | Should -Match '2 \[ttft\] line\(s\) end `sync`'
+        $r.Out | Should -Match 'not relays, left out of the 8 relayed lines'
+        # Two local servings were buffered: "nothing was served locally" would
+        # be a stronger claim than the corpus supports.
+        $r.Out | Should -Not -Match 'nothing was served locally'
+        $r.Out | Should -Not -Match 'review for loop'
+    }
+
+    It 'still counts a [ttft] line as relayed when `sync` is not its trailing flag' {
+        # `sync` inside a model id is a name, not the flag: the matcher is
+        # anchored on the end of the line, never on the word.
+        $frozen = @(1..8 | ForEach-Object { New-Line -Hour ($_ - 1) -Body '[ttft] model=sync-1.5-27b reqN=74 pid=1' })
+        $r = Invoke-TrafficLive -Logs $frozen
+        $r.Code | Should -Be 0
+        $r.Out | Should -Match 'all 8 relayed \[ttft\] lines'
+        $r.Out | Should -Not -Match 'end `sync`'
+        $r.Out | Should -Match 'nothing was served locally'
     }
 
     It 'keeps the loop verdict when requests were served locally (a [Request] corpus)' {

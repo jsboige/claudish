@@ -132,6 +132,12 @@ export function createResponsesStreamHandler(
     retryBackoffMs?: readonly number[];
     /** Provider id for the [PolicyRefusal] counting marker (#65 AC2, #41/#60). */
     providerName?: string;
+    /**
+     * #1566 — true when ComposedHandler buffers this stream into one JSON message
+     * for a `stream:false` client: the [ttft] line then carries `sync`. Absent =
+     * streamed as parsed, the line is byte-for-byte the pre-flag shape.
+     */
+    buffered?: boolean;
   }
 ): Response {
   let reader = response.body?.getReader();
@@ -547,7 +553,14 @@ export function createResponsesStreamHandler(
             if (!ttftLogged) {
               ttftLogged = true;
               process.stdout.write(
-                ttftMarkerLine("responses", opts.modelName, reqN, opts.headerLatencyMs, Math.round(performance.now() - tHeaders))
+                ttftMarkerLine(
+                  "responses",
+                  opts.modelName,
+                  reqN,
+                  opts.headerLatencyMs,
+                  Math.round(performance.now() - tHeaders),
+                  { buffered: opts.buffered }
+                )
               );
             }
             if (data === "[DONE]") continue;

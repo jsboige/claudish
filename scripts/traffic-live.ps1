@@ -322,8 +322,23 @@ $reqNGroups = $lines | Select-String -Pattern 'reqN=(\d+)' -AllMatches |
 $suspects = $reqNGroups | Where-Object { $_.Count -ge 6 }
 if ($suspects -and @($requests).Count -eq 0) {
     $ttftLines = @($lines | Where-Object { $_ -match '\[ttft\]' })
+    # #1566: a [ttft] line that ends ` sync` is a `stream:false` answer BUFFERED
+    # by this seat's own pipeline - a LOCAL serving, never a relay - so it is
+    # left out of the relayed volume. The shape is anchored on the flag ALONE
+    # at the end of the line (the grammar's last token): a `sync` anywhere else
+    # (a model id, a lane) is not the flag. Rare in THIS branch by
+    # construction: a local serving writes a [Request] line and the branch
+    # needs zero of them, so a sync line here belongs to a request whose
+    # [Request] line precedes the window. An image built before #1566 writes
+    # no flag: 0 there means "none flagged", never "none buffered".
+    $syncLines = @($ttftLines | Where-Object { $_ -match ' total=-?\d+ms sync\s*$' })
+    $relayed = $ttftLines.Count - $syncLines.Count
+    $served = if ($syncLines.Count -gt 0) { 'only buffered local answers were (see below)' } else { 'nothing was served locally' }
     Write-Host ("  reqN={0} x{1} - FROZEN request counter, NOT a loop." -f $suspects[0].Name, $suspects[0].Count) -ForegroundColor Yellow
-    Write-Host ("  0 [Request] lines in this window: nothing was served locally, so no request advanced the counter and all {0} relayed [ttft] lines carry a FROZEN reqN (one per process - a container restart inside the window starts a fresh one). Volume = count the [ttft] lines. Per-request reqN on relayed lines needs an image built from main at 6de2fb0bc or later (#1194, merged 27/11)." -f $ttftLines.Count) -ForegroundColor Yellow
+    Write-Host ("  0 [Request] lines in this window: {1}, so no request advanced the counter and all {0} relayed [ttft] lines carry a FROZEN reqN (one per process - a container restart inside the window starts a fresh one). Volume = count the [ttft] lines. Per-request reqN on relayed lines needs an image built from main at 6de2fb0bc or later (#1194, merged 27/11)." -f $relayed, $served) -ForegroundColor Yellow
+    if ($syncLines.Count -gt 0) {
+        Write-Host ('  {0} [ttft] line(s) end `sync` (#1566): stream:false answers BUFFERED by this seat''s own pipeline - LOCAL servings, not relays, left out of the {1} relayed lines above. An unflagged line is a forward OR a locally streamed serving: the flag does not separate those two.' -f $syncLines.Count, $relayed) -ForegroundColor Yellow
+    }
 } elseif ($suspects) {
     foreach ($g in $suspects | Select-Object -First 5) {
         Write-Host ("  reqN={0,-8} x{1}  (review for loop)" -f $g.Name, $g.Count) -ForegroundColor Yellow

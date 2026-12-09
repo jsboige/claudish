@@ -103,6 +103,19 @@ partly_numbered = audit([startup(0), ttft(1, 1), ttft(2, 2), ttft(3, None)])
 check("T4: an unnumbered line is counted, not dropped silently", partly_numbered["ttft"] == 3 and partly_numbered["ttft_without_reqN"] == 1, f"{partly_numbered['ttft']} / {partly_numbered['ttft_without_reqN']}")
 check("T4: FIXED compares against the NUMBERED lines only", partly_numbered["verdict"] == "FIXED", str(partly_numbered["verdict"]))
 
+# --- #1566: a [ttft] line that ends `sync` is a local buffered answer ------------
+# The producer appends the flag to the grammar's last token (`ttftMarkerLine`,
+# pinned in the emitting repo), so the builder here appends it the same way.
+
+synced = audit([startup(0), ttft(1, 1) + " sync", ttft(2, 2), ttft(3, 3)])
+check("#1566: a line flagged `sync` is counted apart", synced["ttft"] == 3 and synced["ttft_sync"] == 1, f"{synced['ttft']} / {synced['ttft_sync']}")
+check("#1566: the flag moves no verdict (the line stays in ttft and numbered)", synced["verdict"] == "FIXED" and synced["ttft_numbered"] == 3, f"{synced['verdict']} / {synced['ttft_numbered']}")
+check("#1566: the row names the flagged lines", " sync=1 " in audit_mod.render(synced), audit_mod.render(synced))
+named = audit([startup(0), ttft(1, 1, model="sync-1.5-27b"), ttft(2, 2)])
+check("#1566: a `sync` inside a model id is a name, not the flag", named["ttft_sync"] == 0 and " sync=" not in audit_mod.render(named), str(named["ttft_sync"]))
+unflagged = audit([startup(0), ttft(1, 1), ttft(2, 2)])
+check("#1566: a window without a flagged line prints no sync field (a pre-#1566 journal reads as it did)", " sync=" not in audit_mod.render(unflagged) and unflagged["ttft_sync"] == 0, audit_mod.render(unflagged))
+
 # --- FIXED: distinct numbers, one per numbered [ttft] -------------------------
 
 fixed = audit([startup(0)] + [ttft(i, i) for i in range(1, 6)])

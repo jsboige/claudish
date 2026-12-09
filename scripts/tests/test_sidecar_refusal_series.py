@@ -37,7 +37,11 @@ cycle for #445. The hand count had three ways of being wrong, each pinned here:
 9. the input is read as bytes, whatever the interpreter's own stdin encoding:
    a BOM (Windows PowerShell 5.1 writes one on a console in code page 65001)
    never costs a line its place, at the head of the stream or at the head of
-   a later part of an assembled corpus: the strip is per line.
+   a later part of an assembled corpus: the strip is per line;
+10. a `[ttft]` line that ends `sync` (#1566) is a `stream:false` answer buffered
+    by the seat's OWN pipeline - a local serving, never a relay: it stays in
+    the `[ttft]` column (the ratio's definition does not move) and is counted
+    apart as `ttft_sync`; a `sync` that is not the trailing flag is a name.
 
 Run standalone:   python scripts/tests/test_sidecar_refusal_series.py
 Or under pytest:  pytest scripts/tests/test_sidecar_refusal_series.py
@@ -708,6 +712,86 @@ def test_the_since_and_until_filters_bound_the_days():
     assert rc == 0, out
     days = [l[:10] for l in out.splitlines() if l.startswith("2026-11-")]
     assert days == ["2026-11-27"], out
+
+
+# 10. A `[ttft]` line flagged `sync` is a local buffered answer, not a relay (#1566).
+
+# The producer-built shape (packages/cli/__fixtures__/traffic-format/
+# ttft-lines.txt pins it in the emitting repo): the flag is the LAST token.
+TTFT_SYNC = (
+    "2026-11-27T22:38:44.900000000Z   [ttft] anthropic model=claude-sonnet-5-5 "
+    "reqN=36 headers=1692ms firstEvent=12ms total=1704ms sync"
+)
+
+
+def test_a_ttft_line_flagged_sync_stays_in_the_denominator_and_is_counted_apart():
+    # Three [ttft] lines, one of them flagged: the [ttft] column keeps all
+    # three (the ratio's definition does not move with the flag), and
+    # `ttft_sync` names the one that never was a relay.
+    lines = [
+        NONOK_429_96,
+        _ttft("2026-11-27T22:38:44.100000000Z"),
+        _ttft("2026-11-27T22:38:44.200000000Z"),
+        TTFT_SYNC,
+    ]
+    path = _log(lines)
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-29T00:00:00Z"])
+    assert rc == 0, out
+    row = [l for l in out.splitlines() if l.startswith("2026-11-27")][0]
+    cells = [c.strip() for c in row.split("|")]
+    # day | verdict | first | last | lines | [ttft] | refusals | 429/96 | other
+    #      | ratio | [Request] | max gap min
+    assert cells[5] == "3", row
+    assert "1 [ttft] line(s) end `sync`" in out, out
+    assert "never a relay" in out, out
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-29T00:00:00Z", "--json"])
+    assert rc == 0, out
+    doc = json.loads(out)
+    day = [d for d in doc["days"] if d["day"] == "2026-11-27"][0]
+    assert day["ttft"] == 3, day
+    assert day["ttft_sync"] == 1, day
+
+
+def test_a_sync_that_is_not_the_trailing_flag_is_a_name_and_prints_no_note():
+    # `sync` inside a model id is a name, not the flag: the match is anchored
+    # on the end of the line. An unflagged line is a forward or a locally
+    # streamed serving, and a corpus without a flagged line reads exactly as
+    # it did before the flag existed -- no note.
+    named = (
+        "2026-11-27T22:38:44.900000000Z   [ttft] anthropic model=sync-1.5-27b "
+        "reqN=36 headers=1692ms firstEvent=12ms total=1704ms"
+    )
+    path = _log([named, _ttft("2026-11-27T22:38:44.100000000Z")])
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-29T00:00:00Z", "--json"])
+    assert rc == 0, out
+    doc = json.loads(out)
+    day = [d for d in doc["days"] if d["day"] == "2026-11-27"][0]
+    assert day["ttft"] == 2, day
+    assert day["ttft_sync"] == 0, day
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-29T00:00:00Z"])
+    assert rc == 0, out
+    assert "end `sync`" not in out, out
+
+
+def test_an_absent_day_carries_the_sync_count_as_a_zero():
+    # The absent row is built apart from the others: it must carry the key
+    # like any row, or the table would stop on a corpus that has an absent
+    # day. `absent` keys on the LINE (rule 4), so the fixture is a day with
+    # NO line at all between two days that have one -- not a refusals-only day.
+    path = _log([
+        _ttft("2026-11-26T12:00:00.000000000Z"),
+        _ttft("2026-11-28T12:00:00.000000000Z"),
+    ])
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-30T00:00:00Z", "--json"])
+    assert rc == 0, out
+    doc = json.loads(out)
+    absent = [d for d in doc["days"] if d["day"] == "2026-11-27"][0]
+    assert absent["absent"] is True, absent
+    assert absent["lines"] == 0, absent
+    assert absent["ttft_sync"] == 0, absent
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-30T00:00:00Z"])
+    assert rc == 0, out
+    assert "end `sync`" not in out, out
 
 
 if __name__ == "__main__":

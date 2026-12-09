@@ -68,6 +68,11 @@ TRAPS (each one produces a wrong-but-plausible acceptance row):
      `stream: false` answer prints none, and a forward dying before its first
      useful event prints none either. So `distinct == numbered` is a comparison
      inside one life, never "distinct == requests relayed".
+     Since #1566 a LOCALLY buffered answer (`stream:false`) prints a `[ttft]`
+     line that ends `sync` -- a local serving, never a forward. It is counted
+     apart (`sync=N` on the row, when the window holds one) and stays in
+     `ttft` / numbered as before, so it moves no verdict; a RELAYED
+     `stream:false` answer still prints none.
   T5 Per-model distinct counts are the control that catches a mis-read: on a
      frozen counter the same value appears for every model, on a fixed one they
      differ. `--by-model` prints it; it never changes a verdict.
@@ -115,6 +120,9 @@ RELAY_TRANSITION_RE = re.compile(r"(?:→|->)\s*(NOMINAL|AUTONOMOUS)\b")
 RELAY_FALLBACK = (("healthy again", "NOMINAL"), ("DOWN after", "AUTONOMOUS"))
 TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?Z\s")
 TTFT_RE = re.compile(r"\[ttft\]")
+# #1566: the flag is the [ttft] grammar's LAST token -- anchored on the end of
+# the line, never on the bare word (a model id can be `sync-…`).
+TTFT_SYNC = re.compile(r"\[ttft\].* total=-?\d+ms sync\s*$")
 REQN_RE = re.compile(r"reqN=(\d+)")
 MODEL_RE = re.compile(r"model=(\S+)")
 STARTUP_MARKER = "[Relay] sidecar mode:"
@@ -185,6 +193,9 @@ def _window_stats(lines: list[str]) -> dict:
     return {
         "lines": len(lines),
         "ttft": len(ttft),
+        # (#1566) the [ttft] lines flagged `sync`: local buffered answers,
+        # already inside `ttft` -- a count apart, no verdict reads it.
+        "ttft_sync": sum(1 for l in ttft if TTFT_SYNC.search(l)),
         "ttft_numbered": numbered,
         "ttft_without_reqN": len(ttft) - numbered,
         "request_lines": len(requests),
@@ -346,6 +357,8 @@ def _fmt_row(label: str, row: dict, verdict: str | None = None) -> str:
         f"{k}x{v}" for k, v in sorted(row["reqN_counts"].items(), key=lambda kv: int(kv[0]))
     )
     extra = f" numbered={row['ttft_numbered']} no_reqN={row['ttft_without_reqN']}" if row["ttft_without_reqN"] else ""
+    if row.get("ttft_sync"):
+        extra += f" sync={row['ttft_sync']}"
     return (
         f"[relay-reqN] {label} ttft={row['ttft']} request_lines={row['request_lines']}"
         f" distinct_reqN={row['distinct_reqN']}{extra} verdict={verdict or row['verdict']}"

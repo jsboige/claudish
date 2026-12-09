@@ -36,8 +36,13 @@ import {
 // `headers` and `total` may be -1 ("not measured" — never a bogus sum with -1).
 // `closed`/`stop` may be `?`. Field order is load-bearing for latency
 // histograms and (pid, reqN) joins; units are suffixed on every numeric field.
+// ` sync` (#1566) is an optional trailing flag with no value: present ONLY on
+// the line of an answer buffered for a `stream:false` client.
 const TTFT_RE =
-  /^  \[ttft\] (\S+) model=(\S+) reqN=(\d+) headers=(-?\d+)ms firstEvent=(\d+)ms total=(-?\d+)ms$/;
+  /^ {2}\[ttft\] (\S+) model=(\S+) reqN=(\d+) headers=(-?\d+)ms firstEvent=(\d+)ms total=(-?\d+)ms(?: sync)?$/;
+/** Same contract, the flag captured (`undefined` = streamed). */
+const TTFT_FLAG_RE =
+  /^ {2}\[ttft\] (\S+) model=(\S+) reqN=(\d+) headers=(-?\d+)ms firstEvent=(\d+)ms total=(-?\d+)ms( sync)?$/;
 const RESP_RE =
   /^  \[resp\] (\S+) model=(\S+) reqN=(\d+) events~=(\d+) bytes=(\d+) closed=(\S+) stop=(\S+) (\d+)ms -> (\S+)$/;
 
@@ -69,18 +74,73 @@ describe("ttftMarkerLine — the [ttft] producer", () => {
 
   test("every fixture line matches the contract AND is builder-reproducible", () => {
     // Inputs per fixture line, in order (see provenance in the fixture header).
-    const inputs: Array<[string, string, number, number | undefined, number]> = [
+    // 6th element = `buffered` (#1566): absent on the four pre-flag lines.
+    const inputs: Array<[string, string, number, number | undefined, number, boolean?]> = [
       ["anthropic", "glm-5.2", 0, 2881, 3],
       ["openai", "glm-5.2", 1, 4335, 3],
       ["responses", "gpt-5.6-sol", 42, 1204, 87],
       ["anthropic", "glm-5.2", 7, undefined, 903],
+      ["openai", "glm-5.4", 61, 42117, 12, true],
     ];
     const lines = fixtureLines("ttft-lines.txt");
     expect(lines.length).toBe(inputs.length);
     lines.forEach((line, i) => {
       expect(TTFT_RE.test(line), `fixture line must match contract: "${line}"`).toBe(true);
-      const [label, model, reqN, hdr, fe] = inputs[i];
-      expect(ttftMarkerLine(label, model, reqN, hdr, fe)).toBe(line + "\n");
+      const [label, model, reqN, hdr, fe, buffered] = inputs[i];
+      expect(ttftMarkerLine(label, model, reqN, hdr, fe, { buffered })).toBe(line + "\n");
+    });
+  });
+
+  describe("#1566 — the `sync` flag of a buffered (stream:false) answer", () => {
+    test("a buffered answer's line ends with the flag — a bare trailing token, after total", () => {
+      expect(ttftMarkerLine("openai", "glm-5.4", 61, 42117, 12, { buffered: true })).toBe(
+        "  [ttft] openai model=glm-5.4 reqN=61 headers=42117ms firstEvent=12ms total=42129ms sync\n"
+      );
+    });
+
+    test("a streamed answer's line is byte-for-byte the pre-flag shape (absent, false and empty opts)", () => {
+      const preFlag =
+        "  [ttft] openai model=glm-5.4 reqN=61 headers=42117ms firstEvent=12ms total=42129ms\n";
+      expect(ttftMarkerLine("openai", "glm-5.4", 61, 42117, 12)).toBe(preFlag);
+      expect(ttftMarkerLine("openai", "glm-5.4", 61, 42117, 12, {})).toBe(preFlag);
+      expect(ttftMarkerLine("openai", "glm-5.4", 61, 42117, 12, { buffered: false })).toBe(preFlag);
+    });
+
+    test("the flag changes nothing else: the -1 rule holds under it", () => {
+      expect(ttftMarkerLine("anthropic", "glm-5.4", 5, undefined, 903, { buffered: true })).toBe(
+        "  [ttft] anthropic model=glm-5.4 reqN=5 headers=-1ms firstEvent=903ms total=-1ms sync\n"
+      );
+    });
+
+    test("lockstep: a full-line regex written BEFORE the flag drops a sync line; the contract's reads it", () => {
+      // The pre-#1566 consumer contract, verbatim — what a reader still carrying
+      // it does with the new line. This is the reason the fixture header says
+      // "update the consumer regexes in lockstep". (` {2}` is that contract's
+      // two literal spaces, spelled for lint rule noMultipleSpacesInRegularExpressionLiterals.)
+      const PRE_FLAG_RE =
+        /^ {2}\[ttft\] (\S+) model=(\S+) reqN=(\d+) headers=(-?\d+)ms firstEvent=(\d+)ms total=(-?\d+)ms$/;
+      const streamed = ttftMarkerLine("responses", "gpt-5.6-sol", 42, 1204, 87).trimEnd();
+      const buffered = ttftMarkerLine("responses", "gpt-5.6-sol", 43, 1204, 87, {
+        buffered: true,
+      }).trimEnd();
+      expect(PRE_FLAG_RE.test(streamed)).toBe(true);
+      expect(PRE_FLAG_RE.test(buffered)).toBe(false);
+      expect(TTFT_RE.test(buffered)).toBe(true);
+      // group 7 is the flag (1 label, 2 model, 3 reqN, 4 headers, 5 firstEvent, 6 total)
+      expect(TTFT_FLAG_RE.exec(buffered)![7]).toBe(" sync");
+      expect(TTFT_FLAG_RE.exec(streamed)![7]).toBeUndefined();
+    });
+
+    test("the flag is one spelling: no value form, no doubled space, nothing after it", () => {
+      const line = ttftMarkerLine("anthropic", "m", 1, 2, 3, { buffered: true });
+      expect(line).not.toContain("sync=");
+      // The two leading spaces are contract; none is doubled after them.
+      expect(line.slice(2)).not.toContain("  ");
+      expect(line.endsWith("ms sync\n")).toBe(true);
+      expect(TTFT_RE.test(line.trimEnd())).toBe(true);
+      // A reader that captured `(\S+)$` before the flag would now take `sync`
+      // for the total: the total is only ever read BEFORE the flag.
+      expect(TTFT_RE.exec(line.trimEnd())![6]).toBe("5");
     });
   });
 });

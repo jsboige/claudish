@@ -2351,6 +2351,22 @@ export class ComposedHandler implements ModelHandler {
       }
     };
 
+    // Non-streaming clients (notably Claude Code's `/compact`, and any caller that
+    // sent `stream: false`) expect a single JSON `message` body, NOT SSE. Every
+    // adapter drives the upstream provider in streaming mode and the whole pipeline
+    // emits Claude SSE, so we buffer that translated SSE back into one Anthropic
+    // message here. Mirrors request-logger.ts's `stream` definition exactly
+    // (`body.stream === true` ⇒ streaming; anything else ⇒ sync). NativeHandler
+    // already honors this for Anthropic-direct; this closes the same gap for every
+    // proxied/composed model. See collect-sse-message.ts.
+    //
+    // #1566: decided BEFORE the parsers are built, because their `[ttft]` line is
+    // written inside the stream they return — one expression, one decision. A
+    // buffered answer's line carries the `sync` flag: it is a LOCAL serving
+    // (never a forward), and until the flag it read exactly like a relayed
+    // stream on a sidecar row.
+    const wantsStreaming = payload?.stream === true;
+
     const streamResponse = this.handleStream(
       c,
       response,
@@ -2371,18 +2387,12 @@ export class ComposedHandler implements ModelHandler {
         } catch {
           return null;
         }
-      }
+      },
+      // #1566 — true when the answer is buffered just below (a `stream:false`
+      // client): the three [ttft] parsers then flag their line `sync`.
+      !wantsStreaming
     );
 
-    // Non-streaming clients (notably Claude Code's `/compact`, and any caller that
-    // sent `stream: false`) expect a single JSON `message` body, NOT SSE. Every
-    // adapter drives the upstream provider in streaming mode and the whole pipeline
-    // emits Claude SSE, so we buffer that translated SSE back into one Anthropic
-    // message here. Mirrors request-logger.ts's `stream` definition exactly
-    // (`body.stream === true` ⇒ streaming; anything else ⇒ sync). NativeHandler
-    // already honors this for Anthropic-direct; this closes the same gap for every
-    // proxied/composed model. See collect-sse-message.ts.
-    const wantsStreaming = payload?.stream === true;
     if (wantsStreaming) {
       this.markServedModel(streamResponse);
       return streamResponse;
@@ -2532,7 +2542,11 @@ export class ComposedHandler implements ModelHandler {
     toolNameMap?: Map<string, string>,
     onComplete?: (input: number, output: number) => void,
     headerLatencyMs?: number, // dispatch → upstream headers (for the [ttft] marker)
-    retryUpstream?: () => Promise<Response | null> // transparent in-stream retry (#65: responses + openai-sse + anthropic-sse lanes)
+    retryUpstream?: () => Promise<Response | null>, // transparent in-stream retry (#65: responses + openai-sse + anthropic-sse lanes)
+    // #1566 — true when the caller buffers this stream into one JSON message
+    // (a `stream:false` client): the three [ttft] parsers then flag their line
+    // `sync`. False/absent = streamed as parsed, line unchanged.
+    buffered?: boolean
   ): Response {
     // #518: the seed identity. Same extractor as the dwell seam (#91 p4) so
     // "a session" means the same thing here as everywhere else in the proxy.
@@ -2637,7 +2651,8 @@ export class ComposedHandler implements ModelHandler {
           // invalid_prompt transparent retry (#65) — same doFetch re-issue the
           // responses lane uses; the marker carries the provider for counting.
           { retryUpstream: retryUpstreamBounded, providerName: this.provider.name },
-          priorInputTokens
+          priorInputTokens,
+          buffered
         );
 
       case "openai-responses-sse":
@@ -2658,6 +2673,7 @@ export class ComposedHandler implements ModelHandler {
           headerLatencyMs,
           retryUpstream: retryUpstreamBounded,
           providerName: this.provider.name,
+          buffered,
         });
 
       case "anthropic-sse":
@@ -2679,6 +2695,7 @@ export class ComposedHandler implements ModelHandler {
           headerLatencyMs,
           retryUpstream: retryUpstreamBounded,
           providerName: this.provider.name,
+          buffered,
         });
 
       case "gemini-sse": {
