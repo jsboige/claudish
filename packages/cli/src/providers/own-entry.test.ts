@@ -10,21 +10,27 @@
  * answers the `Object` function for the first and `Object.prototype` for the
  * second, where the rest of the code expects a string.
  *
- * Two pins here:
+ * Three pins here:
  *   1. behaviour — `ownEntry` refuses the inherited keys, and `parseModelSpec`
  *      hands back the raw name it was given, never a function or a prototype;
- *   2. structure — no production source under this directory bracket-reads one
+ *   2. the proxy's own gate — `isKnownProviderName(parsed.provider)`, the call
+ *      shape of the explicit-spec check in `proxy-server.ts`, refuses a
+ *      prototype name instead of throwing on it. Measured before the port, on
+ *      pristine v14: `constructor@model` parsed to the `Object` function and
+ *      the gate threw `TypeError: name.toLowerCase is not a function`;
+ *   3. structure — no production source under this directory bracket-reads one
  *      of the maps named below. A new bracket read fails here, not in a 500.
  *
- * What this file cannot pin: the routing answer downstream of the parse. A
- * prototype name reaches the "unknown provider" refusal through
- * `isKnownProviderName`, which is v14's own gate rather than main's guard.
+ * What this file cannot pin: the HTTP status the proxy answers downstream of
+ * that refusal. v14's gate is `isKnownProviderName`, not main's §6b guard,
+ * which lives in `proxy-server.ts` and is not ported here.
  */
 import { describe, expect, test } from "bun:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { parseModelSpec } from "./model-parser.js";
 import { ownEntry } from "./own-entry.js";
+import { isKnownProviderName } from "./unknown-shortcut.js";
 
 const INHERITED_KEYS = ["constructor", "__proto__", "toString", "hasOwnProperty", "valueOf"];
 
@@ -53,6 +59,22 @@ describe("parseModelSpec — the provider half stays a string", () => {
       expect(parsed.provider).toBe(key.toLowerCase());
     });
   }
+});
+
+describe("the proxy gate's call shape — isKnownProviderName(parsed.provider)", () => {
+  // The two inherited keys the parse can reach: the provider half is
+  // lowercased before the lookup, so `toString` never finds `Object.prototype`.
+  for (const key of ["constructor", "__proto__"]) {
+    test(`'${key}@model' is refused as unknown, never thrown on`, () => {
+      const parsed = parseModelSpec(`${key}@some-model`);
+      expect(() => isKnownProviderName(parsed.provider)).not.toThrow();
+      expect(isKnownProviderName(parsed.provider)).toBe(false);
+    });
+  }
+
+  test("control — a real shortcut is known", () => {
+    expect(isKnownProviderName(parseModelSpec("or@some-model").provider)).toBe(true);
+  });
 });
 
 describe("structure — no production source bracket-reads these maps", () => {
