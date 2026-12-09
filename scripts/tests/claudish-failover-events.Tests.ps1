@@ -1083,6 +1083,21 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
         $import = @(Get-CollectorCommands 'Import-Module')[0]
         $ioStep = @(Get-CollectorCommands 'Format-CollectorStepLine' | Where-Object { (Get-ArgumentAfter $_ 'Step') -eq "'io-priority'" })
         $ioStep.Count | Should -Be 1
+        # ... and UNCONDITIONALLY: the raise and its line are direct statements
+        # of the script body, inside no if, switch, loop or try. The line moved
+        # into the window read's own `if ($logsBound.Run)` is still at script
+        # level and still precedes the first docker read - and goes missing on
+        # the tick that skips that read (bench 09/12: that mutant survived
+        # every pin until this one).
+        foreach ($n in @($raise[0], $ioStep[0])) {
+            $enclosing = $null
+            $p = $n.Parent
+            while ($null -ne $p) {
+                if ($p -is [System.Management.Automation.Language.IfStatementAst] -or $p -is [System.Management.Automation.Language.SwitchStatementAst] -or $p -is [System.Management.Automation.Language.LoopStatementAst] -or $p -is [System.Management.Automation.Language.TryStatementAst]) { $enclosing = $p.GetType().Name; break }
+                $p = $p.Parent
+            }
+            $enclosing | Should -BeNullOrEmpty
+        }
         $firstDockerStep = @(Get-CollectorCommands 'Format-CollectorStepLine' | Where-Object { (Get-ArgumentAfter $_ 'Step') -eq "'docker-logs-since'" })[0]
         $firstDocker = @(Get-CollectorCommands 'Invoke-DockerEventsBounded' | Sort-Object { $_.Extent.StartOffset })[0]
         $start.Extent.StartOffset | Should -BeLessThan $import.Extent.StartOffset
