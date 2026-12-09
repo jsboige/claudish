@@ -19,6 +19,9 @@ import { Agent } from "undici";
 
 // Custom undici agent with long timeouts for local LLM inference
 // Default undici headersTimeout is 30s which is too short for prompt processing
+// ⚠ Under Bun these timers do not bound the fetch (#1590, measured 08/12): the
+// init below died at 360 s against a server holding its headers 420 s. The bound
+// in force is the signal built in getRequestInit().
 const localProviderAgent = new Agent({
   headersTimeout: 600000, // 10 minutes for headers (prompt processing time)
   bodyTimeout: 600000, // 10 minutes for body (generation time)
@@ -83,6 +86,16 @@ export class LocalTransport implements ProviderTransport {
       // @ts-ignore - undici dispatcher for long-timeout local inference
       dispatcher: localProviderAgent,
       signal: AbortSignal.timeout(600000), // 10 minutes
+      // #1590 (hub side): Bun's fetch has an OWN bound on the wait for headers
+      // (~300 s, enforced by a ~60 s sweep) and does not honour the agent's
+      // headersTimeout. Measured in-image on bun 1.4.5, 08/12: this init
+      // verbatim died at 360 458 ms (TimeoutError, code 23) against a server
+      // holding its headers 420 s; the same init + `timeout: false` got them
+      // at 420 006 ms. `false` hands the bound back to the signal above, so
+      // "10 minutes" is what the request really has. The signal stays in force
+      // with it off: on a 5 s stand-in, a withheld-header call was cut at
+      // 5 011 ms and a trickled body at 5 001 ms -- a TOTAL for the call.
+      timeout: false,
     };
   }
 
