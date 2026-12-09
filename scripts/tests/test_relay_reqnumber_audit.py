@@ -123,6 +123,29 @@ check("#1566: a sync line is never 'unnumbered'", mixed["ttft_without_reqN"] == 
 sync_only = audit([startup(0), sync_line, request_line(3)])
 check("#1566: a window of local servings is LOCAL-SERVING, not NO-TRAFFIC", sync_only["window_verdict"] == "LOCAL-SERVING", str(sync_only["window_verdict"]))
 
+# --- #1566 g2: a `relay`-labelled sync line IS a forward ----------------------
+# Same trailing token, opposite fact: the NOMINAL relay served a BUFFERED
+# forward. It keeps the relay's assigned number and belongs in the numbering
+# stats -- the label, never the flag alone, is the partition.
+
+relay_sync = ttft(4, 3).replace("[ttft] anthropic", "[ttft] relay") + " sync"
+with_relay_sync = audit([startup(0), ttft(1, 1), ttft(2, 2), relay_sync])
+check(
+    "#1566 g2: a relay sync line is relayed volume, not a local serving",
+    with_relay_sync["ttft_relayed"] == 3 and with_relay_sync["ttft_local_sync"] == 0,
+    f"{with_relay_sync['ttft_relayed']} / {with_relay_sync['ttft_local_sync']}",
+)
+check(
+    "#1566 g2: its number counts in the numbering stats",
+    with_relay_sync["distinct_reqN"] == 3 and with_relay_sync["verdict"] == "FIXED",
+    f"{with_relay_sync['distinct_reqN']} {with_relay_sync['verdict']}",
+)
+check(
+    "#1566 g2: it is never 'unnumbered'",
+    with_relay_sync["ttft_without_reqN"] == 0,
+    str(with_relay_sync["ttft_without_reqN"]),
+)
+
 # --- INCONCLUSIVE / NO-TRAFFIC ------------------------------------------------
 
 one = audit([startup(0), ttft(1, 7)])

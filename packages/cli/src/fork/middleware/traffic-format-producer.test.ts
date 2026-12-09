@@ -36,7 +36,9 @@ import {
 // `headers` and `total` may be -1 ("not measured" — never a bogus sum with -1).
 // `closed`/`stop` may be `?`. Field order is load-bearing for latency
 // histograms and (pid, reqN) joins; units are suffixed on every numeric field.
-// #1566: ` sync` is the ONE optional trailing token (a buffered local answer).
+// #1566: ` sync` is the ONE optional trailing token (the client received a
+// BUFFERED answer). On a parser label the answer was served locally; on `relay`
+// (#1566 g2) it was a buffered forward served by the hub.
 const TTFT_RE =
   /^  \[ttft\] (\S+) model=(\S+) reqN=(\d+) headers=(-?\d+)ms firstEvent=(\d+)ms total=(-?\d+)ms( sync)?$/;
 const RESP_RE =
@@ -78,6 +80,9 @@ describe("ttftMarkerLine — the [ttft] producer", () => {
       // #1566 — PRODUCER-BUILT: no wild corpus predates the flag.
       ["openai", "glm-5.4", 12, 360001, 3, { sync: true }],
       ["anthropic", "glm-5.2", 13, undefined, 942, { sync: true }],
+      // #1566 g2 — the NOMINAL relay's buffered forward: label `relay`, the
+      // client's requested model, firstEvent = buffered-body arrival.
+      ["relay", "glm-5.4", 14, 2881, 119534, { sync: true }],
     ];
     const lines = fixtureLines("ttft-lines.txt");
     expect(lines.length).toBe(inputs.length);
@@ -119,6 +124,26 @@ describe("ttftMarkerLine — the [ttft] producer", () => {
       ttftMarkerLine("openai", "glm-5.4", 12, 360001, 3).trimEnd()
     );
     expect(TTFT_RE.test(flagged)).toBe(true);
+  });
+
+  test("#1566 g2 — the LABEL partitions a local sync serving from a relayed one", () => {
+    // Same flag, two different facts. A reader that treats every ` sync` line as
+    // locally served would mis-file a relayed buffered forward as local volume —
+    // and the relay audit would exclude it from the numbering it exists to
+    // complete. `relay` is the only non-parser label.
+    const local = ttftMarkerLine("openai", "glm-5.4", 12, 360001, 3, { sync: true }).trimEnd();
+    const relayed = ttftMarkerLine("relay", "glm-5.4", 14, 2881, 119534, { sync: true }).trimEnd();
+    const labelOf = (line: string) => /^ {2}\[ttft\] (\S+) /.exec(line)?.[1];
+    expect(labelOf(local)).toBe("openai");
+    expect(labelOf(relayed)).toBe("relay");
+    expect(local.endsWith(" sync")).toBe(true);
+    expect(relayed.endsWith(" sync")).toBe(true);
+    // Both remain readable by the unanchored consumers (MCP + both scripts).
+    for (const line of [local, relayed]) {
+      expect(/\[ttft\] (\S+) model=(\S+)/.exec(line)?.slice(1)).toHaveLength(2);
+      expect(/reqN=(\d+)/.test(line)).toBe(true);
+      expect(TTFT_RE.test(line)).toBe(true);
+    }
   });
 });
 

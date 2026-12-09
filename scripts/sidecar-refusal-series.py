@@ -43,9 +43,12 @@ Five rules this reader enforces, each one a mistake already made:
 3. **The ratio is not a failure rate.** A refused request writes NO `[ttft]`
    line, so it is absent from the denominator: the printed number is refusals
    per 100 requests that reached a first event. It can exceed 100. A `[ttft]`
-   line ending in the bare ` sync` token (#1566) is a LOCAL serving, not a
-   relayed forward: it is counted apart (`ttft_local_sync`, and `local_sync=`
-   on the control line) and never enters the denominator.
+   line ending in the bare ` sync` token (#1566) whose label is a PARSER
+   (`openai`/`anthropic`/`responses`) is a LOCAL serving, not a relayed
+   forward: it is counted apart (`ttft_local_sync`, and `local_sync=` on the
+   control line) and never enters the denominator. A ` sync` line labelled
+   `relay` (#1566 g2) is a buffered forward the hub served: it IS relayed
+   volume and stays in the denominator like any streamed forward.
 4. **A day with no line at all is named `absent`.** A corpus that writes on
    the 26/11 and on the 28/11 says nothing about the 27/11: the table would
    jump from one row to the other and a reader would take the 26/11 for the
@@ -107,10 +110,12 @@ DOCKER_TS = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?Z ")
 KV = re.compile(r"(\w+)=(\S+)")
 NONOK = re.compile(r"upstream-nonok\b")
 TTFT = re.compile(r"\[ttft\]")
-# A `[ttft]` line ending in the bare ` sync` token (#1566) is a LOCAL serving --
-# the client asked for a buffered answer and the relay did not serve it -- so it
-# is not relayed volume and never enters the denominator.
-TTFT_SYNC = re.compile(r"\[ttft\].*\bsync\s*$")
+# A `[ttft]` line ending in the bare ` sync` token (#1566) whose label is a
+# PARSER is a LOCAL serving -- the client asked for a buffered answer and the
+# local pipeline served it -- so it is not relayed volume and never enters the
+# denominator. The `relay` label (#1566 g2) is the exception: a buffered forward
+# the hub served is relayed volume, sync or not.
+TTFT_SYNC = re.compile(r"\[ttft\] (?!relay\b).*\bsync\s*$")
 REQUEST = re.compile(r"\[Request\]")
 
 # The refusal shape this series counts: a 429 whose body is 96 bytes.

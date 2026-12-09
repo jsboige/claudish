@@ -48,6 +48,8 @@ export interface TtftMarkerFlags {
  *
  * - `label` is the PARSER id (openai | anthropic | responses), not the
  *   provider billed — a GLM on the anthropic wire logs `[ttft] anthropic`.
+ *   `relay` (#1566 g2) is the one non-parser label: the NOMINAL relay served a
+ *   buffered forward, so no local parser ran.
  * - `headers` is dispatch → upstream response headers; `-1` means "not
  *   measured" and MUST also force `total=-1` (never a bogus sum with -1).
  * - On a NOMINAL relay these are the ONLY per-request volume lines (a forwarded
@@ -56,7 +58,11 @@ export interface TtftMarkerFlags {
  * - ` sync` (#1566) is the ONE optional token, always LAST: every reader that
  *   ignores it keeps parsing the line exactly as before. Absent = the answer
  *   was streamed to the client — or the line was written by an image built
- *   before #1566.
+ *   before #1566. It says the client received a BUFFERED answer, so on a parser
+ *   label it marks a LOCAL sync serving (a header-deadline fallthrough logs
+ *   `[ttft] openai … sync`), and on `relay` a buffered forward served by the
+ *   hub. Both are local *servings* of a buffered body; only the label tells
+ *   which process produced it.
  */
 export function ttftMarkerLine(
   label: string,
