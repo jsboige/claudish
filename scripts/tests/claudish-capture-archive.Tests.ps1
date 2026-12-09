@@ -1949,6 +1949,23 @@ Describe 'compress-captures.ps1 pack preset by set size (#1403) -- end to end' {
         ) -join "`r`n"
         [System.IO.File]::WriteAllText($script:PresetFake7z, $fakeBody, (New-Object System.Text.ASCIIEncoding))
 
+        # #1620: the real script resolves its off-site dir from the SEAT's
+        # CLAUDISH_GDRIVE_ROOT when the caller passes no -GDriveDir
+        # (compress-captures.ps1:235-237). The #1166 runners clear the variable
+        # for the whole run, but a DIRECT `Invoke-Pester` on this file does not
+        # go through them: on a seat that carries the variable, one direct run
+        # deposited 6 archives and the manifest into the real shared namespace
+        # (#1620) and reads 133/4 (reproduced 09/12 against a sentinel root).
+        # The block is now ARMED on every seat: the root names a temp sentinel,
+        # pre-created because an absent dir defers the copy. So a helper that
+        # stops isolating its child turns the archive pins red everywhere, CI
+        # included, and nothing real is ever within reach.
+        $script:PresetSavedRoot = [Environment]::GetEnvironmentVariable('CLAUDISH_GDRIVE_ROOT')
+        $script:PresetSentinel = New-Item -ItemType Directory -Path (Join-Path ([System.IO.Path]::GetTempPath()) ("cc-preset-offsite-" + [guid]::NewGuid().ToString('N')))
+        $script:PresetStore = Join-Path $script:PresetSentinel 'Backups-Cloud\claudish'
+        New-Item -ItemType Directory -Force -Path $script:PresetStore | Out-Null
+        $env:CLAUDISH_GDRIVE_ROOT = $script:PresetSentinel
+
         # ONE run of the REAL script under the CURRENT interpreter, with ONE
         # loose capture of $Bytes for yesterday, and no off-site directory.
         # Answers the capture day, the exit code, the journal lines (empty when
@@ -1966,7 +1983,12 @@ Describe 'compress-captures.ps1 pack preset by set size (#1403) -- end to end' {
                 # The child writes to stderr on some paths; under EAP='Stop' 5.1
                 # promotes the first redirected line to a terminating error
                 # (#1096/#1103 motif). 'Continue' keeps the child's stderr data.
-                $prevEap = $ErrorActionPreference
+                # #1620: the child must see an UNSET root - the same save /
+                # clear / restore as the exit and slot suites - or it resolves
+                # the off-site dir the caller never named.
+                $prevEap  = $ErrorActionPreference
+                $prevRoot = $env:CLAUDISH_GDRIVE_ROOT
+                $env:CLAUDISH_GDRIVE_ROOT = $null
                 $ErrorActionPreference = 'Continue'
                 try {
                     $runArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script:ScriptPath,
@@ -1975,7 +1997,7 @@ Describe 'compress-captures.ps1 pack preset by set size (#1403) -- end to end' {
                                  '-ProgressHeartbeatSec', '0') + $ExtraArgs
                     & (Get-Process -Id $PID).Path @runArgs *> $null
                     $rc = $LASTEXITCODE
-                } finally { $ErrorActionPreference = $prevEap }
+                } finally { $ErrorActionPreference = $prevEap; $env:CLAUDISH_GDRIVE_ROOT = $prevRoot }
                 $lines = @()
                 $journal = Join-Path $cap 'compaction.log'
                 if (Test-Path -LiteralPath $journal) { $lines = @(Get-Content -LiteralPath $journal) }
@@ -1997,7 +2019,8 @@ Describe 'compress-captures.ps1 pack preset by set size (#1403) -- end to end' {
         }
     }
     AfterAll {
-        Remove-Item -Recurse -Force $script:PresetFakeDir -ErrorAction SilentlyContinue
+        $env:CLAUDISH_GDRIVE_ROOT = $script:PresetSavedRoot
+        Remove-Item -Recurse -Force $script:PresetFakeDir, $script:PresetSentinel -ErrorAction SilentlyContinue
     }
 
     It 'a set under the default ceiling takes the SMALL preset, journaled before the call that applies it' {
@@ -2056,5 +2079,14 @@ Describe 'compress-captures.ps1 pack preset by set size (#1403) -- end to end' {
         (Get-JournalLine $r.Log 'PRESET').Count | Should -Be 0
         (Get-JournalLine $r.Log 'PROGRESS pack').Count | Should -Be 0
         $r.Archives | Should -Be 0
+    }
+
+    It 'the armed store is still EMPTY once every run above is done: no run reached an off-site dir (#1620)' {
+        # Last on purpose (tests run in definition order): it reads the
+        # namespace after the seven child runs above (the -WhatIf one never
+        # deposits). A helper that stops clearing the root fills this store
+        # AND reddens the archive pins.
+        $deposits = @(Get-ChildItem -Recurse -File -LiteralPath $script:PresetStore -ErrorAction SilentlyContinue | ForEach-Object Name)
+        $deposits | Should -BeNullOrEmpty
     }
 }
