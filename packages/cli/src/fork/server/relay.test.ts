@@ -3768,4 +3768,87 @@ describe("forwardToUpstream — a relayed request owns its request number", () =
     expect(requestNumberFor({})).toBe(before); // counter untouched
     expect(requestNumberFor(ctx.req.raw)).toBe(before); // request still unkeyed
   });
+
+  // ── #1566 g2 — a relayed buffered answer says so ──────────────────────────
+  // Before this grain a relayed `stream: false` answer was invisible on the
+  // seat: no capture, no [Request], and the [ttft] producers live in the LOCAL
+  // parsers. Measured on ai-01 08/12: four forwards served by the hub in
+  // 119-306 s, zero lines in the sidecar journal. One line now, label `relay`
+  // so it is distinguishable from a HEADER-DEADLINE FALLTHROUGH, which is
+  // served by the local pipeline and logs a parser label on the local number.
+
+  it("#1566 g2 — one `[ttft] relay … sync` line, on the relay's own reqN, with the client's model", async () => {
+    fetchImpl = async () =>
+      new Response(JSON.stringify({ type: "message", id: "m1", content: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    const ctx = mockForwardContext({});
+    let forwarded: Response | null = null;
+
+    const written = await captureStdout(async () => {
+      forwarded = await forwardToUpstream(ctx, { model: "glm-5.4", max_tokens: 8 }, state);
+      await drainResponse(forwarded);
+    });
+
+    const ttfts = written.filter((l) => l.includes("[ttft]"));
+    expect(ttfts).toHaveLength(1);
+    const line = ttfts[0]!.trimEnd();
+    // Anchored on purpose: this is the producer of the line, and the label +
+    // trailing token are the contract every consumer keys on.
+    expect(line).toMatch(
+      /^ {2}\[ttft\] relay model=glm-5\.4 reqN=\d+ headers=-?\d+ms firstEvent=\d+ms total=-?\d+ms sync$/
+    );
+    expect(line).toContain(`reqN=${requestNumberFor(ctx.req.raw)}`);
+    // Sidecar rule: `model=` is the CLIENT's requested id, pre-remap.
+    expect(line).toContain("model=glm-5.4");
+    // The answer itself is relayed unchanged — instrumentation only.
+    expect(forwarded!.status).toBe(200);
+    expect(forwarded!.headers.get("content-type")).toContain("application/json");
+  });
+
+  it("#1566 g2 — a streamed client's buffered relayed answer writes no sync line (one line per SYNC forward)", async () => {
+    // The token follows the REQUEST, as in grain 1: a streamed client that got
+    // a JSON answer the hub built (the #79 recoverable turn) did not ask for a
+    // buffered answer, and the line says ` sync` only when it did. The line is
+    // named "per served sync forward", never "per buffered body".
+    fetchImpl = async () =>
+      new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    const ctx = mockForwardContext({});
+
+    const written = await captureStdout(async () => {
+      await drainResponse(
+        await forwardToUpstream(ctx, { model: "glm-5.2", stream: true }, state)
+      );
+    });
+    expect(written.filter((l) => l.includes("[ttft]"))).toHaveLength(0);
+  });
+
+  it("#1566 g2 — a relayed 4xx gets no [ttft] line: its #763 line already speaks", async () => {
+    fetchImpl = async () =>
+      new Response('{"type":"error"}', {
+        status: 429,
+        headers: { "content-type": "application/json" },
+      });
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    const ctx = mockForwardContext({});
+
+    const written = await captureStdout(async () => {
+      await drainResponse(await forwardToUpstream(ctx, { model: "glm-5.2" }, state));
+    });
+    expect(written.filter((l) => l.includes("[ttft]"))).toHaveLength(0);
+  });
+
+  it("#1566 g2 — a fall-through writes no relay line either (nothing was served)", async () => {
+    fetchImpl = async () => new Response("boom", { status: 502 });
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    const ctx = mockForwardContext({});
+
+    const written = await captureStdout(async () => {
+      expect(await forwardToUpstream(ctx, { model: "glm-5.2" }, state)).toBeNull();
+    });
+    expect(written.filter((l) => l.includes("[ttft]"))).toHaveLength(0);
+  });
 });

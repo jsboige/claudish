@@ -161,6 +161,25 @@ def test_a_local_sync_serving_is_counted_apart_and_never_in_the_denominator():
     assert day["per_100_ttft"] == 100.0, day
 
 
+def test_a_relay_labelled_sync_line_is_forwarded_volume_and_stays_in_the_denominator():
+    # #1566 g2: same ` sync` flag, opposite fact. The `relay` label means the
+    # hub served a buffered forward: that IS relayed volume, so it must stay in
+    # the denominator and must not be filed as a local serving. The label is
+    # the partition -- a reader keying on the flag alone gets this wrong.
+    relayed = (
+        _ttft("2026-11-27T22:38:44.900000000Z").replace("[ttft] anthropic", "[ttft] relay")
+        + " sync"
+    )
+    path = _log([NONOK_429_96, _ttft("2026-11-27T22:38:40.000000000Z"), relayed])
+    rc, out, _ = _run(["--log", path, "--now", "2026-11-29T00:00:00Z", "--json"])
+    assert rc == 0, out
+    doc = json.loads(out)
+    day = [d for d in doc["days"] if d["day"] == "2026-11-27"][0]
+    assert day["ttft"] == 2, day
+    assert day["ttft_local_sync"] == 0, day
+    assert day["per_100_ttft"] == 50.0, day
+
+
 # 2. The kv pairs are read by name.
 
 def test_the_field_order_of_the_refusal_line_is_not_assumed():

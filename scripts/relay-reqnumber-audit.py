@@ -68,10 +68,12 @@ TRAPS (each one produces a wrong-but-plausible acceptance row):
      `stream: false` answer prints none, and a forward dying before its first
      useful event prints none either. So `distinct == numbered` is a comparison
      inside one life, never "distinct == requests relayed". A [ttft] line ending
-     in the bare ` sync` token (#1566) is a LOCAL serving, not a forward: it
-     takes the local counter's number, so it is counted apart
-     (`ttft_local_sync`) and excluded from the numbering stats and per-model
-     control.
+     in the bare ` sync` token (#1566) whose label is a PARSER is a LOCAL
+     serving, not a forward: it takes the local counter's number, so it is
+     counted apart (`ttft_local_sync`) and excluded from the numbering stats and
+     per-model control. A ` sync` line labelled `relay` (#1566 g2) IS a forward
+     the hub served (buffered): it keeps the relay's number and counts in the
+     numbering stats like any streamed forward — that label is the partition.
   T5 Per-model distinct counts are the control that catches a mis-read: on a
      frozen counter the same value appears for every model, on a fixed one they
      differ. `--by-model` prints it; it never changes a verdict.
@@ -119,10 +121,12 @@ RELAY_TRANSITION_RE = re.compile(r"(?:→|->)\s*(NOMINAL|AUTONOMOUS)\b")
 RELAY_FALLBACK = (("healthy again", "NOMINAL"), ("DOWN after", "AUTONOMOUS"))
 TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?Z\s")
 TTFT_RE = re.compile(r"\[ttft\]")
-# The #1566 local-serving marker: a [ttft] line ending in the bare ` sync`
-# token. Such a line is NOT a forward -- it carries the local counter's number,
-# so it must not enter the numbering stats.
-TTFT_SYNC_RE = re.compile(r"\bsync\s*$")
+# The #1566 LOCAL-serving marker: a [ttft] line ending in the bare ` sync`
+# token whose label is a parser. Such a line is NOT a forward -- it carries the
+# local counter's number, so it must not enter the numbering stats. A ` sync`
+# line labelled `relay` (#1566 g2) IS a forward the hub served (buffered): the
+# label is the partition, never the flag alone.
+TTFT_SYNC_RE = re.compile(r"\[ttft\] (?!relay\b).*\bsync\s*$")
 REQN_RE = re.compile(r"reqN=(\d+)")
 MODEL_RE = re.compile(r"model=(\S+)")
 STARTUP_MARKER = "[Relay] sidecar mode:"

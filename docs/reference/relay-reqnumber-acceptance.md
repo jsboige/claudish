@@ -83,7 +83,7 @@ then count the `[ttft]` lines, their distinct `reqN=` values and the `[Request]`
 | INCONCLUSIVE | fewer than 2 numbered `[ttft]` lines | no volume; re-read later |
 | NO-TRAFFIC | no `[ttft]` at all | nothing relayed; the seat leaves the count, reason stated |
 
-On a seat with the fix, `distinct == numbered` compares values inside **one** process life: a `stream: false` answer the relay serves prints no `[ttft]` line (one that falls through to the local pipeline prints a `[ttft] … sync` line since #1566, and such a window is LOCAL-SERVING by construction), and a forward that dies before its first useful event prints none either. It is never "distinct == requests relayed".
+On a seat with the fix, `distinct == numbered` compares values inside **one** process life: a `stream: false` answer the relay serves prints one `[ttft] relay … sync` line since #1566 g2 (and, before that grain, none), one that falls through to the local pipeline prints a `[ttft] … sync` parser-labelled line since #1566 (and such a window is LOCAL-SERVING by construction), and a forward that dies before its first useful event prints none either. It is never "distinct == requests relayed".
 
 #1193 closes when every relay seat has a FIXED row on a post-#1194 revision, or has left the count with a stated reason.
 

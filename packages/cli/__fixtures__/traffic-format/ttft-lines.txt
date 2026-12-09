@@ -2,18 +2,21 @@
 # Consumers: traffic-*.ps1 counts/joins, ad-hoc `grep '\[ttft\]'` volume checks (on a
 # NOMINAL relay these are the ONLY per-request volume lines), future field-parsing in
 # the RSM claudish_traffic tool (roo-extensions #3391).
-# Grammar (two leading spaces; label = PARSER, not provider billed):
+# Grammar (two leading spaces; label = PARSER, not provider billed — or `relay`):
 #   [ttft] <label> model=<model> reqN=<n> headers=<hdr|-1>ms firstEvent=<fe>ms total=<hdr+fe|-1>ms[ sync]
-# ` sync` (#1566) is the ONE optional token, always LAST: the answer was buffered
-# for a `stream:false` client (locally served) instead of being forwarded as it
-# arrived. Absent = streamed — or an image built before #1566. Readers ignore it.
+# ` sync` (#1566) is the ONE optional token, always LAST: the client received a
+# BUFFERED answer. On a parser label (openai|anthropic|responses) that is a LOCAL
+# serving (a header-deadline fallthrough, `stream` absent or false); on `relay`
+# (#1566 g2) it is a buffered forward the hub served. Absent = streamed — or an
+# image built before #1566. Readers ignore it. A raw `grep sync` does NOT
+# partition local from relayed: the label does.
 # Guard: change the builder -> traffic-format-producer.test.ts fails HERE, in the
 # emitting repo. Update the consumer regexes in lockstep.
 # Provenance: lines 1-2 are WILD (relay .46 myia-po-2023 docker logs 2026-10-07,
-# docker-timestamp prefix stripped); lines 3-6 are PRODUCER-BUILT to pin the
+# docker-timestamp prefix stripped); lines 3-7 are PRODUCER-BUILT to pin the
 # `responses` label (no Codex traffic on that corpus), the unknown-latency
-# shape headers=-1 -> total=-1 (never a bogus sum), and the #1566 ` sync` flag
-# (no wild corpus predates it).
+# shape headers=-1 -> total=-1 (never a bogus sum), the #1566 ` sync` flag and
+# the #1566-g2 `relay` label (no wild corpus predates either).
 
   [ttft] anthropic model=glm-5.2 reqN=0 headers=2881ms firstEvent=3ms total=2884ms
   [ttft] openai model=glm-5.2 reqN=1 headers=4335ms firstEvent=3ms total=4338ms
@@ -21,3 +24,4 @@
   [ttft] anthropic model=glm-5.2 reqN=7 headers=-1ms firstEvent=903ms total=-1ms
   [ttft] openai model=glm-5.4 reqN=12 headers=360001ms firstEvent=3ms total=360004ms sync
   [ttft] anthropic model=glm-5.2 reqN=13 headers=-1ms firstEvent=942ms total=-1ms sync
+  [ttft] relay model=glm-5.4 reqN=14 headers=2881ms firstEvent=119534ms total=122415ms sync

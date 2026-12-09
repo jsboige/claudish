@@ -42,7 +42,8 @@ import {
 import { isQuotaExhaustion } from "../failover.js";
 import { isKeylessExempt } from "../../handlers/shared/keyless-exempt.js";
 import { PROBE_HEADER, PROBE_MARKER } from "../../handlers/shared/liveness-probe.js";
-import { assignRequestNumber } from "../middleware/request-logger.js";
+import { assignRequestNumber, requestNumberFor } from "../middleware/request-logger.js";
+import { ttftMarkerLine } from "../../handlers/shared/traffic-markers.js";
 
 /** Headers we must not blindly forward to the upstream. */
 const HOP_BY_HOP = new Set([
@@ -810,6 +811,10 @@ export async function forwardToUpstream(
   let lastHeaderElapsedMs = 0;
   let lastWasFlipAbort = false;
   let fetchStartedAt = performance.now();
+  // #1566 g2 — when the hub's headers arrived, on the last attempt. The buffered
+  // branch below splits its elapsed time into the same `headers` / body fields a
+  // streamed forward reports, so one histogram reads both.
+  let headersAtMs = 0;
   // Path-aware forward: relay to the SAME route the client hit, so an OpenAI
   // request (/v1/chat/completions) reaches the hub's OpenAI ingress rather
   // than /v1/messages. Falls back to /v1/messages when the path is missing
@@ -850,6 +855,7 @@ export async function forwardToUpstream(
         timeout: false,
       };
       res = await fetch(`${state.upstream}${reqPath}`, forwardInit);
+      headersAtMs = performance.now();
       clearTimeout(headerTimer); // headers in → stop bounding; body is unbounded
       lastErr = null;
       break;
@@ -1050,6 +1056,36 @@ export async function forwardToUpstream(
     // #229: the hub may set the failover-notice header on this branch too (an
     // OpenAI client's non-streamed answer); this rebuild must not be where it dies.
     const text = await res.text().catch(() => "");
+    const bodyDoneAt = performance.now();
+    // #1566 g2 — a relayed BUFFERED answer used to leave no line at all: the
+    // two [ttft] producers live in the local parsers, and a NOMINAL relay
+    // writes neither a capture nor a [Request] line (#763). Measured on ai-01
+    // 08/12: four `stream`-less forwards (119-306 s, served by the hub) and
+    // nothing in the sidecar journal. One line per served sync forward, here:
+    // the same `[ttft]` shape every reader already parses, label `relay` to
+    // keep it distinct from a header-deadline fallthrough — which is served by
+    // the LOCAL pipeline and logs a parser label (`openai`/`anthropic`) with
+    // its own reqN. `reqN` is the number assignRequestNumber took above, so a
+    // sync relay now advances the counter visibly instead of invisibly.
+    // `firstEvent` on this label is the buffered body's arrival (there is no
+    // first `data:` line to observe); `headers` is dispatch → hub headers,
+    // exactly as a streamed forward reports it. Errors are excluded: a 4xx or a
+    // passed-through 529 already logs its own line (#763), one event one line.
+    const requestedSync = (body as { stream?: unknown } | undefined)?.stream !== true;
+    if (requestedSync && res.status < 400) {
+      const clientModel = (body as { model?: unknown } | undefined)?.model;
+      const headersAt = headersAtMs > 0 ? headersAtMs : bodyDoneAt;
+      process.stdout.write(
+        ttftMarkerLine(
+          "relay",
+          typeof clientModel === "string" && clientModel.length > 0 ? clientModel : "(relay)",
+          requestNumberFor(c.req.raw),
+          Math.round(headersAt - fetchStartedAt),
+          Math.round(bodyDoneAt - headersAt),
+          { sync: true }
+        )
+      );
+    }
     // #318 — a 503 (drain freeze, or any relayed error) is almost always
     // application/json, so THIS rebuild is the pass-through path for it. The
     // hub's Retry-After is the freeze's contract with the client ("retry in
@@ -1599,7 +1635,8 @@ async function probeAttempt(
         );
         return { ok: true, reason: "quota wall = liveness", ms: Date.now() - startedAt };
       }
-      // #1535 retouche: naming itself (the header set below) opts the probe
+      // #1535 retouche: naming itself (the liveness-probe header set above, line
+      // ~1558) opts the probe
       // into more than the uncapped path. On the hub the same header makes a
       // BUSY nominal answer at once — overload patience skipped
       // (composed-handler.ts, #1239), recovery walk skipped (proxy-server.ts)
