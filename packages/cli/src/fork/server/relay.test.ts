@@ -3808,6 +3808,56 @@ describe("forwardToUpstream — a relayed request owns its request number", () =
     expect(forwarded!.headers.get("content-type")).toContain("application/json");
   });
 
+  it("#1566 g2 — `headers` is the hub's headers and `firstEvent` the body's own arrival: the split is measured apart", async () => {
+    // Coordinator's mutant R8 on this grain: `headers` reporting the WHOLE
+    // elapsed time (body folded in) left every other test green, because the
+    // anchored regex accepts any `headers=-?\d+`. The split is only a fact if
+    // the two halves are observed apart: this hub answers with its Response
+    // after HEADERS_DELAY_MS and emits the body BODY_DELAY_MS later still. Each
+    // half is then bounded on BOTH sides, at the midpoint of what a wrong
+    // reading would report:
+    //
+    //   true                 headers ≈ 300   firstEvent ≈ 600
+    //   body in `headers`    headers ≈ 900   firstEvent ≈ 600   (R8)
+    //   headers in the body  headers ≈ 300   firstEvent ≈ 900
+    //   halves swapped       headers ≈ 600   firstEvent ≈ 300
+    const HEADERS_DELAY_MS = 300;
+    const BODY_DELAY_MS = 600;
+    fetchImpl = async () => {
+      await new Promise((resolve) => setTimeout(resolve, HEADERS_DELAY_MS));
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          async start(controller) {
+            await new Promise((resolve) => setTimeout(resolve, BODY_DELAY_MS));
+            controller.enqueue(new TextEncoder().encode('{"type":"message","id":"m1"}'));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    };
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    const ctx = mockForwardContext({});
+
+    const written = await captureStdout(async () => {
+      await drainResponse(await forwardToUpstream(ctx, { model: "glm-5.4" }, state));
+    });
+
+    const ttfts = written.filter((l) => l.includes("[ttft]"));
+    expect(ttfts).toHaveLength(1);
+    const line = ttfts[0]!.trimEnd();
+    const headers = Number(/headers=(-?\d+)ms/.exec(line)![1]);
+    const firstEvent = Number(/firstEvent=(-?\d+)ms/.exec(line)![1]);
+    expect(line).toContain(`total=${headers + firstEvent}ms`);
+    // A timer never fires meaningfully early, so the `headers` floor is safe;
+    // each other bound sits 150 ms from the true reading and 150 ms from the
+    // nearest wrong one.
+    expect(headers).toBeGreaterThanOrEqual(HEADERS_DELAY_MS - 20);
+    expect(headers).toBeLessThan((HEADERS_DELAY_MS + BODY_DELAY_MS) / 2);
+    expect(firstEvent).toBeGreaterThanOrEqual((HEADERS_DELAY_MS + BODY_DELAY_MS) / 2);
+    expect(firstEvent).toBeLessThan(BODY_DELAY_MS + HEADERS_DELAY_MS / 2);
+  });
+
   it("#1566 g2 — a streamed client's buffered relayed answer writes no sync line (one line per SYNC forward)", async () => {
     // The token follows the REQUEST, as in grain 1: a streamed client that got
     // a JSON answer the hub built (the #79 recoverable turn) did not ask for a
