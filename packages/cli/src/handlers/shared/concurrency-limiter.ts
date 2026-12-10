@@ -26,6 +26,11 @@
  *    whose work outlives a promise — a response BODY being streamed — can hold
  *    the slot until that work ends. `holdSlotForResponseBody()` is that caller's
  *    wrapper; `run()` is unchanged in behavior and now rests on `acquire()`.
+ *  - #1635: `acquire(waitBudgetMs?, signal?)` also takes the CLIENT's abort
+ *    signal. A waiter whose client left is spliced out of the FIFO and rejects
+ *    without ever taking a slot, so the transport makes no upstream call for
+ *    it. The wait stays unbounded otherwise — bounding the nominal's queue
+ *    wait would change who pays, and that is not this knob's business.
  */
 import { log } from "../../logger.js";
 
@@ -37,6 +42,39 @@ export class StepBusyError extends Error {
     super(`ConcurrencyLimiter("${label}"): no slot freed within the ${waitedMs}ms bounded wait`);
     this.name = "StepBusyError";
   }
+}
+
+/**
+ * #1635 — the rejection a waiter gets when its client left while it was queued.
+ *
+ * Shaped exactly like a `fetch` refusal on an aborted signal ("The operation
+ * was aborted.", name "AbortError"), which is what every abort site in this
+ * proxy already produces. ComposedHandler gates its client-gone answer on the
+ * SIGNAL, never on the error class, so no caller has to learn a new type.
+ */
+const CLIENT_GONE = Symbol.for("claudish.clientGone");
+
+function clientGoneError(): Error {
+  const err = new Error("The operation was aborted.");
+  err.name = "AbortError";
+  // A splice is not a fetch failure: a transport that re-labels AbortError
+  // (openai.ts turns it into OpenAITimeoutError and logs "timed out after
+  // 30s") must be able to tell OUR rejection from the fetch's, or every
+  // departed waiter writes a false timeout line — in the log the #1635
+  // post-deploy measurement of the dead share will be read from. The marker
+  // is precise; the #1209 pin on that class for a client-cancelled FETCH
+  // stays exactly as it was.
+  Object.defineProperty(err, CLIENT_GONE, { value: true });
+  return err;
+}
+
+/** True for the rejection a spliced waiter gets — never for a fetch's abort. */
+export function isClientGoneError(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    (err as Record<symbol, unknown>)[CLIENT_GONE] === true
+  );
 }
 
 export class ConcurrencyLimiter {
@@ -60,8 +98,12 @@ export class ConcurrencyLimiter {
    * promise decrements `active` for a waiter that will never increment it,
    * permanently leaking the slot it meant to hand over.
    */
-  async run<T>(task: () => Promise<T>, waitBudgetMs?: number): Promise<T> {
-    const release = await this.acquire(waitBudgetMs);
+  async run<T>(
+    task: () => Promise<T>,
+    waitBudgetMs?: number,
+    signal?: AbortSignal
+  ): Promise<T> {
+    const release = await this.acquire(waitBudgetMs, signal);
     try {
       return await task();
     } finally {
@@ -84,44 +126,128 @@ export class ConcurrencyLimiter {
    * cancelled, or released explicitly by a caller discarding it, frees the slot
    * once — a double release would wake a waiter for a slot nobody holds and
    * undercount `active` for the rest of the process.
+   *
+   * `signal` (#1635): the client's request signal. A waiter whose client left
+   * is spliced out of the FIFO and rejects with an AbortError-shaped error —
+   * no slot taken, no upstream call. Before this, a departed client kept its
+   * place; when its turn came the transport called the provider anyway, got
+   * headers, and the body was cancelled at once (the `stop=client-cancel`
+   * corpse lines). Since #1497 holds a slot to the end of the body, those
+   * corpses were also what made the queue metastable: every client that gave
+   * up re-sent behind the dead copy of its own request.
    */
-  async acquire(waitBudgetMs?: number): Promise<() => void> {
+  async acquire(waitBudgetMs?: number, signal?: AbortSignal): Promise<() => void> {
     if (this.active >= this.max) {
-      let slot!: () => void;
-      const queued = new Promise<void>((resolve) => {
-        slot = resolve;
-        this.waiting.push(resolve);
-      });
-      if (waitBudgetMs !== undefined && waitBudgetMs > 0) {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const raced = await Promise.race([
-          queued.then(() => "slot" as const),
-          new Promise<"timeout">((resolve) => {
-            timer = setTimeout(() => resolve("timeout"), waitBudgetMs);
-          }),
-        ]).finally(() => {
-          if (timer !== undefined) clearTimeout(timer);
-        });
-        if (raced === "timeout") {
-          const i = this.waiting.indexOf(slot);
-          if (i >= 0) {
-            this.waiting.splice(i, 1);
-            throw new StepBusyError(this.label, waitBudgetMs);
-          }
-          // CR minor (race): a release fired between the race settling on
-          // "timeout" and this lookup — `indexOf === -1` means OUR resolver
-          // was already shifted out and called, and that release also
-          // decremented `active` for the waiter it woke. Throwing here would
-          // abandon a GRANTED slot: nobody re-transmits it, every later waiter
-          // stays stranded and `active` undercounts by one. Fall through and
-          // run the task on the slot we hold.
+      // #1635 — a client that is already gone is not ordered into the FIFO at
+      // all. `addEventListener("abort")` does not fire for a signal that
+      // aborted before the listener existed, so this check is what makes that
+      // case correct rather than a wait nobody will ever wake.
+      if (signal?.aborted) throw clientGoneError();
+      const waiter = this.enqueueWaiter();
+      const bounded = waitBudgetMs !== undefined && waitBudgetMs > 0;
+      // The race runs for a bounded wait and for a signalled one — the abort
+      // leg only exists when a signal was given, so a caller without one keeps
+      // the exact pre-#1635 structure and timing.
+      if (bounded || signal) {
+        const budgetMs = bounded ? waitBudgetMs : undefined;
+        const raced = await this.raceTheWait(waiter.promise, budgetMs, signal);
+        if (raced !== "slot" && !waiter.isGranted()) {
+          this.abandonWait(raced, waiter.slot, waitBudgetMs);
         }
+        // Granted: fall through and run on the slot we hold.
       } else {
-        await queued;
+        await waiter.promise;
       }
     }
     this.active++;
     return this.grant();
+  }
+
+  /**
+   * #431 / #1635 — order one waiter into the FIFO.
+   *
+   * `isGranted` is set synchronously by the release that CALLS our resolver —
+   * i.e. by the release that has already shifted it out of the FIFO and
+   * decremented `active` for us. Reading THIS (not only `indexOf`) makes the
+   * timeout/abort race verdict independent of how many microtask hops sit
+   * between the race settling and the caller's continuation: hop count is an
+   * engine detail, not a contract.
+   */
+  private enqueueWaiter(): { promise: Promise<void>; slot: () => void; isGranted: () => boolean } {
+    let granted = false;
+    let slot!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      slot = () => {
+        granted = true;
+        resolve();
+      };
+      this.waiting.push(slot);
+    });
+    return { promise, slot, isGranted: () => granted };
+  }
+
+  /**
+   * #431 / #1635 — the wait, raced against its budget and its client's signal.
+   * Same race shape #431 had, plus a third candidate for #1635.
+   *
+   * Deliberately NOT `async`: it returns the raced promise itself, so the
+   * caller's `await` sits on the same microtask distance as the inline
+   * `await Promise.race(...).finally(...)` it replaces. The #431 CR pins encode
+   * that distance — an earlier refactor of this fix into an `async` helper
+   * dropped one hop and turned them red.
+   */
+  private raceTheWait(
+    queued: Promise<void>,
+    budgetMs: number | undefined,
+    signal: AbortSignal | undefined
+  ): Promise<"slot" | "timeout" | "abort"> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    const candidates: Array<Promise<"slot" | "timeout" | "abort">> = [
+      queued.then(() => "slot" as const),
+    ];
+    if (budgetMs !== undefined) {
+      candidates.push(
+        new Promise<"timeout">((resolve) => {
+          timer = setTimeout(() => resolve("timeout"), budgetMs);
+        })
+      );
+    }
+    if (signal) {
+      candidates.push(
+        new Promise<"abort">((resolve) => {
+          onAbort = () => resolve("abort");
+          signal.addEventListener("abort", onAbort, { once: true });
+        })
+      );
+    }
+    return Promise.race(candidates).finally(() => {
+      if (timer !== undefined) clearTimeout(timer);
+      if (onAbort !== undefined && signal) signal.removeEventListener("abort", onAbort);
+    });
+  }
+
+  /**
+   * #431 / #1635 — a raced wait that ended WITHOUT a grant: splice our
+   * resolver out of the FIFO and reject. Never returns.
+   *
+   * CR minor (race, shared by #431 and #1635): the caller reaches here only
+   * when its waiter was NOT granted. A release that fired between the race
+   * settling and the caller's continuation has already shifted our resolver
+   * out of the FIFO, called it, and decremented `active` for the waiter it
+   * woke — throwing for a waiter like that would abandon a GRANTED slot:
+   * nobody re-transmits it, every later waiter strands and `active`
+   * undercounts by one. `isGranted` filters that case before this runs.
+   */
+  private abandonWait(raced: "timeout" | "abort", slot: () => void, waitBudgetMs?: number): never {
+    const i = this.waiting.indexOf(slot);
+    if (i >= 0) this.waiting.splice(i, 1);
+    throw raced === "timeout"
+      ? new StepBusyError(this.label, waitBudgetMs!)
+      : // #1635 — the client left while this waiter was queued: the splice
+        // keeps the next waiter's place, and the caller's own fetch closure
+        // refuses for the departed client.
+        clientGoneError();
   }
 
   /** The lease's single exit: idempotent, and it hands the slot to the next waiter. */

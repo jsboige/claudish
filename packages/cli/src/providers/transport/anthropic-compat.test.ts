@@ -425,6 +425,59 @@ describe("AnthropicProviderTransport busy bound applies to the first admission o
   }, 5000);
 });
 
+// #1635 — same wiring pin as OpenAIProviderTransport's: the anthropic-compat
+// transports (Z.AI, MiniMax, Kimi) share the cluster key and throttle in
+// synchronized bursts, so a corpse waiter here costs the whole lane. A queued
+// client-gone waiter must make ZERO upstream fetches.
+describe("AnthropicProviderTransport client-gone waiters (#1635)", () => {
+  const provider = {
+    name: "zai-coding",
+    baseUrl: "https://api.z.ai",
+    apiPath: "/v1/messages",
+    authScheme: "bearer",
+  } as RemoteProvider;
+
+  test("a queued request whose client aborts makes ZERO upstream fetches", async () => {
+    const transport = new AnthropicProviderTransport(provider, TEST_API_KEY, 1);
+    let upstream!: ReadableStreamDefaultController<Uint8Array>;
+    const holder = await transport.enqueueRequest(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              upstream = c;
+            },
+          }),
+          { status: 200 }
+        )
+    );
+    try {
+      const controller = new AbortController();
+      let waiterFetches = 0;
+      const waiter = transport.enqueueRequest(
+        async () => {
+          waiterFetches++;
+          return new Response('{"ok":true}', { status: 200 });
+        },
+        { signal: controller.signal }
+      );
+      await new Promise((r) => setTimeout(r, 10));
+      controller.abort();
+      const outcome = await settleWithin(waiter, 2000);
+      expect(outcome.status).toBe("rejected");
+      expect((outcome as { status: "rejected"; reason: Error }).reason.name).toBe("AbortError");
+      expect(waiterFetches).toBe(0); // ZERO upstream calls for the departed client
+    } finally {
+      upstream.close();
+      await holder.text();
+    }
+    const next = await transport.enqueueRequest(() =>
+      Promise.resolve(new Response('{"ok":true}', { status: 200 }))
+    );
+    expect(next.status).toBe(200);
+  }, 8000);
+});
+
 describe("AnthropicProviderTransport 429 quota-wall short-circuit", () => {
   const provider = {
     name: "minimax-coding",

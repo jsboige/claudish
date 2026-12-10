@@ -257,6 +257,62 @@ describe("OpenAIProviderTransport busy bound applies to the first admission only
   }, 5000);
 });
 
+// #1635 — the hub served corpses: a waiter whose client left kept its FIFO
+// place, and when its turn came the transport called the provider anyway
+// (`stop=client-cancel` under 1 s after a 20-min wait). The wiring that kills
+// it: ComposedHandler hands the transport the client's signal, and the
+// transport hands it to the limiter's WAIT. A queued client-gone waiter must
+// make ZERO upstream fetches.
+describe("OpenAIProviderTransport client-gone waiters (#1635)", () => {
+  test("a queued request whose client aborts makes ZERO upstream fetches", async () => {
+    const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key", 1);
+    let upstream!: ReadableStreamDefaultController<Uint8Array>;
+    // The holder's open, unread body keeps the only slot taken (#1487).
+    const holder = await transport.enqueueRequest(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              upstream = c;
+            },
+          }),
+          { status: 200 }
+        )
+    );
+    try {
+      const controller = new AbortController();
+      let waiterFetches = 0;
+      const waiter = transport.enqueueRequest(
+        async () => {
+          waiterFetches++;
+          return new Response('{"ok":true}', { status: 200 });
+        },
+        { signal: controller.signal }
+      );
+      // The waiter is queued behind the holder, its client then leaves.
+      await new Promise((r) => setTimeout(r, 10));
+      controller.abort();
+      const outcome = await settleWithin(waiter, 2000);
+      expect(outcome.status).toBe("rejected");
+      // #1635: the splice keeps the honest AbortError. openai.ts re-labels
+      // every OTHER AbortError as OpenAITimeoutError (and logs "timed out
+      // after 30s"); a client-gone waiter must not inherit that, or each
+      // departure writes a false timeout into the log the incident was
+      // diagnosed from. This assertion pins that bypass too.
+      expect((outcome as { status: "rejected"; reason: Error }).reason.name).toBe("AbortError");
+      expect(waiterFetches).toBe(0); // ZERO upstream calls for the departed client
+    } finally {
+      upstream.close();
+      await holder.text();
+    }
+    // The slot did not leak: the next request is served normally.
+    const next = await transport.enqueueRequest(() =>
+      Promise.resolve(new Response('{"ok":true}', { status: 200 }))
+    );
+    expect(next.status).toBe(200);
+  }, 8000);
+});
+
 describe("OpenAIProviderTransport 429 quota-wall short-circuit", () => {
   const WALL = '{"error":{"message":"You have exceeded your plan limit for this period"}}';
   const BURST = '{"error":{"message":"rate limited, slow down"}}';

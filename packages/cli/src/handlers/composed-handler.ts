@@ -1376,6 +1376,12 @@ export class ComposedHandler implements ModelHandler {
             // own 429 ladder (up to 60 s, 150 s under `Retry-After: 30`) runs
             // BEFORE the patience below is ever reached.
             livenessProbe: isLivenessProbe(c),
+            // #1635 — the client's signal, so a capped transport's FIFO never
+            // holds a waiter whose client is gone: it is spliced out, no slot,
+            // no upstream call. The catch below already answers a rejected
+            // admission as client-gone (gated on the SIGNAL, never the error
+            // class, which transports re-label).
+            signal: clientGone ?? undefined,
           })
         : await doFetch();
     } catch (error: any) {

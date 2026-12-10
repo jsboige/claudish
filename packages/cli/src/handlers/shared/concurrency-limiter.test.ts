@@ -239,6 +239,121 @@ describe("ConcurrencyLimiter", () => {
   });
 });
 
+// ── #1635: a queued waiter whose client left leaves the FIFO ────────────────
+//
+// The hub's glm-5.4 queue metastasized on 10/12: a client that gave up kept
+// its place, and when its turn came the hub called z.ai anyway — the corpse
+// lines (`stop=client-cancel` under 1 s after a 20-min wait). Since #1497
+// holds a slot to the end of the body, those corpses also carried a full
+// body lease each, so every impatient client re-sent behind the dead copy of
+// its own request. These pins hold the four ends: the splice, the rejection's
+// shape, the counts, and the grant-race fall-through.
+describe("ConcurrencyLimiter client-gone waiters (#1635)", () => {
+  test("an aborted waiter is spliced out, rejects AbortError-shaped, and its task never runs", async () => {
+    const limiter = new ConcurrencyLimiter(1, "client-gone");
+    let releaseHolder!: () => void;
+    const holder = limiter.run(
+      () => new Promise<void>((r) => { releaseHolder = r; })
+    );
+    await new Promise((r) => setTimeout(r, 5));
+
+    const controller = new AbortController();
+    let waiterRan = false;
+    const waiter = limiter.run(async () => { waiterRan = true; }, undefined, controller.signal);
+    await new Promise((r) => setTimeout(r, 5));
+    expect(limiter.queuedCount).toBe(1); // it WAS queued
+
+    controller.abort(); // the client leaves while queued
+    const outcome = await settleWithin(waiter, 1000);
+    expect(outcome).toEqual({ status: "rejected", reason: expect.any(Error) });
+    expect((outcome as { status: "rejected"; reason: Error }).reason.name).toBe("AbortError");
+    expect(waiterRan).toBe(false);          // its task never ran
+    expect(limiter.queuedCount).toBe(0);    // its resolver is gone from the FIFO
+
+    // The freed slot still serves the NEXT waiter, and no slot leaked.
+    releaseHolder();
+    await holder;
+    let nextRan = false;
+    await limiter.run(async () => { nextRan = true; });
+    expect(nextRan).toBe(true);
+    expect(limiter.activeCount).toBe(0);
+    expect(limiter.queuedCount).toBe(0);
+  });
+
+  test("an already-aborted signal never orders into the FIFO at all", async () => {
+    const limiter = new ConcurrencyLimiter(1, "already-gone");
+    let releaseHolder!: () => void;
+    const holder = limiter.run(
+      () => new Promise<void>((r) => { releaseHolder = r; })
+    );
+    await new Promise((r) => setTimeout(r, 5));
+
+    const controller = new AbortController();
+    controller.abort();
+    const outcome = await settleWithin(
+      limiter.run(async () => "never", undefined, controller.signal),
+      1000
+    );
+    expect(outcome.status).toBe("rejected");
+    expect((outcome as { status: "rejected"; reason: Error }).reason.name).toBe("AbortError");
+    // No resolver was pushed: the queue never held this waiter.
+    expect(limiter.queuedCount).toBe(0);
+    releaseHolder();
+    await holder;
+    expect(limiter.activeCount).toBe(0);
+  });
+
+  test("a waiter without a signal keeps today's unbounded FIFO wait", async () => {
+    const limiter = new ConcurrencyLimiter(1, "no-signal");
+    let releaseHolder!: () => void;
+    const holder = limiter.run(
+      () => new Promise<void>((r) => { releaseHolder = r; })
+    );
+    await new Promise((r) => setTimeout(r, 5));
+
+    let ran = false;
+    const waiter = limiter.run(async () => { ran = true; }); // no signal — legacy caller
+    await new Promise((r) => setTimeout(r, 30));
+    expect(ran).toBe(false); // still queued, no silent timeout, no silent abort
+    releaseHolder();
+    await holder;
+    await waiter;
+    expect(ran).toBe(true);
+  });
+
+  test("#1635 CR: an abort racing the grant is RUN, not abandoned (no stranded waiters)", async () => {
+    const limiter = new ConcurrencyLimiter(1, "abort-race");
+    let releaseHolder!: () => void;
+    const holder = limiter.run(
+      () => new Promise<void>((r) => { releaseHolder = r; })
+    );
+    await new Promise((r) => setTimeout(r, 5));
+
+    const controller = new AbortController();
+    let ran = false;
+    const waiter = limiter.run(async () => { ran = true; }, undefined, controller.signal);
+    await new Promise((r) => setTimeout(r, 5));
+
+    // The race window — the abort settling the outcome WHILE the release
+    // already shifted our resolver out of the FIFO — lives inside one
+    // microtask drain: `abort()` queues the await continuation, then the
+    // SYNCHRONOUS release below runs before that continuation, shifting and
+    // waking our resolver. Pre-fix thinking ("abort ⇒ always throw") would
+    // abandon a GRANTED slot: nobody re-transmits it, every later waiter
+    // strands while `active` undercounts by one. The fix falls through and
+    // runs the task on the slot it holds — same CR-minor reasoning as the
+    // #431 timeout race.
+    controller.abort();
+    releaseHolder();
+
+    await waiter; // never rejects under the fix — the granted slot runs the task
+    expect(ran).toBe(true);
+    await holder;
+    expect(limiter.activeCount).toBe(0);
+    expect(limiter.queuedCount).toBe(0);
+  });
+});
+
 // ── #1487: the slot covers the response BODY, not the headers ───────────────
 //
 // `fetch` settles when the headers arrive. `limiter.run(fetch)` gave the slot
