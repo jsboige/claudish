@@ -890,6 +890,16 @@ describe("#1544: a prototype-key provider half is an unknown provider — never 
     expect(re.test("PROVIDER_SHORTCUTS[providerPart] || providerPart")).toBe(true);
     expect(re.test("const keyInfo = API_KEY_MAP?.[name];")).toBe(true);
     expect(re.test("PROVIDER_SHORTCUTS?.[providerPart] || providerPart")).toBe(true);
+    // Whitespace is a CLASS, not a form (#641 R3). `X [k]` and a line-broken
+    // `X\n[k]` are legal reads that the `\s*` in the detector is there to catch;
+    // these two controls catch the loss of BOTH `\s*` (deleting either single
+    // site still absorbs the space, so each of them stays green on its own).
+    expect(re.test("const keyInfo = API_KEY_MAP [name];")).toBe(true);
+    expect(re.test("PROVIDER_SHORTCUTS\n  [providerPart] || providerPart")).toBe(true);
+    // `X ?. [k]` is the only control that catches the loss of EITHER single
+    // `\s*` site: one space sits before `?.` and one after it, so removing
+    // either site misses this string while every control above stays green.
+    expect(re.test("const keyInfo = API_KEY_MAP ?. [name];")).toBe(true);
     expect(re.test("ownEntry(API_KEY_MAP, name) !== undefined")).toBe(false);
 
     const files = readdirSync(import.meta.dir, { recursive: true })
