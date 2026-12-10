@@ -1,7 +1,7 @@
 import { describe, test, expect, beforeEach } from "bun:test";
 import { OpenAIProviderTransport, resetTokenizerMemoForTests } from "./openai.js";
 import type { RemoteProvider } from "../../handlers/shared/remote-provider-types.js";
-import { StepBusyError } from "../../handlers/shared/concurrency-limiter.js";
+import { isClientGoneError, StepBusyError } from "../../handlers/shared/concurrency-limiter.js";
 import { settleWithin } from "../../test-support/settle-within.js";
 
 const mockProvider = {
@@ -311,6 +311,57 @@ describe("OpenAIProviderTransport client-gone waiters (#1635)", () => {
     );
     expect(next.status).toBe(200);
   }, 8000);
+
+  // The review of PR #1638 (mutant O2): handing `acquire` the signal on the
+  // FIRST admission only stayed green on every pin above, while the gate below
+  // promises "a client that left during a 429 backoff must not be served by
+  // the retry either". This holds it: a departure BETWEEN two admissions.
+  test("the client signal applies at EVERY admission: a client that leaves during a 429 backoff gets no retry", async () => {
+    const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key", 1);
+    const controller = new AbortController();
+    let bFetches = 0;
+    const b = transport.enqueueRequest(
+      () => {
+        bFetches++;
+        if (bFetches === 1) {
+          // While this request backs off, A takes the only slot and holds it
+          // 1.5 s — the lease outlasts the whole backoff, so the RETRY
+          // admission is certain to find the limiter full (the #431 CR S1
+          // stage). #1487 — A reads its body as it arrives: its lease ends with
+          // its fetch and nothing is left dangling.
+          void drained(
+            transport.enqueueRequest(
+              () =>
+                new Promise<Response>((resolve) => {
+                  setTimeout(() => resolve(new Response('{"ok":true}', { status: 200 })), 1500);
+                })
+            )
+          ).then(() => {});
+          // The client leaves AFTER the first attempt was admitted and BEFORE
+          // the retry asks for its slot.
+          controller.abort();
+          return Promise.resolve(
+            new Response('{"error":"rate limited"}', {
+              status: 429,
+              headers: { "Retry-After": "0" },
+            })
+          );
+        }
+        return Promise.resolve(new Response('{"ok":true}', { status: 200 }));
+      },
+      { signal: controller.signal }
+    );
+
+    // Pre-fix under the mutant: the retry admitted without the signal, waited
+    // out A's lease and was SERVED to a client that had left.
+    // `settleWithin`, never a bare await: the red is this line, by name.
+    const outcome = await settleWithin(b, 6000);
+    expect(outcome.status).toBe("rejected");
+    expect(
+      isClientGoneError((outcome as { status: "rejected"; reason: unknown }).reason)
+    ).toBe(true);
+    expect(bFetches).toBe(1); // the retry was never issued
+  }, 10000);
 });
 
 describe("OpenAIProviderTransport 429 quota-wall short-circuit", () => {

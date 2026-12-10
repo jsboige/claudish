@@ -108,9 +108,12 @@ export interface ProviderTransport {
    * handler's overload patience, and a probe forgoes both. It does not touch
    * the concurrency-slot wait (`busyWaitMs`).
    *
-   * `opts.signal` (#1635): the CLIENT's abort signal, so a capped transport's
-   * FIFO never holds a waiter whose client is gone — such a waiter is spliced
-   * out and rejects with an AbortError without taking a slot. Transports
+   * `opts.signal` (#1635): the CLIENT's abort signal at the ADMISSION — every
+   * one, the first and each of the ladder's re-admissions — so a capped
+   * transport's FIFO never holds a waiter whose client is gone: such a waiter
+   * is spliced out and rejects with a MARKED AbortError (`isClientGoneError`)
+   * without taking a slot. It is bound for `stream:true` requests too: it
+   * scopes the WAIT only, never the fetch (that scoping is #1209's). Transports
    * without a ConcurrencyLimiter may ignore it; their own fetch closure
    * already refuses for a departed client.
    */

@@ -15,7 +15,7 @@ import { describe, it, test, expect } from "bun:test";
 import { AnthropicCompatProvider, AnthropicProviderTransport } from "./anthropic-compat.js";
 import { AnthropicAPIFormat } from "../../adapters/anthropic-api-format.js";
 import type { RemoteProvider } from "../../handlers/shared/remote-provider-types.js";
-import { StepBusyError } from "../../handlers/shared/concurrency-limiter.js";
+import { isClientGoneError, StepBusyError } from "../../handlers/shared/concurrency-limiter.js";
 import { settleWithin } from "../../test-support/settle-within.js";
 
 const TEST_API_KEY = "test-key-abc123";
@@ -476,6 +476,55 @@ describe("AnthropicProviderTransport client-gone waiters (#1635)", () => {
     );
     expect(next.status).toBe(200);
   }, 8000);
+
+  // Same pin as OpenAIProviderTransport's (the review's mutant A2): a copy of
+  // the gate that passes the signal on the FIRST admission only stayed green,
+  // while the gate promises a client that left during a 429 backoff is not
+  // served by the retry. This ladder's backoff carries up to 1 s of jitter, so
+  // the holder's lease outlasts the whole sleep: the retry admission is
+  // certain to find the limiter full.
+  test("the client signal applies at EVERY admission: a client that leaves during a 429 backoff gets no retry", async () => {
+    const transport = new AnthropicProviderTransport(provider, TEST_API_KEY, 1);
+    const controller = new AbortController();
+    let bFetches = 0;
+    const b = transport.enqueueRequest(
+      () => {
+        bFetches++;
+        if (bFetches === 1) {
+          // #1487 — A reads its body as it arrives: its lease ends with its
+          // fetch and nothing is left dangling.
+          void drained(
+            transport.enqueueRequest(
+              () =>
+                new Promise<Response>((resolve) => {
+                  setTimeout(() => resolve(new Response('{"ok":true}', { status: 200 })), 1500);
+                })
+            )
+          ).then(() => {});
+          // The client leaves AFTER the first attempt was admitted and BEFORE
+          // the retry asks for its slot.
+          controller.abort();
+          return Promise.resolve(
+            new Response('{"error":"rate limited"}', {
+              status: 429,
+              headers: { "Retry-After": "0" },
+            })
+          );
+        }
+        return Promise.resolve(new Response('{"ok":true}', { status: 200 }));
+      },
+      { signal: controller.signal }
+    );
+
+    // `settleWithin`, never a bare await: under the mutant the retry waits out
+    // A's lease and is SERVED to a client that had left — red here, by name.
+    const outcome = await settleWithin(b, 6000);
+    expect(outcome.status).toBe("rejected");
+    expect(
+      isClientGoneError((outcome as { status: "rejected"; reason: unknown }).reason)
+    ).toBe(true);
+    expect(bFetches).toBe(1); // the retry was never issued
+  }, 10000);
 });
 
 describe("AnthropicProviderTransport 429 quota-wall short-circuit", () => {

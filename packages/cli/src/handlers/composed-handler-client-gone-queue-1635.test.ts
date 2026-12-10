@@ -1,0 +1,388 @@
+/**
+ * #1635 — the wiring that makes the limiter's splice reach the population the
+ * issue measured.
+ *
+ * The limiter side is pinned in `concurrency-limiter.test.ts` and the two
+ * transports in theirs. None of that said what ComposedHandler HANDS the
+ * transport, and the review of PR #1638 measured the gap: on the hub
+ * (po-2025, 10/12 04:10Z-04:50Z, glm-5.4) all 45 dead requests were
+ * `stream:true` and 0 were `stream:false`, while the first cut passed
+ * `clientGone` — `undefined` for every streaming request (#1209's scope).
+ * Correct limiter, correct transports, none of the measured population
+ * reached.
+ *
+ * So these pins drive the REAL `OpenAIProviderTransport` (cap 1: the
+ * production `ConcurrencyLimiter` and body hold) through the REAL
+ * `ComposedHandler`, over a Hono app whose `Request` carries an
+ * `AbortController`'s signal — the same `c.req.raw.signal` `@hono/node-server`
+ * aborts when the client's socket closes before the response is written. The
+ * socket itself is pinned at route level in `proxy-server-client-gone.test.ts`
+ * ("a full limiter…"); here it is a seam.
+ *
+ * The holder is the transports' own: cap 1, its response body open and unread
+ * to its end (#1487 keeps the slot that long).
+ *
+ * Mutation proofs (remove the guard, exactly these go red):
+ *  - W1: drop `signal:` from the admission, or restore `signal: clientGone` ⇒
+ *    the wiring pin, and BOTH splice pins: the waiter is never spliced, and
+ *    once the holder leaves it is fetched upstream for a client that is gone.
+ *  - W2: drop the marker branch in the catch ⇒ the stream:true splice falls
+ *    through to the connection-error ladder (the body re-queued for a departed
+ *    client, never the marked answer); the stream:false one is answered by
+ *    #1209's branch under the wrong line.
+ *  - W3: bind the streaming FETCH to the admission signal ⇒ the wiring pin's
+ *    last assertion (#1209's scoping is not this fix's to move).
+ */
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type Context, Hono } from "hono";
+import { OpenAIProviderTransport } from "../providers/transport/openai.js";
+import type { ProviderTransport } from "../providers/transport/types.js";
+import { settleWithin } from "../test-support/settle-within.js";
+import { installStubFetch } from "../test-support/stub-fetch.js";
+import { ComposedHandler } from "./composed-handler.js";
+import { isClientGoneResponse } from "./shared/client-gone.js";
+import type { RemoteProvider } from "./shared/remote-provider-types.js";
+
+const UPSTREAM = "http://upstream.test/v1/chat/completions";
+const PROVIDER = {
+  name: "test-provider",
+  baseUrl: "http://upstream.test",
+  apiPath: "/v1/chat/completions",
+} as RemoteProvider;
+
+let capDir: string;
+let prevCapture: string | undefined;
+let restoreFetch: (() => void) | null = null;
+let restoreConsoleLog: (() => void) | null = null;
+
+beforeEach(() => {
+  // The handler captures what it serves when a capture dir is configured: a
+  // pin must not write into the seat's real one.
+  capDir = join(tmpdir(), `claudish-1635-queue-${process.pid}-${Date.now()}`);
+  prevCapture = process.env.CLAUDISH_CAPTURE_DIR;
+  mkdirSync(capDir, { recursive: true });
+  process.env.CLAUDISH_CAPTURE_DIR = capDir;
+});
+
+afterEach(() => {
+  restoreFetch?.();
+  restoreFetch = null;
+  restoreConsoleLog?.();
+  restoreConsoleLog = null;
+  if (prevCapture === undefined) Reflect.deleteProperty(process.env, "CLAUDISH_CAPTURE_DIR");
+  else process.env.CLAUDISH_CAPTURE_DIR = prevCapture;
+  try {
+    rmSync(capDir, { recursive: true, force: true });
+  } catch {}
+});
+
+/** What `log(…, true)` prints (console.log) until `restore` runs. */
+function captureConsoleLog(): { lines: string[]; restore: () => void } {
+  const lines: string[] = [];
+  const real = console.log;
+  console.log = (...args: unknown[]) => {
+    lines.push(args.map(String).join(" "));
+  };
+  return {
+    lines,
+    restore: () => {
+      console.log = real;
+    },
+  };
+}
+
+/** One OpenAI chat-completion SSE frame. */
+function oaiChunk(delta: Record<string, unknown>, finish: string | null = null): string {
+  return `data: ${JSON.stringify({
+    id: "x",
+    object: "chat.completion.chunk",
+    created: 1,
+    model: "test-model",
+    choices: [{ index: 0, delta, finish_reason: finish }],
+  })}\n\n`;
+}
+
+/** A complete, ordinary answer — what a live client is owed. */
+function okSse(): Response {
+  const body = `${oaiChunk({ role: "assistant" })}${oaiChunk({ content: "ok" }, "stop")}data: [DONE]\n\n`;
+  return new Response(body, {
+    status: 200,
+    headers: { "content-type": "text/event-stream" },
+  });
+}
+
+/** A response whose body stays open until the test closes it. */
+function openBody(onStart: (c: ReadableStreamDefaultController<Uint8Array>) => void): Response {
+  return new Response(new ReadableStream<Uint8Array>({ start: onStart }), {
+    status: 200,
+    headers: { "content-type": "text/event-stream" },
+  });
+}
+
+/**
+ * The upstream, through `installStubFetch` (never `Bun.serve`, #604). It
+ * counts ITS OWN calls: CI runs the whole suite in one process, and a warm-up
+ * left behind by an earlier file is not this pin's (#1076).
+ */
+function stubUpstream(): { fetches: () => number; lastSignal: () => AbortSignal | undefined } {
+  let fetches = 0;
+  let signal: AbortSignal | undefined;
+  restoreFetch = installStubFetch((req) => {
+    if (!req.url.startsWith(UPSTREAM)) {
+      return new Response("{}", { status: 503, headers: { "content-type": "application/json" } });
+    }
+    fetches++;
+    signal = req.signal;
+    return okSse();
+  });
+  return { fetches: () => fetches, lastSignal: () => signal };
+}
+
+/** Wraps the transport's admission: counts its calls, keeps the LAST signal handed in. */
+function countAdmissions(transport: OpenAIProviderTransport): {
+  count: () => number;
+  lastSignal: () => AbortSignal | undefined;
+} {
+  let count = 0;
+  let signal: AbortSignal | undefined;
+  const original = transport.enqueueRequest.bind(transport);
+  transport.enqueueRequest = (fn, opts) => {
+    count++;
+    signal = opts?.signal;
+    return original(fn, opts);
+  };
+  return { count: () => count, lastSignal: () => signal };
+}
+
+type LimiterView = { activeCount: number; queuedCount: number };
+const limiterOf = (t: OpenAIProviderTransport): LimiterView =>
+  Reflect.get(t, "limiter") as LimiterView;
+
+/** Wait for a CONDITION, never a fixed sleep, before starting the next phase. */
+async function waitFor(ok: () => boolean, ms: number, what: string): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!ok()) {
+    if (Date.now() > deadline) throw new Error(`timeout after ${ms} ms — ${what}`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+const PAYLOAD = (stream: boolean) => ({
+  model: "test-model",
+  max_tokens: 64,
+  stream,
+  messages: [{ role: "user", content: "hello" }],
+});
+
+/** What the handler saw of the request, for identity assertions. */
+type Seams = { rawSignal?: AbortSignal };
+
+/**
+ * One handled request over a Hono app. `signal` is the client's: it becomes
+ * `c.req.raw.signal`, which is what `syncAdmissionSignal` reads.
+ */
+function drive(
+  transport: ProviderTransport,
+  stream: boolean,
+  signal: AbortSignal,
+  seams: Seams = {}
+): Promise<Response> {
+  const payload = PAYLOAD(stream);
+  const handler = new ComposedHandler(transport, "test-model", "test-model", 8464, {});
+  const app = new Hono();
+  app.post("/v1/messages", (c: Context) => {
+    seams.rawSignal = c.req.raw.signal;
+    return handler.handle(c, payload);
+  });
+  return app.request("/v1/messages", {
+    method: "POST",
+    body: JSON.stringify(payload),
+    headers: { "content-type": "application/json" },
+    signal,
+  });
+}
+
+/**
+ * The only slot, taken by a request whose body stays open and unread.
+ * `finish` is idempotent: the holder's slot goes back on its last read.
+ */
+async function holdTheSlot(): Promise<{
+  transport: OpenAIProviderTransport;
+  finish: () => Promise<void>;
+}> {
+  const transport = new OpenAIProviderTransport(PROVIDER, "glm-5.2", "test-key", 1);
+  let upstream: ReadableStreamDefaultController<Uint8Array> | undefined;
+  const holder = await transport.enqueueRequest(async () =>
+    openBody((c) => {
+      upstream = c;
+    })
+  );
+  let finishing: Promise<void> | undefined;
+  return {
+    transport,
+    finish: () => {
+      if (!finishing) {
+        finishing = (async () => {
+          upstream?.close();
+          await holder.text();
+        })();
+      }
+      return finishing;
+    },
+  };
+}
+
+/** The facts every splice shares, asserted the same way for both streams. */
+function expectSpliced(
+  outcome: Awaited<ReturnType<typeof settleWithin>>,
+  printed: string[],
+  stream: boolean
+): Response {
+  expect(outcome.status).toBe("fulfilled");
+  const res = outcome.value as Response;
+  // #1209's marked answer: the cascade, the notice builder and FallbackHandler
+  // read this header, so the splice is a NON-state for every one of them.
+  expect(isClientGoneResponse(res)).toBe(true);
+  const gone = printed.filter((line) => line.includes("[ClientGone]"));
+  expect(gone.length).toBe(1);
+  expect(gone[0]).toContain("spliced from the concurrency queue");
+  // The population is named in the line the post-deploy measurement reads.
+  expect(gone[0]).toContain(`(stream:${stream})`);
+  return res;
+}
+
+/**
+ * The review's pin: a request queued behind a held slot (cap 1, holder with an
+ * open unread body) whose client aborts gives zero upstream fetches, no
+ * failure mark (the marked answer is the non-state), no re-queue, and the next
+ * waiter gets the slot.
+ */
+async function runSplicedWaiter(stream: boolean): Promise<void> {
+  const printed = captureConsoleLog();
+  restoreConsoleLog = printed.restore;
+  const upstream = stubUpstream();
+  const held = await holdTheSlot();
+  const admissions = countAdmissions(held.transport);
+  const seams: Seams = {};
+  try {
+    const ac = new AbortController();
+    const pending = drive(held.transport, stream, ac.signal, seams);
+    await waitFor(
+      () => limiterOf(held.transport).queuedCount === 1,
+      2000,
+      "the request never queued behind the holder"
+    );
+    expect(upstream.fetches()).toBe(0);
+    // The WAIT signal is the request's own — for `stream:true` as well.
+    expect(admissions.lastSignal()).toBe(seams.rawSignal);
+
+    ac.abort("client gone");
+    const res = expectSpliced(await settleWithin(pending, 3000), printed.lines, stream);
+    await res.text();
+    // ZERO upstream fetches for the departed client…
+    expect(upstream.fetches()).toBe(0);
+    // …ONE admission: the catch answered the splice, it did not re-queue the body.
+    expect(admissions.count()).toBe(1);
+    // …the FIFO no longer holds it, and the holder still holds the slot.
+    expect(limiterOf(held.transport).activeCount).toBe(1);
+    expect(limiterOf(held.transport).queuedCount).toBe(0);
+  } finally {
+    await held.finish();
+  }
+  // No corpse is left in the FIFO and no slot leaked: the next request is served.
+  const live = await settleWithin(
+    drive(held.transport, stream, new AbortController().signal),
+    3000
+  );
+  expect(live.status).toBe("fulfilled");
+  const liveRes = live.value as Response;
+  expect(isClientGoneResponse(liveRes)).toBe(false);
+  expect(await liveRes.text()).toContain("ok");
+  expect(upstream.fetches()).toBe(1);
+}
+
+describe("ComposedHandler hands the limiter a WAIT signal for a streaming client (#1635)", () => {
+  test("WIRING: the admission gets the client's raw signal for stream:true too — the fetch still does not", async () => {
+    const upstream = stubUpstream();
+    let admissions = 0;
+    let handed: AbortSignal | undefined;
+    // A transport with no limiter: this pin is about what is HANDED to the
+    // admission, so the admission only records it.
+    const transport = {
+      name: "test-provider",
+      displayName: "Test Provider",
+      streamFormat: "openai-sse",
+      getEndpoint: () => UPSTREAM,
+      getHeaders: () => ({}),
+      enqueueRequest: (fn: () => Promise<Response>, opts?: { signal?: AbortSignal }) => {
+        admissions++;
+        handed = opts?.signal;
+        return fn();
+      },
+    } as unknown as ProviderTransport;
+    const seams: Seams = {};
+    const ac = new AbortController();
+    const res = await drive(transport, true, ac.signal, seams);
+    const text = await res.text();
+
+    expect(text).toContain("ok"); // an ordinary turn: a client that stays sees nothing
+    expect(admissions).toBe(1);
+    expect(handed).toBeDefined(); // ← the review's finding: `undefined` for every stream:true
+    expect(handed).toBe(seams.rawSignal);
+    // It is the CLIENT's: it aborts when the client leaves.
+    ac.abort("client gone");
+    expect(handed?.aborted).toBe(true);
+    // #1209's scope is not this fix's to move: the streaming FETCH stays unbound.
+    expect(upstream.lastSignal()).toBeDefined();
+    expect(upstream.lastSignal()).not.toBe(seams.rawSignal);
+  }, 10000);
+
+  test("stream:true — queued behind a held slot, client aborts: ZERO upstream fetches, ONE admission, the marked answer, the slot transmitted", async () => {
+    await runSplicedWaiter(true);
+  }, 15000);
+
+  test("stream:false twin — the same splice, the same answer, named for its own stream", async () => {
+    await runSplicedWaiter(false);
+  }, 15000);
+});
+
+/** A zero is only a verdict next to a positive: the splice must not fire early. */
+describe("the WAIT signal splices only a client that left (#1635 control)", () => {
+  async function runClientStays(stream: boolean): Promise<void> {
+    const printed = captureConsoleLog();
+    restoreConsoleLog = printed.restore;
+    const upstream = stubUpstream();
+    const held = await holdTheSlot();
+    try {
+      const pending = drive(held.transport, stream, new AbortController().signal);
+      await waitFor(
+        () => limiterOf(held.transport).queuedCount === 1,
+        2000,
+        "the request never queued behind the holder"
+      );
+      expect(upstream.fetches()).toBe(0); // queued, not served
+
+      await held.finish(); // the holder leaves; the client is still there
+      const outcome = await settleWithin(pending, 3000);
+      expect(outcome.status).toBe("fulfilled");
+      const res = outcome.value as Response;
+      expect(isClientGoneResponse(res)).toBe(false);
+      expect(await res.text()).toContain("ok");
+      expect(upstream.fetches()).toBe(1);
+      expect(printed.lines.filter((line) => line.includes("[ClientGone]"))).toEqual([]);
+    } finally {
+      await held.finish();
+    }
+  }
+
+  test("stream:true — a queued client that STAYS is served when the slot frees", async () => {
+    await runClientStays(true);
+  }, 15000);
+
+  test("stream:false — a queued client that STAYS is served when the slot frees", async () => {
+    await runClientStays(false);
+  }, 15000);
+});

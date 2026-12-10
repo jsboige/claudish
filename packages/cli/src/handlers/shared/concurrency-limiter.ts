@@ -47,10 +47,12 @@ export class StepBusyError extends Error {
 /**
  * #1635 — the rejection a waiter gets when its client left while it was queued.
  *
- * Shaped exactly like a `fetch` refusal on an aborted signal ("The operation
- * was aborted.", name "AbortError"), which is what every abort site in this
- * proxy already produces. ComposedHandler gates its client-gone answer on the
- * SIGNAL, never on the error class, so no caller has to learn a new type.
+ * Shaped like a `fetch` refusal on an aborted signal ("The operation was
+ * aborted.", name "AbortError") and carries ONE private marker. The caller
+ * recognises a splice by the marker (`isClientGoneError`) — never by the error
+ * NAME (transports re-label an abort on their way out) and never by the client
+ * signal (the admission signal of a streaming request is not the fetch signal
+ * #1209 gates its own answer on).
  */
 const CLIENT_GONE = Symbol.for("claudish.clientGone");
 

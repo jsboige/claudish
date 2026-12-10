@@ -352,6 +352,94 @@ describe("ConcurrencyLimiter client-gone waiters (#1635)", () => {
     expect(limiter.activeCount).toBe(0);
     expect(limiter.queuedCount).toBe(0);
   });
+
+  // PR #1638 review, nit L4 — `raceTheWait`'s `finally` removes the abort
+  // listener, and nothing held it there. The race has THREE exits (the grant,
+  // the budget, the client's abort) and the listener is registered on the
+  // CLIENT's request signal, which outlives the wait: a served request's
+  // signal lives on through its whole stream. A mutant that drops the
+  // `removeEventListener` line leaves one closure per served waiter reachable
+  // from a signal nobody will read again. The stub counts both calls; `trip`
+  // fires whatever listener is still registered, so the abort leg is driven
+  // through the stub too rather than through a real AbortController.
+  function countingSignal(): {
+    signal: AbortSignal;
+    counts: () => { added: number; removed: number };
+    trip: () => void;
+  } {
+    let added = 0;
+    let removed = 0;
+    let listener: (() => void) | undefined;
+    const signal = {
+      aborted: false,
+      addEventListener(type: string, fn: () => void) {
+        if (type !== "abort") throw new Error(`unexpected listener: ${type}`);
+        added++;
+        listener = fn;
+      },
+      removeEventListener(type: string, fn: () => void) {
+        if (type !== "abort") throw new Error(`unexpected removal: ${type}`);
+        removed++;
+        if (listener === fn) listener = undefined;
+      },
+    };
+    return {
+      signal: signal as unknown as AbortSignal,
+      counts: () => ({ added, removed }),
+      trip: () => listener?.(),
+    };
+  }
+
+  test("the abort listener is removed on EVERY exit of the race: grant, budget, abort", async () => {
+    // 1. The GRANT — the exit every served waiter takes.
+    {
+      const limiter = new ConcurrencyLimiter(1, "listener-grant");
+      const holder = await limiter.acquire(); // takes the only slot
+      const client = countingSignal();
+      const waiter = limiter.acquire(undefined, client.signal);
+      await new Promise((r) => setTimeout(r, 5));
+      expect(client.counts()).toEqual({ added: 1, removed: 0 }); // registered while it waits
+
+      holder(); // the grant — the exit every served waiter takes
+      const release = await waiter;
+      expect(client.counts()).toEqual({ added: 1, removed: 1 }); // and gone once granted
+      release();
+      expect(limiter.activeCount).toBe(0);
+    }
+
+    // 2. The BUDGET — a waiter that times out leaves nothing on the signal.
+    {
+      const limiter = new ConcurrencyLimiter(1, "listener-budget");
+      const holder = await limiter.acquire(); // the slot is taken, so the waiter races
+      const client = countingSignal();
+      const outcome = await settleWithin(limiter.acquire(15, client.signal), 1000);
+      expect(outcome.status).toBe("rejected");
+      expect((outcome as { status: "rejected"; reason: Error }).reason).toBeInstanceOf(StepBusyError);
+      expect(client.counts()).toEqual({ added: 1, removed: 1 });
+      expect(limiter.queuedCount).toBe(0);
+      holder();
+      expect(limiter.activeCount).toBe(0);
+    }
+
+    // 3. The ABORT — the splice; the listener it fired is removed as well.
+    {
+      const limiter = new ConcurrencyLimiter(1, "listener-abort");
+      const holder = await limiter.acquire();
+      const client = countingSignal();
+      const waiter = limiter.acquire(undefined, client.signal);
+      await new Promise((r) => setTimeout(r, 5));
+      expect(client.counts()).toEqual({ added: 1, removed: 0 });
+
+      client.trip();
+      const outcome = await settleWithin(waiter, 1000);
+      expect(outcome.status).toBe("rejected");
+      expect((outcome as { status: "rejected"; reason: Error }).reason.name).toBe("AbortError");
+      expect(client.counts()).toEqual({ added: 1, removed: 1 });
+      expect(limiter.queuedCount).toBe(0);
+      holder();
+      expect(limiter.activeCount).toBe(0);
+    }
+  });
 });
 
 // ── #1487: the slot covers the response BODY, not the headers ───────────────

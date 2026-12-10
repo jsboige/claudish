@@ -48,7 +48,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -61,11 +61,16 @@ import {
   startClientGoneDetectionProbe,
   verdictOf,
 } from "./fork/client-gone-detect.js";
-import { armFailover, resetFailoverForTests } from "./fork/failover.js";
+import {
+  armFailover,
+  resetFailoverForTests,
+  setRoleNominalResolver,
+} from "./fork/failover.js";
 import {
   ComposedHandler,
   combineAbortSignals,
   setPatientBackoffTimingsForTests,
+  syncAdmissionSignal,
   syncClientAbortSignal,
 } from "./handlers/composed-handler.js";
 import { FallbackHandler } from "./handlers/fallback-handler.js";
@@ -113,6 +118,13 @@ const SANDBOXED_KEYS = [
   // test's condensation rail (the pin below sets its own values).
   "CLAUDISH_CAPABILITY_VOCAB",
   "CLAUDISH_CAPABILITY_QUERY_MAX_ASKS",
+  // #1635 — the queue pins at the end of this file: a host that disables
+  // remote caps, releases the slot at the headers, or bounds a cascade step's
+  // wait would turn the queued-waiter episode into a different episode.
+  "CLAUDISH_LOCAL_QUEUE_ENABLED",
+  "CLAUDISH_CONCURRENCY_HOLD",
+  "CLAUDISH_FAILOVER_STEP_BUSY_WAIT_MS",
+  "CLAUDISH_FAILOVER_STEP_SKIP",
 ];
 const savedEnv: Record<string, string | undefined> = {};
 
@@ -188,6 +200,12 @@ afterEach(async () => {
   setPolicyRetryBackoffForTests(null);
   resetCapabilityVocabForTests();
   setClientGoneDetectionForTests("pending");
+  // #1635 queue pins: an armed cascade and a role nominal never outlive a test.
+  resetFailoverForTests({});
+  setRoleNominalResolver(() => undefined);
+  // The diag writer too — a pinned test that leaves it wired swallows the
+  // `[Fallback]` lines the no-state pin below reads from process.stderr.
+  setDiagOutput(null);
   restore();
 });
 
@@ -275,6 +293,19 @@ describe("#1209 (2/2) — the client-gone seam", () => {
     expect(syncClientAbortSignal(c, { stream: true })).toBeUndefined();
     // No request to read a signal from (non-HTTP callers): nothing to bind.
     expect(syncClientAbortSignal({} as unknown as Context, { stream: false })).toBeUndefined();
+  });
+
+  test("syncAdmissionSignal (#1635): the request's raw signal for EVERY request, streaming included", () => {
+    const ac = new AbortController();
+    const c = { req: { raw: { signal: ac.signal } } } as unknown as Context;
+    // The SAME request: #1209's seam binds nothing for a stream, the admission's
+    // binds it — that difference is the whole fix (the hub's dead queue was
+    // 45 `stream:true` for 0 `stream:false`, 10/12 04:10Z-04:50Z).
+    expect(syncAdmissionSignal(c)).toBe(ac.signal);
+    expect(syncClientAbortSignal(c, { stream: true })).toBeUndefined();
+    // No request to read a signal from (non-HTTP callers): nothing to bind.
+    expect(syncAdmissionSignal({} as unknown as Context)).toBeUndefined();
+    expect(syncAdmissionSignal({ req: {} } as unknown as Context)).toBeUndefined();
   });
 
   test("combineAbortSignals: a lone signal is returned as is; either input aborts the pair", () => {
@@ -982,6 +1013,302 @@ describe("#1209 (2/2) — a stream:false client that hangs up", () => {
     expect(again.status).toBe(200);
     expect(await again.text()).not.toContain("[claudish] Capability query");
   }, 20000);
+});
+
+// ---- #1635: the WAIT signal, on the real route -------------------------------
+//
+// MEASURED (review of PR #1638, hub po-2025, 10/12 04:10Z–04:50Z, glm-5.4): 45
+// dead requests — `stop=client-cancel` under 1 s, each after a queue wait —
+// and every one `stream:true`; `stream:false`: 0. #1209's signal is bound for
+// the sync path only, so a splice keyed on it never fired for the population
+// that died: a streaming client that gave up kept its place in the capped
+// endpoint's FIFO, and its turn was an upstream call nobody read.
+//
+// One episode, driven twice — for a `stream:true` client and for its
+// `stream:false` twin — through the real route: a custom endpoint capped at 1
+// is step 0 of an armed sonnet cascade; its only slot is held by a request
+// whose body stays open; a second client queues behind it and closes its
+// socket. What must NOT happen: a fetch for the departed waiter (the step's or
+// the successor's), a failure booked on the step (the next request is served by
+// the step again — a mark would bench it), a busy skip. What MUST: the marked
+// answer's one line, and the slot reaching the next waiter.
+//
+// The runtime precondition is #1209's (file header): on bun < 1.4 the
+// departure is invisible pre-write and these two pins fail BY DESIGN.
+//
+// Mutation proofs — the W1–W3 mutants of
+// `composed-handler-client-gone-queue-1635.test.ts`, seen from the route:
+//  - restore `signal: clientGone ?? undefined` (the pre-revision wiring, i.e.
+//    the survivor the review measured): the streamed waiter is never spliced —
+//    no `[ClientGone]` line, and it is issued the moment the slot frees
+//    (`capped` fetches 2 before the next request is posted);
+//  - drop the marker branch: the splice is not answered as client-gone — no
+//    line, and the error falls to the connection-error ladder;
+//  - bind the streaming FETCH to the client signal: the NEGATIVE pin above
+//    goes red (it asserts `upstreamSignal !== ac.signal` and never aborted).
+
+describe("#1635 — a client that hangs up while QUEUED behind a cap", () => {
+  const encoder = new TextEncoder();
+  const EP_BASE = "http://upstream-1635.test";
+  const CAPPED = `${EP_BASE}/q/v1/chat/completions`;
+  const PAYG = `${EP_BASE}/payg/v1/chat/completions`;
+  const NOMINAL = `${EP_BASE}/nom/v1/chat/completions`;
+
+  /** A complete OpenAI chat-completion SSE answer carrying `text`. */
+  const sseText = (text: string): Response =>
+    new Response(
+      `${oaiChunk({ role: "assistant", content: text })}${oaiChunk({}, "stop")}data: [DONE]\n\n`,
+      { status: 200, headers: { "content-type": "text/event-stream" } }
+    );
+
+  const body = (session: string, stream: boolean) => ({
+    model: "claude-sonnet-5",
+    max_tokens: 32,
+    stream,
+    metadata: { user_id: session },
+    messages: [{ role: "user", content: "hi" }],
+  });
+
+  /** The requests the route has LOGGED (a capture each) — a positive arrival witness. */
+  const logged = () => {
+    try {
+      return readdirSync(capDir).filter((name) => name.startsWith("req-")).length;
+    } catch {
+      return 0;
+    }
+  };
+
+  /** The wall that diverts the role into the cascade (Mistral-style 402). */
+  const quotaWall = (): Response =>
+    new Response(
+      JSON.stringify({ detail: "Check your subscription on https://example.invalid/subscription" }),
+      { status: 402, headers: { "content-type": "application/json" } }
+    );
+
+  /**
+   * The episode's upstreams: loopback straight through, the nominal walled, the
+   * capped step held on the first arrival and served afterwards. Split out of
+   * `openEpisode` so each reader stays under the lint complexity ceiling.
+   */
+  const episodeUpstream =
+    (arrivals: { capped: number; payg: number }, heldBody: () => Response) => (req: Request) => {
+      if (isLoopback(req.url)) return nativeFetch(req);
+      // This pin counts its OWN upstreams only (#1076).
+      if (req.url.startsWith(NOMINAL)) return quotaWall();
+      if (req.url.startsWith(CAPPED)) return cappedArrival(arrivals, heldBody);
+      if (req.url.startsWith(PAYG)) {
+        arrivals.payg += 1;
+        return sseText("ok-from-payg");
+      }
+      return new Response("{}", { status: 503, headers: { "content-type": "application/json" } });
+    };
+
+  /** The capped step: the FIRST arrival holds its slot, later ones are served. */
+  function cappedArrival(
+    arrivals: { capped: number; payg: number },
+    heldBody: () => Response
+  ): Response {
+    arrivals.capped += 1;
+    return arrivals.capped === 1 ? heldBody() : sseText("ok-after");
+  }
+
+  /**
+   * The holder's wire answer: headers at once, a body kept open until the
+   * caller invokes the `release` it hands back — the slot is held to the end of
+   * the body (#1487).
+   */
+  function heldStreamBody(onOpen: (release: () => void) => void): Response {
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(oaiChunk({ role: "assistant" })));
+          onOpen(() => {
+            try {
+              controller.enqueue(
+                encoder.encode(`${oaiChunk({ content: "holder" }, "stop")}data: [DONE]\n\n`)
+              );
+              controller.close();
+            } catch {
+              // already closed
+            }
+          });
+        },
+      }),
+      { status: 200, headers: { "content-type": "text/event-stream" } }
+    );
+  }
+
+  /** The three custom endpoints the episode routes through (one capped at 1). */
+  function writeEpisodeConfig(): void {
+    const ep = (path: string, extra: Record<string, unknown> = {}) => ({
+      kind: "simple",
+      url: `${EP_BASE}/${path}/v1`,
+      format: "openai",
+      apiKey: "test-key",
+      ...extra,
+    });
+    writeFileSync(
+      REAL_CONFIG_PATH,
+      JSON.stringify({
+        customEndpoints: {
+          "cgq-ep": ep("q", { maxConcurrency: 1 }),
+          "cgq-payg-ep": ep("payg"),
+          "cgq-nom-ep": ep("nom"),
+        },
+      }),
+      "utf-8"
+    );
+  }
+
+  /** One episode's plumbing: the config, the upstream stub, the armed proxy. */
+  async function openEpisode(): Promise<{
+    arrivals: { capped: number; payg: number };
+    port: number;
+    printed: string[];
+    diag: string[];
+    finishHolder: () => void;
+  }> {
+    writeEpisodeConfig();
+    const arrivals = { capped: 0, payg: 0 };
+    const printed = captureConsoleLog();
+    restoreConsoleLog = printed.restore;
+    const diag: string[] = [];
+    setDiagOutput({
+      write: (line: string) => void diag.push(line),
+    } as unknown as Parameters<typeof setDiagOutput>[0]);
+
+    let finishHolder!: () => void;
+    // The holder: headers at once, a body that stays open until released — the
+    // slot is held to the end of the body (#1487).
+    const heldBody = (): Response =>
+      heldStreamBody((release) => {
+        finishHolder = release;
+      });
+    restoreFetch = installStubFetch(episodeUpstream(arrivals, heldBody));
+
+    // The 6th argument is the proxy's role→model map — the same shape the #431
+    // route suite spins with (`{ sonnet: "nom-ep@fake-nom" }`): without it a
+    // `claude-*` request stays on the native lane and no endpoint is reached.
+    proxy = await createProxyServer(
+      0,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      { sonnet: "cgq-nom-ep@fake-nom" },
+      { quiet: true }
+    );
+    // An armed 2-step sonnet cascade: attempt 0 IS step 0 (no nominal detour).
+    // Order matters: `createProxyServer` re-registers the role→nominal resolver
+    // from the profile's `modelMap` (proxy-server.ts:734), so the cascade's own
+    // state is installed AFTER the server exists — same order as the #431
+    // route suite's `spin()` then `resetCascade()`.
+    resetFailoverForTests({
+      CLAUDISH_FAILOVER_SONNET: "cgq-ep@fake-q>cgq-payg-ep@fake-payg",
+      CLAUDISH_FAILOVER_AUTO: "1",
+      CLAUDISH_FAILOVER_ARM_AFTER: "1",
+    });
+    setRoleNominalResolver(() => "cgq-nom-ep@fake-nom");
+    return {
+      arrivals,
+      port: proxy.port,
+      printed: printed.lines,
+      diag,
+      finishHolder: () => finishHolder(),
+    };
+  }
+
+  async function departedWaiter(stream: boolean): Promise<{
+    arrivals: { capped: number; payg: number };
+    lines: string[];
+    holderText: string;
+    next: Response;
+  }> {
+    const { arrivals, port, printed, diag, finishHolder } = await openEpisode();
+
+    // (1) The holder takes the step's only slot.
+    const holder = nativeFetch(`http://127.0.0.1:${port}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body("cgq-hold", false)),
+    });
+    await waitFor(() => arrivals.capped >= 1, 8000, "the holder never took the capped step's slot");
+
+    // (2) The waiter queues behind it — witnessed by its capture, never by a
+    // sleep alone — and is NOT served while the slot is held.
+    const sock = await openPost(port, body("cgq-gone", stream));
+    await waitFor(() => logged() >= 2, 8000, "the waiter never reached the route");
+    await sleep(250);
+    expect(arrivals.capped).toBe(1);
+
+    // (3) The client's own budget expires: it closes its socket WHILE QUEUED.
+    sock.destroy();
+    await waitFor(
+      () =>
+        printed.some(
+          (line) => line.includes("[ClientGone]") && line.includes("spliced from the concurrency queue")
+        ),
+      8000,
+      "the queued waiter was never spliced — no marked client-gone answer"
+    );
+    await sleep(300); // settle window for any re-issue
+    expect(arrivals.capped).toBe(1); // ZERO fetches for the departed waiter
+    expect(arrivals.payg).toBe(0); // the successor step was never paid
+
+    // (4) The slot frees: the departed waiter must not be issued NOW either.
+    finishHolder();
+    const holderRes = await withTimeout(holder, 8000, "the holder's answer never completed");
+    const holderText = await holderRes.text();
+    await sleep(300);
+    expect(arrivals.capped).toBe(1);
+
+    // (5) The next waiter gets the slot.
+    const next = await nativeFetch(`http://127.0.0.1:${port}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body("cgq-next", false)),
+    });
+    return { arrivals, lines: [...printed, ...diag], holderText, next };
+  }
+
+  for (const stream of [true, false]) {
+    test(
+      `${stream ? "stream:true" : "stream:false"} twin — queued behind a held slot, the client aborts: no fetch, nothing booked, the slot transmitted`,
+      async () => {
+        const e = await departedWaiter(stream);
+
+        // The answer: ONE marked line, naming the splice and its own stream.
+        const gone = e.lines.filter((line) => line.includes("[ClientGone]"));
+        expect(gone.length).toBe(1);
+        expect(gone[0]).toContain("spliced from the concurrency queue");
+        expect(gone[0]).toContain(`(stream:${stream})`);
+
+        // Nothing was booked on the step: no busy skip, no walk, no advance, and
+        // no "recovery" credited to an answer nobody received.
+        const booked = e.lines.filter((line) =>
+          /\[StepBusy\]|\[Fallback\]|\[Failover\] (SKIP|WALK|STEP-ADVANCE|STEP-UNROUTABLE|RECOVERED|DELEGATION-WALK)/.test(
+            line
+          )
+        );
+        expect(booked).toEqual([]);
+
+        // The holder was served to the end of its body.
+        expect(e.holderText).toContain("holder");
+
+        // The next waiter is served by the STEP itself: a failure mark on it
+        // would have benched it and paid the successor instead.
+        expect(e.arrivals.capped).toBe(2);
+        expect(e.arrivals.payg).toBe(0);
+        expect(e.next.status).toBe(200);
+        expect(e.next.headers.get("x-claudish-client-gone")).toBeNull();
+        expect(await e.next.text()).toContain("ok-after");
+
+        const health = await fetch(`http://127.0.0.1:${proxy!.port}/health`);
+        expect(health.status).toBe(200);
+      },
+      60000
+    );
+  }
 });
 
 // ---- the marked answer is a NON-STATE ---------------------------------------
