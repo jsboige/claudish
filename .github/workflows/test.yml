@@ -131,7 +131,9 @@ jobs:
 
   hermetic:
     name: hermetic · macOS ${{ matrix.runner }}/3
-    runs-on: macos-latest
+    # #1589: macos-latest (arm64) got a runner for 238/370 v14 jobs over 7
+    # days, macos-15-intel 74/74. arm64 stays covered by hooks-loading.
+    runs-on: macos-15-intel
     timeout-minutes: 14
     strategy:
       fail-fast: false
@@ -202,7 +204,7 @@ jobs:
   # not matter here.
   blind-hooks:
     name: blind hook tests · bun 1.4.0
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 6
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
