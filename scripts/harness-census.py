@@ -75,6 +75,7 @@ _SPEC.loader.exec_module(_HIM)
 
 REQ_RE = re.compile(r"^req-\d+-\d+-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3})Z-.+\.json$")
 MACH_RE = re.compile(rb'"machine":\s*"([^"]*)"')
+NO_MACHINE = "(none)"
 CLOSE = "</system-reminder>"
 GLOBAL_RE = re.compile(r"^(?:[a-z]:/users/[^/]+|/home/[^/]+|/root)/\.claude/")
 
@@ -82,6 +83,19 @@ GLOBAL_RE = re.compile(r"^(?:[a-z]:/users/[^/]+|/home/[^/]+|/root)/\.claude/")
 def bound_key(stamp):
     """`2026-11-30T06` or `2026-11-30T06:00` -> the capture file name's dashed form."""
     return stamp.replace(":", "-") if stamp else stamp
+
+
+def machine_token(machine):
+    """The captured machine id as a key token; `?` when the capture carries none.
+
+    The census reads the machine from the capture's own `machine` field -- the
+    `X-Claudish-Machine` the client sent, captured by the hub (#1612). A capture
+    without one is bucketed explicitly, never dropped and never fused into a
+    neighbour's row.
+    """
+    if not machine or machine == NO_MACHINE:
+        return "?"
+    return machine
 
 
 def carriers(body):
@@ -100,20 +114,24 @@ def carriers(body):
     return seen
 
 
-def owner_of(path, lane=None):
+def owner_of(path, lane=None, machine=None):
     """(owner, tail) -- the table axis of a carrier file, never its full path.
 
-    A MEMORY.md is named by the request's lane (`lane_key`, the cwd basename),
-    never by its project directory: that directory encodes the workspace's
-    full path, and a workspace under a home folder encodes the user's name
-    (`C--Users-<name>-...`) -- follow-up of #1318.
+    A MEMORY.md is named by its SEAT -- the captured machine, then the request's
+    lane (`lane_key`, the cwd basename) -- never by its project directory: that
+    directory encodes the workspace's full path, and a workspace under a home
+    folder encodes the user's name (`C--Users-<name>-...`) -- follow-up of
+    #1318. The machine is the id CAPTURED with the request
+    (`X-Claudish-Machine`), never a path segment (#1612): a capture that
+    carries none lands in the explicit `?` bucket, and its row is never
+    dropped.
     """
     p = path.replace("\\", "/")
     low = p.lower()
     segs = p.split("/")
     lsegs = [s.lower() for s in segs]
     if "/.claude/projects/" in low and low.endswith("/memory/memory.md"):
-        return "memory", (lane or "?") + "/MEMORY.md"
+        return "memory", f"{machine_token(machine)}:{lane or '?'}/MEMORY.md"
     if GLOBAL_RE.match(low):
         i = lsegs.index(".claude")
         return "global", "/".join(segs[i:])
@@ -176,7 +194,7 @@ def list_captures(cdir, since, until):
             skipped[why] += 1
             continue
         mm = MACH_RE.search(head)
-        by_machine[(mm.group(1).decode("utf-8", "replace") if mm else "") or "(none)"].append(name)
+        by_machine[(mm.group(1).decode("utf-8", "replace") if mm else "") or NO_MACHINE].append(name)
     return by_machine, skipped, len(picked)
 
 
@@ -212,7 +230,7 @@ def census(cdir, since, until, per):
             if seen:
                 lane_bundle[key].append(sum(seen.values()))
             for path, size in seen.items():
-                ow = owner_of(path, key[1])
+                ow = owner_of(path, key[1], mach)
                 f_sizes[ow].append(size)
                 f_lanes[ow].add(f"{mach.replace('myia-', '')}:{key[1]}")
                 f_pop[ow] += scale
@@ -228,10 +246,19 @@ def census(cdir, since, until, per):
     files = []
     for ow, sizes in f_sizes.items():
         med = statistics.median(sizes)
-        files.append({
+        row = {
             "owner": ow[0], "file": ow[1], "median_chars": int(med),
             "lanes": len(f_lanes[ow]), "est_chars": round(f_pop[ow] * med),
-        })
+        }
+        # The seat axis of a memory index: the captured machine it belongs to
+        # (#1612). The other carriers are fleet-wide files -- the global
+        # CLAUDE.md and the rules -- and carry no machine: their key stays
+        # absent rather than empty, so a reader can tell "no axis" from
+        # "the ? bucket".
+        if ow[0] == "memory":
+            seat = ow[1].split(":", 1)[0]
+            row["machine"] = None if seat == "?" else seat
+        files.append(row)
     files.sort(key=lambda r: -r["est_chars"])
     return {
         "window": {"since": since, "until": until},

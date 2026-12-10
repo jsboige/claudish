@@ -3,8 +3,15 @@
 
 What is pinned: one bundle per request (a re-injected file counted once, at
 its largest), the last segment cut at its closing tag, the owner axis never
-printing a full path, even sampling, the window bound, and -- end to end --
-that no byte of carried content reaches stdout.
+printing a full path, the memory index counted per SEAT (`machine:lane`, the
+machine as captured -- #1612), even sampling, the window bound, and -- end to
+end -- that no byte of carried content reaches stdout.
+
+The seat axis has its own corpus (two seats, one lane name, two sizes: one
+row per seat, the old fused row gone) and its own mutant bench: each mutant
+removes ONE guard of #1612 and is killed by the pin written for THAT guard --
+the driver prints which pins died, so a pin built from the same code cannot
+hide behind a neighbour (rule of #1609).
 
 Run: python scripts/tests/test_harness_census.py
  or: python -m pytest scripts/tests/test_harness_census.py -q
@@ -18,8 +25,10 @@ import importlib.util
 import io
 import json
 import os
+import re
 import sys
 import tempfile
+import types
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _SPEC = importlib.util.spec_from_file_location(
@@ -53,6 +62,13 @@ def block(files, tail=""):
     return "<system-reminder>\n" + "\n".join(parts) + "</system-reminder>" + tail
 
 
+def leaks_a_user_path(text):
+    """A `Users` path segment, raw (`/Users/<name>/`) or as a project directory
+    encodes it (`C--Users-<name>-...`, the #1318 shape)."""
+    low = text.lower().replace("\\", "/")
+    return "/users/" in low or low.startswith("users/") or "c--users-" in low
+
+
 def body_with(*texts, cwd=r"d:\dev\alpha"):
     msgs = [{"role": "user", "content": [{"type": "text", "text": t} for t in texts]}]
     msgs[0]["content"].append({"type": "text", "text": f"Primary working directory: {cwd}\n"})
@@ -73,21 +89,15 @@ def run_carriers():
     check("no harness block -> empty", hc.carriers(body_with("hello")) == {})
 
 
-def run_owner_of():
+def run_owner_of(mod=hc):
     print("owner_of")
-    check("windows global", hc.owner_of(G) == ("global", ".claude/CLAUDE.md"), str(hc.owner_of(G)))
-    check("linux global", hc.owner_of("/home/u/.claude/rules/x.md") == ("global", ".claude/rules/x.md"))
-    check("memory index named by the request's lane",
-          hc.owner_of(MEM, "alpha") == ("memory", "alpha/MEMORY.md"), str(hc.owner_of(MEM, "alpha")))
-    check("memory under a home-folder project dir: lane, not the encoded path (#1318 follow-up)",
-          hc.owner_of(MEM_HOME, "alpha") == ("memory", "alpha/MEMORY.md"), str(hc.owner_of(MEM_HOME, "alpha")))
-    check("memory without a lane: '?', never a path segment",
-          hc.owner_of(MEM_HOME) == ("memory", "?/MEMORY.md"), str(hc.owner_of(MEM_HOME)))
-    check("repo rule", hc.owner_of(r"d:\dev\alpha\.claude\rules\r.md") == ("alpha", ".claude/rules/r.md"))
-    check("repo CLAUDE.md", hc.owner_of(R) == ("alpha", "CLAUDE.md"))
+    check("windows global", mod.owner_of(G) == ("global", ".claude/CLAUDE.md"), str(mod.owner_of(G)))
+    check("linux global", mod.owner_of("/home/u/.claude/rules/x.md") == ("global", ".claude/rules/x.md"))
+    check("repo rule", mod.owner_of(r"d:\dev\alpha\.claude\rules\r.md") == ("alpha", ".claude/rules/r.md"))
+    check("repo CLAUDE.md", mod.owner_of(R) == ("alpha", "CLAUDE.md"))
     check("no user name in any tail",
-          all("someone" not in "/".join(hc.owner_of(p, lane)) for p, lane in (
-              (G, None), (MEM, "alpha"), (MEM_HOME, "alpha"), (MEM_HOME, None))))
+          all("someone" not in "/".join(mod.owner_of(*args)) for args in (
+              (G,), (MEM, "alpha", "myia-m1"), (MEM_HOME, "alpha", "myia-m1"), (MEM_HOME, None, "myia-m1"))))
 
 
 def run_sample_evenly():
@@ -99,7 +109,7 @@ def run_sample_evenly():
     check("small list read in full", hc.sample_evenly(names[:5], 10) == names[:5])
 
 
-def run_end_to_end():
+def run_end_to_end(mod=hc):
     print("end to end")
     with tempfile.TemporaryDirectory() as d:
         def cap(name, machine, body):
@@ -116,7 +126,7 @@ def run_end_to_end():
             buf = io.StringIO()
             argv = [d, "--since=2026-11-30T06", "--until=2026-11-30T14"] + (["--json"] if as_json else [])
             with contextlib.redirect_stdout(buf):
-                rc = hc.main(argv)
+                rc = mod.main(argv)
             out = buf.getvalue()
             tag = "json" if as_json else "text"
             check(f"{tag}: exit 0", rc == 0, str(rc))
@@ -130,13 +140,275 @@ def run_end_to_end():
         gl = [f for f in res["files"] if f["owner"] == "global"]
         check("global file seen on both lanes", gl and gl[0]["lanes"] == 2, str(gl))
         mem = [f["file"] for f in res["files"] if f["owner"] == "memory"]
-        check("memory row named by the capture's lane, end to end", mem == ["beta/MEMORY.md"], str(mem))
+        check("memory row named by the capture's seat, end to end (#1612)",
+              mem == ["myia-m2:beta/MEMORY.md"], str(mem))
         check("total is the sum of file volumes",
               res["est_total_chars"] == sum(f["est_chars"] for f in res["files"]))
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
-            rc = hc.main([d, "--since=2026-12-01T00"])
+            rc = mod.main([d, "--since=2026-12-01T00"])
         check("empty window -> exit 1, not a zero census", rc == 1, str(rc))
+
+
+# ---------------------------------------------------------------------------
+# #1612 -- the memory carrier is per SEAT (`machine:lane`). The pins are DATA:
+# the mutant bench evaluates each one ALONE against a variant of the source,
+# so a pin that raises (the base `owner_of` has no machine parameter) is red
+# BY NAME instead of ending the run before any pin is named, and every mutant
+# gets the list of the pins it killed (rule of #1609: a pin built from the
+# same code cannot die on its own mutant).
+# --------------------------------------------------------------------------
+SEAT_SMALL, SEAT_BIG = 1000, 5000  # body chars of each seat's MEMORY.md
+SEAT1 = "myia-m1:alpha/MEMORY.md"
+SEAT2 = "myia-m2:alpha/MEMORY.md"
+NO_MACHINE_ROW = "?:alpha/MEMORY.md"
+
+
+def promised_segment(path, body_len):
+    """The size the fixture promises for a carrier: its announced line and its
+    body, up to the closing tag (trap 3). Written from the fixture's own
+    strings, never asked to the code under test."""
+    return len(f"Contents of {path} (instructions):\n\n" + "m" * body_len + "\n")
+
+
+# The pins below write these sizes OUT (#1609). A fixture edit that moves them
+# fails here, at its source, instead of reading as a regression of the census.
+assert (promised_segment(MEM, SEAT_SMALL), promised_segment(MEM_HOME, SEAT_BIG),
+        promised_segment(MEM_HOME, SEAT_SMALL)) == (1094, 5108, 1108), "the fixture drifted: rewrite the sizes"
+
+
+def _capture(d, name, machine, mem_path, body_len):
+    """One capture on the lane `alpha`: the global CLAUDE.md and a MEMORY.md.
+    `machine=None` writes no `machine` field at all (a capture of an older hub)."""
+    body = body_with(block([(G, "g" * 100), (mem_path, "m" * body_len)]), cwd=r"d:\dev\alpha")
+    rec = {"ts": "x"}
+    if machine is not None:
+        rec["machine"] = machine  # before the body: the head read sees only 2 000 bytes
+    rec["body"] = body
+    with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+        json.dump(rec, f)
+
+
+def _two_seats(d):
+    """Two seats, ONE lane name (`alpha`), two MEMORY.md sizes (#1612)."""
+    _capture(d, "req-3-1-2026-11-30T06-10-00-000Z-x.json", "myia-m1", MEM, SEAT_SMALL)
+    _capture(d, "req-3-2-2026-11-30T07-10-00-000Z-x.json", "myia-m2", MEM_HOME, SEAT_BIG)
+
+
+def _no_machine(d):
+    """One capture that carries no machine field."""
+    _capture(d, "req-4-1-2026-11-30T06-10-00-000Z-x.json", None, MEM_HOME, SEAT_SMALL)
+
+
+def _seat_census(mod, d, *extra):
+    """(rc, stdout, stderr) of `mod` on the corpus in `d`. A crash of the census
+    is `(None, "", why)`: a red pin names its own guard, never a dead run."""
+    b, e = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(b), contextlib.redirect_stderr(e):
+            rc = mod.main([d, "--since=2026-11-30T06", "--until=2026-11-30T14", *extra])
+    except Exception as exc:
+        return None, b.getvalue(), f"census crashed: {type(exc).__name__}: {exc}"
+    return rc, b.getvalue(), e.getvalue()
+
+
+def _rows(out, owner):
+    """The `files` rows of one owner, from the census JSON -- `[]` if it did not parse."""
+    try:
+        return [f for f in json.loads(out).get("files", []) if f["owner"] == owner]
+    except Exception:
+        return []
+
+
+def seat_pins(mod):
+    """[(name, ok, detail)] -- every pin of the seat axis, each evaluated alone on `mod`."""
+    out = []
+
+    def pin(name, holds, seen=lambda: ""):
+        try:
+            ok = bool(holds())
+            detail = "" if ok else str(seen())
+        except Exception as exc:  # the variant has not the call this pin makes
+            ok, detail = False, f"raised {type(exc).__name__}: {exc}"
+        out.append((name, ok, detail))
+
+    def key(*args):
+        return "/".join(mod.owner_of(*args))
+
+    # -- owner_of: the key is the seat, and the machine never comes from a path
+    pin("the memory key is the seat: the captured machine, then the request's lane (#1612)",
+        lambda: mod.owner_of(MEM, "alpha", "myia-m1") == ("memory", SEAT1), lambda: key(MEM, "alpha", "myia-m1"))
+    pin("two project dirs, one seat: the project directory is not the key (#1318 follow-up)",
+        lambda: mod.owner_of(MEM_HOME, "alpha", "myia-m1") == ("memory", SEAT1), lambda: key(MEM_HOME, "alpha", "myia-m1"))
+    pin("the machine in the key is the CAPTURED id, never a path segment (#1612)",
+        lambda: (mod.owner_of(MEM_HOME, "alpha", "myia-m1")[1], mod.owner_of(MEM_HOME, "alpha", "myia-m9")[1])
+        == (SEAT1, "myia-m9:alpha/MEMORY.md"),
+        lambda: [key(MEM_HOME, "alpha", m) for m in ("myia-m1", "myia-m9")])
+    pin("a request without a lane: '?', never a path segment",
+        lambda: mod.owner_of(MEM_HOME, None, "myia-m1") == ("memory", "myia-m1:?/MEMORY.md"),
+        lambda: key(MEM_HOME, None, "myia-m1"))
+    pin("a capture without a machine: the explicit '?' bucket (#1612)",
+        lambda: (mod.owner_of(MEM_HOME, "alpha"), mod.owner_of(MEM_HOME, "alpha", mod.NO_MACHINE))
+        == (("memory", NO_MACHINE_ROW), ("memory", NO_MACHINE_ROW)),
+        lambda: [key(MEM_HOME, "alpha"), key(MEM_HOME, "alpha", mod.NO_MACHINE)])
+    pin("no 'Users' path segment in the memory key (#1612)",
+        lambda: not any(leaks_a_user_path(key(*a)) for a in (
+            (MEM, "alpha", "myia-m1"), (MEM_HOME, "alpha", "myia-m1"), (MEM_HOME, None, "myia-m1"), (MEM_HOME,))),
+        lambda: [key(*a) for a in ((MEM, "alpha", "myia-m1"), (MEM_HOME, "alpha", "myia-m1"))])
+    pin("no user name in the memory key",
+        lambda: all("someone" not in key(*a) for a in (
+            (MEM, "alpha", "myia-m1"), (MEM_HOME, "alpha", "myia-m1"), (MEM_HOME, None, "myia-m1"), (MEM_HOME,))),
+        lambda: key(MEM_HOME, "alpha", "myia-m1"))
+
+    # -- end to end, two seats and one lane name
+    with tempfile.TemporaryDirectory() as d:
+        _two_seats(d)
+        rc, text, err = _seat_census(mod, d)
+        _, as_json, _ = _seat_census(mod, d, "--json")
+        mem = _rows(as_json, "memory")
+        by_file = {f["file"]: f for f in mem}
+        medians = sorted(f["median_chars"] for f in mem)
+    pin("two seats, one lane: the census answers", lambda: rc == 0, lambda: f"rc={rc} {err[-300:]}")
+    pin("one memory row per seat, keyed `machine:lane` (#1612)",
+        lambda: sorted(by_file) == [SEAT1, SEAT2], lambda: sorted(by_file))
+    pin("each seat's row carries its own size (#1612)",
+        lambda: [(f, by_file.get(f, {}).get("median_chars")) for f in (SEAT1, SEAT2)]
+        == [(SEAT1, 1094), (SEAT2, 5108)],
+        lambda: {f: r.get("median_chars") for f, r in by_file.items()})
+    pin("the old fused row is gone (#1612)",
+        lambda: "alpha/MEMORY.md" not in by_file and 3101 not in medians, lambda: sorted(by_file))
+    pin("the JSON names each memory row's seat (#1612)",
+        lambda: sorted((f["file"], f.get("machine")) for f in mem)
+        == [(SEAT1, "myia-m1"), (SEAT2, "myia-m2")],
+        lambda: str(mem))
+    pin("a memory row is one seat's: its lanes count is 1 (#1612)",
+        lambda: [by_file[f]["lanes"] for f in (SEAT1, SEAT2)] == [1, 1] if set(by_file) == {SEAT1, SEAT2} else False,
+        lambda: {f: r.get("lanes") for f, r in by_file.items()})
+    pin("the table names each seat's row (#1612)",
+        lambda: SEAT1 in text and SEAT2 in text, lambda: text[-600:])
+    pin("no 'Users' path segment in the table or in the JSON (#1612)",
+        lambda: not (leaks_a_user_path(text) or leaks_a_user_path(as_json)),
+        lambda: "table" if leaks_a_user_path(text) else "json")
+    pin("no user name in the table or in the JSON",
+        lambda: "someone" not in text and "someone" not in as_json, lambda: text[-300:])
+    gl = _rows(as_json, "global")
+    pin("a fleet-wide carrier has no machine axis: the key is absent, not empty (#1612)",
+        lambda: len(gl) == 1 and "machine" not in gl[0], lambda: str(gl))
+
+    # -- end to end, a capture that carries no machine
+    with tempfile.TemporaryDirectory() as d:
+        _no_machine(d)
+        rc, text, err = _seat_census(mod, d)
+        _, as_json, _ = _seat_census(mod, d, "--json")
+        try:
+            captures = json.loads(as_json).get("captures")
+        except Exception:
+            captures = None
+        rows = _rows(as_json, "memory")
+    pin("a capture without a machine is read, never dropped (#1612)",
+        lambda: rc == 0 and captures == {"(none)": 1}, lambda: f"rc={rc} captures={captures} {err[-200:]}")
+    pin("a capture without a machine lands in the explicit '?' bucket, end to end (#1612)",
+        lambda: [f["file"] for f in rows] == [NO_MACHINE_ROW], lambda: str(rows))
+    pin("the '?' bucket's row carries a null machine -- the key is present (#1612)",
+        lambda: len(rows) == 1 and "machine" in rows[0] and rows[0]["machine"] is None, lambda: str(rows))
+    pin("the '?' bucket's row carries its own size (#1612)",
+        lambda: len(rows) == 1 and rows[0]["median_chars"] == 1108, lambda: str(rows))
+    return out
+
+
+def run_seat_axis(mod=hc):
+    print("seat axis (#1612)")
+    for name, ok, detail in seat_pins(mod):
+        check(name, ok, detail)
+
+
+# ---------------------------------------------------------------------------
+# The mutant bench. One mutant per guard; each is loaded IN MEMORY (the tree
+# is never mutated), compiled before any pin runs, and must be killed by the
+# pin written for ITS guard. The driver prints which pins died.
+# --------------------------------------------------------------------------
+SCRIPT = os.path.join(_HERE, "..", "harness-census.py")
+with open(SCRIPT, encoding="utf-8") as _f:
+    SOURCE = _f.read()
+
+K_SEAT = "the memory key is the seat: the captured machine, then the request's lane (#1612)"
+K_FUSED = "the old fused row is gone (#1612)"
+K_Q = "a capture without a machine: the explicit '?' bucket (#1612)"
+K_Q_ROW = "a capture without a machine lands in the explicit '?' bucket, end to end (#1612)"
+K_PATH = "the machine in the key is the CAPTURED id, never a path segment (#1612)"
+K_USERS = "no 'Users' path segment in the table or in the JSON (#1612)"
+K_JSON = "the JSON names each memory row's seat (#1612)"
+K_JSON_Q = "the '?' bucket's row carries a null machine -- the key is present (#1612)"
+K_FLEET = "a fleet-wide carrier has no machine axis: the key is absent, not empty (#1612)"
+K_KEPT = "a capture without a machine is read, never dropped (#1612)"
+K_SIZE = "each seat's row carries its own size (#1612)"
+K_PER_SEAT = "one memory row per seat, keyed `machine:lane` (#1612)"
+
+MEMORY_KEY = '        return "memory", f"{machine_token(machine)}:{lane or \'?\'}/MEMORY.md"'
+MUTANTS = [
+    ("M-A, the machine dropped from the memory key (the base shape)",
+     [(MEMORY_KEY, '        return "memory", f"{lane or \'?\'}/MEMORY.md"')],
+     {K_SEAT, K_PER_SEAT, K_SIZE, K_FUSED}),
+    ("M-B, the census calls owner_of without the captured machine",
+     [("                ow = owner_of(path, key[1], mach)", "                ow = owner_of(path, key[1])")],
+     {K_PER_SEAT, K_FUSED}),
+    ("M-C, the '?' bucket dropped: a machine-less capture gets an empty token",
+     [('        return "?"\n    return machine', '        return ""\n    return machine')],
+     {K_Q, K_Q_ROW, K_JSON_Q}),
+    ("M-D, the machine read from the project directory instead of the capture",
+     [(MEMORY_KEY, '        return "memory", f"{segs[-3]}:{lane or \'?\'}/MEMORY.md"')],
+     {K_PATH, K_USERS}),
+    ("M-E, the seat axis dropped from the JSON row",
+     [('            row["machine"] = None if seat == "?" else seat', "            pass")],
+     {K_JSON}),
+    ("M-F, every carrier given a machine axis",
+     [('        if ow[0] == "memory":', "        if True:")],
+     {K_FLEET}),
+    ("M-G, a capture without a machine dropped at the listing",
+     [('        by_machine[(mm.group(1).decode("utf-8", "replace") if mm else "") or NO_MACHINE].append(name)',
+       '        if mm:\n            by_machine[mm.group(1).decode("utf-8", "replace") or NO_MACHINE].append(name)')],
+     {K_KEPT, K_Q_ROW}),
+]
+
+
+def load_variant(snippets):
+    """The census source with `snippets` applied, in memory. Each snippet must
+    occur exactly once (a mutation that does not apply proves nothing), and the
+    result must compile (a mutant that does not compile tests nothing)."""
+    src = SOURCE
+    for old, new in snippets:
+        hits = src.count(old)
+        if hits != 1:
+            raise AssertionError(f"snippet occurs {hits} time(s): {old!r}")
+        src = src.replace(old, new)
+    code = compile(src, SCRIPT, "exec")
+    mod = types.ModuleType("harness_census_variant")
+    mod.__file__ = SCRIPT
+    exec(code, mod.__dict__)
+    return mod
+
+
+def run_mutants():
+    print("mutant bench (#1612)")
+    control = load_variant([])
+    lived = [name for name, ok, _ in seat_pins(control) if not ok]
+    check("control: the unmutated source holds every seat pin", not lived, str(lived))
+    for mname, snippets, own in MUTANTS:
+        try:
+            variant = load_variant(snippets)
+        except AssertionError as exc:
+            check(f"{mname}: applies to the source", False, str(exc))
+            continue
+        except SyntaxError as exc:
+            check(f"{mname}: compiles (a driver error is never a kill)", False, str(exc))
+            continue
+        print(f"  applied {mname}")
+        died = [name for name, ok, _ in seat_pins(variant) if not ok]
+        for name in died:
+            print(f"      killed by{' [own pin]' if name in own else '          '} {name}")
+        check(f"{mname}: killed by the pin of its own guard", own <= set(died),
+              f"own pins not dead: {sorted(own - set(died))}; died: {died}")
+        check(f"{mname}: the mutation had an effect (not an equivalent)", bool(died), "no pin died")
 
 
 def run_vanishing():
@@ -339,7 +611,7 @@ def run_total_outage():
 
 
 SECTIONS = (run_carriers, run_owner_of, run_sample_evenly, run_end_to_end, run_vanishing, run_nothing_read,
-            run_unreadable, run_total_outage)
+            run_unreadable, run_total_outage, run_seat_axis, run_mutants)
 
 
 def _run(section):
@@ -378,6 +650,14 @@ def test_unreadable():
 
 def test_total_outage():
     _run(run_total_outage)
+
+
+def test_seat_axis():
+    _run(run_seat_axis)
+
+
+def test_mutants():
+    _run(run_mutants)
 
 
 if __name__ == "__main__":
