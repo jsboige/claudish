@@ -892,12 +892,13 @@ describe("#1544: a prototype-key provider half is an unknown provider — never 
     expect(re.test("PROVIDER_SHORTCUTS?.[providerPart] || providerPart")).toBe(true);
     // Whitespace is a CLASS, not a form (#641 R3). `X [k]` and a line-broken
     // `X\n[k]` are legal reads that the `\s*` in the detector is there to catch;
-    // without these two controls, deleting `\s*` leaves every control above
-    // green while the scan silently stops seeing a spaced read.
+    // these two controls catch the loss of BOTH `\s*` (deleting either single
+    // site still absorbs the space, so each of them stays green on its own).
     expect(re.test("const keyInfo = API_KEY_MAP [name];")).toBe(true);
     expect(re.test("PROVIDER_SHORTCUTS\n  [providerPart] || providerPart")).toBe(true);
-    // The detector has TWO `\s*` sites; each one needs a control of its own, or
-    // deleting that one site leaves every control above green.
+    // `X ?. [k]` is the only control that catches the loss of EITHER single
+    // `\s*` site: one space sits before `?.` and one after it, so removing
+    // either site misses this string while every control above stays green.
     expect(re.test("const keyInfo = API_KEY_MAP ?. [name];")).toBe(true);
     expect(re.test("ownEntry(API_KEY_MAP, name) !== undefined")).toBe(false);
 
