@@ -370,6 +370,48 @@ describe("#1208 — the round trip, through the real handler both ways", () => {
     expect(second.body.include).toEqual(["reasoning.encrypted_content"]);
   });
 
+  test("an id-less wire: the same blob on output_item.done AND in response.output is carried ONCE, so it replays ONCE", async () => {
+    // Every other pin states an id (`rs_1`), and `tallyReasoningItem` returns on a
+    // repeated id long before the by-value set is consulted. A wire that states NO
+    // id never touches that set: `carriedSeen` alone stands between one blob and
+    // two carried blocks — and so between one turn and two identical `reasoning`
+    // items on the next request. Without this pin, deleting that guard left every
+    // test green (cross-review W1, myia-po-2023:claudish, 10/12).
+    const idless = { type: "reasoning", summary: [], encrypted_content: BLOB };
+    const turn: Record<string, unknown>[] = [
+      { type: "response.created", response: { id: "resp_n" } },
+      { type: "response.output_item.done", output_index: 0, item: idless },
+      { type: "response.output_item.added", output_index: 1, item: { ...CALL, arguments: "" } },
+      {
+        type: "response.function_call_arguments.delta",
+        item_id: "fc_1",
+        output_index: 1,
+        delta: CALL.arguments,
+      },
+      { type: "response.output_item.done", output_index: 1, item: CALL },
+      { type: "response.completed", response: { output: [idless, CALL], usage: USAGE } },
+    ];
+    const first = await send([{ role: "user", content: "read a.txt" }], turn);
+
+    // the writer: the blob left once, as one empty thinking block
+    expect(carriedSignatures(first.output)).toEqual([CARRIED]);
+
+    // the reader: handed over once, it is replayed once
+    const assistant = await collectAnthropicSseToMessage(
+      new Response(first.output, { headers: new Headers({ "content-type": "text/event-stream" }) }),
+      MODEL
+    );
+    const toolUse = assistant.content.find((b) => b.type === "tool_use");
+    expect(toolUse, "turn N must end in a tool call for the loop to continue").toBeDefined();
+    const second = await send(loopAfter(assistant.content, toolUse!.id), [
+      TEXT_DELTA,
+      { type: "response.completed", response: { usage: USAGE } },
+    ]);
+    const replayed = reasoningItems(second.body);
+    expect(replayed, `input items: ${JSON.stringify(inputItems(second.body))}`).toHaveLength(1);
+    expect(replayed[0].encrypted_content).toBe(BLOB);
+  });
+
   test("a turn with NO encrypted reasoning on turn N replays nothing (byte-for-byte the old request)", async () => {
     const plain = [
       { type: "response.created", response: { id: "resp_p" } },
