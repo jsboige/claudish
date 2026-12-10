@@ -541,6 +541,18 @@ if ($coherence['DepthProbeNeeded']) {
         Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-depth' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s depth={1}' -f $depthBound.TimeoutSec, $depth))
         $tailOldest = Get-DockerTailOldestLine -Container $Container -Depth $depth -TimeoutSec $depthBound.TimeoutSec
         $coherence = Test-DockerLogsEmptySlice -TailOldest $tailOldest -SliceProbe $sliceProbe -SinceUtc $sinceUtc -UntilUtc $untilUtc
+        # A RUNG WHOSE PROBE EXITED WITH NOTHING KEEPS THE LADDER ALIVE (#1641).
+        # The adjudication above returns 'untested' WITHOUT DepthProbeNeeded for
+        # a probe that answered nothing, so without this the loop exhausts the
+        # ladder, the guard below never fires, and the whole-retained-log probe
+        # (the only source of RetainedStartUtc, hence of the #1619 jump) never
+        # runs. The shape matters: `Code 0` with no stamped line is a SILENT
+        # ANSWER (measured on ai-01, 10/12 : `docker logs --tail 500000` -> 0
+        # lines, exit 0, empty stderr on a `local` driver), and the answer to it
+        # is a deeper read. A probe KILLED at its bound is a WEDGED CLI - it was
+        # already given its time, asking deeper would only spend the budget, so
+        # the ladder still stops there (its own pin, #1454).
+        if (-not $tailOldest.Ok -and $null -ne $tailOldest.Code -and [int]$tailOldest.Code -eq 0) { $coherence['DepthProbeNeeded'] = $true }
         if (-not $coherence['DepthProbeNeeded']) { break }
     }
     if ($coherence['DepthProbeNeeded']) {
