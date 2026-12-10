@@ -815,11 +815,11 @@ Since #1405, on a seat where `options.relay?.upstream` is set and **only** for t
 missing-credential class, both ingresses answer **503 `overloaded_error` + `retry-after: 30`**, naming
 the model and why the seat answered locally (`autonomous` or `forward-fell-through`), with one
 `[Route] relay local refusal -> 503 for "<model>" (<mode>)` line. The 400 stays on the hub, on a
-plain seat, and on a relay seat for every other no-route reason (an explicit `provider@model` miss
-included: that one is a wiring fact). `count_tokens` keeps the 400.
+plain seat, and on a relay seat for every other no-route reason. `count_tokens` keeps the 400.
 
 - **Kill switch** `CLAUDISH_RELAY_LOCAL_REFUSAL_503`: unset or empty = the 503, `0` = the old 400.
-  Read per request, but it is in the compose list for the #310 reason above.
+  Read per request, but it is in the compose list for the #310 reason above. It governs both
+  classes below.
 - **The budget cascade never walks this refusal.** The walk (#299-B) needs a handler that answered
   with an overload. A `RoutingError` is thrown before any handler exists, and the cascade's catch
   rethrows it on the nominal attempt (`stepIndex < 0`). The issue's "to arbitrate" section assumed
@@ -829,6 +829,46 @@ included: that one is a wiring fact). `count_tokens` keeps the 400.
 - **Not covered:** the flip aborts the forwards still waiting for headers (`aborted-on-autonomous`),
   which discards generations the hub may already have paid for. That is a probe-budget question, not
   a status question.
+
+### The explicit `provider@model` variant joins the class (#1634)
+
+The #1405 change kept an EXPLICIT spec terminal everywhere ("an operator named a provider this seat
+was asked to serve"). On this fleet the premise does not hold: `cx@…` is the documented way for a client seat to
+reach the codex-lane models (the `terra` / `sol` / `luna` agent definitions pin it), and every relay
+seat lacks that credential by construction — only the hub holds it. On a seat answering locally the
+400 said "the request is invalid" where it meant "the hub did not take this one", and one per-request
+fall-through (`[Relay] forward failed (…) → this request served LOCALLY`) turned a transient forward
+failure into a failed sub-agent turn. No SDK retries a 400.
+
+Since #1634 two classes earn the 503 on a relay seat:
+
+- the chain miss (#1405), matched on the router's own words;
+- an explicit spec whose provider the router **knows** and this seat holds no credential for
+  (`Explicit model "…" could not be routed — its provider has no credential.`): same 503, same
+  `retry-after`, same message shape. The router's reason stays, without its env-var advice —
+  `Set … (env, config, or 1Password import)` is for the hub.
+
+**The discriminator is typed, never prose-matched.** `RoutingError.kind` is set at each throw site
+(`explicit-no-credential`, `explicit-unknown-provider`, `url-model`; the default is `chain-miss`).
+A substring match on the wording can be forged from a request body: a model NAME that carries the
+sentence would buy the 503 for an unknown provider (pinned, for both classes).
+
+Still a terminal 400 on a relay seat:
+
+- an **unknown** provider (#1534): a typo or a reversed spec is a wiring fact, and a `retry-after`
+  would send the client back into a request no hub can serve either;
+- a **URL model**: `custom-url` is not a provider name — it names an endpoint no hub serves on this
+  seat's behalf.
+
+A plain seat keeps both 400s with their advice, and `count_tokens` keeps the 400 for both classes.
+
+- **No cascade interaction** — the same path as #1405: the error is thrown before any handler exists
+  and the cascade's catch rethrows it on the nominal attempt (`stepIndex < 0`), so the 503 is built
+  downstream of the walk. Pinned: no `[Failover]` or `[Nominal]` line on the journal,
+  `getActiveFailovers()` empty, and `isQuotaExhaustion(429, <message>)` false.
+- **Live at each seat's next recreate**, like #1405. The post-deploy read on a relay seat: the next
+  fall-through of a `cx@` request answers 503 in the client transcript, with one
+  `[Route] relay local refusal -> 503 for "cx@…" (forward-fell-through)` line in the sidecar log.
 
 
 ---
