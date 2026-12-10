@@ -40,7 +40,7 @@ import { join } from "node:path";
 import { type Context, Hono } from "hono";
 import { OpenAIProviderTransport } from "../providers/transport/openai.js";
 import type { ProviderTransport } from "../providers/transport/types.js";
-import { settleWithin } from "../test-support/settle-within.js";
+import { type Settlement, settleWithin } from "../test-support/settle-within.js";
 import { installStubFetch } from "../test-support/stub-fetch.js";
 import { ComposedHandler } from "./composed-handler.js";
 import { isClientGoneResponse } from "./shared/client-gone.js";
@@ -184,7 +184,7 @@ type Seams = { rawSignal?: AbortSignal };
  * One handled request over a Hono app. `signal` is the client's: it becomes
  * `c.req.raw.signal`, which is what `syncAdmissionSignal` reads.
  */
-function drive(
+async function drive(
   transport: ProviderTransport,
   stream: boolean,
   signal: AbortSignal,
@@ -235,14 +235,20 @@ async function holdTheSlot(): Promise<{
   };
 }
 
+/**
+ * The value of an outcome that was answered — a NAMED failure instead of an
+ * unsound read when it settled otherwise (the union carries rejected/pending).
+ */
+function answered(outcome: Settlement): unknown {
+  if (outcome.status !== "fulfilled") {
+    throw new Error(`the request settled "${outcome.status}" instead of being answered`);
+  }
+  return outcome.value;
+}
+
 /** The facts every splice shares, asserted the same way for both streams. */
-function expectSpliced(
-  outcome: Awaited<ReturnType<typeof settleWithin>>,
-  printed: string[],
-  stream: boolean
-): Response {
-  expect(outcome.status).toBe("fulfilled");
-  const res = outcome.value as Response;
+function expectSpliced(outcome: Settlement, printed: string[], stream: boolean): Response {
+  const res = answered(outcome) as Response;
   // #1209's marked answer: the cascade, the notice builder and FallbackHandler
   // read this header, so the splice is a NON-state for every one of them.
   expect(isClientGoneResponse(res)).toBe(true);
@@ -298,7 +304,7 @@ async function runSplicedWaiter(stream: boolean): Promise<void> {
     3000
   );
   expect(live.status).toBe("fulfilled");
-  const liveRes = live.value as Response;
+  const liveRes = answered(live) as Response;
   expect(isClientGoneResponse(liveRes)).toBe(false);
   expect(await liveRes.text()).toContain("ok");
   expect(upstream.fetches()).toBe(1);
@@ -368,7 +374,7 @@ describe("the WAIT signal splices only a client that left (#1635 control)", () =
       await held.finish(); // the holder leaves; the client is still there
       const outcome = await settleWithin(pending, 3000);
       expect(outcome.status).toBe("fulfilled");
-      const res = outcome.value as Response;
+      const res = answered(outcome) as Response;
       expect(isClientGoneResponse(res)).toBe(false);
       expect(await res.text()).toContain("ok");
       expect(upstream.fetches()).toBe(1);
