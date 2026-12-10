@@ -1274,6 +1274,12 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
             #   depth_<K>_out.txt, or depth_out.txt for any depth without its
             #                    own file, + depth_err.txt / depth_hang.flag
             #                    the depth probe `--tail K` (#1454)
+            #   depth_<K>_hang.flag  present = the depth probe of rung K ALONE
+            #                    hangs ~7 s (#1641 control: one rung killed at
+            #                    its bound while the others answer). A rung with
+            #                    neither file prints NOTHING and exits 0 - the
+            #                    silent answer of a `local` driver above its tail
+            #                    ceiling
             #   whole_out.txt / whole_err.txt / whole_hang.flag
             #                    the whole retained log `logs <c> --timestamps`
             #   ioprio.flag + ioprio.ps1 => ioprio.txt   (#1619 a) present =
@@ -1320,6 +1326,7 @@ exit /b %SE%
 set "DF=%FE_SHIM_DIR%\depth_out.txt"
 if exist "%FE_SHIM_DIR%\depth_%4_out.txt" set "DF=%FE_SHIM_DIR%\depth_%4_out.txt"
 if exist "%FE_SHIM_DIR%\depth_hang.flag" ping -n 9 127.0.0.1 >nul 2>&1
+if exist "%FE_SHIM_DIR%\depth_%4_hang.flag" ping -n 9 127.0.0.1 >nul 2>&1
 if exist "%FE_SHIM_DIR%\depth_err.txt" type "%FE_SHIM_DIR%\depth_err.txt" 1>&2
 if exist "%DF%" type "%DF%"
 exit /b 0
@@ -2254,6 +2261,99 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
             $st.Last.TailDepth | Should -Be 100
             $st.Last.CoherenceReason | Should -Match 'no stamped line before the 3s bound'
             ([double]$st.Last.ElapsedSec) | Should -BeLessThan 15
+        }
+
+        It '#1641: a SILENT ANSWER at the last bounded depth (exit 0, no stamped line) does not end the ladder - depth 0 is asked, says where the log begins, and the watermark JUMPS there' {
+            # Measured on myia-ai-01, 10/12: above a silent ceiling of the
+            # `local` driver, `docker logs --tail K` answers 0 lines with exit 0
+            # and an empty stderr. Through the loop that is a rung whose probe
+            # gives no stamped line but DOES exit: Test-DockerLogsEmptySlice
+            # answers 'untested' WITHOUT DepthProbeNeeded, so the ladder used
+            # to stop there and the depth-0 probe - the only source of
+            # RetainedStartUtc, hence of the #1619 jump - never ran. The AST
+            # pin above reads the guard's SHAPE; this one reads its EFFECT,
+            # which is what an inverted exit-code test keeps while losing the
+            # fix: with `Code -ne 0` every other pin of this file stays green
+            # (cross-review, myia-po-2025:claudish, 10/12).
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $now = Initialize-FeBacklogFixture -BacklogMinutes 90 -SliceLines @()
+            # the two rungs that CAN answer do, and neither reaches the close
+            # (60 min back): the ladder walks on
+            Write-FeShimLines 'depth_100_out.txt' @((Get-FeStamp ($now.AddMinutes(-2))) + ' [Request] pid=1 reqN=1 model=x')
+            Write-FeShimLines 'depth_10000_out.txt' @((Get-FeStamp ($now.AddMinutes(-40))) + ' [Request] pid=1 reqN=2 model=x')
+            # the LAST bounded rung of the default ladder (100000000) gets no
+            # file at all: the shim prints nothing and exits 0 - the silent
+            # answer (no depth_out.txt stands in for it either)
+            # the whole retained log begins five minutes ago: after the
+            # close, so nothing at-or-before the close exists any more
+            Write-FeShimLines 'whole_out.txt' @((Get-FeStamp ($now.AddMinutes(-5))) + ' [claudish] proxy listening')
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'whole_argv.txt'), '')
+
+            $run = Start-FeCollector -Tag 'silent-rung'
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            $out | Should -Match '\[failover-events\] ok since=.* coherence=coherent-silent'
+            # every rung was walked - its slice read, then its depth probe...
+            ([regex]::Matches($out, 'step docker-logs-tail-slice ')).Count | Should -Be 3
+            $out | Should -Match 'step docker-logs-tail-depth t=\d+\.\ds timeout=\d+s depth=100\r?\n'
+            $out | Should -Match 'step docker-logs-tail-depth t=\d+\.\ds timeout=\d+s depth=10000\r?\n'
+            $out | Should -Match 'step docker-logs-tail-depth t=\d+\.\ds timeout=\d+s depth=100000000\r?\n'
+            # ... and the silent one did not end it: the whole retained log
+            # was asked, exactly once
+            ([regex]::Matches($out, 'step docker-logs-tail-depth ')).Count | Should -Be 4
+            $out | Should -Match 'step docker-logs-tail-depth t=\d+\.\ds timeout=\d+s depth=0 \(whole retained log\)'
+            $wholeArgv = @((Read-FeShared (Join-Path $script:FeShimDir 'whole_argv.txt')) -split "`r?`n" | Where-Object { $_ })
+            $wholeArgv.Count | Should -Be 1
+            $wholeArgv[0] | Should -Be 'logs claudish-proxy --timestamps'
+
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $true
+            $st.Last.Coherence | Should -Be 'coherent-silent'
+            $st.Last.TailDepth | Should -Be 0
+            $st.Last.CoherenceReason | Should -Match 'retained log starts at'
+            # the watermark lands on the log's first line less the 60 s
+            # default margin - not held on the probe's transport note, and not
+            # the close of the slice just read (60 min back)
+            $st.WatermarkReason | Should -Be 'retained-log-start'
+            $expected = $now.AddMinutes(-5).AddSeconds(-60).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $expected)
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Not -Be (ConvertTo-DockerSinceInstant ($now.AddMinutes(-60).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)))
+            $st.Last.SkippedFromUtc | Should -Be $st.Last.UntilUtc
+        }
+
+        It '#1641 CONTROL: the SAME last rung KILLED at its bound (no exit code) still ends the ladder - a wedged CLI is not asked deeper: depth 0 is NOT called, NOT MEASURED, watermark held' {
+            # The other half of the guard's contract, at the rung where the
+            # silent answer is pinned: a probe KILLED at its bound was already
+            # given its time, asking deeper would only spend the budget. Red
+            # if the guard ever stops telling "exited with nothing" (Code 0)
+            # from "never returned" (Code $null - which [int] casts to 0).
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $now = Initialize-FeBacklogFixture -BacklogMinutes 90 -SliceLines @()
+            Write-FeShimLines 'depth_100_out.txt' @((Get-FeStamp ($now.AddMinutes(-2))) + ' [Request] pid=1 reqN=1 model=x')
+            Write-FeShimLines 'depth_10000_out.txt' @((Get-FeStamp ($now.AddMinutes(-40))) + ' [Request] pid=1 reqN=2 model=x')
+            # the last bounded rung never answers and never returns...
+            Write-FeShimLines 'depth_100000000_hang.flag' @('x')
+            # ... and had depth 0 been asked, it would have answered
+            Write-FeShimLines 'whole_out.txt' @((Get-FeStamp ($now.AddMinutes(-5))) + ' [claudish] proxy listening')
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'whole_argv.txt'), '')
+
+            $run = Start-FeCollector -Tag 'silent-rung-killed' -DockerTimeoutSec 3
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Clock.Elapsed.TotalSeconds | Should -BeLessThan 30
+            $run.Process.ExitCode | Should -Be 1
+            $out = Read-FeShared $run.Out
+            $out | Should -Match 'NOT MEASURED'
+            $out | Should -Match 'coherence=untested'
+            ([regex]::Matches($out, 'step docker-logs-tail-depth ')).Count | Should -Be 3
+            $out | Should -Not -Match 'depth=0 \(whole retained log\)'
+            # docker was never asked for the whole retained log
+            (Read-FeShared (Join-Path $script:FeShimDir 'whole_argv.txt')).Trim() | Should -Be ''
+            $st = Read-FeState
+            $st.WatermarkReason | Should -Be 'held-not-measured'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant ($now.AddMinutes(-90).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)))
+            $st.Last.TailDepth | Should -Be 100000000
+            $st.Last.CoherenceReason | Should -Match 'no stamped line before the 3s bound'
         }
 
         It '#1454: a KILLED slice read is not a measurement, even where the depth covers the slice' {
