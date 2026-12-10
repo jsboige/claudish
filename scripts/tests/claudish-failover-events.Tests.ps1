@@ -1047,6 +1047,39 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
         $sliceReads[0].Extent.Text.Contains($tailArgs) | Should -Be $true
     }
 
+    It '#1641: a rung whose probe EXITED with nothing keeps the ladder alive (the whole-log probe and the #1619 jump depend on it)' {
+        # Test-DockerLogsEmptySlice answers 'untested' WITHOUT DepthProbeNeeded
+        # when the probe answered nothing. The loop breaks only on a SET flag,
+        # so without this guard a SILENT ANSWER (measured on ai-01, 10/12:
+        # `docker logs --tail 500000` -> 0 lines, exit 0, empty stderr, on a
+        # `local` driver) exhausts the ladder and the depth-0 probe never runs:
+        # the tick reports the probe's transport note instead of the ladder's
+        # verdict, and RetainedStartUtc - the fact the #1619 jump is built on -
+        # is never produced. The shape is part of the contract: a probe KILLED
+        # at its bound is a wedged CLI and still stops the ladder (#1454's own
+        # pin), so the guard tests the exit code, never "Ok is false" alone.
+        $loop = $script:CollectorAst.Find({ param($x)
+                $x -is [System.Management.Automation.Language.ForEachStatementAst] -and
+                $x.Extent.Text.Contains('Get-DockerTailOldestLine')
+            }, $true)
+        $loop | Should -Not -BeNullOrEmpty
+        $guards = @($loop.FindAll({ param($x)
+                    $x -is [System.Management.Automation.Language.IfStatementAst] -and
+                    $x.Clauses[0].Item1.Extent.Text -match '\$tailOldest\.Ok' -and
+                    $x.Clauses[0].Item1.Extent.Text -match '\$tailOldest\.Code' -and
+                    $x.Clauses[0].Item2.Extent.Text -match 'DepthProbeNeeded'
+                }, $true))
+        $guards.Count | Should -Be 1
+        # AFTER the adjudication it protects: before it, the flag would be
+        # overwritten by the very verdict it exists to escape.
+        $adjudications = @($loop.FindAll({ param($x)
+                    $x -is [System.Management.Automation.Language.CommandAst] -and
+                    $x.GetCommandName() -eq 'Test-DockerLogsEmptySlice'
+                }, $true))
+        $adjudications.Count | Should -Be 1
+        $guards[0].Extent.StartOffset | Should -BeGreaterThan $adjudications[0].Extent.StartOffset
+    }
+
     It 'one step line per step, at script level and on the output stream (inside an assigned function it would be captured, never flushed)' {
         $names = @()
         foreach ($s in @(Get-CollectorCommands 'Format-CollectorStepLine')) {
