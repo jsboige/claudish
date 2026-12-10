@@ -112,7 +112,10 @@ export interface ProviderTransport {
    * one, the first and each of the ladder's re-admissions — so a capped
    * transport's FIFO never holds a waiter whose client is gone: such a waiter
    * is spliced out and rejects with a MARKED AbortError (`isClientGoneError`)
-   * without taking a slot. It is bound for `stream:true` requests too: it
+   * without taking a slot. A signal that is ALREADY aborted at an admission is
+   * refused on a FREE slot the same way: the 429 ladder sleeps outside the
+   * slot, so the retry of a client that left during that sleep must be
+   * refused, not run. It is bound for `stream:true` requests too: it
    * scopes the WAIT only, never the fetch (that scoping is #1209's). Transports
    * without a ConcurrencyLimiter may ignore it; their own fetch closure
    * already refuses for a departed client.

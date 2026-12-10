@@ -137,14 +137,22 @@ export class ConcurrencyLimiter {
    * corpse lines). Since #1497 holds a slot to the end of the body, those
    * corpses were also what made the queue metastable: every client that gave
    * up re-sent behind the dead copy of its own request.
+   *
+   * A signal that is ALREADY aborted is refused before the capacity check, so
+   * on a free slot too: the 429 ladder sleeps OUTSIDE the slot, and its retry
+   * for a client that left during that sleep must be refused, not run.
    */
   async acquire(waitBudgetMs?: number, signal?: AbortSignal): Promise<() => void> {
+    // #1635 — a client that is already gone is not admitted at all, on a FREE
+    // slot as much as behind a full one. `addEventListener("abort")` does not
+    // fire for a signal that aborted before the listener existed, so behind a
+    // full cap this check is what prevents a wait nobody will ever wake. On a
+    // free slot it is what refuses a retry whose client left while the 429
+    // ladder slept: that sleep holds no slot (see `enqueueRequest`), so the
+    // retry does not pass through the capacity branch (review of PR #1638 —
+    // the check lived there, and the retry was run).
+    if (signal?.aborted) throw clientGoneError();
     if (this.active >= this.max) {
-      // #1635 — a client that is already gone is not ordered into the FIFO at
-      // all. `addEventListener("abort")` does not fire for a signal that
-      // aborted before the listener existed, so this check is what makes that
-      // case correct rather than a wait nobody will ever wake.
-      if (signal?.aborted) throw clientGoneError();
       const waiter = this.enqueueWaiter();
       const bounded = waitBudgetMs !== undefined && waitBudgetMs > 0;
       // The race runs for a bounded wait and for a signalled one — the abort

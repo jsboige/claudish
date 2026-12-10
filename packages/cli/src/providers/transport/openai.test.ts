@@ -362,6 +362,55 @@ describe("OpenAIProviderTransport client-gone waiters (#1635)", () => {
     ).toBe(true);
     expect(bFetches).toBe(1); // the retry was never issued
   }, 10000);
+
+  // Review of PR #1638, second gap: the pin above keeps the cap FULL at the
+  // retry (A holds the slot past the whole backoff), so it only exercises the
+  // refusal inside the limiter's capacity branch. The ladder sleeps OUTSIDE
+  // the slot; with nobody else queued the retry finds it FREE — and there the
+  // departure was not seen: the retry was admitted and fetched upstream.
+  test("a client that leaves during a 429 backoff gets no retry on a FREE slot either", async () => {
+    const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key", 1);
+    const limiter = Reflect.get(transport, "limiter") as { activeCount: number } | undefined;
+    const controller = new AbortController();
+    let bFetches = 0;
+    let firstAnswered!: () => void;
+    const first = new Promise<void>((r) => {
+      firstAnswered = r;
+    });
+    const b = transport.enqueueRequest(
+      () => {
+        bFetches++;
+        if (bFetches === 1) {
+          firstAnswered();
+          // A burst, no quota/plan wording: the ladder sleeps, then retries.
+          return Promise.resolve(
+            new Response('{"error":"rate limited"}', {
+              status: 429,
+              headers: { "Retry-After": "0.5" },
+            })
+          );
+        }
+        return Promise.resolve(new Response('{"ok":true}', { status: 200 }));
+      },
+      { signal: controller.signal }
+    );
+    await first;
+    // The discarded 429 gives its slot back BEFORE the sleep (#1487): the
+    // retry is certain to find the limiter free — the premise of this pin.
+    const deadline = Date.now() + 2000;
+    while (limiter?.activeCount !== 0) {
+      if (Date.now() > deadline) throw new Error("the discarded 429 kept its slot");
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    controller.abort(); // the client leaves DURING the backoff sleep
+    // Pre-fix: the retry was admitted on the free slot and SERVED to a client
+    // that had left — a second upstream call for nobody.
+    const outcome = await settleWithin(b, 4000);
+    expect(outcome.status).toBe("rejected");
+    const reason = (outcome as { status: "rejected"; reason: unknown }).reason;
+    expect(isClientGoneError(reason)).toBe(true);
+    expect(bFetches).toBe(1); // the retry was never issued
+  }, 10000);
 });
 
 describe("OpenAIProviderTransport 429 quota-wall short-circuit", () => {

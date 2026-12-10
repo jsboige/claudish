@@ -1431,10 +1431,13 @@ export class ComposedHandler implements ModelHandler {
       // line below, which is what keeps a genuine provider failure legible
       // when the client happened to leave at the same moment.
       // #1635 — SPLICED: the limiter refused this admission because the client
-      // left while the request was queued behind a full cap. Nothing was
-      // issued, so nothing is owed — no stats event, no failure report or
-      // mark, no cascade step, no retry — and the answer is #1209's marked
-      // one. The gate is the limiter's EXACT marker, not the signal: for a
+      // had already left. Nothing was issued, so nothing is owed — no stats
+      // event, no failure report or mark, no cascade step, no retry — and the
+      // answer is #1209's marked one. Two arrivals, one refusal: the client
+      // left while the request was queued behind a full cap (a waiter spliced
+      // out of the FIFO), or during a 429 backoff — that sleep holds no slot,
+      // so its retry meets a free one and is refused there too.
+      // The gate is the limiter's EXACT marker, not the signal: for a
       // `stream:true` request the fetch signal above is `undefined`, so a
       // splice keyed on it would fall through to the connection-error ladder
       // and re-queue the body for a client that is gone. A fetch the client's
@@ -1442,7 +1445,7 @@ export class ComposedHandler implements ModelHandler {
       if (isClientGoneError(error)) {
         return this.answerClientGone(
           c,
-          `spliced from the concurrency queue — client closed the connection while waiting for a slot (stream:${payload?.stream === true})`,
+          `spliced from the concurrency queue — client closed the connection before this attempt took a slot (stream:${payload?.stream === true})`,
           performance.now() - startTime
         );
       }

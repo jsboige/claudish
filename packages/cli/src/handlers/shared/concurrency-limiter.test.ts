@@ -4,6 +4,7 @@ import {
   StepBusyError,
   describeConcurrencyCap,
   holdSlotForResponseBody,
+  isClientGoneError,
   releaseHeldSlot,
   setSlotHoldCeilingForTests,
   slotHoldDisabled,
@@ -300,6 +301,74 @@ describe("ConcurrencyLimiter client-gone waiters (#1635)", () => {
     expect(limiter.queuedCount).toBe(0);
     releaseHolder();
     await holder;
+    expect(limiter.activeCount).toBe(0);
+  });
+
+  // Review of PR #1638: the pin above holds the ONLY slot, so it proved the
+  // check for the full-cap branch alone. The 429 ladder sleeps OUTSIDE the
+  // slot, so its retry arrives on a FREE one — and there a client that had
+  // already left was admitted: the task ran for nobody.
+  test("an already-aborted signal is refused on a FREE slot too — the task never runs, nothing is counted", async () => {
+    const limiter = new ConcurrencyLimiter(1, "already-gone-free");
+    const controller = new AbortController();
+    controller.abort();
+    let ran = false;
+    const outcome = await settleWithin(
+      limiter.run(
+        async () => {
+          ran = true;
+        },
+        undefined,
+        controller.signal
+      ),
+      1000
+    );
+    expect(outcome.status).toBe("rejected");
+    const reason = (outcome as { status: "rejected"; reason: Error }).reason;
+    expect(reason.name).toBe("AbortError");
+    // The transports' and the handler's gate: a refusal, not a fetch abort.
+    expect(isClientGoneError(reason)).toBe(true);
+    expect(ran).toBe(false);
+    expect(limiter.activeCount).toBe(0);
+    expect(limiter.queuedCount).toBe(0);
+
+    // Nothing leaked: the next caller finds the whole cap.
+    expect(await limiter.run(async () => "served")).toBe("served");
+    expect(limiter.activeCount).toBe(0);
+  });
+
+  test("acquire refuses an already-aborted signal on a free slot — no release to hand out", async () => {
+    const limiter = new ConcurrencyLimiter(2, "already-gone-acquire");
+    const controller = new AbortController();
+    controller.abort();
+    const outcome = await settleWithin(limiter.acquire(undefined, controller.signal), 1000);
+    expect(outcome.status).toBe("rejected");
+    expect(isClientGoneError((outcome as { status: "rejected"; reason: Error }).reason)).toBe(true);
+    expect(limiter.activeCount).toBe(0);
+  });
+
+  // Control: the signal is read at ADMISSION, and not again — a client that
+  // leaves after its slot was taken does not lose it (the body hold and the
+  // fetch own that, #1487 / #1209).
+  test("a signal that aborts AFTER admission does not disturb the running task", async () => {
+    const limiter = new ConcurrencyLimiter(1, "leaves-after-admission");
+    const controller = new AbortController();
+    let finish!: (value: string) => void;
+    const task = limiter.run(
+      () =>
+        new Promise<string>((r) => {
+          finish = r;
+        }),
+      undefined,
+      controller.signal
+    );
+    await new Promise((r) => setTimeout(r, 5));
+    expect(limiter.activeCount).toBe(1);
+    controller.abort();
+    await new Promise((r) => setTimeout(r, 5));
+    expect(limiter.activeCount).toBe(1); // held to the task's end
+    finish("done");
+    expect(await task).toBe("done");
     expect(limiter.activeCount).toBe(0);
   });
 

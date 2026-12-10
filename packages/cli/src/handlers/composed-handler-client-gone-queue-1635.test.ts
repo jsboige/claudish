@@ -32,6 +32,17 @@
  *    #1209's branch under the wrong line.
  *  - W3: bind the streaming FETCH to the admission signal ⇒ the wiring pin's
  *    last assertion (#1209's scoping is not this fix's to move).
+ *
+ * Review of PR #1638, second gap — the limiter's pre-abort check lived in
+ * its full-cap branch. The 429 ladder sleeps OUTSIDE the slot, so a client
+ * that leaves during that backoff finds a FREE slot at the retry — and was
+ * admitted, then fetched upstream a second time. `runGoneDuringBackoff` pins
+ * it end to end; the two transports' own suites hold the same case at the
+ * transport.
+ *  - W4: move the limiter's check back inside its capacity branch ⇒ both
+ *    backoff pins go red, each on the first fact it meets: stream:true on
+ *    the missing marked answer, stream:false on the missing splice line
+ *    (the connection-error ladder answered in its place).
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, rmSync } from "node:fs";
@@ -310,6 +321,67 @@ async function runSplicedWaiter(stream: boolean): Promise<void> {
   expect(upstream.fetches()).toBe(1);
 }
 
+/**
+ * The review's second pin (PR #1638): the 429 ladder gives the slot back
+ * BEFORE it sleeps ("the cap gates the fetch, NOT the backoff sleep"), so a
+ * client that leaves during the backoff meets a FREE slot at the retry. The
+ * limiter's refusal used to sit in its full-cap branch only: the retry was
+ * admitted and the departed client was fetched upstream a second time.
+ */
+async function runGoneDuringBackoff(stream: boolean): Promise<void> {
+  const printed = captureConsoleLog();
+  restoreConsoleLog = printed.restore;
+  let fetches = 0;
+  let firstAnswered!: () => void;
+  const first = new Promise<void>((r) => {
+    firstAnswered = r;
+  });
+  restoreFetch = installStubFetch((req) => {
+    if (!req.url.startsWith(UPSTREAM)) {
+      return new Response("{}", { status: 503, headers: { "content-type": "application/json" } });
+    }
+    fetches++;
+    if (fetches === 1) {
+      firstAnswered();
+      // A burst, no quota/plan wording: the ladder sleeps, then retries.
+      return new Response('{"error":"rate limit: 10 requests per minute"}', {
+        status: 429,
+        headers: { "Retry-After": "0.5" },
+      });
+    }
+    return okSse();
+  });
+  const transport = new OpenAIProviderTransport(PROVIDER, "glm-5.2", "test-key", 1);
+  const admissions = countAdmissions(transport);
+  const ac = new AbortController();
+  const pending = drive(transport, stream, ac.signal);
+  await first;
+  // The discarded 429 has given its slot back: the ladder is asleep in its
+  // backoff, and the retry is certain to find the limiter free.
+  await waitFor(
+    () => limiterOf(transport).activeCount === 0,
+    2000,
+    "the discarded 429 kept its slot"
+  );
+  expect(fetches).toBe(1);
+  ac.abort("client gone");
+  const res = expectSpliced(await settleWithin(pending, 4000), printed.lines, stream);
+  await res.text();
+  // No second upstream fetch for the departed client: the retry was refused…
+  expect(fetches).toBe(1);
+  // …ONE admission: the catch answered the refusal, it did not re-queue the body.
+  expect(admissions.count()).toBe(1);
+  expect(limiterOf(transport).activeCount).toBe(0);
+  expect(limiterOf(transport).queuedCount).toBe(0);
+  // No slot leaked: the next request, a live one, is served.
+  const live = answered(
+    await settleWithin(drive(transport, stream, new AbortController().signal), 3000)
+  ) as Response;
+  expect(isClientGoneResponse(live)).toBe(false);
+  expect(await live.text()).toContain("ok");
+  expect(fetches).toBe(2);
+}
+
 describe("ComposedHandler hands the limiter a WAIT signal for a streaming client (#1635)", () => {
   test("WIRING: the admission gets the client's raw signal for stream:true too — the fetch still does not", async () => {
     const upstream = stubUpstream();
@@ -352,6 +424,16 @@ describe("ComposedHandler hands the limiter a WAIT signal for a streaming client
 
   test("stream:false twin — the same splice, the same answer, named for its own stream", async () => {
     await runSplicedWaiter(false);
+  }, 15000);
+
+  // The slot is FREE at the retry: the refusal cannot live in the limiter's
+  // capacity branch alone (review of PR #1638).
+  test("stream:true — client leaves during a 429 backoff, slot free at the retry: no second fetch, the marked refusal", async () => {
+    await runGoneDuringBackoff(true);
+  }, 15000);
+
+  test("stream:false — client leaves during a 429 backoff, slot free at the retry: the same refusal, named for its own stream", async () => {
+    await runGoneDuringBackoff(false);
   }, 15000);
 });
 
