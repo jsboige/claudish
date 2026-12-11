@@ -164,6 +164,7 @@ function Invoke-Bounded {
     # ONE external step in a child process, waited for by its limit and no
     # longer (#1639). Output comes back through pipes read asynchronously: a
     # full pipe would otherwise block the child while the parent waits on it.
+    # Input is cut: a bounded child has nothing to read and nobody to answer.
     # A timeout kills the child's whole PROCESS TREE — the step that hangs is
     # usually the grandchild (schtasks.exe under a powershell body).
     param([string]$FileName, [string]$Arguments = '', [string]$Encoded = '', [int]$TimeoutSec, [System.Text.Encoding]$Encoding)
@@ -181,6 +182,12 @@ function Invoke-Bounded {
     if ($TimeoutSec -gt 0) { $limitMs = [int]($TimeoutSec * 1000) }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $p = [System.Diagnostics.Process]::Start($psi)
+    # The child gets NO stdin: its pipe is closed here. A step that ends up
+    # reading its input would otherwise be held to its limit — cmd.exe started
+    # without /C opens an interactive prompt and waits there for as long as
+    # the pipe stays open (measured 2026-12-11 under 7.6.11 and 5.1: still
+    # alive at 6 s with the pipe open, out in 0.16 s once closed).
+    try { $p.StandardInput.Close() } catch {}
     $outTask = $p.StandardOutput.ReadToEndAsync()
     $errTask = $p.StandardError.ReadToEndAsync()
     $timedOut = -not $p.WaitForExit($limitMs)

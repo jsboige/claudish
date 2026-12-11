@@ -28,6 +28,13 @@
           closes with one 'tick-duration' line (timeouts=N). The pile-up had two
           independent causes and both are pinned: the unbounded wait, and the
           overlap.
+      (f) #1639, found by the first red pin and measured 2026-12-11: a bounded
+          child gets NO stdin. cmd.exe started without /C never runs the batch
+          file it is given: it opens an interactive prompt and sits there for
+          as long as the pipe stays open — the first draft held that stand-in
+          to its 120 s limit (0.16 s once the pipe is closed on the tick's
+          side). The stand-in was wrong for a scan as well, so the other pins
+          of the real path run a real interpreter.
 
     INVOCATION SHAPE
     -----------------
@@ -45,8 +52,14 @@ BeforeAll {
 
     # Same interpreter as the suite (5.1 suite -> 5.1 child — the divergence under pin).
     $script:ChildExe = (Get-Process -Id $PID).Path
-    # cmd.exe stands for python behind the REAL bounded scan path (#1639).
+    # cmd.exe stands behind the REAL bounded scan path for ONE pin (#1639):
+    # started without /C it opens an interactive prompt and never runs the
+    # batch file it is given (measured 11/12 under both interpreters) — the
+    # shape of a child that waits on its input.
     $script:CmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
+    # A real interpreter for the other pins of that path (#1639): the suite's
+    # own PowerShell stands for python, a .ps1 for the scan script.
+    $script:ScanExe = $script:ChildExe
 
     # Constant fixture-seam scriptblocks: they only read files under $env:WATCH_SB.
     # NO double quotes anywhere in these (or in $inner): a 5.1 PARENT re-quotes native
@@ -75,6 +88,13 @@ BeforeAll {
 
     function Write-SandboxFile([string]$Sandbox, [string]$Name, [string]$Content) {
         [IO.File]::WriteAllText((Join-Path $Sandbox $Name), $Content, (New-Object System.Text.UTF8Encoding($false)))
+    }
+
+    # The scan script stand-in (#1639): the tick hands it --hours N --top 12
+    # --json the way it hands them to python's script; the body ignores them.
+    # Single quotes only in $Body (a 5.1 parent eats double quotes, see above).
+    function Write-ScanStandIn([string]$Sandbox, [string]$Body) {
+        Write-SandboxFile $Sandbox 'scan.ps1' ("param([Parameter(ValueFromRemainingArguments = `$true)] `$Rest)`r`n" + $Body + "`r`n")
     }
 
     function New-ScanSession([string]$Sid, [int]$Sol, [int]$Sonnet, [int]$Total, [string[]]$ExtraFlags = @(), [string]$SonnetId = 'claude-sonnet-5') {
@@ -471,9 +491,12 @@ Describe 'session-watch exit discipline' {
 
 Describe 'session-watch one run at a time, bounded steps (#1639)' {
     # The two causes of the 10/12 pile-up (54 ticks and 11 GB on po-2025),
-    # each behind a pin. Times are real: a limit of 2 s is killed at 2 s, a
+    # each behind a pin. Times are real: a limit is killed at its limit, a
     # held mutex is held by a tick that is still running. Nothing here waits
-    # longer than the limit it pins, plus the children's start-up.
+    # longer than the limit it pins, plus the children's start-up. The
+    # tree-kill pin alone gives its bodies 8 s: they must have started a
+    # grandchild before the limit falls, and 2 s did not hold when the two
+    # interpreters ran in parallel on one seat (measured 11/12).
 
     It 'a second tick that finds the run mutex held journals skipped and does NOTHING (no tick-duration); the release is proven by a tick that runs again' {
         $sb = New-WatchSandbox; $script:Sandboxes += $sb
@@ -532,17 +555,21 @@ Describe 'session-watch one run at a time, bounded steps (#1639)' {
     It 'a hanging step is killed AT ITS LIMIT, its whole process tree with it: timeout lines for split-brain and schtasks, both grandchildren gone, timeouts=2, exit 0' {
         $sb = New-WatchSandbox; $script:Sandboxes += $sb
         Initialize-BenignFixtures $sb
+        # 8 s, not 2: the body must have STARTED its grandchild when the limit
+        # falls. With 2 s, two interpreters run in parallel on one seat killed a
+        # body before it had written the pid (measured 11/12, both interpreters).
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $r = Invoke-Watch $sb -SplitBrainSeam ($script:SeamHangGrandchild.Replace('GC.PID', 'split-gc.pid')) -SchTasksSeam ($script:SeamHangGrandchild.Replace('GC.PID', 'tasks-gc.pid')) -Extra '-SplitBrainTimeoutSec 2 -SchTasksTimeoutSec 2'
+        $r = Invoke-Watch $sb -SplitBrainSeam ($script:SeamHangGrandchild.Replace('GC.PID', 'split-gc.pid')) -SchTasksSeam ($script:SeamHangGrandchild.Replace('GC.PID', 'tasks-gc.pid')) -Extra '-SplitBrainTimeoutSec 8 -SchTasksTimeoutSec 8'
         $sw.Stop()
         $r.Code | Should -Be 0 -Because "child must exit clean; child output was: [$($r.Out)]"
-        $sw.Elapsed.TotalSeconds | Should -BeLessThan 40
+        $sw.Elapsed.TotalSeconds | Should -BeLessThan 60
+        $sw.Elapsed.TotalSeconds | Should -BeGreaterOrEqual 16    # each step was held to ITS limit, neither was cut short
 
         $j = @(Get-Journal $sb)
         $to = @($j | Where-Object { $_.kind -eq 'timeout' })
         $to.Count | Should -Be 2
-        $to[0].detail | Should -Match '^split-brain: no answer after 2 s \(limit -SplitBrainTimeoutSec\) - process tree \d+ killed; the step was skipped this tick$'
-        $to[1].detail | Should -Match '^schtasks: no answer after 2 s \(limit -SchTasksTimeoutSec\) - process tree \d+ killed; the rogue-task detector was blind this tick$'
+        $to[0].detail | Should -Match '^split-brain: no answer after 8 s \(limit -SplitBrainTimeoutSec\) - process tree \d+ killed; the step was skipped this tick$'
+        $to[1].detail | Should -Match '^schtasks: no answer after 8 s \(limit -SchTasksTimeoutSec\) - process tree \d+ killed; the rogue-task detector was blind this tick$'
         $d = @($j | Where-Object { $_.kind -eq 'tick-duration' })
         $d.Count | Should -Be 1
         $d[0].detail | Should -Match 'timeouts=2$'
@@ -552,7 +579,7 @@ Describe 'session-watch one run at a time, bounded steps (#1639)' {
         foreach ($f in 'split-gc.pid', 'tasks-gc.pid') {
             (Test-Path (Join-Path $sb $f)) | Should -Be $true
             $gpid = [int]([IO.File]::ReadAllText((Join-Path $sb $f)).Trim())
-            $limit = [datetime]::UtcNow.AddSeconds(15)
+            $limit = [datetime]::UtcNow.AddSeconds(30)
             while ((Get-Process -Id $gpid -ErrorAction SilentlyContinue) -and [datetime]::UtcNow -lt $limit) { Start-Sleep -Milliseconds 100 }
             (Get-Process -Id $gpid -ErrorAction SilentlyContinue) | Should -Be $null -Because "the grandchild started by $f must not outlive the killed step"
         }
@@ -578,11 +605,10 @@ Describe 'session-watch one run at a time, bounded steps (#1639)' {
     It 'the REAL scan path is a bounded child: a scan that never answers is killed at -ScanTimeoutSec (timeout line, timeouts=1, exit 0)' {
         $sb = New-WatchSandbox; $script:Sandboxes += $sb
         Initialize-BenignFixtures $sb
-        # cmd.exe stands for python, a batch file for the scan script: it
-        # sleeps ~60 s whatever it is asked
-        Write-SandboxFile $sb 'scan.cmd' "@echo off`r`nping -n 60 127.0.0.1 >nul`r`n"
+        # the stand-in scan sleeps whatever it is asked
+        Write-ScanStandIn $sb 'Start-Sleep -Seconds 60'
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $r = Invoke-Watch $sb -NoScanSeam -ScanScript "$sb\scan.cmd" -PythonExe $script:CmdExe -Extra '-ScanTimeoutSec 2'
+        $r = Invoke-Watch $sb -NoScanSeam -ScanScript "$sb\scan.ps1" -PythonExe $script:ScanExe -Extra '-ScanTimeoutSec 2'
         $sw.Stop()
         $r.Code | Should -Be 0 -Because "child must exit clean; child output was: [$($r.Out)]"
         $sw.Elapsed.TotalSeconds | Should -BeLessThan 40
@@ -593,14 +619,40 @@ Describe 'session-watch one run at a time, bounded steps (#1639)' {
         (@($j | Where-Object { $_.kind -eq 'tick-duration' })[0].detail) | Should -Match 'timeouts=1$'
     }
 
+    It 'a bounded child gets NO stdin: a stand-in that opens an interactive prompt comes back long before its limit (cmd.exe without /C)' {
+        $sb = New-WatchSandbox; $script:Sandboxes += $sb
+        Initialize-BenignFixtures $sb
+        # Measured 2026-12-11 under both interpreters: this stand-in prints its
+        # banner, never runs its batch file, and sits at its prompt for as long
+        # as the pipe is open. The tick rightly refuses the banner as scan
+        # output (one 'error' line); what this pin holds is the WAIT.
+        # A SHORT limit: the pin fails in 30 s if the tick ever feeds its child again.
+        Write-SandboxFile $sb 'scan.cmd' "@echo off`r`necho {}`r`n"
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $r = Invoke-Watch $sb -NoScanSeam -ScanScript "$sb\scan.cmd" -PythonExe $script:CmdExe -Extra '-ScanTimeoutSec 30'
+        $sw.Stop()
+        $r.Code | Should -Be 0 -Because "child must exit clean; child output was: [$($r.Out)]"
+        $sw.Elapsed.TotalSeconds | Should -BeLessThan 30    # it came back; it was not held to the limit
+        $j = @(Get-Journal $sb)
+        $kinds = @($j | ForEach-Object { $_.kind })
+        $kinds | Should -Not -Contain 'timeout'
+        $d = @($j | Where-Object { $_.kind -eq 'tick-duration' })
+        $d.Count | Should -Be 1
+        $d[0].detail | Should -Match 'timeouts=0$'
+    }
+
     It 'the REAL scan path consumes what its child printed: a stand-in scan answering the tripwire JSON gets its session judged' {
         $sb = New-WatchSandbox; $script:Sandboxes += $sb
         $sid = 'ffff1639-0000-0000-0000-000000000001'
-        Write-SandboxFile $sb 'scan.cmd' ("@echo off`r`necho " + (ScanJson @(New-ScanSession $sid 90 10 100)) + "`r`n")
+        # a real interpreter and script (the suite's PowerShell), launched the
+        # way the tick launches python's: file, script path, arguments
+        Write-SandboxFile $sb 'scan-output.json' (ScanJson @(New-ScanSession $sid 90 10 100))
+        Write-ScanStandIn $sb "[Console]::Out.Write([IO.File]::ReadAllText((Join-Path `$env:WATCH_SB 'scan-output.json')))"
         $pr = Join-Path $sb 'projects'
         New-ProjectTranscript $pr 'd--dev-beta-lane' $sid.Substring(0, 8)
 
-        $r = Invoke-Watch $sb -NoScanSeam -ScanScript "$sb\scan.cmd" -PythonExe $script:CmdExe -ProjectsRoot $pr
+        # a SHORT limit: a stand-in held to it fails in 30 s, not in 120
+        $r = Invoke-Watch $sb -NoScanSeam -ScanScript "$sb\scan.ps1" -PythonExe $script:ScanExe -ProjectsRoot $pr -Extra '-ScanTimeoutSec 30'
         $r.Code | Should -Be 0 -Because "child must exit clean; child output was: [$($r.Out)]"
         $j = @(Get-Journal $sb)
         $kinds = @($j | ForEach-Object { $_.kind })
