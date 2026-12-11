@@ -100,7 +100,13 @@ for day in DAYS:
         print(f'      {k:26s} {v:6,d}  {100*v/max(1,tot):5.1f}%')
     if not HOURLY:
         continue
-    tags = [k for k, _ in c.most_common()]
+    # Colonnes deterministes : `most_common` garde l'ordre d'insertion pour les
+    # ex aequo, donc l'ordre du parcours du repertoire — il n'est pas le meme d'une
+    # machine a l'autre (mesure : le meme corpus imprime `openai` avant
+    # `BILLED(anthropic)` sur le runner CI le 11/12). La colonne d'un backend ne
+    # doit pas bouger d'un run a l'autre. Le census du JOUR garde son ordre
+    # (c'est la sortie qui existait avant l'option).
+    tags = [k for k, _ in sorted(c.items(), key=lambda kv: (-kv[1], kv[0]))]
     if per_hour[(day, NO_HOUR)]:
         tags.append(UNPARSED)
     if tot == 0:

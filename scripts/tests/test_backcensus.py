@@ -14,8 +14,20 @@ scratch corpus of NAMES (no body is ever written; the script opens none):
      either scan order;
   4. a name whose stamp is not the full form is counted in a declared
      `unparsed-stamp` cell, and the hourly rows sum to the day census;
-  5. another day's files and `req-*` files stay out of the table; a day without
+  5. a name whose stamp HAS the full form but an impossible hour/minute/second
+     (T24, minute 60, second 60) is declared the same way: the day census counts
+     it, so the hourly rows must count it too;
+  6. a response closed at 00:xx lands in row `00` and is its tag's FIRST;
+  7. another day's files and `req-*` files stay out of the table; a day without
      response says so instead of printing rows.
+
+The cells are read BY TAG NAME, never by column position, and the day census is
+read as a mapping: an ORDER must never be what a pin depends on. The 11/12 CI run
+showed the hourly columns follow the directory walk — the same corpus printed
+`openai` before `BILLED(anthropic)` there and the reverse here — so a pin on the
+order would have been a coin toss. The script now sorts the hourly columns
+(count descending, then name); the pin asserts that RULE, computed from the day
+census the script prints, not a literal order.
 
 Run: python scripts/tests/test_backcensus.py
 """
@@ -77,7 +89,11 @@ def _run(root, *args):
 
 
 def _rows(out):
-    """The hourly table of the first day block: (tags in column order, [(hour, cells)])."""
+    """The hourly table of the first day block.
+
+    Returns (tags in column order, [(hour, {tag: n})]). The cells are a MAPPING
+    keyed by tag: the position of a column is not part of the contract.
+    """
     lines = out.splitlines()
     i = next(n for n, ln in enumerate(lines) if ln.startswith("    heure |"))
     tags = [c.strip() for c in lines[i].split(" | ")][2:]
@@ -86,8 +102,25 @@ def _rows(out):
         if " | " not in ln:
             break
         cells = [c.strip() for c in ln.split(" | ")]
-        rows.append((cells[0], [int(c) for c in cells[2:]]))
+        rows.append((cells[0], {t: int(c) for t, c in zip(tags, cells[2:])}))
     return tags, rows
+
+
+def _by(rows):
+    """The hourly rows as {hour: {tag: n}}."""
+    return dict(rows)
+
+
+def _day_counts(out):
+    """The day census of the first day block: {tag: n}, order-independent."""
+    got = {}
+    for ln in out.splitlines()[1:]:
+        parts = ln.split()
+        # the count is printed with thousands separators (`1,234`)
+        if len(parts) < 2 or not parts[1].replace(",", "").isdigit():
+            break
+        got[parts[0]] = int(parts[1].replace(",", ""))
+    return got
 
 
 def _edges(out):
@@ -110,8 +143,11 @@ def test_day_output_unchanged():
     assert code == 0, (code, err)
     lines = out.splitlines()
     assert lines[0] == f"--- {DAY} : 6 resp servies", out
-    got = [(ln.split()[0], int(ln.split()[1])) for ln in lines[1:]]
-    assert got == DAY_TABLE, got
+    # the day census is read as a MAPPING: for the ties its line order follows the
+    # directory walk, and a pin must not depend on it
+    got = {ln.split()[0]: int(ln.split()[1]) for ln in lines[1:]}
+    assert got == dict(DAY_TABLE), got
+    assert len(got) == len(DAY_TABLE), got
     assert "heure" not in out and "premiere" not in out, out
     assert OTHER not in out, out
     # the hourly run opens with the very same table
@@ -127,15 +163,22 @@ def test_hourly_rows_and_zero_hours():
     # sidecar in AUTONOMOUS", whose captures never reach the hub corpus
     assert "corpus du hub seul" in out and "AUTONOMOUS" in out, out
     tags, rows = _rows(out)
-    assert tags == [NATIVE, "openai", "responses", "anthropic", "unparsed-stamp"], tags
+    assert set(tags) == {NATIVE, "openai", "responses", "anthropic", "unparsed-stamp"}, tags
+    # the columns follow a RULE (count descending, then name), computed from the
+    # day census the script prints — never from the order of the directory walk
+    day = _day_counts(out)
+    expected = [t for t, _ in sorted(day.items(), key=lambda kv: (-kv[1], kv[0]))]
+    if "unparsed-stamp" in tags:
+        expected.append("unparsed-stamp")
+    assert tags == expected, (tags, expected, day)
     assert [h for h, _ in rows] == [f"{h:02d}" for h in range(24)] + ["??"], rows
-    by = dict(rows)
-    assert by["06"] == [1, 0, 0, 0, 0], by
-    assert by["07"] == [1, 0, 1, 0, 0], by
-    assert by["08"] == [0, 2, 0, 0, 0], by
-    assert by["??"] == [0, 0, 0, 0, 1], by
+    by = _by(rows)
+    assert by["06"][NATIVE] == 1 and sum(by["06"].values()) == 1, by["06"]
+    assert by["07"][NATIVE] == 1 and by["07"]["responses"] == 1, by["07"]
+    assert by["08"]["openai"] == 2 and sum(by["08"].values()) == 2, by["08"]
+    assert by["??"]["unparsed-stamp"] == 1, by["??"]
     quiet = [h for h, cells in rows if h not in ("06", "07", "08", "??")]
-    assert len(quiet) == 21 and all(by[h] == [0] * 5 for h in quiet), by
+    assert len(quiet) == 21 and all(sum(by[h].values()) == 0 for h in quiet), by
 
 
 def test_first_and_last_per_tag_in_either_scan_order():
@@ -156,11 +199,11 @@ def test_unparsed_stamp_declared_and_rows_sum_to_the_day():
     _, out, _ = _run(d, "--hourly", DAY)
     tags, rows = _rows(out)
     assert "unparsed-stamp" in tags, tags
-    cells = sum(sum(c) for _, c in rows)
+    cells = sum(sum(c.values()) for _, c in rows)
     day_total = int(out.splitlines()[0].split(":")[1].split("resp")[0].strip().replace(",", ""))
     assert cells == day_total == 6, (cells, day_total)
     # the declared cell is exactly what the hours cannot place
-    declared = sum(c[tags.index("unparsed-stamp")] for _, c in rows)
+    declared = sum(c["unparsed-stamp"] for _, c in rows)
     assert declared == 1, declared
 
 
@@ -181,19 +224,19 @@ def test_out_of_range_stamp_is_declared_and_rows_still_sum_to_the_day():
     code, out, err = _run(d, "--hourly", DAY)
     assert code == 0, (code, err)
     tags, rows = _rows(out)
-    assert tags == [NATIVE, "openai", "unparsed-stamp"], tags
-    cells = sum(sum(c) for _, c in rows)
+    assert set(tags) == {NATIVE, "openai", "unparsed-stamp"}, tags
+    cells = sum(sum(c.values()) for _, c in rows)
     day_total = int(out.splitlines()[0].split(":")[1].split("resp")[0].strip().replace(",", ""))
     assert day_total == 4, out
     assert cells == day_total, (cells, day_total)
     # the three impossible stamps are DECLARED, never placed in an hour
-    declared = sum(c[tags.index("unparsed-stamp")] for _, c in rows)
+    declared = sum(c["unparsed-stamp"] for _, c in rows)
     assert declared == 3, declared
     # and no row beyond 23 holds one of them
-    by = dict(rows)
-    assert by["06"] == [1, 0, 0], by
-    assert by["12"] == [0, 0, 0], by
-    assert by["??"] == [0, 0, 3], by
+    by = _by(rows)
+    assert by["06"][NATIVE] == 1 and sum(by["06"].values()) == 1, by["06"]
+    assert sum(by["12"].values()) == 0, by["12"]
+    assert by["??"]["unparsed-stamp"] == 3, by["??"]
     assert [h for h, _ in rows] == [f"{h:02d}" for h in range(24)] + ["??"], rows
 
 
@@ -210,10 +253,10 @@ def test_midnight_response_lands_in_hour_00_and_is_the_first():
     d = _corpus("bc-midnight-", names)
     code, out, err = _run(d, "--hourly", DAY)
     assert code == 0, (code, err)
-    tags, rows = _rows(out)
-    by = dict(rows)
-    assert by["00"] == [2, 0], by
-    assert by["07"] == [0, 1], by
+    _, rows = _rows(out)
+    by = _by(rows)
+    assert by["00"][NATIVE] == 2 and sum(by["00"].values()) == 2, by["00"]
+    assert by["07"]["responses"] == 1 and sum(by["07"].values()) == 1, by["07"]
     e = dict((t, (f, l)) for t, f, l in _edges(out))
     assert e[NATIVE] == ("00:00:01", "00:30:00"), e
 
@@ -233,7 +276,7 @@ def test_other_day_req_and_empty_day():
     code, out2, _ = _run(d, "--hourly", OTHER)
     assert code == 0, out2
     _, rows = _rows(out2)
-    assert [h for h, c in rows if sum(c)] == ["23"], rows
+    assert [h for h, c in rows if sum(c.values())] == ["23"], rows
 
 
 if __name__ == "__main__":
