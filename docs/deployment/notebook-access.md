@@ -13,7 +13,7 @@ One address for every seat, WAN included:
 | OpenAI-compatible | `https://models.myia.io/v1` | `POST /chat/completions` |
 | Anthropic-compatible | `https://models.myia.io` | `POST /v1/messages` |
 
-On the LAN, the hub's published port `http://192.168.0.50:3000` answers the same paths. The OpenAI ingress translates to the same pipeline as `/v1/messages` (`docs/reference/openai-ingress.md`); a sidecar in NOMINAL mode relays both paths to the hub.
+On the LAN, the hub's published port `http://192.168.0.50:3000` answers the same paths. The OpenAI ingress translates to the same pipeline as `/v1/messages` (`docs/reference/openai-ingress.md`); a sidecar in NOMINAL mode relays both paths to the hub. **Aim the notebooks at the hub address, not at a seat's sidecar**: a sidecar that does not carry the key's entry answers `401 invalid proxy authentication` to a valid key for every model it routes or that names another provider (`qwen3.6-35b-a3b` on any such sidecar), and forwards it to the hub only for a name it neither routes nor attributes to a provider (`fork/middleware/proxy-auth.ts`, the enforce branch after the native exemption).
 
 ## Environment variables
 
