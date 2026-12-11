@@ -3949,6 +3949,41 @@ function Get-FailoverWindowUntil {
     return $WindowStartUtc
 }
 
+function Get-FailoverWindowMinutes {
+    <#
+    .SYNOPSIS
+        The width, in minutes, of the window a read was actually given (#1614). PURE.
+    .DESCRIPTION
+        A window closes at `min(window start, since + SliceMinutes)`
+        (Get-FailoverWindowUntil), so an up-to-date collector reads a window
+        SHORTER than its configured slice. A read of such a window that is
+        killed at its bound did not fail on the slice: the next slice has to
+        shrink from the width that failed, not from the configured one.
+
+        Returns -1 (no usable width) when a bound cannot be parsed or when
+        UntilUtc lies before SinceUtc, so the caller keeps the legacy halving
+        instead of acting on a width it cannot trust. A width of exactly 0
+        (both bounds are the same instant) is returned as 0, never as the
+        sentinel: it is a real width. The bounds are parsed invariant and
+        UTC, the way Get-FailoverWindowUntil renders them.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$SinceUtc,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$UntilUtc
+    )
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+    try {
+        $since = [datetime]::Parse($SinceUtc, $inv, $styles)
+        $until = [datetime]::Parse($UntilUtc, $inv, $styles)
+    } catch {
+        return -1.0
+    }
+    $minutes = ($until - $since).TotalMinutes
+    if ($minutes -lt 0) { return -1.0 }
+    return [double]$minutes
+}
+
 function Get-FailoverNextSlice {
     <#
     .SYNOPSIS
@@ -4002,6 +4037,22 @@ function Get-FailoverNextSlice {
         point. MinSlice is deliberately NOT validated against the cadence:
         during a degraded read the choice is slow progress or none at all.
 
+        EffectiveMinutes (#1614) is the width of the window the killed read
+        was GIVEN (Get-FailoverWindowMinutes), not the configured slice: an
+        up-to-date collector closes its window at the window start, shorter
+        than the slice, so the kill shrank a slice nobody had read. The next
+        window closes at `since + the new slice`, hence it is sized from the
+        width that failed: floor(min(current, width) / 2). Measured on the
+        hub, 11/12 02:08Z: 15.7 minutes killed after 60 s, and the next tick
+        re-reading almost the same window in 0.5 s - a stall, not a width.
+        On that one case the legacy halving converged in one tick where this
+        takes two. Neither loses data (a killed read holds its watermark); the
+        trade is accepted for the cases where the slowness scales with the
+        lines read. Negative means "no usable width" and keeps the legacy
+        halving; zero is a real width - an already empty window that could
+        not be read has nothing left to halve, so the ladder goes to the
+        floor and climbs back on measured reads only.
+
         An absent or out-of-range stored value reads as Default, never as the
         floor: a state file written by an older collector carries no
         SliceMinutes field and must not start at 5 minutes.
@@ -4026,7 +4077,8 @@ function Get-FailoverNextSlice {
     else { $current = $CurrentSlice }
 
     if ($LogsKilled) {
-        # The failed read can be shorter than the configured slice (#1614).
+        # The failed read can be shorter than the configured slice (#1614):
+        # shrink from the width that failed, never from a width nobody read.
         # Negative means the caller has no usable width; retain legacy behavior.
         $failedWidth = [double]$current
         if ($EffectiveMinutes -ge 0) { $failedWidth = [Math]::Min($failedWidth, $EffectiveMinutes) }
@@ -4742,6 +4794,7 @@ Export-ModuleMember -Function @(
     'Get-FailoverNextSince'
     'Get-FailoverRetainedLogJump'
     'Get-FailoverWindowUntil'
+    'Get-FailoverWindowMinutes'
     'Get-FailoverNextSlice'
     'ConvertTo-Rfc3339NanoKey'
     'Get-FailoverInstanceAttribution'
