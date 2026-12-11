@@ -1662,7 +1662,14 @@ export class ComposedHandler implements ModelHandler {
         // is measured against when the patience returns.
         const ladderHeight = patientBackoffTimings.maxRetries;
         const rungsWithin = patienceBoundMs > 0 ? patientRungsWithin(patienceBoundMs) : ladderHeight;
-        const recovered = await this.patientOverloadBackoff(gatedFetch, clientGone, rungsWithin);
+        // #1646 — the bound is also a wall-clock DEADLINE from this attempt's
+        // start: the FIFO admission, the transport's own 429 ladder and each
+        // retry's queue wait all count, not only the ladder's nominal sleeps
+        // (measured 11/12: a 155000 bound held the request 340 s, then the
+        // walk was skipped by its 300 s budget and the freed rung never served).
+        const patienceDeadline: PatienceDeadline | undefined =
+          patienceBoundMs > 0 ? { atMs: startTime + patienceBoundMs, cut: false, issued: 0 } : undefined;
+        const recovered = await this.patientOverloadBackoff(gatedFetch, clientGone, rungsWithin, patienceDeadline);
         // #1209 (2/2) — the client left during the patience. The overload was
         // real and was logged as such; but a 529 answered here would walk the
         // cascade onto a paid step (and move the session pin) for a client
@@ -1681,7 +1688,16 @@ export class ComposedHandler implements ModelHandler {
         // exactly as above; the mark tells the walk site not to withhold the
         // last rung behind it. Without the mark (no bound, or the whole
         // ladder fit under it) today's outcome stands.
-        else if (rungsWithin < ladderHeight) {
+        else if (patienceDeadline?.cut) {
+          // #1646 — the deadline stopped the ladder before the nominal count
+          // did: same bounded exhaustion, same mark, same `bounded patience
+          // exhausted` prefix for the counters.
+          markBoundedPatienceExhausted(c as unknown as object, patienceBoundMs);
+          log(
+            `[Overload] [${this.provider.displayName}] bounded patience exhausted — deadline ${patienceBoundMs}ms reached after ${patienceDeadline.issued}/${ladderHeight} retries (${Math.round(performance.now() - startTime)}ms since the attempt began), still HTTP ${response.status} (#1646)`,
+            true // forceConsole — operational event
+          );
+        } else if (rungsWithin < ladderHeight) {
           markBoundedPatienceExhausted(c as unknown as object, patienceBoundMs);
           log(
             `[Overload] [${this.provider.displayName}] bounded patience exhausted — ${rungsWithin}/${ladderHeight} retries fit within ${patienceBoundMs}ms, still HTTP ${response.status} (#1545)`,
@@ -2848,7 +2864,14 @@ export class ComposedHandler implements ModelHandler {
      * line below keeps naming the ladder's full height, so a bounded run is
      * readable as `n/<full>`.
      */
-    maxRungs: number = patientBackoffTimings.maxRetries
+    maxRungs: number = patientBackoffTimings.maxRetries,
+    /**
+     * #1646 — the bound as a wall-clock deadline (`performance.now()` domain).
+     * A rung whose pause would end past it is not climbed: `cut` is set and
+     * the ladder returns exhausted. `issued` counts the retries actually sent,
+     * for the caller's log line. Undefined = no bound, today's ladder.
+     */
+    deadline?: PatienceDeadline
   ): Promise<Response | null> {
     const maxRetries = patientBackoffTimings.maxRetries;
     for (let attempt = 0; attempt < Math.min(maxRetries, maxRungs); attempt++) {
@@ -2858,13 +2881,29 @@ export class ComposedHandler implements ModelHandler {
         // milliseconds) is not paying seconds of jitter per retry; at the
         // production base of 5s the cap is the original 1000ms — unchanged.
         Math.min(Math.floor(Math.random() * 1000), patientBackoffTimings.baseDelayMs * 0.2);
+      // #1646 — checked BEFORE the pause: a deadline already reached climbs no
+      // further rung (nothing is announced that will not be issued), and a
+      // pause that would end past it is shortened to end ON it — the bound's
+      // patience is kept, never exceeded by a sleep. A retry issued in time can
+      // still overrun it by its own queue wait (a pre-header deadline for that
+      // wait is a separate grain).
+      let pauseMs = backoffMs;
+      if (deadline) {
+        const remainingMs = deadline.atMs - performance.now();
+        if (remainingMs <= 0) {
+          deadline.cut = true;
+          break;
+        }
+        pauseMs = Math.min(backoffMs, remainingMs);
+      }
       log(
-        `[Overload] [${this.provider.displayName}] transient overload (HTTP) — patient retry ${attempt + 1}/${maxRetries} in ${(backoffMs / 1000).toFixed(1)}s`,
+        `[Overload] [${this.provider.displayName}] transient overload (HTTP) — patient retry ${attempt + 1}/${maxRetries} in ${(pauseMs / 1000).toFixed(1)}s`,
         true // forceConsole — operational event, must be visible without --debug
       );
-      await new Promise((r) => setTimeout(r, backoffMs));
+      await new Promise((r) => setTimeout(r, pauseMs));
       // #1209 (2/2) — left during the wait: the retry below is not issued.
       if (clientGone?.aborted) return null;
+      if (deadline) deadline.issued++;
       try {
         const retryResp = await doFetch();
         if (retryResp.ok) return retryResp; // recovered
@@ -2944,6 +2983,15 @@ export function isTransientOverload(status: number, errorText: string): boolean 
  * milliseconds. Production code never calls the setter.
  */
 const patientBackoffTimings = { maxRetries: 6, baseDelayMs: 5000 };
+
+/**
+ * #1646 — the #1545 bound as a wall-clock deadline handed to the patience
+ * ladder: `atMs` in the `performance.now()` domain (the attempt's own start +
+ * the bound), `cut` set by the ladder when the deadline stopped it, `issued`
+ * the retries it actually sent (for the exhaustion log line).
+ */
+type PatienceDeadline = { atMs: number; cut: boolean; issued: number };
+
 export function setPatientBackoffTimingsForTests(
   t: Partial<{ maxRetries: number; baseDelayMs: number }> | null
 ): void {
@@ -2960,6 +3008,9 @@ export function setPatientBackoffTimingsForTests(
  * `155000` ⇒ 5 retries, the last issued at ~155 s. Jitter is not counted — it
  * never excludes a rung, so the wait may overrun the bound by at most the last
  * rung's jitter (1 s at the production base). `0` = no bound, the whole ladder.
+ * Since #1646 this count is only the ladder's ceiling: the same bound is also
+ * a wall-clock deadline (queue waits and retry durations count), which clamps
+ * the last pause and stops the climb once reached.
  *
  * Pure in the timings it is handed: the route pins call it with the
  * production values directly, without paying them.
