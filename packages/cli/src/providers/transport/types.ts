@@ -98,8 +98,11 @@ export interface ProviderTransport {
    *
    * `opts.busyWaitMs` (#431): bound on the concurrency-slot wait for a CASCADE
    * STEP attempt — on expiry the call rejects with StepBusyError so the
-   * cascade can skip forward. Undefined (nominal, walk, non-cascade callers)
-   * keeps the unbounded FIFO of today.
+   * cascade can skip forward. #1651: a role NOMINAL attempt carries the
+   * operator's `CLAUDISH_NOMINAL_QUEUE_WAIT_MS` when set (same rejection; the
+   * handler answers a 529 the relay passes through). Undefined (walk,
+   * non-cascade callers, a nominal with the knob unset) keeps the unbounded
+   * FIFO. Either way the bound covers the FIRST admission only (CR S1).
    *
    * `opts.livenessProbe` (#1239): the request named itself a liveness probe
    * (`x-claudish-probe: 1`, handlers/shared/liveness-probe.ts). A transport
@@ -107,10 +110,22 @@ export interface ProviderTransport {
    * ONCE instead — the ladder is a wait for a busy provider, like the
    * handler's overload patience, and a probe forgoes both. It does not touch
    * the concurrency-slot wait (`busyWaitMs`).
+   *
+   * `opts.signal` (#1635): the CLIENT's abort signal at the ADMISSION — every
+   * one, the first and each of the ladder's re-admissions — so a capped
+   * transport's FIFO never holds a waiter whose client is gone: such a waiter
+   * is spliced out and rejects with a MARKED AbortError (`isClientGoneError`)
+   * without taking a slot. A signal that is ALREADY aborted at an admission is
+   * refused on a FREE slot the same way: the 429 ladder sleeps outside the
+   * slot, so the retry of a client that left during that sleep must be
+   * refused, not run. It is bound for `stream:true` requests too: it
+   * scopes the WAIT only, never the fetch (that scoping is #1209's). Transports
+   * without a ConcurrencyLimiter may ignore it; their own fetch closure
+   * already refuses for a departed client.
    */
   enqueueRequest?(
     fetchFn: () => Promise<Response>,
-    opts?: { busyWaitMs?: number; livenessProbe?: boolean }
+    opts?: { busyWaitMs?: number; livenessProbe?: boolean; signal?: AbortSignal }
   ): Promise<Response>;
 
   /**

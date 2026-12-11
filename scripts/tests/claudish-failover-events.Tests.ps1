@@ -1047,6 +1047,39 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
         $sliceReads[0].Extent.Text.Contains($tailArgs) | Should -Be $true
     }
 
+    It '#1641: a rung whose probe EXITED with nothing keeps the ladder alive (the whole-log probe and the #1619 jump depend on it)' {
+        # Test-DockerLogsEmptySlice answers 'untested' WITHOUT DepthProbeNeeded
+        # when the probe answered nothing. The loop breaks only on a SET flag,
+        # so without this guard a SILENT ANSWER (measured on ai-01, 10/12:
+        # `docker logs --tail 500000` -> 0 lines, exit 0, empty stderr, on a
+        # `local` driver) exhausts the ladder and the depth-0 probe never runs:
+        # the tick reports the probe's transport note instead of the ladder's
+        # verdict, and RetainedStartUtc - the fact the #1619 jump is built on -
+        # is never produced. The shape is part of the contract: a probe KILLED
+        # at its bound is a wedged CLI and still stops the ladder (#1454's own
+        # pin), so the guard tests the exit code, never "Ok is false" alone.
+        $loop = $script:CollectorAst.Find({ param($x)
+                $x -is [System.Management.Automation.Language.ForEachStatementAst] -and
+                $x.Extent.Text.Contains('Get-DockerTailOldestLine')
+            }, $true)
+        $loop | Should -Not -BeNullOrEmpty
+        $guards = @($loop.FindAll({ param($x)
+                    $x -is [System.Management.Automation.Language.IfStatementAst] -and
+                    $x.Clauses[0].Item1.Extent.Text -match '\$tailOldest\.Ok' -and
+                    $x.Clauses[0].Item1.Extent.Text -match '\$tailOldest\.Code' -and
+                    $x.Clauses[0].Item2.Extent.Text -match 'DepthProbeNeeded'
+                }, $true))
+        $guards.Count | Should -Be 1
+        # AFTER the adjudication it protects: before it, the flag would be
+        # overwritten by the very verdict it exists to escape.
+        $adjudications = @($loop.FindAll({ param($x)
+                    $x -is [System.Management.Automation.Language.CommandAst] -and
+                    $x.GetCommandName() -eq 'Test-DockerLogsEmptySlice'
+                }, $true))
+        $adjudications.Count | Should -Be 1
+        $guards[0].Extent.StartOffset | Should -BeGreaterThan $adjudications[0].Extent.StartOffset
+    }
+
     It 'one step line per step, at script level and on the output stream (inside an assigned function it would be captured, never flushed)' {
         $names = @()
         foreach ($s in @(Get-CollectorCommands 'Format-CollectorStepLine')) {
@@ -1241,6 +1274,12 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
             #   depth_<K>_out.txt, or depth_out.txt for any depth without its
             #                    own file, + depth_err.txt / depth_hang.flag
             #                    the depth probe `--tail K` (#1454)
+            #   depth_<K>_hang.flag  present = the depth probe of rung K ALONE
+            #                    hangs ~7 s (#1641 control: one rung killed at
+            #                    its bound while the others answer). A rung with
+            #                    neither file prints NOTHING and exits 0 - the
+            #                    silent answer of a `local` driver above its tail
+            #                    ceiling
             #   whole_out.txt / whole_err.txt / whole_hang.flag
             #                    the whole retained log `logs <c> --timestamps`
             #   ioprio.flag + ioprio.ps1 => ioprio.txt   (#1619 a) present =
@@ -1287,6 +1326,7 @@ exit /b %SE%
 set "DF=%FE_SHIM_DIR%\depth_out.txt"
 if exist "%FE_SHIM_DIR%\depth_%4_out.txt" set "DF=%FE_SHIM_DIR%\depth_%4_out.txt"
 if exist "%FE_SHIM_DIR%\depth_hang.flag" ping -n 9 127.0.0.1 >nul 2>&1
+if exist "%FE_SHIM_DIR%\depth_%4_hang.flag" ping -n 9 127.0.0.1 >nul 2>&1
 if exist "%FE_SHIM_DIR%\depth_err.txt" type "%FE_SHIM_DIR%\depth_err.txt" 1>&2
 if exist "%DF%" type "%DF%"
 exit /b 0
@@ -2223,6 +2263,99 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
             ([double]$st.Last.ElapsedSec) | Should -BeLessThan 15
         }
 
+        It '#1641: a SILENT ANSWER at the last bounded depth (exit 0, no stamped line) does not end the ladder - depth 0 is asked, says where the log begins, and the watermark JUMPS there' {
+            # Measured on myia-ai-01, 10/12: above a silent ceiling of the
+            # `local` driver, `docker logs --tail K` answers 0 lines with exit 0
+            # and an empty stderr. Through the loop that is a rung whose probe
+            # gives no stamped line but DOES exit: Test-DockerLogsEmptySlice
+            # answers 'untested' WITHOUT DepthProbeNeeded, so the ladder used
+            # to stop there and the depth-0 probe - the only source of
+            # RetainedStartUtc, hence of the #1619 jump - never ran. The AST
+            # pin above reads the guard's SHAPE; this one reads its EFFECT,
+            # which is what an inverted exit-code test keeps while losing the
+            # fix: with `Code -ne 0` every other pin of this file stays green
+            # (cross-review, myia-po-2025:claudish, 10/12).
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $now = Initialize-FeBacklogFixture -BacklogMinutes 90 -SliceLines @()
+            # the two rungs that CAN answer do, and neither reaches the close
+            # (60 min back): the ladder walks on
+            Write-FeShimLines 'depth_100_out.txt' @((Get-FeStamp ($now.AddMinutes(-2))) + ' [Request] pid=1 reqN=1 model=x')
+            Write-FeShimLines 'depth_10000_out.txt' @((Get-FeStamp ($now.AddMinutes(-40))) + ' [Request] pid=1 reqN=2 model=x')
+            # the LAST bounded rung of the default ladder (100000000) gets no
+            # file at all: the shim prints nothing and exits 0 - the silent
+            # answer (no depth_out.txt stands in for it either)
+            # the whole retained log begins five minutes ago: after the
+            # close, so nothing at-or-before the close exists any more
+            Write-FeShimLines 'whole_out.txt' @((Get-FeStamp ($now.AddMinutes(-5))) + ' [claudish] proxy listening')
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'whole_argv.txt'), '')
+
+            $run = Start-FeCollector -Tag 'silent-rung'
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            $out | Should -Match '\[failover-events\] ok since=.* coherence=coherent-silent'
+            # every rung was walked - its slice read, then its depth probe...
+            ([regex]::Matches($out, 'step docker-logs-tail-slice ')).Count | Should -Be 3
+            $out | Should -Match 'step docker-logs-tail-depth t=\d+\.\ds timeout=\d+s depth=100\r?\n'
+            $out | Should -Match 'step docker-logs-tail-depth t=\d+\.\ds timeout=\d+s depth=10000\r?\n'
+            $out | Should -Match 'step docker-logs-tail-depth t=\d+\.\ds timeout=\d+s depth=100000000\r?\n'
+            # ... and the silent one did not end it: the whole retained log
+            # was asked, exactly once
+            ([regex]::Matches($out, 'step docker-logs-tail-depth ')).Count | Should -Be 4
+            $out | Should -Match 'step docker-logs-tail-depth t=\d+\.\ds timeout=\d+s depth=0 \(whole retained log\)'
+            $wholeArgv = @((Read-FeShared (Join-Path $script:FeShimDir 'whole_argv.txt')) -split "`r?`n" | Where-Object { $_ })
+            $wholeArgv.Count | Should -Be 1
+            $wholeArgv[0] | Should -Be 'logs claudish-proxy --timestamps'
+
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $true
+            $st.Last.Coherence | Should -Be 'coherent-silent'
+            $st.Last.TailDepth | Should -Be 0
+            $st.Last.CoherenceReason | Should -Match 'retained log starts at'
+            # the watermark lands on the log's first line less the 60 s
+            # default margin - not held on the probe's transport note, and not
+            # the close of the slice just read (60 min back)
+            $st.WatermarkReason | Should -Be 'retained-log-start'
+            $expected = $now.AddMinutes(-5).AddSeconds(-60).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $expected)
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Not -Be (ConvertTo-DockerSinceInstant ($now.AddMinutes(-60).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)))
+            $st.Last.SkippedFromUtc | Should -Be $st.Last.UntilUtc
+        }
+
+        It '#1641 CONTROL: the SAME last rung KILLED at its bound (no exit code) still ends the ladder - a wedged CLI is not asked deeper: depth 0 is NOT called, NOT MEASURED, watermark held' {
+            # The other half of the guard's contract, at the rung where the
+            # silent answer is pinned: a probe KILLED at its bound was already
+            # given its time, asking deeper would only spend the budget. Red
+            # if the guard ever stops telling "exited with nothing" (Code 0)
+            # from "never returned" (Code $null - which [int] casts to 0).
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $now = Initialize-FeBacklogFixture -BacklogMinutes 90 -SliceLines @()
+            Write-FeShimLines 'depth_100_out.txt' @((Get-FeStamp ($now.AddMinutes(-2))) + ' [Request] pid=1 reqN=1 model=x')
+            Write-FeShimLines 'depth_10000_out.txt' @((Get-FeStamp ($now.AddMinutes(-40))) + ' [Request] pid=1 reqN=2 model=x')
+            # the last bounded rung never answers and never returns...
+            Write-FeShimLines 'depth_100000000_hang.flag' @('x')
+            # ... and had depth 0 been asked, it would have answered
+            Write-FeShimLines 'whole_out.txt' @((Get-FeStamp ($now.AddMinutes(-5))) + ' [claudish] proxy listening')
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'whole_argv.txt'), '')
+
+            $run = Start-FeCollector -Tag 'silent-rung-killed' -DockerTimeoutSec 3
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Clock.Elapsed.TotalSeconds | Should -BeLessThan 30
+            $run.Process.ExitCode | Should -Be 1
+            $out = Read-FeShared $run.Out
+            $out | Should -Match 'NOT MEASURED'
+            $out | Should -Match 'coherence=untested'
+            ([regex]::Matches($out, 'step docker-logs-tail-depth ')).Count | Should -Be 3
+            $out | Should -Not -Match 'depth=0 \(whole retained log\)'
+            # docker was never asked for the whole retained log
+            (Read-FeShared (Join-Path $script:FeShimDir 'whole_argv.txt')).Trim() | Should -Be ''
+            $st = Read-FeState
+            $st.WatermarkReason | Should -Be 'held-not-measured'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant ($now.AddMinutes(-90).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)))
+            $st.Last.TailDepth | Should -Be 100000000
+            $st.Last.CoherenceReason | Should -Match 'no stamped line before the 3s bound'
+        }
+
         It '#1454: a KILLED slice read is not a measurement, even where the depth covers the slice' {
             $now = Initialize-FeBacklogFixture -BacklogMinutes 90 -SliceLines @()
             Write-FeShimLines 'depth_out.txt' @((Get-FeStamp ($now.AddMinutes(-61))) + ' [Request] pid=1 reqN=8 model=x')
@@ -2469,6 +2602,61 @@ Describe 'the docker-logs window is bounded to one slice (#1446)' {
         ([regex]::Matches($text, '\$logsKilled = \$true')).Count | Should -Be 1
         ($text -match '\$res\.Ok = \$false\s*\r?\n\s*\$logsKilled = \$true') | Should -Be $true
     }
+
+    It 'the glue feeds the slice decision the width of the window it read, taken from the module and computed nowhere else (#1614)' {
+        # The width computed at the call site IS the fix. A reversed
+        # subtraction, or a parse that always lands in its catch, reverts to
+        # the legacy halving with every behavioural pin green - so the shape
+        # of the call is pinned, bound by bound.
+        $decision = { param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Get-FailoverNextSlice' }
+        $widthOf = { param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Get-FailoverWindowMinutes' }
+        $calls = @($script:BoundAst.FindAll($decision, $true))
+        $calls.Count | Should -Be 1
+        $calls[0].Extent.Text | Should -Match '-EffectiveMinutes\s+\(\s*Get-FailoverWindowMinutes\s+-SinceUtc\s+\$sinceUtc\s+-UntilUtc\s+\$untilUtc\s*\)\s*$'
+        @($calls[0].FindAll($widthOf, $true)).Count | Should -Be 1
+        # ONE site in the whole glue: no second computation of the same width
+        @($script:BoundAst.FindAll($widthOf, $true)).Count | Should -Be 1
+        # and no instant subtracted from another for that decision
+        $subtract = { param($x) $x -is [System.Management.Automation.Language.BinaryExpressionAst] -and $x.Operator -eq [System.Management.Automation.Language.TokenKind]::Minus -and $x.Left.Extent.Text -match '::Parse\(' -and $x.Right.Extent.Text -match '::Parse\(' }
+        @($script:BoundAst.FindAll($subtract, $true)).Count | Should -Be 0
+    }
+}
+
+Describe 'Get-FailoverWindowMinutes (the width a read was actually given, #1614)' {
+    # An up-to-date collector closes its window at the window start, shorter
+    # than the slice. This is the one place the width of THAT window is
+    # computed, so that a killed short window shrinks the next one by its own
+    # width; -1 tells the slice decision to keep the legacy halving.
+    It 'returns the width in minutes, and -1 for any width it cannot trust' {
+        (Get-FailoverWindowMinutes -SinceUtc '2026-12-11T08:00:00.000Z' -UntilUtc '2026-12-11T08:12:00.000Z') | Should -Be 12
+        (Get-FailoverWindowMinutes -SinceUtc '2026-12-11T08:00:00.000Z' -UntilUtc '2026-12-11T10:00:00.000Z') | Should -Be 120
+        (Get-FailoverWindowMinutes -SinceUtc '2026-12-11T08:00:00.000Z' -UntilUtc '2026-12-11T08:00:15.000Z') | Should -Be 0.25
+        # both bounds at the same instant: a real width of zero, not the sentinel
+        (Get-FailoverWindowMinutes -SinceUtc '2026-12-11T08:00:00.000Z' -UntilUtc '2026-12-11T08:00:00.000Z') | Should -Be 0
+    }
+
+    It 'reads the bounds invariant: the seat locale does not move them' {
+        $wide = Get-FailoverWindowMinutes -SinceUtc '2026-12-11T23:30:00.000Z' -UntilUtc '2026-12-12T00:15:00.000Z'
+        $wide | Should -Be 45
+        $prev = [System.Threading.Thread]::CurrentThread.CurrentCulture
+        try {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('fr-FR')
+            (Get-FailoverWindowMinutes -SinceUtc '2026-12-11T23:30:00.000Z' -UntilUtc '2026-12-12T00:15:00.000Z') | Should -Be 45
+        } finally {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = $prev
+        }
+    }
+
+    It 'an unparsable bound is no width at all: -1, never 0 and never a throw' {
+        (Get-FailoverWindowMinutes -SinceUtc '2026-12-11T08:00:00.000Z' -UntilUtc 'not-a-date') | Should -Be -1
+        (Get-FailoverWindowMinutes -SinceUtc '2026-12-11T08:00:00.000Z' -UntilUtc '') | Should -Be -1
+        (Get-FailoverWindowMinutes -SinceUtc '' -UntilUtc '2026-12-11T08:12:00.000Z') | Should -Be -1
+        (Get-FailoverWindowMinutes -SinceUtc '' -UntilUtc '') | Should -Be -1
+    }
+
+    It 'an upper bound before the lower one is no width either: -1' {
+        (Get-FailoverWindowMinutes -SinceUtc '2026-12-11T08:12:00.000Z' -UntilUtc '2026-12-11T08:00:00.000Z') | Should -Be -1
+    }
 }
 
 Describe 'Get-FailoverNextSlice (the slice adapts to the read rate, #1605)' {
@@ -2480,6 +2668,24 @@ Describe 'Get-FailoverNextSlice (the slice adapts to the read rate, #1605)' {
     # room to spare, reset once the collector reads its own window - and left
     # alone by every other not-measured verdict. Pure, so each decision has
     # its own pin.
+
+    It 'a killed short window shrinks the next actual window in one tick (#1614)' {
+        $since = '2026-12-11T08:00:00.000Z'
+        $until = '2026-12-11T08:12:00.000Z'
+        # the width comes from the module, the same call the glue makes
+        $width = Get-FailoverWindowMinutes -SinceUtc $since -UntilUtc $until
+        $width | Should -Be 12
+        $next = Get-FailoverNextSlice -CurrentSlice 30 -DefaultSlice 30 -MinSlice 5 -LogsKilled $true -Measured $false -EffectiveMinutes $width
+        $next.SliceMinutes | Should -Be 6
+        $nextUntil = Get-FailoverWindowUntil -SinceUtc $since -WindowStartUtc '2026-12-11T08:27:00.000Z' -SliceMinutes $next.SliceMinutes
+        $nextUntil | Should -Be '2026-12-11T08:06:00.000Z'
+        (Get-FailoverNextSlice -CurrentSlice 30 -MinSlice 5 -LogsKilled $true -EffectiveMinutes 3).SliceMinutes | Should -Be 5
+        (Get-FailoverNextSlice -CurrentSlice 30 -MinSlice 5 -LogsKilled $true -EffectiveMinutes 60).SliceMinutes | Should -Be 15
+    }
+
+    It 'a kill on a window of ZERO width goes to the floor: an already empty window has nothing left to halve (#1614)' {
+        (Get-FailoverNextSlice -CurrentSlice 30 -MinSlice 5 -LogsKilled $true -EffectiveMinutes 0).SliceMinutes | Should -Be 5
+    }
 
     It 'a read KILLED at its bound halves the slice: 30 -> 15 -> 7 -> the ladder floors, it never rounds up' {
         $r = Get-FailoverNextSlice -CurrentSlice 30 -DefaultSlice 30 -MinSlice 5 -LogsKilled $true -Measured $false -SliceSaturated $true

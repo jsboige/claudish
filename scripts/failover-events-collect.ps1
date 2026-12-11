@@ -172,6 +172,15 @@ param(
     # smallest line docker writes): the whole retained log, read the way
     # --since cannot lie. Shallower rungs exist only to spare the daemon a
     # full backward scan on the common cases.
+    #
+    # NOT EVERY DAEMON HONOURS A DEPTH THAT LARGE (#1641, measured on ai-01,
+    # 10/12, Docker 29.10.1, driver `local`): `logs --tail 500000` answers 0
+    # lines with exit 0 and empty stderr, where `--tail 200000` answers
+    # 191 711 lines. On such a seat the last rung is a SILENT NO-OP, and what
+    # keeps the ladder alive is the rung guard below (a probe that EXITED with
+    # nothing asks for the whole-log probe). The ceiling is a property of the
+    # daemon, not of the corpus: it cannot be derived from the log's size, so
+    # a seat that hits it must be recognised from the probe's shape.
     [int[]]$TailDepths = @(100, 10000, 100000000),
 
     [long]$MaxLogBytes = 5242880,
@@ -541,6 +550,18 @@ if ($coherence['DepthProbeNeeded']) {
         Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-depth' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s depth={1}' -f $depthBound.TimeoutSec, $depth))
         $tailOldest = Get-DockerTailOldestLine -Container $Container -Depth $depth -TimeoutSec $depthBound.TimeoutSec
         $coherence = Test-DockerLogsEmptySlice -TailOldest $tailOldest -SliceProbe $sliceProbe -SinceUtc $sinceUtc -UntilUtc $untilUtc
+        # A RUNG WHOSE PROBE EXITED WITH NOTHING KEEPS THE LADDER ALIVE (#1641).
+        # The adjudication above returns 'untested' WITHOUT DepthProbeNeeded for
+        # a probe that answered nothing, so without this the loop exhausts the
+        # ladder, the guard below never fires, and the whole-retained-log probe
+        # (the only source of RetainedStartUtc, hence of the #1619 jump) never
+        # runs. The shape matters: `Code 0` with no stamped line is a SILENT
+        # ANSWER (measured on ai-01, 10/12 : `docker logs --tail 500000` -> 0
+        # lines, exit 0, empty stderr on a `local` driver), and the answer to it
+        # is a deeper read. A probe KILLED at its bound is a WEDGED CLI - it was
+        # already given its time, asking deeper would only spend the budget, so
+        # the ladder still stops there (its own pin, #1454).
+        if (-not $tailOldest.Ok -and $null -ne $tailOldest.Code -and [int]$tailOldest.Code -eq 0) { $coherence['DepthProbeNeeded'] = $true }
         if (-not $coherence['DepthProbeNeeded']) { break }
     }
     if ($coherence['DepthProbeNeeded']) {
@@ -566,7 +587,10 @@ $measured = $res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence.Verdi
 # THE NEXT TICK'S SLICE (#1605), decided from what THIS tick managed. Pure
 # decision in the module; the state carries it, so the behaviour is readable
 # days later from the tick record (slice, next slice, reason, read seconds).
-$nextSlice = Get-FailoverNextSlice -CurrentSlice $currentSlice -DefaultSlice $SliceMinutes -MinSlice $MinSliceMinutes -LogsKilled $logsKilled -Measured $measured -SliceSaturated $sliceSaturated -RoomToDouble $roomToDouble
+# The width of the window this read was GIVEN comes from the module as well
+# (#1614): -1 (an unparsable bound) keeps the legacy halving rather than
+# inventing a width here.
+$nextSlice = Get-FailoverNextSlice -CurrentSlice $currentSlice -DefaultSlice $SliceMinutes -MinSlice $MinSliceMinutes -LogsKilled $logsKilled -Measured $measured -SliceSaturated $sliceSaturated -RoomToDouble $roomToDouble -EffectiveMinutes (Get-FailoverWindowMinutes -SinceUtc $sinceUtc -UntilUtc $untilUtc)
 $logsReadText = $logsReadSec.ToString('0.0', $Invariant)
 
 # SPLIT FIRST, ALLOWLIST SECOND — both are pure functions from the module:

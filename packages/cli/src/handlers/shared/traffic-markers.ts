@@ -137,7 +137,7 @@ export function wallMarkerLine(
 
 /**
  * #1208: the Responses lane's reasoning tally — emitted once per stream at close
- * (`  [ResponsesSSE] REASONING model=<model> reqN=<n> items=<k> encrypted=<e> encChars=<c> summary=<s>`).
+ * (`  [ResponsesSSE] REASONING model=<model> reqN=<n> items=<k> encrypted=<e> encChars=<c> summary=<s> replayed=<r>`).
  *
  * Answers a question the `resp-*.sse` capture CANNOT: that file is the parser's
  * OUTPUT (Anthropic frames), so a reasoning item — and any `encrypted_content`
@@ -149,6 +149,13 @@ export function wallMarkerLine(
  *
  * Same family and indentation as `[ResponsesSSE] CONTEXT-OVERFLOW`: NOT a
  * `[resp]` line, so traffic-live's /\[resp\]/ count is unchanged.
+ *
+ * `replayed=<r>` (#1208) closes the round trip the other fields open: those
+ * count what the backend GAVE on this stream, this counts the `reasoning` items
+ * the REQUEST of this stream sent back with their `encrypted_content`
+ * (`countReplayedReasoningItems`). Before the fix every line read `replayed=0`;
+ * a first turn of a conversation still does. Read together on a tool loop, the
+ * two say whether the reasoning of turn N reached turn N+1.
  */
 export function responsesReasoningMarkerLine(
   model: string,
@@ -156,7 +163,8 @@ export function responsesReasoningMarkerLine(
   items: number,
   encrypted: number,
   encChars: number,
-  summary: number
+  summary: number,
+  replayed: number
 ): string {
-  return `  [ResponsesSSE] REASONING model=${model} reqN=${reqNumber} items=${items} encrypted=${encrypted} encChars=${encChars} summary=${summary}\n`;
+  return `  [ResponsesSSE] REASONING model=${model} reqN=${reqNumber} items=${items} encrypted=${encrypted} encChars=${encChars} summary=${summary} replayed=${replayed}\n`;
 }

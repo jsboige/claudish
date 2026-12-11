@@ -13,6 +13,7 @@ import {
   ConcurrencyLimiter,
   describeConcurrencyCap,
   holdSlotForResponseBody,
+  isClientGoneError,
   releaseHeldSlot,
   slotHoldDisabled,
 } from "../../handlers/shared/concurrency-limiter.js";
@@ -208,9 +209,16 @@ export class OpenAIProviderTransport implements ProviderTransport {
    * `budgetMs` is the #431 bound on the slot WAIT — undefined = unbounded FIFO,
    * which is what every retry after the first admission uses (CR S1).
    */
-  private async admit(fetchFn: () => Promise<Response>, budgetMs?: number): Promise<Response> {
+  private async admit(
+    fetchFn: () => Promise<Response>,
+    budgetMs?: number,
+    signal?: AbortSignal
+  ): Promise<Response> {
     if (!this.limiter) return fetchFn();
-    const release = await this.limiter.acquire(budgetMs);
+    // #1635 — the client's signal rides the slot WAIT, not only the fetch: a
+    // waiter whose client left is spliced out of the FIFO instead of being
+    // served a corpse slot when its turn comes.
+    const release = await this.limiter.acquire(budgetMs, signal);
     let response: Response;
     try {
       response = await fetchFn();
@@ -262,7 +270,7 @@ export class OpenAIProviderTransport implements ProviderTransport {
    */
   async enqueueRequest(
     fetchFn: () => Promise<Response>,
-    opts?: { busyWaitMs?: number; livenessProbe?: boolean }
+    opts?: { busyWaitMs?: number; livenessProbe?: boolean; signal?: AbortSignal }
   ): Promise<Response> {
     // opts.busyWaitMs (#431): bounded queue wait for a cascade step attempt —
     // StepBusyError propagates to ComposedHandler's skip response; undefined =
@@ -279,7 +287,10 @@ export class OpenAIProviderTransport implements ProviderTransport {
     const gate = async (fn: () => Promise<Response>): Promise<Response> => {
       const budget = firstAdmission ? opts?.busyWaitMs : undefined;
       firstAdmission = false;
-      return this.admit(fn, budget);
+      // Unlike the budget (CR S1, first admission only) the CLIENT SIGNAL
+      // applies at every admission: a client that left during a 429 backoff
+      // must not be served by the retry either (#1635).
+      return this.admit(fn, budget, opts?.signal);
     };
 
     const runWith429Retry = async (): Promise<Response> => {
@@ -363,6 +374,13 @@ export class OpenAIProviderTransport implements ProviderTransport {
 
           return response;
         } catch (fetchError: any) {
+          // #1635 — a splice is not a fetch failure. A waiter whose client
+          // left is rejected by the limiter with a marked AbortError, no
+          // upstream call made; re-labelling it as a 30 s timeout would write
+          // a false `Request timed out after 30s` line per departed client.
+          // The marker is exact — a fetch the client's own signal cancelled
+          // still takes the re-label below, which #1209 pins by name.
+          if (isClientGoneError(fetchError)) throw fetchError;
           if (fetchError.name === "AbortError") {
             log(`[${this.displayName}] Request timed out after 30s`);
             throw new OpenAITimeoutError(this.provider.baseUrl);

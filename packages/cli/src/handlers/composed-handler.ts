@@ -35,6 +35,7 @@ import { compressUpstreamRequestBody } from "./shared/upstream-compression.js";
 import { transformOpenAIToClaude } from "../transform.js";
 import { filterIdentity } from "./shared/openai-compat.js";
 import { stripReasoningContent } from "./shared/format/openai-messages.js";
+import { countReplayedReasoningItems } from "../adapters/codex-api-format.js";
 import { resolveInlineSystemMessages } from "./shared/format/inline-system.js";
 import { createStreamingResponseHandler } from "./shared/stream-parsers/openai-sse.js";
 import { createResponsesStreamHandler } from "./shared/stream-parsers/openai-responses-sse.js";
@@ -78,6 +79,7 @@ import {
   STEP_SKIP_HEADER,
   encodeStepSkipHeader,
   cascadeStepBusyWaitMs,
+  nominalQueueWaitMs,
   classifyConcurrencyRefusal,
   CONCURRENCY_REFUSAL_SKIP_DETAIL,
   isStepSkipEligible,
@@ -87,7 +89,7 @@ import {
   read1302PatienceBoundMs,
   markBoundedPatienceExhausted,
 } from "./shared/step-skip.js";
-import { StepBusyError } from "./shared/concurrency-limiter.js";
+import { isClientGoneError, StepBusyError } from "./shared/concurrency-limiter.js";
 import { extractSessionKey, isQuotaExhaustion } from "../fork/failover.js";
 import { recordSessionBudgetOutput } from "../fork/session-budget.js";
 import { recordLaneBudgetOutput } from "../fork/lane-budget.js";
@@ -437,6 +439,34 @@ export function syncClientAbortSignal(
 ): AbortSignal | undefined {
   if (payload?.stream === true) return undefined;
   return c.req?.raw?.signal;
+}
+
+/**
+ * #1635 — the client-gone signal for the ADMISSION (the concurrency FIFO wait),
+ * bound for every request, streaming or not.
+ *
+ * `syncClientAbortSignal` is `undefined` for `stream:true` because its signal
+ * rides the upstream FETCH, and the streaming path owns its own contract. The
+ * limiter's wait needs none of that. `c.req.raw.signal` is the one abort
+ * `@hono/node-server` raises on `outgoing` "close" whenever the response was
+ * not fully written (dist/listener.js L542-548 of 1.19.6, read not assumed): it
+ * does not ask whether the answer would have streamed. During the FIFO wait
+ * nothing has been written, so a queued STREAMING client that closes its
+ * socket aborts this signal exactly as a `stream:false` one does.
+ *
+ * That wider scope is the point. Reported in the review of PR #1638 (measured
+ * on the hub po-2025, 10/12 04:10Z-04:50Z, glm-5.4): 45 dead requests, every
+ * one `stream:true`, 0 `stream:false` — an admission signal scoped like the
+ * fetch signal would have spliced none of the population #1635 measured.
+ *
+ * This signal is handed to the transport's admission ONLY and never rides a
+ * fetch: #1209's scoping of the streaming path is untouched (pinned by name
+ * next to it: "a streaming client's signal is NOT the upstream's").
+ *
+ * Exported for the seam pins in `proxy-server-client-gone.test.ts`.
+ */
+export function syncAdmissionSignal(c: Context): AbortSignal | undefined {
+  return c.req?.raw?.signal ?? undefined;
 }
 
 /**
@@ -1321,6 +1351,9 @@ export class ComposedHandler implements ModelHandler {
     // transport's own signal (LocalProviderTransport's 10-min timeout) is
     // combined, never replaced. See syncClientAbortSignal above.
     const clientGone = syncClientAbortSignal(c, payload);
+    // #1635 — the admission's own signal: the same one for `stream:false`, and
+    // the request's raw signal for `stream:true`. See syncAdmissionSignal.
+    const admissionGone = syncAdmissionSignal(c);
     const fetchInit = clientGone
       ? { ...requestInit, signal: combineAbortSignals(requestInit.signal, clientGone) }
       : requestInit;
@@ -1368,14 +1401,26 @@ export class ComposedHandler implements ModelHandler {
     try {
       response = this.provider.enqueueRequest
         ? await this.provider.enqueueRequest(doFetch, {
-            // #431 AC3: only a loop-marked CASCADE STEP attempt carries a
-            // budget — nominal / walk / non-cascade callers read undefined and
-            // keep today's unbounded FIFO.
-            busyWaitMs: cascadeStepBusyWaitMs(c),
+            // #431 AC3: a loop-marked CASCADE STEP attempt carries its own
+            // budget. #1651: a role NOMINAL attempt carries the operator's
+            // CLAUDISH_NOMINAL_QUEUE_WAIT_MS when set (the loop marks it around
+            // the nominal call only). Walk and non-cascade callers read
+            // undefined and keep the unbounded FIFO. The step's mark wins: the
+            // loop never sets both on one attempt, and a step is the caller
+            // that ACTS on the busy skip.
+            busyWaitMs: cascadeStepBusyWaitMs(c) ?? nominalQueueWaitMs(c),
             // #1239: the third wait a busy provider triggers — the transport's
             // own 429 ladder (up to 60 s, 150 s under `Retry-After: 30`) runs
             // BEFORE the patience below is ever reached.
             livenessProbe: isLivenessProbe(c),
+            // #1635 — the client's signal, so a capped transport's FIFO never
+            // holds a waiter whose client is gone: it is spliced out, no slot,
+            // no upstream call. This is the ADMISSION signal, bound for
+            // `stream:true` too — `clientGone` is undefined there (#1209), and
+            // the dead population is streaming. The catch below answers a
+            // rejected admission as client-gone, gated on the limiter's exact
+            // marker (never the error class, which transports re-label).
+            signal: admissionGone,
           })
         : await doFetch();
     } catch (error: any) {
@@ -1391,6 +1436,25 @@ export class ComposedHandler implements ModelHandler {
       // would miss the very case this fixes. The class is still named in the
       // line below, which is what keeps a genuine provider failure legible
       // when the client happened to leave at the same moment.
+      // #1635 — SPLICED: the limiter refused this admission because the client
+      // had already left. Nothing was issued, so nothing is owed — no stats
+      // event, no failure report or mark, no cascade step, no retry — and the
+      // answer is #1209's marked one. Two arrivals, one refusal: the client
+      // left while the request was queued behind a full cap (a waiter spliced
+      // out of the FIFO), or during a 429 backoff — that sleep holds no slot,
+      // so its retry meets a free one and is refused there too.
+      // The gate is the limiter's EXACT marker, not the signal: for a
+      // `stream:true` request the fetch signal above is `undefined`, so a
+      // splice keyed on it would fall through to the connection-error ladder
+      // and re-queue the body for a client that is gone. A fetch the client's
+      // own signal cancelled carries no marker and keeps its path below.
+      if (isClientGoneError(error)) {
+        return this.answerClientGone(
+          c,
+          `spliced from the concurrency queue — client closed the connection before this attempt took a slot (stream:${payload?.stream === true})`,
+          performance.now() - startTime
+        );
+      }
       if (clientGone?.aborted) {
         return this.answerClientGone(
           c,
@@ -1405,6 +1469,26 @@ export class ComposedHandler implements ModelHandler {
       // without a failure mark, and every other caller surfaces it as an
       // ordinary retryable overload.
       if (error instanceof StepBusyError) {
+        // #1651 — the bound that expired is the role NOMINAL's (no step mark
+        // on this attempt, a nominal mark present). Its 529 goes back to the
+        // client — the loop honours a skip on a step only — and a relay must
+        // pass it through, not replay it on the sidecar's own concurrency
+        // (same plan, more refusals): the #1213 marker says "the hub relays an
+        // upstream overload". The cascade then decides as for any nominal 529
+        // (#299-B: walk within the walk budget, `skipped — budget` past it).
+        // The loop never marks both on one attempt (a step mark rides a
+        // non-last step, the nominal mark stepIndex -1 only), so the nominal
+        // mark alone names the bound that expired.
+        const nominalBoundMs = nominalQueueWaitMs(c);
+        if (nominalBoundMs !== undefined) {
+          log(
+            `[NominalQueue] provider=${this.provider.displayName} model=${this.targetModel} waited=${error.waitedMs}ms bound=${nominalBoundMs}ms — no concurrency slot, 529 for the client to retry (#1651)`,
+            true // forceConsole — operational event, countable marker
+          );
+          const response = this.buildBusySkipResponse(c, error);
+          response.headers.set(UPSTREAM_ERROR_HEADER, UPSTREAM_ERROR_MARKER);
+          return response;
+        }
         // `log`, not `logStderr`: the forceConsole second argument exists only
         // on log() — several legacy logStderr(x, true) calls are standing type
         // errors in the baseline, and this change adds none.
@@ -1604,7 +1688,14 @@ export class ComposedHandler implements ModelHandler {
         // is measured against when the patience returns.
         const ladderHeight = patientBackoffTimings.maxRetries;
         const rungsWithin = patienceBoundMs > 0 ? patientRungsWithin(patienceBoundMs) : ladderHeight;
-        const recovered = await this.patientOverloadBackoff(gatedFetch, clientGone, rungsWithin);
+        // #1646 — the bound is also a wall-clock DEADLINE from this attempt's
+        // start: the FIFO admission, the transport's own 429 ladder and each
+        // retry's queue wait all count, not only the ladder's nominal sleeps
+        // (measured 11/12: a 155000 bound held the request 340 s, then the
+        // walk was skipped by its 300 s budget and the freed rung never served).
+        const patienceDeadline: PatienceDeadline | undefined =
+          patienceBoundMs > 0 ? { atMs: startTime + patienceBoundMs, cut: false, issued: 0 } : undefined;
+        const recovered = await this.patientOverloadBackoff(gatedFetch, clientGone, rungsWithin, patienceDeadline);
         // #1209 (2/2) — the client left during the patience. The overload was
         // real and was logged as such; but a 529 answered here would walk the
         // cascade onto a paid step (and move the session pin) for a client
@@ -1623,7 +1714,16 @@ export class ComposedHandler implements ModelHandler {
         // exactly as above; the mark tells the walk site not to withhold the
         // last rung behind it. Without the mark (no bound, or the whole
         // ladder fit under it) today's outcome stands.
-        else if (rungsWithin < ladderHeight) {
+        else if (patienceDeadline?.cut) {
+          // #1646 — the deadline stopped the ladder before the nominal count
+          // did: same bounded exhaustion, same mark, same `bounded patience
+          // exhausted` prefix for the counters.
+          markBoundedPatienceExhausted(c as unknown as object, patienceBoundMs);
+          log(
+            `[Overload] [${this.provider.displayName}] bounded patience exhausted — deadline ${patienceBoundMs}ms reached after ${patienceDeadline.issued}/${ladderHeight} retries (${Math.round(performance.now() - startTime)}ms since the attempt began), still HTTP ${response.status} (#1646)`,
+            true // forceConsole — operational event
+          );
+        } else if (rungsWithin < ladderHeight) {
           markBoundedPatienceExhausted(c as unknown as object, patienceBoundMs);
           log(
             `[Overload] [${this.provider.displayName}] bounded patience exhausted — ${rungsWithin}/${ladderHeight} retries fit within ${patienceBoundMs}ms, still HTTP ${response.status} (#1545)`,
@@ -2386,7 +2486,13 @@ export class ComposedHandler implements ModelHandler {
           return null;
         }
       },
-      !wantsStreaming
+      !wantsStreaming,
+      // #1208 — how many `reasoning` items THIS request replayed with their
+      // `encrypted_content` (the reader leg of the round trip, on the Codex
+      // wire). The parser prints it on the REASONING marker, beside what the
+      // backend gives: the two together are what is read on the hub after
+      // deployment.
+      countReplayedReasoningItems(requestPayload)
     );
 
     if (wantsStreaming) {
@@ -2473,6 +2579,8 @@ export class ComposedHandler implements ModelHandler {
    * same vocabulary as the patient-backoff path) carrying the skip header so
    * the cascade advances past a non-last step with no failure mark. Last step
    * and non-cascade callers surface it as an ordinary retryable overload.
+   * #1651: the role nominal's bounded wait answers the same 529, plus the
+   * relayed-upstream marker set by the caller.
    */
   private buildBusySkipResponse(c: Context, err: StepBusyError): Response {
     const response = c.json(
@@ -2542,7 +2650,9 @@ export class ComposedHandler implements ModelHandler {
     // #1566 — the client asked `stream:false`: the answer is buffered (the single
     // `wantsStreaming` predicate at the call site) and the [ttft] marker says so
     // (` sync`). Absent = streamed, the marker byte-identical to before.
-    clientSync?: boolean
+    clientSync?: boolean,
+    // #1208 — how many `reasoning` items the request replayed (the reader leg).
+    replayedReasoning?: number
   ): Response {
     // #518: the seed identity. Same extractor as the dwell seam (#91 p4) so
     // "a session" means the same thing here as everywhere else in the proxy.
@@ -2670,6 +2780,7 @@ export class ComposedHandler implements ModelHandler {
           retryUpstream: retryUpstreamBounded,
           providerName: this.provider.name,
           clientSync,
+          replayedReasoning,
         });
 
       case "anthropic-sse":
@@ -2790,7 +2901,14 @@ export class ComposedHandler implements ModelHandler {
      * line below keeps naming the ladder's full height, so a bounded run is
      * readable as `n/<full>`.
      */
-    maxRungs: number = patientBackoffTimings.maxRetries
+    maxRungs: number = patientBackoffTimings.maxRetries,
+    /**
+     * #1646 — the bound as a wall-clock deadline (`performance.now()` domain).
+     * A rung whose pause would end past it is not climbed: `cut` is set and
+     * the ladder returns exhausted. `issued` counts the retries actually sent,
+     * for the caller's log line. Undefined = no bound, today's ladder.
+     */
+    deadline?: PatienceDeadline
   ): Promise<Response | null> {
     const maxRetries = patientBackoffTimings.maxRetries;
     for (let attempt = 0; attempt < Math.min(maxRetries, maxRungs); attempt++) {
@@ -2800,6 +2918,12 @@ export class ComposedHandler implements ModelHandler {
         // milliseconds) is not paying seconds of jitter per retry; at the
         // production base of 5s the cap is the original 1000ms — unchanged.
         Math.min(Math.floor(Math.random() * 1000), patientBackoffTimings.baseDelayMs * 0.2);
+      // #1646 — do not start a pause that would cross the deadline. A retry
+      // issued in time can still overrun it while queued or awaiting headers.
+      if (deadline && performance.now() + backoffMs > deadline.atMs) {
+        deadline.cut = true;
+        break;
+      }
       log(
         `[Overload] [${this.provider.displayName}] transient overload (HTTP) — patient retry ${attempt + 1}/${maxRetries} in ${(backoffMs / 1000).toFixed(1)}s`,
         true // forceConsole — operational event, must be visible without --debug
@@ -2807,6 +2931,11 @@ export class ComposedHandler implements ModelHandler {
       await new Promise((r) => setTimeout(r, backoffMs));
       // #1209 (2/2) — left during the wait: the retry below is not issued.
       if (clientGone?.aborted) return null;
+      if (deadline && performance.now() >= deadline.atMs) {
+        deadline.cut = true;
+        break;
+      }
+      if (deadline) deadline.issued++;
       try {
         const retryResp = await doFetch();
         if (retryResp.ok) return retryResp; // recovered
@@ -2886,6 +3015,15 @@ export function isTransientOverload(status: number, errorText: string): boolean 
  * milliseconds. Production code never calls the setter.
  */
 const patientBackoffTimings = { maxRetries: 6, baseDelayMs: 5000 };
+
+/**
+ * #1646 — the #1545 bound as a wall-clock deadline handed to the patience
+ * ladder: `atMs` in the `performance.now()` domain (the attempt's own start +
+ * the bound), `cut` set by the ladder when the deadline stopped it, `issued`
+ * the retries it actually sent (for the exhaustion log line).
+ */
+type PatienceDeadline = { atMs: number; cut: boolean; issued: number };
+
 export function setPatientBackoffTimingsForTests(
   t: Partial<{ maxRetries: number; baseDelayMs: number }> | null
 ): void {
@@ -2902,6 +3040,9 @@ export function setPatientBackoffTimingsForTests(
  * `155000` ⇒ 5 retries, the last issued at ~155 s. Jitter is not counted — it
  * never excludes a rung, so the wait may overrun the bound by at most the last
  * rung's jitter (1 s at the production base). `0` = no bound, the whole ladder.
+ * Since #1646 this count is only the ladder's ceiling: the same bound is also
+ * a wall-clock deadline (queue waits and retry durations count), which stops
+ * before a pause that would cross it and checks again after sleeping.
  *
  * Pure in the timings it is handed: the route pins call it with the
  * production values directly, without paying them.

@@ -232,6 +232,52 @@ export function cascadeStepBusyWaitMs(c: object): number | undefined {
   return busyBudgets.get(c);
 }
 
+// ── #1651 — a bounded slot wait for the role NOMINAL ──────────────────────────
+
+/**
+ * `CLAUDISH_NOMINAL_QUEUE_WAIT_MS` — how long a role NOMINAL attempt may wait
+ * for a concurrency slot (the limiter's FIFO) before the handler answers the
+ * busy 529, marked as a relayed upstream status so a sidecar passes it through
+ * (#1213) and the client's own retry ladder takes over. Read per request.
+ *
+ * Returns 0 — "no bound", the unbounded FIFO exactly as before #1651 — for
+ * unset, empty (compose injects the name as `""`), anything that is not all
+ * digits, and `0`. STRICT integer parse, the `readStepBusyWaitMs` lesson:
+ * `Number.parseInt("330s")` is 330 MILLISECONDS. No clamp on purpose — the
+ * useful value sits between the walk budget (300 s default) and the relay's
+ * header deadline (360 s), far above the #431 step clamp; documented, not
+ * enforced (`docs/reference/budget-failover.md` §1651).
+ *
+ * Cascade steps never read it: their bound is #431's, set by the loop.
+ */
+export function readNominalQueueWaitMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = (env.CLAUDISH_NOMINAL_QUEUE_WAIT_MS || "").trim();
+  if (!/^\d+$/.test(raw)) return 0;
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * Request-scoped, like the #431 budget and for the same reason: the cached
+ * handler serves nominal and step attempts alike, so only the CALLER knows an
+ * attempt is the role nominal. The cascade loop sets the mark immediately
+ * before the nominal `handler.handle(c, body)` and clears it in a `finally` —
+ * the #299-B walk reuses the SAME context for its step, and a mark left behind
+ * would bound the step with the nominal's value. Kept apart from `busyBudgets`
+ * so the handler can tell which bound expired (the nominal's 529 carries the
+ * relayed-upstream marker; a step's never does — the loop acts on it).
+ */
+const nominalQueueBudgets = new WeakMap<object, number>();
+
+export function markNominalQueueAttempt(c: object, waitMs: number): void {
+  if (waitMs > 0) nominalQueueBudgets.set(c, waitMs);
+  else nominalQueueBudgets.delete(c); // 0 = off — make the absence explicit
+}
+
+export function nominalQueueWaitMs(c: object): number | undefined {
+  return nominalQueueBudgets.get(c);
+}
+
 // ── Step-eligibility marker, request-scoped (#679) ────────────────────────────
 
 /**

@@ -13,6 +13,8 @@
 
 import { BaseAPIFormat, type AdapterResult, matchesModelFamily } from "./base-api-format.js";
 import { mapToolChoiceToResponsesAPI } from "../handlers/shared/format/openai-tools.js";
+import { carriedSignaturesOf } from "../handlers/shared/format/openai-messages.js";
+import { codexReasoningReplayEnabled } from "../handlers/shared/thinking-signature.js";
 import { log } from "../logger.js";
 import type { StreamFormat } from "../providers/transport/types.js";
 
@@ -110,6 +112,60 @@ export function normalizeCodexModel(modelId: string | undefined): string {
       : modelId;
 
   return strippedModel.trim();
+}
+
+/**
+ * #1208 — the `reasoning` items one converted assistant message replays, or
+ * null when it replays none.
+ *
+ * The lane sends `store: false`, so the backend keeps no reasoning between two
+ * requests of a session: a reasoning item that is not handed back in the next
+ * `input` is reasoning the model no longer has, and every turn of a tool loop
+ * restarts from the visible text and the tool results alone. The item rides
+ * the client's own history — the parser wrote `encrypted_content` under the
+ * carried namespace of a thinking block's `signature`, the client echoes that
+ * block back, and `carriedSignaturesOf` hands the blob to this adapter.
+ *
+ * Only a CARRIED signature is replay material. Nothing else is read: a MiniMax
+ * digest, a genuine Anthropic signature, an absent one and DeepSeek-style
+ * `reasoning_content` each belong to another lane's contract.
+ *
+ * Shape: `summary` is empty (the lane never carries the summary — whether it
+ * should is the separate decision of the issue, untouched here) and there is
+ * no `id`, by the rule `buildPayload` applies to every item: the wire is
+ * stateless, and an item named by a server-side identity was never stored.
+ * The backend's answer to this shape is NOT measured — see the PR for what is
+ * read on the hub after deployment.
+ */
+export function replayedReasoningItems(message: unknown): Record<string, unknown>[] | null {
+  if (!codexReasoningReplayEnabled()) return null;
+  if (!message || typeof message !== "object") return null;
+  if ((message as { role?: unknown }).role !== "assistant") return null;
+  const blobs = carriedSignaturesOf(message);
+  if (blobs.length === 0) return null;
+  return blobs.map((encrypted_content) => ({ type: "reasoning", summary: [], encrypted_content }));
+}
+
+/**
+ * #1208 — how many `reasoning` items an outbound Responses payload replays
+ * WITH their `encrypted_content`. The lane's `REASONING` marker prints it as
+ * `replayed=`: `encrypted` says what the backend gave, this says what was sent
+ * back, and the two together are the measurement read on the hub after
+ * deployment.
+ */
+export function countReplayedReasoningItems(payload: unknown): number {
+  const input = (payload as { input?: unknown } | null | undefined)?.input;
+  if (!Array.isArray(input)) return 0;
+  let count = 0;
+  for (const item of input) {
+    if (!item || typeof item !== "object") continue;
+    const candidate = item as { type?: unknown; encrypted_content?: unknown };
+    if (candidate.type !== "reasoning") continue;
+    if (typeof candidate.encrypted_content === "string" && candidate.encrypted_content.length > 0) {
+      count++;
+    }
+  }
+  return count;
 }
 
 export class CodexAPIFormat extends BaseAPIFormat {
@@ -211,88 +267,98 @@ export class CodexAPIFormat extends BaseAPIFormat {
    */
   private convertMessagesToResponsesAPI(messages: any[]): any[] {
     const result: any[] = [];
-
     for (const msg of messages) {
-      if (msg.role === "system") continue; // Goes to instructions field
-
-      if (msg.role === "tool") {
-        result.push({
-          type: "function_call_output",
-          call_id: msg.tool_call_id,
-          output: typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content),
-        });
-        continue;
-      }
-
-      if (msg.role === "assistant" && msg.tool_calls) {
-        if (msg.content) {
-          const textContent =
-            typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content);
-          if (textContent) {
-            result.push({
-              type: "message",
-              role: "assistant",
-              content: [{ type: "output_text", text: textContent }],
-            });
-          }
-        }
-        for (const toolCall of msg.tool_calls) {
-          if (toolCall.type === "function") {
-            result.push({
-              type: "function_call",
-              call_id: toolCall.id,
-              name: toolCall.function.name,
-              arguments: toolCall.function.arguments,
-              status: "completed",
-            });
-          }
-        }
-        continue;
-      }
-
-      if (typeof msg.content === "string") {
-        result.push({
-          type: "message",
-          role: msg.role,
-          content: [
-            {
-              type: msg.role === "user" ? "input_text" : "output_text",
-              text: msg.content,
-            },
-          ],
-        });
-        continue;
-      }
-
-      if (Array.isArray(msg.content)) {
-        const convertedContent = msg.content.map((block: any) => {
-          if (block.type === "text") {
-            return {
-              type: msg.role === "user" ? "input_text" : "output_text",
-              text: block.text,
-            };
-          }
-          if (block.type === "image_url") {
-            const imageUrl =
-              typeof block.image_url === "string"
-                ? block.image_url
-                : block.image_url?.url || block.image_url;
-            return { type: "input_image", image_url: imageUrl };
-          }
-          return block;
-        });
-        result.push({ type: "message", role: msg.role, content: convertedContent });
-        continue;
-      }
-
-      if (msg.role) {
-        result.push({ type: "message", ...msg });
-      } else {
-        result.push(msg);
-      }
+      const start = result.length;
+      this.appendResponseItemsFor(msg, result);
+      // #1208: the reasoning an assistant turn replays goes BEFORE the items of
+      // that turn, and only when the turn produced at least one — a reasoning
+      // item must be followed by the item it preceded; alone, it is an orphan.
+      const replayed = replayedReasoningItems(msg);
+      if (replayed && result.length > start) result.splice(start, 0, ...replayed);
     }
 
     return result;
+  }
+
+  /** The Responses items of ONE Chat Completions message, appended to `result`. */
+  private appendResponseItemsFor(msg: any, result: any[]): void {
+    if (msg.role === "system") return; // Goes to instructions field
+
+    if (msg.role === "tool") {
+      result.push({
+        type: "function_call_output",
+        call_id: msg.tool_call_id,
+        output: typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content),
+      });
+      return;
+    }
+
+    if (msg.role === "assistant" && msg.tool_calls) {
+      if (msg.content) {
+        const textContent =
+          typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content);
+        if (textContent) {
+          result.push({
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: textContent }],
+          });
+        }
+      }
+      for (const toolCall of msg.tool_calls) {
+        if (toolCall.type === "function") {
+          result.push({
+            type: "function_call",
+            call_id: toolCall.id,
+            name: toolCall.function.name,
+            arguments: toolCall.function.arguments,
+            status: "completed",
+          });
+        }
+      }
+      return;
+    }
+
+    if (typeof msg.content === "string") {
+      result.push({
+        type: "message",
+        role: msg.role,
+        content: [
+          {
+            type: msg.role === "user" ? "input_text" : "output_text",
+            text: msg.content,
+          },
+        ],
+      });
+      return;
+    }
+
+    if (Array.isArray(msg.content)) {
+      const convertedContent = msg.content.map((block: any) => {
+        if (block.type === "text") {
+          return {
+            type: msg.role === "user" ? "input_text" : "output_text",
+            text: block.text,
+          };
+        }
+        if (block.type === "image_url") {
+          const imageUrl =
+            typeof block.image_url === "string"
+              ? block.image_url
+              : block.image_url?.url || block.image_url;
+          return { type: "input_image", image_url: imageUrl };
+        }
+        return block;
+      });
+      result.push({ type: "message", role: msg.role, content: convertedContent });
+      return;
+    }
+
+    if (msg.role) {
+      result.push({ type: "message", ...msg });
+    } else {
+      result.push(msg);
+    }
   }
 }
 

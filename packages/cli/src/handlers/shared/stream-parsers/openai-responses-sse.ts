@@ -21,6 +21,7 @@ import { responsesReasoningMarkerLine, ttftMarkerLine } from "../traffic-markers
 import { isPolicyRefusal, logPolicyRefusal } from "./policy-refusal.js";
 import { sseDataPayload } from "./sse-line.js";
 import { toAnthropicUsage } from "./usage-cache-split.js";
+import { carriedSignature, codexReasoningReplayEnabled } from "../thinking-signature.js";
 
 /**
  * Extract the token counts named by a context-overflow error.
@@ -138,6 +139,14 @@ export function createResponsesStreamHandler(
      * so (` sync`); absent = streamed, the line byte-identical to before.
      */
     clientSync?: boolean;
+    /**
+     * #1208 — how many `reasoning` items the REQUEST of this stream replayed
+     * with their `encrypted_content` (`countReplayedReasoningItems`, handed by
+     * ComposedHandler from the body it sent). Printed as `replayed=` on the
+     * REASONING marker, beside what the backend gave: the two together are the
+     * measurement read on the hub after deployment.
+     */
+    replayedReasoning?: number;
   }
 ): Response {
   let reader = response.body?.getReader();
@@ -174,6 +183,11 @@ export function createResponsesStreamHandler(
   // wire states one — the terminal response.output repeats them), `encrypted` =
   // how many carried a NON-EMPTY encrypted_content, `encChars` = their total
   // length, `summary` = reasoning_summary deltas seen.
+  // `carried` (#1208, the writer of the round trip): those non-empty blobs in
+  // output order, deduped by value — the same item arrives on
+  // `response.output_item.done` AND in the terminal `response.output`, and a
+  // wire that states no id must not double either. Read here, on the reasoning
+  // item's terminal event; handed to the client by `emitCarriedReasoning`.
   const reasoning: {
     itemIds: Set<string>;
     items: number;
@@ -181,6 +195,8 @@ export function createResponsesStreamHandler(
     encChars: number;
     summary: number;
     emitted: boolean;
+    carried: string[];
+    carriedSeen: Set<string>;
   } = {
     itemIds: new Set<string>(),
     items: 0,
@@ -188,6 +204,8 @@ export function createResponsesStreamHandler(
     encChars: 0,
     summary: 0,
     emitted: false,
+    carried: [],
+    carriedSeen: new Set<string>(),
   };
   const tallyReasoningItem = (item: Record<string, unknown> | undefined): void => {
     if (!item || item.type !== "reasoning") return;
@@ -200,16 +218,24 @@ export function createResponsesStreamHandler(
     if (typeof enc === "string" && enc.length > 0) {
       reasoning.encrypted++;
       reasoning.encChars += enc.length;
+      if (codexReasoningReplayEnabled() && !reasoning.carriedSeen.has(enc)) {
+        reasoning.carriedSeen.add(enc);
+        reasoning.carried.push(enc);
+      }
     }
   };
   // A transparent retry replaces the upstream attempt: the numbers must describe
-  // the attempt that SERVED this stream, not the one that died before it.
+  // the attempt that SERVED this stream, not the one that died before it. The
+  // carried blobs are that attempt's too — a dead attempt's reasoning belongs
+  // to a response the client never held.
   const resetReasoningTally = (): void => {
     reasoning.itemIds.clear();
     reasoning.items = 0;
     reasoning.encrypted = 0;
     reasoning.encChars = 0;
     reasoning.summary = 0;
+    reasoning.carried.length = 0;
+    reasoning.carriedSeen.clear();
   };
   const emitReasoningMarker = (): void => {
     if (reasoning.emitted) return;
@@ -222,7 +248,8 @@ export function createResponsesStreamHandler(
           reasoning.items,
           reasoning.encrypted,
           reasoning.encChars,
-          reasoning.summary
+          reasoning.summary,
+          opts.replayedReasoning ?? 0
         )
       );
     } catch {
@@ -378,6 +405,46 @@ export function createResponsesStreamHandler(
             send("content_block_stop", { type: "content_block_stop", index: fnCall.index });
             closedFunctionBlocks.add(fnCall.index);
           }
+        }
+      };
+
+      // #1208 — the writer: each encrypted reasoning item of the turn is handed
+      // to the client as ONE thinking block, EMPTY of text, whose `signature`
+      // carries the blob under the namespace the native path strips (#1221).
+      // An Anthropic-shaped thinking block is the shape Claude Code echoes back
+      // untouched, so the blob rides the client's own history to the next
+      // request, where the Codex adapter replays it as a `reasoning` item.
+      //
+      // WHEN is the whole design point. The issue proposed emitting on the
+      // reasoning item's terminal event; that event precedes the turn's text
+      // and tool items, and a content block emitted there closes the
+      // transparent-retry window (`retryBeforeVisibleContent` is legal only
+      // while zero blocks were emitted). OpenAI's server_error arrives after
+      // the first events (1-54 s, measured 2026-09-02) — i.e. after a
+      // reasoning item is done, before the answer starts — and every such
+      // failure would become a dead agent turn with a dead attempt's blob left
+      // in the history. So the block is handed over ONLY once the stream can no
+      // longer be retried: on the terminal completion events, after the turn's
+      // own blocks (it takes the next index), and on a body that ends without
+      // a terminal event (that stream closes as a complete `end_turn` message).
+      // Never on an error or an interruption: the turn is lost either way.
+      let carriedHandedOver = false;
+      const handOverCarriedReasoning = (): void => {
+        if (carriedHandedOver) return;
+        carriedHandedOver = true;
+        for (const blob of reasoning.carried) {
+          const index = nextBlockIndex++;
+          send("content_block_start", {
+            type: "content_block_start",
+            index,
+            content_block: { type: "thinking", thinking: "" },
+          });
+          send("content_block_delta", {
+            type: "content_block_delta",
+            index,
+            delta: { type: "signature_delta", signature: carriedSignature(blob) },
+          });
+          send("content_block_stop", { type: "content_block_stop", index });
         }
       };
 
@@ -773,6 +840,7 @@ export function createResponsesStreamHandler(
                 // event, and leaving the block unstopped desyncs the client
                 // (review N2, 14/11).
                 closeOpenBlocks();
+                handOverCarriedReasoning();
                 const reason = event.reason || "unknown";
                 incompleteReason = reason;
                 log(
@@ -844,6 +912,7 @@ export function createResponsesStreamHandler(
                   }
                 }
                 closeOpenBlocks();
+                handOverCarriedReasoning();
                 // No [resp] marker here. The marker is emitted once, at CLOSE, by
                 // the response capture: emitting one here as well would double
                 // every count in traffic-live.ps1 ($responses matches /\[resp\]/),
@@ -995,6 +1064,9 @@ export function createResponsesStreamHandler(
           send("content_block_stop", { type: "content_block_stop", index: textBlockIndex });
           textBlockIndex = null;
         }
+        // Idempotent: a stream that completed already handed the blobs over in
+        // the terminal branch. This covers a body that ends without one.
+        handOverCarriedReasoning();
 
         const stopReason = hasToolUse ? "tool_use" : "end_turn";
         send("message_delta", {
