@@ -7,6 +7,24 @@ ClaudishSessionWatch, non-elevated jsboi/Interactive/Limited, every 15 min — s
 as the failover/docker-events collectors (an instrument, NOT a schtasks worker).
 
 Per tick:
+  0. ONE RUN AT A TIME (#1639). A named mutex, local to the run's ClaudishHome,
+     is taken first and held to the end. A tick that finds it held journals
+     'skipped' and exits 0: it does nothing. Before this, a tick that ran
+     longer than the 15-minute repetition simply piled on the previous one
+     (54 session-watch processes and 11 GB on po-2025, 10/12).
+     EVERY EXTERNAL STEP IS BOUNDED: the scan, the split-brain hook and the
+     schtasks query each run in a CHILD process the tick waits for by
+     -ScanTimeoutSec / -SplitBrainTimeoutSec / -SchTasksTimeoutSec (120 /
+     300 / 60 s by default: 480 s in the worst case, well under the tick's
+     900). A step still running at its limit is killed, TREE included (the
+     step that hangs is usually the grandchild), and journaled 'timeout' with
+     the step's name; the tick goes on and says so again in its duration
+     line. A RUN MARKER ($ClaudishHome\session-watch.running.json: the
+     running tick's pid and start) is written once the mutex is taken and
+     removed when the tick closes. A tick that died (killed, crashed) leaves
+     it behind — the mutex alone cannot tell, it dies with its last handle —
+     so the next tick that takes the mutex and still finds the marker
+     journals 'run-recovered' with that pid and start.
   1. live-session-scan.py --hours 0.3 --json  (short-window tripwire, #362)
   2. OPENAI-SHAPED sessions:
        - remote machine         -> journal 'remote-openai'    (owning lane relays/acts)
@@ -46,12 +64,24 @@ Per tick:
      'new-model' / 'model-gone' (e.g. a future M3.1 Flash appearing, or MiniMax-M3
      being retired — both change routing).
   4. split-brain-scan.ps1 hook: journaled digest when the script exists (PR #342
-     pending merge at time of writing).
+     pending merge at time of writing). Bounded since #1639: the scan itself
+     keeps a per-file state under $ClaudishHome and reads only what is new
+     (its own header, INCREMENTAL CRON ROSTER), and the hook that launches it
+     can no longer wait forever.
+
+Close. One 'tick-duration' line closes every tick that ran: total_s= and one
+     _s= per step, plus timeouts= — the number a surveillance reads to see
+     the organ keep up with its own cadence (#1639: "a per-tick duration
+     line in the journal"). A tick that skipped (step 0) writes none.
 
 Journal: $ClaudishHome\session-watch.log — one NDJSON line per event
 {ts(UTC), kind, sid, detail}. Relayed to the workspace dashboard by the /worker cycle
 (watermark $ClaudishHome\session-watch-relay.ts), same pattern as model-version-events.log.
 NEVER truncate the journal (durable trace, post-mortem evidence).
+
+DEPLOYED COPY. The scheduled task runs the copy at $ClaudishHome\session-watch.ps1,
+not this file: a fix here changes nothing on a seat until the copy is refreshed
+(docs/reference/ops-scripts.md, "Refreshing the deployed session-watch.ps1").
 
 Exit code is always 0 — a crashed tick is worse than a skipped one; failures journal
 kind='error'. Kill arming is a deliberate operator act: create the consent file only
@@ -85,14 +115,27 @@ param(
     [string]$ProjectsRoot = (Join-Path $env:USERPROFILE '.claude\projects'),
     [scriptblock]$GetProcesses = $null,
     [scriptblock]$StopProcess = $null,
+    # -GetSchTasks and -RunSplitBrain (#1639) are the BODIES of two bounded
+    # steps: each one runs in a child process of its own, never longer than
+    # its -...TimeoutSec. Absent = the production body.
     [scriptblock]$GetSchTasks = $null,
-    [scriptblock]$FetchCatalog = $null
+    [scriptblock]$FetchCatalog = $null,
+    [scriptblock]$RunSplitBrain = $null,
+    # The three bounds, in seconds. 0 = wait forever (NOT recommended: the
+    # whole point of #1639 is that nothing in a tick can).
+    [int]$ScanTimeoutSec = 120,
+    [int]$SplitBrainTimeoutSec = 300,
+    [int]$SchTasksTimeoutSec = 60
 )
 
 $ErrorActionPreference = 'Continue'
 if (-not $ScanScript) { $ScanScript = Join-Path $ClaudishHome 'live-session-scan.py' }
 $JournalPath = Join-Path $ClaudishHome 'session-watch.log'
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$tickClock = [System.Diagnostics.Stopwatch]::StartNew()
+$tScan = 0.0; $tCatalog = 0.0; $tSplit = 0.0; $tTasks = 0.0
+$nTimeouts = 0
+function Get-Tenths([double]$seconds) { return $seconds.ToString('0.0', [System.Globalization.CultureInfo]::InvariantCulture) }
 
 # N2 (CR): NO default installer for $RunScan — installing one here made the
 # `if ($RunScan)` branch below always true in production, so the scan-skip
@@ -117,7 +160,142 @@ function Write-Journal {
     [System.IO.File]::AppendAllText($JournalPath, ($entry | ConvertTo-Json -Compress) + "`n", $Utf8NoBom)
 }
 
+function Invoke-Bounded {
+    # ONE external step in a child process, waited for by its limit and no
+    # longer (#1639). Output comes back through pipes read asynchronously: a
+    # full pipe would otherwise block the child while the parent waits on it.
+    # A timeout kills the child's whole PROCESS TREE — the step that hangs is
+    # usually the grandchild (schtasks.exe under a powershell body).
+    param([string]$FileName, [string]$Arguments = '', [string]$Encoded = '', [int]$TimeoutSec, [System.Text.Encoding]$Encoding)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FileName
+    if ($Encoded) { $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + $Encoded } else { $psi.Arguments = $Arguments }
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.RedirectStandardInput = $true
+    $psi.StandardOutputEncoding = $Encoding
+    $psi.StandardErrorEncoding = $Encoding
+    $limitMs = [int]::MaxValue
+    if ($TimeoutSec -gt 0) { $limitMs = [int]($TimeoutSec * 1000) }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $errTask = $p.StandardError.ReadToEndAsync()
+    $timedOut = -not $p.WaitForExit($limitMs)
+    if ($timedOut) {
+        try { & taskkill.exe /PID $p.Id /T /F 2>$null | Out-Null } catch {}
+        [void]$p.WaitForExit(10000)
+    }
+    # The pipes close when every holder is gone. A holder that survived the
+    # kill must not hold the TICK: wait a bounded time, read what is there.
+    [void]$outTask.Wait(10000)
+    [void]$errTask.Wait(5000)
+    $out = ''; $errText = ''
+    if ($outTask.IsCompleted) { try { $out = $outTask.Result } catch {} }
+    if ($errTask.IsCompleted) { try { $errText = $errTask.Result } catch {} }
+    $sw.Stop()
+    $childId = $p.Id
+    $code = -1
+    try { $code = $p.ExitCode } catch {}
+    $p.Dispose()
+    $lines = @()
+    if ($out) { $lines = @(($out -split "`r?`n") | Where-Object { $_ -match '\S' } | ForEach-Object { $_.TrimEnd() }) }
+    return [pscustomobject]@{ TimedOut = $timedOut; ExitCode = $code; Lines = $lines; Out = $out; ErrorText = $errText; Seconds = $sw.Elapsed.TotalSeconds; ChildId = $childId }
+}
+
+function Get-SeamCommand([scriptblock]$Body) {
+    # The text handed to Invoke-Bounded as -Encoded for a step BODY.
+    # The body runs between BRACES: inlined bare after `&` it was cut at its
+    # first `;` and only its last statement reached the pipeline (measured
+    # 2026-12-11 under 7.6.11 and 5.1.26100.10248).
+    # What the body produced leaves the child as UTF-8 BYTES written to the
+    # stdout handle. A bounded child gets a console of its own, on the seat's
+    # default code page, and the host's writer encodes with the code page it
+    # meets at its first write: `[Console]::OutputEncoding = UTF8` set before
+    # the output did not change it (same measurement — on a console-code-page
+    # 850 child every accented character came back as U+FFFD). The prelude
+    # puts that console on the TICK's code page first, so a native command the
+    # body calls is decoded as the tick itself decodes one. A line the body
+    # writes through the HOST (Write-Host) keeps that code page: a step body
+    # returns its lines, it does not host-write them.
+    # The child's exit code is the body's last native exit code (none = 0).
+    # Base 64 carries the text untouched: no quoting layer between the seam
+    # and the child, whatever quotes the seam holds.
+    $prelude = ''
+    $cp = 0
+    try { $cp = [Console]::OutputEncoding.CodePage } catch {}
+    if ($cp -gt 0) { $prelude = 'try { [Console]::OutputEncoding = [System.Text.Encoding]::GetEncoding(' + $cp + ') } catch {}; ' }
+    $text = $prelude + '$ErrorActionPreference = ''Continue''; $ProgressPreference = ''SilentlyContinue''; $__o = @(& { ' + $Body.ToString() + ' } | ForEach-Object { '''' + $_ }); $__b = [System.Text.Encoding]::UTF8.GetBytes(($__o -join [char]10) + [char]10); $__s = [Console]::OpenStandardOutput(); $__s.Write($__b, 0, $__b.Length); $__s.Flush(); exit $LASTEXITCODE'
+    return [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($text))
+}
+
+function Get-FirstErrorLine([string]$text) {
+    # first meaningful stderr line of a child (5.1 prefixes CLIXML there)
+    $l = @(($text -split "`r?`n") | Where-Object { $_ -match '\S' -and $_ -notmatch '^\s*(#< CLIXML|<Objs)' } | Select-Object -First 1)
+    if ($l.Count -gt 0) { return $l[0].Trim() }
+    return ''
+}
+
+# --- 0. one run at a time --------------------------------------------------------
+# The mutex is named after the journal, so it is per ClaudishHome: two ticks
+# of the same organ never overlap, and a sandboxed tick never blocks the real
+# one. A mutex this tick cannot even create must not stop the organ: the tick
+# runs unguarded and says so.
+# The RUN MARKER is what tells a dead run from a live one. A mutex is
+# abandoned only while another handle keeps the object alive: when the tick
+# that died was its only holder, the mutex is gone with it and the next tick
+# acquires a new one (measured 2026-12-11 - a holder killed with no other
+# handle open leaves nothing to observe). So the tick that owns the run
+# writes {pid, started} and removes it when it closes; a marker found on a
+# mutex just taken is a run that never closed.
+$runMarker = Join-Path $ClaudishHome 'session-watch.running.json'
+$runMutex = $null
+$runOwned = $false
+$runNote = ''
+try {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $mutexId = (([System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($JournalPath.ToUpperInvariant())))) -replace '-', '').Substring(0, 16) } finally { $sha.Dispose() }
+    $runMutex = New-Object System.Threading.Mutex($false, ('Local\ClaudishSessionWatch-' + $mutexId))
+    $held = $false
+    try { $held = $runMutex.WaitOne(0) }
+    catch [System.Threading.AbandonedMutexException] { $held = $true; $runNote = 'abandoned' }
+    if (-not $held) {
+        Write-Journal 'skipped' '' 'previous run active: the run mutex is held, this tick did nothing'
+        exit 0
+    }
+    $runOwned = $true
+    if ([System.IO.File]::Exists($runMarker)) {
+        $who = 'pid and start unreadable'
+        try {
+            $m = Get-Content -LiteralPath $runMarker -Raw -ErrorAction Stop | ConvertFrom-Json
+            $who = 'pid=' + $m.pid + ', started ' + $m.started
+        } catch {}
+        if ($runNote -eq 'abandoned') { $who += ', its run mutex found abandoned' }
+        $runNote = 'recovered: ' + $who
+    }
+} catch { $runNote = 'unguarded: ' + $_.Exception.Message }
+if ($runNote -eq 'abandoned') {
+    Write-Journal 'run-recovered' '' 'the previous run died holding the run mutex (killed or crashed); this tick runs alone'
+} elseif ($runNote -like 'recovered: *') {
+    Write-Journal 'run-recovered' '' ('the previous run never closed (' + $runNote.Substring(11) + ') - killed or crashed; this tick runs alone')
+} elseif ($runNote) {
+    Write-Journal 'error' '' ('run mutex unavailable, the tick runs unguarded: ' + $runNote)
+}
+# This tick's own marker. One it cannot write is said, not hidden: without it
+# the death of this tick would go unreported.
+$markerWritten = $false
+if ($runOwned) {
+    try {
+        $markerText = ([ordered]@{ pid = $PID; started = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }) | ConvertTo-Json -Compress
+        [System.IO.File]::WriteAllText($runMarker, $markerText, $Utf8NoBom)
+        $markerWritten = $true
+    } catch { Write-Journal 'error' '' ('run marker not written, the death of this tick would go unreported: ' + $_.Exception.Message) }
+}
+
 # --- 1. Tripwire scan -----------------------------------------------------------
+$swStep = [System.Diagnostics.Stopwatch]::StartNew()
 $data = $null
 try {
     $raw = $null
@@ -128,13 +306,25 @@ try {
         Write-Journal 'scan-skip' '' ("scan script not found: $ScanScript (pass -ScanScript/-PythonExe on a non-hub machine)")
     } else {
         if (-not (Test-Path $PythonExe)) { throw "python not found: $PythonExe (Store-Python full path required, bare python = silent no-op)" }
-        $raw = & $PythonExe $ScanScript --hours $WindowHours --top 12 --json 2>&1 | Out-String
+        # A real child process, bounded (#1639): a scan that never answers
+        # used to hold the tick for as long as it liked.
+        $r = Invoke-Bounded -FileName $PythonExe -Arguments ('"' + $ScanScript + '" --hours ' + $WindowHours.ToString([System.Globalization.CultureInfo]::InvariantCulture) + ' --top 12 --json') -TimeoutSec $ScanTimeoutSec -Encoding $Utf8NoBom
+        if ($r.TimedOut) {
+            $nTimeouts++
+            Write-Journal 'timeout' '' ('scan: no answer after {0} s (limit -ScanTimeoutSec) - process tree {1} killed; the step was skipped this tick' -f $ScanTimeoutSec, $r.ChildId)
+        } elseif ($r.ExitCode -ne 0) {
+            throw ('python exited ' + $r.ExitCode + ': ' + (Get-FirstErrorLine $r.ErrorText))
+        } else {
+            $raw = $r.Out
+        }
     }
     if ($raw) { $data = $raw | ConvertFrom-Json }
 } catch {
     Write-Journal 'error' '' ("scan failed: " + $_.Exception.Message)
     $data = $null
 }
+$swStep.Stop()
+$tScan = $swStep.Elapsed.TotalSeconds
 
 $solId = 'gpt-6-sol'
 $localMachine = $env:COMPUTERNAME.ToLower()
@@ -259,6 +449,7 @@ if ($data -and $data.sessions) {
 }
 
 # --- 3. MiniMax coding catalog watch --------------------------------------------
+$swStep = [System.Diagnostics.Stopwatch]::StartNew()
 try {
     if (-not (Test-Path $HubConfig)) {
         Write-Journal 'catalog-skip' '' ("hub config not found: $HubConfig (catalog watch is hub-only)")
@@ -286,17 +477,41 @@ try {
 } catch {
     Write-Journal 'catalog-error' '' ("catalog watch failed: " + $_.Exception.Message)
 }
+$swStep.Stop()
+$tCatalog = $swStep.Elapsed.TotalSeconds
 
 # --- 4. split-brain hook (activates when PR #342 merges) -------------------------
+# Bounded since #1639: the scan is launched in a child process the tick waits
+# for by -SplitBrainTimeoutSec. Before, the hook was waited on with no limit
+# at all — on po-2025 (10/12) no run of it ever finished.
 $splitBrain = Join-Path $RepoScripts 'split-brain-scan.ps1'
-if (Test-Path $splitBrain) {
+if ($RunSplitBrain -or (Test-Path $splitBrain)) {
+    $swStep = [System.Diagnostics.Stopwatch]::StartNew()
     try {
-        $sbOut = @(& powershell -NoProfile -ExecutionPolicy Bypass -File $splitBrain 2>&1 | Where-Object { $_ -and ("$_" -match '\S') })
-        $digest = ($sbOut | Select-Object -Last 3) -join ' | '
-        if ($digest) { Write-Journal 'split-brain' '' $digest }
+        if ($RunSplitBrain) {
+            # injected seam: the same bounded child, with the seam as its body
+            $r = Invoke-Bounded -FileName (Get-Process -Id $PID).Path -Encoded (Get-SeamCommand $RunSplitBrain) -TimeoutSec $SplitBrainTimeoutSec -Encoding $Utf8NoBom
+        } else {
+            # The scan as the BODY of a bounded child, under 5.1 as before. Its
+            # lines come back as UTF-8 bytes whatever the seat's console code
+            # page (Get-SeamCommand). The scan's own exit code (1: findings,
+            # 2: incomplete) is not read here - its lines say so in words.
+            $scanBody = [scriptblock]::Create('& ' + "'" + ($splitBrain -replace "'", "''") + "'")
+            $r = Invoke-Bounded -FileName 'powershell.exe' -Encoded (Get-SeamCommand $scanBody) -TimeoutSec $SplitBrainTimeoutSec -Encoding $Utf8NoBom
+        }
+        if ($r.TimedOut) {
+            $nTimeouts++
+            Write-Journal 'timeout' '' ('split-brain: no answer after {0} s (limit -SplitBrainTimeoutSec) - process tree {1} killed; the step was skipped this tick' -f $SplitBrainTimeoutSec, $r.ChildId)
+        } else {
+            $sbOut = @($r.Lines)
+            $digest = ($sbOut | Select-Object -Last 3) -join ' | '
+            if ($digest) { Write-Journal 'split-brain' '' $digest }
+        }
     } catch {
         Write-Journal 'error' '' ("split-brain scan failed: " + $_.Exception.Message)
     }
+    $swStep.Stop()
+    $tSplit = $swStep.Elapsed.TotalSeconds
 }
 
 # --- 5. rogue schtasks detector (po-2027 escalation 07/10) -----------------------
@@ -311,19 +526,47 @@ if (Test-Path $splitBrain) {
 # claude.exe/--print//continue//coordinate — a cadence carried by a .vbs/.cmd launcher
 # that reaches claude indirectly escapes it. A "clean" verdict from this detector is a
 # WEAK negative (nothing of the SEEN class was found), never proof that no rogue exists.
+$swStep = [System.Diagnostics.Stopwatch]::StartNew()
 try {
-    $csv = & $GetSchTasks
-    foreach ($ln in $csv) {
-        if ($ln -notmatch 'claude') { continue }
-        if ($ln -match 'claude\.exe|claude"?\s+--print|--print\b.*claude|/continue|/coordinate') {
-            if ($ln -match '^"[^"]*","([^"]*)"') { $tn = $Matches[1] } else { $tn = '(unparsed)' }
-            if ($tn -notmatch '\\Microsoft\\') {
-                Write-Journal 'rogue-schtasks' '' ("task=$tn — action launches a claude session (split-brain class)")
+    # The query runs in a bounded child (#1639): a hung Schedule service used
+    # to hold the tick forever.
+    $r = Invoke-Bounded -FileName (Get-Process -Id $PID).Path -Encoded (Get-SeamCommand $GetSchTasks) -TimeoutSec $SchTasksTimeoutSec -Encoding $Utf8NoBom
+    if ($r.TimedOut) {
+        $nTimeouts++
+        Write-Journal 'timeout' '' ('schtasks: no answer after {0} s (limit -SchTasksTimeoutSec) - process tree {1} killed; the rogue-task detector was blind this tick' -f $SchTasksTimeoutSec, $r.ChildId)
+    } elseif ($r.ExitCode -ne 0) {
+        Write-Journal 'error' '' ("schtasks detector failed: the query exited " + $r.ExitCode + ": " + (Get-FirstErrorLine $r.ErrorText))
+    } else {
+        $csv = $r.Lines
+        foreach ($ln in $csv) {
+            if ($ln -notmatch 'claude') { continue }
+            if ($ln -match 'claude\.exe|claude"?\s+--print|--print\b.*claude|/continue|/coordinate') {
+                if ($ln -match '^"[^"]*","([^"]*)"') { $tn = $Matches[1] } else { $tn = '(unparsed)' }
+                if ($tn -notmatch '\\Microsoft\\') {
+                    Write-Journal 'rogue-schtasks' '' ("task=$tn — action launches a claude session (split-brain class)")
+                }
             }
         }
     }
 } catch {
     Write-Journal 'error' '' ("schtasks detector failed: " + $_.Exception.Message)
 }
+$swStep.Stop()
+$tTasks = $swStep.Elapsed.TotalSeconds
+
+# --- 6. the tick's duration ------------------------------------------------------
+# One line per tick that ran, the number a surveillance reads to see the organ
+# keep up with its own cadence (#1639). Invariant digits, never the locale's
+# comma. timeouts= counts the steps killed at their limit this tick.
+Write-Journal 'tick-duration' '' ('total_s={0} scan_s={1} catalog_s={2} split_brain_s={3} schtasks_s={4} timeouts={5}' -f (Get-Tenths $tickClock.Elapsed.TotalSeconds), (Get-Tenths $tScan), (Get-Tenths $tCatalog), (Get-Tenths $tSplit), (Get-Tenths $tTasks), $nTimeouts)
+
+# The marker goes first and the run mutex after it. Reversed, a tick that took
+# the mutex in between would read the closing tick's marker as a dead run; as
+# ordered, a tick dying between the two closes unreported - it had run all its
+# steps.
+try {
+    if ($markerWritten -and [System.IO.File]::Exists($runMarker)) { [System.IO.File]::Delete($runMarker) }
+} catch { Write-Journal 'error' '' ('run marker not removed, the next tick will report a recovery that did not happen: ' + $_.Exception.Message) }
+if ($runMutex -and $runOwned) { try { $runMutex.ReleaseMutex() } catch {} }
 
 exit 0

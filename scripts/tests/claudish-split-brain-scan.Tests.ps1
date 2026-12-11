@@ -47,6 +47,91 @@ BeforeAll {
         [pscustomobject]@{ Out = $out; Code = $LASTEXITCODE }
     }
 
+    # #1639 — the same call WITH a state file: what the scheduled hook
+    # (session-watch.ps1) runs. Unbounded unless a budget is given, so a pin
+    # decides for itself how many runs its corpus takes.
+    function Invoke-ScanState([string]$ProjectsRoot, [string]$StatePath, [long]$MaxBytesPerRun = 0, [long]$HistorySliceBytes = 0, [switch]$FullRescan, [string[]]$AliveRoles = @()) {
+        $extra = @{ StatePath = $StatePath }
+        if ($MaxBytesPerRun -gt 0) { $extra['MaxBytesPerRun'] = $MaxBytesPerRun }
+        if ($HistorySliceBytes -gt 0) { $extra['HistorySliceBytes'] = $HistorySliceBytes }
+        $out = & $script:ScanPath -ProjectsRoot $ProjectsRoot -AliveRoles $AliveRoles @extra -FullRescan:$FullRescan 2>&1 | Out-String
+        [pscustomobject]@{ Out = $out; Code = $LASTEXITCODE }
+    }
+
+    # The scan's own one-line account of its reading ("  roster scan: …"),
+    # and one integer field of it ("read 731 bytes" -> 731; -1 when absent).
+    function Get-ScanLine([string]$text, [string]$prefix) {
+        $l = @(($text -split "`r?`n") | Where-Object { $_.StartsWith($prefix) } | Select-Object -First 1)
+        if ($l.Count -eq 0) { return '' }
+        return $l[0]
+    }
+    function Get-ScanField([string]$line, [string]$name) {
+        if ($line -match ('(?<![\w])' + [regex]::Escape($name) + '\s+(\d+)')) { return [long]$Matches[1] }
+        return [long]-1
+    }
+
+    # The SESSION-ROSTER section without its "roster scan:" line (which
+    # names the mode), the scan clock masked and the lines sorted (a
+    # verdict's rank among its equals is not a fact): what an incremental
+    # run and a forced full scan must print identically.
+    function Get-RosterSection([string]$text) {
+        $keep = @()
+        $inside = $false
+        foreach ($l in ($text -split "`r?`n")) {
+            if ($l -match '=== SESSION-ROSTER') { $inside = $true; continue }
+            if ($l -match '=== VERDICT') { break }
+            if ($inside -and ($l -notmatch '^\s*roster scan:')) { $keep += (($l.TrimEnd() -replace 'roster clock .*$', 'roster clock <clock>')) }
+        }
+        return ((@($keep | Sort-Object)) -join "`n")
+    }
+
+    # A transcript written byte-exact: UTF-8 without BOM, LF only, every
+    # line terminated, mtime $ageDays back (old: the live-session section
+    # stays quiet and the roster alone drives the exit code).
+    function Write-LfFile([string]$path, [string[]]$lines, [int]$ageDays = 5, [switch]$NoFinalLf) {
+        $text = ($lines -join "`n")
+        if (-not $NoFinalLf) { $text += "`n" }
+        [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false)))
+        [System.IO.File]::SetLastWriteTimeUtc($path, [datetime]::UtcNow.AddDays(-$ageDays))
+    }
+
+    # Append bytes to a transcript, every line terminated: the shape a live
+    # session leaves between two runs.
+    function Add-CronLines([string]$path, [string[]]$lines, [int]$ageDays = 4) {
+        [System.IO.File]::AppendAllText($path, (($lines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+        [System.IO.File]::SetLastWriteTimeUtc($path, [datetime]::UtcNow.AddDays(-$ageDays))
+    }
+
+    # A transcript line carrying NO cron trace and none of its markers.
+    function New-PadLine([int]$n) {
+        '{"type":"user","message":{"role":"user","content":"padding line ' + $n + ' with no cron trace in it, long enough to give the roster bytes to walk past"},"timestamp":"2026-12-01T10:00:' + ('{0:00}' -f ($n % 60)) + '.000Z"}'
+    }
+
+    # The two real lines of one arming, dated on the scan's own clock. The
+    # result line says "recurring":true, so no one-shot retirement touches it.
+    # A prose prompt with no "lane <token>" in it: its root is its first
+    # three words ("sweep the pool"), which the pins below match on.
+    function New-RosterLines([datetime]$ts, [string]$callId, [string]$cronId, [string]$cron = '17 */4', [string]$prompt = 'Sweep the pool myia-po-2026:claudish (cron).') {
+        New-CronArmingLines ($ts.ToString("yyyy-MM-ddTHH:mm:ss") + 'Z') $callId $cronId $cron $prompt
+    }
+
+    # $lines padded, inside the text of their LAST line (a pad line), to a
+    # transcript of EXACTLY $bytes bytes — the same length as another file.
+    function Get-SizedLines([string[]]$lines, [long]$bytes) {
+        $base = (($lines -join "`n") + "`n").Length
+        $need = [int]($bytes - $base)
+        if ($need -lt 0) { throw ('fixture: content is ' + $base + ' bytes, longer than the ' + $bytes + ' asked') }
+        $last = $lines[$lines.Count - 1]
+        $lines[$lines.Count - 1] = $last.Replace('with no cron trace', (('x' * $need) + 'with no cron trace'))
+        return $lines
+    }
+
+    # The name of the state file's run lock, as the scanner derives it.
+    function Get-StateLockId([string]$statePath) {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try { return (([System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($statePath.ToUpperInvariant())))) -replace '-', '').Substring(0, 16) } finally { $sha.Dispose() }
+    }
+
     # An ISO instant read as the instant it names, Kind preserved (a bare
     # [datetime] cast would hand back the LOCAL reading of a "...Z" string).
     function New-Utc([string]$iso) {
@@ -1342,6 +1427,385 @@ Describe 'split-brain-scan' {
             $r.Out | Should -Match 'WARN SESSION-ROSTER INTRA-DIR: prompt-root lane myia-po-2025:coursia armed as 2 distinct cron ids'
             $r.Out | Should -Match 'cccccc33'
             $r.Out | Should -Match 'dddddd44'
+        }
+    }
+
+    Context 'INCREMENTAL CRON ROSTER (#1639)' {
+        # The roster keeps a per-file state and reads, per run, only what is
+        # new. Every pin here is a way that promise can break silently: a
+        # tail not read, a file believed unchanged, an open line taken for a
+        # record, a backlog mistaken for a clean roster, a state that is not
+        # the full scan's equal. Fixtures are byte-exact (Write-LfFile) so
+        # "read N bytes" is an exact claim, and every state file lives in the
+        # test's own temp root: the suite never touches the real one.
+
+        It 'reads only the appended tail of a grown transcript: the bytes read are the bytes appended, and both armings are rostered' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-a') -Force | Out-Null
+            $p = Join-Path $root 'ws-a\sess-1.jsonl'
+            $state = Join-Path (Split-Path -Parent $root) 'state.json'
+            Write-LfFile $p (@(New-PadLine 1; New-PadLine 2) + (New-RosterLines ([datetime]::UtcNow.AddHours(-5)) 'call_aaaaaaaa' 'aaaaaaaa') + @(New-PadLine 3))
+            $len1 = (Get-Item -LiteralPath $p).Length
+
+            $r1 = Invoke-ScanState $root $state
+            $l1 = Get-ScanLine $r1.Out '  roster scan:'
+            $l1 | Should -Match 'roster scan: incremental \| files 1 \(new 1, grown 0, unchanged 0, reset 0, gone 0\)'
+            (Get-ScanField $l1 'read') | Should -Be $len1
+            $l1 | Should -Match '\| backlog 0 file\(s\), 0 bytes \|'
+            $r1.Out | Should -Match 'roster: 1 distinct armings \| 1 workspace dirs \| 1 prompt roots'
+            $r1.Code | Should -Be 0
+
+            # a live session appends
+            Add-CronLines $p (@(New-PadLine 4) + (New-RosterLines ([datetime]::UtcNow.AddHours(-2)) 'call_bbbbbbbb' 'bbbbbbbb' '23 */6' 'Harvest the pool beta:two (cron).'))
+            $len2 = (Get-Item -LiteralPath $p).Length
+            $r2 = Invoke-ScanState $root $state
+            $l2 = Get-ScanLine $r2.Out '  roster scan:'
+            $l2 | Should -Match 'roster scan: incremental \| files 1 \(new 0, grown 1, unchanged 0, reset 0, gone 0\)'
+            (Get-ScanField $l2 'read') | Should -Be ($len2 - $len1)
+            $r2.Out | Should -Match 'roster: 2 distinct armings \| 1 workspace dirs \| 2 prompt roots'
+            $r2.Code | Should -Be 0
+        }
+
+        It 'reads NOTHING from an unchanged transcript and still answers STALE from the remembered arming' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-a') -Force | Out-Null
+            $p = Join-Path $root 'ws-a\sess-1.jsonl'
+            $state = Join-Path (Split-Path -Parent $root) 'state.json'
+            # five minutes past twenty days: "20 days ago" at {2:N0}
+            $t = [datetime]::UtcNow.AddDays(-20).AddMinutes(-5)
+            Write-LfFile $p (@(New-PadLine 1) + (New-RosterLines $t 'call_aaaaaaaa' 'aaaaaaaa' '17 */4' '/executor myia-po-2026:claudish daily sweep'))
+            $stale = 'INFO SESSION-ROSTER STALE: prompt-root /executor declared alive \(-AliveRoles\) but last arming .*\(20 days ago, threshold 14 days\)'
+
+            $r1 = Invoke-ScanState $root $state -AliveRoles '/executor'
+            $r1.Out | Should -Match $stale
+            $r1.Code | Should -Be 0
+
+            # three more runs: the arming crosses the state file each time.
+            # A remembered instant must come back as the instant it was —
+            # pwsh 7's ConvertFrom-Json hands an ISO string back as a
+            # DateTime whose [string] form has lost its kind, and the
+            # arming drifted an hour per import before the state carried
+            # ticks (measured 2026-12-11)
+            $r2 = $null
+            foreach ($k in 1..3) {
+                $r2 = Invoke-ScanState $root $state -AliveRoles '/executor'
+                $l = Get-ScanLine $r2.Out '  roster scan:'
+                $l | Should -Match 'files 1 \(new 0, grown 0, unchanged 1, reset 0, gone 0\)'
+                (Get-ScanField $l 'read') | Should -Be 0
+                $r2.Out | Should -Match (([regex]::Escape('/executor')) + '\s+1\s+1 ' + ([regex]::Escape($t.ToString('yyyy-MM-ddTHH:mm'))))
+            }
+            $r2.Out | Should -Match $stale
+            $r2.Out | Should -Match 'roster: 1 distinct armings \| 1 workspace dirs \| 1 prompt roots'
+            $r2.Code | Should -Be 0
+        }
+
+        It 'reads a SHRUNK transcript, then an OLDER file of exactly the same length, in full again (reset) - and the roster forgets what the replaced file held' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-a') -Force | Out-Null
+            $p = Join-Path $root 'ws-a\sess-1.jsonl'
+            $state = Join-Path (Split-Path -Parent $root) 'state.json'
+            $now = [datetime]::UtcNow
+
+            # 1. the file holds arming A and a long tail of plain lines
+            Write-LfFile $p (@(1..8 | ForEach-Object { New-PadLine $_ }) + (New-RosterLines ($now.AddHours(-3)) 'call_aaaaaaaa' 'aaaaaaaa')) -ageDays 6
+            $lenA = (Get-Item -LiteralPath $p).Length
+            $r1 = Invoke-ScanState $root $state
+            $r1.Out | Should -Match 'roster: 1 distinct armings \| 1 workspace dirs \| 1 prompt roots'
+            $r1.Out | Should -Match 'sweep the pool'
+
+            # 2. SHRANK (cut back), newer mtime, no arming left
+            Write-LfFile $p @(1..5 | ForEach-Object { New-PadLine (10 + $_) }) -ageDays 5
+            $lenS = (Get-Item -LiteralPath $p).Length
+            ($lenS -lt $lenA) | Should -Be $true
+            $r2 = Invoke-ScanState $root $state
+            $l2 = Get-ScanLine $r2.Out '  roster scan:'
+            $l2 | Should -Match 'files 1 \(new 0, grown 0, unchanged 0, reset 1, gone 0\)'
+            (Get-ScanField $l2 'read') | Should -Be $lenS
+            $r2.Out | Should -Match '\(no cron armings found in any transcript\)'
+            $r2.Out | Should -Match 'roster: 0 distinct armings'
+            $r2.Out | Should -Not -Match 'sweep the pool'
+
+            # 3. an OLDER file of EXACTLY that length takes its place, holding arming B
+            $linesB = (New-RosterLines ($now.AddHours(-2)) 'call_bbbbbbbb' 'bbbbbbbb' '23 */6' 'Harvest the pool beta:two (cron).') + @(New-PadLine 22)
+            Write-LfFile $p (Get-SizedLines $linesB $lenS) -ageDays 9
+            ((Get-Item -LiteralPath $p).Length) | Should -Be $lenS
+            $r3 = Invoke-ScanState $root $state
+            $l3 = Get-ScanLine $r3.Out '  roster scan:'
+            $l3 | Should -Match 'files 1 \(new 0, grown 0, unchanged 0, reset 1, gone 0\)'
+            (Get-ScanField $l3 'read') | Should -Be $lenS
+            $r3.Out | Should -Match 'harvest the pool'
+            $r3.Out | Should -Not -Match 'sweep the pool'
+            $r3.Out | Should -Match 'roster: 1 distinct armings \| 1 workspace dirs \| 1 prompt roots'
+            $r3.Code | Should -Be 0
+        }
+
+        It 'catches up over several budgeted runs: each one but the last exits 2 with CATCHING UP, the last answers the whole roster, equal to a forced full scan' {
+            $root = New-ScanRoot
+            $state = Join-Path (Split-Path -Parent $root) 'state.json'
+            New-Item -ItemType Directory (Join-Path $root 'ws-a'), (Join-Path $root 'ws-b'), (Join-Path $root 'ws-c') -Force | Out-Null
+            $pa = Join-Path $root 'ws-a\sess-a.jsonl'
+            $pb = Join-Path $root 'ws-b\sess-b.jsonl'
+            $pc = Join-Path $root 'ws-c\sess-c.jsonl'
+            $now = [datetime]::UtcNow
+            $pads = @(1..12 | ForEach-Object { New-PadLine $_ })
+            # ws-b is written FIRST (the oldest mtime: read last) and its
+            # arming sits at the START of its history: no run reaches it
+            # before the catch-up is nearly over
+            Write-LfFile $pb ((New-RosterLines ($now.AddHours(-5)) 'call_bbbbbbbb' 'bbbbbbbb' '23 */6' 'Harvest the pool beta:two (cron).') + $pads) -ageDays 6
+            Write-LfFile $pa (@($pads[0..5]) + (New-RosterLines ($now.AddHours(-7)) 'call_aaaaaaaa' 'aaaaaaaa') + (New-RosterLines ($now.AddHours(-6)) 'call_aaaaaaab' 'aaaaaaab') + @($pads[6..11])) -ageDays 6
+            Write-LfFile $pc (@($pads[0..3]) + (New-RosterLines ($now.AddHours(-4)) 'call_cccccccc' 'cccccccc' '5 */2' 'Watch the pool gamma:three (cron).') + @($pads[4..11])) -ageDays 6
+
+            $runs = @()
+            $appended = $false
+            for ($i = 0; $i -lt 80; $i++) {
+                $r = Invoke-ScanState $root $state -MaxBytesPerRun 1400 -HistorySliceBytes 300 -AliveRoles 'harvest the pool'
+                $runs += $r
+                if ($r.Out -notmatch 'CATCHING UP') { break }
+                # a live session appends WHILE the catch-up is under way
+                if (-not $appended -and $i -ge 1) {
+                    Add-CronLines $pc (@(New-PadLine 99) + (New-RosterLines ($now.AddHours(-1)) 'call_cccccccd' 'cccccccd' '9 */3' 'Watch the pool gamma:three (cron).')) -ageDays 5
+                    $appended = $true
+                }
+            }
+            $runs.Count | Should -BeGreaterOrEqual 3
+            foreach ($r in ($runs[0..($runs.Count - 2)])) {
+                $r.Code | Should -Be 2
+                $r.Out | Should -Match 'INCOMPLETE SOURCE\s+transcripts, cron roster \(catching up: \d+ file\(s\) not fully scanned, [\d.]+ MiB left\)'
+            }
+            # a partial roster never says "no arming found": STALE withholds
+            # its verdict while bytes are still unread
+            $runs[0].Out | Should -Match 'INFO SESSION-ROSTER STALE: prompt-root harvest the pool declared alive \(-AliveRoles\): no CronCreate arming found in the transcripts read so far - NOT CONCLUSIVE, the roster is catching up \(\d+ file\(s\) not fully scanned\)'
+
+            $last = $runs[$runs.Count - 1]
+            $last.Code | Should -Be 1    # INTRA-DIR: two ids, one root, one dir
+            $last.Out | Should -Match 'WARN SESSION-ROSTER INTRA-DIR: prompt-root sweep the pool armed as 2 distinct cron ids in ONE workspace dir within 48h: ws-a: aaaaaaab \(17 \*/4, last [^)]+\); aaaaaaaa \(17 \*/4'
+            $last.Out | Should -Not -Match 'CATCHING UP'
+            $last.Out | Should -Not -Match 'SESSION-ROSTER STALE'
+            (Get-ScanLine $last.Out '  roster scan:') | Should -Match '\| backlog 0 file\(s\), 0 bytes \|'
+            $last.Out | Should -Match 'roster: 4 distinct armings \| 3 workspace dirs \| 3 prompt roots \(stale threshold 14 days, alive roles declared: 1\)'
+
+            # the reference side: everything read in ONE unbounded run
+            $full = Invoke-ScanState $root $state -FullRescan -AliveRoles 'harvest the pool'
+            (Get-ScanLine $full.Out '  roster scan:') | Should -Match 'roster scan: forced full scan \(state rebuilt\) \| files 3 \(new 3, grown 0, unchanged 0, reset 0, gone 0\)'
+            $full.Code | Should -Be 1
+            (Get-RosterSection $full.Out) | Should -Be (Get-RosterSection $last.Out)
+        }
+
+        It 'still completes when the per-run budget is SMALLER than one history slice (no stall), with the full scan for its equal' {
+            $root = New-ScanRoot
+            $state = Join-Path (Split-Path -Parent $root) 'state.json'
+            New-Item -ItemType Directory (Join-Path $root 'ws-a') -Force | Out-Null
+            $p = Join-Path $root 'ws-a\sess-a.jsonl'
+            $now = [datetime]::UtcNow
+            Write-LfFile $p (@(1..8 | ForEach-Object { New-PadLine $_ }) + (New-RosterLines ($now.AddHours(-3)) 'call_aaaaaaaa' 'aaaaaaaa') + @(9..16 | ForEach-Object { New-PadLine $_ }))
+
+            $last = $null
+            for ($i = 0; $i -lt 60; $i++) {
+                $last = Invoke-ScanState $root $state -MaxBytesPerRun 100 -HistorySliceBytes 300
+                if ($last.Out -notmatch 'CATCHING UP') { break }
+            }
+            ($i + 1) | Should -BeLessThan 60
+            $last.Code | Should -Be 0
+            $last.Out | Should -Match 'roster: 1 distinct armings \| 1 workspace dirs \| 1 prompt roots'
+            $full = Invoke-ScanState $root $state -FullRescan
+            (Get-RosterSection $full.Out) | Should -Be (Get-RosterSection $last.Out)
+        }
+
+        It 'never reads an unterminated last line: it is no backlog and no "grown", and it is read once its line feed arrives' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-a') -Force | Out-Null
+            $p = Join-Path $root 'ws-a\sess-1.jsonl'
+            $state = Join-Path (Split-Path -Parent $root) 'state.json'
+            $now = [datetime]::UtcNow
+            $done = New-RosterLines ($now.AddHours(-3)) 'call_aaaaaaaa' 'aaaaaaaa'
+            $b = New-RosterLines ($now.AddHours(-2)) 'call_bbbbbbbb' 'bbbbbbbb' '23 */6' 'Harvest the pool beta:two (cron).'
+            $open = $b[0]    # the assistant line, still being written: no line feed yet
+            Write-LfFile $p (@(New-PadLine 1) + $done + @($open)) -NoFinalLf
+
+            $r1 = Invoke-ScanState $root $state
+            (Get-ScanLine $r1.Out '  roster scan:') | Should -Match '\| backlog 0 file\(s\), 0 bytes \|'
+            $r1.Out | Should -Match 'roster: 1 distinct armings \| 1 workspace dirs \| 1 prompt roots'
+            $r1.Out | Should -Not -Match 'harvest the pool'
+            $r1.Code | Should -Be 0
+
+            # nothing appended: the open line is not a backlog, and the open
+            # bytes are not read again
+            $r2 = Invoke-ScanState $root $state
+            (Get-ScanLine $r2.Out '  roster scan:') | Should -Match 'files 1 \(new 0, grown 0, unchanged 1, reset 0, gone 0\).*\| read 0 bytes.*\| backlog 0 file\(s\), 0 bytes \|'
+            $r2.Out | Should -Not -Match 'harvest the pool'
+            $r2.Code | Should -Be 0
+
+            # the line feed arrives
+            Add-CronLines $p @()
+            $r3 = Invoke-ScanState $root $state
+            $l3 = Get-ScanLine $r3.Out '  roster scan:'
+            $l3 | Should -Match 'files 1 \(new 0, grown 1, unchanged 0, reset 0, gone 0\)'
+            (Get-ScanField $l3 'read') | Should -Be ($open.Length + 1)
+            $r3.Out | Should -Match 'roster: 2 distinct armings \| 1 workspace dirs \| 2 prompt roots'
+            $r3.Code | Should -Be 0
+        }
+
+        It 'forgets a deleted transcript (gone 1) and its armings with it; the state keeps a fingerprint of each prompt, never its text' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-a') -Force | Out-Null
+            $p1 = Join-Path $root 'ws-a\sess-1.jsonl'
+            $p2 = Join-Path $root 'ws-a\sess-2.jsonl'
+            $state = Join-Path (Split-Path -Parent $root) 'state.json'
+            $now = [datetime]::UtcNow
+            $promptA = 'Sweep the pool myia-po-2026:claudish (cron).'
+            $promptB = 'Harvest the pool beta:two (cron).'
+            Write-LfFile $p1 (@(New-PadLine 1) + (New-RosterLines ($now.AddHours(-3)) 'call_aaaaaaaa' 'aaaaaaaa' '17 */4' $promptA))
+            Write-LfFile $p2 (@(New-PadLine 1) + (New-RosterLines ($now.AddHours(-3)) 'call_bbbbbbbb' 'bbbbbbbb' '23 */6' $promptB))
+            $null = Invoke-ScanState $root $state
+
+            Remove-Item -LiteralPath $p2
+            $r2 = Invoke-ScanState $root $state
+            (Get-ScanLine $r2.Out '  roster scan:') | Should -Match 'files 1 \(new 0, grown 0, unchanged 1, reset 0, gone 1\)'
+            $r2.Out | Should -Match 'roster: 1 distinct armings \| 1 workspace dirs \| 1 prompt roots'
+            $r2.Out | Should -Match 'sweep the pool'
+            $r2.Out | Should -Not -Match 'harvest the pool'
+
+            $saved = [System.IO.File]::ReadAllText($state)
+            $o = ConvertFrom-Json -InputObject $saved
+            @($o.files.PSObject.Properties).Count | Should -Be 1
+            @($o.files.PSObject.Properties.Name)[0] | Should -Be $p1
+            # the prompt body is instruction text: it never enters the state
+            $saved | Should -Not -Match ([regex]::Escape('myia-po-2026:claudish'))
+            $saved | Should -Not -Match ([regex]::Escape('beta:two'))
+            Invoke-Expression (Get-ScanFunction 'Get-PromptFp')
+            $saved | Should -Match ('"' + (Get-PromptFp $promptA) + '"')
+        }
+
+        It 'finds the cron traces whatever the key case ("CRON", "TOOLUSERESULT":{"ID"), binds the id and counts INTRA-DIR' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-a') -Force | Out-Null
+            $p = Join-Path $root 'ws-a\sess-1.jsonl'
+            $state = Join-Path (Split-Path -Parent $root) 'state.json'
+            $now = [datetime]::UtcNow
+            $lower = New-RosterLines ($now.AddHours(-4)) 'call_aaaaaaaa' 'aaaaaaaa'
+            $upper = @(New-RosterLines ($now.AddHours(-3)) 'call_bbbbbbbb' 'bbbbbbbb' | ForEach-Object { $_.Replace('"cron":"', '"CRON":"').Replace('"toolUseResult":{"id":"', '"TOOLUSERESULT":{"ID":"') })
+            Write-LfFile $p (@(New-PadLine 1) + $lower + $upper)
+
+            $r = Invoke-ScanState $root $state
+            $r.Out | Should -Match 'roster: 1 distinct armings \| 1 workspace dirs \| 1 prompt roots'
+            $r.Out | Should -Match 'WARN SESSION-ROSTER INTRA-DIR: prompt-root sweep the pool armed as 2 distinct cron ids in ONE workspace dir within 48h: ws-a: bbbbbbbb \(17 \*/4, last [^)]+\); aaaaaaaa \(17 \*/4'
+            $r.Code | Should -Be 1
+        }
+
+        It 'keeps reading the other transcripts when one cannot be opened, and never calls that a clean roster (exit 2)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-a') -Force | Out-Null
+            $p1 = Join-Path $root 'ws-a\sess-1.jsonl'
+            $p2 = Join-Path $root 'ws-a\sess-2.jsonl'
+            $state = Join-Path (Split-Path -Parent $root) 'state.json'
+            $now = [datetime]::UtcNow
+            Write-LfFile $p1 (@(New-PadLine 1) + (New-RosterLines ($now.AddHours(-3)) 'call_aaaaaaaa' 'aaaaaaaa'))
+            Write-LfFile $p2 (@(New-PadLine 1) + (New-RosterLines ($now.AddHours(-3)) 'call_bbbbbbbb' 'bbbbbbbb' '23 */6' 'Harvest the pool beta:two (cron).'))
+            $held = [System.IO.File]::Open($p2, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
+            try {
+                $r = Invoke-ScanState $root $state
+                $r.Out | Should -Match 'roster: 1 transcript\(s\) could not be read \(first: '
+                $r.Out | Should -Match 'INCOMPLETE SOURCE\s+transcripts, cron roster: 1 file\(s\) could not be read \(first: '
+                $r.Out | Should -Match 'roster: 1 distinct armings \| 1 workspace dirs \| 1 prompt roots'
+                $r.Out | Should -Match 'sweep the pool'
+                $r.Code | Should -Be 2
+            } finally { $held.Dispose() }
+            $r2 = Invoke-ScanState $root $state
+            $r2.Out | Should -Match 'roster: 2 distinct armings \| 1 workspace dirs \| 2 prompt roots'
+            $r2.Code | Should -Be 0
+        }
+
+        It 'reads NOTHING and exits 2 while another process holds the state file; works again once it is released' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-a') -Force | Out-Null
+            $p = Join-Path $root 'ws-a\sess-1.jsonl'
+            $state = Join-Path (Split-Path -Parent $root) 'state.json'
+            Write-LfFile $p (@(New-PadLine 1) + (New-RosterLines ([datetime]::UtcNow.AddHours(-3)) 'call_aaaaaaaa' 'aaaaaaaa'))
+            $null = Invoke-ScanState $root $state
+            $before = [System.IO.File]::ReadAllText($state)
+
+            # a second PROCESS takes the run lock and keeps it until told
+            $held = $state + '.held'
+            $release = $state + '.release'
+            $child = (@{ held = $held; release = $release; name = ('Local\ClaudishSplitBrainScan-' + (Get-StateLockId $state)) } | ConvertTo-Json -Compress)
+            $childText = '$c = ConvertFrom-Json -InputObject ([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String(''' + [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($child)) + '''))); $m = New-Object System.Threading.Mutex($false, $c.name); $null = $m.WaitOne(10000); [System.IO.File]::WriteAllText($c.held, ''held''); $limit = [datetime]::UtcNow.AddSeconds(60); while (-not [System.IO.File]::Exists($c.release) -and [datetime]::UtcNow -lt $limit) { Start-Sleep -Milliseconds 50 }; try { $m.ReleaseMutex() } catch {}; $m.Dispose()'
+            $proc = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile', '-EncodedCommand', ([Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($childText))) -WindowStyle Hidden -PassThru
+            $limit = [datetime]::UtcNow.AddSeconds(30)
+            while (-not (Test-Path -LiteralPath $held) -and [datetime]::UtcNow -lt $limit) { Start-Sleep -Milliseconds 50 }
+            try {
+                (Test-Path -LiteralPath $held) | Should -Be $true
+                $r = Invoke-ScanState $root $state
+                $r.Code | Should -Be 2
+                $r.Out | Should -Match '\(skipped . another scan holds the state file; flagged INCOMPLETE below\)'
+                $r.Out | Should -Match 'INCOMPLETE SOURCE\s+transcripts, cron roster \(another scan holds the state file'
+                # a roster that did not read must not print "no arming found"
+                $r.Out | Should -Match 'roster: NOT READ this run \(another scan holds the state file\)'
+                $r.Out | Should -Not -Match 'no cron armings found'
+                $r.Out | Should -Not -Match 'distinct armings'
+                [System.IO.File]::ReadAllText($state) | Should -Be $before
+            } finally {
+                [System.IO.File]::WriteAllText($release, 'go')
+                $null = $proc.WaitForExit(15000)
+            }
+            $r3 = Invoke-ScanState $root $state
+            $r3.Out | Should -Match 'roster: 1 distinct armings \| 1 workspace dirs \| 1 prompt roots'
+            $r3.Code | Should -Be 0
+        }
+
+        It 'stops on either limit of the run budget - bytes read, or wall clock (lifted Test-RosterBudget)' {
+            Invoke-Expression (Get-ScanFunction 'Test-RosterBudget')
+            $script:rosterLeft = [long]10; $script:rosterDeadline = [datetime]::MaxValue
+            (Test-RosterBudget) | Should -Be $false
+            $script:rosterLeft = [long]0
+            (Test-RosterBudget) | Should -Be $true
+            $script:rosterLeft = [long]10; $script:rosterDeadline = [datetime]::UtcNow.AddSeconds(-1)
+            (Test-RosterBudget) | Should -Be $true
+        }
+
+        It 'rebuilds from zero when the state file is unreadable and says so; without a state file the scan is stateless and writes nothing' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-a') -Force | Out-Null
+            $p = Join-Path $root 'ws-a\sess-1.jsonl'
+            $state = Join-Path (Split-Path -Parent $root) 'state.json'
+            Write-LfFile $p (@(New-PadLine 1) + (New-RosterLines ([datetime]::UtcNow.AddHours(-3)) 'call_aaaaaaaa' 'aaaaaaaa'))
+            [System.IO.File]::WriteAllText($state, '{this is not json')
+
+            $r = Invoke-ScanState $root $state
+            $r.Out | Should -Match 'roster state: state file unreadable: rebuilt from zero'
+            (Get-ScanLine $r.Out '  roster scan:') | Should -Match 'files 1 \(new 1, grown 0, unchanged 0, reset 0, gone 0\)'
+            $r.Out | Should -Match 'roster: 1 distinct armings \| 1 workspace dirs \| 1 prompt roots'
+            $r.Code | Should -Be 0
+            $null = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($state))    # replaced by a valid state
+
+            # the call without -StatePath (every other pin of this suite):
+            # everything read, nothing written
+            $plain = Invoke-Scan $root
+            (Get-ScanLine $plain.Out '  roster scan:') | Should -Match 'roster scan: stateless full scan \| files 1 \(new 1, grown 0, unchanged 0, reset 0, gone 0\).*\| state none$'
+            $plain.Out | Should -Match 'roster: 1 distinct armings \| 1 workspace dirs \| 1 prompt roots'
+            $plain.Code | Should -Be 0
+        }
+
+        It 'ignores a state file that belongs to another ProjectsRoot and leaves it byte-identical' {
+            $rootA = New-ScanRoot
+            $rootB = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $rootA 'ws-a'), (Join-Path $rootB 'ws-b') -Force | Out-Null
+            $now = [datetime]::UtcNow
+            Write-LfFile (Join-Path $rootA 'ws-a\sess-1.jsonl') (@(New-PadLine 1) + (New-RosterLines ($now.AddHours(-3)) 'call_aaaaaaaa' 'aaaaaaaa'))
+            Write-LfFile (Join-Path $rootB 'ws-b\sess-9.jsonl') (@(New-PadLine 1) + (New-RosterLines ($now.AddHours(-3)) 'call_bbbbbbbb' 'bbbbbbbb' '23 */6' 'Harvest the pool beta:two (cron).'))
+            $state = Join-Path (Split-Path -Parent $rootA) 'shared-state.json'
+            $null = Invoke-ScanState $rootA $state
+            $before = [System.IO.File]::ReadAllText($state)
+
+            $b = Invoke-ScanState $rootB $state
+            $b.Out | Should -Match 'roster state: state file belongs to another ProjectsRoot: ignored and left untouched'
+            (Get-ScanLine $b.Out '  roster scan:') | Should -Match 'roster scan: stateless full scan \| files 1 \(new 1, grown 0, unchanged 0, reset 0, gone 0\).*\| state none$'
+            $b.Out | Should -Match 'harvest the pool'
+            $b.Code | Should -Be 0
+            [System.IO.File]::ReadAllText($state) | Should -Be $before
+
+            # and root A still finds its own state there
+            $a2 = Invoke-ScanState $rootA $state
+            (Get-ScanLine $a2.Out '  roster scan:') | Should -Match 'roster scan: incremental \| files 1 \(new 0, grown 0, unchanged 1, reset 0, gone 0\)'
         }
     }
 }
