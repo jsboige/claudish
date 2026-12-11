@@ -345,6 +345,32 @@ const CONNECT_RETRIES = 1;
 const CONNECT_RETRY_DELAY_MS = 250;
 
 /**
+ * #1649 — the status of the answer a relay returns when ITS client left while
+ * the forward waited for the hub's headers. Nobody reads it (the socket is
+ * gone); it exists so the route sees a non-null Response and does NOT fall
+ * through to the local pipeline, which would pay an upstream for a client who
+ * is no longer there. 499 is the conventional "client closed request" code; the
+ * body names no quota and no rate limit, so no failover classifier can match it.
+ */
+export const RELAY_CLIENT_GONE_STATUS = 499;
+
+/** #1649 — the countable marker of a forward cancelled by its client's departure. */
+export const RELAY_CLIENT_GONE_MARKER = "forward cancelled — client gone";
+
+function relayClientGoneResponse(): Response {
+  return new Response(
+    JSON.stringify({
+      type: "error",
+      error: {
+        type: "api_error",
+        message: "client closed the request before the hub answered (#1649)",
+      },
+    }),
+    { status: RELAY_CLIENT_GONE_STATUS, headers: { "Content-Type": "application/json" } }
+  );
+}
+
+/**
  * Read the JSON request body, inflating a gzipped body if present.
  *
  * WAN external sidecars gzip the forwarded request body (Content-Encoding: gzip)
@@ -655,6 +681,8 @@ export function requestLoopedBack(c: Context): boolean {
 /**
  * Forward a request to the upstream hub. Returns the piped Response on success,
  * or `null` on a pre-stream failure (caller falls through to local handling).
+ * A client that left before the hub's headers arrived gets neither: the forward
+ * is cancelled and a 499 comes back, so the caller does not fall through (#1649).
  * Never throws.
  */
 export async function forwardToUpstream(
@@ -832,12 +860,40 @@ export async function forwardToUpstream(
   // leg aborts immediately and returns null, so the parser surfaces the
   // original death exactly as it does today.
   const headerDeadlineAt = Date.now() + headerTimeoutMs;
+  // #1649 — the CLIENT's departure, linked to every header leg. Without it a
+  // client that left while the hub queued its request kept the forward alive:
+  // the hub saw a live client, #1635 could not splice the waiter out of its
+  // FIFO, the waiter took a plan slot, and the answer was piped into a closed
+  // socket the moment its headers came back (hub `[resp] … client-cancel`
+  // under 1 s; 54-64 % of glm-5.4 answers per 10-min bucket on 11/12 02:00Z).
+  // The signal is the one @hono/node-server aborts when the response socket
+  // closes before anything was written — always true during this phase. On a
+  // runtime that never surfaces the departure (bun < 1.4, `/health`
+  // `clientGoneDetect`) it never fires, and every leg behaves as before.
+  // Linked to the header phase ONLY: the listener goes with the controller's
+  // registration in the finally, so a forward whose headers arrived is never
+  // aborted from here (its body departure is the passthrough's to handle).
+  const clientSignal: AbortSignal | undefined = c.req?.raw?.signal ?? undefined;
+  let lastWasClientGone = false;
   for (let attempt = 0; attempt <= CONNECT_RETRIES; attempt++) {
+    // Gone before this leg starts (on arrival, or during the #80 retry pause):
+    // no POST at all.
+    if (clientSignal?.aborted) {
+      lastWasClientGone = true;
+      lastErr ??= new Error("client gone before the forward");
+      lastHeaderElapsedMs = attempt === 0 ? 0 : Math.round(performance.now() - fetchStartedAt);
+      break;
+    }
     const headerController = new AbortController();
     const headerTimer = setTimeout(
       () => headerController.abort(),
       Math.max(0, headerDeadlineAt - Date.now())
     );
+    const onClientGone = () => {
+      (headerController as any)._relayClientGone = true;
+      headerController.abort();
+    };
+    clientSignal?.addEventListener("abort", onClientGone, { once: true });
     fetchStartedAt = performance.now();
     // Registered for the prober's flip-abort (see RelayState.headerWaiters) —
     // only while headers are pending; a controller whose headers arrived must
@@ -863,17 +919,21 @@ export async function forwardToUpstream(
       clearTimeout(headerTimer);
       lastErr = e;
       const errName = (e as { name?: unknown } | null)?.name;
-      lastWasFlipAbort = (headerController as any)._relayFlipAbort === true;
-      lastWasHeaderDeadline = errName === "AbortError" && !lastWasFlipAbort;
-      lastWasRuntimeTimeout = errName === "TimeoutError" && !lastWasFlipAbort;
+      // #1649 — a departed client outranks every other reading: whatever the
+      // fetch died of, nobody is left to serve, locally or by a retry.
+      lastWasClientGone = (headerController as any)._relayClientGone === true;
+      lastWasFlipAbort = !lastWasClientGone && (headerController as any)._relayFlipAbort === true;
+      lastWasHeaderDeadline = errName === "AbortError" && !lastWasFlipAbort && !lastWasClientGone;
+      lastWasRuntimeTimeout = errName === "TimeoutError" && !lastWasFlipAbort && !lastWasClientGone;
       lastHeaderElapsedMs =
-        lastWasRuntimeTimeout || lastWasHeaderDeadline
+        lastWasRuntimeTimeout || lastWasHeaderDeadline || lastWasClientGone
           ? Math.round(performance.now() - fetchStartedAt)
           : 0;
       // A slow upstream or a flipped hub: retrying either doubles the stall or
       // forwards to a hub we just declared dead. A runtime header timeout is the
-      // same nature (#1590) — it must not re-POST the request.
-      if (lastWasHeaderDeadline || lastWasRuntimeTimeout || lastWasFlipAbort) break;
+      // same nature (#1590) — it must not re-POST the request. Nor may a
+      // departed client's (#1649).
+      if (lastWasClientGone || lastWasHeaderDeadline || lastWasRuntimeTimeout || lastWasFlipAbort) break;
       if (attempt < CONNECT_RETRIES) {
         log(
           `[Relay] forward connect failed (${String(e).slice(0, 80)}) — retrying ${attempt + 1}/${CONNECT_RETRIES}`,
@@ -883,7 +943,19 @@ export async function forwardToUpstream(
       }
     } finally {
       state.headerWaiters.delete(headerController);
+      clientSignal?.removeEventListener("abort", onClientGone);
     }
+  }
+  if (lastErr !== null && lastWasClientGone) {
+    // #1649 — the fourth nature. Says nothing about the hub (no markFail), is
+    // not latency (no header-timeout label), and above all is NOT a
+    // fallthrough: the local pipeline would pay an upstream for nobody. The
+    // non-null answer is what keeps the route from falling through.
+    log(
+      `[Relay] ${RELAY_CLIENT_GONE_MARKER} during the hub's header wait after ${lastHeaderElapsedMs}ms — no local fallthrough, no markFail (#1649)`,
+      true
+    );
+    return relayClientGoneResponse();
   }
   if (lastErr !== null) {
     // Three outcomes of opposite natures land here, and only one of them
@@ -1163,6 +1235,11 @@ export async function forwardToUpstream(
       Math.max(0, headerDeadlineAt - Date.now())
     );
     (state.headerWaiters ??= new Set()).add(reforwardController);
+    // #1649 — same link as the initial legs: a client gone while the
+    // re-forward waits on headers must not keep a hub slot busy for nobody.
+    const onClientGone = () => reforwardController.abort();
+    if (clientSignal?.aborted) reforwardController.abort();
+    else clientSignal?.addEventListener("abort", onClientGone, { once: true });
     try {
       const reforwardInit: RequestInit & { timeout?: number | false } = {
         method: "POST",
@@ -1177,6 +1254,7 @@ export async function forwardToUpstream(
     } finally {
       clearTimeout(reforwardTimer);
       state.headerWaiters.delete(reforwardController);
+      clientSignal?.removeEventListener("abort", onClientGone);
     }
   }, String(model));
   // #229: the passthrough rebuilds its response headers from a fresh literal,
