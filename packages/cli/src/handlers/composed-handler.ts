@@ -2881,28 +2881,23 @@ export class ComposedHandler implements ModelHandler {
         // milliseconds) is not paying seconds of jitter per retry; at the
         // production base of 5s the cap is the original 1000ms — unchanged.
         Math.min(Math.floor(Math.random() * 1000), patientBackoffTimings.baseDelayMs * 0.2);
-      // #1646 — checked BEFORE the pause: a deadline already reached climbs no
-      // further rung (nothing is announced that will not be issued), and a
-      // pause that would end past it is shortened to end ON it — the bound's
-      // patience is kept, never exceeded by a sleep. A retry issued in time can
-      // still overrun it by its own queue wait (a pre-header deadline for that
-      // wait is a separate grain).
-      let pauseMs = backoffMs;
-      if (deadline) {
-        const remainingMs = deadline.atMs - performance.now();
-        if (remainingMs <= 0) {
-          deadline.cut = true;
-          break;
-        }
-        pauseMs = Math.min(backoffMs, remainingMs);
+      // #1646 — do not start a pause that would cross the deadline. A retry
+      // issued in time can still overrun it while queued or awaiting headers.
+      if (deadline && performance.now() + backoffMs > deadline.atMs) {
+        deadline.cut = true;
+        break;
       }
       log(
-        `[Overload] [${this.provider.displayName}] transient overload (HTTP) — patient retry ${attempt + 1}/${maxRetries} in ${(pauseMs / 1000).toFixed(1)}s`,
+        `[Overload] [${this.provider.displayName}] transient overload (HTTP) — patient retry ${attempt + 1}/${maxRetries} in ${(backoffMs / 1000).toFixed(1)}s`,
         true // forceConsole — operational event, must be visible without --debug
       );
-      await new Promise((r) => setTimeout(r, pauseMs));
+      await new Promise((r) => setTimeout(r, backoffMs));
       // #1209 (2/2) — left during the wait: the retry below is not issued.
       if (clientGone?.aborted) return null;
+      if (deadline && performance.now() >= deadline.atMs) {
+        deadline.cut = true;
+        break;
+      }
       if (deadline) deadline.issued++;
       try {
         const retryResp = await doFetch();
@@ -3009,8 +3004,8 @@ export function setPatientBackoffTimingsForTests(
  * never excludes a rung, so the wait may overrun the bound by at most the last
  * rung's jitter (1 s at the production base). `0` = no bound, the whole ladder.
  * Since #1646 this count is only the ladder's ceiling: the same bound is also
- * a wall-clock deadline (queue waits and retry durations count), which clamps
- * the last pause and stops the climb once reached.
+ * a wall-clock deadline (queue waits and retry durations count), which stops
+ * before a pause that would cross it and checks again after sleeping.
  *
  * Pure in the timings it is handed: the route pins call it with the
  * production values directly, without paying them.
