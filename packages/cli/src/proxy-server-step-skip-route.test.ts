@@ -57,7 +57,7 @@
  * Same harness contract as proxy-server-wall-surface-route.test.ts.
  */
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -410,7 +410,8 @@ beforeEach(() => {
         line.includes("[EndpointBudget]") || // #654
         line.includes("[ConcurrencyRefusal]") || // #679
         line.includes("[ExactCount]") || // #674
-        line.includes("[Health]") // v27 arrival marker
+        line.includes("[Health]") || // v27 arrival marker
+        line.includes("bounded patience exhausted —") // #1545/#1646 [Overload] exhaustion line
       ) {
         markerLog.push(line);
       }
@@ -430,7 +431,8 @@ beforeEach(() => {
         line.includes("[EndpointBudget]") || // #654
         line.includes("[ConcurrencyRefusal]") || // #679
         line.includes("[ExactCount]") || // #674
-        line.includes("[Health]") // v27 arrival marker
+        line.includes("[Health]") || // v27 arrival marker
+        line.includes("bounded patience exhausted —") // #1545/#1646 [Overload] exhaustion line
       ) {
         markerLog.push(line);
       }
@@ -2269,9 +2271,12 @@ describe("#679 — plan concurrency refusal skips, the usage wall stays a wall",
   // backoff: the ladder stops before any retry that would push the total past
   // the bound. When the bound removed a rung and the contention persisted, the
   // handler marks the request and the walk site no longer withholds the last
-  // rung — one paid attempt, the #598 bookkeeping. Every route pin here but
-  // K1545h runs the shrunk ladder {3 retries, 5 ms base}: nominal cumulative
-  // 5 / 15 / 35 ms, so a 15 ms bound keeps 2 retries and removes the third.
+  // rung — one paid attempt, the #598 bookkeeping. The route pins here but
+  // K1545h run a shrunk ladder of 3 retries. Since #1646 the bound is also a
+  // wall-clock deadline, so the pins that count retries (b, c, d, i) run a
+  // 50 ms base — nominal cumulative 50 / 150 / 350 ms, a 250 ms bound keeps 2
+  // retries and leaves room for jitter and elapsed time. The others
+  // keep the 5 ms base (5 / 15 / 35 ms).
   const PATIENCE_BOUND = "CLAUDISH_FAILOVER_1302_PATIENCE_MS";
 
   // (a) No bound — five forms, one outcome: the whole ladder, then the #1477
@@ -2319,20 +2324,20 @@ describe("#679 — plan concurrency refusal skips, the usage wall stays a wall",
     await spin();
     resetFailoverForTests({ CLAUDISH_FAILOVER_SONNET: "s0-ep@fake-s0" });
     setRoleNominalResolver((r) => (r === "sonnet" ? SONNET_NOMINAL : undefined));
-    process.env[PATIENCE_BOUND] = "15";
-    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    process.env[PATIENCE_BOUND] = "250";
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 50 });
     try {
       upstreamAnswer.nm = () => zai1302();
       const r = await postMessage({ session: "k1545b" });
       expect(r.status).toBe(200);
       expect(await responseText(r)).toContain("ok-from-s0");
-      expect(calls.nm).toBe(3); // 1 + 2 retries: 5 and 15 fit, 35 does not
+      expect(calls.nm).toBe(3); // 1 + 2 retries: 50 and 150 fit, 350 does not
       expect(calls.s0).toBe(1); // ONE paid attempt
       const line = markerLog.find((l) => l.includes("[Failover] WALK sonnet one-shot"));
       expect(line).toBeDefined();
       expect(line).toContain("HTTP 529 on nominal"); // the patience ran: annotated 529, never a 429
       // the line a 155000 deploy counts
-      expect(line).toContain("→ s0-ep@fake-s0 (step 0) (#1477 bounded patience 15ms exhausted)");
+      expect(line).toContain("→ s0-ep@fake-s0 (step 0) (#1477 bounded patience 250ms exhausted)");
       expect(markerLog.some((l) => l.includes("WALK sonnet withheld"))).toBe(false);
 
       // No failure state written (the walk's contract): the plan has a slot
@@ -2354,8 +2359,8 @@ describe("#679 — plan concurrency refusal skips, the usage wall stays a wall",
     await spin();
     resetFailoverForTests({ CLAUDISH_FAILOVER_SONNET: "s0-ep@fake-s0" });
     setRoleNominalResolver((r) => (r === "sonnet" ? SONNET_NOMINAL : undefined));
-    process.env[PATIENCE_BOUND] = "15";
-    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    process.env[PATIENCE_BOUND] = "250";
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 50 });
     try {
       let n = 0;
       upstreamAnswer.nm = () => (++n <= 2 ? zai1302() : okSse("recovered", "fake-nom"));
@@ -2378,8 +2383,8 @@ describe("#679 — plan concurrency refusal skips, the usage wall stays a wall",
   test("K1545d: bound set, the walk cannot run (past the budget / no servable step) — the annotated 529, never a 429", async () => {
     await spin();
     setRoleNominalResolver((r) => (r === "sonnet" ? SONNET_NOMINAL : undefined));
-    process.env[PATIENCE_BOUND] = "15";
-    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    process.env[PATIENCE_BOUND] = "250";
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 50 });
     try {
       // d1 — past the budget: the ladder was cut, the walk is still skipped.
       resetFailoverForTests({ CLAUDISH_FAILOVER_SONNET: "s0-ep@fake-s0" });
@@ -2499,7 +2504,7 @@ describe("#679 — plan concurrency refusal skips, the usage wall stays a wall",
   });
 
   // (h) The same shape end to end, time-scaled 1/10: a 6-rung ladder on a
-  // 500 ms base under a 15500 ms bound — 5 retries, the last at ~15.5 s — and
+  // 500 ms base under a 21000 ms bound — 5 retries, the last at ~15.5 s — and
   // the walk budget left at its DEFAULT. The walk runs after the bounded
   // patience and the last rung serves. (155 s of real waiting is not payable
   // in a unit test; the ratio to the budget is pinned by (g), the mechanism
@@ -2509,7 +2514,7 @@ describe("#679 — plan concurrency refusal skips, the usage wall stays a wall",
     resetFailoverForTests({ CLAUDISH_FAILOVER_SONNET: "s0-ep@fake-s0" });
     setRoleNominalResolver((r) => (r === "sonnet" ? SONNET_NOMINAL : undefined));
     delete process.env.CLAUDISH_FAILOVER_WALK_BUDGET_MS; // the default
-    process.env[PATIENCE_BOUND] = "15500";
+    process.env[PATIENCE_BOUND] = "21000";
     setPatientBackoffTimingsForTests({ maxRetries: 6, baseDelayMs: 500 });
     try {
       upstreamAnswer.nm = () => zai1302();
@@ -2525,7 +2530,7 @@ describe("#679 — plan concurrency refusal skips, the usage wall stays a wall",
       expect(waitedMs).toBeLessThan(20_000);
       const line = markerLog.find((l) => l.includes("WALK sonnet one-shot"));
       expect(line).toBeDefined();
-      expect(line).toContain("(#1477 bounded patience 15500ms exhausted)");
+      expect(line).toContain("(#1477 bounded patience 21000ms exhausted)");
       expect(markerLog.some((l) => l.includes("WALK sonnet skipped"))).toBe(false);
     } finally {
       delete process.env[PATIENCE_BOUND];
@@ -2541,8 +2546,8 @@ describe("#679 — plan concurrency refusal skips, the usage wall stays a wall",
     await spin();
     resetFailoverForTests({ CLAUDISH_FAILOVER_SONNET: "s0-ep@fake-s0" });
     setRoleNominalResolver((r) => (r === "sonnet" ? SONNET_NOMINAL : undefined));
-    process.env[PATIENCE_BOUND] = "35"; // 5 + 10 + 20: the full ladder's cumulative
-    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    process.env[PATIENCE_BOUND] = "700"; // allow full ladder plus jitter and elapsed time
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 50 });
     try {
       upstreamAnswer.nm = () => zai1302();
       const r = await postMessage({ session: "k1545i" });
@@ -2581,6 +2586,120 @@ describe("#679 — plan concurrency refusal skips, the usage wall stays a wall",
       expect(line).toContain("HTTP 529 on nominal");
       expect(line).toContain("(#1477 bounded patience 1ms exhausted)");
     } finally {
+      delete process.env[PATIENCE_BOUND];
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
+
+  // #1646 — the bound is a WALL-CLOCK deadline from the attempt's start, not a
+  // sum of nominal sleeps. Measured 11/12 on the hub: with 155000 the ladder's
+  // nominal pauses fit, but FIFO admission and each retry's queue wait held the
+  // request ~340 s; the walk was then skipped by its 300 s budget and the rung
+  // #1545 freed never served. Here the upstream itself is slow (25 ms per
+  // answer, the queue wait's stand-in), so the FIRST answer already lands past
+  // a 15 ms deadline. The nominal ladder alone would still issue 2 retries
+  // (5 and 15 fit — K1545b). Mutation: drop the deadline check in
+  // patientOverloadBackoff ⇒ 3 nominal calls, red here on the count and on
+  // the exhaustion line.
+  test("K1646a: a slow nominal past the deadline climbs no rung — the walk serves the last rung in ONE paid attempt", async () => {
+    await spin();
+    resetFailoverForTests({ CLAUDISH_FAILOVER_SONNET: "s0-ep@fake-s0" });
+    setRoleNominalResolver((r) => (r === "sonnet" ? SONNET_NOMINAL : undefined));
+    process.env[PATIENCE_BOUND] = "15";
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    try {
+      upstreamAnswer.nm = async () => {
+        await new Promise((r) => setTimeout(r, 25));
+        return zai1302();
+      };
+      const r = await postMessage({ session: "k1646a" });
+      expect(r.status).toBe(200);
+      expect(await responseText(r)).toContain("ok-from-s0");
+      expect(calls.nm).toBe(1); // no retry: the deadline was already behind
+      expect(calls.s0).toBe(1); // ONE paid attempt
+      const exhausted = markerLog.find((l) => l.includes("bounded patience exhausted —"));
+      expect(exhausted).toBeDefined();
+      expect(exhausted).toContain("deadline 15ms reached after 0/3 retries");
+      expect(exhausted).toContain("(#1646)");
+      const line = markerLog.find((l) => l.includes("WALK sonnet one-shot"));
+      expect(line).toBeDefined();
+      expect(line).toContain("HTTP 529 on nominal"); // still the annotated 529, never a 429
+      expect(line).toContain("(#1477 bounded patience 15ms exhausted)");
+      expect(markerLog.some((l) => l.includes("WALK sonnet withheld"))).toBe(false);
+    } finally {
+      delete process.env[PATIENCE_BOUND];
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
+
+  // The second pause would cross the wall-clock deadline, so it is not slept.
+  test("K1646b: a pause crossing the deadline stops before the retry", async () => {
+    await spin();
+    resetFailoverForTests({ CLAUDISH_FAILOVER_SONNET: "s0-ep@fake-s0" });
+    setRoleNominalResolver((r) => (r === "sonnet" ? SONNET_NOMINAL : undefined));
+    process.env[PATIENCE_BOUND] = "300";
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 100 });
+    try {
+      upstreamAnswer.nm = async () => {
+        await new Promise((r) => setTimeout(r, 60));
+        return zai1302();
+      };
+      const t0 = Date.now();
+      const r = await postMessage({ session: "k1646b" });
+      const waitedMs = Date.now() - t0;
+      expect(r.status).toBe(200);
+      expect(await responseText(r)).toContain("ok-from-s0");
+      expect(calls.nm).toBe(2); // initial attempt and one retry, never the crossing rung
+      expect(calls.s0).toBe(1);
+      expect(waitedMs).toBeLessThan(450);
+      expect(markerLog.some((l) => l.includes("deadline 300ms reached after 1/3 retries"))).toBe(true);
+      const line = markerLog.find((l) => l.includes("WALK sonnet one-shot"));
+      expect(line).toBeDefined();
+      expect(line).toContain("(#1477 bounded patience 300ms exhausted)");
+    } finally {
+      delete process.env[PATIENCE_BOUND];
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
+
+  test("K1646c: a slow nominal cuts even when the nominal allowance fits the full ladder", async () => {
+    await spin();
+    resetFailoverForTests({ CLAUDISH_FAILOVER_SONNET: "s0-ep@fake-s0" });
+    setRoleNominalResolver((r) => (r === "sonnet" ? SONNET_NOMINAL : undefined));
+    process.env[PATIENCE_BOUND] = "100";
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    try {
+      upstreamAnswer.nm = async () => { await new Promise((r) => setTimeout(r, 150)); return zai1302(); };
+      const r = await postMessage({ session: "k1646c" });
+      expect(await responseText(r)).toContain("ok-from-s0");
+      expect(calls.nm).toBe(1);
+      expect(calls.s0).toBe(1);
+      expect(markerLog.some((l) => l.includes("deadline 100ms reached after 0/3 retries"))).toBe(true);
+    } finally {
+      delete process.env[PATIENCE_BOUND];
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
+
+  test("K1646d: a delayed timer is checked again before issuing the retry", async () => {
+    await spin();
+    resetFailoverForTests({ CLAUDISH_FAILOVER_SONNET: "s0-ep@fake-s0" });
+    setRoleNominalResolver((r) => (r === "sonnet" ? SONNET_NOMINAL : undefined));
+    process.env[PATIENCE_BOUND] = "500";
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 50 });
+    const random = spyOn(Math, "random").mockReturnValue(0);
+    const original = globalThis.setTimeout;
+    const timer = spyOn(globalThis, "setTimeout").mockImplementation(((fn: (...args: any[]) => void, ms?: number, ...args: unknown[]) =>
+      original(fn, ms === 50 ? 650 : ms, ...args)) as typeof setTimeout);
+    try {
+      upstreamAnswer.nm = () => zai1302();
+      const r = await postMessage({ session: "k1646d" });
+      expect(await responseText(r)).toContain("ok-from-s0");
+      expect(calls.nm).toBe(1);
+      expect(markerLog.some((l) => l.includes("deadline 500ms reached after 0/3 retries"))).toBe(true);
+    } finally {
+      timer.mockRestore();
+      random.mockRestore();
       delete process.env[PATIENCE_BOUND];
       setPatientBackoffTimingsForTests(null);
     }
