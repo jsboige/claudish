@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Pins: `backcensus.py --hourly` dates a stretch where a backend stops serving (#1644).
+
+A `--leak-policy` lot that answers « Aucune capture native dans la fenêtre » is an
+honest refusal without a date, and the day census sums the day. Pinned here on a
+scratch corpus of NAMES (no body is ever written; the script opens none):
+
+  1. the day output does not change: without `--hourly` the table is the one the
+     script printed before the option existed, and it is the head of the
+     `--hourly` output;
+  2. `--hourly` buckets by the hour in the name and prints every hour of the day,
+     an hour without response as a zero row;
+  3. each tag's first and last response of the day are read from the names, in
+     either scan order;
+  4. a name whose stamp is not the full form is counted in a declared
+     `unparsed-stamp` cell, and the hourly rows sum to the day census;
+  5. another day's files and `req-*` files stay out of the table; a day without
+     response says so instead of printing rows.
+
+Run: python scripts/tests/test_backcensus.py
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_SCRIPT = os.path.join(_HERE, "..", "backcensus.py")
+
+DAY = "2026-12-10"
+OTHER = "2026-12-09"
+NATIVE = "BILLED(anthropic)"   # the day census's own label for a `native-claude…` name
+
+# Chronological when the directory is walked in name order. The sixth name carries
+# a stamp that is not <YYYY-MM-DD>THH-MM-SS-mmmZ: the day census counts it, the
+# hour cannot. The last two are not responses of the day at all.
+FILES = (
+    f"resp-1-r0001-{DAY}T06-59-59-000Z-native-claude-opus-5-5.sse",
+    f"resp-1-r0002-{DAY}T07-14-03-500Z-native-claude-sonnet-5-5.sse",
+    f"resp-1-r0003-{DAY}T07-15-00-000Z-responses-gpt-6-1.sse",
+    f"resp-1-r0004-{DAY}T08-05-10-000Z-openai-gpt-6-1.sse",
+    f"resp-1-r0005-{DAY}T08-06-10-000Z-openai-gpt-6-1.sse",
+    f"resp-1-r0006-{DAY}T1814-59-999Z-anthropic-claude-opus-5-5.sse",
+    f"resp-1-r0007-{OTHER}T23-59-59-000Z-native-claude-opus-5-5.sse",
+    f"req-1-0001-{DAY}T07-00-00-000Z-direct.json",
+    "resp-not-a-capture.sse",
+)
+# The same responses, the two native ones under the other counter: in name order
+# the later response is now walked first.
+FILES_REVERSED = (
+    f"resp-1-r0001-{DAY}T07-14-03-500Z-native-claude-sonnet-5-5.sse",
+    f"resp-1-r0002-{DAY}T06-59-59-000Z-native-claude-opus-5-5.sse",
+) + FILES[2:]
+
+DAY_TABLE = [(NATIVE, 2), ("openai", 2), ("responses", 1), ("anthropic", 1)]
+
+_TMP = []   # corpora created by the running test, removed when it returns
+
+
+def _corpus(prefix, names):
+    d = tempfile.mkdtemp(prefix=prefix)
+    _TMP.append(d)
+    for n in names:
+        with open(os.path.join(d, n), "w", encoding="utf-8"):
+            pass
+    return d
+
+
+def _run(root, *args):
+    env = dict(os.environ, CLAUDISH_CAPTURES_ROOT=root, PYTHONIOENCODING="utf-8")
+    p = subprocess.run([sys.executable, _SCRIPT, *args], capture_output=True, text=True,
+                       encoding="utf-8", env=env)
+    return p.returncode, p.stdout, p.stderr
+
+
+def _rows(out):
+    """The hourly table of the first day block: (tags in column order, [(hour, cells)])."""
+    lines = out.splitlines()
+    i = next(n for n, ln in enumerate(lines) if ln.startswith("    heure |"))
+    tags = [c.strip() for c in lines[i].split(" | ")][2:]
+    rows = []
+    for ln in lines[i + 1:]:
+        if " | " not in ln:
+            break
+        cells = [c.strip() for c in ln.split(" | ")]
+        rows.append((cells[0], [int(c) for c in cells[2:]]))
+    return tags, rows
+
+
+def _edges(out):
+    """[(tag, first, last)] as the script prints them for the first day block.
+
+    The tag column is padded, so the fields are read by shape, not by position.
+    """
+    got = []
+    for ln in out.splitlines():
+        m = re.match(r"\s*(\S+)\s+premiere=(\S+)\s+derniere=(\S+)\s*$", ln)
+        if not m:
+            continue
+        got.append((m.group(1), m.group(2), m.group(3)))
+    return got
+
+
+def test_day_output_unchanged():
+    d = _corpus("bc-day-", FILES)
+    code, out, err = _run(d, DAY)
+    assert code == 0, (code, err)
+    lines = out.splitlines()
+    assert lines[0] == f"--- {DAY} : 6 resp servies", out
+    got = [(ln.split()[0], int(ln.split()[1])) for ln in lines[1:]]
+    assert got == DAY_TABLE, got
+    assert "heure" not in out and "premiere" not in out, out
+    assert OTHER not in out, out
+    # the hourly run opens with the very same table
+    _, hourly, _ = _run(d, "--hourly", DAY)
+    assert hourly.startswith(out), (out, hourly)
+
+
+def test_hourly_rows_and_zero_hours():
+    d = _corpus("bc-hourly-", FILES)
+    code, out, err = _run(d, "--hourly", DAY)
+    assert code == 0, (code, err)
+    tags, rows = _rows(out)
+    assert tags == [NATIVE, "openai", "responses", "anthropic", "unparsed-stamp"], tags
+    assert [h for h, _ in rows] == [f"{h:02d}" for h in range(24)] + ["??"], rows
+    by = dict(rows)
+    assert by["06"] == [1, 0, 0, 0, 0], by
+    assert by["07"] == [1, 0, 1, 0, 0], by
+    assert by["08"] == [0, 2, 0, 0, 0], by
+    assert by["??"] == [0, 0, 0, 0, 1], by
+    quiet = [h for h, cells in rows if h not in ("06", "07", "08", "??")]
+    assert len(quiet) == 21 and all(by[h] == [0] * 5 for h in quiet), by
+
+
+def test_first_and_last_per_tag_in_either_scan_order():
+    for prefix, names in (("bc-edges-", FILES), ("bc-edges-rev-", FILES_REVERSED)):
+        d = _corpus(prefix, names)
+        code, out, err = _run(d, "--hourly", DAY)
+        assert code == 0, (code, err)
+        e = dict((t, (f, l)) for t, f, l in _edges(out))
+        assert e[NATIVE] == ("06:59:59", "07:14:03"), (prefix, e)
+        assert e["openai"] == ("08:05:10", "08:06:10"), (prefix, e)
+        assert e["responses"] == ("07:15:00", "07:15:00"), (prefix, e)
+        # counted by the day, no hour to place it in
+        assert e["anthropic"] == ("-", "-"), (prefix, e)
+
+
+def test_unparsed_stamp_declared_and_rows_sum_to_the_day():
+    d = _corpus("bc-sum-", FILES)
+    _, out, _ = _run(d, "--hourly", DAY)
+    tags, rows = _rows(out)
+    assert "unparsed-stamp" in tags, tags
+    cells = sum(sum(c) for _, c in rows)
+    day_total = int(out.splitlines()[0].split(":")[1].split("resp")[0].strip().replace(",", ""))
+    assert cells == day_total == 6, (cells, day_total)
+    # the declared cell is exactly what the hours cannot place
+    declared = sum(c[tags.index("unparsed-stamp")] for _, c in rows)
+    assert declared == 1, declared
+
+
+def test_other_day_req_and_empty_day():
+    d = _corpus("bc-other-", FILES)
+    code, out, err = _run(d, "--hourly", DAY, "2026-12-11")
+    assert code == 0, (code, err)
+    blocks = out.split("--- ")
+    assert len(blocks) == 3, out
+    assert blocks[1].startswith(f"{DAY} : 6 resp servies"), blocks[1]
+    # a day without response says so: no tag, no rows
+    assert blocks[2].startswith("2026-12-11 : 0 resp servies"), blocks[2]
+    assert "aucune reponse ce jour" in blocks[2] and "heure |" not in blocks[2], blocks[2]
+    assert OTHER not in out, out
+    # asked on its own, the other day is one response at its own hour
+    code, out2, _ = _run(d, "--hourly", OTHER)
+    assert code == 0, out2
+    _, rows = _rows(out2)
+    assert [h for h, c in rows if sum(c)] == ["23"], rows
+
+
+if __name__ == "__main__":
+    fails = 0
+    for name, fn in sorted(globals().items()):
+        if not name.startswith("test_") or not callable(fn):
+            continue
+        try:
+            fn()
+            print(f"ok   {name}")
+        except AssertionError as exc:
+            fails += 1
+            print(f"FAIL {name}: {exc}")
+        finally:
+            while _TMP:
+                shutil.rmtree(_TMP.pop(), ignore_errors=True)
+    sys.exit(1 if fails else 0)
