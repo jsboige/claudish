@@ -343,6 +343,17 @@ Measured 29/10 on po-2025: 6 locked worktrees (2.84 GB) in a course workspace's 
 
 **Refreshing the deployed copy.** The task runs `%USERPROFILE%\.claudish\session-watch.ps1`, **not** the repo file: a fix merged here changes nothing on a seat until the copy is refreshed (the 07/10 copy was still the one running on 10/12, beside an 18/11 repo version). On the seat, from a checkout at or after the merged fix: `Get-FileHash` of both files first (it names the vintage in service), keep a copy of the old file, copy `scripts\session-watch.ps1` over `%USERPROFILE%\.claudish\session-watch.ps1`, then read the next tick's `tick-duration` line — the copy is deployed when that line appears. `split-brain-scan.ps1` follows the checkout: `session-watch.ps1` runs it from `-RepoScripts` (`D:\dev\claudish\scripts` by default, the hub). On the hub the task is disabled: re-enable it **after** the refresh (`schtasks /Change /TN \ClaudishSessionWatch /ENABLE`, a user task, no elevation) and publish the duration of the first complete pass — the DoD of #1639 is measured from there.
 
+**Comparing the roster with a full scan, on a live corpus** (the third bullet of that DoD; the first catch-up passes print `CATCHING UP` and exit 2 — the roster is not whole until a pass closes without it). Outside a tick (the state file admits one scan at a time), from a checkout that carries the fix, under 5.1 as the hook runs it:
+
+```powershell
+$s = 'scripts\split-brain-scan.ps1'
+$asOf = [DateTimeOffset]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')   # the same clock for both sides
+powershell.exe -NoProfile -File $s -AsOf $asOf > incr.txt            # the tick's own read (the default state file)
+powershell.exe -NoProfile -File $s -AsOf $asOf -FullRescan -StatePath "$env:USERPROFILE\.claudish\split-brain-scan.compare.state.json" > full.txt
+```
+
+The forced full scan takes its **own** state file, so the tick's is left as it is; delete the comparison file afterwards. Compare the whole `SESSION-ROSTER` section of the two outputs — the table and its verdict lines — never the `roster scan:` line (mode, bytes, seconds, state path) nor the roster clock: those differ by construction. `incr.txt` should say `read 0 bytes` (or the bytes appended since the last tick). Measured on po-2026 (11/12, 42 files, 540 MiB, largest 107 MiB, `-MaxBytesPerRun` 300 MiB): pass 1 read 322 MB and stopped (`CATCHING UP`, exit 2), pass 2 read 244 MB and closed the backlog, the next read 0 bytes in 1.0 s; its roster and the forced full scan's (567 MB in 15.1 s) had 0 differing lines. The full scan costs the whole corpus: on a 23 GB seat it is a one-off, worth its 15-minute slot.
+
 ## Content-level split-brain discriminator (`split-brain-content.py`, #41)
 
 **Read-only, capture-side complement to `split-brain-scan.ps1`.** The host scan answers "is a session id duplicated on this machine?"; this one answers the question a host scan cannot, from the hub's own captures: *inside one `session_id`, are two message sequences cohabiting?* (user directive 2026-10-09 — when metadata cannot separate two sequences under one lane, descend to the content). A Claude Code conversation is append-only, so each request's user-message history extends the previous one; the instrument reconstructs those histories and flags sequences that are disjoint **and concurrently alive**.

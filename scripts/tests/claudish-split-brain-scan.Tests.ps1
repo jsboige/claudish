@@ -1591,6 +1591,38 @@ Describe 'split-brain-scan' {
             (Get-RosterSection $full.Out) | Should -Be (Get-RosterSection $last.Out)
         }
 
+        It 'a file a budget-ended run never reached is still NEW on the next run: the scan line never announces it as reset' {
+            $root = New-ScanRoot
+            $state = Join-Path (Split-Path -Parent $root) 'state.json'
+            New-Item -ItemType Directory (Join-Path $root 'ws-a') -Force | Out-Null
+            $pa = Join-Path $root 'ws-a\sess-a.jsonl'
+            $pb = Join-Path $root 'ws-a\sess-b.jsonl'
+            $pc = Join-Path $root 'ws-a\sess-c.jsonl'
+            $now = [datetime]::UtcNow
+            Write-LfFile $pa ((New-RosterLines ($now.AddHours(-4)) 'call_aaaaaaaa' 'aaaaaaaa') + @(New-PadLine 1)) -ageDays 6
+            Write-LfFile $pb ((New-RosterLines ($now.AddHours(-3)) 'call_bbbbbbbb' 'bbbbbbbb') + @(New-PadLine 2)) -ageDays 6
+            Write-LfFile $pc ((New-RosterLines ($now.AddHours(-2)) 'call_cccccccc' 'cccccccc') + @(New-PadLine 3)) -ageDays 6
+            # read newest first: a, then b, then c (the mtimes say so)
+            [System.IO.File]::SetLastWriteTimeUtc($pb, $now.AddDays(-7))
+            [System.IO.File]::SetLastWriteTimeUtc($pc, $now.AddDays(-8))
+            $sizeA = (Get-Item -LiteralPath $pa).Length
+
+            # the budget is exactly the first file: the run stops right after it
+            $r1 = Invoke-ScanState $root $state -MaxBytesPerRun $sizeA -HistorySliceBytes 65536
+            $l1 = Get-ScanLine $r1.Out '  roster scan:'
+            $l1 | Should -Match 'roster scan: incremental \| files 3 \(new 3, grown 0, unchanged 0, reset 0, gone 0\)'
+            (Get-ScanField $l1 'read') | Should -Be $sizeA
+            $r1.Out | Should -Match 'CATCHING UP - 2 file\(s\) not fully scanned yet'
+            $r1.Code | Should -Be 2
+
+            # the next run reads b and c: they were never read, so they are
+            # new - "reset" is reserved for a file that was read and cannot be
+            # read on (shrunk, or replaced by an older file)
+            $r2 = Invoke-ScanState $root $state -MaxBytesPerRun 1048576 -HistorySliceBytes 65536
+            (Get-ScanLine $r2.Out '  roster scan:') | Should -Match 'files 3 \(new 2, grown 0, unchanged 1, reset 0, gone 0\)'
+            $r2.Out | Should -Not -Match 'CATCHING UP'
+        }
+
         It 'still completes when the per-run budget is SMALLER than one history slice (no stall), with the full scan for its equal' {
             $root = New-ScanRoot
             $state = Join-Path (Split-Path -Parent $root) 'state.json'

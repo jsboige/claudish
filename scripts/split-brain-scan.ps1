@@ -1160,7 +1160,14 @@ if (-not (Test-Path -LiteralPath $ProjectsRoot)) {
                     $e.mt = $fi.Mt
                     $e.ws = $fi.Ws
                 } else {
-                    if ($e) { $nReset++ } else { $nNew++ }
+                    # "reset" is a file that WAS read and cannot be read on
+                    # from its saved offset (it shrank, or an older file took
+                    # its place). An entry that a budget-ended run wrote
+                    # without reaching its file was never read: that file is
+                    # still NEW. (Measured 11/12 on a 42-file copy: the run
+                    # after a first one stopped on its byte budget announced
+                    # "reset 29" - 29 files nothing had replaced.)
+                    if ($e -and ([long]$e.te -ge 0)) { $nReset++ } else { $nNew++ }
                     $e = @{ len = $fi.Len; mt = $fi.Mt; hi = [long]0; te = [long]-1; op = 0; path = $p; ws = $fi.Ws; a = (New-Object System.Collections.Generic.List[object]); r = @{}; d = @{}; new = $true }
                 }
                 $e.path = $p
