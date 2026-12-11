@@ -13,7 +13,7 @@ One address for every seat, WAN included:
 | OpenAI-compatible | `https://models.myia.io/v1` | `POST /chat/completions` |
 | Anthropic-compatible | `https://models.myia.io` | `POST /v1/messages` |
 
-On the LAN, the hub's published port `http://192.168.0.50:3000` answers the same paths. The OpenAI ingress translates to the same pipeline as `/v1/messages` (`docs/reference/openai-ingress.md`); a sidecar in NOMINAL mode relays both paths to the hub. **Aim the notebooks at the hub address, not at a seat's sidecar**: a sidecar that does not carry the key's entry answers `401 invalid proxy authentication` to a valid key for every model it routes or that names another provider (`qwen3.6-35b-a3b` on any such sidecar), and forwards it to the hub only for a name it neither routes nor attributes to a provider (`fork/middleware/proxy-auth.ts`, the enforce branch after the native exemption).
+On the LAN, the hub's published port `http://192.168.0.50:3000` answers the same paths. The OpenAI ingress translates to the same pipeline as `/v1/messages` (`docs/reference/openai-ingress.md`); a sidecar in NOMINAL mode relays both paths to the hub. **Aim the notebooks at the hub address, not at a seat's sidecar**: a sidecar that does not carry the key's entry answers `401 invalid proxy authentication` to a valid key for every model it routes or that names another provider (`qwen3.6-35b-a3b` on any such sidecar), and forwards it to the hub only for a name that parses as native and that it does not route (`fork/middleware/proxy-auth.ts`, the enforce branch after the native exemption).
 
 ## Environment variables
 
@@ -46,7 +46,7 @@ The `coursia-notebooks` key (fingerprint `487799b8c6f9`, created 09/12/2026) all
 | `mini` | FrogNano (`frognano@mini`) |
 | `frognano-4b` | FrogNano (`frognano@frognano-4b`) |
 
-The `model` field of a response names the engine that served it, which can differ from the spelling requested.
+The `model` field of a response names the engine that served it when the upstream echoed one, and the spelling requested otherwise; the `x-claudish-served-model` response header (#1128) names the concrete that served, and is absent when that concrete is not known.
 
 **These models reason before answering.** With `max_tokens: 16` the answer text came back empty (the whole budget went to reasoning); `max_tokens: 600` returned a short answer. On the OpenAI wire that shows as `content: null` with `finish_reason: "length"`, and no error is raised. Give a few hundred tokens at least, more for long answers — or send `enable_thinking: false` (mapped by the OpenAI ingress, `docs/reference/openai-ingress.md`).
 
