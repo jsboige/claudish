@@ -72,7 +72,7 @@ def _corpus(prefix, names):
 def _run(root, *args):
     env = dict(os.environ, CLAUDISH_CAPTURES_ROOT=root, PYTHONIOENCODING="utf-8")
     p = subprocess.run([sys.executable, _SCRIPT, *args], capture_output=True, text=True,
-                       encoding="utf-8", env=env)
+                       encoding="utf-8", errors="replace", env=env)
     return p.returncode, p.stdout, p.stderr
 
 
