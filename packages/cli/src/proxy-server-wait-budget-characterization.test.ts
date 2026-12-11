@@ -52,23 +52,27 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { WALK_BUDGET_DEFAULT_MS } from "./proxy-server.js";
-import { patientRungsWithin, setPatientBackoffTimingsForTests } from "./handlers/composed-handler.js";
 import {
-  STEP_BUSY_WAIT_DEFAULT_MS,
-  cascadeStepBusyWaitMs,
-  concurrencyPatienceDisabled,
-  nominalQueueWaitMs,
-  read1302PatienceBoundMs,
-  readNominalQueueWaitMs,
-  readStepBusyWaitMs,
-} from "./handlers/shared/step-skip.js";
-import { firstEventWatchdogWindowMs } from "./handlers/shared/first-event-watchdog.js";
+  FORWARD_HEADERS_TIMEOUT_MS,
+  MAX_FORWARD_HEADERS_TIMEOUT_MS,
+  MIN_FORWARD_HEADERS_TIMEOUT_MS,
+  resolveForwardHeadersTimeoutMs,
+} from "./fork/server/relay.js";
+import {
+  patientRungsWithin,
+  setPatientBackoffTimingsForTests,
+} from "./handlers/composed-handler.js";
 import {
   ConcurrencyLimiter,
   StepBusyError,
   isClientGoneError,
 } from "./handlers/shared/concurrency-limiter.js";
+import {
+  BIG_REQUEST_TOKENS,
+  evaluateEndpointTokenBudget,
+  readEndpointBudgetKnobs,
+} from "./handlers/shared/endpoint-token-budget.js";
+import { firstEventWatchdogWindowMs } from "./handlers/shared/first-event-watchdog.js";
 import {
   LAST_CAP_WAIT_MAX_MS,
   LAST_CAP_WAIT_WARN_MS,
@@ -78,16 +82,15 @@ import {
   resetLastStepRateCapForTests,
 } from "./handlers/shared/last-step-rate-cap.js";
 import {
-  BIG_REQUEST_TOKENS,
-  evaluateEndpointTokenBudget,
-  readEndpointBudgetKnobs,
-} from "./handlers/shared/endpoint-token-budget.js";
-import {
-  FORWARD_HEADERS_TIMEOUT_MS,
-  MAX_FORWARD_HEADERS_TIMEOUT_MS,
-  MIN_FORWARD_HEADERS_TIMEOUT_MS,
-  resolveForwardHeadersTimeoutMs,
-} from "./fork/server/relay.js";
+  STEP_BUSY_WAIT_DEFAULT_MS,
+  cascadeStepBusyWaitMs,
+  concurrencyPatienceDisabled,
+  nominalQueueWaitMs,
+  read1302PatienceBoundMs,
+  readNominalQueueWaitMs,
+  readStepBusyWaitMs,
+} from "./handlers/shared/step-skip.js";
+import { WALK_BUDGET_DEFAULT_MS } from "./proxy-server.js";
 import { settleWithin } from "./test-support/settle-within.js";
 
 // ── Source text ──────────────────────────────────────────────────────────────
@@ -101,7 +104,10 @@ const sources = new Map<string, string>();
 function source(rel: string): string {
   let text = sources.get(rel);
   if (text === undefined) {
-    text = readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8").replace(/\r\n/g, "\n");
+    text = readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8").replace(
+      /\r\n/g,
+      "\n"
+    );
     sources.set(rel, text);
   }
   return text;
@@ -123,19 +129,29 @@ function between(text: string, from: string, upto: string): string {
 
 /**
  * The transport's 429 ladder: `runWith429Retry` is declared once in each
- * transport, and inside it the retry count and the exponential delay are plain
- * literals. Read from the digits of that block.
+ * transport, and inside it the retry count, the exponential delay and the cap
+ * on a provider's own `Retry-After` are plain literals. Read from the digits
+ * of that block. Each retry sleeps the `Retry-After` when it is numeric, and
+ * the exponential delay otherwise.
  */
-function transportLadder(rel: string): { maxRetries: number; baseMs: number; capMs: number; jitterMs: number } {
+function transportLadder(rel: string): {
+  maxRetries: number;
+  baseMs: number;
+  capMs: number;
+  retryAfterCapMs: number;
+  jitterMs: number;
+} {
   const block = source(rel).slice(source(rel).indexOf("const runWith429Retry"));
   const retries = /const maxRetries = (\d+);/.exec(block);
   const delay = /delayMs = Math\.min\((\d+) \* Math\.pow\(2, attempt\), (\d+)\);/.exec(block);
+  const retryAfter = /delayMs = Math\.min\(Number\(retryAfter\) \* 1000, (\d+)\);/.exec(block);
   const jitter = /const jitterMs = Math\.floor\(Math\.random\(\) \* (\d+)\);/.exec(block);
-  if (!retries || !delay) throw new Error(`transport ladder not found in ${rel}`);
+  if (!retries || !delay || !retryAfter) throw new Error(`transport ladder not found in ${rel}`);
   return {
     maxRetries: Number(retries[1]),
     baseMs: Number(delay[1]),
     capMs: Number(delay[2]),
+    retryAfterCapMs: Number(retryAfter[1]),
     jitterMs: jitter ? Number(jitter[1]) : 0,
   };
 }
@@ -228,11 +244,24 @@ describe("#1647 — the end-to-end wait before the first byte: characterisation"
     expect(cumulativeBefore(1)).toBe(5_000);
 
     // Both transports declare the same 429 ladder (the anthropic-compat one
-    // adds jitter; the digits of the ladder itself are identical).
+    // adds jitter; the digits of the ladder itself are identical), and the
+    // same cap on a provider's own `Retry-After`.
     const openai = transportLadder("./providers/transport/openai.ts");
     const compat = transportLadder("./providers/transport/anthropic-compat.ts");
-    expect(openai).toEqual({ maxRetries: 5, baseMs: 2000, capMs: 30_000, jitterMs: 0 });
-    expect(compat).toEqual({ maxRetries: 5, baseMs: 2000, capMs: 30_000, jitterMs: 1000 });
+    expect(openai).toEqual({
+      maxRetries: 5,
+      baseMs: 2000,
+      capMs: 30_000,
+      retryAfterCapMs: 30_000,
+      jitterMs: 0,
+    });
+    expect(compat).toEqual({
+      maxRetries: 5,
+      baseMs: 2000,
+      capMs: 30_000,
+      retryAfterCapMs: 30_000,
+      jitterMs: 1000,
+    });
 
     // The figure the source calls the client's timeout is written twice, in
     // two modules that do not import each other: the relay's legal maximum and
@@ -256,14 +285,17 @@ describe("#1647 — the end-to-end wait before the first byte: characterisation"
     expect(compatJitterCeiling).toBe(5_000);
 
     // The patience, through the source's own helper: 5, 15, 35, 75, 155, 305 s.
-    const patience = Array.from({ length: patientRungsWithin(0) }, (_, i) => cumulativeBefore(i + 1));
+    const patience = Array.from({ length: patientRungsWithin(0) }, (_, i) =>
+      cumulativeBefore(i + 1)
+    );
     expect(patience).toEqual(PRODUCTION_CUMULATIVE);
     const patienceTotal = patience[patience.length - 1];
     // …plus up to 1 s of jitter per rung (the cap in the loop is 20 % of the
     // base). A ceiling: the draw is `floor(random · 1000)`, so 999 ms at most.
     const patienceJitterCeiling = 1000 * patience.length;
 
-    // The sum: nominal, and at the ceiling of every jitter.
+    // The sum on the EXPONENTIAL ladder — the one a provider that sends no
+    // `Retry-After` gets: nominal, and at the ceiling of every jitter.
     const sum = transportTotal + patienceTotal;
     expect(sum).toBe(365_000);
     const sumCeiling = transportTotal + compatJitterCeiling + patienceTotal + patienceJitterCeiling;
@@ -276,10 +308,62 @@ describe("#1647 — the end-to-end wait before the first byte: characterisation"
     expect(sumCeiling - FORWARD_HEADERS_TIMEOUT_MS).toBe(16_000);
 
     // And what is left of the client timeout the source names (600 s): the
-    // comment's "< 235 s" is exact at the ceiling — less once any jitter lands.
+    // comment's "< 235 s" — exactly 235 s with no jitter, less once any lands.
     const clientTimeout = MAX_FORWARD_HEADERS_TIMEOUT_MS;
     expect(clientTimeout - sum).toBe(235_000);
     expect(clientTimeout - sumCeiling).toBe(224_000);
+
+    // The same ladder on the provider's own clock. A retry's sleep has a SECOND
+    // source: a numeric `Retry-After` replaces the exponential delay, under its
+    // own cap — the header's branch is taken first, the exponential is the
+    // `else`. At `Retry-After: 30` every retry sleeps the cap, the case the
+    // handler's own note names, and the sum is further past the deadline still.
+    // So 60 s is neither a floor nor a ceiling of the ladder: it is the
+    // no-`Retry-After` figure.
+    for (const rel of [
+      "./providers/transport/openai.ts",
+      "./providers/transport/anthropic-compat.ts",
+    ]) {
+      const block = between(source(rel), "const runWith429Retry", "sleptMs += ");
+      const headerBranch = block.indexOf("if (retryAfter && !Number.isNaN(Number(retryAfter))) {");
+      const elseKw = block.indexOf("} else {");
+      const exponential = block.indexOf(
+        `delayMs = Math.min(${openai.baseMs} * Math.pow(2, attempt), ${openai.capMs});`
+      );
+      expect(headerBranch).toBeGreaterThanOrEqual(0);
+      expect(elseKw).toBeGreaterThan(headerBranch);
+      expect(exponential).toBeGreaterThan(elseKw);
+      expect(count(block, 'response.headers.get("Retry-After")')).toBe(1);
+    }
+    const retryAfterLadder = openai.maxRetries * openai.retryAfterCapMs;
+    expect(retryAfterLadder).toBe(150_000);
+    const note = between(
+      source("./handlers/composed-handler.ts"),
+      "the third wait a busy provider triggers",
+      "livenessProbe: isLivenessProbe(c)"
+    );
+    expect(
+      count(
+        note,
+        `(up to ${transportTotal / 1000} s, ${retryAfterLadder / 1000} s under \`Retry-After: 30\`)`
+      )
+    ).toBe(1);
+    const sumOnRetryAfter = retryAfterLadder + patienceTotal;
+    const sumOnRetryAfterCeiling =
+      retryAfterLadder + compatJitterCeiling + patienceTotal + patienceJitterCeiling;
+    expect(sumOnRetryAfter).toBe(455_000);
+    expect(sumOnRetryAfterCeiling).toBe(466_000);
+    expect(sumOnRetryAfter - FORWARD_HEADERS_TIMEOUT_MS).toBe(95_000);
+    expect(clientTimeout - sumOnRetryAfterCeiling).toBe(134_000);
+
+    // The two STACK, they do not nest: the patience re-issues through the slot
+    // alone (`gatedFetch`), never through the transport's ladder again — so
+    // the wait before the walk is one climb of the ladder plus the patience.
+    const handler = source("./handlers/composed-handler.ts");
+    expect(count(handler, "const gatedFetch = (): Promise<Response> =>")).toBe(1);
+    expect(count(handler, "const recovered = await this.patientOverloadBackoff(gatedFetch,")).toBe(
+      1
+    );
 
     // The source's own #348 comment is held to the constants: each figure it
     // quotes is the one the constants above produce, so it cannot drift away.
@@ -338,14 +422,23 @@ describe("#1647 — the end-to-end wait before the first byte: characterisation"
     // consults a deadline only when one was handed in (both cut sites are
     // guarded by `deadline &&`), and hands one in only when a bound was read.
     const handler = source("./handlers/composed-handler.ts");
-    expect(count(handler, "if (deadline && performance.now() + backoffMs > deadline.atMs) {")).toBe(1);
+    expect(count(handler, "if (deadline && performance.now() + backoffMs > deadline.atMs) {")).toBe(
+      1
+    );
     expect(count(handler, "if (deadline && performance.now() >= deadline.atMs) {")).toBe(1);
     // The deadline's origin is the ATTEMPT's start, and it exists only under a
     // positive bound — and the bound itself is read for a walk-eligible 1302
     // only: every other overload keeps the whole ladder.
     expect(count(handler, "? read1302PatienceBoundMs()")).toBe(1);
-    expect(count(handler, "const rungsWithin = patienceBoundMs > 0 ? patientRungsWithin(patienceBoundMs) : ladderHeight;")).toBe(1);
-    expect(count(handler, "? { atMs: startTime + patienceBoundMs, cut: false, issued: 0 } : undefined")).toBe(1);
+    expect(
+      count(
+        handler,
+        "const rungsWithin = patienceBoundMs > 0 ? patientRungsWithin(patienceBoundMs) : ladderHeight;"
+      )
+    ).toBe(1);
+    expect(
+      count(handler, "? { atMs: startTime + patienceBoundMs, cut: false, issued: 0 } : undefined")
+    ).toBe(1);
 
     // The test hook's reset restores the production values (the second copy of
     // the default): after any suite shrank the ladder, the source's own reset
@@ -372,9 +465,13 @@ describe("#1647 — the end-to-end wait before the first byte: characterisation"
 
     // Consulted at discrete points, as a comparison of an ELAPSED time — and it
     // arms nothing: no line that names the clock arms a timer or aborts.
-    const linesNamingTheClock = ps.split("\n").filter((line) => line.includes("cascadeStartedAtMs"));
+    const linesNamingTheClock = ps
+      .split("\n")
+      .filter((line) => line.includes("cascadeStartedAtMs"));
     expect(linesNamingTheClock.length).toBe(3);
-    expect(linesNamingTheClock.some((line) => /setTimeout|setInterval|\.abort\(/.test(line))).toBe(false);
+    expect(linesNamingTheClock.some((line) => /setTimeout|setInterval|\.abort\(/.test(line))).toBe(
+      false
+    );
     expect(count(ps, "if (walkBudgetMs > 0 && walkElapsedMs > walkBudgetMs) {")).toBe(1);
     expect(count(ps, "advanceElapsedMs > walkBudgetMs")).toBe(1);
 
@@ -397,7 +494,9 @@ describe("#1647 — the end-to-end wait before the first byte: characterisation"
     // nominal patience is already past the budget (305 s > 300 s), so the walk
     // is refused rather than started late; and the budget is half the client
     // timeout the source names.
-    expect(PRODUCTION_CUMULATIVE[PRODUCTION_CUMULATIVE.length - 1]).toBeGreaterThan(WALK_BUDGET_DEFAULT_MS);
+    expect(PRODUCTION_CUMULATIVE[PRODUCTION_CUMULATIVE.length - 1]).toBeGreaterThan(
+      WALK_BUDGET_DEFAULT_MS
+    );
     expect(WALK_BUDGET_DEFAULT_MS * 2).toBe(MAX_FORWARD_HEADERS_TIMEOUT_MS);
   });
 
@@ -423,7 +522,7 @@ describe("#1647 — the end-to-end wait before the first byte: characterisation"
     expect(resolveForwardHeadersTimeoutMs()).toBe(300_000);
     process.env.CLAUDISH_RELAY_HEADER_TIMEOUT_MS = "600000";
     expect(resolveForwardHeadersTimeoutMs()).toBe(600_000);
-    delete process.env.CLAUDISH_RELAY_HEADER_TIMEOUT_MS;
+    Reflect.deleteProperty(process.env, "CLAUDISH_RELAY_HEADER_TIMEOUT_MS");
 
     // The monotonicity itself, on the code's shape: ONE deadline, computed once
     // for the relayed turn, and every later header leg — the connect legs and
@@ -448,13 +547,15 @@ describe("#1647 — the end-to-end wait before the first byte: characterisation"
     expect(firstEventWatchdogWindowMs()).toBe(12_000);
     process.env.CLAUDISH_FIRST_EVENT_TIMEOUT_MS = "nope";
     expect(firstEventWatchdogWindowMs()).toBe(300_000);
-    delete process.env.CLAUDISH_FIRST_EVENT_TIMEOUT_MS;
+    Reflect.deleteProperty(process.env, "CLAUDISH_FIRST_EVENT_TIMEOUT_MS");
 
     // On the code's shape: the window is read INSIDE the wrapper, so each
     // wrapped response gets its own; and what it wraps is `response.body` — a
     // Response exists only once fetch has resolved, i.e. after the headers.
     const watchdog = source("./handlers/shared/first-event-watchdog.ts");
-    const wrapper = watchdog.slice(watchdog.indexOf("export function withFirstUsefulEventWatchdog("));
+    const wrapper = watchdog.slice(
+      watchdog.indexOf("export function withFirstUsefulEventWatchdog(")
+    );
     expect(count(wrapper, "const windowMs = firstEventWatchdogWindowMs();")).toBe(1);
     expect(count(wrapper, "const upstream = response.body;")).toBe(1);
     expect(count(wrapper, "if (!upstream || windowMs <= 0) return response;")).toBe(1);
@@ -490,16 +591,28 @@ describe("#1647 — the end-to-end wait before the first byte: characterisation"
     // `undefined`; the transport passes it to the admission; the limiter
     // treats `undefined` as unbounded and waits on the queue with no race.
     const handler = source("./handlers/composed-handler.ts");
-    expect(count(handler, "busyWaitMs: cascadeStepBusyWaitMs(c) ?? nominalQueueWaitMs(c),")).toBe(1);
+    expect(count(handler, "busyWaitMs: cascadeStepBusyWaitMs(c) ?? nominalQueueWaitMs(c),")).toBe(
+      1
+    );
     const openai = source("./providers/transport/openai.ts");
     expect(count(openai, "const budget = firstAdmission ? opts?.busyWaitMs : undefined;")).toBe(1);
     expect(count(openai, "return this.admit(fn, budget, opts?.signal);")).toBe(1);
     const limiterText = source("./handlers/shared/concurrency-limiter.ts");
     expect(
-      count(limiterText, "async acquire(waitBudgetMs?: number, signal?: AbortSignal): Promise<() => void> {")
+      count(
+        limiterText,
+        "async acquire(waitBudgetMs?: number, signal?: AbortSignal): Promise<() => void> {"
+      )
     ).toBe(1);
-    expect(count(limiterText, "const bounded = waitBudgetMs !== undefined && waitBudgetMs > 0;")).toBe(1);
-    expect(count(between(limiterText, "const bounded = waitBudgetMs", "this.active++;"), "await waiter.promise;")).toBe(1);
+    expect(
+      count(limiterText, "const bounded = waitBudgetMs !== undefined && waitBudgetMs > 0;")
+    ).toBe(1);
+    expect(
+      count(
+        between(limiterText, "const bounded = waitBudgetMs", "this.active++;"),
+        "await waiter.promise;"
+      )
+    ).toBe(1);
 
     // And in behaviour, with no hang: a cap of 1, its slot held. A waiter with
     // no budget is STILL QUEUED after 40 ms — nothing bounds it — and takes the
@@ -525,7 +638,9 @@ describe("#1647 — the end-to-end wait before the first byte: characterisation"
   test("P8: the departure removes a waiter; it does not bound the living client's wait", async () => {
     // The marker is the limiter's own, never the error's NAME: an AbortError
     // from elsewhere is not recognised.
-    expect(isClientGoneError(new DOMException("The operation was aborted.", "AbortError"))).toBe(false);
+    expect(isClientGoneError(new DOMException("The operation was aborted.", "AbortError"))).toBe(
+      false
+    );
     expect(isClientGoneError(new Error("The operation was aborted."))).toBe(false);
     expect(isClientGoneError(null)).toBe(false);
 
@@ -534,12 +649,11 @@ describe("#1647 — the end-to-end wait before the first byte: characterisation"
     // limiter still admits exactly one afterwards.
     const limiter = new ConcurrencyLimiter(1, "p8-pin");
     const hold = await limiter.acquire();
-    let departed;
-    try {
-      departed = await settleWithin(limiter.acquire(undefined, AbortSignal.abort()), 2000);
-    } finally {
-      hold();
-    }
+    // The slot is released by the settle's own `finally`, whatever it found.
+    const departed = await settleWithin(
+      limiter.acquire(undefined, AbortSignal.abort()),
+      2000
+    ).finally(hold);
     expect(departed.status).toBe("rejected");
     expect(departed.status === "rejected" && isClientGoneError(departed.reason)).toBe(true);
     const living = await settleWithin(limiter.acquire(), 2000);
@@ -562,7 +676,10 @@ describe("#1647 — the end-to-end wait before the first byte: characterisation"
     expect(readEndpointBudgetKnobs(endpoint, {})).toBeNull();
     expect(evaluateEndpointTokenBudget(endpoint, { prompt: "x".repeat(1000) }, {}, {})).toBeNull();
     const armed = { CLAUDISH_ENDPOINT_TOKEN_BUDGET_PIN_1647_ENDPOINT: "10" };
-    expect(readEndpointBudgetKnobs(endpoint, armed)).toEqual({ sumBudget: 10, bigLimit: undefined });
+    expect(readEndpointBudgetKnobs(endpoint, armed)).toEqual({
+      sumBudget: 10,
+      bigLimit: undefined,
+    });
     const over = evaluateEndpointTokenBudget(endpoint, { prompt: "x".repeat(1000) }, {}, armed);
     expect(over !== null).toBe(true);
     expect(over?.refused).toBe(true);
@@ -575,9 +692,16 @@ describe("#1647 — the end-to-end wait before the first byte: characterisation"
     expect(lastCapDisarmed({ CLAUDISH_FAILOVER_LAST_CAP: "off" })).toBe(true);
     const lookup = {
       roles: ["sonnet"],
-      stepsOf: (): Array<{ target: string }> => [{ target: "kc@k3" }, { target: "mmc@MiniMax-M3.1-Flash" }],
+      stepsOf: (): Array<{ target: string }> => [
+        { target: "kc@k3" },
+        { target: "mmc@MiniMax-M3.1-Flash" },
+      ],
     };
-    expect(parseLastStepCaps("", lookup)).toEqual({ caps: new Map(), warnings: [], disarmed: false });
+    expect(parseLastStepCaps("", lookup)).toEqual({
+      caps: new Map(),
+      warnings: [],
+      disarmed: false,
+    });
     expect(readLastStepCap("sonnet", "mmc@MiniMax-M3.1-Flash", 1, 2, {})).toBeNull();
     // Armed, its wait bound is clamped to the client timeout, with a warning.
     const parsed = parseLastStepCaps("sonnet:mmc@MiniMax-M3.1-Flash:10:999999", lookup);
