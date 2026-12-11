@@ -27,6 +27,8 @@ import {
   resolveProbeFirstAttemptTimeoutMs,
   MIN_RELAY_HEARTBEAT_TIMEOUT_MS,
   MAX_RELAY_HEARTBEAT_TIMEOUT_MS,
+  RELAY_CLIENT_GONE_STATUS,
+  RELAY_CLIENT_GONE_MARKER,
   type RelayState,
 } from "./relay.js";
 import { getInstanceId } from "../../instance-id.js";
@@ -3901,4 +3903,153 @@ describe("forwardToUpstream — a relayed request owns its request number", () =
     });
     expect(written.filter((l) => l.includes("[ttft]"))).toHaveLength(0);
   });
+});
+
+// ── #1649: a client gone during the hub's header wait cancels the forward ──
+//
+// The relay's header phase was bound by its own deadline and the prober's
+// flip only. A client that left a sidecar while the hub queued its request
+// kept the forward alive: the hub saw a live client, #1635 could not splice
+// it out of the FIFO, and the answer went to a closed socket when its headers
+// came back. These pins hold the four-nature contract: the forward is
+// aborted, nothing is retried, the hysteresis is not fed, and the route gets
+// a non-null answer so it never falls through to the local pipeline.
+describe("forwardToUpstream — client gone during the header wait (#1649)", () => {
+  function contextWithClient(signal: AbortSignal): any {
+    const c = mockForwardContext({});
+    c.req.raw.signal = signal;
+    return c;
+  }
+
+  function captureConsole(): { lines: string[]; restore: () => void } {
+    const lines: string[] = [];
+    const orig = console.log;
+    console.log = (...a: unknown[]) => {
+      lines.push(a.join(" "));
+    };
+    return { lines, restore: () => (console.log = orig) };
+  }
+
+  it("a departure while the hub holds the headers aborts the forward — no retry, no markFail, no fallthrough", async () => {
+    // Mutation pin: drop the `addEventListener("abort", onClientGone)` link and
+    // only the 2 s header deadline releases the wait — the timing assertion and
+    // the non-null answer both go red (a deadline returns null → fallthrough).
+    let calls = 0;
+    let forwardAborted = false;
+    fetchImpl = (url: any, init: any) => {
+      calls++;
+      init?.signal?.addEventListener("abort", () => (forwardAborted = true));
+      return muteFetchImpl()(url, init);
+    };
+    const client = new AbortController();
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    const out = captureConsole();
+    try {
+      const t0 = Date.now();
+      const pending = forwardToUpstream(contextWithClient(client.signal), { model: "m" }, state, 2_000);
+      await new Promise((r) => setTimeout(r, 30)); // reach the header wait
+      client.abort();
+      const r = await pending;
+      expect(Date.now() - t0).toBeLessThan(1_000);
+      expect(forwardAborted).toBe(true); // the hub sees the departure
+      expect(calls).toBe(1); // never re-POSTed
+      expect(r).not.toBeNull(); // the route does not fall through
+      expect(r!.status).toBe(RELAY_CLIENT_GONE_STATUS);
+      expect(state.consecutiveFail).toBe(0); // says nothing about the hub
+      expect(state.alive).toBe(true);
+      expect(out.lines.some((l) => l.includes(RELAY_CLIENT_GONE_MARKER) && l.includes("(#1649)"))).toBe(true);
+      expect(out.lines.some((l) => l.includes("served LOCALLY"))).toBe(false);
+      expect(out.lines.some((l) => l.includes("header-timeout after"))).toBe(false);
+    } finally {
+      out.restore();
+    }
+  });
+
+  it("a client already gone on arrival costs no POST at all", async () => {
+    let calls = 0;
+    fetchImpl = async () => {
+      calls++;
+      return sseResponse(RECOVERED_SSE);
+    };
+    const client = new AbortController();
+    client.abort();
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    const out = captureConsole();
+    try {
+      const r = await forwardToUpstream(contextWithClient(client.signal), { model: "m" }, state);
+      expect(calls).toBe(0);
+      expect(r?.status).toBe(RELAY_CLIENT_GONE_STATUS);
+      expect(state.consecutiveFail).toBe(0);
+      expect(out.lines.some((l) => l.includes(RELAY_CLIENT_GONE_MARKER))).toBe(true);
+    } finally {
+      out.restore();
+    }
+  });
+
+  it("a departure during the #80 connect-retry pause stops the second POST", async () => {
+    let calls = 0;
+    const client = new AbortController();
+    fetchImpl = async () => {
+      calls++;
+      // Leaves inside the 250 ms pause that follows this refused connect.
+      setTimeout(() => client.abort(), 20);
+      throw new TypeError("connect ECONNREFUSED 127.0.0.1:3000");
+    };
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    const out = captureConsole();
+    try {
+      const r = await forwardToUpstream(contextWithClient(client.signal), { model: "m" }, state);
+      expect(calls).toBe(1); // the retry never fired
+      expect(r?.status).toBe(RELAY_CLIENT_GONE_STATUS);
+      // An unconfirmed connect failure is not counted: the retry that would have
+      // decided it never ran, and an absorbed one never counts either (#80).
+      expect(state.consecutiveFail).toBe(0);
+      expect(out.lines.some((l) => l.includes("served LOCALLY"))).toBe(false);
+    } finally {
+      out.restore();
+    }
+  });
+
+  it("a departure AFTER the headers arrived leaves the forward's body to the passthrough", async () => {
+    // The link lives for the header phase only. Mutation pin: drop the
+    // `removeEventListener` in the finally and this abort reaches the body's
+    // signal — `bodySignalAborted` turns true.
+    let bodySignal: AbortSignal | undefined;
+    fetchImpl = async (_url: any, init: any) => {
+      bodySignal = init?.signal;
+      return sseResponse(RECOVERED_SSE);
+    };
+    const client = new AbortController();
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    const r = await forwardToUpstream(contextWithClient(client.signal), { model: "m" }, state);
+    expect(r?.status).toBe(200);
+    client.abort();
+    expect(bodySignal?.aborted).toBe(false);
+    expect(await drainResponse(r)).toContain("message_stop");
+  });
+
+  it("a departure while the #170 re-forward waits on headers releases it", async () => {
+    // Mutation pin: drop the re-forward's link and only the 60 s header
+    // deadline ends the second wait — the test times out red.
+    let calls = 0;
+    let reforwardAborted = false;
+    const client = new AbortController();
+    fetchImpl = (url: any, init: any) => {
+      calls++;
+      if (calls === 1) return Promise.resolve(sseDyingResponse());
+      init?.signal?.addEventListener("abort", () => (reforwardAborted = true));
+      setTimeout(() => client.abort(), 20);
+      return muteFetchImpl()(url, init);
+    };
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    const t0 = Date.now();
+    const out = await drainResponse(
+      await forwardToUpstream(contextWithClient(client.signal), { model: "m" }, state, 60_000)
+    );
+    expect(calls).toBe(2);
+    expect(reforwardAborted).toBe(true);
+    expect(Date.now() - t0).toBeLessThan(5_000);
+    expect(out).toContain("message_stop"); // the turn still ends well-formed
+    expect(state.consecutiveFail).toBe(0);
+  }, 10_000);
 });
