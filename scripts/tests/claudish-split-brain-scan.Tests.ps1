@@ -1700,7 +1700,17 @@ Describe 'split-brain-scan' {
             $saved = [System.IO.File]::ReadAllText($state)
             $o = ConvertFrom-Json -InputObject $saved
             @($o.files.PSObject.Properties).Count | Should -Be 1
-            @($o.files.PSObject.Properties.Name)[0] | Should -Be $p1
+            # The key is the path AS THE SCANNER ENUMERATED IT (the FullName
+            # Get-ChildItem hands back), which need not be spelled like $root:
+            # the GitHub runner's $env:TEMP is in 8.3 form (C:\Users\RUNNER~1\...)
+            # while an enumerated child comes back long (...\runneradmin\...).
+            # CI was red on both interpreters on 2026-12-11 with the pin joining
+            # $root, green on every seat (no seat carries a short name here).
+            # Derive the expectation the way the scanner derives its key:
+            # project dir first, then the file under its enumerated FullName.
+            $wsA = Get-ChildItem -LiteralPath $root -Directory | Where-Object { $_.Name -eq 'ws-a' } | Select-Object -First 1
+            $key1 = (Get-ChildItem -LiteralPath $wsA.FullName -Filter 'sess-1.jsonl' -File).FullName
+            @($o.files.PSObject.Properties.Name)[0] | Should -Be $key1
             # the prompt body is instruction text: it never enters the state
             $saved | Should -Not -Match ([regex]::Escape('myia-po-2026:claudish'))
             $saved | Should -Not -Match ([regex]::Escape('beta:two'))
