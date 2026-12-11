@@ -350,6 +350,13 @@ services:
       # #348 — overload-walk time budget (ms). Default 300000; 0 = off. Same
       # read-per-request class as the switch above, same container rule.
       - CLAUDISH_FAILOVER_WALK_BUDGET_MS=${CLAUDISH_FAILOVER_WALK_BUDGET_MS:-}
+      # #1651 — bound (ms) on a role NOMINAL's concurrency-slot wait. On
+      # expiry: a 529 marked x-claudish-upstream-error (a relay passes it
+      # through, #1213), then the walk-budget rule above decides — set it
+      # between the walk budget and the relay's 360 s header deadline (e.g.
+      # 330000) for "overloaded, retry" with no walk. Empty / 0 = unbounded
+      # FIFO. Read per request, same container rule.
+      - CLAUDISH_NOMINAL_QUEUE_WAIT_MS=${CLAUDISH_NOMINAL_QUEUE_WAIT_MS:-}
       # #317 — per-session output-token ceiling (option B). Both empty → inert
       # (no counting, no refusal, zero added bytes). Hub pose since 27/10:
       # WARN=5000000, CEILING=20000000 — MEASURED live from the container

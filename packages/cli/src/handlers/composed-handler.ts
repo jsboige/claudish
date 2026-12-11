@@ -78,6 +78,7 @@ import {
   STEP_SKIP_HEADER,
   encodeStepSkipHeader,
   cascadeStepBusyWaitMs,
+  nominalQueueWaitMs,
   classifyConcurrencyRefusal,
   CONCURRENCY_REFUSAL_SKIP_DETAIL,
   isStepSkipEligible,
@@ -1399,10 +1400,14 @@ export class ComposedHandler implements ModelHandler {
     try {
       response = this.provider.enqueueRequest
         ? await this.provider.enqueueRequest(doFetch, {
-            // #431 AC3: only a loop-marked CASCADE STEP attempt carries a
-            // budget — nominal / walk / non-cascade callers read undefined and
-            // keep today's unbounded FIFO.
-            busyWaitMs: cascadeStepBusyWaitMs(c),
+            // #431 AC3: a loop-marked CASCADE STEP attempt carries its own
+            // budget. #1651: a role NOMINAL attempt carries the operator's
+            // CLAUDISH_NOMINAL_QUEUE_WAIT_MS when set (the loop marks it around
+            // the nominal call only). Walk and non-cascade callers read
+            // undefined and keep the unbounded FIFO. The step's mark wins: the
+            // loop never sets both on one attempt, and a step is the caller
+            // that ACTS on the busy skip.
+            busyWaitMs: cascadeStepBusyWaitMs(c) ?? nominalQueueWaitMs(c),
             // #1239: the third wait a busy provider triggers — the transport's
             // own 429 ladder (up to 60 s, 150 s under `Retry-After: 30`) runs
             // BEFORE the patience below is ever reached.
@@ -1463,6 +1468,26 @@ export class ComposedHandler implements ModelHandler {
       // without a failure mark, and every other caller surfaces it as an
       // ordinary retryable overload.
       if (error instanceof StepBusyError) {
+        // #1651 — the bound that expired is the role NOMINAL's (no step mark
+        // on this attempt, a nominal mark present). Its 529 goes back to the
+        // client — the loop honours a skip on a step only — and a relay must
+        // pass it through, not replay it on the sidecar's own concurrency
+        // (same plan, more refusals): the #1213 marker says "the hub relays an
+        // upstream overload". The cascade then decides as for any nominal 529
+        // (#299-B: walk within the walk budget, `skipped — budget` past it).
+        // The loop never marks both on one attempt (a step mark rides a
+        // non-last step, the nominal mark stepIndex -1 only), so the nominal
+        // mark alone names the bound that expired.
+        const nominalBoundMs = nominalQueueWaitMs(c);
+        if (nominalBoundMs !== undefined) {
+          log(
+            `[NominalQueue] provider=${this.provider.displayName} model=${this.targetModel} waited=${error.waitedMs}ms bound=${nominalBoundMs}ms — no concurrency slot, 529 for the client to retry (#1651)`,
+            true // forceConsole — operational event, countable marker
+          );
+          const response = this.buildBusySkipResponse(c, error);
+          response.headers.set(UPSTREAM_ERROR_HEADER, UPSTREAM_ERROR_MARKER);
+          return response;
+        }
         // `log`, not `logStderr`: the forceConsole second argument exists only
         // on log() — several legacy logStderr(x, true) calls are standing type
         // errors in the baseline, and this change adds none.
@@ -2531,6 +2556,8 @@ export class ComposedHandler implements ModelHandler {
    * same vocabulary as the patient-backoff path) carrying the skip header so
    * the cascade advances past a non-last step with no failure mark. Last step
    * and non-cascade callers surface it as an ordinary retryable overload.
+   * #1651: the role nominal's bounded wait answers the same 529, plus the
+   * relayed-upstream marker set by the caller.
    */
   private buildBusySkipResponse(c: Context, err: StepBusyError): Response {
     const response = c.json(

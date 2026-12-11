@@ -98,8 +98,11 @@ export interface ProviderTransport {
    *
    * `opts.busyWaitMs` (#431): bound on the concurrency-slot wait for a CASCADE
    * STEP attempt — on expiry the call rejects with StepBusyError so the
-   * cascade can skip forward. Undefined (nominal, walk, non-cascade callers)
-   * keeps the unbounded FIFO of today.
+   * cascade can skip forward. #1651: a role NOMINAL attempt carries the
+   * operator's `CLAUDISH_NOMINAL_QUEUE_WAIT_MS` when set (same rejection; the
+   * handler answers a 529 the relay passes through). Undefined (walk,
+   * non-cascade callers, a nominal with the knob unset) keeps the unbounded
+   * FIFO. Either way the bound covers the FIRST admission only (CR S1).
    *
    * `opts.livenessProbe` (#1239): the request named itself a liveness probe
    * (`x-claudish-probe: 1`, handlers/shared/liveness-probe.ts). A transport
