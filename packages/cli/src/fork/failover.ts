@@ -1400,22 +1400,36 @@ export function resetStepSuccess(role: FailoverRole, idx: number): void {
  * STEP's own plan wall, read while the nominal was healthy — the nominal's
  * recovery is no evidence about that other meter. Erasing it made the bench
  * live only until the next nominal success (seconds on a busy hub), so every
- * new 1302 burst re-paid the dead round-trip. Such a record is kept while its
- * TTL still binds and dropped once it has expired, like any other. Every other
- * record keeps today's reset, so the #91/#294 recovery semantics are
- * untouched: an armed episode's marks go when the nominal is back.
+ * new 1302 burst re-paid the dead round-trip. Such a record is kept WHATEVER
+ * its TTL. Every other record keeps today's reset, so the #91/#294 recovery
+ * semantics are untouched: an armed episode's marks go when the nominal is
+ * back.
+ *
+ * #1631: the TTL condition was the defect. The record was kept only while its
+ * TTL still bound, so the next nominal success (seconds on a busy hub) replaced
+ * an EXPIRED walk-mark with `{ count: 0 }` — and the episode count went with
+ * it. `markStepFailed` then saw `prev.count === 0` and wrote `count: 1`, so
+ * the ladder `[10m, 30m, 1h, 4h, 24h]` never climbed: the step stayed on rung
+ * 1 and every walk re-paid the dead round-trip, all day (measured on the hub,
+ * 09/12 21:10Z → 10/12 00:10Z: 49 + 39 SAME episodes on the two dead steps,
+ * and only ONE climb, inside a stretch with no nominal success at all).
+ *
+ * Keeping an expired record changes nothing about PROBABILITY: an expired
+ * record is already non-binding (`isStepTtlFailed` → false), so the step stays
+ * probeable exactly as today — the readers (`resolveSkippingFailed`,
+ * `resolveTransientStep`) adjudicate through `stepTtlBinds`, not through the
+ * presence of the record. What changes is the COUNT: a failed re-probe is then
+ * a new episode on the kept count, so `count + 1` climbs the ladder. The
+ * step's OWN success (`resetStepSuccess`) still clears it to 0.
  *
  * Deliberately `isStepTtlFailed`, not `stepTtlBinds`: the latter re-resolves a
  * role-step's delegation, and this runs on the nominal's success path, where
- * nothing may arm. Keeping a role-step's record a little longer than its
- * delegation would bind is inert — both readers (`resolveSkippingFailed`,
- * `resolveTransientStep`) still adjudicate through `stepTtlBinds`. */
+ * nothing may arm. */
 export function resetAllStepFailures(role: FailoverRole): void {
   const arr = stepFailures.get(role);
   if (!arr) return;
-  const steps = rules.get(role)?.steps;
-  const kept = arr.map((f, i) =>
-    f.walkMark === true && isStepTtlFailed(f, steps?.[i]) ? f : { count: 0, lastFailure: new Date(0) }
+  const kept = arr.map((f) =>
+    f.walkMark === true ? f : { count: 0, lastFailure: new Date(0) }
   );
   if (!kept.some((f) => f.count > 0)) {
     stepFailures.delete(role);
