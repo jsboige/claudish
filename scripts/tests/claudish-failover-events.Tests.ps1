@@ -2583,7 +2583,7 @@ Describe 'the docker-logs window is bounded to one slice (#1446)' {
     It 'the glue feeds the kill flag, the verdict, the saturation and the ROOM into the slice decision and PERSISTS it (#1605)' {
         $calls = @($script:BoundAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Get-FailoverNextSlice' }, $true))
         $calls.Count | Should -Be 1
-        foreach ($p in @('CurrentSlice', 'DefaultSlice', 'MinSlice', 'LogsKilled', 'Measured', 'SliceSaturated', 'RoomToDouble')) {
+        foreach ($p in @('CurrentSlice', 'DefaultSlice', 'MinSlice', 'LogsKilled', 'Measured', 'SliceSaturated', 'RoomToDouble', 'EffectiveMinutes')) {
             $calls[0].Extent.Text | Should -Match ('-' + $p + '\s+\$')
         }
         $text = [System.IO.File]::ReadAllText($script:BoundCollectorPath)
@@ -2613,6 +2613,18 @@ Describe 'Get-FailoverNextSlice (the slice adapts to the read rate, #1605)' {
     # room to spare, reset once the collector reads its own window - and left
     # alone by every other not-measured verdict. Pure, so each decision has
     # its own pin.
+
+    It 'a killed short window shrinks the next actual window in one tick (#1614)' {
+        $since = '2026-12-11T08:00:00.000Z'
+        $until = '2026-12-11T08:12:00.000Z'
+        $width = ([datetimeoffset]::Parse($until) - [datetimeoffset]::Parse($since)).TotalMinutes
+        $next = Get-FailoverNextSlice -CurrentSlice 30 -DefaultSlice 30 -MinSlice 5 -LogsKilled $true -Measured $false -EffectiveMinutes $width
+        $next.SliceMinutes | Should -Be 6
+        $nextUntil = Get-FailoverWindowUntil -SinceUtc $since -WindowStartUtc '2026-12-11T08:27:00.000Z' -SliceMinutes $next.SliceMinutes
+        $nextUntil | Should -Be '2026-12-11T08:06:00.000Z'
+        (Get-FailoverNextSlice -CurrentSlice 30 -MinSlice 5 -LogsKilled $true -EffectiveMinutes 3).SliceMinutes | Should -Be 5
+        (Get-FailoverNextSlice -CurrentSlice 30 -MinSlice 5 -LogsKilled $true -EffectiveMinutes 60).SliceMinutes | Should -Be 15
+    }
 
     It 'a read KILLED at its bound halves the slice: 30 -> 15 -> 7 -> the ladder floors, it never rounds up' {
         $r = Get-FailoverNextSlice -CurrentSlice 30 -DefaultSlice 30 -MinSlice 5 -LogsKilled $true -Measured $false -SliceSaturated $true

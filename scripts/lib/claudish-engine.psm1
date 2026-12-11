@@ -4013,7 +4013,8 @@ function Get-FailoverNextSlice {
         [bool]$LogsKilled = $false,
         [bool]$Measured = $true,
         [bool]$SliceSaturated = $false,
-        [bool]$RoomToDouble = $false
+        [bool]$RoomToDouble = $false,
+        [double]$EffectiveMinutes = -1
     )
     $cap = [Math]::Max(1, $DefaultSlice)
     $floor = [Math]::Max(1, [Math]::Min($MinSlice, $cap))
@@ -4025,7 +4026,11 @@ function Get-FailoverNextSlice {
     else { $current = $CurrentSlice }
 
     if ($LogsKilled) {
-        $next = [int][Math]::Floor($current / 2)
+        # The failed read can be shorter than the configured slice (#1614).
+        # Negative means the caller has no usable width; retain legacy behavior.
+        $failedWidth = [double]$current
+        if ($EffectiveMinutes -ge 0) { $failedWidth = [Math]::Min($failedWidth, $EffectiveMinutes) }
+        $next = [int][Math]::Floor($failedWidth / 2)
         if ($next -lt $floor) { $next = $floor }
         $reason = if ($next -lt $current) { 'halved-after-killed-read' } else { 'held-at-floor-after-killed-read' }
         return [PSCustomObject]@{ SliceMinutes = $next; Reason = $reason }

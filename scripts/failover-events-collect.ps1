@@ -578,7 +578,14 @@ $measured = $res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence.Verdi
 # THE NEXT TICK'S SLICE (#1605), decided from what THIS tick managed. Pure
 # decision in the module; the state carries it, so the behaviour is readable
 # days later from the tick record (slice, next slice, reason, read seconds).
-$nextSlice = Get-FailoverNextSlice -CurrentSlice $currentSlice -DefaultSlice $SliceMinutes -MinSlice $MinSliceMinutes -LogsKilled $logsKilled -Measured $measured -SliceSaturated $sliceSaturated -RoomToDouble $roomToDouble
+# Parse the rendered UTC bounds, not locale-dependent strings. If parsing fails,
+# retain the previous decision rather than inventing a width.
+$effectiveMinutes = -1.0
+try {
+    $effectiveMinutes = ([datetimeoffset]::Parse($untilUtc, $Invariant) - [datetimeoffset]::Parse($sinceUtc, $Invariant)).TotalMinutes
+    if ($effectiveMinutes -lt 0) { $effectiveMinutes = -1.0 }
+} catch { $effectiveMinutes = -1.0 }
+$nextSlice = Get-FailoverNextSlice -CurrentSlice $currentSlice -DefaultSlice $SliceMinutes -MinSlice $MinSliceMinutes -LogsKilled $logsKilled -Measured $measured -SliceSaturated $sliceSaturated -RoomToDouble $roomToDouble -EffectiveMinutes $effectiveMinutes
 $logsReadText = $logsReadSec.ToString('0.0', $Invariant)
 
 # SPLIT FIRST, ALLOWLIST SECOND — both are pure functions from the module:
