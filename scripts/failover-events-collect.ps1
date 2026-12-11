@@ -172,6 +172,15 @@ param(
     # smallest line docker writes): the whole retained log, read the way
     # --since cannot lie. Shallower rungs exist only to spare the daemon a
     # full backward scan on the common cases.
+    #
+    # NOT EVERY DAEMON HONOURS A DEPTH THAT LARGE (#1641, measured on ai-01,
+    # 10/12, Docker 29.10.1, driver `local`): `logs --tail 500000` answers 0
+    # lines with exit 0 and empty stderr, where `--tail 200000` answers
+    # 191 711 lines. On such a seat the last rung is a SILENT NO-OP, and what
+    # keeps the ladder alive is the rung guard below (a probe that EXITED with
+    # nothing asks for the whole-log probe). The ceiling is a property of the
+    # daemon, not of the corpus: it cannot be derived from the log's size, so
+    # a seat that hits it must be recognised from the probe's shape.
     [int[]]$TailDepths = @(100, 10000, 100000000),
 
     [long]$MaxLogBytes = 5242880,
