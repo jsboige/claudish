@@ -713,6 +713,25 @@ line then shows that attempt as `ok`. Both conjuncts are load-bearing: a **bare*
 then spends its fallback attempt. Pins: `relay.test.ts`, "#1535" — three, one
 per mutant (marker dropped, branch dropped, status dropped).
 
+**#1636 (2026-12-11) — a probe does not wait in a concurrency queue either.**
+The change of #1239 took two waits off a probe's path (the transport's 429
+ladder, the overload patience) and left a third standing: the FIFO in front of
+a capped endpoint (`customEndpoints.<name>.maxConcurrency`). Measured 10/12:
+the deep probe's second attempt (`glm-5.3`, 30 s) sat in a FIFO whose median
+wait had reached 5 min (#1635) and died of its own deadline there — for hours,
+on two seats, against a healthy hub. The limiter now refuses a probe at once
+when no slot is free (`ProbeNoSlotError`: no waiter, no upstream call), and
+the hub answers with the 529 marked `x-claudish-upstream-error: 1` — the
+answer #1535 already reads as liveness — with one hub line, `[ProbeNoSlot] …
+(#1636)`. A free slot serves the probe as before, and a normal request keeps
+its place in the queue. Nothing is billed either way: the refusal makes no
+upstream call. The line to look for on a seat, once its hub carries it:
+`deep probe: upstream answered 529 marked x-claudish-upstream-error: 1 — that IS
+liveness (…), returning to NOMINAL` where the seat used to stay AUTONOMOUS for
+as long as the GLM queue was long. Pins:
+`liveness-probe-queue-bypass.test.ts` (both wires, both stream shapes, the
+queue measured before and after) and `handlers/shared/concurrency-limiter.test.ts`.
+
 **Rollout.** A seat needs its container recreated to produce the marker (hub) or
 to honour it (sidecar). A hub recreated first changes nothing for old relays
 (they ignore the header); a relay recreated first changes nothing against an old

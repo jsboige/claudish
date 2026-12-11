@@ -31,6 +31,14 @@
  *    without ever taking a slot, so the transport makes no upstream call for
  *    it. The wait stays unbounded otherwise — bounding the nominal's queue
  *    wait would change who pays, and that is not this knob's business.
+ *  - #1636: `acquire(waitBudgetMs?, signal?, opts?)` also takes the PROBE flag.
+ *    A liveness probe never queues: on a full cap it is refused AT ONCE
+ *    (ProbeNoSlotError), with no upstream call and nothing billed, and the
+ *    queue is left untouched. It measures whether the pipeline ANSWERS, not
+ *    whether the provider lane has room — a probe that waits in a FIFO it may
+ *    never leave dies of its own deadline while the hub is healthy, which is
+ *    the signature #1239 removed from the overload patience. A normal request
+ *    keeps its place in the FIFO.
  */
 import { log } from "../../logger.js";
 
@@ -79,6 +87,36 @@ export function isClientGoneError(err: unknown): boolean {
   );
 }
 
+/**
+ * #1636 — the refusal a PROBE gets when no slot is free right now.
+ *
+ * A liveness probe (`x-claudish-probe: 1`) measures whether the pipeline
+ * ANSWERS, not whether the provider lane has room. It used to queue like any
+ * request, so on a long queue the probe died of its own deadline IN the queue
+ * while the hub process was perfectly healthy — the very signature #1239
+ * removed from the overload patience, left standing in the FIFO. Measured:
+ * the relay deep probe (`glm-5.3`, 30 s) oscillated for hours on two seats
+ * (hub log 01:51Z → 03:41Z, ~45 probe requests from one seat alone), against a
+ * queue whose median wait had reached 5 min (#1635).
+ *
+ * So a probe does not WAIT for a slot: on a free slot it takes it as today
+ * (one tiny upstream call); on a full one it is refused AT ONCE, with no
+ * upstream call and nothing billed. The refusal is a distinct error — not
+ * `StepBusyError`, whose shape means "a BOUNDED wait expired" and whose
+ * handler path carries a skip annotation for a cascade step.
+ *
+ * A NORMAL request is untouched: it keeps its place in the FIFO.
+ */
+export class ProbeNoSlotError extends Error {
+  constructor(
+    readonly label: string,
+    readonly queued: number
+  ) {
+    super(`ConcurrencyLimiter("${label}"): no slot free now (${queued} queued) — a liveness probe does not wait`);
+    this.name = "ProbeNoSlotError";
+  }
+}
+
 export class ConcurrencyLimiter {
   private active = 0;
   private waiting: Array<() => void> = [];
@@ -103,9 +141,10 @@ export class ConcurrencyLimiter {
   async run<T>(
     task: () => Promise<T>,
     waitBudgetMs?: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    opts?: { livenessProbe?: boolean }
   ): Promise<T> {
-    const release = await this.acquire(waitBudgetMs, signal);
+    const release = await this.acquire(waitBudgetMs, signal, opts);
     try {
       return await task();
     } finally {
@@ -142,7 +181,11 @@ export class ConcurrencyLimiter {
    * on a free slot too: the 429 ladder sleeps OUTSIDE the slot, and its retry
    * for a client that left during that sleep must be refused, not run.
    */
-  async acquire(waitBudgetMs?: number, signal?: AbortSignal): Promise<() => void> {
+  async acquire(
+    waitBudgetMs?: number,
+    signal?: AbortSignal,
+    opts?: { livenessProbe?: boolean }
+  ): Promise<() => void> {
     // #1635 — a client that is already gone is not admitted at all, on a FREE
     // slot as much as behind a full one. `addEventListener("abort")` does not
     // fire for a signal that aborted before the listener existed, so behind a
@@ -152,6 +195,8 @@ export class ConcurrencyLimiter {
     // retry does not pass through the capacity branch (review of PR #1638 —
     // the check lived there, and the retry was run).
     if (signal?.aborted) throw clientGoneError();
+    // #1636 — before anything queues: a liveness probe does not.
+    this.refuseAProbeBehindAFullCap(opts);
     if (this.active >= this.max) {
       const waiter = this.enqueueWaiter();
       const bounded = waitBudgetMs !== undefined && waitBudgetMs > 0;
@@ -171,6 +216,24 @@ export class ConcurrencyLimiter {
     }
     this.active++;
     return this.grant();
+  }
+
+  /**
+   * #1636 — a liveness probe does not QUEUE. It measures whether the pipeline
+   * ANSWERS; waiting in a FIFO it may never leave is the very signature #1239
+   * removed from the overload patience. Behind a full cap it is refused at
+   * once, with no upstream call and nothing billed: the caller answers a
+   * marked 529, which is what the relay's deep probe already reads as
+   * liveness. A refusal, never a wait — `busyWaitMs` does not apply to it.
+   *
+   * It runs BEFORE the capacity branch, so `enqueueWaiter` is never reached
+   * for a probe and the queue is untouched: a probe takes no place in it, and
+   * a normal request keeps its own.
+   */
+  private refuseAProbeBehindAFullCap(opts?: { livenessProbe?: boolean }): void {
+    if (this.active >= this.max && opts?.livenessProbe === true) {
+      throw new ProbeNoSlotError(this.label, this.waiting.length);
+    }
   }
 
   /**
