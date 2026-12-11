@@ -509,9 +509,15 @@ Describe 'session-watch one run at a time, bounded steps (#1639)' {
             while (-not (Test-Path $entered) -and [datetime]::UtcNow -lt $limit) { Start-Sleep -Milliseconds 100 }
             (Test-Path $entered) | Should -Be $true
 
-            # tick B arrives while A holds the mutex
+            # tick B arrives while A holds the mutex — and comes back AT ONCE.
+            # A tick that WAITS for the previous one is the pile-up under
+            # another name: without this bound a `WaitOne(45000)` survived the
+            # bench (11/12). A wait shorter than the bound is not the pile-up.
+            $swB = [System.Diagnostics.Stopwatch]::StartNew()
             $b = Invoke-Watch $sb
+            $swB.Stop()
             $b.Code | Should -Be 0 -Because "child must exit clean; child output was: [$($b.Out)]"
+            $swB.Elapsed.TotalSeconds | Should -BeLessThan 20
             $kb = @(Get-Journal $sb)
             (@($kb | Where-Object { $_.kind -eq 'skipped' })).Count | Should -Be 1
             (@($kb | Where-Object { $_.kind -eq 'tick-duration' })).Count | Should -Be 0    # A has not closed, B did not run
