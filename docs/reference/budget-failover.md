@@ -615,6 +615,16 @@ The list is the API's vocabulary, not a model's range: a level the backend refus
 - Conclusion: the fleet keeps `medium`. The knob exists to tune on measurement, not as a quota lever.
 - Caveat: the hub's translated `resp-*.sse` captures drop `output_tokens_details.reasoning_tokens`, so a real-traffic reasoning share is not observable from them.
 
+### `CLAUDISH_CODEX_REASONING_REPLAY`
+
+The round trip of the Codex lane's encrypted reasoning (#1208): the backend is asked for `reasoning.encrypted_content` on every request (`store: false` + `include: ["reasoning.encrypted_content"]`), and before this knob the answer was thrown away — the Responses parser emitted no `thinking` block, and the request builder wrote no `reasoning` input item, so every turn of a tool loop restarted from the visible text and the tool results alone.
+
+With the switch **unset, empty or unusable = ON**, the lane closes the loop: the blob rides the `signature` of a thinking block handed to the client, under the namespace `claudish-carried:v1:` (the native path strips it — #1221), the client echoes the block back untouched, and the Codex adapter replays it as one `reasoning` input item carrying `encrypted_content`, placed before the items of its own turn. **`"0"`** (also `false`/`off`) turns BOTH legs off and restores the pre-#1208 wire exactly. Read per request, same crunch-flip rationale as the two switches above; the compose `environment:` line carries an empty default.
+
+**What is measured, and what is not.** The wire is proven: the blob leaves in the signature, and the next request of the same conversation carries it back as a `reasoning` item (pins in `thinking-signature-roundtrip.test.ts`, run against a stub upstream — no provider call, no token). The **backend's answer to that shape is NOT measured**: the probe that accepted a replayed item verbatim is of 2026-08-28 and was not re-run. The reading on the hub after deployment is the pair of numbers on the REASONING marker — `encrypted=` (what the backend gave) and `replayed=` (what the request sent back) — read over a tool loop.
+
+The **summary** is NOT carried: whether the reasoning summary should become a `thinking` block instead of answer text is the separate decision of #1208 (site 2), untouched here.
+
 # #654 — in-flight token budget per endpoint (2026-10-24)
 
 A **capacity** concern, not a budget concern despite the name: a local engine

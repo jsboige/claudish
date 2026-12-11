@@ -113,6 +113,43 @@ export function isCarriedSignature(signature: unknown): boolean {
 }
 
 /**
+ * The carried form of a blob — the ONE writer of the namespace (#1208).
+ * `blob` is the `encrypted_content` a Responses backend issued. It never holds
+ * `:` (outside every base64 alphabet), which is what lets a reader take the
+ * marker off its payload without guessing where one ends.
+ */
+export function carriedSignature(blob: string): string {
+  return CARRIED_SIGNATURE_PREFIX + blob;
+}
+
+/**
+ * The blob a carried signature holds, or null when it carries nothing: not a
+ * carried marker, or a marker with an EMPTY payload. An empty blob is not
+ * "reasoning without a body" to be replayed — it is no reasoning item at all.
+ */
+export function carriedBlob(signature: unknown): string | null {
+  if (typeof signature !== "string" || !signature.startsWith(CARRIED_SIGNATURE_PREFIX)) {
+    return null;
+  }
+  const blob = signature.slice(CARRIED_SIGNATURE_PREFIX.length);
+  return blob.length > 0 ? blob : null;
+}
+
+/**
+ * Kill switch of the round trip (#1208), read per call:
+ * `CLAUDISH_CODEX_REASONING_REPLAY=0` (also `false`/`off`) turns BOTH legs off
+ * — the Responses parser hands no carried block to the client, and the Codex
+ * adapter replays none — which restores the pre-#1208 wire exactly. Unset or
+ * empty (compose injects "") means ON. Same semantics as the lane's other
+ * switch (`codexSessionAffinityEnabled`), for the same reason: a flip must not
+ * need a rebuild to be applied.
+ */
+export function codexReasoningReplayEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const v = (env.CLAUDISH_CODEX_REASONING_REPLAY ?? "").trim().toLowerCase();
+  return !(v === "0" || v === "false" || v === "off");
+}
+
+/**
  * True when this block is a thinking block Anthropic cannot have signed.
  *
  * An ABSENT, NULL or EMPTY signature always counts. A NON-EMPTY signature is
