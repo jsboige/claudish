@@ -156,6 +156,8 @@ import {
   stepSkipDisabled,
   readStepBusyWaitMs,
   markCascadeStepAttempt,
+  readNominalQueueWaitMs,
+  markNominalQueueAttempt,
   markStepSkipEligible,
   markCascadeWalkEligible,
   isConcurrencyRefusalWalk,
@@ -2602,7 +2604,19 @@ export async function createProxyServer(
         // reroute that failed is cleared here, so a later cascade step that
         // serves is never announced as a substitution that did not happen.
         const nativeSubstitution = nativeSubstitutionOfHandler(handler);
-        response = await handler.handle(c, body);
+        // #1651 — the role NOMINAL's slot wait is bounded by
+        // CLAUDISH_NOMINAL_QUEUE_WAIT_MS (read per request; 0/unset = the
+        // unbounded FIFO). Marked around THIS call only and cleared in the
+        // finally: the #299-B walk below reuses the same Context for its step,
+        // whose bound is #431's (or none), never the nominal's. Role-less
+        // callers keep the unbounded FIFO — a notebook or SDK client with a
+        // long deadline must not start receiving 529s it never asked for.
+        markNominalQueueAttempt(c, role && stepIndex === -1 ? readNominalQueueWaitMs() : 0);
+        try {
+          response = await handler.handle(c, body);
+        } finally {
+          markNominalQueueAttempt(c, 0);
+        }
         setNativeSubstitutionForNotices(c, nativeSubstitution && response.ok ? nativeSubstitution : undefined);
         if (servingNote && !response.ok) body.system = systemBeforeNote;
         if (pinnedModel && !response.ok) body.model = modelBeforePin;

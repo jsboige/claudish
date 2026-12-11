@@ -41,6 +41,19 @@
  *    absent-field assert red (a plain endpoint ships 8361, not the verbatim
  *    16384) — the byte-identical-when-absent property bites.
  *
+ * #1651 (the role NOMINAL's bounded slot wait, `describe` "#1651"), one
+ * mutant per guard, each run against this file:
+ *  - n1: drop the `?? nominalQueueWaitMs(c)` read in composed-handler ⇒ N1,
+ *    N2, N4 red (the nominal waits unbounded, no 529).
+ *  - n2: drop the relayed-upstream marker on the nominal 529 ⇒ N1 red.
+ *  - n3: drop the `finally` clear around the nominal call ⇒ N4 red (the walk
+ *    step inherits the nominal's bound: a second `[NominalQueue]`, a 529).
+ *  - n4: drop the `role &&` term of the mark ⇒ N3 red (a role-less caller is
+ *    bounded).
+ *  - n5: drop the `stepIndex === -1` term of the mark ⇒ N5 red (the LAST
+ *    step, which #431 leaves unbounded, is bounded by the nominal's value).
+ *  - reader strictness: `step-skip.test.ts` (#1651 describe).
+ *
  * Same harness contract as proxy-server-wall-surface-route.test.ts.
  */
 
@@ -95,6 +108,8 @@ const SANDBOX_ENV_KEYS = [
   "CLAUDISH_FAILOVER_OVERLOAD_WALK",
   // K1477f shrinks the walk budget; a host value must not leak into the pins.
   "CLAUDISH_FAILOVER_WALK_BUDGET_MS",
+  // #1651 — the nominal slot-wait bound: a host value would bound K9/K12.
+  "CLAUDISH_NOMINAL_QUEUE_WAIT_MS",
   "CLAUDISH_CONTEXT_ADMISSION",
   "CLAUDISH_HEALTH_ARRIVAL_LOG",
 ];
@@ -317,6 +332,9 @@ beforeEach(() => {
         // so their limiters are built with maxConcurrency from the first use.
         "b0-ep": ep("b0", { maxConcurrency: 1 }),
         "b1-ep": ep("b1"),
+        // N4 (#1651): a second single-slot endpoint, so the nominal and the
+        // walk step can BOTH be saturated in one request.
+        "q0-ep": ep("q0", { maxConcurrency: 1 }),
         // K15 (#441): the dynamic contextLimit endpoints.
         "ctx-ep": ep("ctx", { contextLimit: 262144 }),
         "ctx-both-ep": ep("ctxb", { contextLimit: 262144, maxOutputTokens: 8000 }),
@@ -384,6 +402,7 @@ beforeEach(() => {
       if (
         line.includes("[Failover]") ||
         line.includes("[StepBusy]") ||
+        line.includes("[NominalQueue]") || // #1651
         line.includes("[ContextGuard]") ||
         line.includes("[ContextAdmission]") ||
         line.includes("[EventLoop]") || // #615 review point 1
@@ -403,6 +422,7 @@ beforeEach(() => {
       if (
         line.includes("[Failover]") ||
         line.includes("[StepBusy]") ||
+        line.includes("[NominalQueue]") || // #1651
         line.includes("[ContextGuard]") ||
         line.includes("[ContextAdmission]") ||
         line.includes("[EventLoop]") || // #615 review point 1
@@ -1062,6 +1082,214 @@ describe("#431 — a cascade step that cannot take the request skips forward", (
  *    target role's whole path ⇒ K26 red (a doomed, fully-declared delegation
  *    pays its round-trips); n6b: skip the target role's nominal ⇒ K26b red.
  */
+describe("#1651 — the role nominal's slot wait is bounded, the 529 is relayed", () => {
+  /** The nominal is a single-slot endpoint; the sonnet cascade sits beneath
+   * it, NOT armed (attempt 0 is the nominal — no AUTO, same shape as K1477f). */
+  function nominalOn(nominal: string, steps: string): void {
+    resetFailoverForTests({ CLAUDISH_FAILOVER_SONNET: steps });
+    setRoleNominalResolver((r) => (r === "sonnet" ? nominal : undefined));
+  }
+  /** Every holder of this block, released after each test even when an
+   * assert failed first: a slot left held would saturate the endpoint's
+   * limiter for the NEXT test and turn one red pin into five. */
+  let holders: Array<() => void> = [];
+  afterEach(() => {
+    for (const release of holders.splice(0)) release();
+  });
+  /** Call #0 of `tag` holds the single slot until released; later calls
+   * answer ok (a per-call holder would leave EVERY later fetch pending). */
+  function holdFirst(tag: string): () => void {
+    let resolveHeld: ((r: Response) => void) | undefined;
+    let n = 0;
+    upstreamAnswer[tag] = () =>
+      n++ === 0
+        ? new Promise<Response>((resolve) => { resolveHeld = resolve; })
+        : Promise.resolve(okSse(`ok-from-${tag}`, `fake-${tag}`));
+    const release = () => {
+      resolveHeld?.(okSse(`ok-from-${tag}`, `fake-${tag}`));
+      resolveHeld = undefined;
+    };
+    holders.push(release);
+    return release;
+  }
+
+  // AC2 + AC3 (bound ABOVE the walk budget, the deploy shape: 330 s > 300 s).
+  test("N1: bound above the walk budget → marked 529 after the bound, `skipped — budget`, no walk, no state", async () => {
+    await spin({ sonnet: "b0-ep@fake-b0" });
+    nominalOn("b0-ep@fake-b0", "s0-ep@fake-s0>s1-ep@fake-s1");
+    process.env.CLAUDISH_NOMINAL_QUEUE_WAIT_MS = "150";
+    process.env.CLAUDISH_FAILOVER_WALK_BUDGET_MS = "20";
+    const release = holdFirst("b0");
+
+    const r1p = postMessage({ session: "n1-hold", content: "hold the slot" });
+    await new Promise((r) => setTimeout(r, 400));
+    expect(calls.b0).toBe(1);
+
+    const t0 = Date.now();
+    const r2 = await postMessage({ session: "n1-wait" });
+    const waited = Date.now() - t0;
+    expect(r2.status).toBe(529);
+    // THE PIN: a relay passes this through (#1213) instead of replaying it on
+    // the sidecar's own concurrency.
+    expect(r2.headers.get("x-claudish-upstream-error")).toBe("1");
+    expect(r2.headers.get("x-claudish-step-skip") ?? "").toContain("busy");
+    expect(waited).toBeGreaterThanOrEqual(140);
+    expect(waited).toBeLessThan(2000); // the bound, never the holder's lease
+    const line = markerLog.filter((l) => l.includes("[NominalQueue]"));
+    expect(line.length).toBe(1);
+    expect(line[0]).toContain("bound=150ms");
+    expect(line[0]).toContain("(#1651)");
+    expect(markerLog.some((l) => l.includes("WALK sonnet skipped — budget") && l.includes("HTTP 529"))).toBe(true);
+    expect(markerLog.some((l) => l.includes("WALK sonnet one-shot"))).toBe(false);
+    expect(markerLog.some((l) => l.includes("[StepBusy]"))).toBe(false);
+    expect(calls.s0 ?? 0).toBe(0);
+    expect(calls.s1 ?? 0).toBe(0);
+
+    // No markFail / wall / arm / step mark: once the slot frees, a fresh
+    // session resolves the nominal again and is served by it.
+    release();
+    await r1p;
+    const r3 = await postMessage({ session: "n1-after" });
+    expect(r3.status).toBe(200);
+    expect(await responseText(r3)).toContain("ok-from-b0");
+    expect(calls.b0).toBe(2);
+    expect(calls.s0 ?? 0).toBe(0);
+  }, 30_000);
+
+  // AC3, second half: a bound BELOW the walk budget walks — today's #299-B.
+  test("N2: bound below the walk budget → the #299-B walk serves the turn from the first step", async () => {
+    await spin({ sonnet: "b0-ep@fake-b0" });
+    nominalOn("b0-ep@fake-b0", "s0-ep@fake-s0>s1-ep@fake-s1");
+    process.env.CLAUDISH_NOMINAL_QUEUE_WAIT_MS = "150"; // walk budget: default 300 s
+    const release = holdFirst("b0");
+
+    const r1p = postMessage({ session: "n2-hold", content: "hold the slot" });
+    await new Promise((r) => setTimeout(r, 400));
+    expect(calls.b0).toBe(1);
+
+    const r2 = await postMessage({ session: "n2-wait" });
+    expect(r2.status).toBe(200);
+    expect(await responseText(r2)).toContain("ok-from-s0");
+    expect(markerLog.some((l) => l.includes("[NominalQueue]") && l.includes("bound=150ms"))).toBe(true);
+    expect(markerLog.some((l) => l.includes("WALK sonnet one-shot"))).toBe(true);
+    expect(markerLog.some((l) => l.includes("WALK sonnet skipped"))).toBe(false);
+    expect(calls.s0).toBe(1);
+    release();
+    await r1p;
+  }, 30_000);
+
+  // AC1: unset keeps the FIFO, and the bound is the ROLE nominal's only.
+  test("N3: a role-less caller keeps the unbounded FIFO with the bound set; a role nominal with it unset too", async () => {
+    await spin({ sonnet: "b0-ep@fake-b0" });
+    resetFailoverForTests({}); // no cascade — K9's shape
+    setRoleNominalResolver(() => undefined);
+    process.env.CLAUDISH_NOMINAL_QUEUE_WAIT_MS = "100";
+    let release = holdFirst("b0");
+
+    const r1p = postMessage({ model: "b0-ep@fake-b0", content: "hold" });
+    await new Promise((r) => setTimeout(r, 400));
+    expect(calls.b0).toBe(1);
+    let r2done = false;
+    const r2p = postMessage({ model: "b0-ep@fake-b0", content: "waiter" }).then((r) => {
+      r2done = true;
+      return r;
+    });
+    await new Promise((r) => setTimeout(r, 400));
+    expect(r2done).toBe(false); // still queued: an explicit provider@model has no role
+    release();
+    expect((await r2p).status).toBe(200);
+    await r1p;
+    expect(markerLog.some((l) => l.includes("[NominalQueue]"))).toBe(false);
+
+    // Same shape, ROLE nominal, knob unset ⇒ today's FIFO.
+    delete process.env.CLAUDISH_NOMINAL_QUEUE_WAIT_MS;
+    nominalOn("b0-ep@fake-b0", "s0-ep@fake-s0>s1-ep@fake-s1");
+    calls = {};
+    release = holdFirst("b0");
+    const r3p = postMessage({ session: "n3-hold", content: "hold" });
+    await new Promise((r) => setTimeout(r, 400));
+    expect(calls.b0).toBe(1);
+    let r4done = false;
+    const r4p = postMessage({ session: "n3-wait" }).then((r) => {
+      r4done = true;
+      return r;
+    });
+    await new Promise((r) => setTimeout(r, 400));
+    expect(r4done).toBe(false);
+    release();
+    const r4 = await r4p;
+    expect(r4.status).toBe(200);
+    expect(await responseText(r4)).toContain("ok-from-b0");
+    await r3p;
+    expect(markerLog.some((l) => l.includes("[NominalQueue]"))).toBe(false);
+    expect(calls.s0 ?? 0).toBe(0);
+  }, 30_000);
+
+  // The walk reuses the nominal's Context: the mark must not ride into it.
+  test("N4: the walk step is not bounded by the nominal's mark — it waits for its own slot", async () => {
+    await spin({ sonnet: "q0-ep@fake-q0" });
+    nominalOn("q0-ep@fake-q0", "b0-ep@fake-b0>s1-ep@fake-s1");
+    process.env.CLAUDISH_NOMINAL_QUEUE_WAIT_MS = "150"; // below the 300 s budget: it walks
+    const releaseB0 = holdFirst("b0");
+    const releaseQ0 = holdFirst("q0");
+
+    // Saturate the walk step through a role-less caller (unbounded, no walk).
+    const rb = postMessage({ model: "b0-ep@fake-b0", content: "hold b0" });
+    // Saturate the nominal through a first sonnet turn.
+    const rq = postMessage({ session: "n4-hold", content: "hold q0" });
+    await new Promise((r) => setTimeout(r, 400));
+    expect(calls.b0).toBe(1);
+    expect(calls.q0).toBe(1);
+
+    let r2done = false;
+    const r2p = postMessage({ session: "n4-wait" }).then((r) => {
+      r2done = true;
+      return r;
+    });
+    await new Promise((r) => setTimeout(r, 900));
+    // The nominal's bound expired once and the walk started; the step is
+    // queued behind its holder, unbounded (#431 never marks a walk attempt).
+    expect(markerLog.filter((l) => l.includes("[NominalQueue]")).length).toBe(1);
+    expect(markerLog.some((l) => l.includes("WALK sonnet one-shot"))).toBe(true);
+    expect(r2done).toBe(false);
+    releaseB0();
+    const r2 = await r2p;
+    expect(r2.status).toBe(200);
+    expect(await responseText(r2)).toContain("ok-from-b0");
+    expect(markerLog.filter((l) => l.includes("[NominalQueue]")).length).toBe(1);
+    releaseQ0();
+    await rb;
+    await rq;
+  }, 30_000);
+
+  // AC1: cascade steps keep their #431 budget — here the LAST step, which
+  // #431 leaves unbounded, must not borrow the nominal's bound.
+  test("N5: the last cascade step keeps its unbounded wait with the nominal bound set", async () => {
+    await spin();
+    resetCascade(cascadeEnv("b0-ep@fake-b0")); // armed, single step: b0 IS the last step
+    process.env.CLAUDISH_NOMINAL_QUEUE_WAIT_MS = "100";
+    upstreamAnswer.nm = () => quotaWall402();
+    const release = holdFirst("b0");
+
+    const r1p = postMessage({ session: "n5-hold", content: "hold the slot" });
+    await new Promise((r) => setTimeout(r, 400));
+    expect(calls.b0).toBe(1);
+    let r2done = false;
+    const r2p = postMessage({ session: "n5-wait", content: "waiter" }).then((r) => {
+      r2done = true;
+      return r;
+    });
+    await new Promise((r) => setTimeout(r, 400));
+    expect(r2done).toBe(false); // still queued — no bounded 529 on a step
+    expect(markerLog.some((l) => l.includes("[NominalQueue]"))).toBe(false);
+    release();
+    const r2 = await r2p;
+    expect(r2.status).toBe(200);
+    expect(await responseText(r2)).toContain("ok-from-b0");
+    await r1p;
+  }, 30_000);
+});
+
 describe("#565 — a request no declared window can take is refused at admission", () => {
   test("K20: oversized prompt on a path where EVERY candidate declares → labeled recovery turn, ZERO upstream calls", async () => {
     // The nominal declares 262 144, the step 32 768: nothing on the path is
