@@ -16,8 +16,14 @@ Usage: python backcensus.py --hourly 2026-12-10 [2026-12-11 ...]
   - un nom dont l'horodatage n'est pas <YYYY-MM-DD>THH-MM-SS-mmmZ est compte dans une
     cellule declaree `unparsed-stamp`, jamais rejete en silence : la somme des lignes
     horaires est celle du census du jour ;
+  - un horodatage dont la FORME est complete mais l'heure est impossible (T24, minute
+    60, seconde 60) est declare lui aussi, jamais place dans une heure : sinon le
+    nom serait au census du jour et dans aucune ligne horaire ;
   - une capture resp-* est horodatee a la FERMETURE du flux : le tableau date des
-    fermetures. Il date une transition, il n'en attribue pas la cause.
+    fermetures. Il date une transition, il n'en attribue pas la cause ;
+  - le corpus lu est celui du HUB : une reponse servie par un sidecar en AUTONOMOUS
+    n'y est pas, donc une heure a zero peut vouloir dire « rien n'a ete servi » ou
+    « le trafic a ete servi par un sidecar ». Le tableau ne l'attribue pas.
 """
 import os
 import re
@@ -37,6 +43,14 @@ STAMP = re.compile(
     r'^resp-\d+-r\d+-(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-\d{3}Z-(.+)$')
 UNPARSED = 'unparsed-stamp'
 NO_HOUR = '??'   # la ligne des noms dont l'horodatage n'a pas la forme complete
+
+# Un horodatage hors intervalle (heure 24, minute 60, seconde 60) est IMPOSSIBLE :
+# la ligne `??` est le seul endroit ou il peut etre compte, sinon la somme des lignes
+# horaires ne serait plus celle du census du jour (le nom existe, la ligne pas).
+# La forme du nom ne suffit pas : `T24-00-00-000Z` matche `(\d{2})` comme heure.
+def _in_range(*bounds):
+    """bounds = ((value, max), ...) : chaque valeur est dans [0, max]."""
+    return all(0 <= v <= mx for v, mx in bounds)
 
 
 def backend_of(rest):
@@ -68,6 +82,10 @@ for e in os.scandir(D):
         per_hour[(day, NO_HOUR)][UNPARSED] += 1
         continue
     hh, mm, ss = s.group(2), s.group(3), s.group(4)
+    if not _in_range((int(hh), 23), (int(mm), 59), (int(ss), 59)):
+        # la forme est complete mais l'heure est impossible : declare, jamais place
+        per_hour[(day, NO_HOUR)][UNPARSED] += 1
+        continue
     per_hour[(day, hh)][kind] += 1
     stamp = f'{hh}:{mm}:{ss}'
     first, last = edges.get((day, kind), (stamp, stamp))
@@ -89,6 +107,7 @@ for day in DAYS:
         print('    par heure : aucune reponse ce jour')
         continue
     print('    par heure, a la fermeture du flux :')
+    print('    (corpus du hub seul — les reponses servies par un sidecar en AUTONOMOUS ne sont pas dans ce tableau)')
     print('    heure |     total | ' + ' | '.join(f'{k:>26s}' for k in tags))
     hours = [f'{h:02d}' for h in range(24)] + ([NO_HOUR] if per_hour[(day, NO_HOUR)] else [])
     for hh in hours:

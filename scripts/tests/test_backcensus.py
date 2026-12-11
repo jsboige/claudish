@@ -123,6 +123,9 @@ def test_hourly_rows_and_zero_hours():
     d = _corpus("bc-hourly-", FILES)
     code, out, err = _run(d, "--hourly", DAY)
     assert code == 0, (code, err)
+    # the table declares its blind spot: a zero hour can also mean "served by a
+    # sidecar in AUTONOMOUS", whose captures never reach the hub corpus
+    assert "corpus du hub seul" in out and "AUTONOMOUS" in out, out
     tags, rows = _rows(out)
     assert tags == [NATIVE, "openai", "responses", "anthropic", "unparsed-stamp"], tags
     assert [h for h, _ in rows] == [f"{h:02d}" for h in range(24)] + ["??"], rows
@@ -159,6 +162,60 @@ def test_unparsed_stamp_declared_and_rows_sum_to_the_day():
     # the declared cell is exactly what the hours cannot place
     declared = sum(c[tags.index("unparsed-stamp")] for _, c in rows)
     assert declared == 1, declared
+
+
+def test_out_of_range_stamp_is_declared_and_rows_still_sum_to_the_day():
+    """A name whose stamp has the full FORM but an impossible hour/minute/second.
+
+    `T24-00-00-000Z` matches the stamp pattern (the hour is `(\\d{2})`), so the
+    name is counted in the day census — it must then be counted somewhere in the
+    hourly table too, or the rows stop summing to the day.
+    """
+    names = (
+        f"resp-1-r0001-{DAY}T06-59-59-000Z-native-claude-opus-5-5.sse",
+        f"resp-1-r0002-{DAY}T24-00-00-000Z-native-claude-sonnet-5-5.sse",
+        f"resp-1-r0003-{DAY}T12-60-00-000Z-openai-gpt-6-1.sse",
+        f"resp-1-r0004-{DAY}T12-00-60-000Z-openai-gpt-6-1.sse",
+    )
+    d = _corpus("bc-range-", names)
+    code, out, err = _run(d, "--hourly", DAY)
+    assert code == 0, (code, err)
+    tags, rows = _rows(out)
+    assert tags == [NATIVE, "openai", "unparsed-stamp"], tags
+    cells = sum(sum(c) for _, c in rows)
+    day_total = int(out.splitlines()[0].split(":")[1].split("resp")[0].strip().replace(",", ""))
+    assert day_total == 4, out
+    assert cells == day_total, (cells, day_total)
+    # the three impossible stamps are DECLARED, never placed in an hour
+    declared = sum(c[tags.index("unparsed-stamp")] for _, c in rows)
+    assert declared == 3, declared
+    # and no row beyond 23 holds one of them
+    by = dict(rows)
+    assert by["06"] == [1, 0, 0], by
+    assert by["12"] == [0, 0, 0], by
+    assert by["??"] == [0, 0, 3], by
+    assert [h for h, _ in rows] == [f"{h:02d}" for h in range(24)] + ["??"], rows
+
+
+def test_midnight_response_lands_in_hour_00_and_is_the_first():
+    """A response closed at 00:xx belongs to row 00 — and is the tag's FIRST.
+
+    Without a midnight fixture, a mutant that files every hour under 01 survives.
+    """
+    names = (
+        f"resp-1-r0001-{DAY}T00-00-01-000Z-native-claude-opus-5-5.sse",
+        f"resp-1-r0002-{DAY}T00-30-00-000Z-native-claude-sonnet-5-5.sse",
+        f"resp-1-r0003-{DAY}T07-15-00-000Z-responses-gpt-6-1.sse",
+    )
+    d = _corpus("bc-midnight-", names)
+    code, out, err = _run(d, "--hourly", DAY)
+    assert code == 0, (code, err)
+    tags, rows = _rows(out)
+    by = dict(rows)
+    assert by["00"] == [2, 0], by
+    assert by["07"] == [0, 1], by
+    e = dict((t, (f, l)) for t, f, l in _edges(out))
+    assert e[NATIVE] == ("00:00:01", "00:30:00"), e
 
 
 def test_other_day_req_and_empty_day():
