@@ -2602,6 +2602,61 @@ Describe 'the docker-logs window is bounded to one slice (#1446)' {
         ([regex]::Matches($text, '\$logsKilled = \$true')).Count | Should -Be 1
         ($text -match '\$res\.Ok = \$false\s*\r?\n\s*\$logsKilled = \$true') | Should -Be $true
     }
+
+    It 'the glue feeds the slice decision the width of the window it read, taken from the module and computed nowhere else (#1614)' {
+        # The width computed at the call site IS the fix. A reversed
+        # subtraction, or a parse that always lands in its catch, reverts to
+        # the legacy halving with every behavioural pin green - so the shape
+        # of the call is pinned, bound by bound.
+        $decision = { param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Get-FailoverNextSlice' }
+        $widthOf = { param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Get-FailoverWindowMinutes' }
+        $calls = @($script:BoundAst.FindAll($decision, $true))
+        $calls.Count | Should -Be 1
+        $calls[0].Extent.Text | Should -Match '-EffectiveMinutes\s+\(\s*Get-FailoverWindowMinutes\s+-SinceUtc\s+\$sinceUtc\s+-UntilUtc\s+\$untilUtc\s*\)\s*$'
+        @($calls[0].FindAll($widthOf, $true)).Count | Should -Be 1
+        # ONE site in the whole glue: no second computation of the same width
+        @($script:BoundAst.FindAll($widthOf, $true)).Count | Should -Be 1
+        # and no instant subtracted from another for that decision
+        $subtract = { param($x) $x -is [System.Management.Automation.Language.BinaryExpressionAst] -and $x.Operator -eq [System.Management.Automation.Language.TokenKind]::Minus -and $x.Left.Extent.Text -match '::Parse\(' -and $x.Right.Extent.Text -match '::Parse\(' }
+        @($script:BoundAst.FindAll($subtract, $true)).Count | Should -Be 0
+    }
+}
+
+Describe 'Get-FailoverWindowMinutes (the width a read was actually given, #1614)' {
+    # An up-to-date collector closes its window at the window start, shorter
+    # than the slice. This is the one place the width of THAT window is
+    # computed, so that a killed short window shrinks the next one by its own
+    # width; -1 tells the slice decision to keep the legacy halving.
+    It 'returns the width in minutes, and -1 for any width it cannot trust' {
+        (Get-FailoverWindowMinutes -SinceUtc '2026-12-11T08:00:00.000Z' -UntilUtc '2026-12-11T08:12:00.000Z') | Should -Be 12
+        (Get-FailoverWindowMinutes -SinceUtc '2026-12-11T08:00:00.000Z' -UntilUtc '2026-12-11T10:00:00.000Z') | Should -Be 120
+        (Get-FailoverWindowMinutes -SinceUtc '2026-12-11T08:00:00.000Z' -UntilUtc '2026-12-11T08:00:15.000Z') | Should -Be 0.25
+        # both bounds at the same instant: a real width of zero, not the sentinel
+        (Get-FailoverWindowMinutes -SinceUtc '2026-12-11T08:00:00.000Z' -UntilUtc '2026-12-11T08:00:00.000Z') | Should -Be 0
+    }
+
+    It 'reads the bounds invariant: the seat locale does not move them' {
+        $wide = Get-FailoverWindowMinutes -SinceUtc '2026-12-11T23:30:00.000Z' -UntilUtc '2026-12-12T00:15:00.000Z'
+        $wide | Should -Be 45
+        $prev = [System.Threading.Thread]::CurrentThread.CurrentCulture
+        try {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('fr-FR')
+            (Get-FailoverWindowMinutes -SinceUtc '2026-12-11T23:30:00.000Z' -UntilUtc '2026-12-12T00:15:00.000Z') | Should -Be 45
+        } finally {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = $prev
+        }
+    }
+
+    It 'an unparsable bound is no width at all: -1, never 0 and never a throw' {
+        (Get-FailoverWindowMinutes -SinceUtc '2026-12-11T08:00:00.000Z' -UntilUtc 'not-a-date') | Should -Be -1
+        (Get-FailoverWindowMinutes -SinceUtc '2026-12-11T08:00:00.000Z' -UntilUtc '') | Should -Be -1
+        (Get-FailoverWindowMinutes -SinceUtc '' -UntilUtc '2026-12-11T08:12:00.000Z') | Should -Be -1
+        (Get-FailoverWindowMinutes -SinceUtc '' -UntilUtc '') | Should -Be -1
+    }
+
+    It 'an upper bound before the lower one is no width either: -1' {
+        (Get-FailoverWindowMinutes -SinceUtc '2026-12-11T08:12:00.000Z' -UntilUtc '2026-12-11T08:00:00.000Z') | Should -Be -1
+    }
 }
 
 Describe 'Get-FailoverNextSlice (the slice adapts to the read rate, #1605)' {
@@ -2613,6 +2668,24 @@ Describe 'Get-FailoverNextSlice (the slice adapts to the read rate, #1605)' {
     # room to spare, reset once the collector reads its own window - and left
     # alone by every other not-measured verdict. Pure, so each decision has
     # its own pin.
+
+    It 'a killed short window shrinks the next actual window in one tick (#1614)' {
+        $since = '2026-12-11T08:00:00.000Z'
+        $until = '2026-12-11T08:12:00.000Z'
+        # the width comes from the module, the same call the glue makes
+        $width = Get-FailoverWindowMinutes -SinceUtc $since -UntilUtc $until
+        $width | Should -Be 12
+        $next = Get-FailoverNextSlice -CurrentSlice 30 -DefaultSlice 30 -MinSlice 5 -LogsKilled $true -Measured $false -EffectiveMinutes $width
+        $next.SliceMinutes | Should -Be 6
+        $nextUntil = Get-FailoverWindowUntil -SinceUtc $since -WindowStartUtc '2026-12-11T08:27:00.000Z' -SliceMinutes $next.SliceMinutes
+        $nextUntil | Should -Be '2026-12-11T08:06:00.000Z'
+        (Get-FailoverNextSlice -CurrentSlice 30 -MinSlice 5 -LogsKilled $true -EffectiveMinutes 3).SliceMinutes | Should -Be 5
+        (Get-FailoverNextSlice -CurrentSlice 30 -MinSlice 5 -LogsKilled $true -EffectiveMinutes 60).SliceMinutes | Should -Be 15
+    }
+
+    It 'a kill on a window of ZERO width goes to the floor: an already empty window has nothing left to halve (#1614)' {
+        (Get-FailoverNextSlice -CurrentSlice 30 -MinSlice 5 -LogsKilled $true -EffectiveMinutes 0).SliceMinutes | Should -Be 5
+    }
 
     It 'a read KILLED at its bound halves the slice: 30 -> 15 -> 7 -> the ladder floors, it never rounds up' {
         $r = Get-FailoverNextSlice -CurrentSlice 30 -DefaultSlice 30 -MinSlice 5 -LogsKilled $true -Measured $false -SliceSaturated $true
