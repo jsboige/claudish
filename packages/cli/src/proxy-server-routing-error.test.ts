@@ -78,6 +78,11 @@ const PROVIDER_ENV_KEYS = [
   // bare relay seat sandbox needs the same determinism as the credential vars:
   // a host that exports "0" must not silently turn the new tests green).
   "CLAUDISH_RELAY_LOCAL_REFUSAL_503",
+  // The default provider — the fallback hop appended to every bare-name chain.
+  // A host that exports one (or an OPENROUTER_API_KEY, which promotes
+  // openrouter) would FILL the empty chain the #1634-review pin needs to stay
+  // empty, and the pin would measure the host instead of the code.
+  "CLAUDISH_DEFAULT_PROVIDER",
 ];
 const savedEnv: Record<string, string | undefined> = {};
 
@@ -694,6 +699,67 @@ describe("#1634 relay seat: an EXPLICIT known-provider spec with no credential i
     expect(isQuotaExhaustion(429, message)).toBe(false);
     // Positive control — the predicate is not vacuous on this call shape.
     expect(isQuotaExhaustion(429, "Rate limited: weekly usage limit reached")).toBe(true);
+  });
+});
+
+// ---- #1634 review 11/12: the OTHER chain-miss reasons stay terminal 400 -----
+//
+// `RoutingError` defaults to kind `chain-miss`, and the bare-model throw
+// (proxy-server.ts:1669) carries ANY `plan.reason` from the router — not only
+// the missing-credential one. The router has three (providers/routing-rules.ts:
+// `No routing rule matched "<model>".` (:426), `No credentialed providers in
+// chain for "<model>" …` (:448) and `No providers available for "<model>".`
+// (:449)), and only the middle one is the class the 503 exists for.
+//
+// The empty chain is the operator's DELIBERATE no-route outcome: `routing["*"]
+// = []` plus a present-empty `CLAUDISH_DEFAULT_PROVIDER` (env form only — a
+// config `""` is dropped by a truthiness guard). Retrying it would be the loop
+// #1534 closed for the unknown provider: nothing can serve it, and the same
+// answer comes from the hub.
+describe("#1634 review 11/12: an empty chain is the operator's no-route, not a retryable 503", () => {
+  // The name carries a "/": a bare name WITHOUT one is classified
+  // `native-anthropic` by the parser, and the native-lane credential guard
+  // refuses it (403) BEFORE the router is consulted — the empty chain would
+  // never be reached. A "/" name is classified `unknown`, so it reaches
+  // route() and the empty chain is what answers.
+  const EMPTY_CHAIN_MODEL = "empty-chain-model-1634/v1";
+
+  test("RED PIN: a relay seat + an empty chain → terminal 400, no retry-after, no #1405 message", async () => {
+    // The strict no-fallback shape: an empty catch-all AND a present-empty
+    // default provider, so the chain stays empty (env form — the config `""`
+    // is dropped by a truthiness guard and would fall back to openrouter).
+    writeConfig({ routing: { "*": [] } });
+    process.env.CLAUDISH_DEFAULT_PROVIDER = "";
+    const port = await spinRelay(false);
+    const { result, lines } = await withJournal(() => ask(port, EMPTY_CHAIN_MODEL));
+
+    // The router's reason is the EMPTY CHAIN's, not the missing-credential one.
+    expect(result.raw?.error?.message).toContain(`No routing rule matched "${EMPTY_CHAIN_MODEL}"`);
+    expect(result.raw?.error?.message).not.toContain("No credentialed providers in chain for");
+    // Terminal, exactly like the plain-seat no-route: no Anthropic SDK retries
+    // a 400, and nothing can serve this request.
+    expect(result.status).toBe(400);
+    expect(result.raw?.type).toBe("error");
+    // NOT the #1405 class: no retry-after, and none of its wording.
+    expect(result.headers.get("retry-after")).toBeNull();
+    expect(result.raw?.error?.message).not.toContain("answered");
+    expect(result.raw?.error?.message).not.toContain("holds no credential");
+    expect(result.raw?.error?.message).not.toContain("Retry shortly");
+    // And no refusal line: the relay-local refusal never fired.
+    expect(relayRefusalLine(lines)).toBeUndefined();
+  });
+
+  test("CONTROL: the same empty chain on a PLAIN seat (no relay) is also a terminal 400", async () => {
+    writeConfig({ routing: { "*": [] } });
+    process.env.CLAUDISH_DEFAULT_PROVIDER = "";
+    const port = await spin();
+    const { status, raw, headers } = await ask(port, EMPTY_CHAIN_MODEL);
+
+    // The control that proves the relay is not the variable in the pin above:
+    // same config, no relay → the same terminal 400.
+    expect(status).toBe(400);
+    expect(raw?.error?.message).toContain(`No routing rule matched "${EMPTY_CHAIN_MODEL}"`);
+    expect(headers.get("retry-after")).toBeNull();
   });
 });
 
