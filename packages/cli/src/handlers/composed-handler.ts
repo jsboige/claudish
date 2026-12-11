@@ -87,7 +87,7 @@ import {
   read1302PatienceBoundMs,
   markBoundedPatienceExhausted,
 } from "./shared/step-skip.js";
-import { StepBusyError } from "./shared/concurrency-limiter.js";
+import { isClientGoneError, StepBusyError } from "./shared/concurrency-limiter.js";
 import { extractSessionKey, isQuotaExhaustion } from "../fork/failover.js";
 import { recordSessionBudgetOutput } from "../fork/session-budget.js";
 import { recordLaneBudgetOutput } from "../fork/lane-budget.js";
@@ -437,6 +437,34 @@ export function syncClientAbortSignal(
 ): AbortSignal | undefined {
   if (payload?.stream === true) return undefined;
   return c.req?.raw?.signal;
+}
+
+/**
+ * #1635 — the client-gone signal for the ADMISSION (the concurrency FIFO wait),
+ * bound for every request, streaming or not.
+ *
+ * `syncClientAbortSignal` is `undefined` for `stream:true` because its signal
+ * rides the upstream FETCH, and the streaming path owns its own contract. The
+ * limiter's wait needs none of that. `c.req.raw.signal` is the one abort
+ * `@hono/node-server` raises on `outgoing` "close" whenever the response was
+ * not fully written (dist/listener.js L542-548 of 1.19.6, read not assumed): it
+ * does not ask whether the answer would have streamed. During the FIFO wait
+ * nothing has been written, so a queued STREAMING client that closes its
+ * socket aborts this signal exactly as a `stream:false` one does.
+ *
+ * That wider scope is the point. Reported in the review of PR #1638 (measured
+ * on the hub po-2025, 10/12 04:10Z-04:50Z, glm-5.4): 45 dead requests, every
+ * one `stream:true`, 0 `stream:false` — an admission signal scoped like the
+ * fetch signal would have spliced none of the population #1635 measured.
+ *
+ * This signal is handed to the transport's admission ONLY and never rides a
+ * fetch: #1209's scoping of the streaming path is untouched (pinned by name
+ * next to it: "a streaming client's signal is NOT the upstream's").
+ *
+ * Exported for the seam pins in `proxy-server-client-gone.test.ts`.
+ */
+export function syncAdmissionSignal(c: Context): AbortSignal | undefined {
+  return c.req?.raw?.signal ?? undefined;
 }
 
 /**
@@ -1321,6 +1349,9 @@ export class ComposedHandler implements ModelHandler {
     // transport's own signal (LocalProviderTransport's 10-min timeout) is
     // combined, never replaced. See syncClientAbortSignal above.
     const clientGone = syncClientAbortSignal(c, payload);
+    // #1635 — the admission's own signal: the same one for `stream:false`, and
+    // the request's raw signal for `stream:true`. See syncAdmissionSignal.
+    const admissionGone = syncAdmissionSignal(c);
     const fetchInit = clientGone
       ? { ...requestInit, signal: combineAbortSignals(requestInit.signal, clientGone) }
       : requestInit;
@@ -1376,6 +1407,14 @@ export class ComposedHandler implements ModelHandler {
             // own 429 ladder (up to 60 s, 150 s under `Retry-After: 30`) runs
             // BEFORE the patience below is ever reached.
             livenessProbe: isLivenessProbe(c),
+            // #1635 — the client's signal, so a capped transport's FIFO never
+            // holds a waiter whose client is gone: it is spliced out, no slot,
+            // no upstream call. This is the ADMISSION signal, bound for
+            // `stream:true` too — `clientGone` is undefined there (#1209), and
+            // the dead population is streaming. The catch below answers a
+            // rejected admission as client-gone, gated on the limiter's exact
+            // marker (never the error class, which transports re-label).
+            signal: admissionGone,
           })
         : await doFetch();
     } catch (error: any) {
@@ -1391,6 +1430,25 @@ export class ComposedHandler implements ModelHandler {
       // would miss the very case this fixes. The class is still named in the
       // line below, which is what keeps a genuine provider failure legible
       // when the client happened to leave at the same moment.
+      // #1635 — SPLICED: the limiter refused this admission because the client
+      // had already left. Nothing was issued, so nothing is owed — no stats
+      // event, no failure report or mark, no cascade step, no retry — and the
+      // answer is #1209's marked one. Two arrivals, one refusal: the client
+      // left while the request was queued behind a full cap (a waiter spliced
+      // out of the FIFO), or during a 429 backoff — that sleep holds no slot,
+      // so its retry meets a free one and is refused there too.
+      // The gate is the limiter's EXACT marker, not the signal: for a
+      // `stream:true` request the fetch signal above is `undefined`, so a
+      // splice keyed on it would fall through to the connection-error ladder
+      // and re-queue the body for a client that is gone. A fetch the client's
+      // own signal cancelled carries no marker and keeps its path below.
+      if (isClientGoneError(error)) {
+        return this.answerClientGone(
+          c,
+          `spliced from the concurrency queue — client closed the connection before this attempt took a slot (stream:${payload?.stream === true})`,
+          performance.now() - startTime
+        );
+      }
       if (clientGone?.aborted) {
         return this.answerClientGone(
           c,

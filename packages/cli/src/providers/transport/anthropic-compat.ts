@@ -127,9 +127,15 @@ export class AnthropicProviderTransport implements ProviderTransport {
    * `budgetMs` is the #431 bound on the slot WAIT — undefined = unbounded FIFO,
    * which is what every retry after the first admission uses (CR S1).
    */
-  private async admit(fetchFn: () => Promise<Response>, budgetMs?: number): Promise<Response> {
+  private async admit(
+    fetchFn: () => Promise<Response>,
+    budgetMs?: number,
+    signal?: AbortSignal
+  ): Promise<Response> {
     if (!this.limiter) return fetchFn();
-    const release = await this.limiter.acquire(budgetMs);
+    // #1635 — the client's signal rides the slot WAIT, not only the fetch (see
+    // OpenAIProviderTransport.admit).
+    const release = await this.limiter.acquire(budgetMs, signal);
     let response: Response;
     try {
       response = await fetchFn();
@@ -167,7 +173,7 @@ export class AnthropicProviderTransport implements ProviderTransport {
    */
   async enqueueRequest(
     fetchFn: () => Promise<Response>,
-    opts?: { busyWaitMs?: number; livenessProbe?: boolean }
+    opts?: { busyWaitMs?: number; livenessProbe?: boolean; signal?: AbortSignal }
   ): Promise<Response> {
     // Gates the fetch, not the backoff sleep — see OpenAIProviderTransport for
     // the full rationale. A slot held across a backoff blocks the lane while the
@@ -182,7 +188,9 @@ export class AnthropicProviderTransport implements ProviderTransport {
     const gate = async (fn: () => Promise<Response>): Promise<Response> => {
       const budget = firstAdmission ? opts?.busyWaitMs : undefined;
       firstAdmission = false;
-      return this.admit(fn, budget);
+      // The client signal applies at EVERY admission (the budget does not —
+      // CR S1); see OpenAIProviderTransport.enqueueRequest (#1635).
+      return this.admit(fn, budget, opts?.signal);
     };
 
     const runWith429Retry = async (): Promise<Response> => {
