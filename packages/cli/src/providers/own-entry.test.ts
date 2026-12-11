@@ -20,8 +20,9 @@
  *      the gate threw `TypeError: name.toLowerCase is not a function`;
  *   3. structure — no production source under this directory bracket-reads one
  *      of the maps named below, in either form (`X[k]` or the optional-chained
- *      `X?.[k]`, which answers the same inherited keys). A new bracket read
- *      fails here, not in a 500.
+ *      `X?.[k]`, which answers the same inherited keys), whatever whitespace
+ *      sits around the brackets (#641 R3). A new bracket read fails here, not
+ *      in a 500.
  *
  * What this file cannot pin: the HTTP status the proxy answers downstream of
  * that refusal. v14's gate is `isKnownProviderName`, not main's §6b guard,
@@ -100,13 +101,29 @@ describe("structure — no production source bracket-reads these maps", () => {
     return out;
   }
 
-  describe("the scan's own regex — pinned in both forms, per map", () => {
+  describe("the scan's own regex — pinned per form and per whitespace class, per map", () => {
     for (const name of MAP_NAMES) {
       test(`'${name}[k]' is a bracket read`, () => {
         expect(BRACKET_READ.test(`${name}[key]`)).toBe(true);
       });
       test(`'${name}?.[k]' is a bracket read`, () => {
         expect(BRACKET_READ.test(`${name}?.[key]`)).toBe(true);
+      });
+      // Whitespace is a CLASS, not a form (#641 R3). `X [k]` and a line-broken
+      // `X\n[k]` are legal reads that the detector's two `\s*` sites are there
+      // to catch. Each of these two goes red only when BOTH sites are lost: a
+      // single remaining `\s*` absorbs the space either way.
+      test(`'${name} [k]' is a bracket read`, () => {
+        expect(BRACKET_READ.test(`${name} [key]`)).toBe(true);
+      });
+      test(`'${name}\\n  [k]' is a bracket read`, () => {
+        expect(BRACKET_READ.test(`${name}\n  [key]`)).toBe(true);
+      });
+      // `X ?. [k]` is the only control that catches the loss of EITHER single
+      // `\s*` site: a space sits before `?.` and another after it, so removing
+      // either site misses this string while the two controls above stay green.
+      test(`'${name} ?. [k]' is a bracket read`, () => {
+        expect(BRACKET_READ.test(`${name} ?. [key]`)).toBe(true);
       });
     }
 
