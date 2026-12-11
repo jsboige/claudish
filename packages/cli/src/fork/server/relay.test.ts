@@ -3965,6 +3965,22 @@ describe("forwardToUpstream — client gone during the header wait (#1649)", () 
     }
   });
 
+  it("a client gone during headers never logs a connect retry (#1649 pin 6)", async () => {
+    const client = new AbortController();
+    const out = captureConsole();
+    fetchImpl = (url: any, init: any) => muteFetchImpl()(url, init);
+    try {
+      const pending = forwardToUpstream(contextWithClient(client.signal), { model: "m" }, createRelayState({ upstream: "http://hub:3000" }), 2_000);
+      await new Promise((r) => setTimeout(r, 30));
+      client.abort();
+      const response = await pending;
+      expect(response?.status).toBe(RELAY_CLIENT_GONE_STATUS);
+      expect(out.lines.filter((line) => line.includes("retrying"))).toEqual([]);
+    } finally {
+      out.restore();
+    }
+  });
+
   it("a client already gone on arrival costs no POST at all", async () => {
     let calls = 0;
     fetchImpl = async () => {
@@ -4027,6 +4043,26 @@ describe("forwardToUpstream — client gone during the header wait (#1649)", () 
     expect(bodySignal?.aborted).toBe(false);
     expect(await drainResponse(r)).toContain("message_stop");
   });
+
+  it("a client gone before #170 re-forward never gets a live signal (#1649 pin 7)", async () => {
+    const client = new AbortController();
+    let calls = 0;
+    let abortedAtCall: boolean | undefined;
+    fetchImpl = async (_url: any, init: any) => {
+      calls++;
+      if (calls === 1) {
+        setTimeout(() => client.abort(), 20);
+        return sseDyingResponse();
+      }
+      abortedAtCall = init.signal.aborted;
+      // Reject immediately even if the signal was already aborted before fetch.
+      throw new DOMException("The operation was aborted", "AbortError");
+    };
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    await drainResponse(await forwardToUpstream(contextWithClient(client.signal), { model: "m" }, state, 2_000));
+    expect(client.signal.aborted).toBe(true);
+    expect(calls === 1 || abortedAtCall === true).toBe(true);
+  }, 5_000);
 
   it("a departure while the #170 re-forward waits on headers releases it", async () => {
     // Mutation pin: drop the re-forward's link and only the 60 s header
