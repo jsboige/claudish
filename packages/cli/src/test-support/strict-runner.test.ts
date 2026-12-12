@@ -7,21 +7,26 @@
  * through REAL bun output, not hand-written lines (review 2026-10-01).
  */
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  DEFAULT_WALL_CLOCK_MS,
   diffAgainstBaseline,
   main,
+  MAX_WALL_CLOCK_MS,
   normalizeFailLine,
   parseEnvGateManifests,
   parseRunOutput,
+  parseWallClockArgv,
   realSuiteRunner,
+  resolveWallClockMs,
   runIsAccountable,
   splitFreshByReproduction,
   type StrictBaseline,
   type SuiteRun,
+  type SuiteRunner,
 } from "./strict-runner";
 import { BUDGET_FOOTER_MARKER, manifestFooter } from "./env-gate";
 
@@ -127,12 +132,13 @@ describe("realSuiteRunner (kill path — re-review 2 defect)", () => {
     }
   }
 
-  test("a wall-clock kill keeps the partial output and names the last file WITH output", () => {
+  test("a wall-clock kill keeps the partial output and prints the tail without naming a suspect", () => {
     const d = mkdtempSync(join(tmpdir(), "strict-kill-"));
     tmpDirs.push(d);
     // aaa-first produces output (header + a named fail), zzz-hang blocks in
     // beforeAll forever: bun never prints its header (non-TTY headers come
-    // only with output), so the diagnosis can only name the PRECEDING file.
+    // only with output), so the diagnosis can only show the PRECEDING file's
+    // output — it cannot say which file, if any, is stuck.
     writeFileSync(
       join(d, "aaa-first.test.ts"),
       "import { test, expect } from 'bun:test';\ntest('red', () => { expect(1).toBe(2); });\n",
@@ -150,10 +156,136 @@ describe("realSuiteRunner (kill path — re-review 2 defect)", () => {
     expect(code).toBe(3);
     // The kill fired on the REAL spawn path and the diagnosis feature is alive
     // (the 28472efb regression returned raw:"" here, killing it silently).
-    expect(out).toContain("RUN KILLED (ETIMEDOUT)");
-    expect(out).toContain("the hung file is the NEXT one");
+    expect(out).toContain("RUN KILLED (wall clock 8 s reached)");
+    // The wall printed is the one the runner was TOLD (8 s) — never the 420 s
+    // default guessed for it.
+    expect(out).not.toContain("420 s");
+    // #1663: a wall reached is not a hang. The line says so, names the remedy,
+    // and says when a hang IS the right reading — the one case the old line
+    // got right by accident.
+    expect(out).toContain("not evidence of a hang");
+    expect(out).toContain("bun run test:strict -- --wall-clock <ms>");
+    expect(out).toContain("deserves a hung-hook reading");
+    expect(out).toContain("this line does not say which file, if any, is slow or stuck");
+    expect(out).not.toContain("hung file");
     expect(out).toContain("aaa-first.test.ts");
   }, 20000);
+
+  describe("#1663 — the wall is the seat's to raise, and a kill line says only what it knows", () => {
+    const illegalWalls: string[][] = [
+      ["--wall-clock"],
+      ["--wall-clock", "--learn"],
+      ["--wall-clock", "0"],
+      ["--wall-clock", "-5"],
+      ["--wall-clock", "1.5"],
+      ["--wall-clock", "abc"],
+      ["--wall-clock", ""],
+      ["--wall-clock", "9000000000000000000000"],
+      ["--wall-clock="],
+      // Above 2^31 − 1 a spawn timeout is NOT a longer wall (measured on bun
+      // 1.3.13, 2026-12-12): 2147483648 kills the run at once, above 2^32 the
+      // run is left unbounded. A wall that means the opposite of what it says
+      // is refused, not obeyed.
+      ["--wall-clock", "2147483648"],
+      ["--wall-clock", "3000000000"],
+      ["--wall-clock=2147483648"],
+    ];
+
+    test("parseWallClockArgv: absent → {}, spaced or equals-signed → the wall; the default stays 420 s", () => {
+      expect(parseWallClockArgv([])).toEqual({});
+      expect(parseWallClockArgv(["--learn"])).toEqual({});
+      expect(parseWallClockArgv(["--wall-clock", "900000"])).toEqual({ wallClockMs: 900_000 });
+      expect(parseWallClockArgv(["--learn", "--wall-clock=900000"])).toEqual({ wallClockMs: 900_000 });
+      // A value with no unit of its own: `300` is 300 ms, on purpose — the flag
+      // names milliseconds and nothing else.
+      expect(parseWallClockArgv(["--wall-clock", "300"])).toEqual({ wallClockMs: 300 });
+      expect(DEFAULT_WALL_CLOCK_MS).toBe(420_000);
+      expect(resolveWallClockMs(undefined)).toBe(420_000);
+      expect(resolveWallClockMs(8000)).toBe(8000);
+      // The boundary itself is legal; one millisecond above it is not.
+      expect(MAX_WALL_CLOCK_MS).toBe(2 ** 31 - 1);
+      expect(parseWallClockArgv(["--wall-clock", String(MAX_WALL_CLOCK_MS)])).toEqual({
+        wallClockMs: MAX_WALL_CLOCK_MS,
+      });
+      expect(parseWallClockArgv(["--wall-clock", String(MAX_WALL_CLOCK_MS + 1)]).error).toBeString();
+    });
+
+    test("parseWallClockArgv: a missing or illegal wall is an ERROR, never a silent default", () => {
+      for (const argv of illegalWalls) {
+        const parsed = parseWallClockArgv(argv);
+        expect(parsed.error).toBeString();
+        expect(parsed.error).toContain("--wall-clock");
+        expect(parsed.wallClockMs).toBeUndefined();
+      }
+    });
+
+    test("an illegal wall on the command line refuses the run: exit 2, the suite is never spawned", () => {
+      let spawned = 0;
+      const never: SuiteRunner = () => {
+        spawned += 1;
+        return { raw: "" };
+      };
+      for (const argv of illegalWalls) {
+        const { code, out } = captureStdout(() => main(argv, never));
+        expect(code).toBe(2);
+        expect(out).toContain("nothing was run");
+        expect(out).not.toContain("RUN KILLED");
+      }
+      expect(spawned).toBe(0);
+    });
+
+    test("--wall-clock <ms> reaches the REAL spawn: one tree, killed under a short wall and complete under the default", () => {
+      // The suite is slow but green — the shape of a seat past the wall, not a
+      // hung hook. It lives where the default test path looks
+      // (packages/cli/src), so the real runner finds it from the fixture cwd.
+      const d = mkdtempSync(join(tmpdir(), "strict-wall-"));
+      tmpDirs.push(d);
+      mkdirSync(join(d, "packages", "cli", "src"), { recursive: true });
+      writeFileSync(
+        join(d, "packages", "cli", "src", "slow.test.ts"),
+        "import { test, expect } from 'bun:test';\ntest('slow but green', async () => { await Bun.sleep(1500); expect(1).toBe(1); });\n",
+        "utf-8",
+      );
+
+      const killed = captureStdout(() => main(["--wall-clock", "300"], undefined, d));
+      expect(killed.code).toBe(3);
+      expect(killed.out).toContain("RUN KILLED (wall clock 300 ms reached)");
+      expect(killed.out).toContain("not evidence of a hang");
+      expect(killed.out).toContain("--wall-clock <ms>");
+      expect(killed.out).not.toContain("hung file");
+
+      // Same tree, default wall: the run ENDS. No baseline exists in the
+      // fixture, so the organ says so (exit 2) — the one outcome a kill never
+      // produces.
+      const complete = captureStdout(() => main([], undefined, d));
+      expect(complete.out).not.toContain("RUN KILLED");
+      expect(complete.out).toContain("NO BASELINE");
+      expect(complete.code).toBe(2);
+    }, 30000);
+
+    test("a kill that is not the wall keeps its own line — it borrows neither the wall's wording nor its remedy", () => {
+      const { code, out } = captureStdout(() =>
+        main([], () => ({ raw: "a.test.ts:\n(pass) a > a1\n", killed: true, errorCode: "ENOBUFS" }), process.cwd()),
+      );
+      expect(code).toBe(3);
+      expect(out).toContain("RUN KILLED (ENOBUFS)");
+      expect(out).toContain("re-run");
+      expect(out).not.toContain("wall clock");
+      expect(out).not.toContain("--wall-clock <ms>");
+      expect(out).not.toContain("hung file");
+      expect(out).toContain("this line does not say which file, if any, is slow or stuck");
+    });
+
+    test("an ETIMEDOUT from a runner that does not report its wall prints NO number", () => {
+      const { code, out } = captureStdout(() =>
+        main([], () => ({ raw: "", killed: true, errorCode: "ETIMEDOUT" }), process.cwd()),
+      );
+      expect(code).toBe(3);
+      expect(out).toContain("RUN KILLED (wall clock reached)");
+      expect(out).not.toContain("wall clock 420 s");
+      expect(out).not.toContain("wall clock 0");
+    });
+  });
 });
 
 describe("runIsAccountable (no verdict without accounting)", () => {

@@ -38,6 +38,7 @@
  * Usage:
  *   bun run packages/cli/src/test-support/strict-runner.ts            # compare
  *   bun run packages/cli/src/test-support/strict-runner.ts --learn    # capture
+ *   bun run packages/cli/src/test-support/strict-runner.ts --wall-clock 900000  # raise the wall for this seat (#1663)
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -260,9 +261,83 @@ export function diffAgainstBaseline(
   };
 }
 
-type SuiteRunner = () => { raw: string; killed?: boolean; errorCode?: string };
+export interface SuiteRunner {
+  (): { raw: string; killed?: boolean; errorCode?: string };
+  /**
+   * The wall this runner bounds a run with, when it knows it (the real runner
+   * does). A kill line may print a wall it was TOLD, never one it guesses.
+   */
+  wallClockMs?: number;
+}
 
-const WALL_CLOCK_MS = 420_000;
+/**
+ * The default wall. It is a constant of the repo; the suite's own duration is
+ * a property of the seat (bun version, load) — measured 2026-12-11 on
+ * myia-ai-01: 436–492 s, i.e. past this wall on every run, so every run was
+ * killed and the organ returned no verdict for any branch (#1663). The wall
+ * stays mandatory (bun's --timeout covers tests, not hooks); a seat past it
+ * raises it for its own runs with `-- --wall-clock <ms>`.
+ */
+export const DEFAULT_WALL_CLOCK_MS = 420_000;
+
+const WALL_CLOCK_FLAG = "--wall-clock";
+
+/**
+ * The largest wall that still means what it says (2^31 − 1 ms ≈ 24.8 days).
+ * Measured on bun 1.3.13 (2026-12-12): a spawn timeout of 2 147 483 648 kills
+ * the run AT ONCE (8 ms), anything above 2^32 leaves the run UNBOUNDED, and
+ * 9e21 makes spawnSync throw ERR_OUT_OF_RANGE.
+ */
+export const MAX_WALL_CLOCK_MS = 2 ** 31 - 1;
+
+/** The wall a runner applies: the one it was given, else the repo default. */
+export function resolveWallClockMs(wallClockMs: number | undefined): number {
+  return wallClockMs ?? DEFAULT_WALL_CLOCK_MS;
+}
+
+/**
+ * `--wall-clock <ms>` (also `--wall-clock=<ms>`) — #1663. Three answers:
+ * `{}` when the flag is absent, `{ wallClockMs }` when it is legal, and
+ * `{ error }` when it is present but is not a legal wall. An illegal value is
+ * never read as "keep the default": a wall silently ignored is the failure
+ * this flag exists to end.
+ */
+export function parseWallClockArgv(argv: string[]): { wallClockMs?: number; error?: string } {
+  const spacedAt = argv.indexOf(WALL_CLOCK_FLAG);
+  const equalsAt = argv.findIndex((a) => a.startsWith(`${WALL_CLOCK_FLAG}=`));
+  if (spacedAt < 0 && equalsAt < 0) return {};
+  const raw = spacedAt >= 0 ? argv[spacedAt + 1] : argv[equalsAt].slice(WALL_CLOCK_FLAG.length + 1);
+  if (raw === undefined || raw === "" || (spacedAt >= 0 && raw.startsWith("--"))) {
+    return { error: `${WALL_CLOCK_FLAG} needs a value in milliseconds — e.g. ${WALL_CLOCK_FLAG} 900000` };
+  }
+  if (!/^\d+$/.test(raw)) {
+    return {
+      error: `${WALL_CLOCK_FLAG} takes a positive whole number of milliseconds, got "${raw}" — the wall itself is not optional (bun's --timeout covers tests, not hooks: an unbounded run looped >35 min on 2026-09-29)`,
+    };
+  }
+  const ms = Number(raw);
+  if (!Number.isSafeInteger(ms)) {
+    return {
+      error: `${WALL_CLOCK_FLAG} is above the largest exactly representable millisecond count (${Number.MAX_SAFE_INTEGER}) — a wall nobody can read is not a wall`,
+    };
+  }
+  if (ms <= 0) {
+    return {
+      error: `${WALL_CLOCK_FLAG} must be above 0 — the wall stays mandatory (bun's --timeout covers tests, not hooks, so an unbounded run looped >35 min on 2026-09-29)`,
+    };
+  }
+  if (ms > MAX_WALL_CLOCK_MS) {
+    // Measured on bun 1.3.13 (2026-12-12): a spawn timeout above the 32-bit
+    // signed range does not mean "very long" — 2147483648 kills the run at once
+    // (8 ms) and anything above 2^32 leaves it UNBOUNDED (the one bound on a
+    // hook, gone), while 9e21 makes spawnSync throw ERR_OUT_OF_RANGE. A wall
+    // that silently means the opposite of what it says is refused.
+    return {
+      error: `${WALL_CLOCK_FLAG} must be at most ${MAX_WALL_CLOCK_MS} ms — above that a spawn timeout is not a longer wall (measured on bun 1.3.13, 2026-12-12: 2147483648 kills the run at once, above 2^32 the run is left unbounded)`,
+    };
+  }
+  return { wallClockMs: ms };
+}
 
 /**
  * The real suite runner. Bounded by default: an unbounded suite cannot back a
@@ -293,16 +368,19 @@ export function realSuiteRunner(
   cwd: string,
   opts: { testPath?: string; wallClockMs?: number } = {},
 ): SuiteRunner {
-  return () => {
+  const wallClockMs = resolveWallClockMs(opts.wallClockMs);
+  const runner: SuiteRunner = () => {
     const r = spawnSync(
       process.execPath,
       suiteSpawnArgs(opts.testPath ?? "packages/cli/src", DEFAULT_TEST_TIMEOUT_MS),
-      { encoding: "utf-8", maxBuffer: 64 * 1024 * 1024, cwd, timeout: opts.wallClockMs ?? WALL_CLOCK_MS },
+      { encoding: "utf-8", maxBuffer: 64 * 1024 * 1024, cwd, timeout: wallClockMs },
     );
     const raw = (r.stdout ?? "") + (r.stderr ?? "");
     if (r.error) return { raw, killed: true, errorCode: (r.error as NodeJS.ErrnoException).code ?? "?" };
     return { raw };
   };
+  runner.wallClockMs = wallClockMs;
+  return runner;
 }
 
 function currentSha(): string {
@@ -371,32 +449,65 @@ function printVerdict(v: StrictVerdict, hadBaseline: boolean): void {
   }
 }
 
-function printKill(errorCode: string, raw: string): void {
-  process.stdout.write(
-    `[STRICT] 🔴 RUN KILLED (${errorCode}) — no verdict can be drawn from a killed run; ` +
-      `re-run (the flaky tail is exactly this class of event).\n`,
-  );
+/** `420000` → `420 s`; a wall that is not a whole second keeps its milliseconds. */
+function formatWall(wallClockMs: number): string {
+  return wallClockMs % 1000 === 0 ? `${wallClockMs / 1000} s` : `${wallClockMs} ms`;
+}
+
+/**
+ * A kill line says what a kill KNOWS (#1663). The wall being reached says the
+ * suite did not FINISH inside it — nothing more: a seat whose whole suite runs
+ * longer than the wall lands here on every run, green or not. It used to be
+ * worded like a hang ("the hung file is the NEXT one", "re-run") on a seat
+ * where re-running could only end the same way.
+ */
+function printKill(errorCode: string, raw: string, wallClockMs?: number): void {
+  if (errorCode === "ETIMEDOUT") {
+    const wall = wallClockMs === undefined ? "" : ` ${formatWall(wallClockMs)}`;
+    process.stdout.write(
+      `[STRICT] 🔴 RUN KILLED (wall clock${wall} reached) — no verdict can be drawn: the suite did not finish inside the wall.\n[STRICT]   This is not evidence of a hang. bun's --timeout covers tests, not hooks, so the wall stays mandatory; a seat whose whole suite runs longer than the wall ends here on EVERY run, and re-running unchanged ends here again.\n[STRICT]   Remedy: raise the wall above the suite's own duration for this seat — bun run test:strict -- --wall-clock <ms>. A run that dies again well after that duration is the one that deserves a hung-hook reading.\n`,
+    );
+  } else {
+    process.stdout.write(
+      `[STRICT] 🔴 RUN KILLED (${errorCode}) — no verdict can be drawn from a killed run; re-run (the flaky tail is exactly this class of event).\n`,
+    );
+  }
   // Diagnosis: bun's non-TTY reporter prints a file header only once that file
-  // produces output, so a file hung in a hook stays nameless — the last file
-  // WITH output names the file just before the one hanging. Say so, instead
-  // of implying the named file is the suspect.
+  // produces output, so a file stuck in a hook stays nameless — and so does a
+  // slow, green, silent one. The tail below is what was read before the kill;
+  // it names no suspect.
   const tail = raw
     .split(/\r?\n/)
     .filter((l) => l.trim() !== "" && !l.startsWith("[ENV-GATE]"))
     .slice(-15);
   if (tail.length > 0) {
-    process.stdout.write(`[STRICT] last file with output (the hung file is the NEXT one — bun does not name a file until it produces output):\n`);
+    process.stdout.write(
+      "[STRICT] last output before the kill (bun names no file until it produces output — this line does not say which file, if any, is slow or stuck):\n",
+    );
     for (const l of tail) process.stdout.write(`[STRICT] | ${l.slice(0, 160)}\n`);
   }
 }
 
-export function main(argv: string[], runSuite: SuiteRunner = realSuiteRunner(process.cwd())): number {
+/**
+ * `cwd` is where the suite runs and where the baseline is read — the process
+ * cwd unless a test drives the REAL spawn path on a fixture tree (#1663).
+ */
+export function main(
+  argv: string[],
+  runSuite?: SuiteRunner,
+  cwd: string = process.cwd(),
+): number {
+  const wall = parseWallClockArgv(argv);
+  if (wall.error) {
+    process.stdout.write(`[STRICT] 🔴 ${wall.error}\n[STRICT]   nothing was run.\n`);
+    return 2;
+  }
+  const suite = runSuite ?? realSuiteRunner(cwd, { wallClockMs: wall.wallClockMs });
   const learn = argv.includes("--learn");
-  const cwd = process.cwd();
 
-  const run1 = runSuite();
+  const run1 = suite();
   if (run1.killed) {
-    printKill(run1.errorCode ?? "killed", run1.raw);
+    printKill(run1.errorCode ?? "killed", run1.raw, suite.wallClockMs);
     return 3;
   }
   const parsed1 = parseRunOutput(run1.raw);
@@ -441,9 +552,9 @@ export function main(argv: string[], runSuite: SuiteRunner = realSuiteRunner(pro
       // Reproduction, not count: one extra bounded run, and only the names
       // present in both runs are regressions.
       process.stdout.write(`[STRICT] ${fresh.length} fresh entr(ies) — running confirmation pass (reproduction rule)…\n`);
-      const run2 = runSuite();
+      const run2 = suite();
       if (run2.killed) {
-        printKill(run2.errorCode ?? "killed", run2.raw);
+        printKill(run2.errorCode ?? "killed", run2.raw, suite.wallClockMs);
         return 3;
       }
       const parsed2 = parseRunOutput(run2.raw);
