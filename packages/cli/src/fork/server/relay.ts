@@ -163,6 +163,11 @@ const HEARTBEAT_TIMEOUT_MS = 4_000;
  * does not detect an outage — it manufactures one.
  */
 export const MIN_RELAY_HEARTBEAT_TIMEOUT_MS = 2_000;
+/**
+ * The ceiling at the DEFAULT cadence. The EFFECTIVE ceiling follows the
+ * resolved cadence (#1673): a seat that sets CLAUDISH_RELAY_HEARTBEAT_INTERVAL_MS
+ * to 25 s can carry a 24 s budget — which is what a slow edge needs.
+ */
 export const MAX_RELAY_HEARTBEAT_TIMEOUT_MS = HEARTBEAT_INTERVAL_MS - 1_000;
 /**
  * Per-tick read of CLAUDISH_RELAY_HEARTBEAT_TIMEOUT_MS (never cached — same
@@ -179,11 +184,75 @@ export function resolveHeartbeatTimeoutMs(): number {
   if (
     !Number.isFinite(n) ||
     n < MIN_RELAY_HEARTBEAT_TIMEOUT_MS ||
-    n > MAX_RELAY_HEARTBEAT_TIMEOUT_MS
+    n > resolveMaxHeartbeatTimeoutMs()
   ) {
     return HEARTBEAT_TIMEOUT_MS;
   }
   return Math.floor(n);
+}
+/**
+ * #1673 — the prober's CADENCE, per seat: CLAUDISH_RELAY_HEARTBEAT_INTERVAL_MS.
+ *
+ * Why (measured 2026-12-12, myia-po-2027, issue #1673): the hub's published
+ * port holds a NEW connection's answer for 2.4-7.4 s (the coordinator's
+ * three-path probe, 900 samples per path from po-2025) — and up to 23.8 s
+ * through the `models.myia.io` gate — while an ESTABLISHED connection
+ * answers in ~112 ms. The seat's 9 s heartbeat budget sits INSIDE that
+ * distribution: six AUTONOMOUS episodes in 4h20 on 12/12, every one of them
+ * a `timeout after 9000ms`, 9.9 % of the time in AUTONOMOUS. The edge was
+ * never down — the bound was (the same lesson as 2026-10-27, above).
+ *
+ * The cadence is what CARRIES that bound: the timeout's ceiling is DERIVED
+ * from it (interval − 1 s), so a seat that cannot raise the timeout alone
+ * needs a longer interval. The price is the flip's latency — FAIL_THRESHOLD
+ * ticks, ~30 s at the 10 s default, ~75 s at 25 s — and the same on the way
+ * back (OK_THRESHOLD ticks before the deep probe).
+ *
+ * READ ONCE AT STARTUP: the cadence is a setInterval, so a mid-process change
+ * could not take effect anyway, and the timeout's ceiling is derived from the
+ * SAME value — the two must never disagree. A seat changes it by recreating
+ * its container; the compose file is the only place that can carry it.
+ *
+ * Absent, empty, garbage or out of range = the 10 s default: the current
+ * behaviour, unchanged.
+ */
+export const MIN_RELAY_HEARTBEAT_INTERVAL_MS = 5_000;
+export const MAX_RELAY_HEARTBEAT_INTERVAL_MS = 60_000;
+
+/** The ceiling the timeout's range is clamped to, at the resolved cadence. */
+export function resolveMaxHeartbeatTimeoutMs(): number {
+  return getHeartbeatIntervalMs() - 1_000;
+}
+
+/** The raw env read: the legal range, the empty guard, the default. */
+export function resolveHeartbeatIntervalMs(): number {
+  const raw = process.env.CLAUDISH_RELAY_HEARTBEAT_INTERVAL_MS;
+  if (raw === undefined || raw.trim() === "") return HEARTBEAT_INTERVAL_MS;
+  const n = Number(raw);
+  if (
+    !Number.isFinite(n) ||
+    n < MIN_RELAY_HEARTBEAT_INTERVAL_MS ||
+    n > MAX_RELAY_HEARTBEAT_INTERVAL_MS
+  ) {
+    return HEARTBEAT_INTERVAL_MS;
+  }
+  return Math.floor(n);
+}
+
+/**
+ * The STARTUP read (#1673: "read at startup"). Memoized on first use: the
+ * cadence is a setInterval, and the timeout's ceiling is derived from this
+ * same value — a mid-process change would let the two disagree.
+ */
+let heartbeatIntervalMs: number | null = null;
+export function getHeartbeatIntervalMs(): number {
+  if (heartbeatIntervalMs === null) heartbeatIntervalMs = resolveHeartbeatIntervalMs();
+  return heartbeatIntervalMs;
+}
+
+/** Test-only: the memo above is a startup read by design (#1673). */
+export function resetHeartbeatIntervalMsForTests(): void {
+  heartbeatIntervalMs = null;
 }
 /**
  * Pre-stream deadline (the body stream itself is unbounded). This is NOT a liveness
@@ -1886,10 +1955,12 @@ export function startUpstreamProber(state: RelayState): () => void {
     }
   };
 
-  const interval = setInterval(() => void tick(), HEARTBEAT_INTERVAL_MS);
+  // #1673 — the cadence is the RESOLVED one (read at startup, default 10 s).
+  const cadenceMs = getHeartbeatIntervalMs();
+  const interval = setInterval(() => void tick(), cadenceMs);
   void tick(); // correct boot-time state fast
   log(
-    `[Relay] sidecar mode: upstream=${redactUpstreamForLog(state.upstream)} compress=${state.compress}`,
+    `[Relay] sidecar mode: upstream=${redactUpstreamForLog(state.upstream)} compress=${state.compress} heartbeat_interval=${cadenceMs}ms`,
     true
   );
 
