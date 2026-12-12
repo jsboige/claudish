@@ -596,14 +596,22 @@ describe("#1647 — the end-to-end wait before the first byte: characterisation"
     );
     const openai = source("./providers/transport/openai.ts");
     expect(count(openai, "const budget = firstAdmission ? opts?.busyWaitMs : undefined;")).toBe(1);
-    expect(count(openai, "return this.admit(fn, budget, opts?.signal);")).toBe(1);
+    // Anchored on the call's prefix, not on a whole line: #1662 threaded the
+    // probe flag in as a fourth argument and left this predicate true with its
+    // literal stale. What is pinned is the ONE admission that carries the
+    // budget — an argument appended after the signal changes neither.
+    expect(count(openai, "return this.admit(fn, budget, opts?.signal")).toBe(1);
     const limiterText = source("./handlers/shared/concurrency-limiter.ts");
-    expect(
-      count(
-        limiterText,
-        "async acquire(waitBudgetMs?: number, signal?: AbortSignal): Promise<() => void> {"
-      )
-    ).toBe(1);
+    // The admission takes the budget FIRST and the signal second. Anchored on
+    // the order of the parameter names, whitespace normalised — not on a whole
+    // signature line: #1636 (#1662) added a third parameter and reformatted
+    // the signature, and the single-line literal went stale on a predicate
+    // that still held.
+    const acquireAt = limiterText.indexOf("async acquire(");
+    const signature = limiterText
+      .slice(acquireAt, limiterText.indexOf("{", acquireAt))
+      .replace(/\s+/g, " ");
+    expect(signature).toContain("async acquire( waitBudgetMs?: number, signal?: AbortSignal");
     expect(
       count(limiterText, "const bounded = waitBudgetMs !== undefined && waitBudgetMs > 0;")
     ).toBe(1);
