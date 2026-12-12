@@ -11,11 +11,16 @@
 # scripts/lib/**), package.json (the test:scripts* entries live there) and this
 # workflow file. A packages/cli-only PR does not pay for a Pester run.
 #
-# The matrix axis names the INTERPRETER; steps pick their lane via
+# The shell axis names the INTERPRETER; steps pick their lane via
 # `if: matrix.shell == ...` with a LITERAL `shell:` — the matrix context is
 # not available in `shell:` itself (GitHub context-availability table), which
 # is how the first version of this file failed to compile at all (0s push
 # failure, zero jobs, measured 16/11).
+#
+# The suite axis names a LEG (#1320, #1675): each leg's file list lives in
+# scripts/tests/ci-suites.ps1, a table shared with the partition guard
+# (suite-partition.Tests.ps1) so "every *.Tests.ps1 runs in exactly one leg"
+# is a test, not a comment.
 #
 # NOT a required check yet (#1058 arbitration): it becomes one only after 3
 # green runs on main, counted by started_at.
@@ -51,20 +56,25 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     env:
-      # The one file that has its own job (#1320). Its per-file duration is
-      # printed by ci-pester.ps1, so a second file crossing the line is visible.
+      # The axis names a LEG. The files of each leg live in
+      # scripts/tests/ci-suites.ps1 (#1675) - one table shared with
+      # suite-partition.Tests.ps1, which proves the partition (every
+      # *.Tests.ps1 in exactly one leg). ci-pester.ps1 prints one
+      # FILE-DURATION line per file, so the next file crossing the line is
+      # visible before a leg reaches the cap.
       SUITE: ${{ matrix.suite }}
-      DRAIN_FILE: claudish-drain.Tests.ps1
     strategy:
       fail-fast: false
       matrix:
         shell: [pwsh, powershell]
         # #1320: the suite axis. One job ran the whole directory and reached
         # the 30-minute timeout (cancelled on main, 30/11 12:56Z). The drain
-        # file alone is 17.5 min per lane, so it gets a job of its own and
-        # every other file shares the second one. No test is skipped or
+        # file alone is 17.5 min per lane, so it got a job of its own.
+        # #1675: each `rest` leg sat at ~90 % of the cap (1652 s pwsh on the
+        # 12/12 11:24Z run), so `rest` is split in two balanced legs - no leg
+        # above ~46 % of the cap at today's walls. No test is skipped or
         # removed: each file runs in exactly one job of each lane.
-        suite: [drain, rest]
+        suite: [drain, rest-1, rest-2]
     steps:
       - uses: actions/checkout@v5
 
@@ -96,13 +106,11 @@ jobs:
         run: |
           $n = (Get-ChildItem -Recurse ./scripts/tests -Filter *.Tests.ps1 | Select-String -Pattern '-Tag HostBound' -SimpleMatch).Count
           Write-Host "HOSTBOUND-EXCLUDED: $n test(s) tagged HostBound skipped on CI (pass on seats; diagnosis: #1096)"
-          if ($env:SUITE -eq 'drain') { & ./scripts/tests/ci-pester.ps1 -Lane pwsh -Only $env:DRAIN_FILE -ExcludeTagFilter HostBound }
-          else { & ./scripts/tests/ci-pester.ps1 -Lane pwsh -Skip $env:DRAIN_FILE -ExcludeTagFilter HostBound }
+          & ./scripts/tests/ci-pester.ps1 -Lane pwsh -Suite $env:SUITE -ExcludeTagFilter HostBound
       - name: Pester suite (powershell 5.1, hermetic runner)
         if: matrix.shell == 'powershell'
         shell: powershell
         run: |
           $n = (Get-ChildItem -Recurse ./scripts/tests -Filter *.Tests.ps1 | Select-String -Pattern '-Tag HostBound' -SimpleMatch).Count
           Write-Host "HOSTBOUND-EXCLUDED: $n test(s) tagged HostBound skipped on CI (pass on seats; diagnosis: #1096)"
-          if ($env:SUITE -eq 'drain') { & ./scripts/tests/ci-pester.ps1 -Lane win51 -Only $env:DRAIN_FILE -ExcludeTagFilter HostBound }
-          else { & ./scripts/tests/ci-pester.ps1 -Lane win51 -Skip $env:DRAIN_FILE -ExcludeTagFilter HostBound }
+          & ./scripts/tests/ci-pester.ps1 -Lane win51 -Suite $env:SUITE -ExcludeTagFilter HostBound
