@@ -4238,17 +4238,28 @@ describe("#1124 — a WALK-MARK bench survives the nominal's recovery", () => {
     expect((await resolveTransientStep("opus"))?.stepIndex).toBe(0);
   });
 
-  it("(c2) a walk mark whose TTL lapsed is dropped by the reset — a later wall starts a fresh ladder", async () => {
+  it("(c2) a walk mark whose TTL lapsed is KEPT — a later wall climbs the ladder", async () => {
+    // #1631: this pin used to read "expired: dropped like any other record",
+    // and the drop was the DEFECT: the episode count went with the record, so
+    // `markStepFailed` saw `prev.count === 0` and wrote `count: 1` again —
+    // the ladder `[10m, 30m, 1h, 4h, 24h]` never climbed and the step stayed
+    // on rung 1 all day (hub, 09/12 21:10Z → 10/12 00:10Z: 49 + 39 SAME
+    // episodes on the two dead steps, one single climb).
+    //
+    // The record is now kept whatever its TTL. That changes the COUNT of the
+    // next episode, not the PROBABILITY of the step: an expired record is
+    // already non-binding, so the step stays probeable exactly as before.
     markStepFailed("opus", 0, "walk step 0 quota wall (402)", undefined, WALK_MARK);
     onNominalSuccess("opus"); // still binding: the bench is kept
     clock += 11 * 60_000; // the first rung lapses
-    onNominalSuccess("opus"); // expired: dropped like any other record
+    onNominalSuccess("opus"); // expired: KEPT, with its count
 
-    // A later wall on the same step is a NEW episode — the first rung (10 min),
-    // not an escalated 30-min one. Servability alone cannot see this (the
-    // readers adjudicate by TTL at read time); the re-probe horizon can.
+    // A later wall on the same step is the NEXT episode of the kept count —
+    // the second rung (30 min), not a fresh first one (10 min). Servability
+    // alone cannot see this (the readers adjudicate by TTL at read time); the
+    // re-probe horizon can.
     markStepFailed("opus", 0, "walk step 0 walled again", undefined, WALK_MARK);
-    expect(earliestWalledReprobeAt("opus")!.getTime() - Date.now()).toBe(10 * 60_000);
+    expect(earliestWalledReprobeAt("opus")!.getTime() - Date.now()).toBe(30 * 60_000);
   });
 
   it("(d) the ARMED resolution skips the walk-marked step the same way — one record, both readers", () => {
@@ -4264,5 +4275,92 @@ describe("#1124 — a WALK-MARK bench survives the nominal's recovery", () => {
     onNominalSuccess("opus");
     // The bench is now an ordinary one: the nominal's recovery clears it.
     expect((await resolveTransientStep("opus"))?.stepIndex).toBe(0);
+  });
+});
+
+// ── #1631 — a WALK-MARK bench climbs its ladder ────────────────────────────────
+//
+// The bench's TTL condition was the defect (#1631). `resetAllStepFailures` kept
+// a walk-marked record only while its TTL still bound, so the next nominal
+// success — seconds later on a busy hub — replaced an EXPIRED record with
+// `{ count: 0 }`, and the EPISODE COUNT went with it. `markStepFailed` then
+// saw `prev.count === 0` and wrote `count: 1`: the ladder
+// `[10m, 30m, 1h, 4h, 24h]` never climbed, and every walk re-paid the dead
+// round-trip on that step, all day.
+//
+// Measured on the hub, 09/12 21:10Z → 10/12 00:10Z: sonnet[0] (Mistral GLM)
+// and sonnet[1] (Kimi) took 49 and 39 SAME episodes on the 10-min rung; the
+// single climb to 30 min happened inside the z.ai 1308 wall, when the nominal
+// had no success to erase the record.
+//
+// The pins below read the ladder through the RE-PROBE HORIZON
+// (`earliestWalledReprobeAt`), because that is what an operator reads: the
+// readers themselves adjudicate servability by TTL at read time, so
+// servability alone cannot see the count.
+describe("#1631 — a WALK-MARK bench climbs its ladder", () => {
+  const realNow = Date.now;
+  let clock = 1_000_000;
+  const WALK_MARK = { concrete: "qwen-token-plan@qwen3.8-max", walkMark: true } as const;
+
+  /** The bench's re-probe horizon, in minutes. */
+  function horizonMin(): number {
+    return (earliestWalledReprobeAt("opus")!.getTime() - Date.now()) / 60_000;
+  }
+
+  beforeEach(() => {
+    clock = 1_000_000;
+    Date.now = () => clock;
+    initFailover({ ...OPUS_CASCADE, CLAUDISH_FAILOVER_ACTIVE: "opus" });
+  });
+  afterEach(() => {
+    Date.now = realNow;
+  });
+
+  it("(1) an elapsed bench + a nominal success + a failed re-probe → count=2, ttl=30min", () => {
+    markStepFailed("opus", 0, "walk step 0 quota wall (402)", undefined, WALK_MARK);
+    clock += 11 * 60_000; // the 10-min rung lapses
+    onNominalSuccess("opus"); // the nominal recovers — the record SURVIVES it
+
+    // The step is probeable again: an EXPIRED record was never binding, so
+    // nothing is walled and the horizon is empty. That is unchanged by the
+    // fix — keeping the record changes the COUNT, not the probability.
+    expect(earliestWalledReprobeAt("opus")).toBeUndefined();
+
+    markStepFailed("opus", 0, "walk step 0 walled again", undefined, WALK_MARK);
+
+    // RED before the fix: 10 (a fresh count=1 episode) — the ladder never
+    // climbed and the step stayed on rung 1 all day.
+    expect(horizonMin()).toBe(30);
+  });
+
+  it("(2) the ladder climbs to its last rung (24h) after five episodes", () => {
+    const LADDER = [10, 30, 60, 240, 1440]; // BACKOFF_MS in minutes
+
+    for (let episode = 0; episode < LADDER.length; episode++) {
+      markStepFailed("opus", 0, `walk step 0 episode ${episode + 1}`, undefined, WALK_MARK);
+      expect(horizonMin()).toBe(LADDER[episode]);
+      // The bench lapses, then the nominal recovers — the case that used to
+      // erase the count. The step is probeable again, but its COUNT survives.
+      clock += (LADDER[episode] + 1) * 60_000;
+      onNominalSuccess("opus");
+    }
+
+    // A sixth episode stays on the last rung (the ladder does not grow).
+    markStepFailed("opus", 0, "walk step 0 episode 6", undefined, WALK_MARK);
+    expect(horizonMin()).toBe(1440);
+  });
+
+  it("(3) the step's OWN success clears the bench to zero", () => {
+    markStepFailed("opus", 0, "walk step 0 quota wall (402)", undefined, WALK_MARK);
+    clock += 11 * 60_000;
+    onNominalSuccess("opus");
+    markStepFailed("opus", 0, "walk step 0 walled again", undefined, WALK_MARK);
+    expect(horizonMin()).toBe(30); // the count had climbed
+
+    // The step itself answers: its own success is the evidence that clears it.
+    resetStepSuccess("opus", 0);
+
+    markStepFailed("opus", 0, "walk step 0 walled after its own success", undefined, WALK_MARK);
+    expect(horizonMin()).toBe(10); // back to the FIRST rung
   });
 });
