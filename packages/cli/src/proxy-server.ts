@@ -70,6 +70,7 @@ import {
 } from "./handlers/shared/proxy-key-rotation.js";
 import { admissionFreezeState } from "./handlers/shared/admission-freeze.js";
 import { captureBindWriteVerdict } from "./handlers/shared/capture-bind-probe.js";
+import { codexUsageHealth } from "./providers/transport/codex-usage-watch.js";
 import {
   describeRoutingRuleProblem,
   effectiveDefaultProvider,
@@ -3866,6 +3867,13 @@ export async function createProxyServer(
         // this path: the writers paid twice for that, and a wedged bind does
         // not fail fast). Pure cache read; never throws; never blocks.
         captureBindWrite: captureBindWriteVerdict(),
+        // #1667 — the Codex weekly bucket as the last `cx@` responses reported
+        // it: one entry per account, numbers and booleans only (never a token,
+        // never an account id — the watcher holds a digest, not the id).
+        // Always present: an empty list means THIS process has served no Codex
+        // response yet — a relay sidecar in NOMINAL mode never does, so the
+        // reading an operator wants is the HUB's. Additive; nothing gates on it.
+        codexUsage: codexUsageHealth(),
       },
       stalled ? 503 : 200
     );
