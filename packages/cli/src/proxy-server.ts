@@ -218,6 +218,23 @@ import {
 } from "./fork/client-gone-detect.js";
 
 /**
+ * #1634 — WHICH no-route class this RoutingError is. The message alone cannot
+ * tell the explicit no-credential branch from the unknown-provider one
+ * (#1534) without re-parsing prose, and on a relay seat that difference is
+ * load-bearing: a KNOWN provider without a credential is a fact about WHICH
+ * PIPELINE answered (retryable 503, the hub holds the credential), while an
+ * UNKNOWN provider name is a wiring fact about the request (terminal 400, a
+ * retry-after would send the client back into a request no hub can serve
+ * either). Set at the throw sites; the default is the chain-miss class,
+ * which `relayLocalRefusal` still matches on the router's own words (#1405).
+ */
+type RoutingErrorKind =
+  | "chain-miss"
+  | "explicit-unknown-provider"
+  | "explicit-no-credential"
+  | "url-model";
+
+/**
  * Routing failures are TERMINAL — no provider can serve the request (missing
  * credential, empty chain, unknown model). They must surface to the client as a
  * non-retryable HTTP 400, not a retryable 500: a 500 makes Claude Code loop on
@@ -226,31 +243,49 @@ import {
  * (Absorbed from upstream bbb448f6.)
  */
 class RoutingError extends Error {
-  constructor(message: string) {
+  readonly kind: RoutingErrorKind;
+  constructor(message: string, kind: RoutingErrorKind = "chain-miss") {
     super(message);
     this.name = "RoutingError";
+    this.kind = kind;
   }
 }
 
-// #1405 — a RELAY seat that answers locally (its forward fell through, or the
-// relay is AUTONOMOUS because the hub looked unreachable) holds no credential
-// for a hub-only model BY DESIGN. There, the missing-credential RoutingError is
-// a fact about WHICH PIPELINE answered, not about the client's request: the
-// terminal 400 (bbb448f6) tells the caller its request is invalid, and no
-// Anthropic SDK retries a 400. Answer 503 + retry-after so the client retries
-// against a hub that answers. The 400 stays on a plain seat (no relay
-// configured), and for every OTHER no-route reason even on a relay.
+// #1405/#1634 — a RELAY seat that answers locally (its forward fell through,
+// or the relay is AUTONOMOUS because the hub looked unreachable) holds no
+// credential for a hub-only model BY DESIGN. There, the missing-credential
+// RoutingError is a fact about WHICH PIPELINE answered, not about the
+// client's request: the terminal 400 (bbb448f6) tells the caller its request
+// is invalid, and no Anthropic SDK retries a 400. Answer 503 + retry-after so
+// the client retries against a hub that answers. The 400 stays on a plain
+// seat (no relay configured), and for every OTHER no-route reason even on a
+// relay.
 //
-// The class matched is exactly the router's own words (`providers/routing-rules.ts`):
-//   No credentialed providers in chain for "<model>" (tried: ...)
-// The explicit-provider variant (`Explicit model "..." could not be routed`)
-// stays terminal everywhere, relay included: an operator named a provider this
-// seat was asked to serve, which is a wiring fact the 400 should surface.
+// Two classes match:
+//   #1405 (chain miss, on the router's own words, `providers/routing-rules.ts`):
+//     No credentialed providers in chain for "<model>" (tried: ...)
+//   #1634 (explicit, typed): an EXPLICIT provider@model spec whose provider
+//     the router KNOWS and this seat holds no credential for — on this fleet
+//     `cx@…` is the documented way to reach the codex-lane models and only
+//     the hub holds that credential, so the 400 said "the request is
+//     invalid" where it meant "the hub did not take this one". Typed on
+//     RoutingError.kind, never prose-matched, so the unknown-provider branch
+//     (#1534 — a typo in a provider name) and a URL model (custom-url is not
+//     a provider name) stay terminal everywhere.
 //
 // Kill switch CLAUDISH_RELAY_LOCAL_REFUSAL_503, read per request like every
 // other switch here: unset = the 503 is ON; "0" = the pre-#1405 terminal 400.
 const RELAY_LOCAL_REFUSAL_RETRY_AFTER_SEC = 30;
 const MISSING_CREDENTIAL_REASON = 'No credentialed providers in chain for "';
+// #1634 — the explicit branch's setup advice, stripped from the reason line a
+// relay seat shows its client: "Set <ENV_VAR> (env, config, or 1Password
+// import)" is for the machine that OWNS the credential (the hub), never for a
+// seat that was never meant to serve the model — the same doctrine as #1421's
+// drop of the "claudish login codex" hint. It is emitted only for a provider
+// with an API_KEY_MAP entry; a registry-only provider (`openai-codex`) carries
+// no advice, and the line is then the router's two sentences, whole.
+const EXPLICIT_CREDENTIAL_SETUP_ADVICE =
+  /\s+Set\s+[A-Z0-9_]+(?:\s+or\s+[A-Z0-9_]+)?\s+\(env, config, or 1Password import\)\./;
 
 function relayLocalRefusalEnabled(): boolean {
   return (process.env.CLAUDISH_RELAY_LOCAL_REFUSAL_503 || "").trim() !== "0";
@@ -271,8 +306,20 @@ function relayLocalRefusal(
   loopedBack: boolean
 ): { message: string; model: string; mode: string; retryAfterSec: number } | null {
   if (!relay?.upstream || !relayLocalRefusalEnabled()) return null;
-  if (!err.message.includes(MISSING_CREDENTIAL_REASON)) return null;
-  const model = /No credentialed providers in chain for "([^"]+)"/.exec(err.message)?.[1] ?? "this model";
+  // #1634 — the explicit no-credential class is TYPED (RoutingError.kind), not
+  // prose-matched: the unknown-provider branch (#1534) and a URL model must
+  // stay terminal even on a relay seat, and a prose match could not tell them
+  // apart. The chain-miss class keeps its #1405 match on the router's own
+  // words — it is the only one whose message names the model.
+  const explicit = err.kind === "explicit-no-credential";
+  let model: string;
+  if (explicit) {
+    model = /Explicit model "([^"]+)"/.exec(err.message)?.[1] ?? "this model";
+  } else if (err.kind === "chain-miss" && err.message.includes(MISSING_CREDENTIAL_REASON)) {
+    model = /No credentialed providers in chain for "([^"]+)"/.exec(err.message)?.[1] ?? "this model";
+  } else {
+    return null;
+  }
   // #279's loop-back path serves locally with NO forward attempt, so it is
   // neither a fall-through nor AUTONOMOUS — its own label, or an operator reads
   // a forward that never happened (review 04/12).
@@ -289,7 +336,13 @@ function relayLocalRefusal(
   // The router's own reason, WITHOUT its trailing hint (review 04/12): "Run:
   // claudish login codex" is the wrong advice on a seat that was never meant to
   // serve the model. The reason line stays — it names the chain it tried.
-  const reason = err.message.replace(/^\[Route\]\s*/, "").split("\n")[0];
+  let reason = err.message.replace(/^\[Route\]\s*/, "").split("\n")[0];
+  if (explicit) {
+    // The explicit branch carries its hint on the SAME line: the env-var
+    // advice ("Set <ENV_VAR> …") is for the machine that owns the credential
+    // — the hub — never this seat (#1421 review 04/12 doctrine).
+    reason = reason.replace(EXPLICIT_CREDENTIAL_SETUP_ADVICE, "");
+  }
   const message =
     `Relay seat answered "${model}" locally because ${why}, and this seat holds no credential for it. ` +
     `Retry shortly and the hub will serve it. Routing detail: ${reason}`;
@@ -1726,8 +1779,13 @@ export async function createProxyServer(
           const suggestion = isKnownProvider(swapped.provider)
             ? ` — did you mean "${parsedExplicit.model}@${parsedExplicit.provider}"?`
             : "";
+          // #1634 — typed as its OWN class: an unknown provider name is a
+          // wiring fact about the request (a typo, a reversed spec), terminal
+          // 400 on EVERY seat, relay included — a retry-after would send the
+          // client back into a request no hub can serve either.
           throw new RoutingError(
-            `Explicit model "${target}" could not be routed — unknown provider "${parsedExplicit.provider}".${suggestion}`
+            `Explicit model "${target}" could not be routed — unknown provider "${parsedExplicit.provider}".${suggestion}`,
+            "explicit-unknown-provider"
           );
         }
         const keyInfo = ownEntry(API_KEY_MAP, parsedExplicit.provider);
@@ -1737,8 +1795,19 @@ export async function createProxyServer(
         const hint = keyNames
           ? `No API key for provider "${parsedExplicit.provider}". Set ${keyNames} (env, config, or 1Password import).`
           : `No API key for provider "${parsedExplicit.provider}".`;
+        // #1634 — typed: the provider is KNOWN and this seat holds no
+        // credential for it. On a relay seat answering locally that is a fact
+        // about WHICH PIPELINE answered (the hub holds the credential), so it
+        // becomes a retryable 503 there; on a plain seat it stays the terminal
+        // 400 with the actionable hint.
+        //
+        // `custom-url` is NOT a provider name (#1534): a URL model names a
+        // seat-local endpoint, which no hub can serve either — it keeps the
+        // terminal 400 everywhere (its own class, so the relay branch cannot
+        // reach it by accident).
         throw new RoutingError(
-          `Explicit model "${target}" could not be routed — its provider has no credential. ${hint}`
+          `Explicit model "${target}" could not be routed — its provider has no credential. ${hint}`,
+          parsedExplicit.provider === "custom-url" ? "url-model" : "explicit-no-credential"
         );
       }
     }
