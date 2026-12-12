@@ -186,9 +186,11 @@ function Invoke-ModelProbe {
             store = $false
         } | ConvertTo-Json -Depth 8
         $resp = Invoke-WebRequest -Uri 'https://chatgpt.com/backend-api/codex/responses' `
-            -Headers $Headers -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 90
+            -Headers $Headers -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 90 -UseBasicParsing
         $probe.StatusCode = [int]$resp.StatusCode
-        $probe.Content = [string]$resp.Content
+        # The stream comes back as a byte[] (text/event-stream is not a text
+        # type to either interpreter): decode it, never cast it.
+        $probe.Content = ConvertTo-ProbeText -Content $resp.Content
     } catch {
         # Non-2xx throws: capture the status, and the body when the interpreter
         # exposes it (5.1 HttpWebResponse.GetResponseStream, pwsh 7

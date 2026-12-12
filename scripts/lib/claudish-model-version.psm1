@@ -995,6 +995,20 @@ function Test-ProbeAccepted {
     return $true
 }
 
+function ConvertTo-ProbeText {
+    # An Invoke-WebRequest .Content as TEXT. Both 5.1 and pwsh 7 hand back a
+    # byte[] for a content type they do not classify as text — the Codex
+    # acceptance probe streams text/event-stream — and a [string] cast of a
+    # byte[] is the space-separated decimal list of the bytes, which never
+    # matches 'response.completed'. Measured 2026-12-12 on gpt-6.3-astra under
+    # both interpreters: Byte[], cast False, UTF-8 decode True. Until this
+    # helper no Codex minor could ever pass acceptance.
+    param($Content)
+    if ($null -eq $Content) { return '' }
+    if ($Content -is [byte[]]) { return [System.Text.Encoding]::UTF8.GetString($Content) }
+    return [string]$Content
+}
+
 function Test-ModelRetired {
     # Did an OLD id really disappear upstream? (review #307 non-blocking: a
     # restart is a stream killer, so only a 4xx that NAMES the model — or says
@@ -1664,7 +1678,7 @@ function Invoke-ProbeHttpGet {
     )
     $headers = Get-ProbeHeaders -Key $Key -AuthScheme $AuthScheme -ExtraHeaders $ExtraHeaders
     $resp = Invoke-WebRequest -Uri $Url -Headers $headers -Method Get -TimeoutSec $TimeoutSec -UseBasicParsing
-    return @{ Status = [int]$resp.StatusCode; Body = [string]$resp.Content }
+    return @{ Status = [int]$resp.StatusCode; Body = (ConvertTo-ProbeText -Content $resp.Content) }
 }
 
 function Get-ProbeIds {
@@ -1982,7 +1996,7 @@ function Invoke-ProbeHttpPost {
         [int]$TimeoutSec = 30
     )
     $resp = Invoke-WebRequest -Uri $Url -Headers $Headers -Method Post -ContentType 'application/json' -Body $Body -TimeoutSec $TimeoutSec -UseBasicParsing
-    return @{ Status = [int]$resp.StatusCode; Body = [string]$resp.Content }
+    return @{ Status = [int]$resp.StatusCode; Body = (ConvertTo-ProbeText -Content $resp.Content) }
 }
 
 function Invoke-AcceptanceProbe {
@@ -2283,7 +2297,7 @@ Export-ModuleMember -Function `
     Compare-RoleModelsToRouting, Test-RoleAliasAskEmitted, `
     Edit-ConfigForMinor, Get-JsonLayout, Find-JsonSpan, Test-JsonPathEqual, ConvertTo-JsonStringLiteral, Get-CanonicalJson, `
     Write-VersionEvent, Test-ClaudishOptIn, `
-    Test-ProbeAccepted, Test-ModelRetired, Get-ReloadMode, `
+    Test-ProbeAccepted, ConvertTo-ProbeText, Test-ModelRetired, Get-ReloadMode, `
     Get-RoutingCoverage, Format-RoutingCoverageLine, `
     Get-ModelsUrl, Get-ProviderProbeTargets, Invoke-ProviderCatalogProbe, `
     Format-ProviderProbeLine, Compare-ProbedProviderToFamilies, Get-ProbeIds, `
