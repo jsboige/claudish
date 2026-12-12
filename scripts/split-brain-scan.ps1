@@ -101,9 +101,38 @@
        not something this scan measures, and an empty -AliveRoles (default)
        means the class never fires.
 
-  READ-ONLY. No process, service, task or file is modified. A detector that
-  acts on what it finds is the #173 shape (teardown without rebuild). The
-  suite pins this with an AST guard.
+  INCREMENTAL CRON ROSTER (#1639). Question 4 used to re-read EVERY transcript
+  on EVERY run: 23.4 GB every 15 minutes on po-2025, where 54 runs piled up
+  and held 11 GB on 10/12. The roster now keeps a per-file STATE: for each
+  transcript its length, its mtime, the byte offsets already read and the
+  cron traces already extracted (armings, CronCreate results, CronDelete
+  traces; never a prompt body: a root and a fingerprint, as below). A file
+  is read from its saved offset only: the bytes appended since the last
+  run, an unread file backwards from its end (the newest history first),
+  and in full again only when it is new, when it SHRANK, or when an OLDER
+  file replaced it. Growth is judged on the directory entry's length and
+  mtime (what Get-ChildItem reports): measured 2026-12-10 on 40 live
+  transcripts on po-2026, no writer holds its transcript open between two
+  appends (an exclusive open succeeds on every one), so the entry is fresh;
+  a writer that did keep the handle open would show a stale entry and its
+  tail would be read when the entry refreshes — later, never lost.
+  A deleted transcript leaves the state and its armings
+  leave the roster, exactly as they left a full scan; old armings stay in
+  the state, so the STALE view keeps its depth. An unterminated last line
+  is not read: a transcript line is a record when it ends with a line feed
+  (a writer mid-append is not one yet). One run reads at most
+  -MaxBytesPerRun and spends at most -MaxSecondsPerRun; what is left is a
+  BACKLOG, reported INCOMPLETE (exit 2: a partial roster's "no flag" is a
+  non-verdict) and continued from the saved offset by the next run. The
+  first run on a large corpus is such a catch-up. -FullRescan ignores the
+  offsets and reads everything in one unbounded run: the reference side of
+  the comparison the incremental mode is verified by.
+
+  READ-ONLY on everything it looks at. No process, service, task or
+  transcript is modified. A detector that acts on what it finds is the #173
+  shape (teardown without rebuild). The suite pins this with an AST guard.
+  The ONE file this scan writes is its own scan state (above), by atomic
+  replace.
 
   ⚠ Coverage limit, printed in the report: a NON-ELEVATED run is blind to
   SYSTEM-owned tasks (the #169 trap — an empty result is indistinguishable
@@ -113,7 +142,8 @@
   Exit codes: 0 = all three sources read, no flag · 1 = flags found ·
   2 = INCOMPLETE — a source was unreadable (ProjectsRoot absent, Win32_Process
   query failed, Get-ScheduledTask failed), or -AsOf was given and could not be
-  read, so its section is blind and "no
+  read, or the cron roster still has a backlog (INCREMENTAL CRON ROSTER,
+  above), so its section is blind and "no
   flag" there is a non-verdict. 2 outranks 1: a cron wrapper must never
   mistake blindness for clean.
 
@@ -157,10 +187,41 @@
   2, INCOMPLETE): the roster then answers on the real clock and says so,
   never a silent "now".
 
+.PARAMETER StatePath
+  The cron roster's scan state file (#1639, INCREMENTAL CRON ROSTER above).
+  Default: ~/.claudish\split-brain-scan.state.json when -ProjectsRoot is the
+  default ~/.claude/projects. With ANY other root the default is NO state
+  file: the scan reads everything, unbounded, and writes nothing, unless
+  this parameter names one. A state file that belongs to another
+  ProjectsRoot (it records its root) is ignored and left untouched.
+
+.PARAMETER MaxBytesPerRun
+  The most transcript bytes one run reads for the cron roster. 0 = unbounded.
+  Default 1 GiB. What is not read is a backlog: exit 2, INCOMPLETE, and the
+  next run continues from the state file. Unbounded on its own when no state
+  file is in use (nothing would remember the offsets) and under -FullRescan.
+
+.PARAMETER MaxSecondsPerRun
+  The wall-clock bound of the same reads. 0 = unbounded. Default 90, well
+  under the timeout its caller allows the scan (session-watch.ps1,
+  -SplitBrainTimeoutSec). Same unbounded cases as -MaxBytesPerRun.
+
+.PARAMETER HistorySliceBytes
+  How much of a transcript's unread history one round of a run reads, from
+  the end backwards, per file. Default 64 MiB. Not a correctness knob: a
+  smaller slice only spreads the same reading over more rounds.
+
+.PARAMETER FullRescan
+  Ignores the saved offsets and reads every transcript in full, unbounded,
+  then saves the state. The reference side of the comparison the
+  incremental mode is verified by: its SESSION-ROSTER output equals this
+  run's on a corpus at rest.
+
 .EXAMPLE
   pwsh -File scripts/split-brain-scan.ps1
   powershell -ExecutionPolicy Bypass -File scripts/split-brain-scan.ps1 -ActiveMinutes 120
   pwsh -File scripts/split-brain-scan.ps1 -AliveRoles '/executor','/coordinate-adjoint'
+  powershell -ExecutionPolicy Bypass -File scripts/split-brain-scan.ps1 -FullRescan
 #>
 [CmdletBinding()]
 param(
@@ -169,7 +230,12 @@ param(
     [int]$BurstWindowSec = 3,
     [int]$StaleDays = 14,
     [string[]]$AliveRoles = @(),
-    [string]$AsOf = ''
+    [string]$AsOf = '',
+    [string]$StatePath = '',
+    [long]$MaxBytesPerRun = 1073741824,
+    [int]$MaxSecondsPerRun = 90,
+    [long]$HistorySliceBytes = 67108864,
+    [switch]$FullRescan
 )
 
 $ErrorActionPreference = 'Continue'
@@ -598,120 +664,613 @@ $rosterPattern = '"id":"([0-9a-z]{6,16})","cron":"([^"]+)","prompt":"([^"]*)"' +
     '|"cron":"([^"]+)","prompt":"([^"]*)"' +
     '|"toolUseResult":\{"id":"([0-9a-z]{6,16})","humanSchedule"' +
     '|Cancelled job ([0-9a-z]{6,16})'
-if (Test-Path -LiteralPath $ProjectsRoot) {
-    foreach ($proj in (Get-ChildItem -LiteralPath $ProjectsRoot -Directory -ErrorAction SilentlyContinue)) {
-        foreach ($f in (Get-ChildItem -LiteralPath $proj.FullName -Filter '*.jsonl' -File -ErrorAction SilentlyContinue)) {
-            # Deliberately NOT bounded by the mtime window of section 1: an
-            # arming months old is exactly what the STALE class must see. The
-            # prompt is captured WHOLE (the terminator is not required within
-            # 90 characters: a longer prompt with no quote in that prefix was
-            # skipped silently — 50.3 % of one seat's pairs, po-2025, review
-            # 6205333469) only to be cut below: the ROOT reads its first 90
-            # non-quote characters, the roster KEY reads a SHA-256 fingerprint
-            # of the whole text (two long prompts sharing their first 90
-            # characters on one cadence are two armings, review of ai-01).
-            # The prompt body itself is never kept, never printed: it is
-            # instruction text, not schedule data.
-            $armed = @()
-            $callToCron = @{}
-            foreach ($mi in (Select-String -LiteralPath $f.FullName -Pattern $rosterPattern -AllMatches -ErrorAction SilentlyContinue)) {
-                $tsRaw = ''
-                if ($mi.Line -match '"timestamp":"([^"]+)"') { $tsRaw = $Matches[1] }
-                $ts = [datetime]::MinValue
-                if ($tsRaw) {
-                    try { $ts = [datetime]::Parse($tsRaw, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() } catch {}
-                }
-                foreach ($g in $mi.Matches) {
-                    if ($g.Groups[6].Success) {
-                        $callId = Get-NearestPrecedingId $mi.Line $g.Index '"tool_use_id":"(call_[^"]+)"'
-                        if ($callId) {
-                            $callToCron[$callId] = [pscustomobject]@{ CronId = $g.Groups[6].Value; NextFire = (Get-OneShotFireAt $mi.Line $g.Index) }
-                        }
-                        continue
-                    }
-                    if ($g.Groups[7].Success) {
-                        # a session that dies takes its crons with it and
-                        # leaves NOTHING — only CronDelete is traced; keep the
-                        # latest trace per id
-                        $did = $g.Groups[7].Value
-                        if ((-not $deleted.ContainsKey($did)) -or ($ts -gt $deleted[$did])) { $deleted[$did] = $ts }
-                        continue
-                    }
-                    $isCarry = $g.Groups[1].Success
-                    $armed += [pscustomobject]@{
-                        Line   = $mi.Line
-                        Index  = $g.Index
-                        Cron   = $(if ($isCarry) { $g.Groups[2].Value } else { $g.Groups[4].Value })
-                        Prompt = $(if ($isCarry) { $g.Groups[3].Value } else { $g.Groups[5].Value })
-                        CronId = $(if ($isCarry) { $g.Groups[1].Value } else { $null })
-                        # the scheduler's fire instant for a one-shot, once
-                        # the arming is bound to its result line below
-                        NextFire = [datetime]::MinValue
-                        TsRaw  = $tsRaw
-                        Ts     = $ts
-                    }
-                }
+# The pattern is applied to a LINE, case-insensitively, exactly as
+# Select-String applied it before #1639. What changed is how a line is
+# FOUND: each of the four shapes carries one literal marker, so a line with
+# no marker cannot match, and an ordinal search for the three markers walks
+# the bytes instead of the pattern (measured 2026-12-10 on 256 MiB of a live
+# transcript, read-only: 90 MB/s on 5.1 and 495 MB/s on 7, against 37 and 16
+# for the pattern itself). The markers are part of the contract: a new shape
+# in the pattern needs its marker here, and the pin "every shape of the
+# roster pattern is reached through its marker" refuses a miss.
+$rosterRegex = New-Object System.Text.RegularExpressions.Regex($rosterPattern, ([System.Text.RegularExpressions.RegexOptions]::IgnoreCase))
+$rosterMarks = @('"cron":"', '"toolUseResult":{"id":"', 'Cancelled job ')
+$rosterSlice = [long]$HistorySliceBytes
+if ($rosterSlice -le 0) { $rosterSlice = [long]67108864 }   # unread history is read BACKWARDS, in slices
+$rosterChunk = 8388608    # ... a slice or an appended tail, in pieces of 8 MiB
+
+# The line's own timestamp as UTC; MinValue when absent or unreadable (an
+# unknown instant never displaces a known one, below).
+function Get-RosterStamp([string]$s) {
+    if (-not $s) { return [datetime]::MinValue }
+    try { return [datetime]::Parse($s, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() } catch { return [datetime]::MinValue }
+}
+
+# Tenths of a second in invariant digits: the scan line is read by machines.
+function Get-RosterTenths([double]$seconds) { return $seconds.ToString('0.0', [System.Globalization.CultureInfo]::InvariantCulture) }
+
+# One regex match of one transcript line, folded into the FILE's remembered
+# traces ($entry: a = armings, r = CronCreate results by tool_use id,
+# d = latest CronDelete trace by cron id). Same reading as before #1639; only
+# the container changed, from per-file variables that died with the run to
+# facts the state keeps. A result line binds every arming of its call the
+# file already holds: the arming line is appended before its result line, and
+# an appended tail may be read between the two.
+function Add-RosterTrace($entry, [string]$line, $g, [string]$tsRaw, [datetime]$ts) {
+    if ($g.Groups[6].Success) {
+        $callId = Get-NearestPrecedingId $line $g.Index '"tool_use_id":"(call_[^"]+)"'
+        if ($callId) {
+            $prev = $entry.r[$callId]
+            if ((-not $prev) -or ($ts -gt $prev.ts)) {
+                $entry.r[$callId] = @{ id = $g.Groups[6].Value; nf = (Get-OneShotFireAt $line $g.Index); ts = $ts }
             }
-            foreach ($a in $armed) {
-                $pFull = $a.Prompt
-                # cut at the JSON terminator '","' (defensive: the capture's
-                # character class excludes quotes, so on well-formed input
-                # the cut never fires — it exists so neither the key nor the
-                # root can grow a neighbor field even if the pattern is widened)
-                $cutIx = $pFull.IndexOf('","')
-                if ($cutIx -ge 0) { $pFull = $pFull.Substring(0, $cutIx) }
-                # the ROOT reads the first 90 characters only
-                $pCut = $pFull
-                if ($pCut.Length -gt 90) { $pCut = $pCut.Substring(0, 90) }
-                $pRoot = Get-PromptRoot $pCut
-                if (-not $pRoot) { continue }
-                if (-not $a.CronId) {
-                    $callId = Get-NearestPrecedingId $a.Line $a.Index '"id":"(call_[^"]+)"'
-                    if ($callId -and $callToCron.ContainsKey($callId)) {
-                        $a.CronId = $callToCron[$callId].CronId
-                        $a.NextFire = $callToCron[$callId].NextFire
+            foreach ($x in $entry.a) {
+                if ($x.c -and ($x.c -ceq $callId) -and (-not $x.i)) { $x.i = $entry.r[$callId].id; $x.n = $entry.r[$callId].nf }
+            }
+        }
+        return
+    }
+    if ($g.Groups[7].Success) {
+        # a session that dies takes its crons with it and leaves NOTHING:
+        # only CronDelete is traced; keep the latest trace per id
+        $did = $g.Groups[7].Value
+        $prevDel = $entry.d[$did]
+        if ((-not $prevDel) -or ($ts -gt $prevDel)) { $entry.d[$did] = $ts }
+        return
+    }
+    $isCarry = $g.Groups[1].Success
+    $pFull = $(if ($isCarry) { $g.Groups[3].Value } else { $g.Groups[5].Value })
+    # cut at the JSON terminator '","' (defensive: the capture's character
+    # class excludes quotes, so on well-formed input the cut never fires; it
+    # exists so neither the key nor the root can grow a neighbor field even
+    # if the pattern is widened). The prompt is captured WHOLE and never
+    # kept: the ROOT reads its first 90 characters, the roster KEY a
+    # SHA-256 fingerprint of the whole text. The prompt body itself is
+    # instruction text, not schedule data: it never enters the state.
+    $cutIx = $pFull.IndexOf('","')
+    if ($cutIx -ge 0) { $pFull = $pFull.Substring(0, $cutIx) }
+    $pCut = $pFull
+    if ($pCut.Length -gt 90) { $pCut = $pCut.Substring(0, 90) }
+    $pRoot = Get-PromptRoot $pCut
+    if (-not $pRoot) { return }
+    $cronId = ''
+    $nextFire = [datetime]::MinValue
+    $callId = ''
+    if ($isCarry) {
+        $cronId = $g.Groups[1].Value
+    } else {
+        $callId = Get-NearestPrecedingId $line $g.Index '"id":"(call_[^"]+)"'
+        if ($callId -and $entry.r.ContainsKey($callId)) { $cronId = $entry.r[$callId].id; $nextFire = $entry.r[$callId].nf }
+    }
+    $entry.a.Add(@{ c = ('' + $callId); i = $cronId; n = $nextFire; x = $(if ($isCarry) { $g.Groups[2].Value } else { $g.Groups[4].Value }); f = (Get-PromptFp $pFull); r = $pRoot; t = $tsRaw })
+}
+
+# Every candidate line of a block of COMPLETE lines (each ends with a line
+# feed). A line hit by two markers is read once: the line starts are
+# collected first.
+function Invoke-RosterBlock($entry, [string]$block) {
+    if (-not $block) { return }
+    $starts = @{}
+    foreach ($m in $rosterMarks) {
+        $at = 0
+        while ($true) {
+            $hit = $block.IndexOf($m, $at, [System.StringComparison]::OrdinalIgnoreCase)
+            if ($hit -lt 0) { break }
+            $s = 0
+            if ($hit -gt 0) { $s = $block.LastIndexOf([char]10, $hit - 1) + 1 }
+            $starts[$s] = $true
+            $at = $hit + 1
+        }
+    }
+    if ($starts.Count -eq 0) { return }
+    foreach ($s in @($starts.Keys | Sort-Object)) {
+        $end = $block.IndexOf([char]10, $s)
+        $line = $block.Substring($s, $end - $s)
+        $tsRaw = ''
+        if ($line -match '"timestamp":"([^"]+)"') { $tsRaw = $Matches[1] }
+        $ts = Get-RosterStamp $tsRaw
+        foreach ($g in $rosterRegex.Matches($line)) { Add-RosterTrace $entry $line $g $tsRaw $ts }
+    }
+}
+
+# The run's budget: bytes read and wall clock, either ends the reading. It
+# is consulted BEFORE a reading step, never inside one: a step that started
+# finishes (a history slice and its probe, one 8 MiB piece of a tail), so a
+# run always moves at least one frontier of the first file it touches and
+# the catch-up cannot stall on a budget smaller than a slice. The overshoot
+# is bounded by one step: at most one slice (64 MiB by default) over.
+function Test-RosterBudget {
+    if ($script:rosterLeft -le 0) { return $true }
+    if ([datetime]::UtcNow -gt $script:rosterDeadline) { return $true }
+    return $false
+}
+
+function Open-RosterFile([string]$path) {
+    # read while the session that owns the transcript keeps appending to it
+    return [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+}
+
+function Read-RosterBytes($fs, [byte[]]$buf, [int]$count) {
+    $n = 0
+    while ($n -lt $count) {
+        $k = $fs.Read($buf, $n, $count - $n)
+        if ($k -le 0) { break }
+        $n += $k
+    }
+    $script:rosterRead += $n
+    $script:rosterLeft -= $n
+    return $n
+}
+
+# Reads complete lines in [$from, $to), $from sitting right after a line
+# feed, and returns TWO things: the offset after the LAST complete line read
+# (the next forward read of this file starts there) and whether the reading
+# reached $to. A trailing line without its line feed is left unread on
+# purpose (INCREMENTAL CRON ROSTER, above), so the offset may be below $to
+# even once $to was reached: that is an OPEN line, not unread transcript.
+function Invoke-RosterForward($fs, [long]$from, [long]$to, $entry) {
+    $buf = New-Object byte[] $rosterChunk
+    $chars = New-Object char[] ($rosterChunk + 2)
+    $dec = [System.Text.Encoding]::UTF8.GetDecoder()
+    $carry = ''
+    $pos = $from
+    $done = $from
+    [void]$fs.Seek($from, [System.IO.SeekOrigin]::Begin)
+    while ($pos -lt $to) {
+        if (Test-RosterBudget) { break }
+        $n = Read-RosterBytes $fs $buf ([int][Math]::Min([long]$rosterChunk, $to - $pos))
+        if ($n -le 0) { break }
+        $pos += $n
+        # one decoder for the whole read: a character split between two
+        # pieces is completed by the next call, never replaced
+        $c = $dec.GetChars($buf, 0, $n, $chars, 0, $false)
+        $lastLf = [Array]::LastIndexOf($chars, [char]10, $c - 1)
+        if ($lastLf -lt 0) {
+            $carry += [string]::new($chars, 0, $c)
+            continue
+        }
+        if ($carry) { $block = $carry + [string]::new($chars, 0, $lastLf + 1) } else { $block = [string]::new($chars, 0, $lastLf + 1) }
+        $carry = [string]::new($chars, $lastLf + 1, $c - $lastLf - 1)
+        # the byte offset is taken from the BYTES (the same line feed, found
+        # in the raw piece): a decoded length is not a byte count
+        $done = $pos - ($n - 1 - [Array]::LastIndexOf($buf, [byte]10, $n - 1))
+        Invoke-RosterBlock $entry $block
+    }
+    $reached = ($pos -ge $to)
+    return $done, $reached
+}
+
+# The offset right after the first line feed in [$from, $to), or -1: there
+# is none up to $to.
+function Find-RosterLineStart($fs, [long]$from, [long]$to) {
+    $buf = New-Object byte[] 65536
+    [void]$fs.Seek($from, [System.IO.SeekOrigin]::Begin)
+    $at = $from
+    if (Test-RosterBudget) { return [long]-1 }
+    while ($at -lt $to) {
+        $n = Read-RosterBytes $fs $buf ([int][Math]::Min([long]65536, $to - $at))
+        if ($n -le 0) { break }
+        $k = [Array]::IndexOf($buf, [byte]10, 0, $n)
+        if ($k -ge 0) { return ($at + $k + 1) }
+        $at += $n
+    }
+    return [long]-1
+}
+
+# Reads the newest not-yet-read lines of a file, at most $slice bytes of
+# them, and moves the file's history frontier ($entry.hi: everything BELOW
+# it is still unread) back to where the reading started. $entry.hi always
+# sits right after a line feed, so the bytes [start, hi) are whole lines.
+# $start is the first line boundary AT OR AFTER $hi-$slice — and when the
+# slice is swallowed by ONE line (a tool result can outrun any slice), the
+# boundary BEFORE it, however far back that line begins: the probe must
+# cross the whole line, or a file whose lines are longer than the slice
+# would never move its frontier again (measured: the catch-up stalled on
+# the roster's own 400-byte arming lines against a 300-byte slice, and
+# every run re-read the same 299 probe bytes, forever).
+# Returns $false when the budget ended before anything was read.
+function Invoke-RosterBackward($fs, $entry, [long]$slice) {
+    $hi = [long]$entry.hi
+    if ($hi -le 0) { return $false }
+    $target = [long]0
+    if ($hi -gt $slice) { $target = $hi - $slice }
+    $probe = New-Object byte[] 65536
+    $start = [long]-1
+    if (Test-RosterBudget) { return $false }
+    # 1a. the first line boundary at/after $target: forward, in 64 KiB
+    #     pieces, bounded by $hi-1 (the feed that ends the newest unread
+    #     line belongs to the lines already read)
+    $at = $target
+    while ($at -lt ($hi - 1)) {
+        $segTo = [long]$at + 65536
+        if ($segTo -gt ($hi - 1)) { $segTo = ($hi - 1) }
+        [void]$fs.Seek($at, [System.IO.SeekOrigin]::Begin)
+        $n = Read-RosterBytes $fs $probe ([int]($segTo - $at))
+        if ($n -le 0) { return $false }
+        $k = [Array]::IndexOf($probe, [byte]10, 0, $n)
+        if ($k -ge 0) { $start = $at + $k + 1; break }
+        $at += $n
+    }
+    if ($start -lt 0) {
+        # 1b. no boundary in [$target, $hi-1): one line holds them all.
+        #     The boundary that STARTS that line: backward from $target,
+        #     in 64 KiB pieces, however deep the line runs
+        $end = $target
+        while ($end -gt 0) {
+            $from = [long]$end - 65536
+            if ($from -lt 0) { $from = [long]0 }
+            [void]$fs.Seek($from, [System.IO.SeekOrigin]::Begin)
+            $n = Read-RosterBytes $fs $probe ([int]($end - $from))
+            if ($n -le 0) { return $false }
+            $k = [Array]::LastIndexOf($probe, [byte]10, $n - 1)
+            if ($k -ge 0) { $start = $from + $k + 1; break }
+            $end = $from
+        }
+        if ($start -lt 0) { $start = [long]0 }
+    }
+    # 2. the lines themselves
+    $len = [int]($hi - $start)
+    $buf = New-Object byte[] $len
+    [void]$fs.Seek($start, [System.IO.SeekOrigin]::Begin)
+    $n = Read-RosterBytes $fs $buf $len
+    if ($n -le 0) { return $false }
+    Invoke-RosterBlock $entry ([System.Text.Encoding]::UTF8.GetString($buf, 0, $n))
+    $entry.hi = $start
+    return $true
+}
+
+# Instants cross the state file as NUMBERS: UTC ticks, 0 = none. Never as
+# ISO text: pwsh 7's ConvertFrom-Json turns an ISO 8601 string into a
+# DateTime and a [string] cast drops its kind ("12/10/2026 23:31:21"),
+# which reads back as LOCAL time — every remembered instant shifted by the
+# seat's offset at each import (measured 2026-12-11: armings one hour back
+# on a UTC+1 seat; west of UTC the recorded mtime would sit AHEAD of its
+# file and every run would reset it). 5.1 keeps the string and never showed
+# it — the two interpreters do not agree, so neither gets to decide.
+function Get-RosterTicks([datetime]$t) {
+    if ($t.Ticks -le [datetime]::MinValue.Ticks) { return [long]0 }
+    return [long]($t.ToUniversalTime().Ticks)
+}
+function Get-RosterFromTicks($v) {
+    $k = [long]$v
+    if ($k -le 0) { return [datetime]::MinValue }
+    return [datetime]::SpecifyKind((New-Object System.DateTime($k)), [System.DateTimeKind]::Utc)
+}
+
+# Free text read back from the state: the same conversion must not rewrite
+# it in the seat's culture (the raw stamp of an arming is printed verbatim
+# in the STALE line).
+function Get-RosterStateText($v) {
+    if ($null -eq $v) { return '' }
+    if ($v -is [datetime]) { return ([datetime]$v).ToString('o') }
+    return ('' + $v)
+}
+
+# The state file, as it was saved: @{ files = @{ <path> = entry } ; root } .
+# A string instead ('ABSENT' when there is none yet — a first run — and
+# 'UNREADABLE' when one exists but cannot be trusted) tells the caller to
+# start from zero, saying so only in the second case. One entry that cannot
+# be read is dropped, never guessed: its transcript is read as new.
+function Import-RosterState([string]$path) {
+    if (-not [System.IO.File]::Exists($path)) { return 'ABSENT' }
+    try { $raw = [System.IO.File]::ReadAllText($path) } catch { return 'UNREADABLE' }
+    if (-not $raw.Trim()) { return 'UNREADABLE' }
+    try { $o = ConvertFrom-Json -InputObject $raw -ErrorAction Stop } catch { return 'UNREADABLE' }
+    $vp = $o.PSObject.Properties['v']
+    if (-not $vp -or ([int]$vp.Value -ne 1)) { return 'UNREADABLE' }
+    $rootP = $o.PSObject.Properties['root']
+    $files = @{}
+    $fp = $o.PSObject.Properties['files']
+    if ($fp -and $fp.Value) {
+        foreach ($p in $fp.Value.PSObject.Properties) {
+            $s = $p.Value
+            try {
+                $e = @{ len = [long]$s.len; mt = (Get-RosterFromTicks $s.mt); hi = [long]$s.hi; te = [long]$s.te; op = 0; path = ''; ws = ''; a = (New-Object System.Collections.Generic.List[object]); r = @{}; d = @{} }
+                $opP = $s.PSObject.Properties['op']
+                if ($opP) { $e.op = [int]$opP.Value }
+                foreach ($x in @($s.a)) {
+                    if ($null -eq $x) { continue }
+                    $xa = @($x)
+                    $e.a.Add(@{ c = (Get-RosterStateText $xa[0]); i = (Get-RosterStateText $xa[1]); n = (Get-RosterFromTicks $xa[2]); x = (Get-RosterStateText $xa[3]); f = (Get-RosterStateText $xa[4]); r = (Get-RosterStateText $xa[5]); t = (Get-RosterStateText $xa[6]) })
+                }
+                $rp = $s.PSObject.Properties['r']
+                if ($rp -and $rp.Value) {
+                    foreach ($k in $rp.Value.PSObject.Properties) {
+                        $v = @($k.Value)
+                        $e.r['' + $k.Name] = @{ id = (Get-RosterStateText $v[0]); nf = (Get-RosterFromTicks $v[1]); ts = (Get-RosterFromTicks $v[2]) }
                     }
                 }
-                # the KEY carries a fingerprint of the WHOLE prompt: a 90-
-                # character prefix would merge two long prompts that share it
-                $key = $proj.Name + '|' + $a.Cron + '|' + (Get-PromptFp $pFull)
-                $e = $roster[$key]
-                if ($null -eq $e) {
-                    $roster[$key] = [pscustomobject]@{ Ws = $proj.Name; Cron = $a.Cron; Root = $pRoot; LastRaw = $a.TsRaw; Last = $a.Ts }
-                } elseif ($a.Ts -ge $e.Last) {
-                    # LATEST arming wins per key — last= separates history
-                    # from the living. An unparseable timestamp (MinValue)
-                    # never displaces a good one.
-                    $e.LastRaw = $a.TsRaw
-                    $e.Last = $a.Ts
+                $dp = $s.PSObject.Properties['d']
+                if ($dp -and $dp.Value) {
+                    foreach ($k in $dp.Value.PSObject.Properties) { $e.d['' + $k.Name] = (Get-RosterFromTicks $k.Value) }
                 }
-                if ($a.CronId) {
-                    # keyed on (dir, prompt-root, cron id): INTRA-DIR counts
-                    # DISTINCT ids, which the (dir, cron, prompt) roster key
-                    # above cannot hold — two ids, same prompt, same
-                    # expression collapse into ONE roster row
-                    $ik = $proj.Name + '|' + $pRoot + '|' + $a.CronId
-                    $ia = $idArmings[$ik]
-                    if ($null -eq $ia) {
-                        $idArmings[$ik] = [pscustomobject]@{ Ws = $proj.Name; Root = $pRoot; CronId = $a.CronId; Cron = $a.Cron; LastRaw = $a.TsRaw; Last = $a.Ts; NextFire = $a.NextFire }
-                    } else {
-                        # the fire instant is a property of the cron id, not of
-                        # one line: a later CARRY of the same id carries none,
-                        # so a known instant is never overwritten by MinValue
-                        if ($a.NextFire.Ticks -gt [datetime]::MinValue.Ticks) { $ia.NextFire = $a.NextFire }
-                        if ($a.Ts -ge $ia.Last) {
-                            $ia.LastRaw = $a.TsRaw
-                            $ia.Last = $a.Ts
-                        }
-                    }
-                }
+                $files['' + $p.Name] = $e
+            } catch {}
+        }
+    }
+    $rootText = ''
+    if ($rootP) { $rootText = Get-RosterStateText $rootP.Value }
+    return @{ files = $files; root = $rootText }
+}
+
+# The state file, replaced atomically (a reader never sees a half-written
+# one; a run killed mid-save leaves the previous state, not a torn one).
+function Export-RosterState([string]$path, [hashtable]$entries) {
+    $o = @{ v = 1; root = ('' + $ProjectsRoot); files = @{} }
+    foreach ($p in $entries.Keys) {
+        $e = $entries[$p]
+        $a = New-Object System.Collections.Generic.List[object]
+        foreach ($x in $e.a) { $a.Add(@(('' + $x.c), ('' + $x.i), (Get-RosterTicks $x.n), ('' + $x.x), ('' + $x.f), ('' + $x.r), ('' + $x.t))) }
+        $r = @{}
+        foreach ($k in $e.r.Keys) { $r['' + $k] = @(('' + $e.r[$k].id), (Get-RosterTicks $e.r[$k].nf), (Get-RosterTicks $e.r[$k].ts)) }
+        $d = @{}
+        foreach ($k in $e.d.Keys) { $d['' + $k] = (Get-RosterTicks $e.d[$k]) }
+        $o.files['' + $p] = @{ len = [long]$e.len; mt = (Get-RosterTicks $e.mt); hi = [long]$e.hi; te = [long]$e.te; op = [int]$e.op; a = $a; r = $r; d = $d }
+    }
+    $json = ConvertTo-Json -InputObject $o -Depth 8 -Compress
+    [void][System.IO.Directory]::CreateDirectory((Split-Path -Parent $path))
+    $tmp = $path + '.' + $PID + '.tmp'
+    [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+    if ([System.IO.File]::Exists($path)) { [System.IO.File]::Replace($tmp, $path, [System.Management.Automation.Language.NullString]::Value) }
+    else { [System.IO.File]::Move($tmp, $path) }
+}
+
+# One remembered arming, rolled up into the roster: the LATEST arming wins
+# per key (last= separates history from the living) and an unparseable
+# timestamp (MinValue) never displaces a good one. Keyed on (dir, cron,
+# prompt fingerprint) for the roster, on (dir, prompt-root, cron id) for
+# INTRA-DIR, which counts DISTINCT ids: two ids, same prompt, same
+# expression collapse into ONE roster row.
+function Add-RosterArming([string]$ws, $x) {
+    $ts = Get-RosterStamp $x.t
+    $key = $ws + '|' + $x.x + '|' + $x.f
+    $e = $roster[$key]
+    if ($null -eq $e) {
+        $roster[$key] = [pscustomobject]@{ Ws = $ws; Cron = $x.x; Root = $x.r; LastRaw = $x.t; Last = $ts }
+    } elseif ($ts -ge $e.Last) {
+        $e.LastRaw = $x.t
+        $e.Last = $ts
+    }
+    if ($x.i) {
+        $ik = $ws + '|' + $x.r + '|' + $x.i
+        $ia = $idArmings[$ik]
+        if ($null -eq $ia) {
+            $idArmings[$ik] = [pscustomobject]@{ Ws = $ws; Root = $x.r; CronId = $x.i; Cron = $x.x; LastRaw = $x.t; Last = $ts; NextFire = $x.n }
+        } else {
+            # the fire instant is a property of the cron id, not of one line:
+            # a later CARRY of the same id carries none, so a known instant is
+            # never overwritten by MinValue
+            if ($x.n.Ticks -gt [datetime]::MinValue.Ticks) { $ia.NextFire = $x.n }
+            if ($ts -ge $ia.Last) {
+                $ia.LastRaw = $x.t
+                $ia.Last = $ts
             }
         }
     }
-} else {
+}
+
+# Where the state lives: the default file only for the default
+# ProjectsRoot. Any other root (a sandbox, a copied corpus) runs unbounded
+# and stateless unless -StatePath names a file: nothing it reads is
+# remembered, and nothing is written next to the real state.
+$rosterStatePath = ''
+if ($StatePath) {
+    $rosterStatePath = $StatePath
+} elseif ($ProjectsRoot.TrimEnd('\') -ieq (Join-Path $env:USERPROFILE '.claude\projects').TrimEnd('\')) {
+    $rosterStatePath = Join-Path $env:USERPROFILE '.claudish\split-brain-scan.state.json'
+}
+
+$backFiles = 0
+$rosterBlind = $false
+if (-not (Test-Path -LiteralPath $ProjectsRoot)) {
     # Section 1 already flagged the absent root as INCOMPLETE — its blindness
     # covers this section too; do not double-count the source.
     Write-Output "  (skipped — no ProjectsRoot; already flagged INCOMPLETE above)"
+} else {
+    $script:rosterRead = [long]0
+    $script:rosterLeft = [long]::MaxValue
+    $script:rosterDeadline = [datetime]::MaxValue
+    $rosterMode = 'stateless full scan'
+    if ($rosterStatePath) {
+        if ($FullRescan) {
+            $rosterMode = 'forced full scan (state rebuilt)'
+        } else {
+            $rosterMode = 'incremental'
+            if ($MaxBytesPerRun -gt 0) { $script:rosterLeft = [long]$MaxBytesPerRun }
+            if ($MaxSecondsPerRun -gt 0) { $script:rosterDeadline = [datetime]::UtcNow.AddSeconds($MaxSecondsPerRun) }
+        }
+    }
+    # One writer per state file. A scan that finds the lock taken reads
+    # nothing and says so: two scans saving the same state would each drop
+    # the other's reading.
+    $rosterLock = $null
+    $rosterLockHeld = $true
+    $rosterNote = ''
+    if ($rosterStatePath) {
+        $rosterLockHeld = $false
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try { $lockId = (([System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($rosterStatePath.ToUpperInvariant())))) -replace '-', '').Substring(0, 16) } finally { $sha.Dispose() }
+        $rosterLock = New-Object System.Threading.Mutex($false, ('Local\ClaudishSplitBrainScan-' + $lockId))
+        try { $rosterLockHeld = $rosterLock.WaitOne(0) }
+        catch [System.Threading.AbandonedMutexException] { $rosterLockHeld = $true; $rosterNote = 'the previous scan holding the state was killed; its last save is used' }
+    }
+    if (-not $rosterLockHeld) {
+        # the roster section below must not read as "no arming found": none
+        # was looked for
+        $rosterBlind = $true
+        Write-Output "  (skipped — another scan holds the state file; flagged INCOMPLETE below)"
+        $incomplete.Add("transcripts, cron roster (another scan holds the state file '$rosterStatePath')")
+    } else {
+        $rosterClock = [System.Diagnostics.Stopwatch]::StartNew()
+        [long]$backBytes = 0
+        $rosterUnread = New-Object System.Collections.Generic.List[string]
+        $rosterSaved = ''
+        $nNew = 0; $nGrown = 0; $nSame = 0; $nReset = 0; $nDropped = 0
+        try {
+            # 1. the transcripts on disk. Deliberately NOT bounded by the
+            # mtime window of section 1: an arming months old is exactly what
+            # the STALE class must see.
+            $rosterFiles = @{}
+            foreach ($proj in (Get-ChildItem -LiteralPath $ProjectsRoot -Directory -ErrorAction SilentlyContinue)) {
+                foreach ($f in (Get-ChildItem -LiteralPath $proj.FullName -Filter '*.jsonl' -File -ErrorAction SilentlyContinue)) {
+                    $rosterFiles[$f.FullName] = [pscustomobject]@{ Len = [long]$f.Length; Mt = $f.LastWriteTimeUtc; Ws = $proj.Name }
+                }
+            }
+            # 2. what the previous runs remembered
+            $rosterKept = @{}
+            if ($rosterStatePath -and -not $FullRescan) {
+                $saved = Import-RosterState $rosterStatePath
+                if (($saved -is [string]) -and ($saved -eq 'UNREADABLE')) {
+                    $rosterNote = 'state file unreadable: rebuilt from zero'
+                } elseif ($saved -is [string]) {
+                    # ABSENT: a first run, nothing to remember yet — not an
+                    # incident, nothing to say
+                } elseif ($saved.root -and ($saved.root.TrimEnd('\') -ine $ProjectsRoot.TrimEnd('\'))) {
+                    $rosterNote = 'state file belongs to another ProjectsRoot: ignored and left untouched'
+                    $rosterStatePath = ''
+                    $rosterMode = 'stateless full scan'
+                    $script:rosterLeft = [long]::MaxValue
+                    $script:rosterDeadline = [datetime]::MaxValue
+                } else {
+                    $rosterKept = $saved.files
+                }
+            }
+            # 3. reconcile. A file is read in full again ONLY when it is new,
+            # when it SHRANK, or when an OLDER file took its place (an mtime
+            # that went backwards: content was replaced, not appended). Same
+            # length and a newer mtime is a file appended to in place and
+            # cut back to the same length, or merely touched: unreadable
+            # from the outside, and read as unchanged. A file REPLACED by
+            # LONGER content under the same name is read as grown — nothing
+            # in a directory entry tells a rewrite from an append — and the
+            # traces of its earlier lines stay in the state, as a full scan
+            # reading the new file alone would not keep them.
+            $rosterEntries = @{}
+            foreach ($p in $rosterFiles.Keys) {
+                $fi = $rosterFiles[$p]
+                $e = $rosterKept[$p]
+                if ($e -and ($e.len -le $fi.Len) -and (-not ($fi.Mt -lt $e.mt)) -and ($e.te -ge 0) -and ($e.te -le $fi.Len) -and ($e.hi -le $e.te)) {
+                    # "grown" = bytes this run has to read from the saved
+                    # offset. A file whose last line was still OPEN (op) and
+                    # whose length did not change has none: the same open
+                    # bytes would be read again for nothing.
+                    $e.new = (($e.te -lt $fi.Len) -and ((-not $e.op) -or ($fi.Len -ne $e.len)))
+                    if ($e.new) { $nGrown++ } else { $nSame++ }
+                    $e.len = $fi.Len
+                    $e.mt = $fi.Mt
+                    $e.ws = $fi.Ws
+                } else {
+                    # "reset" is a file that WAS read and cannot be read on
+                    # from its saved offset (it shrank, or an older file took
+                    # its place). An entry that a budget-ended run wrote
+                    # without reaching its file was never read: that file is
+                    # still NEW. (Measured 11/12 on a 42-file copy: the run
+                    # after a first one stopped on its byte budget announced
+                    # "reset 29" - 29 files nothing had replaced.)
+                    if ($e -and ([long]$e.te -ge 0)) { $nReset++ } else { $nNew++ }
+                    $e = @{ len = $fi.Len; mt = $fi.Mt; hi = [long]0; te = [long]-1; op = 0; path = $p; ws = $fi.Ws; a = (New-Object System.Collections.Generic.List[object]); r = @{}; d = @{}; new = $true }
+                }
+                $e.path = $p
+                $rosterEntries[$p] = $e
+            }
+            foreach ($p in $rosterKept.Keys) { if (-not $rosterFiles.ContainsKey($p)) { $nDropped++ } }
+            # 4. read. Newest files first. (a) every appended tail, from the
+            # saved offset; a file read for the first time starts at the
+            # line nearest to its end that keeps the last 64 MiB whole, so
+            # the newest history of a large transcript is read first.
+            $rosterOrder = @($rosterEntries.Keys | Sort-Object { $rosterEntries[$_].mt } -Descending)
+            foreach ($p in $rosterOrder) {
+                $e = $rosterEntries[$p]
+                if (-not $e.new) { continue }
+                if (Test-RosterBudget) { break }
+                $fs = $null
+                try {
+                    $fs = Open-RosterFile $p
+                    if ($e.te -lt 0) {
+                        $from = [long]0
+                        if ($e.len -gt $rosterSlice) {
+                            $from = Find-RosterLineStart $fs ($e.len - $rosterSlice) $e.len
+                            if ($from -lt 0) { $from = [long]0 }
+                        }
+                        $e.hi = $from
+                        $e.te = $from
+                    }
+                    $fwd = @(Invoke-RosterForward $fs $e.te $e.len $e)
+                    $e.te = [long]$fwd[0]
+                    $e.op = 0
+                    if ($fwd.Count -gt 1 -and $fwd[1]) { $e.op = 1 }
+                } catch {
+                    if (-not $rosterUnread.Contains($p)) { $rosterUnread.Add($p) }
+                } finally {
+                    if ($fs) { $fs.Dispose() }
+                }
+            }
+            # (b) the history not read yet, backwards, a slice per file per
+            # round, until the budget ends
+            $rosterHist = New-Object System.Collections.Generic.List[object]
+            foreach ($p in $rosterOrder) { if ($rosterEntries[$p].hi -gt 0) { $rosterHist.Add($rosterEntries[$p]) } }
+            while ($rosterHist.Count -gt 0) {
+                $moved = $false
+                $i = 0
+                while ($i -lt $rosterHist.Count) {
+                    if (Test-RosterBudget) { break }
+                    $e = $rosterHist[$i]
+                    $fs = $null
+                    $ok = $false
+                    try {
+                        $fs = Open-RosterFile $e.path
+                        $ok = Invoke-RosterBackward $fs $e $rosterSlice
+                    } catch {
+                        if (-not $rosterUnread.Contains($e.path)) { $rosterUnread.Add($e.path) }
+                    } finally {
+                        if ($fs) { $fs.Dispose() }
+                    }
+                    if ($ok) { $moved = $true }
+                    if ($e.hi -le 0) { $rosterHist.RemoveAt($i) } else { $i++ }
+                }
+                if (-not $moved) { break }
+            }
+            # 5. the state, before anything is judged: a run that is killed
+            # from here on loses nothing of what it read
+            if ($rosterStatePath) {
+                try { Export-RosterState $rosterStatePath $rosterEntries; $rosterSaved = 'saved' }
+                catch { $rosterSaved = 'NOT SAVED (' + $_.Exception.Message + ')' }
+            }
+            # 6. what is left, and what the corpus holds
+            foreach ($e in $rosterEntries.Values) {
+                # backlog = transcript that IS on disk and was NOT read. The
+                # open last line of a file (no line feed yet) is not one:
+                # nothing complete is waiting there.
+                $left = [long]$e.hi
+                if ($e.te -lt 0) { $left = [long]$e.len }
+                elseif (-not $e.op) { $left = ($e.len - $e.te) + $e.hi }
+                if ($left -gt 0) { $backFiles++; $backBytes += $left }
+                foreach ($x in $e.a) { Add-RosterArming $e.ws $x }
+                foreach ($k in $e.d.Keys) {
+                    if ((-not $deleted.ContainsKey($k)) -or ($e.d[$k] -gt $deleted[$k])) { $deleted[$k] = $e.d[$k] }
+                }
+            }
+        } finally {
+            if ($rosterLock) { try { $rosterLock.ReleaseMutex() } catch {} }
+        }
+        $rosterClock.Stop()
+        $stateText = 'none'
+        if ($rosterStatePath) { $stateText = $rosterStatePath + ' (' + $rosterSaved + ')' }
+        Write-Output ('  roster scan: {0} | files {1} (new {2}, grown {3}, unchanged {4}, reset {5}, gone {6}) | read {7} bytes in {8} s | backlog {9} file(s), {10} bytes | state {11}' -f $rosterMode, $rosterEntries.Count, $nNew, $nGrown, $nSame, $nReset, $nDropped, $script:rosterRead, (Get-RosterTenths $rosterClock.Elapsed.TotalSeconds), $backFiles, $backBytes, $stateText)
+        if ($rosterNote) { Write-Output ('  roster state: ' + $rosterNote) }
+        if ($rosterUnread.Count -gt 0) {
+            Write-Output ('  roster: {0} transcript(s) could not be read (first: {1})' -f $rosterUnread.Count, $rosterUnread[0])
+            $incomplete.Add(('transcripts, cron roster: {0} file(s) could not be read (first: {1})' -f $rosterUnread.Count, $rosterUnread[0]))
+        }
+        if ($backFiles -gt 0) {
+            # digits in the invariant form: session-watch.ps1 and the relays
+            # read these lines under the seat's culture
+            $backMiB = ($backBytes / 1MB).ToString('0.0', [System.Globalization.CultureInfo]::InvariantCulture)
+            Write-Output ('  roster: CATCHING UP - {0} file(s) not fully scanned yet, {1} MiB of transcript left to read; the next run continues from the state' -f $backFiles, $backMiB)
+            $incomplete.Add(('transcripts, cron roster (catching up: {0} file(s) not fully scanned, {1} MiB left)' -f $backFiles, $backMiB))
+        }
+        if ($rosterSaved -like 'NOT SAVED*') { $incomplete.Add('transcripts, cron roster (state file not written: ' + $rosterSaved + ')') }
+    }
 }
 
 # The roster's clock. -AsOf fixes it (ISO 8601 instant): the one-shot
@@ -759,8 +1318,14 @@ foreach ($g in ($roster.Values | Group-Object Root)) {
         Cadences   = $cadTxt
     }
 }
-if ($rootRows.Count -eq 0) {
-    Write-Output "  (no cron armings found in any transcript)"
+if ($rosterBlind) {
+    Write-Output "  (roster not read this run: another scan holds the state file - the roster section says nothing about this host's armings)"
+} elseif ($rootRows.Count -eq 0) {
+    if ($backFiles -gt 0) {
+        Write-Output ('  (no cron armings found in the transcripts read so far - the roster is catching up: {0} file(s) not fully scanned)' -f $backFiles)
+    } else {
+        Write-Output "  (no cron armings found in any transcript)"
+    }
 } else {
     $rootRows | Sort-Object NewestLast -Descending |
         Format-Table Root, Dirs, Armings, @{L = 'NewestLast(UTC)'; E = { $_.NewestLast.ToString('yyyy-MM-ddTHH:mm') }}, Cadences -AutoSize |
@@ -860,12 +1425,22 @@ foreach ($ig in $intraGroups.Keys) {
 # arming exceeds -StaleDays. Opt-in by design: "reputed alive" is carried by
 # the operator's roster, never discovered here, and an empty list means the
 # class never fires. INFO severity — printed, never added to $flags: the
-# discrepancy is real, but liveness was asserted, not measured.
+# discrepancy is real, but liveness was asserted, not measured. Not judged
+# at all in a run that could not read the transcripts (rosterBlind): "no
+# arming found" would then be a statement about a reading that did not
+# happen.
+if (-not $rosterBlind) {
 foreach ($role in @($AliveRoles)) {
     $r = ('' + $role).Trim()
     if (-not $r) { continue }
     $entries = @($roster.Values | Where-Object { $_.Root -ieq $r })
     if ($entries.Count -eq 0) {
+        if ($backFiles -gt 0) {
+            # not conclusive while the roster catches up: the arming may sit
+            # in transcript bytes no run has read yet
+            Write-Output ('  INFO SESSION-ROSTER STALE: prompt-root {0} declared alive (-AliveRoles): no CronCreate arming found in the transcripts read so far - NOT CONCLUSIVE, the roster is catching up ({1} file(s) not fully scanned)' -f $r, $backFiles)
+            continue
+        }
         Write-Output ('  INFO SESSION-ROSTER STALE: prompt-root {0} declared alive (-AliveRoles) but no CronCreate arming found in any transcript' -f $r)
         continue
     }
@@ -875,7 +1450,12 @@ foreach ($role in @($AliveRoles)) {
         Write-Output ('  INFO SESSION-ROSTER STALE: prompt-root {0} declared alive (-AliveRoles) but last arming {1} ({2:N0} days ago, threshold {3} days)' -f $r, $newest.LastRaw, $ageDays, $StaleDays)
     }
 }
-Write-Output ('  roster: {0} distinct armings | {1} workspace dirs | {2} prompt roots (stale threshold {3} days, alive roles declared: {4}) | roster clock {5}' -f $roster.Count, @($roster.Values | Select-Object -ExpandProperty Ws -Unique).Count, $rootRows.Count, $StaleDays, @($AliveRoles).Count, ($scanNow.ToString('yyyy-MM-ddTHH:mm:ssZ') + ' (' + $scanClock + ')'))
+}
+if ($rosterBlind) {
+    Write-Output ('  roster: NOT READ this run (another scan holds the state file) | roster clock {0}' -f ($scanNow.ToString('yyyy-MM-ddTHH:mm:ssZ') + ' (' + $scanClock + ')'))
+} else {
+    Write-Output ('  roster: {0} distinct armings | {1} workspace dirs | {2} prompt roots (stale threshold {3} days, alive roles declared: {4}) | roster clock {5}' -f $roster.Count, @($roster.Values | Select-Object -ExpandProperty Ws -Unique).Count, $rootRows.Count, $StaleDays, @($AliveRoles).Count, ($scanNow.ToString('yyyy-MM-ddTHH:mm:ssZ') + ' (' + $scanClock + ')'))
+}
 
 # ----------------------------------------------------------------- 5. verdict
 Write-Section "VERDICT"
