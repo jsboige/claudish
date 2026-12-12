@@ -997,12 +997,16 @@ function Test-ProbeAccepted {
 
 function ConvertTo-ProbeText {
     # An Invoke-WebRequest .Content as TEXT. Both 5.1 and pwsh 7 hand back a
-    # byte[] for a content type they do not classify as text — the Codex
-    # acceptance probe streams text/event-stream — and a [string] cast of a
-    # byte[] is the space-separated decimal list of the bytes, which never
-    # matches 'response.completed'. Measured 2026-12-12 on gpt-6.3-astra under
-    # both interpreters: Byte[], cast False, UTF-8 decode True. Until this
-    # helper no Codex minor could ever pass acceptance.
+    # byte[] when the response carries NO Content-Type header - which is what
+    # the Codex endpoint answers (header names read 2026-12-12: none of them is
+    # Content-Type) - and a [string] cast of a byte[] is the space-separated
+    # decimal list of the bytes, which never matches 'response.completed'.
+    # Measured 2026-12-12 on po-2025 against the real endpoint (gpt-6.3-astra,
+    # both interpreters: Byte[], cast False, UTF-8 decode True) and pinned on a
+    # local server: the same SSE body WITH text/event-stream comes back as a
+    # String, WITHOUT a Content-Type as a Byte[], under both interpreters.
+    # The helper does not depend on the trigger: any byte[] is decoded. Until
+    # it existed no Codex minor could ever pass acceptance.
     param($Content)
     if ($null -eq $Content) { return '' }
     if ($Content -is [byte[]]) { return [System.Text.Encoding]::UTF8.GetString($Content) }

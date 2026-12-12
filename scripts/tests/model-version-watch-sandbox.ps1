@@ -101,9 +101,9 @@ function Invoke-SandboxCompletion {
     if ($path -match '/responses$') {
         # The Codex wire: an SSE stream ending in the terminal completed event,
         # handed back the way the real cmdlet hands it back - as a byte[]
-        # (text/event-stream is not a text type to 5.1 nor to pwsh 7; measured
-        # 2026-12-12). A string here hid that the runner cast the bytes and
-        # could never accept a Codex minor.
+        # (the real endpoint sends no Content-Type header, and without one both
+        # 5.1 and pwsh 7 return bytes; measured 2026-12-12). A string here hid
+        # that the runner cast the bytes and could never accept a Codex minor.
         $sse = 'data: {"type":"response.created"}' + "`n`n" + 'data: {"type":"response.completed"}' + "`n`n"
         return [pscustomobject]@{ StatusCode = 200; Content = [System.Text.Encoding]::UTF8.GetBytes($sse) }
     }

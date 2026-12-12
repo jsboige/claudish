@@ -188,8 +188,8 @@ function Invoke-ModelProbe {
         $resp = Invoke-WebRequest -Uri 'https://chatgpt.com/backend-api/codex/responses' `
             -Headers $Headers -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 90 -UseBasicParsing
         $probe.StatusCode = [int]$resp.StatusCode
-        # The stream comes back as a byte[] (text/event-stream is not a text
-        # type to either interpreter): decode it, never cast it.
+        # The stream comes back as a byte[] (the endpoint sends no Content-Type
+        # header, measured 2026-12-12): decode it, never cast it.
         $probe.Content = ConvertTo-ProbeText -Content $resp.Content
     } catch {
         # Non-2xx throws: capture the status, and the body when the interpreter
