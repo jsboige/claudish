@@ -1386,7 +1386,7 @@ function Invoke-ClaudishDrainedRestartImpl {
         # wedged collector invocation. Tests shrink it to prove the kill.
         [int]$FailoverTickTimeoutSec = 120,
         # #1617 — a recreate REFUSES when the collector's REMAINING lag
-        # (measured after the tick and the bounded catch-up below) exceeds
+        # (measured by the PRE-PASS below: after its bounded catch-up) exceeds
         # this many minutes: that much of the [Failover] markers would not
         # survive the recreate (the founding measurement: the hub's tick
         # wrote `ok` on 09/12 11:44Z while 26 h of markers were unpersisted —
@@ -1394,12 +1394,16 @@ function Invoke-ClaudishDrainedRestartImpl {
         # negative disables the refusal entirely; the catch-up still runs.
         # Deliberate loss: -AllowFailoverLag.
         [int]$FailoverTickMaxLagMinutes = 120,
-        # #1617 — wall budget for the WHOLE catch-up phase, on top of each
-        # round's own -FailoverTickTimeoutSec bound: rounds stop when the
-        # budget is spent, when a round makes no watermark progress (a held
-        # watermark — the collector's NOT-MEASURED semantics), or when the
-        # lag is within one slice. Worst case tick + catch-up =
-        # 120 + 240 = 360 s, inside the proxy's 900 s freeze expiry.
+        # #1617 — wall budget for the catch-up, on top of each round's own
+        # -FailoverTickTimeoutSec bound: rounds stop when the budget is spent,
+        # when a round makes no watermark progress (a held watermark — the
+        # collector's NOT-MEASURED semantics), or when the lag is within one
+        # slice. The budget is asked at the catch-up's loop head, so the last
+        # round launched can overshoot it: worst case budget + one round =
+        # 240 + 120 = 360 s. The catch-up runs in the PRE-PASS — before the
+        # drain wait, unfrozen, on a recreate only. After it the pre-gesture
+        # tick is back to its #368 ONE-round shape (<= 120 s), the only part
+        # of this feature that sits inside the freeze window.
         [int]$FailoverTickCatchupBudgetSec = 240,
         # #1617 — the deliberate-loss escape, like #716/#1395's consents: a
         # recreate over the lag threshold is REFUSED without it, never with
@@ -1698,6 +1702,35 @@ function Invoke-ClaudishDrainedRestartImpl {
     }
     if ($probeDoors.Count -gt 1) {
         Write-DrainLog "DRAIN: probe doors for container '$Container' — $($probeDoors -join ', ') (first door that answers wins, #1295)"
+    }
+
+    # #1617 — the lag PRE-PASS: on a recreate only, BEFORE the drain wait and
+    # unfrozen. Like the three guards above (#141, #716, #1395), this refusal
+    # must not spend a drain: the lag is measured here, the bounded catch-up
+    # runs here, and a lag still over -FailoverTickMaxLagMinutes refuses here
+    # — with nothing stopped and no wait spent. A plain restart runs no
+    # catch-up at all: its worst case must stay inside the watchdog's PT15M
+    # ExecutionTimeLimit (observe + adaptive + grace + settle, #925), and a
+    # restart keeps the container log anyway. The pre-gesture tick below
+    # stays the single #368 round for every gesture; its own ask of the same
+    # refusal can only catch a lag that GREW during the wait.
+    $script:DrainFailoverLagAnnounced = $false
+    $script:DrainFailoverTickCatchupRounds = 0
+    if ($Recreate) {
+        Invoke-DrainFailoverLagPrepass -CollectorPath $FailoverTickCollectorPath -Container $Container `
+            -ClaudishHome $FreezeClaudishHome -Doors $probeDoors -TimeoutSec $FailoverTickTimeoutSec `
+            -CatchupBudgetSec $FailoverTickCatchupBudgetSec -TaskName $FailoverTickTaskName
+        $lagRefusal = Get-DrainFailoverLagRefusal -Recreate -MaxLagMinutes $FailoverTickMaxLagMinutes -TaskName $FailoverTickTaskName
+        if ($lagRefusal) {
+            if ($AllowFailoverLag) {
+                $script:DrainFailoverLagAnnounced = $true
+                Write-DrainLog "RECREATE ($Reason): -AllowFailoverLag — $lagRefusal The unread [Failover] range is lost deliberately (#1617)."
+            } else {
+                Write-DrainLog "RECREATE REFUSED ($Reason): $lagRefusal Nothing was stopped, and no drain wait was spent. Re-run with -AllowFailoverLag if the loss is deliberate (#1617)."
+                Write-DrainOutcome "refused" "${Reason}: failover-events lag $([int]$script:DrainFailoverTickLag) min over threshold at the pre-pass — nothing stopped, no drain wait spent"
+                return $false
+            }
+        }
     }
 
     # #925 — the quietest-moment phase must always get a window when the
@@ -2060,22 +2093,26 @@ function Invoke-ClaudishDrainedRestartImpl {
     $tickHealthUrl = "$tickDoor/health" -replace '^http://localhost:', 'http://127.0.0.1:'
     Invoke-DrainFailoverEventsTick -CollectorPath $FailoverTickCollectorPath -Container $Container `
         -ClaudishHome $FreezeClaudishHome -TimeoutSec $FailoverTickTimeoutSec -HealthUrl $tickHealthUrl `
-        -CatchupBudgetSec $FailoverTickCatchupBudgetSec -TaskName $FailoverTickTaskName
+        -TaskName $FailoverTickTaskName
 
-    # #1617 — the lag refusal. Fires here, inside the freeze window, BEFORE
-    # the verb: "nothing stopped" is literal — the drain wait cut no client,
-    # the gesture has not run, and the freeze the wrapper clears on every
-    # exit covers this return. Gated on -Recreate (a plain restart keeps the
-    # container log — nothing is lost), on a MEASURED lag (unknown never
-    # refuses), and on the threshold (0 disables); -AllowFailoverLag is the
-    # deliberate-loss escape, like #716/#1395's consents.
-    if ($Recreate -and $FailoverTickMaxLagMinutes -gt 0 -and $script:DrainFailoverTickBehind `
-            -and $null -ne $script:DrainFailoverTickLag -and $script:DrainFailoverTickLag -gt $FailoverTickMaxLagMinutes) {
+    # #1617 — the lag refusal, asked a SECOND time here, inside the freeze
+    # window and BEFORE the verb: "nothing stopped" is literal — the drain
+    # wait cut no client, the gesture has not run, and the freeze the wrapper
+    # clears on every exit covers this return. The pre-pass already refused
+    # (or announced) every lag that was over the threshold before the wait,
+    # so this one fires only on a lag that GREW past it during the wait: a
+    # seat whose collector task does not run between two drains (the third
+    # shape, named in the line). Same predicate, same wording, same switches.
+    $lagRefusal = Get-DrainFailoverLagRefusal -Recreate:$Recreate -MaxLagMinutes $FailoverTickMaxLagMinutes -TaskName $FailoverTickTaskName
+    if ($lagRefusal) {
         if ($AllowFailoverLag) {
-            Write-DrainLog "RECREATE ($Reason): -AllowFailoverLag — the collector is $([int]$script:DrainFailoverTickLag) min behind (watermark $script:DrainFailoverTickWatermark); the unread [Failover] range is lost deliberately (#1617)."
+            # Said once per run: the pre-pass already announced this loss.
+            if (-not $script:DrainFailoverLagAnnounced) {
+                Write-DrainLog "RECREATE ($Reason): -AllowFailoverLag — $lagRefusal The unread [Failover] range is lost deliberately (#1617)."
+            }
         } else {
-            Write-DrainLog "RECREATE REFUSED ($Reason): the failover-events collector is $([int]$script:DrainFailoverTickLag) min behind (watermark $script:DrainFailoverTickWatermark, over the ${FailoverTickMaxLagMinutes}-min threshold after the drain's bounded catch-up) — a recreate destroys the old container's log and that much of the [Failover] markers with it. Nothing was stopped. Re-run with -AllowFailoverLag if the loss is deliberate (#1617)."
-            Write-DrainOutcome "refused" "${Reason}: failover-events lag $([int]$script:DrainFailoverTickLag) min over threshold — nothing stopped"
+            Write-DrainLog "RECREATE REFUSED ($Reason): $lagRefusal The pre-pass measured this lag under the threshold; it grew past it during the drain wait. Nothing was stopped. Re-run with -AllowFailoverLag if the loss is deliberate (#1617)."
+            Write-DrainOutcome "refused" "${Reason}: failover-events lag $([int]$script:DrainFailoverTickLag) min over threshold at the pre-gesture tick — nothing stopped"
             return $false
         }
     }
@@ -2350,21 +2387,27 @@ function Resolve-DrainTargetsFromEnvFile {
     return $out
 }
 
-# #1617 — measured by the tick, read by the impl's recreate guard. Cleared
-# on every tick entry (a caller never reads a previous drain's lag).
+# #1617 — measured by the pre-pass and by the tick, read by the impl's
+# recreate refusal. Cleared on every pre-pass and tick entry (a caller never
+# reads a previous drain's lag).
 #   DrainFailoverTickLag       remaining lag in minutes ([double]); $null when
 #                              never measured (no readable state)
 #   DrainFailoverTickWatermark the normalized watermark instant (invariant
 #                              RFC3339); '' when unreadable
 #   DrainFailoverTickBehind    $true only when the lag was MEASURED above one
-#                              slice after the bounded catch-up — the only
-#                              shape the refusal consults; an unmeasurable
-#                              lag never refuses (unknown is not "over")
-#   DrainFailoverTickCatchupRounds how many catch-up collector rounds ran
+#                              slice — the only shape the refusal consults;
+#                              an unmeasurable lag never refuses (unknown is
+#                              not "over")
+#   DrainFailoverTickCatchupRounds how many catch-up collector rounds the
+#                              pre-pass ran (0 on a plain restart: the tick
+#                              itself never catches up)
+#   DrainFailoverLagAnnounced  $true once -AllowFailoverLag has announced a
+#                              loss in this run (said once, at the pre-pass)
 $script:DrainFailoverTickLag = $null
 $script:DrainFailoverTickWatermark = ''
 $script:DrainFailoverTickBehind = $false
 $script:DrainFailoverTickCatchupRounds = 0
+$script:DrainFailoverLagAnnounced = $false
 
 function Test-DrainFailoverCollectorTask {
     # #1617 — is the collector INSTALLED on this seat? Its scheduled task is
@@ -2450,6 +2493,172 @@ function Get-DrainFailoverLagMinutes {
         return ([DateTimeOffset]::UtcNow - $wm).TotalMinutes
     } catch {
         return $null
+    }
+}
+
+function Get-DrainFailoverLagRefusal {
+    <#
+        #1617 — the lag refusal's ONE predicate and ONE wording, asked twice
+        on a recreate: at the PRE-PASS (before the drain wait, where it is
+        meant to land) and by the pre-gesture tick (inside the freeze, where
+        it can only catch a lag that grew during the wait). Returns '' when
+        the gesture may proceed: not a recreate, threshold off (<= 0), no
+        MEASURED lag (unknown never refuses), or a lag under the threshold.
+        Otherwise the refusal's detail — the lag, the threshold, what the
+        recreate destroys — plus, in the THIRD shape, its name and its exits:
+        the collector's state is present on this seat but its scheduled task
+        is not, so nothing advances the watermark between two drains (two
+        seats measured 10/12). Told by the task query alone, like the two
+        `FAILOVER-TICK absent` lines. Never throws.
+    #>
+    param(
+        [switch]$Recreate,
+        [int]$MaxLagMinutes,
+        [string]$TaskName
+    )
+    if (-not $Recreate -or $MaxLagMinutes -le 0) { return '' }
+    if (-not $script:DrainFailoverTickBehind -or $null -eq $script:DrainFailoverTickLag) { return '' }
+    if ($script:DrainFailoverTickLag -le $MaxLagMinutes) { return '' }
+    $detail = "the failover-events collector is $([int]$script:DrainFailoverTickLag) min behind (watermark $script:DrainFailoverTickWatermark, over the ${MaxLagMinutes}-min threshold) — a recreate destroys the old container's log and that much of the [Failover] markers with it."
+    if (-not (Test-DrainFailoverCollectorTask -TaskName $TaskName)) {
+        $detail += " Third shape — collector state present, scheduled task '$TaskName' ABSENT: nothing advances the watermark between two drains, so the gap this run leaves is the gap the next run starts from. Exits: preserve the tail with a --tail reader; retire the state file (the drain then reads 'FAILOVER-TICK absent — no collector on this seat'); install the collector."
+    }
+    return $detail
+}
+
+function Invoke-DrainFailoverLagPrepass {
+    <#
+        #1617 — the lag PRE-PASS of a recreate, BEFORE the drain wait and
+        unfrozen (review 10/12: like #141/#716/#1395, the lag refusal must
+        not spend a drain). Silent unless it has something to do:
+          - no collector configured: nothing (the pre-gesture tick writes
+            the `skipped` line);
+          - no readable state, or an unmeasurable watermark: nothing (the
+            pre-gesture tick writes the `absent` / `unmeasured` line — the
+            ONE place for those verdicts);
+          - within one slice: one `FAILOVER-TICK pre-pass` line and no
+            round — the pre-gesture tick's single round persists the last
+            slice right before the verb (#368);
+          - more than one slice behind: the bounded catch-up runs HERE. The
+            lag is measured FIRST, then the collector is launched one slice
+            per round until the lag is within one slice, a round does not
+            advance the watermark (held), a round is killed / fails to
+            launch / exits non-zero, or the wall budget is spent. The budget
+            is asked at the loop head, so the last round launched can
+            overshoot it: worst case budget + one round = 240 + 120 = 360 s
+            at the defaults, plus ONE /health read for the collector's door
+            (#1310: the door that ANSWERS, not the first of the list — read
+            only when a round is about to run).
+        It never refuses by itself and never throws: it leaves the
+        measurement in the script-scope gates and the impl asks
+        Get-DrainFailoverLagRefusal. A round that returns `killed` is logged
+        as killed — never as a held watermark.
+    #>
+    param(
+        [string]$CollectorPath,
+        [string]$Container,
+        [string]$ClaudishHome,
+        [string[]]$Doors,
+        [int]$TimeoutSec = 120,
+        [int]$CatchupBudgetSec = 240,
+        [string]$TaskName = $DrainFailoverTickTaskName
+    )
+    $script:DrainFailoverTickLag = $null
+    $script:DrainFailoverTickWatermark = ''
+    $script:DrainFailoverTickBehind = $false
+    $script:DrainFailoverTickCatchupRounds = 0
+    if (-not $CollectorPath -or -not (Test-Path -LiteralPath $CollectorPath)) { return }
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $n = 0
+    try {
+        $st = Get-DrainFailoverTickState -ClaudishHome $ClaudishHome
+        if ($null -eq $st -or [string]::IsNullOrWhiteSpace($st.WatermarkUtc)) { return }
+        $lag = Get-DrainFailoverLagMinutes -WatermarkUtc $st.WatermarkUtc
+        if ($null -eq $lag) { return }
+        $script:DrainFailoverTickWatermark = $st.WatermarkUtc
+        $script:DrainFailoverTickLag = $lag
+        if ($lag -le $st.SliceMinutes) {
+            $shown = ([Math]::Round($lag, 1)).ToString('0.0', $inv)
+            Write-DrainLog "FAILOVER-TICK pre-pass — watermark $($st.WatermarkUtc), lag ${shown}m within slice $($st.SliceMinutes)m — nothing to catch up before the drain wait (#1617)"
+            return
+        }
+        $hours = ([Math]::Round($lag / 60.0, 1)).ToString('0.0', $inv)
+        Write-DrainLog "FAILOVER-TICK pre-pass — watermark $($st.WatermarkUtc), lag $([int]$lag) min ($hours h of markers at stake) — catching up before the drain wait, budget ${CatchupBudgetSec}s (#1617)"
+        # #1310 — the collector probes ONE url: the door that ANSWERS, not
+        # the first of the list. No drain document exists yet, so one read
+        # buys it — taken here, only because a round is about to run (a seat
+        # within one slice reads nothing). A failed probe does not stop a
+        # round (the collector degrades its instanceId to ''); the
+        # pre-gesture tick, which reuses the drain's own documents, writes
+        # the real one back before the verb.
+        $door = ''
+        $probeDoc = $null
+        try { $probeDoc = Get-ClaudishProxyHealthFromDoors -Doors $Doors } catch { $probeDoc = $null }
+        if ($null -ne $probeDoc -and $null -ne $probeDoc.PSObject.Properties['Door'] -and $probeDoc.Door) {
+            $door = [string]$probeDoc.Door
+        } elseif ($Doors.Count -gt 0) {
+            $door = [string]$Doors[0]
+        }
+        $healthUrl = "$door/health" -replace '^http://localhost:', 'http://127.0.0.1:'
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $prevWm = $st.WatermarkUtc
+        $stop = ''
+        while ($true) {
+            if ($sw.Elapsed.TotalSeconds -ge $CatchupBudgetSec) {
+                $stop = "budget ${CatchupBudgetSec}s spent after $n round(s)"
+                break
+            }
+            $round = Invoke-DrainFailoverCollectorRun -CollectorPath $CollectorPath -Container $Container `
+                -ClaudishHome $ClaudishHome -HealthUrl $healthUrl -TimeoutSec $TimeoutSec
+            $n += 1
+            $script:DrainFailoverTickCatchupRounds = $n
+            if ($round -eq 'killed') {
+                $stop = "round $n killed at the ${TimeoutSec}s bound"
+                Write-DrainLog "FAILOVER-TICK pre-pass catch-up round ${n}: killed after ${TimeoutSec}s bound (wedged collector invocation) — stop"
+                break
+            }
+            if ($round -like 'failed:*') {
+                $why = $round.Substring('failed:'.Length)
+                $stop = "round $n launch failed ($why)"
+                Write-DrainLog "FAILOVER-TICK pre-pass catch-up round ${n}: failed ($why) — stop"
+                break
+            }
+            if ($round -like 'exit:*') {
+                $code = $round.Substring('exit:'.Length)
+                $stop = "round $n collector exit $code"
+                Write-DrainLog "FAILOVER-TICK pre-pass catch-up round ${n}: collector exit $code (its own NOT-MEASURED / held-watermark semantics) — stop"
+                break
+            }
+            $st2 = Get-DrainFailoverTickState -ClaudishHome $ClaudishHome
+            $wm2 = ''
+            if ($null -ne $st2) { $wm2 = $st2.WatermarkUtc }
+            if ([string]::IsNullOrWhiteSpace($wm2) -or $wm2 -eq $prevWm) {
+                $stop = "round $n held the watermark at $prevWm"
+                Write-DrainLog "FAILOVER-TICK pre-pass catch-up round ${n}: watermark held at $prevWm — stop"
+                break
+            }
+            $prevWm = $wm2
+            $script:DrainFailoverTickWatermark = $wm2
+            $script:DrainFailoverTickLag = Get-DrainFailoverLagMinutes -WatermarkUtc $wm2
+            if ($null -ne $script:DrainFailoverTickLag -and $script:DrainFailoverTickLag -le $st.SliceMinutes) {
+                $okLag = ([Math]::Round($script:DrainFailoverTickLag, 1)).ToString('0.0', $inv)
+                Write-DrainLog "FAILOVER-TICK pre-pass catch-up round ${n}: caught up — watermark $wm2, lag ${okLag}m within slice $($st.SliceMinutes)m"
+                return
+            }
+        }
+        if ($null -ne $script:DrainFailoverTickLag -and $script:DrainFailoverTickLag -gt $st.SliceMinutes) {
+            $script:DrainFailoverTickBehind = $true
+            $hours = ([Math]::Round($script:DrainFailoverTickLag / 60.0, 1)).ToString('0.0', $inv)
+            Write-DrainLog "FAILOVER-TICK behind — watermark $($script:DrainFailoverTickWatermark), $hours h of markers will not survive this recreate (lag $([int]$script:DrainFailoverTickLag) min; pre-pass catch-up $n round(s), stopped: $stop)"
+        } else {
+            Write-DrainLog "FAILOVER-TICK lag unmeasured after $n pre-pass catch-up round(s) — swallowed, the drain proceeds unmeasured"
+        }
+    } catch {
+        # The passenger's own belt: anything escaping must not hold the
+        # drain. Same line-shape rule as the run helper's.
+        $first = ($_.Exception.Message -split "`r?`n")[0]
+        if ($first.Length -gt 160) { $first = $first.Substring(0, 160) }
+        Write-DrainLog "FAILOVER-TICK pre-pass failed ($($_.Exception.GetType().Name): $first) — swallowed, drain proceeds"
     }
 }
 
@@ -2550,17 +2759,17 @@ function Invoke-DrainFailoverEventsTick {
             Within one slice (the state's own SliceMinutes, collector
             default 30): `FAILOVER-TICK ok` — now naming the watermark and
             the lag it measured.
-          - more than one slice behind: bounded catch-up — the drain
-            launches the collector itself, one slice per round, until the
-            lag is within one slice, the watermark stops advancing (a held
-            watermark — the collector's NOT-MEASURED semantics), or
-            $CatchupBudgetSec is spent (worst case 120 + 240 = 360 s, inside
-            the proxy's 900 s freeze expiry). Each round's markers land in
-            the collector's own store, deduped there.
-          - still behind: `FAILOVER-TICK behind — watermark <ts>, <X h> of
-            markers will not survive this recreate`. The IMPL refuses a
-            RECREATE over -MaxLagMinutes without -AllowFailoverLag (the
-            deliberate-loss escape); a plain restart never refuses.
+          - more than one slice behind after that ONE round:
+            `FAILOVER-TICK behind — watermark <ts>, <X h> of markers will
+            not survive this recreate`. The catch-up is NOT here: since the
+            10/12 review it runs in the recreate's PRE-PASS
+            (Invoke-DrainFailoverLagPrepass), before the drain wait and
+            unfrozen, where the lag refusal also lands. This tick keeps its
+            #368 shape — one round, bounded by $TimeoutSec alone (120 s at
+            the default), the only part of #1617 inside the freeze window;
+            its own ask of the refusal catches only a lag that grew during
+            the wait. A plain restart never refuses (the container log
+            survives it).
         #1617 arbitration (09/12) — NO collector state: the state is read
         FIRST, and without it the tick does not run at all. It writes neither
         `ok` nor a refusal — one `FAILOVER-TICK absent` line naming the path
@@ -2586,9 +2795,6 @@ function Invoke-DrainFailoverEventsTick {
         # byte-identical to it, see the call site's #422 CR note).
         [string]$HealthUrl,
         [int]$TimeoutSec = 120,
-        # #1617 — wall budget for the whole catch-up phase, ON TOP of each
-        # round's own $TimeoutSec bound.
-        [int]$CatchupBudgetSec = 240,
         # #1617 — the collector's scheduled task name: decides which of the
         # two `FAILOVER-TICK absent` lines the tick writes without a state.
         [string]$TaskName = $DrainFailoverTickTaskName
@@ -2596,7 +2802,6 @@ function Invoke-DrainFailoverEventsTick {
     $script:DrainFailoverTickLag = $null
     $script:DrainFailoverTickWatermark = ''
     $script:DrainFailoverTickBehind = $false
-    $script:DrainFailoverTickCatchupRounds = 0
     if (-not $CollectorPath -or -not (Test-Path -LiteralPath $CollectorPath)) {
         Write-DrainLog "FAILOVER-TICK skipped — no collector at '$CollectorPath'"
         return
@@ -2653,54 +2858,14 @@ function Invoke-DrainFailoverEventsTick {
             Write-DrainLog "FAILOVER-TICK ok — watermark $($st.WatermarkUtc), lag ${shown}m within slice $($st.SliceMinutes)m — the old container's final markers persisted before the gesture"
             return
         }
-        # Behind: bounded catch-up. One slice per round; stop on a round that
-        # does not advance the watermark (held — the collector's
-        # NOT-MEASURED semantics: retrying cannot help within this gesture),
-        # on a kill, on a failure, or when the wall budget is spent.
-        $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $prevWm = $st.WatermarkUtc
-        while ($true) {
-            if ($sw.Elapsed.TotalSeconds -ge $CatchupBudgetSec) {
-                Write-DrainLog ("FAILOVER-TICK catch-up stopped after {0} round(s), budget {1}s spent — still behind" -f $script:DrainFailoverTickCatchupRounds, $CatchupBudgetSec)
-                break
-            }
-            $round = Invoke-DrainFailoverCollectorRun -CollectorPath $CollectorPath -Container $Container `
-                -ClaudishHome $ClaudishHome -HealthUrl $HealthUrl -TimeoutSec $TimeoutSec
-            $script:DrainFailoverTickCatchupRounds += 1
-            if ($round -ne '') {
-                Write-DrainLog ("FAILOVER-TICK catch-up round {0}: {1} — watermark held, stop" -f $script:DrainFailoverTickCatchupRounds, $round)
-                break
-            }
-            $st2 = Get-DrainFailoverTickState -ClaudishHome $ClaudishHome
-            $wm2 = if ($null -ne $st2) { $st2.WatermarkUtc } else { '' }
-            if ([string]::IsNullOrWhiteSpace($wm2) -or $wm2 -eq $prevWm) {
-                Write-DrainLog ("FAILOVER-TICK catch-up round {0}: watermark held at {1} — stop" -f $script:DrainFailoverTickCatchupRounds, $prevWm)
-                break
-            }
-            $prevWm = $wm2
-            $script:DrainFailoverTickWatermark = $wm2
-            $script:DrainFailoverTickLag = Get-DrainFailoverLagMinutes -WatermarkUtc $wm2
-            if ($null -ne $script:DrainFailoverTickLag -and $script:DrainFailoverTickLag -le $st.SliceMinutes) {
-                $okLag = ([Math]::Round($script:DrainFailoverTickLag, 1)).ToString('0.0', [System.Globalization.CultureInfo]::InvariantCulture)
-                Write-DrainLog ("FAILOVER-TICK catch-up round {0}: caught up — watermark {1}, lag {2}m within slice {3}m" -f $script:DrainFailoverTickCatchupRounds, $wm2, $okLag, $st.SliceMinutes)
-                Write-DrainLog "FAILOVER-TICK ok — watermark $wm2, lag ${okLag}m within slice $($st.SliceMinutes)m — the old container's final markers persisted before the gesture"
-                return
-            }
-        }
-        # Still behind after the bounded catch-up: name the lag and the range
-        # at stake (the issue's line, the mutation pin). $Behind — not the
-        # lag alone — is what the impl's recreate refusal consults.
-        if ($null -ne $script:DrainFailoverTickLag -and $script:DrainFailoverTickLag -gt $st.SliceMinutes) {
-            $script:DrainFailoverTickBehind = $true
-            $hours = ([Math]::Round($script:DrainFailoverTickLag / 60.0, 1)).ToString('0.0', [System.Globalization.CultureInfo]::InvariantCulture)
-            Write-DrainLog ("FAILOVER-TICK behind — watermark {0}, {1} h of markers will not survive this recreate (lag {2} min, {3} catch-up round(s), budget {4}s)" -f `
-                $script:DrainFailoverTickWatermark, $hours, ([int]$script:DrainFailoverTickLag), $script:DrainFailoverTickCatchupRounds, $CatchupBudgetSec)
-        } else {
-            # Catch-up stopped without a measured verdict (unreadable state
-            # mid-loop, held watermark on the very first round): not
-            # measured — the legacy swallow, never a refusal on unknown.
-            Write-DrainLog ("FAILOVER-TICK lag unmeasured after {0} catch-up round(s) — swallowed, drain proceeds" -f $script:DrainFailoverTickCatchupRounds)
-        }
+        # Behind after the ONE round (#1617): name the lag and the range at
+        # stake (the issue's line). $Behind — not the lag alone — is what
+        # the impl's recreate refusal consults, and it is MEASURED: after a
+        # caught-up pre-pass this is a lag that grew during the drain wait.
+        $script:DrainFailoverTickBehind = $true
+        $hours = ([Math]::Round($script:DrainFailoverTickLag / 60.0, 1)).ToString('0.0', [System.Globalization.CultureInfo]::InvariantCulture)
+        Write-DrainLog ("FAILOVER-TICK behind — watermark {0}, {1} h of markers will not survive this recreate (lag {2} min)" -f `
+            $script:DrainFailoverTickWatermark, $hours, ([int]$script:DrainFailoverTickLag))
     } catch {
         # Belt for the helper's own catch: anything escaping still must not
         # hold the drain. Same line-shape rule as the run helper's.
