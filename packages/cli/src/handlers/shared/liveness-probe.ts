@@ -28,8 +28,11 @@
  *  3. the in-stream temporizing (HTTP 200 + SSE `event: error`, same spread).
  * And the route's recovery walk (#299 B), which is paid work for a client's
  * turn: a probe gets none of it either (`handleWithCascade`, proxy-server.ts).
- * Not touched: a concurrency-capped transport's queue wait (`maxConcurrency`,
- * opt-in) — a probe queues there like any request.
+ * The transport's concurrency lane (`maxConcurrency`, opt-in) was the last wait
+ * left — a probe queued in its FIFO like any request. Since #1636 it does not:
+ * `tryAcquire` takes a free slot or nothing, and a full lane answers the probe
+ * with a marked 529 at once, no provider call and no queue entry
+ * (`ProbeBusyError` in both transports, composed-handler.ts).
  *
  * Who may send it: whoever passes the auth gate. The header forgoes a wait on
  * the sender's own behalf and changes nothing for any other request, so it
@@ -47,8 +50,9 @@
  * headers from the provider's own `getHeaders()`, whose only input is the
  * request body. Pinned in liveness-probe.test.ts (the two handler sites),
  * native-passthrough-strip.test.ts, liveness-probe-route.test.ts (both
- * ingresses, the walk skip), providers/transport/openai.test.ts (the ladder)
- * and fork/server/relay.test.ts (the marked 529 passes through, one line).
+ * ingresses, the walk skip), providers/transport/openai.test.ts (the ladder),
+ * handlers/shared/concurrency-limiter.test.ts (#1636's `tryAcquire`) and
+ * fork/server/relay.test.ts (the marked 529 passes through, one line).
  */
 import type { Context } from "hono";
 

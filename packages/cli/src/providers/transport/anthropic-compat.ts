@@ -16,6 +16,7 @@ import {
   ConcurrencyLimiter,
   describeConcurrencyCap,
   holdSlotForResponseBody,
+  ProbeBusyError,
   releaseHeldSlot,
   slotHoldDisabled,
 } from "../../handlers/shared/concurrency-limiter.js";
@@ -130,12 +131,20 @@ export class AnthropicProviderTransport implements ProviderTransport {
   private async admit(
     fetchFn: () => Promise<Response>,
     budgetMs?: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    probe?: boolean
   ): Promise<Response> {
     if (!this.limiter) return fetchFn();
-    // #1635 — the client's signal rides the slot WAIT, not only the fetch (see
-    // OpenAIProviderTransport.admit).
-    const release = await this.limiter.acquire(budgetMs, signal);
+    // #1636 — a liveness probe takes a slot only if one is FREE; it never joins
+    // the FIFO (this is the transport the GLM lane's cap runs on, where the
+    // incident was measured). `null` = every slot in flight → ProbeBusyError:
+    // no upstream call, and the queue is untouched.
+    const release = probe
+      ? this.limiter.tryAcquire(signal)
+      : // #1635 — the client's signal rides the slot WAIT, not only the fetch
+        // (see OpenAIProviderTransport.admit).
+        await this.limiter.acquire(budgetMs, signal);
+    if (!release) throw new ProbeBusyError(this.displayName);
     let response: Response;
     try {
       response = await fetchFn();
@@ -189,8 +198,10 @@ export class AnthropicProviderTransport implements ProviderTransport {
       const budget = firstAdmission ? opts?.busyWaitMs : undefined;
       firstAdmission = false;
       // The client signal applies at EVERY admission (the budget does not —
-      // CR S1); see OpenAIProviderTransport.enqueueRequest (#1635).
-      return this.admit(fn, budget, opts?.signal);
+      // CR S1); see OpenAIProviderTransport.enqueueRequest (#1635). #1636 — a
+      // probe keeps its no-wait admission at every attempt; it never climbs the
+      // 429 ladder above, so there is no retry to exempt.
+      return this.admit(fn, budget, opts?.signal, opts?.livenessProbe === true);
     };
 
     const runWith429Retry = async (): Promise<Response> => {

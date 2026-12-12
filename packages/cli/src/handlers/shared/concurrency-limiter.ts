@@ -45,6 +45,23 @@ export class StepBusyError extends Error {
 }
 
 /**
+ * #1636 — a liveness probe met a full concurrency lane and did NOT wait.
+ *
+ * Distinct from StepBusyError (#431) on purpose: a step's bounded wait that
+ * expired means "advance the cascade", while a probe is not a step and must
+ * advance nothing. No waited time is carried because nothing was waited. The
+ * composed handler answers it on the spot with a 529 marked
+ * `x-claudish-upstream-error: 1` (#1213) — "this hub routes, its provider lane
+ * is full" — and makes no upstream call.
+ */
+export class ProbeBusyError extends Error {
+  constructor(readonly label: string) {
+    super(`ConcurrencyLimiter("${label}"): no slot free for a liveness probe (no wait, #1636)`);
+    this.name = "ProbeBusyError";
+  }
+}
+
+/**
  * #1635 — the rejection a waiter gets when its client left while it was queued.
  *
  * Shaped like a `fetch` refusal on an aborted signal ("The operation was
@@ -169,6 +186,28 @@ export class ConcurrencyLimiter {
         await waiter.promise;
       }
     }
+    this.active++;
+    return this.grant();
+  }
+
+  /**
+   * #1636 — take a slot WITHOUT waiting, or refuse at once (null).
+   *
+   * A liveness probe is not a client's turn: its caller carries its own short
+   * bound, and the FIFO has none. Measured on the GLM lane: when the capped
+   * queue was long, every probe that resolved there died of its own timeout IN
+   * the queue while the hub process was healthy — the relay deep probe then
+   * flipped the seat AUTONOMOUS, and the watchdog read the same wait as a hang
+   * (2/2 restarts of a healthy hub). A probe that finds no free slot is owed an
+   * answer, not a place in line.
+   *
+   * It never enqueues a waiter, so the queue — and every real request's place
+   * in it — is untouched. An already-aborted signal is refused exactly as in
+   * `acquire` (#1635): a probe whose client left is owed nothing either.
+   */
+  tryAcquire(signal?: AbortSignal): (() => void) | null {
+    if (signal?.aborted) throw clientGoneError();
+    if (this.active >= this.max) return null;
     this.active++;
     return this.grant();
   }

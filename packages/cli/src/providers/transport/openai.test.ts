@@ -569,6 +569,10 @@ describe("OpenAIProviderTransport 429 ladder exhaustion", () => {
 // here, 150 s under `Retry-After: 30`), and a probe's caller — every seat's
 // watchdog, 90 s — carries a shorter bound of its own: two probes dying inside
 // those waits restarted a healthy sidecar (myia-po-2026, 2026-12-06 00:21Z).
+// #1636 — the SAME argument now covers the concurrency-slot wait, the third
+// wait a probe used to pay (and the only UNBOUNDED one): a probe that finds
+// every slot in flight is refused at once with ProbeBusyError — no fetch, no
+// queue place — while a normal request keeps its place.
 describe("OpenAIProviderTransport 429 ladder — skipped for a liveness probe (#1239)", () => {
   const burst = (headers: Record<string, string> = {}) =>
     Promise.resolve(
@@ -617,24 +621,74 @@ describe("OpenAIProviderTransport 429 ladder — skipped for a liveness probe (#
     expect(response.status).toBe(429);
   }, 15000);
 
-  test("the flag does not touch the concurrency-slot wait: a saturated cap still bounds a probe (busyWaitMs)", async () => {
+  test("#1636 — the flag now ALSO skips the concurrency-slot wait: a saturated cap refuses a probe AT ONCE, never queues it", async () => {
     const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key", 1);
-    const { StepBusyError } = await import("../../handlers/shared/concurrency-limiter.js");
+    const { ProbeBusyError } = await import("../../handlers/shared/concurrency-limiter.js");
 
     // A holds the only slot ~400 ms.
-    void transport
-      .enqueueRequest(
-        () =>
-          new Promise<Response>((resolve) => {
-            setTimeout(() => resolve(new Response('{"ok":true}', { status: 200 })), 400);
-          })
-      )
-      .then(() => {});
+    const holder = transport.enqueueRequest(
+      () =>
+        new Promise<Response>((resolve) => {
+          setTimeout(() => resolve(new Response('{"ok":true}', { status: 200 })), 400);
+        })
+    );
     await new Promise((r) => setTimeout(r, 20));
 
+    // The probe: refused at once — no fetch, no queue place. Since #1636 the
+    // flag forgoes EVERY wait, so even a busyWaitMs that would have bounded the
+    // old slot wait changes nothing: the answer is immediate.
+    const startedAt = Date.now();
+    let probeCalls = 0;
     await expect(
-      transport.enqueueRequest(() => burst(), { livenessProbe: true, busyWaitMs: 50 })
-    ).rejects.toBeInstanceOf(StepBusyError);
+      transport.enqueueRequest(
+        () => {
+          probeCalls++;
+          return burst();
+        },
+        { livenessProbe: true, busyWaitMs: 5000 }
+      )
+    ).rejects.toBeInstanceOf(ProbeBusyError);
+    expect(probeCalls).toBe(0); // zero upstream calls
+    expect(Date.now() - startedAt).toBeLessThan(1000); // no wait at all — not the 5 s bound
+    await (await holder).text(); // drain the holder's body: the slot goes back
+
+    // Control: a request WITHOUT the flag still waits its turn in the same
+    // FIFO — no bypass for anyone else.
+    const holder2 = transport.enqueueRequest(
+      () =>
+        new Promise<Response>((resolve) => {
+          setTimeout(() => resolve(new Response('{"ok":true}', { status: 200 })), 300);
+        })
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    let normalServed = false;
+    const normal = transport
+      .enqueueRequest(() => Promise.resolve(new Response('{"ok":true}', { status: 200 })))
+      .then((r) => {
+        normalServed = true;
+        return r;
+      });
+    await new Promise((r) => setTimeout(r, 100));
+    expect(normalServed).toBe(false); // still queued behind the full cap
+    await (await holder2).text();
+    const normalRes = await normal;
+    expect(normalServed).toBe(true);
+    await normalRes.text();
+  }, 15000);
+
+  test("#1636 — a probe that finds a FREE slot is served as today: one call, one slot", async () => {
+    const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key", 1);
+    let calls = 0;
+    const res = await transport.enqueueRequest(
+      () => {
+        calls++;
+        return Promise.resolve(new Response('{"ok":true}', { status: 200 }));
+      },
+      { livenessProbe: true }
+    );
+    expect(calls).toBe(1);
+    expect(res.status).toBe(200);
+    await res.text();
   }, 15000);
 });
 

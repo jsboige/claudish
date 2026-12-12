@@ -857,3 +857,77 @@ describe("slotHoldDisabled (#1487 kill switch)", () => {
     expect(slotHoldDisabled({ CLAUDISH_CONCURRENCY_HOLD: " 0 " })).toBe(true);
   });
 });
+
+/**
+ * #1636 — `tryAcquire()`: a liveness probe takes a slot only if one is FREE.
+ *
+ * The fact that matters to the fleet: it NEVER enqueues a waiter, so a probe
+ * meeting a full lane leaves `queuedCount` — every real request's place —
+ * exactly where it was, and answers "no slot" instead of waiting. The #1635
+ * refusal of an already-aborted signal is kept: a probe whose client left is
+ * owed nothing either.
+ */
+describe("ConcurrencyLimiter.tryAcquire (#1636 — a probe never waits)", () => {
+  test("a free slot is taken; its release hands the slot to the next FIFO waiter as usual", async () => {
+    const limiter = new ConcurrencyLimiter(1, "probe");
+    const release = limiter.tryAcquire();
+    expect(release).not.toBeNull();
+    expect(limiter.activeCount).toBe(1);
+
+    // A normal request queues behind the probe's slot...
+    let served = false;
+    const waiting = limiter.run(async () => {
+      served = true;
+    });
+    expect(limiter.queuedCount).toBe(1);
+
+    // ...and a second tryAcquire finds nothing free — and adds no waiter.
+    expect(limiter.tryAcquire()).toBeNull();
+    expect(limiter.queuedCount).toBe(1); // unchanged: the probe never joined
+
+    release!();
+    await waiting;
+    expect(served).toBe(true);
+    expect(limiter.activeCount).toBe(0);
+    expect(limiter.queuedCount).toBe(0);
+  });
+
+  test("on a full lane it refuses at once and changes nothing", () => {
+    const limiter = new ConcurrencyLimiter(2, "full");
+    const a = limiter.tryAcquire();
+    const b = limiter.tryAcquire();
+    expect(a).not.toBeNull();
+    expect(b).not.toBeNull();
+    expect(limiter.tryAcquire()).toBeNull();
+    expect(limiter.activeCount).toBe(2);
+    expect(limiter.queuedCount).toBe(0);
+    a!();
+    b!();
+  });
+
+  test("an already-aborted signal is refused exactly like acquire() (#1635)", () => {
+    const limiter = new ConcurrencyLimiter(1, "aborted");
+    const ac = new AbortController();
+    ac.abort();
+    let err: unknown;
+    try {
+      limiter.tryAcquire(ac.signal);
+    } catch (e) {
+      err = e;
+    }
+    expect(isClientGoneError(err)).toBe(true);
+    expect(limiter.activeCount).toBe(0); // no slot taken
+  });
+
+  test("the release is idempotent — a double release frees one slot, once", () => {
+    const limiter = new ConcurrencyLimiter(1, "idem");
+    const release = limiter.tryAcquire();
+    release!();
+    release!();
+    expect(limiter.activeCount).toBe(0);
+    const again = limiter.tryAcquire();
+    expect(again).not.toBeNull();
+    again!();
+    expect(limiter.activeCount).toBe(0);
+  });
+});

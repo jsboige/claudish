@@ -89,7 +89,7 @@ import {
   read1302PatienceBoundMs,
   markBoundedPatienceExhausted,
 } from "./shared/step-skip.js";
-import { isClientGoneError, StepBusyError } from "./shared/concurrency-limiter.js";
+import { isClientGoneError, ProbeBusyError, StepBusyError } from "./shared/concurrency-limiter.js";
 import { extractSessionKey, isQuotaExhaustion } from "../fork/failover.js";
 import { recordSessionBudgetOutput } from "../fork/session-budget.js";
 import { recordLaneBudgetOutput } from "../fork/lane-budget.js";
@@ -1497,6 +1497,30 @@ export class ComposedHandler implements ModelHandler {
           true // forceConsole — operational event
         );
         return this.buildBusySkipResponse(c, error);
+      }
+      // #1636 — a liveness probe met a full concurrency lane and did not wait
+      // (the transport's tryAcquire found no free slot). Nothing was issued, so
+      // nothing is owed: answer at once with the #1239-shaped 529, MARKED so a
+      // relay deep probe and a watchdog read "the pipeline spoke, its provider
+      // lane is full" instead of a hang. No STEP_SKIP header: a probe is not a
+      // cascade step, and the walk is skipped for a probe anyway (#1239,
+      // proxy-server.ts). This is not a #431 busy answer — no wait expired.
+      if (error instanceof ProbeBusyError) {
+        log(
+          `[ProbeBusy] provider=${this.provider.displayName} model=${this.targetModel} — liveness probe met a full concurrency lane: 529 overloaded_error at once, no upstream call (#1636)`,
+          true // forceConsole — operational event, countable marker
+        );
+        const response = c.json(
+          wrapAnthropicError(
+            529,
+            `${this.provider.displayName} busy — concurrency lane full (liveness probe did not wait, #1636)`,
+            "overloaded_error"
+          ),
+          529 as any
+        );
+        response.headers.set("Retry-After", "2");
+        response.headers.set(UPSTREAM_ERROR_HEADER, UPSTREAM_ERROR_MARKER);
+        return response;
       }
       // A failure to even REACH the provider (DNS can't resolve, connection
       // refused, host unreachable) is a LOCAL network problem, not an upstream

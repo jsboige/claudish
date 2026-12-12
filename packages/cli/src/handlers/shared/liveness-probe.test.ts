@@ -41,6 +41,7 @@ import { join } from "node:path";
 import type { ProviderTransport } from "../../providers/transport/types.js";
 import { ComposedHandler, setPatientBackoffTimingsForTests } from "../composed-handler.js";
 import { isLivenessProbe, PROBE_HEADER, PROBE_MARKER } from "./liveness-probe.js";
+import { ProbeBusyError } from "./concurrency-limiter.js";
 import { UPSTREAM_ERROR_HEADER, UPSTREAM_ERROR_MARKER } from "./upstream-error-marker.js";
 
 // ---- harness -----------------------------------------------------------------
@@ -285,6 +286,57 @@ describe("#1239 — site 1: the HTTP overload patience", () => {
     expect(res.headers.has(UPSTREAM_ERROR_HEADER)).toBe(false);
     expect(await res.text()).toContain("message_stop");
     expect(calls).toHaveLength(1);
+  }, 30_000);
+});
+
+// ---- site 3: the concurrency lane (#1636) -------------------------------------
+
+describe("#1636 — site 3: a full concurrency lane is answered at once", () => {
+  /** A transport whose capped admission refuses a probe: the real shape is in
+   *  providers/transport/openai.test.ts (real limiter, real transport); this
+   *  pin is the HANDLER half of the same fact. */
+  function probeBusyTransport(): ProviderTransport {
+    return {
+      name: "lpbusy",
+      displayName: "LP Busy",
+      streamFormat: "openai-sse",
+      getEndpoint: () => ENDPOINT,
+      getHeaders: async () => ({}),
+      enqueueRequest: (fn: () => Promise<Response>, opts?: { livenessProbe?: boolean }) => {
+        if (opts?.livenessProbe) return Promise.reject(new ProbeBusyError("LP Busy"));
+        return fn();
+      },
+    } as unknown as ProviderTransport;
+  }
+
+  test("a probe gets a MARKED 529 at once, and NO upstream call is made", async () => {
+    const calls = stubUpstream(healthySse);
+    const handler = new ComposedHandler(probeBusyTransport(), MODEL, MODEL, 19996, {});
+    const startedAt = Date.now();
+    const res = await drive(handler, PROBE);
+
+    expect(res.status).toBe(529);
+    expect(res.headers.get(UPSTREAM_ERROR_HEADER)).toBe(UPSTREAM_ERROR_MARKER); // #1535 reads this
+    expect(res.headers.get("Retry-After")).toBe("2");
+    expect(calls).toHaveLength(0); // zero upstream fetches
+    expect(Date.now() - startedAt).toBeLessThan(AT_ONCE_MS); // nothing was waited
+    const body = (await res.json()) as { type?: string; error: { type?: string; message?: string } };
+    expect(body.type).toBe("error");
+    expect(body.error.type).toBe("overloaded_error");
+    expect(body.error.message).toContain("concurrency lane full");
+    // A probe is not a cascade step: no step-skip ride-along on the answer.
+    expect(res.headers.get("x-claudish-step-skip")).toBeNull();
+    expect(consoleLines.join("\n")).toContain("no upstream call (#1636)");
+  }, 30_000);
+
+  test("the same transport WITHOUT the header: the request is served (the control)", async () => {
+    const calls = stubUpstream(healthySse);
+    const handler = new ComposedHandler(probeBusyTransport(), MODEL, MODEL, 19996, {});
+    const res = await drive(handler, {});
+
+    expect(res.status).toBe(200); // the non-probe path runs fn()
+    expect(calls).toHaveLength(1);
+    await res.text();
   }, 30_000);
 });
 

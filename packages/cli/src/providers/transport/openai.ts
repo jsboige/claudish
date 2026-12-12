@@ -14,6 +14,7 @@ import {
   describeConcurrencyCap,
   holdSlotForResponseBody,
   isClientGoneError,
+  ProbeBusyError,
   releaseHeldSlot,
   slotHoldDisabled,
 } from "../../handlers/shared/concurrency-limiter.js";
@@ -212,13 +213,20 @@ export class OpenAIProviderTransport implements ProviderTransport {
   private async admit(
     fetchFn: () => Promise<Response>,
     budgetMs?: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    probe?: boolean
   ): Promise<Response> {
     if (!this.limiter) return fetchFn();
-    // #1635 — the client's signal rides the slot WAIT, not only the fetch: a
-    // waiter whose client left is spliced out of the FIFO instead of being
-    // served a corpse slot when its turn comes.
-    const release = await this.limiter.acquire(budgetMs, signal);
+    // #1636 — a liveness probe takes a slot only if one is FREE; it never joins
+    // the FIFO. `null` = every slot in flight → ProbeBusyError: no upstream
+    // call, and the queue (with every real request's place in it) untouched.
+    const release = probe
+      ? this.limiter.tryAcquire(signal)
+      : // #1635 — the client's signal rides the slot WAIT, not only the fetch: a
+        // waiter whose client left is spliced out of the FIFO instead of being
+        // served a corpse slot when its turn comes.
+        await this.limiter.acquire(budgetMs, signal);
+    if (!release) throw new ProbeBusyError(this.displayName);
     let response: Response;
     try {
       response = await fetchFn();
@@ -289,8 +297,10 @@ export class OpenAIProviderTransport implements ProviderTransport {
       firstAdmission = false;
       // Unlike the budget (CR S1, first admission only) the CLIENT SIGNAL
       // applies at every admission: a client that left during a 429 backoff
-      // must not be served by the retry either (#1635).
-      return this.admit(fn, budget, opts?.signal);
+      // must not be served by the retry either (#1635). #1636 — a probe keeps
+      // its no-wait admission at every attempt too; it never climbs the 429
+      // ladder above, so there is no retry to exempt.
+      return this.admit(fn, budget, opts?.signal, opts?.livenessProbe === true);
     };
 
     const runWith429Retry = async (): Promise<Response> => {
