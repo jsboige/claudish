@@ -1449,12 +1449,25 @@ Start-Sleep -Seconds 45
         [System.IO.File]::WriteAllText($script:TickEnv, "CLAUDISH_FAILOVER_SONNET=example@model`n", $utf8)
         $script:TickHome = Join-Path $TestDrive 'tick-home'
         New-Item -ItemType Directory -Path $script:TickHome -Force | Out-Null
+
+        # #1617 arbitration (09/12): the tick reads the collector state FIRST
+        # and, without one, runs NOTHING (it writes `FAILOVER-TICK absent` —
+        # pinned in claudish-drain-failover-lag.Tests.ps1, the #1617 gate's
+        # own file since 10/12). These #368 pins are about the
+        # RUN — launch, bound, exit codes, #422 forwarding — so each seeds a
+        # fresh state right before its call: lag ~0, the measured `ok` path.
+        function Write-TickFreshState {
+            $wm = [DateTimeOffset]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [System.Globalization.CultureInfo]::InvariantCulture)
+            $json = "{`n  `"AtUtc`": `"$wm`",`n  `"SinceUtc`": `"$wm`",`n  `"SliceMinutes`": 30,`n  `"InstanceId`": `"abcdef123456`",`n  `"Seen`": []`n}"
+            [System.IO.File]::WriteAllText((Join-Path $script:TickHome 'failover-events-state.json'), $json, (New-Object System.Text.UTF8Encoding($false)))
+        }
     }
 
     It 'a normal tick persists the markers and the drain completes with a normal OUTCOME' {
         Reset-DrainFixture
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`n", (New-Object System.Text.ASCIIEncoding))
+        Write-TickFreshState
         $r = Invoke-ClaudishDrainedRestart -Reason 'tick-ok' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:TickEnv `
             -FreezeClaudishHome $script:TickHome `
             -FailoverTickCollectorPath (Join-Path $tickDir 'tick-ok.ps1') -FailoverTickTimeoutSec 30
@@ -1475,6 +1488,7 @@ Start-Sleep -Seconds 45
         Reset-DrainFixture
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`n", (New-Object System.Text.ASCIIEncoding))
+        Write-TickFreshState
         $r = Invoke-ClaudishDrainedRestart -Reason 'tick-exit1' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:TickEnv `
             -FreezeClaudishHome $script:TickHome `
             -FailoverTickCollectorPath (Join-Path $tickDir 'tick-exit1.ps1') -FailoverTickTimeoutSec 30
@@ -1490,6 +1504,7 @@ Start-Sleep -Seconds 45
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`n", (New-Object System.Text.ASCIIEncoding))
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        Write-TickFreshState
         $r = Invoke-ClaudishDrainedRestart -Reason 'tick-hang' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:TickEnv `
             -FreezeClaudishHome $script:TickHome `
             -FailoverTickCollectorPath (Join-Path $tickDir 'tick-hang.ps1') -FailoverTickTimeoutSec 3
@@ -1517,6 +1532,7 @@ Start-Sleep -Seconds 45
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`n", (New-Object System.Text.ASCIIEncoding))
         Mock Start-Process { throw [System.ComponentModel.Win32Exception]::new(2, 'mocked launch failure') } `
             -ParameterFilter { "$FilePath" -eq 'powershell.exe' }
+        Write-TickFreshState
         $r = Invoke-ClaudishDrainedRestart -Reason 'tick-throw' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:TickEnv `
             -FreezeClaudishHome $script:TickHome `
             -FailoverTickCollectorPath (Join-Path $tickDir 'tick-ok.ps1') -FailoverTickTimeoutSec 30
@@ -1544,6 +1560,7 @@ Start-Sleep -Seconds 45
         }
         (Get-Item -LiteralPath $staleOut).LastWriteTime = (Get-Date).AddDays(-30)
         (Get-Item -LiteralPath $staleErr).LastWriteTime = (Get-Date).AddDays(-30)
+        Write-TickFreshState
         $r = Invoke-ClaudishDrainedRestart -Reason 'tick-retention' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:TickEnv `
             -FreezeClaudishHome $script:TickHome `
             -FailoverTickCollectorPath (Join-Path $tickDir 'tick-ok.ps1') -FailoverTickTimeoutSec 30
@@ -1569,6 +1586,7 @@ Start-Sleep -Seconds 45
         Reset-DrainFixture
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`n", (New-Object System.Text.ASCIIEncoding))
+        Write-TickFreshState
         $r = Invoke-ClaudishDrainedRestart -Reason 'tick-healthurl' -Url 'http://127.0.0.1:19191' -Recreate -EnvFile $script:TickEnv `
             -FreezeClaudishHome $script:TickHome `
             -FailoverTickCollectorPath (Join-Path $tickDir 'tick-ok.ps1') -FailoverTickTimeoutSec 30
@@ -1594,6 +1612,7 @@ Start-Sleep -Seconds 45
         Reset-DrainFixture
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`n", (New-Object System.Text.ASCIIEncoding))
+        Write-TickFreshState
         $r = Invoke-ClaudishDrainedRestart -Reason 'tick-healthurl-loopback' -Url 'http://localhost:3000' -Recreate -EnvFile $script:TickEnv `
             -FreezeClaudishHome $script:TickHome `
             -FailoverTickCollectorPath (Join-Path $tickDir 'tick-ok.ps1') -FailoverTickTimeoutSec 30

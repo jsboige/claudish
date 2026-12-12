@@ -51,10 +51,12 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     env:
-      # The one file that has its own job (#1320). Its per-file duration is
-      # printed by ci-pester.ps1, so a second file crossing the line is visible.
+      # The files that have their own job (#1320 for the first, #1627 for the
+      # second). Each file's duration is printed by ci-pester.ps1, so the
+      # next file crossing the line is visible.
       SUITE: ${{ matrix.suite }}
       DRAIN_FILE: claudish-drain.Tests.ps1
+      DRAIN_LAG_FILE: claudish-drain-failover-lag.Tests.ps1
     strategy:
       fail-fast: false
       matrix:
@@ -64,7 +66,11 @@ jobs:
         # file alone is 17.5 min per lane, so it gets a job of its own and
         # every other file shares the second one. No test is skipped or
         # removed: each file runs in exactly one job of each lane.
-        suite: [drain, rest]
+        # #1627: a third value, by the same mechanism and for the same
+        # reason — with the #1617 lag-gate Describe inside the drain file,
+        # both `drain` legs of run 48430998872 were cancelled at the cap
+        # (10/12). `drain-lag` runs that file alone; `rest` skips both.
+        suite: [drain, drain-lag, rest]
     steps:
       - uses: actions/checkout@v5
 
@@ -97,7 +103,8 @@ jobs:
           $n = (Get-ChildItem -Recurse ./scripts/tests -Filter *.Tests.ps1 | Select-String -Pattern '-Tag HostBound' -SimpleMatch).Count
           Write-Host "HOSTBOUND-EXCLUDED: $n test(s) tagged HostBound skipped on CI (pass on seats; diagnosis: #1096)"
           if ($env:SUITE -eq 'drain') { & ./scripts/tests/ci-pester.ps1 -Lane pwsh -Only $env:DRAIN_FILE -ExcludeTagFilter HostBound }
-          else { & ./scripts/tests/ci-pester.ps1 -Lane pwsh -Skip $env:DRAIN_FILE -ExcludeTagFilter HostBound }
+          elseif ($env:SUITE -eq 'drain-lag') { & ./scripts/tests/ci-pester.ps1 -Lane pwsh -Only $env:DRAIN_LAG_FILE -ExcludeTagFilter HostBound }
+          else { & ./scripts/tests/ci-pester.ps1 -Lane pwsh -Skip "$env:DRAIN_FILE,$env:DRAIN_LAG_FILE" -ExcludeTagFilter HostBound }
       - name: Pester suite (powershell 5.1, hermetic runner)
         if: matrix.shell == 'powershell'
         shell: powershell
@@ -105,4 +112,5 @@ jobs:
           $n = (Get-ChildItem -Recurse ./scripts/tests -Filter *.Tests.ps1 | Select-String -Pattern '-Tag HostBound' -SimpleMatch).Count
           Write-Host "HOSTBOUND-EXCLUDED: $n test(s) tagged HostBound skipped on CI (pass on seats; diagnosis: #1096)"
           if ($env:SUITE -eq 'drain') { & ./scripts/tests/ci-pester.ps1 -Lane win51 -Only $env:DRAIN_FILE -ExcludeTagFilter HostBound }
-          else { & ./scripts/tests/ci-pester.ps1 -Lane win51 -Skip $env:DRAIN_FILE -ExcludeTagFilter HostBound }
+          elseif ($env:SUITE -eq 'drain-lag') { & ./scripts/tests/ci-pester.ps1 -Lane win51 -Only $env:DRAIN_LAG_FILE -ExcludeTagFilter HostBound }
+          else { & ./scripts/tests/ci-pester.ps1 -Lane win51 -Skip "$env:DRAIN_FILE,$env:DRAIN_LAG_FILE" -ExcludeTagFilter HostBound }
