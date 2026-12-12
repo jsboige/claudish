@@ -169,10 +169,15 @@ services:
       #     bound flapped po-2027 every ~5-8 min against an edge answering in 1-18s
       #     and served 102 responses off-hub). Range 2s-9s; the max must stay under
       #     the 10s tick. A recreate is needed (#310): the env is fixed at create.
+      #   CLAUDISH_RELAY_HEARTBEAT_INTERVAL_MS — the prober's cadence (#1673); empty =
+      #     the 10s tick. The timeout's ceiling is DERIVED from it (interval - 1s), so
+      #     a slow edge that needs more than 9s sets BOTH: 25000 here, 24000 above.
+      #     Range 5s-60s. Read once at startup — a recreate applies it.
       - CLAUDISH_RELAY_UPSTREAM=${CLAUDISH_RELAY_UPSTREAM:-}
       - CLAUDISH_RELAY_COMPRESS=${CLAUDISH_RELAY_COMPRESS:-}
       - CLAUDISH_RELAY_HEADER_TIMEOUT_MS=${CLAUDISH_RELAY_HEADER_TIMEOUT_MS:-}
       - CLAUDISH_RELAY_HEARTBEAT_TIMEOUT_MS=${CLAUDISH_RELAY_HEARTBEAT_TIMEOUT_MS:-}
+      - CLAUDISH_RELAY_HEARTBEAT_INTERVAL_MS=${CLAUDISH_RELAY_HEARTBEAT_INTERVAL_MS:-}
       - CLAUDISH_NO_ANTHROPIC=${CLAUDISH_NO_ANTHROPIC:-}
       # Canonical fleet id (e.g. myia-po-2024), written into the sidecar .env by
       # `install-sidecar.ps1 -Machine`. Attached to THIS process's own liveness

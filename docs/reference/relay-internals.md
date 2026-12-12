@@ -268,6 +268,24 @@ window:
   decision instead of reassembling it (#867). **A reader quoting
   raw `DOWN → NOMINAL` durations over-states every episode by the protocol's own floor**; the
   subtraction is what tells a 70 s heartbeat blip from a 150 s outage.
+- **The prober's cadence is tunable per seat (`CLAUDISH_RELAY_HEARTBEAT_INTERVAL_MS`, #1673) — and the
+  timeout's ceiling follows it.** Absent, empty, garbage or out of range ⇒ the default
+  `HEARTBEAT_INTERVAL_MS = 10_000`, i.e. the current behaviour, unchanged; legal range
+  [5_000, 60_000] (`MIN_/MAX_RELAY_HEARTBEAT_INTERVAL_MS`). Read **once at startup**
+  (`getHeartbeatIntervalMs()`): the cadence is a `setInterval`, and the timeout's ceiling is DERIVED
+  from the same value (`resolveMaxHeartbeatTimeoutMs()` = interval − 1 s), so the two can never
+  disagree — a seat changes it by recreating its container. **Why it exists (measured 2026-12-12,
+  po-2027, issue #1673)**: the hub's published port holds a NEW connection's answer for 2.4-7.4 s
+  (the coordinator's three-path probe, 900 samples per path from po-2025) and up to 23.8 s through
+  the `models.myia.io` gate, while an ESTABLISHED connection answers in ~112 ms; the seat's 9 s
+  budget sits inside that distribution — six AUTONOMOUS episodes in 4h20 that day, every one a
+  `timeout after 9000ms`, 9.9 % of the time AUTONOMOUS. The edge was never down, the bound was.
+  **The price**: the flip waits `FAIL_THRESHOLD` ticks — ~30 s at 10 s, ~75 s at 25 s — and the
+  return waits the same on the OK side. **Side effect to know**: the heartbeat's connection is
+  REUSED for 2-3 ticks at the 10 s cadence, the pool drops it by ~30 s of idleness (in-container
+  experiment on the seat's own Bun, 15 requests), and at a 25 s cadence EVERY tick opens a new
+  connection — a longer cadence buys tolerance only through a longer budget, and it walks the slow
+  path every time.
 - **The probe's first attempt is intermittent within one seat, so a fixed order is not the fix.**
   Same container and process lifetime: **3 of 4** windows on 2026-11-03 fell back to `glm-5.3`
   after a haiku `TimeoutError` (second attempt 1 586 / 1 169 / 1 242 ms), while **0 of 4** did on

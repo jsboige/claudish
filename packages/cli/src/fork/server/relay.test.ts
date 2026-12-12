@@ -27,6 +27,12 @@ import {
   resolveProbeFirstAttemptTimeoutMs,
   MIN_RELAY_HEARTBEAT_TIMEOUT_MS,
   MAX_RELAY_HEARTBEAT_TIMEOUT_MS,
+  resolveHeartbeatIntervalMs,
+  getHeartbeatIntervalMs,
+  resolveMaxHeartbeatTimeoutMs,
+  resetHeartbeatIntervalMsForTests,
+  MIN_RELAY_HEARTBEAT_INTERVAL_MS,
+  MAX_RELAY_HEARTBEAT_INTERVAL_MS,
   RELAY_CLIENT_GONE_STATUS,
   RELAY_CLIENT_GONE_MARKER,
   type RelayState,
@@ -1552,6 +1558,83 @@ describe("CLAUDISH_RELAY_HEARTBEAT_TIMEOUT_MS — WAN-tunable liveness bound", (
     expect(resolveHeartbeatTimeoutMs()).toBe(MIN_RELAY_HEARTBEAT_TIMEOUT_MS);
     process.env[KEY] = String(MAX_RELAY_HEARTBEAT_TIMEOUT_MS);
     expect(resolveHeartbeatTimeoutMs()).toBe(MAX_RELAY_HEARTBEAT_TIMEOUT_MS);
+  });
+});
+
+describe("CLAUDISH_RELAY_HEARTBEAT_INTERVAL_MS — the prober's cadence (#1673)", () => {
+  // Why this exists (measured 2026-12-12, po-2027, issue #1673): the hub's
+  // published port holds a NEW connection's answer for 2.4-7.4 s — up to 23.8 s
+  // through the models.myia.io gate — while an ESTABLISHED connection answers
+  // in ~112 ms. The seat's 9 s heartbeat budget sits inside that distribution:
+  // six AUTONOMOUS episodes in 4h20, every one a `timeout after 9000ms`. The
+  // edge was never down — the bound was. The cadence carries the bound: the
+  // timeout's ceiling is DERIVED from it (interval − 1 s).
+  const KEY = "CLAUDISH_RELAY_HEARTBEAT_INTERVAL_MS";
+  const TIMEOUT_KEY = "CLAUDISH_RELAY_HEARTBEAT_TIMEOUT_MS";
+  let saved: string | undefined;
+  let savedTimeout: string | undefined;
+
+  beforeEach(() => {
+    saved = process.env[KEY];
+    savedTimeout = process.env[TIMEOUT_KEY];
+    resetHeartbeatIntervalMsForTests();
+  });
+
+  afterEach(() => {
+    if (saved === undefined) delete process.env[KEY];
+    else process.env[KEY] = saved;
+    if (savedTimeout === undefined) delete process.env[TIMEOUT_KEY];
+    else process.env[TIMEOUT_KEY] = savedTimeout;
+    resetHeartbeatIntervalMsForTests();
+  });
+
+  it("absent yields the 10s cadence — the current behaviour, unchanged", () => {
+    delete process.env[KEY];
+    expect(resolveHeartbeatIntervalMs()).toBe(10_000);
+    expect(getHeartbeatIntervalMs()).toBe(10_000);
+  });
+
+  it('"" yields the default — the Number("") === 0 trap (#310 review)', () => {
+    process.env[KEY] = "";
+    expect(resolveHeartbeatIntervalMs()).toBe(10_000);
+  });
+
+  it("garbage and out-of-range values yield the default, never NaN", () => {
+    process.env[KEY] = "25s"; // plausible hand-edit typo
+    expect(resolveHeartbeatIntervalMs()).toBe(10_000);
+    process.env[KEY] = String(MIN_RELAY_HEARTBEAT_INTERVAL_MS - 1);
+    expect(resolveHeartbeatIntervalMs()).toBe(10_000);
+    process.env[KEY] = String(MAX_RELAY_HEARTBEAT_INTERVAL_MS + 1);
+    expect(resolveHeartbeatIntervalMs()).toBe(10_000);
+  });
+
+  it("a value in range is honored, boundaries inclusive", () => {
+    process.env[KEY] = "25000";
+    expect(resolveHeartbeatIntervalMs()).toBe(25_000);
+    process.env[KEY] = String(MIN_RELAY_HEARTBEAT_INTERVAL_MS);
+    expect(resolveHeartbeatIntervalMs()).toBe(MIN_RELAY_HEARTBEAT_INTERVAL_MS);
+    process.env[KEY] = String(MAX_RELAY_HEARTBEAT_INTERVAL_MS);
+    expect(resolveHeartbeatIntervalMs()).toBe(MAX_RELAY_HEARTBEAT_INTERVAL_MS);
+  });
+
+  it("the timeout's ceiling follows the cadence — interval − 1 s, so a longer cadence can carry a longer budget", () => {
+    delete process.env[KEY];
+    resetHeartbeatIntervalMsForTests();
+    expect(resolveMaxHeartbeatTimeoutMs()).toBe(9_000);
+    process.env[KEY] = "25000";
+    resetHeartbeatIntervalMsForTests();
+    expect(resolveMaxHeartbeatTimeoutMs()).toBe(24_000);
+    process.env[TIMEOUT_KEY] = "24000";
+    expect(resolveHeartbeatTimeoutMs()).toBe(24_000);
+    process.env[TIMEOUT_KEY] = "24001"; // one ms above the ceiling
+    expect(resolveHeartbeatTimeoutMs()).toBe(4_000);
+  });
+
+  it("the cadence is read ONCE at startup — a mid-process change does not move it", () => {
+    process.env[KEY] = "25000";
+    expect(getHeartbeatIntervalMs()).toBe(25_000);
+    process.env[KEY] = "30000";
+    expect(getHeartbeatIntervalMs()).toBe(25_000); // still the startup value
   });
 });
 
