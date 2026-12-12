@@ -30,6 +30,13 @@ param(
     [string[]]$Only = @(),
     # File names left to the other job of the matrix.
     [string[]]$Skip = @(),
+    # #1675: the matrix axis names a LEG; the files of that leg live in
+    # scripts/tests/ci-suites.ps1, one table shared with the partition guard
+    # (suite-partition.Tests.ps1). Mutually exclusive with -Only / -Skip.
+    [string]$Suite = '',
+    # #1675: print what the selection resolves to and stop - proves the
+    # matrix wiring on a seat without paying a real run.
+    [switch]$ListOnly,
     # Tags excluded on hosted runners (#1096). Forwarded as is.
     [string[]]$ExcludeTagFilter = @(),
     [string]$TestsDir = './scripts/tests'
@@ -49,6 +56,23 @@ $Only = Split-Names $Only
 $Skip = Split-Names $Skip
 $ExcludeTagFilter = Split-Names $ExcludeTagFilter
 
+if ($Suite) {
+    if ($Only -and $Only.Count) { Write-Host 'CI-PESTER: -Suite and -Only are mutually exclusive'; exit 2 }
+    if ($Skip -and $Skip.Count) { Write-Host 'CI-PESTER: -Suite and -Skip are mutually exclusive'; exit 2 }
+    $suitesPath = Join-Path $PSScriptRoot 'ci-suites.ps1'
+    if (-not (Test-Path -LiteralPath $suitesPath)) {
+        Write-Host "CI-PESTER: suite table not found: $suitesPath"
+        exit 2
+    }
+    . $suitesPath
+    $suiteFiles = Get-ClaudishPesterSuiteFiles $Suite
+    if ($null -eq $suiteFiles) {
+        Write-Host ("CI-PESTER: unknown suite '{0}' (known: {1})" -f $Suite, ((Get-ClaudishPesterSuiteNames) -join ', '))
+        exit 2
+    }
+    $Only = @($suiteFiles)
+}
+
 $files = Get-ChildItem -Path $TestsDir -Recurse -Filter *.Tests.ps1 |
     Where-Object { -not $_.PSIsContainer } | Sort-Object Name
 if ($Only -and $Only.Count) { $files = $files | Where-Object { $Only -contains $_.Name } }
@@ -56,6 +80,11 @@ if ($Skip -and $Skip.Count) { $files = $files | Where-Object { $Skip -notcontain
 if (-not $files) {
     Write-Host 'CI-PESTER: no test file selected - the matrix axis names nothing'
     exit 2
+}
+if ($ListOnly) {
+    Write-Host ("CI-PESTER: -ListOnly lane={0} suite={1} files={2}" -f $Lane, $Suite, $files.Count)
+    $files | ForEach-Object { Write-Host ('  ' + $_.Name) }
+    exit 0
 }
 
 $runner = if ($Lane -eq 'pwsh') { 'run-pester.ps1' } else { 'run-pester51.ps1' }
