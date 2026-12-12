@@ -995,6 +995,24 @@ function Test-ProbeAccepted {
     return $true
 }
 
+function ConvertTo-ProbeText {
+    # An Invoke-WebRequest .Content as TEXT. Both 5.1 and pwsh 7 hand back a
+    # byte[] when the response carries NO Content-Type header - which is what
+    # the Codex endpoint answers (header names read 2026-12-12: none of them is
+    # Content-Type) - and a [string] cast of a byte[] is the space-separated
+    # decimal list of the bytes, which never matches 'response.completed'.
+    # Measured 2026-12-12 on po-2025 against the real endpoint (gpt-6.3-astra,
+    # both interpreters: Byte[], cast False, UTF-8 decode True) and pinned on a
+    # local server: the same SSE body WITH text/event-stream comes back as a
+    # String, WITHOUT a Content-Type as a Byte[], under both interpreters.
+    # The helper does not depend on the trigger: any byte[] is decoded. Until
+    # it existed no Codex minor could ever pass acceptance.
+    param($Content)
+    if ($null -eq $Content) { return '' }
+    if ($Content -is [byte[]]) { return [System.Text.Encoding]::UTF8.GetString($Content) }
+    return [string]$Content
+}
+
 function Test-ModelRetired {
     # Did an OLD id really disappear upstream? (review #307 non-blocking: a
     # restart is a stream killer, so only a 4xx that NAMES the model — or says
@@ -1664,7 +1682,7 @@ function Invoke-ProbeHttpGet {
     )
     $headers = Get-ProbeHeaders -Key $Key -AuthScheme $AuthScheme -ExtraHeaders $ExtraHeaders
     $resp = Invoke-WebRequest -Uri $Url -Headers $headers -Method Get -TimeoutSec $TimeoutSec -UseBasicParsing
-    return @{ Status = [int]$resp.StatusCode; Body = [string]$resp.Content }
+    return @{ Status = [int]$resp.StatusCode; Body = (ConvertTo-ProbeText -Content $resp.Content) }
 }
 
 function Get-ProbeIds {
@@ -1982,7 +2000,7 @@ function Invoke-ProbeHttpPost {
         [int]$TimeoutSec = 30
     )
     $resp = Invoke-WebRequest -Uri $Url -Headers $Headers -Method Post -ContentType 'application/json' -Body $Body -TimeoutSec $TimeoutSec -UseBasicParsing
-    return @{ Status = [int]$resp.StatusCode; Body = [string]$resp.Content }
+    return @{ Status = [int]$resp.StatusCode; Body = (ConvertTo-ProbeText -Content $resp.Content) }
 }
 
 function Invoke-AcceptanceProbe {
@@ -2283,7 +2301,7 @@ Export-ModuleMember -Function `
     Compare-RoleModelsToRouting, Test-RoleAliasAskEmitted, `
     Edit-ConfigForMinor, Get-JsonLayout, Find-JsonSpan, Test-JsonPathEqual, ConvertTo-JsonStringLiteral, Get-CanonicalJson, `
     Write-VersionEvent, Test-ClaudishOptIn, `
-    Test-ProbeAccepted, Test-ModelRetired, Get-ReloadMode, `
+    Test-ProbeAccepted, ConvertTo-ProbeText, Test-ModelRetired, Get-ReloadMode, `
     Get-RoutingCoverage, Format-RoutingCoverageLine, `
     Get-ModelsUrl, Get-ProviderProbeTargets, Invoke-ProviderCatalogProbe, `
     Format-ProviderProbeLine, Compare-ProbedProviderToFamilies, Get-ProbeIds, `
