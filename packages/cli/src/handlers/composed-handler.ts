@@ -89,7 +89,7 @@ import {
   read1302PatienceBoundMs,
   markBoundedPatienceExhausted,
 } from "./shared/step-skip.js";
-import { isClientGoneError, StepBusyError } from "./shared/concurrency-limiter.js";
+import { isClientGoneError, ProbeNoSlotError, StepBusyError } from "./shared/concurrency-limiter.js";
 import { extractSessionKey, isQuotaExhaustion } from "../fork/failover.js";
 import { recordSessionBudgetOutput } from "../fork/session-budget.js";
 import { recordLaneBudgetOutput } from "../fork/lane-budget.js";
@@ -1497,6 +1497,37 @@ export class ComposedHandler implements ModelHandler {
           true // forceConsole — operational event
         );
         return this.buildBusySkipResponse(c, error);
+      }
+      // #1636 — a liveness probe met a FULL concurrency cap. It does not wait:
+      // the probe measures whether the pipeline answers, and a probe that
+      // queues behind a long FIFO dies of its own deadline IN the queue while
+      // the hub is healthy — the very signature #1239 removed from the
+      // overload patience. So it is answered AT ONCE, with no upstream call
+      // and nothing billed, by a 529 marked `x-claudish-upstream-error: 1`:
+      // that marker is exactly what the relay's deep probe already reads as
+      // liveness (#1535) and what the watchdog reads as "alive, upstream busy".
+      //
+      // NOT a step skip: nothing was served and nothing failed, so there is no
+      // step to advance past and no failure to mark. The probe only asks.
+      if (error instanceof ProbeNoSlotError) {
+        log(
+          `[ProbeNoSlot] provider=${this.provider.displayName} model=${this.targetModel} queued=${error.queued} — a liveness probe does not wait for a slot (#1636)`,
+          true // forceConsole — operational event, countable marker
+        );
+        const response = c.json(
+          wrapAnthropicError(
+            529,
+            `${this.provider.displayName} busy — no concurrency slot for a liveness probe (${error.queued} queued)`,
+            "overloaded_error"
+          ),
+          529 as any
+        );
+        response.headers.set("Retry-After", "5");
+        // #1213's marker: the hub SPOKE, its provider lane is full. A relay
+        // honours it on a 5xx and passes it through instead of replaying the
+        // probe locally — which would queue it again, on the sidecar.
+        response.headers.set(UPSTREAM_ERROR_HEADER, UPSTREAM_ERROR_MARKER);
+        return response;
       }
       // A failure to even REACH the provider (DNS can't resolve, connection
       // refused, host unreachable) is a LOCAL network problem, not an upstream

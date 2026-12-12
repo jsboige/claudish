@@ -130,12 +130,15 @@ export class AnthropicProviderTransport implements ProviderTransport {
   private async admit(
     fetchFn: () => Promise<Response>,
     budgetMs?: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    opts?: { livenessProbe?: boolean }
   ): Promise<Response> {
     if (!this.limiter) return fetchFn();
     // #1635 — the client's signal rides the slot WAIT, not only the fetch (see
     // OpenAIProviderTransport.admit).
-    const release = await this.limiter.acquire(budgetMs, signal);
+    // #1636 — a liveness probe never queues: on a full cap it is refused at
+    // once (ProbeNoSlotError), with no upstream call and nothing billed.
+    const release = await this.limiter.acquire(budgetMs, signal, opts);
     let response: Response;
     try {
       response = await fetchFn();
@@ -190,7 +193,9 @@ export class AnthropicProviderTransport implements ProviderTransport {
       firstAdmission = false;
       // The client signal applies at EVERY admission (the budget does not —
       // CR S1); see OpenAIProviderTransport.enqueueRequest (#1635).
-      return this.admit(fn, budget, opts?.signal);
+      // The PROBE flag rides every admission too (#1636): a probe never waits
+      // for a slot, on any of its attempts.
+      return this.admit(fn, budget, opts?.signal, { livenessProbe: opts?.livenessProbe === true });
     };
 
     const runWith429Retry = async (): Promise<Response> => {

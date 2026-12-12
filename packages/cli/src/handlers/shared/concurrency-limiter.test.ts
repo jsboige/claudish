@@ -1,6 +1,7 @@
 import { describe, test, expect } from "bun:test";
 import {
   ConcurrencyLimiter,
+  ProbeNoSlotError,
   StepBusyError,
   describeConcurrencyCap,
   holdSlotForResponseBody,
@@ -558,6 +559,83 @@ describe("ConcurrencyLimiter.acquire (#1487)", () => {
     }
     // The abandoned waiter is gone from the queue: the freed slot is the next task's.
     await limiter.run(async () => {}, 20);
+    expect(limiter.activeCount).toBe(0);
+  });
+});
+
+/**
+ * #1636 — a liveness probe never QUEUES.
+ *
+ * The incident: the probe waited in the FIFO like any request, so on a long
+ * queue it died of its OWN deadline while the hub was healthy — the signature
+ * #1239 removed from the overload patience, left standing in the queue.
+ *
+ * These are the limiter's own pins (the end-to-end ones live in
+ * `liveness-probe-queue-bypass.test.ts`): a probe on a FULL cap is refused at
+ * once, with the queue left EXACTLY as it was — the count of waiters is the
+ * measurement, so a probe that took a place (and left a corpse behind when the
+ * slot was handed on) cannot pass. A NORMAL request keeps waiting, and a probe
+ * on a FREE slot takes it as today.
+ */
+describe("ConcurrencyLimiter probe refusal (#1636)", () => {
+  test("a probe on a FULL cap is refused at once, and the queue is left untouched", async () => {
+    const limiter = new ConcurrencyLimiter(1, "probe");
+    const release = await limiter.acquire();
+    // Two normal waiters, in the FIFO: the queue a probe must not touch.
+    const waiterA = limiter.acquire();
+    const waiterB = limiter.acquire();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(limiter.queuedCount).toBe(2);
+    expect(limiter.activeCount).toBe(1);
+
+    const probe = limiter.acquire(undefined, undefined, { livenessProbe: true });
+    const settled = await settleWithin(probe, 500);
+    expect(settled).toEqual({ status: "rejected", reason: expect.any(ProbeNoSlotError) });
+    if (settled.status === "rejected") {
+      // The refusal says how many were ALREADY waiting — the probe counted
+      // them, it did not join them.
+      expect((settled.reason as ProbeNoSlotError).queued).toBe(2);
+    }
+    // The queue is unchanged: two waiters, exactly as before the probe.
+    expect(limiter.queuedCount).toBe(2);
+    expect(limiter.activeCount).toBe(1);
+
+    // The FIFO still hands the slots out in order — a corpse left by the probe
+    // would have taken the first one and starved the second.
+    release();
+    const a = await waiterA;
+    expect(limiter.queuedCount).toBe(1);
+    a();
+    const b = await waiterB;
+    expect(limiter.queuedCount).toBe(0);
+    b();
+    expect(limiter.activeCount).toBe(0);
+  });
+
+  test("a NORMAL request on a full cap still WAITS in the FIFO", async () => {
+    const limiter = new ConcurrencyLimiter(1, "normal");
+    const release = await limiter.acquire();
+    const waiter = limiter.acquire();
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(limiter.queuedCount).toBe(1);
+    // Still waiting — not refused, not rejected.
+    expect(await settleWithin(waiter, 50)).toEqual({ status: "pending", afterMs: 50 });
+
+    release();
+    const granted = await waiter;
+    expect(limiter.activeCount).toBe(1);
+    granted();
+    expect(limiter.activeCount).toBe(0);
+    expect(limiter.queuedCount).toBe(0);
+  });
+
+  test("a probe on a FREE slot takes it, as any request does", async () => {
+    const limiter = new ConcurrencyLimiter(1, "free");
+    const release = await limiter.acquire(undefined, undefined, { livenessProbe: true });
+    expect(limiter.activeCount).toBe(1);
+    expect(limiter.queuedCount).toBe(0);
+    release();
     expect(limiter.activeCount).toBe(0);
   });
 });

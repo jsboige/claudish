@@ -1229,14 +1229,28 @@ the exact #1239 incident. A 529 is not a substitute: the watchdog reads only a
 **marked** 5xx as "the proxy answered, a provider refused" (#1213), and a cap
 529 has no upstream answer behind it, so it would read as a *hang*.
 
+Two caps can hold a probe, and they are not answered the same way. The
+saturation cap above is OURS: the probe is served past it. The queue of a
+capped **endpoint** (`maxConcurrency`) is the provider's limit as we declare
+it — serving a probe past it would be an over-admission, and an upstream call
+— so there the probe is *refused* instead (#1636): at once, with no upstream
+call, by a 529 **marked** `x-claudish-upstream-error: 1`. The marker is what
+separates that answer from the unmarked cap 529 of the previous paragraph: the
+relay's deep probe reads it as liveness (#1535) and the watchdog as "the proxy
+answered, not a hang, no restart". The endpoint's queue is not touched for
+anyone else: a normal request keeps its place in it. Detail:
+`docs/reference/relay-internals.md`, #1636.
+
 The exemption is per request; every other request in the same minute keeps the
 cap. Pinned by C7, whose control proves the gate is still armed right after the
 probes (a non-probe takes a slot; the arrival after it pays the interval).
-**Not covered**: the relay's own deep liveness probe does not send the header
-(`docs/reference/ops-scripts.md`), so on a hub whose last step is saturated past
-the bound it can read the cap 529 as `ok:false` and stay in AUTONOMOUS while the
-hub is alive — a stale-mode question, not a stream or availability one, and it
-needs a hub-served cascade plus a saturated cap to arise.
+**Not covered until #1535 (08/12)**: the relay's own deep liveness probe did
+not send the header, so on a hub whose last step is saturated past the bound it
+could read the cap 529 as `ok:false` and stay in AUTONOMOUS while the hub was
+alive — a stale-mode question, not a stream or availability one. It now names
+itself on both attempts (`fork/server/relay.ts`, `probeAttempt`), so it is
+served past this cap like any probe; the wait that could still hold it was the
+capped endpoint's queue, which is #1636's (above).
 
 ## Out of scope on purpose
 

@@ -617,11 +617,18 @@ describe("OpenAIProviderTransport 429 ladder — skipped for a liveness probe (#
     expect(response.status).toBe(429);
   }, 15000);
 
-  test("the flag does not touch the concurrency-slot wait: a saturated cap still bounds a probe (busyWaitMs)", async () => {
+  // #1636 — this pin used to read the other way: "the flag does not touch the
+  // concurrency-slot wait: a saturated cap still bounds a probe (busyWaitMs)",
+  // and the probe spent its whole budget behind the cap before StepBusyError.
+  // That wait is where it died in production: the relay deep probe (`glm-5.3`,
+  // 30 s) sat in a FIFO whose median wait had reached 5 min (#1635), for hours,
+  // while the hub was healthy. A probe now forgoes the slot wait as it forgoes
+  // the ladder — refused AT ONCE, with a distinct error, no upstream call.
+  test("the flag covers the concurrency-slot wait too (#1636): a saturated cap refuses a probe AT ONCE", async () => {
     const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key", 1);
-    const { StepBusyError } = await import("../../handlers/shared/concurrency-limiter.js");
+    const { ProbeNoSlotError, StepBusyError } = await import("../../handlers/shared/concurrency-limiter.js");
 
-    // A holds the only slot ~400 ms.
+    // A holds the only slot (its body is never read, so it holds it).
     void transport
       .enqueueRequest(
         () =>
@@ -632,9 +639,45 @@ describe("OpenAIProviderTransport 429 ladder — skipped for a liveness probe (#
       .then(() => {});
     await new Promise((r) => setTimeout(r, 20));
 
-    await expect(
-      transport.enqueueRequest(() => burst(), { livenessProbe: true, busyWaitMs: 50 })
-    ).rejects.toBeInstanceOf(StepBusyError);
+    // A budget a WAITING probe would spend whole: 2 s. A waits only ~380 ms
+    // more, so a probe that queued would be ADMITTED there, not refused.
+    let callCount = 0;
+    const startedAt = Date.now();
+    let rejected: unknown;
+    try {
+      await transport.enqueueRequest(
+        () => {
+          callCount++;
+          return burst();
+        },
+        { livenessProbe: true, busyWaitMs: 2000 }
+      );
+    } catch (err) {
+      rejected = err;
+    }
+    expect(rejected).toBeInstanceOf(ProbeNoSlotError);
+    expect(rejected).not.toBeInstanceOf(StepBusyError); // no bound expired: nothing waited
+    expect(callCount).toBe(0); // no upstream call: nothing is billed
+    expect(Date.now() - startedAt).toBeLessThan(1000); // far under the budget it did not spend
+  }, 15000);
+
+  test("control: WITHOUT the flag the same saturated cap still bounds the wait (busyWaitMs → StepBusyError)", async () => {
+    const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key", 1);
+    const { StepBusyError } = await import("../../handlers/shared/concurrency-limiter.js");
+
+    void transport
+      .enqueueRequest(
+        () =>
+          new Promise<Response>((resolve) => {
+            setTimeout(() => resolve(new Response('{"ok":true}', { status: 200 })), 400);
+          })
+      )
+      .then(() => {});
+    await new Promise((r) => setTimeout(r, 20));
+
+    await expect(transport.enqueueRequest(() => burst(), { busyWaitMs: 50 })).rejects.toBeInstanceOf(
+      StepBusyError
+    );
   }, 15000);
 });
 

@@ -108,8 +108,13 @@ export interface ProviderTransport {
    * (`x-claudish-probe: 1`, handlers/shared/liveness-probe.ts). A transport
    * that retries a plain 429 on its own ladder gives the first 429 back AT
    * ONCE instead — the ladder is a wait for a busy provider, like the
-   * handler's overload patience, and a probe forgoes both. It does not touch
-   * the concurrency-slot wait (`busyWaitMs`).
+   * handler's overload patience, and a probe forgoes both. #1636: it forgoes
+   * the concurrency-slot WAIT too. A transport that holds a limiter threads
+   * the flag to EVERY admission (`acquire(…, { livenessProbe })`): on a full
+   * cap the limiter rejects at once with `ProbeNoSlotError` — no waiter, no
+   * upstream call — and on a free slot the probe is admitted like any
+   * request. `busyWaitMs` is another thing: the BOUND a normal request's
+   * wait may carry.
    *
    * `opts.signal` (#1635): the CLIENT's abort signal at the ADMISSION — every
    * one, the first and each of the ladder's re-admissions — so a capped
