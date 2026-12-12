@@ -562,6 +562,24 @@ Describe 'Test-ProbeAccepted (B3/D5 acceptance gate, extracted from the runner)'
     }
 }
 
+Describe 'ConvertTo-ProbeText (the Codex stream arrives as a byte[], 2026-12-12)' {
+    BeforeAll {
+        $script:sse = 'data: {"type":"response.created"}' + "`n`n" + 'data: {"type":"response.completed"}' + "`n`n"
+        $script:bytes = [System.Text.Encoding]::UTF8.GetBytes($script:sse)
+    }
+    It 'decodes a byte[] body as UTF-8, so the acceptance gate sees the terminal event' {
+        (ConvertTo-ProbeText -Content $script:bytes) | Should -Be $script:sse
+        (Test-ProbeAccepted -StatusCode 200 -Content (ConvertTo-ProbeText -Content $script:bytes)) | Should -Be $true
+    }
+    It 'pins the defect: a [string] cast of the same bytes is a list of decimals the gate refuses' {
+        (Test-ProbeAccepted -StatusCode 200 -Content ([string]$script:bytes)) | Should -Be $false
+    }
+    It 'passes a string through unchanged and maps $null to an empty string' {
+        (ConvertTo-ProbeText -Content 'data: x') | Should -Be 'data: x'
+        (ConvertTo-ProbeText -Content $null) | Should -Be ''
+    }
+}
+
 Describe 'Test-ModelRetired + Get-ReloadMode (B3/D4 reload decision, extracted)' {
     It 'a 4xx naming the model is retired' {
         (Test-ModelRetired -StatusCode 404 -ModelId 'gpt-6-sol' -Content '{"detail":"model gpt-6-sol not found"}') | Should -Be $true
