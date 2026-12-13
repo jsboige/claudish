@@ -200,6 +200,18 @@ def _no_machine(d):
     _capture(d, "req-4-1-2026-11-30T06-10-00-000Z-x.json", None, MEM_HOME, SEAT_SMALL)
 
 
+def _empty_machine(d):
+    """One capture the way the hub writes a header-less request: the `machine`
+    key PRESENT and empty (`request-logger.ts:183`), never absent (#1629)."""
+    _capture(d, "req-6-1-2026-11-30T06-10-00-000Z-x.json", "", MEM_HOME, SEAT_SMALL)
+
+
+def _colon_machine(d):
+    """One capture whose machine id itself contains ':' (#1629): the row's
+    machine must be carried as data, never re-read from the display key."""
+    _capture(d, "req-7-1-2026-11-30T06-10-00-000Z-x.json", "myia-m1:x", MEM, SEAT_SMALL)
+
+
 def _seat_census(mod, d, *extra):
     """(rc, stdout, stderr) of `mod` on the corpus in `d`. A crash of the census
     is `(None, "", why)`: a red pin names its own guard, never a dead run."""
@@ -313,6 +325,38 @@ def seat_pins(mod):
         lambda: len(rows) == 1 and "machine" in rows[0] and rows[0]["machine"] is None, lambda: str(rows))
     pin("the '?' bucket's row carries its own size (#1612)",
         lambda: len(rows) == 1 and rows[0]["median_chars"] == 1108, lambda: str(rows))
+
+    # -- end to end, the hub's own empty-machine shape (#1629)
+    with tempfile.TemporaryDirectory() as d:
+        _empty_machine(d)
+        rc_e, text_e, err_e = _seat_census(mod, d)
+        _, as_json_e, _ = _seat_census(mod, d, "--json")
+        try:
+            captures_e = json.loads(as_json_e).get("captures")
+        except Exception:
+            captures_e = None
+        rows_e = _rows(as_json_e, "memory")
+    pin("a machine field the hub writes empty is read as no machine, end to end (#1629)",
+        lambda: rc_e == 0 and captures_e == {"(none)": 1}, lambda: f"rc={rc_e} captures={captures_e} {err_e[-200:]}")
+    pin("the hub's empty machine field lands in the '?' bucket, machine null (#1629)",
+        lambda: [(f["file"], f.get("machine")) for f in rows_e] == [(NO_MACHINE_ROW, None)], lambda: str(rows_e))
+
+    # -- the row's seat is data, never a split of its display key (#1629)
+    with tempfile.TemporaryDirectory() as d:
+        _colon_machine(d)
+        _, as_json_c, _ = _seat_census(mod, d, "--json")
+        rows_c = _rows(as_json_c, "memory")
+    pin("a machine id containing ':' keeps its full value in the JSON row (#1629)",
+        lambda: [(f["file"], f.get("machine")) for f in rows_c]
+        == [("myia-m1:x:alpha/MEMORY.md", "myia-m1:x")],
+        lambda: str(rows_c))
+
+    # -- a cut carrier table says so (#1629)
+    with tempfile.TemporaryDirectory() as d:
+        _two_seats(d)
+        _, text_t, _err_t = _seat_census(mod, d, "--top=1")
+    pin("a truncated carrier table prints how many rows it left out (#1629)",
+        lambda: "(+1 more)" in text_t, lambda: text_t[-400:])
     return out
 
 
@@ -343,6 +387,9 @@ K_FLEET = "a fleet-wide carrier has no machine axis: the key is absent, not empt
 K_KEPT = "a capture without a machine is read, never dropped (#1612)"
 K_SIZE = "each seat's row carries its own size (#1612)"
 K_PER_SEAT = "one memory row per seat, keyed `machine:lane` (#1612)"
+K_EMPTY = "a machine field the hub writes empty is read as no machine, end to end (#1629)"
+K_COLON = "a machine id containing ':' keeps its full value in the JSON row (#1629)"
+K_TOP = "a truncated carrier table prints how many rows it left out (#1629)"
 
 MEMORY_KEY = '        return "memory", f"{machine_token(machine)}:{lane or \'?\'}/MEMORY.md"'
 MUTANTS = [
@@ -359,10 +406,23 @@ MUTANTS = [
      [(MEMORY_KEY, '        return "memory", f"{segs[-3]}:{lane or \'?\'}/MEMORY.md"')],
      {K_PATH, K_USERS}),
     ("M-E, the seat axis dropped from the JSON row",
-     [('            row["machine"] = None if seat == "?" else seat', "            pass")],
+     [('            row["machine"] = seat_of.get(ow)', "            pass")],
      {K_JSON}),
+    ("M-H, the row's machine re-read from the display key instead of carried as data (#1629)",
+     [('            row["machine"] = seat_of.get(ow)',
+       '            seat = ow[1].split(":", 1)[0]\n            row["machine"] = None if seat == "?" else seat')],
+     {K_COLON}),
+    ("M-I, an empty machine field keyed as '' instead of the '(none)' bucket (#1629)",
+     [('        by_machine[(mm.group(1).decode("utf-8", "replace") if mm else "") or NO_MACHINE].append(name)',
+       '        by_machine[(mm.group(1).decode("utf-8", "replace") if mm else "")].append(name)')],
+     {K_EMPTY, K_KEPT}),
+    ("M-J, a cut carrier table no longer says how many rows it left out (#1629)",
+     [('        if len(rows) > top:\n            out.append(f"  (+{len(rows) - top} more)")  # (#1629) a cut table says so',
+       "        pass")],
+     {K_TOP}),
     ("M-F, every carrier given a machine axis",
-     [('        if ow[0] == "memory":', "        if True:")],
+     [('        if ow[0] == "memory":\n            row["machine"] = seat_of.get(ow)',
+       '        if True:\n            row["machine"] = seat_of.get(ow)')],
      {K_FLEET}),
     ("M-G, a capture without a machine dropped at the listing",
      [('        by_machine[(mm.group(1).decode("utf-8", "replace") if mm else "") or NO_MACHINE].append(name)',

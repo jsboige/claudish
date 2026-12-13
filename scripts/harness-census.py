@@ -3,8 +3,9 @@
 
 What every lane carries in EVERY request, read on the hub's request captures:
 the files announced as `Contents of <path>` inside its harness blocks (global
-CLAUDE.md and rules, the repo's CLAUDE.md and rules, the lane's MEMORY.md),
-per lane and per carrier file. Prints SIZES and path tails only -- never a
+CLAUDE.md and rules, the repo's CLAUDE.md and rules, the seat's MEMORY.md --
+keyed by SEAT, `machine:lane`, never by a project directory), per lane, per
+seat and per carrier file. Prints SIZES and path tails only -- never a
 byte of content, never a full path (a path names a user; a workspace name is
 a table axis -- lib/cwd_lane.py).
 
@@ -206,6 +207,7 @@ def census(cdir, since, until, per):
     f_sizes = collections.defaultdict(list)
     f_lanes = collections.defaultdict(set)
     f_pop = collections.Counter()
+    seat_of = {}  # (#1629) a memory row's seat, carried as data -- never split back
     unreadable = 0
     for mach, names in sorted(by_machine.items()):
         sample = sample_evenly(names, per)
@@ -231,6 +233,9 @@ def census(cdir, since, until, per):
                 lane_bundle[key].append(sum(seen.values()))
             for path, size in seen.items():
                 ow = owner_of(path, key[1], mach)
+                if ow[0] == "memory":
+                    token = machine_token(mach)
+                    seat_of[ow] = None if token == "?" else token
                 f_sizes[ow].append(size)
                 f_lanes[ow].add(f"{mach.replace('myia-', '')}:{key[1]}")
                 f_pop[ow] += scale
@@ -256,8 +261,7 @@ def census(cdir, since, until, per):
         # absent rather than empty, so a reader can tell "no axis" from
         # "the ? bucket".
         if ow[0] == "memory":
-            seat = ow[1].split(":", 1)[0]
-            row["machine"] = None if seat == "?" else seat
+            row["machine"] = seat_of.get(ow)
         files.append(row)
     files.sort(key=lambda r: -r["est_chars"])
     return {
@@ -303,6 +307,8 @@ def render(res, top):
         for r in rows[:top]:
             out.append(f"  {r['median_chars']:7,d}  lanes={r['lanes']:2d}  "
                        f"vol={r['est_chars'] / 1e6:8.1f}M  {r['file']}")
+        if len(rows) > top:
+            out.append(f"  (+{len(rows) - top} more)")  # (#1629) a cut table says so
     out.append(f"\nestimated total: {res['est_total_chars'] / 1e9:.2f} G chars over the window")
     return "\n".join(out)
 
