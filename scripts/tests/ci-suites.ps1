@@ -1,23 +1,49 @@
 # One source of truth for the CI suite partition (#1675).
 #
-# The `pester-scripts` matrix names a LEG (`suite: [drain, drain-lag,
-# rest-1, rest-2]`); the files each leg runs live here, not in the workflow,
-# so that two readers share them:
+# The `pester-scripts` matrix names a LEG (`suite: [drain, drain-wait,
+# drain-lag, rest-1, rest-2]`); the files each leg runs live here, not in the
+# workflow, so that two readers share them:
 #   - scripts/tests/ci-pester.ps1 resolves -Suite through this table and runs
 #     exactly those files (one hermetic runner invocation per file);
 #   - scripts/tests/suite-partition.Tests.ps1 PROVES the partition: every
 #     *.Tests.ps1 in this directory appears in exactly one leg and every name
 #     listed exists. A new test file turns that guard red until it is placed
 #     here - the next drift is a red guard, not a cancelled leg.
+# The directory walk is shared too (Get-ClaudishPesterTestFiles, below): the
+# runner and the guard list the same files, subdirectories included.
 #
 # The balance is measured, not alphabetical. Walls come from run 48968423536
 # (12/12 11:24Z, green: pwsh 1652.0 s / win51 1626.5 s across the 43 files
 # that were `rest` then). Files are spread longest-first on max(pwsh, win51),
 # so both rest legs land near 835 s - about 46 % of the 30-minute job cap,
 # under the 1080 s (60 %) line of #1675 with ~30 % headroom for drift.
-# `drain` stays a one-file leg by design (#1320), and `drain-lag` likewise
-# (#1627): the #1617 lag-gate Describe lives in its own file, which inside
-# the drain file took both `drain` legs of run 48430998872 to the cap (10/12).
+#
+# The drain legs are one-file legs by design:
+#   - `drain-lag` (#1627): the #1617 lag-gate Describe lives in its own file,
+#     which inside the drain file took both `drain` legs of run 48430998872
+#     to the cap (10/12);
+#   - `drain` and `drain-wait` (#1689): the drain file was one leg at 26 min
+#     51 s (pwsh) and 26 min 57 s (Windows PowerShell 5.1) of the 30-minute
+#     cap on main 594fca95 (run 49054573053, 13/12 02:06Z), about 90 % - a
+#     cancelled leg away from a drain change with no Pester verdict. It is
+#     now two files cut on a Describe boundary: `drain` is the gesture (the
+#     -Recreate guards, the compose target, the cascade and image guards,
+#     the #368 tick, the admission freeze), `drain-wait` the wait and its
+#     readers (the journal reader, -Detach, the wall clock, the /health
+#     readers, -RequireZero). The header of claudish-drain.Tests.ps1 says
+#     which Describe is where; the walls of the first runs are cited in the
+#     PR of #1689. The line to hold is 75 % of the cap, 22 min 30 s, for
+#     every drain leg.
+#
+# First walls after the split (13/12, seat po-2027: the five legs through
+# ci-pester.ps1 as the step runs them, both lanes at once on one machine - a
+# seat figure, not a CI one; the CI walls are in the PR of #1689):
+#
+#   drain        1002 s / 1004 s    78 tests
+#   drain-wait    846 s /  831 s   114 tests
+#   drain-lag     486 s /  498 s    21 tests
+#
+# (pwsh 7 / Windows PowerShell 5.1, all green.)
 #
 # Placement rule: a new *.Tests.ps1 goes into exactly one rest leg, measured
 # (a real CI run for the wall; `ci-pester.ps1 -ListOnly` only proves the
@@ -29,6 +55,9 @@ function Get-ClaudishPesterSuites {
     return [ordered]@{
         'drain'  = @(
             'claudish-drain.Tests.ps1'
+        )
+        'drain-wait' = @(
+            'claudish-drain-wait.Tests.ps1'
         )
         'drain-lag' = @(
             'claudish-drain-failover-lag.Tests.ps1'
@@ -95,4 +124,16 @@ function Get-ClaudishPesterSuiteFiles {
     $t = Get-ClaudishPesterSuites
     if (-not $t.Contains($Suite)) { return $null }
     return @($t[$Suite])
+}
+
+# Every suite file under a tests directory: recursive, files only, sorted by
+# name (the full path breaks a tie). ONE walk for the runner (ci-pester.ps1)
+# and the guard (suite-partition.Tests.ps1). Until #1689 the guard listed
+# the top directory alone while the runner walked the subdirectories, so a
+# *.Tests.ps1 nested one level down was run on CI and invisible to the
+# guard that is meant to place it.
+function Get-ClaudishPesterTestFiles {
+    param([Parameter(Mandatory = $true)][string]$TestsDir)
+    return @(Get-ChildItem -Path $TestsDir -Recurse -Filter *.Tests.ps1 -File |
+        Sort-Object Name, FullName)
 }

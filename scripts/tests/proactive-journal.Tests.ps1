@@ -13,7 +13,7 @@
          the drain's terminal line as its cause (CR of the first head: a
          refused restart was journaled "performed");
       2. the drain - exposes what the gesture cut at its decision instant
-         (pinned in claudish-drain.Tests.ps1, #1291 Describe);
+         (pinned in claudish-drain-wait.Tests.ps1, #1291 Describe);
       3. the relay - scripts/relay-journal.ps1 reads from a byte watermark,
          never truncates, restarts from 0 on a journal smaller than its
          watermark instead of skipping, and moves the watermark only under
@@ -455,7 +455,7 @@ Describe 'Main wiring, run - a refused restart is journaled failed, never perfor
                 return $false
             }
             # A previous call's state must never survive into this one: the
-            # stub clears it, as the real wrapper does (claudish-drain.Tests.ps1).
+            # stub clears it, as the real wrapper does (claudish-drain-wait.Tests.ps1).
             $script:DrainDeferral = 'stale - a previous call'
             $script:DrainCutClients = 99
             $script:DrainPerformed = $true
