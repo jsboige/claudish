@@ -394,10 +394,25 @@ Describe 'Invoke-ClaudishDrainedRestart — the #1617 failover-events lag gate: 
         # interpreter typing difference (pwsh7 DateTime / 5.1 string) is why
         # the watermark renders invariant here: the drain must read BOTH the
         # same. <0 minutes = in the future, the fresh-watermark shape.
+        # #1679 — the collector's OWN verdict fields (WatermarkReason,
+        # Last.Reason) are optional here: the refusal names them when they
+        # are there, and says nothing about them when they are not.
         function Write-LagState {
-            param([int]$BehindMinutes, [int]$Slice = 30)
+            param([int]$BehindMinutes, [int]$Slice = 30, [string]$WatermarkReason = '', [string]$LastReason = '', [string]$CoherenceReason = '')
             $wm = [DateTimeOffset]::UtcNow.AddMinutes(-1 * $BehindMinutes).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [System.Globalization.CultureInfo]::InvariantCulture)
-            $json = "{`n  `"AtUtc`": `"$wm`",`n  `"SinceUtc`": `"$wm`",`n  `"SliceMinutes`": $Slice,`n  `"InstanceId`": `"abcdef123456`",`n  `"Seen`": [`"fp1`", `"fp2`"]`n}"
+            $extra = ''
+            if ($WatermarkReason) { $extra += "`n  `"WatermarkReason`": `"$WatermarkReason`"," }
+            if ($LastReason -or $CoherenceReason) {
+                # Valid JSON on BOTH interpreters: Windows PowerShell 5.1's
+                # ConvertFrom-Json is strict and refuses a trailing comma,
+                # while pwsh 7 tolerates one — the first shape of this fixture
+                # carried one, and the 5.1 leg read the state as UNREADABLE
+                # (no pre-pass line at all, the recreate went through).
+                $fields = @("`"Ok`": false", "`"Reason`": `"$LastReason`"")
+                if ($CoherenceReason) { $fields += "`"CoherenceReason`": `"$CoherenceReason`"" }
+                $extra += "`n  `"Last`": { $($fields -join ', ') },"
+            }
+            $json = "{`n  `"AtUtc`": `"$wm`",`n  `"SinceUtc`": `"$wm`",`n  `"SliceMinutes`": $Slice,$extra`n  `"InstanceId`": `"abcdef123456`",`n  `"Seen`": [`"fp1`", `"fp2`"]`n}"
             [System.IO.File]::WriteAllText((Join-Path $script:LagHome 'failover-events-state.json'), $json, $utf8)
         }
 
@@ -455,10 +470,91 @@ exit 0
         $log | Should -Match 'nothing to catch up before the drain wait'
         $log | Should -Match 'FAILOVER-TICK ok'
         $log | Should -Match 'lag .*m within slice 30m'
+        # #1679 C2 — the clause says "up to the watermark": with a lag of up
+        # to one slice, the last minutes are NOT persisted. The founding
+        # sentence ("persisted before the gesture") overstated it.
+        $log | Should -Match ([regex]::Escape('persisted up to the watermark'))
+        $log | Should -Not -Match ([regex]::Escape('persisted before the gesture'))
         $log | Should -Match 'OUTCOME success'
         $log | Should -Not -Match 'behind'
         $log | Should -Not -Match 'REFUSED'
         Get-LagLaunches | Should -Be 1
+    }
+
+    It 'the state reader clamps the slice to the collector''s OWN band [5..30] — a bogus slice never reads as a wide one (#1679 A1/A2)' {
+        # #1617 shipped the clamp with NO pin: every fixture wrote 30, and
+        # the mutant that REMOVES the clamp survived the whole lag file on
+        # both interpreters (ai-01's own 20-mutant bench: 19 killed, 1
+        # survived — this one). Without the clamp a state carrying a huge
+        # slice makes `lag <= slice` true for anything — the founding defect
+        # of #1617 (a 26 h lag reading `FAILOVER-TICK ok`).
+        # The band is the COLLECTOR's own ([MinSliceMinutes..SliceMinutes]
+        # = [5..30] at its defaults): the documented task recipe passes no
+        # -SliceMinutes and the collector never writes a slice outside it
+        # (its own read at failover-events-collect.ps1:368 applies the same
+        # fallback — the 30-min default). The drain used to believe
+        # [5..240], a range the collector does not honour (#1679 A2):
+        # narrowing it can only refuse more, never less.
+        Reset-DrainFixture
+        Write-LagState -BehindMinutes 5 -Slice 9999
+        (Get-DrainFailoverTickState -ClaudishHome $script:LagHome).SliceMinutes | Should -Be 30
+        Write-LagState -BehindMinutes 5 -Slice 0
+        (Get-DrainFailoverTickState -ClaudishHome $script:LagHome).SliceMinutes | Should -Be 30
+        Write-LagState -BehindMinutes 5 -Slice 4
+        (Get-DrainFailoverTickState -ClaudishHome $script:LagHome).SliceMinutes | Should -Be 30
+        # 31..240: the band the drain used to believe and the collector does
+        # not honour.
+        Write-LagState -BehindMinutes 5 -Slice 31
+        (Get-DrainFailoverTickState -ClaudishHome $script:LagHome).SliceMinutes | Should -Be 30
+        Write-LagState -BehindMinutes 5 -Slice 240
+        (Get-DrainFailoverTickState -ClaudishHome $script:LagHome).SliceMinutes | Should -Be 30
+        # In band: the state's own slice is the collector's, and it is read
+        # as it is — a reader that always answered 30 would be just as wrong.
+        Write-LagState -BehindMinutes 5 -Slice 15
+        (Get-DrainFailoverTickState -ClaudishHome $script:LagHome).SliceMinutes | Should -Be 15
+        Write-LagState -BehindMinutes 5 -Slice 5
+        (Get-DrainFailoverTickState -ClaudishHome $script:LagHome).SliceMinutes | Should -Be 5
+        Write-LagState -BehindMinutes 5 -Slice 30
+        (Get-DrainFailoverTickState -ClaudishHome $script:LagHome).SliceMinutes | Should -Be 30
+    }
+
+    It 'a 26 h-old watermark with a bogus slice NEVER produces ok (#1679 A1)' {
+        # The end-to-end half of the same pin: the state carries
+        # "SliceMinutes": 9999 and a 26 h-old watermark, and the collector
+        # fixture leaves the state untouched (the collector's own held shape),
+        # so the bogus slice survives the whole run. With the clamp the slice
+        # reads 30: the lag is 20 slices behind, the catch-up runs, the
+        # watermark holds, the line is `behind`. Without the clamp the slice
+        # reads 9999: `lag <= slice` is true for anything, the pre-pass
+        # catches up NOTHING and the tick writes `FAILOVER-TICK ok` on a
+        # 26 h backlog — the founding defect of #1617, back.
+        # The refusal is disabled here (-FailoverTickMaxLagMinutes 0): this
+        # pin is the LINE, the refusal has its own Its below.
+        $holdBody = @'
+param([string]$Container, [string]$ClaudishHome, [string]$HealthUrl)
+$counterPath = Join-Path $ClaudishHome 'advances.count'
+$n = 0
+if (Test-Path -LiteralPath $counterPath) { $n = [int](Get-Content -LiteralPath $counterPath -Raw) }
+Set-Content -LiteralPath $counterPath -Value ($n + 1)
+exit 0
+'@
+        [System.IO.File]::WriteAllText((Join-Path $lagTickDir 'tick-hold.ps1'), $holdBody, $utf8)
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`n", (New-Object System.Text.ASCIIEncoding))
+        Remove-Item -LiteralPath (Join-Path $script:LagHome 'advances.count') -Force -ErrorAction SilentlyContinue
+        Write-LagState -BehindMinutes 1560 -Slice 9999
+        $r = Invoke-ClaudishDrainedRestart -Reason 'lag-bogus-slice' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:LagEnv `
+            -FreezeClaudishHome $script:LagHome `
+            -FailoverTickCollectorPath (Join-Path $lagTickDir 'tick-hold.ps1') -FailoverTickTimeoutSec 30 `
+            -FailoverTickCatchupBudgetSec 60 -FailoverTickMaxLagMinutes 0
+        $r | Should -BeTrue
+        $log = Get-DrainLogText
+        $log | Should -Not -Match 'FAILOVER-TICK ok'
+        $log | Should -Not -Match ([regex]::Escape('within slice 9999m'))
+        $log | Should -Match 'FAILOVER-TICK behind'
+        $log | Should -Match ([regex]::Escape('FAILOVER-TICK pre-pass catch-up round 1: watermark held at '))
+        $log | Should -Match 'OUTCOME success'
     }
 
     It 'a 26 h-old watermark NEVER produces ok — the behind line names the watermark and the range at stake' {
@@ -824,6 +920,86 @@ exit 0
         $line | Should -Match ([regex]::Escape('--tail reader'))
         $line | Should -Match ([regex]::Escape("retire the state file (the drain then reads 'FAILOVER-TICK absent — no collector on this seat')"))
         $line | Should -Match ([regex]::Escape('install the collector'))
+        Assert-NoComposeDeploy
+    }
+
+    It 'the HELD shape is named in the refusal — collector task present, watermark held: the pre-pass cannot clear it (#1679 B)' {
+        # ai-01's shape (12/12): the collector's scheduled task IS present
+        # there and its watermark is HELD — every tick of the last 24 h wrote
+        # nothing, `WatermarkReason=held-not-measured`. The pre-pass cannot
+        # clear it (round 1 is the collector's own verdict), so the operator
+        # used to get a lag number that reads like a backlog and nothing
+        # else. The refusal now names the shape, says where the cause lives
+        # (the collector's own verdict in its state file) and names that
+        # shape's exits. The task query is mocked PRESENT so the pin holds
+        # on any host (the WAN sidecar seat runs this suite with no task).
+        $holdBody = @'
+param([string]$Container, [string]$ClaudishHome, [string]$HealthUrl)
+$counterPath = Join-Path $ClaudishHome 'advances.count'
+$n = 0
+if (Test-Path -LiteralPath $counterPath) { $n = [int](Get-Content -LiteralPath $counterPath -Raw) }
+Set-Content -LiteralPath $counterPath -Value ($n + 1)
+exit 0
+'@
+        [System.IO.File]::WriteAllText((Join-Path $lagTickDir 'tick-hold.ps1'), $holdBody, $utf8)
+        Mock Get-ScheduledTask { [pscustomobject]@{ TaskName = 'ClaudishFailoverEvents'; State = 'Ready' } }
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`n", (New-Object System.Text.ASCIIEncoding))
+        Remove-Item -LiteralPath (Join-Path $script:LagHome 'advances.count') -Force -ErrorAction SilentlyContinue
+        Write-LagState -BehindMinutes 1560 -WatermarkReason 'held-not-measured' -LastReason 'closed-by-until-silent' -CoherenceReason 'tail-1 served a stale segment'
+        $r = Invoke-ClaudishDrainedRestart -Reason 'lag-held-shape' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:LagEnv `
+            -FreezeClaudishHome $script:LagHome `
+            -FailoverTickCollectorPath (Join-Path $lagTickDir 'tick-hold.ps1') -FailoverTickTimeoutSec 30 `
+            -FailoverTickMaxLagMinutes 30 -FailoverTickCatchupBudgetSec 60
+        $r | Should -BeFalse
+        $refusals = @((Get-DrainLogText) -split "`n" | Where-Object { $_ -match 'RECREATE REFUSED' })
+        $refusals.Count | Should -Be 1
+        $line = $refusals[0]
+        $line | Should -Match ([regex]::Escape('Held shape — collector task'))
+        $line | Should -Match ([regex]::Escape('watermark HELD'))
+        # Where the cause lives: the collector's OWN verdict, read from its
+        # state file (WatermarkReason / Last.Reason).
+        $line | Should -Match ([regex]::Escape("WatermarkReason 'held-not-measured'"))
+        $line | Should -Match ([regex]::Escape("Last.Reason 'closed-by-until-silent'"))
+        $line | Should -Match ([regex]::Escape("Last.CoherenceReason 'tail-1 served a stale segment'"))
+        # And that shape's exits.
+        $line | Should -Match ([regex]::Escape('--tail reader'))
+        $line | Should -Match ([regex]::Escape('-AllowFailoverLag'))
+        # Not the other shape: the task query alone tells them apart.
+        $line | Should -Not -Match 'Third shape'
+        $log = Get-DrainLogText
+        $log | Should -Match 'OUTCOME refused'
+        $log | Should -Match 'nothing stopped'
+        Assert-NoComposeDeploy
+    }
+
+    It 'a backlog the catch-up did not close in its budget says so — and says a re-run resumes it (#1679 B)' {
+        # The third refusal shape: the task is present, the collector runs
+        # and advances, but the bounded catch-up spent its budget before the
+        # backlog closed. The watermark persists, so the next run resumes it
+        # — the operator must read that, not "the lag is huge, give up".
+        Mock Get-ScheduledTask { [pscustomobject]@{ TaskName = 'ClaudishFailoverEvents'; State = 'Ready' } }
+        Reset-DrainFixture
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`n", (New-Object System.Text.ASCIIEncoding))
+        Remove-Item -LiteralPath (Join-Path $script:LagHome 'advances.count') -Force -ErrorAction SilentlyContinue
+        Write-LagState -BehindMinutes 1560
+        $r = Invoke-ClaudishDrainedRestart -Reason 'lag-backlog' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:LagEnv `
+            -FreezeClaudishHome $script:LagHome `
+            -FailoverTickCollectorPath (Join-Path $lagTickDir 'tick-advance.ps1') -FailoverTickTimeoutSec 30 `
+            -FailoverTickMaxLagMinutes 30 -FailoverTickCatchupBudgetSec 3
+        $r | Should -BeFalse
+        $refusals = @((Get-DrainLogText) -split "`n" | Where-Object { $_ -match 'RECREATE REFUSED' })
+        $refusals.Count | Should -Be 1
+        $line = $refusals[0]
+        $line | Should -Match ([regex]::Escape('The bounded catch-up stopped: budget 3s spent'))
+        $line | Should -Match ([regex]::Escape('a re-run resumes it'))
+        # Neither of the other two shapes.
+        $line | Should -Not -Match 'Held shape'
+        $line | Should -Not -Match 'Third shape'
+        $log = Get-DrainLogText
+        $log | Should -Match 'OUTCOME refused'
         Assert-NoComposeDeploy
     }
 
