@@ -108,3 +108,13 @@ has a zero span: its rate is undefined, printed `n/a`, and it is never THRASH.
 
 Only a **priced** request counts (response captured, prompt > 0): a request still in flight has no
 prompt yet, and a compaction that never got a response is one event, not two (`u=` / `ucomp=`).
+
+The row is the session's **dominant model**'s (#1680 — the model with the most priced requests; a tie
+goes to the smallest name). A request of another model, or one flagged `cc_is_subagent=true`, is set
+aside for the floor and counted (`minor=` / `sub=`; `allsub=` when every priced request is flagged).
+That filter is for the **row**: the TOTAL's two `share_of_window_*` ratios divide by **every priced
+request of the window**, set-aside ones included (#1688 — #1683 had let the denominator shrink to the
+dominant models' traffic, and both shares read a rise the instrument had made). The TOTAL prints the
+two denominators (`window_prompt=` / `window_output=`) beside the rows' own traffic
+(`dominant_prompt=` / `dominant_output=`); `--denominator` on the same corpus totals the same window
+per served lane, which is the independent check that the denominator is the window.
