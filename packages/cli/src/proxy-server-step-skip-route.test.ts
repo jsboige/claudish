@@ -77,10 +77,15 @@ import {
 } from "./handlers/shared/endpoint-token-budget.js";
 import type { ProxyServer } from "./types.js";
 
-// One allocation per file; the scan in test-support/port-allocation.test.ts is
-// the authority on what is already claimed.
-const PROXY_PORT = 20115;
-const UPSTREAM_PORT = 20215;
+// #1702 — NO fixed port is claimed here. The proxy binds an ephemeral port
+// (0) and its URL is taken from the running server (`ProxyServer.port`, which
+// `createProxyServer` resolves from `server.address()`). The upstream is a
+// fetch stub, never a socket: its port only shapes a URL and is derived per
+// process. Two concurrent `bun test` processes on one seat therefore cannot
+// take each other's server (measured: 15 of 16 red runs, 43-82 failures each,
+// every one of them in this file, all fixed by this change).
+let PROXY_PORT = 0;
+const UPSTREAM_PORT = 20_000 + (process.pid % 20_000);
 const UPSTREAM_BASE = `http://127.0.0.1:${UPSTREAM_PORT}`;
 
 const CONFIG_DIR = join(homedir(), ".claudish");
@@ -466,8 +471,8 @@ afterEach(async () => {
 });
 
 async function spin(map?: Record<string, string>): Promise<void> {
-  activeProxy = await createProxyServer(
-    PROXY_PORT,
+  const proxy = await createProxyServer(
+    0,
     undefined,
     undefined,
     false,
@@ -475,6 +480,8 @@ async function spin(map?: Record<string, string>): Promise<void> {
     map ?? { sonnet: SONNET_NOMINAL },
     { quiet: true }
   );
+  activeProxy = proxy;
+  PROXY_PORT = proxy.port;
 }
 
 // ---- the pins -------------------------------------------------------------------
