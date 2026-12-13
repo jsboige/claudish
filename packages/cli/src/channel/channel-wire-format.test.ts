@@ -24,10 +24,14 @@
  *   6. jsonrpc: "2.0" framing
  *
  * If a future refactor changes any of these, these tests will fail loudly.
+ *
+ * Timing contract (#1684): a session may be slow and still be SERVED. Of the
+ * three timers that bound one session here, only the fake finishing may end a
+ * passing test — the session's own fuse outlives this file's capture wait.
  */
 
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 
 // #175 — spawn the CURRENT runtime, never a bare "bun": on machines where bun
 // is an npm shim there is no bun.exe for CreateProcess to resolve ("where bun"
@@ -44,6 +48,33 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const SERVER_ENTRY = join(__dirname, "../index.ts");
 const FAKE_CLAUDISH_TS = join(__dirname, "test-helpers", "fake-claudish.ts");
+
+// ─── Timing contract of every session test (#1684) ──────────────────────────
+//
+//   test budget (bun)  >  capture wait (this file)  <  session fuse (the server)
+//
+// The fuse used to be the SHORTEST (10 s < 15 s wait < 20 s budget): a shim that
+// served but was slow to start under load was killed by its own timeout and
+// reported as one `failed` frame, never `running`. Measured cold on 2026-12-13:
+// fuse 10 s and a fake asleep 12 s → `failed` "Timeout after 10s" at 11.9 s,
+// first and only event; the same session on a 30 s fuse → `completed`. The
+// load-bearing pin then read "Received: ["failed"]" — the same assertion text as
+// a wrapper that never served, for the opposite reason.
+const TEST_BUDGET_MS = 30_000;
+/** Kept inside the budget for the server's spawn, the handshake and the teardown. */
+const CAPTURE_MARGIN_MS = 4_000;
+/**
+ * How long the helper waits for the terminal frame: the budget minus the margin,
+ * never a second independent number. At or past the budget bun would kill the
+ * test before the helper read anything; well under it, a session that is merely
+ * slow is read as "still running".
+ */
+const CAPTURE_WAIT_MS = TEST_BUDGET_MS - CAPTURE_MARGIN_MS;
+/**
+ * The session's own fuse (`create_session.timeout_seconds`). It MUST outlive
+ * CAPTURE_WAIT_MS — the pin "outlives the OLD 10 s fuse" holds that by effect.
+ */
+const SESSION_FUSE_S = 30;
 
 // ─── PATH shim setup ────────────────────────────────────────────────────────
 
@@ -98,7 +129,7 @@ interface CapturedFrames {
 }
 
 async function captureSessionFrames(opts: {
-  shimArgs?: string[]; // extra args passed to fake-claudish via spawn
+  claudeFlags?: string[]; // extra args for fake-claudish, through the tool's own flag
   timeoutMs?: number;
 }): Promise<CapturedFrames> {
   const proc: ChildProcess = spawn(BUN, ["run", SERVER_ENTRY, "--mcp"], {
@@ -173,8 +204,11 @@ async function captureSessionFrames(opts: {
   await new Promise((r) => setTimeout(r, 100));
 
   // create_session — fake-claudish ignores --model so any value works.
-  // We pass an extra prompt-style arg via claudish_flags so fake-claudish
-  // gets the --lines flag and produces deterministic output.
+  // The tool's argument is `claude_flags`: ONE space-separated string
+  // (mcp-server.ts). These flags used to be sent as `claudish_flags: string[]` —
+  // a name the server does not read — so every flag was dropped and all six
+  // session tests ran the fake's default branch (echo stdin, exit 0), whatever
+  // `--lines` they asked for (#1684, measured 2026-12-13).
   send({
     jsonrpc: "2.0",
     id: 2,
@@ -184,14 +218,14 @@ async function captureSessionFrames(opts: {
       arguments: {
         model: "fake-model",
         prompt: "ignored",
-        timeout_seconds: 10,
-        claudish_flags: opts.shimArgs ?? ["--lines", "3"],
+        timeout_seconds: SESSION_FUSE_S,
+        claude_flags: (opts.claudeFlags ?? ["--lines", "3"]).join(" "),
       },
     },
   });
 
   // Wait for terminal event or timeout
-  const timeoutMs = opts.timeoutMs ?? 15_000;
+  const timeoutMs = opts.timeoutMs ?? CAPTURE_WAIT_MS;
   await Promise.race([
     done,
     new Promise<void>((r) => setTimeout(r, timeoutMs)),
@@ -206,6 +240,62 @@ async function captureSessionFrames(opts: {
   return captured;
 }
 
+/**
+ * What a red of a session test names (#1684): the events with their REASON and
+ * the server's stderr — and, when no `running` frame ever came, the shim's own
+ * proof. A lone `failed` frame has two opposite causes that the assertion text
+ * cannot tell apart: a fuse that killed a session the shim WAS serving ("Timeout
+ * after Ns") and a wrapper that never served (cmd.exe's message, which the
+ * session's frame does not carry — only the exit code).
+ */
+function describeOutcome(captured: CapturedFrames): string {
+  const events = captured.notifications.map(
+    (n) =>
+      `${n.params.meta.event}@${n.params.meta.elapsed_seconds}s ${JSON.stringify(n.params.content).slice(0, 160)}`,
+  );
+  const lines = [
+    `events=[${events.join(" | ")}]`,
+    `server stderr: ${JSON.stringify(captured.stderr.trim().slice(-300))}`,
+  ];
+  if (!captured.notifications.some((n) => n.params.meta.event === "running")) {
+    lines.push(`shim proof: ${proveShim()}`);
+  }
+  return lines.join("\n");
+}
+
+/**
+ * Print the diagnosis when — and only when — the outcome is wrong. bun ignores a
+ * custom message on `expect`, so the cause is JOURNALLED next to the red: a
+ * reader of the raw output sees what happened, not only that something did.
+ */
+function reportIfWrong(captured: CapturedFrames, ok: boolean, what: string): void {
+  if (ok) return;
+  console.log(`[wire-format] ${what} — ${describeOutcome(captured)}`);
+}
+
+/**
+ * Run the wrapper the way SessionManager does — `spawn("claudish", …)`,
+ * `shell: false`, the same PATH — and report what came back.
+ */
+function proveShim(): string {
+  const r = spawnSync("claudish", ["--lines", "1"], {
+    shell: false,
+    env: process.env,
+    encoding: "utf-8",
+    timeout: CAPTURE_WAIT_MS,
+  });
+  return [
+    `exit=${r.status ?? "none"} signal=${r.signal ?? "none"}`,
+    `stdout=${JSON.stringify((r.stdout ?? "").trim().slice(0, 120))}`,
+    `stderr=${JSON.stringify((r.stderr ?? "").trim().slice(0, 300))}`,
+    r.error ? `error=${(r.error as NodeJS.ErrnoException).code ?? ""} ${r.error.message}` : "",
+    `PATH head=${JSON.stringify((process.env.PATH ?? "").split(delimiter).slice(0, 2))}`,
+    `PATHEXT=${JSON.stringify(process.env.PATHEXT ?? "")}`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
 // ─── Tests ──────────────────────────────────────────────────────────────────
 
 // De-gated (was envDescribe "posix-path-shim"): the shim setup above now
@@ -217,7 +307,7 @@ describe("Channel notification wire format", () => {
   test(
     "emits well-formed notifications/claude/channel JSON-RPC frames",
     async () => {
-      const captured = await captureSessionFrames({ shimArgs: ["--lines", "3"] });
+      const captured = await captureSessionFrames({ claudeFlags: ["--lines", "3"] });
 
       // At least one notification should arrive (running + completed expected)
       expect(captured.notifications.length).toBeGreaterThan(0);
@@ -266,13 +356,13 @@ describe("Channel notification wire format", () => {
         );
       }
     },
-    20_000
+    TEST_BUDGET_MS
   );
 
   test(
     "SEP-1686 status mapping: 7-value event collapses to 5-value status correctly",
     async () => {
-      const captured = await captureSessionFrames({ shimArgs: ["--lines", "3"] });
+      const captured = await captureSessionFrames({ claudeFlags: ["--lines", "3"] });
       expect(captured.notifications.length).toBeGreaterThan(0);
 
       // Build (event, status) pairs and validate every observed pair against
@@ -301,13 +391,13 @@ describe("Channel notification wire format", () => {
         }
       }
     },
-    20_000
+    TEST_BUDGET_MS
   );
 
   test(
     "all notifications for one session share the same created_at timestamp",
     async () => {
-      const captured = await captureSessionFrames({ shimArgs: ["--lines", "5"] });
+      const captured = await captureSessionFrames({ claudeFlags: ["--lines", "5"] });
       expect(captured.notifications.length).toBeGreaterThan(0);
 
       // created_at is the session start time; all events from one session
@@ -321,19 +411,19 @@ describe("Channel notification wire format", () => {
       const lastUpdates = new Set(captured.notifications.map((n) => n.params.meta.last_updated_at));
       expect(lastUpdates.size).toBeGreaterThan(0);
     },
-    20_000
+    TEST_BUDGET_MS
   );
 
   test(
     "all notifications for one session share the same session_id",
     async () => {
-      const captured = await captureSessionFrames({ shimArgs: ["--lines", "5"] });
+      const captured = await captureSessionFrames({ claudeFlags: ["--lines", "5"] });
       expect(captured.notifications.length).toBeGreaterThan(0);
 
       const ids = new Set(captured.notifications.map((n) => n.params.meta.session_id));
       expect(ids.size).toBe(1);
     },
-    20_000
+    TEST_BUDGET_MS
   );
 
   test(
@@ -344,31 +434,56 @@ describe("Channel notification wire format", () => {
       // wrapper, bad quoting) still yields well-formed `failed` frames and
       // passes. fake-claudish `--lines N` exits 0, so only a SERVED shim can
       // produce this pair -- this pin is what makes the shim load-bearing.
-      const captured = await captureSessionFrames({ shimArgs: ["--lines", "2"] });
+      // On red it NAMES its cause (#1684): the same "Received: ["failed"]" is a
+      // wrapper that never served and a fuse that killed a served session.
+      const captured = await captureSessionFrames({ claudeFlags: ["--lines", "2"] });
       const events = captured.notifications.map((n) => n.params.meta.event);
+      const ok = events.includes("running") && events[events.length - 1] === "completed";
+      reportIfWrong(captured, ok, "the PATH shim did not serve the fake session");
       expect(events).toContain("running");
       expect(events[events.length - 1]).toBe("completed");
     },
-    20_000
+    TEST_BUDGET_MS
+  );
+
+  test(
+    "a served session that outlives the OLD 10 s fuse still reaches completed (#1684)",
+    async () => {
+      // The fuse was 10 s while this helper waited 15 s: a shim that served but
+      // was slow to start was killed by the session's own timeout -- one
+      // `failed` frame, never `running`. The fake sleeps 11 s: past the old
+      // fuse, well inside the capture wait. Both ends are pinned. The session
+      // must COMPLETE (the fuse outlives the wait), and no earlier than 11 s --
+      // a flag that never reached the fake completes at once and would pass
+      // for the wrong reason.
+      const captured = await captureSessionFrames({ claudeFlags: ["--sleep", "11"] });
+      const events = captured.notifications.map((n) => n.params.meta.event);
+      const ok = events[events.length - 1] === "completed";
+      reportIfWrong(captured, ok, "a served session did not reach completed");
+      expect(events[events.length - 1]).toBe("completed");
+      const last = captured.notifications[captured.notifications.length - 1];
+      expect(Number(last.params.meta.elapsed_seconds)).toBeGreaterThanOrEqual(11);
+    },
+    TEST_BUDGET_MS
   );
 
   test(
     "session lifecycle ends with a terminal event (completed/failed/cancelled)",
     async () => {
-      const captured = await captureSessionFrames({ shimArgs: ["--lines", "2"] });
+      const captured = await captureSessionFrames({ claudeFlags: ["--lines", "2"] });
       expect(captured.notifications.length).toBeGreaterThan(0);
 
       const events = captured.notifications.map((n) => n.params.meta.event);
       const lastEvent = events[events.length - 1];
       expect(["completed", "failed", "cancelled"]).toContain(lastEvent);
     },
-    20_000
+    TEST_BUDGET_MS
   );
 
   test(
     "create_session response payload contains session_id matching notifications",
     async () => {
-      const captured = await captureSessionFrames({ shimArgs: ["--lines", "3"] });
+      const captured = await captureSessionFrames({ claudeFlags: ["--lines", "3"] });
 
       const callResponse = captured.responses.find((r) => r.id === 2);
       expect(callResponse).toBeDefined();
@@ -382,7 +497,7 @@ describe("Channel notification wire format", () => {
       const notifSid = captured.notifications[0].params.meta.session_id;
       expect(parsed.session_id).toBe(notifSid);
     },
-    20_000
+    TEST_BUDGET_MS
   );
 });
 

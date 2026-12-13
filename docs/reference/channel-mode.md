@@ -121,7 +121,9 @@ Three diagnostic scripts:
 bun test --cwd . ./packages/cli/src/channel/*.test.ts
 ```
 
-71 tests across 6 files: scrollback-buffer (11), signal-watcher (12), session-manager (22), e2e-channel (15), channel-wire-format (9), trace-gate (2). The wire-format tests run without an API key by using the fake-claudish PATH shim, so they execute on every CI run.
+81 tests across 7 files — 77 pass / 0 fail / 4 skip (measured 2026-12-13, bun 1.3.13, win32): scrollback-buffer (11), signal-watcher (12), session-manager (24), e2e-channel (11 + 4 skip), channel-wire-format (10), trace-gate (2), write-json-atomic (7). The wire-format tests run without an API key by using the fake-claudish PATH shim, so they execute on every CI run.
+
+**Timing contract of the wire-format session tests (#1684)** — a session may be slow and still be SERVED: the test budget (30 s) is above the helper's capture wait (budget − 4 s), which is below the session's own fuse (`create_session.timeout_seconds`, 30 s). The fuse used to be the shortest (10 s < 15 s < 20 s), so a shim that served but was slow under load was killed by its own timeout and reported as one `failed` frame — the load-bearing pin then read the same `Received: ["failed"]` as a wrapper that never served. The flags now reach the fake (`claude_flags`, one space-separated string — `claudish_flags` was a name the server does not read), a red names its cause (events with their reason, the server's stderr, and the shim's own proof when no `running` frame came), and one pin sleeps 11 s to hold the contract by effect: it adds about 12 s to a green run.
 
 E2E tests use `--strict-mcp-config --bare --dangerously-skip-permissions` for isolation. SessionManager tests use a fake-claudish PATH shim (`channel/test-helpers/fake-claudish.ts`).
 
