@@ -19,6 +19,7 @@ import { OpenAIProviderTransport } from "./openai.js";
 import { CodexOAuth } from "../../auth/codex-oauth.js";
 import { normalizeCodexModel } from "../../adapters/codex-api-format.js";
 import { codexSessionAffinityEnabled, codexSessionId } from "./codex-session-affinity.js";
+import { codexUsageAccountDigest, recordCodexUsage } from "./codex-usage-watch.js";
 
 /**
  * `affinityId` — the per-SESSION id from `codexSessionId()`, or undefined when
@@ -65,6 +66,59 @@ const CHATGPT_API_URL = "https://chatgpt.com/backend-api/codex";
 
 export class OpenAICodexTransport extends OpenAIProviderTransport {
   /**
+   * #1667 — the bucket this transport's usage readings belong to, as a DIGEST
+   * (codex-usage-watch.ts): the account id itself never enters the watcher.
+   *
+   * A handler — and so its transport — is cached per model (proxy-server.ts),
+   * which means every request of a model SHARES this field. It is therefore
+   * written only when the credential the requests authenticate with changes
+   * (`useCredential`): the first request, a re-login under another account,
+   * the API-key fallback. Across such a change, a reading still in flight can
+   * be filed under the credential a sibling request just chose — a handful of
+   * readings, whose numbers stay true.
+   */
+  private usageAccount = codexUsageAccountDigest(null, "api-key");
+
+  private useCredential(accountId: string | undefined, credential: "oauth" | "api-key"): void {
+    const digest = codexUsageAccountDigest(accountId, credential);
+    if (digest !== this.usageAccount) this.usageAccount = digest;
+  }
+
+  /**
+   * #1667 — every upstream response of a `cx@` request hands its usage
+   * headers to the watcher. The FETCH is wrapped, not the ladder's return:
+   * that is what makes it every response — a 429 the ladder retries carries
+   * the same headers as the 200 it finally serves, and a wall is exactly when
+   * the weekly bucket is worth reading. The wrap reads headers only, before
+   * any Response is rebuilt around the body, and cannot fail the request:
+   * the watcher never throws, and neither does the read of `headers`.
+   */
+  private withUsageWatch(fetchFn: () => Promise<Response>): () => Promise<Response> {
+    return async () => {
+      const response = await fetchFn();
+      try {
+        recordCodexUsage(response.headers, this.usageAccount);
+      } catch {
+        // Never reached: the watcher fails open. Here so that "cannot fail the
+        // request" is true of this wrap by construction, not by delegation.
+      }
+      return response;
+    };
+  }
+
+  override enqueueRequest(
+    ...args: Parameters<OpenAIProviderTransport["enqueueRequest"]>
+  ): ReturnType<OpenAIProviderTransport["enqueueRequest"]> {
+    return super.enqueueRequest(this.withUsageWatch(args[0]), args[1]);
+  }
+
+  override gateRequest(
+    ...args: Parameters<OpenAIProviderTransport["gateRequest"]>
+  ): ReturnType<OpenAIProviderTransport["gateRequest"]> {
+    return super.gateRequest(this.withUsageWatch(args[0]));
+  }
+
+  /**
    * `claudeRequest` — the original Anthropic-format body, from which the
    * per-session affinity id is derived. Absent (a probe, an internal call) or
    * session-less (a raw-string `user_id`, no `user_id` at all — review
@@ -78,8 +132,15 @@ export class OpenAICodexTransport extends OpenAIProviderTransport {
         : null;
     const affinityId = derived ?? undefined;
     const oauthHeaders = await this.tryOAuthHeaders(affinityId);
-    if (oauthHeaders) return oauthHeaders;
+    if (oauthHeaders) {
+      // #1667 — the account is the one THIS request authenticates as, read
+      // off the very header that names it (buildOAuthHeaders) — never off a
+      // file read of the watcher's own.
+      this.useCredential(oauthHeaders["chatgpt-account-id"], "oauth");
+      return oauthHeaders;
+    }
     // Fall back to API key auth
+    this.useCredential(undefined, "api-key");
     return super.getHeaders();
   }
 

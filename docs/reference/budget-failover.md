@@ -1285,3 +1285,107 @@ an explicit role-only list (`CLAUDISH_FAILOVER_(OPUS|SONNET|HAIKU|FABLE)`) and i
 therefore blind to this knob by design — a cap is runtime policy, not an armed
 cascade; a Pester pin holds that (`claudish-drain.Tests.ps1`).
 
+# #1667 — the Codex weekly bucket, read on every served response (grain 1, 2026-12-12)
+
+**An observer, not a policy.** When the OpenAI **weekly** subscription bucket is
+exhausted, the Codex backend keeps answering `200` and bills the **purchased
+(permanent) credits** instead. Every `cx@` response already says so in its
+headers — the ones `claudish quota codex` parses — but the serving path read
+none of them. Reported on the hub 11–12/12: the weekly bucket at 0 % from the
+evening until its reset (~12/12 03:55Z), about **860 credits an hour** leaving
+the balance (22 486 at 19:37Z → 16 806 at 02:13Z), and nobody saw it until the
+console was read by hand.
+
+Grain 1 reads the headers, keeps the last reading per account and says so out
+loud. **It decides nothing**: no route, no refusal, no skip, no mark. What to
+do WHILE the bucket is exhausted is **grain 2 — the user's decision first, no
+code before the answer** (candidates a/b/c in the issue). There is no kill
+switch: nothing about a request changes, and the only output is what follows.
+
+## Where it reads
+
+`OpenAICodexTransport` wraps the **fetch** of every `cx@` request
+(`enqueueRequest` and `gateRequest`), so the reading is taken on **every
+upstream response**: the 200 that is served, a 429 the ladder retries, a
+liveness probe's answer. Headers only, synchronous, before any `Response` is
+rebuilt around the body; it cannot fail the request. The account a reading
+belongs to is the one the request authenticated as (its `chatgpt-account-id`).
+
+## The `/health` field
+
+```json
+"codexUsage": {
+  "accounts": [
+    { "slot": 1, "weeklyUsedPercent": 100, "weeklyResetAt": 1797047700,
+      "creditsBalance": 16806, "creditsHasCredits": true,
+      "exhausted": true, "observedAtMs": 1797041580000 }
+  ]
+}
+```
+
+- **Always present.** `"accounts": []` means *this process has served no Codex
+  response yet* — which is how a build that carries the field is told from one
+  that does not. A relay sidecar in NOMINAL mode never talks to Codex, so its
+  list stays empty: **the reading an operator wants is the hub's**.
+- One entry **per account**, in first-seen order. `slot` is a 1-based ordinal —
+  the only per-account label that ever leaves the process.
+- `weeklyUsedPercent` is `x-codex-secondary-used-percent`, the weekly bucket
+  (`primary` is the 5 h one and is not read here). `weeklyResetAt` is epoch
+  **seconds**, as the header gives it. `exhausted` means **100 % used**.
+- Numbers and booleans only — **never a token, never an account id**: the state
+  is keyed by a digest of the account id, so the id is not even held.
+- A field is **omitted while unknown, never guessed**. `observedAtMs` says how
+  old the reading is: no `cx@` response, no refresh.
+- A missing or unparsable header **changes nothing, per field** — the last
+  known value of that field stands.
+
+## The console lines (countable in `docker logs`)
+
+```text
+[CodexUsage] weekly-exhausted slot=1 weekly=100% reset=2026-12-12T03:55:00.000Z credits=16806
+[CodexUsage] credits-balance slot=1 weekly=100% reset=2026-12-12T03:55:00.000Z credits=16246
+[CodexUsage] weekly-restored slot=1 weekly=12% reset=2026-12-19T03:55:00.000Z credits=16806
+```
+
+| grep | counts |
+|---|---|
+| `grep -F '[CodexUsage] weekly-exhausted'` | the entries into exhaustion — **one line per transition** |
+| `grep -F '[CodexUsage] weekly-restored'` | the exits |
+| `grep -F '[CodexUsage] credits-balance'` | the balance **once an hour while exhausted** |
+| `grep -o 'credits=[0-9.]*'` on those | the balance over time — the burn rate is the slope |
+
+- One line **per transition**. A first reading that is already exhausted **is**
+  announced (the bucket is spent now); a first reading that is fine says
+  nothing.
+- The state is **per process**: a restart into an exhausted bucket (every
+  nightly watchdog restart) writes one `weekly-exhausted` again. Date the lines
+  with `docker logs -t`, and read a count as *transitions since start*.
+- The hourly balance **rides a served response**; it is not a timer. No `cx@`
+  response for three hours, no balance line — and nothing billed.
+- The balance line carries **neither transition token**, so a transition grep
+  counts transitions only.
+
+## Reading it after a deploy
+
+```sh
+curl -s http://<hub>:3000/health | jq .codexUsage          # from the LAN
+docker logs claudish-proxy --since 24h 2>&1 | grep -F '[CodexUsage]'   # on the hub's host
+```
+
+On a NOMINAL sidecar the field is `{"accounts": []}` and the grep is empty —
+by design; read the hub.
+
+## What is measured, and what is not
+
+- **Measured** (bun 1.3.13, this seat): the parser, the detector, the transport
+  wiring and the `/health` route — **41 pins** in three files, **8 mutants
+  killed** (detector ×3, hourly interval, per-field memory, transport wiring,
+  `/health` wiring, account privacy), each applied with its own hash and the
+  source restored byte for byte.
+- **Not measured**: the header sets the tests run on are **not a wire
+  recording**. Their names and shapes are those `claudish quota codex` parses,
+  their values those #1667 reported from the hub. The live read on the hub after
+  deploy is the first contact between this parser and the real backend's
+  headers. A value the parser cannot read shows there as an **omitted field**
+  (fail open), never as a wrong number.
+
