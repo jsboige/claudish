@@ -9,8 +9,10 @@ produced the observed relay flips, and what to build if it does again.
 
 ## The state machine being protected
 
-A relay sidecar probes its upstream hub every `HEARTBEAT_INTERVAL_MS = 10_000`
-with a `HEARTBEAT_TIMEOUT_MS = 4_000` budget (`fork/server/relay.ts:86-87`).
+A relay sidecar probes its upstream hub every `HEARTBEAT_INTERVAL_MS = 10_000` — the default;
+`CLAUDISH_RELAY_HEARTBEAT_INTERVAL_MS` raises it per seat (#1673), and the heartbeat budget's
+ceiling follows the cadence (cadence − 1 s) — with a `HEARTBEAT_TIMEOUT_MS = 4_000` budget
+(`fork/server/relay.ts:86-87`).
 `FAIL_THRESHOLD` consecutive failures (`FAIL_THRESHOLD = 3` since #1526, 2 before it;
 `markFail` in `relay.ts`) flip the
 relay NOMINAL → AUTONOMOUS. A flip therefore requires the hub's loop to be

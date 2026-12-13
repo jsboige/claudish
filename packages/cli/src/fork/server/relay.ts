@@ -204,9 +204,16 @@ export function resolveHeartbeatTimeoutMs(): number {
  *
  * The cadence is what CARRIES that bound: the timeout's ceiling is DERIVED
  * from it (interval − 1 s), so a seat that cannot raise the timeout alone
- * needs a longer interval. The price is the flip's latency — FAIL_THRESHOLD
- * ticks, ~30 s at the 10 s default, ~75 s at 25 s — and the same on the way
- * back (OK_THRESHOLD ticks before the deep probe).
+ * needs a longer interval. The price is latency on BOTH sides, and not the
+ * same on each (#1681). The flip waits FAIL_THRESHOLD failing ticks — 2-3
+ * cadences plus the heartbeat's budget: 24-34 s at the 10 s default on the
+ * 4 s budget, 74-99 s at 25 s on a 24 s budget. The return waits
+ * OK_THRESHOLD OK ticks AND the RECOVERY_COOLDOWN_MS cooldown since the
+ * flip, then the deep probe: a hub back right after the flip returns at
+ * 60-70 s at 10 s and 60-85 s at 25 s (the cooldown dominates); a hub back
+ * after the cooldown, 20-30 s (at 10 s) / 50-75 s (at 25 s) after its
+ * return. Arithmetic from the three constants; only the 10 s floor is
+ * measured (relay-internals.md, #867).
  *
  * READ ONCE AT STARTUP: the cadence is a setInterval, so a mid-process change
  * could not take effect anyway, and the timeout's ceiling is derived from the
