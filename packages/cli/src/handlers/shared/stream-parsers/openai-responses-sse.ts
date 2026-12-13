@@ -14,7 +14,7 @@
 import type { Context } from "hono";
 import { log, getLogLevel } from "../../../logger.js";
 import { wrapAnthropicError } from "../anthropic-error.js";
-import { requestNumberFor } from "../../../fork/middleware/request-logger.js";
+import { keyedRequestNumberFor, requestNumberFor } from "../../../fork/middleware/request-logger.js";
 import { overflowReportedTokens, overflowReportFloor } from "../overflow-report-floor.js";
 import { createResponseCapture } from "../response-capture.js";
 import { responsesReasoningMarkerLine, ttftMarkerLine } from "../traffic-markers.js";
@@ -173,7 +173,14 @@ export function createResponsesStreamHandler(
   // the lane: the corpus had no rows for it at all. The [resp] marker now comes
   // from the capture, at CLOSE — the one position that also fires on a hung
   // stream, where the old completion-only marker never did.
-  const cap = createResponseCapture("responses", opts.modelName, true, reqN);
+  // #1697 — the same capture feeds the usage ledger (status/provider/header
+  // latency handed once, here, where the caller knows them).
+  const cap = createResponseCapture("responses", opts.modelName, true, reqN, {
+    status: response.status,
+    ledgerReqN: keyedRequestNumberFor(c.req),
+    provider: opts.providerName,
+    headerLatencyMs: opts.headerLatencyMs,
+  });
   // #1208: what the RAW Responses wire offered as reasoning — counted HERE, where
   // the upstream events still exist. A resp-*.sse capture cannot answer it: the
   // file holds this parser's OUTPUT (Anthropic frames), which never carry a
@@ -392,6 +399,8 @@ export function createResponsesStreamHandler(
       const send = (event: string, data: any) => {
         if (!isClosed) {
           controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+          // #1697 — the usage ledger reads the frame the client just received.
+          if (event === "message_start" || event === "message_delta") cap.usageFrame(data);
         }
       };
 

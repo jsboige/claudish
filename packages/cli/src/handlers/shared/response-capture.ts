@@ -18,6 +18,13 @@ import { mkdirSync, appendFileSync } from "fs";
 import { writeFile } from "fs/promises";
 
 import { getInstanceId } from "../../instance-id.js";
+import {
+  endUpstreamAttempt,
+  usageFrameBlock,
+  usageLedgerConfigured,
+  UsageAccumulator,
+  type UsageLedgerStatus,
+} from "../../fork/usage-ledger.js";
 import { getRelayModeSnapshot } from "./relay-mode-snapshot.js";
 import { respMarkerLine } from "./traffic-markers.js";
 
@@ -69,31 +76,110 @@ export interface ResponseCapture {
   tap(chunk: Uint8Array | string): void;
   /** Record a lifecycle note (e.g. "message_stop", "synthetic-finalize", "error"). */
   note(label: string): void;
+  /**
+   * Ledger tap (#1697): hand over one EMITTED Anthropic-shaped frame. The
+   * coherent-triple rule reads `.message.usage` on `message_start` and
+   * `.usage` on `message_delta` — the object in hand, never a re-parse.
+   */
+  usageFrame(frame: unknown): void;
   /** Flush to disk + emit stdout marker. Idempotent. */
   done(extra?: Record<string, unknown>): void;
+}
+
+/** What the caller knows about the upstream response (#1697 ledger fields). */
+export interface ResponseCaptureOptions {
+  /** Upstream HTTP status — the ledger's `http`. */
+  status?: number;
+  /** Provider name — the ledger's `provider`. */
+  provider?: string;
+  /** Header latency; with the first-chunk time it yields `ttft_ms`. */
+  headerLatencyMs?: number;
+  /**
+   * The ledger's join key: the request number as `keyedRequestNumberFor`
+   * returns it (undefined when the request is not keyed). Deliberately NOT
+   * the capture's own `reqN`: that one falls back to the global counter for
+   * callers without a request object, which is fine for a file name and
+   * wrong for an attribution.
+   */
+  ledgerReqN?: number;
 }
 
 const NOOP: ResponseCapture = {
   tap() {},
   note() {},
+  usageFrame() {},
   done() {},
 };
 
 /**
+ * Derive the ledger `status` from a capture's `done()` extras — the words the
+ * parsers ALREADY hand the capture, never a threshold of the ledger's own:
+ *
+ *   `refused_local`  a policy refusal the proxy surfaces itself (`reason`);
+ *   `client_cancel`  the client left (`closed === false`);
+ *   `broken`         the attempt did not end the way the provider meant it to:
+ *                    an exception path (`stop_reason` "exception" — every
+ *                    `catch*` path carries it, measured), an in-stream error
+ *                    that was handled
+ *                    ("error-graceful", the Responses lane's "api-error"), a
+ *                    death (`reason` "error"), an end without the wire's
+ *                    terminator (openai's "unexpected", the Responses lane's
+ *                    "interrupted");
+ *   `ok`             every other closed end — the ones no marker
+ *                    distinguishes included: an unterminated end on
+ *                    gemini/ollama (their `finalize("done")` covers it) and an
+ *                    anthropic end without `message_stop`, which the parser
+ *                    repairs with a synthetic tail.
+ *
+ * First match wins: a refusal classified by the refusal layer stays a refusal
+ * whatever else the extras carry.
+ */
+function deriveEndStatus(extra?: Record<string, unknown>): {
+  status: UsageLedgerStatus;
+  stop_reason: string | null;
+  closed: boolean | null;
+} {
+  const closed = typeof extra?.closed === "boolean" ? extra.closed : null;
+  const stop = typeof extra?.stop_reason === "string" ? extra.stop_reason : null;
+  const reason = typeof extra?.reason === "string" ? extra.reason : null;
+  const path = typeof extra?.path === "string" ? extra.path : null;
+  let status: UsageLedgerStatus = "ok";
+  if (reason === "policy-refusal") status = "refused_local";
+  else if (closed === false) status = "client_cancel";
+  else if (
+    stop === "exception" ||
+    stop === "error-graceful" ||
+    reason === "error" ||
+    reason === "unexpected" ||
+    path === "interrupted" ||
+    path === "api-error"
+  )
+    status = "broken";
+  return { status, stop_reason: stop, closed };
+}
+
+/**
  * Create a response capture for one stream. `label` identifies the parser
- * (e.g. "anthropic", "openai", "native"). Returns a no-op when capture is off.
+ * (e.g. "anthropic", "openai", "native"). Returns a no-op when capture is off
+ * — unless the usage ledger is configured (#1697): the ledger works with
+ * `CLAUDISH_USAGE_LEDGER_DIR` alone, and `enabled = false` (relay nominal
+ * forward) keeps it silent by contract.
  */
 export function createResponseCapture(
   label: string,
   model: string,
   enabled = true,
-  reqN?: number
+  reqN?: number,
+  opts?: ResponseCaptureOptions
 ): ResponseCapture {
   const captureDir = process.env.CLAUDISH_CAPTURE_DIR;
   // `enabled = false` lets the relay nominal forward reuse the passthrough stream
   // without writing an orphan resp-*.sse (no matching req capture on the sidecar;
-  // the hub captures centrally).
-  if (!captureDir || !enabled) return NOOP;
+  // the hub captures centrally) — and, by the same contract, without a ledger
+  // line either (#1697 pin 5: a NOMINAL seat writes nothing).
+  const captureUsable = !!captureDir && enabled;
+  const ledgerUsable = enabled && usageLedgerConfigured();
+  if (!captureUsable && !ledgerUsable) return NOOP;
 
   const decoder = new TextDecoder();
   let sse = "";
@@ -101,17 +187,22 @@ export function createResponseCapture(
   let events = 0;
   let finished = false;
   const startedAt = Date.now();
+  let firstChunkAt: number | null = null;
+  const usage = new UsageAccumulator();
 
   // Correlate with the request counter. Callers pass the number frozen at
   // ingestion (requestNumberFor) — reading the global here instead would label
   // this capture with whichever request is current at response time, breaking
   // the req-*↔resp-* pairing under concurrency. Global stays as fallback for
-  // callers without a request object.
+  // callers without a request object — for the resp-* name only: the ledger
+  // joins on `opts.ledgerReqN` (keyedRequestNumberFor), and never guesses.
   const g = globalThis as Record<string, unknown>;
   const reqNumber = reqN ?? (g.__capN as number) ?? 0;
 
   return {
     tap(chunk: Uint8Array | string) {
+      if (firstChunkAt === null) firstChunkAt = Date.now();
+      if (!captureUsable) return;
       const text = typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
       sse += text;
       // Count SSE events (data: lines) for a quick at-a-glance summary.
@@ -122,11 +213,44 @@ export function createResponseCapture(
       }
     },
     note(noteLabel: string) {
+      if (!captureUsable) return;
       notes.push(`+${Date.now() - startedAt}ms ${noteLabel}`);
+    },
+    usageFrame(frame: unknown) {
+      if (!ledgerUsable) return;
+      const block = usageFrameBlock(frame);
+      if (block) usage.block(block);
     },
     done(extra?: Record<string, unknown>) {
       if (finished) return;
       finished = true;
+      try {
+        if (ledgerUsable) {
+          const end = deriveEndStatus(extra);
+          const snap = usage.snapshot();
+          endUpstreamAttempt(opts?.ledgerReqN, {
+            parser: label,
+            model_served: model || null,
+            provider: opts?.provider ?? null,
+            http: opts?.status ?? null,
+            status: end.status,
+            stop_reason: end.stop_reason,
+            closed: end.closed,
+            usage_in: snap.in,
+            usage_cache_read: snap.cache_read,
+            usage_cache_create: snap.cache_create,
+            usage_out: snap.out,
+            ttft_ms:
+              opts?.headerLatencyMs !== undefined && firstChunkAt !== null
+                ? Math.max(0, opts.headerLatencyMs + (firstChunkAt - startedAt))
+                : null,
+            elapsed_ms: Date.now() - startedAt,
+          });
+        }
+      } catch {
+        // the ledger must never break the capture
+      }
+      if (!captureUsable) return;
       try {
         if (!ensureCaptureDir(captureDir)) return;
         const ts = new Date().toISOString().replace(/[:.]/g, "-");
@@ -181,7 +305,40 @@ export function appendUpstreamError(entry: {
   provider: string;
   status: number;
   body: string;
+  /** #1697 — the ledger join key (`keyedRequestNumberFor`); omitted when the request is not keyed. */
+  reqN?: number;
+  /**
+   * #1697 — the `provider`/`model_served` pair a SERVED line publishes for the
+   * same attempt (the provider profile's `name`, the bare model name the resp-*
+   * capture records). The log line keeps `model`/`provider` as they always
+   * were; the ledger takes this pair, so one convention holds across its
+   * served and refused lines. Falls back to `model`/`provider`.
+   */
+  ledgerModel?: string;
+  ledgerProvider?: string;
 }): void {
+  // #1697 — a non-ok upstream refusal is a finished upstream attempt: its
+  // ledger line is `status:"upstream_error"` with the HTTP status. Written even
+  // when no capture dir is configured (the ledger has its own directory).
+  try {
+    endUpstreamAttempt(entry.reqN, {
+      parser: null,
+      model_served: entry.ledgerModel || entry.model || null,
+      provider: entry.ledgerProvider || entry.provider || null,
+      http: entry.status,
+      status: "upstream_error",
+      stop_reason: null,
+      closed: null,
+      usage_in: null,
+      usage_cache_read: null,
+      usage_cache_create: null,
+      usage_out: null,
+      ttft_ms: null,
+      elapsed_ms: null,
+    });
+  } catch {
+    // the ledger must never break the capture
+  }
   const captureDir = process.env.CLAUDISH_CAPTURE_DIR;
   if (!captureDir) return;
   try {
@@ -238,7 +395,34 @@ export function appendConnectionError(entry: {
   code: string;
   endpoint: string;
   elapsed_ms: number;
+  /** #1697 — the ledger join key (`keyedRequestNumberFor`); omitted when the request is not keyed. */
+  reqN?: number;
+  /** #1697 — same meaning as `appendUpstreamError`'s: the served-line pair. */
+  ledgerModel?: string;
+  ledgerProvider?: string;
 }): void {
+  // #1697 — the upstream attempt died with no HTTP status at all: a FINISHED
+  // attempt that served nothing, `broken` on the ledger (never a local refusal
+  // — the proxy's own answer that follows is the consequence, not the cause).
+  try {
+    endUpstreamAttempt(entry.reqN, {
+      parser: null,
+      model_served: entry.ledgerModel || entry.model || null,
+      provider: entry.ledgerProvider || entry.provider || null,
+      http: null,
+      status: "broken",
+      stop_reason: null,
+      closed: null,
+      usage_in: null,
+      usage_cache_read: null,
+      usage_cache_create: null,
+      usage_out: null,
+      ttft_ms: null,
+      elapsed_ms: Math.round(entry.elapsed_ms),
+    });
+  } catch {
+    // the ledger must never break the capture
+  }
   const captureDir = process.env.CLAUDISH_CAPTURE_DIR;
   if (!captureDir) return;
   try {

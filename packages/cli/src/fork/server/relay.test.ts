@@ -108,6 +108,13 @@ function callBodyModel(n: number): string {
 
 afterEach(() => {
   globalThis.fetch = realFetch;
+  // #1697 — `createRelayState` publishes {mode:"nominal"} into the process-wide
+  // mailbox (relay-mode-snapshot.ts). Every test here that builds a state left
+  // it behind for the NEXT FILE in the shared bun process; a ledger write in a
+  // later file was then silently suppressed. Two tests already reset it by hand
+  // ("hygiene"); this makes the file self-cleaning for all of them. Measured
+  // red: relay.test.ts + usage-ledger-parsers.test.ts ⇒ 6 fails, 0 ledger lines.
+  setRelayModeSnapshot(null);
 });
 
 /** Minimal Hono Context stub for forwardToUpstream (needs req.raw.headers + body()). */
