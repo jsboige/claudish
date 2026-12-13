@@ -18,6 +18,12 @@ TOTAL, floor/peak/band describe the stretch AFTER the last compaction only,
 the rate counts priced compactions only, the cost split stays separable, the
 CLI default is 30, and the grouping key is (machine, session).
 
+#1680 adds the model axis: a sub-agent shares the parent's `metadata.user_id`
+with another model and a much smaller prompt, and left in the stretch it set
+the floor to its own prompt. The row is the DOMINANT model's, the set-aside
+requests are counted (`minor=` / `sub=`), and a session whose every request is
+flagged keeps them all (`allsub=`) instead of printing empty.
+
 `check()` RAISES on failure: pytest imports the test functions and never runs
 `main()`, so a non-raising check left every mutant green under pytest.
 
@@ -80,20 +86,31 @@ class Corpus:
         self.dir = self._tmp.name
         self.n = 0
 
-    def request(self, hhmm, sid="aaaaaaaa", compaction=False, machine="m1"):
+    def request(self, hhmm, sid="aaaaaaaa", compaction=False, machine="m1",
+                model="claude-opus-5-5", sub=None):
         """Write a request file; returns its (pid, reqN) so a response can join it.
 
         `sid=None` writes NO `metadata.user_id`: the request carries no session
         identity at all (the `nosid` shape of #1433 follow-up 1).
+        `model` is the request's own model (#1680: a sub-agent's differs).
+        `sub` writes the `x-anthropic-billing-header:` system segment the shared
+        predicate reads: True carries `cc_is_subagent=true`, False is the header
+        WITHOUT the flag (a proven main turn), None writes no header at all
+        (unknown — never guessed as a sub-agent).
         """
         self.n += 1
         msgs = [u("hello"), A, u(INSTR)] if compaction else [u("hello")]
         body = {"messages": msgs}
         if sid is not None:
             body["metadata"] = {"user_id": json.dumps({"session_id": sid + "-0000"})}
+        if sub is not None:
+            hdr = " x-anthropic-billing-header: cc_version=2.1.330"
+            if sub:
+                hdr += ";cc_is_subagent=true"
+            body["system"] = [{"type": "text", "text": "You are a coding agent." + hdr}]
         name = f"req-1-{self.n}-{DAY}T{hhmm}-00-000Z-x.json"
         with open(os.path.join(self.dir, name), "w", encoding="utf-8") as f:
-            json.dump({"machine": machine, "model": "claude-opus-5-5", "body": body}, f)
+            json.dump({"machine": machine, "model": model, "body": body}, f)
         return self.n
 
     def response(self, n, hhmm, prompt, out=5):
@@ -532,6 +549,72 @@ def test_min_req_default_is_30():
         r29 = _cli(*base, "--min-req", "29")
         check("le même 29 -> THRASH à --min-req 29",
               _flag(r29.stdout, "aaaaaa62", "THRASH") is True, (r29.stdout + r29.stderr)[-400:])
+    finally:
+        c.close()
+
+
+def test_dominant_model_floor_ignores_a_subagent():
+    """#1680: a sub-agent shares the parent's `user_id`, not its model — nor its floor.
+
+    Measured 12/12 on myia-po-2024:CoursIA-3 (525e38bf): the census printed
+    `floor= 46 7xx` for an Opus session whose Opus-only floor was 124 9xx —
+    the sub-agent's request entered min(). Here: a compaction, ten Opus turns
+    at 125k, ONE Sonnet turn at 47k, ONE FLAGGED Opus turn at 30k. Unfiltered,
+    min() takes 30000; with the flag alone, 47000; the dominant model's floor
+    is 125000. Both filters are pinned — dropping either turns a check red.
+    """
+    c = Corpus()
+    try:
+        n = c.request("12-00", "aaaaaa81", compaction=True)
+        c.response(n, "12-00-04", 125000, 50)
+        for i in range(10):
+            hh = f"12-{10 + i}"
+            c.response(c.request(hh, "aaaaaa81"), hh + "-04", 125000)
+        n = c.request("12-40", "aaaaaa81", model="claude-sonnet-5-5")
+        c.response(n, "12-40-04", 47000)
+        n = c.request("12-45", "aaaaaa81", sub=True)
+        c.response(n, "12-45-04", 30000)
+        line = _line(c.run(min_req=1), "aaaaaa81")
+        check("floor = celui du modele dominant (125000), ni 47000 ni 30000",
+              "floor= 125000" in line, line)
+        check("peak = 125000", "peak= 125000" in line, line)
+        check("req ne compte que le modele dominant", "req=   11 " in line, line)
+        check("les requetes ecartees sont comptees", "minor=1 sub=1" in line, line)
+        check("la ligne garde son verdict de saturation", line.rstrip().endswith("SAT"), line)
+
+        # Control: a MAIN turn (header PRESENT, flag absent) on the minority
+        # model is still a minority model — the model axis does not need the flag.
+        c2 = Corpus()
+        try:
+            n = c2.request("12-00", "aaaaaa82", compaction=True)
+            c2.response(n, "12-00-04", 125000, 50)
+            n = c2.request("12-10", "aaaaaa82")
+            c2.response(n, "12-10-04", 125000)
+            n = c2.request("12-20", "aaaaaa82", model="claude-sonnet-5-5", sub=False)
+            c2.response(n, "12-20-04", 47000)
+            line = _line(c2.run(min_req=1), "aaaaaa82")
+            check("un tour principal d'un autre modele est minor=1", "minor=1" in line and " sub=" not in line, line)
+            check("et il ne pose pas le plancher", "floor= 125000" in line, line)
+        finally:
+            c2.close()
+
+        # Fallback: EVERY priced request flagged (a cron session whose traffic is
+        # all sub-agents). The flag names no sub-agent relative to anything; the
+        # row keeps them all and says `allsub=`, rather than print an empty one.
+        c3 = Corpus()
+        try:
+            n = c3.request("12-00", "aaaaaa83", compaction=True, sub=True)
+            c3.response(n, "12-00-04", 125000, 50)
+            for hh in ("12-10", "12-20"):
+                n = c3.request(hh, "aaaaaa83", sub=True)
+                c3.response(n, hh + "-04", 1000)
+            line = _line(c3.run(min_req=1), "aaaaaa83")
+            check("tout sous-agent : la ligne existe", "req=    3 " in line, line)
+            check("tout sous-agent : elle est declaree allsub=3", "allsub=3" in line, line)
+            check("tout sous-agent : plancher mesure sur la population reelle",
+                  "floor=   1000" in line, line)
+        finally:
+            c3.close()
     finally:
         c.close()
 
