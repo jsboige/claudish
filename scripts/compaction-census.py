@@ -271,6 +271,16 @@ def per_session(cdir, since, until, min_req=30, out=sys.stdout):
     anything: the row keeps them all and says `allsub=`, rather than print an
     empty session.
 
+    #1688: that filter is for the ROW. The TOTAL's two `share_of_window_*`
+    ratios divide by EVERY priced request of the window, the set-aside ones
+    included - they were paid in that window like any other, and #1683 let the
+    denominator shrink to the dominant models' traffic (34.5% -> 35.4% on a
+    hub window, a rise made by the instrument). Each row therefore sums the
+    window population BEFORE the filter (`total_all` / `total_out_all`), and
+    the TOTAL prints both denominators (`window_prompt=` / `window_output=`)
+    next to the rows' own traffic (`dominant_prompt=` / `dominant_output=`),
+    so a cycle can check the former against `--denominator` on the same corpus.
+
     floor/peak/band describe the LAST stretch ONLY — the priced requests after
     the LAST compaction, i.e. the floor that compaction actually installed and
     the next one will replace. A session whose last compaction has no priced
@@ -387,6 +397,11 @@ def per_session(cdir, since, until, min_req=30, out=sys.stdout):
         floor, peak, band = tail if tail else (None, None, None)
         total_prompt = sum(p for _t, p in priced)
         total_out = sum(e[3] for e in reqs_sorted if e[2])
+        # #1688: summed BEFORE the dominant-model filter - these two are the
+        # window's denominators, never the dominant models' traffic.
+        all_priced = [e for e in d["req"] if e[2]]
+        total_all = sum(e[1] for e in all_priced)
+        total_out_all = sum(e[3] for e in all_priced)
         rate = (len(comps) / span_h) if span_h > 0 else None
         rows.append({
             "mach": mach, "sid": sid, "n": len(reqs_sorted), "span": span_h,
@@ -395,6 +410,7 @@ def per_session(cdir, since, until, min_req=30, out=sys.stdout):
             "floor": floor, "floor_cost": floor_cost, "peak": peak, "band": band,
             "floor_share": (floor / peak) if peak else None,
             "total": total_prompt, "total_out": total_out,
+            "total_all": total_all, "total_out_all": total_out_all,
             "priced": len(priced), "unpriced": len(reqs_sorted) - len(priced),
             "comp_unpriced": sum(1 for c in d["comp"] if keep(c)) - len(comps),
             "minor": minor, "sub": sub_marked, "allsub": allsub,
@@ -415,6 +431,9 @@ def per_session(cdir, since, until, min_req=30, out=sys.stdout):
           f"req counts its priced requests only (u=unpriced, excluded), "
           f"minor=N priced requests of another model set aside, sub=M carrying cc_is_subagent=true "
           f"set aside, allsub=K kept because EVERY priced request was flagged; "
+          f"the TOTAL's share_of_window_prompt / share_of_window_output divide by every PRICED "
+          f"request of the window, minor= and sub= ones included (denominators printed as "
+          f"window_prompt= / window_output=; dominant_prompt= is the rows' own traffic); "
           f"{NOSID}#N = requests without metadata.user_id, split per machine on a "
           f">{NOSID_CHAIN_GAP_S // 60} min idle gap (a lower bound: two clients interleaving inside "
           f"one gap stay merged, so a chain never earns THRASH or SAT)", file=out)
@@ -476,8 +495,13 @@ def per_session(cdir, since, until, min_req=30, out=sys.stdout):
     tot_comp_prompt = sum(r["comp_prompt_cost"] for r in rows)
     tot_comp_out = sum(r["comp_out_cost"] for r in rows)
     tot_floor = sum(r["floor_cost"] for r in rows)
-    tot_prompt = sum(r["total"] for r in rows)
-    tot_out = sum(r["total_out"] for r in rows)
+    # #1688: the two ratios divide by EVERY priced request of the window - summed
+    # per row BEFORE the dominant-model filter (#1683 had them divide by the
+    # dominant models' traffic alone, and a set-aside request is still paid).
+    tot_prompt = sum(r["total_all"] for r in rows)
+    tot_out = sum(r["total_out_all"] for r in rows)
+    rows_prompt = sum(r["total"] for r in rows)
+    rows_out = sum(r["total_out"] for r in rows)
     unpriced_req = sum(r["unpriced"] for r in rows)
     unpriced_comp = sum(r["comp_unpriced"] for r in rows)
     extra = ""
@@ -491,6 +515,8 @@ def per_session(cdir, since, until, min_req=30, out=sys.stdout):
           f"sessions_saturated={n_sat} "
           f"paid_by_compactions={tot_comp} paid_by_compactions_prompt={tot_comp_prompt} "
           f"paid_by_compactions_output={tot_comp_out} paid_by_floors={tot_floor} "
+          f"window_prompt={tot_prompt} window_output={tot_out} "
+          f"dominant_prompt={rows_prompt} dominant_output={rows_out} "
           f"share_of_window_prompt={100.0 * (tot_comp_prompt + tot_floor) / max(1, tot_prompt):.1f}% "
           f"share_of_window_output={100.0 * tot_comp_out / max(1, tot_out):.1f}%"
           f" anonymous_chains={len(anon)} "
@@ -663,6 +689,13 @@ def self_test():
             assert "peak= 125000" in txt, txt
             assert "req=   11 minor=1 sub=1" in txt, txt
             assert "sessions_saturated=1" in txt, txt
+            # #1688: the TOTAL's denominators are the WINDOW's. The Sonnet turn
+            # (47000) and the flagged Opus turn (30000) were paid in it, so the
+            # window holds 11 x 125000 + 77000; the rows' own traffic stops at the
+            # dominant model's 11 x 125000. A sum taken after the filter prints
+            # 1375000 as the window and dies here.
+            assert "window_prompt=1452000 window_output=65 " in txt, txt
+            assert "dominant_prompt=1375000 dominant_output=55 " in txt, txt
     print("self-test OK")
 
 

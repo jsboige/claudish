@@ -24,6 +24,11 @@ the floor to its own prompt. The row is the DOMINANT model's, the set-aside
 requests are counted (`minor=` / `sub=`), and a session whose every request is
 flagged keeps them all (`allsub=`) instead of printing empty.
 
+#1688 keeps the two axes apart: the ROW is the dominant model's, the TOTAL's two
+`share_of_window_*` ratios divide by every priced request of the window. ONE
+`minor=` request turns them red on the narrower denominator, and the plain
+census (`--denominator`) totals the same window by another code path.
+
 `check()` RAISES on failure: pytest imports the test functions and never runs
 `main()`, so a non-raising check left every mutant green under pytest.
 
@@ -36,6 +41,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -615,6 +621,62 @@ def test_dominant_model_floor_ignores_a_subagent():
                   "floor=   1000" in line, line)
         finally:
             c3.close()
+    finally:
+        c.close()
+
+
+def test_total_shares_divide_by_the_whole_window():
+    """#1688: the TOTAL's two ratios divide by EVERY priced request of the window.
+
+    #1683 made the row the dominant model's, and let the TOTAL's denominators
+    shrink with it: a `minor=` request is set aside for the FLOOR, but it was
+    still paid in the window. Here: one compaction at 1000, one Opus turn at
+    400, ONE Sonnet turn at 47000 with a 900-token answer. The window is 48400
+    prompt / 955 output tokens; the dominant model's traffic alone is 1400 /
+    55. On that narrower denominator the two shares read 100.0% and 90.9% -
+    the checks below are red there; over the window they are 1400/48400 and
+    50/955.
+    """
+    c = Corpus()
+    try:
+        n = c.request("12-00", "aaaaaa91", compaction=True)
+        c.response(n, "12-00-04", 1000, 50)
+        c.response(c.request("12-10", "aaaaaa91"), "12-10-04", 400)
+        n = c.request("12-20", "aaaaaa91", model="claude-sonnet-5-5")
+        c.response(n, "12-20-04", 47000, 900)
+        txt = c.run(min_req=1)
+        total = next(ln for ln in txt.splitlines() if ln.startswith("TOTAL"))
+        check("part prompt = 1400 / 48400 = 2.9% (fenetre entiere)",
+              "share_of_window_prompt=2.9%" in total, total)
+        check("part output = 50 / 955 = 5.2%",
+              "share_of_window_output=5.2%" in total, total)
+        check("pas 100.0% (denominateur = trafic du modele dominant seul)",
+              "share_of_window_prompt=100.0%" not in total, total)
+        check("pas 90.9%", "share_of_window_output=90.9%" not in total, total)
+        check("les denominateurs de la fenetre sont imprimes",
+              "window_prompt=48400 window_output=955 " in total, total)
+        check("et le trafic propre des lignes a cote",
+              "dominant_prompt=1400 dominant_output=55 " in total, total)
+        line = _line(txt, "aaaaaa91")
+        check("la ligne reste celle du modele dominant : minor=1, total=1400",
+              "minor=1" in line and re.search(r"total=\s+1400\b", line) is not None, line)
+        legend = txt.splitlines()[0]
+        check("la legende dit par quelle population chaque part divise",
+              "divide by every PRICED request of the window" in legend, legend)
+
+        # The figure IS the whole-window one, by the OTHER instrument: the plain
+        # census totals every request of the window per served lane. Two sums,
+        # two code paths, one number.
+        buf = io.StringIO()
+        cc.census(c.dir, f"{DAY}T00-00-00", "2026-11-06T00-00-00", True, out=buf)
+        n_all = in_all = out_all = 0
+        for ln in buf.getvalue().splitlines():
+            m = re.search(r"all n=(\d+) in=(\d+) out=(\d+)", ln)
+            if m:
+                n_all, in_all, out_all = n_all + int(m[1]), in_all + int(m[2]), out_all + int(m[3])
+        check("--denominator : 3 requetes payees dans la fenetre", n_all == 3, buf.getvalue())
+        check("--denominator : prompt = window_prompt du TOTAL", in_all == 48400, buf.getvalue())
+        check("--denominator : output = window_output du TOTAL", out_all == 955, buf.getvalue())
     finally:
         c.close()
 
