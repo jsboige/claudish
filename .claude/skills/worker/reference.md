@@ -81,10 +81,16 @@ voir le skill **`worker-issues`** — cycle complémentaire à celui-ci, même m
      signal; waited_s=`), `hang-failed` (ligne terminale du drain aplatie) et
      `upstream-slow` (`streak=<n>; health=<…>` — une sonde muette sur un siège
      `relay-nominal` dont `/health` répond : relais vivant qui attend son hub,
-     **aucun redémarrage**). Ces cinq issues sortent toutes en **WARN** : une par
-     ligne, la même recette de relais ci-dessous. Une série `upstream-slow` qui
-     monte = à signaler (classe résiduelle : relais qui répond sur `/health` mais
-     dont les forwards sont bloqués) ; une issue isolée = information.
+     **aucun redémarrage**). Ces issues sortent en **WARN**, sauf
+     `upstream-answered` (`streak=<n>; verdict=<ok|degraded|hang-signal>` —
+     la sonde a répondu, l'épisode se ferme) qui sort en **INFO** : une par
+     ligne, la même recette de relais ci-dessous. Depuis #1321 (b) une série
+     `upstream-slow` n'écrit **que deux lignes** — une à son début
+     (`streak=1`), une à sa fin (`upstream-answered`, streak final) : le
+     journal se lit par épisode, `watchdog.log` garde le tick. Une série
+     `upstream-slow` qui monte = à signaler (classe résiduelle : relais qui
+     répond sur `/health` mais dont les forwards sont bloqués) ; une issue
+     isolée = information.
      Geste, dans cet ordre — deux appels, et le second nomme ce que le premier a
      imprimé :
      `$lines = & scripts/relay-journal.ps1 -Path ~/.claudish/proactive-restarts.log
