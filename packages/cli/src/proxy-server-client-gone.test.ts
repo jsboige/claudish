@@ -85,6 +85,7 @@ import { setDiagOutput } from "./logger.js";
 import { resetOpenRouterCatalogForTests } from "./providers/catalog-resolvers/openrouter.js";
 import type { ProviderTransport } from "./providers/transport/types.js";
 import { createProxyServer } from "./proxy-server.js";
+import { envDescribe } from "./test-support/env-gate.js";
 import { hangUntilAborted, installStubFetch } from "./test-support/stub-fetch.js";
 import type { ProxyServer } from "./types.js";
 
@@ -180,12 +181,21 @@ afterEach(async () => {
   // timeout, and a `finally` keeps the fetch stub from leaking into the three
   // later `catalog-network-guard` tests ("Received: null"). CI runs 1.4.0 and
   // cannot see it; a seat on 1.3.x can.
+  //
+  // #1676: on such a seat the hang POISONED the tests that followed — the
+  // `finally` below runs only once the awaited shutdown settles, so `proxy`
+  // stayed set and every LATER test paid the same 5 s hook timeout (the two
+  // #1635 twins' timeout was measured spreading four entries down the file).
+  // The proxy is detached BEFORE the await: the next test never inherits a
+  // dying proxy, and the hook timeout stays where it belongs — the test that
+  // owns the proxy.
+  const dying = proxy;
+  proxy = null;
   try {
-    if (proxy) {
-      await proxy.shutdown();
+    if (dying) {
+      await dying.shutdown();
     }
   } finally {
-    proxy = null;
     if (restoreFetch) {
       restoreFetch();
       restoreFetch = null;
@@ -1017,6 +1027,12 @@ describe("#1209 (2/2) — a stream:false client that hangs up", () => {
 
 // ---- #1635: the WAIT signal, on the real route -------------------------------
 //
+// The class below is GATED on the runtime capability #1209's header describes,
+// and the gate's condition is the process's OWN MEASUREMENT
+// (`probeClientGoneDetection()`), never a version test: a runtime whose
+// departure is invisible before the first write cannot raise the signal this
+// route reads, so the two pins below fail there BY DESIGN (#1676).
+//
 // MEASURED (review of PR #1638, hub po-2025, 10/12 04:10Z–04:50Z, glm-5.4): 45
 // dead requests — `stop=client-cancel` under 1 s, each after a queue wait —
 // and every one `stream:true`; `stream:false`: 0. #1209's signal is bound for
@@ -1047,7 +1063,24 @@ describe("#1209 (2/2) — a stream:false client that hangs up", () => {
 //  - bind the streaming FETCH to the client signal: the NEGATIVE pin above
 //    goes red (it asserts `upstreamSignal !== ac.signal` and never aborted).
 
-describe("#1635 — a client that hangs up while QUEUED behind a cap", () => {
+// #1676 — MEASURED, on this runtime, before the class below registers its
+// tests: does a client's departure surface before the first write? The
+// measured verdict (not a version test) is the gate's condition, and the
+// runtime's name is what the skip line carries.
+//
+// Measured 2026-12-12 on myia-ai-01 (bun 1.3.13, win32/x64): "undetected" —
+// the socket raises no "close", so the request signal never aborts and the
+// queued waiter is never spliced. On bun >= 1.4 the same probe answers
+// "detected" (the repo's own measurement, 26/11: 1.4.5 alpine, 1.4.3 win32).
+const CLIENT_GONE_CAPABILITY = await probeClientGoneDetection();
+const CLIENT_GONE_RUNTIME = `bun ${process.versions.bun ?? "n/a"} ${process.platform}/${process.arch}`;
+
+/** The scoped `test` `envDescribe` hands to its callback. */
+type ScopedTest = Parameters<Parameters<ReturnType<typeof envDescribe>>[0]>[0];
+
+// The twins' body, OUT of the inline arrow: the gate above is then the only
+// diff, and the body keeps the bytes it had since #1638.
+function registerClientGoneTwinTests(test: ScopedTest) {
   const encoder = new TextEncoder();
   const EP_BASE = "http://upstream-1635.test";
   const CAPPED = `${EP_BASE}/q/v1/chat/completions`;
@@ -1309,6 +1342,35 @@ describe("#1635 — a client that hangs up while QUEUED behind a cap", () => {
       60000
     );
   }
+}
+
+// The gate is LOUD by construction: the skipped tests are named, with the
+// reason and the activation condition, in the file's [ENV-GATE] manifest.
+envDescribe(
+  {
+    id: "client-gone-pre-write",
+    // "detected" = the capability is there, the class runs. An instrument error
+    // ("error:*") is NOT a licence to skip: it runs the class, so a broken
+    // probe can never hide a red.
+    active: CLIENT_GONE_CAPABILITY === "detected",
+    reason: `this runtime does not surface a client's departure before the first write — the probe answers "${CLIENT_GONE_CAPABILITY}" on ${CLIENT_GONE_RUNTIME} (@hono/node-server, the proxy's adapter): the request signal never aborts, so a waiter whose client left is never spliced out of the queue (#1676)`,
+    activation:
+      "a runtime whose departure IS visible before the first write (measured: bun >= 1.4 — 1.4.5 alpine, 1.4.3 win32) — or a product fix that splices a departed waiter without that signal",
+  },
+  `#1635 — a client that hangs up while QUEUED behind a cap [${CLIENT_GONE_RUNTIME}: the pre-write departure is ${CLIENT_GONE_CAPABILITY}]`
+)((test) => registerClientGoneTwinTests(test));
+
+// The gate itself: the two pins above are REGISTERED even when the class is
+// inactive — a top-level await must not lose them (a registration that never
+// happened would look like a green run that silently tested nothing).
+test("the gated #1635 class registers its two twins — a top-level await must not lose them (#1676)", () => {
+  const registry = (
+    globalThis as typeof globalThis & {
+      __claudishEnvGate?: Array<{ cls: { id: string }; testNames: string[] }>;
+    }
+  ).__claudishEnvGate;
+  const entry = registry?.find((e) => e.cls.id === "client-gone-pre-write");
+  expect(entry?.testNames.length).toBe(2);
 });
 
 // ---- the marked answer is a NON-STATE ---------------------------------------
