@@ -514,69 +514,85 @@ try:
     assert facts["req"]["ok"] is False and facts["req"]["error"], facts
 
     print("17. the archive route — extracted under .tmp, removed at the end of the pass")
+    # A missing dependency FAILS, it never skips (review protocol): a green
+    # file that skipped this route would still print "archive route" in its
+    # own last line.
     try:
         z = ub.seven_zip(None)
     except ub.Refused as exc:
-        print("     SKIP archive pins — no 7-Zip on this seat (%s)" % exc)
-        z = None
-    if z:
-        root = os.path.join(tmp, "archives")
-        os.makedirs(root)
-        members = sorted(os.listdir(corpus))
-        subprocess.run([z, "a", os.path.join(root, "captures-%s-p0047.7z" % DAY)] + members,
-                       cwd=corpus, check=True, stdout=subprocess.DEVNULL)
-        extract_root = os.path.join(tmp, "extract-here")
-        refused_out = os.path.join(tmp, "refused.ndjson")
+        raise AssertionError(
+            "the archive route needs 7-Zip (7z, 7zr, 7za or 7zz on PATH, or --7z): %s" % exc)
+    assert z
+    root = os.path.join(tmp, "archives")
+    os.makedirs(root)
+    members = sorted(os.listdir(corpus))
+    subprocess.run([z, "a", os.path.join(root, "captures-%s-p0047.7z" % DAY)] + members,
+                   cwd=corpus, check=True, stdout=subprocess.DEVNULL)
+    extract_root = os.path.join(tmp, "extract-here")
+    refused_out = os.path.join(tmp, "refused.ndjson")
+    rc, report, _ = run(["--day", DAY, "--archive-root", root, "--archive-tag", "p0047",
+                         "--tmp-dir", extract_root, "--out", out_path, "--workers", "0"])
+    assert rc == 0, (rc, report)
+    with open(out_path, encoding="utf-8") as f:
+        assert lines_of(f.read()) == lines, "the archive and the flat dir disagree"
+    assert os.listdir(extract_root) == [], "the extraction outlives the pass"
+    h = json.load(open(out_path + ".header.json", encoding="utf-8"))
+    assert h["counts"]["members_listed"] == 23 and h["counts"]["members_extracted"] == 23, h["counts"]
+    assert "p0047.7z (archive: 23 members" in report
+    # …and a seat without the room: refused before a byte is extracted,
+    # nothing written (the disk is the one instrument the pass cannot
+    # fake for itself, so the pin lends it a full one)
+    import types
+    real_usage = ub.shutil.disk_usage
+    ub.shutil.disk_usage = lambda _p: types.SimpleNamespace(free=0)
+    try:
         rc, report, _ = run(["--day", DAY, "--archive-root", root, "--archive-tag", "p0047",
-                             "--tmp-dir", extract_root, "--out", out_path, "--workers", "0"])
-        assert rc == 0, (rc, report)
-        with open(out_path, encoding="utf-8") as f:
-            assert lines_of(f.read()) == lines, "the archive and the flat dir disagree"
-        assert os.listdir(extract_root) == [], "the extraction outlives the pass"
-        h = json.load(open(out_path + ".header.json", encoding="utf-8"))
-        assert h["counts"]["members_listed"] == 23 and h["counts"]["members_extracted"] == 23, h["counts"]
-        assert "p0047.7z (archive: 23 members" in report
-        # …and a seat without the room: refused before a byte is extracted,
-        # nothing written (the disk is the one instrument the pass cannot
-        # fake for itself, so the pin lends it a full one)
-        import types
-        real_usage = ub.shutil.disk_usage
-        ub.shutil.disk_usage = lambda _p: types.SimpleNamespace(free=0)
-        try:
-            rc, report, _ = run(["--day", DAY, "--archive-root", root, "--archive-tag", "p0047",
-                                 "--tmp-dir", extract_root, "--out", refused_out, "--workers", "0"])
-        finally:
-            ub.shutil.disk_usage = real_usage
-        assert rc == 2 and "not enough room to extract 23 members" in report, (rc, report)
-        assert not os.path.exists(refused_out) and os.listdir(extract_root) == []
-        # a second corpus next to the first, and no tag: refused, not mixed
-        shutil.copy(os.path.join(root, "captures-%s-p0047.7z" % DAY),
-                    os.path.join(root, "captures-%s-po-2026.7z" % DAY))
-        rc, report, _ = run(["--day", DAY, "--archive-root", root, "--tmp-dir", extract_root,
-                             "--out", refused_out, "--workers", "0"])
-        assert rc == 2 and "name one with --archive-tag" in report, (rc, report)
-        assert not os.path.exists(refused_out), "a refused pass writes nothing"
-        assert os.listdir(extract_root) == [], "a refused pass leaves no extraction behind"
-        # both corpora named: the same members twice, read once
+                             "--tmp-dir", extract_root, "--out", refused_out, "--workers", "0"])
+    finally:
+        ub.shutil.disk_usage = real_usage
+    assert rc == 2 and "not enough room to extract 23 members" in report, (rc, report)
+    assert not os.path.exists(refused_out) and os.listdir(extract_root) == []
+    # a second corpus next to the first, and no tag: refused, not mixed
+    shutil.copy(os.path.join(root, "captures-%s-p0047.7z" % DAY),
+                os.path.join(root, "captures-%s-po-2026.7z" % DAY))
+    rc, report, _ = run(["--day", DAY, "--archive-root", root, "--tmp-dir", extract_root,
+                         "--out", refused_out, "--workers", "0"])
+    assert rc == 2 and "name one with --archive-tag" in report, (rc, report)
+    assert not os.path.exists(refused_out), "a refused pass writes nothing"
+    assert os.listdir(extract_root) == [], "a refused pass leaves no extraction behind"
+    # both corpora named: the same members twice, read once
+    rc, report, _ = run(["--day", DAY, "--archive-root", root, "--archive-tag", "p0047",
+                         "--archive-tag", "po-2026", "--tmp-dir", extract_root,
+                         "--out", out_path, "--workers", "0"])
+    assert rc == 0, (rc, report)
+    with open(out_path, encoding="utf-8") as f:
+        assert lines_of(f.read()) == lines
+    assert json.load(open(out_path + ".header.json", encoding="utf-8"))["counts"]["duplicate_members"] == 23
+    # `--keep-extract` leaves it for a second reader
+    rc, report, _ = run(["--day", DAY, "--archive-root", root, "--archive-tag", "p0047",
+                         "--tmp-dir", extract_root, "--out", out_path, "--workers", "0",
+                         "--keep-extract"])
+    assert rc == 0, (rc, report)
+    kept = os.listdir(extract_root)
+    assert len(kept) == 1 and kept[0].startswith("usage-backfill-%s-" % DAY), kept
+    assert len(os.listdir(os.path.join(extract_root, kept[0]))) == 23
+    shutil.rmtree(os.path.join(extract_root, kept[0]))
+    rc, report, _ = run(["--day", "2026-12-12", "--archive-root", root, "--tmp-dir", extract_root,
+                         "--out", out_path, "--workers", "0"])
+    assert rc == 2 and "no archive captures-2026-12-12" in report, (rc, report)
+    # …and a seat without 7-Zip at all: the route is REFUSED (exit 2, nothing
+    # written), never a green pass that read no archive
+    def _no_seven_zip(_arg):
+        raise ub.Refused("no 7-Zip found (7z, 7zr, 7za, 7zz): pass --7z <path to 7z>")
+    real_seven_zip = ub.seven_zip
+    ub.seven_zip = _no_seven_zip
+    try:
         rc, report, _ = run(["--day", DAY, "--archive-root", root, "--archive-tag", "p0047",
-                             "--archive-tag", "po-2026", "--tmp-dir", extract_root,
-                             "--out", out_path, "--workers", "0"])
-        assert rc == 0, (rc, report)
-        with open(out_path, encoding="utf-8") as f:
-            assert lines_of(f.read()) == lines
-        assert json.load(open(out_path + ".header.json", encoding="utf-8"))["counts"]["duplicate_members"] == 23
-        # `--keep-extract` leaves it for a second reader
-        rc, report, _ = run(["--day", DAY, "--archive-root", root, "--archive-tag", "p0047",
-                             "--tmp-dir", extract_root, "--out", out_path, "--workers", "0",
-                             "--keep-extract"])
-        assert rc == 0, (rc, report)
-        kept = os.listdir(extract_root)
-        assert len(kept) == 1 and kept[0].startswith("usage-backfill-%s-" % DAY), kept
-        assert len(os.listdir(os.path.join(extract_root, kept[0]))) == 23
-        shutil.rmtree(os.path.join(extract_root, kept[0]))
-        rc, report, _ = run(["--day", "2026-12-12", "--archive-root", root, "--tmp-dir", extract_root,
-                             "--out", out_path, "--workers", "0"])
-        assert rc == 2 and "no archive captures-2026-12-12" in report, (rc, report)
+                             "--tmp-dir", extract_root, "--out", refused_out, "--workers", "0"])
+    finally:
+        ub.seven_zip = real_seven_zip
+    assert rc == 2 and "no 7-Zip found" in report, (rc, report)
+    assert not os.path.exists(refused_out), "a refused pass writes nothing"
 
     print("18. an empty capture states nothing — counted, lined with nulls; null_counts is the pass's coverage")
     hollow = os.path.join(tmp, "hollow")

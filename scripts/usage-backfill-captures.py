@@ -624,14 +624,14 @@ def seven_zip(arg):
         if os.path.isfile(arg):
             return arg
         raise Refused("not a file: %s" % arg)
-    for name in ("7z", "7zr", "7za"):
+    for name in ("7z", "7zr", "7za", "7zz"):
         found = shutil.which(name)
         if found:
             return found
     for cand in SEVENZIP_FALLBACKS:
         if os.path.isfile(cand):
             return cand
-    raise Refused("no 7-Zip found: pass --7z <path to 7z>")
+    raise Refused("no 7-Zip found (7z, 7zr, 7za, 7zz): pass --7z <path to 7z>")
 
 
 def _run_7z(z, args):
