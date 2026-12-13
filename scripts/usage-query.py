@@ -3,9 +3,11 @@
 
 Every answer carries the COVERAGE of the window it read: the lines behind it,
 the ones that failed to read, the first and last stamp, the longest silence,
-and the machines of the fleet with no line in the window (`BLIND`, in the
-formulation of scripts/lib/blind_spot.py -- it names the unknown, never "no
-traffic").  An aggregate printed without its coverage is not publishable.
+and the machines of the fleet with no line in the window (`BLIND`: the unknown
+is named, never "no traffic" -- the rule of scripts/lib/blind_spot.py; the
+causes stated are the ledger's own, `LEDGER_BLIND_TEXT` in
+scripts/usage_store.py).  An aggregate printed without its coverage is not
+publishable.
 
   python scripts/usage-query.py top --since 2026-12-06T00 --by provider,machine_ws
   python scripts/usage-query.py series --since 2026-12-06 --by provider --bucket day

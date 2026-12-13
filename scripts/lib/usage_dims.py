@@ -6,7 +6,7 @@ questions of a line, and they are answered here, once (#116, resume comment of
 the 13/12: "`scripts/lib/usage_dims.py` est le seul endroit des normalisations"):
 
   provider_family(provider, model_served, parser)  which family SERVED it
-  payer_class(family)                              WHO PAYS for it
+  payer_class(family, provider)                    WHO PAYS for it -- by LANE
   workspace(workspace, cwd_tail, fold)             WHERE the requester sits
   role(role, model_req)                            which ROLE it was asked for
 
@@ -36,33 +36,79 @@ WORKTREE_CLASS = "(worktree)"
 NO_WORKSPACE = "(unknown)"
 
 # --- who pays -----------------------------------------------------------------
-# One class per LANE, read from the sonnet cascade the hub runs
-# (docs/deployment/fleet-state.md:49-50) and from the plan each key opens.
+# WHO PAYS is a property of the LANE the line was served on -- the provider it
+# names -- read from the plan each key opens (docs/settings-reference.md, 5.2
+# Provider Shortcuts) and from the sonnet cascade the hub runs
+# (docs/deployment/fleet-state.md:49-50).
+#
+# A family with ONE payer whatever its lane is stated by family.  A family with
+# a plan lane AND a direct lane (OpenAI, MiniMax, z.ai, Kimi) is stated by lane
+# only: no key of the line says what a direct key opens, so the class of a
+# direct lane is `unknown`, and the family without its lane states no payer.
 PAYER_BY_FAMILY = {
     # "when that role's metered plan is exhausted" (CLAUDE.md, Budget Failover)
     ANTHROPIC: "subscription",
-    # Codex subscription credits through `cx@`.  RESERVATION (#1667, CLAUDE.md):
-    # an exhausted Codex WEEKLY bucket is billed on the permanent credits.  No
-    # key of the line says which bucket paid, so the class names the lane, not
-    # the bucket -- `codexUsage` in `/health` is the only witness of that.
-    OPENAI: "subscription",
-    # GLM Coding Plan, `gc@` (README.md:328-332); 5 h window
-    # (docs/reference/subscription-consoles.md:105)
-    ZAI: "subscription",
     # "GLM (Mistral credit)" (docs/deployment/fleet-state.md:86): a budget one
     # refills (docs/reference/payg-budget-2026-10.md:115)
     MISTRAL: "prepaid",
-    # MiniMax Coding Plan, `mmc@` (README.md:328-332)
-    MINIMAX: "subscription",
-    # Kimi Coding Plan, `kc@` (README.md:328-332); 5 h and 7 d windows
-    # (docs/reference/subscription-consoles.md:139)
-    KIMI: "subscription",
     # `qwen-token-plan@deepseek-v4.1-flash-1017`, labelled "Qwen prepaid"
     # (docs/deployment/fleet-state.md:49-50)
     QWEN_TP: "prepaid",
     # `ds@deepseek-flash`, labelled "DeepSeek Flash PAYG"
     # (docs/deployment/fleet-state.md:49-50)
     DEEPSEEK_PAYG: "payg",
+}
+
+# The key is the lane AS THE LINE NAMES IT: the provider, the shortcut before
+# `@` -- its aliases and its canonical name included (docs/settings-reference.md,
+# 5.2), either case.  Each entry cites the line that names the product.
+PAYER_BY_LANE = {
+    # OpenAI.  `cx`, `codex` -> `openai-codex`, "OpenAI Codex -- Responses API"
+    # (docs/settings-reference.md:342): Codex subscription credits.  RESERVATION
+    # (#1667, CLAUDE.md): an exhausted Codex WEEKLY bucket is billed on the
+    # permanent credits.  No key of the line says which bucket paid, so the
+    # class names the lane, not the bucket -- `codexUsage` in `/health` is the
+    # only witness of that.
+    "cx": "subscription",
+    "codex": "subscription",
+    "openai-codex": "subscription",
+    # `oai` -> `openai`, "Direct OpenAI API" (docs/settings-reference.md:341),
+    # its own key (README.md:326).  `openai` is also the name of a wire.  No
+    # plan is stated for either.
+    "oai": UNKNOWN,
+    "openai": UNKNOWN,
+    # MiniMax.  `mmc` -> `minimax-coding`, "MiniMax Coding Plan"
+    # (docs/settings-reference.md:345, README.md:328); 5 h and weekly plan usage
+    # (docs/reference/subscription-consoles.md:104).
+    "mmc": "subscription",
+    "minimax-coding": "subscription",
+    # `mm`, `mmax` -> `minimax`, "MiniMax direct API"
+    # (docs/settings-reference.md:344, README.md:327).
+    "mm": UNKNOWN,
+    "mmax": UNKNOWN,
+    "minimax": UNKNOWN,
+    # z.ai.  `gc` -> `glm-coding`, "GLM Coding Plan at Z.AI"
+    # (docs/settings-reference.md:349, README.md:332); 5 h window
+    # (docs/reference/subscription-consoles.md:105).
+    "gc": "subscription",
+    "glm-coding": "subscription",
+    # `glm`, `zhipu` -> `glm`, "GLM/Zhipu direct API"
+    # (docs/settings-reference.md:348, README.md:331); `zai` -> `zai`, "Z.AI
+    # Anthropic-compatible API" (docs/settings-reference.md:350, README.md:333).
+    # Each has its own key; no plan is stated for either.
+    "glm": UNKNOWN,
+    "zhipu": UNKNOWN,
+    "zai": UNKNOWN,
+    # Kimi.  `kc` -> `kimi-coding`, "Kimi Coding Plan"
+    # (docs/settings-reference.md:347, README.md:330); 5 h and 7 d windows
+    # (docs/reference/subscription-consoles.md:139).
+    "kc": "subscription",
+    "kimi-coding": "subscription",
+    # `kimi`, `moon`, `moonshot` -> `kimi`, "Kimi/Moonshot API"
+    # (docs/settings-reference.md:346, README.md:329).
+    "kimi": UNKNOWN,
+    "moon": UNKNOWN,
+    "moonshot": UNKNOWN,
 }
 
 # --- which lane a provider name states ----------------------------------------
@@ -95,9 +141,13 @@ LANE_BY_PROVIDER = {
 # A provider that names a WIRE, not a lane: the anthropic-compatible and the
 # openai-compatible parsers serve several vendors (CLAUDE.md, Never-Hang
 # Constraints: "Z.AI, MiniMax and Kimi reject anything but user/assistant").
-# It decides only when the model name does not.
+# It decides only when the model name does not, and then by its own vendor.
+# A COMPATIBLE wire is nobody's own -- any vendor speaks it -- so it decides
+# `unknown`: an entry of the table, not a default left to the lookup, so that
+# every name of WIRE_NAMES has its decision in the table that is read.
 WIRE_NAMES = ("anthropic", "openai", "native", "openai-compatible", "anthropic-compatible")
-WIRE_DECIDES = {"anthropic": ANTHROPIC, "openai": OPENAI, "native": ANTHROPIC}
+WIRE_DECIDES = {"anthropic": ANTHROPIC, "openai": OPENAI, "native": ANTHROPIC,
+                "openai-compatible": UNKNOWN, "anthropic-compatible": UNKNOWN}
 
 # Local engines: the shortcuts of CLAUDE.md "Model Routing" (`llama@ ll@
 # ollama@ lmstudio@`) and "Local model APIs report `prompt_tokens` as the FULL
@@ -131,6 +181,13 @@ def _norm(value):
     return value.strip().lower() if isinstance(value, str) else ""
 
 
+def _lane(value):
+    """The lane a provider value names: its first segment, lower-cased -- `cx`,
+    `CX@GPT-6.2` and `cx/gpt-6.2` all name `cx`; a missing value names none.
+    """
+    return _norm(value).split("/")[0].split("@")[0]
+
+
 def provider_family(provider, model_served, parser):
     """One of Anthropic, OpenAI, z.ai, Mistral, MiniMax, Kimi, Qwen-TP,
     DeepSeek-PAYG, `local:<name>` or `unknown`.
@@ -150,7 +207,7 @@ def provider_family(provider, model_served, parser):
     5. The wire's own vendor.
     6. `unknown`.
     """
-    p = _norm(provider).split("/")[0].split("@")[0]
+    p = _lane(provider)
     m = _norm(model_served)
     if _norm(parser) == "native":
         return ANTHROPIC
@@ -170,16 +227,24 @@ def provider_family(provider, model_served, parser):
     return WIRE_DECIDES.get(p, UNKNOWN)
 
 
-def payer_class(family):
-    """`subscription`, `prepaid`, `payg`, `local` or `unknown` -- by lane.
+def payer_class(family, provider=None):
+    """`subscription`, `prepaid`, `payg`, `local` or `unknown` -- by LANE.
 
-    The class is a property of the LANE the line was served on, read from the
-    tables above; a family they do not state is `unknown`, never a default.
+    The class is a property of the LANE the line was served on: `provider` is
+    the line's provider, the shortcut before `@` as the line names it, read in
+    `PAYER_BY_LANE`.  A lane the table states is never second-guessed by its
+    family: `oai@` is `unknown` although `cx@` serves the same models on the
+    Codex subscription.  Without a stated lane, or for a lane the table does
+    not state, the family decides (`PAYER_BY_FAMILY`); a family it does not
+    state either is `unknown`, never a default.
     """
     if not isinstance(family, str) or not family:
         return UNKNOWN
     if family.startswith("local:"):
         return "local"
+    lane = _lane(provider)
+    if lane in PAYER_BY_LANE:
+        return PAYER_BY_LANE[lane]
     return PAYER_BY_FAMILY.get(family, UNKNOWN)
 
 
@@ -228,14 +293,21 @@ def _cwd_lane():
 
 
 def _main():
-    """Print the case table: the pins of scripts/tests/test_usage_store.py read it too."""
+    """Print the case table: the pins of scripts/tests/test_usage_store.py read it too.
+
+    A plan lane stands next to its direct lane(s): same family, another payer.
+    """
     cases = (
         ("cx", "gpt-6.1-terra", "openai-responses-sse"),
         ("cx", "gpt-6.2-sol", "openai-responses-sse"),
+        ("oai", "gpt-6.2-sol", "openai-responses-sse"),
         ("mmc", "MiniMax-M3.1-Flash", "openai-sse"),
+        ("mm", "MiniMax-M3.1-Flash", "openai-sse"),
         ("gc", "glm-5.4", "anthropic-sse"),
+        ("glm", "glm-5.4", "anthropic-sse"),
         ("mistral", "zai-glm-5-3", "anthropic-sse"),
         ("kc", "k3.1-pro", "anthropic-sse"),
+        ("kimi", "kimi-k2.5", "anthropic-sse"),
         ("qwen-token-plan", "deepseek-v4.1-flash-1017", "openai-sse"),
         ("ds", "deepseek-flash", "openai-sse"),
         ("anthropic", "claude-opus-5-5", "native"),
@@ -244,7 +316,7 @@ def _main():
     print("%-16s %-28s %-20s %-8s" % ("provider", "model_served", "family", "payer"))
     for provider, model, parser in cases:
         family = provider_family(provider, model, parser)
-        print("%-16s %-28s %-20s %-8s" % (provider or "-", model, family, payer_class(family)))
+        print("%-16s %-28s %-20s %-8s" % (provider or "-", model, family, payer_class(family, provider)))
     return 0
 
 

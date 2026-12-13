@@ -16,10 +16,14 @@ WHAT A PASS GUARANTEES
   previous one.  A last line without its newline is left for the next pass: a
   truncated line is never parsed, and so never counted.
 
-  Idempotent.  A line is one fact: primary key `(instance, req_n, attempt)`,
-  and the digest of the line for the lines whose key is null (a backfill range
-  without `instanceId`, #1699).  Reading a file again from zero -- rotation,
-  truncation, a copy under another root -- changes no count.
+  Idempotent.  A line is one fact, and the FIRST line met under a key is that
+  fact: a later line under the same key is ignored, whatever its bytes.  The
+  key is `(instance, req_n, attempt)`.  A null `attempt` is the fact of its
+  `(instance, req_n)` -- one request, whose attempt the line does not say.  A
+  line whose `instance` or `req_n` is null names no request to share (a
+  backfill range without `instanceId`, #1699): the digest of its bytes is its
+  key.  Reading a file again from zero -- rotation, truncation, a copy under
+  another root -- changes no count.
 
   Atomic.  Facts, aggregates, coverage, parse errors and cursors are written
   in ONE transaction.  An interrupted pass leaves no trace: no fact without
@@ -45,6 +49,12 @@ LIMITS, DECLARED
     `(worktree)` unless `--fold <leaf>=<workspace>` declared the parent
     (scripts/lib/usage_dims.py).
   * Every `*.ndjson` under a root is read: grain C names its own output file.
+  * A null `attempt` joins the null-attempt fact of its request, never a fact
+    held under a complete key: whether they are the same attempt is not in the
+    lines, and nothing is merged that the lines cannot tell apart.
+  * A file the pass cannot read (locked, vanished) is counted in
+    `files_unreadable`, not in `files_read`.  Its cursor stays where it was,
+    so the next pass reads it: a transient failure heals by itself.
   * `parse_errors` counts the lines that were written and could not be read.
     A line the writer dropped before writing (grain A: bounded queue) is not
     here to be counted.
@@ -55,6 +65,11 @@ Run:
       [--db ~/.claudish/usage.sqlite] [--json]
   python scripts/usage_store.py rebuild [--db ...]
   python scripts/usage_store.py check [--db ...]
+
+Exit: 0 the pass ran and `check` holds; 1 `check` differs from the facts, or
+the store could not be used; 2 the ask is wrong: a declared root is not a
+directory (the code argparse gives an argument it refuses) -- the other roots
+are read as asked, and the pass is not green.
 """
 import argparse
 import datetime
@@ -159,6 +174,12 @@ def _ddl():
         "CREATE TABLE IF NOT EXISTS requests (\n" + ",\n".join(fact_cols) + ")",
         'CREATE INDEX IF NOT EXISTS requests_seq ON requests("ingest_seq")',
         'CREATE INDEX IF NOT EXISTS requests_hour ON requests("ts_hour")',
+        # A null `attempt` is no licence to count one request twice: among the
+        # facts whose `attempt` is null, (instance, req_n) is unique.  A NULL
+        # never equals another in a unique index, so a line whose `instance`
+        # or `req_n` is null stays out of it: it names no request to share.
+        'CREATE UNIQUE INDEX IF NOT EXISTS requests_null_attempt ON requests("instance", "req_n")'
+        ' WHERE "attempt" IS NULL',
         "CREATE TABLE IF NOT EXISTS agg_hour (\n  k TEXT PRIMARY KEY,\n  "
         + ",\n  ".join(_AGG_DIMS) + ",\n  n INTEGER NOT NULL,\n  "
         + ",\n  ".join('"%s"' % c for c in AGG_NULL_SUMS) + ")",
@@ -391,7 +412,6 @@ def _compare(facts, derived, names):
 # --- the normalisations -------------------------------------------------------
 
 _DIMS = None
-_BLIND_TEXT = None
 
 
 def _dims():
@@ -405,21 +425,21 @@ def _dims():
     return _DIMS
 
 
-def blind_text(machine):
-    """The BLIND line of a machine, in the formulation of scripts/lib/blind_spot.py.
+# --- the BLIND line -----------------------------------------------------------
 
-    That library declares the AUTONOMOUS blind spot of the capture readers
-    (#933): the unknown is named, never read as "no traffic".  The ledger store
-    has the same duty with its own corpus, so it borrows the sentence.
-    """
-    global _BLIND_TEXT
-    if _BLIND_TEXT is None:
-        spec = importlib.util.spec_from_file_location(
-            "blind_spot", Path(__file__).resolve().parent / "lib" / "blind_spot.py")
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        _BLIND_TEXT = 'no ledger line from {machine} in this window: not "no traffic" (%s)' % mod.BLIND_TEXT
-    return _BLIND_TEXT.format(machine=machine)
+# The unknown is named, never read as "no traffic" -- the rule the capture
+# readers hold (scripts/lib/blind_spot.py, #933).  The CAUSES are the ledger's
+# own: a ledger has no outage archive to reconcile.  A machine with no line is
+# one whose root is not among the roots this store ingests, or whose proxy
+# does not write the ledger yet (grain A, #1697).
+LEDGER_BLIND_TEXT = ('no ledger line from {machine} in this window: not "no traffic"'
+                     ' (the root holding its ledger is not ingested here,'
+                     ' or its proxy does not write the ledger yet)')
+
+
+def blind_text(machine):
+    """The BLIND line of a machine: `LEDGER_BLIND_TEXT`, the machine named."""
+    return LEDGER_BLIND_TEXT.format(machine=machine)
 
 
 # --- deriving the aggregates from the facts -----------------------------------
@@ -445,7 +465,7 @@ def _update_aggregates(conn, since_seq, fold):
              n_in, c_read, c_create, n_out, ttft, elapsed) in rows:
             family = family_of(provider, model_served, parser)
             ws = workspace_of(ws_raw, cwd_tail, fold)
-            by = (hour, machine, ws, family, payer_of(family), model_served,
+            by = (hour, machine, ws, family, payer_of(family, provider), model_served,
                   role_of(role_raw, model_req), workload, subagent, status)
             a = agg.get(by)
             if a is None:
@@ -588,13 +608,17 @@ class UsageStore:
     def ingest(self, dirs=(), backfill_dirs=(), fleet=None, fold=None, hook=None):
         """One pass, ONE transaction.  Returns what the pass did.
 
+        `files_read` counts the files read to their end; `files_unreadable`
+        the files the pass could not read (locked, vanished) -- their cursor
+        is left where it was, for the next pass.
+
         `hook(stage)` is called after 'facts', 'aggregates' and 'coverage':
         the place where a pin interrupts the pass.
         """
         t0 = time.perf_counter()
-        st = {"files_seen": 0, "files_read": 0, "lines_read": 0, "facts_new": 0,
-              "dup_ignored": 0, "parse_errors": 0, "partial_pending": 0, "coerced": 0,
-              "bytes_read": 0, "missing_roots": [], "elapsed_ms": 0}
+        st = {"files_seen": 0, "files_read": 0, "files_unreadable": 0, "lines_read": 0,
+              "facts_new": 0, "dup_ignored": 0, "parse_errors": 0, "partial_pending": 0,
+              "coerced": 0, "bytes_read": 0, "missing_roots": [], "elapsed_ms": 0}
         plans, missing = _plan(dirs, SOURCES[0])
         more, missing_more = _plan(backfill_dirs, SOURCES[1])
         plans += more
@@ -619,15 +643,16 @@ class UsageStore:
                 try:
                     stat = os.stat(path)
                 except OSError:
+                    st["files_unreadable"] += 1
                     continue
                 key = os.path.normcase(os.path.abspath(path))
                 try:
                     start = self._resume_offset(key, stat)
                 except OSError:
+                    st["files_unreadable"] += 1
                     continue               # gone between the stat and the open: the next pass reads it
                 if start >= stat.st_size:
-                    continue
-                st["files_read"] += 1
+                    continue               # known to its last byte: neither read nor unreadable
                 state = {"offset": start, "tail": b""}
                 file_errors, first_hour, last_hour = [], None, None
                 try:
@@ -650,7 +675,9 @@ class UsageStore:
                     # Unreadable while being read.  What was read is kept; the
                     # cursor is NOT moved, and the next pass reads it again: a
                     # line is one fact.
+                    st["files_unreadable"] += 1
                     continue
+                st["files_read"] += 1      # read to its end: counted here, never before the open
                 offset = state["offset"]
                 if state["tail"]:
                     st["partial_pending"] += 1
@@ -851,7 +878,8 @@ def main(argv=None):
         prog="usage_store.py",
         description="Incremental store for usage-ledger/1 lines (#1698): ingest, rebuild, check.")
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
-    ingest = sub.add_parser("ingest", help="read what was appended since the previous pass")
+    ingest = sub.add_parser("ingest", help="read what was appended since the previous pass;"
+                                            " exit 2 on a root that is not a directory")
     _db_argument(ingest)
     ingest.add_argument("--dir", action="append", default=[], metavar="ROOT",
                         help="a root holding the proxy's usage-*.ndjson lines (repeatable)")
@@ -886,16 +914,18 @@ def main(argv=None):
             if args.json:
                 print(json.dumps({"pass": stats, "check": {"ok": ok, "lines": lines}}, indent=2))
             else:
-                print("ingest: files %d (read %d) | lines %d | facts +%d (already known: %d)"
+                print("ingest: files %d (read %d, unreadable %d) | lines %d | facts +%d (already known: %d)"
                       " | parse errors %d | partial lines left for the next pass %d"
                       " | values a number could not hold %d | %d ms"
-                      % (stats["files_seen"], stats["files_read"], stats["lines_read"], stats["facts_new"],
+                      % (stats["files_seen"], stats["files_read"], stats["files_unreadable"],
+                         stats["lines_read"], stats["facts_new"],
                          stats["dup_ignored"], stats["parse_errors"], stats["partial_pending"],
                          stats["coerced"], stats["elapsed_ms"]))
                 print("\n".join(lines))
             if stats["missing_roots"]:
                 print("usage_store: NOT a directory, nothing read there: %s"
                       % ", ".join(stats["missing_roots"]), file=sys.stderr)
+                return 2            # the code says it too; the check's lines above keep their say
             return 0 if ok else 1
         if args.command == "rebuild":
             store.rebuild()

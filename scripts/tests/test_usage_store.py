@@ -10,8 +10,15 @@ Fixtures are written here, never read from a live ledger.  Each pin prints
 what it measured: a threshold is read next to its value, never without it.
 The mutations the issue names are shown by test_usage_store_mutants.py, which
 runs the pins named here on a tree where one guard is broken.
+
+What the review of #1703 asked is pinned the same way: WHO PAYS per lane and
+the wire tables (pin 5), the BLIND sentence (pin 8), and three limits of
+UsageStoreLimits -- a root that is not a directory, a file the pass cannot
+read, a null key part.
 """
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -239,7 +246,7 @@ class UsageStorePins(_StoreCase):
         for (provider, model, parser), want in lanes:
             with self.subTest(provider=provider, model=model):
                 got = family(provider, model, parser)
-                self.assertEqual((got, payer(got)), want)
+                self.assertEqual((got, payer(got, provider)), want)     # the class of the LANE, never of the family alone
         # the model alone, when the line names no lane -- the reference pass's rule (#116)
         for model, want in (("gpt-6.1-terra", "OpenAI"), ("MiniMax-M3.1-Flash", "MiniMax"), ("glm-5.4", "z.ai"),
                             ("zai-glm-5-3", "Mistral"), ("k3.1-pro", "Kimi"),
@@ -258,6 +265,109 @@ class UsageStorePins(_StoreCase):
         self.assertEqual((family(None, None, None), payer(None)), ("unknown", "unknown"))
         self.assertEqual((family("ollama", "llama3.2:3", None), payer("local:llama3.2:3")),
                          ("local:llama3.2:3", "local"))
+
+    # 5b -- WHO PAYS is a property of the LANE: one row per pair, the plan and the
+    #       direct key -- the review of #1703, item 1
+    def test_pin5_payer_class_is_read_from_the_lane(self):
+        family, payer = usage_dims.provider_family, usage_dims.payer_class
+        # (the lane as the line names it, model_served, parser) -> (family, WHO PAYS)
+        pairs = (
+            # OpenAI: the Codex subscription, and the direct API -- same models, another payer
+            (("cx", "gpt-6.2-sol", "openai-responses-sse"), ("OpenAI", "subscription")),
+            (("oai", "gpt-6.2-sol", "openai-responses-sse"), ("OpenAI", "unknown")),
+            # MiniMax: the Coding Plan, and the direct API
+            (("mmc", "MiniMax-M3.1-Flash", "openai-sse"), ("MiniMax", "subscription")),
+            (("mm", "MiniMax-M3.1-Flash", "openai-sse"), ("MiniMax", "unknown")),
+            (("mmax", "MiniMax-M3.1-Flash", "openai-sse"), ("MiniMax", "unknown")),
+            # z.ai: the GLM Coding Plan, and the direct API
+            (("gc", "glm-5.4", "anthropic-sse"), ("z.ai", "subscription")),
+            (("glm", "glm-5.4", "anthropic-sse"), ("z.ai", "unknown")),
+            (("zhipu", "glm-5.4", "anthropic-sse"), ("z.ai", "unknown")),
+            # Kimi: the Coding Plan, and the direct API
+            (("kc", "k3.1-pro", "anthropic-sse"), ("Kimi", "subscription")),
+            (("kimi", "kimi-k2.5", "anthropic-sse"), ("Kimi", "unknown")),
+            (("moon", "kimi-k2.5", "anthropic-sse"), ("Kimi", "unknown")),
+            # DeepSeek: one lane, PAYG
+            (("ds", "deepseek-flash", "openai-sse"), ("DeepSeek-PAYG", "payg")),
+        )
+        for (provider, model, parser), want in pairs:
+            with self.subTest(provider=provider, model=model):
+                got = family(provider, model, parser)
+                self.assertEqual((got, payer(got, provider)), want)
+                # the same lane as the routing syntax spells it
+                self.assertEqual(payer(family(provider + "@" + model, model, parser), provider + "@" + model), want[1])
+        # the table as it stands: every key answers its own class
+        table = usage_dims.PAYER_BY_LANE
+        model_of_lane = {"cx": "gpt-6.2-sol", "codex": "gpt-6.2-sol", "openai-codex": "gpt-6.2-sol",
+                         "oai": "gpt-6.2-sol", "openai": "gpt-6.2-sol",
+                         "mmc": "MiniMax-M3.1-Flash", "minimax-coding": "MiniMax-M3.1-Flash",
+                         "mm": "MiniMax-M3.1-Flash", "mmax": "MiniMax-M3.1-Flash", "minimax": "MiniMax-M3.1-Flash",
+                         "gc": "glm-5.4", "glm-coding": "glm-5.4", "glm": "glm-5.4", "zhipu": "glm-5.4", "zai": "glm-5.4",
+                         "kc": "k3.1-pro", "kimi-coding": "k3.1-pro",
+                         "kimi": "kimi-k2.5", "moon": "kimi-k2.5", "moonshot": "kimi-k2.5"}
+        for lane, want in table.items():
+            with self.subTest(table_key=lane):
+                self.assertEqual(usage_dims._lane(lane), lane)       # a key must be the lane as _lane names it, or it never matches
+                self.assertEqual(payer(family(lane, model_of_lane[lane], "openai-sse"), lane), want)
+        self.assertEqual(
+            dict(table),
+            {"cx": "subscription", "codex": "subscription", "openai-codex": "subscription",
+             "oai": "unknown", "openai": "unknown",
+             "mmc": "subscription", "minimax-coding": "subscription",
+             "mm": "unknown", "mmax": "unknown", "minimax": "unknown",
+             "gc": "subscription", "glm-coding": "subscription",
+             "glm": "unknown", "zhipu": "unknown", "zai": "unknown",
+             "kc": "subscription", "kimi-coding": "subscription",
+             "kimi": "unknown", "moon": "unknown", "moonshot": "unknown"})
+        # no lane stated: the family decides, and a family with a plan AND a direct key states none
+        for named, want in (("Anthropic", "subscription"), ("Mistral", "prepaid"), ("Qwen-TP", "prepaid"),
+                            ("DeepSeek-PAYG", "payg"), ("OpenAI", "unknown"), ("MiniMax", "unknown"),
+                            ("z.ai", "unknown"), ("Kimi", "unknown"), ("unknown", "unknown")):
+            with self.subTest(family=named, lane=None):
+                self.assertEqual((payer(named), payer(named, None), payer(named, "")), (want, want, want))
+        # a lane the table does not state falls back to its family -- to ITS payer, never to a plan of another lane
+        self.assertEqual((payer("Mistral", "mistral"), payer("Qwen-TP", "qwen-token-plan"), payer("DeepSeek-PAYG", "deepseek")),
+                         ("prepaid", "prepaid", "payg"))
+        # the lane as a line may spell it: either case, with its model, with a legacy slash
+        self.assertEqual(payer("OpenAI", "CX"), "subscription")
+        self.assertEqual(payer("OpenAI", " cx@gpt-6.2-sol "), "subscription")
+        self.assertEqual(payer("OpenAI", "oai@gpt-6.2-sol"), "unknown")
+        self.assertEqual(payer("OpenAI", "OAI/gpt-6.2-sol"), "unknown")
+        self.assertEqual(payer("z.ai", "Moon"), "unknown")
+        # the same lanes through the store: the class the store HOLDS, one line per lane
+        held, lines = {}, []
+        for i, ((provider, model, parser), (_, payer_of_lane)) in enumerate(pairs):
+            machine = "m-" + provider
+            held[machine] = payer_of_lane
+            lines.append(line(i, machine=machine, lane=machine + ":ws-a", provider=provider, model_served=model, parser=parser))
+        self.append(ndjson(lines))
+        stats = self.store.ingest([self.root])
+        self.assertEqual((stats["facts_new"], stats["parse_errors"]), (len(pairs), 0))
+        self.assertEqual({r[0]: r[1] for r in self.store.conn.execute("SELECT machine, payer_class FROM agg_hour")}, held)
+        payload, _ = self.query("top", *WINDOW, "--by", "payer")
+        self.assertEqual([(r["dims"]["payer"], r["n"]) for r in payload["rows"]],
+                         [("unknown", 7), ("subscription", 4), ("payg", 1)])
+        self.assertEqual(payload["total"]["n"], len(pairs))
+        self.assertAlmostEqual(sum(r["share"] for r in payload["rows"]), 1.0)
+        # a store ingested before the correction holds the old class until a rebuild: the rebuild re-reads the lane
+        self.store.conn.execute("UPDATE agg_hour SET payer_class = 'subscription'")
+        self.store.rebuild()
+        self.assertEqual({r[0]: r[1] for r in self.store.conn.execute("SELECT machine, payer_class FROM agg_hour")}, held)
+
+    # 5c -- the two wire tables say the same thing: every name has its decision --
+    #       the review of #1703, item 6
+    def test_pin5_wire_names_and_decides_cannot_drift(self):
+        family = usage_dims.provider_family
+        names, decides = usage_dims.WIRE_NAMES, usage_dims.WIRE_DECIDES
+        self.assertEqual(sorted(decides), sorted(names))     # no name without a decision, no decision without a name
+        self.assertEqual(decides, {"anthropic": "Anthropic", "openai": "OpenAI", "native": "Anthropic",
+                                   "openai-compatible": "unknown", "anthropic-compatible": "unknown"})
+        # what each wire decides when the model does not: its own vendor -- and `unknown` for a wire any vendor speaks
+        self.assertEqual([family(wire, "some-model", None) for wire in names],
+                         ["Anthropic", "OpenAI", "Anthropic", "unknown", "unknown"])
+        # the model decides first; the wire only when the model is silent
+        self.assertEqual(family("anthropic-compatible", "MiniMax-M3.1-Flash", "anthropic-compatible"), "MiniMax")
+        self.assertEqual(family("openai-compatible", None, "openai-compatible"), "unknown")
 
     # 6 -- the ranking is the one asked for
     def test_pin6_top_json_ranks_exactly(self):
@@ -340,9 +450,20 @@ class UsageStorePins(_StoreCase):
         payload, text = self.query("top", *WINDOW, "--by", "machine")
         self.assertEqual(payload["coverage"]["fleet"], ["m-a", "m-b", "m-c"])
         self.assertEqual([b["machine"] for b in payload["coverage"]["blind"]], ["m-b", "m-c"])
-        self.assertIn("m-b -> BLIND -- no ledger line from m-b in this window", text)
-        self.assertIn("m-c -> BLIND", text)
+        # the ledger's OWN sentence and its own causes -- a root not ingested, a proxy not writing
+        # the ledger yet -- never the capture readers' (a ledger has no outage archive).  Pinned
+        # as printed, word for word: against `blind_text()` alone, a changed constant would move
+        # both sides together.
+        own = ('no ledger line from m-b in this window: not "no traffic"'
+               ' (the root holding its ledger is not ingested here, or its proxy does not write the ledger yet)')
+        self.assertEqual(payload["coverage"]["blind"][0]["reason"], own)
+        self.assertEqual(payload["coverage"]["blind"][1]["reason"], own.replace("from m-b in", "from m-c in"))
+        self.assertEqual(usage_store.blind_text("m-b"), own)
+        self.assertIn("    m-b -> BLIND -- " + own, text)
+        self.assertIn("    m-c -> BLIND -- " + own.replace("from m-b in", "from m-c in"), text)
         self.assertNotIn("m-a -> BLIND", text)
+        for borrowed in ("no capture from", "outage traffic", "reconciled"):
+            self.assertNotIn(borrowed, text)
         # "no traffic" is printed only to be denied
         self.assertEqual(text.count("no traffic"), text.count('not "no traffic"'))
 
@@ -388,6 +509,36 @@ class UsageStoreLimits(_StoreCase):
             fh.write(twin.encode("utf-8"))             # the same line, another file
         stats = self.store.ingest([self.root])
         self.assertEqual((stats["facts_new"], self.facts(), stats["parse_errors"]), (2, 2, 0))
+
+    def test_a_null_attempt_is_the_fact_of_its_request(self):
+        """One request whose attempt a line does not say is ONE fact, not one a line (review of #1703, item 5)."""
+        self.append(ndjson([line(7, attempt=None, **{"out": 10}), line(7, attempt=None, **{"out": 99})]))
+        stats = self.store.ingest([self.root])
+        # the first line met is the fact; the other is counted as already known
+        self.assertEqual((stats["facts_new"], stats["dup_ignored"], stats["parse_errors"]), (1, 1, 0))
+        self.assertEqual([tuple(r) for r in self.store.conn.execute(
+            'SELECT "instance", "req_n", "attempt", "out" FROM requests')], [("inst-a", 7, None, 10)])
+        with open(self.path("usage-2026-12-07.ndjson"), "wb") as fh:       # the same line under another day's file
+            fh.write(ndjson([line(7, attempt=None, **{"out": 99})]).encode("utf-8"))
+        stats = self.store.ingest([self.root])
+        self.assertEqual((stats["lines_read"], stats["facts_new"], stats["dup_ignored"]), (1, 0, 1))
+        # a line whose instance is null names NO request to share: never merged on its req_n alone
+        self.append(ndjson([line(10, instance=None, attempt=None, **{"out": 5}),
+                            line(10, instance=None, attempt=None, **{"out": 6})]))
+        stats = self.store.ingest([self.root])
+        self.assertEqual((stats["facts_new"], stats["dup_ignored"]), (2, 0))
+        # SAID LIMIT: a null attempt never joins a fact held under a complete key -- whether they
+        # are the same attempt is not in the lines, and nothing is merged that the lines cannot tell apart
+        self.append(ndjson([line(8, attempt=None), line(8, attempt=1)]))
+        stats = self.store.ingest([self.root])
+        self.assertEqual((stats["facts_new"], stats["dup_ignored"]), (2, 0))
+        # a complete key met twice is one fact, by the key itself
+        self.append(ndjson([line(9, **{"out": 5}), line(9, **{"out": 6})]))
+        stats = self.store.ingest([self.root])
+        self.assertEqual((stats["facts_new"], stats["dup_ignored"]), (1, 1))
+        self.assertEqual(self.facts(), 1 + 2 + 2 + 1)
+        ok, lines = self.store.check()
+        self.assertTrue(ok, "\n".join(lines))
 
     def test_a_replaced_file_is_read_again_without_a_double_count(self):
         self.append(ndjson(line(i) for i in range(6)))
@@ -490,6 +641,93 @@ class UsageStoreLimits(_StoreCase):
         payload, text = self.query("top", "--since", "2026-12-06T10", "--until", "2026-12-06T11", "--by", "machine")
         self.assertEqual(payload["total"]["n"], 1)
         self.assertEqual(text.count("\nBLIND"), 0)
+
+    def test_a_root_that_is_not_a_directory_fails_the_pass(self):
+        """A declared root that is not a directory is said AND fails the pass (review of #1703, item 2).
+
+        2 is the code of a wrong ask; 1 stays the check's.  The valid roots are read as asked.
+        """
+        self.append(ndjson(line(i) for i in range(3)))
+        nowhere = os.path.join(self.tmp, "no-such-root")
+        code, out, err, _ = run_cli(USAGE_STORE, "ingest", "--dir", self.root, "--dir", nowhere, "--db", self.db)
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("NOT a directory, nothing read there: " + nowhere, err)
+        # the valid root is read as asked, not skipped with the other
+        self.assertIn("ingest: files 1 (read 1, unreadable 0) | lines 3 | facts +3 (already known: 0)", out)
+        self.assertEqual(self.facts(), 3)
+        # the JSON pass says it too, and the code is the same
+        code, out, err, _ = run_cli(USAGE_STORE, "ingest", "--dir", nowhere, "--db", self.db, "--json")
+        self.assertEqual(code, 2, out + err)
+        self.assertEqual(json.loads(out)["pass"]["missing_roots"], [nowhere])
+        # a file where a root is asked is not a directory either; a backfill root is held to the same rule
+        for asked in (("--dir", self.path()), ("--backfill-dir", nowhere)):
+            with self.subTest(argument=asked):
+                code, out, err, _ = run_cli(USAGE_STORE, "ingest", *asked, "--db", self.db)
+                self.assertEqual((code, "NOT a directory, nothing read there: " + asked[1] in err), (2, True), out + err)
+        # the check keeps ITS code, and the two do not share one
+        self.store.conn.execute("UPDATE agg_hour SET n = n + 1")
+        code, out, err, _ = run_cli(USAGE_STORE, "ingest", "--dir", self.root, "--db", self.db)
+        self.assertEqual((code, "agg_hour DIFFERS" in out), (1, True), out + err)
+        # both at once: the wrong ask is the code, and the check keeps its say on stdout
+        code, out, err, _ = run_cli(USAGE_STORE, "ingest", "--dir", self.root, "--dir", nowhere, "--db", self.db)
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("agg_hour DIFFERS", out)
+        self.assertIn("NOT a directory, nothing read there: " + nowhere, err)
+        self.store.rebuild()
+
+    def test_a_file_the_pass_cannot_read_is_counted_not_read(self):
+        """A file the pass cannot read is counted as such, never as read; its cursor does not move (review of #1703, item 3).
+
+        The `open` of the store is replaced for ONE path: no real file locking -- it is not
+        portable, and none is needed.  The refusal is the one a locked file raises.
+        """
+        good, locked = self.path("usage-2026-12-06.ndjson"), self.path("usage-2026-12-07.ndjson")
+        with open(locked, "wb") as fh:                      # fresh: each file has something to read
+            fh.write(ndjson([line(500, ts="2026-12-07T10:00:00.000Z"), line(501, ts="2026-12-07T10:00:01.000Z")])
+                     .encode("utf-8"))
+        self.append(ndjson([line(0), line(1)]))
+        target = os.path.normcase(os.path.abspath(locked))
+        real_open = open
+
+        def refusing_open(path, *args, **kwargs):
+            if os.path.normcase(os.path.abspath(path)) == target:
+                raise PermissionError(13, "simulated: locked by another handle")
+            return real_open(path, *args, **kwargs)
+
+        @contextlib.contextmanager
+        def locked():
+            """While it holds, the store cannot open the locked path."""
+            usage_store.open = refusing_open                  # the name the store resolves `open` to
+            try:
+                yield
+            finally:
+                del usage_store.open
+
+        # the pass report of the returned stats
+        with locked():
+            first = self.store.ingest([self.root])
+        self.assertEqual((first["files_seen"], first["files_read"], first["files_unreadable"]), (2, 1, 1))
+        self.assertEqual((first["lines_read"], first["facts_new"], self.facts()), (2, 2, 2))
+        self.assertEqual([r[0] for r in self.store.conn.execute('SELECT "file" FROM files')],
+                         [os.path.normcase(os.path.abspath(good))])   # no cursor for the unreadable file: none was moved
+        # the handle is released: read ONCE at the next pass, and no fact is counted twice
+        second = self.store.ingest([self.root])
+        self.assertEqual((second["files_read"], second["files_unreadable"], second["lines_read"], second["facts_new"]),
+                         (1, 0, 2, 2))
+        self.assertEqual(self.facts(), 4)
+        ok, lines = self.store.check()
+        self.assertTrue(ok, "\n".join(lines))
+        # the same pass through the command, on a fresh store: its stdout summary carries the counter
+        other = self.db + "-command"
+        out, err = io.StringIO(), io.StringIO()
+        with locked(), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = usage_store.main(["ingest", "--dir", self.root, "--db", other])
+        self.assertEqual(code, 0, out.getvalue() + err.getvalue())       # said, not fatal: a transient failure heals
+        self.assertIn("ingest: files 2 (read 1, unreadable 1) | lines 2 | facts +2 (already known: 0)", out.getvalue())
+        self.assertNotIn("NOT a directory", err.getvalue())
+        code, out, err, _ = run_cli(USAGE_STORE, "ingest", "--dir", self.root, "--db", other)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("ingest: files 2 (read 1, unreadable 0) | lines 2 | facts +2 (already known: 0)", out)
 
 
 if __name__ == "__main__":
