@@ -394,10 +394,7 @@ export function isBufferedForward(body: unknown): boolean {
  * each class then takes its own bound — the buffered class measures a
  * generation, the streamed class the time to first byte.
  */
-export function effectiveForwardHeadersTimeoutMs(
-  body: unknown,
-  explicitMs?: number
-): number {
+export function effectiveForwardHeadersTimeoutMs(body: unknown, explicitMs?: number): number {
   if (explicitMs !== undefined) return explicitMs;
   return isBufferedForward(body)
     ? FORWARD_HEADERS_TIMEOUT_SYNC_MS
@@ -556,8 +553,7 @@ function relaySyncTimeoutResponse(
   timeoutMs: number
 ): Response {
   const clientModel = (body as { model?: unknown } | undefined)?.model;
-  const model =
-    typeof clientModel === "string" && clientModel.length > 0 ? clientModel : "unknown";
+  const model = typeof clientModel === "string" && clientModel.length > 0 ? clientModel : "unknown";
   const message = buildOverflowRecoveryMessage(
     relaySyncTimeoutText(elapsedMs, timeoutMs),
     0,
