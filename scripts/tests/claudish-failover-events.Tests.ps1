@@ -727,6 +727,74 @@ Describe 'Test-DockerLogsEmptySlice (an empty closed slice adjudicated through t
         $c.Reason | Should -Match 'deeper than the ladder'
     }
 
+    It '#1701: the whole log SPANS the slice and both paths see a line at-or-after the close => coherent-silent, the watermark ADVANCES to the close, the reason names the reading that settled it' {
+        # Measured on myia-ai-01, 13/12: the watermark stuck at 01/12 02:29Z,
+        # the retained log starting 30/11 07:00Z, every bounded tail read
+        # unanswered above the daemon's silent ceiling - 323 ticks of NOT
+        # MEASURED, and the drain's #1617 gate refusing every recreate.
+        $oldest = @{ Ok = $true; FirstTs = '2026-10-05T19:00:00.000000000Z'; Depth = 0; Reason = 'first line' }
+        $firstAfter = '2026-10-05T19:46:03.000000000Z'
+        $c = Test-DockerLogsEmptySlice -TailOldest $oldest -SliceProbe $null -SinceUtc $script:SliceSince -UntilUtc $script:SliceUntil -NewestTs '2026-10-05T19:50:00.000000000Z' -FirstAfterUntilTs $firstAfter
+        $c.Verdict | Should -Be 'coherent-silent'
+        $c.Depth | Should -Be 0
+        ($c.Keys -contains 'DepthProbeNeeded') | Should -Be $false
+        # the reading that settled it: the FIRST retained line at-or-after the
+        # close, not merely the newest one the tail probe happened to see
+        $c.Reason | Should -Match ([regex]::Escape('first read there: ' + $firstAfter))
+        $c.Reason | Should -Match ([regex]::Escape('its first line 2026-10-05T19:00:00.000000000Z is at-or-before --since ' + $script:SliceSince))
+        # the log does not begin after the close: no #1619 jump, no range skipped
+        ($c.Keys -contains 'RetainedStartUtc') | Should -Be $false
+        $w = Get-FailoverNextSince -InvocationOk $true -WindowStartUtc $script:SliceUntil -PreviousSinceUtc $script:SliceSince -CoherenceVerdict $c.Verdict
+        $w.SinceUtc | Should -Be $script:SliceUntil
+        $w.Reason | Should -Be 'window-start'
+    }
+
+    It '#1701: the lower bracket carries the tolerance of the slice read - a first line 2 s AFTER --since still spans the slice, 4 s does not' {
+        $near = @{ Ok = $true; FirstTs = '2026-10-05T19:30:02.000000000Z'; Depth = 0; Reason = 'first line' }
+        (Test-DockerLogsEmptySlice -TailOldest $near -SliceProbe $null -SinceUtc $script:SliceSince -UntilUtc $script:SliceUntil -NewestTs '2026-10-05T19:50:00.000000000Z' -FirstAfterUntilTs '2026-10-05T19:46:03.000000000Z').Verdict | Should -Be 'coherent-silent'
+        $far = @{ Ok = $true; FirstTs = '2026-10-05T19:30:04.000000000Z'; Depth = 0; Reason = 'first line' }
+        (Test-DockerLogsEmptySlice -TailOldest $far -SliceProbe $null -SinceUtc $script:SliceSince -UntilUtc $script:SliceUntil -NewestTs '2026-10-05T19:50:00.000000000Z' -FirstAfterUntilTs '2026-10-05T19:46:03.000000000Z').Verdict | Should -Be 'untested'
+    }
+
+    It '#1701: a slice the retained log does NOT cover (it starts INSIDE the slice) stays NOT MEASURED with both other readings present - never a hole certified as quiet' {
+        $inside = @{ Ok = $true; FirstTs = '2026-10-05T19:38:00.000000000Z'; Depth = 0; Reason = 'first line' }
+        $c = Test-DockerLogsEmptySlice -TailOldest $inside -SliceProbe $null -SinceUtc $script:SliceSince -UntilUtc $script:SliceUntil -NewestTs '2026-10-05T19:50:00.000000000Z' -FirstAfterUntilTs '2026-10-05T19:46:03.000000000Z'
+        $c.Verdict | Should -Be 'untested'
+        ($c.Keys -contains 'DepthProbeNeeded') | Should -Be $false
+        $c.Reason | Should -Match 'INSIDE the slice'
+        $w = Get-FailoverNextSince -InvocationOk $false -WindowStartUtc $script:SliceUntil -PreviousSinceUtc $script:SliceSince -CoherenceVerdict $c.Verdict
+        $w.SinceUtc | Should -Be $script:SliceSince
+    }
+
+    It '#1701: the --since path serving NOTHING at-or-after the close where the tail probe sees a line is the stale-segment signature => untested, both readings named' {
+        $oldest = @{ Ok = $true; FirstTs = '2026-10-05T19:00:00.000000000Z'; Depth = 0; Reason = 'first line' }
+        $c = Test-DockerLogsEmptySlice -TailOldest $oldest -SliceProbe $null -SinceUtc $script:SliceSince -UntilUtc $script:SliceUntil -NewestTs '2026-10-05T19:50:00.000000000Z' -FirstAfterUntilTs ''
+        $c.Verdict | Should -Be 'untested'
+        $c.Reason | Should -Match 'deeper than the ladder'
+        $c.Reason | Should -Match 'the --since path served no line at-or-after'
+    }
+
+    It '#1701: the two paths DISAGREE on the first line at-or-after the close => untested, both instants in the reason' {
+        $oldest = @{ Ok = $true; FirstTs = '2026-10-05T19:00:00.000000000Z'; Depth = 0; Reason = 'first line' }
+        $c = Test-DockerLogsEmptySlice -TailOldest $oldest -SliceProbe $null -SinceUtc $script:SliceSince -UntilUtc $script:SliceUntil -NewestTs '2026-10-05T19:50:00.000000000Z' -FirstAfterUntilTs '2026-10-05T19:40:00.000000000Z'
+        $c.Verdict | Should -Be 'untested'
+        $c.Reason | Should -Match 'the two paths disagree'
+        $c.Reason | Should -Match '2026-10-05T19:40:00\.000000000Z'
+    }
+
+    It '#1701: without the tail-1 reading no quiet is answered, and an unparseable witness is a missing one' {
+        $oldest = @{ Ok = $true; FirstTs = '2026-10-05T19:00:00.000000000Z'; Depth = 0; Reason = 'first line' }
+        foreach ($pair in @(
+                @{ N = 'no tail-1 reading'; Newest = ''; First = '2026-10-05T19:46:03.000000000Z' }
+                @{ N = 'tail-1 reading before the close'; Newest = '2026-10-05T19:20:00.000000000Z'; First = '2026-10-05T19:46:03.000000000Z' }
+                @{ N = 'an unparseable --since reading'; Newest = '2026-10-05T19:50:00.000000000Z'; First = 'not-a-date' }
+                @{ N = 'an unparseable tail-1 reading'; Newest = 'not-a-date'; First = '2026-10-05T19:46:03.000000000Z' }
+            )) {
+            $c = Test-DockerLogsEmptySlice -TailOldest $oldest -SliceProbe $null -SinceUtc $script:SliceSince -UntilUtc $script:SliceUntil -NewestTs $pair.Newest -FirstAfterUntilTs $pair.First
+            $c.Verdict | Should -Be 'untested' -Because $pair.N
+        }
+    }
+
     It 'an unparseable since, until or probe instant is untested' {
         $oldest = @{ Ok = $true; FirstTs = '2026-10-05T19:44:10.000000000Z'; Depth = 100; Reason = 'first line' }
         $slice = @{ Exited = $true; Code = 0; Lines = @(); ErrorText = '' }
@@ -1003,8 +1071,8 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
         $health = @(Get-CollectorCommands 'Get-InstanceId')
         $health.Count | Should -Be 1
         (Get-ArgumentAfter $health[0] 'TimeoutSec') | Should -Be '$healthBound.TimeoutSec'
-        # since, tail, slice, depth, whole, health, inspect.
-        @(Get-CollectorCommands 'Get-CollectorCallBound').Count | Should -Be 7
+        # since, tail, slice, depth, whole, since-at-until, health, inspect.
+        @(Get-CollectorCommands 'Get-CollectorCallBound').Count | Should -Be 8
         # #1454: the depth probes (one per rung, one for the whole retained
         # log) are bounded the same way — a wedged docker CLI is killed at a
         # bound derived from what is left, never read as an answer.
@@ -1017,6 +1085,47 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
             $probeBounds += $arg
         }
         @($probeBounds | Sort-Object -Unique).Count | Should -Be 2
+        # #1701: the upper-bracket probe of the depth-0 adjudication is one
+        # call, bounded the same way - and it is asked for the CLOSE.
+        $brackets = @(Get-CollectorCommands 'Get-DockerLogsFirstLineSince')
+        $brackets.Count | Should -Be 1
+        (Get-ArgumentAfter $brackets[0] 'TimeoutSec') | Should -Be '$sinceAtUntilBound.TimeoutSec'
+        (Get-ArgumentAfter $brackets[0] 'SinceUtc') | Should -Be '$untilUtc'
+    }
+
+    It '#1701: the depth-0 adjudication takes BOTH readings of the upper bracket - the tail-1 instant and the --since path first line at-or-after the close (red if one is dropped)' {
+        $c = @(Get-CollectorCommands 'Test-DockerLogsEmptySlice' | Where-Object { $_.Extent.Text.Contains('-NewestTs') })
+        $c.Count | Should -Be 1
+        (Get-ArgumentAfter $c[0] 'FirstAfterUntilTs') | Should -Be '$firstAfterTs'
+        # The tail-1 instant is read from the probe that SAW it, before any
+        # rung overwrites the verdict.
+        $kept = @(Get-CollectorCommands 'Test-DockerLogsSinceCoherence')
+        $kept.Count | Should -Be 1
+        $reads = @($script:CollectorAst.FindAll({ param($x)
+                    $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                    $x.Left.Extent.Text -eq '$newestTs' -and $x.Extent.Text.Contains('NewestTs')
+                }, $true))
+        $reads.Count | Should -Be 1
+        $reads[0].Extent.StartOffset | Should -BeGreaterThan $kept[0].Extent.StartOffset
+        $reads[0].Extent.StartOffset | Should -BeLessThan $c[0].Extent.StartOffset
+    }
+
+    It '#1617: the state is read as UTF-8 BY NAME at its two sites - the collector and the drain each read what the collector writes (red if -Encoding UTF8 goes)' {
+        $read = @(Get-CollectorCommands 'Get-Content' | Where-Object { $_.Extent.Text.Contains('$StatePath') })
+        $read.Count | Should -Be 1
+        $read[0].Extent.Text | Should -Match '-Encoding UTF8'
+        # The module's docker read: docker writes UTF-8, 5.1 reads ANSI when
+        # no encoding is named.
+        $moduleText = [System.IO.File]::ReadAllText((Join-Path $script:ScriptsRoot 'lib\claudish-engine.psm1'))
+        $eventsFn = $moduleText.IndexOf('function Invoke-DockerEventsBounded')
+        $probeFn = $moduleText.IndexOf('function Invoke-DockerProbeBounded')
+        $eventsFn | Should -BeGreaterThan 0
+        $probeFn | Should -BeGreaterThan $eventsFn
+        $body = $moduleText.Substring($eventsFn, $probeFn - $eventsFn)
+        ([regex]::Matches($body, 'Get-Content -LiteralPath \$(outFile|errFile)[^\r\n]*-Encoding UTF8')).Count | Should -Be 2
+        ([regex]::Matches($body, 'Get-Content -LiteralPath \$(outFile|errFile)(?![^\r\n]*-Encoding)')).Count | Should -Be 0
+        $drainText = [System.IO.File]::ReadAllText((Join-Path $script:ScriptsRoot 'claudish-drain.ps1'))
+        $drainText | Should -Match 'Get-Content -LiteralPath \$path -Raw -Encoding UTF8 -ErrorAction Stop\r?\n\s+if \(-not \[string\]::IsNullOrWhiteSpace\(\$raw\)\) \{ \$state = \$raw \| ConvertFrom-Json \}'
     }
 
     It '#1454: the ORDER of a rung is pinned — the tail-path slice read runs BEFORE the depth probe of the same depth' {
@@ -1267,6 +1376,12 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
             #                    takes ~4 s to exit: a SLOW read that still
             #                    fits its bound (#1605 - neither instant, nor a
             #                    kill)
+            #   since_at_until_out.txt / since_at_until_hang.flag /
+            #                    since_at_until_argv.txt   the upper-bracket
+            #                    probe `logs <c> --since <until> --timestamps`
+            #                    (#1701); no file = prints NOTHING, exit 0: the
+            #                    silent answer of a --since path serving
+            #                    another segment
             #   tail_out.txt / tail_err.txt / tail_exit.txt   the `--tail 1` probe
             #   slice_out.txt / slice_err.txt / slice_exit.txt / slice_hang.flag
             #                    the tail-path slice read `--tail K --since S
@@ -1301,10 +1416,16 @@ exit /b 0
 :logs
 if "%3"=="--tail" goto :tail
 if "%3"=="--timestamps" goto :whole
+if not "%5"=="--until" goto :sinceatuntil
 if exist "%FE_SHIM_DIR%\argv.txt" >>"%FE_SHIM_DIR%\argv.txt" echo %*
 if exist "%FE_SHIM_DIR%\since_out.txt" type "%FE_SHIM_DIR%\since_out.txt"
 if exist "%FE_SHIM_DIR%\since_hang.flag" ping -n 9 127.0.0.1 >nul 2>&1
 if exist "%FE_SHIM_DIR%\since_slow.flag" ping -n 5 127.0.0.1 >nul 2>&1
+exit /b 0
+:sinceatuntil
+if exist "%FE_SHIM_DIR%\since_at_until_argv.txt" >>"%FE_SHIM_DIR%\since_at_until_argv.txt" echo %*
+if exist "%FE_SHIM_DIR%\since_at_until_hang.flag" ping -n 9 127.0.0.1 >nul 2>&1
+if exist "%FE_SHIM_DIR%\since_at_until_out.txt" type "%FE_SHIM_DIR%\since_at_until_out.txt"
 exit /b 0
 :tail
 if "%5"=="--since" goto :slice
@@ -1385,7 +1506,7 @@ exit /b 0
                 return [PSCustomObject]@{ Since = $since; StateText = $state }
             }
 
-            function Start-FeCollector([string]$Tag, [int]$BudgetSec = 0, [string]$HealthUrl = 'http://127.0.0.1:1/health', [int]$DockerTimeoutSec = 0, [int]$IoPriority = -99) {
+            function Start-FeCollector([string]$Tag, [int]$BudgetSec = 0, [string]$HealthUrl = 'http://127.0.0.1:1/health', [int]$DockerTimeoutSec = 0, [int]$IoPriority = -99, [int]$StateMaxBytes = 0) {
                 $out = Join-Path $script:FeScratch ('fe-{0}.out.log' -f $Tag)
                 $err = Join-Path $script:FeScratch ('fe-{0}.err.log' -f $Tag)
                 [void]$script:FeLaunched.Add($out)
@@ -1402,6 +1523,7 @@ exit /b 0
                 # -99 = "not passed": 0 (VeryLow) and -1 (the kill switch) are
                 # real values of the collector's parameter (#1619 a).
                 if ($IoPriority -ne -99) { $a += @('-IoPriority', "$IoPriority") }
+                if ($StateMaxBytes -gt 0) { $a += @('-StateMaxBytes', "$StateMaxBytes") }
                 $argLine = (@($a | ForEach-Object { '"' + $_ + '"' })) -join ' '
                 $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -WindowStyle Hidden `
                     -WorkingDirectory $script:ScriptsRoot -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
@@ -2233,10 +2355,143 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
             $st.Last.Coherence | Should -Be 'untested'
             $st.Last.TailDepth | Should -Be 0
             $st.Last.CoherenceReason | Should -Match 'deeper than the ladder'
+            # #1701: the tail-1 probe sees a newer line (one minute ago) and
+            # the --since path answers nothing at-or-after the close - the
+            # stale-segment signature. Held, and the reason says which
+            # reading is missing.
+            $st.Last.CoherenceReason | Should -Match 'the --since path served no line at-or-after'
             # #1619 b: a held tick never jumps, and names no skipped range
             $st.Last.WatermarkReason | Should -Be 'held-not-measured'
             $st.Last.SkippedFromUtc | Should -Be ''
             $st.Last.SkippedToUtc | Should -Be ''
+        }
+
+        It '#1701: BRACKETED - the retained log starts before the open and the --since path serves a line at-or-after the close => MEASURED, the watermark advances to the close, the reading named on its own line' {
+            # Measured on myia-ai-01, 13/12: watermark of 01/12 02:29Z, retained
+            # log of 30/11 07:00Z, no bounded tail read answered above the
+            # daemon's silent ceiling - 323 ticks of NOT MEASURED, every
+            # recreate refused by the #1617 gate. The same tick, both ends read.
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $now = Initialize-FeBacklogFixture -BacklogMinutes 90 -SliceLines @()
+            # every rung starts after the close, the retained log begins
+            # before the open...
+            Write-FeShimLines 'depth_out.txt' @((Get-FeStamp ($now.AddMinutes(-59))) + ' [Request] pid=1 reqN=1 model=x')
+            Write-FeShimLines 'whole_out.txt' @((Get-FeStamp ($now.AddMinutes(-100))) + ' [claudish] proxy listening')
+            # ...and the --since path, asked from the close, serves its first
+            # line fifteen minutes later
+            $firstAfter = Get-FeStamp ($now.AddMinutes(-45))
+            Write-FeShimLines 'since_at_until_out.txt' @($firstAfter + ' [Request] pid=1 reqN=2 model=x')
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'since_at_until_argv.txt'), '')
+
+            $run = Start-FeCollector -Tag 'bracketed'
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            $out | Should -Match '\[failover-events\] ok since=.* coherence=coherent-silent'
+            $out | Should -Not -Match 'NOT MEASURED'
+            # asked exactly once, for the CLOSE of the slice
+            $argv = @((Read-FeShared (Join-Path $script:FeShimDir 'since_at_until_argv.txt')) -split "`r?`n" | Where-Object { $_ })
+            $argv.Count | Should -Be 1
+            $untilText = $now.AddMinutes(-60).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
+            $argv[0] | Should -Be ('logs claudish-proxy --since ' + $untilText + ' --timestamps')
+            # the line names the reading that settled it: the first retained
+            # line at-or-after the close (not the newest line), beside the
+            # two readings it was checked against
+            $out | Should -Match ('first-at-or-after-until=' + [regex]::Escape($firstAfter) + ' newest=' + [regex]::Escape((Get-FeStamp ($now.AddMinutes(-1)))) + ' - quiet slice measured at depth 0')
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $true
+            $st.Last.Coherence | Should -Be 'coherent-silent'
+            $st.Last.TailDepth | Should -Be 0
+            $st.Last.CoherenceReason | Should -Match ([regex]::Escape('first read there: ' + $firstAfter))
+            $st.WatermarkReason | Should -Be 'window-start'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $untilText)
+            # #1619 b: nothing was skipped - the slice was READ, not jumped over
+            $st.Last.SkippedFromUtc | Should -Be ''
+            $st.Last.SkippedToUtc | Should -Be ''
+        }
+
+        It '#1701: NOT COVERED - the retained log starts INSIDE the slice => still NOT MEASURED with both other readings present: never a silent hole' {
+            $now = Initialize-FeBacklogFixture -BacklogMinutes 90 -SliceLines @()
+            Write-FeShimLines 'depth_out.txt' @((Get-FeStamp ($now.AddMinutes(-59))) + ' [Request] pid=1 reqN=1 model=x')
+            # the log begins 75 min ago: after the open (90 min), before the
+            # close (60 min) - the open of the slice was never in this log
+            Write-FeShimLines 'whole_out.txt' @((Get-FeStamp ($now.AddMinutes(-75))) + ' [claudish] proxy listening')
+            Write-FeShimLines 'since_at_until_out.txt' @((Get-FeStamp ($now.AddMinutes(-45))) + ' [Request] pid=1 reqN=2 model=x')
+
+            $run = Start-FeCollector -Tag 'not-covered'
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 1
+            $out = Read-FeShared $run.Out
+            $out | Should -Match 'NOT MEASURED'
+            $out | Should -Not -Match 'quiet slice measured at depth 0'
+            $st = Read-FeState
+            $st.WatermarkReason | Should -Be 'held-not-measured'
+            $st.Last.CoherenceReason | Should -Match 'INSIDE the slice'
+        }
+
+        It '#1617: a ring entry written as UTF-8 is read back UNCHANGED - the state no longer doubles on every tick (5.1 read it as ANSI: 301 bytes to 5 239 506 in 16 cycles, po-2028)' {
+            # The collector is launched as powershell.exe -File, so this runs
+            # under Windows PowerShell 5.1 on both legs of the suite.
+            $utf8 = New-Object System.Text.UTF8Encoding($false)
+            $fx = Initialize-FeFixture -Mode 'ok'
+            $ring = '2026-12-12T05:58:06.528000000Z|[Failover] WALK sonnet one-shot (HTTP 429 on nominal claude-sonnet-5-5) ' + [string][char]0x2192 + ' glm-coding'
+            $stateJson = '{"SinceUtc":"' + $fx.Since + '","Seen":["' + $ring + '"],"InstanceId":"","History":[]}'
+            [System.IO.File]::WriteAllText((Join-Path $script:FeHome 'failover-events-state.json'), $stateJson, $utf8)
+
+            $run = Start-FeCollector -Tag 'utf8-state'
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $text = [System.IO.File]::ReadAllText((Join-Path $script:FeHome 'failover-events-state.json'), $utf8)
+            # the old entry is carried by the ring, character for character...
+            $text.Contains($ring) | Should -Be $true
+            # ...and nowhere its cp1252 reading of the arrow's three UTF-8
+            # bytes (a-circumflex, dagger, quotation single): the doubling
+            $text.Contains(([string][char]0x00E2 + [string][char]0x2020 + [string][char]0x2019)) | Should -Be $false
+            (Get-Item (Join-Path $script:FeHome 'failover-events-state.json')).Length | Should -BeLessThan 20000
+        }
+
+        It '#1617: a state ABOVE the cap is not parsed - the top-level watermark is salvaged from its head and the tick runs on it, never on a lookback over the backlog' {
+            $utf8 = New-Object System.Text.UTF8Encoding($false)
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $now = Initialize-FeBacklogFixture -BacklogMinutes 90 -SliceLines @()
+            $sinceText = $now.AddMinutes(-90).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
+            # the shape the collector writes: Last, History, then the
+            # top-level watermark right before WatermarkReason, then the
+            # ring. The last tick's own open is a slice EARLIER than the
+            # watermark, so a salvage that took the first "SinceUtc" in the
+            # file would land one slice too early - and skip one.
+            $olderText = $now.AddMinutes(-120).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
+            $pad = ('x' * 4000)
+            $stateJson = '{"Last": {"AtUtc": "' + $sinceText + '", "SinceUtc": "' + $olderText + '"}, "History": [{"AtUtc": "' + $sinceText + '", "Note": "' + $pad + '"}], "SinceUtc": "' + $sinceText + '", "WatermarkReason": "held-not-measured", "SliceMinutes": 30, "Seen": ["' + $pad + '"], "InstanceId": ""}'
+            [System.IO.File]::WriteAllText((Join-Path $script:FeHome 'failover-events-state.json'), $stateJson, $utf8)
+
+            $run = Start-FeCollector -Tag 'state-cap' -StateMaxBytes 2048
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $out = Read-FeShared $run.Out
+            $out | Should -Match ('\[failover-events\] WARN state is \d+ bytes, above the 2048-byte cap: watermark salvaged \(' + [regex]::Escape($sinceText) + '\), ring and history dropped')
+            $out | Should -Match ('step docker-logs-since t=\d+\.\ds timeout=\d+s slice=30m since=' + [regex]::Escape($sinceText) + '\(watermark\)')
+            $st = Read-FeState
+            $st.Last.SinceSource | Should -Be 'watermark'
+            # the shim answers nothing at depth 0, so the tick is held - on
+            # the SAME watermark, which the rewritten (small) state carries
+            $st.WatermarkReason | Should -Be 'held-not-measured'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $sinceText)
+        }
+
+        It '#1617: a state above the cap whose head carries no top-level watermark is read as ABSENT, and says so' {
+            $utf8 = New-Object System.Text.UTF8Encoding($false)
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $now = Initialize-FeBacklogFixture -BacklogMinutes 90 -SliceLines @()
+            $pad = ('x' * 4000)
+            $stateJson = '{"Last": {"AtUtc": "2026-12-12T05:58:06.528Z"}, "History": [{"Note": "' + $pad + '"}]}'
+            [System.IO.File]::WriteAllText((Join-Path $script:FeHome 'failover-events-state.json'), $stateJson, $utf8)
+
+            $run = Start-FeCollector -Tag 'state-cap-absent' -StateMaxBytes 2048
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $out = Read-FeShared $run.Out
+            $out | Should -Match '\[failover-events\] WARN state is \d+ bytes, above the 2048-byte cap, and its head carries no top-level watermark: read as absent \(one lookback window\)'
+            $st = Read-FeState
+            $st.Last.SinceSource | Should -Be 'lookback'
         }
 
         It '#1454: a WEDGED depth probe is not a measurement — killed at its bound, the tick ends inside its budget, NOT MEASURED, watermark held' {

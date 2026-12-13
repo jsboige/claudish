@@ -2596,10 +2596,15 @@ function Invoke-DockerEventsBounded {
         if (-not $exited) { try { $p.Kill() } catch {} }
 
         $lines = @()
-        try { $lines = @(Get-Content -LiteralPath $outFile -ErrorAction SilentlyContinue) } catch { $lines = @() }
+        # UTF-8 BY NAME (#1617, measured po-2028, 13/12). docker writes the
+        # container's log as UTF-8; under Windows PowerShell 5.1 Get-Content
+        # decodes as the ANSI code page when no encoding is named, so a
+        # non-ASCII character of a [Failover] marker (an arrow) reached the
+        # journal as mojibake. pwsh 7 defaults to UTF-8: no change there.
+        try { $lines = @(Get-Content -LiteralPath $outFile -Encoding UTF8 -ErrorAction SilentlyContinue) } catch { $lines = @() }
         $errText = ''
         try {
-            $raw = Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue
+            $raw = Get-Content -LiteralPath $errFile -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
             if ($null -ne $raw) { $errText = [string]$raw }
         } catch { $errText = '' }
 
@@ -2742,6 +2747,87 @@ function Get-DockerTailOldestLine {
     catch {
         # docker never launched: absent from PATH, or the CLI cannot start.
         return @{ Ok = $false; FirstTs = ''; Depth = $Depth; Reason = ('docker not launchable: ' + $_.Exception.Message); ElapsedMs = [int]$clock.Elapsed.TotalMilliseconds; Code = $null }
+    }
+    finally {
+        if ($null -ne $p) {
+            try {
+                if (-not $p.HasExited) { $p.Kill() }
+                $null = $p.WaitForExit(5000)
+            } catch { }
+        }
+        foreach ($f in @($outFile, $errFile)) { try { [System.IO.File]::Delete($f) } catch { } }
+    }
+    return $result
+}
+
+function Get-DockerLogsFirstLineSince {
+    <#
+    .SYNOPSIS
+        The FIRST line `docker logs --since <SinceUtc>` serves - read at
+        O(1): first line, then the CLI is killed. I/O, bounded by -TimeoutSec.
+    .DESCRIPTION
+        The second reading of the UPPER bracket in the depth-0 adjudication
+        of the failover-events collector (#1701, Test-DockerLogsEmptySlice):
+        asked from the close of the slice, it names the first retained line
+        at-or-after --until - "the reading that settled it" in the verdict.
+
+        Why a second reading when the tail-1 probe already sees a newer
+        line: the SLICE read went through this same `--since` path. A path
+        that serves nothing where the tail path sees a line is serving
+        another segment, and its empty slice is not a silence - so the
+        bracket is closed only when both paths agree.
+
+        Same process discipline and the same answer shapes as
+        Get-DockerTailOldestLine: docker streams a `--since` dump
+        chronologically, so the first line the CLI emits is the oldest the
+        filter admits; the CLI is killed right after it. The answer is the
+        stamped line, never the exit. A call that exits without a stamped
+        line, or finds none before its bound, gave no answer: Ok = $false
+        and Reason says which of the two - an empty answer is never read as
+        "no line exists", it is one witness missing.
+
+        Read-only: one `docker logs` CLI and nothing else.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Container,
+        [Parameter(Mandatory = $true)][string]$SinceUtc,
+        [int]$TimeoutSec = 20
+    )
+    $outFile = [System.IO.Path]::GetTempFileName()
+    $errFile = [System.IO.Path]::GetTempFileName()
+    $result = @{ Ok = $false; FirstTs = ''; SinceUtc = $SinceUtc; Reason = 'not run'; ElapsedMs = 0; Code = $null }
+    $p = $null
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        $dArgs = @('logs', $Container, '--since', $SinceUtc, '--timestamps')
+        $p = Start-Process -FilePath 'docker' -ArgumentList $dArgs -NoNewWindow -PassThru `
+            -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        $null = $p.Handle
+        $first = $null
+        while ($null -eq $first -and -not $p.HasExited -and $clock.Elapsed.TotalSeconds -lt $TimeoutSec) {
+            $first = Get-FirstStampedDockerLine -Paths @($outFile, $errFile)
+            if ($null -eq $first) { Start-Sleep -Milliseconds 50 }
+        }
+        # The CLI may have exited between the last poll and here: one final
+        # read, so a fast answer is never reported as "no line".
+        if ($null -eq $first) { $first = Get-FirstStampedDockerLine -Paths @($outFile, $errFile) }
+        $result.ElapsedMs = [int]$clock.Elapsed.TotalMilliseconds
+        if ($null -ne $first) {
+            $result.Ok = $true
+            $result.FirstTs = $first
+            $result.Reason = 'first line'
+        } elseif ($p.HasExited) {
+            $code = -1
+            try { $code = $p.ExitCode } catch { $code = -1 }
+            $result.Code = $code
+            $result.Reason = ('no stamped line in the answer (docker exit {0})' -f $code)
+        } else {
+            $result.Reason = ('no stamped line before the {0}s bound' -f $TimeoutSec)
+        }
+    }
+    catch {
+        # docker never launched: absent from PATH, or the CLI cannot start.
+        return @{ Ok = $false; FirstTs = ''; SinceUtc = $SinceUtc; Reason = ('docker not launchable: ' + $_.Exception.Message); ElapsedMs = [int]$clock.Elapsed.TotalMilliseconds; Code = $null }
     }
     finally {
         if ($null -ne $p) {
@@ -4260,6 +4346,11 @@ function Test-DockerLogsSinceCoherence {
         return @{
             Verdict          = 'untested'
             DepthProbeNeeded = $true
+            # #1701: the UPPER BRACKET of the depth-0 adjudication, read here
+            # from the tail path (the path that never lies): a line exists
+            # at-or-after the close. Test-DockerLogsEmptySlice takes it as
+            # one of its two witnesses.
+            NewestTs         = $tailParsed.Ts
             Reason           = ('newest container line {0} is at-or-after --until {1} and the --since window holds no line in [{2}, {3}) — a quiet slice and a stale segment read the same here, a tail-depth read decides' -f $tailParsed.Ts, $UntilUtc, $SinceUtc, $UntilUtc)
         }
     }
@@ -4335,7 +4426,13 @@ function Test-DockerLogsEmptySlice {
         $SliceProbe,   # the RAW Invoke-DockerEventsBounded result of `logs --tail <K> --since S --until U --timestamps`, or $null at depth 0
         [Parameter(Mandatory = $true)][string]$SinceUtc,
         [Parameter(Mandatory = $true)][string]$UntilUtc,
-        [int]$ToleranceSec = 3
+        [int]$ToleranceSec = 3,
+        # #1701, depth 0 only - the two readings of the UPPER bracket, each
+        # a docker timestamp ('' = not read):
+        #   NewestTs          the tail-1 probe's newest line (Test-DockerLogsSinceCoherence carries it): the tail path, the one that never lies;
+        #   FirstAfterUntilTs the first line `logs --since <UntilUtc>` serves (Get-DockerLogsFirstLineSince): the same path as the slice read.
+        [string]$NewestTs = '',
+        [string]$FirstAfterUntilTs = ''
     )
 
     # Depth 0 = the whole retained log; anything else is a rung. `[int]$null`
@@ -4388,10 +4485,60 @@ function Test-DockerLogsEmptySlice {
         }
     }
     if ($isWhole) {
+        # #1701: A SLICE INSIDE A LOG THAT SPANS IT IS A MEASURED SILENCE.
         # The whole retained log reaches back at-or-before the close and no
-        # rung of the ladder covered it: the slice is inside the log, deeper
-        # than the ladder reads. Not a quiet answer.
-        return @{ Verdict = 'untested'; Depth = 0; Reason = ('the retained log starts at {0}, at-or-before --until {1}, and no tail depth reached the slice — deeper than the ladder, not measured' -f $oldestTs, $UntilUtc) }
+        # rung of the ladder covered the slice (measured on ai-01, 10/12 and
+        # 13/12: above a silent tail ceiling of the `local` driver every
+        # bounded read answers nothing, so the ladder ends at depth 0).
+        # Refusing to answer here held the watermark FOREVER - 323 ticks of
+        # NOT MEASURED on ai-01 by 13/12, the drain's #1617 gate refusing
+        # every recreate - and the hold kept LOSING the range it protected.
+        # The slice is BRACKETED, and then quiet, when both ends are read:
+        #   - the LOWER end: the log's first line is at-or-before --since
+        #     (the whole-log probe, tail path; ToleranceSec of slack for the
+        #     call skew, as for the slice read);
+        #   - the UPPER end, read TWICE, on the two paths: the tail-1 probe
+        #     sees a newest line at-or-after --until, AND the --since path,
+        #     asked from --until, serves a first line at-or-after it. The
+        #     second reading is the point: the slice read went through that
+        #     same path, so a path that answers nothing where the tail path
+        #     sees a line is serving another segment, and its empty slice is
+        #     not a silence.
+        # Anything else stays 'untested', the same loud hold as before, and
+        # the reason names what is missing: a reading absent, the two paths
+        # disagreeing (the stale-segment signature), or the log starting
+        # INSIDE the slice - not covered, never a hole certified as quiet.
+        # RetainedStartUtc is not carried here: the log does not begin after
+        # the close, so the #1619 jump has nothing to move to.
+        $newestDt = $null
+        if (-not [string]::IsNullOrWhiteSpace($NewestTs)) {
+            try { $newestDt = [datetime]::Parse($NewestTs, $inv, $styles) } catch { $newestDt = $null }
+        }
+        $firstAfterDt = $null
+        if (-not [string]::IsNullOrWhiteSpace($FirstAfterUntilTs)) {
+            try { $firstAfterDt = [datetime]::Parse($FirstAfterUntilTs, $inv, $styles) } catch { $firstAfterDt = $null }
+        }
+        $missing = @()
+        if ($oldestDt -gt $sinceDt.AddSeconds([Math]::Abs($ToleranceSec))) {
+            $missing += ('the log starts at {0}, INSIDE the slice (after --since {1}): not covered' -f $oldestTs, $SinceUtc)
+        }
+        if ($null -eq $newestDt) {
+            $missing += 'the tail-1 reading of the newest line is missing or not parseable'
+        } elseif ($newestDt -lt $untilDt) {
+            $missing += ('the newest container line {0} is before --until {1}' -f $NewestTs, $UntilUtc)
+        }
+        if ($null -eq $firstAfterDt) {
+            $missing += ('the --since path served no line at-or-after --until {0}' -f $UntilUtc)
+        } elseif ($firstAfterDt -lt $untilDt) {
+            $missing += ('the --since path serves {0} first at-or-after --until, before the close: the two paths disagree, the stale-segment signature' -f $FirstAfterUntilTs)
+        }
+        if ($missing.Count -eq 0) {
+            return @{ Verdict = 'coherent-silent'; Depth = 0; Reason = ('the retained log spans the slice: its first line {0} is at-or-before --since {1}, and a line exists at-or-after --until {2} (first read there: {3}; newest container line: {4}); no tail depth reached the slice - a quiet slice' -f $oldestTs, $SinceUtc, $UntilUtc, $FirstAfterUntilTs, $NewestTs) }
+        }
+        # The whole retained log reaches back at-or-before the close and no
+        # rung of the ladder covered it: without both brackets the slice is
+        # deeper than the ladder reads. Not a quiet answer.
+        return @{ Verdict = 'untested'; Depth = 0; Reason = ('the retained log starts at {0}, at-or-before --until {1}, and no tail depth reached the slice — deeper than the ladder, not measured ({2})' -f $oldestTs, $UntilUtc, ($missing -join '; ')) }
     }
 
     # Covered at this depth: the slice read itself decides.
@@ -4801,6 +4948,7 @@ Export-ModuleMember -Function @(
     'Test-DockerLogsSinceCoherence'
     'Test-DockerLogsEmptySlice'
     'Get-DockerTailOldestLine'
+    'Get-DockerLogsFirstLineSince'
     'Get-ClaudishServingBase'
     'Resolve-ClaudishProbeUrl'
     'Get-ClaudishProbeCandidates'

@@ -190,6 +190,12 @@ param(
     [int]$HistoryCap = 96,
     [int]$SeenCap = 200,
 
+    # #1617: a state file above this many bytes is not parsed. The watermark
+    # is salvaged from the head of the file, the ring and the history are
+    # dropped. A healthy state is tens of KB; the runaway measured on po-2028,
+    # 13/12 was 1 306 140 861 bytes and every read of it cost the tick.
+    [int]$StateMaxBytes = 4194304,
+
     # The I/O priority the collector raises ITS OWN process to at start,
     # #1619 a: 0 VeryLow, 1 Low, 2 Normal (the default), 3 High (refused for
     # a process without the privilege: a WARN, and the tick runs on). -1
@@ -310,9 +316,54 @@ $LogPath   = Join-Path $ClaudishHome 'failover-events.log'
 $StatePath = Join-Path $ClaudishHome 'failover-events-state.json'
 
 function Read-CollectorState {
+    # Returns the state object, or $null. A note for the trace is left in
+    # $script:StateReadNote and emitted at SCRIPT level: this function's
+    # output is assigned, so a line written here would be captured into
+    # $state instead of reaching stdout.
+    $script:StateReadNote = ''
     if (-not (Test-Path -LiteralPath $StatePath)) { return $null }
+    $bytes = 0
+    try { $bytes = (Get-Item -LiteralPath $StatePath -ErrorAction Stop).Length } catch { $bytes = 0 }
+    if ($bytes -gt $StateMaxBytes) {
+        # #1617: A STATE ABOVE THE CAP IS NOT PARSED. ConvertFrom-Json on the
+        # runaway measured on po-2028, 13/12 (1.3 GB) spent the whole tick and
+        # grew with every pass. The top-level watermark is the one fact worth
+        # keeping: it is written right before WatermarkReason
+        # (Add-Member order below), so it is read from the head of the file
+        # by pattern, without parsing anything. The ring and the history are
+        # dropped: the boundary lines of the next window may be written twice.
+        $salvaged = ''
+        try {
+            $want = [int][Math]::Min(8388608, $bytes)
+            $head = New-Object byte[] $want
+            $n = 0
+            $fs = [System.IO.File]::OpenRead($StatePath)
+            try {
+                while ($n -lt $want) {
+                    $r = $fs.Read($head, $n, $want - $n)
+                    if ($r -le 0) { break }
+                    $n += $r
+                }
+            } finally { $fs.Dispose() }
+            $text = [System.Text.Encoding]::UTF8.GetString($head, 0, $n)
+            $m = [regex]::Match($text, '"SinceUtc"\s*:\s*"([^"]+)"\s*,\s*"WatermarkReason"')
+            if ($m.Success) { $salvaged = $m.Groups[1].Value }
+        } catch { $salvaged = '' }
+        if ([string]::IsNullOrWhiteSpace($salvaged)) {
+            $script:StateReadNote = ('[failover-events] WARN state is {0} bytes, above the {1}-byte cap, and its head carries no top-level watermark: read as absent (one lookback window)' -f $bytes, $StateMaxBytes)
+            return $null
+        }
+        $script:StateReadNote = ('[failover-events] WARN state is {0} bytes, above the {1}-byte cap: watermark salvaged ({2}), ring and history dropped' -f $bytes, $StateMaxBytes, $salvaged)
+        return [PSCustomObject]@{ SinceUtc = $salvaged; SliceMinutes = $null; History = @(); Seen = @() }
+    }
     try {
-        $raw = Get-Content -LiteralPath $StatePath -Raw -ErrorAction Stop
+        # UTF-8 BY NAME. Write-CollectorState writes UTF-8 without a BOM;
+        # under Windows PowerShell 5.1 Get-Content decodes as the ANSI code
+        # page when no encoding is named, and every non-ASCII character of a
+        # ring entry came back as several - re-encoded on write, so the state
+        # DOUBLED on every tick (#1617: 301 bytes to 5 239 506 in 16 cycles,
+        # reproduced po-2028, 13/12). pwsh 7 defaults to UTF-8.
+        $raw = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 -ErrorAction Stop
         if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
         return ($raw | ConvertFrom-Json)
     } catch {
@@ -355,6 +406,7 @@ function Get-InstanceId {
 
 $tickStart = (Get-Date).ToUniversalTime()
 $state = Read-CollectorState
+if (-not [string]::IsNullOrWhiteSpace($script:StateReadNote)) { Write-Output $script:StateReadNote }
 
 # THE SLICE THIS TICK ASKS FOR (#1605). Carried in the state, because a read
 # killed at its bound must shrink the NEXT window and nothing else can pass
@@ -510,6 +562,10 @@ $pool = @($pool | Where-Object { $_ })
 # (Test-DockerLogsEmptySlice). Every verdict here is pure logic; every call
 # is bounded from the tick's budget.
 $coherence = @{ Verdict = 'untested'; Reason = 'not run' }
+# #1701: the newest line the tail-1 probe saw - the tail path's half of the
+# upper bracket the depth-0 adjudication needs. Kept apart because every
+# rung of the ladder overwrites $coherence with its own verdict.
+$newestTs = ''
 # The depth whose reads produced the verdict: -1 = the ladder was not
 # consulted, 0 = the whole retained log, K = that rung.
 $tailDepth = -1
@@ -519,6 +575,7 @@ if ($res.Ok) {
         Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s window-lines={1}' -f $tailBound.TimeoutSec, $pool.Count))
         $tailProbe = Invoke-DockerEventsBounded -DockerArgs @('logs', $Container, '--tail', '1', '--timestamps') -TimeoutSec $tailBound.TimeoutSec
         $coherence = Test-DockerLogsSinceCoherence -TailProbe $tailProbe -WindowLines $pool -SinceUtc $sinceUtc -UntilUtc $untilUtc
+        try { if ($coherence.ContainsKey('NewestTs')) { $newestTs = [string]$coherence['NewestTs'] } } catch { $newestTs = '' }
     } else {
         $budgetExhausted = $true
         Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail' -ElapsedSec (Get-CollectorElapsedSec) -Detail 'skipped: budget exhausted')
@@ -567,14 +624,33 @@ if ($coherence['DepthProbeNeeded']) {
     if ($coherence['DepthProbeNeeded']) {
         # No rung reaches back to the close. The whole retained log says
         # which: its oldest line after the close = nothing at-or-before it
-        # exists, a quiet slice; at-or-before it = the slice sits deeper
+        # exists, a quiet slice (#1619); at-or-before it = the slice sits
+        # inside the log, and the #1701 bracket decides: both ends read,
+        # a quiet slice; one missing or the two paths disagreeing, deeper
         # than the ladder reads, NOT MEASURED (held, and the record says so).
         $tailDepth = 0
         $wholeBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
         if ($wholeBound.Run) {
             Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-depth' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s depth=0 (whole retained log)' -f $wholeBound.TimeoutSec))
             $tailOldest = Get-DockerTailOldestLine -Container $Container -Depth 0 -TimeoutSec $wholeBound.TimeoutSec
-            $coherence = Test-DockerLogsEmptySlice -TailOldest $tailOldest -SliceProbe $null -SinceUtc $sinceUtc -UntilUtc $untilUtc
+            # #1701: THE UPPER BRACKET, READ A SECOND TIME, ON THE OTHER PATH.
+            # The slice read went through `--since`; asked from the close,
+            # the same path must serve a first line at-or-after it where the
+            # tail-1 probe saw a newer line. A path that answers nothing there
+            # is serving another segment, and its empty slice is not a
+            # silence - one witness missing, the tick is held.
+            $firstAfterUntil = $null
+            $sinceAtUntilBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
+            if ($sinceAtUntilBound.Run) {
+                Write-Output (Format-CollectorStepLine -Step 'docker-logs-since-at-until' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s since={1}' -f $sinceAtUntilBound.TimeoutSec, $untilUtc))
+                $firstAfterUntil = Get-DockerLogsFirstLineSince -Container $Container -SinceUtc $untilUtc -TimeoutSec $sinceAtUntilBound.TimeoutSec
+            } else {
+                $budgetExhausted = $true
+                Write-Output (Format-CollectorStepLine -Step 'docker-logs-since-at-until' -ElapsedSec (Get-CollectorElapsedSec) -Detail 'skipped: budget exhausted')
+            }
+            $firstAfterTs = ''
+            try { if ($null -ne $firstAfterUntil -and $firstAfterUntil.Ok) { $firstAfterTs = [string]$firstAfterUntil.FirstTs } } catch { $firstAfterTs = '' }
+            $coherence = Test-DockerLogsEmptySlice -TailOldest $tailOldest -SliceProbe $null -SinceUtc $sinceUtc -UntilUtc $untilUtc -NewestTs $newestTs -FirstAfterUntilTs $firstAfterTs
         } else {
             $budgetExhausted = $true
             Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-depth' -ElapsedSec (Get-CollectorElapsedSec) -Detail 'depth=0 skipped: budget exhausted')
@@ -583,6 +659,12 @@ if ($coherence['DepthProbeNeeded']) {
     }
 }
 $measured = $res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence.Verdict -eq 'coherent-silent')
+if ($measured -and $coherence.Verdict -eq 'coherent-silent' -and $tailDepth -eq 0) {
+    # #1701: the readings that settled a slice no rung reached, on their own
+    # line - the `ok` line names the verdict, this one names why. The state
+    # record carries the same facts in Last.CoherenceReason.
+    Write-Output ('[failover-events] bracket since={0} until={1} first-line={2} first-at-or-after-until={3} newest={4} - quiet slice measured at depth 0' -f $sinceUtc, $untilUtc, $tailOldest.FirstTs, $firstAfterTs, $newestTs)
+}
 
 # THE NEXT TICK'S SLICE (#1605), decided from what THIS tick managed. Pure
 # decision in the module; the state carries it, so the behaviour is readable
