@@ -43,6 +43,9 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, delimiter } from "node:path";
 import { fileURLToPath } from "node:url";
+// The env handed to the server and to the shim proof — the path under `PATH`,
+// whatever this seat spells it (#1684, signature 2).
+import { childEnv } from "./test-helpers/child-env";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -104,6 +107,9 @@ beforeAll(() => {
   // path.delimiter (";" on win32, ":" on POSIX): the hardcoded ":" joined
   // the shim dir and the inherited PATH into ONE nonexistent entry on win32.
   process.env.PATH = `${shimDir}${delimiter}${ORIGINAL_PATH}`;
+  // That is enough for THIS process. A child handed this process.env still
+  // cannot resolve the `.cmd` by bare name when the seat spells its variable
+  // `Path` (bun 1.3.14) — the server gets `childEnv(process.env)` instead.
 });
 
 afterAll(() => {
@@ -134,10 +140,8 @@ async function captureSessionFrames(opts: {
 }): Promise<CapturedFrames> {
   const proc: ChildProcess = spawn(BUN, ["run", SERVER_ENTRY, "--mcp"], {
     stdio: ["pipe", "pipe", "pipe"],
-    env: {
-      ...process.env,
-      CLAUDISH_MCP_TOOLS: "all",
-    },
+    // childEnv: the server spawns the shim by bare name — see the import.
+    env: childEnv({ ...process.env, CLAUDISH_MCP_TOOLS: "all" }),
   });
 
   const captured: CapturedFrames = {
@@ -275,21 +279,25 @@ function reportIfWrong(captured: CapturedFrames, ok: boolean, what: string): voi
 
 /**
  * Run the wrapper the way SessionManager does — `spawn("claudish", …)`,
- * `shell: false`, the same PATH — and report what came back.
+ * `shell: false` — and report what came back. The env is the one the server
+ * receives, so the proof fails for the server's reason, not for this
+ * process's own (#1684).
  */
 function proveShim(): string {
   const r = spawnSync("claudish", ["--lines", "1"], {
     shell: false,
-    env: process.env,
+    env: childEnv(process.env),
     encoding: "utf-8",
     timeout: CAPTURE_WAIT_MS,
   });
+  const pathKey = Object.keys(process.env).filter((k) => k.toUpperCase() === "PATH");
   return [
     `exit=${r.status ?? "none"} signal=${r.signal ?? "none"}`,
     `stdout=${JSON.stringify((r.stdout ?? "").trim().slice(0, 120))}`,
     `stderr=${JSON.stringify((r.stderr ?? "").trim().slice(0, 300))}`,
     r.error ? `error=${(r.error as NodeJS.ErrnoException).code ?? ""} ${r.error.message}` : "",
     `PATH head=${JSON.stringify((process.env.PATH ?? "").split(delimiter).slice(0, 2))}`,
+    `path key=${JSON.stringify(pathKey)}`,
     `PATHEXT=${JSON.stringify(process.env.PATHEXT ?? "")}`,
   ]
     .filter(Boolean)

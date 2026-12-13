@@ -30,6 +30,9 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+// The env handed to the server — the path under `PATH`, whatever this seat
+// spells it (#1684, signature 2). The server spawns the shim by bare name.
+import { childEnv } from "./test-helpers/child-env";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -66,16 +69,17 @@ afterAll(() => {
 });
 
 /**
- * Spawn the MCP server, run one create_session -> terminal, and return the
- * child env used. `trace` absent means the variable is DELETED, not "0" —
- * absence is the production shape.
+ * Spawn the MCP server, run one create_session -> terminal, and return what
+ * came back: the server's stderr, whether a terminal frame was seen, and
+ * every event of the session. `trace` absent means the variable is DELETED,
+ * not "0" — absence is the production shape.
  */
 async function runFakeSession(opts: {
   traceFile: string;
   trace: boolean;
-}): Promise<{ stderr: string; terminalSeen: boolean }> {
+}): Promise<{ stderr: string; terminalSeen: boolean; events: string[] }> {
   const env: Record<string, string | undefined> = {
-    ...process.env,
+    ...childEnv(process.env),
     CLAUDISH_MCP_TOOLS: "all",
     CLAUDISH_CHANNEL_TRACE_FILE: opts.traceFile,
   };
@@ -98,12 +102,14 @@ async function runFakeSession(opts: {
   });
 
   let terminalSeen = false;
+  const events: string[] = [];
   proc.stdout!.on("data", (chunk: Buffer) => {
     for (const line of chunk.toString("utf-8").split("\n")) {
       if (!line.trim()) continue;
       try {
         const msg = JSON.parse(line);
         const evt = msg?.params?.meta?.event;
+        if (typeof evt === "string") events.push(evt);
         if (evt === "completed" || evt === "failed" || evt === "cancelled") {
           terminalSeen = true;
         }
@@ -158,7 +164,22 @@ async function runFakeSession(opts: {
   if (proc.exitCode === null) {
     await new Promise<void>((r) => proc.on("exit", () => r()));
   }
-  return { stderr, terminalSeen };
+  return { stderr, terminalSeen, events };
+}
+
+/**
+ * The session RAN — and, when it did not, why, journalled next to the red
+ * (bun ignores a custom message on `expect`). A terminal frame is no proof:
+ * a spawn error is a `failed` frame at 0 s, the only event of its session
+ * (#1684).
+ */
+function assertRan(c: { events: string[]; stderr: string }): void {
+  if (!c.events.includes("running")) {
+    console.log(
+      `[trace-gate] the fake session never ran — events=${JSON.stringify(c.events)} · server stderr: ${JSON.stringify(c.stderr.trim().slice(-300))}`
+    );
+  }
+  expect(c.events).toContain("running");
 }
 
 describe("#567 trace gate", () => {
@@ -166,11 +187,15 @@ describe("#567 trace gate", () => {
     const dir = mkdtempSync(join(tmpdir(), "claudish-trace-off-"));
     const traceFile = join(dir, "trace.log");
     try {
-      const { stderr, terminalSeen } = await runFakeSession({ traceFile, trace: false });
+      const { stderr, terminalSeen, events } = await runFakeSession({ traceFile, trace: false });
       // The session ran — asserted in BOTH cases so the OFF pin can only
       // be green after a real session, never because the harness was dead
       // (review blocking item 1: vacuity probe used to stay green here).
+      // `terminalSeen` alone did not carry that: a spawn error is a terminal
+      // frame too. Measured 2026-12-13 on a seat whose path variable is
+      // spelled `Path` — `failed` at 0 s, both pins green, no session.
       expect(terminalSeen).toBe(true);
+      assertRan({ events, stderr });
       // The trace file is the only thing that must not have happened.
       expect(existsSync(traceFile)).toBe(false);
       // And no trace records leaked to stderr either.
@@ -186,8 +211,9 @@ describe("#567 trace gate", () => {
     const dir = mkdtempSync(join(tmpdir(), "claudish-trace-on-"));
     const traceFile = join(dir, "trace.log");
     try {
-      const { terminalSeen } = await runFakeSession({ traceFile, trace: true });
+      const { stderr, terminalSeen, events } = await runFakeSession({ traceFile, trace: true });
       expect(terminalSeen).toBe(true);
+      assertRan({ events, stderr });
       expect(existsSync(traceFile)).toBe(true);
       const content = readFileSync(traceFile, "utf-8");
       // Session-scoped record, not the 30-char startup banner — the banner
