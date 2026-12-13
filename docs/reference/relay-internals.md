@@ -243,7 +243,9 @@ window:
   after its tick (`t` = `CLAUDISH_RELAY_HEARTBEAT_TIMEOUT_MS`, default `HEARTBEAT_TIMEOUT_MS =
   4_000`), so the first tick past the cooldown is the seventh and `window − probe = 70 − t` —
   66 s on the 4 s default, **61,9 s on po-2023's first 2026-11-04 flip** at 9 s (po-2027
-  measured the same 61 s at 9 s, #867). **`t` is legal only in [2_000, 9_000]** — the MIN
+  measured the same 61 s at 9 s, #867). **`t` is legal only in [2_000, 9_000] at the default
+  cadence** — at a longer `CLAUDISH_RELAY_HEARTBEAT_INTERVAL_MS` the ceiling follows the cadence
+  (cadence − 1 s: 24 000 at 25 s, #1673) — the MIN
   (`MIN_RELAY_HEARTBEAT_TIMEOUT_MS = 2_000`, `relay.ts:128`) stops a hand-edit from turning the
   prober into a coin flip on ordinary latency, and the MAX (`relay.ts:129` =
   `HEARTBEAT_INTERVAL_MS − 1_000`) keeps a heartbeat from overrunning the next 10 s tick;
@@ -280,8 +282,14 @@ window:
   the `models.myia.io` gate, while an ESTABLISHED connection answers in ~112 ms; the seat's 9 s
   budget sits inside that distribution — six AUTONOMOUS episodes in 4h20 that day, every one a
   `timeout after 9000ms`, 9.9 % of the time AUTONOMOUS. The edge was never down, the bound was.
-  **The price**: the flip waits `FAIL_THRESHOLD` ticks — ~30 s at 10 s, ~75 s at 25 s — and the
-  return waits the same on the OK side. **Side effect to know**: the heartbeat's connection is
+  **The price — latency on both sides, and NOT the same on each (#1681)**: the flip waits
+  `FAIL_THRESHOLD` failing ticks — 2–3 cadences plus the heartbeat's budget: 24–34 s at the 10 s
+  default on the 4 s budget, 29–39 s at 9 s, 74–99 s at 25 s on a 24 s budget. The return waits
+  `OK_THRESHOLD` OK ticks **and** the 60 s cooldown (`RECOVERY_COOLDOWN_MS`) since the flip, then
+  the deep probe: a hub back right after the flip returns at **60–70 s** at 10 s and **60–85 s**
+  at 25 s (the cooldown dominates), a hub back after the cooldown **20–30 s** / **50–75 s** after
+  its return. (Arithmetic from the three constants; the floor itself is measured in the #867
+  bullet above, at the 10 s cadence.) **Side effect to know**: the heartbeat's connection is
   REUSED for 2-3 ticks at the 10 s cadence, the pool drops it by ~30 s of idleness (in-container
   experiment on the seat's own Bun, 15 requests), and at a 25 s cadence EVERY tick opens a new
   connection — a longer cadence buys tolerance only through a longer budget, and it walks the slow

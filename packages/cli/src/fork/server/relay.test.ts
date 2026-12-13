@@ -10,6 +10,7 @@ import {
   deepProbe,
   heartbeat,
   proberTick,
+  startUpstreamProber,
   relayHealthFields,
   redactUpstreamForLog,
   appendHop,
@@ -1635,6 +1636,97 @@ describe("CLAUDISH_RELAY_HEARTBEAT_INTERVAL_MS — the prober's cadence (#1673)"
     expect(getHeartbeatIntervalMs()).toBe(25_000);
     process.env[KEY] = "30000";
     expect(getHeartbeatIntervalMs()).toBe(25_000); // still the startup value
+  });
+});
+
+describe("#1681 — the resolved cadence reaches the prober (the wiring, not the resolvers)", () => {
+  // Why this exists (myia-ai-01, mutation bench on #1678's head 75545a77): the
+  // pins above cover the RESOLVERS. None called `startUpstreamProber`, the one
+  // place the resolved cadence is applied, so three mutants of relay.ts survived
+  // a green relay.test.ts: the tick AND the boot line back on the 10 s constant
+  // (W1a), the boot line announcing the resolved cadence while the tick kept
+  // 10 s (W1b), and the boot line without `heartbeat_interval=` (W7). W1b is the
+  // one to care about: that boot line is the fleet's only evidence, after a
+  // recreate, that the cadence landed (#310: the env is fixed at create time).
+  const KEY = "CLAUDISH_RELAY_HEARTBEAT_INTERVAL_MS";
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    saved = process.env[KEY];
+  });
+
+  afterEach(() => {
+    if (saved === undefined) delete process.env[KEY];
+    else process.env[KEY] = saved;
+    resetHeartbeatIntervalMsForTests();
+  });
+
+  /**
+   * `startUpstreamProber` with the timer and the console held: the delay it
+   * asked the timer for, what it printed, and which requests its boot-time tick
+   * sent. The hub is a healthy stub, so the boot tick ends on the nominal path.
+   * Everything the call does happens before it returns, so the globals are
+   * put back in the same synchronous turn — nothing is held across an await,
+   * where a leftover of another test could meet the stand-ins (#1076).
+   */
+  function boot(env: string | undefined): { delays: number[]; lines: string[]; urls: string[] } {
+    if (env === undefined) delete process.env[KEY];
+    else process.env[KEY] = env;
+    resetHeartbeatIntervalMsForTests();
+    fetchImpl = async (url) =>
+      String(url).endsWith("/health")
+        ? new Response(JSON.stringify({ status: "ok", instanceId: "11111111-1111-4111-8111-111111111111" }), {
+            headers: { "content-type": "application/json" },
+          })
+        : sseResponse("event: message_stop\ndata: {}\n\n");
+    const delays: number[] = [];
+    const lines: string[] = [];
+    const realConsoleLog = console.log;
+    const timers = globalThis as unknown as {
+      setInterval: typeof setInterval;
+      clearInterval: typeof clearInterval;
+    };
+    const realSetInterval = timers.setInterval;
+    const realClearInterval = timers.clearInterval;
+    const held: (fn: () => void, ms: number) => number = (_fn, ms) => {
+      delays.push(ms);
+      return 0;
+    };
+    console.log = ((m: unknown) => {
+      lines.push(String(m));
+    }) as typeof console.log;
+    timers.setInterval = held as unknown as typeof setInterval;
+    timers.clearInterval = (() => {}) as unknown as typeof clearInterval;
+    try {
+      const stop = startUpstreamProber(createRelayState({ upstream: "http://hub:3000" }));
+      // Both happen inside the call: the schedule, and the boot tick's one request.
+      const urls = fetchCalls.map((c) => c.url);
+      stop();
+      return { delays, lines, urls };
+    } finally {
+      timers.setInterval = realSetInterval;
+      timers.clearInterval = realClearInterval;
+      console.log = realConsoleLog;
+    }
+  }
+
+  function bootLines(lines: string[]): string[] {
+    return lines.filter((l) => l.includes("[Relay] sidecar mode:"));
+  }
+
+  it("at 25 s: the tick is scheduled at the resolved cadence, the boot line names it, and the boot tick fires at once", () => {
+    const { delays, lines, urls } = boot("25000");
+    expect(delays).toEqual([25_000]);
+    expect(bootLines(lines)).toHaveLength(1);
+    expect(bootLines(lines)[0]).toContain("heartbeat_interval=25000ms");
+    expect(urls).toEqual(["http://hub:3000/health"]);
+  });
+
+  it("absent: 10 s on the tick and in the boot line — the current behaviour", () => {
+    const { delays, lines } = boot(undefined);
+    expect(delays).toEqual([10_000]);
+    expect(bootLines(lines)).toHaveLength(1);
+    expect(bootLines(lines)[0]).toContain("heartbeat_interval=10000ms");
   });
 });
 
