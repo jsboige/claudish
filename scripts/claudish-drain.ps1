@@ -142,7 +142,13 @@
 # MUST run this DETACHED via -Detach, never inline inside a capped tool call:
 # a caller killed mid-compose leaves the old container stopped with no
 # rename/start ever issued — the 2026-09-23 09:35Z gap (16 min) is exactly
-# that shape (#233). Full invocation:
+# that shape (#233).
+# ⚠ #1679 C1 — a RECREATE adds the #1617 lag PRE-PASS before the wait: its
+# budget (240 s) plus the one round that overshoots it (120 s) = 360 s, so a
+# recreate's worst case is ≈ 18.5 min, NOT ≈ 12.5. A plain restart runs no
+# pre-pass (the PT15M invariant is intact). An agent sizing its OUTCOME poll
+# from the 12.5 min figure is 6 min short on a recreate.
+# Full invocation:
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\claudish-drain.ps1 `
 #       -Detach -Reason <why> [-Recreate -EnvFile <path> [-ComposeDir <dir>]] `
@@ -2403,11 +2409,24 @@ function Resolve-DrainTargetsFromEnvFile {
 #                              itself never catches up)
 #   DrainFailoverLagAnnounced  $true once -AllowFailoverLag has announced a
 #                              loss in this run (said once, at the pre-pass)
+#   DrainFailoverTickStop      why the bounded catch-up stopped ('' when it
+#                              did not run, or caught up): the refusal names
+#                              it, and with it the SHAPE the seat is in
+#                              (#1679 B)
+#   DrainFailoverTickWatermarkReason / DrainFailoverTickLastReason /
+#   DrainFailoverTickCoherenceReason the collector's own verdict on its last
+#                              tick (its state file's WatermarkReason,
+#                              Last.Reason and Last.CoherenceReason): where the
+#                              cause lives (#1679 B)
 $script:DrainFailoverTickLag = $null
 $script:DrainFailoverTickWatermark = ''
 $script:DrainFailoverTickBehind = $false
 $script:DrainFailoverTickCatchupRounds = 0
 $script:DrainFailoverLagAnnounced = $false
+$script:DrainFailoverTickStop = ''
+$script:DrainFailoverTickWatermarkReason = ''
+$script:DrainFailoverTickLastReason = ''
+$script:DrainFailoverTickCoherenceReason = ''
 
 function Test-DrainFailoverCollectorTask {
     # #1617 — is the collector INSTALLED on this seat? Its scheduled task is
@@ -2454,11 +2473,23 @@ function Get-DrainFailoverTickState {
     # tick (measured 2026-09-20, collector comment at its own read site) and
     # the two interpreters disagree on the JSON type itself — pwsh 7 types
     # an ISO date [datetime] (Kind=Utc), PS 5.1 keeps [string] (measured
-    # 09/12 on both). SliceMinutes follows the collector's own clamp
-    # (in-range else the 30-min default; floor 5).
+    # 09/12 on both). SliceMinutes follows the collector's OWN band
+    # ([MinSliceMinutes..SliceMinutes] = [5..30] at its defaults — the
+    # documented task recipe passes no -SliceMinutes, and the collector
+    # never writes a slice outside that band): in-range else the 30-min
+    # default, exactly the fallback the collector itself applies at its own
+    # read (failover-events-collect.ps1:368). #1679 A2: the drain used to
+    # believe [5..240], a range the collector does not honour — a state
+    # carrying 31..240 could make `lag <= slice` true for a range the
+    # collector would never have covered. Narrowing the band can only
+    # refuse more, never less.
+    # WatermarkReason, LastReason and CoherenceReason are the collector's OWN
+    # verdict on its last tick (#1679 B): the refusal has to name where the
+    # cause lives, and the reader alone cannot see it.
     # Returns $null when absent or unparseable; otherwise a pscustomobject
-    # with WatermarkUtc (invariant string, '' when unreadable) and
-    # SliceMinutes ([int]).
+    # with WatermarkUtc (invariant string, '' when unreadable),
+    # SliceMinutes ([int]), WatermarkReason, LastReason and CoherenceReason
+    # (strings, '' when the state carries none).
     param([string]$ClaudishHome)
     $path = Join-Path $ClaudishHome 'failover-events-state.json'
     if (-not (Test-Path -LiteralPath $path)) { return $null }
@@ -2476,8 +2507,21 @@ function Get-DrainFailoverTickState {
     try { if ($state.PSObject.Properties['SinceUtc'] -and $state.SinceUtc) { $wm = ConvertTo-DockerSinceInstant -Value $state.SinceUtc } } catch { $wm = '' }
     $slice = 0
     try { $slice = [int]$state.SliceMinutes } catch { $slice = 0 }
-    if ($slice -lt 5 -or $slice -gt 240) { $slice = 30 }
-    return [pscustomobject]@{ WatermarkUtc = "$wm"; SliceMinutes = $slice }
+    # #1679 A2 — the collector's own band, not the drain's wider guess.
+    if ($slice -lt 5 -or $slice -gt 30) { $slice = 30 }
+    # #1679 B — the collector's own verdict, read the way it writes it.
+    # Strings, never objects: the log is line-shaped, and a state file is
+    # never trusted.
+    $wmReason = ''
+    try { if ($state.PSObject.Properties['WatermarkReason'] -and $state.WatermarkReason) { $wmReason = [string]$state.WatermarkReason } } catch { $wmReason = '' }
+    $lastReason = ''
+    try { if ($state.PSObject.Properties['Last'] -and $null -ne $state.Last -and $state.Last.PSObject.Properties['Reason'] -and $state.Last.Reason) { $lastReason = [string]$state.Last.Reason } } catch { $lastReason = '' }
+    $coherenceReason = ''
+    try { if ($state.PSObject.Properties['Last'] -and $null -ne $state.Last -and $state.Last.PSObject.Properties['CoherenceReason'] -and $state.Last.CoherenceReason) { $coherenceReason = [string]$state.Last.CoherenceReason } } catch { $coherenceReason = '' }
+    if ($wmReason.Length -gt 120) { $wmReason = $wmReason.Substring(0, 120) }
+    if ($lastReason.Length -gt 120) { $lastReason = $lastReason.Substring(0, 120) }
+    if ($coherenceReason.Length -gt 120) { $coherenceReason = $coherenceReason.Substring(0, 120) }
+    return [pscustomobject]@{ WatermarkUtc = "$wm"; SliceMinutes = $slice; WatermarkReason = $wmReason; LastReason = $lastReason; CoherenceReason = $coherenceReason }
 }
 
 function Get-DrainFailoverLagMinutes {
@@ -2505,11 +2549,23 @@ function Get-DrainFailoverLagRefusal {
         the gesture may proceed: not a recreate, threshold off (<= 0), no
         MEASURED lag (unknown never refuses), or a lag under the threshold.
         Otherwise the refusal's detail — the lag, the threshold, what the
-        recreate destroys — plus, in the THIRD shape, its name and its exits:
-        the collector's state is present on this seat but its scheduled task
-        is not, so nothing advances the watermark between two drains (two
-        seats measured 10/12). Told by the task query alone, like the two
-        `FAILOVER-TICK absent` lines. Never throws.
+        recreate destroys — plus the SHAPE it is in and that shape's exits
+        (#1679 B). Three shapes, told by the task query and by what the
+        bounded catch-up measured:
+          - the collector's scheduled task is ABSENT (the third shape): the
+            state is present but nothing advances the watermark between two
+            drains, so the gap this run leaves is the gap the next run
+            starts from (two seats measured 10/12). Its three exits.
+          - the task is PRESENT and the catch-up could not ADVANCE the
+            watermark — the collector's own hold (it exited non-zero, or it
+            ran and held it): the pre-pass cannot clear it, round 1 IS the
+            collector's verdict, and that verdict sits in its state file.
+            Exits: preserve the tail with a --tail reader, then re-run; or
+            declare the loss with -AllowFailoverLag.
+          - the task is PRESENT and the catch-up stopped on its BUDGET: a
+            backlog the pre-pass did not close in time. The watermark
+            persists, so a re-run resumes it.
+        Never throws.
     #>
     param(
         [switch]$Recreate,
@@ -2522,6 +2578,13 @@ function Get-DrainFailoverLagRefusal {
     $detail = "the failover-events collector is $([int]$script:DrainFailoverTickLag) min behind (watermark $script:DrainFailoverTickWatermark, over the ${MaxLagMinutes}-min threshold) — a recreate destroys the old container's log and that much of the [Failover] markers with it."
     if (-not (Test-DrainFailoverCollectorTask -TaskName $TaskName)) {
         $detail += " Third shape — collector state present, scheduled task '$TaskName' ABSENT: nothing advances the watermark between two drains, so the gap this run leaves is the gap the next run starts from. Exits: preserve the tail with a --tail reader; retire the state file (the drain then reads 'FAILOVER-TICK absent — no collector on this seat'); install the collector."
+    } elseif ($script:DrainFailoverTickStop -like 'round * collector exit *' -or $script:DrainFailoverTickStop -like 'round * held the watermark *') {
+        # #1679 B — the collector's OWN hold: it did not advance, so the
+        # pre-pass cannot clear it (round 1 is the collector's verdict, not
+        # the drain's). The line names where that verdict lives.
+        $detail += " Held shape — collector task '$TaskName' present, watermark HELD: the bounded catch-up could not advance it ($($script:DrainFailoverTickStop)). The collector's own verdict is in its state file (WatermarkReason '$($script:DrainFailoverTickWatermarkReason)', Last.Reason '$($script:DrainFailoverTickLastReason)', Last.CoherenceReason '$($script:DrainFailoverTickCoherenceReason)'). Exits: preserve the tail with a --tail reader, then re-run; or declare the loss with -AllowFailoverLag (the deliberate-loss escape)."
+    } elseif ($script:DrainFailoverTickStop) {
+        $detail += " The bounded catch-up stopped: $($script:DrainFailoverTickStop). The watermark persists — a re-run resumes it."
     }
     return $detail
 }
@@ -2567,12 +2630,19 @@ function Invoke-DrainFailoverLagPrepass {
     $script:DrainFailoverTickWatermark = ''
     $script:DrainFailoverTickBehind = $false
     $script:DrainFailoverTickCatchupRounds = 0
+    $script:DrainFailoverTickStop = ''
     if (-not $CollectorPath -or -not (Test-Path -LiteralPath $CollectorPath)) { return }
     $inv = [System.Globalization.CultureInfo]::InvariantCulture
     $n = 0
     try {
         $st = Get-DrainFailoverTickState -ClaudishHome $ClaudishHome
         if ($null -eq $st -or [string]::IsNullOrWhiteSpace($st.WatermarkUtc)) { return }
+        # #1679 B — the collector's own verdict on its last tick, kept for the
+        # refusal to name (the state file's WatermarkReason / Last.Reason /
+        # Last.CoherenceReason).
+        $script:DrainFailoverTickWatermarkReason = $st.WatermarkReason
+        $script:DrainFailoverTickLastReason = $st.LastReason
+        $script:DrainFailoverTickCoherenceReason = $st.CoherenceReason
         $lag = Get-DrainFailoverLagMinutes -WatermarkUtc $st.WatermarkUtc
         if ($null -eq $lag) { return }
         $script:DrainFailoverTickWatermark = $st.WatermarkUtc
@@ -2631,7 +2701,14 @@ function Invoke-DrainFailoverLagPrepass {
             }
             $st2 = Get-DrainFailoverTickState -ClaudishHome $ClaudishHome
             $wm2 = ''
-            if ($null -ne $st2) { $wm2 = $st2.WatermarkUtc }
+            if ($null -ne $st2) {
+                $wm2 = $st2.WatermarkUtc
+                # #1679 B — the collector's verdict AFTER this round is the
+                # one that matters: it is what the refusal has to name.
+                $script:DrainFailoverTickWatermarkReason = $st2.WatermarkReason
+                $script:DrainFailoverTickLastReason = $st2.LastReason
+                $script:DrainFailoverTickCoherenceReason = $st2.CoherenceReason
+            }
             if ([string]::IsNullOrWhiteSpace($wm2) -or $wm2 -eq $prevWm) {
                 $stop = "round $n held the watermark at $prevWm"
                 Write-DrainLog "FAILOVER-TICK pre-pass catch-up round ${n}: watermark held at $prevWm — stop"
@@ -2646,6 +2723,10 @@ function Invoke-DrainFailoverLagPrepass {
                 return
             }
         }
+        # #1679 B — WHY the catch-up stopped, for the refusal to name: a
+        # budget, a kill, a launch failure, the collector's own non-zero
+        # exit, or a held watermark.
+        $script:DrainFailoverTickStop = $stop
         if ($null -ne $script:DrainFailoverTickLag -and $script:DrainFailoverTickLag -gt $st.SliceMinutes) {
             $script:DrainFailoverTickBehind = $true
             $hours = ([Math]::Round($script:DrainFailoverTickLag / 60.0, 1)).ToString('0.0', $inv)
@@ -2802,6 +2883,9 @@ function Invoke-DrainFailoverEventsTick {
     $script:DrainFailoverTickLag = $null
     $script:DrainFailoverTickWatermark = ''
     $script:DrainFailoverTickBehind = $false
+    # #1679 B — this tick runs no catch-up of its own: the stop reason of a
+    # PRE-PASS belongs to the pre-pass's verdict, not to this one.
+    $script:DrainFailoverTickStop = ''
     if (-not $CollectorPath -or -not (Test-Path -LiteralPath $CollectorPath)) {
         Write-DrainLog "FAILOVER-TICK skipped — no collector at '$CollectorPath'"
         return
@@ -2847,6 +2931,10 @@ function Invoke-DrainFailoverEventsTick {
         }
         $script:DrainFailoverTickWatermark = $st.WatermarkUtc
         $script:DrainFailoverTickLag = Get-DrainFailoverLagMinutes -WatermarkUtc $st.WatermarkUtc
+        # #1679 B — the collector's own verdict, read back after its round.
+        $script:DrainFailoverTickWatermarkReason = $st.WatermarkReason
+        $script:DrainFailoverTickLastReason = $st.LastReason
+        $script:DrainFailoverTickCoherenceReason = $st.CoherenceReason
         if ($null -eq $script:DrainFailoverTickLag) {
             # No measurement, no verdict: a watermark that does not parse is
             # not-measured (the collector's own shape), never `ok`.
@@ -2855,7 +2943,7 @@ function Invoke-DrainFailoverEventsTick {
         }
         if ($script:DrainFailoverTickLag -le $st.SliceMinutes) {
             $shown = ([Math]::Round($script:DrainFailoverTickLag, 1)).ToString('0.0', [System.Globalization.CultureInfo]::InvariantCulture)
-            Write-DrainLog "FAILOVER-TICK ok — watermark $($st.WatermarkUtc), lag ${shown}m within slice $($st.SliceMinutes)m — the old container's final markers persisted before the gesture"
+            Write-DrainLog "FAILOVER-TICK ok — watermark $($st.WatermarkUtc), lag ${shown}m within slice $($st.SliceMinutes)m — the old container's final markers persisted up to the watermark"
             return
         }
         # Behind after the ONE round (#1617): name the lag and the range at
