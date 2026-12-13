@@ -17,6 +17,8 @@
 #
 # On a machine whose operator is not `jsboi`, append the home to that -File
 # argument:  -File D:\Dev\claudish\scripts\claudish-watchdog.ps1 -ClaudishHome C:\Users\<op>\.claudish
+# A seat whose deployment env is not D:\claudish-shadow\.env passes
+# -EnvFile <path> the same way (#1637).
 #
 # Logs to: <ClaudishHome>\watchdog.log
 
@@ -35,7 +37,19 @@ param(
     # value. The install line schedules /mo 15; a seat scheduled differently
     # passes its own number. A wrong one turns every late cycle into a gap,
     # or hides every real one.
-    [ValidateRange(1, 1440)][int]$CadenceMinutes = 15
+    [ValidateRange(1, 1440)][int]$CadenceMinutes = 15,
+
+    # #1637 - the deployment env file the stream probe reads
+    # CLAUDISH_PROXY_KEY from (that line only; the value is never logged).
+    #
+    # The hub's env has lived in D:\claudish-shadow\.env since the seat move
+    # of 05/12/2026; D:\Dev\claudish\.env no longer exists there, and from
+    # 05/12 to 10/12 the probe sent no key, read the hub's 401 as a wiring
+    # fault, and left the hub without a liveness guard. The legacy path stays
+    # as a fallback for a seat where THIS file does not exist, and for that
+    # case only: an existing file without the line is a finding, never a
+    # reason to read an older deployment's key.
+    [string]$EnvFile = "D:\claudish-shadow\.env"
 )
 
 $ErrorActionPreference = "Stop"
@@ -52,6 +66,12 @@ if (-not (Test-Path $ClaudishHome)) {
 Import-Module (Join-Path $PSScriptRoot 'lib\claudish-engine.psm1') -Force
 
 $LogPath = "$ClaudishHome\watchdog.log"
+# #1637 - where the stream probe looks for its key, in order; the first file
+# that EXISTS decides (Test-ProxyWithTools). Absolute paths: the scheduled task
+# runs as SYSTEM, where $env:USERPROFILE points at the wrong profile.
+$LegacyEnvFile = "D:\Dev\claudish\.env"
+$ProxyKeyPaths = @($EnvFile)
+if ($EnvFile -ne $LegacyEnvFile) { $ProxyKeyPaths += $LegacyEnvFile }
 $ProxyPort = 3000
 # The probe URL is the SERVING path, which is not always the loopback path.
 #
@@ -190,8 +210,28 @@ function Write-HangJournal {
     Add-RestartJournalRecord -Label "HANG-JOURNAL" -Outcome $Outcome -Reason $Reason -UptimeHours $UptimeHours -Detail $Detail
 }
 
+# #1637 - the probe could not authenticate, so the cycle concluded nothing
+# about the proxy: hang detection is off. One record when the seat ENTERS
+# that state (the main flow gates it on the probeBlind state field), never
+# one per cycle - the relay posts every record, and a blind seat would post
+# 96 identical lines a day. The cycles in between are in watchdog.log.
+#   probe-blind     no CLAUDISH_PROXY_KEY in the paths tried, and the proxy
+#                   answered 401/403 to the keyless probe
+function Write-ProbeJournal {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet("probe-blind")][string]$Outcome,
+        [Parameter(Mandatory = $true)][string]$Reason,
+        [Parameter(Mandatory = $true)][double]$UptimeHours,
+        [string]$Detail = ""
+    )
+    Add-RestartJournalRecord -Label "PROBE-JOURNAL" -Outcome $Outcome -Reason $Reason -UptimeHours $UptimeHours -Detail $Detail
+}
+
 function Test-ProxyWithTools {
-    param([string]$Url, [int]$TimeoutSec)
+    # #1637 - $KeyPaths defaults to the script's own list. Extracted into a
+    # test by AST, that list does not exist and the probe reads no file at
+    # all: a test never carries a seat's real key unless it passes one.
+    param([string]$Url, [int]$TimeoutSec, [string[]]$KeyPaths = $script:ProxyKeyPaths)
 
     # This payload mimics a real Claude Code request WITH tools.
     # GLM will respond with tool_use or text — either way the stream must complete.
@@ -233,19 +273,30 @@ function Test-ProxyWithTools {
     } | ConvertTo-Json -Depth 10
 
     # The hub authenticates /v1/messages with the cluster proxy key. Read it at
-    # runtime from the deployment .env — never hardcode it here (the script is
-    # committed). Absolute path: the scheduled task runs as SYSTEM, where
-    # $env:USERPROFILE points at the wrong profile.
+    # runtime from the deployment env file — never hardcode it here (the script
+    # is committed). #1637: the FIRST path of $KeyPaths that exists decides; a
+    # later path is a fallback for a missing file only. An existing file without
+    # the line leaves the probe keyless, and a 401 then reads as PROBE BLIND
+    # below, never as the hub's wiring.
     $proxyKey = $null
-    try {
-        $envLine = Select-String -Path "D:\Dev\claudish\.env" -Pattern '^\s*CLAUDISH_PROXY_KEY\s*=\s*(.+)\s*$' | Select-Object -First 1
-        if ($envLine) { $proxyKey = $envLine.Matches[0].Groups[1].Value.Trim('"', "'") }
-    } catch {}
+    $keyTried = @()
+    foreach ($keyPath in @($KeyPaths)) {
+        if ([string]::IsNullOrWhiteSpace($keyPath)) { continue }
+        $keyTried += $keyPath
+        if (-not (Test-Path -LiteralPath $keyPath -PathType Leaf)) { continue }
+        try {
+            $envLine = Select-String -LiteralPath $keyPath -Pattern '^\s*CLAUDISH_PROXY_KEY\s*=\s*(.+)\s*$' | Select-Object -First 1
+            if ($envLine) { $proxyKey = $envLine.Matches[0].Groups[1].Value.Trim('"', "'") }
+        } catch {}
+        break
+    }
+    $keyTriedText = if ($keyTried.Count -gt 0) { $keyTried -join ", " } else { "(no path given)" }
     $headers = @{}
     if ($proxyKey) { $headers["x-proxy-key"] = $proxyKey }
     # #345: identify this probe to the hub so central attribution files it under
-    # THIS machine instead of a header-less phantom lane. COMPUTERNAME is
-    # 'MYIA-PO-2023'; Get-ClaudishMachineName normalizes it to the canonical
+    # THIS machine instead of a header-less phantom lane. COMPUTERNAME is the
+    # seat's own name ('MYIA-PO-2025' on the hub since 05/12/2026);
+    # Get-ClaudishMachineName normalizes it to the canonical
     # roster id. $null -> send nothing at all, never a wrong id (a wrong one
     # forks attribution, which is worse than a missing one).
     $machineId = Get-ClaudishMachineName $env:COMPUTERNAME
@@ -321,6 +372,14 @@ function Test-ProxyWithTools {
                 return @{ Ok = $false; Hang = $false; Detail = "upstream wall HTTP $status - not a hang, no restart" }
             }
             if ($status -lt 500) {
+                # #1637 - a 401/403 earned by sending NO key is the probe's
+                # own blindness, not a fact about the proxy. Folded into the
+                # wiring verdict, it hid a missing env file for 4.5 days.
+                # A 401 received WITH a key keeps the wiring verdict: that
+                # one is a real mismatch between the seat and its proxy.
+                if (($status -eq 401 -or $status -eq 403) -and -not $proxyKey) {
+                    return @{ Ok = $false; Hang = $false; Blind = $true; KeyTried = $keyTriedText; Detail = "PROBE BLIND: no CLAUDISH_PROXY_KEY in $keyTriedText - HTTP $status answers the probe's missing key, not the proxy; hang detection is off until the key is found" }
+                }
                 return @{ Ok = $false; Hang = $false; Detail = "client/wiring error HTTP $status - a restart would not fix it" }
             }
             $markedUpstream = $false
@@ -453,6 +512,10 @@ function Set-State {
         # keys on it - the 08/12/2026 plateau lasted five hours, and every
         # one of its cycles was a healthy relay.
         [Nullable[int]]$ConsecutiveUpstreamSlow = $null,
+        # #1637: 1 while the stream probe is blind (no key, 401/403), 0
+        # otherwise. It gates the probe-blind journal record to the cycle
+        # that ENTERS the state; no threshold and no restart key on it.
+        [Nullable[int]]$ProbeBlind = $null,
         # #185: UTC yyyy-MM-dd of the last MEASURED relaunch-preflight verdict.
         # '' (the default) leaves the stored value untouched — strings cannot
         # use the Nullable trick, and '' is never a valid stored date.
@@ -465,12 +528,14 @@ function Set-State {
         consecutiveGuiZombie = [int](Get-StateField $cur 'consecutiveGuiZombie' 0)
         consecutiveEngineFatal = [int](Get-StateField $cur 'consecutiveEngineFatal' 0)
         consecutiveUpstreamSlow = [int](Get-StateField $cur 'consecutiveUpstreamSlow' 0)
+        probeBlind = [int](Get-StateField $cur 'probeBlind' 0)
     }
     if ($null -ne $ConsecutiveHangs)     { $obj.consecutiveHangs = [int]$ConsecutiveHangs }
     if ($null -ne $ConsecutiveWedge)     { $obj.consecutiveWedge = [int]$ConsecutiveWedge }
     if ($null -ne $ConsecutiveGuiZombie) { $obj.consecutiveGuiZombie = [int]$ConsecutiveGuiZombie }
     if ($null -ne $ConsecutiveEngineFatal) { $obj.consecutiveEngineFatal = [int]$ConsecutiveEngineFatal }
     if ($null -ne $ConsecutiveUpstreamSlow) { $obj.consecutiveUpstreamSlow = [int]$ConsecutiveUpstreamSlow }
+    if ($null -ne $ProbeBlind) { $obj.probeBlind = [int]$ProbeBlind }
     $prevProbe = [string](Get-StateField $cur 'relaunchProbeDate' '')
     if ($prevProbe) { $obj.relaunchProbeDate = $prevProbe }
     if (-not [string]::IsNullOrEmpty($RelaunchProbeDate)) { $obj.relaunchProbeDate = $RelaunchProbeDate }
@@ -1450,6 +1515,24 @@ $result = Test-ProxyWithTools -Url $ProxyUrl -TimeoutSec $StreamTimeoutSec
 
 $state = Get-State
 $consecutive = [int]$state.consecutiveHangs
+
+# #1637 - a blind probe concluded nothing about the proxy: no hang counted,
+# no restart, and a line that names the watchdog's own failure. The journal
+# record is written by the cycle that ENTERS the state only (probeBlind).
+$wasBlind = ([int](Get-StateField $state 'probeBlind' 0)) -ne 0
+if ($result.Blind) {
+    Write-Log "$($result.Detail) (uptime=${uptimeHours}h) - NO restart, no hang counted"
+    if (-not $wasBlind) {
+        Write-ProbeJournal -Outcome "probe-blind" -Reason "no CLAUDISH_PROXY_KEY - the stream probe cannot authenticate, hang detection is off" `
+            -UptimeHours $uptimeHours -Detail "tried=$($result.KeyTried)"
+    }
+    Set-State -ConsecutiveHangs 0 -ConsecutiveUpstreamSlow 0 -ProbeBlind 1
+    exit 0
+}
+if ($wasBlind) {
+    Write-Log "PROBE SIGHTED: the stream probe authenticates again"
+    Set-State -ProbeBlind 0
+}
 
 if ($result.Ok) {
     Write-Log "OK (uptime=${uptimeHours}h). $($result.Detail)"

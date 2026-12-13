@@ -220,8 +220,12 @@ Describe 'Test-ProxyWithTools -- the liveness probe contract (#1239)' {
         }
 
         It 'the marker is read on a 5xx ALONE: a marked 4xx keeps its client/wiring verdict' {
+            # #1637: with a key SENT -- a keyless 401/403 is PROBE BLIND now,
+            # pinned in its own Describe below.
+            $keyed = Join-Path $TestDrive 'keyed-403.env'
+            [System.IO.File]::WriteAllText($keyed, "CLAUDISH_PROXY_KEY=test-only-not-a-key`n")
             Set-ProbeSpec '403|1'
-            $result = Test-ProxyWithTools -Url $script:ProbeUrl -TimeoutSec 20
+            $result = Test-ProxyWithTools -Url $script:ProbeUrl -TimeoutSec 20 -KeyPaths @($keyed)
 
             $result.Hang | Should -BeFalse
             $result.Detail | Should -Be 'client/wiring error HTTP 403 - a restart would not fix it'
@@ -234,5 +238,164 @@ Describe 'Test-ProxyWithTools -- the liveness probe contract (#1239)' {
             $result.Hang | Should -BeFalse
             $result.Detail | Should -Be 'upstream wall HTTP 429 - not a hang, no restart'
         }
+    }
+
+    # #1637 -- where the key comes from, and what a keyless refusal means.
+    # Every env file here lives in $TestDrive and carries a fake value; the
+    # fake listener returns header NAMES only, so no assertion touches a value.
+    #
+    # Mutation proof -- each red below: drop the legacy fallback (read the
+    # first path only); swap the order (prefer the legacy path); keep reading
+    # past an existing file that lacks the line; fold BLIND back into the
+    # wiring verdict (delete the `-and -not $proxyKey` branch); return BLIND on
+    # a 401 received WITH a key (drop `-not $proxyKey`).
+    Context 'the key: first existing env file decides, legacy path as fallback (#1637)' {
+        BeforeAll {
+            function Get-SeenNames {
+                $seen = (Invoke-WebRequest -Uri "$($script:ProbeUrl)/__seen" -TimeoutSec 5 -UseBasicParsing).Content | ConvertFrom-Json
+                return @($seen.names | ForEach-Object { "$_".ToLowerInvariant() })
+            }
+            $script:Shadow = Join-Path $TestDrive 'shadow.env'
+            $script:Legacy = Join-Path $TestDrive 'legacy.env'
+            $script:Missing = Join-Path $TestDrive 'does-not-exist.env'
+        }
+        AfterEach {
+            foreach ($p in @($script:Shadow, $script:Legacy)) {
+                if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
+            }
+        }
+
+        It 'reads the key from the first path when it exists' {
+            [System.IO.File]::WriteAllText($script:Shadow, "OTHER=1`nCLAUDISH_PROXY_KEY=test-only-shadow`n")
+            Set-ProbeSpec '200|ok'
+            $result = Test-ProxyWithTools -Url $script:ProbeUrl -TimeoutSec 20 -KeyPaths @($script:Shadow, $script:Legacy)
+
+            $result.Ok | Should -BeTrue
+            (Get-SeenNames) -contains 'x-proxy-key' | Should -BeTrue
+        }
+
+        It 'falls back to the legacy path when the first file does not exist' {
+            [System.IO.File]::WriteAllText($script:Legacy, "CLAUDISH_PROXY_KEY=test-only-legacy`n")
+            Set-ProbeSpec '401|-'
+            $result = Test-ProxyWithTools -Url $script:ProbeUrl -TimeoutSec 20 -KeyPaths @($script:Missing, $script:Legacy)
+
+            (Get-SeenNames) -contains 'x-proxy-key' | Should -BeTrue
+            # A key was sent, so a 401 is a real wiring fault, not blindness.
+            $result.Blind | Should -Not -BeTrue
+            $result.Detail | Should -Be 'client/wiring error HTTP 401 - a restart would not fix it'
+        }
+
+        It 'an existing first file WITHOUT the line decides: no key, the legacy file is not read' {
+            [System.IO.File]::WriteAllText($script:Shadow, "OTHER=1`n")
+            [System.IO.File]::WriteAllText($script:Legacy, "CLAUDISH_PROXY_KEY=test-only-legacy`n")
+            Set-ProbeSpec '401|-'
+            $result = Test-ProxyWithTools -Url $script:ProbeUrl -TimeoutSec 20 -KeyPaths @($script:Shadow, $script:Legacy)
+
+            (Get-SeenNames) -contains 'x-proxy-key' | Should -BeFalse
+            $result.Blind | Should -BeTrue
+        }
+
+        It 'when both exist, the first one wins (order pinned on a 200 whose header is checked by NAME, and on the fallback test above)' {
+            [System.IO.File]::WriteAllText($script:Shadow, "CLAUDISH_PROXY_KEY=test-only-shadow`n")
+            [System.IO.File]::WriteAllText($script:Legacy, "OTHER=1`n")
+            Set-ProbeSpec '401|-'
+            $result = Test-ProxyWithTools -Url $script:ProbeUrl -TimeoutSec 20 -KeyPaths @($script:Shadow, $script:Legacy)
+
+            # Swapped order would read the keyless legacy file and go BLIND.
+            (Get-SeenNames) -contains 'x-proxy-key' | Should -BeTrue
+            $result.Blind | Should -Not -BeTrue
+        }
+    }
+
+    Context 'no key at all: PROBE BLIND, never the wiring verdict (#1637)' {
+        It 'no file anywhere + 401 -> Blind, no x-proxy-key header, the paths tried are named' {
+            $a = Join-Path $TestDrive 'none-a.env'
+            $b = Join-Path $TestDrive 'none-b.env'
+            Set-ProbeSpec '401|-'
+            $result = Test-ProxyWithTools -Url $script:ProbeUrl -TimeoutSec 20 -KeyPaths @($a, $b)
+
+            $seen = (Invoke-WebRequest -Uri "$($script:ProbeUrl)/__seen" -TimeoutSec 5 -UseBasicParsing).Content | ConvertFrom-Json
+            (@($seen.names | ForEach-Object { "$_".ToLowerInvariant() }) -contains 'x-proxy-key') | Should -BeFalse
+            $result.Ok | Should -BeFalse
+            $result.Hang | Should -BeFalse
+            $result.Blind | Should -BeTrue
+            $result.Detail | Should -Match '^PROBE BLIND: no CLAUDISH_PROXY_KEY in '
+            $result.Detail | Should -Match ([regex]::Escape($a))
+            $result.Detail | Should -Match ([regex]::Escape($b))
+            $result.Detail | Should -Not -Match 'client/wiring'
+        }
+
+        It 'a keyless 403 is blind too' {
+            Set-ProbeSpec '403|-'
+            $result = Test-ProxyWithTools -Url $script:ProbeUrl -TimeoutSec 20 -KeyPaths @((Join-Path $TestDrive 'none.env'))
+
+            $result.Blind | Should -BeTrue
+            $result.Hang | Should -BeFalse
+        }
+
+        It 'a keyless probe that is ANSWERED is not blind: a seat without inbound auth still gets its verdict' {
+            Set-ProbeSpec '200|ok'
+            $result = Test-ProxyWithTools -Url $script:ProbeUrl -TimeoutSec 20 -KeyPaths @((Join-Path $TestDrive 'none.env'))
+
+            $result.Ok | Should -BeTrue
+            $result.Blind | Should -Not -BeTrue
+        }
+
+        It 'a keyless 404 keeps the wiring verdict: only 401/403 answer a missing key' {
+            Set-ProbeSpec '404|-'
+            $result = Test-ProxyWithTools -Url $script:ProbeUrl -TimeoutSec 20 -KeyPaths @((Join-Path $TestDrive 'none.env'))
+
+            $result.Blind | Should -Not -BeTrue
+            $result.Detail | Should -Be 'client/wiring error HTTP 404 - a restart would not fix it'
+        }
+
+        It 'with no -KeyPaths and no script list, the probe reads no file and says so' {
+            Set-ProbeSpec '401|-'
+            $result = Test-ProxyWithTools -Url $script:ProbeUrl -TimeoutSec 20
+
+            $result.Blind | Should -BeTrue
+            $result.Detail | Should -Match '\(no path given\)'
+        }
+    }
+}
+
+# #1637 -- the main flow: a blind cycle restarts nothing, counts no hang, and
+# journals the ENTRY into the state once. Read on the source, like the #1591
+# Step 4 pins: running the whole watchdog would need docker and a seat.
+Describe 'The watchdog main flow on a blind probe (#1637)' {
+    BeforeAll {
+        $script:WatchdogSrc = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\claudish-watchdog.ps1'))
+        $step4 = $script:WatchdogSrc.IndexOf('# Step 4: Real tool-call streaming test')
+        if ($step4 -lt 0) { throw 'Step 4 marker not found' }
+        $okBranch = $script:WatchdogSrc.IndexOf('if ($result.Ok) {', $step4)
+        $script:BlindBlock = $script:WatchdogSrc.Substring($step4, $okBranch - $step4)
+    }
+
+    It 'the blind branch sits between the Step 4 probe and the OK / DEGRADED / hang branches' {
+        $script:BlindBlock | Should -Match 'if \(\$result\.Blind\) \{'
+    }
+
+    It 'it exits 0 without touching the hang path, and resets the hang counter' {
+        $blind = [regex]::Match($script:BlindBlock, '(?s)if \(\$result\.Blind\) \{.*?\n\}').Value
+        $blind | Should -Match 'exit 0'
+        $blind | Should -Match 'Set-State -ConsecutiveHangs 0 -ConsecutiveUpstreamSlow 0 -ProbeBlind 1'
+        $blind | Should -Not -Match 'Invoke-ClaudishDrain|docker'
+    }
+
+    It 'the journal record is gated on ENTERING the state (wasBlind read before the branch)' {
+        $blind = [regex]::Match($script:BlindBlock, '(?s)if \(\$result\.Blind\) \{.*?\n\}').Value
+        $blind | Should -Match '(?s)if \(-not \$wasBlind\) \{\s*Write-ProbeJournal -Outcome "probe-blind"'
+        $script:BlindBlock | Should -Match '\$wasBlind = \(\[int\]\(Get-StateField \$state ''probeBlind'' 0\)\) -ne 0'
+    }
+
+    It 'a sighted cycle clears the flag, so the next blind episode journals again' {
+        $script:BlindBlock | Should -Match '(?s)if \(\$wasBlind\) \{[^}]*Set-State -ProbeBlind 0'
+    }
+
+    It 'probe-blind is the only probe-journal outcome, and it is written after Step 4 alone' {
+        $calls = [regex]::Matches($script:WatchdogSrc, 'Write-ProbeJournal -Outcome "([a-z-]+)"')
+        $calls.Count | Should -Be 1
+        $calls[0].Groups[1].Value | Should -Be 'probe-blind'
+        $calls[0].Index | Should -BeGreaterThan $script:WatchdogSrc.IndexOf('# Step 4: Real tool-call streaming test')
     }
 }

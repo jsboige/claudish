@@ -47,7 +47,9 @@
     (#1591): WARN for hang-restarted, hang-deferred, hang-failed and
     upstream-slow - each one names a container that was restarted on a hang
     verdict, or a relay left alone because its hub was slow, and a seat wants
-    to see every one of them. With -TagField the tag is derived from any
+    to see every one of them. The probe's own failure (#1637): WARN for
+    probe-blind - the watchdog found no proxy key and its keyless probe was
+    refused, so hang detection is off on that seat. With -TagField the tag is derived from any
     journal whose second tab-separated field is one of these names; without
     it, lines are printed as written under INFO.
 
@@ -108,6 +110,8 @@ function Get-RelayTag([string]$Record) {
         "hang-deferred" { return "WARN" }
         "hang-failed" { return "WARN" }
         "upstream-slow" { return "WARN" }
+        # #1637 - the watchdog's own blindness, one record per episode.
+        "probe-blind" { return "WARN" }
         default { return "WARN" }
     }
 }
