@@ -267,6 +267,54 @@ class UsageStorePins(_StoreCase):
         self.assertEqual((family("ollama", "llama3.2:3", None), payer("local:llama3.2:3")),
                          ("local:llama3.2:3", "local"))
 
+    # 5d -- a model the fleet's own pool serves is local, never the wire's
+    #       vendor (#1732: the arbitration of #1699 point 3)
+    def test_pin5d_pool_models_are_local_on_any_wire(self):
+        family = usage_dims.provider_family
+        # each pool name the line may carry, on the WIRE that hid it -- before
+        # #1732 `swift-1.5-27b` on `openai` read OpenAI, `qwen3.6-35b-a3b` on
+        # `anthropic` read Anthropic (the WIRE_DECIDES line of provider_family)
+        for provider, model in (("openai", "swift-1.5-27b"), ("openai", "frognano-4b"),
+                                ("openai", "mini"), ("openai", "sensenova-9b"),
+                                ("openai", "po2026-mellum-awq"), ("openai", "mellum-12b"),
+                                ("openai", "voltron-harness"),
+                                ("anthropic", "qwen3.6-35b-a3b")):
+            with self.subTest(provider=provider, model=model):
+                got = family(provider, model, "openai-sse")
+                self.assertEqual((got, usage_dims.payer_class(got, provider)),
+                                 ("local:" + model, "local"))
+        # case-folded by _norm, and the wire forms that carry no vendor
+        self.assertEqual(family("openai", "Swift-1.5-27B", "openai-sse"), "local:swift-1.5-27b")
+        self.assertEqual(family("openai-compatible", "mini", "openai-sse"), "local:mini")
+        # a pool name outranks the vendor its spelling suggests.  WHO PAYS stays
+        # `local`: payer_class reads a `local:*` family first, so a line that
+        # NAMES a plan lane and a pool model (a re-route) is paid by the engine,
+        # not by the plan the lane names.
+        self.assertEqual(family("qwen-token-plan", "qwen3.6-35b-a3b", "openai-sse"), "local:qwen3.6-35b-a3b")
+        self.assertEqual(family("cx", "swift-1.5-27b", "openai-responses-sse"), "local:swift-1.5-27b")
+        self.assertEqual(usage_dims.payer_class("local:swift-1.5-27b", "cx"), "local")
+        # the native lane stays Anthropic: #296 serves its own models only
+        self.assertEqual(family("anthropic", "swift-1.5-27b", "native"), "Anthropic")
+        # the pool's own lane, with its model or without one
+        for lane in ("vllm-myia", "frognano", "mellum", "voltron-harness"):
+            for model in ("swift-1.5-27b", None):
+                with self.subTest(lane=lane, model=model):
+                    self.assertEqual(family(lane, model, "openai-sse"), "local:" + (model or lane))
+        self.assertEqual(family("VLLM-MYIA@swift-1.5-27b", "swift-1.5-27b", "openai-sse"), "local:swift-1.5-27b")
+        # the generic engine shortcut is not a fleet pool: a bare name there keeps the old rules
+        self.assertEqual(family("vllm", "some-model", "openai-sse"), "unknown")
+        # an existing local lane keeps its answer
+        self.assertEqual(family("ollama", "llama3.2:3", None), "local:llama3.2:3")
+        # the name is EXACT, never a prefix: qwen3.* is not all local
+        self.assertEqual(family("qwen-token-plan", "qwen3.8-max", "openai-sse"), "Qwen-TP")
+        self.assertEqual(family("openai", "qwen3.6-flash", "openai-sse"), "OpenAI")
+        self.assertEqual(family("anthropic", "qwen3.8-flash", "anthropic-sse"), "Anthropic")
+        self.assertEqual(family("openai", "qwen3.6-35b-a3b-awq", "openai-sse"), "OpenAI")
+        self.assertEqual(family("openai", "minimax-m3.1-flash", "openai-sse"), "MiniMax")
+        self.assertEqual(family("openai", "gpt-6-luna", "openai-sse"), "OpenAI")
+        self.assertEqual(family("oai-payg", "gpt-6-luna", "openai-sse"), "OpenAI")
+        self.assertEqual(usage_dims.payer_class(family("oai-payg", "gpt-6-luna", "openai-sse"), "oai-payg"), "unknown")
+
     # 5b -- WHO PAYS is a property of the LANE: one row per pair, the plan and the
     #       direct key -- the review of #1703, item 1
     def test_pin5_payer_class_is_read_from_the_lane(self):
