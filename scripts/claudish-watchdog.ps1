@@ -177,17 +177,39 @@ function Write-ProactiveJournal {
 #   hang-deferred   the drain restarted nothing (no /health signal)
 #   hang-failed     neither, with the drain's own terminal line as the cause
 #   upstream-slow   the probe timed out on a relay-nominal seat whose /health
-#                   answers: the relay is alive, waiting on its hub - logged,
-#                   never restarted
+#                   answers: the relay is alive, waiting on its hub - logged
+#                   on every cycle it lasts, never restarted. Journaled once,
+#                   when the streak leaves zero: the journal opens an episode,
+#                   it does not tick it (#1321 (b))
+#   upstream-answered  the first cycle that finds that streak over: the relay
+#                   answered again (verdict=ok|degraded|hang-signal, with the
+#                   episode's final streak). Closes the episode opened above -
+#                   one start record and at most one end record per episode
 # The elective outcomes are written by Write-ProactiveJournal alone.
 function Write-HangJournal {
     param(
-        [Parameter(Mandatory = $true)][ValidateSet("hang-restarted", "hang-deferred", "hang-failed", "upstream-slow")][string]$Outcome,
+        [Parameter(Mandatory = $true)][ValidateSet("hang-restarted", "hang-deferred", "hang-failed", "upstream-slow", "upstream-answered")][string]$Outcome,
         [Parameter(Mandatory = $true)][string]$Reason,
         [Parameter(Mandatory = $true)][double]$UptimeHours,
         [string]$Detail = ""
     )
     Add-RestartJournalRecord -Label "HANG-JOURNAL" -Outcome $Outcome -Reason $Reason -UptimeHours $UptimeHours -Detail $Detail
+}
+
+# #1321 (b) - the closing edge of an upstream-slow episode. A seat that was
+# never slow journals nothing: with no streak there is no episode to close.
+# The final streak rides the record, so the journal still carries the shape
+# the per-cycle log lines used to give it, at one record per episode.
+function Complete-UpstreamSlowEpisode {
+    param(
+        [Parameter(Mandatory = $true)]$State,
+        [Parameter(Mandatory = $true)][double]$UptimeHours,
+        [Parameter(Mandatory = $true)][ValidateSet("ok", "degraded", "hang-signal")][string]$Verdict
+    )
+    $streak = [int](Get-StateField $State 'consecutiveUpstreamSlow' 0)
+    if ($streak -le 0) { return }
+    Write-HangJournal -Outcome "upstream-answered" -Reason "the probe answered again after an upstream-slow episode" `
+        -UptimeHours $UptimeHours -Detail "streak=$streak; verdict=$Verdict"
 }
 
 function Test-ProxyWithTools {
@@ -1425,11 +1447,30 @@ if ($uptimeHours -ge $ProactiveRestartHours) {
             Write-ProactiveJournal -Outcome "performed" -Reason $proactiveReason -UptimeHours $uptimeHours `
                 -Detail "clients_cut=$cutField; cap=$($ProactiveMaxCut.Value)"
             $result = Test-ProxyWithTools -Url $ProxyUrl -TimeoutSec 60
-            Write-Log "After proactive restart: $($result.Detail)"
+            # #1722 - the same classification as after a hang restart (#1591),
+            # for the same reason. Measured on po-2026 and po-2023, 13/12 and
+            # 14/12: this probe read "TIMEOUT after 60s - stream hung" on a
+            # relay-nominal seat, and the next ordinary tick read the same
+            # state UPSTREAM-SLOW - NO restart. The line written here is the
+            # only trace a proactive restart leaves in watchdog.log. Nothing
+            # else moves: no journal record and no streak state (the next
+            # cycle numbers its own streak), and the restart above is untouched.
+            $slowAfterProactive = $null
+            if (-not $result.Ok) {
+                $slowAfterProactive = Test-UpstreamSlow -Result $result -Url $ProxyUrl -BudgetSec 60
+            }
+            if ($slowAfterProactive) {
+                Write-Log "After proactive restart: UPSTREAM-SLOW - $($slowAfterProactive.Line) — the relay is not broken (a restart cannot fix this)"
+            } else {
+                Write-Log "After proactive restart: $($result.Detail)"
+            }
             Set-State -ConsecutiveHangs 0
             # No engine-FATAL reset here: the early reset on the running path
             # already cleared it — the engine answered all cycle (#618 review).
-            exit $(if ($result.Ok) { 0 } else { 1 })
+            # #1722 - an upstream that is slow is not a failed cycle: the
+            # post-restart exit follows the verdict's class, as the main path's.
+            $verdictOk = [bool]($result.Ok -or $slowAfterProactive)
+            exit $(if ($verdictOk) { 0 } else { 1 })
         } else {
             # #1321 (CR) - neither deferred nor performed: the restart did NOT
             # happen. Named by the drain's own terminal line, never by the
@@ -1453,6 +1494,7 @@ $consecutive = [int]$state.consecutiveHangs
 
 if ($result.Ok) {
     Write-Log "OK (uptime=${uptimeHours}h). $($result.Detail)"
+    Complete-UpstreamSlowEpisode -State $state -UptimeHours $uptimeHours -Verdict "ok"
     Set-State -ConsecutiveHangs 0 -ConsecutiveUpstreamSlow 0
     Invoke-LoopbackWedgeWatch -ServingHealthy $true
     # #185: the healthy cycle is the only moment the execute probe of the
@@ -1466,6 +1508,7 @@ if ($result.Ok) {
 if (-not $result.Hang) {
     # Real failure, wrong remedy. Log it loudly and leave the container alone.
     Write-Log "DEGRADED (uptime=${uptimeHours}h): $($result.Detail) — NO restart (a restart cannot fix this)"
+    Complete-UpstreamSlowEpisode -State $state -UptimeHours $uptimeHours -Verdict "degraded"
     Set-State -ConsecutiveHangs 0 -ConsecutiveUpstreamSlow 0
     # No engine-FATAL accounting: the engine answered (inspect + a real
     # streaming probe reached the proxy) — the early reset already ran.
@@ -1476,15 +1519,19 @@ if (-not $result.Hang) {
 # /health answers, a probe that timed out is the relay WAITING on its hub:
 # there is no local pipeline to unstick, and the restart would cut the very
 # clients that are waiting on the same answer (po-2026, 08/12/2026: 14 of
-# them). Logged and journaled on every cycle it lasts, never counted towards
-# the 2/2 confirmation. The hang path below stays armed for everything else
-# - a /health that does not answer included (Test-UpstreamSlow).
+# them). Logged on every cycle it lasts, journaled at its start and at its
+# end only (#1321 (b): an episode is two records, not one per tick), never
+# counted towards the 2/2 confirmation. The hang path below stays armed for
+# everything else - a /health that does not answer included (Test-UpstreamSlow).
 $slow = Test-UpstreamSlow -Result $result -Url $ProxyUrl -BudgetSec $StreamTimeoutSec
 if ($slow) {
-    $slowStreak = [int](Get-StateField $state 'consecutiveUpstreamSlow' 0) + 1
+    $slowPrev = [int](Get-StateField $state 'consecutiveUpstreamSlow' 0)
+    $slowStreak = $slowPrev + 1
     Write-Log "UPSTREAM-SLOW (uptime=${uptimeHours}h): $($slow.Line) — NO restart (a restart cannot fix this; streak $slowStreak)"
-    Write-HangJournal -Outcome "upstream-slow" -Reason "probe unanswered after ${StreamTimeoutSec}s on a relay-nominal seat" `
-        -UptimeHours $uptimeHours -Detail "streak=$slowStreak; health=$($slow.Health)"
+    if ($slowPrev -eq 0) {
+        Write-HangJournal -Outcome "upstream-slow" -Reason "probe unanswered after ${StreamTimeoutSec}s on a relay-nominal seat" `
+            -UptimeHours $uptimeHours -Detail "streak=$slowStreak; health=$($slow.Health)"
+    }
     Set-State -ConsecutiveHangs 0 -ConsecutiveUpstreamSlow $slowStreak
     exit 0
 }
@@ -1497,6 +1544,7 @@ $consecutive = $consecutive + 1
 if ($consecutive -lt 2) {
     Write-Log "HANG SIGNAL 1/2 (uptime=${uptimeHours}h): $($result.Detail) — waiting for confirmation next cycle, NO restart"
     Write-DiagLine "hang-signal"
+    Complete-UpstreamSlowEpisode -State $state -UptimeHours $uptimeHours -Verdict "hang-signal"
     Set-State -ConsecutiveHangs $consecutive -ConsecutiveUpstreamSlow 0
     exit 0
 }
@@ -1520,6 +1568,11 @@ if ($script:DrainPerformed) {
     $cause = ($cause -replace '[\t\r\n]+', ' ').Trim()
     Write-HangJournal -Outcome "hang-failed" -Reason $hangReason -UptimeHours $uptimeHours -Detail $cause
 }
+# #1321 (b) - the streak is zero on every path that reaches this line (a slow
+# verdict zeroes consecutiveHangs, so a confirmation is always preceded by a
+# 1/2 cycle, which zeroes the streak); the call is the guard itself and writes
+# nothing when there is no episode to close.
+Complete-UpstreamSlowEpisode -State $state -UptimeHours $uptimeHours -Verdict "hang-signal"
 Set-State -ConsecutiveHangs 0 -ConsecutiveUpstreamSlow 0
 
 $result2 = Test-ProxyWithTools -Url $ProxyUrl -TimeoutSec 60

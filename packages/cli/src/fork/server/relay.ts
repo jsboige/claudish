@@ -44,6 +44,8 @@ import { isKeylessExempt } from "../../handlers/shared/keyless-exempt.js";
 import { PROBE_HEADER, PROBE_MARKER } from "../../handlers/shared/liveness-probe.js";
 import { assignRequestNumber, requestNumberFor } from "../middleware/request-logger.js";
 import { ttftMarkerLine } from "../../handlers/shared/traffic-markers.js";
+import { buildOverflowRecoveryMessage } from "../../handlers/shared/context-overflow.js";
+import { anthropicMessageToChatCompletion } from "../../handlers/shared/anthropic-to-openai.js";
 
 /** Headers we must not blindly forward to the upstream. */
 const HOP_BY_HOP = new Set([
@@ -346,6 +348,58 @@ export function resolveForwardHeadersTimeoutMs(): number {
   }
   return Math.floor(n);
 }
+
+/**
+ * #1209 — the header deadline for a request whose answer is BUFFERED
+ * (`stream` not `true`: both SDKs send the field, and the API's default is false).
+ *
+ * Why the streamed deadline cannot serve it: a non-streaming request is buffered
+ * on the hub (`collectAnthropicSseToMessage`), so the hub sends its headers only
+ * at the END of the generation. The 360 s bound therefore measured the whole
+ * generation, not the time to first byte — and no setting could pass it, the
+ * knob's ceiling being 600 s. At its expiry the relay replayed the request on
+ * the local pipeline: a second generation of the same prompt, against a hub
+ * that was still paying for the first. Measured on the ai-01 sidecar (08/12,
+ * issue thread): six `gc@glm-5.4` `stream:false` turns (`max_tokens=65536`)
+ * between 01:52Z and 03:03Z, the first replay landing in the GLM Coding
+ * overload wall (`patient retry 1/6` …); the 03:00Z case was a ~645 s
+ * generation, cut at 360 s and paid again locally.
+ *
+ * 900 s = 15 min: above the one buffered generation measured on this path
+ * (~645 s), and under the caller budgets that matter — 1 200 s for the nb_coder
+ * callers after their own mitigation, 1 800 s for the g5 judge. Still a BOUND,
+ * on purpose: an unbounded header wait is the never-hang violation the streamed
+ * bound exists to prevent, and a client that leaves ends the wait sooner
+ * anyway (#1649). Past it the relay answers itself instead of replaying — see
+ * `forwardToUpstream`.
+ *
+ * No knob yet, deliberately: no seat has asked for a value other than this one.
+ * A knob is a compose name, a coverage test and an empty-safe resolver (#320,
+ * #310); it is added when a seat needs it, not before.
+ */
+export const FORWARD_HEADERS_TIMEOUT_SYNC_MS = 900_000;
+
+/**
+ * #1209 — is this request answered by a BUFFERED response? The same predicate
+ * the `[ttft]` sync label uses (the non-stream response branch below): `stream`
+ * absent is the API's `stream:false`, so absent means buffered.
+ */
+export function isBufferedForward(body: unknown): boolean {
+  return (body as { stream?: unknown } | undefined)?.stream !== true;
+}
+
+/**
+ * #1209 — the header deadline a forward arms. `explicitMs` (tests, a caller
+ * that decides for itself) wins for BOTH classes; the route passes nothing, and
+ * each class then takes its own bound — the buffered class measures a
+ * generation, the streamed class the time to first byte.
+ */
+export function effectiveForwardHeadersTimeoutMs(body: unknown, explicitMs?: number): number {
+  if (explicitMs !== undefined) return explicitMs;
+  return isBufferedForward(body)
+    ? FORWARD_HEADERS_TIMEOUT_SYNC_MS
+    : resolveForwardHeadersTimeoutMs();
+}
 export const DEEP_PROBE_TIMEOUT_MS = 30_000;
 
 /**
@@ -444,6 +498,82 @@ function relayClientGoneResponse(): Response {
     }),
     { status: RELAY_CLIENT_GONE_STATUS, headers: { "Content-Type": "application/json" } }
   );
+}
+
+/**
+ * #1209 — countable marker of a buffered forward the relay answered itself:
+ * its header wait ended on the deadline and the request was NOT replayed locally.
+ */
+export const RELAY_SYNC_TIMEOUT_MARKER =
+  "header-timeout on a non-stream request — recoverable turn returned";
+
+/**
+ * #1209 — response header of that turn, carrying the wait the request actually
+ * spent. A programmatic consumer cannot tell a factual notice from a model's
+ * text by the body alone; the header is how it tells them apart. Set on no
+ * other path.
+ */
+export const RELAY_SYNC_TIMEOUT_HEADER = "x-claudish-relay-sync-timeout";
+
+/**
+ * #1209 — the factual notice a buffered forward gets at its header deadline.
+ * `timeoutMs` is the deadline this request was GIVEN; pass the elapsed wait
+ * when the runtime's own bound ended it (#1590), never a budget it never had.
+ */
+export function relaySyncTimeoutText(elapsedMs: number, timeoutMs: number): string {
+  // One template literal, no concatenation: lint/style/useTemplate rejects a
+  // literal + expression chain, and one unused template would be its own
+  // finding (measured 13/12, gates C). The text is load-bearing — the pin
+  // asserts "within 20 ms" and "was not replayed locally" verbatim.
+  return `[claudish] The hub did not return this non-streaming answer within ${Math.round(
+    timeoutMs
+  )} ms (${Math.round(elapsedMs)} ms waited). A non-streaming answer carries its headers only at the end of the generation, so that deadline measured the generation. The request was not replayed locally — no second generation was started here — and the hub may still be generating it. Retrying sends a new request. A streamed request (stream: true) carries its headers with the first event and is not bound this way.`;
+}
+
+/**
+ * #1209 — the recoverable turn for a buffered forward that spent its header
+ * deadline: the house's #79 shape (HTTP 200 + a factual text — the same
+ * constructor the context-overflow and policy-refusal turns use), on the
+ * client's OWN wire, since the relay is path-aware.
+ *
+ * Why 200 and not an error status: the measured callers are SDK clients, and
+ * an SDK replays a 5xx, a 429 or a 408 on its own (openai-python: twice by
+ * default) — a 504 here would re-POST the request and buy the third generation
+ * this change exists to prevent. A 4xx would stop the SDK by blaming a
+ * well-formed request. The 200 turn ends the client's turn with the facts.
+ *
+ * 0 input tokens, like the policy-refusal turn: nothing was read for THIS
+ * answer, and inventing a size would move the client's context gauge. No
+ * `x-claudish-served-model`: nothing served (#1128 — omitted, never guessed).
+ */
+function relaySyncTimeoutResponse(
+  reqPath: string,
+  body: unknown,
+  elapsedMs: number,
+  timeoutMs: number
+): Response {
+  const clientModel = (body as { model?: unknown } | undefined)?.model;
+  const model = typeof clientModel === "string" && clientModel.length > 0 ? clientModel : "unknown";
+  const message = buildOverflowRecoveryMessage(
+    relaySyncTimeoutText(elapsedMs, timeoutMs),
+    0,
+    model
+  );
+  const wait = String(Math.round(elapsedMs));
+  if (reqPath === "/v1/chat/completions") {
+    return new Response(JSON.stringify(anthropicMessageToChatCompletion(message, model)), {
+      status: 200,
+      headers: { "Content-Type": "application/json", [RELAY_SYNC_TIMEOUT_HEADER]: wait },
+    });
+  }
+  return new Response(JSON.stringify(message), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json",
+      "anthropic-version": "2023-06-01",
+      [RELAY_SYNC_TIMEOUT_HEADER]: wait,
+    },
+  });
 }
 
 /**
@@ -759,13 +889,16 @@ export function requestLoopedBack(c: Context): boolean {
  * or `null` on a pre-stream failure (caller falls through to local handling).
  * A client that left before the hub's headers arrived gets neither: the forward
  * is cancelled and a 499 comes back, so the caller does not fall through (#1649).
- * Never throws.
+ * A buffered (non-stream) request whose header wait ends on the deadline gets a
+ * recoverable 200 turn instead of a local replay (#1209) — see
+ * `FORWARD_HEADERS_TIMEOUT_SYNC_MS` for the measurement and the branch below
+ * for which natures it covers. Never throws.
  */
 export async function forwardToUpstream(
   c: Context,
   body: unknown,
   state: RelayState,
-  headerTimeoutMs: number = resolveForwardHeadersTimeoutMs()
+  headerTimeoutMs: number = effectiveForwardHeadersTimeoutMs(body)
 ): Promise<Response | null> {
   // Build outbound headers: copy inbound minus hop-by-hop (this PRESERVES
   // X-Claudish-Machine so central attribution survives the relay — the whole
@@ -1033,9 +1166,44 @@ export async function forwardToUpstream(
     );
     return relayClientGoneResponse();
   }
+  if (
+    lastErr !== null &&
+    isBufferedForward(body) &&
+    (lastWasHeaderDeadline || lastWasRuntimeTimeout)
+  ) {
+    // #1209 — the fifth nature, and the one that must NOT fall through. A
+    // buffered answer carries its headers at the END of the generation, so a
+    // header deadline on this request says "the generation outran the bound",
+    // not "the hub is silent": the hub is alive (it may be generating still —
+    // /health answered throughout on 08/12), and the request was already PAID
+    // there. The local replay that used to follow bought the same generation a
+    // second time (ai-01 08/12: six times in 71 min, the first against the GLM
+    // overload wall). The non-null answer is what keeps the route from
+    // replaying — the same lever as #1649, for a client that is still there.
+    //
+    // Two natures only, on purpose. A connect failure never reached the hub —
+    // nothing is owed, and the fallthrough below is the right service. A
+    // flip-abort means the prober just declared the hub dead — local service is
+    // then the answer, and its label keeps it apart in the logs. A departed
+    // client outranks both (the branch above). No markFail either: the deadline
+    // is not liveness evidence, exactly as below.
+    log(
+      `[Relay] ${RELAY_SYNC_TIMEOUT_MARKER} after ${lastHeaderElapsedMs}ms (${
+        lastWasRuntimeTimeout ? "runtime fetch timeout" : `${headerTimeoutMs}ms budget`
+      }) — no local replay, no markFail (#1209)`,
+      true
+    );
+    return relaySyncTimeoutResponse(
+      reqPath,
+      body,
+      lastHeaderElapsedMs,
+      lastWasRuntimeTimeout ? lastHeaderElapsedMs : headerTimeoutMs
+    );
+  }
   if (lastErr !== null) {
     // Three outcomes of opposite natures land here, and only one of them
-    // says anything about whether the HUB is alive.
+    // says anything about whether the HUB is alive. (#1209: a BUFFERED request
+    // at a header deadline no longer lands here — the branch above answers it.)
     //
     // A refused / reset / DNS-failed connection is direct evidence the hub is
     // unreachable, so it feeds the hysteresis — that is what the hysteresis is for.
@@ -1073,7 +1241,8 @@ export async function forwardToUpstream(
     // — double-counting one verdict — nor read as latency. Its fallthrough label
     // `aborted-on-autonomous` is what keeps the three apart in the logs.
     //
-    // The request itself still falls through, and every fallthrough is still logged.
+    // The request itself still falls through — a streamed one does; a buffered
+    // one is answered above (#1209) — and every fallthrough is still logged.
     // Only the machine-wide contagion is removed.
     const detail = String(lastErr).slice(0, 80);
     if (!lastWasHeaderDeadline && !lastWasRuntimeTimeout && !lastWasFlipAbort) {
@@ -1219,7 +1388,8 @@ export async function forwardToUpstream(
     // first `data:` line to observe); `headers` is dispatch → hub headers,
     // exactly as a streamed forward reports it. Errors are excluded: a 4xx or a
     // passed-through 529 already logs its own line (#763), one event one line.
-    const requestedSync = (body as { stream?: unknown } | undefined)?.stream !== true;
+    // #1209 — the ONE predicate: the deadline and this label cannot drift apart.
+    const requestedSync = isBufferedForward(body);
     if (requestedSync && res.status < 400) {
       const clientModel = (body as { model?: unknown } | undefined)?.model;
       const headersAt = headersAtMs > 0 ? headersAtMs : bodyDoneAt;

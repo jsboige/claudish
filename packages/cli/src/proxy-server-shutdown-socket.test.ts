@@ -33,6 +33,7 @@ import { createProxyServer } from "./proxy-server.js";
 import { clearRuntimeRegistry } from "./providers/runtime-providers.js";
 import { installStubFetch } from "./test-support/stub-fetch.js";
 import { declaredPortClaims } from "./test-support/port-claims.js";
+import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 
 const PORT_BASE = 19860;
 const PORT_SPAN = 120;
@@ -74,7 +75,7 @@ async function nextPort(): Promise<number> {
 // endpoint). It now points the process at a scratch file via
 // CLAUDISH_CONFIG_PATH and pins that the real file is byte-identical from
 // beforeAll to afterAll — red the moment any path writes it again.
-const REAL_CONFIG_PATH = join(homedir(), ".claudish", "config.json");
+const REAL_CONFIG_PATH = sandboxedHomePath(join(homedir(), ".claudish", "config.json"));
 const SCRATCH_DIR = mkdtempSync(join(tmpdir(), "claudish-791-shutdown-"));
 const SCRATCH_CONFIG_PATH = join(SCRATCH_DIR, "config.json");
 

@@ -156,6 +156,15 @@ services:
       # every /health call (CR #1057 trap). The probe also treats "" as unset
       # at the read site — belt and braces.
       - CLAUDISH_CAPTURE_PROBE_TTL_MS=${CLAUDISH_CAPTURE_PROBE_TTL_MS:-30000}
+      # #1697 usage ledger — one NDJSON line per finished upstream attempt, under
+      # CLAUDISH_USAGE_LEDGER_DIR, else `<CLAUDISH_CAPTURE_DIR>/usage-ledger/`
+      # (so a node that captures writes it; a sidecar with capture empty stays
+      # silent unless DIR is set). CLAUDISH_USAGE_LEDGER=0 is the kill switch,
+      # re-read at each write. A NOMINAL relay seat never writes (hub captures).
+      # Fixed at create (#310): a change needs a recreate. See
+      # docs/reference/usage-ledger.md.
+      - CLAUDISH_USAGE_LEDGER=${CLAUDISH_USAGE_LEDGER:-}
+      - CLAUDISH_USAGE_LEDGER_DIR=${CLAUDISH_USAGE_LEDGER_DIR:-}
       # Sidecar relay (fork extension). All empty → this container is the HUB
       # (po-2025 since the 2026-09 migration): always local, unchanged. On a
       # sidecar machine, set these in the per-machine .env:

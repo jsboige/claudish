@@ -13,7 +13,7 @@
          the drain's terminal line as its cause (CR of the first head: a
          refused restart was journaled "performed");
       2. the drain - exposes what the gesture cut at its decision instant
-         (pinned in claudish-drain.Tests.ps1, #1291 Describe);
+         (pinned in claudish-drain-wait.Tests.ps1, #1291 Describe);
       3. the relay - scripts/relay-journal.ps1 reads from a byte watermark,
          never truncates, restarts from 0 on a journal smaller than its
          watermark instead of skipping, and moves the watermark only under
@@ -382,10 +382,14 @@ Describe 'Main wiring, run - a refused restart is journaled failed, never perfor
         guarded so a drift of the source fails here instead of going unseen:
           - the drain is a stub that keeps the wrapper's contract (#1321 CR):
             every entry clears the three states, then the run sets what it set;
-          - the post-restart probe is a stub: no test calls a proxy;
+          - the post-restart probe is a stub: no test calls a proxy. #1722: its
+            verdict is a parameter, and so is what /health answers - the
+            classifier the branch consults (Test-UpstreamSlow) is the script's
+            own, real one;
           - the performed restart's `exit` (it would end the test host) becomes
-            a `return` from the slice. A statement placed after the branch then
-            tells which outcomes end the cycle and which go on.
+            a `return` from the slice, its value kept under $script:CycleExit.
+            A statement placed after the branch then tells which outcomes end
+            the cycle and which go on.
         Write-Log and Write-ProactiveJournal are the real ones. The helper
         dot-sources the script into ITS OWN scope and checks the sandbox before
         anything runs.
@@ -408,11 +412,16 @@ Describe 'Main wiring, run - a refused restart is journaled failed, never perfor
             $tail = [regex]::Match($Source.Substring($start), '(?m)^    \}\r?\n\}\r?\n\r?\n# Step 4: Real tool-call streaming test')
             if (-not $tail.Success) { throw 'the end of the proactive branch (before Step 4) was not found in claudish-watchdog.ps1' }
             $slice = $Source.Substring($start, $tail.Index)
-            $exitLine = 'exit $(if ($result.Ok) { 0 } else { 1 })'
+            # #1722 - the cycle ends on its verdict, read through the #1591
+            # classifier: an upstream that is slow is not a failed cycle.
+            $exitExpr = 'if ($verdictOk) { 0 } else { 1 }'
+            $exitLine = 'exit $(' + $exitExpr + ')'
             if (([regex]::Matches($slice, [regex]::Escape($exitLine))).Count -ne 1) {
                 throw "the performed restart's exit line was not found exactly once in the branch - refusing to run it ($exitLine)"
             }
-            return $slice.Replace($exitLine, 'return') + "`n" + '$script:CycleWentOn = $true'
+            # The `exit` would end the test host: its value is kept under
+            # $script:CycleExit, and the slice returns where the script exits.
+            return $slice.Replace($exitLine, ('$script:CycleExit = $(' + $exitExpr + '); return')) + "`n" + '$script:CycleWentOn = $true'
         }
         $script:ProactiveSlice = Get-ProactiveSlice (Read-WatchdogSource $script:WdRunPath)
 
@@ -420,15 +429,26 @@ Describe 'Main wiring, run - a refused restart is journaled failed, never perfor
         # own scope: the `Write-Log` and `Write-ProactiveJournal` the branch
         # calls are the script's own, pointed at the sandbox by its -ClaudishHome.
         function Invoke-ProactiveRun {
-            param($SandboxHome, $Deferral, [bool]$Performed, $Outcome, $Cut, [object]$CutCount = 12, [string]$Slice = $script:ProactiveSlice)
+            param($SandboxHome, $Deferral, [bool]$Performed, $Outcome, $Cut, [object]$CutCount = 12, [string]$Slice = $script:ProactiveSlice, $Probe, $Seat)
             # Kept under names no dot-sourced script assigns.
-            $run = @{ Deferral = $Deferral; Performed = $Performed; Outcome = $Outcome; Cut = $Cut; CutCount = $CutCount; Slice = $Slice }
+            $run = @{ Deferral = $Deferral; Performed = $Performed; Outcome = $Outcome; Cut = $Cut; CutCount = $CutCount; Slice = $Slice; Probe = $Probe; Seat = $Seat }
             . $script:WdRunPath -ClaudishHome $SandboxHome
             if ($ClaudishHome -ne $SandboxHome -or $LogPath -ne (Join-Path $SandboxHome 'watchdog.log')) {
                 throw 'the branch would run outside its sandbox - refused'
             }
             function Test-ProxyWithTools {
-                return [pscustomobject]@{ Ok = $true; Detail = 'stubbed probe - a test never calls a proxy' }
+                # #1722 - the probe's verdict is a parameter: by default the one
+                # every test had (a stream that answered), else a shape the real
+                # function returns for the case under test. Never a call.
+                if ($null -eq $run.Probe) { return [pscustomobject]@{ Ok = $true; Detail = 'stubbed probe - a test never calls a proxy' } }
+                return $run.Probe
+            }
+            function Get-ProxySeatRole {
+                # #1722 - what /health would say, without a call. The classifier
+                # (Test-UpstreamSlow) is the script's REAL one; this is its one
+                # door to the network, and every call is counted.
+                $script:SeatRoleCalls = [int]$script:SeatRoleCalls + 1
+                return $run.Seat
             }
             function Invoke-ClaudishDrainedRestart {
                 # The wrapper, in miniature (#1321 CR): the three states are
@@ -455,12 +475,15 @@ Describe 'Main wiring, run - a refused restart is journaled failed, never perfor
                 return $false
             }
             # A previous call's state must never survive into this one: the
-            # stub clears it, as the real wrapper does (claudish-drain.Tests.ps1).
+            # stub clears it, as the real wrapper does (claudish-drain-wait.Tests.ps1).
             $script:DrainDeferral = 'stale - a previous call'
             $script:DrainCutClients = 99
             $script:DrainPerformed = $true
             $script:DrainOutcome = 'success: stale'
             $script:CycleWentOn = $false
+            # #1722 - the readings of THIS run, never a previous one's.
+            $script:CycleExit = $null
+            $script:SeatRoleCalls = 0
             # What the main script computed before its proactive branch.
             $ProactiveMaxCut = [pscustomobject]@{ Value = 10; Source = 'test' }
             $uptimeHours = 30.5
@@ -579,6 +602,73 @@ Describe 'Main wiring, run - a refused restart is journaled failed, never perfor
         $records.Count | Should -Be 1
         $records[0][1] | Should -Be 'performed'
         $records[0][3] | Should -Be 'clients_cut=unknown (no /health signal); cap=10'
+    }
+
+    It 'a probe that times out after a proactive restart on a relay-nominal seat whose /health answers: UPSTREAM-SLOW, never "stream hung", and no exit 1 (#1722)' {
+        # The line two seats read on 13/12 and 14/12, and what the next
+        # ordinary tick called the same state. The classifier is the script's
+        # real one; /health is the stub.
+        $timeout = @{ Ok = $false; Hang = $true; TimedOut = $true; Detail = 'TIMEOUT after 60s - stream hung' }
+        $seat = [pscustomobject]@{ Answers = $true; Role = 'relay-nominal'; Detail = 'HTTP 200' }
+        Invoke-ProactiveRun -SandboxHome $script:RunHome -Performed $true -Cut 4 -Probe $timeout -Seat $seat
+        $log = Get-Content -LiteralPath $script:RunLog -Raw
+        $log | Should -Match 'After proactive restart: UPSTREAM-SLOW - probe unanswered after 60s; /health answers role=relay-nominal \(HTTP 200\) - the relay is alive and waiting on its hub, not hung'
+        $log | Should -Not -Match 'stream hung'
+        (@($log -split "`n" | Where-Object { $_ -match 'After proactive restart' }).Count) | Should -Be 1
+        $script:SeatRoleCalls | Should -Be 1
+        # A relay that is alive and waiting on its hub is not a failed cycle.
+        $script:CycleExit | Should -Be 0
+        $script:CycleWentOn | Should -BeFalse
+        # Nothing else moves: the one journal record is still the performed
+        # restart, and the next cycle numbers its own streak.
+        $records = @(Get-RunRecords $script:RunJournal)
+        $records.Count | Should -Be 1
+        $records[0][1] | Should -Be 'performed'
+        $records[0][3] | Should -Be 'clients_cut=4; cap=10'
+        $state = Get-Content -LiteralPath (Join-Path $script:RunHome 'watchdog-state.json') -Raw | ConvertFrom-Json
+        [int]$state.consecutiveUpstreamSlow | Should -Be 0
+        [int]$state.consecutiveHangs | Should -Be 0
+    }
+
+    It 'a probe that fails for any other reason after a proactive restart keeps its verdict and its exit 1 (#1722)' {
+        # Everything that is NOT the #1591 class, each one alone: /health
+        # silent, another role, or a stream that came back incomplete on a
+        # relay-nominal seat. The hang rule keeps the reading it always had.
+        $cases = @(
+            @{ Name = '/health silent'; TimedOut = $true; Answers = $false; Role = 'none'; Detail = 'no answer' }
+            @{ Name = 'a hub seat'; TimedOut = $true; Answers = $true; Role = 'hub'; Detail = 'HTTP 200' }
+            @{ Name = 'a relay in AUTONOMOUS'; TimedOut = $true; Answers = $true; Role = 'relay-autonomous'; Detail = 'HTTP 200' }
+            @{ Name = 'an incomplete stream on a relay-nominal seat'; TimedOut = $false; Answers = $true; Role = 'relay-nominal'; Detail = 'HTTP 200' }
+        )
+        foreach ($c in $cases) {
+            # A fresh sandbox per case: Write-Log appends, and a shared home
+            # would count the previous case's verdict line.
+            $caseHome = Join-Path $script:RunHome ('case-' + [guid]::NewGuid().ToString('n'))
+            New-Item -ItemType Directory -Path $caseHome -Force | Out-Null
+            $verdict = if ($c.TimedOut) { @{ Ok = $false; Hang = $true; TimedOut = $true; Detail = 'TIMEOUT after 60s - stream hung' } } else { @{ Ok = $false; Hang = $true; TimedOut = $false; Detail = 'stream incomplete (240 bytes, no message_stop)' } }
+            $seat = [pscustomobject]@{ Answers = $c.Answers; Role = $c.Role; Detail = $c.Detail }
+            Invoke-ProactiveRun -SandboxHome $caseHome -Performed $true -Cut 0 -Probe $verdict -Seat $seat
+            $log = Get-Content -LiteralPath (Join-Path $caseHome 'watchdog.log') -Raw
+            $lines = @($log -split "`n" | Where-Object { $_ -match 'After proactive restart' })
+            $lines.Count | Should -Be 1 -Because $c.Name
+            $lines[0] | Should -Match ('After proactive restart: ' + [regex]::Escape($verdict.Detail) + '\r?$') -Because $c.Name
+            $log | Should -Not -Match 'UPSTREAM-SLOW' -Because $c.Name
+            $script:CycleExit | Should -Be 1 -Because $c.Name
+            $script:CycleWentOn | Should -BeFalse -Because $c.Name
+        }
+    }
+
+    It 'a probe that answers after a proactive restart: the verdict line as before, exit 0, and /health is not asked (#1722)' {
+        Invoke-ProactiveRun -SandboxHome $script:RunHome -Performed $true -Cut 0 -Seat ([pscustomobject]@{ Answers = $true; Role = 'relay-nominal'; Detail = 'HTTP 200' })
+        $log = Get-Content -LiteralPath $script:RunLog -Raw
+        $log | Should -Match 'After proactive restart: stubbed probe'
+        $log | Should -Not -Match 'UPSTREAM-SLOW'
+        $script:CycleExit | Should -Be 0
+        # One /health call a cycle that needs none is a cost with no reading.
+        # (The classifier's own early return already makes a call on an Ok
+        # verdict free - the mutation bench's M3 survives for that reason,
+        # named as equivalent in the PR; this pin holds the /health cost.)
+        $script:SeatRoleCalls | Should -Be 0
     }
 
     It 'a deferral above the cap: one deferred record, never performed nor failed - and the cycle goes on' {

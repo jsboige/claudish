@@ -25,6 +25,7 @@ Planned-but-unimplemented work lives in `ROADMAP.md` (upstream-shaped) and `ROAD
 | Review / test / merge protocol — read before reviewing, merging or closing an issue | `docs/reference/review-protocol.md` |
 | Measurement protocol — read before a number or a verdict leaves the session | `docs/reference/measurement-protocol.md` |
 | Relay / hub diagnosis protocol — read before naming a mode, an outage or a validated change | `docs/reference/relay-diagnosis-protocol.md` |
+| Usage ledger (#1697 — one `usage-ledger/1` NDJSON line per finished upstream attempt; knobs, usage rule, join key) | `docs/reference/usage-ledger.md` |
 
 ## Fleet-Rollout Verification (hard rule, mandate 2026-09-12)
 
@@ -101,6 +102,7 @@ Gotchas (internals, capture reading, incidents: `docs/reference/relay-internals.
 - **An armed cascade is always hand-added and lives only in the container record (#141)** — `install-sidecar.ps1` never writes failover env, exits non-zero before gutting a live armed cascade; `-RebuildEnvFromContainer` recovers container-only state. Before any recreate: **diff by VALUE** — every container shows all 23 names.
 - **The relay branch must stay before `interceptWebTools` / `getHandlerForRequest` / `logRequest`** in the `/v1/messages` route — that ordering makes capture mode-aware for free.
 - **A forward connect failure gets exactly one retry (+250 ms) before falling through (#80 part 2)**; an absorbed retry does not `markFail`. A header deadline is never retried, nor is an HTTP 5xx (hysteresis owns it).
+- **A buffered (`stream`-less) forward has its own 900 s header deadline and is NEVER replayed locally (#1209)** — at expiry the relay returns the #79 recoverable turn (header `x-claudish-relay-sync-timeout`), no `markFail`; only a streamed one still falls through. Count with `(#1209)`.
 - **Two upstream failure signatures — only one is a client-side transport artifact**: a connect failure is client-side only under #80's precondition (hub independently reachable); TCP accepted + an invalid response is hub-end unavailability. Count WAN impact from the ingress IIS log, never the relay's tally.
 - **`hub HTTP 500` is the relay's reading — corroborate hub-side before hunting a provider** (#299 A / #318 pass-throughs; an empty hub log was never evidence of a healthy hub).
 - **A 5xx the hub RELAYS from its provider is passed through, never replayed (#1213)** — the hub marks it `x-claudish-upstream-error: 1`; the relay honours the exact marker on a 5xx only: no `markFail`, streak reset, one `(#1213)` console line. An UNMARKED 5xx still falls through (a hub-own failure); an old hub never sets it. Count pass-throughs with `(#1213)`, replays with `forward failed (hub HTTP`.
@@ -154,6 +156,8 @@ Failed-translation workflow: `claudish --model X --debug "say hello"` → `claud
 **`bun run test:strict` (#175) is how a review gets an opposable verdict from a noisy suite.** Comparison is by **reproduction, never by count**; the runner **refuses a verdict** (exit 3) when it cannot account for bun's own counters; the failing population is machine-dependent, in the gitignored `.test-strict-baseline.json`. Baseline (`--learn`) and bun-version caveats: `docs/reference/test-strict.md`.
 
 **Never mock HTTP with `Bun.serve` in a test file (#604).** Once any `node:http` server has lived in the `bun test` process — every `proxy-server-*.test.ts` route test is one — every `Bun.serve` created afterwards is unreachable. Use `packages/cli/src/test-support/stub-fetch.ts` (`installStubFetch` / `hangUntilAborted`): same wire semantics, no socket.
+
+**A test that resolves a path under the home wraps it in `sandboxedHomePath()` (#1696)** — at module load the gate refuses unless the test preload issued its sandbox proof and `homedir()` is the declared sandbox, so a `bun test` started outside the tree's `bunfig.toml` (no preload, real `~/.claudish`) goes red before its first hook; a wiring pin names any unwrapped `REAL_CONFIG_PATH`. Detail: `docs/reference/review-protocol.md` §Before you run the suite.
 
 **PowerShell ops scripts have their own suite**: `bun run test:scripts` (pwsh 7) and `test:scripts:win51` — **the interpreter the scheduled tasks actually use**; run both, they do not agree, and 5.1 ships. ⚠ **A `.ps1`/`.psm1` edit is also checked by `encoding-bom.Tests.ps1`** (#519) — a BOM-less file must stay pure ASCII, and a targeted `-Path <file>` run never executes that guard. ⚠ **Dot-sourcing `claudish-drain.ps1` clobbers `$ClaudishHome`** — a sandboxed test must assert on the log path too. Runbook: `docs/reference/ops-scripts.md`.
 
