@@ -5,7 +5,8 @@ import { wrapAnthropicError } from "./shared/anthropic-error.js";
 import { compressUpstreamRequestBody } from "./shared/upstream-compression.js";
 import { createResponseCapture, appendUpstreamError } from "./shared/response-capture.js";
 import { setServedModel } from "./shared/served-model-header.js";
-import { requestNumberFor } from "../fork/middleware/request-logger.js";
+import { keyedRequestNumberFor, requestNumberFor } from "../fork/middleware/request-logger.js";
+import { endUpstreamAttempt } from "../fork/usage-ledger.js";
 import { recordSessionBudgetOutput } from "../fork/session-budget.js";
 import { recordLaneBudgetOutput } from "../fork/lane-budget.js";
 import { stripUnsignedThinkingBlocks } from "./shared/thinking-signature.js";
@@ -319,6 +320,13 @@ export class NativeHandler implements ModelHandler {
     // 401 auth answer is identical plain vs gzipped). Kill switch and floor
     // live in upstream-compression.ts.
     const upstreamAbort = new AbortController();
+    // #1697 — dispatch → upstream headers, the ledger's `ttft_ms` anchor (the
+    // pump has no other timing).
+    const tFetch = performance.now();
+    // #1697 — the request number frozen at ingestion names the capture; the
+    // ledger joins on the KEYED number only (never the global-counter fallback).
+    const reqN = requestNumberFor(c.req);
+    const ledgerReqN = keyedRequestNumberFor(c.req);
     try {
       const wireBody = compressUpstreamRequestBody({
         capability: "gzip",
@@ -332,6 +340,7 @@ export class NativeHandler implements ModelHandler {
         body: wireBody,
         signal: upstreamAbort.signal,
       });
+      const headerLatencyMs = Math.round(performance.now() - tFetch);
 
       const contentType = anthropicResponse.headers.get("content-type") || "";
 
@@ -356,6 +365,7 @@ export class NativeHandler implements ModelHandler {
           provider: "Anthropic (native)",
           status: anthropicResponse.status,
           body: errText,
+          reqN: ledgerReqN,
         });
         log(`[Native] upstream ${anthropicResponse.status}: ${errText.slice(0, 200)}`);
         // Preserve Anthropic's own error envelope when it is valid JSON (it
@@ -373,7 +383,18 @@ export class NativeHandler implements ModelHandler {
       // Handle streaming
       if (contentType.includes("text/event-stream")) {
         log("[Native] Streaming response detected");
-        const cap = createResponseCapture("native", target, true, requestNumberFor(c.req));
+        const cap = createResponseCapture("native", target, true, reqN, {
+          status: anthropicResponse.status,
+          ledgerReqN,
+          provider: "Anthropic (native)",
+          headerLatencyMs,
+        });
+        // #1697 — the pump has no parsed frame state: it only ever regex-scanned
+        // `output_tokens`. The usage-bearing data lines (message_start, the
+        // terminal message_delta — a handful per stream) are handed ONCE here,
+        // at arrival, to the capture's ledger tap: the same coherent-triple
+        // rule as every other parser, on the frame the client is receiving.
+        // Bounded and never thrown: an unparsable line simply feeds nothing.
         // #780: a client cancel must end the upstream work. Before this, the
         // pump kept reading after the consumer left, so the abandoned turn was
         // billed upstream in full, and the capture was finalised `reason=error`
@@ -423,6 +444,15 @@ export class NativeHandler implements ModelHandler {
                     recordSessionBudgetOutput(c.req.raw, Number(m[1]));
                     // #1055 g2 — the same report feeds the harness-lane ledger.
                     recordLaneBudgetOutput(c.req.raw, Number(m[1]));
+                  }
+                  // #1697 — usage ledger tap (see the note beside the capture).
+                  try {
+                    const colon = line.indexOf(":");
+                    if (line.startsWith("data:") && colon > 0) {
+                      cap.usageFrame(JSON.parse(line.slice(colon + 1)));
+                    }
+                  } catch {
+                    // not a JSON frame — nothing to account
                   }
                 }
               }
@@ -495,6 +525,32 @@ export class NativeHandler implements ModelHandler {
       log("\n=== [NATIVE] Response ===");
       log(JSON.stringify(data, null, 2));
 
+      // #1697 — the non-streaming native path has NO capture (nothing taps a
+      // JSON body), so the ledger's end point is called directly: the attempt
+      // is finished, its usage is the message's own `usage` object — the three
+      // input counters stated together in one snapshot.
+      {
+        const u = (data as any)?.usage;
+        const num = (x: unknown): number | null =>
+          typeof x === "number" && Number.isFinite(x) && x >= 0 ? Math.trunc(x) : null;
+        const hasUsage = !!u && typeof u === "object";
+        endUpstreamAttempt(ledgerReqN, {
+          parser: "native",
+          model_served: target,
+          provider: "Anthropic (native)",
+          http: anthropicResponse.status,
+          status: "ok",
+          stop_reason: typeof (data as any)?.stop_reason === "string" ? (data as any).stop_reason : null,
+          closed: true,
+          usage_in: hasUsage ? num(u.input_tokens) ?? 0 : null,
+          usage_cache_read: hasUsage ? num(u.cache_read_input_tokens) ?? 0 : null,
+          usage_cache_create: hasUsage ? num(u.cache_creation_input_tokens) ?? 0 : null,
+          usage_out: hasUsage ? num(u.output_tokens) ?? 0 : null,
+          ttft_ms: null,
+          elapsed_ms: Math.round(performance.now() - tFetch),
+        });
+      }
+
       // #317: non-streaming native usage feeds the session budget too.
       {
         const n = Number((data as any)?.usage?.output_tokens);
@@ -526,6 +582,28 @@ export class NativeHandler implements ModelHandler {
       return jsonResponse;
     } catch (error) {
       log(`[Native] Fetch Error: ${error}`);
+      // #1697 — the upstream attempt died with no HTTP status (connect/TLS/
+      // transport): a finished attempt with nothing served, `broken` — never
+      // counted as a local refusal.
+      try {
+        endUpstreamAttempt(ledgerReqN, {
+          parser: "native",
+          model_served: target,
+          provider: "Anthropic (native)",
+          http: null,
+          status: "broken",
+          stop_reason: null,
+          closed: null,
+          usage_in: null,
+          usage_cache_read: null,
+          usage_cache_create: null,
+          usage_out: null,
+          ttft_ms: null,
+          elapsed_ms: Math.round(performance.now() - tFetch),
+        });
+      } catch {
+        // the ledger must never break the refusal
+      }
       return c.json(wrapAnthropicError(500, String(error)), 500);
     }
   }

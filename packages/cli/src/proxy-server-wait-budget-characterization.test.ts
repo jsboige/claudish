@@ -54,8 +54,10 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   FORWARD_HEADERS_TIMEOUT_MS,
+  FORWARD_HEADERS_TIMEOUT_SYNC_MS,
   MAX_FORWARD_HEADERS_TIMEOUT_MS,
   MIN_FORWARD_HEADERS_TIMEOUT_MS,
+  effectiveForwardHeadersTimeoutMs,
   resolveForwardHeadersTimeoutMs,
 } from "./fork/server/relay.js";
 import {
@@ -524,13 +526,31 @@ describe("#1647 — the end-to-end wait before the first byte: characterisation"
     expect(resolveForwardHeadersTimeoutMs()).toBe(600_000);
     Reflect.deleteProperty(process.env, "CLAUDISH_RELAY_HEADER_TIMEOUT_MS");
 
+    // #1209 — the buffered class has its own bound, and the knob never reaches
+    // it: a buffered turn never reads the knob, not even at the knob's ceiling.
+    expect(FORWARD_HEADERS_TIMEOUT_SYNC_MS).toBe(900_000);
+    process.env.CLAUDISH_RELAY_HEADER_TIMEOUT_MS = "600000";
+    expect(effectiveForwardHeadersTimeoutMs({ stream: true })).toBe(MAX_FORWARD_HEADERS_TIMEOUT_MS);
+    expect(effectiveForwardHeadersTimeoutMs({ stream: false })).toBe(
+      FORWARD_HEADERS_TIMEOUT_SYNC_MS
+    );
+    expect(effectiveForwardHeadersTimeoutMs({})).toBe(FORWARD_HEADERS_TIMEOUT_SYNC_MS);
+    Reflect.deleteProperty(process.env, "CLAUDISH_RELAY_HEADER_TIMEOUT_MS");
+
     // The monotonicity itself, on the code's shape: ONE deadline, computed once
     // for the relayed turn, and every later header leg — the connect legs and
     // each re-forward — draws what remains of it. Never a fresh budget.
     const relay = source("./fork/server/relay.ts");
     expect(count(relay, "const headerDeadlineAt = Date.now() + headerTimeoutMs;")).toBe(1);
     expect(count(relay, "Math.max(0, headerDeadlineAt - Date.now())")).toBe(2);
-    expect(count(relay, "headerTimeoutMs: number = resolveForwardHeadersTimeoutMs()")).toBe(1);
+
+    // #1209 — the ONE read is still the parameter default, and the CLASS picks
+    // the budget there: a streamed turn reads the knob, a buffered one takes its
+    // own constant. Neither is read inside a header leg.
+    const oneRead = "headerTimeoutMs: number = effectiveForwardHeadersTimeoutMs(body)";
+    expect(count(relay, oneRead)).toBe(1);
+    expect(count(relay, ": resolveForwardHeadersTimeoutMs()")).toBe(1);
+    expect(count(relay, "? FORWARD_HEADERS_TIMEOUT_SYNC_MS")).toBe(1);
 
     // …and the relay's phase is the HEADER phase: what follows the headers is
     // outside this deadline, by the source's own statement.

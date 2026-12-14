@@ -12,7 +12,7 @@
 import type { Context } from "hono";
 import { log } from "../../../logger.js";
 import { createResponseCapture } from "../response-capture.js";
-import { requestNumberFor } from "../../../fork/middleware/request-logger.js";
+import { keyedRequestNumberFor, requestNumberFor } from "../../../fork/middleware/request-logger.js";
 import { messageStartUsage } from "./message-start-usage.js";
 import { toAnthropicUsage } from "./usage-cache-split.js";
 
@@ -31,7 +31,11 @@ export function createOllamaJsonlStream(
   // carried before bb170b97: an uninstrumented lane is indistinguishable from
   // a silent one. Mandate: capture every lane, no exception.
   const reqN = requestNumberFor(c.req);
-  const cap = createResponseCapture("ollama", opts.modelName, true, reqN);
+  // #1697 — the same capture feeds the usage ledger (status handed once here).
+  const cap = createResponseCapture("ollama", opts.modelName, true, reqN, {
+    status: response.status,
+    ledgerReqN: keyedRequestNumberFor(c.req),
+  });
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
   let isClosed = false;
@@ -50,6 +54,8 @@ export function createOllamaJsonlStream(
       const send = (event: string, data: any) => {
         if (!isClosed) {
           controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+          // #1697 — the usage ledger reads the frame the client just received.
+          if (event === "message_start" || event === "message_delta") cap.usageFrame(data);
         }
       };
 

@@ -1019,6 +1019,24 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
         @($probeBounds | Sort-Object -Unique).Count | Should -Be 2
     }
 
+    It '#1617: the state is read as UTF-8 BY NAME at its two sites - the collector and the drain each read what the collector writes (red if -Encoding UTF8 goes)' {
+        $read = @(Get-CollectorCommands 'Get-Content' | Where-Object { $_.Extent.Text.Contains('$StatePath') })
+        $read.Count | Should -Be 1
+        $read[0].Extent.Text | Should -Match '-Encoding UTF8'
+        # The module's docker read: docker writes UTF-8, 5.1 reads ANSI when
+        # no encoding is named.
+        $moduleText = [System.IO.File]::ReadAllText((Join-Path $script:ScriptsRoot 'lib\claudish-engine.psm1'))
+        $eventsFn = $moduleText.IndexOf('function Invoke-DockerEventsBounded')
+        $probeFn = $moduleText.IndexOf('function Invoke-DockerProbeBounded')
+        $eventsFn | Should -BeGreaterThan 0
+        $probeFn | Should -BeGreaterThan $eventsFn
+        $body = $moduleText.Substring($eventsFn, $probeFn - $eventsFn)
+        ([regex]::Matches($body, 'Get-Content -LiteralPath \$(outFile|errFile)[^\r\n]*-Encoding UTF8')).Count | Should -Be 2
+        ([regex]::Matches($body, 'Get-Content -LiteralPath \$(outFile|errFile)(?![^\r\n]*-Encoding)')).Count | Should -Be 0
+        $drainText = [System.IO.File]::ReadAllText((Join-Path $script:ScriptsRoot 'claudish-drain.ps1'))
+        $drainText | Should -Match 'Get-Content -LiteralPath \$path -Raw -Encoding UTF8 -ErrorAction Stop\r?\n\s+if \(-not \[string\]::IsNullOrWhiteSpace\(\$raw\)\) \{ \$state = \$raw \| ConvertFrom-Json \}'
+    }
+
     It '#1454: the ORDER of a rung is pinned — the tail-path slice read runs BEFORE the depth probe of the same depth' {
         # The newest-K set only moves forward (lines are appended, the oldest
         # are rotated away), so "covered after the read" implies "covered at
@@ -1385,7 +1403,7 @@ exit /b 0
                 return [PSCustomObject]@{ Since = $since; StateText = $state }
             }
 
-            function Start-FeCollector([string]$Tag, [int]$BudgetSec = 0, [string]$HealthUrl = 'http://127.0.0.1:1/health', [int]$DockerTimeoutSec = 0, [int]$IoPriority = -99) {
+            function Start-FeCollector([string]$Tag, [int]$BudgetSec = 0, [string]$HealthUrl = 'http://127.0.0.1:1/health', [int]$DockerTimeoutSec = 0, [int]$IoPriority = -99, [int]$StateMaxBytes = 0) {
                 $out = Join-Path $script:FeScratch ('fe-{0}.out.log' -f $Tag)
                 $err = Join-Path $script:FeScratch ('fe-{0}.err.log' -f $Tag)
                 [void]$script:FeLaunched.Add($out)
@@ -1402,6 +1420,7 @@ exit /b 0
                 # -99 = "not passed": 0 (VeryLow) and -1 (the kill switch) are
                 # real values of the collector's parameter (#1619 a).
                 if ($IoPriority -ne -99) { $a += @('-IoPriority', "$IoPriority") }
+                if ($StateMaxBytes -gt 0) { $a += @('-StateMaxBytes', "$StateMaxBytes") }
                 $argLine = (@($a | ForEach-Object { '"' + $_ + '"' })) -join ' '
                 $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -WindowStyle Hidden `
                     -WorkingDirectory $script:ScriptsRoot -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
@@ -2237,6 +2256,71 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
             $st.Last.WatermarkReason | Should -Be 'held-not-measured'
             $st.Last.SkippedFromUtc | Should -Be ''
             $st.Last.SkippedToUtc | Should -Be ''
+        }
+
+        It '#1617: a ring entry written as UTF-8 is read back UNCHANGED - the state no longer doubles on every tick (5.1 read it as ANSI: 301 bytes to 5 239 506 in 16 cycles, po-2028)' {
+            # The collector is launched as powershell.exe -File, so this runs
+            # under Windows PowerShell 5.1 on both legs of the suite.
+            $utf8 = New-Object System.Text.UTF8Encoding($false)
+            $fx = Initialize-FeFixture -Mode 'ok'
+            $ring = '2026-12-12T05:58:06.528000000Z|[Failover] WALK sonnet one-shot (HTTP 429 on nominal claude-sonnet-5-5) ' + [string][char]0x2192 + ' glm-coding'
+            $stateJson = '{"SinceUtc":"' + $fx.Since + '","Seen":["' + $ring + '"],"InstanceId":"","History":[]}'
+            [System.IO.File]::WriteAllText((Join-Path $script:FeHome 'failover-events-state.json'), $stateJson, $utf8)
+
+            $run = Start-FeCollector -Tag 'utf8-state'
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $text = [System.IO.File]::ReadAllText((Join-Path $script:FeHome 'failover-events-state.json'), $utf8)
+            # the old entry is carried by the ring, character for character...
+            $text.Contains($ring) | Should -Be $true
+            # ...and nowhere its cp1252 reading of the arrow's three UTF-8
+            # bytes (a-circumflex, dagger, quotation single): the doubling
+            $text.Contains(([string][char]0x00E2 + [string][char]0x2020 + [string][char]0x2019)) | Should -Be $false
+            (Get-Item (Join-Path $script:FeHome 'failover-events-state.json')).Length | Should -BeLessThan 20000
+        }
+
+        It '#1617: a state ABOVE the cap is not parsed - the top-level watermark is salvaged from its head and the tick runs on it, never on a lookback over the backlog' {
+            $utf8 = New-Object System.Text.UTF8Encoding($false)
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $now = Initialize-FeBacklogFixture -BacklogMinutes 90 -SliceLines @()
+            $sinceText = $now.AddMinutes(-90).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
+            # the shape the collector writes: Last, History, then the
+            # top-level watermark right before WatermarkReason, then the
+            # ring. The last tick's own open is a slice EARLIER than the
+            # watermark, so a salvage that took the first "SinceUtc" in the
+            # file would land one slice too early - and skip one.
+            $olderText = $now.AddMinutes(-120).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
+            $pad = ('x' * 4000)
+            $stateJson = '{"Last": {"AtUtc": "' + $sinceText + '", "SinceUtc": "' + $olderText + '"}, "History": [{"AtUtc": "' + $sinceText + '", "Note": "' + $pad + '"}], "SinceUtc": "' + $sinceText + '", "WatermarkReason": "held-not-measured", "SliceMinutes": 30, "Seen": ["' + $pad + '"], "InstanceId": ""}'
+            [System.IO.File]::WriteAllText((Join-Path $script:FeHome 'failover-events-state.json'), $stateJson, $utf8)
+
+            $run = Start-FeCollector -Tag 'state-cap' -StateMaxBytes 2048
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $out = Read-FeShared $run.Out
+            $out | Should -Match ('\[failover-events\] WARN state is \d+ bytes, above the 2048-byte cap: watermark salvaged \(' + [regex]::Escape($sinceText) + '\), ring and history dropped')
+            $out | Should -Match ('step docker-logs-since t=\d+\.\ds timeout=\d+s slice=30m since=' + [regex]::Escape($sinceText) + '\(watermark\)')
+            $st = Read-FeState
+            $st.Last.SinceSource | Should -Be 'watermark'
+            # the shim answers nothing at depth 0, so the tick is held - on
+            # the SAME watermark, which the rewritten (small) state carries
+            $st.WatermarkReason | Should -Be 'held-not-measured'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $sinceText)
+        }
+
+        It '#1617: a state above the cap whose head carries no top-level watermark is read as ABSENT, and says so' {
+            $utf8 = New-Object System.Text.UTF8Encoding($false)
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $now = Initialize-FeBacklogFixture -BacklogMinutes 90 -SliceLines @()
+            $pad = ('x' * 4000)
+            $stateJson = '{"Last": {"AtUtc": "2026-12-12T05:58:06.528Z"}, "History": [{"Note": "' + $pad + '"}]}'
+            [System.IO.File]::WriteAllText((Join-Path $script:FeHome 'failover-events-state.json'), $stateJson, $utf8)
+
+            $run = Start-FeCollector -Tag 'state-cap-absent' -StateMaxBytes 2048
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $out = Read-FeShared $run.Out
+            $out | Should -Match '\[failover-events\] WARN state is \d+ bytes, above the 2048-byte cap, and its head carries no top-level watermark: read as absent \(one lookback window\)'
+            $st = Read-FeState
+            $st.Last.SinceSource | Should -Be 'lookback'
         }
 
         It '#1454: a WEDGED depth probe is not a measurement — killed at its bound, the tick ends inside its budget, NOT MEASURED, watermark held' {

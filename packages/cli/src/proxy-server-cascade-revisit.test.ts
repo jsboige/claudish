@@ -28,6 +28,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { createProxyServer } from "./proxy-server.js";
 import { onNominalSuccess, resetFailoverForTests } from "./fork/failover.js";
+import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import type { ProxyServer } from "./types.js";
 
 // Distinct range from the other in-process route tests (19700+, 19851/19951).
@@ -36,7 +37,7 @@ const UPSTREAM_PORT = 19963;
 const UPSTREAM_BASE = `http://127.0.0.1:${UPSTREAM_PORT}`;
 
 const CONFIG_DIR = join(homedir(), ".claudish");
-const REAL_CONFIG_PATH = join(CONFIG_DIR, "config.json");
+const REAL_CONFIG_PATH = sandboxedHomePath(join(CONFIG_DIR, "config.json"));
 let configBackup: string | null = null;
 let configExisted = false;
 

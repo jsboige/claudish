@@ -23,6 +23,7 @@ import { createProxyServer } from "../proxy-server.js";
 import type { ProxyServer } from "../types.js";
 import { resolveDefaultProvider } from "../default-provider.js";
 import { envDescribe } from "../test-support/env-gate";
+import { sandboxedHomePath } from "../test-support/sandboxed-home-path";
 
 // ---------------------------------------------------------------------------
 // Shared test infrastructure
@@ -90,7 +91,7 @@ function releaseStderr(): string {
 // We use direct backup-and-restore of the real ~/.claudish/config.json instead.
 // Each test that mutates config must call sandboxHome() in setup and the
 // `afterEach` will restore via clearHomeSandbox().
-const REAL_CONFIG_PATH = join(process.env.HOME ?? tmpdir(), ".claudish", "config.json");
+const REAL_CONFIG_PATH = sandboxedHomePath(join(process.env.HOME ?? tmpdir(), ".claudish", "config.json"));
 let realConfigBackup: string | null = null;
 let realConfigExisted = false;
 

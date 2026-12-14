@@ -53,6 +53,7 @@ import {
   UPSTREAM_ERROR_MARKER,
 } from "./handlers/shared/upstream-error-marker.js";
 import { createProxyServer } from "./proxy-server.js";
+import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import type { ProxyServer } from "./types.js";
 
 // ---- harness -----------------------------------------------------------------
@@ -62,7 +63,7 @@ const PROXY_PORT = 19996;
 const UPSTREAM_BASE = "http://127.0.0.1:39996"; // never dialed: fetch intercepted
 
 const CONFIG_DIR = join(homedir(), ".claudish");
-const REAL_CONFIG_PATH = join(CONFIG_DIR, "config.json");
+const REAL_CONFIG_PATH = sandboxedHomePath(join(CONFIG_DIR, "config.json"));
 let configBackup: string | null = null;
 let configExisted = false;
 

@@ -2593,7 +2593,12 @@ function Get-DrainFailoverTickState {
     if (-not (Test-Path -LiteralPath $path)) { return $null }
     $state = $null
     try {
-        $raw = Get-Content -LiteralPath $path -Raw -ErrorAction Stop
+        # UTF-8 BY NAME: the collector writes this file as UTF-8 without a
+        # BOM (Write-CollectorState). Under Windows PowerShell 5.1 Get-Content
+        # decodes as the ANSI code page when no encoding is named (#1617,
+        # measured po-2028, 13/12), which mangles every non-ASCII character
+        # of the ring and the reasons read back here.
+        $raw = Get-Content -LiteralPath $path -Raw -Encoding UTF8 -ErrorAction Stop
         if (-not [string]::IsNullOrWhiteSpace($raw)) { $state = $raw | ConvertFrom-Json }
     } catch {
         # A corrupt state is the collector's own not-measured shape: report
