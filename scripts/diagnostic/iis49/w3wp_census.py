@@ -11,7 +11,9 @@ Windows only: on another platform ``census`` says so and returns 2.
 Usage: python -I scripts/diagnostic/iis49/w3wp_census.py [interval_s=5]
 
 A worker without a performance-counter instance reads ``<no instance>`` and -1:
-that is a reading, not a zero.
+that is a reading, not a zero. A seat that runs no worker pool at all (no
+``w3wp.exe``) reads ``w3wp processes=0  pdh instances=0`` and exits 0: zero
+workers is a reading, not an error.
 """
 import ctypes
 import os
@@ -23,6 +25,16 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:                  # -I keeps the script's directory out of sys.path
     sys.path.insert(0, HERE)
 import hold_probe as hp  # noqa: E402
+
+COLUMNS = "pid    active  cpu_pct_core  threads  handles  ws_mb  pool"
+
+
+def no_pool_reading(rc, dt, rc2):
+    """The reading of a seat with no worker pool: zero workers, and the raw code for the evidence."""
+    return ["w3wp processes=0  pdh instances=0  collect_rc=%d  interval_s=%.1f  "
+            "(no worker pool: pdh array error %#x)" % (rc, dt, rc2),
+            COLUMNS,
+            "active_total=0"]
 
 
 def census(dt=5.0):
@@ -42,6 +54,11 @@ def census(dt=5.0):
     buf = ctypes.create_string_buffer(size.value + 64)
     rc2 = pdh.PdhGetFormattedCounterArrayW(a.hc, 0x400, ctypes.byref(size), ctypes.byref(cnt), buf)
     if rc2 != 0:
+        # No worker-pool instance is a reading, not an error: with no w3wp.exe the wildcard
+        # counter expands to no instance and this call answers PDH_CSTATUS_NO_INSTANCE /
+        # NO_COUNTER. The census states the zero and keeps the raw code for the evidence.
+        if not any(s["name"].lower() == "w3wp.exe" for s in hp.spi_snapshot().values()):
+            return no_pool_reading(rc, dt, rc2), 0
         return ["pdh array error %#x" % rc2], 1
     arr = ctypes.cast(buf, ctypes.POINTER(hp.PDH_ITEM * cnt.value))[0]
     inst = {}
@@ -59,7 +76,7 @@ def census(dt=5.0):
     procs = sorted(pid for pid, s in s2.items() if s["name"].lower() == "w3wp.exe")
     out = ["w3wp processes=%d  pdh instances=%d  collect_rc=%d  interval_s=%.1f"
            % (len(procs), len(inst), rc, dt),
-           "pid    active  cpu_pct_core  threads  handles  ws_mb  pool"]
+           COLUMNS]
     tot_active = 0
     for pid in procs:
         prev = s1.get(pid)

@@ -879,6 +879,12 @@ def write_summary(out, s):
 def validate_args(duration_s, interval_s, ka_idle_s, ctl_delay_s):
     """The refusal reasons, empty when the run parameters are acceptable."""
     errs = []
+    for flag, v in (("--duration-s", duration_s), ("--interval-s", interval_s),
+                    ("--ka-idle-s", ka_idle_s), ("--ctl-delay-s", ctl_delay_s)):
+        if not math.isfinite(v):
+            errs.append("%s must be a finite number" % flag)
+    if errs:
+        return errs                 # a non-finite bound makes every range check below meaningless
     if not 0 < duration_s <= MAX_DURATION_S:
         errs.append("--duration-s must be in (0, %g]" % MAX_DURATION_S)
     if interval_s < 1 or ka_idle_s < interval_s:
@@ -919,12 +925,15 @@ def main():
                   f"queued={b['queued']} arrived={b['arrived']} rejected={b['rejected']} urls={b['urls'][:3]}")
         return 0
     errs = validate_args(args.duration_s, args.interval_s, args.ka_idle_s, args.ctl_delay_s)
+    if args.ctl_every < 1 or args.ka5_ctl_every < 1 or args.ka30_ctl_every < 1:
+        errs.append("--ctl-every, --ka5-ctl-every and --ka30-ctl-every must be >= 1")
     try:
         iis_hp, pipe_hp, hub_hp = parse_hp(args.iis), parse_hp(args.pipe), parse_hp(args.hub)
     except ValueError as e:
         errs.append(str(e))
     if errs:
         ap.error("; ".join(errs))
+    hub_ip, hub_port = hub_hp
     configure(args.host, pipe_hp, iis_hp)
     os.makedirs(args.out, exist_ok=True)
 
@@ -939,7 +948,6 @@ def main():
         ctx.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
     except AttributeError:
         pass
-    hub_ip, hub_port = hub_hp
     tag = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     rec = Recorder(os.path.join(args.out, f"legs-{tag}.csv"), FIELDS)
     rec_s = Recorder(os.path.join(args.out, f"sys-{tag}.csv"), FIELDS_S)

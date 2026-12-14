@@ -153,6 +153,25 @@ class ArgTests(unittest.TestCase):
         self.assertTrue(hp.validate_args(600, 5, 3, 12))
         self.assertEqual(hp.validate_args(600, 5, 5, 12), [])
 
+    def test_a_bound_must_be_a_number(self):
+        """NaN compares False to every range check: refused by name, never admitted as unpaced."""
+        nan = float("nan")
+        for args in ((600, nan, 30, 12), (nan, 5, 30, 12), (600, 5, nan, 12), (600, 5, 30, nan)):
+            got = hp.validate_args(*args)
+            self.assertEqual(len(got), 1, (args, got))
+            self.assertIn("must be a finite number", got[0])
+
+    def test_main_refuses_a_control_cadence_below_one(self):
+        """--ctl-every 0 would divide by zero in the control thread, mid-run: refused at the door."""
+        argv = ["prog", "--out", tempfile.gettempdir(), "--ctl-every", "0"]
+        old, sys.argv = sys.argv, argv
+        try:
+            with self.assertRaises(SystemExit):
+                with _silent_stderr():
+                    hp.main()
+        finally:
+            sys.argv = old
+
     def test_the_control_delay_must_exceed_the_slow_threshold(self):
         self.assertTrue(hp.validate_args(600, 5, 30, 9))
         self.assertTrue(hp.validate_args(600, 5, 30, 8.9))
@@ -560,6 +579,17 @@ class _silent_stderr:
         return False
 
 
+class CensusReadingTests(unittest.TestCase):
+    def test_a_seat_without_a_worker_pool_is_a_reading(self):
+        """No w3wp.exe: the wildcard counter answers no instance -- the census states zero, exit 0."""
+        code = -0x7ffff82d                       # PDH_CSTATUS_NO_COUNTER, measured on a seat without IIS
+        lines = w3wp_census.no_pool_reading(0, 5.0, code)
+        self.assertTrue(lines[0].startswith("w3wp processes=0  pdh instances=0"), lines[0])
+        self.assertIn("pdh array error %#x" % code, lines[0])
+        self.assertEqual(lines[1], w3wp_census.COLUMNS)
+        self.assertEqual(lines[2], "active_total=0")
+
+
 @unittest.skipUnless(IS_WIN, "kernel32 / ntdll / iphlpapi / pdh are Windows only")
 class WindowsOnlyTests(unittest.TestCase):
     def test_the_four_libraries_load_once(self):
@@ -627,6 +657,32 @@ class WindowsOnlyTests(unittest.TestCase):
         self.assertIn(rc, (0, 1))
         self.assertTrue(lines)
         self.assertTrue(lines[0].startswith("w3wp processes=") or lines[0].startswith("pdh unavailable"))
+
+    def test_main_reaches_its_first_csv_header(self):
+        """main() as committed: it starts, every leg writes its CSV header, the bound stops it.
+
+        Every target is a closed loopback port (the legs record a connect error, never raise) and
+        --busy-ctl-s 0 drops the busy child: no socket leaves this machine, nothing reaches the
+        entry. A run that cannot start is red here, not in the field.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            old_argv = sys.argv
+            sys.argv = ["prog", "--out", td, "--duration-s", "1", "--interval-s", "1",
+                        "--ka-idle-s", "1", "--ctl-delay-s", "12", "--busy-ctl-s", "0",
+                        "--host", "127.0.0.1", "--iis", "127.0.0.1:1", "--pipe", "127.0.0.1:1",
+                        "--hub", "127.0.0.1:1"]
+            try:
+                with _silent_stdout():
+                    rc = hp.main()
+            finally:
+                sys.argv = old_argv
+                hp.configure("models.myia.io", ("127.0.0.1", 18182), ("127.0.0.1", 443))
+            self.assertEqual(rc, 0)
+            legs = [f for f in os.listdir(td) if f.startswith("legs-") and f.endswith(".csv")]
+            self.assertEqual(len(legs), 1, os.listdir(td))
+            with open(os.path.join(td, legs[0]), encoding="utf-8") as f:
+                self.assertEqual(next(csv.reader(f)), list(hp.FIELDS))
+            self.assertIn("summary.json", os.listdir(td))
 
 
 @unittest.skipIf(IS_WIN, "the lazy loader's refusal is only observable off Windows")
