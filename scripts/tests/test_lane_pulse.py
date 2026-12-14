@@ -39,6 +39,20 @@ has a named mutant, applied to a COPY of the script:
     (exit 2), not a window. `_counts` drops a zero and refuses an empty label:
     an answer carrying either shape neither invents a tag nor passes the
     archive control on a normalisation.
+  * AN ANSWER IS THE ENVELOPE THE TOOL SERVES (G, H, I). `success` must be
+    true and `pgCensusWindow` `complete` -- said, never assumed -- and
+    `censusCounts` must be there. The tool is fail-closed: it serves no
+    count without saying it read the whole window, so an answer that does
+    not say so is refused, and so is a bare counts object (it carries no
+    proof). Review 14/12: an envelope without its proof recorded a zero
+    day, exit 0. Mutants G, H and I make each of the three optional again.
+  * A MAP IS CHECKED BEFORE IT IS READ (J). `byDayTag: []` raised an
+    attribute error (exit 1) where this contract promises a refusal (exit
+    2). Mutant J drops the shape check. A sweep type-flips every field of
+    the envelope, on either answer: none is recorded, none crashes.
+  * A FILE THE TOOL DID NOT SERVE IS REFUSED (K). The tool answers text; a
+    stray byte is refused like an unreadable file, never a traceback. A
+    byte-order mark is read. Mutant K drops that refusal.
 
 How a mutant is killed: `_apply` writes the mutated script to a copy and points
 every child run at it; `_expect_red` then replays ONE named behaviour pin
@@ -52,9 +66,9 @@ skipped rather than dropped in silence, a lane absent from a reading reported
 as ABSENT rather than 0, and the view's day window.
 
 Every fixture is synthetic, written under a fresh temporary directory; the
-census answers have the shape `roosync_dashboard` measured on 14/12 (the
-envelope with `censusCounts`, and the bare counts object) with invented
-numbers. No transcript or dashboard content of a real seat enters this file.
+census answers have the envelope `roosync_dashboard` serves (`handleCensus`:
+`success`, `pgCensusWindow`, `censusCounts`) with invented numbers. No
+transcript or dashboard content of a real seat enters this file.
 
 Run standalone (no pytest needed):
     python -I scripts/tests/test_lane_pulse.py
@@ -182,11 +196,135 @@ def pin_an_empty_day_is_recorded_as_empty(root):
     assert (line["total"], line["byTag"], line["byAuthor"]) == (0, {}, {}), line
 
 
-def pin_the_bare_counts_object_is_an_answer_too(root):
+def pin_a_bare_counts_object_is_refused(root):
+    # the counts alone carry no proof: an answer is the envelope the tool serves
     first, second = _pair()
     done, path = _record(root, first["censusCounts"], second["censusCounts"])
+    _refused(done, path, "a bare counts object carries no proof")
+
+
+def _set(payload, path, value):
+    """A copy of `payload` where `path` holds `value`."""
+    out = json.loads(json.dumps(payload))
+    node = out
+    for key in path[:-1]:
+        node = node[key]
+    node[path[-1]] = value
+    return out
+
+
+_SIDES = ("--from", "--from-until")
+
+
+def _refused_on_both_sides(root, first, second, cripple, needle, label):
+    """The crippled answer is refused as `--from` and as `--from-until`. A needle
+    may hold one `%s`: the argument the crippled answer was read from."""
+    for side in (0, 1):
+        pair = [first, second]
+        pair[side] = cripple(pair[side])
+        done, out = _record(root, pair[0], pair[1], name="c%d" % side)
+        wanted = needle % _SIDES[side] if "%s" in needle else needle
+        try:
+            _refused(done, out, wanted)
+        except AssertionError as exc:
+            raise AssertionError("%s on %s: %s" % (label, _SIDES[side], exc))
+
+
+def pin_an_envelope_without_its_proof_is_refused(root):
+    # Review 14/12 (po-2025): `{"censusCounts": {...}}` recorded a zero day,
+    # exit 0. The tool is fail-closed -- it never serves counts without saying
+    # it read the whole window -- so an answer that does not say it is refused.
+    def without(*keys):
+        return lambda answer: {k: v for k, v in answer.items() if k not in keys}
+
+    def with_(**patch):
+        return lambda answer: dict(answer, **patch)
+
+    def bare_counts(answer):
+        return {"censusCounts": answer["censusCounts"]}
+
+    said, window, counts = "does not say so", "is not complete", "has no censusCounts"
+    cases = [
+        ("both proofs absent", bare_counts, said),
+        ("success absent", without("success"), said),
+        ("window absent", without("pgCensusWindow"), window),
+        ("counts absent", without("censusCounts"), counts),
+        ("success null", with_(success=None), said),
+        ("window null", with_(pgCensusWindow=None), window),
+        ("success 1", with_(success=1), said),
+        ('success "true"', with_(success="true"), said),
+        ("success false", with_(success=False), said),
+    ]
+    for index, (label, cripple, needle) in enumerate(cases):
+        # the zero day the review saw recorded, and a day that carries rows
+        for filled in (False, True):
+            first, second = _pair() if filled else _pair(tags={}, lanes={})
+            _refused_on_both_sides(root, first, second, cripple, needle,
+                                   "%s (%s day)" % (label, "filled" if filled else "zero"))
+
+
+def pin_a_map_that_is_not_an_object_is_refused(root):
+    # Review 14/12 (po-2025): `byDayTag: []` raised an attribute error, exit 1.
+    # The shape is checked before the map is read, on every map, on either answer.
+    first, second = _pair()
+    not_an_object = [None, [], ["x"], "x", 5, 1.5, True]
+    for index, value in enumerate(not_an_object):
+        for name in ("byTag", "byAuthor", "byDay", "byDayTag", ("byDayTag", DAY)):
+            shown = name if isinstance(name, str) else "byDayTag[%s]" % name[1]
+            path = ("censusCounts",) + ((name,) if isinstance(name, str) else name)
+
+            def cripple(answer, path=path, value=value):
+                return _set(answer, path, value)
+            _refused_on_both_sides(root, first, second, cripple,
+                                   "%s (%%s) is not an object" % shown, "%s = %r" % (shown, value))
+
+
+def pin_a_type_flipped_envelope_is_never_recorded_nor_crashed(root):
+    # The sweep behind the two pins above: every field of the envelope read
+    # with a type it never has. Exit 2, the cause named, nothing written -- a
+    # crash (exit 1) or a line is a survivor of this class.
+    first, second = _pair()
+    flips = [
+        (("success",), [None, False, 0, 1, "true", "True", [], {}]),
+        (("pgCensusWindow",), [None, "", "partial", "timeout", "no-url", 1, True, [], {}]),
+        (("censusCounts",), [None, [], "x", 5, True]),
+        (("censusCounts", "total"), [None, True, -1, 1.5, "13", [], {}]),
+    ]
+    for path, values in flips:
+        for value in values:
+            for side in (0, 1):
+                pair = [first, second]
+                pair[side] = _set(pair[side], path, value)
+                done, out = _record(root, pair[0], pair[1], name="t")
+                where = "%s = %r on %s" % (".".join(path), value, _SIDES[side])
+                assert done.returncode == 2, (where, done.returncode, done.stdout, done.stderr)
+                assert done.stderr.startswith("refused: "), (where, done.stderr)
+                assert not os.path.exists(out), (where, "a refused record wrote a file")
+
+
+def pin_a_file_that_is_not_utf8_is_refused(root):
+    # The tool answers text. A byte no UTF-8 reader can read is refused like a
+    # file that cannot be read; a byte-order mark is read.
+    first, second = _pair()
+    other = os.path.join(root, "u-until.json")
+    _write(other, second)
+
+    def recorded(since_file, name):
+        out = os.path.join(root, name + ".jsonl")
+        return _run(["record", "--since", SINCE, "--until", UNTIL, "--from", since_file,
+                     "--from-until", other, "--at", AT1, "--file", out]), out
+
+    stray = os.path.join(root, "stray.json")
+    with open(stray, "wb") as handle:
+        handle.write(json.dumps(first).encode("ascii").replace(b'"lane-b"', b'"lane-b\xe9"'))
+    done, out = recorded(stray, "stray")
+    _refused(done, out, "is not UTF-8")
+    marked = os.path.join(root, "marked.json")
+    with open(marked, "wb") as handle:
+        handle.write(b"\xef\xbb\xbf" + json.dumps(first).encode("ascii"))
+    done, out = recorded(marked, "marked")
     assert done.returncode == 0, (done.returncode, done.stderr)
-    assert json.loads(_lines(path)[0])["total"] == 13
+    assert json.loads(_lines(out)[0])["total"] == 13
 
 
 def pin_windows_are_utc_midnights(root):
@@ -457,6 +595,39 @@ def mutant_F_any_instant_is_a_day(root):
     _expect_red("F", pin_windows_are_utc_midnights, root)
 
 
+def mutant_G_the_proof_of_success_is_optional_again(root):
+    """An envelope that does not say it succeeded is read as one that did."""
+    _apply(root, "mutant_G", ('    if payload.get("success") is not True:',
+                              '    if "success" in payload and payload["success"] is not True:'))
+    _expect_red("G", pin_an_envelope_without_its_proof_is_refused, root)
+
+
+def mutant_H_the_proof_of_the_window_is_optional_again(root):
+    """An envelope that does not say its window is complete is read as complete."""
+    _apply(root, "mutant_H", ('    if payload.get("pgCensusWindow") != "complete":',
+                              '    if "pgCensusWindow" in payload and payload["pgCensusWindow"] != "complete":'))
+    _expect_red("H", pin_an_envelope_without_its_proof_is_refused, root)
+
+
+def mutant_I_counts_are_not_required(root):
+    """An envelope without `censusCounts` is not refused: the read crashes."""
+    _apply(root, "mutant_I", ('    if "censusCounts" not in payload:', "    if False:"))
+    _expect_red("I", pin_an_envelope_without_its_proof_is_refused, root)
+
+
+def mutant_J_a_map_is_not_checked_before_it_is_read(root):
+    """`byDayTag` that is not an object is iterated: the attribute error is back."""
+    _apply(root, "mutant_J", ('        if not isinstance(counts[name], dict):', "        if False:"))
+    _expect_red("J", pin_a_map_that_is_not_an_object_is_refused, root)
+
+
+def mutant_K_a_file_that_is_not_text_is_read(root):
+    """A stray byte is no longer refused: the decode error is back."""
+    _apply(root, "mutant_K", ("    except UnicodeDecodeError as exc:",
+                              "    except ArithmeticError as exc:"))
+    _expect_red("K", pin_a_file_that_is_not_utf8_is_refused, root)
+
+
 def pin_the_stamp_the_reader_skips_is_refused(root):
     # `--at nope` used to be written, then skipped by every reading: a line the
     # day's view never counted. The write refuses what the reader refuses.
@@ -498,7 +669,7 @@ def pin_an_empty_label_is_refused(root):
 PINS = [
     pin_the_day_is_the_difference_of_two_windows,
     pin_an_empty_day_is_recorded_as_empty,
-    pin_the_bare_counts_object_is_an_answer_too,
+    pin_a_bare_counts_object_is_refused,
     pin_windows_are_utc_midnights,
     pin_windows_that_do_not_nest_are_refused,
     pin_a_moved_archive_is_refused,
@@ -518,12 +689,21 @@ PINS = [
     pin_a_negative_day_window_is_refused,
     pin_a_zero_count_is_not_kept,
     pin_an_empty_label_is_refused,
+    pin_an_envelope_without_its_proof_is_refused,
+    pin_a_map_that_is_not_an_object_is_refused,
+    pin_a_type_flipped_envelope_is_never_recorded_nor_crashed,
+    pin_a_file_that_is_not_utf8_is_refused,
     mutant_A_negative_difference_written,
     mutant_B_missing_map_is_empty,
     mutant_C_non_ascii_file,
     mutant_D_first_reading_wins,
     mutant_E_no_archive_control,
     mutant_F_any_instant_is_a_day,
+    mutant_G_the_proof_of_success_is_optional_again,
+    mutant_H_the_proof_of_the_window_is_optional_again,
+    mutant_I_counts_are_not_required,
+    mutant_J_a_map_is_not_checked_before_it_is_read,
+    mutant_K_a_file_that_is_not_text_is_read,
 ]
 
 

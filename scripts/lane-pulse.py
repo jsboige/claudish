@@ -29,9 +29,10 @@ WHY A DAY IS THE DIFFERENCE OF TWO WINDOWS (measured 14/12)
     roosync_dashboard(action:"census", aggregate:true,
                       tags:["DONE","BLOCKED","DEGRADED"], since:<instant>)
 
-answers a `censusCounts` object: `total`, `byTag`, `byDay`, `byDayTag`,
-`byAuthor` (`machine:workspace` -> n) and `byDashboard`, over the ARCHIVED
-rows created at or after `since`. Two measured facts shape the protocol:
+answers an ENVELOPE: `success`, `pgCensusWindow`, and a `censusCounts`
+object -- `total`, `byTag`, `byDay`, `byDayTag`, `byAuthor`
+(`machine:workspace` -> n) and `byDashboard` -- over the ARCHIVED rows
+created at or after `since`. Two measured facts shape the protocol:
 
   * the aggregate carries NO author-by-day cross. `byAuthor` is cumulative
     over the window; `byDayTag` is per day but fleet-wide.
@@ -59,8 +60,18 @@ cannot vouch for (exit 2, no line):
   * a tag difference that differs from the day's own tally (`byDayTag[D]` of
     the first window), or a total that differs from `byDay[D]` -- the archive
     moved between the two readings: read the pair again;
-  * a census that did not succeed, whose `pgCensusWindow` is not `complete`,
-    or whose payload lacks one of the maps -- a missing map is not a zero.
+  * a payload that is not the envelope the tool serves. `success` must BE
+    true and `pgCensusWindow` must BE `complete` -- said, never assumed.
+    The tool is fail-closed (an answer it could not serve is `success`
+    false and carries no counts), so an envelope without `success`, without
+    `pgCensusWindow` or without `censusCounts` is not an answer that says
+    what it read. A bare counts object is refused for the same reason: it
+    carries no proof (review 14/12: `{"censusCounts": {...}}` used to
+    record a zero day, exit 0);
+  * a payload that lacks one of the maps -- a missing map is not a zero --
+    or whose map is not an object: `byDayTag: []` used to raise, exit 1
+    (same review), where this contract promises a refusal;
+  * a file that is not UTF-8 (the tool serves text).
 
 A reading is a floor that only rises: rows of day D archived later raise the
 next reading of D. That is why a pass re-reads the last few closed days, and
@@ -154,17 +165,28 @@ def _counts(value, what):
 
 
 def load_window(payload, what):
-    """One census answer: the counts of the rows created at or after its `since`."""
+    """One census answer: the counts of the rows created at or after its `since`.
+
+    The answer is the envelope the tool serves, and nothing else. `success`,
+    `pgCensusWindow` and `censusCounts` are read with `.get`, so an absent
+    field reads as absent: the tool never serves a count without saying it
+    read the whole window, and an answer that does not say it is refused."""
     if not isinstance(payload, dict):
         raise Refused("the census payload %s is not a JSON object" % what)
-    if "success" in payload and payload["success"] is not True:
-        raise Refused("the census %s did not succeed (success is not true)" % what)
-    if "pgCensusWindow" in payload and payload["pgCensusWindow"] != "complete":
+    if payload.get("success") is not True:
+        bare = (" -- a bare counts object carries no proof: save the whole answer the tool serves"
+                if "total" in payload and "byTag" in payload else "")
+        raise Refused("the census %s did not succeed, or does not say so (`success` is %r, not "
+                      "true)%s" % (what, payload.get("success"), bare))
+    if payload.get("pgCensusWindow") != "complete":
         raise Refused("the census window %s is not complete (%r): a count over part of "
-                      "the window is not a reading" % (what, payload["pgCensusWindow"]))
-    counts = payload["censusCounts"] if "censusCounts" in payload else payload
+                      "the window is not a reading" % (what, payload.get("pgCensusWindow")))
+    if "censusCounts" not in payload:
+        raise Refused("the census payload %s has no censusCounts: the tool serves counts only "
+                      "with a served window -- read the pair again" % what)
+    counts = payload["censusCounts"]
     if not isinstance(counts, dict):
-        raise Refused("censusCounts %s is not an object" % what)
+        raise Refused("censusCounts %s is not an object: %r" % (what, counts))
     total = counts.get("total")
     if isinstance(total, bool) or not isinstance(total, int) or total < 0:
         raise Refused("total %s is not a non-negative integer: %r" % (what, total))
@@ -172,6 +194,10 @@ def load_window(payload, what):
         if name not in counts:
             raise Refused("the census payload %s has no %s: a missing map is not a zero"
                           % (what, name))
+        # The shape is checked BEFORE the map is read: a map that is not an
+        # object is refused here, never an attribute error two lines later.
+        if not isinstance(counts[name], dict):
+            raise Refused("%s %s is not an object: %r" % (name, what, counts[name]))
     by_day = _counts(counts["byDay"], "byDay %s" % what)
     by_day_tag = {}
     for day, tags in counts["byDayTag"].items():
@@ -191,6 +217,9 @@ def read_payload(path, what):
             text = handle.read()
     except OSError as exc:
         raise Refused("cannot read %s (%s): %s" % (path, what, exc))
+    except UnicodeDecodeError as exc:
+        raise Refused("the census payload %s is not UTF-8 (%s): the tool serves text -- save "
+                      "the answer as served" % (what, exc))
     try:
         return json.loads(text)
     except ValueError as exc:
