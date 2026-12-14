@@ -294,6 +294,22 @@ Lecture :
 - **Toute modification d'un `settings.json`** est annoncée avant, avec une sauvegarde, puis suivie d'une republication de l'instantané. Une modification non annoncée est un incident.
 - Le **repoint de `ANTHROPIC_BASE_URL`** reste un remplacement d'une seule ligne, fait par l'opérateur de la machine (01/10). La matrice détaillée vit sur le dashboard interne : le dépôt est **public**, jamais d'adresse interne dans une issue.
 
+### Phase L — Pouls par lane (#1337 point 3)
+
+Deuxième série quotidienne du verdict maîtrise/blocage (la première est le magasin de `lane-matrix.py`). Au **premier tir de chaque jour UTC**, pour chacun des **3 derniers jours clos** D :
+
+1. Deux `roosync_dashboard` `action:"census"`, `aggregate:true`, tags `DONE`/`BLOCKED`/`DEGRADED`, sans `type` (toute la flotte) : l'un avec `since` = minuit UTC de D, l'autre avec `since` = minuit UTC de D+1. **Les deux à la même passe**, chaque réponse enregistrée dans `.tmp/`.
+2. `python -I scripts/lane-pulse.py record --since <minuit D> --until <minuit D+1> --from <D.json> --from-until <D+1.json>` : une ligne d'agrégats par jour dans `~/.claudish/lane-pulse.jsonl` (local, hors git) — `total`, `byTag`, `byAuthor` (`machine:workspace` → n), rien d'autre.
+3. `python -I scripts/lane-pulse.py read --days 7` sert la série ; `--lane machine:workspace` ajoute le compte d'une lane.
+
+Pourquoi des jours clos seulement, et pourquoi deux lectures : le census ne compte que les **rangées archivées** et son agrégat ne croise pas auteur × jour. Mesuré le 14/12 : lu vers 01Z avec `since` = ce minuit, il a répondu `total: 0` — les cycles du jour étaient encore dans les vues vivantes des dashboards. Une série du jour même compterait les dashboards qui condensent et taireait les lanes calmes. Les rangées du jour D sont donc le premier comptage moins le second, par auteur comme par étiquette.
+
+- **Un refus n'écrit rien** (exit 2) : fenêtre qui n'est pas minuit → minuit + 24 h, deux lectures qui ne s'emboîtent pas, archive qui a bougé entre les deux (le total ou une étiquette diffère du tally du jour), census non réussi ou au `pgCensusWindow` autre que `complete`. **Relire la paire**, jamais forcer la ligne. Contrat complet de l'instrument : `docs/reference/traffic-analysis.md` §Scripts, rangée `lane-pulse.py`.
+- **Une lecture est un plancher qui ne fait que monter** : des rangées archivées plus tard relèvent la prochaine lecture du jour. D'où les 3 derniers jours clos à chaque passe ; `read` garde la plus récente par jour.
+- **Σ`byTag` peut dépasser `total`** (une rangée porte deux étiquettes) ; un zéro est absent de la ligne, jamais écrit.
+- **Le pouls n'est pas l'activité d'une lane** : il compte des rangées `DONE`/`BLOCKED`/`DEGRADED` archivées. Une lane que `read --lane` dit `absente` n'a pas de rangée comptée ; c'est dit `absente`, jamais `0`, et ce n'est pas une lane arrêtée.
+- Le fichier est local au siège qui enregistre. Le point (4) de #1337 (lecture croisée avec le magasin des séries, dans `lane-daily-report.py` / `fleet-dashboard.py`) n'est pas construit.
+
 ### Phase 3 — Trafic et leak-policy
 
 ```
