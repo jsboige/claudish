@@ -190,6 +190,12 @@ param(
     [int]$HistoryCap = 96,
     [int]$SeenCap = 200,
 
+    # #1617: a state file above this many bytes is not parsed. The watermark
+    # is salvaged from the head of the file, the ring and the history are
+    # dropped. A healthy state is tens of KB; the runaway measured on po-2028,
+    # 13/12 was 1 306 140 861 bytes and every read of it cost the tick.
+    [int]$StateMaxBytes = 4194304,
+
     # The I/O priority the collector raises ITS OWN process to at start,
     # #1619 a: 0 VeryLow, 1 Low, 2 Normal (the default), 3 High (refused for
     # a process without the privilege: a WARN, and the tick runs on). -1
@@ -310,9 +316,54 @@ $LogPath   = Join-Path $ClaudishHome 'failover-events.log'
 $StatePath = Join-Path $ClaudishHome 'failover-events-state.json'
 
 function Read-CollectorState {
+    # Returns the state object, or $null. A note for the trace is left in
+    # $script:StateReadNote and emitted at SCRIPT level: this function's
+    # output is assigned, so a line written here would be captured into
+    # $state instead of reaching stdout.
+    $script:StateReadNote = ''
     if (-not (Test-Path -LiteralPath $StatePath)) { return $null }
+    $bytes = 0
+    try { $bytes = (Get-Item -LiteralPath $StatePath -ErrorAction Stop).Length } catch { $bytes = 0 }
+    if ($bytes -gt $StateMaxBytes) {
+        # #1617: A STATE ABOVE THE CAP IS NOT PARSED. ConvertFrom-Json on the
+        # runaway measured on po-2028, 13/12 (1.3 GB) spent the whole tick and
+        # grew with every pass. The top-level watermark is the one fact worth
+        # keeping: it is written right before WatermarkReason
+        # (Add-Member order below), so it is read from the head of the file
+        # by pattern, without parsing anything. The ring and the history are
+        # dropped: the boundary lines of the next window may be written twice.
+        $salvaged = ''
+        try {
+            $want = [int][Math]::Min(8388608, $bytes)
+            $head = New-Object byte[] $want
+            $n = 0
+            $fs = [System.IO.File]::OpenRead($StatePath)
+            try {
+                while ($n -lt $want) {
+                    $r = $fs.Read($head, $n, $want - $n)
+                    if ($r -le 0) { break }
+                    $n += $r
+                }
+            } finally { $fs.Dispose() }
+            $text = [System.Text.Encoding]::UTF8.GetString($head, 0, $n)
+            $m = [regex]::Match($text, '"SinceUtc"\s*:\s*"([^"]+)"\s*,\s*"WatermarkReason"')
+            if ($m.Success) { $salvaged = $m.Groups[1].Value }
+        } catch { $salvaged = '' }
+        if ([string]::IsNullOrWhiteSpace($salvaged)) {
+            $script:StateReadNote = ('[failover-events] WARN state is {0} bytes, above the {1}-byte cap, and its head carries no top-level watermark: read as absent (one lookback window)' -f $bytes, $StateMaxBytes)
+            return $null
+        }
+        $script:StateReadNote = ('[failover-events] WARN state is {0} bytes, above the {1}-byte cap: watermark salvaged ({2}), ring and history dropped' -f $bytes, $StateMaxBytes, $salvaged)
+        return [PSCustomObject]@{ SinceUtc = $salvaged; SliceMinutes = $null; History = @(); Seen = @() }
+    }
     try {
-        $raw = Get-Content -LiteralPath $StatePath -Raw -ErrorAction Stop
+        # UTF-8 BY NAME. Write-CollectorState writes UTF-8 without a BOM;
+        # under Windows PowerShell 5.1 Get-Content decodes as the ANSI code
+        # page when no encoding is named, and every non-ASCII character of a
+        # ring entry came back as several - re-encoded on write, so the state
+        # DOUBLED on every tick (#1617: 301 bytes to 5 239 506 in 16 cycles,
+        # reproduced po-2028, 13/12). pwsh 7 defaults to UTF-8.
+        $raw = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 -ErrorAction Stop
         if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
         return ($raw | ConvertFrom-Json)
     } catch {
@@ -355,6 +406,7 @@ function Get-InstanceId {
 
 $tickStart = (Get-Date).ToUniversalTime()
 $state = Read-CollectorState
+if (-not [string]::IsNullOrWhiteSpace($script:StateReadNote)) { Write-Output $script:StateReadNote }
 
 # THE SLICE THIS TICK ASKS FOR (#1605). Carried in the state, because a read
 # killed at its bound must shrink the NEXT window and nothing else can pass

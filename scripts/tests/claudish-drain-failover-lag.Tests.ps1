@@ -212,6 +212,24 @@ exit 0
         (Get-DrainFailoverTickState -ClaudishHome $script:LagHome).SliceMinutes | Should -Be 30
     }
 
+    It 'the state reader decodes UTF-8 BY NAME - a non-ASCII character of a reason survives the round trip (#1617)' {
+        # The collector writes this file as UTF-8 without a BOM. Under
+        # Windows PowerShell 5.1 Get-Content decoded it as the ANSI code
+        # page when no encoding was named: on po-2028 (13/12) the same
+        # mismatch made the collector's state DOUBLE on every tick. The
+        # reader's reasons are truncated at 120 characters, so a mangled
+        # one is also a different one.
+        Reset-DrainFixture
+        $arrow = [string][char]0x2192
+        $reason = 'window holds a line at 2026-12-12T05:28:29.615Z ' + $arrow + ' sonnet nominal'
+        Write-LagState -BehindMinutes 5 -CoherenceReason $reason
+        $read = Get-DrainFailoverTickState -ClaudishHome $script:LagHome
+        $read.CoherenceReason | Should -Be $reason
+        $read.CoherenceReason.Contains($arrow) | Should -Be $true
+        # ...and no cp1252 reading of the arrow's three UTF-8 bytes
+        $read.CoherenceReason.Contains([string][char]0x00E2) | Should -Be $false
+    }
+
     It 'a 26 h-old watermark with a bogus slice NEVER produces ok (#1679 A1)' {
         # The end-to-end half of the same pin: the state carries
         # "SliceMinutes": 9999 and a 26 h-old watermark, and the collector
