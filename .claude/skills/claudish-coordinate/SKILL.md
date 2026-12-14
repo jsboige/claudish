@@ -122,6 +122,7 @@ Procédure, seuils et canaux : `docs/reference/lane-surveillance.md`. À chaque 
    levier proposé) ; aucun changement de cascade ni de qui paie sans accord explicite du user.
 4. **Relais au `global`** — une seule entrée `ASK-USER` titrée « Relais coordinateur : lanes arrêtées et
    gestes en attente du user », distincte de celle des questions de la lane, mise à jour sur changement.
+5. **Pouls par lane** (#1337) — au premier tir du jour UTC : recette et refus dans `reference.md` § Pouls par lane.
 
 ### Phase 3 — Trafic et leak-policy (cycle complet)
 
