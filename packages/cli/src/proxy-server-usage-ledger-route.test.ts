@@ -3,8 +3,13 @@
  * `/v1/messages` route, the real `handleWithCascade` loop and the real
  * `logRequest` ingestion (same harness contract as
  * proxy-server-role-failover-route.test.ts: in-process proxy on a node:http
- * server, custom endpoints answered by a fetch stub, `~/.claudish/config.json`
- * backed up and restored).
+ * server, custom endpoints answered by a fetch stub) — with one deliberate
+ * difference: the custom endpoints live in a SCRATCH config that the suite
+ * names through `CLAUDISH_CONFIG_PATH` (#791, the lever of
+ * proxy-server-shutdown-socket.test.ts). This file resolves no path under the
+ * home, so it never backs up, rewrites or removes `~/.claudish/config.json`
+ * (#1696): started outside the tree, where no home sandbox is loaded, it has
+ * nothing of the operator's to touch.
  *
  * What only this layer can see:
  *  - pin 8: a cascade walk is TWO finished upstream attempts — two lines, one
@@ -26,8 +31,8 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resetFailoverForTests, setRoleNominalResolver } from "./fork/failover.js";
 import { __resetUsageLedger, __usageLedgerIdle, usageLedgerHealth } from "./fork/usage-ledger.js";
@@ -42,10 +47,11 @@ const PROXY_PORT = 19899;
 const UPSTREAM_PORT = 19998;
 const UPSTREAM_BASE = `http://127.0.0.1:${UPSTREAM_PORT}`;
 
-const CONFIG_DIR = join(homedir(), ".claudish");
-const REAL_CONFIG_PATH = join(CONFIG_DIR, "config.json");
-let configBackup: string | null = null;
-let configExisted = false;
+// #1696: the suite names its own config file through CLAUDISH_CONFIG_PATH
+// (#791) — a scratch file under the OS temp dir, never a path under the home.
+// The proxy re-reads it per `loadConfig()` call, so it stays in place until
+// the proxy is shut down (afterEach).
+const SCRATCH_CONFIG_PATH = join(tmpdir(), `claudish-ledger-route-config-${process.pid}.json`);
 
 const LEDGER_DIR = join(tmpdir(), `claudish-ledger-route-${process.pid}`);
 /** The pin-7 blocker: a FILE where the ledger directory should be. */
@@ -81,6 +87,9 @@ const SANDBOX_ENV_KEYS = [
   "CLAUDISH_RELAY_UPSTREAM",
   "CLAUDISH_USAGE_LEDGER",
   "CLAUDISH_USAGE_LEDGER_DIR",
+  // #1696: neutralized like the rest, then set to SCRATCH_CONFIG_PATH below —
+  // an outer CLAUDISH_CONFIG_PATH comes back by name, never assumed unset.
+  "CLAUDISH_CONFIG_PATH",
 ];
 const savedEnv: Record<string, string | undefined> = {};
 
@@ -263,9 +272,6 @@ beforeEach(() => {
   wallEndpoints = new Set(["nm"]);
   rmSync(LEDGER_DIR, { recursive: true, force: true });
 
-  configExisted = existsSync(REAL_CONFIG_PATH);
-  configBackup = configExisted ? readFileSync(REAL_CONFIG_PATH, "utf-8") : null;
-  mkdirSync(CONFIG_DIR, { recursive: true });
   const ep = (name: string) => ({
     kind: "simple",
     url: `${UPSTREAM_BASE}/${name}/v1`,
@@ -273,7 +279,7 @@ beforeEach(() => {
     apiKey: "test-key",
   });
   writeFileSync(
-    REAL_CONFIG_PATH,
+    SCRATCH_CONFIG_PATH,
     JSON.stringify({ customEndpoints: { "nom-ep": ep("nm"), "s0-ep": ep("s0") } }),
     "utf-8"
   );
@@ -283,6 +289,7 @@ beforeEach(() => {
     delete process.env[k];
   }
   process.env.CLAUDISH_USAGE_LEDGER_DIR = LEDGER_DIR;
+  process.env.CLAUDISH_CONFIG_PATH = SCRATCH_CONFIG_PATH;
   globalThis.fetch = (async (input: any, init: any) => {
     const url = typeof input === "string" ? input : String(input?.url ?? "");
     if (!url.startsWith(UPSTREAM_BASE)) return realFetch(input, init);
@@ -301,15 +308,10 @@ afterEach(async () => {
     await activeProxy.shutdown();
     activeProxy = null;
   }
-  if (configBackup !== null) {
-    writeFileSync(REAL_CONFIG_PATH, configBackup, "utf-8");
-  } else if (!configExisted && existsSync(REAL_CONFIG_PATH)) {
-    try {
-      rmSync(REAL_CONFIG_PATH);
-    } catch {}
-  }
-  configBackup = null;
-  configExisted = false;
+  // #1696: only now is the scratch config gone — the proxy is down, so no
+  // per-request `loadConfig()` can read a missing file. The outer
+  // CLAUDISH_CONFIG_PATH comes back with the SANDBOX_ENV_KEYS loop below.
+  rmSync(SCRATCH_CONFIG_PATH, { force: true });
   for (const k of SANDBOX_ENV_KEYS) {
     if (savedEnv[k] === undefined) delete process.env[k];
     else process.env[k] = savedEnv[k];
