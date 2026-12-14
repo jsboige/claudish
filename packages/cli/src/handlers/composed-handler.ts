@@ -42,7 +42,7 @@ import { createResponsesStreamHandler } from "./shared/stream-parsers/openai-res
 import { createAnthropicPassthroughStream } from "./shared/stream-parsers/anthropic-sse.js";
 import { createOllamaJsonlStream } from "./shared/stream-parsers/ollama-jsonl.js";
 import { createGeminiSseStream } from "./shared/stream-parsers/gemini-sse.js";
-import { requestNumberFor } from "../fork/middleware/request-logger.js";
+import { keyedRequestNumberFor, requestNumberFor } from "../fork/middleware/request-logger.js";
 import { wallMarkerLine } from "./shared/traffic-markers.js";
 import { withFirstUsefulEventWatchdog, boundRetryUpstream } from "./shared/first-event-watchdog.js";
 import {
@@ -53,6 +53,7 @@ import {
 } from "./shared/stream-parsers/policy-refusal.js";
 import { collectAnthropicSseToMessage } from "./shared/collect-sse-message.js";
 import { appendConnectionError, appendUpstreamError } from "./shared/response-capture.js";
+import { endUpstreamAttempt } from "../fork/usage-ledger.js";
 import {
   classifyContextOverflow,
   estimatePayloadTokens,
@@ -1597,6 +1598,10 @@ export class ComposedHandler implements ModelHandler {
           code: conn.code,
           endpoint,
           elapsed_ms: performance.now() - startTime,
+          // #1697 — the served-line pair (see appendConnectionError).
+          ledgerModel: this.bareModelName,
+          ledgerProvider: this.provider.name,
+          reqN: keyedRequestNumberFor(c.req),
         });
         logStderr(`Error: ${msg}`);
         reportError({
@@ -1826,6 +1831,10 @@ export class ComposedHandler implements ModelHandler {
               provider: this.provider.displayName,
               status: response.status,
               body: probeText,
+              // #1697 — the served-line pair (see appendUpstreamError).
+              ledgerModel: this.bareModelName,
+              ledgerProvider: this.provider.name,
+              reqN: keyedRequestNumberFor(c.req),
             });
             return this.buildPolicyRefusalResponse(c, payload, refusal.message);
           }
@@ -1877,6 +1886,28 @@ export class ComposedHandler implements ModelHandler {
             logStderr(
               `Error [${this.provider.displayName}]: HTTP ${retryResp.status} after auth retry. Check API key.`
             );
+            // #1697 — the re-authenticated fetch is a finished upstream attempt
+            // too: without this end point the route's local-answer rule would
+            // publish the upstream's own refusal as `refused_local`.
+            try {
+              endUpstreamAttempt(keyedRequestNumberFor(c.req), {
+                parser: null,
+                model_served: this.bareModelName || null,
+                provider: this.provider.name || null,
+                http: retryResp.status,
+                status: "upstream_error",
+                stop_reason: null,
+                closed: null,
+                usage_in: null,
+                usage_cache_read: null,
+                usage_cache_create: null,
+                usage_out: null,
+                ttft_ms: null,
+                elapsed_ms: null,
+              });
+            } catch {
+              // the ledger must never break the handler
+            }
             reportError({
               error: new Error(errorText),
               providerName: this.provider.name,
@@ -2014,6 +2045,10 @@ export class ComposedHandler implements ModelHandler {
           provider: this.provider.displayName,
           status: response.status,
           body: errorText,
+          // #1697 — the served-line pair (see appendUpstreamError).
+          ledgerModel: this.bareModelName,
+          ledgerProvider: this.provider.name,
+          reqN: keyedRequestNumberFor(c.req),
         });
         log(`[${this.provider.displayName}] Error: ${errorText}`);
         const hint = getRecoveryHint(response.status, errorText, this.provider.displayName);

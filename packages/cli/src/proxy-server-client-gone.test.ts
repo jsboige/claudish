@@ -86,13 +86,14 @@ import { resetOpenRouterCatalogForTests } from "./providers/catalog-resolvers/op
 import type { ProviderTransport } from "./providers/transport/types.js";
 import { createProxyServer } from "./proxy-server.js";
 import { envDescribe } from "./test-support/env-gate.js";
+import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import { hangUntilAborted, installStubFetch } from "./test-support/stub-fetch.js";
 import type { ProxyServer } from "./types.js";
 
 // ---- harness -----------------------------------------------------------------
 
 const CONFIG_DIR = join(homedir(), ".claudish");
-const REAL_CONFIG_PATH = join(CONFIG_DIR, "config.json");
+const REAL_CONFIG_PATH = sandboxedHomePath(join(CONFIG_DIR, "config.json"));
 let configBackup: string | null = null;
 let configExisted = false;
 

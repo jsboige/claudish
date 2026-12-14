@@ -150,6 +150,17 @@ BeforeAll {
         return $fn.Extent.Text
     }
 
+    # #1664 - the text of ONE top-level assignment of the scanner ($Name
+    # without its dollar), lifted the same way: a pin reads a pattern and its
+    # markers where they live instead of copying them.
+    function Get-ScanAssignment([string]$Name) {
+        $tokens = $null; $errs = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($script:ScanPath, [ref]$tokens, [ref]$errs)
+        $a = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and ($n.Left -is [System.Management.Automation.Language.VariableExpressionAst]) -and ($n.Left.VariablePath.UserPath -eq $Name) }, $false)
+        if (-not $a) { throw ("assignment of " + $Name + " not found in the scanner") }
+        return $a.Right.Extent.Text
+    }
+
     # A seat clock at a FIXED offset — UTC+1, Paris in winter. Built from the
     # offset and not from a zone id: the pin must mean the same thing on a
     # seat, on a UTC runner, under either interpreter.
@@ -1430,6 +1441,32 @@ Describe 'split-brain-scan' {
         }
     }
 
+    Context 'ROSTER PATTERN AND ITS MARKERS (#1664)' {
+        # The scanner finds a line by an ORDINAL search for three literal
+        # markers and only then applies the pattern (INCREMENTAL CRON ROSTER,
+        # in the scanner: 256 MiB walked at 90-495 MB/s against 16-37 for the
+        # pattern alone). Its comment states the contract - a new shape in
+        # the pattern needs its marker - and named a pin no test carried:
+        # each marker dropped went red only through the roster's effect pins
+        # (review of #1659). This is the pin, under the name the comment gives.
+
+        It 'every shape of the roster pattern is reached through its marker: each alternative of the pattern carries one of the markers, and each marker serves one' {
+            $pattern = [string](Invoke-Expression (Get-ScanAssignment 'rosterPattern'))
+            $marks = @(Invoke-Expression (Get-ScanAssignment 'rosterMarks'))
+            $marks.Count | Should -Be 3
+            $alts = @($pattern -split '\|')      # the pattern alternates at its top level only
+            $alts.Count | Should -Be 4
+            foreach ($alt in $alts) {
+                $plain = $alt -replace '\\(.)', '$1'      # the regex's own escapes undone: \{ is a literal brace
+                (@($marks | Where-Object { $plain.Contains($_) })).Count | Should -BeGreaterOrEqual 1 -Because ('this shape is reached by no marker: ' + $alt)
+            }
+            foreach ($m in $marks) {
+                $served = @($alts | Where-Object { ($_ -replace '\\(.)', '$1').Contains($m) })
+                ($served.Count -gt 0) | Should -BeTrue -Because ('this marker reaches no shape of the pattern: ' + $m)
+            }
+        }
+    }
+
     Context 'INCREMENTAL CRON ROSTER (#1639)' {
         # The roster keeps a per-file state and reads, per run, only what is
         # new. Every pin here is a way that promise can break silently: a
@@ -1673,6 +1710,55 @@ Describe 'split-brain-scan' {
             $l3 = Get-ScanLine $r3.Out '  roster scan:'
             $l3 | Should -Match 'files 1 \(new 0, grown 1, unchanged 0, reset 0, gone 0\)'
             (Get-ScanField $l3 'read') | Should -Be ($open.Length + 1)
+            $r3.Out | Should -Match 'roster: 2 distinct armings \| 1 workspace dirs \| 2 prompt roots'
+            $r3.Code | Should -Be 0
+        }
+
+        It 'a file that shrinks INSIDE its open last line is still a SHRUNK file: read in full again (reset), and what the replaced file held is forgotten (#1664)' {
+            $root = New-ScanRoot
+            New-Item -ItemType Directory (Join-Path $root 'ws-a') -Force | Out-Null
+            $p = Join-Path $root 'ws-a\sess-1.jsonl'
+            $state = Join-Path (Split-Path -Parent $root) 'state.json'
+            $now = [datetime]::UtcNow
+            $a = New-RosterLines ($now.AddHours(-3)) 'call_aaaaaaaa' 'aaaaaaaa'
+            $b = New-RosterLines ($now.AddHours(-2)) 'call_bbbbbbbb' 'bbbbbbbb' '23 */6' 'Harvest the pool beta:two (cron).'
+            $d = New-RosterLines ($now.AddHours(-1)) 'call_dddddddd' 'dddddddd' '23 */6' 'Watch the pool gamma:three (cron).'
+
+            # 1. arming A is read; B's first line is being written (no feed yet)
+            Write-LfFile $p (@(New-PadLine 1) + $a + @($b[0])) -NoFinalLf
+            $len1 = (Get-Item -LiteralPath $p).Length
+            $traceEnd = $len1 - $b[0].Length             # what the state saves: the offset right after A's last line
+            $r1 = Invoke-ScanState $root $state
+            (Get-ScanLine $r1.Out '  roster scan:') | Should -Match 'files 1 \(new 1, grown 0, unchanged 0, reset 0, gone 0\)'
+            $r1.Out | Should -Match 'roster: 1 distinct armings \| 1 workspace dirs \| 1 prompt roots'
+            $r1.Out | Should -Match 'sweep the pool'
+            $r1.Code | Should -Be 0
+
+            # 2. the file is REPLACED: A is gone, B is whole, D's first line is
+            #    open and shorter than B's open line was. The file SHRANK and
+            #    is still longer than its saved trace end - the arm of the
+            #    reconcile that the SHRUNK fixture above never lets decide.
+            $cut = $d[0].Substring(0, $d[0].Length - 1)
+            Write-LfFile $p (@(New-PadLine 2) + $b + @($cut)) -NoFinalLf -ageDays 4
+            $len2 = (Get-Item -LiteralPath $p).Length
+            ($len2 -lt $len1) | Should -BeTrue -Because 'the fixture must SHRINK the file'
+            ($len2 -ge $traceEnd) | Should -BeTrue -Because 'the fixture must leave the file longer than its saved trace end'
+
+            $r2 = Invoke-ScanState $root $state
+            $l2 = Get-ScanLine $r2.Out '  roster scan:'
+            $l2 | Should -Match 'files 1 \(new 0, grown 0, unchanged 0, reset 1, gone 0\)'
+            (Get-ScanField $l2 'read') | Should -Be $len2
+            $r2.Out | Should -Match 'harvest the pool'       # the new content, read
+            $r2.Out | Should -Not -Match 'sweep the pool'    # what the replaced file held
+            $r2.Out | Should -Not -Match 'watch the pool'    # D is still an open line
+            $r2.Out | Should -Match 'roster: 1 distinct armings \| 1 workspace dirs \| 1 prompt roots'
+            $r2.Code | Should -Be 0
+
+            # 3. the state the reset wrote is a sane one: D's line completes and is read
+            Add-CronLines $p @($d[0].Substring($cut.Length), $d[1]) -ageDays 3
+            $r3 = Invoke-ScanState $root $state
+            (Get-ScanLine $r3.Out '  roster scan:') | Should -Match 'files 1 \(new 0, grown 1, unchanged 0, reset 0, gone 0\)'
+            $r3.Out | Should -Match 'watch the pool'
             $r3.Out | Should -Match 'roster: 2 distinct armings \| 1 workspace dirs \| 2 prompt roots'
             $r3.Code | Should -Be 0
         }

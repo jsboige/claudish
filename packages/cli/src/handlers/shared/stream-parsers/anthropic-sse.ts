@@ -14,7 +14,7 @@ import { log } from "../../../logger.js";
 import type { BaseAPIFormat } from "../../../adapters/base-api-format.js";
 import { createResponseCapture } from "../response-capture.js";
 import { ttftMarkerLine } from "../traffic-markers.js";
-import { requestNumberFor } from "../../../fork/middleware/request-logger.js";
+import { keyedRequestNumberFor, requestNumberFor } from "../../../fork/middleware/request-logger.js";
 import { executeWebFetch } from "../web-search-executor.js";
 import { passthroughFrame, reconcileFrame } from "./frame-coherence.js";
 import { messageStartUsage } from "./message-start-usage.js";
@@ -147,7 +147,14 @@ export function createAnthropicPassthroughStream(
   const filterThinking =
     (opts.adapter?.shouldFilterThinking() ?? false) && opts.clientRequestedThinking !== true;
 
-  const cap = createResponseCapture("anthropic", opts.modelName, opts.capture !== false, reqN);
+  // #1697 — the same capture feeds the usage ledger: status/provider/header
+  // latency are what the caller already knows here, passed once at creation.
+  const cap = createResponseCapture("anthropic", opts.modelName, opts.capture !== false, reqN, {
+    status: response.status,
+    ledgerReqN: keyedRequestNumberFor(c.req),
+    provider: opts.providerName,
+    headerLatencyMs: opts.headerLatencyMs,
+  });
 
   return c.body(
     new ReadableStream({
@@ -230,8 +237,13 @@ export function createAnthropicPassthroughStream(
          * loses the answer — when the two disagree; the proxy is the last hop
          * before the client, so an incoherent pair it relays is a dead turn.
          * A frame that is already coherent is forwarded byte-for-byte.
+         *
+         * `parsedFrame` (#1697): the frame the caller ALREADY parsed, handed to
+         * the usage ledger at this chokepoint — the object in hand, never a
+         * re-parse of the SSE text. Only the callers whose frame can carry
+         * usage (`message_start`, `message_delta`) pass it.
          */
-        const emitDataLine = (text: string, parsedType?: string) => {
+        const emitDataLine = (text: string, parsedType?: string, parsedFrame?: unknown) => {
           // #1578 B — never under the OpenAI framing: the #772 repair SYNTHESISES
           // an `event:` line in front of a chunk whose top-level `type` names an
           // Anthropic frame (e.g. `{"type":"ping"}`), which is precisely the
@@ -266,6 +278,8 @@ export function createAnthropicPassthroughStream(
             if (parsedType === undefined || parsedType !== "ping") {
               forwardedNonPingData = true;
             }
+            // #1697 — the usage ledger reads the frame the client just received.
+            if (parsedFrame !== undefined) cap.usageFrame(parsedFrame);
           }
         };
         /** Mark the current frame as dropped: header and blank separator go too. */
@@ -941,7 +955,9 @@ export function createAnthropicPassthroughStream(
                       emitDataLine(payload, data.type);
                     }
                   } else {
-                    emitDataLine(line, data.type);
+                    // No index field — pass through as-is (message_start and
+                    // message_delta land here: the frames that carry usage).
+                    emitDataLine(line, data.type, data);
                   }
                 } catch {
                   // Unparseable — pass through
@@ -1104,8 +1120,9 @@ export function createAnthropicPassthroughStream(
                         emitDataLine(payload, data.type);
                       }
                     } else {
-                      // No index field — pass through as-is
-                      emitDataLine(line, data.type);
+                      // No index field — pass through as-is (message_start and
+                      // message_delta land here: the frames that carry usage).
+                      emitDataLine(line, data.type, data);
                     }
 
                     // Usage/debug tracking

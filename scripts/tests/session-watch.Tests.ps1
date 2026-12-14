@@ -35,6 +35,13 @@
           to its 120 s limit (0.16 s once the pipe is closed on the tick's
           side). The stand-in was wrong for a scan as well, so the other pins
           of the real path run a real interpreter.
+      (g) #1664 (the review of #1659): guards that HELD on the head and that
+          no test killed. A step that ends on a non-zero exit - the schtasks
+          body, the scan child behind the real bounded path - must leave an
+          'error' line naming that code: without it a failed detector reads
+          as "nothing found". And a tick started on its own code page gets a
+          native command's output decoded on THAT page (Get-SeamCommand's
+          prelude): an accented task name reaches the journal intact.
 
     INVOCATION SHAPE
     -----------------
@@ -666,5 +673,75 @@ Describe 'session-watch one run at a time, bounded steps (#1639)' {
         $kinds | Should -Not -Contain 'error'
         $kinds | Should -Contain 'kill-blocked-no-consent'    # sol-dominant, identity established, consent absent
         (@($j | Where-Object { $_.kind -eq 'kill-blocked-no-consent' })[0].detail) | Should -BeLike ('*sol=90 total=100 project=d--dev-beta-lane*')
+    }
+
+    # #1664 (review of #1659): the exit-code guards of the bounded path. On
+    # the head a step that ends non-zero leaves an 'error' line naming the
+    # code; the two mutants that drop it (the seam's `exit 0`, the scan's
+    # throw replaced by an assignment) left this suite green.
+
+    It 'a schtasks body that ends on a non-zero exit is an error line naming that code - never a clean, empty query (#1664)' {
+        $sb = New-WatchSandbox; $script:Sandboxes += $sb
+        Initialize-BenignFixtures $sb
+        # the body's last native exit code is the child's own (Get-SeamCommand)
+        $r = Invoke-Watch $sb -SchTasksSeam '{ cmd /c exit 2 }'
+        $r.Code | Should -Be 0 -Because "a failed step must not crash the tick; child output was: [$($r.Out)]"
+        $j = @(Get-Journal $sb)
+        $e = @($j | Where-Object { $_.kind -eq 'error' })
+        $e.Count | Should -Be 1
+        $e[0].detail | Should -BeLike 'schtasks detector failed: the query exited 2:*'
+        (@($j | Where-Object { $_.kind -eq 'timeout' })).Count | Should -Be 0
+        (@($j | Where-Object { $_.kind -eq 'rogue-schtasks' })).Count | Should -Be 0
+        (@($j | Where-Object { $_.kind -eq 'tick-duration' })[0].detail) | Should -Match 'timeouts=0$'
+    }
+
+    It 'a scan that ends on a non-zero exit behind the REAL bounded path is an error line naming that code (#1664)' {
+        $sb = New-WatchSandbox; $script:Sandboxes += $sb
+        Initialize-BenignFixtures $sb
+        # one word on stderr, then the code: the shape of a python traceback.
+        # The process's own exit, not the script's `exit 3`: launched this way
+        # (a script path as the host's command) the 5.1 host answers 1 for
+        # `exit 3` - measured 14/12 under both interpreters, 3 then 1 - and
+        # [Environment]::Exit is the process code under both.
+        Write-ScanStandIn $sb "[Console]::Error.WriteLine('boom'); [Environment]::Exit(3)"
+        $r = Invoke-Watch $sb -NoScanSeam -ScanScript "$sb\scan.ps1" -PythonExe $script:ScanExe -Extra '-ScanTimeoutSec 30'
+        $r.Code | Should -Be 0 -Because "a failed step must not crash the tick; child output was: [$($r.Out)]"
+        $j = @(Get-Journal $sb)
+        $e = @($j | Where-Object { $_.kind -eq 'error' })
+        $e.Count | Should -Be 1
+        $e[0].detail | Should -BeLike 'scan failed: python exited 3: boom*'
+        (@($j | Where-Object { $_.kind -eq 'timeout' })).Count | Should -Be 0
+        (@($j | Where-Object { $_.kind -eq 'tick-duration' })[0].detail) | Should -Match 'timeouts=0$'
+    }
+
+    It 'a tick started on its own code page gets a native schtasks output decoded on THAT page: an accented task name reaches the journal intact (#1664)' {
+        $sb = New-WatchSandbox; $script:Sandboxes += $sb
+        Initialize-BenignFixtures $sb
+        # The bounded child gets a console on the seat's own OEM page; the
+        # prelude of Get-SeamCommand puts it on the TICK's page first. The pin
+        # starts the tick on ANOTHER page and hands its schtasks body the
+        # bytes of that page: byte 0xE9 is a letter on both pages (U+0398 on
+        # 437, U+00DA on 850) and NOT the same one.
+        $oemCp = [int](Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CodePage' -Name OEMCP).OEMCP
+        $cp = if ($oemCp -eq 437) { 850 } else { 437 }
+        $enc = [System.Text.Encoding]::GetEncoding($cp)
+        $glyph = $enc.GetString([byte[]]@(0xE9))
+        $name = '\T' + $glyph + 'che'
+        $rows = @('@echo off', 'echo "HostName","TaskName"', ('echo "' + $env:COMPUTERNAME + '","' + $name + '","claude.exe --print","N/A"'))
+        [System.IO.File]::WriteAllBytes((Join-Path $sb 'schtasks-cp.cmd'), $enc.GetBytes((($rows -join "`r`n") + "`r`n")))
+
+        # a native command, the way the real body calls schtasks.exe; the
+        # command text reaches the tick through -EncodedCommand (quotes intact)
+        $seam = '{ & (Join-Path $env:WATCH_SB ''schtasks-cp.cmd'') }'
+        $r = Invoke-WatchOnCodePage $sb (Get-WatchInner $sb -SchTasksSeam $seam) $cp
+        $r.Exited | Should -BeTrue -Because 'the tick did not come back'
+        $r.Code | Should -Be 0
+        # the journal is UTF-8 without BOM: read it as that, whatever the interpreter's default
+        $raw = [System.IO.File]::ReadAllText((Join-Path $sb 'session-watch.log'), [System.Text.Encoding]::UTF8)
+        $j = @(($raw -split "`r?`n") | Where-Object { $_ -match '\S' } | ForEach-Object { $_ | ConvertFrom-Json })
+        $rogue = @($j | Where-Object { $_.kind -eq 'rogue-schtasks' })
+        $rogue.Count | Should -Be 1
+        $rogue[0].detail | Should -BeLike ('*task=' + $name + '*')
+        (@($j | Where-Object { $_.kind -eq 'error' })).Count | Should -Be 0
     }
 }
