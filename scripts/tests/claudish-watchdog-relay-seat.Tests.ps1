@@ -612,7 +612,13 @@ Describe 'Step 4, run: a relay that is alive and waiting on its hub is not a han
             $script:ProbeBudgets.Count | Should -Be 21
             (@($script:ProbeBudgets | Where-Object { $_ -ne 90 })).Count | Should -Be 0
             (@($script:Exits | Where-Object { $_ -ne 0 })).Count | Should -Be 0
-            (@(Get-RunRecords $script:RunHome)).Count | Should -Be 11
+            # #1321 (b): the journal opens an episode when the streak leaves
+            # zero and closes it on the first cycle that finds it over - 8
+            # starts and 7 ends over this log, never one record per tick.
+            $recs = @(Get-RunRecords $script:RunHome)
+            $recs.Count | Should -Be 15
+            (@($recs | Where-Object { $_[1] -eq 'upstream-slow' })).Count | Should -Be 8
+            (@($recs | Where-Object { $_[1] -eq 'upstream-answered' })).Count | Should -Be 7
             $state = Get-RunState $script:RunHome
             $state.consecutiveHangs | Should -Be 0
             $state.consecutiveUpstreamSlow | Should -Be 1
@@ -630,10 +636,14 @@ Describe 'Step 4, run: a relay that is alive and waiting on its hub is not a han
             (Get-LogCount $log 'HANG CONFIRMED') | Should -Be 0
             (Get-LogCount $log 'CRITICAL') | Should -Be 0
             (@($script:Exits | Where-Object { $_ -ne 0 })).Count | Should -Be 0
-            # One journal record per verdict: what a relaying cycle reads.
-            $records.Count | Should -Be 14
-            (@($records | Where-Object { $_[1] -ne 'upstream-slow' })).Count | Should -Be 0
-            (@($records | Where-Object { $_[3] -notmatch '^streak=\d+; health=HTTP 200 role=relay-nominal$' })).Count | Should -Be 0
+            # One start record per episode and one end record per episode
+            # closed (#1321 (b)): 8 of one and 7 of the other over this corpus
+            # (it ends on a T, which opens one), never 14 ticks.
+            $records.Count | Should -Be 15
+            (@($records | Where-Object { $_[1] -eq 'upstream-slow' })).Count | Should -Be 8
+            (@($records | Where-Object { $_[1] -eq 'upstream-answered' })).Count | Should -Be 7
+            (@($records | Where-Object { $_[1] -eq 'upstream-slow' -and $_[3] -notmatch '^streak=\d+; health=HTTP 200 role=relay-nominal$' })).Count | Should -Be 0
+            (@($records | Where-Object { $_[1] -eq 'upstream-answered' -and $_[3] -notmatch '^streak=\d+; verdict=ok$' })).Count | Should -Be 0
             $state = Get-RunState $script:RunHome
             $state.consecutiveHangs | Should -Be 0
         }
@@ -857,8 +867,10 @@ Describe 'Step 4, run: a relay that is alive and waiting on its hub is not a han
             (Get-LogCount $log 'UPSTREAM-SLOW .*streak 1\)$') | Should -Be 1
             (Get-LogCount $log 'UPSTREAM-SLOW .*streak 2\)$') | Should -Be 1
             (Get-LogCount $log 'UPSTREAM-SLOW .*streak 3\)$') | Should -Be 1
+            # #1321 (b): the log ticks every cycle, the journal opens once.
+            $records.Count | Should -Be 1
+            $records[0][1] | Should -Be 'upstream-slow'
             $records[0][3] | Should -Be 'streak=1; health=HTTP 200 role=relay-nominal'
-            $records[2][3] | Should -Be 'streak=3; health=HTTP 200 role=relay-nominal'
             $records[0][2] | Should -Be 'uptime_h=13.8'
             $records[0][4] | Should -Be 'reason=probe unanswered after 90s on a relay-nominal seat'
         }
@@ -872,6 +884,45 @@ Describe 'Step 4, run: a relay that is alive and waiting on its hub is not a han
             (Get-LogCount $log 'UPSTREAM-SLOW .*streak 2\)$') | Should -Be 1
             (Get-LogCount $log 'UPSTREAM-SLOW .*streak 1\)$') | Should -Be 2
             (Get-RunState $script:RunHome).consecutiveUpstreamSlow | Should -Be 1
+            # #1321 (b): start, close, start again - the healthy cycle in the
+            # middle closes the episode with its final streak.
+            $records = @(Get-RunRecords $script:RunHome)
+            $records.Count | Should -Be 3
+            $records[0][1] | Should -Be 'upstream-slow'
+            $records[1][1] | Should -Be 'upstream-answered'
+            $records[1][3] | Should -Be 'streak=2; verdict=ok'
+            $records[2][1] | Should -Be 'upstream-slow'
+            $records[2][3] | Should -Be 'streak=1; health=HTTP 200 role=relay-nominal'
+        }
+
+        It 'a degraded or hang-signal cycle closes the episode too, with its own verdict' {
+            # A real failure with the wrong remedy (not a timeout, not a hang):
+            # the DEGRADED branch is the second way an episode can end.
+            $degraded = @{ Ok = $false; Hang = $false; Detail = 'HTTP error 429' }
+            $null = Invoke-Cycles -SandboxHome $script:RunHome -Cycles @(
+                (New-Cycle @($script:T)), (New-Cycle @($script:T)), (New-Cycle @($degraded)),
+                (New-Cycle @($script:T)), (New-Cycle @($script:Incomplete))
+            )
+            $log = Get-RunLog $script:RunHome
+            $records = @(Get-RunRecords $script:RunHome)
+
+            (Get-LogCount $log 'DEGRADED') | Should -Be 1
+            (Get-LogCount $log 'HANG SIGNAL 1/2') | Should -Be 1
+            $records.Count | Should -Be 4
+            $records[1][1] | Should -Be 'upstream-answered'
+            $records[1][3] | Should -Be 'streak=2; verdict=degraded'
+            $records[3][1] | Should -Be 'upstream-answered'
+            $records[3][3] | Should -Be 'streak=1; verdict=hang-signal'
+        }
+
+        It 'a seat that was never slow journals nothing about slowness' {
+            $null = Invoke-Cycles -SandboxHome $script:RunHome -Cycles @(
+                (New-Cycle @($script:OK)), (New-Cycle @($script:OK)), (New-Cycle @($script:OK))
+            )
+            $log = Get-RunLog $script:RunHome
+
+            (Get-LogCount $log 'OK \(uptime=') | Should -Be 3
+            (@(Get-RunRecords $script:RunHome)).Count | Should -Be 0
         }
 
         It 'a long streak restarts nothing, however long: 24 cycles (six hours) leave the container alone' {
@@ -882,7 +933,7 @@ Describe 'Step 4, run: a relay that is alive and waiting on its hub is not a han
 
             $script:RestartCalls | Should -Be 0
             (Get-LogCount $log 'UPSTREAM-SLOW .*streak 24\)$') | Should -Be 1
-            (@(Get-RunRecords $script:RunHome)).Count | Should -Be 24
+            (@(Get-RunRecords $script:RunHome)).Count | Should -Be 1
         }
 
         It 'the slow counter never erases the others, and they never erase it' {
@@ -1087,13 +1138,19 @@ Describe 'Step 4, run: a relay that is alive and waiting on its hub is not a han
             (@($calls | ForEach-Object { $_.Groups[1].Value } | Sort-Object) -join ',') | Should -Be 'deferred,failed,performed'
         }
 
-        It 'the hang path journals its four outcomes from Step 4 alone' {
+        It 'the hang path journals its five outcomes from Step 4 alone' {
             $src = Read-WatchdogSource $script:WatchdogPath
             $step4 = $src.IndexOf('# Step 4: Real tool-call streaming test')
             $calls = [regex]::Matches($src, 'Write-HangJournal -Outcome "([a-z-]+)"')
-            $calls.Count | Should -Be 5
-            foreach ($call in $calls) { $call.Index | Should -BeGreaterThan $step4 }
-            (@($calls | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique) -join ',') | Should -Be 'hang-deferred,hang-failed,hang-restarted,upstream-slow'
+            # #1321 (b): six literal calls - the five Step 4 sites, plus the
+            # one inside Complete-UpstreamSlowEpisode, which is defined above
+            # Step 4 and only ever called from it.
+            $calls.Count | Should -Be 6
+            $before = @($calls | Where-Object { $_.Index -lt $step4 })
+            $after = @($calls | Where-Object { $_.Index -gt $step4 })
+            (@($before | ForEach-Object { $_.Groups[1].Value }) -join ',') | Should -Be 'upstream-answered'
+            (@($after | ForEach-Object { $_.Groups[1].Value } | Sort-Object) -join ',') | Should -Be 'hang-deferred,hang-failed,hang-restarted,upstream-slow,upstream-slow'
+            (@($calls | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique) -join ',') | Should -Be 'hang-deferred,hang-failed,hang-restarted,upstream-answered,upstream-slow'
         }
 
         It 'the journal is named once, in the one writer, and nothing in the watchdog reads it' {
@@ -1157,6 +1214,20 @@ Describe 'relay-journal.ps1 relays the hang path records under WARN (#1591)' {
 
         $records.Count | Should -Be 4
         foreach ($i in 0..3) { $records[$i] | Should -Be ("WARN`t" + $lines[$i]) }
+    }
+
+    It 'the closing record of an upstream-slow episode is relayed under INFO (#1321 b)' {
+        $lines = @(
+            "2026-12-13T21:00:39Z`tupstream-slow`tuptime_h=19`tstreak=1; health=HTTP 200 role=relay-nominal`treason=probe unanswered after 90s on a relay-nominal seat",
+            "2026-12-13T21:55:39Z`tupstream-answered`tuptime_h=19.9`tstreak=11; verdict=ok`treason=the probe answered again after an upstream-slow episode"
+        )
+        Add-Records $script:RJ $lines
+        $out = Get-RelayLines $script:RJ $script:RWM
+        $records = @($out | Where-Object { $_ -match '^(INFO|WARN)' })
+
+        $records.Count | Should -Be 2
+        $records[0] | Should -Be ("WARN`t" + $lines[0])
+        $records[1] | Should -Be ("INFO`t" + $lines[1])
     }
 
     It 'an elective record keeps its tag: performed INFO, deferred and failed WARN' {
