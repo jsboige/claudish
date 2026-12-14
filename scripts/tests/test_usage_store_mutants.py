@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""The mutations: the three #1698 names, plus one per behaviour the review of
-#1703 asked to be pinned, each shown against the pin that must go red.
+"""The mutations: the three #1698 names, plus one per behaviour the reviews
+of #1703 and its follow-up (#1716) asked to be pinned, each shown against the
+pin that must go red.
 
 A pin that stays green with its guard broken proves nothing (measurement
 protocol: "a control that cannot fail proves nothing").  For each mutant, on a
@@ -35,6 +36,44 @@ TREE = ("usage_store.py", "usage-query.py", os.path.join("lib", "usage_dims.py")
 
 MUTANTS = (
     # id, what is broken, file under scripts/, the line as written, what replaces it, the pin
+    ("follow-a", "a failed read keeps its facts without a cursor", "usage_store.py",
+     '                    # line is one fact.\n                    st["files_unreadable"] += 1\n'
+     '                    del batch[batch_start:]\n',
+     '                    # line is one fact.\n                    st["files_unreadable"] += 1\n',
+     "UsageStoreLimits.test_a_first_read_that_fails_midway_heals_at_the_next_pass"),
+    ("follow-b", "walk suppresses listing errors", "usage_store.py",
+     'os.walk(root_abs, onerror=onerror)', 'os.walk(root_abs)',
+     "UsageStoreLimits.test_a_root_whose_listing_is_refused_fails_the_pass"),
+    ("follow-c-stat", "stat refusal is not counted", "usage_store.py",
+     '                    stat = os.stat(path)\n                except OSError:\n                    st["files_unreadable"] += 1\n',
+     '                    stat = os.stat(path)\n                except OSError:\n                    pass\n',
+     "UsageStoreLimits.test_a_file_whose_stat_is_refused_is_counted_unreadable"),
+    ("follow-c-probe", "probe refusal is not counted", "usage_store.py",
+     '                    start = self._resume_offset(key, stat)\n                except OSError:\n                    st["files_unreadable"] += 1\n',
+     '                    start = self._resume_offset(key, stat)\n                except OSError:\n                    pass\n',
+     "UsageStoreLimits.test_a_file_whose_probe_is_refused_is_counted_unreadable"),
+    ("follow-d-index", "old index error escapes", "usage_store.py",
+     "                if 'requests_null_attempt' not in statement:\n",
+     "                if True:\n",
+     "UsageStoreLimits.test_a_store_with_two_null_attempt_facts_is_refused_with_a_sentence"),
+    ("follow-d-lanes", "an alias is added without reviewing the delta", os.path.join("lib", "usage_dims.py"),
+     '    "mmc": MINIMAX,\n', '    "mmc": MINIMAX,\n    "mmax": MINIMAX,\n',
+     "test_pin5_payer_lanes_without_family_are_explicit"),
+    ("follow-a-cursor", "a cursor the pass cannot take leaves the facts without it", "usage_store.py",
+     '                    # same rule, what it produced is left to the next pass.\n'
+     '                    st["files_unreadable"] += 1\n                    del batch[batch_start:]\n',
+     '                    # same rule, what it produced is left to the next pass.\n'
+     '                    st["files_unreadable"] += 1\n',
+     "UsageStoreLimits.test_a_file_whose_cursor_cannot_be_taken_is_counted_not_read"),
+    ("follow-a-counted", "a file whose facts were dropped is counted read as well", "usage_store.py",
+     '                        head = fh.read(_HEAD)\n                except OSError:\n',
+     '                        head = fh.read(_HEAD)\n                except OSError:\n'
+     '                    st["files_read"] += 1\n',
+     "UsageStoreLimits.test_a_file_whose_cursor_cannot_be_taken_is_counted_not_read"),
+    ("follow-d-narrow", "any integrity error is read as an old store", "usage_store.py",
+     "                if 'requests_null_attempt' not in statement:\n",
+     "                if False:\n",
+     "UsageStoreLimits.test_an_integrity_error_of_another_statement_is_not_read_as_an_old_store"),
     ("a", "the cursor is removed: every pass reads every file again",
      "usage_store.py",
      "                    return 0            # same length, other content\n        return resume\n",
