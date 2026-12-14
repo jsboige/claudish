@@ -122,6 +122,15 @@ Procédure, seuils et canaux : `docs/reference/lane-surveillance.md`. À chaque 
    levier proposé) ; aucun changement de cascade ni de qui paie sans accord explicite du user.
 4. **Relais au `global`** — une seule entrée `ASK-USER` titrée « Relais coordinateur : lanes arrêtées et
    gestes en attente du user », distincte de celle des questions de la lane, mise à jour sur changement.
+5. **Pouls par lane** (#1337 point 3) — au premier tir de chaque jour UTC, pour chacun des **3 derniers
+   jours clos** D : deux `roosync_dashboard` `action:"census"`, `aggregate:true`, tags
+   `DONE`/`BLOCKED`/`DEGRADED`, sans `type` (toute la flotte), `since:` minuit UTC de D puis de D+1,
+   chaque réponse enregistrée dans `.tmp/`, puis `python -I scripts/lane-pulse.py record --since
+   <minuit D> --until <minuit D+1> --from <D.json> --from-until <D+1.json>` : une ligne d'agrégats par
+   jour dans `~/.claudish/lane-pulse.jsonl` (local, hors git). Jours clos seulement : le census ne
+   compte que les rangées archivées (mesuré 14/12 : `total: 0` à 01Z pour le jour en cours).
+   `record` refuse et n'écrit rien si l'archive a bougé entre les deux lectures — relire la paire.
+   `read --days 7` sert la série. Contrat : `docs/reference/traffic-analysis.md` §Scripts.
 
 ### Phase 3 — Trafic et leak-policy (cycle complet)
 
