@@ -898,6 +898,19 @@ def main(argv=None):
         for root in args.archive_root:
             archives.extend(select_archives(root, args.day, args.archive_tag))
         if archives:
+            # The hour patterns below are HOURS OF `--day`: a fully dated bound
+            # on another day would be wrapped onto this one (`% 24`) and
+            # silently truncate the window (measured: 11 lines become 1). The
+            # flat route filters by each line's own timestamp and honours it;
+            # this one refuses it, naming both dates.
+            for flag, text in (("--since", args.since), ("--until", args.until)):
+                m = BOUND_RX.fullmatch((text or "").strip())
+                if m and m.group(1) and m.group(1) != args.day:
+                    raise Refused(
+                        "%s %s is not on --day %s: the archive route extracts the "
+                        "members of --day only — give a time on the day "
+                        "(HH:MM[:SS[.mmm]]Z), or read another day with --dir"
+                        % (flag, text.strip(), args.day))
             z = seven_zip(args.seven_z)
             tmp_root = os.path.abspath(args.tmp_dir) if args.tmp_dir else str(
                 Path(__file__).resolve().parent.parent / ".tmp")

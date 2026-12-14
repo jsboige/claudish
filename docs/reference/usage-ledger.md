@@ -24,6 +24,11 @@ extra `pairing` key states how the response found its request.
   uncompressed volume does not fit (day ≈ 21 GiB uncompressed).
 - `--day YYYY-MM-DD` (required) bounds names only; `--since`/`--until`
   (`HH:MM[:SS[.mmm]]Z` or a full date, `--until` exclusive) bound responses.
+  On the archive route the members are picked by hours of `--day`, so a fully
+  dated bound must fall on `--day` itself: one that names another day is
+  refused (exit 2, both dates in the message) rather than read as a truncated
+  window — the flat route honours it, and `--dir` is the route for a window
+  that crosses days.
 
 ### Pairing
 

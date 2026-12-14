@@ -536,6 +536,29 @@ try:
     with open(out_path, encoding="utf-8") as f:
         assert lines_of(f.read()) == lines, "the archive and the flat dir disagree"
     assert os.listdir(extract_root) == [], "the extraction outlives the pass"
+    # a bound dated OFF the day: the same bound on both routes. The flat route
+    # filters by each line's own timestamp and honours it; the archive route
+    # picks members by hours of `--day`, so it would silently truncate the
+    # window — it refuses, naming both dates, and a spelling on the day reads
+    # the same lines as before.
+    off_day = "2026-12-12T23:00Z"
+    rc, report, out = run(["--day", DAY, "--dir", corpus, "--since", off_day, "--out", "-",
+                           "--workers", "0"])
+    assert rc == 0, (rc, report)
+    flat_lines = lines_of(out)
+    assert len(flat_lines) == len(lines), ("the flat route honours an off-day bound",
+                                           len(flat_lines), len(lines))
+    rc, report, _ = run(["--day", DAY, "--archive-root", root, "--archive-tag", "p0047",
+                         "--tmp-dir", extract_root, "--out", refused_out, "--workers", "0",
+                         "--since", off_day])
+    assert rc == 2 and "--since %s is not on --day %s" % (off_day, DAY) in report, (rc, report)
+    assert not os.path.exists(refused_out), "a refused pass writes nothing"
+    assert os.listdir(extract_root) == [], "a refused pass leaves no extraction behind"
+    rc, report, out = run(["--day", DAY, "--archive-root", root, "--archive-tag", "p0047",
+                           "--tmp-dir", extract_root, "--out", "-", "--workers", "0",
+                           "--since", "00:00Z"])
+    assert rc == 0, (rc, report)
+    assert lines_of(out) == flat_lines, "a time on the day and the off-day flat bound disagree"
     h = json.load(open(out_path + ".header.json", encoding="utf-8"))
     assert h["counts"]["members_listed"] == 23 and h["counts"]["members_extracted"] == 23, h["counts"]
     assert "p0047.7z (archive: 23 members" in report
