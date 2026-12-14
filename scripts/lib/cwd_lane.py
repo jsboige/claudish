@@ -110,3 +110,21 @@ def lane_key(body: bytes | str):
     # legitimement finir par `)`. Un rendu inconnu doit s'afficher comme
     # lui-meme, pas se fondre dans le seau voisin.
     return (leaf.lower() or ROOT), True
+
+
+# #1698 -- the leaf of a WORKTREE, seen from a `usage-ledger/1` line.  The line
+# carries `cwd_tail` only (the last segment, #116), so the PARENT that the
+# capture readers fold to (`<parent>(wt)`) is not in it.  What can be said
+# without the parent is that the leaf names a worktree, not a workspace.  The
+# shapes are the ones the reference pass of #116 folded (comment 7671299152):
+# `wt-*`, `cs0*`, a number, `.tmp`, `CoursIA-N-<digits>...`.
+WORKTREE_LEAF = re.compile(r"^(?:wt[-_].*|cs\d.*|\d+|\.tmp|coursia-\d+.*)$", re.IGNORECASE)
+
+
+def is_worktree_leaf(leaf: str) -> bool:
+    """True when `leaf` (the last segment of a working directory) names a worktree.
+
+    Says nothing of the parent: a leaf cannot.  A parent is declared by the
+    operator (`usage_store.py --fold <leaf>=<workspace>`), never derived here.
+    """
+    return bool(leaf) and WORKTREE_LEAF.match(leaf) is not None
