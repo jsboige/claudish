@@ -1147,11 +1147,15 @@ in the manner of the #1477 patience, and never skips.
 - Never-hang: one **unref'd** timer carries the wait (never holds the process
   open, never leaks); nothing client-visible has been emitted while waiting, so
   the first-useful-event watchdog is not yet armed. The **useful** bound is the
-  relay's, not the client's: a sidecar abandons a forward whose hub headers have
-  not arrived after `FORWARD_HEADERS_TIMEOUT_MS` = **360 000 ms** and replays the
-  request locally (double execution, off the central capture), so a hold must
-  stay well below 360 s **minus whatever cascade time the request already spent** —
-  the client's own 600 s timeout is the outer wall, not the operating point.
+  relay's, not the client's, and since #1209 it is per class: a **streamed**
+  forward whose hub headers have not arrived after `FORWARD_HEADERS_TIMEOUT_MS`
+  = **360 000 ms** is abandoned and replayed locally (double execution, off the
+  central capture), so a hold must stay well below 360 s **minus whatever
+  cascade time the request already spent**; a **buffered** one (`stream` not
+  `true`) has `FORWARD_HEADERS_TIMEOUT_SYNC_MS` = **900 000 ms** and is never
+  replayed — at expiry the relay returns the #79 recoverable turn, so past the
+  hold the client gets a factual notice, not a second paid generation. The
+  client's own 600 s timeout is the outer wall, not the operating point.
 
 ## Configuration
 

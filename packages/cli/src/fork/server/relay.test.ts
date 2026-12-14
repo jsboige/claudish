@@ -36,6 +36,11 @@ import {
   MAX_RELAY_HEARTBEAT_INTERVAL_MS,
   RELAY_CLIENT_GONE_STATUS,
   RELAY_CLIENT_GONE_MARKER,
+  FORWARD_HEADERS_TIMEOUT_SYNC_MS,
+  isBufferedForward,
+  effectiveForwardHeadersTimeoutMs,
+  RELAY_SYNC_TIMEOUT_MARKER,
+  RELAY_SYNC_TIMEOUT_HEADER,
   type RelayState,
 } from "./relay.js";
 import { getInstanceId } from "../../instance-id.js";
@@ -1068,7 +1073,15 @@ describe("forwardToUpstream — connect retry (#80 part 2)", () => {
       });
     };
     const state = freshState();
-    const r = await forwardToUpstream(mockForwardContext({}), { model: "m" }, state, 50);
+    // #1209 — a `stream`-less body is the BUFFERED class now (its own deadline,
+    // and a recoverable turn instead of this fallthrough). This pin states the
+    // streamed contract, so it says `stream: true`.
+    const r = await forwardToUpstream(
+      mockForwardContext({}),
+      { model: "m", stream: true },
+      state,
+      50
+    );
     expect(calls).toBe(1);
     expect(r).toBeNull();
     expect(state.consecutiveFail).toBe(0); // a deadline is not liveness evidence (existing rule)
@@ -1109,18 +1122,28 @@ describe("forwardToUpstream — a runtime fetch timeout is a header deadline (#1
       throw new DOMException("The operation timed out.", "TimeoutError");
     };
     const state = freshState();
-    const r = await forwardToUpstream(mockForwardContext({}), { model: "m" }, state);
+    // #1209 — the streamed contract; a buffered body gets the recoverable turn
+    // (pinned in "#1209 — a header deadline on a non-stream request …").
+    const r = await forwardToUpstream(mockForwardContext({}), { model: "m", stream: true }, state);
     expect(calls).toBe(1);
     expect(r).toBeNull();
   });
 
-  it("is not liveness evidence — no markFail, the relay stays NOMINAL", async () => {
-    fetchImpl = runtimeTimeout;
-    const state = freshState();
-    await forwardToUpstream(mockForwardContext({}), { model: "m" }, state);
-    expect(state.consecutiveFail).toBe(0);
-    expect(state.alive).toBe(true);
-  });
+  // #1209 — both request classes. A `stream`-less body is the BUFFERED class
+  // now, answered by the relay before the general branch, so this invariant
+  // needs a streamed body of its own to still reach that branch.
+  for (const { cls, body } of [
+    { cls: "streamed", body: { model: "m", stream: true } },
+    { cls: "buffered", body: { model: "m" } },
+  ]) {
+    it(`is not liveness evidence — no markFail, the relay stays NOMINAL (${cls})`, async () => {
+      fetchImpl = runtimeTimeout;
+      const state = freshState();
+      await forwardToUpstream(mockForwardContext({}), body, state);
+      expect(state.consecutiveFail).toBe(0);
+      expect(state.alive).toBe(true);
+    });
+  }
 
   it("is labelled a header timeout, with the wait it actually spent, never `connect:`", async () => {
     fetchImpl = runtimeTimeout;
@@ -1131,7 +1154,8 @@ describe("forwardToUpstream — a runtime fetch timeout is a header deadline (#1
       consoleLines.push(a.join(" "));
     };
     try {
-      await forwardToUpstream(mockForwardContext({}), { model: "m" }, state);
+      // #1209 — the streamed contract (a buffered body logs its own marker).
+      await forwardToUpstream(mockForwardContext({}), { model: "m", stream: true }, state);
     } finally {
       console.log = origLog;
     }
@@ -1174,34 +1198,55 @@ describe("forwardToUpstream — a header deadline is not liveness evidence", () 
     });
 
   it("still falls through to local, so the request is served", async () => {
+    // #1209 — the STREAMED contract: a streamed answer's headers are first
+    // byte, so its deadline is latency and local service is the right answer.
+    // A buffered one is answered by the relay instead (its own describe below).
     fetchImpl = neverAnswers;
     const state = freshState();
-    const r = await forwardToUpstream(mockForwardContext({}), { model: "m" }, state, 20);
+    const r = await forwardToUpstream(
+      mockForwardContext({}),
+      { model: "m", stream: true },
+      state,
+      20
+    );
     expect(r).toBeNull();
   });
 
-  it("does not count against the hub", async () => {
-    fetchImpl = neverAnswers;
-    const state = freshState();
-    await forwardToUpstream(mockForwardContext({}), { model: "m" }, state, 20);
-    expect(state.consecutiveFail).toBe(0);
-  });
+  // #1209 — the deadline now has TWO classes of request, and they part ways
+  // only AFTER the counters: a streamed one falls through, a buffered one gets
+  // the recoverable turn. The invariant pinned here ("nothing is liveness
+  // evidence") holds for both, so each pin runs on both bodies. Left on a
+  // `stream`-less body alone, these pins would reach the #1209 branch and the
+  // streamed path would be pinned here no longer.
+  // Mutation pin: let the general branch markFail on a deadline again (drop its
+  // two deadline terms) and the three STREAMED pins go red.
+  for (const { cls, body } of [
+    { cls: "streamed", body: { model: "m", stream: true } },
+    { cls: "buffered", body: { model: "m" } },
+  ]) {
+    it(`does not count against the hub — ${cls}`, async () => {
+      fetchImpl = neverAnswers;
+      const state = freshState();
+      await forwardToUpstream(mockForwardContext({}), body, state, 20);
+      expect(state.consecutiveFail).toBe(0);
+    });
 
-  it("two in a row do not flip the machine to AUTONOMOUS", async () => {
-    fetchImpl = neverAnswers;
-    const state = freshState();
-    await forwardToUpstream(mockForwardContext({}), { model: "m" }, state, 20);
-    await forwardToUpstream(mockForwardContext({}), { model: "m" }, state, 20);
-    expect(state.alive).toBe(true);
-  });
+    it(`two in a row do not flip the machine to AUTONOMOUS — ${cls}`, async () => {
+      fetchImpl = neverAnswers;
+      const state = freshState();
+      await forwardToUpstream(mockForwardContext({}), body, state, 20);
+      await forwardToUpstream(mockForwardContext({}), body, state, 20);
+      expect(state.alive).toBe(true);
+    });
 
-  it("does not erase progress toward recovery", async () => {
-    fetchImpl = neverAnswers;
-    const state = freshState();
-    state.consecutiveOk = 2; // two good heartbeats banked; recovery needs three
-    await forwardToUpstream(mockForwardContext({}), { model: "m" }, state, 20);
-    expect(state.consecutiveOk).toBe(2);
-  });
+    it(`does not erase progress toward recovery — ${cls}`, async () => {
+      fetchImpl = neverAnswers;
+      const state = freshState();
+      state.consecutiveOk = 2; // two good heartbeats banked; recovery needs three
+      await forwardToUpstream(mockForwardContext({}), body, state, 20);
+      expect(state.consecutiveOk).toBe(2);
+    });
+  }
 
   it("a genuinely refused connection still marks the hub down", async () => {
     // The other half of the split: this one IS liveness evidence and must keep
@@ -1328,7 +1373,9 @@ describe("#320 CLAUDISH_RELAY_HEADER_TIMEOUT_MS — configurable, empty-safe, bo
     fetchImpl = muteFetchImpl();
     const state = createRelayState({ upstream: "http://hub:3000" });
     const t0 = Date.now();
-    const r = await forwardToUpstream(mockForwardContext({}), { model: "m" }, state);
+    // #1209 — the knob is the STREAMED deadline; a `stream`-less body takes the
+    // buffered constant instead (its own wiring pin is in the #1209 describe).
+    const r = await forwardToUpstream(mockForwardContext({}), { model: "m", stream: true }, state);
     const dt = Date.now() - t0;
     expect(r).toBeNull();
     expect(dt).toBeGreaterThanOrEqual(4_000); // it was the TIMER that fired, not a fast error
@@ -1345,7 +1392,14 @@ describe("#320 CLAUDISH_RELAY_HEADER_TIMEOUT_MS — configurable, empty-safe, bo
     fetchImpl = muteFetchImpl();
     const state = createRelayState({ upstream: "http://hub:3000" });
     const t0 = Date.now();
-    const r = await forwardToUpstream(mockForwardContext({}), { model: "m" }, state, 80);
+    // #1209 — the streamed contract; the buffered class ends bounded too, by
+    // its own turn ("#1209 — a header deadline on a non-stream request …").
+    const r = await forwardToUpstream(
+      mockForwardContext({}),
+      { model: "m", stream: true },
+      state,
+      80
+    );
     expect(r).toBeNull(); // fell through to local — the turn continues, bounded
     expect(Date.now() - t0).toBeLessThan(5_000);
   });
@@ -4270,4 +4324,315 @@ describe("forwardToUpstream — client gone during the header wait (#1649)", () 
     expect(out).toContain("message_stop"); // the turn still ends well-formed
     expect(state.consecutiveFail).toBe(0);
   }, 10_000);
+});
+
+// ── #1209: a buffered request's header deadline, and what its expiry does ──────
+//
+// A non-streaming answer is buffered on the hub, so its headers arrive at the
+// END of the generation. The 360 s streamed deadline therefore measured the
+// whole generation — and no setting could pass it, the knob's ceiling being
+// 600 s — and at its expiry the relay replayed the request on the local
+// pipeline: a second generation of the same prompt, against a hub still paying
+// for the first. Measured on the ai-01 sidecar (08/12): six `gc@glm-5.4`
+// `stream:false` turns (`max_tokens=65536`) in 71 min, the first replay landing
+// in the GLM Coding overload wall. Two behaviours, one describe each, one
+// mutant per guard.
+describe("#1209 — a buffered request gets its own header deadline", () => {
+  it("is a bound, longer than the streamed one, and above the generation measured on this path", () => {
+    // The property that matters is the ORDER: equal or shorter re-creates the
+    // 360 s cut for every buffered turn past six minutes.
+    expect(FORWARD_HEADERS_TIMEOUT_SYNC_MS).toBeGreaterThan(FORWARD_HEADERS_TIMEOUT_MS);
+    // ...above the streamed knob's CEILING too: a seat at MAX must not outrun it.
+    expect(FORWARD_HEADERS_TIMEOUT_SYNC_MS).toBeGreaterThan(MAX_FORWARD_HEADERS_TIMEOUT_MS);
+    // Above the one buffered generation measured on this path (~645 s, 08/12
+    // 03:00Z — cut at 360 s, then paid again locally).
+    expect(FORWARD_HEADERS_TIMEOUT_SYNC_MS).toBeGreaterThan(645_000);
+    // ...and still a bound (never-hang): under what the most patient measured
+    // caller waits (the g5 judge, 1 800 s), never an "unbounded" value.
+    expect(FORWARD_HEADERS_TIMEOUT_SYNC_MS).toBeLessThanOrEqual(1_800_000);
+  });
+
+  it("`stream` absent is buffered — the API's default — and `stream: true` is not", () => {
+    expect(isBufferedForward({ model: "m" })).toBe(true);
+    expect(isBufferedForward({ model: "m", stream: false })).toBe(true);
+    expect(isBufferedForward({ model: "m", stream: true })).toBe(false);
+    // No body to read is not a streamed request either.
+    expect(isBufferedForward(undefined)).toBe(true);
+    expect(isBufferedForward("not a body")).toBe(true);
+  });
+
+  it("the buffered one for a `stream`-less body, the streamed one otherwise; an explicit deadline wins", () => {
+    // Mutation pin: swap the two branches of effectiveForwardHeadersTimeoutMs
+    // and the first and third assertions both go red.
+    const KEY = "CLAUDISH_RELAY_HEADER_TIMEOUT_MS";
+    const saved = process.env[KEY];
+    try {
+      delete process.env[KEY];
+      expect(effectiveForwardHeadersTimeoutMs({ model: "m" })).toBe(FORWARD_HEADERS_TIMEOUT_SYNC_MS);
+      expect(effectiveForwardHeadersTimeoutMs({ model: "m", stream: false })).toBe(
+        FORWARD_HEADERS_TIMEOUT_SYNC_MS
+      );
+      expect(effectiveForwardHeadersTimeoutMs({ model: "m", stream: true })).toBe(
+        FORWARD_HEADERS_TIMEOUT_MS
+      );
+      // The streamed knob moves the streamed class ONLY.
+      process.env[KEY] = "600000";
+      expect(effectiveForwardHeadersTimeoutMs({ model: "m", stream: true })).toBe(600_000);
+      expect(effectiveForwardHeadersTimeoutMs({ model: "m" })).toBe(FORWARD_HEADERS_TIMEOUT_SYNC_MS);
+      // An explicit deadline (tests, a caller that decides for itself) wins for both.
+      expect(effectiveForwardHeadersTimeoutMs({ model: "m" }, 20)).toBe(20);
+      expect(effectiveForwardHeadersTimeoutMs({ model: "m", stream: true }, 20)).toBe(20);
+    } finally {
+      if (saved === undefined) delete process.env[KEY];
+      else process.env[KEY] = saved;
+    }
+  });
+
+  it("forwardToUpstream arms it — read off the timer it sets, not off a 15-minute wait", async () => {
+    // Wiring pin: the route passes no deadline, so the choice travels through
+    // the parameter default. The only observable that needs no real 900 s is
+    // the delay handed to setTimeout. Mutation pin: make the default the
+    // streamed resolver (the pre-#1209 signature) and the first body's two
+    // assertions go red — 360 000 armed, not 900 000.
+    const delays: number[] = [];
+    const realSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = ((fn: any, ms?: number, ...rest: any[]) => {
+      if (typeof ms === "number") delays.push(ms);
+      return realSetTimeout(fn, ms, ...rest);
+    }) as typeof setTimeout;
+    try {
+      const cases: { body: Record<string, unknown>; expected: number }[] = [
+        { body: { model: "m" }, expected: FORWARD_HEADERS_TIMEOUT_SYNC_MS },
+        { body: { model: "m", stream: true }, expected: FORWARD_HEADERS_TIMEOUT_MS },
+      ];
+      for (const { body, expected } of cases) {
+        delays.length = 0;
+        fetchImpl = muteFetchImpl();
+        const state = createRelayState({ upstream: "http://hub:3000" });
+        const pending = forwardToUpstream(mockForwardContext({}), body, state);
+        await new Promise((r) => realSetTimeout(r, 30)); // reach the header wait
+        // Release the wait by aborting the registered controller, so nothing
+        // outlives the pin.
+        for (const ctl of state.headerWaiters) ctl.abort();
+        await pending;
+        const bounds = delays.filter((d) => d >= 5_000); // the relay's own; nothing else here arms that much
+        expect(bounds.length).toBeGreaterThan(0);
+        expect(Math.max(...bounds)).toBeGreaterThan(expected - 2_000); // minus the few ms already spent
+        expect(Math.max(...bounds)).toBeLessThanOrEqual(expected);
+      }
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+    }
+  });
+});
+
+describe("#1209 — a header deadline on a non-stream request is never replayed locally", () => {
+  function captureConsole(): { lines: string[]; restore: () => void } {
+    const lines: string[] = [];
+    const origLog = console.log;
+    console.log = (...a: unknown[]) => {
+      lines.push(a.join(" "));
+    };
+    return {
+      lines,
+      restore: () => {
+        console.log = origLog;
+      },
+    };
+  }
+
+  /** A mute hub that counts its POSTs: accepted, headers never come. */
+  function muteCounting(calls: { n: number }): void {
+    fetchImpl = (url: any, init: any) => {
+      calls.n++;
+      return muteFetchImpl()(url, init);
+    };
+  }
+
+  it("our own deadline: the route gets a turn, not null — a null IS the local replay", async () => {
+    // Mutation pin: restore `return null` at the end of the branch and the two
+    // non-null assertions go red — the route would serve the request again.
+    const calls = { n: 0 };
+    muteCounting(calls);
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    const out = captureConsole();
+    try {
+      const r = await forwardToUpstream(mockForwardContext({}), { model: "m" }, state, 20);
+      expect(r).not.toBeNull();
+      expect(r!.status).toBe(200);
+      expect(calls.n).toBe(1); // POSTed once, never re-POSTed
+      // Says nothing about the hub: no markFail, the relay stays NOMINAL.
+      // Mutation pin: add a markFail to the branch and these two go red.
+      expect(state.consecutiveFail).toBe(0);
+      expect(state.alive).toBe(true);
+      // And no fallthrough: `served LOCALLY` is what the replay used to log.
+      expect(out.lines.some((l) => l.includes("served LOCALLY"))).toBe(false);
+      expect(
+        out.lines.some((l) => l.includes(RELAY_SYNC_TIMEOUT_MARKER) && l.includes("(#1209)"))
+      ).toBe(true);
+    } finally {
+      out.restore();
+    }
+  });
+
+  it("the turn is the house's recoverable message — factual, naming the deadline it was given (Anthropic wire)", async () => {
+    fetchImpl = muteFetchImpl();
+    const r = await forwardToUpstream(
+      mockForwardContext({}),
+      { model: "m", max_tokens: 64 },
+      createRelayState({ upstream: "http://hub:3000" }),
+      20
+    );
+    const msg: any = await r!.json();
+    expect(msg.type).toBe("message");
+    expect(msg.role).toBe("assistant");
+    expect(msg.model).toBe("m"); // the client's requested id, echoed — nothing served
+    expect(msg.stop_reason).toBe("end_turn");
+    expect(msg.content).toHaveLength(1);
+    expect(msg.content[0].type).toBe("text");
+    const text: string = msg.content[0].text;
+    expect(text).toContain("was not replayed locally");
+    expect(text).toContain("within 20 ms"); // the deadline THIS request was given
+    // Nothing was read for this answer: the client's gauge must not move.
+    expect(msg.usage.input_tokens).toBe(0);
+    expect(msg.usage.output_tokens).toBeGreaterThan(0);
+    expect(r!.headers.get("content-type")).toContain("application/json");
+    expect(r!.headers.get(RELAY_SYNC_TIMEOUT_HEADER)).toMatch(/^\d+$/);
+    // Nothing served, so no concrete is named (#1128 — omitted, never guessed).
+    // Mutation pin: set the header on this response and this goes red.
+    expect(r!.headers.get(SERVED_MODEL_HEADER)).toBeNull();
+  });
+
+  it("…and a chat.completion on the OpenAI wire (/v1/chat/completions), the same text in choices[0]", async () => {
+    // nb_coder is an AsyncOpenAI caller: an Anthropic `message` on this wire is
+    // read as a completion with no choices.
+    const c = mockForwardContext({});
+    c.req.path = "/v1/chat/completions";
+    fetchImpl = muteFetchImpl();
+    const r = await forwardToUpstream(
+      c,
+      { model: "m", messages: [{ role: "user", content: "hi" }] },
+      createRelayState({ upstream: "http://hub:3000" }),
+      20
+    );
+    expect(lastFetch?.url).toBe("http://hub:3000/v1/chat/completions");
+    const msg: any = await r!.json();
+    expect(r!.status).toBe(200);
+    expect(msg.object).toBe("chat.completion");
+    expect(msg.choices).toHaveLength(1);
+    expect(msg.choices[0].finish_reason).toBe("stop");
+    expect(msg.choices[0].message.role).toBe("assistant");
+    expect(msg.choices[0].message.content).toContain("was not replayed locally");
+    // Never NaN (#1578 C sums three counters; this message carries one).
+    expect(Number.isFinite(msg.usage.prompt_tokens)).toBe(true);
+    expect(Number.isFinite(msg.usage.total_tokens)).toBe(true);
+    // The same two headers on this wire: the wait, and no served model.
+    expect(r!.headers.get(RELAY_SYNC_TIMEOUT_HEADER)).toMatch(/^\d+$/);
+    expect(r!.headers.get(SERVED_MODEL_HEADER)).toBeNull();
+  });
+
+  it("the runtime's own fetch timeout is the same nature (#1590) — one call, no replay, the wait it really spent", async () => {
+    const calls = { n: 0 };
+    fetchImpl = async () => {
+      calls.n++;
+      throw new DOMException("The operation timed out.", "TimeoutError");
+    };
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    const out = captureConsole();
+    try {
+      const r = await forwardToUpstream(mockForwardContext({}), { model: "m" }, state);
+      expect(calls.n).toBe(1); // a re-POST would double a request the hub is still generating
+      expect(r).not.toBeNull();
+      expect(state.consecutiveFail).toBe(0);
+      const msg: any = await r!.json();
+      const text: string = msg.content[0].text;
+      // It never reached the 900 000 ms budget: quoting that number as what it
+      // was given would be the #1590 lie, in the client-visible text.
+      expect(text).not.toContain(String(FORWARD_HEADERS_TIMEOUT_SYNC_MS));
+      expect(
+        out.lines.some(
+          (l) => l.includes(RELAY_SYNC_TIMEOUT_MARKER) && l.includes("runtime fetch timeout")
+        )
+      ).toBe(true);
+      expect(out.lines.some((l) => l.includes("served LOCALLY"))).toBe(false);
+    } finally {
+      out.restore();
+    }
+  });
+
+  it("a STREAMED request keeps the fallthrough — its deadline is first-byte latency, not a paid generation", async () => {
+    // The other half of the split. Mutation pin: drop the `isBufferedForward`
+    // term from the branch and this goes red — a streamed request would be
+    // handed the notice instead of local service.
+    fetchImpl = muteFetchImpl();
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    const out = captureConsole();
+    try {
+      const r = await forwardToUpstream(
+        mockForwardContext({}),
+        { model: "m", stream: true },
+        state,
+        20
+      );
+      expect(r).toBeNull();
+      expect(out.lines.some((l) => l.includes("served LOCALLY"))).toBe(true);
+      expect(out.lines.some((l) => l.includes(RELAY_SYNC_TIMEOUT_MARKER))).toBe(false);
+    } finally {
+      out.restore();
+    }
+  });
+
+  it("a refused connection still falls through — the hub never took the request, nothing is owed", async () => {
+    const calls = { n: 0 };
+    fetchImpl = async () => {
+      calls.n++;
+      throw new Error("ECONNREFUSED");
+    };
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    const r = await forwardToUpstream(mockForwardContext({}), { model: "m" }, state, 20);
+    expect(calls.n).toBe(2); // the one connect retry (#80), then local service
+    expect(r).toBeNull();
+    expect(state.consecutiveFail).toBe(1); // this one IS liveness evidence
+  });
+
+  it("a flip still falls through — the hub was just declared dead, local service is the answer (#323)", async () => {
+    fetchImpl = (url: any, init: any) => {
+      if (String(url).endsWith("/health")) throw new Error("probe refused");
+      return muteFetchImpl()(url, init);
+    };
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    const out = captureConsole();
+    try {
+      const pending = forwardToUpstream(mockForwardContext({}), { model: "m" }, state, 60_000);
+      await new Promise((r) => setTimeout(r, 30)); // reach the header wait
+      await proberTick(state);
+      await proberTick(state);
+      await proberTick(state); // #3 → flip → the waiter is released
+      const r = await pending;
+      expect(state.alive).toBe(false);
+      expect(r).toBeNull();
+      expect(out.lines.some((l) => l.includes("aborted-on-autonomous"))).toBe(true);
+      expect(out.lines.some((l) => l.includes(RELAY_SYNC_TIMEOUT_MARKER))).toBe(false);
+    } finally {
+      out.restore();
+    }
+  }, 20_000);
+
+  it("a client that left outranks it — the 499 stands, never a turn for nobody (#1649)", async () => {
+    const c = mockForwardContext({});
+    const client = new AbortController();
+    c.req.raw.signal = client.signal;
+    fetchImpl = muteFetchImpl();
+    const pending = forwardToUpstream(
+      c,
+      { model: "m" },
+      createRelayState({ upstream: "http://hub:3000" }),
+      2_000
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    client.abort();
+    const r = await pending;
+    expect(r!.status).toBe(RELAY_CLIENT_GONE_STATUS);
+    expect(r!.headers.get(RELAY_SYNC_TIMEOUT_HEADER)).toBeNull();
+  });
 });
