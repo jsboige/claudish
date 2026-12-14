@@ -35,6 +35,7 @@ import { createProxyServer } from "./proxy-server.js";
 import { isQuotaExhaustion } from "./fork/failover.js";
 import { laneBudgetConsumed, resetLaneBudgetForTests } from "./fork/lane-budget.js";
 import { createRelayState } from "./fork/server/relay.js";
+import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import type { ProxyServer } from "./types.js";
 
 // Distinct range from the other in-process route tests (19907, 19917 is
@@ -46,7 +47,7 @@ const HUB_PORT = 20127;
 const HUB_BASE = `http://127.0.0.1:${HUB_PORT}`;
 
 const CONFIG_DIR = join(homedir(), ".claudish");
-const REAL_CONFIG_PATH = join(CONFIG_DIR, "config.json");
+const REAL_CONFIG_PATH = sandboxedHomePath(join(CONFIG_DIR, "config.json"));
 let configBackup: string | null = null;
 let configExisted = false;
 

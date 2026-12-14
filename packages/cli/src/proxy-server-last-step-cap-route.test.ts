@@ -70,6 +70,7 @@ import {
   resetLastStepRateCapForTests,
 } from "./handlers/shared/last-step-rate-cap.js";
 import { createProxyServer } from "./proxy-server.js";
+import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import { installStubFetch } from "./test-support/stub-fetch.js";
 import type { ProxyServer } from "./types.js";
 
@@ -78,7 +79,7 @@ import type { ProxyServer } from "./types.js";
 const UPSTREAM_BASE = "http://upstream.test";
 
 const CONFIG_DIR = join(homedir(), ".claudish");
-const REAL_CONFIG_PATH = join(CONFIG_DIR, "config.json");
+const REAL_CONFIG_PATH = sandboxedHomePath(join(CONFIG_DIR, "config.json"));
 let configBackup: string | null = null;
 let configExisted = false;
 
