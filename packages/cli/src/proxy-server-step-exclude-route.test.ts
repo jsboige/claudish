@@ -21,6 +21,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { getSessionDwellPinForTests, resetFailoverForTests } from "./fork/failover.js";
 import { createProxyServer } from "./proxy-server.js";
+import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import type { ProxyServer } from "./types.js";
 
 const PROXY_PORT = 19886;
@@ -28,7 +29,7 @@ const UPSTREAM_PORT = 19986;
 const UPSTREAM_BASE = `http://127.0.0.1:${UPSTREAM_PORT}`;
 
 const CONFIG_DIR = join(homedir(), ".claudish");
-const REAL_CONFIG_PATH = join(CONFIG_DIR, "config.json");
+const REAL_CONFIG_PATH = sandboxedHomePath(join(CONFIG_DIR, "config.json"));
 let configBackup: string | null = null;
 let configExisted = false;
 

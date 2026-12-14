@@ -35,6 +35,7 @@ import { resetOpenRouterCatalogForTests } from "./providers/catalog-resolvers/op
 import { getRuntimeProfiles, getRuntimeProviders } from "./providers/runtime-providers.js";
 import { getActiveFailovers, isQuotaExhaustion } from "./fork/failover.js";
 import { installStubFetch } from "./test-support/stub-fetch.js";
+import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import type { ProxyServer } from "./types.js";
 
 // ---- harness -----------------------------------------------------------------
@@ -51,7 +52,7 @@ let activeProxy: ProxyServer | null = null;
 // REAL file and restoring it afterwards. Same strategy as upstream's
 // explicit-spec-no-credential.test.ts.
 const CONFIG_DIR = join(homedir(), ".claudish");
-const REAL_CONFIG_PATH = join(CONFIG_DIR, "config.json");
+const REAL_CONFIG_PATH = sandboxedHomePath(join(CONFIG_DIR, "config.json"));
 let configBackup: string | null = null;
 let configExisted = false;
 
