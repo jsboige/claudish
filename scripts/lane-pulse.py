@@ -237,7 +237,7 @@ def record(args):
     day = day_of(args.since, args.until)
     line = {"pulse": PULSE, "since": args.since.strip(), "until": args.until.strip()}
     if args.at:
-        line["at"] = args.at.strip()
+        line["at"] = _stamp(parse_instant(args.at, "--at"))
     else:
         line["at"] = utc_stamp()
     line.update(subtract(first, second))
@@ -318,7 +318,9 @@ def _stamp(dt):
 
 
 def read(args):
-    """Print what the file holds. Returns the exit code (0, always)."""
+    """Print what the file holds. Returns 0, or raises Refused (exit 2) for a refused ask."""
+    if args.days < 0:
+        raise Refused("--days must be a non-negative number of days: %r" % args.days)
     path = args.file
     readings, malformed = read_file(path)
     days = last_per_day(readings)

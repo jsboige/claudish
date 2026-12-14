@@ -34,6 +34,11 @@ has a named mutant, applied to a COPY of the script:
   * THE LAST READING OF A DAY WINS (D). A reading is a floor that only rises;
     the later reading of a day supersedes the earlier. Mutant D keeps the
     first.
+  * WHAT THE READER REFUSES, THE EDGE REFUSES TOO. A `--at` that does not end
+    with Z never reaches the file, and a negative `--days` is a refused ask
+    (exit 2), not a window. `_counts` drops a zero and refuses an empty label:
+    an answer carrying either shape neither invents a tag nor passes the
+    archive control on a normalisation.
 
 How a mutant is killed: `_apply` writes the mutated script to a copy and points
 every child run at it; `_expect_red` then replays ONE named behaviour pin
@@ -452,6 +457,44 @@ def mutant_F_any_instant_is_a_day(root):
     _expect_red("F", pin_windows_are_utc_midnights, root)
 
 
+def pin_the_stamp_the_reader_skips_is_refused(root):
+    # `--at nope` used to be written, then skipped by every reading: a line the
+    # day's view never counted. The write refuses what the reader refuses.
+    _refused(_record(root, *_pair(), at="nope")[0], os.path.join(root, "p.jsonl"),
+             "--at must end with Z")
+
+
+def pin_a_negative_day_window_is_refused(root):
+    # `days[-N:]` on a negative N served a window as if the ask were valid
+    _record(root, *_pair())
+    path = os.path.join(root, "p.jsonl")
+    for days in ("-1", "-5"):
+        done = _run(["read", "--file", path, "--days", days])
+        assert done.returncode == 2, (days, done.returncode, done.stdout, done.stderr)
+        assert "--days must be a non-negative number of days" in done.stderr, done.stderr
+    assert json.loads(_read(path, "--json", "--days", "0").stdout)["days"], "a good read broke"
+
+
+def pin_a_zero_count_is_not_kept(root):
+    # _counts drops zeros, so the day's own tally with an explicit zero is the
+    # same tally: keeping the zero would make the archive control refuse a good
+    # pair, and would write a label no row carries.
+    first, second = _pair()
+    first["censusCounts"]["byDayTag"][DAY]["blocked-absent"] = 0
+    done, path = _record(root, first, second)
+    assert done.returncode == 0, (done.returncode, done.stderr)
+    line = json.loads(_lines(path)[0])
+    assert "blocked-absent" not in line["byTag"], line
+
+
+def pin_an_empty_label_is_refused(root):
+    # an empty label is a refused map, never a label the file carries
+    first, second = _pair()
+    first["censusCounts"]["byTag"][""] = 3
+    _refused(_record(root, first, second)[0], os.path.join(root, "p.jsonl"),
+             "empty or non-string label")
+
+
 PINS = [
     pin_the_day_is_the_difference_of_two_windows,
     pin_an_empty_day_is_recorded_as_empty,
@@ -471,6 +514,10 @@ PINS = [
     pin_a_malformed_line_is_named_and_skipped,
     pin_an_absent_file_is_not_a_zero,
     pin_no_command_is_usage_not_silence,
+    pin_the_stamp_the_reader_skips_is_refused,
+    pin_a_negative_day_window_is_refused,
+    pin_a_zero_count_is_not_kept,
+    pin_an_empty_label_is_refused,
     mutant_A_negative_difference_written,
     mutant_B_missing_map_is_empty,
     mutant_C_non_ascii_file,
