@@ -4967,13 +4967,19 @@ Describe 'Invoke-ClaudishDrainedRestart — -RequireZero, the gesture only on a 
         # The decision->action sample reads the zero AGAIN: since #1541 a
         # stream at that sample is an abort of its own (the #1541 block
         # pins that series), not this success.
-        $script:HealthSeries1466 = @(4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 6)
+        # #1709 — re-pinned on purpose: a THIRD trailing zero feeds the
+        # pre-verb sample, read right before the verb. A stream there is an
+        # abort of its own too (the #1709 block pins that series), so this
+        # success now carries three zeros where it carried two.
+        $script:HealthSeries1466 = @(4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 0, 6)
 
         $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1466-last-poll' -ProbeClaudishHome $script:ProbeHome1466 -Url 'http://127.0.0.1:1' -MaxWait 10 -PollSec 1 -RequireZero -FreezeClaudishHome $freezeHome
         $r | Should -BeTrue
         Get-CallsText | Should -Match '(?m)^restart -t 120 claudish-proxy'
         $log = Get-DrainLogText
+        # The claim line, written since #1709 only after the pre-verb zero.
         $log | Should -Match 'waited 10s, 0 in flight'
+        $log | Should -Match 'action->verb \d+ms; streams at decision 0, at action 0, right before the verb 0'
         $log | Should -Match 'OUTCOME success'
         $log | Should -Not -Match 'OUTCOME aborted'
         $script:DrainOutcome | Should -BeLike 'success:*'
@@ -5387,8 +5393,14 @@ Describe 'Invoke-ClaudishDrainedRestart — -RequireZero: the action sample is a
         Get-CallsText | Should -Not -Match '(?m)^(?!port )\S'
         $log = Get-DrainLogText
         ([regex]::Matches($log, 'OUTCOME')).Count | Should -Be 1
-        # The wait ended on a true zero, as asked.
-        $log | Should -Match 'waited 2s, 0 in flight'
+        # The wait ended on a true zero, as asked — the abort line below is
+        # what says so. RE-PINNED on purpose (#1709): the line
+        # `RESTART (…): started at …, 0 in flight — no client interrupted`
+        # is no longer written at the decision instant under the switch; it
+        # is written only once the pre-verb sample is a zero too. This run
+        # had no gesture, so its journal never claims one.
+        $log | Should -Not -Match 'no client interrupted'
+        $log | Should -Not -Match 'RESTART \(pin-1541-abort\): started at'
         # The sample was always logged. Since #1541 it decides.
         $log | Should -Match 'decision->action \d+ms; streams at decision 0, at action 6'
         $log | Should -Match 'RESTART ABORTED \(pin-1541-abort\): waited 2s for a true zero, read 0 at decision — the action sample read 6 stream\(s\) — nothing restarted \(-RequireZero, #1541\) \(wall \d+s\)'
@@ -5681,5 +5693,461 @@ Describe 'Invoke-ClaudishDrainedRestart — -RequireZero: the action sample is a
         $script:DrainDeferral | Should -BeNullOrEmpty
         $script:DrainPerformed | Should -BeFalse
         $log | Should -Not -Match 'RESTART DEFERRED'
+    }
+}
+
+<#
+    #1709 — under -RequireZero the zero is asked a THIRD time, right before
+    the verb.
+
+    The window #1541 left open on purpose, measured 13/12 on ai-01 (a
+    sidecar without the admission freeze): a -RequireZero drain read 0 at
+    the decision and 0 at the action sample, a client was admitted 1.4 s
+    later — during the pre-gesture #368 tick — and `docker restart` landed
+    4 s after that. Its stream was cut 33 s in, under a journal line reading
+    `0 in flight — no client interrupted`.
+
+    Since #1709 the drain reads /health once more after the tick and the
+    #1617 lag refusal, right before the verb — after the no-op bracket's
+    StartedAt reading, so that only the verb's own invocation separates the
+    sample from the gesture (measured on po-2026: `docker inspect` costs
+    about 200 ms, which the cut window must not carry). Same predicate as
+    #1541: a stream OR a client awaiting its first byte is not a zero
+    (#1262), and a SILENT sample aborts. Same abort family — OUTCOME
+    aborted, exit 2 for the standalone form. The sentence "no client
+    interrupted" is written only once that third sample is a zero too
+    (AC3). What stays open is the milliseconds between the sample and the
+    verb: a /health read cost 80-182 ms on the same seat.
+
+    #1265 (ONE read per turn) is carried on purpose, not slipped past: the
+    default drain pays no pre-verb read — pin H of the #1265 block (5 reads)
+    is untouched, and the control below counts the same 5 — while under
+    -RequireZero the gesture costs ONE read more than before, counted here.
+
+    HOW THE STUB WORKS: a series is popped one value per read while it lasts
+    (the #1466 shape: an int = streams with nothing pending, an object =
+    both counters). Once the series is exhausted the door answers what is IN
+    FLIGHT ($script:InFlight1709) — the geometry of the measured instance: a
+    client arrives while the drain is busy elsewhere, and the door simply
+    reports it at the next ask. $script:DoorDead1709 makes the door answer
+    nothing. Every read and every tick appends to $script:Trace1709, so a
+    pin asserts the ORDER (the action sample BEFORE the admission, the
+    pre-verb sample AFTER it), and the stub notes at which read the no-op
+    bracket's `docker inspect` was already in the calls log
+    ($script:InspectSeenAtRead1709).
+
+    The #368 tick is shadowed in the in-process pins: it never touches
+    /health, and what they need from it is that it ran between the two gates
+    and what it "admitted". The real-child pins do NOT run the real tick's
+    collector: the standalone entry binds no collector path (a real child
+    always runs the real one, `failover-events-collect.ps1`), so there the
+    door is flipped by request count instead, and the tick's place between
+    the two gates stays the in-process pins' trace.
+
+    MUTANTS (po-2026, 14/12, pwsh 7; the source mutated on the bytes in a
+    scratch copy and restored, sha256 compared after each): eight, all
+    killed, each on pins whose subject is the mutation. The gate disabled:
+    K1 K2 K3 K6. A silent sample read as a zero: K2. The claim line written
+    at the decision instant again: K1 K2 K3 K4 K6 K7. The pre-verb read paid
+    without the switch: K5. The cut count left set on the abort: K1 K2 K3.
+    The abort recorded as a refusal (exit 1): K1 K3 K6. The sample read
+    before the StartedAt reading: K1 K4 K6. The claim line never written:
+    K4 K7. K1-K7 are the It titles of this Describe, in file order. The
+    table is in the PR (#1709).
+#>
+Describe 'Invoke-ClaudishDrainedRestart — -RequireZero: the zero is asked a third time, right before the verb (#1709)' {
+    BeforeAll {
+        $script:OrigHealthProbe1709 = (Get-Command Get-ClaudishProxyHealth).ScriptBlock
+        $script:OrigTick1709 = (Get-Command Invoke-DrainFailoverEventsTick).ScriptBlock
+        function Get-ClaudishProxyHealth {
+            param([string]$Url = $ProxyUrl)
+            $script:Reads1709++
+            # The freeze (#306) is armed between the action sample and the
+            # pre-verb one: every read watches the flag, so a pin can say it
+            # was on disk at the pre-verb read. Inert unless an It names it.
+            if ($script:WatchFreezeFlag1709 -and (Test-Path -LiteralPath $script:WatchFreezeFlag1709)) { $script:FlagSeen1709 = $true }
+            # The first read at which the no-op bracket's StartedAt read is
+            # already in the calls log (the calls log is this suite's own
+            # assertion surface, the docker shim's).
+            if ($null -eq $script:InspectSeenAtRead1709 -and ((Get-CallsText) -match 'StartedAt')) { $script:InspectSeenAtRead1709 = $script:Reads1709 }
+            $v = $null
+            if ($script:Series1709.Count -gt 0) {
+                $v = $script:Series1709[0]
+                if ($script:Series1709.Count -gt 1) {
+                    $script:Series1709 = $script:Series1709[1..($script:Series1709.Count - 1)]
+                } else {
+                    $script:Series1709 = @()
+                }
+            } elseif (-not $script:DoorDead1709) {
+                $v = $script:InFlight1709
+            }
+            if ($null -eq $v) {
+                $null = $script:Trace1709.Add('read=silent')
+                return $null
+            }
+            if ($v -is [int]) {
+                $null = $script:Trace1709.Add("read=$v")
+                return [pscustomobject]@{ ActiveStreams = $v; PendingRequests = 0; Status = 'ok' }
+            }
+            $null = $script:Trace1709.Add("read=$($v.A)+$($v.P)")
+            return [pscustomobject]@{ ActiveStreams = [int]$v.A; PendingRequests = [int]$v.P; Status = 'ok' }
+        }
+        function Invoke-DrainFailoverEventsTick {
+            # The stand-in of the #368 tick: it ran (the trace says so), and
+            # it admits what the It named — $script:AdmittedByTick1709, an
+            # int or an object like a series value. No real work.
+            $null = $script:Trace1709.Add('tick')
+            if ($null -ne $script:AdmittedByTick1709) {
+                $script:InFlight1709 = $script:AdmittedByTick1709
+                $script:DoorDead1709 = [bool]$script:DeadAfterTick1709
+            }
+        }
+        function Reset-DrainFixture1709 {
+            Reset-DrainFixture
+            [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), "claudish-proxy running", (New-Object System.Text.ASCIIEncoding))
+            $script:Series1709 = @()
+            $script:InFlight1709 = 0
+            $script:DoorDead1709 = $false
+            $script:AdmittedByTick1709 = $null
+            $script:DeadAfterTick1709 = $false
+            $script:Reads1709 = 0
+            $script:Trace1709 = New-Object System.Collections.ArrayList
+            $script:InspectSeenAtRead1709 = $null
+            $script:WatchFreezeFlag1709 = $null
+            $script:FlagSeen1709 = $false
+            # #1295 - a probe home without base-url.txt, so the seat's real
+            # door list never steers the order: one stub value is one read.
+            $script:ProbeHome1709 = Join-Path $script:ShimDir 'probe-home-1709'
+            $null = New-Item -ItemType Directory -Force -Path $script:ProbeHome1709
+        }
+        function New-ConsentHome1709 {
+            # #306 consent: with this file present the drain TAKES the freeze
+            # for a gesture. Nothing is opted in without it.
+            param([string]$Name)
+            $consentHome = Join-Path $TestDrive $Name
+            $null = New-Item -ItemType Directory -Force -Path $consentHome
+            [System.IO.File]::WriteAllText((Join-Path $consentHome 'drain-freeze.enabled'), 'enabled', (New-Object System.Text.UTF8Encoding($false)))
+            return $consentHome
+        }
+        # A real /health for the REAL children: a true zero to every request
+        # until the Nth ($BusyFromRequest, 1-based — 0 = never), then 1
+        # stream. In a real child with no collector state the reads are, in
+        # order: the initial sample (a zero ends the wait at once), the
+        # action sample, the pre-verb sample, the post-restart one — so N = 3
+        # is "a client is in flight at the ask right before the verb". The
+        # journal lines the pins assert name each read, so a miscount shows.
+        function New-FakeDoorProxy1709 {
+            param([int]$BusyFromRequest = 0)
+            $attempts = 3
+            for ($attempt = 1; $attempt -le $attempts; $attempt++) {
+                # An EPHEMERAL port per fixture plus a per-instance NONCE
+                # echoed by /__nonce: readiness proves it reached ITS OWN
+                # listener (#351) - a foreign 200 can never pass for ours.
+                $probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+                $probe.Start()
+                $port = ([System.Net.IPEndPoint]$probe.LocalEndpoint).Port
+                $probe.Stop()
+                $nonce = [guid]::NewGuid().ToString('N')
+                $url = "http://127.0.0.1:$port"
+                $job = Start-Job -ScriptBlock {
+                    param($port, $nonce, $busyFrom)
+                    $served = 0
+                    $l = [System.Net.HttpListener]::new()
+                    $l.Prefixes.Add("http://127.0.0.1:$port/")
+                    try { $l.Start() } catch { Write-Output ("BIND-ERR: " + $_.Exception.Message); return }
+                    try {
+                        while ($true) {
+                            # Blocking GetContext on purpose: the Begin/End
+                            # form never serves here (measured, #351).
+                            $ctx = $l.GetContext()
+                            $path = $ctx.Request.Url.AbsolutePath
+                            if ($path -eq '/__stop') { $text = '{"stopping":true}' }
+                            elseif ($path -eq '/__nonce') { $text = $nonce }
+                            else {
+                                $served++
+                                $streams = 0
+                                if ($busyFrom -gt 0 -and $served -ge $busyFrom) { $streams = 1 }
+                                $text = '{"status":"ok","activeStreams":' + $streams + ',"pendingRequests":0}'
+                            }
+                            $buf = [System.Text.Encoding]::UTF8.GetBytes($text)
+                            $ctx.Response.ContentType = 'application/json'
+                            $ctx.Response.ContentLength64 = $buf.Length
+                            $ctx.Response.OutputStream.Write($buf, 0, $buf.Length)
+                            $ctx.Response.Close()
+                            if ($path -eq '/__stop') { break }
+                        }
+                    } catch { } finally { try { $l.Stop(); $l.Close() } catch { } }
+                } -ArgumentList $port, $nonce, $BusyFromRequest
+                $ready = $false
+                for ($i = 0; $i -lt 60; $i++) {
+                    try {
+                        $resp = Invoke-WebRequest -Uri "$url/__nonce" -TimeoutSec 2 -UseBasicParsing
+                        if ("$($resp.Content)" -match $nonce) { $ready = $true; break }
+                    } catch { }
+                    Start-Sleep -Milliseconds 200
+                }
+                if ($ready) { return [pscustomobject]@{ Job = $job; Port = $port; Url = $url; Nonce = $nonce; Ready = $ready } }
+                Stop-Job -Job $job -ErrorAction SilentlyContinue
+                Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+            }
+            throw "fake door proxy never answered its own nonce after $attempts attempts (#1709)"
+        }
+        # A COOPERATIVE stop through the listener ITSELF (#351): the job
+        # answers /__stop, breaks out and runs its own finally.
+        function Remove-FakeDoorProxy1709($fake) {
+            if (-not $fake) { return }
+            try { $null = Invoke-WebRequest -Uri "$($fake.Url)/__stop" -TimeoutSec 3 -UseBasicParsing } catch { }
+            $null = Wait-Job -Job $fake.Job -Timeout 5
+            Stop-Job -Job $fake.Job -ErrorAction SilentlyContinue
+            Remove-Job -Job $fake.Job -Force -ErrorAction SilentlyContinue
+        }
+        function New-ChildHome1709 {
+            param([string]$Name)
+            $childHome = Join-Path $script:TestDir $Name
+            $null = New-Item -ItemType Directory -Force -Path $childHome
+            return $childHome
+        }
+        # The two reads the real-child pins do while a child may still be
+        # appending: FileShare ReadWrite, so the reader never refuses the
+        # writer (#1230's measured shape).
+        function Read-SharedRaw1709 {
+            param([string]$Path)
+            if (-not (Test-Path -LiteralPath $Path)) { return '' }
+            $fs = $null
+            try {
+                $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                $sr = New-Object System.IO.StreamReader($fs)
+                return $sr.ReadToEnd()
+            } catch {
+                return ''
+            } finally {
+                if ($fs) { $fs.Dispose() }
+            }
+        }
+        # A sandboxed real child ALWAYS names both: -ClaudishHome alone
+        # leaves the journal at $USERPROFILE\.claudish\drain.log, i.e.
+        # PRODUCTION (header note of the script).
+        function Invoke-RealChild1709 {
+            param([string[]]$ChildArgs)
+            $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script:DrainScript @ChildArgs 2>&1
+            return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Text = (@($out) -join "`n") }
+        }
+    }
+    AfterAll {
+        Set-Item -Path Function:\Get-ClaudishProxyHealth -Value $script:OrigHealthProbe1709
+        Set-Item -Path Function:\Invoke-DrainFailoverEventsTick -Value $script:OrigTick1709
+    }
+
+    It 'a stream admitted after the action sample, during the #368 tick: the pre-verb sample aborts — no verb, one OUTCOME aborted, the freeze it took released (AC1)' {
+        Reset-DrainFixture1709
+        # Busy at the initial sample and at the 1 s poll; the poll at 2 s
+        # reads the TRUE ZERO (the decision). From there the door answers
+        # what is in flight: nothing at the action sample — then the tick
+        # admits one client, and the next ask is the pre-verb sample.
+        $script:Series1709 = @(6, 6, 0)
+        $script:AdmittedByTick1709 = 1
+        # Consent is GIVEN: the freeze IS taken before the tick, on this
+        # gate's watch — so this pin is also the one that sees it released.
+        $freezeHome = New-ConsentHome1709 -Name 'rq1709-admit-home'
+        $script:WatchFreezeFlag1709 = Join-Path $freezeHome 'drain-freeze'
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1709-admit' -ProbeClaudishHome $script:ProbeHome1709 -Url 'http://127.0.0.1:1' -MaxWait 4 -ObserveSec 3 -PollSec 1 -RequireZero -FreezeClaudishHome $freezeHome
+        $r | Should -BeFalse
+        $log = Get-DrainLogText
+        # THE ORDER, read off the door: the action sample answered 0, THEN
+        # the tick ran and admitted, THEN the pre-verb sample read 1.
+        ($script:Trace1709 -join ',') | Should -Be 'read=6,read=6,read=0,read=0,tick,read=1'
+        # Initial, poll, decision, action, pre-verb — and nothing after.
+        $script:Reads1709 | Should -Be 5
+        # The no-op bracket's StartedAt read was already logged when the
+        # pre-verb sample was read (the 5th read): only the verb separates
+        # the sample from the gesture.
+        $script:InspectSeenAtRead1709 | Should -Be 5
+        ([regex]::Matches($log, 'OUTCOME')).Count | Should -Be 1
+        $log | Should -Match 'decision->action \d+ms; streams at decision 0, at action 0'
+        $log | Should -Match 'action->verb \d+ms; streams at decision 0, at action 0, right before the verb 1'
+        $log | Should -Match 'RESTART ABORTED \(pin-1709-admit\): waited 2s for a true zero, read 0 at decision and 0 at action — the pre-verb sample read 1 stream\(s\) — nothing restarted \(-RequireZero, #1709\) \(wall \d+s\)'
+        $log | Should -Match 'OUTCOME aborted \(pin-1709-admit: zero at decision and at action, 1 stream\(s\) right before the verb — nothing restarted\) \(wall \d+s\)'
+        # Not the action-sample abort: that gate passed.
+        $log | Should -Not -Match 'action sample read'
+        # AC3 — no gesture, so no sentence claiming one.
+        $log | Should -Not -Match 'no client interrupted'
+        $log | Should -Not -Match 'RESTART \(pin-1709-admit\): started at'
+        # No verb. The only docker calls are reads: the door probe, and the
+        # no-op bracket's StartedAt.
+        $calls = Get-CallsText
+        $calls | Should -Not -Match '(?m)^(restart|compose|stop|rm|start|kill)\b'
+        $calls | Should -Match '(?m)^inspect .*State\.StartedAt'
+        # The freeze: consented, so TAKEN before the tick (the NOT HONORED
+        # line is written only inside the armed branch), on disk at the
+        # pre-verb read, and released by the wrapper when the abort
+        # returned — as it is for the #1617 refusal.
+        $log | Should -Match 'FREEZE NOT HONORED \(proxy=no-signal\)'
+        $script:FlagSeen1709 | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $freezeHome 'drain-freeze') | Should -BeFalse
+        $script:DrainFreezeArmed | Should -BeFalse
+        $script:DrainFreezeConfirmed | Should -BeFalse
+        # The whole record, for a caller that journals its cycle (#1321):
+        # "Kind: Detail", the wall tag on the log line only.
+        $script:DrainOutcome | Should -Be 'aborted: pin-1709-admit: zero at decision and at action, 1 stream(s) right before the verb — nothing restarted'
+        $script:DrainCutClients | Should -BeNullOrEmpty
+        $script:DrainPerformed | Should -BeFalse
+        $script:DrainDeferral | Should -BeNullOrEmpty
+        $script:WatchFreezeFlag1709 = $null
+    }
+
+    It 'a door that went dead during the tick: the pre-verb sample came back silent — the same abort, no verb (AC2)' {
+        Reset-DrainFixture1709
+        $script:Series1709 = @(6, 6, 0)
+        $script:AdmittedByTick1709 = 0
+        $script:DeadAfterTick1709 = $true
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1709-silent' -ProbeClaudishHome $script:ProbeHome1709 -Url 'http://127.0.0.1:1' -MaxWait 4 -ObserveSec 3 -PollSec 1 -RequireZero
+        $r | Should -BeFalse
+        $log = Get-DrainLogText
+        ($script:Trace1709 -join ',') | Should -Be 'read=6,read=6,read=0,read=0,tick,read=silent'
+        $script:Reads1709 | Should -Be 5
+        ([regex]::Matches($log, 'OUTCOME')).Count | Should -Be 1
+        $log | Should -Match 'action->verb \d+ms; streams at decision 0, at action 0, right before the verb no-signal'
+        $log | Should -Match 'RESTART ABORTED \(pin-1709-silent\): waited 2s for a true zero, read 0 at decision and 0 at action — the pre-verb sample came back silent \(no door answered: http://127\.0\.0\.1:1\) — nothing restarted \(-RequireZero, #1709\) \(wall \d+s\)'
+        $log | Should -Match 'OUTCOME aborted \(pin-1709-silent: zero at decision and at action, no /health signal right before the verb — nothing restarted\) \(wall \d+s\)'
+        $script:DrainOutcome | Should -Be 'aborted: pin-1709-silent: zero at decision and at action, no /health signal right before the verb — nothing restarted'
+        $log | Should -Not -Match 'action sample read'
+        $log | Should -Not -Match 'no client interrupted'
+        Get-CallsText | Should -Not -Match '(?m)^(restart|compose|stop|rm|start|kill)\b'
+        $script:DrainCutClients | Should -BeNullOrEmpty
+        $script:DrainPerformed | Should -BeFalse
+    }
+
+    It 'a client awaiting its first byte right before the verb is not a zero either — the abort names it (#1262)' {
+        Reset-DrainFixture1709
+        $script:Series1709 = @(6, 6, 0)
+        $script:AdmittedByTick1709 = [pscustomobject]@{ A = 0; P = 1 }
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1709-pending' -ProbeClaudishHome $script:ProbeHome1709 -Url 'http://127.0.0.1:1' -MaxWait 4 -ObserveSec 3 -PollSec 1 -RequireZero
+        $r | Should -BeFalse
+        $log = Get-DrainLogText
+        ($script:Trace1709 -join ',') | Should -Be 'read=6,read=6,read=0,read=0,tick,read=0+1'
+        ([regex]::Matches($log, 'OUTCOME')).Count | Should -Be 1
+        $log | Should -Match 'action->verb \d+ms; streams at decision 0, at action 0, right before the verb 0'
+        $log | Should -Match 'RESTART ABORTED \(pin-1709-pending\): waited 2s for a true zero, read 0 at decision and 0 at action — the pre-verb sample read 0 stream\(s\) \+ 1 client\(s\) awaiting their first byte — nothing restarted \(-RequireZero, #1709\) \(wall \d+s\)'
+        $log | Should -Match 'OUTCOME aborted \(pin-1709-pending: zero at decision and at action, 0 stream\(s\) right before the verb \+ 1 client\(s\) awaiting their first byte — nothing restarted\) \(wall \d+s\)'
+        $script:DrainOutcome | Should -Be 'aborted: pin-1709-pending: zero at decision and at action, 0 stream(s) right before the verb + 1 client(s) awaiting their first byte — nothing restarted'
+        $log | Should -Not -Match 'no client interrupted'
+        Get-CallsText | Should -Not -Match '(?m)^(restart|compose|stop|rm|start|kill)\b'
+        $script:DrainCutClients | Should -BeNullOrEmpty
+        $script:DrainPerformed | Should -BeFalse
+    }
+
+    It 'zero at all three asks: the gesture lands, the claim line is written once and AFTER the third reading, the freeze is released — one read more than before, counted (AC3, #1265)' {
+        Reset-DrainFixture1709
+        $script:Series1709 = @(6, 6, 0)
+        # The tick ran and nobody came.
+        $script:AdmittedByTick1709 = 0
+        $freezeHome = New-ConsentHome1709 -Name 'rq1709-lands-home'
+        $script:WatchFreezeFlag1709 = Join-Path $freezeHome 'drain-freeze'
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1709-lands' -ProbeClaudishHome $script:ProbeHome1709 -Url 'http://127.0.0.1:1' -MaxWait 4 -ObserveSec 3 -PollSec 1 -RequireZero -FreezeClaudishHome $freezeHome
+        $r | Should -BeTrue
+        Get-CallsText | Should -Match '(?m)^restart -t 120 claudish-proxy'
+        $log = Get-DrainLogText
+        ($script:Trace1709 -join ',') | Should -Be 'read=6,read=6,read=0,read=0,tick,read=0,read=0'
+        # #1265, ON PURPOSE: initial + poll + decision + action + PRE-VERB
+        # + post-restart = 6. The default drain's 5 (pin H, and the control
+        # below) gained nothing.
+        $script:Reads1709 | Should -Be 6
+        $script:InspectSeenAtRead1709 | Should -Be 5
+        $log | Should -Match 'action->verb \d+ms; streams at decision 0, at action 0, right before the verb 0'
+        # AC3: the claim, once, and only after the third reading.
+        ([regex]::Matches($log, 'no client interrupted')).Count | Should -Be 1
+        $log.IndexOf('action->verb') | Should -BeLessThan $log.IndexOf('no client interrupted')
+        $log | Should -Match 'RESTART \(pin-1709-lands\): started at 6 stream\(s\), waited 2s, 0 in flight(?: via \S+)? — no client interrupted'
+        $log | Should -Match 'OUTCOME success'
+        $log | Should -Not -Match 'OUTCOME aborted'
+        $script:DrainOutcome | Should -BeLike 'success:*'
+        $script:DrainPerformed | Should -BeTrue
+        $script:DrainCutClients | Should -Be 0
+        # POSITIVE CONTROL of the freeze: taken (the armed branch's own
+        # line) and released.
+        $log | Should -Match 'FREEZE NOT HONORED \(proxy=no-signal\)'
+        $script:FlagSeen1709 | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $freezeHome 'drain-freeze') | Should -BeFalse
+        $script:DrainFreezeArmed | Should -BeFalse
+        $script:WatchFreezeFlag1709 = $null
+    }
+
+    It 'control: the SAME door WITHOUT the switch lands as before — no pre-verb read, the claim line where it always stood (the nightly drain untouched, #1265)' {
+        Reset-DrainFixture1709
+        $script:Series1709 = @(6, 6, 0)
+        $script:AdmittedByTick1709 = 0
+
+        $r = Invoke-ClaudishDrainedRestart -Reason 'pin-1709-default' -ProbeClaudishHome $script:ProbeHome1709 -Url 'http://127.0.0.1:1' -MaxWait 4 -ObserveSec 3 -PollSec 1
+        $r | Should -BeTrue
+        Get-CallsText | Should -Match '(?m)^restart -t 120 claudish-proxy'
+        $log = Get-DrainLogText
+        ($script:Trace1709 -join ',') | Should -Be 'read=6,read=6,read=0,read=0,tick,read=0'
+        # #1265: 5 reads — initial, poll, decision, action, post-restart.
+        # The pre-verb read belongs to the switch alone.
+        $script:Reads1709 | Should -Be 5
+        $log | Should -Not -Match 'action->verb'
+        $log | Should -Not -Match '#1709'
+        $log | Should -Match 'decision->action \d+ms; streams at decision 0, at action 0'
+        # The wait's own summary, at the decision instant — before the
+        # decision->action line, as it always was.
+        ([regex]::Matches($log, 'no client interrupted')).Count | Should -Be 1
+        $log.IndexOf('no client interrupted') | Should -BeLessThan $log.IndexOf('decision->action')
+        $log | Should -Match 'OUTCOME success'
+        $script:DrainOutcome | Should -BeLike 'success:*'
+    }
+
+    It 'the real entry point: a stream at the ask right before the verb — exit 2, no verb (AC1, a real 5.1 child)' {
+        Reset-DrainFixture1709
+        # Zero to the initial sample (the wait ends at once) and to the
+        # action sample; 1 stream from the third /health request on — the
+        # pre-verb sample. No collector state in the child's home: the tick
+        # writes `FAILOVER-TICK absent` and runs nothing.
+        $childHome = New-ChildHome1709 -Name 'rq1709-exit-home'
+        $fake = New-FakeDoorProxy1709 -BusyFromRequest 3
+        try {
+            $fake.Ready | Should -BeTrue
+            $log = Join-Path $childHome 'drain.log'
+            $res = Invoke-RealChild1709 -ChildArgs @('-Reason', 'pin-1709-exit', '-ClaudishHome', $childHome, '-LogPath', $log,
+                '-ProxyUrl', $fake.Url, '-MaxWaitSec', 4, '-RequireZero')
+            $raw = [string](Read-SharedRaw1709 -Path $log)
+            $evidence = "exit $($res.ExitCode)`njournal:`n$raw`nchild said: $($res.Text)"
+            $res.ExitCode | Should -Be 2 -Because $evidence
+            # The journal's order is the measured instance's, to the abort:
+            # zero at the action sample, a stream before the verb.
+            $raw | Should -Match 'decision->action \d+ms; streams at decision 0, at action 0' -Because $evidence
+            $raw.IndexOf('decision->action') | Should -BeLessThan $raw.IndexOf('action->verb')
+            $raw | Should -Match 'action->verb \d+ms; streams at decision 0, at action 0, right before the verb 1' -Because $evidence
+            $raw | Should -Match 'OUTCOME aborted \(pin-1709-exit: zero at decision and at action, 1 stream\(s\) right before the verb — nothing restarted\) \(wall \d+s\)' -Because $evidence
+            $raw | Should -Not -Match 'no client interrupted' -Because $evidence
+            # The shim is on the child's PATH too: no verb was issued — the
+            # reads alone, the no-op bracket's StartedAt among them.
+            $calls = Get-CallsText
+            $calls | Should -Not -Match '(?m)^(restart|compose|stop|rm|start|kill)\b' -Because $evidence
+            $calls | Should -Match '(?m)^inspect .*State\.StartedAt' -Because $evidence
+        } finally { Remove-FakeDoorProxy1709 $fake }
+    }
+
+    It 'the real entry point: a door still zero right before the verb — the gesture lands, exit 0, the claim line once after the third reading (AC3)' {
+        Reset-DrainFixture1709
+        $childHome = New-ChildHome1709 -Name 'rq1709-land-home'
+        $fake = New-FakeDoorProxy1709
+        try {
+            $fake.Ready | Should -BeTrue
+            $log = Join-Path $childHome 'drain.log'
+            $res = Invoke-RealChild1709 -ChildArgs @('-Reason', 'pin-1709-child-lands', '-ClaudishHome', $childHome, '-LogPath', $log,
+                '-ProxyUrl', $fake.Url, '-MaxWaitSec', 4, '-RequireZero')
+            $raw = [string](Read-SharedRaw1709 -Path $log)
+            $evidence = "exit $($res.ExitCode)`njournal:`n$raw`nchild said: $($res.Text)"
+            $res.ExitCode | Should -Be 0 -Because $evidence
+            $raw | Should -Match 'action->verb \d+ms; streams at decision 0, at action 0, right before the verb 0' -Because $evidence
+            $raw | Should -Match 'OUTCOME success' -Because $evidence
+            ([regex]::Matches($raw, 'no client interrupted')).Count | Should -Be 1 -Because $evidence
+            $raw.IndexOf('action->verb') | Should -BeLessThan $raw.IndexOf('no client interrupted')
+            Get-CallsText | Should -Match '(?m)^restart -t 120 claudish-proxy' -Because $evidence
+        } finally { Remove-FakeDoorProxy1709 $fake }
     }
 }
