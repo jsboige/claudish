@@ -25,6 +25,7 @@ Planned-but-unimplemented work lives in `ROADMAP.md` (upstream-shaped) and `ROAD
 | Review / test / merge protocol — read before reviewing, merging or closing an issue | `docs/reference/review-protocol.md` |
 | Measurement protocol — read before a number or a verdict leaves the session | `docs/reference/measurement-protocol.md` |
 | Relay / hub diagnosis protocol — read before naming a mode, an outage or a validated change | `docs/reference/relay-diagnosis-protocol.md` |
+| Usage ledger (#1697 — one `usage-ledger/1` NDJSON line per finished upstream attempt; knobs, usage rule, join key) | `docs/reference/usage-ledger.md` |
 
 ## Fleet-Rollout Verification (hard rule, mandate 2026-09-12)
 

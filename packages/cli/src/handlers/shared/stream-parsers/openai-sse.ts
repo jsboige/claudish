@@ -21,7 +21,7 @@ import { isWebSearchToolCall } from "../web-search-detector.js";
 import { executeWebSearch, extractSearchQuery } from "../web-search-executor.js";
 import { createResponseCapture } from "../response-capture.js";
 import { ttftMarkerLine } from "../traffic-markers.js";
-import { requestNumberFor } from "../../../fork/middleware/request-logger.js";
+import { keyedRequestNumberFor, requestNumberFor } from "../../../fork/middleware/request-logger.js";
 import {
   isPolicyRefusal,
   logPolicyRefusal,
@@ -306,7 +306,14 @@ export function createStreamingResponseHandler(
   // one waited for headers — under concurrency handlers cross-label.
   const tHeaders = performance.now();
   const reqN = requestNumberFor(c.req);
-  const cap = createResponseCapture("openai", target, true, reqN);
+  // #1697 — the capture also feeds the usage ledger: status/provider/header
+  // latency are what the caller already knows here, passed once at creation.
+  const cap = createResponseCapture("openai", target, true, reqN, {
+    status: response.status,
+    ledgerReqN: keyedRequestNumberFor(c.req),
+    provider: retryOpts?.providerName,
+    headerLatencyMs,
+  });
   // The stop_reason of the terminal message_delta the client actually received
   // (#220). Every ending path emits it through `send`, so recording it there
   // keeps the [resp] marker in step with the stream instead of logging `stop=?`
@@ -334,6 +341,9 @@ export function createStreamingResponseHandler(
             if (e === "message_delta" && d?.delta?.stop_reason) {
               sentStopReason = d.delta.stop_reason;
             }
+            // #1697 — the usage ledger reads the frame the client just received
+            // (the object in hand at the emit chokepoint, never a re-parse).
+            if (e === "message_start" || e === "message_delta") cap.usageFrame(d);
           }
         };
 

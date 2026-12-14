@@ -91,6 +91,13 @@ import { createStreamTracker, stallThresholdMs } from "./fork/server/stream-regi
 import { registerForkExtensions, resolveInboundKeys, stripBillingHeaderFromBody, logRequest, createHostnameConfig } from "./fork/index.js";
 import { inboundModelPinFor, logBareRoleIdReadings } from "./handlers/shared/inbound-keys.js";
 import { collectRoutedBareNames } from "./fork/middleware/proxy-auth.js";
+import { keyedRequestNumberFor } from "./fork/middleware/request-logger.js";
+import {
+  answeredRequest,
+  beginAttempt,
+  producedResponse,
+  usageLedgerHealth,
+} from "./fork/usage-ledger.js";
 import { forwardToUpstream, readRequestBody, relayHealthFields, requestLoopedBack, HOPS_HEADER, type RelayState } from "./fork/server/relay.js";
 import { getInstanceId } from "./instance-id.js";
 // #1140 — /health names the running build so a relay verification artifact
@@ -2682,6 +2689,14 @@ export async function createProxyServer(
         // callers keep the unbounded FIFO — a notebook or SDK client with a
         // long deadline must not start receiving 529s it never asked for.
         markNominalQueueAttempt(c, role && stepIndex === -1 ? readNominalQueueWaitMs() : 0);
+        // #1697 — the usage ledger's routing hook: observational only, no-op
+        // unless a ledger directory is configured. `step` is published as
+        // 0 = nominal, 1..n = the cascade's steps (the #116 wording).
+        beginAttempt(keyedRequestNumberFor(c.req), {
+          role: role ?? null,
+          step: stepIndex + 1,
+          direction: resolved.step?.direction ?? null,
+        });
         try {
           response = await handler.handle(c, body);
         } finally {
@@ -2699,6 +2714,9 @@ export async function createProxyServer(
         // walk, notice wrap, return — carries the tracked body or drains it.
         response = withBudgetRelease(response, releaseBudget);
       }
+      // #1697 — record the attempt's answer AFTER the budget wrap, i.e. on the
+      // very object the route may hand back (the ledger joins by identity).
+      if (response) producedResponse(keyedRequestNumberFor(c.req), response);
       // #431 AC1/AC3 — a step that cannot take THIS request skips forward.
       // Two shapes, one header: `context` rides the overflow recovery turn
       // (HTTP 200 — classified from upstream or short-circuited by the learned
@@ -3173,15 +3191,27 @@ export async function createProxyServer(
                 // open, a lane behind a saturated endpoint budget would spend
                 // through the walk with no ledger at all).
                 openLaneBudgetAttempt(c.req.raw, c.req.header("x-claudish-lane") ?? null, requestedModel, process.env);
+                // #1697 — the walk is a paid upstream attempt: the ledger's
+                // routing hook, same publication as the loop's own attempt.
+                beginAttempt(keyedRequestNumberFor(c.req), {
+                  role: walkRole ?? clientRole ?? null,
+                  step: target.stepIndex + 1,
+                  direction: target.step.direction ?? null,
+                });
                 const targetResp = await targetHandler.handle(c, body);
+                // #1697 — the served object is recorded on the very Response the
+                // route may hand back (after the budget wrap, which rebuilds it).
+                const walkServed = (served: Response): Response => {
+                  const out = walkRelease ? withBudgetRelease(served, walkRelease) : served;
+                  producedResponse(keyedRequestNumberFor(c.req), out);
+                  return out;
+                };
                 // #1209 (2/2): the client left mid-attempt — the marked answer is
                 // a NON-state. Mirror the served return's shape (the lease is
                 // carried, so it is released with the bytes) but skip the success
                 // bookkeeping: a step that answered nobody proved nothing.
                 if (isClientGoneResponse(targetResp)) {
-                  return {
-                    served: walkRelease ? withBudgetRelease(targetResp, walkRelease) : targetResp,
-                  };
+                  return { served: walkServed(targetResp) };
                 }
                 if (targetResp.ok) {
                   walkNoteServed = true;
@@ -3226,9 +3256,7 @@ export async function createProxyServer(
                       );
                     }
                   }
-                  return {
-                    served: walkRelease ? withBudgetRelease(targetResp, walkRelease) : targetResp,
-                  };
+                  return { served: walkServed(targetResp) };
                 }
                 // Not ok: the step's own incident must not become the client's
                 // answer, and its unread body is a connection held open for
@@ -3874,6 +3902,11 @@ export async function createProxyServer(
         // response yet — a relay sidecar in NOMINAL mode never does, so the
         // reading an operator wants is the HUB's. Additive; nothing gates on it.
         codexUsage: codexUsageHealth(),
+        // #1697 — the usage ledger's process counters: `enabled` (a directory
+        // is configured and the kill switch is off), `written`, `dropped`,
+        // `lastError`. Additive; nothing gates on it. A NOMINAL relay seat is
+        // `enabled` with 0 written by contract — the hub captures.
+        usageLedger: usageLedgerHealth(),
       },
       stalled ? 503 : 200
     );
@@ -4087,6 +4120,11 @@ export async function createProxyServer(
   };
 
   app.post("/v1/messages", async (c) => {
+    // #1697 — the request number once INGESTION assigned it (logRequest). stays
+    // undefined for a request that never reaches ingestion (malformed body,
+    // lane-budget refusal): the ledger must never fall back to the global
+    // counter — under concurrency that would answer ANOTHER request.
+    let ledgerReqN: number | undefined;
     try {
       // readRequestBody inflates a gzipped body (WAN external sidecar → hub);
       // identical to c.req.json() on the uncompressed LAN/direct path.
@@ -4286,6 +4324,7 @@ export async function createProxyServer(
         );
       }
       logRequest(body, handler?.constructor.name ?? "cascade", c.req.raw, hostnameConfig.remoteAddrMap);
+      ledgerReqN = keyedRequestNumberFor(c.req);
       stripBillingHeaderFromBody(body, handler instanceof NativeHandler);
 
       // Route through the budget-failover cascade (nominal → step0 → step1 …),
@@ -4295,7 +4334,11 @@ export async function createProxyServer(
       // set survives to the wire. Unmarked responses (synthetic answers,
       // refusals, cascade-exhaustion errors) return untouched: omitted, never
       // guessed.
-      const response = withServedModelHeader(await handleWithCascade(c, body, body.model, requestBucket));
+      const cascaded = await handleWithCascade(c, body, body.model, requestBucket);
+      // #1697 — the request's answer is known BEFORE any rebuild: the ledger
+      // joins by response identity.
+      answeredRequest(ledgerReqN, cascaded);
+      const response = withServedModelHeader(cascaded);
       const noticed = await applyFailoverNotices(
         response,
         requestRole,
@@ -4319,6 +4362,9 @@ export async function createProxyServer(
       return await applyCapabilityQueryAtCondensation(rerouteNoticed, sessionKey, body.stream === true);
     } catch (e) {
       log(`[Proxy] Error: ${e}`);
+      // #1697 — a thrown route is a local answer too (the 400/500/503 below):
+      // resolve the ledger's held lines, if the request reached ingestion.
+      answeredRequest(ledgerReqN, null);
       // Routing failures are terminal — surface as a non-retryable 400 so the
       // client shows the real reason (e.g. missing key) instead of looping on
       // "API error · Retrying". Other errors stay 500. (bbb448f6.)
@@ -4356,6 +4402,8 @@ export async function createProxyServer(
   // back to OpenAI wire shape. Anthropic remains the native ingress; this is a
   // translated ingress into the same pipeline. See CLAUDE.md.
   app.post("/v1/chat/completions", async (c) => {
+    // #1697 — same ingestion-scoped number as /v1/messages (see there).
+    let ledgerReqN: number | undefined;
     try {
       // #548 — same client-error terminal 400 as /v1/messages, in this route's
       // OpenAI error envelope: readRequestBody() throws a SyntaxError on
@@ -4530,6 +4578,7 @@ export async function createProxyServer(
         );
       }
       logRequest(anthropicBody, handler?.constructor.name ?? "cascade", c.req.raw, hostnameConfig.remoteAddrMap);
+      ledgerReqN = keyedRequestNumberFor(c.req);
       stripBillingHeaderFromBody(anthropicBody, handler instanceof NativeHandler);
 
       // Route through the cascade, then inject onset/recovery notices on the
@@ -4538,9 +4587,11 @@ export async function createProxyServer(
       // client) — the notice rides the response header, NOT the content, so an
       // empty model output stays visibly empty instead of being masked by the
       // notice-as-answer.
-      let response = withServedModelHeader(
-        await handleWithCascade(c, anthropicBody, anthropicBody.model, requestBucket)
-      );
+      const cascaded = await handleWithCascade(c, anthropicBody, anthropicBody.model, requestBucket);
+      // #1697 — the request's answer is known BEFORE any rebuild: the ledger
+      // joins by response identity.
+      answeredRequest(ledgerReqN, cascaded);
+      let response = withServedModelHeader(cascaded);
       response = await applyFailoverNotices(
         response,
         requestRole,
@@ -4613,6 +4664,8 @@ export async function createProxyServer(
       );
     } catch (e) {
       log(`[Proxy] /v1/chat/completions error: ${e}`);
+      // #1697 — a thrown route is a local answer too (the 400/500/503 below).
+      answeredRequest(ledgerReqN, null);
       // Same RoutingError doctrine as /v1/messages (bbb448f6), on the OpenAI
       // wire shape this ingress speaks — this route resolves through the same
       // getHandlerForRequest, so the missing-credential throw reaches it too.
