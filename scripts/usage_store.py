@@ -29,6 +29,13 @@ WHAT A PASS GUARANTEES
   in ONE transaction.  An interrupted pass leaves no trace: no fact without
   its aggregate, no cursor past what was read.
 
+  Whole, per file.  A fact is written with the cursor of its file, never
+  without one: a file the pass did not read through to its cursor -- it
+  failed midway, or the cursor could not be taken -- leaves what it produced
+  to the next pass and counts `files_unreadable` (#1716).  A fact held ahead
+  of its cursor is a line the coverage files under `(unknown)`, and keeps
+  there: `check` fails at every pass until `rebuild`.
+
   Never stopped by a bad line.  Unreadable, another version, missing keys, a
   `ts` with no place: counted in `parse_errors` by (hour, source, root) and
   printed by every query.  A line is never repaired and a key never invented.
@@ -52,9 +59,10 @@ LIMITS, DECLARED
   * A null `attempt` joins the null-attempt fact of its request, never a fact
     held under a complete key: whether they are the same attempt is not in the
     lines, and nothing is merged that the lines cannot tell apart.
-  * A file the pass cannot read (locked, vanished) is counted in
-    `files_unreadable`, not in `files_read`.  Its cursor stays where it was,
-    so the next pass reads it: a transient failure heals by itself.
+  * A file the pass does not read through to its cursor (locked, vanished,
+    refused) is counted in `files_unreadable`, not in `files_read`, and keeps
+    no fact from that pass.  Its cursor stays where it was, so the next pass
+    reads it again from there: a transient failure heals by itself.
   * `parse_errors` counts the lines that were written and could not be read.
     A line the writer dropped before writing (grain A: bounded queue) is not
     here to be counted.
@@ -68,8 +76,10 @@ Run:
 
 Exit: 0 the pass ran and `check` holds; 1 `check` differs from the facts, or
 the store could not be used; 2 the ask is wrong: a declared root is not a
-directory (the code argparse gives an argument it refuses) -- the other roots
-are read as asked, and the pass is not green.
+directory (the code argparse gives an argument it refuses), or the OS
+refused to list it -- the other roots are read as asked, and the pass is not
+green.  A directory below a root whose listing is refused does not fail the
+pass: each is said on stderr, and the report counts them.
 """
 import argparse
 import datetime
@@ -356,20 +366,33 @@ def _complete_lines(fh, start, state):
 
 
 def _plan(roots, source):
-    """([(path, root, source)], [the roots that are not directories])."""
-    plans, missing = [], []
+    """([(path, root, source)], [the roots that are not directories],
+    [the roots whose listing the OS refused], [the other directories refused]).
+
+    A refusal is `(path, why)`.  os.walk hands a listing it could not do to
+    `onerror` and walks on: without one, nothing under it is planned and
+    nothing is said (#1716).
+    """
+    plans, missing, refused_roots, refused_dirs = [], [], [], []
     for root in roots:
         root_abs = os.path.abspath(root)
         if not os.path.isdir(root_abs):
             missing.append(root)
             continue
-        for dirpath, dirnames, filenames in os.walk(root_abs):
+
+        def onerror(exc, here=root_abs, as_root=refused_roots, below=refused_dirs):
+            listed = os.path.normcase(os.path.abspath(exc.filename or ""))
+            (as_root if listed == os.path.normcase(here) else below).append(
+                (exc.filename, exc.strerror or str(exc)))
+
+        # A refused directory must never silently disappear from the plan.
+        for dirpath, dirnames, filenames in os.walk(root_abs, onerror=onerror):
             dirnames.sort()
             for name in sorted(filenames):
                 if name.endswith(LEDGER_SUFFIX):
                     plans.append((os.path.join(dirpath, name), root_abs, source))
     plans.sort()
-    return plans, missing
+    return plans, missing, refused_roots, refused_dirs
 
 
 def hours_between(since, until):
@@ -574,7 +597,16 @@ class UsageStore:
         self.conn.execute("PRAGMA busy_timeout = 30000")
         self.conn.execute("PRAGMA cache_size = -65536")
         for statement in _ddl():
-            self.conn.execute(statement)
+            try:
+                self.conn.execute(statement)
+            except sqlite3.IntegrityError as exc:
+                self.conn.close()          # the store is not opened: no handle is left behind
+                if 'requests_null_attempt' not in statement:
+                    raise
+                # A store written before this index can hold two null-attempt
+                # facts for one request.  The lines cannot tell them apart, so
+                # nothing is merged here: the store is said to be old.
+                raise StoreError("store predates the partial unique index; it needs rebuild") from exc
         schema = meta_get(self.conn, "schema")
         if schema is None:
             self.conn.execute("INSERT INTO meta (key, value) VALUES ('schema', ?)", (json.dumps(SCHEMA_VERSION),))
@@ -608,9 +640,12 @@ class UsageStore:
     def ingest(self, dirs=(), backfill_dirs=(), fleet=None, fold=None, hook=None):
         """One pass, ONE transaction.  Returns what the pass did.
 
-        `files_read` counts the files read to their end; `files_unreadable`
-        the files the pass could not read (locked, vanished) -- their cursor
-        is left where it was, for the next pass.
+        `files_read` counts the files read to their end AND kept;
+        `files_unreadable` the files the pass did not read through (locked,
+        vanished, refused).  Their cursor is left where it was and the pass
+        keeps nothing they produced: the next pass reads them, whole.
+        `refused_roots` and `refused_dirs` name the directories the OS would
+        not list, as `(path, why)`.
 
         `hook(stage)` is called after 'facts', 'aggregates' and 'coverage':
         the place where a pin interrupts the pass.
@@ -619,10 +654,14 @@ class UsageStore:
         st = {"files_seen": 0, "files_read": 0, "files_unreadable": 0, "lines_read": 0,
               "facts_new": 0, "dup_ignored": 0, "parse_errors": 0, "partial_pending": 0,
               "coerced": 0, "bytes_read": 0, "missing_roots": [], "elapsed_ms": 0}
-        plans, missing = _plan(dirs, SOURCES[0])
-        more, missing_more = _plan(backfill_dirs, SOURCES[1])
+        plans, missing, refused_roots, refused_dirs = _plan(dirs, SOURCES[0])
+        more, missing_more, roots_more, dirs_more = _plan(backfill_dirs, SOURCES[1])
         plans += more
         st["missing_roots"] = missing + missing_more
+        st["refused_roots"] = refused_roots + roots_more
+        st["refused_dirs"] = refused_dirs + dirs_more
+        for path, why in st["refused_roots"] + st["refused_dirs"]:
+            print("usage_store: cannot list directory: %s: %s" % (path, why), file=sys.stderr)
         fold_all = dict(meta_get(self.conn, "fold", {}))
         if fold:
             fold_all.update(fold)
@@ -654,6 +693,7 @@ class UsageStore:
                 if start >= stat.st_size:
                     continue               # known to its last byte: neither read nor unreadable
                 state = {"offset": start, "tail": b""}
+                batch_start, seq_start = len(batch), seq
                 file_errors, first_hour, last_hour = [], None, None
                 try:
                     with open(path, "rb") as fh:
@@ -672,12 +712,14 @@ class UsageStore:
                             batch.append(tuple(row + [key, hour, ts_s, digest, seq]))
                             st["bytes_read"] += len(raw) + 1
                 except OSError:
-                    # Unreadable while being read.  What was read is kept; the
-                    # cursor is NOT moved, and the next pass reads it again: a
+                    # Unreadable before its last byte.  What was read is NOT
+                    # kept: the facts it produced are dropped with the cursor
+                    # it did not get, and the next pass reads it again, whole -- a
                     # line is one fact.
                     st["files_unreadable"] += 1
+                    del batch[batch_start:]
+                    seq = seq_start
                     continue
-                st["files_read"] += 1      # read to its end: counted here, never before the open
                 offset = state["offset"]
                 if state["tail"]:
                     st["partial_pending"] += 1
@@ -686,11 +728,17 @@ class UsageStore:
                     with open(path, "rb") as fh:
                         head = fh.read(_HEAD)
                 except OSError:
+                    # Read to its end, but its cursor could not be taken: the
+                    # same rule, what it produced is left to the next pass.
+                    st["files_unreadable"] += 1
+                    del batch[batch_start:]
+                    seq = seq_start
                     continue
                 if after.st_size < offset:
                     offset = 0                # truncated while it was being read
                 conn.execute(_CURSOR_UPSERT, (key, root, int(after.st_size), float(after.st_mtime),
                                               int(after.st_ino), offset, head))
+                st["files_read"] += 1      # read to its end AND kept: never counted before the cursor
                 for pos, kind, hour in file_errors:
                     errors.append((key, pos, kind, hour or first_hour or NO_HOUR, default_source, root))
             flush()
@@ -879,7 +927,7 @@ def main(argv=None):
         description="Incremental store for usage-ledger/1 lines (#1698): ingest, rebuild, check.")
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
     ingest = sub.add_parser("ingest", help="read what was appended since the previous pass;"
-                                            " exit 2 on a root that is not a directory")
+                                            " exit 2 on a root that is not a directory or cannot be listed")
     _db_argument(ingest)
     ingest.add_argument("--dir", action="append", default=[], metavar="ROOT",
                         help="a root holding the proxy's usage-*.ndjson lines (repeatable)")
@@ -921,7 +969,12 @@ def main(argv=None):
                          stats["lines_read"], stats["facts_new"],
                          stats["dup_ignored"], stats["parse_errors"], stats["partial_pending"],
                          stats["coerced"], stats["elapsed_ms"]))
+                if stats["refused_roots"] or stats["refused_dirs"]:
+                    print("unreadable directories %d"
+                          % (len(stats["refused_roots"]) + len(stats["refused_dirs"])))
                 print("\n".join(lines))
+            if stats["refused_roots"]:
+                return 2            # said above: the other roots were read, the pass is not green
             if stats["missing_roots"]:
                 print("usage_store: NOT a directory, nothing read there: %s"
                       % ", ".join(stats["missing_roots"]), file=sys.stderr)

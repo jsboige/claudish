@@ -27,6 +27,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.dirname(HERE)
@@ -369,6 +370,13 @@ class UsageStorePins(_StoreCase):
         self.assertEqual(family("anthropic-compatible", "MiniMax-M3.1-Flash", "anthropic-compatible"), "MiniMax")
         self.assertEqual(family("openai-compatible", None, "openai-compatible"), "unknown")
 
+    def test_pin5_payer_lanes_without_family_are_explicit(self):
+        # A payer lane is not necessarily a family: openai is also a wire,
+        # and the other names are aliases not yet stated in the family table.
+        self.assertEqual(set(usage_dims.PAYER_BY_LANE) - set(usage_dims.LANE_BY_PROVIDER),
+                         {"openai-codex", "openai", "minimax-coding", "mm", "mmax",
+                          "glm-coding", "kimi-coding"})
+
     # 6 -- the ranking is the one asked for
     def test_pin6_top_json_ranks_exactly(self):
         posts = (
@@ -469,6 +477,142 @@ class UsageStorePins(_StoreCase):
 
 
 class UsageStoreLimits(_StoreCase):
+    def test_a_first_read_that_fails_midway_heals_at_the_next_pass(self):
+        self.append(ndjson(line(i) for i in range(4000)))
+        complete = usage_store._complete_lines
+
+        def interrupted(fh, start, state):
+            for i, item in enumerate(complete(fh, start, state)):
+                if i == 2000:
+                    raise OSError("simulated read failure")
+                yield item
+
+        with mock.patch.object(usage_store, "_complete_lines", interrupted):
+            first = self.store.ingest([self.root])
+        self.assertEqual((first["files_read"], first["files_unreadable"]), (0, 1))
+        self.assertEqual(self.facts(), 0)    # a fact is written with its cursor, never without one
+        second = self.store.ingest([self.root])
+        self.assertEqual(self.facts(), 4000)
+        self.assertTrue(self.store.check()[0], str(self.store.check()[1]))
+        self.assertEqual(second["facts_new"], 4000)
+        code, out, err, _ = run_cli(USAGE_STORE, "ingest", "--dir", self.root, "--db", self.db)
+        self.assertEqual(code, 0, out + err)
+
+    def test_a_root_whose_listing_is_refused_fails_the_pass(self):
+        real_scandir = os.scandir
+
+        def refused(path):
+            if os.path.abspath(path) == os.path.abspath(self.root):
+                raise PermissionError(13, "listing refused", path)
+            return real_scandir(path)
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(usage_store.os, "scandir", side_effect=refused), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = usage_store.main(["ingest", "--dir", self.root, "--db", self.db])
+        self.assertEqual(code, 2, out.getvalue() + err.getvalue())
+        self.assertIn("usage_store: cannot list directory: %s: listing refused"
+                      % os.path.abspath(self.root), err.getvalue())
+        self.assertIn("unreadable directories 1", out.getvalue())
+        self.assertNotIn("Traceback", out.getvalue() + err.getvalue())
+
+    def test_a_subfolder_whose_listing_is_refused_is_said_not_fatal(self):
+        sub = os.path.join(self.root, "refused")
+        os.makedirs(sub)
+        self.append(ndjson([line(0)]))
+        real_scandir = os.scandir
+
+        def refused(path):
+            if os.path.abspath(path) == os.path.abspath(sub):
+                raise PermissionError(13, "listing refused", path)
+            return real_scandir(path)
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(usage_store.os, "scandir", side_effect=refused), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = usage_store.main(["ingest", "--dir", self.root, "--db", self.db])
+        self.assertEqual(code, 0, out.getvalue() + err.getvalue())
+        self.assertIn("listing refused", err.getvalue())
+        self.assertIn(sub, err.getvalue())
+        self.assertIn("unreadable directories 1", out.getvalue())
+        self.assertEqual(self.facts(), 1)
+
+    def test_a_file_whose_stat_is_refused_is_counted_unreadable(self):
+        self.append(ndjson([line(0)]))
+        real_stat = usage_store.os.stat
+        target = self.path()
+
+        def refused(path, *args, **kwargs):
+            if os.fspath(path) == target:
+                raise PermissionError("stat refused")
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch.object(usage_store.os, "stat", side_effect=refused):
+            stats = self.store.ingest([self.root])
+        self.assertEqual((stats["files_seen"], stats["files_unreadable"]), (1, 1))
+
+    def test_a_file_whose_probe_is_refused_is_counted_unreadable(self):
+        self.append(ndjson([line(0)]))
+        self.store.ingest([self.root])
+        self.append(ndjson([line(1)]))
+        with mock.patch.object(self.store, "_resume_offset", side_effect=PermissionError("probe refused")):
+            stats = self.store.ingest([self.root])
+        self.assertEqual((stats["files_seen"], stats["files_unreadable"]), (1, 1))
+
+    def test_a_file_whose_cursor_cannot_be_taken_is_counted_not_read(self):
+        self.append(ndjson(line(i) for i in range(50)))
+        real_stat = usage_store.os.stat
+        target = self.path()
+        asked = []
+
+        def refused(path, *args, **kwargs):
+            if os.fspath(path) == target:
+                asked.append(path)
+                if len(asked) > 1:        # the stat before the open answers; the one after does not
+                    raise PermissionError("cursor refused")
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch.object(usage_store.os, "stat", side_effect=refused):
+            first = self.store.ingest([self.root])
+        self.assertEqual(asked, [target, target])    # the simulation reached the second stat
+        self.assertEqual((first["files_seen"], first["files_read"], first["files_unreadable"]), (1, 0, 1))
+        self.assertEqual(self.facts(), 0)
+        second = self.store.ingest([self.root])
+        self.assertEqual((second["facts_new"], self.facts()), (50, 50))
+        self.assertTrue(self.store.check()[0], str(self.store.check()[1]))
+
+    def test_a_store_with_two_null_attempt_facts_is_refused_with_a_sentence(self):
+        self.append(ndjson([line(7, attempt=None)]))
+        self.store.ingest([self.root])
+        conn = self.store.conn
+        conn.execute("DROP INDEX requests_null_attempt")
+        columns = list(usage_store._FACT_COLS)
+        row = list(conn.execute("SELECT " + ", ".join(usage_store._q(c) for c in columns) + " FROM requests").fetchone())
+        row[columns.index("line_hash")] = b"another hash"
+        row[columns.index("ingest_seq")] += 1
+        conn.execute("INSERT INTO requests (" + ", ".join(usage_store._q(c) for c in columns) + ") VALUES ("
+                     + ",".join("?" * len(columns)) + ")", row)
+        with self.assertRaisesRegex(usage_store.StoreError, "predates the partial unique index.*rebuild"):
+            usage_store.UsageStore(self.db)
+        # The command says it in one sentence: the traceback was the defect (#1716)
+        code, out, err, _ = run_cli(USAGE_STORE, "ingest", "--dir", self.root, "--db", self.db)
+        self.assertEqual(code, 1, out + err)
+        self.assertEqual(err.strip(), "usage_store: store predates the partial unique index; it needs rebuild")
+        self.assertEqual(out, "")
+
+    def test_an_integrity_error_of_another_statement_is_not_read_as_an_old_store(self):
+        real_ddl = usage_store._ddl
+        statements = list(real_ddl()) + ["INSERT INTO meta (key, value) VALUES ('schema', 'twice')"]
+
+        def ddl():
+            return statements
+
+        # 'schema' is already written (setUp opened the store), so this
+        # statement breaks on it: a wiring mistake, not an old store.
+        with mock.patch.object(usage_store, "_ddl", ddl):
+            with self.assertRaises(usage_store.sqlite3.IntegrityError):
+                usage_store.UsageStore(self.db)
+
     def test_without_a_declared_fleet_the_blind_spots_say_they_are_not_assessed(self):
         self.append(ndjson([line(0)]))
         self.store.ingest([self.root])
