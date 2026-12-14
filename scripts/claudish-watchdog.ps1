@@ -1447,11 +1447,30 @@ if ($uptimeHours -ge $ProactiveRestartHours) {
             Write-ProactiveJournal -Outcome "performed" -Reason $proactiveReason -UptimeHours $uptimeHours `
                 -Detail "clients_cut=$cutField; cap=$($ProactiveMaxCut.Value)"
             $result = Test-ProxyWithTools -Url $ProxyUrl -TimeoutSec 60
-            Write-Log "After proactive restart: $($result.Detail)"
+            # #1722 - the same classification as after a hang restart (#1591),
+            # for the same reason. Measured on po-2026 and po-2023, 13/12 and
+            # 14/12: this probe read "TIMEOUT after 60s - stream hung" on a
+            # relay-nominal seat, and the next ordinary tick read the same
+            # state UPSTREAM-SLOW - NO restart. The line written here is the
+            # only trace a proactive restart leaves in watchdog.log. Nothing
+            # else moves: no journal record and no streak state (the next
+            # cycle numbers its own streak), and the restart above is untouched.
+            $slowAfterProactive = $null
+            if (-not $result.Ok) {
+                $slowAfterProactive = Test-UpstreamSlow -Result $result -Url $ProxyUrl -BudgetSec 60
+            }
+            if ($slowAfterProactive) {
+                Write-Log "After proactive restart: UPSTREAM-SLOW - $($slowAfterProactive.Line) — the relay is not broken (a restart cannot fix this)"
+            } else {
+                Write-Log "After proactive restart: $($result.Detail)"
+            }
             Set-State -ConsecutiveHangs 0
             # No engine-FATAL reset here: the early reset on the running path
             # already cleared it — the engine answered all cycle (#618 review).
-            exit $(if ($result.Ok) { 0 } else { 1 })
+            # #1722 - an upstream that is slow is not a failed cycle: the
+            # post-restart exit follows the verdict's class, as the main path's.
+            $verdictOk = [bool]($result.Ok -or $slowAfterProactive)
+            exit $(if ($verdictOk) { 0 } else { 1 })
         } else {
             # #1321 (CR) - neither deferred nor performed: the restart did NOT
             # happen. Named by the drain's own terminal line, never by the
