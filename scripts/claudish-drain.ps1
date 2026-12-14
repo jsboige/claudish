@@ -182,7 +182,7 @@
 # and the verb the drain arms the freeze, runs the #368 tick and asks the
 # #1617 lag refusal, and on a seat without the admission freeze nothing
 # there stops an admission (measured 13/12: a client admitted 1.4 s after a
-# zero at the action sample, its stream cut by the verb 4 s later). The
+# zero at the action sample, the verb 4 s after that). The
 # pre-verb sample is the same gate, read after the lag refusal and right
 # before the verb; a freeze taken is released by the wrapper on the abort,
 # as it is for the #1617 refusal:
@@ -2046,7 +2046,7 @@ function Invoke-ClaudishDrainedRestartImpl {
             # shuts that window; elsewhere it stays open for the tick's
             # length) is the pre-verb sample's, read right before the verb
             # (#1709 — measured 13/12: a client admitted 1.4 s after a zero
-            # read here, cut by the verb 4 s later).
+            # read here, the verb 4 s later).
             $actionSilent = $null -eq $preHealth
             $actionActive = $null
             $actionPending = $null
