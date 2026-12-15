@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""cron-table-ingest.py -- file each lane's `cron-table` DM into the cron registry.
+
+THE QUESTION THIS FILE SERVES
+-----------------------------
+The user (15/12): "les lanes doivent te répondre par message pour que tu ai la
+version officielle complète". The OFFICIAL cron of a lane is the `CronList`
+output it sends back in a DM titled `cron-table <machine:workspace>` -- never a
+reading of the usage ledger. `~/.claudish/cron-declared.json` (schema
+`cron-declared/1`) is the registry `lane-board.py` compares with the wanted
+cadence (`nominal.period_min`). This script replaces the hand copy of those DMs
+into the registry.
+
+WHAT THIS SCRIPT IS
+-------------------
+A RECORDER, like `lane-pulse.py`: the read of the inbox stays the lane's MCP
+call (`roosync_messages`). The lane saves the messages it read as a JSON list
+(or NDJSON) of objects carrying `id`, `from` (`machine:workspace`), `timestamp`
+(ISO-8601) and `body` (the full text, not the inbox preview); `subject` is
+optional. The script never posts, never arms or deletes a cron, never touches
+`nominal` (the wanted cadence is the user's, filed by hand with its quote).
+
+WHAT A BODY IS READ FOR
+-----------------------
+A `CronList` job line, as the harness prints it and as the lanes paste it:
+
+    c8ff6112 — 7,37 * * * * (recurring) [session-only], next run Dec 15 7:19pm: /adjoint-secretary
+    8dbaead2 — Every 5 hours at :41 (recurring) [session-only], next run Dec 15 9:11pm local : /executor
+
+The schedule is either the raw expression or the HUMAN form. The human forms
+this script converts are the ones measured on 15/12: `Every N hours at :MM`,
+`Every hour at :MM`, `Every N minutes`. Any other human form is filed with
+`expr: null` and its text in `schedule_text` -- unless the body states the
+expression itself (`Expression 41 */5 * * *`, `expression `...``), which then
+wins when the message carries a single job. A stated expression that
+contradicts a converted one is kept as stated and the conflict is printed.
+
+`No scheduled jobs` files an explicit empty list. A body with neither a job
+line nor that sentence is UNREAD: the seat is left as it was and the line says
+so -- an unparsed DM is never filed as "no cron".
+
+WHAT IS WRITTEN
+---------------
+Per seat: `crons` (replaced whole), `reported_utc` (the DM's timestamp) and
+`source_msg` (the DM's id). A DM older than or as old as the seat's current
+`reported_utc` is STALE and skipped. Before any write the registry is copied
+to `cron-declared.json.bak-<UTC stamp>`; the write itself is atomic (temp file
++ replace). `--dry-run` prints the same lines and writes nothing.
+
+Exit codes: 0 every message filed or knowingly skipped; 1 at least one message
+UNREAD (a body to look at by hand); 2 bad input or registry.
+"""
+
+import argparse
+import datetime as dt
+import json
+import os
+import pathlib
+import re
+import shutil
+import sys
+import tempfile
+
+SCHEMA = 'cron-declared/1'
+CRON_FIELD = r'[0-9*/,\-]+'
+CRON_EXPR = re.compile(r'^' + CRON_FIELD + r'(?:\s+' + CRON_FIELD + r'){4}$')
+JOB = re.compile(
+    r'(?<![0-9a-f])([0-9a-f]{8})\s*[—–-]{1,2}\s*(.+?)\s*\((recurring|one-shot|one shot)\)(.*)$',
+    re.IGNORECASE)
+NEXT_RUN = re.compile(r'next run\s+(.+?(?:am|pm))\s*(?:local\s*)?:\s*(.*)$', re.IGNORECASE)
+STATED = re.compile(r'expression\s*:?\s*`?(' + CRON_FIELD + r'(?:[ \t]+' + CRON_FIELD + r'){4})`?',
+                    re.IGNORECASE)
+EMPTY = re.compile(r'no scheduled jobs', re.IGNORECASE)
+SEAT = re.compile(r'^[\w.-]+:[\w.-]+$')
+PROMPT_HEAD_MAX = 120
+
+
+def human_to_expr(text):
+    """The cron expression behind a CronList human schedule, or None."""
+    text = text.strip()
+    match = re.fullmatch(r'every\s+(\d+)\s+hours?\s+at\s+:(\d{1,2})', text, re.IGNORECASE)
+    if match:
+        hours, minute = int(match.group(1)), int(match.group(2))
+        return f'{minute} */{hours} * * *' if hours > 1 else f'{minute} * * * *'
+    match = re.fullmatch(r'every\s+hour\s+at\s+:(\d{1,2})', text, re.IGNORECASE)
+    if match:
+        return f'{int(match.group(1))} * * * *'
+    match = re.fullmatch(r'every\s+(\d+)\s+minutes?', text, re.IGNORECASE)
+    if match:
+        return f'*/{int(match.group(1))} * * * *'
+    return None
+
+
+def parse_body(body, tz_offset_h=1):
+    """Read a cron-table DM body.
+
+    Returns (crons, notes): `crons` is a list of job dicts, [] for an explicit
+    `No scheduled jobs`, or None when the body holds neither.
+    """
+    jobs, notes = [], []
+    seen = set()
+    for line in body.splitlines():
+        match = JOB.search(line.strip().strip('`'))
+        if not match:
+            continue
+        job_id, schedule, kind, tail = match.groups()
+        if job_id in seen:
+            continue
+        seen.add(job_id)
+        schedule = schedule.strip().strip('`')
+        expr = schedule if CRON_EXPR.match(schedule) else human_to_expr(schedule)
+        next_run, prompt = None, None
+        found = NEXT_RUN.search(tail)
+        if found:
+            next_run = found.group(1).strip()
+            prompt = found.group(2).strip().strip('`') or None
+            if prompt and len(prompt) > PROMPT_HEAD_MAX:
+                prompt = prompt[:PROMPT_HEAD_MAX].rstrip()
+        jobs.append({'id': job_id, 'expr': expr, 'recurring': kind.lower() == 'recurring',
+                     'tz_offset_h': tz_offset_h, 'next_run_local': next_run,
+                     'prompt_head': prompt, 'schedule_text': None if expr == schedule else schedule})
+    if jobs:
+        stated = sorted({re.sub(r'\s+', ' ', m.group(1)).rstrip(',-/') for m in STATED.finditer(body)})
+        if len(jobs) == 1 and len(stated) == 1:
+            job = jobs[0]
+            if job['expr'] is None:
+                job['expr'] = stated[0]
+            elif job['expr'] != stated[0]:
+                notes.append(f"expression déclarée {stated[0]} ≠ lue {job['expr']} : la déclarée est gardée")
+                job['expr'] = stated[0]
+        for job in jobs:
+            if job['expr'] is None:
+                notes.append(f"{job['id']} : horaire non converti « {job['schedule_text']} »")
+            if job['schedule_text'] is None:
+                del job['schedule_text']
+        return jobs, notes
+    if EMPTY.search(body):
+        return [], notes
+    return None, notes
+
+
+def parse_ts(text):
+    try:
+        moment = dt.datetime.fromisoformat(str(text).replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        return None
+    return moment.astimezone(dt.timezone.utc)
+
+
+def load_messages(path):
+    raw = pathlib.Path(path).read_text(encoding='utf-8')
+    stripped = raw.strip()
+    if stripped.startswith('['):
+        data = json.loads(stripped)
+    else:
+        data = [json.loads(line) for line in stripped.splitlines() if line.strip()]
+    if not isinstance(data, list) or not all(isinstance(m, dict) for m in data):
+        raise ValueError('messages: a JSON list of objects is expected')
+    return data
+
+
+def ingest(registry, messages, tz_offset_h=1, subject_prefix='cron-table'):
+    """Apply the messages to the registry in place; return (lines, unread_count, changed)."""
+    seats = registry['seats']
+    lines, unread, changed = [], 0, False
+    ordered = sorted(messages, key=lambda m: str(m.get('timestamp', '')))
+    for message in ordered:
+        seat = str(message.get('from', '')).strip()
+        msg_id = str(message.get('id', '')).strip()
+        subject = message.get('subject')
+        if subject is not None and not str(subject).lower().startswith(subject_prefix):
+            lines.append(f'IGNORÉ  {seat or "?"} {msg_id} : sujet hors `{subject_prefix}`')
+            continue
+        moment = parse_ts(message.get('timestamp'))
+        if not SEAT.match(seat) or not msg_id or moment is None or not isinstance(message.get('body'), str):
+            unread += 1
+            lines.append(f'ILLISIBLE {seat or "?"} {msg_id or "?"} : from/id/timestamp/body manquant')
+            continue
+        crons, notes = parse_body(message['body'], tz_offset_h)
+        if crons is None:
+            unread += 1
+            lines.append(f'ILLISIBLE {seat} {msg_id} : ni ligne CronList ni « No scheduled jobs »')
+            continue
+        stamp = str(message['timestamp'])
+        current = seats.get(seat)
+        if current and parse_ts(current.get('reported_utc')) and parse_ts(current['reported_utc']) >= moment:
+            lines.append(f'PÉRIMÉ  {seat} {msg_id} : registre déjà au {current["reported_utc"]}')
+            continue
+        verdict = 'MIS À JOUR' if current else 'NOUVEAU'
+        if current is None:
+            current = seats[seat] = {'reported_utc': None, 'source_msg': None, 'crons': [],
+                                     'nominal': None, 'gap': None, 'notes': None}
+        before = [job.get('expr') for job in current.get('crons') or []]
+        current.update({'reported_utc': stamp, 'source_msg': msg_id, 'crons': crons})
+        changed = True
+        after = [job['expr'] for job in crons]
+        shown = ' + '.join(str(e) for e in after) if crons else 'aucun job'
+        moved = '' if before == after else f' (avant : {" + ".join(str(e) for e in before) or "aucun"})'
+        lines.append(f'{verdict} {seat} {msg_id} : {shown}{moved}')
+        lines.extend(f'        note : {note}' for note in notes)
+    return lines, unread, changed
+
+
+def write_registry(path, registry, now):
+    path = pathlib.Path(path)
+    backup = path.with_name(path.name + '.bak-' + now.strftime('%Y%m%dT%H%M%SZ'))
+    shutil.copy2(path, backup)
+    registry['updated_utc'] = now.strftime('%Y-%m-%dT%H:%M:%SZ')
+    handle, temp = tempfile.mkstemp(prefix='.cron-declared-', suffix='.json', dir=str(path.parent))
+    try:
+        with os.fdopen(handle, 'w', encoding='utf-8', newline='\n') as out:
+            json.dump(registry, out, ensure_ascii=False, indent=1)
+            out.write('\n')
+        os.replace(temp, path)
+    except BaseException:
+        if os.path.exists(temp):
+            os.unlink(temp)
+        raise
+    return backup
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    parser.add_argument('--messages', required=True, help='JSON list or NDJSON of {id, from, timestamp, body[, subject]}')
+    parser.add_argument('--registry', default=str(pathlib.Path.home() / '.claudish' / 'cron-declared.json'))
+    parser.add_argument('--tz-offset-h', type=float, default=1, help='clock of the reporting seats (default UTC+1)')
+    parser.add_argument('--dry-run', action='store_true')
+    args = parser.parse_args(argv)
+    try:
+        messages = load_messages(args.messages)
+        registry = json.loads(pathlib.Path(args.registry).read_text(encoding='utf-8'))
+        if registry.get('schema') != SCHEMA or not isinstance(registry.get('seats'), dict):
+            raise ValueError(f'registry: schema {SCHEMA} with a `seats` object expected')
+    except (OSError, ValueError) as error:
+        print(f'cron-table-ingest: {error}', file=sys.stderr)
+        return 2
+    offset = int(args.tz_offset_h) if float(args.tz_offset_h).is_integer() else args.tz_offset_h
+    lines, unread, changed = ingest(registry, messages, offset)
+    for line in lines:
+        print(line)
+    if changed and not args.dry_run:
+        backup = write_registry(args.registry, registry, dt.datetime.now(dt.timezone.utc))
+        print(f'registre écrit ; copie avant écriture : {backup}')
+    elif changed:
+        print('--dry-run : rien écrit')
+    else:
+        print('registre inchangé')
+    return 1 if unread else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

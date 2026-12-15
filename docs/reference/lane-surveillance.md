@@ -44,6 +44,16 @@ A window over 31 days or fewer than two fully observable slots is unobservable.
 AUTONOMOUS sidecars are invisible, continuous sessions hide fires, and cadences
 of 3 hours or longer need several days of ledger. Compare with lane declarations.
 
+The declarations are the lanes' own `CronList` outputs, sent back by DM titled
+`cron-table <machine:workspace>` (user 15/12: the DM is the official version,
+never a reading of the ledger). `scripts/cron-table-ingest.py --messages <file>`
+files them into `~/.claudish/cron-declared.json`: the lane reads the DMs with
+`roosync_messages` and saves `{id, from, timestamp, body}` objects; the script
+replaces each seat's `crons`, skips a DM older than the seat's `reported_utc`,
+never touches `nominal` (the wanted cadence, filed by hand with the user's
+quote), backs the registry up before writing and exits 1 on a body it cannot
+read (no `CronList` line and no `No scheduled jobs`). `--dry-run` writes nothing.
+
 ## The stop-for-handover
 
 When a session is measured THRASH or SAT, the coordinator asks its lane to stop and hand over, so that the user restarts it on a fresh conversation — **but only when its floor is clearly above the floor of a fresh session of the same lane.** A session that condenses often from its very first condensation, with a floor already high, carries a structural floor (harness and repository layer): a restart does not lower it, and the lever is slimming, not a stop. Measured on 05/12: two sessions born the same minute condensed every 7 to 20 minutes with a floor of about 100k tokens from their first condensation on.

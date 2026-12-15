@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Regression tests for cron-table-ingest.py, on bodies shaped like the 15/12 DMs."""
+
+import importlib.util
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPT = pathlib.Path(os.environ.get(
+    "CRON_TABLE_INGEST", pathlib.Path(__file__).resolve().parents[1] / "cron-table-ingest.py"))
+SPEC = importlib.util.spec_from_file_location("cron_table_ingest", SCRIPT)
+MOD = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(MOD)
+
+RAW = ("CronList : c8ff6112 — 7,37 * * * * (recurring) [session-only], next run Dec 15 7:19pm: "
+       "/adjoint-secretary. Fuseau : heure locale.")
+HUMAN = ("CronList complet vérifié : 8dbaead2 — Every 5 hours at :41 (recurring) [session-only], "
+         "next run Dec 15 9:11pm local : /executor. Expression 41 */5 * * * ; cadence voulue 5 h.")
+REFORMATTED = ("CronList relu : c2339966 — Every 5 hours at :43 (recurring), session-only ; "
+               "prochain tir 15/12 21:13 locale. Ancien job 7d736600 (2 h) supprimé.")
+EMPTY = "CronList complet : « No scheduled jobs. » Cadence habituelle inchangée : 43 */5 * * *"
+
+
+def registry(**seats):
+    return {"schema": "cron-declared/1", "updated_utc": "2026-12-15T00:00:00Z", "seats": dict(seats)}
+
+
+def message(seat, body, ts="2026-12-15T18:16:44.606Z", msg_id="m1", subject=None):
+    out = {"id": msg_id, "from": seat, "timestamp": ts, "body": body}
+    if subject is not None:
+        out["subject"] = subject
+    return out
+
+
+class ParseBodyTests(unittest.TestCase):
+    def test_raw_expression_line(self):
+        crons, notes = MOD.parse_body(RAW)
+        self.assertEqual(notes, [])
+        self.assertEqual(crons, [{"id": "c8ff6112", "expr": "7,37 * * * *", "recurring": True,
+                                  "tz_offset_h": 1, "next_run_local": "Dec 15 7:19pm",
+                                  "prompt_head": "/adjoint-secretary. Fuseau : heure locale."}])
+
+    def test_human_schedule_is_converted_and_agrees_with_the_stated_expression(self):
+        crons, notes = MOD.parse_body(HUMAN)
+        self.assertEqual(notes, [])
+        self.assertEqual((crons[0]["id"], crons[0]["expr"], crons[0]["next_run_local"]),
+                         ("8dbaead2", "41 */5 * * *", "Dec 15 9:11pm"))
+        self.assertTrue(crons[0]["prompt_head"].startswith("/executor."))
+
+    def test_stated_expression_followed_by_a_comma(self):
+        crons, notes = MOD.parse_body(REFORMATTED + " Expression 43 */5 * * *, un seul job.")
+        self.assertEqual((crons[0]["expr"], notes), ("43 */5 * * *", []))
+
+    def test_reformatted_line_without_next_run(self):
+        crons, _ = MOD.parse_body(REFORMATTED)
+        self.assertEqual([(c["id"], c["expr"], c["next_run_local"]) for c in crons],
+                         [("c2339966", "43 */5 * * *", None)])
+
+    def test_explicit_empty_list(self):
+        self.assertEqual(MOD.parse_body(EMPTY), ([], []))
+
+    def test_body_without_cronlist_is_unread_not_empty(self):
+        crons, _ = MOD.parse_body("Cadence voulue 5 h, je relance plus tard.")
+        self.assertIsNone(crons)
+
+    def test_stated_expression_wins_over_a_contradicting_conversion(self):
+        crons, notes = MOD.parse_body(HUMAN.replace("Expression 41 */5", "Expression 41 */4"))
+        self.assertEqual(crons[0]["expr"], "41 */4 * * *")
+        self.assertEqual(len(notes), 1)
+        self.assertIn("41 */4 * * *", notes[0])
+
+    def test_unknown_human_form_kept_as_text(self):
+        crons, notes = MOD.parse_body("abcdef12 — Every weekday at 9:00am (recurring), next run Dec 16 9:00am: x")
+        self.assertIsNone(crons[0]["expr"])
+        self.assertEqual(crons[0]["schedule_text"], "Every weekday at 9:00am")
+        self.assertEqual(len(notes), 1)
+
+    def test_unknown_human_form_filled_by_a_stated_expression(self):
+        crons, notes = MOD.parse_body("abcdef12 — Every weekday at 9:00am (recurring). Expression `0 9 * * 1-5`")
+        self.assertEqual((crons[0]["expr"], notes), ("0 9 * * 1-5", []))
+        self.assertEqual(crons[0]["schedule_text"], "Every weekday at 9:00am")
+
+    def test_one_shot_and_two_jobs(self):
+        body = ("aaaa1111 — 7 */5 * * * (recurring) [session-only], next run Dec 15 8:37pm: cycle\n"
+                "bbbb2222 — 30 21 15 12 * (one-shot) [session-only], next run Dec 15 9:30pm: rattrapage")
+        crons, _ = MOD.parse_body(body)
+        self.assertEqual([(c["id"], c["recurring"]) for c in crons],
+                         [("aaaa1111", True), ("bbbb2222", False)])
+
+    def test_human_forms(self):
+        self.assertEqual(MOD.human_to_expr("Every 12 hours at :17"), "17 */12 * * *")
+        self.assertEqual(MOD.human_to_expr("Every hour at :07"), "7 * * * *")
+        self.assertEqual(MOD.human_to_expr("Every 1 hours at :07"), "7 * * * *")
+        self.assertEqual(MOD.human_to_expr("Every 30 minutes"), "*/30 * * * *")
+        self.assertIsNone(MOD.human_to_expr("Every day at 5:23am"))
+
+
+class IngestTests(unittest.TestCase):
+    def test_new_updated_stale_and_unread(self):
+        reg = registry(**{"m:old": {"reported_utc": "2026-12-15T10:00:00Z", "source_msg": "x",
+                                    "crons": [{"id": "11111111", "expr": "41 */4 * * *"}],
+                                    "nominal": {"period_min": 300}, "gap": None, "notes": "kept"},
+                          "m:fresh": {"reported_utc": "2026-12-15T19:00:00Z", "source_msg": "y",
+                                      "crons": [], "nominal": None, "gap": None, "notes": None}})
+        lines, unread, changed = MOD.ingest(reg, [
+            message("m:old", HUMAN, msg_id="a"),
+            message("m:fresh", RAW, msg_id="b"),
+            message("m:new", EMPTY, msg_id="c"),
+            message("m:bad", "rien de lisible", msg_id="d"),
+            message("m:other", RAW, msg_id="e", subject="Re: autre chose"),
+        ])
+        self.assertTrue(changed)
+        self.assertEqual(unread, 1)
+        old = reg["seats"]["m:old"]
+        self.assertEqual((old["source_msg"], old["reported_utc"], old["nominal"], old["notes"]),
+                         ("a", "2026-12-15T18:16:44.606Z", {"period_min": 300}, "kept"))
+        self.assertEqual([c["expr"] for c in old["crons"]], ["41 */5 * * *"])
+        self.assertEqual(reg["seats"]["m:fresh"]["source_msg"], "y")
+        self.assertEqual(reg["seats"]["m:new"]["crons"], [])
+        self.assertNotIn("m:bad", reg["seats"])
+        self.assertNotIn("m:other", reg["seats"])
+        verdicts = [line.split()[0] for line in lines]
+        self.assertEqual(sorted(verdicts), sorted(["MIS", "PÉRIMÉ", "NOUVEAU", "ILLISIBLE", "IGNORÉ"]))
+        self.assertIn("(avant : 41 */4 * * *)", next(line for line in lines if " m:old " in line))
+
+    def test_two_messages_of_one_seat_keep_the_newest(self):
+        reg = registry()
+        MOD.ingest(reg, [message("m:a", RAW, ts="2026-12-15T18:30:00Z", msg_id="late"),
+                         message("m:a", HUMAN, ts="2026-12-15T18:00:00Z", msg_id="early")])
+        self.assertEqual(reg["seats"]["m:a"]["source_msg"], "late")
+
+
+class CliTests(unittest.TestCase):
+    def run_cli(self, *args):
+        return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], capture_output=True,
+                              text=True, encoding="utf-8")
+
+    def test_write_backup_and_dry_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            reg_path = pathlib.Path(tmp) / "cron-declared.json"
+            reg_path.write_text(json.dumps(registry()), encoding="utf-8")
+            msgs = pathlib.Path(tmp) / "msgs.json"
+            msgs.write_text(json.dumps([message("m:a", RAW)]), encoding="utf-8")
+            dry = self.run_cli("--messages", str(msgs), "--registry", str(reg_path), "--dry-run")
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            self.assertEqual(json.loads(reg_path.read_text(encoding="utf-8"))["seats"], {})
+            done = self.run_cli("--messages", str(msgs), "--registry", str(reg_path))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            saved = json.loads(reg_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["seats"]["m:a"]["crons"][0]["expr"], "7,37 * * * *")
+            self.assertNotEqual(saved["updated_utc"], "2026-12-15T00:00:00Z")
+            backups = list(pathlib.Path(tmp).glob("cron-declared.json.bak-*"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(json.loads(backups[0].read_text(encoding="utf-8"))["seats"], {})
+
+    def test_unread_exits_one_and_bad_registry_exits_two(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            reg_path = pathlib.Path(tmp) / "cron-declared.json"
+            reg_path.write_text(json.dumps(registry()), encoding="utf-8")
+            msgs = pathlib.Path(tmp) / "msgs.ndjson"
+            msgs.write_text(json.dumps(message("m:a", "illisible")) + "\n", encoding="utf-8")
+            self.assertEqual(self.run_cli("--messages", str(msgs), "--registry", str(reg_path)).returncode, 1)
+            reg_path.write_text(json.dumps({"schema": "other"}), encoding="utf-8")
+            self.assertEqual(self.run_cli("--messages", str(msgs), "--registry", str(reg_path)).returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
