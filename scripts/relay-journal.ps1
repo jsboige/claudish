@@ -50,9 +50,11 @@
     to see every one of them. INFO for upstream-answered, which closes one
     such episode on the first cycle that finds the streak over (#1321 (b)):
     an episode is one upstream-slow record and at most one upstream-answered
-    one. With -TagField the tag is derived from any journal whose second
-    tab-separated field is one of these names; without it, lines are printed
-    as written under INFO.
+    one. The probe's own failure (#1637): WARN for probe-blind - the watchdog
+    found no proxy key and its keyless probe was refused, so hang detection
+    is off on that seat. With -TagField the tag is derived from any journal
+    whose second tab-separated field is one of these names; without it, lines
+    are printed as written under INFO.
 
     The records go to the OUTPUT stream and the NOTE lines to the host, so a
     caller captures them (`$lines = & scripts/relay-journal.ps1 ...`). A write
@@ -116,6 +118,8 @@ function Get-RelayTag([string]$Record) {
         # out here for the same reason the WARN names are: the default below
         # would tag it WARN.
         "upstream-answered" { return "INFO" }
+        # #1637 - the watchdog's own blindness, one record per episode.
+        "probe-blind" { return "WARN" }
         default { return "WARN" }
     }
 }
