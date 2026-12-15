@@ -123,7 +123,7 @@ def saturation(rows):
     floor = statistics.median(v for _, v in drops) if drops else None
     intervals = [(b[0]-a[0]).total_seconds()/60 for a,b in zip(drops,drops[1:])]
     span = (series[-1][0]-series[0][0]).total_seconds()/3600
-    rate = len(drops)/span if span else None
+    rate = len(drops)/span if span and len(drops) >= 2 else None
     peak = max(v for _, v in series)
     # compaction-census.py: >=2 compactions, >=1/h, >=30 priced requests;
     # SAT floor/peak >= .75. Ledger drop-based floor differs from capture census.
@@ -170,6 +170,16 @@ def aggregate(rows, cache, now):
     return result
 
 
+def payg_alerts(rows, cache, now):
+    counts=collections.Counter(); paid=collections.Counter()
+    for row in rows:
+        if now-dt.timedelta(hours=1) <= row['_time'] <= now:
+            seat=seat_for(row,cache)
+            counts[seat]+=1
+            paid[seat]+=lane_table.plan_of(row.get('model_served') or '') == 'payg'
+    return {seat for seat in counts if counts[seat]>=20 and paid[seat]/counts[seat]>=.3}
+
+
 def render(board):
     def pct(x): return '—' if x is None else f'{100*x:.0f}%'
     def tok(x): return '—' if x is None else f'{x/1000:.0f}k'
@@ -186,7 +196,8 @@ def render(board):
         if not s: return '—'
         n = r.get('saturation_sessions', 0)
         flags = f"{r.get('thrash_count',0)}/{n} THRASH, {r.get('sat_count',0)}/{n} SAT"
-        return f"{flags} ; contexte {tok(s['current'])}, pic {tok(s['peak'])}, plancher {tok(s['floor'])}, {rate(s['rate_h'])}, intervalle {round(s['interval_min']) if s['interval_min'] is not None else '—'} min"
+        interval = f"{round(s['interval_min'])} min" if s['interval_min'] is not None else '—'
+        return f"{flags} ; contexte {tok(s['current'])}, pic {tok(s['peak'])}, plancher {tok(s['floor'])}, {rate(s['rate_h'])}, intervalle {interval}"
     lanes=board['lanes']
     active=sorted(((seat,r) for seat,r in lanes.items() if r.get('last_minutes') is not None and r['last_minutes'] <= 180), key=lambda x:x[1]['last_minutes'])
     inactive=sorted((seat,r) for seat,r in lanes.items() if r.get('last_minutes') is None or r['last_minutes'] > 180)
@@ -200,7 +211,7 @@ def render(board):
         details.append([seat,str(r.get('requests',0)),tok(r.get('context')),pct(r.get('cache_share')),pct(r.get('subagent_share')),pct(r.get('cron_share')),str(r.get('errors',0)),str(recent.get('active_sessions',0)),r.get('pulse_display','—')])
     flags=board.get('flags', {})
     intro=[f"Généré UTC : {board['generated_utc']} ; présent : 3 h ; consommation : 24 h",board['sources'], 'Angles morts : trafic AUTONOMOUS et sessions hors hub invisibles ; journal depuis le 15/12 à 06:58 UTC.']
-    alert_lines=[name+' : '+', '.join(seats) for name,seats in flags.items() if seats] or ['Aucune alerte détectée']
+    alert_lines=[name+' : '+(', '.join(seats) if seats else 'aucune') for name,seats in flags.items() if seats or name == 'PAYG ≥ 30 % (1 h)'] or ['Aucune alerte détectée']
     sm,shm=table(sh,summary)
     dm,dh=table(['Lane','Requêtes 24 h','Contexte 24 h','Cache 24 h','Sous-agent 24 h','Cron 24 h','Erreurs 24 h','Sessions actives 1 h','Pulse'],details)
     im,ih=table(['Lane inactive','Dernière req.','Cron déclaré'],[[seat, ('%.0f min' % r['last_minutes']) if r.get('last_minutes') is not None else 'inconnu',r.get('cron_display','—')] for seat,r in inactive])
@@ -211,6 +222,35 @@ def render(board):
 
 
 REPOS = ['jsboige/claudish', 'jsboige/CoursIA', 'jsboige/roo-extensions', 'jsboige/vllm', 'jsboige/Argumentum']
+
+
+def cron_period(expression):
+    """Return cyclic gaps for supported daily minute/hour cron fields."""
+    fields = expression.split()
+    if len(fields) != 5 or fields[2:] != ['*', '*', '*']:
+        return None
+    def values(field, maximum):
+        result=set()
+        for piece in field.split(','):
+            base, sep, step = piece.partition('/')
+            stride = int(step) if sep else 1
+            if stride <= 0: raise ValueError('step')
+            if base == '*': lo, hi = 0, maximum
+            elif '-' in base: lo, hi = map(int, base.split('-'))
+            elif base.isdigit() and not sep: lo = hi = int(base)
+            else: raise ValueError('field')
+            if not 0 <= lo <= hi <= maximum: raise ValueError('bounds')
+            result.update(range(lo, hi + 1, stride))
+        return result
+    try:
+        minutes=values(fields[0],59); hours=values(fields[1],23)
+    except (ValueError,TypeError):
+        return None
+    ordered=sorted(hour*60+minute for hour in hours for minute in minutes)
+    if not ordered: return None
+    gaps=[b-a for a,b in zip(ordered,ordered[1:]+[ordered[0]+1440])]
+    if len(set(gaps)) == 1: return f'{gaps[0]} min'
+    return 'irrégulière ('+' / '.join((str(gap//60)+' h') if gap%60==0 else (str(gap)+' min') for gap in gaps)+')'
 
 
 def cron_expression(info):
@@ -373,23 +413,26 @@ def main():
         cache_seats={key.split(':',1)[0]+':'+fold(key.split(':',1)[0],value.get('workspace'),key.split(':',1)[1]) for key,value in cache.items() if ':' in key and isinstance(value,dict) and value.get('workspace')}
         for seat in set(declared.get('seats',{})) | set(prod) | cache_seats:
             lanes.setdefault(seat,{'requests':0,'payg_share':None,'last_minutes':None,'models':[],'recent':{}})
-        flags={name:[] for name in ('THRASH','SAT','PAYG ≥ 30 % (3 h)','split-brain','silencieuse')}
+        flags={name:[] for name in ('THRASH','SAT','PAYG ≥ 30 % (1 h)','split-brain','silencieuse')}
+        payg_seats=payg_alerts(rows,cache,now)
         fleet=collections.defaultdict(lambda: {'requests':0,'out':0})
         for r in rows:
             key=(r.get('provider') or '?',r.get('model_served') or '?'); fleet[key]['requests']+=1; fleet[key]['out']+=int(r.get('out') or 0)
         for seat,r in lanes.items():
             info=declared.get('seats',{}).get(seat,{})
             nominal=info.get('nominal') or {}
-            expression=cron_expression(info)
-            period=nominal.get('period_min'); nominal_text=f'{period} min' if isinstance(period,(int,float)) else '? min'
+            period=nominal.get('period_min')
+            nominal_text=f'{period:g} min' if isinstance(period,(int,float)) else '? min'
+            jobs=[c['expr'] for c in info.get('crons',[]) if isinstance(c,dict) and isinstance(c.get('expr'),str)]
+            expression=' + '.join(f"{expr} ({cron_period(expr) or nominal_text})" for expr in jobs) if jobs else f'inconnu ({nominal_text})'
             obs=observed.get(seat,{})
             fires=sum(len(s.get('fires',[])) for s in obs.get('sessions',[]) if isinstance(s,dict)) if isinstance(obs,dict) and obs else None
-            r['cron_display']=f"{expression} ({nominal_text}) · tirs {fires if fires is not None else 'inconnus'}"
+            r['cron_display']=f"{expression} · tirs {fires if fires is not None else 'inconnus'}"
             pr=prod.get(seat,{})
             r['productivity_display']=f"{pr.get('commits_7d',0)} commits · {pr.get('pr_7d',0)} PR" + (' (partiel)' if 'indisponible' in gh_status else '')
             r['pulse_display']=(str(pulse_reading['since'].date())+' : '+str(pulse_reading['byAuthor'].get(seat,0))+' messages tous tags ; DONE/BLOCKED inconnus') if pulse_reading else 'indisponible'
             rec=r.get('recent',{}); last=r.get('last_minutes')
-            conditions={'THRASH':rec.get('thrash_count',0)>0,'SAT':rec.get('sat_count',0)>0,'PAYG ≥ 30 % (3 h)':rec.get('payg_share') is not None and rec['payg_share']>=.3,'split-brain':rec.get('cron_sessions',0)>=2,'silencieuse':isinstance(last,(int,float)) and isinstance(period,(int,float)) and period>0 and last>2*period}
+            conditions={'THRASH':rec.get('thrash_count',0)>0,'SAT':rec.get('sat_count',0)>0,'PAYG ≥ 30 % (1 h)':seat in payg_seats,'split-brain':rec.get('cron_sessions',0)>=2,'silencieuse':isinstance(last,(int,float)) and isinstance(period,(int,float)) and period>0 and last>2*period}
             for name,yes in conditions.items():
                 if yes: flags[name].append(seat)
         last_ledger=max((r['_time'] for r in rows),default=None)

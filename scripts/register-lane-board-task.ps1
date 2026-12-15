@@ -8,17 +8,25 @@ param(
 $ErrorActionPreference = 'Stop'
 $start = (Get-Date).Date.AddHours((Get-Date).Hour).AddMinutes(23)
 if ($start -le (Get-Date)) { $start = $start.AddHours(1) }
-$ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-$command = '& "' + $Python + '" "' + $Script + '"'
-$arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -Command "' + $command.Replace('"', '\"') + '"'
+$launcher = Join-Path $env:USERPROFILE '.claudish\lane-board\ClaudishLaneBoard.vbs'
+$arguments = '"' + $Script + '"'
+$taskArguments = '//B //Nologo "' + $launcher + '"'
 Write-Output "Task: $TaskName"
 Write-Output "User: $env:USERDOMAIN\$env:USERNAME (Limited)"
 Write-Output "Schedule: hourly at minute 23; first $($start.ToString('yyyy-MM-dd HH:mm:ss')) local"
-Write-Output "Execute: $ps $arguments"
+Write-Output "Launcher: $launcher"
+Write-Output "Launcher Execute: $Python"
+Write-Output "Launcher Arguments: $arguments"
+Write-Output "Task action: wscript.exe $taskArguments"
 if ($PSCmdlet.ShouldProcess($TaskName, 'Register hourly lane board task')) {
-    $action = New-ScheduledTaskAction -Execute $ps -Argument $arguments
+    $dir = Split-Path -Parent $launcher
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
+    & (Join-Path $PSScriptRoot 'New-HiddenTaskLauncher.ps1') -LauncherPath $launcher -Execute $Python -Arguments $arguments | Out-Null
+    $action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument $taskArguments
+    # No RepetitionDuration: empty repeats indefinitely; MaxValue is rejected.
+    # See install-relay-autostart.ps1:69.
     $trigger = New-ScheduledTaskTrigger -Once -At $start -RepetitionInterval (New-TimeSpan -Hours 1)
     $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
-    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -MultipleInstances IgnoreNew
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force
 }

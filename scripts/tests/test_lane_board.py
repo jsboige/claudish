@@ -19,6 +19,33 @@ class BoardTests(unittest.TestCase):
         self.assertEqual(s['floor'], 87000)
         self.assertEqual(s['interval_min'], 20)
 
+    def test_one_compaction_has_no_rate_or_interval(self):
+        rows=[self.row(0,200000),self.row(1,80000)]
+        s=b.saturation(rows)
+        self.assertEqual(s['compactions'],1)
+        self.assertIsNone(s['rate_h'])
+        self.assertIsNone(s['interval_min'])
+        board={'generated_utc':'now','sources':'test','flags':{},'lanes':{'m:w':{'last_minutes':1,'recent':{'saturation':s,'saturation_sessions':1}}}}
+        md,ht=b.render(board)
+        self.assertIn('intervalle —',md)
+        self.assertNotIn('— min',md)
+        self.assertNotIn('— min',ht)
+
+    def test_cron_periods(self):
+        self.assertEqual(b.cron_period('37 3-23/4 * * *'),'240 min')
+        self.assertEqual(b.cron_period('23 7,14,21 * * *'),'irrégulière (7 h / 7 h / 10 h)')
+        self.assertEqual(b.cron_period('23 1,7,13,19 * * *'),'360 min')
+        self.assertEqual(b.cron_period('13,43 * * * *'),'30 min')
+        self.assertIsNone(b.cron_period('bad expression'))
+
+    def test_payg_alert_recent_and_minimum(self):
+        now=dt.datetime(2026,12,15,12,tzinfo=dt.timezone.utc)
+        base={'machine':'m','workspace':'w','model_served':'deepseek-flash','_time':now-dt.timedelta(minutes=1)}
+        self.assertEqual(b.payg_alerts([dict(base) for _ in range(19)],{},now),set())
+        self.assertEqual(b.payg_alerts([dict(base) for _ in range(20)],{},now),{'m:w'})
+        old=dict(base, _time=now-dt.timedelta(hours=2))
+        self.assertEqual(b.payg_alerts([old]*20,{},now),set())
+
     def test_join_fold_and_unattributed(self):
         cache = b.merge_sessions({}, {'myia-po-2024:wt-1701:123456789':{'n':3}})
         self.assertEqual(b.seat_for({'machine':'myia-po-2024','session8':'12345678'}, cache), 'myia-po-2024:claudish')
