@@ -20,15 +20,18 @@ import type { ProxyServer } from "../types.js";
 // Test infrastructure
 // ---------------------------------------------------------------------------
 
-const TEST_PORT = 18900 + Math.floor(Math.random() * 100);
-
+// #1702/#1719 — NO fixed port is claimed here. The proxy binds an ephemeral
+// port (0) and its URL is taken from the running server (`ProxyServer.port`,
+// which `createProxyServer` resolves from `server.address()`). A random draw
+// inside a narrow fixed range was still a range that two concurrent
+// `bun test` processes on one seat can collide in.
 let proxyServer: ProxyServer | null = null;
 
 async function ensureProxy(): Promise<number> {
-  if (proxyServer) return TEST_PORT;
+  if (proxyServer) return proxyServer.port;
 
   proxyServer = await createProxyServer(
-    TEST_PORT,
+    0,
     process.env.OPENROUTER_API_KEY,
     undefined, // no default model — let fallback decide
     false,
@@ -36,7 +39,7 @@ async function ensureProxy(): Promise<number> {
     undefined,
     { quiet: true }
   );
-  return TEST_PORT;
+  return proxyServer.port;
 }
 
 afterAll(async () => {
