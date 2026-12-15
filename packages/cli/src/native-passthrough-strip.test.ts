@@ -29,9 +29,10 @@ import type { ProxyServer } from "./types.js";
 
 // ---- harness -----------------------------------------------------------------
 
-// Distinct range from proxy-server-routing-error.test.ts (19700+) and
-// proxy-server-openai-notice.test.ts (19851/19951).
-const PROXY_PORT = 19871;
+// #1702/#1719 — NO fixed port is claimed here. The proxy binds an ephemeral
+// port (0) and its URL is taken from the running server (`ProxyServer.port`,
+// which `createProxyServer` resolves from `server.address()`).
+let PROXY_PORT = 0;
 
 const CONFIG_DIR = join(homedir(), ".claudish");
 const REAL_CONFIG_PATH = sandboxedHomePath(join(CONFIG_DIR, "config.json"));
@@ -149,8 +150,8 @@ const INBOUND_HEADERS: Record<string, string> = {
 };
 
 async function spin(): Promise<void> {
-  activeProxy = await createProxyServer(
-    PROXY_PORT,
+  const ephemeralProxy = await createProxyServer(
+    0,
     undefined,
     undefined,
     false,
@@ -158,6 +159,8 @@ async function spin(): Promise<void> {
     undefined,
     { quiet: true }
   );
+  activeProxy = ephemeralProxy;
+  PROXY_PORT = ephemeralProxy.port;
 }
 
 // ---- the pin -------------------------------------------------------------------
