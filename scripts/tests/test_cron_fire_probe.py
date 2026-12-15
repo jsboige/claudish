@@ -134,7 +134,8 @@ class CronFireProbeTests(unittest.TestCase):
         self.write_ledger([record(0)])
         self.declared.write_text('broken\nmachine-a:?aaaaaaaa = 0 * * * *\n', encoding='utf-8')
         result = subprocess.run([sys.executable, '-I', str(SCRIPT), str(self.ledger),
-                                 '--declared', str(self.declared)], capture_output=True, text=True)
+                                 '--declared', str(self.declared)], capture_output=True, text=True,
+                                encoding='utf-8', errors='replace')
         self.assertEqual(result.returncode, 0)
         self.assertIn('line 1', result.stderr)
         self.assertIn('machine-a:?aaaaaaaa', result.stdout)
