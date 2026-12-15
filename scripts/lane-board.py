@@ -133,6 +133,22 @@ def saturation(rows):
             'sat':floor is not None and peak>0 and floor/peak>=.75}
 
 
+def payg_tokens(row):
+    """Tokens a PAYG provider bills at full rate: uncached input, cache writes and output.
+    Cache reads are left out (billed far lower); no price table, on purpose (inbound-key-usage.py)."""
+    if lane_table.plan_of(row.get('model_served') or '') != 'payg':
+        return 0
+    return sum(int(row.get(k) or 0) for k in ('in', 'cache_create', 'out'))
+
+
+def payg_weights(lanes):
+    """Each lane's share of the fleet's PAYG tokens over the same window; returns the fleet total."""
+    total = sum(r.get('payg_tokens', 0) for r in lanes.values())
+    for r in lanes.values():
+        r['payg_weight'] = r.get('payg_tokens', 0) / total if total else None
+    return total
+
+
 def aggregate(rows, cache, now):
     groups = collections.defaultdict(list)
     for row in rows:
@@ -158,6 +174,7 @@ def aggregate(rows, cache, now):
         result[seat] = {'requests':n, 'out':sum(int(r.get('out') or 0) for r in items), 'context':ctx,
                         'cache_share':cr/ctx if ctx else None,
                         'payg_share':sum(lane_table.plan_of(r.get('model_served') or '')=='payg' for r in items)/n,
+                        'payg_tokens':sum(payg_tokens(r) for r in items),
                         'subagent_share':sum(bool(r.get('subagent')) for r in items)/n,
                         'cron_share':sum(r.get('workload')=='cron' for r in items)/n,
                         'errors':sum(r.get('status') not in ('ok', 'success') for r in items),
@@ -183,6 +200,11 @@ def payg_alerts(rows, cache, now):
 def render(board):
     def pct(x): return '—' if x is None else f'{100*x:.0f}%'
     def tok(x): return '—' if x is None else f'{x/1000:.0f}k'
+    def weight(r):
+        share, tokens = r.get('payg_weight'), r.get('payg_tokens')
+        if share is None: return '—'
+        if not tokens: return '0'
+        return (f'{100*share:.0f}%' if share >= .01 else '<1%') + ' · ' + tok(tokens)
     def rate(x): return '—' if x is None else f'{x:.1f}'.replace('.', ',') + '/h'
     def esc(x): return str(x).replace('|', '\\|').replace('\n', ' ')
     def table(headers, rows):
@@ -201,16 +223,22 @@ def render(board):
     lanes=board['lanes']
     active=sorted(((seat,r) for seat,r in lanes.items() if r.get('last_minutes') is not None and r['last_minutes'] <= 180), key=lambda x:x[1]['last_minutes'])
     inactive=sorted((seat,r) for seat,r in lanes.items() if r.get('last_minutes') is None or r['last_minutes'] > 180)
-    sh=['Lane','Dernière req.','Cron déclaré · tirs vus','Saturation (session active)','Provider principal 3 h','PAYG 3 h','Sortie 24 h','PAYG 24 h','Productivité 7 j']
+    sh=['Lane','Dernière req.','Cron déclaré · tirs vus','Saturation (session active)','Provider principal 3 h','Poids PAYG 3 h','Sortie 24 h','Poids PAYG 24 h','Productivité 7 j']
     summary=[]; details=[]
     for seat,r in active:
         recent=r.get('recent', {})
         provider=recent.get('main_provider')
         model=(provider['provider']+'@'+provider['model']) if provider else '—'
-        summary.append([seat, f"{r['last_minutes']:.0f} min",r.get('cron_display','—'),sat_text(recent),model,pct(recent.get('payg_share')),tok(r.get('out')),pct(r.get('payg_share')),r.get('productivity_display','—')])
+        summary.append([seat, f"{r['last_minutes']:.0f} min",r.get('cron_display','—'),sat_text(recent),model,weight(recent),tok(r.get('out')),weight(r),r.get('productivity_display','—')])
         details.append([seat,str(r.get('requests',0)),tok(r.get('context')),pct(r.get('cache_share')),pct(r.get('subagent_share')),pct(r.get('cron_share')),str(r.get('errors',0)),str(recent.get('active_sessions',0)),r.get('pulse_display','—')])
     flags=board.get('flags', {})
     intro=[f"Généré UTC : {board['generated_utc']} ; présent : 3 h ; consommation : 24 h",board['sources'], 'Angles morts : trafic AUTONOMOUS et sessions hors hub invisibles ; journal depuis le 15/12 à 06:58 UTC.']
+    fleet_payg=board.get('payg_fleet')
+    if fleet_payg:
+        top=sorted(((seat,r) for seat,r in lanes.items() if r.get('payg_tokens')),key=lambda x:-x[1]['payg_tokens'])[:5]
+        intro.append('Poids PAYG = part de la lane dans les tokens PAYG de la flotte sur la même fenêtre (entrée hors cache + écriture de cache + sortie ; lectures de cache exclues ; aucun prix) ; '
+                     f"flotte : 3 h {tok(fleet_payg.get('3h'))}, 24 h {tok(fleet_payg.get('24h'))}"
+                     + ((' ; 24 h, premières lanes : '+', '.join(f'{seat} {weight(r)}' for seat,r in top)) if top else ''))
     alert_lines=[name+' : '+(', '.join(seats) if seats else 'aucune') for name,seats in flags.items() if seats or name == 'PAYG ≥ 30 % (1 h)'] or ['Aucune alerte détectée']
     sm,shm=table(sh,summary)
     dm,dh=table(['Lane','Requêtes 24 h','Contexte 24 h','Cache 24 h','Sous-agent 24 h','Cron 24 h','Erreurs 24 h','Sessions actives 1 h','Pulse'],details)
@@ -496,8 +524,9 @@ def write_xlsx(path, board, declared):
         ws.title = 'Synthese'
         ws.append(['Lane', 'Dernière req. (min)', 'Cron déclaré · tirs vus', 'THRASH sessions',
                    'SAT sessions', 'Sessions saturation', 'Contexte', 'Pic', 'Plancher',
-                   'Taux/h', 'Intervalle (min)', 'Provider principal 3 h', 'PAYG 3 h',
-                   'Sortie 24 h (tokens)', 'PAYG 24 h', 'Commits 7 j', 'PR 7 j',
+                   'Taux/h', 'Intervalle (min)', 'Provider principal 3 h', 'Poids PAYG 3 h',
+                   'Tokens PAYG 3 h (hors lecture cache)', 'Sortie 24 h (tokens)', 'Poids PAYG 24 h',
+                   'Tokens PAYG 24 h (hors lecture cache)', 'Commits 7 j', 'PR 7 j',
                    'Expression cron', 'Période nominale (min)'])
         active = sorted(((seat, r) for seat, r in board['lanes'].items()
                          if r.get('last_minutes') is not None and r['last_minutes'] <= 180),
@@ -512,10 +541,11 @@ def write_xlsx(path, board, declared):
                        rec.get('sat_count'), rec.get('saturation_sessions'), sat.get('current'),
                        sat.get('peak'), sat.get('floor'), sat.get('rate_h'), sat.get('interval_min'),
                        provider['provider'] + '@' + provider['model'] if provider else None,
-                       rec.get('payg_share'), r.get('out'), r.get('payg_share'),
+                       rec.get('payg_weight'), rec.get('payg_tokens'), r.get('out'),
+                       r.get('payg_weight'), r.get('payg_tokens'),
                        prod.get('commits_7d', 0), prod.get('pr_7d', 0),
                        cron_expression(info), (info.get('nominal') or {}).get('period_min')])
-            for col in (13, 15): ws.cell(ws.max_row, col).number_format = '0%'
+            for col in (13, 16): ws.cell(ws.max_row, col).number_format = '0%'
         alerts = wb.create_sheet('Alertes')
         alerts.append(['Alerte', 'Lane'])
         for flag, seats in board.get('flags', {}).items():
@@ -605,6 +635,7 @@ def main():
         rows,stats=read_ledger(paths,now,24)
         lanes=aggregate(rows,cache,now)
         recent=aggregate([r for r in rows if r['_time']>=now-dt.timedelta(hours=3)],cache,now)
+        payg_fleet={'24h':payg_weights(lanes),'3h':payg_weights(recent)}
         for seat,r in lanes.items(): r['recent']=recent.get(seat,{})
         timings['journal']=time.monotonic()-t
         t=time.monotonic()
@@ -657,7 +688,7 @@ def main():
         unknown_plan=sum(lane_table.plan_of(r.get('model_served') or '')=='unknown' for r in rows)
         timings['assemblage']=time.monotonic()-t
         timing_text=' ; '.join(k+' '+('%.1f' % v).replace('.',',')+' s' for k,v in timings.items())
-        board={'generated_utc':now.isoformat(),'hours':24,'sources':f"Journal : {stats['lines']} lignes, {stats['malformed']} malformées, {len(stats['missing'])} fichiers absents, dernière requête {ledger_age} ; {unknown_plan} plans inconnus ; attribution {live_status} ; {declared_status} ; {probe_status} ; GitHub REST : {gh_status} ; durées : {timing_text}", 'stats':stats,'timings':timings,'lanes':lanes,'flags':flags,'fleet':[{'provider':a,'model':b,'plan':lane_table.plan_of(b),**v} for (a,b),v in sorted(fleet.items())],'crons':cron_rows(declared,observed,bool(observed))}
+        board={'generated_utc':now.isoformat(),'hours':24,'sources':f"Journal : {stats['lines']} lignes, {stats['malformed']} malformées, {len(stats['missing'])} fichiers absents, dernière requête {ledger_age} ; {unknown_plan} plans inconnus ; attribution {live_status} ; {declared_status} ; {probe_status} ; GitHub REST : {gh_status} ; durées : {timing_text}", 'stats':stats,'timings':timings,'lanes':lanes,'payg_fleet':payg_fleet,'flags':flags,'fleet':[{'provider':a,'model':b,'plan':lane_table.plan_of(b),**v} for (a,b),v in sorted(fleet.items())],'crons':cron_rows(declared,observed,bool(observed))}
         md,ht=render(board)
         for name,text in [('lane-board.md',md),('lane-board.html',ht),('lane-board.json',json.dumps(board,ensure_ascii=False,indent=2))]: atomic(args.out_dir/name,text)
         write_xlsx(args.out_dir/'lane-board.xlsx', board, declared)

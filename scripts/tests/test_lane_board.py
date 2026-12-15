@@ -128,8 +128,8 @@ class BoardTests(unittest.TestCase):
         from openpyxl import load_workbook
         self.assertIn('ArgumentumGames/Argumentum', b.REPOS)
         board={'generated_utc':'now', 'sources':'test', 'flags':{'SAT':['m:w']},
-               'lanes':{'m:w':{'last_minutes':1.5, 'out':123, 'payg_share':0.25,
-                                'recent':{'payg_share':0.5}, 'productivity':{'commits_7d':2}}}}
+               'lanes':{'m:w':{'last_minutes':1.5, 'out':123, 'payg_weight':0.25, 'payg_tokens':1000,
+                                'recent':{'payg_weight':0.5, 'payg_tokens':400}, 'productivity':{'commits_7d':2}}}}
         declared={'seats':{'m:w':{'crons':[{'id':'x','expr':'0 * * * *'}],
                                        'nominal':{'period_min':60,'source':'test'}}}}
         with tempfile.TemporaryDirectory() as tmp:
@@ -139,8 +139,41 @@ class BoardTests(unittest.TestCase):
             self.assertEqual(wb.sheetnames,['Synthese','Alertes','Crons','Sources'])
             self.assertEqual(wb['Synthese']['A1'].value,'Lane')
             self.assertEqual(wb['Synthese']['B2'].value,1.5)
+            self.assertEqual(wb['Synthese']['M1'].value,'Poids PAYG 3 h')
+            self.assertEqual((wb['Synthese']['M2'].value,wb['Synthese']['N2'].value),(0.5,400))
+            self.assertEqual((wb['Synthese']['P2'].value,wb['Synthese']['Q2'].value),(0.25,1000))
             self.assertEqual(wb['Synthese']['M2'].number_format,'0%')
+            self.assertEqual(wb['Synthese']['P2'].number_format,'0%')
             self.assertEqual(wb['Crons']['D2'].value,60)
+
+    def test_payg_weight_is_the_lane_share_of_fleet_payg_tokens(self):
+        now=dt.datetime(2026,12,15,12,tzinfo=dt.timezone.utc)
+        def row(machine, model, **usage):
+            return {'_time':now,'machine':machine,'workspace':'w','session8':'s'+machine,'model_served':model,'role':'sonnet',**usage}
+        rows=[row('a','deepseek-v4-flash',**{'in':100,'cache_read':5000,'cache_create':50,'out':50}),
+              row('a','glm-5.4',**{'in':9999,'out':9999}),
+              row('b','deepseek-v4-flash',**{'in':400,'out':200}),
+              row('c','glm-5.4',**{'in':10,'out':10})]
+        self.assertEqual([b.payg_tokens(r) for r in rows],[200,0,600,0])
+        lanes=b.aggregate(rows,{},now)
+        self.assertEqual(b.payg_weights(lanes),800)
+        self.assertEqual({s:r['payg_weight'] for s,r in lanes.items()},{'a:w':.25,'b:w':.75,'c:w':0})
+        empty=b.aggregate([rows[1]],{},now)
+        self.assertEqual(b.payg_weights(empty),0)
+        self.assertIsNone(empty['a:w']['payg_weight'])
+
+    def test_render_shows_payg_weight_not_own_share(self):
+        lanes={'a:w':{'last_minutes':1,'out':1000,'payg_tokens':3000,'payg_weight':.75,'payg_share':.1,
+                      'recent':{'payg_tokens':0,'payg_weight':0.0,'payg_share':.9}},
+               'b:w':{'last_minutes':2,'out':1000,'payg_tokens':1000,'payg_weight':.25,
+                      'recent':{'payg_tokens':10,'payg_weight':.005}}}
+        board={'generated_utc':'now','sources':'test','flags':{},'lanes':lanes,'payg_fleet':{'3h':2000,'24h':4000}}
+        md,ht=b.render(board)
+        self.assertIn('Poids PAYG 3 h',md); self.assertNotIn('| PAYG 3 h',md)
+        self.assertIn('| 0 | 1k | 75% · 3k |',md)
+        self.assertIn('| <1% · 0k | 1k | 25% · 1k |',md)
+        self.assertIn('flotte : 3 h 2k, 24 h 4k ; 24 h, premières lanes : a:w 75% · 3k, b:w 25% · 1k',md)
+        self.assertIn('Poids PAYG 24 h',ht)
 
     def test_xlsx_missing_dependency_and_locked_file(self):
         import builtins
