@@ -12,7 +12,7 @@ description: Cycle de coordination claudish sur myia-po-2025 (siège du hub, coo
 
 ## Cadence et mandats
 
-- **Cron `7 */5 * * *`** (heure locale ; 2 h du 05/12 au 13/12, 3 h du 13/12 au 15/12, 5 h depuis le 15/12 : « On passe tous les claudish à 5h », user), armé le 05/12 quand le user a déplacé le siège coordinateur sur
+- **Cron `7 */5 * * *`** (heure locale ; 2 h (05/12) → 3 h (13/12) → 5 h (15/12) : « On passe tous les claudish à 5h », user), armé le 05/12 quand le user a déplacé le siège coordinateur sur
   le hub. **Tir léger** à chaque réveil : phases 0, 1,
   2, L, 7. **Cycle complet** (phases 3 à 6 en plus) si le dernier cycle complet date de plus de 6 h, ou sur
   demande du user.
