@@ -155,6 +155,32 @@ WIRE_DECIDES = {"anthropic": ANTHROPIC, "openai": OPENAI, "native": ANTHROPIC,
 LOCAL_PROVIDERS = ("ollama", "lmstudio", "llama", "ll")
 LOCAL_MODEL_PREFIX = "llama"
 
+# The fleet's own self-hosted pool (#1732 -- a pool model is `local`, never the
+# vendor of the wire it travels on).  The names are exact, case-folded by
+# `_norm`; `swift-1.5-27b-no-thinking` is a variant of `swift-1.5-27b`, and a
+# model of the pool that is not listed here stays with the other rules, never a
+# guess.
+#
+# Sources:
+#   swift-1.5-27b (-no-thinking), qwen3.6-35b-a3b, frognano-4b,
+#   po2026-mellum-awq  -> scripts/lib/lane_table.py:55-71 ("local")
+#   mini, mellum-12b, sensenova-9b, voltron-harness -> #1732 (the hub's custom
+#   endpoints, model names only, read there by the coordinator on 14/12).
+#
+# A PREFIX rule is a trap: qwen-token-plan serves `qwen3.8-max`, `qwen3.7-max`,
+# `qwen3.7-plus`, `qwen3.6-flash`, which belong to the paid Token Plan -- only
+# `qwen3.6-35b-a3b` is local.  Match the lane or the exact name, never `qwen3`.
+POOL_MODELS = frozenset((
+    "swift-1.5-27b", "swift-1.5-27b-no-thinking", "qwen3.6-35b-a3b",
+    "frognano-4b", "mini", "sensenova-9b", "po2026-mellum-awq", "mellum-12b",
+    "voltron-harness",
+))
+# A line that names the pool's lane itself: `vllm-myia` is a routing alias of
+# swift (#1732), the three others are the endpoint names.  `vllm` is the generic
+# engine shortcut (docs/settings-reference.md:365), not a fleet pool: it is NOT
+# here, and a bare name on it keeps the rules below.
+POOL_LANES = frozenset(("vllm-myia", "frognano", "mellum", "voltron-harness"))
+
 # --- which family a model name states -----------------------------------------
 # First match wins.  The entries are the reference pass of #116 (comment
 # 7671299152): `gpt-` -> OpenAI, `glm-` -> z.ai, `minimax` -> MiniMax,
@@ -201,11 +227,17 @@ def provider_family(provider, model_served, parser):
        docs/deployment/fleet-state.md:49, "Mistral GLM" l.50) and a DeepSeek
        name ending in `-1017` is the Token Plan's build
        (`qwen-token-plan@deepseek-v4.1-flash-1017`, same line, "Qwen prepaid").
-    3. A provider that states a lane.  A wire name states none: `anthropic`
-       and `openai` serve several vendors, and the model says which.
-    4. The vendor in the model name.
-    5. The wire's own vendor.
-    6. `unknown`.
+    3. A model the fleet's own pool serves is `local:<model>`, whatever lane the
+       line names -- the pool's own lane or only the wire (`openai`): who pays is
+       the engine of this fleet, never the wire's vendor (#1732).  The pool's own
+       LANE answers `local:` here as well.
+    4. A provider that states a lane.  A wire name states none: `anthropic`
+       and `openai` serve several vendors, and the model says which.  (The local
+       engines -- `ollama`, `lmstudio` -- answer `local:` just BEFORE the pool;
+       every other lane just after it.)
+    5. The vendor in the model name.
+    6. The wire's own vendor.
+    7. `unknown`.
     """
     p = _lane(provider)
     m = _norm(model_served)
@@ -217,6 +249,10 @@ def provider_family(provider, model_served, parser):
         return QWEN_TP
     if p in LOCAL_PROVIDERS:
         return "local:" + (m or p)
+    if p in POOL_LANES:
+        return "local:" + (m or p)
+    if m in POOL_MODELS:
+        return "local:" + m
     if p in LANE_BY_PROVIDER:
         return LANE_BY_PROVIDER[p]
     for prefix, family in FAMILY_BY_MODEL_PREFIX:
