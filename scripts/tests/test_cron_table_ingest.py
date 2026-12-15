@@ -84,6 +84,12 @@ class ParseBodyTests(unittest.TestCase):
         self.assertEqual((crons[0]["expr"], notes), ("0 9 * * 1-5", []))
         self.assertEqual(crons[0]["schedule_text"], "Every weekday at 9:00am")
 
+    def test_next_run_followed_by_a_parenthesis(self):
+        # Shape of the ai-01:CoursIA DM of 15/12 18:21Z.
+        crons, _ = MOD.parse_body("619fad9c — 13 1-23/4 * * * (recurring) [session-only], next run Dec 15 "
+                                  "9:43pm (heure locale UTC+01:00, soit 20:43Z ; jitter du harnais) : « Lancer »")
+        self.assertEqual((crons[0]["next_run_local"], crons[0]["prompt_head"]), ("Dec 15 9:43pm", "« Lancer »"))
+
     def test_one_shot_and_two_jobs(self):
         body = ("aaaa1111 — 7 */5 * * * (recurring) [session-only], next run Dec 15 8:37pm: cycle\n"
                 "bbbb2222 — 30 21 15 12 * (one-shot) [session-only], next run Dec 15 9:30pm: rattrapage")
@@ -126,6 +132,19 @@ class IngestTests(unittest.TestCase):
         verdicts = [line.split()[0] for line in lines]
         self.assertEqual(sorted(verdicts), sorted(["MIS", "PÉRIMÉ", "NOUVEAU", "ILLISIBLE", "IGNORÉ"]))
         self.assertIn("(avant : 41 */4 * * *)", next(line for line in lines if " m:old " in line))
+
+    def test_a_dm_declaring_itself_not_official_never_overwrites(self):
+        # 15/12: a duplicate session of ai-01:CoursIA sent "No scheduled jobs" 15 s AFTER the
+        # titular's official CronList; filing it would have erased the official cron.
+        reg = registry()
+        lines, unread, _ = MOD.ingest(reg, [
+            message("m:a", RAW, ts="2026-12-15T18:21:58Z", msg_id="official"),
+            message("m:a", EMPTY, ts="2026-12-15T18:22:13Z", msg_id="dup",
+                    subject="cron-table m:a — correctif de la session doublon (pas la version officielle)"),
+            message("m:b", "Session doublon, pas la version officielle : " + EMPTY, msg_id="dup2")])
+        self.assertEqual((reg["seats"]["m:a"]["source_msg"], unread), ("official", 0))
+        self.assertNotIn("m:b", reg["seats"])
+        self.assertEqual(sum(line.startswith("IGNORÉ") for line in lines), 2)
 
     def test_two_messages_of_one_seat_keep_the_newest(self):
         reg = registry()

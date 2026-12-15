@@ -52,7 +52,8 @@ files them into `~/.claudish/cron-declared.json`: the lane reads the DMs with
 replaces each seat's `crons`, skips a DM older than the seat's `reported_utc`,
 never touches `nominal` (the wanted cadence, filed by hand with the user's
 quote), backs the registry up before writing and exits 1 on a body it cannot
-read (no `CronList` line and no `No scheduled jobs`). `--dry-run` writes nothing.
+read (no `CronList` line and no `No scheduled jobs`). A DM that says it is "pas la
+version officielle" (a duplicate session's reading) is ignored. `--dry-run` writes nothing.
 
 ## The stop-for-handover
 

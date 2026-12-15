@@ -68,7 +68,9 @@ CRON_EXPR = re.compile(r'^' + CRON_FIELD + r'(?:\s+' + CRON_FIELD + r'){4}$')
 JOB = re.compile(
     r'(?<![0-9a-f])([0-9a-f]{8})\s*[—–-]{1,2}\s*(.+?)\s*\((recurring|one-shot|one shot)\)(.*)$',
     re.IGNORECASE)
-NEXT_RUN = re.compile(r'next run\s+(.+?(?:am|pm))\s*(?:local\s*)?:\s*(.*)$', re.IGNORECASE)
+NEXT_RUN = re.compile(r'next run\s+(.+?(?:am|pm))(?:\s*\([^)]*\))?\s*(?:local\s*)?:\s*(.*)$',
+                      re.IGNORECASE)
+NOT_OFFICIAL = re.compile(r'pas la version officielle|not the official', re.IGNORECASE)
 STATED = re.compile(r'expression\s*:?\s*`?(' + CRON_FIELD + r'(?:[ \t]+' + CRON_FIELD + r'){4})`?',
                     re.IGNORECASE)
 EMPTY = re.compile(r'no scheduled jobs', re.IGNORECASE)
@@ -173,6 +175,9 @@ def ingest(registry, messages, tz_offset_h=1, subject_prefix='cron-table'):
         subject = message.get('subject')
         if subject is not None and not str(subject).lower().startswith(subject_prefix):
             lines.append(f'IGNORÉ  {seat or "?"} {msg_id} : sujet hors `{subject_prefix}`')
+            continue
+        if NOT_OFFICIAL.search(str(subject or '')) or NOT_OFFICIAL.search(str(message.get('body', ''))):
+            lines.append(f'IGNORÉ  {seat or "?"} {msg_id} : se déclare « pas la version officielle »')
             continue
         moment = parse_ts(message.get('timestamp'))
         if not SEAT.match(seat) or not msg_id or moment is None or not isinstance(message.get('body'), str):
