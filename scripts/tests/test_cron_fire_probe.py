@@ -94,6 +94,18 @@ class CronFireProbeTests(unittest.TestCase):
         self.assertEqual(declared["verdict"], "mismatch")
         self.assertGreaterEqual(len(declared["expected_slots"]), 2)
 
+    def test_match_seconds_past_the_thirtieth_minute(self):
+        # Real fires land at slot + 30 min + 0.6 to 1.8 s (reviewer, 15/12): the
+        # offset is read at minute granularity, so minute +30 is inside the default.
+        declared = self.declared_run([record(0, workload="interactive"), record(30 + 2 / 60),
+                                      record(90 + 1.5 / 60), record(120, workload="interactive")])
+        self.assertEqual(declared["verdict"], "match")
+
+    def test_mismatch_in_the_thirty_first_minute(self):
+        declared = self.declared_run([record(0, workload="interactive"), record(31 + 1 / 60),
+                                      record(91 + 1 / 60), record(122, workload="interactive")])
+        self.assertEqual(declared["verdict"], "mismatch")
+
     def test_continuous_session_is_unobservable(self):
         declared = self.declared_run([record(n) for n in range(0, 121, 10)])
         self.assertEqual(declared["verdict"], "unobservable")

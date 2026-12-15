@@ -217,7 +217,7 @@ def run(args):
                             previous = start
                             starts.append(start)
                     # A trailing slot is not judged until its entire tolerance
-                    # interval is covered. Similarly, a censored opening cluster
+                    # interval is covered, through the end of its last minute. Similarly, a censored opening cluster
                     # cannot establish whether a slot near the left edge fired.
                     spans = sorted((timestamp(f['start']), timestamp(f['end']))
                                    for session in sessions for f in session['fires'])
@@ -230,7 +230,7 @@ def run(args):
                     hidden_slots = len(hidden)
                     eligible = [slot for slot in slots
                                 if slot not in hidden
-                                and slot + timedelta(minutes=args.offset_max_min) <= last
+                                and slot + timedelta(minutes=args.offset_max_min + 1) <= last
                                 and (not censored or slot > first + timedelta(minutes=args.gap))]
                     # A late cluster starts strictly more than half the shortest
                     # schedule period after its immediately preceding declared slot.
@@ -242,9 +242,14 @@ def run(args):
                         and (start - candidates[i]).total_seconds() > period * 30
                     )
                     tolerance = timedelta(minutes=args.offset_max_min)
+                    # The offset is read from the scheduled minute, at minute
+                    # granularity: a request stamped slot + 30 min + 1.8 s fired in
+                    # minute +30, which the inclusive default tolerance admits.
+                    def minute_of(start):
+                        return start.replace(second=0, microsecond=0)
                     def on_phase(start):
                         index = bisect_right(candidates, start) - 1
-                        return index >= 0 and start - candidates[index] <= tolerance
+                        return index >= 0 and minute_of(start) - candidates[index] <= tolerance
                     phase_ok = all(on_phase(start) for start in starts)
                     ordered_starts = sorted(starts)
                     index = 0
@@ -252,7 +257,7 @@ def run(args):
                     for slot in eligible:
                         while index < len(ordered_starts) and ordered_starts[index] < slot:
                             index += 1
-                        if index == len(ordered_starts) or ordered_starts[index] - slot > tolerance:
+                        if index == len(ordered_starts) or minute_of(ordered_starts[index]) - slot > tolerance:
                             all_slots_matched = False
                             break
                         index += 1
