@@ -185,6 +185,8 @@ def run(args):
             slots = []
             eligible = []
             censored = 0
+            hidden_slots = 0
+            late_clusters = 0
             try:
                 minutes, hours = parse_expression(expression)
                 # Refuse a verdict on pathological spans rather than walking billions
@@ -217,10 +219,28 @@ def run(args):
                     # A trailing slot is not judged until its entire tolerance
                     # interval is covered. Similarly, a censored opening cluster
                     # cannot establish whether a slot near the left edge fired.
+                    spans = sorted((timestamp(f['start']), timestamp(f['end']))
+                                   for session in sessions for f in session['fires'])
+                    # Count each declared slot once, even when cluster spans overlap.
+                    hidden = set()
+                    for start, end in spans:
+                        left = bisect_right(slots, start - timedelta(microseconds=1))
+                        right = bisect_right(slots, end)
+                        hidden.update(slots[left:right])
+                    hidden_slots = len(hidden)
                     eligible = [slot for slot in slots
-                                if slot + timedelta(minutes=args.offset_max_min) <= last
+                                if slot not in hidden
+                                and slot + timedelta(minutes=args.offset_max_min) <= last
                                 and (not censored or slot > first + timedelta(minutes=args.gap))]
-                    candidates = list(slots_between(first - timedelta(minutes=args.offset_max_min), last, minutes, hours, tz))
+                    # A late cluster starts strictly more than half the shortest
+                    # schedule period after its immediately preceding declared slot.
+                    # Count all clusters, including censored ones and continuations.
+                    candidates = list(slots_between(first - timedelta(days=1), last, minutes, hours, tz))
+                    late_clusters = sum(
+                        1 for start, _ in spans
+                        if (i := bisect_right(candidates, start) - 1) >= 0
+                        and (start - candidates[i]).total_seconds() > period * 30
+                    )
                     tolerance = timedelta(minutes=args.offset_max_min)
                     def on_phase(start):
                         index = bisect_right(candidates, start) - 1
@@ -245,7 +265,8 @@ def run(args):
                 pass
             data['declared'] = {'expression': expression, 'verdict': verdict,
                                 'expected_slots': [iso(slot) for slot in slots],
-                                'eligible_slots': len(eligible), 'censored_clusters': censored}
+                                'eligible_slots': len(eligible), 'censored_clusters': censored,
+                                'hidden_slots': hidden_slots, 'late_clusters': late_clusters}
             print(f'   declared={expression} {verdict} slots={len(eligible)} censored={censored}')
         result['seats'][seat] = data
     if args.json:

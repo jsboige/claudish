@@ -50,13 +50,13 @@ class CronFireProbeTests(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
         return json.loads(self.output.read_text(encoding="utf-8"))
 
-    def declared_run(self, rows, expression="0 * * * *"):
+    def declared_run(self, rows, expression="0 * * * *", tz_offset="0"):
         self.write_ledger(rows)
         self.write_sessions({"machine-a:lane-a:aaaaaaaa-full": {"n": 10}})
         self.declared.write_text(json.dumps({"machine-a:lane-a": expression}),
                                  encoding="utf-8")
         data = self.run_probe("--sessions", self.sessions, "--declared", self.declared,
-                              "--tz-offset-hours", "0")
+                              "--tz-offset-hours", tz_offset)
         return data["seats"]["machine-a:lane-a"]["declared"]
 
     def test_clusters_at_strict_gap_boundary_and_ignores_non_cron(self):
@@ -105,7 +105,7 @@ class CronFireProbeTests(unittest.TestCase):
         self.assertEqual(len(session["fires"]), 2)
 
     def test_missing_expected_fire_is_mismatch(self):
-        rows = [record(0, workload='interactive'), record(23), record(263),
+        rows = [record(0, workload='interactive'), record(24), record(264),
                 record(300, workload='interactive')]
         self.assertEqual(self.declared_run(rows, '23 */2 * * *')['verdict'], 'mismatch')
 
@@ -114,9 +114,40 @@ class CronFireProbeTests(unittest.TestCase):
                 record(175), record(210, workload='interactive')]
         self.assertEqual(self.declared_run(rows, '25 */2 * * *')['verdict'], 'match')
 
+    def test_opening_cluster_hides_slot_with_one_observable(self):
+        rows = [record(0, workload='interactive')] + [record(n) for n in range(1, 131)]
+        rows += [record(175), record(210, workload='interactive')]
+        result = self.declared_run(rows, '25 */2 * * *')
+        self.assertEqual((result['verdict'], result['hidden_slots'], result['eligible_slots']),
+                         ('unobservable', 1, 1))
+
+    def test_opening_cluster_hides_slot_with_two_observable(self):
+        rows = [record(0, workload='interactive')] + [record(n) for n in range(1, 131)]
+        rows += [record(175), record(295), record(330, workload='interactive')]
+        result = self.declared_run(rows, '25 */2 * * *')
+        self.assertEqual((result['verdict'], result['hidden_slots'], result['eligible_slots']),
+                         ('match', 1, 2))
+
+    def test_reviewer_real_shape(self):
+        rows = [record(418 + 17 / 60, workload='interactive')]
+        rows += [record(n) for n in range(419, 487)]
+        rows += [record(593), record(598)] + [record(n) for n in range(713, 754, 10)]
+        rows += [record(754 + 56 / 60, workload='interactive')]
+        result = self.declared_run(rows, '23 */2 * * *', tz_offset='1')
+        self.assertEqual((result['verdict'], result['hidden_slots'], result['eligible_slots']),
+                         ('match', 1, 2))
+
+    def test_hidden_boundaries_and_late_clusters(self):
+        rows = [record(0, workload='interactive'), record(23), record(33),
+                record(96), record(144), record(264), record(320, workload='interactive')]
+        result = self.declared_run(rows, '23 */2 * * *')
+        self.assertEqual(result['hidden_slots'], 1)  # start is inclusive
+        self.assertEqual(result['late_clusters'], 1)  # 96 is 73 minutes after 23
+        self.assertEqual(result['verdict'], 'mismatch')
+
     def test_silent_tool_gap_is_continuation(self):
-        rows = [record(0, workload='interactive'), record(23), record(63),
-                record(143), record(183), record(200, workload='interactive')]
+        rows = [record(0, workload='interactive'), record(24), record(63),
+                record(144), record(183), record(200, workload='interactive')]
         self.assertEqual(self.declared_run(rows, '23 */2 * * *')['verdict'], 'match')
 
     def test_far_future_window_is_bounded(self):
