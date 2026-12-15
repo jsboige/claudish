@@ -78,7 +78,7 @@ avec la **forme par chemin** (jamais `/worker-issues` : un skill créé en sessi
 hot-loadé, vérifié 28/08 « Unknown skill ») :
 
 ```
-CronCreate(cron: "17 */3 * * *",
+CronCreate(cron: "17 */5 * * *",
            prompt: "Cycle worker-issues claudish (po-203, rôle exécutant). Lis d:\\Dev\\claudish\\.claude\\skills\\worker-issues\\SKILL.md et exécute intégralement le cycle qu'il décrit.",
            recurring: true)
 ```
