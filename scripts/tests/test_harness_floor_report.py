@@ -155,7 +155,7 @@ class FloorReportTests(unittest.TestCase):
             self.assertEqual(rows[('machine-a', 'workspace')][0]['tokens'], 123)
 
     def test_levers_ranked_by_tokens_across_categories(self):
-        # A large post-compaction remainder outranks MEMORY.md, which outranks
+        # A large message remainder outranks MEMORY.md, which outranks
         # an unused MCP server: the first recommendation is the largest lever.
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / 'capture.json'
@@ -167,7 +167,9 @@ class FloorReportTests(unittest.TestCase):
                     'role': 'sonnet', 'tokens': None, 'source': None, 'called': set()}
             row = floor.build({('host', 'workspace'): [item]}, {}, 3)['seats'][0]
             recs = row['recommendations']
-            self.assertTrue(recs[0].startswith('Post-compaction remainder'), recs)
+            self.assertTrue(recs[0].startswith('Message remainder'), recs)
+            # A single request is not a measured floor: the label must not claim one.
+            self.assertIn('no compaction in window', recs[0])
             self.assertTrue(recs[1].startswith('MEMORY.md'), recs)
             self.assertIn('unused', recs[2])
             sizes = [lever['tokens'] for lever in row['levers']]

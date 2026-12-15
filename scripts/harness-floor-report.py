@@ -403,7 +403,10 @@ def build(items, counts, hours):
         message_tokens = breakdown['messages']['category_tokens']
         remainder = message_tokens.get('remainder', 0)
         if remainder > 10000:
-            levers.append((remainder, f'Post-compaction remainder estimated {remainder} tokens (messages beyond summary and reminders, e.g. re-attached files); read large files by section'))
+            # Only a request selected after a measured drop is a floor; without a
+            # compaction in the window the remainder is live conversation context.
+            where = 'after the last compaction' if why == 'after_last_measured_drop' else 'no compaction in window, live context'
+            levers.append((remainder, f'Message remainder estimated {remainder} tokens ({where}; messages beyond summary and reminders, e.g. re-attached files); read large files by section'))
         summary = message_tokens.get('summary', 0)
         if summary > 8000:
             levers.append((summary, f'Compaction summary estimated {summary} tokens'))
