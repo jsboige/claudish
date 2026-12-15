@@ -1144,6 +1144,64 @@ function Get-WatchdogGapDecision {
     return $d
 }
 
+function Get-WatchdogObservedCadence {
+    <#
+        #1242 - the cadence the log itself shows, for a seat whose task does
+        not pass -CadenceMinutes.
+
+        Get-WatchdogGapDecision compares the last header with 1.5 x the
+        cadence it is GIVEN. A seat scheduled at another period, whose task
+        does not pass the number, keeps the 15-min default and stays blind
+        for every hole shorter than 22.5 min. Measured on po-2026 (task every
+        5 min, no -CadenceMinutes): 140 holes >= 10 min in watchdog.log, 6
+        named, all >= 32 min - a single missed pass left no line at all.
+
+        So the caller that did NOT declare a cadence asks the log: the median
+        spacing of the headers already in the tail read for the gap decision.
+        The median ignores the odd manual run and the odd missed cycle. No
+        I/O, no clock; returns the cadence as an [int] in minutes, or $null
+        when the tail does not carry enough spacing to tell (fewer than
+        MinSamples positive deltas) - a caller that gets $null keeps its own
+        number. Non-positive deltas (a clock that went backwards) are
+        ignored. The header regex is the one Get-WatchdogGapDecision reads.
+    #>
+    param(
+        [AllowNull()][AllowEmptyCollection()][string[]]$LogTail,
+        [ValidateRange(1, 100)][int]$MinSamples = 3
+    )
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $stamps = New-Object System.Collections.Generic.List[datetime]
+    if ($null -ne $LogTail) {
+        foreach ($line in $LogTail) {
+            if ($null -eq $line) { continue }
+            $t = ([string]$line).TrimStart([char]0xFEFF)
+            if ($t -match '^\[(?<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] === Watchdog check ===') {
+                try {
+                    $stamps.Add([datetime]::ParseExact($Matches['ts'], 'yyyy-MM-dd HH:mm:ss', $inv))
+                }
+                catch { }
+            }
+        }
+    }
+    if ($stamps.Count -lt ($MinSamples + 1)) { return $null }
+
+    $deltas = New-Object System.Collections.Generic.List[double]
+    for ($i = 1; $i -lt $stamps.Count; $i++) {
+        $m = ($stamps[$i] - $stamps[$i - 1]).TotalMinutes
+        if ($m -gt 0) { $deltas.Add($m) }
+    }
+    if ($deltas.Count -lt $MinSamples) { return $null }
+
+    $sorted = @($deltas | Sort-Object)
+    $n = $sorted.Count
+    if ($n % 2 -eq 1) { $median = [double]$sorted[($n - 1) / 2] }
+    else { $median = ([double]$sorted[$n / 2 - 1] + [double]$sorted[$n / 2]) / 2.0 }
+
+    $cadence = [int][math]::Round($median, [System.MidpointRounding]::AwayFromZero)
+    if ($cadence -lt 1 -or $cadence -gt 1440) { return $null }
+    return $cadence
+}
+
 function ConvertTo-WatchdogStateJson {
     <#
         .SYNOPSIS
@@ -4824,6 +4882,7 @@ Export-ModuleMember -Function @(
     'Get-EngineFatalStreakThreshold'
     'Get-EngineFatalStreakMarkerName'
     'Get-WatchdogGapDecision'
+    'Get-WatchdogObservedCadence'
     'ConvertTo-WatchdogStateJson'
     'ConvertFrom-WatchdogStateJson'
     'Get-EngineWatchdogDecision'
