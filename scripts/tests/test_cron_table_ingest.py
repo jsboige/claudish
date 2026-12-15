@@ -181,8 +181,10 @@ class ParseBodyTests(unittest.TestCase):
                 "Next run Dec 15 8:14pm locale (19:14Z) · prompt : `/continue`\n\n"
                 "La session predecesseure (0687780e) a confirme : « No scheduled jobs » dans sa session, "
                 "cron 8ad6882c supprime a 12:49Z.")
-        crons, _ = MOD.parse_body(body)
+        crons, notes = MOD.parse_body(body)
         self.assertEqual([(c["id"], c["expr"]) for c in crons], [("705efcca", "7,37 * * * *")])
+        self.assertEqual(len(notes), 1)
+        self.assertIn("705efcca lu sur une ligne libre", notes[0])
 
     def test_empty_session_naming_the_lane_cron_elsewhere_stays_unread(self):
         body = ("**Sortie complete de `CronList` de CETTE session** :\nCronList -> No scheduled jobs.\n\n"

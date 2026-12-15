@@ -63,7 +63,9 @@ a human form (`every 30m`); the id is the last 8-hex token before it -- not one
 following `session`, `transcript`, `msg`, `commit`, `tête`, `head`, `rev` -- or,
 when there is none, a backticked name opening a list item (myia-ai-01:hermes-agent
 is no Claude Code session: its jobs are named). Recurrence is read from the
-line, never guessed.
+line, never guessed. A free-form job in a body that also says `No scheduled
+jobs` is filed with a note: it may be another session's job, recopied (15/12,
+myia-po-2026:CoursIA-3, an empty session quoting the holder's line).
 
 `No scheduled jobs` files an explicit empty list -- unless the body also names a
 job id that is neither deleted nor a session id (15/12, myia-ai-01:CoursIA-2:
@@ -236,6 +238,9 @@ def parse_body(body, tz_offset_h=1):
         if free and free[0] not in seen and not GONE.search(line[:free[5]]):
             job_id, schedule, recurring, next_run, prompt, _ = free
             seen.add(job_id)
+            if EMPTY.search(body):
+                notes.append(f'{job_id} lu sur une ligne libre d\'un message qui cite aussi « No scheduled jobs » : '
+                             'peut-être le job d\'une autre session')
             if recurring is None:
                 notes.append(f'{job_id} : récurrence non déclarée')
             add(job_id, schedule, recurring, next_run, prompt)
