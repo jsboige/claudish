@@ -23,7 +23,9 @@ a plausible implementation gets WRONG, and that would silently bend that share:
   11. THE FAMILY IS THE MODEL THAT SERVED -- the capture name, not the request.
   12. AN UNKNOWN LABEL OR NAME IS VISIBLE -- never a lost line.
   13. THE WINDOW -- `--until` exclusive, both bound spellings equal.
-  14. PAIRING IS TEMPORAL AND BOUNDED -- (pid, reqN) restarts with the container.
+  14. PAIRING IS TEMPORAL AND BOUNDED -- (pid, reqN) restarts with the container,
+      and a response capture is dated when the response ENDS, so the lag is a
+      duration: pinned here against the writer's own source.
   15. THE LANE IS THE CANONICAL WORKSPACE -- lib/cwd_lane.py, last marker wins.
   16. TWO ROOTS READ A NAME ONCE -- first root wins.
   17. THE OUTPUT CARRIES NO TEXT -- not in the report, not in the JSON, not on
@@ -397,6 +399,33 @@ def pin_pairing_is_temporal_and_bounded():
           and tight["by_family"]["OpenAI"]["ended"] == 1)
 
 
+def pin_the_response_is_dated_when_it_ends():
+    """The emitter contract of --max-lag. The lag between a response's name and
+    its request's is the response's WHOLE DURATION only because the writer
+    dates the file in `done()`. A writer that dated it at the first byte would
+    make every long response read `unpaired` under a short lag, silently."""
+    src_path = os.environ.get(
+        "TURN_END_CENSUS_EMITTER",
+        os.path.join(_HERE, "..", "..", "packages", "cli", "src", "handlers",
+                     "shared", "response-capture.ts"))
+    try:
+        with io.open(src_path, encoding="utf-8") as fh:
+            src = fh.read()
+    except OSError as exc:
+        check("the capture writer's source is readable", False, "(%s)" % exc)
+        return
+    name = ("const file = `${captureDir}/resp-${process.pid}-r${String(reqNumber).padStart(4, \"0\")}-"
+            "${ts}-${label}-${safeModel}.sse`;")
+    opener = "done(extra?: Record<string, unknown>) {"
+    dated = "const ts = new Date().toISOString().replace(/[:.]/g, \"-\");"
+    check("the response name template is the one this reader parses", src.count(name) == 1,
+          repr(src.count(name)))
+    check("the writer's `done()` opener is found once", src.count(opener) == 1, repr(src.count(opener)))
+    i_done, i_ts, i_name = src.find(opener), src.find(dated), src.find(name)
+    check("the response file is dated INSIDE done(): its timestamp is the response's end",
+          0 <= i_done < i_ts < i_name, "(done=%d ts=%d name=%d)" % (i_done, i_ts, i_name))
+
+
 def pin_the_lane_is_the_canonical_workspace():
     with Corpus() as root:
         _turn(root, "Je vais maintenant pousser.", cwd="d:\\\\dev\\\\Alpha-Lane (was c:\\\\dev\\\\Old-Lane)",
@@ -540,6 +569,7 @@ PINS = (
     pin_unknown_label_and_name_are_visible,
     pin_the_window,
     pin_pairing_is_temporal_and_bounded,
+    pin_the_response_is_dated_when_it_ends,
     pin_the_lane_is_the_canonical_workspace,
     pin_two_roots_read_a_name_once,
     pin_the_output_carries_no_text,

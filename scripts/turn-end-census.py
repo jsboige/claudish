@@ -31,9 +31,11 @@ owns no second copy of them.
 
 Pairing is TEMPORAL, as everywhere: `(pid, reqN)` restarts with the container,
 so the request is the latest of that key whose timestamp precedes the response's
-by at most --max-lag (the response is dated at its first byte, so the lag is a
-time-to-first-byte, not a queue). A response without one is `unpaired`: counted
-on its own line, never dropped, never given a machine or a lane.
+by at most --max-lag. A response capture is WRITTEN when the response ends
+(`response-capture.ts`, `done()`), so that lag is the response's whole duration,
+not a queue: a response longer than --max-lag reads `unpaired`, on its own line
+-- never dropped, never given a machine or a lane. The reading is pinned
+against the writer's source (test_turn_end_census.py).
 
 THE READING
 -----------
