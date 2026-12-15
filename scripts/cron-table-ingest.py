@@ -51,6 +51,10 @@ labelled body cannot be paired with their fields, so the body stays unread):
     - prochain tir : Dec 15 7:28pm (heure locale)
     - début du prompt : /coordinate-sibling
 
+A job line whose text BEFORE the id calls it deleted or old (`Ancien job
+supprime : d92ed8aa — 4-59/10 * * * * (recurring)`, myia-po-2024:CoursIA-2,
+15/12) is history, not a live cron, and is skipped.
+
 `No scheduled jobs` files an explicit empty list. A body with neither a job
 line nor that sentence is UNREAD: the seat is left as it was and the line says
 so -- an unparsed DM is never filed as "no cron".
@@ -103,6 +107,7 @@ LABEL_KIND = re.compile(r'^\s*[-*]?\s*r[ée]current\s*:\s*(.+)$', re.IGNORECASE 
 LABEL_NEXT = re.compile(r'^\s*[-*]?\s*(?:prochain tir|next run)\s*:\s*(.+?(?:am|pm))', re.IGNORECASE | re.MULTILINE)
 LABEL_PROMPT = re.compile(r'^\s*[-*]?\s*(?:début du prompt|prompt)\s*:\s*(.+?)\s*$', re.IGNORECASE | re.MULTILINE)
 EMPTY = re.compile(r'no scheduled jobs', re.IGNORECASE)
+GONE = re.compile(r'supprim|delet|remov|ancien|\bold\b', re.IGNORECASE)
 SEAT = re.compile(r'^[\w.-]+:[\w.-]+$')
 PROMPT_HEAD_MAX = 120
 DUPLICATE_WINDOW_MIN = 30
@@ -145,6 +150,9 @@ def parse_body(body, tz_offset_h=1):
 
     for line in body.splitlines():
         line = line.strip().strip('`')
+        match = JOB.search(line) or DASHED.search(line)
+        if match and GONE.search(line[:match.start()]):
+            continue
         match = JOB.search(line)
         if match:
             job_id, schedule, kind, tail = match.groups()

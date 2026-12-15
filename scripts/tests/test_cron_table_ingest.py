@@ -70,6 +70,16 @@ class ParseBodyTests(unittest.TestCase):
         crons, _ = MOD.parse_body("a1b2c3d4 — 43 1-23/2 * * * — /coordinate-adjoint — recurring")
         self.assertEqual((crons[0]["expr"], crons[0]["next_run_local"]), ("43 1-23/2 * * *", None))
 
+    def test_a_deleted_job_line_is_history_not_a_live_cron(self):
+        # Verbatim lines of myia-po-2024:CoursIA-2, 15/12 18:30:06Z.
+        body = ("Sortie complete de CronList apres correction :\n\n"
+                "2fb30bc4 — 4,34 * * * * (recurring) [session-only], next run Dec 15 7:37pm: /continue\n\n"
+                "Ancien job supprime : d92ed8aa — 4-59/10 * * * * (recurring) [session-only] "
+                "(10 min -> 30 min, minute 4 conservee).\n"
+                "Old job 7d736600 — 43 */2 * * * — /executor — recurring")
+        crons, _ = MOD.parse_body(body)
+        self.assertEqual([(c["id"], c["expr"]) for c in crons], [("2fb30bc4", "4,34 * * * *")])
+
     def test_labelled_list_with_one_job(self):
         crons, notes = MOD.parse_body(LABELLED)
         self.assertEqual(notes, [])
