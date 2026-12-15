@@ -424,8 +424,10 @@ def write_xlsx(path, board, declared):
         finally:
             if os.path.exists(name): os.unlink(name)
         return True
-    except PermissionError as exc:
-        print(f'XLSX ignoré : accès refusé ({path}) : {exc}', file=sys.stderr)
+    except OSError as exc:
+        # A locked workbook (open in Excel) or a cloud-drive sync error must
+        # not fail the hourly run: MD/HTML/JSON are already written.
+        print(f'XLSX ignoré : écriture impossible ({path}) : {exc}', file=sys.stderr)
         return False
 
 

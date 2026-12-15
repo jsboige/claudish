@@ -150,7 +150,9 @@ jobs:
   #     file is also run as a script, the semantics the seats use.
   #
   # py7zr is a real dependency of scripts/weekly-drift.py (loaded by its test
-  # via importlib), not a convenience install.
+  # via importlib), not a convenience install. openpyxl is the same: the
+  # lane board's spreadsheet export (scripts/lane-board.py write_xlsx) and its
+  # test read the workbook back.
   #
   # Mutation AC (issue #1007): reverting the --days filter at
   # scripts/console-tabs.py:382 must turn this job red.
@@ -165,7 +167,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install instrument dependencies
-        run: python -m pip install --quiet pytest py7zr
+        run: python -m pip install --quiet pytest py7zr openpyxl
 
       - name: pytest (function-style pins)
         run: python -m pytest scripts/tests -q
