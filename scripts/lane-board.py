@@ -16,6 +16,9 @@ import time
 
 ROOT = Path(__file__).resolve().parent
 HOME = Path.home() / '.claudish'
+# live-consumption.py reads 1.5 h of hub captures: measured 343 s on 15/12 (19:35Z, hub seat), so the old 30 s bound
+# failed almost every hourly run and the probe lost its session attribution. 600 s keeps the run inside its hour.
+LIVE_TIMEOUT_S = 600
 LEDGER = Path('D:/claudish-captures/usage-ledger')
 FOLDS = {('myia-po-2024', 'wt-1701'): 'claudish', ('myia-web2', 'wt-5047-guard-redirect-spec'): 'roo-extensions'}
 SESSION_FOLDS = {('myia-po-2028', '7ded875b'): 'CoursIA-2'}
@@ -623,7 +626,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='lane-board-') as tmp:
         livefile=Path(tmp)/'live.json'; t=time.monotonic()
         try:
-            proc=subprocess.run([sys.executable,str(ROOT/'live-consumption.py'),'--hours','1.5','--json',str(livefile)],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=30)
+            proc=subprocess.run([sys.executable,str(ROOT/'live-consumption.py'),'--hours','1.5','--json',str(livefile)],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=LIVE_TIMEOUT_S)
             if proc.returncode: raise ValueError('exit '+str(proc.returncode))
             merge_sessions(cache,json.loads(livefile.read_text(encoding='utf-8')).get('sessions',{}),now)
             atomic(cachefile,json.dumps(cache,ensure_ascii=False))
