@@ -327,7 +327,7 @@ class IngestTests(unittest.TestCase):
 class CliTests(unittest.TestCase):
     def run_cli(self, *args):
         return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], capture_output=True,
-                              text=True, encoding="utf-8")
+                              text=True, encoding="utf-8", errors="replace")
 
     def test_write_backup_and_dry_run(self):
         with tempfile.TemporaryDirectory() as tmp:
