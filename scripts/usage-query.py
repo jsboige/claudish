@@ -271,6 +271,9 @@ def _coverage_text(cov):
             if s["first_hours_without_line"]:
                 line += " (from %s)" % s["first_hours_without_line"][0]
         out.append(line)
+    for e in cov.get("no_hour", []):
+        out.append("  parse errors with no hour (outside every window): %s  %s: %s line(s)"
+                   % (e["source"], e["root"], _i(e["parse_errors"])))
     if cov["fleet"] is None:
         out.append("  fleet: NOT DECLARED (usage_store.py ingest --fleet m1,m2) --"
                    " the blind machines of this window are not assessed")
