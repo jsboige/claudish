@@ -30,6 +30,20 @@ Instrument notes:
 - A floor of 0 is an instrument defect, never a free session.
 - The SAT share reads the session's **last** stretch, which the window end cuts short while the session is still live: the peak is under-read and the share inflated. The robust figures are the **absolute floor** (the first request after a condensation) and the **rate**. Before asking for a stop, read the floor after each condensation in the session's own transcript (`compact_boundary` entries, then the next assistant usage).
 
+### Cron table
+
+`scripts/cron-fire-probe.py` clusters cron requests from one or more hub usage-ledger
+files; `--sessions` joins a `live-consumption.py --json` export to name seats.
+Optional `--declared` compares five-field schedules (local UTC+1 by default): a
+fire matches a slot from its scheduled minute through the end of its +30th minute
+(`--offset-max-min`, read at minute granularity).
+Opening clusters can be censored; sub-half-period clusters are treated as continuations.
+A slot inside any cluster's inclusive span is counted once in `hidden_slots` and excluded from eligible slots.
+`late_clusters` counts all clusters starting strictly more than half the shortest declared period after their immediately preceding declared slot; a mismatch with `late_clusters > 0` may reflect a long tool call rather than a missed slot.
+A window over 31 days or fewer than two fully observable slots is unobservable.
+AUTONOMOUS sidecars are invisible, continuous sessions hide fires, and cadences
+of 3 hours or longer need several days of ledger. Compare with lane declarations.
+
 ## Harness floor report
 
 `scripts/harness-floor-report.py` measures the most recent main session's post-compaction floor for each observed `machine:workspace`, with a size-only breakdown and candidate savings. The hub writes the index and one `<machine>__<workspace>.md` per seat under `~/.claudish/lane-board/harness/`, and publishes Markdown to `G:/Mon Drive/Backups-Cloud/claudish/lane-board/harness/` when that drive is available. A lane reads its own seat file there; the index compares floors across seats. Tokens per component are estimates scaled to measured request usage, or a labelled characters/4 fallback. Missing traffic (including autonomous sidecars) is not evidence that a seat has no floor; an unobserved tool call is not proof the tool is unnecessary. Never run multiple capture readers concurrently or overlap the hourly lane-board reader at minute :23.
@@ -89,7 +103,7 @@ User questions live **only** on `global`, mutualised across lanes (the user's ma
 
 ## Lane board
 
-`scripts/lane-board.py` generates a French HTML, Markdown and JSON snapshot under `~/.claudish/lane-board/`, and publishes HTML and Markdown to the configured cloud directory when the drive exists. Its summary uses the last three hours for liveness, session saturation, provider and PAYG; consumption uses 24 hours. The session-to-workspace map accumulates 1.5-hour attribution readings in `session-map.json`. Productivity counts main-branch commit trailers and squash-style PR suffixes from the GitHub REST API, cached for one hour per repository; a suffix is only an approximation of merged PRs. The planned hourly task runs at :23; registration is a separate operator action. Regenerate with `python scripts/lane-board.py`. Attribution and GitHub calls are bounded and their failures are displayed.
+`scripts/lane-board.py` generates a French HTML, Markdown, JSON and XLSX snapshot under `~/.claudish/lane-board/`, and publishes HTML, Markdown and XLSX to the configured cloud directory when the drive exists. Its summary uses the last three hours for liveness, session saturation, provider and PAYG; consumption uses 24 hours. The session-to-workspace map accumulates 1.5-hour attribution readings in `session-map.json`. Productivity counts default-branch commit trailers and squash-style PR suffixes from the GitHub REST API, cached for one hour per repository; a suffix is only an approximation of merged PRs. The planned hourly task runs at :23; registration is a separate operator action. Regenerate with `python scripts/lane-board.py`. Attribution and GitHub calls are bounded and their failures are displayed.
 
 The hub ledger misses AUTONOMOUS sidecar traffic and sessions not reaching the hub; its history begins 15/12 at 06:58 UTC. Missing files, attribution timeouts, an absent probe and cached GitHub data must not be read as zero activity. The cron probe's own verdict is labelled as such, not independently verified. Ledger compaction drops are an approximation of the capture-based census, not the same instrument.
 
