@@ -31,10 +31,10 @@ import type { ProxyServer } from "./types.js";
 
 // ---- harness -------------------------------------------------------------------
 
-// One allocation per file; the scan in test-support/port-allocation.test.ts is
-// the authority on what is already claimed (19921 belongs to
-// native-credential-guard.test.ts).
-const PROXY_PORT = 19923;
+// #1702/#1719 — NO fixed port is claimed here. The proxy binds an ephemeral
+// port (0) and its URL is taken from the running server (`ProxyServer.port`,
+// which `createProxyServer` resolves from `server.address()`).
+let PROXY_PORT = 0;
 const HOME = join(homedir(), ".claudish");
 const CONSENT_PATH = join(HOME, "drain-freeze.enabled");
 const FLAG_PATH = join(HOME, "drain-freeze");
@@ -100,8 +100,8 @@ const MESSAGES_BODY = JSON.stringify({
 });
 
 async function spin(): Promise<void> {
-  activeProxy = await createProxyServer(
-    PROXY_PORT,
+  const ephemeralProxy = await createProxyServer(
+    0,
     undefined,
     undefined,
     false,
@@ -109,6 +109,8 @@ async function spin(): Promise<void> {
     undefined,
     { quiet: true }
   );
+  activeProxy = ephemeralProxy;
+  PROXY_PORT = ephemeralProxy.port;
 }
 
 beforeEach(() => {
