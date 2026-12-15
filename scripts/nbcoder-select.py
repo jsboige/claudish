@@ -354,6 +354,34 @@ def parse_preflight_arg(raw: str) -> tuple[list[int], dict[int, str]]:
     return issues, paths
 
 
+# 12/12 (po-2028:claudish, measured on CoursIA#30807): the claim organ prints
+# its DIAGNOSIS lines to stderr before its VERDICT, and the note was the first
+# non-indented line, i.e. a diagnosis. Measured stderr, in order: two
+# `WARN: glob sans correspondance : "…" (lane myia-po-2023:CoursIA)` lines, one
+# `SCOPE_DEAD_GLOB: …` line, a blank line, then the verdict `BLOCKED: another
+# lane holds an active claim on #30807: myia-po-2023:CoursIA (…)`. The note
+# read as a creation-glob refusal while the organ refused for another lane's
+# active claim. A creation target matches no tracked file by construction --
+# the organ keeps that scope PATH_SCOPED (#12862) and refuses only a real
+# blocker -- so on a refused creation grain the diagnosis is always there,
+# first. The organ prints exactly ONE verdict line per refused run (`BLOCKED:`
+# or `NOT_SCOPED:`); its explainers (`DEAD-SCOPE LOCK`, `LOCKED (v2)`) come
+# after the `BLOCKED:` line and never replace it. The note is that verdict
+# line; a diagnosis line stays the fallback (an organ that printed no verdict
+# is still reported, never hidden).
+CLAIM_VERDICT_PREFIXES = ("BLOCKED:", "NOT_SCOPED:")
+
+
+def claim_cause_line(stderr: str) -> str:
+    """The claim organ's verdict line, else its first spoken line (160 chars)."""
+    spoken = [line.strip() for line in (stderr or "").splitlines()
+              if line.strip() and not line.startswith("  ")]
+    for line in spoken:
+        if line.startswith(CLAIM_VERDICT_PREFIXES):
+            return line[:160]
+    return spoken[0][:160] if spoken else ""
+
+
 def run_preflight(repo: Path, identity: Identity, issues: list[int], lane: str,
                   inflight_queues: list[str], tmp_root: Path, pin: str = DEFAULT_PIN,
                   require_free: bool = False, paths: dict[int, str] | None = None) -> dict:
@@ -464,14 +492,24 @@ def run_preflight(repo: Path, identity: Identity, issues: list[int], lane: str,
                       str(n), "--lane", lane]
         if path is not None:
             claim_argv += ["--paths", path]
-        claim = subprocess.run(claim_argv, cwd=str(repo),
-                               capture_output=True, text=True, encoding="utf-8")
+        # Bytes: the child's std streams are pinned to UTF-8 and the reader
+        # tolerates what is not (the #1186 contract, both halves). Measured
+        # 12/12 in this suite's fixture: a strict reader dies inside subprocess'
+        # reader thread on ONE undecodable byte (0x85 -- the cp1252 ellipsis of
+        # a child that had not reconfigured its stderr) and hands back an EMPTY
+        # stderr: the verdict stays fail-closed on the exit code, but the cause
+        # line is gone. The organ reconfigures its own streams inside its main;
+        # whatever it prints before that point is not covered there.
+        claim = subprocess.run(claim_argv, cwd=str(repo), capture_output=True, text=True,
+                               encoding="utf-8", errors="replace",
+                               env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         # check_lane_claim.py contract (issue mode): 0 ok / 1 blocked (other lane, or the
         # weekly EPIC cap) / 2 io-or-gh error **or a NOT_SCOPED blocker** -- without
         # `--paths` the organ cannot prove disjointness, so a legacy `blocking_lanes`
         # entry lands on 2 (#11755, measured 23/11 on #27108). Both mean 'not clear',
         # so the verdict stays fail-closed; it now NAMES which of the two it was and
-        # carries the organ's own first stderr line, where the blocking lane is written.
+        # carries the organ's own VERDICT line (claim_cause_line), where the
+        # blocking lane is written -- never the diagnosis line printed before it.
         if claim.returncode == 2:
             claim_verdict = "blocked(rc=2: not-scoped-or-io)"
         elif claim.returncode == 0:
@@ -480,10 +518,7 @@ def run_preflight(repo: Path, identity: Identity, issues: list[int], lane: str,
             claim_verdict = f"blocked(rc={claim.returncode})"
         claim_note = ""
         if claim.returncode != 0:
-            for line in (claim.stderr or "").splitlines():
-                if line.strip() and not line.startswith("  "):
-                    claim_note = line.strip()[:160]
-                    break
+            claim_note = claim_cause_line(claim.stderr or "")
         if claim.returncode != 0:
             reasons.append("claim-" + claim_verdict)
         report[n] = {"target": target,
