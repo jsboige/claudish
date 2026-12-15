@@ -278,6 +278,7 @@ class UsageStorePins(_StoreCase):
                                 ("openai", "mini"), ("openai", "sensenova-9b"),
                                 ("openai", "po2026-mellum-awq"), ("openai", "mellum-12b"),
                                 ("openai", "voltron-harness"),
+                                ("openai", "swift-1.5-27b-no-thinking"),
                                 ("anthropic", "qwen3.6-35b-a3b")):
             with self.subTest(provider=provider, model=model):
                 got = family(provider, model, "openai-sse")
@@ -303,6 +304,10 @@ class UsageStorePins(_StoreCase):
         self.assertEqual(family("VLLM-MYIA@swift-1.5-27b", "swift-1.5-27b", "openai-sse"), "local:swift-1.5-27b")
         # the generic engine shortcut is not a fleet pool: a bare name there keeps the old rules
         self.assertEqual(family("vllm", "some-model", "openai-sse"), "unknown")
+        # a pool LANE is EXACT too: a name that merely starts with it is no lane,
+        # and a model that merely starts with a pool name is no pool model
+        self.assertEqual(family("vllm-myia-2", "some-model", "openai-sse"), "unknown")
+        self.assertEqual(family("openai", "mellum-12b-instruct", "openai-sse"), "OpenAI")
         # an existing local lane keeps its answer
         self.assertEqual(family("ollama", "llama3.2:3", None), "local:llama3.2:3")
         # the name is EXACT, never a prefix: qwen3.* is not all local

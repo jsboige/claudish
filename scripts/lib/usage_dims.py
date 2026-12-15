@@ -227,11 +227,14 @@ def provider_family(provider, model_served, parser):
        docs/deployment/fleet-state.md:49, "Mistral GLM" l.50) and a DeepSeek
        name ending in `-1017` is the Token Plan's build
        (`qwen-token-plan@deepseek-v4.1-flash-1017`, same line, "Qwen prepaid").
-    3. A provider that states a lane.  A wire name states none: `anthropic`
-       and `openai` serve several vendors, and the model says which.
-    4. A model the fleet's own pool serves is `local:<model>`, whatever lane the
-       line names -- the pool's own, or only the wire (`openai`): who pays is
-       the engine of this fleet, never the wire's vendor (#1732).
+    3. A model the fleet's own pool serves is `local:<model>`, whatever lane the
+       line names -- the pool's own lane or only the wire (`openai`): who pays is
+       the engine of this fleet, never the wire's vendor (#1732).  The pool's own
+       LANE answers `local:` here as well.
+    4. A provider that states a lane.  A wire name states none: `anthropic`
+       and `openai` serve several vendors, and the model says which.  (The local
+       engines -- `ollama`, `lmstudio` -- answer `local:` just BEFORE the pool;
+       every other lane just after it.)
     5. The vendor in the model name.
     6. The wire's own vendor.
     7. `unknown`.
