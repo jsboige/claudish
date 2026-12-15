@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Standalone CLI regression tests with synthetic usage-ledger records."""
+
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+
+SCRIPT = pathlib.Path(os.environ.get(
+    "CRON_FIRE_PROBE", pathlib.Path(__file__).resolve().parents[1] / "cron-fire-probe.py"))
+BASE = datetime(2026, 12, 5, tzinfo=timezone.utc)
+
+
+def record(minutes, session="aaaaaaaa", workload="cron", machine="machine-a"):
+    stamp = (BASE + timedelta(minutes=minutes)).isoformat().replace("+00:00", "Z")
+    return {"ts_req": stamp, "machine": machine, "session8": session,
+            "workload": workload}
+
+
+class CronFireProbeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = pathlib.Path(self.tmp.name)
+        self.ledger = self.root / "ledger.ndjson"
+        self.sessions = self.root / "sessions.json"
+        self.declared = self.root / "declared.json"
+        self.output = self.root / "output.json"
+
+    def write_ledger(self, rows):
+        self.ledger.write_text("\n".join(
+            row if isinstance(row, str) else json.dumps(row) for row in rows
+        ) + "\n", encoding="utf-8")
+
+    def write_sessions(self, sessions):
+        self.sessions.write_text(json.dumps({"sessions": sessions}), encoding="utf-8")
+
+    def run_probe(self, *args):
+        result = subprocess.run(
+            [sys.executable, "-I", str(SCRIPT), str(self.ledger),
+             "--json", str(self.output), *map(str, args)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        self.assertNotIn("Traceback", result.stderr)
+        return json.loads(self.output.read_text(encoding="utf-8"))
+
+    def declared_run(self, rows, expression="0 * * * *"):
+        self.write_ledger(rows)
+        self.write_sessions({"machine-a:lane-a:aaaaaaaa-full": {"n": 10}})
+        self.declared.write_text(json.dumps({"machine-a:lane-a": expression}),
+                                 encoding="utf-8")
+        data = self.run_probe("--sessions", self.sessions, "--declared", self.declared,
+                              "--tz-offset-hours", "0")
+        return data["seats"]["machine-a:lane-a"]["declared"]
+
+    def test_clusters_at_strict_gap_boundary_and_ignores_non_cron(self):
+        self.write_ledger([record(0), record(12), record(25), record(26),
+                           record(27, workload="interactive")])
+        data = self.run_probe()
+        session = data["seats"]["machine-a:?aaaaaaaa"]["sessions"][0]
+        self.assertEqual(session["cron_requests"], 4)
+        self.assertEqual(len(session["fires"]), 2)
+        self.assertEqual(session["fires"][0]["start"], "2026-12-05T00:00:00Z")
+        self.assertEqual(session["fires"][0]["end"], "2026-12-05T00:12:00Z")
+        self.assertEqual(session["fires"][1]["start"], "2026-12-05T00:25:00Z")
+        self.assertEqual(session["intervals_minutes"], [25])
+
+    def test_join_selects_highest_count_and_flags_split(self):
+        self.write_ledger([record(0), record(1, "bbbbbbbb")])
+        self.write_sessions({"machine-a:wrong:aaaaaaaa-1": {"n": 1},
+                             "machine-a:lane-a:aaaaaaaa-2": {"n": 8},
+                             "machine-a:lane-a:bbbbbbbb-1": {"n": 2}})
+        seats = self.run_probe("--sessions", self.sessions)["seats"]
+        self.assertEqual(set(seats), {"machine-a:lane-a"})
+        self.assertTrue(seats["machine-a:lane-a"]["split"])
+        self.assertEqual({s["session8"] for s in seats["machine-a:lane-a"]["sessions"]},
+                         {"aaaaaaaa", "bbbbbbbb"})
+
+    def test_match_29_minutes_after_slot(self):
+        declared = self.declared_run([record(0, workload="interactive"), record(29),
+                                      record(89), record(120, workload="interactive")])
+        self.assertEqual(declared["verdict"], "match")
+        self.assertGreaterEqual(len(declared["expected_slots"]), 2)
+
+    def test_mismatch_45_minutes_after_slot(self):
+        declared = self.declared_run([record(0, workload="interactive"), record(45),
+                                      record(105), record(120, workload="interactive")])
+        self.assertEqual(declared["verdict"], "mismatch")
+        self.assertGreaterEqual(len(declared["expected_slots"]), 2)
+
+    def test_continuous_session_is_unobservable(self):
+        declared = self.declared_run([record(n) for n in range(0, 121, 10)])
+        self.assertEqual(declared["verdict"], "unobservable")
+
+    def test_malformed_line_is_ignored(self):
+        self.write_ledger([record(0), '{"broken":', record(20)])
+        session = self.run_probe()["seats"]["machine-a:?aaaaaaaa"]["sessions"][0]
+        self.assertEqual(session["cron_requests"], 2)
+        self.assertEqual(len(session["fires"]), 2)
+
+    def test_unsupported_expression_is_reported(self):
+        declared = self.declared_run([record(0), record(120)], "@hourly")
+        self.assertEqual(declared["verdict"], "unsupported expression")
+
+
+if __name__ == "__main__":
+    unittest.main()
