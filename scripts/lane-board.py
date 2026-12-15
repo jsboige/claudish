@@ -313,8 +313,13 @@ def cron_rows(declared, observed, probe_ok):
         gap = info.get('gap') if isinstance(info.get('gap'), str) else None
         if nominal and periods and periods[0] and periods[0] != nominal:
             gap = (gap + ' ; ' if gap else '') + f'déclaré {periods[0]} min ≠ voulu {nominal:g} min'
+        elif nominal and jobs and not periods[0]:
+            shape = cron_period(jobs[0]['expr']) or 'expression non lue'
+            gap = (gap + ' ; ' if gap else '') + f'déclaré {shape} ≠ voulu {nominal:g} min'
+        elif nominal and not jobs:
+            gap = (gap + ' ; ' if gap else '') + f'aucun cron déclaré, voulu {nominal:g} min'
         if not probe_ok: reading = 'tirs non mesurés : sonde absente (#1748)'
-        elif not jobs: reading = 'cron vu dans le journal mais non déclaré'
+        elif not jobs: reading = 'cron vu dans le journal mais non déclaré' if fires else 'aucun cron déclaré ni vu dans le journal'
         elif not fires: reading = 'aucun tir cron vu dans le journal (lane muette, AUTONOMOUS ou hors hub)'
         elif verdict == 'match': reading = 'conforme'
         elif wanted and longest >= wanted: reading = f'cycle plus long que la cadence : requêtes marquées cron sans pause de 12 min sur {longest} min, tirs indiscernables'
