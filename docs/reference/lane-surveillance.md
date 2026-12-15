@@ -44,6 +44,10 @@ A window over 31 days or fewer than two fully observable slots is unobservable.
 AUTONOMOUS sidecars are invisible, continuous sessions hide fires, and cadences
 of 3 hours or longer need several days of ledger. Compare with lane declarations.
 
+## Harness floor report
+
+`scripts/harness-floor-report.py` measures the most recent main session's post-compaction floor for each observed `machine:workspace`, with a size-only breakdown and candidate savings. The hub writes the index and one `<machine>__<workspace>.md` per seat under `~/.claudish/lane-board/harness/`, and publishes Markdown to `G:/Mon Drive/Backups-Cloud/claudish/lane-board/harness/` when that drive is available. A lane reads its own seat file there; the index compares floors across seats. Tokens per component are estimates scaled to measured request usage, or a labelled characters/4 fallback. Missing traffic (including autonomous sidecars) is not evidence that a seat has no floor; an unobserved tool call is not proof the tool is unnecessary. Never run multiple capture readers concurrently or overlap the hourly lane-board reader at minute :23.
+
 ## The stop-for-handover
 
 When a session is measured THRASH or SAT, the coordinator asks its lane to stop and hand over, so that the user restarts it on a fresh conversation — **but only when its floor is clearly above the floor of a fresh session of the same lane.** A session that condenses often from its very first condensation, with a floor already high, carries a structural floor (harness and repository layer): a restart does not lower it, and the lever is slimming, not a stop. Measured on 05/12: two sessions born the same minute condensed every 7 to 20 minutes with a floor of about 100k tokens from their first condensation on.
