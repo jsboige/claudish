@@ -4334,10 +4334,122 @@ function Get-DockerLinesExtent {
         if ($FromKey -ne '' -and [string]::CompareOrdinal($k, $FromKey) -lt 0) { continue }
         if ($ToKey -ne '' -and [string]::CompareOrdinal($k, $ToKey) -ge 0) { continue }
         $out.Count = [int]$out.Count + 1
-        if ($out.FirstTs -eq '') { $out.FirstTs = [string]$p.Ts; $out.FirstKey = $k }
-        $out.LastTs = [string]$p.Ts
-        $out.LastKey = $k
+        # FIRST AND LAST ARE THE OLDEST AND THE NEWEST KEYS, not the first and
+        # the last array slots (#1701 review, 15/12): a merged probe pool
+        # carries stdout first and stderr after it, which is not time order.
+        if ($out.FirstKey -eq '' -or [string]::CompareOrdinal($k, $out.FirstKey) -lt 0) { $out.FirstTs = [string]$p.Ts; $out.FirstKey = $k }
+        if ($out.LastKey -eq '' -or [string]::CompareOrdinal($k, $out.LastKey) -gt 0) { $out.LastTs = [string]$p.Ts; $out.LastKey = $k }
     }
+    return $out
+}
+
+function Compare-DockerLineSets {
+    <#
+    .SYNOPSIS
+        Multiset difference of two groups of stamped lines. A line's identity
+        is its stamp key AND its text (#1701). PURE.
+    .DESCRIPTION
+        The two doors of a docker log must be compared line for line before one
+        is said to agree with the other. A stamp alone is not a line: docker's
+        `--timestamps` prefix has nanosecond resolution on some drivers and
+        not on others, and two readings of one file can hold the same stamp
+        over a different text. Identity = ConvertTo-Rfc3339NanoKey(stamp) +
+        '|' + text, compared ORDINALLY; occurrence counts are kept, so a line
+        printed twice is two lines. Nothing leaves this function but counts
+        and instants.
+    #>
+    param(
+        $Left,
+        $Right
+    )
+    $out = @{ Same = 0; LeftOnly = 0; LeftOnlyFirstTs = ''; LeftOnlyLastTs = ''; RightOnly = 0; RightOnlyFirstTs = '' }
+    $counts = New-Object System.Collections.Hashtable ([System.StringComparer]::Ordinal)
+    $stampOf = New-Object System.Collections.Hashtable ([System.StringComparer]::Ordinal)
+    foreach ($l in @($Left)) {
+        if ([string]::IsNullOrWhiteSpace([string]$l)) { continue }
+        $p = ConvertFrom-DockerLogLine -Line ([string]$l)
+        $k = $null
+        try { $k = ConvertTo-Rfc3339NanoKey -Value ([string]$p.Ts) } catch { $k = $null }
+        if ($null -eq $p -or $null -eq $k) { continue }
+        $id = $k + '|' + [string]$p.Rest
+        $counts[$id] = [int]$counts[$id] + 1
+        if (-not $stampOf.ContainsKey($id)) { $stampOf[$id] = [string]$p.Ts }
+    }
+    foreach ($l in @($Right)) {
+        if ([string]::IsNullOrWhiteSpace([string]$l)) { continue }
+        $p = ConvertFrom-DockerLogLine -Line ([string]$l)
+        $k = $null
+        try { $k = ConvertTo-Rfc3339NanoKey -Value ([string]$p.Ts) } catch { $k = $null }
+        if ($null -eq $p -or $null -eq $k) { continue }
+        $id = $k + '|' + [string]$p.Rest
+        if ([int]$counts[$id] -gt 0) {
+            $counts[$id] = [int]$counts[$id] - 1
+            $out.Same = [int]$out.Same + 1
+            continue
+        }
+        $out.RightOnly = [int]$out.RightOnly + 1
+        if ($out.RightOnlyFirstTs -eq '') { $out.RightOnlyFirstTs = [string]$p.Ts }
+    }
+    # The keys begin each identity, so sorting the identities is sorting by
+    # time: the first and the last line only the LEFT group holds fall out of
+    # one sort.
+    $lacked = @()
+    foreach ($id in @($counts.Keys)) {
+        if ([int]$counts[$id] -gt 0) {
+            $out.LeftOnly = [int]$out.LeftOnly + [int]$counts[$id]
+            $lacked += , @($id, [string]$stampOf[$id])
+        }
+    }
+    if ($lacked.Count -gt 0) {
+        $sorted = @($lacked | Sort-Object -Property @{ Expression = { [string]$_[0] } })
+        $out.LeftOnlyFirstTs = [string]$sorted[0][1]
+        $out.LeftOnlyLastTs = [string]$sorted[$sorted.Count - 1][1]
+    }
+    return $out
+}
+
+function Test-DockerRungSpans {
+    <#
+    .SYNOPSIS
+        Does the newest-K set of one tail rung provably reach at-or-before
+        --since? (#1701, criterion ii). PURE.
+    .DESCRIPTION
+        A slice read `--tail K --since S --until U` is a COMPLETE read of the
+        window only when the newest-K set reaches back at-or-before S: a K-set
+        that starts inside the window says nothing about the part of the window
+        before its own oldest line. The oldest of the newest K lines (the
+        rung's depth probe) is the proof. One exception: a K-set whose oldest
+        line IS the retained log's first line holds the whole log, so nothing
+        lies before it - RetainedStartUtc is that first line ('' = not known).
+    #>
+    param(
+        $TailOldest,
+        [Parameter(Mandatory = $true)][string]$SinceUtc,
+        [string]$RetainedStartUtc = ''
+    )
+    $out = @{ Spans = $false; OldestTs = ''; Reason = 'the rung depth probe gave no line' }
+    $ok = $false
+    $oldest = ''
+    try { $ok = [bool]$TailOldest.Ok; $oldest = [string]$TailOldest.FirstTs } catch { $ok = $false }
+    if (-not $ok -or $oldest -eq '') { return $out }
+    $out.OldestTs = $oldest
+    $kO = ConvertTo-Rfc3339NanoKey -Value $oldest
+    $kS = ConvertTo-Rfc3339NanoKey -Value $SinceUtc
+    if ($null -eq $kO -or $null -eq $kS) { $out.Reason = 'the rung oldest line or --since does not parse'; return $out }
+    if ([string]::CompareOrdinal($kO, $kS) -le 0) {
+        $out.Spans = $true
+        $out.Reason = ('the newest-K set reaches back to {0}, at-or-before --since {1}' -f $oldest, $SinceUtc)
+        return $out
+    }
+    if ($RetainedStartUtc -ne '') {
+        $kR = ConvertTo-Rfc3339NanoKey -Value $RetainedStartUtc
+        if ($null -ne $kR -and [string]::CompareOrdinal($kO, $kR) -le 0) {
+            $out.Spans = $true
+            $out.Reason = ('the newest-K set reaches back to {0}, the first line of the retained log: it holds the whole log' -f $oldest)
+            return $out
+        }
+    }
+    $out.Reason = ('the newest-K set reaches back only to {0}, INSIDE the window: the part before it was not read by door 2' -f $oldest)
     return $out
 }
 
@@ -4428,11 +4540,17 @@ function Get-DockerTailReachStart {
         degenerate one (its depth is reported as degenerate, never used).
         The first silent rung ends the answer: what lies beyond it was not
         read, so the reach is what the last answering rung before it saw.
-        StartUtc = '' means the tail path's reach is NOT measured - never a
-        licence to call a slice quiet.
+        A REGRESSING rung is rejected the same way (#1701 review, 15/12): a
+        deeper rung whose oldest line is NEWER than the reach so far answers
+        from a smaller set (measured ai-01: the live file only above K about
+        370000). The reach only ever moves BACKWARD - it is the deepest
+        non-degenerate answer, the oldest timestamp, never a newer one - and
+        the rejected depth is reported in DegenerateDepths, never silently
+        dropped. StartUtc = '' means the tail path's reach is NOT measured -
+        never a licence to call a slice quiet.
     #>
     param($Rungs)
-    $out = @{ StartUtc = ''; Depth = 0; Count = 0; DegenerateDepths = @() }
+    $out = @{ StartUtc = ''; Depth = 0; Count = 0; DegenerateDepths = @(); RejectedDepth = 0 }
     # Depth order is what makes "the first silent rung ends the answer" mean
     # "nothing DEEPER than it was read": the collector hands the ladder rungs
     # and then the reach rungs, so the list itself is not in depth order.
@@ -4452,9 +4570,21 @@ function Get-DockerTailReachStart {
             $out.DegenerateDepths = @($out.DegenerateDepths) + @($d)
             break
         }
-        if ($null -eq (ConvertTo-Rfc3339NanoKey -Value $ts)) {
+        $k = ConvertTo-Rfc3339NanoKey -Value $ts
+        if ($null -eq $k) {
             $out.DegenerateDepths = @($out.DegenerateDepths) + @($d)
             break
+        }
+        if ($out.StartUtc -ne '') {
+            $kPrev = ConvertTo-Rfc3339NanoKey -Value $out.StartUtc
+            if ([string]::CompareOrdinal($k, $kPrev) -gt 0) {
+                # A deeper rung that reaches LESS far back is a degenerate
+                # answer: it is reported, the reach keeps the OLDER stamp,
+                # and nothing deeper than it is trusted.
+                $out.DegenerateDepths = @($out.DegenerateDepths) + @($d)
+                $out.RejectedDepth = $d
+                break
+            }
         }
         $out.StartUtc = $ts
         $out.Depth = $d
@@ -4463,12 +4593,11 @@ function Get-DockerTailReachStart {
     return $out
 }
 
-function Test-DockerWindowClosedByTail {
+function Test-DockerWindowTailSpan {
     <#
     .SYNOPSIS
-        Close a NON-EMPTY window through door 2: a cross-read that reaches
-        the window's own last line and holds nothing else (#1701,
-        criterion vi). PURE.
+        Close a NON-EMPTY window through door 2: the newest-K set SPANS the
+        window and its slice read holds exactly the window's lines (#1701). PURE.
     .DESCRIPTION
         A non-empty `--since` window used to be `coherent` as soon as it held
         a line at-or-after --since. On a holed log that certifies a false
@@ -4476,99 +4605,119 @@ function Test-DockerWindowClosedByTail {
         held 33 lines all at-or-before the hole, the raw file holds 60 - the
         27 after-hole lines include the 4 `[Failover]` lines of the new
         life's start banner, and the tick advanced the watermark over them.
-        `docker logs --tail K --until U --since <last>` answers from the
-        other door: the newest K lines, filtered to the window's tail.
-          - it holds a stamped line whose stamp is NOT among the window's
-            stamps: door 1 missed lines that exist -> 'doors-disagree';
-          - it holds the window's own last line and nothing else -> the
-            window's tail is complete -> 'closed';
-          - it answers nothing, or does not reach back to the last line ->
-            'untested'; the caller tries a deeper rung or a depth probe that
-            reaches at-or-before the last line (the K-set spans the hole:
-            measured at K = 100 on po-2024, 73 pre-hole + 27 after-hole).
-        A cross-read line is NEW by STAMP KEY, not by text: a container may
-        print the same text twice. The returned NewLines is a count and
-        FirstNewTs an instant - no line's text leaves this function.
+        `docker logs --tail K --since S --until U` answers from the other
+        door: the newest K lines of the log, filtered to the window. That
+        read is a COMPLETE read of the window only when the newest-K set
+        reaches back at-or-before S (Test-DockerRungSpans) - a read that
+        starts at the window's end proves nothing about what lies before its
+        own first line (review 15/12, blocking item 1). The two reads are
+        compared line for line, by stamp AND text with occurrence counts
+        (Compare-DockerLineSets):
+          - door 2 holds a window line door 1 lacks -> 'doors-disagree', the
+            time filter stopped before it;
+          - door 1 holds a line INSIDE the newest-K set that door 2 lacks
+            (at-or-after the set's own oldest line) -> 'doors-disagree', the
+            tail path missed a line that exists;
+          - door 1 holds only lines OLDER than the newest-K set -> 'untested'
+            with Spans = $false: consistent so far, a deeper rung decides;
+          - both hold the same lines but the set does not span -> 'untested'
+            with Spans = $false: the part of the window before the set's
+            oldest line was not read by door 2;
+          - both hold the same lines and the set spans -> 'closed'.
+        What leaves this function: counts and instants, never a line's text.
     #>
     param(
         $WindowLines,
-        [Parameter(Mandatory = $true)][bool]$CrossOk,
-        $CrossLines,
+        [Parameter(Mandatory = $true)][bool]$SliceOk,
+        $SliceLines,
         $TailOldest = $null,
-        [string]$LastKey = ''
+        [Parameter(Mandatory = $true)][string]$SinceUtc,
+        [string]$RetainedStartUtc = ''
     )
-    if ($LastKey -eq '') { return @{ Verdict = 'untested'; Reason = 'no window last line given'; NewLines = 0; FirstNewTs = '' } }
-    if (-not $CrossOk) { return @{ Verdict = 'untested'; Reason = 'cross-read failed (not exited or non-zero)'; NewLines = 0; FirstNewTs = '' } }
-    $known = @{}
-    foreach ($l in @($WindowLines)) {
-        if ([string]::IsNullOrWhiteSpace([string]$l)) { continue }
-        $p = ConvertFrom-DockerLogLine -Line ([string]$l)
-        if ($null -eq $p) { continue }
-        $k = ConvertTo-Rfc3339NanoKey -Value ([string]$p.Ts)
-        if ($null -ne $k) { $known[$k] = $true }
-    }
-    $new = 0
-    $firstNew = ''
-    $holdsLast = $false
-    foreach ($l in @($CrossLines)) {
-        if ([string]::IsNullOrWhiteSpace([string]$l)) { continue }
-        $p = ConvertFrom-DockerLogLine -Line ([string]$l)
-        if ($null -eq $p) { continue }
-        $k = ConvertTo-Rfc3339NanoKey -Value ([string]$p.Ts)
-        if ($null -eq $k) { continue }
-        if ($k -eq $LastKey) { $holdsLast = $true; continue }
-        if (-not $known.ContainsKey($k)) {
-            $new++
-            if ($firstNew -eq '') { $firstNew = [string]$p.Ts }
-        }
-    }
-    if ($new -gt 0) {
-        return @{ Verdict = 'doors-disagree'; Reason = ('the tail cross-read holds {0} line(s) the --since window lacks, first at {1} - the time filter missed lines that exist' -f $new, $firstNew); NewLines = $new; FirstNewTs = $firstNew }
-    }
-    if ($holdsLast) {
-        return @{ Verdict = 'closed'; Reason = 'the tail cross-read reaches the window own last line and holds no line the window lacks'; NewLines = 0; FirstNewTs = '' }
-    }
+    $out = @{ Verdict = 'untested'; Reason = ''; Spans = $false; Same = 0; Lacked = 0; New = 0; Door1StopUtc = ''; Door2StartUtc = '' }
+    if (-not $SliceOk) { $out.Reason = 'the tail slice read did not complete (not exited or non-zero)'; return $out }
+    $diff = Compare-DockerLineSets -Left $WindowLines -Right $SliceLines
+    $out.Same = [int]$diff.Same
+    $out.Lacked = [int]$diff.LeftOnly
+    $out.New = [int]$diff.RightOnly
+    $extent = Get-DockerLinesExtent -Lines $WindowLines
+    $out.Door1StopUtc = [string]$extent.LastTs
+    $oldest = ''
+    $kOldest = $null
     if ($null -ne $TailOldest) {
-        $ok = $false
-        $oldest = ''
-        try { $ok = [bool]$TailOldest.Ok; $oldest = [string]$TailOldest.FirstTs } catch { $ok = $false }
-        $kOldest = $null
-        if ($oldest -ne '') { $kOldest = ConvertTo-Rfc3339NanoKey -Value $oldest }
-        if ($ok -and $null -ne $kOldest -and [string]::CompareOrdinal($kOldest, $LastKey) -le 0) {
-            return @{ Verdict = 'closed'; Reason = ('the newest-K set reaches back to {0}, at-or-before the window own last line, and holds no line the window lacks' -f $oldest); NewLines = 0; FirstNewTs = '' }
-        }
+        try {
+            if ([bool]$TailOldest.Ok) { $oldest = [string]$TailOldest.FirstTs }
+        } catch { $oldest = '' }
     }
-    return @{ Verdict = 'untested'; Reason = 'the cross-read does not reach back to the window own last line - a deeper rung decides'; NewLines = 0; FirstNewTs = '' }
+    if ($oldest -ne '') { $kOldest = ConvertTo-Rfc3339NanoKey -Value $oldest }
+    $out.Door2StartUtc = $oldest
+    if ($out.New -gt 0) {
+        $out.Verdict = 'doors-disagree'
+        $out.Reason = ('the tail slice read holds {0} line(s) inside the window that the --since read lacks, first at {1} - the time filter stopped at {2} while the tail path reaches back to {3}: the range between the two reaches was not read' -f $out.New, $diff.RightOnlyFirstTs, $out.Door1StopUtc, $oldest)
+        return $out
+    }
+    if ($out.Lacked -gt 0) {
+        if ($null -eq $kOldest) { $out.Reason = ('the --since window holds {0} line(s) the tail slice read lacks and the rung depth probe gave no line - not measured' -f $out.Lacked); return $out }
+        $kLackLast = ConvertTo-Rfc3339NanoKey -Value ([string]$diff.LeftOnlyLastTs)
+        if ($null -ne $kLackLast -and [string]::CompareOrdinal($kLackLast, $kOldest) -ge 0) {
+            $out.Verdict = 'doors-disagree'
+            $out.Reason = ('the --since window holds {0} line(s) inside the newest-K set that the tail slice read lacks, last at {1} (the newest-K set reaches back to {2}, the time filter reaches {3}) - the tail path missed lines that exist' -f $out.Lacked, $diff.LeftOnlyLastTs, $oldest, $out.Door1StopUtc)
+            return $out
+        }
+        $out.Reason = ('the --since window holds {0} line(s) the tail slice read lacks, all OLDER than the newest-K set own oldest line {1} - consistent so far, a deeper rung decides' -f $out.Lacked, $oldest)
+        return $out
+    }
+    $span = Test-DockerRungSpans -TailOldest $TailOldest -SinceUtc $SinceUtc -RetainedStartUtc $RetainedStartUtc
+    $out.Spans = [bool]$span.Spans
+    $out.Door2StartUtc = [string]$span.OldestTs
+    if (-not $span.Spans) {
+        $out.Reason = ('the tail slice read holds exactly the {0} window line(s), but {1}' -f $out.Same, $span.Reason)
+        return $out
+    }
+    $out.Verdict = 'closed'
+    $out.Reason = ('closed by the tail span read: {0}, and its slice read of the window holds exactly the {1} line(s) of the --since read' -f $span.Reason, $out.Same)
+    return $out
 }
 
 function Test-DockerBootContradiction {
     <#
     .SYNOPSIS
         A life change inside the window with no `[Failover]` line at-or-after
-        the new life's start is a contradiction (#1701, criterion vii). PURE.
+        the new life's start, in ANY reading, is a contradiction (#1701,
+        criterion vii). PURE.
     .DESCRIPTION
         The proxy prints its `[Failover] configured=... auto=...` banner at
         every process start. A window that spans a container/instance change
-        and holds no such line at-or-after the start did not read the new
-        life's beginning: either the read stopped before it (a hole), or the
-        read never reached it. Neither is a silence. Measured po-2024, tick
-        2026-12-14T22:31:53.746Z: InstanceChanged = True, StartedAtUtc =
-        2026-12-14T22:24:27Z inside the window, FailoverLines = 0, verdict
-        `coherent`.
-        This is a CONTRADICTION, not a proof of a hole: a seat whose proxy
-        never prints the marker trips it on every in-window restart, and the
-        caller must still close such a window when door 2 proves the read
-        (Test-DockerWindowClosedByTail, or a covered tail-slice rung). Only
-        the closures that rest on door 1 alone are forbidden by it.
+        and in which no reading holds such a line at-or-after the start did
+        not read the new life's beginning: either the read stopped before it
+        (a hole), or the read never reached it. Neither is a silence.
+        Measured po-2024, tick 2026-12-14T22:31:53.746Z: InstanceChanged =
+        True, StartedAtUtc = 2026-12-14T22:24:27Z inside the window,
+        FailoverLines = 0, verdict `coherent`.
+        WindowLines is door 1's read; OtherLines carries door 2's readings
+        (an array of line arrays). A `[Failover]` line at-or-after the start
+        in ANY of them clears the contradiction; the reason of a confirmed
+        one names every reading that was searched, each with its line count,
+        so the record says which reading was judged (review 15/12, bot item).
+        ReachStartUtc (door 2's reach start, from rungs that answered) and
+        Door2WholeLog (door 2 read the whole retained log) tell when the new
+        life's lines WERE read: the contradiction then dissolves - the start
+        printed no banner. This is a CONTRADICTION, not a proof of a hole:
+        only the closures that rest on door 1 alone are forbidden by it; the
+        caller still closes a window door 2 proves (Test-DockerWindowTailSpan,
+        a spanning tail-slice rung).
     #>
     param(
         [Parameter(Mandatory = $true)][bool]$InstanceChanged,
         [string]$StartedAtUtc = '',
         [string]$SinceUtc = '',
         [string]$UntilUtc = '',
-        $WindowLines
+        $WindowLines,
+        $OtherLines = @(),
+        [string]$ReachStartUtc = '',
+        [bool]$Door2WholeLog = $false
     )
-    $no = @{ Contradiction = $false; Reason = '' }
+    $no = @{ Contradiction = $false; Reason = ''; Readings = 0 }
     if (-not $InstanceChanged) { return $no }
     $kStart = ConvertTo-Rfc3339NanoKey -Value $StartedAtUtc
     $kSince = ConvertTo-Rfc3339NanoKey -Value $SinceUtc
@@ -4576,49 +4725,187 @@ function Test-DockerBootContradiction {
     if ($null -eq $kStart -or $null -eq $kSince -or $null -eq $kUntil) { return $no }
     if ([string]::CompareOrdinal($kStart, $kSince) -lt 0) { return $no }
     if ([string]::CompareOrdinal($kStart, $kUntil) -ge 0) { return $no }
-    foreach ($l in @($WindowLines)) {
+    $groups = @(@{ Name = 'the --since window (door 1)'; Lines = @($WindowLines) })
+    $i = 0
+    foreach ($g in @($OtherLines)) {
+        if ($null -eq $g) { continue }
+        $i++
+        $groups += @{ Name = ('door 2 reading {0}' -f $i); Lines = @($g) }
+    }
+    $searched = @()
+    foreach ($g in $groups) {
+        $lines = @()
+        try { $lines = @($g.Lines) } catch { $lines = @() }
+        $stamped = 0
+        foreach ($l in $lines) {
+            if ([string]::IsNullOrWhiteSpace([string]$l)) { continue }
+            $p = ConvertFrom-DockerLogLine -Line ([string]$l)
+            if ($null -eq $p) { continue }
+            $k = ConvertTo-Rfc3339NanoKey -Value ([string]$p.Ts)
+            if ($null -eq $k) { continue }
+            $stamped++
+            if (([string]$p.Rest).IndexOf('[Failover]') -lt 0) { continue }
+            if ([string]::CompareOrdinal($k, $kStart) -ge 0) { return $no }
+        }
+        $searched += ('{0}: {1} line(s)' -f $g.Name, $stamped)
+    }
+    # No reading holds the banner. That is a contradiction only while the
+    # new life's own lines were NOT read: a door-2 reach start at-or-before
+    # the change means its newest-K set holds every line from before the
+    # start to the newest, and a whole-retained-log read holds all there is.
+    # In both, a start that printed no [Failover] line is a fact of that
+    # proxy (`[Failover] configured=` is printed only when a cascade, an arm
+    # or a wall exists: packages/cli/src/fork/failover.ts, initFailover), not
+    # a hole - without this the contradiction would hold such a seat's
+    # watermark for good.
+    if ($Door2WholeLog) {
+        return @{ Contradiction = $false; Readings = $groups.Count; Reason = ('no contradiction: door 2 read the whole retained log and holds no [Failover] line at-or-after the new life start {0} ({1}) - that start printed none' -f $StartedAtUtc, ($searched -join '; ')) }
+    }
+    if ($ReachStartUtc -ne '') {
+        $kReach = ConvertTo-Rfc3339NanoKey -Value $ReachStartUtc
+        if ($null -ne $kReach -and [string]::CompareOrdinal($kReach, $kStart) -le 0) {
+            return @{ Contradiction = $false; Readings = $groups.Count; Reason = ('no contradiction: door 2 reaches back to {0}, at-or-before the new life start {1}, and holds no [Failover] line at-or-after it ({2}) - that start printed none' -f $ReachStartUtc, $StartedAtUtc, ($searched -join '; ')) }
+        }
+    }
+    return @{ Contradiction = $true; Readings = $groups.Count; Reason = ('the instance changed inside the window (new life started {0}, within [--since {1}, --until {2})) and no reading holds a [Failover] line at-or-after that start ({3}) - the new life beginning was not read' -f $StartedAtUtc, $SinceUtc, $UntilUtc, ($searched -join '; ')) }
+}
+
+function Get-DockerSpanBracket {
+    <#
+    .SYNOPSIS
+        Where ONE forward read of door 1 brackets the window (#1701, criterion
+        ii). PURE.
+    .DESCRIPTION
+        Criterion ii: a silence is concluded only by a read path that provably
+        reaches BOTH sides of the slice. For door 1 that is ONE forward read
+        (no tail filter) holding a line at-or-before --since (Before) and its
+        next line at-or-after --until (After). SpanLines is that whole read;
+        the function names its bracketing lines and compares the part of it
+        that falls inside the window with the window's own lines
+        (Compare-DockerLineSets: stamp AND text, occurrence counts) - two
+        door-1 reads that disagree mean the log moved under the collector,
+        which is NOT a silence.
+        Last is the read's newest line. NewestAgrees says whether door 1's
+        Last and door 2's newest line (given as stamp + text) are the same
+        line: that, and only that, is "both doors reached the end of the
+        log". Instants and counts only; no text leaves this function.
+    #>
+    param(
+        $WindowLines,
+        $SpanLines,
+        [Parameter(Mandatory = $true)][string]$SinceUtc,
+        [Parameter(Mandatory = $true)][string]$UntilUtc,
+        [string]$TailNewestTs = '',
+        [string]$TailNewestText = ''
+    )
+    $out = @{ SpanLines = 0; HasBefore = $false; BeforeUtc = ''; BeforeKey = ''; HasAfter = $false; AfterUtc = ''; AfterKey = ''; StopUtc = ''; StopKey = ''; LastUtc = ''; LastKey = ''; LastText = ''; NewestAgrees = $false; WindowSame = 0; WindowLacked = 0; WindowNew = 0 }
+    $kSince = ConvertTo-Rfc3339NanoKey -Value $SinceUtc
+    $kUntil = ConvertTo-Rfc3339NanoKey -Value $UntilUtc
+    if ($null -eq $kSince -or $null -eq $kUntil) { return $out }
+    $lastKey = ''
+    $beforeKey = ''
+    $afterKey = ''
+    $stopKey = ''
+    $inside = @()
+    foreach ($l in @($SpanLines)) {
         if ([string]::IsNullOrWhiteSpace([string]$l)) { continue }
         $p = ConvertFrom-DockerLogLine -Line ([string]$l)
         if ($null -eq $p) { continue }
-        if (([string]$p.Rest).IndexOf('[Failover]') -lt 0) { continue }
         $k = ConvertTo-Rfc3339NanoKey -Value ([string]$p.Ts)
-        if ($null -ne $k -and [string]::CompareOrdinal($k, $kStart) -ge 0) { return $no }
+        if ($null -eq $k) { continue }
+        $out.SpanLines = [int]$out.SpanLines + 1
+        $rest = [string]$p.Rest
+        if ($out.LastKey -eq '' -or [string]::CompareOrdinal($k, $out.LastKey) -gt 0) {
+            $out.LastKey = $k; $out.LastUtc = [string]$p.Ts; $out.LastText = $rest
+        }
+        # Stop = door 1's newest line BEFORE the close: where the time filter
+        # had got to when the window ended (T1 of a disagreement).
+        if ($stopKey -eq '' -or [string]::CompareOrdinal($k, $stopKey) -gt 0) {
+            if ([string]::CompareOrdinal($k, $kUntil) -lt 0) { $stopKey = $k; $out.StopKey = $k; $out.StopUtc = [string]$p.Ts }
+        }
+        if ([string]::CompareOrdinal($k, $kSince) -le 0) {
+            if ($beforeKey -eq '' -or [string]::CompareOrdinal($k, $beforeKey) -gt 0) {
+                $beforeKey = $k; $out.BeforeKey = $k; $out.BeforeUtc = [string]$p.Ts
+            }
+        }
+        elseif ([string]::CompareOrdinal($k, $kUntil) -ge 0) {
+            if ($afterKey -eq '' -or [string]::CompareOrdinal($k, $afterKey) -lt 0) {
+                $afterKey = $k; $out.AfterKey = $k; $out.AfterUtc = [string]$p.Ts
+            }
+        }
+        else { $inside += , ([string]$l) }
     }
-    return @{ Contradiction = $true; Reason = ('the instance changed inside the window (new life started {0}, within [--since {1}, --until {2})) and the window holds no [Failover] line at-or-after that start - the new life beginning was not read' -f $StartedAtUtc, $SinceUtc, $UntilUtc) }
+    $out.HasBefore = ($beforeKey -ne '')
+    $out.HasAfter = ($afterKey -ne '')
+    if ($out.LastKey -ne '' -and $TailNewestTs -ne '') {
+        $kN = ConvertTo-Rfc3339NanoKey -Value $TailNewestTs
+        $out.NewestAgrees = ($null -ne $kN -and $kN -eq $out.LastKey -and $TailNewestText -eq $out.LastText)
+    }
+    $diff = Compare-DockerLineSets -Left $WindowLines -Right $inside
+    $out.WindowSame = [int]$diff.Same
+    $out.WindowLacked = [int]$diff.LeftOnly
+    $out.WindowNew = [int]$diff.RightOnly
+    return $out
 }
 
-function Test-DockerGapAdjudication {
+function Test-DockerForwardSpan {
     <#
     .SYNOPSIS
-        The last word on a window no tail rung covered: name the hole, or
-        prove the silence - never `deeper than the ladder` (#1701, criteria
-        i and ii). PURE.
+        The last word on a window no tail rung spanned: door 1's ONE spanning
+        read, cross-checked by door 2 - or NOT MEASURED naming the two
+        reaches (#1701, criteria i and ii). PURE.
     .DESCRIPTION
         Door 1 (`--since S --until U`, forward) serves a PREFIX of each file
         and continues with the next one: on a damaged log it stops at the
         hole and shows nothing between its last line before it (T1) and its
-        first line after it, which lies at-or-after the close (q). A quiet
-        slice and a hole therefore read the same on door 1 alone - the shape
-        behind 323 NOT MEASURED ticks on ai-01 and the false "quiet slice"
-        labels on po-2024. Door 2 (tail) reads that range, so the tail
-        path's reach start (T2) is the test:
+        first line after it. A quiet slice and a hole therefore read the same
+        on the window read alone - the shape behind 323 NOT MEASURED ticks on
+        ai-01 and the false "quiet slice" labels on po-2024.
 
-          - q = '' (door 1 holds NO line at-or-after the close) while door 2
-            holds a newest line: the doors disagree;
-          - T2 strictly BEFORE q: the tail path reaches back INTO the range
-            the time filter skipped -> 'doors-disagree', naming T1 and T2;
-          - T2 at-or-after q: no read holds any line between the two sides
-            of the window, so the forward read's bracket is accepted ->
-            'coherent-silent' for an empty window, 'coherent' otherwise;
-          - T2 = '' (no rung answered): the tail path's reach is not
-            measured -> 'untested'. Refusal is the default;
-          - the forward probes did not complete: 'untested';
-          - an in-window life change without its banner (criterion vii)
-            forbids a door-1 closure -> 'boot-unread'.
-
+        A closure rests on a read that SPANS the window, never on a read that
+        starts at its end:
+          1. an in-window life change without its banner in any reading
+             (criterion vii) forbids a door-1 closure -> 'boot-unread';
+          2. door 1's forward read (SpanLines, no tail filter) did not
+             complete -> 'untested'. Refusal is the default;
+          3. door 2 held no newest line -> 'untested';
+          4. door 2 holds a line INSIDE the window that door 1 lacks ->
+             'doors-disagree' (every door-2 reading of the window is given in
+             Door2Lines);
+          5. Get-DockerSpanBracket: the forward read and the window read must
+             hold the same window lines, else the log moved -> 'untested';
+          6. the forward read holds NO line at-or-after --until:
+             - door 2's newest line is at-or-after --until: it is compared
+               only where door 1 was read - a newest line at-or-after the
+               forward read's own upper bound (SpanUntilUtc, '' = unbounded)
+               was never asked for -> 'untested'; inside it -> 'doors-disagree'
+               (door 1 stopped before the end of the log);
+             - both doors end before --until and name the SAME last line
+               (stamp AND text), and the forward read holds a line at-or-before
+               --since (or the retained log starts inside the window) -> the
+               log ends inside the window: 'closed-by-end-of-log' (blocking
+               item 2: never again by the window's last stamp alone);
+             - otherwise -> 'doors-disagree' (the doors do not agree on the
+               log's last line);
+          7. the forward read holds its first line at-or-after --until (Y)
+             and a line at-or-before --since (X, or the retained log starts
+             inside the window): ONE read reaches both sides of the slice;
+             - door 2's reach start T2 is unknown -> 'untested';
+             - T2 at-or-after Y: no door-2 read reaches inside the bracket
+               [X, Y) -> 'closed-by-forward-read';
+             - T2 before Y: door 2 reaches INTO the bracket, so its own
+               reading of the bracket (BracketLines, a cross-read
+               `--tail <ReachDepth> --since X --until Y`) must hold no line
+               door 1 lacks there; if door 2's set spans the whole bracket
+               (T2 at-or-before X) it must also hold every line door 1 holds
+               in it -> else 'doors-disagree', naming T1 and T2. A cross-read
+               that did not complete -> 'untested'. Symmetrically, a cross-read
+               that LACKS a line the forward read holds at-or-after T2 (the part
+               of the bracket the newest-K set covers) -> 'doors-disagree': the
+               tail path missed lines that exist.
         RESIDUAL RISK, stated rather than hidden: a hole whose after-hole
         lines are all OLDER than door 2's deepest answering depth is
-        invisible to both doors, and rule 6 would then accept the bracket.
+        invisible to both doors, and rule 7 would then accept the bracket.
         This design refuses every shape that was measured; it does not claim
         to detect a hole neither door can reach.
     #>
@@ -4627,46 +4914,187 @@ function Test-DockerGapAdjudication {
         [Parameter(Mandatory = $true)][string]$SinceUtc,
         [Parameter(Mandatory = $true)][string]$UntilUtc,
         [string]$TailNewestTs = '',
+        [string]$TailNewestText = '',
         [string]$ReachStartUtc = '',
-        [Parameter(Mandatory = $true)][bool]$ForwardProbesOk,
-        [string]$Door1FirstAfterUtc = '',
-        [string]$Door1StopUtc = '',
+        [int]$ReachDepth = 0,
+        $Door2Lines = @(),
+        [bool]$SpanOk = $false,
+        $SpanLines = @(),
+        [bool]$BracketOk = $false,
+        $BracketLines = @(),
+        [string]$RetainedStartUtc = '',
         [bool]$BootContradiction = $false,
-        [string]$StartedAtUtc = ''
+        [string]$StartedAtUtc = '',
+        [string]$Door1StopUtc = '',
+        # The --until of the LAST forward read the collector made ('' = not
+        # known, read treated as unbounded above).
+        [string]$SpanUntilUtc = ''
     )
-    $extent = Get-DockerLinesExtent -Lines $WindowLines
-    $nonEmpty = ([int]$extent.Count -gt 0)
-    $kUntil = ConvertTo-Rfc3339NanoKey -Value $UntilUtc
-    $kQ = $null
-    if ($Door1FirstAfterUtc -ne '') { $kQ = ConvertTo-Rfc3339NanoKey -Value $Door1FirstAfterUtc }
-    $kT2 = $null
-    if ($ReachStartUtc -ne '') { $kT2 = ConvertTo-Rfc3339NanoKey -Value $ReachStartUtc }
     $t1 = $Door1StopUtc
     if ($t1 -eq '') { $t1 = '(not read)' }
     $t2 = $ReachStartUtc
     if ($t2 -eq '') { $t2 = '(not measured)' }
+    $no = @{ Verdict = 'untested'; Reason = ''; Closure = ''; Door1StopUtc = $Door1StopUtc; Door2StartUtc = $ReachStartUtc }
+    $extent = Get-DockerLinesExtent -Lines $WindowLines
+    $nonEmpty = ([int]$extent.Count -gt 0)
+    $kSince = ConvertTo-Rfc3339NanoKey -Value $SinceUtc
+    $kUntil = ConvertTo-Rfc3339NanoKey -Value $UntilUtc
+    $kNewest = $null
+    if ($TailNewestTs -ne '') { $kNewest = ConvertTo-Rfc3339NanoKey -Value $TailNewestTs }
+    $kRetained = $null
+    if ($RetainedStartUtc -ne '') { $kRetained = ConvertTo-Rfc3339NanoKey -Value $RetainedStartUtc }
+    # The retained log starts inside the window: door 1's first line then IS
+    # its side of the slice, and nothing lies before it.
+    $retainedInside = ($null -ne $kRetained -and [string]::CompareOrdinal($kRetained, $kSince) -ge 0 -and [string]::CompareOrdinal($kRetained, $kUntil) -lt 0)
 
     if ($BootContradiction) {
-        return @{ Verdict = 'boot-unread'; Reason = ('the instance changed inside the window (started {0}) and no [Failover] line at-or-after that start was read; the closure would rest on the time filter alone (door 1 stop {1}, door 2 reach start {2})' -f $StartedAtUtc, $t1, $t2); Closure = ''; Door1StopUtc = $Door1StopUtc; Door2StartUtc = $ReachStartUtc }
+        $no.Verdict = 'boot-unread'
+        $no.Reason = ('the instance changed inside the window (started {0}) and no reading holds a [Failover] line at-or-after that start; the closure would rest on the time filter alone (door 1 stop {1}, door 2 reach start {2})' -f $StartedAtUtc, $t1, $t2)
+        return $no
     }
-    if (-not $ForwardProbesOk) {
-        return @{ Verdict = 'untested'; Reason = 'the forward probes of the range after --until did not complete (budget or bound) - not measured'; Closure = ''; Door1StopUtc = $Door1StopUtc; Door2StartUtc = $ReachStartUtc }
+    if (-not $SpanOk) {
+        $no.Reason = 'the forward read of the bracket did not complete (budget or bound) - not measured'
+        return $no
     }
-    if ($TailNewestTs -eq '') {
-        return @{ Verdict = 'untested'; Reason = 'door 2 held no newest line (tail probe refused or unparseable): its reach is not measured - not measured'; Closure = ''; Door1StopUtc = $Door1StopUtc; Door2StartUtc = $ReachStartUtc }
+    if ($TailNewestTs -eq '' -or $null -eq $kNewest) {
+        $no.Reason = 'door 2 held no newest line (tail probe refused or unparseable): its reach is not measured - not measured'
+        return $no
     }
-    if ($Door1FirstAfterUtc -eq '' -or $null -eq $kQ) {
-        return @{ Verdict = 'doors-disagree'; Reason = ('door 1 holds NO line at-or-after --until {0} while door 2 newest line is {1}: the time filter stopped at {2} and the tail path reaches back to {3} - the gap between the two reaches was not read' -f $UntilUtc, $TailNewestTs, $t1, $t2); Closure = ''; Door1StopUtc = $Door1StopUtc; Door2StartUtc = $ReachStartUtc }
+    $i = 0
+    foreach ($g in @($Door2Lines)) {
+        if ($null -eq $g) { continue }
+        $i++
+        $d2 = Compare-DockerLineSets -Left $WindowLines -Right $g
+        if ([int]$d2.RightOnly -gt 0) {
+            $no.Verdict = 'doors-disagree'
+            $no.Reason = ('door 2 reading {0} holds {1} line(s) inside the window that the --since read lacks, first at {2} - the time filter stopped at {3} while the tail path reaches back to {4}: the range between the two reaches was not read' -f $i, $d2.RightOnly, $d2.RightOnlyFirstTs, $t1, $t2)
+            return $no
+        }
     }
+    $br = Get-DockerSpanBracket -WindowLines $WindowLines -SpanLines $SpanLines -SinceUtc $SinceUtc -UntilUtc $UntilUtc -TailNewestTs $TailNewestTs -TailNewestText $TailNewestText
+    if ([int]$br.WindowLacked -gt 0 -or [int]$br.WindowNew -gt 0) {
+        $no.Reason = ('the forward read and the --since window read do not hold the same window lines ({0} same, {1} lacked, {2} new): the log moved under the collector - not measured' -f $br.WindowSame, $br.WindowLacked, $br.WindowNew)
+        return $no
+    }
+    if (-not $br.HasAfter) {
+        if ([string]::CompareOrdinal($kNewest, $kUntil) -ge 0) {
+            $kSpanUntil = $null
+            if ($SpanUntilUtc -ne '') { $kSpanUntil = ConvertTo-Rfc3339NanoKey -Value $SpanUntilUtc }
+            if ($null -ne $kSpanUntil -and [string]::CompareOrdinal($kNewest, $kSpanUntil) -ge 0) {
+                # Door 2's newest line lies BEYOND what door 1 read: the two
+                # reaches were not compared on the same range. Not a
+                # disagreement - not measured.
+                $no.Reason = ('door 2 newest line {0} lies at-or-after the forward read own upper bound {1}: door 1 was not read up to it, so the two reaches were not compared - not measured' -f $TailNewestTs, $SpanUntilUtc)
+                return $no
+            }
+            $no.Verdict = 'doors-disagree'
+            $no.Reason = ('door 1 holds NO line at-or-after --until {0} (its forward read ends at {1}, the time filter stopped at {2}) while door 2 newest line is {3}: the range between the two reaches was not read' -f $UntilUtc, $br.LastUtc, $t1, $TailNewestTs)
+            return $no
+        }
+        if (-not ($br.HasBefore -or $retainedInside)) {
+            $no.Reason = ('both doors end before --until {0} but the forward read holds no line at-or-before --since {1} and the retained log start is not known to lie inside the window - not measured' -f $UntilUtc, $SinceUtc)
+            return $no
+        }
+        if (-not $br.NewestAgrees) {
+            $no.Verdict = 'doors-disagree'
+            $no.Reason = ('both doors end before --until {0} but not on the same line: door 1 newest is {1}, door 2 newest is {2} - the range between the two reaches was not read' -f $UntilUtc, $br.LastUtc, $TailNewestTs)
+            return $no
+        }
+        $no.Verdict = 'coherent-silent'
+        if ($nonEmpty) { $no.Verdict = 'coherent' }
+        $no.Closure = 'closed-by-end-of-log'
+        $no.Reason = ('closed by the end of the log: door 1 forward read and door 2 newest line are the same line ({0}), it lies inside [--since {1}, --until {2}), and no reading holds a line after it' -f $br.LastUtc, $SinceUtc, $UntilUtc)
+        return $no
+    }
+    # The forward read holds a line at-or-after --until.
+    $leftUtc = $br.BeforeUtc
+    $leftKey = $br.BeforeKey
+    $leftName = 'its line at-or-before --since'
+    if (-not $br.HasBefore) {
+        if (-not $retainedInside) {
+            $no.Reason = ('the forward read holds a line at-or-after --until ({0}) but NO line at-or-before --since {1}, and the retained log start is not known to lie inside the window: one read does not reach both sides of the slice - not measured' -f $br.AfterUtc, $SinceUtc)
+            return $no
+        }
+        $leftUtc = $RetainedStartUtc
+        $leftKey = $kRetained
+        $leftName = 'the first line of the retained log'
+    }
+    $kT2 = $null
+    if ($ReachStartUtc -ne '') { $kT2 = ConvertTo-Rfc3339NanoKey -Value $ReachStartUtc }
     if ($null -eq $kT2) {
-        return @{ Verdict = 'untested'; Reason = 'no tail rung answered: the tail path reach is not measured, so the forward read alone cannot close this window'; Closure = ''; Door1StopUtc = $Door1StopUtc; Door2StartUtc = $ReachStartUtc }
+        $no.Reason = ('no tail rung answered: the tail path reach is not measured, so the forward read alone cannot close this window (its bracket is [{0}, {1}))' -f $leftUtc, $br.AfterUtc)
+        return $no
     }
-    if ([string]::CompareOrdinal($kT2, $kQ) -lt 0) {
-        return @{ Verdict = 'doors-disagree'; Reason = ('the time filter stopped at {0} and resumes at {1}, while the tail path reaches back to {2}, INSIDE the range the filter skipped: the region [{0}, {1}) was not read' -f $t1, $Door1FirstAfterUtc, $ReachStartUtc); Closure = ''; Door1StopUtc = $Door1StopUtc; Door2StartUtc = $ReachStartUtc }
+    $ok = @{ Verdict = 'coherent-silent'; Closure = 'closed-by-forward-read'; Door1StopUtc = $Door1StopUtc; Door2StartUtc = $ReachStartUtc }
+    if ($nonEmpty) { $ok.Verdict = 'coherent' }
+    $ok.Reason = ('closed by the forward read: ONE read holds {0} {1} and its next line at-or-after --until {2}, at {3}; the tail path reaches back only to {4} - no door-2 read reaches inside that bracket' -f $leftName, $leftUtc, $UntilUtc, $br.AfterUtc, $ReachStartUtc)
+    if ([string]::CompareOrdinal($kT2, $br.AfterKey) -ge 0) { return $ok }
+    # Door 2 reaches INTO the bracket: its own reading of the bracket decides.
+    if ($ReachDepth -le 0) {
+        $no.Reason = ('the tail path reaches back to {0}, inside the bracket [{1}, {2}) of the forward read, but no rung depth is known to cross-read it - not measured' -f $ReachStartUtc, $leftUtc, $br.AfterUtc)
+        return $no
     }
-    $verdict = 'coherent-silent'
-    if ($nonEmpty) { $verdict = 'coherent' }
-    return @{ Verdict = $verdict; Reason = ('closed by the forward read: its first line at-or-after --until {0} is {1} and the tail path reaches back only to {2} - no read holds any line between the two sides of the window' -f $UntilUtc, $Door1FirstAfterUtc, $ReachStartUtc); Closure = 'closed-by-forward-read'; Door1StopUtc = $Door1StopUtc; Door2StartUtc = $ReachStartUtc }
+    if (-not $BracketOk) {
+        $no.Reason = ('the tail cross-read of the bracket [{0}, {1}) did not complete (not exited or non-zero) - not measured' -f $leftUtc, $br.AfterUtc)
+        return $no
+    }
+    $inBracket = @()
+    foreach ($l in @($SpanLines)) {
+        if ([string]::IsNullOrWhiteSpace([string]$l)) { continue }
+        $p = ConvertFrom-DockerLogLine -Line ([string]$l)
+        if ($null -eq $p) { continue }
+        $k = ConvertTo-Rfc3339NanoKey -Value ([string]$p.Ts)
+        if ($null -eq $k) { continue }
+        if ([string]::CompareOrdinal($k, $leftKey) -lt 0) { continue }
+        if ([string]::CompareOrdinal($k, $br.AfterKey) -ge 0) { continue }
+        $inBracket += , ([string]$l)
+    }
+    # The cross-read answers the same range, minus what the docker filters
+    # add at its edges: `--until` keeps the line AT Y, which is the forward
+    # read's own side of the bracket, not a line of it.
+    $crossIn = @()
+    foreach ($l in @($BracketLines)) {
+        if ([string]::IsNullOrWhiteSpace([string]$l)) { continue }
+        $p = ConvertFrom-DockerLogLine -Line ([string]$l)
+        if ($null -eq $p) { continue }
+        $k = ConvertTo-Rfc3339NanoKey -Value ([string]$p.Ts)
+        if ($null -eq $k) { continue }
+        if ([string]::CompareOrdinal($k, $leftKey) -lt 0) { continue }
+        if ([string]::CompareOrdinal($k, $br.AfterKey) -ge 0) { continue }
+        $crossIn += , ([string]$l)
+    }
+    $cross = Compare-DockerLineSets -Left $inBracket -Right $crossIn
+    if ([int]$cross.RightOnly -gt 0) {
+        $no.Verdict = 'doors-disagree'
+        $no.Reason = ('the tail cross-read of the bracket [{0}, {1}) holds {2} line(s) the forward read lacks, first at {3} - the time filter stopped at {4} while the tail path reaches back to {5}: the range between the two reaches was not read' -f $leftUtc, $br.AfterUtc, $cross.RightOnly, $cross.RightOnlyFirstTs, $Door1StopUtc, $ReachStartUtc)
+        return $no
+    }
+    $t2SpansBracket = ([string]::CompareOrdinal($kT2, $leftKey) -le 0)
+    if ($t2SpansBracket -and [int]$cross.LeftOnly -gt 0) {
+        $no.Verdict = 'doors-disagree'
+        $no.Reason = ('the newest-K set spans the bracket [{0}, {1}) of the forward read but the tail cross-read lacks {2} of its line(s), last at {3} - the tail path missed lines that exist' -f $leftUtc, $br.AfterUtc, $cross.LeftOnly, $cross.LeftOnlyLastTs)
+        return $no
+    }
+    if (-not $t2SpansBracket) {
+        # The newest-K set covers [T2, Y) of the bracket: there, the cross-read
+        # must hold every line the forward read holds.
+        $fromT2 = @()
+        foreach ($l in $inBracket) {
+            $p = ConvertFrom-DockerLogLine -Line ([string]$l)
+            if ($null -eq $p) { continue }
+            $k = ConvertTo-Rfc3339NanoKey -Value ([string]$p.Ts)
+            if ($null -eq $k -or [string]::CompareOrdinal($k, $kT2) -lt 0) { continue }
+            $fromT2 += , ([string]$l)
+        }
+        $side = Compare-DockerLineSets -Left $fromT2 -Right $crossIn
+        if ([int]$side.LeftOnly -gt 0) {
+            $no.Verdict = 'doors-disagree'
+            $no.Reason = ('the tail path reaches back to {0}, inside the bracket [{1}, {2}) of the forward read, and its cross-read lacks {3} of the line(s) the forward read holds at-or-after it, last at {4} - the tail path missed lines that exist' -f $ReachStartUtc, $leftUtc, $br.AfterUtc, $side.LeftOnly, $side.LeftOnlyLastTs)
+            return $no
+        }
+    }
+    $ok.Reason = ('closed by the forward read: ONE read holds {0} {1} and its next line at-or-after --until {2}, at {3}; the tail path reaches back to {4}, and its cross-read of that bracket holds no line the forward read lacks' -f $leftName, $leftUtc, $UntilUtc, $br.AfterUtc, $ReachStartUtc)
+    return $ok
 }
 
 function Test-DockerLogsEmptySlice {
@@ -5204,9 +5632,12 @@ Export-ModuleMember -Function @(
     'Get-DockerLinesExtent'
     'Test-DockerTailRungDegenerate'
     'Get-DockerTailReachStart'
-    'Test-DockerWindowClosedByTail'
+    'Compare-DockerLineSets'
+    'Test-DockerRungSpans'
+    'Test-DockerWindowTailSpan'
     'Test-DockerBootContradiction'
-    'Test-DockerGapAdjudication'
+    'Get-DockerSpanBracket'
+    'Test-DockerForwardSpan'
     'Get-ClaudishServingBase'
     'Resolve-ClaudishProbeUrl'
     'Get-ClaudishProbeCandidates'
