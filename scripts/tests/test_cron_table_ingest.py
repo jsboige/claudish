@@ -149,7 +149,77 @@ class ParseBodyTests(unittest.TestCase):
         self.assertEqual(MOD.human_to_expr("Every hour at :07"), "7 * * * *")
         self.assertEqual(MOD.human_to_expr("Every 1 hours at :07"), "7 * * * *")
         self.assertEqual(MOD.human_to_expr("Every 30 minutes"), "*/30 * * * *")
+        self.assertEqual(MOD.human_to_expr("every 30m"), "*/30 * * * *")
         self.assertIsNone(MOD.human_to_expr("Every day at 5:23am"))
+
+    # Free-form lines: verbatim shapes of the 15/12 19:00Z DMs the first parser left unread.
+    def test_free_line_french_dashes_and_a_deleted_predecessor(self):
+        body = ("- `cb38184f` — `23 */10 * * *` — récurrent, session-only, expire automatiquement à 30 jours — "
+                "prochain tir 15/12 20:53 heure locale (19:53Z) — prompt `/coordinate`.\n\n"
+                "Seul job. L'ancien `7512d9f1` (`23 */12 * * *`, 12 h) a été supprimé par `CronDelete`.")
+        crons, notes = MOD.parse_body(body)
+        self.assertEqual(notes, [])
+        self.assertEqual([(c["id"], c["expr"], c["recurring"], c["next_run_local"]) for c in crons],
+                         [("cb38184f", "23 */10 * * *", True, "15/12 20:53 heure locale (19:53Z)")])
+
+    def test_free_line_pipes_and_a_bare_expression(self):
+        body = ("SORTIE CRONLIST — 1 job :\n- id: fa22ffc2 | expression: 47 0,6,12,18 * * * | récurrent "
+                "(session-only, porteur = session qdrant-0a) | prochain tir : 16/12 01:17 locales (00:17Z) | "
+                "début du prompt : « Invoque le skill qdrant-sweep »")
+        crons, _ = MOD.parse_body(body)
+        self.assertEqual([(c["id"], c["expr"], c["recurring"], c["prompt_head"]) for c in crons],
+                         [("fa22ffc2", "47 0,6,12,18 * * *", True, "« Invoque le skill qdrant-sweep »")])
+
+    def test_free_line_middle_dots(self):
+        body = ("myia-po-2026:CoursIA-2 · cron `4ef714d1` · `7,37 * * * *` · session-only, récurrent · "
+                "prochain tir : 15/12 20:12 locale (CronList). Prompt : `/continue`.")
+        crons, _ = MOD.parse_body(body)
+        self.assertEqual([(c["id"], c["expr"], c["recurring"]) for c in crons], [("4ef714d1", "7,37 * * * *", True)])
+
+    def test_a_quoted_no_scheduled_jobs_of_another_session_does_not_empty_the_seat(self):
+        body = ("- id `705efcca` · expression `7,37 * * * *` (heure locale, CET) · recurrent [session-only] · "
+                "Next run Dec 15 8:14pm locale (19:14Z) · prompt : `/continue`\n\n"
+                "La session predecesseure (0687780e) a confirme : « No scheduled jobs » dans sa session, "
+                "cron 8ad6882c supprime a 12:49Z.")
+        crons, _ = MOD.parse_body(body)
+        self.assertEqual([(c["id"], c["expr"]) for c in crons], [("705efcca", "7,37 * * * *")])
+
+    def test_empty_session_naming_the_lane_cron_elsewhere_stays_unread(self):
+        body = ("**Sortie complete de `CronList` de CETTE session** :\nCronList -> No scheduled jobs.\n\n"
+                "le cron unique de la lane est `339bd8f8`, porte par l'AUTRE session de la meme lane "
+                "(msg-20261215T185059-hzhemq).")
+        crons, notes = MOD.parse_body(body)
+        self.assertIsNone(crons)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("339bd8f8", notes[0])
+
+    def test_empty_list_naming_only_its_session_or_a_deleted_job_stays_empty(self):
+        body = "CronList (session b877cfc0) : No scheduled jobs. Ancien job d92ed8aa supprimé."
+        self.assertEqual(MOD.parse_body(body), ([], []))
+
+    def test_free_line_named_ids_and_an_interval(self):
+        # myia-ai-01:hermes-agent is no Claude Code session: its ids are names, one schedule an interval.
+        body = ("- `hermes-pr-review-ai01` (hermes-pr-review) — `5,35 * * * *` — cron récurrent — "
+                "prochain tir 15/12 19:05Z — prompt : « Hermes pr-review »\n"
+                "- `hermes-ping-intercom-ai01` (ping-intercom) — `every 30m` (interval 30 min) — récurrent — "
+                "prochain tir 15/12 18:59Z\n"
+                "- `hermes-notebook-audit` (99adb22edff5) — `20 */2 * * *` — récurrent\n"
+                "- Éteints (one-shot 09/12, `enabled: false`) : `hermes-digestion-po2026-a` (`3fdfe7e84aa7`)")
+        crons, _ = MOD.parse_body(body)
+        self.assertEqual([(c["id"], c["expr"]) for c in crons],
+                         [("hermes-pr-review-ai01", "5,35 * * * *"), ("hermes-ping-intercom-ai01", "*/30 * * * *"),
+                          ("hermes-notebook-audit", "20 */2 * * *")])
+        self.assertEqual(crons[1]["schedule_text"], "every 30m")
+
+    def test_free_line_recurrence_is_never_guessed(self):
+        crons, notes = MOD.parse_body("- `ab12cd34` · `7,37 * * * *` · session-only")
+        self.assertEqual((crons[0]["recurring"], notes), (None, ["ab12cd34 : récurrence non déclarée"]))
+
+    def test_a_prose_line_with_an_expression_but_no_job_id_is_not_a_job(self):
+        self.assertIsNone(MOD.parse_body("Cadence voulue : `41 */5 * * *` (mandat du 15/12 18:03Z).")[0])
+
+    def test_five_numbers_without_a_star_are_not_a_schedule(self):
+        self.assertIsNone(MOD.parse_body("- `ab12cd34` relevé le 15 12 2026 19 05, rien d'autre.")[0])
 
 
 class IngestTests(unittest.TestCase):

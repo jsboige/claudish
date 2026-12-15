@@ -55,9 +55,22 @@ A job line whose text BEFORE the id calls it deleted or old (`Ancien job
 supprime : d92ed8aa — 4-59/10 * * * * (recurring)`, myia-po-2024:CoursIA-2,
 15/12) is history, not a live cron, and is skipped.
 
-`No scheduled jobs` files an explicit empty list. A body with neither a job
-line nor that sentence is UNREAD: the seat is left as it was and the line says
-so -- an unparsed DM is never filed as "no cron".
+Any other line holding ONE job id and ONE schedule is read too, whatever sits
+between them (`·`, `|`, `—`, `id:`/`expression:` labels, French `récurrent`):
+the five 19:00Z DMs of 15/12 the shapes above left unread. The schedule is a
+five-field expression with at least one `*` (five bare numbers are a date) or
+a human form (`every 30m`); the id is the last 8-hex token before it -- not one
+following `session`, `transcript`, `msg`, `commit`, `tête`, `head`, `rev` -- or,
+when there is none, a backticked name opening a list item (myia-ai-01:hermes-agent
+is no Claude Code session: its jobs are named). Recurrence is read from the
+line, never guessed.
+
+`No scheduled jobs` files an explicit empty list -- unless the body also names a
+job id that is neither deleted nor a session id (15/12, myia-ai-01:CoursIA-2:
+"this session: No scheduled jobs; the lane's cron 339bd8f8 lives in the other
+session"): then the seat is left as it was and the line says why. A body with
+neither a job line nor that sentence is UNREAD: the seat is left as it was and
+the line says so -- an unparsed DM is never filed as "no cron".
 
 WHAT IS WRITTEN
 ---------------
@@ -109,6 +122,16 @@ LABEL_PROMPT = re.compile(r'^\s*[-*]?\s*(?:début du prompt|prompt)\s*:\s*(.+?)\
 EMPTY = re.compile(r'no scheduled jobs', re.IGNORECASE)
 GONE = re.compile(r'supprim|delet|remov|ancien|\bold\b', re.IGNORECASE)
 SEAT = re.compile(r'^[\w.-]+:[\w.-]+$')
+# The free-form line: one job id and one schedule on the same line, whatever sits between them.
+EXPR_ANY = re.compile(r'(?<![\w/,*-])(' + CRON_FIELD + r'(?:[ \t]+' + CRON_FIELD + r'){4})(?![\w/,*-])')
+HUMAN_ANY = re.compile(r'every\s+(?:\d+\s*(?:minutes?|min|m|hours?|h)\b|hour)(?:\s+at\s+:\d{1,2})?', re.IGNORECASE)
+HEX_ID = re.compile(r'(?<![0-9A-Za-z])([0-9a-f]{8})(?![0-9A-Za-z])')
+NOT_A_JOB_ID = re.compile(r'(?:session|transcript|msg|commit|t[êe]te|head|rev(?:ision)?)\W{0,3}$', re.IGNORECASE)
+TICK_LEAD = re.compile(r'^\s*[-*]?\s*`([A-Za-z][\w.-]*)`')
+KIND_ONE = re.compile(r'one.?shot|ponctuel', re.IGNORECASE)
+KIND_REC = re.compile(r'recurr?ing|r[ée]current', re.IGNORECASE)
+FREE_NEXT = re.compile(r'(?:prochain tir|next run)\s*:?\s*(.+?)(?=\s+[—–·|]\s|$)', re.IGNORECASE)
+FREE_PROMPT = re.compile(r'(?:d[ée]but du prompt|prompt)\s*:?\s*(.+?)(?=\s+[—–·|]\s|$)', re.IGNORECASE)
 PROMPT_HEAD_MAX = 120
 DUPLICATE_WINDOW_MIN = 30
 
@@ -123,10 +146,49 @@ def human_to_expr(text):
     match = re.fullmatch(r'every\s+hour\s+at\s+:(\d{1,2})', text, re.IGNORECASE)
     if match:
         return f'{int(match.group(1))} * * * *'
-    match = re.fullmatch(r'every\s+(\d+)\s+minutes?', text, re.IGNORECASE)
+    match = re.fullmatch(r'every\s+(\d+)\s*(?:minutes?|min|m)', text, re.IGNORECASE)
     if match:
         return f'*/{int(match.group(1))} * * * *'
     return None
+
+
+def job_ids_named(line):
+    """The 8-hex ids of a line that may name a cron: not after a deletion word, not a session/commit id."""
+    out = []
+    for match in HEX_ID.finditer(line):
+        head = line[:match.start()]
+        if GONE.search(head) or NOT_A_JOB_ID.search(head):
+            continue
+        out.append(match)
+    return out
+
+
+def free_job(line):
+    """(id, schedule, recurring, next_run, prompt, id_start) of a free-form job line, or None."""
+    found = EXPR_ANY.search(line)
+    if found and '*' in found.group(1):
+        schedule, at = re.sub(r'\s+', ' ', found.group(1)), found.start()
+    else:
+        found = HUMAN_ANY.search(line)
+        if not found:
+            return None
+        schedule, at = found.group(0), found.start()
+    head = line[:at]
+    ids = list(HEX_ID.finditer(head))
+    ids = [m for m in ids if not NOT_A_JOB_ID.search(head[:m.start()])]
+    if ids:
+        job_id, start = ids[-1].group(1), ids[-1].start()
+    else:
+        lead = TICK_LEAD.match(head)
+        if not lead:
+            return None
+        job_id, start = lead.group(1), lead.start(1)
+    tail = line[at + len(found.group(0)):]
+    recurring = False if KIND_ONE.search(line) else True if KIND_REC.search(line) else None
+    next_run = FREE_NEXT.search(tail)
+    prompt = FREE_PROMPT.search(tail)
+    return (job_id, schedule, recurring, next_run.group(1).strip() if next_run else None,
+            prompt.group(1) if prompt else None, start)
 
 
 def parse_body(body, tz_offset_h=1):
@@ -164,10 +226,19 @@ def parse_body(body, tz_offset_h=1):
                 found.group(1) if found else None, found.group(2) if found else None)
             continue
         match = DASHED.search(line)
-        if match and match.group(1) not in seen:
-            job_id, schedule, prompt, kind, next_run = match.groups()
+        if match:
+            if match.group(1) not in seen:
+                job_id, schedule, prompt, kind, next_run = match.groups()
+                seen.add(job_id)
+                add(job_id, schedule, kind.lower() == 'recurring', next_run, prompt)
+            continue
+        free = free_job(line)
+        if free and free[0] not in seen and not GONE.search(line[:free[5]]):
+            job_id, schedule, recurring, next_run, prompt, _ = free
             seen.add(job_id)
-            add(job_id, schedule, kind.lower() == 'recurring', next_run, prompt)
+            if recurring is None:
+                notes.append(f'{job_id} : récurrence non déclarée')
+            add(job_id, schedule, recurring, next_run, prompt)
     if not jobs:
         ids = sorted(set(LABEL_ID.findall(body)))
         stated = STATED.search(body)
@@ -201,6 +272,11 @@ def parse_body(body, tz_offset_h=1):
                 del job['schedule_text']
         return jobs, notes
     if EMPTY.search(body):
+        live = sorted({m.group(1) for line in body.splitlines() for m in job_ids_named(line)})
+        if live:
+            notes.append(f'« No scheduled jobs » cité, mais le message nomme {" + ".join(live)} sans ligne '
+                         'de job lisible (une autre session ?) : siège laissé tel quel')
+            return None, notes
         return [], notes
     return None, notes
 
@@ -251,6 +327,7 @@ def ingest(registry, messages, tz_offset_h=1, subject_prefix='cron-table'):
         if crons is None:
             unread += 1
             lines.append(f'ILLISIBLE {seat} {msg_id} : ni ligne CronList ni « No scheduled jobs »')
+            lines.extend(f'        note : {note}' for note in notes)
             continue
         stamp = str(message['timestamp'])
         current = seats.get(seat)
