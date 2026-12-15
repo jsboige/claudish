@@ -221,7 +221,7 @@ def render(board):
     return md,ht
 
 
-REPOS = ['jsboige/claudish', 'jsboige/CoursIA', 'jsboige/roo-extensions', 'jsboige/vllm', 'jsboige/Argumentum']
+REPOS = ['jsboige/claudish', 'jsboige/CoursIA', 'jsboige/roo-extensions', 'jsboige/vllm', 'ArgumentumGames/Argumentum']
 
 
 def cron_period(expression):
@@ -295,7 +295,8 @@ def productivity(now, cachefile):
             return repo,saved['commits'],'cache %d min' % ((now-at).total_seconds()/60),False
         since=(now-dt.timedelta(days=7)).isoformat().replace('+00:00','Z')
         try:
-            p=subprocess.run(['gh','api',f'repos/{repo}/commits?sha=main&since={since}&per_page=100','--paginate','--slurp'],capture_output=True,text=True,encoding='utf-8',timeout=18)
+            branch = 'master' if repo == 'ArgumentumGames/Argumentum' else 'main'
+            p=subprocess.run(['gh','api',f'repos/{repo}/commits?sha={branch}&since={since}&per_page=100','--paginate','--slurp'],capture_output=True,text=True,encoding='utf-8',timeout=18)
             if p.returncode: raise ValueError('gh failed')
             pages=json.loads(p.stdout)
             if not isinstance(pages,list) or not all(isinstance(page,list) for page in pages): raise ValueError('schema')
@@ -352,6 +353,80 @@ def pulse():
         return records
     except (OSError,ValueError,TypeError):
         return None
+
+
+def write_xlsx(path, board, declared):
+    """Export the structured snapshot without making spreadsheets mandatory."""
+    try:
+        from openpyxl import Workbook
+        from openpyxl.utils import get_column_letter
+    except ImportError:
+        print('XLSX ignoré : openpyxl indisponible', file=sys.stderr)
+        return False
+    try:
+        wb = Workbook()
+        ws = wb.active
+        ws.title = 'Synthese'
+        ws.append(['Lane', 'Dernière req. (min)', 'Cron déclaré · tirs vus', 'THRASH sessions',
+                   'SAT sessions', 'Sessions saturation', 'Contexte', 'Pic', 'Plancher',
+                   'Taux/h', 'Intervalle (min)', 'Provider principal 3 h', 'PAYG 3 h',
+                   'Sortie 24 h (tokens)', 'PAYG 24 h', 'Commits 7 j', 'PR 7 j',
+                   'Expression cron', 'Période nominale (min)'])
+        active = sorted(((seat, r) for seat, r in board['lanes'].items()
+                         if r.get('last_minutes') is not None and r['last_minutes'] <= 180),
+                        key=lambda item: item[1]['last_minutes'])
+        for seat, r in active:
+            rec = r.get('recent', {})
+            sat = rec.get('saturation') or {}
+            provider = rec.get('main_provider')
+            info = declared.get('seats', {}).get(seat, {})
+            prod = r.get('productivity', {})
+            ws.append([seat, r['last_minutes'], r.get('cron_display'), rec.get('thrash_count'),
+                       rec.get('sat_count'), rec.get('saturation_sessions'), sat.get('current'),
+                       sat.get('peak'), sat.get('floor'), sat.get('rate_h'), sat.get('interval_min'),
+                       provider['provider'] + '@' + provider['model'] if provider else None,
+                       rec.get('payg_share'), r.get('out'), r.get('payg_share'),
+                       prod.get('commits_7d', 0), prod.get('pr_7d', 0),
+                       cron_expression(info), (info.get('nominal') or {}).get('period_min')])
+            for col in (13, 15): ws.cell(ws.max_row, col).number_format = '0%'
+        alerts = wb.create_sheet('Alertes')
+        alerts.append(['Alerte', 'Lane'])
+        for flag, seats in board.get('flags', {}).items():
+            for seat in seats: alerts.append([flag, seat])
+        crons = wb.create_sheet('Crons')
+        crons.append(['Lane', 'ID', 'Expression', 'Période (min)', 'Période nominale (min)', 'Source nominale', 'Écart', 'Notes'])
+        for seat, info in sorted(declared.get('seats', {}).items()):
+            if not isinstance(info, dict): continue
+            nominal = info.get('nominal') or {}
+            for cron in info.get('crons', []):
+                if not isinstance(cron, dict): continue
+                period = cron_period(cron.get('expr') or '')
+                minutes = int(period[:-4]) if period and period.endswith(' min') and period[:-4].isdigit() else None
+                crons.append([seat, cron.get('id'), cron.get('expr'), minutes, nominal.get('period_min'),
+                              nominal.get('source'), info.get('gap'), info.get('notes')])
+        sources = wb.create_sheet('Sources')
+        sources.append(['Source', 'Valeur'])
+        sources.append(['generated_utc', board['generated_utc']])
+        sources.append(['Journal, GitHub et durées', board['sources']])
+        sources.append(['Angles morts', 'Trafic AUTONOMOUS et sessions hors hub invisibles ; journal depuis le 15/12 à 06:58 UTC.'])
+        for sheet in wb:
+            sheet.freeze_panes = 'A2'
+            sheet.auto_filter.ref = sheet.dimensions
+            for col in sheet.columns:
+                width = min(60, max(12, max(len(str(cell.value or '')) for cell in col) + 2))
+                sheet.column_dimensions[get_column_letter(col[0].column)].width = width
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(dir=path.parent, prefix='.lane-board-', suffix='.xlsx')
+        os.close(fd)
+        try:
+            wb.save(name)
+            os.replace(name, path)
+        finally:
+            if os.path.exists(name): os.unlink(name)
+        return True
+    except PermissionError as exc:
+        print(f'XLSX ignoré : accès refusé ({path}) : {exc}', file=sys.stderr)
+        return False
 
 
 def main():
@@ -429,6 +504,7 @@ def main():
             fires=sum(len(s.get('fires',[])) for s in obs.get('sessions',[]) if isinstance(s,dict)) if isinstance(obs,dict) and obs else None
             r['cron_display']=f"{expression} · tirs {fires if fires is not None else 'inconnus'}"
             pr=prod.get(seat,{})
+            r['productivity']=pr
             r['productivity_display']=f"{pr.get('commits_7d',0)} commits · {pr.get('pr_7d',0)} PR" + (' (partiel)' if 'indisponible' in gh_status else '')
             r['pulse_display']=(str(pulse_reading['since'].date())+' : '+str(pulse_reading['byAuthor'].get(seat,0))+' messages tous tags ; DONE/BLOCKED inconnus') if pulse_reading else 'indisponible'
             rec=r.get('recent',{}); last=r.get('last_minutes')
@@ -443,9 +519,11 @@ def main():
         board={'generated_utc':now.isoformat(),'hours':24,'sources':f"Journal : {stats['lines']} lignes, {stats['malformed']} malformées, {len(stats['missing'])} fichiers absents, dernière requête {ledger_age} ; {unknown_plan} plans inconnus ; attribution {live_status} ; {declared_status} ; {probe_status} ; GitHub REST : {gh_status} ; durées : {timing_text}", 'stats':stats,'timings':timings,'lanes':lanes,'flags':flags,'fleet':[{'provider':a,'model':b,'plan':lane_table.plan_of(b),**v} for (a,b),v in sorted(fleet.items())]}
         md,ht=render(board)
         for name,text in [('lane-board.md',md),('lane-board.html',ht),('lane-board.json',json.dumps(board,ensure_ascii=False,indent=2))]: atomic(args.out_dir/name,text)
+        write_xlsx(args.out_dir/'lane-board.xlsx', board, declared)
         if args.publish_dir.drive and not Path(args.publish_dir.drive+'/').exists(): print('Publication ignorée : lecteur G: absent',file=sys.stderr)
         else:
             for name,text in [('lane-board.md',md),('lane-board.html',ht)]: atomic(args.publish_dir/name,text)
+            write_xlsx(args.publish_dir/'lane-board.xlsx', board, declared)
     print(f"{len(lanes)} lanes ; {timing_text} ; total {time.monotonic()-started:.1f}s")
 
 

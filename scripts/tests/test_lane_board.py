@@ -104,10 +104,59 @@ class BoardTests(unittest.TestCase):
             self.assertEqual(run.call_count,1)
             self.assertIn('cache',status)
 
+    def test_argumentum_uses_master_and_credits_trailers(self):
+        import json
+        import tempfile
+        from unittest.mock import patch
+        now=dt.datetime(2026,12,15,12,tzinfo=dt.timezone.utc)
+        commit={'commit':{'committer':{'date':'2026-12-15T11:00:00Z'},
+                          'message':'fix: example\n\nLane: myia-web2:Argumentum'}}
+        response=type('Response',(),{'returncode':0,'stdout':json.dumps([[commit]])})()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(b,'REPOS',['ArgumentumGames/Argumentum']), patch.object(b.subprocess,'run',return_value=response) as run:
+            result,status=b.productivity(now,Path(tmp)/'cache.json')
+            self.assertEqual(result['myia-web2:Argumentum']['commits_7d'],1)
+            self.assertIn('sha=master',run.call_args.args[0][2])
+            self.assertIn('ArgumentumGames/Argumentum ok',status)
+
     def test_declarations(self):
         self.assertEqual(b.declarations_text({'seats':{'m:w':{'crons':[{'recurring':True,'expr':'7 */3 * * *'}]}}}), 'm:w=7 */3 * * *\n')
         self.assertEqual(b.cron_expression({'crons':[{'expr':'0 * * * *','recurring':None},{'expr':'30 * * * *'}]}),'0 * * * * + 30 * * * *')
         self.assertEqual(b.declarations_text({'seats':{'m:w':{'crons':[{'recurring':None,'expr':'7 */3 * * *'}]}}}), 'm:w=7 */3 * * *\n')
+
+    def test_xlsx_export_and_repo(self):
+        import tempfile
+        from openpyxl import load_workbook
+        self.assertIn('ArgumentumGames/Argumentum', b.REPOS)
+        board={'generated_utc':'now', 'sources':'test', 'flags':{'SAT':['m:w']},
+               'lanes':{'m:w':{'last_minutes':1.5, 'out':123, 'payg_share':0.25,
+                                'recent':{'payg_share':0.5}, 'productivity':{'commits_7d':2}}}}
+        declared={'seats':{'m:w':{'crons':[{'id':'x','expr':'0 * * * *'}],
+                                       'nominal':{'period_min':60,'source':'test'}}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'board.xlsx'
+            self.assertTrue(b.write_xlsx(path,board,declared))
+            wb=load_workbook(path)
+            self.assertEqual(wb.sheetnames,['Synthese','Alertes','Crons','Sources'])
+            self.assertEqual(wb['Synthese']['A1'].value,'Lane')
+            self.assertEqual(wb['Synthese']['B2'].value,1.5)
+            self.assertEqual(wb['Synthese']['M2'].number_format,'0%')
+            self.assertEqual(wb['Crons']['D2'].value,60)
+
+    def test_xlsx_missing_dependency_and_locked_file(self):
+        import builtins
+        import tempfile
+        from unittest.mock import patch
+        real_import=builtins.__import__
+        def missing(name, *args, **kwargs):
+            if name == 'openpyxl': raise ImportError('missing')
+            return real_import(name, *args, **kwargs)
+        board={'generated_utc':'now','sources':'test','lanes':{}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'board.xlsx'
+            with patch('builtins.__import__', side_effect=missing):
+                self.assertFalse(b.write_xlsx(path,board,{}))
+            with patch.object(b.os,'replace',side_effect=PermissionError('locked')):
+                self.assertFalse(b.write_xlsx(path,board,{}))
 
     def test_probe_absent(self):
         import tempfile
