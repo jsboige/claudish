@@ -101,6 +101,20 @@ class CronFireProbeTests(unittest.TestCase):
                                       record(90 + 1.5 / 60), record(120, workload="interactive")])
         self.assertEqual(declared["verdict"], "match")
 
+    def test_slot_eligible_only_once_its_window_has_closed(self):
+        # Reviewer fixtures (15/12, round 4): an unfired slot at 120 is judged only
+        # once the ledger reaches the end of its +30th minute, i.e. slot + 31 min.
+        rows = [record(0, workload="interactive"), record(30 + 2 / 60), record(90 + 1.5 / 60)]
+        open_edge = self.declared_run(rows + [record(150.5, workload="interactive")])
+        self.assertEqual((open_edge["verdict"], open_edge["eligible_slots"]), ("match", 2))
+        closed = self.declared_run(rows + [record(151, workload="interactive")])
+        self.assertEqual((closed["verdict"], closed["eligible_slots"]), ("mismatch", 3))
+
+    def test_offset_is_truncated_to_the_minute_not_rounded(self):
+        declared = self.declared_run([record(0, workload="interactive"), record(30 + 45 / 60),
+                                      record(90 + 1.5 / 60), record(120, workload="interactive")])
+        self.assertEqual(declared["verdict"], "match")
+
     def test_mismatch_in_the_thirty_first_minute(self):
         declared = self.declared_run([record(0, workload="interactive"), record(31 + 1 / 60),
                                       record(91 + 1 / 60), record(122, workload="interactive")])

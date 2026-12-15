@@ -35,7 +35,8 @@ Instrument notes:
 `scripts/cron-fire-probe.py` clusters cron requests from one or more hub usage-ledger
 files; `--sessions` joins a `live-consumption.py --json` export to name seats.
 Optional `--declared` compares five-field schedules (local UTC+1 by default): a
-fire matches a slot from its scheduled minute through +30 minutes, inclusive.
+fire matches a slot from its scheduled minute through the end of its +30th minute
+(`--offset-max-min`, read at minute granularity).
 Opening clusters can be censored; sub-half-period clusters are treated as continuations.
 A slot inside any cluster's inclusive span is counted once in `hidden_slots` and excluded from eligible slots.
 `late_clusters` counts all clusters starting strictly more than half the shortest declared period after their immediately preceding declared slot; a mismatch with `late_clusters > 0` may reflect a long tool call rather than a missed slot.
