@@ -11,7 +11,61 @@ floor = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(floor)
 
 
+RO = '<system-reminder>'
+RC = '</system-reminder>'
+CARR = 'Contents of C:/private-dir/MEMORY.md:\n' + 'm' * 20 + '\n'
+LHEAD = 'The following deferred tools are now available via ToolSearch.\n'
+SUM = 'This session is being continued from a previous conversation that ran out of context.\n' + 'p' * 30
+
+
 class FloorReportTests(unittest.TestCase):
+    def test_X_privacy(self):
+        content = RO + floor.SKILL_BLOCK + ' x.\n### Skill: C:/Users/PRIVATE/report v2\n' + 'a' * 20 + RC
+        result = floor.decompose({'messages': [{'role': 'user', 'content': content}]})
+        self.assertEqual(list(result['messages']['skills']), ['(preamble)', 'unknown'])
+        self.assertNotIn('PRIVATE', repr(result))
+
+    def test_X_summary_once(self):
+        content = SUM[:60] + '\n' + RO + CARR + RC + floor.SKILL_BLOCK + ' x.\n### Skill: s\n' + 'a' * 20
+        messages = [{'role': 'user', 'content': content}]
+        result = floor.decompose({'messages': messages})
+        self.assertEqual(result['messages']['categories']['summary'], 61)
+        self.assertEqual(result['messages']['chars'], len(floor.encoded(messages)) - len(CARR))
+
+    def test_X_sections(self):
+        messages = [{'role': 'user', 'content': RO + CARR + RC},
+                    {'role': 'user', 'content': LHEAD + 'mcp__z__late\n' + '\nafter'}]
+        body = {'messages': messages}
+        result = floor.decompose(body)
+        self.assertEqual(sum(result[k]['chars'] for k in ('system', 'tools', 'messages')),
+                         sum(len(floor.encoded(body.get(k) or [])) for k in ('system', 'tools', 'messages')))
+        self.assertEqual(result['messages']['chars'], len(floor.encoded(messages)) - len(CARR) - 13)
+
+    def test_X_listing_overlap(self):
+        content = RO + CARR + LHEAD + 'mcp__s__t\n' + RC
+        result = floor.decompose({'messages': [{'role': 'user', 'content': content}]})
+        self.assertEqual(result['tools']['deferred_names'], [])
+        # The group may exist with value zero on the head.
+        self.assertEqual(result['tools']['groups'].get('deferred_listing', 0), 0)
+
+    def test_X_listing_masked(self):
+        messages = [{'role': 'user', 'content': RO + LHEAD + 'mcp__z__late\n' + RC}]
+        result = floor.decompose({'messages': messages})
+        self.assertEqual(result['messages']['categories']['reminders'], len(RO) + len(LHEAD) + len(RC))
+        self.assertEqual(result['tools']['deferred_names'], ['mcp__z__late'])
+        self.assertEqual(result['messages']['chars'], len(floor.encoded(messages)) - 13)
+
+    def test_X_skill_end(self):
+        content = RO + floor.SKILL_BLOCK + ' x.\n### Skill: a\n' + 'a' * 20 + '\n' + RC + 'TRAILING PLAIN TEXT'
+        result = floor.decompose({'messages': [{'role': 'user', 'content': content}]})
+        self.assertEqual(result['messages']['skills']['a'], 34)
+
+    def test_X_reminder_once(self):
+        block = RO + floor.SKILL_BLOCK + ' in this session.\n### Skill: one\n' + 'a' * 100 + '\n' + RC
+        result = floor.decompose({'messages': [{'role': 'user', 'content': block}]})
+        self.assertEqual(result['messages']['categories']['reminders'], len(RO) + len(RC))
+        self.assertEqual(result['messages']['categories']['skills_reinjected'], len(block) - len(RO) - len(RC))
+
     def test_accounting_and_privacy(self):
         body = {'system': 'base', 'tools': [{'name': 'mcp__test__ping'}],
                 'messages': [{'role': 'user', 'content': '<system-reminder>Contents of C:/Users/PRIVATE/MEMORY.md:\nsecret content\n</system-reminder>'},
