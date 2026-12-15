@@ -233,6 +233,18 @@ class ParseBodyTests(unittest.TestCase):
         self.assertEqual(crons[0]["prompt_head"], "/continue")
         self.assertEqual(notes, [])
 
+    def test_prose_punctuation_after_an_expression_stays_out_of_it(self):
+        # myia-po-2023:Argumentum 15/12 20:23Z: a comma closes the sentence's clause, not the day-of-week field.
+        body = ("myia-po-2023:Argumentum : CronList de la session titulaire = caceaa14, seul job récurrent, "
+                "53 */5 * * *, heure locale UTC+1 ; prochain tir 16/12 01:23 locale = 00:23Z.\n")
+        crons, _ = MOD.parse_body(body)
+        self.assertEqual([(c["id"], c["expr"], c["recurring"]) for c in crons],
+                         [("caceaa14", "53 */5 * * *", True)])
+        # A list or range inside a field is still one field.
+        for expr in ("7,37 * * * *", "37 3-23/4 * * *", "7-59/10 * * * *"):
+            crons, _ = MOD.parse_body(f"abcdef12 {expr} récurrent.\n")
+            self.assertEqual(crons[0]["expr"], expr)
+
     def test_free_line_named_ids_and_an_interval(self):
         # myia-ai-01:hermes-agent is no Claude Code session: its ids are names, one schedule an interval.
         body = ("- `hermes-pr-review-ai01` (hermes-pr-review) — `5,35 * * * *` — cron récurrent — "

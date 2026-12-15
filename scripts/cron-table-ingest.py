@@ -106,7 +106,9 @@ import sys
 import tempfile
 
 SCHEMA = 'cron-declared/1'
-CRON_FIELD = r'[0-9*/,\-]+'
+# A list or range separator joins two parts, never ends a field: in "53 */5 * * *, heure locale"
+# the comma is prose punctuation, not part of the day-of-week field.
+CRON_FIELD = r'[0-9*/]+(?:[,\-][0-9*/]+)*'
 CRON_EXPR = re.compile(r'^' + CRON_FIELD + r'(?:\s+' + CRON_FIELD + r'){4}$')
 JOB = re.compile(
     r'(?<![0-9a-f])([0-9a-f]{8})\s*[—–-]{1,2}\s*(.+?)\s*\((recurring|one-shot|one shot)\)(.*)$',
@@ -128,7 +130,7 @@ EMPTY = re.compile(r'no scheduled jobs', re.IGNORECASE)
 GONE = re.compile(r'supprim|delet|remov|ancien|\bold\b', re.IGNORECASE)
 SEAT = re.compile(r'^[\w.-]+:[\w.-]+$')
 # The free-form line: one job id and one schedule on the same line, whatever sits between them.
-EXPR_ANY = re.compile(r'(?<![\w/,*-])(' + CRON_FIELD + r'(?:[ \t]+' + CRON_FIELD + r'){4})(?![\w/,*-])')
+EXPR_ANY = re.compile(r'(?<![\w/,*-])(' + CRON_FIELD + r'(?:[ \t]+' + CRON_FIELD + r'){4})(?![\w/*-]|,\S)')
 HUMAN_ANY = re.compile(r'every\s+(?:\d+\s*(?:minutes?|min|m|hours?|h)\b|hour)(?:\s+at\s+:\d{1,2})?', re.IGNORECASE)
 HEX_ID = re.compile(r'(?<![0-9A-Za-z])([0-9a-f]{8})(?![0-9A-Za-z])')
 NOT_A_JOB_ID = re.compile(r'(?:session|transcript|msg|commit|t[êe]te|head|rev(?:ision)?)\W{0,3}$', re.IGNORECASE)
