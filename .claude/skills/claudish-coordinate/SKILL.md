@@ -1,6 +1,6 @@
 ---
 name: claudish-coordinate
-description: Cycle de coordination claudish sur myia-po-2025 (siège du hub, coordinateur depuis le 05/12, cron 2 h) — veille des lanes (crons, condensations, saturation, PAYG) et arrêt-pour-passation, files profondes aux workers, reviews/merges exigeants, santé hub/relais, trafic et leak-policy, relais au global de ce qui attend le user, bilan [DONE]. À invoquer au réveil du cron ou sur demande du user.
+description: Cycle de coordination claudish sur myia-po-2025 (siège du hub, coordinateur depuis le 05/12, cron 3 h) — veille des lanes (crons, condensations, saturation, PAYG) et arrêt-pour-passation, files profondes aux workers, reviews/merges exigeants, santé hub/relais, trafic et leak-policy, relais au global de ce qui attend le user, bilan [DONE]. À invoquer au réveil du cron ou sur demande du user.
 ---
 
 # Cycle de coordination claudish — myia-po-2025 (siège du hub)
@@ -12,7 +12,7 @@ description: Cycle de coordination claudish sur myia-po-2025 (siège du hub, coo
 
 ## Cadence et mandats
 
-- **Cron `7 */2 * * *`** (heure locale), armé le 05/12 quand le user a déplacé le siège coordinateur sur
+- **Cron `7 */3 * * *`** (heure locale ; 2 h du 05/12 au 13/12, ralenti à 3 h par le user le 13/12 : avance du forfait Anthropic), armé le 05/12 quand le user a déplacé le siège coordinateur sur
   le hub. **Tir léger** à chaque réveil : phases 0, 1,
   2, L, 7. **Cycle complet** (phases 3 à 6 en plus) si le dernier cycle complet date de plus de 6 h, ou sur
   demande du user.
@@ -62,7 +62,7 @@ verdict → `docs/reference/measurement-protocol.md` · relais/hub → `docs/ref
 `CronList`. Si le job est absent, le réarmer **immédiatement** :
 
 ```
-CronCreate(cron: "7 */2 * * *",
+CronCreate(cron: "7 */3 * * *",
            prompt: "Cycle de coordination claudish (myia-po-2025, siège du hub). Lis d:\dev\claudish\.claude\skills\claudish-coordinate\SKILL.md et exécute le cycle : tir léger (phases 0, 1, 2, L, 7), cycle complet si le dernier date de plus de 6 h. Aucun cycle idle.",
            recurring: true)
 ```
@@ -122,6 +122,7 @@ Procédure, seuils et canaux : `docs/reference/lane-surveillance.md`. À chaque 
    levier proposé) ; aucun changement de cascade ni de qui paie sans accord explicite du user.
 4. **Relais au `global`** — une seule entrée `ASK-USER` titrée « Relais coordinateur : lanes arrêtées et
    gestes en attente du user », distincte de celle des questions de la lane, mise à jour sur changement.
+5. **Pouls par lane** (#1337) — au premier tir du jour UTC : recette et refus dans `reference.md` § Pouls par lane.
 
 ### Phase 3 — Trafic et leak-policy (cycle complet)
 

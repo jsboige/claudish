@@ -15,12 +15,16 @@
     value (`drain-lag`): same hermetic runner, same one-file-per-invocation
     loop, no test skipped or removed.
 
-    THE FIXTURE BLOCK IS THE DRAIN FILE'S
+    THE FIXTURE BLOCK IS SHARED (#1689)
     ------------------------------------
-    `BeforeAll` / `AfterAll` below are the `claudish-drain.Tests.ps1` ones,
+    `BeforeAll` / `AfterAll` below were the `claudish-drain.Tests.ps1` ones,
     copied verbatim (the docker.cmd shim, the dot-source, the helpers):
     Pester keeps a BeforeAll inside its own container, so a second file needs
-    its own. A shim fix goes to BOTH files.
+    its own. Since #1689 that file, its other half
+    (`claudish-drain-wait.Tests.ps1`) and this one dot-source
+    `drain-harness.ps1` instead: the block lived in two byte-identical
+    copies, and the split would have made it three. A shim fix now goes to
+    that one file.
 
     WHAT IS PINNED
     --------------
@@ -42,271 +46,12 @@
 #>
 
 BeforeAll {
-    $script:ScriptsRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-    $script:DrainScript = Join-Path $script:ScriptsRoot 'claudish-drain.ps1'
-
-    $script:TestDir = Join-Path ([System.IO.Path]::GetTempPath()) ("claudish-drain-tests-" + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $script:TestDir -Force | Out-Null
-    $script:ShimDir = Join-Path $script:TestDir 'shim'
-    New-Item -ItemType Directory -Path $script:ShimDir -Force | Out-Null
-    $script:TestLog = Join-Path $script:TestDir 'drain.log'
-    $script:CallsLog = Join-Path $script:TestDir 'docker-calls.log'
-    $script:EnvFile = Join-Path $script:TestDir 'test.env'
-    [System.IO.File]::WriteAllText($script:EnvFile, "CLAUDISH_FAILOVER_SONNET=example@model`n", (New-Object System.Text.UTF8Encoding($false)))
-
-    $shim = @'
-@echo off
-if "%SHIM_LOG%"=="" exit /b 1
-echo %* >> "%SHIM_LOG%"
-if "%1"=="ps" goto :ps
-if "%1"=="inspect" goto :inspect
-if "%1"=="image" goto :image
-if "%1"=="port" goto :port
-if "%1"=="start" goto :start
-if "%1"=="rm" goto :rm
-if "%1"=="restart" goto :restart
-if "%1"=="compose" goto :compose
-exit /b 0
-
-:ps
-if exist "%SHIM_DIR%\ps_out.txt" type "%SHIM_DIR%\ps_out.txt"
-exit /b 0
-
-:inspect
-:: #1411 x #1395 -- ONE label read serves BOTH guards: the compose PROJECT
-:: guard (com.docker.compose.project.working_dir) and the image probe
-:: (com.docker.compose.service). The source reads this block exactly once
-:: (#1411's pin), so the shim routes the ONE argv to ONE branch. Match on the
-:: QUOTE-FREE template `{{json .Config.Labels}}`: a branch keyed on the label
-:: name cannot work -- the name lives in the JSON output, not in the argv.
-:: And an argv-keyed branch on a quoted template would be blind to the 5.1
-:: defect this shim exists beside -- Windows PowerShell 5.1 strips the
-:: embedded quotes before the .cmd sees them, so a `{{index .Config.Labels
-:: "…"}}` read dies on the real docker with exit 64 while this shim happily
-:: matched it (measured 04/12 on the live seat).
-echo %* | findstr /C:"json .Config.Labels" >nul
-if not errorlevel 1 goto :inspect_labels
-echo %* | findstr /C:"State.StartedAt" >nul
-if not errorlevel 1 goto :inspect_startedat
-echo %* | findstr /C:"{{.Image}}" >nul
-if not errorlevel 1 goto :inspect_image
-if exist "%SHIM_DIR%\inspect_out.txt" (type "%SHIM_DIR%\inspect_out.txt") else (echo true)
-if not exist "%SHIM_DIR%\inspect_exit.txt" exit /b 0
-set /p IE=<"%SHIM_DIR%\inspect_exit.txt"
-exit /b %IE%
-
-:: The label block, as `docker inspect --format '{{json .Config.Labels}}'`
-:: prints it. Whichever fixture a test wrote is served, in this order:
-::   inspect_labels_out.txt -- a SHAPED block (#1395: '{}' = no service
-::                              label while the project declares several
-::                              services)
-::   workingdir_out.txt     -- the po-2026 shape (#1411: the container was
-::                              created from another clone)
-::   neither                -- NO output at all: a container compose did not
-::                              create, which #1411 reads as "nothing to
-::                              compare" and #1395 as "fall back to the
-::                              project's own shape".
-:: workingdir_exit.txt forces a FAILED read (stderr message, no stdout, that
-:: exit code) -- the shape `docker inspect` has when the container is gone or
-:: when the template itself is rejected: on 5.1 a quoted template answered
-:: `function "com" not defined` with exit 64 (measured 04/12).
-:inspect_labels
-if exist "%SHIM_DIR%\workingdir_exit.txt" goto :inspect_labels_fail
-if exist "%SHIM_DIR%\inspect_labels_out.txt" goto :inspect_labels_shaped
-if exist "%SHIM_DIR%\workingdir_out.txt" goto :inspect_labels_workingdir
-exit /b 0
-:inspect_labels_shaped
-type "%SHIM_DIR%\inspect_labels_out.txt"
-exit /b 0
-:inspect_labels_workingdir
-type "%SHIM_DIR%\workingdir_out.txt"
-exit /b 0
-:inspect_labels_fail
-set /p WDE=<"%SHIM_DIR%\workingdir_exit.txt"
-echo Error response from daemon: No such object: claudish-proxy 1>&2
-exit /b %WDE%
-
-:: #1395 -- the image guard's read of the RUNNING side. Its own fixture, so
-:: a test can shape the image without touching the env probe the cascade
-:: guards read through inspect_out.txt. No file = the default below, and it
-:: is the SAME id as :image_id's: a test that shapes nothing measures
-:: "image unchanged".
-:inspect_image
-if exist "%SHIM_DIR%\inspect_image_out.txt" (type "%SHIM_DIR%\inspect_image_out.txt") else (echo sha256:running-default)
-if not exist "%SHIM_DIR%\inspect_image_exit.txt" exit /b 0
-set /p IIE=<"%SHIM_DIR%\inspect_image_exit.txt"
-exit /b %IIE%
-
-:inspect_startedat
-:: StartedAt is read TWICE by the clock-free no-op verdict (before the verb,
-:: then after). `startedat_out.txt` serves the FIRST call (the "before"
-:: reading); `startedat2_out.txt`, when present, serves every later call (the
-:: "after" reading). No startedat2 file means the container never restarted —
-:: both reads are identical.
-if exist "%SHIM_DIR%\startedat_used.flag" goto :inspect_startedat_next
-if not exist "%SHIM_DIR%\startedat_out.txt" goto :inspect_startedat_mark
-type "%SHIM_DIR%\startedat_out.txt"
-:inspect_startedat_mark
-type nul > "%SHIM_DIR%\startedat_used.flag"
-exit /b 0
-:inspect_startedat_next
-if exist "%SHIM_DIR%\startedat2_out.txt" type "%SHIM_DIR%\startedat2_out.txt"
-if not exist "%SHIM_DIR%\startedat2_out.txt" if exist "%SHIM_DIR%\startedat_out.txt" type "%SHIM_DIR%\startedat_out.txt"
-exit /b 0
-
-:image
-echo %* | findstr /C:"{{.Id}}" >nul
-if not errorlevel 1 goto :image_id
-if exist "%SHIM_DIR%\image_out.txt" (type "%SHIM_DIR%\image_out.txt") else (echo 2026-09-24T22:47:44.000000000Z)
-exit /b 0
-
-:: #1395 -- `docker image inspect --format {{.Id}} <name>`: the CANDIDATE
-:: side of the image guard. A non-zero exit is the "not present locally"
-:: shape (compose would pull it).
-:image_id
-if exist "%SHIM_DIR%\image_id_out.txt" (type "%SHIM_DIR%\image_id_out.txt") else (echo sha256:running-default)
-if not exist "%SHIM_DIR%\image_id_exit.txt" exit /b 0
-set /p IID=<"%SHIM_DIR%\image_id_exit.txt"
-exit /b %IID%
-
-:port
-:: #1295 -- `docker port <container> 3000/tcp`. A fixture file names the
-:: published mapping; NO file means the CLI answer is empty, which is the
-:: pre-#1295 fallback path (one door: the caller's URL) every older test
-:: already runs on.
-if exist "%SHIM_DIR%\port_out.txt" type "%SHIM_DIR%\port_out.txt"
-exit /b 0
-
-:start
-if not exist "%SHIM_DIR%\start_exit.txt" goto :start_ok
-set /p SE=<"%SHIM_DIR%\start_exit.txt"
-exit /b %SE%
-:start_ok
-echo %2
-exit /b 0
-
-:rm
-if not exist "%SHIM_DIR%\rm_exit.txt" goto :rm_ok
-set /p RE=<"%SHIM_DIR%\rm_exit.txt"
-exit /b %RE%
-:rm_ok
-echo %2
-exit /b 0
-
-:restart
-if not exist "%SHIM_DIR%\restart_exit.txt" goto :restart_ok
-set /p RSE=<"%SHIM_DIR%\restart_exit.txt"
-echo %4
-exit /b %RSE%
-:restart_ok
-echo %4
-exit /b 0
-
-:compose
-:: #1395 -- the image guard's READ-ONLY probes come before the `up -d` they
-:: guard: `docker compose config --format json`, and -- for a service that
-:: declares only `build:` (ai-01 CR, 04/12) -- `config --images <service>`.
-:: They have their own fixtures and never write the
-:: "compose-stopping-old-container" marker: that marker is what the suite's
-:: "compose never ran" assertions read (Assert-NoComposeDeploy). A blanket
-:: "no line starts with compose" would forbid that probe and fail on a guard
-:: that did nothing wrong.
-:: #1401 -- the shim records the directory compose was called IN
-:: (compose_cwd.txt): the probe must ask compose in the compose dir, and
-:: nothing else asserted that (the mutant `Push-Location $ComposeDir` ->
-:: `Push-Location "."` kept 15/15 green).
-echo %CD% >> "%SHIM_DIR%\compose_cwd.txt"
-echo %* | findstr /C:"config --format json" >nul
-if not errorlevel 1 goto :compose_config
-echo %* | findstr /C:"config --images" >nul
-if not errorlevel 1 goto :compose_images
-echo compose-stopping-old-container >> "%SHIM_LOG%"
-if exist "%SHIM_DIR%\compose_stderr.txt" type "%SHIM_DIR%\compose_stderr.txt" 1>&2
-if not exist "%SHIM_DIR%\compose_exit.txt" exit /b 0
-set /p CE=<"%SHIM_DIR%\compose_exit.txt"
-exit /b %CE%
-
-:compose_config
-if exist "%SHIM_DIR%\compose_config_exit.txt" goto :compose_config_exit
-if exist "%SHIM_DIR%\compose_config.json" (type "%SHIM_DIR%\compose_config.json") else (echo {"services":{"claudish-proxy":{"image":"test-image:tag"}}})
-exit /b 0
-:compose_config_exit
-set /p CCE=<"%SHIM_DIR%\compose_config_exit.txt"
-exit /b %CCE%
-
-:: #1395 CR -- `compose config --format json` omits the `image` key of a
-:: `build:`-only service (measured 04/12 on the repo's own compose file read
-:: without its override); `config --images` names it.
-:: #1401 -- compose is asked for THE service: `config --images <service>`.
-:: The OLD form paired the index of a service in `config --services` with the
-:: image at the same index in `config --images`, and compose does not order
-:: those two lists the same way twice (ai-01, 05/12: 8 runs one order, 4 the
-:: other on ONE project). The answer comes from
-:: compose_images_by_service.txt (lines "service=image"); a service with NO
-:: line there has NO image (compose names none) -- a real shape, exit 0. A
-:: service compose does not know exits 1 ("no such service"): those are
-:: named in compose_unknown_service.txt. No fixture at all = the one image
-:: the default JSON declares. compose_listing_exit.txt fails the call.
-:compose_images
-if exist "%SHIM_DIR%\compose_listing_exit.txt" goto :compose_listing_fail
-shift
-set "SVC="
-:compose_images_find
-if "%~1"=="" goto :compose_images_have
-if "%~1"=="--images" (
-    set "SVC=%~2"
-    goto :compose_images_have
-)
-shift
-goto :compose_images_find
-:compose_images_have
-if "%SVC%"=="" goto :compose_images_none
-if exist "%SHIM_DIR%\compose_unknown_service.txt" goto :compose_images_unknown
-:compose_images_map
-if not exist "%SHIM_DIR%\compose_images_by_service.txt" (
-    echo test-image:tag
-    exit /b 0
-)
-for /f "usebackq tokens=1,* delims==" %%A in ("%SHIM_DIR%\compose_images_by_service.txt") do (
-    if "%%A"=="%SVC%" (
-        echo %%B
-        exit /b 0
-    )
-)
-goto :compose_images_none
-:compose_images_none
-exit /b 0
-:compose_images_unknown
-findstr /B /C:"%SVC%" "%SHIM_DIR%\compose_unknown_service.txt" >nul
-if errorlevel 1 goto :compose_images_map
-echo no such service: %SVC% 1>&2
-exit /b 1
-:compose_listing_fail
-set /p CLE=<"%SHIM_DIR%\compose_listing_exit.txt"
-exit /b %CLE%
-'@
-    # A .cmd batch file MUST carry CRLF: cmd.exe's `goto :label` search fails
-    # on LF-only files ("Le système ne trouve pas le nom de fichier de
-    # commandes", exit 1) — measured 2026-09-24 on an `autocrlf=input` checkout
-    # where the here-string's endings leak straight into docker.cmd and the
-    # plain-restart test fails 1/15 while an `autocrlf=true` clone (po-2026)
-    # passes 15/15. Normalizing here makes the suite independent of each
-    # machine's git config.
-    $shim = $shim -replace "`r?`n", "`r`n"
-    [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'docker.cmd'), $shim, (New-Object System.Text.ASCIIEncoding))
-
-    $env:SHIM_DIR = $script:ShimDir
-    $env:SHIM_LOG = $script:CallsLog
-    $script:OldPath = $env:Path
-    $env:Path = "$script:ShimDir;$env:Path"
-
-    # Prove the suite cannot reach the real docker CLI. If this assert fires,
-    # every "zero docker calls" assertion below is testing the wrong binary —
-    # and the suite may be mutating a live container.
-    $dockerCmd = Get-Command docker -ErrorAction SilentlyContinue
-    if (-not $dockerCmd -or $dockerCmd.Source -notlike "$script:ShimDir*") {
-        throw "docker resolves to '$($dockerCmd.Source)' — expected the suite's shim in $script:ShimDir. Aborting before any test can touch a real container."
-    }
+    # #1689 -- the fixture block (sandbox, docker.cmd shim, helpers) lives in
+    # drain-harness.ps1, shared with claudish-drain.Tests.ps1 and
+    # claudish-drain-wait.Tests.ps1.
+    # Pester keeps a BeforeAll inside its own container, so each file
+    # dot-sources it in its own.
+    . (Join-Path $PSScriptRoot 'drain-harness.ps1')
 
     # Dot-source defines the functions only (standalone guard sees '.').
     # The script's param() then runs here with defaults — reassign the ones
@@ -320,64 +65,13 @@ exit /b %CLE%
     # shim. The dedicated #368 Describe binds -FailoverTickCollectorPath to
     # fixtures instead.
     $DrainFailoverTickCollector = ''
-
-    function Reset-DrainFixture {
-        Remove-Item -LiteralPath $script:CallsLog -Force -ErrorAction SilentlyContinue
-        foreach ($f in 'ps_out.txt', 'inspect_out.txt', 'inspect_exit.txt', 'compose_exit.txt', 'compose_stderr.txt', 'image_out.txt', 'port_out.txt', 'start_exit.txt', 'rm_exit.txt', 'restart_exit.txt', 'startedat_out.txt', 'startedat2_out.txt', 'startedat_used.flag', 'workingdir_out.txt', 'workingdir_exit.txt', 'inspect_image_out.txt', 'inspect_image_exit.txt', 'inspect_labels_out.txt', 'image_id_out.txt', 'image_id_exit.txt', 'compose_config.json', 'compose_config_exit.txt', 'compose_images_by_service.txt', 'compose_unknown_service.txt', 'compose_listing_exit.txt', 'compose_cwd.txt') {
-            Remove-Item -LiteralPath (Join-Path $script:ShimDir $f) -Force -ErrorAction SilentlyContinue
-        }
-        Remove-Item -LiteralPath $script:TestLog -Force -ErrorAction SilentlyContinue
-    }
-
-    function Get-DrainLogText {
-        if (Test-Path -LiteralPath $script:TestLog) { return (Get-Content -LiteralPath $script:TestLog) -join "`n" }
-        return ''
-    }
-
-    function Get-CallsText {
-        if (Test-Path -LiteralPath $script:CallsLog) { return (Get-Content -LiteralPath $script:CallsLog) -join "`n" }
-        return ''
-    }
-
-    function Assert-NoComposeDeploy {
-        # #1395 -- the image guard READS compose before it deploys:
-        # `docker compose ... config --format json` asks compose what it WOULD
-        # deploy. That read is not a stop, and the shim knows it: it writes the
-        # marker "compose-stopping-old-container" on every compose call EXCEPT
-        # that read. So the marker is the exact "a deploy compose ran" signal,
-        # and "compose never ran" must be asserted against it -- a blanket
-        # "no line starts with compose" forbids the guard's own probe.
-        (Get-CallsText) | Should -Not -Match 'compose-stopping-old-container'
-    }
-
-    function Wait-WatchLogMatch {
-        # #428 — the -Detach fixtures write their handshake line FIRST
-        # (`START pid <pid>`) and their parameter dump as a LATER append, while
-        # Start-DrainDetached returns as soon as it observes the handshake. A
-        # single read straight after the call can therefore observe a file that
-        # does not yet hold the dump — measured on po-2026: the same test
-        # reddened 1 full run in N (526 ms) and passed in isolation (896 ms).
-        # Poll to a bounded budget instead of racing the child: the assertion
-        # is unchanged, only its timing is. Returns the last text read, so a
-        # GENUINE quoting defect still fails the caller's -Match (the timeout
-        # path returns the short text and the assert fires, never a false
-        # green). 15 s sits far inside the 25 s the detached entry is given.
-        param([string]$Path, [string]$Pattern, [int]$TimeoutSec = 15)
-        $deadline = (Get-Date).AddSeconds($TimeoutSec)
-        $raw = ''
-        do {
-            if (Test-Path -LiteralPath $Path) { $raw = Get-Content -LiteralPath $Path -Raw }
-            if ($raw -and $raw -match $Pattern) { return $raw }
-            Start-Sleep -Milliseconds 50
-        } while ((Get-Date) -lt $deadline)
-        return $raw
-    }
 }
 
 AfterAll {
     $env:Path = $script:OldPath
     Remove-Item -LiteralPath $script:TestDir -Recurse -Force -ErrorAction SilentlyContinue
 }
+
 
 Describe 'Invoke-ClaudishDrainedRestart — the #1617 failover-events lag gate: pre-pass, measured tick, refusal and its shapes' {
     BeforeAll {
@@ -516,6 +210,24 @@ exit 0
         (Get-DrainFailoverTickState -ClaudishHome $script:LagHome).SliceMinutes | Should -Be 5
         Write-LagState -BehindMinutes 5 -Slice 30
         (Get-DrainFailoverTickState -ClaudishHome $script:LagHome).SliceMinutes | Should -Be 30
+    }
+
+    It 'the state reader decodes UTF-8 BY NAME - a non-ASCII character of a reason survives the round trip (#1617)' {
+        # The collector writes this file as UTF-8 without a BOM. Under
+        # Windows PowerShell 5.1 Get-Content decoded it as the ANSI code
+        # page when no encoding was named: on po-2028 (13/12) the same
+        # mismatch made the collector's state DOUBLE on every tick. The
+        # reader's reasons are truncated at 120 characters, so a mangled
+        # one is also a different one.
+        Reset-DrainFixture
+        $arrow = [string][char]0x2192
+        $reason = 'window holds a line at 2026-12-12T05:28:29.615Z ' + $arrow + ' sonnet nominal'
+        Write-LagState -BehindMinutes 5 -CoherenceReason $reason
+        $read = Get-DrainFailoverTickState -ClaudishHome $script:LagHome
+        $read.CoherenceReason | Should -Be $reason
+        $read.CoherenceReason.Contains($arrow) | Should -Be $true
+        # ...and no cp1252 reading of the arrow's three UTF-8 bytes
+        $read.CoherenceReason.Contains([string][char]0x00E2) | Should -Be $false
     }
 
     It 'a 26 h-old watermark with a bogus slice NEVER produces ok (#1679 A1)' {
@@ -1100,5 +812,16 @@ exit 0
             -MaxWaitSec 600 -LogPath 'C:\logs with space\drain.log' -ClaudishHome 'C:\home dir' `
             -EnvFile 'D:\env dir\hub.env' -Recreate
         $without | Should -Not -Contain '-AllowFailoverLag'
+    }
+}
+
+# #1689 -- LAST in the file, on purpose: the pin writes one line into the
+# sandbox log and no test of this file may inherit it. Each drain test file
+# is its own process on CI, so "this file keeps the sandbox" is a test in
+# the file (CLAUDE.md: dot-sourcing claudish-drain.ps1 clobbers
+# $ClaudishHome, a sandboxed test must assert on the log path too).
+Describe 'the sandbox of this file (#1689)' {
+    It 'the drain log resolves to the sandbox and docker to the shim' {
+        Assert-DrainSandbox
     }
 }

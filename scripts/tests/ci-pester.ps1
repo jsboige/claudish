@@ -56,15 +56,19 @@ $Only = Split-Names $Only
 $Skip = Split-Names $Skip
 $ExcludeTagFilter = Split-Names $ExcludeTagFilter
 
+# The suite table and the directory walk live in ONE file (#1675, #1689):
+# dot-sourced whatever the selection, so -Only / -Skip and -Suite list the
+# directory the same way the partition guard does.
+$suitesPath = Join-Path $PSScriptRoot 'ci-suites.ps1'
+if (-not (Test-Path -LiteralPath $suitesPath)) {
+    Write-Host "CI-PESTER: suite table not found: $suitesPath"
+    exit 2
+}
+. $suitesPath
+
 if ($Suite) {
     if ($Only -and $Only.Count) { Write-Host 'CI-PESTER: -Suite and -Only are mutually exclusive'; exit 2 }
     if ($Skip -and $Skip.Count) { Write-Host 'CI-PESTER: -Suite and -Skip are mutually exclusive'; exit 2 }
-    $suitesPath = Join-Path $PSScriptRoot 'ci-suites.ps1'
-    if (-not (Test-Path -LiteralPath $suitesPath)) {
-        Write-Host "CI-PESTER: suite table not found: $suitesPath"
-        exit 2
-    }
-    . $suitesPath
     $suiteFiles = Get-ClaudishPesterSuiteFiles $Suite
     if ($null -eq $suiteFiles) {
         Write-Host ("CI-PESTER: unknown suite '{0}' (known: {1})" -f $Suite, ((Get-ClaudishPesterSuiteNames) -join ', '))
@@ -73,8 +77,7 @@ if ($Suite) {
     $Only = @($suiteFiles)
 }
 
-$files = Get-ChildItem -Path $TestsDir -Recurse -Filter *.Tests.ps1 |
-    Where-Object { -not $_.PSIsContainer } | Sort-Object Name
+$files = Get-ClaudishPesterTestFiles -TestsDir $TestsDir
 if ($Only -and $Only.Count) { $files = $files | Where-Object { $Only -contains $_.Name } }
 if ($Skip -and $Skip.Count) { $files = $files | Where-Object { $Skip -notcontains $_.Name } }
 if (-not $files) {

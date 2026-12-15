@@ -59,11 +59,11 @@ jobs:
       # The axis names a LEG. The files of each leg live in
       # scripts/tests/ci-suites.ps1 (#1675) - one table shared with
       # suite-partition.Tests.ps1, which proves the partition (every
-      # *.Tests.ps1 in exactly one leg). The one-file legs of #1320 (drain)
-      # and #1627 (drain-lag) are entries of that same table, so the next
-      # file crossing the line is moved in one place. ci-pester.ps1 prints
-      # one FILE-DURATION line per file, so the next drift is visible before
-      # a leg reaches the cap.
+      # *.Tests.ps1 in exactly one leg). The one-file legs of #1320 / #1689
+      # (drain, drain-wait) and #1627 (drain-lag) are entries of that same
+      # table, so the next file crossing the line is moved in one place.
+      # ci-pester.ps1 prints one FILE-DURATION line per file, so the next
+      # drift is visible before a leg reaches the cap.
       SUITE: ${{ matrix.suite }}
     strategy:
       fail-fast: false
@@ -82,7 +82,13 @@ jobs:
         # (10/12). `drain-lag` runs that file alone. #1675: `rest-1` /
         # `rest-2` split every other file; both one-file legs are entries of
         # the shared table.
-        suite: [drain, drain-lag, rest-1, rest-2]
+        # #1689: `drain` alone was back at 90 % of the cap (26 min 51 s pwsh,
+        # 26 min 57 s powershell, main 594fca95, 13/12 02:06Z). The drain
+        # file is cut in two on a Describe boundary: `drain` is the gesture,
+        # `drain-wait` the wait and its readers. The cap is unchanged and no
+        # test is skipped or removed; the line to hold is 75 % of the cap
+        # per drain leg.
+        suite: [drain, drain-wait, drain-lag, rest-1, rest-2]
     steps:
       - uses: actions/checkout@v5
 

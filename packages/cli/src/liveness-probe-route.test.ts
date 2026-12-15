@@ -53,16 +53,20 @@ import {
   UPSTREAM_ERROR_MARKER,
 } from "./handlers/shared/upstream-error-marker.js";
 import { createProxyServer } from "./proxy-server.js";
+import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import type { ProxyServer } from "./types.js";
 
 // ---- harness -----------------------------------------------------------------
 
-// One allocation per file (test-support/port-allocation.test.ts).
-const PROXY_PORT = 19996;
+// #1702/#1719 — NO fixed port is claimed here. The proxy binds an ephemeral
+// port (0) and its URL is taken from the running server (`ProxyServer.port`,
+// which `createProxyServer` resolves from `server.address()`). The upstream
+// below is a fetch stub, never a socket.
+let PROXY_PORT = 0;
 const UPSTREAM_BASE = "http://127.0.0.1:39996"; // never dialed: fetch intercepted
 
 const CONFIG_DIR = join(homedir(), ".claudish");
-const REAL_CONFIG_PATH = join(CONFIG_DIR, "config.json");
+const REAL_CONFIG_PATH = sandboxedHomePath(join(CONFIG_DIR, "config.json"));
 let configBackup: string | null = null;
 let configExisted = false;
 
@@ -255,8 +259,8 @@ async function spin(failoverEnv: Record<string, string> = WALK_ENV): Promise<voi
   // so the NOMINAL attempt reaches a real upstream (a bare claude-* with no
   // map would go to the NativeHandler and 403 on #296 shape A; measured on
   // this file's first run: 8 × 403).
-  activeProxy = await createProxyServer(
-    PROXY_PORT,
+  const proxy = await createProxyServer(
+    0,
     undefined,
     undefined,
     false,
@@ -266,6 +270,8 @@ async function spin(failoverEnv: Record<string, string> = WALK_ENV): Promise<voi
       quiet: true,
     }
   );
+  activeProxy = proxy;
+  PROXY_PORT = proxy.port;
   resetFailoverForTests({ ...failoverEnv });
   setRoleNominalResolver((r) => (r === "sonnet" ? SONNET_NOMINAL : undefined));
 }

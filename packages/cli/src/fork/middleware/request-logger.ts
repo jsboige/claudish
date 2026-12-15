@@ -12,6 +12,14 @@ import { writeFile } from "fs/promises";
 import { inboundKeyFor } from "../../handlers/shared/inbound-keys.js";
 import { getInstanceId } from "../../instance-id.js";
 import { HOPS_HEADER } from "../server/relay.js";
+import {
+  type LedgerIdentity,
+  deriveCwdTail,
+  deriveSession8,
+  deriveSubagentFlag,
+  retainIdentity,
+  usageLedgerConfigured,
+} from "../usage-ledger.js";
 
 // Capture writes are FIRE-AND-FORGET on purpose. The old writeFileSync stalled the
 // ENTIRE event loop on every request (Bun is single-threaded) — over a Docker
@@ -58,6 +66,23 @@ export function requestNumberFor(reqLike: unknown): number {
   }
   const g = globalThis as Record<string, unknown>;
   return (g.__capN as number) ?? 0;
+}
+
+/**
+ * #1697 — the request number ONLY when the request object is keyed, i.e. this
+ * process logged it (`assignRequestNumber`). `undefined` otherwise.
+ *
+ * The usage ledger joins its end points to the identity retained at ingestion
+ * by this number, so it takes no fallback: `requestNumberFor`'s global-counter
+ * fallback hands an unkeyed caller (a test, a non-HTTP entry point) the LATEST
+ * request's number — harmless for a file name or a marker, but a borrowed
+ * number is a misattributed ledger line, and a handed stream's state would be
+ * consumed by a stranger's end point. Every ledger site uses this accessor.
+ */
+export function keyedRequestNumberFor(reqLike: unknown): number | undefined {
+  const raw = (reqLike as any)?.raw ?? reqLike;
+  if (raw && typeof raw === "object") return reqNumberMap.get(raw as Request);
+  return undefined;
 }
 
 /**
@@ -156,6 +181,95 @@ export function extractAttributionFields(body: Record<string, unknown>): Record<
 }
 
 /**
+ * #1697 — the ledger's identity, built AT INGESTION (a second bounded read of
+ * the system text, next to `extractAttributionFields`, whose envelope shape is
+ * a pinned contract and stays untouched). The point of building it here: the
+ * end point joins by request number and never re-reads the body.
+ * `subagent` (the `cc_is_subagent` flag) and `cwd_tail` (the
+ * `Primary working directory:` marker) are last-marker-wins rules over the
+ * WHOLE system text, so the loop reads every text block (bounded: 64 blocks /
+ * 256 KiB). Both mirror the Python readers (`scripts/lib/subagent_flag.py`,
+ * `scripts/lib/cwd_lane.py`) rule for rule. Never guesses: an absent marker is
+ * null.
+ */
+function buildLedgerIdentity(
+  body: Record<string, unknown>,
+  req: Request,
+  n: number
+): LedgerIdentity | null {
+  try {
+    const uid = (body.metadata as Record<string, unknown> | undefined)?.user_id;
+    const uidStr =
+      typeof uid === "string"
+        ? uid
+        : uid && typeof uid === "object" && typeof (uid as any).device_id === "string"
+          ? JSON.stringify(uid)
+          : "";
+    const dv = uidStr.match(/"device_id"\s*:\s*"([0-9a-f]{8})/);
+    const epRe = /cc_entrypoint=([^;\s]+)/;
+    const wlRe = /cc_workload=([^;\s]+)/;
+    let entrypoint: string | null = null;
+    let workload: string | null = null;
+    // Every text block, joined: `subagent` and `cwd_tail` are last-marker-wins
+    // rules over the WHOLE system text, so — unlike the attribution scan — this
+    // loop does not stop at the first block carrying the billing line. Bounded
+    // read: 64 blocks / 256 KiB, past which the marker is simply not sought.
+    const sysParts: string[] = [];
+    let sysChars = 0;
+    const scanText = (text: string): void => {
+      if (entrypoint === null) {
+        const ep = text.match(epRe);
+        if (ep) entrypoint = ep[1];
+      }
+      if (workload === null) {
+        const wl = text.match(wlRe);
+        if (wl) workload = wl[1];
+      }
+      if (sysChars < 262144) {
+        sysParts.push(text);
+        sysChars += text.length;
+      }
+    };
+    const sys = body.system;
+    if (typeof sys === "string") {
+      scanText(sys);
+    } else if (Array.isArray(sys)) {
+      for (const block of sys.slice(0, 64)) {
+        const b = block as Record<string, unknown>;
+        if (b?.type === "text" && typeof b.text === "string") scanText(b.text);
+      }
+    }
+    const sysText = sysParts.join("\n");
+    return {
+      req_n: n,
+      ts_req: new Date().toISOString(),
+      // machine / workspace / lane: the capture envelope's own sanitizing, so
+      // the ledger value IS the envelope value the readers attribute by.
+      machine: sanitizeToken(req.headers.get("x-claudish-machine")),
+      workspace: sanitizeToken(req.headers.get("x-claudish-workspace")),
+      lane: sanitizeHarnessLane(req.headers.get("x-claudish-lane")) || null,
+      inbound_key: inboundKeyFor(req) || null,
+      // The JSON-key fallback form is read only when no billing header exists;
+      // the messages are not searched (that is where a prose echo would live).
+      subagent: deriveSubagentFlag(
+        sysText,
+        `${sysText}\n${uidStr}\n${JSON.stringify(body.metadata ?? "")}`
+      ),
+      cwd_tail: deriveCwdTail(sysText),
+      session8: deriveSession8(uidStr),
+      device8: dv ? dv[1] : null,
+      // The reader takes `cc_entrypoint=([^;\s]+)` as it stands: bounded, never
+      // rewritten, so a ledger table reconciles with a capture table.
+      entrypoint: boundToken(entrypoint),
+      workload: boundToken(workload),
+      model_req: typeof body.model === "string" ? body.model : null,
+    };
+  } catch {
+    return null; // identity is best-effort: the request serves without a ledger join
+  }
+}
+
+/**
  * #1055 CR N6 — the ONE harness-lane sanitizer, exported from the g1 site so
  * the attribution key (capture envelope) and the budget ledger key (#1060)
  * cannot drift apart. Leading dot refused (#1060 CR N1): the dot-only lanes
@@ -166,6 +280,19 @@ export function extractAttributionFields(body: Record<string, unknown>): Record<
 export function sanitizeHarnessLane(raw: string | null | undefined): string {
   const s = (raw ?? "").replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 64);
   return s.startsWith(".") ? "" : s;
+}
+
+/** [a-zA-Z0-9._-], bounded — client-supplied values that land on disk. */
+function sanitizeToken(raw: string | null | undefined, maxLen = 64): string | null {
+  if (!raw) return null;
+  const cleaned = raw.replace(/[^a-zA-Z0-9._-]/g, "").slice(0, maxLen);
+  return cleaned || null;
+}
+
+/** Bounded only (#1697): a value a reader takes as it stands is never rewritten. */
+function boundToken(raw: string | null | undefined, maxLen = 128): string | null {
+  if (!raw) return null;
+  return raw.slice(0, maxLen) || null;
 }
 
 export function logRequest(
@@ -228,6 +355,15 @@ export function logRequest(
   // [ttft]/[resp] markers must label the request that spawned them even when
   // capture is off.
   const n = assignRequestNumber(req);
+
+  // #1697 — retain the ledger identity at INGESTION, in a bounded table keyed by
+  // the request number; the capture's end point joins it later (no second body
+  // scan at response time). No-op unless the ledger is configured and not
+  // kill-switched — the identity is a second bounded read of the system text.
+  if (usageLedgerConfigured()) {
+    const identity = buildLedgerIdentity(body, req, n);
+    if (identity) retainIdentity(identity);
+  }
 
   // Full-body capture (temporary diagnostic — gated by CLAUDISH_CAPTURE_DIR env).
   // Disabled when the env var is unset, so this is a no-op in normal operation.

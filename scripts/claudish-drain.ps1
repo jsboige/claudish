@@ -178,6 +178,19 @@
 #   OUTCOME aborted (<reason>: zero at decision, <K> stream(s) at action [+ <P> client(s) awaiting their first byte] - nothing restarted) (wall <W>s)
 # A SILENT action sample (no door answers at that instant) is the same
 # abort: the wait's own rule, a dead door is not a zero.
+# #1709 - and a THIRD time, right before the verb. Between the action sample
+# and the verb the drain arms the freeze, runs the #368 tick and asks the
+# #1617 lag refusal, and on a seat without the admission freeze nothing
+# there stops an admission (measured 13/12: a client admitted 1.4 s after a
+# zero at the action sample, the verb 4 s after that). The
+# pre-verb sample is the same gate, read after the lag refusal and right
+# before the verb; a freeze taken is released by the wrapper on the abort,
+# as it is for the #1617 refusal:
+#   OUTCOME aborted (<reason>: zero at decision and at action, <K> stream(s) right before the verb [+ <P> client(s) awaiting their first byte] - nothing restarted) (wall <W>s)
+#   OUTCOME aborted (<reason>: zero at decision and at action, no /health signal right before the verb - nothing restarted) (wall <W>s)
+# Under the switch "no client interrupted" is written only once that third
+# sample is a zero too. What stays open is the milliseconds between the
+# sample and the verb. The default drain pays no pre-verb read.
 # <W> is the WALL-CLOCK wait and <N> the nominal poll count the line has
 # always carried (#1310): a slow door makes the two differ, and a reader
 # of the OUTCOME line alone must see the real one.
@@ -199,8 +212,9 @@
 #            capture named in the output.
 # Those are the LAUNCHER's codes. The child itself exits 0 (the gesture
 # happened), 1 (it failed, was refused, deferred or was a no-op) or, with
-# -RequireZero only, 2 (no zero was observed, nothing was done — #1466; or
-# the zero was gone at the action sample — #1541).
+# -RequireZero only, 2 (no zero was observed, nothing was done — #1466; the
+# zero was gone at the action sample — #1541; or right before the verb —
+# #1709).
 # Known limit, loud by design: a -Reason VALUE that starts like a parameter
 # name ("-Recreate …") makes the child die at parameter binding — exit 3 with
 # the binding error in the stderr capture, never a silent no-op.
@@ -1967,6 +1981,10 @@ function Invoke-ClaudishDrainedRestartImpl {
         }
         # For the caller's record (#1321): what this gesture cuts.
         $script:DrainCutClients = if ($null -ne $active) { $cutTotal } else { $null }
+        # #1709 — under -RequireZero the "no client interrupted" sentence is
+        # withheld from this instant ('' = nothing withheld) and written at
+        # the pre-verb sample instead; the else branch below says why.
+        $zeroClaim = ''
         if ($null -eq $active) {
             # signal lost mid-drain; already logged
         } elseif ($active -gt 0) {
@@ -1977,7 +1995,21 @@ function Invoke-ClaudishDrainedRestartImpl {
             # Naming it is the whole point: "0 in flight" would be a lie.
             Write-DrainLog "RESTART ($Reason): started at $initial stream(s), waited ${waited}s, 0 stream(s) but $pending client(s) awaiting their first byte$servedBy — those will see 'Connection lost' with nothing served."
         } else {
-            Write-DrainLog "RESTART ($Reason): started at $initial stream(s), waited ${waited}s, 0 in flight$servedBy — no client interrupted"
+            # #1709 — under -RequireZero this sentence is a claim about the
+            # GESTURE, and at the decision instant the gesture is still two
+            # gates away: the action sample (#1541), then the pre-verb sample
+            # below. Measured 13/12 on ai-01: 0 here and 0 at the action
+            # sample, a client admitted 1.4 s later during the #368 tick, the
+            # verb 4 s after that — and this line in the journal of a run
+            # that cut its stream. Under the switch the line is written only
+            # once the pre-verb sample is a zero too. Without the switch
+            # nothing moves: the drain always lands, and the line stays the
+            # wait's own summary, where it always stood.
+            if ($RequireZero) {
+                $zeroClaim = "RESTART ($Reason): started at $initial stream(s), waited ${waited}s, 0 in flight$servedBy — no client interrupted"
+            } else {
+                Write-DrainLog "RESTART ($Reason): started at $initial stream(s), waited ${waited}s, 0 in flight$servedBy — no client interrupted"
+            }
         }
     }
 
@@ -2012,8 +2044,9 @@ function Invoke-ClaudishDrainedRestartImpl {
             # NOT decided here, on purpose: a client admitted AFTER this
             # sample, during the tick below (on a consenting seat the freeze
             # shuts that window; elsewhere it stays open for the tick's
-            # length — a second sample right before the verb would be the
-            # complete form, out of this grain's scope).
+            # length) is the pre-verb sample's, read right before the verb
+            # (#1709 — measured 13/12: a client admitted 1.4 s after a zero
+            # read here, the verb 4 s later).
             $actionSilent = $null -eq $preHealth
             $actionActive = $null
             $actionPending = $null
@@ -2133,6 +2166,71 @@ function Invoke-ClaudishDrainedRestartImpl {
     try {
         $startedAtBeforeRaw = [string](@(docker inspect --format '{{.State.StartedAt}}' $Container 2>$null) | Select-Object -First 1)
     } finally { $ErrorActionPreference = $prevEapNoOpBefore }
+    if ($RequireZero) {
+        # #1709 — the pre-verb sample: a THIRD gate, the same ask as #1541's,
+        # asked one last time right before the verb. Between the action sample
+        # and this point the drain arms the freeze, runs the #368 tick
+        # (bounded by -FailoverTickTimeoutSec, 120 s at the default) and asks
+        # the #1617 lag refusal — and on a seat without the admission freeze
+        # nothing in there stops an admission. Measured 13/12 on ai-01
+        # (sidecar, no-consent): the action sample read 0, a client was
+        # admitted 1.4 s later during the tick, the verb landed 4 s after
+        # that and cut its stream 33 s in — under a journal line that said
+        # "no client interrupted". This closes the window #1541 left open on
+        # purpose. What stays open is the milliseconds between this read and
+        # the verb: the runbook says so, it does not promise a zero.
+        # Same predicate as the action sample, the wait's own (#1262): a
+        # stream or a client awaiting its first byte is not a zero, and a
+        # SILENT sample aborts too (a dead door is not a zero). Same abort
+        # family — hence the same exit 2 for the standalone form.
+        # Unlike the action sample this gate sits AFTER the freeze is armed:
+        # on a consenting seat the flag is on disk when the abort returns,
+        # and the wrapper's finally releases it, exactly as it does for the
+        # #1617 refusal right above. That refusal keeps precedence: a
+        # recreate that would lose markers refuses before paying this read.
+        # #1265 (ONE read per turn) is carried on purpose, not slipped past:
+        # the default drain pays no pre-verb read (its count is pinned where
+        # it always was); under -RequireZero the gesture costs ONE read more
+        # than before — this one, counted in the suite.
+        # Read AFTER the no-op bracket's StartedAt reading, so that only the
+        # verb's own invocation separates the sample from the gesture. The
+        # bracket now spans this read: a container restarted by someone else
+        # during it would read as this verb's own restart — the exposure the
+        # reading already had for the milliseconds up to the verb, widened by
+        # one /health read, against a cut window widened by a whole
+        # `docker inspect` call were the order the other way.
+        $verbHealth = Get-ClaudishProxyHealthFromDoors -Doors $probeDoors
+        $verbSampleAt = Get-Date
+        $verbSilent = $null -eq $verbHealth
+        $verbActive = $null
+        $verbPending = $null
+        if (-not $verbSilent) {
+            $verbActive = $verbHealth.ActiveStreams
+            $verbPending = $verbHealth.PendingRequests
+        }
+        $verbShown = if ($verbSilent) { 'no-signal' } else { $verbActive }
+        # How long the window between the two gates stayed open — the tick's
+        # seconds here, not the decision->action milliseconds.
+        $verbDelayMs = [int](($verbSampleAt - $preRestartAt).TotalMilliseconds)
+        Write-DrainLog "RESTART ($Reason): action->verb ${verbDelayMs}ms; streams at decision $decisionCount, at action $($preRestartCount), right before the verb $verbShown"
+        if ($verbSilent -or -not ($verbActive -le 0 -and $verbPending -le 0)) {
+            $pendingNote = ''
+            if ($null -ne $verbPending -and $verbPending -gt 0) { $pendingNote = " + $verbPending client(s) awaiting their first byte" }
+            if ($verbSilent) {
+                Write-DrainLog "RESTART ABORTED ($Reason): waited ${waited}s for a true zero, read $decisionCount at decision and $($preRestartCount) at action — the pre-verb sample came back silent (no door answered: $($probeDoors -join ', ')) — nothing restarted (-RequireZero, #1709)$wallTag"
+                Write-DrainOutcome "aborted" "${Reason}: zero at decision and at action, no /health signal right before the verb — nothing restarted" $wallTag
+            } else {
+                Write-DrainLog "RESTART ABORTED ($Reason): waited ${waited}s for a true zero, read $decisionCount at decision and $($preRestartCount) at action — the pre-verb sample read $verbActive stream(s)$pendingNote — nothing restarted (-RequireZero, #1709)$wallTag"
+                Write-DrainOutcome "aborted" "${Reason}: zero at decision and at action, $verbActive stream(s) right before the verb$pendingNote — nothing restarted" $wallTag
+            }
+            # #1321 — no gesture: what it cuts is unset, as for the #1541 abort.
+            $script:DrainCutClients = $null
+            return $false
+        }
+        # The sentence the decision instant withheld under the switch: three
+        # readings stand behind it now — decision, action, and this one.
+        if ($zeroClaim) { Write-DrainLog $zeroClaim }
+    }
     # -t must match stop_grace_period (120s, docker-compose.yml): the CLI flag
     # governs how long Docker waits between SIGTERM and SIGKILL, and without it
     # a docker-daemon default (10s) can truncate the graceful window #57 added.
@@ -2495,7 +2593,12 @@ function Get-DrainFailoverTickState {
     if (-not (Test-Path -LiteralPath $path)) { return $null }
     $state = $null
     try {
-        $raw = Get-Content -LiteralPath $path -Raw -ErrorAction Stop
+        # UTF-8 BY NAME: the collector writes this file as UTF-8 without a
+        # BOM (Write-CollectorState). Under Windows PowerShell 5.1 Get-Content
+        # decodes as the ANSI code page when no encoding is named (#1617,
+        # measured po-2028, 13/12), which mangles every non-ASCII character
+        # of the ring and the reasons read back here.
+        $raw = Get-Content -LiteralPath $path -Raw -Encoding UTF8 -ErrorAction Stop
         if (-not [string]::IsNullOrWhiteSpace($raw)) { $state = $raw | ConvertFrom-Json }
     } catch {
         # A corrupt state is the collector's own not-measured shape: report

@@ -11,7 +11,7 @@ import type { BaseAPIFormat } from "../../../adapters/base-api-format.js";
 import type { MiddlewareManager } from "../../../middleware/manager.js";
 import { log } from "../../../logger.js";
 import { createResponseCapture } from "../response-capture.js";
-import { requestNumberFor } from "../../../fork/middleware/request-logger.js";
+import { keyedRequestNumberFor, requestNumberFor } from "../../../fork/middleware/request-logger.js";
 import { messageStartUsage } from "./message-start-usage.js";
 import { sseDataPayload } from "./sse-line.js";
 import { toAnthropicUsage } from "./usage-cache-split.js";
@@ -39,8 +39,12 @@ export function createGeminiSseStream(
   // had before bb170b97: a lane that emits and captures nothing is invisible to
   // every capture analysis, and its absence reads as "no traffic on this lane"
   // rather than "this lane is not instrumented". Mandate: capture every lane.
+  // #1697 — the same capture feeds the usage ledger (status handed once here).
   const reqN = requestNumberFor(c.req);
-  const cap = createResponseCapture("gemini", opts.modelName, true, reqN);
+  const cap = createResponseCapture("gemini", opts.modelName, true, reqN, {
+    status: response.status,
+    ledgerReqN: keyedRequestNumberFor(c.req),
+  });
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
   let isClosed = false;
@@ -60,6 +64,8 @@ export function createGeminiSseStream(
       const send = (event: string, data: any) => {
         if (!isClosed) {
           controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+          // #1697 — the usage ledger reads the frame the client just received.
+          if (event === "message_start" || event === "message_delta") cap.usageFrame(data);
         }
       };
 

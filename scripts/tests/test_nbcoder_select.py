@@ -359,6 +359,91 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual(report[1]["claim"], "blocked(rc=2: not-scoped-or-io)")
             self.assertIn("myia-po-2027:CoursIA-2", report[1]["claim_note"])
 
+    def test_claim_note_is_the_verdict_line_not_a_diagnosis_line(self):
+        """12/12 (po-2028:claudish, measured on CoursIA#30807): the organ prints
+        its DIAGNOSIS lines before its VERDICT. The note was the first of those
+        -- `WARN: glob sans correspondance … (lane myia-po-2023:CoursIA)` -- and
+        read as a creation-glob refusal, while the verdict line named the cause:
+        another lane's active claim. A creation target matches no tracked file
+        by construction, so the diagnosis is ALWAYS there, first, on a creation
+        grain the organ rightly refuses. The stderr below replays the measured
+        one line for line (issue number adapted to this fixture)."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = make_repo(root)
+            add_claim_script(repo, 1)
+            (repo / "scripts" / "check_lane_claim.py").write_text(
+                '''import sys
+sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+sys.stderr.write('WARN: glob sans correspondance : "Series/T-01-CSharp.ipynb" (lane myia-po-2023:CoursIA)\\n')
+sys.stderr.write('WARN: glob sans correspondance : "scripts/notebook_tools/twin_pairs.d/t-01.yaml" (lane myia-po-2023:CoursIA)\\n')
+sys.stderr.write('SCOPE_DEAD_GLOB: your declared scope contains globs that match zero tracked files in this repo. The verdict below clears if no lane blocks.\\n')
+sys.stderr.write('\\nBLOCKED: another lane holds an active claim on #1: myia-po-2023:CoursIA (@myia-po-2023, 2026-12-12 01:38:24 UTC).\\n')
+sys.stderr.write('Claimed scopes (marker-line excerpts -- #10395 Variante 2):\\n')
+sys.stderr.write('  - myia-po-2023:CoursIA: lane myia-po-2023:CoursIA -- paths: Series/T-01-CSharp.i\\u2026\\n')
+sys.stderr.write('Do not start -- pick another grain, post a scope-narrowing `[CLAIMED] paths: ...`, or wait for release.\\n')
+sys.exit(1)
+''', encoding="utf-8")
+            report = ns.run_preflight(repo, FakeIdentity(self.routes()), [1],
+                                      "myia-po-2028:claudish", [], root, pin="HEAD")
+            self.assertEqual(report[1]["verdict"], "BLOCKED", report[1])
+            self.assertEqual(report[1]["claim"], "blocked(rc=1)")
+            self.assertEqual(
+                report[1]["claim_note"],
+                "BLOCKED: another lane holds an active claim on #1: "
+                "myia-po-2023:CoursIA (@myia-po-2023, 2026-12-12 01:38:24 UTC).")
+            self.assertNotIn("glob sans correspondance", report[1]["claim_note"])
+            self.assertNotIn("Do not start", report[1]["claim_note"])
+
+    def test_claim_note_ignores_the_explainers_printed_after_the_verdict(self):
+        """The organ's `DEAD-SCOPE LOCK` and `LOCKED (v2)` blocks EXPLAIN a
+        `BLOCKED:` verdict printed just before them; neither is the cause."""
+        stderr = ("\nBLOCKED: another lane holds an active claim on #1: x.\n"
+                  "Claimed scopes (marker-line excerpts -- #10395 Variante 2):\n"
+                  "  - x: lane x -- [CLAIMED]\n\n"
+                  "DEAD-SCOPE LOCK (#12905): the blocker(s) above hold a `paths:` "
+                  "scope that matches NO tracked file yet.\n"
+                  "  - lane x -- declared scope matches zero tracked files\n\n"
+                  "LOCKED (v2): the issue is resolved on main by a MERGED PR.\n")
+        self.assertEqual(ns.claim_cause_line(stderr),
+                         "BLOCKED: another lane holds an active claim on #1: x.")
+
+    def test_claim_note_survives_undecodable_bytes_from_the_organ(self):
+        """12/12 (po-2028:claudish): the reader thread of a strict
+        `encoding="utf-8"` subprocess died on one undecodable byte and handed
+        back an EMPTY stderr -- the verdict stayed BLOCKED on the exit code, but
+        the cause line was gone. The reader now replaces what it cannot decode,
+        so the organ's verdict line survives byte-level noise."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = make_repo(root)
+            add_claim_script(repo, 1)
+            (repo / "scripts" / "check_lane_claim.py").write_text(
+                "import sys\n"
+                "sys.stderr.buffer.write(b'BLOCKED: caf\\xe9 -- another lane\\n')\n"
+                "sys.exit(1)\n", encoding="utf-8")
+            report = ns.run_preflight(repo, FakeIdentity(self.routes()), [1],
+                                      "myia-po-2028:claudish", [], root, pin="HEAD")
+            self.assertEqual(report[1]["verdict"], "BLOCKED", report[1])
+            self.assertEqual(report[1]["claim"], "blocked(rc=1)")
+            self.assertEqual(report[1]["claim_note"],
+                             "BLOCKED: caf\ufffd -- another lane")
+
+    def test_claim_note_falls_back_to_the_first_spoken_line(self):
+        """An organ that printed no verdict line is still reported, never hidden:
+        the `Blocked-by:` shape pinned by the #11755 test above keeps the first
+        non-indented line, and the indented blocker details never become the
+        note."""
+        self.assertEqual(
+            ns.claim_cause_line("  - lane x -- detail\nBlocked-by: myia-po-2027:CoursIA-2\n"),
+            "Blocked-by: myia-po-2027:CoursIA-2")
+        self.assertEqual(ns.claim_cause_line(""), "")
+        self.assertEqual(ns.claim_cause_line(None), "")
+        self.assertEqual(
+            ns.claim_cause_line("NOT_SCOPED: this call's declared scope is entirely dead"),
+            "NOT_SCOPED: this call's declared scope is entirely dead")
+        self.assertLessEqual(len(ns.claim_cause_line("BLOCKED: " + "x" * 400)), 160)
+
     def test_reporting_path_survives_an_absent_tmp_root(self):
         """23/11: the default tmp-root under %TEMP% had been swept; the plain
         reporting path crashed writing its PR-file cache. It now creates it."""

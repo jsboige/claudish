@@ -33,6 +33,7 @@ import { join } from "node:path";
 import { createProxyServer } from "./proxy-server.js";
 import { createRelayState } from "./fork/server/relay.js";
 import { getInstanceId } from "./instance-id.js";
+import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import type { ProxyServer } from "./types.js";
 
 // ---- harness -----------------------------------------------------------------
@@ -46,7 +47,7 @@ const HUB_BASE = "http://127.0.0.1:19981"; // fake upstream hub (prefix-intercep
 const ENDPOINT_BASE = "http://127.0.0.1:19982"; // fake local custom endpoint (prefix-intercepted)
 
 const CONFIG_DIR = join(homedir(), ".claudish");
-const REAL_CONFIG_PATH = join(CONFIG_DIR, "config.json");
+const REAL_CONFIG_PATH = sandboxedHomePath(join(CONFIG_DIR, "config.json"));
 let configBackup: string | null = null;
 let configExisted = false;
 

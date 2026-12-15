@@ -49,15 +49,20 @@ import { resetFailoverForTests, setRoleNominalResolver } from "./fork/failover.j
 import { PROBE_HEADER, PROBE_MARKER } from "./handlers/shared/liveness-probe.js";
 import { UPSTREAM_ERROR_HEADER, UPSTREAM_ERROR_MARKER } from "./handlers/shared/upstream-error-marker.js";
 import { createProxyServer } from "./proxy-server.js";
+import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import type { ProxyServer } from "./types.js";
 
 // ---- harness -----------------------------------------------------------------
 
-const PROXY_PORT = 19997;
+// #1702/#1719 — NO fixed port is claimed here. The proxy binds an ephemeral
+// port (0) and its URL is taken from the running server (`ProxyServer.port`,
+// which `createProxyServer` resolves from `server.address()`). The upstream
+// below is a fetch stub, never a socket.
+let PROXY_PORT = 0;
 const UPSTREAM_BASE = "http://127.0.0.1:39997"; // never dialed: fetch intercepted
 
 const CONFIG_DIR = join(homedir(), ".claudish");
-const REAL_CONFIG_PATH = join(CONFIG_DIR, "config.json");
+const REAL_CONFIG_PATH = sandboxedHomePath(join(CONFIG_DIR, "config.json"));
 let configBackup: string | null = null;
 let configExisted = false;
 
@@ -303,8 +308,8 @@ afterEach(async () => {
 });
 
 async function spin(): Promise<void> {
-  activeProxy = await createProxyServer(
-    PROXY_PORT,
+  const proxy = await createProxyServer(
+    0,
     undefined,
     undefined,
     false,
@@ -312,6 +317,8 @@ async function spin(): Promise<void> {
     { sonnet: SONNET_NOMINAL, haiku: HAIKU_NOMINAL },
     { quiet: true }
   );
+  activeProxy = proxy;
+  PROXY_PORT = proxy.port;
   resetFailoverForTests({});
   setRoleNominalResolver((r) => (r === "sonnet" ? SONNET_NOMINAL : r === "haiku" ? HAIKU_NOMINAL : undefined));
 }

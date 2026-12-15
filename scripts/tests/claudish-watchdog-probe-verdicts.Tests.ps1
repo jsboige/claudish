@@ -392,6 +392,22 @@ Describe 'The watchdog main flow on a blind probe (#1637)' {
         $script:BlindBlock | Should -Match '(?s)if \(\$wasBlind\) \{[^}]*Set-State -ProbeBlind 0'
     }
 
+    It 'the blind branch closes an open upstream-slow episode before it resets the streak (#1321 (b))' {
+        $blind = [regex]::Match($script:BlindBlock, '(?s)if \(\$result\.Blind\) \{.*?\n\}').Value
+        $blind | Should -Match '(?s)Complete-UpstreamSlowEpisode -State \$state -UptimeHours \$uptimeHours -Verdict "probe-blind".*Set-State -ConsecutiveHangs 0 -ConsecutiveUpstreamSlow 0 -ProbeBlind 1'
+    }
+
+    It 'every reset of the upstream-slow streak after Step 4 has its closing call: one each' {
+        # The rebase onto #1713 added a fifth reset site (this branch); the
+        # invariant is that no site resets the streak without closing it.
+        $step4 = $script:WatchdogSrc.IndexOf('# Step 4: Real tool-call streaming test')
+        $flow = $script:WatchdogSrc.Substring($step4)
+        $resets = [regex]::Matches($flow, 'Set-State\b[^\r\n]*-ConsecutiveUpstreamSlow 0\b').Count
+        $closes = [regex]::Matches($flow, 'Complete-UpstreamSlowEpisode -State \$state\b').Count
+        $resets | Should -Be 5
+        $closes | Should -Be $resets
+    }
+
     It 'probe-blind is the only probe-journal outcome, and it is written after Step 4 alone' {
         $calls = [regex]::Matches($script:WatchdogSrc, 'Write-ProbeJournal -Outcome "([a-z-]+)"')
         $calls.Count | Should -Be 1

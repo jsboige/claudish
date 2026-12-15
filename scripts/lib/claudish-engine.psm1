@@ -2596,10 +2596,15 @@ function Invoke-DockerEventsBounded {
         if (-not $exited) { try { $p.Kill() } catch {} }
 
         $lines = @()
-        try { $lines = @(Get-Content -LiteralPath $outFile -ErrorAction SilentlyContinue) } catch { $lines = @() }
+        # UTF-8 BY NAME (#1617, measured po-2028, 13/12). docker writes the
+        # container's log as UTF-8; under Windows PowerShell 5.1 Get-Content
+        # decodes as the ANSI code page when no encoding is named, so a
+        # non-ASCII character of a [Failover] marker (an arrow) reached the
+        # journal as mojibake. pwsh 7 defaults to UTF-8: no change there.
+        try { $lines = @(Get-Content -LiteralPath $outFile -Encoding UTF8 -ErrorAction SilentlyContinue) } catch { $lines = @() }
         $errText = ''
         try {
-            $raw = Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue
+            $raw = Get-Content -LiteralPath $errFile -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
             if ($null -ne $raw) { $errText = [string]$raw }
         } catch { $errText = '' }
 
