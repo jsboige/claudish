@@ -35,8 +35,10 @@ param(
     #
     # The gap line compares the previous cycle's header against 1.5 x this
     # value. The install line schedules /mo 15; a seat scheduled differently
-    # passes its own number. A wrong one turns every late cycle into a gap,
-    # or hides every real one.
+    # passes its own number. When the caller does NOT pass it, the script
+    # derives the cadence from the log's own header spacing (po-2026 runs
+    # every 5 min and passed nothing: 134 holes >= 10 min stayed unnamed
+    # under the 15-min default, threshold 22.5 min).
     [ValidateRange(1, 1440)][int]$CadenceMinutes = 15,
 
     # #1637 - the deployment env file the stream probe reads
@@ -53,6 +55,13 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+# #1242 - did the caller DECLARE the cadence, or is 15 only the default?
+# $PSBoundParameters is read where the script's own parameters were bound
+# (dot-source and -File alike). Undeclared: Write-WatchdogGapNotice asks
+# Get-WatchdogObservedCadence, the log's median header spacing, and keeps
+# the default only when the tail is too short to tell.
+$CadenceWasDeclared = $PSBoundParameters.ContainsKey('CadenceMinutes')
 
 # Fail loudly rather than log nowhere. With $ErrorActionPreference = "Stop" an
 # unwritable log path kills this script at its first Add-Content, before it can
@@ -1300,11 +1309,20 @@ function Write-WatchdogGapNotice {
         }
     )
     try {
-        $d = Get-WatchdogGapDecision -LogTail $LogTail -NowLocal $NowLocal -CadenceMinutes $CadenceMinutes
+        # #1242 - a seat whose task did not pass -CadenceMinutes is not bound
+        # to the 15-min default: the log's own header spacing decides (the
+        # observed cadence falls back to $CadenceMinutes when the tail is too
+        # short to tell). A declared cadence stays authoritative.
+        $effectiveCadence = $CadenceMinutes
+        if (-not $CadenceWasDeclared) {
+            $observed = Get-WatchdogObservedCadence -LogTail $LogTail
+            if ($null -ne $observed) { $effectiveCadence = $observed }
+        }
+        $d = Get-WatchdogGapDecision -LogTail $LogTail -NowLocal $NowLocal -CadenceMinutes $effectiveCadence
         if (-not $d.IsGap) { return }
         $boot = $null
         try { $boot = & $BootProbe } catch { $boot = $null }
-        $d = Get-WatchdogGapDecision -LogTail $LogTail -NowLocal $NowLocal -CadenceMinutes $CadenceMinutes -BootLocal $boot
+        $d = Get-WatchdogGapDecision -LogTail $LogTail -NowLocal $NowLocal -CadenceMinutes $effectiveCadence -BootLocal $boot
         Write-Log $d.Line
     }
     catch {
