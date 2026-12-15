@@ -36,6 +36,8 @@ Instrument notes:
 files; `--sessions` joins a `live-consumption.py --json` export to name seats.
 Optional `--declared` compares five-field schedules (local UTC+1 by default): a
 fire matches a slot from its scheduled minute through +30 minutes, inclusive.
+Opening clusters can be censored; sub-half-period clusters are treated as continuations.
+A window over 31 days or fewer than two fully observable slots is unobservable.
 AUTONOMOUS sidecars are invisible, continuous sessions hide fires, and cadences
 of 3 hours or longer need several days of ledger. Compare with lane declarations.
 

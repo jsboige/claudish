@@ -7,9 +7,11 @@ or more needs several days of ledger files. A fire making no request is invisibl
 """
 
 import argparse
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 import json
+import sys
 from pathlib import Path
 
 
@@ -46,20 +48,25 @@ def declarations(path):
     if not path:
         return {}
     text = Path(path).read_text(encoding='utf-8')
-    if text.lstrip().startswith('{'):
-        result = json.loads(text)
-        if not isinstance(result, dict):
-            raise ValueError('declarations must be an object')
-        return result
+    if text.lstrip().startswith(('{', '[')):
+        try:
+            result = json.loads(text)
+            if not isinstance(result, dict):
+                raise ValueError('declarations must be an object')
+            return result
+        except ValueError as exc:
+            print(f'warning: malformed declarations JSON: {exc}', file=sys.stderr)
+            return {}
     result = {}
-    for line in text.splitlines():
+    for number, line in enumerate(text.splitlines(), 1):
         line = line.strip()
         if not line or line.startswith('#'):
             continue
-        if '=' in line:
-            seat, expression = line.split('=', 1)
-        else:
-            seat, expression = line.split(None, 1)
+        parts = line.split('=', 1) if '=' in line else line.split(None, 1)
+        if len(parts) != 2 or not all(part.strip() for part in parts):
+            print(f'warning: malformed declaration on line {number}', file=sys.stderr)
+            continue
+        seat, expression = parts
         result[seat.strip()] = expression.strip()
     return result
 
@@ -176,26 +183,70 @@ def run(args):
             expression = declared[seat]
             verdict = 'unsupported expression'
             slots = []
+            eligible = []
+            censored = 0
             try:
                 minutes, hours = parse_expression(expression)
-                if first and last:
+                # Refuse a verdict on pathological spans rather than walking billions
+                # of minutes or silently clipping a potentially meaningful window.
+                if (not first or not last or last - first > timedelta(days=31)
+                        or args.offset_max_min > 1440):
+                    verdict = 'unobservable'
+                else:
                     slots = list(slots_between(first, last, minutes, hours, tz))
                     continuous = any(len(s['fires']) == 1 and
                                      (timestamp(s['fires'][0]['end']) - timestamp(s['fires'][0]['start'])).total_seconds() >= (last - first).total_seconds() * .8
                                      for s in sessions)
-                    if len(slots) < 2 or continuous or not sessions:
+                    # The schedule may be irregular: its shortest daily interval
+                    # is the conservative bound for merging a silent tool call.
+                    daily = sorted(h * 60 + m for h in hours for m in minutes)
+                    period = min(b - a for a, b in zip(daily, daily[1:] + [daily[0] + 1440]))
+                    starts = []
+                    censored = 0
+                    for session in sessions:
+                        previous = None
+                        for fire in session['fires']:
+                            start = timestamp(fire['start'])
+                            if start - first <= timedelta(minutes=args.gap):
+                                censored += 1
+                                continue
+                            if previous is not None and (start - previous).total_seconds() < period * 30:
+                                continue
+                            previous = start
+                            starts.append(start)
+                    # A trailing slot is not judged until its entire tolerance
+                    # interval is covered. Similarly, a censored opening cluster
+                    # cannot establish whether a slot near the left edge fired.
+                    eligible = [slot for slot in slots
+                                if slot + timedelta(minutes=args.offset_max_min) <= last
+                                and (not censored or slot > first + timedelta(minutes=args.gap))]
+                    candidates = list(slots_between(first - timedelta(minutes=args.offset_max_min), last, minutes, hours, tz))
+                    tolerance = timedelta(minutes=args.offset_max_min)
+                    def on_phase(start):
+                        index = bisect_right(candidates, start) - 1
+                        return index >= 0 and start - candidates[index] <= tolerance
+                    phase_ok = all(on_phase(start) for start in starts)
+                    ordered_starts = sorted(starts)
+                    index = 0
+                    all_slots_matched = True
+                    for slot in eligible:
+                        while index < len(ordered_starts) and ordered_starts[index] < slot:
+                            index += 1
+                        if index == len(ordered_starts) or ordered_starts[index] - slot > tolerance:
+                            all_slots_matched = False
+                            break
+                        index += 1
+                    if len(eligible) < 2 or continuous or not sessions:
                         verdict = 'unobservable'
                     else:
-                        candidates = list(slots_between(first - timedelta(minutes=args.offset_max_min), last, minutes, hours, tz))
-                        starts = [timestamp(f['start']) for s in sessions for f in s['fires']]
-                        verdict = 'match' if all(any(timedelta(0) <= start - slot <= timedelta(minutes=args.offset_max_min) for slot in candidates) for start in starts) else 'mismatch'
-                else:
-                    verdict = 'unobservable'
+                        verdict = 'match' if phase_ok and all_slots_matched else 'mismatch'
+
             except (ValueError, TypeError, OverflowError):
                 pass
             data['declared'] = {'expression': expression, 'verdict': verdict,
-                                'expected_slots': [iso(slot) for slot in slots]}
-            print(f'   declared={expression} {verdict}')
+                                'expected_slots': [iso(slot) for slot in slots],
+                                'eligible_slots': len(eligible), 'censored_clusters': censored}
+            print(f'   declared={expression} {verdict} slots={len(eligible)} censored={censored}')
         result['seats'][seat] = data
     if args.json:
         Path(args.json).write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')

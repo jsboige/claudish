@@ -104,6 +104,41 @@ class CronFireProbeTests(unittest.TestCase):
         self.assertEqual(session["cron_requests"], 2)
         self.assertEqual(len(session["fires"]), 2)
 
+    def test_missing_expected_fire_is_mismatch(self):
+        rows = [record(0, workload='interactive'), record(23), record(263),
+                record(300, workload='interactive')]
+        self.assertEqual(self.declared_run(rows, '23 */2 * * *')['verdict'], 'mismatch')
+
+    def test_first_cluster_is_censored(self):
+        rows = [record(0, workload='interactive'), record(1), record(55),
+                record(175), record(210, workload='interactive')]
+        self.assertEqual(self.declared_run(rows, '25 */2 * * *')['verdict'], 'match')
+
+    def test_silent_tool_gap_is_continuation(self):
+        rows = [record(0, workload='interactive'), record(23), record(63),
+                record(143), record(183), record(200, workload='interactive')]
+        self.assertEqual(self.declared_run(rows, '23 */2 * * *')['verdict'], 'match')
+
+    def test_far_future_window_is_bounded(self):
+        self.write_ledger([record(0), {'ts_req': '2099-01-01T00:00:00Z',
+                           'machine': 'machine-a', 'session8': 'aaaaaaaa'}])
+        self.declared.write_text('{"machine-a:?aaaaaaaa": "0 * * * *"}', encoding='utf-8')
+        result = subprocess.run([sys.executable, '-I', str(SCRIPT), str(self.ledger),
+                                 '--declared', str(self.declared), '--json', str(self.output)],
+                                capture_output=True, timeout=3)
+        self.assertEqual(result.returncode, 0)
+        data = json.loads(self.output.read_text(encoding='utf-8'))
+        self.assertEqual(data['seats']['machine-a:?aaaaaaaa']['declared']['verdict'], 'unobservable')
+
+    def test_bad_text_declaration_warns_and_skips(self):
+        self.write_ledger([record(0)])
+        self.declared.write_text('broken\nmachine-a:?aaaaaaaa = 0 * * * *\n', encoding='utf-8')
+        result = subprocess.run([sys.executable, '-I', str(SCRIPT), str(self.ledger),
+                                 '--declared', str(self.declared)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn('line 1', result.stderr)
+        self.assertIn('machine-a:?aaaaaaaa', result.stdout)
+
     def test_unsupported_expression_is_reported(self):
         declared = self.declared_run([record(0), record(120)], "@hourly")
         self.assertEqual(declared["verdict"], "unsupported expression")
