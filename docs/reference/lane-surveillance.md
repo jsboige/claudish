@@ -30,6 +30,10 @@ Instrument notes:
 - A floor of 0 is an instrument defect, never a free session.
 - The SAT share reads the session's **last** stretch, which the window end cuts short while the session is still live: the peak is under-read and the share inflated. The robust figures are the **absolute floor** (the first request after a condensation) and the **rate**. Before asking for a stop, read the floor after each condensation in the session's own transcript (`compact_boundary` entries, then the next assistant usage).
 
+## Harness floor report
+
+`scripts/harness-floor-report.py` measures the most recent main session's post-compaction floor for each observed `machine:workspace`, with a size-only breakdown and candidate savings. The hub writes the index and one `<machine>__<workspace>.md` per seat under `~/.claudish/lane-board/harness/`, and publishes Markdown to `G:/Mon Drive/Backups-Cloud/claudish/lane-board/harness/` when that drive is available. A lane reads its own seat file there; the index compares floors across seats. Tokens per component are estimates scaled to measured request usage, or a labelled characters/4 fallback. Missing traffic (including autonomous sidecars) is not evidence that a seat has no floor; an unobserved tool call is not proof the tool is unnecessary. Never run multiple capture readers concurrently or overlap the hourly lane-board reader at minute :23.
+
 ## The stop-for-handover
 
 When a session is measured THRASH or SAT, the coordinator asks its lane to stop and hand over, so that the user restarts it on a fresh conversation — **but only when its floor is clearly above the floor of a fresh session of the same lane.** A session that condenses often from its very first condensation, with a floor already high, carries a structural floor (harness and repository layer): a restart does not lower it, and the lever is slimming, not a stop. Measured on 05/12: two sessions born the same minute condensed every 7 to 20 minutes with a floor of about 100k tokens from their first condensation on.
