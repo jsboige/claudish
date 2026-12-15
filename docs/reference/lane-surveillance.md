@@ -57,6 +57,13 @@ version officielle" (a duplicate session's reading) is ignored. Two DMs of one
 seat, 30 minutes apart at most, whose job ids share nothing print `DOUBLON?`:
 a re-arm, or two live sessions each holding a cron — ask each session for its
 `CronList` before filing anything by hand. `--dry-run` writes nothing.
+A free-form line naming an 8-hex job id and a schedule is read too, with its
+recurrence left unknown unless the line states it; a quoted `No scheduled jobs`
+in a DM that names a live job id elsewhere leaves the seat as it is.
+
+## Harness floor report
+
+`scripts/harness-floor-report.py` measures the most recent main session's post-compaction floor for each observed `machine:workspace`, with a size-only breakdown and candidate savings. The hub writes the index and one `<machine>__<workspace>.md` per seat under `~/.claudish/lane-board/harness/`, and publishes Markdown to `G:/Mon Drive/Backups-Cloud/claudish/lane-board/harness/` when that drive is available. A lane reads its own seat file there; the index compares floors across seats. Tokens per component are estimates scaled to measured request usage, or a labelled characters/4 fallback. Missing traffic (including autonomous sidecars) is not evidence that a seat has no floor; an unobserved tool call is not proof the tool is unnecessary. Never run multiple capture readers concurrently or overlap the hourly lane-board reader at minute :23.
 
 ## The stop-for-handover
 
