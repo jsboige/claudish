@@ -83,8 +83,14 @@ User questions live **only** on `global`, mutualised across lanes (the user's ma
 | Stop for handover | asks | executes | executes when its coordinator or the claudish coordinator asks |
 | Relay user gestures to `global` | yes | no | no |
 
+## Lane board
+
+`scripts/lane-board.py` generates a French HTML, Markdown and JSON snapshot under `~/.claudish/lane-board/`, and publishes HTML and Markdown to the configured cloud directory when the drive exists. Its summary uses the last three hours for liveness, session saturation, provider and PAYG; consumption uses 24 hours. The session-to-workspace map accumulates 1.5-hour attribution readings in `session-map.json`. Productivity counts main-branch commit trailers and squash-style PR suffixes from the GitHub REST API, cached for one hour per repository; a suffix is only an approximation of merged PRs. The planned hourly task runs at :23; registration is a separate operator action. Regenerate with `python scripts/lane-board.py`. Attribution and GitHub calls are bounded and their failures are displayed.
+
+The hub ledger misses AUTONOMOUS sidecar traffic and sessions not reaching the hub; its history begins 15/12 at 06:58 UTC. Missing files, attribution timeouts, an absent probe and cached GitHub data must not be read as zero activity. The cron probe's own verdict is labelled as such, not independently verified. Ledger compaction drops are an approximation of the capture-based census, not the same instrument.
+
 ## Known limits
 
 - The `machine` dashboards carry no pull notification: only `global` has the footer. Adding one belongs to roo-extensions.
-- No instrument yet builds the cron journal of the whole fleet from one place: the coordinator assembles it from the lanes' posts and from its own machine's transcripts.
+- The lane board depends on declarations collected separately; absent declarations are not evidence that a lane has no cron.
 - A Claude-Code session message does not cross machines: remote control is disabled on the fleet.

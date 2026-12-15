@@ -1,0 +1,452 @@
+#!/usr/bin/env python3
+"""Generate a read-only, lane-level fleet snapshot from the usage ledger."""
+import argparse
+import collections
+import datetime as dt
+import html
+import importlib.util
+import json
+import os
+from pathlib import Path
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent
+HOME = Path.home() / '.claudish'
+LEDGER = Path('D:/claudish-captures/usage-ledger')
+FOLDS = {('myia-po-2024', 'wt-1701'): 'claudish', ('myia-web2', 'wt-5047-guard-redirect-spec'): 'roo-extensions'}
+SESSION_FOLDS = {('myia-po-2028', '7ded875b'): 'CoursIA-2'}
+spec = importlib.util.spec_from_file_location('lane_table', ROOT / 'lib/lane_table.py')
+lane_table = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(lane_table)
+UTC = dt.timezone.utc
+
+
+def timestamp(value):
+    try:
+        t = dt.datetime.fromisoformat(value.replace('Z', '+00:00'))
+        return t.astimezone(UTC) if t.tzinfo else None
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def atomic(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix='.lane-board-', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(text)
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def files_for_window(now, hours):
+    start = (now - dt.timedelta(hours=hours)).date()
+    end = now.date()
+    return [LEDGER / ('usage-' + (start + dt.timedelta(days=i)).isoformat() + '.ndjson') for i in range((end-start).days+1)]
+
+
+def read_ledger(paths, now, hours):
+    rows, malformed, missing, lines = [], 0, [], 0
+    for path in paths:
+        try:
+            with path.open(encoding='utf-8', errors='replace') as f:
+                for line in f:
+                    lines += 1
+                    try:
+                        row = json.loads(line)
+                        t = timestamp(row.get('ts_req') or row.get('ts'))
+                        if not isinstance(row, dict) or t is None:
+                            raise ValueError('bad row')
+                    except (ValueError, AttributeError, TypeError):
+                        malformed += 1
+                        continue
+                    if now - dt.timedelta(hours=hours) <= t <= now and row.get('final') is True:
+                        row['_time'] = t
+                        rows.append(row)
+        except OSError:
+            missing.append(str(path))
+    return rows, {'lines': lines, 'malformed': malformed, 'missing': missing}
+
+
+def fold(machine, workspace, session):
+    workspace = SESSION_FOLDS.get((machine, session), FOLDS.get((machine, workspace), workspace))
+    if workspace in ('-', '.tmp', 'c23'):
+        return '(workspace illisible: ' + workspace + ')'
+    if workspace and workspace.startswith('wt-'):
+        workspace += ' (worktree?)'
+    return workspace or '(non attribué)'
+
+
+def merge_sessions(cache, sessions, now=None):
+    now = (now or dt.datetime.now(UTC)).isoformat()
+    groups = collections.defaultdict(collections.Counter)
+    for key, value in sessions.items():
+        parts = key.split(':', 2)
+        if len(parts) != 3 or not isinstance(value, dict):
+            continue
+        machine, workspace, session = parts
+        n = value.get('n')
+        if isinstance(n, (int, float)) and not isinstance(n, bool) and n > 0 and session:
+            groups[machine + ':' + session[:8]][workspace] += n
+    for key, counts in groups.items():
+        old = cache.get(key, {})
+        cache[key] = {'workspace': counts.most_common(1)[0][0],
+                      'first_seen': old.get('first_seen', now), 'last_seen': now}
+    return cache
+
+
+def seat_for(row, cache):
+    machine = row.get('machine') or '(machine absente)'
+    sid = row.get('session8') or ''
+    entry = cache.get(machine + ':' + sid, {}) if sid else {}
+    workspace = row.get('workspace') or entry.get('workspace')
+    return machine + ':' + fold(machine, workspace, sid)
+
+
+def saturation(rows):
+    roles = collections.Counter(r.get('role') for r in rows if not r.get('subagent'))
+    if not roles:
+        return None
+    role = roles.most_common(1)[0][0]
+    series = sorted((r for r in rows if not r.get('subagent') and r.get('role') == role), key=lambda r:r['_time'])
+    series = [(r['_time'], sum(int(r.get(k) or 0) for k in ('in','cache_read','cache_create'))) for r in series]
+    series = [(t, context) for t, context in series if context > 0]
+    if not series:
+        return None
+    drops = [(t, cur) for (_, prev), (t, cur) in zip(series, series[1:]) if prev >= 100000 and 5000 <= cur <= .6 * prev]
+    floor = statistics.median(v for _, v in drops) if drops else None
+    intervals = [(b[0]-a[0]).total_seconds()/60 for a,b in zip(drops,drops[1:])]
+    span = (series[-1][0]-series[0][0]).total_seconds()/3600
+    rate = len(drops)/span if span and len(drops) >= 2 else None
+    peak = max(v for _, v in series)
+    # compaction-census.py: >=2 compactions, >=1/h, >=30 priced requests;
+    # SAT floor/peak >= .75. Ledger drop-based floor differs from capture census.
+    return {'role': role, 'compactions':len(drops), 'floor':floor, 'interval_min':statistics.median(intervals) if intervals else None,
+            'rate_h':rate, 'current':series[-1][1], 'peak':peak,
+            'thrash':len(drops)>=2 and rate is not None and rate>=1 and sum(value > 0 for _, value in series)>=30,
+            'sat':floor is not None and peak>0 and floor/peak>=.75}
+
+
+def aggregate(rows, cache, now):
+    groups = collections.defaultdict(list)
+    for row in rows:
+        groups[seat_for(row, cache)].append(row)
+    result = {}
+    for seat, items in groups.items():
+        sessions = collections.defaultdict(list)
+        models = collections.Counter()
+        providers = collections.Counter()
+        for r in items:
+            if r.get('session8'):
+                sessions[(r.get('machine'), r['session8'])].append(r)
+            models[(r.get('role') or '?', r.get('provider') or '?', r.get('model_served') or '?')] += 1
+            providers[(r.get('provider') or '?', r.get('model_served') or '?')] += 1
+        sats = [] if '(non attribué)' in seat or '(workspace illisible:' in seat or seat.startswith('(machine absente):') else [(sid, saturation(rs), max(r['_time'] for r in rs)) for sid,rs in sessions.items()]
+        sats = [(sid,s,last) for sid,s,last in sats if s]
+        sats.sort(key=lambda x:x[2], reverse=True)
+        ctx = sum(sum(int(r.get(k) or 0) for k in ('in','cache_read','cache_create')) for r in items)
+        cr = sum(int(r.get('cache_read') or 0) for r in items)
+        active = {r.get('session8') for r in items if r.get('session8') and (now-r['_time']).total_seconds()<=3600}
+        cron = {r.get('session8') for r in items if r.get('session8') and r.get('workload')=='cron' and (now-r['_time']).total_seconds()<=3600}
+        n = len(items)
+        result[seat] = {'requests':n, 'out':sum(int(r.get('out') or 0) for r in items), 'context':ctx,
+                        'cache_share':cr/ctx if ctx else None,
+                        'payg_share':sum(lane_table.plan_of(r.get('model_served') or '')=='payg' for r in items)/n,
+                        'subagent_share':sum(bool(r.get('subagent')) for r in items)/n,
+                        'cron_share':sum(r.get('workload')=='cron' for r in items)/n,
+                        'errors':sum(r.get('status') not in ('ok', 'success') for r in items),
+                        'models':[{'role':a,'provider':b,'model':c,'share':v/n} for (a,b,c),v in models.most_common(3)],
+                        'main_provider':{'provider':providers.most_common(1)[0][0][0], 'model':providers.most_common(1)[0][0][1]},
+                        'last_minutes':(now-max(r['_time'] for r in items)).total_seconds()/60,
+                        'active_sessions':len(active), 'cron_sessions':len(cron), 'session_count':len(sessions),
+                        'current_session':sats[0][0][1] if sats else None, 'saturation':sats[0][1] if sats else None,
+                        'saturation_sessions':len(sats), 'thrash_count':sum(s['thrash'] for _,s,_ in sats), 'sat_count':sum(s['sat'] for _,s,_ in sats)}
+    return result
+
+
+def payg_alerts(rows, cache, now):
+    counts=collections.Counter(); paid=collections.Counter()
+    for row in rows:
+        if now-dt.timedelta(hours=1) <= row['_time'] <= now:
+            seat=seat_for(row,cache)
+            counts[seat]+=1
+            paid[seat]+=lane_table.plan_of(row.get('model_served') or '') == 'payg'
+    return {seat for seat in counts if counts[seat]>=20 and paid[seat]/counts[seat]>=.3}
+
+
+def render(board):
+    def pct(x): return '—' if x is None else f'{100*x:.0f}%'
+    def tok(x): return '—' if x is None else f'{x/1000:.0f}k'
+    def rate(x): return '—' if x is None else f'{x:.1f}'.replace('.', ',') + '/h'
+    def esc(x): return str(x).replace('|', '\\|').replace('\n', ' ')
+    def table(headers, rows):
+        md = '| ' + ' | '.join(headers) + ' |\n| ' + ' | '.join('---' for _ in headers) + ' |\n'
+        md += ''.join('| ' + ' | '.join(esc(v) for v in row) + ' |\n' for row in rows)
+        ht = '<div class="scroll"><table><tr>' + ''.join('<th>'+html.escape(h)+'</th>' for h in headers) + '</tr>'
+        ht += ''.join('<tr>'+''.join('<td>'+html.escape(str(v))+'</td>' for v in row)+'</tr>' for row in rows) + '</table></div>'
+        return md, ht
+    def sat_text(r):
+        s = r.get('saturation')
+        if not s: return '—'
+        n = r.get('saturation_sessions', 0)
+        flags = f"{r.get('thrash_count',0)}/{n} THRASH, {r.get('sat_count',0)}/{n} SAT"
+        interval = f"{round(s['interval_min'])} min" if s['interval_min'] is not None else '—'
+        return f"{flags} ; contexte {tok(s['current'])}, pic {tok(s['peak'])}, plancher {tok(s['floor'])}, {rate(s['rate_h'])}, intervalle {interval}"
+    lanes=board['lanes']
+    active=sorted(((seat,r) for seat,r in lanes.items() if r.get('last_minutes') is not None and r['last_minutes'] <= 180), key=lambda x:x[1]['last_minutes'])
+    inactive=sorted((seat,r) for seat,r in lanes.items() if r.get('last_minutes') is None or r['last_minutes'] > 180)
+    sh=['Lane','Dernière req.','Cron déclaré · tirs vus','Saturation (session active)','Provider principal 3 h','PAYG 3 h','Sortie 24 h','PAYG 24 h','Productivité 7 j']
+    summary=[]; details=[]
+    for seat,r in active:
+        recent=r.get('recent', {})
+        provider=recent.get('main_provider')
+        model=(provider['provider']+'@'+provider['model']) if provider else '—'
+        summary.append([seat, f"{r['last_minutes']:.0f} min",r.get('cron_display','—'),sat_text(recent),model,pct(recent.get('payg_share')),tok(r.get('out')),pct(r.get('payg_share')),r.get('productivity_display','—')])
+        details.append([seat,str(r.get('requests',0)),tok(r.get('context')),pct(r.get('cache_share')),pct(r.get('subagent_share')),pct(r.get('cron_share')),str(r.get('errors',0)),str(recent.get('active_sessions',0)),r.get('pulse_display','—')])
+    flags=board.get('flags', {})
+    intro=[f"Généré UTC : {board['generated_utc']} ; présent : 3 h ; consommation : 24 h",board['sources'], 'Angles morts : trafic AUTONOMOUS et sessions hors hub invisibles ; journal depuis le 15/12 à 06:58 UTC.']
+    alert_lines=[name+' : '+(', '.join(seats) if seats else 'aucune') for name,seats in flags.items() if seats or name == 'PAYG ≥ 30 % (1 h)'] or ['Aucune alerte détectée']
+    sm,shm=table(sh,summary)
+    dm,dh=table(['Lane','Requêtes 24 h','Contexte 24 h','Cache 24 h','Sous-agent 24 h','Cron 24 h','Erreurs 24 h','Sessions actives 1 h','Pulse'],details)
+    im,ih=table(['Lane inactive','Dernière req.','Cron déclaré'],[[seat, ('%.0f min' % r['last_minutes']) if r.get('last_minutes') is not None else 'inconnu',r.get('cron_display','—')] for seat,r in inactive])
+    fm,fh=table(['Fournisseur','Modèle','Requêtes','Sortie','Plan'],[[v['provider'],v['model'],v['requests'],tok(v['out']),v['plan']] for v in board.get('fleet',[])])
+    md='# Tableau des lanes\n\n'+'\n\n'.join(intro)+'\n\n## Alertes\n\n'+'\n\n'.join(alert_lines)+'\n\n## Synthèse\n\n'+sm+'\n## Détail\n\n'+dm+'\n## Lanes inactives\n\n'+im+'\n## Flotte par fournisseur et modèle\n\n'+fm
+    ht='<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Tableau des lanes</title><style>body{font:15px system-ui;margin:1em}.scroll{overflow-x:auto}table{border-collapse:collapse}td,th{border:1px solid #aaa;padding:.4em;vertical-align:top}th{background:#eee}td:first-child{white-space:nowrap}</style><h1>Tableau des lanes</h1>' + ''.join('<p>'+html.escape(x)+'</p>' for x in intro) + '<h2>Alertes</h2>'+''.join('<p>'+html.escape(x)+'</p>' for x in alert_lines)+'<h2>Synthèse</h2>'+shm+'<h2>Détail</h2>'+dh+'<h2>Lanes inactives</h2>'+ih+'<h2>Flotte par fournisseur et modèle</h2>'+fh+'</html>'
+    return md,ht
+
+
+REPOS = ['jsboige/claudish', 'jsboige/CoursIA', 'jsboige/roo-extensions', 'jsboige/vllm', 'jsboige/Argumentum']
+
+
+def cron_period(expression):
+    """Return cyclic gaps for supported daily minute/hour cron fields."""
+    fields = expression.split()
+    if len(fields) != 5 or fields[2:] != ['*', '*', '*']:
+        return None
+    def values(field, maximum):
+        result=set()
+        for piece in field.split(','):
+            base, sep, step = piece.partition('/')
+            stride = int(step) if sep else 1
+            if stride <= 0: raise ValueError('step')
+            if base == '*': lo, hi = 0, maximum
+            elif '-' in base: lo, hi = map(int, base.split('-'))
+            elif base.isdigit() and not sep: lo = hi = int(base)
+            else: raise ValueError('field')
+            if not 0 <= lo <= hi <= maximum: raise ValueError('bounds')
+            result.update(range(lo, hi + 1, stride))
+        return result
+    try:
+        minutes=values(fields[0],59); hours=values(fields[1],23)
+    except (ValueError,TypeError):
+        return None
+    ordered=sorted(hour*60+minute for hour in hours for minute in minutes)
+    if not ordered: return None
+    gaps=[b-a for a,b in zip(ordered,ordered[1:]+[ordered[0]+1440])]
+    if len(set(gaps)) == 1: return f'{gaps[0]} min'
+    return 'irrégulière ('+' / '.join((str(gap//60)+' h') if gap%60==0 else (str(gap)+' min') for gap in gaps)+')'
+
+
+def cron_expression(info):
+    jobs = [c for c in info.get('crons', []) if isinstance(c, dict) and c.get('expr')]
+    return ' + '.join(str(c['expr']) for c in jobs) if jobs else 'inconnu'
+
+
+def declarations_text(data):
+    lines = []
+    for seat, info in sorted(data.get('seats', {}).items()):
+        if not isinstance(info, dict):
+            continue
+        for cron in info.get('crons', []):
+            if isinstance(cron, dict) and cron.get('recurring') is not False and isinstance(cron.get('expr'), str):
+                lines.append(seat + '=' + cron['expr'].replace('\n', ' '))
+                break
+    return '\n'.join(lines) + ('\n' if lines else '')
+
+
+def pr_lanes(pr):
+    import re
+    result = set()
+    for commit in pr.get('commits', []):
+        if not isinstance(commit, dict):
+            continue
+        text = '\n'.join(str(commit.get(k) or '') for k in ('messageHeadline','messageBody','message'))
+        for match in re.finditer(r'(?im)^Lane:\s*([^\s]+)\s*$', text):
+            result.add(match.group(1))
+    return result
+
+
+def productivity(now, cachefile):
+    import concurrent.futures
+    import re
+    try: cache=json.loads(cachefile.read_text(encoding='utf-8'))
+    except (OSError,ValueError): cache={}
+    result={}; states=[]
+    def fetch(repo):
+        saved=cache.get(repo,{})
+        at=timestamp(saved.get('at'))
+        if at and 0 <= (now-at).total_seconds()<3600 and isinstance(saved.get('commits'),list):
+            return repo,saved['commits'],'cache %d min' % ((now-at).total_seconds()/60),False
+        since=(now-dt.timedelta(days=7)).isoformat().replace('+00:00','Z')
+        try:
+            p=subprocess.run(['gh','api',f'repos/{repo}/commits?sha=main&since={since}&per_page=100','--paginate','--slurp'],capture_output=True,text=True,encoding='utf-8',timeout=18)
+            if p.returncode: raise ValueError('gh failed')
+            pages=json.loads(p.stdout)
+            if not isinstance(pages,list) or not all(isinstance(page,list) for page in pages): raise ValueError('schema')
+            return repo,[item for page in pages for item in page],'ok',True
+        except (OSError,ValueError,subprocess.TimeoutExpired):
+            if at and isinstance(saved.get('commits'),list):
+                return repo,saved['commits'],'cache périmé %d min' % ((now-at).total_seconds()/60),False
+            return repo,[],'indisponible',False
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(REPOS)) as pool:
+        responses=list(pool.map(fetch,REPOS))
+    for repo,commits,state,fresh in responses:
+        states.append(repo+' '+state)
+        if fresh: cache[repo]={'at':now.isoformat(),'commits':commits}
+        for item in commits:
+            commit=item.get('commit') or {}; message=commit.get('message') or ''
+            date=timestamp((commit.get('committer') or {}).get('date'))
+            if not date or not now-dt.timedelta(days=7)<=date<=now: continue
+            seats=set(re.findall(r'(?im)^Lane:\s*([^\s]+)\s*$',message)) or {repo+':(non attribué)'}
+            is_pr=bool(re.search(r'\(#\d+\)\s*$',message.splitlines()[0] if message else ''))
+            for seat in seats:
+                entry=result.setdefault(seat,{'commits_7d':0,'commits_24h':0,'pr_7d':0,'pr_24h':0})
+                entry['commits_7d']+=1; entry['pr_7d']+=is_pr
+                if date>=now-dt.timedelta(hours=24): entry['commits_24h']+=1; entry['pr_24h']+=is_pr
+    atomic(cachefile,json.dumps(cache,ensure_ascii=False))
+    return result,' ; '.join(states)
+
+
+def probe(paths, livefile, declarations, tmp):
+    script=ROOT/'cron-fire-probe.py'
+    if not script.exists(): return {}, 'sonde absente (#1748)'
+    usable=[str(x) for x in paths if x.exists()]
+    if not usable: return {}, 'sonde : journaux absents'
+    decl=Path(tmp)/'declared.txt'; decl.write_text(declarations_text(declarations),encoding='utf-8')
+    out=Path(tmp)/'probe.json'
+    cmd=[sys.executable,str(script),'--gap','12','--declared',str(decl),'--json',str(out)]
+    if livefile.exists(): cmd += ['--sessions',str(livefile)]
+    cmd += usable
+    try:
+        p=subprocess.run(cmd,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=8)
+        if p.returncode: return {}, 'sonde : échec code '+str(p.returncode)
+        data=json.loads(out.read_text(encoding='utf-8'))
+        if not isinstance(data.get('seats'),dict): raise ValueError('schema')
+        return data['seats'], 'sonde #1748 présente (verdicts en revue)'
+    except (OSError,ValueError,subprocess.TimeoutExpired):
+        return {}, 'sonde : sortie illisible'
+
+
+def pulse():
+    path=HOME/'lane-pulse.jsonl'
+    try:
+        spec=importlib.util.spec_from_file_location('lane_pulse', ROOT/'lane-pulse.py')
+        mod=importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+        records=mod.read_file(path)
+        return records
+    except (OSError,ValueError,TypeError):
+        return None
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('--hours', type=float, choices=[24], default=24, help='consumption window is fixed at 24 hours')
+    p.add_argument('--attrib-hours', type=float, choices=[1.5], default=1.5, help='attribution window is fixed at 1.5 hours')
+    p.add_argument('--out-dir', type=Path, default=HOME/'lane-board')
+    p.add_argument('--publish-dir', type=Path, default=Path('G:/Mon Drive/Backups-Cloud/claudish/lane-board'))
+    args = p.parse_args()
+    if args.hours <= 0 or args.attrib_hours <= 0:
+        p.error('hours must be positive')
+    started=time.monotonic(); now=dt.datetime.now(UTC)
+    cachefile=HOME/'lane-board/session-map.json'
+    try: cache=json.loads(cachefile.read_text(encoding='utf-8'))
+    except (OSError,ValueError): cache={}
+    if not cache:
+        legacy=HOME/'lane-board/session-ws.json'
+        try:
+            old=json.loads(legacy.read_text(encoding='utf-8'))
+            observed_at=dt.datetime.fromtimestamp(legacy.stat().st_mtime,UTC).isoformat()
+            cache={key:{'workspace':max(value,key=value.get),'first_seen':observed_at,'last_seen':observed_at} for key,value in old.items() if isinstance(value,dict) and value}
+        except (OSError,ValueError,TypeError): pass
+    live_status='inconnu'; timings={}
+    with tempfile.TemporaryDirectory(prefix='lane-board-') as tmp:
+        livefile=Path(tmp)/'live.json'; t=time.monotonic()
+        try:
+            proc=subprocess.run([sys.executable,str(ROOT/'live-consumption.py'),'--hours','1.5','--json',str(livefile)],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=30)
+            if proc.returncode: raise ValueError('exit '+str(proc.returncode))
+            merge_sessions(cache,json.loads(livefile.read_text(encoding='utf-8')).get('sessions',{}),now)
+            atomic(cachefile,json.dumps(cache,ensure_ascii=False))
+            live_status='ok'
+        except (OSError,ValueError,subprocess.TimeoutExpired) as e:
+            live_status='indisponible '+type(e).__name__
+        timings['attribution']=time.monotonic()-t
+        t=time.monotonic(); paths=files_for_window(now,24)
+        rows,stats=read_ledger(paths,now,24)
+        lanes=aggregate(rows,cache,now)
+        recent=aggregate([r for r in rows if r['_time']>=now-dt.timedelta(hours=3)],cache,now)
+        for seat,r in lanes.items(): r['recent']=recent.get(seat,{})
+        timings['journal']=time.monotonic()-t
+        t=time.monotonic()
+        try:
+            declared=json.loads((HOME/'cron-declared.json').read_text(encoding='utf-8'))
+            if declared.get('schema') != 'cron-declared/1' or not isinstance(declared.get('seats'),dict): raise ValueError('schema')
+            declared_status='déclarations '+str(declared.get('updated_utc','inconnu'))
+        except (OSError,ValueError,AttributeError):
+            declared={}; declared_status='déclarations absentes ou illisibles'
+        observed,probe_status=probe(paths,livefile,declared,tmp)
+        timings['crons']=time.monotonic()-t
+        t=time.monotonic(); prod,gh_status=productivity(now,HOME/'lane-board/gh-cache.json'); timings['productivité']=time.monotonic()-t
+        t=time.monotonic()
+        pulse_data=pulse(); pulse_reading=None
+        if pulse_data:
+            records,_=pulse_data
+            valid=[r for r in records if r['until']<=now]
+            if valid:
+                day=max(r['since'] for r in valid)
+                pulse_reading=max((r for r in valid if r['since']==day),key=lambda r:r['at'])
+        cache_seats={key.split(':',1)[0]+':'+fold(key.split(':',1)[0],value.get('workspace'),key.split(':',1)[1]) for key,value in cache.items() if ':' in key and isinstance(value,dict) and value.get('workspace')}
+        for seat in set(declared.get('seats',{})) | set(prod) | cache_seats:
+            lanes.setdefault(seat,{'requests':0,'payg_share':None,'last_minutes':None,'models':[],'recent':{}})
+        flags={name:[] for name in ('THRASH','SAT','PAYG ≥ 30 % (1 h)','split-brain','silencieuse')}
+        payg_seats=payg_alerts(rows,cache,now)
+        fleet=collections.defaultdict(lambda: {'requests':0,'out':0})
+        for r in rows:
+            key=(r.get('provider') or '?',r.get('model_served') or '?'); fleet[key]['requests']+=1; fleet[key]['out']+=int(r.get('out') or 0)
+        for seat,r in lanes.items():
+            info=declared.get('seats',{}).get(seat,{})
+            nominal=info.get('nominal') or {}
+            period=nominal.get('period_min')
+            nominal_text=f'{period:g} min' if isinstance(period,(int,float)) else '? min'
+            jobs=[c['expr'] for c in info.get('crons',[]) if isinstance(c,dict) and isinstance(c.get('expr'),str)]
+            expression=' + '.join(f"{expr} ({cron_period(expr) or nominal_text})" for expr in jobs) if jobs else f'inconnu ({nominal_text})'
+            obs=observed.get(seat,{})
+            fires=sum(len(s.get('fires',[])) for s in obs.get('sessions',[]) if isinstance(s,dict)) if isinstance(obs,dict) and obs else None
+            r['cron_display']=f"{expression} · tirs {fires if fires is not None else 'inconnus'}"
+            pr=prod.get(seat,{})
+            r['productivity_display']=f"{pr.get('commits_7d',0)} commits · {pr.get('pr_7d',0)} PR" + (' (partiel)' if 'indisponible' in gh_status else '')
+            r['pulse_display']=(str(pulse_reading['since'].date())+' : '+str(pulse_reading['byAuthor'].get(seat,0))+' messages tous tags ; DONE/BLOCKED inconnus') if pulse_reading else 'indisponible'
+            rec=r.get('recent',{}); last=r.get('last_minutes')
+            conditions={'THRASH':rec.get('thrash_count',0)>0,'SAT':rec.get('sat_count',0)>0,'PAYG ≥ 30 % (1 h)':seat in payg_seats,'split-brain':rec.get('cron_sessions',0)>=2,'silencieuse':isinstance(last,(int,float)) and isinstance(period,(int,float)) and period>0 and last>2*period}
+            for name,yes in conditions.items():
+                if yes: flags[name].append(seat)
+        last_ledger=max((r['_time'] for r in rows),default=None)
+        ledger_age=('%d min' % ((now-last_ledger).total_seconds()/60)) if last_ledger else 'inconnu'
+        unknown_plan=sum(lane_table.plan_of(r.get('model_served') or '')=='unknown' for r in rows)
+        timings['assemblage']=time.monotonic()-t
+        timing_text=' ; '.join(k+' '+('%.1f' % v).replace('.',',')+' s' for k,v in timings.items())
+        board={'generated_utc':now.isoformat(),'hours':24,'sources':f"Journal : {stats['lines']} lignes, {stats['malformed']} malformées, {len(stats['missing'])} fichiers absents, dernière requête {ledger_age} ; {unknown_plan} plans inconnus ; attribution {live_status} ; {declared_status} ; {probe_status} ; GitHub REST : {gh_status} ; durées : {timing_text}", 'stats':stats,'timings':timings,'lanes':lanes,'flags':flags,'fleet':[{'provider':a,'model':b,'plan':lane_table.plan_of(b),**v} for (a,b),v in sorted(fleet.items())]}
+        md,ht=render(board)
+        for name,text in [('lane-board.md',md),('lane-board.html',ht),('lane-board.json',json.dumps(board,ensure_ascii=False,indent=2))]: atomic(args.out_dir/name,text)
+        if args.publish_dir.drive and not Path(args.publish_dir.drive+'/').exists(): print('Publication ignorée : lecteur G: absent',file=sys.stderr)
+        else:
+            for name,text in [('lane-board.md',md),('lane-board.html',ht)]: atomic(args.publish_dir/name,text)
+    print(f"{len(lanes)} lanes ; {timing_text} ; total {time.monotonic()-started:.1f}s")
+
+
+if __name__ == '__main__': main()

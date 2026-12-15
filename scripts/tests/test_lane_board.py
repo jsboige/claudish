@@ -1,0 +1,119 @@
+import datetime as dt
+import importlib.util
+from pathlib import Path
+import unittest
+
+spec = importlib.util.spec_from_file_location('lane_board', Path(__file__).resolve().parents[1] / 'lane-board.py')
+b = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(b)
+
+
+class BoardTests(unittest.TestCase):
+    def row(self, minute, ctx, **kw):
+        return {'_time':dt.datetime(2026,12,15,tzinfo=dt.timezone.utc)+dt.timedelta(minutes=minute), 'in':ctx, 'role':'sonnet', **kw}
+
+    def test_compaction_floor_and_interval(self):
+        rows = [self.row(0,197000), self.row(1,87000), self.row(20,197000), self.row(21,87000), self.row(40,197000), self.row(41,1000)]
+        s = b.saturation(rows)
+        self.assertEqual(s['compactions'], 2)
+        self.assertEqual(s['floor'], 87000)
+        self.assertEqual(s['interval_min'], 20)
+
+    def test_one_compaction_has_no_rate_or_interval(self):
+        rows=[self.row(0,200000),self.row(1,80000)]
+        s=b.saturation(rows)
+        self.assertEqual(s['compactions'],1)
+        self.assertIsNone(s['rate_h'])
+        self.assertIsNone(s['interval_min'])
+        board={'generated_utc':'now','sources':'test','flags':{},'lanes':{'m:w':{'last_minutes':1,'recent':{'saturation':s,'saturation_sessions':1}}}}
+        md,ht=b.render(board)
+        self.assertIn('intervalle —',md)
+        self.assertNotIn('— min',md)
+        self.assertNotIn('— min',ht)
+
+    def test_cron_periods(self):
+        self.assertEqual(b.cron_period('37 3-23/4 * * *'),'240 min')
+        self.assertEqual(b.cron_period('23 7,14,21 * * *'),'irrégulière (7 h / 7 h / 10 h)')
+        self.assertEqual(b.cron_period('23 1,7,13,19 * * *'),'360 min')
+        self.assertEqual(b.cron_period('13,43 * * * *'),'30 min')
+        self.assertIsNone(b.cron_period('bad expression'))
+
+    def test_payg_alert_recent_and_minimum(self):
+        now=dt.datetime(2026,12,15,12,tzinfo=dt.timezone.utc)
+        base={'machine':'m','workspace':'w','model_served':'deepseek-flash','_time':now-dt.timedelta(minutes=1)}
+        self.assertEqual(b.payg_alerts([dict(base) for _ in range(19)],{},now),set())
+        self.assertEqual(b.payg_alerts([dict(base) for _ in range(20)],{},now),{'m:w'})
+        old=dict(base, _time=now-dt.timedelta(hours=2))
+        self.assertEqual(b.payg_alerts([old]*20,{},now),set())
+
+    def test_join_fold_and_unattributed(self):
+        cache = b.merge_sessions({}, {'myia-po-2024:wt-1701:123456789':{'n':3}})
+        self.assertEqual(b.seat_for({'machine':'myia-po-2024','session8':'12345678'}, cache), 'myia-po-2024:claudish')
+        self.assertEqual(b.seat_for({'machine':'myia-po-2028','session8':'7ded875b'}, {}), 'myia-po-2028:CoursIA-2')
+        self.assertEqual(b.seat_for({'machine':'m','session8':'x'}, {}), 'm:(non attribué)')
+        self.assertEqual(b.fold('m','wt-other','x'),'wt-other (worktree?)')
+
+    def test_render(self):
+        board={'generated_utc':'now','hours':24,'sources':'test','flags':{},'lanes':{'m:w':{'last_minutes':1}}}
+        md, html = b.render(board)
+        self.assertIn('m:w',md)
+        self.assertIn('m:w',html)
+        self.assertIn('## Synthèse',md)
+        self.assertEqual(len(next(s for s in md.splitlines() if s.startswith('| Lane |')).split('|'))-2,9)
+
+    def test_interleaved_sessions_do_not_compact(self):
+        rows=[]
+        for minute in range(40):
+            rows.append(self.row(minute,200000, machine='m',workspace='w',session8='aaaaaaaa',status='ok'))
+            rows.append(self.row(minute,50000, machine='m',workspace='w',session8='bbbbbbbb',status='ok'))
+        now=dt.datetime(2026,12,15,0,40,tzinfo=dt.timezone.utc)
+        lane=b.aggregate(rows,{},now)['m:w']
+        self.assertEqual(lane['saturation']['compactions'],0)
+        self.assertEqual(lane['thrash_count'],0)
+        for row in rows: row['workspace']=None
+        unknown=b.aggregate(rows,{},now)['m:(non attribué)']
+        self.assertIsNone(unknown['saturation'])
+
+    def test_cache_fields_and_unreadable_workspace(self):
+        cache=b.merge_sessions({}, {'m:.tmp:123456789':{'n':3}})
+        entry=cache['m:12345678']
+        self.assertIn('first_seen',entry)
+        self.assertIn('last_seen',entry)
+        self.assertEqual(b.seat_for({'machine':'m','session8':'12345678'},cache),'m:(workspace illisible: .tmp)')
+        self.assertEqual(b.seat_for({'machine':None},{}),'(machine absente):(non attribué)')
+
+    def test_trailers(self):
+        pr={'commits':[{'messageHeadline':'fix', 'messageBody':'Body\n\nLane: myia-po-2025:claudish\nCo-Authored-By: x'}]}
+        self.assertEqual(b.pr_lanes(pr), {'myia-po-2025:claudish'})
+        self.assertEqual(b.pr_lanes({'commits':[]}),set())
+
+    def test_rest_productivity_and_cache(self):
+        import json
+        import tempfile
+        from unittest.mock import patch
+        now=dt.datetime(2026,12,15,12,tzinfo=dt.timezone.utc)
+        commit={'commit':{'committer':{'date':'2026-12-15T11:00:00Z'}, 'message':'fix: one (#42)\n\nLane: m:w'}}
+        response=type('Response',(),{'returncode':0,'stdout':json.dumps([[commit]])})()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(b,'REPOS',['owner/repo']), patch.object(b.subprocess,'run',return_value=response) as run:
+            path=Path(tmp)/'cache.json'
+            result,status=b.productivity(now,path)
+            self.assertEqual(result['m:w']['commits_24h'],1)
+            self.assertEqual(result['m:w']['pr_7d'],1)
+            self.assertEqual(run.call_count,1)
+            result,status=b.productivity(now+dt.timedelta(minutes=1),path)
+            self.assertEqual(run.call_count,1)
+            self.assertIn('cache',status)
+
+    def test_declarations(self):
+        self.assertEqual(b.declarations_text({'seats':{'m:w':{'crons':[{'recurring':True,'expr':'7 */3 * * *'}]}}}), 'm:w=7 */3 * * *\n')
+        self.assertEqual(b.cron_expression({'crons':[{'expr':'0 * * * *','recurring':None},{'expr':'30 * * * *'}]}),'0 * * * * + 30 * * * *')
+        self.assertEqual(b.declarations_text({'seats':{'m:w':{'crons':[{'recurring':None,'expr':'7 */3 * * *'}]}}}), 'm:w=7 */3 * * *\n')
+
+    def test_probe_absent(self):
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp, patch.object(b, 'ROOT', Path(tmp)):
+            self.assertEqual(b.probe([],Path(tmp)/'live',{},tmp)[1], 'sonde absente (#1748)')
+
+
+if __name__ == '__main__': unittest.main()
