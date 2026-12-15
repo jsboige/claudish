@@ -2323,6 +2323,49 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
             $st.Last.SinceSource | Should -Be 'lookback'
         }
 
+        It '#1617: a state above the cap whose head CANNOT BE READ (the file held open, FileShare.None) is read as ABSENT with its WARN - a failed salvage never stops the tick (property 6 of #1728)' {
+            # Mutant M10 of ai-01's bench on #1729 (comment 7698574498): a
+            # `catch` that RETHROWS survived the whole suite - no fixture
+            # opened a state the collector could not read, so the salvage
+            # guard was defence in depth that nothing proved. Here THIS
+            # process holds the state with FileShare.None for the whole tick:
+            # Test-Path and Get-Item answer (attributes, no handle), so the
+            # size is read and the cap branch is taken; OpenRead raises a
+            # sharing violation; the catch renders the state absent and the
+            # tick runs on a lookback window.
+            $utf8 = New-Object System.Text.UTF8Encoding($false)
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $null = Initialize-FeFixture -Mode 'ok'
+            # A head that DOES carry the top-level watermark (the shape of the
+            # salvage pin above): the salvage fails on the read alone.
+            $sinceText = (Get-Date).ToUniversalTime().AddMinutes(-90).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
+            $pad = ('x' * 4000)
+            $stateJson = '{"History": [{"Note": "' + $pad + '"}], "SinceUtc": "' + $sinceText + '", "WatermarkReason": "held-not-measured", "SliceMinutes": 30, "Seen": ["' + $pad + '"], "InstanceId": ""}'
+            $statePath = Join-Path $script:FeHome 'failover-events-state.json'
+            [System.IO.File]::WriteAllText($statePath, $stateJson, $utf8)
+
+            $held = [System.IO.File]::Open($statePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+            try {
+                $run = Start-FeCollector -Tag 'state-cap-unreadable' -StateMaxBytes 2048
+                $run.Process.WaitForExit(60000) | Should -Be $true
+                $exitCode = $run.Process.ExitCode
+                $out = Read-FeShared $run.Out
+            } finally {
+                $held.Dispose()
+            }
+            # absent, and said so
+            $out | Should -Match '\[failover-events\] WARN state is \d+ bytes, above the 2048-byte cap, and its head carries no top-level watermark: read as absent \(one lookback window\)'
+            # the tick ran on: its window, then its verdict (a rethrow ends
+            # the script before either line)
+            $out | Should -Match 'step docker-logs-since t=\d+\.\ds timeout=\d+s slice=\d+m since=[^ ]+\(lookback\)'
+            $out | Should -Match '\[failover-events\] ok since=[^ ]+\(lookback\)'
+            $exitCode | Should -Be 0
+            # The handle is held for the WHOLE tick, so the state write at its
+            # end is refused by this fixture itself: said here, not asserted
+            # beyond the tick reaching that step.
+            $out | Should -Match 'step state-write t=\d+\.\ds measured=True'
+        }
+
         It '#1454: a WEDGED depth probe is not a measurement — killed at its bound, the tick ends inside its budget, NOT MEASURED, watermark held' {
             $inv = [System.Globalization.CultureInfo]::InvariantCulture
             $now = Initialize-FeBacklogFixture -BacklogMinutes 90 -SliceLines @()
