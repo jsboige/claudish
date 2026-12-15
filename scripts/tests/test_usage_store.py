@@ -839,6 +839,75 @@ class UsageStoreLimits(_StoreCase):
         self.assertEqual(payload["total"]["n"], 1)
         self.assertEqual(text.count("\nBLIND"), 0)
 
+    def test_a_file_with_no_parseable_line_stays_green_and_its_errors_are_printed(self):
+        """#1716 d: a file of another version -- its errors belong to no hour; check holds and every query prints them.
+
+        Store A of the issue: one `v:2` line, no line this reader can parse.  Nothing is red for good:
+        ingest, check, rebuild and a second pass are all green, and `top` (like series and sessions)
+        names the error on a line of its own.  Store C (a valid line, then the same bad line) keeps its
+        error under the hour of the valid line, so `(none)` is not where it lands.
+        """
+        bad = '{"v":2,"ts":"2026-12-06T10:05:00.000Z"}\n'
+        self.append(bad)
+        first = self.store.ingest([self.root])
+        self.assertEqual((first["files_read"], first["lines_read"], first["facts_new"], first["parse_errors"]),
+                         (1, 1, 0, 1))
+        ok, lines = self.store.check()
+        self.assertTrue(ok, "a coverage row that carries errors and no line is no line carrier:\n"
+                            + "\n".join(lines))
+        self.assertIn("coverage holds the 1 parse error(s) counted", "\n".join(lines))
+        self.store.rebuild()
+        self.assertTrue(self.store.check()[0])
+        for ask in (("top", *WINDOW, "--by", "machine"), ("series", *WINDOW, "--by", "machine"),
+                    ("sessions", *WINDOW)):
+            with self.subTest(ask=ask[0]):
+                payload, text = self.query(*ask)
+                self.assertEqual((payload["coverage"]["lines"], payload["coverage"]["parse_errors"]), (0, 1))
+                self.assertEqual(payload["coverage"]["no_hour"],
+                                 [{"source": "ledger", "root": os.path.abspath(self.root),
+                                   "parse_errors": 1}])
+                self.assertIn("parse errors with no hour", text)
+        for ask in (("ingest", "--dir", self.root), ("check",), ("rebuild",), ("ingest", "--dir", self.root)):
+            with self.subTest(ask=ask[0]):
+                code, out, err, _ = run_cli(USAGE_STORE, *ask, "--db", self.db)
+                self.assertEqual(code, 0, " ".join(ask) + "\n" + out + err)
+        # a valid line appended after the bad one: the fact is read and the store stays green
+        self.append(ndjson([line(1)]))
+        code, out, err, _ = run_cli(USAGE_STORE, "ingest", "--dir", self.root, "--db", self.db)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.facts(), 1)
+        code, out, err, _ = run_cli(USAGE_STORE, "rebuild", "--db", self.db)
+        self.assertEqual(code, 0, out + err)
+        payload, text = self.query("top", *WINDOW, "--by", "machine")
+        self.assertEqual((payload["total"]["n"], payload["coverage"]["lines"]), (1, 1))
+        # store C: the valid line first, the bad one after it -- its error has the valid line's hour
+        with open(self.path("usage-2026-12-07.ndjson"), "wb") as fh:
+            fh.write((ndjson([line(2)]) + bad).encode("utf-8"))
+        second = self.store.ingest([self.root])
+        self.assertEqual((second["facts_new"], second["parse_errors"]), (1, 1))
+        self.assertTrue(self.store.check()[0])
+        payload, text = self.query("top", *WINDOW, "--by", "machine")
+        self.assertEqual((payload["coverage"]["lines"], payload["coverage"]["parse_errors"]), (2, 2))
+
+    def test_a_refused_root_and_a_missing_root_print_their_two_lines(self):
+        """#1716 nit 3: the refused root's early return must not swallow the missing-root line."""
+        nowhere = os.path.join(self.tmp, "no-such-root")
+        real_scandir = os.scandir
+
+        def refused(path):
+            if os.path.abspath(path) == os.path.abspath(self.root):
+                raise PermissionError(13, "listing refused", path)
+            return real_scandir(path)
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(usage_store.os, "scandir", side_effect=refused), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = usage_store.main(["ingest", "--dir", self.root, "--dir", nowhere, "--db", self.db])
+        self.assertEqual(code, 2, out.getvalue() + err.getvalue())
+        self.assertIn("usage_store: cannot list directory: %s: listing refused"
+                      % os.path.abspath(self.root), err.getvalue())
+        self.assertIn("usage_store: NOT a directory, nothing read there: " + nowhere, err.getvalue())
+
     def test_a_root_that_is_not_a_directory_fails_the_pass(self):
         """A declared root that is not a directory is said AND fails the pass (review of #1703, item 2).
 
