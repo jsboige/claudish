@@ -165,7 +165,9 @@ class BoardTests(unittest.TestCase):
             'm:gap':{'crons':[{'id':'c','expr':'41 */4 * * *'}],'nominal':{'period_min':300},'gap':'note'},
             'm:mute':{'crons':[{'id':'d','expr':'17 */2 * * *'}]},
             'm:odd':{'crons':[{'id':'e','expr':'23 7,14,21 * * *'}],'nominal':{'period_min':360}},
-            'm:none':{'crons':[],'nominal':{'period_min':120}}}}
+            'm:none':{'crons':[],'nominal':{'period_min':120}},
+            'm:five':{'crons':[{'id':'f','expr':'41 */5 * * *'}],'nominal':{'period_min':300}},
+            'm:short':{'crons':[{'id':'g','expr':'0 0,6,12,13 * * *'}],'nominal':{'period_min':360}}}}
         def fire(a,b): return {'start':f'2026-12-15T{a}:00Z','end':f'2026-12-15T{b}:00Z'}
         observed={
             'm:ok':{'sessions':[{'fires':[fire('08:07','08:20'),fire('11:37','11:45')]}],'declared':{'verdict':'match','eligible_slots':2,'expected_slots':['2026-12-15T08:07:00Z','2026-12-15T11:07:00Z']}},
@@ -180,7 +182,9 @@ class BoardTests(unittest.TestCase):
         self.assertEqual(rows['m:ok']['offsets'],[0,30])
         self.assertIn('abcd1234',rows['m:(sessions non attribuées)']['reading'])
         self.assertNotIn('m:?abcd1234',rows)
-        self.assertEqual(list(rows)[:6],['m:gap','m:long','m:mute','m:none','m:odd','m:ok'])
+        self.assertEqual(list(rows)[:8],['m:five','m:gap','m:long','m:mute','m:none','m:odd','m:ok','m:short'])
+        self.assertIsNone(rows['m:five']['gap'])
+        self.assertEqual(rows['m:short']['gap'],'déclaré irrégulière (6 h / 6 h / 1 h / 11 h) ≠ voulu 360 min')
         self.assertEqual(rows['m:odd']['gap'],'déclaré irrégulière (7 h / 7 h / 10 h) ≠ voulu 360 min')
         self.assertEqual(rows['m:none']['gap'],'aucun cron déclaré, voulu 120 min')
         self.assertIsNone(rows["m:ok"]["gap"])

@@ -235,7 +235,15 @@ REPOS = ['jsboige/claudish', 'jsboige/CoursIA', 'jsboige/roo-extensions', 'jsboi
 
 
 def cron_period(expression):
-    """Return cyclic gaps for supported daily minute/hour cron fields."""
+    """Return the period, or the cyclic gaps, of a supported daily minute/hour cron expression."""
+    gaps = cron_gaps(expression)
+    if not gaps: return None
+    if len(set(gaps)) == 1: return f'{gaps[0]} min'
+    return 'irrégulière ('+' / '.join((str(gap//60)+' h') if gap%60==0 else (str(gap)+' min') for gap in gaps)+')'
+
+
+def cron_gaps(expression):
+    """Minutes between consecutive slots over one day, the last gap wrapping past midnight."""
     fields = expression.split()
     if len(fields) != 5 or fields[2:] != ['*', '*', '*']:
         return None
@@ -258,9 +266,7 @@ def cron_period(expression):
         return None
     ordered=sorted(hour*60+minute for hour in hours for minute in minutes)
     if not ordered: return None
-    gaps=[b-a for a,b in zip(ordered,ordered[1:]+[ordered[0]+1440])]
-    if len(set(gaps)) == 1: return f'{gaps[0]} min'
-    return 'irrégulière ('+' / '.join((str(gap//60)+' h') if gap%60==0 else (str(gap)+' min') for gap in gaps)+')'
+    return [b-a for a,b in zip(ordered,ordered[1:]+[ordered[0]+1440])]
 
 
 def cron_expression(info):
@@ -271,6 +277,12 @@ def cron_expression(info):
 def period_minutes(expression):
     period = cron_period(expression)
     return int(period[:-4]) if period and period.endswith(' min') and period[:-4].isdigit() else None
+
+
+def midnight_short_step(expression, nominal):
+    """True for a step that does not divide 24 h (`41 */5`): every gap is the wanted one except a shorter step across midnight."""
+    gaps = cron_gaps(expression)
+    return bool(gaps) and len(gaps) > 1 and all(g == nominal for g in gaps[:-1]) and gaps[-1] < nominal
 
 
 def cron_rows(declared, observed, probe_ok):
@@ -313,7 +325,7 @@ def cron_rows(declared, observed, probe_ok):
         gap = info.get('gap') if isinstance(info.get('gap'), str) else None
         if nominal and periods and periods[0] and periods[0] != nominal:
             gap = (gap + ' ; ' if gap else '') + f'déclaré {periods[0]} min ≠ voulu {nominal:g} min'
-        elif nominal and jobs and not periods[0]:
+        elif nominal and jobs and not periods[0] and not midnight_short_step(jobs[0]['expr'], nominal):
             shape = cron_period(jobs[0]['expr']) or 'expression non lue'
             gap = (gap + ' ; ' if gap else '') + f'déclaré {shape} ≠ voulu {nominal:g} min'
         elif nominal and not jobs:
