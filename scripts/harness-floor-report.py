@@ -44,6 +44,12 @@ REMINDER = re.compile(r'<system-reminder>.*?</system-reminder>', re.S | re.I)
 CARRIER = him.CONTENTS_OF
 BUILTINS = frozenset(('Agent', 'Bash', 'Edit', 'Glob', 'Grep', 'Read', 'Write', 'ToolSearch', 'WebFetch', 'WebSearch', 'NotebookEdit', 'Task', 'TaskOutput', 'TaskStop', 'EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion', 'Skill', 'TodoWrite'))
 MCP_NAME = re.compile(r'^mcp__[A-Za-z0-9_-]{1,64}__[A-Za-z0-9_-]{1,64}$')
+# Invoked skill bodies re-injected after a compaction (#1755): the block opens
+# on this sentence, holds one "### Skill: <name>" section per skill, and ends
+# at the next recognized harness section or reminder close.
+SKILL_BLOCK = 'The following skills were invoked EARLIER'
+SKILL_HEAD = re.compile(r'^### Skill: ([^\n]{1,128})$', re.M)
+SKILL_END = re.compile(r'The following tools were loaded earlier|deferred tools are (?:now )?available|^Available agent types|The following skills are available|^# MCP Server Instructions|^# Environment|SessionStart hook|</system-reminder>', re.M)
 
 
 def tool_name(value):
@@ -274,6 +280,7 @@ def decompose(body):
     deferred_chars = 0
     deferred_names = set()
     reinjection_total = 0
+    skills = Counter()
     for msg in messages:
         if not isinstance(msg, dict): continue
         content = msg.get('content')
@@ -317,12 +324,29 @@ def decompose(body):
                 else:
                     listing = False
             pos += len(line)
+        start = s.find(SKILL_BLOCK)
+        if start >= 0:
+            stop = SKILL_END.search(s, start)
+            block_end = stop.start() if stop else len(s)
+            heads = [h for h in SKILL_HEAD.finditer(s, start, block_end)]
+            # A block without a recognized section head is left to reminders.
+            if heads:
+                bounds = [(start, heads[0].start(), '(preamble)')]
+                for i, head in enumerate(heads):
+                    end = heads[i + 1].start() if i + 1 < len(heads) else block_end
+                    bounds.append((head.start(), end, safe(head.group(1).strip())))
+                for a, b, name in bounds:
+                    # Characters already claimed by a carrier or listing stay there.
+                    size = sum(1 for c in mask[a:b] if c != '\0')
+                    mask[a:b] = '\0' * (b - a)
+                    skills[name] += size
+                    categories['skills_reinjected'] += size
         masked = ''.join(mask)
         for match in REMINDER.finditer(masked):
             chunk = match.group()
             original = s[match.start():match.end()]
-            # Count only non-carrier characters in the reminder.
-            size = len(chunk) - sum(max(0, min(b, match.end()) - max(a, match.start())) for a, b in spans)
+            # Count only characters not claimed by a carrier, listing or skill.
+            size = len(chunk) - chunk.count('\0')
             kind = 'reinjection' if 'Contents of ' in original else 'reminders'
             if kind == 'reinjection': reinjection_total += len(original)
             categories[kind] += size
@@ -336,9 +360,9 @@ def decompose(body):
     result['tools']['groups']['deferred_listing'] = deferred_chars
     result['tools']['deferred_names'] = sorted(deferred_names)
     total = len(encoded(messages)) - moved - deferred_chars
-    for key in ('summary', 'reinjection', 'reminders'): categories.setdefault(key, 0)
+    for key in ('summary', 'reinjection', 'reminders', 'skills_reinjected'): categories.setdefault(key, 0)
     categories['remainder'] = total - sum(categories.values())
-    result['messages'] = {'chars': total, 'categories': dict(categories), 'reinjection_observed_chars': reinjection_total}
+    result['messages'] = {'chars': total, 'categories': dict(categories), 'reinjection_observed_chars': reinjection_total, 'skills': dict(skills)}
     result['called_tools'] = sorted(calls)
     return result
 
@@ -373,6 +397,12 @@ def build(items, counts, hours):
         carrier_rows = [[name, int(size * carrier_total / carrier_chars), (size * carrier_total / carrier_chars) % 1] for name, size in carriers.items()] if carrier_chars else []
         for entry in sorted(carrier_rows, key=lambda x: (-x[2], x[0]))[:carrier_total - sum(x[1] for x in carrier_rows)]: entry[1] += 1
         breakdown['system']['carrier_tokens'] = {name: n for name, n, _ in carrier_rows}
+        skill_total = breakdown['messages']['category_tokens'].get('skills_reinjected', 0)
+        skills = breakdown['messages']['skills']
+        skill_chars = sum(skills.values())
+        skill_rows = [[name, int(size * skill_total / skill_chars), (size * skill_total / skill_chars) % 1] for name, size in skills.items()] if skill_chars else []
+        for entry in sorted(skill_rows, key=lambda x: (-x[2], x[0]))[:skill_total - sum(x[1] for x in skill_rows)]: entry[1] += 1
+        breakdown['messages']['skill_tokens'] = {name: n for name, n, _ in skill_rows}
         # Levers are ranked by estimated tokens across every category, so the
         # first recommendation is the largest thing the seat can act on.
         levers = []
@@ -407,12 +437,16 @@ def build(items, counts, hours):
             # compaction in the window the remainder is live conversation context.
             where = 'after the last compaction' if why == 'after_last_measured_drop' else 'no compaction in window, live context'
             levers.append((remainder, f'Message remainder estimated {remainder} tokens ({where}; messages beyond summary and reminders, e.g. re-attached files); read large files by section'))
+        if skill_total > 2000:
+            top = sorted(((n, name) for name, n in breakdown['messages']['skill_tokens'].items() if name != '(preamble)'), reverse=True)[:3]
+            named = ', '.join(f'{name} {n}' for n, name in top)
+            levers.append((skill_total, f'Invoked skill bodies re-injected after compaction estimated {skill_total} tokens ({named}); keep SKILL.md compact, detail in a doc file read on demand (#1755)'))
         summary = message_tokens.get('summary', 0)
         if summary > 8000:
             levers.append((summary, f'Compaction summary estimated {summary} tokens'))
         levers.sort(key=lambda x: (-x[0], x[1]))
         rows.append({'machine': machine, 'workspace': lane, 'role': dominant, 'selected': selected['time'].isoformat(), 'selection': why, 'token_source': selected['source'] or 'chars/4', 'prompt_tokens': round(tokens), 'breakdown': breakdown, 'recommendations': [text for _, text in levers[:3]], 'levers': [{'tokens': n, 'lever': text} for n, text in levers]})
-    return {'version': 1, 'generated_utc': datetime.now(timezone.utc).isoformat(), 'hours': hours, 'counts': dict(counts), 'seats': rows, 'limitations': ['Unknown subagent flags are not proof of principal status.', 'Unattributed sessions are excluded.', 'The window may truncate a session and hide its last compaction; the first observed request need not be the first of the session.', 'Tool calls are observed only in captured requests of the seat during the window; missing captures and final response calls are invisible.', 'Character categories are heuristics; JSON framing is in remainder.', 'Only the recognized one-name-per-line deferred tool listing is identified; other formats remain in messages.', 'Levers are ranked by estimated tokens; global/CLAUDE.md is a fleet-wide carrier and is never ranked as a seat lever.', 'A seat working from a worktree folder is folded to its lane with the lane board fold table.']}
+    return {'version': 1, 'generated_utc': datetime.now(timezone.utc).isoformat(), 'hours': hours, 'counts': dict(counts), 'seats': rows, 'limitations': ['Unknown subagent flags are not proof of principal status.', 'Unattributed sessions are excluded.', 'The window may truncate a session and hide its last compaction; the first observed request need not be the first of the session.', 'Tool calls are observed only in captured requests of the seat during the window; missing captures and final response calls are invisible.', 'Character categories are heuristics; JSON framing is in remainder.', 'Only the recognized one-name-per-line deferred tool listing is identified; other formats remain in messages.', 'Re-injected skill bodies are recognized by their block sentence and "### Skill:" heads; a section ends at the next head, recognized harness section or reminder close, so unrecognized trailing text is counted with the last skill.', 'Levers are ranked by estimated tokens; global/CLAUDE.md is a fleet-wide carrier and is never ranked as a seat lever.', 'A seat working from a worktree folder is folded to its lane with the lane board fold table.']}
 
 
 def markdown(report, details=True):
@@ -431,6 +465,8 @@ def markdown(report, details=True):
                 lines.append(f"| {section} | {name} | {size} | {info['category_tokens'][name]} |")
         for name, size in sorted(row['breakdown']['system']['carriers'].items()):
             lines.append(f"| carrier | {name} | {size} | {row['breakdown']['system']['carrier_tokens'][name]} |")
+        for name, size in sorted(row['breakdown']['messages']['skills'].items()):
+            lines.append(f"| skill | {name} | {size} | {row['breakdown']['messages']['skill_tokens'][name]} |")
         for group, count in sorted(row['breakdown']['tools']['definition_counts'].items()):
             lines.append(f"\n- {group}: {count} tool definitions")
         for rec in row['recommendations']:

@@ -175,6 +175,43 @@ class FloorReportTests(unittest.TestCase):
             sizes = [lever['tokens'] for lever in row['levers']]
             self.assertEqual(sizes, sorted(sizes, reverse=True))
 
+    def test_reinjected_skill_bodies_are_split_by_name(self):
+        # The block after a compaction: preamble, two skill sections, then a
+        # recognized harness section that is not a skill (#1755).
+        listing = 'The following skills are available for use with the Skill tool:\n' + '- a\n' * 100
+        block = ('<system-reminder>The following skills were invoked EARLIER in this session.\n\n'
+                 '### Skill: coordinate\nPath: x\n' + 'c' * 9000 + '\n\n'
+                 '### Skill: pr-review\nPath: y\n' + 'p' * 3000 + '\n' + listing + '</system-reminder>')
+        # A carrier inside a section runs to the reminder close; it stays a carrier.
+        carried = ('<system-reminder>The following skills were invoked EARLIER.\n'
+                   '### Skill: worker\n' + 'w' * 700 + '\nContents of C:/x/MEMORY.md:\n' + 'm' * 500 + '\n</system-reminder>')
+        body = {'system': '', 'tools': [], 'messages': [{'role': 'user', 'content': block}, {'role': 'user', 'content': carried}]}
+        result = floor.decompose(body)
+        cats = result['messages']['categories']
+        self.assertEqual(sum(cats.values()), result['messages']['chars'])
+        self.assertGreaterEqual(min(cats.values()), 0)
+        skills = result['messages']['skills']
+        self.assertEqual(set(skills), {'(preamble)', 'coordinate', 'pr-review', 'worker'})
+        self.assertGreater(skills['coordinate'], 9000)
+        self.assertLess(skills['pr-review'], 3100)
+        self.assertLess(skills['worker'], 800)
+        self.assertIn('memory/MEMORY.md', result['system']['carriers'])
+        self.assertEqual(cats['skills_reinjected'], sum(skills.values()))
+        # The listing ends the block: it is not a skill and stays in reminders.
+        self.assertGreaterEqual(cats['reminders'], len(listing))
+        self.assertLess(cats['reminders'], len(listing) + 100)
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'capture.json'
+            p.write_text(json.dumps({'body': body}), encoding='utf-8')
+            item = {'path': p, 'sid': 'abcdef12', 'time': datetime.now(timezone.utc),
+                    'role': 'sonnet', 'tokens': None, 'source': None, 'called': set()}
+            row = floor.build({('host', 'workspace'): [item]}, {}, 3)['seats'][0]
+            self.assertEqual(sum(row['breakdown']['messages']['skill_tokens'].values()),
+                             row['breakdown']['messages']['category_tokens']['skills_reinjected'])
+            self.assertTrue(row['recommendations'][0].startswith('Invoked skill bodies'), row['recommendations'])
+            self.assertIn('coordinate', row['recommendations'][0])
+            self.assertIn('| skill | coordinate |', floor.markdown(floor.build({('host', 'workspace'): [item]}, {}, 3)))
+
     def test_worktree_seat_folds_to_its_lane(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
