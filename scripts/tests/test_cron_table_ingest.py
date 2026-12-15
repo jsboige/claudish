@@ -23,6 +23,14 @@ HUMAN = ("CronList complet vérifié : 8dbaead2 — Every 5 hours at :41 (recurr
 REFORMATTED = ("CronList relu : c2339966 — Every 5 hours at :43 (recurring), session-only ; "
                "prochain tir 15/12 21:13 locale. Ancien job 7d736600 (2 h) supprimé.")
 EMPTY = "CronList complet : « No scheduled jobs. » Cadence habituelle inchangée : 43 */5 * * *"
+# Verbatim shapes sent by myia-ai-01:CoursIA-2 on 15/12 (18:25Z and 18:27Z).
+DASHED = ("Sortie complete de CronList **apres** rearmement :\n```\n"
+          "0f1bbefe — 7,37 * * * * — /coordinate-sibling — recurring — prochain tir Dec 15 7:38pm (18:38Z)\n"
+          "```\nUn seul job, aucun doublon.")
+LABELLED = ("Sortie complète de CronList (relevée à l'instant dans la session titulaire) :\n"
+            "- id : 339bd8f8\n- expression : 7,37 * * * *\n- récurrent : oui (recurring, session-only)\n"
+            "- prochain tir : Dec 15 7:28pm (heure locale)\n- début du prompt : /coordinate-sibling\n\n"
+            "Cadence voulue pour cette lane : 30 min (CoursIA-2).")
 
 
 def registry(**seats):
@@ -50,6 +58,35 @@ class ParseBodyTests(unittest.TestCase):
         self.assertEqual((crons[0]["id"], crons[0]["expr"], crons[0]["next_run_local"]),
                          ("8dbaead2", "41 */5 * * *", "Dec 15 9:11pm"))
         self.assertTrue(crons[0]["prompt_head"].startswith("/executor."))
+
+    def test_dashed_line_without_parentheses(self):
+        crons, notes = MOD.parse_body(DASHED)
+        self.assertEqual(notes, [])
+        self.assertEqual(crons, [{"id": "0f1bbefe", "expr": "7,37 * * * *", "recurring": True,
+                                  "tz_offset_h": 1, "next_run_local": "Dec 15 7:38pm",
+                                  "prompt_head": "/coordinate-sibling"}])
+
+    def test_dashed_line_keeps_a_hyphen_inside_the_expression(self):
+        crons, _ = MOD.parse_body("a1b2c3d4 — 43 1-23/2 * * * — /coordinate-adjoint — recurring")
+        self.assertEqual((crons[0]["expr"], crons[0]["next_run_local"]), ("43 1-23/2 * * *", None))
+
+    def test_labelled_list_with_one_job(self):
+        crons, notes = MOD.parse_body(LABELLED)
+        self.assertEqual(notes, [])
+        self.assertEqual(crons, [{"id": "339bd8f8", "expr": "7,37 * * * *", "recurring": True,
+                                  "tz_offset_h": 1, "next_run_local": "Dec 15 7:28pm",
+                                  "prompt_head": "/coordinate-sibling"}])
+
+    def test_labelled_list_recurrence_is_never_guessed(self):
+        bare = LABELLED.replace("- récurrent : oui (recurring, session-only)\n", "")
+        crons, notes = MOD.parse_body(bare)
+        self.assertEqual((crons[0]["recurring"], notes), (None, ["339bd8f8 : récurrence non déclarée"]))
+        once = LABELLED.replace("oui (recurring, session-only)", "non (one-shot)")
+        self.assertIs(MOD.parse_body(once)[0][0]["recurring"], False)
+
+    def test_labelled_list_with_two_ids_stays_unread(self):
+        two = LABELLED.replace("- id : 339bd8f8\n", "- id : 339bd8f8\n- id : 0f1bbefe\n")
+        self.assertEqual(MOD.parse_body(two), (None, []))
 
     def test_stated_expression_followed_by_a_comma(self):
         crons, notes = MOD.parse_body(REFORMATTED + " Expression 43 */5 * * *, un seul job.")
@@ -151,6 +188,24 @@ class IngestTests(unittest.TestCase):
         MOD.ingest(reg, [message("m:a", RAW, ts="2026-12-15T18:30:00Z", msg_id="late"),
                          message("m:a", HUMAN, ts="2026-12-15T18:00:00Z", msg_id="early")])
         self.assertEqual(reg["seats"]["m:a"]["source_msg"], "late")
+
+    def test_disjoint_ids_close_together_print_a_duplicate_warning(self):
+        # 15/12, myia-ai-01:CoursIA-2: 0f1bbefe at 18:25:15Z then 339bd8f8 at 18:27:50Z, two sessions.
+        reg = registry()
+        lines, _, _ = MOD.ingest(reg, [message("m:a", DASHED, ts="2026-12-15T18:25:15Z", msg_id="one"),
+                                       message("m:a", LABELLED, ts="2026-12-15T18:27:50Z", msg_id="two")])
+        warn = [line for line in lines if line.startswith("DOUBLON?")]
+        self.assertEqual(len(warn), 1)
+        self.assertIn("0f1bbefe puis 339bd8f8 à 2 min", warn[0])
+        self.assertEqual([c["id"] for c in reg["seats"]["m:a"]["crons"]], ["339bd8f8"])
+        far = registry()
+        lines, _, _ = MOD.ingest(far, [message("m:a", DASHED, ts="2026-12-15T17:55:00Z", msg_id="one"),
+                                       message("m:a", LABELLED, ts="2026-12-15T18:27:50Z", msg_id="two")])
+        self.assertFalse(any(line.startswith("DOUBLON?") for line in lines))
+        same = registry()
+        lines, _, _ = MOD.ingest(same, [message("m:a", LABELLED, ts="2026-12-15T18:25:15Z", msg_id="one"),
+                                        message("m:a", LABELLED, ts="2026-12-15T18:27:50Z", msg_id="two")])
+        self.assertFalse(any(line.startswith("DOUBLON?") for line in lines))
 
 
 class CliTests(unittest.TestCase):

@@ -53,7 +53,10 @@ replaces each seat's `crons`, skips a DM older than the seat's `reported_utc`,
 never touches `nominal` (the wanted cadence, filed by hand with the user's
 quote), backs the registry up before writing and exits 1 on a body it cannot
 read (no `CronList` line and no `No scheduled jobs`). A DM that says it is "pas la
-version officielle" (a duplicate session's reading) is ignored. `--dry-run` writes nothing.
+version officielle" (a duplicate session's reading) is ignored. Two DMs of one
+seat, 30 minutes apart at most, whose job ids share nothing print `DOUBLON?`:
+a re-arm, or two live sessions each holding a cron — ask each session for its
+`CronList` before filing anything by hand. `--dry-run` writes nothing.
 
 ## The stop-for-handover
 

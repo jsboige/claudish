@@ -36,6 +36,21 @@ expression itself (`Expression 41 */5 * * *`, `expression `...``), which then
 wins when the message carries a single job. A stated expression that
 contradicts a converted one is kept as stated and the conflict is printed.
 
+Two reworded shapes the lanes sent on 15/12 are read too. A dashed line with
+the fields in their own slots (dashes are em or en dashes only, since a cron
+field may hold a hyphen):
+
+    0f1bbefe — 7,37 * * * * — /coordinate-sibling — recurring — prochain tir Dec 15 7:38pm (18:38Z)
+
+And a labelled list, read only when it names a SINGLE job id (two ids in a
+labelled body cannot be paired with their fields, so the body stays unread):
+
+    - id : 339bd8f8
+    - expression : 7,37 * * * *
+    - récurrent : oui (recurring, session-only)
+    - prochain tir : Dec 15 7:28pm (heure locale)
+    - début du prompt : /coordinate-sibling
+
 `No scheduled jobs` files an explicit empty list. A body with neither a job
 line nor that sentence is UNREAD: the seat is left as it was and the line says
 so -- an unparsed DM is never filed as "no cron".
@@ -47,6 +62,12 @@ Per seat: `crons` (replaced whole), `reported_utc` (the DM's timestamp) and
 `reported_utc` is STALE and skipped. Before any write the registry is copied
 to `cron-declared.json.bak-<UTC stamp>`; the write itself is atomic (temp file
 + replace). `--dry-run` prints the same lines and writes nothing.
+
+A seat whose new job ids share none with the ones on file, reported within 30
+minutes, prints a `DOUBLON?` line: either the lane re-armed, or two live
+sessions of the seat each hold a cron (15/12, myia-ai-01:CoursIA-2: 0f1bbefe
+then 339bd8f8, 2 min apart, both `7,37`). The registry still keeps the newest;
+only the `CronList` of each session can settle it.
 
 Exit codes: 0 every message filed or knowingly skipped; 1 at least one message
 UNREAD (a body to look at by hand); 2 bad input or registry.
@@ -73,9 +94,18 @@ NEXT_RUN = re.compile(r'next run\s+(.+?(?:am|pm))(?:\s*\([^)]*\))?\s*(?:local\s*
 NOT_OFFICIAL = re.compile(r'pas la version officielle|not the official', re.IGNORECASE)
 STATED = re.compile(r'expression\s*:?\s*`?(' + CRON_FIELD + r'(?:[ \t]+' + CRON_FIELD + r'){4})`?',
                     re.IGNORECASE)
+DASHED = re.compile(
+    r'(?<![0-9a-f])([0-9a-f]{8})\s*[—–]\s*(.+?)\s*[—–]\s*(.+?)\s*[—–]\s*(recurring|one-shot|one shot)\b'
+    r'(?:\s*[—–]\s*(?:prochain tir|next run)\s*:?\s*(.+?(?:am|pm)))?',
+    re.IGNORECASE)
+LABEL_ID = re.compile(r'^\s*[-*]?\s*id\s*:\s*`?([0-9a-f]{8})`?\s*$', re.IGNORECASE | re.MULTILINE)
+LABEL_KIND = re.compile(r'^\s*[-*]?\s*r[ée]current\s*:\s*(.+)$', re.IGNORECASE | re.MULTILINE)
+LABEL_NEXT = re.compile(r'^\s*[-*]?\s*(?:prochain tir|next run)\s*:\s*(.+?(?:am|pm))', re.IGNORECASE | re.MULTILINE)
+LABEL_PROMPT = re.compile(r'^\s*[-*]?\s*(?:début du prompt|prompt)\s*:\s*(.+?)\s*$', re.IGNORECASE | re.MULTILINE)
 EMPTY = re.compile(r'no scheduled jobs', re.IGNORECASE)
 SEAT = re.compile(r'^[\w.-]+:[\w.-]+$')
 PROMPT_HEAD_MAX = 120
+DUPLICATE_WINDOW_MIN = 30
 
 
 def human_to_expr(text):
@@ -102,26 +132,51 @@ def parse_body(body, tz_offset_h=1):
     """
     jobs, notes = [], []
     seen = set()
-    for line in body.splitlines():
-        match = JOB.search(line.strip().strip('`'))
-        if not match:
-            continue
-        job_id, schedule, kind, tail = match.groups()
-        if job_id in seen:
-            continue
-        seen.add(job_id)
+
+    def add(job_id, schedule, recurring, next_run, prompt):
         schedule = schedule.strip().strip('`')
         expr = schedule if CRON_EXPR.match(schedule) else human_to_expr(schedule)
-        next_run, prompt = None, None
-        found = NEXT_RUN.search(tail)
-        if found:
-            next_run = found.group(1).strip()
-            prompt = found.group(2).strip().strip('`') or None
-            if prompt and len(prompt) > PROMPT_HEAD_MAX:
-                prompt = prompt[:PROMPT_HEAD_MAX].rstrip()
-        jobs.append({'id': job_id, 'expr': expr, 'recurring': kind.lower() == 'recurring',
-                     'tz_offset_h': tz_offset_h, 'next_run_local': next_run,
+        prompt = (prompt or '').strip().strip('`') or None
+        if prompt and len(prompt) > PROMPT_HEAD_MAX:
+            prompt = prompt[:PROMPT_HEAD_MAX].rstrip()
+        jobs.append({'id': job_id, 'expr': expr, 'recurring': recurring,
+                     'tz_offset_h': tz_offset_h, 'next_run_local': next_run.strip() if next_run else None,
                      'prompt_head': prompt, 'schedule_text': None if expr == schedule else schedule})
+
+    for line in body.splitlines():
+        line = line.strip().strip('`')
+        match = JOB.search(line)
+        if match:
+            job_id, schedule, kind, tail = match.groups()
+            if job_id in seen:
+                continue
+            seen.add(job_id)
+            found = NEXT_RUN.search(tail)
+            add(job_id, schedule, kind.lower() == 'recurring',
+                found.group(1) if found else None, found.group(2) if found else None)
+            continue
+        match = DASHED.search(line)
+        if match and match.group(1) not in seen:
+            job_id, schedule, prompt, kind, next_run = match.groups()
+            seen.add(job_id)
+            add(job_id, schedule, kind.lower() == 'recurring', next_run, prompt)
+    if not jobs:
+        ids = sorted(set(LABEL_ID.findall(body)))
+        stated = STATED.search(body)
+        if len(ids) == 1 and stated:
+            kind = LABEL_KIND.search(body)
+            kind_text = kind.group(1).lower() if kind else ''
+            if re.search(r'one.?shot|\bnon\b|\bno\b', kind_text):
+                recurring = False
+            elif re.search(r'recurring|\boui\b|\byes\b', kind_text):
+                recurring = True
+            else:
+                recurring = None
+                notes.append(f'{ids[0]} : récurrence non déclarée')
+            next_run = LABEL_NEXT.search(body)
+            prompt = LABEL_PROMPT.search(body)
+            add(ids[0], re.sub(r'\s+', ' ', stated.group(1)).rstrip(',-/'), recurring,
+                next_run.group(1) if next_run else None, prompt.group(1) if prompt else None)
     if jobs:
         stated = sorted({re.sub(r'\s+', ' ', m.group(1)).rstrip(',-/') for m in STATED.finditer(body)})
         if len(jobs) == 1 and len(stated) == 1:
@@ -199,6 +254,15 @@ def ingest(registry, messages, tz_offset_h=1, subject_prefix='cron-table'):
             current = seats[seat] = {'reported_utc': None, 'source_msg': None, 'crons': [],
                                      'nominal': None, 'gap': None, 'notes': None}
         before = [job.get('expr') for job in current.get('crons') or []]
+        before_ids = {job.get('id') for job in current.get('crons') or []} - {None}
+        after_ids = {job['id'] for job in crons}
+        previous = parse_ts(current.get('reported_utc'))
+        if before_ids and after_ids and not before_ids & after_ids and previous \
+                and moment - previous <= dt.timedelta(minutes=DUPLICATE_WINDOW_MIN):
+            gap_min = int((moment - previous).total_seconds() // 60)
+            lines.append(f'DOUBLON? {seat} : {" + ".join(sorted(before_ids))} puis {" + ".join(sorted(after_ids))} '
+                         f'à {gap_min} min d\'écart -- réarmement, ou deux sessions vivantes ? '
+                         'demander le CronList de chacune ; le registre garde le dernier')
         current.update({'reported_utc': stamp, 'source_msg': msg_id, 'crons': crons})
         changed = True
         after = [job['expr'] for job in crons]
