@@ -27,19 +27,60 @@ class BoardTests(unittest.TestCase):
         self.assertEqual(b.fold('m','wt-other','x'),'wt-other (worktree?)')
 
     def test_render(self):
-        board={'generated_utc':'now','hours':6,'sources':'test','flags':[],'lanes':{'m:w':{}}}
+        board={'generated_utc':'now','hours':24,'sources':'test','flags':{},'lanes':{'m:w':{'last_minutes':1}}}
         md, html = b.render(board)
         self.assertIn('m:w',md)
         self.assertIn('m:w',html)
-        self.assertEqual(len([s for s in md.splitlines() if s.startswith('|')]),5)
+        self.assertIn('## Synthèse',md)
+        self.assertEqual(len(next(s for s in md.splitlines() if s.startswith('| Lane |')).split('|'))-2,9)
+
+    def test_interleaved_sessions_do_not_compact(self):
+        rows=[]
+        for minute in range(40):
+            rows.append(self.row(minute,200000, machine='m',workspace='w',session8='aaaaaaaa',status='ok'))
+            rows.append(self.row(minute,50000, machine='m',workspace='w',session8='bbbbbbbb',status='ok'))
+        now=dt.datetime(2026,12,15,0,40,tzinfo=dt.timezone.utc)
+        lane=b.aggregate(rows,{},now)['m:w']
+        self.assertEqual(lane['saturation']['compactions'],0)
+        self.assertEqual(lane['thrash_count'],0)
+        for row in rows: row['workspace']=None
+        unknown=b.aggregate(rows,{},now)['m:(non attribué)']
+        self.assertIsNone(unknown['saturation'])
+
+    def test_cache_fields_and_unreadable_workspace(self):
+        cache=b.merge_sessions({}, {'m:.tmp:123456789':{'n':3}})
+        entry=cache['m:12345678']
+        self.assertIn('first_seen',entry)
+        self.assertIn('last_seen',entry)
+        self.assertEqual(b.seat_for({'machine':'m','session8':'12345678'},cache),'m:(workspace illisible: .tmp)')
+        self.assertEqual(b.seat_for({'machine':None},{}),'(machine absente):(non attribué)')
 
     def test_trailers(self):
         pr={'commits':[{'messageHeadline':'fix', 'messageBody':'Body\n\nLane: myia-po-2025:claudish\nCo-Authored-By: x'}]}
         self.assertEqual(b.pr_lanes(pr), {'myia-po-2025:claudish'})
         self.assertEqual(b.pr_lanes({'commits':[]}),set())
 
+    def test_rest_productivity_and_cache(self):
+        import json
+        import tempfile
+        from unittest.mock import patch
+        now=dt.datetime(2026,12,15,12,tzinfo=dt.timezone.utc)
+        commit={'commit':{'committer':{'date':'2026-12-15T11:00:00Z'}, 'message':'fix: one (#42)\n\nLane: m:w'}}
+        response=type('Response',(),{'returncode':0,'stdout':json.dumps([[commit]])})()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(b,'REPOS',['owner/repo']), patch.object(b.subprocess,'run',return_value=response) as run:
+            path=Path(tmp)/'cache.json'
+            result,status=b.productivity(now,path)
+            self.assertEqual(result['m:w']['commits_24h'],1)
+            self.assertEqual(result['m:w']['pr_7d'],1)
+            self.assertEqual(run.call_count,1)
+            result,status=b.productivity(now+dt.timedelta(minutes=1),path)
+            self.assertEqual(run.call_count,1)
+            self.assertIn('cache',status)
+
     def test_declarations(self):
         self.assertEqual(b.declarations_text({'seats':{'m:w':{'crons':[{'recurring':True,'expr':'7 */3 * * *'}]}}}), 'm:w=7 */3 * * *\n')
+        self.assertEqual(b.cron_expression({'crons':[{'expr':'0 * * * *','recurring':None},{'expr':'30 * * * *'}]}),'0 * * * * + 30 * * * *')
+        self.assertEqual(b.declarations_text({'seats':{'m:w':{'crons':[{'recurring':None,'expr':'7 */3 * * *'}]}}}), 'm:w=7 */3 * * *\n')
 
     def test_probe_absent(self):
         import tempfile
