@@ -30,6 +30,20 @@ Instrument notes:
 - A floor of 0 is an instrument defect, never a free session.
 - The SAT share reads the session's **last** stretch, which the window end cuts short while the session is still live: the peak is under-read and the share inflated. The robust figures are the **absolute floor** (the first request after a condensation) and the **rate**. Before asking for a stop, read the floor after each condensation in the session's own transcript (`compact_boundary` entries, then the next assistant usage).
 
+### Cron table
+
+`scripts/cron-fire-probe.py` clusters cron requests from one or more hub usage-ledger
+files; `--sessions` joins a `live-consumption.py --json` export to name seats.
+Optional `--declared` compares five-field schedules (local UTC+1 by default): a
+fire matches a slot from its scheduled minute through the end of its +30th minute
+(`--offset-max-min`, read at minute granularity).
+Opening clusters can be censored; sub-half-period clusters are treated as continuations.
+A slot inside any cluster's inclusive span is counted once in `hidden_slots` and excluded from eligible slots.
+`late_clusters` counts all clusters starting strictly more than half the shortest declared period after their immediately preceding declared slot; a mismatch with `late_clusters > 0` may reflect a long tool call rather than a missed slot.
+A window over 31 days or fewer than two fully observable slots is unobservable.
+AUTONOMOUS sidecars are invisible, continuous sessions hide fires, and cadences
+of 3 hours or longer need several days of ledger. Compare with lane declarations.
+
 ## The stop-for-handover
 
 When a session is measured THRASH or SAT, the coordinator asks its lane to stop and hand over, so that the user restarts it on a fresh conversation — **but only when its floor is clearly above the floor of a fresh session of the same lane.** A session that condenses often from its very first condensation, with a floor already high, carries a structural floor (harness and repository layer): a restart does not lower it, and the lever is slimming, not a stop. Measured on 05/12: two sessions born the same minute condensed every 7 to 20 minutes with a floor of about 100k tokens from their first condensation on.
