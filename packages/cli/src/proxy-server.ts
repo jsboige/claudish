@@ -217,6 +217,14 @@ import { carryUpstreamErrorMarker } from "./handlers/shared/upstream-error-marke
 import { isLivenessProbe } from "./handlers/shared/liveness-probe.js";
 import { isClientGoneResponse, buildClientGoneResponse } from "./handlers/shared/client-gone.js";
 import {
+  PERSISTENCE_NOTE_TEXT,
+  announcePersistenceNote,
+  appendPersistenceNoteOnce,
+  persistenceNoteAppliesTo,
+  persistenceNoteArmed,
+  removeTrailingPersistenceNote,
+} from "./handlers/shared/persistence-note.js";
+import {
   acquireLastStepCapSlot,
   readLastStepCap,
 } from "./handlers/shared/last-step-rate-cap.js";
@@ -1851,6 +1859,28 @@ export async function createProxyServer(
     }
   };
 
+  /** #1751: the persistence note for the CONCRETE this attempt serves — a
+   * separate mechanism from the serving note above (it is an instruction, the
+   * serving note states facts; see docs/reference/budget-failover.md). Returns
+   * true when the body was changed, so the caller's restore is the same
+   * reference swap. Null when the gate is off (`CLAUDISH_PERSISTENCE_NOTE_MODELS`
+   * unset or empty): then nothing is read, appended or announced. Never throws. */
+  const applyPersistenceNote = (body: { system?: unknown }, concrete: string | undefined): boolean => {
+    try {
+      if (!persistenceNoteAppliesTo(concrete)) return false;
+      if (concrete && announcePersistenceNote(concrete)) {
+        log(
+          `[PersistenceNote] ${concrete} — the persistence note rides the request (#1751)`,
+          true // forceConsole — once per served concrete per process, countable
+        );
+      }
+      return appendPersistenceNoteOnce(body, PERSISTENCE_NOTE_TEXT);
+    } catch {
+      // The note is advisory — never let it fail the request.
+      return false;
+    }
+  };
+
   const handleWithCascade = async (
     c: Context,
     body: any,
@@ -2554,6 +2584,10 @@ export async function createProxyServer(
       // NB: `response` outlives the iteration (declared above the loop), so
       // the gate here is the LOCAL flag, never `response` truthiness — a
       // previous iteration's cancelled skip response is stale state.
+      // #1751: did THIS attempt append the persistence note? Declared at the
+      // iteration's level because a #431 skip answers HTTP 200 — the skip block
+      // below (outside the `else`) must be able to take the note back.
+      let persistenceApplied = false;
       if (budgetSynthResponse) {
         response = budgetSynthResponse;
       } else {
@@ -2676,6 +2710,26 @@ export async function createProxyServer(
             : null;
         const systemBeforeNote = body.system;
         if (servingNote) appendSystemNote(body, servingNote);
+        // #1751: the persistence note, LAST in `system` — after any serving
+        // note, so the two compose. Keyed on the CONCRETE this attempt serves,
+        // never on a role and never on the id the client asked for: a step,
+        // a delegation override and a machine nominal are `attemptConcreteNow`;
+        // the nominal is what the handler resolves for this attempt (role
+        // mapping, scoped pin, machine override, #681 jump — the same inputs
+        // `getHandlerForRequest` receives below). Same mutate-before /
+        // restore-on-failure lifetime as the serving note: the note never
+        // outlives the attempt that earned it. Gate off ⇒ nothing is computed.
+        if (persistenceNoteArmed()) {
+          persistenceApplied = applyPersistenceNote(
+            body,
+            attemptConcreteNow ??
+              resolveNominalTarget(
+                cascadeRoleJumped && role ? role : requestedModel,
+                scopedPin,
+                machineHeader
+              ).target
+          );
+        }
         // #1259 C — read the tag BEFORE the attempt, write the Context AFTER it:
         // the entry then describes the attempt whose response goes back. A
         // reroute that failed is cleared here, so a later cascade step that
@@ -2703,7 +2757,7 @@ export async function createProxyServer(
           markNominalQueueAttempt(c, 0);
         }
         setNativeSubstitutionForNotices(c, nativeSubstitution && response.ok ? nativeSubstitution : undefined);
-        if (servingNote && !response.ok) body.system = systemBeforeNote;
+        if ((servingNote || persistenceApplied) && !response.ok) body.system = systemBeforeNote;
         if (pinnedModel && !response.ok) body.model = modelBeforePin;
       }
       if (releaseBudget && response) {
@@ -2749,6 +2803,11 @@ export async function createProxyServer(
           attempt + 1 < maxAttempts &&
           !stepSkipDisabled()
         ) {
+          // #1751: a skip answers 200, so the attempt's own restore (failure
+          // only) did not fire — take the persistence note back before the next
+          // attempt reads its `systemBeforeNote` off this body. The note never
+          // outlives the attempt that earned it, on this path too.
+          if (persistenceApplied) removeTrailingPersistenceNote(body, PERSISTENCE_NOTE_TEXT);
           // ── #681 — context-skip → enter the SONNET cascade ────────────────
           // A context overflow on a NON-sonnet walk means this request's size
           // class outruns the remaining rungs of its own role (they trend
@@ -3170,6 +3229,12 @@ export async function createProxyServer(
                     )
                   : null;
               if (walkServingNote) appendSystemNote(body, walkServingNote);
+              // #1751: the persistence note on the walk's target too — the
+              // concrete that serves is the walk's, and it is compared like
+              // any other. Same lifetime as the walk's serving note: restored
+              // below unless this step served. Gate off or an unlisted target
+              // ⇒ nothing is appended (`applyPersistenceNote` reads the gate).
+              const walkPersistenceApplied = applyPersistenceNote(body, target.concrete);
               let walkNoteServed = false;
               try {
                 const targetHandler = await getHandlerForRequest(
@@ -3286,8 +3351,11 @@ export async function createProxyServer(
               } finally {
                 body.model = modelBeforeAttempt;
                 // #747 (b) / #1515: the note never outlives the attempt that
-                // earned it — unless that attempt served.
-                if (walkServingNote && !walkNoteServed) body.system = systemBeforeNote;
+                // earned it — unless that attempt served. #1751: the
+                // persistence note shares the lifetime (and the restore).
+                if ((walkServingNote || walkPersistenceApplied) && !walkNoteServed) {
+                  body.system = systemBeforeNote;
+                }
               }
             };
             const firstAttempt = await attemptWalkStep(walk);

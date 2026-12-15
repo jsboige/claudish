@@ -428,6 +428,78 @@ per request remains model-visible — an instruction-shaped line in `system`, no
 assistant turns opening with banners, which is the pattern that triggered imitation. The operator
 `..._NOTE` tail is not stripped (free-form text; no fleet step carries one).
 
+### Persistence note (#1751) — the one request-side note that IS an instruction
+
+The rule above does not change: serving, recovery and condensation notices **state facts**. The
+persistence note is a mechanism of its own with its own bounds — it is not built with
+`buildServingNoteForRequest` and shares nothing with the serving note but its lifetime pattern.
+
+**Why.** Idea validated by the user on 15/12 (recorded by po-2025 in issue #1751): some models end a
+turn on an ANNOUNCEMENT ("next I will …") instead of the deliverable. The note states the operator's
+expectation where only the listed model reads it. `PERSISTENCE_NOTE_TEXT`
+(`handlers/shared/persistence-note.ts`) is a constant, appended **last** in the top-level `system` of
+the forwarded request — byte-stable, so the cached prefix stays intact (#886).
+
+**Gate — `CLAUDISH_PERSISTENCE_NOTE_MODELS`, env only, OFF by default, read per request.** A list of
+served-model patterns (comma, semicolon or whitespace separated). Unset, empty, blank or separators
+only = inert: nothing is read, appended or announced. The name is listed in `docker-compose.yml`; a
+value enters a container only at its next drained recreate (#310). On/off on the hub is therefore a
+drained recreate, never a live toggle.
+
+**Matched on the concrete that SERVES the attempt** — never a role, never the id the client asked for:
+
+| Pattern | Compared |
+| --- | --- |
+| `provider@model` (`cx@gpt-6*`) | both halves; the provider half as the router spells it — a shortcut and its canonical name are one pattern (`cx@` ≡ `openai-codex@`), case-insensitive |
+| `model` (`gpt-6*`) | the model half only, whatever the provider |
+| `*@model` | any EXPLICIT provider |
+| a BARE target (no provider of its own — the routing chain picks one) | model-only patterns; a qualified pattern never matches it |
+
+`*` is the only wildcard, the rest is literal (`.` is not a regex any-char); the model half is
+case-sensitive — a mistyped pattern is inert, never a surprise match on a gate that carries an
+instruction; a `:N` concurrency suffix is not part of the model half.
+
+**Sites** (`handleWithCascade`, `proxy-server.ts`): the loop's own attempt — nominal (including a
+#681 role jump and a #1490 machine nominal), cascade step, delegated concrete — and `attemptWalkStep`
+(the #299-B walk and its #598 advance). Both ingresses (`/v1/messages`, `/v1/chat/completions`) reach
+them, sub-agent requests included: a request is a request. On the Codex (Responses) wire `system`
+becomes `instructions` — the note ends `instructions`.
+
+**Lifetime — the #747 pattern, mutate-before / restore-on-failure.** Restored when the attempt fails;
+*taken back* when an attempt ends on a #431 context-skip, which answers HTTP 200 and so never meets
+the failure-restore — otherwise the next attempt would inherit a note its own concrete did not earn.
+Never twice in one body; the caller's value is never mutated (the restore is a reference swap).
+When both notes apply the serving note comes first: the persistence note is the **last bytes** of
+`system`. The #747 kill switch (`CLAUDISH_FAILOVER_REQUEST_NOTE=0`) drops the serving note only.
+
+**Never** in a content block, a banner, the client's stream or a notice header — the client's answer
+is byte-identical with and without the note.
+
+**Bounds — what an operator may put here, and nothing else:** completion of the task in hand, in the
+top-level `system`. Not a risk posture, not the cancelling of a decision, not identity. Any other
+instruction-shaped note needs its own arbitration; this is the one sanctioned exception.
+
+**Marker:** `[PersistenceNote] <concrete> — the persistence note rides the request (#1751)`, once per
+matched concrete per process (bounded at 256 keys) — countable in `docker logs`, not a per-request log.
+
+**Known limits:**
+
+- a bare target re-logged by a routing chain is matched on its model half only (its provider is not
+  compared at this site);
+- the note is keyed on the ATTEMPT's concrete: a provider swap inside an attempt (`FallbackHandler`)
+  forwards the same body, note included;
+- a liveness probe served by a listed concrete carries it too (no exemption was asked for);
+- after a #431 context-skip the skipped step's **#747 serving note** stays in the body the next
+  attempt reads — pre-existing #747 behavior on the skip path, left untouched here (only the
+  persistence note is taken back).
+
+**Rollout:** (1) the PR carries the mechanism (gate off), the measuring instrument and the BEFORE
+figure; (2) activation on the hub is announced on `global` BEFORE the drained recreate; (3) the AFTER
+figure is posted on the issue.
+
+Pins: `persistence-note.test.ts` (unit) and `proxy-server-persistence-note-route.test.ts` (route — the
+upstream request body is the instrument; each clause has a named mutant).
+
 ## The `CLAUDISH_NO_ANTHROPIC` reroute is announced too (#1259 C, 09/12)
 
 A bare id the local routing does not map — `nb-minimax` on a seat that forbids api.anthropic.com —
