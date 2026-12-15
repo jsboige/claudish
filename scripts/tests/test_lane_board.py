@@ -158,11 +158,68 @@ class BoardTests(unittest.TestCase):
             with patch.object(b.os,'replace',side_effect=PermissionError('locked')):
                 self.assertFalse(b.write_xlsx(path,board,{}))
 
+    def test_cron_rows_readings(self):
+        declared={'seats':{
+            'm:ok':{'crons':[{'id':'a','expr':'7 */3 * * *'}],'nominal':{'period_min':180}},
+            'm:long':{'crons':[{'id':'b','expr':'7,37 * * * *'}],'nominal':{'period_min':30}},
+            'm:gap':{'crons':[{'id':'c','expr':'41 */4 * * *'}],'nominal':{'period_min':300},'gap':'note'},
+            'm:mute':{'crons':[{'id':'d','expr':'17 */2 * * *'}]}}}
+        def fire(a,b): return {'start':f'2026-12-15T{a}:00Z','end':f'2026-12-15T{b}:00Z'}
+        observed={
+            'm:ok':{'sessions':[{'fires':[fire('08:07','08:20'),fire('11:37','11:45')]}],'declared':{'verdict':'match','eligible_slots':2,'expected_slots':['2026-12-15T08:07:00Z','2026-12-15T11:07:00Z']}},
+            'm:long':{'sessions':[{'fires':[fire('07:00','12:00')]}],'declared':{'verdict':'mismatch','eligible_slots':10}},
+            'm:gap':{'sessions':[{'fires':[fire('08:41','08:50'),fire('13:10','13:20')]}],'declared':{'verdict':'mismatch','eligible_slots':2,'late_clusters':1}},
+            'm:mute':{'sessions':[],'declared':{'verdict':'unobservable','eligible_slots':5}},
+            'm:extra':{'sessions':[{'fires':[fire('09:00','09:05')]}]},
+            'm:?abcd1234':{'sessions':[{'fires':[fire('09:00','09:05')]}]}}
+        rows={r['seat']:r for r in b.cron_rows(declared,observed,True)}
+        self.assertEqual(rows['m:ok']['reading'],'conforme')
+        self.assertEqual(rows['m:ok']['intervals'],[210])
+        self.assertEqual(rows['m:ok']['offsets'],[0,30])
+        self.assertIn('abcd1234',rows['m:(sessions non attribuées)']['reading'])
+        self.assertNotIn('m:?abcd1234',rows)
+        self.assertEqual(list(rows)[:4],['m:gap','m:long','m:mute','m:ok'])
+        self.assertIn('sur 300 min',rows['m:long']['reading'])
+        self.assertIn('déclaré 240 min ≠ voulu 300 min',rows['m:gap']['gap'])
+        self.assertIn('1 tir(s) en retard',rows['m:gap']['reading'])
+        self.assertIn('aucun tir cron vu',rows['m:mute']['reading'])
+        self.assertEqual(rows['m:extra']['reading'],'cron vu dans le journal mais non déclaré')
+        absent={r['seat']:r for r in b.cron_rows(declared,{},False)}
+        self.assertEqual(set(absent),set(declared['seats']))
+        self.assertIsNone(absent['m:ok']['fires'])
+        self.assertIn('sonde absente',absent['m:ok']['reading'])
+        board={'generated_utc':'now','sources':'test','flags':{},'lanes':{},'crons':list(rows.values())}
+        md,ht=b.render(board)
+        self.assertIn('## Crons',md); self.assertIn('<h2>Crons</h2>',ht)
+        self.assertIn('| m:long | 7,37 * * * * (b) | 30 min · 30 min |',md)
+
+    def test_xlsx_cron_sheet_carries_probe(self):
+        import tempfile
+        from openpyxl import load_workbook
+        declared={'seats':{'m:w':{'crons':[{'id':'x','expr':'0 * * * *'}],'nominal':{'period_min':60}}}}
+        observed={'m:w':{'sessions':[{'fires':[{'start':'2026-12-15T08:00:00Z','end':'2026-12-15T08:05:00Z'}]}],'declared':{'verdict':'unobservable','eligible_slots':1}}}
+        board={'generated_utc':'now','sources':'test','lanes':{},'crons':b.cron_rows(declared,observed,True)}
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'board.xlsx'
+            self.assertTrue(b.write_xlsx(path,board,declared))
+            ws=load_workbook(path)['Crons']
+            head=[c.value for c in ws[1]]
+            self.assertEqual(ws.cell(2,head.index('Verdict sonde')+1).value,'unobservable')
+            self.assertEqual(ws.cell(2,head.index('Débuts (UTC)')+1).value,'15/12 08:00')
+            self.assertIn('moins de 2 créneaux',ws.cell(2,head.index('Lecture')+1).value)
+
     def test_probe_absent(self):
         import tempfile
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as tmp, patch.object(b, 'ROOT', Path(tmp)):
-            self.assertEqual(b.probe([],Path(tmp)/'live',{},tmp)[1], 'sonde absente (#1748)')
+            self.assertEqual(b.probe([],{},{},tmp)[1], 'sonde absente (#1748)')
+
+    def test_probe_sessions_use_the_whole_map_and_refold(self):
+        cache={'myia-po-2024:b04b401f':{'workspace':'CoursIA'},'myia-po-2024:aa':{'workspace':'wt-1701'},'bad':{},'m:x':{'workspace':None}}
+        self.assertEqual(b.probe_sessions(cache),{'sessions':{'myia-po-2024:CoursIA:b04b401f':{'n':1},'myia-po-2024:claudish:aa':{'n':1}}})
+        seats=b.refold({'m:.tmp':{'sessions':[1]},'m:?abc':{'sessions':[2]},'m:wt-9':{'sessions':[3],'declared':{'verdict':'match'}}})
+        self.assertEqual(set(seats),{'m:(workspace illisible: .tmp)','m:?abc','m:wt-9 (worktree?)'})
+        self.assertEqual(seats['m:wt-9 (worktree?)']['declared']['verdict'],'match')
 
 
 if __name__ == '__main__': unittest.main()
