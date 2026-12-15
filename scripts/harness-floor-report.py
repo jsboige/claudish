@@ -32,6 +32,11 @@ him = load('floor_injection', 'harness-injection-measure.py')
 comp = load('floor_compaction', 'compaction-census.py')
 cwd = load('floor_cwd', 'lib/cwd_lane.py')
 session = load('floor_session', 'lib/session_key.py')
+# One fold table with the lane board: a seat working from a worktree folder
+# (cwd basename wt-NNNN) is reported under its lane, as the board does.
+board = load('floor_board', 'lane-board.py')
+FOLDS = {(m, w.lower()): v.lower() for (m, w), v in board.FOLDS.items()}
+SESSION_FOLDS = {(m, s): v.lower() for (m, s), v in board.SESSION_FOLDS.items()}
 REQ = re.compile(r'^req-(\d+)-(\d+)-(\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3})Z-.+\.json$')
 RESP = re.compile(r'^resp-(\d+)-r(\d+)-(\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3})Z-.+\.sse$')
 SAFE = re.compile(r'^[A-Za-z0-9_.-]{1,128}$')
@@ -163,6 +168,7 @@ def scan(directory, since, until, ledger):
             if not sid or lane == 'unknown' or machine == 'unknown':
                 counts['unattributed_excluded'] += 1
                 continue
+            lane = SESSION_FOLDS.get((machine, sid[:8]), FOLDS.get((machine, lane), lane))
             # A response belongs to the most recent request with the same pid
             # and counter; otherwise process restarts could cross-pair captures.
             later = [rt for rt in by_key[(pid, n)] if rt > t]
@@ -367,7 +373,9 @@ def build(items, counts, hours):
         carrier_rows = [[name, int(size * carrier_total / carrier_chars), (size * carrier_total / carrier_chars) % 1] for name, size in carriers.items()] if carrier_chars else []
         for entry in sorted(carrier_rows, key=lambda x: (-x[2], x[0]))[:carrier_total - sum(x[1] for x in carrier_rows)]: entry[1] += 1
         breakdown['system']['carrier_tokens'] = {name: n for name, n, _ in carrier_rows}
-        recommendations = []
+        # Levers are ranked by estimated tokens across every category, so the
+        # first recommendation is the largest thing the seat can act on.
+        levers = []
         called = set(breakdown.pop('called_tools'))
         for request in requests:
             called.update(request.get('called', ()))
@@ -378,20 +386,34 @@ def build(items, counts, hours):
         for server, names in sorted(servers.items()):
             if not any(n in called for n in names) and not (server == 'jupyter-papermill' and lane.startswith('coursia')):
                 estimate = breakdown['tools']['category_tokens'].get('mcp:' + server, 0)
-                recommendations.append(f'MCP without observed calls in captured seat window: {server}; estimated {estimate} tokens per request')
-        carriers = breakdown['system']['carriers']
-        memory = round(sum(size for n, size in carriers.items() if n.lower() == 'memory/memory.md') * scale)
-        if memory > 2000: recommendations.append(f'MEMORY.md estimated {memory} tokens; review for reduction')
-        rule_sizes = [round(size * scale) for n, size in carriers.items() if n.lower().startswith('rules/')]
-        if rule_sizes and max(rule_sizes) > 2000: recommendations.append(f'Large rule carrier estimated {max(rule_sizes)} tokens; review for reduction')
-        reinjection = round(breakdown['messages']['reinjection_observed_chars'] * scale)
-        if reinjection > 15000: recommendations.append(f'Reinjection estimated {reinjection} tokens; review for reduction')
-        rows.append({'machine': machine, 'workspace': lane, 'role': dominant, 'selected': selected['time'].isoformat(), 'selection': why, 'token_source': selected['source'] or 'chars/4', 'prompt_tokens': round(tokens), 'breakdown': breakdown, 'recommendations': recommendations[:3]})
-    return {'version': 1, 'generated_utc': datetime.now(timezone.utc).isoformat(), 'hours': hours, 'counts': dict(counts), 'seats': rows, 'limitations': ['Unknown subagent flags are not proof of principal status.', 'Unattributed sessions are excluded.', 'The window may truncate a session and hide its last compaction; the first observed request need not be the first of the session.', 'Tool calls are observed only in captured requests of the seat during the window; missing captures and final response calls are invisible.', 'Character categories are heuristics; JSON framing is in remainder.', 'Only the recognized one-name-per-line deferred tool listing is identified; other formats remain in messages.']}
+                levers.append((estimate, f'MCP without observed calls in captured seat window: {server}; estimated {estimate} tokens per request'))
+        carrier_tokens = breakdown['system']['carrier_tokens']
+        rules = [n for n in carrier_tokens if n.lower().startswith('rules/')]
+        rule_total = sum(carrier_tokens[n] for n in rules)
+        if rule_total > 2000:
+            levers.append((rule_total, f'{len(rules)} rule carriers estimated {rule_total} tokens per request; path-scope them (paths:) or move detail to docs/'))
+        for name, n in sorted(carrier_tokens.items()):
+            low = name.lower()
+            # global/CLAUDE.md is a fleet-wide carrier, not a per-seat lever.
+            if low.startswith(('rules/', 'global/')) or n <= 2000: continue
+            if low == 'memory/memory.md':
+                levers.append((n, f'MEMORY.md estimated {n} tokens per request; one line per entry, target 2000 or less'))
+            else:
+                levers.append((n, f'{name} estimated {n} tokens per request; keep pre-action decisions, move detail to docs/'))
+        message_tokens = breakdown['messages']['category_tokens']
+        remainder = message_tokens.get('remainder', 0)
+        if remainder > 10000:
+            levers.append((remainder, f'Post-compaction remainder estimated {remainder} tokens (messages beyond summary and reminders, e.g. re-attached files); read large files by section'))
+        summary = message_tokens.get('summary', 0)
+        if summary > 8000:
+            levers.append((summary, f'Compaction summary estimated {summary} tokens'))
+        levers.sort(key=lambda x: (-x[0], x[1]))
+        rows.append({'machine': machine, 'workspace': lane, 'role': dominant, 'selected': selected['time'].isoformat(), 'selection': why, 'token_source': selected['source'] or 'chars/4', 'prompt_tokens': round(tokens), 'breakdown': breakdown, 'recommendations': [text for _, text in levers[:3]], 'levers': [{'tokens': n, 'lever': text} for n, text in levers]})
+    return {'version': 1, 'generated_utc': datetime.now(timezone.utc).isoformat(), 'hours': hours, 'counts': dict(counts), 'seats': rows, 'limitations': ['Unknown subagent flags are not proof of principal status.', 'Unattributed sessions are excluded.', 'The window may truncate a session and hide its last compaction; the first observed request need not be the first of the session.', 'Tool calls are observed only in captured requests of the seat during the window; missing captures and final response calls are invisible.', 'Character categories are heuristics; JSON framing is in remainder.', 'Only the recognized one-name-per-line deferred tool listing is identified; other formats remain in messages.', 'Levers are ranked by estimated tokens; global/CLAUDE.md is a fleet-wide carrier and is never ranked as a seat lever.', 'A seat working from a worktree folder is folded to its lane with the lane board fold table.']}
 
 
 def markdown(report, details=True):
-    lines = ['# Harness floor', '', '| Seat | Role | Selection | Prompt tokens | Source | System | Tools | Messages | First recommendation |', '|---|---|---|---:|---|---:|---:|---:|---|']
+    lines = ['# Harness floor', '', '| Seat | Role | Selection | Prompt tokens | Source | System | Tools | Messages | Largest lever |', '|---|---|---|---:|---|---:|---:|---:|---|']
     for row in report['seats']:
         b = row['breakdown']
         recommendation = row['recommendations'][0] if row['recommendations'] else 'None observed'

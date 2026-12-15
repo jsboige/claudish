@@ -154,6 +154,36 @@ class FloorReportTests(unittest.TestCase):
             rows, counts = floor.scan(root, start, start + timedelta(minutes=3), {})
             self.assertEqual(rows[('machine-a', 'workspace')][0]['tokens'], 123)
 
+    def test_levers_ranked_by_tokens_across_categories(self):
+        # A large post-compaction remainder outranks MEMORY.md, which outranks
+        # an unused MCP server: the first recommendation is the largest lever.
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'capture.json'
+            body = {'system': '', 'tools': [{'name': 'mcp__unused__ping'}],
+                    'messages': [{'role': 'user', 'content': '<system-reminder>Contents of C:/x/MEMORY.md:\n' + 'm' * 12000 + '\n</system-reminder>'},
+                                 {'role': 'assistant', 'content': 'r' * 60000}]}
+            p.write_text(json.dumps({'body': body}), encoding='utf-8')
+            item = {'path': p, 'sid': 'abcdef12', 'time': datetime.now(timezone.utc),
+                    'role': 'sonnet', 'tokens': None, 'source': None, 'called': set()}
+            row = floor.build({('host', 'workspace'): [item]}, {}, 3)['seats'][0]
+            recs = row['recommendations']
+            self.assertTrue(recs[0].startswith('Post-compaction remainder'), recs)
+            self.assertTrue(recs[1].startswith('MEMORY.md'), recs)
+            self.assertIn('unused', recs[2])
+            sizes = [lever['tokens'] for lever in row['levers']]
+            self.assertEqual(sizes, sorted(sizes, reverse=True))
+
+    def test_worktree_seat_folds_to_its_lane(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            body = {'model': 'claude-sonnet-5', 'metadata': {'user_id': json.dumps({'session_id': 'abcdef12-0000'})},
+                    'system': 'Primary working directory: D:/dev/wt-1701\n', 'messages': []}
+            (root / 'req-1-0001-2026-01-01T00-00-00-000Z-src.json').write_text(
+                json.dumps({'machine': 'myia-po-2024', 'body': body}), encoding='utf-8')
+            start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+            rows, _ = floor.scan(root, start, start + timedelta(minutes=3), {})
+            self.assertEqual(list(rows), [('myia-po-2024', 'claudish')])
+
     def test_ledger_keeps_final_and_normalizes_counter(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / 'ledger.ndjson'
