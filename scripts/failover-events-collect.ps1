@@ -183,6 +183,11 @@ param(
     # a seat that hits it must be recognised from the probe's shape.
     [int[]]$TailDepths = @(100, 10000, 100000000),
 
+    # #1701: extra depths, probed ONLY when no rung of -TailDepths covered the
+    # window, to name how far back the tail path reaches (door 2's reach start
+    # T2). The first silent rung ends the walk: beyond it nothing was read.
+    [int[]]$ReachDepths = @(100000, 1000000, 10000000),
+
     [long]$MaxLogBytes = 5242880,
     [int]$KeepRotated = 5,
 
@@ -292,6 +297,21 @@ function Format-CollectorIoPriorityDetail {
     }
     if (-not [string]::IsNullOrWhiteSpace($Result.Warning)) { return 'WARN {0}' -f $Result.Warning }
     return 'skipped: -IoPriority -1 leaves the inherited priority alone'
+}
+
+function Merge-CollectorProbePool {
+    # #1701: after every bounded probe, MERGE the container's stderr into the
+    # line pool exactly as the window read does (docker demuxes the
+    # container's stderr to the CLI's stderr; the [Failover] markers are
+    # logStderr-class). The pool feeds PURE decisions only - the sink's
+    # allowlist still gates every write.
+    param($Probe)
+    $merged = @($Probe.Lines)
+    try { $err = [string]$Probe.ErrorText } catch { $err = '' }
+    if (-not [string]::IsNullOrWhiteSpace($err)) {
+        $merged += @($err -split "`r?`n" | Where-Object { $_ })
+    }
+    return @($merged | Where-Object { $_ })
 }
 
 Write-Output ('[failover-events] start pid={0} container={1} budget={2}s docker-cap={3}s at={4}' -f `
@@ -562,6 +582,15 @@ $pool = @($pool | Where-Object { $_ })
 # (Test-DockerLogsEmptySlice). Every verdict here is pure logic; every call
 # is bounded from the tick's budget.
 $coherence = @{ Verdict = 'untested'; Reason = 'not run' }
+# #1701: what the tick's probes proved, for the record and for the last word.
+$closure = ''
+$door1StopUtc = ''
+$door2StartUtc = ''
+$door2Depth = 0
+$crossReadLines = 0
+$degenerateDepths = @()
+$reachRungs = @()
+$prevRung = $null
 # The depth whose reads produced the verdict: -1 = the ladder was not
 # consulted, 0 = the whole retained log, K = that rung.
 $tailDepth = -1
@@ -577,6 +606,114 @@ if ($res.Ok) {
         $coherence = @{ Verdict = 'untested'; Reason = 'budget exhausted before the tail probe' }
     }
 }
+$closure = ''
+$door1StopUtc = ''
+$door2StartUtc = ''
+$door2Depth = 0
+$crossReadLines = 0
+$windowLastKey = ''
+$windowLastTs = ''
+$tailNewestTs = ''
+if ($res.Ok -and $coherence.Verdict -ne 'stale') {
+    $winExtent = Get-DockerLinesExtent -Lines $pool
+    $windowLastTs = [string]$winExtent.LastTs
+    $windowLastKey = [string]$winExtent.LastKey
+    try {
+        $tailPoolAll = @(Merge-CollectorProbePool -Probe $tailProbe)
+        $tailBestKey = $null
+        foreach ($tl in $tailPoolAll) {
+            $tp = ConvertFrom-DockerLogLine -Line ([string]$tl)
+            if ($null -eq $tp) { continue }
+            $tk = ConvertTo-Rfc3339NanoKey -Value ([string]$tp.Ts)
+            if ($null -eq $tk) { continue }
+            if ($null -eq $tailBestKey -or [string]::CompareOrdinal($tk, $tailBestKey) -gt 0) { $tailBestKey = $tk; $tailNewestTs = [string]$tp.Ts }
+        }
+    } catch { $tailNewestTs = '' }
+}
+
+# A NON-EMPTY WINDOW IS CLOSED, NOT ASSUMED (#1701, criterion vi). It used to
+# be `coherent` as soon as it held a line at-or-after --since. Measured
+# po-2024, tick 2026-12-14T22:31:53.746Z: 33 lines all at-or-before the hole,
+# the raw file holds 60 in the window - the 27 after-hole lines include the
+# 4 [Failover] lines of the new life's start banner, and the watermark moved
+# over them. Door 1 (the time filter) cannot see past a hole; door 2 can.
+# ARGV ORDER IS PART OF THE CONTRACT: the daemon accepts any order (measured
+# 15/12 07:26Z on claudish-sidecar, Docker 29.10.1), the suite's shim
+# dispatches on it. Cross-read: logs <c> --tail K --until U --since <last>
+# --timestamps. On a healthy up-to-date seat this costs ONE extra call.
+$kUntilWin = ConvertTo-Rfc3339NanoKey -Value $untilUtc
+$kNewest = $null
+if ($tailNewestTs -ne '') { $kNewest = ConvertTo-Rfc3339NanoKey -Value $tailNewestTs }
+if ($res.Ok -and $coherence.Verdict -eq 'coherent' -and $windowLastKey -ne '') {
+    if ($null -ne $kNewest -and $null -ne $kUntilWin -and [string]::CompareOrdinal($kNewest, $kUntilWin) -lt 0) {
+        # Neither door holds a line at-or-after the close: the log ended
+        # inside the window. That end is the closure.
+        $closure = 'closed-by-end-of-log'
+    } else {
+        $coherence['DepthProbeNeeded'] = $true
+        $coherence.Reason = $coherence.Reason + ' | the window tail still needs a door-2 proof (#1701)'
+        $crossPrev = $null
+        foreach ($crossDepth in @($TailDepths)) {
+            $crossBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
+            if (-not $crossBound.Run) {
+                $budgetExhausted = $true
+                Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-cross' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('depth={0} skipped: budget exhausted' -f $crossDepth))
+                break
+            }
+            Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-cross' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s depth={1} since={2}' -f $crossBound.TimeoutSec, $crossDepth, $windowLastTs))
+            $crossProbe = Invoke-DockerEventsBounded -DockerArgs @('logs', $Container, '--tail', "$crossDepth", '--until', $untilUtc, '--since', $windowLastTs, '--timestamps') -TimeoutSec $crossBound.TimeoutSec
+            $crossPool = Merge-CollectorProbePool -Probe $crossProbe
+            $crossReadLines = @($crossPool).Count
+            $crossOk = ([bool]$crossProbe.Exited -and [int]$crossProbe.Code -eq 0)
+            $crossVerdict = Test-DockerWindowClosedByTail -WindowLines $pool -CrossOk $crossOk -CrossLines $crossPool -LastKey $windowLastKey
+            if ($crossVerdict.Verdict -eq 'doors-disagree') {
+                $coherence = @{ Verdict = 'doors-disagree'; Reason = $crossVerdict.Reason; Door1StopUtc = $windowLastTs; Door2StartUtc = $crossVerdict.FirstNewTs }
+                $door1StopUtc = $windowLastTs
+                $door2StartUtc = [string]$crossVerdict.FirstNewTs
+                break
+            }
+            # A closed verdict from a rung whose cross-read could be a
+            # degenerate answer (a previous answering rung exists) is NOT
+            # accepted yet: the depth probe and criterion iii decide first
+            # (#1701).
+            if ($crossVerdict.Verdict -eq 'closed' -and $null -eq $crossPrev) {
+                $coherence = @{ Verdict = 'coherent'; Reason = $crossVerdict.Reason }
+                $closure = 'closed-by-tail-cross-read'
+                break
+            }
+            # The cross-read did not reach back: its depth probe can still
+            # prove the newest-K set spans the window's last line (measured
+            # po-2024 at K = 100: 73 pre-hole + 27 after-hole lines).
+            $crossDepthBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
+            if (-not $crossDepthBound.Run) {
+                $budgetExhausted = $true
+                Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-depth' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('cross depth={0} skipped: budget exhausted' -f $crossDepth))
+                break
+            }
+            Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-depth' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s cross depth={1}' -f $crossDepthBound.TimeoutSec, $crossDepth))
+            $crossOldest = Get-DockerTailOldestLine -Container $Container -Depth $crossDepth -TimeoutSec $crossDepthBound.TimeoutSec
+            $crossDegen = Test-DockerTailRungDegenerate -Depth $crossDepth -SliceCount $crossReadLines -TailOldest $crossOldest -PreviousRung $crossPrev
+            if ($crossDegen.Degenerate) {
+                $degenerateDepths = @($degenerateDepths) + @($crossDepth)
+                $reachRungs = @($reachRungs) + @(@{ Depth = $crossDepth; OldestTs = '' })
+                continue
+            }
+            $crossOldestTs = ''
+            try { if ($crossOldest.Ok) { $crossOldestTs = [string]$crossOldest.FirstTs } } catch { $crossOldestTs = '' }
+            if ($crossOldestTs -ne '') {
+                $crossPrev = @{ Depth = $crossDepth; SliceCount = $crossReadLines; OldestTs = $crossOldestTs }
+                $reachRungs = @($reachRungs) + @(@{ Depth = $crossDepth; OldestTs = $crossOldestTs })
+            }
+            $crossVerdict = Test-DockerWindowClosedByTail -WindowLines $pool -CrossOk $crossOk -CrossLines $crossPool -TailOldest $crossOldest -LastKey $windowLastKey
+            if ($crossVerdict.Verdict -eq 'closed') {
+                $coherence = @{ Verdict = 'coherent'; Reason = $crossVerdict.Reason }
+                $closure = 'closed-by-tail-cross-read'
+                break
+            }
+        }
+    }
+}
+
 if ($coherence['DepthProbeNeeded']) {
     foreach ($depth in @($TailDepths)) {
         $tailDepth = $depth
@@ -601,7 +738,30 @@ if ($coherence['DepthProbeNeeded']) {
         }
         Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-depth' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s depth={1}' -f $depthBound.TimeoutSec, $depth))
         $tailOldest = Get-DockerTailOldestLine -Container $Container -Depth $depth -TimeoutSec $depthBound.TimeoutSec
+        # 3. DEGENERACY BEFORE ADJUDICATION (#1701, criterion iii). On a
+        # damaged log the tail path answers LESS as the depth grows: measured
+        # ai-01, K above about 370000 returns the live file only (76862 lines,
+        # exit 0) where K = 370000 returned it plus the after-hole region.
+        # A rung that answers less is not a covered rung: it is recorded, and
+        # the ladder goes on - adjudicating it would certify the quiet slice
+        # this issue exists to forbid. The #1641 guard below still owns the
+        # SILENT-answer shape (it must keep DepthProbeNeeded set).
+        $slicePool = Merge-CollectorProbePool -Probe $sliceProbe
+        $degen = Test-DockerTailRungDegenerate -Depth $depth -SliceCount @($slicePool).Count -TailOldest $tailOldest -PreviousRung $prevRung
+        $rungOldest = ''
+        try { if ($tailOldest.Ok) { $rungOldest = [string]$tailOldest.FirstTs } } catch { $rungOldest = '' }
+        if ($degen.Degenerate) {
+            $degenerateDepths = @($degenerateDepths) + @($depth)
+            $reachRungs = @($reachRungs) + @(@{ Depth = $depth; OldestTs = '' })
+            $coherence = @{ Verdict = 'untested'; DepthProbeNeeded = $true; Depth = $depth; Reason = $degen.Reason }
+            if (-not $coherence['DepthProbeNeeded']) { break }
+            continue
+        }
         $coherence = Test-DockerLogsEmptySlice -TailOldest $tailOldest -SliceProbe $sliceProbe -SinceUtc $sinceUtc -UntilUtc $untilUtc
+        if ($rungOldest -ne '') {
+            $reachRungs = @($reachRungs) + @(@{ Depth = $depth; OldestTs = $rungOldest })
+            $prevRung = @{ Depth = $depth; SliceCount = @($slicePool).Count; OldestTs = $rungOldest }
+        }
         # A RUNG WHOSE PROBE EXITED WITH NOTHING KEEPS THE LADDER ALIVE (#1641).
         # The adjudication above returns 'untested' WITHOUT DepthProbeNeeded for
         # a probe that answered nothing, so without this the loop exhausts the
@@ -634,16 +794,6 @@ if ($coherence['DepthProbeNeeded']) {
         }
     }
 }
-$measured = $res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence.Verdict -eq 'coherent-silent')
-
-# THE NEXT TICK'S SLICE (#1605), decided from what THIS tick managed. Pure
-# decision in the module; the state carries it, so the behaviour is readable
-# days later from the tick record (slice, next slice, reason, read seconds).
-# The width of the window this read was GIVEN comes from the module as well
-# (#1614): -1 (an unparsable bound) keeps the legacy halving rather than
-# inventing a width here.
-$nextSlice = Get-FailoverNextSlice -CurrentSlice $currentSlice -DefaultSlice $SliceMinutes -MinSlice $MinSliceMinutes -LogsKilled $logsKilled -Measured $measured -SliceSaturated $sliceSaturated -RoomToDouble $roomToDouble -EffectiveMinutes (Get-FailoverWindowMinutes -SinceUtc $sinceUtc -UntilUtc $untilUtc)
-$logsReadText = $logsReadSec.ToString('0.0', $Invariant)
 
 # SPLIT FIRST, ALLOWLIST SECOND — both are pure functions from the module:
 # the split drops docker's own non-prefixed noise, the allowlist drops
@@ -709,6 +859,158 @@ if ($instanceChanged -and $inspectBound.Run) {
         if ($null -ne $first) { $startedAtUtc = ([string]$first).Trim() }
     }
 }
+
+# #1701 the two-door last word + boot contradiction
+# THE LAST WORD WHEN NO RUNG COVERED THE WINDOW (#1701, criteria i and ii).
+# `deeper than the ladder` is not a verdict: ai-01 sat on it for 323 ticks
+# while the 01/12 slice was a genuine 73-minute silence one forward read can
+# prove, and po-2024 sat on it since 14/12 22:31Z on a real hole. Door 1's
+# first line at-or-after the close (q) and door 2's reach start (T2) settle
+# it; a hole is NAMED, never crossed (criterion iv: no operator jump in this
+# collector - the watermark holds until a read proves the range, and only an
+# operator's recreate turns it into the #1619 case).
+$ladderExhausted = $false
+if ($tailDepth -eq 0 -and $coherence.Verdict -eq 'untested') {
+    try { if ($coherence['LadderExhausted']) { $ladderExhausted = $true } } catch { $ladderExhausted = $false }
+}
+# A tick whose probe was REFUSED (tail probe failed, slice read killed, depth
+# probe wedged) is already a hold with its own reason: it is NOT adjudicated
+# here. Refusal is the default (#1701); the adjudication exists for the two
+# shapes that used to end in `deeper than the ladder` - a non-empty window
+# whose door-2 cross-read ladder was exhausted, and an empty window whose
+# whole-log probe reached at-or-before the close.
+$needsAdjudication = (($coherence.Verdict -eq 'coherent' -and $closure -eq '') -or $ladderExhausted)
+if ($res.Ok -and $needsAdjudication) {
+    $reach = Get-DockerTailReachStart -Rungs $reachRungs
+    foreach ($reachDepth in @($ReachDepths)) {
+        $reachBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
+        if (-not $reachBound.Run) {
+            $budgetExhausted = $true
+            Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-reach' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('depth={0} skipped: budget exhausted' -f $reachDepth))
+            break
+        }
+        Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-reach' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s depth={1}' -f $reachBound.TimeoutSec, $reachDepth))
+        $reachOldest = Get-DockerTailOldestLine -Container $Container -Depth $reachDepth -TimeoutSec $reachBound.TimeoutSec
+        $reachTs = ''
+        try { if ($reachOldest.Ok) { $reachTs = [string]$reachOldest.FirstTs } } catch { $reachTs = '' }
+        if ($reachTs -eq '') {
+            $degenerateDepths = @($degenerateDepths) + @($reachDepth)
+            Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-reach' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('depth={0} answered nothing: the reach is what the rungs before it saw' -f $reachDepth))
+            break
+        }
+        $reach = Get-DockerTailReachStart -Rungs (@($reachRungs) + @(@{ Depth = $reachDepth; OldestTs = $reachTs }))
+        $reachRungs = @($reachRungs) + @(@{ Depth = $reachDepth; OldestTs = $reachTs })
+    }
+    $door2StartUtc = [string]$reach.StartUtc
+    $door2Depth = [int]$reach.Depth
+
+    # q: door 1's first line at-or-after the close. Bounded FORWARD probes of
+    # the range AFTER the window, widening 1 h -> 1 d -> 32 d; the first probe
+    # that holds a line at-or-after the close answers. ARGV ORDER (the shim
+    # dispatches on it): logs <c> --timestamps --since A --until B.
+    $forwardOk = $true
+    $door1FirstAfterUtc = ''
+    $untilDt = $null
+    try { $untilDt = [datetime]::Parse($untilUtc, $Invariant, ([System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal)) } catch { $untilDt = $null }
+    if ($null -eq $untilDt) {
+        $forwardOk = $false
+    } else {
+        foreach ($spanMin in @(60, 1440, 46080)) {
+            $probeSince = $untilUtc
+            $probeUntil = $untilDt.AddMinutes($spanMin).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $Invariant)
+            $afterBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
+            if (-not $afterBound.Run) {
+                $budgetExhausted = $true
+                $forwardOk = $false
+                Write-Output (Format-CollectorStepLine -Step 'docker-logs-since-after' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('span={0}m skipped: budget exhausted' -f $spanMin))
+                break
+            }
+            Write-Output (Format-CollectorStepLine -Step 'docker-logs-since-after' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s span={1}m' -f $afterBound.TimeoutSec, $spanMin))
+            $afterProbe = Invoke-DockerEventsBounded -DockerArgs @('logs', $Container, '--timestamps', '--since', $probeSince, '--until', $probeUntil) -TimeoutSec $afterBound.TimeoutSec
+            if (-not ([bool]$afterProbe.Exited -and [int]$afterProbe.Code -eq 0)) { $forwardOk = $false; break }
+            $afterExtent = Get-DockerLinesExtent -Lines (Merge-CollectorProbePool -Probe $afterProbe) -FromKey (ConvertTo-Rfc3339NanoKey -Value $untilUtc)
+            if ([int]$afterExtent.Count -gt 0) { $door1FirstAfterUtc = [string]$afterExtent.FirstTs; break }
+        }
+    }
+
+    # T1: door 1's last line before the range it skipped - NAMING ONLY, never
+    # load-bearing for the verdict. Backward probes, ARGV ORDER: logs <c>
+    # --timestamps --until B --since A.
+    $bootNow = Test-DockerBootContradiction -InstanceChanged $instanceChanged -StartedAtUtc $startedAtUtc -SinceUtc $sinceUtc -UntilUtc $untilUtc -WindowLines $pool
+    $needsName = ($bootNow.Contradiction -or -not $forwardOk -or $door1FirstAfterUtc -eq '')
+    if (-not $needsName -and $door2StartUtc -ne '') {
+        $kT2c = ConvertTo-Rfc3339NanoKey -Value $door2StartUtc
+        $kQc = ConvertTo-Rfc3339NanoKey -Value $door1FirstAfterUtc
+        if ($null -ne $kT2c -and $null -ne $kQc -and [string]::CompareOrdinal($kT2c, $kQc) -lt 0) { $needsName = $true }
+    }
+    if ($needsName) {
+        $nameEnd = $door1FirstAfterUtc
+        if ($nameEnd -eq '') { $nameEnd = $door2StartUtc }
+        if ($nameEnd -eq '') { $nameEnd = $tailNewestTs }
+        $nameEndDt = $null
+        if ($nameEnd -ne '') {
+            try { $nameEndDt = [datetime]::Parse($nameEnd, $Invariant, ([System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal)) } catch { $nameEndDt = $null }
+        }
+        if ($null -ne $nameEndDt) {
+            $retainedKey = ''
+            if ($retainedStartUtc -ne '') { $retainedKey = ConvertTo-Rfc3339NanoKey -Value $retainedStartUtc }
+            foreach ($spanMin in @(60, 1440, 46080, 0)) {
+                $beforeSince = ''
+                if ($spanMin -gt 0) {
+                    $beforeSince = $nameEndDt.AddMinutes(-1 * $spanMin).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $Invariant)
+                    $bk = ConvertTo-Rfc3339NanoKey -Value $beforeSince
+                    # Do not probe below the retained log's own first line.
+                    if ($null -ne $bk -and $retainedKey -ne '' -and [string]::CompareOrdinal($bk, $retainedKey) -le 0) { continue }
+                }
+                $beforeBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
+                if (-not $beforeBound.Run) {
+                    $budgetExhausted = $true
+                    Write-Output (Format-CollectorStepLine -Step 'docker-logs-since-before' -ElapsedSec (Get-CollectorElapsedSec) -Detail 'skipped: budget exhausted')
+                    break
+                }
+                Write-Output (Format-CollectorStepLine -Step 'docker-logs-since-before' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s until={1} since={2}' -f $beforeBound.TimeoutSec, $nameEnd, $beforeSince))
+                $beforeArgs = @('logs', $Container, '--timestamps', '--until', $nameEnd)
+                if ($beforeSince -ne '') { $beforeArgs += @('--since', $beforeSince) }
+                $beforeProbe = Invoke-DockerEventsBounded -DockerArgs $beforeArgs -TimeoutSec $beforeBound.TimeoutSec
+                if (-not ([bool]$beforeProbe.Exited -and [int]$beforeProbe.Code -eq 0)) { break }
+                $beforeExtent = Get-DockerLinesExtent -Lines (Merge-CollectorProbePool -Probe $beforeProbe)
+                if ([int]$beforeExtent.Count -gt 0) { $door1StopUtc = [string]$beforeExtent.LastTs; break }
+                if ($spanMin -eq 0) { break }
+            }
+        }
+    }
+    $adjudicated = Test-DockerGapAdjudication -WindowLines $pool -SinceUtc $sinceUtc -UntilUtc $untilUtc -TailNewestTs $tailNewestTs -ReachStartUtc $door2StartUtc -ForwardProbesOk $forwardOk -Door1FirstAfterUtc $door1FirstAfterUtc -Door1StopUtc $door1StopUtc -BootContradiction $bootNow.Contradiction -StartedAtUtc $startedAtUtc
+    $coherence = $adjudicated
+    $closure = [string]$adjudicated.Closure
+}
+# The closures that rest on door 1 alone cannot stand against a life change
+# whose beginning was not read (criterion vii): the #1619 retained-log-start
+# branch and the end-of-log closure included. Door 2's own proofs stand.
+if ($instanceChanged -and $startedAtUtc -ne '' -and ($coherence.Verdict -eq 'coherent' -or $coherence.Verdict -eq 'coherent-silent')) {
+    $door2Closure = ($closure -eq 'closed-by-tail-cross-read' -or ($coherence.Verdict -eq 'coherent-silent' -and $tailDepth -gt 0))
+    if (-not $door2Closure) {
+        $bootFinal = Test-DockerBootContradiction -InstanceChanged $instanceChanged -StartedAtUtc $startedAtUtc -SinceUtc $sinceUtc -UntilUtc $untilUtc -WindowLines $pool
+        if ($bootFinal.Contradiction) {
+            $coherence = @{ Verdict = 'boot-unread'; Reason = $bootFinal.Reason }
+            $closure = ''
+        }
+    }
+}
+if ($coherence.Verdict -eq 'coherent-silent' -and $closure -eq '' -and $retainedStartUtc -ne '') { $closure = 'retained-log-start' }
+if ($coherence.Verdict -eq 'coherent-silent' -and $closure -eq '' -and $tailDepth -gt 0) { $closure = 'closed-by-tail-slice-read' }
+if ($coherence.Verdict -eq 'coherent' -and $closure -eq '' -and $tailNewestTs -ne '' -and $windowLastKey -eq '') { $closure = 'closed-by-end-of-log' }
+$measured = $res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence.Verdict -eq 'coherent-silent')
+
+
+
+# THE NEXT TICK'S SLICE (#1605), decided from what THIS tick managed. Pure
+# decision in the module; the state carries it, so the behaviour is readable
+# days later from the tick record (slice, next slice, reason, read seconds).
+# The width of the window this read was GIVEN comes from the module as well
+# (#1614): -1 (an unparsable bound) keeps the legacy halving rather than
+# inventing a width here.
+$nextSlice = Get-FailoverNextSlice -CurrentSlice $currentSlice -DefaultSlice $SliceMinutes -MinSlice $MinSliceMinutes -LogsKilled $logsKilled -Measured $measured -SliceSaturated $sliceSaturated -RoomToDouble $roomToDouble -EffectiveMinutes (Get-FailoverWindowMinutes -SinceUtc $sinceUtc -UntilUtc $untilUtc)
+$logsReadText = $logsReadSec.ToString('0.0', $Invariant)
 
 # NDJSON, one record per kept line: the LINE's own docker timestamp (not the
 # collect instant), the line verbatim, the container name, and the
@@ -788,6 +1090,16 @@ $record = [PSCustomObject]@{
     # on proof); 0 = the whole retained log adjudicated; K = that rung of
     # -TailDepths. With CoherenceReason it replays an empty-slice tick days
     # later: which depth, how far back it reached, what was decided.
+    # #1701: how the window was closed, and the two reaches when the doors
+    # disagree (T1 = where the time filter stopped, T2 = where the tail path
+    # reaches back to; '' when no read named it). Instants and counts only -
+    # never a log line's text: the allowlist sink rule covers this record too.
+    Closure          = $closure
+    Door1StopUtc     = $door1StopUtc
+    Door2StartUtc    = $door2StartUtc
+    Door2Depth       = $door2Depth
+    DegenerateDepths = @($degenerateDepths)
+    CrossReadLines   = $crossReadLines
     TailDepth        = $tailDepth
     SinceUtc         = $sinceUtc
     SinceSource      = $sinceSource
@@ -902,5 +1214,6 @@ if ($measured) {
 # scheduler sees a non-zero exit. The stale-segment verdict is FATAL (never
 # swallowed): a "measured" tick built on the previous rotation's segment is
 # strictly worse than a held one — it certifies a window nobody read.
+Write-Output ("[failover-events] doors: coherence={0} door1-stop={1} door2-reach-start={2} door2-depth={3} degenerate={4} cross-lines={5} closure={6} since={7} until={8}" -f $coherence.Verdict, $door1StopUtc, $door2StartUtc, $door2Depth, (@($degenerateDepths) -join ','), $crossReadLines, $closure, $sinceUtc, $untilUtc)
 Write-Output ("[failover-events] NOT MEASURED — watermark held ({0}); coherence={1}; docker said: {2}; probe said: {3}; t={4}s budget-exhausted={5}; slice={6}m->{7}m read={8}s" -f $watermark.Reason, $coherence.Verdict, $res.Reason, $coherence.Reason, (Get-CollectorElapsedSec).ToString('0.0', $Invariant), $budgetExhausted, $currentSlice, $nextSlice.SliceMinutes, $logsReadText)
 exit 1
