@@ -65,7 +65,10 @@ when there is none, a backticked name opening a list item (myia-ai-01:hermes-age
 is no Claude Code session: its jobs are named). Recurrence is read from the
 line, never guessed. A free-form job in a body that also says `No scheduled
 jobs` is filed with a note: it may be another session's job, recopied (15/12,
-myia-po-2026:CoursIA-3, an empty session quoting the holder's line).
+myia-po-2026:CoursIA-3, an empty session quoting the holder's line). A free
+line with a deletion word anywhere, or opening on `Avant`/`Before`/`ancien`, is
+the replaced job and is skipped with a note (15/12, myia-po-2026:roo-extensions:
+"Avant : `9679ea02` — Every 4 hours at :41 — … — supprimé").
 
 `No scheduled jobs` files an explicit empty list -- unless the body also names a
 job id that is neither deleted nor a session id (15/12, myia-ai-01:CoursIA-2:
@@ -130,6 +133,8 @@ HUMAN_ANY = re.compile(r'every\s+(?:\d+\s*(?:minutes?|min|m|hours?|h)\b|hour)(?:
 HEX_ID = re.compile(r'(?<![0-9A-Za-z])([0-9a-f]{8})(?![0-9A-Za-z])')
 NOT_A_JOB_ID = re.compile(r'(?:session|transcript|msg|commit|t[êe]te|head|rev(?:ision)?)\W{0,3}$', re.IGNORECASE)
 TICK_LEAD = re.compile(r'^\s*[-*]?\s*`([A-Za-z][\w.-]*)`')
+# A free line that opens on the job it replaced ("Avant : `9679ea02` — Every 4 hours … — supprimé").
+PRIOR_LEAD = re.compile(r'^\s*[-*]?\s*(?:avant|before|previously|pr[ée]c[ée]demment|ancien|old)\b', re.IGNORECASE)
 KIND_ONE = re.compile(r'one.?shot|ponctuel', re.IGNORECASE)
 KIND_REC = re.compile(r'recurr?ing|r[ée]current', re.IGNORECASE)
 FREE_NEXT = re.compile(r'(?:prochain tir|next run)\s*:?\s*(.+?)(?=\s+[—–·|]\s|$)', re.IGNORECASE)
@@ -236,6 +241,9 @@ def parse_body(body, tz_offset_h=1):
             continue
         free = free_job(line)
         if free and free[0] not in seen and not GONE.search(line[:free[5]]):
+            if GONE.search(line) or PRIOR_LEAD.match(line):
+                notes.append(f'{free[0]} écarté : la ligne libre le dit supprimé ou antérieur')
+                continue
             job_id, schedule, recurring, next_run, prompt, _ = free
             seen.add(job_id)
             if EMPTY.search(body):

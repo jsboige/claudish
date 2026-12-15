@@ -199,6 +199,26 @@ class ParseBodyTests(unittest.TestCase):
         body = "CronList (session b877cfc0) : No scheduled jobs. Ancien job d92ed8aa supprimé."
         self.assertEqual(MOD.parse_body(body), ([], []))
 
+    def test_a_free_line_saying_its_job_is_gone_after_the_id_is_history(self):
+        # myia-po-2026:roo-extensions, 15/12 19:56Z: the replaced job, its deletion stated after the schedule.
+        body = ("cd3e1153 — Every 5 hours at :41 (recurring) [session-only], next run Dec 16 1:11am: /executor\n\n"
+                "Avant : `9679ea02` — Every 4 hours at :41 — `/executor` — supprimé à la fin du cycle en cours.")
+        crons, notes = MOD.parse_body(body)
+        self.assertEqual([(c["id"], c["expr"]) for c in crons], [("cd3e1153", "41 */5 * * *")])
+        self.assertEqual(notes, ["9679ea02 écarté : la ligne libre le dit supprimé ou antérieur"])
+
+    def test_a_free_line_opening_on_the_replaced_job_is_history(self):
+        crons, notes = MOD.parse_body("- id `0a1b2c3d` · `7,37 * * * *` · récurrent\n"
+                                      "Before: `9f8e7d6c` · `7 */2 * * *` · recurring")
+        self.assertEqual([c["id"] for c in crons], ["0a1b2c3d"])
+        self.assertEqual(notes, ["9f8e7d6c écarté : la ligne libre le dit supprimé ou antérieur"])
+
+    def test_a_deletion_word_after_the_schedule_alone_makes_the_line_history(self):
+        crons, notes = MOD.parse_body("- `0a1b2c3d` · `7,37 * * * *` · récurrent\n"
+                                      "- `9f8e7d6c` · `7 */2 * * *` · recurring · supprimé par CronDelete à 19:54Z")
+        self.assertEqual([c["id"] for c in crons], ["0a1b2c3d"])
+        self.assertEqual(notes, ["9f8e7d6c écarté : la ligne libre le dit supprimé ou antérieur"])
+
     def test_free_line_named_ids_and_an_interval(self):
         # myia-ai-01:hermes-agent is no Claude Code session: its ids are names, one schedule an interval.
         body = ("- `hermes-pr-review-ai01` (hermes-pr-review) — `5,35 * * * *` — cron récurrent — "
