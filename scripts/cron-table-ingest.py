@@ -217,8 +217,8 @@ def parse_body(body, tz_offset_h=1):
                      'tz_offset_h': tz_offset_h, 'next_run_local': next_run.strip() if next_run else None,
                      'prompt_head': prompt, 'schedule_text': None if expr == schedule else schedule})
 
-    for line in body.splitlines():
-        line = line.strip().strip('`')
+    lines = [line.strip().strip('`') for line in body.splitlines()]
+    for line in lines:
         match = JOB.search(line) or DASHED.search(line)
         if match and GONE.search(line[:match.start()]):
             continue
@@ -238,6 +238,10 @@ def parse_body(body, tz_offset_h=1):
                 job_id, schedule, prompt, kind, next_run = match.groups()
                 seen.add(job_id)
                 add(job_id, schedule, kind.lower() == 'recurring', next_run, prompt)
+    # Free-form lines only after every CronList line: prose naming the job before its CronList line
+    # ("CronCreate `603a4cdd` (`7,37 * * * *`, 30 min …)") must not shadow the line that states the recurrence.
+    for line in lines:
+        if JOB.search(line) or DASHED.search(line):
             continue
         free = free_job(line)
         if free and free[0] not in seen and not GONE.search(line[:free[5]]):

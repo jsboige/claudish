@@ -219,6 +219,20 @@ class ParseBodyTests(unittest.TestCase):
         self.assertEqual([c["id"] for c in crons], ["0a1b2c3d"])
         self.assertEqual(notes, ["9f8e7d6c écarté : la ligne libre le dit supprimé ou antérieur"])
 
+    def test_a_cronlist_line_outranks_prose_naming_the_same_job_first(self):
+        # myia-po-2026:CoursIA 15/12 20:08Z: the CronCreate prose comes before the CronList line it produced.
+        body = ("Correction faite à la fin du cycle, dans la session titulaire :\n"
+                "- CronDelete `c87f70c3` (`37 3-23/4 * * *`, 4 h) ;\n"
+                "- CronCreate `603a4cdd` (`7,37 * * * *`, 30 min, minute 37 conservée ; prompt verbatim `/continue`) ;\n"
+                "- CronList relu après création, sortie complète (un seul job) :\n"
+                "\n"
+                "603a4cdd — 7,37 * * * * (recurring) [session-only], next run Dec 15 9:13pm: /continue\n")
+        crons, notes = MOD.parse_body(body)
+        self.assertEqual([(c["id"], c["expr"], c["recurring"]) for c in crons],
+                         [("603a4cdd", "7,37 * * * *", True)])
+        self.assertEqual(crons[0]["prompt_head"], "/continue")
+        self.assertEqual(notes, [])
+
     def test_free_line_named_ids_and_an_interval(self):
         # myia-ai-01:hermes-agent is no Claude Code session: its ids are names, one schedule an interval.
         body = ("- `hermes-pr-review-ai01` (hermes-pr-review) — `5,35 * * * *` — cron récurrent — "
