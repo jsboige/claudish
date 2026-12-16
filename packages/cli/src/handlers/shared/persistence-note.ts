@@ -142,36 +142,6 @@ export function appendPersistenceNoteOnce(body: { system?: unknown }, note: stri
 }
 
 /**
- * Take the note back off a body `appendPersistenceNoteOnce` wrote it to (the
- * exact shapes that function produces). Returns true when it removed one.
- * For an attempt that ends on an answer the caller's failure-restore never
- * sees — a #431 skip answers HTTP 200. Never throws.
- */
-export function removeTrailingPersistenceNote(body: { system?: unknown }, note: string): boolean {
-  try {
-    const system = body.system;
-    if (system === note) {
-      body.system = undefined;
-      return true;
-    }
-    if (typeof system === "string" && system.endsWith(`\n\n${note}`)) {
-      body.system = system.slice(0, -(note.length + 2));
-      return true;
-    }
-    if (Array.isArray(system)) {
-      const last = system[system.length - 1] as { text?: unknown } | undefined;
-      if (last != null && typeof last === "object" && last.text === note) {
-        body.system = system.length === 1 ? undefined : system.slice(0, -1);
-        return true;
-      }
-    }
-  } catch {
-    // The note is advisory — never let it fail the request.
-  }
-  return false;
-}
-
-/**
  * Concretes already announced by this process. The console line is an
  * operational marker, not a per-request log: one per served concrete for the
  * life of the process (the hub's journal must not grow with its traffic).

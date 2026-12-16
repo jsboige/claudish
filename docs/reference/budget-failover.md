@@ -468,6 +468,10 @@ becomes `instructions` — the note ends `instructions`.
 **Lifetime — the #747 pattern, mutate-before / restore-on-failure.** Restored when the attempt fails;
 *taken back* when an attempt ends on a #431 context-skip, which answers HTTP 200 and so never meets
 the failure-restore — otherwise the next attempt would inherit a note its own concrete did not earn.
+That skip restore is ONE for both notes (#1773): `system` goes back the way the attempt found it,
+the skipped step's **#747 serving note** with it. Until #1773 only the persistence note was taken
+back, and the skipped step's serving note rode on — the successor stacked its own on top of it, and
+the sonnet nominal a #681 jump lands on was told it was serving as the origin role's step.
 Never twice in one body; the caller's value is never mutated (the restore is a reference swap).
 When both notes apply the serving note comes first: the persistence note is the **last bytes** of
 `system`. The #747 kill switch (`CLAUDISH_FAILOVER_REQUEST_NOTE=0`) drops the serving note only.
@@ -488,10 +492,7 @@ matched concrete per process (bounded at 256 keys) — countable in `docker logs
   compared at this site);
 - the note is keyed on the ATTEMPT's concrete: a provider swap inside an attempt (`FallbackHandler`)
   forwards the same body, note included;
-- a liveness probe served by a listed concrete carries it too (no exemption was asked for);
-- after a #431 context-skip the skipped step's **#747 serving note** stays in the body the next
-  attempt reads — pre-existing #747 behavior on the skip path, left untouched here (only the
-  persistence note is taken back).
+- a liveness probe served by a listed concrete carries it too (no exemption was asked for).
 
 **Rollout:** (1) the PR carries the mechanism (gate off), the measuring instrument and the BEFORE
 figure; (2) activation on the hub is announced on `global` BEFORE the drained recreate; (3) the AFTER

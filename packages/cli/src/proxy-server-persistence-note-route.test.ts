@@ -13,7 +13,10 @@
  *  - LAST in `system`, exactly once per upstream request, composed with the
  *    #747 serving note when both apply (R4), restored when the attempt fails
  *    (R5, R6, R7c — the next attempt never carries a note it did not earn) and
- *    taken back on a #431 context-skip, which answers 200 (R14a, R14b);
+ *    taken back on a #431 context-skip, which answers 200 (R14a, R14b); on that
+ *    same skip the skipped step's #747 serving note is restored too (#1773:
+ *    R15a–R15e — the successor, or the nominal a #681 jump lands on, carries
+ *    only what it earns);
  *  - never in the client's answer — JSON body, SSE stream or notice header (R2, R4, R11);
  *  - on the Codex (Responses) wire `system` becomes `instructions`: the note
  *    ends `instructions`, and no `system` key appears (R9, R10 — both ingresses).
@@ -37,6 +40,19 @@
  *  path forced true — equivalent by construction (`persistenceNoteAppliesTo`
  *  re-reads the gate); it only saves a nominal resolution when the gate is off,
  *  and `persistenceNoteArmed()` itself is pinned in the unit file (U4).
+ *
+ * #1773 — one restore for both notes on the skip path (`systemBeforeNotes`).
+ * Mutation proof, run (main's own file plus 5 mutants on the restore — all red,
+ * files restored and hash-checked):
+ *  - main before the fix (a0eac7aa) ⇒ R13 R15a R15b R15c R15d R15f red — the
+ *    leak, reproduced; R14a R14b R15e stay green there (the persistence note
+ *    alone was already taken back);
+ *  - the skip restore removed ⇒ those six AND R14a R14b R15e red (nine);
+ *  - restore target read AFTER the notes were appended (a no-op restore) ⇒ the
+ *    same nine;
+ *  - restore armed by the persistence note alone ⇒ R13 R15a R15b R15d R15f red;
+ *  - restore armed by the serving note alone ⇒ R15e red;
+ *  - an absent `system` read as "nothing to restore" ⇒ R15f red.
  *
  * Harness: the proxy listens on an ephemeral port (#1702 — no fixed port is
  * claimed here), the upstream is a fetch stub — never `Bun.serve` (#604). The
@@ -757,14 +773,16 @@ describe("#1751 — the #299-B walk and the #1490 machine nominal", () => {
     expect(calls.h1 ?? 0).toBe(0); // the jump, never the local advance
     // THE PIN: the sonnet nominal served the jump, note and all
     expect(calls.oa, text.slice(0, 600)).toBe(1);
-    // A substitution is still announced to the model first (#747); the
-    // persistence note composes after it, last.
+    // The nominal that served the jump is a NOMINAL attempt: it carries no
+    // #747 serving note. Until #1773 the one occurrence here was the skipped
+    // haiku step's, leaked through the #431 skip — R13 had pinned the leak as
+    // if it were an announcement (R15b pins it shut). So the persistence note
+    // is the whole of what was added — last.
     const jumped = systemText(lastOf("oa")) ?? "";
     expect(jumped.startsWith(wireClient("You are terse."))).toBe(true);
-    expect(occurrences(jumped, SERVING_NOTE_PREFIX)).toBe(1);
+    expect(occurrences(jumped, SERVING_NOTE_PREFIX)).toBe(0);
     expect(occurrences(jumped, PERSISTENCE_NOTE_TEXT)).toBe(1);
-    expect(jumped.indexOf(SERVING_NOTE_PREFIX)).toBeLessThan(jumped.indexOf(PERSISTENCE_NOTE_TEXT));
-    expect(jumped.endsWith(`\n\n${PERSISTENCE_NOTE_TEXT}`)).toBe(true);
+    expect(jumped).toBe(wireWithNote("You are terse."));
     expect(noteLog.some((l) => l.includes(`[PersistenceNote] ${OPEN_A}`))).toBe(true);
     expect(text.includes("Operator note (claudish)")).toBe(false);
   }, 30_000);
@@ -811,6 +829,166 @@ describe("#1751 — a #431 context-skip answers 200: the skipped step's note is 
     // THE PIN: the nominal that served the jump is not listed.
     expect(occurrences(lastOf("oa") ?? "", PERSISTENCE_NOTE_TEXT), text.slice(0, 400)).toBe(0);
     expect(text.includes("Operator note (claudish)")).toBe(false);
+  }, 30_000);
+});
+
+describe("#1773 — a #431 context-skip answers 200: the skipped step's #747 serving note is taken back too", () => {
+  const HAIKU = "h0-ep@fake-h0>h1-ep@fake-h1";
+  const H0 = "`h0-ep@fake-h0`";
+  const H1 = "`h1-ep@fake-h1`";
+  /** A serving note names its step's concrete, backticked (`failover.ts`). */
+  const names = (raw: string | undefined, target: string): boolean =>
+    (systemText(raw) ?? "").includes(target);
+
+  test("R15a: local advance — the successor carries ITS OWN serving note, once, and nothing of the step that skipped", async () => {
+    await spin(
+      { sonnet: NOMINAL },
+      { CLAUDISH_FAILOVER_HAIKU: HAIKU, CLAUDISH_FAILOVER_ACTIVE: "haiku" } // no sonnet rule ⇒ no #681 jump
+    );
+    endpointAnswer.h0 = vllmContextOverflow400;
+    const r = await postMessage("claude-haiku-5", { system: "You are terse." });
+    const text = await r.text();
+    expect(r.status).toBe(200);
+    expect(calls.h0).toBe(1);
+    expect(calls.h1).toBe(1);
+    // The control: the step that skipped DID carry its note (a substitute is
+    // told what it is — #747 b), once.
+    expect(occurrences(systemText(lastOf("h0")) ?? "", SERVING_NOTE_PREFIX)).toBe(1);
+    expect(names(lastOf("h0"), H0), text.slice(0, 400)).toBe(true);
+    // THE PIN: the successor's `system` is the client's, then its own note —
+    // exactly once. Before #1773 it opened on h0's note and stacked its own
+    // on top of it.
+    const successor = systemText(lastOf("h1")) ?? "";
+    expect(successor.startsWith(wireClient("You are terse."))).toBe(true);
+    expect(names(lastOf("h1"), H1), text.slice(0, 400)).toBe(true);
+    expect(names(lastOf("h1"), H0), text.slice(0, 400)).toBe(false);
+    expect(occurrences(successor, SERVING_NOTE_PREFIX)).toBe(1);
+  }, 30_000);
+
+  test("R15b: #681 jump — the sonnet nominal that serves the jump is a NOMINAL attempt: no serving note at all, least of all the skipped step's", async () => {
+    await spin(
+      { sonnet: OPEN_A },
+      {
+        CLAUDISH_FAILOVER_HAIKU: HAIKU,
+        CLAUDISH_FAILOVER_SONNET: OTHER,
+        CLAUDISH_FAILOVER_ACTIVE: "haiku",
+      }
+    );
+    endpointAnswer.h0 = vllmContextOverflow400;
+    const r = await postMessage("claude-haiku-5", { system: "You are terse." });
+    const text = await r.text();
+    expect(r.status).toBe(200);
+    expect(calls.h0).toBe(1);
+    expect(calls.h1 ?? 0).toBe(0); // the jump, never the local advance
+    expect(calls.oa, text.slice(0, 600)).toBe(1);
+    expect(occurrences(systemText(lastOf("h0")) ?? "", SERVING_NOTE_PREFIX)).toBe(1);
+    expect(names(lastOf("h0"), H0), text.slice(0, 400)).toBe(true);
+    // THE PIN: `system` exactly as the client sent it (through the identity
+    // filter). Before #1773 the nominal that served the jump was told it was
+    // serving as "… h0-ep@fake-h0 — the 1st fallback for the Haiku role".
+    expect(systemText(lastOf("oa"))).toBe(wireClient("You are terse."));
+  }, 30_000);
+
+  test("R15c: both notes on the skipped step — after the skip the successor carries exactly its own two, composed as ever", async () => {
+    await spin(
+      { sonnet: NOMINAL },
+      { CLAUDISH_FAILOVER_HAIKU: HAIKU, CLAUDISH_FAILOVER_ACTIVE: "haiku" } // no sonnet rule ⇒ no #681 jump
+    );
+    process.env.CLAUDISH_PERSISTENCE_NOTE_MODELS = "h0-ep@*, h1-ep@*";
+    endpointAnswer.h0 = vllmContextOverflow400;
+    const r = await postMessage("claude-haiku-5", { system: "You are terse." });
+    const text = await r.text();
+    expect(r.status).toBe(200);
+    expect(calls.h0).toBe(1);
+    expect(calls.h1).toBe(1);
+    // The control: the skipped step carried the pair, serving note first.
+    const skipped = systemText(lastOf("h0")) ?? "";
+    expect(occurrences(skipped, SERVING_NOTE_PREFIX)).toBe(1);
+    expect(occurrences(skipped, PERSISTENCE_NOTE_TEXT)).toBe(1);
+    expect(skipped.endsWith(`\n\n${PERSISTENCE_NOTE_TEXT}`)).toBe(true);
+    // THE PIN: the skip restored the PAIR, not one of its halves — one serving
+    // note, one persistence note, serving first, persistence last.
+    const successor = systemText(lastOf("h1")) ?? "";
+    expect(names(lastOf("h1"), H1), text.slice(0, 400)).toBe(true);
+    expect(names(lastOf("h1"), H0), text.slice(0, 400)).toBe(false);
+    expect(occurrences(successor, SERVING_NOTE_PREFIX)).toBe(1);
+    expect(occurrences(successor, PERSISTENCE_NOTE_TEXT)).toBe(1);
+    expect(successor.indexOf(SERVING_NOTE_PREFIX)).toBeLessThan(
+      successor.indexOf(PERSISTENCE_NOTE_TEXT)
+    );
+    expect(successor.endsWith(`\n\n${PERSISTENCE_NOTE_TEXT}`)).toBe(true);
+  }, 30_000);
+
+  test("R15d: #681 jump onto an ARMED sonnet cascade — sonnet's step serves with ITS OWN serving note, once; the origin role's note does not ride the jump", async () => {
+    await spin(
+      { sonnet: NOMINAL },
+      {
+        CLAUDISH_FAILOVER_HAIKU: HAIKU,
+        CLAUDISH_FAILOVER_SONNET: OTHER,
+        CLAUDISH_FAILOVER_ACTIVE: "haiku,sonnet",
+      }
+    );
+    endpointAnswer.h0 = vllmContextOverflow400;
+    const r = await postMessage("claude-haiku-5", { system: "You are terse." });
+    const text = await r.text();
+    expect(r.status).toBe(200);
+    expect(calls.h0).toBe(1);
+    expect(calls.h1 ?? 0).toBe(0); // the jump, never the local advance
+    expect(calls.s0, text.slice(0, 600)).toBe(1); // sonnet's step 0 served the jump
+    expect(calls.nm ?? 0).toBe(0); // armed: no nominal detour
+    // THE PIN: before #1773 the sonnet step read TWO serving notes — the
+    // haiku step's, leaked through the skip, and its own on top of it.
+    const jumpedStep = systemText(lastOf("s0")) ?? "";
+    expect(jumpedStep.startsWith(wireClient("You are terse."))).toBe(true);
+    expect(names(lastOf("s0"), "`s0-ep@fake-s0`"), text.slice(0, 400)).toBe(true);
+    expect(names(lastOf("s0"), H0), text.slice(0, 400)).toBe(false);
+    expect(occurrences(jumpedStep, SERVING_NOTE_PREFIX)).toBe(1);
+  }, 30_000);
+
+  test("R15e: serving note switched off (`CLAUDISH_FAILOVER_REQUEST_NOTE=0`) — a LISTED step skips on size: its persistence note is still taken back", async () => {
+    await spin(
+      { sonnet: NOMINAL },
+      { CLAUDISH_FAILOVER_HAIKU: HAIKU, CLAUDISH_FAILOVER_ACTIVE: "haiku" } // no sonnet rule ⇒ no #681 jump
+    );
+    process.env.CLAUDISH_FAILOVER_REQUEST_NOTE = "0"; // read per request
+    process.env.CLAUDISH_PERSISTENCE_NOTE_MODELS = "h0-ep@*";
+    endpointAnswer.h0 = vllmContextOverflow400;
+    const r = await postMessage("claude-haiku-5", { system: "You are terse." });
+    const text = await r.text();
+    expect(r.status).toBe(200);
+    expect(calls.h1).toBe(1);
+    // The control: no serving note anywhere — only the persistence note rode
+    // the skipped step.
+    expect(occurrences(systemText(lastOf("h0")) ?? "", SERVING_NOTE_PREFIX)).toBe(0);
+    expect(occurrences(systemText(lastOf("h0")) ?? "", PERSISTENCE_NOTE_TEXT)).toBe(1);
+    // THE PIN: the skip restore is armed by EITHER note — with the serving
+    // note off, the persistence note alone must still be taken back.
+    expect(
+      occurrences(systemText(lastOf("h1")) ?? "", PERSISTENCE_NOTE_TEXT),
+      text.slice(0, 400)
+    ).toBe(0);
+  }, 30_000);
+
+  test("R15f: a request with NO `system` — the skipped step's note does not make the successor's `system` two notes deep", async () => {
+    await spin(
+      { sonnet: NOMINAL },
+      { CLAUDISH_FAILOVER_HAIKU: HAIKU, CLAUDISH_FAILOVER_ACTIVE: "haiku" } // no sonnet rule ⇒ no #681 jump
+    );
+    endpointAnswer.h0 = vllmContextOverflow400;
+    const r = await postMessage("claude-haiku-5"); // no `system` from the client
+    const text = await r.text();
+    expect(r.status).toBe(200);
+    expect(calls.h1).toBe(1);
+    // The control: the step that skipped received a `system` made of its own
+    // note alone.
+    expect(occurrences(systemText(lastOf("h0")) ?? "", SERVING_NOTE_PREFIX)).toBe(1);
+    // THE PIN: `undefined` is a legitimate "before" — the restore is armed by
+    // the notes even when there was nothing to put back but absence. A holder
+    // that reads "absent" as "nothing to restore" leaks here and only here.
+    const successor = systemText(lastOf("h1")) ?? "";
+    expect(names(lastOf("h1"), H1), text.slice(0, 400)).toBe(true);
+    expect(names(lastOf("h1"), H0), text.slice(0, 400)).toBe(false);
+    expect(occurrences(successor, SERVING_NOTE_PREFIX)).toBe(1);
   }, 30_000);
 });
 
