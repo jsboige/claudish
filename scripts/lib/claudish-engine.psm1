@@ -4679,6 +4679,102 @@ function Test-DockerWindowTailSpan {
     return $out
 }
 
+function Test-DockerFittedRungSpan {
+    <#
+    .SYNOPSIS
+        Close a window by a tail rung FITTED to a hole: its newest-K set
+        spans the window, and its read holds every line door 1 holds
+        (#1763). PURE.
+    .DESCRIPTION
+        On a holed `local` log the tail path answers inside a BAND of depths
+        only. Measured po-2024, Docker 29.10.1, 15/12 22:14:52Z, window
+        [15:45:02.371Z, 16:15:02.371Z): the time filter (door 1) answers
+        NOTHING; `--tail K` answers for K at or below 6202 (the oldest line
+        of that set: the first one written after the hole) and goes SILENT
+        from 6203 on (exit 0, no line, empty stderr) - a band that moves
+        deeper as the log grows. The ladder's rungs (100, 10000) straddle
+        it: the shallow one answers without reaching the window, the deep
+        one is silent, and the window stays NOT MEASURED for as long as the
+        hole lives. The band search (the collector) bisects between the two
+        and hands the DEEPEST ANSWERING depth to this function with its two
+        reads of THIS tick: the slice read `logs --tail K --since S --until U
+        --timestamps`, then the depth probe of the same K (the order is
+        Test-DockerLogsEmptySlice's contract). Three questions, in order:
+
+          1. did both reads complete? Not -> 'untested': not measured.
+          2. does the newest-K set SPAN the window (Test-DockerRungSpans:
+             its oldest line at-or-before --since)? Not -> 'untested' with
+             Spans = $false, WHATEVER the read holds. A read that starts
+             after --since says nothing about the part of the window before
+             its own first line - not even when it holds every [Failover]
+             marker of the window (measured on that seat: K = 5000 holds
+             all 52 markers of the 565-line window while 97 of its lines
+             are missing).
+          3. does the read hold every line door 1 holds? A line door 1
+             holds and the read lacks, under a set that spans, is a line the
+             tail path missed -> 'doors-disagree': the window is never
+             closed on it. A line the read holds and door 1 lacks is the
+             hole's own gap: the set spans, so the read is COMPLETE and the
+             window is 'closed' on door 2 (Silent = $true when both doors
+             hold nothing).
+
+        Every stamped line of the fitted read must lie inside
+        [SinceUtc, UntilUtc): one outside it is a shape this function does
+        not adjudicate -> 'untested'. A line that carries no stamp is
+        ignored, as everywhere in the collector.
+        A ladder rung that merely happens to span keeps #1701's verdicts:
+        this closure is the property of a read FITTED to a measured hole.
+        What leaves this function: counts and instants, never a line's text.
+    #>
+    param(
+        $WindowLines,
+        [Parameter(Mandatory = $true)][bool]$SliceOk,
+        $SliceLines,
+        $TailOldest = $null,
+        [Parameter(Mandatory = $true)][string]$SinceUtc,
+        [Parameter(Mandatory = $true)][string]$UntilUtc
+    )
+    $out = @{ Verdict = 'untested'; Reason = ''; Spans = $false; OldestTs = ''; Silent = $false; Same = 0; Lacked = 0; New = 0; Outside = 0 }
+    if (-not $SliceOk) { $out.Reason = 'the fitted slice read did not complete (not exited or non-zero) - not measured'; return $out }
+    $probeOk = $false
+    try { $probeOk = [bool]$TailOldest.Ok } catch { $probeOk = $false }
+    if (-not $probeOk) { $out.Reason = 'the depth probe of the fitted depth gave no line - not measured'; return $out }
+    $span = Test-DockerRungSpans -TailOldest $TailOldest -SinceUtc $SinceUtc
+    $out.Spans = [bool]$span.Spans
+    $out.OldestTs = [string]$span.OldestTs
+    if (-not $span.Spans) {
+        $out.Reason = ('the fitted read starts after --since: {0} - a read that starts inside the window never closes it, whatever it holds' -f $span.Reason)
+        return $out
+    }
+    $kSince = ConvertTo-Rfc3339NanoKey -Value $SinceUtc
+    $kUntil = ConvertTo-Rfc3339NanoKey -Value $UntilUtc
+    if ($null -eq $kSince -or $null -eq $kUntil) { $out.Reason = '--since or --until does not parse - not measured'; return $out }
+    foreach ($line in @($SliceLines)) {
+        if ([string]::IsNullOrWhiteSpace([string]$line)) { continue }
+        $e = ConvertFrom-DockerLogLine -Line ([string]$line)
+        if ($null -eq $e) { continue }
+        $k = ConvertTo-Rfc3339NanoKey -Value ([string]$e.Ts)
+        if ($null -eq $k -or [string]::CompareOrdinal($k, $kSince) -lt 0 -or [string]::CompareOrdinal($k, $kUntil) -ge 0) { $out.Outside = [int]$out.Outside + 1 }
+    }
+    if ($out.Outside -gt 0) {
+        $out.Reason = ('the fitted read holds {0} line(s) outside the window [{1}, {2}) - a shape this probe does not adjudicate, not measured' -f $out.Outside, $SinceUtc, $UntilUtc)
+        return $out
+    }
+    $diff = Compare-DockerLineSets -Left $WindowLines -Right $SliceLines
+    $out.Same = [int]$diff.Same
+    $out.Lacked = [int]$diff.LeftOnly
+    $out.New = [int]$diff.RightOnly
+    if ($out.Lacked -gt 0) {
+        $out.Verdict = 'doors-disagree'
+        $out.Reason = ('the --since window holds {0} line(s) the fitted read lacks while its newest-K set spans the window (it reaches back to {1}) - the tail path missed lines that exist' -f $out.Lacked, $out.OldestTs)
+        return $out
+    }
+    $out.Silent = (($out.Same + $out.New) -eq 0)
+    $out.Verdict = 'closed'
+    $out.Reason = ('closed by the fitted tail read: {0}; its slice read of the window holds the {1} line(s) of the --since read and {2} more the time filter did not serve' -f $span.Reason, $out.Same, $out.New)
+    return $out
+}
+
 function Test-DockerBootContradiction {
     <#
     .SYNOPSIS
@@ -5635,6 +5731,7 @@ Export-ModuleMember -Function @(
     'Compare-DockerLineSets'
     'Test-DockerRungSpans'
     'Test-DockerWindowTailSpan'
+    'Test-DockerFittedRungSpan'
     'Test-DockerBootContradiction'
     'Get-DockerSpanBracket'
     'Test-DockerForwardSpan'
