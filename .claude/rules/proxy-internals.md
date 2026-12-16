@@ -52,3 +52,14 @@ Async model sessions with push notifications, on the low-level `Server` class de
 - `CLAUDISH_CHANNEL_TRACE=1` (+ `CLAUDISH_CHANNEL_TRACE_FILE` when the host swallows stderr) traces producer → bridge → wire, so a server-side drop is distinguishable from client-side gating. Off by default.
 
 Full contract, launch commands, diagnostics: `docs/reference/channel-mode.md`. Tests: `bun test --cwd . ./packages/cli/src/channel/*.test.ts` (win32 counts and skip classes in that reference).
+
+## Persistence Note (#1751)
+
+Gate `CLAUDISH_PERSISTENCE_NOTE_MODELS` (env only, **off** by default, read per request): when the CONCRETE that serves an attempt matches a listed pattern, a constant operator note is appended LAST to the top-level `system` — an INSTRUCTION, the one sanctioned exception to "notices state facts, never instructions". Own module `handlers/shared/persistence-note.ts` — never `buildServingNoteForRequest`.
+
+- **Matched on the served concrete — never a role, never the requested id**: a cascade step, a walk target, a #681 jump nominal and a #1490 machine nominal are compared like a nominal.
+- **Lifetime = the #747 pattern** (mutate-before / restore-on-failure), plus the #431 skip: a skip answers 200, so the note is taken back before the next attempt reads the body.
+- **Never in the client's answer** — not a content block, a banner, a stream or a notice header. On the Codex wire it ends `instructions`.
+- **Activating it on the hub is a drained recreate**, announced on `global` first.
+
+Pattern forms, bounds, known limits: `docs/reference/budget-failover.md` § Persistence note (#1751).

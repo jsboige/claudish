@@ -399,6 +399,12 @@ services:
       # pre-#747 behavior). Unset = on.
       - CLAUDISH_FAILOVER_REQUEST_NOTE=${CLAUDISH_FAILOVER_REQUEST_NOTE:-}
       - CLAUDISH_FAILOVER_NOTICE_STRIP=${CLAUDISH_FAILOVER_NOTICE_STRIP:-}
+      # #1751 — persistence-note gate: the list of SERVED-model patterns that
+      # carry the operator note in the top-level `system` (comma-separated,
+      # e.g. `cx@gpt-6*`). Unset or empty = OFF (default): nothing is read,
+      # appended or announced. Read per request; a value enters a container
+      # only at its drained recreate (#310).
+      - CLAUDISH_PERSISTENCE_NOTE_MODELS=${CLAUDISH_PERSISTENCE_NOTE_MODELS:-}
       # #431 — how long a CASCADE STEP attempt waits for an endpoint
       # concurrency slot before skipping forward (ms). Default 2000; 0 = off
       # (unbounded FIFO). The nominal path never reads it. Read-per-request.
