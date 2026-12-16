@@ -149,8 +149,13 @@ ELAPSED_LINE = re.compile(r"^# elapsed_ms=(\d+)")
 IDENT = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 BOUND_RX = re.compile(r"(?:(\d{4}-\d{2}-\d{2})T)?(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?Z?")
 ADDR = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
+# The same seat locations lane-archive-report.py and lane-matrix.py already
+# probe: the hub seat (po-2025) carries 7-Zip only inside NVIDIA App, so a list
+# without it refused the archive route there while its siblings found 7z.
 SEVENZIP_FALLBACKS = (r"C:\Program Files\7-Zip\7z.exe",
-                      r"C:\Program Files (x86)\7-Zip\7z.exe")
+                      r"C:\Program Files (x86)\7-Zip\7z.exe",
+                      r"C:\Program Files\NVIDIA Corporation\NVIDIA App\7z.exe",
+                      r"C:\PortableApps\7-ZipPortable\App\7-Zip64\7z.exe")
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _EPOCH_ORDINAL = EPOCH.toordinal()
 
