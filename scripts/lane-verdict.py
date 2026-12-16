@@ -13,29 +13,53 @@ adds no store, no daemon, no actuator and no paid call.
 WHAT A LANE IS
 --------------
 The unit is `machine:workspace` -- the lane a cron is armed for and that posts
-its `[DONE]`. A row carries its numbers and its blind spots.
+its `[DONE]`. It is resolved the way `lane-board.py` resolves a seat
+(`seat_for`): the line's own `workspace`, else the session map
+`~/.claudish/lane-board/session-map.json`. One definition of a seat; this file
+adds no fold of its own.
 
-THE FIVE VERDICTS (checked in this order)
-----------------------------------------
+THE VERDICTS (checked in this order)
+------------------------------------
   doublon                 two cron sessions of the lane fired within `--gap`
-                          minutes of each other in the window;
-  produit                 >= 1 PR created or merged in the window;
-  consomme sans produire  0 PR and `out` tokens above `--seuil-out`;
-  arrete                  0 ledger line and 0 cron fire in the window;
-  sous le seuil           everything else (activity, no PR, below threshold).
+                          minutes of each other in the window -- to be read
+                          against the cron registry before saying split-brain;
+  produit                 >= 1 PR created or merged in the window, attributed
+                          to the lane;
+  consomme sans produire  above the threshold, 0 attributed PR, and NO
+                          unattributed PR in the lane's repo;
+  arrete                  0 ledger line and 0 cron fire in the window, on a
+                          machine where few lines are unreadable;
+  sous le seuil           everything else (activity, no PR, below threshold);
+  non concluant           the evidence stops short of a verdict:
+                            - above the threshold, but the lane's repo has
+                              unattributed PRs (they may be the lane's), or the
+                              repo is unknown, or the PRs could not be read;
+                            - `arrete`, but more than `--seuil-sans-workspace`
+                              per cent of the machine's lines carry no
+                              workspace: a lane one cannot see is not a lane
+                              that stopped;
+  non attribue            the lines themselves carry no workspace: a bucket
+                          with its numbers, never a lane.
+
+THE THRESHOLD IS A RATE
+-----------------------
+`--seuil-out` defaults to 1 000 000 `out` tokens per 24 h, scaled to the
+window (48 h -> 2 000 000). An explicit value is taken per window, as given.
 
 THE INPUTS (all read-only)
 --------------------------
   * the hub usage ledger (`usage-YYYY-MM-DD.ndjson`), one line per finished
     upstream attempt: `machine`, `workspace`, `session8`, `workload`,
     `model_served`, `out`, `in`, `cache_*`, `final`, `ts_req`/`ts`;
-  * the cron declarations (`~/.claudish/cron-declared.json`, registry
-    `cron-declared/1`) -- optional: they name lanes expected to fire;
+  * the session map (`<home>/lane-board/session-map.json`, written by
+    `lane-board.py`: `{"machine:session8": {"workspace": ...}}`);
+  * the cron declarations (`<home>/cron-declared.json`, registry
+    `cron-declared/1`) -- they name lanes expected to fire;
   * the PRs of the window: GitHub search, or a JSON file (`--prs`) with
     search-shaped items (tests, offline runs). Attribution, never guessed:
     the first `Grain:` line carrying `lane <machine:workspace>` (the CoursIA
     rule -- the `Lane:` trailer is lost at its squash) and any `Lane:` line
-    of the body; a PR nobody attributes lands in a named bucket.
+    of the body. A PR nobody attributes is counted per repo, never to a lane.
 
 BLIND SPOTS (printed, never hidden)
 -----------------------------------
@@ -57,23 +81,28 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+DEFAULT_HOME = Path.home() / '.claudish'
 DEFAULT_LEDGER = Path('D:/claudish-captures/usage-ledger')
-REPOS = ['jsboige/claudish', 'jsboige/CoursIA', 'jsboige/roo-extensions',
-         'jsboige/vllm', 'ArgumentumGames/Argumentum']
 UTC = dt.timezone.utc
-VERDICTS = ('doublon', 'produit', 'consomme sans produire', 'arrete', 'sous le seuil')
+VERDICTS = ('doublon', 'produit', 'consomme sans produire', 'arrete', 'sous le seuil', 'non concluant')
+SEUIL_OUT_PAR_24H = 1000000
 GRAIN_LANE = re.compile(r'lane\s+<([^>\s]+:[^>\s]+)>', re.IGNORECASE)
 LANE_LINE = re.compile(r'(?im)^\s*(?:\*\*)?lane:(?:\*\*)?\s*([A-Za-z0-9._-]+:[A-Za-z0-9._-]+)')
 
 
-def _lane_table():
-    spec = importlib.util.spec_from_file_location('lane_table', ROOT / 'lib' / 'lane_table.py')
+def _load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-lane_table = _lane_table()
+lane_table = _load('lane_table', ROOT / 'lib' / 'lane_table.py')
+# lane-board.py owns what a seat is: `seat_for` (the line's workspace, else the
+# session map) and `fold`. What an unreadable workspace is (`-`, `.tmp`, `c23`)
+# is `fold`'s own entry list: kept there, in one place, not copied here.
+lane_board = _load('lane_board', ROOT / 'lane-board.py')
+REPOS = lane_board.REPOS  # the board's own list: one place to add a repo
 
 
 def timestamp(value):
@@ -120,7 +149,12 @@ def read_ledger(paths, since, until):
 
 
 def session_workspaces(path):
-    """(machine:session8 -> workspace) from a `{"sessions": {"machine:ws:session": {...}}}` file."""
+    """machine:session8 -> {'workspace': ...}, the form lane-board.py writes.
+
+    The session map is `{"machine:session8": {"workspace", "first_seen",
+    "last_seen"}}`. The older `{"sessions": {"machine:ws:session": {}}}`
+    shape is converted, so a producer of either form is read.
+    """
     if not path:
         return {}
     try:
@@ -128,24 +162,29 @@ def session_workspaces(path):
     except (OSError, ValueError):
         return {}
     result = {}
-    sessions = data.get('sessions') if isinstance(data, dict) else None
-    if not isinstance(sessions, dict):
+    if not isinstance(data, dict):
         return result
-    for key, value in sessions.items():
-        parts = str(key).split(':', 2)
-        if len(parts) == 3 and parts[2]:
-            result[parts[0] + ':' + parts[2][:8]] = parts[1]
+    legacy = data.get('sessions')
+    if isinstance(legacy, dict):
+        for key, value in legacy.items():
+            parts = str(key).split(':', 2)
+            if len(parts) == 3 and parts[2]:
+                result[parts[0] + ':' + parts[2][:8]] = {'workspace': parts[1]}
+    else:
+        for key, value in data.items():
+            if isinstance(value, dict) and value.get('workspace'):
+                result[str(key)] = value
     return result
 
 
 def lane_of(row, sessions=None):
-    machine = row.get('machine') or '(machine absente)'
-    workspace = row.get('workspace')
-    if (not workspace or workspace == '-') and sessions:
-        workspace = sessions.get(machine + ':' + (row.get('session8') or ''))
-    if not workspace or workspace in ('-', '.tmp', 'c23'):
-        workspace = '(non attribue)'
-    return str(machine) + ':' + str(workspace)
+    """The lane a ledger line belongs to -- lane-board.py's own resolution."""
+    return lane_board.seat_for(row, sessions or {})
+
+
+def is_bucket(lane):
+    """A line whose workspace could not be read: a bucket, never a lane."""
+    return lane.split(':', 1)[-1].startswith('(')
 
 
 def declared_lanes(path):
@@ -229,7 +268,7 @@ def normalize_pr(item):
 
 
 def collect_prs(repos, since, until, prs_file=None):
-    """PRs created or merged in the window. Returns (items, source, unattributed)."""
+    """PRs created or merged in the window. Returns (items, source)."""
     raw, source = [], 'fichier'
     if prs_file:
         try:
@@ -263,23 +302,56 @@ def collect_prs(repos, since, until, prs_file=None):
 
 
 def pr_counts(items, since, until):
-    """lane -> {'created','merged'} + the unattributed bucket."""
+    """lane -> {'created','merged'} + the unattributed PRs, total AND per repo."""
     counts = collections.defaultdict(lambda: {'created': 0, 'merged': 0})
-    unattributed = {'created': 0, 'merged': 0}
+    unattributed = {'created': 0, 'merged': 0, 'any': 0, 'by_repo': {}}
     for pr in items:
         created = pr['created_at'] is not None and since <= pr['created_at'] <= until
         merged = pr['merged_at'] is not None and since <= pr['merged_at'] <= until
         if not created and not merged:
             continue
-        targets = pr['lanes']
-        if not targets:
-            unattributed['created'] += created
-            unattributed['merged'] += merged
+        if pr['lanes']:
+            for lane in pr['lanes']:
+                counts[lane]['created'] += created
+                counts[lane]['merged'] += merged
             continue
-        for lane in targets:
-            counts[lane]['created'] += created
-            counts[lane]['merged'] += merged
+        per_repo = unattributed['by_repo'].setdefault(
+            pr['repo'], {'created': 0, 'merged': 0, 'any': 0})
+        unattributed['created'] += created
+        unattributed['merged'] += merged
+        unattributed['any'] += 1
+        per_repo['created'] += created
+        per_repo['merged'] += merged
+        per_repo['any'] += 1
+    unattributed['by_repo'] = dict(sorted(unattributed['by_repo'].items()))
     return counts, unattributed
+
+
+def repo_for_lane(lane, repos=None):
+    """The repo a lane works in, read from its workspace name (CoursIA-2 ->
+    CoursIA; a path keeps its last folder). None when no listed repo carries
+    that name."""
+    workspace = lane.split(':', 1)[-1].replace(' (worktree?)', '')
+    workspace = re.split(r'[\\/]', workspace)[-1]
+    base = re.sub(r'-\d+$', '', workspace).lower()
+    for repo in repos if repos is not None else REPOS:
+        if repo.rsplit('/', 1)[-1].lower() == base:
+            return repo
+    return None
+
+
+def pr_blind(source):
+    """True when the PRs of the window could not be read: no `produit`, and no
+    `consomme sans produire` may be stated."""
+    return 'indisponible' in source or 'illisible' in source
+
+
+def seuil_for_window(hours, explicit=None):
+    """The `out` threshold of the window: a rate per 24 h unless given."""
+    if explicit is not None:
+        return explicit, f'{explicit} (fixe, par fenetre)'
+    seuil = round(SEUIL_OUT_PAR_24H * hours / 24)
+    return seuil, f'{seuil} ({SEUIL_OUT_PAR_24H} par 24 h sur {hours:g} h)'
 
 
 def fire_intervals(times, gap_minutes):
@@ -313,17 +385,50 @@ def doublon_pairs(session_spans, gap_minutes):
     return pairs
 
 
-def compute(rows, items, declared, since, until, gap, seuil_out, sessions=None, pr_source='-'):
+def unreadable_share(groups):
+    """Lines whose workspace could not be read: total and per machine.
+
+    A lane can only be hidden by the unreadable lines of ITS machine, so the
+    share that suspends `arrete` is the machine's.
+    """
+    per_machine = {}
+    for lane, lane_rows in groups.items():
+        seat = lane.split(':', 1)[0]
+        entry = per_machine.setdefault(
+            seat, {'rows': 0, 'unreadable': 0, 'out': 0, 'out_unreadable': 0})
+        bucket = is_bucket(lane)
+        for r in lane_rows:
+            out = int(r.get('out') or 0)
+            entry['rows'] += 1
+            entry['out'] += out
+            if bucket:
+                entry['unreadable'] += 1
+                entry['out_unreadable'] += out
+    by_machine = {seat: dict(entry, share=round(100 * entry['unreadable'] / entry['rows'], 1))
+                  for seat, entry in sorted(per_machine.items())}
+    rows = sum(entry['rows'] for entry in by_machine.values())
+    unreadable = sum(entry['unreadable'] for entry in by_machine.values())
+    return {'rows': rows, 'unreadable': unreadable,
+            'share': round(100 * unreadable / rows, 1) if rows else 0.0,
+            'by_machine': by_machine}
+
+
+def compute(rows, items, declared, since, until, gap, seuil_out, sessions=None, pr_source='-',
+            seuil_sans_workspace=10, repos=None):
     groups = collections.defaultdict(list)
     for row in rows:
         groups[lane_of(row, sessions)].append(row)
+    sans_workspace = unreadable_share(groups)
     prs, unattributed_prs = pr_counts(items, since, until)
+    blind = pr_blind(pr_source)
     entries = {}
     for lane in sorted(set(groups) | set(declared) | set(prs)):
         lane_rows = groups.get(lane, [])
+        machine = lane.split(':', 1)[0]
+        machine_share = sans_workspace['by_machine'].get(machine, {}).get('share', 0.0)
+        unreadable = machine_share > seuil_sans_workspace
+        repo = repo_for_lane(lane, repos)
         out = sum(int(r.get('out') or 0) for r in lane_rows)
-        into = sum(int(r.get('in') or 0) for r in lane_rows)
-        cache_read = sum(int(r.get('cache_read') or 0) for r in lane_rows)
         payg_out = sum(int(r.get('out') or 0) for r in lane_rows
                        if lane_table.plan_of(r.get('model_served') or '') == 'payg')
         requests = sum(1 for r in lane_rows if r.get('final') is True)
@@ -338,36 +443,61 @@ def compute(rows, items, declared, since, until, gap, seuil_out, sessions=None, 
         last_request = max((r['_time'] for r in lane_rows), default=None)
         pr = prs.get(lane, {'created': 0, 'merged': 0})
         entry = {'lane': lane, 'requests': requests, 'ledger_rows': len(lane_rows),
-                 'out': out, 'in': into, 'cache_read': cache_read, 'cache_create':
-                 sum(int(r.get('cache_create') or 0) for r in lane_rows),
+                 'out': out, 'in': sum(int(r.get('in') or 0) for r in lane_rows),
+                 'cache_read': sum(int(r.get('cache_read') or 0) for r in lane_rows),
+                 'cache_create': sum(int(r.get('cache_create') or 0) for r in lane_rows),
                  'payg_out': payg_out, 'cron_sessions': len(spans), 'fires': fires,
                  'doublon': [list(p) for p in pairs], 'pr_created': pr['created'],
                  'pr_merged': pr['merged'], 'declared': declared.get(lane),
+                 'repo': repo, 'unreadable_share_machine': machine_share,
                  'last_fire': iso(last_fire), 'last_request': iso(last_request)}
+        notes = []
         if pairs:
             verdict = 'doublon'
         elif pr['created'] + pr['merged'] > 0:
             verdict = 'produit'
         elif out > seuil_out:
             verdict = 'consomme sans produire'
+            if blind:
+                verdict = 'non concluant'
+                notes.append('consomme sans produire possible ; PR non lues')
+            elif repo is None and unattributed_prs['any']:
+                verdict = 'non concluant'
+                notes.append("consomme sans produire possible ; depot de la lane inconnu, "
+                             f"{unattributed_prs['any']} PR non attribuee(s) sur la fenetre")
+            else:
+                pending = unattributed_prs['by_repo'].get(repo, {}).get('any', 0)
+                if pending:
+                    verdict = 'non concluant'
+                    notes.append(f'consomme sans produire possible ; {pending} PR non '
+                                 f'attribuee(s) sur {repo}')
         elif len(lane_rows) == 0 and fires == 0:
-            verdict = 'arrete'
+            verdict = 'arrete' if not unreadable else 'non concluant'
+            if unreadable:
+                notes.append(f'arrete possible ; {machine_share} % des lignes de {machine} '
+                             'sans workspace')
         else:
             verdict = 'sous le seuil'
-        if lane.endswith(':(non attribue)'):
+        if is_bucket(lane):
             verdict = 'non attribue'
-        entry['verdict'] = verdict
-        notes = []
-        if verdict == 'doublon':
-            notes.append('sessions ' + ', '.join(a + ' & ' + b for a, b in entry['doublon']))
-        if verdict == 'arrete':
-            notes.append('0 ligne lue ; sidecar AUTONOMOUS possible (n\'ecrit rien)')
-        if verdict == 'non attribue':
             notes.append('workspace absent du journal')
+        if verdict == 'doublon':
+            declared_crons = len(entry['declared'].split(' + ')) if entry['declared'] else 0
+            entry['declared_crons'] = declared_crons
+            notes.insert(0, 'sessions ' + ', '.join(a + ' & ' + b for a, b in entry['doublon'])
+                         + f' ; crons declares : {declared_crons}')
+        if verdict == 'arrete':
+            notes.append("0 ligne lue ; sidecar AUTONOMOUS possible (n'ecrit rien)")
+        if verdict == 'sous le seuil' and unreadable:
+            notes.append(f'out sous-estime : {machine_share} % des lignes de {machine} '
+                         'sans workspace')
+        entry['verdict'] = verdict
         entry['notes'] = '; '.join(notes)
         entries[lane] = entry
     return {'entries': entries, 'unattributed_prs': unattributed_prs, 'pr_source': pr_source,
-            'seuil_out': seuil_out, 'gap_minutes': gap, 'window': {'since': iso(since), 'until': iso(until)}}
+            'seuil_out': seuil_out, 'gap_minutes': gap, 'seuil_sans_workspace': seuil_sans_workspace,
+            'sans_workspace': sans_workspace, 'session_map_size': len(sessions or {}),
+            'window': {'since': iso(since), 'until': iso(until)}}
 
 
 def rollup(entries):
@@ -379,25 +509,42 @@ def rollup(entries):
 
 
 def tok(value):
-    return f'{value / 1000:.0f}k' if value else '0'
+    """0, 499, 1.5k, 2000k: zero and a few hundred tokens never look alike."""
+    value = int(value or 0)
+    if value < 1000:
+        return str(value)
+    if value < 10000:
+        return f'{value / 1000:.1f}k'
+    return f'{value / 1000:.0f}k'
 
 
-def render(result, ledger_info, compact=False):
+def per_repo_text(unattributed):
+    parts = [f"{repo} {counts['created']}/{counts['merged']}"
+             for repo, counts in unattributed['by_repo'].items()]
+    return ', '.join(parts) if parts else 'aucune'
+
+
+def render(result, ledger_info, compact=False, seuil_note='', session_map=None):
     """Plain ASCII on purpose: a cp1252 hub console, a grep, a paste on #362."""
     entries = result['entries']
     window = result['window']
+    sans = result['sans_workspace']
     lines = []
     warn = ("ATTENTION PR non lues : les colonnes PR et les verdicts produit / consomme sans produire "
             "ne sont pas concluants.")
-    pr_blind = 'indisponible' in result['pr_source'] or 'illisible' in result['pr_source']
+    blind = pr_blind(result['pr_source'])
     if not compact:
         lines.append(f"Verdict par lane -- fenetre {window['since']} .. {window['until']} "
-                     f"(seuil out {result['seuil_out']}, gap {result['gap_minutes']} min)")
+                     f"(seuil out {seuil_note or result['seuil_out']} ; gap {result['gap_minutes']:g} min ; "
+                     f"arrete suspendu au-dela de {result['seuil_sans_workspace']:g} % de lignes sans workspace)")
         lines.append(f"journal : {ledger_info['lines']} lignes lues, {ledger_info['malformed']} illisibles, "
-                     f"{len(ledger_info['missing'])} fichier(s) absent(s) ; PR : {result['pr_source']}")
-        if pr_blind:
+                     f"{len(ledger_info['missing'])} fichier(s) absent(s) ; {sans['rows']} dans la fenetre, "
+                     f"{sans['unreadable']} sans workspace ({sans['share']} %) ; "
+                     f"carte des sessions : {session_map or 'absente'} ({result['session_map_size']} sessions) ; "
+                     f"PR : {result['pr_source']}")
+        if blind:
             lines.append(warn)
-    elif pr_blind:
+    elif blind:
         print(warn, file=sys.stderr)
     header = ('lane', 'verdict', 'PR c/m', 'out', 'PAYG out', 'req', 'tirs', 'sess', 'note')
     if compact:
@@ -412,19 +559,28 @@ def render(result, ledger_info, compact=False):
     widths = [max(len(str(row[i])) for row in table) for i in range(len(header))]
     for row in table:
         lines.append('  '.join(str(row[i]).ljust(widths[i]) for i in range(len(header))).rstrip())
-    if compact:
-        return '\n'.join(lines)
     unattributed = result['unattributed_prs']
+    if compact:
+        lines.append(f"lignes sans workspace : {sans['unreadable']} sur {sans['rows']} ({sans['share']} %) ; "
+                     f"PR non attribuees par depot (creees/fusionnees) : {per_repo_text(unattributed)}")
+        return '\n'.join(lines)
     for seat, counter in rollup(entries).items():
-        parts = ', '.join(f'{name}={counter[name]}' for name in VERDICTS if counter.get(name))
-        extra = f", non attribue={counter['non attribue']}" if counter.get('non attribue') else ''
-        lines.append(f"  {seat}: {parts}{extra}")
+        parts = ', '.join(f'{name}={counter[name]}' for name in VERDICTS + ('non attribue',)
+                          if counter.get(name))
+        lines.append(f"  {seat}: {parts}")
     lines.append(f"PR non attribuees sur la fenetre : {unattributed['created']} creee(s), "
-                 f"{unattributed['merged']} fusionnee(s) -- jamais comptees a une lane.")
+                 f"{unattributed['merged']} fusionnee(s) -- jamais comptees a une lane. "
+                 f"Par depot (creees/fusionnees) : {per_repo_text(unattributed)}.")
+    machines = ', '.join(f"{seat} {entry['share']} %" for seat, entry in sans['by_machine'].items()
+                         if entry['unreadable'])
+    lines.append(f"Lignes sans workspace par machine : {machines or 'aucune'} "
+                 '(un bucket non attribue n\'est pas une lane).')
     lines.append("Angles morts : un sidecar AUTONOMOUS n'ecrit aucune ligne (une lane peut lire arrete a tort) ; "
                  "une session qui enchaine ses tours masque ses tirs ; un tir sans requete est invisible ; "
                  "un cron de 3 h ou plus a besoin de plusieurs jours de journal ; "
-                 "l'attribution d'une PR ne lit que la ligne Grain: ou le trailer Lane: (perdu au squash).")
+                 "l'attribution d'une PR ne lit que la ligne Grain: ou le trailer Lane: (perdu au squash) ; "
+                 "un doublon nomme deux sessions qui tirent ensemble : a recouper avec le registre des crons "
+                 "avant de parler de split-brain.")
     return '\n'.join(lines)
 
 
@@ -439,9 +595,18 @@ def main(argv=None):
     parser.add_argument('--hours', type=float, default=24)
     parser.add_argument('--now')
     parser.add_argument('--gap', type=float, default=12)
-    parser.add_argument('--seuil-out', type=int, default=1000000)
-    parser.add_argument('--declared', type=Path)
-    parser.add_argument('--sessions', type=Path)
+    parser.add_argument('--seuil-out', type=int, default=None,
+                        help=f"seuil out PAR FENETRE ; defaut {SEUIL_OUT_PAR_24H} par 24 h, "
+                             "mis a l'echelle de --hours")
+    parser.add_argument('--seuil-sans-workspace', type=float, default=10,
+                        help="part (%%) de lignes sans workspace d'une machine au-dela de laquelle "
+                             "arrete n'est pas emis (defaut 10)")
+    parser.add_argument('--home', type=Path, default=DEFAULT_HOME,
+                        help='dossier .claudish : carte des sessions et crons declares (defaut ~/.claudish)')
+    parser.add_argument('--sessions', type=Path, default=None,
+                        help='carte des sessions (defaut <home>/lane-board/session-map.json)')
+    parser.add_argument('--declared', type=Path, default=None,
+                        help='crons declares (defaut <home>/cron-declared.json)')
     parser.add_argument('--repos', default=','.join(REPOS))
     parser.add_argument('--prs', type=Path)
     parser.add_argument('--json', type=Path)
@@ -449,22 +614,38 @@ def main(argv=None):
     until = timestamp(args.now) if args.now else dt.datetime.now(UTC)
     if until is None:
         parser.error('--now is not an ISO timestamp')
-    since = until - dt.timedelta(hours=args.hours)
+    hours = args.hours
+    since = until - dt.timedelta(hours=hours)
+    seuil, seuil_note = seuil_for_window(hours, args.seuil_out)
+    session_map = args.sessions or args.home / 'lane-board' / 'session-map.json'
+    if not session_map.exists():
+        if args.sessions:
+            print('carte des sessions illisible : ' + str(args.sessions)
+                  + ' -- lue comme absente.', file=sys.stderr)
+        session_map = None
+    declared_path = args.declared if args.declared and args.declared.exists() else None
+    if args.declared is None and (args.home / 'cron-declared.json').exists():
+        declared_path = args.home / 'cron-declared.json'
     paths = args.ledgers or ledger_files(args.ledger_dir or DEFAULT_LEDGER, since, until)
     rows, info = read_ledger(paths, since, until)
     if info['lines'] == 0:
         print('aucun journal lisible : ' + ', '.join(str(p) for p in paths) +
               ' -- rien n\'est mesure, pas de verdict.', file=sys.stderr)
         return 2
-    sessions = session_workspaces(args.sessions)
-    declared = declared_lanes(args.declared)
-    items, pr_source = collect_prs(
-        [r for r in args.repos.split(',') if r], since, until, args.prs)
-    result = compute(rows, items, declared, since, until, args.gap, args.seuil_out,
-                     sessions=sessions, pr_source=pr_source)
+    sessions = session_workspaces(session_map)
+    declared = declared_lanes(declared_path)
+    repos = [r for r in args.repos.split(',') if r]
+    items, pr_source = collect_prs(repos, since, until, args.prs)
+    result = compute(rows, items, declared, since, until, args.gap, seuil,
+                     sessions=sessions, pr_source=pr_source,
+                     seuil_sans_workspace=args.seuil_sans_workspace, repos=repos)
     result['ledger'] = info
+    result['seuil_note'] = seuil_note
+    result['session_map'] = str(session_map) if session_map else None
+    result['declared_source'] = str(declared_path) if declared_path else None
     result['rollup'] = rollup(result['entries'])
-    print(render(result, info, compact=args.compact))
+    print(render(result, info, compact=args.compact, seuil_note=seuil_note,
+                 session_map=result['session_map']))
     if args.json:
         Path(args.json).write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
     return 0
