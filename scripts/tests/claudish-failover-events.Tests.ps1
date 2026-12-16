@@ -1016,25 +1016,25 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
         (Get-ArgumentAfter $health[0] 'TimeoutSec') | Should -Be '$healthBound.TimeoutSec'
         # since, tail, slice, depth, whole, reach, forward, cross, health,
         # inspect — one bound per call site (#1701: ONE forward read replaces
-        # the separate after/before probes).
-        # #1763 adds two derivations: the fitted band-search slice read and its
-        # depth probe ($fitSliceBound, $fitDepthBound).
-        @(Get-CollectorCommands 'Get-CollectorCallBound').Count | Should -Be 13
+        # the separate after/before probes; #1763 adds two derivations: the
+        # fitted band-search slice read and its depth probe ($fitSliceBound,
+        # $fitDepthBound); review 16/12, B1: the reach-fit probe has its own).
+        @(Get-CollectorCommands 'Get-CollectorCallBound').Count | Should -Be 14
         # #1454 + #1701: the depth probes (one per rung, one for the whole
-        # retained log, one per reach rung) are bounded the same way — a
-        # wedged docker CLI is killed at a bound derived from what is left,
-        # never read as an answer. (#1701 review: the cross-read of the
-        # bracket replaced the fourth probe, so it is a bounded read above,
-        # in $crossBound. #1763 adds the fitted band-search depth probe.)
+        # retained log, one per reach rung, one per reach-fit probe, one for
+        # the fitted band-search) are bounded the same way — a wedged docker
+        # CLI is killed at a bound derived from what is left, never read as
+        # an answer. (#1701 review: the cross-read of the bracket replaced
+        # the fourth probe, so it is a bounded read above, in $crossBound.)
         $probes = @(Get-CollectorCommands 'Get-DockerTailOldestLine')
-        $probes.Count | Should -Be 4
+        $probes.Count | Should -Be 5
         $probeBounds = @()
         foreach ($probe in $probes) {
             $arg = Get-ArgumentAfter $probe 'TimeoutSec'
-            $arg | Should -Match '^\$(depth|whole|reach|fitDepth)Bound\.TimeoutSec$'
+            $arg | Should -Match '^\$(depth|whole|reach|fitDepth|reachFit)Bound\.TimeoutSec$'
             $probeBounds += $arg
         }
-        @($probeBounds | Sort-Object -Unique).Count | Should -Be 4
+        @($probeBounds | Sort-Object -Unique).Count | Should -Be 5
     }
 
     It '#1617: the state is read as UTF-8 BY NAME at its two sites - the collector and the drain each read what the collector writes (red if -Encoding UTF8 goes)' {
@@ -1318,6 +1318,17 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
             #                    neither file prints NOTHING and exits 0 - the
             #                    silent answer of a `local` driver above its tail
             #                    ceiling
+            #   depth_island.txt   present = the tail path answers from a
+            #                    SMALLER set above a ceiling (review 16/12,
+            #                    blocking B1). The file holds "<L> <C>": a
+            #                    depth ABOVE L and up to C answers
+            #                    depth_island_out.txt (the live file plus the
+            #                    after-hole region), a depth above C answers
+            #                    depth_island_above_out.txt when that file
+            #                    exists (the live file ONLY), a depth up to L
+            #                    falls through to the files above. The cross-read
+            #                    of a depth inside that band answers
+            #                    cross_island_out.txt when that file exists
             #   whole_out.txt / whole_err.txt / whole_hang.flag
             #                    the whole retained log `logs <c> --timestamps`
             #   (#1701) cross_argv.txt / cross_out.txt / cross_silent.flag
@@ -1394,6 +1405,18 @@ set /p SE=<"%FE_SHIM_DIR%\slice_exit.txt"
 exit /b %SE%
 :depth
 if exist "%FE_SHIM_DIR%\fit.flag" goto :fitdepth
+:: #1701 B1: a tail path that answers from a smaller set above a ceiling.
+if not exist "%FE_SHIM_DIR%\depth_island.txt" goto :depthfiles
+set /p DI=<"%FE_SHIM_DIR%\depth_island.txt"
+for /f "tokens=1,2" %%A in ("%DI%") do set "DIL=%%A" & set "DIC=%%B"
+if %4 LEQ %DIL% goto :depthfiles
+if %4 GTR %DIC% goto :depthabove
+if exist "%FE_SHIM_DIR%\depth_island_out.txt" type "%FE_SHIM_DIR%\depth_island_out.txt"
+exit /b 0
+:depthabove
+if exist "%FE_SHIM_DIR%\depth_island_above_out.txt" type "%FE_SHIM_DIR%\depth_island_above_out.txt"
+exit /b 0
+:depthfiles
 set "DF=%FE_SHIM_DIR%\depth_out.txt"
 if exist "%FE_SHIM_DIR%\depth_%4_out.txt" set "DF=%FE_SHIM_DIR%\depth_%4_out.txt"
 if exist "%FE_SHIM_DIR%\depth_hang.flag" ping -n 9 127.0.0.1 >nul 2>&1
@@ -1472,6 +1495,14 @@ exit /b 0
 :cross
 if exist "%FE_SHIM_DIR%\cross_argv.txt" >>"%FE_SHIM_DIR%\cross_argv.txt" echo %*
 if exist "%FE_SHIM_DIR%\cross_silent.flag" exit /b 0
+if not exist "%FE_SHIM_DIR%\depth_island.txt" goto :crossplain
+set /p DI=<"%FE_SHIM_DIR%\depth_island.txt"
+for /f "tokens=1,2" %%A in ("%DI%") do set "DIL=%%A" & set "DIC=%%B"
+if %4 LEQ %DIL% goto :crossplain
+if %4 GTR %DIC% goto :crossplain
+if exist "%FE_SHIM_DIR%\cross_island_out.txt" type "%FE_SHIM_DIR%\cross_island_out.txt"
+exit /b 0
+:crossplain
 if exist "%FE_SHIM_DIR%\cross_%4_out.txt" goto :crossdepth
 if exist "%FE_SHIM_DIR%\cross_out.txt" goto :crossfile
 if exist "%FE_SHIM_DIR%\since_out.txt" goto :crossdefault
@@ -1565,7 +1596,7 @@ exit /b 0
                 return [PSCustomObject]@{ Since = $since; StateText = $state }
             }
 
-            function Start-FeCollector([string]$Tag, [int]$BudgetSec = 0, [string]$HealthUrl = 'http://127.0.0.1:1/health', [int]$DockerTimeoutSec = 0, [int]$IoPriority = -99, [int]$StateMaxBytes = 0, [string]$TailDepths = '') {
+            function Start-FeCollector([string]$Tag, [int]$BudgetSec = 0, [string]$HealthUrl = 'http://127.0.0.1:1/health', [int]$DockerTimeoutSec = 0, [int]$IoPriority = -99, [int]$StateMaxBytes = 0, [string]$TailDepths = '', [int]$ReachFitMaxProbes = -99) {
                 $out = Join-Path $script:FeScratch ('fe-{0}.out.log' -f $Tag)
                 $err = Join-Path $script:FeScratch ('fe-{0}.err.log' -f $Tag)
                 [void]$script:FeLaunched.Add($out)
@@ -1584,7 +1615,31 @@ exit /b 0
                 if ($IoPriority -ne -99) { $a += @('-IoPriority', "$IoPriority") }
                 if ($StateMaxBytes -gt 0) { $a += @('-StateMaxBytes', "$StateMaxBytes") }
                 if ($TailDepths -ne '') { $a += @('-TailDepths', $TailDepths) }
+                # #1701 B1: -99 = "not passed" (0 = the search is off).
+                if ($ReachFitMaxProbes -ne -99) { $a += @('-ReachFitMaxProbes', "$ReachFitMaxProbes") }
                 $argLine = (@($a | ForEach-Object { '"' + $_ + '"' })) -join ' '
+                $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -WindowStyle Hidden `
+                    -WorkingDirectory $script:ScriptsRoot -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
+                $null = $p.Handle
+                return [PSCustomObject]@{ Process = $p; Out = $out; Err = $err; Clock = [System.Diagnostics.Stopwatch]::StartNew() }
+            }
+
+            function Start-FeCollectorCommand([string]$Tag, [switch]$EmptyTailDepths) {
+                # #1701 review N1 (16/12): an EMPTY -TailDepths cannot be bound
+                # through -File. Measured under 5.1 and under pwsh 7:
+                # `-TailDepths ""` is a binding error ("" is no Int32) and a
+                # bare `-TailDepths` lacks its argument. Only a -Command call
+                # binds it (`-TailDepths @()`, Count 0 on both). The drain
+                # launches the collector with -File, so this is the one shape
+                # that reaches the collector's empty-ladder guard.
+                $out = Join-Path $script:FeScratch ('fe-{0}.out.log' -f $Tag)
+                $err = Join-Path $script:FeScratch ('fe-{0}.err.log' -f $Tag)
+                [void]$script:FeLaunched.Add($out)
+                [void]$script:FeLaunched.Add($err)
+                $tailArg = ''
+                if ($EmptyTailDepths) { $tailArg = ' -TailDepths @()' }
+                $command = "& '" + $script:CollectorPath + "' -Container claudish-proxy -ClaudishHome '" + $script:FeHome + "' -HealthUrl 'http://127.0.0.1:1/health'" + $tailArg
+                $argLine = '-NoProfile -ExecutionPolicy Bypass -Command "' + $command + '"'
                 $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -WindowStyle Hidden `
                     -WorkingDirectory $script:ScriptsRoot -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
                 $null = $p.Handle
@@ -3302,6 +3357,11 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
             Write-FeShimLines 'depth_100_out.txt' @((Get-FeStamp ($until.AddHours(6))) + ' [Request] pre')
             Write-FeShimLines 'depth_10000_out.txt' @((Get-FeStamp ($until.AddHours(5))) + ' [Request] pre')
             Write-FeShimLines 'depth_100000000_out.txt' @((Get-FeStamp $reach) + ' [Request] pre')
+            # Every depth BETWEEN the rungs answers the reach's own line: a
+            # NESTED tail (#1701 B1 - the reach fit probes those depths before
+            # rule 7 may close; a depth answering nothing there is not
+            # measured, see the (B1) pins).
+            Write-FeShimLines 'depth_out.txt' @((Get-FeStamp $reach) + ' [Request] pre')
             Write-FeShimLines 'whole_out.txt' @((Get-FeStamp ($since.AddHours(-1))) + ' [Request] oldest')
             Write-FeShimLines 'after_out.txt' @(
                 ((Get-FeStamp ($since.AddMinutes(-30))) + ' [Request] before'),
@@ -3345,6 +3405,8 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
             Write-FeShimLines 'depth_100_out.txt' @((Get-FeStamp ($until.AddHours(6))) + ' [Request] pre')
             Write-FeShimLines 'depth_10000_out.txt' @((Get-FeStamp ($until.AddHours(5))) + ' [Request] pre')
             Write-FeShimLines 'depth_100000000_out.txt' @((Get-FeStamp $reach) + ' [Request] pre')
+            # a NESTED tail: every depth between the rungs answers the reach's line
+            Write-FeShimLines 'depth_out.txt' @((Get-FeStamp $reach) + ' [Request] pre')
             Write-FeShimLines 'whole_out.txt' @((Get-FeStamp ($since.AddHours(-1))) + ' [Request] oldest')
             # the log's line before the slice is THREE hours older than
             # --since: a read one hour wide cannot hold it
@@ -3749,6 +3811,469 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
             (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $until.ToString($fmt, $inv))
         }
 
+
+        It '#1701 (B1) NAMED SHAPE "the ai-01 two-file log, empty window": the ladder takes the live file first line for the reach while a shallower depth reaches the after-hole region => the reach is re-measured between the two answering rungs, the cross-read holds the hidden line, doors-disagree, watermark held' {
+            # Review 16/12, blocking B1. Measured ai-01: `--tail K` answers
+            # the live file plus the after-hole region up to K about 370000,
+            # and the live file ONLY above it (76862 lines). Rungs 100 and
+            # 10000 sit inside the live file; rung 100000000 answers the live
+            # file alone. Its first line is OLDER than rung 10000's, so the
+            # ladder's degeneracy test names nothing, every -ReachDepths
+            # entry lies at or below the top rung, and the reach took the
+            # live file's first line - which is also the forward read's
+            # after-line Y. Rule 7 then closed the window as a silence while
+            # the after-hole region's [Failover] line lay inside it.
+            # The search asks between rung 10000 and rung 100000000: every
+            # midpoint above the ceiling answers the reach's own line, the
+            # ninth (205292) answers OLDER - the top rung answers from a
+            # smaller set - and its double (410584) is back to the live file:
+            # rejected, the reach stays at 205292.
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+            $fmt = 'yyyy-MM-ddTHH:mm:ss.fffZ'
+            $now = Initialize-FeBacklogFixture -BacklogMinutes (20 * 24 * 60) -SliceLines @()
+            $sinceText = $now.AddMinutes(-1 * 20 * 24 * 60).ToString($fmt, $inv)
+            $since = [datetime]::Parse($sinceText, $inv, $styles)
+            $until = $since.AddMinutes(30)
+            $live = $until.AddHours(3)
+            $x = $since.AddMinutes(-30)
+            $old = $since.AddHours(-2)
+            $hole = $until.AddMinutes(10)
+            Write-FeShimLines 'depth_100_out.txt' @((Get-FeStamp ($until.AddHours(6))) + ' [Request] live')
+            Write-FeShimLines 'depth_10000_out.txt' @((Get-FeStamp ($until.AddHours(5))) + ' [Request] live')
+            Write-FeShimLines 'depth_100000000_out.txt' @((Get-FeStamp $live) + ' [Request] live-first')
+            Write-FeShimLines 'depth_island.txt' @('76862 370000')
+            Write-FeShimLines 'depth_island_out.txt' @((Get-FeStamp $old) + ' [Request] after-hole')
+            Write-FeShimLines 'depth_island_above_out.txt' @((Get-FeStamp $live) + ' [Request] live-first')
+            Write-FeShimLines 'whole_out.txt' @((Get-FeStamp ($since.AddHours(-24))) + ' [Request] oldest')
+            Write-FeShimLines 'after_out.txt' @(
+                ((Get-FeStamp $x) + ' [Request] before'),
+                ((Get-FeStamp $live) + ' [Request] after')
+            )
+            Write-FeShimLines 'cross_island_out.txt' @((Get-FeStamp $hole) + ' [Failover] configured=4 auto=on')
+            foreach ($rec in @('after_argv.txt', 'before_argv.txt', 'cross_argv.txt')) {
+                [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir $rec), '')
+            }
+            $run = Start-FeCollector -Tag '1701-b1-two-files'
+            $run.Process.WaitForExit(90000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 1
+            $out = Read-FeShared $run.Out
+            $out | Should -Match 'step docker-logs-tail-regress t=\d+\.\ds timeout=\d+s depth=50005000 phase=bisect probe=1/40 band=10000..100000000'
+            $out | Should -Match ('step docker-logs-tail-regress t=\d+\.\ds timeout=\d+s depth=205292 phase=bisect probe=9/40 band=10000..100000000 oldest={0}' -f [regex]::Escape((Get-FeStamp $old)))
+            $out | Should -Match ('step docker-logs-tail-regress t=\d+\.\ds timeout=\d+s depth=410584 phase=climb probe=10/40 band=10000..100000000 oldest={0}' -f [regex]::Escape((Get-FeStamp $live)))
+            $out | Should -Match 'step docker-logs-tail-regress t=\d+\.\ds result=island reach=205292 probes=10'
+            ([regex]::Matches($out, 'step docker-logs-tail-regress t=\d+\.\ds timeout')).Count | Should -Be 10
+            # every -ReachDepths entry lies at or below the ladder's top rung: that walk is still not asked
+            $out | Should -Not -Match 'step docker-logs-tail-reach'
+            $out | Should -Match ('step docker-logs-tail-cross t=\d+\.\ds timeout=\d+s depth=205292 since={0} until={1}' -f [regex]::Escape((Get-FeStamp $x)), [regex]::Escape((Get-FeStamp $live)))
+            $out | Should -Match 'coherence=doors-disagree'
+            $out | Should -Match 'holds 1 line\(s\) the forward read lacks'
+            $out | Should -Not -Match '\[failover-events\] ok '
+            $out | Should -Match ('doors: coherence=doors-disagree door1-stop={0} door2-reach-start={1} door2-depth=205292 degenerate=100000000,410584 cross-lines=1 span-depth=0 closure= ' -f [regex]::Escape((Get-FeStamp $x)), [regex]::Escape((Get-FeStamp $old)))
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $false
+            $st.Last.Coherence | Should -Be 'doors-disagree'
+            $st.Last.Closure | Should -Be ''
+            $st.Last.WatermarkReason | Should -Be 'held-doors-disagree'
+            $st.Last.Door1StopUtc | Should -Be (Get-FeStamp $x)
+            $st.Last.Door2StartUtc | Should -Be (Get-FeStamp $old)
+            $st.Last.Door2Depth | Should -Be 205292
+            $st.Last.ReachRejectedDepth | Should -Be 100000000
+            (@($st.Last.DegenerateDepths) -join ',') | Should -Be '100000000,410584'
+            $st.Last.ReachFitProbes | Should -Be 10
+            $st.Last.ReachFitStop | Should -Be 'island'
+            $st.Last.CrossReadLines | Should -Be 1
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $sinceText)
+            (Test-Path -LiteralPath (Join-Path $script:FeHome 'failover-events.log')) | Should -Be $false
+            # the cross-read ran ONCE, at the re-measured reach
+            $crossArgv = @((Read-FeShared (Join-Path $script:FeShimDir 'cross_argv.txt')) -split "`r?`n" | Where-Object { $_ })
+            $crossArgv.Count | Should -Be 1
+            $crossArgv[0] | Should -Be ('logs claudish-proxy --tail 205292 --until {0} --since {1} --timestamps' -f (Get-FeStamp $live), (Get-FeStamp $x))
+        }
+
+        It '#1701 (B1) the same two-file log behind a window the time filter serves a PREFIX of: 2 lines seen, none a [Failover] line, the hidden one in the after-hole region => doors-disagree, watermark held' {
+            # Review 16/12, blocking B1, second measured shape: ai-01 P5.
+            # The window read holds two lines from before the hole, no rung's
+            # slice read holds them (their newest-K sets start after the
+            # window), the whole-log probe does not make the top rung span,
+            # and the same search re-measures the reach.
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+            $fmt = 'yyyy-MM-ddTHH:mm:ss.fffZ'
+            $now = Initialize-FeBacklogFixture -BacklogMinutes (20 * 24 * 60) -SliceLines @()
+            $sinceText = $now.AddMinutes(-1 * 20 * 24 * 60).ToString($fmt, $inv)
+            $since = [datetime]::Parse($sinceText, $inv, $styles)
+            $until = $since.AddMinutes(30)
+            $live = $until.AddHours(3)
+            $x = $since.AddMinutes(-30)
+            $old = $since.AddHours(-2)
+            $hole = $until.AddMinutes(10)
+            Write-FeShimLines 'since_out.txt' @(
+                ((Get-FeStamp ($since.AddMinutes(5))) + ' [Request] pid=1 reqN=3 model=x'),
+                ((Get-FeStamp ($since.AddMinutes(7))) + ' [Request] pid=1 reqN=4 model=x')
+            )
+            # every rung's slice read holds nothing: their sets start after the window
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'slice_out.txt'), '')
+            Write-FeShimLines 'depth_100_out.txt' @((Get-FeStamp ($until.AddHours(6))) + ' [Request] live')
+            Write-FeShimLines 'depth_10000_out.txt' @((Get-FeStamp ($until.AddHours(5))) + ' [Request] live')
+            Write-FeShimLines 'depth_100000000_out.txt' @((Get-FeStamp $live) + ' [Request] live-first')
+            Write-FeShimLines 'depth_island.txt' @('76862 370000')
+            Write-FeShimLines 'depth_island_out.txt' @((Get-FeStamp $old) + ' [Request] after-hole')
+            Write-FeShimLines 'depth_island_above_out.txt' @((Get-FeStamp $live) + ' [Request] live-first')
+            Write-FeShimLines 'whole_out.txt' @((Get-FeStamp ($since.AddHours(-24))) + ' [Request] oldest')
+            # the forward read serves the window's two lines as a PREFIX (it
+            # holds them line for line - the window read is not short) and
+            # then its next line at-or-after --until: the reach's own line.
+            Write-FeShimLines 'after_out.txt' @(
+                ((Get-FeStamp $x) + ' [Request] before'),
+                ((Get-FeStamp ($since.AddMinutes(5))) + ' [Request] pid=1 reqN=3 model=x'),
+                ((Get-FeStamp ($since.AddMinutes(7))) + ' [Request] pid=1 reqN=4 model=x'),
+                ((Get-FeStamp $live) + ' [Request] after')
+            )
+            Write-FeShimLines 'cross_island_out.txt' @((Get-FeStamp $hole) + ' [Failover] configured=4 auto=on')
+            foreach ($rec in @('after_argv.txt', 'before_argv.txt', 'cross_argv.txt')) {
+                [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir $rec), '')
+            }
+            $run = Start-FeCollector -Tag '1701-b1-two-files-prefix'
+            $run.Process.WaitForExit(90000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 1
+            $out = Read-FeShared $run.Out
+            $out | Should -Match 'step docker-logs-tail-regress t=\d+\.\ds result=island reach=205292 probes=10'
+            $out | Should -Match ('step docker-logs-tail-cross t=\d+\.\ds timeout=\d+s depth=205292 since=')
+            $out | Should -Match 'coherence=doors-disagree'
+            $out | Should -Not -Match '\[failover-events\] ok '
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $false
+            $st.Last.Coherence | Should -Be 'doors-disagree'
+            $st.Last.Closure | Should -Be ''
+            $st.Last.LinesSeen | Should -Be 2
+            $st.Last.FailoverLines | Should -Be 0
+            $st.Last.WatermarkReason | Should -Be 'held-doors-disagree'
+            $st.Last.Door2Depth | Should -Be 205292
+            $st.Last.ReachFitStop | Should -Be 'island'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $sinceText)
+            (Test-Path -LiteralPath (Join-Path $script:FeHome 'failover-events.log')) | Should -Be $false
+        }
+
+        It '#1701 (B1) NAMED MUTANT "the search is not asked" (-ReachFitMaxProbes 0): the same two-file log closes by the forward read again - the closure B1 forbids, on demand only' {
+            # The kill switch gives back the pre-B1 behaviour: no probe, the
+            # reach is the top rung's word, rule 7 closes, the watermark moves
+            # over the after-hole region. Pinned so that the switch is a
+            # measured choice, never a silent default.
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+            $fmt = 'yyyy-MM-ddTHH:mm:ss.fffZ'
+            $now = Initialize-FeBacklogFixture -BacklogMinutes (20 * 24 * 60) -SliceLines @()
+            $sinceText = $now.AddMinutes(-1 * 20 * 24 * 60).ToString($fmt, $inv)
+            $since = [datetime]::Parse($sinceText, $inv, $styles)
+            $until = $since.AddMinutes(30)
+            $live = $until.AddHours(3)
+            $x = $since.AddMinutes(-30)
+            $old = $since.AddHours(-2)
+            Write-FeShimLines 'depth_100_out.txt' @((Get-FeStamp ($until.AddHours(6))) + ' [Request] live')
+            Write-FeShimLines 'depth_10000_out.txt' @((Get-FeStamp ($until.AddHours(5))) + ' [Request] live')
+            Write-FeShimLines 'depth_100000000_out.txt' @((Get-FeStamp $live) + ' [Request] live-first')
+            Write-FeShimLines 'depth_island.txt' @('76862 370000')
+            Write-FeShimLines 'depth_island_out.txt' @((Get-FeStamp $old) + ' [Request] after-hole')
+            Write-FeShimLines 'depth_island_above_out.txt' @((Get-FeStamp $live) + ' [Request] live-first')
+            Write-FeShimLines 'whole_out.txt' @((Get-FeStamp ($since.AddHours(-24))) + ' [Request] oldest')
+            Write-FeShimLines 'after_out.txt' @(
+                ((Get-FeStamp $x) + ' [Request] before'),
+                ((Get-FeStamp $live) + ' [Request] after')
+            )
+            Write-FeShimLines 'cross_island_out.txt' @((Get-FeStamp ($until.AddMinutes(10))) + ' [Failover] configured=4 auto=on')
+            foreach ($rec in @('after_argv.txt', 'before_argv.txt', 'cross_argv.txt')) {
+                [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir $rec), '')
+            }
+            $run = Start-FeCollector -Tag '1701-b1-off' -ReachFitMaxProbes 0
+            $run.Process.WaitForExit(90000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            $out | Should -Not -Match 'step docker-logs-tail-regress'
+            $out | Should -Match '\[failover-events\] ok '
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $true
+            $st.Last.Coherence | Should -Be 'coherent-silent'
+            $st.Last.Closure | Should -Be 'closed-by-forward-read'
+            $st.Last.Door2StartUtc | Should -Be (Get-FeStamp $live)
+            $st.Last.Door2Depth | Should -Be 100000000
+            $st.Last.ReachFitProbes | Should -Be 0
+            $st.Last.ReachFitStop | Should -Be ''
+            @($st.Last.DegenerateDepths).Count | Should -Be 0
+            $st.WatermarkReason | Should -Be 'window-start'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $until.ToString($fmt, $inv))
+        }
+
+        It '#1701 (B1) CONTROL "no shallower depth reaches further back": the search converges on the live file size, its confirm probes answer the reach own line, and the closure rule 7 makes stands - closed-by-forward-read, nothing degenerate' {
+            # The counter-proof of the two pins above: the same ladder answers,
+            # but above the live file (76862 lines) every depth answers the
+            # reach's own line - the log keeps nothing the top rung lacks.
+            # 26 bisection probes narrow 10000..100000000 to 76862..76863, 5
+            # confirm probes look 1, 2, 4, 8 and 16 above it: all answer the
+            # reach's own line. No truncation: the reach is NOT moved, the
+            # closure and the watermark are those of the pin "(ii) an empty
+            # window closed by ONE forward read".
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+            $fmt = 'yyyy-MM-ddTHH:mm:ss.fffZ'
+            $now = Initialize-FeBacklogFixture -BacklogMinutes (20 * 24 * 60) -SliceLines @()
+            $sinceText = $now.AddMinutes(-1 * 20 * 24 * 60).ToString($fmt, $inv)
+            $since = [datetime]::Parse($sinceText, $inv, $styles)
+            $until = $since.AddMinutes(30)
+            $live = $until.AddHours(3)
+            $x = $since.AddMinutes(-30)
+            $inside = $until.AddHours(5)
+            Write-FeShimLines 'depth_out.txt' @((Get-FeStamp $inside) + ' [Request] live')
+            Write-FeShimLines 'depth_100000000_out.txt' @((Get-FeStamp $live) + ' [Request] live-first')
+            Write-FeShimLines 'depth_island.txt' @('76862 76862')
+            Write-FeShimLines 'depth_island_above_out.txt' @((Get-FeStamp $live) + ' [Request] live-first')
+            Write-FeShimLines 'whole_out.txt' @((Get-FeStamp ($since.AddHours(-24))) + ' [Request] oldest')
+            Write-FeShimLines 'after_out.txt' @(
+                ((Get-FeStamp $x) + ' [Request] before'),
+                ((Get-FeStamp $live) + ' [Request] after')
+            )
+            foreach ($rec in @('after_argv.txt', 'before_argv.txt', 'cross_argv.txt')) {
+                [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir $rec), '')
+            }
+            $run = Start-FeCollector -Tag '1701-b1-control'
+            $run.Process.WaitForExit(90000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            $out | Should -Match 'step docker-logs-tail-regress t=\d+\.\ds timeout=\d+s depth=76863 phase=bisect probe=26/40 band=10000..100000000'
+            $out | Should -Match 'step docker-logs-tail-regress t=\d+\.\ds timeout=\d+s depth=76879 phase=confirm probe=27/40 band=10000..100000000'
+            $out | Should -Match 'step docker-logs-tail-regress t=\d+\.\ds timeout=\d+s depth=76864 phase=confirm probe=31/40 band=10000..100000000'
+            $out | Should -Match 'step docker-logs-tail-regress t=\d+\.\ds result=no-island reach=0 probes=31'
+            ([regex]::Matches($out, 'step docker-logs-tail-regress t=\d+\.\ds timeout')).Count | Should -Be 31
+            $out | Should -Not -Match 'phase=climb'
+            $out | Should -Not -Match 'step docker-logs-tail-cross'
+            $out | Should -Match '\[failover-events\] ok '
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $true
+            $st.Last.Coherence | Should -Be 'coherent-silent'
+            $st.Last.Closure | Should -Be 'closed-by-forward-read'
+            $st.Last.Door2StartUtc | Should -Be (Get-FeStamp $live)
+            $st.Last.Door2Depth | Should -Be 100000000
+            $st.Last.ReachRejectedDepth | Should -Be 0
+            @($st.Last.DegenerateDepths).Count | Should -Be 0
+            $st.Last.ReachFitProbes | Should -Be 31
+            $st.Last.ReachFitStop | Should -Be 'no-island'
+            $st.Last.CrossReadLines | Should -Be 0
+            $st.WatermarkReason | Should -Be 'window-start'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $until.ToString($fmt, $inv))
+        }
+
+        It '#1701 (B1) NAMED SHAPE "a fit probe answers NOTHING between two answering depths": the tail path answered LESS as the depth grew, the search has no verdict => NOT MEASURED, rule 7 does not close, watermark held' {
+            # A depth that answers nothing while a shallower and a deeper one
+            # both answer is not "no island": the newest-K sets are not nested
+            # there (criterion iii), so the word of the deepest rung cannot
+            # close the window. Measured shape of a silent answer: ai-01,
+            # 10/12, `docker logs --tail 500000` -> 0 lines, exit 0 (#1641).
+            # Every rung but the top answers the SAME newer line, the top rung
+            # the reach's line (every -ReachDepths entry lies at or below the
+            # top rung: that walk is not asked); the first probe of the band
+            # lies silent.
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+            $fmt = 'yyyy-MM-ddTHH:mm:ss.fffZ'
+            $now = Initialize-FeBacklogFixture -BacklogMinutes (20 * 24 * 60) -SliceLines @()
+            $sinceText = $now.AddMinutes(-1 * 20 * 24 * 60).ToString($fmt, $inv)
+            $since = [datetime]::Parse($sinceText, $inv, $styles)
+            $until = $since.AddMinutes(30)
+            $live = $until.AddHours(3)
+            $x = $since.AddMinutes(-30)
+            $inside = $until.AddHours(5)
+            Write-FeShimLines 'depth_out.txt' @((Get-FeStamp $inside) + ' [Request] live')
+            Write-FeShimLines 'depth_100000000_out.txt' @((Get-FeStamp $live) + ' [Request] live-first')
+            # An EMPTY file: that depth answers nothing and exits 0. (The
+            # helper REMOVES the file on an empty list, which would make the
+            # depth fall back to depth_out.txt and answer.)
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'depth_50005000_out.txt'), '')
+            Write-FeShimLines 'whole_out.txt' @((Get-FeStamp ($since.AddHours(-24))) + ' [Request] oldest')
+            Write-FeShimLines 'after_out.txt' @(
+                ((Get-FeStamp $x) + ' [Request] before'),
+                ((Get-FeStamp $live) + ' [Request] after')
+            )
+            foreach ($rec in @('after_argv.txt', 'before_argv.txt', 'cross_argv.txt')) {
+                [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir $rec), '')
+            }
+            $run = Start-FeCollector -Tag '1701-b1-silent-probe'
+            $run.Process.WaitForExit(90000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 1
+            $out = Read-FeShared $run.Out
+            $out | Should -Match 'step docker-logs-tail-regress t=\d+\.\ds timeout=\d+s depth=50005000 phase=bisect probe=1/40 band=10000..100000000 oldest= why=no stamped line in the answer \(docker exit 0\)'
+            $out | Should -Match 'step docker-logs-tail-regress t=\d+\.\ds result=refused reach=0 probes=1'
+            ([regex]::Matches($out, 'step docker-logs-tail-regress t=\d+\.\ds timeout')).Count | Should -Be 1
+            $out | Should -Not -Match 'step docker-logs-tail-cross'
+            $out | Should -Not -Match '\[failover-events\] ok '
+            $out | Should -Match 'NOT MEASURED'
+            $out | Should -Match 'coherence=untested'
+            $out | Should -Match 'the reach fit stopped refused at depth 50005000 without a verdict'
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $false
+            $st.Last.Coherence | Should -Be 'untested'
+            $st.Last.Closure | Should -Be ''
+            $st.Last.ReachFitProbes | Should -Be 1
+            $st.Last.ReachFitStop | Should -Be 'refused'
+            $st.Last.CoherenceReason | Should -Match 'the reach fit stopped refused at depth 50005000 without a verdict \(no stamped line in the answer \(docker exit 0\)\)'
+            $st.WatermarkReason | Should -Be 'held-not-measured'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $sinceText)
+            (Test-Path -LiteralPath (Join-Path $script:FeHome 'failover-events.log')) | Should -Be $false
+        }
+
+        It '#1701 (B1) the same probe KILLED at its bound: a wedged CLI is not "no island" either => NOT MEASURED, watermark held' {
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+            $fmt = 'yyyy-MM-ddTHH:mm:ss.fffZ'
+            $now = Initialize-FeBacklogFixture -BacklogMinutes (20 * 24 * 60) -SliceLines @()
+            $sinceText = $now.AddMinutes(-1 * 20 * 24 * 60).ToString($fmt, $inv)
+            $since = [datetime]::Parse($sinceText, $inv, $styles)
+            $until = $since.AddMinutes(30)
+            $live = $until.AddHours(3)
+            $x = $since.AddMinutes(-30)
+            $inside = $until.AddHours(5)
+            Write-FeShimLines 'depth_out.txt' @((Get-FeStamp $inside) + ' [Request] live')
+            Write-FeShimLines 'depth_100000000_out.txt' @((Get-FeStamp $live) + ' [Request] live-first')
+            Write-FeShimLines 'depth_50005000_hang.flag' @('x')
+            Write-FeShimLines 'whole_out.txt' @((Get-FeStamp ($since.AddHours(-24))) + ' [Request] oldest')
+            Write-FeShimLines 'after_out.txt' @(
+                ((Get-FeStamp $x) + ' [Request] before'),
+                ((Get-FeStamp $live) + ' [Request] after')
+            )
+            foreach ($rec in @('after_argv.txt', 'before_argv.txt', 'cross_argv.txt')) {
+                [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir $rec), '')
+            }
+            $run = Start-FeCollector -Tag '1701-b1-killed-probe' -DockerTimeoutSec 2
+            $run.Process.WaitForExit(90000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 1
+            $out = Read-FeShared $run.Out
+            $out | Should -Match 'step docker-logs-tail-regress t=\d+\.\ds timeout=2s depth=50005000 phase=bisect probe=1/40 band=10000..100000000 oldest= why=no stamped line before the 2s bound'
+            $out | Should -Match 'step docker-logs-tail-regress t=\d+\.\ds result=refused reach=0 probes=1'
+            $out | Should -Not -Match 'step docker-logs-tail-cross'
+            $out | Should -Not -Match '\[failover-events\] ok '
+            $out | Should -Match 'NOT MEASURED'
+            $out | Should -Match 'coherence=untested'
+            $st = Read-FeState
+            $st.Last.Coherence | Should -Be 'untested'
+            $st.Last.Closure | Should -Be ''
+            $st.Last.ReachFitProbes | Should -Be 1
+            $st.Last.ReachFitStop | Should -Be 'refused'
+            $st.WatermarkReason | Should -Be 'held-not-measured'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $sinceText)
+        }
+
+        It '#1701 (B1) the probe cap coming BEFORE a verdict: cap => NOT MEASURED, watermark held (an operator who lowers -ReachFitMaxProbes below what the band needs buys no closure)' {
+            # The CONTROL log (every depth answers the reach's line) under a
+            # cap of 3: three SAME answers, no verdict, no island.
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+            $fmt = 'yyyy-MM-ddTHH:mm:ss.fffZ'
+            $now = Initialize-FeBacklogFixture -BacklogMinutes (20 * 24 * 60) -SliceLines @()
+            $sinceText = $now.AddMinutes(-1 * 20 * 24 * 60).ToString($fmt, $inv)
+            $since = [datetime]::Parse($sinceText, $inv, $styles)
+            $until = $since.AddMinutes(30)
+            $live = $until.AddHours(3)
+            $x = $since.AddMinutes(-30)
+            $inside = $until.AddHours(5)
+            Write-FeShimLines 'depth_out.txt' @((Get-FeStamp $inside) + ' [Request] live')
+            Write-FeShimLines 'depth_100000000_out.txt' @((Get-FeStamp $live) + ' [Request] live-first')
+            Write-FeShimLines 'depth_island.txt' @('76862 76862')
+            Write-FeShimLines 'depth_island_above_out.txt' @((Get-FeStamp $live) + ' [Request] live-first')
+            Write-FeShimLines 'whole_out.txt' @((Get-FeStamp ($since.AddHours(-24))) + ' [Request] oldest')
+            Write-FeShimLines 'after_out.txt' @(
+                ((Get-FeStamp $x) + ' [Request] before'),
+                ((Get-FeStamp $live) + ' [Request] after')
+            )
+            foreach ($rec in @('after_argv.txt', 'before_argv.txt', 'cross_argv.txt')) {
+                [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir $rec), '')
+            }
+            $run = Start-FeCollector -Tag '1701-b1-cap' -ReachFitMaxProbes 3
+            $run.Process.WaitForExit(90000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 1
+            $out = Read-FeShared $run.Out
+            $out | Should -Match 'step docker-logs-tail-regress t=\d+\.\ds timeout=\d+s depth=50005000 phase=bisect probe=1/3 band=10000..100000000'
+            $out | Should -Match 'step docker-logs-tail-regress t=\d+\.\ds timeout=\d+s depth=12508750 phase=bisect probe=3/3 band=10000..100000000'
+            $out | Should -Match 'step docker-logs-tail-regress t=\d+\.\ds result=cap reach=0 probes=3'
+            ([regex]::Matches($out, 'step docker-logs-tail-regress t=\d+\.\ds timeout')).Count | Should -Be 3
+            $out | Should -Not -Match 'step docker-logs-tail-cross'
+            $out | Should -Not -Match '\[failover-events\] ok '
+            $out | Should -Match 'NOT MEASURED'
+            $out | Should -Match 'coherence=untested'
+            $st = Read-FeState
+            $st.Last.Coherence | Should -Be 'untested'
+            $st.Last.Closure | Should -Be ''
+            $st.Last.ReachFitProbes | Should -Be 3
+            $st.Last.ReachFitStop | Should -Be 'cap'
+            $st.Last.CoherenceReason | Should -Match 'the reach fit stopped cap at depth 12508750 without a verdict'
+            $st.WatermarkReason | Should -Be 'held-not-measured'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $sinceText)
+        }
+
+        It '#1701 (N2) NAMED MUTANT "an empty window is closed by a rung that does not reach --since": rung 100 is COVERED (its oldest line lies inside the window) with an empty slice read => not a closure; rung 10000 reaches at-or-before --since and closes at ITS depth' {
+            # Review 16/12, N2. The empty-window branch: a covered and empty
+            # rung is a closure only when its newest-K set reaches at-or-before
+            # --since. Here rung 100's tail path reaches INSIDE the window
+            # while its slice read stays empty (the hole shape: a line the time
+            # filter is blind to). Closing on that rung would say door 2 read
+            # the part of the window before the rung's own oldest line - it
+            # did not. The next rung reaches back and closes.
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+            $fmt = 'yyyy-MM-ddTHH:mm:ss.fffZ'
+            $now = Initialize-FeBacklogFixture -BacklogMinutes 60 -SliceLines @()
+            $sinceText = $now.AddMinutes(-60).ToString($fmt, $inv)
+            $since = [datetime]::Parse($sinceText, $inv, $styles)
+            $until = $since.AddMinutes(30)
+            $inside = $since.AddMinutes(10)
+            $reached = $since.AddHours(-1)
+            Write-FeShimLines 'depth_100_out.txt' @((Get-FeStamp $inside) + ' [Request] rung')
+            Write-FeShimLines 'depth_10000_out.txt' @((Get-FeStamp $reached) + ' [Request] rung')
+            $run = Start-FeCollector -Tag '1701-n2-covered-not-spanning'
+            $run.Process.WaitForExit(90000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            # the deeper rung WAS asked, the ladder stopped at it
+            $out | Should -Match 'step docker-logs-tail-depth t=\d+\.\ds timeout=\d+s depth=10000'
+            $out | Should -Not -Match 'step docker-logs-tail-depth t=\d+\.\ds timeout=\d+s depth=100000000'
+            $out | Should -Match '\[failover-events\] ok since=\S+\(\S+\) .*coherence=coherent-silent -> next='
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $true
+            $st.Last.Coherence | Should -Be 'coherent-silent'
+            $st.Last.Closure | Should -Be 'closed-by-tail-span-read'
+            # NAMED MUTANT "the span test is skipped": rung 100 closes there,
+            # with the line inside the window for reach start and depth 100.
+            $st.Last.Door2Depth | Should -Be 10000
+            $st.Last.Door2StartUtc | Should -Be (Get-FeStamp $reached)
+            $st.Last.SpanDepth | Should -Be 10000
+            $st.Last.CoherenceReason | Should -Match 'door 2 read the whole slice'
+            $st.WatermarkReason | Should -Be 'window-start'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $until.ToString($fmt, $inv))
+        }
+
+        It '#1701 (N1) NAMED MUTANT "an empty ladder still certifies a window": -TailDepths bound EMPTY reads NO door-2 rung => NOT MEASURED, watermark held, nothing relayed' {
+            # Review 16/12, N1. The guard is reachable through -Command only
+            # (Start-FeCollectorCommand says why). Without it the verdict stays
+            # the window read's own `coherent`: door 1 ALONE would close the
+            # window - the assumption #1701 removes.
+            $fx = Initialize-FeFixture -Mode 'ok'
+            $run = Start-FeCollectorCommand -Tag '1701-n1-empty-ladder' -EmptyTailDepths
+            $run.Process.WaitForExit(90000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 1
+            $out = Read-FeShared $run.Out
+            $out | Should -Not -Match 'step docker-logs-tail-slice'
+            $out | Should -Not -Match 'step docker-logs-tail-depth'
+            $out | Should -Match 'no tail rung read the window \(-TailDepths is empty\) - not measured'
+            $out | Should -Match 'coherence=untested'
+            $out | Should -Not -Match '\[failover-events\] ok '
+            $out | Should -Match 'NOT MEASURED'
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $false
+            $st.Last.Coherence | Should -Be 'untested'
+            $st.Last.Closure | Should -Be ''
+            $st.Last.CoherenceReason | Should -Be 'no tail rung read the window (-TailDepths is empty) - not measured'
+            $st.WatermarkReason | Should -Be 'held-not-measured'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $fx.Since)
+            (Test-Path -LiteralPath (Join-Path $script:FeHome 'failover-events.log')) | Should -Be $false
+        }
 
         It '#1701: a forward probe KILLED at its bound refuses the silence => untested, watermark held' {
             # A killed probe is not "no line": the forward door did not answer
@@ -4537,6 +5062,30 @@ Describe 'The two doors of a holed docker log (#1701)' {
         $d.RightOnlyFirstTs | Should -Be ''
     }
 
+    It '(review 16/12, N4) Compare-DockerLineSets names the OLDEST right-only line by ordinal key, never the first array slot' {
+        # The right group is a probe pool: stdout first, stderr after it. Given
+        # out of time order, "first at" in three doors-disagree reasons named
+        # a slot (measured ai-01: 10:05 where the earlier instant is 10:02).
+        $late = FeLine $script:StartedAt.AddSeconds(3) '[Request] pid=1 reqN=11 model=x'
+        $early = FeLine $script:T1 '[Request] pid=1 reqN=10 model=x'
+        $d = Compare-DockerLineSets -Left @() -Right @($late, $early)
+        $d.Same | Should -Be 0
+        $d.LeftOnly | Should -Be 0
+        $d.RightOnly | Should -Be 2
+        # NAMED MUTANT "first right-only line = first array slot": the order
+        # above answers the NEWER line as first.
+        $d.RightOnlyFirstTs | Should -Be (FeStampOf $early)
+        # the same two lines, the other way round: one answer
+        $r = Compare-DockerLineSets -Left @() -Right @($early, $late)
+        $r.RightOnly | Should -Be 2
+        $r.RightOnlyFirstTs | Should -Be (FeStampOf $early)
+        # a line the left group holds is not right-only, wherever it sits
+        $m = Compare-DockerLineSets -Left @($early) -Right @($late, $early)
+        $m.Same | Should -Be 1
+        $m.RightOnly | Should -Be 1
+        $m.RightOnlyFirstTs | Should -Be (FeStampOf $late)
+    }
+
     It '(review 15/12, fix 7) the extent names the oldest and the newest line by ordinal key, never by array slot' {
         # A merged probe pool carries stdout first and stderr after it.
         $e = Get-DockerLinesExtent -Lines (@($script:AfterHole) + @($script:PreHole))
@@ -4952,6 +5501,184 @@ Describe 'The two doors of a holed docker log (#1701)' {
         $s.StartUtc | Should -Be ''
         (@($s.DegenerateDepths) -join ',') | Should -Be '100'
     }
+
+    # ---- the reach fit (#1701 review 16/12, blocking B1) -------------------
+
+    It '(B1) the fit is WANTED when a shallower answering rung answers strictly NEWER than the reach and rule 7 is about to close: Lo = the deepest such rung, Hi = the reach own depth' {
+        $x = FeLine $script:Since.AddMinutes(-30) '[Request] pid=1 reqN=1 model=x'
+        $y = FeLine $script:Until.AddHours(3) '[Request] pid=1 reqN=2 model=x'
+        $br = Get-DockerSpanBracket -WindowLines @() -SpanLines @($x, $y) -SinceUtc $script:SinceText -UntilUtc $script:UntilText -TailNewestTs (FeStampOf $y) -TailNewestText '[Request] pid=1 reqN=2 model=x'
+        $r100 = FeStampOf (FeLine $script:Until.AddHours(6) 'a')
+        $r10k = FeStampOf (FeLine $script:Until.AddHours(5) 'a')
+        $w = Test-DockerReachFitWanted -Rungs @(@{ Depth = 100; OldestTs = $r100 }, @{ Depth = 10000; OldestTs = $r10k }, @{ Depth = 100000000; OldestTs = (FeStampOf $y) }) -ReachDepth 100000000 -ReachStartUtc (FeStampOf $y) -SpanOk $true -Bracket $br
+        $w.Wanted | Should -Be $true
+        $w.LoDepth | Should -Be 10000
+        $w.LoTs | Should -Be $r10k
+        $w.HiDepth | Should -Be 100000000
+    }
+
+    It '(B1) NAMED MUTANT "the search is asked on a closure rule 7 does not make": not wanted when the reach lies inside the bracket, the read is incomplete, the window moved, the left side is missing, or no shallower rung answers newer' {
+        $x = FeLine $script:Since.AddMinutes(-30) '[Request] pid=1 reqN=1 model=x'
+        $y = FeLine $script:Until.AddHours(3) '[Request] pid=1 reqN=2 model=x'
+        $yText = (FeStampOf $y)
+        $yBody = '[Request] pid=1 reqN=2 model=x'
+        $br = Get-DockerSpanBracket -WindowLines @() -SpanLines @($x, $y) -SinceUtc $script:SinceText -UntilUtc $script:UntilText -TailNewestTs $yText -TailNewestText $yBody
+        $newer = FeStampOf (FeLine $script:Until.AddHours(5) 'a')
+        $rungs = @(@{ Depth = 10000; OldestTs = $newer }, @{ Depth = 100000000; OldestTs = $yText })
+        # the healthy shape: every rung answers the reach's own line
+        (Test-DockerReachFitWanted -Rungs @(@{ Depth = 10000; OldestTs = $yText }, @{ Depth = 100000000; OldestTs = $yText }) -ReachDepth 100000000 -ReachStartUtc $yText -SpanOk $true -Bracket $br).Wanted | Should -Be $false
+        # the reach lies INSIDE the bracket (older than the after-line): the
+        # cross-read governs
+        $inside = FeLine $script:Until.AddMinutes(45) '[Request] pid=1 reqN=2 model=x'
+        $brIn = Get-DockerSpanBracket -WindowLines @() -SpanLines @($x, $inside) -SinceUtc $script:SinceText -UntilUtc $script:UntilText -TailNewestTs (FeStampOf $inside) -TailNewestText $yBody
+        (Test-DockerReachFitWanted -Rungs $rungs -ReachDepth 100000000 -ReachStartUtc (FeStampOf (FeLine $script:Since.AddMinutes(10) 'in')) -SpanOk $true -Bracket $brIn).Wanted | Should -Be $false
+        # the forward read did not complete
+        (Test-DockerReachFitWanted -Rungs $rungs -ReachDepth 100000000 -ReachStartUtc $yText -SpanOk $false -Bracket $br).Wanted | Should -Be $false
+        # no line at-or-after --until
+        $brNoAfter = Get-DockerSpanBracket -WindowLines @() -SpanLines @($x) -SinceUtc $script:SinceText -UntilUtc $script:UntilText -TailNewestTs $yText -TailNewestText $yBody
+        (Test-DockerReachFitWanted -Rungs $rungs -ReachDepth 100000000 -ReachStartUtc $yText -SpanOk $true -Bracket $brNoAfter).Wanted | Should -Be $false
+        # the window read held a line the forward read lacked: the log moved
+        $wline = FeLine $script:Since.AddMinutes(5) '[Request] pid=1 reqN=3 model=x'
+        $brMoved = Get-DockerSpanBracket -WindowLines @($wline) -SpanLines @($x, $y) -SinceUtc $script:SinceText -UntilUtc $script:UntilText -TailNewestTs $yText -TailNewestText $yBody
+        (Test-DockerReachFitWanted -Rungs $rungs -ReachDepth 100000000 -ReachStartUtc $yText -SpanOk $true -Bracket $brMoved).Wanted | Should -Be $false
+        # no left side: no line at-or-before --since, retained log not inside
+        $y2 = FeLine $script:Until.AddHours(3) '[Request] pid=1 reqN=2 model=x'
+        $brNoLeft = Get-DockerSpanBracket -WindowLines @() -SpanLines @($y2) -SinceUtc $script:SinceText -UntilUtc $script:UntilText -TailNewestTs $yText -TailNewestText $yBody
+        (Test-DockerReachFitWanted -Rungs $rungs -ReachDepth 100000000 -ReachStartUtc $yText -SpanOk $true -Bracket $brNoLeft).Wanted | Should -Be $false
+        # the retained log starts inside the window: its first line IS the left side
+        (Test-DockerReachFitWanted -Rungs $rungs -ReachDepth 100000000 -ReachStartUtc $yText -SpanOk $true -Bracket $brNoLeft -RetainedInside $true).Wanted | Should -Be $true
+        # no shallower rung answers newer: the same line as the reach
+        (Test-DockerReachFitWanted -Rungs @(@{ Depth = 10000; OldestTs = $yText }, @{ Depth = 100000000; OldestTs = $yText }) -ReachDepth 100000000 -ReachStartUtc $yText -SpanOk $true -Bracket $br).Wanted | Should -Be $false
+        # a silent rung is ignored: no Lo -> not wanted
+        (Test-DockerReachFitWanted -Rungs @(@{ Depth = 10000; OldestTs = '' }, @{ Depth = 100000000; OldestTs = $yText }) -ReachDepth 100000000 -ReachStartUtc $yText -SpanOk $true -Bracket $br).Wanted | Should -Be $false
+    }
+
+    It '(B1) the search: bisect narrows on SAME (Hi) and NEWER (Lo), an OLDER answer opens the climb, the climb rejects the first depth that is not older, and the state given to Step is never modified' {
+        $start = FeStampOf (FeLine $script:Until.AddHours(3) 'live')
+        $f0 = New-DockerReachFit -LoDepth 10000 -HiDepth 100000000 -StartTs $start -MaxProbes 40 -Confirm 16
+        $f0.Phase | Should -Be 'bisect'
+        $f0.Next | Should -Be 50005000
+        $f0.Probes | Should -Be 0
+        # SAME as Start -> Hi = depth
+        $f1 = Step-DockerReachFit -Fit $f0 -OldestTs $start
+        $f1.Hi | Should -Be 50005000
+        $f1.Lo | Should -Be 10000
+        $f1.Phase | Should -Be 'bisect'
+        $f1.Probes | Should -Be 1
+        $f1.Next | Should -Be 25007500
+        $f1.Reach | Should -Be 0
+        # the state given is untouched
+        $f0.Probes | Should -Be 0
+        $f0.Next | Should -Be 50005000
+        $f0.Hi | Should -Be 100000000
+        # NEWER than Start -> Lo = depth
+        $newer = FeStampOf (FeLine $script:Until.AddHours(5) 'live')
+        $f2 = Step-DockerReachFit -Fit $f1 -OldestTs $newer
+        $f2.Lo | Should -Be 25007500
+        $f2.Hi | Should -Be 50005000
+        $f2.Next | Should -Be 37506250
+        # OLDER than Start -> island found, the climb starts at 2 x depth
+        $older = FeStampOf (FeLine $script:Since.AddHours(-2) 'after-hole')
+        $atIsland = @{ Lo = 10000; Hi = 400585; Top = 100000000; Start = (ConvertTo-Rfc3339NanoKey -Value $start); MaxProbes = 40; Confirm = 16; ConfirmStep = 16; Probes = 8; Phase = 'bisect'; Next = 205292; Island = 0; Reach = 0; ReachTs = ''; Stop = ''; Rejected = @() }
+        $f3 = Step-DockerReachFit -Fit $atIsland -OldestTs $older
+        $f3.Reach | Should -Be 205292
+        $f3.ReachTs | Should -Be $older
+        $f3.Island | Should -Be 205292
+        $f3.Phase | Should -Be 'climb'
+        $f3.Next | Should -Be 410584
+        $f3.Probes | Should -Be 9
+        # the climb left the island: the depth is rejected, the reach stays
+        $f4 = Step-DockerReachFit -Fit $f3 -OldestTs $start
+        $f4.Reach | Should -Be 205292
+        $f4.ReachTs | Should -Be $older
+        $f4.Stop | Should -Be 'island'
+        $f4.Next | Should -Be 0
+        $f4.Probes | Should -Be 10
+        (@($f4.Rejected) -join ',') | Should -Be '410584'
+        # the climb goes on while a deeper depth still answers older
+        $older2 = FeStampOf (FeLine $script:Since.AddHours(-3) 'after-hole')
+        $f5 = Step-DockerReachFit -Fit $f3 -OldestTs $older2
+        $f5.Reach | Should -Be 410584
+        $f5.ReachTs | Should -Be $older2
+        $f5.Phase | Should -Be 'climb'
+        $f5.Next | Should -Be 821168
+        # and stops at the top of the band: an island at 60000000 would double past Top
+        $atTop = @{ Lo = 10000; Hi = 100000000; Top = 100000000; Start = (ConvertTo-Rfc3339NanoKey -Value $start); MaxProbes = 40; Confirm = 16; ConfirmStep = 16; Probes = 9; Phase = 'bisect'; Next = 60000000; Island = 0; Reach = 0; ReachTs = ''; Stop = ''; Rejected = @() }
+        $fEdge = Step-DockerReachFit -Fit $atTop -OldestTs $older
+        $fEdge.Reach | Should -Be 60000000
+        $fEdge.Stop | Should -Be 'island-edge'
+        $fEdge.Next | Should -Be 0
+    }
+
+    It '(B1) NAMED MUTANT "a same answer is a truncation": an answer equal to the reach line narrows the deep side, it is never an island' {
+        $start = FeStampOf (FeLine $script:Until.AddHours(3) 'live')
+        $f0 = New-DockerReachFit -LoDepth 10000 -HiDepth 100000000 -StartTs $start -MaxProbes 40 -Confirm 16
+        $f1 = Step-DockerReachFit -Fit $f0 -OldestTs $start
+        $f1.Island | Should -Be 0
+        $f1.Reach | Should -Be 0
+        $f1.Phase | Should -Be 'bisect'
+        $f1.Hi | Should -Be 50005000
+    }
+
+    It '(B1) NAMED MUTANT "the confirm is skipped": a bisection that converged without an island looks ABOVE the boundary (Hi + Confirm, halved to 1) before it says no-island' {
+        $start = FeStampOf (FeLine $script:Until.AddHours(3) 'live')
+        $atEdge = @{ Lo = 76862; Hi = 76865; Top = 100000000; Start = (ConvertTo-Rfc3339NanoKey -Value $start); MaxProbes = 40; Confirm = 16; ConfirmStep = 16; Probes = 25; Phase = 'bisect'; Next = 76863; Island = 0; Reach = 0; ReachTs = ''; Stop = ''; Rejected = @() }
+        $f1 = Step-DockerReachFit -Fit $atEdge -OldestTs $start
+        $f1.Hi | Should -Be 76863
+        $f1.Phase | Should -Be 'confirm'
+        $f1.ConfirmStep | Should -Be 16
+        $f1.Next | Should -Be 76879
+        $f1.Stop | Should -Be ''
+        # a confirm answer equal to the reach narrows the candidates: 8, 4, 2, 1, then no-island
+        $g = $f1
+        $seen = @()
+        for ($i = 0; $i -lt 5; $i++) {
+            $seen += [int]$g.Next
+            $g = Step-DockerReachFit -Fit $g -OldestTs $start
+        }
+        ($seen -join ',') | Should -Be '76879,76871,76867,76865,76864'
+        $g.Stop | Should -Be 'no-island'
+        $g.Next | Should -Be 0
+        $g.Reach | Should -Be 0
+        $g.Probes | Should -Be 31
+        # The same transition from the ENTRY is vacuous: adjacent bounds open
+        # with Top = Hi, so no confirm candidate lies below Top - the search
+        # says no-island at once, no probe spent, the reach untouched. A
+        # mutant skipping the transition THERE changes no observable value:
+        # it is equivalent, and is classified so on the record (16/12).
+        $adjacent = New-DockerReachFit -LoDepth 76862 -HiDepth 76863 -StartTs $start -MaxProbes 40 -Confirm 16
+        $adjacent.Stop | Should -Be 'no-island'
+        $adjacent.Next | Should -Be 0
+        $adjacent.Probes | Should -Be 0
+        $adjacent.Reach | Should -Be 0
+    }
+
+    It '(B1) NAMED MUTANT "the search runs without the reach having the last word": the probe cap closes it (cap / island-cap), MaxProbes 0 disables it, and a probe that answers nothing stops the search without moving the reach' {
+        $start = FeStampOf (FeLine $script:Until.AddHours(3) 'live')
+        $none = New-DockerReachFit -LoDepth 10000 -HiDepth 100000000 -StartTs $start -MaxProbes 0
+        $none.Stop | Should -Be 'cap'
+        $none.Next | Should -Be 0
+        $f = New-DockerReachFit -LoDepth 10000 -HiDepth 100000000 -StartTs $start -MaxProbes 2 -Confirm 16
+        $f = Step-DockerReachFit -Fit $f -OldestTs $start
+        $f = Step-DockerReachFit -Fit $f -OldestTs $start
+        $f.Stop | Should -Be 'cap'
+        $f.Next | Should -Be 0
+        $f.Probes | Should -Be 2
+        $f.Reach | Should -Be 0
+        # the same cap after an island still reports the island for the re-measure
+        $older = FeStampOf (FeLine $script:Since.AddHours(-2) 'after-hole')
+        $f = New-DockerReachFit -LoDepth 10000 -HiDepth 100000000 -StartTs $start -MaxProbes 1 -Confirm 16
+        $f = Step-DockerReachFit -Fit $f -OldestTs $older
+        $f.Stop | Should -Be 'island-cap'
+        $f.Next | Should -Be 0
+        $f.Reach | Should -Be 50005000
+        # no answer in the bisect: stop, reach untouched
+        $f = New-DockerReachFit -LoDepth 10000 -HiDepth 100000000 -StartTs $start -MaxProbes 40 -Confirm 16
+        $f = Step-DockerReachFit -Fit $f -OldestTs ''
+        $f.Stop | Should -Be 'no-answer'
+        $f.Next | Should -Be 0
+        $f.Reach | Should -Be 0
+    }
 }
 
 Describe 'A tail rung fitted to the hole (#1763)' {
@@ -5107,6 +5834,21 @@ Describe 'A tail rung fitted to the hole (#1763)' {
         $v.Same | Should -Be 0
         $v.New | Should -Be 1
         $v.Lacked | Should -Be 0
+    }
+
+    It 'a --since or --until that does not parse adjudicates nothing => untested, never closed (review 16/12, #1766 item 4)' {
+        # The guard is reached after a spanning depth probe: removing it, an
+        # empty slice over an empty window would read closed (the null close
+        # bound lets every stamped line fall outside, none here).
+        $u = Test-DockerFittedRungSpan -WindowLines @() -SliceOk $true -SliceLines @() -TailOldest (FeFitProbe $script:FeFitKOldest 6202) -SinceUtc $script:FeFitSinceText -UntilUtc 'not-a-time'
+        $u.Verdict | Should -Be 'untested'
+        $u.Spans | Should -Be $true
+        $u.Reason | Should -Be '--since or --until does not parse - not measured'
+        # an unparseable --since never reaches that guard: the span test
+        # already refuses it (Spans = $false), whatever the counterexample.
+        $w = Test-DockerFittedRungSpan -WindowLines @() -SliceOk $true -SliceLines @() -TailOldest (FeFitProbe $script:FeFitKOldest 6202) -SinceUtc 'not-a-time' -UntilUtc $script:FeFitUntilText
+        $w.Verdict | Should -Be 'untested'
+        $w.Spans | Should -Be $false
     }
 }
 
