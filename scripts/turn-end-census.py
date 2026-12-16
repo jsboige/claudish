@@ -62,10 +62,30 @@ A text the PROXY wrote (its refusals open with `[claudish]`, `[ProxyAuth]` or
 `[Upstream policy refusal`) is not a model decision: it leaves the denominator
 on its own line.
 
+TWO PRECISION READINGS (still numbers only)
+-------------------------------------------
+1. MARKER TAIL (--json: `marker_tail`). For every ended turn and every marker
+   pattern it hits, the distance to the end of the text of the CLOSEST hit, in
+   characters AFTER the match ends (0 = the match ends the text). Per pattern:
+   hits, min, p50 (upper median), max and four buckets (0-40, 41-120, 121-400,
+   >400). A pattern that carries the share alone is suspect; a hit far from the
+   end did not close the turn.
+2. FOLLOWUP ORACLE (--json: `followup`, option --followup-min N, default 5).
+   For each ended turn whose paired request carries a session id (the
+   `session_id` inside the request body's `metadata.user_id`, compared in
+   memory and NEVER printed), the NEXT request of the SAME session within N
+   minutes: does it arrive (`next_within`), and is the text of its last user
+   message that CARRIES text short (`<= 40` characters, measured in length,
+   never read -- `next_short`)? A tool_result-only user message is the loop's
+   own echo, not the human's words, and is skipped. The
+   same counts are kept for the non-announce ended turns: the baseline
+   (`other`). `within_pct` / `short_pct` are over `session_known`.
+
 OUTPUT
 ------
 Numbers, machine and workspace names, marker names. Never a word of prompt or
-response text: the text lives in memory for one file and is dropped at the line.
+response text, never a session id: the text lives in memory for one file and is
+dropped at the line.
 
     python -I scripts/turn-end-census.py --dir <captures> \
         --since 2026-12-15T03:57Z --until 2026-12-15T09:57Z
@@ -85,6 +105,7 @@ Exit codes: 0 = a reading was produced (empty or not), 2 = bad invocation.
 """
 
 import argparse
+import bisect
 import collections
 import importlib.util
 import json
@@ -100,6 +121,11 @@ TAIL_CHARS = 800
 MAX_LAG = 900
 HEADER_BYTES = 4096
 WINDOW_HOURS = 6  # #1751: a BEFORE window is ">= 6 h"
+FOLLOWUP_MINUTES = 5
+SHORT_USER_CHARS = 40
+
+# Inside body.metadata.user_id (a JSON string): ...\"session_id\":\"<uuid>\"...
+_SESSION_RX = re.compile(rb'session_id\\*"\s*:\s*\\*"([0-9A-Za-z-]{8,})')
 
 KINDS = ("announce", "offer", "listed", "plain", "empty")
 CLASSES = ("ended", "tool_use", "no_stop", "other_stop")
@@ -267,6 +293,144 @@ def classify_text(text, tail_chars=TAIL_CHARS):
     return kind, names
 
 
+def marker_tail(text, tail_chars=TAIL_CHARS):
+    """{pattern_name: chars_after_match} -- the closest hit of each pattern in
+    the tail. Distance = characters after the match ends (0 = at the very end).
+    Same regexes and same tail as classify_text: the names agree by construction."""
+    if not text or not text.strip():
+        return {}
+    norm = text.replace("’", "'")
+    tail = norm[-tail_chars:]
+    tail_len = len(tail)
+    out = {}
+    for _kind, table in TABLES:
+        for name_, rx in table:
+            best = None
+            for m in rx.finditer(tail):
+                d = tail_len - m.end()
+                if best is None or d < best:
+                    best = d
+            if best is not None:
+                out[name_] = best
+    return out
+
+
+def _session_of(raw):
+    """The request's session id (in memory only; never printed) or None."""
+    if not raw:
+        return None
+    m = _SESSION_RX.search(raw)
+    return m.group(1).decode("ascii", "replace") if m else None
+
+
+def _msg_text(content):
+    """The text a message carries: a string content, or the `text` blocks of a
+    list content. A `tool_result` block is not text (the agent loop's own echo)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(b.get("text", "") for b in content
+                       if isinstance(b, dict) and b.get("type") == "text"
+                       and isinstance(b.get("text"), str))
+    return ""
+
+
+def last_user_len(raw):
+    """Characters of the text of the LAST user message that CARRIES text, or
+    None. A `tool_result`-only user message (the agent loop's own echo, not the
+    human's words) is skipped: in the captured corpus the last role=user message
+    is a tool_result in 307 of 364 requests, so counting it as length 0 would
+    make every turn look "short". Reads the capture envelope (`{"body": ...}`)
+    or a bare body. Measured in length only; the text is never kept nor printed."""
+    try:
+        doc = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    body = doc.get("body") if isinstance(doc.get("body"), dict) else doc
+    msgs = body.get("messages")
+    if not isinstance(msgs, list):
+        return None
+    for msg in reversed(msgs):
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        t = _msg_text(msg.get("content"))
+        if t.strip():
+            return len(t)
+    return None
+
+
+def _followup(recs, reqs, fn_by, minutes, short_chars):
+    """Behaviour oracle on ended turns: the next request of the SAME session
+    within `minutes`, and whether its last user message is short (<= short_chars).
+
+    Counts only. The session id is compared in memory and never enters the result.
+    `announce` is the figure group; `other` (every non-announce ended turn) is the
+    baseline. within_pct / short_pct are over session_known.
+    """
+    items = []
+    for (pid, req_n), lst in reqs.items():
+        for r in lst:
+            path = fn_by.get((pid, req_n, r["ts"]))
+            if path is not None:
+                items.append((_TC.capture_dt(r["ts"]), r.get("machine") or "", path))
+    items.sort(key=lambda t: t[0])
+    times = [t[0] for t in items]
+    sess_cache, len_cache = {}, {}
+
+    def _sess(path):
+        # The session id alone is kept, never the body bytes: a day of captures
+        # would not fit in memory.
+        if path not in sess_cache:
+            raw = _read_whole_bytes(path)
+            sess_cache[path] = _session_of(raw) if raw is not None else None
+        return sess_cache[path]
+
+    out = {}
+    for grp in ("announce", "other"):
+        out[grp] = {"turns": 0, "session_known": 0, "next_within": 0, "next_short": 0,
+                    "within_pct": None, "short_pct": None}
+    ended = [(rec, _TC.capture_dt(rec["ts"])) for rec in recs if rec["cls"] == "ended"]
+    for rec, end_dt in sorted(ended, key=lambda t: t[1]):
+        row = out["announce" if rec["kind"] == "announce" else "other"]
+        row["turns"] += 1
+        session = rec.get("_session")
+        if not session or not rec.get("paired"):
+            continue
+        row["session_known"] += 1
+        limit = end_dt + timedelta(minutes=minutes)
+        matched = None
+        i = bisect.bisect_right(times, end_dt)
+        while i < len(items):
+            ts_dt, machine, path = items[i]
+            if ts_dt > limit:
+                break
+            i += 1
+            if machine != rec.get("machine"):
+                continue
+            if _sess(path) == session:
+                matched = path
+                break
+        if matched is None:
+            continue
+        row["next_within"] += 1
+        if matched not in len_cache:
+            raw = _read_whole_bytes(matched)
+            len_cache[matched] = last_user_len(raw) if raw is not None else None
+        n = len_cache[matched]
+        if n is not None and n <= short_chars:
+            row["next_short"] += 1
+    for row in out.values():
+        n = row["session_known"]
+        if n:
+            row["within_pct"] = round(100.0 * row["next_within"] / n, 1)
+            row["short_pct"] = round(100.0 * row["next_short"] / n, 1)
+    out["minutes"] = minutes
+    out["short_chars"] = short_chars
+    return out
+
+
 def turn_class(shape):
     """The conservation class of a read response."""
     if shape["tool_uses"] > 0:
@@ -364,7 +528,8 @@ def _one(fn, m, text, reqs, max_lag, tail_chars):
     """The census record of one response. `cls == "empty"`: nothing to read."""
     rec = {"ts": m.group(1), "cls": "empty", "family": None, "machine": None,
            "paired": False, "req_path": None, "kind": None, "markers": [],
-           "stop": None, "writer_stop": None, "tool_uses": 0}
+           "stop": None, "writer_stop": None, "tool_uses": 0, "marker_tail": {},
+           "_session": None}
     shape = scan_response(text)
     if shape is None:
         return rec
@@ -377,6 +542,7 @@ def _one(fn, m, text, reqs, max_lag, tail_chars):
     rec["cls"] = turn_class(shape)
     if rec["cls"] == "ended":
         rec["kind"], rec["markers"] = classify_text(shape["text"], tail_chars)
+        rec["marker_tail"] = marker_tail(shape["text"], tail_chars)
     pick = _pair(rec["ts"], pid, req_n, reqs, max_lag)
     if pick is not None:
         rec["paired"] = True
@@ -386,7 +552,8 @@ def _one(fn, m, text, reqs, max_lag, tail_chars):
     return rec
 
 
-def census(dirs, since, until, max_lag=MAX_LAG, tail_chars=TAIL_CHARS, workers=1):
+def census(dirs, since, until, max_lag=MAX_LAG, tail_chars=TAIL_CHARS, workers=1,
+           followup_min=FOLLOWUP_MINUTES, short_chars=SHORT_USER_CHARS):
     """The reading, as a dict (what --json prints and the text report renders)."""
     roots = [str(d) for d in dirs]
     for root in roots:
@@ -429,10 +596,14 @@ def census(dirs, since, until, max_lag=MAX_LAG, tail_chars=TAIL_CHARS, workers=1
         leaf, _cc = _CWD.lane_key(raw) if raw else (None, False)
         rec["lane"] = leaf if leaf else "(non-cc)"
         rec["body_read"] = raw is not None
+        rec["_session"] = _session_of(raw) if raw else None
+    result = aggregate(recs, unknown_names, len(responses), since, until)
+    result["followup"] = _followup(recs, reqs, fn_by, followup_min, short_chars)
     for rec in recs:
         rec.pop("_key", None)
         rec.pop("_pick_ts", None)
-    return aggregate(recs, unknown_names, len(responses), since, until)
+        rec.pop("_session", None)
+    return result
 
 
 def _empty_row():
@@ -484,6 +655,20 @@ def aggregate(recs, unknown_names, listed, since, until):
     # The writer notes the model's stop_reason on a closed stream and the abort
     # cause on a broken one: only a body that HAS a stop_reason is comparable.
     compared = [r for r in recs if r["stop"] is not None and r["writer_stop"] is not None]
+    dist = collections.defaultdict(list)
+    for rec in recs:
+        if rec["cls"] == "ended":
+            for mname, d in (rec.get("marker_tail") or {}).items():
+                dist[mname].append(d)
+    marker_tail_rows = {}
+    for mname, ds in dist.items():
+        ds = sorted(ds)
+        buckets = {"0-40": 0, "41-120": 0, "121-400": 0, ">400": 0}
+        for d in ds:
+            key = "0-40" if d <= 40 else "41-120" if d <= 120 else "121-400" if d <= 400 else ">400"
+            buckets[key] += 1
+        marker_tail_rows[mname] = {"hits": len(ds), "min": ds[0], "p50": ds[len(ds) // 2],
+                                   "max": ds[-1], "buckets": buckets}
     return {
         "window": {
             "since": _fmt_dt(since), "until": _fmt_dt(until),
@@ -511,6 +696,7 @@ def aggregate(recs, unknown_names, listed, since, until):
                    "differ": sum(1 for r in compared if r["writer_stop"] != r["stop"])},
         "by_family": by_family, "by_machine": by_machine, "by_lane": by_lane,
         "markers": dict(sorted(markers.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "marker_tail": marker_tail_rows,
         "multi_marker": multi,
     }
 
@@ -575,6 +761,28 @@ def render(res):
             "-" if share is None else "%.1f%%" % share, row["offer"], row["listed"], row["plain"]))
     out.append("markers hit in the tail of an ended turn (one turn may hit several: %d did): %s" % (
         res["multi_marker"], ", ".join("%s %d" % kv for kv in res["markers"].items()) or "none"))
+    mt = res.get("marker_tail") or {}
+    out.append("")
+    out.append("MARKER TAIL -- closest hit per ended turn, in characters AFTER the match ends (0 = at the end)")
+    if not mt:
+        out.append("  (no marker hit)")
+    for mname in sorted(mt, key=lambda k: (-mt[k]["hits"], k)):
+        s = mt[mname]
+        b = s["buckets"]
+        out.append("  %-22s hits %5d  min %4d  p50 %4d  max %4d  [0-40 %d | 41-120 %d | 121-400 %d | >400 %d]" % (
+            mname[:22], s["hits"], s["min"], s["p50"], s["max"],
+            b["0-40"], b["41-120"], b["121-400"], b[">400"]))
+    fu = res.get("followup") or {}
+    if fu:
+        out.append("")
+        out.append("FOLLOWUP ORACLE -- next request of the SAME session within %s min; "
+                   "short = last text-bearing user message <= %s chars" % (fu.get("minutes"), fu.get("short_chars")))
+        for grp in ("announce", "other"):
+            g = fu[grp]
+            wp = "-" if g["within_pct"] is None else "%.1f%%" % g["within_pct"]
+            sp = "-" if g["short_pct"] is None else "%.1f%%" % g["short_pct"]
+            out.append("  %-9s turns %5d  session_known %5d  next_within %5d (%s)  next_short %5d (%s)" % (
+                grp, g["turns"], g["session_known"], g["next_within"], wp, g["next_short"], sp))
     return "\n".join(out)
 
 
@@ -592,6 +800,9 @@ def main(argv=None):
                     help="latest request of (pid, reqN) at most S s before the response (default %d)" % MAX_LAG)
     ap.add_argument("--tail-chars", type=int, default=TAIL_CHARS, metavar="N",
                     help="characters of final text read for markers (default %d)" % TAIL_CHARS)
+    ap.add_argument("--followup-min", type=int, default=FOLLOWUP_MINUTES, metavar="N",
+                    help="oracle: next request of the same session within N minutes (default %d)"
+                         % FOLLOWUP_MINUTES)
     ap.add_argument("--workers", type=int, default=4, metavar="N",
                     help="read threads (1 = serial; default 4)")
     ap.add_argument("--json", action="store_true", help="the reading as one JSON object")
@@ -605,7 +816,8 @@ def main(argv=None):
         ap.error("--until must be a UTC bound later than --since")
     try:
         res = census(args.dir, since, until, max_lag=args.max_lag,
-                     tail_chars=args.tail_chars, workers=args.workers)
+                     tail_chars=args.tail_chars, workers=args.workers,
+                     followup_min=args.followup_min)
     except NotADirectoryError as exc:
         print("not a directory: %s" % exc, file=sys.stderr)
         return 2

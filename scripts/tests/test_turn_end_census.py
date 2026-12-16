@@ -112,30 +112,38 @@ def _resp(text=None, stop="end_turn", tool=False, thinking=False, extra=None,
     return out
 
 
-def _req_body(cwd=None, quoted=None):
-    """A request body as JSON text. `quoted`: an OLDER preamble the body cites."""
+def _req_body(cwd=None, quoted=None, session=None, user_text=None):
+    """A request body as JSON text. `quoted`: an OLDER preamble the body cites.
+    `session`: planted in metadata.user_id as the real client does (a JSON
+    string); `user_text`: text of the last user message (default: short probe)."""
     messages = []
     if quoted:
         messages.append({"role": "user", "content": "Primary working directory: " + quoted})
-    messages.append({"role": "user", "content": "analyse " + SENTINEL})
+    messages.append({"role": "user", "content": user_text if user_text is not None
+                     else "analyse " + SENTINEL})
     if cwd is not None:
         messages.append({"role": "user", "content":
                          "<env>\nPrimary working directory: " + cwd
                          + "\nIs a git repository: true\nPlatform: win32\n</env>"})
-    return {"model": "claude-sonnet-5-5", "max_tokens": 64, "messages": messages}
+    body = {"model": "claude-sonnet-5-5", "max_tokens": 64, "messages": messages}
+    if session is not None:
+        body["metadata"] = {"user_id": json.dumps(
+            {"device_id": "d", "account_uuid": "a", "session_id": session})}
+    return body
 
 
 def _req(machine="po-9999", cwd="d:\\\\dev\\\\Alpha-Lane", quoted=None, ts="2026-12-15T06-00-00-000Z",
-         pid=1, req_n=7):
+         pid=1, req_n=7, session=None, user_text=None):
     env = {"ts": ts, "src": "direct", "machine": machine, "model": "claude-sonnet-5-5", "lane": "",
-           "pid": pid, "instanceId": "inst", "hops": [], "body": _req_body(cwd, quoted)}
+           "pid": pid, "instanceId": "inst", "hops": [],
+           "body": _req_body(cwd, quoted, session, user_text)}
     return "req-%d-%04d-%s-direct.json" % (pid, req_n, ts), json.dumps(env)
 
 
 def _turn(root, text, resp_ts="2026-12-15T06-00-05-000Z", req_ts="2026-12-15T06-00-00-000Z",
           label="openai", model="gpt-6.1-terra", pid=1, req_n=7, machine="po-9999",
-          cwd="d:\\\\dev\\\\Alpha-Lane", quoted=None, **resp_kw):
-    name, body = _req(machine, cwd, quoted, req_ts, pid, req_n)
+          cwd="d:\\\\dev\\\\Alpha-Lane", quoted=None, session=None, user_text=None, **resp_kw):
+    name, body = _req(machine, cwd, quoted, req_ts, pid, req_n, session, user_text)
     with open(os.path.join(root, name), "w", encoding="utf-8", newline="\n") as fh:
         fh.write(body)
     rname = "resp-%d-r%04d-%s-%s-%s.sse" % (pid, req_n, resp_ts, label, model)
@@ -554,6 +562,113 @@ def pin_cli():
               code == 2 and "not a directory" in err.getvalue(), repr(code))
 
 
+def pin_marker_tail_distance():
+    d = tec.marker_tail("I'll run it.")
+    check("closest hit measured in characters AFTER the match ends",
+          d.get("en-ill-verb") == 4, repr(d))
+    check("nothing else is hit", set(d) == {"en-ill-verb"}, repr(sorted(d)))
+    far = tec.marker_tail("I'll run.\n" + "x" * 600)
+    check("a hit followed by 600 chars is 602 ('.\\n' after the verb, then 600)",
+          far.get("en-ill-verb") == 602, repr(far))
+    both = tec.marker_tail("Je vais corriger cela. Si tu veux, je peux aussi documenter.")
+    check("several patterns each get their own distance",
+          {"fr-je-vais", "fr-si-tu-veux", "fr-je-peux"} <= set(both)
+          and both["fr-je-vais"] > both["fr-je-peux"], repr(both))
+    buried = tec.marker_tail("I'll run.\n" + "x" * 1000)
+    check("a hit outside the tail is not measured", buried == {}, repr(buried))
+    check("empty text has no marker", tec.marker_tail("") == {})
+    with Corpus() as root:
+        _turn(root, "I'll run it.")
+        _turn(root, "Voici le resultat.", req_n=8, req_ts="2026-12-15T07-00-00-000Z",
+              resp_ts="2026-12-15T07-00-05-000Z")
+        res = _run(root)
+    mt = res["marker_tail"]
+    check("aggregate: one hit, the distance kept",
+          mt.get("en-ill-verb", {}).get("hits") == 1 and mt["en-ill-verb"]["min"] == 4
+          and mt["en-ill-verb"]["p50"] == 4 and mt["en-ill-verb"]["max"] == 4,
+          repr(mt))
+    check("aggregate: the bucket 0-40 holds it",
+          mt["en-ill-verb"]["buckets"] == {"0-40": 1, "41-120": 0, "121-400": 0, ">400": 0},
+          repr(mt["en-ill-verb"]["buckets"]))
+    txt = tec.render(res)
+    check("the report prints the tail distance line", "MARKER TAIL" in txt and "en-ill-verb" in txt)
+
+
+def pin_followup_oracle():
+    """An announce turn followed within N min by a short user message counts in
+    `announce`; a plain turn whose next request is late or long counts in `other`."""
+    s1, s2, s3 = "11111111-aaaa-4aaa-8aaa-111111111111", \
+        "22222222-bbbb-4bbb-8bbb-222222222222", "33333333-cccc-4ccc-8ccc-333333333333"
+
+    def _req_only(root, **kw):
+        name, body = _req(**kw)
+        with open(os.path.join(root, name), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(body)
+
+    with Corpus() as root:
+        # announce, same session follows 60 s later with a short user message
+        _turn(root, "I'll now run the tests.", pid=1, req_n=7, req_ts="2026-12-15T06-00-00-000Z",
+              resp_ts="2026-12-15T06-00-05-000Z", session=s1)
+        _req_only(root, pid=1, req_n=8, ts="2026-12-15T06-01-00-000Z", session=s1,
+                  cwd=None, user_text="continue")
+        # plain (baseline), next request same session 3.5 min later, long user message
+        _turn(root, "Voici le resultat : 42.", pid=2, req_n=7, req_ts="2026-12-15T06-00-30-000Z",
+              resp_ts="2026-12-15T06-00-35-000Z", session=s2)
+        _req_only(root, pid=2, req_n=8, ts="2026-12-15T06-04-00-000Z", session=s2,
+                  cwd=None, user_text="x" * 80)
+        # another session on the same machine within the minute must not count for s3
+        _turn(root, "I'll now run the tests.", pid=3, req_n=7, req_ts="2026-12-15T06-02-00-000Z",
+              resp_ts="2026-12-15T06-02-05-000Z", session=s3)
+        _req_only(root, pid=4, req_n=7, ts="2026-12-15T06-02-30-000Z",
+                  cwd=None, session="44444444-dddd-4ddd-8ddd-444444444444", user_text="hi")
+        _req_only(root, pid=3, req_n=8, ts="2026-12-15T06-08-00-000Z", session=s3,
+                  cwd=None, user_text="next")
+        # announce with no session in the body: counted in turns, not in session_known
+        _turn(root, "Je vais maintenant verifier.", pid=5, req_n=7, req_ts="2026-12-15T06-03-00-000Z",
+              resp_ts="2026-12-15T06-03-05-000Z")
+        res = _run(root)
+    fu = res["followup"]
+    check("oracle defaults: 5 minutes, 40 chars",
+          fu["minutes"] == 5 and fu["short_chars"] == 40, repr((fu["minutes"], fu["short_chars"])))
+    a = fu["announce"]
+    check("announce: 3 ended turns, 2 with a session", a["turns"] == 3 and a["session_known"] == 2,
+          repr(a))
+    check("announce: only the short in-window followup counts (s3's is 6 min late)",
+          a["next_within"] == 1 and a["next_short"] == 1, repr(a))
+    check("announce percentages over session_known",
+          a["within_pct"] == 50.0 and a["short_pct"] == 50.0, repr(a))
+    o = fu["other"]
+    check("baseline: the plain turn's next request is within but long",
+          o["turns"] == 1 and o["session_known"] == 1 and o["next_within"] == 1
+          and o["next_short"] == 0, repr(o))
+    check("baseline percentages", o["within_pct"] == 100.0 and o["short_pct"] == 0.0, repr(o))
+    txt = tec.render(res)
+    check("the report prints the oracle", "FOLLOWUP ORACLE" in txt)
+    blob = json.dumps(res, sort_keys=True)
+    check("no text, no session id in the reading", SENTINEL not in blob and s1 not in blob
+          and s2 not in blob and s3 not in blob)
+    tr = {"body": {"messages": [
+        {"role": "user", "content": "go"},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "x" * 5000}]},
+    ]}}
+    raw = json.dumps(tr).encode()
+    check("a tool_result-only last user message is skipped (envelope unwrapped)",
+          tec.last_user_len(raw) == 2, repr(tec.last_user_len(raw)))
+    reminder = {"messages": [{"role": "user", "content": "continue"},
+                             {"role": "user", "content": [{"type": "text", "text": "e" * 90}]}]}
+    check("the last TEXT bearing user message wins (90 chars)",
+          tec.last_user_len(json.dumps(reminder).encode()) == 90,
+          repr(tec.last_user_len(json.dumps(reminder).encode())))
+    with Corpus() as root:
+        _turn(root, "I'll now run the tests.", pid=1, req_n=7, req_ts="2026-12-15T06-00-00-000Z",
+              resp_ts="2026-12-15T06-00-05-000Z", session=s1)
+        _req_only(root, pid=1, req_n=8, ts="2026-12-15T06-01-00-000Z", session=s1,
+                  cwd=None, user_text="continue")
+        res2 = tec.census([root], SINCE, UNTIL, followup_min=0)
+    check("--followup-min is a knob: 0 counts nothing",
+          res2["followup"]["announce"]["next_within"] == 0, repr(res2["followup"]["announce"]))
+
+
 PINS = (
     pin_last_non_null_delta_and_done_is_not_a_frame,
     pin_text_is_text,
@@ -575,6 +690,8 @@ PINS = (
     pin_the_output_carries_no_text,
     pin_conservation,
     pin_writer_cross_check,
+    pin_marker_tail_distance,
+    pin_followup_oracle,
     pin_cli,
 )
 
