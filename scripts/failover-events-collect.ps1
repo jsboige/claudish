@@ -188,6 +188,25 @@ param(
     # T2). The first silent rung ends the walk: beyond it nothing was read.
     [int[]]$ReachDepths = @(100000, 1000000, 10000000),
 
+    # #1701 (review 16/12, blocking B1): the reach-fit search. When rule 7 is
+    # about to close a window on the word of the deepest rung, a shallower
+    # answering rung that answered a NEWER line is proof the nesting holds
+    # at the sampled rungs only; a depth in between that answers an OLDER
+    # line proves the reach rung answered from a SMALLER set (ai-01: the
+    # live file only above K about 370000) and the reach is re-measured (see
+    # Test-DockerReachFitWanted). MaxProbes bounds the search; 0 = off (no
+    # search: rule 7 closes on the reach's word alone, the pre-B1
+    # behaviour). Confirm = first confirm step above the converged boundary,
+    # halved down to 1.
+    # A search that ends WITHOUT a verdict is NOT MEASURED, watermark held:
+    # the cap, the tick budget, a probe that answers nothing or is killed at
+    # its bound. Only `no-island` lets rule 7 close. The band
+    # 10000..100000000 costs 31 probes to say no-island (26 bisections and
+    # 5 confirms, measured on the suite's shim), so a lower MaxProbes holds
+    # every window the search is asked on - a deliberate kill, not a saving.
+    [int]$ReachFitMaxProbes = 40,
+    [int]$ReachFitConfirm = 16,
+
     [long]$MaxLogBytes = 5242880,
     [int]$KeepRotated = 5,
 
@@ -590,6 +609,15 @@ $door2Depth = 0
 $crossReadLines = 0
 $degenerateDepths = @()
 $reachRejectedDepth = 0
+$reachFitProbes = 0
+$reachFitStop = ''
+# A reach-fit search that could not CONCLUDE (a probe answered nothing between
+# two answering depths, or the cap / the budget came before a verdict): the
+# nesting of the tail path is not proven up to the reach, rule 7 may not
+# close, the tick is NOT MEASURED.
+$reachFitUnproven = $false
+$reachFitWhy = ''
+$reachFitDepth = 0
 $reachRungs = @()
 $prevRung = $null
 # The depth whose reads produced the verdict: -1 = the ladder was not
@@ -1115,6 +1143,76 @@ if ($res.Ok -and $proofB) {
             if ($leftSettled -and ([bool]$bracket.HasAfter -or -not $door2Beyond -or $spanMin -eq 5256000)) { break }
         }
     }
+
+    # 2b. THE REACH FIT (#1701 review 16/12, blocking B1). Rule 7 is about
+    # to close on the word of the deepest rung, and a deeper rung on a
+    # damaged log answers from a SMALLER set (measured ai-01: the live file
+    # only above K about 370000, 76 862 lines; its first line is older than
+    # the shallower rungs' so nothing in the ladder names it, and it is also
+    # the forward read's after-line). The newest-K sets of a healthy tail
+    # are nested: a depth between a shallower answering rung (Lo, strictly
+    # newer than the reach's T2) and the reach (Hi, T2) answers the reach's
+    # line or a NEWER one - one that answers OLDER is an island whose
+    # newest-K set reaches further back than the reach rung's own. The reach
+    # is then re-measured: Reach/ReachTs = the island's edge (the deepest
+    # depth that still answers older), the rung that was the reach and every
+    # climb probe that left the island are reported degenerate, and the
+    # cross-read below runs at the re-measured reach. No island (healthy
+    # tail) leaves the reach untouched and the closure stands. A search that
+    # could not CONCLUDE is NOT MEASURED, never "no island": a probe that
+    # answered nothing between two answering depths is the tail path
+    # answering LESS as the depth grew (criterion iii), and a cap or the
+    # budget coming before a verdict leaves the nesting unproven.
+    $retainedInsideFit = $false
+    if ($retainedStartUtc -ne '') {
+        $kRetFit = ConvertTo-Rfc3339NanoKey -Value $retainedStartUtc
+        if ($null -ne $kRetFit -and $null -ne $kSinceWin -and $null -ne $kUntilWin -and [string]::CompareOrdinal($kRetFit, $kSinceWin) -ge 0 -and [string]::CompareOrdinal($kRetFit, $kUntilWin) -lt 0) { $retainedInsideFit = $true }
+    }
+    $reachFitWant = Test-DockerReachFitWanted -Rungs $reachRungs -ReachDepth $door2Depth -ReachStartUtc $door2StartUtc -SpanOk $spanOk -Bracket $bracket -RetainedInside $retainedInsideFit
+    if ([bool]$reachFitWant.Wanted -and [int]$ReachFitMaxProbes -gt 0) {
+        $reachFit = New-DockerReachFit -LoDepth ([int]$reachFitWant.LoDepth) -HiDepth ([int]$reachFitWant.HiDepth) -StartTs ([string]$door2StartUtc) -MaxProbes ([int]$ReachFitMaxProbes) -Confirm ([int]$ReachFitConfirm)
+        while ([int]$reachFit.Next -gt 0) {
+            $reachFitDepth = [long]$reachFit.Next
+            $reachFitPhase = [string]$reachFit.Phase
+            $reachFitProbeNo = [int]$reachFit.Probes + 1
+            $reachFitBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
+            if (-not $reachFitBound.Run) {
+                $budgetExhausted = $true
+                $reachFitWhy = 'the tick budget was exhausted before the probe'
+                Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-regress' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('depth={0} skipped: budget exhausted' -f $reachFitDepth))
+                $reachFit.Stop = 'budget'
+                $reachFit.Next = [long]0
+                break
+            }
+            $reachFitOldest = Get-DockerTailOldestLine -Container $Container -Depth ([int]$reachFitDepth) -TimeoutSec $reachFitBound.TimeoutSec
+            $reachFitTs = ''
+            $reachFitWhy = ''
+            try {
+                if ($reachFitOldest.Ok) { $reachFitTs = [string]$reachFitOldest.FirstTs }
+                else { $reachFitWhy = [string]$reachFitOldest.Reason }
+            } catch { $reachFitWhy = 'the probe result is unreadable' }
+            $reachFitNote = ''
+            if ($reachFitWhy -ne '') { $reachFitNote = ' why=' + $reachFitWhy }
+            Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-regress' -ElapsedSec (Get-CollectorElapsedSec) -Detail (('timeout={0}s depth={1} phase={2} probe={3}/{4} band={5}..{6} oldest={7}' -f $reachFitBound.TimeoutSec, $reachFitDepth, $reachFitPhase, $reachFitProbeNo, [int]$ReachFitMaxProbes, [int]$reachFitWant.LoDepth, [int]$reachFitWant.HiDepth, $reachFitTs) + $reachFitNote))
+            $reachFit = Step-DockerReachFit -Fit $reachFit -OldestTs $reachFitTs
+            if ($reachFitWhy -ne '' -and [string]$reachFit.Stop -eq 'no-answer') { $reachFit.Stop = 'refused' }
+        }
+        Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-regress' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('result={0} reach={1} probes={2}' -f [string]$reachFit.Stop, [long]$reachFit.Reach, [int]$reachFit.Probes))
+        $reachFitProbes = [int]$reachFit.Probes
+        $reachFitStop = [string]$reachFit.Stop
+        if ([long]$reachFit.Reach -gt 0) {
+            $door2Depth = [int]$reachFit.Reach
+            $door2StartUtc = [string]$reachFit.ReachTs
+            $reachRejectedDepth = [int]$reachFitWant.HiDepth
+            if (@($degenerateDepths) -notcontains [int]$reachFitWant.HiDepth) { $degenerateDepths = @($degenerateDepths) + @([int]$reachFitWant.HiDepth) }
+            foreach ($fitRejectedDepth in @($reachFit.Rejected)) {
+                if (@($degenerateDepths) -notcontains [int]$fitRejectedDepth) { $degenerateDepths = @($degenerateDepths) + @([int]$fitRejectedDepth) }
+            }
+        }
+        if ([long]$reachFit.Reach -le 0 -and [string]$reachFit.Stop -ne 'no-island') {
+            $reachFitUnproven = $true
+        }
+    }
     if ($spanOk) { $bootReadings = @($bootReadings) + @(, @($spanPool)) }
     if ($null -ne $bracket) { $door1StopUtc = [string]$bracket.StopUtc }
     $bootNow = Test-DockerBootContradiction -InstanceChanged ($bootBoundaryUtc -ne '') -StartedAtUtc $bootBoundaryUtc -SinceUtc $sinceUtc -UntilUtc $untilUtc -WindowLines $pool -OtherLines $bootReadings -ReachStartUtc $door2StartUtc
@@ -1166,7 +1264,7 @@ if ($res.Ok -and $proofB) {
     # --timestamps.
     $bracketOk = $false
     $bracketPool = @()
-    if ($spanOk -and $null -ne $bracket -and $bracket.HasAfter -and $door2Depth -gt 0 -and $door2StartUtc -ne '') {
+    if ($spanOk -and -not $reachFitUnproven -and $null -ne $bracket -and $bracket.HasAfter -and $door2Depth -gt 0 -and $door2StartUtc -ne '') {
         $kT2b = ConvertTo-Rfc3339NanoKey -Value $door2StartUtc
         if ($null -ne $kT2b -and [string]::CompareOrdinal($kT2b, [string]$bracket.AfterKey) -lt 0) {
             $leftUtc = [string]$bracket.BeforeUtc
@@ -1191,11 +1289,21 @@ if ($res.Ok -and $proofB) {
             }
         }
     }
-    $adjudicated = Test-DockerForwardSpan -WindowLines $pool -SinceUtc $sinceUtc -UntilUtc $untilUtc -TailNewestTs $tailNewestTs -TailNewestText $tailNewestText -ReachStartUtc $door2StartUtc -ReachDepth $door2Depth -Door2Lines $door2Lines -SpanOk $spanOk -SpanLines $spanPool -BracketOk $bracketOk -BracketLines $bracketPool -RetainedStartUtc $retainedStartUtc -BootContradiction ([bool]$bootNow.Contradiction) -StartedAtUtc $bootBoundaryUtc -Door1StopUtc $door1StopUtc -SpanUntilUtc $spanUntilUtc
-    $coherence = $adjudicated
-    $closure = [string]$adjudicated.Closure
-    $door1StopUtc = [string]$adjudicated.Door1StopUtc
-    $door2StartUtc = [string]$adjudicated.Door2StartUtc
+    if ($reachFitUnproven) {
+        # NOT MEASURED: the nesting of the tail path is unproven up to the
+        # reach, so the closure the forward read was about to make (rule 7,
+        # on the word of the deepest rung) is not adjudicated.
+        $reachFitBecause = ''
+        if ([string]$reachFitWhy -ne '') { $reachFitBecause = ' (' + [string]$reachFitWhy + ')' }
+        $coherence = @{ Verdict = 'untested'; Reason = (('the reach fit stopped {0} at depth {1} without a verdict{2} - the tail path is not proven nested up to the reach of rung {3} - not measured' -f [string]$reachFitStop, $reachFitDepth, $reachFitBecause, [int]$reachFitWant.HiDepth)) }
+        $closure = ''
+    } else {
+        $adjudicated = Test-DockerForwardSpan -WindowLines $pool -SinceUtc $sinceUtc -UntilUtc $untilUtc -TailNewestTs $tailNewestTs -TailNewestText $tailNewestText -ReachStartUtc $door2StartUtc -ReachDepth $door2Depth -Door2Lines $door2Lines -SpanOk $spanOk -SpanLines $spanPool -BracketOk $bracketOk -BracketLines $bracketPool -RetainedStartUtc $retainedStartUtc -BootContradiction ([bool]$bootNow.Contradiction) -StartedAtUtc $bootBoundaryUtc -Door1StopUtc $door1StopUtc -SpanUntilUtc $spanUntilUtc
+        $coherence = $adjudicated
+        $closure = [string]$adjudicated.Closure
+        $door1StopUtc = [string]$adjudicated.Door1StopUtc
+        $door2StartUtc = [string]$adjudicated.Door2StartUtc
+    }
 }
 # THE LAST WORD ON A LIFE CHANGE (criterion vii). A closure that rests on
 # door 1 alone cannot stand against a life change whose beginning no reading
@@ -1331,6 +1439,11 @@ $record = [PSCustomObject]@{
     # The rung the reach walk REJECTED for answering from a smaller set (a
     # deeper read whose oldest line is newer than the reach so far), 0 = none.
     ReachRejectedDepth = $reachRejectedDepth
+    # #1701 (B1): the reach-fit search - probes spent and how it ended
+    # ('' = not asked, 'island*' = the reach was re-measured to Reach, see
+    # Door2Depth, 'no-island'/'no-answer'/'cap'/'budget' = reach untouched).
+    ReachFitProbes   = $reachFitProbes
+    ReachFitStop     = $reachFitStop
     CrossReadLines   = $crossReadLines
     TailDepth        = $tailDepth
     # #1701: K of the rung whose newest-K set spanned the window (0 = none

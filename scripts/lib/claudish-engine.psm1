@@ -4365,6 +4365,7 @@ function Compare-DockerLineSets {
     $out = @{ Same = 0; LeftOnly = 0; LeftOnlyFirstTs = ''; LeftOnlyLastTs = ''; RightOnly = 0; RightOnlyFirstTs = '' }
     $counts = New-Object System.Collections.Hashtable ([System.StringComparer]::Ordinal)
     $stampOf = New-Object System.Collections.Hashtable ([System.StringComparer]::Ordinal)
+    $rightFirstKey = ''
     foreach ($l in @($Left)) {
         if ([string]::IsNullOrWhiteSpace([string]$l)) { continue }
         $p = ConvertFrom-DockerLogLine -Line ([string]$l)
@@ -4388,7 +4389,10 @@ function Compare-DockerLineSets {
             continue
         }
         $out.RightOnly = [int]$out.RightOnly + 1
-        if ($out.RightOnlyFirstTs -eq '') { $out.RightOnlyFirstTs = [string]$p.Ts }
+        # THE OLDEST RIGHT-ONLY LINE, not the first array slot (#1701 review,
+        # 16/12, N4): the right group is a probe pool too (stdout first,
+        # stderr after it), so "first at" named a slot, not an instant.
+        if ($rightFirstKey -eq '' -or [string]::CompareOrdinal($k, $rightFirstKey) -lt 0) { $rightFirstKey = $k; $out.RightOnlyFirstTs = [string]$p.Ts }
     }
     # The keys begin each identity, so sorting the identities is sorting by
     # time: the first and the last line only the LEFT group holds fall out of
@@ -4591,6 +4595,254 @@ function Get-DockerTailReachStart {
         $out.Count = [int]$out.Count + 1
     }
     return $out
+}
+
+function Test-DockerReachFitWanted {
+    <#
+    .SYNOPSIS
+        Whether rule 7 of Test-DockerForwardSpan is about to close a window
+        on a reach a DEEPER rung may have truncated, so the reach must be
+        re-measured first (#1701, review 16/12, blocking B1). PURE.
+    .DESCRIPTION
+        Measured ai-01: `docker logs --tail K` answers the live file plus the
+        after-hole region up to K about 370000, and the live file ONLY above
+        it (76 862 lines, exit 0). The top rung's first line is OLDER than
+        the shallower rungs' so the ladder's degeneracy test (which compares
+        a rung to the reach so far) names nothing, the reach takes the live
+        file's first line - which is also the forward read's after-line - and
+        rule 7 closes the window as a silence while the after-hole region's
+        [Failover] line lies inside it.
+
+        The newest-K sets of a healthy tail are NESTED: a deeper depth
+        answers an oldest line at-or-before (older, never newer than) a
+        shallower one. WANTED is the precondition of rule 7's closure:
+          - the forward read completed and holds a line at-or-after --until;
+          - it holds a line at-or-before --since, or the retained log starts
+            inside the window (the left side is present);
+          - it agrees with the window read line for line (the log did not
+            move under the collector);
+          - the reach start T2 lies at-or-after that after-line (rule 7);
+          - a shallower answering rung answers a line STRICTLY NEWER than T2
+            (the nesting holds at the sampled rungs) - the search is asked
+            to prove it holds all the way up to the reach.
+        Lo is the DEEPEST such rung, Hi is the reach's own depth. Not wanted
+        is the healthy case where every shallower rung answers the same line
+        as the reach (a log shorter than every rung).
+    #>
+    param(
+        $Rungs,
+        [int]$ReachDepth = 0,
+        [string]$ReachStartUtc = '',
+        [bool]$SpanOk = $false,
+        $Bracket = $null,
+        [bool]$RetainedInside = $false
+    )
+    $no = @{ Wanted = $false; Reason = ''; LoDepth = 0; LoTs = ''; HiDepth = 0 }
+    if (-not $SpanOk) { $no.Reason = 'forward read not measured'; return $no }
+    if ($null -eq $Bracket) { $no.Reason = 'no forward bracket'; return $no }
+    if (-not [bool]$Bracket.HasAfter) { $no.Reason = 'forward read holds no line at-or-after --until'; return $no }
+    if ([int]$Bracket.WindowLacked -gt 0 -or [int]$Bracket.WindowNew -gt 0) { $no.Reason = 'the forward read and the window read disagree: the log moved'; return $no }
+    if (-not ([bool]$Bracket.HasBefore -or $RetainedInside)) { $no.Reason = 'forward read holds no left side (no line at-or-before --since, retained log not inside the window)'; return $no }
+    if ($ReachDepth -le 0 -or $ReachStartUtc -eq '') { $no.Reason = 'no tail reach'; return $no }
+    $kT2 = ConvertTo-Rfc3339NanoKey -Value $ReachStartUtc
+    if ($null -eq $kT2) { $no.Reason = 'reach start unparseable'; return $no }
+    if ([string]::CompareOrdinal($kT2, [string]$Bracket.AfterKey) -lt 0) { $no.Reason = 'the reach lies inside the bracket: the cross-read governs'; return $no }
+    $loD = 0
+    $loTs = ''
+    foreach ($r in @($Rungs)) {
+        if ($null -eq $r) { continue }
+        $d = 0
+        $ts = ''
+        try { $d = [int]$r.Depth; $ts = [string]$r.OldestTs } catch { continue }
+        if ($d -le 0 -or $d -ge $ReachDepth -or $ts -eq '') { continue }
+        $k = ConvertTo-Rfc3339NanoKey -Value $ts
+        if ($null -eq $k) { continue }
+        if ([string]::CompareOrdinal($k, $kT2) -le 0) { continue }
+        if ($d -gt $loD) { $loD = $d; $loTs = $ts }
+    }
+    if ($loD -le 0) { $no.Reason = 'no shallower answering rung answers newer than the reach'; return $no }
+    $no.Wanted = $true
+    $no.Reason = ('rung {0} answers {1}, strictly newer than the reach {2} of rung {3}: the nesting must be proven up to the reach' -f $loD, $loTs, $ReachStartUtc, $ReachDepth)
+    $no.LoDepth = $loD
+    $no.LoTs = $loTs
+    $no.HiDepth = $ReachDepth
+    return $no
+}
+
+function New-DockerReachFit {
+    <#
+    .SYNOPSIS
+        The state of one reach-fit search: bisect [LoDepth, HiDepth] for a
+        depth that answers OLDER than the reach's own line, then confirm
+        above the converged boundary, then climb from the island (#1701
+        review 16/12, blocking B1). PURE.
+    .DESCRIPTION
+        LoDepth answers a line strictly newer than Start (the reach's own
+        line), HiDepth answers exactly Start: a healthy tail answers
+        Start-or-newer at every depth in between (newest-K sets are nested);
+        an OLDER answer is an island - a depth whose newest-K set reaches
+        further back than the reach rung's own - proof that the reach rung
+        answered from a SMALLER set. State (all plain values, immutable
+        through Step-DockerReachFit):
+          Lo, Hi     the bisection bounds; Hi starts at the reach's depth
+          Top        the reach's depth (the band printed in the probe line)
+          Start      the reach's own oldest line, as a sortable key
+          MaxProbes  0 = off; a search that runs out stops 'cap'
+          Confirm    first confirm step above Hi, halved down to 1
+          Probes     probes spent; Next = the depth to probe next (0 = done)
+          Phase      'bisect' | 'confirm' | 'climb'
+          Island, Reach, ReachTs   the island found and its edge so far
+          Rejected   climb probes that left the island (reported degenerate)
+          Stop       '' while running; then 'island' | 'island-edge' |
+                     'island-no-answer' | 'island-cap' | 'no-island' |
+                     'no-answer' | 'cap'
+        Reach > 0 is what the collector acts on: the reach is re-measured to
+        Reach/ReachTs. Every other Stop leaves the reach untouched.
+    #>
+    param(
+        [int]$LoDepth = 0,
+        [int]$HiDepth = 0,
+        [string]$StartTs = '',
+        [int]$MaxProbes = 40,
+        [int]$Confirm = 16
+    )
+    $k = ConvertTo-Rfc3339NanoKey -Value $StartTs
+    $fit = @{ Lo = [long]$LoDepth; Hi = [long]$HiDepth; Top = [long]$HiDepth; Start = [string]$k; MaxProbes = [int]$MaxProbes; Confirm = [int]$Confirm; ConfirmStep = [int]$Confirm; Probes = 0; Phase = 'bisect'; Next = [long]0; Island = [long]0; Reach = [long]0; ReachTs = ''; Stop = ''; Rejected = @() }
+    if ($null -eq $k -or [int]$MaxProbes -le 0 -or [long]$HiDepth -le [long]$LoDepth) {
+        $fit.Stop = 'cap'
+        $fit.Next = [long]0
+        return $fit
+    }
+    Set-DockerReachFitNext -Fit $fit
+    return $fit
+}
+
+function Set-DockerReachFitNext {
+    # Internal: compute Fit.Next from the phase and bounds, or close the
+    # search with its Stop. Mutates the state it is given.
+    param($Fit)
+    $Fit.Next = [long]0
+    if ([string]$Fit.Stop -ne '') { return }
+    if ([int]$Fit.Probes -ge [int]$Fit.MaxProbes) {
+        if ([long]$Fit.Reach -gt 0 -or [long]$Fit.Island -gt 0) { $Fit.Stop = 'island-cap' } else { $Fit.Stop = 'cap' }
+        return
+    }
+    $phase = [string]$Fit.Phase
+    if ($phase -eq 'bisect') {
+        $lo = [long]$Fit.Lo
+        $hi = [long]$Fit.Hi
+        if (($hi - $lo) -gt 1) {
+            $Fit.Next = [long]($lo + [long][math]::Floor(($hi - $lo) / 2))
+        } else {
+            $Fit.Phase = 'confirm'
+            $Fit.ConfirmStep = [int]$Fit.Confirm
+            Set-DockerReachFitNext -Fit $Fit
+        }
+        return
+    }
+    if ($phase -eq 'confirm') {
+        $step = [int]$Fit.ConfirmStep
+        while ($step -ge 1) {
+            $cand = [long]$Fit.Hi + [long]$step
+            if ($cand -lt [long]$Fit.Top) { $Fit.Next = [long]$cand; return }
+            $step = [int][math]::Floor($step / 2)
+        }
+        $Fit.Stop = 'no-island'
+        $Fit.Next = [long]0
+        return
+    }
+    if ($phase -eq 'climb') {
+        $next = [long]$Fit.Reach * 2
+        if ($next -gt 0 -and $next -lt [long]$Fit.Top) { $Fit.Next = [long]$next }
+        else { $Fit.Stop = 'island-edge'; $Fit.Next = [long]0 }
+        return
+    }
+    $Fit.Stop = 'cap'
+    $Fit.Next = [long]0
+}
+
+function Step-DockerReachFit {
+    <#
+    .SYNOPSIS
+        One probe of the reach-fit search answered: the next state (#1701
+        review 16/12, blocking B1). PURE - the state given is never modified,
+        a new state is returned.
+    .DESCRIPTION
+        The depth probed is Fit.Next and OldestTs is that probe's oldest
+        stamped line ('' = it answered nothing). One step:
+          bisect   OLDER than Start -> island found, phase 'climb';
+                   SAME as Start -> Hi = depth (narrow the deep side);
+                   NEWER than Start -> Lo = depth (narrow the shallow side);
+                   no answer -> Stop 'no-answer'.
+          confirm  a candidate above Hi (Hi + Confirm, halved to 1):
+                   OLDER -> island found; anything else -> next candidate;
+                   exhausted -> Stop 'no-island'.
+          climb    depth = Reach x 2: OLDER than ReachTs -> the island goes
+                   on (Reach moves); otherwise the climb left the island:
+                   the depth is Rejected and Stop is 'island' (or
+                   'island-no-answer'); at or above Top -> 'island-edge'.
+        The cap (MaxProbes) closes any phase 'cap' (no island known) or
+        'island-cap' (an island is known: the collector still re-measures).
+    #>
+    param($Fit, [string]$OldestTs = '')
+    $f = @{
+        Lo = [long]$Fit.Lo; Hi = [long]$Fit.Hi; Top = [long]$Fit.Top; Start = [string]$Fit.Start
+        MaxProbes = [int]$Fit.MaxProbes; Confirm = [int]$Fit.Confirm; ConfirmStep = [int]$Fit.ConfirmStep
+        Probes = [int]$Fit.Probes; Phase = [string]$Fit.Phase; Next = [long]0
+        Island = [long]$Fit.Island; Reach = [long]$Fit.Reach; ReachTs = [string]$Fit.ReachTs
+        Stop = [string]$Fit.Stop; Rejected = @($Fit.Rejected)
+    }
+    if ([string]$f.Stop -ne '') { $f.Next = [long]0; return $f }
+    if ([int]$f.Probes -ge [int]$f.MaxProbes) {
+        if ([long]$f.Reach -gt 0 -or [long]$f.Island -gt 0) { $f.Stop = 'island-cap' } else { $f.Stop = 'cap' }
+        $f.Next = [long]0
+        return $f
+    }
+    $d = [long]$Fit.Next
+    if ($d -le 0) {
+        if ([long]$f.Reach -gt 0 -or [long]$f.Island -gt 0) { $f.Stop = 'island-cap' } else { $f.Stop = 'cap' }
+        $f.Next = [long]0
+        return $f
+    }
+    $f.Probes = [int]$f.Probes + 1
+    $k = $null
+    if ($OldestTs -ne '') { $k = ConvertTo-Rfc3339NanoKey -Value $OldestTs }
+    $phase = [string]$f.Phase
+    if ($phase -eq 'bisect') {
+        if ($null -eq $k) {
+            $f.Stop = 'no-answer'
+        } elseif ([string]::CompareOrdinal($k, $f.Start) -lt 0) {
+            $f.Island = $d; $f.Reach = $d; $f.ReachTs = $OldestTs; $f.Phase = 'climb'
+        } elseif ([string]::CompareOrdinal($k, $f.Start) -eq 0) {
+            $f.Hi = $d
+        } else {
+            $f.Lo = $d
+        }
+    } elseif ($phase -eq 'confirm') {
+        if ($null -ne $k -and [string]::CompareOrdinal($k, $f.Start) -lt 0) {
+            $f.Island = $d; $f.Reach = $d; $f.ReachTs = $OldestTs; $f.Phase = 'climb'
+        } else {
+            $f.ConfirmStep = [int][math]::Floor([int]$f.ConfirmStep / 2)
+        }
+    } elseif ($phase -eq 'climb') {
+        $kReach = $null
+        if ([string]$f.ReachTs -ne '') { $kReach = ConvertTo-Rfc3339NanoKey -Value ([string]$f.ReachTs) }
+        if ($null -eq $k) {
+            $f.Rejected = @($f.Rejected) + @($d); $f.Stop = 'island-no-answer'
+        } elseif ($null -ne $kReach -and [string]::CompareOrdinal($k, $kReach) -lt 0) {
+            $f.Reach = $d; $f.ReachTs = $OldestTs
+        } else {
+            $f.Rejected = @($f.Rejected) + @($d); $f.Stop = 'island'
+        }
+    } else {
+        $f.Stop = 'cap'
+    }
+    if ([string]$f.Stop -eq '' -and [string]$f.Phase -eq 'bisect' -and (([long]$f.Hi - [long]$f.Lo) -le 1)) {
+        $f.Phase = 'confirm'
+        $f.ConfirmStep = [int]$f.Confirm
+    }
+    Set-DockerReachFitNext -Fit $f
+    return $f
 }
 
 function Test-DockerWindowTailSpan {
@@ -4903,6 +5155,17 @@ function Test-DockerForwardSpan {
                that LACKS a line the forward read holds at-or-after T2 (the part
                of the bracket the newest-K set covers) -> 'doors-disagree': the
                tail path missed lines that exist.
+        THE REACH IS FITTED BEFORE RULE 7 CLOSES (review 16/12, blocking
+        B1). Rule 7 trusts the deepest rung's own line. Measured ai-01: a
+        deeper rung answers from a SMALLER set above a ceiling, and its
+        first line is then OLDER than the shallower rungs' - nothing in the
+        ladder names it, and rule 7 closed a window no read had spanned. The
+        collector runs the reach fit (Test-DockerReachFitWanted, then
+        Step-DockerReachFit) BEFORE it calls this function: a depth between
+        the rungs that answers OLDER than the reach re-measures it
+        (Door2StartUtc moves back, the rules above adjudicate the bracket),
+        and a search that ends without a verdict never reaches this
+        function - the tick is NOT MEASURED.
         RESIDUAL RISK, stated rather than hidden: a hole whose after-hole
         lines are all OLDER than door 2's deepest answering depth is
         invisible to both doors, and rule 7 would then accept the bracket.
@@ -5632,6 +5895,9 @@ Export-ModuleMember -Function @(
     'Get-DockerLinesExtent'
     'Test-DockerTailRungDegenerate'
     'Get-DockerTailReachStart'
+    'Test-DockerReachFitWanted'
+    'New-DockerReachFit'
+    'Step-DockerReachFit'
     'Compare-DockerLineSets'
     'Test-DockerRungSpans'
     'Test-DockerWindowTailSpan'
