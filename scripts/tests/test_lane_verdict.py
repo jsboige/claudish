@@ -138,8 +138,8 @@ class VerdictTests(unittest.TestCase):
 
     def test_missing_workspace_is_a_named_bucket(self):
         result = self.compute([row(workspace="-")], [])
-        entry = result["entries"]["myia-po-2027:(non attribué)"]
-        self.assertEqual(entry["verdict"], "non attribué")
+        entry = result["entries"]["myia-po-2027:(non attribue)"]
+        self.assertEqual(entry["verdict"], "non attribue")
 
     def test_sessions_map_resolves_a_missing_workspace(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -179,6 +179,21 @@ class CliTests(unittest.TestCase):
             self.assertEqual(saved["entries"]["myia-po-2027:claudish"]["verdict"], "produit")
             self.assertEqual(saved["entries"]["myia-po-2027:CoursIA-2"]["verdict"], "arrete")
             self.assertEqual(saved["ledger"]["lines"], 1)
+
+    def test_compact_prints_the_table_only_and_dir_is_an_alias(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_ledger(tmp, [row(out=500)])
+            prs = pathlib.Path(tmp) / "prs.json"
+            prs.write_text("[]", encoding="utf-8")
+            done = self.run_cli("--dir", tmp, "--now", NOW, "--hours", "24", "--compact",
+                                "--prs", str(prs))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("myia-po-2027:claudish", done.stdout)
+            self.assertIn("sous le seuil", done.stdout)
+            self.assertNotIn("Verdict par lane", done.stdout)
+            self.assertNotIn("Angles morts", done.stdout)
+            self.assertNotIn("journal :", done.stdout)
+            self.assertTrue(all(ord(c) < 128 for c in done.stdout))
 
     def test_empty_ledger_is_not_a_verdict(self):
         with tempfile.TemporaryDirectory() as tmp:

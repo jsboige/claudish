@@ -144,7 +144,7 @@ def lane_of(row, sessions=None):
     if (not workspace or workspace == '-') and sessions:
         workspace = sessions.get(machine + ':' + (row.get('session8') or ''))
     if not workspace or workspace in ('-', '.tmp', 'c23'):
-        workspace = '(non attribué)'
+        workspace = '(non attribue)'
     return str(machine) + ':' + str(workspace)
 
 
@@ -313,7 +313,7 @@ def doublon_pairs(session_spans, gap_minutes):
     return pairs
 
 
-def compute(rows, items, declared, since, until, gap, seuil_out, sessions=None, pr_source='—'):
+def compute(rows, items, declared, since, until, gap, seuil_out, sessions=None, pr_source='-'):
     groups = collections.defaultdict(list)
     for row in rows:
         groups[lane_of(row, sessions)].append(row)
@@ -354,15 +354,15 @@ def compute(rows, items, declared, since, until, gap, seuil_out, sessions=None, 
             verdict = 'arrete'
         else:
             verdict = 'sous le seuil'
-        if lane.endswith(':(non attribué)'):
-            verdict = 'non attribué'
+        if lane.endswith(':(non attribue)'):
+            verdict = 'non attribue'
         entry['verdict'] = verdict
         notes = []
         if verdict == 'doublon':
             notes.append('sessions ' + ', '.join(a + ' & ' + b for a, b in entry['doublon']))
         if verdict == 'arrete':
             notes.append('0 ligne lue ; sidecar AUTONOMOUS possible (n\'ecrit rien)')
-        if verdict == 'non attribué':
+        if verdict == 'non attribue':
             notes.append('workspace absent du journal')
         entry['notes'] = '; '.join(notes)
         entries[lane] = entry
@@ -382,35 +382,47 @@ def tok(value):
     return f'{value / 1000:.0f}k' if value else '0'
 
 
-def render(result, ledger_info):
+def render(result, ledger_info, compact=False):
+    """Plain ASCII on purpose: a cp1252 hub console, a grep, a paste on #362."""
     entries = result['entries']
     window = result['window']
-    lines = [f"Verdict par lane -- fenetre {window['since']} .. {window['until']} "
-             f"(seuil out {result['seuil_out']}, gap {result['gap_minutes']} min)"]
-    lines.append(f"journal : {ledger_info['lines']} lignes lues, {ledger_info['malformed']} illisibles, "
-                 f"{len(ledger_info['missing'])} fichier(s) absent(s) ; PR : {result['pr_source']}")
-    if 'indisponible' in result['pr_source'] or 'illisible' in result['pr_source']:
-        lines.append("ATTENTION PR non lues : les colonnes PR et les verdicts produit / consomme sans produire "
-                     "ne sont pas concluants.")
+    lines = []
+    warn = ("ATTENTION PR non lues : les colonnes PR et les verdicts produit / consomme sans produire "
+            "ne sont pas concluants.")
+    pr_blind = 'indisponible' in result['pr_source'] or 'illisible' in result['pr_source']
+    if not compact:
+        lines.append(f"Verdict par lane -- fenetre {window['since']} .. {window['until']} "
+                     f"(seuil out {result['seuil_out']}, gap {result['gap_minutes']} min)")
+        lines.append(f"journal : {ledger_info['lines']} lignes lues, {ledger_info['malformed']} illisibles, "
+                     f"{len(ledger_info['missing'])} fichier(s) absent(s) ; PR : {result['pr_source']}")
+        if pr_blind:
+            lines.append(warn)
+    elif pr_blind:
+        print(warn, file=sys.stderr)
     header = ('lane', 'verdict', 'PR c/m', 'out', 'PAYG out', 'req', 'tirs', 'sess', 'note')
+    if compact:
+        header = header[:-1]
     table = [header]
     for lane in sorted(entries):
         e = entries[lane]
-        table.append((lane, e['verdict'], f"{e['pr_created']}/{e['pr_merged']}", tok(e['out']),
-                      tok(e['payg_out']), str(e['requests']), str(e['fires']),
-                      str(e['cron_sessions']), e['notes']))
+        row = (lane, e['verdict'], f"{e['pr_created']}/{e['pr_merged']}", tok(e['out']),
+               tok(e['payg_out']), str(e['requests']), str(e['fires']),
+               str(e['cron_sessions']), e['notes'])
+        table.append(row[:-1] if compact else row)
     widths = [max(len(str(row[i])) for row in table) for i in range(len(header))]
     for row in table:
         lines.append('  '.join(str(row[i]).ljust(widths[i]) for i in range(len(header))).rstrip())
+    if compact:
+        return '\n'.join(lines)
     unattributed = result['unattributed_prs']
     for seat, counter in rollup(entries).items():
         parts = ', '.join(f'{name}={counter[name]}' for name in VERDICTS if counter.get(name))
-        extra = f", non attribué={counter['non attribué']}" if counter.get('non attribué') else ''
+        extra = f", non attribue={counter['non attribue']}" if counter.get('non attribue') else ''
         lines.append(f"  {seat}: {parts}{extra}")
-    lines.append(f"PR non attribuées sur la fenêtre : {unattributed['created']} créée(s), "
-                 f"{unattributed['merged']} fusionnée(s) -- jamais comptées à une lane.")
-    lines.append("Angles morts : un sidecar AUTONOMOUS n'écrit aucune ligne (une lane peut lire arrete à tort) ; "
-                 "une session qui enchaîne ses tours masque ses tirs ; un tir sans requête est invisible ; "
+    lines.append(f"PR non attribuees sur la fenetre : {unattributed['created']} creee(s), "
+                 f"{unattributed['merged']} fusionnee(s) -- jamais comptees a une lane.")
+    lines.append("Angles morts : un sidecar AUTONOMOUS n'ecrit aucune ligne (une lane peut lire arrete a tort) ; "
+                 "une session qui enchaine ses tours masque ses tirs ; un tir sans requete est invisible ; "
                  "un cron de 3 h ou plus a besoin de plusieurs jours de journal ; "
                  "l'attribution d'une PR ne lit que la ligne Grain: ou le trailer Lane: (perdu au squash).")
     return '\n'.join(lines)
@@ -419,7 +431,11 @@ def render(result, ledger_info):
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Verdict par lane : roster + journal d\'usage + PR (#362)')
     parser.add_argument('ledgers', nargs='*', type=Path)
-    parser.add_argument('--ledger-dir', type=Path)
+    parser.add_argument('--ledger-dir', '--dir', dest='ledger_dir', type=Path,
+                        help="dossier des usage-YYYY-MM-DD.ndjson (defaut : la carte du hub, "
+                             "D:/claudish-captures/usage-ledger)")
+    parser.add_argument('--compact', action='store_true',
+                        help="table seule : lane, verdict et chiffres, sans notes ni prose")
     parser.add_argument('--hours', type=float, default=24)
     parser.add_argument('--now')
     parser.add_argument('--gap', type=float, default=12)
@@ -448,7 +464,7 @@ def main(argv=None):
                      sessions=sessions, pr_source=pr_source)
     result['ledger'] = info
     result['rollup'] = rollup(result['entries'])
-    print(render(result, info))
+    print(render(result, info, compact=args.compact))
     if args.json:
         Path(args.json).write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
     return 0
