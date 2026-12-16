@@ -6,8 +6,8 @@ THE QUESTION THIS FILE SERVES
 -----------------------------
 The user (15/12): "les lanes doivent te répondre par message pour que tu ai la
 version officielle complète". The OFFICIAL cron of a lane is the `CronList`
-output it sends back in a DM titled `cron-table <machine:workspace>` -- never a
-reading of the usage ledger. `~/.claudish/cron-declared.json` (schema
+output it sends back in a DM titled `cron-table <machine:workspace>` (or a reply
+on that thread, `Re: cron-table …`) -- never a reading of the usage ledger. `~/.claudish/cron-declared.json` (schema
 `cron-declared/1`) is the registry `lane-board.py` compares with the wanted
 cadence (`nominal.period_min`). This script replaces the hand copy of those DMs
 into the registry.
@@ -116,6 +116,9 @@ JOB = re.compile(
 NEXT_RUN = re.compile(r'next run\s+(.+?(?:am|pm))(?:\s*\([^)]*\))?\s*(?:local\s*)?:\s*(.*)$',
                       re.IGNORECASE)
 NOT_OFFICIAL = re.compile(r'pas la version officielle|not the official', re.IGNORECASE)
+# A lane answering the coordinator's relance replies on its thread: "Re: cron-table <seat>" is
+# the same official answer as "cron-table <seat>" (15/12, po-2028:CoursIA-2 was ignored for it).
+REPLY_PREFIX = re.compile(r'^\s*(?:(?:re|tr|fwd?)\s*:\s*)+', re.IGNORECASE)
 STATED = re.compile(r'expression\s*:?\s*`?(' + CRON_FIELD + r'(?:[ \t]+' + CRON_FIELD + r'){4})`?',
                     re.IGNORECASE)
 DASHED = re.compile(
@@ -331,7 +334,7 @@ def ingest(registry, messages, tz_offset_h=1, subject_prefix='cron-table'):
         seat = str(message.get('from', '')).strip()
         msg_id = str(message.get('id', '')).strip()
         subject = message.get('subject')
-        if subject is not None and not str(subject).lower().startswith(subject_prefix):
+        if subject is not None and not REPLY_PREFIX.sub('', str(subject)).lower().startswith(subject_prefix):
             lines.append(f'IGNORÉ  {seat or "?"} {msg_id} : sujet hors `{subject_prefix}`')
             continue
         if NOT_OFFICIAL.search(str(subject or '')) or NOT_OFFICIAL.search(str(message.get('body', ''))):

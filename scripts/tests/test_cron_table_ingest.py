@@ -298,6 +298,21 @@ class IngestTests(unittest.TestCase):
         self.assertEqual(sorted(verdicts), sorted(["MIS", "PÉRIMÉ", "NOUVEAU", "ILLISIBLE", "IGNORÉ"]))
         self.assertIn("(avant : 41 */4 * * *)", next(line for line in lines if " m:old " in line))
 
+    def test_a_reply_on_the_relance_thread_is_filed(self):
+        # 15/12: po-2028:CoursIA-2 answered the coordinator's relance with
+        # "Re: cron-table … — relevé à confirmer"; the subject filter ignored it.
+        reg = registry()
+        lines, unread, changed = MOD.ingest(reg, [
+            message("m:a", RAW, msg_id="re", subject="Re: cron-table m:a — relevé à confirmer"),
+            message("m:b", RAW, msg_id="tr", subject="RE: TR: cron-table m:b"),
+            message("m:c", RAW, msg_id="other", subject="Re: autre chose, cron-table plus loin")])
+        self.assertTrue(changed)
+        self.assertEqual(unread, 0)
+        self.assertEqual(reg["seats"]["m:a"]["source_msg"], "re")
+        self.assertEqual(reg["seats"]["m:b"]["source_msg"], "tr")
+        self.assertNotIn("m:c", reg["seats"])
+        self.assertTrue(any(line.startswith("IGNORÉ") and " other " in line for line in lines))
+
     def test_a_dm_declaring_itself_not_official_never_overwrites(self):
         # 15/12: a duplicate session of ai-01:CoursIA sent "No scheduled jobs" 15 s AFTER the
         # titular's official CronList; filing it would have erased the official cron.
