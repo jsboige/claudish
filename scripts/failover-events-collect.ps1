@@ -436,7 +436,9 @@ function Write-CollectorState {
 
 function Get-InstanceId {
     # Per-process id published at /health (#156). A probe failure is not a
-    # collection failure: the id is recorded as '' and the tick carries on.
+    # collection failure: the tick's RECORD carries the id as '' and the tick
+    # carries on; the STATE keeps the id it remembered (#1771 N8 - a probe
+    # that answered nothing is not an observation).
     # The bound comes from the tick's budget (#1247), capped at 5 s.
     param([int]$TimeoutSec = 5)
     if ([string]::IsNullOrWhiteSpace($HealthUrl)) { return $null }
@@ -1167,6 +1169,14 @@ if (-not [string]::IsNullOrWhiteSpace($HealthUrl)) {
 $prevInstance = ''
 if ($null -ne $state) { try { $prevInstance = [string]$state.InstanceId } catch { $prevInstance = '' } }
 $instanceChanged = ($null -ne $instanceId -and $prevInstance -ne '' -and $instanceId -ne $prevInstance)
+# #1771 (N8): the id the STATE carries forward. A probe that RAN and answered
+# nothing is as little an observation as one skipped for budget (measured
+# po-2024, 16/12: one unreachable /health at 11:30:02Z wrote '' over the
+# remembered id, and the tick that followed compared the new id with that
+# empty string - the host's reboot was flagged by no tick). The record keeps
+# the probe's own reading ('' on that tick); the state keeps what it knew.
+$instanceKept = "$instanceId"
+if ($healthSkipped -or [string]::IsNullOrEmpty("$instanceId")) { $instanceKept = $prevInstance }
 
 # #782: on the tick that discovers a NEW instanceId, read the container's
 # StartedAt (host clock — one bounded docker inspect) and attribute each kept
@@ -1237,6 +1247,15 @@ if ($bootKnownStart -ne '') {
     $kBoot = ConvertTo-Rfc3339NanoKey -Value $bootKnownStart
     if ($null -ne $kBoot -and $null -ne $kSinceWin -and $null -ne $kUntilWin -and [string]::CompareOrdinal($kBoot, $kSinceWin) -ge 0 -and [string]::CompareOrdinal($kBoot, $kUntilWin) -lt 0) { $bootBoundaryUtc = $bootKnownStart }
 }
+# #1771 (N3): a change whose start lies AHEAD of the window being read (at or
+# after its end) is judged by no reading this tick holds: a backlog still
+# closing windows the previous life wrote, or the seconds between a window's
+# close and the /health call. It is neither inside the window nor left behind
+# - it stays PENDING (PendingBoot below) until a window that holds it is read,
+# where the criterion-vii judgement runs, or a MEASURED closure takes the
+# watermark past it.
+$bootAhead = $false
+if ($bootKnownStart -ne '' -and $null -ne $kBoot -and $null -ne $kUntilWin -and [string]::CompareOrdinal($kBoot, $kUntilWin) -ge 0) { $bootAhead = $true }
 
 # THE LAST WORD WHEN NO RUNG SPANNED THE WINDOW (#1701, criteria i and ii).
 # `deeper than the ladder` is not a verdict: ai-01 sat on it for 323 ticks
@@ -1376,7 +1395,9 @@ if ($res.Ok -and $proofB) {
     # could not CONCLUDE is NOT MEASURED, never "no island": a probe that
     # answered nothing between two answering depths is the tail path
     # answering LESS as the depth grew (criterion iii), and a cap or the
-    # budget coming before a verdict leaves the nesting unproven.
+    # budget coming before a verdict leaves the nesting unproven. That holds
+    # for a probe of the CONFIRM phase too (#1771 N7, ai-01's probe R4b: two
+    # silent candidates above the boundary used to halve on to no-island).
     $retainedInsideFit = $false
     if ($retainedStartUtc -ne '') {
         $kRetFit = ConvertTo-Rfc3339NanoKey -Value $retainedStartUtc
@@ -1409,7 +1430,7 @@ if ($res.Ok -and $proofB) {
             if ($reachFitWhy -ne '') { $reachFitNote = ' why=' + $reachFitWhy }
             Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-regress' -ElapsedSec (Get-CollectorElapsedSec) -Detail (('timeout={0}s depth={1} phase={2} probe={3}/{4} band={5}..{6} oldest={7}' -f $reachFitBound.TimeoutSec, $reachFitDepth, $reachFitPhase, $reachFitProbeNo, [int]$ReachFitMaxProbes, [int]$reachFitWant.LoDepth, [int]$reachFitWant.HiDepth, $reachFitTs) + $reachFitNote))
             $reachFit = Step-DockerReachFit -Fit $reachFit -OldestTs $reachFitTs
-            if ($reachFitWhy -ne '' -and [string]$reachFit.Stop -eq 'no-answer') { $reachFit.Stop = 'refused' }
+            if ($reachFitWhy -ne '' -and ([string]$reachFit.Stop -eq 'no-answer' -or [string]$reachFit.Stop -eq 'confirm-no-answer')) { $reachFit.Stop = 'refused' }
         }
         Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-regress' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('result={0} reach={1} probes={2}' -f [string]$reachFit.Stop, [long]$reachFit.Reach, [int]$reachFit.Probes))
         $reachFitProbes = [int]$reachFit.Probes
@@ -1547,9 +1568,13 @@ $measured = $res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence.Verdi
 # #1701 (criterion vii): the life change this tick could not clear travels
 # with the state while the window that holds it stays NOT MEASURED (review
 # 15/12, blocking item 5). Dropped as soon as a window is measured.
+# #1771 (N3): a start AHEAD of the window is carried on a MEASURED tick too
+# (the two backlog windows of the pin close, each handing the change on); a
+# start left behind by a measured closure still drops it. The id carried is
+# the one the state keeps (N8), and the start is the one this tick knows.
 $bootPendingOut = $null
-if (-not $measured -and ($bootBoundaryUtc -ne '' -or $bootStartUnknown)) {
-    $bootPendingOut = @{ StartedAtUtc = $bootBoundaryUtc; InstanceId = "$instanceId"; SinceUtc = $sinceUtc }
+if ($bootAhead -or (-not $measured -and ($bootBoundaryUtc -ne '' -or $bootStartUnknown))) {
+    $bootPendingOut = @{ StartedAtUtc = $bootKnownStart; InstanceId = $instanceKept; SinceUtc = $sinceUtc }
 }
 
 
@@ -1655,7 +1680,10 @@ $record = [PSCustomObject]@{
     ReachRejectedDepth = $reachRejectedDepth
     # #1701 (B1): the reach-fit search - probes spent and how it ended
     # ('' = not asked, 'island*' = the reach was re-measured to Reach, see
-    # Door2Depth, 'no-island'/'no-answer'/'cap'/'budget' = reach untouched).
+    # Door2Depth, 'no-island'/'no-answer'/'cap'/'budget' = reach untouched;
+    # 'refused' = a probe of ANY phase did not complete or answered nothing -
+    # the module's 'no-answer' and 'confirm-no-answer' (#1771 N7), reach
+    # untouched, the tick not measured).
     ReachFitProbes   = $reachFitProbes
     ReachFitStop     = $reachFitStop
     CrossReadLines   = $crossReadLines
@@ -1774,11 +1802,10 @@ if ($measured) {
 } else {
     $newState | Add-Member NoteProperty Seen @($seen | Where-Object { $null -ne $_ }) -Force
 }
-if ($healthSkipped) {
-    $newState | Add-Member NoteProperty InstanceId $prevInstance -Force
-} else {
-    $newState | Add-Member NoteProperty InstanceId "$instanceId" -Force
-}
+# The id the state keeps: the one this tick's probe answered, else - a probe
+# skipped for budget, not configured, or one that ran and answered nothing -
+# the one it remembered (#422 failure shape, #1771 N8).
+$newState | Add-Member NoteProperty InstanceId $instanceKept -Force
 Write-Output (Format-CollectorStepLine -Step 'state-write' -ElapsedSec (Get-CollectorElapsedSec) -Detail (('measured={0} watermark={1}' -f $measured, $watermark.Reason) + $skipNote))
 Write-CollectorState -State $newState
 
