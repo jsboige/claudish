@@ -109,7 +109,7 @@ Gotchas (internals, capture reading, incidents: `docs/reference/relay-internals.
 
 ## Budget Failover (v7.2+)
 
-Substitutes the *model itself* for a whole **role** (`opus`/`sonnet`/`haiku`/`fable`) when that role's metered plan is exhausted — a subscription concern, distinct from `FallbackHandler` (provider swap, a transport concern); they compose. Every substitution is **announced** (`applyFailoverNotices`); none may ever throw. **Notices state facts, never instructions** (doctrine 2026-08-23). Detail: `docs/reference/budget-failover.md`.
+Substitutes the *model itself* for a whole **role** (`opus`/`sonnet`/`haiku`/`fable`) when that role's metered plan is exhausted — a subscription concern, distinct from `FallbackHandler` (provider swap, a transport concern); they compose. Every substitution is **announced** (`applyFailoverNotices`); none may ever throw. **Notices state facts, never instructions** (doctrine 2026-08-23; one user exception, 16/12: the GPT finish-the-mandate note, `CLAUDISH_CODEX_SERVING_NOTE`). Detail: `docs/reference/budget-failover.md`.
 
 - **A role's failover is an ordered list of steps** (`CLAUDISH_FAILOVER_<ROLE>`, `>`-separated; the last step is typically PAYG).
 - **A wall is keyed by provider BUCKET, never by role (#275)**: a qualifying refusal while serving the nominal walls `bucket(nominal)`; only a request whose resolved nominal sits in a walled bucket diverts to *its* role's cascade. A bare `claude-*` takes a per-model native bucket and never consults `route()`. Config-arms (`CLAUDISH_FAILOVER_ACTIVE`) divert the whole role; a `role@machine` piece diverts only that machine's requests.

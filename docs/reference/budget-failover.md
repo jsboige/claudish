@@ -595,6 +595,8 @@ Substitutes the *model itself* for a whole **role** (`opus`/`sonnet`/`haiku`/`fa
 **Three notice moments, two channels**, centralized in `applyFailoverNotices` so `ComposedHandler` *and* `NativeHandler` are covered: at **condensation** (appended to the `/compact` message — the one moment context is rebuilt anyway — naming the currently-resolved step and its depth); at the **moment of failover** (prepended as stream content block 0, every real block's `index` shifted `+1`, re-fired when the resolved step changes mid-session); and on **recovery** (symmetric, so the model recalibrates after the nominal returns). None of the three may throw — a missing notice beats a broken stream, and a thrown error would turn a working condensation into a failed one.
 
 > ⚠ **Notices state facts, never instructions — doctrine 2026-08-23.** The recovery notice originally told the agent to "resume your normal capability and **risk appetite**" and to "clean up any over-conservative decisions made under the substitute". Arriving unexplained in content block 0, that was indistinguishable from a prompt injection: it was reported as one on 2026-08-23 by a fleet agent whose security reflex fired correctly, before being traced back to our own code. Rewritten factual in #126 ("Capability note: …", plus a "Remaining fallbacks: …" depth enumeration after the step being served). Standing rule for any new notice: which role, which model, which direction — state capability or scope, never risk posture, and never ask an agent to undo decisions it already made.
+>
+> **One exception, decided by the user on 16/12/2026** (verbatim: « Est-ce que tu peux rajouter l'instruction de failover pour les modèles OpenAI, leur intiment de ne pas cloturer leurs session sans avoir complètement finalisé leur mandat? On a le pb en ce moment sur les sièges Terra, mais le failover des sièges Opus est encore plus critique »). GPT models serving a Claude Code agent end their turn before the mandate is done, and the cost of that is a slowed fleet, measured during the earlier Anthropic weekly walls. So a GPT serve may carry ONE instruction: finish the mandate before stopping. It rides `CLAUDISH_CODEX_SERVING_NOTE` (below), which reaches every GPT serve, the nominal included, and/or a cascade `_NOTE` on a GPT step. Every other rule of this doctrine holds: no risk posture, no undoing of past decisions, and nothing beyond that one sentence.
 
 **A role's failover is an ordered list of steps, not a single target.** `CLAUDISH_FAILOVER_<ROLE>` is `>`-separated: step 0 serves when the nominal walls, step 1 when step 0 *also* walls, and so on; the last step is typically PAYG, which has no weekly wall. Opus→GLM is not a special route — it is Opus→Qwen with Qwen also dead, falling through to Qwen's own successor. GLM is a **rolling ~5h window** (it dies *and* restarts every 5h, unlike Qwen's consumable weekly pool), so PAYG naturally fills GLM's holes with no extra routing.
 
@@ -654,6 +656,25 @@ With the switch **unset, empty or unusable = ON**, the lane closes the loop: the
 **What is measured, and what is not.** The wire is proven: the blob leaves in the signature, and the next request of the same conversation carries it back as a `reasoning` item (pins in `thinking-signature-roundtrip.test.ts`, run against a stub upstream — no provider call, no token). The **backend's answer to that shape is NOT measured**: the probe that accepted a replayed item verbatim is of 2026-08-28 and was not re-run. The reading on the hub after deployment is the pair of numbers on the REASONING marker — `encrypted=` (what the backend gave) and `replayed=` (what the request sent back) — read over a tool loop.
 
 The **summary** is NOT carried: whether the reasoning summary should become a `thinking` block instead of answer text is the separate decision of #1208 (site 2), untouched here.
+
+### `CLAUDISH_CODEX_SERVING_NOTE`
+
+The finish-the-mandate note (user decision 16/12, quoted under the doctrine above). The knob holds a text, and `CodexAPIFormat.buildPayload` appends it to the `instructions` of every Responses-API payload. That covers both the `cx@` Codex lane and the `oai@` GPT lane, so every request a GPT model serves gets the note. The adapter cannot tell why a GPT model serves, and the note does not depend on it:
+- a machine nominal: Terra on the seats listed in `CLAUDISH_MACHINE_NOMINAL`;
+- a cascade step: Opus → Sol, Fable → Astra, Haiku → Luna;
+- a one-shot overload walk;
+- an explicit `cx@` pin, as used by the `terra` / `sol` / `luna` agents.
+
+The cascade `_NOTE` alone cannot do this. A nominal attempt (`stepIndex -1`) carries no serving note, so a Terra seat whose nominal is Terra would never see it.
+
+**Behaviour**
+- **Unset or blank means inert.** The payload stays byte for byte what it was before the knob. The value is re-read on every request; in a container a new value enters at the next recreate (#310), and the compose `environment:` line carries an empty default.
+- **The note goes last**, after a blank line. The Responses API caches by prefix, and a constant tail leaves every earlier byte where it was.
+- **The note is added once.** If the instructions already contain the exact text, for instance a cascade `_NOTE` with the same words, nothing is appended. Arming both knobs with one text therefore never doubles the instruction.
+- **The client never sees it.** No banner, nothing in the response, nothing in assistant history. A cascade `_NOTE`, by contrast, also rides the client-visible banner, and the #747 strip leaves that tail in history.
+- **Proof of deployment.** `docker logs` shows one `[CodexServingNote] armed len=<n> sha256=<8 hex>` line per transition (armed, changed, disarmed), never one per request. The text itself is never printed.
+
+**What is not measured**: whether GPT models finish more mandates with the note. The reading after deployment is the per-seat turn shape: early stops on Terra seats, and Opus seats served by Sol during a wall.
 
 # #654 — in-flight token budget per endpoint (2026-10-24)
 

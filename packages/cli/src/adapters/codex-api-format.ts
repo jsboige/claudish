@@ -11,6 +11,7 @@
  * This format handles Codex models only. All other OpenAI models use OpenAIAPIFormat.
  */
 
+import { createHash } from "node:crypto";
 import { BaseAPIFormat, type AdapterResult, matchesModelFamily } from "./base-api-format.js";
 import { mapToolChoiceToResponsesAPI } from "../handlers/shared/format/openai-tools.js";
 import { carriedSignaturesOf } from "../handlers/shared/format/openai-messages.js";
@@ -89,6 +90,90 @@ export function resolveCodexEffort(
     if (key === "*" && fallback === null) fallback = level;
   }
   return fallback ?? DEFAULT_CODEX_EFFORT;
+}
+
+/** Every transition line starts with this; `grep -F '[CodexServingNote]'` counts them all. */
+export const CODEX_SERVING_NOTE_PREFIX = "[CodexServingNote]";
+
+/**
+ * Finish-the-mandate note (user decision 16/12): a text appended to the
+ * `instructions` of every Responses-API payload this adapter builds, that is,
+ * every request an OpenAI GPT model serves on this proxy. Both the `cx@`
+ * Codex lane and the `oai@` GPT lane build their payload here. The proxy
+ * cannot tell why a GPT model serves the request, and the note does not
+ * depend on it. It reaches every case:
+ * - a machine nominal (Terra on the seats that carry `CLAUDISH_MACHINE_NOMINAL`);
+ * - a cascade step (Opus → Sol, Fable → Astra, Haiku → Luna);
+ * - a one-shot overload walk;
+ * - an explicit `cx@` pin (the `terra`/`sol`/`luna` agents).
+ * The cascade `_NOTE` cannot cover the nominal serves: a nominal attempt
+ * carries no serving note.
+ *
+ * It is read from CLAUDISH_CODEX_SERVING_NOTE, re-read per request so a flip
+ * needs no restart. Unset or blank means inert: the payload is byte-identical
+ * to what it was before this knob existed.
+ *
+ * The note never reaches the client: it is not a banner, it is not in the
+ * response, and it is not in assistant history, so nothing echoes it back on
+ * the next turn. The proxy's own notice strip has nothing to remove.
+ */
+export function resolveCodexServingNote(
+  raw: string | undefined = process.env.CLAUDISH_CODEX_SERVING_NOTE
+): string | null {
+  const value = (raw || "").trim();
+  return value ? value : null;
+}
+
+/**
+ * The `instructions` string once the serving note is applied.
+ *
+ * - The note goes LAST: the Responses API caches by prefix, and a constant tail
+ *   keeps every earlier byte of the prompt where it was.
+ * - It is added once. When the instructions already contain the exact text, for
+ *   instance a cascade `_NOTE` set to the same words, nothing is appended. So
+ *   arming both knobs with one text never doubles the instruction.
+ */
+export function withCodexServingNote<T>(instructions: T, note: string | null): T | string {
+  if (!note) return instructions;
+  if (instructions === undefined || instructions === null || instructions === "") return note;
+  // A non-string `system` is the caller's malformed shape. It is passed
+  // through exactly as before this knob existed, and is never a place to
+  // throw.
+  if (typeof instructions !== "string") return instructions;
+  if (instructions.includes(note)) return instructions;
+  return `${instructions}\n\n${note}`;
+}
+
+let lastServingNoteDigest: string | null = null;
+
+/**
+ * One console line per transition of the note: armed, changed or disarmed.
+ * Never one per request. This line is what proves a deployment: `docker logs`
+ * shows that the process read the knob, and shows its length and digest. The
+ * text itself is never printed.
+ */
+function noteServingNoteTransition(note: string | null, emit: (line: string) => void): void {
+  const digest = note ? createHash("sha256").update(note).digest("hex").slice(0, 8) : null;
+  if (digest === lastServingNoteDigest) return;
+  const wasArmed = lastServingNoteDigest !== null;
+  lastServingNoteDigest = digest;
+  if (note && digest) {
+    emit(`${CODEX_SERVING_NOTE_PREFIX} ${wasArmed ? "changed" : "armed"} len=${note.length} sha256=${digest}`);
+  } else {
+    emit(`${CODEX_SERVING_NOTE_PREFIX} disarmed`);
+  }
+}
+
+/** Test hook: forget the last transition so each test starts disarmed. */
+export function resetCodexServingNoteTransitionForTest(): void {
+  lastServingNoteDigest = null;
+}
+
+let servingNoteEmit: (line: string) => void = (line) => log(line, true);
+
+/** Test hook: capture the transition lines instead of printing them. */
+export function setCodexServingNoteEmitForTest(emit: ((line: string) => void) | null): void {
+  servingNoteEmit = emit ?? ((line) => log(line, true));
 }
 
 /**
@@ -218,16 +303,23 @@ export class CodexAPIFormat extends BaseAPIFormat {
       },
     };
 
+    let instructions: any;
     if (claudeRequest.system) {
       // `instructions` is a string on the Responses API. Claude Code sends
       // `system` as an ARRAY of text blocks, and assigning it raw shipped
       // [object Object] upstream — silently ignored (no 4xx ever surfaced), so
       // the lane ran without its system prompt. Every other adapter (Gemini,
       // Ollama) already flattens; Codex was the one that did not.
-      payload.instructions = Array.isArray(claudeRequest.system)
+      instructions = Array.isArray(claudeRequest.system)
         ? claudeRequest.system.map((i: any) => i.text || i).join("\n\n")
         : claudeRequest.system;
     }
+    // User decision 16/12: every GPT serve carries the finish-the-mandate note.
+    // Inert while CLAUDISH_CODEX_SERVING_NOTE is unset.
+    const servingNote = resolveCodexServingNote();
+    noteServingNoteTransition(servingNote, servingNoteEmit);
+    instructions = withCodexServingNote(instructions, servingNote);
+    if (instructions !== undefined) payload.instructions = instructions;
 
     if (claudeRequest.max_tokens) {
       // Codex API doesn't support max_tokens - use default

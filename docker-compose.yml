@@ -512,6 +512,10 @@ services:
       # Codex (Terra, Luna) reasoning.effort (#1302): empty = medium, as before.
       # A bare level for every Codex model, or gpt-6.1-terra=low,*=medium.
       - CLAUDISH_CODEX_EFFORT=${CLAUDISH_CODEX_EFFORT:-}
+      # Finish-the-mandate note (user 16/12): text appended to the instructions
+      # of every GPT serve (cx@ and oai@), nominal included. Empty = inert.
+      # Re-read per request. docs/reference/budget-failover.md.
+      - CLAUDISH_CODEX_SERVING_NOTE=${CLAUDISH_CODEX_SERVING_NOTE:-}
       # GLM 5.4 reasoning_effort pin, sent verbatim: max | high | medium | low,
       # off = no pin. "high" is 5.4's default tier (probes 28/11 and 01/12). Re-read
       # per request. high since 01/12 (user order: z.ai no longer maxed); low 30/11 ->
