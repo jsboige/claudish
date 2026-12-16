@@ -14,6 +14,9 @@
  *    #747 serving note when both apply (R4), restored when the attempt fails
  *    (R5, R6, R7c — the next attempt never carries a note it did not earn) and
  *    taken back on a #431 context-skip, which answers 200 (R14a, R14b);
+ *  - the #747 SERVING note is taken back on that same skip path (#1773: R15a,
+ *    R15b) — before it, the next attempt inherited the skipped step's note and
+ *    the nominal serving a #681 jump was announced as the skipped step (R13);
  *  - never in the client's answer — JSON body, SSE stream or notice header (R2, R4, R11);
  *  - on the Codex (Responses) wire `system` becomes `instructions`: the note
  *    ends `instructions`, and no `system` key appears (R9, R10 — both ingresses).
@@ -33,6 +36,13 @@
  *    R7c red (same reason — R7b restores through the walk note);
  *  - the skip-path take-back removed ⇒ R14a R14b red;
  *  - the pattern list ignored ⇒ R1 R3 R4 R5 R7a red (unit: U4 U5 U11).
+ *  #1773 — the serving note's own take-back on that skip path (5 mutants on
+ *  the new lines, same method, all killed):
+ *  - the restore removed, its flag never set, or its pre-note `system`
+ *    captured after the append ⇒ R13 R15a R15b red;
+ *  - the restore moved below the #681 jump (the local advance only) ⇒ R13 R15b
+ *    red — R15a stays green: the two paths need their own pin;
+ *  - the restore inside the #681 jump only ⇒ R15a red.
  *  One mutant SURVIVES on purpose: the main-site `persistenceNoteArmed()` fast
  *  path forced true — equivalent by construction (`persistenceNoteAppliesTo`
  *  re-reads the gate); it only saves a nominal resolution when the gate is off,
@@ -757,14 +767,14 @@ describe("#1751 — the #299-B walk and the #1490 machine nominal", () => {
     expect(calls.h1 ?? 0).toBe(0); // the jump, never the local advance
     // THE PIN: the sonnet nominal served the jump, note and all
     expect(calls.oa, text.slice(0, 600)).toBe(1);
-    // A substitution is still announced to the model first (#747); the
-    // persistence note composes after it, last.
+    // #1773: the nominal that serves the jump is no substitute — it carries
+    // NO #747 serving note. Before #1773 the line below counted 1, and that
+    // one was the skipped haiku step's stale note (the loop answered 200 and
+    // never restored it) — a wrong fact handed to the model. The persistence
+    // note composes last, directly after the client's system.
     const jumped = systemText(lastOf("oa")) ?? "";
-    expect(jumped.startsWith(wireClient("You are terse."))).toBe(true);
-    expect(occurrences(jumped, SERVING_NOTE_PREFIX)).toBe(1);
-    expect(occurrences(jumped, PERSISTENCE_NOTE_TEXT)).toBe(1);
-    expect(jumped.indexOf(SERVING_NOTE_PREFIX)).toBeLessThan(jumped.indexOf(PERSISTENCE_NOTE_TEXT));
-    expect(jumped.endsWith(`\n\n${PERSISTENCE_NOTE_TEXT}`)).toBe(true);
+    expect(occurrences(jumped, SERVING_NOTE_PREFIX), jumped.slice(0, 600)).toBe(0);
+    expect(jumped).toBe(wireWithNote("You are terse."));
     expect(noteLog.some((l) => l.includes(`[PersistenceNote] ${OPEN_A}`))).toBe(true);
     expect(text.includes("Operator note (claudish)")).toBe(false);
   }, 30_000);
@@ -810,6 +820,64 @@ describe("#1751 — a #431 context-skip answers 200: the skipped step's note is 
     expect(occurrences(lastOf("h0") ?? "", PERSISTENCE_NOTE_TEXT)).toBe(1);
     // THE PIN: the nominal that served the jump is not listed.
     expect(occurrences(lastOf("oa") ?? "", PERSISTENCE_NOTE_TEXT), text.slice(0, 400)).toBe(0);
+    expect(text.includes("Operator note (claudish)")).toBe(false);
+  }, 30_000);
+});
+
+describe("#1773 — a #431 context-skip answers 200: the skipped step's #747 serving note is taken back before the next attempt", () => {
+  const HAIKU = "h0-ep@fake-h0>h1-ep@fake-h1";
+  const SKIPPED = "h0-ep@fake-h0";
+  const SUCCESSOR = "h1-ep@fake-h1";
+
+  test("R15a: local advance — a cascade step skips on size: its successor carries ITS OWN serving note, once, and never the skipped step's", async () => {
+    await spin(
+      { sonnet: NOMINAL },
+      { CLAUDISH_FAILOVER_HAIKU: HAIKU, CLAUDISH_FAILOVER_ACTIVE: "haiku" } // no sonnet rule ⇒ no #681 jump
+    );
+    endpointAnswer.h0 = vllmContextOverflow400;
+    const r = await postMessage("claude-haiku-5", { system: "You are terse." });
+    const text = await r.text();
+    expect(r.status).toBe(200);
+    expect(calls.h0).toBe(1);
+    expect(calls.h1).toBe(1); // reached only through the skip: h0 answered the size refusal
+    // The skipped step: its own note, once — it WAS the attempt's substitute.
+    const skipped = systemText(lastOf("h0")) ?? "";
+    expect(skipped.startsWith(wireClient("You are terse."))).toBe(true);
+    expect(occurrences(skipped, SERVING_NOTE_PREFIX)).toBe(1);
+    expect(skipped.includes(`${SERVING_NOTE_PREFIX} ${SKIPPED} (\`${SKIPPED}\`)`)).toBe(true);
+    // THE PIN: the step that answered is announced once, as itself — the
+    // skipped step's note did not survive the skip (the attempt answers 200,
+    // so the failure-restore at the handler call never fired).
+    const successor = systemText(lastOf("h1")) ?? "";
+    expect(successor.startsWith(wireClient("You are terse."))).toBe(true);
+    const announcedAs = (concrete: string): boolean =>
+      successor.includes(`${SERVING_NOTE_PREFIX} ${concrete} (\`${concrete}\`)`);
+    expect(occurrences(successor, SERVING_NOTE_PREFIX), successor.slice(0, 600)).toBe(1);
+    expect(announcedAs(SUCCESSOR)).toBe(true);
+    expect(announcedAs(SKIPPED)).toBe(false);
+    expect(text.includes("Operator note (claudish)")).toBe(false);
+  }, 30_000);
+
+  test("R15b: #681 jump — the skipped step is a substitute, the sonnet nominal that serves is not: no serving note rides the jump", async () => {
+    await spin(
+      { sonnet: OPEN_A },
+      {
+        CLAUDISH_FAILOVER_HAIKU: HAIKU,
+        CLAUDISH_FAILOVER_SONNET: OTHER, // a sonnet rule with ≥ 1 step ⇒ the jump can fire
+        CLAUDISH_FAILOVER_ACTIVE: "haiku",
+      }
+    );
+    endpointAnswer.h0 = vllmContextOverflow400;
+    const r = await postMessage("claude-haiku-5", { system: "You are terse." });
+    const text = await r.text();
+    expect(r.status).toBe(200);
+    expect(calls.h0).toBe(1);
+    expect(calls.oa).toBe(1); // the jump, never the local advance
+    expect(calls.h1 ?? 0).toBe(0);
+    expect(occurrences(systemText(lastOf("h0")) ?? "", SERVING_NOTE_PREFIX)).toBe(1);
+    // THE PIN: the nominal that served the jump is no substitute — it must not
+    // be told it is serving as the haiku step 0 (R13's observation, #1773).
+    expect(systemText(lastOf("oa"))).toBe(wireClient("You are terse."));
     expect(text.includes("Operator note (claudish)")).toBe(false);
   }, 30_000);
 });

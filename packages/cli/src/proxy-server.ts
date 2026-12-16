@@ -2588,6 +2588,14 @@ export async function createProxyServer(
       // iteration's level because a #431 skip answers HTTP 200 — the skip block
       // below (outside the `else`) must be able to take the note back.
       let persistenceApplied = false;
+      // #1773: did THIS attempt append the #747 serving note, and what was
+      // `system` before it? Declared at the iteration's level for the same
+      // reason as `persistenceApplied`: a `context` #431 skip answers HTTP
+      // 200, so the restore after the handler call (failure only) never
+      // fires, and the skip block below — outside the `else` — must be able
+      // to take the note back.
+      let servingNoteApplied = false;
+      let systemBeforeServingNote: unknown;
       if (budgetSynthResponse) {
         response = budgetSynthResponse;
       } else {
@@ -2709,7 +2717,14 @@ export async function createProxyServer(
                 : null
             : null;
         const systemBeforeNote = body.system;
-        if (servingNote) appendSystemNote(body, servingNote);
+        if (servingNote) {
+          appendSystemNote(body, servingNote);
+          // #1773: recorded for the skip block (this `const` is out of scope
+          // there) — the serving note never outlives the attempt that earned
+          // it, on the skip path too.
+          servingNoteApplied = true;
+          systemBeforeServingNote = systemBeforeNote;
+        }
         // #1751: the persistence note, LAST in `system` — after any serving
         // note, so the two compose. Keyed on the CONCRETE this attempt serves,
         // never on a role and never on the id the client asked for: a step,
@@ -2808,6 +2823,10 @@ export async function createProxyServer(
           // attempt reads its `systemBeforeNote` off this body. The note never
           // outlives the attempt that earned it, on this path too.
           if (persistenceApplied) removeTrailingPersistenceNote(body, PERSISTENCE_NOTE_TEXT);
+          // #1773: same reason for the #747 serving note. A reference swap,
+          // so it is a no-op where the note is already gone — a `busy` skip
+          // answers 529 and met the failure-restore above.
+          if (servingNoteApplied) body.system = systemBeforeServingNote;
           // ── #681 — context-skip → enter the SONNET cascade ────────────────
           // A context overflow on a NON-sonnet walk means this request's size
           // class outruns the remaining rungs of its own role (they trend
