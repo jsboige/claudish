@@ -915,6 +915,23 @@ Describe 'Step 4, run: a relay that is alive and waiting on its hub is not a han
             $records[3][3] | Should -Be 'streak=1; verdict=hang-signal'
         }
 
+        It 'a blind cycle closes the episode too, before the blind record, and only once (#1637)' {
+            $blind = @{ Ok = $false; Hang = $false; Blind = $true; KeyTried = 'D:\sandbox\.env'
+                Detail = 'PROBE BLIND: no CLAUDISH_PROXY_KEY in D:\sandbox\.env' }
+            $null = Invoke-Cycles -SandboxHome $script:RunHome -Cycles @(
+                (New-Cycle @($script:T)), (New-Cycle @($script:T)), (New-Cycle @($blind)), (New-Cycle @($blind))
+            )
+            $records = @(Get-RunRecords $script:RunHome)
+
+            $records.Count | Should -Be 3
+            $records[0][1] | Should -Be 'upstream-slow'
+            $records[1][1] | Should -Be 'upstream-answered'
+            $records[1][3] | Should -Be 'streak=2; verdict=probe-blind'
+            $records[2][1] | Should -Be 'probe-blind'
+            (Get-RunState $script:RunHome).consecutiveUpstreamSlow | Should -Be 0
+            $script:RestartCalls | Should -Be 0
+        }
+
         It 'a seat that was never slow journals nothing about slowness' {
             $null = Invoke-Cycles -SandboxHome $script:RunHome -Cycles @(
                 (New-Cycle @($script:OK)), (New-Cycle @($script:OK)), (New-Cycle @($script:OK))
@@ -1260,5 +1277,71 @@ Describe 'relay-journal.ps1 relays the hang path records under WARN (#1591)' {
         $records.Count | Should -Be 1
         $records[0] | Should -Match "^WARN`t\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z`tupstream-slow`tuptime_h=13.8`tstreak=1; health=HTTP 200 role=relay-nominal`treason=probe unanswered after 90s on a relay-nominal seat$"
         [System.Convert]::ToBase64String([System.IO.File]::ReadAllBytes($journal)) | Should -Be $before
+    }
+
+    # #1637: the watchdog's own blindness reaches the dashboard as a WARN --
+    # the 05/12-13/12 hub seat ran blind and only its log knew. The relay's
+    # "probe-blind" arm spells the contract out; deleting it alone changes
+    # nothing (the switch default is WARN, an equivalent mutant), so this pins
+    # the end-to-end tag whichever arm yields it.
+    # Mutation proof: map "probe-blind" to INFO in Get-RelayTag -> red.
+    It 'end to end: the probe-blind record the real Write-ProbeJournal writes is relayed under WARN' {
+        $home3 = Join-Path $TestDrive ("h-" + [guid]::NewGuid().ToString('n'))
+        New-Item -ItemType Directory -Path $home3 -Force | Out-Null
+        . $script:WatchdogPath -ClaudishHome $home3
+        $journal = Join-Path $home3 'proactive-restarts.log'
+        Write-ProbeJournal -Outcome 'probe-blind' -Reason 'no CLAUDISH_PROXY_KEY - the stream probe cannot authenticate, hang detection is off' -UptimeHours 2.5 -Detail 'tried=X:\a.env, X:\b.env'
+
+        $out = Get-RelayLines $journal $script:RWM
+        $records = @($out | Where-Object { $_ -match '^(INFO|WARN)' })
+
+        $records.Count | Should -Be 1
+        $records[0] | Should -Match "^WARN`t\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z`tprobe-blind`tuptime_h=2.5`ttried=X:\\a\.env, X:\\b\.env`treason=no CLAUDISH_PROXY_KEY"
+    }
+}
+
+# #1637: -EnvFile names the file the probe reads its key from FIRST; the legacy
+# checkout .env stays a fallback only when the two differ. Dot-sourced from a
+# wrapper SCRIPT, the watchdog's top level lands in that wrapper's script scope
+# -- the scope Test-ProxyWithTools' default reads, as in a scheduled run -- so
+# the wrapper evaluates the default's own source text there.
+# Mutation proofs: drop the fallback line -> the default case is red; swap the
+# order -> red; a case-sensitive -cne -> the lowercase case is red; a default
+# other than $script:ProxyKeyPaths -> every case is red.
+Describe 'The key paths the probe reads follow -EnvFile (#1637)' {
+    BeforeAll {
+        $script:KpWatchdog = (Resolve-Path (Join-Path $PSScriptRoot '..\claudish-watchdog.ps1')).Path
+        $script:KpWrapper = Join-Path $TestDrive 'keypaths-wrapper.ps1'
+        $wrapperText = @'
+param([string]$Watchdog, [string]$HomeDir, [string]$EnvFile)
+if ($EnvFile) { . $Watchdog -ClaudishHome $HomeDir -EnvFile $EnvFile } else { . $Watchdog -ClaudishHome $HomeDir }
+$p = (Get-Command Test-ProxyWithTools).ScriptBlock.Ast.Body.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'KeyPaths' }
+$default = $p.DefaultValue.Extent.Text
+"default=$default"
+"paths=" + ((@(Invoke-Expression $default)) -join '|')
+'@
+        [System.IO.File]::WriteAllText($script:KpWrapper, $wrapperText, (New-Object System.Text.UTF8Encoding($false)))
+
+        function Get-KeyPathsReport([string]$EnvFile) {
+            $homeDir = Join-Path $TestDrive ("kp-" + [guid]::NewGuid().ToString('n'))
+            New-Item -ItemType Directory -Path $homeDir -Force | Out-Null
+            return @(& $script:KpWrapper -Watchdog $script:KpWatchdog -HomeDir $homeDir -EnvFile $EnvFile | ForEach-Object { "$_" })
+        }
+    }
+
+    It 'the default reads the shadow env first, then the checkout .env' {
+        $report = Get-KeyPathsReport ''
+        $report | Should -Contain 'default=$script:ProxyKeyPaths'
+        $report | Should -Contain 'paths=D:\claudish-shadow\.env|D:\Dev\claudish\.env'
+    }
+
+    It 'a seat -EnvFile comes first and the checkout .env stays its fallback' {
+        $report = Get-KeyPathsReport 'X:\seat\.env'
+        $report | Should -Contain 'paths=X:\seat\.env|D:\Dev\claudish\.env'
+    }
+
+    It '-EnvFile naming the checkout .env reads it once, whatever its case' {
+        (Get-KeyPathsReport 'D:\Dev\claudish\.env') | Should -Contain 'paths=D:\Dev\claudish\.env'
+        (Get-KeyPathsReport 'd:\dev\claudish\.env') | Should -Contain 'paths=d:\dev\claudish\.env'
     }
 }

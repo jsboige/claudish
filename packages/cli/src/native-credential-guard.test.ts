@@ -36,9 +36,10 @@ import type { ProxyServer } from "./types.js";
 
 // ---- harness -----------------------------------------------------------------
 
-// Distinct range from proxy-server-routing-error.test.ts (19700+),
-// proxy-server-openai-notice.test.ts (19851/19951) and #282 (19871).
-const PROXY_PORT = 19921;
+// #1702/#1719 — NO fixed port is claimed here. The proxy binds an ephemeral
+// port (0) and its URL is taken from the running server (`ProxyServer.port`,
+// which `createProxyServer` resolves from `server.address()`).
+let PROXY_PORT = 0;
 
 const CONFIG_DIR = join(homedir(), ".claudish");
 const REAL_CONFIG_PATH = sandboxedHomePath(join(CONFIG_DIR, "config.json"));
@@ -131,8 +132,8 @@ afterEach(async () => {
 
 async function spin(anthropicApiKey?: string): Promise<void> {
   process.env.CLAUDISH_PROXY_KEY = PROXY_KEY;
-  activeProxy = await createProxyServer(
-    PROXY_PORT,
+  const ephemeralProxy = await createProxyServer(
+    0,
     undefined,
     undefined,
     false,
@@ -140,6 +141,8 @@ async function spin(anthropicApiKey?: string): Promise<void> {
     undefined,
     { quiet: true }
   );
+  activeProxy = ephemeralProxy;
+  PROXY_PORT = ephemeralProxy.port;
 }
 
 function headers(extra: Record<string, string>): Record<string, string> {

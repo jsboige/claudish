@@ -149,6 +149,43 @@ MUTANTS = (
      '"anthropic-compatible": UNKNOWN}',
      '"anthropic-compatible": ANTHROPIC}',
      "test_pin5_wire_names_and_decides_cannot_drift"),
+    # #1716 d and nit 3: the errors of no hour, and the two lines of a wrong ask
+    ("follow-d-none-check", "a coverage row of errors and no line is compared as a line carrier",
+     "usage_store.py",
+     '            "SELECT hour, source, root, SUM(lines) FROM coverage"\n'
+     '            " WHERE lines > 0 OR parse_errors = 0 GROUP BY 1, 2, 3")}\n',
+     '            "SELECT hour, source, root, SUM(lines) FROM coverage"\n'
+     '            " GROUP BY 1, 2, 3")}\n',
+     "UsageStoreLimits.test_a_file_with_no_parseable_line_stays_green_and_its_errors_are_printed"),
+    ("follow-d-none-query", "the errors of no hour are printed by no query", "usage_store.py",
+     '            "SELECT source, root, parse_errors FROM coverage WHERE hour = ? AND parse_errors > 0"\n',
+     '            "SELECT source, root, parse_errors FROM coverage WHERE hour = ? AND parse_errors > 0 AND 0"\n',
+     "UsageStoreLimits.test_a_file_with_no_parseable_line_stays_green_and_its_errors_are_printed"),
+    ("follow-d-none-text", "the answer prints the window's count only, no line of its own",
+     "usage-query.py",
+     '    for e in cov.get("no_hour", []):\n'
+     '        out.append("  parse errors with no hour (outside every window): %s  %s: %s line(s)"\n'
+     '                   % (e["source"], e["root"], _i(e["parse_errors"])))\n',
+     '    for e in []:\n'
+     '        out.append("  parse errors with no hour (outside every window): %s  %s: %s line(s)"\n'
+     '                   % (e["source"], e["root"], _i(e["parse_errors"])))\n',
+     "UsageStoreLimits.test_a_file_with_no_parseable_line_stays_green_and_its_errors_are_printed"),
+    ("follow-d-nit3", "the refused root's early return swallows the missing-root line",
+     "usage_store.py",
+     '            if stats["missing_roots"]:\n'
+     '                print("usage_store: NOT a directory, nothing read there: %s"\n'
+     '                      % ", ".join(stats["missing_roots"]), file=sys.stderr)\n'
+     '            if stats["refused_roots"]:\n'
+     '                return 2            # said above: the other roots were read, the pass is not green\n'
+     '            if stats["missing_roots"]:\n'
+     '                return 2            # the code says it too; the check\'s lines above keep their say\n',
+     '            if stats["refused_roots"]:\n'
+     '                return 2            # said above: the other roots were read, the pass is not green\n'
+     '            if stats["missing_roots"]:\n'
+     '                print("usage_store: NOT a directory, nothing read there: %s"\n'
+     '                      % ", ".join(stats["missing_roots"]), file=sys.stderr)\n'
+     '                return 2            # the code says it too; the check\'s lines above keep their say\n',
+     "UsageStoreLimits.test_a_refused_root_and_a_missing_root_print_their_two_lines"),
 )
 
 

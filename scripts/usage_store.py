@@ -38,7 +38,10 @@ WHAT A PASS GUARANTEES
 
   Never stopped by a bad line.  Unreadable, another version, missing keys, a
   `ts` with no place: counted in `parse_errors` by (hour, source, root) and
-  printed by every query.  A line is never repaired and a key never invented.
+  printed by every query.  A file that holds no parseable line files its
+  errors under `(none)`: they belong to no hour, every query prints them on a
+  line of their own, and `check` does not read that row as a line carrier
+  (#1716).  A line is never repaired and a key never invented.
 
 DERIVED, AND CHECKED
 
@@ -66,6 +69,11 @@ LIMITS, DECLARED
   * `parse_errors` counts the lines that were written and could not be read.
     A line the writer dropped before writing (grain A: bounded queue) is not
     here to be counted.
+  * A file whose every line was unreadable has no hour to count its errors
+    under: they land under `(none)`, outside every window, and every query
+    prints them on a line of their own.  A coverage row that carries errors
+    and no line is not compared as a line carrier by `check` -- it holds no
+    line to compare (#1716).
 
 Run:
   python scripts/usage_store.py ingest --dir <root> [--dir ...]
@@ -832,8 +840,11 @@ class UsageStore:
         facts = {(r[0], r[1], r[2] or NO_ROOT): [r[3]] for r in conn.execute(
             'SELECT r."ts_hour", r."source", f."root", COUNT(*) FROM requests r'
             ' LEFT JOIN files f ON f."file" = r."file" GROUP BY 1, 2, 3')}
+        # A coverage row that carries errors and no line is not a line carrier:
+        # the errors of a file with no parseable line belong to no hour (#1716).
         stored = {(r[0], r[1], r[2]): [r[3]] for r in conn.execute(
-            "SELECT hour, source, root, SUM(lines) FROM coverage GROUP BY 1, 2, 3")}
+            "SELECT hour, source, root, SUM(lines) FROM coverage"
+            " WHERE lines > 0 OR parse_errors = 0 GROUP BY 1, 2, 3")}
         say(_compare(facts, stored, ("lines",)), "coverage", len(facts))
 
         counted = conn.execute("SELECT COUNT(*) FROM parse_errors").fetchone()[0]
@@ -850,7 +861,7 @@ def coverage_summary(conn, since, until):
     """What the window holds and what it cannot show -- every answer carries it."""
     payload = {"since": since, "until": until, "lines": 0, "parse_errors": 0,
                "first_ts": None, "last_ts": None, "gap_max_s": None,
-               "fleet": None, "sources": [], "blind": []}
+               "fleet": None, "sources": [], "no_hour": [], "blind": []}
     hours = hours_between(since, until)
     groups = {}
     for hour, source, root, lines, errors, first_s, last_s, first_ts, last_ts, gap in conn.execute(
@@ -895,6 +906,13 @@ def coverage_summary(conn, since, until):
             last_s_all, payload["last_ts"] = g["last_s"], g["last_ts"]
         if g["gap"]:
             payload["gap_max_s"] = max(payload["gap_max_s"] or 0, g["gap"])
+    # errors held by a row of no hour (a file whose every line was unreadable):
+    # they fall outside every window, and every answer still prints them (#1716).
+    for source, root, errors in conn.execute(
+            "SELECT source, root, parse_errors FROM coverage WHERE hour = ? AND parse_errors > 0"
+            " ORDER BY source, root", (NO_HOUR,)):
+        payload["no_hour"].append({"source": source, "root": root, "parse_errors": errors})
+        payload["parse_errors"] += errors
     fleet = meta_get(conn, "fleet")
     if fleet is not None:
         payload["fleet"] = list(fleet)
@@ -973,11 +991,12 @@ def main(argv=None):
                     print("unreadable directories %d"
                           % (len(stats["refused_roots"]) + len(stats["refused_dirs"])))
                 print("\n".join(lines))
-            if stats["refused_roots"]:
-                return 2            # said above: the other roots were read, the pass is not green
             if stats["missing_roots"]:
                 print("usage_store: NOT a directory, nothing read there: %s"
                       % ", ".join(stats["missing_roots"]), file=sys.stderr)
+            if stats["refused_roots"]:
+                return 2            # said above: the other roots were read, the pass is not green
+            if stats["missing_roots"]:
                 return 2            # the code says it too; the check's lines above keep their say
             return 0 if ok else 1
         if args.command == "rebuild":
