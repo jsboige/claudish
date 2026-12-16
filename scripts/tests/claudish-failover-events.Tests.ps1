@@ -1002,37 +1002,39 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
 
     It 'every external call takes a bound derived from the budget left, never the raw cap (red if one goes back to $DockerTimeoutSec)' {
         $calls = @(Get-CollectorCommands 'Invoke-DockerEventsBounded')
-        $calls.Count | Should -Be 7
+        # #1763 adds the fitted band-search slice read, bounded as $fitSliceBound.
+        $calls.Count | Should -Be 8
         $used = @()
         foreach ($c in $calls) {
             $arg = Get-ArgumentAfter $c 'TimeoutSec'
-            $arg | Should -Match '^\$(logs|tail|slice|cross|after|before|inspect)Bound\.TimeoutSec$'
+            $arg | Should -Match '^\$(logs|tail|slice|cross|after|before|inspect|fitSlice)Bound\.TimeoutSec$'
             $used += $arg
         }
-        @($used | Sort-Object -Unique).Count | Should -Be 7
+        @($used | Sort-Object -Unique).Count | Should -Be 8
         $health = @(Get-CollectorCommands 'Get-InstanceId')
         $health.Count | Should -Be 1
         (Get-ArgumentAfter $health[0] 'TimeoutSec') | Should -Be '$healthBound.TimeoutSec'
         # since, tail, slice, depth, whole, reach, forward, cross, health,
         # inspect — one bound per call site (#1701: ONE forward read replaces
-        # the separate after/before probes; review 16/12, B1: the reach-fit
-        # probe has its own).
-        @(Get-CollectorCommands 'Get-CollectorCallBound').Count | Should -Be 12
+        # the separate after/before probes; #1763 adds two derivations: the
+        # fitted band-search slice read and its depth probe ($fitSliceBound,
+        # $fitDepthBound); review 16/12, B1: the reach-fit probe has its own).
+        @(Get-CollectorCommands 'Get-CollectorCallBound').Count | Should -Be 14
         # #1454 + #1701: the depth probes (one per rung, one for the whole
-        # retained log, one per reach rung, one per reach-fit probe) are
-        # bounded the same way — a wedged docker CLI is killed at a bound
-        # derived from what is left, never read as an answer. (#1701 review:
-        # the cross-read of the bracket replaced the fourth probe, so it is a
-        # bounded read above, in $crossBound.)
+        # retained log, one per reach rung, one per reach-fit probe, one for
+        # the fitted band-search) are bounded the same way — a wedged docker
+        # CLI is killed at a bound derived from what is left, never read as
+        # an answer. (#1701 review: the cross-read of the bracket replaced
+        # the fourth probe, so it is a bounded read above, in $crossBound.)
         $probes = @(Get-CollectorCommands 'Get-DockerTailOldestLine')
-        $probes.Count | Should -Be 4
+        $probes.Count | Should -Be 5
         $probeBounds = @()
         foreach ($probe in $probes) {
             $arg = Get-ArgumentAfter $probe 'TimeoutSec'
-            $arg | Should -Match '^\$(depth|whole|reach|reachFit)Bound\.TimeoutSec$'
+            $arg | Should -Match '^\$(depth|whole|reach|fitDepth|reachFit)Bound\.TimeoutSec$'
             $probeBounds += $arg
         }
-        @($probeBounds | Sort-Object -Unique).Count | Should -Be 4
+        @($probeBounds | Sort-Object -Unique).Count | Should -Be 5
     }
 
     It '#1617: the state is read as UTF-8 BY NAME at its two sites - the collector and the drain each read what the collector writes (red if -Encoding UTF8 goes)' {
@@ -1348,6 +1350,14 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
             #                    powershell.exe of its own - a DESCENDANT of
             #                    the collector - which prints the I/O priority
             #                    it inherited, `io=<0..3> ps=<5|7>`
+            #   (#1763) fit.flag + fit_ceil.txt / fit_span.txt / fit_reach.txt /
+            #                    fit_shallow_out.txt / fit_span_out.txt /
+            #                    fit_inner_out.txt / fit_inner_probe_out.txt /
+            #                    fit_full_out.txt / fit_full_err.txt /
+            #                    fit_argv.txt / fit_sleep.flag /
+            #                    fit_<K>_hang.flag / fit_<K>_sleep.flag
+            #                    a HOLED log whose tail path answers inside a
+            #                    band of DEPTHS (see the shim's own note)
             # A depth of 100000000 answers the same way as any other: the
             # shim has no log to position in, the files say what docker
             # "holds" at each rung.
@@ -1379,6 +1389,7 @@ if not exist "%FE_SHIM_DIR%\tail_exit.txt" exit /b 0
 set /p TE=<"%FE_SHIM_DIR%\tail_exit.txt"
 exit /b %TE%
 :slice
+if exist "%FE_SHIM_DIR%\fit.flag" goto :fitslice
 if exist "%FE_SHIM_DIR%\slice_argv.txt" >>"%FE_SHIM_DIR%\slice_argv.txt" echo %*
 if exist "%FE_SHIM_DIR%\slice_hang.flag" ping -n 9 127.0.0.1 >nul 2>&1
 if exist "%FE_SHIM_DIR%\slice_err.txt" type "%FE_SHIM_DIR%\slice_err.txt" 1>&2
@@ -1393,6 +1404,7 @@ if not exist "%FE_SHIM_DIR%\slice_exit.txt" exit /b 0
 set /p SE=<"%FE_SHIM_DIR%\slice_exit.txt"
 exit /b %SE%
 :depth
+if exist "%FE_SHIM_DIR%\fit.flag" goto :fitdepth
 :: #1701 B1: a tail path that answers from a smaller set above a ceiling.
 if not exist "%FE_SHIM_DIR%\depth_island.txt" goto :depthfiles
 set /p DI=<"%FE_SHIM_DIR%\depth_island.txt"
@@ -1411,6 +1423,67 @@ if exist "%FE_SHIM_DIR%\depth_hang.flag" ping -n 9 127.0.0.1 >nul 2>&1
 if exist "%FE_SHIM_DIR%\depth_%4_hang.flag" ping -n 9 127.0.0.1 >nul 2>&1
 if exist "%FE_SHIM_DIR%\depth_err.txt" type "%FE_SHIM_DIR%\depth_err.txt" 1>&2
 if exist "%DF%" type "%DF%"
+exit /b 0
+:: #1763: a HOLED `local` log answers the tail path inside a BAND of depths
+:: only (fit.flag). The band is a matter of DEPTH, never of the window asked:
+:: fit_ceil.txt = the first SILENT depth (absent = no depth is silent). At or
+:: above it the tail path prints nothing, exit 0, empty stderr. Below it a
+:: depth probe answers:
+::   fit_span_out.txt   from fit_span.txt on - the oldest line of that
+::                      newest-K set, at-or-before --since of the fit pins;
+::   fit_inner_out.txt  from fit_reach.txt on - the set starts INSIDE the
+::                      window (fit_inner_probe_out.txt is its probe line);
+::   fit_shallow_out.txt below both - a line of the window's end or after.
+:: The slice read of a SPANNING depth answers fit_full_out.txt on stdout and
+:: fit_full_err.txt on stderr; of a set that starts inside the window,
+:: fit_inner_out.txt. fit_argv.txt records every tail-path slice read while
+:: the file exists. The fit path serves the ladder's rungs too, and its knobs
+:: are per depth: fit_<K>_hang.flag and fit_<K>_sleep.flag hang (~8 s) / slow
+:: (~4 s) every read at depth K; fit_sleep.flag slows (~1 s) every read.
+:fitslice
+if exist "%FE_SHIM_DIR%\fit_argv.txt" >>"%FE_SHIM_DIR%\fit_argv.txt" echo %*
+if exist "%FE_SHIM_DIR%\fit_sleep.flag" ping -n 2 127.0.0.1 >nul 2>&1
+if exist "%FE_SHIM_DIR%\fit_%4_hang.flag" ping -n 9 127.0.0.1 >nul 2>&1
+if exist "%FE_SHIM_DIR%\fit_%4_sleep.flag" ping -n 5 127.0.0.1 >nul 2>&1
+:: An absent edge file is an edge no depth reaches. Every variable is set
+:: BEFORE `set /p`: an empty one expands to nothing and the comparison
+:: after it does not parse (measured: exit 255, no line, on the first rung).
+set "FC=999999999"
+if exist "%FE_SHIM_DIR%\fit_ceil.txt" set /p FC=<"%FE_SHIM_DIR%\fit_ceil.txt"
+if %4 GEQ %FC% exit /b 0
+set "FS=999999999"
+if exist "%FE_SHIM_DIR%\fit_span.txt" set /p FS=<"%FE_SHIM_DIR%\fit_span.txt"
+if %4 GEQ %FS% goto :fitspan
+set "FR=999999999"
+if exist "%FE_SHIM_DIR%\fit_reach.txt" set /p FR=<"%FE_SHIM_DIR%\fit_reach.txt"
+if %4 GEQ %FR% if exist "%FE_SHIM_DIR%\fit_inner_out.txt" type "%FE_SHIM_DIR%\fit_inner_out.txt"
+exit /b 0
+:fitspan
+if exist "%FE_SHIM_DIR%\fit_full_err.txt" type "%FE_SHIM_DIR%\fit_full_err.txt" 1>&2
+if exist "%FE_SHIM_DIR%\fit_full_out.txt" type "%FE_SHIM_DIR%\fit_full_out.txt"
+exit /b 0
+:fitdepth
+set "FC=999999999"
+set "FS=999999999"
+if exist "%FE_SHIM_DIR%\fit_ceil.txt" set /p FC=<"%FE_SHIM_DIR%\fit_ceil.txt"
+if %4 GEQ %FC% exit /b 0
+if "%4"=="0" goto :fitdepthspan
+if exist "%FE_SHIM_DIR%\fit_sleep.flag" ping -n 2 127.0.0.1 >nul 2>&1
+if exist "%FE_SHIM_DIR%\fit_%4_hang.flag" ping -n 9 127.0.0.1 >nul 2>&1
+if exist "%FE_SHIM_DIR%\fit_%4_sleep.flag" ping -n 5 127.0.0.1 >nul 2>&1
+if exist "%FE_SHIM_DIR%\fit_span.txt" set /p FS=<"%FE_SHIM_DIR%\fit_span.txt"
+if %4 GEQ %FS% goto :fitdepthspan
+set "FR=999999999"
+if exist "%FE_SHIM_DIR%\fit_reach.txt" set /p FR=<"%FE_SHIM_DIR%\fit_reach.txt"
+if %4 GEQ %FR% goto :fitdepthinner
+if exist "%FE_SHIM_DIR%\fit_shallow_out.txt" type "%FE_SHIM_DIR%\fit_shallow_out.txt"
+exit /b 0
+:fitdepthspan
+if exist "%FE_SHIM_DIR%\fit_span_out.txt" type "%FE_SHIM_DIR%\fit_span_out.txt"
+exit /b 0
+:fitdepthinner
+if exist "%FE_SHIM_DIR%\fit_inner_probe_out.txt" type "%FE_SHIM_DIR%\fit_inner_probe_out.txt"
+if not exist "%FE_SHIM_DIR%\fit_inner_probe_out.txt" if exist "%FE_SHIM_DIR%\fit_span_out.txt" type "%FE_SHIM_DIR%\fit_span_out.txt"
 exit /b 0
 :whole
 if exist "%FE_SHIM_DIR%\whole_argv.txt" >>"%FE_SHIM_DIR%\whole_argv.txt" echo %*
@@ -1631,6 +1704,50 @@ exit /b 0
                 Write-FeShimLines 'tail_out.txt' @((Get-FeStamp ($now.AddMinutes(-46))) + ' [Request] pid=1 reqN=9 model=x')
                 [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'since_slow.flag'), 'x')
                 return $now
+            }
+            function Initialize-FeHoleFitFixture([int]$SliceMinutes = 15, [int]$Ceiling = 6203, [int]$SpanDepth = 0, [int]$ReachDepth = 0, $Hints = $null) {
+                # #1763: a HOLED `local` log. The watermark sits 60 minutes deep
+                # and the state already carries a $SliceMinutes slice, so the
+                # window is [now - 60 min, now - 60 min + $SliceMinutes). Door
+                # 1 (the time filter) answers NOTHING for it; the tail path
+                # answers inside a band of DEPTHS: silent from $Ceiling on,
+                # spanning from $SpanDepth on (0 = no depth spans: from
+                # $ReachDepth on every answering depth starts INSIDE the
+                # window, below it the newest line of the log answers).
+                # $Hints = @{ Fit; Ceiling } pre-seeds the two edges a former
+                # tick recorded. Returns the window's bounds: every line a pin
+                # writes must lie inside them, with a margin for the clock.
+                $null = Initialize-FeFixture -Mode 'ok'
+                $inv = [System.Globalization.CultureInfo]::InvariantCulture
+                $now = (Get-Date).ToUniversalTime()
+                $since = $now.AddMinutes(-60)
+                $until = $since.AddMinutes($SliceMinutes)
+                $state = '{"SinceUtc":"' + $since.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv) + '","Seen":[],"InstanceId":"","History":[]'
+                if ($null -ne $Hints) { $state += ',"TailFitDepth":' + [int]$Hints.Fit + ',"TailCeiling":' + [int]$Hints.Ceiling }
+                $state = $state + ',"SliceMinutes":' + $SliceMinutes + '}'
+                [System.IO.File]::WriteAllText((Join-Path $script:FeHome 'failover-events-state.json'), $state, (New-Object System.Text.UTF8Encoding($false)))
+                Write-FeShimLines 'since_out.txt' @()
+                Write-FeShimLines 'depth_out.txt' @()
+                $newest = (Get-FeStamp ($now.AddMinutes(-1))) + ' [Request] pid=1 reqN=9 model=x'
+                Write-FeShimLines 'tail_out.txt' @($newest)
+                Write-FeShimLines 'fit.flag' @('x')
+                # The shim appends to fit_argv.txt only while the file EXISTS:
+                # created empty here, it records this tick's reads alone.
+                [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'fit_argv.txt'), '')
+                Write-FeShimLines 'fit_shallow_out.txt' @($newest)
+                if ($Ceiling -gt 0) { Write-FeShimLines 'fit_ceil.txt' @("$Ceiling") }
+                if ($SpanDepth -gt 0) {
+                    Write-FeShimLines 'fit_span.txt' @("$SpanDepth")
+                    Write-FeShimLines 'fit_span_out.txt' @((Get-FeStamp ($since.AddMinutes(-1))) + ' [Request] pid=1 reqN=1 model=x')
+                }
+                if ($ReachDepth -gt 0) { Write-FeShimLines 'fit_reach.txt' @("$ReachDepth") }
+                return [PSCustomObject]@{ Now = $now; Since = $since; Until = $until; SinceText = ($since.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)); UntilText = ($until.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)) }
+            }
+            function Get-FeTailDepths([string]$ArgvText) {
+                # The depths of every tail-path SLICE read the fit shim
+                # recorded, in order (fit_argv.txt: `logs <c> --tail K --since
+                # S --until U --timestamps`, one per line).
+                return ,@(@($ArgvText -split "`r?`n" | Where-Object { $_ }) | ForEach-Object { [int](($_ -split ' ')[3]) })
             }
 
             function Enable-FeIoDescendantProbe {
@@ -4208,6 +4325,362 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
             (ConvertTo-DockerSinceInstant $st.Last.SkippedToUtc) | Should -BeGreaterThan (ConvertTo-DockerSinceInstant $st.Last.SkippedFromUtc)
         }
 
+        # ---- the band search of a holed log (#1763) -------------------------
+        # Measured po-2024, Docker 29.10.1, 15/12 22:14:52Z, window
+        # [15:45:02.371Z, 16:15:02.371Z) on the log holed at 15:36Z: door 1
+        # (the time filter) answers NOTHING; `--tail K` answers up to K = 6202
+        # (565 lines, 52 [Failover] markers, equal to the raw file) and goes
+        # SILENT from 6203 on (exit 0, no line, empty stderr). The shim's band
+        # is that shape at a smaller scale, and its edges are DEPTHS -
+        # independent of the window the collector asks for.
+
+        It '#1763 (a) (c): a holed log closes its held window by the FITTED tail read - the deepest answering depth, bisected between the ladder answering rung and its silent one; both edges recorded; the next tick starts from them' {
+            $w = Initialize-FeHoleFitFixture -SpanDepth 6000
+            $now = $w.Now
+            Write-FeShimLines 'fit_full_out.txt' @(
+                ((Get-FeStamp ($now.AddMinutes(-58))) + ' [Request] pid=1 reqN=9 model=x'),
+                ((Get-FeStamp ($now.AddMinutes(-57))) + ' [Failover] ARMED bucket fit-a (sonnet nominal) ttl=10min'),
+                ((Get-FeStamp ($now.AddMinutes(-56))) + ' [Request] pid=1 reqN=10 model=x'),
+                ((Get-FeStamp ($now.AddMinutes(-55))) + ' [Request] pid=1 reqN=11 model=x')
+            )
+            $run = Start-FeCollector -Tag '1763-fit-close'
+            $run.Process.WaitForExit(90000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            $steps = @($out -split "`r?`n" | Where-Object { $_ })
+            # The ladder MET the band: 100 answers without reaching the
+            # window, 10000 and 100000000 are silent. Nothing past the ladder
+            # is asked: the fitted read is the window.
+            @($steps | Where-Object { $_ -match 'step docker-logs-tail-depth t=\S+ timeout=\S+s depth=100$' }).Count | Should -Be 1
+            @($steps | Where-Object { $_ -match 'step docker-logs-tail-depth t=\S+ timeout=\S+s depth=10000$' }).Count | Should -Be 1
+            $out | Should -Not -Match 'step docker-logs-since-after'
+            $out | Should -Not -Match 'step docker-logs-tail-reach'
+            $out | Should -Not -Match 'step docker-logs-tail-cross'
+            $out | Should -Not -Match 'step docker-logs-tail-depth t=\S+ timeout=\S+s depth=0 '
+            # The search, candidate by candidate: 14 (the cap), each one a
+            # slice read then the depth probe of the SAME depth. An EMPTY
+            # slice read under an ANSWERING probe is read once more before it
+            # counts (the ceiling moves while the search runs): 5050, 5668 and
+            # 5977 are confirmed; 6132 is the first depth that spans.
+            $fitLines = @($steps | Where-Object { $_ -match 'step docker-logs-tail-fit t=' })
+            @($fitLines | Where-Object { $_ -match ' depth=5050 probe=1/14 band=100\.\.10000$' }).Count | Should -Be 1
+            @($fitLines | Where-Object { $_ -match ' depth=5050 probe=1/14 band=100\.\.10000 confirm$' }).Count | Should -Be 1
+            @($fitLines | Where-Object { $_ -match ' depth=6132 probe=6/14 band=5977\.\.6287$' }).Count | Should -Be 1
+            @($fitLines | Where-Object { $_ -match ' depth=6203 probe=14/14 band=6202\.\.6204$' }).Count | Should -Be 1
+            @($fitLines | Where-Object { $_ -match ' confirm$' }).Count | Should -Be 3
+            @($steps | Where-Object { $_ -match 'step docker-logs-tail-fit-result t=\S+s served=6202 deepest-answering=6202 ceiling=6203 probes=14 stop=none$' }).Count | Should -Be 1
+            # Every tail-path slice read of the tick, in order: the three
+            # rungs, then the candidates. Each one carries the window's own
+            # --since and --until (the argv order is part of the contract).
+            $argv = @((Read-FeShared (Join-Path $script:FeShimDir 'fit_argv.txt')) -split "`r?`n" | Where-Object { $_ })
+            $depths = Get-FeTailDepths ($argv -join "`n")
+            ($depths -join ',') | Should -Be '100,10000,100000000,5050,5050,7525,6287,5668,5668,5977,5977,6132,6209,6170,6189,6199,6204,6201,6202,6203'
+            $argvShape = '^logs claudish-proxy --tail \d+ --since {0} --until {1} --timestamps$' -f [regex]::Escape($w.SinceText), [regex]::Escape($w.UntilText)
+            @($argv | Where-Object { $_ -notmatch $argvShape }).Count | Should -Be 0
+            $out | Should -Match ('ok since={0}\(watermark\) lines=4 failover=1 dropped=3 written=1 skipped=0 instance= changed=False coherence=coherent -> next={1} t=' -f [regex]::Escape($w.SinceText), [regex]::Escape($w.UntilText))
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $true
+            $st.Last.Coherence | Should -Be 'coherent'
+            $st.Last.CoherenceReason | Should -Match '^closed by the fitted tail read: the newest-K set reaches back to \S+, at-or-before --since'
+            $st.Last.Closure | Should -Be 'closed-by-tail-span-read'
+            $st.Last.WatermarkReason | Should -Be 'window-start'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $w.UntilText)
+            # (c) the record: the depth that served, both edges of the band,
+            # what it cost, what the time filter served (nothing).
+            $st.Last.SpanDepth | Should -Be 6202
+            $st.Last.TailDepth | Should -Be 6202
+            $st.Last.Door2Depth | Should -Be 6202
+            $st.Last.Door2StartUtc | Should -Be (Get-FeStamp ($now.AddMinutes(-61)))
+            $st.Last.TailCeiling | Should -Be 6203
+            $st.Last.FitDepth | Should -Be 6202
+            $st.Last.FitProbes | Should -Be 14
+            $st.Last.FitStop | Should -Be ''
+            $st.Last.Door1Lines | Should -Be 0
+            $st.Last.LinesSeen | Should -Be 4
+            $st.Last.FailoverLines | Should -Be 1
+            $st.Last.Dropped | Should -Be 3
+            $st.Last.Written | Should -Be 1
+            $logLines = @((Read-FeShared (Join-Path $script:FeHome 'failover-events.log')) -split "`r?`n" | Where-Object { $_ })
+            $logLines.Count | Should -Be 1
+            $logLines[0] | Should -Match '\[Failover\] ARMED bucket fit-a'
+            # The state carries the two edges as a HINT for the next tick.
+            $st.TailFitDepth | Should -Be 6202
+            $st.TailCeiling | Should -Be 6203
+            # ---- the next tick: the hint chooses the FIRST candidate. The
+            # band did not move, so 6202 spans at once; the search then only
+            # narrows the ceiling back down to it.
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'fit_argv.txt'), '')
+            Write-FeShimLines 'fit_full_out.txt' @(
+                ((Get-FeStamp ($now.AddMinutes(-40))) + ' [Request] pid=1 reqN=12 model=x'),
+                ((Get-FeStamp ($now.AddMinutes(-39))) + ' [Failover] ARMED bucket fit-b (sonnet nominal) ttl=10min'),
+                ((Get-FeStamp ($now.AddMinutes(-38))) + ' [Request] pid=1 reqN=13 model=x')
+            )
+            $run2 = Start-FeCollector -Tag '1763-fit-hint'
+            $run2.Process.WaitForExit(90000) | Should -Be $true
+            $run2.Process.ExitCode | Should -Be 0
+            $out2 = Read-FeShared $run2.Out
+            $steps2 = @($out2 -split "`r?`n" | Where-Object { $_ })
+            @($steps2 | Where-Object { $_ -match 'step docker-logs-tail-fit t=\S+ timeout=\S+s depth=6202 probe=1/14 band=100\.\.10000$' }).Count | Should -Be 1
+            @($steps2 | Where-Object { $_ -match 'step docker-logs-tail-fit-result t=\S+s served=6202 deepest-answering=6202 ceiling=6203 probes=12 stop=none$' }).Count | Should -Be 1
+            $depths2 = Get-FeTailDepths (Read-FeShared (Join-Path $script:FeShimDir 'fit_argv.txt'))
+            ($depths2 -join ',') | Should -Be '100,10000,100000000,6202,8101,7151,6676,6439,6320,6261,6231,6216,6209,6205,6203'
+            $out2 | Should -Match 'lines=3 failover=1 dropped=2 written=1 skipped=0'
+            $st2 = Read-FeState
+            $st2.Last.Ok | Should -Be $true
+            $st2.Last.Closure | Should -Be 'closed-by-tail-span-read'
+            $st2.Last.SpanDepth | Should -Be 6202
+            $st2.Last.TailCeiling | Should -Be 6203
+            $st2.Last.FitProbes | Should -Be 12
+            $st2.Last.FitStop | Should -Be ''
+            $logLines = @((Read-FeShared (Join-Path $script:FeHome 'failover-events.log')) -split "`r?`n" | Where-Object { $_ })
+            $logLines.Count | Should -Be 2
+            $logLines[1] | Should -Match '\[Failover\] ARMED bucket fit-b'
+        }
+
+        It '#1763 (b) (c): NAMED MUTANT "all the markers are there" - no depth of the band reaches --since while every read holds all the markers: NOT MEASURED, watermark held, nothing written; the doors line names both edges of the search' {
+            # Measured on the same seat: K = 5000 holds all 52 markers of the
+            # 565-line window while 97 of its lines are missing - its oldest
+            # line lies INSIDE the window. A collector closing on the markers
+            # - or because the search "found a read" - journals the markers
+            # and advances over the missing lines: this pin is red on exactly
+            # that. The window as the raw file holds it: 6 lines, 2 markers;
+            # every depth that reaches into the window lacks the 2 oldest.
+            $w = Initialize-FeHoleFitFixture -ReachDepth 6000
+            $now = $w.Now
+            $all = @(
+                ((Get-FeStamp ($now.AddMinutes(-58))) + ' [Request] pid=1 reqN=9 model=x'),
+                ((Get-FeStamp ($now.AddMinutes(-57))) + ' [Request] pid=1 reqN=10 model=x'),
+                ((Get-FeStamp ($now.AddMinutes(-56))) + ' [Failover] ARMED bucket fit-a (sonnet nominal) ttl=10min'),
+                ((Get-FeStamp ($now.AddMinutes(-55))) + ' [Request] pid=1 reqN=11 model=x'),
+                ((Get-FeStamp ($now.AddMinutes(-54))) + ' [Request] pid=1 reqN=12 model=x'),
+                ((Get-FeStamp ($now.AddMinutes(-53))) + ' [Failover] configured=4 auto=on')
+            )
+            Write-FeShimLines 'fit_inner_out.txt' @($all[2], $all[3], $all[4], $all[5])
+            Write-FeShimLines 'fit_inner_probe_out.txt' @($all[2])
+            $run = Start-FeCollector -Tag '1763-fit-markers'
+            $run.Process.WaitForExit(90000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 1
+            $out = Read-FeShared $run.Out
+            $steps = @($out -split "`r?`n" | Where-Object { $_ })
+            @($steps | Where-Object { $_ -match 'step docker-logs-tail-fit t=\S+ timeout=\S+s depth=6202 probe=13/14 band=6201\.\.6204$' }).Count | Should -Be 1
+            @($steps | Where-Object { $_ -match 'step docker-logs-tail-fit-result t=\S+s served=0 deepest-answering=6202 ceiling=6203 probes=14 stop=none$' }).Count | Should -Be 1
+            # (c) the band's two edges close the doors line.
+            @($steps | Where-Object { $_ -match '^\[failover-events\] doors: coherence=.+ span-depth=0 closure= since=.+ ceiling=6203 fit-depth=6202 fit-probes=14$' }).Count | Should -Be 1
+            $out | Should -Match '\[failover-events\] NOT MEASURED'
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $false
+            $st.Last.Closure | Should -Be ''
+            $st.Last.SpanDepth | Should -Be 0
+            $st.Last.TailCeiling | Should -Be 6203
+            $st.Last.FitDepth | Should -Be 6202
+            $st.Last.FitProbes | Should -Be 14
+            $st.Last.FitStop | Should -Be ''
+            $st.Last.Door1Lines | Should -Be 0
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $w.SinceText)
+            (Test-Path -LiteralPath (Join-Path $script:FeHome 'failover-events.log')) | Should -Be $false
+        }
+
+        It '#1763 (d): the fitted read takes the window from BOTH streams - markers docker prints on stderr are read and journalled like the stdout ones' {
+            # Measured on the same seat: the 565 lines of the window came 504
+            # on stdout and 61 on stderr.
+            $w = Initialize-FeHoleFitFixture -SpanDepth 6000
+            $now = $w.Now
+            # fit_full_out.txt ABSENT: the whole window arrives on stderr.
+            Write-FeShimLines 'fit_full_err.txt' @(
+                ((Get-FeStamp ($now.AddMinutes(-58))) + ' [Failover] ARMED bucket fit-d (sonnet nominal) ttl=10min'),
+                ((Get-FeStamp ($now.AddMinutes(-57))) + ' [Request] pid=1 reqN=9 model=x'),
+                ((Get-FeStamp ($now.AddMinutes(-56))) + ' [Failover] configured=4 auto=on')
+            )
+            $run = Start-FeCollector -Tag '1763-fit-stderr'
+            $run.Process.WaitForExit(90000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            $out | Should -Match ('ok since={0}\(watermark\) lines=3 failover=2 dropped=1 written=2 skipped=0 instance= changed=False coherence=coherent -> next={1} t=' -f [regex]::Escape($w.SinceText), [regex]::Escape($w.UntilText))
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $true
+            $st.Last.Closure | Should -Be 'closed-by-tail-span-read'
+            $st.Last.LinesSeen | Should -Be 3
+            $st.Last.FailoverLines | Should -Be 2
+            $st.Last.Written | Should -Be 2
+            $logLines = @((Read-FeShared (Join-Path $script:FeHome 'failover-events.log')) -split "`r?`n" | Where-Object { $_ })
+            $logLines.Count | Should -Be 2
+            $logLines[0] | Should -Match '\[Failover\] ARMED bucket fit-d'
+            $logLines[1] | Should -Match '\[Failover\] configured=4 auto=on'
+        }
+
+        It '#1763 (e): the tick budget running out INSIDE the band search stops it - the read is not made, NOT MEASURED, watermark held, nothing written' {
+            # fit_sleep.flag: every read of the tail path (the ladder's rungs
+            # included) takes ~1 s. The search needs about thirty such reads
+            # to narrow this band, so a 14 s budget always runs out INSIDE it
+            # - whichever candidate is current when it does. A read runs only
+            # on at least 2 s of budget, and 1 s fits inside that: nothing is
+            # killed, the candidate is simply not read.
+            $w = Initialize-FeHoleFitFixture -SpanDepth 6000
+            Write-FeShimLines 'fit_sleep.flag' @('x')
+            $run = Start-FeCollector -Tag '1763-fit-budget' -BudgetSec 14
+            $run.Process.WaitForExit(90000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 1
+            $out = Read-FeShared $run.Out
+            $steps = @($out -split "`r?`n" | Where-Object { $_ })
+            $skipped = @($steps | Where-Object { $_ -match '^\[failover-events\] step docker-logs-tail-fit(-depth)? t=\S+s depth=(\d+) skipped: budget exhausted$' })
+            $skipped.Count | Should -Be 1
+            $skippedRead = if ($skipped[0] -match 'step docker-logs-tail-fit-depth ') { 'depth probe' } else { 'slice read' }
+            $skippedDepth = [int]([regex]::Match($skipped[0], 'depth=(\d+) skipped').Groups[1].Value)
+            # the budget ran out inside the SEARCH, past its first candidate
+            @($steps | Where-Object { $_ -match 'step docker-logs-tail-fit t=\S+ timeout=\d+s depth=\d+ probe=1/14 band=100\.\.10000$' }).Count | Should -Be 1
+            # nothing was read after the skipped read: it is the search's last
+            $fitReads = @($steps | Where-Object { $_ -match 'step docker-logs-tail-fit(-depth)? t=' })
+            $fitReads[$fitReads.Count - 1] | Should -Be $skipped[0]
+            @($steps | Where-Object { $_ -match 'step docker-logs-tail-fit-result t=\S+s served=0 deepest-answering=\d+ ceiling=\d+ probes=\d+ stop=budget$' }).Count | Should -Be 1
+            # every read the search DID make completed: none was killed
+            $out | Should -Not -Match 'killed at its bound'
+            $out | Should -Not -Match 'ok since='
+            $out | Should -Not -Match 'step docker-logs-since-after'
+            @($steps | Where-Object { $_ -match '^\[failover-events\] doors: coherence=untested .+ span-depth=0 closure= .+ ceiling=\d+ fit-depth=\d+ fit-probes=\d+$' }).Count | Should -Be 1
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $false
+            $st.Last.Coherence | Should -Be 'untested'
+            $st.Last.CoherenceReason | Should -Be ('budget exhausted before the tail band search {0} at depth {1} - not measured' -f $skippedRead, $skippedDepth)
+            $st.Last.BudgetExhausted | Should -Be $true
+            $st.Last.SpanDepth | Should -Be 0
+            $st.Last.Closure | Should -Be ''
+            $st.Last.FitStop | Should -Be 'budget'
+            $st.Last.FitProbes | Should -BeGreaterThan 0
+            $st.Last.Door1Lines | Should -Be 0
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $w.SinceText)
+            (Test-Path -LiteralPath (Join-Path $script:FeHome 'failover-events.log')) | Should -Be $false
+        }
+
+        It '#1763 (e): a band-search read KILLED at its bound is never adjudicated - no spanning read in hand, so NOT MEASURED, watermark held, nothing written, and no probe asked after it' {
+            $w = Initialize-FeHoleFitFixture -SpanDepth 6000
+            $now = $w.Now
+            Write-FeShimLines 'fit_full_out.txt' @((Get-FeStamp ($now.AddMinutes(-58))) + ' [Failover] ARMED bucket fit-a (sonnet nominal) ttl=10min')
+            # The ladder reads normally; every read of the search's FIRST
+            # candidate hangs ~8 s, and the collector bounds each at 2 s.
+            Write-FeShimLines 'fit_5050_hang.flag' @('x')
+            $run = Start-FeCollector -Tag '1763-fit-killed' -DockerTimeoutSec 2
+            $run.Process.WaitForExit(90000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 1
+            $out = Read-FeShared $run.Out
+            $steps = @($out -split "`r?`n" | Where-Object { $_ })
+            @($steps | Where-Object { $_ -match 'step docker-logs-tail-fit t=\S+s timeout=2s depth=5050 probe=1/14 band=100\.\.10000$' }).Count | Should -Be 1
+            # the pair's second read never ran
+            $out | Should -Not -Match 'step docker-logs-tail-fit-depth'
+            @($steps | Where-Object { $_ -match 'step docker-logs-tail-fit-result t=\S+s served=0 deepest-answering=0 ceiling=10000 probes=1 stop=refused$' }).Count | Should -Be 1
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $false
+            $st.Last.Coherence | Should -Be 'untested'
+            $st.Last.CoherenceReason | Should -Be 'the tail band search slice read at depth 5050 did not complete (killed at its bound or non-zero exit) - not measured'
+            $st.Last.FitProbes | Should -Be 1
+            $st.Last.FitStop | Should -Be 'refused'
+            $st.Last.SpanDepth | Should -Be 0
+            $st.Last.TailCeiling | Should -Be 10000
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $w.SinceText)
+            (Test-Path -LiteralPath (Join-Path $script:FeHome 'failover-events.log')) | Should -Be $false
+        }
+
+        It '#1763 (e): a read killed AFTER a spanning read was measured does not waste it - the window closes on that read, the ceiling stays coarser, the record says what stopped the search' {
+            # The served read was MEASURED (both its reads completed, its set
+            # spans, the pure closure agreed) before the next candidate hung.
+            # Holding the window here would hold it for as long as one depth
+            # of the band is slow: a seat whose search never completes would
+            # never close, tick after tick, on a read it holds.
+            $w = Initialize-FeHoleFitFixture -SpanDepth 6000
+            $now = $w.Now
+            Write-FeShimLines 'fit_full_out.txt' @(
+                ((Get-FeStamp ($now.AddMinutes(-58))) + ' [Request] pid=1 reqN=9 model=x'),
+                ((Get-FeStamp ($now.AddMinutes(-57))) + ' [Failover] ARMED bucket fit-a (sonnet nominal) ttl=10min')
+            )
+            # 6209 is the 7th candidate, right after the first spanning one (6132)
+            Write-FeShimLines 'fit_6209_hang.flag' @('x')
+            $run = Start-FeCollector -Tag '1763-fit-killed-late' -DockerTimeoutSec 2
+            $run.Process.WaitForExit(90000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            $steps = @($out -split "`r?`n" | Where-Object { $_ })
+            @($steps | Where-Object { $_ -match 'step docker-logs-tail-fit t=\S+ timeout=2s depth=6132 probe=6/14 band=5977\.\.6287$' }).Count | Should -Be 1
+            @($steps | Where-Object { $_ -match 'step docker-logs-tail-fit t=\S+ timeout=2s depth=6209 probe=7/14 band=6132\.\.6287$' }).Count | Should -Be 1
+            @($steps | Where-Object { $_ -match 'step docker-logs-tail-fit-result t=\S+s served=6132 deepest-answering=6132 ceiling=6287 probes=7 stop=refused$' }).Count | Should -Be 1
+            $out | Should -Match 'lines=2 failover=1 dropped=1 written=1 skipped=0'
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $true
+            $st.Last.Coherence | Should -Be 'coherent'
+            $st.Last.Closure | Should -Be 'closed-by-tail-span-read'
+            $st.Last.WatermarkReason | Should -Be 'window-start'
+            $st.Last.SpanDepth | Should -Be 6132
+            $st.Last.TailCeiling | Should -Be 6287
+            $st.Last.FitDepth | Should -Be 6132
+            $st.Last.FitProbes | Should -Be 7
+            $st.Last.FitStop | Should -Be 'refused'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $w.UntilText)
+            $logLines = @((Read-FeShared (Join-Path $script:FeHome 'failover-events.log')) -split "`r?`n" | Where-Object { $_ })
+            $logLines.Count | Should -Be 1
+        }
+
+        It '#1763: a recorded ceiling alone still chooses the first candidate - a former fit depth below the ladder answering rung is no hint' {
+            $w = Initialize-FeHoleFitFixture -SpanDepth 6000 -Hints @{ Fit = 50; Ceiling = 6203 }
+            $run = Start-FeCollector -Tag '1763-fit-ceiling-hint'
+            $run.Process.WaitForExit(90000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            @($out -split "`r?`n" | Where-Object { $_ -match 'step docker-logs-tail-fit t=\S+ timeout=\S+s depth=6202 probe=1/14 band=100\.\.10000$' }).Count | Should -Be 1
+            $depths = Get-FeTailDepths (Read-FeShared (Join-Path $script:FeShimDir 'fit_argv.txt'))
+            ($depths[0..3] -join ',') | Should -Be '100,10000,100000000,6202'
+        }
+
+        It '#1763: a band that is GONE is not searched, and clears the hints; a tick that probed no rung carries them' {
+            # No depth is silent any more (fit_ceil.txt absent) and every
+            # depth spans: the first rung covers the quiet window, the ladder
+            # closes as on any healthy seat - the search has no band to fit.
+            $w = Initialize-FeHoleFitFixture -SpanDepth 1 -Ceiling 0 -Hints @{ Fit = 6202; Ceiling = 6203 }
+            $run = Start-FeCollector -Tag '1763-fit-band-gone'
+            $run.Process.WaitForExit(90000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            $out | Should -Match 'coherence=coherent-silent'
+            $out | Should -Not -Match 'step docker-logs-tail-fit'
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $true
+            $st.Last.Closure | Should -Be 'closed-by-tail-span-read'
+            $st.Last.SpanDepth | Should -Be 100
+            $st.Last.TailCeiling | Should -Be 0
+            $st.Last.FitDepth | Should -Be 0
+            $st.Last.FitProbes | Should -Be 0
+            # the ladder closed the window at its first rung: the search was
+            # never started, and the record says so
+            $st.Last.FitStop | Should -Be 'not-run'
+            $st.TailFitDepth | Should -Be 0
+            $st.TailCeiling | Should -Be 0
+            # ---- no rung probed at all (the `--tail 1` probe is refused on
+            # a non-empty window): the previous hints are the tick's own, and
+            # the search's account is zeros and 'not-run', never empty.
+            $w = Initialize-FeHoleFitFixture -SpanDepth 6000 -Hints @{ Fit = 6202; Ceiling = 6203 }
+            Write-FeShimLines 'tail_out.txt' @()
+            Write-FeShimLines 'since_out.txt' @(((Get-FeStamp ($w.Now.AddMinutes(-58))) + ' [Failover] ARMED bucket fit-a (sonnet nominal) ttl=10min'))
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'tail_exit.txt'), '1')
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'tail_err.txt'), 'Error response from daemon: probe refused')
+            $run = Start-FeCollector -Tag '1763-fit-no-rung'
+            $run.Process.WaitForExit(90000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 1
+            $out = Read-FeShared $run.Out
+            $out | Should -Not -Match 'step docker-logs-tail-slice'
+            $out | Should -Not -Match 'step docker-logs-tail-fit '
+            @($out -split "`r?`n" | Where-Object { $_ -match '^\[failover-events\] doors: coherence=untested .+ ceiling=0 fit-depth=0 fit-probes=0$' }).Count | Should -Be 1
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $false
+            # -1 = the ladder was not consulted; door 1's line was read, never journalled
+            $st.Last.Door1Lines | Should -Be -1
+            $st.Last.LinesSeen | Should -Be 1
+            $st.Last.Written | Should -Be 0
+            $st.Last.TailCeiling | Should -Be 0
+            $st.Last.FitDepth | Should -Be 0
+            $st.Last.FitProbes | Should -Be 0
+            $st.Last.FitStop | Should -Be 'not-run'
+            $st.TailFitDepth | Should -Be 6202
+            $st.TailCeiling | Should -Be 6203
+            (Test-Path -LiteralPath (Join-Path $script:FeHome 'failover-events.log')) | Should -Be $false
+        }
+
     }
 }
 
@@ -4298,8 +4771,9 @@ Describe 'the docker-logs window is bounded to one slice (#1446)' {
         $withSince = @($script:BoundAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Invoke-DockerEventsBounded' }, $true) |
             Where-Object { $_.Extent.Text -match "'--since'" })
         # the window read, the tail-path slice read of #1454, the #1701 door-2
-        # cross-read and the forward probe: ALL closed
-        $withSince.Count | Should -Be 4
+        # cross-read and the forward probe, plus the #1763 fitted band-search
+        # slice read: ALL closed
+        $withSince.Count | Should -Be 5
         foreach ($c in $withSince) {
             $c.Extent.Text | Should -Match '--until.,\s*(\$(untilUtc|probeUntil)|\[string\]\$bracket\.AfterUtc)'
         }
@@ -5204,6 +5678,177 @@ Describe 'The two doors of a holed docker log (#1701)' {
         $f.Stop | Should -Be 'no-answer'
         $f.Next | Should -Be 0
         $f.Reach | Should -Be 0
+    }
+}
+
+Describe 'A tail rung fitted to the hole (#1763)' {
+    # The pure closure of the band search, on the instants of the measured
+    # case (po-2024, Docker 29.10.1, 15/12 22:14:52Z). Window
+    # [15:45:02.371Z, 16:15:02.371Z): the time filter (door 1) answers
+    # NOTHING; the raw file holds 565 lines, 52 of them [Failover] markers.
+    # The tail path (door 2) answers `--tail K` for K at or below 6202 - the
+    # oldest line of that set is the first one written after the hole, well
+    # before the window - and goes SILENT from 6203 on (exit 0, no line).
+    # Measured too: K = 5000 holds all 52 markers while 97 lines of the
+    # window are missing. The search bisects the band between the ladder's
+    # answering rung and its silent one, and hands its deepest SPANNING depth
+    # to Test-DockerFittedRungSpan with the two reads of the tick (the slice
+    # read of the window, then the depth probe of the same K). The window
+    # below is that shape at the scale of a pin: 6 lines, 2 markers. PURE:
+    # counts and instants only.
+    BeforeAll {
+        function FeFitUtc([string]$Text) {
+            return [datetime]::Parse($Text, [System.Globalization.CultureInfo]::InvariantCulture, ([System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal))
+        }
+        function FeFitLine([datetime]$At, [string]$Text) {
+            return $At.ToString('yyyy-MM-ddTHH:mm:ss.fffffff', [System.Globalization.CultureInfo]::InvariantCulture) + '00Z ' + $Text
+        }
+        function FeFitStampOf([string]$Line) { return $Line.Substring(0, 30) }
+        # Get-DockerTailOldestLine's answer for depth $Depth whose newest-K
+        # set starts at $FirstTs.
+        function FeFitProbe([string]$FirstTs, [int]$Depth) { return @{ Ok = $true; FirstTs = $FirstTs; Depth = $Depth; Code = 0 } }
+        $inv = [System.Globalization.CultureInfo]::InvariantCulture
+        $script:FeFitSince = FeFitUtc '2026-12-15T15:45:02.3710000Z'
+        $script:FeFitUntil = FeFitUtc '2026-12-15T16:15:02.3710000Z'
+        $script:FeFitSinceText = $script:FeFitSince.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
+        $script:FeFitUntilText = $script:FeFitUntil.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
+        # The window as the raw file holds it: 6 lines, the 2 markers among them.
+        $script:FeFitRaw = @(
+            (FeFitLine $script:FeFitSince.AddMinutes(2) '[Request] pid=1 reqN=1 model=x'),
+            (FeFitLine $script:FeFitSince.AddMinutes(10) '[Request] pid=1 reqN=2 model=x'),
+            (FeFitLine $script:FeFitSince.AddMinutes(12) '[Failover] ARMED bucket sonnet (sonnet nominal) ttl=10min'),
+            (FeFitLine $script:FeFitSince.AddMinutes(20) '[Request] pid=1 reqN=3 model=x'),
+            (FeFitLine $script:FeFitSince.AddMinutes(25) '[Failover] configured=4 auto=on'),
+            (FeFitLine $script:FeFitSince.AddMinutes(29) '[Request] pid=1 reqN=4 model=x')
+        )
+        # The oldest line of the newest-6202 set: before the window.
+        $script:FeFitKOldest = FeFitStampOf (FeFitLine $script:FeFitSince.AddMinutes(-40) '[Request] pid=1 reqN=0 model=x')
+        # The oldest line of the newest-5000 set: INSIDE the window. That set
+        # holds both markers and lacks the 2 oldest lines of the window.
+        $script:FeFitInside = FeFitStampOf $script:FeFitRaw[2]
+    }
+
+    It '(a) (b) the measured hole: door 1 holds NOTHING, the fitted depth holds the window and its newest-K set spans it => closed - door 2 read IS the window' {
+        $v = Test-DockerFittedRungSpan -WindowLines @() -SliceOk $true -SliceLines $script:FeFitRaw -TailOldest (FeFitProbe $script:FeFitKOldest 6202) -SinceUtc $script:FeFitSinceText -UntilUtc $script:FeFitUntilText
+        $v.Verdict | Should -Be 'closed'
+        $v.Spans | Should -Be $true
+        $v.Silent | Should -Be $false
+        $v.OldestTs | Should -Be $script:FeFitKOldest
+        $v.Same | Should -Be 0
+        $v.New | Should -Be 6
+        $v.Lacked | Should -Be 0
+        $v.Outside | Should -Be 0
+        $v.Reason | Should -Be ('closed by the fitted tail read: the newest-K set reaches back to {0}, at-or-before --since {1}; its slice read of the window holds the 0 line(s) of the --since read and 6 more the time filter did not serve' -f $script:FeFitKOldest, $script:FeFitSinceText)
+    }
+
+    It 'a time filter that serves a PREFIX of the window (the 14/12 shape): every line it holds is in the fitted read => closed, the missing lines are read' {
+        $v = Test-DockerFittedRungSpan -WindowLines @($script:FeFitRaw[0], $script:FeFitRaw[1]) -SliceOk $true -SliceLines $script:FeFitRaw -TailOldest (FeFitProbe $script:FeFitKOldest 6202) -SinceUtc $script:FeFitSinceText -UntilUtc $script:FeFitUntilText
+        $v.Verdict | Should -Be 'closed'
+        $v.Same | Should -Be 2
+        $v.New | Should -Be 4
+        $v.Lacked | Should -Be 0
+        $v.Reason | Should -Match 'holds the 2 line\(s\) of the --since read and 4 more'
+    }
+
+    It 'a covering and EMPTY fitted read (a quiet window): both doors hold nothing => closed, and says it is silent' {
+        $v = Test-DockerFittedRungSpan -WindowLines @() -SliceOk $true -SliceLines @() -TailOldest (FeFitProbe $script:FeFitKOldest 6202) -SinceUtc $script:FeFitSinceText -UntilUtc $script:FeFitUntilText
+        $v.Verdict | Should -Be 'closed'
+        $v.Silent | Should -Be $true
+        $v.Same | Should -Be 0
+        $v.New | Should -Be 0
+        $v.Lacked | Should -Be 0
+    }
+
+    It '(b) NAMED MUTANT "all the markers are there": a depth whose newest-K set starts INSIDE the window holds both markers and lacks the 2 oldest lines => untested, Spans false - never closed, whatever the read holds' {
+        # A collector closing on the markers - or because the search "found
+        # a read" - journals the markers and advances over the missing lines.
+        $v = Test-DockerFittedRungSpan -WindowLines @() -SliceOk $true -SliceLines @($script:FeFitRaw[2], $script:FeFitRaw[3], $script:FeFitRaw[4], $script:FeFitRaw[5]) -TailOldest (FeFitProbe $script:FeFitInside 5000) -SinceUtc $script:FeFitSinceText -UntilUtc $script:FeFitUntilText
+        $v.Verdict | Should -Be 'untested'
+        $v.Spans | Should -Be $false
+        $v.Silent | Should -Be $false
+        $v.OldestTs | Should -Be $script:FeFitInside
+        $v.Same | Should -Be 0
+        $v.New | Should -Be 0
+        $v.Lacked | Should -Be 0
+        $v.Reason | Should -Be ('the fitted read starts after --since: the newest-K set reaches back only to {0}, INSIDE the window: the part before it was not read by door 2 - a read that starts inside the window never closes it, whatever it holds' -f $script:FeFitInside)
+        # the same non-spanning set under an EMPTY read is not a quiet window either
+        $e = Test-DockerFittedRungSpan -WindowLines @() -SliceOk $true -SliceLines @() -TailOldest (FeFitProbe $script:FeFitInside 5000) -SinceUtc $script:FeFitSinceText -UntilUtc $script:FeFitUntilText
+        $e.Verdict | Should -Be 'untested'
+        $e.Silent | Should -Be $false
+    }
+
+    It 'NAMED MUTANT "door 2 said so": a line door 1 holds that the SPANNING fitted read lacks => doors-disagree - the tail path missed lines that exist, the window is never closed on it' {
+        $v = Test-DockerFittedRungSpan -WindowLines $script:FeFitRaw -SliceOk $true -SliceLines @($script:FeFitRaw[1], $script:FeFitRaw[2], $script:FeFitRaw[3], $script:FeFitRaw[4], $script:FeFitRaw[5]) -TailOldest (FeFitProbe $script:FeFitKOldest 6202) -SinceUtc $script:FeFitSinceText -UntilUtc $script:FeFitUntilText
+        $v.Verdict | Should -Be 'doors-disagree'
+        $v.Spans | Should -Be $true
+        $v.Same | Should -Be 5
+        $v.New | Should -Be 0
+        $v.Lacked | Should -Be 1
+        $v.Reason | Should -Be ('the --since window holds 1 line(s) the fitted read lacks while its newest-K set spans the window (it reaches back to {0}) - the tail path missed lines that exist' -f $script:FeFitKOldest)
+        # the same stamp over another text is not the window line (fix 8, through the fitted read)
+        $w = @($script:FeFitRaw[2])
+        $other = (FeFitStampOf $script:FeFitRaw[2]) + ' [Failover] configured=9 auto=off'
+        $o = Test-DockerFittedRungSpan -WindowLines $w -SliceOk $true -SliceLines @($script:FeFitRaw[3], $other) -TailOldest (FeFitProbe $script:FeFitKOldest 6202) -SinceUtc $script:FeFitSinceText -UntilUtc $script:FeFitUntilText
+        $o.Verdict | Should -Be 'doors-disagree'
+        $o.Same | Should -Be 0
+        $o.New | Should -Be 2
+        $o.Lacked | Should -Be 1
+    }
+
+    It 'a slice read that did not complete, or a depth probe that gave no line, adjudicates nothing => untested' {
+        $k = Test-DockerFittedRungSpan -WindowLines @() -SliceOk $false -SliceLines $script:FeFitRaw -TailOldest (FeFitProbe $script:FeFitKOldest 6202) -SinceUtc $script:FeFitSinceText -UntilUtc $script:FeFitUntilText
+        $k.Verdict | Should -Be 'untested'
+        $k.Reason | Should -Be 'the fitted slice read did not complete (not exited or non-zero) - not measured'
+        $n = Test-DockerFittedRungSpan -WindowLines @() -SliceOk $true -SliceLines $script:FeFitRaw -TailOldest $null -SinceUtc $script:FeFitSinceText -UntilUtc $script:FeFitUntilText
+        $n.Verdict | Should -Be 'untested'
+        $n.Reason | Should -Be 'the depth probe of the fitted depth gave no line - not measured'
+        # a probe KILLED at its bound (not exited) is no line either
+        $x = Test-DockerFittedRungSpan -WindowLines @() -SliceOk $true -SliceLines $script:FeFitRaw -TailOldest @{ Ok = $false; FirstTs = ''; Depth = 6202; Code = $null } -SinceUtc $script:FeFitSinceText -UntilUtc $script:FeFitUntilText
+        $x.Verdict | Should -Be 'untested'
+    }
+
+    It 'NAMED MUTANT "a timestamp is a detail": a stamped line of the fitted read outside [--since, --until) => untested, never closed; the bounds are inclusive / exclusive' {
+        # A slice read is asked for the window alone: a line it serves from
+        # outside it is a shape this closure does not adjudicate.
+        $before = FeFitLine $script:FeFitSince.AddSeconds(-1) '[Request] pid=1 reqN=0 model=x'
+        $b = Test-DockerFittedRungSpan -WindowLines @() -SliceOk $true -SliceLines (@($before) + $script:FeFitRaw) -TailOldest (FeFitProbe $script:FeFitKOldest 6202) -SinceUtc $script:FeFitSinceText -UntilUtc $script:FeFitUntilText
+        $b.Verdict | Should -Be 'untested'
+        $b.Outside | Should -Be 1
+        $b.Silent | Should -Be $false
+        $b.Reason | Should -Be ('the fitted read holds 1 line(s) outside the window [{0}, {1}) - a shape this probe does not adjudicate, not measured' -f $script:FeFitSinceText, $script:FeFitUntilText)
+        # at --until exactly: outside (the close is exclusive)
+        $atClose = FeFitLine $script:FeFitUntil '[Request] pid=1 reqN=5 model=x'
+        (Test-DockerFittedRungSpan -WindowLines @() -SliceOk $true -SliceLines (@($script:FeFitRaw) + @($atClose)) -TailOldest (FeFitProbe $script:FeFitKOldest 6202) -SinceUtc $script:FeFitSinceText -UntilUtc $script:FeFitUntilText).Verdict | Should -Be 'untested'
+        # at --since exactly: inside
+        $atSince = FeFitLine $script:FeFitSince '[Request] pid=1 reqN=0 model=x'
+        $i = Test-DockerFittedRungSpan -WindowLines @() -SliceOk $true -SliceLines (@($atSince) + $script:FeFitRaw) -TailOldest (FeFitProbe $script:FeFitKOldest 6202) -SinceUtc $script:FeFitSinceText -UntilUtc $script:FeFitUntilText
+        $i.Verdict | Should -Be 'closed'
+        $i.Outside | Should -Be 0
+        $i.New | Should -Be 7
+    }
+
+    It 'a line that carries no stamp is ignored on both sides, as everywhere in the collector' {
+        $v = Test-DockerFittedRungSpan -WindowLines @('', 'not a docker line') -SliceOk $true -SliceLines (@($script:FeFitRaw[2], '', 'not a docker line')) -TailOldest (FeFitProbe $script:FeFitKOldest 6202) -SinceUtc $script:FeFitSinceText -UntilUtc $script:FeFitUntilText
+        $v.Verdict | Should -Be 'closed'
+        $v.Outside | Should -Be 0
+        $v.Same | Should -Be 0
+        $v.New | Should -Be 1
+        $v.Lacked | Should -Be 0
+    }
+
+    It 'a --since or --until that does not parse adjudicates nothing => untested, never closed (review 16/12, #1766 item 4)' {
+        # The guard is reached after a spanning depth probe: removing it, an
+        # empty slice over an empty window would read closed (the null close
+        # bound lets every stamped line fall outside, none here).
+        $u = Test-DockerFittedRungSpan -WindowLines @() -SliceOk $true -SliceLines @() -TailOldest (FeFitProbe $script:FeFitKOldest 6202) -SinceUtc $script:FeFitSinceText -UntilUtc 'not-a-time'
+        $u.Verdict | Should -Be 'untested'
+        $u.Spans | Should -Be $true
+        $u.Reason | Should -Be '--since or --until does not parse - not measured'
+        # an unparseable --since never reaches that guard: the span test
+        # already refuses it (Spans = $false), whatever the counterexample.
+        $w = Test-DockerFittedRungSpan -WindowLines @() -SliceOk $true -SliceLines @() -TailOldest (FeFitProbe $script:FeFitKOldest 6202) -SinceUtc 'not-a-time' -UntilUtc $script:FeFitUntilText
+        $w.Verdict | Should -Be 'untested'
+        $w.Spans | Should -Be $false
     }
 }
 

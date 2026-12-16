@@ -188,6 +188,14 @@ param(
     # T2). The first silent rung ends the walk: beyond it nothing was read.
     [int[]]$ReachDepths = @(100000, 1000000, 10000000),
 
+    # #1763: how many depths the band search may probe when a ladder rung
+    # answers WITHOUT reaching the window and a deeper one is SILENT (docker
+    # exited 0 without a line). Each probe is one slice read and one depth
+    # probe, each bounded from the tick's budget like every other call. 14
+    # bisects the default ladder's gap (100 .. 10000) down to one depth; 0
+    # leaves the search off.
+    [int]$TailFitMaxProbes = 14,
+
     # #1701 (review 16/12, blocking B1): the reach-fit search. When rule 7 is
     # about to close a window on the word of the deepest rung, a shallower
     # answering rung that answered a NEWER line is proof the nesting holds
@@ -620,6 +628,20 @@ $reachFitWhy = ''
 $reachFitDepth = 0
 $reachRungs = @()
 $prevRung = $null
+# #1763: the first SILENT rung of the ladder (docker exit 0, no line): the
+# upper edge of the tail path's answering band, 0 = none was met.
+$firstSilentDepth = 0
+$rungProbed = $false
+# Door 1's own line count: the pool is replaced by door 2's read when a rung
+# fitted to the hole closes the window (#1763), and the record keeps both.
+$door1Lines = -1
+# #1763: the band search's own account, declared before any probe. A tick
+# that never reaches the search (a verdict before the ladder, a refused
+# probe, the budget) records zeros and 'not-run' - never an empty field.
+$tailCeiling = 0
+$fitDepth = 0
+$fitProbes = 0
+$fitStop = 'not-run'
 # The depth whose reads produced the verdict: -1 = the ladder was not
 # consulted, 0 = the whole retained log, K = that rung.
 $tailDepth = -1
@@ -718,6 +740,11 @@ if ($res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence['DepthProbeNe
         }
         Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-depth' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s depth={1}' -f $depthBound.TimeoutSec, $depth))
         $tailOldest = Get-DockerTailOldestLine -Container $Container -Depth $depth -TimeoutSec $depthBound.TimeoutSec
+        $rungProbed = $true
+        # #1763: a SILENT rung (docker exited 0 without a line) is the upper
+        # edge of the tail path's answering band. The first one bounds the
+        # band search below.
+        if ((-not [bool]$tailOldest.Ok) -and ($null -ne $tailOldest.Code) -and ([int]$tailOldest.Code -eq 0) -and $firstSilentDepth -eq 0) { $firstSilentDepth = $depth }
         $slicePool = Merge-CollectorProbePool -Probe $sliceProbe
         $sliceCount = @($slicePool).Count
         $sliceOk = ([bool]$sliceProbe.Exited -and [int]$sliceProbe.Code -eq 0)
@@ -797,6 +824,9 @@ if ($res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence['DepthProbeNe
             # adjudicate a window whose door 2 was never read (#1454).
             if (-not [bool]$tailOldest.Ok -and ($null -eq $tailOldest.Code -or [int]$tailOldest.Code -ne 0)) { $probeRefused = $true }
             if (-not $coherence['DepthProbeNeeded']) { break }
+            # #1763: this rung ANSWERED without reaching the window - the
+            # answering edge a band search starts from.
+            if ($rungOldest -ne '') { $lastAnswer = @{ Depth = $depth; Pool = @($slicePool); SliceOk = $sliceOk; OldestTs = $rungOldest } }
         } else {
             if (-not $sliceOk) {
                 # The slice read was killed at its bound or exited non-zero:
@@ -848,6 +878,190 @@ if ($res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence['DepthProbeNe
     if ($res.Ok -and $coherence.Verdict -eq 'coherent' -and -not $ladderSettled -and $tailDepth -lt 0) {
         $coherence = @{ Verdict = 'untested'; Reason = 'no tail rung read the window (-TailDepths is empty) - not measured' }
         $probeRefused = $true
+    }
+    # FIT A RUNG TO THE HOLE (#1763). On a holed `local` log the tail path
+    # answers inside a BAND of depths only: measured po-2024, Docker 29.10.1,
+    # 15/12 22:14:52Z, `--tail K` answers up to K = 6202 and is SILENT from
+    # 6203 on (exit 0, no line, empty stderr), while the time filter answers
+    # nothing for a window the raw file holds 565 lines of. The ladder
+    # straddles such a band - its shallow rung answers without reaching the
+    # window, a deeper one is silent - and what lies between was never read.
+    # So when BOTH were met, the gap between them is BISECTED: at most
+    # -TailFitMaxProbes candidates, each one slice read then the depth probe
+    # of the same depth (the ladder's own order), each bounded from the tick's
+    # budget. The deepest ANSWERING depth that SPANS the window is the rung;
+    # the shallowest silent one is the measured ceiling. The last tick's two
+    # answers only choose the FIRST candidate (the band moves deeper as the
+    # log grows), never a verdict: every depth counted here was read now.
+    #   - a candidate that did not complete (budget, kill at its bound,
+    #     non-zero exit) is not a measurement: with no spanning read in hand
+    #     the tick is NOT MEASURED and the watermark held; with one in hand
+    #     the read stands and only the ceiling stays coarser;
+    #   - a deeper candidate that reaches LESS far back answers from a
+    #     smaller set (the ai-01 shape): the band is not understood - not
+    #     measured;
+    #   - no answering candidate spans: the window lies deeper than the tail
+    #     path reaches (a window straddling the hole does, on this seat) -
+    #     the ladder's own way on decides, unchanged.
+    # The closure itself is the module's (Test-DockerFittedRungSpan).
+    $door1Lines = @($pool).Count
+    $tailCeiling = $firstSilentDepth
+    if ($res.Ok -and -not $ladderSettled -and -not $probeRefused -and $TailFitMaxProbes -gt 0 -and $firstSilentDepth -gt 0 -and $null -ne $lastAnswer) {
+        $fitted = $null
+        $fitStop = ''
+        $fitReason = ''
+        $hintFit = 0
+        $hintCeil = 0
+        if ($null -ne $state) { try { $hintFit = [int]$state.TailFitDepth; $hintCeil = [int]$state.TailCeiling } catch { $hintFit = 0; $hintCeil = 0 } }
+        $fitLo = [int]$lastAnswer.Depth
+        $fitHi = [int]$firstSilentDepth
+        $fitOldest = [string]$lastAnswer.OldestTs
+        $fitCandidate = 0
+        $fitConfirmOf = 0
+        # The hint chooses the FIRST candidate only. A recorded ceiling equal
+        # to the ladder's own silent rung is that rung read again, not a
+        # measurement inside the band: it names nothing.
+        if ($hintFit -gt $fitLo -and $hintFit -lt $fitHi) { $fitCandidate = $hintFit }
+        elseif ($hintCeil -gt ($fitLo + 1) -and $hintCeil -lt $fitHi) { $fitCandidate = $hintCeil - 1 }
+        while ($fitStop -eq '') {
+            if ($fitCandidate -eq 0) { $fitCandidate = [int][Math]::Floor(($fitLo + $fitHi) / 2) }
+            if ($fitCandidate -le $fitLo -or $fitCandidate -ge $fitHi) { break }
+            # The confirming pair of a candidate already counted is not a new
+            # probe: a cap reached while it is pending lets it through
+            # (review 16/12, #1766 item 1). Stopped anywhere else, stop ''
+            # means the band was narrowed to nothing left to ask.
+            if ($fitProbes -ge $TailFitMaxProbes -and $fitConfirmOf -ne $fitCandidate) { break }
+            $fitK = $fitCandidate
+            $fitCandidate = 0
+            # 1. the slice read of the candidate depth. ARGV ORDER: the
+            # ladder's own (logs <c> --tail K --since S --until U --timestamps).
+            $fitSliceBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
+            $fitSlice = $null
+            if (-not $fitSliceBound.Run) {
+                $budgetExhausted = $true
+                Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-fit' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('depth={0} skipped: budget exhausted' -f $fitK))
+                $fitStop = 'budget'
+                $fitReason = ('budget exhausted before the tail band search slice read at depth {0} - not measured' -f $fitK)
+            } else {
+                # One CANDIDATE is one probe of the cap, counted only when its
+                # slice read is ISSUED (review 16/12, #1766 item 2: a read
+                # skipped for budget probed nothing); the confirming pair of
+                # the same depth (below) belongs to it.
+                if ($fitConfirmOf -ne $fitK) { $fitProbes = [int]$fitProbes + 1 }
+                Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-fit' -ElapsedSec (Get-CollectorElapsedSec) -Detail (('timeout={0}s depth={1} probe={2}/{3} band={4}..{5}{6}' -f $fitSliceBound.TimeoutSec, $fitK, $fitProbes, $TailFitMaxProbes, $fitLo, $fitHi, $(if ($fitConfirmOf -eq $fitK) { ' confirm' } else { '' }))))
+                $fitSlice = Invoke-DockerEventsBounded -DockerArgs @('logs', $Container, '--tail', "$fitK", '--since', $sinceUtc, '--until', $untilUtc, '--timestamps') -TimeoutSec $fitSliceBound.TimeoutSec
+            }
+            # A slice read that did not complete is no measurement, and the
+            # depth probe of the same depth is NOT asked after it: nothing
+            # would be compared, and on a CLI that just hung it would only
+            # spend the tick's budget a second time.
+            if ($fitStop -eq '' -and -not ([bool]$fitSlice.Exited -and [int]$fitSlice.Code -eq 0)) {
+                $fitStop = 'refused'
+                $fitReason = ('the tail band search slice read at depth {0} did not complete (killed at its bound or non-zero exit) - not measured' -f $fitK)
+            }
+            # 2. the depth probe of the SAME depth - after the slice read.
+            $fitOldestAnswer = $null
+            if ($fitStop -eq '') {
+                $fitDepthBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
+                if (-not $fitDepthBound.Run) {
+                    $budgetExhausted = $true
+                    Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-fit-depth' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('depth={0} skipped: budget exhausted' -f $fitK))
+                    $fitStop = 'budget'
+                    $fitReason = ('budget exhausted before the tail band search depth probe at depth {0} - not measured' -f $fitK)
+                } else {
+                    Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-fit-depth' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s depth={1}' -f $fitDepthBound.TimeoutSec, $fitK))
+                    $fitOldestAnswer = Get-DockerTailOldestLine -Container $Container -Depth $fitK -TimeoutSec $fitDepthBound.TimeoutSec
+                }
+            }
+            if ($fitStop -ne '') { break }
+            $fitPool = @(Merge-CollectorProbePool -Probe $fitSlice)
+            $fitSliceOk = ([bool]$fitSlice.Exited -and [int]$fitSlice.Code -eq 0)
+            if (-not $fitOldestAnswer.Ok) {
+                if (($null -ne $fitOldestAnswer.Code) -and ([int]$fitOldestAnswer.Code -eq 0) -and (@($fitPool).Count -eq 0)) {
+                    # SILENT at this depth: the ceiling comes down to it.
+                    $fitHi = $fitK
+                    $tailCeiling = $fitK
+                } elseif (($null -ne $fitOldestAnswer.Code) -and ([int]$fitOldestAnswer.Code -eq 0)) {
+                    $fitStop = 'refused'
+                    $fitReason = ('the tail band search depth probe at depth {0} gave no line while its slice read holds {1} line(s) - a shape this search does not adjudicate, not measured' -f $fitK, @($fitPool).Count)
+                } else {
+                    $fitStop = 'refused'
+                    $fitReason = ('the tail band search depth probe at depth {0} did not answer (killed at its bound or non-zero exit) - not measured' -f $fitK)
+                }
+            } elseif (@($fitPool).Count -eq 0 -and $fitConfirmOf -ne $fitK) {
+                # AN EMPTY SLICE READ UNDER AN ANSWERING PROBE IS NOT YET A
+                # QUIET WINDOW. The ceiling moves while the search runs
+                # (measured: 6287 silent at probe 3, answering from 6325 on
+                # at probe 7 of the same tick). A depth above the ceiling
+                # answers NOTHING to the slice read and has stepped below it
+                # by the time the probe runs: the pair then reads "covered,
+                # empty" - the shape of a quiet window - for a window nobody
+                # read. So the pair is read ONCE MORE at the same depth, in
+                # the contract's order: the probe that just answered puts
+                # the depth under a ceiling that only grows, so the second
+                # slice read is a true read, and the probe after it says
+                # whether the set still spans.
+                $fitConfirmOf = $fitK
+                $fitCandidate = $fitK
+            } else {
+                $fitTs = [string]$fitOldestAnswer.FirstTs
+                $kFit = ConvertTo-Rfc3339NanoKey -Value $fitTs
+                $kFitOldest = $null
+                if ($fitOldest -ne '') { $kFitOldest = ConvertTo-Rfc3339NanoKey -Value $fitOldest }
+                if ($null -ne $kFit -and $null -ne $kFitOldest -and [string]::CompareOrdinal($kFit, $kFitOldest) -gt 0) {
+                    # REGRESSED: a deeper read that reaches LESS far back
+                    # answers from a smaller set. Reported, never used.
+                    $fitStop = 'refused'
+                    $degenerateDepths = @($degenerateDepths) + @($fitK)
+                    $fitReason = ('the tail band search depth {0} answers from a smaller set: its oldest line {1} is NEWER than the {2} of the shallower depth {3} - not measured' -f $fitK, $fitTs, $fitOldest, $fitLo)
+                } else {
+                    $fitLo = $fitK
+                    $fitDepth = $fitK
+                    $fitOldest = $fitTs
+                    $fitSpan = Test-DockerRungSpans -TailOldest $fitOldestAnswer -SinceUtc $sinceUtc
+                    if ($fitSpan.Spans) { $fitted = @{ Depth = $fitK; Pool = $fitPool; SliceOk = $fitSliceOk; OldestTs = $fitTs } }
+                }
+            }
+        }
+        if ($null -ne $fitted) {
+            $fitProbe = @{ Ok = $true; FirstTs = [string]$fitted.OldestTs; Depth = [int]$fitted.Depth; Code = 0 }
+            $fitVerdict = Test-DockerFittedRungSpan -WindowLines $pool -SliceOk ([bool]$fitted.SliceOk) -SliceLines $fitted.Pool -TailOldest $fitProbe -SinceUtc $sinceUtc -UntilUtc $untilUtc
+            if ($fitVerdict.Verdict -eq 'closed') {
+                # Door 2's read IS the window: the pool it replaces feeds the
+                # sink's allowlist like any window read.
+                $pool = @($fitted.Pool)
+                $spanDepth = [int]$fitted.Depth
+                $door2Depth = [int]$fitted.Depth
+                $door2StartUtc = [string]$fitVerdict.OldestTs
+                $tailDepth = [int]$fitted.Depth
+                $closure = 'closed-by-tail-span-read'
+                $ladderSettled = $true
+                if ([bool]$fitVerdict.Silent) { $coherence = @{ Verdict = 'coherent-silent'; Reason = [string]$fitVerdict.Reason } }
+                else { $coherence = @{ Verdict = 'coherent'; Reason = [string]$fitVerdict.Reason } }
+            } elseif ($fitVerdict.Verdict -eq 'doors-disagree') {
+                $coherence = @{ Verdict = 'doors-disagree'; Reason = [string]$fitVerdict.Reason }
+                $door1StopUtc = $windowLastTs
+                $door2StartUtc = [string]$fitVerdict.OldestTs
+                $door2Depth = [int]$fitted.Depth
+                $spanDepth = [int]$fitted.Depth
+                $ladderSettled = $true
+            } else {
+                $coherence = @{ Verdict = 'untested'; Reason = [string]$fitVerdict.Reason }
+                $probeRefused = $true
+            }
+        } elseif ($fitStop -ne '') {
+            $coherence = @{ Verdict = 'untested'; Reason = $fitReason }
+            $probeRefused = $true
+        }
+        # The search's own account, on EVERY outcome (#1763, criterion c): the
+        # depth whose read served (0 = none spanned), the deepest answering
+        # depth, the shallowest SILENT depth read, what it cost, what stopped
+        # it (none = the band was narrowed to nothing left to ask).
+        $fitServed = 0
+        if ($null -ne $fitted) { $fitServed = [int]$fitted.Depth }
+        $fitStopText = $fitStop
+        if ($fitStopText -eq '') { $fitStopText = 'none' }
+        Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-fit-result' -ElapsedSec (Get-CollectorElapsedSec) -Detail (('served={0} deepest-answering={1} ceiling={2} probes={3} stop={4}' -f $fitServed, $fitDepth, $tailCeiling, $fitProbes, $fitStopText)))
     }
     $goWhole = $false
     if ($res.Ok -and -not $ladderSettled -and -not $probeRefused) {
@@ -1452,6 +1666,24 @@ $record = [PSCustomObject]@{
     # change was seen whose start could not be read, and whether it is
     # handed to the next tick.
     SpanDepth        = $spanDepth
+    # #1763: the tail path's answering band, when a rung was silent (0 = none
+    # was met): the shallowest SILENT depth read this tick, the deepest
+    # ANSWERING depth the band search read, how many candidates it probed,
+    # and door 1's own line count (-1 = the ladder was not consulted; when a
+    # fitted rung closed the window, LinesSeen is door 2's read and this is
+    # what the time filter served).
+    TailCeiling      = $tailCeiling
+    FitDepth         = $fitDepth
+    FitProbes        = $fitProbes
+    # What stopped the band search: '' = nothing (narrowed to nothing left
+    # to ask); 'budget' = a read no longer fit the tick's budget; 'refused' =
+    # a read did not complete or answered a shape the search does not
+    # adjudicate; 'not-run' = the search did not start this tick (the
+    # ladder settled the window, was not consulted, or met no silent rung).
+    # With SpanDepth > 0 the served read was measured BEFORE the stop and
+    # stands; the ceiling is then coarser than the band.
+    FitStop          = $fitStop
+    Door1Lines       = $door1Lines
     SinceUtc         = $sinceUtc
     SinceSource      = $sinceSource
     # #1446: the close this tick asked for, and whether it was a slice of a
@@ -1513,6 +1745,22 @@ $newState | Add-Member NoteProperty WatermarkReason $watermark.Reason -Force
 # on the other not-measured verdicts) and grows back only on a clean read
 # that finished with room to spare; see Get-FailoverNextSlice.
 $newState | Add-Member NoteProperty SliceMinutes $nextSlice.SliceMinutes -Force
+# #1763: the tail path's answering band as this tick read it - a HINT for the
+# next tick's band search (where to probe first), never a measurement: a
+# depth is counted only when the tick that uses it read it. A tick that
+# probed no rung (docker refused, budget, a verdict before the ladder)
+# carries the previous hint over; one that probed a rung and met no silent
+# depth clears the ceiling and keeps the deepest rung that answered as
+# TailFitDepth - the band is gone (review 16/12, #1766 item 3).
+$fitHint = 0
+$ceilingHint = 0
+if ($rungProbed) {
+    $ceilingHint = $tailCeiling
+    $fitHint = $fitDepth
+    if ($null -ne $lastAnswer -and [int]$lastAnswer.Depth -gt $fitHint) { $fitHint = [int]$lastAnswer.Depth }
+} elseif ($null -ne $state) { try { $fitHint = [int]$state.TailFitDepth; $ceilingHint = [int]$state.TailCeiling } catch { $fitHint = 0; $ceilingHint = 0 } }
+$newState | Add-Member NoteProperty TailFitDepth $fitHint -Force
+$newState | Add-Member NoteProperty TailCeiling $ceilingHint -Force
 if ($null -ne $bootPendingOut) {
     $newState | Add-Member NoteProperty PendingBoot $bootPendingOut -Force
 }
@@ -1571,6 +1819,9 @@ if ($measured) {
 # scheduler sees a non-zero exit. The stale-segment verdict is FATAL (never
 # swallowed): a "measured" tick built on the previous rotation's segment is
 # strictly worse than a held one — it certifies a window nobody read.
-Write-Output ("[failover-events] doors: coherence={0} door1-stop={1} door2-reach-start={2} door2-depth={3} degenerate={4} cross-lines={5} span-depth={6} closure={7} since={8} until={9}" -f $coherence.Verdict, $door1StopUtc, $door2StartUtc, $door2Depth, (@($degenerateDepths) -join ','), $crossReadLines, $spanDepth, $closure, $sinceUtc, $untilUtc)
+# #1763: the band's two edges close the line - the shallowest silent depth
+# read this tick and the deepest answering depth of the search (0 = the
+# search did not run).
+Write-Output ("[failover-events] doors: coherence={0} door1-stop={1} door2-reach-start={2} door2-depth={3} degenerate={4} cross-lines={5} span-depth={6} closure={7} since={8} until={9} ceiling={10} fit-depth={11} fit-probes={12}" -f $coherence.Verdict, $door1StopUtc, $door2StartUtc, $door2Depth, (@($degenerateDepths) -join ','), $crossReadLines, $spanDepth, $closure, $sinceUtc, $untilUtc, $tailCeiling, $fitDepth, $fitProbes)
 Write-Output ("[failover-events] NOT MEASURED — watermark held ({0}); coherence={1}; docker said: {2}; probe said: {3}; t={4}s budget-exhausted={5}; slice={6}m->{7}m read={8}s" -f $watermark.Reason, $coherence.Verdict, $res.Reason, $coherence.Reason, (Get-CollectorElapsedSec).ToString('0.0', $Invariant), $budgetExhausted, $currentSlice, $nextSlice.SliceMinutes, $logsReadText)
 exit 1
