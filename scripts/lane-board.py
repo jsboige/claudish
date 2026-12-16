@@ -180,6 +180,11 @@ def payg_alerts(rows, cache, now):
     return {seat for seat in counts if counts[seat]>=20 and paid[seat]/counts[seat]>=.3}
 
 
+def offset_text(value, sign=''):
+    """A fire's offset to its slot; "—" when no slot precedes it, so the list keeps one entry per fire."""
+    return '—' if value is None else sign + str(value)
+
+
 def render(board):
     def pct(x): return '—' if x is None else f'{100*x:.0f}%'
     def tok(x): return '—' if x is None else f'{x/1000:.0f}k'
@@ -216,8 +221,18 @@ def render(board):
     dm,dh=table(['Lane','Requêtes 24 h','Contexte 24 h','Cache 24 h','Sous-agent 24 h','Cron 24 h','Erreurs 24 h','Sessions actives 1 h','Pulse'],details)
     im,ih=table(['Lane inactive','Dernière req.','Cron déclaré'],[[seat, ('%.0f min' % r['last_minutes']) if r.get('last_minutes') is not None else 'inconnu',r.get('cron_display','—')] for seat,r in inactive])
     fm,fh=table(['Fournisseur','Modèle','Requêtes','Sortie','Plan'],[[v['provider'],v['model'],v['requests'],tok(v['out']),v['plan']] for v in board.get('fleet',[])])
-    md='# Tableau des lanes\n\n'+'\n\n'.join(intro)+'\n\n## Alertes\n\n'+'\n\n'.join(alert_lines)+'\n\n## Synthèse\n\n'+sm+'\n## Détail\n\n'+dm+'\n## Lanes inactives\n\n'+im+'\n## Flotte par fournisseur et modèle\n\n'+fm
-    ht='<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Tableau des lanes</title><style>body{font:15px system-ui;margin:1em}.scroll{overflow-x:auto}table{border-collapse:collapse}td,th{border:1px solid #aaa;padding:.4em;vertical-align:top}th{background:#eee}td:first-child{white-space:nowrap}</style><h1>Tableau des lanes</h1>' + ''.join('<p>'+html.escape(x)+'</p>' for x in intro) + '<h2>Alertes</h2>'+''.join('<p>'+html.escape(x)+'</p>' for x in alert_lines)+'<h2>Synthèse</h2>'+shm+'<h2>Détail</h2>'+dh+'<h2>Lanes inactives</h2>'+ih+'<h2>Flotte par fournisseur et modèle</h2>'+fh+'</html>'
+    def last(values, n=12):
+        return ('… ' if len(values) > n else '') + ' '.join(str(v) for v in values[-n:]) if values else '—'
+    crons=board.get('crons',[])
+    verdicts=collections.Counter(c['verdict'] or 'non déclaré' for c in crons)
+    cron_intro=('Verdicts : '+', '.join(f'{v} {n}' for v,n in sorted(verdicts.items()))+'. Heures en UTC ; cron en heure locale du siège (UTC+1) ; tolérance de décalage 30 min ; un tir = requêtes cron séparées de plus de 12 min.') if crons else 'Aucune déclaration de cron lue.'
+    cm,ch=table(['Lane','Cron déclaré (id)','Période · voulue','Écart déclaré','Verdict sonde','Tirs vus · sessions','Derniers débuts (UTC)','Décalage au créneau (min)','Intervalles (min)','Lecture'],
+        [[c['seat'],' + '.join(f"{e} ({i or '?'})" for e,i in zip(c['expressions'],c['ids'])) or 'non déclaré',
+          ' + '.join(p or '?' for p in c['periods']) + ' · ' + (f"{c['nominal_min']:g} min" if c['nominal_min'] else '?'),
+          c['gap'] or '—', c['verdict'] or '—', (f"{c['fires']} · {c['sessions']}" if c['fires'] is not None else '—'),
+          last(c['starts']), last([offset_text(o, '+') for o in c.get('offsets',[])]), last(c['intervals']), c['reading']] for c in crons])
+    md='# Tableau des lanes\n\n'+'\n\n'.join(intro)+'\n\n## Alertes\n\n'+'\n\n'.join(alert_lines)+'\n\n## Synthèse\n\n'+sm+'\n## Crons\n\n'+cron_intro+'\n\n'+cm+'\n## Détail\n\n'+dm+'\n## Lanes inactives\n\n'+im+'\n## Flotte par fournisseur et modèle\n\n'+fm
+    ht='<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Tableau des lanes</title><style>body{font:15px system-ui;margin:1em}.scroll{overflow-x:auto}table{border-collapse:collapse}td,th{border:1px solid #aaa;padding:.4em;vertical-align:top}th{background:#eee}td:first-child{white-space:nowrap}</style><h1>Tableau des lanes</h1>' + ''.join('<p>'+html.escape(x)+'</p>' for x in intro) + '<h2>Alertes</h2>'+''.join('<p>'+html.escape(x)+'</p>' for x in alert_lines)+'<h2>Synthèse</h2>'+shm+'<h2>Crons</h2><p>'+html.escape(cron_intro)+'</p>'+ch+'<h2>Détail</h2>'+dh+'<h2>Lanes inactives</h2>'+ih+'<h2>Flotte par fournisseur et modèle</h2>'+fh+'</html>'
     return md,ht
 
 
@@ -225,7 +240,15 @@ REPOS = ['jsboige/claudish', 'jsboige/CoursIA', 'jsboige/roo-extensions', 'jsboi
 
 
 def cron_period(expression):
-    """Return cyclic gaps for supported daily minute/hour cron fields."""
+    """Return the period, or the cyclic gaps, of a supported daily minute/hour cron expression."""
+    gaps = cron_gaps(expression)
+    if not gaps: return None
+    if len(set(gaps)) == 1: return f'{gaps[0]} min'
+    return 'irrégulière ('+' / '.join((str(gap//60)+' h') if gap%60==0 else (str(gap)+' min') for gap in gaps)+')'
+
+
+def cron_gaps(expression):
+    """Minutes between consecutive slots over one day, the last gap wrapping past midnight."""
     fields = expression.split()
     if len(fields) != 5 or fields[2:] != ['*', '*', '*']:
         return None
@@ -248,14 +271,97 @@ def cron_period(expression):
         return None
     ordered=sorted(hour*60+minute for hour in hours for minute in minutes)
     if not ordered: return None
-    gaps=[b-a for a,b in zip(ordered,ordered[1:]+[ordered[0]+1440])]
-    if len(set(gaps)) == 1: return f'{gaps[0]} min'
-    return 'irrégulière ('+' / '.join((str(gap//60)+' h') if gap%60==0 else (str(gap)+' min') for gap in gaps)+')'
+    return [b-a for a,b in zip(ordered,ordered[1:]+[ordered[0]+1440])]
 
 
 def cron_expression(info):
     jobs = [c for c in info.get('crons', []) if isinstance(c, dict) and c.get('expr')]
     return ' + '.join(str(c['expr']) for c in jobs) if jobs else 'inconnu'
+
+
+def period_minutes(expression):
+    period = cron_period(expression)
+    return int(period[:-4]) if period and period.endswith(' min') and period[:-4].isdigit() else None
+
+
+def midnight_short_step(expression, nominal):
+    """True for a step that does not divide 24 h (`41 */5`): every gap is the wanted one except a shorter step across midnight."""
+    gaps = cron_gaps(expression)
+    return bool(gaps) and len(gaps) > 1 and all(g == nominal for g in gaps[:-1]) and gaps[-1] < nominal
+
+
+def cron_rows(declared, observed, probe_ok):
+    """One row per seat: declared crons, wanted cadence, and what the probe saw in the ledger window."""
+    seats = declared.get('seats', {}) if isinstance(declared, dict) else {}
+    seats = {k: v for k, v in seats.items() if isinstance(v, dict)}
+    observed = observed if isinstance(observed, dict) else {}
+    seen = {s for s, o in observed.items() if isinstance(o, dict) and o.get('sessions')}
+    rows = []
+    anonymous = collections.defaultdict(list)
+    for seat in sorted(seen - set(seats)):
+        machine, _, workspace = seat.partition(':')
+        if workspace.startswith('?'): anonymous[machine].append(seat)
+    for seat in sorted(set(seats) | seen, key=lambda x: (x not in seats, x)):
+        if any(seat in v for v in anonymous.values()): continue
+        info = seats.get(seat, {})
+        jobs = [c for c in info.get('crons', []) if isinstance(c, dict) and isinstance(c.get('expr'), str)]
+        nominal = (info.get('nominal') or {}).get('period_min')
+        nominal = nominal if isinstance(nominal, (int, float)) and nominal > 0 else None
+        obs = observed.get(seat) if isinstance(observed.get(seat), dict) else {}
+        sessions = [s for s in obs.get('sessions', []) if isinstance(s, dict)]
+        fires = []
+        for s in sessions:
+            for f in s.get('fires', []):
+                start, end = timestamp((f or {}).get('start')), timestamp((f or {}).get('end'))
+                if start and end: fires.append((start, end))
+        fires.sort()
+        starts = [a for a, _ in fires]
+        longest = round(max(((b - a).total_seconds() / 60 for a, b in fires), default=0))
+        intervals = [round((b - a).total_seconds() / 60) for a, b in zip(starts, starts[1:])]
+        decl = obs.get('declared') if isinstance(obs.get('declared'), dict) else {}
+        slots = sorted(t for t in (timestamp(x) for x in decl.get('expected_slots', []) if isinstance(x, str)) if t)
+        # One value per fire, aligned with starts: a fire with no slot before it (the window opens
+        # past the day's first slot) carries None, rendered "—", never a shifted rank.
+        offsets = []
+        for a in starts:
+            before = [x for x in slots if x <= a]
+            offsets.append(round((a - before[-1]).total_seconds() / 60) if before else None)
+        verdict = decl.get('verdict') if probe_ok else None
+        periods = [period_minutes(c['expr']) for c in jobs]
+        wanted = nominal or next((p for p in periods if p), None)
+        gap = info.get('gap') if isinstance(info.get('gap'), str) else None
+        if nominal and periods and periods[0] and periods[0] != nominal:
+            gap = (gap + ' ; ' if gap else '') + f'déclaré {periods[0]} min ≠ voulu {nominal:g} min'
+        elif nominal and jobs and not periods[0] and not midnight_short_step(jobs[0]['expr'], nominal):
+            shape = cron_period(jobs[0]['expr']) or 'expression non lue'
+            gap = (gap + ' ; ' if gap else '') + f'déclaré {shape} ≠ voulu {nominal:g} min'
+        elif nominal and not jobs:
+            gap = (gap + ' ; ' if gap else '') + f'aucun cron déclaré, voulu {nominal:g} min'
+        if not probe_ok: reading = 'tirs non mesurés : sonde absente (#1748)'
+        elif not jobs: reading = 'cron vu dans le journal mais non déclaré' if fires else 'aucun cron déclaré ni vu dans le journal'
+        elif not fires: reading = 'aucun tir cron vu dans le journal (lane muette, AUTONOMOUS ou hors hub)'
+        elif verdict == 'match': reading = 'conforme'
+        elif wanted and longest >= wanted: reading = f'cycle plus long que la cadence : requêtes marquées cron sans pause de 12 min sur {longest} min, tirs indiscernables'
+        elif verdict == 'unobservable' and decl.get('eligible_slots', 0) < 2: reading = 'moins de 2 créneaux attendus dans la fenêtre du journal'
+        elif verdict == 'unobservable': reading = 'non mesurable (activité continue)'
+        elif verdict == 'mismatch': reading = 'écart : tir hors créneau ou créneau sans tir' + (f" ({decl['late_clusters']} tir(s) en retard de plus d'une demi-période)" if decl.get('late_clusters') else '')
+        else: reading = verdict or 'expression non lue par la sonde'
+        if probe_ok and len(jobs) > 1: reading += f' ; seul le 1er des {len(jobs)} crons est sondé'
+        rows.append({'seat': seat, 'ids': [c.get('id') for c in jobs], 'expressions': [c['expr'] for c in jobs],
+                     'periods': [cron_period(c['expr']) for c in jobs], 'nominal_min': nominal,
+                     'nominal_source': (info.get('nominal') or {}).get('source'), 'gap': gap,
+                     'reported_utc': info.get('reported_utc'), 'verdict': verdict if probe_ok else 'sonde absente',
+                     'sessions': len(sessions), 'fires': len(fires) if probe_ok else None,
+                     'starts': [a.strftime('%d/%m %H:%M') for a in starts], 'intervals': intervals,
+                     'offsets': offsets, 'longest_fire_min': longest, 'reading': reading})
+    for machine, group in sorted(anonymous.items()):
+        sessions = [s for seat in group for s in observed[seat].get('sessions', []) if isinstance(s, dict)]
+        n = sum(len(s.get('fires', [])) for s in sessions)
+        rows.append({'seat': machine + ':(sessions non attribuées)', 'ids': [], 'expressions': [], 'periods': [],
+                     'nominal_min': None, 'nominal_source': None, 'gap': None, 'reported_utc': None, 'verdict': None,
+                     'sessions': len(sessions), 'fires': n, 'starts': [], 'intervals': [], 'offsets': [], 'longest_fire_min': None,
+                     'reading': f'{len(group)} session(s) cron sans workspace connu : ' + ' '.join(seat.split(':?', 1)[1] for seat in group)})
+    return rows
 
 
 def declarations_text(data):
@@ -324,22 +430,50 @@ def productivity(now, cachefile):
     return result,' ; '.join(states)
 
 
-def probe(paths, livefile, declarations, tmp):
+def probe_sessions(cache):
+    """The whole session map, not the 1.5 h live window: a cron session that went quiet
+    an hour ago must still be attributed, else its fires land on an anonymous `?session` seat."""
+    sessions={}
+    for key,value in cache.items():
+        machine,_,sid=key.partition(':')
+        workspace=value.get('workspace') if isinstance(value,dict) else None
+        if sid and isinstance(workspace,str) and workspace:
+            workspace=SESSION_FOLDS.get((machine,sid),FOLDS.get((machine,workspace),workspace))
+            sessions[f'{machine}:{workspace}:{sid}']={'n':1}
+    return {'sessions':sessions}
+
+
+def refold(seats):
+    """Re-key probe seats with the board's own fold, merging seats that fold together."""
+    result={}
+    for seat,data in seats.items():
+        machine,_,workspace=seat.partition(':')
+        key=seat if workspace.startswith('?') else machine+':'+fold(machine,workspace,'')
+        if not isinstance(data,dict): continue
+        if key in result:
+            result[key]['sessions']=result[key].get('sessions',[])+data.get('sessions',[])
+            if data.get('declared'): result[key]['declared']=data['declared']
+        else:
+            result[key]=dict(data)
+    return result
+
+
+def probe(paths, cache, declarations, tmp):
     script=ROOT/'cron-fire-probe.py'
     if not script.exists(): return {}, 'sonde absente (#1748)'
     usable=[str(x) for x in paths if x.exists()]
     if not usable: return {}, 'sonde : journaux absents'
     decl=Path(tmp)/'declared.txt'; decl.write_text(declarations_text(declarations),encoding='utf-8')
+    sess=Path(tmp)/'probe-sessions.json'; sess.write_text(json.dumps(probe_sessions(cache)),encoding='utf-8')
     out=Path(tmp)/'probe.json'
-    cmd=[sys.executable,str(script),'--gap','12','--declared',str(decl),'--json',str(out)]
-    if livefile.exists(): cmd += ['--sessions',str(livefile)]
+    cmd=[sys.executable,str(script),'--gap','12','--declared',str(decl),'--json',str(out),'--sessions',str(sess)]
     cmd += usable
     try:
         p=subprocess.run(cmd,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=8)
         if p.returncode: return {}, 'sonde : échec code '+str(p.returncode)
         data=json.loads(out.read_text(encoding='utf-8'))
         if not isinstance(data.get('seats'),dict): raise ValueError('schema')
-        return data['seats'], 'sonde #1748 présente (verdicts en revue)'
+        return refold(data['seats']), 'sonde #1748 présente (verdicts en revue)'
     except (OSError,ValueError,subprocess.TimeoutExpired):
         return {}, 'sonde : sortie illisible'
 
@@ -394,16 +528,30 @@ def write_xlsx(path, board, declared):
         for flag, seats in board.get('flags', {}).items():
             for seat in seats: alerts.append([flag, seat])
         crons = wb.create_sheet('Crons')
-        crons.append(['Lane', 'ID', 'Expression', 'Période (min)', 'Période nominale (min)', 'Source nominale', 'Écart', 'Notes'])
+        crons.append(['Lane', 'ID', 'Expression', 'Période (min)', 'Période nominale (min)', 'Source nominale', 'Écart', 'Notes',
+                      'Verdict sonde', 'Tirs vus', 'Sessions cron', 'Débuts (UTC)', 'Décalage au créneau (min)', 'Intervalles (min)', 'Plus long tir (min)', 'Lecture', 'Relevé UTC'])
+        observed = {c['seat']: c for c in board.get('crons', [])}
         for seat, info in sorted(declared.get('seats', {}).items()):
             if not isinstance(info, dict): continue
             nominal = info.get('nominal') or {}
-            for cron in info.get('crons', []):
-                if not isinstance(cron, dict): continue
-                period = cron_period(cron.get('expr') or '')
-                minutes = int(period[:-4]) if period and period.endswith(' min') and period[:-4].isdigit() else None
-                crons.append([seat, cron.get('id'), cron.get('expr'), minutes, nominal.get('period_min'),
-                              nominal.get('source'), info.get('gap'), info.get('notes')])
+            o = observed.get(seat, {})
+            probe_cols = [o.get('verdict'), o.get('fires'), o.get('sessions'), ' '.join(o.get('starts', [])) or None,
+                          ' '.join(offset_text(v) for v in o.get('offsets', [])) or None,
+                          ' '.join(str(v) for v in o.get('intervals', [])) or None, o.get('longest_fire_min'),
+                          o.get('reading'), info.get('reported_utc')]
+            # The md table's gap (registry note + computed declared-vs-wanted), and one row even for a
+            # seat with a wanted cadence and no cron: the sheet lists the same seats as the md table.
+            gap = o['gap'] if 'gap' in o else info.get('gap')
+            jobs = [cron for cron in info.get('crons', []) if isinstance(cron, dict)] or [{}]
+            for cron in jobs:
+                crons.append([seat, cron.get('id'), cron.get('expr'), period_minutes(cron.get('expr') or '') if cron else None,
+                              nominal.get('period_min'), nominal.get('source'), gap, info.get('notes')] + probe_cols)
+        for seat, o in sorted(observed.items()):
+            if seat not in declared.get('seats', {}):
+                crons.append([seat, None, None, None, None, None, None, None, o.get('verdict'), o.get('fires'), o.get('sessions'),
+                              ' '.join(o.get('starts', [])) or None, ' '.join(offset_text(v) for v in o.get('offsets', [])) or None,
+                              ' '.join(str(v) for v in o.get('intervals', [])) or None,
+                              o.get('longest_fire_min'), o.get('reading'), None])
         sources = wb.create_sheet('Sources')
         sources.append(['Source', 'Valeur'])
         sources.append(['generated_utc', board['generated_utc']])
@@ -476,7 +624,7 @@ def main():
             declared_status='déclarations '+str(declared.get('updated_utc','inconnu'))
         except (OSError,ValueError,AttributeError):
             declared={}; declared_status='déclarations absentes ou illisibles'
-        observed,probe_status=probe(paths,livefile,declared,tmp)
+        observed,probe_status=probe(paths,cache,declared,tmp)
         timings['crons']=time.monotonic()-t
         t=time.monotonic(); prod,gh_status=productivity(now,HOME/'lane-board/gh-cache.json'); timings['productivité']=time.monotonic()-t
         t=time.monotonic()
@@ -504,7 +652,8 @@ def main():
             expression=' + '.join(f"{expr} ({cron_period(expr) or nominal_text})" for expr in jobs) if jobs else f'inconnu ({nominal_text})'
             obs=observed.get(seat,{})
             fires=sum(len(s.get('fires',[])) for s in obs.get('sessions',[]) if isinstance(s,dict)) if isinstance(obs,dict) and obs else None
-            r['cron_display']=f"{expression} · tirs {fires if fires is not None else 'inconnus'}"
+            verdict=(obs.get('declared') or {}).get('verdict') if isinstance(obs,dict) and obs else None
+            r['cron_display']=f"{expression} · tirs {fires if fires is not None else 'inconnus'}"+(f' · {verdict}' if verdict else '')
             pr=prod.get(seat,{})
             r['productivity']=pr
             r['productivity_display']=f"{pr.get('commits_7d',0)} commits · {pr.get('pr_7d',0)} PR" + (' (partiel)' if 'indisponible' in gh_status else '')
@@ -518,7 +667,7 @@ def main():
         unknown_plan=sum(lane_table.plan_of(r.get('model_served') or '')=='unknown' for r in rows)
         timings['assemblage']=time.monotonic()-t
         timing_text=' ; '.join(k+' '+('%.1f' % v).replace('.',',')+' s' for k,v in timings.items())
-        board={'generated_utc':now.isoformat(),'hours':24,'sources':f"Journal : {stats['lines']} lignes, {stats['malformed']} malformées, {len(stats['missing'])} fichiers absents, dernière requête {ledger_age} ; {unknown_plan} plans inconnus ; attribution {live_status} ; {declared_status} ; {probe_status} ; GitHub REST : {gh_status} ; durées : {timing_text}", 'stats':stats,'timings':timings,'lanes':lanes,'flags':flags,'fleet':[{'provider':a,'model':b,'plan':lane_table.plan_of(b),**v} for (a,b),v in sorted(fleet.items())]}
+        board={'generated_utc':now.isoformat(),'hours':24,'sources':f"Journal : {stats['lines']} lignes, {stats['malformed']} malformées, {len(stats['missing'])} fichiers absents, dernière requête {ledger_age} ; {unknown_plan} plans inconnus ; attribution {live_status} ; {declared_status} ; {probe_status} ; GitHub REST : {gh_status} ; durées : {timing_text}", 'stats':stats,'timings':timings,'lanes':lanes,'flags':flags,'fleet':[{'provider':a,'model':b,'plan':lane_table.plan_of(b),**v} for (a,b),v in sorted(fleet.items())],'crons':cron_rows(declared,observed,bool(observed))}
         md,ht=render(board)
         for name,text in [('lane-board.md',md),('lane-board.html',ht),('lane-board.json',json.dumps(board,ensure_ascii=False,indent=2))]: atomic(args.out_dir/name,text)
         write_xlsx(args.out_dir/'lane-board.xlsx', board, declared)
