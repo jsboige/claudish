@@ -200,6 +200,11 @@ def payg_alerts(rows, cache, now):
     return {seat for seat in counts if counts[seat]>=20 and paid[seat]/counts[seat]>=.3}
 
 
+def offset_text(value, sign=''):
+    """A fire's offset to its slot; "—" when no slot precedes it, so the list keeps one entry per fire."""
+    return '—' if value is None else sign + str(value)
+
+
 def render(board):
     def pct(x): return '—' if x is None else f'{100*x:.0f}%'
     def tok(x): return '—' if x is None else f'{x/1000:.0f}k'
@@ -256,7 +261,7 @@ def render(board):
         [[c['seat'],' + '.join(f"{e} ({i or '?'})" for e,i in zip(c['expressions'],c['ids'])) or 'non déclaré',
           ' + '.join(p or '?' for p in c['periods']) + ' · ' + (f"{c['nominal_min']:g} min" if c['nominal_min'] else '?'),
           c['gap'] or '—', c['verdict'] or '—', (f"{c['fires']} · {c['sessions']}" if c['fires'] is not None else '—'),
-          last(c['starts']), last(['+'+str(o) for o in c.get('offsets',[])]), last(c['intervals']), c['reading']] for c in crons])
+          last(c['starts']), last([offset_text(o, '+') for o in c.get('offsets',[])]), last(c['intervals']), c['reading']] for c in crons])
     md='# Tableau des lanes\n\n'+'\n\n'.join(intro)+'\n\n## Alertes\n\n'+'\n\n'.join(alert_lines)+'\n\n## Synthèse\n\n'+sm+'\n## Crons\n\n'+cron_intro+'\n\n'+cm+'\n## Détail\n\n'+dm+'\n## Lanes inactives\n\n'+im+'\n## Flotte par fournisseur et modèle\n\n'+fm
     ht='<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Tableau des lanes</title><style>body{font:15px system-ui;margin:1em}.scroll{overflow-x:auto}table{border-collapse:collapse}td,th{border:1px solid #aaa;padding:.4em;vertical-align:top}th{background:#eee}td:first-child{white-space:nowrap}</style><h1>Tableau des lanes</h1>' + ''.join('<p>'+html.escape(x)+'</p>' for x in intro) + '<h2>Alertes</h2>'+''.join('<p>'+html.escape(x)+'</p>' for x in alert_lines)+'<h2>Synthèse</h2>'+shm+'<h2>Crons</h2><p>'+html.escape(cron_intro)+'</p>'+ch+'<h2>Détail</h2>'+dh+'<h2>Lanes inactives</h2>'+ih+'<h2>Flotte par fournisseur et modèle</h2>'+fh+'</html>'
     return md,ht
@@ -346,10 +351,12 @@ def cron_rows(declared, observed, probe_ok):
         intervals = [round((b - a).total_seconds() / 60) for a, b in zip(starts, starts[1:])]
         decl = obs.get('declared') if isinstance(obs.get('declared'), dict) else {}
         slots = sorted(t for t in (timestamp(x) for x in decl.get('expected_slots', []) if isinstance(x, str)) if t)
+        # One value per fire, aligned with starts: a fire with no slot before it (the window opens
+        # past the day's first slot) carries None, rendered "—", never a shifted rank.
         offsets = []
         for a in starts:
             before = [x for x in slots if x <= a]
-            if before: offsets.append(round((a - before[-1]).total_seconds() / 60))
+            offsets.append(round((a - before[-1]).total_seconds() / 60) if before else None)
         verdict = decl.get('verdict') if probe_ok else None
         periods = [period_minutes(c['expr']) for c in jobs]
         wanted = nominal or next((p for p in periods if p), None)
@@ -562,17 +569,20 @@ def write_xlsx(path, board, declared):
             nominal = info.get('nominal') or {}
             o = observed.get(seat, {})
             probe_cols = [o.get('verdict'), o.get('fires'), o.get('sessions'), ' '.join(o.get('starts', [])) or None,
-                          ' '.join(str(v) for v in o.get('offsets', [])) or None,
+                          ' '.join(offset_text(v) for v in o.get('offsets', [])) or None,
                           ' '.join(str(v) for v in o.get('intervals', [])) or None, o.get('longest_fire_min'),
                           o.get('reading'), info.get('reported_utc')]
-            for cron in info.get('crons', []):
-                if not isinstance(cron, dict): continue
-                crons.append([seat, cron.get('id'), cron.get('expr'), period_minutes(cron.get('expr') or ''), nominal.get('period_min'),
-                              nominal.get('source'), info.get('gap'), info.get('notes')] + probe_cols)
+            # The md table's gap (registry note + computed declared-vs-wanted), and one row even for a
+            # seat with a wanted cadence and no cron: the sheet lists the same seats as the md table.
+            gap = o['gap'] if 'gap' in o else info.get('gap')
+            jobs = [cron for cron in info.get('crons', []) if isinstance(cron, dict)] or [{}]
+            for cron in jobs:
+                crons.append([seat, cron.get('id'), cron.get('expr'), period_minutes(cron.get('expr') or '') if cron else None,
+                              nominal.get('period_min'), nominal.get('source'), gap, info.get('notes')] + probe_cols)
         for seat, o in sorted(observed.items()):
             if seat not in declared.get('seats', {}):
                 crons.append([seat, None, None, None, None, None, None, None, o.get('verdict'), o.get('fires'), o.get('sessions'),
-                              ' '.join(o.get('starts', [])) or None, ' '.join(str(v) for v in o.get('offsets', [])) or None,
+                              ' '.join(o.get('starts', [])) or None, ' '.join(offset_text(v) for v in o.get('offsets', [])) or None,
                               ' '.join(str(v) for v in o.get('intervals', [])) or None,
                               o.get('longest_fire_min'), o.get('reading'), None])
         sources = wb.create_sheet('Sources')

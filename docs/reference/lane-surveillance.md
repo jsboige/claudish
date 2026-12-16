@@ -30,6 +30,41 @@ Instrument notes:
 - A floor of 0 is an instrument defect, never a free session.
 - The SAT share reads the session's **last** stretch, which the window end cuts short while the session is still live: the peak is under-read and the share inflated. The robust figures are the **absolute floor** (the first request after a condensation) and the **rate**. Before asking for a stop, read the floor after each condensation in the session's own transcript (`compact_boundary` entries, then the next assistant usage).
 
+### Cron table
+
+`scripts/cron-fire-probe.py` clusters cron requests from one or more hub usage-ledger
+files; `--sessions` joins a `live-consumption.py --json` export to name seats.
+Optional `--declared` compares five-field schedules (local UTC+1 by default): a
+fire matches a slot from its scheduled minute through the end of its +30th minute
+(`--offset-max-min`, read at minute granularity).
+Opening clusters can be censored; sub-half-period clusters are treated as continuations.
+A slot inside any cluster's inclusive span is counted once in `hidden_slots` and excluded from eligible slots.
+`late_clusters` counts all clusters starting strictly more than half the shortest declared period after their immediately preceding declared slot; a mismatch with `late_clusters > 0` may reflect a long tool call rather than a missed slot.
+A window over 31 days or fewer than two fully observable slots is unobservable.
+AUTONOMOUS sidecars are invisible, continuous sessions hide fires, and cadences
+of 3 hours or longer need several days of ledger. Compare with lane declarations.
+
+The declarations are the lanes' own `CronList` outputs, sent back by DM titled
+`cron-table <machine:workspace>` (user 15/12: the DM is the official version,
+never a reading of the ledger). `scripts/cron-table-ingest.py --messages <file>`
+files them into `~/.claudish/cron-declared.json`: the lane reads the DMs with
+`roosync_messages` and saves `{id, from, timestamp, body}` objects; the script
+replaces each seat's `crons`, skips a DM older than the seat's `reported_utc`,
+never touches `nominal` (the wanted cadence, filed by hand with the user's
+quote), backs the registry up before writing and exits 1 on a body it cannot
+read (no `CronList` line and no `No scheduled jobs`). A DM that says it is "pas la
+version officielle" (a duplicate session's reading) is ignored. Two DMs of one
+seat, 30 minutes apart at most, whose job ids share nothing print `DOUBLON?`:
+a re-arm, or two live sessions each holding a cron — ask each session for its
+`CronList` before filing anything by hand. `--dry-run` writes nothing.
+A free-form line naming an 8-hex job id and a schedule is read too, with its
+recurrence left unknown unless the line states it; a quoted `No scheduled jobs`
+in a DM that names a live job id elsewhere leaves the seat as it is.
+
+## Harness floor report
+
+`scripts/harness-floor-report.py` measures the most recent main session's post-compaction floor for each observed `machine:workspace`, with a size-only breakdown and candidate savings. The hub writes the index and one `<machine>__<workspace>.md` per seat under `~/.claudish/lane-board/harness/`, and publishes Markdown to `G:/Mon Drive/Backups-Cloud/claudish/lane-board/harness/` when that drive is available. A lane reads its own seat file there; the index compares floors across seats. Tokens per component are estimates scaled to measured request usage, or a labelled characters/4 fallback. Missing traffic (including autonomous sidecars) is not evidence that a seat has no floor; an unobserved tool call is not proof the tool is unnecessary. Never run multiple capture readers concurrently or overlap the hourly lane-board reader at minute :23.
+
 ## The stop-for-handover
 
 When a session is measured THRASH or SAT, the coordinator asks its lane to stop and hand over, so that the user restarts it on a fresh conversation — **but only when its floor is clearly above the floor of a fresh session of the same lane.** A session that condenses often from its very first condensation, with a floor already high, carries a structural floor (harness and repository layer): a restart does not lower it, and the lever is slimming, not a stop. Measured on 05/12: two sessions born the same minute condensed every 7 to 20 minutes with a floor of about 100k tokens from their first condensation on.

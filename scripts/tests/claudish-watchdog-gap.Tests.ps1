@@ -421,3 +421,112 @@ Describe 'Get-WatchdogGapDecision with an injected extractor (#1242: the sidecar
         $d.Line | Should -Match '^GAP: previous header 2026-11-28 01:47:04, 30 min \(>= 22\.5\), cycles missed: 1, boot inside gap: unknown$'
     }
 }
+
+Describe 'Get-WatchdogObservedCadence (#1242: the cadence the log itself shows)' {
+    # A seat whose scheduled task does not pass -CadenceMinutes keeps the
+    # 15-min default and is blind below 22.5 min. Measured on po-2026 (task
+    # every 5 min, no -CadenceMinutes): 140 holes >= 10 min, 6 named, all
+    # >= 32 min. The caller that did NOT declare a cadence asks the tail.
+    It 'returns the median header spacing: 5 for a seat scheduled every 5 min' {
+        $tail = New-Tail -Stamps @(
+            '2026-12-15 08:00:04', '2026-12-15 08:05:04', '2026-12-15 08:10:04', '2026-12-15 08:15:04'
+        )
+        Get-WatchdogObservedCadence -LogTail $tail | Should -Be 5
+    }
+
+    It 'the median ignores an extra run and a late cycle (a mean would not)' {
+        # Deltas: 1.4 (a manual run), 5, 5 (the cadence), 17 (two missed
+        # passes). Median 5; mean 7.1 would round to 7.
+        $tail = New-Tail -Stamps @(
+            '2026-12-15 08:00:00', '2026-12-15 08:01:24', '2026-12-15 08:06:24',
+            '2026-12-15 08:11:24', '2026-12-15 08:28:24'
+        )
+        Get-WatchdogObservedCadence -LogTail $tail | Should -Be 5
+    }
+
+    It 'returns 15 for a hub-shaped tail at the 15-min cadence' {
+        $tail = New-Tail -Stamps @(
+            '2026-12-15 08:00:04', '2026-12-15 08:15:04', '2026-12-15 08:30:04', '2026-12-15 08:45:04'
+        )
+        Get-WatchdogObservedCadence -LogTail $tail | Should -Be 15
+    }
+
+    It 'says nothing when the tail is too short: fewer than 3 positive deltas' {
+        Get-WatchdogObservedCadence -LogTail @() | Should -BeNullOrEmpty
+        Get-WatchdogObservedCadence -LogTail (New-Tail -Stamps @('2026-12-15 08:00:04')) | Should -BeNullOrEmpty
+        Get-WatchdogObservedCadence -LogTail (New-Tail -Stamps @('2026-12-15 08:00:04', '2026-12-15 08:05:04')) | Should -BeNullOrEmpty
+        Get-WatchdogObservedCadence -LogTail (New-Tail -Stamps @('2026-12-15 08:00:04', '2026-12-15 08:05:04', '2026-12-15 08:10:04')) | Should -BeNullOrEmpty
+    }
+
+    It 'a clock step backwards is not a spacing: two positive deltas and one negative stay unknown' {
+        # Negative delta ignored leaves 2 positive deltas (< 3): unknown. If
+        # the negative were kept as a spacing it would read 5.
+        $tail = New-Tail -Stamps @(
+            '2026-12-15 08:00:04', '2026-12-15 08:05:04', '2026-12-15 08:10:04', '2026-12-15 08:05:04'
+        )
+        Get-WatchdogObservedCadence -LogTail $tail | Should -BeNullOrEmpty
+    }
+
+    It 'ignores a malformed header stamp instead of throwing' {
+        $tail = @('[2026-13-45 25:61:61] === Watchdog check ===')
+        $err = $null
+        $out = $null
+        try { $out = Get-WatchdogObservedCadence -LogTail $tail } catch { $err = $_ }
+        $err | Should -BeNullOrEmpty
+        $out | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Write-WatchdogGapNotice derives the cadence when the caller did not declare one (#1242: po-2026)' {
+    # po-2026's ClaudishWatchdog task repeats every 5 min and its launcher
+    # passes no -CadenceMinutes. Before this, the 15-min default set the
+    # threshold at 22.5 min: one missed pass (10 min) left no line at all.
+    BeforeEach {
+        $script:AutoHome = Join-Path $TestDrive ([guid]::NewGuid().ToString('n'))
+        New-Item -ItemType Directory -Path $script:AutoHome -Force | Out-Null
+        . $script:WatchdogPath -ClaudishHome $script:AutoHome
+        $script:AutoLog = Join-Path $script:AutoHome 'watchdog.log'
+    }
+
+    It 'names a 10-min hole on a 5-min tail: threshold 7.5 and one cycle missed' {
+        $tail = New-Tail -Stamps @(
+            '2026-12-15 09:00:04', '2026-12-15 09:05:04', '2026-12-15 09:10:04', '2026-12-15 09:15:04'
+        )
+        $now = [datetime]::ParseExact('2026-12-15 09:25:04', 'yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture)
+        Write-WatchdogGapNotice -LogTail $tail -NowLocal $now -BootProbe { $null }
+        $log = Get-Content -LiteralPath $script:AutoLog -Raw
+        $log | Should -Match 'GAP: previous header 2026-12-15 09:15:04, 10 min \(>= 7\.5\), cycles missed: 1, boot inside gap: unknown'
+    }
+
+    It 'is silent on an on-cadence 5-min tail (no line at all)' {
+        $tail = New-Tail -Stamps @(
+            '2026-12-15 09:00:04', '2026-12-15 09:05:04', '2026-12-15 09:10:04', '2026-12-15 09:15:04'
+        )
+        $now = [datetime]::ParseExact('2026-12-15 09:20:04', 'yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture)
+        Write-WatchdogGapNotice -LogTail $tail -NowLocal $now -BootProbe { $null }
+        $log = if (Test-Path -LiteralPath $script:AutoLog) { Get-Content -LiteralPath $script:AutoLog -Raw } else { '' }
+        $log | Should -Not -Match 'GAP:'
+    }
+
+    It 'a tail too short to tell keeps the declared default (15): threshold 22.5' {
+        $tail = New-Tail -Stamps @('2026-12-15 09:00:04')
+        $now = [datetime]::ParseExact('2026-12-15 09:25:04', 'yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture)
+        Write-WatchdogGapNotice -LogTail $tail -NowLocal $now -BootProbe { $null }
+        $log = Get-Content -LiteralPath $script:AutoLog -Raw
+        $log | Should -Match 'GAP: previous header 2026-12-15 09:00:04, 25 min \(>= 22\.5\), cycles missed: 1, boot inside gap: unknown'
+    }
+
+    It 'an EXPLICIT -CadenceMinutes still decides: 15 declared on a 5-min tail stays silent at 10 min' {
+        $explicitHome = Join-Path $TestDrive ([guid]::NewGuid().ToString('n'))
+        New-Item -ItemType Directory -Path $explicitHome -Force | Out-Null
+        . $script:WatchdogPath -ClaudishHome $explicitHome -CadenceMinutes 15
+        $tail = New-Tail -Stamps @(
+            '2026-12-15 09:00:04', '2026-12-15 09:05:04', '2026-12-15 09:10:04', '2026-12-15 09:15:04'
+        )
+        $now = [datetime]::ParseExact('2026-12-15 09:25:04', 'yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture)
+        Write-WatchdogGapNotice -LogTail $tail -NowLocal $now -BootProbe { $null }
+        $logPath = Join-Path $explicitHome 'watchdog.log'
+        $log = if (Test-Path -LiteralPath $logPath) { Get-Content -LiteralPath $logPath -Raw } else { '' }
+        $log | Should -Not -Match 'GAP:'
+    }
+}

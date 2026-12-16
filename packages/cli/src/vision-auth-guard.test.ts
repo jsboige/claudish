@@ -203,8 +203,6 @@ describe("#289 — the vision fallback never forwards the proxy's own key", () =
 // Mutation W ⇒ the swap assertions go red.
 
 describe("#289 — boot wiring: createProxyServer arms the vision policy", () => {
-  const BOOT_PORT = 19922; // distinct from every other in-process server suite
-
   // Same hermeticism contract as proxy-server-drain-freeze.test.ts: unset
   // keys would change handler resolution during the spin.
   const SANDBOX_ENV_KEYS = [
@@ -226,8 +224,11 @@ describe("#289 — boot wiring: createProxyServer arms the vision policy", () =>
     process.env.CLAUDISH_PROXY_KEY = PROXY_PRIMARY;
     process.env.CLAUDISH_PROXY_KEY_PREVIOUS = PROXY_PREVIOUS;
     const { createProxyServer } = await import("./proxy-server.js");
+    // #1702/#1719 — NO fixed port is claimed here: the proxy binds an
+    // ephemeral port (0). `ProxyServer.port` carries the number if a line ever
+    // needs it; this suite does not — the object is used only for `shutdown`.
     const proxy = await createProxyServer(
-      BOOT_PORT, undefined, undefined, false, STORED_API_KEY, undefined, { quiet: true }
+      0, undefined, undefined, false, STORED_API_KEY, undefined, { quiet: true }
     );
     try {
       // THE wiring assertions — these are what mutation W turns red: with the

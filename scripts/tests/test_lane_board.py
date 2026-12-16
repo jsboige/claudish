@@ -239,7 +239,8 @@ class BoardTests(unittest.TestCase):
     def test_xlsx_cron_sheet_carries_probe(self):
         import tempfile
         from openpyxl import load_workbook
-        declared={'seats':{'m:w':{'crons':[{'id':'x','expr':'0 * * * *'}],'nominal':{'period_min':60}}}}
+        declared={'seats':{'m:w':{'crons':[{'id':'x','expr':'0 * * * *'}],'nominal':{'period_min':60}},
+                           'm:z':{'crons':[],'nominal':{'period_min':120}}}}
         observed={'m:w':{'sessions':[{'fires':[{'start':'2026-12-15T08:00:00Z','end':'2026-12-15T08:05:00Z'}]}],'declared':{'verdict':'unobservable','eligible_slots':1}}}
         board={'generated_utc':'now','sources':'test','lanes':{},'crons':b.cron_rows(declared,observed,True)}
         with tempfile.TemporaryDirectory() as tmp:
@@ -250,6 +251,33 @@ class BoardTests(unittest.TestCase):
             self.assertEqual(ws.cell(2,head.index('Verdict sonde')+1).value,'unobservable')
             self.assertEqual(ws.cell(2,head.index('Débuts (UTC)')+1).value,'15/12 08:00')
             self.assertIn('moins de 2 créneaux',ws.cell(2,head.index('Lecture')+1).value)
+            # A seat with a wanted cadence and no cron keeps its row, with the md table's computed gap.
+            seats=[ws.cell(r,1).value for r in range(2,ws.max_row+1)]
+            self.assertEqual(seats,['m:w','m:z'])
+            self.assertIsNone(ws.cell(3,head.index('Expression')+1).value)
+            self.assertEqual(ws.cell(3,head.index('Écart')+1).value,'aucun cron déclaré, voulu 120 min')
+
+    def test_offsets_keep_one_value_per_fire(self):
+        # A fire with no slot before it (window opening past the first slot) keeps its rank:
+        # None, rendered "—", so offsets[i] stays the offset of starts[i].
+        import tempfile
+        from openpyxl import load_workbook
+        declared={'seats':{'m:late':{'crons':[{'id':'z','expr':'53 */5 * * *'}],'nominal':{'period_min':300}}}}
+        observed={'m:late':{'sessions':[{'fires':[{'start':'2026-12-15T06:58:00Z','end':'2026-12-15T07:05:00Z'},
+                                                   {'start':'2026-12-15T09:23:00Z','end':'2026-12-15T09:30:00Z'}]}],
+                            'declared':{'verdict':'mismatch','eligible_slots':2,'expected_slots':['2026-12-15T08:53:00Z','2026-12-15T13:53:00Z']}}}
+        rows=b.cron_rows(declared,observed,True)
+        self.assertEqual(rows[0]['offsets'],[None,30])
+        self.assertEqual(len(rows[0]['offsets']),len(rows[0]['starts']))
+        board={'generated_utc':'now','sources':'test','flags':{},'lanes':{},'crons':rows}
+        md,_=b.render(board)
+        self.assertIn('| — +30 |',md)
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'board.xlsx'
+            self.assertTrue(b.write_xlsx(path,board,declared))
+            ws=load_workbook(path)['Crons']
+            head=[c.value for c in ws[1]]
+            self.assertEqual(ws.cell(2,head.index('Décalage au créneau (min)')+1).value,'— 30')
 
     def test_probe_absent(self):
         import tempfile
