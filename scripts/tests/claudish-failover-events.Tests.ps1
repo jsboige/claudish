@@ -58,6 +58,98 @@ public static class FeIoOracle {
 }
 '@
     }
+
+    # #1775: the e2e block's stale-scratch sweep lives here so its pins can
+    # call it. Each scratch is `.tmp\pester-failover-events-<PID>`, named after
+    # the run that made it. Rules, each pinned below:
+    #   - a LIVE owner's scratch (its PID still exists) is left alone -- a
+    #     concurrent run of this file keeps its directory;
+    #   - the removal is -Recurse -Force -Confirm:$false, so it can never ASK
+    #     (a hidden runner with no console hung 33 min on the prompt, 16/12);
+    #   - a directory that still cannot be emptied is left alone, its NAME is
+    #     returned, and the call returns (the caller warns).
+    function Remove-FeStaleScratch {
+        param([string]$TmpRoot, [string]$OwnName)
+        $left = New-Object System.Collections.ArrayList
+        foreach ($dir in @(Get-ChildItem -LiteralPath $TmpRoot -Filter 'pester-failover-events-*' -Directory -ErrorAction SilentlyContinue)) {
+            if ($dir.Name -eq $OwnName) { continue }
+            $owner = 0
+            if ($dir.Name -match '^pester-failover-events-(\d+)$') { $owner = [int]$Matches[1] }
+            if ($owner -gt 0 -and @(Get-Process -Id $owner -ErrorAction SilentlyContinue).Count -gt 0) { continue }
+            try { Remove-Item -LiteralPath $dir.FullName -Recurse -Force -Confirm:$false -ErrorAction Stop } catch { }
+            if (Test-Path -LiteralPath $dir.FullName) { [void]$left.Add($dir.Name) }
+        }
+        return @($left)
+    }
+}
+
+Describe 'stale-scratch sweep of the e2e block (#1775)' {
+    # The e2e block's BeforeAll sweeps `.tmp\pester-failover-events-*` left by
+    # earlier runs, each scratch named after the run that made it
+    # (`pester-failover-events-<PID>`). Until #1775 it called Remove-Item on
+    # the directory with neither -Recurse nor -Confirm:$false: a directory
+    # that still held a file (a live collector's redirected output, an
+    # orphaned `ping` holding inherited handles) made the cmdlet ASK — and a
+    # hidden runner has no console to answer, so it waited forever (measured
+    # 16/12: 33 min at the #1771 gates). It also swept the scratch of a
+    # CONCURRENT run of the same file. The sweep is Remove-FeStaleScratch
+    # (file-level BeforeAll): it leaves a live owner's scratch alone, never
+    # prompts, and returns the name of a directory it could not empty.
+
+    It 'leaves a LIVE owner''s scratch alone (its PID is still running) and sweeps a dead owner''s' {
+        $deadPid = 200000
+        while (Get-Process -Id $deadPid -ErrorAction SilentlyContinue) { $deadPid++ }
+        $root = Join-Path $TestDrive 'sweep-live'
+        $live = Join-Path $root ('pester-failover-events-{0}' -f $PID)
+        $dead = Join-Path $root ('pester-failover-events-{0}' -f $deadPid)
+        New-Item -ItemType Directory -Path $live | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $dead 'sub') | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $live 'fe-ok.out.log'), 'live')
+        [System.IO.File]::WriteAllText((Join-Path $dead 'sub\fe-ok.out.log'), 'dead')
+        try {
+            $left = @(Remove-FeStaleScratch -TmpRoot $root -OwnName 'pester-failover-events-owner')
+            @($left).Count | Should -Be 0
+            Test-Path -LiteralPath $live | Should -Be $true
+            Test-Path -LiteralPath (Join-Path $live 'fe-ok.out.log') | Should -Be $true
+            Test-Path -LiteralPath $dead | Should -Be $false
+        } finally {
+            Remove-Item -LiteralPath $live -Recurse -Force -Confirm:$false -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $dead) { Remove-Item -LiteralPath $dead -Recurse -Force -Confirm:$false -ErrorAction SilentlyContinue }
+        }
+    }
+
+    It 'never asks: a directory that cannot be emptied is left alone, returned by name, and the call returns' {
+        $deadPid = 200000
+        while (Get-Process -Id $deadPid -ErrorAction SilentlyContinue) { $deadPid++ }
+        $root = Join-Path $TestDrive 'sweep-locked'
+        $name = 'pester-failover-events-{0}' -f $deadPid
+        $d = Join-Path $root $name
+        New-Item -ItemType Directory -Path $d | Out-Null
+        $locked = Join-Path $d 'held.log'
+        [System.IO.File]::WriteAllText($locked, 'held')
+        $fs = [System.IO.File]::Open($locked, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        try {
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $left = @(Remove-FeStaleScratch -TmpRoot $root -OwnName 'pester-failover-events-owner')
+            $sw.Stop()
+            $sw.Elapsed.TotalSeconds | Should -BeLessThan 20
+            @($left) | Should -Contain $name
+            Test-Path -LiteralPath $d | Should -Be $true
+        } finally {
+            $fs.Dispose()
+            Remove-Item -LiteralPath $d -Recurse -Force -Confirm:$false -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'the e2e block sweeps through Remove-FeStaleScratch and no Remove-Item targets a stale scratch' {
+        $tk = $null; $pe = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($PSCommandPath, [ref]$tk, [ref]$pe)
+        $sweep = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Remove-FeStaleScratch' }, $true))
+        $call = @($sweep | Where-Object { @($_.CommandElements | Where-Object { $_.Extent.Text -like '*FeScratch*' }).Count -gt 0 })
+        $call.Count | Should -Be 1
+        $bare = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Remove-Item' -and @($x.CommandElements | Where-Object { $_.Extent.Text -like '*stale*' }).Count -gt 0 }, $true))
+        $bare.Count | Should -Be 0
+    }
 }
 
 Describe 'ConvertFrom-DockerLogLine' {
@@ -1288,11 +1380,9 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
             $script:FeScratch = Join-Path $script:FeRepoRoot ('.tmp\pester-failover-events-{0}' -f $PID)
             New-Item -ItemType Directory -Path $script:FeScratch -Force | Out-Null
             $tmpRoot = Join-Path $script:FeRepoRoot '.tmp'
-            foreach ($stale in @(Get-ChildItem -LiteralPath $tmpRoot -Filter 'pester-failover-events-*' -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne (Split-Path -Leaf $script:FeScratch) })) {
-                foreach ($f in @(Get-ChildItem -LiteralPath $stale.FullName -File -ErrorAction SilentlyContinue)) {
-                    Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
-                }
-                try { Remove-Item -LiteralPath $stale.FullName -Force -ErrorAction Stop } catch { }
+            # #1775: never prompts, leaves a live run's scratch alone, names what it could not sweep
+            foreach ($left in @(Remove-FeStaleScratch -TmpRoot $tmpRoot -OwnName (Split-Path -Leaf $script:FeScratch))) {
+                Write-Warning ("#1775: stale scratch left alone - still held: {0}" -f $left)
             }
             $script:FeLaunched = New-Object System.Collections.ArrayList
             # Fixture files in the shim dir drive the answers:
