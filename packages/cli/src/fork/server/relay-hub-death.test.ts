@@ -40,6 +40,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createProxyServer } from "../../proxy-server.js";
@@ -47,11 +48,14 @@ import { createRelayState } from "./relay.js";
 import { sandboxedHomePath } from "../../test-support/sandboxed-home-path.js";
 import type { ProxyServer } from "../../types.js";
 
-// Distinct range from the other in-process route tests
-// (19700+, 19851/19951, 19863, 19871, 19883/19983, 19891/19991, 19921,
-// 19961, 19971/19972).
-const SIDECAR_PORT = 19981;
-const USED_HUB_PORT = 19982; // bound during setup, then closed → connection refused
+// #1702/#1719 — NO fixed sidecar port is claimed here. The sidecar binds an
+// ephemeral port (0) and its URL is read from the running server
+// (`ProxyServer.port`, which `createProxyServer` resolves from `server.address()`);
+// the control test's hub binds 0 too and reads its port back the same way.
+let SIDECAR_PORT = 0;
+// DEAD_HUB_PORT stays FIXED on purpose: it is never bound at all, and an
+// OS-assigned port could land on a live listener — "dead" is the property
+// under test.
 const DEAD_HUB_PORT = 19984; // never bound at all
 const DEAD_HUB_BASE = `http://127.0.0.1:${DEAD_HUB_PORT}`;
 
@@ -113,7 +117,7 @@ afterEach(async () => {
 async function spinSidecarOnDeadHub(): Promise<ReturnType<typeof createRelayState>> {
   const state = createRelayState({ upstream: DEAD_HUB_BASE, proxyKey: PROXY_KEY });
   sidecar = await createProxyServer(
-    SIDECAR_PORT,
+    0,
     undefined,
     undefined,
     false,
@@ -121,6 +125,7 @@ async function spinSidecarOnDeadHub(): Promise<ReturnType<typeof createRelayStat
     undefined,
     { quiet: true, relay: state }
   );
+  SIDECAR_PORT = sidecar!.port;
   return state;
 }
 
@@ -228,17 +233,19 @@ describe("hub death — control", () => {
         );
       });
     });
-    await new Promise<void>((r) => hub.listen(USED_HUB_PORT, "127.0.0.1", r));
+    await new Promise<void>((r) => hub.listen(0, "127.0.0.1", r));
+    const usedHubPort = (hub.address() as AddressInfo).port;
 
     const state = createRelayState({
-      upstream: `http://127.0.0.1:${USED_HUB_PORT}`,
+      upstream: `http://127.0.0.1:${usedHubPort}`,
       proxyKey: PROXY_KEY,
     });
-    sidecar = await createProxyServer(SIDECAR_PORT, undefined, undefined, false, undefined, undefined, {
+    sidecar = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
       quiet: true,
       relay: state,
     });
 
+    SIDECAR_PORT = sidecar!.port;
     const res = await fetch(`http://127.0.0.1:${SIDECAR_PORT}/v1/messages`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "anthropic-version": "2023-06-01" },
