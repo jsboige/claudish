@@ -868,20 +868,31 @@ Describe 'Test-GuiZombieKillOptIn (#530 gap 1: the kill consent, same semantics,
 }
 
 Describe 'Test-ProactiveRestartPaused (#1788: the elective restart pause, same semantics, its own file)' {
+    # One TestDrive for the WHOLE file, not one per It (measured on 6.1.0 and
+    # 6.2.0): a pause file one It leaves behind is still there for the next,
+    # and a directory cannot replace it. Every test here reads its OWN home.
+    BeforeAll {
+        function New-PauseHome([string]$Root) {
+            $h = Join-Path $Root ([guid]::NewGuid().ToString('n'))
+            New-Item -ItemType Directory -Path $h -Force | Out-Null
+            return $h
+        }
+    }
+
     It 'absent file, empty file and wrong token are all inert — only the exact token pauses the restart' {
-        Test-ProactiveRestartPaused -ClaudishHome $TestDrive | Should -BeFalse
-        Set-Content -Path (Join-Path $TestDrive (Get-ProactiveRestartPausedFileName)) -Value '' -NoNewline
-        Test-ProactiveRestartPaused -ClaudishHome $TestDrive | Should -BeFalse
+        $home2 = New-PauseHome -Root $TestDrive
+        Test-ProactiveRestartPaused -ClaudishHome $home2 | Should -BeFalse
+        Set-Content -Path (Join-Path $home2 (Get-ProactiveRestartPausedFileName)) -Value '' -NoNewline
+        Test-ProactiveRestartPaused -ClaudishHome $home2 | Should -BeFalse
         # The file NAME says "paused": its content still carries the token.
-        Set-Content -Path (Join-Path $TestDrive (Get-ProactiveRestartPausedFileName)) -Value 'paused' -NoNewline
-        Test-ProactiveRestartPaused -ClaudishHome $TestDrive | Should -BeFalse
-        Set-Content -Path (Join-Path $TestDrive (Get-ProactiveRestartPausedFileName)) -Value "  enabled `n"
-        Test-ProactiveRestartPaused -ClaudishHome $TestDrive | Should -BeTrue
+        Set-Content -Path (Join-Path $home2 (Get-ProactiveRestartPausedFileName)) -Value 'paused' -NoNewline
+        Test-ProactiveRestartPaused -ClaudishHome $home2 | Should -BeFalse
+        Set-Content -Path (Join-Path $home2 (Get-ProactiveRestartPausedFileName)) -Value "  enabled `n"
+        Test-ProactiveRestartPaused -ClaudishHome $home2 | Should -BeTrue
     }
 
     It 'is a SEPARATE consent from the three others — none of them pauses the restart, and it arms none of them' {
-        $drive = Join-Path $TestDrive ([guid]::NewGuid().ToString('n'))
-        New-Item -ItemType Directory -Path $drive -Force | Out-Null
+        $drive = New-PauseHome -Root $TestDrive
         Set-Content -Path (Join-Path $drive (Get-ClaudishOptInFileName)) -Value 'enabled'
         Set-Content -Path (Join-Path $drive (Get-RelaunchPreflightOptInFileName)) -Value 'enabled'
         Set-Content -Path (Join-Path $drive (Get-GuiZombieKillOptInFileName)) -Value 'enabled'
@@ -904,6 +915,68 @@ Describe 'Test-ProactiveRestartPaused (#1788: the elective restart pause, same s
         # a comma inside @( ) ("argument manquant dans la liste de parametres").
         $names = @((Get-ClaudishOptInFileName), (Get-RelaunchPreflightOptInFileName), (Get-GuiZombieKillOptInFileName), (Get-ProactiveRestartPausedFileName))
         @($names | Sort-Object -Unique).Count | Should -Be 4
+    }
+
+    It 'a pause file LOCKED by another process is not read as absent: the reader throws - a released one pauses again' {
+        $home2 = New-PauseHome -Root $TestDrive
+        $path = Join-Path $home2 (Get-ProactiveRestartPausedFileName)
+        Set-Content -Path $path -Value 'enabled' -NoNewline
+        # A REAL lock, held across the read (no sharing at all), and the
+        # module's own reader: nothing is mocked here. Found in the review
+        # of #1789 - the shared consent reader answers $false for this file.
+        $lock = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        try {
+            { Test-ProactiveRestartPaused -ClaudishHome $home2 } | Should -Throw -ExceptionType ([System.IO.IOException])
+        } finally {
+            $lock.Dispose()
+        }
+        # The lock released, the same file pauses again: nothing was cached.
+        Test-ProactiveRestartPaused -ClaudishHome $home2 | Should -BeTrue
+    }
+
+    It 'a directory where the pause file should be is not read as absent either' {
+        $home2 = New-PauseHome -Root $TestDrive
+        New-Item -ItemType Directory -Path (Join-Path $home2 (Get-ProactiveRestartPausedFileName)) -Force | Out-Null
+        $thrown = $null
+        try { $null = Test-ProactiveRestartPaused -ClaudishHome $home2 } catch { $thrown = $_.Exception }
+        # Thrown, and NOT as "no such file": the only error the reader swallows.
+        $null -eq $thrown | Should -BeFalse
+        $thrown | Should -Not -BeOfType ([System.Management.Automation.ItemNotFoundException])
+    }
+
+    It 'the contrast that forces the own reader: the SHARED consent reader answers "not armed" for the same locked file - and is not changed' {
+        # Right for a consent that arms a gesture, wrong for a file that
+        # suspends one: this is the reader the pause must never go through.
+        $home2 = New-PauseHome -Root $TestDrive
+        $path = Join-Path $home2 (Get-ProactiveRestartPausedFileName)
+        Set-Content -Path $path -Value 'enabled' -NoNewline
+        $lock = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        try {
+            Test-ClaudishOptIn -ClaudishHome $home2 -FileName (Get-ProactiveRestartPausedFileName) | Should -BeFalse
+        } finally {
+            $lock.Dispose()
+        }
+        Test-ClaudishOptIn -ClaudishHome $home2 -FileName (Get-ProactiveRestartPausedFileName) | Should -BeTrue
+    }
+
+    It 'has its OWN reader: no route through the shared consent reader, and "no such file" is the only error it swallows' {
+        $t = $null
+        $e = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($script:ModulePath, [ref]$t, [ref]$e)
+        $fn = @($ast.FindAll({ param($n)
+            $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-ProactiveRestartPaused'
+        }, $true))
+        $fn.Count | Should -Be 1
+        $shared = @($fn[0].FindAll({ param($n)
+            $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Test-ClaudishOptIn'
+        }, $true))
+        $shared.Count | Should -Be 0
+        # One catch clause, one type: the error that means "absent". Every
+        # other read failure leaves the function.
+        $catches = @($fn[0].FindAll({ param($n) $n -is [System.Management.Automation.Language.CatchClauseAst] }, $true))
+        $catches.Count | Should -Be 1
+        $catches[0].CatchTypes.Count | Should -Be 1
+        $catches[0].CatchTypes[0].TypeName.FullName | Should -Be 'System.Management.Automation.ItemNotFoundException'
     }
 }
 

@@ -416,13 +416,31 @@ function Test-GuiZombieKillOptIn {
 function Test-ProactiveRestartPaused {
     <#
         The elective restart's pause, on its OWN file (#1788) - same token
-        semantics as the other consents ('enabled', trimmed).
+        semantics as the other consents ('enabled', trimmed), on its OWN
+        reader.
+
+        Deliberately NOT Test-ClaudishOptIn: that reader answers $false for
+        a file it cannot read. For a consent that ARMS a gesture, "unreadable"
+        read as "not armed" is the safe side; for a file that SUSPENDS one it
+        is the unsafe side - the suspended restart would run. Measured in the
+        review of #1789: a locked pause file let the elective branch through.
+
+        Here only "no such file" is an answer (ItemNotFoundException). Every
+        other failure to read - locked by another process (IOException), a
+        directory in its place, an unreadable parent - THROWS, and the
+        watchdog's own catch reads a throw as paused and says why. The three
+        arming consents keep the shared reader: their safe side is the other
+        one, and they are not changed.
 
         Read by the watchdog BEFORE its elective branch and by nothing else.
         Absent, nothing changes: the branch runs as it always did.
     #>
     param([Parameter(Mandatory)][string]$ClaudishHome)
-    return (Test-ClaudishOptIn -ClaudishHome $ClaudishHome -FileName $script:ProactiveRestartPausedFileName)
+    try {
+        $raw = Get-Content -LiteralPath (Join-Path $ClaudishHome $script:ProactiveRestartPausedFileName) -Raw -ErrorAction Stop
+    } catch [System.Management.Automation.ItemNotFoundException] { return $false }
+    if ($null -eq $raw) { return $false }
+    return ($raw.Trim() -eq $script:OptInToken)
 }
 
 function Enable-DrainAdmissionFreeze {

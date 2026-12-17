@@ -1500,7 +1500,10 @@ $inQuietWindow = ($nowHour -ge $QuietHourStart -and $nowHour -lt $QuietHourEnd)
 # the restart would have been due, so a paused seat says so in watchdog.log
 # and a fresh container stays quiet. Nothing is journaled: no restart
 # happened, and the #1321 relay has no name for it. A file that cannot be
-# read is not "absent": the restart is skipped and the fault is said.
+# read is not "absent": the pause has its OWN reader in the module (the
+# shared consent reader answers "not paused" for such a file - review of
+# #1789), the fault reaches the catch below, the restart is skipped and
+# the fault is said.
 $proactivePaused = $false
 $pauseFault = $null
 try { $proactivePaused = [bool](Test-ProactiveRestartPaused -ClaudishHome $ClaudishHome) }

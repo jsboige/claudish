@@ -18,9 +18,13 @@
         drain stub, a probe stub (no test calls a proxy), and the `exit` of a
         performed restart kept under $script:CycleExit. The slice starts at
         the pause state (one statement before the pause read) and ends after
-        the closer of the pause/uptime chain, on the line before Step 4;
+        the closer of the pause/uptime chain, on the line before Step 4. The
+        pause reader is the module's own, and one case holds a REAL lock on
+        the file: a stub that throws proved nothing - the shared consent
+        reader swallows the fault (review of #1789);
       - a structure guard reads the AST: the pause is ONE clause, ahead of
-        the uptime clause, under its own try, and the whole scripts tree
+        the uptime clause, under its own try and through its own reader, and
+        the whole scripts tree
         holds ONE reader;
       - positive controls run the same harness on mutants rebuilt from the
         slice, and name the pin that kills each.
@@ -90,9 +94,9 @@ BeforeAll {
     # own scope: the `Write-Log` and `Write-ProactiveJournal` the branch calls
     # are the script's own, pointed at the sandbox by its -ClaudishHome.
     function Invoke-PauseRun {
-        param($SandboxHome, [double]$Uptime = 30.5, [string]$Slice = $script:PauseSlice, [switch]$ReadThrows)
+        param($SandboxHome, [double]$Uptime = 30.5, [string]$Slice = $script:PauseSlice, [switch]$ReadThrows, [switch]$SharedReader)
         # Kept under names no dot-sourced script assigns.
-        $run = @{ Uptime = $Uptime; Slice = $Slice; ReadThrows = [bool]$ReadThrows }
+        $run = @{ Uptime = $Uptime; Slice = $Slice; ReadThrows = [bool]$ReadThrows; SharedReader = [bool]$SharedReader }
         . $script:WatchdogPath -ClaudishHome $SandboxHome
         if ($ClaudishHome -ne $SandboxHome -or $LogPath -ne (Join-Path $SandboxHome 'watchdog.log')) {
             throw 'the branch would run outside its sandbox - refused'
@@ -119,6 +123,16 @@ BeforeAll {
             # locked or unreadable consent file looks like from the branch.
             function Test-ProactiveRestartPaused { throw 'the pause file is locked' }
         }
+        if ($run.SharedReader) {
+            # The reader of the first head (99813eaa): the pause routed
+            # through the shared consent reader, which answers $false for a
+            # file it cannot read. Otherwise the module's real reader is in
+            # place: the locked-file cases run it, unmocked.
+            function Test-ProactiveRestartPaused {
+                param($ClaudishHome)
+                return (claudish-engine\Test-ClaudishOptIn -ClaudishHome $ClaudishHome -FileName 'proactive-restart.paused')
+            }
+        }
         # A previous call's state must never survive into this one.
         $script:DrainCalls = 0
         $script:CycleWentOn = $false
@@ -144,6 +158,14 @@ BeforeAll {
         foreach ($line in Get-Content -LiteralPath $Journal -Encoding UTF8) {
             ,@($line.Split("`t"))
         }
+    }
+
+    function New-LockedPauseFile([string]$Path) {
+        # The pause file, armed, then held with NO sharing by this process
+        # until the caller disposes the handle it returns: a real lock on
+        # both interpreters (IOException under pwsh 7.6.11 and 5.1.26100).
+        Set-Content -Path $Path -Value 'enabled' -NoNewline
+        return [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
     }
 
     function Get-PauseFile([string]$SandboxDir) {
@@ -224,6 +246,28 @@ Describe 'Main wiring, run - the pause file suspends the elective restart (#1788
         $script:CycleWentOn | Should -BeTrue
     }
 
+    It 'a pause file LOCKED by another process, with the real reader: no restart, the fault is said in the named line, and the cycle goes on' {
+        $file = Get-PauseFile $script:RunHome
+        $lock = New-LockedPauseFile $file
+        try {
+            Invoke-PauseRun -SandboxHome $script:RunHome
+        } finally {
+            $lock.Dispose()
+        }
+        # The watchdog leaves the pause where it is: only its owner lifts it.
+        (Get-Content -LiteralPath $file -Raw) | Should -Be 'enabled'
+        $script:DrainCalls | Should -Be 0
+        $lines = @(Get-RunLogLines $script:RunLog)
+        $lines.Count | Should -Be 1
+        $lines[0] | Should -Match 'PROACTIVE-PAUSED: uptime 30[.,]5h >= 11h'
+        # The fault itself is said, in the OS language - pinned on its place
+        # in the line, and by the name of the file it names.
+        $lines[0] | Should -Match 'its file could not be read \(.+\) - read as paused: no elective restart'
+        $lines[0] | Should -Match ([regex]::Escape((Get-ProactiveRestartPausedFileName)))
+        Test-Path -LiteralPath $script:RunJournal | Should -BeFalse
+        $script:CycleWentOn | Should -BeTrue
+    }
+
     It 'the pause ends with the file: once it is gone the next cycle restarts as before' {
         $file = Get-PauseFile $script:RunHome
         Set-Content -Path $file -Value 'enabled'
@@ -251,6 +295,16 @@ Describe 'Main wiring, structure - one reader, one clause, ahead of the restart 
             # 1. ONE read, through the module's reader.
             $reads = @(Get-CommandCalls $Ast 'Test-ProactiveRestartPaused')
             if ($reads.Count -ne 1) { $problems += "the pause is read $($reads.Count) time(s) (expected exactly one)" }
+
+            # 1b. Through the module's reader, NEVER the shared consent one:
+            #     it answers "not paused" for a file it cannot read, and the
+            #     restart would run while the seat believes it paused. Keyed on
+            #     the pause's own file name, so that another consent, read
+            #     through the shared reader for its own reasons, is not this.
+            $sharedPauseReads = @(Get-CommandCalls $Ast 'Test-ClaudishOptIn' | Where-Object {
+                $_.Extent.Text -match 'proactive-restart\.paused|ProactiveRestartPausedFileName'
+            })
+            if ($sharedPauseReads.Count -ne 0) { $problems += "the pause is read through the shared consent reader $($sharedPauseReads.Count) time(s): a file that cannot be read would count as absent" }
 
             # 2. The pause clause: an if keyed on the pause AND the uptime
             #    threshold, with the uptime branch as its elseif.
@@ -399,6 +453,15 @@ Describe 'Main wiring, structure - one reader, one clause, ahead of the restart 
         $problems.Count | Should -Be 1
         $problems[0] | Should -Match 'the pause read is not under its own try'
     }
+
+    It 'positive control: the pause read through the shared consent reader is flagged' {
+        $broken = Read-WatchdogSource $script:WatchdogPath
+        $broken.Contains($script:PauseInitLine) | Should -BeTrue
+        $broken = $broken.Replace($script:PauseInitLine, '$null = Test-ClaudishOptIn -ClaudishHome $ClaudishHome -FileName ''proactive-restart.paused''' + "`n" + $script:PauseInitLine)
+        $problems = @(Test-PauseWiring (Get-TextAst $broken))
+        $problems.Count | Should -Be 1
+        $problems[0] | Should -Match 'the pause is read through the shared consent reader 1 time\(s\)'
+    }
 }
 
 Describe 'Positive controls, run - each mutant is killed by a named pin (#1788)' {
@@ -433,5 +496,15 @@ Describe 'Positive controls, run - each mutant is killed by a named pin (#1788)'
         Invoke-PauseRun -SandboxHome $script:RunHome -Slice (Get-MutantSlice $script:UptimeElseIfLine ('}' + "`n" + 'if ($uptimeHours -ge $ProactiveRestartHours) {'))
         $script:DrainCalls | Should -Be 1
         (@(Get-RunLogLines $script:RunLog | Where-Object { $_ -match 'PROACTIVE-PAUSED' }).Count) | Should -Be 1
+    }
+
+    It 'M5 - the pause routed through the shared consent reader (the defect of the first head): with the file LOCKED the restart RUNS - killed by "pause file LOCKED by another process, with the real reader"' {
+        $lock = New-LockedPauseFile (Get-PauseFile $script:RunHome)
+        try {
+            Invoke-PauseRun -SandboxHome $script:RunHome -SharedReader
+        } finally {
+            $lock.Dispose()
+        }
+        $script:DrainCalls | Should -Be 1
     }
 }
