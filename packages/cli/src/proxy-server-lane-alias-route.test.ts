@@ -51,9 +51,11 @@ import { createProxyServer } from "./proxy-server.js";
 import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import type { ProxyServer } from "./types.js";
 
-// Distinct from every port already claimed by sibling suites (14981 is
-// client-attribution's; checked against port-allocation.test.ts's scan).
-const PROXY_PORT = 14991;
+// #1702/#1719 — NO fixed port is claimed here. The proxy binds an ephemeral
+// port (0) and its URL is taken from the running server (`ProxyServer.port`,
+// which `createProxyServer` resolves from `server.address()`). The endpoint
+// bases below are prefix-intercepted by the fetch stub and never bound.
+let PROXY_PORT = 0;
 const NB_BASE = "http://127.0.0.1:14992"; // openai-wire custom endpoint
 // #1055 g3 CR (AC1 model_used item): a SECOND custom endpoint on the
 // Anthropic wire, because `mmc@` takes the `anthropic-sse` parser in
@@ -335,8 +337,8 @@ afterEach(async () => {
 
 /** HUB mode — no relay upstream, the local pipeline serves. */
 async function spinHub(): Promise<void> {
-  activeProxy = await createProxyServer(
-    PROXY_PORT,
+  const ephemeralProxy = await createProxyServer(
+    0,
     undefined,
     undefined,
     false,
@@ -344,6 +346,8 @@ async function spinHub(): Promise<void> {
     undefined,
     { quiet: true }
   );
+  activeProxy = ephemeralProxy;
+  PROXY_PORT = ephemeralProxy.port;
 }
 
 async function postAlias(lane: string | null): Promise<Response> {

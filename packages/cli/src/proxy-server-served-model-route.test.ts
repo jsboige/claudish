@@ -44,9 +44,10 @@ import type { ProxyServer } from "./types.js";
 
 // ---- harness -----------------------------------------------------------------
 
-// Distinct range from proxy-server-routing-error.test.ts (19700+) and
-// proxy-server-openai-notice.test.ts (19851/19951).
-const PROXY_PORT = 19861;
+// #1702/#1719 — NO fixed port is claimed here. The proxy binds an ephemeral
+// port (0) and its URL is taken from the running server (`ProxyServer.port`,
+// which `createProxyServer` resolves from `server.address()`).
+let PROXY_PORT = 0;
 const WALL_BASE = `http://127.0.0.1:19961`; // never dialed: fetch intercepted
 const SERVE_BASE = `http://127.0.0.1:19962`; // never dialed: fetch intercepted
 
@@ -239,8 +240,8 @@ afterEach(async () => {
 });
 
 async function spin(failoverEnv?: Record<string, string>, modelMap?: Record<string, string>): Promise<void> {
-  activeProxy = await createProxyServer(
-    PROXY_PORT,
+  const ephemeralProxy = await createProxyServer(
+    0,
     undefined,
     undefined,
     false,
@@ -248,6 +249,8 @@ async function spin(failoverEnv?: Record<string, string>, modelMap?: Record<stri
     modelMap,
     { quiet: true }
   );
+  activeProxy = ephemeralProxy;
+  PROXY_PORT = ephemeralProxy.port;
   resetFailoverForTests(failoverEnv);
 }
 

@@ -28,7 +28,10 @@ import { createProxyServer } from "./proxy-server.js";
 import { isQuotaExhaustion, resetFailoverForTests } from "./fork/failover.js";
 import type { ProxyServer } from "./types.js";
 
-const PROXY_PORT = 19931;
+// #1702/#1719 — NO fixed port is claimed here. The proxy binds an ephemeral
+// port (0) and its URL is taken from the running server (`ProxyServer.port`,
+// which `createProxyServer` resolves from `server.address()`).
+let PROXY_PORT = 0;
 
 const SANDBOX_ENV_KEYS = [
   "ZAI_API_KEY", "ZAI_CODING_API_KEY", "GLM_API_KEY", "ZHIPU_API_KEY",
@@ -90,9 +93,11 @@ beforeEach(async () => {
     }
     return realFetch(input, init);
   }) as typeof fetch;
-  activeProxy = await createProxyServer(PROXY_PORT, undefined, undefined, false, undefined, undefined, {
+  const ephemeralProxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
     quiet: true,
   });
+  activeProxy = ephemeralProxy;
+  PROXY_PORT = ephemeralProxy.port;
 });
 
 afterEach(async () => {
