@@ -217,6 +217,16 @@ Keep the selected authentication contract intact: an empty `ANTHROPIC_AUTH_TOKEN
 
 > **The repoint is the risky step, and it is the one that caused the 2026-08-10 ai-01 outage.** Stand the container up and validate it *before* touching `ANTHROPIC_BASE_URL`, so a failed install never costs the machine its agents. Keep the previous value at hand to roll back.
 
+### While the sidecar is stopped — the hub-direct path
+
+A sidecar seat has **one** model path: `127.0.0.1:<HostPort>`. Anything that stops Docker Desktop (a disk-compaction window, a Docker upgrade, a `wsl --shutdown`, a reboot) takes it from every agent of the seat at once (po-2024, 2026-12-17 13:38Z: a maintenance window stopped the sidecar, and no agent of the seat had a model until the machine was restarted). The independent path is the hub itself, and the client already holds what it needs: the sessions send the cluster key (`x-proxy-key`) and their machine name (`X-Claudish-Machine`) in `ANTHROPIC_CUSTOM_HEADERS`; the relay only forwards them.
+
+1. **Before the window**, with the sidecar still up: read the hub's address from the sidecar's `/health` (`upstream`), never assume it; back up `~/.claude/settings.json`; set `env.ANTHROPIC_BASE_URL` to that address.
+2. **After the window**: once the sidecar's `/health` answers `status ok`, restore the file (or set the address back to `http://localhost:<HostPort>`). A direct client has no AUTONOMOUS fallback: a hub outage is then a model outage, so no seat stays direct by default.
+3. **Prove the path from the seat before relying on it**, not from the hub's: `GET <hub>/health`, then one small `/v1/messages` with the sessions' own headers. The per-seat reading lives in `fleet-state.md` (po-2024: the 2026-12-17 row).
+
+Claude Code re-reads the URL per request (the note above): open sessions follow at their next request and nothing is restarted. The switch is a client-affecting gesture on the seat, so it is announced on the seat's `machine` dashboard, before and after.
+
 ## Validation
 
 1. **NOMINAL mode**: `docker logs <ContainerName> 2>&1 | Select-String 'Relay|NOMINAL|upstream'` should show the prober reporting the hub alive. A request through `http://localhost:<HostPort>` is relayed (the installer's end-to-end probe already confirms this).
