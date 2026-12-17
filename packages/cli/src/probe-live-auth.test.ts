@@ -45,11 +45,12 @@ import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import type { ProxyServer } from "./types.js";
 
 // One allocation per FILE (CR on #938): a port bound and released once per
-// test is the flake itself. The scan in test-support/port-allocation.test.ts
-// is the authority on what is already claimed (19993 is free as of this
-// writing — verified against declaredPortClaims).
-const PROXY_PORT = 19993;
-const PROXY_BASE = `http://127.0.0.1:${PROXY_PORT}`;
+// test is the flake itself. #1702/#1719 — NO fixed port is claimed here. The
+// proxy binds an ephemeral port (0) and its URL is taken from the running
+// server (`ProxyServer.port`, which `createProxyServer` resolves from
+// `server.address()`).
+let PROXY_PORT = 0;
+let PROXY_BASE = "";
 
 const CONFIG_DIR = join(homedir(), ".claudish");
 const REAL_CONFIG_PATH = sandboxedHomePath(join(CONFIG_DIR, "config.json"));
@@ -125,8 +126,8 @@ beforeAll(async () => {
   }) as typeof fetch;
   // The proxy is created ONCE, here, after the sandbox is in place; both P
   // tests and every rerun share it.
-  activeProxy = await createProxyServer(
-    PROXY_PORT,
+  const ephemeralProxy = await createProxyServer(
+    0,
     process.env.OPENROUTER_API_KEY,
     undefined,
     false,
@@ -134,6 +135,9 @@ beforeAll(async () => {
     undefined,
     { quiet: true }
   );
+  activeProxy = ephemeralProxy;
+  PROXY_PORT = ephemeralProxy.port;
+  PROXY_BASE = `http://127.0.0.1:${PROXY_PORT}`;
 });
 
 afterAll(async () => {
