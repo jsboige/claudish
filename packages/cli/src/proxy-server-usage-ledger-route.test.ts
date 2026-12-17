@@ -41,9 +41,13 @@ import { __resetCaptureDirMemo } from "./handlers/shared/response-capture.js";
 import { createProxyServer } from "./proxy-server.js";
 import type { ProxyServer } from "./types.js";
 
-// Distinct range from every other in-process route test (19700+, 19851,
-// 19863, 19871, 19883, 19891, 19895, 19921, 1995x, 1996x, 1997x, 1998x).
-const PROXY_PORT = 19899;
+// #1719 (remnant): the proxy binds an EPHEMERAL port — `spin()` passes 0 and
+// every URL reads the bound value back through `proxyPort()` (the #1702
+// recipe); this file claims no fixed proxy port. UPSTREAM_PORT stays a fixed
+// claim on purpose (the group-3 DEAD_HUB_PORT precedent, #1780): it is never
+// bound at all — the fetch stub below intercepts its URLs — and a fixed value
+// keeps the "no listener is involved" property legible; distinct from every
+// other in-process route test (19700+, 19851, …, 1998x).
 const UPSTREAM_PORT = 19998;
 const UPSTREAM_BASE = `http://127.0.0.1:${UPSTREAM_PORT}`;
 
@@ -94,6 +98,12 @@ const SANDBOX_ENV_KEYS = [
 const savedEnv: Record<string, string | undefined> = {};
 
 let activeProxy: ProxyServer | null = null;
+
+/** The port the proxy actually bound — spin() passes 0 (#1719/#1702 recipe). */
+function proxyPort(): number {
+  if (!activeProxy) throw new Error("proxy not spun");
+  return activeProxy.port;
+}
 const realFetch = globalThis.fetch;
 let calls: Record<string, number> = {};
 /** Per-test upstream behaviours, keyed by the first two URL chars after the base. */
@@ -172,7 +182,7 @@ async function postMessage(
     headers?: Record<string, string>;
   } = {}
 ): Promise<Response> {
-  return realFetch(`http://127.0.0.1:${PROXY_PORT}/v1/messages`, {
+  return realFetch(`http://127.0.0.1:${proxyPort()}/v1/messages`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -248,7 +258,7 @@ function resetNoCascade(): void {
 
 async function spin(modelMap?: Record<string, string>): Promise<void> {
   activeProxy = await createProxyServer(
-    PROXY_PORT,
+    0,
     undefined,
     undefined,
     false,
@@ -518,7 +528,7 @@ describe("#1697 — /health publishes the counters; the kill switch is live", ()
     resetDelegation();
     wallEndpoints = new Set();
 
-    const before = await realFetch(`http://127.0.0.1:${PROXY_PORT}/health`);
+    const before = await realFetch(`http://127.0.0.1:${proxyPort()}/health`);
     expect(before.status).toBe(200);
     const beforeBody = (await before.json()) as { usageLedger?: Record<string, unknown> };
     expect(beforeBody.usageLedger).toMatchObject({
@@ -535,7 +545,7 @@ describe("#1697 — /health publishes the counters; the kill switch is live", ()
     expect(r.status).toBe(200);
     await expectLines(1);
 
-    const after = await realFetch(`http://127.0.0.1:${PROXY_PORT}/health`);
+    const after = await realFetch(`http://127.0.0.1:${proxyPort()}/health`);
     const afterBody = (await after.json()) as { usageLedger?: Record<string, unknown> };
     expect(afterBody.usageLedger).toMatchObject({
       enabled: true,
@@ -559,7 +569,7 @@ describe("#1697 — /health publishes the counters; the kill switch is live", ()
     expect(off.status).toBe(200);
     await waitIdle();
     expect(ledgerFiles()).toEqual([]);
-    const health = (await (await realFetch(`http://127.0.0.1:${PROXY_PORT}/health`)).json()) as {
+    const health = (await (await realFetch(`http://127.0.0.1:${proxyPort()}/health`)).json()) as {
       usageLedger?: Record<string, unknown>;
     };
     expect(health.usageLedger).toMatchObject({ enabled: false, written: 0 });
