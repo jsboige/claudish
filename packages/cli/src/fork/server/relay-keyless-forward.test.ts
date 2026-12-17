@@ -68,6 +68,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createProxyServer } from "../../proxy-server.js";
@@ -75,12 +76,12 @@ import { createRelayState } from "./relay.js";
 import { sandboxedHomePath } from "../../test-support/sandboxed-home-path.js";
 import type { ProxyServer } from "../../types.js";
 
-// One allocation per file; the scan in test-support/port-allocation.test.ts is
-// the authority on what is already claimed (19971/19972 belong to
-// proxy-key-rotation-route.test.ts).
-const SIDECAR_PORT = 19973;
-const HUB_PORT = 19974;
-const HUB_BASE = `http://127.0.0.1:${HUB_PORT}`;
+// #1702/#1719 — NO fixed port is claimed here. The sidecar binds an ephemeral
+// port (0); its URL is read from the running server (`ProxyServer.port`),
+// and the stub hub binds 0 too — HUB_BASE is rebuilt from `hub.address()`
+// after the listen, before any forward can name it.
+let SIDECAR_PORT = 0;
+let HUB_BASE = "http://127.0.0.1:0";
 
 const CONFIG_DIR = join(homedir(), ".claudish");
 const REAL_CONFIG_PATH = sandboxedHomePath(join(CONFIG_DIR, "config.json"));
@@ -154,7 +155,8 @@ beforeEach(async () => {
       res.end(HUB_SSE);
     });
   });
-  await new Promise<void>((resolve) => hub!.listen(HUB_PORT, "127.0.0.1", resolve));
+  await new Promise<void>((resolve) => hub!.listen(0, "127.0.0.1", resolve));
+  HUB_BASE = `http://127.0.0.1:${(hub!.address() as AddressInfo).port}`;
 });
 
 afterEach(async () => {
@@ -184,7 +186,7 @@ afterEach(async () => {
 /** A NOMINAL sidecar: upstream configured AND alive, so the relay branch wins. */
 async function spinSidecar(): Promise<void> {
   sidecar = await createProxyServer(
-    SIDECAR_PORT,
+    0,
     undefined,
     undefined,
     false,
@@ -192,6 +194,7 @@ async function spinSidecar(): Promise<void> {
     undefined,
     { quiet: true, relay: createRelayState({ upstream: HUB_BASE, proxyKey: PROXY_KEY }) }
   );
+  SIDECAR_PORT = sidecar!.port;
 }
 
 async function post(auth: Record<string, string>): Promise<Response> {
