@@ -12,6 +12,13 @@ BLIND machines.  A lane with no request in an otherwise read window has 0
 requests and null tokens.  If the whole window has no line, lanes are omitted
 and coverage says so: an empty lane map is not a claim of zero fleet traffic.
 
+A lane label is the store's normalised `machine:workspace`, so the last-request
+stamp is read through the same normalisation: an unattributed workspace
+(`(unknown)`) or one taken from the log line's cwd tail is stamped like any
+other lane, never left null.  When the store declares no fleet, `blind` is
+null with a `blind_reason` -- an empty list alone is never written as "no blind
+machine".
+
 Run:
   python scripts/hub-traffic-export.py --db <store> --out <path>
 
@@ -58,7 +65,11 @@ KNOWN_BIASES = (
     "Windows end at the current whole UTC hour and start 2, 6 or 24 hours earlier; the current partial hour is excluded.",
     "The export is a snapshot of the store as read, not live proxy state; generated_at is not the last request time.",
     "Registering and scheduling this exporter is a separate hub-seat gesture; this command performs one export only.",
+    "A lane label is the store's normalised machine:workspace; an unattributed workspace is (unknown), a missing machine (none), a cwd-tail workspace its leaf or (worktree).",
+    "blind is null with a blind_reason when the store declares no fleet; [] is written only when a fleet was assessed.",
 )
+NO_FLEET_REASON = ("not measured: the store declares no fleet"
+                   " (usage_store.py ingest --fleet lists its machines)")
 
 
 def _hour(moment):
@@ -117,6 +128,23 @@ def _validate_totals(payload, lane_rows):
                                          % (public, actual[public], expected[key]))
 
 
+def _coverage_with_blind(coverage):
+    """A fleet that is not declared is 'not measured', never an empty blind list.
+
+    `usage_store.coverage_summary` computes `blind` from the fleet stored in
+    the database; with none declared it returns `fleet: null` and `blind: []`,
+    which a consumer cannot tell from "every machine was seen".  This export
+    writes `blind: null` plus `blind_reason` in that case and leaves a real
+    assessment untouched.
+    """
+    if coverage.get("fleet") is not None:
+        return coverage
+    marked = dict(coverage)
+    marked["blind"] = None
+    marked["blind_reason"] = NO_FLEET_REASON
+    return marked
+
+
 def build_payload(db, now=None):
     """Read one store and return the serialisable export, writing nothing."""
     if now is None:
@@ -136,7 +164,7 @@ def build_payload(db, now=None):
         coverage = lane_rows["coverage"]
         # Every query re-reads the same immutable window.  Its own coverage is
         # retained verbatim; a zero-line window is not decorated with fake lanes.
-        payload["coverage"][short] = coverage
+        payload["coverage"][short] = _coverage_with_blind(coverage)
         if not coverage["lines"]:
             continue
         # A lane seen in a wider window must expose all three windows.  Zeros
@@ -172,18 +200,38 @@ def build_payload(db, now=None):
                                                    "n": row["n"], "in": row["in"], "out": row["out"]})
             models.setdefault(lane, []).append({"dims": {"model": row["dims"]["model"]},
                                                 "n": row["n"], "in": row["in"], "out": row["out"]})
-        # Last request and error count are read from the same hourly facts in
-        # the store.  agg_hour has no timestamp column; requests is its source.
+        # Last request and error count are read from the same facts in the
+        # store.  The lane label is the normalised `machine:workspace` of
+        # agg_hour (usage-query.py DIMS["machine_ws"]); requests keeps the raw
+        # columns, so the stamp groups on those raw columns and labels each
+        # group with the SAME normalisation (usage_dims.workspace, with the
+        # store's fold map).  Reading requests by the label verbatim loses
+        # every lane whose workspace came from the cwd tail or is the
+        # unattributed `(unknown)` bucket.
         conn = usage_query._open(str(db))
         try:
+            fold = usage_store.meta_get(conn, "fold", {})
+            workspace_of = usage_store._dims().workspace
+            stamps = {}
+            for machine, ws_raw, cwd_tail, stamp in conn.execute(
+                    'SELECT "machine", "workspace", "cwd_tail", MAX("ts") FROM requests'
+                    ' WHERE "ts_hour" >= ? AND "ts_hour" < ?'
+                    ' GROUP BY "machine", "workspace", "cwd_tail"', (since, until)):
+                label = "%s:%s" % ("(none)" if machine is None else machine,
+                                   workspace_of(ws_raw, cwd_tail, fold))
+                previous = stamps.get(label)
+                if stamp is not None and (previous is None or stamp > previous):
+                    stamps[label] = stamp
             for lane in window_lanes:
+                stamp = stamps.get(lane)
+                if stamp is None:
+                    raise usage_store.StoreError(
+                        "no request timestamp for lane %s in %s..%s: its label matches"
+                        " no requests row" % (lane, since, until))
+                window_lanes[lane]["last_request_utc"] = stamp
                 machine, workspace = lane.split(":", 1)
                 machine = None if machine == "(none)" else machine
                 workspace = None if workspace == "(none)" else workspace
-                stamp = conn.execute(
-                    'SELECT MAX(ts) FROM requests WHERE ts_hour >= ? AND ts_hour < ?'
-                    ' AND "machine" IS ? AND "workspace" IS ?', (since, until, machine, workspace)).fetchone()[0]
-                window_lanes[lane]["last_request_utc"] = stamp
                 errors = conn.execute(
                     'SELECT COALESCE(SUM(n), 0) FROM agg_hour WHERE hour >= ? AND hour < ?'
                     ' AND "machine" IS ? AND "workspace" IS ? AND status IN (?, ?, ?)',
