@@ -40,9 +40,9 @@ import type { ProxyServer } from "./types.js";
 
 // ---- harness -----------------------------------------------------------------
 
-const PORT_BASE = 19700;
-let portCounter = 0;
-const nextPort = () => PORT_BASE + (portCounter++ % 200);
+// #1702/#1719 — no fixed port is claimed here: spin and spinRelay bind 0 and
+// return the running server's port (`ProxyServer.port`, resolved by
+// `createProxyServer` from `server.address()`).
 
 let activeProxy: ProxyServer | null = null;
 
@@ -117,11 +117,10 @@ function restore(): void {
 }
 
 async function spin(): Promise<number> {
-  const port = nextPort();
-  activeProxy = await createProxyServer(port, undefined, undefined, false, undefined, undefined, {
+  activeProxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
     quiet: true,
   });
-  return port;
+  return activeProxy!.port;
 }
 
 // #1405 — a RELAY seat. `alive: false` is the AUTONOMOUS shape the issue comment
@@ -130,8 +129,7 @@ async function spin(): Promise<number> {
 // would flag any attempt to reach `upstream`). A NOMINAL forward is exercised by
 // relay.test.ts, not here.
 async function spinRelay(alive: boolean): Promise<number> {
-  const port = nextPort();
-  activeProxy = await createProxyServer(port, undefined, undefined, false, undefined, undefined, {
+  activeProxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
     quiet: true,
     relay: {
       upstream: "http://127.0.0.1:9",
@@ -144,7 +142,7 @@ async function spinRelay(alive: boolean): Promise<number> {
       selfLoop: false,
     },
   });
-  return port;
+  return activeProxy!.port;
 }
 
 async function ask(
