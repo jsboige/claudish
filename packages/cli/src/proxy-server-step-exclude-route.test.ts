@@ -24,7 +24,10 @@ import { createProxyServer } from "./proxy-server.js";
 import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import type { ProxyServer } from "./types.js";
 
-const PROXY_PORT = 19886;
+// #1702/#1719 — NO fixed port is claimed here. The proxy binds an ephemeral
+// port (0) and its URL is read from the running server (`ProxyServer.port`,
+// which `createProxyServer` resolves from `server.address()`).
+let PROXY_PORT = 0;
 const UPSTREAM_PORT = 19986;
 const UPSTREAM_BASE = `http://127.0.0.1:${UPSTREAM_PORT}`;
 
@@ -167,7 +170,7 @@ afterEach(async () => {
 
 async function spin(): Promise<void> {
   activeProxy = await createProxyServer(
-    PROXY_PORT,
+    0,
     undefined,
     undefined,
     false,
@@ -175,6 +178,7 @@ async function spin(): Promise<void> {
     { haiku: "nm-ep@fake-nom" },
     { quiet: true }
   );
+  PROXY_PORT = activeProxy!.port;
   resetFailoverForTests(EXCLUDE_ENV);
 }
 

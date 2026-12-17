@@ -31,8 +31,10 @@ import { onNominalSuccess, resetFailoverForTests } from "./fork/failover.js";
 import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import type { ProxyServer } from "./types.js";
 
-// Distinct range from the other in-process route tests (19700+, 19851/19951).
-const PROXY_PORT = 19863;
+// #1702/#1719 — NO fixed port is claimed here. The proxy binds an ephemeral
+// port (0) and its URL is read from the running server (`ProxyServer.port`,
+// which `createProxyServer` resolves from `server.address()`).
+let PROXY_PORT = 0;
 const UPSTREAM_PORT = 19963;
 const UPSTREAM_BASE = `http://127.0.0.1:${UPSTREAM_PORT}`;
 
@@ -144,7 +146,7 @@ afterEach(async () => {
 describe("#263 — a concurrent nominal success does not make a request re-pay a walled step", () => {
   test("A and B wall while their marks are cleared underneath; the request still reaches C", async () => {
     activeProxy = await createProxyServer(
-      PROXY_PORT,
+      0,
       undefined,
       undefined,
       false,
@@ -152,6 +154,7 @@ describe("#263 — a concurrent nominal success does not make a request re-pay a
       undefined,
       { quiet: true }
     );
+    PROXY_PORT = activeProxy!.port;
     resetFailoverForTests({
       CLAUDISH_FAILOVER_SONNET: "a-ep@fake-a>b-ep@fake-b>c-ep@fake-c",
       CLAUDISH_FAILOVER_ACTIVE: "sonnet",

@@ -40,9 +40,10 @@ import { resetFailoverForTests, setRoleNominalResolver } from "./fork/failover.j
 import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import type { ProxyServer } from "./types.js";
 
-// One allocation per file; the scan in test-support/port-allocation.test.ts is
-// the authority on what is already claimed.
-const PROXY_PORT = 19905;
+// #1702/#1719 — NO fixed port is claimed here. The proxy binds an ephemeral
+// port (0) and its URL is read from the running server (`ProxyServer.port`,
+// which `createProxyServer` resolves from `server.address()`).
+let PROXY_PORT = 0;
 const UPSTREAM_PORT = 20005;
 const UPSTREAM_BASE = `http://127.0.0.1:${UPSTREAM_PORT}`;
 
@@ -281,7 +282,7 @@ afterEach(async () => {
 
 async function spin(map?: Record<string, string>): Promise<void> {
   activeProxy = await createProxyServer(
-    PROXY_PORT,
+    0,
     undefined,
     undefined,
     false,
@@ -289,6 +290,7 @@ async function spin(map?: Record<string, string>): Promise<void> {
     map ?? { sonnet: SONNET_NOMINAL },
     { quiet: true }
   );
+  PROXY_PORT = activeProxy!.port;
 }
 
 // ---- the pins -------------------------------------------------------------------

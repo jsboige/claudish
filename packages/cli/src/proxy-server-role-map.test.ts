@@ -206,7 +206,10 @@ describe("the scoped pin's two predicates (#1427)", () => {
 // have), not a guard the pins watch. U1..U3 are the unit pins on the two
 // predicates (above): a predicate made constant is caught there.
 
-const PROXY_PORT = 19941;
+// #1702/#1719 — NO fixed port is claimed here. The proxy binds an ephemeral
+// port (0) and its URL is read from the running server (`ProxyServer.port`,
+// which `createProxyServer` resolves from `server.address()`).
+let PROXY_PORT = 0;
 const UPSTREAM_PORT = 20041;
 const UPSTREAM_BASE = `http://127.0.0.1:${UPSTREAM_PORT}`;
 
@@ -455,7 +458,7 @@ async function spin(
   roleMap: RoleModelMap = ROLE_MODEL_MAP
 ): Promise<void> {
   activeProxy = await createProxyServer(
-    PROXY_PORT,
+    0,
     undefined,
     undefined,
     false,
@@ -463,6 +466,7 @@ async function spin(
     roleMap,
     { quiet: true }
   );
+  PROXY_PORT = activeProxy!.port;
   // No env ⇒ no cascade rule at all (the role mapping alone is in play).
   resetFailoverForTests(failoverEnv ?? {});
 }

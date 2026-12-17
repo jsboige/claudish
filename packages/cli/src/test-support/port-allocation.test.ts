@@ -33,7 +33,11 @@ describe("port allocation across in-process test suites", () => {
   test("the scan actually sees the suites it protects (guards a silent no-op)", () => {
     // If the path or the regex ever stops matching, the duplicate check below
     // would pass vacuously — that is the failure mode worth pinning.
-    expect(rows.length).toBeGreaterThan(25);
+    // #1719 (AC4): the floors follow the inventory down, deliberately. Groups 1-3
+    // removed 33 fixed declarations (12 + 6 + 15), so the scan reads 24 rows /
+    // 22 files where it read 57 / 33: the row floor went 25 → 20 with group 2.
+    // A PR that crosses a floor lowers it in the same commit; none is deleted.
+    expect(rows.length).toBeGreaterThan(20);
     expect(new Set(rows.map((r) => r.file)).size).toBeGreaterThan(15);
   });
 
