@@ -74,9 +74,10 @@ import { createProxyServer } from "./proxy-server.js";
 import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import type { ProxyServer } from "./types.js";
 
-// One allocation per file; test-support/port-allocation.test.ts is the
-// authority on what is already claimed.
-const PROXY_PORT = 20171;
+// #1702/#1719 — NO fixed port is claimed here. The proxy binds an ephemeral
+// port (0) and its URL is read from the running server (`ProxyServer.port`,
+// which `createProxyServer` resolves from `server.address()`).
+let PROXY_PORT = 0;
 const UPSTREAM_PORT = 20271;
 const UPSTREAM_BASE = `http://127.0.0.1:${UPSTREAM_PORT}`;
 
@@ -399,15 +400,10 @@ const MODEL_MAP = { sonnet: BUDGET_TARGET } as Record<string, string>;
 
 async function spin(): Promise<void> {
   process.env.CLAUDISH_PROXY_KEY = PROXY_KEY;
-  activeProxy = await createProxyServer(
-    PROXY_PORT,
-    undefined,
-    undefined,
-    false,
-    undefined,
-    MODEL_MAP,
-    { quiet: true }
-  );
+  activeProxy = await createProxyServer(0, undefined, undefined, false, undefined, MODEL_MAP, {
+    quiet: true,
+  });
+  PROXY_PORT = activeProxy!.port;
 }
 
 /** `flag === undefined` leaves CLAUDISH_NO_ANTHROPIC unset. */
