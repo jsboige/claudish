@@ -222,7 +222,6 @@ import {
   appendPersistenceNoteOnce,
   persistenceNoteAppliesTo,
   persistenceNoteArmed,
-  removeTrailingPersistenceNote,
 } from "./handlers/shared/persistence-note.js";
 import {
   acquireLastStepCapSlot,
@@ -2588,6 +2587,13 @@ export async function createProxyServer(
       // iteration's level because a #431 skip answers HTTP 200 — the skip block
       // below (outside the `else`) must be able to take the note back.
       let persistenceApplied = false;
+      // #1773: what `system` was before THIS attempt's notes — the #747 serving
+      // note and/or the persistence note — or null when it appended none.
+      // Hoisted for the same reason as `persistenceApplied`: the #431 skip
+      // block below (outside the `else`) restores through it. An object, not a
+      // bare value: `undefined` is a legitimate "before" (a request with no
+      // `system`), and must not read as "nothing to restore".
+      let systemBeforeNotes: { restoreTo: unknown } | null = null;
       if (budgetSynthResponse) {
         response = budgetSynthResponse;
       } else {
@@ -2730,6 +2736,8 @@ export async function createProxyServer(
               ).target
           );
         }
+        // Both notes are applied: from here the skip path below can restore.
+        if (servingNote || persistenceApplied) systemBeforeNotes = { restoreTo: systemBeforeNote };
         // #1259 C — read the tag BEFORE the attempt, write the Context AFTER it:
         // the entry then describes the attempt whose response goes back. A
         // reroute that failed is cleared here, so a later cascade step that
@@ -2803,11 +2811,16 @@ export async function createProxyServer(
           attempt + 1 < maxAttempts &&
           !stepSkipDisabled()
         ) {
-          // #1751: a skip answers 200, so the attempt's own restore (failure
-          // only) did not fire — take the persistence note back before the next
-          // attempt reads its `systemBeforeNote` off this body. The note never
-          // outlives the attempt that earned it, on this path too.
-          if (persistenceApplied) removeTrailingPersistenceNote(body, PERSISTENCE_NOTE_TEXT);
+          // #1751 / #1773: a skip answers 200, so the attempt's own restore
+          // (failure only) did not fire — put `system` back the way the attempt
+          // found it, before the next attempt reads its `systemBeforeNote` off
+          // this body. ONE restore for both notes: the persistence note (#1751)
+          // and the skipped step's #747 serving note, which used to ride on —
+          // the successor stacked its own on top of it, and the sonnet nominal
+          // a #681 jump lands on was told it was serving as the origin role's
+          // step (#1773). A note never outlives the attempt that earned it.
+          // Idempotent on a `busy` 529: the failure restore above already ran.
+          if (systemBeforeNotes) body.system = systemBeforeNotes.restoreTo;
           // ── #681 — context-skip → enter the SONNET cascade ────────────────
           // A context overflow on a NON-sonnet walk means this request's size
           // class outruns the remaining rungs of its own role (they trend

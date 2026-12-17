@@ -17,7 +17,6 @@ import {
   persistenceNoteArmed,
   persistenceNoteMatches,
   persistenceNotePatterns,
-  removeTrailingPersistenceNote,
   resetPersistenceNoteAnnouncementsForTests,
 } from "./persistence-note.js";
 
@@ -226,53 +225,5 @@ describe("#1751 — the announcement is bounded: once per matching concrete per 
     expect(announcePersistenceNote("cx@m-0")).toBe(false);
     resetPersistenceNoteAnnouncementsForTests();
     expect(announcePersistenceNote("cx@m-256")).toBe(true);
-  });
-});
-
-describe("#1751 — the note is taken back (a #431 skip answers 200: no failure-restore)", () => {
-  test("U19: removeTrailing undoes exactly what append wrote — string, whole-system string, block array", () => {
-    const note = PERSISTENCE_NOTE_TEXT;
-    const fromString: { system?: unknown } = { system: "You are terse." };
-    expect(appendPersistenceNoteOnce(fromString, note)).toBe(true);
-    expect(removeTrailingPersistenceNote(fromString, note)).toBe(true);
-    expect(fromString.system).toBe("You are terse.");
-
-    const fromAbsent: { system?: unknown } = {};
-    expect(appendPersistenceNoteOnce(fromAbsent, note)).toBe(true);
-    expect(removeTrailingPersistenceNote(fromAbsent, note)).toBe(true);
-    expect(fromAbsent.system).toBeUndefined();
-
-    const original = [{ type: "text", text: "First." }];
-    const fromBlocks: { system?: unknown } = { system: original };
-    expect(appendPersistenceNoteOnce(fromBlocks, note)).toBe(true);
-    expect(removeTrailingPersistenceNote(fromBlocks, note)).toBe(true);
-    expect(fromBlocks.system).toEqual(original); // a copy again — never the caller's array
-    expect(original).toHaveLength(1);
-
-    const onlyNote: { system?: unknown } = { system: [] };
-    appendPersistenceNoteOnce(onlyNote, note);
-    expect(removeTrailingPersistenceNote(onlyNote, note)).toBe(true);
-    expect(onlyNote.system).toBeUndefined();
-
-    // Round trip: strip, then append again is possible (the next attempt of a listed concrete).
-    expect(appendPersistenceNoteOnce(fromString, note)).toBe(true);
-    expect(fromString.system).toBe(`You are terse.\n\n${note}`);
-  });
-
-  test("U19b: nothing to remove ⇒ false and untouched; a frozen body never throws", () => {
-    const note = PERSISTENCE_NOTE_TEXT;
-    const client: { system?: unknown } = { system: `Keep ${note} in the middle.\n\nAnd a tail.` };
-    expect(removeTrailingPersistenceNote(client, note)).toBe(false);
-    expect(client.system).toBe(`Keep ${note} in the middle.\n\nAnd a tail.`);
-    // A block whose text merely ENDS with other content is not the note block.
-    const blocks: { system?: unknown } = { system: [{ type: "text", text: `x ${note}` }] };
-    expect(removeTrailingPersistenceNote(blocks, note)).toBe(false);
-    const bare: { system?: unknown } = {};
-    expect(removeTrailingPersistenceNote(bare, note)).toBe(false);
-    const frozen = Object.freeze({ system: "You are terse." }) as { system?: unknown };
-    expect(removeTrailingPersistenceNote(frozen, `${note}`)).toBe(false); // nothing to remove
-    const odd: { system?: unknown } = { system: 42 };
-    expect(removeTrailingPersistenceNote(odd, note)).toBe(false);
-    expect(odd.system).toBe(42);
   });
 });
