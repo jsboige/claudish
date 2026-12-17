@@ -54,6 +54,14 @@
  *  - restore armed by the serving note alone ⇒ R15e red;
  *  - an absent `system` read as "nothing to restore" ⇒ R15f red.
  *
+ * Review probes (independent review, comment 7790987706) — the two survivors
+ * that review classified, now pinned. Mutation proof, run on this tree (the
+ * source restored and hash-checked after each mutant):
+ *  - the holder armed with NO target — the "null when it appended none" guard
+ *    dropped ⇒ R16a R16b red (it survived all 42 pins that preceded them);
+ *  - the serving note appended IN PLACE to a block array ⇒ R16c R16d red
+ *    (survived before them as well).
+ *
  * Harness: the proxy listens on an ephemeral port (#1702 — no fixed port is
  * claimed here), the upstream is a fetch stub — never `Bun.serve` (#604). The
  * Codex wire is the REAL transport (`openai-codex`, Responses API): its host is
@@ -989,6 +997,115 @@ describe("#1773 — a #431 context-skip answers 200: the skipped step's #747 ser
     expect(names(lastOf("h1"), H1), text.slice(0, 400)).toBe(true);
     expect(names(lastOf("h1"), H0), text.slice(0, 400)).toBe(false);
     expect(occurrences(successor, SERVING_NOTE_PREFIX)).toBe(1);
+  }, 30_000);
+});
+
+describe("#1773 — review probes (7790987706): no note at all, and a block-array `system`", () => {
+  const HAIKU = "h0-ep@fake-h0>h1-ep@fake-h1";
+  const H0 = "`h0-ep@fake-h0`";
+  const H1 = "`h1-ep@fake-h1`";
+  /** A serving note names its step's concrete, backticked (`failover.ts`). */
+  const names = (raw: string | undefined, target: string): boolean =>
+    (systemText(raw) ?? "").includes(target);
+  /** The `system` shape Claude Code sends: a block array, not a string. */
+  const BLOCKS = [
+    { type: "text", text: "You are terse." },
+    { type: "text", text: "Second block." },
+  ];
+  /** What those blocks make on an OpenAI-shaped wire (R2: joined by a blank line). */
+  const CLIENT_BLOCKS = "You are terse.\n\nSecond block.";
+
+  test("R16a: NO note at all (serving note off, gate off) — local advance: the successor carries the client's `system` byte-exact", async () => {
+    await spin(
+      { sonnet: NOMINAL },
+      { CLAUDISH_FAILOVER_HAIKU: HAIKU, CLAUDISH_FAILOVER_ACTIVE: "haiku" } // no sonnet rule ⇒ no #681 jump
+    );
+    process.env.CLAUDISH_FAILOVER_REQUEST_NOTE = "0"; // read per request
+    endpointAnswer.h0 = vllmContextOverflow400;
+    const r = await postMessage("claude-haiku-5", { system: "You are terse." });
+    await r.text(); // drained: this probe asserts on the wire, not the answer
+    expect(r.status).toBe(200);
+    expect(calls.h0).toBe(1);
+    expect(calls.h1).toBe(1);
+    // The control: the step that skipped carried NO note of either kind — so
+    // the holder had nothing to take down.
+    expect(occurrences(systemText(lastOf("h0")) ?? "", SERVING_NOTE_PREFIX)).toBe(0);
+    expect(occurrences(systemText(lastOf("h0")) ?? "", PERSISTENCE_NOTE_TEXT)).toBe(0);
+    // THE PIN: "null when it appended none" — a holder armed with no target
+    // would empty the client's `system` for the successor.
+    expect(systemText(lastOf("h1"))).toBe(wireClient("You are terse."));
+  }, 30_000);
+
+  test("R16b: NO note at all — #681 jump: the nominal that serves the jump carries the client's `system` byte-exact", async () => {
+    await spin(
+      { sonnet: OPEN_A },
+      {
+        CLAUDISH_FAILOVER_HAIKU: HAIKU,
+        CLAUDISH_FAILOVER_SONNET: OTHER,
+        CLAUDISH_FAILOVER_ACTIVE: "haiku",
+      }
+    );
+    process.env.CLAUDISH_FAILOVER_REQUEST_NOTE = "0";
+    endpointAnswer.h0 = vllmContextOverflow400;
+    const r = await postMessage("claude-haiku-5", { system: "You are terse." });
+    const text = await r.text();
+    expect(r.status).toBe(200);
+    expect(calls.h0).toBe(1);
+    expect(calls.h1 ?? 0).toBe(0); // the jump, never the local advance
+    expect(calls.oa, text.slice(0, 600)).toBe(1);
+    // The control: no note of either kind rode the step that skipped.
+    expect(occurrences(systemText(lastOf("h0")) ?? "", SERVING_NOTE_PREFIX)).toBe(0);
+    expect(occurrences(systemText(lastOf("h0")) ?? "", PERSISTENCE_NOTE_TEXT)).toBe(0);
+    // THE PIN: the same, on the path a #681 jump lands on.
+    expect(systemText(lastOf("oa"))).toBe(wireClient("You are terse."));
+  }, 30_000);
+
+  test("R16c: block-array `system` — local advance: the client's two blocks, then the successor's own note, once", async () => {
+    await spin(
+      { sonnet: NOMINAL },
+      { CLAUDISH_FAILOVER_HAIKU: HAIKU, CLAUDISH_FAILOVER_ACTIVE: "haiku" } // no sonnet rule ⇒ no #681 jump
+    );
+    endpointAnswer.h0 = vllmContextOverflow400;
+    const r = await postMessage("claude-haiku-5", { system: BLOCKS });
+    const text = await r.text();
+    expect(r.status).toBe(200);
+    expect(calls.h0).toBe(1);
+    expect(calls.h1).toBe(1);
+    // THE PIN: the restore is a reference swap, so it holds on an array only
+    // because `appendSystemNote` copies. An in-place append would leave the
+    // skipped step's note block inside the client's array — and so inside the
+    // successor's `system`.
+    const successor = systemText(lastOf("h1")) ?? "";
+    expect(names(lastOf("h1"), H1), text.slice(0, 400)).toBe(true);
+    expect(names(lastOf("h1"), H0), text.slice(0, 400)).toBe(false);
+    expect(occurrences(successor, SERVING_NOTE_PREFIX)).toBe(1);
+    expect(successor.startsWith(wireClient(CLIENT_BLOCKS))).toBe(true);
+  }, 30_000);
+
+  test("R16d: block-array `system` — #681 jump: the nominal that serves gets what the same blocks make with no skip", async () => {
+    await spin(
+      { sonnet: OPEN_A },
+      {
+        CLAUDISH_FAILOVER_HAIKU: HAIKU,
+        CLAUDISH_FAILOVER_SONNET: OTHER,
+        CLAUDISH_FAILOVER_ACTIVE: "haiku",
+      }
+    );
+    endpointAnswer.h0 = vllmContextOverflow400;
+    const jumped = await postMessage("claude-haiku-5", { system: BLOCKS });
+    expect(jumped.status).toBe(200);
+    expect(calls.h0).toBe(1);
+    expect(calls.h1 ?? 0).toBe(0); // the jump, never the local advance
+    expect(calls.oa).toBe(1);
+    // The oracle: the SAME blocks on a nominal request that never skips —
+    // measured in this test, not spelled out here.
+    const reference = await postMessage("claude-sonnet-5", { system: BLOCKS });
+    expect(reference.status).toBe(200);
+    expect(calls.oa).toBe(2);
+    const oracle = systemText(upstreamBody.oa?.[1]);
+    expect(oracle).toBe(wireClient(CLIENT_BLOCKS)); // the oracle is checked too
+    // THE PIN: the nominal that served the jump received exactly that.
+    expect(systemText(upstreamBody.oa?.[0])).toBe(oracle);
   }, 30_000);
 });
 
