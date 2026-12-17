@@ -172,6 +172,26 @@ class ExportPins(unittest.TestCase):
         self.assertEqual(lane["by_provider"]["unknown"], {"requests": 1, "input_tokens": None, "output_tokens": None})
         self.assertEqual(lane["by_model"]["null"], {"requests": 1, "input_tokens": None, "output_tokens": None})
 
+    def test_unattributed_workspace_keeps_its_last_request_timestamp(self):
+        """A line stating neither workspace nor cwd_tail lands in agg_hour as
+        `(unknown)` (usage_dims.NO_WORKSPACE) while requests keeps NULL; the two
+        reads of the lane must still agree on its last request (#1769 point 1)."""
+        self.ingest([ledger_line("2026-12-06T21:30:00.000Z", 0,
+                                 workspace=None, cwd_tail=None, lane="m-a:")])
+        lane = self.build()["lanes"]["m-a:(unknown)"]["w2h"]
+        self.assertEqual(lane["requests"], 1)
+        self.assertEqual(lane["last_request_utc"], "2026-12-06T21:30:00.000Z")
+
+    def test_no_declared_fleet_marks_blind_not_measured_not_none(self):
+        """Without a fleet the export must not let a consumer read blind:[] as
+        'no blind machine' (#1769 point 2): fleet and blind are null, the store
+        names no fleet to assess."""
+        self.ingest([ledger_line("2026-12-06T22:10:00.000Z", 0)], fleet=[])
+        payload = self.build()
+        for name in ("w2h", "w6h", "w24h"):
+            self.assertIsNone(payload["coverage"][name]["fleet"])
+            self.assertIsNone(payload["coverage"][name]["blind"])
+
     def test_cli_writes_complete_json_and_reports_lane_count(self):
         self.ingest([ledger_line("2026-12-06T22:10:00.000Z", 0)])
         expected = self.build()

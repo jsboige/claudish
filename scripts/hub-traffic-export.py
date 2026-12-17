@@ -179,10 +179,18 @@ def build_payload(db, now=None):
             for lane in window_lanes:
                 machine, workspace = lane.split(":", 1)
                 machine = None if machine == "(none)" else machine
-                workspace = None if workspace == "(none)" else workspace
+                # The two tables spell an unattributed dimension differently:
+                # requests keeps the raw value (NULL when the line states no
+                # workspace), agg_hour keeps the normalised one -- `(unknown)`
+                # for a workspace that neither the line nor cwd_tail names
+                # (usage_dims.NO_WORKSPACE).  Map the placeholder back only for
+                # the table that stores NULL, so both reads of one lane agree
+                # (#1769 point 1).
+                requests_workspace = None if workspace in ("(none)", "(unknown)") else workspace
                 stamp = conn.execute(
                     'SELECT MAX(ts) FROM requests WHERE ts_hour >= ? AND ts_hour < ?'
-                    ' AND "machine" IS ? AND "workspace" IS ?', (since, until, machine, workspace)).fetchone()[0]
+                    ' AND "machine" IS ? AND "workspace" IS ?',
+                    (since, until, machine, requests_workspace)).fetchone()[0]
                 window_lanes[lane]["last_request_utc"] = stamp
                 errors = conn.execute(
                     'SELECT COALESCE(SUM(n), 0) FROM agg_hour WHERE hour >= ? AND hour < ?'

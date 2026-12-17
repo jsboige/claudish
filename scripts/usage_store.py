@@ -919,6 +919,11 @@ def coverage_summary(conn, since, until):
         seen = {r[0] for r in conn.execute(
             'SELECT DISTINCT "machine" FROM agg_hour WHERE hour >= ? AND hour < ?', (since, until))}
         payload["blind"] = [{"machine": m, "reason": blind_text(m)} for m in fleet if m not in seen]
+    else:
+        # No fleet was declared at ingest: the blind machines are NOT ASSESSED,
+        # which is not the same as "none".  blind is null so a consumer never
+        # reads an empty list as a measured zero (#1769 point 2).
+        payload["blind"] = None
     return payload
 
 

@@ -672,7 +672,9 @@ class UsageStoreLimits(_StoreCase):
         payload, text = self.query("top", *WINDOW, "--by", "machine")
         self.assertEqual((payload["total"]["n"], payload["coverage"]["lines"]), (1, 1))   # the line is held
         self.assertIsNone(payload["coverage"]["fleet"])
-        self.assertEqual(payload["coverage"]["blind"], [])
+        # Not assessed is not "none": blind is null, never an empty list a
+        # consumer could read as a measured zero (#1769 point 2).
+        self.assertIsNone(payload["coverage"]["blind"])
         self.assertIn("fleet: NOT DECLARED", text)
 
     def test_an_empty_window_is_not_read_as_no_traffic(self):
