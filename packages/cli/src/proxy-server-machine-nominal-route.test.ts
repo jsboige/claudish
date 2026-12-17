@@ -54,8 +54,10 @@ import { createProxyServer } from "./proxy-server.js";
 import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import type { ProxyServer } from "./types.js";
 
-// Distinct from every other in-process route suite (test-support/port-claims.ts).
-const PROXY_PORT = 20161;
+// #1702/#1719 — NO fixed port is claimed here. The proxy binds an ephemeral
+// port (0) and its URL is read from the running server (`ProxyServer.port`,
+// which `createProxyServer` resolves from `server.address()`).
+let PROXY_PORT = 0;
 const UPSTREAM_PORT = 20245;
 const UPSTREAM_BASE = `http://127.0.0.1:${UPSTREAM_PORT}`;
 
@@ -343,15 +345,10 @@ async function spin(extraEnv: Record<string, string> = {}, withHaiku = false): P
     await activeProxy.shutdown();
     activeProxy = null;
   }
-  activeProxy = await createProxyServer(
-    PROXY_PORT,
-    undefined,
-    undefined,
-    false,
-    undefined,
-    roleMap,
-    { quiet: true }
-  );
+  activeProxy = await createProxyServer(0, undefined, undefined, false, undefined, roleMap, {
+    quiet: true,
+  });
+  PROXY_PORT = activeProxy!.port;
   resetFailoverForTests({ ...BASE_ENV, ...(withHaiku ? HAIKU_ENV : {}), ...extraEnv });
 }
 
