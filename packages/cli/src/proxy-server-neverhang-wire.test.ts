@@ -31,9 +31,12 @@ import { resetOverflowCapsForTests } from "./handlers/shared/context-overflow.js
 import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import type { ProxyServer } from "./types.js";
 
-// Distinct range from the other in-process route tests (20115 step-skip,
-// 20125 dwell-pin, 19700+/198xx older ones).
-const PROXY_PORT = 20135;
+// #1702/#1719 — NO fixed PROXY port is claimed here. The proxy binds an
+// ephemeral port (0); its URL is read from the running server
+// (`ProxyServer.port`, which `createProxyServer` resolves from
+// `server.address()`). UPSTREAM_PORT stays: it feeds the fetch stub and
+// never binds.
+let PROXY_PORT = 0;
 const UPSTREAM_PORT = 20235;
 const UPSTREAM_BASE = `http://127.0.0.1:${UPSTREAM_PORT}`;
 
@@ -148,7 +151,7 @@ afterEach(async () => {
 describe("#641 G4a wire pins — the streaming route's never-hang contract", () => {
   test("bullet 5: a streaming SSE response carries NO content-encoding (never gzip)", async () => {
     activeProxy = await createProxyServer(
-      PROXY_PORT,
+      0,
       undefined,
       undefined,
       false,
@@ -156,6 +159,7 @@ describe("#641 G4a wire pins — the streaming route's never-hang contract", () 
       { sonnet: NOMINAL },
       { quiet: true }
     );
+    PROXY_PORT = activeProxy!.port;
 
     const r = await postMessage(true);
     expect(r.status).toBe(200);
@@ -175,7 +179,7 @@ describe("#641 G4a wire pins — the streaming route's never-hang contract", () 
 
   test("bullet 3b: stream:false answers ONE JSON message, never text/event-stream", async () => {
     activeProxy = await createProxyServer(
-      PROXY_PORT,
+      0,
       undefined,
       undefined,
       false,
@@ -183,6 +187,7 @@ describe("#641 G4a wire pins — the streaming route's never-hang contract", () 
       { sonnet: NOMINAL },
       { quiet: true }
     );
+    PROXY_PORT = activeProxy!.port;
 
     const r = await postMessage(false);
     expect(r.status).toBe(200);

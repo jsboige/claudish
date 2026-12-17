@@ -52,9 +52,12 @@ import type { ProxyServer } from "./types.js";
 
 // ---- harness -----------------------------------------------------------------
 
-// Distinct range from proxy-server-routing-error.test.ts (19700+) in case bun
-// ever runs the files concurrently.
-const PROXY_PORT = 19851;
+// #1702/#1719 — NO fixed PROXY port is claimed here. The proxy binds an
+// ephemeral port (0); its URL is read from the running server
+// (`ProxyServer.port`, which `createProxyServer` resolves from
+// `server.address()`). UPSTREAM_PORT stays: it feeds the fetch stub and
+// never binds.
+let PROXY_PORT = 0;
 const UPSTREAM_PORT = 19951;
 const UPSTREAM_BASE = `http://127.0.0.1:${UPSTREAM_PORT}`;
 
@@ -169,7 +172,7 @@ afterEach(async () => {
 /** Spin the proxy, then arm the cascade on the fake provider. */
 async function spinArmed(): Promise<void> {
   activeProxy = await createProxyServer(
-    PROXY_PORT,
+    0,
     undefined,
     undefined,
     false,
@@ -177,6 +180,7 @@ async function spinArmed(): Promise<void> {
     undefined,
     { quiet: true }
   );
+  PROXY_PORT = activeProxy!.port;
   resetFailoverForTests({
     CLAUDISH_FAILOVER_SONNET: STEP_MODEL,
     CLAUDISH_FAILOVER_ACTIVE: "sonnet",
@@ -253,7 +257,7 @@ describe("#229 — the notice header survives to the CLIENT on the OpenAI ingres
 
   test("no failover armed: no header, byte-clean response (the inert path stays inert)", async () => {
     activeProxy = await createProxyServer(
-      PROXY_PORT,
+      0,
       undefined,
       undefined,
       false,
@@ -261,6 +265,7 @@ describe("#229 — the notice header survives to the CLIENT on the OpenAI ingres
       undefined,
       { quiet: true }
     );
+    PROXY_PORT = activeProxy!.port;
     resetFailoverForTests(); // nothing armed
 
     // Ask directly on the step model (custom endpoint), not the role name: with

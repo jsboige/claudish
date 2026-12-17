@@ -54,9 +54,12 @@ import {
 import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import type { ProxyServer } from "./types.js";
 
-// One allocation per file; the scan in test-support/port-allocation.test.ts is
-// the authority on what is already claimed.
-const PROXY_PORT = 19971;
+// #1702/#1719 — NO fixed PROXY port is claimed here. The proxy binds an
+// ephemeral port (0); its URL is read from the running server
+// (`ProxyServer.port`, which `createProxyServer` resolves from
+// `server.address()`). UPSTREAM_PORT stays: it feeds the fetch stub and
+// never binds.
+let PROXY_PORT = 0;
 const UPSTREAM_PORT = 19972;
 const UPSTREAM_BASE = `http://127.0.0.1:${UPSTREAM_PORT}`;
 
@@ -224,7 +227,7 @@ async function spinWindowOpen(): Promise<void> {
   process.env.CLAUDISH_PROXY_KEY = PRIMARY_KEY;
   process.env.CLAUDISH_PROXY_KEY_PREVIOUS = PREVIOUS_KEY;
   activeProxy = await createProxyServer(
-    PROXY_PORT,
+    0,
     undefined,
     undefined,
     false,
@@ -232,6 +235,7 @@ async function spinWindowOpen(): Promise<void> {
     MODEL_MAP,
     { quiet: true }
   );
+  PROXY_PORT = activeProxy!.port;
 }
 
 /** Spin with the primary key only (no rotation window). */
@@ -239,7 +243,7 @@ async function spinWindowClosed(): Promise<void> {
   process.env.CLAUDISH_PROXY_KEY = PRIMARY_KEY;
   delete process.env.CLAUDISH_PROXY_KEY_PREVIOUS;
   activeProxy = await createProxyServer(
-    PROXY_PORT,
+    0,
     undefined,
     undefined,
     false,
@@ -247,6 +251,7 @@ async function spinWindowClosed(): Promise<void> {
     MODEL_MAP,
     { quiet: true }
   );
+  PROXY_PORT = activeProxy!.port;
 }
 
 async function post(

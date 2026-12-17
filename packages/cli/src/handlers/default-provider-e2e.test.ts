@@ -29,11 +29,9 @@ import { sandboxedHomePath } from "../test-support/sandboxed-home-path";
 // Shared test infrastructure
 // ---------------------------------------------------------------------------
 
-const PORT_BASE = 19200;
-let portCounter = 0;
-function nextPort(): number {
-  return PORT_BASE + (portCounter++ % 400);
-}
+// #1702/#1719 — no fixed port is claimed here: spinProxy binds 0 and returns
+// the running server's port (`ProxyServer.port`, resolved by
+// `createProxyServer` from `server.address()`).
 
 let activeProxy: ProxyServer | null = null;
 let tempHome: string | null = null;
@@ -135,9 +133,8 @@ async function spinProxy(opts: {
   defaultModel?: string;
   quiet?: boolean;
 }): Promise<number> {
-  const port = nextPort();
   activeProxy = await createProxyServer(
-    port,
+    0,
     process.env.OPENROUTER_API_KEY,
     opts.defaultModel,
     false,
@@ -145,7 +142,7 @@ async function spinProxy(opts: {
     undefined,
     { quiet: opts.quiet ?? false }
   );
-  return port;
+  return activeProxy!.port;
 }
 
 async function killProxy(): Promise<void> {
