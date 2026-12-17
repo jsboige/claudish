@@ -50,9 +50,10 @@ import {
 import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import type { ProxyServer } from "./types.js";
 
-// Distinct range from the other in-process route tests (19700+, 19851/19951,
-// 19863, 19871, 19883, 19895/19995).
-const PROXY_PORT = 19907;
+// #1702/#1719 — NO fixed port is claimed here. The proxy binds an ephemeral
+// port (0) and its URL is read from the running server (`ProxyServer.port`,
+// which `createProxyServer` resolves from `server.address()`).
+let PROXY_PORT = 0;
 const UPSTREAM_PORT = 20007;
 const UPSTREAM_BASE = `http://127.0.0.1:${UPSTREAM_PORT}`;
 
@@ -316,7 +317,7 @@ afterEach(async () => {
 /** Default spin: sonnet → nom-ep (the fake custom endpoint). */
 async function spin(map?: Record<string, string>): Promise<void> {
   activeProxy = await createProxyServer(
-    PROXY_PORT,
+    0,
     undefined,
     undefined,
     false,
@@ -324,6 +325,7 @@ async function spin(map?: Record<string, string>): Promise<void> {
     map ?? { sonnet: SONNET_NOMINAL },
     { quiet: true }
   );
+  PROXY_PORT = activeProxy!.port;
 }
 
 const totalUpstreamCalls = () => (calls.nm ?? 0) + (calls.s0 ?? 0) + (calls.s1 ?? 0) + (calls.native ?? 0);
