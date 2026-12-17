@@ -59,6 +59,16 @@ $script:RelaunchPreflightOptInFileName = 'relaunch-preflight.enabled'
 # and must never be a default, even though the process it kills has, by the
 # time it fires, been proven useless across three consecutive cycles.
 $script:GuiZombieKillOptInFileName = 'gui-zombie-kill.enabled'
+# A FOURTH consent file (#1788). It PAUSES one gesture instead of arming one:
+# the watchdog's elective (proactive) restart. That restart is a service cut -
+# every client it cuts is an agent losing its model path (measured on po-2026:
+# 5, 1 and 0 clients on 15-17/12/2026) - and a seat that cannot prove an
+# independent model path has no business running it (user mandate of 17/12).
+# Same token semantics as the other three ('enabled', trimmed), so that an
+# empty file from a stray New-Item neither pauses nor resumes anything. The
+# hang recovery, the dead-container relaunch and the engine relaunch never
+# read it: they RESTORE a model path, and a paused seat needs them most.
+$script:ProactiveRestartPausedFileName = 'proactive-restart.paused'
 # #530 gap 2: consecutive-FATAL escalation. A FATAL line in watchdog.log is
 # log-only — four of them over the 73-min outage of 2026-10-18 stayed silent
 # seat-side while the fleet noticed via relay heartbeats first. Past a streak
@@ -75,6 +85,7 @@ function Get-ClaudishOptInFileName { return $script:OptInFileName }
 function Get-ClaudishOptInToken    { return $script:OptInToken }
 function Get-RelaunchPreflightOptInFileName { return $script:RelaunchPreflightOptInFileName }
 function Get-GuiZombieKillOptInFileName     { return $script:GuiZombieKillOptInFileName }
+function Get-ProactiveRestartPausedFileName    { return $script:ProactiveRestartPausedFileName }
 
 function Get-ClaudishMachineName {
     <#
@@ -400,6 +411,36 @@ function Test-GuiZombieKillOptIn {
     #>
     param([Parameter(Mandatory)][string]$ClaudishHome)
     return (Test-ClaudishOptIn -ClaudishHome $ClaudishHome -FileName $script:GuiZombieKillOptInFileName)
+}
+
+function Test-ProactiveRestartPaused {
+    <#
+        The elective restart's pause, on its OWN file (#1788) - same token
+        semantics as the other consents ('enabled', trimmed), on its OWN
+        reader.
+
+        Deliberately NOT Test-ClaudishOptIn: that reader answers $false for
+        a file it cannot read. For a consent that ARMS a gesture, "unreadable"
+        read as "not armed" is the safe side; for a file that SUSPENDS one it
+        is the unsafe side - the suspended restart would run. Measured in the
+        review of #1789: a locked pause file let the elective branch through.
+
+        Here only "no such file" is an answer (ItemNotFoundException). Every
+        other failure to read - locked by another process (IOException), a
+        directory in its place, an unreadable parent - THROWS, and the
+        watchdog's own catch reads a throw as paused and says why. The three
+        arming consents keep the shared reader: their safe side is the other
+        one, and they are not changed.
+
+        Read by the watchdog BEFORE its elective branch and by nothing else.
+        Absent, nothing changes: the branch runs as it always did.
+    #>
+    param([Parameter(Mandatory)][string]$ClaudishHome)
+    try {
+        $raw = Get-Content -LiteralPath (Join-Path $ClaudishHome $script:ProactiveRestartPausedFileName) -Raw -ErrorAction Stop
+    } catch [System.Management.Automation.ItemNotFoundException] { return $false }
+    if ($null -eq $raw) { return $false }
+    return ($raw.Trim() -eq $script:OptInToken)
 }
 
 function Enable-DrainAdmissionFreeze {
@@ -6072,6 +6113,8 @@ Export-ModuleMember -Function @(
     'Get-RelaunchPreflightOptInFileName'
     'Test-GuiZombieKillOptIn'
     'Get-GuiZombieKillOptInFileName'
+    'Test-ProactiveRestartPaused'
+    'Get-ProactiveRestartPausedFileName'
     'Get-EngineZombieDecision'
     'Get-EngineFatalStreakDecision'
     'Get-EngineFatalStreakThreshold'
