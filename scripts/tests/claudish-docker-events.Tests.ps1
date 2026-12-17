@@ -581,6 +581,21 @@ Describe 'the collector does not call a contradicted silence Ok (#1399, end to e
             if (Test-Path -LiteralPath $log) { $calls = Get-Content -LiteralPath $log -Raw }
             return [PSCustomObject]@{ Output = $output; Code = $code; State = $st; Home = $Case.Home; Calls = [string]$calls }
         }
+
+        # #1770 -- one `docker events --format "{{json .}}"` line for a container
+        # start, and one four-line StartedAt block as the inspect probe prints
+        # it. Both ids are the 64 characters the daemon gives on either side
+        # (measured po-2024, 17/12: 459 of 459 journaled starts).
+        function New-E2eStartEvent {
+            param([string]$Id, [string]$Name, [int64]$TimeNano)
+            $sec = [int64][math]::Floor($TimeNano / 1000000000)
+            return '{"status":"start","id":"' + $Id + '","from":"' + $Name + '","Type":"container","Action":"start","Actor":{"ID":"' + $Id + '","Attributes":{"image":"' + $Name + '","name":"' + $Name + '"}},"scope":"local","time":' + $sec + ',"timeNano":' + $TimeNano + '}'
+        }
+
+        function New-E2eStartedAtBlock {
+            param([string]$Id, [string]$Name, [string]$StartedAt, [string]$RestartCount = '0')
+            return $Id + "`n/" + $Name + "`n" + $StartedAt + "`n" + $RestartCount + "`n"
+        }
     }
 
     AfterAll {
@@ -790,18 +805,208 @@ Describe 'the collector does not call a contradicted silence Ok (#1399, end to e
         $second.State.Last.EngineReplaced | Should -BeFalse
     }
 
-    It 'CASE 11 (#1770), the close: engine-replaced sets the marker, the next silent tick with holes inside the range CLOSES and advances, the tick after is quiet' {
-        # Measured po-2024, 2026-12-16: after `engine-replaced` the held watermark
-        # outlives what the daemon ring can return -- rc=1 at every tick until an
-        # unrelated lifecycle event. This drives the real collector through the
-        # three ticks of the fix. (The real T had parsed.Count=3 -- the new daemon
-        # returned the starts -- but the close decision does not depend on that;
-        # here T is silent with no hole in its window, which is the shape that
-        # leaves the marker set and the watermark held.)
+    It 'CASE 11 (#1770), the measured incident: the replacement tick WROTE the starts, the next tick re-finds them by StartedAt and RELEASES the hold, the tick after is quiet' {
+        # Measured po-2024, 16/12 (#1770). The host rebooted at 11:28:31Z. The
+        # 11:37:01Z tick found engine B, wrote the three `start` events of
+        # 11:34:41-42Z and held the watermark at 11:22:22Z. From 11:52Z the
+        # daemon ring no longer returned them; the cross-check re-found the same
+        # three starts at every tick and rc=1 ran 7 ticks, until an unrelated
+        # container moved the watermark. The instants below are the journal's and
+        # the hole ring's: each event was logged 264 ms to 1.3 s AFTER its
+        # StartedAt (6 of 6 pairs measured on this seat, none before).
         $c = New-E2eCase 'case11'
-        # T: engine-replaced, window holds no hole (the probe's start is before the
-        # window), so the silent check is consistent and the replacement is named.
-        $r1 = Invoke-E2eCollector -Case $c -StateJson '{"SinceUtc":"2026-12-16T11:22:22.391Z","EngineIdentity":"engineA:29.9.3","Seen":[],"History":[]}' -Files @{
+        $idA = 'd0858fb207c7'.PadRight(64, '0')
+        $idB = '7f194034b765'.PadRight(64, '0')
+        $idC = 'cd349a01b1d6'.PadRight(64, '0')
+        $events = @(
+            (New-E2eStartEvent -Id $idA -Name 'claudish-sidecar' -TimeNano 1797420881961114539),
+            (New-E2eStartEvent -Id $idB -Name 'tts-gateway' -TimeNano 1797420881978529575),
+            (New-E2eStartEvent -Id $idC -Name 'tts-kokoro' -TimeNano 1797420882988656612)
+        ) -join "`n"
+        # T: the new engine returns its own three starts; the tick writes them,
+        # names the replacement and holds the watermark (#1399).
+        $r1 = Invoke-E2eCollector -Case $c -StateJson '{"SinceUtc":"2026-12-16T11:22:22.391Z","EngineIdentity":"engineA:29.10.1","Seen":[],"History":[]}' -Files @{
+            'events_out.txt'      = $events + "`n"
+            'engine_identity.txt' = "engineB:29.10.2`n"
+        }
+        $r1.Code | Should -Be 1
+        $r1.Output | Should -Match 'ENGINE REPLACED'
+        $r1.State.Last.Reason | Should -Be 'engine-replaced'
+        $r1.State.Last.Written | Should -Be 3 -Because 'the three starts ARE written: nothing was withheld'
+        (ConvertTo-DockerSinceInstant -Value $r1.State.SinceUtc) | Should -Be '2026-12-16T11:22:22.391Z' -Because 'the replacement is named, the watermark is held'
+        @($r1.State.WrittenStarts).Count | Should -Be 3 -Because 'the replacement tick puts on record every start it wrote'
+        $r1.State.WrittenStarts[0].Id | Should -Be $idA
+        (ConvertTo-DockerSinceInstant -Value $r1.State.WrittenStarts[0].At) | Should -Be '2026-12-16T11:34:41.961Z' -Because 'the event instant, at the millisecond'
+        $r1.Output | Should -Match 'STARTS ON RECORD -- 3 start event\(s\) written by this tick are ahead of the held watermark ' -Because 'the line names what this tick wrote AND what stays on record'
+        $r1.Output | Should -Not -Match 'HOLDS engine-replaced' -Because 'a tick that is itself the replacement holds for its own reason, it has re-found nothing yet'
+
+        # T+1: the ring has forgotten them. The stream is silent, the probe
+        # re-finds the same three starts inside the window: each one is a start
+        # the replacement tick already wrote. The hold is released, and none of
+        # them is journaled as a hole -- the stream did return them.
+        Remove-Item -LiteralPath (Join-Path $c.Shim 'events_out.txt') -Force
+        $probe = (New-E2eStartedAtBlock -Id $idA -Name 'claudish-sidecar' -StartedAt '2026-12-16T11:34:41.697123456Z') +
+            (New-E2eStartedAtBlock -Id $idB -Name 'tts-gateway' -StartedAt '2026-12-16T11:34:41.692123456Z') +
+            (New-E2eStartedAtBlock -Id $idC -Name 'tts-kokoro' -StartedAt '2026-12-16T11:34:41.683123456Z')
+        $files = @{
+            'ps_ids.txt'          = $idA + "`n" + $idB + "`n" + $idC + "`n"
+            'startedat_probe.txt' = $probe
+            'engine_identity.txt' = "engineB:29.10.2`n"
+        }
+        $r2 = Invoke-E2eCollector -Case $c -Files $files
+        $r2.Code | Should -Be 0
+        $r2.Output | Should -Match 'RANGE CLOSED'
+        $r2.State.Last.Ok | Should -BeTrue
+        $r2.State.Last.Reason | Should -Be 'engine-replaced-range-closed'
+        $r2.State.Last.SilentCheck | Should -Be 'silent-window-but-container-restarted'
+        (ConvertTo-DockerSinceInstant -Value $r2.State.SinceUtc) | Should -Not -Be '2026-12-16T11:22:22.391Z' -Because 'the close advances the watermark past the held range'
+        $r2.State.Holes.Count | Should -Be 0 -Because 'a start whose event was written is not a hole'
+        $r2.Output | Should -Not -Match 'HOLE container='
+        @($r2.State.WrittenStarts).Count | Should -Be 0 -Because 'the close consumes the record'
+        $r2.Output | Should -Not -Match 'STARTS ON RECORD' -Because 'nothing stays on record once the watermark has passed every start'
+
+        # T+2: the starts are now before the watermark -> outside the window ->
+        # consistent silence, the hold is broken for good.
+        $r3 = Invoke-E2eCollector -Case $c -Files $files
+        $r3.Code | Should -Be 0
+        $r3.State.Last.Ok | Should -BeTrue
+        $r3.State.Last.SilentCheck | Should -Be 'silent-window-consistent'
+        $r3.State.Last.Reason | Should -Not -Be 'engine-replaced-range-closed'
+    }
+
+    It 'CASE 12 (#1784 review), a start the replacement tick did NOT write is never classed unrecoverable by its position in time: the hold stays' {
+        # Coordinator review of 41ab9ad3 (1): `$killInstant` bounds the end of
+        # collection, not a proven replacement instant. The first cut named every
+        # start before that instant unrecoverable, so a start the NEW engine made
+        # before the replacement tick closed its window -- and that the stream
+        # withheld -- was released with the others: an event was written off.
+        # Here the second container started 19 s after the new engine's first
+        # written start, i.e. after the replacement and before the window close.
+        $c = New-E2eCase 'case12'
+        $idA = 'd0858fb207c7'.PadRight(64, '0')
+        $idD = '5ab3c9e1f7d2'.PadRight(64, '0')
+        $r1 = Invoke-E2eCollector -Case $c -StateJson '{"SinceUtc":"2026-12-16T11:22:22.391Z","EngineIdentity":"engineA:29.10.1","Seen":[],"History":[]}' -Files @{
+            'events_out.txt'      = (New-E2eStartEvent -Id $idA -Name 'claudish-sidecar' -TimeNano 1797420881961114539) + "`n"
+            'engine_identity.txt' = "engineB:29.10.2`n"
+        }
+        $r1.State.Last.Reason | Should -Be 'engine-replaced'
+        Remove-Item -LiteralPath (Join-Path $c.Shim 'events_out.txt') -Force
+        $r2 = Invoke-E2eCollector -Case $c -Files @{
+            'ps_ids.txt'          = $idA + "`n" + $idD + "`n"
+            'startedat_probe.txt' = (New-E2eStartedAtBlock -Id $idA -Name 'claudish-sidecar' -StartedAt '2026-12-16T11:34:41.697123456Z') + (New-E2eStartedAtBlock -Id $idD -Name 'late-comer' -StartedAt '2026-12-16T11:35:00.000000000Z')
+            'engine_identity.txt' = "engineB:29.10.2`n"
+        }
+        $r2.Code | Should -Be 1
+        $r2.Output | Should -Not -Match 'RANGE CLOSED'
+        $r2.State.Last.Ok | Should -BeFalse
+        $r2.State.Last.Reason | Should -Be 'silent-window-but-container-restarted'
+        (ConvertTo-DockerSinceInstant -Value $r2.State.SinceUtc) | Should -Be '2026-12-16T11:22:22.391Z' -Because 'the unwritten start may still be returned by the live engine (#1399)'
+        $r2.Output | Should -Match 'HOLE container=late-comer'
+        $r2.Output | Should -Not -Match 'HOLE container=claudish-sidecar' -Because 'that one was written by the replacement tick'
+        $r2.State.Holes.Count | Should -Be 1
+        $r2.State.Holes[0].Name | Should -Be 'late-comer'
+    }
+
+    It 'CASE 13 (#1784 review), an already-written start plus a container the probe did NOT read: the hold is not lifted' {
+        # Coordinator review of 41ab9ad3 (2): the silent-window verdict returned
+        # the known holes before its coverage check, with Uncovered = 0. One hole
+        # the replacement tick wrote was enough to release the whole window,
+        # containers never inspected included.
+        $c = New-E2eCase 'case13'
+        $idA = 'd0858fb207c7'.PadRight(64, '0')
+        $idE = '0f1e2d3c4b5a'.PadRight(64, '0')
+        $r1 = Invoke-E2eCollector -Case $c -StateJson '{"SinceUtc":"2026-12-16T11:22:22.391Z","EngineIdentity":"engineA:29.10.1","Seen":[],"History":[]}' -Files @{
+            'events_out.txt'      = (New-E2eStartEvent -Id $idA -Name 'claudish-sidecar' -TimeNano 1797420881961114539) + "`n"
+            'engine_identity.txt' = "engineB:29.10.2`n"
+        }
+        $r1.State.Last.Reason | Should -Be 'engine-replaced'
+        Remove-Item -LiteralPath (Join-Path $c.Shim 'events_out.txt') -Force
+        # T+1: `docker ps -aq` lists two containers, the inspect probe answers
+        # one complete block. The second was never looked at.
+        $r2 = Invoke-E2eCollector -Case $c -Files @{
+            'ps_ids.txt'          = $idA + "`n" + $idE + "`n"
+            'startedat_probe.txt' = (New-E2eStartedAtBlock -Id $idA -Name 'claudish-sidecar' -StartedAt '2026-12-16T11:34:41.697123456Z')
+            'engine_identity.txt' = "engineB:29.10.2`n"
+        }
+        $r2.Code | Should -Be 1
+        $r2.Output | Should -Not -Match 'RANGE CLOSED'
+        $r2.Output | Should -Match 'PROBE INCOMPLETE 1 container'
+        $r2.State.Last.Uncovered | Should -Be 1 -Because 'one container was not covered: the verdict must not say 0'
+        $r2.State.Last.SilentCheck | Should -Be 'silent-window-but-container-restarted'
+        (ConvertTo-DockerSinceInstant -Value $r2.State.SinceUtc) | Should -Be '2026-12-16T11:22:22.391Z'
+        # T+2: the probe answers for both; the second started long before the
+        # window. The coverage is complete, the one start is written: released.
+        $r3 = Invoke-E2eCollector -Case $c -Files @{
+            'ps_ids.txt'          = $idA + "`n" + $idE + "`n"
+            'startedat_probe.txt' = (New-E2eStartedAtBlock -Id $idA -Name 'claudish-sidecar' -StartedAt '2026-12-16T11:34:41.697123456Z') + (New-E2eStartedAtBlock -Id $idE -Name 'steady' -StartedAt '2026-12-16T11:00:00.000000000Z')
+            'engine_identity.txt' = "engineB:29.10.2`n"
+        }
+        $r3.Code | Should -Be 0
+        $r3.Output | Should -Match 'RANGE CLOSED'
+        $r3.State.Last.Uncovered | Should -Be 0
+    }
+
+    It 'CASE 14 (#1784 review), a silent identity probe proves no stable identity: the hold is not lifted' {
+        # Coordinator review of 41ab9ad3 (3): `-not $identityCheck.Replaced`
+        # also accepted a mute probe (Known = $false). A mute probe is no
+        # measurement: it cannot say the engine is the one that wrote the starts.
+        $c = New-E2eCase 'case14'
+        $idA = 'd0858fb207c7'.PadRight(64, '0')
+        $r1 = Invoke-E2eCollector -Case $c -StateJson '{"SinceUtc":"2026-12-16T11:22:22.391Z","EngineIdentity":"engineA:29.10.1","Seen":[],"History":[]}' -Files @{
+            'events_out.txt'      = (New-E2eStartEvent -Id $idA -Name 'claudish-sidecar' -TimeNano 1797420881961114539) + "`n"
+            'engine_identity.txt' = "engineB:29.10.2`n"
+        }
+        $r1.State.Last.Reason | Should -Be 'engine-replaced'
+        Remove-Item -LiteralPath (Join-Path $c.Shim 'events_out.txt') -Force
+        $files = @{
+            'ps_ids.txt'          = $idA + "`n"
+            'startedat_probe.txt' = (New-E2eStartedAtBlock -Id $idA -Name 'claudish-sidecar' -StartedAt '2026-12-16T11:34:41.697123456Z')
+            'engine_identity.txt' = "engineB:29.10.2`n"
+        }
+        # T+1: `docker info` does not answer.
+        $r2 = Invoke-E2eCollector -Case $c -Files ($files + @{ 'info_exit.txt' = "1`n" })
+        $r2.Code | Should -Be 1
+        $r2.Output | Should -Not -Match 'RANGE CLOSED'
+        $r2.State.Last.EngineIdentity | Should -Be '' -Because 'the tick records what it MEASURED'
+        $r2.State.EngineIdentity | Should -Be 'engineB:29.10.2' -Because 'the baseline stands (#1424 review)'
+        (ConvertTo-DockerSinceInstant -Value $r2.State.SinceUtc) | Should -Be '2026-12-16T11:22:22.391Z'
+        # T+2: the probe answers; the identity is the one on record: released.
+        Remove-Item -LiteralPath (Join-Path $c.Shim 'info_exit.txt') -Force
+        $r3 = Invoke-E2eCollector -Case $c -Files $files
+        $r3.Code | Should -Be 0
+        $r3.Output | Should -Match 'RANGE CLOSED'
+    }
+
+    It 'CASE 15 (#1784 review), starts on record but NO baseline identity to compare with: nothing proves the engine is the one that wrote them' {
+        # `Known` alone would not do either: the verdict answers "first identity
+        # recorded" with Known = $true and Replaced = $false. That is not a
+        # stable identity -- it is the absence of one to compare with.
+        $c = New-E2eCase 'case15'
+        $idA = 'd0858fb207c7'.PadRight(64, '0')
+        $files = @{
+            'ps_ids.txt'          = $idA + "`n"
+            'startedat_probe.txt' = (New-E2eStartedAtBlock -Id $idA -Name 'claudish-sidecar' -StartedAt '2026-12-16T11:34:41.697123456Z')
+            'engine_identity.txt' = "engineB:29.10.2`n"
+        }
+        $state = '{"SinceUtc":"2026-12-16T11:22:22.391Z","EngineIdentity":"","WrittenStarts":[{"Id":"' + $idA + '","At":"2026-12-16T11:34:41.961Z"}],"Seen":[],"History":[]}'
+        $r1 = Invoke-E2eCollector -Case $c -StateJson $state -Files $files
+        $r1.Code | Should -Be 1
+        $r1.Output | Should -Not -Match 'RANGE CLOSED'
+        $r1.State.EngineIdentity | Should -Be 'engineB:29.10.2' -Because 'the baseline is recorded for the next tick'
+        # The next tick compares against it: unchanged, so the engine is proven
+        # to be the one on record.
+        $r2 = Invoke-E2eCollector -Case $c -Files $files
+        $r2.Code | Should -Be 0
+        $r2.Output | Should -Match 'RANGE CLOSED'
+    }
+
+    It 'CASE 16 (#1770 review), a replacement tick that wrote NO start proves nothing: a start re-found later is held, as #1399 always held it' {
+        # The first cut closed this shape: it set its marker on the window close
+        # alone. A start the engine never returned was released with no evidence
+        # that its event existed anywhere.
+        $c = New-E2eCase 'case16'
+        # T: engine-replaced; the window holds no hole (the start is before it).
+        $r1 = Invoke-E2eCollector -Case $c -StateJson '{"SinceUtc":"2026-12-16T11:22:22.391Z","EngineIdentity":"engineA:29.10.3","Seen":[],"History":[]}' -Files @{
             'ps_ids.txt'          = "9ca46ed2ba4f`n"
             'startedat_probe.txt' = "9ca46ed2ba4f`n/claudish-proxy`n2026-12-16T11:00:00.000000000Z`n0`n"
             'engine_identity.txt' = "engineB:29.10.1`n"
@@ -809,37 +1014,17 @@ Describe 'the collector does not call a contradicted silence Ok (#1399, end to e
         $r1.Code | Should -Be 1
         $r1.Output | Should -Match 'ENGINE REPLACED'
         $r1.State.Last.Reason | Should -Be 'engine-replaced'
-        $r1.State.Last.EngineReplaced | Should -BeTrue
-        (ConvertTo-DockerSinceInstant -Value $r1.State.SinceUtc) | Should -Be '2026-12-16T11:22:22.391Z' -Because 'the watermark is held at the replacement'
-        (ConvertTo-DockerSinceInstant -Value $r1.State.UnrecoverableUntil) | Should -Not -BeNullOrEmpty -Because 'the replacement tick names the range as unrecoverable'
-
-        # T+1: silent window, the probe re-finds the start inside the window AND
-        # inside the named range -> the close fires, the watermark advances.
+        # T+1: a start inside the window, never written by anyone.
         $r2 = Invoke-E2eCollector -Case $c -Files @{
             'ps_ids.txt'          = "9ca46ed2ba4f`n"
             'startedat_probe.txt' = "9ca46ed2ba4f`n/claudish-proxy`n2026-12-16T11:34:41.697123456Z`n3`n"
             'engine_identity.txt' = "engineB:29.10.1`n"
         }
-        $r2.Code | Should -Be 0
-        $r2.Output | Should -Match 'RANGE CLOSED'
-        $r2.State.Last.Ok | Should -BeTrue
-        $r2.State.Last.Reason | Should -Be 'engine-replaced-range-closed'
-        $r2.State.Last.SilentCheck | Should -Be 'silent-window-but-container-restarted'
-        (ConvertTo-DockerSinceInstant -Value $r2.State.SinceUtc) | Should -Not -Be '2026-12-16T11:22:22.391Z' -Because 'the close advances the watermark past the held range'
-        $r2.State.Holes.Count | Should -Be 1 -Because 'the holes are journaled once'
-        $r2.State.UnrecoverableUntil | Should -BeNullOrEmpty -Because 'the close consumes the marker'
-
-        # T+2: the start is now before the watermark -> outside the window -> no
-        # hole -> consistent silence, the hold is broken for good.
-        $r3 = Invoke-E2eCollector -Case $c -Files @{
-            'ps_ids.txt'          = "9ca46ed2ba4f`n"
-            'startedat_probe.txt' = "9ca46ed2ba4f`n/claudish-proxy`n2026-12-16T11:34:41.697123456Z`n3`n"
-            'engine_identity.txt' = "engineB:29.10.1`n"
-        }
-        $r3.Code | Should -Be 0
-        $r3.State.Last.Ok | Should -BeTrue
-        $r3.State.Last.SilentCheck | Should -Be 'silent-window-consistent'
-        $r3.State.Last.Reason | Should -Not -Be 'engine-replaced-range-closed'
+        $r2.Code | Should -Be 1
+        $r2.Output | Should -Not -Match 'RANGE CLOSED'
+        $r2.Output | Should -Match 'HOLE container=claudish-proxy'
+        $r2.State.Last.Reason | Should -Be 'silent-window-but-container-restarted'
+        (ConvertTo-DockerSinceInstant -Value $r2.State.SinceUtc) | Should -Be '2026-12-16T11:22:22.391Z'
     }
 
     It 'the source pins the cross-check: one probe template, its gate, and the flip' {

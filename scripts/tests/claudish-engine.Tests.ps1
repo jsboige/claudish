@@ -1749,6 +1749,26 @@ Describe 'Get-DockerEventsSilentWindowVerdict / EngineIdentity (#1399: a silent 
         $h.Reason | Should -Be 'silent-window-but-container-restarted'
     }
 
+    It 'a hole found does not hide a container the probe never read (#1784 review)' {
+        # The hole branch used to answer `Uncovered = 0` by construction. One
+        # proven hole said nothing about the container that never answered, and
+        # a reader took that 0 for "the window was inspected".
+        $readings = @([PSCustomObject]@{ Id = 'bbbb'; Name = 'b'; StartedAtUtc = '2026-12-03T17:55:47.123Z'; RestartCount = '1' })
+        $h = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings $readings -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z' -ExpectedCount 2
+        $h.Ok | Should -BeFalse
+        $h.Reason | Should -Be 'silent-window-but-container-restarted'
+        $h.Uncovered | Should -Be 1
+    }
+
+    It 'a hole found on a fully read window reports 0 uncovered: the count is true, not a literal' {
+        $readings = @(
+            [PSCustomObject]@{ Id = 'aaaa'; Name = 'a'; StartedAtUtc = '2026-12-03T10:00:00.000Z'; RestartCount = '0' },
+            [PSCustomObject]@{ Id = 'bbbb'; Name = 'b'; StartedAtUtc = '2026-12-03T17:55:47.123Z'; RestartCount = '1' }
+        )
+        $h = Get-DockerEventsSilentWindowVerdict -ProbeAnswered $true -Readings $readings -SinceUtc '2026-12-03T17:42:47.958Z' -WindowEndUtc '2026-12-03T18:09:50.000Z' -ExpectedCount 2
+        $h.Uncovered | Should -Be 0
+    }
+
     It 'an engine identity change is a REPLACEMENT, and names both sides' {
         $v = Get-DockerEventsEngineIdentityVerdict -Identity 'new:29.10.1' -PreviousIdentity 'old:29.9.3'
         $v.Replaced | Should -BeTrue
@@ -1771,59 +1791,351 @@ Describe 'Get-DockerEventsSilentWindowVerdict / EngineIdentity (#1399: a silent 
         $v.Known | Should -BeTrue
         $v.Replaced | Should -BeFalse
     }
+
+    It 'UNCHANGED is proven only by an identity that was measured and equals the previous one (#1784 review)' {
+        (Get-DockerEventsEngineIdentityVerdict -Identity 'same:29.9.3' -PreviousIdentity 'same:29.9.3').Unchanged | Should -BeTrue
+        (Get-DockerEventsEngineIdentityVerdict -Identity '' -PreviousIdentity 'old:29.9.3').Unchanged | Should -BeFalse
+        (Get-DockerEventsEngineIdentityVerdict -Identity 'first:29.9.3' -PreviousIdentity '').Unchanged | Should -BeFalse
+        (Get-DockerEventsEngineIdentityVerdict -Identity 'new:29.10.1' -PreviousIdentity 'old:29.9.3').Unchanged | Should -BeFalse
+    }
+
+    It 'why Unchanged exists: `-not Replaced` is true for a mute probe AND for a first identity' {
+        # The gate the first cut used. A mute probe measures nothing; a first
+        # identity has nothing to compare with. Neither is a stable identity.
+        $mute = Get-DockerEventsEngineIdentityVerdict -Identity '' -PreviousIdentity 'old:29.9.3'
+        (-not $mute.Replaced) | Should -BeTrue
+        $mute.Unchanged | Should -BeFalse
+        $first = Get-DockerEventsEngineIdentityVerdict -Identity 'first:29.9.3' -PreviousIdentity ''
+        (-not $first.Replaced) | Should -BeTrue
+        $first.Known | Should -BeTrue -Because 'Known alone would not do either'
+        $first.Unchanged | Should -BeFalse
+    }
 }
 
-Describe 'Get-DockerEventsUnrecoverableDisposition (#1770: close the unrecoverable range instead of holding it)' {
+Describe 'Get-DockerEventsUnrecoverableDisposition (#1770 / #1784: a hole that is a start ALREADY WRITTEN releases the hold -- on the journal, not on the clock)' {
     # Measured po-2024, 2026-12-16 (#1770): after `engine-replaced`, the held
     # watermark outlives what the daemon ring can return -- rc=1 at every tick
-    # until an unrelated lifecycle event moves it. The close decision is tested
-    # here in isolation; the collector is driven end to end in
-    # claudish-docker-events.Tests.ps1 (CASE 11).
+    # until an unrelated lifecycle event moves it. In that incident the three
+    # holes were the three starts the replacement tick had written (each event
+    # logged 264 ms to 1.3 s after its StartedAt: 6 of 6 pairs, none before).
+    #
+    # The first cut (41ab9ad3) closed by TIME. The coordinator's review (#1784)
+    # refused it three times; each refusal has its pin here, and the collector
+    # is driven end to end on each in claudish-docker-events.Tests.ps1 (CASE 11
+    # to 16). The instants and ids below are the journal's own.
 
-    It 'CLOSES when every hole is inside the unrecoverable range' {
-        $h = @([PSCustomObject]@{ Id = 'aaa'; Name = 'a'; StartedAtUtc = '2026-12-16T11:34:41.697Z'; RestartCount = '0' })
-        $d = Get-DockerEventsUnrecoverableDisposition -Holes $h -UnrecoverableUntilUtc '2026-12-16T11:37:22.000Z'
-        $d.Close | Should -BeTrue
-        $d.Reason | Should -Be 'all-holes-inside-unrecoverable-range'
-    }
-
-    It 'HOLDS when there is no marker -- #1399 preserved (an engine never replaced)' {
-        $h = @([PSCustomObject]@{ Id = 'aaa'; Name = 'a'; StartedAtUtc = '2026-12-16T11:34:41.697Z'; RestartCount = '0' })
-        (Get-DockerEventsUnrecoverableDisposition -Holes $h -UnrecoverableUntilUtc '').Close | Should -BeFalse
-        (Get-DockerEventsUnrecoverableDisposition -Holes $h -UnrecoverableUntilUtc $null).Close | Should -BeFalse
-        (Get-DockerEventsUnrecoverableDisposition -Holes $h -UnrecoverableUntilUtc '').Reason | Should -Be 'no-unrecoverable-marker'
-    }
-
-    It 'HOLDS when a hole is OUTSIDE the range (mixed) -- closing all holes is the only safe case' {
-        $h = @(
-            [PSCustomObject]@{ Id = 'aaa'; Name = 'a'; StartedAtUtc = '2026-12-16T11:34:41.697Z'; RestartCount = '0' },
-            [PSCustomObject]@{ Id = 'bbb'; Name = 'b'; StartedAtUtc = '2026-12-16T11:50:00.000Z'; RestartCount = '0' }
+    BeforeAll {
+        $script:idA = 'd0858fb207c7'.PadRight(64, '0')
+        $script:idB = '7f194034b765'.PadRight(64, '0')
+        $script:rec = @(
+            [PSCustomObject]@{ Id = $script:idA; At = '2026-12-16T11:34:41.961Z' },
+            [PSCustomObject]@{ Id = $script:idB; At = '2026-12-16T11:34:41.978Z' }
         )
-        $d = Get-DockerEventsUnrecoverableDisposition -Holes $h -UnrecoverableUntilUtc '2026-12-16T11:37:22.000Z'
+        $script:held = @([PSCustomObject]@{ Id = $script:idA; Name = 'claudish-sidecar'; StartedAtUtc = '2026-12-16T11:34:41.697Z'; RestartCount = '0' })
+    }
+
+    It 'CLOSES when the hole is a start on record: same 64-character Id, event instant at or after the StartedAt' {
+        $d = Get-DockerEventsUnrecoverableDisposition -Holes $held -WrittenStarts $rec -IdentityStable $true -CoverageComplete $true
+        $d.Close | Should -BeTrue
+        $d.Reason | Should -Be 'all-starts-already-written'
+        @($d.Released).Count | Should -Be 1
+        @($d.Unexplained).Count | Should -Be 0
+    }
+
+    It 'rule O, exact: an event logged in the SAME millisecond as the StartedAt is at or after it' {
+        $same = @([PSCustomObject]@{ Id = $idA; Name = 'a'; StartedAtUtc = '2026-12-16T11:34:41.961Z'; RestartCount = '0' })
+        (Get-DockerEventsUnrecoverableDisposition -Holes $same -WrittenStarts $rec -IdentityStable $true -CoverageComplete $true).Close | Should -BeTrue
+    }
+
+    It 'rule O, no tolerance: an event logged BEFORE the StartedAt does not cover that start' {
+        $early = @([PSCustomObject]@{ Id = $idA; Name = 'a'; StartedAtUtc = '2026-12-16T11:34:41.962Z'; RestartCount = '0' })
+        $d = Get-DockerEventsUnrecoverableDisposition -Holes $early -WrittenStarts $rec -IdentityStable $true -CoverageComplete $true
         $d.Close | Should -BeFalse
-        $d.Reason | Should -Be 'hole-outside-unrecoverable-range'
+        $d.Reason | Should -Be 'start-not-written'
     }
 
-    It 'HOLDS when the single hole is after the marker (a live start the engine might still return)' {
-        $h = @([PSCustomObject]@{ Id = 'aaa'; Name = 'a'; StartedAtUtc = '2026-12-16T12:00:00.000Z'; RestartCount = '0' })
-        (Get-DockerEventsUnrecoverableDisposition -Holes $h -UnrecoverableUntilUtc '2026-12-16T11:37:22.000Z').Close | Should -BeFalse
-    }
-
-    It 'a hole EXACTLY at the marker is inside (the range closes on it)' {
-        $h = @([PSCustomObject]@{ Id = 'aaa'; Name = 'a'; StartedAtUtc = '2026-12-16T11:37:22.000Z'; RestartCount = '0' })
-        (Get-DockerEventsUnrecoverableDisposition -Holes $h -UnrecoverableUntilUtc '2026-12-16T11:37:22.000Z').Close | Should -BeTrue
-    }
-
-    It 'an unreadable marker is no marker: hold rather than risk closing a recoverable range' {
-        $h = @([PSCustomObject]@{ Id = 'aaa'; Name = 'a'; StartedAtUtc = '2026-12-16T11:34:41.697Z'; RestartCount = '0' })
-        $d = Get-DockerEventsUnrecoverableDisposition -Holes $h -UnrecoverableUntilUtc 'garbage'
+    It 'a LATER start of the same container is not covered by the record of the start before it' {
+        # The probe reads the CURRENT StartedAt: a container that restarted again
+        # after the written start shows its newest start, which nobody wrote.
+        $again = @([PSCustomObject]@{ Id = $idA; Name = 'a'; StartedAtUtc = '2026-12-16T11:50:00.000Z'; RestartCount = '1' })
+        $d = Get-DockerEventsUnrecoverableDisposition -Holes $again -WrittenStarts $rec -IdentityStable $true -CoverageComplete $true
         $d.Close | Should -BeFalse
-        $d.Reason | Should -Be 'unrecoverable-marker-unreadable'
+        $d.Reason | Should -Be 'start-not-written'
     }
 
-    It 'no holes is no decision: hold' {
-        $d = Get-DockerEventsUnrecoverableDisposition -Holes @() -UnrecoverableUntilUtc '2026-12-16T11:37:22.000Z'
+    It 'another container that started at the same instant is not covered: the Id must match, all 64 characters' {
+        $twin = 'd0858fb207c7'.PadRight(64, '1')
+        $h = @([PSCustomObject]@{ Id = $twin; Name = 'twin'; StartedAtUtc = '2026-12-16T11:34:41.697Z'; RestartCount = '0' })
+        $d = Get-DockerEventsUnrecoverableDisposition -Holes $h -WrittenStarts $rec -IdentityStable $true -CoverageComplete $true
+        $d.Close | Should -BeFalse
+        @($d.Released).Count | Should -Be 0
+        @($d.Unexplained).Count | Should -Be 1
+    }
+
+    It 'an Id differing only by case does not match (the comparison is exact)' {
+        $h = @([PSCustomObject]@{ Id = $idA.ToUpperInvariant(); Name = 'a'; StartedAtUtc = '2026-12-16T11:34:41.697Z'; RestartCount = '0' })
+        (Get-DockerEventsUnrecoverableDisposition -Holes $h -WrittenStarts $rec -IdentityStable $true -CoverageComplete $true).Close | Should -BeFalse
+    }
+
+    It 'MIXED holes hold: one start on record does not release the one that is not (#1784 review 1)' {
+        $h = $held + @([PSCustomObject]@{ Id = ('5ab3c9e1f7d2'.PadRight(64, '0')); Name = 'late-comer'; StartedAtUtc = '2026-12-16T11:35:00.000Z'; RestartCount = '0' })
+        $d = Get-DockerEventsUnrecoverableDisposition -Holes $h -WrittenStarts $rec -IdentityStable $true -CoverageComplete $true
+        $d.Close | Should -BeFalse
+        $d.Reason | Should -Be 'start-not-written'
+        @($d.Released).Count | Should -Be 1
+        @($d.Unexplained).Count | Should -Be 1
+        @($d.Unexplained)[0].Name | Should -Be 'late-comer'
+    }
+
+    It 'HOLDS with nothing on record -- #1399 preserved (an engine never replaced, or a state older than the record)' {
+        $d = Get-DockerEventsUnrecoverableDisposition -Holes $held -WrittenStarts @() -IdentityStable $true -CoverageComplete $true
+        $d.Close | Should -BeFalse
+        $d.Reason | Should -Be 'no-written-starts'
+    }
+
+    It 'an unreadable record entry is no evidence: dropped, never guessed' {
+        $bad = @(
+            [PSCustomObject]@{ Id = $idA; At = 'garbage' },
+            [PSCustomObject]@{ Id = ''; At = '2026-12-16T11:34:41.961Z' }
+        )
+        $d = Get-DockerEventsUnrecoverableDisposition -Holes $held -WrittenStarts $bad -IdentityStable $true -CoverageComplete $true
+        $d.Close | Should -BeFalse
+        $d.Reason | Should -Be 'no-written-starts'
+    }
+
+    It 'HOLDS when the identity is not proven stable, every hole written (#1784 review 3)' {
+        $d = Get-DockerEventsUnrecoverableDisposition -Holes $held -WrittenStarts $rec -IdentityStable $false -CoverageComplete $true
+        $d.Close | Should -BeFalse
+        $d.Reason | Should -Be 'identity-not-stable'
+        @($d.Released).Count | Should -Be 1 -Because 'what is written is a journal fact: computed even when it is not enough'
+    }
+
+    It 'HOLDS when the window was not fully read, every hole written (#1784 review 2)' {
+        $d = Get-DockerEventsUnrecoverableDisposition -Holes $held -WrittenStarts $rec -IdentityStable $true -CoverageComplete $false
+        $d.Close | Should -BeFalse
+        $d.Reason | Should -Be 'coverage-incomplete'
+        @($d.Released).Count | Should -Be 1
+    }
+
+    It 'no holes is no decision: hold, whatever the proofs say' {
+        $d = Get-DockerEventsUnrecoverableDisposition -Holes @() -WrittenStarts $rec -IdentityStable $true -CoverageComplete $true
         $d.Close | Should -BeFalse
         $d.Reason | Should -Be 'no-holes'
+    }
+
+    It 'the two proofs are MANDATORY: a caller cannot lift a hold by leaving one out' {
+        $p = (Get-Command Get-DockerEventsUnrecoverableDisposition).Parameters
+        foreach ($n in @('IdentityStable', 'CoverageComplete')) {
+            $attrs = @($p[$n].Attributes | Where-Object { $_ -is [System.Management.Automation.ParameterAttribute] })
+            $attrs.Count | Should -Be 1
+            $attrs[0].Mandatory | Should -BeTrue
+        }
+    }
+}
+
+Describe 'Select-DockerEventsWrittenStarts (#1770: what a tick wrote, for the ticks that follow)' {
+    BeforeAll {
+        $script:idA = 'd0858fb207c7'.PadRight(64, '0')
+        $script:idC = 'cd349a01b1d6'.PadRight(64, '0')
+    }
+
+    It 'one record per container start: the EVENT instant at the millisecond, read from timeNano in whole numbers' {
+        $events = @(
+            [PSCustomObject]@{ TimeNano = [int64]1797420881961114539; Action = 'start'; Type = 'container'; ContainerId = $idA; Name = 'claudish-sidecar'; Image = 'i'; ExitCode = '' },
+            [PSCustomObject]@{ TimeNano = [int64]1797420882988656612; Action = 'start'; Type = 'container'; ContainerId = $idC; Name = 'tts-kokoro'; Image = 'i'; ExitCode = '' }
+        )
+        $r = Select-DockerEventsWrittenStarts -Events $events
+        $r.Count | Should -Be 2
+        $r[0].Id | Should -Be $idA
+        $r[0].At | Should -Be '2026-12-16T11:34:41.961Z'
+        $r[1].Id | Should -Be $idC
+        $r[1].At | Should -Be '2026-12-16T11:34:42.988Z'
+    }
+
+    It 'whole-number arithmetic: an instant 63 ns short of the next millisecond stays in this one' {
+        # Measured pwsh 7, 2026-12-17: [math]::Floor($tn / 1000000) answers
+        # 1797420881963 for this timeNano, one millisecond late (the int64 does
+        # not fit a double). Rule O compares `At >= StartedAt` with no
+        # tolerance, so the instant on record must be the daemon's own.
+        $events = @([PSCustomObject]@{ TimeNano = [int64]1797420881962999937; Action = 'start'; Type = 'container'; ContainerId = $idA; Name = 'a'; Image = 'i'; ExitCode = '' })
+        $r = Select-DockerEventsWrittenStarts -Events $events
+        @($r)[0].At | Should -Be '2026-12-16T11:34:41.962Z'
+    }
+
+    It 'only starts: a die, a stop and an exec are not starts on record' {
+        $events = @(
+            [PSCustomObject]@{ TimeNano = [int64]1797420881961114539; Action = 'die'; Type = 'container'; ContainerId = 'a'; Name = 'a'; Image = 'i'; ExitCode = '0' },
+            [PSCustomObject]@{ TimeNano = [int64]1797420881961114539; Action = 'stop'; Type = 'container'; ContainerId = 'a'; Name = 'a'; Image = 'i'; ExitCode = '' },
+            [PSCustomObject]@{ TimeNano = [int64]1797420881961114539; Action = 'exec_start: anything'; Type = 'container'; ContainerId = 'a'; Name = 'a'; Image = 'i'; ExitCode = '' },
+            [PSCustomObject]@{ TimeNano = [int64]1797420881961114539; Action = 'start'; Type = 'container'; ContainerId = $idA; Name = 'a'; Image = 'i'; ExitCode = '' }
+        )
+        $r = Select-DockerEventsWrittenStarts -Events $events
+        @($r).Count | Should -Be 1
+        @($r)[0].Id | Should -Be $idA
+    }
+
+    It 'a start with no instant or no Id is not recorded: no evidence is no evidence' {
+        $events = @(
+            [PSCustomObject]@{ TimeNano = [int64]0; Action = 'start'; Type = 'container'; ContainerId = $idA; Name = 'a'; Image = 'i'; ExitCode = '' },
+            [PSCustomObject]@{ TimeNano = [int64]1797420881961114539; Action = 'start'; Type = 'container'; ContainerId = ''; Name = 'a'; Image = 'i'; ExitCode = '' }
+        )
+        @(Select-DockerEventsWrittenStarts -Events $events).Count | Should -Be 0
+    }
+
+    It 'no start is NO output, so @() counts 0' {
+        @(Select-DockerEventsWrittenStarts -Events @()).Count | Should -Be 0
+        @(Select-DockerEventsWrittenStarts -Events $null).Count | Should -Be 0
+    }
+}
+
+Describe 'Test-DockerEventsProbeCoverage (#1784 review 2: was every listed container actually read?)' {
+    # `docker ps -aq` prints 12-character ids and the StartedAt probe's `.Id`
+    # is the full 64 (measured po-2024, 2026-12-17): coverage is a prefix
+    # question, never a count.
+    BeforeAll {
+        $script:a12 = 'd0858fb207c7'
+        $script:e12 = '0f1e2d3c4b5a'
+        $script:a64 = $script:a12.PadRight(64, '0')
+        $script:e64 = $script:e12.PadRight(64, '0')
+    }
+
+    It 'complete when every SHORT listed id is the prefix of one reading' {
+        $r = @(
+            [PSCustomObject]@{ Id = $e64; Name = 'steady'; StartedAtUtc = '2026-12-16T11:00:00.000Z'; RestartCount = '0' },
+            [PSCustomObject]@{ Id = $a64; Name = 'claudish-sidecar'; StartedAtUtc = '2026-12-16T11:34:41.697Z'; RestartCount = '0' }
+        )
+        $c = Test-DockerEventsProbeCoverage -Ids @($a12, $e12) -Readings $r
+        $c.Complete | Should -BeTrue
+        $c.Uncovered | Should -Be 0
+    }
+
+    It 'a listed container with no reading is uncovered -- the case that released a window it had never inspected' {
+        $r = @([PSCustomObject]@{ Id = $a64; Name = 'claudish-sidecar'; StartedAtUtc = '2026-12-16T11:34:41.697Z'; RestartCount = '0' })
+        $c = Test-DockerEventsProbeCoverage -Ids @($a12, $e12) -Readings $r
+        $c.Complete | Should -BeFalse
+        $c.Uncovered | Should -Be 1
+        @($c.UncoveredIds)[0] | Should -Be $e12
+    }
+
+    It 'a COUNT would have lied: two readings for ONE listed container still leave one uncovered' {
+        $r = @(
+            [PSCustomObject]@{ Id = $a64; Name = 'claudish-sidecar'; StartedAtUtc = '2026-12-16T11:34:41.697Z'; RestartCount = '0' },
+            [PSCustomObject]@{ Id = $a64; Name = 'claudish-sidecar'; StartedAtUtc = '2026-12-16T11:34:41.697Z'; RestartCount = '0' }
+        )
+        $c = Test-DockerEventsProbeCoverage -Ids @($a12, $e12) -Readings $r
+        $c.Complete | Should -BeFalse
+        $c.Uncovered | Should -Be 1
+    }
+
+    It 'no container listed is complete: a daemon that reports none has left none unread' {
+        $c = Test-DockerEventsProbeCoverage -Ids @() -Readings @()
+        $c.Complete | Should -BeTrue
+        $c.Uncovered | Should -Be 0
+    }
+
+    It 'a reading with no readable Id covers nothing' {
+        $r = @([PSCustomObject]@{ Id = ''; Name = 'x'; StartedAtUtc = $null; RestartCount = '0' })
+        (Test-DockerEventsProbeCoverage -Ids @($a12) -Readings $r).Complete | Should -BeFalse
+    }
+
+    It 'the probe not answering at all covers nothing' {
+        $c = Test-DockerEventsProbeCoverage -Ids @($a12, $e12) -Readings $null
+        $c.Complete | Should -BeFalse
+        $c.Uncovered | Should -Be 2
+    }
+}
+
+Describe 'Select-DockerEventsKeptStarts (#1784 record: what stays on record for the ticks that follow)' {
+    # The measured incident (#1770): the replacement tick wrote this start.
+    # BeforeAll and $script:, with names of this Describe's own: a variable
+    # assigned in the BODY of a Describe is not read inside its It blocks
+    # (measured 17/12 under both interpreters: five pins below read $null
+    # fixtures, and $a64 the previous Describe's). Two of the five would have
+    # read green on the empty record a $null fixture makes.
+    BeforeAll {
+        $script:keepA = 'a' * 64
+        $script:keepB = 'b' * 64
+        $script:keepP = '0' * 63 + '1'
+        $script:keepQ = '0' * 63 + '2'
+        $script:keepR = '0' * 63 + '3'
+        $script:keepS = '0' * 63 + '4'
+        $script:keepX = '0' * 63 + '9'
+        $script:keepRecA = [PSCustomObject]@{ Id = $keepA; At = '2026-12-16T11:34:41.961Z' }
+        $script:keepRecB = [PSCustomObject]@{ Id = $keepB; At = '2026-12-16T11:34:42.988Z' }
+    }
+
+    It 'a start at-or-before the watermark is spent: it leaves the record' {
+        $k = Select-DockerEventsKeptStarts -Carried @($keepRecA) -Tick @() -WatermarkUtc '2026-12-16T11:40:00.000Z'
+        @($k.Kept).Count | Should -Be 0
+        $k.FromTick | Should -Be 0
+        # the control of the control: the same start, a watermark BEFORE it, is kept
+        $k = Select-DockerEventsKeptStarts -Carried @($keepRecA) -Tick @() -WatermarkUtc '2026-12-16T11:30:00.000Z'
+        @($k.Kept).Count | Should -Be 1
+    }
+
+    It 'at-or-before means the SAME instant too: a watermark exactly on the start has passed it' {
+        $k = Select-DockerEventsKeptStarts -Carried @($keepRecA) -Tick @() -WatermarkUtc '2026-12-16T11:34:41.961Z'
+        @($k.Kept).Count | Should -Be 0
+    }
+
+    It 'a start AHEAD of the watermark stays, carried or written by this tick, ordered by instant' {
+        # the tick wrote B before A was carried: the record is still read oldest first
+        $k = Select-DockerEventsKeptStarts -Carried @($keepRecA) -Tick @($keepRecB) -WatermarkUtc '2026-12-16T11:30:00.000Z'
+        @($k.Kept).Count | Should -Be 2
+        @($k.Kept)[0].Id | Should -Be $keepA
+        @($k.Kept)[0].At | Should -Be '2026-12-16T11:34:41.961Z'
+        @($k.Kept)[1].Id | Should -Be $keepB
+        $k.FromTick | Should -Be 1
+    }
+
+    It 'the cap keeps the NEWEST by instant, whichever tick wrote them' {
+        # ascending: P (11:31), Q (11:32), X carried (11:32:30), R (11:33), S (11:34)
+        $carried = @([PSCustomObject]@{ Id = $keepX; At = '2026-12-16T11:32:30.000Z' })
+        $tick = @(
+            [PSCustomObject]@{ Id = $keepP; At = '2026-12-16T11:31:00.000Z' },
+            [PSCustomObject]@{ Id = $keepQ; At = '2026-12-16T11:32:00.000Z' },
+            [PSCustomObject]@{ Id = $keepR; At = '2026-12-16T11:33:00.000Z' },
+            [PSCustomObject]@{ Id = $keepS; At = '2026-12-16T11:34:00.000Z' }
+        )
+        $k = Select-DockerEventsKeptStarts -Carried $carried -Tick $tick -Cap 4
+        @($k.Kept | ForEach-Object { $_.Id }) | Should -Be @($keepQ, $keepX, $keepR, $keepS)
+        $k.FromTick | Should -Be 3
+    }
+
+    It 'the count behind "STARTS ON RECORD" is the KEPT ones, never the written ones' {
+        # an Ok tick advances the watermark past part of what it wrote
+        $tick = @(
+            [PSCustomObject]@{ Id = $keepP; At = '2026-12-16T11:31:00.000Z' },
+            [PSCustomObject]@{ Id = $keepQ; At = '2026-12-16T11:39:00.000Z' }
+        )
+        $carried = @([PSCustomObject]@{ Id = $keepX; At = '2026-12-16T11:40:00.000Z' })
+        $k = Select-DockerEventsKeptStarts -Carried $carried -Tick $tick -WatermarkUtc '2026-12-16T11:38:50.000Z'
+        @($k.Kept | ForEach-Object { $_.Id }) | Should -Be @($keepQ, $keepX)
+        $k.FromTick | Should -Be 1
+    }
+
+    It 'no watermark, or one that does not parse, prunes nothing' {
+        $k = Select-DockerEventsKeptStarts -Carried @($keepRecA) -Tick @($keepRecB) -WatermarkUtc ''
+        @($k.Kept).Count | Should -Be 2
+        $k = Select-DockerEventsKeptStarts -Carried @($keepRecA) -Tick @($keepRecB) -WatermarkUtc 'not-a-date'
+        @($k.Kept).Count | Should -Be 2
+    }
+
+    It 'an instant that does not parse is kept, and ages out first; a cap of 0 is no cap' {
+        $carried = @(
+            [PSCustomObject]@{ Id = $keepB; At = 'not-a-date' },
+            $keepRecA
+        )
+        $k = Select-DockerEventsKeptStarts -Carried $carried -Tick @() -Cap 1
+        @($k.Kept).Count | Should -Be 1
+        @($k.Kept)[0].Id | Should -Be $keepA
+        $k = Select-DockerEventsKeptStarts -Carried $carried -Tick @() -Cap 0
+        @($k.Kept).Count | Should -Be 2
+    }
+
+    It 'nothing in is an empty record, not an error: the state can always carry it' {
+        $k = Select-DockerEventsKeptStarts -Carried $null -Tick $null
+        @($k.Kept).Count | Should -Be 0
+        $k.FromTick | Should -Be 0
     }
 }
