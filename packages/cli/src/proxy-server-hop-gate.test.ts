@@ -38,11 +38,11 @@ import type { ProxyServer } from "./types.js";
 
 // ---- harness -----------------------------------------------------------------
 
-// Distinct from proxy-server-routing-error.test.ts (19700+),
-// proxy-server-openai-notice.test.ts (19851/19951) and
-// native-passthrough-strip.test.ts (19871, PR #285) in case bun ever runs
-// the files concurrently.
-const PROXY_PORT = 19881;
+// #1702/#1719 — NO fixed port is claimed here. The proxy binds an ephemeral
+// port (0) and its URL is taken from the running server (`ProxyServer.port`,
+// which `createProxyServer` resolves from `server.address()`). The two
+// bases below are prefix-intercepted by the fetch stub and never bound.
+let PROXY_PORT = 0;
 const HUB_BASE = "http://127.0.0.1:19981"; // fake upstream hub (prefix-intercepted)
 const ENDPOINT_BASE = "http://127.0.0.1:19982"; // fake local custom endpoint (prefix-intercepted)
 
@@ -193,8 +193,8 @@ afterEach(async () => {
  * has not latched anything yet, only the hop list can detect the loop.
  */
 async function spinNominalRelay(): Promise<void> {
-  activeProxy = await createProxyServer(
-    PROXY_PORT,
+  const ephemeralProxy = await createProxyServer(
+    0,
     undefined,
     undefined,
     false,
@@ -202,6 +202,8 @@ async function spinNominalRelay(): Promise<void> {
     undefined,
     { quiet: true, relay: createRelayState({ upstream: HUB_BASE }) }
   );
+  activeProxy = ephemeralProxy;
+  PROXY_PORT = ephemeralProxy.port;
 }
 
 async function postMessages(hops?: string): Promise<Response> {

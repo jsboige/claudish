@@ -53,8 +53,10 @@ import type { ProxyServer } from "./types.js";
 
 // ---- harness -----------------------------------------------------------------
 
-// One allocation per file (test-support/port-allocation.test.ts).
-const PROXY_PORT = 19987;
+// #1702/#1719 — NO fixed port is claimed here. The proxy binds an ephemeral
+// port (0) and its URL is taken from the running server (`ProxyServer.port`,
+// which `createProxyServer` resolves from `server.address()`).
+let PROXY_PORT = 0;
 const DEAD_BASE = "http://127.0.0.1:39987"; // never dialed: fetch intercepted
 const WALL_BASE = "http://127.0.0.1:39988"; // never dialed: fetch intercepted
 
@@ -206,8 +208,8 @@ afterEach(async () => {
 });
 
 async function spin(failoverEnv?: Record<string, string>): Promise<void> {
-  activeProxy = await createProxyServer(
-    PROXY_PORT,
+  const ephemeralProxy = await createProxyServer(
+    0,
     undefined,
     undefined,
     false,
@@ -217,6 +219,8 @@ async function spin(failoverEnv?: Record<string, string>): Promise<void> {
       quiet: true,
     }
   );
+  activeProxy = ephemeralProxy;
+  PROXY_PORT = ephemeralProxy.port;
   resetFailoverForTests(failoverEnv);
 }
 

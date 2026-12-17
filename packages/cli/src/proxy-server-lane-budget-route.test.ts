@@ -38,9 +38,12 @@ import { createRelayState } from "./fork/server/relay.js";
 import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import type { ProxyServer } from "./types.js";
 
-// Distinct range from the other in-process route tests (19907, 19917 is
-// delegation-walk-route's, 19951…) — enforced by port-allocation.test.ts.
-const PROXY_PORT = 19927;
+// #1702/#1719 — NO fixed PROXY port is claimed here. The proxy binds an
+// ephemeral port (0); its URL is read from the running server
+// (`ProxyServer.port`, which `createProxyServer` resolves from
+// `server.address()`). UPSTREAM_PORT and HUB_PORT stay: both feed the
+// fetch stub and never bind.
+let PROXY_PORT = 0;
 const UPSTREAM_PORT = 20027;
 const UPSTREAM_BASE = `http://127.0.0.1:${UPSTREAM_PORT}`;
 const HUB_PORT = 20127;
@@ -231,7 +234,7 @@ afterEach(async () => {
 
 async function spin(map?: Record<string, string>): Promise<void> {
   activeProxy = await createProxyServer(
-    PROXY_PORT,
+    0,
     undefined,
     undefined,
     false,
@@ -239,6 +242,7 @@ async function spin(map?: Record<string, string>): Promise<void> {
     map ?? { sonnet: SONNET_NOMINAL },
     { quiet: true }
   );
+  PROXY_PORT = activeProxy!.port;
 }
 
 /**
@@ -250,7 +254,7 @@ async function spin(map?: Record<string, string>): Promise<void> {
  */
 async function spinRelay(): Promise<void> {
   activeProxy = await createProxyServer(
-    PROXY_PORT,
+    0,
     undefined,
     undefined,
     false,
@@ -258,6 +262,7 @@ async function spinRelay(): Promise<void> {
     undefined,
     { quiet: true, relay: createRelayState({ upstream: HUB_BASE }) }
   );
+  PROXY_PORT = activeProxy!.port;
 }
 
 describe("#1055 g2 — harness-lane budget + emergency stop wired through the route", () => {

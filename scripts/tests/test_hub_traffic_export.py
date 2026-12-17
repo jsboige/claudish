@@ -69,7 +69,7 @@ class ExportPins(unittest.TestCase):
         with open(path, "w", encoding="utf-8", newline="\n") as stream:
             for row in rows:
                 stream.write(json.dumps(row, separators=(",", ":")) + "\n")
-        self.store.ingest([self.root], fleet=list(fleet))
+        self.store.ingest([self.root], fleet=list(fleet) if fleet else None)
 
     def build(self):
         return export.build_payload(self.db, now=self.now)
@@ -124,7 +124,45 @@ class ExportPins(unittest.TestCase):
             self.assertEqual(payload["coverage"][name]["lines"], {"w2h": 2, "w6h": 3, "w24h": 4}[name])
             self.assertEqual([item["machine"] for item in payload["coverage"][name]["blind"]],
                              ["m-b"] if name == "w2h" else [])
+            self.assertNotIn("blind_reason", payload["coverage"][name],
+                             "a declared fleet is assessed: blind stays a list")
         self.assertGreaterEqual(len(payload["known_biases"]), 8)
+
+    def test_unattributed_and_cwd_tail_lanes_get_their_last_request_stamp(self):
+        # agg_hour stores the normalised workspace: a line with no workspace
+        # and no cwd_tail lands in the (unknown) bucket, a line with only a
+        # cwd_tail lands in its leaf.  requests keeps the raw NULLs, so a
+        # stamp read by the label verbatim stays null.  The stamp and errors
+        # must find the lane under the same normalisation as the aggregate.
+        rows = [
+            ledger_line("2026-12-06T21:30:00.000Z", 0, workspace=None, cwd_tail=None,
+                        lane="m-a:(unknown)", status="upstream_error", http=500),
+            ledger_line("2026-12-06T21:50:00.000Z", 1, workspace=None, cwd_tail=None,
+                        lane="m-a:(unknown)"),
+            ledger_line("2026-12-06T22:05:00.000Z", 2, workspace=None, cwd_tail="ws-cwd",
+                        lane="m-a:ws-cwd"),
+            ledger_line("2026-12-06T22:20:00.000Z", 3, machine=None, workspace="ws-n",
+                        cwd_tail="ws-n", lane="(none):ws-n"),
+        ]
+        self.ingest(rows)
+        payload = self.build()
+        unknown = payload["lanes"]["m-a:(unknown)"]
+        self.assertEqual(unknown["w2h"]["requests"], 2)
+        self.assertEqual(unknown["w2h"]["last_request_utc"], "2026-12-06T21:50:00.000Z")
+        self.assertEqual(unknown["w2h"]["errors"], 1)
+        self.assertEqual(payload["lanes"]["m-a:ws-cwd"]["w2h"]["last_request_utc"],
+                         "2026-12-06T22:05:00.000Z")
+        nameless = payload["lanes"]["(none):ws-n"]
+        self.assertEqual(nameless["w2h"]["last_request_utc"], "2026-12-06T22:20:00.000Z")
+
+    def test_blind_is_null_with_a_reason_when_the_store_declares_no_fleet(self):
+        self.ingest([ledger_line("2026-12-06T22:10:00.000Z", 0)], fleet=())
+        payload = self.build()
+        for name in ("w2h", "w6h", "w24h"):
+            coverage = payload["coverage"][name]
+            self.assertIsNone(coverage["fleet"])
+            self.assertIsNone(coverage["blind"], "no fleet declared: blind is not measured, never []")
+            self.assertIn("not measured", coverage["blind_reason"])
 
     def test_a_window_with_no_line_is_unknown_not_zero_lanes(self):
         self.ingest([ledger_line("2026-12-05T22:10:00.000Z", 0)])

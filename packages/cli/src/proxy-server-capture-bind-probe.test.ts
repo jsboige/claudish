@@ -30,9 +30,10 @@ import {
 } from "./handlers/shared/capture-bind-probe.js";
 import type { ProxyServer } from "./types.js";
 
-// One allocation per file; the scan in test-support/port-allocation.test.ts
-// is the authority on what is already claimed.
-const PROXY_PORT = 20151;
+// #1702/#1719 — NO fixed port is claimed here. The proxy binds an ephemeral
+// port (0) and its URL is read from the running server (`ProxyServer.port`,
+// which `createProxyServer` resolves from `server.address()`).
+let PROXY_PORT = 0;
 
 const KEYS = ["CLAUDISH_CAPTURE_DIR", CAPTURE_PROBE_TTL_ENV] as const;
 const saved: Record<string, string | undefined> = {};
@@ -75,9 +76,10 @@ describe("#291 /health carries captureBindWrite", () => {
     const dir = mkdtempSync(join(tmpdir(), "route-291-"));
     scratch.push(dir);
     process.env.CLAUDISH_CAPTURE_DIR = dir;
-    activeProxy = await createProxyServer(PROXY_PORT, undefined, undefined, false, undefined, undefined, {
+    activeProxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
       quiet: true,
     });
+    PROXY_PORT = activeProxy!.port;
     const first = await health();
     expect(first.captureBindWrite).toBe("unknown:probing");
     await captureBindProbeSettleForTests();
@@ -94,9 +96,10 @@ describe("#291 /health carries captureBindWrite", () => {
     writeFileSync(blocker, "not a dir");
     scratch.push(blocker);
     process.env.CLAUDISH_CAPTURE_DIR = blocker;
-    activeProxy = await createProxyServer(PROXY_PORT, undefined, undefined, false, undefined, undefined, {
+    activeProxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
       quiet: true,
     });
+    PROXY_PORT = activeProxy!.port;
     const first = await health();
     expect(first.captureBindWrite).toBe("unknown:probing");
     await captureBindProbeSettleForTests();
@@ -122,9 +125,10 @@ describe("#1140 /health carries the running build version", () => {
     const dir = mkdtempSync(join(tmpdir(), "route-1140-"));
     scratch.push(dir);
     process.env.CLAUDISH_CAPTURE_DIR = dir;
-    activeProxy = await createProxyServer(PROXY_PORT, undefined, undefined, false, undefined, undefined, {
+    activeProxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
       quiet: true,
     });
+    PROXY_PORT = activeProxy!.port;
     const h = await health();
     expect(h.version).toBe(VERSION);
     // #1140 r2 — VERSION cannot name a build on this fork (no release bumps),
