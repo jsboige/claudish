@@ -2327,7 +2327,13 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
             (Test-Path -LiteralPath (Join-Path $script:FeHome 'failover-events.log')) | Should -Be $false
         }
 
-        It '#1454 STALE HALF: the tail path returns a line of the slice that the --since window lacks => stale, exit 1, watermark held — the detection stays armed' {
+        It '#1454 STALE HALF, #1785: a rung that reaches --until WITHOUT spanning the window no longer ends the ladder — it goes on to its edge, finds no spanning read, and the tick still ends stale, exit 1, watermark held' {
+            # #1785: the rung that read 1 line of the slice (1 line, both
+            # reaches named) reached --until with its oldest line INSIDE the
+            # window (-61 is after --since -90): it does not span it, so it
+            # proves nothing (#1701's guard, given to the stale half). The
+            # ladder reads all three rungs, then the whole log; no read spans
+            # the window, so the stale evidence stands, both reaches named.
             $inv = [System.Globalization.CultureInfo]::InvariantCulture
             $t0 = (Get-Date).ToUniversalTime()
             $now = Initialize-FeBacklogFixture -BacklogMinutes 90 -SliceLines @((Get-FeStamp ($t0.AddMinutes(-70))) + ' [Failover] ARMED bucket glm-coding (sonnet nominal) ttl=10min')
@@ -2339,15 +2345,22 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
             $out = Read-FeShared $run.Out
             $out | Should -Match 'NOT MEASURED'
             $out | Should -Match 'coherence=stale'
-            $out | Should -Match 'step docker-logs-tail-slice t=\d+\.\ds timeout=\d+s depth=100'
-            ([regex]::Matches($out, 'step docker-logs-tail-slice ')).Count | Should -Be 1
+            $out | Should -Match 'step docker-logs-tail-slice t=\d+\.\ds timeout=\d+s depth=100(?!\d)'
+            $out | Should -Match 'step docker-logs-tail-slice t=\d+\.\ds timeout=\d+s depth=10000(?!\d)'
+            $out | Should -Match 'step docker-logs-tail-slice t=\d+\.\ds timeout=\d+s depth=100000000(?!\d)'
+            ([regex]::Matches($out, 'step docker-logs-tail-slice ')).Count | Should -Be 3
+            $out | Should -Match 'step docker-logs-tail-depth t=\d+\.\ds timeout=\d+s depth=0 \(whole retained log\)'
 
             $st = Read-FeState
             $st.WatermarkReason | Should -Be 'held-since-served-stale-segment'
             (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant ($now.AddMinutes(-90).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)))
             $st.Last.Coherence | Should -Be 'stale'
             $st.Last.CoherenceReason | Should -Match 'tail path holds 1 line'
-            $st.Last.TailDepth | Should -Be 100
+            $st.Last.CoherenceReason | Should -Match 'the time filter stopped at \(no line in the window\), the tail path reaches back to'
+            # the deepest rung that read the stale evidence names the record
+            $st.Last.TailDepth | Should -Be 100000000
+            $st.Last.Door2Depth | Should -Be 100000000
+            $st.Last.Door2StartUtc | Should -Be (Get-FeStamp ($now.AddMinutes(-61)))
             # the line the tail path saw is NOT written off a window nobody
             # certified — the tick is held, the next one re-reads
             (Test-Path -LiteralPath (Join-Path $script:FeHome 'failover-events.log')) | Should -Be $false
@@ -4678,6 +4691,159 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
             $st.Last.FitStop | Should -Be 'not-run'
             $st.TailFitDepth | Should -Be 6202
             $st.TailCeiling | Should -Be 6203
+            (Test-Path -LiteralPath (Join-Path $script:FeHome 'failover-events.log')) | Should -Be $false
+        }
+
+        # ---- #1785: the STALE half of the empty-window ladder -----------------
+        # Measured po-2024, 17/12: from 09:30:03Z on, door 1 (the time filter)
+        # answered NOTHING for the window; the tail path's rung 10000 reached
+        # --until with its oldest line INSIDE the window (it does not span it)
+        # and its slice read held lines of the window. The ladder stopped on
+        # that rung's `stale` verdict (Test-DockerLogsEmptySlice), $lastAnswer
+        # was never recorded and the #1763 band search never opened: 29 of 97
+        # ticks were held stale, the longest run 4 h 45 min. At 14:15:01Z the
+        # same window closed by a fitted rung at depth 34411. #1785 gives the
+        # stale half the quiet half's #1701 guard: a rung that covers the
+        # window without spanning it proves nothing, so the ladder goes on; a
+        # spanning read closes the window on its lines (as the fitted read
+        # did), and when NO read spans, the stale evidence stands (both
+        # reaches named, the tick held, exit 1).
+
+        It '#1785 THE 09:30:03Z SHAPE: a stale rung that does not span is recorded and the ladder goes on to its silent edge; the #1763 band search then finds the spanning depth and closes the window on its lines' {
+            $w = Initialize-FeHoleFitFixture -SpanDepth 30000 -Ceiling 40000 -ReachDepth 10000
+            $now = $w.Now
+            # ladder rung 100: a line after the window (does not reach --until).
+            # ladder rung 10000: its slice read holds lines of the window door 1
+            # lacks, and its depth probe starts INSIDE the window (-58 > --since
+            # -60): the stale verdict, converted to "keep looking".
+            Write-FeShimLines 'fit_inner_probe_out.txt' @((Get-FeStamp ($now.AddMinutes(-58))) + ' [Request] pid=1 reqN=6 model=x')
+            Write-FeShimLines 'fit_inner_out.txt' @(
+                ((Get-FeStamp ($now.AddMinutes(-58))) + ' [Request] pid=1 reqN=6 model=x'),
+                ((Get-FeStamp ($now.AddMinutes(-57))) + ' [Failover] ARMED bucket 1785-a (sonnet nominal) ttl=10min')
+            )
+            # the band that spans the window: probe line before --since, slice
+            # read = every line of the window
+            Write-FeShimLines 'fit_span_out.txt' @((Get-FeStamp ($now.AddMinutes(-61))) + ' [Request] pid=1 reqN=1 model=x')
+            Write-FeShimLines 'fit_full_out.txt' @(
+                ((Get-FeStamp ($now.AddMinutes(-58))) + ' [Request] pid=1 reqN=6 model=x'),
+                ((Get-FeStamp ($now.AddMinutes(-57))) + ' [Failover] ARMED bucket 1785-a (sonnet nominal) ttl=10min'),
+                ((Get-FeStamp ($now.AddMinutes(-56))) + ' [Request] pid=1 reqN=7 model=x')
+            )
+            $run = Start-FeCollector -Tag '1785-0930-shape'
+            $run.Process.WaitForExit(90000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            $out | Should -Not -Match 'NOT MEASURED'
+            $out | Should -Match ' coherence=coherent '
+            # the ladder did not stop at the stale rung: it read its rung and
+            # went on to its silent edge (100000000), and the band search ran
+            $depths = Get-FeTailDepths (Read-FeShared (Join-Path $script:FeShimDir 'fit_argv.txt'))
+            ($depths[0..2] -join ',') | Should -Be '100,10000,100000000'
+            @($depths | Where-Object { $_ -eq 10000 }).Count | Should -Be 1
+            $out | Should -Match 'step docker-logs-tail-fit-result t=\S+s served=34411 deepest-answering=34411 ceiling=40514 probes=14 stop=none(?!\w)'
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $true
+            $st.Last.Coherence | Should -Be 'coherent'
+            $st.Last.CoherenceReason | Should -Match '^closed by the fitted tail read: the newest-K set reaches back to \S+, at-or-before --since'
+            $st.Last.Closure | Should -Be 'closed-by-tail-span-read'
+            $st.Last.WatermarkReason | Should -Be 'window-start'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $w.UntilText)
+            $st.Last.SpanDepth | Should -Be 34411
+            $st.Last.TailDepth | Should -Be 34411
+            $st.Last.Door2Depth | Should -Be 34411
+            $st.Last.Door2StartUtc | Should -Be (Get-FeStamp ($now.AddMinutes(-61)))
+            $st.Last.TailCeiling | Should -Be 40514
+            $st.Last.FitDepth | Should -Be 34411
+            $st.Last.FitProbes | Should -Be 14
+            $st.Last.FitStop | Should -Be ''
+            $st.Last.Door1Lines | Should -Be 0
+            $st.Last.LinesSeen | Should -Be 3
+            $st.Last.FailoverLines | Should -Be 1
+            $st.Last.Dropped | Should -Be 2
+            $st.Last.Written | Should -Be 1
+            $logLines = @((Read-FeShared (Join-Path $script:FeHome 'failover-events.log')) -split "`r?`n" | Where-Object { $_ })
+            $logLines.Count | Should -Be 1
+            $logLines[0] | Should -Match '\[Failover\] ARMED bucket 1785-a'
+        }
+
+        It '#1785 SPANNING SHAPE: a stale rung whose newest-K set SPANS the window and whose slice read holds lines of the window closes the window on that read (closed-by-tail-span-read), its lines counted, watermark advanced' {
+            # Same window kind as #1454 STALE HALF, but the rung spans: its
+            # oldest line (-95) is at-or-before --since (-90). Its slice read
+            # holds the 2 lines of the window that door 1 lacks: door 2 read
+            # the whole window, so the read IS the window.
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $t0 = (Get-Date).ToUniversalTime()
+            $now = Initialize-FeBacklogFixture -BacklogMinutes 90 -SliceLines @(
+                ((Get-FeStamp ($t0.AddMinutes(-70))) + ' [Failover] ARMED bucket glm-coding (sonnet nominal) ttl=10min'),
+                ((Get-FeStamp ($t0.AddMinutes(-69))) + ' [Request] pid=1 reqN=8 model=x')
+            )
+            Write-FeShimLines 'depth_out.txt' @((Get-FeStamp ($now.AddMinutes(-95))) + ' [Request] pid=1 reqN=7 model=x')
+
+            $run = Start-FeCollector -Tag '1785-span'
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            $out | Should -Not -Match 'NOT MEASURED'
+            $out | Should -Match ' coherence=coherent '
+            ([regex]::Matches($out, 'step docker-logs-tail-slice ')).Count | Should -Be 1
+            $out | Should -Not -Match 'step docker-logs-tail-depth t=\S+ timeout=\S+s depth=0 '
+            $out | Should -Match 'step parse t=\S+s lines=2 coherence=coherent'
+
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $true
+            $st.Last.Coherence | Should -Be 'coherent'
+            $st.Last.CoherenceReason | Should -Match '^closed by the fitted tail read: the newest-K set reaches back to \S+, at-or-before --since'
+            $st.Last.Closure | Should -Be 'closed-by-tail-span-read'
+            $st.Last.WatermarkReason | Should -Be 'window-start'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant ($now.AddMinutes(-60).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)))
+            $st.Last.TailDepth | Should -Be 100
+            $st.Last.SpanDepth | Should -Be 100
+            $st.Last.Door2Depth | Should -Be 100
+            $st.Last.Door2StartUtc | Should -Be (Get-FeStamp ($now.AddMinutes(-95)))
+            $st.Last.Door1Lines | Should -Be 0
+            $st.Last.LinesSeen | Should -Be 2
+            $st.Last.FailoverLines | Should -Be 1
+            $st.Last.Dropped | Should -Be 1
+            $st.Last.Written | Should -Be 1
+            $logLines = @((Read-FeShared (Join-Path $script:FeHome 'failover-events.log')) -split "`r?`n" | Where-Object { $_ })
+            $logLines.Count | Should -Be 1
+            $logLines[0] | Should -Match '\[Failover\] ARMED bucket glm-coding'
+        }
+
+        It '#1785 NO SPANNING READ: the band search runs to its cap and concludes, the whole-log probe finds nothing spanning — the stale evidence of the rung that read the window is restored, both reaches named, exit 1, watermark held' {
+            # Every answering depth starts INSIDE the window (the window lies
+            # deeper than the tail path reaches): the ladder's stale rung is
+            # recorded, the search runs 14 probes and fits nothing, the whole
+            # retained log answers nothing. The tick must still end STALE on
+            # the rung's evidence - never untested, never a closure.
+            $w = Initialize-FeHoleFitFixture -Ceiling 40000 -ReachDepth 10000
+            $now = $w.Now
+            Write-FeShimLines 'fit_inner_probe_out.txt' @((Get-FeStamp ($now.AddMinutes(-58))) + ' [Request] pid=1 reqN=6 model=x')
+            Write-FeShimLines 'fit_inner_out.txt' @(
+                ((Get-FeStamp ($now.AddMinutes(-58))) + ' [Request] pid=1 reqN=6 model=x'),
+                ((Get-FeStamp ($now.AddMinutes(-57))) + ' [Failover] ARMED bucket 1785-b (sonnet nominal) ttl=10min')
+            )
+            $run = Start-FeCollector -Tag '1785-no-span'
+            $run.Process.WaitForExit(90000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 1
+            $out = Read-FeShared $run.Out
+            $out | Should -Match 'NOT MEASURED'
+            $out | Should -Match 'coherence=stale'
+            $out | Should -Match 'step docker-logs-tail-fit-result t=\S+s served=0 deepest-answering=34411 ceiling=40514 probes=14 stop=none(?!\w)'
+            $out | Should -Match 'step docker-logs-tail-depth t=\S+ timeout=\S+s depth=0 \(whole retained log\)'
+
+            $st = Read-FeState
+            $st.WatermarkReason | Should -Be 'held-since-served-stale-segment'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $w.SinceText)
+            $st.Last.Ok | Should -Be $false
+            $st.Last.Coherence | Should -Be 'stale'
+            $st.Last.CoherenceReason | Should -Match 'tail path holds 2 line\(s\)'
+            $st.Last.CoherenceReason | Should -Match 'the time filter stopped at \(no line in the window\), the tail path reaches back to'
+            $st.Last.TailDepth | Should -Be 10000
+            $st.Last.Door2Depth | Should -Be 10000
+            $st.Last.Door2StartUtc | Should -Be (Get-FeStamp ($now.AddMinutes(-58)))
+            $st.Last.FitProbes | Should -Be 14
+            $st.Last.FitStop | Should -Be ''
             (Test-Path -LiteralPath (Join-Path $script:FeHome 'failover-events.log')) | Should -Be $false
         }
 
