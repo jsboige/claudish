@@ -45,9 +45,10 @@ import { resetOverflowCapsForTests } from "./handlers/shared/context-overflow.js
 import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import type { ProxyServer } from "./types.js";
 
-// Distinct range from the other in-process route tests (20115 used by the
-// step-skip suite; 19700+ and 198xx by the older ones).
-const PROXY_PORT = 20125;
+// #1702/#1719 — NO fixed port is claimed here. The proxy binds an ephemeral
+// port (0) and its URL is read from the running server (`ProxyServer.port`,
+// which `createProxyServer` resolves from `server.address()`).
+let PROXY_PORT = 0;
 const UPSTREAM_PORT = 20225;
 const UPSTREAM_BASE = `http://127.0.0.1:${UPSTREAM_PORT}`;
 
@@ -261,7 +262,7 @@ afterEach(async () => {
 
 async function spin(): Promise<void> {
   activeProxy = await createProxyServer(
-    PROXY_PORT,
+    0,
     undefined,
     undefined,
     false,
@@ -269,6 +270,7 @@ async function spin(): Promise<void> {
     { sonnet: SONNET_NOMINAL },
     { quiet: true }
   );
+  PROXY_PORT = activeProxy!.port;
 }
 
 /** Drive one session onto step 1: a healthy turn pins it at 0, then the SAME
