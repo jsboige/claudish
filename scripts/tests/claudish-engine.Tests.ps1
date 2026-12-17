@@ -1772,3 +1772,58 @@ Describe 'Get-DockerEventsSilentWindowVerdict / EngineIdentity (#1399: a silent 
         $v.Replaced | Should -BeFalse
     }
 }
+
+Describe 'Get-DockerEventsUnrecoverableDisposition (#1770: close the unrecoverable range instead of holding it)' {
+    # Measured po-2024, 2026-12-16 (#1770): after `engine-replaced`, the held
+    # watermark outlives what the daemon ring can return -- rc=1 at every tick
+    # until an unrelated lifecycle event moves it. The close decision is tested
+    # here in isolation; the collector is driven end to end in
+    # claudish-docker-events.Tests.ps1 (CASE 11).
+
+    It 'CLOSES when every hole is inside the unrecoverable range' {
+        $h = @([PSCustomObject]@{ Id = 'aaa'; Name = 'a'; StartedAtUtc = '2026-12-16T11:34:41.697Z'; RestartCount = '0' })
+        $d = Get-DockerEventsUnrecoverableDisposition -Holes $h -UnrecoverableUntilUtc '2026-12-16T11:37:22.000Z'
+        $d.Close | Should -BeTrue
+        $d.Reason | Should -Be 'all-holes-inside-unrecoverable-range'
+    }
+
+    It 'HOLDS when there is no marker -- #1399 preserved (an engine never replaced)' {
+        $h = @([PSCustomObject]@{ Id = 'aaa'; Name = 'a'; StartedAtUtc = '2026-12-16T11:34:41.697Z'; RestartCount = '0' })
+        (Get-DockerEventsUnrecoverableDisposition -Holes $h -UnrecoverableUntilUtc '').Close | Should -BeFalse
+        (Get-DockerEventsUnrecoverableDisposition -Holes $h -UnrecoverableUntilUtc $null).Close | Should -BeFalse
+        (Get-DockerEventsUnrecoverableDisposition -Holes $h -UnrecoverableUntilUtc '').Reason | Should -Be 'no-unrecoverable-marker'
+    }
+
+    It 'HOLDS when a hole is OUTSIDE the range (mixed) -- closing all holes is the only safe case' {
+        $h = @(
+            [PSCustomObject]@{ Id = 'aaa'; Name = 'a'; StartedAtUtc = '2026-12-16T11:34:41.697Z'; RestartCount = '0' },
+            [PSCustomObject]@{ Id = 'bbb'; Name = 'b'; StartedAtUtc = '2026-12-16T11:50:00.000Z'; RestartCount = '0' }
+        )
+        $d = Get-DockerEventsUnrecoverableDisposition -Holes $h -UnrecoverableUntilUtc '2026-12-16T11:37:22.000Z'
+        $d.Close | Should -BeFalse
+        $d.Reason | Should -Be 'hole-outside-unrecoverable-range'
+    }
+
+    It 'HOLDS when the single hole is after the marker (a live start the engine might still return)' {
+        $h = @([PSCustomObject]@{ Id = 'aaa'; Name = 'a'; StartedAtUtc = '2026-12-16T12:00:00.000Z'; RestartCount = '0' })
+        (Get-DockerEventsUnrecoverableDisposition -Holes $h -UnrecoverableUntilUtc '2026-12-16T11:37:22.000Z').Close | Should -BeFalse
+    }
+
+    It 'a hole EXACTLY at the marker is inside (the range closes on it)' {
+        $h = @([PSCustomObject]@{ Id = 'aaa'; Name = 'a'; StartedAtUtc = '2026-12-16T11:37:22.000Z'; RestartCount = '0' })
+        (Get-DockerEventsUnrecoverableDisposition -Holes $h -UnrecoverableUntilUtc '2026-12-16T11:37:22.000Z').Close | Should -BeTrue
+    }
+
+    It 'an unreadable marker is no marker: hold rather than risk closing a recoverable range' {
+        $h = @([PSCustomObject]@{ Id = 'aaa'; Name = 'a'; StartedAtUtc = '2026-12-16T11:34:41.697Z'; RestartCount = '0' })
+        $d = Get-DockerEventsUnrecoverableDisposition -Holes $h -UnrecoverableUntilUtc 'garbage'
+        $d.Close | Should -BeFalse
+        $d.Reason | Should -Be 'unrecoverable-marker-unreadable'
+    }
+
+    It 'no holes is no decision: hold' {
+        $d = Get-DockerEventsUnrecoverableDisposition -Holes @() -UnrecoverableUntilUtc '2026-12-16T11:37:22.000Z'
+        $d.Close | Should -BeFalse
+        $d.Reason | Should -Be 'no-holes'
+    }
+}

@@ -2487,6 +2487,80 @@ function Get-DockerEventsEngineIdentityVerdict {
     return [PSCustomObject]@{ Known = $true; Replaced = $false; Reason = 'engine identity unchanged' }
 }
 
+function Get-DockerEventsUnrecoverableDisposition {
+    <#
+    .SYNOPSIS
+        Decide whether a silent window's holes fall inside the range the
+        engine-replaced tick named as unrecoverable. PURE.
+    .DESCRIPTION
+        #1770 (measured po-2024, 2026-12-16): after `engine-replaced`, the held
+        watermark outlives what the daemon ring can still return. Every following
+        tick re-finds the same starts, the silent-window cross-check contradicts
+        the silence, and rc=1 runs until an unrelated lifecycle event moves the
+        watermark -- the alarm ends on unrelated activity, not on a decision.
+
+        The range the engine-replaced tick named IS unrecoverable: re-reading can
+        only return nothing. So the tick that re-finds those starts INSIDE the
+        named range decides it closed -- Ok stays true, the reason names the
+        closure, the holes are journaled once, the watermark advances. A hole
+        OUTSIDE the named range is a start the live engine might still return on
+        a later tick (#1399), so the disposition is hold; closing is only safe
+        when EVERY hole is inside.
+
+        This is the decision, isolated so a pin can test it without docker. The
+        caller (docker-events-collect.ps1) reads the marker from the state and
+        calls this; the marker is the window close of the engine-replaced tick.
+
+        An ABSENT marker (an engine that was never replaced, or a state from
+        before the marker existed) means hold, always -- #1399's case is
+        preserved by construction.
+    #>
+    param(
+        $Holes = @(),
+        [string]$UnrecoverableUntilUtc
+    )
+
+    # No marker: the engine was never replaced (or the state predates the
+    # marker). #1399 -- hold. This is also the back-compat path: a state written
+    # before the marker existed carries no UnrecoverableUntil and behaves exactly
+    # as it did.
+    if ([string]::IsNullOrWhiteSpace($UnrecoverableUntilUtc)) {
+        return [PSCustomObject]@{ Close = $false; Reason = 'no-unrecoverable-marker' }
+    }
+
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $styles = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
+    $marker = $null
+    try { $marker = [datetime]::Parse($UnrecoverableUntilUtc, $inv, $styles) } catch { $marker = $null }
+    if ($null -eq $marker) {
+        # A marker that cannot be read is no marker: hold rather than risk closing
+        # a range that might still be recoverable.
+        return [PSCustomObject]@{ Close = $false; Reason = 'unrecoverable-marker-unreadable' }
+    }
+
+    $holes = @($Holes | Where-Object { $null -ne $_ })
+    if ($holes.Count -eq 0) {
+        # Nothing to close: the silent window found no holes. There is no range
+        # decision to make, so the disposition is hold.
+        return [PSCustomObject]@{ Close = $false; Reason = 'no-holes' }
+    }
+
+    $outside = 0
+    foreach ($h in $holes) {
+        $sTxt = [string]$h.StartedAtUtc
+        if ([string]::IsNullOrWhiteSpace($sTxt)) { $outside++; continue }
+        $s = $null
+        try { $s = [datetime]::Parse($sTxt, $inv, $styles) } catch { $outside++; continue }
+        if ($s -gt $marker) { $outside++ }
+    }
+
+    if ($outside -gt 0) {
+        return [PSCustomObject]@{ Close = $false; Reason = 'hole-outside-unrecoverable-range' }
+    }
+
+    return [PSCustomObject]@{ Close = $true; Reason = 'all-holes-inside-unrecoverable-range' }
+}
+
 function Get-DockerEventGroupVerdict {
     <#
     .SYNOPSIS
@@ -6031,6 +6105,7 @@ Export-ModuleMember -Function @(
     'ConvertFrom-DockerStartedAtProbe'
     'Get-DockerEventsSilentWindowVerdict'
     'Get-DockerEventsEngineIdentityVerdict'
+    'Get-DockerEventsUnrecoverableDisposition'
 
     'ConvertFrom-DockerLogLine'
     'Select-FailoverLines'

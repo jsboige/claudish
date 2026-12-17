@@ -202,6 +202,17 @@ function Invoke-RotationIfNeeded {
 $tickStart = (Get-Date).ToUniversalTime()
 $state = Read-CollectorState
 
+# #1770 -- the unrecoverable-range marker, if the state carries one. It is the
+# window close of the tick that saw the engine REPLACED. Read once and normalized
+# (the state may hold a [datetime] from the JSON round-trip), so the close logic
+# below compares like with like. Absent or unreadable -> $null -> the close logic
+# stays inactive and #1399's hold is the only verdict (a state from before the
+# marker existed behaves exactly as it did).
+$unrecoverableMarker = $null
+if ($null -ne $state) {
+    try { $unrecoverableMarker = ConvertTo-DockerSinceInstant -Value $state.UnrecoverableUntil } catch { $unrecoverableMarker = $null }
+}
+
 $sinceUtc = ''
 $sinceSource = 'lookback'
 if ($null -ne $state) {
@@ -328,9 +339,36 @@ if ($parsed.Count -eq 0 -and $res.Ok) {
     $newHoles = @($silentCheck.Holes)
 }
 
+# #1770 -- close the unrecoverable range instead of holding it forever. After
+# `engine-replaced`, the held watermark outlives what the daemon ring can still
+# return: every following tick re-finds the same starts, the cross-check
+# contradicts the silence, and rc=1 runs until an unrelated lifecycle event moves
+# the watermark. The range the engine-replaced tick named IS unrecoverable --
+# re-reading can only return nothing -- so the tick that re-finds those starts
+# inside the named range DECIDES it closed: Ok stays true, the reason names the
+# closure, the holes are journaled once (the ring dedupes), and the watermark
+# advances. A hole OUTSIDE the named range is a start the live engine might still
+# return (#1399), so the disposition is hold -- closing all holes is the only safe
+# case. A tick that is ITSELF a replacement does not close (the new marker is
+# re-set; the close is a decision for a later, stable tick). No marker means hold.
+$closedRange = $false
+$newUnrecoverableUntil = ''
+if ($null -ne $silentCheck -and -not $silentCheck.Ok -and -not [string]::IsNullOrWhiteSpace($unrecoverableMarker) -and -not $identityCheck.Replaced) {
+    $disposition = Get-DockerEventsUnrecoverableDisposition -Holes @($silentCheck.Holes) -UnrecoverableUntilUtc $unrecoverableMarker
+    if ($disposition.Close) {
+        $res.Ok = $true
+        $res.Reason = 'engine-replaced-range-closed'
+        $closedRange = $true
+    }
+}
+
 if ($identityCheck.Replaced) {
     # Nothing to recover, but the gap must be visible: a `--since` into the
-    # replaced daemon's history will never return it.
+    # replaced daemon's history will never return it. The marker names the range
+    # as unrecoverable: everything up to THIS window's close belongs to the
+    # replaced engine's history. A later stable tick that re-finds the same starts
+    # inside the named range closes it (the logic above).
+    $newUnrecoverableUntil = $killInstant
     if ($res.Ok) {
         $res.Ok = $false
         $res.Reason = 'engine-replaced'
@@ -453,12 +491,29 @@ foreach ($h in @($newHoles)) {
 }
 if ($HolesCap -gt 0 -and $allHoles.Count -gt $HolesCap) { $allHoles = @($allHoles | Select-Object -Last $HolesCap) }
 $newState | Add-Member NoteProperty Holes @($allHoles) -Force
+# #1770 -- the unrecoverable-range marker. Set at the engine-replaced tick (this
+# window's close), consumed (left absent) by the close, carried forward otherwise
+# (harmless: once the watermark passes it, no hole can fall inside it again). A
+# state with no marker keeps #1399's hold as the only verdict.
+if (-not [string]::IsNullOrWhiteSpace($newUnrecoverableUntil)) {
+    $newState | Add-Member NoteProperty UnrecoverableUntil $newUnrecoverableUntil -Force
+} elseif (-not $closedRange -and -not [string]::IsNullOrWhiteSpace($unrecoverableMarker)) {
+    $newState | Add-Member NoteProperty UnrecoverableUntil $unrecoverableMarker -Force
+}
 Write-CollectorState -State $newState
 
 Invoke-RotationIfNeeded
 
-foreach ($h in @($addedHoles)) {
-    Write-Output ("[docker-events] HOLE container={0} id={1} startedAt={2} restartCount={3} -- the event stream returned nothing for a window that contains this start; watermark held, the next tick re-reads it (#1399)" -f $h.Name, $h.Id, $h.StartedAtUtc, $h.RestartCount)
+if ($closedRange) {
+    # #1770 -- the range is closed: name it and the holes that were inside it
+    # (journaled once in the Holes ring). The watermark is NOT held here, so the
+    # per-hole "watermark held" line below would be a lie; this line replaces it.
+    Write-Output ("[docker-events] RANGE CLOSED engine-replaced -- {0} hole(s) inside the unrecoverable range named at {1}; journaled once, watermark advanced, the hold is broken (#1770)" -f @($silentCheck.Holes).Count, $unrecoverableMarker)
+}
+else {
+    foreach ($h in @($addedHoles)) {
+        Write-Output ("[docker-events] HOLE container={0} id={1} startedAt={2} restartCount={3} -- the event stream returned nothing for a window that contains this start; watermark held, the next tick re-reads it (#1399)" -f $h.Name, $h.Id, $h.StartedAtUtc, $h.RestartCount)
+    }
 }
 if ($null -ne $silentCheck -and [int]$silentCheck.Uncovered -gt 0) {
     Write-Output ("[docker-events] PROBE INCOMPLETE {0} container(s) answered no complete StartedAt block for this window -- those containers are NOT covered by the silent-window check; watermark held (#1424 review)" -f [int]$silentCheck.Uncovered)

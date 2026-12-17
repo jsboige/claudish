@@ -790,6 +790,58 @@ Describe 'the collector does not call a contradicted silence Ok (#1399, end to e
         $second.State.Last.EngineReplaced | Should -BeFalse
     }
 
+    It 'CASE 11 (#1770), the close: engine-replaced sets the marker, the next silent tick with holes inside the range CLOSES and advances, the tick after is quiet' {
+        # Measured po-2024, 2026-12-16: after `engine-replaced` the held watermark
+        # outlives what the daemon ring can return -- rc=1 at every tick until an
+        # unrelated lifecycle event. This drives the real collector through the
+        # three ticks of the fix. (The real T had parsed.Count=3 -- the new daemon
+        # returned the starts -- but the close decision does not depend on that;
+        # here T is silent with no hole in its window, which is the shape that
+        # leaves the marker set and the watermark held.)
+        $c = New-E2eCase 'case11'
+        # T: engine-replaced, window holds no hole (the probe's start is before the
+        # window), so the silent check is consistent and the replacement is named.
+        $r1 = Invoke-E2eCollector -Case $c -StateJson '{"SinceUtc":"2026-12-16T11:22:22.391Z","EngineIdentity":"engineA:29.9.3","Seen":[],"History":[]}' -Files @{
+            'ps_ids.txt'          = "9ca46ed2ba4f`n"
+            'startedat_probe.txt' = "9ca46ed2ba4f`n/claudish-proxy`n2026-12-16T11:00:00.000000000Z`n0`n"
+            'engine_identity.txt' = "engineB:29.10.1`n"
+        }
+        $r1.Code | Should -Be 1
+        $r1.Output | Should -Match 'ENGINE REPLACED'
+        $r1.State.Last.Reason | Should -Be 'engine-replaced'
+        $r1.State.Last.EngineReplaced | Should -BeTrue
+        (ConvertTo-DockerSinceInstant -Value $r1.State.SinceUtc) | Should -Be '2026-12-16T11:22:22.391Z' -Because 'the watermark is held at the replacement'
+        (ConvertTo-DockerSinceInstant -Value $r1.State.UnrecoverableUntil) | Should -Not -BeNullOrEmpty -Because 'the replacement tick names the range as unrecoverable'
+
+        # T+1: silent window, the probe re-finds the start inside the window AND
+        # inside the named range -> the close fires, the watermark advances.
+        $r2 = Invoke-E2eCollector -Case $c -Files @{
+            'ps_ids.txt'          = "9ca46ed2ba4f`n"
+            'startedat_probe.txt' = "9ca46ed2ba4f`n/claudish-proxy`n2026-12-16T11:34:41.697123456Z`n3`n"
+            'engine_identity.txt' = "engineB:29.10.1`n"
+        }
+        $r2.Code | Should -Be 0
+        $r2.Output | Should -Match 'RANGE CLOSED'
+        $r2.State.Last.Ok | Should -BeTrue
+        $r2.State.Last.Reason | Should -Be 'engine-replaced-range-closed'
+        $r2.State.Last.SilentCheck | Should -Be 'silent-window-but-container-restarted'
+        (ConvertTo-DockerSinceInstant -Value $r2.State.SinceUtc) | Should -Not -Be '2026-12-16T11:22:22.391Z' -Because 'the close advances the watermark past the held range'
+        $r2.State.Holes.Count | Should -Be 1 -Because 'the holes are journaled once'
+        $r2.State.UnrecoverableUntil | Should -BeNullOrEmpty -Because 'the close consumes the marker'
+
+        # T+2: the start is now before the watermark -> outside the window -> no
+        # hole -> consistent silence, the hold is broken for good.
+        $r3 = Invoke-E2eCollector -Case $c -Files @{
+            'ps_ids.txt'          = "9ca46ed2ba4f`n"
+            'startedat_probe.txt' = "9ca46ed2ba4f`n/claudish-proxy`n2026-12-16T11:34:41.697123456Z`n3`n"
+            'engine_identity.txt' = "engineB:29.10.1`n"
+        }
+        $r3.Code | Should -Be 0
+        $r3.State.Last.Ok | Should -BeTrue
+        $r3.State.Last.SilentCheck | Should -Be 'silent-window-consistent'
+        $r3.State.Last.Reason | Should -Not -Be 'engine-replaced-range-closed'
+    }
+
     It 'the source pins the cross-check: one probe template, its gate, and the flip' {
         $lines = Get-Content -LiteralPath $script:Collector
         @($lines | Where-Object { $_ -match "inspect., .-f., .\{\{\.Id\}\}\{\{println\}\}" }).Count | Should -Be 1 -Because 'one probe, one reading shape'
