@@ -83,9 +83,10 @@ import {
 import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import type { ProxyServer } from "./types.js";
 
-// Distinct range from the other in-process route tests (19700+, 19851/19951,
-// 19863, 19871, 19883).
-const PROXY_PORT = 19895;
+// #1702/#1719 — NO fixed port is claimed here. The proxy binds an ephemeral
+// port (0) and its URL is read from the running server (`ProxyServer.port`,
+// which `createProxyServer` resolves from `server.address()`).
+let PROXY_PORT = 0;
 const UPSTREAM_PORT = 19995;
 const UPSTREAM_BASE = `http://127.0.0.1:${UPSTREAM_PORT}`;
 
@@ -520,7 +521,7 @@ async function spin(
   // (a bare claude-* with no map would go to the NativeHandler and 403 on
   // shape A). W8 passes NO map + a stub sk-ant key so the nominal IS native.
   activeProxy = await createProxyServer(
-    PROXY_PORT,
+    0,
     undefined,
     undefined,
     false,
@@ -528,6 +529,7 @@ async function spin(
     map ?? { sonnet: SONNET_NOMINAL },
     { quiet: true }
   );
+  PROXY_PORT = activeProxy!.port;
 }
 
 // ---- the pins -------------------------------------------------------------------
