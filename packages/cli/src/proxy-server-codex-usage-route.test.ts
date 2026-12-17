@@ -63,34 +63,18 @@ async function health(): Promise<Health> {
 
 describe("#1667 /health carries codexUsage", () => {
   test("before any Codex response: an empty list — the field is there, so a build with it is told from one without", async () => {
-    activeProxy = await createProxyServer(
-      0,
-      undefined,
-      undefined,
-      false,
-      undefined,
-      undefined,
-      {
-        quiet: true,
-      }
-    );
+    activeProxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
+      quiet: true,
+    });
     PROXY_PORT = activeProxy!.port;
     const h = await health();
     expect(h.codexUsage).toEqual({ accounts: [] });
   });
 
   test("after a served response: the reading, numbers and booleans only — no account id anywhere", async () => {
-    activeProxy = await createProxyServer(
-      0,
-      undefined,
-      undefined,
-      false,
-      undefined,
-      undefined,
-      {
-        quiet: true,
-      }
-    );
+    activeProxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
+      quiet: true,
+    });
     PROXY_PORT = activeProxy!.port;
     const h0 = await health();
     expect(h0.codexUsage.accounts).toHaveLength(0);
