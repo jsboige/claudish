@@ -867,6 +867,46 @@ Describe 'Test-GuiZombieKillOptIn (#530 gap 1: the kill consent, same semantics,
     }
 }
 
+Describe 'Test-ProactiveRestartPaused (#1788: the elective restart pause, same semantics, its own file)' {
+    It 'absent file, empty file and wrong token are all inert — only the exact token pauses the restart' {
+        Test-ProactiveRestartPaused -ClaudishHome $TestDrive | Should -BeFalse
+        Set-Content -Path (Join-Path $TestDrive (Get-ProactiveRestartPausedFileName)) -Value '' -NoNewline
+        Test-ProactiveRestartPaused -ClaudishHome $TestDrive | Should -BeFalse
+        # The file NAME says "paused": its content still carries the token.
+        Set-Content -Path (Join-Path $TestDrive (Get-ProactiveRestartPausedFileName)) -Value 'paused' -NoNewline
+        Test-ProactiveRestartPaused -ClaudishHome $TestDrive | Should -BeFalse
+        Set-Content -Path (Join-Path $TestDrive (Get-ProactiveRestartPausedFileName)) -Value "  enabled `n"
+        Test-ProactiveRestartPaused -ClaudishHome $TestDrive | Should -BeTrue
+    }
+
+    It 'is a SEPARATE consent from the three others — none of them pauses the restart, and it arms none of them' {
+        $drive = Join-Path $TestDrive ([guid]::NewGuid().ToString('n'))
+        New-Item -ItemType Directory -Path $drive -Force | Out-Null
+        Set-Content -Path (Join-Path $drive (Get-ClaudishOptInFileName)) -Value 'enabled'
+        Set-Content -Path (Join-Path $drive (Get-RelaunchPreflightOptInFileName)) -Value 'enabled'
+        Set-Content -Path (Join-Path $drive (Get-GuiZombieKillOptInFileName)) -Value 'enabled'
+        Test-ProactiveRestartPaused -ClaudishHome $drive | Should -BeFalse
+        # And the pause's own file pauses the restart ONLY.
+        Set-Content -Path (Join-Path $drive (Get-ProactiveRestartPausedFileName)) -Value 'enabled'
+        Test-ProactiveRestartPaused -ClaudishHome $drive | Should -BeTrue
+        Remove-Item (Join-Path $drive (Get-ClaudishOptInFileName)) -Force
+        Remove-Item (Join-Path $drive (Get-RelaunchPreflightOptInFileName)) -Force
+        Remove-Item (Join-Path $drive (Get-GuiZombieKillOptInFileName)) -Force
+        Test-WedgeWatchOptIn -ClaudishHome $drive | Should -BeFalse
+        Test-RelaunchPreflightOptIn -ClaudishHome $drive | Should -BeFalse
+        Test-GuiZombieKillOptIn -ClaudishHome $drive | Should -BeFalse
+        Test-ProactiveRestartPaused -ClaudishHome $drive | Should -BeTrue
+    }
+
+    It 'names its own file: one declared name, distinct from the other three' {
+        (Get-ProactiveRestartPausedFileName) | Should -Be 'proactive-restart.paused'
+        # Every call in its own parentheses: 5.1 refuses a bare call followed by
+        # a comma inside @( ) ("argument manquant dans la liste de parametres").
+        $names = @((Get-ClaudishOptInFileName), (Get-RelaunchPreflightOptInFileName), (Get-GuiZombieKillOptInFileName), (Get-ProactiveRestartPausedFileName))
+        @($names | Sort-Object -Unique).Count | Should -Be 4
+    }
+}
+
 Describe 'Get-EngineZombieDecision (pure decision table, #530 gap 1)' {
     # Pure function: every input injected, no I/O. The wiring (probes, state
     # persistence, consent) is pinned in claudish-watchdog-relaunch.Tests.ps1;

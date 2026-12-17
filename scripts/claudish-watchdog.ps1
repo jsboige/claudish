@@ -1492,7 +1492,23 @@ if ($envRes.Ok) {
 # happens while the fleet is working.
 $nowHour = (Get-Date).Hour
 $inQuietWindow = ($nowHour -ge $QuietHourStart -and $nowHour -lt $QuietHourEnd)
-if ($uptimeHours -ge $ProactiveRestartHours) {
+# #1788 - the pause. One per-seat file, read HERE and nowhere else: a seat
+# that cannot prove an independent model path (user mandate of 17/12: no
+# gesture cuts one before that proof) suspends the elective restart without
+# losing what repairs it - the dead-container relaunch, the engine relaunch
+# and hang recovery never read the file. The line is written only on a cycle
+# the restart would have been due, so a paused seat says so in watchdog.log
+# and a fresh container stays quiet. Nothing is journaled: no restart
+# happened, and the #1321 relay has no name for it. A file that cannot be
+# read is not "absent": the restart is skipped and the fault is said.
+$proactivePaused = $false
+$pauseFault = $null
+try { $proactivePaused = [bool](Test-ProactiveRestartPaused -ClaudishHome $ClaudishHome) }
+catch { $proactivePaused = $true; $pauseFault = "$($_.Exception.Message)" }
+if ($proactivePaused -and $uptimeHours -ge $ProactiveRestartHours) {
+    $pauseWhy = if ($pauseFault) { "its file could not be read ($pauseFault) - read as paused" } else { "$(Join-Path $ClaudishHome (Get-ProactiveRestartPausedFileName)) is armed" }
+    Write-Log "PROACTIVE-PAUSED: uptime ${uptimeHours}h >= ${ProactiveRestartHours}h — ${pauseWhy}: no elective restart; the hang recovery, the dead-container relaunch and the engine relaunch stay armed"
+} elseif ($uptimeHours -ge $ProactiveRestartHours) {
     if (-not $inQuietWindow) {
         Write-Log "PROACTIVE: uptime ${uptimeHours}h >= ${ProactiveRestartHours}h but outside the quiet window ${QuietHourStart}h-${QuietHourEnd}h — deferring (a healthy proxy is not an emergency)"
     } else {

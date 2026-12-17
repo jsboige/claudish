@@ -75,6 +75,7 @@ function Get-ClaudishPesterSuites {
             'claudish-watchdog-container-relaunch.Tests.ps1',
             'claudish-watchdog-gap.Tests.ps1',
             'claudish-watchdog-probe-verdicts.Tests.ps1',
+            'claudish-watchdog-proactive-pause.Tests.ps1',
             'claudish-watchdog-relaunch.Tests.ps1',
             'claudish-watchdog-timeout-returns.Tests.ps1',
             'compress-captures-exit.Tests.ps1',
