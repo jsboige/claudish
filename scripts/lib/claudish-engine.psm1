@@ -2522,9 +2522,9 @@ function Select-DockerEventsWrittenStarts {
         `timeNano`. Whole-number arithmetic on purpose: the instant has
         nineteen digits and a double keeps sixteen.
 
-        `Id` is `Actor.ID`, the 64 characters the daemon gives, and the
-        StartedAt probe's `.Id` is the same 64 (measured po-2024, 2026-12-17:
-        459 of 459 journaled starts).
+        `Id` is `Actor.ID`: 64 characters on 459 of 459 journaled starts, and
+        the same 64 as the StartedAt probe's `.Id` for 3 of 3 listed
+        containers (measured po-2024, 2026-12-17).
     #>
     param($Events = @())
 
@@ -2685,9 +2685,9 @@ function Get-DockerEventsUnrecoverableDisposition {
 
         So the decision is made on what is WRITTEN, not on where the clock
         stood. Measured on the seat (2026-12-17): in the real incident the
-        three "holes" ARE the three `start` events the replacement tick wrote,
-        each logged 264 ms to 1.3 s AFTER its `StartedAt` (6 of 6 pairs, none
-        before).
+        three "holes" ARE the three `start` events the replacement tick wrote
+        (same 64-character Id, 3 of 3), each logged 264 ms to 1.3 s AFTER its
+        `StartedAt`, none before.
 
           - RULE O: a hole (container Id, StartedAt) is already written when a
             start of the SAME 64-character Id is on record with an event

@@ -1817,7 +1817,7 @@ Describe 'Get-DockerEventsUnrecoverableDisposition (#1770 / #1784: a hole that i
     # watermark outlives what the daemon ring can return -- rc=1 at every tick
     # until an unrelated lifecycle event moves it. In that incident the three
     # holes were the three starts the replacement tick had written (each event
-    # logged 264 ms to 1.3 s after its StartedAt: 6 of 6 pairs, none before).
+    # logged 264 ms to 1.3 s after its StartedAt: 3 of 3 pairs, none before).
     #
     # The first cut (41ab9ad3) closed by TIME. The coordinator's review (#1784)
     # refused it three times; each refusal has its pin here, and the collector

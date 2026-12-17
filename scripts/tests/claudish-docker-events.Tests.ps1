@@ -585,7 +585,8 @@ Describe 'the collector does not call a contradicted silence Ok (#1399, end to e
         # #1770 -- one `docker events --format "{{json .}}"` line for a container
         # start, and one four-line StartedAt block as the inspect probe prints
         # it. Both ids are the 64 characters the daemon gives on either side
-        # (measured po-2024, 17/12: 459 of 459 journaled starts).
+        # (measured po-2024, 17/12: 64 characters on 459 of 459 journaled
+        # starts; the same 64 for 3 of 3 listed containers).
         function New-E2eStartEvent {
             param([string]$Id, [string]$Name, [int64]$TimeNano)
             $sec = [int64][math]::Floor($TimeNano / 1000000000)
@@ -813,7 +814,7 @@ Describe 'the collector does not call a contradicted silence Ok (#1399, end to e
         # three starts at every tick and rc=1 ran 7 ticks, until an unrelated
         # container moved the watermark. The instants below are the journal's and
         # the hole ring's: each event was logged 264 ms to 1.3 s AFTER its
-        # StartedAt (6 of 6 pairs measured on this seat, none before).
+        # StartedAt (3 of 3 pairs measured on this seat, none before).
         $c = New-E2eCase 'case11'
         $idA = 'd0858fb207c7'.PadRight(64, '0')
         $idB = '7f194034b765'.PadRight(64, '0')
