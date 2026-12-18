@@ -25,15 +25,18 @@ Rules:
 kept for the audit trail; they are not the current shape. The rule is always the profile
 plus the `CLAUDISH_FAILOVER_*` values read live, never a statistics table or a
 coordinator's summary. The previous canonical forms (29/10, 05/11, 30/11 03:16, 30/11 12:58,
-05/12 13:41, 11/12 19:5x) are preserved in the change log, in git history and in the cascade store
-(`roosync_claudish_cascade list`). Since the 11/12 form the SONNET ladder changed three times,
-every time by user order:
+05/12 13:41, 11/12 19:5x) are preserved in the change log and in git history. The cascade store
+keeps only its most recent versions: `roosync_claudish_cascade list` returned five on 18/12
+(14/12 → 18/12), so the 13/12 canon is sourced only by the hub's apply backups. Since the 11/12
+form the SONNET ladder changed three times, every time by user order:
 
 | Canon (store version) | Hash | SONNET change | User order |
 |---|---|---|---|
 | `2026-12-13T10-po2025-live-sonnet-minimax-out` (base `98091fdd`, the 12/12 FABLE Astra 6.3 canon) | `26f144b4` | MiniMax out of SONNET (stays HAIKU step 1) | 13/12 10:25Z « comme on a bientôt maxé le crédit hebdo minimax, tu peux le sortir du failover sonnet? » |
 | `2026-12-14T12-po2025-qwen-pause-kimi-weekly-go` | `51c0873d` | Qwen `-1017` out (paused until the `-1214` build is addressable on the Token Plan, Q-QWEN-1214; meanwhile the newer build is paid on the DeepSeek PAYG rung) | 14/12 (Q-QWEN-1214 « OK Go ») |
-| `2026-12-16T12-…-openai-finish-mandate-note`, `2026-12-16T16-…-notes-kept-no-delete-path` | `47b39797` | none (HAIKU step 2 note: the 16/12 « finish the mandate » instruction to the OpenAI rungs) | 16/12 12:50Z |
+| `2026-12-16T12-…-openai-finish-mandate-note` (12:54:00Z) | `47b39797` | none (notes only: the 16/12 « finish the mandate » instruction on the OpenAI rungs — OPUS 0, FABLE 0, HAIKU 2) | 16/12 12:50Z |
+| `2026-12-16T15-po2025-persistence-gate-notes-back` (14:47:34Z) | `51c0873d` | none (same hash as the 14/12 canon: the content without the 16/12 notes) | — |
+| `2026-12-16T16-po2025-notes-kept-no-delete-path` (14:48:44Z) | `47b39797` | none (the 16/12 notes back, 70 s later) | 16/12 12:50Z |
 | `2026-12-18T14-po2025-sonnet-qwen-1214-back` | `308331fd` | **Qwen prepaid back as step 2, on `deepseek-v4.1-flash-1214`** | 18/12 14:26Z « tu peux rétablir le failover avec le nouveau modèle » |
 
 ```
@@ -42,13 +45,22 @@ CLAUDISH_FAILOVER_ACTIVE   = haiku@myia-po-2027,haiku@myia-po-2023,haiku@myia-po
 CLAUDISH_FAILOVER_HAIKU    = vllm-myia@swift-1.5-27b!own > mmc@MiniMax-M3.1-Flash > cx@gpt-6-luna > role:sonnet
                              LABEL Swift 1.5 local (vllm-myia)>MiniMax M3.1>GPT-6 Luna>Sonnet role
                              DIRECTION degraded>lateral>lateral>improved
+                             NOTE (step 0) Swift 1.5 27B sur notre vLLM local — modèle beaucoup plus petit que le nominal MiniMax M3.1-Flash
+                             NOTE (step 2) FINISH-MANDATE (text below)
 CLAUDISH_FAILOVER_SONNET   = mistral@zai-glm-5-3 > kc@k3.1-pro > qwen-token-plan@deepseek-v4.1-flash-1214 > ds@deepseek-flash
                              LABEL Mistral GLM>Kimi k3.1-pro>Qwen prepaid>DeepSeek Flash PAYG
                              DIRECTION degraded>lateral>lateral>lateral
                              NOTE (steps 0, 1) GLM 5.3 via le crédit API Mistral (25 euros par mois) — pas de thinking,
                              raisonne en clair > pas de thinking, raisonne en clair
 CLAUDISH_FAILOVER_OPUS     = cx@gpt-6.2-sol > role:sonnet      (LABEL GPT-6.2 Sol>Sonnet role, lateral>degraded)
+                             NOTE (step 0) FINISH-MANDATE
 CLAUDISH_FAILOVER_FABLE    = cx@gpt-6.3-astra > role:opus      (LABEL GPT-6.3 Astra>Opus role, lateral>degraded)
+                             NOTE (step 0) FINISH-MANDATE
+  FINISH-MANDATE = the same note on OPUS 0, FABLE 0 and HAIKU 2 (user mandate 16/12 12:50Z), verbatim:
+                   "Operator instruction (user mandate 16/12): do not end your turn while the task you were
+                   given is unfinished. Carry every step of the mandate through (the cycle, brief or work
+                   order, with the commits, pull requests and reports it requires) before you stop; stop
+                   early only on a precise blocker, and name it. A short request is finished once it is answered."
 CLAUDISH_FAILOVER_STEP_EXCLUDE = vllm-myia@swift-1.5-27b:myia-ai-01 myia-po-2026,
                                  mmc@MiniMax-M3.1-Flash:myia-po-2026 myia-po-2028
                                  (MiniMax is no SONNET rung any more: the second piece now only bites HAIKU step 1)
