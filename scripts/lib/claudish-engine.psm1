@@ -5078,8 +5078,10 @@ function Test-DockerFittedRungSpan {
         [SinceUtc, UntilUtc): one outside it is a shape this function does
         not adjudicate -> 'untested'. A line that carries no stamp is
         ignored, as everywhere in the collector.
-        A ladder rung that merely happens to span keeps #1701's verdicts:
-        this closure is the property of a read FITTED to a measured hole.
+        Since #1785 the same closure also serves a SPANNING ladder rung on
+        an empty door-1 window whose slice read holds the window's lines
+        (the stale half): the two reads are adjudicated the same way,
+        whether a band search or the ladder itself chose the depth.
         What leaves this function: counts and instants, never a line's text.
     #>
     param(

@@ -696,7 +696,12 @@ if ($res.Ok -and $coherence.Verdict -ne 'stale') {
 #   empty window: Test-DockerLogsEmptySlice (stale, the #1619 jump), and its
 #     `coherent-silent` is a closure ONLY when the rung spans the slice - a
 #     rung that covers the slice without reaching --since proves nothing
-#     about the part of the window before its own oldest line.
+#     about the part of the window before its own oldest line. Its `stale`
+#     verdict takes the same guard (#1785): a covering rung that does not
+#     span is recorded and the ladder goes on (the #1763 band search
+#     included); a SPANNING rung closes the window on its read
+#     (Test-DockerFittedRungSpan), and when no read spans, the recorded
+#     stale evidence stands.
 # On a healthy up-to-date seat this costs TWO extra calls at the first rung.
 # ARGV ORDER IS PART OF THE CONTRACT: the daemon accepts any order (measured
 # 15/12 07:26Z on claudish-sidecar, Docker 29.10.1), the suite's shim
@@ -712,6 +717,7 @@ $door2Lines = @()       # every door-2 slice reading (arrays of lines): the boot
 $lastAnswer = $null     # the deepest answering ladder rung: @{ Depth; Pool; SliceOk; OldestTs }
 $probeRefused = $false  # a slice read or a depth probe did not complete: not measured, never adjudicated
 $ladderSettled = $false # the ladder closed the window or named a disagreement
+$staleEvidence = $null  # #1785: the stale rung that did NOT span - @{ Depth; Reason; Door1StopUtc; Door2StartUtc }, restored if no read spans the window
 # Door 2's newest line predates --since and door 1's window is empty: both
 # doors hold nothing at-or-after --since (door 2 by its newest line, door 1 by
 # the window read).
@@ -809,16 +815,56 @@ if ($res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence['DepthProbeNe
                 # A DISAGREEMENT NAMES BOTH REACHES (#1701, criterion i): where
                 # the time filter stopped inside the window ('' = it holds no
                 # line), and where this rung's newest-K set reaches back to.
-                $door1StopUtc = $windowLastTs
-                if ($rungOldest -ne '') {
-                    $door2StartUtc = $rungOldest
-                    $door2Depth = $depth
-                }
                 $t1Name = $windowLastTs
                 if ($t1Name -eq '') { $t1Name = '(no line in the window)' }
                 $t2Name = $rungOldest
                 if ($t2Name -eq '') { $t2Name = '(not read)' }
-                $coherence['Reason'] = ('{0} (the time filter stopped at {1}, the tail path reaches back to {2})' -f [string]$coherence.Reason, $t1Name, $t2Name)
+                $staleReason = ('{0} (the time filter stopped at {1}, the tail path reaches back to {2})' -f [string]$coherence.Reason, $t1Name, $t2Name)
+                # #1785: the stale half gets the quiet half's #1701 guard. A
+                # rung that reaches --until WITHOUT spanning the window (its
+                # oldest line is INSIDE it) proves nothing about the part of
+                # the window before its own oldest line: it is recorded, the
+                # ladder goes on, and the #1763 band search can open from it.
+                # A spanning rung closes the window on its read - door 2 read
+                # the whole window - as the fitted rung does.
+                $span = Test-DockerRungSpans -TailOldest $tailOldest -SinceUtc $sinceUtc
+                if ($span.Spans) {
+                    $fitVerdict = Test-DockerFittedRungSpan -WindowLines $pool -SliceOk $sliceOk -SliceLines $slicePool -TailOldest $tailOldest -SinceUtc $sinceUtc -UntilUtc $untilUtc
+                    if ($fitVerdict.Verdict -eq 'closed') {
+                        # Door 2's read IS the window: the pool it replaces
+                        # feeds the sink's allowlist like any window read.
+                        $door1Lines = @($pool).Count
+                        $pool = @($slicePool)
+                        $spanDepth = $depth
+                        $door2Depth = $depth
+                        $door2StartUtc = [string]$fitVerdict.OldestTs
+                        $closure = 'closed-by-tail-span-read'
+                        $ladderSettled = $true
+                        if ([bool]$fitVerdict.Silent) { $coherence = @{ Verdict = 'coherent-silent'; Reason = [string]$fitVerdict.Reason } }
+                        else { $coherence = @{ Verdict = 'coherent'; Reason = [string]$fitVerdict.Reason } }
+                        break
+                    }
+                    if ($fitVerdict.Verdict -eq 'doors-disagree') {
+                        $coherence = @{ Verdict = 'doors-disagree'; Reason = [string]$fitVerdict.Reason }
+                        $door1StopUtc = $windowLastTs
+                        $door2StartUtc = [string]$fitVerdict.OldestTs
+                        $door2Depth = $depth
+                        $spanDepth = $depth
+                        $ladderSettled = $true
+                        break
+                    }
+                    # a shape the module does not adjudicate (a line outside
+                    # the window, ...): not measured, never a closure.
+                    $coherence = @{ Verdict = 'untested'; Reason = [string]$fitVerdict.Reason }
+                    $probeRefused = $true
+                    break
+                }
+                $staleEvidence = @{ Depth = $depth; Reason = $staleReason; Door1StopUtc = $windowLastTs; Door2StartUtc = $rungOldest }
+                $coherence = @{ Verdict = 'untested'; DepthProbeNeeded = $true; Depth = $depth; Reason = ('{0}; {1}' -f $staleReason, $span.Reason) }
+                # the answering edge a band search starts from (#1763): the
+                # rung ANSWERED, and its slice read holds lines of the window.
+                if ($rungOldest -ne '') { $lastAnswer = @{ Depth = $depth; Pool = @($slicePool); SliceOk = $sliceOk; OldestTs = $rungOldest } }
+                continue
             }
             if (-not $sliceOk) { $probeRefused = $true }
             # A depth probe KILLED at its bound or exited non-zero is a wedged
@@ -906,7 +952,9 @@ if ($res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence['DepthProbeNe
     #     path reaches (a window straddling the hole does, on this seat) -
     #     the ladder's own way on decides, unchanged.
     # The closure itself is the module's (Test-DockerFittedRungSpan).
-    $door1Lines = @($pool).Count
+    # #1785: a spanning stale rung already replaced the pool with the window
+    # it read and recorded door 1's own count before doing so.
+    if ($door1Lines -lt 0) { $door1Lines = @($pool).Count }
     $tailCeiling = $firstSilentDepth
     if ($res.Ok -and -not $ladderSettled -and -not $probeRefused -and $TailFitMaxProbes -gt 0 -and $firstSilentDepth -gt 0 -and $null -ne $lastAnswer) {
         $fitted = $null
@@ -1122,6 +1170,18 @@ if ($res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence['DepthProbeNe
             $coherence = @{ Verdict = 'untested'; Reason = 'budget exhausted before the whole-log depth probe' }
             $probeRefused = $true
         }
+    }
+    # #1785: the stale half. No read in hand SPANS the window (the rungs that
+    # answered started inside it, the band search fitted nothing, the whole
+    # retained log answered nothing): the evidence of the rung that read
+    # lines door 1 lacks stands. The tick is held, loud - never a closure,
+    # never a bare 'untested'. A refused probe keeps its own verdict.
+    if ($res.Ok -and -not $probeRefused -and $null -ne $staleEvidence -and -not $ladderSettled -and $closure -eq '' -and $coherence.Verdict -eq 'untested') {
+        $coherence = @{ Verdict = 'stale'; Reason = [string]$staleEvidence.Reason }
+        $door1StopUtc = [string]$staleEvidence.Door1StopUtc
+        $door2StartUtc = [string]$staleEvidence.Door2StartUtc
+        $door2Depth = [int]$staleEvidence.Depth
+        $tailDepth = [int]$staleEvidence.Depth
     }
 }
 # $retainedStartUtc: set here, BEFORE its first reader (#1701 review, fix
