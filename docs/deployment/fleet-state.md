@@ -19,25 +19,26 @@ Rules:
   `[Failover] configured=N auto=on`, `/health`, `test -f` on every file bind,
   relay NOMINAL as seen by po-203.
 
-## Current canonical form — hub po-2025 (read IN the container, 11/12 19:5xZ)
+## Current canonical form — hub po-2025 (read IN the container, 18/12 15:2xZ)
 
 **This block outranks any cascade/role row further down.** Those rows are dated snapshots,
 kept for the audit trail; they are not the current shape. The rule is always the profile
 plus the `CLAUDISH_FAILOVER_*` values read live, never a statistics table or a
 coordinator's summary. The previous canonical forms (29/10, 05/11, 30/11 03:16, 30/11 12:58,
-05/12 13:41) are preserved in the change log and in the cascade store
-(`roosync_claudish_cascade list`). Since the 05/12 form, five canons were published; the SONNET
-ladder changed three times, every time by user order:
+05/12 13:41, 11/12 19:5x) are preserved in the change log and in git history. The cascade store
+keeps only its most recent versions: `roosync_claudish_cascade list` returned five on 18/12
+(14/12 → 18/12). It also keeps one backup per apply, and the 13/12 canon survives only there
+(applies on po-2025, po-2028 and ai-01, payload `26f144b4`). Since the 11/12
+form the SONNET ladder changed three times, every time by user order:
 
 | Canon (store version) | Hash | SONNET change | User order |
 |---|---|---|---|
-| `2026-12-06T22-po2025-live-sonnet-minimax-out` | `8c141a69` | MiniMax out (it had come back after 05/12) | 06/12 22:43Z « On a maxé Minimax … tu peux le sortir du failover » |
-| `2026-12-09T13-…-after-redeploy-26945d04`, `2026-12-11T05-…-a20eb3af` | `8c141a69` | none (image redeploys) | — |
-| `2026-12-11T06-po2025-live-sonnet-minimax-first-terra` | `7d4e7f7b` | MiniMax step 0, Terra added before Qwen | 11/12 06:15Z (MiniMax at the head of the failover) and 10/12 16:10Z (Terra only until the Qwen relay) |
-| `2026-12-11T16-po2025-live-sonnet-terra-out-qwen-relay` | `ba9cfbd0` | Terra out: Qwen's relay has arrived | 10/12 16:10Z « uniquement jusqu'au relai de Qwen » |
-
-`ba9cfbd0` was published at 16:03:44Z but reached the process only at the 17:48:11Z recreate
-(change-log row 2026-12-11 17:48): until then the running SONNET ladder still held Terra.
+| `2026-12-13T10-po2025-live-sonnet-minimax-out` (base `98091fdd`, the 12/12 FABLE Astra 6.3 canon) | `26f144b4` | MiniMax out of SONNET (stays HAIKU step 1) | 13/12 10:25Z « comme on a bientôt maxé le crédit hebdo minimax, tu peux le sortir du failover sonnet? » |
+| `2026-12-14T12-po2025-qwen-pause-kimi-weekly-go` | `51c0873d` | Qwen `-1017` out (paused until the `-1214` build is addressable on the Token Plan, Q-QWEN-1214; meanwhile the newer build is paid on the DeepSeek PAYG rung) | 14/12 (Q-QWEN-1214 « OK Go ») |
+| `2026-12-16T12-…-openai-finish-mandate-note` (12:54:00Z) | `47b39797` | none (notes only: the 16/12 « finish the mandate » instruction on the OpenAI rungs — OPUS 0, FABLE 0, HAIKU 2) | 16/12 12:50Z |
+| `2026-12-16T15-po2025-persistence-gate-notes-back` (14:47:34Z) | `51c0873d` | none (same hash as the 14/12 canon: the content without the 16/12 notes) | — |
+| `2026-12-16T16-po2025-notes-kept-no-delete-path` (14:48:44Z) | `47b39797` | none (the 16/12 notes back, 70 s later) | 16/12 12:50Z |
+| `2026-12-18T14-po2025-sonnet-qwen-1214-back` | `308331fd` | **Qwen prepaid back as step 2, on `deepseek-v4.1-flash-1214`** | 18/12 14:26Z « tu peux rétablir le failover avec le nouveau modèle » |
 
 ```
 CLAUDISH_FAILOVER_ACTIVE   = haiku@myia-po-2027,haiku@myia-po-2023,haiku@myia-po-2024,haiku@myia-ai-01,haiku@myia-po-2026,haiku@myia-po-2028
@@ -46,69 +47,71 @@ CLAUDISH_FAILOVER_HAIKU    = vllm-myia@swift-1.5-27b!own > mmc@MiniMax-M3.1-Flas
                              LABEL Swift 1.5 local (vllm-myia)>MiniMax M3.1>GPT-6 Luna>Sonnet role
                              DIRECTION degraded>lateral>lateral>improved
                              NOTE (step 0) Swift 1.5 27B sur notre vLLM local — modèle beaucoup plus petit que le nominal MiniMax M3.1-Flash
-CLAUDISH_FAILOVER_SONNET   = mmc@MiniMax-M3.1-Flash > mistral@zai-glm-5-3 > kc@k3.1-pro > qwen-token-plan@deepseek-v4.1-flash-1017 > ds@deepseek-flash
-                             LABEL MiniMax M3.1>Mistral GLM>Kimi k3.1-pro>Qwen prepaid>DeepSeek Flash PAYG
-                             DIRECTION degraded>degraded>lateral>lateral>lateral
-                             NOTE (steps 0, 1, 2) MiniMax M3.1-Flash via le forfait prepaye MiniMax > GLM 5.3 via le crédit API Mistral (25 euros par mois) — pas de thinking, raisonne en clair > pas de thinking, raisonne en clair
-                             (MiniMax step 0 since 11/12, user order 06:15Z; Terra out since the 17:48Z recreate)
+                             NOTE (step 2) FINISH-MANDATE (text below)
+CLAUDISH_FAILOVER_SONNET   = mistral@zai-glm-5-3 > kc@k3.1-pro > qwen-token-plan@deepseek-v4.1-flash-1214 > ds@deepseek-flash
+                             LABEL Mistral GLM>Kimi k3.1-pro>Qwen prepaid>DeepSeek Flash PAYG
+                             DIRECTION degraded>lateral>lateral>lateral
+                             NOTE (steps 0, 1) GLM 5.3 via le crédit API Mistral (25 euros par mois) — pas de thinking,
+                             raisonne en clair > pas de thinking, raisonne en clair
 CLAUDISH_FAILOVER_OPUS     = cx@gpt-6.2-sol > role:sonnet      (LABEL GPT-6.2 Sol>Sonnet role, lateral>degraded)
-CLAUDISH_FAILOVER_FABLE    = cx@gpt-6.2-astra > role:opus      (LABEL GPT-6.2 Astra>Opus role, lateral>degraded)
+                             NOTE (step 0) FINISH-MANDATE
+CLAUDISH_FAILOVER_FABLE    = cx@gpt-6.3-astra > role:opus      (LABEL GPT-6.3 Astra>Opus role, lateral>degraded)
+                             NOTE (step 0) FINISH-MANDATE
+  FINISH-MANDATE = the same note on OPUS 0, FABLE 0 and HAIKU 2 (user mandate 16/12 12:50Z), verbatim:
+                   "Operator instruction (user mandate 16/12): do not end your turn while the task you were
+                   given is unfinished. Carry every step of the mandate through (the cycle, brief or work
+                   order, with the commits, pull requests and reports it requires) before you stop; stop
+                   early only on a precise blocker, and name it. A short request is finished once it is answered."
 CLAUDISH_FAILOVER_STEP_EXCLUDE = vllm-myia@swift-1.5-27b:myia-ai-01 myia-po-2026,
                                  mmc@MiniMax-M3.1-Flash:myia-po-2026 myia-po-2028
-                                 (applies to every ladder that carries the rung: haiku step 1 and sonnet step 0)
+                                 (MiniMax is no SONNET rung any more: the second piece now only bites HAIKU step 1)
 CLAUDISH_FAILOVER_AUTO     = 1
 CLAUDISH_FAILOVER_ROLE_MODELS  = glm-4.7/5.1/5.2/5.3/5.4:sonnet, minimax-m3:haiku,
-                                 gpt-5.6-sol/6-sol/6.1-sol/6.2-sol:opus, gpt-6-astra/6.2-astra:fable
-CLAUDISH_FAILOVER_1302_PATIENCE_MS = 155000   (#1545, Q-PATIENCE user 07/12 « couper la poire en deux »;
-                                 the #1648 wall-clock reading of this bound is merged, not deployed)
+                                 gpt-5.6-sol/6-sol/6.1-sol/6.2-sol:opus, gpt-6-astra/6.2-astra/6.3-astra:fable
+CLAUDISH_FAILOVER_1302_PATIENCE_MS = 155000   (#1545, Q-PATIENCE user 07/12 « couper la poire en deux »)
 CLAUDISH_NOMINAL_QUEUE_WAIT_MS = 330000   (the hub's GLM queue bound, #1652 — under the client timeout)
-CLAUDISH_MACHINE_NOMINAL   = sonnet@myia-po-2025=cx@gpt-6.1-terra   (#1490; user accord 06/12: Terra
-                                 nominal on THIS seat only, never a failover rung elsewhere; lives in the
-                                 seat's docker-compose.override.yml, removal = delete the line + drained recreate)
-CLAUDISH_GLM54_EFFORT      = high     (since 01/12, user order: z.ai no longer maxed; low 30/11 ~13:00Z→01/12, medium 30/11 03:16Z→13:00Z, sent verbatim since image 7523c9944, #1253)
-CLAUDISH_MINIMAX_THINKING  = effort:medium     (read live 11/12)
-CLAUDISH_FAILOVER_*_RESET  = FABLE >   OPUS >   HAIKU >>>   SONNET >>>     (empty slots: inert, no closure;
-                                 SONNET now has 5 steps for 4 slots — a missing slot reads as "no reset")
+CLAUDISH_MACHINE_NOMINAL   = sonnet@myia-po-2025=cx@gpt-6.1-terra, sonnet@myia-po-2023=cx@gpt-6.1-terra,
+                             sonnet@myia-po-2028=cx@gpt-6.1-terra   (#1490; po-2025 user accord 06/12, po-2023 and
+                             po-2028 user accord 15/12 09:47Z; Terra is a nominal on these three seats only, never a
+                             failover rung; lives in the seat's docker-compose.override.yml)
+CLAUDISH_QWEN_THINKING     = budget:4096
+CLAUDISH_GLM54_EFFORT      = high
+CLAUDISH_MINIMAX_THINKING  = effort:medium
+CLAUDISH_FAILOVER_*_RESET  = SONNET >>>   HAIKU >>>   (empty slots: inert, no closure; SONNET has 4 steps for 4 slots again)
 ```
 
 Four readings that cost a diagnosis when missed:
 
 - **An armed seat starts its role on step 0, not on the nominal.** `_ACTIVE` diverts the whole role
-  for each `role@machine` piece, and the pieces read live on 05/12 (before and after the 13:41Z
-  recreate) are **haiku only**. The consumer line names each one's first step: Swift for po-2023,
-  po-2024, po-2027 and po-2028; **MiniMax for `myia-ai-01`** (swift is subtracted for it); **Luna
-  for `myia-po-2026`** (swift and MiniMax both subtracted). The profile's `haiku` entry (MiniMax,
-  read 04/12 — row 2026-12-04 01:22: `nb-haiku` → `MiniMax-M3.1-Flash`) serves the haiku of every
-  seat that is **not** armed — po-2025, web1 and web2 among them. At the 01/12 ~14:35Z re-read the
-  armed set still held `sonnet@myia-po-2025` and `sonnet@myia-po-2026`, with Terra as the first rung
-  of their sonnet walk (30/11 ~13:00Z reading; rows 2026-11-30 12:58 and 2026-12-01 14:29); both
-  pieces are gone today, and this log has no row for their removal.
-- **The SONNET walk is MiniMax → GLM (Mistral credit) → Kimi → Qwen prepaid → DeepSeek Flash PAYG
-  since 17:48Z on 11/12.** MiniMax leads because the user asked for its weekly credit to be spent
-  first until Sunday 13/12; its 5 h window is the binding limit, and when it walls the walk moves
-  on. Two machines never draw MiniMax in either ladder (`STEP_EXCLUDE` above): po-2026 and po-2028
-  start their sonnet walk on GLM. OpenAI is no rung of SONNET any more; it is still HAIKU's step 2
-  (Luna) and this seat's own sonnet nominal (Terra). The 05/12 reading of this bullet (no buffer
-  before PAYG, 7 of 11 walks on DeepSeek) is preserved in row 2026-12-05 13:41.
+  for each `role@machine` piece, and the pieces are **haiku only**. The consumer line names each
+  one's first step: Swift for po-2023, po-2024, po-2027 and po-2028; **MiniMax for `myia-ai-01`**
+  (swift is subtracted for it); **Luna for `myia-po-2026`** (swift and MiniMax both subtracted).
+  The profile's `haiku` entry serves the haiku of every seat that is **not** armed — po-2025, web1
+  and web2 among them.
+- **The SONNET walk is GLM (Mistral credit) → Kimi → Qwen prepaid → DeepSeek Flash PAYG since the
+  18/12 15:19Z recreate.** Qwen is pinned to the **`-1214` snapshot by name**: Alibaba rolls the
+  unversioned `deepseek-v4.1-flash` onto `-1214` on 22/12 10:00 (UTC+8), and the pin does not move
+  by itself after that — a later snapshot is a manual repin (cascade canon + drained recreate). The
+  consumption readers keyed on the `-1017` literal read `-1214` traffic as PAYG until #1801 lands.
+  OpenAI is no rung of SONNET; it is HAIKU's step 2 (Luna), OPUS's and FABLE's step 0, and the sonnet
+  nominal of three seats (Terra).
 - **`myia-ai-01` is excluded from swift, durably** (user, 25/10, restated 05/11 ~00:52Z: its
   condensation threshold of 330k is above the swift window). Do not re-propose without the user's word.
-- **MiniMax has entered and left the sonnet ladder several times, each by user order** (out 30/11
-  03:16Z, step 3 on 03/12, out 05/12 13:41Z, back before 06/12 22:46Z when it went out again — the
-  store's older versions date that return —, step 0 since 11/12): read the table above before
-  assuming either state. It stays step 1 of the HAIKU ladder throughout. `_NOTE` and
-  `_RESET` stay **positional**, one field per step, so any rung change means recounting both, or a
-  note lands on a wrong step. The canon does not carry the empty `FABLE_NOTE`, `OPUS_NOTE` and four
-  `_RESET` keys that the seat's `.env` still holds; `compare` therefore reads `needs-apply` with 6
-  removed-by-source keys and **no pending write** (re-read 11/12 19:5xZ, unchanged since 05/12).
+- **MiniMax and Qwen have both entered and left the SONNET ladder several times, each by user order**
+  (MiniMax: out 30/11, step 3 on 03/12, out 05/12, back then out 06/12, step 0 on 11/12, out 13/12;
+  Qwen: out 14/12, back 18/12 on `-1214`): read the table above before assuming either state.
+  `_NOTE` and `_RESET` stay **positional**, one field per step, so any rung change means recounting
+  both, or a note lands on a wrong step. The canon does not carry the four empty `_RESET` keys that
+  the seat's `.env` still holds: `compare` therefore reads `needs-apply` with 4 removed-by-source
+  keys and **no pending write**, and `confirm` reads `divergent` for those 4 only (18/12 15:2xZ).
   They are inert: no value, so no closure (#261); deleting them stays a deliberate gesture of the
   seat owner.
 
-VERIFIED 11/12 19:5xZ by `roosync_claudish_cascade compare` on `claudish-proxy` (`proc-1-environ`,
-container started 17:48:11Z, canon `ba9cfbd0` read fresh, `consumerMatches=true`), by named reads of
-the non-cascade keys above (one variable at a time), by `/health` (`instanceId 2137aba4…`,
-`revision 26220e2a9a25…`, image `claudish-main:26220e2a` = `sha256:da1e983a7e07…`) and by the boot
-lines `[Failover] STEP-EXCLUDE sonnet[0]/haiku[1] 'mmc@minimax-m3.1-flash' for myia-po-2026,
-myia-po-2028` and `[Failover] configured=4 armed=[haiku@myia-po-2027→Swift 1.5 local (vllm-myia),
+VERIFIED 18/12 15:20–15:22Z by `roosync_claudish_cascade compare` and `confirm` on `claudish-proxy`
+(`proc-1-environ`, container started 15:19:30Z, canon `308331fd` read fresh, `consumerMatches=true`),
+by named reads of the keys above (non-secret variables only), by `/health` (`instanceId 927b206f…`,
+`revision a0eac7aab42f…`, image `claudish-main:a0eac7aa` = `sha256:dd10dda2a552…`, `captureBindWrite ok`)
+and by the boot line `[Failover] configured=4 armed=[haiku@myia-po-2027→Swift 1.5 local (vllm-myia),
 haiku@myia-po-2023→…, haiku@myia-po-2024→…, haiku@myia-ai-01→MiniMax M3.1, haiku@myia-po-2026→GPT-6
 Luna, haiku@myia-po-2028→…] auto=on`.
 
@@ -329,6 +332,7 @@ profile without `models`), each by its own `[PROPOSAL]`/ACK.
 
 | Date (Z) | Machine | Change | Proof |
 | --- | --- | --- | --- |
+| 2026-12-18 15:19 | po-2025 | **Hub drained recreate: Qwen prepaid back in the SONNET ladder as step 2, on `qwen-token-plan@deepseek-v4.1-flash-1214`** (user order 18/12 14:26Z « tu peux rétablir le failover avec le nouveau modèle », after Alibaba's notice that the unversioned `deepseek-v4.1-flash` rolls onto `-1214` on 22/12 10:00 UTC+8 and that `-1214` is addressable now). `[PROPOSAL]` 14:30Z, class ACK (27/11) with a 30-min objection window closed 15:02Z: no objection, ACKs from po-2027:roo-extensions, po-2027:claudish, po-2024:CoursIA-2, po-2026:claudish and ai-01:hermes-agent. Canon `2026-12-18T14-po2025-sonnet-qwen-1214-back` (`308331fd`, base `47b39797`); `apply` wrote exactly three keys (`SONNET`, `_LABEL` + `Qwen prepaid`, `_DIRECTION` + `lateral`), backup `cascade-2026-12-18T15-03-12-641Z-53f83312`; same image `claudish-main:a0eac7aa`. **First drain run REFUSED by the #1617 failover-lag gate** (15:05Z: collector 247 min behind, watermark held at 10:56:04Z, held shape `budget exhausted before the tail-path slice read`, the #1796 class fixed by #1800 a few minutes earlier); nothing was stopped. The old container's log was preserved outside it (`drain-failover-tail-20261218T1506Z.log`: 10:56:04Z → 15:05:59Z, 87 548 lines, 77 `[Failover]` lines; `…-follow.log`: 15:05:59Z → 15:19:29Z, 4 621 lines, 30 `[Failover]` lines, under the seat's `~/.claudish`), then the drain was re-run with **`-AllowFailoverLag`** (deliberate loss, announced): its pre-pass caught the watermark up to 13:41:04Z, so the markers 13:41Z → 15:19Z exist only in those two files. No zero within 300 s: restart at 8 streams in flight (quietest seen 7). Rollback: `apply` canon `47b39797` + the same recreate. | VERIFIED 15:20–15:22Z: `[Failover] configured=4 … auto=on`; `CLAUDISH_FAILOVER_SONNET` read by value in the container = the new ladder, LABEL and DIRECTION likewise; `compare` = no pending write, `consumerMatches=true` (4 empty `_RESET` keys removed-by-source, pre-existing, inert); hub `/health` ok (`instanceId 927b206f…`, `captureBindWrite ok`); `test -f` `/root/.claudish/codex-oauth.json` OK, `/captures`, `/lane-stop`, `/root/.claudish` are dirs; relay po-2023 back to `relay-nominal` at 15:20:39Z; WAN `models.myia.io/health` 200. Drain log: START pid 62036 16:07:29 local → OUTCOME success 16:19:55 local. |
 | 2026-12-17 14:42 | po-2024 | **Documentation only: the hub-direct path probed from the seat, no gesture applied.** Context: the Maintenance window of 13:37Z (WSL disk compaction, step C) stopped `claudish-sidecar` at 13:38:35Z; no agent of the seat had a model until the user restarted the machine (System event 1074 at 13:42:30Z, boot 13:43:01Z). The sidecar came back at 13:44:46Z: same container, same image `374754f4…`, same `revision b8f9bc44`, new instanceId `7a202dac…`, no recreate. Asked by the seat's Maintenance lane, under the user's words (« avant d'avoir rétabli l'accès direct au hub claudish »): an independent model path for a window that stops Docker Desktop. Answer: the hub itself, `http://192.168.0.50:3000`, one `ANTHROPIC_BASE_URL` line and the client's own credential (the po-2024 block and `relay-sidecar-deployment.md`). Read the same day, unrelated to the restarts: the seat's `ClaudishFailoverEvents` collector holds windows `stale` while the reach of rung 10000 lies inside them (#1785; its longest hold began 09:30Z) | MEASURED from the seat 14:17–14:43Z: System events 1074/6005/6006; `docker inspect` (StartedAt, FinishedAt, image, Created); live `/health` on `:3915` and on `.50:3000`; `~/.claude/settings.json` (header names and the base URL only, values never printed); one empty-body and two 16-token `/v1/messages` (direct, then through `:3915` as the control); `~/.claudish/failover-events-state.json` (97 ticks) |
 | 2026-12-14 09:37 | po-2026 | **Seat re-read, no gesture** — the po-2026 block is brought up to the container in service, and the seat joins the Fable table as **not wired**. The container was created 12/12 00:46:35Z by the drained recreate onto `b8f9bc44` (`drain.log` reason `deploy b8f9bc44 sidecar po-2026 (#1590 #1650)`, `OUTCOME success`, no client interrupted), an image and an event that had no row here: image `a878314fc964`, `revision b8f9bc44fdab`, liveness healthcheck. Read on 14/12: env file **5 names** — `CLAUDISH_MACHINE=myia-po-2026` is in the file (last written 04/12 07:48:11Z) and in the container, so the 04/12 "attribution" fix is in place; bind `D:\claudish-lane-stop`→`/lane-stop` on the container; **`CLAUDISH_NO_ANTHROPIC=1` still set**; **0 cascade armed** by value on both sides; profile without a `fable` entry; last start 14/12 02:07:16Z = the watchdog's proactive restart (4 clients cut, cap 10). **Proposed, not executed** (#1259 thread): at the next natural drained recreate — the profile's `fable` entry, the flag's withdrawal (user Q56 b), a `CLAUDISH_FAILOVER_FABLE` resolving on this seat — behind the hub owner's read of a served native response attributed to this seat | MEASURED from the seat 14/12 09:21–09:39Z: `docker inspect` on the container and the image (image, `Created`, `StartedAt`, `RestartCount`, healthcheck shape, mounts, compose labels), live `/health`, container env by name and by-value comparison with `C:\dev\claudish\.env` (values never printed), `config-view.py` on the profile, client settings (model keys and base URL only), `~/.claudish/drain.log` (12/12 01:44–01:46 local), `watchdog.log` (14/12 03:04–03:07 local), `proactive-restarts.log`, `docker logs -t claudish-proxy` of the whole container life and `scripts/relay-episodes.py` |
 | 2026-12-13 22:10 | po-2024 | **Documentation only — the two engine stops po-2024's sidecar went through today are attributed: the host's `Guard-Commit-Famine` (Maintenance lane, one pass a minute) executed its échelon C (`wsl --shutdown`) on a host memory famine, twice, with no drain.** The guard's own log carries the decision and the gesture: `FAMINE COMMIT : AVAILABLE SEUL avail=2,84 Go (commit=70%) … -> REDEMARRAGE VM WSL (runners+claudish coupes ~5 min, backstop garde logon)` at 11:12:38 local then `wsl --shutdown termine (rc=0, 7424 ms)` at 11:12:46 (10:12:46Z); `URGENCE AVAILABLE SEUL avail=0,68 Go (commit=72%) … REDEMARRAGE VM WSL` at 18:39:37 local then `wsl --shutdown termine (rc=0, 8664 ms)` at 18:39:47 (17:39:47Z). Docker lost its VM at 17:39:39Z and restarted on attempt 1 of 3; `claudish-sidecar` came back at 17:40:01Z — same container, same image `b8f9bc44` (`374754f4227f`), no recreate, in-flight streams cut (not measured). **Where the memory went**: the guard's 17:39:36Z forensics read `vmmemWSL n=1 24,02G dG=+20,1` against a 41-min baseline while every host process group was flat (`Code` −0,2 GB, `node` +0,2 GB, `python` +0,8 GB), and the kernel pools did not move across the restart (8,6 + 13,8 GB before, 8,1 + 13,8 GB after). **Which distro grew is NOT measured** — `Ubuntu` and `docker-desktop` were both running, and the guard's probe read `MemAvailable=2,75 G` inside `Ubuntu`. Excluded by measurement: this seat's Claude Code sessions (0 WSL/Docker stop across 11 shell commands, 17:35–17:40Z), `Guard-Docker-Desktop-Logon` (`engine UP — nominal` 17:38:35Z), the `docker-desktop` watchdog (`Engine sain`, 0 repair since 10/12), the Docker backend process (never killed, same process across), the WSL backup marker (absent). **Consequence for this seat**: while the host is in memory famine a sidecar restart is expected, it is never drained, and it is not attributable from the sidecar's own records — count it from `guard_commit_famine.log` (LOCAL time, UTC+1), never from `drain.log`. This closes, for today's two stops, the open question the 2026-12-05 00:30 row left — `the cause of the engine restart … is not established from this seat`. Reported to the guard's owner on the machine dashboard (`po2024-claudish-warn-famine-20261213T2210Z`, a/b/c asked); no guard script touched. | read-only: `C:\ProgramData\maint-scripts\logs\guard_commit_famine.log` (local stamps; the two action blocks 11:12:38–11:12:54 and 18:38:45–18:41:35 read in full, plus every `wsl --shutdown termine` / `REDEMARRAGE VM` / `ÉCHELON H` line of the day, 25 681 lines); `C:\ProgramData\maint-scripts\logs\commit-famine-forensics-20261213-183936.log` (`kernel: commit=92,6G/127,7G (72%)`, `vmmemWSL n=1 24,02G dG=+20,1`, `wsl -l -v` both distros `Running`); the Docker backend log (rotated file `com.docker.backend.exe.log.20261213-191726.688`: VM stop 17:39:39.190Z, `wsl-bootstrap stopped with exit code 1, did wsl shutdown?`, `restarting (attempt 1 of 3)`, same process before and after); `~/.claudish/docker-events.log` (3 `start` 17:40:01–17:40:02Z, no `die`/`stop` in the window); `~/.claudish/sidecar-host-watchdog.log` (`verdict=HEALTHY` throughout); a read-only forensic reader over every session transcript of the seat for shell commands in 17:35–17:40Z (18 files, 11 commands, 0 naming wsl, 0 lifecycle stop); dashboard `[WARN]` `po2024-claudish-warn-famine-20261213T2210Z` |
