@@ -58,6 +58,195 @@ public static class FeIoOracle {
 }
 '@
     }
+
+    # #1775: the e2e block's stale-scratch sweep lives here so its pins can
+    # call it. Each scratch is `.tmp\pester-failover-events-<PID>`, named after
+    # the run that made it. Rules, each pinned below:
+    #   - a LIVE owner's scratch (its PID still exists) is left alone -- a
+    #     concurrent run of this file keeps its directory;
+    #   - the removal is -Recurse -Force -Confirm:$false, so it can never ASK
+    #     (a hidden runner with no console hung 33 min on the prompt, 16/12);
+    #   - a directory that still cannot be emptied is left alone, its NAME is
+    #     returned, and the call returns (the caller warns);
+    #   - ONLY `pester-failover-events-<PID>` is a scratch. The filter is a
+    #     wildcard and admits more; an entry the runner could not have named
+    #     is refused -- left alone, its name returned, never recursed into.
+    #     Measured on the first cut of #1778 (2ddddab4): a directory that only
+    #     the wildcard admitted was removed recursively, and a name whose
+    #     number does not fit a PID made the sweep THROW (coordinator review);
+    #   - a reparse point is refused the same way: a junction, a symlink or a
+    #     mount point is not a directory of this runner, whatever its name.
+    #     Measured on 2ddddab4: the link was removed on both interpreters (the
+    #     target's file survived on this seat, 17/12).
+    function Remove-FeStaleScratch {
+        param([string]$TmpRoot, [string]$OwnName)
+        $left = New-Object System.Collections.ArrayList
+        foreach ($dir in @(Get-ChildItem -LiteralPath $TmpRoot -Filter 'pester-failover-events-*' -Directory -ErrorAction SilentlyContinue)) {
+            if ($dir.Name -eq $OwnName) { continue }
+            # A reparse point is never a directory of this runner: refused before
+            # anything looks at its name, so no removal is aimed at where it points.
+            if (($dir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { [void]$left.Add($dir.Name); continue }
+            # The owner is the PID the runner printed: digits, no leading zero, no
+            # sign, within Int32. Anything else is not a scratch -- `$owner` must not
+            # fall back to 0, the value that let a foreign directory through.
+            $owner = 0
+            if (-not ($dir.Name -cmatch '^pester-failover-events-([1-9][0-9]*)$' -and [int]::TryParse($Matches[1], [ref]$owner))) { [void]$left.Add($dir.Name); continue }
+            if (@(Get-Process -Id $owner -ErrorAction SilentlyContinue).Count -gt 0) { continue }
+            try { Remove-Item -LiteralPath $dir.FullName -Recurse -Force -Confirm:$false -ErrorAction Stop } catch { }
+            if (Test-Path -LiteralPath $dir.FullName) { [void]$left.Add($dir.Name) }
+        }
+        return @($left)
+    }
+
+    # A PRESERVED fixture root for the sweep's pins: under the repo's gitignored
+    # `.tmp/`, one per running test process, never the real scratch corpus
+    # (`.tmp\pester-failover-events-*`). Every entry a pin sweeps is built by
+    # the pin, in a root of its own, and the entries outlive the run as the
+    # proof. Out of Pester's TestDrive on purpose: its teardown removes the
+    # drive recursively, and a junction fixture must not sit in a tree
+    # something else recurses through.
+    function New-FeSweepFixtureRoot {
+        param([string]$Case)
+        $repo = Split-Path -Parent $script:ScriptsRoot
+        $root = Join-Path $repo ('.tmp\pester-sweep-fixtures-{0}\{1}' -f $PID, $Case)
+        New-Item -ItemType Directory -Path $root -Force | Out-Null
+        return $root
+    }
+}
+
+Describe 'stale-scratch sweep of the e2e block (#1775)' {
+    # The e2e block's BeforeAll sweeps `.tmp\pester-failover-events-*` left by
+    # earlier runs, each scratch named after the run that made it
+    # (`pester-failover-events-<PID>`). Until #1775 it called Remove-Item on
+    # the directory with neither -Recurse nor -Confirm:$false: a directory
+    # that still held a file (a live collector's redirected output, an
+    # orphaned `ping` holding inherited handles) made the cmdlet ASK — and a
+    # hidden runner has no console to answer, so it waited forever (measured
+    # 16/12: 33 min at the #1771 gates). It also swept the scratch of a
+    # CONCURRENT run of the same file. The sweep is Remove-FeStaleScratch
+    # (file-level BeforeAll): it leaves a live owner's scratch alone, never
+    # prompts, sweeps only what the runner named, and returns the name of
+    # every entry it did not remove (could not empty, or refused).
+
+    It 'leaves a LIVE owner''s scratch alone (its PID is still running) and sweeps a dead owner''s' {
+        $deadPid = 200000
+        while (Get-Process -Id $deadPid -ErrorAction SilentlyContinue) { $deadPid++ }
+        $root = Join-Path $TestDrive 'sweep-live'
+        $live = Join-Path $root ('pester-failover-events-{0}' -f $PID)
+        $dead = Join-Path $root ('pester-failover-events-{0}' -f $deadPid)
+        New-Item -ItemType Directory -Path $live | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $dead 'sub') | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $live 'fe-ok.out.log'), 'live')
+        [System.IO.File]::WriteAllText((Join-Path $dead 'sub\fe-ok.out.log'), 'dead')
+        try {
+            $left = @(Remove-FeStaleScratch -TmpRoot $root -OwnName 'pester-failover-events-owner')
+            @($left).Count | Should -Be 0
+            Test-Path -LiteralPath $live | Should -Be $true
+            Test-Path -LiteralPath (Join-Path $live 'fe-ok.out.log') | Should -Be $true
+            Test-Path -LiteralPath $dead | Should -Be $false
+        } finally {
+            Remove-Item -LiteralPath $live -Recurse -Force -Confirm:$false -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $dead) { Remove-Item -LiteralPath $dead -Recurse -Force -Confirm:$false -ErrorAction SilentlyContinue }
+        }
+    }
+
+    It 'never asks: a directory that cannot be emptied is left alone, returned by name, and the call returns' {
+        $deadPid = 200000
+        while (Get-Process -Id $deadPid -ErrorAction SilentlyContinue) { $deadPid++ }
+        $root = Join-Path $TestDrive 'sweep-locked'
+        $name = 'pester-failover-events-{0}' -f $deadPid
+        $d = Join-Path $root $name
+        New-Item -ItemType Directory -Path $d | Out-Null
+        $locked = Join-Path $d 'held.log'
+        [System.IO.File]::WriteAllText($locked, 'held')
+        $fs = [System.IO.File]::Open($locked, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        try {
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $left = @(Remove-FeStaleScratch -TmpRoot $root -OwnName 'pester-failover-events-owner')
+            $sw.Stop()
+            $sw.Elapsed.TotalSeconds | Should -BeLessThan 20
+            @($left) | Should -Contain $name
+            Test-Path -LiteralPath $d | Should -Be $true
+        } finally {
+            $fs.Dispose()
+            Remove-Item -LiteralPath $d -Recurse -Force -Confirm:$false -ErrorAction SilentlyContinue
+        }
+    }
+
+    # Coordinator review of 2ddddab4: the filter `pester-failover-events-*`
+    # admitted more than the runner names, and a name the parser did not
+    # recognise left `$owner` at 0 - the entry went to the recursive removal
+    # all the same. Only `pester-failover-events-<PID>` is a scratch. The
+    # fixtures below are PRESERVED: built in a root of their own, never the
+    # real corpus, and read back after the sweep.
+
+    It 'refuses a name the runner never gives: what only the wildcard admits is left intact, read back, and named' {
+        $deadPid = 200000
+        while (Get-Process -Id $deadPid -ErrorAction SilentlyContinue) { $deadPid++ }
+        $root = Join-Path (New-FeSweepFixtureRoot 'nonconforming') 'tmp'
+        # three entries the wildcard admits and the runner never names: a word,
+        # a dead PID with a leading zero (the runner prints $PID bare), a number
+        # no PID is
+        $kept = @('pester-failover-events-preserved-corpus', ('pester-failover-events-0{0}' -f $deadPid), 'pester-failover-events-99999999999999999999')
+        foreach ($n in $kept) {
+            New-Item -ItemType Directory -Path (Join-Path $root "$n\keep") -Force | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path $root "$n\keep\sentinel.txt"), 'kept')
+        }
+        # positive control in the same root: a runner scratch of a dead owner IS swept
+        $dead = Join-Path $root ('pester-failover-events-{0}' -f $deadPid)
+        New-Item -ItemType Directory -Path (Join-Path $dead 'sub') -Force | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $dead 'sub\fe-ok.out.log'), 'dead')
+        # the capture is a hashtable on purpose: the scriptblock runs in a child scope
+        $capture = @{}
+        { $capture['left'] = @(Remove-FeStaleScratch -TmpRoot $root -OwnName 'pester-failover-events-owner') } | Should -Not -Throw
+        $left = @($capture['left'])
+        foreach ($n in $kept) {
+            Test-Path -LiteralPath (Join-Path $root "$n\keep") | Should -Be $true
+            Get-Content -LiteralPath (Join-Path $root "$n\keep\sentinel.txt") -Raw | Should -Be 'kept'
+            @($left) | Should -Contain $n
+        }
+        Test-Path -LiteralPath $dead | Should -Be $false
+        Write-Host ('  preserved fixtures (kept, never swept): {0}' -f $root)
+    }
+
+    It 'refuses a reparse point: a junction named like a dead owner''s scratch is neither followed nor unlinked, its target read back intact, and named' {
+        $deadPid = 200000
+        while (Get-Process -Id $deadPid -ErrorAction SilentlyContinue) { $deadPid++ }
+        $root = Join-Path (New-FeSweepFixtureRoot 'reparse') 'tmp'
+        $target = Join-Path $root 'target'
+        New-Item -ItemType Directory -Path (Join-Path $target 'keep') -Force | Out-Null
+        $sentinel = Join-Path $target 'keep\sentinel.txt'
+        [System.IO.File]::WriteAllText($sentinel, 'kept')
+        $name = 'pester-failover-events-{0}' -f $deadPid
+        $link = Join-Path $root $name
+        New-Item -ItemType Junction -Path $link -Target $target -ErrorAction Stop | Out-Null
+        try {
+            # the fixture proves itself first: a junction, or the pin has measured nothing
+            $reparse = [System.IO.FileAttributes]::ReparsePoint
+            ((Get-Item -LiteralPath $link -Force).Attributes -band $reparse) | Should -Be $reparse
+            $left = @(Remove-FeStaleScratch -TmpRoot $root -OwnName 'pester-failover-events-owner')
+            Test-Path -LiteralPath $link | Should -Be $true
+            ((Get-Item -LiteralPath $link -Force).Attributes -band $reparse) | Should -Be $reparse
+            Get-Content -LiteralPath $sentinel -Raw | Should -Be 'kept'
+            @($left) | Should -Contain $name
+            Write-Host ('  preserved fixture (target kept, never followed): {0}' -f $target)
+        } finally {
+            # Unlink the junction itself, never its target: the non-recursive
+            # delete of a reparse point removes the link only. The target and
+            # its sentinel stay as the preserved fixture.
+            if (Test-Path -LiteralPath $link) { [System.IO.Directory]::Delete($link, $false) }
+        }
+    }
+
+    It 'the e2e block sweeps through Remove-FeStaleScratch and no Remove-Item targets a stale scratch' {
+        $tk = $null; $pe = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($PSCommandPath, [ref]$tk, [ref]$pe)
+        $sweep = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Remove-FeStaleScratch' }, $true))
+        $call = @($sweep | Where-Object { @($_.CommandElements | Where-Object { $_.Extent.Text -like '*FeScratch*' }).Count -gt 0 })
+        $call.Count | Should -Be 1
+        $bare = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Remove-Item' -and @($x.CommandElements | Where-Object { $_.Extent.Text -like '*stale*' }).Count -gt 0 }, $true))
+        $bare.Count | Should -Be 0
+    }
 }
 
 Describe 'ConvertFrom-DockerLogLine' {
@@ -1288,11 +1477,9 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
             $script:FeScratch = Join-Path $script:FeRepoRoot ('.tmp\pester-failover-events-{0}' -f $PID)
             New-Item -ItemType Directory -Path $script:FeScratch -Force | Out-Null
             $tmpRoot = Join-Path $script:FeRepoRoot '.tmp'
-            foreach ($stale in @(Get-ChildItem -LiteralPath $tmpRoot -Filter 'pester-failover-events-*' -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne (Split-Path -Leaf $script:FeScratch) })) {
-                foreach ($f in @(Get-ChildItem -LiteralPath $stale.FullName -File -ErrorAction SilentlyContinue)) {
-                    Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
-                }
-                try { Remove-Item -LiteralPath $stale.FullName -Force -ErrorAction Stop } catch { }
+            # #1775: never prompts, leaves a live run's scratch alone, names what it could not sweep
+            foreach ($left in @(Remove-FeStaleScratch -TmpRoot $tmpRoot -OwnName (Split-Path -Leaf $script:FeScratch))) {
+                Write-Warning ("#1775: stale scratch left alone - still held, or refused (not a scratch of this runner): {0}" -f $left)
             }
             $script:FeLaunched = New-Object System.Collections.ArrayList
             # Fixture files in the shim dir drive the answers:
