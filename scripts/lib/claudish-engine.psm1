@@ -2388,7 +2388,8 @@ function Get-DockerEventsSilentWindowVerdict {
             The count is MANDATORY: a default would let a caller switch the
             gate off without saying so (#1424 review). A hole already proven
             by the readings outranks it -- the verdict is the same (not read,
-            hold), and the hole is the actionable half.
+            hold), and the hole is the actionable half. `Uncovered` keeps the
+            true count in that branch as well (#1784 review).
     #>
     param(
         [bool]$ProbeAnswered,
@@ -2447,21 +2448,27 @@ function Get-DockerEventsSilentWindowVerdict {
         }
     }
 
+    $readingCount = @($Readings | Where-Object { $null -ne $_ }).Count
     if ($holes.Count -gt 0) {
         $names = @($holes | ForEach-Object { if ($_.Name) { $_.Name } else { $_.Id } }) -join ', '
+        # #1784 review (2) -- the TRUE count, never a literal 0. One proven hole
+        # says nothing about the containers the probe never answered for, and a
+        # caller deciding whether a hold may be lifted must see that the window
+        # was not fully read. (The release decision itself is made on the raw
+        # facts by Test-DockerEventsProbeCoverage, in whichever order this
+        # function went.)
         return [PSCustomObject]@{
             Ok               = $false
             Verdict          = 'unknown'
             Reason           = 'silent-window-but-container-restarted'
             Note             = ('docker events returned nothing, yet {0} container(s) started inside the window: {1} -- the event stream lost them; the watermark is held so the next tick re-reads the range' -f $holes.Count, $names)
             Holes            = @($holes)
-            Uncovered        = 0
+            Uncovered        = [math]::Max(0, ($ExpectedCount - $readingCount))
         }
     }
 
     # Count gate, AFTER the holes: a hole the readings did prove is the
     # actionable half and carries the same verdict (not read, hold).
-    $readingCount = @($Readings | Where-Object { $null -ne $_ }).Count
     if ($readingCount -lt $ExpectedCount) {
         $missing = $ExpectedCount - $readingCount
         return [PSCustomObject]@{
@@ -2507,6 +2514,12 @@ function Get-DockerEventsEngineIdentityVerdict {
                                      the hole must be visible, not implied).
         The Host ID changes when the daemon's state is recreated and the
         ServerVersion when only the binary is; either is enough.
+
+        `Unchanged` is the only answer that PROVES a stable identity: true on
+        the last branch alone. It is false for a mute probe (nothing was
+        measured) and for a first identity (nothing to compare with), where
+        `-not Replaced` is true as well -- #1784 review (3): a gate written as
+        `-not Replaced` accepted both and lifted a hold on no measurement.
     #>
     param(
         [string]$Identity,
@@ -2517,15 +2530,292 @@ function Get-DockerEventsEngineIdentityVerdict {
     $prev = ([string]$PreviousIdentity).Trim()
 
     if ([string]::IsNullOrWhiteSpace($now)) {
-        return [PSCustomObject]@{ Known = $false; Replaced = $false; Reason = 'engine identity unreadable -- a replacement cannot be told from a restart' }
+        return [PSCustomObject]@{ Known = $false; Replaced = $false; Unchanged = $false; Reason = 'engine identity unreadable -- a replacement cannot be told from a restart' }
     }
     if ([string]::IsNullOrWhiteSpace($prev)) {
-        return [PSCustomObject]@{ Known = $true; Replaced = $false; Reason = ('first identity recorded: {0}' -f $now) }
+        return [PSCustomObject]@{ Known = $true; Replaced = $false; Unchanged = $false; Reason = ('first identity recorded: {0}' -f $now) }
     }
     if ($now -ne $prev) {
-        return [PSCustomObject]@{ Known = $true; Replaced = $true; Reason = ('engine replaced since the previous tick: {0} -> {1}' -f $prev, $now) }
+        return [PSCustomObject]@{ Known = $true; Replaced = $true; Unchanged = $false; Reason = ('engine replaced since the previous tick: {0} -> {1}' -f $prev, $now) }
     }
-    return [PSCustomObject]@{ Known = $true; Replaced = $false; Reason = 'engine identity unchanged' }
+    return [PSCustomObject]@{ Known = $true; Replaced = $false; Unchanged = $true; Reason = 'engine identity unchanged' }
+}
+
+function Select-DockerEventsWrittenStarts {
+    <#
+    .SYNOPSIS
+        One (Id, At) record per container `start` event a tick is about to
+        append to its journal. PURE.
+    .DESCRIPTION
+        #1770 (measured po-2024, 2026-12-16): the tick that found the engine
+        REPLACED wrote the new engine's own three `start` events and held the
+        watermark (#1399). From seven ticks on the daemon ring no longer
+        returned them, and the cross-check re-found those same starts as
+        "holes": an event the journal HOLDS was being reported as withheld,
+        and rc=1 ran until an unrelated container moved the watermark.
+
+        The evidence that ends such a hold is the journal, not a time bound: a
+        start this collector wrote is an event the stream did return. This
+        function lists what a tick wrote, so the state can remember it for the
+        ticks that follow (see Get-DockerEventsUnrecoverableDisposition).
+
+        `At` is the EVENT instant, truncated to the millisecond from
+        `timeNano`. Whole-number arithmetic on purpose: the instant has
+        nineteen digits and a double keeps sixteen.
+
+        `Id` is `Actor.ID`: 64 characters on 459 of 459 journaled starts, and
+        the same 64 as the StartedAt probe's `.Id` for 3 of 3 listed
+        containers (measured po-2024, 2026-12-17).
+    #>
+    param($Events = @())
+
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $out = @()
+    foreach ($e in @($Events)) {
+        if ($null -eq $e) { continue }
+        $action = ''; $id = ''
+        $tn = [int64]0
+        try { $action = [string]$e.Action; $id = ([string]$e.ContainerId).Trim(); $tn = [int64]$e.TimeNano } catch { continue }
+        if ((Get-DockerEventActionName -Action $action).ToLowerInvariant() -ne 'start') { continue }
+        if ($tn -le 0 -or -not $id) { continue }
+        $rem = [int64]0
+        $ms = [System.Math]::DivRem($tn, [int64]1000000, [ref]$rem)
+        $at = [System.DateTimeOffset]::FromUnixTimeMilliseconds($ms).UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
+        $out += [PSCustomObject]@{ Id = $id; At = $at }
+    }
+    # No start is NO OUTPUT (so @(...) counts 0); the same array discipline as
+    # ConvertFrom-DockerStartedAtProbe.
+    if ($out.Count -eq 0) { return }
+    return ,$out
+}
+
+function Select-DockerEventsKeptStarts {
+    <#
+    .SYNOPSIS
+        The starts that stay on record for the ticks that follow (#1770,
+        #1784). PURE.
+    .DESCRIPTION
+        Inputs: the record the previous state carried (Carried: @{ Id; At },
+        normalized by the collector), the starts THIS tick wrote (Tick: the
+        output of Select-DockerEventsWrittenStarts) and the watermark the tick
+        ended on.
+
+          - a start at-or-BEFORE the watermark is spent: no later window can
+            contain it, so it leaves the record. An Ok tick advances the
+            watermark past its own starts at once -- nothing is kept, and only
+            a tick that HOLDS the watermark leaves a record behind;
+          - the rest is ordered by instant and the cap keeps the NEWEST
+            (default 200, the size of the Seen ring), whichever tick wrote
+            them. A start the cap drops is then, for a later tick, a hole with
+            no evidence: the hold stays. The safe side;
+          - an instant that does not parse is kept -- never pruned by a date
+            it does not have. At the decision
+            (Get-DockerEventsUnrecoverableDisposition) it is dropped as
+            unreadable; here it ages out first;
+          - FromTick counts the KEPT starts this tick wrote. It is what makes
+            the collector's "STARTS ON RECORD" line true: a tick that wrote
+            starts the watermark already passed says 0, never what it wrote.
+
+        A watermark that is empty or does not parse prunes nothing.
+    #>
+    param(
+        $Carried = @(),
+        $Tick = @(),
+        [string]$WatermarkUtc = '',
+        [int]$Cap = 200
+    )
+    $styles = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $wm = $null
+    if (-not [string]::IsNullOrWhiteSpace($WatermarkUtc)) {
+        try { $wm = [datetime]::Parse($WatermarkUtc, $inv, $styles) } catch { $wm = $null }
+    }
+    $carried = @($Carried)
+    $nCarried = $carried.Count
+    $dated = @()
+    $idx = 0
+    foreach ($w in (@($carried) + @($Tick))) {
+        $isTick = ($idx -ge $nCarried)
+        $idx++
+        if ($null -eq $w) { continue }
+        $id = ''
+        $at = ''
+        try { $id = ([string]$w.Id).Trim() } catch { $id = '' }
+        try { $at = [string]$w.At } catch { $at = '' }
+        $atDt = $null
+        if (-not [string]::IsNullOrWhiteSpace($at)) {
+            try { $atDt = [datetime]::Parse($at, $inv, $styles) } catch { $atDt = $null }
+        }
+        if ($null -ne $wm -and $null -ne $atDt -and $atDt -le $wm) { continue }
+        $dated += [PSCustomObject]@{ At = $atDt; Id = $id; AtText = $at; Tick = $isTick }
+    }
+    $dated = @($dated | Sort-Object -Property At)
+    if ($Cap -gt 0 -and $dated.Count -gt $Cap) { $dated = @($dated | Select-Object -Last $Cap) }
+    $kept = @($dated | ForEach-Object { [PSCustomObject]@{ Id = $_.Id; At = $_.AtText } })
+    $fromTick = @($dated | Where-Object { $_.Tick }).Count
+    return ,@{ Kept = @($kept); FromTick = [int]$fromTick }
+}
+
+function Test-DockerEventsProbeCoverage {
+    <#
+    .SYNOPSIS
+        Did the StartedAt probe answer for EVERY container the list named? PURE.
+    .DESCRIPTION
+        `docker ps -aq` prints SHORT ids (12 characters) and the probe's `.Id`
+        is the full 64 (both measured po-2024, 2026-12-17), so coverage is a
+        PREFIX question, not a count: a listed id is covered when one reading's
+        Id starts with it. A count alone would call a window complete whose
+        readings happened to number as many as its containers.
+
+        #1784 review (2): Get-DockerEventsSilentWindowVerdict answered the
+        holes it had proven BEFORE its count gate, with `Uncovered = 0` in that
+        branch. One written hole was enough to release a window whose other
+        containers had never been inspected. This function answers the coverage
+        question on the raw facts, whatever order the verdict went in.
+
+        An empty list is complete: a daemon that reports no container has left
+        none uncovered.
+    #>
+    param([string[]]$Ids = @(), $Readings = @())
+
+    $have = @()
+    foreach ($r in @($Readings)) {
+        if ($null -eq $r) { continue }
+        $rid = ''
+        try { $rid = ([string]$r.Id).Trim() } catch { $rid = '' }
+        if ($rid) { $have += $rid }
+    }
+
+    $uncovered = @()
+    foreach ($listed in @($Ids)) {
+        $short = ([string]$listed).Trim()
+        if (-not $short) { continue }
+        $found = $false
+        foreach ($rid in $have) {
+            if ($rid.StartsWith($short, [System.StringComparison]::Ordinal)) { $found = $true; break }
+        }
+        if (-not $found) { $uncovered += $short }
+    }
+    return [PSCustomObject]@{ Complete = ($uncovered.Count -eq 0); Uncovered = $uncovered.Count; UncoveredIds = @($uncovered) }
+}
+
+function Get-DockerEventsUnrecoverableDisposition {
+    <#
+    .SYNOPSIS
+        Decide whether a silent window's holes are starts the collector has
+        ALREADY WRITTEN -- and so whether #1399's hold may be lifted. PURE.
+    .DESCRIPTION
+        #1770 (measured po-2024, 2026-12-16): after `engine-replaced`, the held
+        watermark outlives what the daemon ring can still return. Every following
+        tick re-finds the same starts, the silent-window cross-check contradicts
+        the silence, and rc=1 runs until an unrelated lifecycle event moves the
+        watermark -- the alarm ends on unrelated activity, not on a decision.
+
+        The first cut closed the range by TIME: every start before the window
+        close of the engine-replaced tick was named unrecoverable. The
+        coordinator's review of 41ab9ad3 (#1784) refused that, three times:
+
+          (1) that instant bounds the end of a collection; it is not a proven
+              replacement instant. A start the NEW engine made before it, and
+              that the stream withheld, was written off with the others.
+          (2) the verdict answered its known holes before its coverage check,
+              with `Uncovered = 0`: one hole was enough to release a window
+              whose other containers had never been inspected.
+          (3) `-not Replaced` also accepted a mute identity probe, which
+              measures nothing.
+
+        So the decision is made on what is WRITTEN, not on where the clock
+        stood. Measured on the seat (2026-12-17): in the real incident the
+        three "holes" ARE the three `start` events the replacement tick wrote
+        (same 64-character Id, 3 of 3), each logged 264 ms to 1.3 s AFTER its
+        `StartedAt`, none before.
+
+          - RULE O: a hole (container Id, StartedAt) is already written when a
+            start of the SAME 64-character Id is on record with an event
+            instant AT OR AFTER the StartedAt. No tolerance, by design. A later
+            restart of the same container has a later StartedAt than the event
+            written for the start before it, and is NOT covered by that record.
+          - CLOSE only when there is at least one hole, every hole is already
+            written, the engine identity was MEASURED and is UNCHANGED since
+            the previous tick, and the probe covered every listed container.
+          - anything else holds. A missing proof never lifts a hold.
+
+        `Released` and `Unexplained` are journal facts: both are computed
+        whatever the preconditions say, so a caller can name why the hold
+        stays.
+
+        An engine never replaced, or a state written before the record
+        existed, has no record: every hole is unexplained and #1399's hold is
+        the only verdict -- preserved by construction.
+    #>
+    param(
+        $Holes = @(),
+        $WrittenStarts = @(),
+        [Parameter(Mandatory = $true)][bool]$IdentityStable,
+        [Parameter(Mandatory = $true)][bool]$CoverageComplete
+    )
+
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $styles = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
+
+    $holes = @($Holes | Where-Object { $null -ne $_ })
+    if ($holes.Count -eq 0) {
+        # Nothing to close: the silent window found no hole, so there is no
+        # range decision to make.
+        return [PSCustomObject]@{ Close = $false; Reason = 'no-holes'; Released = @(); Unexplained = @() }
+    }
+
+    # The record, normalized: an entry without a readable Id or instant is no
+    # evidence and is dropped rather than guessed.
+    $record = @()
+    foreach ($w in @($WrittenStarts)) {
+        if ($null -eq $w) { continue }
+        $wid = ''; $wat = ''
+        try {
+            $wid = ([string]$w.Id).Trim()
+            $wat = [string](ConvertTo-DockerSinceInstant -Value $w.At)
+        } catch { continue }
+        if (-not $wid -or [string]::IsNullOrWhiteSpace($wat)) { continue }
+        $record += [PSCustomObject]@{ Id = $wid; At = $wat }
+    }
+
+    $released = @()
+    $unexplained = @()
+    foreach ($h in $holes) {
+        $hid = ''; $sTxt = ''
+        try {
+            $hid = ([string]$h.Id).Trim()
+            $sTxt = [string](ConvertTo-DockerSinceInstant -Value $h.StartedAtUtc)
+        } catch { $hid = ''; $sTxt = '' }
+        $s = $null
+        if (-not [string]::IsNullOrWhiteSpace($sTxt)) { try { $s = [datetime]::Parse($sTxt, $inv, $styles) } catch { $s = $null } }
+
+        $written = $false
+        if ($hid -and $null -ne $s) {
+            foreach ($w in $record) {
+                if ($w.Id -cne $hid) { continue }
+                $at = $null
+                try { $at = [datetime]::Parse($w.At, $inv, $styles) } catch { $at = $null }
+                if ($null -ne $at -and $at -ge $s) { $written = $true; break }
+            }
+        }
+        if ($written) { $released += $h } else { $unexplained += $h }
+    }
+
+    if ($record.Count -eq 0) {
+        # Never replaced, or a state older than the record: #1399 -- hold.
+        return [PSCustomObject]@{ Close = $false; Reason = 'no-written-starts'; Released = @($released); Unexplained = @($unexplained) }
+    }
+    if ($unexplained.Count -gt 0) {
+        return [PSCustomObject]@{ Close = $false; Reason = 'start-not-written'; Released = @($released); Unexplained = @($unexplained) }
+    }
+    if (-not $IdentityStable) {
+        return [PSCustomObject]@{ Close = $false; Reason = 'identity-not-stable'; Released = @($released); Unexplained = @($unexplained) }
+    }
+    if (-not $CoverageComplete) {
+        return [PSCustomObject]@{ Close = $false; Reason = 'coverage-incomplete'; Released = @($released); Unexplained = @($unexplained) }
+    }
+    return [PSCustomObject]@{ Close = $true; Reason = 'all-starts-already-written'; Released = @($released); Unexplained = @() }
 }
 
 function Get-DockerEventGroupVerdict {
@@ -6079,6 +6369,10 @@ Export-ModuleMember -Function @(
     'ConvertFrom-DockerStartedAtProbe'
     'Get-DockerEventsSilentWindowVerdict'
     'Get-DockerEventsEngineIdentityVerdict'
+    'Get-DockerEventsUnrecoverableDisposition'
+    'Select-DockerEventsWrittenStarts'
+    'Test-DockerEventsProbeCoverage'
+    'Select-DockerEventsKeptStarts'
 
     'ConvertFrom-DockerLogLine'
     'Select-FailoverLines'

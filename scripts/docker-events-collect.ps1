@@ -63,6 +63,15 @@
 # the journal says (`engine-replaced`) instead of implying. A window wider than
 # 1.5x the cadence is flagged `Gap` (the tick that should have covered it never
 # ran).
+#
+# A CONTRADICTED SILENCE MAY BE A START ALREADY WRITTEN (#1770, #1784). After
+# `engine-replaced` the held watermark outlives what the daemon ring can still
+# return, and the cross-check re-finds as "holes" the very starts the
+# replacement tick wrote. The state keeps those starts on record
+# (`WrittenStarts`); a later tick that measures the SAME engine and reads every
+# listed container closes the range (`engine-replaced-range-closed`). A proof
+# that is missing -- a start not on record, a mute probe, a container not read
+# -- holds, exactly as #1399 always did.
 
 param(
     # Root of the .claudish directory this writes into. Cannot be derived at
@@ -202,6 +211,26 @@ function Invoke-RotationIfNeeded {
 $tickStart = (Get-Date).ToUniversalTime()
 $state = Read-CollectorState
 
+# #1770 -- the starts a previous tick WROTE and that are still ahead of the
+# watermark (WrittenStarts), read once and normalized: the state may hold a
+# [datetime] from the JSON round-trip. This is the journal's own answer to a
+# hole -- a start the collector wrote is an event the stream did return. No
+# record (an engine never replaced, or a state from before the record existed)
+# leaves every hole unexplained, and #1399's hold is the only verdict.
+$carriedStarts = @()
+if ($null -ne $state) {
+    $rawStarts = @()
+    try { $rawStarts = @($state.WrittenStarts) } catch { $rawStarts = @() }
+    foreach ($w in @($rawStarts)) {
+        if ($null -eq $w) { continue }
+        try {
+            $wid = ([string]$w.Id).Trim()
+            $wat = [string](ConvertTo-DockerSinceInstant -Value $w.At)
+            if ($wid -and -not [string]::IsNullOrWhiteSpace($wat)) { $carriedStarts += [PSCustomObject]@{ Id = $wid; At = $wat } }
+        } catch { }
+    }
+}
+
 $sinceUtc = ''
 $sinceSource = 'lookback'
 if ($null -ne $state) {
@@ -281,6 +310,10 @@ if (-not $identityCheck.Known) { $storedIdentity = $prevIdentity }
 
 $silentCheck = $null
 $newHoles = @()
+# #1784 review (2) -- did the probe read EVERY container the list named? False
+# until the readings say otherwise, so a window that was not fully read can
+# never lift a hold.
+$coverageComplete = $false
 if ($parsed.Count -eq 0 -and $res.Ok) {
     $probeAnswered = $false
     $probeReason = ''
@@ -297,6 +330,8 @@ if ($parsed.Count -eq 0 -and $res.Ok) {
         $expectedCount = @($ids).Count
         if ($ids.Count -eq 0) {
             $probeAnswered = $true
+            # No container listed, none left unread.
+            $coverageComplete = $true
         }
         else {
             # Template carries no space and no double quote: see
@@ -312,6 +347,11 @@ if ($parsed.Count -eq 0 -and $res.Ok) {
                 # (measured 2026-12-04 on the reviewer's seat, #1424 review,
                 # where `docker ps -aq` returns 65).
                 $readings = ConvertFrom-DockerStartedAtProbe -Lines $startedProbe.Lines
+                # #1784 review (2) -- asked on the raw facts, by id. The verdict
+                # answers the holes it proved before its count gate, and "one
+                # hole found" must never read as "the window was inspected".
+                $cov = Test-DockerEventsProbeCoverage -Ids $ids -Readings $readings
+                $coverageComplete = [bool]$cov.Complete
             }
             else { $probeReason = $startedProbe.Reason }
         }
@@ -328,9 +368,36 @@ if ($parsed.Count -eq 0 -and $res.Ok) {
     $newHoles = @($silentCheck.Holes)
 }
 
+# #1770 -- a contradicted silence may be a start the collector has ALREADY
+# WRITTEN. After `engine-replaced`, the held watermark outlives what the daemon
+# ring can still return: every following tick re-finds the same starts, the
+# cross-check contradicts the silence, and rc=1 runs until an unrelated
+# lifecycle event moves the watermark. The decision is the journal's
+# (Get-DockerEventsUnrecoverableDisposition): every hole on record as written,
+# the identity MEASURED and unchanged since the previous tick, every listed
+# container read -> the hold is lifted, the reason names the closure, the
+# watermark advances. Anything else holds (#1784 review: a time bound is not a
+# proof, a mute probe is not a measurement, a hole found is not a window read).
+# Only the holes that are NOT written are journaled: a start whose event the
+# stream returned is not a hole.
+$disposition = $null
+$closedRange = $false
+if ($null -ne $silentCheck) {
+    $disposition = Get-DockerEventsUnrecoverableDisposition -Holes @($silentCheck.Holes) -WrittenStarts $carriedStarts -IdentityStable ([bool]$identityCheck.Unchanged) -CoverageComplete $coverageComplete
+    if ($disposition.Close) {
+        $res.Ok = $true
+        $res.Reason = 'engine-replaced-range-closed'
+        $closedRange = $true
+    }
+    $newHoles = @($disposition.Unexplained)
+}
+
 if ($identityCheck.Replaced) {
     # Nothing to recover, but the gap must be visible: a `--since` into the
-    # replaced daemon's history will never return it.
+    # replaced daemon's history will never return it. The watermark is held
+    # (#1399). The starts THIS tick writes are put on record below
+    # (WrittenStarts): they are what a later tick needs to tell a written start
+    # from a withheld one.
     if ($res.Ok) {
         $res.Ok = $false
         $res.Reason = 'engine-replaced'
@@ -359,6 +426,17 @@ if ($sel.Kept.Count -gt 0) {
 
 $watermark = Get-DockerEventsNextSince -Events $sel.Kept -KillInstantUtc $killInstant -PreviousSinceUtc $sinceUtc -InvocationOk $res.Ok
 
+# #1770 -- the journal's own record: every start this tick wrote, plus the ones
+# carried, kept only while they are still AHEAD of the new watermark. Once the
+# watermark has passed a start's instant no later window can contain that start,
+# so the record is spent exactly when the range closes (the watermark advances
+# past it). An Ok tick that writes a start advances past it at once: nothing
+# is kept, and only a tick that HOLDS the watermark leaves a record behind.
+$tickStarts = Select-DockerEventsWrittenStarts -Events $sel.Kept
+$keptRecord = Select-DockerEventsKeptStarts -Carried $carriedStarts -Tick $tickStarts -WatermarkUtc ([string]$watermark.SinceUtc)
+try { $keptStarts = @($keptRecord.Kept) } catch { $keptStarts = @() }
+try { $keptFromTick = [int]$keptRecord.FromTick } catch { $keptFromTick = 0 }
+
 # The group verdict is recorded as EVIDENCE, never as an attribution. It says
 # whether many distinct containers moved together — the 2026-08-30 error was
 # reading exactly that as a targeted action and naming a lane.
@@ -369,7 +447,13 @@ $verdict = Get-DockerEventGroupVerdict -Events $parsed -GroupSpanMs 1000 -MinCon
 # read (#1399).
 $unknownNotes = @()
 if ($identityCheck.Replaced) { $unknownNotes += $identityCheck.Reason }
-if ($null -ne $silentCheck -and -not $silentCheck.Ok) { $unknownNotes += $silentCheck.Note }
+if ($null -ne $silentCheck -and -not $silentCheck.Ok) {
+    if ($closedRange) {
+        # The window itself returned nothing; the note says why that is not a hole.
+        $unknownNotes += ('the window returned nothing and all {0} start(s) inside it are on record as written by an earlier tick -- range closed, watermark advanced (#1770)' -f @($disposition.Released).Count)
+    }
+    else { $unknownNotes += $silentCheck.Note }
+}
 if ($unknownNotes.Count -gt 0) {
     $verdict = [PSCustomObject]@{
         Verdict            = 'unknown'
@@ -453,12 +537,36 @@ foreach ($h in @($newHoles)) {
 }
 if ($HolesCap -gt 0 -and $allHoles.Count -gt $HolesCap) { $allHoles = @($allHoles | Select-Object -Last $HolesCap) }
 $newState | Add-Member NoteProperty Holes @($allHoles) -Force
+# #1770 -- the starts on record (see WrittenStarts above). Written even when
+# empty, so a reader never has to tell "none" from "unknown".
+$newState | Add-Member NoteProperty WrittenStarts @($keptStarts) -Force
 Write-CollectorState -State $newState
 
 Invoke-RotationIfNeeded
 
-foreach ($h in @($addedHoles)) {
-    Write-Output ("[docker-events] HOLE container={0} id={1} startedAt={2} restartCount={3} -- the event stream returned nothing for a window that contains this start; watermark held, the next tick re-reads it (#1399)" -f $h.Name, $h.Id, $h.StartedAtUtc, $h.RestartCount)
+if ($closedRange) {
+    # #1770 -- the range is closed: name the window, what released it and the
+    # watermark it advanced to. Nothing is journaled as a hole: every start
+    # inside was written by an earlier tick. The watermark is NOT held here, so
+    # the per-hole "watermark held" line below would be a lie; this line
+    # replaces it.
+    $newestStarted = ''
+    foreach ($h in @($disposition.Released)) { $newestStarted = [string]$h.StartedAtUtc }
+    Write-Output ("[docker-events] RANGE CLOSED engine-replaced -- {0} start(s) re-found inside the held window {1} .. {2} are on record as written by an earlier tick (last startedAt={3}); none unexplained; watermark advanced to {4}, the hold is broken (#1770)" -f @($disposition.Released).Count, $sinceUtc, $killInstant, $newestStarted, $watermark.SinceUtc)
+}
+else {
+    # Some re-found starts are on record but the hold stays: say which proof is
+    # missing. The HOLE lines that follow name only the starts NOT written.
+    if ($null -ne $disposition -and @($disposition.Released).Count -gt 0) {
+        $nRel = @($disposition.Released).Count
+        Write-Output ("[docker-events] HOLDS engine-replaced -- {0} of {1} start(s) re-found in the window are on record as written; the hold stays: {2} (#1770)" -f $nRel, ($nRel + @($disposition.Unexplained).Count), $disposition.Reason)
+    }
+    foreach ($h in @($addedHoles)) {
+        Write-Output ("[docker-events] HOLE container={0} id={1} startedAt={2} restartCount={3} -- the event stream returned nothing for a window that contains this start; watermark held, the next tick re-reads it (#1399)" -f $h.Name, $h.Id, $h.StartedAtUtc, $h.RestartCount)
+    }
+}
+if ($keptFromTick -gt 0) {
+    Write-Output ("[docker-events] STARTS ON RECORD -- {0} start event(s) written by this tick are ahead of the held watermark {1}; a later tick that re-finds them will not call them withheld (#1770)" -f $keptFromTick, $watermark.SinceUtc)
 }
 if ($null -ne $silentCheck -and [int]$silentCheck.Uncovered -gt 0) {
     Write-Output ("[docker-events] PROBE INCOMPLETE {0} container(s) answered no complete StartedAt block for this window -- those containers are NOT covered by the silent-window check; watermark held (#1424 review)" -f [int]$silentCheck.Uncovered)
