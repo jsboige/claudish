@@ -161,6 +161,32 @@ param(
     # Get-FailoverWindowUntil; a pin holds the two together.
     [int]$SliceMinutes = 30,
 
+    # #1807 - the RIGHT EDGE of an up-to-date window settles for this many
+    # seconds before it is read: until = min(window start - SettleSeconds,
+    # since + slice). An up-to-date tick used to close its window AT its own
+    # start and read that instant. Read from the hub's History by the
+    # coordinator (issue #1807, 18/12 15:46-20:01Z - reported, not measured
+    # on this seat): eight up-to-date ticks of twenty ended `doors-disagree`
+    # - door 2, read seconds later, held 1 to 20 lines of the window that
+    # door 1 lacked - and wrote nothing; the tick 15 minutes later re-read
+    # the same window and closed it. Every window bounded in the past closed.
+    # The watermark rule does not move: a tick certifies only up to its
+    # `until` and the next one starts there, so the settle delays a
+    # certification and never skips a line. Its cost is `settle` of watermark
+    # on an up-to-date seat - far below the drain's lag guard (120 min) and
+    # than its own catch-up stop (one slice).
+    # The default is the order of magnitude the issue names, taken with room
+    # for a seat more loaded than any it was read on: on po-2024 (18/12
+    # 21:18-21:22Z, a quiet relay seat, tail path) the read bounded at the
+    # tick's instant and taken 0.5 s later already held every line a
+    # reference read held 12 s later, over 8 ticks. The hub's own figure is
+    # read in `History` after the deploy (#1807 AC3). The value is carried in
+    # each tick's record, so a seat reads the one it runs by VALUE.
+    # 0 (or less) = the pre-#1807 shape. Same knob in the module's
+    # Get-FailoverWindowUntil and Test-FailoverSliceSaturated; a pin holds
+    # the three together.
+    [int]$SettleSeconds = 60,
+
     # Floor of the adaptive slice (#1605). A read killed at its bound halves
     # the slice down to here and no further: below a few minutes one tick
     # buys less backlog than the schedule adds, so the ladder must stop.
@@ -511,12 +537,23 @@ $windowStartUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fff
 # min(window start, since + SliceMinutes): an up-to-date collector reads
 # exactly the window it read before, a backlog catches up one slice — two
 # cadences — per tick.
-# Both bounds are rendered before the call, so a line written during it is
-# neither read twice nor skipped (the ring drops a boundary re-read).
-$untilUtc = Get-FailoverWindowUntil -SinceUtc $sinceUtc -WindowStartUtc $windowStartUtc -SliceMinutes $currentSlice
+# ...AND THE RIGHT EDGE SETTLES (#1807). The window start of an up-to-date
+# tick is the instant itself: lines stamped just before it can reach the log
+# after door 1 has read, and door 2 (seconds later) then holds lines of the
+# window that door 1 lacks - `doors-disagree`, watermark held, a tick spent
+# for nothing (hub, 18/12: eight ticks of twenty). The close is held
+# SettleSeconds behind the window start; a backlog window is unchanged. The
+# settle only widens the overlap a tick already had through the read's own
+# latency: each window opens where the previous one closed, and the ring
+# drops a line read on both sides of that boundary.
+$untilUtc = Get-FailoverWindowUntil -SinceUtc $sinceUtc -WindowStartUtc $windowStartUtc -SliceMinutes $currentSlice -SettleSeconds $SettleSeconds
 # Both forms are fixed-width UTC: ordinal order is chronological order. True =
-# this tick read a whole slice and left backlog behind for the next one.
-$sliceSaturated = ([string]::CompareOrdinal($untilUtc, $windowStartUtc) -lt 0)
+# this tick read a whole slice and left backlog behind for the next one. The
+# comparison is the module's, against the SETTLED edge (#1807): an up-to-date
+# tick now closes BEFORE its window start, and must still read as "it read
+# its own window" - against the raw start every tick would say it left
+# backlog, and the slice would never reset to its default.
+$sliceSaturated = Test-FailoverSliceSaturated -UntilUtc $untilUtc -WindowStartUtc $windowStartUtc -SettleSeconds $SettleSeconds
 $budgetExhausted = $false
 # "This tick killed its own window read" - the ONLY signal that shrinks the
 # slice (#1605). A refused docker or an inconclusive probe is not a read-rate
@@ -1787,6 +1824,9 @@ $record = [PSCustomObject]@{
     # time — readable days later, when the burst itself is long over.
     UntilUtc         = $untilUtc
     SliceSaturated   = $sliceSaturated
+    # #1807: the settle this tick closed its right edge with (seconds, 0 =
+    # none). A seat reads the value it runs by VALUE, from its own history.
+    SettleSeconds    = $SettleSeconds
     # #1605: the slice this tick asked for, the one the next tick will ask
     # for, why it moved, and how long the window read took. A run of
     # NextSliceMinutes < SliceMinutes is a degraded read being survived;

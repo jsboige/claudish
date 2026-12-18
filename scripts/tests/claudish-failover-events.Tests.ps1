@@ -1789,7 +1789,7 @@ exit /b 0
                 return [PSCustomObject]@{ Since = $since; StateText = $state }
             }
 
-            function Start-FeCollector([string]$Tag, [int]$BudgetSec = 0, [string]$HealthUrl = 'http://127.0.0.1:1/health', [int]$DockerTimeoutSec = 0, [int]$IoPriority = -99, [int]$StateMaxBytes = 0, [string]$TailDepths = '', [int]$ReachFitMaxProbes = -99) {
+            function Start-FeCollector([string]$Tag, [int]$BudgetSec = 0, [string]$HealthUrl = 'http://127.0.0.1:1/health', [int]$DockerTimeoutSec = 0, [int]$IoPriority = -99, [int]$StateMaxBytes = 0, [string]$TailDepths = '', [int]$ReachFitMaxProbes = -99, [int]$SettleSeconds = -99) {
                 $out = Join-Path $script:FeScratch ('fe-{0}.out.log' -f $Tag)
                 $err = Join-Path $script:FeScratch ('fe-{0}.err.log' -f $Tag)
                 [void]$script:FeLaunched.Add($out)
@@ -1810,7 +1810,9 @@ exit /b 0
                 if ($TailDepths -ne '') { $a += @('-TailDepths', $TailDepths) }
                 # #1701 B1: -99 = "not passed" (0 = the search is off).
                 if ($ReachFitMaxProbes -ne -99) { $a += @('-ReachFitMaxProbes', "$ReachFitMaxProbes") }
-                $argLine = (@($a | ForEach-Object { '"' + $_ + '"' })) -join ' '
+                # #1807: -99 = "not passed" (0 = no settle, the pre-#1807 shape).
+                if ($SettleSeconds -ne -99) { $a += @('-SettleSeconds', "$SettleSeconds") }
+                $argLine =(@($a | ForEach-Object { '"' + $_ + '"' })) -join ' '
                 $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -WindowStyle Hidden `
                     -WorkingDirectory $script:ScriptsRoot -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
                 $null = $p.Handle
@@ -2759,7 +2761,16 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
             $out | Should -Match '\[failover-events\] ok since=.* coherence=coherent-silent'
             $st = Read-FeState
             $st.WatermarkReason | Should -Be 'window-start'
-            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -BeGreaterThan (ConvertTo-DockerSinceInstant ($t0.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [System.Globalization.CultureInfo]::InvariantCulture)))
+            # #1807: the close is no longer the tick's start but the SETTLED
+            # edge - its start held back by the settle it ran with. The tick
+            # still ADVANCES, from -10 min to a settle behind now, and says
+            # it read its own window.
+            $feStyles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+            $feInv = [System.Globalization.CultureInfo]::InvariantCulture
+            $feAt = [datetime]::Parse((ConvertTo-DockerSinceInstant $st.Last.AtUtc), $feInv, $feStyles)
+            $feSince = [datetime]::Parse((ConvertTo-DockerSinceInstant $st.SinceUtc), $feInv, $feStyles)
+            $feSince | Should -BeGreaterThan ($t0.AddMinutes(-2))
+            ([Math]::Abs(($feAt - $feSince).TotalSeconds - $st.Last.SettleSeconds) -lt 1) | Should -Be $true -Because ('the watermark must land the settle behind the tick start; got {0:c} s for a settle of {1}' -f ($feAt - $feSince), $st.Last.SettleSeconds)
             $st.Last.SliceSaturated | Should -Be $false
             $st.Last.TailDepth | Should -Be 100
         }
@@ -3243,10 +3254,15 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
             # an earlier slice — a mid-slice tail line would be correctly
             # stale on the third tick.
             Write-FeShimLines 'tail_out.txt' @((Get-FeStamp ($now.AddMinutes(60))) + ' [Request] pid=1 reqN=99 model=x')
+            # #1807: this walk is pinned in the shape BEFORE the right edge
+            # settled - `-SettleSeconds 0` is "today's behaviour", and the
+            # four ticks below are that claim's end-to-end proof. Under the
+            # DEFAULT settle the same walk ends one tick sooner: the next test.
+            $settle = @{ SettleSeconds = 0 }
 
             $remaining = @()
             for ($tick = 1; $tick -le 5; $tick++) {
-                $run = Start-FeCollector -Tag ('catchup-{0}' -f $tick)
+                $run = Start-FeCollector -Tag ('catchup-{0}' -f $tick) @settle
                 $run.Process.WaitForExit(60000) | Should -Be $true
                 $run.Process.ExitCode | Should -Be 0
                 $st = Read-FeState
@@ -3273,6 +3289,100 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
             # start are two readings of the same instant, milliseconds apart
             # (measured: -36 ms — the start line is written first)
             [Math]::Abs($remaining[-1]) | Should -BeLessThan 0.01
+        }
+
+        It '#1807: the SAME walk under the DEFAULT settle - the first two slices are read whole, then what is left is inside the settle band and the walk is over' {
+            # The settle moves ONE thing in a catch-up: the last slice's close
+            # can fall inside the settle band, less than SettleSeconds before
+            # the tick. What is left is then at most the settle - the next
+            # window could not reach further than the settled edge anyway -
+            # so the tick says it read its own window instead of "backlog left
+            # behind", and the slice is not held for a walk that is over.
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+            $now = Initialize-FeBacklogFixture -BacklogMinutes 90 -SliceLines @()
+            Write-FeShimLines 'depth_out.txt' @((Get-FeStamp ($now.AddMinutes(-91))) + ' [Request] pid=1 reqN=0 model=x')
+            Write-FeShimLines 'tail_out.txt' @((Get-FeStamp ($now.AddMinutes(60))) + ' [Request] pid=1 reqN=99 model=x')
+
+            $remaining = @()
+            $saturated = @()
+            $settleSeen = @()
+            for ($tick = 1; $tick -le 5; $tick++) {
+                $run = Start-FeCollector -Tag ('settle-catchup-{0}' -f $tick)
+                $run.Process.WaitForExit(60000) | Should -Be $true
+                $run.Process.ExitCode | Should -Be 0
+                $st = Read-FeState
+                $st.WatermarkReason | Should -Be 'window-start'
+                $st.Last.SettleSeconds | Should -BeGreaterThan 0
+                $settleSeen += $st.Last.SettleSeconds
+                $at = [datetime]::Parse((ConvertTo-DockerSinceInstant $st.Last.AtUtc), $inv, $styles)
+                $until = [datetime]::Parse((ConvertTo-DockerSinceInstant $st.Last.UntilUtc), $inv, $styles)
+                $remaining += ($at - $until).TotalMinutes
+                $saturated += [bool]$st.Last.SliceSaturated
+                if (-not $st.Last.SliceSaturated -and $remaining[-1] -le ($st.Last.SettleSeconds / 60.0)) { break }
+            }
+            # the same settle on every tick of the walk
+            @($settleSeen | Select-Object -Unique).Count | Should -Be 1
+            # 90 -> 60 -> 30: the first two slices are read WHOLE, one per
+            # tick, exactly as without a settle
+            $saturated[0] | Should -Be $true
+            $saturated[1] | Should -Be $true
+            $remaining[0] | Should -BeGreaterThan 59
+            $remaining[0] | Should -BeLessOrEqual 60.5
+            $remaining[1] | Should -BeGreaterThan 29
+            $remaining[1] | Should -BeLessOrEqual 30.5
+            # by the fourth tick the walk is over, and what is left is inside
+            # the settle band
+            $remaining.Count | Should -BeLessOrEqual 4
+            $saturated[-1] | Should -Be $false
+            $remaining[-1] | Should -BeLessOrEqual ($settleSeen[-1] / 60.0)
+            for ($i = 1; $i -lt $remaining.Count; $i++) {
+                ($remaining[$i] -le $remaining[$i - 1]) | Should -Be $true -Because ('tick {0} grew the backlog' -f ($i + 1))
+            }
+        }
+
+        It '#1807: an ordinary up-to-date tick closes its window at the SETTLED edge and records the settle it ran with' {
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+            $null = Initialize-FeFixture -Mode 'ok'
+            $declared = [int][regex]::Match((Get-Content -LiteralPath $script:CollectorPath -Raw), '\[int\]\$SettleSeconds\s*=\s*(\d+)').Groups[1].Value
+
+            $run = Start-FeCollector -Tag 'settle-default'
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            $out | Should -Match '\[failover-events\] ok since=.* coherence=coherent'
+            $st = Read-FeState
+            # by VALUE: the tick says which settle it ran with
+            $st.Last.SettleSeconds | Should -Be $declared
+            $st.Last.SettleSeconds | Should -BeGreaterThan 0
+            $st.Last.SliceSaturated | Should -Be $false
+            $at = [datetime]::Parse((ConvertTo-DockerSinceInstant $st.Last.AtUtc), $inv, $styles)
+            $until = [datetime]::Parse((ConvertTo-DockerSinceInstant $st.Last.UntilUtc), $inv, $styles)
+            ([Math]::Abs(($at - $until).TotalSeconds - $declared) -lt 1) | Should -Be $true -Because ('the close must sit the settle behind the tick start; got {0:c} s for a settle of {1}' -f ($at - $until), $declared)
+            # and the watermark sits on that close
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $st.Last.UntilUtc)
+        }
+
+        It '#1807: the kill switch is the OLD close end to end - `-SettleSeconds 0` closes at the tick start and records 0' {
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+            $null = Initialize-FeFixture -Mode 'ok'
+
+            $run = Start-FeCollector -Tag 'settle-off' -SettleSeconds 0
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            $out | Should -Match '\[failover-events\] ok since=.* coherence=coherent'
+            $st = Read-FeState
+            $st.Last.SettleSeconds | Should -Be 0
+            $st.Last.SliceSaturated | Should -Be $false
+            $at = [datetime]::Parse((ConvertTo-DockerSinceInstant $st.Last.AtUtc), $inv, $styles)
+            $until = [datetime]::Parse((ConvertTo-DockerSinceInstant $st.Last.UntilUtc), $inv, $styles)
+            # two readings of the same instant, milliseconds apart (measured
+            # -36 ms - the start line is written first)
+            [Math]::Abs(($at - $until).TotalSeconds) | Should -BeLessThan 1
+            ($at - $until).TotalSeconds | Should -BeGreaterThan -0.5
         }
 
         It 'Get-DockerTailOldestLine answers the OLDEST line across both streams, whatever the depth (first line, then the CLI is killed)' {
@@ -5567,6 +5677,184 @@ Describe 'the docker-logs window is bounded to one slice (#1446)' {
         # and no instant subtracted from another for that decision
         $subtract = { param($x) $x -is [System.Management.Automation.Language.BinaryExpressionAst] -and $x.Operator -eq [System.Management.Automation.Language.TokenKind]::Minus -and $x.Left.Extent.Text -match '::Parse\(' -and $x.Right.Extent.Text -match '::Parse\(' }
         @($script:BoundAst.FindAll($subtract, $true)).Count | Should -Be 0
+    }
+}
+
+Describe 'the right edge of an up-to-date window settles (#1807)' {
+    # On the hub, 18/12 15:46-20:01Z, every up-to-date tick closed its window
+    # AT its own start and ended `doors-disagree`: door 2, read seconds later,
+    # held 1 to 20 lines of the window that door 1 lacked. Eight ticks of
+    # twenty wrote nothing; every window bounded in the past closed. The
+    # close is now held SettleSeconds behind the window start, and the
+    # saturation of the slice is read against that SAME edge - against the
+    # raw start every up-to-date tick would say it left backlog behind.
+    BeforeAll {
+        $script:SettleCollectorPath = Join-Path $script:ScriptsRoot 'failover-events-collect.ps1'
+        $script:SettleText = Get-Content -LiteralPath $script:SettleCollectorPath -Raw
+        $settleTk = $null; $settlePe = $null
+        $script:SettleAst = [System.Management.Automation.Language.Parser]::ParseFile($script:SettleCollectorPath, [ref]$settleTk, [ref]$settlePe)
+    }
+
+    It 'an up-to-date window is closed SettleSeconds BEFORE its window start' {
+        # The hub's own shape: since = the previous tick's start (:31:02),
+        # the tick starts at :01:03. The old close was :01:02, a second old.
+        (Get-FailoverWindowUntil -SinceUtc '2026-12-18T15:31:02.000Z' -WindowStartUtc '2026-12-18T16:01:03.000Z' -SliceMinutes 30 -SettleSeconds 60) | Should -Be '2026-12-18T16:00:03.000Z'
+    }
+
+    It 'a backlog window is unchanged: its close is a slice old already' {
+        # 1 h 45 min in the past
+        (Get-FailoverWindowUntil -SinceUtc '2026-12-04T20:00:00.000Z' -WindowStartUtc '2026-12-04T22:00:00.000Z' -SliceMinutes 15 -SettleSeconds 60) | Should -Be '2026-12-04T20:15:00.000Z'
+        # 61 s in the past: more than the settle, unchanged
+        (Get-FailoverWindowUntil -SinceUtc '2026-12-04T21:43:59.000Z' -WindowStartUtc '2026-12-04T22:00:00.000Z' -SliceMinutes 15 -SettleSeconds 60) | Should -Be '2026-12-04T21:58:59.000Z'
+    }
+
+    It 'a slice close that falls INSIDE the settle band is pulled back to the settled edge' {
+        # since + slice is 30 s before the window start
+        (Get-FailoverWindowUntil -SinceUtc '2026-12-04T21:44:30.000Z' -WindowStartUtc '2026-12-04T22:00:00.000Z' -SliceMinutes 15 -SettleSeconds 60) | Should -Be '2026-12-04T21:59:00.000Z'
+        # exactly on the settled edge: the same instant, whichever bound names it
+        (Get-FailoverWindowUntil -SinceUtc '2026-12-04T21:44:00.000Z' -WindowStartUtc '2026-12-04T22:00:00.000Z' -SliceMinutes 15 -SettleSeconds 60) | Should -Be '2026-12-04T21:59:00.000Z'
+    }
+
+    It 'the close never moves before the watermark: a window narrower than the settle is closed untrimmed' {
+        # 30 s of window under a 60 s settle - trimmed, the close would land
+        # before --since. It is closed as before, at the window start as given.
+        (Get-FailoverWindowUntil -SinceUtc '2026-12-04T21:59:30.000Z' -WindowStartUtc '2026-12-04T22:00:00.000Z' -SliceMinutes 15 -SettleSeconds 60) | Should -Be '2026-12-04T22:00:00.000Z'
+    }
+
+    It 'no settle is the OLD close, byte for byte (0, a negative value, the parameter left out)' {
+        foreach ($s in @(0, -60)) {
+            (Get-FailoverWindowUntil -SinceUtc '2026-12-04T21:50:00.000Z' -WindowStartUtc '2026-12-04T22:00:00.000Z' -SliceMinutes 15 -SettleSeconds $s) | Should -Be '2026-12-04T22:00:00.000Z'
+            (Get-FailoverWindowUntil -SinceUtc '2026-12-04T21:45:00Z' -WindowStartUtc '2026-12-04T22:00:00Z' -SliceMinutes 15 -SettleSeconds $s) | Should -Be '2026-12-04T22:00:00Z'
+            (Get-FailoverWindowUntil -SinceUtc '2026-12-04T20:00:00.000Z' -WindowStartUtc '2026-12-04T22:00:00.000Z' -SliceMinutes 15 -SettleSeconds $s) | Should -Be '2026-12-04T20:15:00.000Z'
+        }
+        (Get-FailoverWindowUntil -SinceUtc '2026-12-04T21:50:00.000Z' -WindowStartUtc '2026-12-04T22:00:00.000Z' -SliceMinutes 15) | Should -Be '2026-12-04T22:00:00.000Z'
+    }
+
+    It 'with a settle the fallbacks are the old ones: the window start as given' {
+        (Get-FailoverWindowUntil -SinceUtc 'not-a-date' -WindowStartUtc '2026-12-04T22:00:00.000Z' -SliceMinutes 15 -SettleSeconds 60) | Should -Be '2026-12-04T22:00:00.000Z'
+        (Get-FailoverWindowUntil -SinceUtc '2026-12-05T23:00:00.000Z' -WindowStartUtc '2026-12-04T22:00:00.000Z' -SliceMinutes 15 -SettleSeconds 60) | Should -Be '2026-12-04T22:00:00.000Z'
+        (Get-FailoverWindowUntil -SinceUtc '2026-12-04T20:00:00.000Z' -WindowStartUtc '2026-12-04T22:00:00.000Z' -SliceMinutes 0 -SettleSeconds 60) | Should -Be '2026-12-04T22:00:00.000Z'
+    }
+
+    It 'an up-to-date tick closed by the settle is NOT a saturated slice; a backlog tick still is' {
+        $start = '2026-12-18T16:01:03.000Z'
+        $upToDate = Get-FailoverWindowUntil -SinceUtc '2026-12-18T15:31:02.000Z' -WindowStartUtc $start -SliceMinutes 30 -SettleSeconds 60
+        $upToDate | Should -Be '2026-12-18T16:00:03.000Z'
+        (Test-FailoverSliceSaturated -UntilUtc $upToDate -WindowStartUtc $start -SettleSeconds 60) | Should -Be $false
+        $backlog = Get-FailoverWindowUntil -SinceUtc '2026-12-18T13:31:02.000Z' -WindowStartUtc $start -SliceMinutes 30 -SettleSeconds 60
+        $backlog | Should -Be '2026-12-18T14:01:02.000Z'
+        (Test-FailoverSliceSaturated -UntilUtc $backlog -WindowStartUtc $start -SettleSeconds 60) | Should -Be $true
+    }
+
+    It 'a close exactly on the settled edge is not a saturation (the slice did not close it)' {
+        $until = Get-FailoverWindowUntil -SinceUtc '2026-12-04T21:44:00.000Z' -WindowStartUtc '2026-12-04T22:00:00.000Z' -SliceMinutes 15 -SettleSeconds 60
+        $until | Should -Be '2026-12-04T21:59:00.000Z'
+        (Test-FailoverSliceSaturated -UntilUtc $until -WindowStartUtc '2026-12-04T22:00:00.000Z' -SettleSeconds 60) | Should -Be $false
+    }
+
+    It 'without a settle the saturation is the OLD comparison, on the same strings' {
+        (Test-FailoverSliceSaturated -UntilUtc '2026-12-04T22:00:00Z' -WindowStartUtc '2026-12-04T22:00:00Z') | Should -Be $false
+        (Test-FailoverSliceSaturated -UntilUtc '2026-12-04T20:15:00.000Z' -WindowStartUtc '2026-12-04T22:00:00.000Z') | Should -Be $true
+        # a close 60 s before the start IS a slice close when nothing settles
+        (Test-FailoverSliceSaturated -UntilUtc '2026-12-04T21:59:00.000Z' -WindowStartUtc '2026-12-04T22:00:00.000Z' -SettleSeconds 0) | Should -Be $true
+        (Test-FailoverSliceSaturated -UntilUtc '2026-12-04T21:59:00.000Z' -WindowStartUtc '2026-12-04T22:00:00.000Z' -SettleSeconds -60) | Should -Be $true
+    }
+
+    It 'a window start that cannot be parsed compares against the start as given; an empty one is never saturated' {
+        $until = Get-FailoverWindowUntil -SinceUtc '2026-12-04T21:50:00.000Z' -WindowStartUtc 'not-a-date' -SliceMinutes 15 -SettleSeconds 60
+        $until | Should -Be 'not-a-date'
+        (Test-FailoverSliceSaturated -UntilUtc $until -WindowStartUtc 'not-a-date' -SettleSeconds 60) | Should -Be $false
+        (Test-FailoverSliceSaturated -UntilUtc '' -WindowStartUtc '' -SettleSeconds 60) | Should -Be $false
+    }
+
+    It 'through the slice decision: the up-to-date tick RESETS the slice, the backlog tick holds or grows it' {
+        # The trap this guard exists for: read against the raw window start,
+        # the settled close says "backlog left behind" on every up-to-date
+        # tick, Get-FailoverNextSlice never takes its reset branch, and a
+        # seat on a 10-minute rung stays there - 5 minutes further behind
+        # per tick.
+        $start = '2026-12-18T16:01:03.000Z'
+        $cases = @(
+            @{ Name = 'up-to-date'; Since = '2026-12-18T15:31:02.000Z'; Room = $false; Expect = 'reset-to-default'; Next = 30 },
+            @{ Name = 'up-to-date, with room'; Since = '2026-12-18T15:31:02.000Z'; Room = $true; Expect = 'reset-to-default'; Next = 30 },
+            @{ Name = 'backlog'; Since = '2026-12-18T15:00:00.000Z'; Room = $false; Expect = 'held-no-room-to-double'; Next = 10 },
+            @{ Name = 'backlog, with room'; Since = '2026-12-18T15:00:00.000Z'; Room = $true; Expect = 'grown-after-clean-slice'; Next = 20 }
+        )
+        foreach ($case in $cases) {
+            $until = Get-FailoverWindowUntil -SinceUtc $case.Since -WindowStartUtc $start -SliceMinutes 30 -SettleSeconds 60
+            $sat = Test-FailoverSliceSaturated -UntilUtc $until -WindowStartUtc $start -SettleSeconds 60
+            $next = Get-FailoverNextSlice -CurrentSlice 10 -DefaultSlice 30 -MinSlice 5 -Measured $true -SliceSaturated $sat -RoomToDouble $case.Room
+            $next.Reason | Should -Be $case.Expect -Because ('{0}: until {1}' -f $case.Name, $until)
+            $next.SliceMinutes | Should -Be $case.Next -Because $case.Name
+        }
+    }
+
+    It 'a pure walk of the watermark with the settle: the catch-up costs nothing, then the watermark rides exactly the settle behind' {
+        # Six hours behind, on time, 40 ticks. Ticks 1-23 are backlog ticks
+        # and must close EXACTLY as they do without a settle (the settle must
+        # not slow a catch-up down); from then on each tick leaves the settle
+        # and only the settle - no hole: every window starts where the
+        # previous one closed.
+        $inv = [System.Globalization.CultureInfo]::InvariantCulture
+        $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+        $scheduleMin = [int][regex]::Match($script:SettleText, '/sc minute /mo (\d+)').Groups[1].Value
+        $t0 = [datetime]::Parse('2026-12-05T00:00:00.000Z', $inv, $styles)
+        $sincePlain = $t0.AddHours(-6).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
+        $sinceSettled = $sincePlain
+        $behind = @()
+        $sameUntil = 0
+        for ($tick = 1; $tick -le 40; $tick++) {
+            $startText = $t0.AddMinutes($scheduleMin * $tick).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
+            $plain = Get-FailoverWindowUntil -SinceUtc $sincePlain -WindowStartUtc $startText
+            $settled = Get-FailoverWindowUntil -SinceUtc $sinceSettled -WindowStartUtc $startText -SettleSeconds 60
+            $behind += [Math]::Round(($t0.AddMinutes($scheduleMin * $tick) - [datetime]::Parse($settled, $inv, $styles)).TotalMinutes, 3)
+            if ($behind[-1] -gt 1) { if ($settled -eq $plain) { $sameUntil++ } }
+            $sincePlain = $plain
+            $sinceSettled = $settled
+        }
+        # every backlog tick closed as without the settle
+        $sameUntil | Should -Be ((360 / $scheduleMin) - 1)
+        # caught up in the same number of ticks, and then exactly the settle
+        @($behind | Where-Object { $_ -gt 1.001 }).Count | Should -Be ((360 / $scheduleMin) - 1)
+        # the first tick starts one cadence after t0 and reads a whole slice
+        $behind[0] | Should -Be ((360 - 30) + $scheduleMin)
+        for ($i = $behind.Count - 16; $i -lt $behind.Count; $i++) { $behind[$i] | Should -Be 1 }
+    }
+
+    It 'the glue hands the knob to the close and reads the saturation off the module - nowhere else (#1807)' {
+        # Bound by bound. `-SettleSeconds 0`, a literal, or the parameter
+        # left out at either call silently reverts one half of the fix; the
+        # inline comparison of the raw window start is the other trap.
+        $closeCalls = @($script:SettleAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Get-FailoverWindowUntil' }, $true))
+        $closeCalls.Count | Should -Be 1
+        $closeCalls[0].Extent.Text | Should -Match '-SettleSeconds\s+\$SettleSeconds\s*$'
+        $satCalls = @($script:SettleAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Test-FailoverSliceSaturated' }, $true))
+        $satCalls.Count | Should -Be 1
+        # bound by bound, and ASSIGNED to the variable the slice decision reads
+        $satCalls[0].Extent.Text | Should -Be 'Test-FailoverSliceSaturated -UntilUtc $untilUtc -WindowStartUtc $windowStartUtc -SettleSeconds $SettleSeconds'
+        $satAssign = $satCalls[0].Parent
+        while ($satAssign -and $satAssign -isnot [System.Management.Automation.Language.AssignmentStatementAst]) { $satAssign = $satAssign.Parent }
+        ($satAssign -is [System.Management.Automation.Language.AssignmentStatementAst]) | Should -Be $true
+        ([string]$satAssign.Operator) | Should -Be 'Equals'
+        $satAssign.Left.Extent.Text | Should -Be '$sliceSaturated'
+        ([regex]::Matches($script:SettleText, '\$sliceSaturated\s*=[^=]')).Count | Should -Be 1
+        ([regex]::Matches($script:SettleText, [regex]::Escape('CompareOrdinal($untilUtc, $windowStartUtc)'))).Count | Should -Be 0
+    }
+
+    It 'each tick record carries the settle it ran with (a seat reads the value by VALUE)' {
+        ([regex]::Matches($script:SettleText, '(?m)^\s+SettleSeconds\s*=\s*\$SettleSeconds\s*\r?$')).Count | Should -Be 1
+    }
+
+    It 'the collector default is ON and far below one cadence; both module functions default to the old shape' {
+        $mo = [int][regex]::Match($script:SettleText, '/sc minute /mo (\d+)').Groups[1].Value
+        $mo | Should -BeGreaterThan 0
+        $default = [int][regex]::Match($script:SettleText, '\[int\]\$SettleSeconds\s*=\s*(\d+)').Groups[1].Value
+        # off by default = the defect back; a whole cadence = no up-to-date
+        # window ever wider than the settle, so never trimmed: the defect too
+        $default | Should -BeGreaterThan 0
+        ($default -lt ($mo * 60)) | Should -Be $true
+        $moduleText = Get-Content -LiteralPath $script:ModulePath -Raw
+        @([regex]::Matches($moduleText, '\[int\]\$SettleSeconds\s*=\s*(\d+)') | ForEach-Object { $_.Groups[1].Value }) | Should -Be @('0', '0')
     }
 }
 

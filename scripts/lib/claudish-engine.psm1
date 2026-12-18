@@ -4336,6 +4336,29 @@ function Get-FailoverWindowUntil {
         tick, forever (review of #1446, #1454 round 2). The default is 30 =
         twice the cadence: every backlog tick nets one cadence.
 
+        THE RIGHT EDGE SETTLES (#1807). With SettleSeconds above 0 the close
+        is `min(window start - settle, since + SliceMinutes)`:
+          - an up-to-date collector closes its window `settle` seconds BEFORE
+            the instant it started, so the lines of the edge had time to reach
+            the log. Measured on the hub, 18/12 15:46-20:01Z: every up-to-date
+            tick (until = its own start) ended `doors-disagree` - door 2, read
+            seconds later, held 1 to 20 lines of the window that door 1
+            lacked - and every window bounded in the past closed. Eight ticks
+            of twenty wrote nothing;
+          - a backlog window is unchanged: its close is a whole slice old
+            already, and re-reading its last `settle` seconds on every tick
+            is what the slice exists to avoid. Only a slice close that falls
+            inside the settle band is pulled back to the settled edge;
+          - the close never moves before SinceUtc: a window narrower than the
+            settle is closed as before, untrimmed;
+          - the watermark rule is unchanged - a tick certifies only up to its
+            `until`, and the next tick starts there. The settle delays a
+            certification, it never skips a line.
+        SettleSeconds 0 (the default here, and any negative value) is the
+        pre-#1807 shape, returned byte for byte. The collector carries the
+        measured default, and Test-FailoverSliceSaturated reads the saturation
+        off the same settled edge.
+
         Never returns an instant BEFORE SinceUtc: an unreadable `since`, a
         `since` in the future (clock skew) or a non-positive slice falls back
         to the window start — the old open-ended shape, which is always a
@@ -4345,7 +4368,9 @@ function Get-FailoverWindowUntil {
     param(
         [Parameter(Mandatory = $true)][AllowEmptyString()][string]$SinceUtc,
         [Parameter(Mandatory = $true)][AllowEmptyString()][string]$WindowStartUtc,
-        [int]$SliceMinutes = 30
+        [int]$SliceMinutes = 30,
+        # #1807: seconds the right edge is held back. 0 (or less) = no settle.
+        [int]$SettleSeconds = 0
     )
     if ([string]::IsNullOrWhiteSpace($WindowStartUtc)) { return $SinceUtc }
     if ([string]::IsNullOrWhiteSpace($SinceUtc) -or $SliceMinutes -lt 1) { return $WindowStartUtc }
@@ -4360,12 +4385,65 @@ function Get-FailoverWindowUntil {
         return $WindowStartUtc
     }
     $sliceEnd = $since.AddMinutes($SliceMinutes)
+    if ($SettleSeconds -gt 0) {
+        $settled = $start.AddSeconds(-1 * $SettleSeconds)
+        if ($settled -gt $since -and $settled -lt $sliceEnd) {
+            # The settled edge closes the window: it is after the watermark
+            # and before the slice's own end (or the slice ends at or after
+            # the window start). Rendered, never "as given" - it is a new
+            # instant.
+            return $settled.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
+        }
+    }
     if ($sliceEnd -lt $start) {
         return $sliceEnd.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
     }
     # The window start is returned as GIVEN, not re-rendered: on an up-to-date
     # collector the watermark then stays byte-identical to the old behaviour.
     return $WindowStartUtc
+}
+
+function Test-FailoverSliceSaturated {
+    <#
+    .SYNOPSIS
+        Did the SLICE close this window - is backlog left behind for the next
+        tick? PURE. Feeds Get-FailoverNextSlice's SliceSaturated (#1807).
+    .DESCRIPTION
+        The collector used to answer with one inline comparison: `until`
+        before the window start. That reads the close of an up-to-date
+        collector two ways, and only one of them is a saturation:
+          - before #1807 an up-to-date window closed AT its window start, so
+            `until < window start` meant exactly "the slice closed it";
+          - with a settle (#1807) it closes at `window start - settle`, which
+            IS before the window start. Read the old way, every up-to-date
+            tick would say it left backlog behind: Get-FailoverNextSlice would
+            hold or grow the slice where it must reset it to Default, and a
+            seat on a sub-cadence rung would never leave it - the rung whose
+            lag grows by construction.
+        The edge is therefore the SETTLED one: the slice closed the window
+        iff `until` lies strictly before `window start - settle`. At
+        SettleSeconds 0 (or less) this is the old comparison, on the same two
+        strings. A window start that cannot be parsed compares against the
+        window start as given - the edge Get-FailoverWindowUntil closes at
+        when it cannot parse it either. Both bounds are fixed-width UTC, so
+        ordinal order is chronological order.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$UntilUtc,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$WindowStartUtc,
+        [int]$SettleSeconds = 0
+    )
+    $edge = $WindowStartUtc
+    if ($SettleSeconds -gt 0 -and -not [string]::IsNullOrWhiteSpace($WindowStartUtc)) {
+        $inv = [System.Globalization.CultureInfo]::InvariantCulture
+        $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+        try {
+            $edge = ([datetime]::Parse($WindowStartUtc, $inv, $styles)).AddSeconds(-1 * $SettleSeconds).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
+        } catch {
+            $edge = $WindowStartUtc
+        }
+    }
+    return ([string]::CompareOrdinal($UntilUtc, $edge) -lt 0)
 }
 
 function Get-FailoverWindowMinutes {
@@ -6433,6 +6511,7 @@ Export-ModuleMember -Function @(
     'Get-FailoverRetainedLogJump'
     'Get-FailoverWindowUntil'
     'Get-FailoverWindowMinutes'
+    'Test-FailoverSliceSaturated'
     'Get-FailoverNextSlice'
     'ConvertTo-Rfc3339NanoKey'
     'Get-FailoverInstanceAttribution'
