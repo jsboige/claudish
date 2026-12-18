@@ -52,9 +52,14 @@
     an episode is one upstream-slow record and at most one upstream-answered
     one. The probe's own failure (#1637): WARN for probe-blind - the watchdog
     found no proxy key and its keyless probe was refused, so hang detection
-    is off on that seat. With -TagField the tag is derived from any journal
-    whose second tab-separated field is one of these names; without it, lines
-    are printed as written under INFO.
+    is off on that seat. The pause of the elective restart (#1788, #1792):
+    WARN for pause-started - one record per episode, on the first due cycle
+    the seat read as paused, its reason naming the pause file or the fault
+    that read as one; INFO for pause-ended, which closes the episode on the
+    first cycle that finds the pause gone (restart_due= says whether the
+    elective restart was due again on that very cycle). With -TagField the
+    tag is derived from any journal whose second tab-separated field is one
+    of these names; without it, lines are printed as written under INFO.
 
     The records go to the OUTPUT stream and the NOTE lines to the host, so a
     caller captures them (`$lines = & scripts/relay-journal.ps1 ...`). A write
@@ -118,6 +123,12 @@ function Get-RelayTag([string]$Record) {
         # out here for the same reason the WARN names are: the default below
         # would tag it WARN.
         "upstream-answered" { return "INFO" }
+        # #1792 - the pause of the elective restart, one record per episode.
+        # pause-started is WARN: the seat asked not to be restarted
+        # electively, and from outside the seat that pause was silence.
+        # pause-ended closes the episode - good news, like upstream-answered.
+        "pause-started" { return "WARN" }
+        "pause-ended" { return "INFO" }
         # #1637 - the watchdog's own blindness, one record per episode.
         "probe-blind" { return "WARN" }
         default { return "WARN" }

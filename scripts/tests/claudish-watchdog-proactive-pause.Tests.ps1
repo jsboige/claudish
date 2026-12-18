@@ -29,6 +29,17 @@
       - positive controls run the same harness on mutants rebuilt from the
         slice, and name the pin that kills each.
 
+    #1792 (follow-up): the pause is JOURNALED, once per episode, in the file
+    the seat's cycle relays. The episode lives in watchdog-state.json
+    (proactivePauseOpen), through two edges: Open-ProactivePauseEpisode under
+    the pause clause (pause-started, on the first due paused cycle) and
+    Complete-ProactivePauseEpisode ahead of the chain (pause-ended, on the
+    first cycle that finds the pause gone). Pinned here on the real branch:
+    the DoD's own scenario (a pause, two due cycles, one start record; the
+    file removed, one end record), the edges' order, a journal that cannot be
+    written, and five mutants - three rebuilt from an edge function's own
+    text, two from the slice.
+
     Every case runs in a sandbox home and asserts on the SANDBOX paths.
     Pure ASCII on purpose: the file carries no BOM (encoding-bom.Tests.ps1).
     Pester 6: a helper a It block calls lives in BeforeAll.
@@ -46,6 +57,9 @@ BeforeAll {
     $script:PauseIfLine = 'if ($proactivePaused -and $uptimeHours -ge $ProactiveRestartHours) {'
     $script:UptimeElseIfLine = '} elseif ($uptimeHours -ge $ProactiveRestartHours) {'
     $script:FaultLine = 'catch { $proactivePaused = $true; $pauseFault = "$($_.Exception.Message)" }'
+    # #1792 - the episode's two edges, as the main script calls them.
+    $script:PauseEndLine = 'Complete-ProactivePauseEpisode -Paused $proactivePaused -UptimeHours $uptimeHours -RestartDue ($uptimeHours -ge $ProactiveRestartHours)'
+    $script:PauseOpenLine = 'Open-ProactivePauseEpisode -Reason ($pauseWhy -replace ''[\t\r\n]+'', '' '') -Pause $(if ($pauseFault) { ''unreadable'' } else { ''armed'' }) -UptimeHours $uptimeHours'
     $script:ExitLine = 'exit $(if ($verdictOk) { 0 } else { 1 })'
 
     # Line endings are normalised at every read of the watchdog: the anchors
@@ -94,12 +108,24 @@ BeforeAll {
     # own scope: the `Write-Log` and `Write-ProactiveJournal` the branch calls
     # are the script's own, pointed at the sandbox by its -ClaudishHome.
     function Invoke-PauseRun {
-        param($SandboxHome, [double]$Uptime = 30.5, [string]$Slice = $script:PauseSlice, [switch]$ReadThrows, [switch]$SharedReader)
+        param($SandboxHome, [double]$Uptime = 30.5, [string]$Slice = $script:PauseSlice, [switch]$ReadThrows, [switch]$SharedReader,
+            [string]$FaultText = 'the pause file is locked', [hashtable]$Mutate)
         # Kept under names no dot-sourced script assigns.
-        $run = @{ Uptime = $Uptime; Slice = $Slice; ReadThrows = [bool]$ReadThrows; SharedReader = [bool]$SharedReader }
+        $run = @{ Uptime = $Uptime; Slice = $Slice; ReadThrows = [bool]$ReadThrows; SharedReader = [bool]$SharedReader; FaultText = $FaultText; Mutate = $Mutate }
         . $script:WatchdogPath -ClaudishHome $SandboxHome
         if ($ClaudishHome -ne $SandboxHome -or $LogPath -ne (Join-Path $SandboxHome 'watchdog.log')) {
             throw 'the branch would run outside its sandbox - refused'
+        }
+        if ($run.Mutate) {
+            # #1792 - an edge function rebuilt from its OWN text with ONE
+            # change, redefined in place of the dot-sourced one. The anchor
+            # must be found exactly once in that function, or the mutant is
+            # not the one the control names.
+            $def = (Get-Command $run.Mutate.Name).ScriptBlock.Ast.Extent.Text
+            if (([regex]::Matches($def, [regex]::Escape($run.Mutate.From))).Count -ne 1) {
+                throw "mutant anchor not found exactly once in $($run.Mutate.Name): $($run.Mutate.From)"
+            }
+            . ([scriptblock]::Create($def.Replace($run.Mutate.From, $run.Mutate.To)))
         }
         function Test-ProxyWithTools {
             # A test never calls a proxy.
@@ -121,7 +147,7 @@ BeforeAll {
         if ($run.ReadThrows) {
             # The module's reader, replaced by one that cannot read: what a
             # locked or unreadable consent file looks like from the branch.
-            function Test-ProactiveRestartPaused { throw 'the pause file is locked' }
+            function Test-ProactiveRestartPaused { throw $run.FaultText }
         }
         if ($run.SharedReader) {
             # The reader of the first head (99813eaa): the pause routed
@@ -173,6 +199,24 @@ BeforeAll {
         # HOME variable: that one is read-only, and assigning it fails.
         return (Join-Path $SandboxDir (Get-ProactiveRestartPausedFileName))
     }
+
+    function Get-RunPauseOpen([string]$SandboxDir) {
+        # #1792 - the episode's state as the sandbox holds it: 0 when no
+        # state file exists yet (a seat that never opened one).
+        $file = Join-Path $SandboxDir 'watchdog-state.json'
+        if (-not (Test-Path -LiteralPath $file)) { return 0 }
+        return [int]((Get-Content -LiteralPath $file -Raw | ConvertFrom-Json).proactivePauseOpen)
+    }
+
+    function Get-RunOutcomeList([string]$Journal) {
+        # The journal's outcomes in order, one string: 'pause-started,pause-ended'.
+        return (@(Get-RunRecords $Journal) | ForEach-Object { $_[1] }) -join ','
+    }
+
+    function New-UnwritableJournal([string]$Journal) {
+        # A directory where the journal should be: every append fails.
+        New-Item -ItemType Directory -Path $Journal -Force | Out-Null
+    }
 }
 
 Describe 'Main wiring, run - the pause file suspends the elective restart (#1788)' {
@@ -192,6 +236,15 @@ Describe 'Main wiring, run - the pause file suspends the elective restart (#1788
         $s.Contains('$script:CycleWentOn = $true') | Should -BeTrue
         # The chain's closer is IN the slice: cut short of it, nothing runs.
         $s.Contains('    }' + "`n}" + "`n" + '$script:CycleWentOn = $true') | Should -BeTrue
+        # #1792 - both edges are in the slice: the closing one AHEAD of the
+        # pause clause (a restart that happens ends the cycle where it
+        # stands), the opening one between the clause and its named line.
+        $end = $s.IndexOf($script:PauseEndLine)
+        $clause = $s.IndexOf($script:PauseIfLine)
+        $open = $s.IndexOf($script:PauseOpenLine)
+        $named = $s.IndexOf('Write-Log "PROACTIVE-PAUSED:')
+        ($end -gt 0 -and $end -lt $clause) | Should -BeTrue
+        ($open -gt $clause -and $open -lt $named) | Should -BeTrue
     }
 
     It 'no pause file: nothing changes - the restart runs, is journaled performed, and the cycle ends there' {
@@ -201,10 +254,13 @@ Describe 'Main wiring, run - the pause file suspends the elective restart (#1788
         $records.Count | Should -Be 1
         $records[0][1] | Should -Be 'performed'
         (@(Get-RunLogLines $script:RunLog | Where-Object { $_ -match 'PROACTIVE-PAUSED' }).Count) | Should -Be 0
+        # #1792 - a seat that was never paused leaves the journal as it did:
+        # no end record without an episode.
+        (Get-RunPauseOpen $script:RunHome) | Should -Be 0
         $script:CycleWentOn | Should -BeFalse
     }
 
-    It 'pause file armed: the drain is never called, one named line says why, nothing is journaled, and the cycle goes on' {
+    It 'pause file armed: the drain is never called, one named line says why, ONE start record is journaled, and the cycle goes on' {
         Set-Content -Path (Get-PauseFile $script:RunHome) -Value 'enabled'
         Invoke-PauseRun -SandboxHome $script:RunHome
         $script:DrainCalls | Should -Be 0
@@ -215,16 +271,37 @@ Describe 'Main wiring, run - the pause file suspends the elective restart (#1788
         $lines[0] | Should -Match 'PROACTIVE-PAUSED: uptime 30[.,]5h >= 11h'
         $lines[0] | Should -Match ([regex]::Escape((Get-PauseFile $script:RunHome)) + ' is armed: no elective restart')
         $lines[0] | Should -Match 'the hang recovery, the dead-container relaunch and the engine relaunch stay armed'
-        Test-Path -LiteralPath $script:RunJournal | Should -BeFalse
+        # #1792 - the journal says it too, with the reason the line gives.
+        $records = @(Get-RunRecords $script:RunJournal)
+        $records.Count | Should -Be 1
+        $records[0].Count | Should -Be 5
+        $records[0][0] | Should -Match '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$'
+        $records[0][1] | Should -Be 'pause-started'
+        $records[0][2] | Should -Be 'uptime_h=30.5'
+        $records[0][3] | Should -Be 'pause=armed'
+        $records[0][4] | Should -Be ('reason=' + (Get-PauseFile $script:RunHome) + ' is armed')
+        (Get-RunPauseOpen $script:RunHome) | Should -Be 1
         # Hang detection still gets its turn: nothing ended the cycle.
         $script:CycleWentOn | Should -BeTrue
     }
 
-    It 'pause file armed on a container younger than the threshold: quiet - no line, no restart, and the cycle goes on' {
+    It 'two due cycles, ONE start record (#1792): the second cycle logs its line again, journals nothing more, and the episode stays open' {
+        Set-Content -Path (Get-PauseFile $script:RunHome) -Value 'enabled'
+        Invoke-PauseRun -SandboxHome $script:RunHome
+        Invoke-PauseRun -SandboxHome $script:RunHome -Uptime 31.25
+        (Get-RunOutcomeList $script:RunJournal) | Should -Be 'pause-started'
+        # The per-cycle reading stays in watchdog.log: two lines.
+        @(Get-RunLogLines $script:RunLog).Count | Should -Be 2
+        (Get-RunPauseOpen $script:RunHome) | Should -Be 1
+    }
+
+    It 'pause file armed on a container younger than the threshold: quiet - no line, no restart, no record, and the cycle goes on' {
         Set-Content -Path (Get-PauseFile $script:RunHome) -Value 'enabled'
         Invoke-PauseRun -SandboxHome $script:RunHome -Uptime 2.5
         $script:DrainCalls | Should -Be 0
         @(Get-RunLogLines $script:RunLog).Count | Should -Be 0
+        (Get-RunOutcomeList $script:RunJournal) | Should -Be ''
+        (Get-RunPauseOpen $script:RunHome) | Should -Be 0
         $script:CycleWentOn | Should -BeTrue
     }
 
@@ -233,17 +310,35 @@ Describe 'Main wiring, run - the pause file suspends the elective restart (#1788
         Invoke-PauseRun -SandboxHome $script:RunHome
         $script:DrainCalls | Should -Be 1
         (@(Get-RunLogLines $script:RunLog | Where-Object { $_ -match 'PROACTIVE-PAUSED' }).Count) | Should -Be 0
+        (Get-RunOutcomeList $script:RunJournal) | Should -Be 'performed'
     }
 
-    It 'a pause read that throws is not "absent": no restart, the fault is said in the named line, and the cycle goes on' {
+    It 'a pause read that throws is not "absent": no restart, the fault is said in the named line and in ONE start record, and the cycle goes on' {
         Invoke-PauseRun -SandboxHome $script:RunHome -ReadThrows
         $script:DrainCalls | Should -Be 0
         $lines = @(Get-RunLogLines $script:RunLog)
         $lines.Count | Should -Be 1
         $lines[0] | Should -Match 'PROACTIVE-PAUSED: uptime 30[.,]5h >= 11h'
         $lines[0] | Should -Match 'its file could not be read \(the pause file is locked\) - read as paused: no elective restart'
-        Test-Path -LiteralPath $script:RunJournal | Should -BeFalse
+        $records = @(Get-RunRecords $script:RunJournal)
+        $records.Count | Should -Be 1
+        $records[0].Count | Should -Be 5
+        $records[0][1] | Should -Be 'pause-started'
+        $records[0][3] | Should -Be 'pause=unreadable'
+        $records[0][4] | Should -Be 'reason=its file could not be read (the pause file is locked) - read as paused'
+        (Get-RunPauseOpen $script:RunHome) | Should -Be 1
         $script:CycleWentOn | Should -BeTrue
+    }
+
+    It 'a fault message that carries a tab or a newline is flattened in the record: five fields, on one line' {
+        # "locked", CRLF, "by ", TAB, "another process": each run of white
+        # space becomes one space.
+        Invoke-PauseRun -SandboxHome $script:RunHome -ReadThrows -FaultText ("the pause file is locked`r`nby " + [char]9 + "another process")
+        $records = @(Get-RunRecords $script:RunJournal)
+        $records.Count | Should -Be 1
+        $records[0].Count | Should -Be 5
+        $records[0][4] | Should -Be 'reason=its file could not be read (the pause file is locked by  another process) - read as paused'
+        (Get-RunPauseOpen $script:RunHome) | Should -Be 1
     }
 
     It 'a pause file LOCKED by another process, with the real reader: no restart, the fault is said in the named line, and the cycle goes on' {
@@ -264,11 +359,17 @@ Describe 'Main wiring, run - the pause file suspends the elective restart (#1788
         # in the line, and by the name of the file it names.
         $lines[0] | Should -Match 'its file could not be read \(.+\) - read as paused: no elective restart'
         $lines[0] | Should -Match ([regex]::Escape((Get-ProactiveRestartPausedFileName)))
-        Test-Path -LiteralPath $script:RunJournal | Should -BeFalse
+        # #1792 - the same fault opens the episode, by the file's name.
+        $records = @(Get-RunRecords $script:RunJournal)
+        $records.Count | Should -Be 1
+        $records[0][1] | Should -Be 'pause-started'
+        $records[0][3] | Should -Be 'pause=unreadable'
+        $records[0][4] | Should -Match ('^reason=its file could not be read \(.+' + [regex]::Escape((Get-ProactiveRestartPausedFileName)) + '.+\) - read as paused$')
+        (Get-RunPauseOpen $script:RunHome) | Should -Be 1
         $script:CycleWentOn | Should -BeTrue
     }
 
-    It 'the pause ends with the file: once it is gone the next cycle restarts as before' {
+    It 'the pause ends with the file (#1792): once it is gone the next cycle journals ONE end record, then restarts as before' {
         $file = Get-PauseFile $script:RunHome
         Set-Content -Path $file -Value 'enabled'
         Invoke-PauseRun -SandboxHome $script:RunHome
@@ -276,7 +377,91 @@ Describe 'Main wiring, run - the pause file suspends the elective restart (#1788
         Remove-Item -LiteralPath $file -Force
         Invoke-PauseRun -SandboxHome $script:RunHome
         $script:DrainCalls | Should -Be 1
-        @(Get-RunRecords $script:RunJournal).Count | Should -Be 1
+        $records = @(Get-RunRecords $script:RunJournal)
+        # The end comes BEFORE the restart that follows it: a performed
+        # restart ends the cycle where it stands.
+        (Get-RunOutcomeList $script:RunJournal) | Should -Be 'pause-started,pause-ended,performed'
+        $records[1].Count | Should -Be 5
+        $records[1][2] | Should -Be 'uptime_h=30.5'
+        $records[1][3] | Should -Be 'restart_due=1'
+        $records[1][4] | Should -Be ('reason=' + (Get-ProactiveRestartPausedFileName) + ' no longer pauses the elective restart')
+        (Get-RunPauseOpen $script:RunHome) | Should -Be 0
+    }
+
+    It 'the pause ends on a container younger than the threshold: the first cycle that finds it gone closes the episode (restart_due=0) and restarts nothing' {
+        $file = Get-PauseFile $script:RunHome
+        Set-Content -Path $file -Value 'enabled'
+        Invoke-PauseRun -SandboxHome $script:RunHome
+        Remove-Item -LiteralPath $file -Force
+        Invoke-PauseRun -SandboxHome $script:RunHome -Uptime 2.5
+        $script:DrainCalls | Should -Be 0
+        (Get-RunOutcomeList $script:RunJournal) | Should -Be 'pause-started,pause-ended'
+        $end = @(Get-RunRecords $script:RunJournal)[1]
+        $end[2] | Should -Be 'uptime_h=2.5'
+        $end[3] | Should -Be 'restart_due=0'
+        @(Get-RunLogLines $script:RunLog).Count | Should -Be 1
+        (Get-RunPauseOpen $script:RunHome) | Should -Be 0
+        $script:CycleWentOn | Should -BeTrue
+    }
+
+    It 'a pause that was never due leaves no trace in the journal: armed and lifted below the threshold, neither edge writes' {
+        $file = Get-PauseFile $script:RunHome
+        Set-Content -Path $file -Value 'enabled'
+        Invoke-PauseRun -SandboxHome $script:RunHome -Uptime 2.5
+        Remove-Item -LiteralPath $file -Force
+        Invoke-PauseRun -SandboxHome $script:RunHome -Uptime 3.5
+        (Get-RunOutcomeList $script:RunJournal) | Should -Be ''
+        $script:DrainCalls | Should -Be 0
+    }
+
+    It 'a pause lifted between two cycles and armed again is still ONE episode; lifted for a cycle, then armed again, it opens a second' {
+        $file = Get-PauseFile $script:RunHome
+        Set-Content -Path $file -Value 'enabled'
+        Invoke-PauseRun -SandboxHome $script:RunHome
+        Remove-Item -LiteralPath $file -Force
+        Set-Content -Path $file -Value 'enabled'
+        # Not paused for no whole cycle: the file is back before the next
+        # read. The episode never closed, and it does not open twice.
+        Invoke-PauseRun -SandboxHome $script:RunHome
+        (Get-RunOutcomeList $script:RunJournal) | Should -Be 'pause-started'
+        Remove-Item -LiteralPath $file -Force
+        Invoke-PauseRun -SandboxHome $script:RunHome -Uptime 2.5
+        Set-Content -Path $file -Value 'enabled'
+        Invoke-PauseRun -SandboxHome $script:RunHome
+        (Get-RunOutcomeList $script:RunJournal) | Should -Be 'pause-started,pause-ended,pause-started'
+        $script:DrainCalls | Should -Be 0
+        (Get-RunPauseOpen $script:RunHome) | Should -Be 1
+    }
+
+    It 'the journal cannot be written: a start that did not land opens nothing, and the next due cycle writes it' {
+        Set-Content -Path (Get-PauseFile $script:RunHome) -Value 'enabled'
+        New-UnwritableJournal $script:RunJournal
+        Invoke-PauseRun -SandboxHome $script:RunHome
+        $script:DrainCalls | Should -Be 0
+        (@(Get-Content -LiteralPath $script:RunLog | Where-Object { $_ -match 'PAUSE-JOURNAL: write failed \([A-Za-z.]+\)' }).Count) | Should -Be 1
+        (Get-RunPauseOpen $script:RunHome) | Should -Be 0
+        Remove-Item -LiteralPath $script:RunJournal -Recurse -Force
+        Invoke-PauseRun -SandboxHome $script:RunHome
+        (Get-RunOutcomeList $script:RunJournal) | Should -Be 'pause-started'
+        (Get-RunPauseOpen $script:RunHome) | Should -Be 1
+    }
+
+    It 'the end record cannot be written: the episode stays open, and the next cycle closes it' {
+        $file = Get-PauseFile $script:RunHome
+        Set-Content -Path $file -Value 'enabled'
+        Invoke-PauseRun -SandboxHome $script:RunHome
+        Remove-Item -LiteralPath $file -Force
+        (Get-Item -LiteralPath $script:RunJournal).IsReadOnly = $true
+        try {
+            Invoke-PauseRun -SandboxHome $script:RunHome -Uptime 2.5
+            (@(Get-Content -LiteralPath $script:RunLog | Where-Object { $_ -match 'PAUSE-JOURNAL: write failed \([A-Za-z.]+\)' }).Count) | Should -Be 1
+            (Get-RunPauseOpen $script:RunHome) | Should -Be 1
+        } finally {
+            (Get-Item -LiteralPath $script:RunJournal).IsReadOnly = $false
+        }
+        Invoke-PauseRun -SandboxHome $script:RunHome -Uptime 2.5
+        (Get-RunOutcomeList $script:RunJournal) | Should -Be 'pause-started,pause-ended'
+        (Get-RunPauseOpen $script:RunHome) | Should -Be 0
     }
 }
 
@@ -357,6 +542,20 @@ Describe 'Main wiring, structure - one reader, one clause, ahead of the restart 
                 $ownTry = ($null -ne $node -and $node.Parent -is [System.Management.Automation.Language.TryStatementAst] -and
                     [object]::ReferenceEquals($node.Parent.Body, $node) -and @($node.Parent.CatchClauses).Count -gt 0)
                 if (-not $ownTry) { $problems += 'the pause read is not under its own try: a file that cannot be read would end the cycle' }
+            }
+
+            # 6. #1792 - the episode's two edges: the opening one under the
+            #    pause clause and nowhere else, the closing one once in the
+            #    whole script and AHEAD of the chain - a restart that happens
+            #    inside the chain ends the cycle where it stands.
+            $opens = @(Get-CommandCalls $Ast 'Open-ProactivePauseEpisode')
+            if ($opens.Count -ne 1) { $problems += "the pause's opening edge is called $($opens.Count) time(s) in the script (expected exactly one)" }
+            elseif (@(Get-CommandCalls $pausedBody 'Open-ProactivePauseEpisode').Count -ne 1) { $problems += "the pause's opening edge is not called under the pause clause" }
+            $closes = @(Get-CommandCalls $Ast 'Complete-ProactivePauseEpisode')
+            if ($closes.Count -ne 1) {
+                $problems += "the pause's closing edge is called $($closes.Count) time(s) in the script (expected exactly one)"
+            } elseif ($closes[0].Extent.StartOffset -ge $if.Extent.StartOffset) {
+                $problems += "the pause's closing edge is not ahead of the pause clause: a performed restart would leave the episode open"
             }
             return $problems
         }
@@ -461,6 +660,87 @@ Describe 'Main wiring, structure - one reader, one clause, ahead of the restart 
         $problems = @(Test-PauseWiring (Get-TextAst $broken))
         $problems.Count | Should -Be 1
         $problems[0] | Should -Match 'the pause is read through the shared consent reader 1 time\(s\)'
+    }
+
+    It 'positive control (#1792): the closing edge called twice is flagged' {
+        $broken = Read-WatchdogSource $script:WatchdogPath
+        $broken.Contains($script:PauseEndLine) | Should -BeTrue
+        $broken = $broken.Replace($script:PauseEndLine, $script:PauseEndLine + "`n" + $script:PauseEndLine)
+        $problems = @(Test-PauseWiring (Get-TextAst $broken))
+        $problems.Count | Should -Be 1
+        $problems[0] | Should -Match "the pause's closing edge is called 2 time\(s\) in the script \(expected exactly one\)"
+    }
+
+    It 'positive control (#1792): the opening edge moved out of the pause clause is flagged' {
+        $broken = Read-WatchdogSource $script:WatchdogPath
+        $broken.Contains($script:PauseEndLine) | Should -BeTrue
+        $broken = $broken.Replace($script:PauseEndLine, $script:PauseOpenLine + "`n" + $script:PauseEndLine).Replace("`n    " + $script:PauseOpenLine + "`n", "`n")
+        $problems = @(Test-PauseWiring (Get-TextAst $broken))
+        $problems.Count | Should -Be 1
+        $problems[0] | Should -Match "the pause's opening edge is not called under the pause clause"
+    }
+}
+
+Describe 'Positive controls, run - the pause episode (#1792): each mutant is killed by a named pin' {
+    BeforeEach {
+        $script:RunHome = Join-Path $TestDrive ([guid]::NewGuid().ToString('n'))
+        New-Item -ItemType Directory -Path $script:RunHome -Force | Out-Null
+        $script:RunJournal = Join-Path $script:RunHome $script:JournalName
+        $script:RunLog = Join-Path $script:RunHome 'watchdog.log'
+    }
+    BeforeAll {
+        # The two guards of the edges, as the script spells them: the anchor
+        # of a mutant rebuilt from the function's own text.
+        $script:OpenGuard = "if (([int](Get-StateField `$state 'proactivePauseOpen' 0)) -ne 0) { return }"
+        $script:CloseGuard = "if (([int](Get-StateField `$state 'proactivePauseOpen' 0)) -eq 0) { return }"
+    }
+
+    It 'M6 - a start on every due paused cycle (the opening edge without its guard): two due cycles write TWO - killed by "two due cycles, ONE start record"' {
+        Set-Content -Path (Get-PauseFile $script:RunHome) -Value 'enabled'
+        Invoke-PauseRun -SandboxHome $script:RunHome
+        Invoke-PauseRun -SandboxHome $script:RunHome -Mutate @{ Name = 'Open-ProactivePauseEpisode'; From = $script:OpenGuard; To = '$null' }
+        @(Get-RunRecords $script:RunJournal).Count | Should -Be 2
+    }
+
+    It 'M7 - the closing edge dropped from the cycle: the pause lifted leaves the episode open - killed by "the pause ends with the file"' {
+        $file = Get-PauseFile $script:RunHome
+        Set-Content -Path $file -Value 'enabled'
+        Invoke-PauseRun -SandboxHome $script:RunHome
+        Remove-Item -LiteralPath $file -Force
+        Invoke-PauseRun -SandboxHome $script:RunHome -Slice (Get-MutantSlice $script:PauseEndLine '$null')
+        (Get-RunOutcomeList $script:RunJournal) | Should -Be 'pause-started,performed'
+        (Get-RunPauseOpen $script:RunHome) | Should -Be 1
+    }
+
+    It 'M8 - an end record without an episode (the closing edge without its guard): a seat never paused journals one - killed by "no pause file: nothing changes"' {
+        Invoke-PauseRun -SandboxHome $script:RunHome -Mutate @{ Name = 'Complete-ProactivePauseEpisode'; From = $script:CloseGuard; To = '$null' }
+        (Get-RunOutcomeList $script:RunJournal) | Should -Be 'pause-ended,performed'
+    }
+
+    It 'M9 - the episode opened on a record that never landed: an unwritable journal opens it for good - killed by "the journal cannot be written"' {
+        Set-Content -Path (Get-PauseFile $script:RunHome) -Value 'enabled'
+        New-UnwritableJournal $script:RunJournal
+        $openWrite = 'if (Write-PauseJournal -Outcome "pause-started" -Reason $Reason -UptimeHours $UptimeHours -Detail "pause=$Pause") {'
+        $alwaysOpen = '$null = ' + $openWrite.Replace('if (', 'if ($true -or (').Replace(') {', ')) {')
+        Invoke-PauseRun -SandboxHome $script:RunHome -Mutate @{ Name = 'Open-ProactivePauseEpisode'; From = $openWrite; To = $alwaysOpen }
+        (Get-RunPauseOpen $script:RunHome) | Should -Be 1
+        # ... and the start is never written: the next due cycle believes the
+        # episode is already open.
+        Remove-Item -LiteralPath $script:RunJournal -Recurse -Force
+        Invoke-PauseRun -SandboxHome $script:RunHome
+        (Get-RunOutcomeList $script:RunJournal) | Should -Be ''
+    }
+
+    It 'M10 - the closing edge placed after the chain: a performed restart ends the cycle before it - killed by "the pause ends with the file"' {
+        $file = Get-PauseFile $script:RunHome
+        Set-Content -Path $file -Value 'enabled'
+        Invoke-PauseRun -SandboxHome $script:RunHome
+        Remove-Item -LiteralPath $file -Force
+        $moved = (Get-MutantSlice ($script:PauseEndLine + "`n") '').Replace('}' + "`n" + '$script:CycleWentOn = $true', '}' + "`n" + $script:PauseEndLine + "`n" + '$script:CycleWentOn = $true')
+        $moved.Contains($script:PauseEndLine) | Should -BeTrue
+        Invoke-PauseRun -SandboxHome $script:RunHome -Slice $moved
+        (Get-RunOutcomeList $script:RunJournal) | Should -Be 'pause-started,performed'
+        (Get-RunPauseOpen $script:RunHome) | Should -Be 1
     }
 }
 
