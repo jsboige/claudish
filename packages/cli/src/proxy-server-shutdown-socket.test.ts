@@ -45,6 +45,11 @@ const PORT_SPAN = 120;
 // not another hand-kept list (those drifted — see port-allocation.test.ts) but
 // the same file-scan that pin enforces: every port another test file declares
 // is skipped, and so is anything actually bound at draw time.
+// Which ports those are is the scan's answer, never this comment's: the three
+// it used to name (19863 cascade-revisit, 19871 native-passthrough-strip,
+// 19881 hop-gate) are declared nowhere since the #1719 groups (#1779, #1781,
+// #1780); the window still held four UPSTREAM_PORT claims on 2026-12-18, so
+// the skip-set is no less load-bearing.
 const SIBLING_PORT_CLAIMS = declaredPortClaims("proxy-server-shutdown-socket.test.ts");
 
 /** True when nothing on this host currently binds the port (IPv4 wildcard). */
@@ -362,10 +367,11 @@ describe("#630 shutdown waits only for consumable work", () => {
   }, 15_000);
 
   test("#791 a draw landing on a sibling suite's claimed port is redrawn (skip-set)", async () => {
-    // The draw window overlaps FIXED sibling claims (19863 cascade-revisit,
-    // 19871 native-passthrough-strip, …) — the collision CI run 42224660315
-    // caught. Mutant: delete the `SIBLING_PORT_CLAIMS.has(port)` continue and
-    // this pin is red — the first (forced) draw would be returned as-is.
+    // The draw window overlaps FIXED sibling claims (the upstream ports other
+    // route suites bind — the note above `SIBLING_PORT_CLAIMS` says why this
+    // comment does not list them) — the collision CI run 42224660315 caught.
+    // Mutant: delete the `SIBLING_PORT_CLAIMS.has(port)` continue and this pin
+    // is red — the first (forced) draw would be returned as-is.
     const claimedInSpan = [...SIBLING_PORT_CLAIMS]
       .filter((p) => p >= PORT_BASE && p < PORT_BASE + PORT_SPAN)
       .sort((a, b) => a - b);
