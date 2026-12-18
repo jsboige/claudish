@@ -70,6 +70,7 @@ import {
 } from "./handlers/shared/proxy-key-rotation.js";
 import { admissionFreezeState } from "./handlers/shared/admission-freeze.js";
 import { captureBindWriteVerdict } from "./handlers/shared/capture-bind-probe.js";
+import { configShapeOf, configShapeStartupLine } from "./handlers/shared/config-shape.js";
 import { codexUsageHealth } from "./providers/transport/codex-usage-watch.js";
 import {
   describeRoutingRuleProblem,
@@ -791,6 +792,17 @@ export async function createProxyServer(
   // #410 — bare names that resolve to a non-native route; keeps them off the
   // Anthropic pass-through exemption in the auth middleware.
   const routedBareNames = collectRoutedBareNames(loadedConfig);
+
+  // #1695 — configShape: the loaded config's counts, published on /health,
+  // and ONE greppable line when it holds no credentialed provider at all
+  // (the 13/12 empty-config class: `{}` written by a test run outside the
+  // tree, a sidecar started on it, ~11 h of UNROUTABLE found by its victims).
+  // Counts only, never a name or a value — neither surface carries credential
+  // material. A startup snapshot of `loadedConfig` (`loadConfig()` is called
+  // again below for customEndpoints — this is not a live view of the file).
+  const configShape = configShapeOf(loadedConfig);
+  const configShapeLine = configShapeStartupLine(loadedConfig);
+  if (configShapeLine) log(configShapeLine, true);
 
   // Budget failover config (fork extension). Inert with no CLAUDISH_FAILOVER_*
   // env; when set, diverts a whole role to another pool and announces it at the
@@ -3976,6 +3988,12 @@ export async function createProxyServer(
         // this path: the writers paid twice for that, and a wedged bind does
         // not fail fast). Pure cache read; never throws; never blocks.
         captureBindWrite: captureBindWriteVerdict(),
+        // #1695 — the loaded config's counts (apiKeys / customEndpoints /
+        // routing rules): NUMBERS ONLY, never a name or a value — an ungated
+        // fleet-read field must not carry credential material. Additive;
+        // nothing gates on it, older parsers ignore it. All three zero with a
+        // missing-or-`{}` config: the 13/12 empty-config class this names.
+        configShape,
         // #1667 — the Codex weekly bucket as the last `cx@` responses reported
         // it: one entry per account, numbers and booleans only (never a token,
         // never an account id — the watcher holds a digest, not the id).
