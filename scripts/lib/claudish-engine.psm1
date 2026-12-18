@@ -4794,7 +4794,7 @@ function New-DockerReachFit {
           Rejected   climb probes that left the island (reported degenerate)
           Stop       '' while running; then 'island' | 'island-edge' |
                      'island-no-answer' | 'island-cap' | 'no-island' |
-                     'no-answer' | 'cap'
+                     'confirm-no-answer' | 'no-answer' | 'cap'
         Reach > 0 is what the collector acts on: the reach is re-measured to
         Reach/ReachTs. Every other Stop leaves the reach untouched.
     #>
@@ -4874,7 +4874,10 @@ function Step-DockerReachFit {
                    NEWER than Start -> Lo = depth (narrow the shallow side);
                    no answer -> Stop 'no-answer'.
           confirm  a candidate above Hi (Hi + Confirm, halved to 1):
-                   OLDER -> island found; anything else -> next candidate;
+                   OLDER -> island found; SAME or NEWER -> next candidate;
+                   no answer -> Stop 'confirm-no-answer' (#1771 N7: a probe
+                   that answered nothing is no more "not older" here than in
+                   the bisect - it proves nothing about the nesting);
                    exhausted -> Stop 'no-island'.
           climb    depth = Reach x 2: OLDER than ReachTs -> the island goes
                    on (Reach moves); otherwise the climb left the island:
@@ -4918,7 +4921,9 @@ function Step-DockerReachFit {
             $f.Lo = $d
         }
     } elseif ($phase -eq 'confirm') {
-        if ($null -ne $k -and [string]::CompareOrdinal($k, $f.Start) -lt 0) {
+        if ($null -eq $k) {
+            $f.Stop = 'confirm-no-answer'
+        } elseif ([string]::CompareOrdinal($k, $f.Start) -lt 0) {
             $f.Island = $d; $f.Reach = $d; $f.ReachTs = $OldestTs; $f.Phase = 'climb'
         } else {
             $f.ConfirmStep = [int][math]::Floor([int]$f.ConfirmStep / 2)

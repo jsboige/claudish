@@ -1853,6 +1853,84 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
                 Write-FeShimLines 'slice_out.txt' @('')
                 return [PSCustomObject]@{ Since = $since; W0 = $w0; L1 = $l1; R = $r; Y = $y; N = $n }
             }
+            function Initialize-FeBootAheadFixture([object[]]$Door1 = @()) {
+                # #1771 (N3): a life change whose START LIES AHEAD of the
+                # windows a backlog is still closing. The watermark sits at
+                # 2026-11-27T23:20Z, slices are 30 minutes, the state's
+                # instance is `previous-instance...`, /health answers
+                # `new-instance...` (Start-FeHealthListener) and the shim's
+                # inspect answers 2026-11-28T00:40Z:
+                #   tick 1 reads [23:20, 23:50) and tick 2 [23:50, 00:20) -
+                #                              both END BEFORE the start;
+                #   tick 3 reads [00:20, 00:50) - it HOLDS the start.
+                # $Door1 = the lines the time filter serves the window being
+                # read (the pin's to write again before each tick). Door 2:
+                # every rung's newest-K set reaches back only to 01:00 (after
+                # every window), and its slice read of a window holds nothing.
+                # The forward read: 23:10 | 23:30 | 00:05 | 00:55 - it
+                # brackets every window on both sides. No reading reaches the
+                # new life's first lines (00:40 .. 01:00).
+                $null = Initialize-FeFixture -Mode 'ok'
+                [System.IO.File]::WriteAllText((Join-Path $script:FeHome 'failover-events-state.json'), '{"SinceUtc":"2026-11-27T23:20:00.000Z","Seen":[],"InstanceId":"previous-instance-000000000000000000","History":[],"SliceMinutes":30}', (New-Object System.Text.UTF8Encoding($false)))
+                [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'inspect_out.txt'), '2026-11-28T00:40:00.000000000Z')
+                $s = Get-FeUtc '2026-11-27T23:20:00.000Z'
+                $w = (Get-FeStamp ($s.AddMinutes(-10))) + ' [Request] pid=1 reqN=2 model=x'
+                $a = (Get-FeStamp ($s.AddMinutes(10))) + ' [Request] pid=1 reqN=7 model=x'
+                $b = (Get-FeStamp ($s.AddMinutes(45))) + ' [Request] pid=1 reqN=8 model=x'
+                $y = (Get-FeStamp ($s.AddMinutes(95))) + ' [Request] pid=1 reqN=9 model=x'
+                $r = (Get-FeStamp ($s.AddMinutes(100))) + ' [Request] pid=1 reqN=10 model=x'
+                $n = (Get-FeStamp ($s.AddMinutes(130))) + ' [Request] pid=1 reqN=11 model=x'
+                Write-FeShimLines 'tail_out.txt' @($n)
+                Write-FeShimLines 'depth_out.txt' @($r)
+                Write-FeShimLines 'whole_out.txt' @($w)
+                Write-FeShimLines 'after_out.txt' @($w, $a, $b, $y)
+                Write-FeShimLines 'slice_out.txt' @('')
+                Write-FeShimLines 'since_out.txt' $Door1
+                return [PSCustomObject]@{ Since = $s; W = $w; A = $a; B = $b; Y = $y; R = $r; N = $n }
+            }
+            function Initialize-FeConfirmFixture([int[]]$SilentDepths = @()) {
+                # #1771 (N7): ai-01's probe R4b, depth for depth. The CONTROL
+                # ladder of the reach-fit pins (rungs 100 / 10000 / 100000000,
+                # watermark 20 days deep, an EMPTY window), where every
+                # bisection depth answers the REACH'S OWN LINE: Hi halves from
+                # the top rung down to Lo + 1 (10001) in 26 probes, and the
+                # confirm phase looks 16, 8, 4, 2 and 1 above it (10017,
+                # 10009, 10005, 10003, 10002). No depth_island file: every
+                # bisection depth carries its own answer file, so a depth in
+                # $SilentDepths can answer NOTHING (an EMPTY file, exit 0) -
+                # the measured shape of a silent answer (#1641). Returns the
+                # window's bounds the way the collector renders them.
+                $inv = [System.Globalization.CultureInfo]::InvariantCulture
+                $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+                $fmt = 'yyyy-MM-ddTHH:mm:ss.fffZ'
+                $now = Initialize-FeBacklogFixture -BacklogMinutes (20 * 24 * 60) -SliceLines @()
+                $sinceText = $now.AddMinutes(-1 * 20 * 24 * 60).ToString($fmt, $inv)
+                $since = [datetime]::Parse($sinceText, $inv, $styles)
+                $until = $since.AddMinutes(30)
+                $live = $until.AddHours(3)
+                $x = $since.AddMinutes(-30)
+                $inside = $until.AddHours(5)
+                Write-FeShimLines 'depth_out.txt' @((Get-FeStamp $inside) + ' [Request] live')
+                $reachLine = (Get-FeStamp $live) + ' [Request] live-first'
+                Write-FeShimLines 'depth_100000000_out.txt' @($reachLine)
+                # the reach's own line (the measured sequence: Lo + (Hi - Lo) / 2,
+                # floored, Hi taking every answer)
+                $bisect = @(50005000, 25007500, 12508750, 6259375, 3134687, 1572343, 791171, 400585, 205292, 107646, 58823, 34411, 22205, 16102, 13051, 11525, 10762, 10381, 10190, 10095, 10047, 10023, 10011, 10005, 10002, 10001)
+                foreach ($d in $bisect) { Write-FeShimLines ('depth_{0}_out.txt' -f $d) @($reachLine) }
+                foreach ($d in @('10017', '10009', '10005', '10003', '10002')) { Write-FeShimLines ('depth_{0}_out.txt' -f $d) @($reachLine) }
+                foreach ($d in $SilentDepths) {
+                    [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir ('depth_{0}_out.txt' -f $d)), '')
+                }
+                Write-FeShimLines 'whole_out.txt' @((Get-FeStamp ($since.AddHours(-24))) + ' [Request] oldest')
+                Write-FeShimLines 'after_out.txt' @(
+                    ((Get-FeStamp $x) + ' [Request] before'),
+                    ((Get-FeStamp $live) + ' [Request] after')
+                )
+                foreach ($rec in @('after_argv.txt', 'before_argv.txt', 'cross_argv.txt')) {
+                    [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir $rec), '')
+                }
+                return [PSCustomObject]@{ SinceText = $sinceText; UntilText = ($until.ToString($fmt, $inv)); Live = (Get-FeStamp $live) }
+            }
             # The child's output file may still be held by the shim's orphaned
             # `ping` (handles are inherited): read it with full sharing.
             function Read-FeShared([string]$Path) {
@@ -3690,6 +3768,154 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
             (Test-Path -LiteralPath (Join-Path $script:FeHome 'failover-events.log')) | Should -Be $false
         }
 
+        It '#1771 N8 a tick whose /health probe RAN AND FAILED keeps the remembered instance: the next tick, served a new id, reads the change and asks inspect for its start - boot-unread, watermark held' {
+            # Measured po-2024, 16/12 (host reboot 11:28:31Z, the collector's
+            # own state history): the 11:30:02Z tick could not reach the
+            # docker API, /health answered nothing, and the state was written
+            # with InstanceId = ''. The 11:45:02Z tick then compared the new
+            # id with that empty string - InstanceChanged = false - and no
+            # later tick flagged the change either: no StartedAt read, no
+            # #782 split, no criterion-vii judgement. The budget-SKIPPED
+            # probe already kept the previous id (the #422 failure shape);
+            # the FAILED probe did not. A probe that answered nothing is not
+            # an observation.
+            $fx = Initialize-FeBootFixture
+            $health = $null
+            $run2 = $null
+            try {
+                # ---- tick 1: nobody serves /health (the dead port) and docker
+                # refuses the tail probe: the window is NOT MEASURED.
+                Write-FeShimLines 'tail_out.txt' @()
+                [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'tail_exit.txt'), '1')
+                [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'tail_err.txt'), 'Error response from daemon: probe refused')
+                $run1 = Start-FeCollector -Tag '1771-n8-1'
+                $run1.Process.WaitForExit(90000) | Should -Be $true
+                $out1 = Read-FeShared $run1.Out
+                $out1 | Should -Match 'step health t=\d+\.\ds timeout=\d+s'
+                $out1 | Should -Match 'coherence=untested'
+                $st1 = Read-FeState
+                $st1.Last.Ok | Should -Be $false
+                $st1.Last.Coherence | Should -Be 'untested'
+                $st1.WatermarkReason | Should -Be 'held-not-measured'
+                # the RECORD says what the probe read: nothing
+                $st1.Last.InstanceId | Should -Be ''
+                $st1.Last.InstanceChanged | Should -Be $false
+                $st1.Last.StartedAtUtc | Should -Be ''
+                $st1.Last.BootPending | Should -Be $false
+                # the STATE keeps the id it remembered
+                $st1.InstanceId | Should -Be 'previous-instance-000000000000000000'
+                $st1.PSObject.Properties['PendingBoot'] | Should -Be $null
+
+                # ---- tick 2: /health answers a NEW id
+                Write-FeShimLines 'tail_out.txt' @($fx.N)
+                Write-FeShimLines 'tail_exit.txt' @()
+                Write-FeShimLines 'tail_err.txt' @()
+                $health = Start-FeHealthListener -InstanceId 'new-instance-000000000000000000'
+                $run2 = Start-FeCollector -Tag '1771-n8-2' -HealthUrl $health.Url
+                Wait-FeHealthServed -Health $health -Run $run2
+            } finally {
+                if ($null -ne $health) { $health.Listener.Stop() }
+            }
+            $run2.Process.ExitCode | Should -Be 1
+            $out2 = Read-FeShared $run2.Out
+            $out2 | Should -Match 'step docker-inspect t=\d+\.\ds timeout=\d+s \(instance changed\)'
+            $out2 | Should -Match 'coherence=boot-unread'
+            $out2 | Should -Not -Match '\[failover-events\] ok '
+            $st2 = Read-FeState
+            @($st2.History).Count | Should -Be 2
+            $st2.History[1].Coherence | Should -Be 'untested'
+            $st2.Last.Ok | Should -Be $false
+            $st2.Last.Coherence | Should -Be 'boot-unread'
+            $st2.Last.Closure | Should -Be ''
+            $st2.Last.InstanceChanged | Should -Be $true
+            (ConvertTo-DockerSinceInstant $st2.Last.StartedAtUtc) | Should -Be '2026-11-28T00:00:00.000Z'
+            (ConvertTo-DockerSinceInstant $st2.Last.BootBoundaryUtc) | Should -Be '2026-11-28T00:00:00.000Z'
+            $st2.Last.BootPending | Should -Be $true
+            $st2.Last.WatermarkReason | Should -Be 'held-boot-unread'
+            (ConvertTo-DockerSinceInstant $st2.SinceUtc) | Should -Be '2026-11-27T23:50:00.000Z'
+            $st2.InstanceId | Should -Be 'new-instance-000000000000000000'
+            $st2.PendingBoot | Should -Not -Be $null
+            $st2.PendingBoot.InstanceId | Should -Be 'new-instance-000000000000000000'
+            $health.Served | Should -BeGreaterOrEqual 1
+            (Test-Path -LiteralPath (Join-Path $script:FeHome 'failover-events.log')) | Should -Be $false
+        }
+
+        It '#1771 N3 a life change first seen by a window that closes BEFORE its start stays PENDING: the two backlog windows ahead of it close measured, and the third - the one that holds the start, whose banner no reading shows - is judged boot-unread, never closed on door 1 alone' {
+            # ai-01's second review of #1746, thread 4 (established there by
+            # reading; executed here on the suite's shim): the boot boundary
+            # was set only for a start INSIDE the window read, and PendingBoot
+            # written only for a NOT MEASURED tick. A change seen by a tick
+            # whose window ends before the start - a backlog, or the seconds
+            # between a window's close and its /health call - was consumed:
+            # the state took the new id, and the later ticks, the ones whose
+            # window holds the boot, read instanceChanged = false with
+            # nothing pending.
+            $fx = Initialize-FeBootAheadFixture -Door1 @()
+            $health = $null
+            $run3 = $null
+            try {
+                $health = Start-FeHealthListener -InstanceId 'new-instance-000000000000000000'
+                # ---- tick 1: [23:20, 23:50) - the change is SEEN; its start
+                # (00:40) lies AHEAD of the window
+                Write-FeShimLines 'since_out.txt' @($fx.A)
+                $run1 = Start-FeCollector -Tag '1771-n3-1' -HealthUrl $health.Url
+                Wait-FeHealthServed -Health $health -Run $run1
+                # ---- tick 2: [23:50, 00:20) - still ahead of the start
+                Write-FeShimLines 'since_out.txt' @($fx.B)
+                $run2 = Start-FeCollector -Tag '1771-n3-2' -HealthUrl $health.Url
+                Wait-FeHealthServed -Health $health -Run $run2
+                # ---- tick 3: [00:20, 00:50) - the window HOLDS the start,
+                # and the time filter serves nothing of it
+                Write-FeShimLines 'since_out.txt' @()
+                $run3 = Start-FeCollector -Tag '1771-n3-3' -HealthUrl $health.Url
+                Wait-FeHealthServed -Health $health -Run $run3
+            } finally {
+                if ($null -ne $health) { $health.Listener.Stop() }
+            }
+            # THE THIRD TICK JUDGES THE BOOT
+            $run3.Process.ExitCode | Should -Be 1 -Because 'the window that holds the start must not close while no reading shows the new life beginning'
+            $out3 = Read-FeShared $run3.Out
+            $out3 | Should -Not -Match 'step docker-inspect'
+            $out3 | Should -Match 'coherence=boot-unread'
+            $out3 | Should -Not -Match '\[failover-events\] ok '
+            $st = Read-FeState
+            @($st.History).Count | Should -Be 3
+            $st.Last.Ok | Should -Be $false
+            $st.Last.Coherence | Should -Be 'boot-unread'
+            $st.Last.Closure | Should -Be ''
+            $st.Last.InstanceChanged | Should -Be $false
+            $st.Last.StartedAtUtc | Should -Be ''
+            (ConvertTo-DockerSinceInstant $st.Last.BootBoundaryUtc) | Should -Be '2026-11-28T00:40:00.000Z'
+            $st.Last.BootStartUnknown | Should -Be $false
+            $st.Last.BootPending | Should -Be $true
+            $st.Last.WatermarkReason | Should -Be 'held-boot-unread'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be '2026-11-28T00:20:00.000Z'
+            # the two windows ahead of the start closed measured, and each
+            # handed the change on
+            $t1 = $st.History[2]
+            $t1.Ok | Should -Be $true
+            $t1.Closure | Should -Be 'closed-by-forward-read'
+            $t1.InstanceChanged | Should -Be $true
+            (ConvertTo-DockerSinceInstant $t1.StartedAtUtc) | Should -Be '2026-11-28T00:40:00.000Z'
+            $t1.BootBoundaryUtc | Should -Be ''
+            $t1.BootPending | Should -Be $true
+            (ConvertTo-DockerSinceInstant $t1.UntilUtc) | Should -Be '2026-11-27T23:50:00.000Z'
+            $t2 = $st.History[1]
+            $t2.Ok | Should -Be $true
+            $t2.Closure | Should -Be 'closed-by-forward-read'
+            $t2.InstanceChanged | Should -Be $false
+            $t2.StartedAtUtc | Should -Be ''
+            $t2.BootBoundaryUtc | Should -Be ''
+            $t2.BootPending | Should -Be $true
+            (ConvertTo-DockerSinceInstant $t2.UntilUtc) | Should -Be '2026-11-28T00:20:00.000Z'
+            $st.InstanceId | Should -Be 'new-instance-000000000000000000'
+            $st.PendingBoot | Should -Not -Be $null
+            $st.PendingBoot.InstanceId | Should -Be 'new-instance-000000000000000000'
+            (ConvertTo-DockerSinceInstant $st.PendingBoot.StartedAtUtc) | Should -Be '2026-11-28T00:40:00.000Z'
+            $health.Served | Should -BeGreaterOrEqual 3
+            (Test-Path -LiteralPath (Join-Path $script:FeHome 'failover-events.log')) | Should -Be $false
+        }
+
         It '#1701 (iv) NAMED MUTANT "the reach takes a regressing rung": a reach probe whose oldest line is NEWER than the reach so far is REJECTED - reported in DegenerateDepths and ReachRejectedDepth, never used, and nothing deeper is asked (review 15/12, blocking item 4)' {
             # Measured ai-01: above K about 370000 the tail path answers from
             # the live file ONLY - a deeper read that reaches LESS far back.
@@ -4206,6 +4432,69 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
             $st.Last.CoherenceReason | Should -Match 'the reach fit stopped cap at depth 12508750 without a verdict'
             $st.WatermarkReason | Should -Be 'held-not-measured'
             (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $sinceText)
+        }
+
+        It '#1771 N7 CONTROL "every confirm candidate answers": on ai-01''s R4b ladder the confirm phase runs its five candidates to no-island, and the closure rule 7 makes stands - closed-by-forward-read, watermark advanced' {
+            # The counter-proof of the pin below: the SAME fixture, no silent
+            # depth. 26 bisection probes (all the reach's own line), five
+            # confirm candidates (10017, 10009, 10005, 10003, 10002): 31.
+            $fx = Initialize-FeConfirmFixture
+            $run = Start-FeCollector -Tag '1771-n7-control'
+            $run.Process.WaitForExit(90000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            $out | Should -Match 'step docker-logs-tail-regress t=\d+\.\ds timeout=\d+s depth=10001 phase=bisect probe=26/40 band=10000..100000000'
+            $out | Should -Match 'step docker-logs-tail-regress t=\d+\.\ds timeout=\d+s depth=10017 phase=confirm probe=27/40 band=10000..100000000'
+            $out | Should -Match 'step docker-logs-tail-regress t=\d+\.\ds timeout=\d+s depth=10002 phase=confirm probe=31/40 band=10000..100000000'
+            $out | Should -Match 'step docker-logs-tail-regress t=\d+\.\ds result=no-island reach=0 probes=31'
+            ([regex]::Matches($out, 'step docker-logs-tail-regress t=\d+\.\ds timeout')).Count | Should -Be 31
+            $out | Should -Not -Match 'why='
+            $out | Should -Match '\[failover-events\] ok '
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $true
+            $st.Last.Coherence | Should -Be 'coherent-silent'
+            $st.Last.Closure | Should -Be 'closed-by-forward-read'
+            $st.Last.ReachFitProbes | Should -Be 31
+            $st.Last.ReachFitStop | Should -Be 'no-island'
+            $st.WatermarkReason | Should -Be 'window-start'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $fx.UntilText)
+        }
+
+        It '#1771 N7 NAMED SHAPE "a CONFIRM probe answers nothing" (ai-01 probe R4b): the candidates 10017 and 10009 are silent => no verdict, NOT MEASURED - never no-island, never a closure on it; watermark held' {
+            # Measured by ai-01 (#1746 re-review, probe R4b): the bisection
+            # converges and the confirm candidates above the boundary answer
+            # NOTHING - `result=no-island reach=0 probes=31`, coherent-silent,
+            # closed-by-forward-read, watermark advanced. The confirm phase
+            # read a silent probe as "not older" and halved on. The same
+            # silence in the bisect phase stops 'no-answer' => refused /
+            # untested / held (the pin "a fit probe answers NOTHING between
+            # two answering depths" above). A probe that answered nothing
+            # proves nothing about the nesting, in any phase.
+            $fx = Initialize-FeConfirmFixture -SilentDepths @(10017, 10009)
+            $run = Start-FeCollector -Tag '1771-n7-confirm-silent'
+            $run.Process.WaitForExit(90000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 1
+            $out = Read-FeShared $run.Out
+            $out | Should -Match 'step docker-logs-tail-regress t=\d+\.\ds timeout=\d+s depth=10017 phase=confirm probe=27/40 band=10000..100000000 oldest= why=no stamped line in the answer \(docker exit 0\)'
+            $out | Should -Match 'step docker-logs-tail-regress t=\d+\.\ds result=refused reach=0 probes=27'
+            ([regex]::Matches($out, 'step docker-logs-tail-regress t=\d+\.\ds timeout')).Count | Should -Be 27
+            $out | Should -Not -Match 'depth=10009 '
+            $out | Should -Not -Match 'phase=climb'
+            $out | Should -Not -Match 'step docker-logs-tail-cross'
+            $out | Should -Not -Match '\[failover-events\] ok '
+            $out | Should -Match 'NOT MEASURED'
+            $out | Should -Match 'coherence=untested'
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $false
+            $st.Last.Coherence | Should -Be 'untested'
+            $st.Last.Closure | Should -Be ''
+            $st.Last.ReachFitProbes | Should -Be 27
+            $st.Last.ReachFitStop | Should -Be 'refused'
+            $st.Last.CoherenceReason | Should -Match 'the reach fit stopped refused at depth 10017 without a verdict \(no stamped line in the answer \(docker exit 0\)\)'
+            $st.Last.CrossReadLines | Should -Be 0
+            $st.WatermarkReason | Should -Be 'held-not-measured'
+            (ConvertTo-DockerSinceInstant $st.SinceUtc) | Should -Be (ConvertTo-DockerSinceInstant $fx.SinceText)
+            (Test-Path -LiteralPath (Join-Path $script:FeHome 'failover-events.log')) | Should -Be $false
         }
 
         It '#1701 (N2) NAMED MUTANT "an empty window is closed by a rung that does not reach --since": rung 100 is COVERED (its oldest line lies inside the window) with an empty slice read => not a closure; rung 10000 reaches at-or-before --since and closes at ITS depth' {
@@ -5678,6 +5967,47 @@ Describe 'The two doors of a holed docker log (#1701)' {
         $f.Stop | Should -Be 'no-answer'
         $f.Next | Should -Be 0
         $f.Reach | Should -Be 0
+    }
+
+    It '#1771 N7 NAMED MUTANT "a silent confirm probe reads as not older": a confirm probe that answers NOTHING stops the search without a verdict - confirm-no-answer, the reach untouched, no further candidate asked' {
+        # ai-01 probe R4b: the confirm phase took a silent probe for "not
+        # older" and halved on to no-island. The boundary the bisection of
+        # the CONTROL converged on (Lo 10000, Hi 10001), the first confirm
+        # candidate due.
+        $start = FeStampOf (FeLine $script:Until.AddHours(3) 'live')
+        $atEdge = @{ Lo = 10000; Hi = 10001; Top = 100000000; Start = (ConvertTo-Rfc3339NanoKey -Value $start); MaxProbes = 40; Confirm = 16; ConfirmStep = 16; Probes = 26; Phase = 'confirm'; Next = 10017; Island = 0; Reach = 0; ReachTs = ''; Stop = ''; Rejected = @() }
+        $f = Step-DockerReachFit -Fit $atEdge -OldestTs ''
+        $f.Stop | Should -Be 'confirm-no-answer'
+        $f.Next | Should -Be 0
+        $f.Reach | Should -Be 0
+        $f.Island | Should -Be 0
+        $f.Probes | Should -Be 27
+        $f.Phase | Should -Be 'confirm'
+        $f.ConfirmStep | Should -Be 16
+        # a stopped search is closed: one more answer changes nothing
+        $g = Step-DockerReachFit -Fit $f -OldestTs $start
+        $g.Stop | Should -Be 'confirm-no-answer'
+        $g.Next | Should -Be 0
+        $g.Probes | Should -Be 27
+        # the state given is never modified
+        $atEdge.Probes | Should -Be 26
+        $atEdge.Stop | Should -Be ''
+        $atEdge.Next | Should -Be 10017
+        # an ANSWER equal to the reach line is "not older", but an answer:
+        # the confirm halves on (16 -> 8)
+        $h = Step-DockerReachFit -Fit $atEdge -OldestTs $start
+        $h.Stop | Should -Be ''
+        $h.Next | Should -Be 10009
+        $h.ConfirmStep | Should -Be 8
+        # a KILLED probe reaches Step the same way ('' = it answered
+        # nothing): same stop
+        $k = Step-DockerReachFit -Fit $atEdge -OldestTs ''
+        $k.Stop | Should -Be 'confirm-no-answer'
+        # the bisect and the climb keep their own names
+        $inBisect = @{ Lo = 10000; Hi = 100000000; Top = 100000000; Start = (ConvertTo-Rfc3339NanoKey -Value $start); MaxProbes = 40; Confirm = 16; ConfirmStep = 16; Probes = 0; Phase = 'bisect'; Next = 50005000; Island = 0; Reach = 0; ReachTs = ''; Stop = ''; Rejected = @() }
+        (Step-DockerReachFit -Fit $inBisect -OldestTs '').Stop | Should -Be 'no-answer'
+        $inClimb = @{ Lo = 10000; Hi = 100000000; Top = 100000000; Start = (ConvertTo-Rfc3339NanoKey -Value $start); MaxProbes = 40; Confirm = 16; ConfirmStep = 16; Probes = 8; Phase = 'climb'; Next = 100010000; Island = 50005000; Reach = 50005000; ReachTs = $start; Stop = ''; Rejected = @() }
+        (Step-DockerReachFit -Fit $inClimb -OldestTs '').Stop | Should -Be 'island-no-answer'
     }
 }
 
