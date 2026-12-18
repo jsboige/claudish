@@ -47,6 +47,7 @@ import {
   answeredRequest,
   beginAttempt,
   deriveCwdTail,
+  deriveCwdTailFromMessages,
   deriveSession8,
   deriveSubagentFlag,
   endUpstreamAttempt,
@@ -1475,6 +1476,173 @@ describe("#1697 — identity derivations mirror the Python readers", () => {
       expect(deriveSession8(null)).toBeNull();
       expect(deriveSession8('{"session_id":"xyz"}')).toBeNull();
     });
+  });
+});
+
+// ---- #1797: the cwd_tail fallback --------------------------------------------------
+
+describe("#1797 — cwd_tail fallback: the preamble is read where Claude Code writes it", () => {
+  const text = (t: string) => ({ type: "text", text: t });
+  const user = (...blocks: unknown[]) => ({ role: "user", content: blocks });
+  /** The harness preamble: a long message, the marker deep inside (measured: ≥ 5 000 chars in). */
+  const preamble = (cwd: string) =>
+    `You are Claude Code.\n${"context line\n".repeat(400)}# Environment info\n- Primary working directory: ${cwd}\n- Is a git repository: true`;
+
+  test('an inline `role: "system"` message is read wherever it sits: index 1 (fresh), index 4 (after a compaction)', () => {
+    expect(
+      deriveCwdTailFromMessages([
+        user(text("hello")),
+        { role: "system", content: preamble("D:\\Dev\\CoursIA-2") },
+      ])
+    ).toBe("coursia-2");
+    expect(
+      deriveCwdTailFromMessages([
+        user(text("This session is being continued from a previous conversation…")),
+        { role: "assistant", content: [text("Understood.")] },
+        user(text("continue")),
+        { role: "assistant", content: [text("Working…")] },
+        { role: "system", content: [text(preamble("d:\\dev\\roo-extensions"))] },
+      ])
+    ).toBe("roo-extensions");
+  });
+
+  test("the traffic-mxws.py window: the first 3 text blocks of each of the first 2 messages", () => {
+    // The older `<env>` harness block, in the first user message.
+    expect(
+      deriveCwdTailFromMessages([
+        user(text("<env>\nPrimary working directory: d:\\dev\\alpha-lane"), text("go on")),
+      ])
+    ).toBe("alpha-lane");
+    // Third block of the first message: still inside the window.
+    expect(
+      deriveCwdTailFromMessages([
+        user(text("a"), text("b"), text("Primary working directory: /home/dev/ws")),
+      ])
+    ).toBe("ws");
+    // The second message counts too, string or blocks.
+    expect(
+      deriveCwdTailFromMessages([
+        user(text("hi")),
+        { role: "user", content: "Primary working directory: D:\\Dev\\ws-b" },
+      ])
+    ).toBe("ws-b");
+  });
+
+  test("a deeper echo never wins: block 4+ of the first messages, any block of a later user / assistant / tool message", () => {
+    // Measured shape (64 of 1 218 rows): the compaction summary QUOTES an
+    // older preamble, as the 15th block of the first user message.
+    const summaryEcho = [
+      ...Array.from({ length: 14 }, (_, i) => text(`context ${i}`)),
+      text(
+        "This session is being continued…\n…\nPrimary working directory: D:\\Dev\\quoted-old-lane\n…"
+      ),
+    ];
+    expect(
+      deriveCwdTailFromMessages([
+        user(...summaryEcho),
+        { role: "system", content: preamble("D:\\Dev\\ci-relance-32322") },
+      ])
+    ).toBe("ci-relance-32322");
+    // A tool_result, an assistant message and a later user message are not searched.
+    expect(
+      deriveCwdTailFromMessages([
+        user(text("hi")),
+        { role: "system", content: preamble("D:\\Dev\\real-lane") },
+        {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "t1",
+              content: "Primary working directory: D:\\Dev\\tool-echo",
+            },
+          ],
+        },
+        {
+          role: "assistant",
+          content: [text("Primary working directory: D:\\Dev\\assistant-echo")],
+        },
+        user(text("the log said: Primary working directory: D:\\Dev\\user-echo")),
+      ])
+    ).toBe("real-lane");
+    // With no harness message, an echo past the window leaves the value null.
+    expect(deriveCwdTailFromMessages([user(...summaryEcho)])).toBeNull();
+    expect(
+      deriveCwdTailFromMessages([
+        user(
+          text("a"),
+          text("b"),
+          text("c"),
+          text("Primary working directory: D:\\Dev\\block-3-echo")
+        ),
+      ])
+    ).toBeNull();
+  });
+
+  test("LAST marker wins across what is read: a later `# Environment` update overrides the first preamble", () => {
+    // Measured shape (112 of 1 218 rows): the working directory changed mid-session.
+    expect(
+      deriveCwdTailFromMessages([
+        user(text("hi")),
+        { role: "system", content: preamble("D:\\Dev\\roo-extensions") },
+        { role: "assistant", content: [text("ok")] },
+        user(text("more")),
+        {
+          role: "system",
+          content:
+            "# Environment information (updated during session):\n" +
+            "- Primary working directory: D:\\Dev\\roo-extensions\\.claude\\worktrees\\wt-5386-preservation (was D:\\Dev\\roo-extensions)\n" +
+            "- Is a git repository: true",
+        },
+      ])
+    ).toBe("wt-5386-preservation");
+    // Two markers in one harness message: the last one.
+    expect(
+      deriveCwdTailFromMessages([
+        {
+          role: "system",
+          content: "Primary working directory: d:\\old\n…\nPrimary working directory: d:\\new",
+        },
+      ])
+    ).toBe("new");
+  });
+
+  test("the LAST marker decides even when it does not parse — the capture reader's rule, so a later quoted example nulls an earlier path", () => {
+    expect(
+      deriveCwdTailFromMessages([
+        { role: "system", content: preamble("D:\\Dev\\real-lane") },
+        {
+          role: "system",
+          content:
+            "<system-reminder>\nThe user sent a new message while you were working:\n" +
+            "Primary working directory: <your-project-directory>\n</system-reminder>",
+        },
+      ])
+    ).toBeNull();
+  });
+
+  test("not an array, empty, or malformed entries: null, and nothing throws", () => {
+    expect(deriveCwdTailFromMessages(undefined)).toBeNull();
+    expect(deriveCwdTailFromMessages(null)).toBeNull();
+    expect(deriveCwdTailFromMessages("messages")).toBeNull();
+    expect(deriveCwdTailFromMessages([])).toBeNull();
+    expect(
+      deriveCwdTailFromMessages([
+        null,
+        "x",
+        7,
+        { role: "system" },
+        { role: "system", content: 42 },
+        { role: "system", content: [null, 3, { type: "text", text: 9 }] },
+      ])
+    ).toBeNull();
+  });
+
+  test("bounded read: past 1 MiB of text the marker is simply not sought", () => {
+    const filler = { role: "system", content: "x".repeat(600_000) };
+    const late = { role: "system", content: preamble("D:\\Dev\\too-late") };
+    expect(deriveCwdTailFromMessages([filler, late])).toBe("too-late");
+    expect(deriveCwdTailFromMessages([filler, filler, late])).toBeNull();
   });
 });
 

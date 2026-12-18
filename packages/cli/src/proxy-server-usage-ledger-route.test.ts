@@ -614,3 +614,196 @@ describe("#1697 pin 7 (stream half) — an unwritable ledger dir never stops the
     expect(health.lastError).toMatch(/^append: /);
   }, 30_000);
 });
+
+// ---- #1797: cwd_tail is read where Claude Code writes the preamble ------------------
+
+/**
+ * #1797 — a body SHAPED LIKE REAL Claude Code traffic, reduced from 1 240
+ * request captures of po-2026 (18/12): `system` carries the billing line and
+ * NO working-directory marker; `messages[0]` is a user message of context
+ * blocks; the preamble is an INLINE `role: "system"` message — index 1 in a
+ * fresh session, index 4 once the conversation was compacted (the first user
+ * message is then a summary that can QUOTE an older preamble) — and a later
+ * inline system message restates the environment when the directory changes.
+ */
+function harnessMessage(cwd: string, header = "# Environment info"): Record<string, unknown> {
+  return {
+    role: "system",
+    // On the real wire the marker sits >= 5 000 chars into a >= 20 000-char message.
+    content:
+      `${"Harness context line.\n".repeat(900)}${header}\n` +
+      `- Primary working directory: ${cwd}\n` +
+      `- Is a git repository: true\n- Platform: win32\n${"Trailing harness line.\n".repeat(600)}`,
+  };
+}
+const textBlock = (text: string) => ({ type: "text", text });
+const userContext = (prompt: string) => [
+  textBlock(
+    "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n</system-reminder>"
+  ),
+  ...Array.from({ length: 8 }, (_, i) => textBlock(`Context block ${i}.`)),
+  textBlock(prompt),
+];
+function claudeCodeBody(messages: Record<string, unknown>[]): Record<string, unknown> {
+  return {
+    system: [
+      {
+        type: "text",
+        text:
+          "You are Claude Code, Anthropic's official CLI for Claude.\n" +
+          "x-anthropic-billing-header: cc_version=2.1.330.abc; cc_entrypoint=claude-vscode; cc_workload=main",
+      },
+    ],
+    messages,
+    metadata: IDENTITY_BODY.metadata,
+  };
+}
+
+describe("#1797 — cwd_tail is read where Claude Code writes the preamble", () => {
+  test("a fresh session: the marker only in the inline system message -> basename, lowercased", async () => {
+    await spin({ sonnet: "nom-ep@fake-nom" });
+    resetDelegation();
+    wallEndpoints = new Set();
+
+    const r = await postMessage("claude-sonnet-5", {
+      body: claudeCodeBody([
+        { role: "user", content: userContext("Summarise the queue.") },
+        harnessMessage("D:\\Dev\\CoursIA-2"),
+      ]),
+      headers: IDENTITY_HEADERS,
+    });
+    expect(r.status).toBe(200);
+
+    const lines = await expectLines(1);
+    expect(lines[0]).toMatchObject({
+      final: true,
+      status: "ok",
+      machine: "seat-a",
+      workspace: "claudish",
+      cwd_tail: "coursia-2",
+      session8: "0a1b2c3d",
+      device8: "deadbeef",
+      entrypoint: "claude-vscode",
+      workload: "main",
+      subagent: false,
+    });
+  }, 30_000);
+
+  test("a compacted session: the summary quotes an older preamble in the first user message; the harness message at index 4 wins", async () => {
+    await spin({ sonnet: "nom-ep@fake-nom" });
+    resetDelegation();
+    wallEndpoints = new Set();
+
+    const summaryEcho = [
+      ...Array.from({ length: 14 }, (_, i) => textBlock(`Context block ${i}.`)),
+      textBlock(
+        "This session is being continued from a previous conversation that ran out of context.\n" +
+          "…\n- Primary working directory: D:\\Dev\\quoted-old-lane\n…"
+      ),
+    ];
+    const r = await postMessage("claude-sonnet-5", {
+      body: claudeCodeBody([
+        { role: "user", content: summaryEcho },
+        { role: "assistant", content: [textBlock("Understood.")] },
+        { role: "user", content: [textBlock("Continue the triage.")] },
+        { role: "assistant", content: [textBlock("Reading the queue.")] },
+        harnessMessage("D:\\Dev\\ci-relance-32322"),
+      ]),
+      headers: IDENTITY_HEADERS,
+    });
+    expect(r.status).toBe(200);
+
+    const lines = await expectLines(1);
+    expect(lines[0].cwd_tail).toBe("ci-relance-32322");
+  }, 30_000);
+
+  test("a prose echo deeper in the conversation never wins; a later environment update does", async () => {
+    await spin({ sonnet: "nom-ep@fake-nom" });
+    resetDelegation();
+    wallEndpoints = new Set();
+
+    const echo = await postMessage("claude-sonnet-5", {
+      body: claudeCodeBody([
+        { role: "user", content: userContext("hello") },
+        harnessMessage("D:\\Dev\\real-lane"),
+        {
+          role: "assistant",
+          content: [
+            textBlock("The preamble read `Primary working directory: D:\\Dev\\assistant-echo`."),
+          ],
+        },
+        {
+          role: "user",
+          content: [textBlock("Compare with Primary working directory: D:\\Dev\\user-echo")],
+        },
+      ]),
+      headers: IDENTITY_HEADERS,
+    });
+    expect(echo.status).toBe(200);
+    const updated = await postMessage("claude-sonnet-5", {
+      body: claudeCodeBody([
+        { role: "user", content: userContext("hello") },
+        harnessMessage("D:\\Dev\\real-lane"),
+        { role: "assistant", content: [textBlock("ok")] },
+        { role: "user", content: [textBlock("next")] },
+        {
+          role: "system",
+          content:
+            "# Environment information (updated during session):\n" +
+            "- Primary working directory: D:\\Dev\\real-lane\\.claude\\worktrees\\wt-1797 (was D:\\Dev\\real-lane)\n" +
+            "- Is a git repository: true",
+        },
+      ]),
+      headers: IDENTITY_HEADERS,
+    });
+    expect(updated.status).toBe(200);
+
+    const lines = await expectLines(2);
+    expect(lines[0].cwd_tail).toBe("real-lane");
+    expect(lines[1].cwd_tail).toBe("wt-1797");
+  }, 30_000);
+
+  test("`system` still decides first: a marker there beats a marker in the conversation", async () => {
+    await spin({ sonnet: "nom-ep@fake-nom" });
+    resetDelegation();
+    wallEndpoints = new Set();
+
+    const r = await postMessage("claude-sonnet-5", {
+      body: {
+        ...claudeCodeBody([
+          { role: "user", content: userContext("hello") },
+          harnessMessage("D:\\Dev\\from-message"),
+        ]),
+        system: [
+          {
+            type: "text",
+            text:
+              "You are Claude Code.\n" +
+              "(x-anthropic-billing-header: cc_version=2.1.330.abc; cc_entrypoint=cli; cc_workload=main)\n" +
+              "Primary working directory: D:\\Dev\\from-system",
+          },
+        ],
+      },
+      headers: IDENTITY_HEADERS,
+    });
+    expect(r.status).toBe(200);
+
+    const lines = await expectLines(1);
+    expect(lines[0].cwd_tail).toBe("from-system");
+  }, 30_000);
+
+  test("no marker anywhere (another client) -> cwd_tail stays null", async () => {
+    await spin({ sonnet: "nom-ep@fake-nom" });
+    resetDelegation();
+    wallEndpoints = new Set();
+
+    const r = await postMessage("claude-sonnet-5", {
+      body: claudeCodeBody([{ role: "user", content: "say hi" }]),
+      headers: IDENTITY_HEADERS,
+    });
+    expect(r.status).toBe(200);
+
+    const lines = await expectLines(1);
+    expect(lines[0].cwd_tail).toBeNull();
+  }, 30_000);
+});

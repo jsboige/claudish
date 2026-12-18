@@ -26,7 +26,7 @@ One JSON object per line, one file per UTC day (§7), 35 keys **always present**
 | `final` | verdict | exactly one `true` per answered request — see §5 |
 | `machine` | identity | `x-claudish-machine` header, sanitized (`[A-Za-z0-9._-]`, 64) |
 | `workspace` | identity | `x-claudish-workspace` header, same sanitizer |
-| `cwd_tail` | identity | last `Primary working directory:` in the system text — basename only, lowercased, mirrors `scripts/lib/cwd_lane.py`; POSIX root publishes `(root)`; `<`/`>` refused |
+| `cwd_tail` | identity | last `Primary working directory:` in the system text; when absent there (#1797), in the conversation's harness-written text (inline `role: "system"` messages + the first 3 blocks of the first 2 messages, bounded) — basename only, lowercased, mirrors `scripts/lib/cwd_lane.py`; POSIX root publishes `(root)`; `<`/`>` refused |
 | `session8` | identity | first 8 hex chars of `session_id` in `metadata.user_id` |
 | `device8` | identity | first 8 hex chars of `device_id` in the same text |
 | `entrypoint` | identity | `cc_entrypoint=` token from the billing header (≤128) |
@@ -58,6 +58,8 @@ One JSON object per line, one file per UTC day (§7), 35 keys **always present**
 `logRequest` builds the identity **once**, at ingestion, and retains it in a bounded table keyed by `req_n` (`retainIdentity`, `MAX_STATES` 8192, oldest evicted). The end point joins it later — there is **no second body scan at response time**, which is what keeps the hot path free of extra parsing. Retention is skipped entirely when the ledger is not configured or kill-switched, so the second read of the system text costs nothing on a seat that does not write lines.
 
 `cwd_tail` publishes the reader's **axis value**, character for character (règles de la réunion du 15/11 : basename only, never a path). A workspace may legitimately end in `)` — nothing beyond the Python readers' own normalization is applied.
+
+`cwd_tail` has a **fallback** (#1797). Real Claude Code traffic does not put the preamble in `system`: measured on 1 240 request captures of po-2026 (18/12), `system` carries the marker on 0 of 1 218 Claude Code bodies, and every one of them carries it in an inline `role: "system"` message of `messages` — index 1 in a fresh session, index 4 after a compaction, and again in each later `# Environment` update (112 bodies changed directory mid-session). When `system` carries no marker, `deriveCwdTailFromMessages` reads, in conversation order and bounded: every text block of every inline `role: "system"` message, and the first 3 text blocks of each of the first 2 messages (the `scripts/traffic-mxws.py` window, for a client that writes the `<env>` block into its first user message). Nothing deeper is searched — a prose echo in a user, assistant or tool message never wins (64 of the 1 218 carry a quoted preamble in their compaction summary; it does not win). The LAST marker of what is read decides, as on the system text; on that corpus the published value equals `cwd_lane.lane_key` on the raw file on 1 218 of 1 218 rows, and the 22 bodies of other clients stay null. Bounded at 1 MiB of text (the corpus reads at most 185 659 chars). Known exposure, shared with every capture reader: a mid-turn steer is a `role: "system"` message carrying the user's own words. `scripts/traffic-mxws.py`'s own capture-side window reaches only 73 of the 1 218 (6.0 %) — a reader fix, not part of #1797.
 
 ## 4. The usage rule — the readers' coherent triple, on emitted frames
 

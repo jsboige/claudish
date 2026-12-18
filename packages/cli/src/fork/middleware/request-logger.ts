@@ -15,6 +15,7 @@ import { HOPS_HEADER } from "../server/relay.js";
 import {
   type LedgerIdentity,
   deriveCwdTail,
+  deriveCwdTailFromMessages,
   deriveSession8,
   deriveSubagentFlag,
   retainIdentity,
@@ -190,7 +191,9 @@ export function extractAttributionFields(body: Record<string, unknown>): Record<
  * WHOLE system text, so the loop reads every text block (bounded: 64 blocks /
  * 256 KiB). Both mirror the Python readers (`scripts/lib/subagent_flag.py`,
  * `scripts/lib/cwd_lane.py`) rule for rule. Never guesses: an absent marker is
- * null.
+ * null. `cwd_tail` has ONE fallback (#1797): absent from `system`, it is read
+ * in the inline `role: "system"` messages and the leading blocks of `messages`
+ * (`deriveCwdTailFromMessages`) — Claude Code writes the preamble there.
  */
 function buildLedgerIdentity(
   body: Record<string, unknown>,
@@ -255,7 +258,11 @@ function buildLedgerIdentity(
         sysText,
         `${sysText}\n${uidStr}\n${JSON.stringify(body.metadata ?? "")}`
       ),
-      cwd_tail: deriveCwdTail(sysText),
+      // `system` first (the rule above, unchanged); when it carries no marker,
+      // the conversation's harness-written text, bounded (#1797 — on real
+      // Claude Code traffic the preamble is an inline `role: "system"`
+      // message, never `system`).
+      cwd_tail: deriveCwdTail(sysText) ?? deriveCwdTailFromMessages(body.messages),
       session8: deriveSession8(uidStr),
       device8: dv ? dv[1] : null,
       // The reader takes `cc_entrypoint=([^;\s]+)` as it stands: bounded, never

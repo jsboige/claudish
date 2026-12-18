@@ -403,6 +403,8 @@ export function usageLedgerHealth(): {
   return { enabled: usageLedgerConfigured(), written, dropped, lastError };
 }
 
+const CWD_MARKER = "Primary working directory:";
+
 /**
  * `cwd_tail` — the basename of the LAST `Primary working directory:` marker,
  * mirroring `scripts/lib/cwd_lane.py` (`marker_line` + `lane_key`) step for
@@ -425,7 +427,7 @@ export function usageLedgerHealth(): {
  */
 export function deriveCwdTail(systemText: string | null | undefined): string | null {
   if (!systemText) return null;
-  const marker = "Primary working directory:";
+  const marker = CWD_MARKER;
   const idx = systemText.lastIndexOf(marker);
   if (idx < 0) return null;
   const chunk = systemText.slice(idx + marker.length, idx + marker.length + 400);
@@ -436,6 +438,88 @@ export function deriveCwdTail(systemText: string | null | undefined): string | n
   const normalized = path.replace(/\\/g, "/").replace(/\/+$/, "");
   const leaf = normalized ? (normalized.split("/").pop() ?? "").trim() : "";
   return leaf.toLowerCase() || "(root)";
+}
+
+/** #1797 — the `traffic-mxws.py` window: the leading blocks of the first messages. */
+const CWD_FALLBACK_LEADING_MESSAGES = 2;
+const CWD_FALLBACK_LEADING_BLOCKS = 3;
+/**
+ * #1797 — the bounded read of the conversation for the `cwd_tail` fallback. The
+ * largest corpus read (po-2026, 1 240 bodies) takes 185 659 chars of it.
+ */
+const CWD_FALLBACK_MAX_CHARS = 1048576;
+
+/** The text values one message contributes to the fallback — references only. */
+function messageFallbackTexts(msg: unknown, harness: boolean): unknown[] {
+  if (!msg || typeof msg !== "object") return [];
+  const content = (msg as Record<string, unknown>).content;
+  if (typeof content === "string") return [content];
+  if (!Array.isArray(content)) return [];
+  const blocks = harness ? content : content.slice(0, CWD_FALLBACK_LEADING_BLOCKS);
+  const texts: unknown[] = [];
+  for (const block of blocks) {
+    if (block && typeof block === "object") texts.push((block as Record<string, unknown>).text);
+  }
+  return texts;
+}
+
+/** The text candidates of the fallback, in conversation order — references only. */
+function cwdFallbackTexts(messages: unknown[]): unknown[] {
+  const texts: unknown[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i] as Record<string, unknown> | null | undefined;
+    const harness = !!msg && typeof msg === "object" && msg.role === "system";
+    if (!harness && i >= CWD_FALLBACK_LEADING_MESSAGES) continue;
+    texts.push(...messageFallbackTexts(msg, harness));
+  }
+  return texts;
+}
+
+/**
+ * `cwd_tail` FALLBACK (#1797) — where the preamble is read when `system`
+ * carries no marker. Measured on po-2026 (1 240 request captures of the 18/12):
+ * `system` holds the marker on 0 of 1 218 Claude Code bodies, and every one of
+ * them carries it in an INLINE `role: "system"` message of `messages` — index 1
+ * in a fresh session, index 4 after a compaction, and again in each later
+ * `# Environment` update. None carries it in the leading blocks of its first
+ * user message, where the older `<env>` harness block sat and where
+ * `scripts/traffic-mxws.py` (l.81–92) still looks: that window alone reads 73
+ * of the 1 218 (6.0 %).
+ *
+ * Read in conversation order, bounded:
+ *   - every text block of every inline `role: "system"` message, at any index
+ *     (the harness's own voice: the preamble, its updates, mid-turn nudges);
+ *   - the first 3 text blocks of each of the first 2 messages, whatever their
+ *     role — the `traffic-mxws.py` window, for a client that writes the `<env>`
+ *     block into its first user message.
+ * Nothing else is searched, so a prose echo in a user, assistant or tool
+ * message deeper in the conversation never wins: the bound is the guard. The
+ * LAST marker of what is read decides — the rule of the system text and of
+ * `scripts/lib/cwd_lane.py` (`rfind`). On the corpus above the value equals the
+ * capture reader's on 1 218 of 1 218 rows: the 64 whose compaction summary
+ * quotes an older preamble (a `user` block past the window) and the 112 whose
+ * working directory changed mid-session included. 22 bodies of other clients
+ * stay null.
+ *
+ * Bounded read: `CWD_FALLBACK_MAX_CHARS` chars, past which the marker is simply
+ * not sought. Nothing is copied or joined — one native substring search per
+ * block, the one parse on the block that carries the last marker.
+ *
+ * Known exposure, shared with every capture reader: a mid-turn steer is a
+ * `role: "system"` message carrying the user's own words
+ * (`handlers/shared/format/inline-system.ts`).
+ */
+export function deriveCwdTailFromMessages(messages: unknown): string | null {
+  if (!Array.isArray(messages)) return null;
+  let chars = 0;
+  let winner: string | undefined;
+  for (const text of cwdFallbackTexts(messages)) {
+    if (typeof text !== "string") continue;
+    if (chars >= CWD_FALLBACK_MAX_CHARS) break;
+    chars += text.length;
+    if (text.includes(CWD_MARKER)) winner = text;
+  }
+  return winner === undefined ? null : deriveCwdTail(winner);
 }
 
 /**
