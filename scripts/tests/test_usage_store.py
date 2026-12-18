@@ -241,6 +241,9 @@ class UsageStorePins(_StoreCase):
             (("mistral", "zai-glm-5-3", "anthropic-sse"), ("Mistral", "prepaid")),
             (("kc", "k3.1-pro", "anthropic-sse"), ("Kimi", "subscription")),
             (("qwen-token-plan", "deepseek-v4.1-flash-1017", "openai-sse"), ("Qwen-TP", "prepaid")),
+            # #1801: the plan's next build and its unversioned id, on the wire the hub served them (18/12)
+            (("qwen-token-plan", "deepseek-v4.1-flash-1214", "anthropic-sse"), ("Qwen-TP", "prepaid")),
+            (("qwen-token-plan", "deepseek-v4.1-flash", "anthropic-sse"), ("Qwen-TP", "prepaid")),
             (("ds", "deepseek-flash", "openai-sse"), ("DeepSeek-PAYG", "payg")),
             (("anthropic", "claude-opus-5-5", "native"), ("Anthropic", "subscription")),
         )
@@ -251,12 +254,27 @@ class UsageStorePins(_StoreCase):
         # the model alone, when the line names no lane -- the reference pass's rule (#116)
         for model, want in (("gpt-6.1-terra", "OpenAI"), ("MiniMax-M3.1-Flash", "MiniMax"), ("glm-5.4", "z.ai"),
                             ("zai-glm-5-3", "Mistral"), ("k3.1-pro", "Kimi"),
-                            ("deepseek-v4.1-flash-1017", "Qwen-TP"), ("deepseek-flash", "DeepSeek-PAYG"),
+                            ("deepseek-v4.1-flash-1017", "Qwen-TP"), ("deepseek-v4.1-flash-1214", "Qwen-TP"),
+                            ("deepseek-v4.1-flash", "Qwen-TP"), ("deepseek-flash", "DeepSeek-PAYG"),
                             ("claude-opus-5-5", "Anthropic")):
             with self.subTest(model=model, provider=None):
                 self.assertEqual(family(None, model, "openai-sse"), want)
         # the Token Plan lane serves the un-suffixed build (budget-failover.md:74)
         self.assertEqual(family("qwen-token-plan", "deepseek-v4.1-flash", None), "Qwen-TP")
+        # #1801: the model alone states the plan when the line names only the
+        # wire -- the hub served the 1214 build and the unversioned id over
+        # `anthropic` on 18/12, and both read DeepSeek-PAYG while this rule
+        # was keyed on the `-1017` literal. The builds come from the ONE list
+        # (lib/lane_table.py, TOKEN_PLAN_BUILDS).
+        for build in ("deepseek-v4.1-flash-1214", "deepseek-v4.1-flash"):
+            with self.subTest(build=build, provider="anthropic"):
+                got = family("anthropic", build, "anthropic-sse")
+                self.assertEqual((got, payer(got, "anthropic")), ("Qwen-TP", "prepaid"))
+        # the look-alikes stay metered: a longer number is not the plan's build
+        for other in ("deepseek-v4.1-flash-1018", "deepseek-v4.1-flash-12140", "deepseek-v4-flash"):
+            with self.subTest(model=other, provider=None):
+                got = family(None, other, "openai-sse")
+                self.assertEqual((got, payer(got, None)), ("DeepSeek-PAYG", "payg"))
         # a wire is not a lane
         self.assertEqual(family("anthropic", "MiniMax-M3.1-Flash", "anthropic-sse"), "MiniMax")
         self.assertEqual(family("openai", "gpt-6.2-sol", "openai-sse"), "OpenAI")

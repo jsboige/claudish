@@ -15,6 +15,12 @@ Kimi Coding (`k3*` / `kimi*`) are named lanes instead of their own served id.
 Each row of the #1547 table is pinned twice: on lane_for(), then through the
 reader's own scan (collect()), which is its only production caller here.
 
+#1801: the Token Plan renamed its build (`-1017` -> `-1214`) and also serves
+the unversioned id; the two are pinned like every other row of the table —
+they are read from the same explicit list (`TOKEN_PLAN_BUILDS` in
+lib/lane_table.py), never from a date pattern: `deepseek-v4.1-flash-1018`
+and `-12140` stay `ds@ PAYG`.
+
 Run: python scripts/tests/test_traffic_consumption_lanes.py
 """
 
@@ -81,6 +87,9 @@ TABLE_1547 = (
     ("deepseek-v4-pro", "ds@ PAYG"),
     ("glm-5.4", "gc@ GLM Coding"),
     ("MiniMax-M3.1-Flash", "mmc@ MiniMax"),
+    # #1801: the plan's next build and its unversioned id, same explicit row
+    ("deepseek-v4.1-flash-1214", "qwen-token-plan"),
+    ("deepseek-v4.1-flash", "qwen-token-plan"),
 )
 
 print("lane_for — #1547 table: one pin per served id")
@@ -93,6 +102,8 @@ print("lane_for — #1547: what the new rules must NOT swallow")
 # An id no rule names is still its own lane — visible, never hidden.
 for served, lane in (
     ("deepseek-v4.1-flash-1018", "ds@ PAYG"),
+    # #1801: a longer number is not the plan's 1214 build
+    ("deepseek-v4.1-flash-12140", "ds@ PAYG"),
     ("gpt-6.1-other", "gpt-6.1-other"),
     ("my-model-x", "my-model-x"),
 ):
@@ -130,7 +141,7 @@ with tempfile.TemporaryDirectory() as td:
         check(f"scan: {served} counted under {lane}",
               got_n == 1 and served not in scanned,
               f"(n={got_n}, lanes {sorted(scanned)!r})")
-check("each of the 9 scans read its one response", read == 9, f"(got {read})")
+check("each of the 11 scans read its one response", read == 11, f"(got {read})")
 
 print()
 if FAILS:
