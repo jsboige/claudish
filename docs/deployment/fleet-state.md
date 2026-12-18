@@ -31,8 +31,8 @@ every time by user order:
 
 | Canon (store version) | Hash | SONNET change | User order |
 |---|---|---|---|
-| (13/12, older than the store's `list` window) | `26f144b4` | MiniMax out of SONNET (stays HAIKU step 1) | 13/12 |
-| `2026-12-14T12-po2025-qwen-pause-kimi-weekly-go` | `51c0873d` | Qwen `-1017` out (paused until the `-1214` build is addressable on the Token Plan, Q-QWEN-1214) | 14/12 |
+| `2026-12-13T10-po2025-live-sonnet-minimax-out` (base `98091fdd`, the 12/12 FABLE Astra 6.3 canon) | `26f144b4` | MiniMax out of SONNET (stays HAIKU step 1) | 13/12 10:25Z « comme on a bientôt maxé le crédit hebdo minimax, tu peux le sortir du failover sonnet? » |
+| `2026-12-14T12-po2025-qwen-pause-kimi-weekly-go` | `51c0873d` | Qwen `-1017` out (paused until the `-1214` build is addressable on the Token Plan, Q-QWEN-1214; meanwhile the newer build is paid on the DeepSeek PAYG rung) | 14/12 (Q-QWEN-1214 « OK Go ») |
 | `2026-12-16T12-…-openai-finish-mandate-note`, `2026-12-16T16-…-notes-kept-no-delete-path` | `47b39797` | none (HAIKU step 2 note: the 16/12 « finish the mandate » instruction to the OpenAI rungs) | 16/12 12:50Z |
 | `2026-12-18T14-po2025-sonnet-qwen-1214-back` | `308331fd` | **Qwen prepaid back as step 2, on `deepseek-v4.1-flash-1214`** | 18/12 14:26Z « tu peux rétablir le failover avec le nouveau modèle » |
 
