@@ -1645,7 +1645,14 @@ if ($bootAhead -or (-not $measured -and ($bootBoundaryUtc -ne '' -or $bootStartU
 # The width of the window this read was GIVEN comes from the module as well
 # (#1614): -1 (an unparsable bound) keeps the legacy halving rather than
 # inventing a width here.
-$nextSlice = Get-FailoverNextSlice -CurrentSlice $currentSlice -DefaultSlice $SliceMinutes -MinSlice $MinSliceMinutes -LogsKilled $logsKilled -Measured $measured -SliceSaturated $sliceSaturated -RoomToDouble $roomToDouble -EffectiveMinutes (Get-FailoverWindowMinutes -SinceUtc $sinceUtc -UntilUtc $untilUtc)
+# #1796: `budget exhausted after a completed read` = the window read itself
+# finished ($res.Ok: not refused, not killed) and the tick still ran out of
+# budget before closing the window. A read that never ran ($res.Ok false) is
+# not a width and must not shrink anything. The module acts on it only for a
+# NOT MEASURED tick, and on the tick's own -BudgetExhausted only to block a
+# growth: a measured tick that used its whole budget holds instead of growing.
+$budgetExhaustedAfterRead = ($res.Ok -and $budgetExhausted)
+$nextSlice = Get-FailoverNextSlice -CurrentSlice $currentSlice -DefaultSlice $SliceMinutes -MinSlice $MinSliceMinutes -LogsKilled $logsKilled -Measured $measured -SliceSaturated $sliceSaturated -RoomToDouble $roomToDouble -BudgetExhausted $budgetExhausted -BudgetExhaustedAfterRead $budgetExhaustedAfterRead -EffectiveMinutes (Get-FailoverWindowMinutes -SinceUtc $sinceUtc -UntilUtc $untilUtc)
 $logsReadText = $logsReadSec.ToString('0.0', $Invariant)
 
 # NDJSON, one record per kept line: the LINE's own docker timestamp (not the

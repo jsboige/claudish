@@ -4431,7 +4431,38 @@ function Get-FailoverNextSlice {
           - any OTHER not-measured tick leaves it alone: a refused docker, an
             untested coherence probe or a stale segment does not get faster
             with a smaller window, and shrinking on those would drive a seat
-            with a rotation defect to the floor for nothing.
+            with a rotation defect to the floor for nothing;
+          - EXCEPT a tick whose budget ran out AFTER a completed window read
+            (#1796): its window WAS paid for and the tick could not close it.
+            That shrinks from the width it was given, exactly like a killed
+            read, under its own reason (halved-after-budget-exhausted, or
+            held-at-floor-after-budget-exhausted at the floor). Measured on
+            the hub, 18/12 07:16-09:31Z: ten ticks re-read the same 30-minute
+            window of 20 149 to 20 204 lines; the docker read finished in
+            1.8-2.6 s and was NOT killed, the tick spent 118-212 s of its
+            100 s budget processing it, skipped the tail-path slice read (and
+            the health probe) for budget and ended `untested`; the slice
+            stayed at 30 min and the next tick re-read the same window;
+          - a CLEAN saturated tick that exhausted its budget HOLDS instead of
+            growing (held-budget-exhausted): measured on the hub, 18/12
+            09:46Z, a 10-minute slice read coherent in 151 s of a 100 s
+            budget grew the next slice to 20 minutes, and that 20-minute
+            slice ended `untested` at the next tick. Growing is for a tick
+            that finished INSIDE its budget, not only for one that finished.
+
+        The two budget inputs (#1796) are separate on purpose. BudgetExhausted
+        is the tick's own flag: true when a bounded call was skipped for
+        budget. It only BLOCKS a growth (a clean saturated tick that used its
+        whole budget does not double). BudgetExhaustedAfterRead is the
+        narrower signal: the window read completed (Ok, not killed) and the
+        tick still ran out of budget before closing the window. It acts only
+        on a NOT MEASURED tick - measured wins, a tick that closed its window
+        is never shrunk on it. The reset-to-default branch is not a growth in
+        this sense and is left alone: a measured tick that read its own
+        window exits the sub-cadence rungs, where the lag grows by
+        construction (a 15-minute cadence against a 10-minute slice falls
+        behind by 5 minutes per tick); holding it there because the budget
+        ran out would walk an up-to-date seat into a growing backlog.
 
         RoomToDouble IS the rule, not a refinement. "A clean saturated tick
         doubles" reads as "the read rate recovered", and one clean read says
@@ -4484,6 +4515,8 @@ function Get-FailoverNextSlice {
         [bool]$Measured = $true,
         [bool]$SliceSaturated = $false,
         [bool]$RoomToDouble = $false,
+        [bool]$BudgetExhausted = $false,
+        [bool]$BudgetExhaustedAfterRead = $false,
         [double]$EffectiveMinutes = -1
     )
     $cap = [Math]::Max(1, $DefaultSlice)
@@ -4507,6 +4540,18 @@ function Get-FailoverNextSlice {
         return [PSCustomObject]@{ SliceMinutes = $next; Reason = $reason }
     }
     if (-not $Measured) {
+        if ($BudgetExhaustedAfterRead) {
+            # #1796: the window read completed (Ok, not killed) and the tick
+            # still ran out of budget - the cost is the lines read, not the
+            # read call. Shrink from the width that was paid for, exactly
+            # like a killed read; the caller holds the watermark either way.
+            $paidWidth = [double]$current
+            if ($EffectiveMinutes -ge 0) { $paidWidth = [Math]::Min($paidWidth, $EffectiveMinutes) }
+            $next = [int][Math]::Floor($paidWidth / 2)
+            if ($next -lt $floor) { $next = $floor }
+            $reason = if ($next -lt $current) { 'halved-after-budget-exhausted' } else { 'held-at-floor-after-budget-exhausted' }
+            return [PSCustomObject]@{ SliceMinutes = $next; Reason = $reason }
+        }
         return [PSCustomObject]@{ SliceMinutes = $current; Reason = 'unchanged-not-a-killed-read' }
     }
     if ($SliceSaturated) {
@@ -4514,6 +4559,12 @@ function Get-FailoverNextSlice {
         # half its bound would see its double killed. Hold - never ping-pong.
         if (-not $RoomToDouble) {
             return [PSCustomObject]@{ SliceMinutes = $current; Reason = 'held-no-room-to-double' }
+        }
+        # #1796: a clean slice that exhausted the tick's budget does not grow
+        # the next one (measured on the hub, 18/12 09:46Z -> 10:01Z: 10 min
+        # grew to 20, and 20 ended untested).
+        if ($BudgetExhausted) {
+            return [PSCustomObject]@{ SliceMinutes = $current; Reason = 'held-budget-exhausted' }
         }
         $next = [int][Math]::Min($cap, $current * 2)
         $reason = if ($next -gt $current) { 'grown-after-clean-slice' } else { 'held-at-default' }

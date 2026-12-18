@@ -1493,6 +1493,10 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
             #                    fits its bound (#1605 - neither instant, nor a
             #                    kill)
             #   tail_out.txt / tail_err.txt / tail_exit.txt   the `--tail 1` probe
+            #   tail_slow.flag   present = the `--tail 1` probe answers, then
+            #                    takes ~4 s to exit (#1796: a tick whose window
+            #                    read COMPLETED and whose budget is then spent
+            #                    before the tail-path slice read)
             #   slice_out.txt / slice_err.txt / slice_exit.txt / slice_hang.flag
             #                    the tail-path slice read `--tail K --since S
             #                    --until U` (#1454); slice_argv.txt records it
@@ -1570,6 +1574,8 @@ exit /b 0
 if "%5"=="--until" goto :cross
 if "%5"=="--since" goto :slice
 if not "%4"=="1" goto :depth
+:: #1796: a --tail 1 probe that answers, then takes ~4 s to exit
+if exist "%FE_SHIM_DIR%\tail_slow.flag" ping -n 5 127.0.0.1 >nul 2>&1
 if exist "%FE_SHIM_DIR%\tail_err.txt" type "%FE_SHIM_DIR%\tail_err.txt" 1>&2
 if exist "%FE_SHIM_DIR%\tail_out.txt" type "%FE_SHIM_DIR%\tail_out.txt"
 if not exist "%FE_SHIM_DIR%\tail_exit.txt" exit /b 0
@@ -2462,6 +2468,87 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
             $st.Last.NextSliceMinutes | Should -Be 30
             $st.Last.NextSliceReason | Should -Be 'grown-after-clean-slice'
             $st.SliceMinutes | Should -Be 30
+        }
+
+        # ---- #1796: the budget spent AFTER a completed read ------------------
+        # Measured on the hub (myia-po-2025), 18/12 07:16-09:31Z: ten ticks
+        # re-read the same 30-minute window of 20 149-20 204 lines. The docker
+        # read finished in 1.8-2.6 s and was NOT killed; the tick spent
+        # 118-212 s of its 100 s budget processing it, skipped the tail-path
+        # slice read (and the health probe) for budget and ended `untested`.
+        # The slice stayed at 30 min - the decision only shrank after a
+        # KILLED read - and the next tick re-read the same window forever.
+        # The shim replays the shape: the window read answers at once, the
+        # `--tail 1` probe takes ~4 s (tail_slow.flag) and eats the 6 s
+        # budget, so the tail-path slice read is the call skipped for budget.
+
+        It '#1796: a tick whose budget ran out BEFORE the tail-path slice read HALVES the next slice (read OK, slice 30 -> 15) - the hub livelock' {
+            $null = Initialize-FeSlowReadFixture -SliceMinutes 30
+            Remove-Item -LiteralPath (Join-Path $script:FeShimDir 'since_slow.flag') -Force
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'tail_slow.flag'), 'x')
+
+            $run = Start-FeCollector -Tag '1796-budget-halve' -BudgetSec 6 -DockerTimeoutSec 20
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 1
+            $out = Read-FeShared $run.Out
+            # the window read COMPLETED: nothing was killed, the probe ran
+            $out | Should -Not -Match 'killed at its'
+            $out | Should -Match 'step docker-logs-tail-slice t=\d+\.\ds depth=100 skipped: budget exhausted'
+            $out | Should -Match 'NOT MEASURED'
+            $out | Should -Match 'budget-exhausted=True; slice=30m->15m'
+            $st = Read-FeState
+            # the watermark rule is untouched: a held tick still holds
+            $st.WatermarkReason | Should -Be 'held-not-measured'
+            $st.Last.Ok | Should -Be $false
+            $st.Last.Coherence | Should -Be 'untested'
+            $st.Last.CoherenceReason | Should -Be 'budget exhausted before the tail-path slice read'
+            $st.Last.BudgetExhausted | Should -Be $true
+            $st.Last.SliceMinutes | Should -Be 30
+            $st.Last.NextSliceMinutes | Should -Be 15
+            $st.Last.NextSliceReason | Should -Be 'halved-after-budget-exhausted'
+            $st.SliceMinutes | Should -Be 15
+        }
+
+        It '#1796 control: the same held tick with NOTHING running out keeps its slice (a refused probe, no budget spent)' {
+            $null = Initialize-FeFixture -Mode 'tailfail'
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $sinceText = (Get-Date).ToUniversalTime().AddMinutes(-60).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv)
+            $state = '{"SinceUtc":"' + $sinceText + '","Seen":[],"InstanceId":"","History":[],"SliceMinutes":15}'
+            [System.IO.File]::WriteAllText((Join-Path $script:FeHome 'failover-events-state.json'), $state, (New-Object System.Text.UTF8Encoding($false)))
+
+            $run = Start-FeCollector -Tag '1796-no-runout'
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 1
+            $out = Read-FeShared $run.Out
+            $out | Should -Match 'NOT MEASURED'
+            $out | Should -Match 'slice=15m->15m'
+            $st = Read-FeState
+            $st.WatermarkReason | Should -Be 'held-not-measured'
+            $st.Last.BudgetExhausted | Should -Be $false
+            $st.Last.SliceMinutes | Should -Be 15
+            $st.Last.NextSliceMinutes | Should -Be 15
+            $st.Last.NextSliceReason | Should -Be 'unchanged-not-a-killed-read'
+            $st.SliceMinutes | Should -Be 15
+        }
+
+        It '#1796 control: budget exhausted BEFORE the docker read even ran leaves the slice alone (a read that never ran is not a width)' {
+            $null = Initialize-FeSlowReadFixture -SliceMinutes 15
+            Remove-Item -LiteralPath (Join-Path $script:FeShimDir 'since_slow.flag') -Force
+
+            # a 1 s budget is below the 2 s floor of the very first call
+            $run = Start-FeCollector -Tag '1796-never-ran' -BudgetSec 1
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 1
+            $out = Read-FeShared $run.Out
+            $out | Should -Match 'step docker-logs-since t=\d+\.\ds skipped: budget exhausted'
+            $out | Should -Match 'slice=15m->15m'
+            $st = Read-FeState
+            $st.WatermarkReason | Should -Be 'held-not-measured'
+            $st.Last.BudgetExhausted | Should -Be $true
+            $st.Last.SliceMinutes | Should -Be 15
+            $st.Last.NextSliceMinutes | Should -Be 15
+            $st.Last.NextSliceReason | Should -Be 'unchanged-not-a-killed-read'
+            $st.SliceMinutes | Should -Be 15
         }
 
         # ---- #1605: the stored slice is read through the CALLER's bounds ----
@@ -5435,7 +5522,7 @@ Describe 'the docker-logs window is bounded to one slice (#1446)' {
     It 'the glue feeds the kill flag, the verdict, the saturation and the ROOM into the slice decision and PERSISTS it (#1605)' {
         $calls = @($script:BoundAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Get-FailoverNextSlice' }, $true))
         $calls.Count | Should -Be 1
-        foreach ($p in @('CurrentSlice', 'DefaultSlice', 'MinSlice', 'LogsKilled', 'Measured', 'SliceSaturated', 'RoomToDouble')) {
+        foreach ($p in @('CurrentSlice', 'DefaultSlice', 'MinSlice', 'LogsKilled', 'Measured', 'SliceSaturated', 'RoomToDouble', 'BudgetExhausted', 'BudgetExhaustedAfterRead')) {
             $calls[0].Extent.Text | Should -Match ('-' + $p + '\s+\$')
         }
         $text = [System.IO.File]::ReadAllText($script:BoundCollectorPath)
@@ -5453,6 +5540,15 @@ Describe 'the docker-logs window is bounded to one slice (#1446)' {
         # inconclusive probe must not shrink the window (one occurrence).
         ([regex]::Matches($text, '\$logsKilled = \$true')).Count | Should -Be 1
         ($text -match '\$res\.Ok = \$false\s*\r?\n\s*\$logsKilled = \$true') | Should -Be $true
+        # #1796: the two budget inputs are wired by VALUE, not to a constant -
+        # the loose '-Param\s+\$' above would accept '-BudgetExhausted $false'
+        $calls[0].Extent.Text | Should -Match '-BudgetExhausted\s+\$budgetExhausted\b'
+        $calls[0].Extent.Text | Should -Match '-BudgetExhaustedAfterRead\s+\$budgetExhaustedAfterRead\b'
+        # and the after-read flag is the conjunction of its two terms, assigned
+        # at ONE site: a read that never ran ($res.Ok false) is not a width,
+        # and a tick that never ran out of budget is not one either
+        ([regex]::Matches($text, '\$budgetExhaustedAfterRead\s*=[^=]')).Count | Should -Be 1
+        ([regex]::Matches($text, [regex]::Escape('$budgetExhaustedAfterRead = ($res.Ok -and $budgetExhausted)'))).Count | Should -Be 1
     }
 
     It 'the glue feeds the slice decision the width of the window it read, taken from the module and computed nowhere else (#1614)' {
@@ -5617,6 +5713,83 @@ Describe 'Get-FailoverNextSlice (the slice adapts to the read rate, #1605)' {
     It 'a floor above the default is clamped TO it: there is no floor above the ceiling' {
         (Get-FailoverNextSlice -CurrentSlice 10 -DefaultSlice 10 -MinSlice 30 -Measured $false).SliceMinutes | Should -Be 10
         (Get-FailoverNextSlice -CurrentSlice 10 -DefaultSlice 10 -MinSlice 30 -LogsKilled $true -Measured $false).SliceMinutes | Should -Be 10
+    }
+
+    # ---- #1796: the budget spent AFTER a completed read ----------------------
+    # Measured on the hub, 18/12 07:16-09:31Z: a tick whose window read
+    # completed (Ok, not killed) and which still ran out of budget before
+    # closing the window ended `untested`; the slice kept its 30 min because
+    # only a KILLED read shrank it, and the next tick re-read the same 20 k
+    # lines. Second point (09:46Z -> 10:01Z): a clean 10-min slice that had
+    # exhausted its budget grew the next one to 20 min, which then failed.
+
+    It '#1796: a budget exhausted after a COMPLETED read halves the slice from the width paid for, under its own reason (30 -> 15)' {
+        $r = Get-FailoverNextSlice -CurrentSlice 30 -DefaultSlice 30 -MinSlice 5 -LogsKilled $false -Measured $false -SliceSaturated $true -BudgetExhaustedAfterRead $true
+        $r.SliceMinutes | Should -Be 15
+        $r.Reason | Should -Be 'halved-after-budget-exhausted'
+        (Get-FailoverNextSlice -CurrentSlice 15 -DefaultSlice 30 -MinSlice 5 -Measured $false -BudgetExhaustedAfterRead $true).SliceMinutes | Should -Be 7
+        # the width comes from the window that was paid for, as for a killed read (#1614)
+        $next = Get-FailoverNextSlice -CurrentSlice 30 -DefaultSlice 30 -MinSlice 5 -Measured $false -BudgetExhaustedAfterRead $true -EffectiveMinutes 12
+        $next.SliceMinutes | Should -Be 6
+        $next.Reason | Should -Be 'halved-after-budget-exhausted'
+        (Get-FailoverNextSlice -CurrentSlice 30 -MinSlice 5 -Measured $false -BudgetExhaustedAfterRead $true -EffectiveMinutes 0).SliceMinutes | Should -Be 5
+        # negative = no usable width: legacy halving of the slice
+        (Get-FailoverNextSlice -CurrentSlice 30 -MinSlice 5 -Measured $false -BudgetExhaustedAfterRead $true -EffectiveMinutes -1).SliceMinutes | Should -Be 15
+    }
+
+    It '#1796: halving on the budget exhaustion stops at the floor too (7 -> 5, 5 stays 5 under its own reason)' {
+        (Get-FailoverNextSlice -CurrentSlice 7 -DefaultSlice 30 -MinSlice 5 -Measured $false -BudgetExhaustedAfterRead $true).SliceMinutes | Should -Be 5
+        $r = Get-FailoverNextSlice -CurrentSlice 5 -DefaultSlice 30 -MinSlice 5 -Measured $false -BudgetExhaustedAfterRead $true
+        $r.SliceMinutes | Should -Be 5
+        $r.Reason | Should -Be 'held-at-floor-after-budget-exhausted'
+    }
+
+    It '#1796: a held tick whose budget did NOT run out keeps its slice (refused probe, doors-disagree, stale segment, and a read that never ran)' {
+        $r = Get-FailoverNextSlice -CurrentSlice 15 -DefaultSlice 30 -MinSlice 5 -LogsKilled $false -Measured $false -SliceSaturated $true
+        $r.SliceMinutes | Should -Be 15
+        $r.Reason | Should -Be 'unchanged-not-a-killed-read'
+        $r = Get-FailoverNextSlice -CurrentSlice 15 -DefaultSlice 30 -MinSlice 5 -LogsKilled $false -Measured $false -SliceSaturated $true -BudgetExhausted $true -BudgetExhaustedAfterRead $false
+        $r.SliceMinutes | Should -Be 15
+        $r.Reason | Should -Be 'unchanged-not-a-killed-read'
+    }
+
+    It '#1796: a CLEAN saturated tick that exhausted its budget HOLDS instead of growing (the 10 -> 20 growth of the hub, 18/12 09:46Z)' {
+        # the measured shape: clean, saturated, the read had room to double,
+        # and the tick still spent its whole budget (151 s of 100 s)
+        $r = Get-FailoverNextSlice -CurrentSlice 10 -DefaultSlice 30 -MinSlice 5 -LogsKilled $false -Measured $true -SliceSaturated $true -RoomToDouble $true -BudgetExhausted $true
+        $r.SliceMinutes | Should -Be 10
+        $r.Reason | Should -Be 'held-budget-exhausted'
+        # the caller's own expression on that tick also sets the "after read"
+        # input (the read completed): a MEASURED tick is never shrunk on it
+        $r = Get-FailoverNextSlice -CurrentSlice 10 -DefaultSlice 30 -MinSlice 5 -LogsKilled $false -Measured $true -SliceSaturated $true -RoomToDouble $true -BudgetExhausted $true -BudgetExhaustedAfterRead $true
+        $r.SliceMinutes | Should -Be 10
+        $r.Reason | Should -Be 'held-budget-exhausted'
+        # at the default there is nothing to grow: the value is held anyway
+        $r = Get-FailoverNextSlice -CurrentSlice 30 -DefaultSlice 30 -MinSlice 5 -Measured $true -SliceSaturated $true -RoomToDouble $true -BudgetExhausted $true
+        $r.SliceMinutes | Should -Be 30
+        $r.Reason | Should -Be 'held-budget-exhausted'
+    }
+
+    It '#1796: a clean saturated tick INSIDE its budget still climbs one rung (the budget flag is the only difference)' {
+        $r = Get-FailoverNextSlice -CurrentSlice 10 -DefaultSlice 30 -MinSlice 5 -LogsKilled $false -Measured $true -SliceSaturated $true -RoomToDouble $true -BudgetExhausted $false
+        $r.SliceMinutes | Should -Be 20
+        $r.Reason | Should -Be 'grown-after-clean-slice'
+    }
+
+    It '#1796: the chain of the hub, tick by tick: a clean 10-min slice that exhausted its budget HOLDS at 10, and the 10-min tick that then ends untested halves to 5' {
+        $s = 10
+        $r1 = Get-FailoverNextSlice -CurrentSlice $s -DefaultSlice 30 -MinSlice 5 -LogsKilled $false -Measured $true -SliceSaturated $true -RoomToDouble $true -BudgetExhausted $true
+        $r1.SliceMinutes | Should -Be 10
+        $r1.Reason | Should -Be 'held-budget-exhausted'
+        $r2 = Get-FailoverNextSlice -CurrentSlice $r1.SliceMinutes -DefaultSlice 30 -MinSlice 5 -LogsKilled $false -Measured $false -SliceSaturated $true -BudgetExhausted $true -BudgetExhaustedAfterRead $true
+        $r2.SliceMinutes | Should -Be 5
+        $r2.Reason | Should -Be 'halved-after-budget-exhausted'
+    }
+
+    It '#1796: an up-to-date measured tick that exhausted its budget still RESETS to the default - a reset is not a growth (it leaves the sub-cadence rungs)' {
+        $r = Get-FailoverNextSlice -CurrentSlice 10 -DefaultSlice 30 -MinSlice 5 -Measured $true -SliceSaturated $false -BudgetExhausted $true -BudgetExhaustedAfterRead $true
+        $r.SliceMinutes | Should -Be 30
+        $r.Reason | Should -Be 'reset-to-default'
     }
 }
 
