@@ -27,7 +27,8 @@ plus the `CLAUDISH_FAILOVER_*` values read live, never a statistics table or a
 coordinator's summary. The previous canonical forms (29/10, 05/11, 30/11 03:16, 30/11 12:58,
 05/12 13:41, 11/12 19:5x) are preserved in the change log and in git history. The cascade store
 keeps only its most recent versions: `roosync_claudish_cascade list` returned five on 18/12
-(14/12 → 18/12), so the 13/12 canon is sourced only by the hub's apply backups. Since the 11/12
+(14/12 → 18/12). It also keeps one backup per apply, and the 13/12 canon survives only there
+(applies on po-2025, po-2028 and ai-01, payload `26f144b4`). Since the 11/12
 form the SONNET ladder changed three times, every time by user order:
 
 | Canon (store version) | Hash | SONNET change | User order |
