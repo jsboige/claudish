@@ -6,7 +6,8 @@
  * ephemeral temp dir so `~/.claudish/config.json` mutations never touch
  * the real user config.
  *
- * Real API calls. All tests skipIf on missing credentials. No mocks.
+ * Real API calls. Every test that reaches an upstream skipIf on missing
+ * credentials; the two that do not (A1, Group F) need no key. No mocks.
  *
  * TODO(post-deploy): Group D's D1b aggregators-present assertion will
  * flip from soft-skip to hard-assert once the Phase 4 Firebase deploy
@@ -794,4 +795,40 @@ describe("Group E — config flip happy path", () => {
     },
     180_000
   );
+});
+
+// ---------------------------------------------------------------------------
+// Group F — the port spinProxy returns (#1719)
+// ---------------------------------------------------------------------------
+
+// #1719 (groups #1779, #1781, #1780) replaced every fixed port in this file
+// by a bind on 0 and the read-back of `ProxyServer.port`. Every spinProxy()
+// call site above sits behind a credential gate, so on a seat without
+// OPENROUTER / LITELLM / XAI keys the file read 1 pass / 12 skip (measured
+// 2026-12-18): the read-back had migrated and was never exercised — a
+// `return 0` in spinProxy would have survived every such run. This case needs
+// no key and reaches no upstream: it spins the proxy and asks the returned
+// port for /health. Mutant check (by hand, 2026-12-18): `return 0` and
+// `return activeProxy!.port + 1` in spinProxy each turn F1 red. A fixed
+// listen instead of the 0 stays green here by design — that one is the static
+// pin's catch (test-support/port-allocation.test.ts).
+
+describe("Group F — the port spinProxy returns is the running server's", () => {
+  beforeEach(() => {
+    sandboxHome();
+  });
+
+  test("F1 — /health answers on the port spinProxy returned", async () => {
+    const port = await spinProxy({ quiet: true });
+    expect(Number.isInteger(port)).toBe(true);
+    expect(port).toBeGreaterThan(0);
+    expect(port).toBeLessThan(65536);
+
+    const res = await fetch(`http://127.0.0.1:${port}/health`, {
+      signal: AbortSignal.timeout(10_000),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { status?: string; instanceId?: string };
+    expect(body.status).toBe("ok");
+  }, 30_000);
 });
