@@ -801,11 +801,11 @@ describe("Group E — config flip happy path", () => {
 // Group F — the port spinProxy returns (#1719)
 // ---------------------------------------------------------------------------
 
-// #1719 (groups #1779, #1781, #1780) replaced every fixed port in this file
-// by a bind on 0 and the read-back of `ProxyServer.port`. Every spinProxy()
-// call site above sits behind a credential gate, so on a seat without
-// OPENROUTER / LITELLM / XAI keys the file read 1 pass / 12 skip (measured
-// 2026-12-18): the read-back had migrated and was never exercised — a
+// #1719 (PR #1780) replaced the fixed port this file drew by a bind on 0 and
+// the read-back of `ProxyServer.port`. Every spinProxy() call site above sits
+// behind a credential gate, and test.yml injects none of those keys, so the
+// file read 1 pass / 12 skip wherever it ran (measured 2026-12-18 on a seat
+// without them): the read-back had migrated and was never exercised — a
 // `return 0` in spinProxy would have survived every such run. This case needs
 // no key and reaches no upstream: it spins the proxy and asks the returned
 // port for /health. Mutant check (by hand, 2026-12-18): `return 0` and
