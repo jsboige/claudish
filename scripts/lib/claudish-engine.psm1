@@ -3844,6 +3844,166 @@ function Select-ShaRotation {
     }
     return @($picked | Select-Object -Unique)
 }
+
+# --- off-site re-check reads (#1795) ------------------------------------------
+# Measured 18/12 on ai-01: the Drive mount announced 3 389 399 bytes for one
+# off-site archive and handed Get-FileHash 113 090, then end of stream - twice,
+# in 0.01 s. The nightly re-check hashed whatever the stream delivered and kept
+# no byte count, so the hash of that prefix was filed as an equal-size CONTENT
+# DRIFT ("3389399 bytes recorded vs 3389399 live" - the live figure was the size
+# the file system REPORTS, not the size read). A second seat read the same file
+# in full, hash equal to the manifest: the cloud copy was whole, the client
+# served a stale partial. Two failures, two repairs - a short stream is read
+# again, a drift is investigated and never overwritten - so the reader has to
+# say which one it saw.
+
+function Get-Sha256Counted {
+    <#
+        Hashes a file like `Get-FileHash -Algorithm SHA256`, and COUNTS what
+        the stream delivered. Never throws.
+        Returns:
+          Hash      uppercase hex of the bytes hashed (the hash of the prefix
+                    when the stream stopped early; the empty-input hash when
+                    nothing was read)
+          Bytes     bytes hashed
+          Length    bytes the file system announces ($null if it never opened)
+          Opened    the file was opened for reading
+          Complete  the stream delivered at least the announced size and no
+                    read failed
+          Error     the open/read failure message, or $null
+    #>
+    param([Parameter(Mandatory)] [string]$Path)
+    $sha    = [System.Security.Cryptography.SHA256]::Create()
+    $fs     = $null
+    $bytes  = [long]0
+    $len    = $null
+    $opened = $false
+    $err    = $null
+    $buf    = New-Object byte[] 65536
+    try {
+        # FileShare.Read, like Get-FileHash: a concurrent writer is refused
+        # (open failure, named), never hashed as a moving target.
+        $fs = [System.IO.File]::OpenRead($Path)
+        $opened = $true
+        $len = [long]$fs.Length
+        while ($true) {
+            # A short Read is not an end of stream: only 0 is.
+            $n = $fs.Read($buf, 0, $buf.Length)
+            if ($n -le 0) { break }
+            $null = $sha.TransformBlock($buf, 0, $n, $buf, 0)
+            $bytes += $n
+        }
+    } catch {
+        $err = $_.Exception.Message
+    } finally {
+        if ($fs) { $fs.Dispose() }
+    }
+    $null = $sha.TransformFinalBlock((New-Object byte[] 0), 0, 0)
+    $hash = [System.BitConverter]::ToString($sha.Hash) -replace '-', ''
+    $sha.Dispose()
+    return [pscustomobject]@{
+        Hash     = $hash
+        Bytes    = $bytes
+        Length   = $len
+        Opened   = $opened
+        Complete = [bool]($opened -and (-not $err) -and ($bytes -ge $len))
+        Error    = $err
+    }
+}
+
+function Get-ShaRecheckRead {
+    <#
+        The reads of the nightly re-check for ONE off-site archive (#389),
+        under the #1795 discipline: a stream that stops before the size the
+        file system announces is read again - at most -Tries reads, spaced
+        -RetryDelayMs - and, when it still stops, is named SHORT READ (0 bytes
+        in: READ FAILED), never a content drift. A read that ran to the
+        announced size is handed back with its hash and byte count for the
+        drift classes to decide.
+        -Reader is the read command (default Get-Sha256Counted); a test passes
+        a scriptblock that replays a short stream and then a full one.
+        Returns:
+          Complete    the LAST read ran to the announced size
+          Hash / Bytes / Length / Opened / Error   of the last read
+          Tries       reads performed
+          Incomplete  reads that stopped early
+          Retried     an earlier read stopped early and the last one did not
+          Line        the line BODY: the short-read verdict (last read stopped
+                      early) or the retry note (last read complete after a
+                      short one); $null when the first read ran to the end
+    #>
+    param(
+        [Parameter(Mandatory)] [string]$Path,
+        [psobject]$Record,
+        [int]$Tries = 3,
+        [int]$RetryDelayMs = 2000,
+        [scriptblock]$Reader
+    )
+    if (-not $Reader) { $Reader = { param($p) Get-Sha256Counted -Path $p } }
+    if ($Tries -lt 1) { $Tries = 1 }
+    $last = $null; $done = 0; $incomplete = 0; $firstShort = $null
+    foreach ($i in 1..$Tries) {
+        if ($i -gt 1 -and $RetryDelayMs -gt 0) { Start-Sleep -Milliseconds $RetryDelayMs }
+        $done = $i
+        $last = & $Reader $Path
+        if ($last.Complete) { break }
+        $incomplete++
+        if (-not $firstShort) { $firstShort = $last }
+    }
+    $sha8 = {
+        param($h)
+        $s = [string]$h
+        if ($s.Length -gt 8) { return $s.Substring(0, 8) }
+        return $s
+    }
+    $recSha = ''
+    if ($Record -and $Record.sha256) { $recSha = (& $sha8 $Record.sha256) + '..' }
+    $recBytes = 'unknown'
+    if ($Record -and ($null -ne $Record.bytes)) { $recBytes = '{0}' -f $Record.bytes }
+    $line = $null
+    if ($last.Complete) {
+        if ($incomplete -gt 0) {
+            $line = ("read in full on retry {0}/{1} ({2} earlier read(s) ended early, the first at {3} of {4} bytes)" -f `
+                     $done, $Tries, $incomplete, $firstShort.Bytes, $firstShort.Length)
+        }
+    } else {
+        $class = 'SHORT READ'
+        $tail  = 'the stream stopped before the size the file system announces'
+        if (-not $last.Opened) {
+            $class = 'READ FAILED'
+            $tail  = 'the file could not be opened for reading'
+        }
+        $addr = 'unknown'
+        if ($null -ne $last.Length) { $addr = '{0}' -f $last.Length }
+        $detail = ("{0} of {1} bytes read, {2} of {3} tries stopped early, recorded {4} bytes" -f `
+                   $last.Bytes, $addr, $incomplete, $done, $recBytes)
+        if ($last.Opened) {
+            $live = (& $sha8 $last.Hash) + '..'
+            if ($recSha) { $detail += (", recorded {0}" -f $recSha) }
+            $detail += (", live {0}" -f $live)
+        } elseif ($recSha) {
+            $detail += (", recorded {0}" -f $recSha)
+        }
+        $line = ("{0} at destination ({1}) - {2}: the archive is NOT verified, read again before any repair" -f $class, $detail, $tail)
+        if ($last.Error) {
+            $msg = ([string]$last.Error -replace '\s+', ' ').Trim()
+            if ($msg.Length -gt 200) { $msg = $msg.Substring(0, 200) + '...' }
+            $line += ("; last error: {0}" -f $msg)
+        }
+    }
+    return [pscustomobject]@{
+        Complete   = [bool]$last.Complete
+        Hash       = $last.Hash
+        Bytes      = $last.Bytes
+        Length     = $last.Length
+        Opened     = [bool]$last.Opened
+        Error      = $last.Error
+        Tries      = $done
+        Incomplete = $incomplete
+        Retried    = [bool]($last.Complete -and $incomplete -gt 0)
+        Line       = $line
+    }
+}
 # --- 7-Zip resolution (#214) -------------------------------------------------
 # The compaction night of 2026-09-22 died because the launcher hardcoded a path
 # that did not exist, and the script's own fallback hardcoded a DIFFERENT one
@@ -6398,6 +6558,8 @@ Export-ModuleMember -Function @(
     'Read-ShaManifest'
     'Update-ShaManifest'
     'Select-ShaRotation'
+    'Get-Sha256Counted'
+    'Get-ShaRecheckRead'
     'Get-SevenZipCandidates'
     'Resolve-SevenZipPath'
     'Get-CapturePackPreset'

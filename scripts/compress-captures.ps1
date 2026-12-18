@@ -158,6 +158,13 @@ param(
   # (deterministic rotation; 3 by default, 0 disables). Each entry re-hashed is
   # one DriveFS hydration, so keep this small.
   [int]$ShaCheckCount = 3,
+  # #1795: the sha re-check reads an entry AGAIN while the stream stops before
+  # the size the file system announces (the ai-01 Drive mount handed 113 090 of
+  # 3 389 399 bytes twice on 18/12) - at most this many reads, spaced
+  # -ShaReadRetryDelayMs. A stream that still stops is named SHORT READ, never
+  # CONTENT DRIFT. 1 disables the re-read; 0 ms removes the spacing (tests).
+  [int]$ShaReadTries = 3,
+  [int]$ShaReadRetryDelayMs = 2000,
   # #1138: heartbeat interval (seconds) while a 7z call runs — one PROGRESS
   # line per interval, plus one before every call. The 20/11 hub night packed
   # 38.8 GB in 4 h 18 with -bso0/-bsp0: four hours of journal silence is what
@@ -1082,6 +1089,10 @@ if ($GDriveDir -and (Test-Path -LiteralPath $ArchiveDir) -and (Test-Path -Litera
 # Cost note: re-hashing reads the file through DriveFS, which hydrates it into
 # the local content cache - bounded to -ShaCheckCount files a night, and DriveFS
 # evicts under pressure. 0 disables the re-check (escape hatch, like every knob).
+# #1795: the re-check COUNTS the bytes it hashes. A stream that stops before
+# the size the file system announces is read again (bounded, spaced) and, if
+# it still stops, named SHORT READ - never CONTENT DRIFT: a short read calls
+# for another read, a drift calls for an investigation.
 if ($GDriveDir -and (Test-Path -LiteralPath $GDriveDir) -and $ShaCheckCount -gt 0) {
   $manifestPath = Get-ShaManifestPath -GDriveDir $GDriveDir -MachineTag $MachineTag
   $m = Read-ShaManifest -Path $manifestPath
@@ -1099,7 +1110,19 @@ if ($GDriveDir -and (Test-Path -LiteralPath $GDriveDir) -and $ShaCheckCount -gt 
         Log ("ERROR SHA-CHECK {0}: recorded in manifest but ABSENT off-site (recorded {1}, {2} bytes) - never overwritten here, investigate" -f $name, $rec.recorded, $rec.bytes)
         continue
       }
-      $liveSha = (Get-FileHash -LiteralPath $live -Algorithm SHA256).Hash
+      # #1795: count what the stream delivers before naming anything. The read
+      # is retried while it stops early (bounded, spaced); the hash and the
+      # byte count handed back are those of the LAST read, and the live size
+      # printed below is the size READ - never the size the file system reports.
+      $rr = Get-ShaRecheckRead -Path $live -Record $rec -Tries $ShaReadTries -RetryDelayMs $ShaReadRetryDelayMs
+      if (-not $rr.Complete) {
+        $errors++
+        Log ("ERROR SHA-CHECK {0}: {1}" -f $name, $rr.Line)
+        continue
+      }
+      $liveSha = $rr.Hash
+      $retryNote = ''
+      if ($rr.Retried) { $retryNote = " - " + $rr.Line }
       if ($liveSha -ne $rec.sha256) {
         # #872 step 2: on a SEEDED record, LastWriteTime < recorded means the
         # bytes predate the hash — the seed recorded a hash for bytes that are
@@ -1118,9 +1141,9 @@ if ($GDriveDir -and (Test-Path -LiteralPath $GDriveDir) -and $ShaCheckCount -gt 
           } catch { }   # unparseable recorded: stay on the conservative CONTENT DRIFT
         }
         $errors++
-        Log ("ERROR SHA-CHECK {0}: $class at destination (recorded {1}.., live {2}.., {3} bytes recorded vs {4} live) - equal-size drift is invisible to every other guard" -f $name, $rec.sha256.Substring(0,8), $liveSha.Substring(0,8), $rec.bytes, (Get-Item -LiteralPath $live).Length)
+        Log ("ERROR SHA-CHECK {0}: $class at destination (recorded {1}.., live {2}.., {3} bytes recorded vs {4} live) - equal-size drift is invisible to every other guard{5}" -f $name, $rec.sha256.Substring(0,8), $liveSha.Substring(0,8), $rec.bytes, $rr.Bytes, $retryNote)
       } else {
-        Log ("SHA-CHECK {0}: OK (matches deposit hash {1}..)" -f $name, $liveSha.Substring(0,8))
+        Log ("SHA-CHECK {0}: OK (matches deposit hash {1}..){2}" -f $name, $liveSha.Substring(0,8), $retryNote)
       }
     }
   }
