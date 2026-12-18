@@ -33,7 +33,10 @@ Counting traps this script exists to avoid
 3. A role is read from the request BODY, never inferred from the served model:
    `glm-5.3` serves sonnet, fable and haiku requests alike.
 4. PAYG is decided by an explicit MODEL -> PLAN table (below), never by "not
-   Anthropic": `deepseek-v4.1-flash-1017` is the QWEN PREPAID alias, while
+   Anthropic": `deepseek-v4.1-flash-1017`, `deepseek-v4.1-flash-1214` and the
+   unversioned `deepseek-v4.1-flash` are the QWEN PREPAID builds (the plan
+   changed its build name — #1801: the list is `TOKEN_PLAN_BUILDS` in
+   lib/lane_table.py, explicit ids, never a date pattern), while
    `deepseek-flash` and `deepseek-v4-flash` are PAYG. The names differ by a
    suffix; the table is the only thing that can be reviewed.
 5. Request bodies can be megabytes (msgs=446). Only the first HEAD_BYTES of each
@@ -690,22 +693,40 @@ def _selftest_pins(fails):
         write("req-1-10103-2026-10-28T00-52-00-000Z-direct.json",
               b'{"model":"claude-opus-5-5","max_tokens":64000}')
         write("resp-1-r10103-2026-10-28T00-52-02-000Z-openai-deepseek-v4-pro.sse", b"data: {}\n\n")
+        # #1801: the Qwen Token Plan changed its build name. Two pairs served
+        # by the plan over the anthropic-compatible wire, file names as the
+        # hub wrote them on 18/12 — a reader keyed on the `-1017` literal read
+        # both as PAYG (54 responses from 15:19Z, and the 14:28Z probe).
+        write("req-1-10104-2026-10-28T00-53-00-000Z-direct.json",
+              b'{"model":"claude-sonnet-5-5","max_tokens":64000}')
+        write("resp-1-r10104-2026-10-28T00-53-02-000Z-anthropic-deepseek-v4.1-flash-1214.sse",
+              b"data: {}\n\n")
+        write("req-1-10105-2026-10-28T00-54-00-000Z-direct.json",
+              b'{"model":"claude-fable-5-2","max_tokens":64000}')
+        write("resp-1-r10105-2026-10-28T00-54-02-000Z-anthropic-deepseek-v4.1-flash.sse",
+              b"data: {}\n\n")
 
         since = parse_ts("2026-10-28T00-00-00-000Z")
         until = parse_ts("2026-10-29T00-00-00-000Z")
         pairs, stats = scan(d, since, until)
         by_role, _served = aggregate(pairs)
 
-        if stats["matched"] != 3:
-            fails.append(f"expected 3 matched pairs, got {stats['matched']}")
+        if stats["matched"] != 5:
+            fails.append(f"expected 5 matched pairs, got {stats['matched']}")
         if stats["unmatched"] != 1:
             fails.append(f"expected 1 unmatched, got {stats['unmatched']}")
         if stats["ambiguous"] != 0:
             fails.append(f"expected 0 ambiguous, got {stats['ambiguous']}")
-        if by_role["sonnet"].get("prepaid") != 1:
-            fails.append("sonnet must be 1 prepaid (glm-5.3)")
+        if by_role["sonnet"].get("prepaid") != 2:
+            fails.append("sonnet must be 2 prepaid (glm-5.3 and the Token Plan's 1214 build)")
         if by_role["haiku"].get("payg") != 1:
             fails.append("haiku must be 1 payg (deepseek-flash)")
+        # #1801: the unversioned build, served by the plan — prepaid, never PAYG.
+        if by_role["fable"].get("prepaid") != 1:
+            fails.append("the unversioned Token Plan build must count prepaid, not PAYG (#1801)")
+        for build in ("deepseek-v4.1-flash-1214", "deepseek-v4.1-flash"):
+            if plan_of(build) != "prepaid":
+                fails.append(f"{build} (a Qwen Token Plan build) read {plan_of(build)!r}, not prepaid (#1801)")
         # #1532: the fixture whose served model was missing from PLAN must land
         # in payg, never in unknown (unknown is the bucket that stays visible).
         if by_role["opus"].get("payg") != 1:
@@ -724,10 +745,10 @@ def _selftest_pins(fails):
             fails.append("deepseek-v4-pro not classified as PAYG (#1532)")
         # #1532, table-wide: the next new DeepSeek id must be caught the day it
         # appears. Every deepseek-* served name is metered money except the Qwen
-        # prepaid alias — an unlisted one reads `unknown`, which is visible but
-        # still under-counts the PAYG share.
+        # Token Plan's builds (`TOKEN_PLAN_BUILDS`) — an unlisted one reads
+        # `unknown`, which is visible but still under-counts the PAYG share.
         for mid in sorted(PLAN):
-            if mid.startswith("deepseek-") and mid != "deepseek-v4.1-flash-1017" \
+            if mid.startswith("deepseek-") and not _LT.is_token_plan_build(mid) \
                     and PLAN[mid] != "payg":
                 fails.append(f"{mid} is {PLAN[mid]}, not payg — add the deepseek id to PLAN as payg")
         # #1542: the family fallback is what catches the NEXT unlisted DeepSeek

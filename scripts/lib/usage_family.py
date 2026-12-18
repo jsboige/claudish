@@ -18,9 +18,15 @@ for the rest, the capture's label (the wire/parser it names):
   * model `glm-…`                 -> z.ai
   * a MiniMax model               -> MiniMax
   * a `k3…` / `kimi…` model       -> Kimi
-  * a model `…-1017`              -> Qwen Token Plan
+  * a build of the Qwen Token Plan -> Qwen Token Plan
   * any other `deepseek` model    -> DeepSeek PAYG
   * everything else               -> `other:<label>` (swift and frognano land there)
+
+The Token Plan's builds are the `deepseek-v4.1-flash` ids that
+`scripts/lib/lane_table.py` lists (`TOKEN_PLAN_BUILDS`: `-1017`, `-1214` and
+the unversioned id on 18/12), read here through its predicate — the ONE
+list, shared with the store's rule (#1801: keyed on the `-1017` literal
+alone, this pass and the store both read the plan's 1214 build as PAYG).
 
 Two points the pass does not fix in writing, decided here so that a gap on
 the real corpus reads as a rule and not as chance: the model is compared
@@ -42,9 +48,28 @@ Which rule the store answers with is the coordinator's arbitration; until
 it is given, both are named for what they are and the gap is measured.
 """
 
+import importlib.util
 import re
+from pathlib import Path
 
 _OWN_PREFIX = re.compile(r"^(gpt-|zai-glm|glm-)")
+
+_LANE_TABLE = None
+
+
+def _lane_table():
+    """scripts/lib/lane_table.py -- the home of the Token Plan builds (#1801).
+
+    Loaded by path: every caller loads THIS module by path, which puts no
+    directory of scripts/lib on sys.path for it.
+    """
+    global _LANE_TABLE
+    if _LANE_TABLE is None:
+        spec = importlib.util.spec_from_file_location(
+            "lane_table", Path(__file__).resolve().parent / "lane_table.py")
+        _LANE_TABLE = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_LANE_TABLE)
+    return _LANE_TABLE
 
 
 def family_of(label, model):
@@ -62,7 +87,7 @@ def family_of(label, model):
         return "MiniMax"
     if "k3" in low or "kimi" in low:
         return "Kimi"
-    if low.endswith("-1017"):
+    if _lane_table().is_token_plan_build(low):
         return "Qwen Token Plan"
     if "deepseek" in low:
         return "DeepSeek PAYG"

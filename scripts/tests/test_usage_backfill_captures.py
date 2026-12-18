@@ -478,19 +478,27 @@ try:
     assert json.load(open(out_path + ".header.json", encoding="utf-8"))["counts"]["duplicate_names"] == 23
 
     print("14. the family axis — the reference pass's rule, the concordance instrument")
-    for (label, model), want in [
-            (("native", "claude-opus-5-5"), "Anthropic"),
-            (("openai", "gpt-6.1-terra"), "OpenAI"),
-            (("openai", "zai-glm-5-3"), "Mistral"),
-            (("openai", "glm-5.4"), "z.ai"),
-            (("anthropic", "MiniMax-M3.1-Flash"), "MiniMax"),
-            (("anthropic", "k3.1-pro"), "Kimi"),
-            (("anthropic", "kimi-k2.5"), "Kimi"),
-            (("anthropic", "deepseek-v4.1-flash-1017"), "Qwen Token Plan"),
-            (("ds", "deepseek-flash"), "DeepSeek PAYG"),
-            (("openai", "swift-1.5-27b"), "other:openai"),
-            (("openai", "frognano-4b"), "other:openai"),
-            (("", None), "other:-")]:
+    family_axis = [
+        (("native", "claude-opus-5-5"), "Anthropic"),
+        (("openai", "gpt-6.1-terra"), "OpenAI"),
+        (("openai", "zai-glm-5-3"), "Mistral"),
+        (("openai", "glm-5.4"), "z.ai"),
+        (("anthropic", "MiniMax-M3.1-Flash"), "MiniMax"),
+        (("anthropic", "k3.1-pro"), "Kimi"),
+        (("anthropic", "kimi-k2.5"), "Kimi"),
+        (("anthropic", "deepseek-v4.1-flash-1017"), "Qwen Token Plan"),
+        # #1801: the plan's next build and its unversioned id — the same
+        # list as the store reads (lib/lane_table.py, TOKEN_PLAN_BUILDS)
+        (("anthropic", "deepseek-v4.1-flash-1214"), "Qwen Token Plan"),
+        (("openai", "deepseek-v4.1-flash"), "Qwen Token Plan"),
+        (("openai", "DeepSeek-V4.1-Flash-1214"), "Qwen Token Plan"),
+        (("ds", "deepseek-flash"), "DeepSeek PAYG"),
+        (("openai", "deepseek-v4.1-flash-1018"), "DeepSeek PAYG"),
+        (("openai", "deepseek-v4.1-flash-12140"), "DeepSeek PAYG"),
+        (("openai", "swift-1.5-27b"), "other:openai"),
+        (("openai", "frognano-4b"), "other:openai"),
+        (("", None), "other:-")]
+    for (label, model), want in family_axis:
         assert fam.family_of(label, model) == want, (label, model, fam.family_of(label, model))
     assert fam.family_of("openai", "glm-5.4-k3") == "z.ai", "the rule's order decides a name that fits two"
 
@@ -657,5 +665,5 @@ finally:
 print("ok — 18 pins: instanceId check, walk order, coherent usage, counted absence, "
       "the 35-key contract plus `source` and `pairing`, nothing private in a line, ts-only fallback, "
       "status table (24 shapes), integer counter, window, empty-is-not-green, blind-spot exit, "
-      "duplicate inputs, family axis (12 rows), pool route = serial rule, unreadable request, "
-      "archive route, empty capture and null coverage")
+      "duplicate inputs, family axis (%d rows), pool route = serial rule, unreadable request, "
+      "archive route, empty capture and null coverage" % len(family_axis))

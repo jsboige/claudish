@@ -30,10 +30,18 @@ What is pinned here, per acceptance criterion:
       let the exception come back without any pin moving.
   (h) #1583: `po2026-mellum-awq`, the Mellum engine local to myia-po-2026,
       reads plan `local` through BOTH readers — red when its row is removed.
+  (i) #1801: the Token Plan renamed its build (`-1017` -> `-1214`) and the
+      readers, keyed on the `-1017` literal, read the new names as PAYG. One
+      explicit list (`TOKEN_PLAN_BUILDS`) in lane_table.py, read by the three
+      readers through one predicate; the pins read every build through
+      lane_table and through both readers' public names, keep the look-alikes
+      PAYG, and require that neither usage_dims.py nor usage_family.py keeps
+      a build literal in its CODE (a docstring may name them).
 
 Run: python scripts/tests/test_lane_table_single_source.py
 """
 
+import ast
 import importlib.util
 import os
 import re
@@ -83,6 +91,9 @@ for mid, (lane, plan) in sorted(lt.EXACT_ROWS.items()):
 print("#1556 — the #1547 lane table, reproduced through the new module")
 LANE_PINS = {
     "deepseek-v4.1-flash-1017": "qwen-token-plan",
+    # #1801: the plan's next build and its unversioned id
+    "deepseek-v4.1-flash-1214": "qwen-token-plan",
+    "deepseek-v4.1-flash": "qwen-token-plan",
     "glm-5.3": "gc@ GLM Coding",
     "glm-5.4": "gc@ GLM Coding",
     "MiniMax-M3.1-Flash": "mmc@ MiniMax",
@@ -231,6 +242,55 @@ check("po2026-mellum-awq carries the Mellum lane label in both readers",
       tc.lane_for("po2026-mellum-awq") == "mellum@po2026 (local)"
       and tc.EXACT_LANES.get("po2026-mellum-awq") == "mellum@po2026 (local)",
       f"tc={tc.lane_for('po2026-mellum-awq')!r}")
+
+# (i) #1801: the plan changed its build name and the readers, keyed on the
+# `-1017` literal, read `deepseek-v4.1-flash-1214` and the unversioned id as
+# DeepSeek PAYG (measured on the hub's ledger: the PAYG lane never served a
+# dated `deepseek-v4.1-flash-*`). The list is explicit and lives ONCE, in
+# lane_table.py; the two other readers ask its predicate.
+print("#1801 — the Token Plan's builds: one list, three readers, no second literal")
+_TP_BUILDS = ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash")
+check("TOKEN_PLAN_BUILDS is the three explicit builds (never a date pattern)",
+      tuple(lt.TOKEN_PLAN_BUILDS) == _TP_BUILDS, f"got {lt.TOKEN_PLAN_BUILDS!r}")
+for mid in _TP_BUILDS:
+    check(f"build {mid!r}: prepaid / qwen-token-plan, through lane_table and both readers",
+          lt.is_token_plan_build(mid) and lt.plan_of(mid) == "prepaid"
+          and lt.lane_for(mid) == "qwen-token-plan"
+          and pr.plan_of(mid) == "prepaid" and tc.lane_for(mid) == "qwen-token-plan",
+          f"lt=({lt.plan_of(mid)!r},{lt.lane_for(mid)!r}) pr={pr.plan_of(mid)!r} "
+          f"tc={tc.lane_for(mid)!r}")
+for other in ("deepseek-v4.1-flash-1018", "deepseek-v4.1-flash-1", "deepseek-v4.1-flash-12140",
+              "deepseek-v4-flash", "deepseek-flash", "deepseek-v4-pro", "deepseek-v9-test"):
+    check(f"non-build {other!r} stays DeepSeek PAYG in both readers",
+          not lt.is_token_plan_build(other) and lt.plan_of(other) == "payg"
+          and lt.lane_for(other) == "ds@ PAYG"
+          and pr.plan_of(other) == "payg" and tc.lane_for(other) == "ds@ PAYG",
+          f"lt=({lt.plan_of(other)!r},{lt.lane_for(other)!r})")
+check("the predicate folds case and never raises on a non-string",
+      lt.is_token_plan_build(" DeepSeek-V4.1-Flash-1214 ") and lt.is_token_plan_build(None) is False
+      and lt.is_token_plan_build(42) is False)
+
+
+def _code_strings(path):
+    """Every string CONSTANT of a module that is not a docstring."""
+    tree = ast.parse(open(path, encoding="utf-8").read())
+    docs = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            body = node.body
+            if (body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant)
+                    and isinstance(body[0].value.value, str)):
+                docs.add(id(body[0].value))
+    return [n.value for n in ast.walk(tree)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docs]
+
+
+for name, rel in (("usage_dims.py", os.path.join("lib", "usage_dims.py")),
+                  ("usage_family.py", os.path.join("lib", "usage_family.py"))):
+    literals = [s for s in _code_strings(os.path.join(_ROOT, rel))
+                if any(tok in s.lower() for tok in ("deepseek-v4.1-flash", "-1017", "-1214"))]
+    check(f"{name}: no build literal in its code (one list, in lane_table.TOKEN_PLAN_BUILDS)",
+          not literals, f"literals: {literals!r}")
 
 print()
 if FAILS:

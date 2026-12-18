@@ -20,8 +20,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent
 PINS = HERE / "test_hub_traffic_export.py"
+# lib/lane_table.py + lib/bare_roles.py since #1801: usage_dims.py reads the Token Plan builds
+# through the shared predicate of lane_table.py.
 TREE = ("usage_store.py", "usage-query.py", "hub-traffic-export.py",
-        os.path.join("lib", "usage_dims.py"), os.path.join("lib", "cwd_lane.py"))
+        os.path.join("lib", "usage_dims.py"), os.path.join("lib", "cwd_lane.py"),
+        os.path.join("lib", "lane_table.py"), os.path.join("lib", "bare_roles.py"))
 PIN = "AtomicityPin.test_reader_never_sees_a_partial_destination"
 OLD = "        os.replace(temporary, out)\n"
 NEW = "        Path(out).write_bytes(data)\n"

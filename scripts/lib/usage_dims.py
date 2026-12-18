@@ -201,6 +201,7 @@ FAMILY_BY_MODEL_PREFIX = (
 _ROLE_WORDS = ("fable", "opus", "sonnet", "haiku")
 
 _CWD_LANE = None
+_LANE_TABLE = None
 
 
 def _norm(value):
@@ -224,9 +225,12 @@ def provider_family(provider, model_served, parser):
        (CLAUDE.md, Model Routing, #296).
     2. A model name that states its LANE, because two lanes share one vendor's
        model names: `zai-glm-*` is served by Mistral (`mistral@zai-glm-5-3`,
-       docs/deployment/fleet-state.md:49, "Mistral GLM" l.50) and a DeepSeek
-       name ending in `-1017` is the Token Plan's build
-       (`qwen-token-plan@deepseek-v4.1-flash-1017`, same line, "Qwen prepaid").
+       docs/deployment/fleet-state.md:49, "Mistral GLM" l.50) and a build of
+       the Qwen Token Plan is spelled like a DeepSeek PAYG id
+       (`qwen-token-plan@deepseek-v4.1-flash-1017`, same line, "Qwen prepaid";
+       its `-1214` build and the unversioned id since 18/12, #1801).
+       The builds are listed once, in scripts/lib/lane_table.py
+       (`TOKEN_PLAN_BUILDS`), and read here through its predicate.
     3. A model the fleet's own pool serves is `local:<model>`, whatever lane the
        line names -- the pool's own lane or only the wire (`openai`): who pays is
        the engine of this fleet, never the wire's vendor (#1732).  The pool's own
@@ -245,7 +249,7 @@ def provider_family(provider, model_served, parser):
         return ANTHROPIC
     if m.startswith("zai-glm-"):
         return MISTRAL
-    if m.startswith("deepseek") and m.endswith("-1017"):
+    if _lane_table().is_token_plan_build(m):
         return QWEN_TP
     if p in LOCAL_PROVIDERS:
         return "local:" + (m or p)
@@ -328,11 +332,26 @@ def _cwd_lane():
     return _CWD_LANE
 
 
+def _lane_table():
+    """scripts/lib/lane_table.py -- the home of the Token Plan builds (#1801).
+
+    Loaded by path like `_cwd_lane()`: this module is itself loaded by path,
+    which puts no directory of scripts/lib on sys.path for it.
+    """
+    global _LANE_TABLE
+    if _LANE_TABLE is None:
+        spec = importlib.util.spec_from_file_location("lane_table", Path(__file__).resolve().parent / "lane_table.py")
+        _LANE_TABLE = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_LANE_TABLE)
+    return _LANE_TABLE
+
+
 def _main():
     """Print the case table: the pins of scripts/tests/test_usage_store.py read it too.
 
     A plan lane stands next to its direct lane(s): same family, another payer.
     """
+    lt = _lane_table()
     cases = (
         ("cx", "gpt-6.1-terra", "openai-responses-sse"),
         ("cx", "gpt-6.2-sol", "openai-responses-sse"),
@@ -344,7 +363,12 @@ def _main():
         ("mistral", "zai-glm-5-3", "anthropic-sse"),
         ("kc", "k3.1-pro", "anthropic-sse"),
         ("kimi", "kimi-k2.5", "anthropic-sse"),
-        ("qwen-token-plan", "deepseek-v4.1-flash-1017", "openai-sse"),
+    ) + tuple(
+        # the Token Plan's builds: listed once, in lane_table.TOKEN_PLAN_BUILDS (#1801)
+        ("qwen-token-plan", build, "openai-sse") for build in lt.TOKEN_PLAN_BUILDS
+    ) + (
+        # the plan's build on the wire the hub served it over on 18/12 (#1801)
+        ("anthropic", lt.TOKEN_PLAN_BUILDS[-1], "anthropic-sse"),
         ("ds", "deepseek-flash", "openai-sse"),
         ("anthropic", "claude-opus-5-5", "native"),
         (None, "some-model", None),

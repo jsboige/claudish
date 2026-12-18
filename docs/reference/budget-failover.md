@@ -79,6 +79,14 @@ evidence-based: on 2026-09-23 the HF catalog showed `DeepSeek-V4-Flash-0731` (20
 an id one-shot (`stream:false`), give it `max_tokens ≥ 64` — the thinking block consumes the budget
 first and a low cap returns empty text, which reads like a failure but is not.
 
+When the plan's build changes, the **consumption readers** must learn the new id: `scripts/lib/lane_table.py`
+holds the list (`TOKEN_PLAN_BUILDS`, #1801 — explicit ids, never a date pattern) that `payg-by-role.py`,
+`traffic-consumption.py`, the usage store (`lib/usage_dims.py`) and the reference pass
+(`lib/usage_family.py`) all read. Measured 18/12 on the hub's ledger (211 305 lines, 15/12 → 18/12): the
+plan served `-1214` and the unversioned `deepseek-v4.1-flash`, PAYG served only `deepseek-flash` and
+`deepseek-v4-flash` — and every reader counted the plan's turns as `ds@ PAYG` while the list held the
+`-1017` literal alone.
+
 ## Environment, per step
 
 All `>`-separated fields are position-preserving against the step list.

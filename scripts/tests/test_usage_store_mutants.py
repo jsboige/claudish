@@ -31,8 +31,11 @@ PINS = os.path.join("tests", "test_usage_store.py")
 # what the copy needs to run the pins, nothing else.  `lib/blind_spot.py` is NOT
 # here: the ledger states its own BLIND sentence (scripts/usage_store.py), so a
 # reader that went back to the capture readers' module would not find it.
+# `lib/lane_table.py` + `lib/bare_roles.py` are here since #1801: usage_dims.py
+# reads the Token Plan's builds through the shared predicate.
 TREE = ("usage_store.py", "usage-query.py", os.path.join("lib", "usage_dims.py"),
-        os.path.join("lib", "cwd_lane.py"), PINS)
+        os.path.join("lib", "cwd_lane.py"), os.path.join("lib", "lane_table.py"),
+        os.path.join("lib", "bare_roles.py"), PINS)
 
 MUTANTS = (
     # id, what is broken, file under scripts/, the line as written, what replaces it, the pin
@@ -87,7 +90,7 @@ MUTANTS = (
      "test_pin4_interrupted_pass_leaves_no_trace"),
     ("c", "the Token Plan's build is classed with DeepSeek PAYG",
      os.path.join("lib", "usage_dims.py"),
-     '    if m.startswith("deepseek") and m.endswith("-1017"):\n',
+     '    if _lane_table().is_token_plan_build(m):\n',
      "    if False:\n",
      "test_pin5_provider_family_case_table"),
     # the review of #1703: one mutant per corrected behaviour

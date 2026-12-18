@@ -10,6 +10,11 @@ native bare-role vocabulary stays single-sourced too.
 
 Both readers keep their public names (`lane_for`, `plan_of`, `PLAN`,
 `EXACT_LANES`, `LANES`, `NO_CACHE_LANES`): no caller changes, no output change.
+
+#1801: `TOKEN_PLAN_BUILDS` and `is_token_plan_build()` are the ONE statement
+of which DeepSeek-spelled ids the Qwen Token Plan serves. usage_dims.py (the
+usage store) and usage_family.py (the reference pass) read them through the
+predicate, so no reader carries the literal a second time.
 """
 import os
 import re
@@ -25,11 +30,50 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from bare_roles import BARE_ROLE_RE
 
+# Qwen Token Plan builds (#1547, #1801): PREPAID ids spelled like a PAYG
+# family. The plan changed its build name and the readers, keyed on the one
+# `-1017` literal, read the next ones as DeepSeek PAYG. #1801 measured the
+# hub's usage ledger 15/12 06:58Z -> 18/12 15:14Z (211 305 lines, 0
+# unparsable): the `qwen-token-plan` lane served `deepseek-v4.1-flash-1214`
+# (the probes of 18/12) and the unversioned `deepseek-v4.1-flash` (3 seats),
+# while `ds@`/`deepseek` PAYG served only `deepseek-flash` and
+# `deepseek-v4-flash` -- not one dated `deepseek-v4.1-flash-*`.
+#
+# The list is EXPLICIT, never a date pattern: a `\d{4}` rule would read a
+# PAYG twin of the plan's build as prepaid, and PAYG counted as prepaid is
+# the one error a consumption reader must not make. The next build
+# (`-1024`...) is added here, with its review. FALSIFICATION: the day `ds@`
+# serves one of these ids, the row hides a PAYG leak and must be split -- the
+# served name alone cannot tell the two lanes.
+#
+# ONE list for the three readers (lane_for/plan_of here, usage_dims.py,
+# usage_family.py): the predicate below is the only way they read it.
+TOKEN_PLAN_BUILDS = (
+    "deepseek-v4.1-flash-1017",
+    "deepseek-v4.1-flash-1214",
+    "deepseek-v4.1-flash",
+)
+
+
+def is_token_plan_build(model):
+    """True for a build of TOKEN_PLAN_BUILDS, compared trimmed and lower-cased.
+
+    A usage line and a capture name carry the id lower-cased (measured
+    18/12 on the hub: `anthropic-deepseek-v4.1-flash-1214.sse`); the fold is
+    here once, so a reader normalises nothing before asking. Anything that
+    is not a string is not a build: the predicate never raises.
+    """
+    return (isinstance(model, str)
+            and model.strip().lower() in TOKEN_PLAN_BUILDS)
+
+
 # served id -> (lane label, plan)
 EXACT_ROWS = {
-    # Qwen Token Plan alias: a PREPAID id spelled like a PAYG family. Read
+    # Qwen Token Plan builds: PREPAID ids spelled like a PAYG family. Read
     # before every family rule (#1547) — plan_of() has the same order (#1543).
-    "deepseek-v4.1-flash-1017": ("qwen-token-plan", "prepaid"),
+    # One row per build of TOKEN_PLAN_BUILDS (#1801: the `-1017` literal
+    # alone read the 1214 build and the unversioned id as PAYG).
+    **{build: ("qwen-token-plan", "prepaid") for build in TOKEN_PLAN_BUILDS},
     # --- forfaits ---
     "glm-5.3": ("gc@ GLM Coding", "prepaid"),
     "glm-5.2": ("gc@ GLM Coding", "prepaid"),
