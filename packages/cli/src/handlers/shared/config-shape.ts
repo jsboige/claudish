@@ -71,15 +71,21 @@ export function hasNoCredentialedProvider(config: ClaudishProfileConfig): boolea
  * nothing on a normal start"). Carries COUNTS and the fact only — never an
  * `apiKeys` key name, never a value (the mutation pins enforce it).
  *
- * Emitted through `log(line, true)` — the `forceConsole` flag makes it reach
- * the terminal AND the always-on structural log (`[Proxy]` prefix, the one
- * tier every seat keeps).
+ * The counts are interpolated from `configShapeOf(config)`, the same function
+ * that feeds `/health` — the two surfaces cannot contradict (`apiKeys` can be
+ * 1 on an entry whose value is empty: health says 1, the line says 1).
+ * The line states the CONFIG fact only: it never predicts routing, which
+ * also reads provider env vars and CLI-passed keys the predicate cannot see.
+ *
+ * Emitted through `log(line, true)` — `forceConsole` prints it to stdout on
+ * every entry point; the durable log-file tiers only exist where the logger
+ * was initialized (`initLogger`, called from `index.ts`).
  */
 export function configShapeStartupLine(config: ClaudishProfileConfig): string | null {
   if (!hasNoCredentialedProvider(config)) return null;
+  const shape = configShapeOf(config);
   return (
-    "[Proxy] configShape: apiKeys=0 customEndpoints=0 — the loaded config holds no " +
-    "credentialed provider; local routing will answer UNROUTABLE until one is " +
-    "configured (#1695)"
+    `[Proxy] configShape: apiKeys=${shape.apiKeys} customEndpoints=${shape.customEndpoints} — ` +
+    "the loaded config holds no credentialed provider (#1695)"
   );
 }

@@ -55,6 +55,17 @@ describe("#1695 — the empty shape", () => {
     expect(line).toContain("apiKeys=0");
     expect(line).toContain("customEndpoints=0");
     expect(line).toContain("#1695");
+    expect(line).toBe(
+      "[Proxy] configShape: apiKeys=0 customEndpoints=0 — the loaded config holds no credentialed provider (#1695)"
+    );
+  });
+
+  test("the line states the config fact only — it never predicts routing (R1)", () => {
+    // Routing also reads provider env vars and CLI-passed keys the config-scoped
+    // predicate cannot see: the line must not claim what routing will answer.
+    const line = configShapeStartupLine(EMPTY);
+    expect(line).not.toBeNull();
+    expect(line).not.toMatch(/UNROUTABLE|routing/i);
   });
 });
 
@@ -71,6 +82,15 @@ describe("#1695 — the populated shape", () => {
     expect(hasNoCredentialedProvider(POPULATED)).toBe(false);
     expect(configShapeStartupLine(POPULATED)).toBeNull();
   });
+
+  test("routingRules counts KEYS, not the sum of the entries of a multi-entry rule", () => {
+    // Kills the survivor « routingRules → Σ entries »: 1 rule with 2 entries
+    // plus 1 rule with 1 entry is 2 rules, not 3.
+    const cfg = {
+      routing: { "*": ["a", "b"], "glm-*": ["c"] },
+    } as unknown as ClaudishProfileConfig;
+    expect(configShapeOf(cfg).routingRules).toBe(2);
+  });
 });
 
 describe("#1695 — the credential predicate", () => {
@@ -78,17 +98,25 @@ describe("#1695 — the credential predicate", () => {
     const cfg = { apiKeys: { EMPTY_KEY: "" } } as unknown as ClaudishProfileConfig;
     expect(configShapeOf(cfg).apiKeys).toBe(1); // counted as written
     expect(hasNoCredentialedProvider(cfg)).toBe(true); // but not a credential
-    expect(configShapeStartupLine(cfg)).not.toBeNull();
+    const line = configShapeStartupLine(cfg);
+    expect(line).not.toBeNull();
+    // R2 — the line interpolates the same shape `/health` publishes: health
+    // says apiKeys:1, the line says apiKeys=1 (never a hard-coded 0).
+    expect(line).toContain(`apiKeys=${configShapeOf(cfg).apiKeys}`);
+    expect(line).toContain("apiKeys=1");
+    expect(line).not.toContain("apiKeys=0");
   });
 
   test("a whitespace-only value is not a credential either", () => {
     const cfg = { apiKeys: { BLANK_KEY: "   " } } as unknown as ClaudishProfileConfig;
     expect(hasNoCredentialedProvider(cfg)).toBe(true);
+    expect(configShapeStartupLine(cfg)).toContain("apiKeys=1");
   });
 
   test("a non-string value (malformed entry) is not a credential", () => {
     const cfg = { apiKeys: { WEIRD: 42 as unknown as string } } as unknown as ClaudishProfileConfig;
     expect(hasNoCredentialedProvider(cfg)).toBe(true);
+    expect(configShapeStartupLine(cfg)).toContain("apiKeys=1");
   });
 
   test("customEndpoints alone credential the config", () => {

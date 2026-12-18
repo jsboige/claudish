@@ -798,8 +798,8 @@ export async function createProxyServer(
   // (the 13/12 empty-config class: `{}` written by a test run outside the
   // tree, a sidecar started on it, ~11 h of UNROUTABLE found by its victims).
   // Counts only, never a name or a value — neither surface carries credential
-  // material. Computed once: the config is read once per proxy lifetime (the
-  // customEndpoints comment below says the same for the bind-mounted file).
+  // material. A startup snapshot of `loadedConfig` (`loadConfig()` is called
+  // again below for customEndpoints — this is not a live view of the file).
   const configShape = configShapeOf(loadedConfig);
   const configShapeLine = configShapeStartupLine(loadedConfig);
   if (configShapeLine) log(configShapeLine, true);
