@@ -47,9 +47,9 @@ const PORT_SPAN = 120;
 // is skipped, and so is anything actually bound at draw time.
 // Which ports those are is the scan's answer, never this comment's: the three
 // it used to name (19863 cascade-revisit, 19871 native-passthrough-strip,
-// 19881 hop-gate) are declared nowhere since the #1719 groups (#1779, #1781,
-// #1780); the window still held four UPSTREAM_PORT claims on 2026-12-18, so
-// the skip-set is no less load-bearing.
+// 19881 hop-gate) are declared nowhere — 19871 went with #1760, 19881 with
+// #1779, 19863 with #1781; the window still held four UPSTREAM_PORT claims on
+// 2026-12-18, so the skip-set is no less load-bearing.
 const SIBLING_PORT_CLAIMS = declaredPortClaims("proxy-server-shutdown-socket.test.ts");
 
 /** True when nothing on this host currently binds the port (IPv4 wildcard). */
