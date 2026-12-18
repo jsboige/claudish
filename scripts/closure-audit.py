@@ -31,14 +31,23 @@ GitHub itself, and the verdict comes from those, never from the body:
                The body is read again, only to say where the keyword sits:
                a code span, a code block, or plain text (then read the body:
                the form, a list, another repository).
-  REOPENED     closed, then opened again. Usually on purpose: read the issue
-               before touching it.
+  REOPENED     closed at or after the last merge that names it toward the
+               default branch, then opened again: that merge kept its promise.
+               Usually on purpose: read the issue before touching it. A
+               closure from BEFORE that merge proves nothing about it: the
+               merge is judged on its own records, and the earlier closure is
+               only named on the line.
   PARSED-OPEN  parsed toward the default branch, never closed. The base
                branch is printed.
   MERGED-ELSEWHERE  merged into a branch that is not the default branch: a
                keyword closes nothing there. GitHub parses a keyword only
                toward the default branch, so `closingIssuesReferences` is
                empty on such a pull request, whatever its body says.
+
+Two closing-keyword forms are read, the two GitHub reads: `#N`, and the issue
+URL `https://github.com/<owner>/<repo>/issues/N`. A keyword before another
+repository's issue URL is not read: that issue is not this one. `owner/repo#N`
+is never read (a cross-repository reference).
 
 Not judged, and said so on every run: an open issue a merged PR cites
 without a closing keyword. That is the 12/09 shape, and it is also how a
@@ -61,10 +70,13 @@ import subprocess
 import sys
 from collections import Counter, namedtuple
 
-# GitHub's closing keywords, then the issue number. `Refs #N`, `See #N` and a
-# bare `#N` are references: they never close.
+# GitHub's closing keywords, then the issue number or its URL. `Refs #N`,
+# `See #N` and a bare `#N` are references: they never close. The URL form is
+# the one GitHub parses for `Closes https://github.com/<owner>/<repo>/issues/N`.
 KEYWORD = re.compile(
-    r"\b(close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved)\s*:?\s*#(\d+)",
+    r"\b(close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved)\s*:?\s*"
+    r"(?:https?://(?:www\.)?github\.com/(?P<slug>[\w.-]+/[\w.-]+)/issues/(?P<url>\d+)"
+    r"|#(?P<num>\d+))",
     re.IGNORECASE,
 )
 # A citation, for the blind-spot count. `owner/repo#N` is another repository's.
@@ -75,6 +87,8 @@ SINCE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 REPO = re.compile(r"^[\w.-]+/[\w.-]+$")
 
 WINDOW_DAYS = 30
+# `gh issue list --limit`: at this count the listing may be cut and says so.
+ISSUES_LIMIT = 1000
 
 Mention = namedtuple("Mention", "issue keyword where line")
 
@@ -136,13 +150,22 @@ def mask_code(body, spans=True):
     return "\n".join(out)
 
 
-def closing_mentions(body):
-    """Every closing keyword and issue number in `body`, and where it sits."""
+def closing_mentions(body, repo=None):
+    """Every closing keyword and issue number in `body`, and where it sits.
+
+    Two forms are read: `#N`, and the issue URL GitHub also parses
+    (`Closes https://github.com/<owner>/<repo>/issues/N`). With `repo` given,
+    a URL that points at another repository is skipped: that issue is not
+    this one, and GitHub closes nothing here.
+    """
     text = body or ""
     blocks = mask_code(text, spans=False)
     codes = mask_code(text)
     found = []
     for match in KEYWORD.finditer(text):
+        slug = match.group("slug")
+        if slug and repo and slug.lower() != repo.lower():
+            continue
         start = match.start()
         if blocks[start] == " ":
             where = "code-block"
@@ -152,7 +175,7 @@ def closing_mentions(body):
             where = "text"
         found.append(
             Mention(
-                int(match.group(2)),
+                int(match.group("url") or match.group("num")),
                 match.group(1).lower(),
                 where,
                 text.count("\n", 0, start) + 1,
@@ -161,7 +184,24 @@ def closing_mentions(body):
     return found
 
 
-def audit(pull_requests, issues, parsed_numbers, timeline, default_branch="main"):
+def parse_instant(text):
+    """An aware UTC instant from a timestamp gh prints (`...Z`), or None.
+
+    None for anything that is not a readable timestamp: an absent or garbled
+    instant proves nothing about the order of two events.
+    """
+    if not isinstance(text, str) or not text:
+        return None
+    try:
+        value = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=datetime.timezone.utc)
+    return value
+
+
+def audit(pull_requests, issues, parsed_numbers, timeline, default_branch="main", repo=None):
     """One row per open issue that a merged PR names with a closing keyword,
     and the open issues these PRs cite without one.
 
@@ -171,13 +211,21 @@ def audit(pull_requests, issues, parsed_numbers, timeline, default_branch="main"
     branch other than `default_branch` closes nothing, whatever the body
     says; GitHub parses no closing keyword toward it, so the PR's base is
     read as well.
+
+    REOPENED means a merge that names the issue toward `default_branch` kept
+    its promise and someone opened the issue again: a `closed` event at or
+    after the mergedAt of the LAST merge that names it that way. When every
+    `closed` event predates that merge, the closure speaks for an earlier
+    merge, not for this one: the row is judged on the last merge's own
+    records (PARSED-OPEN / MERGED-ELSEWHERE / ORPHAN) and the earlier
+    closure is only named in `why`.
     """
     open_numbers = {issue["number"] for issue in issues}
     rows = {}
     cited_without_keyword = set()
     for pr in pull_requests:
         body = pr.get("body") or ""
-        mentions = closing_mentions(body)
+        mentions = closing_mentions(body, repo=repo)
         named = {mention.issue for mention in mentions}
         for mention in mentions:
             if mention.issue not in open_numbers:
@@ -200,38 +248,86 @@ def audit(pull_requests, issues, parsed_numbers, timeline, default_branch="main"
 
     for number in sorted(rows):
         row = rows[number]
-        parsed = set()
-        for pr in row["prs"]:
-            parsed.update(parsed_numbers(pr["pr"]))
         events = timeline(number)
         closed = [event for event in events if event.get("event") == "closed"]
         places = sorted({pr["where"] for pr in row["prs"]})
         row["places"] = places
-        if closed:
-            # Open now, closed once: it was opened again.
+        # Review of #1793 (18/12): a REOPENED verdict says a merge that named
+        # the issue kept its promise and someone opened it again. Only a
+        # closed event at or after the LAST merge that names it toward the
+        # default branch supports that claim. An issue closed on 01/12 and
+        # reopened on purpose on 03/12, then named by a merge on 15/12 that
+        # GitHub never parsed, is an ORPHAN -- REOPENED would hide it.
+        named_to_default = [
+            (parse_instant(pr["mergedAt"]), pr["mergedAt"])
+            for pr in row["prs"]
+            if pr["base"] == default_branch
+        ]
+        named_to_default = [pair for pair in named_to_default if pair[0] is not None]
+        last_named = max(named_to_default) if named_to_default else None
+        reopened_after = None
+        if last_named is not None:
+            for event in closed:
+                stamp = parse_instant(event.get("created_at"))
+                if stamp is not None and stamp >= last_named[0]:
+                    reopened_after = event.get("created_at")
+        if reopened_after:
             row["verdict"] = REOPENED
-            row["why"] = "closed %s, open again" % (closed[-1].get("created_at") or "?")
-        elif number in parsed:
-            row["verdict"] = PARSED_OPEN
-            row["why"] = "keyword parsed, never closed; base %s" % ", ".join(
-                sorted({pr["base"] or "?" for pr in row["prs"]})
-            )
-        elif not any(pr["base"] == default_branch for pr in row["prs"]):
-            row["verdict"] = ELSEWHERE
-            row["why"] = (
-                "merged into %s, not the default branch (%s): a keyword closes nothing there"
-                % (", ".join(sorted({pr["base"] or "?" for pr in row["prs"]})), default_branch)
-            )
+            row["why"] = "closed %s, open again" % reopened_after
         else:
-            row["verdict"] = ORPHAN
-            if places == ["code-span"]:
-                row["why"] = "no keyword parsed: it sits in a code span"
-            elif places == ["code-block"]:
-                row["why"] = "no keyword parsed: it sits in a code block"
-            elif places == ["text"]:
-                row["why"] = "no keyword parsed, and it sits in plain text: read the PR body"
+            # A closure that predates the last naming merge cannot speak for
+            # it: only the merges that came after the last closure (all of
+            # them when there is no closure) are judged on their parsed
+            # references.
+            counted = row["prs"]
+            closed_instants = [
+                parse_instant(event.get("created_at"))
+                for event in closed
+            ]
+            closed_instants = [instant for instant in closed_instants if instant is not None]
+            if closed_instants:
+                last_closed = max(closed_instants)
+                counted = [
+                    pr
+                    for pr in row["prs"]
+                    if (parse_instant(pr["mergedAt"]) or last_closed) >= last_closed
+                ]
+            parsed = set()
+            for pr in counted:
+                parsed.update(parsed_numbers(pr["pr"]))
+            if number in parsed:
+                row["verdict"] = PARSED_OPEN
+                row["why"] = "keyword parsed, never closed; base %s" % ", ".join(
+                    sorted({pr["base"] or "?" for pr in row["prs"]})
+                )
+            elif not any(pr["base"] == default_branch for pr in row["prs"]):
+                row["verdict"] = ELSEWHERE
+                row["why"] = (
+                    "merged into %s, not the default branch (%s): a keyword closes nothing there"
+                    % (", ".join(sorted({pr["base"] or "?" for pr in row["prs"]})), default_branch)
+                )
             else:
-                row["why"] = "no keyword parsed: keyword in %s" % ", ".join(places)
+                row["verdict"] = ORPHAN
+                if places == ["code-span"]:
+                    row["why"] = "no keyword parsed: it sits in a code span"
+                elif places == ["code-block"]:
+                    row["why"] = "no keyword parsed: it sits in a code block"
+                elif places == ["text"]:
+                    row["why"] = "no keyword parsed, and it sits in plain text: read the PR body"
+                else:
+                    row["why"] = "no keyword parsed: keyword in %s" % ", ".join(places)
+            if closed:
+                earlier = closed[-1].get("created_at") or "?"
+                if last_named is not None:
+                    row["why"] += (
+                        "; closed earlier (%s), before the last merge that names it (%s)"
+                        % (earlier, last_named[1])
+                    )
+                else:
+                    row["why"] += (
+                        "; closed earlier (%s), no merge into %s names it"
+                        % (earlier, default_branch)
+                    )
     return [rows[number] for number in sorted(rows)], sorted(cited_without_keyword)
 
 
@@ -370,7 +466,8 @@ def ascii_safe(text):
     return str(text).encode("ascii", "replace").decode("ascii")
 
 
-def render(out, repo, since, pull_requests, issues, rows, blind, limit_reached=False, limit=0):
+def render(out, repo, since, pull_requests, issues, rows, blind, limit_reached=False, limit=0,
+           issues_limit_reached=False, issues_limit=0):
     def say(text):
         out.write(ascii_safe(text) + "\n")
 
@@ -382,6 +479,9 @@ def render(out, repo, since, pull_requests, issues, rows, blind, limit_reached=F
         # The window may hold more merges than were read: say it, the count
         # alone reads as the whole window.
         say("  limit reached: the window may hold more merges than the %d read (--limit)" % limit)
+    if issues_limit_reached:
+        # Same for the open issues: an issue past the cut would never be named.
+        say("  limit reached: the repository may hold more open issues than the %d read" % issues_limit)
     for row in rows:
         prs = "; ".join(
             "#%d merged %s base %s" % (pr["pr"], pr["mergedAt"], pr["base"] or "?")
@@ -456,7 +556,7 @@ def main(argv=None, gh=run_gh, out=None, err=None):
                 "--state",
                 "open",
                 "--limit",
-                "1000",
+                str(ISSUES_LIMIT),
                 "--json",
                 "number,title,createdAt",
             ],
@@ -475,12 +575,14 @@ def main(argv=None, gh=run_gh, out=None, err=None):
             make_parsed_numbers(gh, args.repo),
             make_timeline(gh, args.repo),
             default_branch=default_branch,
+            repo=args.repo,
         )
     except NotMeasured as exc:
         err.write("NOT MEASURED: %s\n" % ascii_safe(exc))
         return 2
 
     limit_reached = len(pull_requests) >= args.limit
+    issues_limit_reached = len(issues) >= ISSUES_LIMIT
     if args.json:
         out.write(
             json.dumps(
@@ -491,6 +593,7 @@ def main(argv=None, gh=run_gh, out=None, err=None):
                     "openIssues": len(issues),
                     "defaultBranch": default_branch,
                     "limitReached": limit_reached,
+                    "issuesLimitReached": issues_limit_reached,
                     "rows": rows,
                     "citedWithoutKeyword": blind,
                 },
@@ -509,6 +612,8 @@ def main(argv=None, gh=run_gh, out=None, err=None):
             blind,
             limit_reached=limit_reached,
             limit=args.limit,
+            issues_limit_reached=issues_limit_reached,
+            issues_limit=ISSUES_LIMIT,
         )
     return 1 if any(row["verdict"] == ORPHAN for row in rows) else 0
 

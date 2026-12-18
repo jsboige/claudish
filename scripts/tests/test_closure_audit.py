@@ -20,6 +20,17 @@ Four dated shapes, each pinned against a way a reader gets it wrong:
      MERGED-ELSEWHERE, never ORPHAN. Found by the live run of 2026-12-17 --
      the first version called it an orphan because
      `closingIssuesReferences` is empty on such a pull request.
+  5. A closure from BEFORE the last merge that names the issue proves nothing
+     about that merge (review of #1793, 18/12: #50 closed 01/12, reopened
+     03/12 on purpose, then PR #20 merged into main on 15/12 with the keyword
+     in a code span). REOPENED is only a `closed` event at or after the
+     mergedAt of the last merge that names it toward the default branch;
+     otherwise the merge is judged on its own records and the closure is
+     only named.
+
+The keyword is read in both forms GitHub reads: `#N` and the issue URL
+`https://github.com/<owner>/<repo>/issues/N` (another repository's URL is
+not this repository's issue).
 
 And the ways the instrument dies quietly, each refused: a keyword in plain
 text is not read as parsed (the verdict is GitHub's), an empty listing is not
@@ -92,8 +103,36 @@ class BodyReadingTests(unittest.TestCase):
         )
 
     def test_a_reference_is_not_a_closing_keyword(self):
-        for body in ("Refs #4", "See #5", "#6 alone", "closed by hand in #7", "owner/other#8"):
+        for body in ("Refs #4", "See #5", "#6 alone", "closed by hand in #7", "owner/other#8",
+                     "Closes owner/other#8"):
             self.assertEqual(where_of(body), [], body)
+
+    def test_the_issue_url_form_of_a_closing_keyword_is_read(self):
+        # GitHub parses `Closes https://github.com/<owner>/<repo>/issues/N` too.
+        self.assertEqual(
+            where_of("Closes https://github.com/jsboige/claudish/issues/12"),
+            [(12, "closes", "text", 1)],
+        )
+        self.assertEqual(
+            where_of("FIXES: https://github.com/jsboige/claudish/issues/7"),
+            [(7, "fixes", "text", 1)],
+        )
+
+    def test_the_url_form_sits_in_a_code_span_like_any_keyword(self):
+        self.assertEqual(
+            where_of("`Closes https://github.com/jsboige/claudish/issues/12`"),
+            [(12, "closes", "code-span", 1)],
+        )
+
+    def test_a_keyword_before_another_repositorys_issue_url_is_not_this_repositorys_issue(self):
+        other = _audit.closing_mentions(
+            "Closes https://github.com/other/repo/issues/12", repo="jsboige/claudish"
+        )
+        self.assertEqual(other, [])
+        mine = _audit.closing_mentions(
+            "Closes https://github.com/jsboige/claudish/issues/12", repo="jsboige/claudish"
+        )
+        self.assertEqual([m.issue for m in mine], [12])
 
     def test_a_fenced_block_is_masked_and_only_its_own_fence_closes_it(self):
         body = "\n".join(
@@ -223,6 +262,74 @@ class AuditTests(unittest.TestCase):
         )
         self.assertEqual(sorted(calls["parsed"]), [1713, 1729])
         self.assertEqual(calls["timeline"], [1321, 1728])
+
+    def test_a_closure_before_the_last_naming_merge_is_not_reopened_and_the_orphan_is_named(self):
+        # Review of #1793 (18/12), the reproduction: #50 closed 2026-12-01 and
+        # reopened on purpose 2026-12-03; PR #20 merges into main on 15/12 with
+        # `Closes #50` in a code span. GitHub parsed nothing and closed nothing.
+        # The 01/12 closure predates the last merge that names it, so it
+        # proves nothing about PR #20: ORPHAN, the closure only named.
+        pr = {
+            "number": 20,
+            "mergedAt": "2026-12-15T10:00:00Z",
+            "baseRefName": "main",
+            "body": "ships the fix\n\n`Closes #50`: done",
+        }
+        events = [
+            {"event": "closed", "created_at": "2026-12-01T10:00:00Z"},
+            {"event": "reopened", "created_at": "2026-12-03T08:00:00Z"},
+        ]
+        rows, _, _ = self.audit_with([pr], [{"number": 50}], parsed={20: []}, timelines={50: events})
+        self.assertEqual(rows[0]["verdict"], _audit.ORPHAN)
+        self.assertEqual(
+            rows[0]["why"],
+            "no keyword parsed: it sits in a code span; closed earlier (2026-12-01T10:00:00Z), "
+            "before the last merge that names it (2026-12-15T10:00:00Z)",
+        )
+
+    def test_an_earlier_parsed_merge_does_not_speak_for_the_last_one(self):
+        # PR #5 (01/12) named #50 and GitHub parsed it; reopened 03/12; PR #20
+        # (15/12) names it again in a code span. The last merge is judged on
+        # its own records: its parsed references are empty -> ORPHAN.
+        early = {"number": 5, "mergedAt": "2026-12-01T09:00:00Z", "baseRefName": "main",
+                 "body": "Closes #50"}
+        late = {"number": 20, "mergedAt": "2026-12-15T10:00:00Z", "baseRefName": "main",
+                "body": "`Closes #50`"}
+        events = [
+            {"event": "closed", "created_at": "2026-12-01T10:00:00Z"},
+            {"event": "reopened", "created_at": "2026-12-03T08:00:00Z"},
+        ]
+        rows, _, _ = self.audit_with(
+            [early, late], [{"number": 50}], parsed={5: [50], 20: []}, timelines={50: events}
+        )
+        self.assertEqual(rows[0]["verdict"], _audit.ORPHAN)
+        self.assertIn("closed earlier (2026-12-01T10:00:00Z)", rows[0]["why"])
+
+    def test_reopened_holds_when_the_closure_is_at_or_after_the_last_naming_merge(self):
+        # The same instant counts: GitHub stamps the closed event when it
+        # processes the merge.
+        pr = {"number": 21, "mergedAt": "2026-12-15T10:00:00Z", "baseRefName": "main",
+              "body": "Closes #51"}
+        events = [
+            {"event": "closed", "created_at": "2026-12-15T10:00:00Z"},
+            {"event": "reopened", "created_at": "2026-12-16T08:00:00Z"},
+        ]
+        rows, _, _ = self.audit_with([pr], [{"number": 51}], parsed={21: [51]}, timelines={51: events})
+        self.assertEqual(rows[0]["verdict"], _audit.REOPENED)
+        self.assertEqual(rows[0]["why"], "closed 2026-12-15T10:00:00Z, open again")
+
+    def test_a_closed_event_without_a_readable_instant_does_not_make_a_reopened(self):
+        # An instant the audit cannot read proves nothing about the order: the
+        # row falls back to the merge's own records.
+        rows, _, _ = self.audit_with(
+            [PR_1729], [{"number": 1728}], parsed={1729: [1728]},
+            timelines={1728: [{"event": "closed", "created_at": "x"}]},
+        )
+        self.assertEqual(rows[0]["verdict"], _audit.PARSED_OPEN)
+        self.assertIn(
+            "closed earlier (x), before the last merge that names it (2026-12-11T10:00:00Z)",
+            rows[0]["why"],
+        )
 
     def test_an_open_issue_cited_without_a_keyword_is_the_named_blind_spot(self):
         pr = {
@@ -374,6 +481,29 @@ class MainTests(unittest.TestCase):
         self.assertRegex(out, r"#1728\s+REOPENED\s+#1729 merged")
         self.assertIn("closed 2026-12-11T10:00:05Z, open again", out)
 
+    def test_a_closure_before_the_last_merge_leaves_the_orphan_named_and_the_exit_1(self):
+        # Review 7836953401 (1), end to end: #50 closed 2026-12-01, reopened
+        # on purpose 2026-12-03, PR #20 merged into main 2026-12-15 with
+        # `Closes #50` in a code span. Before the fix this printed REOPENED
+        # and exited 0 -- the orphan never named.
+        pr = {"number": 20, "mergedAt": "2026-12-15T10:00:00Z", "baseRefName": "main",
+              "body": "`Closes #50`: done"}
+        events = [
+            {"event": "closed", "created_at": "2026-12-01T10:00:00Z"},
+            {"event": "reopened", "created_at": "2026-12-03T08:00:00Z"},
+        ]
+        gh = FakeGh([pr], [{"number": 50}], parsed={20: []}, timelines={50: events})
+        code, out, _ = self.run_main(gh)
+        self.assertEqual(code, 1)
+        self.assertRegex(
+            out,
+            r"#50\s+ORPHAN\s+#20 merged 2026-12-15T10:00:00Z base main"
+            r" -- no keyword parsed: it sits in a code span; closed earlier"
+            r" \(2026-12-01T10:00:00Z\), before the last merge that names it"
+            r" \(2026-12-15T10:00:00Z\)",
+        )
+        self.assertIn("verdict: 1 ORPHAN, 0 REOPENED, 0 PARSED-OPEN, 0 MERGED-ELSEWHERE", out)
+
     def test_events_that_are_not_a_close_never_make_a_verdict(self):
         events = [{"event": "referenced", "created_at": "2026-12-01T00:00:00Z"}] * 5
         events += [{"event": "reopened", "created_at": "2026-12-12T09:00:00Z"}]
@@ -483,7 +613,7 @@ class MainTests(unittest.TestCase):
             [PR_1713, PR_1729],
             ISSUES_17_12,
             parsed={1713: [], 1729: [1728]},
-            timelines={1321: [], 1728: [{"event": "closed", "created_at": "x"}]},
+            timelines={1321: [], 1728: [{"event": "closed", "created_at": "2026-12-11T10:00:05Z"}]},
         )
         code, out, _ = self.run_main(gh, "--json")
         self.assertEqual(code, 1)
@@ -492,6 +622,7 @@ class MainTests(unittest.TestCase):
         self.assertEqual(got["mergedPullRequests"], 2)
         self.assertEqual(got["defaultBranch"], "main")
         self.assertEqual(got["limitReached"], False)
+        self.assertEqual(got["issuesLimitReached"], False)
         self.assertEqual(
             [(r["issue"], r["verdict"]) for r in got["rows"]],
             [(1321, "ORPHAN"), (1728, "REOPENED")],
@@ -522,6 +653,19 @@ class MainTests(unittest.TestCase):
         code, out, _ = self.run_main(FakeGh(prs[:299], ISSUES_17_12))
         self.assertEqual(code, 0)
         self.assertNotIn("limit reached", out)
+
+    def test_an_open_issue_listing_read_to_its_limit_says_so(self):
+        # An issue past the cut would never be named: the count alone reads
+        # as every open issue.
+        issues = [
+            {"number": n + 1, "title": "t", "createdAt": "2026-12-01T00:00:00Z"} for n in range(1000)
+        ]
+        gh = FakeGh([PR_1729], issues, parsed={1729: [1728]}, timelines={1728: []})
+        code, out, _ = self.run_main(gh)
+        self.assertEqual(code, 0)
+        self.assertIn(
+            "limit reached: the repository may hold more open issues than the 1000 read", out
+        )
 
 
 if __name__ == "__main__":
