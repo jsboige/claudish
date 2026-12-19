@@ -91,6 +91,15 @@ voir le skill **`worker-issues`** — cycle complémentaire à celui-ci, même m
      `upstream-slow` qui monte = à signaler (classe résiduelle : relais qui
      répond sur `/health` mais dont les forwards sont bloqués) ; une issue
      isolée = information.
+     Depuis #1792 le même journal porte la **pause du redémarrage électif**
+     (#1788) : `pause-started` (`pause=armed|unreadable`, raison = le chemin
+     du fichier ou la faute de lecture) sort en **WARN**, une seule fois par
+     épisode — au premier cycle dû lu comme en pause ; `pause-ended`
+     (`restart_due=1|0`) sort en **INFO**, au premier cycle qui ne lit plus
+     la pause. Un `pause-started` sans `pause-ended` derrière = une pause qui
+     dure : à signaler au siège (décision datée — le fichier doit partir
+     quand la raison finit) ; la paire complète = information. Le tick par
+     cycle reste dans `watchdog.log`.
      Geste, dans cet ordre — deux appels, et le second nomme ce que le premier a
      imprimé :
      `$lines = & scripts/relay-journal.ps1 -Path ~/.claudish/proactive-restarts.log

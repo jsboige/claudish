@@ -170,7 +170,11 @@ function Add-RestartJournalRecord {
         [Parameter(Mandatory = $true)][string]$Outcome,
         [Parameter(Mandatory = $true)][string]$Reason,
         [Parameter(Mandatory = $true)][double]$UptimeHours,
-        [string]$Detail = ""
+        [string]$Detail = "",
+        # #1792 - only the pause episode asks whether its line landed (it keys
+        # its state on the record). Off for every other writer: none of them
+        # puts a value on the pipeline.
+        [switch]$PassThru
     )
     try {
         $ts = [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
@@ -181,7 +185,10 @@ function Add-RestartJournalRecord {
         Add-Content -Path (Join-Path $ClaudishHome "proactive-restarts.log") -Value $line -Encoding UTF8 -ErrorAction Stop
     } catch {
         Write-Log "${Label}: write failed ($($_.Exception.GetType().Name))"
+        if ($PassThru) { return $false }
+        return
     }
+    if ($PassThru) { return $true }
 }
 
 function Write-ProactiveJournal {
@@ -223,6 +230,63 @@ function Write-HangJournal {
         [string]$Detail = ""
     )
     Add-RestartJournalRecord -Label "HANG-JOURNAL" -Outcome $Outcome -Reason $Reason -UptimeHours $UptimeHours -Detail $Detail
+}
+
+# #1792 - the pause of the elective restart (#1788) in the journal the seat's
+# cycle already relays. Before this a pause was said in watchdog.log alone:
+# outside the seat, a paused seat and a quiet one left the same trace.
+#   pause-started  the first due cycle read as paused, once per episode. Its
+#                  reason names the pause file, or the fault that read as one
+#   pause-ended    the first cycle read as not paused again: it closes the
+#                  episode, as upstream-answered closes upstream-slow
+# One start record and at most one end record per episode; the per-cycle
+# PROACTIVE-PAUSED line stays in watchdog.log. Its own name, like the hang
+# path's: the #1321 AST guard stays exactly as strict as it is.
+# Unlike the other writers it ANSWERS: $true when the line landed, $false when
+# it did not. Only a line that landed moves the episode's state (below).
+function Write-PauseJournal {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet("pause-started", "pause-ended")][string]$Outcome,
+        [Parameter(Mandatory = $true)][string]$Reason,
+        [Parameter(Mandatory = $true)][double]$UptimeHours,
+        [string]$Detail = ""
+    )
+    return (Add-RestartJournalRecord -Label "PAUSE-JOURNAL" -Outcome $Outcome -Reason $Reason -UptimeHours $UptimeHours -Detail $Detail -PassThru)
+}
+
+# #1792 - the two edges of a pause episode. The episode lives in
+# watchdog-state.json (proactivePauseOpen), never in the journal: the watchdog
+# only writes the journal. Both edges write their record first and move the
+# state only when the record landed - an unwritable journal is retried at the
+# next cycle, and a record that never was never opens (nor closes) anything.
+function Open-ProactivePauseEpisode {
+    param(
+        [Parameter(Mandatory = $true)][string]$Reason,
+        [Parameter(Mandatory = $true)][string]$Pause,
+        [Parameter(Mandatory = $true)][double]$UptimeHours
+    )
+    $state = Get-State
+    if (([int](Get-StateField $state 'proactivePauseOpen' 0)) -ne 0) { return }
+    if (Write-PauseJournal -Outcome "pause-started" -Reason $Reason -UptimeHours $UptimeHours -Detail "pause=$Pause") {
+        Set-State -ProactivePauseOpen 1
+    }
+}
+
+# The closing edge. A seat whose episode is not open journals nothing: with no
+# open episode there is nothing to close - a seat that was never paused leaves
+# the journal exactly as it did before #1792.
+function Complete-ProactivePauseEpisode {
+    param(
+        [Parameter(Mandatory = $true)][bool]$Paused,
+        [Parameter(Mandatory = $true)][double]$UptimeHours,
+        [Parameter(Mandatory = $true)][bool]$RestartDue
+    )
+    if ($Paused) { return }
+    $state = Get-State
+    if (([int](Get-StateField $state 'proactivePauseOpen' 0)) -eq 0) { return }
+    if (Write-PauseJournal -Outcome "pause-ended" -Reason "$(Get-ProactiveRestartPausedFileName) no longer pauses the elective restart" -UptimeHours $UptimeHours -Detail "restart_due=$([int]$RestartDue)") {
+        Set-State -ProactivePauseOpen 0
+    }
 }
 
 # #1321 (b) - the closing edge of an upstream-slow episode. A seat that was
@@ -549,6 +613,10 @@ function Set-State {
         # otherwise. It gates the probe-blind journal record to the cycle
         # that ENTERS the state; no threshold and no restart key on it.
         [Nullable[int]]$ProbeBlind = $null,
+        # #1792: 1 while a pause episode is open (its pause-started record was
+        # written and its pause-ended record not yet), 0 otherwise. It
+        # journals the pause once per episode; nothing else keys on it.
+        [Nullable[int]]$ProactivePauseOpen = $null,
         # #185: UTC yyyy-MM-dd of the last MEASURED relaunch-preflight verdict.
         # '' (the default) leaves the stored value untouched — strings cannot
         # use the Nullable trick, and '' is never a valid stored date.
@@ -562,6 +630,7 @@ function Set-State {
         consecutiveEngineFatal = [int](Get-StateField $cur 'consecutiveEngineFatal' 0)
         consecutiveUpstreamSlow = [int](Get-StateField $cur 'consecutiveUpstreamSlow' 0)
         probeBlind = [int](Get-StateField $cur 'probeBlind' 0)
+        proactivePauseOpen = [int](Get-StateField $cur 'proactivePauseOpen' 0)
     }
     if ($null -ne $ConsecutiveHangs)     { $obj.consecutiveHangs = [int]$ConsecutiveHangs }
     if ($null -ne $ConsecutiveWedge)     { $obj.consecutiveWedge = [int]$ConsecutiveWedge }
@@ -569,6 +638,7 @@ function Set-State {
     if ($null -ne $ConsecutiveEngineFatal) { $obj.consecutiveEngineFatal = [int]$ConsecutiveEngineFatal }
     if ($null -ne $ConsecutiveUpstreamSlow) { $obj.consecutiveUpstreamSlow = [int]$ConsecutiveUpstreamSlow }
     if ($null -ne $ProbeBlind) { $obj.probeBlind = [int]$ProbeBlind }
+    if ($null -ne $ProactivePauseOpen) { $obj.proactivePauseOpen = [int]$ProactivePauseOpen }
     $prevProbe = [string](Get-StateField $cur 'relaunchProbeDate' '')
     if ($prevProbe) { $obj.relaunchProbeDate = $prevProbe }
     if (-not [string]::IsNullOrEmpty($RelaunchProbeDate)) { $obj.relaunchProbeDate = $RelaunchProbeDate }
@@ -1498,9 +1568,11 @@ $inQuietWindow = ($nowHour -ge $QuietHourStart -and $nowHour -lt $QuietHourEnd)
 # losing what repairs it - the dead-container relaunch, the engine relaunch
 # and hang recovery never read the file. The line is written only on a cycle
 # the restart would have been due, so a paused seat says so in watchdog.log
-# and a fresh container stays quiet. Nothing is journaled: no restart
-# happened, and the #1321 relay has no name for it. A file that cannot be
-# read is not "absent": the pause has its OWN reader in the module (the
+# and a fresh container stays quiet. #1792: the journal says it too, once
+# per episode - pause-started on the first due paused cycle, pause-ended on
+# the first cycle that finds the pause gone - through the two edges below. A
+# file that cannot be read is not "absent": the pause has its OWN reader in
+# the module (the
 # shared consent reader answers "not paused" for such a file - review of
 # #1789), the fault reaches the catch below, the restart is skipped and
 # the fault is said.
@@ -1508,8 +1580,15 @@ $proactivePaused = $false
 $pauseFault = $null
 try { $proactivePaused = [bool](Test-ProactiveRestartPaused -ClaudishHome $ClaudishHome) }
 catch { $proactivePaused = $true; $pauseFault = "$($_.Exception.Message)" }
+# #1792 - the closing edge first: a restart that happens below ends the cycle
+# where it stands, and an episode must not stay open past the cycle that
+# finds it over.
+Complete-ProactivePauseEpisode -Paused $proactivePaused -UptimeHours $uptimeHours -RestartDue ($uptimeHours -ge $ProactiveRestartHours)
 if ($proactivePaused -and $uptimeHours -ge $ProactiveRestartHours) {
     $pauseWhy = if ($pauseFault) { "its file could not be read ($pauseFault) - read as paused" } else { "$(Join-Path $ClaudishHome (Get-ProactiveRestartPausedFileName)) is armed" }
+    # The record's reason is the log line's own, kept on one line: an OS
+    # fault message may carry a newline, and the record has five fields.
+    Open-ProactivePauseEpisode -Reason ($pauseWhy -replace '[\t\r\n]+', ' ') -Pause $(if ($pauseFault) { 'unreadable' } else { 'armed' }) -UptimeHours $uptimeHours
     Write-Log "PROACTIVE-PAUSED: uptime ${uptimeHours}h >= ${ProactiveRestartHours}h — ${pauseWhy}: no elective restart; the hang recovery, the dead-container relaunch and the engine relaunch stay armed"
 } elseif ($uptimeHours -ge $ProactiveRestartHours) {
     if (-not $inQuietWindow) {

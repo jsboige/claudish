@@ -163,6 +163,79 @@ Describe 'Write-ProactiveJournal - the writer half (#1321)' {
     }
 }
 
+Describe 'Write-PauseJournal - the pause episode in the journal (#1792)' {
+    BeforeEach {
+        $script:SandboxHome = Join-Path $TestDrive ([guid]::NewGuid().ToString('n'))
+        New-Item -ItemType Directory -Path $script:SandboxHome -Force | Out-Null
+        . $script:WatchdogPath -ClaudishHome $script:SandboxHome
+        $script:JournalPath = Join-Path $script:SandboxHome $script:JournalName
+        $script:WatchdogLog = Join-Path $script:SandboxHome 'watchdog.log'
+    }
+
+    It 'a pause-started record carries the five fields of the other outcomes: the pause in its detail, the file in its reason' {
+        $before = [DateTime]::UtcNow.AddSeconds(-2)
+        $landed = Write-PauseJournal -Outcome pause-started -Reason 'C:\Users\op\.claudish\proactive-restart.paused is armed' -UptimeHours 30.5 -Detail 'pause=armed'
+        $landed | Should -BeTrue
+        $LogPath | Should -Be (Join-Path $script:SandboxHome 'watchdog.log')
+        $f = @(Get-Content -LiteralPath $script:JournalPath -Encoding UTF8)[0].Split("`t")
+        $f.Count | Should -Be 5
+        $f[0] | Should -Match '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$'
+        $stamp = [DateTime]::Parse($f[0], [System.Globalization.CultureInfo]::InvariantCulture)
+        ($stamp.ToUniversalTime() -ge $before) | Should -BeTrue
+        $f[1] | Should -Be 'pause-started'
+        $f[2] | Should -Be 'uptime_h=30.5'
+        $f[3] | Should -Be 'pause=armed'
+        $f[4] | Should -Be 'reason=C:\Users\op\.claudish\proactive-restart.paused is armed'
+    }
+
+    It 'a pause-ended record: the same fields, with restart_due in its detail' {
+        Write-PauseJournal -Outcome pause-ended -Reason 'proactive-restart.paused no longer pauses the elective restart' -UptimeHours 12.25 -Detail 'restart_due=0' | Should -BeTrue
+        $f = @(Get-Content -LiteralPath $script:JournalPath -Encoding UTF8)[0].Split("`t")
+        $f.Count | Should -Be 5
+        $f[1] | Should -Be 'pause-ended'
+        $f[2] | Should -Be 'uptime_h=12.25'
+        $f[3] | Should -Be 'restart_due=0'
+        $f[4] | Should -Be 'reason=proactive-restart.paused no longer pauses the elective restart'
+    }
+
+    It 'the uptime is written in the invariant culture, whatever the seat culture (30,5 never)' {
+        $culture = [System.Threading.Thread]::CurrentThread.CurrentCulture
+        try {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('fr-FR')
+            Write-PauseJournal -Outcome pause-started -Reason 'culture probe' -UptimeHours 30.5 -Detail 'pause=armed' | Should -BeTrue
+        } finally {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = $culture
+        }
+        $f = @(Get-Content -LiteralPath $script:JournalPath -Encoding UTF8)[0].Split("`t")
+        $f[2] | Should -Be 'uptime_h=30.5'
+    }
+
+    It 'an outcome outside the two pause names is refused, nothing is written' {
+        { Write-PauseJournal -Outcome paused -Reason 'x' -UptimeHours 1 } | Should -Throw
+        Test-Path -LiteralPath $script:JournalPath | Should -BeFalse
+    }
+
+    It 'a write failure answers $false, logs ONE PAUSE-JOURNAL line, and never throws: the episode stays where it was' {
+        # A directory where the journal should be: every append fails.
+        New-Item -ItemType Directory -Path $script:JournalPath -Force | Out-Null
+        $landed = 'not answered'
+        try { $landed = Write-PauseJournal -Outcome pause-started -Reason 'x' -UptimeHours 1 -Detail 'pause=armed' } catch { $landed = "threw: $($_.Exception.Message)" }
+        ($landed -is [bool]) | Should -BeTrue
+        $landed | Should -BeFalse
+        $log = Get-Content -LiteralPath $script:WatchdogLog -Raw
+        $log | Should -Match 'PAUSE-JOURNAL: write failed \([A-Za-z.]+\)'
+        (@($log -split "`n" | Where-Object { $_ -match 'PAUSE-JOURNAL' }).Count) | Should -Be 1
+    }
+
+    It 'the other writers still answer nothing: the elective and the hang records put no value on the pipeline' {
+        $elective = @(Write-ProactiveJournal -Outcome performed -Reason 'x' -UptimeHours 1 -Detail 'clients_cut=0')
+        $elective.Count | Should -Be 0
+        $hang = @(Write-HangJournal -Outcome upstream-slow -Reason 'x' -UptimeHours 1 -Detail 'streak=1')
+        $hang.Count | Should -Be 0
+        (@(Get-Content -LiteralPath $script:JournalPath -Encoding UTF8)).Count | Should -Be 2
+    }
+}
+
 Describe 'Main wiring AST guard - the proactive restart journals all three outcomes (#1321)' {
     BeforeAll {
         $script:WdTokens = $null
@@ -1126,6 +1199,33 @@ Describe 'relay-journal.ps1 - the relay half (#1321)' {
         $out = @(Invoke-Relay $J $WM)
         $out.Count | Should -Be 1
         $out[0] | Should -Match "^WARN`t"
+    }
+
+    It 'a pause episode is relayed (#1792): pause-started under WARN, pause-ended under INFO, and the watermark recipe commits through both' {
+        $start = "2026-12-18T21:15:00Z`tpause-started`tuptime_h=30.5`tpause=armed`treason=C:\Users\op\.claudish\proactive-restart.paused is armed"
+        $end = "2026-12-19T02:15:00Z`tpause-ended`tuptime_h=35.5`trestart_due=1`treason=proactive-restart.paused no longer pauses the elective restart"
+        $after = $script:R1.Replace('24.3', '24.4')
+        # Cycle 1: an ordinary record, then the seat pauses. Read, post.
+        Add-Records $J @($script:R1, $start)
+        $out = @(Invoke-Relay $J $WM -ExitCode ([ref]$exit))
+        $out.Count | Should -Be 2
+        $out[0] | Should -Be ("INFO`t" + $script:R1)
+        $out[1] | Should -Be ("WARN`t" + $start)
+        $exit | Should -Be 0
+        $wm1 = Get-Watermark $WM
+        $wm1 | Should -Be (Get-Length $J)
+        # Cycle 2: the pause is lifted and the restart runs - the end record
+        # comes first in the journal, as the watchdog writes it.
+        Add-Records $J @($end, $after)
+        $out = @(Invoke-Relay $J $WM -ExitCode ([ref]$exit))
+        $out.Count | Should -Be 2
+        $out[0] | Should -Be ("INFO`t" + $end)
+        $out[1] | Should -Be ("INFO`t" + $after)
+        $exit | Should -Be 0
+        (Get-Watermark $WM) | Should -Be (Get-Length $J)
+        # Nothing is relayed twice.
+        $again = @(Invoke-Relay $J $WM -NoCommit)
+        $again.Count | Should -Be 0
     }
 
     It 'a watermark that cannot be written exits 0 when nothing asked to write it' {
