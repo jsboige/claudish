@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 r"""The closure audit names an orphan from GitHub's records, never from a body.
 
-Four dated shapes, each pinned against a way a reader gets it wrong:
+Six dated shapes, each pinned against a way a reader gets it wrong:
 
   1. The body carries the keyword and GitHub never parsed it. PR #1713
      (merged 2026-12-14) opened its definition-of-done paragraph with the
@@ -27,6 +27,11 @@ Four dated shapes, each pinned against a way a reader gets it wrong:
      mergedAt of the last merge that names it toward the default branch;
      otherwise the merge is judged on its own records and the closure is
      only named.
+  6. A merge toward another branch is not a naming merge (merge review of
+     #1793, 18/12): it never moves the last merge that names the issue. A
+     `release` merge that lands AFTER a kept promise must not turn REOPENED
+     into a false ORPHAN, and a closure that comes after such a merge is
+     not the reopening of any promise.
 
 The keyword is read in both forms GitHub reads: `#N` and the issue URL
 `https://github.com/<owner>/<repo>/issues/N` (another repository's URL is
@@ -317,6 +322,52 @@ class AuditTests(unittest.TestCase):
         rows, _, _ = self.audit_with([pr], [{"number": 51}], parsed={21: [51]}, timelines={51: events})
         self.assertEqual(rows[0]["verdict"], _audit.REOPENED)
         self.assertEqual(rows[0]["why"], "closed 2026-12-15T10:00:00Z, open again")
+
+    def test_a_later_merge_off_the_default_branch_does_not_move_the_last_merge_that_names(self):
+        # Merge review of #1793 (comment IC_kwDOSabi7M8AAAAB0_qtmw): the
+        # mutant `if pr["base"] == default_branch` -> `if True` survived
+        # 46/46. A merge toward another branch names nothing toward the
+        # default one, so it must not enter `last_named`. PR #30 merged into
+        # main on 01/12 and its promise was kept (closed 05/12, opened again
+        # on purpose); PR #40 merged into `release` on 15/12 and says
+        # `Closes #60` in plain text. With the mutant, that later off-branch
+        # merge moves last_named to 15/12, the 05/12 closure stops counting,
+        # and the row reads ORPHAN -- a false orphan, exit 1.
+        main_pr = {"number": 30, "mergedAt": "2026-12-01T09:00:00Z", "baseRefName": "main",
+                   "body": "Closes #60"}
+        off_pr = {"number": 40, "mergedAt": "2026-12-15T10:00:00Z", "baseRefName": "release",
+                  "body": "Closes #60"}
+        events = [
+            {"event": "closed", "created_at": "2026-12-05T10:00:00Z"},
+            {"event": "reopened", "created_at": "2026-12-06T08:00:00Z"},
+        ]
+        rows, _, _ = self.audit_with(
+            [main_pr, off_pr], [{"number": 60}], parsed={30: [60], 40: []},
+            timelines={60: events},
+        )
+        self.assertEqual(rows[0]["verdict"], _audit.REOPENED)
+        self.assertEqual(rows[0]["why"], "closed 2026-12-05T10:00:00Z, open again")
+
+    def test_a_closure_after_an_off_branch_naming_merge_is_not_a_reopened(self):
+        # The other side of the same seam: when only an off-branch merge names
+        # the issue, a closed event AFTER it is not the reopening of a promise
+        # toward the default branch -- that merge closed nothing, so the row
+        # stays MERGED-ELSEWHERE and the closure is only named on the line.
+        off_pr = {"number": 41, "mergedAt": "2026-12-15T10:00:00Z", "baseRefName": "release",
+                  "body": "Closes #61"}
+        events = [
+            {"event": "closed", "created_at": "2026-12-20T10:00:00Z"},
+            {"event": "reopened", "created_at": "2026-12-21T08:00:00Z"},
+        ]
+        rows, _, _ = self.audit_with(
+            [off_pr], [{"number": 61}], parsed={41: []}, timelines={61: events}
+        )
+        self.assertEqual(rows[0]["verdict"], _audit.ELSEWHERE)
+        self.assertEqual(
+            rows[0]["why"],
+            "merged into release, not the default branch (main): a keyword closes nothing "
+            "there; closed earlier (2026-12-20T10:00:00Z), no merge into main names it",
+        )
 
     def test_a_closed_event_without_a_readable_instant_does_not_make_a_reopened(self):
         # An instant the audit cannot read proves nothing about the order: the
