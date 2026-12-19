@@ -20,6 +20,7 @@ import {
   readNominalQueueWaitMs,
   markNominalQueueAttempt,
   nominalQueueWaitMs,
+  readNominalOverflowMs,
 } from "./step-skip.js";
 
 const body = (error: unknown) => JSON.stringify(error);
@@ -180,6 +181,37 @@ describe("readNominalQueueWaitMs (#1651) — strict, off unless a positive integ
     expect(read("-1")).toBe(0);
     expect(read("1.5")).toBe(0);
     expect(read("5e3")).toBe(0);
+  });
+});
+
+describe("readNominalOverflowMs (#1808 b) — strict, OFF by default", () => {
+  const read = (v?: string) =>
+    readNominalOverflowMs(v === undefined ? {} : { CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS: v });
+
+  // THE DEFAULT: nothing set, compose's injected "", or an explicit 0.
+  test("unset, empty (compose's injected `\"\"`), blanks and 0 are off", () => {
+    expect(read()).toBe(0);
+    expect(read("")).toBe(0);
+    expect(read("   ")).toBe(0);
+    expect(read("0")).toBe(0);
+    expect(read("00")).toBe(0);
+  });
+
+  test("a plain integer is the bound, in ms, with surrounding blanks trimmed", () => {
+    expect(read("30000")).toBe(30_000);
+    expect(read(" 150 ")).toBe(150);
+    expect(read("1")).toBe(1);
+  });
+
+  // Mutation: replace the /^\d+$/ test by Number.parseInt ⇒ "30s" reads as
+  // 30 ms and "5e3" as 5 — red here (the readStepBusyWaitMs lesson).
+  test("a unit suffix, a sign, a decimal or an exponent is off, never a guess", () => {
+    expect(read("30s")).toBe(0);
+    expect(read("2m")).toBe(0);
+    expect(read("-1")).toBe(0);
+    expect(read("1.5")).toBe(0);
+    expect(read("5e3")).toBe(0);
+    expect(read("30 000")).toBe(0);
   });
 });
 

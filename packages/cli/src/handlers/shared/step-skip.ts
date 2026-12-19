@@ -278,6 +278,36 @@ export function nominalQueueWaitMs(c: object): number | undefined {
   return nominalQueueBudgets.get(c);
 }
 
+// ── #1808 (b) — a bounded nominal slot wait that overflows into the cascade ──
+
+/**
+ * `CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS` — how long a role NOMINAL attempt
+ * may wait for a concurrency slot before the request OVERFLOWS into the role's
+ * cascade: the #431 busy wire, answered by the nominal this time (#1651's
+ * mark carries the bound), and the #299-B one-shot walk serves the turn from
+ * the first servable NON-LAST step — never the PAYG last rung — with no
+ * failure state. Read per request.
+ *
+ * Returns 0 — OFF, the behavior exactly as before #1808 — for unset, empty
+ * (compose injects the name as `""`), anything that is not all digits, and
+ * `0`. STRICT integer parse, the `readStepBusyWaitMs` lesson:
+ * `Number.parseInt("30s")` is 30 MILLISECONDS. No clamp on purpose.
+ *
+ * Unlike #1651's bound this one belongs BELOW the walk budget
+ * (`CLAUDISH_FAILOVER_WALK_BUDGET_MS`, 300 s by default): the budget is
+ * measured from the request's entry into the cascade and gates the very walk
+ * the overflow rides, so a bound above it overflows into a 529, not a step.
+ *
+ * Setting it changes WHO serves the role — a decision for the operator (and,
+ * on this fleet, the user: #1808), never this reader's.
+ */
+export function readNominalOverflowMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = (env.CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS || "").trim();
+  if (!/^\d+$/.test(raw)) return 0;
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
 // ── Step-eligibility marker, request-scoped (#679) ────────────────────────────
 
 /**

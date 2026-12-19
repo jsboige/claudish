@@ -101,6 +101,8 @@ const SANDBOX_ENV_KEYS = [
   // operator's nominal bound must not shorten the wait a queued request takes.
   "CLAUDISH_LOCAL_QUEUE_ENABLED",
   "CLAUDISH_NOMINAL_QUEUE_WAIT_MS",
+  // #1808 (b) — same reason: the operator's overflow bound must not either.
+  "CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS",
   "CLAUDISH_CONCURRENCY_HOLD",
 ];
 const savedEnv: Record<string, string | undefined> = {};
