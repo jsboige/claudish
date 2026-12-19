@@ -130,10 +130,11 @@ export function normalizeCodexModel(modelId: string | undefined): string {
  * digest, a genuine Anthropic signature, an absent one and DeepSeek-style
  * `reasoning_content` each belong to another lane's contract.
  *
- * Shape: `summary` is empty (the lane never carries the summary — whether it
- * should is the separate decision of the issue, untouched here) and there is
- * no `id`, by the rule `buildPayload` applies to every item: the wire is
- * stateless, and an item named by a server-side identity was never stored.
+ * Shape: `summary` is empty (the lane never carries the summary back: #1819
+ * sends it to the client as a `thinking` block, and nothing here reads a
+ * non-carried one) and there is no `id`, by the rule `buildPayload` applies
+ * to every item: the wire is stateless, and an item named by a server-side
+ * identity was never stored.
  * The backend's answer to this shape is NOT measured — see the PR for what is
  * read on the hub after deployment.
  */

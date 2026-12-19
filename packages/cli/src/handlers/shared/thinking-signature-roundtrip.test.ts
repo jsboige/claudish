@@ -457,6 +457,54 @@ describe("#1208 — the round trip, through the real handler both ways", () => {
     expect(reasoningItems(second.body)).toHaveLength(1);
     expect(store.messages).toEqual(before);
   });
+
+  test("#1819 — a summary that reached the client as a `thinking` block never comes back as the assistant's answer text", async () => {
+    // Site 2 of the round trip: the backend's reasoning summary. Until #1819 the
+    // writer streamed it as ANSWER text, so the client's own history carried it
+    // back as the assistant's words and the reader sent it to the backend as the
+    // turn's visible message. Built from the wire shape, synthetic delta.
+    const SUMMARY = "summary-delta-one";
+    const first = await send([{ role: "user", content: "read a.txt" }], [
+      { type: "response.created", response: { id: "resp_s" } },
+      { type: "response.reasoning_summary_text.delta", delta: SUMMARY },
+      REASONING_DONE,
+      { type: "response.output_item.added", output_index: 1, item: { ...CALL, arguments: "" } },
+      {
+        type: "response.function_call_arguments.delta",
+        item_id: "fc_1",
+        output_index: 1,
+        delta: CALL.arguments,
+      },
+      { type: "response.output_item.done", output_index: 1, item: CALL },
+      COMPLETED,
+    ]);
+    const assistant = await collectAnthropicSseToMessage(
+      new Response(first.output, { headers: new Headers({ "content-type": "text/event-stream" }) }),
+      MODEL
+    );
+    // what the client holds: the summary as thinking (unsigned — nothing carried),
+    // the tool call, then the carried block
+    expect(assistant.content.map((b: { type: string }) => b.type)).toEqual(["thinking", "tool_use", "thinking"]);
+    expect(assistant.content[0].thinking).toBe(SUMMARY);
+    expect(assistant.content[0]).not.toHaveProperty("signature");
+    const toolUse = assistant.content.find((b) => b.type === "tool_use");
+    expect(toolUse, "turn N must end in a tool call for the loop to continue").toBeDefined();
+
+    // turn N+1: the client echoes all three blocks back
+    const second = await send(loopAfter(assistant.content, toolUse!.id), [
+      TEXT_DELTA,
+      { type: "response.completed", response: { usage: USAGE } },
+    ]);
+    const items = inputItems(second.body);
+    // the user's message, the replayed reasoning, the call, its output — and NO
+    // assistant message: the summary was never the turn's words
+    expect(items.map((i) => i.type)).toEqual(["message", "reasoning", "function_call", "function_call_output"]);
+    expect(items[0].role).toBe("user");
+    expect(JSON.stringify(second.body)).not.toContain(SUMMARY);
+    // the reasoning item still replays the blob ALONE: the summary is not sent
+    // back to the backend inside it (that replay is a separate, unmeasured decision)
+    expect(reasoningItems(second.body)).toEqual([{ type: "reasoning", summary: [], encrypted_content: BLOB }]);
+  });
 });
 
 // ─── 2. the writer ─────────────────────────────────────────────────────────

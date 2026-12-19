@@ -1797,3 +1797,262 @@ describe("#1208 — the reasoning tally reads the RAW wire, exactly once per str
     ]);
   });
 });
+
+describe("#1819 — the reasoning summary leaves as a `thinking` block, never as answer text (site 2 of #1208)", () => {
+  // Every upstream here is BUILT from the documented wire shape of the events
+  // (`event: <type>` + `data: <json>`), with synthetic deltas. Nothing is read
+  // from a capture: a resp-*.sse capture holds this parser's OUTPUT, so it
+  // cannot say what the provider sent, and capture content never enters a pin.
+  interface Frame {
+    event: string;
+    data: any;
+  }
+  const frames = (output: string): Frame[] =>
+    output
+      .split("\n\n")
+      .map((part) => part.split("\n"))
+      .filter(
+        (part) =>
+          part.length === 2 && part[0].startsWith("event: ") && part[1].startsWith("data: ")
+      )
+      .map((part) => ({
+        event: part[0].slice("event: ".length),
+        data: JSON.parse(part[1].slice("data: ".length)),
+      }));
+
+  interface BlockShape {
+    index: number;
+    type: string;
+    deltas: string[];
+    stops: number;
+  }
+  /** Every block the client was shown, in open order: type, delta types, how often it stopped. */
+  function blockShapes(output: string): BlockShape[] {
+    const blocks: BlockShape[] = [];
+    const byIndex = new Map<number, BlockShape>();
+    for (const f of frames(output)) {
+      if (f.event === "content_block_start") {
+        const block: BlockShape = {
+          index: f.data.index,
+          type: String(f.data.content_block?.type),
+          deltas: [],
+          stops: 0,
+        };
+        blocks.push(block);
+        byIndex.set(f.data.index, block);
+      } else if (f.event === "content_block_delta") {
+        byIndex.get(f.data.index)?.deltas.push(String(f.data.delta?.type));
+      } else if (f.event === "content_block_stop") {
+        const block = byIndex.get(f.data.index);
+        if (block) block.stops++;
+      }
+    }
+    return blocks;
+  }
+  const shape = (b: BlockShape) => [b.index, b.type, b.deltas, b.stops];
+  /** Position of the first frame `pick` accepts — to order two frames against each other. */
+  const frameAt = (output: string, pick: (f: Frame) => boolean): number =>
+    frames(output).findIndex(pick);
+  const stopAt = (output: string, index: number) =>
+    frameAt(output, (f) => f.event === "content_block_stop" && f.data.index === index);
+  const startAt = (output: string, index: number) =>
+    frameAt(output, (f) => f.event === "content_block_start" && f.data.index === index);
+
+  const SUMMARY_1 = "summary-delta-one";
+  const SUMMARY_2 = "summary-delta-two";
+  const ANSWER = "answer-delta";
+  const summary = (delta: string) => ({ type: "response.reasoning_summary_text.delta", delta });
+  const answer = (delta: string) => ({ type: "response.output_text.delta", delta });
+  const DONE = {
+    type: "response.completed",
+    response: { usage: { input_tokens: 7, output_tokens: 3 } },
+  };
+
+  test("summary then answer: ONE thinking block, then a SEPARATE text block — the answer never carries the summary", async () => {
+    const { output, lines } = await runStream([
+      summary(SUMMARY_1),
+      summary(SUMMARY_2),
+      answer(ANSWER),
+      DONE,
+    ]);
+    expect(blockShapes(output).map(shape)).toEqual([
+      [0, "thinking", ["thinking_delta", "thinking_delta"], 1],
+      [1, "text", ["text_delta"], 1],
+    ]);
+    // one prose block at a time: the summary's block is stopped before the answer's opens
+    expect(stopAt(output, 0)).toBeLessThan(startAt(output, 1));
+    expect(stopAt(output, 0)).toBeGreaterThanOrEqual(0);
+    expect(startAt(output, 1)).toBeGreaterThanOrEqual(0);
+    // each delta carries its own event's payload, on the delta type of its block
+    const payloads = (output: string, deltaType: string, field: string) =>
+      frames(output)
+        .filter((f) => f.data.delta?.type === deltaType)
+        .map((f) => f.data.delta[field]);
+    expect(payloads(output, "thinking_delta", "thinking")).toEqual([SUMMARY_1, SUMMARY_2]);
+    expect(payloads(output, "text_delta", "text")).toEqual([ANSWER]);
+    // #772: the client routes a frame by its event line and validates it by its
+    // JSON type — the pair agrees on every frame of this lane too.
+    for (const f of frames(output)) expect(f.data.type).toBe(f.event);
+    // the block TYPE changed; the tally did not
+    const reasoning = lines.find((l) => l.includes("] REASONING "));
+    expect(String(reasoning).trimEnd()).toMatch(/summary=2 replayed=0$/);
+  });
+
+  test("`stream: false` — the collector hands the summary and the answer back as two blocks, not one text", async () => {
+    const { output } = await runStream([
+      summary(SUMMARY_1),
+      summary(SUMMARY_2),
+      answer(ANSWER),
+      DONE,
+    ]);
+    const message = await collectAnthropicSseToMessage(
+      new Response(output, { headers: new Headers(SSE_HEADERS) }),
+      "gpt-5.6-sol"
+    );
+    expect(message.content).toEqual([
+      { type: "thinking", thinking: SUMMARY_1 + SUMMARY_2 },
+      { type: "text", text: ANSWER },
+    ]);
+  });
+
+  test("a summary arriving AFTER the answer started never fuses into the answer's block", async () => {
+    const { output } = await runStream([answer(ANSWER), summary(SUMMARY_1), DONE]);
+    expect(blockShapes(output).map(shape)).toEqual([
+      [0, "text", ["text_delta"], 1],
+      [1, "thinking", ["thinking_delta"], 1],
+    ]);
+    // one prose block at a time: the answer's block is stopped before the summary's opens
+    expect(stopAt(output, 0)).toBeGreaterThanOrEqual(0);
+    expect(stopAt(output, 0)).toBeLessThan(startAt(output, 1));
+  });
+
+  test("summary then a tool call: the summary's block is stopped before the tool_use block opens; indices stay 0,1", async () => {
+    const call = {
+      type: "function_call",
+      id: "fc_1",
+      call_id: "call_1",
+      name: "read_file",
+      arguments: '{"path":"a.txt"}',
+    };
+    const { output } = await runStream([
+      summary(SUMMARY_1),
+      { type: "response.output_item.added", output_index: 1, item: { ...call, arguments: "" } },
+      {
+        type: "response.function_call_arguments.delta",
+        item_id: "fc_1",
+        output_index: 1,
+        delta: call.arguments,
+      },
+      { type: "response.output_item.done", output_index: 1, item: call },
+      DONE,
+    ]);
+    expect(blockShapes(output).map(shape)).toEqual([
+      [0, "thinking", ["thinking_delta"], 1],
+      [1, "tool_use", ["input_json_delta"], 1],
+    ]);
+    expect(stopAt(output, 0)).toBeGreaterThanOrEqual(0);
+    expect(stopAt(output, 0)).toBeLessThan(startAt(output, 1));
+  });
+
+  test("a body that ends without a terminal event: the summary's block is stopped, once, before the terminal frames", async () => {
+    const { output, lines } = await runStream([summary(SUMMARY_1)]);
+    expect(blockShapes(output).map(shape)).toEqual([[0, "thinking", ["thinking_delta"], 1]]);
+    const all = frames(output);
+    expect(all.filter((f) => f.event === "message_stop")).toHaveLength(1);
+    const stop = all.findIndex((f) => f.event === "content_block_stop");
+    expect(stop).toBeGreaterThanOrEqual(0);
+    expect(stop).toBeLessThan(all.findIndex((f) => f.event === "message_delta"));
+    // The marker's `text=` keeps its meaning across the change of block type:
+    // prose HAD reached the client before the body ended, and it says so.
+    const eof = lines.find((l) => l.includes("EOF-WITHOUT-COMPLETION"));
+    expect(String(eof)).toMatch(/text=true tools=false/);
+  });
+
+  test("an API error after a summary: the block is stopped once, then the labeled error follows as its own text block", async () => {
+    const { output } = await runStream([
+      summary(SUMMARY_1),
+      { type: "error", error: { code: "invalid_request_error", message: "nope" } },
+    ]);
+    expect(blockShapes(output).map(shape)).toEqual([
+      [0, "thinking", ["thinking_delta"], 1],
+      [1, "text", ["text_delta"], 1],
+    ]);
+    expect(output).toContain("[API Error: invalid_request_error nope]");
+  });
+
+  const resp = (events: Array<Record<string, unknown>>) =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(sseChunks(events)));
+          controller.close();
+        },
+      }),
+      { headers: new Headers(SSE_HEADERS) }
+    );
+  /** One request whose upstream is `first`; a retry, if any, is answered by `answer("recovered")`. */
+  async function runWithRetry(first: Array<Record<string, unknown>>): Promise<{
+    calls: number;
+    lines: string[];
+    output: string;
+  }> {
+    const counter = { calls: 0 };
+    let output = "";
+    const lines = await captureStdout(() => {
+      const result = createResponsesStreamHandler(mockContext(), resp(first), {
+        modelName: "gpt-5.6-sol",
+        retryUpstream: async () => {
+          counter.calls++;
+          return resp([answer("recovered"), DONE]);
+        },
+        retryBackoffMs: [1],
+      }) as Response;
+      return result.body!.pipeTo(
+        new WritableStream({
+          write(chunk: Uint8Array) {
+            output += new TextDecoder().decode(chunk, { stream: true });
+          },
+        })
+      );
+    });
+    return { calls: counter.calls, lines, output };
+  }
+
+  test("a retryable error after a summary is NOT retried — the summary is client-visible; the turn ends labeled, every block stopped", async () => {
+    const death = { type: "error", error: { code: "server_error", message: "boom" } };
+    // Control, so the zero below is a measured zero: the SAME death with no
+    // summary before it is still retried transparently (the #1208 never-hang line).
+    const control = await runWithRetry([death]);
+    expect(control.calls).toBe(1);
+    expect(control.lines.filter((l) => l.includes("transparent retry"))).toHaveLength(1);
+
+    const afterSummary = await runWithRetry([summary(SUMMARY_1), death]);
+    expect(afterSummary.calls).toBe(0);
+    expect(afterSummary.lines.filter((l) => l.includes("transparent retry"))).toHaveLength(0);
+    expect(blockShapes(afterSummary.output).map(shape)).toEqual([
+      [0, "thinking", ["thinking_delta"], 1],
+      [1, "text", ["text_delta"], 1],
+    ]);
+    expect(afterSummary.output).toContain("[API Error: server_error boom]");
+    expect(frames(afterSummary.output).filter((f) => f.event === "message_stop")).toHaveLength(1);
+  });
+
+  test("a policy refusal after a summary is logged `surface`, not `retry` — the marker says what the stream did", async () => {
+    const refusal = {
+      type: "error",
+      error: { code: "invalid_prompt", message: "The prompt was flagged by our safety systems." },
+    };
+    const refusals = (lines: string[]) => lines.filter((l) => l.includes("[PolicyRefusal]"));
+    // control: with nothing client-visible, the refusal is retried and said so
+    const control = await runWithRetry([refusal]);
+    expect(control.calls).toBe(1);
+    expect(refusals(control.lines)).toHaveLength(1);
+    expect(refusals(control.lines)[0]).toContain("action=retry");
+
+    const afterSummary = await runWithRetry([summary(SUMMARY_1), refusal]);
+    expect(afterSummary.calls).toBe(0);
+    expect(refusals(afterSummary.lines)).toHaveLength(1);
+    expect(refusals(afterSummary.lines)[0]).toContain("action=surface");
+    expect(refusals(afterSummary.lines)[0]).toContain("lane=responses");
+  });
+});
