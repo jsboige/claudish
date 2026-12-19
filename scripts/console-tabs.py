@@ -44,7 +44,11 @@ Two writers feed it, and they are deliberately different:
 
 `series` is the only place interpretation happens: it applies the declared
 `FIELD_PATTERNS` to `lines`, and reports the consoles it could not read rather than
-filling them with a default.
+filling them with a default. It also prints, per provider, the AGE of its newest row and
+names the providers silent for more than 48 h (`STALE_AFTER`): a console nobody reads is
+a blind spot, not a quiet console — one seat's reader was dead for twelve days and no
+table said so. That age is read on the whole ledger: `--days` narrows the table, never
+the staleness. Text output only — `--json` returns the rows unchanged.
 
 Every READER entry carries a `provenance` string, because the tab set MOVES: the user
 opens and closes consoles, and a catalogue that presents an unobserved URL as
@@ -63,7 +67,7 @@ import os
 import re
 import socket
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 READINGS = Path.home() / ".claudish" / "console-readings.jsonl"
@@ -407,6 +411,58 @@ def resolve_ledger(explicit: str | None) -> Path:
     return READINGS
 
 
+_TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+# A console nobody has read for two days is a blind spot, not a quiet console. On one
+# seat the reader died on a Sunday evening and nothing said so for twelve days: `series`
+# only ever printed the rows it HAD.
+STALE_AFTER = timedelta(hours=48)
+
+
+def _parse_ts(stamp):
+    """The instant a row's `ts` names, or None when it is absent or unreadable."""
+    try:
+        return datetime.strptime(stamp, _TS_FORMAT).replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def is_stale(age):
+    """Past the limit, strictly: a row exactly 48 h old is not "more than 48 h" old."""
+    return age is not None and age > STALE_AFTER
+
+
+def _format_age(age):
+    """Days and hours, hours and minutes, or minutes — never a figure without its unit."""
+    if age.total_seconds() < 0:
+        return f"(à venir : {_format_age(-age)})"
+    hours, minutes = age.seconds // 3600, (age.seconds % 3600) // 60
+    if age.days:
+        return f"{age.days} j {hours} h"
+    if hours:
+        return f"{hours} h {minutes:02d}"
+    return f"{minutes} min"
+
+
+def last_line_ages(rows, now):
+    """Per provider, the age of its NEWEST dated row — None when no row of its dates.
+
+    The newest observation, not the last line of the file: a backfill (`log
+    --observed-at`) appends an OLD instant after newer ones, and that must not make a
+    live console look silent. A provider whose rows carry no readable date gets None:
+    an age nobody can compute is reported, never skipped.
+    """
+    newest: dict = {}
+    for r in rows:
+        provider = r.get("provider", "?")
+        t = _parse_ts(r.get("ts"))
+        if t is None:
+            newest.setdefault(provider, None)
+        elif newest.get(provider) is None or t > newest[provider]:
+            newest[provider] = t
+    return {provider: None if t is None else now - t for provider, t in newest.items()}
+
+
 def cmd_series(args) -> int:
     """Consolidate the ledger into one table over time."""
     ledger = resolve_ledger(getattr(args, "ledger", None))
@@ -425,12 +481,13 @@ def cmd_series(args) -> int:
             print(f"ligne illisible ignorée : {line[:80]}", file=sys.stderr)
     if args.provider:
         rows = [r for r in rows if r.get("provider") == args.provider]
+    unwindowed = rows        # the ages are read here, before --days narrows the table
     if args.days:
         cutoff = datetime.now(timezone.utc).timestamp() - args.days * 86400
         kept = []
         for r in rows:
             try:
-                t = datetime.strptime(r["ts"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                t = datetime.strptime(r["ts"], _TS_FORMAT).replace(tzinfo=timezone.utc)
             except (KeyError, ValueError):
                 kept.append(r)      # an unparseable stamp is kept and shown, not dropped
                 continue
@@ -469,6 +526,27 @@ def cmd_series(args) -> int:
               + ", ".join(f"{k} ×{v}" for k, v in sorted(unresolved.items())))
         print("  → ces lignes sont dans le fichier ; c'est l'extracteur qui ne les lit pas, "
               "pas la console qui n'a rien dit.")
+
+    # The age of each provider's last line, oldest first, and the stale ones named on
+    # the last line: a reader of the tail sees what is no longer being read.
+    ages = last_line_ages(unwindowed, datetime.now(timezone.utc))
+    if ages:
+        limit_h = STALE_AFTER.total_seconds() // 3600
+        w = max(len(p) for p in ages)
+        print("\nÂge de la dernière ligne, par fournisseur — lu sur tout le registre, "
+              "sans la fenêtre --days :")
+        for provider, age in sorted(
+                ages.items(), key=lambda kv: (kv[1] is not None, -(kv[1] or timedelta(0)))):
+            if age is None:
+                shown, mark = "?", "  sans date lisible"
+            elif is_stale(age):
+                shown, mark = _format_age(age), f"  PÉRIMÉ (> {limit_h:.0f} h)"
+            else:
+                shown, mark = _format_age(age), ""
+            print(f"  {provider:{w}}  {shown:>12}{mark}")
+        stale = [p for p, a in ages.items() if is_stale(a)]
+        print(f"PÉRIMÉS (> {limit_h:.0f} h sans ligne) : "
+              + (", ".join(stale) if stale else "aucun"))
     return 0
 
 
@@ -491,6 +569,8 @@ def main(argv=None) -> int:
     sr.add_argument("--days", type=int, help="ne garde que les N derniers jours")
     sr.add_argument("--json", action="store_true")
     sr.add_argument("--ledger", help="lire ce fichier (par défaut : registre local, sinon copie partagée)")
+    # The age block and its PÉRIMÉS line are printed after the table whatever the
+    # window: they are computed on the whole ledger, `--days` narrows the table only.
     pb = sub.add_parser("publish", help="copie le registre vers le Drive partagé (atomique, jamais raccourci)")
     pb.add_argument("--to", help=f"destination (défaut : {SHARED_LEDGER or '(non configurée)'})")
     a = p.parse_args(argv)
@@ -506,4 +586,10 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    # A seat that redirects the output to a file writes the console's code page (cp1252 on a
+    # French Windows seat). There, one character the code page cannot carry — an arrow in the
+    # NON INTERPRÉTÉ note — killed `series` before its last lines: the age block and the
+    # PÉRIMÉS names, the ones a reader of the tail comes for. Replaced, never fatal.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
     raise SystemExit(main())
