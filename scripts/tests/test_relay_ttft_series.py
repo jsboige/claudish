@@ -9,7 +9,7 @@ THE TRAPS EACH PIN HOLDS (the wrong-but-plausible row it produces):
   T1 the per-hour median by hand: a slow hour and a fast hour, every field.
   T2 an hour with no line of the table model is named, never skipped and never
      a zero. Between two bounds every bucket is listed; without them a bucket
-     that carries no `[ttft]` line at all is not listed (the output says why), one
+     that carries no timed `[ttft]` line is not listed (the output says why), one
      that carries another model's line is still named empty.
   T3 the window: --since is inclusive, --until exclusive, read on the line's own
      timestamp.
@@ -17,7 +17,8 @@ THE TRAPS EACH PIN HOLDS (the wrong-but-plausible row it produces):
      series): 1, 2, 9, 40 s reads 9 s, `mid`.
   T5 an AUTONOMOUS episode is another server: the local concrete is never the
      requested id; every line stamped inside an episode (the local concrete's
-     included) is dropped only with --episodes, and counted.
+     included, a ` sync` line included) is dropped only with --episodes, and
+     counted.
   T6 the WORD is not the line: a captured body that QUOTES a `[ttft]` line
      counts nothing; an undated line counts nothing and is counted.
   T7 every model of --models is summarised; only --table-model is tabled.
@@ -26,6 +27,15 @@ THE TRAPS EACH PIN HOLDS (the wrong-but-plausible row it produces):
   T9 the output is ASCII whatever the corpus carries.
   T10 the `docker logs -t` form (stamp, spaces) and a TSV form (stamp, tab)
      give the same table.
+  T11 a --bucket that does not cut the hour (45, 120) loses no line: the rows
+     and the lines are cut by ONE rule, from each day's midnight, and the
+     table's n adds up to the summary's.
+  T12 a `[ttft] ... sync` line is NOT a header wait: labelled `relay` it is a
+     buffered forward whose `headers=` holds the generation; labelled by a
+     parser it is a local serving. Both are counted apart (the header line
+     accounts every kept line) and named on their row.
+  T13 a line without a latency (`headers=-1ms`) is counted, never read as a
+     wait; a line that is flagged AND without a latency is one line, one class.
 """
 from __future__ import annotations
 
@@ -35,8 +45,10 @@ import io
 import json
 import os
 import pathlib
+import re
 import sys
 import tempfile
+from datetime import datetime
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "relay-ttft-series.py"
@@ -77,6 +89,14 @@ def ttft(model, req, headers_ms):
     return f"[ttft] anthropic model={model} reqN={req} headers={headers_ms}ms firstEvent=0ms total={headers_ms}ms"
 
 
+def sync_ttft(label, model, req, headers_ms, first_event_ms):
+    """A `[ttft]` line flagged ` sync` (#1566), the shape ttftMarkerLine writes:
+    the label, the flag LAST on the line, total=-1 when the latency is unknown."""
+    total = headers_ms + first_event_ms if headers_ms >= 0 else -1
+    return (f"[ttft] {label} model={model} reqN={req} headers={headers_ms}ms "
+            f"firstEvent={first_event_ms}ms total={total}ms sync")
+
+
 EPISODE_START = "2026-11-26T13:05:00.000Z"
 EPISODE_END = "2026-11-26T13:30:00.000Z"
 QUOTED = '   [system] [{"type":"text","text":"' + ttft(SONNET, 99, 999) + '"}]'
@@ -105,10 +125,12 @@ def corpus():
         # hour 12Z: another model, and a relayed 5xx (no [ttft] line at all) -> EMPTY for the table
         ("2026-11-26T12:00:10.000Z", ttft(HAIKU, 12, 700)),
         ("2026-11-26T12:00:20.000Z", RELAYED_5XX),
-        # hour 13Z: an episode 13:05 -> 13:30; the local concrete, a line stamped inside, one after
+        # hour 13Z: an episode 13:05 -> 13:30; the local concrete, a LOCAL sync serving, a line
+        # stamped inside, one after
         ("2026-11-26T13:05:00.000Z", "[Relay] upstream http://hub.example:3000 DOWN after 3 failure(s) (heartbeat) \u2192 AUTONOMOUS"),
         ("2026-11-26T13:05:00.500Z", "[ttft] openai model=glm-5.2 reqN=13 headers=2400ms firstEvent=0ms total=2400ms"),
         ("2026-11-26T13:10:00.000Z", ttft(SONNET, 14, 9000)),
+        ("2026-11-26T13:20:00.000Z", sync_ttft("openai", "MiniMax-M3.1-Flash", 29, 5000, 10)),
         ("2026-11-26T13:40:00.000Z", ttft(SONNET, 15, 40000)),
         # hour 14Z: 40, 1, 9, 2 s -> upper median 9 s (mid), p90 40 s, 2 of 4 at >= 6 s
         ("2026-11-26T14:00:00.000Z", ttft(SONNET, 16, 40000)),
@@ -122,6 +144,17 @@ def corpus():
         ("2026-11-26T15:00:00.000Z", ttft(SONNET, 20, 100000)),
         # hour 16Z carries no [ttft] line at all: a bucket the boundless table does not list
         ("2026-11-26T17:00:00.000Z", ttft(SONNET, 21, 1000)),
+        # hours 18Z-20Z, read by their own window (T12, T13): one real forward at 1 s, a
+        # buffered forward `relay ... sync` whose headers= holds a 240 s generation, a
+        # local serving after the header deadline `openai ... sync`, two more forwards,
+        # a line without a latency, and one that is flagged AND without a latency
+        ("2026-11-26T18:10:00.000Z", ttft(SONNET, 22, 1000)),
+        ("2026-11-26T18:20:00.000Z", sync_ttft("relay", SONNET, 23, 240000, 300000)),
+        ("2026-11-26T18:30:00.000Z", sync_ttft("openai", "glm-5.2", 24, 90000, 2000)),
+        ("2026-11-26T19:10:00.000Z", ttft(SONNET, 25, 2000)),
+        ("2026-11-26T19:50:00.000Z", ttft(SONNET, 26, 3000)),
+        ("2026-11-26T20:20:00.000Z", ttft(SONNET, 27, -1)),
+        ("2026-11-26T20:40:00.000Z", sync_ttft("anthropic", "MiniMax-M3.1-Flash", 28, -1, 10)),
     ]
 
 
@@ -135,6 +168,7 @@ def tsv_form():
 
 EPISODES = [(EPISODE_START, EPISODE_END)]
 SINCE, UNTIL = "2026-11-26T10:00:00", "2026-11-26T15:00:00"
+LATE_SINCE, LATE_UNTIL = "2026-11-26T18:00:00", "2026-11-26T21:00:00"
 MODELS = [SONNET, HAIKU]
 
 
@@ -148,13 +182,25 @@ def rows(text):
     return found
 
 
+def n_of(stat_text):
+    """The n of a stat text (0 on an empty bucket)."""
+    m = re.search(r"n=\s*(\d+)", stat_text)
+    return int(m.group(1)) if m else 0
+
+
+def accounted(counts):
+    """kept = header waits + sync + without latency + other model."""
+    return counts["kept"] == (counts["waits"] + counts["sync_relay"] + counts["sync_local"]
+                              + counts["no_latency"] + counts["other_model"])
+
+
 def main():
     lines = docker_form()
 
     # T1, T2, T3, T5, T6, T7 -- the reading itself
-    values, buckets, counts, first, last = mod.read(lines, MODELS, SINCE, UNTIL, EPISODES)
+    values, buckets, aside, counts, first, last = mod.read(lines, MODELS, SINCE, UNTIL, EPISODES)
     check("T1 first/last stamp of the dump are read on the first and last DATED line",
-          (first, last) == ("2026-11-26T09:59:59", "2026-11-26T17:00:00"), f"{first} {last}")
+          (first, last) == ("2026-11-26T09:59:59", "2026-11-26T20:40:00"), f"{first} {last}")
     check("T1 hour 10Z by hand: n=5 med=45.0s p90=300.0s max=300.0s ge6=3/5",
           mod.stat([w for _, w in buckets["2026-11-26T10:00"]])
           == "n=    5 med=   45.0s p90=  300.0s max=  300.0s ge6s=3/5 (60.0%)",
@@ -179,22 +225,63 @@ def main():
           and mod.regime([w for _, w in buckets["2026-11-26T14:00"]]) == "mid",
           mod.stat([w for _, w in buckets["2026-11-26T14:00"]]))
     check("T5 with --episodes the line stamped inside the episode is dropped and counted",
-          counts["dropped"] == 2 and values[SONNET] == [1000, 3000, 45000, 62000, 300000,
-                                                        5000, 1000, 3000, 2500, 2000, 40000,
-                                                        40000, 1000, 9000, 2000],
-          f"dropped={counts['dropped']} n_sonnet={len(values[SONNET])}")
+          counts["dropped"] == 3 and counts["sync_relay"] == 0 and counts["sync_local"] == 0
+          and values[SONNET] == [1000, 3000, 45000, 62000, 300000,
+                                 5000, 1000, 3000, 2500, 2000, 40000,
+                                 40000, 1000, 9000, 2000],
+          f"dropped={counts['dropped']} n_sonnet={len(values[SONNET])} sync={counts['sync_local']}")
     no_ep = mod.read(lines, MODELS, SINCE, UNTIL, [])
     check("T5 without --episodes the same line is kept (the two readings differ by exactly it)",
           no_ep[0][SONNET] == values[SONNET][:10] + [9000] + values[SONNET][10:]
-          and no_ep[2]["dropped"] == 0, f"n={len(no_ep[0][SONNET])}")
+          and no_ep[3]["dropped"] == 0 and no_ep[3]["sync_local"] == 1 and no_ep[3]["other_model"] == 1,
+          f"n={len(no_ep[0][SONNET])} counts={no_ep[3]}")
     check("T5 the local concrete `glm-5.2` is never a requested id: not in the values",
           "glm-5.2" not in values and values[HAIKU] == [700], str(values[HAIKU]))
     check("T6 the quoted [ttft] line and the undated one count nothing, the undated one is counted",
           999 not in values[SONNET] and 888 not in values[SONNET] and counts["undated"] == 1
           and counts["kept"] == 16, f"undated={counts['undated']} kept={counts['kept']}")
     check("T6 every line of the corpus was read", counts["lines"] == len(lines), str(counts))
+    check("T12 every kept line of the window is in one class (header waits 16 = 15 sonnet + 1 haiku)",
+          accounted(counts) and counts["waits"] == 16 and aside == {}, f"{counts} {dict(aside)}")
 
-    # T2, T7, T9 -- through main(), the docker form
+    # T12, T13 -- the sync lines and the line without a latency, through read()
+    late = mod.read(lines, MODELS, LATE_SINCE, LATE_UNTIL, [])
+    l_values, l_buckets, l_aside, l_counts = late[0], late[1], late[2], late[3]
+    check("T12 through read(): the three real forwards are the waits (1, 2, 3 s), neither sync line is",
+          l_values[SONNET] == [1000, 2000, 3000] and l_values[HAIKU] == []
+          and l_buckets == {"2026-11-26T18:00": [(SONNET, 1000)],
+                            "2026-11-26T19:00": [(SONNET, 2000), (SONNET, 3000)]},
+          f"{l_values} {dict(l_buckets)}")
+    check("T12 through read(): the relay-labelled sync line and the parser-labelled ones are counted apart",
+          l_counts["sync_relay"] == 1 and l_counts["sync_local"] == 2, str(l_counts))
+    check("T13 through read(): the line without a latency is counted, never read; a flagged one is sync only",
+          l_counts["no_latency"] == 1 and accounted(l_counts) and l_counts["kept"] == 7,
+          str(l_counts))
+    check("T12/T13 through read(): each bucket names what it holds besides header waits",
+          dict(l_aside) == {"2026-11-26T18:00": {"sync": 2, "no_latency": 0},
+                            "2026-11-26T20:00": {"sync": 1, "no_latency": 1}}, str(dict(l_aside)))
+    check("T12 the hour is fast where its three lines read together would say slow",
+          mod.regime([1000, 240000, 90000]) == "slow"
+          and mod.regime([w for _, w in l_buckets["2026-11-26T18:00"]]) == "fast")
+
+    # T11 -- the cut of the buckets: one rule for the rows and for the lines
+    day100 = mod.bucket_labels(datetime(2026, 11, 26), datetime(2026, 11, 27), 100)
+    check("T11 a label is always the key of its own first minute, at 45, 100 and 120 min",
+          all(mod.bucket_key(label + ":00", w) == label
+              for w in (45, 100, 120)
+              for label in mod.bucket_labels(datetime(2026, 11, 26), datetime(2026, 11, 27), w)),
+          "labels and keys disagree")
+    check("T11 a bucket never straddles midnight, at 60 min or at a width that does not cut the day",
+          day100[0] == "2026-11-26T00:00" and day100[-1] == "2026-11-26T23:20" and len(day100) == 15
+          and mod.bucket_key("2026-11-26T23:59:59", 100) == "2026-11-26T23:20"
+          and mod.bucket_labels(datetime(2026, 11, 26, 23, 30), datetime(2026, 11, 27, 0, 30), 100)
+          == ["2026-11-26T23:20", "2026-11-27T00:00"]
+          and mod.bucket_labels(datetime(2026, 11, 26, 22, 30), datetime(2026, 11, 27, 0, 30), 60)
+          == ["2026-11-26T22:00", "2026-11-26T23:00", "2026-11-27T00:00"]
+          and len(mod.bucket_labels(datetime(2026, 11, 26), datetime(2026, 11, 27), 60)) == 24,
+          f"{day100[:2]} … {day100[-1:]}")
+
+    # T2, T7, T9, T11, T12, T13 -- through main(), the docker form
     with tempfile.TemporaryDirectory() as tmp:
         dump = os.path.join(tmp, "dump.log")
         with open(dump, "w", encoding="utf-8", newline="\n") as fh:
@@ -220,7 +307,8 @@ def main():
               f"{HAIKU:18s} n=    1 med=    0.7s" in out and "model=claude-haiku" not in out
               and "p90=    0.7s" in out, out)
         check("T6 the header line carries the dropped and undated counts and the blind spot",
-              "kept [ttft]=16 dropped inside an AUTONOMOUS episode=2 undated=1" in out
+              "kept [ttft]=16 = header waits 16 + sync 0 (relay buffered=0, local=0) "
+              "+ without latency=0 + other model=0 | dropped inside an AUTONOMOUS episode=3 undated=1" in out
               and "a relayed 4xx/5xx writes no [ttft]: not counted" in out, out)
         check("T9 the output is ASCII whatever the corpus carries", out.isascii(), out)
 
@@ -229,7 +317,8 @@ def main():
         check("T2 without the two bounds a bucket with no line at all is NOT listed, and the output says why",
               rc2 == 0 and "2026-11-26T16:00Z" not in table2
               and "2026-11-26T09:00Z" in table2 and "2026-11-26T15:00Z" in table2
-              and "2026-11-26T17:00Z" in table2
+              and "2026-11-26T17:00Z" in table2 and "2026-11-26T18:00Z" in table2
+              and "2026-11-26T20:00Z" not in table2
               and "NOT listed: give both --since and --until to name them" in out2, out2)
         check("T2 without the two bounds a bucket that carries another model's line is still named empty",
               table2.get("2026-11-26T12:00Z") == mod.EMPTY, str(table2.get("2026-11-26T12:00Z")))
@@ -240,24 +329,67 @@ def main():
         check("T7 --no-table prints the summary lines and no row",
               rc4 == 0 and rows(out4) == {} and "kept [ttft]=16" in out4, out4)
 
+        # T12, T13 through main(): the late window, by the hour
+        rc5, out5, _ = run([dump, "--since", LATE_SINCE, "--until", LATE_UNTIL])
+        late_rows = rows(out5)
+        check("T12 the sync lines are not header waits: hour 18Z reads its single real forward",
+              rc5 == 0 and late_rows.get("2026-11-26T18:00Z")
+              == "n=    1 med=    1.0s p90=    1.0s max=    1.0s ge6s=0/1 (0.0%) [not header waits: 2 sync]",
+              str(late_rows))
+        check("T12 the summary carries the three real forwards (2.0 s), not the 90 s the lines of 18Z would give",
+              f"{SONNET:18s} n=    3 med=    2.0s p90=    3.0s max=    3.0s ge6s=0/3 (0.0%)" in out5
+              and "2026-11-26 buckets= 3 slow= 0 mid= 0 fast= 2 empty= 1" in out5, out5)
+        check("T13 a line without a latency is counted, not read: its hour is named with what it holds",
+              late_rows.get("2026-11-26T20:00Z")
+              == "n=0 (no header wait read: not a zero) [its lines: 1 sync, 1 without latency]",
+              str(late_rows))
+        check("T12 the header line accounts every kept line in one class",
+              "kept [ttft]=7 = header waits 3 + sync 3 (relay buffered=1, local=2) "
+              "+ without latency=1 + other model=0 | dropped inside an AUTONOMOUS episode=0 undated=1" in out5
+              and "in brackets: the bucket's lines that are not header waits" in out5, out5)
+
+        # T11 through main(): widths that do not cut the hour
+        rc6, out6, _ = run([dump, "--since", "2026-11-26T10", "--until", "2026-11-26T13", "--bucket", "45"])
+        wide = rows(out6)
+        check("T11 --bucket 45: five rows cut from midnight, each a key of its own lines",
+              rc6 == 0 and list(wide) == ["2026-11-26T09:45Z", "2026-11-26T10:30Z", "2026-11-26T11:15Z",
+                                          "2026-11-26T12:00Z", "2026-11-26T12:45Z"], str(list(wide)))
+        check("T11 --bucket 45: the rows by hand (2, 5 and 3 lines; the two last ones empty)",
+              [wide.get(k) for k in wide] == [
+                  "n=    2 med=    3.0s p90=    3.0s max=    3.0s ge6s=0/2 (0.0%)",
+                  "n=    5 med=   45.0s p90=  300.0s max=  300.0s ge6s=3/5 (60.0%)",
+                  "n=    3 med=    2.5s p90=    3.0s max=    3.0s ge6s=0/3 (0.0%)",
+                  mod.EMPTY, mod.EMPTY], str(wide))
+        check("T11 --bucket 45: the table keeps every line of the window (10 in the rows, 10 in the summary)",
+              sum(n_of(v) for v in wide.values()) == 10
+              and f"{SONNET:18s} n=   10 med=    3.0s" in out6
+              and "2026-11-26 buckets= 5 slow= 1 mid= 0 fast= 2 empty= 2" in out6, out6)
+        rc7, out7, _ = run(base + ["--bucket", "120"])
+        two_hours = rows(out7)
+        check("T11 --bucket 120: three rows of two hours, the odd hours are not lost (10 + 1 + 4 = 15)",
+              rc7 == 0 and list(two_hours) == ["2026-11-26T10:00Z", "2026-11-26T12:00Z", "2026-11-26T14:00Z"]
+              and two_hours["2026-11-26T10:00Z"] == "n=   10 med=    3.0s p90=  300.0s max=  300.0s ge6s=3/10 (30.0%)"
+              and two_hours["2026-11-26T12:00Z"] == "n=    1 med=   40.0s p90=   40.0s max=   40.0s ge6s=1/1 (100.0%)"
+              and sum(n_of(v) for v in two_hours.values()) == 15, str(two_hours))
+
         # T10 the TSV form
         dump_tsv = os.path.join(tmp, "dump.tsv")
         with open(dump_tsv, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("\n".join(tsv_form()) + "\n")
-        rc5, out5, _ = run([dump_tsv, "--since", SINCE, "--until", UNTIL, "--episodes", eps])
-        check("T10 the TSV form gives the same table", rc5 == 0 and rows(out5) == table,
-              "\n".join(f"{k} {v}" for k, v in sorted(rows(out5).items())))
+        rc8, out8, _ = run([dump_tsv, "--since", SINCE, "--until", UNTIL, "--episodes", eps])
+        check("T10 the TSV form gives the same table", rc8 == 0 and rows(out8) == table,
+              "\n".join(f"{k} {v}" for k, v in sorted(rows(out8).items())))
 
         # T8 exit codes
         missing = os.path.join(tmp, "absent.log")
         bad_eps = os.path.join(tmp, "bad.json")
         with open(bad_eps, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("{not json")
-        rc6, _, err6 = run([missing])
-        check("T8 an unreadable dump exits 1 and names it", rc6 == 1 and "dump unreadable" in err6, err6)
-        rc7, _, err7 = run([dump, "--episodes", bad_eps])
+        rc9, _, err9 = run([missing])
+        check("T8 an unreadable dump exits 1 and names it", rc9 == 1 and "dump unreadable" in err9, err9)
+        rc10, _, err10 = run([dump, "--episodes", bad_eps])
         check("T8 an unreadable episode file exits 1 and names it",
-              rc7 == 1 and "episodes file unreadable" in err7, err7)
+              rc10 == 1 and "episodes file unreadable" in err10, err10)
         for label, argv, needle in (
             ("a table model outside --models", [dump, "--table-model", "glm-5.2"], "--table-model"),
             ("a non-positive bucket", [dump, "--bucket", "0"], "--bucket"),
