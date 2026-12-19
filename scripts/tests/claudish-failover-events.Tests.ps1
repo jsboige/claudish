@@ -6081,6 +6081,204 @@ Describe 'Get-FailoverNextSlice (the slice adapts to the read rate, #1605)' {
     }
 }
 
+Describe 'the hub ticks of 19/12 replayed through the slice governor (#1816)' {
+    # Measured on the hub (myia-po-2025), 19/12 02:24:13Z -> 05:31:04Z, and read
+    # from its state file by the coordinator at 05:35Z: the 14 tick records
+    # below, every window a window of a 1 h 45 to 2 h 28 backlog. The slice
+    # went 30 -> 15 -> 30 -> 15 -> 30 -> 15 -> 30: three 30-minute ticks died
+    # at rung 10000 of the tail ladder (the budget ran out before the
+    # tail-path slice read), and each growth back to 30 came one or two ticks
+    # after a halving.
+    #
+    # This block feeds the governor the FLAGS the records carry and pins the
+    # decisions it returns: the ping-pong is the rule working on those inputs,
+    # not a rule that misfires. It pins today's behaviour on purpose - the
+    # change that ends the ping-pong rewrites this block, red first.
+    #
+    # What no record carries, and the replay takes as given: the bound door 1
+    # was GIVEN - min(-DockerTimeoutSec, the budget left before door 1) - from
+    # which the glue derives the room to double. Every growth below was
+    # decided on a read of at most 1.0 s, which had room under any bound door
+    # 1 can be given (2 s or more), so the 60 s cap stands for it. The seconds
+    # of the other calls are in no record, and the elapsed time of a tick is
+    # no input of the governor.
+    BeforeAll {
+        # Fields as the state file carries them. ReadSec = door 1 only.
+        # ElapsedSec = the whole tick. Next / Reason = the governor's decision.
+        $script:HubTicks = @(
+            @{ At = '2026-12-19T02:24:13.151Z'; Slice = 30; Ok = $false; Saturated = $true; Exhausted = $true; ReadSec = 0.0; ElapsedSec = 198.5; Since = '2026-12-19T00:33:31.030Z'; Until = '2026-12-19T01:03:31.030Z'; Next = 30; Reason = 'unchanged-not-a-killed-read' }
+            @{ At = '2026-12-19T02:32:06.302Z'; Slice = 30; Ok = $false; Saturated = $true; Exhausted = $true; ReadSec = 0.0; ElapsedSec = 105.5; Since = '2026-12-19T00:33:31.030Z'; Until = '2026-12-19T01:03:31.030Z'; Next = 30; Reason = 'unchanged-not-a-killed-read' }
+            @{ At = '2026-12-19T02:46:13.259Z'; Slice = 30; Ok = $false; Saturated = $true; Exhausted = $true; ReadSec = 2.0; ElapsedSec = 201.5; Since = '2026-12-19T00:33:31.030Z'; Until = '2026-12-19T01:03:31.030Z'; Next = 15; Reason = 'halved-after-budget-exhausted' }
+            @{ At = '2026-12-19T03:01:05.081Z'; Slice = 15; Ok = $true; Saturated = $true; Exhausted = $true; ReadSec = 1.0; ElapsedSec = 166.6; Since = '2026-12-19T00:33:31.030Z'; Until = '2026-12-19T00:48:31.030Z'; Next = 15; Reason = 'held-budget-exhausted' }
+            @{ At = '2026-12-19T03:16:05.771Z'; Slice = 15; Ok = $true; Saturated = $true; Exhausted = $false; ReadSec = 0.5; ElapsedSec = 16.3; Since = '2026-12-19T00:48:31.030Z'; Until = '2026-12-19T01:03:31.030Z'; Next = 30; Reason = 'grown-after-clean-slice' }
+            @{ At = '2026-12-19T03:31:05.006Z'; Slice = 30; Ok = $true; Saturated = $true; Exhausted = $false; ReadSec = 0.6; ElapsedSec = 39.9; Since = '2026-12-19T01:03:31.030Z'; Until = '2026-12-19T01:33:31.030Z'; Next = 30; Reason = 'held-at-default' }
+            @{ At = '2026-12-19T03:46:04.532Z'; Slice = 30; Ok = $true; Saturated = $true; Exhausted = $false; ReadSec = 0.5; ElapsedSec = 31.0; Since = '2026-12-19T01:33:31.030Z'; Until = '2026-12-19T02:03:31.030Z'; Next = 30; Reason = 'held-at-default' }
+            @{ At = '2026-12-19T04:01:04.707Z'; Slice = 30; Ok = $false; Saturated = $true; Exhausted = $true; ReadSec = 52.8; ElapsedSec = 124.6; Since = '2026-12-19T02:03:31.030Z'; Until = '2026-12-19T02:33:31.030Z'; Next = 15; Reason = 'halved-after-budget-exhausted' }
+            @{ At = '2026-12-19T04:16:04.552Z'; Slice = 15; Ok = $true; Saturated = $true; Exhausted = $false; ReadSec = 0.4; ElapsedSec = 9.9; Since = '2026-12-19T02:03:31.030Z'; Until = '2026-12-19T02:18:31.030Z'; Next = 30; Reason = 'grown-after-clean-slice' }
+            @{ At = '2026-12-19T04:31:04.467Z'; Slice = 30; Ok = $true; Saturated = $true; Exhausted = $false; ReadSec = 0.8; ElapsedSec = 48.0; Since = '2026-12-19T02:18:31.030Z'; Until = '2026-12-19T02:48:31.030Z'; Next = 30; Reason = 'held-at-default' }
+            @{ At = '2026-12-19T04:46:04.678Z'; Slice = 30; Ok = $false; Saturated = $true; Exhausted = $true; ReadSec = 1.9; ElapsedSec = 140.6; Since = '2026-12-19T02:48:31.030Z'; Until = '2026-12-19T03:18:31.030Z'; Next = 15; Reason = 'halved-after-budget-exhausted' }
+            @{ At = '2026-12-19T05:01:05.802Z'; Slice = 15; Ok = $true; Saturated = $true; Exhausted = $true; ReadSec = 0.9; ElapsedSec = 98.8; Since = '2026-12-19T02:48:31.030Z'; Until = '2026-12-19T03:03:31.030Z'; Next = 15; Reason = 'held-budget-exhausted' }
+            @{ At = '2026-12-19T05:16:04.817Z'; Slice = 15; Ok = $true; Saturated = $true; Exhausted = $false; ReadSec = 1.0; ElapsedSec = 96.1; Since = '2026-12-19T03:03:31.030Z'; Until = '2026-12-19T03:18:31.030Z'; Next = 30; Reason = 'grown-after-clean-slice' }
+            @{ At = '2026-12-19T05:31:04.991Z'; Slice = 30; Ok = $true; Saturated = $true; Exhausted = $true; ReadSec = 1.3; ElapsedSec = 121.7; Since = '2026-12-19T03:18:31.030Z'; Until = '2026-12-19T03:48:31.030Z'; Next = 30; Reason = 'held-budget-exhausted' }
+        )
+
+        # ONE recorded tick through the governor, the way the glue calls it
+        # (failover-events-collect.ps1, THE NEXT TICK'S SLICE): -Measured is
+        # the tick's own Ok (it closed its window), -BudgetExhausted is the
+        # tick's flag, and -BudgetExhaustedAfterRead is the glue's own
+        # expression, `$res.Ok -and $budgetExhausted`: the door-1 read
+        # COMPLETED (ReadSec above 0: the two ticks that died before door 1
+        # read nothing, so they shrink nothing) and a call was then skipped.
+        function Invoke-HubTickGovernor {
+            param($Tick, [int]$CurrentSlice = -1, [int]$RoomToDouble = -1, [int]$BudgetExhausted = -1)
+            if ($CurrentSlice -lt 0) { $CurrentSlice = [int]$Tick.Slice }
+            # the glue: 2 x the door-1 read against the bound door 1 was given
+            if ($RoomToDouble -lt 0) { $RoomToDouble = [int]((2 * $Tick.ReadSec) -le 60) }
+            if ($BudgetExhausted -lt 0) { $BudgetExhausted = [int]$Tick.Exhausted }
+            $afterRead = (([double]$Tick.ReadSec -gt 0) -and $BudgetExhausted)
+            Get-FailoverNextSlice -CurrentSlice $CurrentSlice -DefaultSlice 30 -MinSlice 5 -LogsKilled $false -Measured $Tick.Ok -SliceSaturated $Tick.Saturated -RoomToDouble ([bool]$RoomToDouble) -BudgetExhausted ([bool]$BudgetExhausted) -BudgetExhaustedAfterRead $afterRead -EffectiveMinutes (Get-FailoverWindowMinutes -SinceUtc $Tick.Since -UntilUtc $Tick.Until)
+        }
+
+        # The chain: the slice each tick ENTERS with is the decision of the tick
+        # before it, from the first tick's own slice. The recorded Next is
+        # never fed back - a replay that reads its answers off the record
+        # would replay nothing.
+        $script:HubChain = @()
+        $given = [int]$script:HubTicks[0].Slice
+        foreach ($t in $script:HubTicks) {
+            $r = Invoke-HubTickGovernor -Tick $t -CurrentSlice $given
+            $script:HubChain += [PSCustomObject]@{
+                At = $t.At
+                Given = $given
+                RecordedSlice = [int]$t.Slice
+                Slice = [int]$r.SliceMinutes
+                Reason = [string]$r.Reason
+                RecordedNext = [int]$t.Next
+                RecordedReason = [string]$t.Reason
+            }
+            $given = [int]$r.SliceMinutes
+        }
+    }
+
+    It 'replays the 14 recorded decisions: fed the flags of each record and the slice the decision before it returned, the governor returns the slice and the reason the hub recorded, 14 times out of 14' {
+        $script:HubTicks.Count | Should -Be 14
+        $wrong = @()
+        foreach ($d in $script:HubChain) {
+            if ($d.Given -ne $d.RecordedSlice) { $wrong += ('{0}: enters at {1} min, recorded {2}' -f $d.At, $d.Given, $d.RecordedSlice) }
+            if ($d.Slice -ne $d.RecordedNext) { $wrong += ('{0}: decides {1} min, recorded {2}' -f $d.At, $d.Slice, $d.RecordedNext) }
+            if ($d.Reason -ne $d.RecordedReason) { $wrong += ('{0}: decides {1}, recorded {2}' -f $d.At, $d.Reason, $d.RecordedReason) }
+        }
+        $wrong.Count | Should -Be 0 -Because ($wrong -join ' | ')
+    }
+
+    It 'is a ping-pong: 30,30,15,15,30,30,30,15,30,30,15,15,30,30 - three halvings, three growths, every growth one or two ticks after a halving, and no decision ever holds for want of room' {
+        ($script:HubChain.Slice -join ',') | Should -Be '30,30,15,15,30,30,30,15,30,30,15,15,30,30'
+        ($script:HubChain.Reason -join ',') | Should -Be 'unchanged-not-a-killed-read,unchanged-not-a-killed-read,halved-after-budget-exhausted,held-budget-exhausted,grown-after-clean-slice,held-at-default,held-at-default,halved-after-budget-exhausted,grown-after-clean-slice,held-at-default,halved-after-budget-exhausted,held-budget-exhausted,grown-after-clean-slice,held-budget-exhausted'
+        $halvings = @(for ($i = 0; $i -lt $script:HubChain.Count; $i++) { if ($script:HubChain[$i].Reason -eq 'halved-after-budget-exhausted') { $i } })
+        $growths = @(for ($i = 0; $i -lt $script:HubChain.Count; $i++) { if ($script:HubChain[$i].Reason -eq 'grown-after-clean-slice') { $i } })
+        ($halvings -join ',') | Should -Be '2,7,10'
+        ($growths -join ',') | Should -Be '4,8,12'
+        # the tick before each growth is the halving itself or the one right after it
+        foreach ($g in $growths) {
+            $script:HubChain[$g - 1].Reason | Should -BeIn @('halved-after-budget-exhausted', 'held-budget-exhausted')
+        }
+        # the hold the rule has for a slow slice is never reached on this trace
+        (@($script:HubChain | Where-Object { $_.Reason -eq 'held-no-room-to-double' }).Count) | Should -Be 0
+    }
+
+    It 'counted on the records: five ticks closed nothing, all five of 30 minutes - two ran out of budget BEFORE door 1, three AFTER it (door 1 took 2.0 s, 52.8 s and 1.9 s) - and every 15-minute tick closed its window' {
+        $dead = @($script:HubTicks | Where-Object { -not $_.Ok })
+        $dead.Count | Should -Be 5
+        # invariant on purpose: the seat is fr-FR, where -f writes a decimal comma
+        $inv = [System.Globalization.CultureInfo]::InvariantCulture
+        ([string]::Join(',', @($dead | ForEach-Object { [string]::Format($inv, '{0:0.0}', $_.ReadSec) }))) | Should -Be '0.0,0.0,2.0,52.8,1.9'
+        ([string]::Join(',', @($dead | ForEach-Object { '{0}' -f $_.Slice }))) | Should -Be '30,30,30,30,30'
+        $thirty = @($script:HubTicks | Where-Object { $_.Slice -eq 30 })
+        $thirty.Count | Should -Be 9
+        (@($thirty | Where-Object { $_.Ok }).Count) | Should -Be 4
+        $fifteen = @($script:HubTicks | Where-Object { $_.Slice -eq 15 })
+        $fifteen.Count | Should -Be 5
+        (@($fifteen | Where-Object { $_.Ok }).Count) | Should -Be 5
+    }
+
+    It 'why 15 does not stay: the 05:16:04 tick closed 15 minutes with a 1.0 s door-1 read and no call skipped, so it grew - though it spent 96.1 of its 100 s; the hold of #1796 needs the flag of a skipped call, and no input of the governor carries the length of the tick' {
+        $t = @($script:HubTicks | Where-Object { $_.At -eq '2026-12-19T05:16:04.817Z' })[0]
+        $t.Slice | Should -Be 15
+        $t.ElapsedSec | Should -Be 96.1
+        $t.Exhausted | Should -Be $false
+        $t.ReadSec | Should -Be 1.0
+        $r = Invoke-HubTickGovernor -Tick $t
+        $r.SliceMinutes | Should -Be 30
+        $r.Reason | Should -Be 'grown-after-clean-slice'
+
+        # the same tick, flagged as 05:01:05 was (a call skipped for budget): #1796 holds it
+        $r = Invoke-HubTickGovernor -Tick $t -BudgetExhausted 1
+        $r.SliceMinutes | Should -Be 15
+        $r.Reason | Should -Be 'held-budget-exhausted'
+
+        # the same tick, the room judged on the tick (2 x 96.1 s does not fit 100 s): the governor holds it too
+        # - an input the glue does not give it today
+        $r = Invoke-HubTickGovernor -Tick $t -RoomToDouble 0
+        $r.SliceMinutes | Should -Be 15
+        $r.Reason | Should -Be 'held-no-room-to-double'
+    }
+
+    It 'the price, under the window rule of the collector: the 9 closed windows are the 9 recorded ones - 195.0 min of log closed in 188.9 min of clock, the lag 6 642 s before the first tick and 6 276 s after the last' {
+        $inv = [System.Globalization.CultureInfo]::InvariantCulture
+        $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+        $ticks = $script:HubTicks
+        $w = [datetime]::Parse($ticks[0].Since, $inv, $styles)
+        $w0 = $w
+        $closed = 0.0
+        $closedCount = 0
+        foreach ($t in $ticks) {
+            $until = Get-FailoverWindowUntil -SinceUtc $w.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $inv) -WindowStartUtc $t.At -SliceMinutes $t.Slice -SettleSeconds 60
+            if ($t.Ok) {
+                $until | Should -Be $t.Until
+                $u = [datetime]::Parse($until, $inv, $styles)
+                $closed += ($u - $w).TotalMinutes
+                $w = $u
+                $closedCount++
+            }
+        }
+        $closedCount | Should -Be 9
+        [Math]::Round($closed, 3) | Should -Be 195
+        $start = [datetime]::Parse($ticks[0].At, $inv, $styles)
+        $end = [datetime]::Parse($ticks[$ticks.Count - 1].At, $inv, $styles).AddSeconds([double]$ticks[$ticks.Count - 1].ElapsedSec)
+        [Math]::Round(($end - $start).TotalMinutes, 1) | Should -Be 188.9
+        [Math]::Round(($start - $w0).TotalSeconds) | Should -Be 6642
+        [Math]::Round(($end - $w).TotalSeconds) | Should -Be 6276
+    }
+
+    It 'the wiring the replay assumes, pinned in the glue: ONE decision of the room to double, taken on the door-1 read alone - and the call to the governor carries no measure of the tick (red if either is rewired)' {
+        $path = Join-Path $script:ScriptsRoot 'failover-events-collect.ps1'
+        $tokens = $null; $errs = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errs)
+        $errs.Count | Should -Be 0
+
+        # exactly two assignments to $roomToDouble: the reset, then ONE decision
+        $assigns = @($ast.FindAll({ param($x)
+                $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+                $x.Left.VariablePath.UserPath -eq 'roomToDouble'
+            }, $true))
+        $assigns.Count | Should -Be 2
+        $decisions = @($assigns | Where-Object { $_.Right.Extent.Text -ne '$false' })
+        $decisions.Count | Should -Be 1
+        $decisions[0].Right.Extent.Text | Should -Be '((2 * $logsReadSec) -le $logsBound.TimeoutSec)'
+        ($decisions[0].Extent.Text -match 'Get-CollectorElapsedSec|ElapsedSec') | Should -Be $false
+
+        # ONE call to the governor: fed that decision and the tick's budget flag, and no elapsed time
+        $calls = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Get-FailoverNextSlice' }, $true))
+        $calls.Count | Should -Be 1
+        $text = $calls[0].Extent.Text
+        foreach ($arg in @('-RoomToDouble\s+\$roomToDouble(\s|$)', '-BudgetExhausted\s+\$budgetExhausted(\s|$)', '-BudgetExhaustedAfterRead\s+\$budgetExhaustedAfterRead(\s|$)', '-SliceSaturated\s+\$sliceSaturated(\s|$)', '-Measured\s+\$measured(\s|$)')) {
+            ($text -match $arg) | Should -Be $true
+        }
+        ($text -match 'Get-CollectorElapsedSec|ElapsedSec') | Should -Be $false
+    }
+}
+
 Describe 'The two doors of a holed docker log (#1701)' {
     # The pure adjudication of the two doors, on the instants of the measured
     # cases. `docker logs` has two ways into one log. DOOR 1 is the time filter
