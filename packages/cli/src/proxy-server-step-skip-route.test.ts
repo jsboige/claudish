@@ -54,6 +54,37 @@
  *    step, which #431 leaves unbounded, is bounded by the nominal's value).
  *  - reader strictness: `step-skip.test.ts` (#1651 describe).
  *
+ * #1808 (b) — a bounded nominal slot wait that OVERFLOWS into the cascade's
+ * non-last steps (`describe` "#1808 (b)", `CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS`,
+ * off by default), one mutant per guard, each run against this file:
+ *  - o1: arm the bound on an unset / `0` knob (a default value) ⇒ O1 red
+ *    (the waiter is cut at the bound instead of serving from the nominal).
+ *  - o2: drop the non-last-servable probe (arm on the structural conditions
+ *    alone) ⇒ O3 red (a bounded 529 / a PAYG walk where today's wait is
+ *    required) and O6 red.
+ *  - o3: drop the at-expiry last-rung withhold ⇒ O4 red (the walk pays the
+ *    PAYG last rung).
+ *  - o4: drop the walk-switch term of the arming ⇒ O5 red (a bound no walk
+ *    catches: the 529 arrives earlier than today).
+ *  - o5: drop the `stepIndex === -1` term at BOTH sites (the arming and the
+ *    #1651 mark) ⇒ O7 red (a cascade step is bounded by the nominal's
+ *    overflow value: served in 150 ms with the nominal's own line).
+ *  - o6: arm the overflow value where both bounds are set (drop the min) ⇒
+ *    O8 red (150 ms armed where #1651 says 100 ms).
+ *  - o7 (review R1, CR 7869104022): key both overflow branches on the armed
+ *    flag alone — drop the `isNominalQueueExpiry` token ⇒ O9 red (a free-slot
+ *    503 logs OVERFLOW and no WALK line), O10 red (the last rung is withheld
+ *    from an upstream 503) and O11 red (the nominal 1302's busy 529 reads as
+ *    an overflow).
+ *  - o8 (review R1): weaken the token to `reason === "busy"` (529) ⇒ O11 red
+ *    — a concurrency refusal's 529 wears `busy; code=1302`; O9/O10 stay green
+ *    (a 503 conversion carries no skip header at all).
+ *  - reader strictness: `step-skip.test.ts` (#1808 describe, and
+ *    `isNominalQueueExpiry`'s own).
+ *  - Not pinned: the native-lane term of the arming — the native transport
+ *    builds no limiter, so no native request can queue today; the term
+ *    mirrors the walk's own guard (a future limiter must not reopen it).
+ *
  * Same harness contract as proxy-server-wall-surface-route.test.ts.
  */
 
@@ -116,6 +147,9 @@ const SANDBOX_ENV_KEYS = [
   "CLAUDISH_FAILOVER_WALK_BUDGET_MS",
   // #1651 — the nominal slot-wait bound: a host value would bound K9/K12.
   "CLAUDISH_NOMINAL_QUEUE_WAIT_MS",
+  // #1808 (b) — the nominal overflow bound: a host value would cut the
+  // unbounded FIFO waits K9/K12/N3/N5 pin.
+  "CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS",
   "CLAUDISH_CONTEXT_ADMISSION",
   "CLAUDISH_HEALTH_ARRIVAL_LOG",
 ];
@@ -174,6 +208,15 @@ function zai1302(message = "Rate limit reached for requests"): Response {
     status: 429,
     headers: { "content-type": "application/json" },
   });
+}
+
+/** #1808 (b) review R1 — an UPSTREAM overload, never our queue: HTTP 503
+ * `server_error`, a shape `isOverloadWalkClass` answers to on the nominal. */
+function upstreamOverloaded503(): Response {
+  return new Response(
+    JSON.stringify({ error: { type: "server_error", message: "The server is overloaded" } }),
+    { status: 503, headers: { "content-type": "application/json" } }
+  );
 }
 
 /** #679 — the control sibling: the 5-hour USAGE wall (1308) is a quota wall
@@ -1297,6 +1340,436 @@ describe("#1651 — the role nominal's slot wait is bounded, the 529 is relayed"
     expect(r2.status).toBe(200);
     expect(await responseText(r2)).toContain("ok-from-b0");
     await r1p;
+  }, 30_000);
+});
+
+describe("#1808 (b) — a bounded nominal slot wait overflows into the NON-LAST steps", () => {
+  /** Same single-slot shapes as the #1651 block above (its helpers are local
+   * to that describe, so they are restated here unchanged). The nominal is a
+   * single-slot endpoint; the sonnet cascade sits beneath it, NOT armed
+   * (attempt 0 is the nominal). */
+  const NOMINAL = "b0-ep@fake-b0";
+  const TWO_STEPS = "s0-ep@fake-s0>s1-ep@fake-s1";
+  function nominalOn(nominal: string, steps: string): void {
+    resetFailoverForTests({ CLAUDISH_FAILOVER_SONNET: steps });
+    setRoleNominalResolver((r) => (r === "sonnet" ? nominal : undefined));
+  }
+  /** Every holder of this block, released after each test even when an
+   * assert failed first: a slot left held would saturate the endpoint's
+   * limiter for the NEXT test and turn one red pin into five. */
+  let holders: Array<() => void> = [];
+  afterEach(() => {
+    for (const release of holders.splice(0)) release();
+  });
+  /** Call #0 of `tag` holds the single slot until released; later calls
+   * answer ok (a per-call holder would leave EVERY later fetch pending). */
+  function holdFirst(tag: string): () => void {
+    let resolveHeld: ((r: Response) => void) | undefined;
+    let n = 0;
+    upstreamAnswer[tag] = () =>
+      n++ === 0
+        ? new Promise<Response>((resolve) => { resolveHeld = resolve; })
+        : Promise.resolve(okSse(`ok-from-${tag}`, `fake-${tag}`));
+    const release = () => {
+      resolveHeld?.(okSse(`ok-from-${tag}`, `fake-${tag}`));
+      resolveHeld = undefined;
+    };
+    holders.push(release);
+    return release;
+  }
+  const queueLines = () => markerLog.filter((l) => l.includes("[NominalQueue]"));
+  const overflowLines = () => markerLog.filter((l) => l.includes("[Failover] OVERFLOW"));
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  /** await `p`, never past `ms` — resolves `"timeout"` instead. A pin whose
+   * bound was not armed would otherwise hang on the unbounded FIFO it asserts. */
+  async function within<T>(p: Promise<T>, ms: number): Promise<T | "timeout"> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const guard = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), ms);
+    });
+    try {
+      return await Promise.race([p, guard]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // THE DEFAULT — unset, then the explicit `0`: nothing differs from today.
+  test("O1: off (unset, then `0`) — the nominal's FIFO wait is unbounded, no 529, no overflow", async () => {
+    await spin({ sonnet: NOMINAL });
+    nominalOn(NOMINAL, TWO_STEPS);
+    delete process.env.CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS;
+    let release = holdFirst("b0");
+
+    const r1p = postMessage({ session: "o1-hold", content: "hold the slot" });
+    await sleep(400);
+    expect(calls.b0).toBe(1);
+
+    let done = false;
+    const r2p = postMessage({ session: "o1-wait" }).then((r) => {
+      done = true;
+      return r;
+    });
+    await sleep(500); // past any bound this block arms elsewhere
+    expect(done).toBe(false); // still queued: today's unbounded FIFO
+    release();
+    const r2 = await r2p;
+    expect(r2.status).toBe(200);
+    expect(await responseText(r2)).toContain("ok-from-b0");
+    await r1p;
+    expect(queueLines()).toEqual([]);
+    expect(overflowLines()).toEqual([]);
+    expect(markerLog.some((l) => l.includes("WALK"))).toBe(false);
+    expect(calls.s0 ?? 0).toBe(0);
+
+    // The explicit `0` is off too, same shape.
+    process.env.CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS = "0";
+    calls = {};
+    release = holdFirst("b0");
+    const r3p = postMessage({ session: "o1-hold-b", content: "hold the slot" });
+    await sleep(400);
+    expect(calls.b0).toBe(1);
+    done = false;
+    const r4p = postMessage({ session: "o1-wait-b" }).then((r) => {
+      done = true;
+      return r;
+    });
+    await sleep(500);
+    expect(done).toBe(false);
+    release();
+    const r4 = await r4p;
+    expect(r4.status).toBe(200);
+    expect(await responseText(r4)).toContain("ok-from-b0");
+    await r3p;
+    expect(queueLines()).toEqual([]);
+    expect(overflowLines()).toEqual([]);
+    expect(calls.s0 ?? 0).toBe(0);
+  }, 30_000);
+
+  // THE FEATURE — the bound is paid, then the turn is served by step 0.
+  test("O2: on, bound exceeded → served by step 0, one countable OVERFLOW line, no failure state", async () => {
+    await spin({ sonnet: NOMINAL });
+    nominalOn(NOMINAL, TWO_STEPS);
+    process.env.CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS = "150";
+    const release = holdFirst("b0");
+
+    const r1p = postMessage({ session: "o2-hold", content: "hold the slot" });
+    await sleep(400);
+    expect(calls.b0).toBe(1);
+
+    const t0 = Date.now();
+    const r2 = await postMessage({ session: "o2-wait" });
+    const waited = Date.now() - t0;
+    expect(r2.status).toBe(200);
+    expect(await responseText(r2)).toContain("ok-from-s0");
+    expect(waited).toBeGreaterThanOrEqual(140);
+    expect(waited).toBeLessThan(2000); // the bound, never the holder's lease
+    // The handler's line: #1651's mark carried the OVERFLOW bound.
+    expect(queueLines().length).toBe(1);
+    expect(queueLines()[0]).toContain("bound=150ms");
+    // THE PIN — the countable line of the overflow, naming the step.
+    const lines = overflowLines();
+    expect(lines.length).toBe(1);
+    expect(lines[0]).toContain("[Failover] OVERFLOW sonnet");
+    expect(lines[0]).toContain("within 150ms");
+    expect(lines[0]).toContain("→ s0-ep@fake-s0 (step 0)");
+    expect(lines[0]).toContain("no failure state (#1808)");
+    // The two populations stay apart: no upstream of ours said "overloaded".
+    expect(markerLog.some((l) => l.includes("WALK sonnet one-shot"))).toBe(false);
+    expect(markerLog.some((l) => l.includes("STEP-ADVANCE") || l.includes("WALK-MARK"))).toBe(false);
+    expect(calls.s0).toBe(1);
+    expect(calls.s1 ?? 0).toBe(0); // never the last rung
+    // No dwell pin (the reader answers null for "none"): an overflow writes
+    // none, so the very next turn of the SAME session re-probes the nominal —
+    // and is served by it once free.
+    expect(getSessionDwellPinForTests("sonnet", "o2-wait")).toBeNull();
+    release();
+    await r1p;
+    const r3 = await postMessage({ session: "o2-wait" });
+    expect(r3.status).toBe(200);
+    expect(await responseText(r3)).toContain("ok-from-b0");
+    expect(calls.b0).toBe(2);
+    expect(calls.s0).toBe(1);
+    expect(calls.s1 ?? 0).toBe(0);
+  }, 30_000);
+
+  // NEVER THE LAST RUNG — decided before the wait is paid.
+  test("O3: on, but only the LAST step is servable → the bound is not armed: the request waits as today", async () => {
+    await spin({ sonnet: NOMINAL });
+    nominalOn(NOMINAL, TWO_STEPS);
+    process.env.CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS = "150";
+    // The walk's own resolver skips a TTL-failed step: step 0 benched, only
+    // step 1 (the PAYG last rung) is servable.
+    markStepFailed("sonnet", 0, "o3: step 0 benched");
+    const release = holdFirst("b0");
+
+    const r1p = postMessage({ session: "o3-hold", content: "hold the slot" });
+    await sleep(400);
+    expect(calls.b0).toBe(1);
+
+    let done = false;
+    const r2p = postMessage({ session: "o3-wait" }).then((r) => {
+      done = true;
+      return r;
+    });
+    await sleep(500); // past the bound that was NOT armed
+    expect(done).toBe(false); // still queued on the nominal — no bounded 529
+    expect(queueLines()).toEqual([]);
+    expect(overflowLines()).toEqual([]);
+    release();
+    const r2 = await r2p;
+    expect(r2.status).toBe(200);
+    expect(await responseText(r2)).toContain("ok-from-b0");
+    await r1p;
+    expect(calls.s1 ?? 0).toBe(0); // PAYG never called
+    expect(calls.s0 ?? 0).toBe(0);
+  }, 30_000);
+
+  // NEVER THE LAST RUNG — re-decided at expiry (the race).
+  test("O4: the race — step 0 stops being servable while the request waits → withheld at expiry; the 529 is the answer, PAYG never called", async () => {
+    await spin({ sonnet: NOMINAL });
+    nominalOn(NOMINAL, TWO_STEPS);
+    process.env.CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS = "500";
+    const release = holdFirst("b0");
+
+    const r1p = postMessage({ session: "o4-hold", content: "hold the slot" });
+    await sleep(400);
+    expect(calls.b0).toBe(1);
+
+    // Armed (step 0 servable at the probe), THEN step 0 is benched mid-wait.
+    const r2p = postMessage({ session: "o4-wait" });
+    await sleep(200);
+    markStepFailed("sonnet", 0, "o4: step 0 benched while the request waited");
+    const raced = await within(r2p, 8000);
+    if (raced === "timeout") {
+      release();
+      await r1p;
+      throw new Error("O4: the request never answered — the bound was not armed (the probe ran after the mark?)");
+    }
+    const r2 = raced;
+    expect(r2.status).toBe(529);
+    // The nominal's own marked answer: a relay passes it through (#1213).
+    expect(r2.headers.get("x-claudish-upstream-error")).toBe("1");
+    expect(r2.headers.get("x-claudish-step-skip") ?? "").toContain("busy");
+    // Armed: the probe had seen step 0 servable.
+    expect(queueLines().length).toBe(1);
+    expect(queueLines()[0]).toContain("bound=500ms");
+    const lines = overflowLines();
+    expect(lines.length).toBe(1);
+    expect(lines[0]).toContain("[Failover] OVERFLOW sonnet withheld");
+    expect(lines[0]).toContain("only the last rung is servable");
+    expect(markerLog.some((l) => l.includes("WALK sonnet one-shot"))).toBe(false);
+    expect(calls.s0 ?? 0).toBe(0);
+    expect(calls.s1 ?? 0).toBe(0);
+    release();
+    await r1p;
+  }, 30_000);
+
+  // NO OVERFLOW WITHOUT A WALK TO CATCH IT.
+  test("O5: on, but the walk is switched off → not armed: the request waits as today", async () => {
+    await spin({ sonnet: NOMINAL });
+    nominalOn(NOMINAL, TWO_STEPS);
+    process.env.CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS = "150";
+    process.env.CLAUDISH_FAILOVER_OVERLOAD_WALK = "0";
+    const release = holdFirst("b0");
+
+    const r1p = postMessage({ session: "o5-hold", content: "hold the slot" });
+    await sleep(400);
+    expect(calls.b0).toBe(1);
+
+    let done = false;
+    const r2p = postMessage({ session: "o5-wait" }).then((r) => {
+      done = true;
+      return r;
+    });
+    await sleep(500);
+    expect(done).toBe(false); // a bound no walk catches would cut this short
+    expect(queueLines()).toEqual([]);
+    expect(overflowLines()).toEqual([]);
+    release();
+    const r2 = await r2p;
+    expect(r2.status).toBe(200);
+    expect(await responseText(r2)).toContain("ok-from-b0");
+    await r1p;
+  }, 30_000);
+
+  // A cascade of ONE step has no non-last rung to overflow to.
+  test("O6: on, but the cascade's only step IS the last → not armed: the request waits as today", async () => {
+    await spin({ sonnet: NOMINAL });
+    nominalOn(NOMINAL, "s1-ep@fake-s1");
+    process.env.CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS = "150";
+    const release = holdFirst("b0");
+
+    const r1p = postMessage({ session: "o6-hold", content: "hold the slot" });
+    await sleep(400);
+    expect(calls.b0).toBe(1);
+
+    let done = false;
+    const r2p = postMessage({ session: "o6-wait" }).then((r) => {
+      done = true;
+      return r;
+    });
+    await sleep(500);
+    expect(done).toBe(false);
+    expect(queueLines()).toEqual([]);
+    expect(overflowLines()).toEqual([]);
+    release();
+    const r2 = await r2p;
+    expect(r2.status).toBe(200);
+    expect(await responseText(r2)).toContain("ok-from-b0");
+    await r1p;
+    expect(calls.s1 ?? 0).toBe(0);
+  }, 30_000);
+
+  // THE BOUND IS THE NOMINAL'S ONLY — a cascade step keeps #431's own wait.
+  test("O7: a cascade STEP is never bounded by the overflow — it keeps #431's wait (2 s), not the nominal's 150 ms", async () => {
+    await spin();
+    resetCascade(cascadeEnv("b0-ep@fake-b0>s1-ep@fake-s1")); // armed, two steps
+    process.env.CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS = "150";
+    upstreamAnswer.nm = () => quotaWall402();
+    const release = holdFirst("b0");
+
+    const r1p = postMessage({ session: "o7-hold", content: "hold the slot" });
+    await sleep(400);
+    expect(calls.b0).toBe(1);
+
+    const t0 = Date.now();
+    const r2 = await postMessage({ session: "o7-wait", content: "waiter" });
+    const waited = Date.now() - t0;
+    // #431: a busy NON-LAST step skips forward after ITS bound (2 s default).
+    expect(r2.status).toBe(200);
+    expect(await responseText(r2)).toContain("ok-from-s1");
+    expect(waited).toBeGreaterThanOrEqual(1500); // #431's 2 s, never the overflow's 150 ms
+    // The step's own line, never the nominal's.
+    expect(markerLog.some((l) => l.includes("[StepBusy]"))).toBe(true);
+    expect(queueLines()).toEqual([]);
+    expect(overflowLines()).toEqual([]);
+    release();
+    await r1p;
+  }, 30_000);
+
+  // BOTH BOUNDS SET — #1651's promise survives the overflow.
+  test("O8: with #1651's bound also set, the TIGHTER of the two is armed", async () => {
+    await spin({ sonnet: NOMINAL });
+    nominalOn(NOMINAL, TWO_STEPS);
+    process.env.CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS = "150";
+    process.env.CLAUDISH_NOMINAL_QUEUE_WAIT_MS = "100";
+    const release = holdFirst("b0");
+
+    const r1p = postMessage({ session: "o8-hold", content: "hold the slot" });
+    await sleep(400);
+    expect(calls.b0).toBe(1);
+
+    const r2 = await postMessage({ session: "o8-wait" });
+    expect(r2.status).toBe(200);
+    expect(await responseText(r2)).toContain("ok-from-s0");
+    expect(queueLines().length).toBe(1);
+    expect(queueLines()[0]).toContain("bound=100ms");
+    const lines = overflowLines();
+    expect(lines.length).toBe(1);
+    expect(lines[0]).toContain("within 100ms");
+    expect(calls.s0).toBe(1);
+    expect(calls.s1 ?? 0).toBe(0);
+    release();
+    await r1p;
+  }, 30_000);
+
+  // REVIEW R1 (CR 7869104022) — THE KNOB BOUNDS OUR QUEUE, NEVER AN UPSTREAM'S
+  // OVERLOAD. Pin 1: knob armed, slot FREE, nominal upstream 503 → the
+  // ordinary #299-B walk: one `WALK sonnet one-shot` line, zero OVERFLOW
+  // lines. Pre-fix this read `OVERFLOW … gave no concurrency slot within
+  // 150ms` although no slot was ever waited for, and the WALK population lost
+  // the request.
+  test("O9 (R1): knob armed, slot free, nominal upstream 503 → the ordinary WALK one-shot, zero OVERFLOW lines", async () => {
+    await spin({ sonnet: NOMINAL });
+    nominalOn(NOMINAL, TWO_STEPS);
+    process.env.CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS = "150";
+    // The 503 opens the patient backoff (~305 s at the production spread).
+    setPatientBackoffTimingsForTests({ maxRetries: 1, baseDelayMs: 5 });
+    try {
+      upstreamAnswer.b0 = () => upstreamOverloaded503();
+      const r = await postMessage({ session: "o9" });
+      expect(r.status).toBe(200);
+      expect(await responseText(r)).toContain("ok-from-s0");
+      expect(calls.b0).toBeGreaterThanOrEqual(1); // called at once on a free slot
+      expect(queueLines()).toEqual([]); // no bounded wait ever ran
+      expect(overflowLines()).toEqual([]);
+      const walk = markerLog.filter((l) => l.includes("WALK sonnet one-shot"));
+      expect(walk.length).toBe(1);
+      expect(walk[0]).toContain("HTTP 529"); // the handler's overload conversion
+      expect(walk[0]).toContain("→ s0-ep@fake-s0 (step 0)");
+      expect(calls.s0).toBe(1);
+      expect(calls.s1 ?? 0).toBe(0); // never the last rung
+    } finally {
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
+
+  // Pin 2: knob armed, the ONLY servable rung at walk time is the last one
+  // (step 0 benched inside the nominal's upstream answer — AFTER the arming
+  // probe had seen it servable), nominal upstream 503 → the last rung serves
+  // (200), exactly as with the knob unset. Pre-fix the withheld branch fired
+  // on the armed flag alone: 529, s1 never called.
+  test("O10 (R1): knob armed, only the last rung servable at walk time, nominal upstream 503 → the last rung serves, as with the knob unset", async () => {
+    await spin({ sonnet: NOMINAL });
+    setPatientBackoffTimingsForTests({ maxRetries: 1, baseDelayMs: 5 });
+    const benchOnNominal = () => {
+      markStepFailed("sonnet", 0, "o10: step 0 benched inside the nominal's upstream answer");
+      return upstreamOverloaded503();
+    };
+    try {
+      // Control — the knob unset: the #299-B walk serves the last rung.
+      nominalOn(NOMINAL, TWO_STEPS);
+      upstreamAnswer.b0 = benchOnNominal;
+      const ctl = await postMessage({ session: "o10-control" });
+      expect(ctl.status).toBe(200);
+      expect(await responseText(ctl)).toContain("ok-from-s1");
+      expect(calls.s0 ?? 0).toBe(0);
+      expect(calls.s1).toBe(1);
+      expect(overflowLines()).toEqual([]);
+
+      // Knob armed: fresh role state (step 0 servable at the arming probe),
+      // then the nominal's own upstream answer benches it.
+      calls = {};
+      markerLog = [];
+      nominalOn(NOMINAL, TWO_STEPS);
+      process.env.CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS = "150";
+      upstreamAnswer.b0 = benchOnNominal;
+      const r = await postMessage({ session: "o10-armed" });
+      expect(r.status).toBe(200);
+      expect(await responseText(r)).toContain("ok-from-s1");
+      expect(calls.s0 ?? 0).toBe(0);
+      expect(calls.s1).toBe(1);
+      expect(overflowLines()).toEqual([]);
+      const walk = markerLog.filter((l) => l.includes("WALK sonnet one-shot"));
+      expect(walk.length).toBe(1);
+      expect(walk[0]).toContain("→ s1-ep@fake-s1 (step 1)");
+    } finally {
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
+
+  // REVIEW R1 — `reason === "busy"` ALONE IS NOT THE DISCRIMINATOR: a nominal
+  // upstream concurrency refusal converts to 529 + `busy; code=1302` — the
+  // status and the reason are shared with our queue's answer. Only the token
+  // keeps the populations apart; pre-fix this logged OVERFLOW.
+  test("O11 (R1): knob armed, nominal upstream 1302 → WALK one-shot, zero OVERFLOW lines (busy is shared)", async () => {
+    await spin({ sonnet: NOMINAL });
+    nominalOn(NOMINAL, TWO_STEPS);
+    process.env.CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS = "150";
+    upstreamAnswer.b0 = () =>
+      zai1302("Your account has reached its rate limit (concurrency/RPM). Please try again later.");
+    const r = await postMessage({ session: "o11" });
+    expect(r.status).toBe(200);
+    expect(await responseText(r)).toContain("ok-from-s0");
+    expect(queueLines()).toEqual([]); // no bounded wait ever ran
+    expect(overflowLines()).toEqual([]);
+    const walk = markerLog.filter((l) => l.includes("WALK sonnet one-shot"));
+    expect(walk.length).toBe(1);
+    expect(walk[0]).toContain("→ s0-ep@fake-s0 (step 0)");
+    expect(calls.b0).toBe(1);
+    expect(calls.s0).toBe(1);
+    expect(calls.s1 ?? 0).toBe(0);
   }, 30_000);
 });
 

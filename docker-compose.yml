@@ -371,6 +371,15 @@ services:
       # 330000) for "overloaded, retry" with no walk. Empty / 0 = unbounded
       # FIFO. Read per request, same container rule.
       - CLAUDISH_NOMINAL_QUEUE_WAIT_MS=${CLAUDISH_NOMINAL_QUEUE_WAIT_MS:-}
+      # #1808 (b) — bound (ms) on a role NOMINAL's concurrency-slot wait, after
+      # which the request OVERFLOWS into the role's cascade: the #431 busy
+      # wire, served by the first servable NON-LAST step — never the PAYG last
+      # rung. When only the last rung is servable the bound is not armed: the
+      # request waits as without this knob. Keep it under the walk budget
+      # above. Setting it changes who serves the role: on this fleet that is
+      # the user's decision (#1808), not an operator's default.
+      # Empty / 0 = off, behavior unchanged. Read per request, same container rule.
+      - CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS=${CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS:-}
       # #317 — per-session output-token ceiling (option B). Both empty → inert
       # (no counting, no refusal, zero added bytes). Hub pose since 27/10:
       # WARN=5000000, CEILING=20000000 — MEASURED live from the container
