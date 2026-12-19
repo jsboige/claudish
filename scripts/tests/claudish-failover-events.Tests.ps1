@@ -2553,6 +2553,66 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
             $st.SliceMinutes | Should -Be 15
         }
 
+        # ---- #1816: the tick must have room to double ------------------------
+        # Measured on the hub, 19/12 05:16:04Z: a 15-minute tick closed its
+        # window on a 1.0 s door-1 read (room under any bound), skipped no
+        # call, and spent 96.1 s of its 100 s budget in the tail ladder - and
+        # doubled the slice on the read alone. The shim replays the shape with
+        # what it has: the window read answers, then takes ~4 s to exit
+        # (since_slow.flag - slow, and it has room under its bound), the
+        # `--tail 1` probe does the same (tail_slow.flag), and the tick lands
+        # around 9 s. Against a 15 s budget that is over half of it; against
+        # 40 s it is under a quarter.
+
+        It '#1816: a tick whose READ had room but which spent more than HALF its budget HOLDS the slice - no call skipped, the window closed, the reason names the tick' {
+            $null = Initialize-FeSlowReadFixture -SliceMinutes 15
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'tail_slow.flag'), 'x')
+
+            $run = Start-FeCollector -Tag '1816-tick-hold' -BudgetSec 15
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            $out | Should -Not -Match 'killed at its'
+            $out | Should -Not -Match 'skipped: budget exhausted'
+            $out | Should -Match '\[failover-events\] ok '
+            $out | Should -Match 'slice=15m->15m'
+            $st = Read-FeState
+            # measured, so the watermark DID move (by one 15-minute slice)
+            $st.WatermarkReason | Should -Be 'window-start'
+            $st.Last.SliceSaturated | Should -Be $true
+            $st.Last.BudgetExhausted | Should -Be $false
+            $st.Last.SliceMinutes | Should -Be 15
+            $st.Last.NextSliceMinutes | Should -Be 15
+            $st.Last.NextSliceReason | Should -Be 'held-tick-too-long-to-double'
+            $st.SliceMinutes | Should -Be 15
+            # the read had room (twice it fits the bound it was given); the
+            # tick did not (twice its length does not fit the budget). The two
+            # slow calls are ~4 s each: the tick is over 7.5 s on that alone,
+            # and no call is skipped below 13 s.
+            $st.Last.LogsReadSec | Should -BeGreaterThan 3.5
+            $st.Last.ElapsedSec | Should -BeGreaterThan 7.5
+            $st.Last.ElapsedSec | Should -BeLessThan 13
+        }
+
+        It '#1816 control: the SAME slow tick under a budget it uses about a quarter of still climbs one rung - the hold is a judgement on the budget, not on the slowness of the calls' {
+            $null = Initialize-FeSlowReadFixture -SliceMinutes 15
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'tail_slow.flag'), 'x')
+
+            $run = Start-FeCollector -Tag '1816-tick-room' -BudgetSec 40
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $run.Process.ExitCode | Should -Be 0
+            $out = Read-FeShared $run.Out
+            $out | Should -Not -Match 'skipped: budget exhausted'
+            $out | Should -Match 'slice=15m->30m'
+            $st = Read-FeState
+            $st.WatermarkReason | Should -Be 'window-start'
+            $st.Last.BudgetExhausted | Should -Be $false
+            $st.Last.SliceMinutes | Should -Be 15
+            $st.Last.NextSliceMinutes | Should -Be 30
+            $st.Last.NextSliceReason | Should -Be 'grown-after-clean-slice'
+            $st.SliceMinutes | Should -Be 30
+        }
+
         # ---- #1605: the stored slice is read through the CALLER's bounds ----
         # Get-FailoverNextSlice clamps an out-of-range stored value, but that
         # clamp governs the NEXT slice only. The slice THIS tick closes its
@@ -6079,6 +6139,73 @@ Describe 'Get-FailoverNextSlice (the slice adapts to the read rate, #1605)' {
         $r.SliceMinutes | Should -Be 30
         $r.Reason | Should -Be 'reset-to-default'
     }
+
+    # ---- #1816: the TICK must have room to double ----------------------------
+    # Measured on the hub, 19/12 02:24Z -> 05:31Z: every window a window of a
+    # 1 h 45 to 2 h 28 backlog. The read was 0.4 to 2.0 s on 12 of the 14
+    # ticks, and the TICK 9.9 to 201.5 s of a 100 s budget. At 05:16:04Z: door
+    # 1 took 1.0 s of a 60 s bound (room), no bounded call was skipped (the
+    # flag of #1796 stays false), and the tick spent 96.1 s in the tail ladder
+    # - and doubled the slice on the read alone.
+
+    It '#1816: a clean saturated tick whose READ had room but whose TICK spent more than half its budget HOLDS the slice, under its own reason (the 05:16:04 tick of the hub: 1.0 s read, 96.1 s of 100 s, 15 -> 15)' {
+        $r = Get-FailoverNextSlice -CurrentSlice 15 -DefaultSlice 30 -MinSlice 5 -LogsKilled $false -Measured $true -SliceSaturated $true -RoomToDouble $true -BudgetExhausted $false -TickElapsedSec 96.1 -TickBudgetSec 100
+        $r.SliceMinutes | Should -Be 15
+        $r.Reason | Should -Be 'held-tick-too-long-to-double'
+        # every rung below the default holds the same way
+        $r = Get-FailoverNextSlice -CurrentSlice 10 -DefaultSlice 30 -MinSlice 5 -Measured $true -SliceSaturated $true -RoomToDouble $true -TickElapsedSec 96.1 -TickBudgetSec 100
+        $r.SliceMinutes | Should -Be 10
+        $r.Reason | Should -Be 'held-tick-too-long-to-double'
+        # without the tick measure the same flags grow it: the decision of
+        # #1605, the one the hub recorded that night
+        $r = Get-FailoverNextSlice -CurrentSlice 15 -DefaultSlice 30 -MinSlice 5 -LogsKilled $false -Measured $true -SliceSaturated $true -RoomToDouble $true -BudgetExhausted $false
+        $r.SliceMinutes | Should -Be 30
+        $r.Reason | Should -Be 'grown-after-clean-slice'
+    }
+
+    It '#1816: the room of the tick is TWICE its length against ITS budget - exactly half has room, a hundredth of a second more has none; a tick at a quarter still climbs' {
+        $grow = { param($e, $b) Get-FailoverNextSlice -CurrentSlice 15 -DefaultSlice 30 -MinSlice 5 -Measured $true -SliceSaturated $true -RoomToDouble $true -TickElapsedSec $e -TickBudgetSec $b }
+        (& $grow 50.0 100).Reason | Should -Be 'grown-after-clean-slice'
+        (& $grow 50.01 100).Reason | Should -Be 'held-tick-too-long-to-double'
+        (& $grow 25.0 100).SliceMinutes | Should -Be 30
+        (& $grow 16.3 100).Reason | Should -Be 'grown-after-clean-slice'
+        (& $grow 0.0 100).Reason | Should -Be 'grown-after-clean-slice'
+        # the budget is the caller's, never a constant of the module: the same
+        # 96.1 s tick has room under 200 s, and a 9.9 s tick has none under 16
+        (& $grow 96.1 200).Reason | Should -Be 'grown-after-clean-slice'
+        (& $grow 9.9 16).Reason | Should -Be 'held-tick-too-long-to-double'
+    }
+
+    It '#1816: without a measure of the tick the governor decides as before - a caller that passes neither input, a negative length or a null budget keeps every decision of #1605 and #1796' {
+        $grow = { param($e, $b) Get-FailoverNextSlice -CurrentSlice 15 -DefaultSlice 30 -MinSlice 5 -LogsKilled $false -Measured $true -SliceSaturated $true -RoomToDouble $true -BudgetExhausted $false -TickElapsedSec $e -TickBudgetSec $b }
+        (& $grow -99 -99).Reason | Should -Be 'grown-after-clean-slice'
+        (& $grow 96.1 -99).Reason | Should -Be 'grown-after-clean-slice'
+        (& $grow 96.1 0).Reason | Should -Be 'grown-after-clean-slice'
+        (& $grow -1 100).Reason | Should -Be 'grown-after-clean-slice'
+        ((& { Get-FailoverNextSlice -CurrentSlice 15 -DefaultSlice 30 -MinSlice 5 -LogsKilled $false -Measured $true -SliceSaturated $true -RoomToDouble $true }).Reason) | Should -Be 'grown-after-clean-slice'
+        # a killed read still halves, with or without the measure
+        (Get-FailoverNextSlice -CurrentSlice 30 -DefaultSlice 30 -MinSlice 5 -LogsKilled $true -Measured $false -TickElapsedSec 60.0 -TickBudgetSec 100).Reason | Should -Be 'halved-after-killed-read'
+    }
+
+    It '#1816: the guard sits where the record says - a skipped call keeps its reason, a read without room keeps its own, and neither a reset nor a halving is a growth' {
+        # the flag of a skipped call is read first (05:01:05: 98.8 s, a call skipped)
+        $r = Get-FailoverNextSlice -CurrentSlice 15 -DefaultSlice 30 -MinSlice 5 -Measured $true -SliceSaturated $true -RoomToDouble $true -BudgetExhausted $true -TickElapsedSec 98.8 -TickBudgetSec 100
+        $r.SliceMinutes | Should -Be 15
+        $r.Reason | Should -Be 'held-budget-exhausted'
+        # the read's room is judged first (#1605)
+        $r = Get-FailoverNextSlice -CurrentSlice 15 -DefaultSlice 30 -MinSlice 5 -Measured $true -SliceSaturated $true -RoomToDouble $false -TickElapsedSec 96.1 -TickBudgetSec 100
+        $r.Reason | Should -Be 'held-no-room-to-double'
+        # an up-to-date tick near its budget still resets to the default (not a growth, #1796)
+        $r = Get-FailoverNextSlice -CurrentSlice 15 -DefaultSlice 30 -MinSlice 5 -Measured $true -SliceSaturated $false -RoomToDouble $true -BudgetExhausted $true -TickElapsedSec 121.7 -TickBudgetSec 100
+        $r.SliceMinutes | Should -Be 30
+        $r.Reason | Should -Be 'reset-to-default'
+        # a not-measured tick halves on the budget it spent after its read, whatever its length
+        $r = Get-FailoverNextSlice -CurrentSlice 30 -DefaultSlice 30 -MinSlice 5 -Measured $false -SliceSaturated $true -BudgetExhausted $true -BudgetExhaustedAfterRead $true -TickElapsedSec 201.5 -TickBudgetSec 100
+        $r.SliceMinutes | Should -Be 15
+        $r.Reason | Should -Be 'halved-after-budget-exhausted'
+        # at the default the value is held either way (03:31:05: 39.9 s of 100 s)
+        (Get-FailoverNextSlice -CurrentSlice 30 -DefaultSlice 30 -MinSlice 5 -Measured $true -SliceSaturated $true -RoomToDouble $true -TickElapsedSec 39.9 -TickBudgetSec 100).Reason | Should -Be 'held-at-default'
+    }
 }
 
 Describe 'the hub ticks of 19/12 replayed through the slice governor (#1816)' {
@@ -6092,16 +6219,23 @@ Describe 'the hub ticks of 19/12 replayed through the slice governor (#1816)' {
     #
     # This block feeds the governor the FLAGS the records carry and pins the
     # decisions it returns: the ping-pong is the rule working on those inputs,
-    # not a rule that misfires. It pins today's behaviour on purpose - the
-    # change that ends the ping-pong rewrites this block, red first.
+    # not a rule that misfires.
     #
     # What no record carries, and the replay takes as given: the bound door 1
     # was GIVEN - min(-DockerTimeoutSec, the budget left before door 1) - from
     # which the glue derives the room to double. Every growth below was
     # decided on a read of at most 1.0 s, which had room under any bound door
     # 1 can be given (2 s or more), so the 60 s cap stands for it. The seconds
-    # of the other calls are in no record, and the elapsed time of a tick is
-    # no input of the governor.
+    # of the other calls are in no record; the length of a whole tick is on
+    # every record, and was no input of the governor.
+    #
+    # Two chains, one governor. THE RECORD: the inputs the hub's code gave on
+    # 19/12 - no measure of the tick - replay the 14 decisions, ping-pong
+    # included. THE FIX (#1816): the same flags and the tick's own length
+    # against its 100 s budget. The recorded ElapsedSec is read at the END of
+    # a tick, an upper bound of what the governor sees at its decision; no
+    # decision of the 14 sits close enough to the line for that to matter
+    # (the growths were decided at 16.3 s and 9.9 s, the hold at 96.1 s).
     BeforeAll {
         # Fields as the state file carries them. ReadSec = door 1 only.
         # ElapsedSec = the whole tick. Next / Reason = the governor's decision.
@@ -6130,37 +6264,49 @@ Describe 'the hub ticks of 19/12 replayed through the slice governor (#1816)' {
         # COMPLETED (ReadSec above 0: the two ticks that died before door 1
         # read nothing, so they shrink nothing) and a call was then skipped.
         function Invoke-HubTickGovernor {
-            param($Tick, [int]$CurrentSlice = -1, [int]$RoomToDouble = -1, [int]$BudgetExhausted = -1)
+            param($Tick, [int]$CurrentSlice = -1, [int]$RoomToDouble = -1, [int]$BudgetExhausted = -1, [double]$TickElapsedSec = -99, [double]$TickBudgetSec = -1)
             if ($CurrentSlice -lt 0) { $CurrentSlice = [int]$Tick.Slice }
             # the glue: 2 x the door-1 read against the bound door 1 was given
             if ($RoomToDouble -lt 0) { $RoomToDouble = [int]((2 * $Tick.ReadSec) -le 60) }
             if ($BudgetExhausted -lt 0) { $BudgetExhausted = [int]$Tick.Exhausted }
             $afterRead = (([double]$Tick.ReadSec -gt 0) -and $BudgetExhausted)
-            Get-FailoverNextSlice -CurrentSlice $CurrentSlice -DefaultSlice 30 -MinSlice 5 -LogsKilled $false -Measured $Tick.Ok -SliceSaturated $Tick.Saturated -RoomToDouble ([bool]$RoomToDouble) -BudgetExhausted ([bool]$BudgetExhausted) -BudgetExhaustedAfterRead $afterRead -EffectiveMinutes (Get-FailoverWindowMinutes -SinceUtc $Tick.Since -UntilUtc $Tick.Until)
+            # #1816: the tick's length against the budget of the hub's task
+            # (100 s: the script's default - the task passes no argument).
+            # -1 is "no measure of the tick": the inputs the hub's code of
+            # 19/12 gave, which the governor still accepts unchanged.
+            if ($TickElapsedSec -lt -1) { $TickElapsedSec = [double]$Tick.ElapsedSec }
+            if ($TickBudgetSec -lt 0) { $TickBudgetSec = 100 }
+            Get-FailoverNextSlice -CurrentSlice $CurrentSlice -DefaultSlice 30 -MinSlice 5 -LogsKilled $false -Measured $Tick.Ok -SliceSaturated $Tick.Saturated -RoomToDouble ([bool]$RoomToDouble) -BudgetExhausted ([bool]$BudgetExhausted) -BudgetExhaustedAfterRead $afterRead -TickElapsedSec $TickElapsedSec -TickBudgetSec $TickBudgetSec -EffectiveMinutes (Get-FailoverWindowMinutes -SinceUtc $Tick.Since -UntilUtc $Tick.Until)
         }
 
         # The chain: the slice each tick ENTERS with is the decision of the tick
         # before it, from the first tick's own slice. The recorded Next is
         # never fed back - a replay that reads its answers off the record
         # would replay nothing.
-        $script:HubChain = @()
-        $given = [int]$script:HubTicks[0].Slice
-        foreach ($t in $script:HubTicks) {
-            $r = Invoke-HubTickGovernor -Tick $t -CurrentSlice $given
-            $script:HubChain += [PSCustomObject]@{
-                At = $t.At
-                Given = $given
-                RecordedSlice = [int]$t.Slice
-                Slice = [int]$r.SliceMinutes
-                Reason = [string]$r.Reason
-                RecordedNext = [int]$t.Next
-                RecordedReason = [string]$t.Reason
+        function Get-HubChain([switch]$WithoutTheTick) {
+            $chain = @()
+            $given = [int]$script:HubTicks[0].Slice
+            foreach ($t in $script:HubTicks) {
+                if ($WithoutTheTick) { $r = Invoke-HubTickGovernor -Tick $t -CurrentSlice $given -TickElapsedSec -1 }
+                else { $r = Invoke-HubTickGovernor -Tick $t -CurrentSlice $given }
+                $chain += [PSCustomObject]@{
+                    At = $t.At
+                    Given = $given
+                    RecordedSlice = [int]$t.Slice
+                    Slice = [int]$r.SliceMinutes
+                    Reason = [string]$r.Reason
+                    RecordedNext = [int]$t.Next
+                    RecordedReason = [string]$t.Reason
+                }
+                $given = [int]$r.SliceMinutes
             }
-            $given = [int]$r.SliceMinutes
+            return ,$chain
         }
+        $script:HubChain = Get-HubChain -WithoutTheTick
+        $script:HubChainFixed = Get-HubChain
     }
 
-    It 'replays the 14 recorded decisions: fed the flags of each record and the slice the decision before it returned, the governor returns the slice and the reason the hub recorded, 14 times out of 14' {
+    It 'THE RECORD: without a measure of the tick - the inputs the hub gave on 19/12 - fed the flags of each record and the slice the decision before it returned, the governor returns the slice and the reason the hub recorded, 14 times out of 14' {
         $script:HubTicks.Count | Should -Be 14
         $wrong = @()
         foreach ($d in $script:HubChain) {
@@ -6201,26 +6347,100 @@ Describe 'the hub ticks of 19/12 replayed through the slice governor (#1816)' {
         (@($fifteen | Where-Object { $_.Ok }).Count) | Should -Be 5
     }
 
-    It 'why 15 does not stay: the 05:16:04 tick closed 15 minutes with a 1.0 s door-1 read and no call skipped, so it grew - though it spent 96.1 of its 100 s; the hold of #1796 needs the flag of a skipped call, and no input of the governor carries the length of the tick' {
+    It 'why 15 did not stay on the hub: WITHOUT a measure of the tick, the 05:16:04 tick grows on its 1.0 s read - though it spent 96.1 of its 100 s; the hold of #1796 needs the flag of a skipped call, and the room of #1605 is the read alone' {
         $t = @($script:HubTicks | Where-Object { $_.At -eq '2026-12-19T05:16:04.817Z' })[0]
         $t.Slice | Should -Be 15
         $t.ElapsedSec | Should -Be 96.1
         $t.Exhausted | Should -Be $false
         $t.ReadSec | Should -Be 1.0
-        $r = Invoke-HubTickGovernor -Tick $t
+        $r = Invoke-HubTickGovernor -Tick $t -TickElapsedSec -1
         $r.SliceMinutes | Should -Be 30
         $r.Reason | Should -Be 'grown-after-clean-slice'
 
         # the same tick, flagged as 05:01:05 was (a call skipped for budget): #1796 holds it
+        $r = Invoke-HubTickGovernor -Tick $t -BudgetExhausted 1 -TickElapsedSec -1
+        $r.SliceMinutes | Should -Be 15
+        $r.Reason | Should -Be 'held-budget-exhausted'
+
+        # the same tick, the room of the read withdrawn: #1605 holds it too
+        $r = Invoke-HubTickGovernor -Tick $t -RoomToDouble 0 -TickElapsedSec -1
+        $r.SliceMinutes | Should -Be 15
+        $r.Reason | Should -Be 'held-no-room-to-double'
+    }
+
+    It 'THE FIX (#1816): the same tick, MEASURED against its budget, holds at 15 - twice 96.1 s does not fit 100 s - so the slice stops growing when the tick consumes its budget' {
+        $t = @($script:HubTicks | Where-Object { $_.At -eq '2026-12-19T05:16:04.817Z' })[0]
+        $r = Invoke-HubTickGovernor -Tick $t
+        $r.SliceMinutes | Should -Be 15
+        $r.Reason | Should -Be 'held-tick-too-long-to-double'
+
+        # it is the length of the tick against ITS budget, and nothing else:
+        # under a 200 s budget the same tick has room, and a tick that skipped
+        # a call keeps the reason of its flag
+        $r = Invoke-HubTickGovernor -Tick $t -TickBudgetSec 200
+        $r.SliceMinutes | Should -Be 30
+        $r.Reason | Should -Be 'grown-after-clean-slice'
         $r = Invoke-HubTickGovernor -Tick $t -BudgetExhausted 1
         $r.SliceMinutes | Should -Be 15
         $r.Reason | Should -Be 'held-budget-exhausted'
 
-        # the same tick, the room judged on the tick (2 x 96.1 s does not fit 100 s): the governor holds it too
-        # - an input the glue does not give it today
-        $r = Invoke-HubTickGovernor -Tick $t -RoomToDouble 0
-        $r.SliceMinutes | Should -Be 15
-        $r.Reason | Should -Be 'held-no-room-to-double'
+        # the other two growths of the record had room on the tick as well
+        # (16.3 s and 9.9 s of 100 s): the guard leaves them standing
+        foreach ($at in @('2026-12-19T03:16:05.771Z', '2026-12-19T04:16:04.552Z')) {
+            $g = @($script:HubTicks | Where-Object { $_.At -eq $at })[0]
+            $r = Invoke-HubTickGovernor -Tick $g
+            $r.SliceMinutes | Should -Be 30 -Because $at
+            $r.Reason | Should -Be 'grown-after-clean-slice' -Because $at
+        }
+    }
+
+    It 'THE FIX (#1816), the chain: 30,30,15,15,30,30,30,15,30,30,15,15,15,15 - 13 decisions are those of the record and the third growth is gone; the three halvings stay, each a 30-minute tick that died where the governor sees nothing' {
+        $fixed = $script:HubChainFixed
+        $fixed.Count | Should -Be 14
+        ($fixed.Slice -join ',') | Should -Be '30,30,15,15,30,30,30,15,30,30,15,15,15,15'
+        ($fixed.Reason -join ',') | Should -Be 'unchanged-not-a-killed-read,unchanged-not-a-killed-read,halved-after-budget-exhausted,held-budget-exhausted,grown-after-clean-slice,held-at-default,held-at-default,halved-after-budget-exhausted,grown-after-clean-slice,held-at-default,halved-after-budget-exhausted,held-budget-exhausted,held-tick-too-long-to-double,held-budget-exhausted'
+        ($fixed.Given -join ',') | Should -Be '30,30,30,15,15,30,30,30,15,30,30,15,15,15'
+
+        # where the fixed chain leaves the record: the decision of the 13th
+        # tick (index 12) is the one the fix changes, and the 14th (index 13)
+        # is the same reason at the narrower width it now enters with
+        $diff = @(for ($i = 0; $i -lt $fixed.Count; $i++) { if (($fixed[$i].Slice -ne $fixed[$i].RecordedNext) -or ($fixed[$i].Reason -ne $fixed[$i].RecordedReason)) { $i } })
+        ($diff -join ',') | Should -Be '12,13'
+        $fixed[12].At | Should -Be '2026-12-19T05:16:04.817Z'
+        $fixed[12].Slice | Should -Be 15
+        $fixed[12].RecordedNext | Should -Be 30
+        $fixed[13].Given | Should -Be 15
+        $fixed[13].RecordedSlice | Should -Be 30
+        $fixed[13].Reason | Should -Be $fixed[13].RecordedReason
+
+        # two growths are left (03:16:05, 04:16:04), each after a halving or
+        # the hold that follows one; three halvings (02:46:13, 04:01:04,
+        # 04:46:04)
+        $growths = @(for ($i = 0; $i -lt $fixed.Count; $i++) { if ($fixed[$i].Reason -eq 'grown-after-clean-slice') { $i } })
+        ($growths -join ',') | Should -Be '4,8'
+        $halvings = @(for ($i = 0; $i -lt $fixed.Count; $i++) { if ($fixed[$i].Reason -eq 'halved-after-budget-exhausted') { $i } })
+        ($halvings -join ',') | Should -Be '2,7,10'
+
+        # what the fix does NOT reach on this trace, said with its numbers:
+        # the deaths of 04:01:04 and 04:46:04 came one tick after 30-minute
+        # ticks that closed in 48.0 s and 31.0 s - inside half the budget -
+        # and no input of the governor moves between the two. The last tick
+        # (05:31:04) is replayed at 15 minutes, a width the record never ran:
+        # at 30 it closed 30 minutes in 121.7 s. The rule is a guard on the
+        # growth, not the end of the halvings.
+        $before = @{ '2026-12-19T04:01:04.707Z' = '2026-12-19T03:46:04.532Z'; '2026-12-19T04:46:04.678Z' = '2026-12-19T04:31:04.467Z' }
+        foreach ($k in @('2026-12-19T04:01:04.707Z', '2026-12-19T04:46:04.678Z')) {
+            $dead = @($script:HubTicks | Where-Object { $_.At -eq $k })[0]
+            $dead.Ok | Should -Be $false
+            $alive = @($script:HubTicks | Where-Object { $_.At -eq $before[$k] })[0]
+            $alive.Ok | Should -Be $true
+            ($alive.ElapsedSec * 2) | Should -BeLessThan 100
+            $alive.Slice | Should -Be 30
+        }
+        $last = $script:HubTicks[13]
+        $last.Slice | Should -Be 30
+        $last.Ok | Should -Be $true
+        $last.ElapsedSec | Should -Be 121.7
     }
 
     It 'the price, under the window rule of the collector: the 9 closed windows are the 9 recorded ones - 195.0 min of log closed in 188.9 min of clock, the lag 6 642 s before the first tick and 6 276 s after the last' {
@@ -6250,7 +6470,7 @@ Describe 'the hub ticks of 19/12 replayed through the slice governor (#1816)' {
         [Math]::Round(($end - $w).TotalSeconds) | Should -Be 6276
     }
 
-    It 'the wiring the replay assumes, pinned in the glue: ONE decision of the room to double, taken on the door-1 read alone - and the call to the governor carries no measure of the tick (red if either is rewired)' {
+    It 'the wiring both chains assume, pinned in the glue: ONE decision of the room to double, still taken on the door-1 read alone - and ONE call to the governor, which now carries the tick (the clock of the collector against the budget parameter, by value: red if the measure is dropped, frozen, or read off the door-1 read)' {
         $path = Join-Path $script:ScriptsRoot 'failover-events-collect.ps1'
         $tokens = $null; $errs = $null
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errs)
@@ -6268,14 +6488,36 @@ Describe 'the hub ticks of 19/12 replayed through the slice governor (#1816)' {
         $decisions[0].Right.Extent.Text | Should -Be '((2 * $logsReadSec) -le $logsBound.TimeoutSec)'
         ($decisions[0].Extent.Text -match 'Get-CollectorElapsedSec|ElapsedSec') | Should -Be $false
 
-        # ONE call to the governor: fed that decision and the tick's budget flag, and no elapsed time
+        # ONE call to the governor: fed that decision and the tick's budget flag ...
         $calls = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Get-FailoverNextSlice' }, $true))
         $calls.Count | Should -Be 1
         $text = $calls[0].Extent.Text
         foreach ($arg in @('-RoomToDouble\s+\$roomToDouble(\s|$)', '-BudgetExhausted\s+\$budgetExhausted(\s|$)', '-BudgetExhaustedAfterRead\s+\$budgetExhaustedAfterRead(\s|$)', '-SliceSaturated\s+\$sliceSaturated(\s|$)', '-Measured\s+\$measured(\s|$)')) {
             ($text -match $arg) | Should -Be $true
         }
-        ($text -match 'Get-CollectorElapsedSec|ElapsedSec') | Should -Be $false
+
+        # ... and (#1816) the LENGTH of the tick, read on the clock the bounded
+        # calls are budgeted on, against the budget parameter itself - each
+        # once, by value, and neither off the door-1 read or its bound
+        ([regex]::Matches($text, '-TickElapsedSec\s+\(Get-CollectorElapsedSec\)(\s|$)')).Count | Should -Be 1
+        ([regex]::Matches($text, '-TickBudgetSec\s+\$BudgetSec(\s|$)')).Count | Should -Be 1
+        ([regex]::Matches($text, '-TickElapsedSec\b')).Count | Should -Be 1
+        ([regex]::Matches($text, '-TickBudgetSec\b')).Count | Should -Be 1
+        ($text -match '-TickElapsedSec\s+\$logsReadSec') | Should -Be $false
+        ($text -match '-Tick(Elapsed|Budget)Sec\s+\d') | Should -Be $false
+
+        # the clock is the one the budget is spent on: the same expression
+        # feeds the bound of every call (Get-CollectorCallBound), and it is
+        # the whole tick (started before the module is imported, stopped by
+        # nobody: the record's ElapsedSec reads it again at the end)
+        $text2 = [System.IO.File]::ReadAllText($path)
+        ([regex]::Matches($text2, [regex]::Escape('$TickClock = [System.Diagnostics.Stopwatch]::StartNew()'))).Count | Should -Be 1
+        ([regex]::Matches($text2, [regex]::Escape('$logsBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec'))).Count | Should -Be 1
+        ([regex]::Matches($text2, [regex]::Escape('ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec'))).Count | Should -BeGreaterThan 1
+        ([regex]::Matches($text2, [regex]::Escape('ElapsedSec       = [Math]::Round((Get-CollectorElapsedSec), 1)'))).Count | Should -Be 1
+        # the record still carries the same clock read at the END, which is
+        # why the replay takes the recorded ElapsedSec as an upper bound
+        ([regex]::Matches($text2, 'ElapsedSec\s*=\s*\[Math\]::Round\(\(Get-CollectorElapsedSec\), 1\)')).Count | Should -Be 1
     }
 }
 
