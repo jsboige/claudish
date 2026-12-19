@@ -1213,6 +1213,222 @@ Describe 'off-site sha256 manifest (#389) — engine functions' {
         (Select-ShaRotation -Names @('a.7z') -Count 0 -SeedDateUtc ([datetime]'2026-10-07T00:00:00Z')).Count | Should -Be 0
         (Select-ShaRotation -Names @()        -Count 3 -SeedDateUtc ([datetime]'2026-10-07T00:00:00Z')).Count | Should -Be 0
     }
+
+    # #1795: the re-check reader COUNTS what the stream delivered. The ai-01
+    # night of 18/12 got 113 090 of 3 389 399 bytes from the Drive mount, twice.
+    BeforeAll {
+    function New-CountedSample {
+        param([int]$Size = 200000)
+        $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("cc-1795-{0}" -f ([guid]::NewGuid().ToString('N')))
+        New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+        $bytes = New-Object byte[] $Size
+        for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [byte]($i % 251) }
+        return [pscustomobject]@{ Dir = $tmp; Path = (Join-Path $tmp 'a.7z'); Bytes = $bytes }
+    }
+    function Get-SamplePrefixHash {
+        param([byte[]]$Bytes, [int]$Count)
+        $prefix = New-Object byte[] $Count
+        [Array]::Copy($Bytes, $prefix, $Count)
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $h = [System.BitConverter]::ToString($sha.ComputeHash($prefix)) -replace '-', ''
+        $sha.Dispose()
+        return $h
+    }
+
+    # A scripted reader replays the streams: one object per read, the shape
+    # Get-Sha256Counted returns.
+    function New-ScriptedReader {
+        param([object[]]$Reads)
+        $state = @{ calls = 0; reads = $Reads }
+        return {
+            param($p)
+            $r = $state.reads[[Math]::Min($state.calls, $state.reads.Count - 1)]
+            $state.calls++
+            return [pscustomobject]@{
+                Hash = $r[0]; Bytes = $r[1]; Length = $r[2]; Opened = $r[3]; Complete = $r[4]; Error = $r[5]
+            }
+        }.GetNewClosure()
+    }
+    $script:ShortRead = @('BC1DD259PREFIX', 113090, 3389399, $true, $false, $null)
+    $script:FullRead  = @('0A524280FULLHASH', 3389399, 3389399, $true, $true, $null)
+    $script:NoOpen    = @('E3B0C442', 0, $null, $false, $false, 'sharing violation')
+
+    # #1795 CR - a stream that stops CLEANLY before the size it announces:
+    # Length says $AnnouncedSize, Read hands back $Deliver bytes and then 0,
+    # with NO exception at all. The NTFS lock above makes Read THROW (so
+    # Complete fell to false on -not $err); this is the shape the 18/12
+    # reading on ai-01 had - no 'last error' in its line - where the byte
+    # count alone decides Complete. Handed to Get-Sha256Counted through its
+    # -OpenStream parameter; duck-typed (Length, Read, Dispose are all the
+    # reader calls), so both interpreters run it with no Add-Type.
+    function New-ShortStream {
+        param([long]$AnnouncedSize, [int]$Deliver)
+        $state = @{ pos = 0; fill = (New-Object byte[] $Deliver) }
+        $stream = [pscustomobject]@{ Length = $AnnouncedSize }
+        # One buffer per call, like a FileStream: 0 comes only once every
+        # byte to deliver has been handed over (a one-shot stream would stop
+        # at the reader's first 64 KiB buffer, whatever $Deliver says).
+        $stream | Add-Member -MemberType ScriptMethod -Name Read -Value ({
+            param($buffer, $offset, $count)
+            if ($state.pos -ge $state.fill.Length) { return 0 }
+            $n = [Math]::Min($state.fill.Length - $state.pos, [int]$count)
+            [Array]::Copy($state.fill, $state.pos, $buffer, $offset, $n)
+            $state.pos += $n
+            return $n
+        }.GetNewClosure())
+        $stream | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
+        return $stream
+    }
+    }
+
+    It 'Get-Sha256Counted: a whole file hashes like Get-FileHash and counts every byte (a short Read is not an end of stream)' {
+        $s = New-CountedSample -Size 200000     # three 64 KiB reads and a short one
+        try {
+            [System.IO.File]::WriteAllBytes($s.Path, $s.Bytes)
+            $r = Get-Sha256Counted -Path $s.Path
+            $r.Hash     | Should -Be (Get-FileHash -LiteralPath $s.Path -Algorithm SHA256).Hash
+            $r.Bytes    | Should -Be 200000
+            $r.Length   | Should -Be 200000
+            $r.Opened   | Should -BeTrue
+            $r.Complete | Should -BeTrue
+            $r.Error    | Should -BeNullOrEmpty
+        } finally { Remove-Item -LiteralPath $s.Dir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    It 'Get-Sha256Counted: a stream that stops before the announced size is NOT complete - it reports the bytes hashed and THEIR hash' {
+        # NTFS refuses the read of a range another handle holds locked: the
+        # reader opens the file, gets its first 64 KiB, and the stream stops.
+        $s = New-CountedSample -Size 3145728
+        try {
+            [System.IO.File]::WriteAllBytes($s.Path, $s.Bytes)
+            $locker = [System.IO.File]::Open($s.Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            try {
+                $locker.Lock(65536, $s.Bytes.Length - 65536)
+                $r = Get-Sha256Counted -Path $s.Path
+            } finally { $locker.Dispose() }
+            $r.Opened   | Should -BeTrue
+            $r.Complete | Should -BeFalse
+            $r.Bytes    | Should -Be 65536
+            $r.Length   | Should -Be 3145728
+            $r.Error    | Should -Not -BeNullOrEmpty
+            $r.Hash     | Should -Be (Get-SamplePrefixHash -Bytes $s.Bytes -Count 65536)
+        } finally { Remove-Item -LiteralPath $s.Dir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    It 'Get-Sha256Counted: a file that cannot be opened is not complete, throws nothing and announces no length' {
+        $r = Get-Sha256Counted -Path (Join-Path ([System.IO.Path]::GetTempPath()) ("cc-1795-absent-{0}.7z" -f ([guid]::NewGuid().ToString('N'))))
+        $r.Opened   | Should -BeFalse
+        $r.Complete | Should -BeFalse
+        $r.Bytes    | Should -Be 0
+        $r.Length   | Should -BeNullOrEmpty
+        $r.Error    | Should -Not -BeNullOrEmpty
+    }
+
+    It '#1795 CR: a stream that ends CLEANLY before the announced size (Read returns 0, no exception) is NOT complete - the byte count decides, never the absence of an error' {
+        # What the 18/12 reading on ai-01 looked like: 113090 of 3389399
+        # bytes, 3 of 3 tries, no 'last error' in the line. Without the
+        # byte-count clause the read would be Complete and the night would
+        # hash the prefix (CONTENT DRIFT) - the confusion #1795 corrects.
+        $open = { param($p) New-ShortStream -AnnouncedSize 3389399 -Deliver 113090 }
+        $r = Get-Sha256Counted -Path 'x.7z' -OpenStream $open
+        $r.Opened   | Should -BeTrue
+        $r.Error    | Should -BeNullOrEmpty
+        $r.Bytes    | Should -Be 113090
+        $r.Length   | Should -Be 3389399
+        $r.Complete | Should -BeFalse
+    }
+
+    It '#1795 CR: a clean short read is still named SHORT READ, with no last error to print, and never CONTENT DRIFT' {
+        $open = { param($p) New-ShortStream -AnnouncedSize 3389399 -Deliver 113090 }
+        $reader = { param($p) Get-Sha256Counted -Path $p -OpenStream $open }.GetNewClosure()
+        $rr = Get-ShaRecheckRead -Path 'x.7z' -Record ([pscustomobject]@{ sha256 = '0A52428053E6'; bytes = 3389399 }) -Tries 3 -RetryDelayMs 0 -Reader $reader
+        $rr.Complete   | Should -BeFalse
+        $rr.Tries      | Should -Be 3
+        $rr.Incomplete | Should -Be 3
+        $rr.Opened     | Should -BeTrue
+        $rr.Error      | Should -BeNullOrEmpty
+        $rr.Bytes      | Should -Be 113090
+        $rr.Line | Should -Match '^SHORT READ at destination \(113090 of 3389399 bytes read, 3 of 3 tries stopped early, recorded 3389399 bytes, recorded 0A524280\.\., live [0-9A-F]{8}\.\.\) - the stream stopped before the size the file system announces: the archive is NOT verified'
+        $rr.Line | Should -Not -Match 'last error:'
+        $rr.Line | Should -Not -Match 'CONTENT DRIFT'
+    }
+
+    It '#1795 CR control: the same stream delivering every announced byte is complete (the count passes, with no error)' {
+        $open = { param($p) New-ShortStream -AnnouncedSize 100000 -Deliver 100000 }
+        $r = Get-Sha256Counted -Path 'x.7z' -OpenStream $open
+        $r.Opened   | Should -BeTrue
+        $r.Error    | Should -BeNullOrEmpty
+        $r.Bytes    | Should -Be 100000
+        $r.Length   | Should -Be 100000
+        $r.Complete | Should -BeTrue
+    }
+
+    It 'Get-ShaRecheckRead: a first read that stops early is read again; the full retry carries its own hash and a retry note' {
+        $reader = New-ScriptedReader -Reads @($script:ShortRead, $script:FullRead)
+        $rr = Get-ShaRecheckRead -Path 'x.7z' -Record ([pscustomobject]@{ sha256 = '0A52428053E6'; bytes = 3389399 }) -Tries 3 -RetryDelayMs 0 -Reader $reader
+        $rr.Complete   | Should -BeTrue
+        $rr.Retried    | Should -BeTrue
+        $rr.Tries      | Should -Be 2
+        $rr.Incomplete | Should -Be 1
+        $rr.Hash       | Should -Be '0A524280FULLHASH'     # the RETRY's hash, never the prefix's
+        $rr.Bytes      | Should -Be 3389399
+        $rr.Line       | Should -Be 'read in full on retry 2/3 (1 earlier read(s) ended early, the first at 113090 of 3389399 bytes)'
+    }
+
+    It 'Get-ShaRecheckRead: a stream that still stops is named SHORT READ with the size READ - never CONTENT DRIFT - after exactly -Tries reads' {
+        $reader = New-ScriptedReader -Reads (,$script:ShortRead)
+        $rr = Get-ShaRecheckRead -Path 'x.7z' -Record ([pscustomobject]@{ sha256 = '0A52428053E6242752E38EE8'; bytes = 3389399 }) -Tries 3 -RetryDelayMs 0 -Reader $reader
+        $rr.Complete | Should -BeFalse
+        $rr.Retried  | Should -BeFalse
+        $rr.Tries    | Should -Be 3
+        $rr.Incomplete | Should -Be 3
+        $rr.Bytes    | Should -Be 113090                        # the size read, not the announced 3389399
+        $rr.Line | Should -Match '^SHORT READ at destination \(113090 of 3389399 bytes read, 3 of 3 tries stopped early, recorded 3389399 bytes, recorded 0A524280\.\., live BC1DD259\.\.\)'
+        $rr.Line | Should -Match 'the archive is NOT verified'
+        $rr.Line | Should -Not -Match 'CONTENT DRIFT'
+        $rr.Line | Should -Not -Match 'SEED MISMATCH'
+    }
+
+    It 'Get-ShaRecheckRead: -Tries 1 reads once (the escape hatch) and the line counts the read it made' {
+        $reader = New-ScriptedReader -Reads @($script:ShortRead, $script:FullRead)
+        $rr = Get-ShaRecheckRead -Path 'x.7z' -Record $null -Tries 1 -RetryDelayMs 0 -Reader $reader
+        $rr.Complete | Should -BeFalse
+        $rr.Tries    | Should -Be 1
+        $rr.Line     | Should -Match '^SHORT READ at destination \(113090 of 3389399 bytes read, 1 of 1 tries stopped early, recorded unknown bytes, live BC1DD259\.\.\)'
+    }
+
+    It 'Get-ShaRecheckRead: a read that ran to the end at the first try is not retried, whatever its hash - the drift classes are not the reader''s to decide' {
+        $reader = New-ScriptedReader -Reads @($script:FullRead, $script:ShortRead)
+        $rr = Get-ShaRecheckRead -Path 'x.7z' -Record ([pscustomobject]@{ sha256 = 'SOMETHINGELSE'; bytes = 3389399 }) -Tries 3 -RetryDelayMs 0 -Reader $reader
+        $rr.Complete   | Should -BeTrue
+        $rr.Retried    | Should -BeFalse
+        $rr.Tries      | Should -Be 1
+        $rr.Incomplete | Should -Be 0
+        $rr.Line       | Should -BeNullOrEmpty
+        $rr.Hash       | Should -Be '0A524280FULLHASH'
+    }
+
+    It 'Get-ShaRecheckRead: a file that never opens is named READ FAILED, with no live hash and the failure on one bounded line' {
+        $reader = New-ScriptedReader -Reads (,$script:NoOpen)
+        $rr = Get-ShaRecheckRead -Path 'x.7z' -Record ([pscustomobject]@{ sha256 = '0A524280'; bytes = 10 }) -Tries 2 -RetryDelayMs 0 -Reader $reader
+        $rr.Complete | Should -BeFalse
+        $rr.Opened   | Should -BeFalse
+        $rr.Tries    | Should -Be 2
+        $rr.Line | Should -Match '^READ FAILED at destination \(0 of unknown bytes read, 2 of 2 tries stopped early, recorded 10 bytes, recorded 0A524280\.\.\) - the file could not be opened for reading'
+        $rr.Line | Should -Match 'last error: sharing violation$'
+        $rr.Line | Should -Not -Match 'live '
+    }
+
+    It 'Get-ShaRecheckRead: the failure message is one line and bounded (a multiline error never breaks the log line)' {
+        $reader = {
+            param($p)
+            return [pscustomobject]@{ Hash = 'ABCD'; Bytes = 5; Length = 9; Opened = $true; Complete = $false; Error = (('y' * 260) + "`r`n   tail   ") }
+        }.GetNewClosure()
+        $rr = Get-ShaRecheckRead -Path 'x.7z' -Record ([pscustomobject]@{ sha256 = 'ABCD'; bytes = 9 }) -Tries 1 -RetryDelayMs 0 -Reader $reader
+        $rr.Line.Contains("`n") | Should -BeFalse
+        $rr.Line.Contains("`r") | Should -BeFalse
+        $rr.Line | Should -Match ('; last error: {0}\.\.\.$' -f ('y' * 200))
+    }
 }
 
 Describe 'Get-CompactionLockDecision + ConvertFrom-CompactionLockContent (#741)' {
@@ -1699,7 +1915,7 @@ if not exist "%TARGET%" exit /b 2
 exit /b 0
 '@, (New-Object System.Text.ASCIIEncoding))
         function Invoke-CompactionRun {
-            param([string]$CaptureDir, [string]$GDriveDir)
+            param([string]$CaptureDir, [string]$GDriveDir, [string[]]$ExtraArgs = @())
             # #1096/#1103: the child writes to stderr on the quarantine and held-open
             # paths; under EAP='Stop' (GitHub Actions injects it into every PowerShell
             # step) 5.1 promotes the first redirected stderr line to a terminating
@@ -1708,10 +1924,10 @@ exit /b 0
             $prevEap = $ErrorActionPreference
             $ErrorActionPreference = 'Continue'
             try {
-                & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File $script:ScriptPath `
-                    -CaptureDir $CaptureDir -GDriveDir $GDriveDir `
-                    -ArchiveDir (Join-Path $CaptureDir 'archive') -MachineTag 'testbox' `
-                    -SevenZip $script:Fake7z -KeepLocalDays 0 *> $null
+                $allArgs = @('-CaptureDir', $CaptureDir, '-GDriveDir', $GDriveDir,
+                    '-ArchiveDir', (Join-Path $CaptureDir 'archive'), '-MachineTag', 'testbox',
+                    '-SevenZip', $script:Fake7z, '-KeepLocalDays', '0') + @($ExtraArgs)
+                & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File $script:ScriptPath @allArgs *> $null
             } finally {
                 $ErrorActionPreference = $prevEap
             }
@@ -1728,6 +1944,49 @@ exit /b 0
             $day = (Get-Date).ToUniversalTime().Date.AddDays(-$DaysBack).ToString('yyyy-MM-dd')
             [System.IO.File]::WriteAllText((Join-Path $CaptureDir "req-1-1-$($day)T00-00-00.json"), 'loose')
             return $day
+        }
+        function Invoke-ShortReadNight {
+            # #1795: one sandbox night whose re-check meets a stream that stops
+            # early. The off-site copy of day D-2 is replaced by a 3 MiB file the
+            # manifest describes (the record says so), and THIS process holds the
+            # range past its first 64 KiB locked while the child runs: NTFS
+            # refuses the read of a locked range, so the child opens the file,
+            # reads 64 KiB, and the stream stops there - on every try.
+            # Returns the whole compaction log and the child's exit code.
+            param([string[]]$ExtraArgs = @())
+            $tmp = New-GuardSandbox
+            try {
+                $cap = Join-Path $tmp 'cap'; $gd = Join-Path $tmp 'gd'
+                $day1 = Add-LooseCapture -CaptureDir $cap -DaysBack 2
+                Invoke-CompactionRun -CaptureDir $cap -GDriveDir $gd      # night 1: upload + deposit record
+                $name = "captures-$($day1)-testbox.7z"
+                $live = Join-Path $gd $name
+                $bytes = New-Object byte[] 3145728
+                for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [byte]($i % 251) }
+                [System.IO.File]::WriteAllBytes($live, $bytes)
+                $rec = [ordered]@{
+                    archive = $name
+                    sha256 = (Get-FileHash -LiteralPath $live -Algorithm SHA256).Hash
+                    bytes = $bytes.Length
+                    recorded = ((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))
+                    source = 'deposit'
+                }
+                [System.IO.File]::WriteAllText((Join-Path $gd 'captures-sha256-testbox.jsonl'), ($rec | ConvertTo-Json -Compress) + "`n", (New-Object System.Text.UTF8Encoding($false)))
+                $null = Add-LooseCapture -CaptureDir $cap -DaysBack 1
+                $locker = [System.IO.File]::Open($live, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                try {
+                    $locker.Lock(65536, $bytes.Length - 65536)
+                    Invoke-CompactionRun -CaptureDir $cap -GDriveDir $gd -ExtraArgs (@('-ShaReadRetryDelayMs', '10') + @($ExtraArgs))
+                    $code = $LASTEXITCODE
+                } finally { $locker.Dispose() }
+                return [pscustomobject]@{
+                    Log = (Get-Content (Join-Path $cap 'compaction.log') -Raw)
+                    Exit = $code
+                    Name = $name
+                    LiveLength = (Get-Item -LiteralPath $live).Length
+                    Bytes = $bytes.Length
+                }
+            } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
         }
     }
     AfterAll {
@@ -1887,6 +2146,49 @@ exit /b 0
             $log | Should -Match 'CONTENT DRIFT'
             $log | Should -Not -Match 'SEED MISMATCH'
         } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    # #1795: the ai-01 night of 18/12. The Drive mount announced 3 389 399 bytes
+    # and handed the reader 113 090, then end of stream - twice. The re-check
+    # hashed that prefix and filed it as an equal-size CONTENT DRIFT, its
+    # "live" size being the size the file system reports.
+    It '#1795 pin: a stream that stops before the announced size is named SHORT READ with the size READ, never CONTENT DRIFT, and still fails the night' {
+        $run = Invoke-ShortReadNight
+        $run.Exit | Should -BeGreaterThan 0
+        $run.Log | Should -Match ('ERROR SHA-CHECK {0}: SHORT READ at destination' -f [regex]::Escape($run.Name))
+        $run.Log | Should -Match '65536 of 3145728 bytes read, 3 of 3 tries stopped early, recorded 3145728 bytes, recorded [0-9A-F]{8}\.\., live [0-9A-F]{8}\.\.'
+        $run.Log | Should -Match 'the archive is NOT verified'
+        $run.Log | Should -Not -Match 'CONTENT DRIFT'
+        $run.Log | Should -Not -Match 'SEED MISMATCH'
+        $run.Log | Should -Match 'END \(errors=1\)'          # counted once - loud, and the night still reaches its END
+        $run.LiveLength | Should -Be $run.Bytes              # read-only verdict: the destination is untouched
+    }
+
+    It '#1795: -ShaReadTries 1 disables the re-read, and the line counts the tries that were made' {
+        $run = Invoke-ShortReadNight -ExtraArgs @('-ShaReadTries', '1')
+        $run.Exit | Should -BeGreaterThan 0
+        $run.Log | Should -Match '65536 of 3145728 bytes read, 1 of 1 tries stopped early'
+        $run.Log | Should -Not -Match 'CONTENT DRIFT'
+    }
+
+    It 'wiring (#1795): the re-check reads through the counted reader only - no Get-FileHash and no reported size between the re-check and the purge' {
+        $text = Get-Content -LiteralPath $script:ScriptPath -Raw
+        $chk   = $text.IndexOf('rotating off-site sha re-check')
+        $purge = $text.IndexOf('local retention purge')
+        $chk   | Should -BeGreaterThan 0
+        $purge | Should -BeGreaterThan $chk
+        $block = $text.Substring($chk, $purge - $chk)
+        @([regex]::Matches($block, [regex]::Escape('Get-ShaRecheckRead -Path $live'))).Count | Should -Be 1
+        @([regex]::Matches($block, 'Get-FileHash')).Count | Should -Be 0
+        @([regex]::Matches($block, [regex]::Escape('(Get-Item -LiteralPath $live).Length'))).Count | Should -Be 0
+        # A retry that reads in full is LOGGED as such, on both verdict lines.
+        # Not pinned end to end: a stream that heals between two reads of a
+        # child process has no deterministic trigger here (the lock above holds
+        # for the whole run). The note's text is pinned on the function; its
+        # logging is pinned on these two statements.
+        $text | Should -Match ([regex]::Escape('if ($rr.Retried) { $retryNote = " - " + $rr.Line }'))
+        $text | Should -Match ([regex]::Escape('Log ("SHA-CHECK {0}: OK (matches deposit hash {1}..){2}" -f $name, $liveSha.Substring(0,8), $retryNote)'))
+        $text | Should -Match ([regex]::Escape('bytes recorded vs {4} live) - equal-size drift is invisible to every other guard{5}" -f $name, $rec.sha256.Substring(0,8), $liveSha.Substring(0,8), $rec.bytes, $rr.Bytes, $retryNote'))
     }
 
     It 'wiring: the re-check block sits between the re-upload pass and the retention purge' {
