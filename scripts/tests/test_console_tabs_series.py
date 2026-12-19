@@ -16,7 +16,10 @@ Three defects met on 2026-11-03, all in the same subject and all silent:
 
 The tests below pin each of the three, and pin the property that matters most:
 `extract()` leaves a field ABSENT rather than inventing it, and `series` NAMES the
-consoles it could not read instead of printing a clean table that hides them.
+consoles it could not read instead of printing a clean table that hides them. Since
+19/12 they also pin the sibling blind spot: `series` prints the AGE of each provider's
+last line and names the providers nobody reads any more — and the whole output, that
+line included, survives a cp1252 stream (a seat redirecting to a file writes cp1252).
 
 Run standalone:   python scripts/tests/test_console_tabs_series.py
 Or under pytest:  pytest scripts/tests/test_console_tabs_series.py
@@ -28,6 +31,9 @@ import importlib.util
 import io
 import json
 import os
+import re
+import subprocess
+import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -305,6 +311,214 @@ def test_series_days_filter_drops_older_rows():
     rc, out = _run(tabs.cmd_series, provider=None, days=7, json=False)
     assert rc == 0
     assert "90" in out and "2026-01-01" not in out, out
+
+
+# --- series(): the age of each provider's last line, and the stale ones NAMED -------
+#
+# The 06/12 gap, as met on one seat: the console reader died at 18:34Z on a Sunday and
+# wrote nothing for twelve days. Every `series` table over that span was complete — it
+# only ever printed the rows it HAD. The stamps below are the ledger's own; the page
+# text is the "not subscribed" page of a lost session, which carries no figure.
+
+STALE_LINE = "PÉRIMÉS (> 48 h sans ligne) : "
+
+
+def _ago(**delta):
+    return (datetime.now(timezone.utc) - timedelta(**delta)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _row(provider, ts):
+    return {"ts": ts, "provider": provider, "status": "ok",
+            "lines": ["TokenPlan", "You have not subscribed to the token Plan."],
+            "provenance": "verbatim tab-04"}
+
+
+QWEN_GAP = [
+    _row("qwen-token-plan", "2026-12-06T18:25:45Z"),
+    _row("qwen-token-plan", "2026-12-06T18:34:38Z"),
+]
+
+
+def _age_row(out, provider):
+    """The age block's line for `provider` — '' when the block holds none for it."""
+    start = out.find("Âge de la dernière ligne")
+    block = out[start:] if start >= 0 else ""
+    rows = [l for l in block.splitlines() if l.startswith("  ")]
+    return next((l for l in rows if l.split()[:1] == [provider]), "")
+
+
+def test_series_names_a_provider_silent_for_more_than_48h():
+    # The Qwen gap: two rows that Sunday evening, nothing since. A table of the rows it
+    # HAS cannot show a console that stopped answering; the age block must.
+    _with_ledger([_row("kimi", _ago(hours=1))] + QWEN_GAP)
+    rc, out = _run(tabs.cmd_series, provider=None, days=None, json=False)
+    assert rc == 0, out
+    assert STALE_LINE + "qwen-token-plan" in out.splitlines(), out
+    qwen = _age_row(out, "qwen-token-plan")
+    assert int(re.search(r"(\d+) j", qwen).group(1)) >= 12, out
+    assert "PÉRIMÉ" in qwen, out
+    kimi = _age_row(out, "kimi")
+    assert "PÉRIMÉ" not in kimi and " h" in kimi, out
+    assert out.find(qwen) < out.find(kimi), out          # oldest first
+
+
+def test_series_counts_a_provider_fresh_once_a_newer_line_exists():
+    # Same ledger, plus the row the relaunch wrote on 19/12: the gap is over and the
+    # block says so — a stale name that never clears would be its own blind spot.
+    _with_ledger([_row("kimi", _ago(hours=1))] + QWEN_GAP
+                 + [_row("qwen-token-plan", _ago(minutes=5))])
+    rc, out = _run(tabs.cmd_series, provider=None, days=None, json=False)
+    assert rc == 0, out
+    assert STALE_LINE + "aucun" in out.splitlines(), out
+    qwen = _age_row(out, "qwen-token-plan")
+    assert "PÉRIMÉ" not in qwen and "min" in qwen, out
+
+
+def test_series_stale_is_strictly_more_than_48h():
+    # The limit itself, on exact ages: 48 h is not "more than 48 h".
+    assert tabs.is_stale(timedelta(hours=48)) is False
+    assert tabs.is_stale(timedelta(hours=48, seconds=1)) is True
+    assert tabs.is_stale(None) is False
+    # And through the table, either side of the line.
+    _with_ledger([_row("just-under", _ago(hours=47, minutes=55)),
+                  _row("just-over", _ago(hours=48, minutes=5))])
+    rc, out = _run(tabs.cmd_series, provider=None, days=None, json=False)
+    assert rc == 0, out
+    assert STALE_LINE + "just-over" in out.splitlines(), out
+
+
+def test_series_reads_the_age_outside_the_days_window():
+    # `--days 2` empties the table of the 06/12 rows; staleness is not a property of
+    # the window. Computed after the cut, the block would lose the very console it
+    # exists to name.
+    _with_ledger([_row("kimi", _ago(hours=1))] + QWEN_GAP)
+    rc, out = _run(tabs.cmd_series, provider=None, days=2, json=False)
+    assert rc == 0, out
+    assert "2026-12-06" not in out, out                            # the table lost them …
+    assert STALE_LINE + "qwen-token-plan" in out.splitlines(), out  # … not the name
+
+
+def test_series_age_follows_the_provider_filter():
+    _with_ledger([_row("kimi", _ago(hours=1))] + QWEN_GAP)
+    rc, out = _run(tabs.cmd_series, provider="kimi", days=None, json=False)
+    assert rc == 0, out
+    assert STALE_LINE + "aucun" in out.splitlines(), out
+    assert _age_row(out, "qwen-token-plan") == "", out
+
+
+def test_series_age_is_the_newest_observation_not_the_last_file_line():
+    # `log --observed-at` appends an OLD instant after newer ones: a backfill must not
+    # make a live console look silent — whichever order the file holds.
+    old, new = _ago(days=5), _ago(hours=1)
+    for rows in ([_row("kimi", new), _row("kimi", old)],
+                 [_row("kimi", old), _row("kimi", new)]):
+        _with_ledger(rows)
+        rc, out = _run(tabs.cmd_series, provider=None, days=None, json=False)
+        assert rc == 0, out
+        assert STALE_LINE + "aucun" in out.splitlines(), out
+        assert " j " not in _age_row(out, "kimi"), out
+
+
+def test_series_names_a_provider_whose_dates_are_unreadable():
+    # An age nobody can compute is reported, never skipped: absent from the block, the
+    # provider would read as "nothing to say".
+    _with_ledger(QWEN_GAP + [
+        # A dated row, then an undated one for the same provider: the date it HAS wins.
+        _row("deepseek-payg", _ago(hours=1)),
+        {"provider": "deepseek-payg", "status": "ok", "lines": ["Solde"]},
+        {"provider": "mistral-studio", "status": "ok", "lines": ["Utilisation"]},
+        {"ts": "pas une date", "provider": "mistral-studio", "status": "ok", "lines": ["Usage"]},
+    ])
+    rc, out = _run(tabs.cmd_series, provider=None, days=None, json=False)
+    assert rc == 0, out
+    row = _age_row(out, "mistral-studio")
+    assert "sans date lisible" in row, out
+    assert STALE_LINE + "qwen-token-plan" in out.splitlines(), out   # not counted stale
+    assert out.find(row) < out.find(_age_row(out, "qwen-token-plan")), out  # seen first
+    assert " h" in _age_row(out, "deepseek-payg"), out
+
+
+def test_series_reports_a_future_dated_row_without_calling_it_stale():
+    # A clock ahead of the reader's dates a row "in the future": neither fresh nor
+    # stale — said as such, never clamped to zero.
+    _with_ledger([_row("kimi", _ago(hours=-2))])
+    rc, out = _run(tabs.cmd_series, provider=None, days=None, json=False)
+    assert rc == 0, out
+    assert "à venir" in _age_row(out, "kimi"), out
+    assert STALE_LINE + "aucun" in out.splitlines(), out
+
+
+def test_series_prints_no_stale_line_on_an_empty_ledger():
+    # "aucun" over an empty ledger would read as "every console is fresh" — when in
+    # fact nothing is being read at all.
+    _with_ledger([])
+    rc, out = _run(tabs.cmd_series, provider=None, days=None, json=False)
+    assert rc == 0, out
+    assert "PÉRIMÉS" not in out, out
+
+
+def test_series_json_output_carries_no_age_block():
+    _with_ledger(QWEN_GAP)
+    rc, out = _run(tabs.cmd_series, provider=None, days=None, json=True)
+    assert rc == 0, out
+    assert json.loads(out)[0]["provider"] == "qwen-token-plan"
+    assert "PÉRIMÉS" not in out, out
+
+
+def test_format_age_never_prints_a_figure_without_its_unit():
+    assert tabs._format_age(timedelta(days=2, hours=3, minutes=4)) == "2 j 3 h"
+    assert tabs._format_age(timedelta(hours=25)) == "1 j 1 h"
+    assert tabs._format_age(timedelta(hours=5, minutes=7)) == "5 h 07"
+    assert tabs._format_age(timedelta(minutes=9, seconds=30)) == "9 min"
+    assert tabs._format_age(timedelta(0)) == "0 min"
+
+
+# --- the output must survive the stream it prints to ---------------------------
+#
+# A seat that redirects the output to a file writes the console's code page: cp1252 on a
+# French Windows seat. Under it one character the code page cannot carry — an arrow in
+# the NON INTERPRÉTÉ note, a line older than this block — killed `series` before its
+# last lines, so the PÉRIMÉS names never reached the reader (reproduced on HEAD ea7841b7,
+# 19/12). The script replaces such a character instead; these tests run it as a child,
+# the way a seat does.
+
+_SCRIPT = os.path.join(_HERE, os.pardir, "console-tabs.py")
+
+
+def _child(*argv, ioencoding="cp1252"):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+    env["PYTHONIOENCODING"] = ioencoding
+    return subprocess.run([sys.executable, "-B", *argv], env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+
+def test_series_reaches_its_last_line_on_a_cp1252_stream():
+    # An uninterpreted row (the arrow note), a provider silent for 12 days and a fresh one:
+    # every line of the age block must come out, the PÉRIMÉS one included.
+    path = _with_ledger(QWEN_GAP + [
+        _row("kimi", _ago(minutes=2)),
+        {"ts": _ago(minutes=5), "provider": "zai-glm-coding", "status": "ok",
+         "lines": ["Gestion du plan", "Clé API"], "provenance": "verbatim tab-02"},
+    ])
+    p = _child(_SCRIPT, "series", "--ledger", path)
+    out = p.stdout.decode("cp1252", errors="replace")
+    assert p.returncode == 0, out[-600:]
+    assert "NON INTERPRÉTÉ" in out, out[-600:]
+    assert STALE_LINE + "qwen-token-plan" in out.splitlines(), out[-600:]
+    assert "PÉRIMÉ" in _age_row(out, "qwen-token-plan"), out[-600:]
+
+
+def test_the_script_starts_even_when_stdout_is_missing():
+    # pythonw, a detached host: sys.stdout is None. The reconfigure must be guarded, not
+    # die with AttributeError before main() runs. An empty ledger: `series` answers 0 there
+    # whatever the seat holds.
+    path = _with_ledger([])
+    code = ("import runpy, sys; sys.stdout = None; "
+            "sys.argv = ['console-tabs.py', 'series', '--ledger', %r]; "
+            "runpy.run_path(%r, run_name='__main__')" % (path, os.path.abspath(_MOD_PATH)))
+    p = _child("-c", code, ioencoding="utf-8")
+    out = p.stdout.decode("utf-8", errors="replace")
+    assert p.returncode == 0, out[-600:]
 
 
 # --- publish / shared copy: the series must be readable from another seat -----
