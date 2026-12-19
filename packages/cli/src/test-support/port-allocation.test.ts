@@ -65,7 +65,7 @@ describe("port allocation across in-process test suites", () => {
 /**
  * #1719 — the declaration scan above sees a fixed port only when it is DECLARED
  * under a name containing PORT. These route suites have all moved to an
- * OS-assigned port (41 files, 9 PRs), and this is what keeps them there: the
+ * OS-assigned port (41 files, 13 PRs), and this is what keeps them there: the
  * bind sites themselves are read, from the TypeScript AST.
  */
 const SITES = await bindSites();
