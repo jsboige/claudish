@@ -1689,7 +1689,12 @@ if ($bootAhead -or (-not $measured -and ($bootBoundaryUtc -ne '' -or $bootStartU
 # NOT MEASURED tick, and on the tick's own -BudgetExhausted only to block a
 # growth: a measured tick that used its whole budget holds instead of growing.
 $budgetExhaustedAfterRead = ($res.Ok -and $budgetExhausted)
-$nextSlice = Get-FailoverNextSlice -CurrentSlice $currentSlice -DefaultSlice $SliceMinutes -MinSlice $MinSliceMinutes -LogsKilled $logsKilled -Measured $measured -SliceSaturated $sliceSaturated -RoomToDouble $roomToDouble -BudgetExhausted $budgetExhausted -BudgetExhaustedAfterRead $budgetExhaustedAfterRead -EffectiveMinutes (Get-FailoverWindowMinutes -SinceUtc $sinceUtc -UntilUtc $untilUtc)
+# #1816: the LENGTH of the tick against the budget its calls share. The flag
+# above is set only when a call was skipped; a tick can spend 96 of its 100 s
+# in the tail ladder without skipping one, on a 1.0 s door-1 read that says
+# "room". The governor needs both: the read against its bound, and the tick
+# against its budget. Read on the collector's own clock, at the decision.
+$nextSlice = Get-FailoverNextSlice -CurrentSlice $currentSlice -DefaultSlice $SliceMinutes -MinSlice $MinSliceMinutes -LogsKilled $logsKilled -Measured $measured -SliceSaturated $sliceSaturated -RoomToDouble $roomToDouble -BudgetExhausted $budgetExhausted -BudgetExhaustedAfterRead $budgetExhaustedAfterRead -TickElapsedSec (Get-CollectorElapsedSec) -TickBudgetSec $BudgetSec -EffectiveMinutes (Get-FailoverWindowMinutes -SinceUtc $sinceUtc -UntilUtc $untilUtc)
 $logsReadText = $logsReadSec.ToString('0.0', $Invariant)
 
 # NDJSON, one record per kept line: the LINE's own docker timestamp (not the

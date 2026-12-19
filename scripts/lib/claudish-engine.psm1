@@ -4722,6 +4722,23 @@ function Get-FailoverNextSlice {
         projected to fit, and a kill followed by a slow half-slice reads as
         "this size does not fit", not as "try again".
 
+        RoomToDouble measures the READ (#1816). On a backlog window the read
+        is not the cost of the tick: measured on the hub, 19/12 05:16:04Z, a
+        15-minute tick closed its window on a 1.0 s door-1 read (room under
+        any bound), skipped no bounded call, and still spent 96.1 s of its
+        100 s budget - in the tail ladder, whose whole-log rung closes every
+        window of a backlog. It doubled the slice on the read alone, and the
+        30-minute tick that followed spent 121.7 s. The growth therefore
+        needs a second room: the TICK's own length against its budget, the
+        same projection - twice the tick must fit. TickElapsedSec and
+        TickBudgetSec carry it; a negative elapsed, or a budget of zero or
+        less, is "not measured" and leaves the decision of #1605 unchanged.
+        The projection is conservative on purpose: the fixed part of a tick
+        does not double with the slice, so a tick can be too long to double
+        here while its doubled slice would fit - it then holds a rung it
+        might have kept, where a growth decided on the read alone is a guess
+        about the ladder. A skipped call is read first and keeps its reason.
+
         Below the schedule the LAG grows (a 5-minute slice read while 15
         minutes of new lines arrive), so the floor is not a place to live:
         once the reads are fast again, 5 -> 10 -> 20 -> 30 is climbed in three
@@ -4760,7 +4777,9 @@ function Get-FailoverNextSlice {
         [bool]$RoomToDouble = $false,
         [bool]$BudgetExhausted = $false,
         [bool]$BudgetExhaustedAfterRead = $false,
-        [double]$EffectiveMinutes = -1
+        [double]$EffectiveMinutes = -1,
+        [double]$TickElapsedSec = -1,
+        [double]$TickBudgetSec = 0
     )
     $cap = [Math]::Max(1, $DefaultSlice)
     $floor = [Math]::Max(1, [Math]::Min($MinSlice, $cap))
@@ -4808,6 +4827,14 @@ function Get-FailoverNextSlice {
         # grew to 20, and 20 ended untested).
         if ($BudgetExhausted) {
             return [PSCustomObject]@{ SliceMinutes = $current; Reason = 'held-budget-exhausted' }
+        }
+        # #1816: the TICK must have room too. The flag above is set only when a
+        # call was SKIPPED, which needs fewer than 2 s left: a tick that spent
+        # 96 of its 100 s without skipping one grew on its 1.0 s read. Same
+        # projection on the whole tick - twice the tick must fit the budget.
+        # Not measured (a negative elapsed, a null budget): no opinion.
+        if (($TickElapsedSec -ge 0) -and ($TickBudgetSec -gt 0) -and ((2 * $TickElapsedSec) -gt $TickBudgetSec)) {
+            return [PSCustomObject]@{ SliceMinutes = $current; Reason = 'held-tick-too-long-to-double' }
         }
         $next = [int][Math]::Min($cap, $current * 2)
         $reason = if ($next -gt $current) { 'grown-after-clean-slice' } else { 'held-at-default' }
