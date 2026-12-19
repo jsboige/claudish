@@ -83,6 +83,7 @@ import {
   nominalQueueWaitMs,
   classifyConcurrencyRefusal,
   CONCURRENCY_REFUSAL_SKIP_DETAIL,
+  NOMINAL_QUEUE_SKIP_DETAIL,
   isStepSkipEligible,
   isCascadeWalkEligible,
   concurrencyPatienceDisabled,
@@ -1486,7 +1487,11 @@ export class ComposedHandler implements ModelHandler {
             `[NominalQueue] provider=${this.provider.displayName} model=${this.targetModel} waited=${error.waitedMs}ms bound=${nominalBoundMs}ms — no concurrency slot, 529 for the client to retry (#1651)`,
             true // forceConsole — operational event, countable marker
           );
-          const response = this.buildBusySkipResponse(c, error);
+          // #1808 (b) review R1: the skip detail carries the dedicated token
+          // (`nominal=1`) — the route's overflow branches key on the queue's
+          // OWN answer, and status 529 + reason `busy` is also what a
+          // concurrency refusal (#679) and the #654 budget synth wear.
+          const response = this.buildBusySkipResponse(c, error, NOMINAL_QUEUE_SKIP_DETAIL);
           response.headers.set(UPSTREAM_ERROR_HEADER, UPSTREAM_ERROR_MARKER);
           return response;
         }
@@ -2646,9 +2651,12 @@ export class ComposedHandler implements ModelHandler {
    * the cascade advances past a non-last step with no failure mark. Last step
    * and non-cascade callers surface it as an ordinary retryable overload.
    * #1651: the role nominal's bounded wait answers the same 529, plus the
-   * relayed-upstream marker set by the caller.
+   * relayed-upstream marker set by the caller. #1808 (b): `extraDetail` is
+   * appended to the skip detail after a `; ` — the nominal branch passes
+   * `NOMINAL_QUEUE_SKIP_DETAIL` so the route can tell the queue's own answer
+   * from an upstream overload's `busy` 529 (`isNominalQueueExpiry`).
    */
-  private buildBusySkipResponse(c: Context, err: StepBusyError): Response {
+  private buildBusySkipResponse(c: Context, err: StepBusyError, extraDetail?: string): Response {
     const response = c.json(
       wrapAnthropicError(
         529,
@@ -2660,7 +2668,10 @@ export class ComposedHandler implements ModelHandler {
     response.headers.set("Retry-After", "2");
     response.headers.set(
       STEP_SKIP_HEADER,
-      encodeStepSkipHeader("busy", `wait=${err.waitedMs}ms label=${err.label}`)
+      encodeStepSkipHeader(
+        "busy",
+        `wait=${err.waitedMs}ms label=${err.label}${extraDetail ? `; ${extraDetail}` : ""}`
+      )
     );
     return response;
   }
