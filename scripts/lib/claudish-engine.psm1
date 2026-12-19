@@ -3871,8 +3871,15 @@ function Get-Sha256Counted {
           Complete  the stream delivered at least the announced size and no
                     read failed
           Error     the open/read failure message, or $null
+        -OpenStream is how the file is opened (default: File::OpenRead,
+        FileShare.Read, like Get-FileHash - a concurrent writer is refused
+        (open failure, named), never hashed as a moving target). A test
+        passes a scriptblock that hands back a stream whose Length announces
+        more than its Read delivers - then 0, with NO exception: a clean end
+        of stream before the announced size is still not a complete read.
     #>
-    param([Parameter(Mandatory)] [string]$Path)
+    param([Parameter(Mandatory)] [string]$Path, [scriptblock]$OpenStream)
+    if (-not $OpenStream) { $OpenStream = { param($p) [System.IO.File]::OpenRead($p) } }
     $sha    = [System.Security.Cryptography.SHA256]::Create()
     $fs     = $null
     $bytes  = [long]0
@@ -3881,9 +3888,7 @@ function Get-Sha256Counted {
     $err    = $null
     $buf    = New-Object byte[] 65536
     try {
-        # FileShare.Read, like Get-FileHash: a concurrent writer is refused
-        # (open failure, named), never hashed as a moving target.
-        $fs = [System.IO.File]::OpenRead($Path)
+        $fs = & $OpenStream $Path
         $opened = $true
         $len = [long]$fs.Length
         while ($true) {

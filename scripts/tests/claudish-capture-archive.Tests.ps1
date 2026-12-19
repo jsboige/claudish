@@ -1252,6 +1252,33 @@ Describe 'off-site sha256 manifest (#389) — engine functions' {
     $script:ShortRead = @('BC1DD259PREFIX', 113090, 3389399, $true, $false, $null)
     $script:FullRead  = @('0A524280FULLHASH', 3389399, 3389399, $true, $true, $null)
     $script:NoOpen    = @('E3B0C442', 0, $null, $false, $false, 'sharing violation')
+
+    # #1795 CR - a stream that stops CLEANLY before the size it announces:
+    # Length says $AnnouncedSize, Read hands back $Deliver bytes and then 0,
+    # with NO exception at all. The NTFS lock above makes Read THROW (so
+    # Complete fell to false on -not $err); this is the shape the 18/12
+    # reading on ai-01 had - no 'last error' in its line - where the byte
+    # count alone decides Complete. Handed to Get-Sha256Counted through its
+    # -OpenStream parameter; duck-typed (Length, Read, Dispose are all the
+    # reader calls), so both interpreters run it with no Add-Type.
+    function New-ShortStream {
+        param([long]$AnnouncedSize, [int]$Deliver)
+        $state = @{ pos = 0; fill = (New-Object byte[] $Deliver) }
+        $stream = [pscustomobject]@{ Length = $AnnouncedSize }
+        # One buffer per call, like a FileStream: 0 comes only once every
+        # byte to deliver has been handed over (a one-shot stream would stop
+        # at the reader's first 64 KiB buffer, whatever $Deliver says).
+        $stream | Add-Member -MemberType ScriptMethod -Name Read -Value ({
+            param($buffer, $offset, $count)
+            if ($state.pos -ge $state.fill.Length) { return 0 }
+            $n = [Math]::Min($state.fill.Length - $state.pos, [int]$count)
+            [Array]::Copy($state.fill, $state.pos, $buffer, $offset, $n)
+            $state.pos += $n
+            return $n
+        }.GetNewClosure())
+        $stream | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
+        return $stream
+    }
     }
 
     It 'Get-Sha256Counted: a whole file hashes like Get-FileHash and counts every byte (a short Read is not an end of stream)' {
@@ -1295,6 +1322,45 @@ Describe 'off-site sha256 manifest (#389) — engine functions' {
         $r.Bytes    | Should -Be 0
         $r.Length   | Should -BeNullOrEmpty
         $r.Error    | Should -Not -BeNullOrEmpty
+    }
+
+    It '#1795 CR: a stream that ends CLEANLY before the announced size (Read returns 0, no exception) is NOT complete - the byte count decides, never the absence of an error' {
+        # What the 18/12 reading on ai-01 looked like: 113090 of 3389399
+        # bytes, 3 of 3 tries, no 'last error' in the line. Without the
+        # byte-count clause the read would be Complete and the night would
+        # hash the prefix (CONTENT DRIFT) - the confusion #1795 corrects.
+        $open = { param($p) New-ShortStream -AnnouncedSize 3389399 -Deliver 113090 }
+        $r = Get-Sha256Counted -Path 'x.7z' -OpenStream $open
+        $r.Opened   | Should -BeTrue
+        $r.Error    | Should -BeNullOrEmpty
+        $r.Bytes    | Should -Be 113090
+        $r.Length   | Should -Be 3389399
+        $r.Complete | Should -BeFalse
+    }
+
+    It '#1795 CR: a clean short read is still named SHORT READ, with no last error to print, and never CONTENT DRIFT' {
+        $open = { param($p) New-ShortStream -AnnouncedSize 3389399 -Deliver 113090 }
+        $reader = { param($p) Get-Sha256Counted -Path $p -OpenStream $open }.GetNewClosure()
+        $rr = Get-ShaRecheckRead -Path 'x.7z' -Record ([pscustomobject]@{ sha256 = '0A52428053E6'; bytes = 3389399 }) -Tries 3 -RetryDelayMs 0 -Reader $reader
+        $rr.Complete   | Should -BeFalse
+        $rr.Tries      | Should -Be 3
+        $rr.Incomplete | Should -Be 3
+        $rr.Opened     | Should -BeTrue
+        $rr.Error      | Should -BeNullOrEmpty
+        $rr.Bytes      | Should -Be 113090
+        $rr.Line | Should -Match '^SHORT READ at destination \(113090 of 3389399 bytes read, 3 of 3 tries stopped early, recorded 3389399 bytes, recorded 0A524280\.\., live [0-9A-F]{8}\.\.\) - the stream stopped before the size the file system announces: the archive is NOT verified'
+        $rr.Line | Should -Not -Match 'last error:'
+        $rr.Line | Should -Not -Match 'CONTENT DRIFT'
+    }
+
+    It '#1795 CR control: the same stream delivering every announced byte is complete (the count passes, with no error)' {
+        $open = { param($p) New-ShortStream -AnnouncedSize 100000 -Deliver 100000 }
+        $r = Get-Sha256Counted -Path 'x.7z' -OpenStream $open
+        $r.Opened   | Should -BeTrue
+        $r.Error    | Should -BeNullOrEmpty
+        $r.Bytes    | Should -Be 100000
+        $r.Length   | Should -Be 100000
+        $r.Complete | Should -BeTrue
     }
 
     It 'Get-ShaRecheckRead: a first read that stops early is read again; the full retry carries its own hash and a retry note' {
