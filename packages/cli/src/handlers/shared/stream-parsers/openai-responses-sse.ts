@@ -6,7 +6,7 @@
  *   response.output_text.delta → content text
  *   response.output_item.added → new item (function_call, reasoning)
  *   response.function_call_arguments.delta → tool argument streaming
- *   response.reasoning_summary_text.delta → thinking output
+ *   response.reasoning_summary_text.delta → thinking output (a `thinking` block, #1819)
  *   response.output_item.done → close tool_use block
  *   response.completed / response.done → final usage
  */
@@ -285,9 +285,20 @@ export function createResponsesStreamHandler(
   // turn of the Codex lane.
   let nextBlockIndex = 0;
   let textBlockIndex: number | null = null;
+  // #1819: the reasoning summary's own block — a `thinking` block, the shape
+  // this file's header always announced and the one every other reasoning lane
+  // speaks (block-writer `openThinking`). It used to ride `textBlockIndex`:
+  // the summary left as ANSWER text, fused with the answer when that had
+  // already started, and the client echoed it back as the assistant's own
+  // words. One prose block at a time: opening one kind closes the other.
+  let thinkingBlockIndex: number | null = null;
   let inputTokens = 0;
   let outputTokens = 0;
   let cacheReadTokens = 0;
+  // Answer text OR summary prose was emitted. Its ONE reader is the
+  // EOF-WITHOUT-COMPLETION marker (`text=`), where it means "the client had
+  // received prose before the body ended": a summary keeps setting it, so the
+  // marker means the same thing on both sides of #1819's change of block type.
   let hasTextContent = false;
   let hasToolUse = false;
   let lastActivity = Date.now();
@@ -404,11 +415,22 @@ export function createResponsesStreamHandler(
         }
       };
 
+      // #1819 — one prose block at a time, the block-writer rule
+      // (block-writer.ts): opening one kind closes the other, and every close
+      // path stops both. Each is a no-op when its block is not open.
+      const closeTextBlock = () => {
+        if (textBlockIndex === null) return;
+        send("content_block_stop", { type: "content_block_stop", index: textBlockIndex });
+        textBlockIndex = null;
+      };
+      const closeThinkingBlock = () => {
+        if (thinkingBlockIndex === null) return;
+        send("content_block_stop", { type: "content_block_stop", index: thinkingBlockIndex });
+        thinkingBlockIndex = null;
+      };
       const closeOpenBlocks = () => {
-        if (textBlockIndex !== null) {
-          send("content_block_stop", { type: "content_block_stop", index: textBlockIndex });
-          textBlockIndex = null;
-        }
+        closeTextBlock();
+        closeThinkingBlock();
         for (const fnCall of new Set(functionCalls.values())) {
           if (!closedFunctionBlocks.has(fnCall.index)) {
             send("content_block_stop", { type: "content_block_stop", index: fnCall.index });
@@ -519,6 +541,7 @@ export function createResponsesStreamHandler(
           retryAttempts >= retryBackoff.length ||
           nextBlockIndex !== 0 ||
           textBlockIndex !== null ||
+          thinkingBlockIndex !== null ||
           functionCalls.size !== 0
         ) {
           return false;
@@ -650,6 +673,8 @@ export function createResponsesStreamHandler(
 
               if (event.type === "response.output_text.delta") {
                 if (textBlockIndex === null) {
+                  // #1819: the answer never fuses into the summary's block.
+                  closeThinkingBlock();
                   textBlockIndex = nextBlockIndex++;
                   send("content_block_start", {
                     type: "content_block_start",
@@ -674,11 +699,10 @@ export function createResponsesStreamHandler(
                   const fnName = opts.toolNameMap?.get(rawFnName) || rawFnName;
                   // Close the text block (if open) BEFORE taking the next
                   // index, so text+tools yields 0,1,2,… with no gap and the
-                  // text block is stopped exactly once.
-                  if (textBlockIndex !== null) {
-                    send("content_block_stop", { type: "content_block_stop", index: textBlockIndex });
-                    textBlockIndex = null;
-                  }
+                  // text block is stopped exactly once (#1819: the summary's
+                  // block too).
+                  closeTextBlock();
+                  closeThinkingBlock();
                   const fnIndex = nextBlockIndex++;
 
                   const fnCallData: FnCallState = {
@@ -721,19 +745,34 @@ export function createResponsesStreamHandler(
                 }
               } else if (event.type === "response.reasoning_summary_text.delta") {
                 reasoning.summary++;
-                if (textBlockIndex === null) {
-                  textBlockIndex = nextBlockIndex++;
+                if (thinkingBlockIndex === null) {
+                  // #1819 (site 2 of #1208) — the summary is the model's
+                  // REASONING, not its answer: it leaves as a `thinking` block,
+                  // the house shape of every other reasoning lane. As answer
+                  // text it prefixed the answer, fused with it when the answer
+                  // had already started, and rode the client's own history back
+                  // as the assistant's words. A thinking block is not replayed
+                  // by the Codex reader (only a CARRIED signature is), so the
+                  // next request carries the answer alone — the summary is
+                  // still not sent back to the backend (that replay is a
+                  // separate decision, unmeasured).
+                  //
+                  // WHEN is unchanged: live, as the deltas arrive. The block is
+                  // client-visible, so it closes the transparent-retry window
+                  // exactly as the text block did before.
+                  closeTextBlock();
+                  thinkingBlockIndex = nextBlockIndex++;
                   send("content_block_start", {
                     type: "content_block_start",
-                    index: textBlockIndex,
-                    content_block: { type: "text", text: "" },
+                    index: thinkingBlockIndex,
+                    content_block: { type: "thinking", thinking: "" },
                   });
                   hasTextContent = true;
                 }
                 send("content_block_delta", {
                   type: "content_block_delta",
-                  index: textBlockIndex,
-                  delta: { type: "text_delta", text: event.delta || "" },
+                  index: thinkingBlockIndex,
+                  delta: { type: "thinking_delta", thinking: event.delta || "" },
                 });
               } else if (event.type === "response.function_call_arguments.delta") {
                 const fnCall = resolveFunctionCall({
@@ -957,6 +996,7 @@ export function createResponsesStreamHandler(
                     retryAttempts < retryBackoff.length &&
                     nextBlockIndex === 0 &&
                     textBlockIndex === null &&
+                    thinkingBlockIndex === null &&
                     functionCalls.size === 0;
                   logPolicyRefusal({
                     lane: "responses",
@@ -1069,10 +1109,8 @@ export function createResponsesStreamHandler(
           );
         }
 
-        if (textBlockIndex !== null) {
-          send("content_block_stop", { type: "content_block_stop", index: textBlockIndex });
-          textBlockIndex = null;
-        }
+        closeTextBlock();
+        closeThinkingBlock();
         // Idempotent: a stream that completed already handed the blobs over in
         // the terminal branch. This covers a body that ends without one.
         handOverCarriedReasoning();
