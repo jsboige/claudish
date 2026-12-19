@@ -71,7 +71,16 @@
  *    overflow value: served in 150 ms with the nominal's own line).
  *  - o6: arm the overflow value where both bounds are set (drop the min) ⇒
  *    O8 red (150 ms armed where #1651 says 100 ms).
- *  - reader strictness: `step-skip.test.ts` (#1808 describe).
+ *  - o7 (review R1, CR 7869104022): key both overflow branches on the armed
+ *    flag alone — drop the `isNominalQueueExpiry` token ⇒ O9 red (a free-slot
+ *    503 logs OVERFLOW and no WALK line), O10 red (the last rung is withheld
+ *    from an upstream 503) and O11 red (the nominal 1302's busy 529 reads as
+ *    an overflow).
+ *  - o8 (review R1): weaken the token to `reason === "busy"` (529) ⇒ O11 red
+ *    — a concurrency refusal's 529 wears `busy; code=1302`; O9/O10 stay green
+ *    (a 503 conversion carries no skip header at all).
+ *  - reader strictness: `step-skip.test.ts` (#1808 describe, and
+ *    `isNominalQueueExpiry`'s own).
  *  - Not pinned: the native-lane term of the arming — the native transport
  *    builds no limiter, so no native request can queue today; the term
  *    mirrors the walk's own guard (a future limiter must not reopen it).
@@ -199,6 +208,15 @@ function zai1302(message = "Rate limit reached for requests"): Response {
     status: 429,
     headers: { "content-type": "application/json" },
   });
+}
+
+/** #1808 (b) review R1 — an UPSTREAM overload, never our queue: HTTP 503
+ * `server_error`, a shape `isOverloadWalkClass` answers to on the nominal. */
+function upstreamOverloaded503(): Response {
+  return new Response(
+    JSON.stringify({ error: { type: "server_error", message: "The server is overloaded" } }),
+    { status: 503, headers: { "content-type": "application/json" } }
+  );
 }
 
 /** #679 — the control sibling: the 5-hour USAGE wall (1308) is a quota wall
@@ -1654,6 +1672,104 @@ describe("#1808 (b) — a bounded nominal slot wait overflows into the NON-LAST 
     expect(calls.s1 ?? 0).toBe(0);
     release();
     await r1p;
+  }, 30_000);
+
+  // REVIEW R1 (CR 7869104022) — THE KNOB BOUNDS OUR QUEUE, NEVER AN UPSTREAM'S
+  // OVERLOAD. Pin 1: knob armed, slot FREE, nominal upstream 503 → the
+  // ordinary #299-B walk: one `WALK sonnet one-shot` line, zero OVERFLOW
+  // lines. Pre-fix this read `OVERFLOW … gave no concurrency slot within
+  // 150ms` although no slot was ever waited for, and the WALK population lost
+  // the request.
+  test("O9 (R1): knob armed, slot free, nominal upstream 503 → the ordinary WALK one-shot, zero OVERFLOW lines", async () => {
+    await spin({ sonnet: NOMINAL });
+    nominalOn(NOMINAL, TWO_STEPS);
+    process.env.CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS = "150";
+    // The 503 opens the patient backoff (~305 s at the production spread).
+    setPatientBackoffTimingsForTests({ maxRetries: 1, baseDelayMs: 5 });
+    try {
+      upstreamAnswer.b0 = () => upstreamOverloaded503();
+      const r = await postMessage({ session: "o9" });
+      expect(r.status).toBe(200);
+      expect(await responseText(r)).toContain("ok-from-s0");
+      expect(calls.b0).toBeGreaterThanOrEqual(1); // called at once on a free slot
+      expect(queueLines()).toEqual([]); // no bounded wait ever ran
+      expect(overflowLines()).toEqual([]);
+      const walk = markerLog.filter((l) => l.includes("WALK sonnet one-shot"));
+      expect(walk.length).toBe(1);
+      expect(walk[0]).toContain("HTTP 529"); // the handler's overload conversion
+      expect(walk[0]).toContain("→ s0-ep@fake-s0 (step 0)");
+      expect(calls.s0).toBe(1);
+      expect(calls.s1 ?? 0).toBe(0); // never the last rung
+    } finally {
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
+
+  // Pin 2: knob armed, the ONLY servable rung at walk time is the last one
+  // (step 0 benched inside the nominal's upstream answer — AFTER the arming
+  // probe had seen it servable), nominal upstream 503 → the last rung serves
+  // (200), exactly as with the knob unset. Pre-fix the withheld branch fired
+  // on the armed flag alone: 529, s1 never called.
+  test("O10 (R1): knob armed, only the last rung servable at walk time, nominal upstream 503 → the last rung serves, as with the knob unset", async () => {
+    await spin({ sonnet: NOMINAL });
+    setPatientBackoffTimingsForTests({ maxRetries: 1, baseDelayMs: 5 });
+    const benchOnNominal = () => {
+      markStepFailed("sonnet", 0, "o10: step 0 benched inside the nominal's upstream answer");
+      return upstreamOverloaded503();
+    };
+    try {
+      // Control — the knob unset: the #299-B walk serves the last rung.
+      nominalOn(NOMINAL, TWO_STEPS);
+      upstreamAnswer.b0 = benchOnNominal;
+      const ctl = await postMessage({ session: "o10-control" });
+      expect(ctl.status).toBe(200);
+      expect(await responseText(ctl)).toContain("ok-from-s1");
+      expect(calls.s0 ?? 0).toBe(0);
+      expect(calls.s1).toBe(1);
+      expect(overflowLines()).toEqual([]);
+
+      // Knob armed: fresh role state (step 0 servable at the arming probe),
+      // then the nominal's own upstream answer benches it.
+      calls = {};
+      markerLog = [];
+      nominalOn(NOMINAL, TWO_STEPS);
+      process.env.CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS = "150";
+      upstreamAnswer.b0 = benchOnNominal;
+      const r = await postMessage({ session: "o10-armed" });
+      expect(r.status).toBe(200);
+      expect(await responseText(r)).toContain("ok-from-s1");
+      expect(calls.s0 ?? 0).toBe(0);
+      expect(calls.s1).toBe(1);
+      expect(overflowLines()).toEqual([]);
+      const walk = markerLog.filter((l) => l.includes("WALK sonnet one-shot"));
+      expect(walk.length).toBe(1);
+      expect(walk[0]).toContain("→ s1-ep@fake-s1 (step 1)");
+    } finally {
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
+
+  // REVIEW R1 — `reason === "busy"` ALONE IS NOT THE DISCRIMINATOR: a nominal
+  // upstream concurrency refusal converts to 529 + `busy; code=1302` — the
+  // status and the reason are shared with our queue's answer. Only the token
+  // keeps the populations apart; pre-fix this logged OVERFLOW.
+  test("O11 (R1): knob armed, nominal upstream 1302 → WALK one-shot, zero OVERFLOW lines (busy is shared)", async () => {
+    await spin({ sonnet: NOMINAL });
+    nominalOn(NOMINAL, TWO_STEPS);
+    process.env.CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS = "150";
+    upstreamAnswer.b0 = () =>
+      zai1302("Your account has reached its rate limit (concurrency/RPM). Please try again later.");
+    const r = await postMessage({ session: "o11" });
+    expect(r.status).toBe(200);
+    expect(await responseText(r)).toContain("ok-from-s0");
+    expect(queueLines()).toEqual([]); // no bounded wait ever ran
+    expect(overflowLines()).toEqual([]);
+    const walk = markerLog.filter((l) => l.includes("WALK sonnet one-shot"));
+    expect(walk.length).toBe(1);
+    expect(walk[0]).toContain("→ s0-ep@fake-s0 (step 0)");
+    expect(calls.b0).toBe(1);
+    expect(calls.s0).toBe(1);
+    expect(calls.s1 ?? 0).toBe(0);
   }, 30_000);
 });
 

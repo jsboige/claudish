@@ -21,6 +21,8 @@ import {
   markNominalQueueAttempt,
   nominalQueueWaitMs,
   readNominalOverflowMs,
+  isNominalQueueExpiry,
+  NOMINAL_QUEUE_SKIP_DETAIL,
 } from "./step-skip.js";
 
 const body = (error: unknown) => JSON.stringify(error);
@@ -225,5 +227,40 @@ describe("nominal queue mark (#1651) — request-scoped, 0 clears", () => {
     expect(nominalQueueWaitMs(b)).toBeUndefined();
     markNominalQueueAttempt(a, 0);
     expect(nominalQueueWaitMs(a)).toBeUndefined();
+  });
+});
+
+describe("isNominalQueueExpiry (#1808 b, review R1) — the queue's OWN 529, by its token", () => {
+  const r = (status: number, skip?: string) =>
+    new Response("{}", { status, headers: skip ? { [STEP_SKIP_HEADER]: skip } : {} });
+  const token = `busy; wait=150ms label=gc@glm-5.4; ${NOMINAL_QUEUE_SKIP_DETAIL}`;
+
+  test("529 + busy + the nominal token is the queue's own answer", () => {
+    expect(isNominalQueueExpiry(r(529, token))).toBe(true);
+    // Token order inside the detail is free (the header is a token list).
+    expect(isNominalQueueExpiry(r(529, `busy; ${NOMINAL_QUEUE_SKIP_DETAIL}; wait=150ms`))).toBe(true);
+  });
+
+  // Mutation: drop the token check and keep `reason === "busy"` ⇒ these go red
+  // (and the route's O11): a concurrency refusal's 529 and the #654 budget
+  // synth wear the same reason.
+  test("a busy 529 WITHOUT the token is not the queue's — 1302 annotation, plain bounded step, budget synth", () => {
+    expect(isNominalQueueExpiry(r(529, "busy; code=1302"))).toBe(false);
+    expect(isNominalQueueExpiry(r(529, "busy; wait=2000ms label=b0-ep@fake-b0"))).toBe(false);
+    expect(isNominalQueueExpiry(r(529, "busy; est=10 sum=10/100 reason=budget"))).toBe(false);
+    expect(isNominalQueueExpiry(r(529, "busy"))).toBe(false);
+    expect(isNominalQueueExpiry(r(529, `busy; wait=150ms label=x; ${NOMINAL_QUEUE_SKIP_DETAIL}0`))).toBe(false);
+  });
+
+  test("status gate: the token on another status (or no header at all) never matches", () => {
+    expect(isNominalQueueExpiry(r(429, token))).toBe(false);
+    expect(isNominalQueueExpiry(r(503, token))).toBe(false);
+    expect(isNominalQueueExpiry(r(200, token))).toBe(false);
+    expect(isNominalQueueExpiry(r(529))).toBe(false);
+  });
+
+  test("another reason carrying the token does not match", () => {
+    expect(isNominalQueueExpiry(r(529, `context; ${NOMINAL_QUEUE_SKIP_DETAIL}`))).toBe(false);
+    expect(isNominalQueueExpiry(r(529, `media; ${NOMINAL_QUEUE_SKIP_DETAIL}`))).toBe(false);
   });
 });

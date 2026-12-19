@@ -168,6 +168,7 @@ import {
   readNominalQueueWaitMs,
   markNominalQueueAttempt,
   readNominalOverflowMs,
+  isNominalQueueExpiry,
   markStepSkipEligible,
   markCascadeWalkEligible,
   isConcurrencyRefusalWalk,
@@ -2602,7 +2603,9 @@ export async function createProxyServer(
       // #1808 (b): the OVERFLOW bound THIS attempt's nominal wait was armed
       // with (0 = not armed). Declared at the iteration's level for the same
       // reason: the walk block below, outside the `else`, reads it after the
-      // attempt — it is what tells an overflow's busy 529 from #1651's.
+      // attempt. It gates the overflow with the response's own token
+      // (`isNominalQueueExpiry`, review R1): the response must be the queue's
+      // answer, never an upstream's overload reaching the same block.
       let nominalOverflowMs = 0;
       let persistenceApplied = false;
       // #1773: what `system` was before THIS attempt's notes — the #747 serving
@@ -3223,7 +3226,17 @@ export async function createProxyServer(
           // nominal's marked 529 is then the client's answer — retryable, and
           // a relay passes it through (#1213) — never a paid walk into PAYG.
           // The same line makes the corner countable.
-          if (walk && nominalOverflowMs > 0 && walk.stepIndex === rule.steps.length - 1) {
+          //
+          // #1808 (b) review R1: both overflow branches below apply to the
+          // QUEUE's own 529 ALONE (`isNominalQueueExpiry` — the `nominal=1`
+          // detail token the #1651 branch sets). With the knob armed, an
+          // upstream that overloads on a FREE slot reaches this same block
+          // carrying a 503/529/1302 — no token — and keeps the #299-B walk
+          // untouched: its `WALK … one-shot` line, the last rung included.
+          // Status, reason `busy` and the #1213 marker are each shared with
+          // those upstream shapes; the token is not.
+          const nominalQueueExpiry = nominalOverflowMs > 0 && isNominalQueueExpiry(response);
+          if (walk && nominalQueueExpiry && walk.stepIndex === rule.steps.length - 1) {
             log(
               `[Failover] OVERFLOW ${role} withheld — nominal ${requestedModel} gave no concurrency slot within ${nominalOverflowMs}ms, only the last rung is servable now; the 529 is the client's answer (#1808)`,
               true // forceConsole — operational event, countable marker
@@ -3236,7 +3249,7 @@ export async function createProxyServer(
             // countable line, so the two populations stay apart (`WALK …
             // one-shot` = an upstream's own overload; `OVERFLOW` = our queue).
             log(
-              nominalOverflowMs > 0
+              nominalQueueExpiry
                 ? `[Failover] OVERFLOW ${role} — nominal ${requestedModel} gave no concurrency slot within ${nominalOverflowMs}ms → ${walk.concrete} (step ${walk.stepIndex}), no failure state (#1808)`
                 : `[Failover] WALK ${role} one-shot (HTTP ${response.status} on nominal ${requestedModel}) → ${walk.concrete} (step ${walk.stepIndex})${boundedPatienceMs > 0 ? ` (#1477 bounded patience ${boundedPatienceMs}ms exhausted)` : ""}`,
               true

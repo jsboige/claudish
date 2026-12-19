@@ -15,7 +15,9 @@
  *     short-circuited by the learned cap), with `est=`/`cap=` detail for the
  *     countable marker;
  *   - `busy` on the bounded 529 the handler answers when the step attempt's
- *     concurrency wait expires, with `wait=`/`label=` detail;
+ *     concurrency wait expires, with `wait=`/`label=` detail — and on the
+ *     role NOMINAL's own bounded wait (#1651), where the detail also ends
+ *     with `nominal=1` (`isNominalQueueExpiry`, #1808 b);
  *   - `media` on the engine's per-prompt image cap (#575 — vLLM refuses "At
  *     most N image(s)"), with `images=`/`cap=`/`param=` detail. The status
  *     stays 400: nothing about the prompt's SIZE is wrong, so the #79
@@ -306,6 +308,36 @@ export function readNominalOverflowMs(env: NodeJS.ProcessEnv = process.env): num
   if (!/^\d+$/.test(raw)) return 0;
   const n = Number.parseInt(raw, 10);
   return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * The detail token ONLY the role NOMINAL's own queue expiry carries: the #1651
+ * handler branch appends it to the header `buildBusySkipResponse` writes — the
+ * one place that knows the bound which expired was the nominal's mark — so
+ * the wire reads `busy; wait=<n>ms label=<label>; nominal=1`.
+ */
+export const NOMINAL_QUEUE_SKIP_DETAIL = "nominal=1";
+
+/**
+ * Is THIS response the role nominal's own queue expiry — the bounded 529 the
+ * handler answered when a nominal-marked slot wait ran out (#1651's wire)? It
+ * is what tells "OUR queue timed out" apart from "the upstream overloaded",
+ * and the token is the only thing that can: a 529 with reason `busy` is also
+ * what a concurrency refusal takes once its patience ran (#679, #1111 —
+ * `code=1302`) and what the #654 endpoint-budget synth is, and the
+ * relayed-upstream marker (#1213) rides the nominal's own 529 AND every
+ * provider 5xx passed through. Status, reason and marker are each shared;
+ * only this token is not. Read from the header, never from the body (the
+ * handler has already re-enveloped it).
+ */
+export function isNominalQueueExpiry(response: Response): boolean {
+  if (response.status !== 529) return false;
+  const skip = readStepSkip(response);
+  if (skip?.reason !== "busy" || !skip.detail) return false;
+  return skip.detail
+    .split(";")
+    .map((t) => t.trim())
+    .includes(NOMINAL_QUEUE_SKIP_DETAIL);
 }
 
 // ── Step-eligibility marker, request-scoped (#679) ────────────────────────────
