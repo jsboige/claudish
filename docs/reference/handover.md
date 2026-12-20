@@ -113,7 +113,10 @@ coordinateur la porte entre-temps dans son entrée `ASK-USER` du `global`.
   session sans tuer son processus laisse le cron tirer (constaté par le user, 20/12). La session
   qui reprend est le siège quand même et ne l'attend pas ; l'ancienne cède à son prochain réveil
   (`[REPRISE]`, `docs/reference/lane-surveillance.md` § stop-for-handover). `/reprise` recrée le
-  cron ; une lane qui démarre sans cron le dit dans son rapport.
+  cron ; une lane qui démarre sans cron le dit dans son rapport. Ce que faisait la session
+  précédente, ses crons encore armés et le siège désigné se lisent avec
+  `python scripts/seat-takeover.py --workspace <dossier de la lane>` (lecture seule,
+  `docs/reference/ops-scripts.md` § Seat takeover).
 - **Une tâche planifiée extérieure** (tâche Windows, cron du hub) ne se ferme pas depuis
   `/handover` : c'est un geste à privilèges, avec dry-run préalable.
 - **Le fichier de passation ne remplace pas le dashboard** : il porte l'état de la lane, pas le
