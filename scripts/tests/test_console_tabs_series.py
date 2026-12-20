@@ -20,6 +20,10 @@ consoles it could not read instead of printing a clean table that hides them. Si
 19/12 they also pin the sibling blind spot: `series` prints the AGE of each provider's
 last line and names the providers nobody reads any more — and the whole output, that
 line included, survives a cp1252 stream (a seat redirecting to a file writes cp1252).
+Since 20/12 (#1831) they also pin that `series` reads the local ledger AND the shared
+copy when a seat holds both — one reading on the union of their rows, every file named
+with its newest date — where the earlier rule let a stopped local ledger shadow the
+fresher shared copy.
 
 Run standalone:   python scripts/tests/test_console_tabs_series.py
 Or under pytest:  pytest scripts/tests/test_console_tabs_series.py
@@ -44,6 +48,12 @@ _MOD_PATH = os.path.join(_HERE, os.pardir, "console-tabs.py")
 _spec = importlib.util.spec_from_file_location("console_tabs", _MOD_PATH)
 tabs = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(tabs)
+
+# The seat running these tests may hold a real shared copy (`publish` writes one on the
+# seat that runs the console reader). Since #1831 `series` reads it beside the local
+# ledger, so every test below would gain rows nobody wrote. None here, unless a test
+# names one; `_child` builds its own environment for the same reason.
+tabs.SHARED_LEDGER = None
 
 
 def _with_ledger(rows):
@@ -581,6 +591,183 @@ def test_series_falls_back_to_the_shared_copy_on_a_seat_without_a_ledger():
     finally:
         tabs.SHARED_LEDGER = saved
     assert rc == 0 and "155.67" in out and str(shared) in out, out
+
+
+# --- two ledgers on one seat: the union, each file named (#1831) ------------------
+#
+# Met 20/12 on the hub seat: its own ledger had stopped on 13/12, the shared copy
+# carried rows 18 h old, and `series` — local ledger first, shared copy only when no
+# local one exists — answered that no console had been read for 48 h. The stamps below
+# are derived from the clock; the figures are the "not subscribed" page of `_row`.
+
+
+@contextlib.contextmanager
+def _both(local_rows, shared_text):
+    """A seat holding BOTH ledgers: `local_rows` through READINGS, `shared_text`
+    (file content) through SHARED_LEDGER. Yields the shared path; restores after."""
+    _with_ledger(local_rows)
+    shared = _tmpdir() / "console-readings.jsonl"
+    shared.write_text(shared_text, encoding="utf-8")
+    saved = tabs.SHARED_LEDGER
+    tabs.SHARED_LEDGER = shared
+    try:
+        yield shared
+    finally:
+        tabs.SHARED_LEDGER = saved
+
+
+def _table_lines(out):
+    return [l for l in out.splitlines() if l.startswith("2026-")]
+
+
+def test_series_reads_both_ledgers_on_a_seat_holding_both():
+    # The 20/12 reading: the table, the ages and the PÉRIMÉS line are read on the UNION,
+    # and each file is named with what it held — so the reader sees that the seat's own
+    # registry stopped while the shared one is fed.
+    stale = _row("minimax-coding", _ago(days=7))
+    fresh = _row("minimax-coding", _ago(hours=1))
+    with _both([stale], json.dumps(fresh) + "\n") as shared:
+        rc, out = _run(tabs.cmd_series, provider=None, days=None, json=False)
+    assert rc == 0, out
+    assert len(_table_lines(out)) == 2, out
+    assert STALE_LINE + "aucun" in out.splitlines(), out
+    assert " h" in _age_row(out, "minimax-coding"), out
+    assert "2 relevé(s) — source : registre local + copie partagée" in out.splitlines(), out
+    assert (f"  registre local : {tabs.READINGS} — 1 ligne(s), plus récente : {stale['ts']}"
+            in out.splitlines()), out
+    assert (f"  copie partagée : {shared} — 1 ligne(s), plus récente : {fresh['ts']}"
+            in out.splitlines()), out
+
+
+def test_series_keeps_a_row_present_in_both_files_once():
+    # The publishing seat holds the same rows twice: `publish` mirrors its local ledger
+    # to the shared copy. One observation, one line — whatever the key order each file
+    # holds — and the note says how many rows the second file repeated.
+    a, b = _row("kimi", _ago(minutes=3)), _row("deepseek-payg", _ago(minutes=4))
+    mirror = "".join(json.dumps({k: r[k] for k in reversed(list(r))}) + "\n" for r in (a, b))
+    with _both([a, b], mirror) as shared:
+        rc, out = _run(tabs.cmd_series, provider=None, days=None, json=False)
+    assert rc == 0, out
+    assert len(_table_lines(out)) == 2, out
+    line = (f"  copie partagée : {shared} — 2 ligne(s), plus récente : {a['ts']}, "
+            "2 déjà lue(s) dans un fichier précédent")
+    assert line in out.splitlines(), out
+
+
+def test_series_keeps_two_different_rows_of_one_provider_at_the_same_instant():
+    # Keyed on the instant alone, a `log` row written the same second as a reader row
+    # would vanish from the table. The WHOLE row must match to count as already read.
+    stamp = _ago(minutes=9)
+    manual = {"ts": stamp, "provider": "kimi", "values": {"pct": "77"}, "provenance": "memoire"}
+    with _both([_row("kimi", stamp)], json.dumps(manual) + "\n") as shared:
+        rc, out = _run(tabs.cmd_series, provider=None, days=None, json=False)
+    assert rc == 0, out
+    assert len(_table_lines(out)) == 2 and "77" in out, out
+    note = f"  copie partagée : {shared} — 1 ligne(s), plus récente : {stamp}"
+    assert note in out.splitlines() and "déjà lue(s)" not in out, out
+
+
+def test_series_names_a_provider_stale_in_the_shared_copy_only():
+    # The other way round: a seat whose own ledger never held the console still gets
+    # its silence named — the shared copy's rows are read, not shadowed by a local file,
+    # and `--days` still narrows the table only.
+    with _both([_row("kimi", _ago(minutes=2))], "".join(json.dumps(r) + "\n" for r in QWEN_GAP)):
+        rc, out = _run(tabs.cmd_series, provider=None, days=2, json=False)
+    assert rc == 0, out
+    assert len(_table_lines(out)) == 1 and "kimi" in _table_lines(out)[0], out   # the table lost them …
+    assert STALE_LINE + "qwen-token-plan" in out.splitlines(), out             # … not the name
+
+
+def test_series_json_output_is_the_union_of_both_files():
+    # Read order: the first file's rows, then the second's — not sorted, as on one file.
+    a, b = _row("kimi", _ago(minutes=3)), _row("deepseek-payg", _ago(minutes=4))
+    with _both([a], json.dumps(b) + "\n"):
+        rc, out = _run(tabs.cmd_series, provider=None, days=None, json=True)
+    assert rc == 0, out
+    assert [r["provider"] for r in json.loads(out)] == ["kimi", "deepseek-payg"], out
+    assert "source :" not in out, out
+
+
+def test_series_explicit_ledger_reads_that_file_alone():
+    # `--ledger` names THE file to read: a shared copy present on the seat does not
+    # join it — the series asked for must not gain rows nobody asked about.
+    other = _tmpdir() / "copy.jsonl"
+    other.write_text(json.dumps(_row("kimi", _ago(minutes=3))) + "\n", encoding="utf-8")
+    with _both([], "".join(json.dumps(r) + "\n" for r in QWEN_GAP)) as shared:
+        rc, out = _run(tabs.cmd_series, provider=None, days=None, json=False, ledger=str(other))
+    assert rc == 0, out
+    assert f"1 relevé(s) — source : {other}" in out.splitlines(), out
+    assert str(shared) not in out and "copie partagée" not in out, out
+    assert _age_row(out, "qwen-token-plan") == "", out
+
+
+def test_series_reads_once_when_the_shared_copy_is_the_local_file():
+    # A seat pointing the shared copy at its own ledger reads it once: the row is not
+    # "already read", and the note stays the single-file one.
+    _with_ledger([_row("kimi", _ago(minutes=3))])
+    saved = tabs.SHARED_LEDGER
+    tabs.SHARED_LEDGER = tabs.READINGS
+    try:
+        rc, out = _run(tabs.cmd_series, provider=None, days=None, json=False)
+    finally:
+        tabs.SHARED_LEDGER = saved
+    assert rc == 0, out
+    assert f"1 relevé(s) — source : {tabs.READINGS}" in out.splitlines(), out
+    assert "copie partagée" not in out and "déjà lue(s)" not in out, out
+
+
+def test_series_dates_a_file_by_its_newest_row_not_its_last_line():
+    # A backfill (`log --observed-at`) appends an OLD instant after newer ones: dated by
+    # its last line, a fed registry would read as stopped. Dated by its FIRST line, a
+    # chronological file with a late backfill would read as older than it is — both
+    # orders are read. An empty file is still a source, named with no date.
+    old, new = _ago(days=5), _ago(minutes=1)
+    for rows in ([_row("kimi", new), _row("kimi", old)],     # the backfill, appended last
+                 [_row("kimi", old), _row("kimi", new)]):    # a late backfill of an older row
+        with _both(rows, "") as shared:
+            rc, out = _run(tabs.cmd_series, provider=None, days=None, json=False)
+        assert rc == 0, out
+        assert (f"  registre local : {tabs.READINGS} — 2 ligne(s), plus récente : {new}"
+                in out.splitlines()), out
+    assert (f"  copie partagée : {shared} — 0 ligne(s), plus récente : aucune date lisible"
+            in out.splitlines()), out
+
+
+def test_series_counts_the_unreadable_lines_of_each_file():
+    fresh = _row("kimi", _ago(minutes=1))
+    err = io.StringIO()
+    with _both([], json.dumps(fresh) + "\n{pas du json\n\n"):
+        with contextlib.redirect_stderr(err):
+            rc, out = _run(tabs.cmd_series, provider=None, days=None, json=False)
+    assert rc == 0, out
+    assert "ligne illisible ignorée : {pas du json" in err.getvalue(), err.getvalue()
+    assert f"1 ligne(s), plus récente : {fresh['ts']}, 1 illisible(s)" in out, out
+
+
+def test_series_names_both_files_on_a_cp1252_stream():
+    # The two source lines carry a label, a path and a date each: on the cp1252 stream a
+    # seat writes they must come out whole, the PÉRIMÉS line after them. The child gets
+    # its own home (its local ledger) and its own shared copy.
+    home = _tmpdir()
+    (home / ".claudish").mkdir()
+    (home / ".claudish" / "console-readings.jsonl").write_text(
+        json.dumps(QWEN_GAP[0]) + "\n", encoding="utf-8")
+    shared = _tmpdir() / "shared.jsonl"
+    shared.write_text(json.dumps(_row("kimi", _ago(minutes=2))) + "\n", encoding="utf-8")
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("PYTHON") and k != "CLAUDISH_GDRIVE_ROOT"}
+    # The child's home travels on BOTH variables: Path.home() reads USERPROFILE on
+    # Windows and HOME on linux. USERPROFILE alone left the child on the runner's own
+    # home, where no local ledger exists (CI ubuntu: one source read, this pin red).
+    env.update(PYTHONIOENCODING="cp1252", USERPROFILE=str(home), HOME=str(home),
+               CLAUDISH_CONSOLE_LEDGER_SHARED=str(shared))
+    p = subprocess.run([sys.executable, "-B", _SCRIPT, "series"], env=env,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    out = p.stdout.decode("cp1252", errors="replace")
+    assert p.returncode == 0, out[-600:]
+    assert "2 relevé(s) — source : registre local + copie partagée" in out, out
+    assert f"copie partagée : {shared} — 1 ligne(s)" in out, out
+    assert STALE_LINE + "qwen-token-plan" in out.splitlines(), out
 
 
 if __name__ == "__main__":

@@ -31,8 +31,10 @@ siblings et tous ceux qui cherchent à approfondir l'analyse de notre conso »).
 the Drive, never git: console usage figures are internal and never reach GitHub. The
 copy is atomic (temp + replace, so a reader mid-sync never sees half a file) and it
 REFUSES to shrink the shared copy: a reset local ledger must not erase the history
-everyone else reads. `series` on a seat without a local ledger falls back to that
-shared copy and says which file it read.
+everyone else reads. `series` reads the local ledger AND the shared copy when a seat
+holds both — the union of their rows — and names every file it read: a local ledger
+that shadowed the fresher shared copy told the hub seat on 20/12 that no console had
+been read for 48 h (#1831).
 
 Two writers feed it, and they are deliberately different:
 - `provider-consoles-reader.py` (outside this repo, on ai-01) appends the console text
@@ -400,15 +402,65 @@ def cmd_publish(args) -> int:
     return 0
 
 
-def resolve_ledger(explicit: str | None) -> Path:
-    """The file `series` reads: explicit > local ledger > shared copy."""
+def ledger_sources(explicit: str | None) -> list[tuple[str, Path]]:
+    """The files `series` reads, in read order: `--ledger` alone; else the local ledger
+    and the shared copy, each one that exists.
+
+    BOTH when both exist (#1831). The earlier rule — local ledger first, shared copy
+    only when no local ledger exists — read ONE file, so a seat holding a local
+    ledger never saw the shared copy, however much fresher. Measured 20/12: the hub
+    seat's own ledger had stopped on 13/12, the shared copy carried rows 18 h old,
+    and `series` there answered that no console had been read for 48 h.
+    """
     if explicit:
-        return Path(explicit)
+        return [("fichier --ledger", Path(explicit))]
+    sources: list[tuple[str, Path]] = []
     if READINGS.exists():
-        return READINGS
-    if SHARED_LEDGER is not None and SHARED_LEDGER.exists():
-        return SHARED_LEDGER
-    return READINGS
+        sources.append(("registre local", READINGS))
+    if (SHARED_LEDGER is not None and SHARED_LEDGER.exists()
+            and all(path != SHARED_LEDGER for _, path in sources)):
+        sources.append(("copie partagée", SHARED_LEDGER))
+    # Neither exists: named all the same, so that "aucun relevé" says WHICH file is missing.
+    return sources or [("registre local", READINGS)]
+
+
+def read_sources(sources):
+    """The rows of every source, each distinct row once, and one note per source.
+
+    A note is (label, path, rows read, rows kept, rows already read from an earlier
+    source, rows unreadable, newest dated instant or None). Two rows are the same
+    observation only when the WHOLE row is the same object: the shared copy is a
+    mirror of its publisher's local ledger, so on that seat every row arrives twice
+    and must print once. Keyed on the instant alone, two different rows of one
+    provider at the same second (a `log` row beside a reader row) would collapse.
+    The newest instant is the MAXIMUM of the file's dates, not its last line: a
+    backfill (`log --observed-at`) appends an old instant after newer ones.
+    """
+    rows, seen, notes = [], set(), []
+    for label, path in sources:
+        got, unreadable = [], 0
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                got.append(json.loads(line))
+            except json.JSONDecodeError:
+                unreadable += 1
+                print(f"ligne illisible ignorée : {line[:80]}", file=sys.stderr)
+        kept = 0
+        for r in got:
+            key = json.dumps(r, sort_keys=True, ensure_ascii=False)
+            if key in seen:
+                continue
+            seen.add(key)
+            rows.append(r)
+            kept += 1
+        stamps = [t for t in (_parse_ts(r.get("ts")) if isinstance(r, dict) else None
+                              for r in got) if t is not None]
+        notes.append((label, path, len(got), kept, len(got) - kept, unreadable,
+                      max(stamps) if stamps else None))
+    return rows, notes
 
 
 _TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
@@ -465,20 +517,12 @@ def last_line_ages(rows, now):
 
 def cmd_series(args) -> int:
     """Consolidate the ledger into one table over time."""
-    ledger = resolve_ledger(getattr(args, "ledger", None))
-    if not ledger.exists():
-        print(f"aucun relevé : {ledger} (ni copie partagée : "
+    sources = ledger_sources(getattr(args, "ledger", None))
+    if len(sources) == 1 and not sources[0][1].exists():
+        print(f"aucun relevé : {sources[0][1]} (ni copie partagée : "
               f"{SHARED_LEDGER or '(non configurée)'})", file=sys.stderr)
         return 1
-    rows = []
-    for line in ledger.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            rows.append(json.loads(line))
-        except json.JSONDecodeError:
-            print(f"ligne illisible ignorée : {line[:80]}", file=sys.stderr)
+    rows, notes = read_sources(sources)
     if args.provider:
         rows = [r for r in rows if r.get("provider") == args.provider]
     unwindowed = rows        # the ages are read here, before --days narrows the table
@@ -520,7 +564,17 @@ def cmd_series(args) -> int:
     print(f"{'ts':20}  {'provider':{w}}  {'reste%':>6}  {'util%':>5}  {'reset':>15}  {'crédits':>9}  {'$':>8}  {'€':>8}  état")
     for t in table:
         print(f"{t[0]:20}  {t[1]:{w}}  {t[2]:>6}  {t[3]:>5}  {t[4]:>15}  {t[5]:>9}  {t[6]:>8}  {t[7]:>8}  {t[8]}")
-    print(f"\n{len(table)} relevé(s) — source : {ledger}")
+    if len(notes) == 1:
+        print(f"\n{len(table)} relevé(s) — source : {notes[0][1]}")
+    else:
+        # Two files read: each one named with what it held, so that a reader can tell
+        # a registry nobody feeds from a seat whose own ledger stopped (#1831).
+        print(f"\n{len(table)} relevé(s) — source : " + " + ".join(note[0] for note in notes))
+        for label, path, total, kept, dup, unreadable, newest in notes:
+            when = newest.strftime(_TS_FORMAT) if newest else "aucune date lisible"
+            print(f"  {label} : {path} — {total} ligne(s), plus récente : {when}"
+                  + (f", {dup} déjà lue(s) dans un fichier précédent" if dup else "")
+                  + (f", {unreadable} illisible(s)" if unreadable else ""))
     if unresolved:
         print("NON INTERPRÉTÉ (relevés présents, aucun champ reconnu) : "
               + ", ".join(f"{k} ×{v}" for k, v in sorted(unresolved.items())))
@@ -568,7 +622,8 @@ def main(argv=None) -> int:
     sr.add_argument("--provider")
     sr.add_argument("--days", type=int, help="ne garde que les N derniers jours")
     sr.add_argument("--json", action="store_true")
-    sr.add_argument("--ledger", help="lire ce fichier (par défaut : registre local, sinon copie partagée)")
+    sr.add_argument("--ledger", help="lire ce fichier seul (par défaut : registre local et copie "
+                                      "partagée, chacun qui existe)")
     # The age block and its PÉRIMÉS line are printed after the table whatever the
     # window: they are computed on the whole ledger, `--days` narrows the table only.
     pb = sub.add_parser("publish", help="copie le registre vers le Drive partagé (atomique, jamais raccourci)")

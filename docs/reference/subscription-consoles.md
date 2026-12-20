@@ -21,12 +21,18 @@ own local `console-readings.jsonl` only; `console-tabs.py publish` mirrors it to
 `<gdrive>\Backups-Cloud\claudish\console-readings\console-readings.jsonl` (the
 private Drive, next to the capture archives — never git, console figures stay
 internal), with a `_meta.json` beside it (`published_at`, `rows`, `last_ts`,
-`sha256_16`). On any machine: `python scripts/console-tabs.py series --days 14` falls
-back to that shared copy when no local ledger exists, and prints the file it read;
-`--ledger <path>` reads any other copy. `series` ends with the **age of each provider's
-last line** and names the providers silent for more than 48 h (`PÉRIMÉS`), read on the
-whole ledger whatever `--days`: a reader that stopped is named, not absent from a clean
-table. The copy is atomic and **never shrinks**: a
+`sha256_16`). On any machine: `python scripts/console-tabs.py series --days 14` reads
+the seat's local ledger AND that shared copy when the seat holds both — the union of
+their rows, a row present in both printed once — and names every file it read with
+its newest date; `--ledger <path>` reads that one file alone. Until 20/12 (#1831) the
+local ledger came first and the shared copy only when no local one existed: on the
+hub seat, whose own ledger had stopped on 13/12, `series` answered that no console
+had been read for 48 h while the shared copy held rows 18 h old. `series` ends with the
+**age of each provider's last line** and names the providers silent for more than 48 h
+(`PÉRIMÉS`), read on the whole ledger — both files — whatever `--days`: a reader that
+stopped is named, not absent from a clean table. `PÉRIMÉS` names a console that **no
+file** feeds: one read on another seat reads fresh here. A seat whose own registry
+stopped is told so by its `source :` line (its newest date), not by the ages. The copy is atomic and **never shrinks**: a
 publish whose local ledger has fewer rows than the shared copy is refused (exit 3).
 Freshness: the console reader publishes after each 15-min snapshot once restarted on
 the patched version; until then each coordinator cycle publishes (≤ 8 h). Check
