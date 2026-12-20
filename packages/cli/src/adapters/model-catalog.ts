@@ -22,6 +22,7 @@ import {
 import { catalogRouteMatchesProvider } from "../providers/catalog-route-bindings.js";
 import { implicitEffortWireId, readModelIdEffort } from "../providers/model-id-effort.js";
 import { compareByReleaseDateDesc } from "../providers/model-ordering.js";
+import { ownEntry } from "../providers/own-entry.js";
 import { getProviderByName, getShortcuts } from "../providers/provider-definitions.js";
 
 export type {
@@ -488,7 +489,12 @@ function findCacheEntry(modelId: string, cachePath?: string): SlimModelEntry | u
     // A local build's id can hold "@" (`name@4bit`). Only a provider before it
     // makes the id a routed spec, and no catalog entry has an "@" in its id.
     const prefix = modelId.slice(0, modelId.indexOf("@")).toLowerCase();
-    if (getShortcuts()[prefix] === undefined && !getProviderByName(prefix)) return undefined;
+    // The prefix is user-written: read the map's OWN entry only (#1544). A
+    // bracket read answers `constructor`/`toString` with an inherited function,
+    // and an id like `constructor@model` then threw here instead of missing
+    // (#641 R4 b, replayed on v15.4.0 — pinned in providers/own-entry.test.ts).
+    if (ownEntry(getShortcuts(), prefix) === undefined && !getProviderByName(prefix))
+      return undefined;
     throw new Error(
       `model-catalog lookup received provider-routed ID "${modelId}" — callers must strip the "@" prefix before calling`
     );
