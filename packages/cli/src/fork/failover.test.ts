@@ -3119,6 +3119,9 @@ describe("#619 — dwell pin yields to a recovered EARLIER cascade step", () => 
       expect(resolveFailoverTargetForSession("sonnet", "sess-N", undefined, new Set([0])).stepIndex).toBe(1);
       markStepFailed("sonnet", 2, "payg walled"); // another step's record, so the reset has something to erase
       resetAllStepFailures("sonnet"); // the gap
+      // Review R-A3: the stamp must POST-DATE the pin, or `stamp <= pinnedAt`
+      // alone would keep this test green with the #625 guard removed (mutant MP).
+      clock += 60_000;
       resetStepSuccess("sonnet", 0); // step 0 serves — it never had a record, erased or not
     });
     expect(getSessionDwellPinForTests("sonnet", "sess-N")?.stepIndex).toBe(1);
@@ -3142,6 +3145,40 @@ describe("#619 — dwell pin yields to a recovered EARLIER cascade step", () => 
       });
       expect(writes.some((w) => w.includes("step sonnet[0] (swift) walled — count=1 ttl=10min"))).toBe(true); // the ladder restarted
       expect(writes.filter((w) => w.includes("yielded — step")).length).toBe(0);
+    } finally {
+      delete process.env.CLAUDISH_FAILOVER_GAP_STAMP;
+    }
+  });
+
+  // ── #1826 review pins (ai-01, comment 7892793335; requested by the merger's CR 7893258722) ──
+  // Each one fails under its own mutant on the head it was proposed against.
+
+  // R-A1 — kills MI. The erased record is left whole by a second reset.
+  it("#1826 (review): two resets with NO mark and NO success between keep the count", () => {
+    captureStderr(() => {
+      markStepFailed("sonnet", 0, "dead"); // count 1
+      clock += 10 * 60 * 1000 + 1;
+      markStepFailed("sonnet", 0, "dead again"); // count 2
+      resetAllStepFailures("sonnet"); // erasedCount 2
+      clock += 5 * 60 * 1000;
+      resetAllStepFailures("sonnet"); // left whole
+    });
+    expect(reprobeHorizonMin()).toBeUndefined(); // still non-binding
+    const writes = captureStderr(() => markStepFailed("sonnet", 0, "re-probe after two resets"));
+    expect(writes.filter((w) => w.includes("step sonnet[0] (swift) walled")).length).toBe(1);
+    expect(writes.some((w) => w.includes("step sonnet[0] (swift) walled — count=3"))).toBe(true);
+  });
+
+  // R-A2 — kills MN. The SECOND step-0 line is the one that speaks.
+  it("#1826 (review): with the switch OFF the ladder restarts at the re-arm probe", () => {
+    process.env.CLAUDISH_FAILOVER_GAP_STAMP = "0";
+    try {
+      const writes = captureStderr(() => {
+        disarmGap();
+      });
+      const step0 = writes.filter((w) => w.includes("step sonnet[0] (swift) walled"));
+      expect(step0.length).toBe(2);
+      expect(step0[1]).toContain("count=1 ttl=10min (step 0 still walled)");
     } finally {
       delete process.env.CLAUDISH_FAILOVER_GAP_STAMP;
     }

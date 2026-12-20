@@ -1408,7 +1408,8 @@ export function markStepFailed(
 /** #1826: `CLAUDISH_FAILOVER_GAP_STAMP=0` disarms the gap stamp — the plain
  * wipe returns (no marker is left, none is honoured), i.e. the pre-fix
  * behavior. Read on EVERY call, never cached at init: only an explicit `0`
- * disarms, and the hub's operator can revert the grain without a recreate. */
+ * disarms. On a compose-deployed hub, reverting through the switch takes a
+ * drained recreate (#310: the env is fixed at create time). */
 function gapStampEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return (env.CLAUDISH_FAILOVER_GAP_STAMP || "").trim() !== "0";
 }
@@ -1456,8 +1457,8 @@ export function resetStepSuccess(role: FailoverRole, idx: number): void {
  * live only until the next nominal success (seconds on a busy hub), so every
  * new 1302 burst re-paid the dead round-trip. Such a record is kept WHATEVER
  * its TTL. Every other record keeps today's reset, so the #91/#294 recovery
- * semantics are untouched: an armed episode's marks go when the nominal is
- * back.
+ * semantics are untouched: an armed episode's binding TTL goes when the
+ * nominal is back — since #1826 the count stays as `erasedCount` (below).
  *
  * #1631: the TTL condition was the defect. The record was kept only while its
  * TTL still bound, so the next nominal success (seconds on a busy hub) replaced

@@ -229,7 +229,8 @@ PROBABILITY of the step: an expired record was already non-binding (`isStepTtlFa
 the step stays probeable exactly as before — the readers (`resolveSkippingFailed`,
 `resolveTransientStep`) adjudicate through `stepTtlBinds`, not through the presence of the record.
 The step's OWN success (`resetStepSuccess`) still clears it to 0; the ordinary (non-walk) records keep
-today's reset, so #91/#294 are untouched. Pins: `failover.test.ts` "#1631 — a WALK-MARK bench climbs
+today's reset in its binding sense — since #1826 the count survives the wipe as `erasedCount` (#1826
+below) — so #91/#294 are untouched. Pins: `failover.test.ts` "#1631 — a WALK-MARK bench climbs
 its ladder" (1)-(3), read through `earliestWalledReprobeAt` — the re-probe horizon is what an
 operator reads, servability alone cannot see the count. Mutation: restoring the TTL condition turns
 4 pins red (the rewritten #1124 (c2) and the three #1631 ones).
@@ -252,16 +253,26 @@ the **evidence path** (`resetStepSuccess` stamps the step's first success on an 
 live one, #619) and the **ladder count** (`erasedCount`: a failed re-probe after the gap is the next
 episode on the kept count, the #1631 rule one plane over — the hub's `[Failover] step` lines fell
 back to `count=1` after every DISARM). It is cleared by the step's OWN success, as any record, and a
-walk-mark record never carries it (#1631 is untouched: such a record is kept whole). A never-failed
+walk-mark record never carries it (#1631 is untouched: such a record is kept whole). **The marker is
+left by ANY reset** — `resetAllStepFailures` cannot tell a disarm gap from a genuine recovery, so the
+disarm-probe gap is where it hurt (#1826). ai-01 measured the wider scope (review 7892793335): after a
+real recovery, a step still dead at the next episode's first probe climbs from the kept count
+(`count=3 ttl=60min` on this head, `count=1 ttl=10min` on `main`, probe P1), and a deeper pin yields
+to a step that recovered for real once the stamp post-dates the pin (probe P2). A never-failed
 step still never stamps (#625). Kill switch: `CLAUDISH_FAILOVER_GAP_STAMP=0`, read on every call —
 the plain wipe returns and a leftover marker is honoured no more. The name is injected by
-`docker-compose.yml` (#310), so a value reaches a container only at its recreate. Activation on the
-hub is a drained recreate (under the 17/12 freeze: merge allowed, deploy on the user's GO).
+`docker-compose.yml` (#310), so a value reaches a container only at its recreate; reverting through
+the switch is a drained recreate too. Activation on the hub is a drained recreate (under the 17/12
+freeze: merge allowed, deploy on the user's GO).
 
-Pins: `failover.test.ts` "#619 — …" → the four "#1826:" tests (the rebuilt gap, the ladder, the #625
-control, the kill switch) and `proxy-server-dwell-pin-route.test.ts` R3. Mutants: the gap-erased
-branch removed from `resetStepSuccess` ⇒ 2 pins red (the yield test and R3); the kept count dropped ⇒
-2 (the two ladder asserts); no marker left ⇒ 3.
+Pins: `failover.test.ts` "#619 — …" → the six "#1826:" tests (the rebuilt gap, the ladder, the #625
+control — one clock tick between the pin and the success, so only #625 itself can hold it —, the kill
+switch, two resets with no success between keep the count, the ladder honours the switch) and
+`proxy-server-dwell-pin-route.test.ts` R3. Mutants: the gap-erased branch removed from
+`resetStepSuccess` ⇒ 2 pins red (the yield test and R3); the kept count dropped ⇒ 2 (the two ladder
+asserts); no marker left ⇒ 3; an already-erased record wiped plain at a second reset ⇒ 1 (the
+two-resets pin); the ladder ignoring the switch with the marker left always ⇒ 1 (the switch-off pin);
+the #625 guard dropped ⇒ 2 (the #625 control and the kill switch).
 
 **Composition with #1825 (yield cooldown, not coded yet):** the cooldown suppresses REPEATED yields;
 this fix creates the FIRST one after a gap reset. The #1825 cooldown must not cover that first yield
