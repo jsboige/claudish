@@ -383,14 +383,25 @@ describe("request-logger capture (fork)", () => {
     );
     const deadline = Date.now() + 2000;
     let files: string[] = [];
+    let second: string | null = null;
     while (Date.now() < deadline) {
       files = readdirSync(capDir).filter((f) => f.startsWith("req-"));
-      if (files.length >= 2) break;
+      if (files.length >= 2) {
+        // #831 class, as `waitForCapture` above: a directory entry is not a
+        // completed write. The capture write is fire-and-forget async, and on a
+        // fast runner this file read as a JSON prefix when it was read on
+        // existence alone (CI run 50668193131: `Unexpected EOF` here).
+        try {
+          json = JSON.parse(readFileSync(join(capDir, files.sort()[1]), "utf8"));
+          second = files[1];
+          break;
+        } catch {
+          // still being written — keep polling
+        }
+      }
       await new Promise((r) => setTimeout(r, 25));
     }
-    expect(files.length).toBeGreaterThanOrEqual(2);
-    const plainFile = join(capDir, files.sort()[1]);
-    json = JSON.parse(readFileSync(plainFile, "utf8"));
+    expect(second).not.toBeNull();
     expect(json.inbound_key).toBeUndefined();
   });
 

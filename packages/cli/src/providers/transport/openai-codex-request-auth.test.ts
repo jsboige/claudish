@@ -11,6 +11,7 @@ import type {
   RequestAuthContext,
 } from "../../auth/credentials/types.js";
 import type { RemoteProvider } from "../../handlers/shared/remote-provider-types.js";
+import { codexSessionId } from "./codex-session-affinity.js";
 import { OpenAICodexTransport } from "./openai-codex.js";
 
 const realFetch = globalThis.fetch;
@@ -152,15 +153,41 @@ describe("OpenAICodexTransport request auth", () => {
     expect(transport.getEndpoint(undefined, { auth: second })).toBe(
       "https://chatgpt.test/account-B/responses"
     );
-    expect(await transport.getHeaders(undefined, { auth: first })).toEqual({
+    // Fork #1359 (pins: codex-session-affinity.test.ts,
+    // composed-handler-codex-auth.test.ts): a call with no request in hand earns
+    // no affinity id, so the wire is the pre-affinity one — a FRESH `x-` id per
+    // call and no `session-id` / `thread-id` — where upstream v15 signs every
+    // call with `claudish_…` session ids. The explicit artifact is still what
+    // signs: one account per call, one fresh id per call.
+    const sessionless = (headers: Record<string, string>, account: string) => {
+      expect(Object.keys(headers).sort()).toEqual([
+        "Authorization",
+        "x-conversation-id",
+        "x-session-id",
+      ]);
+      expect(headers.Authorization).toBe(`Bearer ${account}`);
+      expect(headers["x-conversation-id"]).toMatch(/^claudish-[0-9a-f-]{36}$/);
+      expect(headers["x-session-id"]).toBe(headers["x-conversation-id"]);
+    };
+    const firstHeaders = await transport.getHeaders(undefined, { auth: first });
+    const secondHeaders = await transport.getHeaders(undefined, { auth: second });
+    sessionless(firstHeaders, "account-A");
+    sessionless(secondHeaders, "account-B");
+    expect(secondHeaders["x-conversation-id"]).not.toBe(firstHeaders["x-conversation-id"]);
+    // With a request that carries a Claude Code session id, that session is the
+    // affinity: every conversation name carries its one id.
+    const sessionA = {
+      metadata: { user_id: JSON.stringify({ session_id: "session-A" }) },
+    };
+    const affinityA = codexSessionId(sessionA);
+    expect(affinityA).toMatch(/^[0-9a-f-]{36}$/);
+    if (affinityA === null) throw new Error("expected a session affinity id");
+    expect(await transport.getHeaders(sessionA, { auth: first })).toEqual({
       Authorization: "Bearer account-A",
-      "session-id": expect.stringMatching(/^claudish_/),
-      "thread-id": expect.stringMatching(/^claudish_/),
-    });
-    expect(await transport.getHeaders(undefined, { auth: second })).toEqual({
-      Authorization: "Bearer account-B",
-      "session-id": expect.stringMatching(/^claudish_/),
-      "thread-id": expect.stringMatching(/^claudish_/),
+      "session-id": affinityA,
+      "thread-id": affinityA,
+      "x-conversation-id": affinityA,
+      "x-session-id": affinityA,
     });
     expect(
       transport.transformPayload({ model: "gpt-5.1-codex" }, undefined, { auth: first }).account

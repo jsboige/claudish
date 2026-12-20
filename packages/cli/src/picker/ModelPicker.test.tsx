@@ -700,7 +700,13 @@ describe("the billing and prefix CHIPS", () => {
       await d.press(["ESCAPE"]);
       await d.until(providerListPainted);
       await d.press(["a"]);
-      const flat = (await d.until(modelRowPainted("kimi-k3"))).text;
+      // The cross-provider list is the catalog's (`usePickerModels`), not
+      // `fakeSource.byProvider`'s: this fake has no catalog rows, so upstream
+      // v15's wait for `kimi-k3` here never held — upstream's `until` gave up
+      // silently after 1 s and the header assert ran on the same frame anyway.
+      // Wait on the header this test is about (the fork's `until`, #984, throws).
+      const flat = (await d.until((t) => t.some((l) => l.includes("ctx") && l.includes("$/1M"))))
+        .text;
       expect(flat.find((l) => l.includes("ctx") && l.includes("$/1M")) ?? "").toContain("provider");
     } finally {
       d.destroy();

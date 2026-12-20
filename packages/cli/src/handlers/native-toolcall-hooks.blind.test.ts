@@ -257,7 +257,9 @@ describe("native streamed Bash tool-call hooks", () => {
             method: "POST",
             headers: {
               "content-type": "application/json",
-              "x-api-key": "test-only-inbound-key",
+              // Anthropic-shaped (`sk-ant-*`): the fork's #296 guard refuses
+              // a foreign credential on the native lane.
+              "x-api-key": "sk-ant-test-only-inbound-key",
             },
             body: JSON.stringify({
               model: MODEL,

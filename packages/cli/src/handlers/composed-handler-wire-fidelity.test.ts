@@ -480,7 +480,8 @@ const chat = (
   conversation: (b) => b.messages.slice(1),
   pairs: chatPairs,
   expectedPairs: BY_ID,
-  limits: {},
+  limits: { DOCUMENT: FORK_DOCUMENT_DROPPED },
+  standIns: [FORK_DOCUMENT_STAND_IN],
   outOfOrder: true,
   carriesErrorFlag: false,
   sendsEmptyText: false,
@@ -492,6 +493,19 @@ const EVERY_FORMAT_LIMITS: Partial<Record<Piece, string>> = {
   TOOL_ADDITION:
     "step 2c moves only the text of an inline system message (inline-system.ts); a tool_addition block is not carried",
 };
+
+/** Fork limits (#641 R4 b): behaviour this branch keeps on every wire. */
+const FORK_DOCUMENT_DROPPED =
+  "FORK #224: a document nested in a tool_result is counted, never serialized (its base64 would ship as text on every later turn); the tool result says [document returned, but this wire cannot forward it]";
+const FORK_THINKING_STRIPPED =
+  "FORK #597/#324: a history thinking block is stripped from every composed provider (its signature is Anthropic's or a foreign model's; only a dialect that vouches for the block keeps it)";
+const FORK_DOCUMENT_STAND_IN = "[document returned, but this wire cannot forward it]";
+/** The fork's omission notice (fork #222 / #1360, `strippedMediaNotice`): names the proxy's decision, never a property of the model — upstream's `[image omitted: …]` is not written on this branch. */
+const FORK_REMOVED_BY_PROXY_NOTICE =
+  "[1 image/document part was present in this message but removed by the proxy: this model is not flagged as accepting image input.]";
+/** Ollama Cloud names a media part inside a tool_result in the result's own text (OllamaAPIFormat.toolResultText, same fork rule). */
+const FORK_OLLAMA_TOOL_RESULT_NOTICE =
+  "[1 image/document part was present in this tool result but not forwarded: this lane carries text only.]";
 
 const NO_THINKING_TEXT =
   "a thinking block is the model's own earlier reasoning; this wire takes none back as text";
@@ -530,7 +544,9 @@ const FORMATS: Format[] = [
     limits: {
       THINKING: NO_THINKING_TEXT,
       IMAGE: "simple mode sends string content only",
+      DOCUMENT: FORK_DOCUMENT_DROPPED,
     },
+    standIns: [FORK_DOCUMENT_STAND_IN],
     outOfOrder:
       "REPORTED: a [Tool Result] text carries no call id or name, so results pair with calls by order",
     carriesErrorFlag: false,
@@ -571,7 +587,9 @@ const FORMATS: Format[] = [
     limits: {
       THINKING:
         "Responses replays the encrypted reasoning items it cached (reasoning-cache.ts), not thinking text",
+      DOCUMENT: FORK_DOCUMENT_DROPPED,
     },
+    standIns: [FORK_DOCUMENT_STAND_IN],
     outOfOrder: true,
     carriesErrorFlag: false,
     sendsEmptyText: false,
@@ -585,7 +603,7 @@ const FORMATS: Format[] = [
     conversation: (b) => b.messages,
     pairs: anthropicPairs,
     expectedPairs: BY_ID,
-    limits: {},
+    limits: { THINKING: FORK_THINKING_STRIPPED },
     outOfOrder: true,
     carriesErrorFlag: true,
     sendsEmptyText: true,
@@ -602,11 +620,12 @@ const FORMATS: Format[] = [
     expectedPairs: BY_ID,
     limits: {
       THINKING: NO_THINKING_TEXT,
-      IMAGE: `${NO_IMAGES} (DevinAPIFormat.supportsVision); the handler puts a note in its place`,
+      IMAGE: `${NO_IMAGES} (DevinAPIFormat.supportsVision); the fork's handler strips the part and appends its own notice in its place (FORK #222/#1360, composed-handler.ts stripImageBlocksFromMessages)`,
       TOOL_DESC_READ:
         "the backend rejects Claude Code's Read description; claudish's own text replaces it (providers/devin/tool-descriptions.ts)",
+      DOCUMENT: FORK_DOCUMENT_DROPPED,
     },
-    standIns: ["[image omitted: this model does not accept image input]"],
+    standIns: [FORK_REMOVED_BY_PROXY_NOTICE, FORK_DOCUMENT_STAND_IN],
     outOfOrder: true,
     carriesErrorFlag: false,
     sendsEmptyText: false,
@@ -627,7 +646,10 @@ const FORMATS: Format[] = [
       TOOL_DESC_READ: "OllamaAPIFormat.convertTools sends no tool definitions",
       TOOL_DESC_GREP: "OllamaAPIFormat.convertTools sends no tool definitions",
       SCHEMA_DEEP: "OllamaAPIFormat.convertTools sends no tool definitions",
+      DOCUMENT:
+        "FORK #224/#222: OllamaAPIFormat.toolResultText counts a media part inside a tool_result and names the omission in the result's own text; it is never serialized",
     },
+    standIns: [FORK_OLLAMA_TOOL_RESULT_NOTICE],
     outOfOrder:
       "REPORTED: a [Tool Result] text carries no call id or name, so results pair with calls by order",
     carriesErrorFlag: false,

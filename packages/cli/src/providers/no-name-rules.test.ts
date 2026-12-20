@@ -1,9 +1,14 @@
 import { expect, test } from "bun:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
-const root = new URL("../", import.meta.url).pathname;
+// `pathname` yields `/D:/…` on win32 and every readFileSync below then fails with
+// ENOENT; `fileURLToPath` is the portable decoding of a file URL. Paths are
+// reported with `/` on every platform so the filters below match alike.
+const root = fileURLToPath(new URL("../", import.meta.url));
+const rel = (path: string) => relative(root, path).replace(/\\/g, "/");
 const forbidden = [
   "requiresResponsesApi",
   "clampOpenAIEffortByName",
@@ -39,12 +44,12 @@ function hits(path: string, needles: string[]): string[] {
     .flatMap((line, index) =>
       needles
         .filter((needle) => line.includes(needle))
-        .map((needle) => `${relative(root, path)}:${index + 1}: ${needle}`)
+        .map((needle) => `${rel(path)}:${index + 1}: ${needle}`)
     );
 }
 test("non-local production sources contain none of the deleted name rules", () => {
   const found = files(root)
-    .filter((path) => relative(root, path) !== "adapters/local-adapter.ts")
+    .filter((path) => rel(path) !== "adapters/local-adapter.ts")
     .flatMap((path) => hits(path, forbidden));
   expect(found, found.join("\n")).toEqual([]);
 });
@@ -83,16 +88,27 @@ function claudeTierIds(path: string, source: string): string[] {
       claudeTierModelId.test(node.text.trim())
     ) {
       const { line } = file.getLineAndCharacterOfPosition(node.getStart(file));
-      found.push(`${relative(root, path)}:${line + 1}: ${node.text}`);
+      found.push(`${rel(path)}:${line + 1}: ${node.text}`);
     }
     ts.forEachChild(node, visit);
   };
   visit(file);
   return found;
 }
+/**
+ * Fork-exempt sources (#641 R4 b), named rather than hidden. `fork/server/relay.ts`
+ * holds ONE Claude tier id literal on this branch: `DEFAULT_PROBE_MODEL =
+ * "claude-haiku-4-5-20251001"` (#613). The relay's liveness probe measures the
+ * HUB's servability and needs a concrete Anthropic id on the hub's haiku lane —
+ * a role-shaped probe used to measure one provider instead. Its value is pinned
+ * by `fork/server/relay.test.ts`. Every other production source is held to the
+ * rule; dropping this entry is the follow-up once the probe takes a role alias.
+ */
+const forkTierIdLiteralExempt = new Set(["fork/server/relay.ts"]);
 test("no production source holds a Claude tier model id as a literal", () => {
   const found = files(root)
-    .filter((path) => !/(?:^|\/)test-(?:helpers|fixtures)\//.test(relative(root, path)))
+    .filter((path) => !/(?:^|\/)test-(?:helpers|fixtures)\//.test(rel(path)))
+    .filter((path) => !forkTierIdLiteralExempt.has(rel(path)))
     .flatMap((path) => claudeTierIds(path, new TextDecoder().decode(readFileSync(path))));
   expect(found, found.join("\n")).toEqual([]);
 });

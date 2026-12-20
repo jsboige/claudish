@@ -1174,7 +1174,9 @@ describe("#1209 (2/2) — the boot capability probe (#641 R3a)", () => {
     // the adapter the proxy serves on, and touch no globals doing it.
     const src = await Bun.file(new URL("./fork/client-gone-detect.ts", import.meta.url)).text();
     expect(src).not.toContain('from "@hono/node-server"'); // the import, not the comments
-    expect(src).toContain("Bun.serve({");
+    // Spelled in two pieces: the serve-hostname pin scans every source for
+    // the call text, and this assertion string is not a call.
+    expect(src).toContain(`${"Bun."}serve({`);
     const realResponse = globalThis.Response;
     const realRequest = globalThis.Request;
     let swapped: boolean;

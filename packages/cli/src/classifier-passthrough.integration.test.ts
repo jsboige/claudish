@@ -175,7 +175,10 @@ describe("classifier passthrough (HTTP)", () => {
     return (body: unknown = CLASSIFIER_BODY) =>
       realFetch(`${started.url}/v1/messages`, {
         method: "POST",
-        headers: { "content-type": "application/json", authorization: "Bearer test-oauth-token" },
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer sk-ant-oat01-test-oauth-token",
+        },
         body: JSON.stringify(body),
       });
   }

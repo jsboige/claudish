@@ -120,7 +120,9 @@ describe("Bun.serve hostname", () => {
 
   test("every Bun.serve call under src names a hostname", () => {
     const missing: string[] = [];
-    for (const rel of new Bun.Glob("**/*.{ts,tsx,js,mjs,cjs}").scanSync({ cwd: SRC })) {
+    for (const rawRel of new Bun.Glob("**/*.{ts,tsx,js,mjs,cjs}").scanSync({ cwd: SRC })) {
+      // Bun.Glob yields `\` on win32: compare in one separator spelling.
+      const rel = rawRel.replace(/\\/g, "/");
       if (rel.includes("node_modules/")) continue;
       // this file's own unbound calls are test strings for bindsHostname
       if (rel === "test-helpers/serve-hostname.test.ts") continue;

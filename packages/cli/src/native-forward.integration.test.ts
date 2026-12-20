@@ -76,7 +76,7 @@ describe("native passthrough request (HTTP)", () => {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        authorization: "Bearer test-oauth-token",
+        authorization: "Bearer sk-ant-oat01-test-oauth-token",
         "anthropic-beta": "claude-code-20250219,oauth-2025-04-20",
         "anthropic-version": "2023-06-01",
         "x-claude-code-session-id": "session-http-1",
@@ -91,7 +91,7 @@ describe("native passthrough request (HTTP)", () => {
     expect(calls[0]!.body).toBe(RAW);
     expect(calls[0]!.headers["x-claude-code-session-id"]).toBe("session-http-1");
     expect(calls[0]!.headers["x-app"]).toBe("cli");
-    expect(calls[0]!.headers.authorization).toBe("Bearer test-oauth-token");
+    expect(calls[0]!.headers.authorization).toBe("Bearer sk-ant-oat01-test-oauth-token");
     expect(calls[0]!.headers["anthropic-beta"]).toBe("claude-code-20250219,oauth-2025-04-20");
     expect(calls[0]!.headers["content-type"]).toBe("application/json");
     expect(calls[0]!.headers).not.toHaveProperty("Content-Type");
@@ -107,7 +107,10 @@ describe("native passthrough request (HTTP)", () => {
 
     const res = await realFetch(`${proxy.url}/v1/messages?beta=true&access_token=x&key=y`, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: "Bearer test-oauth-token" },
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer sk-ant-oat01-test-oauth-token",
+      },
       body: RAW,
     });
 
@@ -127,7 +130,10 @@ describe("native passthrough request (HTTP)", () => {
 
     const res = await realFetch(`${proxy.url}/v1/messages`, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: "Bearer test-oauth-token" },
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer sk-ant-oat01-test-oauth-token",
+      },
       body: classifierRaw,
     });
 
@@ -158,7 +164,7 @@ describe("native count_tokens request (HTTP)", () => {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        authorization: "Bearer test-oauth-token",
+        authorization: "Bearer sk-ant-oat01-test-oauth-token",
         "anthropic-beta": "claude-code-20250219,oauth-2025-04-20",
         "anthropic-version": "2023-06-01",
         "x-claude-code-session-id": "session-count-1",
@@ -176,7 +182,7 @@ describe("native count_tokens request (HTTP)", () => {
     expect(calls[0]!.body).toBe(RAW);
     expect(calls[0]!.headers["x-claude-code-session-id"]).toBe("session-count-1");
     expect(calls[0]!.headers["x-app"]).toBe("cli");
-    expect(calls[0]!.headers.authorization).toBe("Bearer test-oauth-token");
+    expect(calls[0]!.headers.authorization).toBe("Bearer sk-ant-oat01-test-oauth-token");
     expect(calls[0]!.headers["anthropic-beta"]).toBe("claude-code-20250219,oauth-2025-04-20");
     expect(calls[0]!.headers["anthropic-version"]).toBe("2023-06-01");
     expect(calls[0]!.headers["content-type"]).toBe("application/json");
@@ -203,7 +209,7 @@ describe("native count_tokens request (HTTP)", () => {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        authorization: "Bearer test-oauth-token",
+        authorization: "Bearer sk-ant-oat01-test-oauth-token",
         Connection: "authorization",
       },
       body: RAW,
@@ -211,7 +217,7 @@ describe("native count_tokens request (HTTP)", () => {
 
     expect(res.status).toBe(200);
     expect(calls).toHaveLength(1);
-    expect(calls[0]!.headers.authorization).toBe("Bearer test-oauth-token");
+    expect(calls[0]!.headers.authorization).toBe("Bearer sk-ant-oat01-test-oauth-token");
     expect(calls[0]!.headers).not.toHaveProperty("x-api-key");
     expect(calls[0]!.headers).not.toHaveProperty("connection");
   });
@@ -287,9 +293,11 @@ for (const route of ["/v1/messages", "/v1/messages/count_tokens"]) {
       expect(call.headers).not.toHaveProperty("x-api-key");
     });
 
-    test("sends both when the bearer is not an OAuth token", async () => {
+    // Fork #305: a foreign credential riding beside an Anthropic-shaped one is
+    // stripped, never forwarded — upstream sends both here.
+    test("strips a non-Anthropic bearer beside an Anthropic x-api-key (#305)", async () => {
       const call = await send({ authorization: "Bearer gateway-token", "x-api-key": API_KEY });
-      expect(call.headers.authorization).toBe("Bearer gateway-token");
+      expect(call.headers).not.toHaveProperty("authorization");
       expect(call.headers["x-api-key"]).toBe(API_KEY);
     });
 

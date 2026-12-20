@@ -130,6 +130,18 @@ async function countTokensAgainst(
   }
 }
 
+/**
+ * The native lane only sends Anthropic's own credential (#296, one shape predicate
+ * `sk-ant-` for the refusal, the #305 mixed-pair strip and the #315 vision gate), so
+ * every fixture below is shaped like one. The bearer is NOT of the login class
+ * (`sk-ant-oat01-…`): `buildForwardRequest` drops the `x-api-key` beside a Claude
+ * login bearer (the api-key helper rule, `CLAUDE_LOGIN_BEARER`), and the first test
+ * pins both inbound credentials forwarded as they arrived. The expired login of
+ * the 401/403 tests is of that class, as its name says.
+ */
+const OAUTH = "sk-ant-inbound-oauth";
+const API_KEY = "sk-ant-inbound-api-key";
+
 describe("POST /v1/messages/count_tokens native forwarding", () => {
   test("forwards inbound subscription auth and Anthropic protocol headers", async () => {
     const result = await countTokensAgainst(
@@ -139,8 +151,8 @@ describe("POST /v1/messages/count_tokens native forwarding", () => {
           headers: { "Content-Type": "application/json" },
         }),
       {
-        Authorization: "Bearer inbound-oauth",
-        "x-api-key": "inbound-api-key",
+        Authorization: `Bearer ${OAUTH}`,
+        "x-api-key": API_KEY,
         "anthropic-beta": "oauth-2025-04-20,test-beta",
         "anthropic-version": "2024-01-01",
       }
@@ -150,8 +162,8 @@ describe("POST /v1/messages/count_tokens native forwarding", () => {
     expect(result.body).toEqual({ input_tokens: 37 });
     expect(result.upstream).toHaveLength(1);
     expect(new URL(result.upstream[0].url).pathname).toBe("/v1/messages/count_tokens");
-    expect(result.upstream[0].headers.authorization).toBe("Bearer inbound-oauth");
-    expect(result.upstream[0].headers["x-api-key"]).toBe("inbound-api-key");
+    expect(result.upstream[0].headers.authorization).toBe(`Bearer ${OAUTH}`);
+    expect(result.upstream[0].headers["x-api-key"]).toBe(API_KEY);
     expect(result.upstream[0].headers["anthropic-beta"]).toBe("oauth-2025-04-20,test-beta");
     expect(result.upstream[0].headers["anthropic-version"]).toBe("2024-01-01");
 
@@ -169,7 +181,7 @@ describe("POST /v1/messages/count_tokens native forwarding", () => {
           }),
           { status: 429, headers: { "Content-Type": "application/json" } }
         ),
-      { Authorization: "Bearer inbound-oauth" }
+      { Authorization: `Bearer ${OAUTH}` }
     );
 
     expect(result.status).toBe(429);
@@ -186,7 +198,7 @@ describe("POST /v1/messages/count_tokens native forwarding", () => {
     for (const source of ["bearer", "x-api-key", "construction-key"] as const) {
       test(`M1 ${status} redacts the ${source} from the upstream error and active signing sinks`, async () => {
         // A scripted echo, not a vendor capture.
-        const secret = "COUNT_TOKEN_CREDENTIAL_" + source + "_ONLY_THIS_REQUEST";
+        const secret = "sk-ant-COUNT_TOKEN_CREDENTIAL_" + source + "_ONLY_THIS_REQUEST";
         let sink = "";
         const result = await countTokensAgainst(
           () => {
@@ -214,7 +226,7 @@ describe("POST /v1/messages/count_tokens native forwarding", () => {
   }
 
   test("M1 preserves a successful count body without redacting its values", async () => {
-    const secret = "SUCCESS_COUNT_CREDENTIAL_VALUE";
+    const secret = "sk-ant-SUCCESS_COUNT_CREDENTIAL_VALUE";
     const payload = { input_tokens: 37, upstream_note: secret };
     const result = await countTokensAgainst(() => Response.json(payload), { "x-api-key": secret });
     expect(result.status).toBe(200);
@@ -232,7 +244,7 @@ describe("POST /v1/messages/count_tokens native forwarding", () => {
             }),
             { status, headers: { "Content-Type": "application/json" } }
           ),
-        { Authorization: "Bearer expired-oauth" }
+        { Authorization: "Bearer sk-ant-oat01-expired-oauth" }
       );
 
       expect(result.status).toBe(200);
