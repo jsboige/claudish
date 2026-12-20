@@ -13,8 +13,8 @@
       ".git",
       "**/bundled-recommended-list.json",
       "**/src/view/magmux-frame.ts",
-      "**/herdr-app-mod/**"
-        "**/test-fixtures/upstream-errors/*.json"
+      "**/herdr-app-mod/**",
+      "**/test-fixtures/upstream-errors/*.json"
     ]
   },
   "formatter": {

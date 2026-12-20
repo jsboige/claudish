@@ -76,8 +76,8 @@ import {
   stubAdvisorAdvice,
   swapAdvisorToolInBody,
 } from "./native-handler-advisor.js";
-import { transferServedModel } from "./shared/served-model-header.js";
 import type { NativeSigning } from "./shared/anthropic-forward.js";
+import { transferServedModel } from "./shared/served-model-header.js";
 import type { ModelHandler } from "./types.js";
 
 declare module "hono" {

@@ -96,7 +96,8 @@ const TOOL_GROUPS: Array<{ value: string | undefined; names: string[] }> = [
     ],
   },
   {
-    value: "agentic", names: ["allowance_status", "preflight", "report_error", "team"],
+    value: "agentic",
+    names: ["allowance_status", "preflight", "report_error", "team"],
   },
   { value: "session", names: SESSION_TOOLS },
   { value: "debug", names: ["compare_models"] },
@@ -358,7 +359,7 @@ describe("CLAUDISH_MCP_TOOLS startup warnings", () => {
         .filter((line) => line.includes("CLAUDISH_MCP_TOOLS"));
       if (value === "channel" || value === "lowlevel") {
         expect(tools.map((tool) => tool.name).sort()).toEqual(ALL_TOOLS);
-          expect(tools).toHaveLength(22);
+        expect(tools).toHaveLength(22);
         expect(warnings).toHaveLength(1);
         expect(warnings[0]).toContain(value);
         expect(warnings[0]).toContain("all, low-level, agentic, session, debug");
@@ -376,11 +377,11 @@ describe("CLAUDISH_MCP_TOOLS startup warnings", () => {
 // REQ-20 (TEST-21–TEST-26): preserve the existing pane-free session/team regressions.
 describe("tool list (FR11, §4)", () => {
   useStandardServer();
-    test("22 tools, resize_session and allowance_status among them, team modes are exactly the twelve", async () => {
+  test("22 tools, resize_session and allowance_status among them, team modes are exactly the twelve", async () => {
     const tools = await server.listTools();
     const names = tools.map((t) => t.name);
-      expect(names.length).toBe(22);
-      expect(new Set(names).size).toBe(22);
+    expect(names.length).toBe(22);
+    expect(new Set(names).size).toBe(22);
     for (const n of [
       "team",
       "create_session",
@@ -700,11 +701,11 @@ describe("nested MCP server over stdio", () => {
     expect(await paneOrphans(layout)).toEqual({ processes: [], files: [] });
   }, 30_000);
 
-    test("T-MCP-5: without the flag all still exposes 22 tools without an experimental capability", async () => {
+  test("T-MCP-5: without the flag all still exposes 22 tools without an experimental capability", async () => {
     const c = await connect("all", false);
     const tools = (await c.listTools()).tools;
-      expect(tools).toHaveLength(22);
-      expect(new Set(tools.map((tool) => tool.name)).size).toBe(22);
+    expect(tools).toHaveLength(22);
+    expect(new Set(tools.map((tool) => tool.name)).size).toBe(22);
     expect(c.getServerCapabilities()).toHaveProperty("tools");
     expect(c.getServerCapabilities()).not.toHaveProperty("experimental");
     expect(c.getInstructions()).not.toContain("## Nested mode — no sessions");

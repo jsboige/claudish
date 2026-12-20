@@ -1295,7 +1295,10 @@ describe("`a` opens the cross-provider list", () => {
     const d = await draw(<ModelPicker source={source} onDone={() => {}} />);
     try {
       await d.press(["a"]);
-      const all = joined((await d.until((t) => modelRowPainted("glm-5.3-flash")(t) && modelRowPainted("kimi-k3")(t))).text);
+      const all = joined(
+        (await d.until((t) => modelRowPainted("glm-5.3-flash")(t) && modelRowPainted("kimi-k3")(t)))
+          .text
+      );
       expect(all).toContain("all models");
       expect(all).toContain("glm-5.3-flash");
       expect(all).toContain("kimi-k3");
@@ -1327,7 +1330,9 @@ describe("`a` opens the cross-provider list", () => {
     );
     try {
       await d.press(["a"]);
-      const all = joined((await d.until((t) => t.filter((line) => line.includes("gpt-6-astra  ")).length === 2)).text);
+      const all = joined(
+        (await d.until((t) => t.filter((line) => line.includes("gpt-6-astra  ")).length === 2)).text
+      );
       expect(all).toContain("1 models · 2 routes");
       expect(all).toContain("OpenRouter");
       expect(all).toContain("Kimi Coding");

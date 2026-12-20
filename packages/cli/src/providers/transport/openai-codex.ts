@@ -186,20 +186,20 @@ export class OpenAICodexTransport extends OpenAIProviderTransport {
     claudeRequest?: unknown,
     binding?: AuthBinding
   ): Promise<Record<string, string>> {
-      const auth = binding?.auth;
-      if (auth?.arm === "oauth") {
-        // The ChatGPT Codex backend (OAuth only) takes cache affinity from the
-        // `session-id` header, not from the body's `prompt_cache_key`. The
-        // headers are derived from the request in hand on every call: one
-        // transport serves overlapping conversations.
-        //
-        // Only where THIS request earns an affinity id (#66 point 3, #886,
-        // #1359): without one the wire is the pre-affinity one — a fresh `x-`
-        // id per call, no `session-id` — never a shared fallback id.
-        return { ...auth.headers, ...codexConversationHeaders(affinityIdFor(claudeRequest)) };
-      }
-      // Any other signed artifact (the metered api-key half) goes out unchanged.
-      if (auth) return { ...auth.headers };
+    const auth = binding?.auth;
+    if (auth?.arm === "oauth") {
+      // The ChatGPT Codex backend (OAuth only) takes cache affinity from the
+      // `session-id` header, not from the body's `prompt_cache_key`. The
+      // headers are derived from the request in hand on every call: one
+      // transport serves overlapping conversations.
+      //
+      // Only where THIS request earns an affinity id (#66 point 3, #886,
+      // #1359): without one the wire is the pre-affinity one — a fresh `x-`
+      // id per call, no `session-id` — never a shared fallback id.
+      return { ...auth.headers, ...codexConversationHeaders(affinityIdFor(claudeRequest)) };
+    }
+    // Any other signed artifact (the metered api-key half) goes out unchanged.
+    if (auth) return { ...auth.headers };
     // Fall back to API key auth (Bearer <OPENAI_CODEX_API_KEY>).
     return super.getHeaders();
   }
@@ -207,12 +207,12 @@ export class OpenAICodexTransport extends OpenAIProviderTransport {
   /**
    * Normalize the model name for the ChatGPT backend (a pure, non-auth transform —
    * the ChatGPT backend only knows ChatGPT-specific model names like "gpt-5.1"),
-     * and attach the per-session `prompt_cache_key` (#886): the SAME id as the
-     * `session-id` header, only where the request earns one (see affinityIdFor).
-     * An explicit key already on the payload always wins.
-     * The auth-derived bits (store:false / include reasoning) come from THIS
-     * REQUEST's auth artifact's transformPayload, applied only when OAuth is
-     * active.
+   * and attach the per-session `prompt_cache_key` (#886): the SAME id as the
+   * `session-id` header, only where the request earns one (see affinityIdFor).
+   * An explicit key already on the payload always wins.
+   * The auth-derived bits (store:false / include reasoning) come from THIS
+   * REQUEST's auth artifact's transformPayload, applied only when OAuth is
+   * active.
    */
   transformPayload(payload: any, claudeRequest?: any, binding?: AuthBinding): any {
     let normalizedPayload = payload;

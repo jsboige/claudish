@@ -913,8 +913,8 @@ function magmuxVersionTimeoutMs(): number {
 
 /** The `X.Y.Z` from one `<binary> --version` run, read from stdout and stderr together; "" when absent. */
 async function readMagmuxVersion(found: string): Promise<string> {
-    const out = await runMagmuxVersion(found, magmuxVersionTimeoutMs());
-    return out.match(VERSION_PATTERN)?.[1] ?? "";
+  const out = await runMagmuxVersion(found, magmuxVersionTimeoutMs());
+  return out.match(VERSION_PATTERN)?.[1] ?? "";
 }
 
 /**

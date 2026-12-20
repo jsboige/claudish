@@ -870,11 +870,11 @@ export async function runSlice(
   // parasite repo-root `.env` load into the child.
   const out = prefixed ? "pipe" : "inherit";
   const proc = spawn(process.execPath, ["--no-env-file", "test", ...args, ...files], {
-  cwd: CLI,
-  env: { ...process.env },
-  stdio: ["inherit", out, out],
-  detached: true,
-});
+    cwd: CLI,
+    env: { ...process.env },
+    stdio: ["inherit", out, out],
+    detached: true,
+  });
   const leader = proc.pid;
   if (leader !== undefined) liveSlices.add(leader);
   const watch =

@@ -32,7 +32,10 @@ import {
 import { CodexOAuth } from "../../auth/codex-oauth.js";
 import { credentials } from "../../auth/credentials/authority.js";
 import { clearSignedArm } from "../../auth/credentials/billing-probe.js";
-import { CodexOAuthHalf, codexConversationHeaders } from "../../auth/credentials/codex-credential.js";
+import {
+  CodexOAuthHalf,
+  codexConversationHeaders,
+} from "../../auth/credentials/codex-credential.js";
 import type { CredentialProvider } from "../../auth/credentials/types.js";
 import type { RemoteProvider } from "../../handlers/shared/remote-provider-types.js";
 import { OpenAICodexTransport } from "./openai-codex.js";

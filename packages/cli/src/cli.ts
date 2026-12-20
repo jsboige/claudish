@@ -1906,14 +1906,14 @@ async function probeModelRouting(
   ): Promise<ProbeResult> {
     return probeLink(
       proxyUrl,
-        {
-          provider: target.provider,
-          modelSpec: target.probeSpec,
-          hasCredentials: true,
-          ...(target.hopOrigin ? { hopOrigin: target.hopOrigin } : {}),
-        },
-        options.timeoutMs,
-        proxyKey
+      {
+        provider: target.provider,
+        modelSpec: target.probeSpec,
+        hasCredentials: true,
+        ...(target.hopOrigin ? { hopOrigin: target.hopOrigin } : {}),
+      },
+      options.timeoutMs,
+      proxyKey
     ).catch(
       (e): ProbeResult => ({
         state: "error",
@@ -2093,13 +2093,13 @@ async function probeModelRouting(
         // Kept hops only. Dropped candidates and a native link are never probed.
         if (liveProxy) {
           const url = liveProxy.url;
-            const sent = await Promise.all(
-              probe.targets.map(async ({ target }) => {
-                const refusal = await sendRefusalFor(target);
-                return refusal
-                  ? { refusal }
-                  : { result: await probeTarget(url, target, probeProxyKey) };
-              })
+          const sent = await Promise.all(
+            probe.targets.map(async ({ target }) => {
+              const refusal = await sendRefusalFor(target);
+              return refusal
+                ? { refusal }
+                : { result: await probeTarget(url, target, probeProxyKey) };
+            })
           );
           probe.targets.forEach(({ link }, i) => {
             const outcome = sent[i];

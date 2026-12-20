@@ -1799,9 +1799,9 @@ async function boot(): Promise<void> {
     const configFile = env.CLAUDE_CONFIG_DIR ? join(env.CLAUDE_CONFIG_DIR, ".claude.json") : null;
     const claudeJson =
       configFile && existsSync(configFile) ? readFileSync(configFile, "utf-8") : null;
-      // #831 — the measured failure lived here: a reader passed between create and flush,
-      // read "", and `JSON.parse` died on EOF 416 ms in. Atomic rename removes the window.
-      writeFileAtomic(
+    // #831 — the measured failure lived here: a reader passed between create and flush,
+    // read "", and `JSON.parse` died on EOF 416 ms in. Atomic rename removes the window.
+    writeFileAtomic(
       env.FAKE_PROBE_FILE.replace("{session}", sessionId),
       JSON.stringify({ env: { ...env }, cwd, argv, claudeJson }, null, 1)
     );

@@ -36,9 +36,9 @@ import {
 import { transcriptRecords } from "../pane/test-helpers/transcript-fixtures.js";
 import { projectsDir, transcriptPathFor } from "../session/session-discovery.js";
 import { readWaitLines } from "../test-helpers/contract-records.js";
-import { waitForJson, waitForTextContaining } from "../test-support/wait-for-json.js";
 import { FINISH_PANE_TEST_HOOK_MS, finishPaneTest } from "../test-helpers/team-pane.js";
 import { runTeardown } from "../test-helpers/teardown.js";
+import { waitForJson, waitForTextContaining } from "../test-support/wait-for-json.js";
 import {
   SessionManager,
   normaliseTimeoutSeconds,

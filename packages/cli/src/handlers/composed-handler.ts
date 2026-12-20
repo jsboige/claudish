@@ -209,8 +209,8 @@ import {
   keepsClaudeIdentity,
   scrubHarnessIdentity,
 } from "./shared/format/identity-filter.js";
-import { stripReasoningContent } from "./shared/format/openai-messages.js";
 import { inlineSystemAsUserText } from "./shared/format/inline-system.js";
+import { stripReasoningContent } from "./shared/format/openai-messages.js";
 import { removeProviderRefusedText } from "./shared/format/provider-refused-text.js";
 import { aliasToolsForProvider } from "./shared/format/tool-name-alias.js";
 import { toolReferencesAsText } from "./shared/format/tool-reference-text.js";
@@ -3050,7 +3050,9 @@ export class ComposedHandler implements ModelHandler {
       // existed, so a streaming request's fetch is unchanged.
       const attemptSignal = combineAbortSignals(
         withCallSignal(
-          signal && clamp.signal ? AbortSignal.any([clamp.signal, signal]) : (signal ?? clamp.signal),
+          signal && clamp.signal
+            ? AbortSignal.any([clamp.signal, signal])
+            : (signal ?? clamp.signal),
           callSignal
         ),
         clientGone

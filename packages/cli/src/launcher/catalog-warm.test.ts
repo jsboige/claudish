@@ -44,11 +44,11 @@ const refreshSpy = mock(async (_timeoutMs: number): Promise<RefreshOutcome> => {
 mock.module("../providers/all-models-cache.js", () => ({
   readDiskCatalog: () => mockReadResult,
   readAllModelsCache: () => mockReadResult,
-    // The dispatcher module only imports the catalog readers + the type. Other
-    // exports (writeAllModelsCache, allModelsCachePath, SlimModelEntry) are
-    // intentionally omitted — bun's mock.module replaces the whole module so we
-    // re-export only what catalog-warm.ts touches. `allModelsCachePath` is the
-    // canary the shared cache test uses to detect this mock (#272).
+  // The dispatcher module only imports the catalog readers + the type. Other
+  // exports (writeAllModelsCache, allModelsCachePath, SlimModelEntry) are
+  // intentionally omitted — bun's mock.module replaces the whole module so we
+  // re-export only what catalog-warm.ts touches. `allModelsCachePath` is the
+  // canary the shared cache test uses to detect this mock (#272).
   writeAllModelsCache: () => undefined,
   allModelsCachePath: () => "/tmp/test-all-models.json",
 }));

@@ -130,14 +130,6 @@ import { loadAdvisorSwapConfig } from "./handlers/native-handler-advisor.js";
 import { NativeHandler } from "./handlers/native-handler.js";
 import { admissionFreezeState } from "./handlers/shared/admission-freeze.js";
 import { wrapAnthropicError } from "./handlers/shared/anthropic-error.js";
-// #641 G7 — OpenAI-compatible ingress (/v1/chat/completions): the two
-// translation directions are fork files carried verbatim from main (they are
-// fully self-contained), and the notice policy rides the same
-// failover-stream-notice module G5 brought over.
-import {
-  anthropicMessageToChatCompletion,
-  createOpenAIChatStreamFromAnthropic,
-} from "./handlers/shared/anthropic-to-openai.js";
 import {
   LOGIN_ONLY_SIGNING,
   type NativeSigning,
@@ -147,6 +139,14 @@ import {
   recordInboundBody,
   setNativeSigning,
 } from "./handlers/shared/anthropic-forward.js";
+// #641 G7 — OpenAI-compatible ingress (/v1/chat/completions): the two
+// translation directions are fork files carried verbatim from main (they are
+// fully self-contained), and the notice policy rides the same
+// failover-stream-notice module G5 brought over.
+import {
+  anthropicMessageToChatCompletion,
+  createOpenAIChatStreamFromAnthropic,
+} from "./handlers/shared/anthropic-to-openai.js";
 import {
   SIGNING_SECRETS_KEY,
   addSigningSecrets,
@@ -192,6 +192,7 @@ import { resolveInboundKeys } from "./handlers/shared/inbound-keys.js";
 // (proxy-auth + relay); this grain wires the RESOLUTION half that refuses a
 // keyless request landing anywhere but the native passthrough.
 import { isKeylessExempt, keylessRefusalMessage } from "./handlers/shared/keyless-exempt.js";
+import { type NativePoolScope, setNativePoolScope } from "./handlers/shared/native-account-swap.js";
 import {
   guardInboundNativeForward,
   nativeAuthHeaderNames,
@@ -199,8 +200,10 @@ import {
   nativeCredentialRefusalResponse,
   nativeHeaderNamesLogEnabled,
 } from "./handlers/shared/native-credential-guard.js";
-import { type NativePoolScope, setNativePoolScope } from "./handlers/shared/native-account-swap.js";
-import { initProxyKeyRotationTracking, previousKeyHitsSnapshot } from "./handlers/shared/proxy-key-rotation.js";
+import {
+  initProxyKeyRotationTracking,
+  previousKeyHitsSnapshot,
+} from "./handlers/shared/proxy-key-rotation.js";
 import { resolveProxyKeys } from "./handlers/shared/proxy-keys.js";
 import { isContextOverflowError } from "./handlers/shared/request-shape.js";
 // #1128 — the concrete that served, published as `x-claudish-served-model`.
@@ -3703,7 +3706,10 @@ export async function createProxyServer(
           // #305 AC 1 — the measurement instrument (header NAMES only, OFF by
           // default), same as the serving lane's.
           if (nativeHeaderNamesLogEnabled()) {
-            log(`[Native][hdr-names] ${nativeAuthHeaderNames(c.req.header())} (count_tokens)`, true);
+            log(
+              `[Native][hdr-names] ${nativeAuthHeaderNames(c.req.header())} (count_tokens)`,
+              true
+            );
           }
           if (refusalShape) return nativeCredentialRefusalResponse(body.model);
         }

@@ -34,8 +34,8 @@
 
 import { log } from "../../logger.js";
 import { wrapAnthropicError } from "./anthropic-error.js";
-import { matchesProxyKey } from "./proxy-keys.js";
 import { noteProxyKeyAuthentication } from "./proxy-key-rotation.js";
+import { matchesProxyKey } from "./proxy-keys.js";
 
 /**
  * Kill switch: `CLAUDISH_NATIVE_FOREIGN_TOKEN_GUARD=0`, read per request
@@ -334,10 +334,7 @@ export function guardInboundNativeForward(args: {
     delete headers.authorization;
     // Same shape predicate as every other credential write on this lane.
     if (storedKey) credentialSubstituted = writeNativeCredential(headers, storedKey);
-  } else if (
-    inboundAuth.authorization === undefined &&
-    inboundAuth["x-api-key"] === undefined
-  ) {
+  } else if (inboundAuth.authorization === undefined && inboundAuth["x-api-key"] === undefined) {
     // No inbound auth (e.g. the --probe client, which doesn't replicate
     // Claude Code's injected key): `buildForwardRequest` fell back to the
     // construction-time key, else ANTHROPIC_API_KEY resolved through the

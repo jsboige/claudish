@@ -21,9 +21,9 @@ import {
   type PaneTestEnv,
   makePaneTestEnv,
 } from "../pane/test-helpers/hermetic-env.js";
-import { waitForJson } from "../test-support/wait-for-json.js";
 import { FINISH_PANE_TEST_HOOK_MS, finishPaneTest } from "../test-helpers/team-pane.js";
 import { runTeardown } from "../test-helpers/teardown.js";
+import { waitForJson } from "../test-support/wait-for-json.js";
 import { SessionManager } from "./session-manager.js";
 
 const T_PANE = 30_000;

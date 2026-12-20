@@ -20,6 +20,7 @@ import { redactForClient } from "../../../redact.js";
 // wrapped; the finalization below reads it to label a confined stream.
 import { firstEventExpiryMs } from "../first-event-watchdog.js";
 import { createResponseCapture } from "../response-capture.js";
+import type { UsageCacheDetail } from "../token-tracker.js";
 import { ttftMarkerLine } from "../traffic-markers.js";
 import { messageStartUsage } from "./message-start-usage.js";
 import {
@@ -28,7 +29,6 @@ import {
   logPolicyRefusal,
   policyRefusalNotice,
 } from "./policy-refusal.js";
-import type { UsageCacheDetail } from "../token-tracker.js";
 import { sseDataPayload } from "./sse-line.js";
 import { type UpstreamReaderSlot, cancelEndsUpstreamWork } from "./upstream-cancel.js";
 
