@@ -111,7 +111,8 @@ def run_bounded(argv, seconds):
     is a script that does not end: the pin goes red, the suite goes on."""
     try:
         done = subprocess.run([sys.executable, str(SCRIPT), *argv],
-                              capture_output=True, text=True, timeout=seconds)
+                              capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=seconds)
     except subprocess.TimeoutExpired:
         return None, "", "", True
     return done.returncode, done.stdout, done.stderr, False
