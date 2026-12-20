@@ -55,12 +55,12 @@ import {
   retryNativeAccount,
   selectNativeAccount,
 } from "./shared/native-account-swap.js";
-import { NativeLedger } from "./shared/native-ledger.js";
 import {
   guardInboundNativeForward,
   nativeCredentialFromAuthority,
   nativeCredentialRefusalResponse,
 } from "./shared/native-credential-guard.js";
+import { NativeLedger } from "./shared/native-ledger.js";
 import { appendUpstreamError, createResponseCapture } from "./shared/response-capture.js";
 import { setServedModel } from "./shared/served-model-header.js";
 import {
@@ -235,26 +235,26 @@ export class NativeHandler implements ModelHandler {
   /** Starts automatic follow of Claude Code's login; the process's own unless injected. */
   private followTrigger?: FollowTrigger;
 
-    /**
-     * Who signs a request is decided per request by the proxy and set on its
-     * context (`setNativeSigning`). `apiKey` serves only a request that carries no
-     * signing (a direct caller): it is that request's `inbound` fallback key, and
-     * the key an `inbound` request is swapped to when it authenticated with a
-     * proxy key (#282).
-     *
-     * `meter` is the Claude API launch's: every request signed with the launch's
-     * key (`launch-key`) is recorded on it once its response ends. No other
-     * request is metered here.
-     *
-     * `proxyKeys` (#282): a client that authenticated with one of them never has
-     * that credential forwarded to Anthropic.
-     */
-    constructor(
-      apiKey?: string,
-      advisorModels?: string[],
-      advisorCollector?: string | null,
-      meter?: ClaudeApiMeter,
-      options: { followTrigger?: FollowTrigger; proxyKeys?: string[] } = {}
+  /**
+   * Who signs a request is decided per request by the proxy and set on its
+   * context (`setNativeSigning`). `apiKey` serves only a request that carries no
+   * signing (a direct caller): it is that request's `inbound` fallback key, and
+   * the key an `inbound` request is swapped to when it authenticated with a
+   * proxy key (#282).
+   *
+   * `meter` is the Claude API launch's: every request signed with the launch's
+   * key (`launch-key`) is recorded on it once its response ends. No other
+   * request is metered here.
+   *
+   * `proxyKeys` (#282): a client that authenticated with one of them never has
+   * that credential forwarded to Anthropic.
+   */
+  constructor(
+    apiKey?: string,
+    advisorModels?: string[],
+    advisorCollector?: string | null,
+    meter?: ClaudeApiMeter,
+    options: { followTrigger?: FollowTrigger; proxyKeys?: string[] } = {}
   ) {
     this.apiKey = apiKey;
     this.meter = meter;
@@ -444,7 +444,11 @@ export class NativeHandler implements ModelHandler {
         body,
         label: `Anthropic-native ${String(payload?.model ?? "claude")}`,
       });
-      const sent = await this.send(c, { ...forward, body: wireBody }, ledger, () =>
+      // `forward` goes to `send` untouched: `send` and the account-swap helpers
+      // read only its headers/url, and the one wire body is `wireBody`, which
+      // the `post` closure sends on the first send and on the pool retry alike
+      // (`ForwardRequest.body` stays the plain `string` it is typed as).
+      const sent = await this.send(c, forward, ledger, () =>
         fetch(url, {
           method: "POST",
           headers,
@@ -664,44 +668,44 @@ export class NativeHandler implements ModelHandler {
       // redacted below instead, after it was parsed and serialized, when no escape
       // can hide a bearer.
       const raw = await anthropicResponse.text();
-        if (!anthropicResponse.ok) {
-          // Capture pipeline: durable trace of the refusal body. The redacted
-          // echo below is for the client; the capture dir is the local, trusted
-          // side — same split as main's appendUpstreamError site (without this,
-          // a native quota wall left no durable trace).
-          appendUpstreamError({
-            model: target,
-            provider: "Anthropic (native)",
-            status: anthropicResponse.status,
-            body: raw,
-          });
+      if (!anthropicResponse.ok) {
+        // Capture pipeline: durable trace of the refusal body. The redacted
+        // echo below is for the client; the capture dir is the local, trusted
+        // side — same split as main's appendUpstreamError site (without this,
+        // a native quota wall left no durable trace).
+        appendUpstreamError({
+          model: target,
+          provider: "Anthropic (native)",
+          status: anthropicResponse.status,
+          body: raw,
+        });
+      }
+      // biome-ignore lint/suspicious/noExplicitAny: the Messages API response is untyped at this layer
+      let data: any;
+      try {
+        data = JSON.parse(anthropicResponse.ok || pooled ? raw : redactForClient(raw));
+      } catch (parseError) {
+        // A body that is not JSON (a gateway's HTML 502 page) keeps the status
+        // that came with it.
+        meterTurn(anthropicResponse.status, { error: parseError });
+        ledger.finish("error");
+        // The parser quotes part of the text, which redaction by value cannot match.
+        throw pooled ? new Error("Anthropic's response is not JSON") : parseError;
+      }
+      meterTurn(anthropicResponse.status, anthropicResponse.ok ? { usage: data?.usage } : {});
+      ledger.finish(
+        anthropicResponse.ok ? "ok" : "error",
+        anthropicResponse.ok ? data?.usage : undefined
+      );
+      // #317: non-streaming native usage feeds the session budget too.
+      {
+        const n = Number((data as any)?.usage?.output_tokens);
+        if (Number.isFinite(n) && n > 0) {
+          recordSessionBudgetOutput(c.req.raw, n);
+          // #1055 g2 — the same report feeds the harness-lane ledger.
+          recordLaneBudgetOutput(c.req.raw, n);
         }
-        // biome-ignore lint/suspicious/noExplicitAny: the Messages API response is untyped at this layer
-        let data: any;
-        try {
-          data = JSON.parse(anthropicResponse.ok || pooled ? raw : redactForClient(raw));
-        } catch (parseError) {
-          // A body that is not JSON (a gateway's HTML 502 page) keeps the status
-          // that came with it.
-          meterTurn(anthropicResponse.status, { error: parseError });
-          ledger.finish("error");
-          // The parser quotes part of the text, which redaction by value cannot match.
-          throw pooled ? new Error("Anthropic's response is not JSON") : parseError;
-        }
-        meterTurn(anthropicResponse.status, anthropicResponse.ok ? { usage: data?.usage } : {});
-        ledger.finish(
-          anthropicResponse.ok ? "ok" : "error",
-          anthropicResponse.ok ? data?.usage : undefined
-        );
-        // #317: non-streaming native usage feeds the session budget too.
-        {
-          const n = Number((data as any)?.usage?.output_tokens);
-          if (Number.isFinite(n) && n > 0) {
-            recordSessionBudgetOutput(c.req.raw, n);
-            // #1055 g2 — the same report feeds the harness-lane ledger.
-            recordLaneBudgetOutput(c.req.raw, n);
-          }
-        }
+      }
       log("\n=== [NATIVE] Response ===");
       log(JSON.stringify(data, null, 2));
 
@@ -713,21 +717,21 @@ export class NativeHandler implements ModelHandler {
         responseHeaders["anthropic-version"] = anthropicResponse.headers.get("anthropic-version")!;
       }
 
-        if (pooled) {
-          // #1128 on this rebuilt answer too: the concrete that served is `target`.
-          const pooledResponse = c.body(redactForClient(JSON.stringify(data)), {
-            status: anthropicResponse.status as any,
-            headers: finishHeaders(responseHeaders),
-          });
-          setServedModel(pooledResponse, target);
-          return pooledResponse;
-        }
-        const jsonResponse = c.json(data, {
+      if (pooled) {
+        // #1128 on this rebuilt answer too: the concrete that served is `target`.
+        const pooledResponse = c.body(redactForClient(JSON.stringify(data)), {
           status: anthropicResponse.status as any,
-          headers: responseHeaders,
+          headers: finishHeaders(responseHeaders),
         });
-        setServedModel(jsonResponse, target); // #1128: the concrete that served — post-pin payload.model
-        return jsonResponse;
+        setServedModel(pooledResponse, target);
+        return pooledResponse;
+      }
+      const jsonResponse = c.json(data, {
+        status: anthropicResponse.status as any,
+        headers: responseHeaders,
+      });
+      setServedModel(jsonResponse, target); // #1128: the concrete that served — post-pin payload.model
+      return jsonResponse;
     } catch (error) {
       const message = redactForClient(String(error));
       log(`[Native] Fetch Error: ${message}`);

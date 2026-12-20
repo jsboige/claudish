@@ -24,6 +24,12 @@ const REQUEST_PAYLOAD = {
   messages: [{ role: "user", content: "hello" }],
 };
 
+// The fork's #296 guard refuses an inbound credential that is not
+// Anthropic-shaped (`sk-ant-*`); upstream's fixture literal
+// ("inbound-subscription-token") is arbitrary and would be refused as shape B.
+// A real Claude Code subscription sends `Bearer sk-ant-oat01-…`.
+const INBOUND_BEARER = "Bearer sk-ant-oat01-inbound-subscription-token";
+
 // Captured provider data, kept beside the translation tests per testing.md.
 const CAPTURED_ANTHROPIC_SUCCESS_SSE = readFileSync(
   join(import.meta.dir, "../test-fixtures/sse-responses/SEED-anthropic-text-only.sse"),
@@ -41,7 +47,7 @@ async function exerciseNative(
     async fetch(request) {
       upstreamUrl = request.url;
       // V18 mutation: strip or replace the inbound bearer when no pool is configured.
-      expect(request.headers.get("authorization")).toBe("Bearer inbound-subscription-token");
+      expect(request.headers.get("authorization")).toBe(INBOUND_BEARER);
       upstreamBody = await request.text();
       return upstreamResponse();
     },
@@ -57,7 +63,7 @@ async function exerciseNative(
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: "Bearer inbound-subscription-token",
+        Authorization: INBOUND_BEARER,
         "anthropic-version": "2023-06-01",
       },
       body: JSON.stringify(REQUEST_PAYLOAD),

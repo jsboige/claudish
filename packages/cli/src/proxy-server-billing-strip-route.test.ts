@@ -292,14 +292,17 @@ describe("row 9 — the billing-header strip at the serving seam", () => {
   test("B1: an anthropic-format endpoint receives a CLEAN string system — header line gone, other text intact", async () => {
     await spin(BILL_NOMINAL);
 
-    const res = await postMessage("claude-sonnet-5", `${BILLING_LINE}\nYou are Claude Code.`);
+    const res = await postMessage(
+      "claude-sonnet-5",
+      `${BILLING_LINE}\nYou are a helpful coding agent.`
+    );
     expect(res.status).toBe(200);
     expect(upstream.length).toBe(1);
     expect(upstream[0].which).toBe("bl");
     // THE PIN: the verbatim-shipping transport received the system WITHOUT
     // the billing line. Exact equality — the surviving text must be exactly
     // the prompt, not the prompt plus leftovers.
-    expect(upstream[0].body.system).toBe("You are Claude Code.");
+    expect(upstream[0].body.system).toBe("You are a helpful coding agent.");
     // The leg actually served: the collected answer, not an error fallback.
     const text = JSON.stringify(await res.json());
     expect(text).toContain("Hello from the strip.");
@@ -309,7 +312,7 @@ describe("row 9 — the billing-header strip at the serving seam", () => {
     await spin(BILL_NOMINAL);
 
     const res = await postMessage("claude-sonnet-5", [
-      { type: "text", text: `${BILLING_LINE}\nYou are Claude Code.` },
+      { type: "text", text: `${BILLING_LINE}\nYou are a helpful coding agent.` },
       { type: "text", text: "Second block, never touched." },
     ]);
     expect(res.status).toBe(200);
@@ -317,7 +320,7 @@ describe("row 9 — the billing-header strip at the serving seam", () => {
     const sent = JSON.stringify(upstream[0].body.system);
     expect(sent).not.toContain("x-anthropic-billing-header");
     expect(sent).not.toContain("cch=route-pin-1");
-    expect(sent).toContain("You are Claude Code.");
+    expect(sent).toContain("You are a helpful coding agent.");
     expect(sent).toContain("Second block, never touched.");
   }, 30_000);
 
@@ -327,13 +330,16 @@ describe("row 9 — the billing-header strip at the serving seam", () => {
     // the test does not depend on which keys the host machine happens to hold.
     process.env.ANTHROPIC_API_KEY = "test-native-key";
 
-    const res = await postMessage("claude-opus-4-8", `${BILLING_LINE}\nYou are Claude Code.`);
+    const res = await postMessage(
+      "claude-opus-4-8",
+      `${BILLING_LINE}\nYou are a helpful coding agent.`
+    );
     expect(res.status).toBe(200);
     expect(upstream.length).toBe(1);
     expect(upstream[0].which).toBe("native");
     // THE PIN: `instanceof NativeHandler` is the second argument of the call
     // under test — for native traffic the header must SURVIVE.
-    expect(upstream[0].body.system).toBe(`${BILLING_LINE}\nYou are Claude Code.`);
+    expect(upstream[0].body.system).toBe(`${BILLING_LINE}\nYou are a helpful coding agent.`);
   }, 30_000);
 
   test("B4: a cascade SUBSTITUTE also receives the clean body — the attempt-0 strip covers the whole chain", async () => {
@@ -348,7 +354,10 @@ describe("row 9 — the billing-header strip at the serving seam", () => {
     // The nominal walls 402 → the request arms in-request → s0 serves.
     wallEndpoints = new Set(["bl"]);
 
-    const res = await postMessage("claude-sonnet-5", `${BILLING_LINE}\nYou are Claude Code.`);
+    const res = await postMessage(
+      "claude-sonnet-5",
+      `${BILLING_LINE}\nYou are a helpful coding agent.`
+    );
     expect(res.status).toBe(200);
     const legs = upstream.map((u) => u.which);
     expect(legs).toEqual(["bl", "s0"]);
@@ -358,7 +367,7 @@ describe("row 9 — the billing-header strip at the serving seam", () => {
     // reuses (one parse, one object at the route).
     expect(JSON.stringify(upstream[0].body.system)).not.toContain("x-anthropic-billing-header");
     expect(JSON.stringify(upstream[1].body.system)).not.toContain("x-anthropic-billing-header");
-    expect(upstream[1].body.system).toContain("You are Claude Code.");
+    expect(upstream[1].body.system).toContain("You are a helpful coding agent.");
     // NOT re-pinned here, deliberately: whether the #747 serving note rides
     // the substitute's system is `proxy-server-serving-note-route.test.ts`'s
     // subject (T1: exactly once, request side, restored on failure). This
@@ -391,15 +400,24 @@ describe("#1370 — the state an earlier file leaves behind: a memoized EMPTY na
       credentials.invalidate("native-anthropic");
       const ctx = { model: "claude-opus-4-8" };
       // ARM — nothing to resolve: the EMPTY answer is memoized, not re-read.
-      expect(await credentials.getRequestAuth("native-anthropic", ctx)).toEqual({ headers: {} });
+      // v15.4.0 stamps the credential arm (`arm: "api-key"`) on every RequestAuth;
+      // the header map stays empty (no empty `x-api-key` reaches the wire).
+      expect(await credentials.getRequestAuth("native-anthropic", ctx)).toEqual({
+        arm: "api-key",
+        headers: {},
+      });
       // THE STATE — the key arrives after the memo and the authority keeps
       // answering the memo. This is B3's exact sequence behind
       // proxy-server-routing-error.test.ts in one process (403, shape=A).
       process.env.ANTHROPIC_API_KEY = "test-native-key";
-      expect(await credentials.getRequestAuth("native-anthropic", ctx)).toEqual({ headers: {} });
+      expect(await credentials.getRequestAuth("native-anthropic", ctx)).toEqual({
+        arm: "api-key",
+        headers: {},
+      });
       // THE RELEASE — what the beforeEach/afterEach invalidates apply.
       credentials.invalidate("native-anthropic");
       expect(await credentials.getRequestAuth("native-anthropic", ctx)).toEqual({
+        arm: "api-key",
         headers: { "x-api-key": "test-native-key" },
       });
     } finally {

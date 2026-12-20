@@ -376,12 +376,15 @@ describe("#1370 — the state an earlier file leaves behind: a memoized KEY nati
       // ARM — exactly what proxy-server-native-pin-route.test.ts leaves behind.
       process.env.ANTHROPIC_API_KEY = "test-native-key";
       const ctx = { model: "claude-opus-5" };
+      // v15.4.0 stamps the credential arm on every RequestAuth (`arm: "api-key"`).
       expect(await credentials.getRequestAuth("native-anthropic", ctx)).toEqual({
+        arm: "api-key",
         headers: { "x-api-key": "test-native-key" },
       });
       delete process.env.ANTHROPIC_API_KEY;
       // THE STATE — no key in the env, and the authority still signs.
       expect(await credentials.getRequestAuth("native-anthropic", ctx)).toEqual({
+        arm: "api-key",
         headers: { "x-api-key": "test-native-key" },
       });
 

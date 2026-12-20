@@ -24,6 +24,7 @@ import { keySourcesSearched } from "./key-sources.js";
 import { makeKimiCodingCredential, makeKimiCredential } from "./kimi-credential.js";
 import { LocalCredentialProvider } from "./local-credential.js";
 import { MuseCodeCredentialProvider } from "./muse-code-credential.js";
+import { NativeAnthropicCredentialProvider } from "./native-anthropic-credential.js";
 import type {
   CredentialProvider,
   KeyOrigin,
@@ -492,9 +493,14 @@ export class CredentialAuthority {
     // carries no credential of its own, is the Claude API's key: the SAME
     // read-at-use `anthropic` provider (ANTHROPIC_API_KEY, x-api-key), so a
     // vault key never enters `process.env`, and ANTHROPIC_AUTH_TOKEN, Claude
-    // Code's login bearer, is never sent as an API key.
+    // Code's login bearer, is never sent as an API key. The wrapper keeps that
+    // readiness and adds the fork's #641 step 4 shape predicate: an OAuth login
+    // (`sk-ant-oat*`) leaves as `authorization: Bearer`. See
+    // native-anthropic-credential.ts.
     const anthropic = authority.get("anthropic");
-    if (anthropic) authority.register(anthropic, ["native-anthropic"]);
+    if (anthropic) {
+      authority.register(new NativeAnthropicCredentialProvider(anthropic), ["native-anthropic"]);
+    }
 
     return authority;
   }

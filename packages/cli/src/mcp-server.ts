@@ -26,12 +26,11 @@ import {
 import { prehydrateCredentialsForSpawn } from "./auth/credentials/prehydrate.js";
 import { setCredentialPromptRole } from "./auth/credentials/prompt-role.js";
 import { realValueFor } from "./env-placeholder.js";
-import { writeFileAtomic } from "./fs-atomic.js";
-import { detectFrontEnd } from "./herdr/front-end.js";
 // SSE spec: the space after `data:` is optional — parseAnthropicSse reads both
 // forms through the shared helper (upstream 3dbd3167; pin re-added with this
 // file's suite, #1054 CR B5).
 import { sseDataPayload } from "./handlers/shared/stream-parsers/sse-line.js";
+import { detectFrontEnd } from "./herdr/front-end.js";
 import { loadHooksOnce } from "./hooks/index.js";
 import { type ProtocolStdout, isolateProtocolStdout } from "./hooks/output-capture.js";
 import { initLogger, log } from "./logger.js";
@@ -111,7 +110,6 @@ import {
 } from "./providers/dynamic-models-catalog.js";
 import { currentEffortRecommendations } from "./providers/effort-recommendations.js";
 import { ensureEndpointsRegistered } from "./providers/endpoint-registration.js";
-import { OPENROUTER_MODELS_URL, fetchGatewayModels } from "./providers/gateway-models-list.js";
 // Deliberately a SEPARATE file from the router's all-models.json (#1028): the
 // shapes differ (full OpenRouter rows here, v2 entries/coverage there), and the
 // old shared-file writes were clobbering each other.
@@ -140,8 +138,8 @@ import {
   loadRoutingRules,
   matchRoutingRuleKey,
 } from "./providers/routing-rules.js";
-import { shadowedEndpointRefusal } from "./providers/shadowed-endpoint.js";
 import { getDeclaredContextLimit, getDerivedContextLimit } from "./providers/runtime-providers.js";
+import { shadowedEndpointRefusal } from "./providers/shadowed-endpoint.js";
 import { createProxyServer } from "./proxy-server.js";
 import { renderEffortTableMarkdown, renderRecommendedMarkdown } from "./recommended-listing.js";
 import { sanitizeForReport } from "./redact.js";

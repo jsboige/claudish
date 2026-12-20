@@ -288,11 +288,20 @@ describe("T-affinity #886 — session affinity through the real Codex transport"
     initial: RequestAuth,
     minted: () => Promise<RequestAuth | null>
   ): ProviderTransport {
-    const t = new OpenAICodexTransport(codexProvider, capture.model, "sk-test", {
-      refreshToken: async () => undefined,
-      mintOAuthAuth: minted,
-    });
-    t.refreshAuth = async () => ({ auth: initial });
+    const t = new OpenAICodexTransport(codexProvider, capture.model, "sk-test");
+    // Hermetic: the refreshed transport signs through `signRequest` (v15.4.0
+    // API), and its `forceRefreshAuth` funnels the 401 re-sign through the same
+    // method with `forceRefresh: true`. Overriding it on the instance keeps
+    // both the credential authority and the Codex OAuth singleton
+    // (~/.claudish/codex-oauth.json) out of the test.
+    t.signRequest = async (ctx = {}) => {
+      if (ctx.forceRefresh) {
+        const fresh = await minted();
+        if (!fresh) throw new Error("no OAuth artifact minted");
+        return fresh;
+      }
+      return initial;
+    };
     return t;
   }
 

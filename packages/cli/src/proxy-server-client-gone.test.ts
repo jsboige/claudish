@@ -65,7 +65,7 @@ import {
   combineAbortSignals,
   syncClientAbortSignal,
 } from "./handlers/composed-handler.js";
-import { FallbackHandler } from "./handlers/fallback-handler.js";
+import { FallbackHandler, _resetCredentialRejectionNotices } from "./handlers/fallback-handler.js";
 import { CLIENT_GONE_HEADER, isClientGoneResponse } from "./handlers/shared/client-gone.js";
 import { applyFailoverNotices } from "./handlers/shared/failover-stream-notice.js";
 import {
@@ -948,17 +948,24 @@ describe("#1209 no-state rule", () => {
     const stderrLines: string[] = [];
     const realWrite = process.stderr.write.bind(process.stderr);
     // The spy is typed as what it replaces — and its own liveness is asserted
-    // below (it must see c0's retry line), so "no false success line" is a
-    // measured zero, not a blind one.
+    // below (it must see c0's rejection notice), so "no false success line" is
+    // a measured zero, not a blind one.
     const spy = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
       const text = typeof chunk === "string" ? chunk : String(chunk);
-      for (const line of text.split("\n")) if (line.includes("[Fallback]")) stderrLines.push(line);
+      for (const line of text.split("\n"))
+        if (line.includes("[Fallback]") || line.includes("rejected its credential"))
+          stderrLines.push(line);
       return (realWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
     }) as typeof process.stderr.write;
     process.stderr.write = spy;
     try {
-      // c0 answers a retryable 401 (auth), c1 the marked answer — the shape a
-      // departed client produces after the first candidate's ladder bailed.
+      // v15.4.0 classifies a 401 credential rejection as `credential-rejected`
+      // on every hop (`hop-decision.ts`) and announces it once per
+      // `<name>|<status>` on stderr; reset so this case reads its own notice.
+      _resetCredentialRejectionNotices();
+      // c0 answers a rejected credential (401), c1 the marked answer — the
+      // shape a departed client produces after the first candidate's ladder
+      // bailed.
       const c0: ModelHandler = {
         handle: async () => {
           counts[0] += 1;
@@ -985,7 +992,9 @@ describe("#1209 no-state rule", () => {
       expect(counts).toEqual([1, 1]);
       // Without the guard c1 would be credited (lastSuccessIndex = 1) and the
       // false line "[Fallback] c1 succeeded after 1 failed attempt(s)" printed.
-      expect(stderrLines.some((l) => l.includes("c0 failed (HTTP 401)"))).toBe(true); // the spy sees stderr
+      // The spy sees stderr: on the refreshed tree the 401 leaves as the
+      // credential-rejection notice (v14 printed `[Fallback] c0 failed (HTTP 401)`).
+      expect(stderrLines.some((l) => l.includes("c0 rejected its credential (401:"))).toBe(true);
       expect(stderrLines.some((l) => l.includes("succeeded after"))).toBe(false); // ← the contract
 
       // Witness: the rotation still starts at c0 — with c1 credited, c1 would
