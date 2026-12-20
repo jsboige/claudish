@@ -210,6 +210,24 @@ Describe 'Get-CapturePackPreset (#1403)' {
         $a | Should -Be $b
     }
 
+    It 'DayThreads lowers the day preset''s -mmt only, and its default is the argv before #1806 (#1806)' {
+        @((Get-CapturePackPreset -RawBytes (256MB + 1) -SmallSetMaxMB 256 -DayThreads 4).Switches) |
+            Should -Be @('-m0=lzma2', '-mx=9', '-md=32m', '-mfb=273', '-mmt=4')
+        @((Get-CapturePackPreset -RawBytes (256MB + 1) -SmallSetMaxMB 256).Switches)[-1] | Should -Be '-mmt=8'
+    }
+
+    It 'DayThreads never touches the small preset: one thread whatever it says (#1806)' {
+        @((Get-CapturePackPreset -RawBytes 1 -SmallSetMaxMB 256 -DayThreads 4).Switches) |
+            Should -Be @('-m0=lzma2', '-mx=3', '-md=8m', '-mfb=64', '-mmt=1')
+    }
+
+    It 'DayThreads outside 1-8 is a caller bug and throws: it can only LOWER the measured bound (#1806)' {
+        { Get-CapturePackPreset -RawBytes 1 -SmallSetMaxMB 0 -DayThreads 0 } | Should -Throw '*DayThreads must be 1 to 8*'
+        { Get-CapturePackPreset -RawBytes 1 -SmallSetMaxMB 0 -DayThreads 9 } | Should -Throw '*DayThreads must be 1 to 8*'
+        (Get-CapturePackPreset -RawBytes 1 -SmallSetMaxMB 0 -DayThreads 1).Switches[-1] | Should -Be '-mmt=1'
+        (Get-CapturePackPreset -RawBytes 1 -SmallSetMaxMB 0 -DayThreads 8).Switches[-1] | Should -Be '-mmt=8'
+    }
+
     It 'concatenates into the argv as the caller builds it (an array, never a joined string)' {
         $p = Get-CapturePackPreset -RawBytes 1 -SmallSetMaxMB 256
         (@('a', '-t7z') + $p.Switches + @('-bso0')) | Should -Be @('a', '-t7z', '-m0=lzma2', '-mx=3', '-md=8m', '-mfb=64', '-mmt=1', '-bso0')
@@ -2374,6 +2392,32 @@ Describe 'compress-captures.ps1 pack preset by set size (#1403) -- end to end' {
         (Get-JournalLine $r.Log 'WARN +-SmallSetMaxMB -1 is negative -> read as 0 \(the day preset for every pack\)').Count | Should -Be 1
         (Get-JournalLine $r.Log ("PRESET {0}: day \(raw [\d,.]+ MB, small-set ceiling 0 MB\)" -f $r.Day)).Count | Should -Be 1
         (Get-JournalLine $r.Log 'END \(errors=0\)').Count | Should -Be 1
+    }
+
+    It '-DayPackThreads 4 packs a day-preset set on 4 threads and journals it (#1806, the Q-PACK-1806 (a) trial)' {
+        $r = Invoke-PresetRun -Bytes 200 -ExtraArgs @('-SmallSetMaxMB', '0', '-DayPackThreads', '4')
+        $r.Rc | Should -Be 0
+        $r.Archives | Should -Be 1
+        (Get-JournalLine $r.Log ("PRESET {0}: day \(raw [\d,.]+ MB, small-set ceiling 0 MB\) day-threads 4$" -f $r.Day)).Count | Should -Be 1
+        (Get-JournalLine $r.Log ("PROGRESS pack {0}: 7z a -t7z -m0=lzma2 -mx=9 -md=32m -mfb=273 -mmt=4 -bso0 -bsp0 .+ @" -f $r.Day)).Count | Should -Be 1
+        (Get-JournalLine $r.Log '-mmt=8 ').Count | Should -Be 0
+    }
+
+    It 'without -DayPackThreads the day preset stays on 8 threads and the PRESET line says so (#1806)' {
+        $r = Invoke-PresetRun -Bytes 200 -ExtraArgs @('-SmallSetMaxMB', '0')
+        $r.Rc | Should -Be 0
+        (Get-JournalLine $r.Log ("PRESET {0}: day \(raw [\d,.]+ MB, small-set ceiling 0 MB\) day-threads 8$" -f $r.Day)).Count | Should -Be 1
+    }
+
+    It '-DayPackThreads outside 1-8 is a WARN read as 8 - the night still completes on the measured bound (#1806)' {
+        foreach ($bad in @('0', '9')) {
+            $r = Invoke-PresetRun -Bytes 200 -ExtraArgs @('-SmallSetMaxMB', '0', '-DayPackThreads', $bad)
+            $r.Rc | Should -Be 0
+            $r.Archives | Should -Be 1
+            (Get-JournalLine $r.Log ('WARN +-DayPackThreads {0} is outside 1-8 -> read as 8 \(the measured bound\)' -f $bad)).Count | Should -Be 1
+            (Get-JournalLine $r.Log '7z a -t7z -m0=lzma2 -mx=9 -md=32m -mfb=273 -mmt=8 ').Count | Should -Be 1
+            (Get-JournalLine $r.Log 'END \(errors=0\)').Count | Should -Be 1
+        }
     }
 
     It '-WhatIf journals no PRESET line and leaves no archive: a dry run must not read as a pack' {
