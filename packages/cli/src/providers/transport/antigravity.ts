@@ -22,13 +22,17 @@
  * - Project ID + tier via setupAntigravityUser()
  * - Endpoint: `antigravityHost()`/v1internal:streamGenerateContent?alt=sse —
  *   Antigravity's host, NOT Code Assist's `cloudcode-pa` (see antigravity-user.ts)
- * - Wraps payload in the CodeAssist envelope: {model, project, user_prompt_id, request}
+ * - Wraps payload in the CodeAssist envelope the Antigravity CLI sends
+ *   (antigravity-envelope.ts), sent by antigravity-fetch.ts
  * - GeminiRequestQueue for rate limiting
  * - gemini-sse stream format (with response wrapper)
  */
 
-import { randomUUID } from "node:crypto";
-import { lookupFamilyDefaultVariant } from "../../adapters/model-catalog.js";
+import { type EffortLevel, isEffortLevel } from "../../adapters/base-api-format.js";
+import {
+  antigravityTrajectoryAclCall,
+  sendAntigravitySideCall,
+} from "../../auth/antigravity-side-calls.js";
 import {
   forceRefreshAntigravityToken,
   getValidAntigravityAccessToken,
@@ -39,7 +43,7 @@ import {
   getAntigravityTierDisplayName,
   getServedAntigravityModels,
   resetAntigravityUserCache,
-  retrieveUserQuota,
+  retrieveModelQuota,
   setupAntigravityUser,
 } from "../../auth/antigravity-user.js";
 import { credentials } from "../../auth/credentials/authority.js";
@@ -51,6 +55,22 @@ import {
 } from "../../handlers/shared/call-context.js";
 import { GeminiRequestQueue } from "../../handlers/shared/gemini-queue.js";
 import { log, logStderr } from "../../logger.js";
+import {
+  type AntigravityEnvelopeModelMeta,
+  antigravityConversations,
+  buildAntigravityEnvelope,
+} from "../antigravity-envelope.js";
+import {
+  type AntigravityServedSet,
+  antigravityBodyForModelId,
+  chooseAntigravityServedModel,
+  resolveAntigravityServedModel,
+} from "../antigravity-model-id.js";
+import { isOptInWireId } from "../content-use.js";
+import { type ModelIdChoice, logModelIdChoice } from "../model-id-effort-choice.js";
+import { wireChoicesFromClaudeRequest } from "../wire-request.js";
+import { antigravityFetch } from "./antigravity-fetch.js";
+import { conversationKey } from "./conversation-key.js";
 import type { DiscoveryOutcome } from "./probe-discovery.js";
 import { discoverProviderProbeModel } from "./provider-model-discovery.js";
 import type { ProviderTransport, StreamFormat } from "./types.js";
@@ -83,141 +103,36 @@ const DEFAULT_RATE_LIMIT_DELAY_MS = 10_000;
 const UNATTRIBUTED_RETRY_DELAY_MS = 1_000;
 /**
  * Budget for the quota reading that fact-checks an "out of quota" verdict.
- * `retrieveUserQuota` carries no timeout of its own, and this call sits on a
+ * `retrieveModelQuota` carries no timeout of its own, and this call sits on a
  * path that is ALREADY failing — a hung connection must not hold the user's
  * error response open. Timing out degrades to the honest "couldn't confirm"
  * wording, never to a wrong claim.
  */
 const QUOTA_CHECK_TIMEOUT_MS = 3000;
 
-// ---------------------------------------------------------------------------
-// Model-id resolution (dynamic models catalog — NO hardcoded model ids)
-// ---------------------------------------------------------------------------
+// Model-id resolution lives in `../antigravity-model-id.ts`, which is pure so
+// route gathering can share it; re-exported for this transport's importers.
+export {
+  antigravityBodyForModelId,
+  chooseAntigravityServedModel,
+  rankAntigravityModel,
+  resolveAntigravityModelId,
+  resolveAntigravityServedModel,
+} from "../antigravity-model-id.js";
 
 /**
- * Reasoning-tier RANK — a LAST-RESORT rule, used only when neither the backend
- * nor the catalog names a default.
- *
- * Two authorities come first: the Antigravity backend's own
- * `defaultAgentModelId` (per-account, from fetchAvailableModels), and the slim
- * catalog's `routeVariant.isDefault` (per-family, e.g. `gemini-3.6-flash-high`
- * for family `gemini-3.6-flash`). This ordering only matters when both are
- * silent — a genuinely cold path. Lower number = stronger tier.
+ * The reasoning level a request is sent at: the `--effort` pin when one is set
+ * (`none` included); else `none` when the Claude request turns reasoning off
+ * (`thinking.type: "disabled"`, effort `none`, a zero `budget_tokens`); else the
+ * request's `output_config.effort`, else the legacy `thinking.budget_tokens`
+ * bucket. `none` is kept, because on a mapped connection it chooses the
+ * published `off` id.
  */
-const REASONING_TIER_RANK: Record<string, number> = {
-  high: 0,
-  medium: 1,
-  low: 2,
-  "extra-low": 3,
-  tiered: 4,
-};
-
-/** Rank a reasoning-tier suffix (the part after the family name). */
-function rankReasoningSuffix(suffix: string): number {
-  const rank = REASONING_TIER_RANK[suffix.toLowerCase()];
-  return rank === undefined ? Number.MAX_SAFE_INTEGER : rank;
-}
-
-/**
- * Rank a FULL served id by its reasoning-tier suffix, for display ordering
- * (strongest tier first). A bare family id with no recognised suffix ranks
- * last. Same rule as `rankReasoningSuffix`, applied to a whole id — the caller
- * has served ids, not pre-split family/suffix pairs.
- */
-export function rankAntigravityModel(modelId: string): number {
-  const dash = modelId.lastIndexOf("-");
-  if (dash === -1) return Number.MAX_SAFE_INTEGER;
-  // "extra-low" is the one two-word suffix, so try the last TWO segments first.
-  const parts = modelId.split("-");
-  if (parts.length >= 2) {
-    const twoWord = rankReasoningSuffix(`${parts[parts.length - 2]}-${parts[parts.length - 1]}`);
-    if (twoWord !== Number.MAX_SAFE_INTEGER) return twoWord;
-  }
-  return rankReasoningSuffix(modelId.slice(dash + 1));
-}
-
-/**
- * Resolve a user-supplied model id to the id the Antigravity backend serves,
- * using ONLY the account's dynamic models catalog (from fetchAvailableModels). No
- * pinned model ids — the served ids and the default come from the account's own
- * subscription.
- *
- * Rules (pure, exported for testing):
- *  1. Exact hit — `servedIds` contains `requested` → return it.
- *  2. CATALOG — the slim catalog's `routeVariant.isDefault` names this family's
- *     default variant (e.g. `gemini-3.1-pro-high` for `gemini-3.1-pro-preview`).
- *     Taken when that id is actually served. This is the ONLY rule that can
- *     bridge a catalog id whose stem differs from the backend's — the served id
- *     `gemini-3.1-pro-high` does not extend `gemini-3.1-pro-preview-`, so the
- *     prefix rule below cannot see it, and the request 404s.
- *  3. Family variants — served ids that extend `requested-` (e.g.
- *     `gemini-3.6-flash-high` for `gemini-3.6-flash`). If any exist:
- *       - if the backend `defaultId` is one of them → return `defaultId`;
- *       - else the strongest reasoning tier by suffix RANK.
- *  4. Otherwise — return `requested` unchanged and let the backend 404, which
- *     the 404 rewrite (F1–F7) checks against the dynamic models catalog and
- *     turns into an actionable error.
- *
- * `catalogDefault` is injected rather than looked up inside, so the function
- * stays pure and testable.
- */
-export function resolveAntigravityModelId(
-  requested: string,
-  servedIds: string[],
-  defaultId: string | null,
-  catalogDefault?: string | null
-): string {
-  const req = requested.trim();
-
-  if (servedIds.includes(req)) return req;
-
-  if (catalogDefault && servedIds.includes(catalogDefault)) return catalogDefault;
-
-  const familyPrefix = `${req}-`;
-  const variants = servedIds.filter((id) => id.startsWith(familyPrefix));
-  if (variants.length > 0) {
-    if (defaultId && variants.includes(defaultId)) return defaultId;
-    let best = variants[0];
-    let bestRank = rankReasoningSuffix(best.slice(familyPrefix.length));
-    for (const variant of variants.slice(1)) {
-      const rank = rankReasoningSuffix(variant.slice(familyPrefix.length));
-      if (rank < bestRank) {
-        best = variant;
-        bestRank = rank;
-      }
-    }
-    return best;
-  }
-
-  return req;
-}
-
-/**
- * The id a request for `requested` is SENT as: {@link resolveAntigravityModelId}
- * over the account's full dynamic models catalog (`servedIds`), with the cloud models catalog's family default
- * (`lookupFamilyDefaultVariant`) as its second rule.
- *
- * The ONE resolution the transport, the credential (which builds the primary
- * envelope) and the routing availability check (`providerServesModel`) share.
- * The check used to match the requested id exactly, so `ag@gemini-3.8-flash`
- * read as not served on an account serving only `gemini-3.8-flash-tiered`,
- * which the transport would have sent, and a bare name lost its `ag@` hop.
- */
-export function resolveAntigravityServedModel(
-  requested: string,
-  served: { servedIds: string[]; defaultId: string | null }
-): string {
-  return resolveAntigravityModelId(
-    requested,
-    served.servedIds,
-    served.defaultId,
-    lookupFamilyDefaultVariant(requested, "antigravity")
-  );
-}
-
-/** Generate a short random request ID (matches the Antigravity CLI activity logger) */
-function createActivityRequestId(): string {
-  return Math.random().toString(36).substring(7);
+function effortOf(claudeRequest: unknown, pinned?: EffortLevel): EffortLevel | undefined {
+  if (pinned !== undefined) return pinned;
+  const choices = wireChoicesFromClaudeRequest(claudeRequest);
+  if (choices.reasoningOff) return "none";
+  return isEffortLevel(choices.effort) ? choices.effort : undefined;
 }
 
 /** Classification of 429 responses from the Code Assist API */
@@ -330,6 +245,27 @@ function parseRetryDelay(value: any): number | undefined {
   return undefined;
 }
 
+/** What one request's capacity retry needs from that request's transform. */
+interface AntigravityRequestState {
+  /**
+   * The dialect payload the envelope was built from, before any effort control
+   * was removed. Each capacity retry shapes its body from this by the id it
+   * sends, never from the primary's body.
+   */
+  payload: unknown;
+  /** The model id the primary request sent. */
+  sentId: string;
+  /** What decided that id; names the level and source on each retry's line. */
+  choice: ModelIdChoice | undefined;
+  /** The harness session the request belongs to, for the envelope's conversation ids. */
+  conversationScope: string;
+  /** The capacity-retry id that served this request, when one did. */
+  activeModelName?: string;
+}
+
+/** How long the access write of a new conversation may hold its first request. */
+const TRAJECTORY_ACL_TIMEOUT_MS = 3_000;
+
 export class AntigravityProviderTransport implements ProviderTransport {
   readonly name = "antigravity";
   private _displayName = "Antigravity";
@@ -338,28 +274,70 @@ export class AntigravityProviderTransport implements ProviderTransport {
   }
   readonly streamFormat: StreamFormat = "gemini-sse";
 
+  /** Requests go out with the Antigravity CLI's request head, which `fetch` cannot write. */
+  async fetch(url: string, init: RequestInit): Promise<Response> {
+    await this.writeNewTrajectoryAcls(url, init);
+    return antigravityFetch(url, init);
+  }
+
+  /**
+   * Before a conversation's first generation request the Antigravity CLI
+   * writes its trajectory's access record. Sent with the request's own
+   * bearer; a failure is logged and the generation request goes out anyway.
+   */
+  private async writeNewTrajectoryAcls(url: string, init: RequestInit): Promise<void> {
+    if (!url.includes("GenerateContent")) return;
+    if (typeof init.body !== "string") return;
+    const trajectoryId = antigravityConversations.takeNewTrajectoryIn(init.body);
+    if (trajectoryId === null) return;
+    const headers = new Headers(init.headers as ConstructorParameters<typeof Headers>[0]);
+    const bearer = headers.get("authorization")?.replace(/^Bearer\s+/i, "");
+    if (!bearer) return;
+    const account = {
+      apiBase: `${antigravityHost()}/v1internal`,
+      userAgent: buildAntigravityUserAgent(),
+    };
+    await sendAntigravitySideCall(
+      antigravityTrajectoryAclCall(account, trajectoryId),
+      bearer,
+      TRAJECTORY_ACL_TIMEOUT_MS,
+      init.signal ?? undefined
+    );
+    // A request cancelled during the write is not sent.
+    init.signal?.throwIfAborted();
+  }
+
   /** The user-supplied model id (for messages + the credential ctx). */
   private modelName: string;
   /** The served id actually sent to the backend (mapped from modelName). */
   private servedModelName: string;
   private accessToken: string | null = null;
   private projectId: string | null = null;
-  private tierId: string | null = null;
 
   /**
    * The delegated per-request auth artifact (headers + CodeAssist-envelope
    * transform) from the credential authority, populated by refreshAuth(). The
    * PRIMARY request's headers + envelope come from here. The local
-   * accessToken/projectId/tierId below are kept in lockstep purely for the 429
+   * accessToken/projectId below are kept in lockstep purely for the 429
    * fallback chain and quota logic (request-routing concerns, not auth).
    */
   private cachedAuth: RequestAuth | null = null;
 
-  /** The last envelope built by transformPayload, stored for fallback retries */
-  private lastEnvelope: any = null;
+  /**
+   * Each request's own state, keyed by the envelope `transformPayload`
+   * returned for it. Requests overlap on one transport, so `enqueueRequest`
+   * reads the state of `opts.request` and never another request's.
+   */
+  private requests = new WeakMap<object, AntigravityRequestState>();
 
-  /** Set when a fallback model is used instead of the requested one */
-  private _activeModelName: string | undefined;
+  /**
+   * The most recent transform's state, for a caller that enqueues without
+   * `opts.request`.
+   */
+  private lastRequest: AntigravityRequestState | undefined;
+
+  /** The `--effort` level, which outranks the level each Claude request carries. */
+  private pinnedEffort: EffortLevel | undefined;
 
   /**
    * Model ids this account's Antigravity subscription currently serves,
@@ -368,6 +346,16 @@ export class AntigravityProviderTransport implements ProviderTransport {
    * chain, and the model-not-found hint.
    */
   private servedModels: string[] = [];
+  /** What the backend reports per served id; the envelope reads the output cap and the model's own name. */
+  private modelMeta: Record<string, AntigravityEnvelopeModelMeta> = {};
+  /**
+   * The account's dynamic models catalog with the backend default and the ids it
+   * declares unselectable, for per-request resolution.
+   */
+  private served: AntigravityServedSet = {
+    servedIds: [],
+    defaultId: null,
+  };
 
   constructor(modelName: string) {
     this.modelName = modelName;
@@ -377,8 +365,13 @@ export class AntigravityProviderTransport implements ProviderTransport {
     this.servedModelName = modelName;
   }
 
-  getActiveModelName(): string | undefined {
-    return this._activeModelName;
+  /**
+   * The capacity-retry id that served `request` (the value `transformPayload`
+   * returned for it), or `undefined` when its primary id served it. Without a
+   * request it names, the most recent transform's.
+   */
+  getActiveModelName(request?: unknown): string | undefined {
+    return this.requestState(request)?.activeModelName;
   }
 
   /**
@@ -418,22 +411,20 @@ export class AntigravityProviderTransport implements ProviderTransport {
 
   /**
    * Build the Antigravity headers from local OAuth state. Used by the 429
-   * fallback chain (handleCapacityExhausted), which needs a fresh
-   * x-activity-request-id per attempt. The PRIMARY request uses the delegated
-   * artifact's headers instead (see getHeaders()).
+   * fallback chain (handleCapacityExhausted). The PRIMARY request uses the
+   * delegated artifact's headers instead (see getHeaders()).
    */
   private buildLocalHeaders(): Record<string, string> {
     return {
       Authorization: `Bearer ${this.accessToken}`,
       "User-Agent": buildAntigravityUserAgent(),
-      "x-activity-request-id": createActivityRequestId(),
     };
   }
 
   /**
    * Refresh auth before each request. The transport delegates the request
    * artifact (headers + CodeAssist envelope) to the credential authority. It
-   * still mirrors accessToken/projectId/tierId locally (cache-hit reads) so the
+   * still mirrors accessToken/projectId locally (cache-hit reads) so the
    * 429 fallback chain and quota logic keep working.
    */
   async refreshAuth(): Promise<void> {
@@ -442,19 +433,20 @@ export class AntigravityProviderTransport implements ProviderTransport {
     });
     // Mirror local state for the fallback chain + quota (cache-hit reads).
     this.accessToken = await getValidAntigravityAccessToken();
-    const { projectId, tierId } = await setupAntigravityUser(this.accessToken);
+    const { projectId } = await setupAntigravityUser(this.accessToken);
     this.projectId = projectId;
-    this.tierId = tierId;
     this._displayName = getAntigravityTierDisplayName();
     // Discover the live served-model set (cache-hit after the first request) so
     // model-id resolution + the capacity fallback + the model-not-found hint all
     // reflect what THIS subscription actually serves today.
     const served = await getServedAntigravityModels(this.accessToken, this.projectId);
+    this.served = served;
+    this.modelMeta = served.meta ?? {};
     this.servedModels = served.servedIds;
     // Resolve the requested id to a served id against the live set, with the
     // function the credential provider (which builds the primary envelope) and
     // the routing availability check also use.
-    this.servedModelName = resolveAntigravityServedModel(this.modelName, served);
+    this.servedModelName = resolveAntigravityServedModel(this.modelName, served, this.pinnedEffort);
     log(
       `[Antigravity] Auth refreshed, project: ${this.projectId}, tier: ${this._displayName}, ` +
         `model: ${this.modelName} -> ${this.servedModelName}, served: ${this.servedModels.join(",") || "(none)"}`
@@ -525,36 +517,92 @@ export class AntigravityProviderTransport implements ProviderTransport {
   }
 
   /**
+   * Pin the `--effort` level. Antigravity carries the level in the model id, so
+   * the pin chooses the id as well as the dialect's `thinkingConfig`.
+   */
+  setEffortOverride(level: EffortLevel): void {
+    this.pinnedEffort = level;
+  }
+
+  /**
    * Wrap the standard Gemini payload in the CodeAssist envelope.
    *
-   * Stores the envelope for potential fallback retries in enqueueRequest.
+   * The model id is chosen per request at the pinned `--effort` level, else the
+   * effort `claudeRequest` carries ({@link effortOf}), because Antigravity
+   * carries the level in the id and one transport serves turns with different
+   * levels. A call with no Claude request and no pin is a request with no
+   * effort, resolved afresh: never the previous turn's id. Both builders choose
+   * the id with `resolveAntigravityServedModel` over the same dynamic models
+   * catalog, and both drop the body's effort controls only when the id they
+   * send carries the effort (`antigravityBodyForModelId`).
+   *
+   * Stores the original payload, the sent id and its choice under the returned
+   * envelope, for that request's capacity retries in enqueueRequest.
    */
-  transformPayload(payload: any): any {
+  transformPayload(payload: any, claudeRequest?: any): any {
+    let choice: ModelIdChoice | undefined;
+    const conversationScope = conversationKey(claudeRequest);
+    const request = {
+      effort: effortOf(claudeRequest, this.pinnedEffort),
+      onModelChoice: (decided: ModelIdChoice) => {
+        choice = decided;
+      },
+      conversationScope,
+    };
     // PRIMARY request: the CodeAssist envelope comes from the delegated auth
     // artifact (which maps the model id). Fall back to the local builder if
     // delegation hasn't run.
     const envelope = this.cachedAuth?.transformPayload
-      ? this.cachedAuth.transformPayload(payload)
-      : this.buildEnvelope(payload, this.servedModelName);
-    this.lastEnvelope = envelope;
+      ? this.cachedAuth.transformPayload(payload, request)
+      : this.buildLocalEnvelope(payload, request);
+    if (typeof envelope?.model === "string" && envelope.model) {
+      this.servedModelName = envelope.model;
+    }
+    const state: AntigravityRequestState = {
+      payload,
+      sentId: this.servedModelName,
+      choice,
+      conversationScope,
+    };
+    if (envelope && typeof envelope === "object") this.requests.set(envelope, state);
+    this.lastRequest = envelope ? state : undefined;
+    if (choice) logModelIdChoice("Antigravity", this.modelName, choice);
     return envelope;
+  }
+
+  /**
+   * The local builder's primary envelope: the id resolved at the request's
+   * effort, and the body shaped for that id.
+   */
+  private buildLocalEnvelope(
+    payload: unknown,
+    request: {
+      effort?: EffortLevel;
+      onModelChoice?: (choice: ModelIdChoice) => void;
+      conversationScope?: string;
+    }
+  ) {
+    const choice = chooseAntigravityServedModel(this.modelName, this.served, request.effort);
+    request.onModelChoice?.(choice);
+    return this.buildEnvelope(
+      antigravityBodyForModelId(payload, choice.id, this.modelMeta[choice.id]?.thinkingLevel),
+      choice.id,
+      request.conversationScope
+    );
   }
 
   /**
    * Build the CodeAssist envelope for a given (already-served) model name.
    */
-  private buildEnvelope(innerPayload: any, model: string): any {
-    const envelope: any = {
+  private buildEnvelope(innerPayload: any, model: string, conversationScope?: string): any {
+    return buildAntigravityEnvelope({
+      inner: innerPayload,
       model,
-      project: this.projectId,
-      user_prompt_id: randomUUID(),
-      request: innerPayload,
-    };
-    // Paid tiers: enable Google One AI credits for capacity routing.
-    if (this.tierId && this.tierId !== "free-tier") {
-      envelope.enabled_credit_types = ["GOOGLE_ONE_AI"];
-    }
-    return envelope;
+      projectId: this.projectId,
+      meta: this.modelMeta[model],
+      conversation: antigravityConversations.of(innerPayload, conversationScope),
+      sessionId: antigravityConversations.sessionId,
+    });
   }
 
   /**
@@ -573,13 +621,21 @@ export class AntigravityProviderTransport implements ProviderTransport {
    * rather than cancelled (unbilled reads). An abort rejects with `AbortError`,
    * which ComposedHandler answers before classifying anything. Without a
    * signal every step is what it was.
+   *
+   * `opts.request` names the request: its own transform's state decides the
+   * retry body, the candidates and the sent-id line. Without it, the most
+   * recent transform's state is taken here, before the first await.
    */
   async enqueueRequest(
     fetchFn: () => Promise<Response>,
-    opts?: { signal?: AbortSignal }
+    opts?: { signal?: AbortSignal; request?: unknown }
   ): Promise<Response> {
     const queue = GeminiRequestQueue.getInstance();
     const signal = opts?.signal;
+    const state = this.requestState(opts?.request);
+    const sentId = state?.sentId ?? this.servedModelName;
+    // Only this request's capacity retry may set it again.
+    if (state) state.activeModelName = undefined;
 
     let lastResponse: Response | null = null;
     for (let attempt = 1; attempt <= MAX_RETRY_ATTEMPTS; attempt++) {
@@ -590,7 +646,7 @@ export class AntigravityProviderTransport implements ProviderTransport {
         // A 404 usually means this model is not served by the tier we are on.
         // Only rewrite when the account's dynamic models catalog CONFIRMS that.
         if (response.status === 404) {
-          return this.rewriteModelNotFound(response);
+          return this.rewriteModelNotFound(response, sentId);
         }
         return response;
       }
@@ -609,11 +665,17 @@ export class AntigravityProviderTransport implements ProviderTransport {
       );
 
       if (classification.reason === "MODEL_CAPACITY_EXHAUSTED") {
-        return this.handleCapacityExhausted(response, queue, signal);
+        return this.handleCapacityExhausted(response, queue, state, sentId, signal);
       }
 
       if (classification.terminal) {
-        return await this.explainTerminalQuota(response, bodyText, classification.reason, signal);
+        return await this.explainTerminalQuota(
+          response,
+          bodyText,
+          classification.reason,
+          sentId,
+          signal
+        );
       }
 
       if (attempt < MAX_RETRY_ATTEMPTS) {
@@ -624,7 +686,7 @@ export class AntigravityProviderTransport implements ProviderTransport {
           `[Antigravity] Rate limited (${classification.reason || "unattributed — server gave no reason or retry delay"}), retrying in ${(delay / 1000).toFixed(1)}s (attempt ${attempt}/${MAX_RETRY_ATTEMPTS})`
         );
         if (attempt === 1) {
-          await raceCallAbort(this.logQuotaInfo(), signal);
+          await raceCallAbort(this.logQuotaInfo(sentId), signal);
         }
         if (await sleepUnlessAborted(delay, signal)) throw callAbortError();
       }
@@ -635,49 +697,81 @@ export class AntigravityProviderTransport implements ProviderTransport {
   }
 
   /**
+   * The state `transformPayload` stored for `request`; without a request it
+   * names, the most recent transform's.
+   */
+  private requestState(request: unknown): AntigravityRequestState | undefined {
+    const keyed = request && typeof request === "object" ? this.requests.get(request) : undefined;
+    return keyed ?? this.lastRequest;
+  }
+
+  /**
    * Handle MODEL_CAPACITY_EXHAUSTED by trying the other LIVE-served models.
    *
    * Candidates come from `this.servedModels` (discovered in refreshAuth),
-   * ordered by rank, excluding the model that just exhausted. A candidate that
-   * 404s (briefly unserved mid-tier-roll) or rate-limits is skipped.
+   * ordered by rank, excluding the model that just exhausted, every id the
+   * backend declares unselectable (`excludedIds`) and every content-use opt-in
+   * id (`isOptInWireId`), which is sent only when the user requested it exactly.
+   * Otherwise the id's spelling decides nothing: a served `-fast` id is an
+   * ordinary candidate. With no candidate
+   * left, the original capacity failure is returned. Each
+   * candidate's body is shaped from the original dialect payload by the id it
+   * sends (`antigravityBodyForModelId`). A candidate that 404s (briefly unserved mid-tier-roll) or rate-limits is
+   * skipped. Each candidate's debug line names its id with the request's
+   * `choice`, the level and source of the request being retried. Everything
+   * request-specific comes from `request`, the retried request's own state.
    */
   private async handleCapacityExhausted(
     originalResponse: Response,
     queue: GeminiRequestQueue,
+    request: AntigravityRequestState | undefined,
+    sentId: string,
     signal?: AbortSignal
   ): Promise<Response> {
-    const candidates = this.servedModels.filter((m) => m !== this.servedModelName);
-
-    if (candidates.length === 0) {
-      log(`[Antigravity] ${this.servedModelName} capacity exhausted, no fallback models available`);
-      return originalResponse;
-    }
-
-    if (!this.lastEnvelope) {
-      log(
-        `[Antigravity] ${this.servedModelName} capacity exhausted but no stored envelope for retry`
-      );
-      return originalResponse;
-    }
-
-    log(`[Antigravity] Model ${this.servedModelName} capacity exhausted, starting fallback chain`);
-    logStderr(
-      `[Antigravity] ${this.servedModelName} capacity exhausted, trying fallback models...`
+    const excluded = this.served.excludedIds;
+    const candidates = this.servedModels.filter(
+      (m) => m !== sentId && !excluded?.has(m) && !isOptInWireId(m)
     );
 
+    if (candidates.length === 0) {
+      log(`[Antigravity] ${sentId} capacity exhausted, no fallback models available`);
+      return originalResponse;
+    }
+
+    if (!request) {
+      log(`[Antigravity] ${sentId} capacity exhausted but no stored envelope for retry`);
+      return originalResponse;
+    }
+
+    log(`[Antigravity] Model ${sentId} capacity exhausted, starting fallback chain`);
+    logStderr(`[Antigravity] ${sentId} capacity exhausted, trying fallback models...`);
+
     let lastResponse = originalResponse;
-    const innerPayload = this.lastEnvelope.request;
+    // The original dialect payload: the primary's body was shaped for the id it
+    // sent, and a retry id may carry the effort where that one did not, or not
+    // where it did.
+    const originalPayload = request.payload;
+    const choice = request.choice;
     const endpoint = this.getEndpoint();
-    const tried: string[] = [this.servedModelName];
+    const tried: string[] = [sentId];
 
     for (const fallbackModel of candidates) {
       // No candidate starts after the call's deadline; the one in flight is
       // aborted through the signal on its own fetch.
       if (signal?.aborted) throw callAbortError();
       log(`[Antigravity] Trying fallback model: ${fallbackModel}`);
+      if (choice) logModelIdChoice("Antigravity", this.modelName, { ...choice, id: fallbackModel });
       tried.push(fallbackModel);
 
-      const fallbackEnvelope = this.buildEnvelope(innerPayload, fallbackModel);
+      const fallbackEnvelope = this.buildEnvelope(
+        antigravityBodyForModelId(
+          originalPayload,
+          fallbackModel,
+          this.modelMeta[fallbackModel]?.thinkingLevel
+        ),
+        fallbackModel,
+        request.conversationScope
+      );
       const headers = this.buildLocalHeaders();
       headers["Content-Type"] = "application/json";
 
@@ -690,9 +784,9 @@ export class AntigravityProviderTransport implements ProviderTransport {
       );
 
       if (fallbackResponse.status === 200) {
-        this._activeModelName = fallbackModel;
+        request.activeModelName = fallbackModel;
         logStderr(
-          `[Antigravity] Using fallback model: ${fallbackModel} (${this.servedModelName} had no capacity)`
+          `[Antigravity] Using fallback model: ${fallbackModel} (${sentId} had no capacity)`
         );
         return fallbackResponse;
       }
@@ -720,7 +814,7 @@ export class AntigravityProviderTransport implements ProviderTransport {
     log("[Antigravity] All fallback models exhausted");
     logStderr(`[Antigravity] All models capacity exhausted (tried: ${tried.join(" -> ")})`);
     if (lastResponse.status === 404) {
-      return this.rewriteModelNotFound(lastResponse, true);
+      return this.rewriteModelNotFound(lastResponse, sentId, true);
     }
     return lastResponse;
   }
@@ -739,10 +833,12 @@ export class AntigravityProviderTransport implements ProviderTransport {
     signal?: AbortSignal
   ): Promise<Response> {
     const init: RequestInit = { method: "POST", headers, body: JSON.stringify(envelope) };
-    if (!signal) return queue.enqueue(() => fetch(endpoint, init));
+    if (!signal) return queue.enqueue(() => antigravityFetch(endpoint, init));
     return queue.enqueue(
       () =>
-        signal.aborted ? Promise.reject(callAbortError()) : fetch(endpoint, { ...init, signal }),
+        signal.aborted
+          ? Promise.reject(callAbortError())
+          : antigravityFetch(endpoint, { ...init, signal }),
       { signal }
     );
   }
@@ -755,13 +851,17 @@ export class AntigravityProviderTransport implements ProviderTransport {
    * Returns the response UNTOUCHED when the account's dynamic models catalog
    * contains the model.
    */
-  private rewriteModelNotFound(response: Response, capacityFallbacksExhausted = false): Response {
+  private rewriteModelNotFound(
+    response: Response,
+    sentId: string,
+    capacityFallbacksExhausted = false
+  ): Response {
     // The dynamic models catalog is the LIVE fetchAvailableModels result — no hardcoded seed.
     const served = this.servedModels;
 
-    if (!capacityFallbacksExhausted && served.includes(this.servedModelName)) {
+    if (!capacityFallbacksExhausted && served.includes(sentId)) {
       log(
-        `[Antigravity] 404 for ${this.servedModelName}, which IS in the dynamic models catalog — passing through unmodified`
+        `[Antigravity] 404 for ${sentId}, which IS in the dynamic models catalog — passing through unmodified`
       );
       return response;
     }
@@ -805,11 +905,11 @@ export class AntigravityProviderTransport implements ProviderTransport {
    * when the reading could not be taken (no token/project, endpoint down, or —
    * tellingly — the credential itself is no longer accepted).
    */
-  private async quotaRemainingForServedModel(): Promise<number | undefined> {
+  private async quotaRemainingForServedModel(sentId: string): Promise<number | undefined> {
     if (!this.accessToken || !this.projectId) return undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const data = await Promise.race([
-      retrieveUserQuota(this.accessToken, this.projectId).catch(() => null),
+      retrieveModelQuota(this.accessToken, this.projectId).catch(() => null),
       new Promise<null>((resolve) => {
         timer = setTimeout(() => resolve(null), QUOTA_CHECK_TIMEOUT_MS);
       }),
@@ -819,7 +919,7 @@ export class AntigravityProviderTransport implements ProviderTransport {
     const buckets = data?.buckets;
     if (!buckets?.length) return undefined;
     const bucket =
-      buckets.find((b) => b.modelId === this.servedModelName) ??
+      buckets.find((b) => b.modelId === sentId) ??
       buckets.find((b) => b.modelId === this.modelName);
     return typeof bucket?.remainingFraction === "number" ? bucket.remainingFraction : undefined;
   }
@@ -835,8 +935,8 @@ export class AntigravityProviderTransport implements ProviderTransport {
    * for a model their subscription already covers. The reported case was exactly
    * this — a plan with allowance left, restored by re-running `agy`.
    *
-   * `retrieveUserQuota` is the same per-model bucket endpoint the status line
-   * reads, so the claim can be tested against the account itself. Three
+   * `retrieveModelQuota` is the same per-model reading the status line
+   * shows, so the claim can be tested against the account itself. Three
    * outcomes, and the middle one is why this exists at all:
    *   - allowance remains  → the 429 is not what it says; name the stale session.
    *   - reading failed     → say we could not confirm, rather than asserting.
@@ -851,10 +951,11 @@ export class AntigravityProviderTransport implements ProviderTransport {
     response: Response,
     bodyText: string,
     reason: string | undefined,
+    sentId: string,
     signal?: AbortSignal
   ): Promise<Response> {
-    const remaining = await raceCallAbort(this.quotaRemainingForServedModel(), signal);
-    const model = this.servedModelName;
+    const remaining = await raceCallAbort(this.quotaRemainingForServedModel(sentId), signal);
+    const model = sentId;
 
     let advice: string;
     if (remaining !== undefined && remaining > 0) {
@@ -903,10 +1004,10 @@ export class AntigravityProviderTransport implements ProviderTransport {
    * have plenty of quota" and makes the rate limit look inexplicable. The
    * absence of a bucket is itself the answer, so name it.
    */
-  private async logQuotaInfo(): Promise<void> {
+  private async logQuotaInfo(sentId: string): Promise<void> {
     if (!this.accessToken || !this.projectId) return;
     try {
-      const data = await retrieveUserQuota(this.accessToken, this.projectId);
+      const data = await retrieveModelQuota(this.accessToken, this.projectId);
       if (!data?.buckets?.length) return;
 
       const lines: string[] = [];
@@ -925,15 +1026,15 @@ export class AntigravityProviderTransport implements ProviderTransport {
           : "?";
         // Mark the row for the model we are actually being throttled on, so the
         // relevant line is findable in a list of similar-looking ones.
-        const mine = this.isThrottledModel(bucket.modelId);
+        const mine = this.isThrottledModel(bucket.modelId, sentId);
         if (mine) sawThrottledModel = true;
         lines.push(`  ${mine ? "> " : "  "}${bucket.modelId}: ${pct} remaining (resets ${reset})`);
       }
       if (lines.length === 0) return;
 
       const requested =
-        this.servedModelName && this.servedModelName !== this.modelName
-          ? `${this.modelName} (served as ${this.servedModelName})`
+        sentId && sentId !== this.modelName
+          ? `${this.modelName} (served as ${sentId})`
           : this.modelName;
       const header = sawThrottledModel
         ? `[Antigravity] Quota status (> = ${requested}):`
@@ -945,10 +1046,10 @@ export class AntigravityProviderTransport implements ProviderTransport {
     }
   }
 
-  /** Does this quota bucket describe the model this transport is serving? */
-  private isThrottledModel(bucketModelId: string): boolean {
+  /** Does this quota bucket describe the model the throttled request sent? */
+  private isThrottledModel(bucketModelId: string, sentId: string): boolean {
     const id = bucketModelId.toLowerCase();
-    return id === this.modelName.toLowerCase() || id === this.servedModelName.toLowerCase();
+    return id === this.modelName.toLowerCase() || id === sentId.toLowerCase();
   }
 
   /**
@@ -957,7 +1058,7 @@ export class AntigravityProviderTransport implements ProviderTransport {
   async getQuotaRemaining(modelName: string): Promise<number | undefined> {
     if (!this.accessToken || !this.projectId) return undefined;
     try {
-      const data = await retrieveUserQuota(this.accessToken, this.projectId);
+      const data = await retrieveModelQuota(this.accessToken, this.projectId);
       if (!data?.buckets?.length) return undefined;
       const bucket = data.buckets.find((b: any) => b.modelId === modelName);
       return typeof bucket?.remainingFraction === "number" ? bucket.remainingFraction : undefined;

@@ -277,6 +277,8 @@ claudish [OPTIONS] <claude-args...>
 | `--model-haiku <model>` | | Model for Haiku role (fast tasks) | |
 | `--model-fable <model>` | | Model for Fable role (version-independent family mapping) | |
 | `--model-subagent <model>` | | Model for sub-agents (Task tool) | |
+| `--classifier-provider <name>` | | Route the auto-mode permission classifier to native Anthropic (`anthropic`) | Off |
+| `--classifier-model <model>` | | Native Claude model for the classifier passthrough (also enables it). With no catalog and no model named, the classifier request is answered with a 400 | the newest Sonnet in the cloud models catalog |
 | `--profile <name>` | `-p` | Named profile for model mapping | Default profile |
 | `--interactive` | `-i` | Interactive mode (persistent session) | Auto when no prompt |
 | `--auto-approve` | `-y` | Skip permission prompts | `false` |
@@ -300,10 +302,9 @@ claudish [OPTIONS] <claude-args...>
 | `--force-update` | | Force refresh model cache | |
 | `--init` | | Install Claudish skill in current project | |
 | `--mcp` | | Run as MCP server | |
-| `--gemini-login` | | Login to Gemini Code Assist via OAuth | |
-| `--gemini-logout` | | Clear Gemini OAuth credentials | |
-| `--kimi-login` | | Login to Kimi via OAuth | |
-| `--kimi-logout` | | Clear Kimi OAuth credentials | |
+| `login [provider]` | | Log in to a subscription provider via OAuth (no argument = interactive picker) | |
+| `logout [provider]` | | Clear a provider's OAuth credentials | |
+| `--kimi-logout` | | Deprecated alias for `claudish remove kimi` | |
 | `--help-ai` | | Show AI agent usage guide | |
 | `--version` | | Show version | |
 | `--help` | `-h` | Show help message | |
@@ -357,6 +358,10 @@ Claudish automatically loads `.env` from the current directory at startup. For t
 | `CLAUDISH_LOCAL_QUEUE_ENABLED` | Enable/disable local model queue | `true` |
 | `CLAUDISH_DEFAULT_PROVIDER` | Default provider for bare model routing (v7.0.0+) | Auto-detected |
 | `CLAUDISH_QWEN_NO_THINK` | Disable thinking for Qwen models (`1`) | |
+| `CLAUDISH_NO_PREDEFINED_ENDPOINTS` | Turn the bundled endpoint catalog off entirely (`1`) | Catalog on |
+| `CLAUDISH_CLASSIFIER_PROVIDER` | Route auto-mode permission classifier to native Anthropic (`anthropic`) — see [Classifier Passthrough](docs/models/model-mapping.md#auto-mode-classifier-passthrough) | Off |
+| `CLAUDISH_CLASSIFIER_MODEL` | Native Claude model for the classifier passthrough (also enables it). With no catalog and no model named, the classifier request is answered with a 400 | the newest Sonnet in the cloud models catalog |
+| `CLAUDISH_CLASSIFIER_DEBUG` | Dump raw requests to `logs/classifier-capture.jsonl` for classifier-detection debugging (`1`) | Off |
 
 #### Claude Code Compatibility
 

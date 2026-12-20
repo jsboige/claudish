@@ -109,7 +109,7 @@ secret_schema_version`). The item observed on 2026-10-16 held only the three fie
 - **`api_key` is never used.** It is the CLI's current minted key, and it rotates under the CLI.
   On a synthetic 401 the CLI re-minted and rewrote the item: its `mdat` moved from
   `20261015131850Z` to `20261016023620Z` at the instant of the retry.
-- **claudish never writes the item.** `claudish logout muse` does not touch it.
+- **claudish never writes the item.** `claudish remove muse` does not touch it.
 
 ### Presence is free; a value read is a dialog
 
@@ -201,7 +201,7 @@ login without a dialog of its own:
 - An env handoff was rejected. A minted key in the environment cannot be re-minted by the child,
   and it would reach the child's Claude Code, whose Bash tool can print it.
 - The Muse CLI's own logout revokes the `dca:` token remotely. After that, the mint answers 401 and
-  the copy is useless. `claudish logout muse` deletes both files (`deleteMuseStores`).
+  the copy is useless. `claudish remove muse` deletes both files (`deleteMuseStores`).
 
 ### claudish's own login: `claudish login muse`
 
@@ -382,6 +382,28 @@ memory, `splitOptInConnections` applies this connection rule and moves opt-in co
 Readers holding only a wire id keep the suffix rule. [`routing.md`](../routing.md) lists the
 entry points and readers.
 
+Two of those readers close the remaining implicit paths. A provider-only routing entry (no `@`,
+the fallback hop included) excludes, as `excluded-by-content-use`, an opt-in name it cannot map to
+an ordinary connection of its provider, and its explanation names the `provider@<id>` to type to
+opt in. The transport's effort choice (`chooseModelIdForEffort`) never picks an opt-in id from an
+effort map; the provider's own resolution answers.
+
+Two readers of `aggregators[]` only price and weigh what was used, and choose nothing to send:
+`auth/accounts/api-price.ts` (the Claude API price of the Claude pool's use) and
+`auth/accounts/claude-token-weights.ts` (the token weights from the same connections' prices).
+Both read `readAllModelsCache`, downstream of `splitOptInConnections`, and sit on the reviewed list
+of the `content-use.test.ts` guard (G1) for that reason. A reader that picks a wire id still needs
+the review the guard asks for.
+
+An opt-in id typed with its provider is sent verbatim on every provider, Devin at any effort
+included: `resolveExternalId` never rewrites it to another id. The implicit lookup
+(`resolveImplicitExternalId`) reads only the requested provider's effort maps and resolves to
+nothing when two entries list the id. Antigravity's automatic choice and its capacity retry never
+pick an opt-in id.
+
+A typed opt-in id is sent verbatim even when the account does not list it. Devin's resolver, its
+probe pick and account-listed gathering never choose one.
+
 **Remove the suffix fallback when models-index publishes `contentUse` on every connection
 (backend M3).** Until then it is the one wire-id name rule claudish keeps. The trigger is field
 coverage, not Meta: OpenCode Zen's `-contributor-free` ids are covered by the same regex.
@@ -409,7 +431,8 @@ With the route binding in place, a bare `muse-*` name with a mapped subscription
 leads with `muse@`, subject to membership, credential and availability filters. The account's
 dynamic models catalog decides entitlement, including Wonder Full on lower tiers.
 `meta-muse-code` is tier `subscription`, not `dynamic-subscription`: it is gathered from the
-connection, not a namespace claim. On `g-20261021063612126-17350b71`, bare `muse-wonder-full`
+catalog connection, not a vendor claim. Its account's dynamic models catalog adds an
+account-listed candidate only for a model the catalog publishes no `meta-muse-code` connection for. On `g-20261021063612126-17350b71`, bare `muse-wonder-full`
 gathers `muse@muse-wonder-full-1.0`; `muse-spark-1.3` orders candidates as `muse@`, then metered
 `meta@`, then OpenCode Zen and OpenRouter. A user routing rule still takes precedence.
 

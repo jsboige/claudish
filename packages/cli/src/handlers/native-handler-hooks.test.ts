@@ -34,8 +34,14 @@ function captureFetch(): { bodies: any[] } {
 
 function fakeContext(): any {
   const vars = new Map<string, unknown>();
+  // #296 shape B: the fork refuses a FOREIGN credential, and v15 reads the pair
+  // from `c.req.raw.headers` — so the request must arrive Anthropic-shaped.
+  const raw = new Request("http://127.0.0.1/v1/messages", {
+    method: "POST",
+    headers: { "x-api-key": "sk-ant-api03-test" },
+  });
   return {
-    req: { header: () => ({ "x-api-key": "sk-ant-api03-test" }) },
+    req: { raw, url: raw.url, header: () => ({ "x-api-key": "sk-ant-api03-test" }) },
     json: (body: unknown, init?: { status?: number } | number) =>
       new Response(JSON.stringify(body), {
         status: typeof init === "number" ? init : (init?.status ?? 200),

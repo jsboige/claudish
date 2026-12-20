@@ -7,23 +7,29 @@
 
 import { afterAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runTeardown } from "../test-helpers/teardown.js";
 import type { SlotState } from "./contract.js";
 import {
+  ADMIT_TIMEOUT_MS,
   type PaneBlock,
   type PaneSession,
   type PaneSessionOptions,
   REPL_STABLE_MS,
+  clearKeyCount,
   startPaneSession,
 } from "./pane-session.js";
+import { fileTemplate, turnFilePath } from "./prompt-delivery.js";
 import { inputBox, readBoot } from "./screen-classifier.js";
 import type { ScreenState } from "./screen-model.js";
 import { type ObservedClient, observeClients } from "./test-helpers/client-observer.js";
 import {
   MAGMUX,
   NO_MAGMUX_MESSAGE,
+  type OrphanReport,
   type PaneTestEnv,
   killLeftovers,
   makePaneTestEnv,
@@ -34,19 +40,28 @@ import type { FinalVerdict, PaneSnapshot, SettledTurn } from "./types.js";
 
 const sha8 = (s: string) => createHash("sha1").update(s).digest("hex").slice(0, 8);
 
+/** The pointer line a session types for its turn `n`: every prompt but a command, with Read. */
+function pointerOf(r: Run, n = 1): string {
+  return fileTemplate(turnFilePath((r.s as unknown as { turnDir: string }).turnDir, n), null);
+}
+
 /** A later admission's bound for the tests that wait one out: one magmux send budget. */
 const LATER_ADMIT_BOUND_MS = 16_000;
 
 /** Runs not yet finished: a test that throws before `finish` is cleaned up at the end. */
 const open = new Set<Run>();
 afterAll(async () => {
-  for (const r of open) {
-    r.unobserve();
-    r.s.cancel();
-    await r.s.reaped();
-    killLeftovers({ sockRoot: r.t.sockRoot, ids: [r.uuid] });
-    r.t.cleanup();
-  }
+  await runTeardown(
+    ...[...open].flatMap((r) => [
+      async () => {
+        r.unobserve();
+        r.s.cancel();
+        await r.s.reaped();
+      },
+      () => killLeftovers({ sockRoot: r.t.sockRoot, ids: [r.uuid] }),
+      () => r.t.cleanup(),
+    ])
+  );
 });
 
 interface Run {
@@ -157,23 +172,28 @@ async function finish(r: Run, ms = 20_000): Promise<PaneSnapshot> {
     return snap;
   } finally {
     open.delete(r);
-    r.unobserve();
-    r.s.cancel();
-    await r.s.reaped();
-    const log = r.t.env.FAKE_SUBMIT_LOG as string;
-    if (existsSync(log))
-      r.submits = readFileSync(log, "utf8")
-        .trim()
-        .split("\n")
-        .filter(Boolean)
-        .map((line) => JSON.parse(line));
-    const left = await waitNoOrphans({
-      sockRoot: r.t.sockRoot,
-      ids: [r.uuid],
-      pgids: [r.s.snapshot().panePid ?? 0],
-    });
-    killLeftovers({ sockRoot: r.t.sockRoot, ids: [r.uuid] });
-    r.t.cleanup();
+    let left: OrphanReport | undefined;
+    await runTeardown(
+      async () => {
+        r.unobserve();
+        r.s.cancel();
+        await r.s.reaped();
+        const log = r.t.env.FAKE_SUBMIT_LOG as string;
+        if (existsSync(log))
+          r.submits = readFileSync(log, "utf8")
+            .trim()
+            .split("\n")
+            .filter(Boolean)
+            .map((line) => JSON.parse(line));
+        left = await waitNoOrphans({
+          sockRoot: r.t.sockRoot,
+          ids: [r.uuid],
+          pgids: [r.s.snapshot().panePid ?? 0],
+        });
+      },
+      () => killLeftovers({ sockRoot: r.t.sockRoot, ids: [r.uuid] }),
+      () => r.t.cleanup()
+    );
     expect(left).toEqual({ processes: [], files: [] });
   }
 }
@@ -215,6 +235,7 @@ function screenOfSession(s: PaneSession): ScreenState {
     alt: false,
     changedAt: 0,
     aboveBoxChangedAt: 0,
+    boxChangedAt: 0,
   };
 }
 
@@ -283,7 +304,7 @@ describe.skipIf(!MAGMUX)(
             // Measure actual typing, not a sleep that can overshoot under concurrent process tests.
             // The screen polling above can observe the first frame up to 50 ms late.
             expect((sends[0]?.at ?? 0) - firstEmptyBox).toBeGreaterThanOrEqual(3350);
-            expect(sends[0]?.message.text).toBe("Reply with exactly PEAR.");
+            expect(sends[0]?.message.text).toBe(pointerOf(r));
             expect(sends[0]?.message).toMatchObject({ typed: true, enter: true });
             expect(sends).toHaveLength(1);
           } finally {
@@ -296,7 +317,7 @@ describe.skipIf(!MAGMUX)(
 
     describe.concurrent("happy path and delivery", () => {
       test(
-        "answer: STARTING → RUNNING → COMPLETED on turn_duration, the typed line's hash, all reaped",
+        "answer: STARTING → RUNNING → COMPLETED on turn_duration, the prompt's hash, read from its turn file, all reaped",
         async () => {
           const r = await start("answer");
           await r.s.ready;
@@ -309,7 +330,7 @@ describe.skipIf(!MAGMUX)(
           ]);
           expect(r.turns[0]?.answer).toBe(`ANSWER fake-answer ${sha8("Reply with exactly PEAR.")}`);
           expect(r.turns[0]?.settledBy).toBe("turn_duration");
-          expect(r.turns[0]?.delivery.mode).toBe("typed");
+          expect(r.turns[0]?.delivery).toMatchObject({ mode: "file", complete: true });
           expect(snap.turnsCompleted).toBe(1);
           expect(snap.tokensIn).toBeGreaterThan(0);
           expect(snap.claudeCodeVersion).toBe("2.1.290");
@@ -357,7 +378,7 @@ describe.skipIf(!MAGMUX)(
             decide: (turn) =>
               /^VERDICT:/.test(turn.answer)
                 ? { state: "COMPLETED" }
-                : { state: "EMPTY", reason: "shape_mismatch" },
+                : { state: "SHAPE_MISMATCH", reason: "shape_mismatch" },
           });
           const snap = await finish(r);
           expect(snap.state).toBe("COMPLETED");
@@ -392,10 +413,10 @@ describe.skipIf(!MAGMUX)(
           expect(snap.state).toBe("COMPLETED");
           expect(snap.anomalies).toContain("gate_resent_enter");
           expect(sends.map(({ message }) => message)).toMatchObject([
-            { text: prompt, typed: true, enter: true },
+            { text: pointerOf(r), typed: true, enter: true },
           ]);
           expect(sends).toHaveLength(1);
-          expect(r.submits.map(({ text }) => text)).toEqual([prompt]);
+          expect(r.submits.map(({ text }) => text)).toEqual([pointerOf(r)]);
           expect(r.turns).toHaveLength(1);
           expect(r.turns[0]?.answer).toBe(`ANSWER fake-menu_eats_enter ${sha8(prompt)}`);
           expect(snap.turnsCompleted).toBe(1);
@@ -428,12 +449,14 @@ describe.skipIf(!MAGMUX)(
           expect(Date.now() - at).toBeLessThan(15_000);
           const snap = await close(r);
           expect(snap.anomalies).not.toContain("gate_busy:box_not_empty");
+          // clearKeyCount(the line about to be typed, 0, 160): one ctrl-u per wrapped row it can occupy
+          const clears = Array(clearKeyCount(pointerOf(r), 0, 160)).fill("ctrl-u");
           expect(sends.map(({ message }) => message)).toMatchObject([
-            { keys: ["ctrl-u"], enter: false, noGate: true },
-            { text: "Reply with exactly PEAR.", typed: true, enter: true },
+            { keys: clears, enter: false, noGate: true },
+            { text: pointerOf(r), typed: true, enter: true },
           ]);
           expect(sends).toHaveLength(2);
-          expect(r.submits.map(({ text }) => text)).toEqual(["Reply with exactly PEAR."]);
+          expect(r.submits.map(({ text }) => text)).toEqual([pointerOf(r)]);
         },
         T
       );
@@ -448,11 +471,11 @@ describe.skipIf(!MAGMUX)(
           expect(snap.anomalies).toContain("gate_resent_enter");
           expect(sends).toHaveLength(1);
           expect(sends[0]?.message).toMatchObject({
-            text: "Reply with exactly PEAR.",
+            text: pointerOf(r),
             typed: true,
             enter: true,
           });
-          expect(r.submits.map(({ text }) => text)).toEqual(["Reply with exactly PEAR."]);
+          expect(r.submits.map(({ text }) => text)).toEqual([pointerOf(r)]);
           expect(r.turns[0]?.answer).toBe(
             `ANSWER fake-enter_ignored_1 ${sha8("Reply with exactly PEAR.")}`
           );
@@ -662,6 +685,8 @@ describe.skipIf(!MAGMUX)(
           expect(r.s.send("/model haiku").ok).toBe(true);
           expect(r.s.send("/color yellow").ok).toBe(true);
           expect(r.s.send("Reply with exactly KIWI.").ok).toBe(true);
+          // one wait per queued send: each settled turn is the evidence the next one started
+          for (const n of [1, 2, 3]) await until(r, (s) => s.turnsCompleted >= n);
           await until(r, (s) => s.turnsCompleted === 4 && s.state === "AWAITING_INPUT");
           expect(r.turns.map((t) => t.settledBy)).toEqual([
             "local_command",
@@ -736,13 +761,18 @@ describe.skipIf(!MAGMUX)(
             decide: () => "continue",
           });
           await r.s.ready;
+          const sends = traceInput(r);
           const at = Date.now();
           expect(r.s.send("/cost").ok).toBe(true);
           expect(r.s.send("Reply with exactly KIWI.").ok).toBe(true);
+          // Held behind the panel, the prompt would be typed only once the /cost admission's
+          // bound ran out: its first typed send must leave before that bound
+          const typedKiwi = ({ message }: InputSend) =>
+            message.typed === true && message.text !== "/cost";
+          await until(r, () => sends.some(typedKiwi));
+          const kiwiAt = sends.find(typedKiwi)?.at as number;
+          expect(kiwiAt - at).toBeLessThan(ADMIT_TIMEOUT_MS);
           const s = await until(r, (x) => x.turnsCompleted === 1 && x.state === "AWAITING_INPUT");
-          // Held behind the panel means the 30 s admission bound (≈ 30 s); 20 s leaves room
-          // for full-suite load, which measured 13.3 s for a prompt that was not held.
-          expect(Date.now() - at).toBeLessThan(20_000);
           expect(s.anomalies).toContain("panel_dismissed");
           expect(s.anomalies).toContain("panel_command");
           expect(s.anomalies).not.toContain("send_not_accepted");
@@ -983,7 +1013,10 @@ describe.skipIf(!MAGMUX)(
             shape: "interactive",
             initialPrompt: undefined,
             decide: () => "continue",
-            timings: { admitTimeoutMs: LATER_ADMIT_BOUND_MS },
+            timings: {
+              admitTimeoutMs: LATER_ADMIT_BOUND_MS,
+              unprovenRecordWaitMs: LATER_ADMIT_BOUND_MS,
+            },
           });
           await r.s.ready;
           const sends = traceInput(r);
@@ -1008,7 +1041,7 @@ describe.skipIf(!MAGMUX)(
             ["RUNNING", "AWAITING_INPUT"],
           ]);
           expect(r.transitions.some(([, to]) => to === "STARTING" || to === "FAILED")).toBe(false);
-          expect(r.submits.map(({ text }) => text)).toEqual(["second, answered"]);
+          expect(r.submits.map(({ text }) => text)).toEqual([pointerOf(r, 2)]);
         },
         T * 2
       );
@@ -1030,15 +1063,24 @@ describe.skipIf(!MAGMUX)(
       test(
         "slow_prompt_hook: degraded entry, then the late witness reverts to the transcript",
         async () => {
-          const r = await start("slow_prompt_hook", {
-            env: { FAKE_GAP_MS_PROMPT_HOOK: "5000" },
-            timings: { degradedEntryMs: 1500, resendAfterMs: 1500 },
-          });
-          const snap = await finish(r);
-          expect(snap.state).toBe("COMPLETED");
-          expect(snap.anomalies).toContain("degraded_mode");
-          expect(snap.anomalies).toContain("degraded_reverted");
-          expect(r.turns[0]?.captureSource).toBe("transcript");
+          // the fake's hook holds the prompt's record until this file exists, so the record
+          // lands only after degraded mode has begun
+          const gate = join(tmpdir(), `claudish-prompt-hook-gate-${randomUUID()}`);
+          try {
+            const r = await start("slow_prompt_hook", {
+              env: { FAKE_PROMPT_HOOK_GATE_FILE: gate },
+              timings: { degradedEntryMs: 1500, resendAfterMs: 1500 },
+            });
+            await until(r, (s) => s.anomalies.includes("degraded_mode"));
+            writeFileSync(gate, "go");
+            const snap = await finish(r);
+            expect(snap.state).toBe("COMPLETED");
+            expect(snap.anomalies).toContain("degraded_mode");
+            expect(snap.anomalies).toContain("degraded_reverted");
+            expect(r.turns[0]?.captureSource).toBe("transcript");
+          } finally {
+            rmSync(gate, { force: true });
+          }
         },
         T
       );
@@ -1141,7 +1183,9 @@ describe.skipIf(!MAGMUX)(
           const r = await start("tool_slow", {
             shape: "interactive",
             decide: () => "continue",
-            env: { FAKE_GAP_MS_TOOL: "1500" },
+            // The send must land while turn 1 is still RUNNING; a short tool gap lets
+            // turn 1 settle between two polls of a loaded event loop.
+            env: { FAKE_GAP_MS_TOOL: "4000" },
           });
           await until(r, (s) => s.activity === "Bash");
           expect(r.s.send("queued one")).toEqual({ ok: true, queued: 1 });
@@ -1184,12 +1228,13 @@ describe.skipIf(!MAGMUX)(
           expect(r.s.snapshot().anomalies).toContain("send_reply_lost");
           r.s.cancel();
           await finish(r);
-          expect(sends.filter(({ message }) => message.text === "/model haiku")).toHaveLength(2);
+          // the lost TYPE waits for the box: the line drawn there settles, and only its Enter goes
+          expect(sends.filter(({ message }) => message.text === "/model haiku")).toHaveLength(1);
           expect(
             sends.filter(
               ({ message }) => Array.isArray(message.keys) && message.keys.includes("ctrl-u")
             )
-          ).toHaveLength(1);
+          ).toHaveLength(0);
           expect(r.submits.map(({ text }) => text)).toEqual(["/model haiku"]);
         },
         T

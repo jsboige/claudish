@@ -19,6 +19,7 @@ import { getEndpoint as getConfigEndpoint } from "../profile-config.js";
 // Only providers listed here are wired from it; everything else keeps its
 // literal below.
 import PROBE_SURFACES from "./builtin-probe-surfaces.json";
+import { DEFAULT_LOCAL_CONTEXT_WINDOW } from "./context-window-limit.js";
 // Type-only import — erased at compile time, so no runtime import cycle with
 // model-discovery.ts (which imports getProviderByName from here).
 import type { ModelDiscoveryDescriptor } from "./model-discovery.js";
@@ -69,9 +70,10 @@ export type TokenStrategy = "delta-aware" | "accumulate-both" | undefined;
  *    (`subscriptionPlanIds[]`), so a candidate can be gathered from the catalog
  *    alone: `kimi-coding`, `glm-coding`, `qwen-token-plan`, `opencode-zen-go`.
  *  - `dynamic-subscription` — flat-rate, but the ACCOUNT's own list decides what
- *    it serves, so the catalog publishes no connection for it at all and a
- *    candidate can only come from a namespace claim plus the account's dynamic
- *    models catalog: `antigravity`, `grok-subscription`, `devin`,
+ *    it serves, so the catalog publishes few or no connections for it and a
+ *    candidate comes from a vendor claim (a catalog chat model of the
+ *    subscription's own vendor) or from the account's dynamic models catalog
+ *    (`route-candidates.ts`): `antigravity`, `grok-subscription`, `devin`,
  *    `sakana-subscription`. Measured on generation
  *    `g-20260921062451697-f490edba`: all four appear in the probe map as
  *    `client_model_selection_required` and publish zero `aggregators[]` rows.
@@ -250,6 +252,16 @@ export interface ProviderDefinition {
    * belongs to whichever change is looking at that provider.
    */
   siblingKeyEnvVars?: string[];
+  /**
+   * Read this provider's key from a vault (macOS Keychain, 1Password) only into
+   * the credential provider, never into `process.env`, and answer its Keychain
+   * readiness by presence (enumeration) without reading the value.
+   *
+   * For a key another program also reads from the environment: a vault value
+   * written there reaches every child process claudish starts. The value is
+   * read when a request is signed, or by the authority's `resolveForUse`.
+   */
+  vaultKeyReadAtUse?: true;
   /** Human-readable API key description */
   apiKeyDescription: string;
   /** URL where user can obtain an API key */
@@ -304,6 +316,12 @@ export interface ProviderDefinition {
   oauthLoginSlug?: "codex" | "kimi" | "antigravity" | "grok" | "muse";
   /** Whether this is a local provider (no API key needed) */
   isLocal?: boolean;
+  /**
+   * The context window of a model whose server reports none. When set, the
+   * cloud models catalog is not asked: a local server runs a model with its own
+   * load settings, so the vendor's published window does not describe it.
+   */
+  unknownContextWindow?: number;
   /** Whether this provider supports direct API access (not just via OpenRouter) */
   isDirectApi?: boolean;
   /** Shortest @ prefix for handler creation (reverse of shortcuts) */
@@ -429,27 +447,6 @@ export const BUILTIN_PROVIDERS: TieredProviderDefinition[] = [
       { prefix: "ag/", stripPrefix: true },
       { prefix: "antigravity/", stripPrefix: true },
     ],
-    // THE NAMESPACE CLAIM, not an auto-detect win. `google` declares the same
-    // `/^gemini-/i` and is defined ABOVE, so `getNativeModelPatterns()` — which
-    // is first-wins on array order — still answers `google` for a bare
-    // `gemini-3.6-flash`, exactly as before. What this adds is the one thing
-    // `route-candidates.ts` needs: `google/antigravity-subscription` sits in the
-    // probe map as `client_model_selection_required` and publishes ZERO
-    // `aggregators[]` rows, so gathering from the catalog alone can never see
-    // this plan. Without a claim here, the 5 Gemini models a seat actually
-    // serves (measured on generation g-20260921062451697-f490edba) would move
-    // off a flat-rate plan onto the metered `google` hop — the one ordering
-    // error that costs money.
-    //
-    // The family, not a list of ids: which VARIANTS a seat serves is per-account
-    // and drifts (`v1internal:fetchAvailableModels`), and the AVAILABILITY
-    // filter asks the account itself. This only says "Gemini is the namespace
-    // this plan sells", which is the provider's product definition.
-    //
-    // Deliberately NOT `/^claude-/i`: the Antigravity backend does serve Claude
-    // ids, but a bare Claude name must never reach `route()` at all
-    // (`nativeRouteFor` handles it first — see CLAUDE.md's Invariants).
-    nativeModelPatterns: [{ pattern: /^gemini-/i }],
     // Not a GET — an OAuth POST to v1internal:fetchAvailableModels, so `path`
     // is ignored. Declared so the picker prefers the per-subscription dynamic
     // models catalog and, more importantly, its per-model `maxTokens`: the backend and
@@ -491,29 +488,6 @@ export const BUILTIN_PROVIDERS: TieredProviderDefinition[] = [
       { prefix: "dv/", stripPrefix: true },
       { prefix: "devin/", stripPrefix: true },
     ],
-    // EXACTLY ONE pattern, and it is Cognition's OWN family.
-    //
-    // The rule this narrows: Devin's RE-SERVED uids collide head-on with other
-    // providers' namespaces — `claude-opus-5-medium` matches native-anthropic's
-    // /^claude-/i, `gpt-5-6-luna-medium` matches OpenAI's, `glm-5-2` matches
-    // GLM's, `kimi-k3-high` matches Kimi's — so those must never auto-detect as
-    // Devin, and Devin must never be prepended to their chains. That reasoning
-    // is intact: access to another vendor's model through the plan stays
-    // EXPLICIT (`dv@claude-opus-5`), same as Alibaba Token Plan.
-    //
-    // `swe-*` is different in kind: it is Cognition's own model line, no other
-    // provider in the catalog carries it, and it collides with nothing. The
-    // pattern is Devin's namespace claim: `gatherFromNamespaceClaims`
-    // (route-candidates.ts) makes Devin a route candidate for a bare `swe-*`
-    // name, which the catalog cannot list because the account decides what the
-    // seat serves. It was added when `parseModelSpec` still sent every
-    // unrecognised bare name to native-anthropic: `swe-1.7` never reached
-    // routing, was silently rewritten to `claude-opus-4-1` and answered by a
-    // different vendor's model, probing byte-identically to a nonsense string
-    // while `dv@swe-1.7` served fine.
-    //
-    // Do NOT extend this list to Devin's re-served families.
-    nativeModelPatterns: [{ pattern: /^swe-/i }],
     modelDiscovery: { path: "", format: "devin-connect" },
     isDirectApi: true,
     description: "Devin subscription (dv@, devin@)",
@@ -675,23 +649,6 @@ export const BUILTIN_PROVIDERS: TieredProviderDefinition[] = [
     shortcuts: ["gk", "grok-subscription"],
     shortestPrefix: "gk",
     legacyPrefixes: [{ prefix: "gk/", stripPrefix: true }],
-    // THE NAMESPACE CLAIM. `x-ai` declares the same `/^grok-/i` and is defined
-    // ABOVE, so `getNativeModelPatterns()` — first-wins on array order — still
-    // answers `x-ai` for a bare `grok-4.6`, and this provider does NOT win
-    // auto-detection. A claim is not an auto-detect: it exists so
-    // `route-candidates.ts` can emit a candidate the CATALOG cannot publish.
-    // `x-ai/supergrok-subscription` sits in the probe map as
-    // `client_model_selection_required` with ZERO `aggregators[]` rows, so
-    // gathering would otherwise put a SuperGrok seat's 2 models (measured on
-    // generation g-20260921062451697-f490edba) on the metered `x-ai` hop and
-    // bill per token for what the plan already covers.
-    //
-    // Safe as a bare name for the reason the routing chain relied on before:
-    // these ids are xAI's OWN, so — unlike Devin's re-served uids — there is no
-    // other vendor's namespace to collide with. Which grok ids a seat serves
-    // stays ACCOUNT-SCOPED, so the claim names the family and the availability
-    // filter asks `/v1/models`.
-    nativeModelPatterns: [{ pattern: /^grok-/i }],
     // The dynamic models catalog is ACCOUNT-SCOPED and drifts, so it is discovered, never
     // pinned. `/v1/models` is genuinely authenticated here (401 without a token,
     // unlike Alibaba's coding-intl model list where a 200 proves nothing), and it
@@ -1172,7 +1129,8 @@ export const BUILTIN_PROVIDERS: TieredProviderDefinition[] = [
   // Inert first, because that is what makes the choice cheap: a local server is
   // bound to no catalog route (`ollama/cloud` belongs to `ollamacloud`, not to
   // this entry), so no catalog connection can ever name one, and only a
-  // `dynamic-subscription` may claim a namespace — so no local provider can be
+  // persisted-list subscription or a `dynamic-subscription`'s vendor claim adds
+  // a candidate the catalog does not publish — so no local provider can be
   // gathered as a remote candidate at all. Local models reach a request the way
   // they always have: an explicit `ollama@llama3.2`, or the local-provider path.
   //
@@ -1242,9 +1200,12 @@ export const BUILTIN_PROVIDERS: TieredProviderDefinition[] = [
       { prefix: "mlstudio:", stripPrefix: true },
     ],
     isLocal: true,
-    // LM Studio serves an OpenAI-compatible list of the models it has loaded.
-    // Previously unlisted, so the picker made users type a name from memory.
-    modelDiscovery: { path: "/v1/models", format: "openai-models-list" },
+    // LM Studio's native list: every model it can serve, each row with a `type`
+    // that states whether it is a chat model, so a local build the cloud models
+    // catalog does not know is still listed. Its OpenAI-compatible `/v1/models`
+    // carries only ids; it is read instead when an older server answers 404.
+    modelDiscovery: { path: "/api/v0/models", format: "lmstudio-models" },
+    unknownContextWindow: DEFAULT_LOCAL_CONTEXT_WINDOW,
     description: "Local LM Studio (lms@)",
   },
 
@@ -1468,20 +1429,6 @@ export const BUILTIN_PROVIDERS: TieredProviderDefinition[] = [
     shortcuts: ["sc"],
     shortestPrefix: "sc",
     legacyPrefixes: [{ prefix: "sc/", stripPrefix: true }],
-    // THE NAMESPACE CLAIM. `sakana` above declares the same `/^fugu/i` (plus
-    // `/^sakana\//i`, which `parseModelSpec` strips to a bare `fugu…` before
-    // routing ever sees it) and is defined FIRST, so auto-detection is
-    // unchanged. This claim is what lets `route-candidates.ts` emit a
-    // subscription candidate at all: `sakana/fugu-subscription` is
-    // `client_model_selection_required` in the probe map with ZERO
-    // `aggregators[]` rows, and without it the 8 Fugu models a plan serves
-    // (measured on generation g-20260921062451697-f490edba) would silently move
-    // onto the metered `sakana` key — which draws PREPAID CREDITS, a different
-    // wallet from the subscription, and has already billed a user once.
-    //
-    // `/^fugu/i` rather than `/^fugu-/i`: the bare id `fugu` is a real model, so
-    // a hyphen-anchored rule would miss the family's own head.
-    nativeModelPatterns: [{ pattern: /^fugu/i }],
     isDirectApi: true,
     description: "Sakana Fugu Subscription (sc@)",
   },
@@ -1593,11 +1540,46 @@ export const BUILTIN_PROVIDERS: TieredProviderDefinition[] = [
     description: "Qwen (auto-routed via OpenRouter)",
   },
 
+  // ── Claude API (Anthropic's metered native API) ────────────────────
+  {
+    createHandler: anthropicCompatHandler,
+    tier: "native",
+    name: "anthropic",
+    displayName: "Claude API",
+    transport: "anthropic",
+    baseUrl: "https://api.anthropic.com",
+    // NO baseUrlEnvVars: ANTHROPIC_BASE_URL is how claudish points a child Claude
+    // Code at its own proxy. A claudish started inside a session inherits it, and
+    // reading it here would send the user's key to the parent's proxy.
+    apiPath: "/v1/messages",
+    apiKeyEnvVar: "ANTHROPIC_API_KEY",
+    // NO apiKeyAliases: ANTHROPIC_AUTH_TOKEN is the Claude subscription's OAuth
+    // token, never an API key.
+    apiKeyDescription: "Anthropic API key",
+    apiKeyUrl: "https://console.anthropic.com/settings/keys",
+    authScheme: "x-api-key",
+    shortcuts: ["anthropic", "a", "api"],
+    shortestPrefix: "anthropic",
+    // The key is read only when a request is signed, and only into this process:
+    // Claude Code reads ANTHROPIC_API_KEY from its environment, so a vault key
+    // written there would move a later native child onto metered billing, and a
+    // readiness check that reads a Keychain value raises the item's access dialog.
+    vaultKeyReadAtUse: true,
+    // NO legacyPrefixes: `anthropic/<id>` stays the vendor-qualified id OpenRouter
+    // serves. NO nativeModelPatterns: patterns are tried in BUILTIN order, and
+    // /^claude-/ here would take a bare claude-* name away from native-anthropic,
+    // whose Claude Code login serves it. NO modelDiscovery: the catalog publishes
+    // this route's connections.
+    legacyPrefixes: [],
+    isDirectApi: true,
+    description: "Claude API, metered on your Anthropic key (anthropic@, a@, api@)",
+  },
+
   // ── Native Anthropic (Claude Code auth) ────────────────────────────
   {
     createHandler: noHandler(
       "virtual",
-      "No baseUrl. Exists only so nativeModelPatterns can steer a bare claude-* name to the native path."
+      "No baseUrl. Steers a bare claude-* name, or claude@ before one, to the native path; claude@ serves only Claude Code's own Claude models."
     ),
     // The route IS the Claude Code subscription — the catalog's
     // `anthropic/claude-code-subscription` profile — so `subscription` is the
@@ -1609,6 +1591,9 @@ export const BUILTIN_PROVIDERS: TieredProviderDefinition[] = [
     // `nativeRouteFor()` must intercept a bare Claude name BEFORE `route()`,
     // because there is no credential store here for the credential filter to
     // consult and the chain would degrade to OpenRouter.
+    //
+    // Anthropic's metered native API on the user's key is a separate provider,
+    // `anthropic` (the Claude API, above), bound to `anthropic/direct-api`.
     tier: "subscription",
     name: "native-anthropic",
     displayName: "Anthropic (Native)",
@@ -1618,8 +1603,11 @@ export const BUILTIN_PROVIDERS: TieredProviderDefinition[] = [
     apiKeyEnvVar: "",
     apiKeyDescription: "Anthropic (Native Claude Code auth)",
     apiKeyUrl: "",
-    shortcuts: [],
-    shortestPrefix: "",
+    // `claude@<id>` is the Claude subscription spec: the same native decision as
+    // the bare `<id>` (native-route.ts). The patterns below keep steering a bare
+    // claude-* name here.
+    shortcuts: ["claude"],
+    shortestPrefix: "claude",
     legacyPrefixes: [],
     nativeModelPatterns: [{ pattern: /^anthropic\//i }, { pattern: /^claude-/i }],
     description: "Native Claude Code auth",
@@ -1737,6 +1725,36 @@ export function getProviderByName(name: string): ProviderDefinition | undefined 
   const builtin = ensureProviderByNameCache().get(name);
   if (builtin) return builtin;
   return getRuntimeProviders().get(name);
+}
+
+/**
+ * The key variables (each `apiKeyEnvVar` and its aliases) of the builtin
+ * providers declared `vaultKeyReadAtUse`. A vault value for one of these is read
+ * only when a request signs and is never written into `process.env`, so no bulk
+ * hydration step may write it there either.
+ */
+export function readAtUseKeyEnvVars(): ReadonlySet<string> {
+  const names = new Set<string>();
+  for (const def of BUILTIN_PROVIDERS) {
+    if (def.vaultKeyReadAtUse !== true) continue;
+    if (def.apiKeyEnvVar) names.add(def.apiKeyEnvVar);
+    for (const alias of def.apiKeyAliases ?? []) names.add(alias);
+  }
+  return names;
+}
+
+/**
+ * Whether `provider` keeps a stored list: it declares `modelDiscovery`, its tier
+ * is `subscription` or `dynamic-subscription`, and it is not local. Pure.
+ */
+export function isPersistedListProvider(provider: string): boolean {
+  const def = getProviderByName(provider);
+  return (
+    def !== undefined &&
+    def.modelDiscovery !== undefined &&
+    !def.isLocal &&
+    (def.tier === "subscription" || def.tier === "dynamic-subscription")
+  );
 }
 
 /**

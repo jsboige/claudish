@@ -229,6 +229,39 @@ describe("provider-reported chat capability in discovered model callers", () => 
     );
   });
 
+  test("buildDiscoveredModelRows shows the maximum of a model that is not loaded", async () => {
+    discovered = [{ id: "some-local-build", reported: "chat", maxContextWindow: 262_144 }];
+
+    const [row] = await buildDiscoveredModelRows(provider, "Reported Capability Test", catalog);
+
+    expect(row?.context).toBe("262K");
+    expect(row?.maxContextLength).toBe(262_144);
+  });
+
+  test("buildDiscoveredModelRows keeps the machine of a row", async () => {
+    discovered = [
+      {
+        id: "some-local-build~m1",
+        reported: "chat",
+        machine: { name: "m1", modelId: "some-local-build" },
+      },
+    ];
+
+    const [row] = await buildDiscoveredModelRows(provider, "Reported Capability Test", catalog);
+
+    expect(row?.machine).toEqual({ name: "m1", modelId: "some-local-build" });
+  });
+
+  test("buildDiscoveredModelRows shows the loaded size over the maximum", async () => {
+    discovered = [
+      { id: "some-local-build", reported: "chat", contextWindow: 64_000, maxContextWindow: 64_000 },
+    ];
+
+    const [row] = await buildDiscoveredModelRows(provider, "Reported Capability Test", catalog);
+
+    expect(row?.context).toBe("64K");
+  });
+
   test("buildDiscoveredModelRows drops a row reported as not-chat", async () => {
     discovered = [{ id: "nomic-embed-text:latest", reported: "not-chat" }];
 
@@ -451,14 +484,18 @@ describe("picker provider list", () => {
   });
 
   test("every builtin is pickable or an explicitly known unpickable shell", () => {
-    const knownUnpickableShells = ["qwen", "native-anthropic"];
+    const knownUnpickableShells = ["qwen"];
 
     for (const def of BUILTIN_PROVIDERS) {
       expect(isPickableProvider(def) || knownUnpickableShells.includes(def.name)).toBe(true);
     }
 
     // Changing this set is a product decision, not a provider rename.
-    expect(unpickableBuiltins.map((def) => def.name)).toEqual(["qwen", "native-anthropic"]);
+    expect(unpickableBuiltins.map((def) => def.name)).toEqual(["qwen"]);
+    // The Claude subscription is pickable through its `claude` shortcut.
+    const claudeSubscription = BUILTIN_PROVIDERS.find((def) => def.name === "native-anthropic")!;
+    expect(isPickableProvider(claudeSubscription)).toBe(true);
+    expect(claudeSubscription.shortcuts).toContain("claude");
   });
 
   test.each(unpickableBuiltins.map((def) => [def.name, def] as const))(

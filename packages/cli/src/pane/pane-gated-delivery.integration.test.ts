@@ -3,6 +3,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { gateBasisOf, parseGateBinding } from "./input-gate.js";
 import {
+  LOSS_RECORD_WAIT_MS,
   PROMPT,
   SKIP_LOADED,
   T,
@@ -16,9 +17,12 @@ import {
   underLoad,
 } from "./test-helpers/gated-delivery.js";
 import {
+  DISPOSE_GATE_PANES_HOOK_MS,
   clientOf,
   disposeGatePanes,
+  gateUntil,
   gatedSends,
+  pointerOf,
   startGatePane,
   submissions,
 } from "./test-helpers/gated-pane.js";
@@ -28,7 +32,7 @@ describe.skipIf(!MAGMUX)(
   `gated delivery at production timings (${MAGMUX ? "real magmux" : NO_MAGMUX_MESSAGE})`,
   () => {
     // One disposal awaits reaped() and then polls up to 8 s for orphans; 5 s is bun's default.
-    afterEach(disposeGatePanes, 30_000);
+    afterEach(disposeGatePanes, DISPOSE_GATE_PANES_HOOK_MS);
 
     test(
       "I1: promptless boot uses the declared gate, without a transcript or a send",
@@ -94,10 +98,20 @@ describe.skipIf(!MAGMUX)(
                   initialPrompt: c.prompt,
                   env: { FAKE_RENDER_LAG_MS: "800", FAKE_GAP_MS_WITNESS: "5000" },
                 });
-                await settled(r);
-                assertOneCopy(r, c.prompt);
-                if (scenario === "late_reset_swallow")
-                  expect(r.s.snapshot().anomalies).toContain("gate_retyped:terminal_reset");
+                if (scenario === "answer") {
+                  await settled(r);
+                  assertOneCopy(r, c.prompt);
+                  return;
+                }
+                // magmux >= 0.20.2 never retypes a copy the reset swallowed, and claudish
+                // types none onto a box that shows nothing: the loss is loud, one copy sent
+                const snapshot = await gateUntil(r, (s) => s.state === "FAILED", 45_000);
+                expect(snapshot.reason).toBe("prompt_not_accepted");
+                expect(snapshot.detail).toContain("the input box stayed empty");
+                expect(
+                  gatedSends(r).filter(({ message }) => typeof message.text === "string")
+                ).toHaveLength(1);
+                expect(submissions(r)).toEqual([]);
               })
             )
           );
@@ -107,16 +121,22 @@ describe.skipIf(!MAGMUX)(
     );
 
     test(
-      "DA-1: transcript off and Enter ignored fails loudly at 30 s, never as an empty answer",
+      "DA-1: transcript off and Enter ignored fails loudly at the record wait's end, never as an empty answer",
       async () => {
         const r = await startGatePane("never_submit_transcript_off", {
+          unprovenRecordWaitMs: LOSS_RECORD_WAIT_MS,
           shape: "one-shot",
           initialPrompt: PROMPT,
         });
         await assertLoudLoss(r, "still_in_box");
+        expect(gatedSends(r).filter(({ message }) => message.text === pointerOf(r))).toHaveLength(
+          1
+        );
         expect(
-          gatedSends(r).filter(({ message }) => message.text === PROMPT).length
-        ).toBeLessThanOrEqual(2);
+          r.sends.filter(({ message }) =>
+            (message.keys as string[] | undefined)?.includes("ctrl-u")
+          )
+        ).toHaveLength(0);
       },
       T
     );
@@ -160,6 +180,7 @@ describe.skipIf(!MAGMUX)(
                 shape: "one-shot",
                 initialPrompt: PROMPT,
                 env: { FAKE_GAP_MS_WITNESS: "12000" },
+                ...(loses ? { unprovenRecordWaitMs: LOSS_RECORD_WAIT_MS } : {}),
               });
               if (loses) await assertLoudLoss(r, "still_in_box");
               else {
@@ -200,21 +221,20 @@ describe.skipIf(!MAGMUX)(
           };
           await settled(r);
           expect(lost).toBe(true);
-          expect(submissions(r).map(({ text }) => text)).toEqual([prompt]);
+          expect(submissions(r).map(({ text }) => text)).toEqual([command ? prompt : pointerOf(r)]);
           expect(r.turns[0]?.answer).toBe(
             command ? "Set model to `haiku`" : `ANSWER fake-answer ${sha8(prompt)}`
           );
           expect(r.s.snapshot().anomalies).toContain("send_reply_lost");
+          // a lost TYPE reply waits for the box to settle; settled on the whole command line,
+          // it gets Enter alone: one typed copy and no ctrl-u either way
           const typed = gatedSends(r).filter(({ message }) => typeof message.text === "string");
-          expect(typed).toHaveLength(command ? 2 : 1);
+          expect(typed).toHaveLength(1);
           const clears = r.sends.filter(({ message }) =>
             (message.keys as string[] | undefined)?.includes("ctrl-u")
           );
-          expect(clears).toHaveLength(command ? 1 : 0);
-          if (command)
-            expect(clears[0]?.at).toBeGreaterThanOrEqual(
-              typed[0]?.repliedAt ?? Number.POSITIVE_INFINITY
-            );
+          expect(clears).toHaveLength(0);
+          if (command) expect(r.s.snapshot().anomalies).toContain("box_drawn_after_mismatch");
         },
         T
       );

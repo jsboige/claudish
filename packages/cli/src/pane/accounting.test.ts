@@ -93,7 +93,7 @@ describe("mergeAccounting", () => {
       tokensOut: 44,
       costUsd: null,
       toolCalls: 2,
-      provider: "Anthropic (Native)",
+      provider: "Claude subscription",
     });
   });
 });
@@ -113,7 +113,7 @@ describe("resolveProvider (M11)", () => {
     for (const m of ["haiku", "claude-opus-5", "opus"]) {
       expect(nativeRouteFor(m)).not.toBeNull();
       expect(resolveProvider({ model: m, spawnModel: null, tokenFile: null })).toBe(
-        "Anthropic (Native)"
+        "Claude subscription"
       );
     }
   });
@@ -121,7 +121,7 @@ describe("resolveProvider (M11)", () => {
   test("a native model never yields a token file with a different provider", () => {
     expect(
       resolveProvider({ model: "haiku", spawnModel: null, tokenFile: readTokenStatsAt(ZEROS) })
-    ).toBe("Anthropic (Native)");
+    ).toBe("Claude subscription");
   });
 
   test("a pinned single-hop spec names its provider; a chain or a bare name is not known yet", () => {
@@ -184,6 +184,21 @@ describe("toSlotRow (§8 B)", () => {
     expect(absent).toMatchObject({ agent_requested: null, agent: null });
   });
 
+  test("task_type comes from the slot's identity; absent is null", () => {
+    const row = toSlotRow(
+      { slot: "01", model: "haiku", spawnModel: null, taskType: "research" },
+      snap(),
+      mergeAccounting(snap(), null)
+    );
+    expect(row.task_type).toBe("research");
+    const absent = toSlotRow(
+      { slot: "01", model: "haiku", spawnModel: null },
+      snap(),
+      mergeAccounting(snap(), null)
+    );
+    expect(absent.task_type).toBeNull();
+  });
+
   test("a running row: idle seconds from last activity, activity kept, reason null", () => {
     const now = Date.parse("2026-10-06T01:00:07.900Z");
     const row = toSlotRow(
@@ -195,7 +210,7 @@ describe("toSlotRow (§8 B)", () => {
     expect(row).toEqual({
       slot: "01",
       model: "haiku",
-      provider: "Anthropic (Native)",
+      provider: "Claude subscription",
       state: "RUNNING",
       reason: null,
       reason_detail: null,
@@ -211,12 +226,15 @@ describe("toSlotRow (§8 B)", () => {
       recent: null,
       agent_requested: null,
       agent: null,
+      task_type: null,
+      view: null,
     });
     expect(Object.keys(row).sort()).toEqual(
       [
         "activity",
         "agent_requested",
         "agent",
+        "task_type",
         "cost_usd",
         "idle_seconds",
         "last_activity_at",
@@ -232,6 +250,7 @@ describe("toSlotRow (§8 B)", () => {
         "tokens_out",
         "tool_calls",
         "turns_completed",
+        "view",
       ].sort()
     );
   });

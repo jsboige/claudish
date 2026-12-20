@@ -12,22 +12,27 @@
  * instance.
  */
 
-import { BUILTIN_PROVIDERS } from "../../providers/provider-definitions.js";
+import { BUILTIN_PROVIDERS, getProviderByName } from "../../providers/provider-definitions.js";
+import { AccountListInvalidError, AccountListUnavailableError } from "../accounts/errors.js";
 import { AntigravityCredentialProvider } from "./antigravity-credential.js";
 import { ApiKeyCredentialProvider } from "./api-key-credential.js";
 import { clearSignedArm, installBillingProbes } from "./billing-probe.js";
 import { makeCodexCredential } from "./codex-credential.js";
 import { DevinCredentialProvider } from "./devin-credential.js";
 import { GrokSubscriptionCredentialProvider } from "./grok-credential.js";
+import { keySourcesSearched } from "./key-sources.js";
 import { makeKimiCodingCredential, makeKimiCredential } from "./kimi-credential.js";
 import { LocalCredentialProvider } from "./local-credential.js";
 import { MuseCodeCredentialProvider } from "./muse-code-credential.js";
-import { NativeAnthropicCredentialProvider } from "./native-anthropic-credential.js";
 import type {
   CredentialProvider,
+  KeyOrigin,
+  KeySource,
+  OutrankingSource,
   ReadinessResult,
   RequestAuth,
   RequestAuthContext,
+  UseResolution,
 } from "./types.js";
 import { readinessDetail } from "./types.js";
 import { VertexCredentialProvider } from "./vertex-credential.js";
@@ -38,7 +43,14 @@ import { VertexCredentialProvider } from "./vertex-credential.js";
  * consumers import it from here and never have to know which of the two files
  * declares it.
  */
-export type { CredentialReadiness, ReadinessResult } from "./types.js";
+export type {
+  CredentialReadiness,
+  KeyOrigin,
+  KeySource,
+  OutrankingSource,
+  ReadinessResult,
+  UseResolution,
+} from "./types.js";
 export { readinessDetail } from "./types.js";
 
 /** Built-in local provider names that get a LocalCredentialProvider. */
@@ -76,6 +88,7 @@ function normalizeAuthScheme(
 
 export class CredentialAuthority {
   private registry = new Map<string, CredentialProvider>();
+  private invalidationListeners = new Set<(name?: string) => void>();
 
   register(p: CredentialProvider, aliases: string[] = []): void {
     this.registry.set(p.catalogName, p);
@@ -130,8 +143,7 @@ export class CredentialAuthority {
    * flat-rate subscription the user DOES hold was silently replaced by a
    * metered provider and billed per token, with nothing printed.
    *
-   * Three things make the third value REACHABLE rather than decorative, since
-   * no production source throws:
+   * Three things make the third value REACHABLE rather than decorative:
    *   - a provider may implement `describeReadiness()` itself and report
    *     `failed` from a propagated flag — `ApiKeyCredentialProvider` does this
    *     for the keychain's `{value?, failed}` and for an op resolve whose
@@ -157,7 +169,13 @@ export class CredentialAuthority {
       }
       return { readiness: (await provider.isAvailable(opts)) ? "present" : "absent" };
     } catch (err) {
-      return { readiness: "failed", detail: readinessDetail(err) };
+      return {
+        readiness: "failed",
+        detail: readinessDetail(err),
+        ...(err instanceof AccountListUnavailableError || err instanceof AccountListInvalidError
+          ? { failureReason: "accounts-list" as const }
+          : {}),
+      };
     }
   }
 
@@ -170,19 +188,122 @@ export class CredentialAuthority {
    *
    * UNCHANGED SIGNATURE, UNCHANGED CONTRACT, and deliberately a pure PROJECTION
    * of `describeReadiness` rather than a second implementation. `failed` maps to
-   * `false` exactly as it always did — a credential that will not resolve cannot
-   * sign a request either — so every routing decision is byte-identical to the
-   * boolean oracle it replaces. `equivalence.test.ts` is the pin on that claim.
-   * Only the REASON is new, and only for callers that ask for it.
+   * `false` as before. Routing asks for the full verdict for Codex and retains
+   * typed account-list failures, so the handler answers them instead of silently
+   * substituting a metered hop. Other callers still get the boolean projection.
    */
   async isAvailable(name: string, opts?: { allowOpPrompt?: boolean }): Promise<boolean> {
     return (await this.describeReadiness(name, opts)).readiness === "present";
+  }
+
+  /**
+   * Resolve `name`'s API key now, for a use that will sign with it: a launch, or
+   * a probe send. One resolution, so the source it reports is the step that
+   * produced THIS key, and a vault that could not be read says why instead of
+   * looking like a missing key. Never throws; never caches a failure.
+   *
+   * A provider that does not resolve an API key (an OAuth login, the native
+   * passthrough) answers `absent` with the sources an API key would be read from.
+   */
+  async resolveForUse(name: string, opts?: { allowOpPrompt?: boolean }): Promise<UseResolution> {
+    const provider = this.registry.get(name);
+    if (!provider?.resolveForUse) return { state: "absent", searched: keySourcesSearched() };
+    try {
+      return await provider.resolveForUse(opts);
+    } catch (err) {
+      return {
+        state: "failed",
+        reason: readinessDetail(err) ?? `the ${name} credential could not be resolved`,
+      };
+    }
+  }
+
+  /**
+   * Where the last key `name` resolved in this process came from, and its masked
+   * value. Never the key. undefined when nothing has been resolved yet.
+   */
+  describeOrigin(name: string): KeyOrigin | undefined {
+    return this.registry.get(name)?.describeOrigin?.();
   }
 
   async getRequestAuth(name: string, ctx: RequestAuthContext): Promise<RequestAuth> {
     const p = this.registry.get(name);
     if (!p) throw new Error(`No credential provider for ${name}`);
     return p.getRequestAuth(ctx);
+  }
+
+  /**
+   * Identity material for the credential `name` would sign with now, bound to
+   * the endpoint: the provider's own material, then the value of every base-URL
+   * override its definition honours, so the same key against another server
+   * reads as another account. Only the dynamic models catalog store consumes it,
+   * and only to hash it. It is never logged and never written anywhere.
+   *
+   * Never throws. undefined for an unknown provider, one that implements no
+   * `accountIdentity`, or one with nothing to sign with.
+   */
+  async accountIdentity(
+    name: string,
+    opts?: { allowOpPrompt?: boolean }
+  ): Promise<string | undefined> {
+    const provider = this.registry.get(name);
+    if (!provider?.accountIdentity) return undefined;
+    try {
+      const material = await provider.accountIdentity(opts);
+      if (!material) return undefined;
+      const overrides = (getProviderByName(name)?.baseUrlEnvVars ?? [])
+        .map((envVar) => `${envVar}=${process.env[envVar]?.trim() ?? ""}`)
+        .join("\n");
+      return overrides ? `${material}\n${overrides}` : material;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Subscribe to `invalidate()`. A module that memoizes something derived from
+   * a credential (the dynamic models catalog's identity memo) drops it here, so
+   * an invalidation reaches it without this module importing it.
+   */
+  onInvalidate(listener: (name?: string) => void): () => void {
+    this.invalidationListeners.add(listener);
+    return () => this.invalidationListeners.delete(listener);
+  }
+
+  private notifyInvalidated(name?: string): void {
+    for (const listener of this.invalidationListeners) {
+      try {
+        listener(name);
+      } catch {
+        // A listener's fault must not abort the invalidation of the others.
+      }
+    }
+  }
+
+  /** Every name registered to the same provider instance as `name`, `name` included. */
+  private namesSharing(name: string): string[] {
+    const provider = this.registry.get(name);
+    if (!provider) return [name];
+    const names = [...this.registry.entries()]
+      .filter(([, registered]) => registered === provider)
+      .map(([registeredName]) => registeredName);
+    return names.includes(name) ? names : [name, ...names];
+  }
+
+  /**
+   * A login or logout replaces the account behind `name`, so its stored dynamic
+   * models catalog is deleted with it. Loaded lazily: the catalog module imports
+   * this one. A failure here never fails the login itself.
+   */
+  private async forgetModelsLists(name: string): Promise<void> {
+    try {
+      const { forgetAccountModelsLists } = await import(
+        "../../providers/dynamic-models-catalog.js"
+      );
+      for (const registered of this.namesSharing(name)) forgetAccountModelsLists(registered);
+    } catch {
+      // Best effort: a new credential derives a new account key and misses anyway.
+    }
   }
 
   /**
@@ -196,13 +317,22 @@ export class CredentialAuthority {
    * credential was replaced or removed, until the next request rewrote it.
    * Clearing returns the answer to "which credential WOULD sign", which is the
    * honest answer when nothing has been signed since.
+   *
+   * A named invalidation covers every name the provider instance is registered
+   * under: each one's signed arm is cleared and each one is notified, so a
+   * listener that keyed its state by an alias drops it too.
    */
   invalidate(name?: string): void {
-    clearSignedArm(name);
     if (name) {
+      for (const registered of this.namesSharing(name)) {
+        clearSignedArm(registered);
+        this.notifyInvalidated(registered);
+      }
       this.registry.get(name)?.invalidate?.();
       return;
     }
+    clearSignedArm();
+    this.notifyInvalidated();
     // Dedup: providers registered under aliases share one instance.
     const seen = new Set<CredentialProvider>();
     for (const p of this.registry.values()) {
@@ -212,10 +342,57 @@ export class CredentialAuthority {
     }
   }
 
+  /**
+   * Invalidate, as {@link invalidate} does for one name, every provider that
+   * reads its key from one of `names`, and every provider that reports no key
+   * variables. A provider is skipped only when it reports key variables and
+   * none of them is in `names`, so its memo and replacement key stay in place.
+   * A provider without `keyEnvVars` reads its own variables, which a write may
+   * have changed; it holds no replacement key, so invalidating it drops none.
+   */
+  invalidateKeyVars(names: readonly string[]): void {
+    const wanted = new Set(names);
+    const seen = new Set<CredentialProvider>();
+    for (const p of this.registry.values()) {
+      if (seen.has(p)) continue;
+      seen.add(p);
+      const vars = p.keyEnvVars?.();
+      if (vars && !vars.some((v) => wanted.has(v))) continue;
+      this.invalidate(p.catalogName);
+    }
+  }
+
+  /**
+   * Make a key the user just saved sign for `name` at once, in this process,
+   * without writing it into `process.env`: the provider's memo is dropped (as
+   * `invalidate` does) and the saved key outranks every other store until the
+   * next invalidation. A provider that cannot hold a replacement is only
+   * invalidated.
+   */
+  replaceKey(name: string, key: string, source: KeySource): void {
+    this.invalidate(name);
+    this.registry.get(name)?.replaceKey?.(key, source);
+  }
+
+  /**
+   * The local stores that will still outrank a key just saved to `savedTo`
+   * when a new process resolves `name`, so the caller can say so instead of
+   * presenting the saved key as the one every launch uses. Call it BEFORE the
+   * save touches `process.env` or `config.json`. Never throws.
+   */
+  sourcesOutranking(name: string, key: string, savedTo: KeySource): OutrankingSource[] {
+    try {
+      return this.registry.get(name)?.sourcesOutranking?.(key, savedTo) ?? [];
+    } catch {
+      return [];
+    }
+  }
+
   async login(name: string): Promise<void> {
     await this.registry.get(name)?.login?.();
     // A new credential may sign with a different arm than the last request did.
     clearSignedArm(name);
+    await this.forgetModelsLists(name);
   }
 
   async logout(name: string): Promise<void> {
@@ -223,6 +400,7 @@ export class CredentialAuthority {
     // The OAuth file is gone. Keeping a `subscription` record here is the exact
     // staleness that reports SUB and $0 for a user who is now on the API key.
     clearSignedArm(name);
+    await this.forgetModelsLists(name);
   }
 
   get(name: string): CredentialProvider | undefined {
@@ -268,7 +446,6 @@ export class CredentialAuthority {
     for (const name of LOCAL_PROVIDER_NAMES) {
       authority.register(new LocalCredentialProvider(name), [name]);
     }
-    authority.register(new NativeAnthropicCredentialProvider(), ["native-anthropic"]);
 
     // Names already owned by the explicit registrations above — never override
     // them with a generic API-key provider.
@@ -283,7 +460,6 @@ export class CredentialAuthority {
       "kimi",
       "kimi-coding",
       "vertex",
-      "native-anthropic",
       ...LOCAL_PROVIDER_NAMES,
     ]);
 
@@ -306,10 +482,19 @@ export class CredentialAuthority {
           // provider now declares `authScheme: "none"`, which says no credential
           // is expected rather than inventing one. See provider-definitions.ts.)
           oauthFallback: def.oauthFallback,
+          ...(def.vaultKeyReadAtUse === true ? { readAtUse: true as const } : {}),
         }),
         [def.name, ...(RUNTIME_NAME_ALIASES[def.name] ?? [])]
       );
     }
+
+    // The native pass-through's fallback credential, used when a request
+    // carries no credential of its own, is the Claude API's key: the SAME
+    // read-at-use `anthropic` provider (ANTHROPIC_API_KEY, x-api-key), so a
+    // vault key never enters `process.env`, and ANTHROPIC_AUTH_TOKEN, Claude
+    // Code's login bearer, is never sent as an API key.
+    const anthropic = authority.get("anthropic");
+    if (anthropic) authority.register(anthropic, ["native-anthropic"]);
 
     return authority;
   }

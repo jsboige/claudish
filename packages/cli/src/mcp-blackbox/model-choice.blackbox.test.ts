@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -20,6 +21,7 @@ import {
   serverEnv,
 } from "../test-helpers/contract-mcp.js";
 import { type TempLayout, makeTempLayout } from "../test-helpers/contract-records.js";
+import { finishStrictMcpTest } from "../test-helpers/strict-mcp.js";
 
 const sourceDir = join(import.meta.dir, "..");
 const dataDir = join(sourceDir, "test-fixtures");
@@ -57,13 +59,14 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  try {
-    await server?.close();
-    if (server) expect(server.proc.exitCode).toBe(0);
-    expect(await paneOrphans(layout)).toEqual({ processes: [], files: [] });
-  } finally {
-    layout.cleanup();
-  }
+  await finishStrictMcpTest({
+    close: async () => {
+      await server?.close();
+      if (server) expect(server.proc.exitCode).toBe(0);
+    },
+    orphans: () => paneOrphans(layout),
+    cleanup: () => layout.cleanup(),
+  });
 }, 30_000);
 
 async function start(extra: Record<string, string | undefined> = {}): Promise<McpServer> {
@@ -102,7 +105,21 @@ function assertNothingStarted(teamPath?: string): void {
   if (teamPath) expect(existsSync(teamPath)).toBe(false);
   expect(readdirSync(layout.sessionsDir)).toEqual([]);
   const paneRoot = paneRootOf(layout);
-  expect(existsSync(paneRoot) ? readdirSync(paneRoot, { recursive: true }) : []).toEqual([]);
+  const entries = existsSync(paneRoot) ? readdirSync(paneRoot) : [];
+  expect(entries.filter((name) => name !== "endpoints" && name !== "panes")).toEqual([]);
+  if (entries.includes("panes")) {
+    const panes = join(paneRoot, "panes");
+    expect(lstatSync(panes).isDirectory()).toBe(true);
+    expect(readdirSync(panes)).toEqual([]);
+  }
+  if (entries.includes("endpoints")) {
+    const endpoints = join(paneRoot, "endpoints");
+    expect(lstatSync(endpoints).isDirectory()).toBe(true);
+    for (const name of readdirSync(endpoints)) {
+      expect(name).toMatch(new RegExp(`^c${server?.proc.pid}-[0-9a-z]+[.]sock$`));
+      expect(lstatSync(join(endpoints, name)).isSocket()).toBe(true);
+    }
+  }
   expect(existsSync(fetches) ? readFileSync(fetches, "utf8").trim().split("\n") : []).toEqual([]);
 }
 
@@ -141,7 +158,13 @@ describe("MCP required string arguments over isolated stdio", () => {
     {
       tool: "send_input",
       args: { session_id: "x" },
-      error: "Error: 'text' is required",
+      error: JSON.stringify({
+        error: {
+          code: "invalid_args",
+          message:
+            "send_input takes exactly one of 'text' (a prompt) and 'option' (a dialog answer)",
+        },
+      }),
     },
     {
       tool: "get_diagnostics",

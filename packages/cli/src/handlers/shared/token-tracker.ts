@@ -10,17 +10,35 @@
  *      for concurrent conversations sharing the same handler
  */
 
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
 import { TOOL_NAME_SHAPE } from "../../adapters/tool-name-utils.js";
 import { type PlanUsage, isPlanStale } from "../../auth/quota/types.js";
+import { writeFileAtomic } from "../../fs-atomic.js";
+import { type InBandApiErrorRecord, inBandErrorCodeKey } from "../../in-band-api-error.js";
 import { log } from "../../logger.js";
+import { hasProviderPrefix } from "../../providers/model-parser.js";
 import { resolveTokenFilePath } from "../../session/token-file.js";
 import {
   type ModelPricing,
   type RequestBilling,
   getModelPricing,
 } from "./remote-provider-types.js";
+
+/**
+ * The pooled allowance's status-line label (allowance §3.3). Epochs are Unix
+ * SECONDS, so a shell can hand them to `date` unchanged; null outside a gap.
+ */
+export interface AllowanceLabel {
+  level: "ok" | "warn" | "critical";
+  /** Combined remaining in % of combined capacity; null when no account has been read. */
+  remainingPct: number | null;
+  gapStartSec: number | null;
+  gapEndSec: number | null;
+  /** When the evaluation ran (ms). Not written to the file. */
+  observedAt: number;
+}
+
+/** An `allowance` key older than this is omitted, as a stale `plan` is. */
+export const ALLOWANCE_LABEL_STALE_MS = 10 * 60 * 1000;
 
 export interface TokenTrackerConfig {
   contextWindow: number;
@@ -63,10 +81,13 @@ export interface UsageCacheDetail {
  * under the "Alibaba Token Plan" label reads as "Alibaba Token Plan qtoken@qwen3.7-plus".
  * ComposedHandler already enforces a bare `modelName`, but a fallback override
  * comes from a transport and this is cheap insurance.
+ *
+ * A wire id that starts with "@" (`@preset/example`) carries no provider and is
+ * kept whole; `openrouter@@preset/example` loses only `openrouter@`.
  */
 export function stripProviderPrefix(name: string): string {
-  const at = name.indexOf("@");
-  return at === -1 ? name : name.slice(at + 1);
+  if (!hasProviderPrefix(name)) return name;
+  return name.slice(name.indexOf("@") + 1);
 }
 
 /**
@@ -109,6 +130,76 @@ export function computeCacheReadDiscount(
 }
 
 /**
+ * One turn's cost at `pricing`: the whole context and the output at their
+ * rates, less the cache-read discount clamped against that context. The
+ * arithmetic of `TokenTracker.update`, so a turn priced outside a tracker (a
+ * side turn on another model) costs what the same turn would cost inside one.
+ */
+export function computeTurnCost(
+  pricing: ModelPricing,
+  inputTokens: number,
+  outputTokens: number,
+  detail?: UsageCacheDetail
+): number {
+  return (
+    (inputTokens / 1_000_000) * pricing.inputCostPer1M +
+    (outputTokens / 1_000_000) * pricing.outputCostPer1M -
+    computeCacheReadDiscount(pricing, inputTokens, detail)
+  );
+}
+
+/**
+ * The session-wide figures of one token file, summed across every tracker that
+ * writes it.
+ *
+ * Each handler has its own tracker, and a /model switch moves the session to
+ * another handler: with each tracker writing its own totals, the file's
+ * `total_cost` dropped to the new handler's figure on every switch. So the
+ * session figures (`total_cost`, `billed_input_tokens`, `output_tokens`,
+ * `total_tokens`, `tool_calls`, `started_at`) live here, keyed by the file's path; each tracker
+ * adds what it charged since its own last write, so switching back to an
+ * earlier handler never counts its turns twice. A tracker that never writes the
+ * file (`writesTokenFile: false`) never adds to it. The totals last until the
+ * proxy that owns the file shuts down (`clearTokenFileTotals`).
+ */
+interface TokenFileTotals {
+  totalCost: number;
+  billedInputTokens: number;
+  outputTokens: number;
+  /** Per tracker, its latest request context plus its cumulative output; summed. */
+  totalTokens: number;
+  toolCalls: Map<string, number>;
+  startedAt: number;
+  /**
+   * The last in-band API error a request of this file wrote (`recordInBandApiError`),
+   * published as `in_band_api_error`. Per file, like the totals, so a /model switch to
+   * another tracker keeps it.
+   */
+  inBandApiError?: InBandApiErrorRecord;
+}
+
+const tokenFileTotals = new Map<string, TokenFileTotals>();
+
+/**
+ * Ends the session on the token file at `path`: its totals start from zero for
+ * the next tracker that writes it. A proxy calls this at shutdown, so a process
+ * that builds proxies one after another (`serve` rebuilding, the probe proxy)
+ * never carries one proxy's figures into the next on the same port.
+ */
+export function clearTokenFileTotals(path: string): void {
+  tokenFileTotals.delete(path);
+}
+
+/** What one tracker had already added to its token file's totals. */
+interface ReportedTotals {
+  totalCost: number;
+  billedInputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  toolCalls: Map<string, number>;
+}
+
+/**
  * Every cost-bearing update below takes an optional `billing`: the decision of
  * the request whose usage it records (`RequestBilling`, decided when that
  * request was signed). Absent, pricing falls back to `isSubscriptionProvider`,
@@ -140,6 +231,9 @@ export class TokenTracker {
   private planUsage: PlanUsage | undefined;
   /** Last plan written, so setPlanUsage can write on change only. */
   private lastPlanSerialized = "";
+  /** The pooled allowance's latest evaluation (allowance §3.3), published under `allowance`. */
+  private allowanceLabel: AllowanceLabel | undefined;
+  private lastAllowanceSerialized = "";
   /**
    * Tool calls the model emitted this session, by tool name.
    *
@@ -185,6 +279,14 @@ export class TokenTracker {
    * Every other strategy accumulates and needs no such counter.
    */
   private sessionCacheReadTokens = 0;
+  /** This tracker's share already added to its token file's totals (`tokenFileTotals`). */
+  private reported: ReportedTotals = {
+    totalCost: 0,
+    billedInputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    toolCalls: new Map(),
+  };
 
   constructor(port: number, config: TokenTrackerConfig) {
     this.port = port;
@@ -259,6 +361,36 @@ export class TokenTracker {
     this.rewrite();
   }
 
+  /**
+   * Record the pooled allowance's latest evaluation (allowance §3.3). Written on
+   * change; the key is omitted once the evaluation is older than
+   * ALLOWANCE_LABEL_STALE_MS, the same omit-if-stale rule as `plan`. Epochs
+   * only: the status line formats the relative text at render time.
+   */
+  setAllowanceLabel(label: AllowanceLabel | undefined): void {
+    const next = label ? JSON.stringify(label) : "";
+    if (next === this.lastAllowanceSerialized) return;
+    this.allowanceLabel = label;
+    this.lastAllowanceSerialized = next;
+    this.rewrite();
+  }
+
+  /**
+   * Record that a request of this session ended its stream in an in-band API error
+   * (`onApiError`, the `[API Error: <code> <message>]` text block), and write the file.
+   * Only the code and the time are kept: the message is upstream text and the token file
+   * is not a redacted surface. The code is stored as `inBandErrorCodeKey` keys it (its
+   * first word, or `malformed` when that is not an identifier or redaction changes it), the key a marker's parsed
+   * code is compared by. A team slot or one-shot session reads a marker block as an `api_error` only with this
+   * record, since a model can write the same text.
+   */
+  recordInBandApiError(code: string): void {
+    if (this.config.writesTokenFile === false) return;
+    const totals = this.fileTotals(resolveTokenFilePath(this.port));
+    totals.inBandApiError = { code: inBandErrorCodeKey(code), at: new Date().toISOString() };
+    this.rewrite();
+  }
+
   /** Force rewrite the token file with current state */
   rewrite(): void {
     this.writeFile(this.getLastInputTokens(), this.sessionOutputTokens);
@@ -267,12 +399,17 @@ export class TokenTracker {
   /**
    * Standard update: assign input (latest context), accumulate output.
    * Used by most remote providers (Gemini, AnthropicCompat, Vertex, RemoteProvider, etc.)
+   *
+   * `turnPricing`, when given, prices this turn instead of the session model's
+   * pricing: a caller that knows the turn's price band (the Claude API meter)
+   * passes it, and the token file publishes the same rates.
    */
   update(
     inputTokens: number,
     outputTokens: number,
     detail?: UsageCacheDetail,
-    billing?: RequestBilling
+    billing?: RequestBilling,
+    turnPricing?: ModelPricing
   ): void {
     this.sessionInputTokens = inputTokens;
     this.lastInputTokens = inputTokens;
@@ -280,16 +417,32 @@ export class TokenTracker {
     this.sessionBilledInputTokens += inputTokens;
     this.sessionCacheReadTokens += detail?.cacheReadTokens ?? 0;
 
-    const pricing = this.getPricing(billing);
+    const pricing = turnPricing ?? this.getPricing(billing);
     // This strategy charges the whole context every turn, so the whole context
     // is what the cache discount is clamped against.
-    const cost =
-      (inputTokens / 1_000_000) * pricing.inputCostPer1M +
-      (outputTokens / 1_000_000) * pricing.outputCostPer1M -
-      this.cacheReadDiscount(pricing, inputTokens, detail);
-    this.sessionTotalCost += cost;
+    this.sessionTotalCost += computeTurnCost(pricing, inputTokens, outputTokens, detail);
 
     this.writeFile(inputTokens, this.sessionOutputTokens, pricing.isEstimate, pricing);
+  }
+
+  /**
+   * A turn of the same session on ANOTHER model (a subagent or background turn),
+   * priced by the caller at that model's rate: its cost, billed input, cache
+   * reads and output are added, and the token file is written. The context
+   * figures (`sessionInputTokens`, `lastInputTokens`) are left alone: they
+   * describe the main conversation, which this turn is not part of.
+   */
+  addSideTurn(
+    cost: number,
+    inputTokens: number,
+    outputTokens: number,
+    detail?: UsageCacheDetail
+  ): void {
+    this.sessionTotalCost += cost;
+    this.sessionBilledInputTokens += inputTokens;
+    this.sessionCacheReadTokens += detail?.cacheReadTokens ?? 0;
+    this.sessionOutputTokens += outputTokens;
+    this.writeFile(this.getLastInputTokens(), this.sessionOutputTokens);
   }
 
   /**
@@ -532,16 +685,72 @@ export class TokenTracker {
     return name.charAt(0).toUpperCase() + name.slice(1);
   }
 
+  /**
+   * Adds what this tracker charged since its last write to the totals of the
+   * token file at `path`, and returns those totals. Deltas, never this
+   * tracker's whole figures, so trackers sharing a file sum without overlap.
+   * `inputTokens` is the context of the request being written: this tracker's
+   * `total_tokens` share is that context plus its own cumulative output.
+   */
+  /** The totals of the token file at `path`, created empty on first use. */
+  private fileTotals(path: string): TokenFileTotals {
+    let totals = tokenFileTotals.get(path);
+    if (!totals) {
+      totals = {
+        totalCost: 0,
+        billedInputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        toolCalls: new Map(),
+        startedAt: this.startedAt,
+      };
+      tokenFileTotals.set(path, totals);
+    }
+    return totals;
+  }
+
+  private addToFileTotals(path: string, inputTokens: number): TokenFileTotals {
+    const totals = this.fileTotals(path);
+    totals.startedAt = Math.min(totals.startedAt, this.startedAt);
+    totals.totalCost += this.sessionTotalCost - this.reported.totalCost;
+    totals.billedInputTokens += this.sessionBilledInputTokens - this.reported.billedInputTokens;
+    totals.outputTokens += this.sessionOutputTokens - this.reported.outputTokens;
+    const ownTotalTokens = inputTokens + this.sessionOutputTokens;
+    totals.totalTokens += ownTotalTokens - this.reported.totalTokens;
+    for (const [name, count] of this.toolCallsByName) {
+      const delta = count - (this.reported.toolCalls.get(name) ?? 0);
+      if (delta !== 0) totals.toolCalls.set(name, (totals.toolCalls.get(name) ?? 0) + delta);
+    }
+    this.reported = {
+      totalCost: this.sessionTotalCost,
+      billedInputTokens: this.sessionBilledInputTokens,
+      outputTokens: this.sessionOutputTokens,
+      totalTokens: ownTotalTokens,
+      toolCalls: new Map(this.toolCallsByName),
+    };
+    return totals;
+  }
+
+  /**
+   * Writes the token file. `inputTokens` is this request's context; the
+   * session figures come from the file's totals across every tracker writing
+   * it (`addToFileTotals`), so `_outputTokens`, this tracker's own count, only
+   * documents what each caller hands over.
+   */
   private writeFile(
     inputTokens: number,
-    outputTokens: number,
+    _outputTokens: number,
     isEstimate?: boolean,
     requestPricing?: ModelPricing
   ): void {
     // The choke point of every write: each update path ends here.
     if (this.config.writesTokenFile === false) return;
     try {
-      const total = inputTokens + outputTokens;
+      // The ONE rule the status line and the end-of-session summary read by.
+      const outPath = resolveTokenFilePath(this.port);
+      const totals = this.addToFileTotals(outPath, inputTokens);
+      const outputTokens = totals.outputTokens;
+      const total = totals.totalTokens;
       const cw = this.config.contextWindow;
       // Context occupancy is the CURRENT conversation size, which is `inputTokens` —
       // every strategy passes the latest request's context here (see lastInputTokens).
@@ -551,7 +760,8 @@ export class TokenTracker {
       // Measured on a 3-day session: input 94,018 against a 372,000 window, output
       // 2,280,419 cumulative — reported 0% left when 75% was free, which is why a
       // 200K compaction clamp went unnoticed for three days. `total` stays cumulative
-      // for `total_tokens`, which is a billing figure and genuinely session-wide.
+      // for `total_tokens`, which is a billing figure and genuinely session-wide: the
+      // file's sum over every tracker of its latest context plus its own output.
       //
       // context_left_percent: -1 means "unknown" (no catalog entry for this model)
       const leftPct =
@@ -567,7 +777,7 @@ export class TokenTracker {
         input_tokens: inputTokens,
         output_tokens: outputTokens,
         total_tokens: total,
-        total_cost: this.sessionTotalCost,
+        total_cost: totals.totalCost,
         context_window: cw > 0 ? cw : "unknown",
         context_left_percent: leftPct,
         provider_name: this.getDisplayName(),
@@ -579,13 +789,16 @@ export class TokenTracker {
         // proxy exiting, and the summary is printed AFTER shutdown (see
         // `session/session-summary.ts`). `started_at` pairs with `updated_at` to
         // give a duration; `tool_calls` is the distribution, not just a total.
-        started_at: this.startedAt,
-        tool_calls: this.getToolCalls(),
+        started_at: totals.startedAt,
+        tool_calls: [...totals.toolCalls]
+          .filter(([, count]) => count > 0)
+          .map(([name, count]) => ({ name, count }))
+          .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)),
         // The savings baseline's denominator. `input_tokens` above is the CURRENT
         // context (assigned, for the status line's occupancy bar); this is the
         // cumulative billed volume. Pricing the former against a cumulative
         // `total_cost` compares one turn to N and can invert the sign of the result.
-        billed_input_tokens: this.sessionBilledInputTokens,
+        billed_input_tokens: totals.billedInputTokens,
         // The per-million RATES, not a split of the total. Cost accumulates through four
         // different strategies above (standard, accumulate-both, delta-aware,
         // actual-cost), so maintaining a parallel input/output split in each would be
@@ -626,15 +839,28 @@ export class TokenTracker {
         };
       }
 
+      const allowance = this.allowanceLabel;
+      if (allowance && Date.now() - allowance.observedAt <= ALLOWANCE_LABEL_STALE_MS) {
+        data.allowance = {
+          level: allowance.level,
+          remainingPct: allowance.remainingPct,
+          gapStartSec: allowance.gapStartSec,
+          gapEndSec: allowance.gapEndSec,
+        };
+      }
+
+      if (totals.inBandApiError) data.in_band_api_error = { ...totals.inBandApiError };
+
       // CLAUDISH_TOKEN_FILE lets a parent process dictate where these stats land.
       // The default path is keyed to a port the child picks for itself, so an
       // orchestrator spawning N children has no way to tell which file belongs
       // to which model. Pointing each child at a known path is what makes
       // per-model token/cost reporting possible.
-      // The ONE rule the status line and the end-of-session summary read by.
-      const outPath = resolveTokenFilePath(this.port);
-      mkdirSync(dirname(outPath), { recursive: true });
-      writeFileSync(outPath, JSON.stringify(data), "utf-8");
+      // A temp file and a rename, never an in-place rewrite: a reader (a team slot's
+      // settle read of `in_band_api_error`, the status line) that lands during the write
+      // sees the whole old file or the whole new one. A truncated file parses as "not
+      // written yet", and the error record it held would be lost to that read.
+      writeFileAtomic(outPath, JSON.stringify(data));
     } catch (e) {
       log(`[TokenTracker] Error writing token file: ${e}`);
     }

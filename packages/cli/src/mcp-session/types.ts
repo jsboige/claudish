@@ -3,7 +3,16 @@
 import type { HookEngine } from "../hooks/engine.js";
 import type { SessionInfo as HookSessionInfo } from "../hooks/public.js";
 import type { SessionHookBinding } from "../hooks/session/binding.js";
-import type { FailureReason, PaneSessionOptions, SlotState, SlotStep } from "../pane/index.js";
+import type {
+  FailureReason,
+  PaneSessionOptions,
+  PaneSnapshot,
+  SlotState,
+  SlotStep,
+} from "../pane/index.js";
+import type { ViewClaims } from "../view/view-claims.js";
+import type { ViewFeed } from "../view/view-feed.js";
+import type { ManagedPaths } from "./inherited-settings.js";
 
 /**
  * Every value a session row's `event` field may carry, as a runtime list so a
@@ -24,6 +33,8 @@ export const SESSION_EVENT_TYPES = [
   "waiting_for_input",
   /** A tool call waits on Claude Code's permission dialog; answered with `send_input`. */
   "awaiting_permission",
+  /** Boot waits on a Claude Code dialog; answered with `send_input {option}`. */
+  "awaiting_dialog",
   "completed",
   "failed",
   "cancelled",
@@ -91,6 +102,12 @@ export interface SessionInfo {
   agentRequested?: string | null;
   /** SlotRow.agent: the transcript's `agent-setting`; absent or null = none written. */
   agent?: string | null;
+  /** SlotRow.task_type: what the caller said the session is for; absent or null = none. */
+  taskType?: string | null;
+  /** PaneSnapshot.dialog: the boot dialog the session waits on; absent or null = none. */
+  dialog?: PaneSnapshot["dialog"];
+  /** PaneSnapshot.dialogsDriven: safe-list boot dialogs claudish answered; absent = none. */
+  dialogsDriven?: PaneSnapshot["dialogsDriven"];
   /** Set on FAILED / EMPTY / CANCELLED / TIMEOUT; null otherwise (incl. COMPLETED). */
   reason: FailureReason | null;
   detail: string | null;
@@ -135,6 +152,12 @@ export interface SessionCreateOptions {
    */
   spawnModel?: string;
   /**
+   * True when `spawnModel` is the parent's pin for a bare `model` (`SpawnPlan.pinned`):
+   * the child is launched with `--model-pinned` and treats each element as a routed
+   * hop. Absent or false → the spec is passed as named.
+   */
+  spawnPinned?: boolean;
+  /**
    * The first turn. Its presence also selects the session's SHAPE:
    *
    * - given  → one-shot. Delivered once the REPL is ready; the session's verdict is
@@ -157,6 +180,8 @@ export interface SessionCreateOptions {
    * `--settings` file, `<sessionDir>/inherited-settings.json`. Absent → today's flags.
    */
   setupFrom?: string;
+  /** SlotRow.task_type, as the caller set it (already validated); absent = none. */
+  taskType?: string;
   /**
    * Use this id instead of minting a random one. Must be unique among live sessions;
    * a collision throws rather than silently adopting the existing session.
@@ -195,6 +220,13 @@ export interface SessionManagerOptions {
    */
   terminalRetentionMs?: number;
   /**
+   * `transcript_session` on a session read from DISK: how long after its writer's last sign
+   * of life (`completedAt`, the `meta.json` mtime, or a quiet transcript under a dead owner)
+   * the writer counts as gone and `final` may be true. Defaults to 30 s (TRANSCRIPT_GRACE_MS),
+   * 2.5× the measured reap bound. Tests shorten it.
+   */
+  transcriptGraceMs?: number;
+  /**
    * Test override for the host pid recorded in `spawn.json`. Default:
    * `hostPidFrom(process.env, process.ppid)` (mcp-session/parent-session.ts). An
    * override records no `launcherPid`.
@@ -211,6 +243,15 @@ export interface SessionManagerOptions {
   hookEngine?: () => Promise<HookEngine | null>;
   /** @internal test seam: the magmux binary every pane is spawned with (H-6) */
   magmuxBinary?: string;
+  /** Told when a session's row may have changed. Absent: nothing is notified. */
+  feed?: ViewFeed;
+  /** Holders of the active view. Absent: no answer carries `view` and no resize claims. */
+  claims?: ViewClaims;
+  /**
+   * Claude Code's managed files, read for a `setup_from` child's inherited MCP servers and plugin copies.
+   * Defaults to the machine's own (`realManagedPaths()`); tests point them at a temp dir.
+   */
+  managedPaths?: ManagedPaths;
   /**
    * @internal test seam (§11.5): the binding for one session, instead of the real one.
    * Return null for no binding.

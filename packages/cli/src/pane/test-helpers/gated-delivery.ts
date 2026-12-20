@@ -19,7 +19,14 @@ export const cases = [
 export function screen(r: GateRun): ScreenState {
   const capture = r.s.capture(undefined, { spans: true });
   if (!("lines" in capture)) throw new Error("full capture required");
-  return { ...capture, spans: capture.spans ?? [], alt: true, changedAt: 0, aboveBoxChangedAt: 0 };
+  return {
+    ...capture,
+    spans: capture.spans ?? [],
+    alt: true,
+    changedAt: 0,
+    aboveBoxChangedAt: 0,
+    boxChangedAt: 0,
+  };
 }
 
 export function listResult(reply: MagmuxReply): Record<string, unknown> {
@@ -42,24 +49,28 @@ export function assertOneCopy(r: GateRun, prompt: string): void {
     expect(r.turns[0]?.answer).toBe("Set model to `haiku`");
   } else {
     expect(r.turns[0]?.answer).toBe(`ANSWER fake-${r.scenario} ${sha8(prompt)}`);
-    if (prompt.includes("\n")) {
-      expect(submissions(r)[0]?.text).toMatch(/^Your task is in the file `.+`\. Read all of it/);
-      expect(r.turns[0]?.delivery).toMatchObject({ mode: "file", complete: true });
-    } else expect(submissions(r)[0]?.text).toBe(prompt);
+    // every prompt but a command goes as a pointer to its turn file, read whole
+    expect(submissions(r)[0]?.text).toMatch(/^Your task is in the file `.+`\. Read all of it/);
+    expect(r.turns[0]?.delivery).toMatchObject({ mode: "file", complete: true });
   }
 }
 
-/** Real CPU load in separate threads; every thread is joined, including on assertion failure. */
+/**
+ * Real CPU load in separate threads; every thread is joined, including on assertion failure.
+ * Each worker leaves its loop when the shared stop flag is set and then exits on its own:
+ * Bun 1.3.10's `worker.terminate()` never resolves for a worker spinning in a tight loop.
+ */
 export async function underLoad(work: () => Promise<void>): Promise<void> {
-  const workers: Worker[] = [];
+  const stop = new Int32Array(new SharedArrayBuffer(4));
+  const exited: Promise<unknown>[] = [];
   try {
     const ready: Promise<unknown>[] = [];
     for (let i = 0; i < cpus().length; i++) {
       const worker = new Worker(
-        `const { parentPort } = require('node:worker_threads'); parentPort.postMessage('ready'); let n = 0; while (true) { n = (n + Math.sqrt(n + 1)) % 1000000; }`,
-        { eval: true }
+        `const { parentPort, workerData } = require('node:worker_threads'); const stop = new Int32Array(workerData); parentPort.postMessage('ready'); let n = 0; while (Atomics.load(stop, 0) === 0) { n = (n + Math.sqrt(n + 1)) % 1000000; }`,
+        { eval: true, workerData: stop.buffer }
       );
-      workers.push(worker);
+      exited.push(new Promise((resolve) => worker.once("exit", resolve)));
       ready.push(
         new Promise((resolve, reject) => {
           worker.once("message", resolve);
@@ -70,7 +81,8 @@ export async function underLoad(work: () => Promise<void>): Promise<void> {
     await Promise.all(ready);
     await work();
   } finally {
-    await Promise.all(workers.map((worker) => worker.terminate()));
+    Atomics.store(stop, 0, 1);
+    await Promise.all(exited);
   }
 }
 
@@ -81,8 +93,11 @@ export async function allRuns(runs: Promise<void>[]): Promise<void> {
   if (failed?.status === "rejected") throw failed.reason;
 }
 
+/** The record wait a losing pane is started with (`assertLoudLoss` expects its failure then). */
+export const LOSS_RECORD_WAIT_MS = 35_000;
+
 export async function assertLoudLoss(r: GateRun, reason: string): Promise<void> {
-  const snapshot = await gateUntil(r, (s) => s.state === "FAILED", 40_000);
+  const snapshot = await gateUntil(r, (s) => s.state === "FAILED", LOSS_RECORD_WAIT_MS + 10_000);
   expect(snapshot.reason).toBe("prompt_not_accepted");
   expect(snapshot.detail).toContain(`magmux not_accepted ${reason}`);
   expect(snapshot.anomalies).not.toContain("degraded_mode");
@@ -94,9 +109,9 @@ export async function assertLoudLoss(r: GateRun, reason: string): Promise<void> 
   expect(typed.length).toBe(r.s.diagnostics().lastSend?.attempts ?? -1);
   const failedAt = r.transitions.find(({ to }) => to === "FAILED")?.at ?? 0;
   expect(failedAt - (gatedSends(r)[0]?.at ?? Number.POSITIVE_INFINITY)).toBeGreaterThanOrEqual(
-    29_000
+    LOSS_RECORD_WAIT_MS - 1_000
   );
-  expect(failedAt - (gatedSends(r)[0]?.at ?? 0)).toBeLessThanOrEqual(31_000);
+  expect(failedAt - (gatedSends(r)[0]?.at ?? 0)).toBeLessThanOrEqual(LOSS_RECORD_WAIT_MS + 1_000);
 }
 
 // The two "loaded" tests run six panes beside one busy worker per core. On the CI macOS

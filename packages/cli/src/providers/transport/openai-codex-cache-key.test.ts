@@ -16,14 +16,23 @@
  * the api-key half never throws, so nothing here pretends it does. See the sibling
  * file's header for why that distinction is load-bearing.
  *
- * The two tests that call refreshAuth() write the process-wide signed-arm record;
+ * The two tests that call signRequest() write the process-wide signed-arm record;
  * the afterEach clears it. See the sibling file's afterEach.
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  AccountRegistry,
+  getAccountRegistry,
+  setAccountRegistryForTests,
+} from "../../auth/accounts/registry.js";
+import { CodexOAuth } from "../../auth/codex-oauth.js";
 import { credentials } from "../../auth/credentials/authority.js";
 import { clearSignedArm } from "../../auth/credentials/billing-probe.js";
-import { codexConversationHeaders } from "../../auth/credentials/codex-credential.js";
+import { CodexOAuthHalf, codexConversationHeaders } from "../../auth/credentials/codex-credential.js";
 import type { CredentialProvider } from "../../auth/credentials/types.js";
 import type { RemoteProvider } from "../../handlers/shared/remote-provider-types.js";
 import { OpenAICodexTransport } from "./openai-codex.js";
@@ -33,7 +42,7 @@ const FAKE_ACCOUNT = "acct-123";
 const CODEX_ENDPOINT = "https://chatgpt.com/backend-api/codex/responses";
 
 const CODEX_OAUTH_AUTH = {
-  // Stamped by CodexOAuthHalf; this is what refreshAuth reads to record the SUB
+  // Stamped by CodexOAuthHalf; this is what signRequest reads to record the SUB
   // billing arm. A fixture without it is not the OAuth artifact.
   arm: "oauth" as const,
   headers: {
@@ -70,6 +79,26 @@ const fakeCodexCredential: CredentialProvider = {
 };
 
 let realCodexCredential: CredentialProvider | undefined;
+
+// The account list must not come from this machine. A configured Codex pool
+// in ~/.claudish/config.json makes poolConfigured() true, and signRequest then
+// refuses the api-key arm with MeteredEscapeError (MTL-354 item 3).
+let machineRegistry: AccountRegistry | undefined;
+let registryHome: string | undefined;
+beforeAll(() => {
+  machineRegistry = getAccountRegistry();
+  registryHome = mkdtempSync(join(tmpdir(), "claudish-codex-cache-key-"));
+  const emptyConfig = join(registryHome, "config.json");
+  writeFileSync(emptyConfig, "{}\n");
+  const legacyPath = join(registryHome, "no-legacy-codex-oauth.json");
+  setAccountRegistryForTests(
+    new AccountRegistry({ configPath: () => emptyConfig, legacyCodexPath: () => legacyPath })
+  );
+});
+afterAll(() => {
+  setAccountRegistryForTests(machineRegistry ?? null);
+  if (registryHome) rmSync(registryHome, { recursive: true, force: true });
+});
 
 beforeAll(() => {
   realCodexCredential = credentials.get("openai-codex");
@@ -125,7 +154,7 @@ beforeEach(() => {
 
 afterEach(() => {
   mock.restore();
-  // refreshAuth() always records a billing arm; this suite is about cache keys
+  // signRequest() always records a billing arm; this suite is about cache keys
   // and must not decide billing for the next file in the Bun run.
   clearSignedArm("openai-codex");
 });
@@ -193,11 +222,12 @@ describe("OpenAICodexTransport prompt_cache_key", () => {
 
   test("coexists with model normalization and OAuth payload transforms", async () => {
     const transport = createTransport();
-    await transport.refreshAuth();
+    const auth = await transport.signRequest({});
 
     const out = transport.transformPayload(
       { model: "cx@gpt-5.1-codex", input: "oauth" },
-      requestForSession("019c7f9e-5555-7000-8000-555555555555")
+      requestForSession("019c7f9e-5555-7000-8000-555555555555"),
+      { auth }
     );
 
     expect(out.model).toBe("gpt-5.1-codex");
@@ -213,15 +243,91 @@ describe("OpenAICodexTransport prompt_cache_key", () => {
     // throw — the composite falls THROUGH to this half rather than failing.
     getRequestAuthMock = mock(async () => API_KEY_AUTH);
     const transport = createTransport();
-    await transport.refreshAuth();
+    const auth = await transport.signRequest({});
 
     const out = transport.transformPayload(
       { input: "api-key" },
-      requestForSession("019c7f9e-6666-7000-8000-666666666666")
+      requestForSession("019c7f9e-6666-7000-8000-666666666666"),
+      { auth }
     );
 
     promptCacheKey(out);
     expect(out.store).toBeUndefined();
     expect(out.include).toBeUndefined();
+  });
+});
+
+// Codex cache affinity follows the session-id header.
+describe("OpenAICodexTransport session-id header on the OAuth path", () => {
+  /**
+   * The artifact the REAL CodexOAuthHalf signs, so the headers its
+   * buildOAuthHeaders produces are what getHeaders sees. The CodexOAuth
+   * singleton is an in-memory fake (as in codex-credential.test.ts): no
+   * credential file, Keychain or network is read.
+   */
+  async function realOAuthArtifact(): Promise<any> {
+    const fakeOAuth = {
+      hasCredentials: () => true,
+      async getAccessToken(): Promise<string> {
+        return FAKE_TOKEN;
+      },
+      async forceRefresh(): Promise<string> {
+        return FAKE_TOKEN;
+      },
+      getAccountId: () => FAKE_ACCOUNT,
+    };
+    const singleton = CodexOAuth as unknown as { instance: CodexOAuth | null };
+    const previous = singleton.instance;
+    singleton.instance = fakeOAuth as unknown as CodexOAuth;
+    try {
+      return await new CodexOAuthHalf().getRequestAuth({ model: "gpt-5.1-codex" });
+    } finally {
+      singleton.instance = previous;
+    }
+  }
+
+  async function oauthHeadersFor(
+    transport: InstanceType<typeof OpenAICodexTransport>,
+    claudeRequest: any
+  ): Promise<{ headers: Record<string, string>; cacheKey: string }> {
+    const artifact = await realOAuthArtifact();
+    getRequestAuthMock = mock(async () => artifact);
+    const auth = await transport.signRequest({});
+    const headers = await transport.getHeaders(claudeRequest, { auth });
+    const cacheKey = promptCacheKey(
+      transport.transformPayload({ input: "x" }, claudeRequest, { auth })
+    );
+    return { headers, cacheKey };
+  }
+
+  test("should send session-id and thread-id equal to prompt_cache_key when signed with OAuth", async () => {
+    const claudeRequest = requestForSession("019c7f9e-7777-7000-8000-777777777777");
+    const { headers, cacheKey } = await oauthHeadersFor(createTransport(), claudeRequest);
+
+    expect(headers["session-id"]).toBe(cacheKey);
+    expect(headers["thread-id"]).toBe(cacheKey);
+  });
+
+  test("should keep session-id per conversation when session ids differ or repeat", async () => {
+    const requestA = requestForSession("019c7f9e-8888-7000-8000-888888888888");
+    const requestB = requestForSession("019c7f9e-9999-7000-8000-999999999999");
+    const transport = createTransport();
+
+    const first = (await oauthHeadersFor(transport, requestA)).headers["session-id"];
+    const repeated = (await oauthHeadersFor(transport, requestA)).headers["session-id"];
+    const restarted = (await oauthHeadersFor(createTransport(), requestA)).headers["session-id"];
+    const other = (await oauthHeadersFor(transport, requestB)).headers["session-id"];
+
+    expect(typeof first).toBe("string");
+    expect(repeated).toBe(first);
+    expect(restarted).toBe(first);
+    expect(other).not.toBe(first);
+  });
+
+  test("should send no constant claudish-session header when signed with OAuth", async () => {
+    const claudeRequest = requestForSession("019c7f9e-aaaa-7000-8000-aaaaaaaaaaaa");
+    const { headers } = await oauthHeadersFor(createTransport(), claudeRequest);
+
+    expect(Object.values(headers)).not.toContain("claudish-session");
   });
 });

@@ -23,6 +23,7 @@ import {
   hasModelUnsupportedWording,
 } from "../handlers/shared/model-unsupported.js";
 import { hasPlanLimitWording } from "../handlers/shared/quota-exhaustion.js";
+import { PROBE_HOP_ORIGIN_HEADER } from "./probe-hop-origin.js";
 
 export type ProbeState =
   | "live"
@@ -132,6 +133,13 @@ export interface ProbeLinkInput {
   modelSpec: string;
   hasCredentials: boolean;
   credentialHint?: string;
+  /**
+   * `"routed"` when the link is a hop of the routing chain claudish built for a
+   * bare name; absent for a spec the user typed. A routed link is sent with
+   * `PROBE_HOP_ORIGIN_HEADER`, so a probe proxy builds it as real traffic builds
+   * a routed hop.
+   */
+  hopOrigin?: "routed";
 }
 
 /**
@@ -279,6 +287,7 @@ export async function probeLink(
         // proxy may already have closed (the socket-zombie flake behind
         // #416 T6). Ask for a fresh connection, closed after the response.
         Connection: "close",
+        ...(link.hopOrigin === "routed" ? { [PROBE_HOP_ORIGIN_HEADER]: "routed" } : {}),
       },
       body: JSON.stringify({
         model: link.modelSpec,
@@ -510,7 +519,6 @@ function chainDecisionOf(
     status: response.status,
     headers: response.headers,
     body,
-    provider,
     name: provider,
   });
   return { chainAction: decision.action, chainReason: decision.reason };

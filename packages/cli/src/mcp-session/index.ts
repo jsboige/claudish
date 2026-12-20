@@ -1,3 +1,4 @@
+export { ReplayManager } from "./replay-manager.js";
 export { ScrollbackBuffer } from "./scrollback-buffer.js";
 export {
   SessionManager,
@@ -7,6 +8,7 @@ export {
   toMetaRecord,
 } from "./session-manager.js";
 export type {
+  AnswerDialogResult,
   DiagnosticEvent,
   SendInputResult,
   SessionDiagnostics,

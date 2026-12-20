@@ -1,3 +1,4 @@
+// REQ-101: Test fallbacks carry their source without consulting machine configuration.
 import { catalogRouteForProvider } from "./catalog-route-bindings.js";
 /**
  * Unit tests for providers/routing-rules.ts
@@ -29,14 +30,22 @@ import { clearProviderCredentialEnv } from "../test-helpers/provider-credential-
 import { type DiskCacheV3, type SlimModelEntry, writeAllModelsCache } from "./all-models-cache.js";
 import { DISPLAY_NAMES } from "./auto-route.js";
 import { _resetCatalogClient, _setCatalogEntriesForTest } from "./catalog-client.js";
+import {
+  MAX_AGE_MS,
+  deriveAccountKey,
+  writeStoredModelsList,
+} from "./dynamic-models-catalog-store.js";
+import * as accountCatalog from "./dynamic-models-catalog.js";
 import { ensureEndpointsRegistered } from "./endpoint-registration.js";
 import {
+  type DiscoveredModel,
+  type FetcherResult,
   getModelDiscoveryFetcher,
   invalidateModelDiscovery,
   registerModelDiscoveryFetcher,
 } from "./model-discovery.js";
 import "./model-discovery-builtins.js";
-import type { ProviderDefinition } from "./provider-definitions.js";
+import { type ProviderDefinition, getAllProviders } from "./provider-definitions.js";
 import {
   type ExplainRouteOptions,
   type RouteExplanation,
@@ -54,6 +63,7 @@ import {
   validateRoutingRulesAgainstProviders,
 } from "./routing-rules.js";
 import { clearRuntimeRegistry, registerRuntimeProvider } from "./runtime-providers.js";
+import { catalogEntry, connection, effortMap } from "./test-helpers/model-id-effort.js";
 
 const keychainGuardAtFileLoad = process.env.CLAUDISH_DISABLE_KEYCHAIN;
 const SYNTHETIC_MODEL_ID = "acme-x1.0";
@@ -500,6 +510,196 @@ describe("buildRoutingChain", () => {
   });
 });
 
+describe("provider-only rules with exact effort-map wire ids", () => {
+  const base = "example-model";
+  const low = `${base}-low`;
+  const planId = "antigravity-test-plan";
+  let dir: string;
+  let path: string;
+
+  function seed(effortWireId = low): void {
+    const entry = {
+      ...catalogEntry(
+        base,
+        [connection("antigravity", base, effortMap({ low: effortWireId }))],
+        [effortWireId]
+      ),
+      subscriptionPlanIds: [planId],
+    };
+    writeAllModelsCache(
+      {
+        catalogGenerationId: "provider-rule-effort-test-data",
+        version: 3,
+        lastUpdated: new Date().toISOString(),
+        entries: [entry],
+        models: [],
+        plans: [
+          {
+            id: planId,
+            modelDiscovery: "catalog",
+            routeStatus: "supported",
+            route: catalogRouteForProvider("antigravity"),
+          },
+        ],
+      },
+      path
+    );
+  }
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "claudish-provider-rule-effort-"));
+    path = join(dir, "all-models.json");
+    seed();
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("keeps the exact Antigravity effort-map id on a provider-only rule", () => {
+    expect(buildRoutingChain(["antigravity"], low, path)).toMatchObject([
+      { provider: "antigravity", modelSpec: `ag@${low}` },
+    ]);
+  });
+
+  test("keeps the base wire id on the same provider-only rule", () => {
+    expect(buildRoutingChain(["antigravity"], base, path)).toMatchObject([
+      { provider: "antigravity", modelSpec: `ag@${base}` },
+    ]);
+  });
+
+  test("keeps the base id when a membership-resolved effort-map value opts content in", () => {
+    const optIn = `${base}-contributor`;
+    seed(optIn);
+    expect(buildRoutingChain(["antigravity"], optIn, path)).toMatchObject([
+      { provider: "antigravity", modelSpec: `ag@${base}` },
+    ]);
+  });
+
+  test("resolves an opt-in effort-map id absent from aliases without plan membership", () => {
+    const optIn = `${base}-contributor`;
+    writeAllModelsCache(
+      {
+        catalogGenerationId: "provider-rule-opt-in-reverse-test-data",
+        version: 3,
+        lastUpdated: new Date().toISOString(),
+        entries: [
+          catalogEntry(base, [connection("antigravity", base, effortMap({ low: optIn }))], []),
+        ],
+        models: [],
+        plans: [],
+      },
+      path
+    );
+
+    expect(buildRoutingChain(["antigravity"], optIn, path)).toMatchObject([
+      { provider: "antigravity", modelSpec: `ag@${base}` },
+    ]);
+  });
+
+  test("keeps the connection's published spelling for a case-insensitive alias", () => {
+    expect(buildRoutingChain(["antigravity"], "Example-Model-Low", path)).toMatchObject([
+      { provider: "antigravity", modelSpec: `ag@${low}` },
+    ]);
+  });
+
+  test("uses only the membership-resolved entry's effort map", () => {
+    const sharedLow = "shared-low";
+    writeAllModelsCache(
+      {
+        catalogGenerationId: "provider-rule-effort-scope-test-data",
+        version: 3,
+        lastUpdated: new Date().toISOString(),
+        entries: [
+          catalogEntry("a-base", [
+            connection("antigravity", "a-base", effortMap({ low: sharedLow })),
+          ]),
+          {
+            ...catalogEntry("b-base", [connection("antigravity", "b-base")], [sharedLow]),
+            subscriptionPlanIds: [planId],
+          },
+        ],
+        models: [],
+        plans: [
+          {
+            id: planId,
+            modelDiscovery: "catalog",
+            routeStatus: "supported",
+            route: catalogRouteForProvider("antigravity"),
+          },
+        ],
+      },
+      path
+    );
+
+    expect(buildRoutingChain(["antigravity"], sharedLow, path)).toMatchObject([
+      { provider: "antigravity", modelSpec: "ag@b-base" },
+    ]);
+  });
+});
+
+describe("provider-only rules with content-use opt-in wire ids", () => {
+  const optIn = "example-model-contributor";
+  let dir: string;
+  let path: string;
+
+  function write(entries: SlimModelEntry[]): void {
+    writeAllModelsCache(
+      {
+        catalogGenerationId: "provider-rule-content-use-test-data",
+        version: 3,
+        lastUpdated: new Date().toISOString(),
+        entries,
+        models: [],
+        plans: [],
+      },
+      path
+    );
+  }
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "claudish-provider-rule-content-use-"));
+    path = join(dir, "all-models.json");
+    write([]);
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("excludes an unknown opt-in wire id from a provider-only rule", () => {
+    expect(buildRoutingChain(["openrouter"], optIn, path)).toEqual([]);
+  });
+
+  test("excludes an opt-in wire id with a slash from a provider-only rule", () => {
+    expect(buildRoutingChain(["openrouter"], `meta/${optIn}`, path)).toEqual([]);
+  });
+
+  test("keeps an explicit provider and opt-in wire id entry verbatim", () => {
+    expect(buildRoutingChain([`ag@${optIn}`], "ignored", path)).toMatchObject([
+      { provider: "antigravity", modelSpec: `ag@${optIn}` },
+    ]);
+  });
+
+  test("keeps a standard connection whose wire id has an opt-in suffix", () => {
+    write([
+      catalogEntry(
+        "example-model-base",
+        [
+          { ...connection("antigravity", optIn), contentUse: "standard" } as ReturnType<
+            typeof connection
+          > & { contentUse: "standard" },
+        ],
+        []
+      ),
+    ]);
+
+    expect(buildRoutingChain(["antigravity"], optIn, path)).toMatchObject([
+      { provider: "antigravity", modelSpec: `ag@${optIn}` },
+    ]);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // loadRoutingRules — source composition without disk I/O
 // ---------------------------------------------------------------------------
@@ -651,7 +851,12 @@ async function routeOnCatalog(modelId: string, providers: string[]): Promise<Rou
     providers
   );
   try {
-    return await route(modelId, {}, undefined, path);
+    return await route(
+      modelId,
+      {},
+      { provider: "openrouter", source: "hardcoded", legacyAutoPromoted: false },
+      path
+    );
   } finally {
     cleanup();
   }
@@ -706,12 +911,24 @@ describe("route()", () => {
   });
 
   test("explicit Devin dv@glm-5-2 preserves the dash-native uid without normalization", async () => {
-    process.env.WINDSURF_API_KEY = "devin-session-token$test";
-    const plan = await route("dv@glm-5-2", {});
-    expect(plan.kind).toBe("ok");
-    if (plan.kind !== "ok") return;
-    expect(plan.primary.modelSpec).toBe("dv@glm-5-2");
-    expect(plan.primary.modelSpec).not.toBe("dv@glm-5.2");
+    const originalFetcher = getModelDiscoveryFetcher("devin-connect");
+    if (!originalFetcher) throw new Error("Devin discovery fetcher is not registered");
+    registerModelDiscoveryFetcher("devin-connect", async () => ({
+      kind: "models",
+      models: [{ id: "glm-5-2" }],
+    }));
+    invalidateModelDiscovery("devin");
+    try {
+      process.env.WINDSURF_API_KEY = "devin-session-token$test";
+      const plan = await route("dv@glm-5-2", {});
+      expect(plan.kind).toBe("ok");
+      if (plan.kind !== "ok") return;
+      expect(plan.primary.modelSpec).toBe("dv@glm-5-2");
+      expect(plan.primary.modelSpec).not.toBe("dv@glm-5.2");
+    } finally {
+      registerModelDiscoveryFetcher("devin-connect", originalFetcher);
+      invalidateModelDiscovery("devin");
+    }
   });
 
   test("claude-opus-4-7 with only OPENROUTER_API_KEY → primary openrouter", async () => {
@@ -779,7 +996,12 @@ describe("route()", () => {
     const cachePath = join(dir, "all-models.json");
     try {
       process.env.OPENAI_CODEX_API_KEY = "sk-codex-test";
-      const plan = await route("gpt-5", {}, undefined, cachePath);
+      const plan = await route(
+        "gpt-5",
+        {},
+        { provider: "openrouter", source: "hardcoded", legacyAutoPromoted: false },
+        cachePath
+      );
       expect(plan.kind).toBe("no-route");
       if (plan.kind !== "no-route") return;
       expect(plan.reason).toContain("No model catalog available");
@@ -803,7 +1025,12 @@ describe("route()", () => {
       ["qwen-payg"]
     );
     try {
-      const plan = await route("qwen3.7-plus", {}, undefined, path);
+      const plan = await route(
+        "qwen3.7-plus",
+        {},
+        { provider: "openrouter", source: "hardcoded", legacyAutoPromoted: false },
+        path
+      );
       expect(plan.kind).toBe("ok");
       if (plan.kind !== "ok") return;
       expect(plan.primary.provider).toBe("qwen-token-plan");
@@ -830,7 +1057,12 @@ describe("route()", () => {
       ["qwen-payg"]
     );
     try {
-      const result = await route("qwen3.7-plus", {}, undefined, path);
+      const result = await route(
+        "qwen3.7-plus",
+        {},
+        { provider: "openrouter", source: "hardcoded", legacyAutoPromoted: false },
+        path
+      );
       expect(result.kind).toBe("ok");
       if (result.kind !== "ok") return;
       expect(result.primary.modelSpec).toBe("qcode@qwen3.7-plus");
@@ -856,7 +1088,12 @@ describe("route()", () => {
       ["qwen-payg"]
     );
     try {
-      const plan = await route("qwen3.7-plus", {}, undefined, path);
+      const plan = await route(
+        "qwen3.7-plus",
+        {},
+        { provider: "openrouter", source: "hardcoded", legacyAutoPromoted: false },
+        path
+      );
       expect(plan.kind).toBe("ok");
       if (plan.kind !== "ok") return;
       expect(plan.primary.provider).toBe("qwen-payg");
@@ -878,7 +1115,12 @@ describe("route()", () => {
       { "kimi-code": "kimi-coding" }
     );
     try {
-      const plan = await route("kimi-k3", {}, undefined, path);
+      const plan = await route(
+        "kimi-k3",
+        {},
+        { provider: "openrouter", source: "hardcoded", legacyAutoPromoted: false },
+        path
+      );
       expect(plan.kind).toBe("ok");
       if (plan.kind !== "ok") return;
       expect(plan.primary.provider).toBe("kimi-coding");
@@ -977,7 +1219,12 @@ describe("route()", () => {
       ["kimi-coding"]
     );
     try {
-      const plan = await route("k3", {}, undefined, path);
+      const plan = await route(
+        "k3",
+        {},
+        { provider: "openrouter", source: "hardcoded", legacyAutoPromoted: false },
+        path
+      );
       expect(plan.kind).toBe("ok");
       if (plan.kind !== "ok") return;
       expect(plan.primary.provider).toBe("kimi-coding");
@@ -999,7 +1246,12 @@ describe("route()", () => {
       ["kimi-coding"]
     );
     try {
-      const plan = await route("k3-256k", {}, undefined, path);
+      const plan = await route(
+        "k3-256k",
+        {},
+        { provider: "openrouter", source: "hardcoded", legacyAutoPromoted: false },
+        path
+      );
       expect(plan.kind).toBe("ok");
       if (plan.kind !== "ok") return;
       expect(plan.primary.provider).toBe("kimi-coding");
@@ -1024,7 +1276,12 @@ describe("route()", () => {
       ["kimi"]
     );
     try {
-      const plan = await route("kimi-k2.5", {}, undefined, path);
+      const plan = await route(
+        "kimi-k2.5",
+        {},
+        { provider: "openrouter", source: "hardcoded", legacyAutoPromoted: false },
+        path
+      );
       expect(plan.kind).toBe("ok");
       if (plan.kind !== "ok") return;
       expect(plan.primary.provider).toBe("kimi");
@@ -1048,7 +1305,12 @@ describe("route()", () => {
       process.env.OPENAI_CODEX_API_KEY = "cx-test";
       process.env.OPENAI_API_KEY = "oai-test";
       process.env.OPENROUTER_API_KEY = "or-test";
-      const plan = await route("gpt-5", {}, undefined, cachePath);
+      const plan = await route(
+        "gpt-5",
+        {},
+        { provider: "openrouter", source: "hardcoded", legacyAutoPromoted: false },
+        cachePath
+      );
       expect(plan.kind).toBe("no-route");
       if (plan.kind !== "no-route") return;
       expect(plan.reason).toContain("No model catalog available");
@@ -1093,7 +1355,11 @@ describe("route() with defaultProvider", () => {
   test("a matched user rule is honoured verbatim without appending defaultProvider", async () => {
     process.env.OPENAI_API_KEY = "oai-test";
     process.env.XAI_API_KEY = "xai-test";
-    const plan = await route("gpt-5", { "gpt-*": ["openai"] }, "x-ai");
+    const plan = await route(
+      "gpt-5",
+      { "gpt-*": ["openai"] },
+      { provider: "x-ai", source: "config-file", legacyAutoPromoted: false }
+    );
     expect(plan.kind).toBe("ok");
     if (plan.kind !== "ok") return;
     expect(plan.primary.provider).toBe("openai");
@@ -1103,7 +1369,11 @@ describe("route() with defaultProvider", () => {
   test("defaultProvider deduped if already present in chain", async () => {
     process.env.OPENAI_API_KEY = "oai-test";
     process.env.OPENROUTER_API_KEY = "or-test";
-    const plan = await route("gpt-5", { "gpt-*": ["openai", "openrouter"] }, "openrouter");
+    const plan = await route(
+      "gpt-5",
+      { "gpt-*": ["openai", "openrouter"] },
+      { provider: "openrouter", source: "config-file", legacyAutoPromoted: false }
+    );
     expect(plan.kind).toBe("ok");
     if (plan.kind !== "ok") return;
     expect(plan.primary.provider).toBe("openai");
@@ -1114,7 +1384,12 @@ describe("route() with defaultProvider", () => {
     process.env.OPENROUTER_API_KEY = "or-test";
     const { path, cleanup } = makeTempCatalog({ modelId: "catalog-readable-marker" });
     try {
-      const plan = await route("totally-unknown-xyz", {}, "openrouter", path);
+      const plan = await route(
+        "totally-unknown-xyz",
+        {},
+        { provider: "openrouter", source: "config-file", legacyAutoPromoted: false },
+        path
+      );
       expect(plan.kind).toBe("ok");
       if (plan.kind !== "ok") return;
       expect(plan.primary.provider).toBe("openrouter");
@@ -1125,20 +1400,32 @@ describe("route() with defaultProvider", () => {
 
   test("defaultProvider does not rescue a matched user chain with no credentials", async () => {
     process.env.XAI_API_KEY = "xai-test";
-    const plan = await route("deepseek-r1", { "deepseek-*": ["deepseek"] }, "x-ai");
+    const plan = await route(
+      "deepseek-r1",
+      { "deepseek-*": ["deepseek"] },
+      { provider: "x-ai", source: "config-file", legacyAutoPromoted: false }
+    );
     expect(plan.kind).toBe("no-route");
   });
 
-  test("defaultProvider undefined has the same effect as an omitted argument", async () => {
+  test("REQ-101: an explicit rules-only fallback has the same effect as an omitted argument", async () => {
     process.env.OPENAI_API_KEY = "oai-test";
-    const planA = await route("gpt-5", { "gpt-*": ["openai"] }, undefined);
+    const planA = await route(
+      "gpt-5",
+      { "gpt-*": ["openai"] },
+      { provider: "openrouter", source: "hardcoded", legacyAutoPromoted: false }
+    );
     const planB = await route("gpt-5", { "gpt-*": ["openai"] });
     expect(planA).toEqual(planB);
   });
 
   test("defaultProvider not consulted for explicit provider@model spec", async () => {
     process.env.OPENROUTER_API_KEY = "or-test";
-    const plan = await route("openrouter@gpt-5", {}, "xai");
+    const plan = await route(
+      "openrouter@gpt-5",
+      {},
+      { provider: "xai", source: "config-file", legacyAutoPromoted: false }
+    );
     expect(plan.kind).toBe("ok");
     if (plan.kind !== "ok") return;
     expect(plan.primary.provider).toBe("openrouter");
@@ -1148,14 +1435,22 @@ describe("route() with defaultProvider", () => {
   test("defaultProvider shortcut (e.g. 'or') resolves to canonical for dedup", async () => {
     process.env.OPENAI_API_KEY = "oai-test";
     process.env.OPENROUTER_API_KEY = "or-test";
-    const plan = await route("gpt-5", { "gpt-*": ["openai", "openrouter"] }, "or");
+    const plan = await route(
+      "gpt-5",
+      { "gpt-*": ["openai", "openrouter"] },
+      { provider: "or", source: "config-file", legacyAutoPromoted: false }
+    );
     expect(plan.kind).toBe("ok");
     if (plan.kind !== "ok") return;
     expect(plan.fallbacks.map((r) => r.provider)).toEqual(["openrouter"]);
   });
 
   test("defaultProvider with no credentials → still no-route if rest of chain also lacks creds", async () => {
-    const plan = await route("gpt-5", { "gpt-*": ["openai"] }, "xai");
+    const plan = await route(
+      "gpt-5",
+      { "gpt-*": ["openai"] },
+      { provider: "xai", source: "config-file", legacyAutoPromoted: false }
+    );
     expect(plan.kind).toBe("no-route");
   });
 });
@@ -1196,7 +1491,12 @@ describe("route() reads the resolved defaultProvider only without overrides", ()
     });
 
     try {
-      const plan = await route("no-such-model-xyz", {}, undefined, STAGE4_CATALOG_FIXTURE);
+      const plan = await route(
+        "no-such-model-xyz",
+        {},
+        { provider: "openrouter", source: "hardcoded", legacyAutoPromoted: false },
+        STAGE4_CATALOG_FIXTURE
+      );
       expect(plan.kind).toBe("ok");
       if (plan.kind !== "ok") return;
       expect(plan.primary.provider).toBe("openrouter");
@@ -1272,6 +1572,7 @@ function modelsCatalogProvider(name: string): ProviderDefinition {
 describe("route() model-availability filtering", () => {
   const realFetch = globalThis.fetch;
   const realIsAvailable = credentials.isAvailable;
+  const realDescribeReadiness = credentials.describeReadiness;
   const realGetRequestAuth = credentials.getRequestAuth;
 
   let cachePath = "";
@@ -1304,6 +1605,9 @@ describe("route() model-availability filtering", () => {
     cleanupCache = tempCatalog.cleanup;
 
     credentials.isAvailable = async (provider: string) => credentialedProviders.has(provider);
+    credentials.describeReadiness = async (provider: string) => ({
+      readiness: credentialedProviders.has(provider) ? "present" : "absent",
+    });
     credentials.getRequestAuth = async () => ({
       headers: { Authorization: "Bearer offline-routing-test-token" },
     });
@@ -1328,6 +1632,7 @@ describe("route() model-availability filtering", () => {
     invalidateModelDiscovery();
     clearRuntimeRegistry();
     credentials.isAvailable = realIsAvailable;
+    credentials.describeReadiness = realDescribeReadiness;
     credentials.getRequestAuth = realGetRequestAuth;
     globalThis.fetch = realFetch;
   });
@@ -1341,7 +1646,7 @@ describe("route() model-availability filtering", () => {
     const plan = await route(
       AVAILABILITY_MODEL,
       { [AVAILABILITY_MODEL]: [denied, "openai", "openrouter"] },
-      undefined,
+      { provider: "openrouter", source: "hardcoded", legacyAutoPromoted: false },
       cachePath
     );
 
@@ -1364,7 +1669,7 @@ describe("route() model-availability filtering", () => {
     const plan = await route(
       AVAILABILITY_MODEL,
       { [AVAILABILITY_MODEL]: ["openai-codex"] },
-      undefined,
+      { provider: "openrouter", source: "hardcoded", legacyAutoPromoted: false },
       cachePath
     );
 
@@ -1380,7 +1685,7 @@ describe("route() model-availability filtering", () => {
     const plan = await route(
       AVAILABILITY_MODEL,
       { [AVAILABILITY_MODEL]: ["openai"] },
-      undefined,
+      { provider: "openrouter", source: "hardcoded", legacyAutoPromoted: false },
       cachePath
     );
 
@@ -1399,7 +1704,7 @@ describe("route() model-availability filtering", () => {
     const plan = await route(
       AVAILABILITY_MODEL,
       { [AVAILABILITY_MODEL]: [first, second] },
-      undefined,
+      { provider: "openrouter", source: "hardcoded", legacyAutoPromoted: false },
       cachePath
     );
 
@@ -1418,7 +1723,7 @@ describe("route() model-availability filtering", () => {
     const plan = await route(
       `${denied}@${AVAILABILITY_MODEL}`,
       { [AVAILABILITY_MODEL]: ["openai"] },
-      "openai",
+      { provider: "openai", source: "config-file", legacyAutoPromoted: false },
       cachePath
     );
 
@@ -1434,7 +1739,12 @@ describe("route() model-availability filtering", () => {
     registerModelsCatalog(serving, AVAILABILITY_MODEL);
     allowCredentials(serving);
 
-    const plan = await route(`${serving}@${AVAILABILITY_MODEL}`, {}, undefined, cachePath);
+    const plan = await route(
+      `${serving}@${AVAILABILITY_MODEL}`,
+      {},
+      { provider: "openrouter", source: "hardcoded", legacyAutoPromoted: false },
+      cachePath
+    );
 
     expect(plan.kind).toBe("ok");
     if (plan.kind !== "ok") return;
@@ -1452,7 +1762,7 @@ describe("route() model-availability filtering", () => {
     const plan = await route(
       AVAILABILITY_MODEL,
       { [AVAILABILITY_MODEL]: [noCredential, credentialed] },
-      undefined,
+      { provider: "openrouter", source: "hardcoded", legacyAutoPromoted: false },
       cachePath
     );
 
@@ -1519,7 +1829,14 @@ describe("route() no-route plan characterization", () => {
   test("pins a matched empty rule", async () => {
     const fixture = makeTempCatalog({ modelId: "catalog-marker" });
     try {
-      expect(await route("blocked-by-rule", { "blocked-by-rule": [] }, "", fixture.path)).toEqual({
+      expect(
+        await route(
+          "blocked-by-rule",
+          { "blocked-by-rule": [] },
+          { provider: "", source: "config-file", legacyAutoPromoted: false },
+          fixture.path
+        )
+      ).toEqual({
         kind: "no-route",
         reason: 'A routing rule matched "blocked-by-rule" and named no provider.',
         hint:
@@ -1538,7 +1855,7 @@ describe("route() no-route plan characterization", () => {
         await route(
           "membership-excluded",
           { "membership-excluded": ["kimi-coding"] },
-          "",
+          { provider: "", source: "config-file", legacyAutoPromoted: false },
           fixture.path
         )
       ).toEqual({
@@ -1557,7 +1874,14 @@ describe("route() no-route plan characterization", () => {
     const fixture = makeTempCatalog({ modelId: "catalog-marker" });
     const missingPath = join(fixture.path, "missing", "all-models.json");
     try {
-      expect(await route("catalog-unreadable", {}, "", missingPath)).toEqual({
+      expect(
+        await route(
+          "catalog-unreadable",
+          {},
+          { provider: "", source: "config-file", legacyAutoPromoted: false },
+          missingPath
+        )
+      ).toEqual({
         kind: "no-route",
         reason: 'No model catalog available, so "catalog-unreadable" cannot be routed by name.',
         hint:
@@ -1586,7 +1910,14 @@ describe("route() no-route plan characterization", () => {
   ])("pins a readable catalog with no entry for a %s", async (model, _label, hint) => {
     const fixture = makeTempCatalog({ modelId: "catalog-marker" });
     try {
-      expect(await route(model, {}, "", fixture.path)).toEqual({
+      expect(
+        await route(
+          model,
+          {},
+          { provider: "", source: "config-file", legacyAutoPromoted: false },
+          fixture.path
+        )
+      ).toEqual({
         kind: "no-route",
         reason: `No provider in the catalog serves "${model}".`,
         hint,
@@ -1617,7 +1948,7 @@ describe("route() no-route plan characterization", () => {
       const routingModuleUrl = new URL("./routing-rules.ts", import.meta.url).href;
       const script = `
         const { route } = await import(${JSON.stringify(routingModuleUrl)});
-        const plan = await route(${JSON.stringify(model)}, {}, "", ${JSON.stringify(fixture.path)});
+        const plan = await route(${JSON.stringify(model)}, {}, { provider: "", source: "config-file", legacyAutoPromoted: false }, ${JSON.stringify(fixture.path)});
         process.stdout.write(JSON.stringify(plan));
       `;
       const env: Record<string, string> = {
@@ -1655,7 +1986,7 @@ describe("route() no-route plan characterization", () => {
       const routingModuleUrl = new URL("./routing-rules.ts", import.meta.url).href;
       const script = `
         const { route } = await import(${JSON.stringify(routingModuleUrl)});
-        const plan = await route(${JSON.stringify(model)}, {}, "", ${JSON.stringify(fixture.path)});
+        const plan = await route(${JSON.stringify(model)}, {}, { provider: "", source: "config-file", legacyAutoPromoted: false }, ${JSON.stringify(fixture.path)});
         process.stdout.write(JSON.stringify(plan));
       `;
       const env: Record<string, string> = {
@@ -1693,7 +2024,7 @@ describe("route() no-route plan characterization", () => {
         await route(
           "no-credential-model",
           { "no-credential-model": ["openai", "openrouter"] },
-          "",
+          { provider: "", source: "config-file", legacyAutoPromoted: false },
           fixture.path
         )
       ).toEqual({
@@ -1715,7 +2046,14 @@ describe("route() no-route plan characterization", () => {
     const fixture = makeTempCatalog({ modelId: model });
     readiness.set("antigravity", "present");
     try {
-      expect(await route(model, { [model]: [`antigravity@${model}`] }, "", fixture.path)).toEqual({
+      expect(
+        await route(
+          model,
+          { [model]: [`antigravity@${model}`] },
+          { provider: "", source: "config-file", legacyAutoPromoted: false },
+          fixture.path
+        )
+      ).toEqual({
         kind: "no-route",
         reason: `No provider serves "${model}" (checked: antigravity).`,
         hint:
@@ -1731,7 +2069,14 @@ describe("route() no-route plan characterization", () => {
   test("pins an explicit spec with no credential", async () => {
     const fixture = makeTempCatalog({ modelId: "gpt-5" });
     try {
-      expect(await route("openai@gpt-5", {}, "", fixture.path)).toEqual({
+      expect(
+        await route(
+          "openai@gpt-5",
+          {},
+          { provider: "", source: "config-file", legacyAutoPromoted: false },
+          fixture.path
+        )
+      ).toEqual({
         kind: "no-route",
         reason: 'No credentials configured for "openai".',
         hint:
@@ -1749,7 +2094,14 @@ describe("route() no-route plan characterization", () => {
     const fixture = makeTempCatalog({ modelId: model });
     readiness.set("antigravity", "present");
     try {
-      expect(await route(`antigravity@${model}`, {}, "", fixture.path)).toEqual({
+      expect(
+        await route(
+          `antigravity@${model}`,
+          {},
+          { provider: "", source: "config-file", legacyAutoPromoted: false },
+          fixture.path
+        )
+      ).toEqual({
         kind: "no-route",
         reason: `Antigravity does not serve "${model}".`,
         hint:
@@ -1829,7 +2181,12 @@ describe("route() metered-billing notice characterization", () => {
     if (!logPath) throw new Error("debug logger did not expose its path");
     try {
       const captured = await captureDiag(() =>
-        route(model, { [model]: [`antigravity@${model}`, `openai@${model}`] }, "", fixture.path)
+        route(
+          model,
+          { [model]: [`antigravity@${model}`, `openai@${model}`] },
+          { provider: "", source: "config-file", legacyAutoPromoted: false },
+          fixture.path
+        )
       );
       expect(captured.value).toEqual({
         kind: "ok",
@@ -1858,7 +2215,12 @@ describe("route() metered-billing notice characterization", () => {
     readiness.set("openai", "present");
     try {
       const captured = await captureDiag(() =>
-        route(model, { [model]: [`antigravity@${model}`, `openai@${model}`] }, "", fixture.path)
+        route(
+          model,
+          { [model]: [`antigravity@${model}`, `openai@${model}`] },
+          { provider: "", source: "config-file", legacyAutoPromoted: false },
+          fixture.path
+        )
       );
       expect(captured.value).toEqual({
         kind: "ok",
@@ -1884,7 +2246,7 @@ describe("route() metered-billing notice characterization", () => {
         route(
           model,
           { [model]: [`antigravity@${model}`, `minimax-coding@${model}`] },
-          "",
+          { provider: "", source: "config-file", legacyAutoPromoted: false },
           fixture.path
         )
       );
@@ -2041,7 +2403,7 @@ function stage5SandboxResult(): Stage5SandboxResult {
       });
       const membershipFallback = await rr.explainRoute("plan-less", {
         rules: {},
-        defaultProvider: "kimi-coding",
+        defaultProvider: { provider: "kimi-coding", source: "config-file", legacyAutoPromoted: false },
         cachePath: ${JSON.stringify(STAGE5_CATALOG_FIXTURE)},
       });
       output = {
@@ -2125,6 +2487,488 @@ function stage5RuntimeProvider(name: string): ProviderDefinition {
     isDirectApi: true,
   };
 }
+
+describe("routing from account-bound dynamic models catalogs", () => {
+  const real = {
+    identity: credentials.accountIdentity,
+    readiness: credentials.describeReadiness,
+    available: credentials.isAvailable,
+    auth: credentials.getRequestAuth,
+    fetch: globalThis.fetch,
+    devin: getModelDiscoveryFetcher("devin-connect")!,
+    antigravity: getModelDiscoveryFetcher("antigravity")!,
+  };
+  const swe: DiscoveredModel = {
+    id: "swe-1-7-medium",
+    family: "swe-1.7",
+    isFamilyDefault: true,
+    contextWindow: 200000,
+    reported: "chat",
+  };
+  let dir: string;
+  let path: string;
+  let oldEnv: { dir?: string; key?: string };
+  let ready: Set<string>;
+  let calls: string[];
+  let answer: (provider: string) => Promise<FetcherResult>;
+  let releases: Array<() => void>;
+  let work: Promise<unknown>[];
+  let networkCalls: number;
+
+  function seedCatalog(model?: string): void {
+    const entries: SlimModelEntry[] = model
+      ? [
+          {
+            modelId: model,
+            provider: "openai",
+            aliases: [],
+            inputModalities: ["text"],
+            outputModalities: ["text"],
+            aggregators: [
+              {
+                sourceProviderId: "openai",
+                sourceCollectorId: "test-data",
+                confidence: "api_official",
+                routeStatus: "mapped",
+                route: catalogRouteForProvider("openai"),
+                externalModelId: model,
+              },
+            ],
+          },
+        ]
+      : [];
+    _setCatalogEntriesForTest(entries);
+    writeAllModelsCache(
+      {
+        version: 3,
+        catalogGenerationId: "account-routing-test-data",
+        lastUpdated: new Date().toISOString(),
+        entries,
+        models: [],
+        plans: [],
+      },
+      path
+    );
+  }
+  function store(provider: string, models: DiscoveredModel[], age: number): void {
+    const key = deriveAccountKey(provider, `test-account:${provider}`);
+    expect(key.ok).toBe(true);
+    if (!key.ok) throw new Error(key.reason);
+    expect(
+      writeStoredModelsList(provider, key.accountKey, models, {
+        now: () => Date.now() - age,
+      })
+    ).toBe(true);
+  }
+  function track<T>(promise: Promise<T>): Promise<T> {
+    work.push(promise);
+    return promise;
+  }
+  function hang(): Promise<FetcherResult> {
+    return new Promise((resolve) => {
+      releases.push(() =>
+        resolve({
+          kind: "failed",
+          failure: { kind: "unreachable" },
+        })
+      );
+    });
+  }
+  async function within<T>(promise: Promise<T>, ms: number): Promise<T | "deadline"> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<"deadline">((resolve) => {
+          timer = setTimeout(() => resolve("deadline"), ms);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+  function expectDevin(plan: RoutePlan | "deadline"): void {
+    expect(plan).toMatchObject({ kind: "ok", primary: { provider: "devin" } });
+  }
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "claudish-account-routing-"));
+    path = join(dir, "cloud-models-catalog-v3.json");
+    oldEnv = {
+      dir: process.env.CLAUDISH_DYNAMIC_CATALOG_DIR,
+      key: process.env.CLAUDISH_DYNAMIC_CATALOG_KEY,
+    };
+    process.env.CLAUDISH_DYNAMIC_CATALOG_DIR = join(dir, "dynamic-models-catalog");
+    process.env.CLAUDISH_DYNAMIC_CATALOG_KEY = join(dir, "dynamic-models-catalog.key");
+    ready = new Set(["devin"]);
+    calls = [];
+    releases = [];
+    work = [];
+    networkCalls = 0;
+    seedCatalog();
+    accountCatalog._resetAccountModelsListsForTest();
+    invalidateModelDiscovery();
+    credentials.accountIdentity = async (provider) =>
+      ready.has(provider) ? `test-account:${provider}` : undefined;
+    credentials.describeReadiness = async (provider) => ({
+      readiness: ready.has(provider) ? "present" : "absent",
+    });
+    credentials.isAvailable = async (provider) => ready.has(provider);
+    credentials.getRequestAuth = async () => ({
+      headers: { Authorization: "Bearer offline-test-data" },
+    });
+    answer = async () => ({ kind: "models", models: [swe] });
+    const fetcher = (provider: string) => {
+      calls.push(provider);
+      return track(answer(provider));
+    };
+    registerModelDiscoveryFetcher("devin-connect", fetcher);
+    registerModelDiscoveryFetcher("antigravity", fetcher);
+    globalThis.fetch = (async () => {
+      networkCalls++;
+      throw new Error("Network forbidden");
+    }) as unknown as typeof fetch;
+  });
+
+  afterEach(async () => {
+    for (const release of releases) release();
+    await Promise.allSettled(work);
+    await tick();
+    await tick();
+    expect(networkCalls).toBe(0);
+    credentials.accountIdentity = real.identity;
+    credentials.describeReadiness = real.readiness;
+    credentials.isAvailable = real.available;
+    credentials.getRequestAuth = real.auth;
+    globalThis.fetch = real.fetch;
+    registerModelDiscoveryFetcher("devin-connect", real.devin);
+    registerModelDiscoveryFetcher("antigravity", real.antigravity);
+    accountCatalog._resetAccountModelsListsForTest();
+    invalidateModelDiscovery();
+    _resetCatalogClient();
+    if (oldEnv.dir === undefined) delete process.env.CLAUDISH_DYNAMIC_CATALOG_DIR;
+    else process.env.CLAUDISH_DYNAMIC_CATALOG_DIR = oldEnv.dir;
+    if (oldEnv.key === undefined) delete process.env.CLAUDISH_DYNAMIC_CATALOG_KEY;
+    else process.env.CLAUDISH_DYNAMIC_CATALOG_KEY = oldEnv.key;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("waits for a missing account list before building a catalog-absent chain", async () => {
+    answer = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return { kind: "models", models: [swe] };
+    };
+    const started = performance.now();
+    expectDevin(
+      await route(
+        "swe-1.7",
+        {},
+        { provider: "", source: "config-file", legacyAutoPromoted: false },
+        path
+      )
+    );
+    expect(performance.now() - started).toBeGreaterThanOrEqual(40);
+    expect(calls).toEqual(["devin"]);
+  });
+
+  test("waits for Devin's missing list even when the cloud models catalog knows the name", async () => {
+    seedCatalog("test-known-model");
+    ready.add("openai");
+    answer = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return { kind: "models", models: [{ id: "test-known-model", reported: "chat" }] };
+    };
+    const started = performance.now();
+    expectDevin(
+      await route(
+        "test-known-model",
+        {},
+        { provider: "", source: "config-file", legacyAutoPromoted: false },
+        path
+      )
+    );
+    expect(performance.now() - started).toBeGreaterThanOrEqual(40);
+    expect(calls).toEqual(["devin"]);
+  });
+
+  test("uses stored candidates without awaiting an unfinished refresh", async () => {
+    store("devin", [swe], 2 * 60 * 60 * 1000);
+    answer = hang;
+    expectDevin(
+      await within(
+        track(
+          route(
+            "swe-1.7",
+            {},
+            { provider: "", source: "config-file", legacyAutoPromoted: false },
+            path
+          )
+        ),
+        250
+      )
+    );
+    await tick();
+    expect(calls).toEqual(["devin"]);
+  });
+
+  test("an expired account list is missing and must be fetched before gathering", async () => {
+    seedCatalog("test-expired-model");
+    ready.add("openai");
+    store("devin", [{ id: "old-model", reported: "chat" }], MAX_AGE_MS + 1000);
+    answer = async () => ({
+      kind: "models",
+      models: [{ id: "test-expired-model", reported: "chat" }],
+    });
+    expectDevin(
+      await route(
+        "test-expired-model",
+        {},
+        { provider: "", source: "config-file", legacyAutoPromoted: false },
+        path
+      )
+    );
+    expect(calls).toEqual(["devin"]);
+  });
+
+  test.each(["swe-1.7", "test-known-model"])(
+    "bounds all missing-list waits to five seconds for %s",
+    async (model) => {
+      seedCatalog(model === "swe-1.7" ? undefined : model);
+      ready.add("openai");
+      answer = hang;
+      const started = performance.now();
+      const plan = await within(
+        track(
+          route(model, {}, { provider: "", source: "config-file", legacyAutoPromoted: false }, path)
+        ),
+        5900
+      );
+      expect(plan).not.toBe("deadline");
+      expect(performance.now() - started).toBeGreaterThanOrEqual(4500);
+      expect(performance.now() - started).toBeLessThan(6000);
+      expect(calls).toEqual(["devin"]);
+      if (plan !== "deadline" && plan.kind === "ok") {
+        expect([plan.primary, ...plan.fallbacks].map(({ provider }) => provider)).not.toContain(
+          "devin"
+        );
+      }
+    },
+    8000
+  );
+
+  test("starts missing-list discovery in parallel rather than serially", async () => {
+    seedCatalog("test-parallel-model");
+    ready.add("antigravity");
+    ready.add("openai");
+    answer = hang;
+    const pending = track(
+      route(
+        "test-parallel-model",
+        {},
+        { provider: "", source: "config-file", legacyAutoPromoted: false },
+        path
+      )
+    );
+    for (let i = 0; i < 20 && calls.length < 2; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect([...calls].sort()).toEqual(["antigravity", "devin"]);
+    for (const release of releases) release();
+    expect(await within(pending, 250)).not.toBe("deadline");
+  });
+
+  test("does not gather Devin from a swe-* spelling after discovery fails", async () => {
+    answer = async () => ({
+      kind: "failed",
+      failure: { kind: "unreachable", provider: "devin" },
+    });
+    const plan = await route(
+      "swe-1.7",
+      {},
+      { provider: "", source: "config-file", legacyAutoPromoted: false },
+      path
+    );
+    expect(plan.kind).toBe("no-route");
+    expect(calls).toEqual(["devin"]);
+  });
+
+  test("does not ask a missing account whose credential is absent", async () => {
+    seedCatalog("test-known-model");
+    ready = new Set(["openai"]);
+    const explanation = await explainRoute("test-known-model", {
+      rules: {},
+      defaultProvider: { provider: "", source: "config-file", legacyAutoPromoted: false },
+      cachePath: path,
+    });
+    expect(explanation.outcome.kind).toBe("ok");
+    expect(explanation.candidates.map(({ provider }) => provider)).not.toContain("devin");
+    expect(calls).toEqual([]);
+  });
+
+  test.each(["swe-1.7", "test-known-model"])(
+    "background routing of %s starts discovery without awaiting or adding an unlisted hop",
+    async (model) => {
+      seedCatalog(model === "swe-1.7" ? undefined : model);
+      ready.add("openai");
+      answer = hang;
+      const plan = await within(
+        track(
+          route(
+            model,
+            {},
+            { provider: "", source: "config-file", legacyAutoPromoted: false },
+            path,
+            { network: "background" }
+          )
+        ),
+        250
+      );
+      expect(plan).not.toBe("deadline");
+      if (plan !== "deadline" && plan.kind === "ok") {
+        expect([plan.primary, ...plan.fallbacks].map(({ provider }) => provider)).not.toContain(
+          "devin"
+        );
+      }
+      await tick();
+      expect(calls).toEqual(["devin"]);
+    }
+  );
+
+  test("sweeps a 30-hour list but not a one-hour list when routing another bare name", async () => {
+    seedCatalog("test-sweep-model");
+    ready.add("openai");
+    ready.add("antigravity");
+    store("devin", [swe], 30 * 60 * 60 * 1000);
+    store("antigravity", [{ id: "test-unrelated", reported: "chat" }], 60 * 60 * 1000);
+    expect(
+      (
+        await route(
+          "test-sweep-model",
+          {},
+          { provider: "", source: "config-file", legacyAutoPromoted: false },
+          path
+        )
+      ).kind
+    ).toBe("ok");
+    await tick();
+    expect(calls).toEqual(["devin"]);
+  });
+
+  test.each([true, false])(
+    "an explicit spec refreshes a non-live list and follows the live answer (served=%s)",
+    async (served) => {
+      store("devin", [swe], 2 * 60 * 60 * 1000);
+      answer = async () => ({
+        kind: "models",
+        models: served ? [{ id: "swe-9", reported: "chat" }] : [swe],
+      });
+      const explanation = await explainRoute("dv@swe-9", {
+        rules: {},
+        defaultProvider: { provider: "", source: "config-file", legacyAutoPromoted: false },
+        cachePath: path,
+      });
+      expect(explanation.outcome).toMatchObject(
+        served ? { kind: "ok" } : { kind: "no-route", cause: "explicit-not-served" }
+      );
+      expect(calls).toEqual(["devin"]);
+    }
+  );
+
+  test("keeps native Claude names outside gathering even if Devin lists one", async () => {
+    store("devin", [{ id: "claude-opus-5-medium", reported: "chat" }], 0);
+    const explanation = await explainRoute("claude-opus-5-medium", {
+      rules: {},
+      defaultProvider: { provider: "", source: "config-file", legacyAutoPromoted: false },
+      cachePath: path,
+    });
+    expect(explanation).toMatchObject({ source: "native", candidates: [] });
+    expect(calls).toEqual([]);
+  });
+
+  test("a matching user rule reads no account lists and starts no discovery", async () => {
+    ready.add("openrouter");
+    const read = spyOn(accountCatalog, "readAccountModelsList");
+    const load = spyOn(accountCatalog, "loadAccountModelsLists");
+    try {
+      const plan = await route(
+        "swe-1.7",
+        { "swe-*": ["openrouter"] },
+        { provider: "", source: "config-file", legacyAutoPromoted: false },
+        path
+      );
+      expect(plan).toMatchObject({ kind: "ok", primary: { provider: "openrouter" } });
+      expect(read).not.toHaveBeenCalled();
+      expect(load).not.toHaveBeenCalled();
+      expect(calls).toEqual([]);
+    } finally {
+      read.mockRestore();
+      load.mockRestore();
+    }
+  });
+
+  test("does not rebuild a completed background chain when a list arrives", async () => {
+    seedCatalog("test-stable-chain");
+    ready.add("openai");
+    let deliver: (result: FetcherResult) => void = () => {};
+    answer = () =>
+      new Promise((resolve) => {
+        deliver = resolve;
+        releases.push(() =>
+          resolve({ kind: "models", models: [{ id: "test-stable-chain", reported: "chat" }] })
+        );
+      });
+    const plan = await route(
+      "test-stable-chain",
+      {},
+      { provider: "", source: "config-file", legacyAutoPromoted: false },
+      path,
+      { network: "background" }
+    );
+    await tick();
+    expect(calls).toEqual(["devin"]);
+    const before = structuredClone(plan);
+    let unsubscribe = () => {};
+    const listStored = new Promise<void>((resolve) => {
+      unsubscribe = accountCatalog.onAccountModelsListChanged((provider, list) => {
+        if (provider === "devin" && list !== null) resolve();
+      });
+    });
+    try {
+      deliver({ kind: "models", models: [{ id: "test-stable-chain", reported: "chat" }] });
+      expect(await within(listStored, 1000)).not.toBe("deadline");
+      expect(await accountCatalog.readAccountModelsList("devin")).not.toBeNull();
+      expect(plan).toEqual(before);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  test("every discovery-capable non-local subscription is eligible for a missing-list wait", async () => {
+    const providers = getAllProviders().filter(
+      (def) =>
+        Boolean(def.modelDiscovery) &&
+        !def.isLocal &&
+        (def.tier === "subscription" || def.tier === "dynamic-subscription")
+    );
+    // Readiness checks must cover all eligible providers even without a file on disk.
+    const checked: string[] = [];
+    ready = new Set();
+    credentials.describeReadiness = async (provider) => {
+      checked.push(provider);
+      return { readiness: "absent" };
+    };
+    await route(
+      "test-first-ever-model",
+      {},
+      { provider: "", source: "config-file", legacyAutoPromoted: false },
+      path
+    );
+    expect(providers.length).toBeGreaterThan(0);
+    for (const provider of providers) expect(checked).toContain(provider.name);
+    expect(calls).toEqual([]);
+  });
+});
 
 describe("explainRoute", () => {
   const realFetch = globalThis.fetch;
@@ -2235,6 +3079,46 @@ describe("explainRoute", () => {
     ]);
   });
 
+  test("explains how to type an excluded opt-in wire id explicitly", async () => {
+    const optIn = "example-model-contributor";
+    const catalog = makeTempCatalog({ modelId: "unrelated-model" });
+    try {
+      const explanation = await explainRoute(optIn, {
+        rules: {},
+        defaultProvider: {
+          provider: "openrouter",
+          source: "config-file",
+          legacyAutoPromoted: false,
+        },
+        cachePath: catalog.path,
+        network: "background",
+      });
+
+      expect(explanation.candidates).toContainEqual(
+        expect.objectContaining({
+          provider: "openrouter",
+          outcome: "excluded-by-content-use",
+        })
+      );
+      const description = describeRouteExplanation(explanation);
+      expect(description).toContain(`@${optIn}`);
+      expect(description).toMatch(/opt.?in/i);
+    } finally {
+      catalog.cleanup();
+    }
+  });
+
+  test("keeps the leading '@' of an OpenRouter preset in the wire id", async () => {
+    const explanation = await explainRoute("openrouter@@preset/example", {
+      rules: {},
+      cachePath: STAGE5_CATALOG_FIXTURE,
+    });
+
+    expect(explanation.candidates.map(({ provider, wireId }) => [provider, wireId])).toEqual([
+      ["openrouter", "@preset/example"],
+    ]);
+  });
+
   test("records all fallback withholding values and catalog states", async () => {
     const alreadyGathered = await explainRoute("cat-found", {
       rules: {},
@@ -2246,7 +3130,7 @@ describe("explainRoute", () => {
     });
     const disabled = await explainRoute("no-such-model-xyz", {
       rules: {},
-      defaultProvider: "",
+      defaultProvider: { provider: "", source: "config-file", legacyAutoPromoted: false },
       cachePath: STAGE5_CATALOG_FIXTURE,
     });
     const unreadable = await explainRoute("whatever-x", {
@@ -2306,7 +3190,11 @@ describe("explainRoute", () => {
 
     expect(native).toMatchObject({ source: "native", requestedModel: "opus", routedModel: "opus" });
     expect(native.candidates).toEqual([]);
-    expect(describeRouteExplanation(native)).toBe("native · Claude Code's own auth · not probed");
+    // `opus` is a tier alias, so the description points at a concrete id for the
+    // route comparison.
+    expect(describeRouteExplanation(native)).toBe(
+      "Claude subscription · Claude Code's own login · not probed · probe a concrete id to compare routes"
+    );
     expect(explicit).toMatchObject({
       source: "explicit",
       via: "vendor-qualified-id",
@@ -2363,14 +3251,18 @@ describe("explainRoute", () => {
     record(
       await explainRoute("no-such-model-xyz", {
         rules: {},
-        defaultProvider: "",
+        defaultProvider: { provider: "", source: "config-file", legacyAutoPromoted: false },
         cachePath: STAGE5_CATALOG_FIXTURE,
       })
     );
     record(
       await explainRoute("no-such-model-xyz", {
         rules: {},
-        defaultProvider: "fallback-no-cred",
+        defaultProvider: {
+          provider: "fallback-no-cred",
+          source: "config-file",
+          legacyAutoPromoted: false,
+        } as const,
         cachePath: STAGE5_CATALOG_FIXTURE,
       })
     );
@@ -2438,7 +3330,11 @@ describe("explainRoute", () => {
   test("drops an uncredentialed fallback and never returns it as a route", async () => {
     const opts: ExplainRouteOptions = {
       rules: {},
-      defaultProvider: "fallback-no-cred",
+      defaultProvider: {
+        provider: "fallback-no-cred",
+        source: "config-file",
+        legacyAutoPromoted: false,
+      } as const,
       cachePath: STAGE5_CATALOG_FIXTURE,
     };
     const explanation = await explainRoute("no-such-model-xyz", opts);
@@ -2460,7 +3356,11 @@ describe("explainRoute", () => {
     liveModels.set("api.openai.com", ["cat-denied"]);
     const opts: ExplainRouteOptions = {
       rules: {},
-      defaultProvider: "fallback-no-cred",
+      defaultProvider: {
+        provider: "fallback-no-cred",
+        source: "config-file",
+        legacyAutoPromoted: false,
+      } as const,
       cachePath: STAGE5_CATALOG_FIXTURE,
     };
     const explanation = await explainRoute("cat-denied", opts);
@@ -2504,7 +3404,11 @@ describe("explainRoute", () => {
         target: "no-such-model-xyz",
         opts: {
           rules: {},
-          defaultProvider: "fallback-no-cred",
+          defaultProvider: {
+            provider: "fallback-no-cred",
+            source: "config-file",
+            legacyAutoPromoted: false,
+          } as const,
           cachePath: STAGE5_CATALOG_FIXTURE,
         },
       },

@@ -16,6 +16,8 @@ const ALL_EVENTS: PhaseEvent[] = [
   "boot_dialog",
   "boot_blocked",
   "boot_deadline",
+  "boot_dialog_wait",
+  "dialog_answered",
   "admit",
   "prompt_accepted",
   "admit_deadline",
@@ -31,6 +33,7 @@ const ALL_EVENTS: PhaseEvent[] = [
   "rewake",
   "verdict_completed",
   "verdict_empty",
+  "verdict_shape_mismatch",
   "verdict_failed",
   "exit_clean",
   "pane_exit",
@@ -46,6 +49,8 @@ describe("slot-state transition table (§5)", () => {
     ["BOOTING", "boot_dialog", "FAILED"],
     ["BOOTING", "boot_blocked", "FAILED"],
     ["BOOTING", "boot_deadline", "FAILED"],
+    ["BOOTING", "boot_dialog_wait", "DIALOG"],
+    ["DIALOG", "dialog_answered", "BOOTING"],
     ["ADMITTING", "prompt_accepted", "RUNNING"],
     ["ADMITTING", "admit_deadline", "FAILED"],
     ["ADMITTING", "admit_abandoned", "IDLE"],
@@ -55,6 +60,7 @@ describe("slot-state transition table (§5)", () => {
     ["RUNNING", "turn_continue", "IDLE"],
     ["RUNNING", "verdict_completed", "COMPLETED"],
     ["RUNNING", "verdict_empty", "EMPTY"],
+    ["RUNNING", "verdict_shape_mismatch", "SHAPE_MISMATCH"],
     ["RUNNING", "verdict_failed", "FAILED"],
     ["RUNNING", "settle_hold", "SETTLING"],
     ["SETTLING", "hold_inject", "IDLE"],
@@ -62,6 +68,7 @@ describe("slot-state transition table (§5)", () => {
     ["SETTLING", "turn_continue", "IDLE"],
     ["SETTLING", "verdict_completed", "COMPLETED"],
     ["SETTLING", "verdict_empty", "EMPTY"],
+    ["SETTLING", "verdict_shape_mismatch", "SHAPE_MISMATCH"],
     ["SETTLING", "verdict_failed", "FAILED"],
     ["IDLE", "admit", "ADMITTING"],
     ["IDLE", "rewake", "RUNNING"],
@@ -106,7 +113,7 @@ describe("slot-state transition table (§5)", () => {
   test("the table has exactly the listed legal edges plus the four any-live edges", () => {
     let count = 0;
     for (const p of PHASES) count += Object.keys(TRANSITIONS[p]).length;
-    expect(count).toBe(legal.length + 4 * 7);
+    expect(count).toBe(legal.length + 4 * 8);
   });
 
   test("no wait turns into another wait: no QUESTION/PERMISSION/IDLE edge between them", () => {
@@ -120,7 +127,7 @@ describe("slot-state transition table (§5)", () => {
 });
 
 describe("wireState", () => {
-  test("maps every phase into the closed nine-state set", () => {
+  test("maps every phase into the closed ten-state set", () => {
     for (const p of PHASES) {
       expect(SLOT_STATES).toContain(wireState(p, true));
       expect(SLOT_STATES).toContain(wireState(p, false));

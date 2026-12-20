@@ -17,22 +17,20 @@
  * cannot damage the developer's real config. We `mock.module()` the leaf
  * functions that BOTH the new authority and the old oracle consult, driving them
  * from a single shared mutable `state`:
- *   - ../oauth-registry.js     → hasOAuthCredentials  (kimi, gemini, AND the
- *                                 oracle's openai-codex oauth branch). No
- *                                 singleton, so the mock is reliable cross-file.
+ *   - ../oauth-registry.js     → hasOAuthCredentials (non-Codex OAuth paths).
+ *                                 Codex availability uses the account registry.
  *   - ../../profile-config.js  → getApiKey, isLocalProviderEnabled  (config keys,
  *                                 local-enabled state). No singleton.
  *
- * The NEW codex path does NOT read oauth-registry — its OAuth half reads the
- * `CodexOAuth` SINGLETON's `hasCredentials()`. A `mock.module("../codex-oauth.js")`
- * is unreliable here: another test file may construct the real singleton first.
- * So we instead OVERRIDE the real singleton's `hasCredentials` method in place
- * (the authority's CodexOAuthHalf holds a reference to that same instance) and
- * restore it after. This is robust whether the file runs alone or in the suite.
+ * CodexPoolHalf reads the account registry's configuration-only presence fact,
+ * not CodexOAuth.hasCredentials(). Override the registry singleton's
+ * hasConfiguredAccounts method BEFORE importing the authority, which captures it
+ * at construction, and restore the method after the file.
  *
  * We do NOT mock node:fs: no provider in our matrix takes the oracle path
- * through `isProviderAvailable`'s existsSync branch (codex/kimi short-circuit at
- * hasOAuthCredentials; publicKeyFallback short-circuits before existsSync; no
+ * through `isProviderAvailable`'s existsSync branch (Codex uses the authority;
+ * kimi short-circuits at hasOAuthCredentials; publicKeyFallback short-circuits
+ * before existsSync; no
  * buildDefault ApiKeyCredentialProvider carries an oauthFallback). The dedicated
  * oauthFallback-existsSync branch is unit-tested in authority.test.ts instead.
  *
@@ -52,7 +50,7 @@ import { join } from "node:path";
 interface MatrixState {
   /** Provider names for which hasOAuthCredentials() returns true. */
   oauthAuthed: Set<string>;
-  /** Whether CodexOAuth.hasCredentials() returns true (new-codex path). */
+  /** Whether the registry reports a configured Codex account. */
   codexHasCreds: boolean;
   /** envVar -> value for the config.json apiKeys map (getApiKey). */
   configKeys: Map<string, string>;
@@ -88,16 +86,21 @@ function resetState(): void {
 // this file's mock runs. Both paths honor setConfigFileOverride(), so the temp
 // fixture remains isolation-safe regardless of import order.
 
-const realProfileConfig = await import("../../profile-config.js");
+// A snapshot, not the live namespace: once mock.module runs, the namespace's exports are the
+// mock's, and afterAll needs the real functions to put back.
+const realProfileConfig = { ...(await import("../../profile-config.js")) };
 const { setConfigFileOverride } = realProfileConfig;
 // The REAL op-source — used to reset its sync sniff after we rewrite the fixture.
 const { __resetSniffForTests: resetOpSniff } = await import("./op-source.js");
 
+// The REAL oauth-registry: the mock below keeps all of it but hasOAuthCredentials, because
+// the mock is process-global and later files read OAUTH_PROVIDERS and its rules through it.
+const realOauthRegistry = { ...(await import("../oauth-registry.js")) };
+
 function installModuleMocks(): void {
   mock.module("../oauth-registry.js", () => ({
+    ...realOauthRegistry,
     hasOAuthCredentials: (name: string) => state.oauthAuthed.has(name),
-    // Preserve the OAUTH_PROVIDERS export shape in case anything reads it.
-    OAUTH_PROVIDERS: {},
   }));
 
   mock.module("../../profile-config.js", () => ({
@@ -133,18 +136,18 @@ function seedLocalProviders(): void {
   resetOpSniff();
 }
 
-// ── Override the real CodexOAuth singleton's hasCredentials (robust cross-file) ─
+// ── Override the registry presence fact before the authority captures it ──────
 //
-// The new codex path reads the CodexOAuth SINGLETON's hasCredentials() (not the
-// oauth-registry mock). We override that method in place. Re-applied in
-// `beforeEach` too, in case another file reset/reconstructed the singleton.
+// CodexPoolHalf uses this registry instance, not the CodexOAuth singleton.
+// Re-apply the same method override in beforeEach and restore it in afterAll.
 
-const { CodexOAuth } = await import("../codex-oauth.js");
-const codexSingleton = CodexOAuth.getInstance();
-const realCodexHasCreds = codexSingleton.hasCredentials.bind(codexSingleton);
+const { getAccountRegistry } = await import("../accounts/registry.js");
+const codexRegistry = getAccountRegistry();
+const realCodexHasCreds = codexRegistry.hasConfiguredAccounts;
 
 function installCodexOverride(): void {
-  codexSingleton.hasCredentials = () => state.codexHasCreds;
+  codexRegistry.hasConfiguredAccounts = (provider) =>
+    provider === "openai-codex" && state.codexHasCreds;
 }
 
 installCodexOverride();
@@ -176,7 +179,7 @@ const savedEnv = new Map<string, string | undefined>();
 
 beforeEach(() => {
   // Cross-file isolation guard: re-establish the mocks/override that CAN reliably
-  // re-point (oauth-registry function + the CodexOAuth method we patch in place),
+  // re-point (oauth-registry function + the registry method we patch in place),
   // in case another file's `mock.restore()` ran since the last test. The local
   // path is handled separately via the temp config fixture (see seedLocalProviders).
   installModuleMocks();
@@ -213,8 +216,13 @@ afterEach(() => {
 
 afterAll(() => {
   try {
-    codexSingleton.hasCredentials = realCodexHasCreds;
+    codexRegistry.hasConfiguredAccounts = realCodexHasCreds;
     mock.restore();
+    // mock.restore() does not undo mock.module, and a module mock outlives this file in
+    // the process: put the real exports back so a later file (keychain-source.test.ts reads
+    // getApiKey through local-api-key) sees the real modules.
+    mock.module("../oauth-registry.js", () => ({ ...realOauthRegistry }));
+    mock.module("../../profile-config.js", () => ({ ...realProfileConfig }));
   } finally {
     setConfigFileOverride(null);
     resetOpSniff();
@@ -260,6 +268,19 @@ async function assertEquivalent(name: string, expected: boolean): Promise<void> 
 
 // ── The matrix ────────────────────────────────────────────────────────────────
 
+// Bun's mock.module is process-global and outlives this file: a later file in the same
+// process (billing-probe.test.ts) reads oauth-registry through this mock.
+test("the oauth-registry mock keeps every real export but hasOAuthCredentials", async () => {
+  const registry = await import("../oauth-registry.js");
+  expect(registry.OAUTH_PROVIDERS["openai-codex"]).toBeDefined();
+  expect(
+    registry.oauthCredentialWouldQualify("openai-codex", {
+      access_token: "at",
+      expires_at: Date.now() + 3_600_000,
+    })
+  ).toBe(true);
+});
+
 describe("credential equivalence: openrouter (plain key)", async () => {
   test("no creds → false", async () => assertEquivalent("openrouter", false));
   test("primary env key → true", async () => {
@@ -304,12 +325,9 @@ describe("credential equivalence: openai-codex (OAuth-OR-CODEX-key, OPENAI_API_K
     await assertEquivalent("openai-codex", false);
   });
 
-  // OAuth credentials present (codex path): both sides must see it as authed.
-  // Oracle reads hasOAuthCredentials("openai-codex"); the new authority reads the
-  // CodexOAuth singleton's hasCredentials(). We drive both from the same intent.
+  // Both availability paths read the registry's configured-account presence.
   test("codex oauth credentials present → true", async () => {
-    state.oauthAuthed.add("openai-codex"); // oracle's hasOAuthCredentials branch
-    state.codexHasCreds = true; // new authority's CodexOAuth.hasCredentials path
+    state.codexHasCreds = true;
     await assertEquivalent("openai-codex", true);
   });
 });
@@ -374,9 +392,10 @@ describe("credential equivalence: native-anthropic (dual-env)", async () => {
     process.env.ANTHROPIC_API_KEY = "sk-ant-123";
     await assertEquivalent("native-anthropic", true);
   });
-  test("ANTHROPIC_AUTH_TOKEN → true", async () => {
+  // REGRESSION: an ANTHROPIC_AUTH_TOKEN alone made native-anthropic ready, though it can never sign as x-api-key
+  test("ANTHROPIC_AUTH_TOKEN alone → false", async () => {
     process.env.ANTHROPIC_AUTH_TOKEN = "tok-ant-456";
-    await assertEquivalent("native-anthropic", true);
+    await assertEquivalent("native-anthropic", false);
   });
 });
 

@@ -13,9 +13,7 @@
  */
 
 import { afterAll, describe, expect, test } from "bun:test";
-import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { HookEngine } from "../hooks/engine.js";
 import type { JournalEntry } from "../hooks/journal.js";
@@ -37,20 +35,80 @@ import {
   setupSession,
   startModels,
 } from "../team-orchestrator.js";
+import { runTeardown } from "../test-helpers/teardown.js";
 import type { CaptureResult, SlotState } from "./contract.js";
 import { type PaneSession, type PaneSessionOptions, startPaneSession } from "./pane-session.js";
 import {
   MAGMUX,
   NO_MAGMUX_MESSAGE,
   type PaneTestEnv,
+  REAP_DEADLINE_MS,
   killLeftovers,
   makePaneTestEnv,
   newSessionUuid,
   waitNoOrphans,
 } from "./test-helpers/hermetic-env.js";
+import { readKeylog } from "./test-helpers/keylog.js";
+import { SlotLimiter, outerTimeout } from "./test-helpers/slot-limiter.js";
 import type { PaneSnapshot, SettledTurn } from "./types.js";
 
-const T = 60_000;
+/** A test's own work plus a full REAP_DEADLINE_MS, so a real leak fails with its list. */
+const T = 120_000;
+
+/**
+ * At most this many of the file's concurrent tests run at once, whatever `--max-concurrency`
+ * the runner passes: each test drives one or more real panes, and a pane child redraws its box
+ * on every typed key, so many panes typing at once starve each other of CPU and turns miss
+ * their bounds. The weekly runner passes `--max-concurrency=12`. A body that fails its budget may
+ * spend a pane reap (`REAP_DEADLINE_MS`) on cleanup before its slot is given back.
+ */
+const slots = new SlotLimiter(3, REAP_DEADLINE_MS);
+/** Tests registered so far, and the longest own budget among them: a test queues behind them. */
+let registered = 0;
+let longestBudget = 0;
+
+/**
+ * `test`, run inside a slot (`SlotLimiter.run`). The test's own budget (`timeout`) starts once
+ * it holds a slot; bun's timeout also covers the wait behind every test registered before it
+ * (`outerTimeout`).
+ */
+function slotTest(name: string, fn: () => Promise<void> | void, timeout = T): void {
+  const longestHold = slots.holdMs(Math.max(longestBudget, timeout));
+  const outer = outerTimeout(timeout, registered, slots.slots, longestHold);
+  registered++;
+  longestBudget = Math.max(longestBudget, timeout);
+  test(name, () => slots.run(fn, timeout, Date.now() + outer), outer);
+}
+
+/**
+ * The settle latency (end-of-turn record to `settle()`) a row runs under. The rows below
+ * place a scripted child event (a re-wake, the child's exit) after the start of a hold with a
+ * gate file, so their outcome must not depend on how long the pane takes to settle. The held
+ * row shows that: `corroborationMs` delays every settle by a fixed amount and nothing else,
+ * the hold starts about 2.7 s after the end record, and the row must end as the plain one.
+ *
+ * Measured at `corroborationMs` 200 (every other row of this file): end record to `settle()`
+ * 328 to 701 ms, median 428 ms, over 54 holds of one whole-file run on 18 cores at load
+ * average 3 to 5. It is `corroborationMs` plus the 250 ms ticker plus one gate reading. At
+ * 1600 it measured 1822 to 1939 ms, at 2500 2655 to 2928 ms.
+ */
+interface SettleRow {
+  label: string;
+  timings: NonNullable<PaneSessionOptions["timings"]>;
+}
+const SETTLE_ROWS: SettleRow[] = [
+  { label: "", timings: {} },
+  { label: " [settle held by 2500 ms of corroboration]", timings: { corroborationMs: 2_500 } },
+];
+
+/** `slotTest`, once per settle latency of `SETTLE_ROWS`. */
+function slotTestPerSettle(
+  name: string,
+  fn: (settle: SettleRow) => Promise<void> | void,
+  timeout = T
+): void {
+  for (const row of SETTLE_ROWS) slotTest(`${name}${row.label}`, () => fn(row), timeout);
+}
 
 /* ───────────────────────────── the test double binding ───────────────────────────── */
 
@@ -120,6 +178,7 @@ const HOOK_ADMIT_BOUND_MS = 16_000;
 /* ───────────────────────────── helpers ───────────────────────────── */
 
 interface TurnScript {
+  writes?: Array<{ path: string; content: string }>;
   say?: string;
   partial?: string;
   ask?: string;
@@ -138,30 +197,42 @@ interface TurnScript {
   };
   exitAfter?: number;
   exitDelayMs?: number;
+  exitGateFile?: string;
 }
 
+/**
+ * A file the fake child waits for (`rewake.gateFile`, `exitGateFile`): the test writes it
+ * once it has seen the hold, so the child's event follows the hold's start by order and not
+ * by a delay. It lies in the test's own env directory, which `cleanup()` removes.
+ */
+const gateFile = (t: PaneTestEnv) => join(t.tmp, "fake-gate");
+
 const openEnvs = new Set<PaneTestEnv>();
-afterAll(() => {
-  for (const t of openEnvs) {
-    killLeftovers({ sockRoot: t.sockRoot });
-    t.cleanup();
-  }
+afterAll(async () => {
+  await runTeardown(
+    ...[...openEnvs].flatMap((t) => [
+      () => killLeftovers({ sockRoot: t.sockRoot }),
+      () => t.cleanup(),
+    ])
+  );
 });
 
-function env(script: TurnScript[], extra: Record<string, string> = {}): PaneTestEnv {
+type Script = TurnScript[] | ((t: PaneTestEnv) => TurnScript[]);
+
+function env(script: Script, extra: Record<string, string> = {}): PaneTestEnv {
   const t = makePaneTestEnv({
-    FAKE_SCRIPT: JSON.stringify(script),
     CONTRACT_FAKE_MAX_MS: "60000",
     ...extra,
   });
+  t.env.FAKE_SCRIPT = JSON.stringify(typeof script === "function" ? script(t) : script);
   t.env.FAKE_KEYLOG = join(t.tmp, "keylog.txt");
   openEnvs.add(t);
   return t;
 }
 
+/** Every submitted prompt, a pointer line read as its turn file's content. */
 function keylog(t: PaneTestEnv): string[] {
-  const p = t.env.FAKE_KEYLOG as string;
-  return existsSync(p) ? readFileSync(p, "utf8").split("\n").filter(Boolean) : [];
+  return readKeylog(t.env.FAKE_KEYLOG as string);
 }
 
 /** Occurrences of a whole line in the output. */
@@ -177,7 +248,14 @@ async function until(pred: () => boolean, what: string, ms = 20_000): Promise<vo
   }
 }
 
-const TERMINAL: SlotState[] = ["COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "EMPTY"];
+const TERMINAL: SlotState[] = [
+  "COMPLETED",
+  "FAILED",
+  "CANCELLED",
+  "TIMEOUT",
+  "EMPTY",
+  "SHAPE_MISMATCH",
+];
 
 interface Chan {
   t: PaneTestEnv;
@@ -192,7 +270,7 @@ interface Chan {
 }
 
 async function channel(o: {
-  script: TurnScript[];
+  script: Script;
   /** null = an interactive (promptless) session; the test sends turn 1 */
   prompt?: string | null;
   binding?: SessionHookBinding | SessionManagerOptions["hookBinding"];
@@ -242,7 +320,7 @@ async function channel(o: {
 /** Cancel whatever is live, wait for the reap, and prove nothing is left. */
 async function done(c: Chan): Promise<void> {
   await c.manager.shutdownAll();
-  const left = await waitNoOrphans({ sockRoot: c.t.sockRoot }, 10_000);
+  const left = await waitNoOrphans({ sockRoot: c.t.sockRoot }, REAP_DEADLINE_MS);
   killLeftovers({ sockRoot: c.t.sockRoot });
   openEnvs.delete(c.t);
   c.t.cleanup();
@@ -264,15 +342,6 @@ function magmuxPidOf(c: Chan): number {
   return rec.magmuxPid as number;
 }
 
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /* ───────────────────────────── team ───────────────────────────── */
 
 interface Team {
@@ -284,7 +353,7 @@ interface Team {
 }
 
 async function team(o: {
-  script: TurnScript[];
+  script: Script;
   binding: SessionHookBinding;
   input?: string;
   extra?: TeamRunOptions;
@@ -294,6 +363,7 @@ async function team(o: {
   const path = join(t.tmp, "team");
   setupSession(path, ["fake-scripted"], o.input ?? "Reply with the first answer.");
   const handle = await startModels(path, {
+    cwd: t.cwd,
     parentEnv: t.env,
     spawnPlanner: async () => ({ pinned: new Map<string, string>() }),
     paneTimings: { replStableMs: 200, corroborationMs: 200, ...o.timings },
@@ -317,7 +387,7 @@ async function team(o: {
 async function teamDone(x: Team): Promise<void> {
   await cancelTeamRun(x.handle.sessionPath, undefined, x.handle.runId).catch(() => undefined);
   await x.handle.done;
-  const left = await waitNoOrphans({ sockRoot: x.t.sockRoot }, 10_000);
+  const left = await waitNoOrphans({ sockRoot: x.t.sockRoot }, REAP_DEADLINE_MS);
   killLeftovers({ sockRoot: x.t.sockRoot });
   openEnvs.delete(x.t);
   x.t.cleanup();
@@ -328,7 +398,7 @@ async function teamDone(x: Team): Promise<void> {
 
 describe.skipIf(!MAGMUX)(`the settle hold (§11.5) ${MAGMUX ? "" : NO_MAGMUX_MESSAGE}`, () => {
   describe.concurrent("the latch and the terminal paths of a hold (channel, one-shot)", () => {
-    test(
+    slotTest(
       "H-1 latch: settle() once over ≥ 4 ticks; A1 already in get_output; RUNNING, activity hook, phase SETTLING",
       async () => {
         const ctl = controlled();
@@ -360,13 +430,16 @@ describe.skipIf(!MAGMUX)(`the settle hold (§11.5) ${MAGMUX ? "" : NO_MAGMUX_MES
       T
     );
 
-    test(
+    slotTest(
       "H-2 timeout during the hold: TIMEOUT, A1 once; a late injection changes nothing",
       async () => {
         const ctl = controlled();
         const c = await channel({
           script: [{ say: "ANS-ONE" }, { say: "ANS-NEVER" }],
           binding: ctl.binding,
+          // The hold must start inside these 5 s. Measured: `settle()` is called 2492 ms
+          // before the timeout (18 cores, load average 5), so a boot plus settle 2.5 s
+          // slower than that ends the session before the hold and fails "settle()".
           timeoutSeconds: 5,
         });
         try {
@@ -387,7 +460,7 @@ describe.skipIf(!MAGMUX)(`the settle hold (§11.5) ${MAGMUX ? "" : NO_MAGMUX_MES
       T
     );
 
-    test(
+    slotTest(
       "H-3 cancel during the hold: CANCELLED, A1 once; a late resolution is ignored",
       async () => {
         const ctl = controlled();
@@ -408,16 +481,18 @@ describe.skipIf(!MAGMUX)(`the settle hold (§11.5) ${MAGMUX ? "" : NO_MAGMUX_MES
       T
     );
 
-    test(
+    slotTestPerSettle(
       "H-4 the child exits 0 during the hold (one-shot): COMPLETED on A1 with the exit note, never child_exited",
-      async () => {
+      async (settle) => {
         const ctl = controlled();
         const c = await channel({
-          script: [{ say: "ANS-ONE", exitAfter: 0, exitDelayMs: 2_000 }],
+          script: (t) => [{ say: "ANS-ONE", exitAfter: 0, exitGateFile: gateFile(t) }],
           binding: ctl.binding,
+          timings: settle.timings,
         });
         try {
           await until(() => ctl.calls.length === 1, "settle()");
+          writeFileSync(gateFile(c.t), "");
           const end = await c.terminal();
           expect(end.state).toBe("COMPLETED");
           expect(end.reason).toBeNull();
@@ -432,7 +507,7 @@ describe.skipIf(!MAGMUX)(`the settle hold (§11.5) ${MAGMUX ? "" : NO_MAGMUX_MES
       T
     );
 
-    test(
+    slotTest(
       "H-6 a fatal magmux stderr line during the hold: FAILED pane_lost; A1 once (published at record)",
       async () => {
         const ctl = controlled();
@@ -470,20 +545,26 @@ wait $child
           expect(end.detail ?? "").toContain("magmux: socket lost");
           expect(lineCount(c.output(), "ANS-ONE")).toBe(1);
         } finally {
-          await done(c);
-          probe.cleanup();
+          await runTeardown(
+            () => done(c),
+            () => probe.cleanup()
+          );
         }
       },
       T
     );
 
-    test(
+    slotTest(
       "H-7 timeout while a chain turn runs: TIMEOUT; get_output holds A1 then A2-part, each once",
       async () => {
         const ctl = controlled();
         const c = await channel({
           script: [{ say: "ANS-ONE" }, { partial: "ANS-TWO-PART" }],
           binding: ctl.binding,
+          // The chain turn must be running inside these 6 s. Measured over 5 runs: the
+          // injected prompt is typed 3347 to 3591 ms before the timeout and the partial
+          // answer is in the transcript 3245 to 3488 ms before it (18 cores, load average 4
+          // to 5).
           timeoutSeconds: 6,
         });
         try {
@@ -503,13 +584,17 @@ wait $child
       T
     );
 
-    test(
+    slotTest(
       "H-8 timeout in the second hold: TIMEOUT; A1 and A2 each once, in order",
       async () => {
         const ctl = controlled();
         const c = await channel({
           script: [{ say: "ANS-ONE" }, { say: "ANS-TWO" }],
           binding: ctl.binding,
+          // Both holds must start inside these 6 s. Measured: the second `settle()` is
+          // called 2713 ms before the timeout (18 cores, load average 5). Two settles share
+          // that margin: at a settle latency of 1.9 s (`corroborationMs` 1600) 261 ms of it
+          // were left, at 2.7 s (2500) the timeout came first and "settle() 2" failed.
           timeoutSeconds: 6,
         });
         try {
@@ -532,7 +617,49 @@ wait $child
   });
 
   describe.concurrent("team slots: chains, verdicts, terminal paths", () => {
-    test(
+    // REGRESSION: MTL-229 team slot with a file deliverable reported EMPTY shape_mismatch — Fixed in /dev:fix session dev-fix-20261024-232556-1434416719
+    slotTest(
+      "MTL-229 team uses the head's written answer after a narration-only hook turn",
+      async () => {
+        const ctl = controlled();
+        const content = "## Black-box test contracts\n答え 🍐 — chain deliverable.\n";
+        let path = "";
+        const x = await team({
+          script: (t) => {
+            path = join(t.cwd, "file-answer.md");
+            return [
+              { writes: [{ path, content }], say: "I wrote the deliverable." },
+              { say: "The requested work is complete." },
+            ];
+          },
+          binding: ctl.binding,
+          input: "Read the task and write the deliverable.\nPreserve its bytes.",
+          extra: { requirePattern: "[Bb]lack-box" },
+        });
+        const rootAnswer = join(import.meta.dir, "../../../..", "file-answer.md");
+        try {
+          expect(existsSync(rootAnswer)).toBe(false);
+          await until(() => ctl.calls.length === 1, "head settle()");
+          ctl.calls[0]?.resolve(inject("Confirm the work is complete."));
+          await until(() => ctl.calls.length === 2, "hook turn settle()");
+          ctl.calls[1]?.resolve(nothing);
+          const status = await x.handle.done;
+          const row = status.models[x.slot];
+          expect(row?.state).toBe("COMPLETED");
+          expect(row?.answerSource).toBe(`file:${path}`);
+          expect(row?.anomalies).toContain(`answer was written to ${path}, not to the reply`);
+          expect(readFileSync(path, "utf8")).toBe(content);
+          expect(x.response()).toBe(content);
+          expect(row?.outputSize).toBe(Buffer.byteLength(content));
+        } finally {
+          await teamDone(x);
+          expect(existsSync(rootAnswer)).toBe(false);
+        }
+      },
+      T
+    );
+
+    slotTest(
       "H-9 team cancelled while chain turn 3 runs: response is A1\\n\\nA2\\n\\nA3-part, outputSize its byte length",
       async () => {
         const ctl = controlled();
@@ -566,7 +693,7 @@ wait $child
       T
     );
 
-    test(
+    slotTest(
       "H-10 team cancelled in the second hold: response is A1\\n\\nA2",
       async () => {
         const ctl = controlled();
@@ -592,9 +719,9 @@ wait $child
 
     for (const [pattern, state] of [
       ["^VOTE", "COMPLETED"],
-      ["^NOPE", "EMPTY"],
+      ["^NOPE", "SHAPE_MISMATCH"],
     ] as const) {
-      test(
+      slotTest(
         `H-11 require_pattern ${pattern} on a chain: one verdict, response A1\\n\\nA2, ${state}`,
         async () => {
           const ctl = controlled();
@@ -611,7 +738,7 @@ wait $child
             const status = await x.handle.done;
             expect(x.response()).toBe("thinking about it\n\nVOTE: yes");
             expect(status.models[x.slot]?.state).toBe(state);
-            if (state === "EMPTY")
+            if (state === "SHAPE_MISMATCH")
               expect(status.models[x.slot]?.error?.reason).toBe("shape_mismatch");
           } finally {
             await teamDone(x);
@@ -621,7 +748,7 @@ wait $child
       );
     }
 
-    test(
+    slotTest(
       "H-12 team blocked mid-chain: FAILED blocked; response is A1\\n\\nB2",
       async () => {
         const ctl = controlled();
@@ -643,7 +770,7 @@ wait $child
       T
     );
 
-    test(
+    slotTest(
       "H-14 team: an injected turn never accepted → slot COMPLETED, response A1, nothing left RUNNING",
       async () => {
         const ctl = controlled();
@@ -651,7 +778,10 @@ wait $child
           script: [{ say: "ANS-ONE" }, { noWitness: true }],
           binding: ctl.binding,
           // room for one gated send; magmux answers `unconfirmed`, the bound drops the item
-          timings: { admitTimeoutMs: HOOK_ADMIT_BOUND_MS },
+          timings: {
+            admitTimeoutMs: HOOK_ADMIT_BOUND_MS,
+            unprovenRecordWaitMs: HOOK_ADMIT_BOUND_MS,
+          },
         });
         try {
           await until(() => ctl.calls.length === 1, "settle() 1");
@@ -670,7 +800,7 @@ wait $child
       T
     );
 
-    test(
+    slotTest(
       "H-32 team variant: the child exits 0 during an injected admission → slot COMPLETED, response A1",
       async () => {
         const ctl = controlled();
@@ -693,7 +823,7 @@ wait $child
   });
 
   describe.concurrent("injected turns never accepted, and caller input during a hold", () => {
-    test(
+    slotTest(
       "H-13 one-shot: no witness → hook_injection_dropped:send_not_accepted, COMPLETED on A1, never AWAITING_INPUT",
       async () => {
         const ctl = controlled();
@@ -701,7 +831,10 @@ wait $child
           script: [{ say: "ANS-ONE" }, { noWitness: true }],
           binding: ctl.binding,
           // room for one gated send; magmux answers `unconfirmed`, the bound drops the item
-          timings: { admitTimeoutMs: HOOK_ADMIT_BOUND_MS },
+          timings: {
+            admitTimeoutMs: HOOK_ADMIT_BOUND_MS,
+            unprovenRecordWaitMs: HOOK_ADMIT_BOUND_MS,
+          },
         });
         try {
           await until(() => ctl.calls.length === 1, "settle()");
@@ -721,7 +854,7 @@ wait $child
       T
     );
 
-    test(
+    slotTest(
       "H-15 interactive: no witness → AWAITING_INPUT (today's admit_abandoned), the anomaly, A1 once",
       async () => {
         const ctl = controlled();
@@ -730,13 +863,19 @@ wait $child
           binding: ctl.binding,
           prompt: null,
           // room for one gated send; magmux answers `unconfirmed`, the bound drops the item
-          timings: { admitTimeoutMs: HOOK_ADMIT_BOUND_MS },
+          timings: {
+            admitTimeoutMs: HOOK_ADMIT_BOUND_MS,
+            unprovenRecordWaitMs: HOOK_ADMIT_BOUND_MS,
+          },
         });
         try {
           await until(() => c.info().state === "AWAITING_INPUT", "boot");
           c.manager.sendInput(c.id, "Reply with the first answer.");
           await until(() => ctl.calls.length === 1, "settle()");
           ctl.calls[0]?.resolve(inject("HOOK-PING"));
+          // Measured: the anomaly 16181 ms after the resolve, which is HOOK_ADMIT_BOUND_MS
+          // (16000) plus 181 ms; 3819 ms of this wait's 20000 were left (18 cores, load
+          // average 5).
           await until(
             () => c.anomalies().includes("hook_injection_dropped:send_not_accepted"),
             "the anomaly"
@@ -751,7 +890,7 @@ wait $child
       T
     );
 
-    test(
+    slotTest(
       "H-16 send_input during a hold: the hold ends in that step (caller), CALLER runs, a late HOOK never",
       async () => {
         const ctl = controlled();
@@ -785,7 +924,7 @@ wait $child
       T
     );
 
-    test(
+    slotTest(
       "H-17 a hold that never resolves (bound 30 s) does not delay the caller: CALLER admitted at once, no watchdog",
       async () => {
         const ctl = controlled({ bound: 30_000 });
@@ -812,8 +951,8 @@ wait $child
   describe.concurrent("the chain head's prompt-read result", () => {
     const filePrompt = "Line one of the task.\nLine two of the task.";
 
-    test(
-      "H-18 head delivered as a file and not read: FAILED prompt_not_read; get_output holds A1 and A2",
+    slotTest(
+      "H-18 head delivered as a file and not read: FAILED prompt_not_read; get_output holds A2, never the unread head's A1",
       async () => {
         const ctl = controlled();
         const c = await channel({
@@ -829,7 +968,7 @@ wait $child
           const end = await c.terminal();
           expect(end.state).toBe("FAILED");
           expect(end.reason).toBe("prompt_not_read");
-          expect(lineCount(c.output(), "ANS-ONE")).toBe(1);
+          expect(lineCount(c.output(), "ANS-ONE")).toBe(0);
           expect(lineCount(c.output(), "ANS-TWO")).toBe(1);
         } finally {
           await done(c);
@@ -838,7 +977,7 @@ wait $child
       T
     );
 
-    test(
+    slotTest(
       "H-19 head read in full: COMPLETED",
       async () => {
         const ctl = controlled();
@@ -865,7 +1004,7 @@ wait $child
       T
     );
 
-    test(
+    slotTest(
       "H-20 a hook turn delivered as a file and not read: COMPLETED; anomaly hook_injection_not_read",
       async () => {
         const ctl = controlled();
@@ -891,7 +1030,7 @@ wait $child
   });
 
   describe.concurrent("sessionStart and the hold bound (real binding)", () => {
-    test(
+    slotTest(
       "H-21 a sessionStart injection still running at the first settle holds it: turn 2 runs LATE; one verdict",
       async () => {
         const { engine } = engineOf({
@@ -913,7 +1052,7 @@ wait $child
       T
     );
 
-    test(
+    slotTest(
       "H-21 control: the hook returns after its timeout → COMPLETED after turn 1, journal timeout, no turn 2",
       async () => {
         const { engine, journal } = engineOf({
@@ -941,7 +1080,7 @@ wait $child
       [2_500, true],
       [4_500, false],
     ] as const) {
-      test(
+      slotTest(
         `H-21b sessionStart (timeout 4 s) returns at ${delay} ms, inbox bound 200 ms: no watchdog; ${late ? "turn 2 runs LATE" : "COMPLETED after turn 1"}`,
         async () => {
           const { engine, journal } = engineOf({
@@ -979,7 +1118,7 @@ wait $child
       );
     }
 
-    test(
+    slotTest(
       "a sessionStart injection that returns before turn 1 settles is delivered after turn 1 (callerSeq survives)",
       async () => {
         const { engine } = engineOf({
@@ -1003,7 +1142,7 @@ wait $child
       T
     );
 
-    test(
+    slotTest(
       "cap: an idle hook that always injects gets 3 hook-caused turns, then dropped capped; one verdict",
       async () => {
         let n = 0;
@@ -1039,7 +1178,7 @@ wait $child
       T
     );
 
-    test(
+    slotTest(
       "a hook item queued during a QUESTION waits, and no Esc is ever sent for it",
       async () => {
         const { engine } = engineOf({
@@ -1067,7 +1206,7 @@ wait $child
   });
 
   describe.concurrent("errors, the watchdog, re-wake", () => {
-    test(
+    slotTest(
       "H-22 settle() rejects: concluded with no injection; hook_hold_error; COMPLETED; A1 once",
       async () => {
         const ctl = controlled();
@@ -1086,7 +1225,7 @@ wait $child
       T
     );
 
-    test(
+    slotTest(
       "H-23 settle() hangs, bound 300 ms: concluded at ~300 ms; hook_hold_watchdog; a later resolve changes nothing",
       async () => {
         const ctl = controlled({ bound: 300 });
@@ -1116,11 +1255,12 @@ wait $child
       T
     );
 
-    test(
+    slotTestPerSettle(
       "H-24 re-wake during a hold (real binding): S dropped, the drained proxy P is delivered next; A1 and A1b once",
-      async () => {
+      async (settle) => {
         let idleCalls = 0;
         let firstSignal: AbortSignal | null = null;
+        let gate = "";
         const { engine } = engineOf({
           id: "idle",
           on: {
@@ -1128,6 +1268,12 @@ wait $child
               idleCalls++;
               if (idleCalls === 1) {
                 firstSignal = ctx.signal;
+                // The hold has started: only now may the child write its re-wake. What is
+                // left to time is this hook's own timeout (5000 ms, the sessionIdle default)
+                // against the re-wake reaching the pane. Measured from this call to the
+                // "rewake" abort: 573 ms, and 361 ms in the held row, so 4427 ms to spare
+                // (18 cores, load average 4.5).
+                writeFileSync(gate, "");
                 return new Promise((r) =>
                   ctx.signal.addEventListener("abort", () =>
                     r([{ type: "injectUserTurn", text: "S" }])
@@ -1139,12 +1285,16 @@ wait $child
           },
         });
         const c = await channel({
-          script: [
-            { say: "ANS-ONE", rewake: { delayMs: 1_500, say: "ANS-ONE-B" } },
-            { say: "ANS-P" },
-          ],
+          script: (t) => {
+            gate = gateFile(t);
+            return [
+              { say: "ANS-ONE", rewake: { gateFile: gate, delayMs: 100, say: "ANS-ONE-B" } },
+              { say: "ANS-P" },
+            ];
+          },
           engine,
           prompt: null,
+          timings: settle.timings,
         });
         try {
           await until(() => c.info().state === "AWAITING_INPUT", "boot");
@@ -1185,19 +1335,21 @@ wait $child
 
   describe.concurrent("the exit paths of a hold (M-1)", () => {
     for (const code of [0, 1]) {
-      test(
+      slotTestPerSettle(
         `H-5 interactive, the child exits ${code} during the hold: ${code === 0 ? "COMPLETED through exit_clean" : "FAILED child_exited"}; A1 once`,
-        async () => {
+        async (settle) => {
           const ctl = controlled();
           const c = await channel({
-            script: [{ say: "ANS-ONE", exitAfter: code, exitDelayMs: 2_000 }],
+            script: (t) => [{ say: "ANS-ONE", exitAfter: code, exitGateFile: gateFile(t) }],
             binding: ctl.binding,
             prompt: null,
+            timings: settle.timings,
           });
           try {
             await until(() => c.info().state === "AWAITING_INPUT", "boot");
             c.manager.sendInput(c.id, "Reply with the first answer.");
             await until(() => ctl.calls.length === 1, "settle()");
+            writeFileSync(gateFile(c.t), "");
             const end = await c.terminal();
             if (code === 0) {
               expect(end.state).toBe("COMPLETED");
@@ -1214,7 +1366,7 @@ wait $child
       );
     }
 
-    test(
+    slotTest(
       "H-29 magmux killed during the hold (one-shot): COMPLETED on A1, detail 'magmux exited', signal reason exit",
       async () => {
         const ctl = controlled();
@@ -1234,7 +1386,7 @@ wait $child
       T
     );
 
-    test(
+    slotTest(
       "H-30 magmux killed during the hold (interactive): FAILED pane_lost with today's 'magmux exited' detail; A1 once",
       async () => {
         const ctl = controlled();
@@ -1260,20 +1412,28 @@ wait $child
       T
     );
 
-    test(
+    slotTestPerSettle(
       "H-31 the hold ends inside the exit-capture window: dropped pane_exited, nothing typed, COMPLETED with the exit note",
-      async () => {
+      async (settle) => {
         const ctl = controlled();
         const c = await channel({
-          script: [{ say: "ANS-ONE", exitAfter: 0, exitDelayMs: 2_000 }],
+          script: (t) => [{ say: "ANS-ONE", exitAfter: 0, exitGateFile: gateFile(t) }],
           binding: ctl.binding,
-          timings: { exitCaptureDelayMs: 500 },
+          timings: { exitCaptureDelayMs: 500, ...settle.timings },
         });
         try {
           await until(() => ctl.calls.length === 1, "settle()");
-          const pid = c.info().panePid as number;
-          await until(() => !pidAlive(pid), "the child's exit", 10_000);
-          await Bun.sleep(100);
+          writeFileSync(gateFile(c.t), "");
+          // The resolve must land inside the exit-capture window (`exitCaptureDelayMs` 500).
+          // The window opens in the step that takes the pane's exit report, and that step
+          // stores the exit code, so a session row with an exit code is the window's start
+          // and the resolve follows it by order.
+          // Measured over 5 runs of each row (18 cores, load average 4 to 5): the resolve
+          // lands 0 to 72 ms after the exit code shows and 363 to 500 ms, median 485, before
+          // the window's end, the hold's "exit" abort. A resolve after that abort is not
+          // dropped as `pane_exited`: with 600 ms slept before it, both rows fail on the
+          // anomaly.
+          await until(() => c.info().exitCode !== null, "the pane's exit report", 10_000);
           ctl.calls[0]?.resolve(inject("HOOK-X"));
           const end = await c.terminal();
           expect(end.state).toBe("COMPLETED");
@@ -1288,7 +1448,7 @@ wait $child
       T
     );
 
-    test(
+    slotTest(
       "H-32 one-shot: the child exits 0 during an injected admission → send_not_accepted; COMPLETED on A1 with the exit note",
       async () => {
         const ctl = controlled();
@@ -1312,7 +1472,7 @@ wait $child
     );
 
     for (const code of [0, 1]) {
-      test(
+      slotTest(
         `H-33 interactive: the child exits ${code} during an injected admission → the anomaly; ${code === 0 ? "COMPLETED (exit_clean)" : "FAILED child_exited"}`,
         async () => {
           const ctl = controlled();
@@ -1342,7 +1502,7 @@ wait $child
       );
     }
 
-    test(
+    slotTest(
       "H-34 interactive: an unread hook-turn file is hook_injection_not_read, never prompt_not_read",
       async () => {
         const ctl = controlled();
@@ -1375,7 +1535,7 @@ wait $child
       T
     );
 
-    test(
+    slotTest(
       "H-34 control: a caller send_input delivered as a file and not read → prompt_not_read as today",
       async () => {
         const c = await channel({
@@ -1422,7 +1582,7 @@ wait $child
       }
 
       async function direct(o: {
-        script: TurnScript[];
+        script: Script;
         hooks?: SessionHookBinding;
         exitCaptureDelayMs?: number;
       }): Promise<Direct> {
@@ -1465,7 +1625,10 @@ wait $child
       async function directDone(d: Direct): Promise<PaneSnapshot> {
         d.s.cancel();
         await d.s.reaped();
-        const left = await waitNoOrphans({ sockRoot: d.t.sockRoot, ids: [d.uuid] });
+        const left = await waitNoOrphans(
+          { sockRoot: d.t.sockRoot, ids: [d.uuid] },
+          REAP_DEADLINE_MS
+        );
         killLeftovers({ sockRoot: d.t.sockRoot, ids: [d.uuid] });
         openEnvs.delete(d.t);
         d.t.cleanup();
@@ -1473,7 +1636,103 @@ wait $child
         return d.s.snapshot();
       }
 
-      test(
+      // REGRESSION: MTL-229 team slot with a file deliverable reported EMPTY shape_mismatch — Fixed in /dev:fix session dev-fix-20261024-232556-1434416719
+      slotTest(
+        "MTL-229 settled chain retains the head's Write after a narration-only hook turn",
+        async () => {
+          const ctl = controlled();
+          const content = "## Black-box test contracts\nThe head wrote this answer.\n";
+          let path = "";
+          const d = await direct({
+            script: (t) => {
+              path = join(t.cwd, "file-answer.md");
+              return [
+                { writes: [{ path, content }], say: "I wrote the deliverable." },
+                { say: "The requested work is complete." },
+              ];
+            },
+            hooks: ctl.binding,
+          });
+          const rootAnswer = join(import.meta.dir, "../../../..", "file-answer.md");
+          try {
+            expect(existsSync(rootAnswer)).toBe(false);
+            await until(() => ctl.calls.length === 1, "head settle()");
+            expect(d.recorded[0]?.writtenFiles).toEqual([path]);
+            ctl.calls[0]?.resolve(inject("Confirm the work is complete."));
+            await until(() => ctl.calls.length === 2, "hook turn settle()");
+            ctl.calls[1]?.resolve(nothing);
+            await d.s.terminal;
+            expect(d.decided).toHaveLength(1);
+            expect(d.decided[0]?.hookCaused).toBe(true);
+            expect(d.decided[0]?.hookTurns).toBe(1);
+            expect(d.decided[0]?.answer).toBe("The requested work is complete.");
+            expect(d.decided[0]?.writtenFiles).toEqual([path]);
+            expect(readFileSync(path, "utf8")).toBe(content);
+          } finally {
+            await directDone(d);
+            expect(existsSync(rootAnswer)).toBe(false);
+          }
+        },
+        T
+      );
+
+      // REGRESSION: MTL-229 team slot with a file deliverable reported EMPTY shape_mismatch — Fixed in /dev:fix session dev-fix-20261024-232556-1434416719
+      slotTest(
+        "MTL-229 settled chain de-duplicates Writes in head-first first-write order",
+        async () => {
+          const ctl = controlled();
+          let head = "";
+          let shared = "";
+          let tail = "";
+          const d = await direct({
+            script: (t) => {
+              head = join(t.cwd, "z-head.md");
+              shared = join(t.cwd, "a-shared.md");
+              tail = join(t.cwd, "b-tail.md");
+              return [
+                {
+                  writes: [
+                    { path: head, content: "Head only" },
+                    { path: shared, content: "Head version" },
+                  ],
+                  say: "I wrote the files.",
+                },
+                {
+                  writes: [
+                    { path: shared, content: "Hook version" },
+                    { path: tail, content: "Hook only" },
+                  ],
+                  say: "I updated the files.",
+                },
+              ];
+            },
+            hooks: ctl.binding,
+          });
+          const rootPaths = ["z-head.md", "a-shared.md", "b-tail.md"].map((name) =>
+            join(import.meta.dir, "../../../..", name)
+          );
+          try {
+            expect(rootPaths.some(existsSync)).toBe(false);
+            await until(() => ctl.calls.length === 1, "head settle()");
+            expect(d.recorded[0]?.writtenFiles).toEqual([head, shared]);
+            ctl.calls[0]?.resolve(inject("Update the shared file and write the last file."));
+            await until(() => ctl.calls.length === 2, "hook turn settle()");
+            ctl.calls[1]?.resolve(nothing);
+            await d.s.terminal;
+            expect(d.decided).toHaveLength(1);
+            expect(d.decided[0]?.writtenFiles).toEqual([head, shared, tail]);
+            expect(readFileSync(head, "utf8")).toBe("Head only");
+            expect(readFileSync(shared, "utf8")).toBe("Hook version");
+            expect(readFileSync(tail, "utf8")).toBe("Hook only");
+          } finally {
+            await directDone(d);
+            expect(rootPaths.some(existsSync)).toBe(false);
+          }
+        },
+        T
+      );
+
+      slotTest(
         "H-25 snapshot during a hold: state RUNNING, activity hook, phase SETTLING, turnEndRecordMissing false",
         async () => {
           const ctl = controlled();
@@ -1497,7 +1756,7 @@ wait $child
         T
       );
 
-      test(
+      slotTest(
         "H-26 hasIdleWork false: SETTLING never entered, settle() never called, the verdict in the settling step",
         async () => {
           const ctl = controlled({ idle: false });
@@ -1521,7 +1780,7 @@ wait $child
         T
       );
 
-      test(
+      slotTest(
         "H-27 end record and exit in the same tick: no hold, settle() never called, COMPLETED with the exit note",
         async () => {
           const ctl = controlled();
@@ -1542,7 +1801,7 @@ wait $child
         T
       );
 
-      test(
+      slotTest(
         "H-27b the end record settles inside the exit-capture window: the exit note keeps its code",
         async () => {
           // The interleaving H-27 hits under load, made deterministic: the exit event is
@@ -1576,7 +1835,7 @@ wait $child
         T
       );
 
-      test(
+      slotTest(
         "H-28 binding absent: today's events — no record callback, no SETTLING, chain fields at their no-hook values",
         async () => {
           const d = await direct({ script: [{ say: "ANS-ONE" }] });
@@ -1606,19 +1865,21 @@ wait $child
   describe.concurrent("the hold's result is applied only on current evidence", () => {
     const screenShows = (c: Chan, text: string) =>
       (c.manager.captureSession(c.id) as CaptureResult).lines.some((l) => l.includes(text));
-    /** The fake starts its re-wake when this file exists: after the test saw the hold. */
-    const gateFile = () => join(tmpdir(), `claudish-rewake-gate-${randomUUID()}`);
 
-    test(
+    slotTest(
       "a re-wake whose working row shows before its records: the injection is never typed; its result is abandoned rewake",
       async () => {
         const ctl = controlled();
-        const gate = gateFile();
         const c = await channel({
-          script: [
+          script: (t) => [
             {
               say: "ANS-ONE",
-              rewake: { gateFile: gate, delayMs: 100, workingMs: 2_500, say: "ANS-ONE-B" },
+              rewake: {
+                gateFile: gateFile(t),
+                delayMs: 100,
+                workingMs: 2_500,
+                say: "ANS-ONE-B",
+              },
             },
             { say: "ANS-NEVER" },
           ],
@@ -1626,7 +1887,7 @@ wait $child
         });
         try {
           await until(() => ctl.calls.length === 1, "the hold");
-          writeFileSync(gate, "");
+          writeFileSync(gateFile(c.t), "");
           // The screen shows the re-woken turn working; the transcript has nothing of it yet.
           await until(() => screenShows(c, "Simmering"), "the re-wake's working row");
           ctl.calls[0]?.resolve(inject("HOOK-LATE"));
@@ -1645,23 +1906,26 @@ wait $child
           expect(lineCount(out, "ANS-ONE")).toBe(1);
           expect(lineCount(out, "ANS-ONE-B")).toBe(1);
         } finally {
-          rmSync(gate, { force: true });
           await done(c);
         }
       },
       T
     );
 
-    test(
+    slotTest(
       "a re-wake already in the transcript, with no frame since: the result arrives, the injection is never typed",
       async () => {
         const ctl = controlled();
-        const gate = gateFile();
         const c = await channel({
-          script: [
+          script: (t) => [
             {
               say: "ANS-ONE",
-              rewake: { gateFile: gate, delayMs: 100, quietMs: 3_000, say: "ANS-ONE-B" },
+              rewake: {
+                gateFile: gateFile(t),
+                delayMs: 100,
+                quietMs: 3_000,
+                say: "ANS-ONE-B",
+              },
             },
             { say: "ANS-NEVER" },
           ],
@@ -1669,7 +1933,7 @@ wait $child
         });
         try {
           await until(() => ctl.calls.length === 1, "the hold");
-          writeFileSync(gate, "");
+          writeFileSync(gateFile(c.t), "");
           const transcript = c.t.transcriptPathFor(c.info().claudeSessionId as string);
           // Resolve the instant the re-wake's records are on disk: the pane's last poll
           // (frame-debounced, or the 1 s backstop) is older than them.
@@ -1692,24 +1956,22 @@ wait $child
           expect((await c.terminal()).state).toBe("COMPLETED");
           expect(lineCount(c.output(), "ANS-ONE-B")).toBe(1);
         } finally {
-          rmSync(gate, { force: true });
           await done(c);
         }
       },
       T
     );
 
-    test(
+    slotTest(
       "a result that waited for a working row: a re-wake written as the row clears ends the hold; the injection is never typed",
       async () => {
         const ctl = controlled();
-        const gate = gateFile();
         const c = await channel({
-          script: [
+          script: (t) => [
             {
               say: "ANS-ONE",
               rewake: {
-                gateFile: gate,
+                gateFile: gateFile(t),
                 delayMs: 100,
                 workingMs: 1_500,
                 clearWithRecords: true,
@@ -1726,7 +1988,7 @@ wait $child
         });
         try {
           await until(() => ctl.calls.length === 1, "the hold");
-          writeFileSync(gate, "");
+          writeFileSync(gateFile(c.t), "");
           // The result arrives while the screen shows work, so it waits for the screen.
           await until(() => screenShows(c, "Simmering"), "the working row");
           ctl.calls[0]?.resolve(inject("HOOK-LATE"));
@@ -1742,7 +2004,6 @@ wait $child
           expect((await c.terminal()).state).toBe("COMPLETED");
           expect(lineCount(c.output(), "ANS-ONE-B")).toBe(1);
         } finally {
-          rmSync(gate, { force: true });
           await done(c);
         }
       },
@@ -1751,7 +2012,7 @@ wait $child
   });
 
   describe.concurrent("hook text never reaches the command path", () => {
-    test(
+    slotTest(
       "an injection that starts with a slash is dropped delivery_unavailable and never typed",
       async () => {
         const ctl = controlled();
@@ -1782,7 +2043,7 @@ wait $child
   });
 
   describe.concurrent("an interactive turn a hook follows gets its own verdict", () => {
-    test(
+    slotTest(
       "turn 1 ends in an API error: FAILED api_error before any injection; the injection is dropped session_ended",
       async () => {
         const ctl = controlled();
@@ -1812,7 +2073,7 @@ wait $child
       T
     );
 
-    test(
+    slotTest(
       "turn 1's task file was not read: prompt_not_read is recorded, then the injection is the next turn",
       async () => {
         const ctl = controlled();

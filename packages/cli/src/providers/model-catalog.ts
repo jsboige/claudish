@@ -19,7 +19,7 @@ import {
   getModelsByProvider,
   searchModels as searchModelsFromFirebase,
 } from "../model-loader.js";
-import { type SlimModelEntry, readAllModelsCache, reasoningStatusOf } from "./all-models-cache.js";
+import { type SlimModelEntry, readDiskCatalog, reasoningStatusOf } from "./all-models-cache.js";
 import { FIREBASE_CACHE_TTL_MS } from "./cache-ttl.js";
 
 // ─── Public types ────────────────────────────────────────────────────────────
@@ -117,10 +117,9 @@ export interface CatalogClient {
  * full ModelDoc shape.
  *
  * Note: a slug can be BOTH an owner and a name bound to a route. "anthropic"
- * owns Claude models AND names Anthropic's native API route
- * (`anthropic/direct-api`, a lookup-only binding in `catalog-route-bindings.ts`:
- * no claudish provider calls it). The owner path wins because it returns more
- * complete data.
+ * owns Claude models AND is the claudish provider of Anthropic's native API route
+ * (`anthropic/direct-api`, the Claude API). The owner path wins because it returns
+ * more complete data.
  */
 const OWNER_PROVIDER_SLUGS = new Set<string>([
   "anthropic",
@@ -235,7 +234,7 @@ function modelDocToCatalogModel(doc: ModelDoc): CatalogModel {
 function filterToServedByProvider(
   models: CatalogModel[],
   slug: string,
-  reader: () => ReturnType<typeof readAllModelsCache>
+  reader: () => ReturnType<typeof readDiskCatalog>
 ): CatalogModel[] {
   const { entries } = readSlimCacheWithFreshness(reader);
   if (entries.length === 0) return models; // cold start — don't blank the picker
@@ -251,7 +250,11 @@ function filterToServedByProvider(
   const kept: CatalogModel[] = [];
   for (const model of models) {
     const slim = byId.get(model.modelId.toLowerCase());
-    const served = slim?.aggregators?.some((agg) => catalogRouteMatchesProvider(agg.route, slug));
+    // A connection is a MAPPED aggregator entry; a route on any other status is
+    // not a way to call the model.
+    const served = slim?.aggregators?.some(
+      (agg) => agg.routeStatus === "mapped" && catalogRouteMatchesProvider(agg.route, slug)
+    );
     if (served) {
       kept.push({ ...model, aggregators: slim?.aggregators ?? model.aggregators });
     }
@@ -304,7 +307,7 @@ export function slimEntryToCatalogModel(entry: SlimModelEntry): CatalogModel {
  * Firebase-derived data — OK to cache locally per the catalog policy.
  * TTL shared with all other Firebase caches via FIREBASE_CACHE_TTL_HOURS.
  */
-function readSlimCacheWithFreshness(reader: () => ReturnType<typeof readAllModelsCache>): {
+function readSlimCacheWithFreshness(reader: () => ReturnType<typeof readDiskCatalog>): {
   entries: SlimModelEntry[];
   stale: boolean;
 } {
@@ -329,7 +332,7 @@ export interface CatalogClientDeps {
   getModelByIdFromFirebase?: typeof getModelByIdFromFirebase;
   searchModels?: typeof searchModelsFromFirebase;
   /** Returns the parsed slim cache or null. Default reads ~/.claudish/cloud-models-catalog-v3.json. */
-  readSlimCache?: () => ReturnType<typeof readAllModelsCache>;
+  readSlimCache?: () => ReturnType<typeof readDiskCatalog>;
 }
 
 // ─── Factory ─────────────────────────────────────────────────────────────────
@@ -342,7 +345,7 @@ export function createCatalogClient(deps: CatalogClientDeps = {}): CatalogClient
   const _getModelsByProvider = deps.getModelsByProvider ?? getModelsByProvider;
   const _getModelByIdFromFirebase = deps.getModelByIdFromFirebase ?? getModelByIdFromFirebase;
   const _searchModels = deps.searchModels ?? searchModelsFromFirebase;
-  const _readSlimCache = deps.readSlimCache ?? readAllModelsCache;
+  const _readSlimCache = deps.readSlimCache ?? readDiskCatalog;
 
   return {
     async modelsByVendor(vendorSlug: string): Promise<CatalogModel[]> {
@@ -429,8 +432,13 @@ export function createCatalogClient(deps: CatalogClientDeps = {}): CatalogClient
       const out: CatalogModel[] = [];
       for (const entry of entries) {
         // The same rule `filterToServedByProvider` applies, so the two answers
-        // cannot drift: a v3 row names who serves it by its route binding.
-        if (entry.aggregators?.some((agg) => catalogRouteMatchesProvider(agg.route, slug))) {
+        // cannot drift: a v3 row names who serves it by a mapped connection's
+        // route binding.
+        if (
+          entry.aggregators?.some(
+            (agg) => agg.routeStatus === "mapped" && catalogRouteMatchesProvider(agg.route, slug)
+          )
+        ) {
           out.push(slimEntryToCatalogModel(entry));
         }
       }

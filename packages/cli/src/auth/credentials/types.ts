@@ -9,8 +9,9 @@
  * await pays the SDK cost and subsequent reads are free.
  *
  *  - `isAvailable()` — ASYNC readiness: env var set? config key? oauth file on
- *    disk? local provider enabled? op:// resolvable? Never throws (a 1Password
- *    auth failure resolves to `false`, it does not bring down the caller).
+ *    disk? local provider enabled? op:// resolvable? Normally never throws (a
+ *    1Password auth failure resolves to `false`). Codex pool presence is the
+ *    exception: unknown account configuration throws so signing cannot use a key.
  *  - `getRequestAuth()` — ASYNC, produces the rich artifact (headers, optional
  *    endpoint override, optional payload transform) for an outgoing request.
  *    OAuth token refreshes and op:// pulls happen here, internally.
@@ -34,11 +35,10 @@
  *  - `failed`  — a source could not be consulted at all. TRANSIENT, and it says
  *                nothing about whether the credential exists.
  *
- * `failed` still keeps a candidate out of the chain — a credential that will
- * not resolve cannot sign a request either — so routing is unchanged. What is
- * new is that the REASON survives to the caller. The same line the keychain
- * engine draws (`{present, failed}` / `{value?, failed}`) and the same line the
- * op source draws for denied handshakes, carried one layer further up.
+ * `failed` normally keeps a candidate out of the chain. A typed Codex account-list
+ * failure is the exception: routing retains it and skips credential-dependent
+ * discovery so signing can return the repair/transient verdict, never a metered
+ * substitute. The keychain/op source's failure evidence survives to the caller.
  */
 export type CredentialReadiness = "present" | "absent" | "failed";
 
@@ -46,10 +46,14 @@ export type CredentialReadiness = "present" | "absent" | "failed";
 export interface ReadinessResult {
   readiness: CredentialReadiness;
   /**
-   * Why the credential could not be resolved. Set only for `failed`, and NEVER
-   * key material — these strings reach stderr and the routing warning.
+   * Why the credential could not be resolved, for `failed`. On `present` it may
+   * name where a key that has not been read yet will be read from
+   * (`macOS Keychain (read when used)`). NEVER key material — these strings
+   * reach stderr and the routing warning.
    */
   detail?: string;
+  /** A typed account-list failure must reach Codex signing, never a metered hop. */
+  failureReason?: "accounts-list";
 }
 
 /**
@@ -106,8 +110,18 @@ export function redactSecrets(text: string): string {
   );
 }
 
+import type { EffortLevel } from "../../adapters/base-api-format.js";
+import type { ModelIdChoice } from "../../providers/model-id-effort-choice.js";
+import type { SelectReason } from "../accounts/policy.js";
+import type { AccountRef, AccountSelectionContext } from "../accounts/types.js";
+
 export interface RequestAuthContext {
   model: string;
+  exclude?: AccountRef[];
+  pin?: AccountRef;
+  rejected?: RequestAuth;
+  requireOAuth?: boolean;
+  selectionContext?: AccountSelectionContext;
   forceRefresh?: boolean;
   /**
    * When set, 1Password resolution is allowed to prompt interactively (TTY only)
@@ -133,9 +147,24 @@ export interface RequestAuthContext {
 export type CredentialArm = "oauth" | "api-key";
 
 export interface RequestAuth {
+  account?: AccountRef;
+  /**
+   * Why the pool chose `account` (`AccountLease.reason`). Data only: the usage
+   * ledger records it, and nothing decides on it.
+   */
+  selectReason?: SelectReason;
   headers: Record<string, string>;
   endpoint?: string;
-  transformPayload?(payload: any): any;
+  /**
+   * Wrap the payload in the provider envelope. `request`, when given, carries
+   * THIS request's effort, so one artifact serves turns with different levels,
+   * and `onModelChoice`, told the model id the envelope sends and what decided
+   * it, where the envelope chooses one.
+   */
+  transformPayload?(
+    payload: any,
+    request?: { effort?: EffortLevel; onModelChoice?: (choice: ModelIdChoice) => void }
+  ): any;
   /**
    * Which half of a composite produced this. Set by the halves themselves and
    * passed through untouched by `CompositeCredentialProvider`, so a consumer can
@@ -144,7 +173,7 @@ export interface RequestAuth {
    * Optional, and its ABSENCE must be read as "unknown", never as a default arm:
    * a consumer that maps arms to money resolves unknown toward the metered/paid
    * answer, so a provider that forgets to set it over-reports cost rather than
-   * hiding a real bill. See `OpenAICodexTransport.refreshAuth`.
+   * hiding a real bill. See `OpenAICodexTransport.signRequest`.
    */
   arm?: CredentialArm;
   /**
@@ -156,12 +185,42 @@ export interface RequestAuth {
   signer?: string;
 }
 
+/**
+ * Where a resolved API key came from: the step of the resolution chain that
+ * produced it. A label, never key material. A credential provider sees a
+ * `.env` value only once it is loaded into the environment, and reports that
+ * one as `environment`.
+ */
+export type KeySource = "environment" | "config" | "macOS Keychain" | "1Password";
+
+/** The origin of the key a provider last resolved: its source and a masked value. */
+export interface KeyOrigin {
+  source: KeySource;
+  /** `maskCredential` of the key: its first and last four characters. */
+  masked: string;
+  /** Set while the key is a replacement the user just saved (`replaceKey`). */
+  replaced?: true;
+}
+
+/** A store that still outranks a saved key in a new process, and the variable it holds it under. */
+export interface OutrankingSource {
+  source: KeySource;
+  envVar: string;
+}
+
+/** The answer to "resolve the key now, for a use that signs with it". */
+export type UseResolution =
+  | { state: "present"; key: string; source: KeySource }
+  | { state: "absent"; searched: string[] }
+  | { state: "failed"; reason: string };
+
 export interface CredentialProvider {
   readonly catalogName: string;
   /**
    * ASYNC readiness: env var / config key / oauth file / local enabled / op://
-   * resolvable. Never throws — a 1Password auth failure resolves to false so the
-   * server keeps running. Memoized: the SDK is touched at most once per provider.
+   * resolvable. Normally never throws — a 1Password auth failure resolves to
+   * false. CodexPoolHalf throws typed account-list errors on unknown presence;
+   * the authority describes those as failed, while sign-time dispatch rethrows.
    */
   isAvailable(opts?: { allowOpPrompt?: boolean }): Promise<boolean>;
   /**
@@ -181,10 +240,41 @@ export interface CredentialProvider {
    * which is exactly the behaviour that existed before.
    */
   describeReadiness?(opts?: { allowOpPrompt?: boolean }): Promise<ReadinessResult>;
+  /**
+   * OPTIONAL: resolve the API key now, for a use that will sign with it, keeping
+   * the step that produced it, the vault's reason when a store could not be
+   * asked, or the sources searched. Implemented by API-key providers.
+   */
+  resolveForUse?(opts?: { allowOpPrompt?: boolean }): Promise<UseResolution>;
+  /** OPTIONAL: where the last key this provider resolved came from, masked. */
+  describeOrigin?(): KeyOrigin | undefined;
   /** ASYNC: the rich artifact for an outgoing request. Refreshes OAuth / pulls op:// internally. */
   getRequestAuth(ctx: RequestAuthContext): Promise<RequestAuth>;
+  /**
+   * Stable identity material for the credential that WOULD sign now, plus every
+   * endpoint override this provider honours. Never sent, never logged, never
+   * persisted; only hashed by the dynamic models catalog store. No network.
+   * undefined when nothing would sign.
+   *
+   * A provider that does not implement it never has its dynamic models catalog
+   * persisted, which is the fail-closed answer: without identity, a stored list
+   * could be read back for a different account.
+   */
+  accountIdentity?(opts?: { allowOpPrompt?: boolean }): Promise<string | undefined>;
   /** Drop any memoized resolution so the next read re-resolves (TUI hydrate-on-add). */
   invalidate?(): void;
+  /** OPTIONAL: the environment variables this provider reads its key from. */
+  keyEnvVars?(): string[];
+  /**
+   * Sign with a key the user just saved to `source`, until the next
+   * `invalidate()`. Held in memory only, never written into `process.env`.
+   */
+  replaceKey?(key: string, source: KeySource): void;
+  /**
+   * The local stores that still outrank a key saved to `savedTo` in a new
+   * process (see `ApiKeyCredentialProvider.sourcesOutranking`).
+   */
+  sourcesOutranking?(key: string, savedTo: KeySource): OutrankingSource[];
   login?(): Promise<void>;
   logout?(): Promise<void>;
 }

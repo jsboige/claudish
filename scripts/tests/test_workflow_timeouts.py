@@ -160,14 +160,16 @@ def test_a_comment_line_is_never_a_job_whatever_it_ends_with():
 def test_the_scanner_sees_the_jobs_it_must():
     """Anti-vacuity: a scanner returning nothing would make the next pin pass
     on an empty set. Pin the known shape and the fleet minimum. The must-see
-    set matches the tree this file runs in (v14's test.yml: static/idle/
-    hermetic/blind-hooks/hooks-loading/scripts-tests -- main's test/typecheck
-    do not exist here, and vice versa on main)."""
+    set matches the tree this file runs in (v15's test.yml: typecheck/lint/
+    scripts/idle/rest/hooks-loading/scripts-tests/darwin-binaries, plus the
+    weekly run's report-failure job; v14's static, hermetic, blind-hooks and
+    issue-triage.yml are gone with upstream's all-Linux CI)."""
     jobs, _missing = scan(_workflow_paths())
     ids = {(f, j) for f, j, _ in jobs}
-    assert ("test.yml", "static") in ids, sorted(ids)
+    assert ("test.yml", "typecheck") in ids, sorted(ids)
+    assert ("test.yml", "lint") in ids, sorted(ids)
     assert ("test.yml", "scripts-tests") in ids, sorted(ids)
-    assert ("issue-triage.yml", "respond") in ids, sorted(ids)
+    assert ("weekly-tests.yml", "report-failure") in ids, sorted(ids)
     assert len(jobs) >= 10, jobs
 
 

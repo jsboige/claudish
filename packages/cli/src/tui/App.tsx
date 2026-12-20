@@ -7,7 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 // mutation made from this tab must drop that memo — otherwise a key the user
 // just deleted keeps being served for the rest of the session, and a key they
 // just set is not seen until relaunch.
-import { credentials } from "../auth/credentials/authority.js";
+import { type KeySource, credentials } from "../auth/credentials/authority.js";
 // macOS Keychain — the default store for keys typed into this tab on macOS.
 // `hydrateKeychainIntoEnv` is what makes a keychain-only key visible to the SYNC
 // readiness classifier: it write-throughs into process.env exactly as the
@@ -19,6 +19,7 @@ import {
   recordKeychainHydratedVar,
 } from "../auth/credentials/keychain-source.js";
 import { invalidateOpResolutionCache } from "../auth/credentials/op-source.js";
+import { realValueFor } from "../env-placeholder.js";
 import { log } from "../logger.js";
 import {
   disableLocalProvider,
@@ -100,7 +101,7 @@ import {
 } from "../providers/probe-catalog.js";
 import { describeProbeState } from "../providers/probe-live.js";
 import { INTERACTIVE_PROBE_TIMEOUT_MS, probeProviderRoute } from "../providers/probe-runner.js";
-import { getProviderByName } from "../providers/provider-definitions.js";
+import { getProviderByName, readAtUseKeyEnvVars } from "../providers/provider-definitions.js";
 import { invalidateProbeDiscovery } from "../providers/transport/probe-discovery.js";
 import { clearBuffer, getBufferStats } from "../stats-buffer.js";
 // Real package version (auto-generated at build), not the stale hardcoded
@@ -119,6 +120,13 @@ import { ProvidersContent } from "./components/ProvidersContent.js";
 import { RoutingContent } from "./components/RoutingContent.js";
 import { RoutingDetail } from "./components/RoutingDetail.js";
 import { TabBar } from "./components/TabBar.js";
+import {
+  type KeychainCopyOutcome,
+  configKeySavedStatus,
+  configSaveFailure,
+  invalidateAfterKeychainCopy,
+  outrankedKeyNote,
+} from "./config-save.js";
 import { DETAIL_H, FOOTER_H, HEADER_H, TABS_H, getChainProviders } from "./constants.js";
 import { useProfileWizard } from "./hooks/useProfileWizard.js";
 import { useRouteProbe } from "./hooks/useRouteProbe.js";
@@ -134,18 +142,31 @@ import {
   isProbeProxyReady,
 } from "./probe-proxy.js";
 import {
+  accountKeyAction,
+  confirmsAccountRemoval,
+  moveProviderCursor,
+  providerListRows,
+  readProviderAccounts,
+  refreshProviderUsage,
+  selectedAccountOf,
+} from "./provider-accounts.js";
+import {
   type AuthSource,
   type ProviderDef,
   type ProviderLoginAction,
   getProviderDefs,
+  loginCommandText,
   maskKey,
+  providerAccountLoginAction,
   providerAuthCapabilities,
   providerAuthSource,
   providerCredentialNote,
+  providerHasAccountList,
   providerIsReady,
   providerIsReadyForDisplay,
   providerLoginAction,
   providerSetLabel,
+  readAtUseVaultSource,
 } from "./providers.js";
 import { A, C } from "./theme.js";
 import type {
@@ -216,14 +237,6 @@ async function resolveOpEntrySecrets(
   return secrets;
 }
 
-/** What a keychain copy actually did. Counts and NAMES only — never a value. */
-interface KeychainCopyOutcome {
-  created: number;
-  replaced: number;
-  /** Variables that could not be stored, by name. */
-  skipped: string[];
-}
-
 /**
  * Write a resolved secret map into the keychain.
  *
@@ -237,11 +250,12 @@ function writeSecretsToKeychain(
   secrets: Record<string, string>,
   alreadyStored: ReadonlySet<string>
 ): KeychainCopyOutcome {
-  const outcome: KeychainCopyOutcome = { created: 0, replaced: 0, skipped: [] };
+  const outcome: KeychainCopyOutcome = { created: 0, replaced: 0, skipped: [], written: [] };
   for (const [name, value] of Object.entries(secrets)) {
     if (!value) continue;
     try {
       writeKeychainSecret(name, value);
+      outcome.written.push(name);
       if (alreadyStored.has(name)) outcome.replaced++;
       else outcome.created++;
     } catch {
@@ -271,7 +285,24 @@ export function App({ requestLogin }: AppProps = {}) {
   const [config, setConfig] = useState(() => loadConfig());
   const [bufStats, setBufStats] = useState(() => getBufferStats());
   const [providerIndex, setProviderIndex] = useState(0);
+  /** The account row under the cursor on the Providers tab; null on a provider row. */
+  const [accountIndex, setAccountIndex] = useState<number | null>(null);
+  /** An account removal waiting for its y/N answer (the next key on the Providers tab). */
+  const [pendingAccountRemoval, setPendingAccountRemoval] = useState<ProviderLoginAction | null>(
+    null
+  );
   const [activeTab, setActiveTab] = useState<Tab>("providers");
+  /** Bumped when a background usage read lands, so the account rows are read again. */
+  const [accountsVersion, setAccountsVersion] = useState(0);
+  const usageReadRunning = useRef(false);
+  // `providerIndex` is shared with the Routing tab, which moves it without
+  // knowing about account rows; leave any account row, and drop an unanswered
+  // removal question, when the tab changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs on tab change only
+  useEffect(() => {
+    setAccountIndex(null);
+    setPendingAccountRemoval(null);
+  }, [activeTab]);
   const [mode, setMode] = useState<Mode>("browse");
   const [inputValue, setInputValue] = useState("");
   /**
@@ -455,6 +486,67 @@ export function App({ requestLogin }: AppProps = {}) {
   }, [config, localLiveness]);
 
   const selectedProvider = displayProviders[providerIndex]!;
+  // Account lists with 2+ accounts, shown as one nested level under their
+  // provider. Read from configuration and state.json only (no token material),
+  // and re-read whenever the provider list is rebuilt.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: accountsVersion re-reads after a usage read
+  const providerAccounts = useMemo(
+    () => readProviderAccounts(displayProviders),
+    [displayProviders, accountsVersion]
+  );
+
+  /**
+   * Read every account's usage from the vendor's read-only usage endpoint, off
+   * the render path, then re-read the rows. One read at a time; costs no quota.
+   */
+  const startUsageRead = useCallback((announce: boolean) => {
+    if (usageReadRunning.current) return;
+    usageReadRunning.current = true;
+    if (announce) setStatusMsg("Reading account usage…");
+    setTimeout(() => {
+      void refreshProviderUsage(getProviderDefs())
+        .then((count) => {
+          if (announce)
+            setStatusMsg(count > 0 ? "Account usage read." : "No account usage to read.");
+        })
+        .finally(() => {
+          usageReadRunning.current = false;
+          setAccountsVersion((v) => v + 1);
+        });
+    }, 0);
+  }, []);
+
+  // The Providers tab reads account usage once each time it opens.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs on tab change only
+  useEffect(() => {
+    if (activeTab === "providers") startUsageRead(false);
+  }, [activeTab]);
+  const providerRows = useMemo(
+    () => providerListRows(displayProviders, providerAccounts),
+    [displayProviders, providerAccounts]
+  );
+  const selectedAccount = selectedAccountOf(selectedProvider, accountIndex, providerAccounts);
+
+  /**
+   * Run a login or account command as a child process: tell the wrapper
+   * (tui/index.tsx) which one, then destroy the renderer. The wrapper spawns it
+   * with a clean terminal (OAuth callback server, inquirer prompts), and starts
+   * a fresh TUI when it exits, which re-reads the account lists.
+   */
+  const launchAction = (action: ProviderLoginAction): void => {
+    const command = loginCommandText(action);
+    if (!requestLogin) {
+      // Fallback: the wrapper did not provide the bridge. Name the command.
+      setStatusMsg(`Run: ${command}`);
+      return;
+    }
+    setStatusMsg(`Launching: ${command}…`);
+    // Defer destroy so React commits the status message first.
+    setTimeout(() => {
+      requestLogin(action);
+      renderer.destroy();
+    }, 50);
+  };
   const selectedProviderDef = getProviderByName(selectedProvider.catalogName);
   const selectedProviderIsLocal = !!(selectedProvider.isLocal || selectedProviderDef?.isLocal);
   const selectedLocalEnabled =
@@ -589,8 +681,15 @@ export function App({ requestLogin }: AppProps = {}) {
   const { editProfileValue, profileScope, suggestions, suggestionIndex, providerPickerIndex } =
     wizard;
 
-  const hasCfgKey = !!config.apiKeys?.[selectedProvider.apiKeyEnvVar];
-  const hasEnvKey = !!process.env[selectedProvider.apiKeyEnvVar];
+  // A placeholder (claudish's own, an unexpanded `${VAR}`) is not a key.
+  const hasCfgKey = !!realValueFor(
+    selectedProvider.apiKeyEnvVar,
+    config.apiKeys?.[selectedProvider.apiKeyEnvVar]
+  );
+  const hasEnvKey = !!realValueFor(
+    selectedProvider.apiKeyEnvVar,
+    process.env[selectedProvider.apiKeyEnvVar]
+  );
   /**
    * Does the SELECTED provider have a credential of any kind?
    *
@@ -634,6 +733,20 @@ export function App({ requestLogin }: AppProps = {}) {
   // 1Password tag) because the keychain is resolved FIRST, so when both stores
   // could supply a variable, the keychain is the one that did.
   const isKcKey = hasEnvKey && isKeychainHydratedVar(selectedProvider.apiKeyEnvVar);
+  // A read-at-use key in no environment variable and no config.json entry is
+  // read from a vault when a request signs: name that vault, and the masked
+  // value once the authority has resolved it. Presence only, never the key.
+  const vaultKeySource =
+    hasKey && !hasEnvKey && !hasCfgKey ? readAtUseVaultSource(selectedProvider) : undefined;
+  const vaultKeyMask = vaultKeySource
+    ? credentials.describeOrigin(selectedProvider.catalogName)?.masked
+    : undefined;
+  // A key saved in this tab signs ahead of every other store until the next
+  // invalidation, so the Key row shows its mask rather than the shell's key and
+  // the From row names the store it was saved to as the one in use.
+  const selectedOrigin = credentials.describeOrigin(selectedProvider.catalogName);
+  const replacementKeyMask = selectedOrigin?.replaced ? selectedOrigin.masked : undefined;
+  const replacementKeySource = selectedOrigin?.replaced ? selectedOrigin.source : undefined;
   const cfgKeyMask = maskKey(config.apiKeys?.[selectedProvider.apiKeyEnvVar]);
   const envKeyMask = maskKey(process.env[selectedProvider.apiKeyEnvVar]);
   const activeEndpointEnvVar = selectedProvider.endpointEnvVar;
@@ -860,7 +973,14 @@ export function App({ requestLogin }: AppProps = {}) {
           opPickerResolver.current = (url) => {
             // Persist the chosen account globally so the next run reuses it
             // without re-prompting (resolveSdkAuth itself doesn't write).
-            if (url?.trim()) saveOnepasswordAccount(url.trim(), "global");
+            if (url?.trim()) {
+              try {
+                saveOnepasswordAccount(url.trim(), "global");
+              } catch (err) {
+                // The account still serves this run; only the reuse is lost.
+                setStatusMsg(configSaveFailure(err));
+              }
+            }
             opPickerResolver.current = null;
             resolve(url);
           };
@@ -981,7 +1101,7 @@ export function App({ requestLogin }: AppProps = {}) {
           // Every provider whose key just changed has a stale authority memo,
           // and the endpoint list may now include vendors that were gated out
           // for lack of a local credential.
-          credentials.invalidate();
+          invalidateAfterKeychainCopy(outcome);
           invalidateProbeProxyHandlers();
           refreshConfig();
         }
@@ -1073,8 +1193,13 @@ export function App({ requestLogin }: AppProps = {}) {
         try {
           const auth = await acquireOpAuth();
           let hydrated = 0;
+          // A read-at-use key (ANTHROPIC_API_KEY) is left out: the credential
+          // authority reads it from 1Password when a request signs, and in
+          // process.env it would reach every child Claude Code.
+          const readAtUse = readAtUseKeyEnvVars();
           const apply = (vars: Record<string, string>): void => {
             for (const [name, val] of Object.entries(vars)) {
+              if (readAtUse.has(name)) continue;
               if (!process.env[name]) {
                 process.env[name] = val;
                 hydrated++;
@@ -1549,46 +1674,70 @@ export function App({ requestLogin }: AppProps = {}) {
             // and it is the store this tab now advertises. config.json stays the
             // fallback everywhere the keychain does not exist.
             let saved = false;
+            // The store that took the key, for the authority's replacement.
+            let savedTo: KeySource = "config";
+            // Why the Keychain write failed, when the key falls back to config.json.
+            let keychainFailure: string | undefined;
             if (keychainSupported) {
               try {
                 writeKeychainSecret(envVar, val);
+                savedTo = "macOS Keychain";
+                // Asked before the write-through below changes process.env.
+                const note = outrankedKeyNote(
+                  envVar,
+                  credentials.sourcesOutranking(target.catalogName, val, savedTo)
+                );
                 // A successful write is the only thing that turns the backend
                 // on — enabling first would leave it on after a failed write,
                 // pointing at a store with nothing in it.
                 setKeychainEnabled(true);
-                // Make it active for the rest of this session. Overwriting a
-                // shell-exported value here is intended: the user just typed a
-                // replacement, and this only affects THIS process — their shell
-                // is untouched.
-                process.env[envVar] = val;
-                // Record the ORIGIN, or `x` will not know this env value came
-                // from the keychain and will leave the deleted secret live in
-                // process.env — still inherited by children, still
-                // authenticating — until the process exits.
-                recordKeychainHydratedVar(envVar);
+                // A read-at-use key stays in the Keychain: the authority reads
+                // it when a request signs, and readiness sees it by presence.
+                if (!target.vaultKeyReadAtUse) {
+                  // Make it active for the rest of this session. Overwriting a
+                  // shell-exported value here is intended: the user just typed a
+                  // replacement, and this only affects THIS process — their shell
+                  // is untouched.
+                  process.env[envVar] = val;
+                  // Record the ORIGIN, or `x` will not know this env value came
+                  // from the keychain and will leave the deleted secret live in
+                  // process.env — still inherited by children, still
+                  // authenticating — until the process exits.
+                  recordKeychainHydratedVar(envVar);
+                }
                 refreshKeychainVars();
-                setStatusMsg(`Key saved to macOS Keychain for ${target.displayName} (${envVar}).`);
+                setStatusMsg(
+                  `Key saved to macOS Keychain for ${target.displayName} (${envVar}).${note}`
+                );
                 saved = true;
               } catch (err) {
                 // Fall through to config.json rather than losing the key the
                 // user just typed. The reason is surfaced, not swallowed.
-                setStatusMsg(
-                  `Keychain write failed (${err instanceof Error ? err.message : String(err)}) — saved to config.json instead.`
-                );
+                keychainFailure = err instanceof Error ? err.message : String(err);
               }
             }
             if (!saved) {
-              setApiKey(envVar, val);
-              process.env[envVar] = val;
-              // When the keychain write failed, the status line already explains
-              // the fallback and must not be clobbered.
-              if (!keychainSupported) {
-                setStatusMsg(`Key saved for ${target.displayName} (${envVar}).`);
+              const note = outrankedKeyNote(
+                envVar,
+                credentials.sourcesOutranking(target.catalogName, val, "config")
+              );
+              try {
+                setApiKey(envVar, val);
+              } catch (err) {
+                // The input stays open with the typed key; Enter retries.
+                setStatusMsg(configSaveFailure(err));
+                return;
               }
+              // config.json is read by the authority itself; a read-at-use key
+              // is not copied into process.env.
+              if (!target.vaultKeyReadAtUse) process.env[envVar] = val;
+              setStatusMsg(configKeySavedStatus(target.displayName, envVar, note, keychainFailure));
             }
             // Whichever store took it, the authority's memo for this provider is
-            // now stale — drop it so the new key is used without a relaunch.
-            credentials.invalidate(target.catalogName);
+            // now stale. The replacement drops it and makes the saved key sign
+            // in this process at once, ahead of an older shell export or
+            // config.json entry, without writing it into process.env.
+            credentials.replaceKey(target.catalogName, val, savedTo);
             invalidateProbeProxyHandlers(target.catalogName);
             clearTestResult(target.name);
           }
@@ -1596,7 +1745,12 @@ export function App({ requestLogin }: AppProps = {}) {
           if (!target.endpointEnvVar) {
             setStatusMsg(`${target.displayName} has no endpointEnvVar — cannot save URL.`);
           } else {
-            setEndpoint(target.endpointEnvVar, val);
+            try {
+              setEndpoint(target.endpointEnvVar, val);
+            } catch (err) {
+              setStatusMsg(configSaveFailure(err));
+              return;
+            }
             process.env[target.endpointEnvVar] = val;
             setStatusMsg(`URL saved for ${target.displayName} (${target.endpointEnvVar}=${val}).`);
           }
@@ -1740,35 +1894,54 @@ export function App({ requestLogin }: AppProps = {}) {
             editingExistingScope !== routingScope &&
             editingExistingPattern === pat;
 
-          if (routingScope === "project") {
-            const local = loadLocalConfig() ?? {
-              version: "1.0.0",
-              defaultProfile: "",
-              profiles: {},
-            };
-            if (!local.routing) local.routing = {};
-            local.routing[pat] = chainOrder;
-            saveLocalConfig(local);
-          } else {
-            const cfg = loadConfig();
-            if (!cfg.routing) cfg.routing = {};
-            cfg.routing[pat] = chainOrder;
-            saveConfig(cfg);
-          }
-          if (isMove && editingExistingScope === "global") {
-            const cfg = loadConfig();
-            if (cfg.routing && cfg.routing[pat] !== undefined) {
-              delete cfg.routing[pat];
+          try {
+            if (routingScope === "project") {
+              const local = loadLocalConfig() ?? {
+                version: "1.0.0",
+                defaultProfile: "",
+                profiles: {},
+              };
+              if (!local.routing) local.routing = {};
+              local.routing[pat] = chainOrder;
+              saveLocalConfig(local);
+            } else {
+              const cfg = loadConfig();
+              if (!cfg.routing) cfg.routing = {};
+              cfg.routing[pat] = chainOrder;
               saveConfig(cfg);
             }
-            setStatusMsg(`Rule moved global → project: ${pat}`);
-          } else if (isMove && editingExistingScope === "project") {
-            const local = loadLocalConfig();
-            if (local?.routing && local.routing[pat] !== undefined) {
-              delete local.routing[pat];
-              saveLocalConfig(local);
+          } catch (err) {
+            // Nothing was written: stay in the chain builder with the user's
+            // pattern and chain, so Enter retries the same save.
+            setStatusMsg(configSaveFailure(err));
+            return;
+          }
+          if (isMove && editingExistingScope === "global") {
+            try {
+              const cfg = loadConfig();
+              if (cfg.routing && cfg.routing[pat] !== undefined) {
+                delete cfg.routing[pat];
+                saveConfig(cfg);
+              }
+              setStatusMsg(`Rule moved global → project: ${pat}`);
+            } catch (err) {
+              setStatusMsg(
+                `Project rule saved; the global copy remains. ${configSaveFailure(err)}`
+              );
             }
-            setStatusMsg(`Rule moved project → global: ${pat}`);
+          } else if (isMove && editingExistingScope === "project") {
+            try {
+              const local = loadLocalConfig();
+              if (local?.routing && local.routing[pat] !== undefined) {
+                delete local.routing[pat];
+                saveLocalConfig(local);
+              }
+              setStatusMsg(`Rule moved project → global: ${pat}`);
+            } catch (err) {
+              setStatusMsg(
+                `Global rule saved; the project copy remains. ${configSaveFailure(err)}`
+              );
+            }
           } else if (routingScope === "project") {
             setStatusMsg(`Project rule saved: ${pat} → ${chainOrder.join(", ")}`);
           } else {
@@ -2144,7 +2317,15 @@ export function App({ requestLogin }: AppProps = {}) {
           resolver(chosen);
         } else {
           // (B) wizard step 2 → save + advance to the kind picker.
-          if (chosen?.trim()) saveOnepasswordAccount(chosen.trim(), "global");
+          if (chosen?.trim()) {
+            try {
+              saveOnepasswordAccount(chosen.trim(), "global");
+            } catch (err) {
+              // Stay on the account picker; Enter retries.
+              setStatusMsg(configSaveFailure(err));
+              return;
+            }
+          }
           setOpKindCursor(0);
           setMode("pick_op_kind");
         }
@@ -2207,11 +2388,21 @@ export function App({ requestLogin }: AppProps = {}) {
     }
 
     if (activeTab === "providers") {
-      if (key.name === "up" || key.name === "k") {
-        setProviderIndex((i) => Math.max(0, i - 1));
-        setStatusMsg(null);
-      } else if (key.name === "down" || key.name === "j") {
-        setProviderIndex((i) => Math.min(displayProviders.length - 1, i + 1));
+      // A pending account removal takes the next key as its answer: only `y`
+      // removes; anything else keeps the account.
+      if (pendingAccountRemoval) {
+        const action = pendingAccountRemoval;
+        setPendingAccountRemoval(null);
+        if (confirmsAccountRemoval(key.name)) launchAction(action);
+        else setStatusMsg("Kept the account; nothing was removed.");
+        return;
+      }
+      if (key.name === "up" || key.name === "k" || key.name === "down" || key.name === "j") {
+        // Provider rows and their account rows are one list to the cursor.
+        const delta = key.name === "up" || key.name === "k" ? -1 : 1;
+        const next = moveProviderCursor(providerRows, { providerIndex, accountIndex }, delta);
+        setProviderIndex(next.providerIndex);
+        setAccountIndex(next.accountIndex);
         setStatusMsg(null);
       } else if (key.name === "s") {
         if (selectedProvider.apiKeyEnvVar) {
@@ -2231,12 +2422,16 @@ export function App({ requestLogin }: AppProps = {}) {
         }
       } else if (key.name === "e") {
         if (selectedProviderIsLocal) {
-          if (selectedLocalEnabled) {
-            disableLocalProvider(selectedProvider.catalogName);
-            setStatusMsg(`${selectedProvider.displayName} disabled in global config.`);
-          } else {
-            enableLocalProvider(selectedProvider.catalogName);
-            setStatusMsg(`${selectedProvider.displayName} enabled in global config.`);
+          try {
+            if (selectedLocalEnabled) {
+              disableLocalProvider(selectedProvider.catalogName);
+              setStatusMsg(`${selectedProvider.displayName} disabled in global config.`);
+            } else {
+              enableLocalProvider(selectedProvider.catalogName);
+              setStatusMsg(`${selectedProvider.displayName} enabled in global config.`);
+            }
+          } catch (err) {
+            setStatusMsg(configSaveFailure(err));
           }
           refreshConfig();
         } else if (selectedProvider.endpointEnvVar) {
@@ -2267,10 +2462,15 @@ export function App({ requestLogin }: AppProps = {}) {
         // — reporting a denied ACL as "there was nothing there", while the item
         // and its live credential both remained.
         let failureMsg: string | null = null;
-        if (hasCfgKey) {
-          removeApiKey(selectedProvider.apiKeyEnvVar);
-          removedFrom.push("config.json");
-          changed = true;
+        // Any stored entry, a placeholder included: `x` clears what is there.
+        if (config.apiKeys?.[selectedProvider.apiKeyEnvVar]) {
+          try {
+            removeApiKey(selectedProvider.apiKeyEnvVar);
+            removedFrom.push("config.json");
+            changed = true;
+          } catch (err) {
+            failureMsg = configSaveFailure(err);
+          }
         }
         // Delete from the KEYCHAIN too. `x` reads as "remove this provider's
         // stored credential", and clearing only config.json would leave the
@@ -2307,9 +2507,13 @@ export function App({ requestLogin }: AppProps = {}) {
           delete process.env[selectedProvider.apiKeyEnvVar];
         }
         if (activeEndpointEnvVar && config.endpoints?.[activeEndpointEnvVar]) {
-          removeEndpoint(activeEndpointEnvVar);
-          delete process.env[activeEndpointEnvVar];
-          changed = true;
+          try {
+            removeEndpoint(activeEndpointEnvVar);
+            delete process.env[activeEndpointEnvVar];
+            changed = true;
+          } catch (err) {
+            failureMsg = configSaveFailure(err);
+          }
         }
         if (changed) {
           credentials.invalidate(selectedProvider.catalogName);
@@ -2342,30 +2546,31 @@ export function App({ requestLogin }: AppProps = {}) {
         // Child-process isolation avoids the ERR_CONNECTION_REFUSED
         // issue that an earlier in-process attempt hit — the child
         // gets a fresh Node runtime with no OpenTUI residue.
-        const action = providerLoginAction(selectedProvider);
+        // On an account row, log in that account; on the provider row,
+        // `claudish login codex` asks which account on its own terminal.
+        const action = selectedAccount
+          ? providerAccountLoginAction(selectedProvider, selectedAccount.label)
+          : providerLoginAction(selectedProvider);
         const setLabel =
           providerSetLabel(selectedProvider) === "project" ? "a project" : "an API key";
-        const command =
-          action?.kind === "gcloud-adc"
-            ? "gcloud auth application-default login"
-            : action
-              ? `claudish login ${action.slug}`
-              : "";
         if (!action) {
           setStatusMsg(
             `${selectedProvider.displayName} doesn't support OAuth login. Press s to set ${setLabel}.`
           );
-        } else if (!requestLogin) {
-          // Fallback: wrapper didn't provide the login bridge. Tell the
-          // user the command to run manually.
-          setStatusMsg(`Run: ${command}`);
         } else {
-          setStatusMsg(`Launching: ${command}…`);
-          // Defer destroy so React commits the status message first.
-          setTimeout(() => {
-            requestLogin(action);
-            renderer.destroy();
-          }, 50);
+          launchAction(action);
+        }
+      } else if (key.name === "r" && providerHasAccountList(selectedProvider)) {
+        startUsageRead(true);
+      } else if (key.name === "a" || key.name === "d" || key.name === "p") {
+        // Add an account (provider row or account row), or delete the
+        // selected account after a y/N question answered by the next key.
+        const outcome = accountKeyAction(key.name, selectedProvider, selectedAccount);
+        if (outcome?.kind === "run") launchAction(outcome.action);
+        else if (outcome?.kind === "status") setStatusMsg(outcome.text);
+        else if (outcome?.kind === "confirm") {
+          setPendingAccountRemoval(outcome.action);
+          setStatusMsg(outcome.question);
         }
       } else if (key.raw === "T") {
         // Test ALL credentialed providers in parallel. Each call goes through
@@ -2458,11 +2663,15 @@ export function App({ requestLogin }: AppProps = {}) {
         // Activate selected profile
         const selectedName = allNames[profileIndex];
         if (selectedName) {
-          const cfg = loadConfig();
-          cfg.defaultProfile = selectedName;
-          saveConfig(cfg);
-          refreshConfig();
-          setStatusMsg(`Profile "${selectedName}" activated.`);
+          try {
+            const cfg = loadConfig();
+            cfg.defaultProfile = selectedName;
+            saveConfig(cfg);
+            refreshConfig();
+            setStatusMsg(`Profile "${selectedName}" activated.`);
+          } catch (err) {
+            setStatusMsg(configSaveFailure(err));
+          }
         }
       } else if (key.name === "n") {
         // New profile — first pick scope (delegates to wizard)
@@ -2495,7 +2704,12 @@ export function App({ requestLogin }: AppProps = {}) {
             setStatusMsg("Cannot delete the last global profile.");
           } else if (cfg.profiles[selectedName]) {
             delete cfg.profiles[selectedName];
-            saveConfig(cfg);
+            try {
+              saveConfig(cfg);
+            } catch (err) {
+              setStatusMsg(configSaveFailure(err));
+              return;
+            }
             refreshConfig();
             setProfileIndex((i) => Math.max(0, i - 1));
             setStatusMsg(`Profile "${selectedName}" deleted.`);
@@ -2560,7 +2774,12 @@ export function App({ requestLogin }: AppProps = {}) {
             const cfg = loadConfig();
             if (cfg.routing && cfg.routing[rule.pattern] !== undefined) {
               delete cfg.routing[rule.pattern];
-              saveConfig(cfg);
+              try {
+                saveConfig(cfg);
+              } catch (err) {
+                setStatusMsg(configSaveFailure(err));
+                return;
+              }
               refreshConfig();
               setStatusMsg(`Global rule deleted: '${rule.pattern}'.`);
             }
@@ -2583,7 +2802,12 @@ export function App({ requestLogin }: AppProps = {}) {
           enabled: next,
           askedAt: cfg.telemetry?.askedAt ?? new Date().toISOString(),
         };
-        saveConfig(cfg);
+        try {
+          saveConfig(cfg);
+        } catch (err) {
+          setStatusMsg(configSaveFailure(err));
+          return;
+        }
         refreshConfig();
         setStatusMsg(`Telemetry ${next ? "enabled" : "disabled"}.`);
       } else if (key.name === "u") {
@@ -2596,7 +2820,12 @@ export function App({ requestLogin }: AppProps = {}) {
             ? (cfg.stats?.enabledAt ?? new Date().toISOString())
             : cfg.stats?.enabledAt,
         };
-        saveConfig(cfg);
+        try {
+          saveConfig(cfg);
+        } catch (err) {
+          setStatusMsg(configSaveFailure(err));
+          return;
+        }
         refreshConfig();
         setStatusMsg(`Usage stats ${next ? "enabled" : "disabled"}.`);
       } else if (key.name === "c") {
@@ -2670,12 +2899,17 @@ export function App({ requestLogin }: AppProps = {}) {
           // the config helpers (which take OpConfigScope) type-check. The alias
           // loses the prior narrowing, so map explicitly.
           const scope: OpScope = e.scope === "project" ? "project" : "global";
-          if (e.kind === "account") {
-            clearOnepasswordAccount(scope);
-          } else if (e.kind === "environment") {
-            removeOnepasswordEnvironment(e.value, scope);
-          } else {
-            removeOnepasswordImport(e.value, scope);
+          try {
+            if (e.kind === "account") {
+              clearOnepasswordAccount(scope);
+            } else if (e.kind === "environment") {
+              removeOnepasswordEnvironment(e.value, scope);
+            } else {
+              removeOnepasswordImport(e.value, scope);
+            }
+          } catch (err) {
+            setStatusMsg(configSaveFailure(err));
+            return;
           }
           refreshConfig();
           setOpIndex((i) => Math.max(0, i - 1));
@@ -2744,6 +2978,9 @@ export function App({ requestLogin }: AppProps = {}) {
             config={config}
             displayProviders={displayProviders}
             providerIndex={providerIndex}
+            providerAccounts={providerAccounts}
+            providerRows={providerRows}
+            accountIndex={selectedAccount ? accountIndex : null}
             testResults={testResults}
             localLiveness={localLiveness}
             contentH={contentH}
@@ -2752,6 +2989,7 @@ export function App({ requestLogin }: AppProps = {}) {
           />
           <ProviderDetail
             selectedProvider={selectedProvider}
+            selectedAccount={selectedAccount}
             mode={mode}
             inputValue={inputValue}
             setInputValue={setInputValue}
@@ -2763,6 +3001,10 @@ export function App({ requestLogin }: AppProps = {}) {
             isOpKey={isOpKey}
             isKcKey={isKcKey}
             hasKcKey={hasKcKey}
+            {...(vaultKeySource ? { vaultKeySource } : {})}
+            {...(vaultKeyMask ? { vaultKeyMask } : {})}
+            {...(replacementKeyMask ? { replacementKeyMask } : {})}
+            {...(replacementKeySource ? { replacementKeySource } : {})}
             keySaveTarget={keychainSupported ? "macOS Keychain" : "config.json"}
             credentialNote={providerCredentialNote(selectedProvider)}
             cfgKeyMask={cfgKeyMask}
@@ -2866,6 +3108,16 @@ export function App({ requestLogin }: AppProps = {}) {
                 endpoint: !!selectedProvider.endpointEnvVar,
                 local: selectedProviderIsLocal,
                 localEnabled: selectedLocalEnabled,
+                ...(providerHasAccountList(selectedProvider)
+                  ? {
+                      accounts: {
+                        add: true,
+                        remove: selectedAccount !== null,
+                        use: selectedAccount !== null,
+                        refresh: true,
+                      },
+                    }
+                  : {}),
               }
             : undefined
         }

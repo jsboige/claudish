@@ -2,7 +2,7 @@
  * The quota adapter interface.
  *
  * One adapter per provider feeds BOTH consumers — the `plan` key in the token
- * file that a status line renders, and the ANSI output of `claudish quota`.
+ * file that a status line renders, and the ANSI output of `claudish usage`.
  * The previous registry could not do this: its `handler: () => Promise<void>`
  * printed to stdout and called `process.exit()`, so there was no seam to get
  * structured data out of it.
@@ -18,14 +18,14 @@
  * |                  | already received             |                        |
  * | `poll`           | free — a metadata call that  | a TTL timer, off the   |
  * |                  | consumes no model quota      | request path           |
- * | `fetchExplicit`  | MAY SPEND QUOTA              | `claudish quota` only  |
+ * | `fetchExplicit`  | MAY SPEND QUOTA              | `claudish usage` only  |
+ * | `fetchAccounts`  | free — one read-only usage   | `claudish usage` only  |
+ * |                  | call per configured account  |                        |
  *
  * `fetchExplicit` is the only one permitted to cost the user anything, and it
- * only ever runs because the user typed the command. Codex is the reason this
- * distinction matters: it has no usage endpoint, so the only way to force a
- * fresh reading is to issue a real inference request — spending the plan in
- * order to report on it. That is acceptable on demand and unacceptable in a
- * background loop.
+ * only ever runs because the user typed the command. `fetchAccounts` serves a
+ * provider with an account pool (Codex): one reading per account, from the
+ * vendor's read-only usage endpoint.
  */
 
 import type { PlanUsage, QuotaCapability } from "./types.js";
@@ -77,8 +77,19 @@ export interface QuotaAdapter {
   poll?(ctx?: QuotaPollContext): Promise<PlanUsage | undefined>;
 
   /**
-   * Serve `claudish quota <provider>`. MAY spend quota. Never called from a
+   * Serve `claudish usage <provider>`. MAY spend quota. Never called from a
    * session — only from the user-invoked command.
    */
   fetchExplicit?(ctx?: QuotaPollContext): Promise<PlanUsage | undefined>;
+
+  /**
+   * Serve `claudish usage <provider>` for a provider with an account pool: one
+   * reading per configured account, in config order. Costs no quota.
+   */
+  fetchAccounts?(): Promise<AccountQuotaReading[]>;
 }
+
+/** One account's answer to `fetchAccounts`: its plan usage, or why there is none. */
+export type AccountQuotaReading =
+  | { account: string; plan: PlanUsage; error?: undefined }
+  | { account: string; error: string; plan?: undefined };

@@ -127,6 +127,7 @@ const qwenCollisionEntries = [
     ],
   },
 ];
+// REQ-101: Test fallbacks carry their source without consulting machine configuration.
 const realRoute = routing.route;
 const originalFetcher = discovery.getModelDiscoveryFetcher("muse-code-models");
 const originalFetch = globalThis.fetch;
@@ -174,7 +175,12 @@ beforeEach(() => {
   _resetCatalogClient();
   install(museCatalog as DiskCacheV3);
   routeSpy = spyOn(routing, "route").mockImplementation((spec) =>
-    realRoute(spec, {}, "", cachePath)
+    realRoute(
+      spec,
+      {},
+      { provider: "", source: "config-file", legacyAutoPromoted: false },
+      cachePath
+    )
   );
   windowSpy = spyOn(discovery, "discoverContextWindow");
 });
@@ -185,7 +191,8 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
   if (originalFetcher) discovery.registerModelDiscoveryFetcher("muse-code-models", originalFetcher);
   discovery.invalidateModelDiscovery();
-  for (const previous of previousCredentials.values()) credentials.register(previous);
+  for (const [name, previous] of previousCredentials) credentials.register(previous, [name]);
+  for (const [name, previous] of previousCredentials) expect(credentials.get(name)).toBe(previous);
   previousCredentials.clear();
   _resetCatalogClient();
   _clearAllModelsCacheMemo();
@@ -233,7 +240,9 @@ test("bare Kimi uses its routed wire id for context discovery", async () => {
     { model: model.modelId } as ClaudishConfig,
     cachePath
   );
-  expect(windowSpy).toHaveBeenCalledWith(selectedProvider, connection.externalModelId);
+  expect(windowSpy).toHaveBeenCalledWith(selectedProvider, connection.externalModelId, {
+    network: "cached-first",
+  });
   expect(window).toBe(model.contextWindow);
 });
 

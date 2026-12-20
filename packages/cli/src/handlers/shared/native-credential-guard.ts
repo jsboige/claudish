@@ -32,7 +32,10 @@
  * proxy-server.ts, same contract as `stripProxyOwnHeaders`.
  */
 
+import { log } from "../../logger.js";
 import { wrapAnthropicError } from "./anthropic-error.js";
+import { matchesProxyKey } from "./proxy-keys.js";
+import { noteProxyKeyAuthentication } from "./proxy-key-rotation.js";
 
 /**
  * Kill switch: `CLAUDISH_NATIVE_FOREIGN_TOKEN_GUARD=0`, read per request
@@ -274,4 +277,103 @@ export function nativeCredentialFromAuthority(
   const auth = authHeaders.authorization ?? authHeaders.Authorization;
   if (auth?.startsWith("Bearer ")) return auth.slice(7);
   return undefined;
+}
+
+/**
+ * #282/#439/#296/#305 — the fork's inbound-credential sequence for a native
+ * request, written ONCE so `NativeHandler.handle` and the native `count_tokens`
+ * forward cannot drift.
+ *
+ * `inbound` signing only: `login-only` sends the Claude login bearer alone and
+ * `launch-key` drops every inbound credential, so neither carries one. On this
+ * base `buildForwardRequest` builds the headers from the pair as it arrived;
+ * this sequence reads THAT pair (never the headers it built — a Claude login
+ * beside the proxy key must not hide the swap) and changes what it built:
+ *
+ *  1. the client authenticated with the CLUSTER key (`x-api-key`, or a Bearer
+ *     carrying it): swapped for `storedKey` — the proxy key is never handed to
+ *     Anthropic (#282), the retiring key is counted (#439);
+ *  2. no inbound credential at all: the key `buildForwardRequest` fell back to
+ *     goes through the SAME shape predicate as the swap — an oat token writes
+ *     `authorization: Bearer`, never x-api-key;
+ *  3. the credential state that would now leave is absent (shape A) or foreign
+ *     (shape B): refused locally, labeled, zero upstream fetch (#296);
+ *  4. a FOREIGN credential riding beside an Anthropic-shaped one is stripped,
+ *     never forwarded (#305).
+ *
+ * Mutates `headers` in place. Returns the refusal shape, or null when the
+ * request may go on; the caller answers a refusal with
+ * `nativeCredentialRefusalResponse`. The log lines carry NOTHING derived from a
+ * token — the shape letter and the header names are the whole diagnosis.
+ */
+export function guardInboundNativeForward(args: {
+  headers: Record<string, string>;
+  inboundAuth: { authorization?: string; "x-api-key"?: string };
+  proxyKeys?: string[];
+  storedKey?: string;
+  model: string;
+  requestHeaders: Record<string, string | undefined>;
+  rawRequest?: object;
+  /** Distinguishes the line of a second call site (e.g. `count_tokens`). */
+  site?: string;
+}): "A" | "B" | null {
+  const { headers, inboundAuth, proxyKeys, storedKey, model, requestHeaders, rawRequest, site } =
+    args;
+  const where = site ? `, path=${site}` : "";
+  let credentialSubstituted = false;
+  const bearerToken = inboundAuth.authorization?.startsWith("Bearer ")
+    ? inboundAuth.authorization.slice(7)
+    : inboundAuth.authorization;
+  const clientAuthToken = inboundAuth["x-api-key"] || bearerToken;
+  if (proxyKeys?.length && matchesProxyKey(clientAuthToken, proxyKeys)) {
+    // #439 — count the swap when it is the retiring key (no-op outside a
+    // rotation window); the middleware's raw-request mark keeps one
+    // request = one count.
+    noteProxyKeyAuthentication(clientAuthToken, requestHeaders, rawRequest);
+    delete headers["x-api-key"];
+    delete headers.authorization;
+    // Same shape predicate as every other credential write on this lane.
+    if (storedKey) credentialSubstituted = writeNativeCredential(headers, storedKey);
+  } else if (
+    inboundAuth.authorization === undefined &&
+    inboundAuth["x-api-key"] === undefined
+  ) {
+    // No inbound auth (e.g. the --probe client, which doesn't replicate
+    // Claude Code's injected key): `buildForwardRequest` fell back to the
+    // construction-time key, else ANTHROPIC_API_KEY resolved through the
+    // credential authority (env → config → op://). The stored key is trusted
+    // on the same basis as a swap substitution, so the #296 refusal exempts it.
+    const fallbackKey = headers["x-api-key"] ?? "";
+    if (fallbackKey) {
+      delete headers["x-api-key"];
+      credentialSubstituted = writeNativeCredential(headers, fallbackKey);
+    }
+  }
+
+  // #296 — the credential state that would now leave for api.anthropic.com is
+  // either absent (shape A: the swap removed the client's token and there is
+  // no stored key to substitute) or foreign (shape B: a Bearer belonging to
+  // another party, about to be handed to a third party). An sk-ant-*
+  // credential and the substituted-key paths stay untouched.
+  const refusalShape = nativeCredentialRefusalShape(headers, credentialSubstituted);
+  if (refusalShape) {
+    log(
+      `[Native] refused — no Anthropic credential to send (shape=${refusalShape}, model=${model}${where})`,
+      true
+    );
+    return refusalShape;
+  }
+
+  // #305 — mixed credentials: a FOREIGN credential riding beside an
+  // Anthropic-shaped one is stripped, never forwarded. The sk-ant- credential
+  // still authenticates, so the authorized lane survives whatever AC 1
+  // measures; the foreign token never leaves.
+  const strippedForeign = stripForeignCredentialBesideAnthropic(headers);
+  if (strippedForeign.length > 0) {
+    log(
+      `[Native] stripped foreign credential beside Anthropic credential (header=${strippedForeign.join(",")}, model=${model}${where})`,
+      true
+    );
+  }
+  return null;
 }

@@ -1,9 +1,14 @@
-/** Real-magmux test driver. Deliberately has NO timings seam: D-A/D-B use production defaults. */
+/**
+ * Real-magmux test driver. Its one timings seam is `unprovenRecordWaitMs`, so a lost prompt need
+ * not wait out the production bound; every other bound is the production default.
+ */
 import { expect } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { runTeardown } from "../../test-helpers/teardown.js";
 import type { MagmuxReply } from "../magmux-client.js";
 import { type PaneSession, type PaneSessionOptions, startPaneSession } from "../pane-session.js";
+import { fileTemplate, turnFilePath } from "../prompt-delivery.js";
 import type { PaneSnapshot, SettledTurn } from "../types.js";
 import { type ObservedClient, observeClients } from "./client-observer.js";
 import {
@@ -35,6 +40,7 @@ export interface GateRun {
   transitions: Array<{ to: string; at: number }>;
 }
 type Options = Omit<Partial<PaneSessionOptions>, "timings"> & {
+  unprovenRecordWaitMs?: number;
   env?: Record<string, string>;
   prepare?: (t: PaneTestEnv, uuid: string) => Partial<Omit<PaneSessionOptions, "timings">>;
 };
@@ -52,7 +58,7 @@ export async function startGatePane(scenario: string, opts: Options = {}): Promi
   const uuid = newSessionUuid();
   const log = join(t.tmp, "submits.jsonl");
   t.env.FAKE_SUBMIT_LOG = log;
-  const { env: _env, prepare, ...over } = opts;
+  const { env: _env, prepare, unprovenRecordWaitMs, ...over } = opts;
   const prepared = prepare?.(t, uuid) ?? {};
   const transcript = prepared.transcriptPath ?? over.transcriptPath ?? t.transcriptPathFor(uuid);
   const turns: SettledTurn[] = [];
@@ -94,6 +100,7 @@ export async function startGatePane(scenario: string, opts: Options = {}): Promi
       sockRoot: t.sockRoot,
       ...over,
       ...prepared,
+      ...(unprovenRecordWaitMs === undefined ? {} : { timings: { unprovenRecordWaitMs } }),
       decide: (turn) => {
         turns.push(turn);
         if (opts.decide) return opts.decide(turn);
@@ -155,6 +162,11 @@ export function submissions(r: GateRun): Array<{ text: string; at: number }> {
     .map((line) => JSON.parse(line));
 }
 
+/** The pointer line the session types for its turn `n` (every prompt but a command, with Read). */
+export function pointerOf(r: GateRun, n = 1): string {
+  return fileTemplate(turnFilePath((r.s as unknown as { turnDir: string }).turnDir, n), null);
+}
+
 export function gatedSends(r: GateRun): SendTrace[] {
   return r.sends.filter(({ message }) => message.noGate !== true);
 }
@@ -169,15 +181,23 @@ export async function disposeGatePane(r: GateRun): Promise<void> {
     ids: [r.uuid],
     pgids: [r.s.snapshot().panePid ?? 0],
   });
-  try {
-    expect(report).toEqual({ processes: [], files: [] });
-  } finally {
-    open.delete(r);
-    unrouteOf.get(r)?.();
-    killLeftovers({ sockRoot: r.t.sockRoot, ids: [r.uuid] });
-    r.t.cleanup();
-  }
+  await runTeardown(
+    () => expect(report).toEqual({ processes: [], files: [] }),
+    () => {
+      open.delete(r);
+      unrouteOf.get(r)?.();
+    },
+    () => killLeftovers({ sockRoot: r.t.sockRoot, ids: [r.uuid] }),
+    () => r.t.cleanup()
+  );
 }
+
+/**
+ * The timeout of an `afterEach` that disposes gate panes: the pane's reap, then up to
+ * `WAIT_NO_ORPHANS_MS` of leftover polling. Bun's 5 s hook default ends the hook inside that
+ * wait on a loaded machine, and the disposal then keeps running under the next test.
+ */
+export const DISPOSE_GATE_PANES_HOOK_MS = 30_000;
 
 export async function disposeGatePanes(): Promise<void> {
   // Shared-cwd tests need both children stopped before either environment is removed.

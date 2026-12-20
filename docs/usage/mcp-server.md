@@ -6,7 +6,7 @@ Claudish isn't just a CLI. It's also an MCP server that exposes external AI mode
 
 Claude can call Grok, GPT-5, or Gemini mid-conversation to get a second opinion, or delegate a task to another model as a full async session that it polls and answers with `send_input`.
 
-The server exposes **15 tools** across four groups: low-level (3), agentic (3), session (8), and debug (1).
+The server exposes **20 tools** across four groups: low-level (3), agentic (4), session (12), and debug (1).
 
 ### Requirements for `team` and sessions
 
@@ -82,8 +82,15 @@ replaced by yours (or by an empty one), and it runs in a new empty working direc
 project `CLAUDE.md` or memory is loaded. claudish never reads your Claude Code login itself; the
 `claude` binary signs in on its own. The answer ends with an `Auth:` line,
 `Auth: Claude Code login (subscription)` on a subscription. If you never signed in, the error is
-Claude Code's own "Not logged in" text: run `claude` once. An explicit spec such as
-`anthropic@claude-opus-5-5` is the metered Anthropic API and takes the ordinary routing path.
+Claude Code's own "Not logged in" text: run `claude` once. `claude@<id>` is the same Claude
+subscription call; a `claude@` before a name Claude Code does not serve, or with a marker or a
+`:N` suffix, is refused. `anthropic@claude-opus-5-5` (also `a@`, `api@`) is the Claude API:
+metered on your `ANTHROPIC_API_KEY`, sent through claudish's proxy, which signs it with the key.
+Without `user_required_provider`, an `anthropic@` on a Claude model is removed and the call runs
+on the Claude subscription; a `claude@` is kept. An API key or helper in your own Claude Code
+settings does not refuse a Claude model here, because the call loads no settings files; managed
+settings that set one do. See
+[Settings Reference § 5.2.1](../settings-reference.md#521-claude-the-claude-subscription-and-the-claude-api).
 
 **Model IDs:**
 | Common Name | Model ID |
@@ -176,8 +183,15 @@ subscription or metered, and whether it is reachable now. It is not a step befor
 Run AI models on a task with anonymized outputs and optional blind judging. Each slot is an
 interactive Claude Code session in its own headless magmux pane (see "Requirements" above).
 
+Every slot runs in the directory the server was started in: your own checkout, one working tree
+and one branch for all slots. `team` never creates a git worktree, so slots that edit files or
+commit write over each other. For separate checkouts, create them yourself
+(`git worktree add --detach <dir>`) and start one `create_session` per model with that directory
+as `work_dir`. `create_session` is in the session tool group, which the default
+(`CLAUDISH_MCP_TOOLS` unset or `all`) includes.
+
 **Parameters:**
-- `mode` (required) - One of: `run`, `status`, `list`, `capture`, `cancel`, `resize`, `judge`, `run-and-judge`
+- `mode` (required) - One of: `run`, `status`, `list`, `capture`, `cancel`, `resize`, `scroll`, `transcript`, `replay`, `answer`, `judge`, `run-and-judge`
 - `path` - Session directory path (must be within current working directory). Required by every mode except `list`
 - `models` - Model IDs to run (required for `run` and `run-and-judge`). Native Claude names (`opus`, `sonnet`, `haiku`, `internal`) are runnable slots too
 - `user_required_provider` - The `models` / `judges` entries whose provider you, the user, named, exactly as written there. A `provider@` on a cloud catalog model is removed so claudish routing picks the provider from your setup; the answer names what was removed. Local providers, custom URLs and chains are never changed
@@ -186,32 +200,44 @@ interactive Claude Code session in its own headless magmux pane (see "Requiremen
 - `judges` - Model IDs to use as judges (default: same as runners)
 - `input_file` - Path to a file holding the task prompt (preferred for anything longer than a sentence)
 - `input` - Task prompt as inline text. If neither is given, an `input.md` already in the session directory is used
-- `require_pattern` - Regex (no flags) each slot's answer must match, or the slot is EMPTY `shape_mismatch`. Recommended whenever your prompt mandates an output shape, e.g. ```` ```vote ````
+- `require_pattern` - Regex (no flags) each slot's answer must match, or the slot ends `SHAPE_MISMATCH` (reason `shape_mismatch`); its answer stays in `response-<slot>.md`. A slot with no answer at all is `EMPTY`. Recommended whenever your prompt mandates an output shape, e.g. ```` ```vote ````. Models often bold a mandated word: `\*\*Verdict\*\*: (PASS|CONDITIONAL|FAIL)` does not match `**Verdict**: **FAIL**`. Some also put the colon inside the bold: `**Verdict:** FAIL`. Allow both forms, and end the word with `\b` so `FAILURE` does not match: `\*\*Verdict(?:\*\*:|:\*\*)\s*\*{0,2}(PASS|CONDITIONAL|FAIL)\b`.
 - `min_output_bytes` - Report a slot EMPTY when its answer is shorter than this (default 0 = off)
 - `agent` - Claude Code subagent every slot runs as (e.g. `dev:reviewer`); an unknown agent fails the slot `agent_rejected`
+- `task_type` - A short label shown beside each slot, e.g. `research`, `review`, `implement`. It is a label only: it changes nothing about where a slot runs, so an `implement` or `test` run still puts every slot in your own checkout
 - `claude_flags` - Other Claude Code flags and their values, space-separated, never positional text (write `--allowedTools Read,Bash`; a value after a Claude Code switch, as in `--brief now`, would be the session's first prompt and is refused). Flags that would break the interactive pane (`-p`, `--output-format`, `--resume`, …) and print-mode-only flags (`--max-turns`, `--max-budget-usd`, …) are refused
-- `slot` - For `capture` and `resize` (required) and `cancel` (omit to stop the whole run): the anonymised slot id
-- `run_id` - For `status`, `capture`, `cancel` and `resize`: the `run_id` a `run` answer returned; addresses that run even after a newer run reused the path. Omit it for the newest run at `path`
-- `since_seq`, `spans` - For `capture`: see `capture_session`
-- `cols`, `rows` - For `resize` (required): see `resize_session`
+- `slot` - For `capture`, `resize`, `scroll`, `transcript`, `replay` and `answer` (required) and `cancel` (omit to stop the whole run): the anonymised slot id
+- `option` - For `answer` (required): the label of the dialog option to choose, one of the slot row's `dialog.options` (case is ignored when no label matches exactly)
+- `dialog_id` - For `answer` (required): the slot row's `dialog.id`. If the dialog changed since you read it, nothing is pressed and the answer is `reason: "dialog_changed"` with the new `dialog`. `not_ready` and `key_unconfirmed` mean nothing could be pressed safely yet: poll `status` and answer again
+- `run_id` - For `status`, `capture`, `cancel`, `resize`, `scroll`, `transcript`, `replay` and `answer`: the `run_id` a `run` answer returned; addresses that run even after a newer run reused the path. Omit it for the newest run at `path`
+- `since_seq`, `spans` - For `capture` only: see `capture_session`
+- `cols`, `rows` - For `resize` (required): see `resize_session`. For `replay` (optional): see `replay_session`
+- `by`, `to` - For `scroll` (exactly one): see `scroll_session`
+- `since` - For `transcript` only: the `cursor` of a previous answer; see `transcript_session`
 
 **Modes:**
 | Mode | What it does |
 |------|-------------|
-| `run` | Start the models and return once every slot has taken its prompt (at most about two minutes, usually seconds) — it does not wait for answers. Outputs are written anonymized to the session directory. The result carries `run_id` and `monitor_record`, the run's record under `~/.claudish/sessions/` (see "Session records on disk") |
+| `run` | Start the models and return once every slot has taken its prompt (at most about two minutes, usually seconds) — it does not wait for answers. Outputs are written anonymized to the session directory. The result carries `run_id` and `monitor_record`, the run's record under `~/.claudish/sessions/` (see "Session records on disk"), and `slots`, model → slot id; a model listed more than once keeps its bare id for its first slot and takes `<model>#2`, `<model>#3` for the later ones, skipping a number whose key is already a literal model id of the run (models `a`, `a`, `a#2` give `a`, `a#3`, `a#2`) |
 | `status` | Progress of a run: per-slot rows under `run.slots` (state, reason, reason_detail, tokens, idle seconds, activity), plus `contract_version` and `capabilities` |
 | `list` | Every run this server holds: `{contract_version, capabilities, runs}`. Finished runs stay listed for 30 minutes |
 | `capture` | One slot's current terminal screen (same shape as `capture_session`) |
 | `cancel` | Stop one slot (`slot`) or every slot of the run; answers each slot's `{state, changed}` |
 | `resize` | Set one slot's terminal size; answers `{run_id, path, slot, cols, rows, changed, seq, pending?}` (same rules as `resize_session`) |
+| `scroll` | Scroll one slot's transcript view by `by` rows or `to:"end"`; answers `{run_id, path, slot, seq}` (same rules as `scroll_session`) |
+| `transcript` | One slot's conversation as text lines, at most 200 lines and 32,000 bytes per call, paged with `since`; answers `{run_id, path, slot, cursor, lines, more, final}` (same rules as `transcript_session`). Without `run_id` it reads the newest run at `path`, from its `status.json` once the server no longer holds the run |
+| `replay` | Open one finished slot's real interface read only; answers `{replay_id, seq}` (same rules as `replay_session`). Needs the session tools: under `CLAUDISH_MCP_TOOLS=agentic` it answers `invalid_args` |
+| `answer` | Choose `option` on the boot dialog one `AWAITING_DIALOG` slot waits on; answers `{run_id, path, slot, ok, chosen}` or `{run_id, path, slot, ok:false, reason, options?, dialog?}`. The slot goes back to `STARTING` and boots on |
 | `judge` | Blind-vote on existing outputs in the session directory |
 | `run-and-judge` | Full pipeline: run models, then judge the outputs; holds the call open for the whole run |
 
 No slot is ever stopped on a timer once its prompt is accepted. A slot inside a long build or test
 suite can be silent for minutes and still be working; read `idle_seconds` and `activity`, and use
 `cancel` if you decide a slot is stuck. A slot that stops on a question or a permission dialog it
-cannot answer is FAILED `blocked`, with the question in its detail. A path holds at most one active
-run.
+cannot answer is FAILED `blocked`, with the question in its detail. A slot held at boot by a
+Claude Code dialog waits in `AWAITING_DIALOG` (its row's `dialog` holds the text and options) until
+`answer` chooses an option; `run` returns with it waiting, and no timer ends it. In `judge` and
+`run-and-judge`, which give you no turn to answer, such a slot fails instead (`first_run_dialog` or
+`boot_blocked`, the dialog's text in its detail). A path holds at most one active run.
 
 **Example:**
 ```
@@ -235,6 +261,35 @@ Report a claudish error to developers. Always ask the user for consent before ca
 - `session_path` (optional) - Path to team session directory
 - `additional_context` (optional) - Extra context about the error
 - `auto_send` (optional) - If true, suggest the user enable automatic error reporting
+
+---
+
+### `allowance_status`
+
+Read-only. Reports one account pool of this machine (Codex by default, or Claude): each account's
+remaining capacity, the burn rate, any projected gap with its remedy, the trajectory, and each
+Claude Code session's share. It is the same report `claudish usage <provider> --forecast --json`
+prints (`claudish.allowance.v1`), wrapped as `{contract_version, capabilities, allowance, reason?}`.
+With no account pool for that provider, `allowance` is `null` and `reason` says why. It sends
+nothing to any vendor.
+
+The report's `provider` field names the pool. `switchBlocked` is the newest retained refusal of a
+Claude switch (an automatic one, or one by hand that the facts check refused), or `null` when none
+remains: a switch that goes through clears them, and a refusal because an account needs a new
+login is also cleared once that account's login is saved (`claudish add claude --from-claude-code`
+or `claudish login claude`). It holds `at`, `from` and `to` (account ids), the refusal's `kind`
+and its `reason` text, and is the refusal `usage claude` shows as "Claude switching is blocked".
+The Codex report always has `switchBlocked: null`.
+
+The `usage` section is 14 days of claudish usage per account, one whole-cu value per
+UTC hour, plus the hours the whole pool was blocked (`censored`).
+
+**Parameters:**
+- `provider` (optional) - `codex` (default) or `claude`
+- `horizon_hours` (optional) - Forecast horizon, 1–168 hours (default 168)
+- `sections` (optional) - Report only these parts beside the header: any of `accounts`, `alerts`,
+  `burn`, `combined`, `sessions`, `trajectory`, `usage` (default: all). The trajectory, sessions
+  and usage are most of the bytes, so a frequent poll should ask for `["accounts","burn","alerts"]`.
 
 ---
 
@@ -266,16 +321,16 @@ The session tools are in the `session` group, which `all` (the default) includes
 
 | `CLAUDISH_MCP_TOOLS` | Tools |
 |---|---|
-| unset, `all` | all 15 |
+| unset, `all` | all 20 |
 | `low-level` | `run_prompt`, `list_models`, `search_models` |
-| `agentic` | `preflight`, `team`, `report_error` |
-| `session` | `create_session`, `send_input`, `get_output`, `cancel_session`, `list_sessions`, `get_diagnostics`, `capture_session`, `resize_session` |
+| `agentic` | `preflight`, `team`, `report_error`, `allowance_status` |
+| `session` | `create_session`, `send_input`, `get_output`, `cancel_session`, `list_sessions`, `get_diagnostics`, `capture_session`, `resize_session`, `scroll_session`, `transcript_session`, `replay_session`, `close_replay` |
 | `debug` | `compare_models` |
-| any other value | all 15, with a warning on stderr |
+| any other value | all 20, with a warning on stderr |
 
 Inside a session that claudish itself started (a `create_session` or `team` pane), the server runs in nested mode. Whatever `CLAUDISH_MCP_TOOLS` says, it offers at most the four one-shot tools (`run_prompt`, `compare_models`, `list_models`, `search_models`) and no session tools. A model-running `claudish` launched from that session's shell (`-p`, interactive, `team run`) exits 64 with `nested session refused`. One level of nesting is the limit.
 
-Any other value still selects all 15 tools, and the server writes one line to stderr naming the
+Any other value still selects all 20 tools, and the server writes one line to stderr naming the
 value and the valid ones:
 
 ```
@@ -298,6 +353,12 @@ tools, and the warning says it was renamed to `session`.
    - `AWAITING_PERMISSION`: a permission or plan-approval dialog is open (only when your
      `claude_flags` ask for one, e.g. `--permission-mode plan`). A send declines it and becomes
      the next prompt.
+   - `AWAITING_DIALOG`: Claude Code drew a dialog while booting that claudish does not answer
+     itself (workspace trust, an MCP server, a `Press Enter to continue` screen, any dialog it
+     does not know). The row's `dialog` holds its `id`, `header`, `text`, `options` and
+     `default`, with secrets redacted; choose one with
+     `send_input {session_id, option: "<label>", dialog_id: "<id>"}`. Nothing ends this wait on
+     a timer, and text sent meanwhile stays queued for the first prompt.
    - `COMPLETED`, `FAILED`, `TIMEOUT`, `CANCELLED`, `EMPTY`: finished.
 3. `send_input` may be called at any time; it is queued until the session is idle.
 4. `COMPLETED`: call `get_output` for the answer.
@@ -353,8 +414,8 @@ is interactive and waits for `send_input`.
 - `user_required_provider` (optional) - `true` when you, the user, named the provider. A `provider@` on a cloud catalog model is removed so claudish routing picks the provider from your setup; the answer names what was removed. Local providers, custom URLs and chains are never changed
 - `user_required_model` (optional) - `true` when you, the user, named this exact model. Without it, a bare name outside the recommended list starts nothing: a name that is not a model answers `unknown_model:`, a catalog model that is not recommended answers `not_recommended:`, both with the matching recommended ids and the whole recommended list
 - `effort` (optional) - Reasoning effort for the whole session, from the `list_models` effort table. Pinned on every request (`--effort-override`), over one in `claude_flags`. `default` keeps Claude Code's own; omitted while the model has a row, nothing starts and the answer is `needs_effort:`
-- `work_dir` (optional) - Working directory for the session (default: current directory)
-- `setup_from` (optional) - Directory whose `.claude/settings.json` and `settings.local.json` the session inherits, so a session in another `work_dir` keeps your project's plugins and agents. Default: your project directory, when `work_dir` differs from it. `null` keeps the session on `work_dir`'s own settings only
+- `work_dir` (optional) - Working directory for the session (default: current directory). A folder Claude Code has not trusted yet is marked trusted in `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json`) before the session starts, so the session does not stop at the trust dialog. Only that folder is written, never your home folder, and nothing else in the file changes
+- `setup_from` (optional) - Directory whose `.claude/settings.json` and `settings.local.json` the session inherits, so a session in another `work_dir` keeps your project's plugins and agents. Outside your repository the session is also given the plugin versions your project loads (`--plugin-dir`), read from Claude Code's config; a managed policy that sets `disableSideloadFlags` or a marketplace rule hands over none. Default: your project directory, when `work_dir` differs from it. `null` keeps the session on `work_dir`'s own settings only
 
 **Returns:** `{ session_id: "...", state: "STARTING" }` as soon as the pane exists; Claude Code then boots in it.
 
@@ -366,13 +427,18 @@ Send a prompt to a session. Accepted in every state that has not ended, and queu
 session is idle: during `STARTING` and `RUNNING` it waits its turn; in `AWAITING_INPUT` it is
 delivered at once; during a question or a permission dialog the dialog is declined and the text
 becomes the next prompt. Any accepted send makes a one-shot session interactive. `/clear` and
-`/resume` are not accepted.
+`/resume` are not accepted. In `AWAITING_DIALOG` a text send stays queued and never closes the
+dialog; pass `option` instead to answer it.
 
 **Parameters:**
 - `session_id` (required) - Session ID from `create_session`
-- `text` (required) - Text to send
+- `text` - Text to send
+- `option` - `AWAITING_DIALOG` only, instead of `text`: the label of the dialog option to choose (one of the row's `dialog.options`; case is ignored when no label matches exactly)
+- `dialog_id` - Required with `option`: the row's `dialog.id`, so an answer never lands on a dialog that changed after you read it
 
-**Returns:** `{ success: true, queued: <n> }`, or `{ success: false, reason, state }` with `reason` one of `terminal`, `delivery_unavailable`, `unsupported_command`, `unknown_session`.
+Exactly one of `text` and `option` is required; both or neither answers `invalid_args`.
+
+**Returns:** for `text`, `{ success: true, queued: <n> }`, or `{ success: false, reason, state }` with `reason` one of `terminal`, `delivery_unavailable`, `unsupported_command`, `unknown_session`. For `option`, `{ success: true, chosen, state }` (the session is `STARTING` again), or `{ success: false, reason, state, options?, dialog? }` with `reason` one of `no_dialog`, `unknown_option` (with the `options`), `dialog_changed` (the dialog is not the one with your `dialog_id`, or the screen changed before a key was pressed; nothing was pressed, and `dialog` is the one waiting now when there is one), `not_ready` (claudish's connection to the session's terminal was replaced and is not ready yet; nothing was pressed), `key_unconfirmed` (an earlier key to this dialog got no reply, so claudish waits for the screen to show what happened; nothing was pressed), `not_selected` (the highlight never reached the option, so nothing was chosen), `terminal`, `unknown_session`. On `not_ready` or `key_unconfirmed`, poll and answer again with the row's current `dialog.id`. `option` without `dialog_id` answers `invalid_args`.
 
 ---
 
@@ -428,7 +494,7 @@ session's final screen, the upstream error bodies, the recent state records, ano
 resolved model chain, accounting, and the paths to the full records (the transcript included).
 For a prompt that was not accepted, `gate` is magmux's current input-gate reading (`ready`,
 `reason`, `detail`) and `lastSend` is magmux's answer to claudish's last gated send (`kind`,
-`reason`, `accept`, `evidence`, `retypeCause`, `attempts`).
+`reason`, `accept`, `evidence`, `attempts`).
 
 **Parameters:**
 - `session_id` (required) - Session ID from `create_session`
@@ -482,6 +548,161 @@ the same for a team slot.
 
 ---
 
+### `scroll_session`
+
+Scroll a session's transcript view, as a mouse wheel over the child's Claude Code would. The next
+`capture_session` shows the child scrolled. The child draws on the alternate screen, so a capture
+has no rows above the visible screen; scrolling the child is the way to read earlier output.
+
+It never types into the prompt, submits, or answers a dialog. Before claudish delivers the next
+prompt, it returns the view to the live bottom.
+
+**Parameters** (give exactly one of `by` and `to`):
+- `session_id` (required) - Session ID from `create_session`
+- `by` - Signed rows: negative scrolls toward older content, positive toward the live bottom. Not
+  0. `|by|` is capped at 200 per call. It is a target, ± 1 row
+- `to` - `"end"`: return to the live bottom
+
+**Returns:** `{ session_id, seq }`. `seq` is the screen's sequence after the scroll: the first
+changed screen within 1 s, else the current one (at the top or the bottom nothing changes). Errors
+are JSON `{error: {code, message}}` with `unknown_session`, `invalid_args` (neither or both of `by`
+and `to`, `by: 0`, a non-integer `by`, or a `to` other than `"end"`), or `scroll_unavailable`: the
+session is still starting, finished, delivering a prompt, waiting for an earlier prompt's copy that may
+still be unread in its input box, reading its turn from the screen or reconnecting, or magmux did
+not confirm the send (the scroll may still land). Nothing is queued.
+`list_sessions` and `team` list `scroll` in `capabilities`.
+`team(mode:"scroll", path, slot, run_id?, by | to)` does the same for a team slot and answers
+`{run_id, path, slot, seq}`.
+
+---
+
+### `transcript_session`
+
+Read a session's conversation as plain text lines, from the child's Claude Code transcript. It
+works while the session runs and after it finished, and it is read only: it never sends input,
+keys, scrolls or resizes to the session, never changes its state, and never writes a record. Use
+it for a text view of the whole conversation; `capture_session` shows only the current screen,
+and a finished session cannot scroll.
+
+**Parameters:**
+- `session_id` (required) - Session ID from `create_session`
+- `since` - The `cursor` of a previous answer; the answer holds only the lines after it. Omit it
+  to read from the start of the conversation. Opaque, and valid for this session only
+
+**Returns:** `{ session_id, cursor, lines, more, final }`.
+
+- `lines` - `[{kind, text, cont?}]` in transcript order. `kind` is one of:
+  - `user`: a prompt the session received (typed text; a slash command as `/name args`; for a
+    prompt claudish delivered as a file, the one-line instruction that points at the file). A
+    prompt of several blocks joins them with a newline; an image is shown as `[image]` and a
+    document as `[document]`
+  - `assistant`: reply text
+  - `tool`: one line per tool call, `Name(argument)` or `Name()`, e.g. `Bash(git status)`,
+    `Edit(/abs/repo/src/a.ts)` (the path as the session wrote it, usually absolute). The argument
+    is on one line and at most 160 characters, ending `…` when cut (so a cut line ends `…)`). A
+    delegated agent is one
+    `Agent(description)` line; its own turns are not included
+  - `task_file`: the content of a prompt delivered as a file, as the session's Read returned it
+  - `system`: a notice (conversation compacted, interrupted by the user, a local command's output,
+    a background task finishing, a scheduled task firing)
+  - `error`: an API error or a refusal with no fallback
+
+  New kinds may be added later; show an unknown kind as plain text. Thinking, tool results (except
+  `task_file`), harness-injected messages, compaction summaries and turn timing are not included.
+- `text` - Plain text: escape sequences and control characters removed, except newlines and tabs,
+  which are kept. Credentials of known shapes are replaced with `***REDACTED***`. A credential
+  claudish is signing with at the time of the call has each of its characters replaced with `*`
+  (the same length, spaces kept), so masking never lengthens a line or moves where it is split,
+  and a tool argument is masked before it is cut to 160 characters. No line has empty text.
+- `cont` - A text over 8,000 characters (about 5,300 for CJK text) is split, never truncated:
+  the following lines of the same kind carry `cont: true`, and joining a line with its `cont`
+  successors (no separator) gives the whole text. A `cont` chain may continue in the next answer
+  after `cursor`, in order; it is never reordered or lost.
+- `cursor` - Pass it as `since` next time. It marks how far the transcript has been read,
+  including records that produce no line, so it can move even when `lines` is empty. It stays valid
+  across calls, after the session finished, and across an MCP server restart.
+- `more` - `true` when the answer stopped at a cap before the end; call again at once with the new
+  `cursor`. It can be `true` with an empty `lines`.
+- `final` - `true` when the session finished, its process has exited and every line has been
+  returned: nothing more will come. It stays `false` for up to about 30 s after the session
+  finished (late lines can still land), and whenever the answering server cannot establish that
+  the session's process exited. Once `true`, the same `since` keeps answering empty lines with
+  `final: true`.
+
+**Caps per call:** at most **200 lines**, and the answer's JSON is at most **32,000 bytes**
+(UTF-8); fewer lines are returned to stay under it. Paging with `since` returns every line exactly
+once, in order, including lines written between calls, and never a line still being written.
+
+A session started by another claudish server on the same machine is readable too. When the
+conversation file is absent (not written yet, deleted by Claude Code's own cleanup, or under
+another Claude Code configuration directory) the answer has no lines.
+
+**Errors** are JSON `{error: {code, message}}`: `unknown_session`, or `invalid_args` (a missing
+`session_id`; a `since` that is not a string, malformed, from another session, past the end of the
+transcript or not at a line boundary). `list_sessions` and `team` list `transcript` in
+`capabilities`. `team(mode:"transcript", path, slot, run_id?, since?)` does the same for a team
+slot and answers `{run_id, path, slot, cursor, lines, more, final}`.
+
+---
+
+### `replay_session`
+
+Open a finished session's real interface, read only, in a pane of its own. It runs Claude Code on a
+fork of the session's conversation with no login and no settings files, so nothing typed there can
+start a turn, and the original conversation file is never written.
+
+**Parameters:**
+- `session_id` (required) - The session to open
+- `cols`, `rows` - The terminal size, default 160 × 50, clamped as in `resize_session`
+
+**Returns** `{"replay_id":"replay-0123456789abcdef","seq":1}`. Read the replay with `capture_session`,
+`resize_session` and `scroll_session`, giving the `replay_id` as `session_id`: the answers are the same
+as for a session. `final: true` on a capture means Claude Code exited and this is its last screen, kept
+until `close_replay`.
+
+`send_input` refuses anything shaped like a `replay_id` with `replay_read_only`. `get_output`,
+`cancel_session`, `get_diagnostics` and `transcript_session` answer as for an unknown id, and no replay
+appears in `list_sessions` or `team(mode:"list")`.
+
+A second open of a session whose replay is open answers the same `replay_id` and starts nothing. After
+`close_replay`, or after the replay finished by itself, an open starts a new one with a new id.
+
+The `claude` it runs is the one `CLAUDE_PATH` names, else the one every other claudish launch finds.
+
+**Errors** are JSON `{error: {code, message, reason?}}`:
+
+| `code` | `reason` | When |
+|---|---|---|
+| `invalid_args` | | `session_id` missing or not a string; `cols` or `rows` not an integer |
+| `unknown_session` | | no session with that id, in memory or on disk |
+| `replay_unavailable` | `session_live` | the session is still running, or finished under 30 seconds ago |
+| `replay_unavailable` | `no_record` | it finished, but its conversation file is gone |
+| `replay_unavailable` | `spawn_failed` | magmux or `claude` is missing, 48 panes are live, or Claude Code exited before its input box appeared |
+| `replay_unavailable` | `boot_dialog` | a dialog appeared in place of the input box. claudish accepts no dialog on your behalf: open the folder in Claude Code once |
+
+After any error, nothing is left: no process, no record, no socket.
+
+`list_sessions` and `team` list `replay` in `capabilities`. `team(mode:"replay", path, slot, run_id?,
+cols?, rows?)` does the same for a team slot, with the same answer, adding `unknown_run` and
+`unknown_slot`. It is not registered in nested mode.
+
+---
+
+### `close_replay`
+
+End a replay. When it returns, the process is gone and any fork of the conversation removed; it can
+take about 12 seconds.
+
+**Parameters:**
+- `replay_id` (required) - The id from `replay_session`
+
+**Returns** `{"closed":true}` for any string, so a second close is safe. In the one case where the
+process could not be verified gone, the answer adds `"reap_unverified":true`. After a close,
+`capture_session`, `resize_session` and `scroll_session` on that id answer `unknown_session`. A missing
+`replay_id` answers `invalid_args`.
+
+---
+
 ### Session records on disk
 
 Every `create_session` session keeps its record under `~/.claudish/sessions/<session_id>/`
@@ -493,7 +714,7 @@ server read these files; they are a stable contract.
 | `spawn.json` | once, before the session's pane starts; atomic | `schema`, `kind: "session"`, `sessionId`, `hostPid` (the Claude Code process running this MCP server), `mcpPid`, `startedAt`, `model`, `timeoutSeconds`, `claudeSessionId`; `launcherPid` when claudish runs through the npm launcher; `parentClaudeSessionId`, the Claude Code conversation live in the calling window when the call ran (read from Claude Code's session record for `hostPid`, else from `CLAUDE_CODE_SESSION_ID`; absent when neither has an id) |
 | `waits.jsonl` | one line each time the session starts and stops waiting for `send_input` | `{"wait":"open","since":…,"turns":…}` then `{"wait":"closed","since":…,"at":…,"to":…}`. Written by interactive sessions, and by any session stopped on a question or permission dialog; append-only, so a wait that opened and closed between two reads still shows. Stops at 1 MB |
 | `meta.json` | once, when the session ends, before its pane is closed | the final record: `status`, `terminalReason`, `exitCode`, `turnsCompleted`, `toolCallCount`, `costUsd` (null for native Claude models), plus `state`, `detail`, `tokensIn`, `tokensOut`, and `parentClaudeSessionId` exactly when `spawn.json` has it |
-| `events.jsonl` | while the session runs | claudish's own records: state changes, tools, anomalies, and one `{"type":"assistant","message":{"id":…}}` line per model reply. Capped at 4 MB |
+| `events.jsonl` | while the session runs | claudish's own records: state changes, tools, anomalies, one `{"type":"assistant","message":{"id":…}}` line per model reply, and one `{"type":"dialog","action":"driven","name":…,"chosen":…}` or `{"type":"dialog","action":"answered","header":…,"chosen":…}` line per boot dialog closed by claudish or by your `option`. Capped at 4 MB |
 | `output.log`, `screen.txt` | while it runs / when it ends | the answer prose; the pane's final screen |
 
 A `team(mode:"run")` gets a record in the same directory, `team-<8 hex>/`, named by the
@@ -677,11 +898,11 @@ its files.
 **Check if MCP server starts:**
 ```bash
 OPENROUTER_API_KEY=sk-or-v1-... claudish --mcp
-# Should output: [claudish] MCP server started (tools: all, 15 tools)
+# Should output: [claudish] MCP server started (tools: all, 20 tools)
 ```
 
 **Test the tools:**
-Use Claude Code and ask it to list available MCP tools. You should see all 15: `run_prompt`, `list_models`, `search_models`, `compare_models`, `preflight`, `team`, `report_error`, `create_session`, `send_input`, `get_output`, `cancel_session`, `list_sessions`, `get_diagnostics`, `capture_session`, and `resize_session`.
+Use Claude Code and ask it to list available MCP tools. You should see all 20: `run_prompt`, `list_models`, `search_models`, `compare_models`, `preflight`, `team`, `report_error`, `create_session`, `send_input`, `get_output`, `cancel_session`, `list_sessions`, `get_diagnostics`, `capture_session`, `resize_session`, `allowance_status`, `scroll_session`, `transcript_session`, `replay_session`, and `close_replay`.
 
 **Check which tool group is active:**
 ```bash

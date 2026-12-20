@@ -63,6 +63,18 @@ export interface RawFixtureOptions {
 }
 
 /**
+ * The reset a dead endpoint uses when a test asserts the WORDING of its failure.
+ *
+ * "onOpen" resets a socket the instant it is accepted. With the client in the
+ * same process, Bun's fetch sometimes handles that reset before its own connect
+ * completion and reports `ConnectionRefused` instead of `ECONNRESET` (measured
+ * 119 in 10 000 back-to-back fetches on Bun 1.4.0), which turns "Cannot reach" into
+ * "Cannot connect" on a loopback endpoint. "afterBody" resets only once the
+ * request has arrived, so the client has always finished connecting.
+ */
+export const DEAD_ENDPOINT_RESET: NonNullable<RawFixtureOptions["resetWhen"]> = "afterBody";
+
+/**
  * An OpenAI-shaped streaming answer. The proxy always talks `stream:true`
  * upstream (measured against a live fixture), so a non-stream JSON body comes
  * back with empty content — this is the shape a fixture must produce.
@@ -255,6 +267,7 @@ export function startHealthyFixture(text = "HEALTHY-FIXTURE-ANSWER", port = 0): 
   const requests: HealthyFixture["requests"] = [];
   const t0 = Date.now();
   const server = Bun.serve({
+    hostname: "127.0.0.1",
     port,
     async fetch(req) {
       requests.push({
@@ -285,6 +298,7 @@ export function startHealthyFixture(text = "HEALTHY-FIXTURE-ANSWER", port = 0): 
 export function startStatusFixture(status: number, port = 0) {
   let hits = 0;
   const server = Bun.serve({
+    hostname: "127.0.0.1",
     port,
     fetch() {
       hits += 1;
@@ -318,7 +332,7 @@ export function startStatusFixture(status: number, port = 0) {
  */
 export function reservePorts(count: number): number[] {
   const servers = Array.from({ length: count }, () =>
-    Bun.serve({ port: 0, fetch: () => new Response("reserved") })
+    Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("reserved") })
   );
   const ports = servers.map((s) => s.port as number);
   for (const s of servers) s.stop(true);
@@ -450,8 +464,12 @@ export async function startProxy(
   const configPath = join(dir, "config.json");
   writeFileSync(configPath, JSON.stringify(config), "utf8");
   setConfigFileOverride(configPath);
-  const restoreCatalogWarm = envSnapshot(["CLAUDISH_DISABLE_CATALOG_WARM"]);
+  const restoreCatalogWarm = envSnapshot([
+    "CLAUDISH_DISABLE_CATALOG_WARM",
+    "CLAUDISH_DISABLE_BUNDLED_LIST",
+  ]);
   process.env.CLAUDISH_DISABLE_CATALOG_WARM = "1";
+  process.env.CLAUDISH_DISABLE_BUNDLED_LIST = "1";
 
   const captured: string[] = [];
   const realWrite = process.stderr.write.bind(process.stderr);

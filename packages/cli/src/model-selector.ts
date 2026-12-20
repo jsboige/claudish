@@ -16,7 +16,6 @@ import { catalogRouteMatchesProvider } from "./providers/catalog-route-bindings.
 
 import { confirm, input, search, select } from "@inquirer/prompts";
 import { lookupModel, lookupModelCapabilities } from "./adapters/model-catalog.js";
-import { credentials } from "./auth/credentials/authority.js";
 import { isSubscriptionProvider } from "./handlers/shared/remote-provider-types.js";
 import { log } from "./logger.js";
 import {
@@ -47,6 +46,7 @@ import { compareByReleaseDateDesc } from "./providers/model-ordering.js";
 import { collapseModelsCatalog } from "./providers/model-resolvers/registry.js";
 import { type ModelOffer, offerIsLive } from "./providers/model-resolvers/types.js";
 import { PROVIDER_FILTER_ALIAS_EXTRA } from "./providers/picker-alias-extra.js";
+import { CLAUDE_SUBSCRIPTION_PROVIDER, pickerProviderReady } from "./providers/picker-readiness.js";
 import {
   type ProviderDefinition,
   getAllProviders,
@@ -80,6 +80,10 @@ export interface ModelInfo {
   };
   context?: string;
   contextLength?: number;
+  /** The most a load can give this model, when claudish sets the size it loads with. */
+  maxContextLength?: number;
+  /** The LM Link machine this row runs on; the list shows `modelId` and `name`. */
+  machine?: { name: string; modelId: string };
   supportsTools?: boolean;
   supportsReasoning?: boolean;
   supportsVision?: boolean;
@@ -270,7 +274,7 @@ interface PickerProvider {
   count: number;
 }
 
-function formatContextLength(ctx?: number): string {
+export function formatContextLength(ctx?: number): string {
   if (!ctx || ctx <= 0) return "N/A";
   if (ctx >= 1_000_000) return `${Math.round(ctx / 1_000_000)}M`;
   return `${Math.round(ctx / 1000)}K`;
@@ -701,6 +705,8 @@ export interface ModelSelectorOptions {
   recommended?: boolean;
   message?: string;
   forceUpdate?: boolean;
+  /** Asks for a context window when the model reports its maximum; receives the choice. */
+  onContextWindow?: (size: number) => void;
 }
 
 /**
@@ -781,12 +787,14 @@ export async function loadPickerCatalog(
 export async function selectModel(options: ModelSelectorOptions = {}): Promise<string> {
   const outcome = await selectModelInteractive(options);
   if (outcome.model === null) throw new PickerCancelled();
+  if (outcome.contextWindow !== undefined) options.onContextWindow?.(outcome.contextWindow);
   return outcome.model;
 }
 
 /** What the picker resolves to. `null` ⟺ the user declined to choose. */
 export interface PickerOutcome {
   model: string | null;
+  contextWindow?: number;
 }
 
 /**
@@ -1026,6 +1034,8 @@ export interface ProviderChoice {
  * Keyed by ProviderDefinition.name.
  */
 const PICKER_COPY: Record<string, { name?: string; description?: string }> = {
+  "native-anthropic": { name: "Claude subscription", description: "Claude Code's own login" },
+  anthropic: { name: "Claude API", description: "Metered on your Anthropic API key" },
   openrouter: { description: "580+ models via unified API" },
   "opencode-zen": { name: "OpenCode Zen", description: "OpenCode-hosted models" },
   google: { name: "Google Gemini", description: "Direct API" },
@@ -1065,6 +1075,8 @@ const PICKER_COPY: Record<string, { name?: string; description?: string }> = {
  * list rather than nowhere. Ordering is the only thing this table controls.
  */
 const PICKER_ORDER = [
+  "native-anthropic",
+  "anthropic",
   "openrouter",
   "opencode-zen",
   "opencode-zen-go",
@@ -1189,9 +1201,9 @@ async function getProviderChoices() {
   const checks = await Promise.all(
     all.map(async (choice) => {
       if (!choice.provider) return true; // skip, custom — always shown
-      // The authority knows every catalog provider; isAvailable resolves the
-      // full env/config/oauth/op:// readiness for that provider name.
-      return credentials.isAvailable(choice.provider);
+      // The one picker readiness rule: the Claude subscription asks for a
+      // Claude Code login, every other provider asks the credential authority.
+      return pickerProviderReady(choice.provider);
     })
   );
   return all.filter((_, i) => checks[i]);
@@ -1315,6 +1327,18 @@ function resolveProviderAggregatorEntry(
 }
 
 /**
+ * How a picker labels a provider's price: `"sub"` for a flat-rate subscription
+ * and for the Claude subscription (Claude Code's own login, which claudish
+ * never bills), `"metered"` otherwise. Display only: `calculateCost` never asks
+ * it, so a cost computed for `native-anthropic` stays metered.
+ */
+export function displayBillingOf(provider: string): "sub" | "metered" {
+  return isSubscriptionProvider(provider) || provider === CLAUDE_SUBSCRIPTION_PROVIDER
+    ? "sub"
+    : "metered";
+}
+
+/**
  * Display price for a picker row under the SELECTED provider.
  *
  * Prefers the TRUE per-aggregator rate (the matched aggregators[] entry's
@@ -1333,7 +1357,7 @@ export function resolveProviderDisplayPrice(provider: string, model: ModelInfo):
   // their metered siblings' dollar rates: the catalog knows the OWNER's price,
   // and for a subscription that number is not what the user pays. Quoting it is
   // worse than saying nothing.
-  if (isSubscriptionProvider(provider)) return "SUB";
+  if (displayBillingOf(provider) === "sub") return "SUB";
   const entry = resolveProviderAggregatorEntry(provider, model);
   const entryPrice = formatAveragePricing(entry?.pricing);
   if (entryPrice?.average) return entryPrice.average;
@@ -1666,6 +1690,12 @@ export type PickerDiscoveryOutcome =
        * sorted, so the picker must not caption them `newest first`.
        */
       providerOrdered?: true;
+      /**
+       * Set only on rows read from a stored dynamic models catalog: when the
+       * account's endpoint gave that answer (ms since epoch). The picker
+       * captions an old list with its age; a live answer carries none.
+       */
+      listFetchedAt?: number;
     }
   | { kind: "all-filtered"; servedCount: number; sampleIds: string[]; fallbackRows: ModelInfo[] }
   | { kind: "collapsed-empty"; servedCount: number; chatCount: number; fallbackRows: ModelInfo[] }
@@ -1685,10 +1715,16 @@ export type PickerDiscoveryOutcome =
 export async function buildDiscoveredModelOutcome(
   provider: string,
   displayName: string,
-  catalog: CatalogClient
+  catalog: CatalogClient,
+  /**
+   * How the dynamic models catalog is asked. Defaults to the shared discovery
+   * entry; the picker passes the account-bound refresh for a provider that
+   * keeps a stored list, so the answer is written through.
+   */
+  discover: (provider: string) => Promise<ModelsCatalogOutcome> = discoverProviderModelsCatalog
 ): Promise<PickerDiscoveryOutcome> {
   const [modelsCatalogResult, fallbackResult] = await Promise.allSettled([
-    discoverProviderModelsCatalog(provider),
+    discover(provider),
     loadModelsForPickerProvider(provider, catalog),
   ]);
 
@@ -1709,7 +1745,24 @@ export async function buildDiscoveredModelOutcome(
             ),
           },
         };
+  return outcomeFromModelsCatalog(provider, displayName, modelsCatalog, fallbackRows);
+}
 
+/**
+ * A settled dynamic models catalog as the picker's outcome. Pure and synchronous,
+ * so a stored list and a live answer go through the SAME row builder: a stored
+ * list cannot be told apart from a live one by a different price string or spec
+ * spelling, only by the caption that says how old it is.
+ *
+ * `fallbackRows` are the catalog's rows for the provider; they price a metered
+ * provider's rows and ride along on the recoverable variants.
+ */
+export function outcomeFromModelsCatalog(
+  provider: string,
+  displayName: string,
+  modelsCatalog: ModelsCatalogOutcome,
+  fallbackRows: ModelInfo[]
+): PickerDiscoveryOutcome {
   if (modelsCatalog.kind === "unsupported")
     return { kind: "unsupported", reason: modelsCatalog.reason };
 
@@ -1817,8 +1870,10 @@ function buildRowsFromDiscovered(
   // Fold variant explosions into the rows a human actually picks. Identity for
   // every provider without a resolver, so this is a no-op except for Devin,
   // where 167 served uids are ~39 real choices multiplied out by reasoning tier
-  // and speed premium. The chosen id is always a real wire id, so it still
-  // round-trips through buildExplicitModelSpec and argv unchanged.
+  // and speed premium. A collapsed id is either a wire id the account lists or
+  // the base of a catalog connection with an effort map (resolved per request
+  // by effort); both round-trip through buildExplicitModelSpec and argv
+  // unchanged.
   const choices = _modelsCatalogCollapse.collapse(provider, discovered.map(toModelsCatalogEntry));
   const discoveredById = new Map(discovered.map((m) => [m.id, m]));
 
@@ -1832,7 +1887,9 @@ function buildRowsFromDiscovered(
   // keeps the gap visible as a models-index issue rather than hiding it.
   const rows = choices.map((c) => {
     const source = discoveredById.get(c.id);
-    const contextLength = source ? resolveDiscoveredContextLength(source) : (c.contextWindow ?? 0);
+    const contextLength =
+      (source ? resolveDiscoveredContextLength(source) : (c.contextWindow ?? 0)) ||
+      (source?.maxContextWindow ?? 0);
 
     // Order: what it is · how big · what it costs · whether it is on offer.
     const parts = [c.displayName];
@@ -1849,7 +1906,7 @@ function buildRowsFromDiscovered(
     if (promo) parts.push(promo);
 
     return {
-      id: c.id, // wire id — buildExplicitModelSpec adds the provider prefix
+      id: c.id, // listed wire id or connection base; buildExplicitModelSpec adds the provider prefix
       name: c.displayName,
       description: parts.join(" · "),
       provider: displayName,
@@ -1857,6 +1914,8 @@ function buildRowsFromDiscovered(
       pricing: subscription ? SUBSCRIPTION_PRICING : pricingById.get(c.id.toLowerCase()),
       context: formatContextLength(contextLength),
       contextLength,
+      maxContextLength: source?.maxContextWindow,
+      machine: source?.machine,
       // Catalog-first, then whatever the endpoint reported, then `true`. The
       // endpoint step matters only for Ollama, whose locally-pulled models are
       // absent from the catalog and where tool support genuinely varies — an

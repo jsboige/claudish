@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { CAPABILITIES, SLOT_STATES } from "./pane/contract.js";
 import {
   MAGMUX_AVAILABLE,
+  MCP_START_HOOK_MS,
   McpServer,
   NO_MAGMUX_MESSAGE,
   type ToolResult,
@@ -23,6 +24,7 @@ import {
   serverEnv,
 } from "./test-helpers/contract-mcp.js";
 import { type TempLayout, makeTempLayout, waitFor } from "./test-helpers/contract-records.js";
+import { finishStrictMcpTest } from "./test-helpers/strict-mcp.js";
 
 const T_TEST = 60_000;
 
@@ -45,10 +47,12 @@ const SLOT_ROW_KEYS = [
   "reason_detail",
   "slot",
   "state",
+  "task_type",
   "tokens_in",
   "tokens_out",
   "tool_calls",
   "turns_completed",
+  "view",
 ].sort();
 const SESSION_ROW_KEYS = [
   ...SLOT_ROW_KEYS,
@@ -67,9 +71,9 @@ const TEAM_RUN_ROW_KEYS = [
   "started_at",
   "state",
 ].sort();
-const CAPTURE_KEYS = ["cols", "cursor", "final", "lines", "rows", "seq"].sort();
+const CAPTURE_KEYS = ["cols", "cursor", "final", "lines", "rows", "seq", "view"].sort();
 const CAPTURE_SPANS_KEYS = [...CAPTURE_KEYS, "spans"].sort();
-const UNCHANGED_KEYS = ["final", "seq", "unchanged"];
+const UNCHANGED_KEYS = ["final", "seq", "unchanged", "view"];
 const TEAM_CANCEL_KEYS = ["path", "results", "run_id"];
 const TEAM_CANCEL_ENTRY_KEYS = ["changed", "slot", "state"];
 const SESSION_CANCEL_KEYS = ["changed", "session_id", "state"];
@@ -88,13 +92,14 @@ beforeEach(async () => {
     env: serverEnv(layout, { CONTRACT_FAKE_MAX_MS: "60000" }),
     cwd: layout.cwd,
   });
-}, 30_000);
+}, MCP_START_HOOK_MS);
 afterEach(async () => {
-  await server.close();
-  const report = await paneOrphans(layout);
-  layout.cleanup();
-  expect(report).toEqual({ processes: [], files: [] });
-}, 30_000);
+  await finishStrictMcpTest({
+    close: async () => server?.close(),
+    orphans: () => paneOrphans(layout),
+    cleanup: () => layout.cleanup(),
+  });
+});
 
 function ok(r: ToolResult): Json {
   expect(r.isError).toBe(false);
@@ -114,24 +119,33 @@ function contractError(r: ToolResult, code: string): void {
 function expectContractMeta(body: Json): void {
   expect(body.contract_version).toBe(1);
   expect(body.capabilities).toEqual([...CAPABILITIES]);
+  // Contract v1 appends view ownership without changing the existing capabilities.
+  expect(CAPABILITIES.at(-3)).toBe("replay");
+  expect(CAPABILITIES.at(-2)).toBe("view");
+  expect(CAPABILITIES.at(-1)).toBe("allowance-render");
 }
 
-function expectSlotRow(row: Json, extended: string[] = SLOT_ROW_KEYS): void {
+function expectSlotRow(
+  row: Json,
+  extended: string[] = SLOT_ROW_KEYS,
+  taskType: string | null = null
+): void {
   expect(keys(row)).toEqual(extended);
+  expect(row.task_type).toBe(taskType);
   expect(row.agent_requested).toBeNull();
   expect(row.agent).toBeNull();
   expect(SLOT_STATES).toContain(row.state as never);
-  if (["FAILED", "EMPTY", "CANCELLED", "TIMEOUT"].includes(row.state as string)) {
+  if (["FAILED", "EMPTY", "SHAPE_MISMATCH", "CANCELLED", "TIMEOUT"].includes(row.state as string)) {
     expect(row.reason_detail === null || typeof row.reason_detail === "string").toBe(true);
   } else {
     expect(row.reason_detail).toBeNull();
   }
 }
 
-function expectRunRow(run: Json): void {
+function expectRunRow(run: Json, taskType: string | null = null): void {
   expect(keys(run)).toEqual(TEAM_RUN_ROW_KEYS);
   expect(["ACTIVE", "SETTLED"]).toContain(run.state as string);
-  for (const s of run.slots as Json[]) expectSlotRow(s);
+  for (const s of run.slots as Json[]) expectSlotRow(s, SLOT_ROW_KEYS, taskType);
 }
 
 function team(args: Json): Promise<ToolResult> {
@@ -154,11 +168,12 @@ describe.skipIf(!MAGMUX_AVAILABLE)("team verbs: exact shapes, idempotent cancel"
           path,
           models: ["contract-fake-a", "contract-fake-b"],
           input: "stay busy @@HANG@@",
+          task_type: "research",
         })
       );
       const runId = started.run_id as string;
       expect(typeof runId).toBe("string");
-      expectRunRow(started.run as Json);
+      expectRunRow(started.run as Json, "research");
 
       // A — list
       const list = ok(await team({ mode: "list" }));
@@ -166,14 +181,14 @@ describe.skipIf(!MAGMUX_AVAILABLE)("team verbs: exact shapes, idempotent cancel"
       expectContractMeta(list);
       const listed = (list.runs as Json[]).find((r) => r.run_id === runId) as Json;
       expect(listed).toBeDefined();
-      expectRunRow(listed);
+      expectRunRow(listed, "research");
       expect(listed.state).toBe("ACTIVE");
       expect((listed.slots as Json[]).map((s) => s.slot)).toEqual(["01", "02"]);
 
       // B — status additions
       const status = ok(await team({ mode: "status", path }));
       expectContractMeta(status);
-      expectRunRow(status.run as Json);
+      expectRunRow(status.run as Json, "research");
       expect((status.run as Json).run_id).toBe(runId);
       const byRunId = ok(await team({ mode: "status", path, run_id: runId }));
       expectContractMeta(byRunId);
@@ -234,7 +249,7 @@ describe.skipIf(!MAGMUX_AVAILABLE)("team verbs: exact shapes, idempotent cancel"
         await team({ mode: "capture", path, slot: "02", since_seq: final.seq as number })
       );
       expect(keys(same)).toEqual(UNCHANGED_KEYS);
-      expect(same).toEqual({ unchanged: true, seq: final.seq, final: true });
+      expect(same).toEqual({ unchanged: true, seq: final.seq, final: true, view: null });
     },
     T_TEST
   );
@@ -244,7 +259,12 @@ describe.skipIf(!MAGMUX_AVAILABLE)("channel verbs: exact shapes, idempotent canc
   test(
     "create_session, list_sessions, capture_session, send_input and cancel_session",
     async () => {
-      const created = ok(await server.callTool("create_session", { model: "contract-fake-model" }));
+      const created = ok(
+        await server.callTool("create_session", {
+          model: "contract-fake-model",
+          task_type: "debug",
+        })
+      );
       expect(keys(created)).toEqual(["session_id", "state"]);
       expect(created.state).toBe("STARTING");
       const id = created.session_id as string;
@@ -260,7 +280,7 @@ describe.skipIf(!MAGMUX_AVAILABLE)("channel verbs: exact shapes, idempotent canc
       expect(keys(list)).toEqual(["capabilities", "contract_version", "sessions"]);
       expectContractMeta(list);
       const row = (list.sessions as Json[]).find((s) => s.session_id === id) as Json;
-      expectSlotRow(row, SESSION_ROW_KEYS);
+      expectSlotRow(row, SESSION_ROW_KEYS, "debug");
       expect(row.slot).toBe(id);
       expect(row.reason).toBeNull();
       expect(row.activity).toBeNull();
@@ -281,7 +301,7 @@ describe.skipIf(!MAGMUX_AVAILABLE)("channel verbs: exact shapes, idempotent canc
         await server.callTool("capture_session", { session_id: id, since_seq: stable.seq })
       );
       expect(keys(unchanged)).toEqual(UNCHANGED_KEYS);
-      expect(unchanged).toEqual({ unchanged: true, seq: stable.seq, final: false });
+      expect(unchanged).toEqual({ unchanged: true, seq: stable.seq, final: false, view: null });
       const lower = ok(
         await server.callTool("capture_session", {
           session_id: id,
@@ -306,7 +326,7 @@ describe.skipIf(!MAGMUX_AVAILABLE)("channel verbs: exact shapes, idempotent canc
       expect(second).toEqual({ session_id: id, state: "CANCELLED", changed: false });
 
       const after = (await sessionRow(id)) as Json;
-      expectSlotRow(after, SESSION_ROW_KEYS);
+      expectSlotRow(after, SESSION_ROW_KEYS, "debug");
       expect(after.state).toBe("CANCELLED");
       expect(after.reason).toBe("cancelled");
       expect(after.idle_seconds).toBeNull();
@@ -378,6 +398,23 @@ describe.skipIf(!MAGMUX_AVAILABLE)("every §8 verb answers its errors as a Contr
       expect(badFlags.isError).toBe(true);
       expect(badFlags.text).toStartWith("Error: invalid_args:");
       expect(badFlags.text).not.toContain("report_error");
+      // a task_type outside the pattern is refused the same way, before anything starts
+      const badType = await server.callTool("create_session", {
+        model: "contract-fake-model",
+        task_type: "Not A Type",
+      });
+      expect(badType.isError).toBe(true);
+      expect(badType.text).toStartWith("Error: invalid_args: 'task_type' must match");
+      expect(badType.text).not.toContain("report_error");
+      const badTeamType = await team({
+        mode: "run",
+        path: join(layout.cwd, "bad-type"),
+        models: ["contract-fake-a", "contract-fake-b"],
+        input: "x",
+        task_type: "x".repeat(25),
+      });
+      expect(badTeamType.isError).toBe(true);
+      expect(badTeamType.text).toStartWith("Error: invalid_args: 'task_type' must match");
 
       // list verbs have no error for valid input, and carry the contract keys
       const teams = ok(await team({ mode: "list" }));

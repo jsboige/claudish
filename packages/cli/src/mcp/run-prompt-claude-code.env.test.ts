@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { applyProxyFastModeGates } from "../fast-mode-gates.js";
 import { STRIPPED_CHILD_VARS } from "../launcher/magmux-wrapper.js";
 import { nestedLaunchRefusal } from "../pane/child-env.js";
 import {
@@ -36,6 +37,18 @@ describe("claudeCodePrintEnv", () => {
       }
     }
   );
+
+  test("closes the fast-mode gates a parent proxied session opened, keeps the user's", () => {
+    const proxied: Record<string, string | undefined> = {
+      FOO: "bar",
+      CLAUDE_CODE_MODEL_CAPABILITIES: "a=b",
+    };
+    applyProxyFastModeGates(proxied);
+    expect(claudeCodePrintEnv(proxied)).toEqual({
+      FOO: "bar",
+      CLAUDE_CODE_MODEL_CAPABILITIES: "a=b",
+    });
+  });
 
   test("strips every shared child-env key and terminal-identity prefix", () => {
     const strippedKeys = [
@@ -103,5 +116,45 @@ describe("claudeCodePrintEnv", () => {
     expect(nestedLaunchRefusal(child)).toBeNull();
     expect(child).toEqual({ PATH: parent.PATH, HOME: parent.HOME, FOO: "bar" });
     expect(parent.CLAUDISH_PANE_CHILD).toBe("1");
+  });
+
+  test("drops the host-routing pair a routed session set, with its marker", () => {
+    const parent = Object.freeze({
+      CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: "1",
+      _CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL: "",
+      CLAUDISH_SET_HOST_ROUTING_VARS: "1",
+      FOO: "bar",
+    });
+    expect(claudeCodePrintEnv(parent)).toEqual({ FOO: "bar" });
+  });
+
+  test("keeps a host-routing pair the user set, with no claudish marker", () => {
+    const parent = Object.freeze({
+      CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: "1",
+      _CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL: "",
+      FOO: "bar",
+    });
+    expect(claudeCodePrintEnv(parent)).toEqual(parent);
+  });
+
+  test("removes the X-Target-URL line and record a gateway session set", () => {
+    const parent = Object.freeze({
+      ANTHROPIC_CUSTOM_HEADERS: "X-Team: blue\nX-Target-URL: http://127.0.0.1:54321",
+      CLAUDISH_SET_HARNESS_GATEWAY_TARGET: "http://127.0.0.1:54321",
+      FOO: "bar",
+    });
+    expect(claudeCodePrintEnv(parent)).toEqual({
+      ANTHROPIC_CUSTOM_HEADERS: "X-Team: blue",
+      FOO: "bar",
+    });
+  });
+
+  test("drops ANTHROPIC_CUSTOM_HEADERS when the gateway line was its only line", () => {
+    const parent = Object.freeze({
+      ANTHROPIC_CUSTOM_HEADERS: "X-Target-URL: http://127.0.0.1:54321",
+      CLAUDISH_SET_HARNESS_GATEWAY_TARGET: "http://127.0.0.1:54321",
+      FOO: "bar",
+    });
+    expect(claudeCodePrintEnv(parent)).toEqual({ FOO: "bar" });
   });
 });

@@ -48,7 +48,7 @@ claudish --model ollama@<model>:3 "task"   # 3 concurrent requests
 - `ollama@` → Ollama (local)
 - `lmstudio@` → LM Studio (local)
 - Custom endpoint names also work as provider prefixes (e.g., `my-vllm@model-name`) — see `ai-docs/architecture/custom-endpoints.md`
-- **An unknown shortcut is named as unknown** (`providers/unknown-shortcut.ts`). `parseModelSpec` passes an unknown shortcut through as the provider name, so `go@gemini-3.8-flash` (`go@` was removed in v7.36.0) used to reach the credential filter and answer `No credentials configured for "go"` (D9). `explainExplicitSpec` now asks `isKnownProviderName` FIRST, before any credential read (no authority lookup, readiness probe or 1Password attempt for a name that cannot exist), and answers no-route with cause `explicit-unknown-shortcut` and candidate outcome `unknown-provider`. Known means a builtin or runtime-registered provider, a bundled endpoint (even with no key, so `groq@` keeps its credential message), a `customEndpoints` key, or `custom-url`. The one wording, printed by routing, the proxy's step 6b, preflight and `--probe`: `Unknown provider shortcut "go" in "go@gemini-3.8-flash".` plus `Providers that serve gemini-3.8-flash: ag@… (Antigravity, subscription · account decides models) · g@… (Gemini, native API) · … Every shortcut: claudish --help.` The suggestions are the providers `gatherRouteCandidates` returns for the model (catalog connections and namespace claims, chain order, no credential filter, no cap), spelled with `getShortestPrefix`; a model that gathers nothing lists the shortcuts one edit from the typed one. No model list is written anywhere, and a removed shortcut gets no alias. Whoever adds a credential read to `explainExplicitSpec` keeps it BELOW this check
+- **An unknown shortcut is named as unknown** (`providers/unknown-shortcut.ts`). `parseModelSpec` passes an unknown shortcut through as the provider name, so `go@gemini-3.8-flash` (`go@` was removed in v7.36.0) used to reach the credential filter and answer `No credentials configured for "go"` (D9). `explainExplicitSpec` now asks `isKnownProviderName` FIRST, before any credential read (no authority lookup, readiness probe or 1Password attempt for a name that cannot exist), and answers no-route with cause `explicit-unknown-shortcut` and candidate outcome `unknown-provider`. Known means a builtin or runtime-registered provider, a bundled endpoint (even with no key, so `groq@` keeps its credential message), a `customEndpoints` key, or `custom-url`. The one wording, printed by routing, the proxy's step 6b, preflight and `--probe`: `Unknown provider shortcut "go" in "go@gemini-3.8-flash".` plus `Providers that serve gemini-3.8-flash: ag@… (Antigravity, subscription · account decides models) · g@… (Gemini, native API) · … Every shortcut: claudish --help.` The suggestions are the providers `gatherRouteCandidates` returns for the model (catalog connections and vendor claims, chain order, no credential filter, no cap; no account's dynamic models catalog is read), spelled with `getShortestPrefix`; a model that gathers nothing lists the shortcuts one edit from the typed one. No model list is written anywhere, and a removed shortcut gets no alias. Whoever adds a credential read to `explainExplicitSpec` keeps it BELOW this check
 - **Bundled catalog vendors** each use their own name as their only prefix, and appear only when their key is locally present: `groq@`, `cerebras@`, `together@`, `fireworks@`, `deepinfra@`, `nebius@`, `hyperbolic@`, `sambanova@`, `novita@`, `baseten@`, `perplexity@`, `venice@`, `chutes@`, `featherless@`, `parasail@`, `inference-net@`, `aimlapi@`, `requesty@`, `nanogpt@`, `cohere@`, `scaleway@`, `upstage@`, `writer@`, `moonshot-cn@`, `tuningengines@` — see `ai-docs/architecture/predefined-endpoints.md`. `moonshot-cn@` is the China-region Moonshot product, a DIFFERENT service from the builtin Kimi provider reached by `moonshot@`
 
 ## Local models
@@ -60,6 +60,20 @@ Claudish supports local models via:
 
 Local APIs report `prompt_tokens` as the FULL conversation context on every request, not an
 increment — see `ai-docs/architecture/context-window.md`.
+
+## Listing entries and a /model pick
+
+A `--model` value with a provider shortcut and no model (`devin@`, `'or@*'`) is a listing entry,
+not a model spec: it is never routed as a model, and it starts nothing. Listing
+entries are resolved by `decideModelListings` after endpoint registration, so a custom endpoint
+name counts; `claude@` and `custom-url@` are refused. With a listing entry the LAST full spec
+starts the session and earlier ones become rows; with none, repeated `--model` keeps last-wins.
+A row's `model` is a full claudish model spec, and the proxy routes a request whose `model`
+equals one exactly as sent, ahead of the slot map, the role-mapping substring match and the
+`--model` fallback. On a launch that keeps the user's login with a Claude start model (or none), a
+Claude-named request runs the picked Claude model on the native passthrough
+(`claudeRowsAsPicked`); a foreign start keeps the old rule. Rules, measurements and the restore of
+the user's default model: [`model-lineup.md`](model-lineup.md).
 
 ## MCP callers pass bare names: an unrequested `provider@` is removed (2026-10-23)
 
@@ -76,7 +90,7 @@ So `team` (`models`, `judges`), `create_session` and `run_prompt` remove the pro
 provider is a BUILT-IN claudish provider and whose model part is exactly a canonical model id of
 the cloud models catalog is changed; markers (`+pro`, `#fast`) stay. Unchanged: chains, local
 providers, `custom-url`, a user's custom endpoint (`corp-proxy@gpt-4o` names a vendor and a bill
-the bare name would not reach), an explicit metered `anthropic@claude-*`, legacy syntax, a wire id
+the bare name would not reach), legacy syntax, a wire id
 that is not a catalog model id (`kc@k3`), and two specs that would strip to one name
 (`or@kimi-k3`, `kc@kimi-k3`: a provider comparison keeps both providers and both efforts). The
 answer names every removal (`provider_note` / `note`) and the MCP log records it.
@@ -98,16 +112,17 @@ that is not in the recommended list (`modelChoiceProblems`, `mcp-server.ts`):
 | Name | Answer |
 |---|---|
 | in the cloud models catalog (id or alias) | `not_recommended`: re-evaluate against the recommended list |
-| not in the catalog, no namespace claim | `unknown_model`: pick the best recommended model |
+| not in the catalog, and no stored dynamic models catalog carries it | `unknown_model`: pick the best recommended model |
 
 The answer carries the recommended ids of the same family (the first run of letters, `gpt` for
 `gpt-6.1-sol`) or vendor, newest first, plus the whole recommended list with tiers and release
 dates. The calling agent knows the task and what the user asked, so IT picks; claudish never
 substitutes a model. `user_required_model` (`team`: the entries; the others: `true`) runs a model
 the user named exactly. Never checked: an explicit `provider@` (after the removal above), a chain,
-a native Claude name, a name a user routing rule matches (the user's own routing), a namespace
-claim on a name the catalog lacks (`swe-1.7` on Devin: the account decides; a catalog model such as
-`grok-4.20` is checked even with a SuperGrok seat), a name the catalog resolves to a recommended id
+a native Claude name, a name a user routing rule matches (the user's own routing), a name the
+catalog lacks that an account's stored dynamic models catalog carries (`swe-1.7` on Devin: the
+account decides; read from disk, no network; a catalog model such as `grok-4.20` is checked even
+with a SuperGrok seat), a name the catalog resolves to a recommended id
 (`MiniMax-M3`, the alias `k3`, the route variant `gemini-4-argon-high`), a catalog miss when the user's
 `defaultProvider` is not `openrouter` (LiteLLM, a custom endpoint may serve it) or when `create_session`'s
 `work_dir` holds project rules this server cannot read, and everything when no recommended list or no
@@ -217,6 +232,70 @@ configured value**: never un-pins, never guesses. Two traps the selector encodes
 
 Once adopted, an override survives a later catalog failure on purpose: reverting to the older
 configured id would be an un-pin.
+## A Claude model has two routes: Claude subscription and Claude API
+
+**Claude subscription** is the user's own Claude Code login, served by the native passthrough
+(`native-anthropic`, `NativeHandler`). **Claude API** is Anthropic's metered native API on the
+user's Anthropic API key: the catalog's `anthropic/direct-api` route.
+
+**Why `--probe claude-haiku-5-5` showed one row (v14.20.0).** The Summary had a single line,
+`Anthropic (Native) ◐ native — not probed`, and no Claude API row, even with `ANTHROPIC_API_KEY`
+set and seven mapped connections in the catalog for that model (`anthropic/direct-api`,
+`anthropic/claude-code-subscription`, Devin, OpenCode Go, OpenCode Zen, OpenRouter, Poe). Three
+independent causes, each enough on its own:
+
+1. **No candidates were gathered.** `proxyRouteDecision` classifies a bare Claude name as
+   `native` before `route()`, so `explainRoute` answers `{source: "native", candidates: []}`
+   and never asks `gatherRouteCandidates` about the model.
+2. **The probe has nothing to send.** `probeChainFrom` turns a native explanation into one link
+   with `notProbed: "native-auth"`, and `probeTargets` has no candidate to turn into a request.
+3. **No claudish provider could call `anthropic/direct-api`.** The name `anthropic` sat in
+   `LOOKUP_ONLY_ROUTE_BINDINGS`, so it was never a route candidate. The only credential provider
+   that read `ANTHROPIC_API_KEY` was `native-anthropic`'s (`NativeAnthropicCredentialProvider`),
+   and that provider is `noHandler("virtual")` with `apiKeyEnvVar: ""`: it supplies the native
+   passthrough's fallback key, it does not serve a route.
+
+Fixing one cause alone changes nothing visible: a provider for `anthropic/direct-api` is still
+never gathered for a native name, and gathering candidates for a native name still finds no
+provider that can sign the Claude API.
+
+**The Claude API provider is `anthropic`** (shortcuts `anthropic@`, `a@`, `api@`; tier
+`native`; `x-api-key` on `ANTHROPIC_API_KEY`), bound to `anthropic/direct-api` in the routing
+table. It is metered by name: in neither `SUBSCRIPTION_PROVIDERS` nor
+`CREDENTIAL_DECIDED_PROVIDERS`. What it deliberately lacks: `nativeModelPatterns` (patterns are
+tried in builtin order, and `/^claude-/` there would take every bare Claude name away from the
+Claude subscription), `baseUrlEnvVars` (`ANTHROPIC_BASE_URL` is how claudish points a child
+Claude Code at its own proxy, so a nested claudish would send the key to the parent's proxy),
+and `apiKeyAliases` (`ANTHROPIC_AUTH_TOKEN` is the subscription's OAuth token). It reads a vault
+key only at use (`vaultKeyReadAtUse`, [keychain.md](./keychain.md)), so a key it resolves never
+reaches `process.env` and a later native child. A bare Claude name still never reaches
+`route()`, so routing it is unchanged; `anthropic@<id>` names the route explicitly.
+
+**`--probe` lists a bare Claude name's other routes, for comparison only.** `explainRoute(t,
+{comparison: true})` keeps the native decision (`source: "native"`, `candidates: []`) and adds
+`comparisonCandidates`: the model's catalog routes, gathered by the bare-name path with no user
+rule (a `claude-*` rule steers routed names, and this name is never routed), no fallback hop,
+and the parser's provider replaced by `auto-route`. `native-anthropic` is removed BEFORE the
+credential filter, so its credential provider is never asked: it can write a 1Password key into
+`process.env.ANTHROPIC_API_KEY`. The gatherer itself is untouched (no `reason: "virtual"`
+filter), and routing callers pass no option, so their chains are unchanged. When the catalog
+was read and has no entry for the name, one off-catalog `anthropic@<name>` candidate is listed,
+so a misspelled name gets Anthropic's own 404 rather than silence; when no catalog can be read,
+none is listed and the line says so. A tier alias (`opus`) and `claude@<id>` get no comparison:
+the alias has no concrete id, and `claude@` names one route itself. The list is never a
+`RoutePlan`, and no request is routed from it (RB-1).
+
+**The name `anthropic` means two things.** It is the catalog's route id for Anthropic's own
+endpoints (`anthropic/direct-api`, `anthropic/claude-code-subscription`) and the vendor slug the
+savings panel reads its first-party price under, and the Claude API provider's name. It is ALSO
+the hook route provider `NativeHandler` reports (`route: {provider: "anthropic", native: true}`),
+and `isNativeRoute` (`hooks/request-stage.ts`) answers true for `providerName === "anthropic"`
+whatever the model, a rule `ComposedHandler.routeInfo` feeds too. So a proxied `anthropic@`
+request reports `RouteInfo.native: true`, as the native passthrough does: the wire is
+Anthropic's own and the model is Claude, which is what the plan-mode measurement behind `native`
+covers. A hook scoped `routes: native` runs on both Claude routes; `routes: foreign` on neither. A rule that must tell the native
+passthrough apart from a metered call reads `provider_name` and `adapter_name` in stats, never
+the hook's provider name.
 
 ## Where a bare name's chain comes from
 
@@ -254,32 +333,58 @@ and an explicit target is a one-item chain), `dropped[]` lists every other candi
 outcome, and only kept candidates are probed (`probeTargets`, `providers/probe-runner.ts`).
 Three consequences to know before reading its output:
 
-- **A native name is one link, never probed** (`notProbed: "native-auth"`,
-  `NATIVE_NOT_PROBED`). The native handler forwards the inbound Claude Code header, which a
-  probe from this process does not have; substituting `ANTHROPIC_API_KEY` tested a different
-  credential from the one a session uses.
+- **A native name's first link is the Claude subscription, never probed**
+  (`notProbed: "native-auth"`, `NATIVE_NOT_PROBED`). The native handler forwards the inbound
+  Claude Code header, which a probe from this process does not have; signing it with
+  `ANTHROPIC_API_KEY` would test the Claude API, a different route. The model's other catalog
+  routes follow it as links marked `comparison: true` (the Claude API among them), each probed;
+  `chain[0]` stays the route a launch takes, and a comparison link never names the Key or Wire
+  line. A Claude API key the Keychain holds is read only when its row is sent
+  (`probeSendRefusal`); a read that fails makes the row dropped with the vault's reason, never a
+  request sent without a key, and `--no-probe` reads no value at all. See [A Claude model has
+  two routes](#a-claude-model-has-two-routes-claude-subscription-and-claude-api).
 - **`--no-probe` still asks providers.** The availability filter is part of `route()`, so an
   account's dynamic models catalog is read for each credentialed candidate that declares
-  discovery (in memory, five minutes). `--no-probe` skips the model requests only.
+  discovery (the account's stored list; only a list at most five minutes old may deny).
+  `--no-probe` skips the model requests only.
 - **The parser's provider is not a routing decision.** For a bare non-Claude name it is
   `auto-route`. It stays in `--probe --json` as `nativeProvider` and is never rendered: card
   headings and leaderboards name the first kept hop, or the explanation line when there is
   none.
 
-**No catalog means local only.** With no readable catalog a bare name returns a no-route naming
-`claudish --models-refresh`. It is never guessed at `openrouter@<name>`: that sends an id
-nobody published to a metered gateway, and a RENAMED id looks identical.
+**No catalog: see [the bundled recommended list](#no-catalog-the-bundled-recommended-list).** A
+name with no catalog entry and no account-listed candidate returns a no-route naming
+`claudish --models-refresh`. It is never guessed at `openrouter@<name>`: that sends an id nobody
+published to a metered gateway, and a RENAMED id looks identical.
 
-**A dynamic subscription is invisible to the catalog, so it claims a namespace instead.**
-`antigravity`, `grok-subscription`, `sakana-subscription` and `devin` sit in the probe map as
-`client_model_selection_required` and publish zero connections — the ACCOUNT decides what the
-seat serves. Each therefore declares a `nativeModelPatterns` claim (`/^gemini-/i`, `/^grok-/i`,
-`/^fugu/i`, `/^swe-/i`) that `gatherFromNamespaceClaims` turns into a candidate. The claim is
-not evidence of service; the availability filter asks the account's own dynamic models catalog.
-Each claim's namespace is ALSO owned by a metered sibling defined EARLIER in
-`BUILTIN_PROVIDERS` (`google`, `x-ai`, `sakana`), which keeps `parseModelSpec`'s first-wins
-auto-detection unchanged — two claimants on one namespace is now fine, because the function
-that picked a single winner (`getProviderForModel`) no longer exists.
+**A dynamic subscription is invisible to the catalog, so its candidates come from its vendor
+and its account.** `antigravity`, `grok-subscription`, `sakana-subscription` and `devin` sit in
+the probe map as `client_model_selection_required`. The catalog publishes few or no
+connections for them, because the ACCOUNT decides what the seat serves. Two sources in
+`route-candidates.ts` add their candidates after the catalog's connections, and neither matches
+a model name against a pattern:
+
+- **Vendor claim** (`gatherVendorClaims`). A dynamic subscription becomes a candidate for a
+  catalog chat model whose vendor (the entry's `provider`) is the subscription's own route
+  vendor, when the catalog publishes no connection of that subscription for the model. `gk@`
+  claims `x-ai` models, `ag@` claims `google` models, `sc@` claims `sakana` models. Devin's
+  vendor, `cognition`, has no catalog entries, so Devin gets no vendor claim. A claim is not
+  evidence of service; the availability filter asks the account.
+- **Account-listed candidate** (`gatherAccountListed`). The account's dynamic models catalog
+  carries the name in the provider's own spelling (`swe-1.7` resolves to `swe-1-7-medium`
+  through `expandSelection`), and the catalog publishes no connection of that provider for the
+  model. That covers a name the catalog lacks (Devin's `swe-*`), a machine with no readable
+  catalog, and a catalog model that only other providers connect (Devin re-serving `kimi-k3` as
+  `kimi-k3-high`). The candidate carries the listed row's context window. Published plan
+  membership still excludes: a subscription whose catalog membership lacks the model is set
+  aside as `excluded-by-membership`. Any subscription provider that declares `modelDiscovery`
+  keeps a list (`isPersistedListProvider`), not only the four above.
+
+A catalog connection wins over both for the same provider and wire id, because it carries the
+price and window the other two cannot know. The old regex claims (`/^gemini-/i`, `/^grok-/i`,
+`/^fugu/i`, `/^swe-/i`) and the four providers' `nativeModelPatterns` are removed. The metered
+siblings keep theirs (`google`, `x-ai`, `sakana`): those decide what `parseModelSpec`
+attributes a bare name to, and that attribution is never a routing chain.
 
 **The availability filter must ask in the provider's OWN spelling.** A provider that encodes
 knobs into its model ids never lists a bare canonical id: Devin's dynamic models catalog holds
@@ -293,6 +398,85 @@ OpenRouter fallback ("swe-1.7 is not a valid model ID"), and the explicit `devin
 refused outright, since the explicit path (`explainExplicitSpec`) runs the same check. A provider with no registered
 resolver gets its id back unchanged, so this costs every other provider nothing. A new
 knob-encoding provider needs a resolver entry, or the filter will deny it by spelling.
+
+## No catalog: the bundled recommended list
+
+The numbered rules are in [`routing-rulebook.md`](routing-rulebook.md); RB-16 to RB-21, RB-26 and
+RB-31 are the ones this section explains.
+
+Measured on 14.18.0: an isolated install with no catalog file and a backend that never answered
+(`CLAUDISH_CATALOG_URL=http://10.255.255.1/`), holding only a Codex login, ran
+`claudish --model gpt-6.1-sol -p …` and exited 1 after 0.2 s with
+`Error: OpenAI API Key is required for model "gpt-6.1-sol"`. With a catalog file the same command
+answered in 6.5 s. A new user had no route to anything.
+
+So each release ships a list generated from the backend at the version bump
+(`providers/bundled-recommended-list.json`, `generate:bundled-list`): the five recommendation tiers
+and their efforts, and only each vendor's own direct and subscription connections. It answers only
+when no catalog file can be read and the backend is settled as unreachable. Any catalog file of any
+age wins. `CLAUDISH_DISABLE_BUNDLED_LIST=1` turns it off.
+
+**Reachability** (`catalog-reachability.ts`). Only the refresh writes it, and a caller's wait that
+times out never marks anything:
+
+| State | Means |
+|---|---|
+| `unknown` | no catalog request has answered yet |
+| `contacted` | a catalog request got a 2xx; the refresh is still running |
+| `reached` | a refresh succeeded in this process |
+| `unreachable` | the backend could not deliver a catalog: `disabled`, `transport`, `http-status` or `refresh-failed` |
+
+A slow working backend is `contacted`, never `unreachable`, so an online cold launch does not read
+the list unless its refresh fails. Only `readAllModelsCache`'s default path answers from the list.
+Readiness, freshness, the refresh compare, the memo and recommended generation checks read
+`readDiskCatalog` (RB-16).
+
+**The launch verdict wait.** With no catalog file and a bare name to route, a launch cannot tell
+offline from online, and guessing is wrong either way. `startup:catalog-verdict` waits once, before
+`startup:validate-api-keys`, for the backend's first answer. Offline that takes milliseconds (DNS
+failure, `ECONNREFUSED`) or the first request's own 8 s timeout for a black-holed address.
+`--models-skip-update` says the launch is offline, so it counts as `unreachable/disabled` with no
+wait. `--probe`, the TUI probe and MCP `preflight` make the same wait
+(`explainRouteSettled`), and the MCP server settles it before its model checks.
+
+**The one refresh wait.** On a `contacted` launch the key check can refuse because the catalog body
+has not landed yet. Only then does the launch wait for the running refresh, up to its own time
+limit, and check again: a landed refresh routes from the real catalog, a failed one counts as
+unreachable and uses the list (RB-31). A launch with a working key never waits for the refresh.
+
+**Offline order.** A chain gathered from the list runs: the vendor's own catalog subscription, then
+its own dynamic subscription, then other subscriptions an account's dynamic models catalog lists
+(any vendor), then the vendor's native API, then the fallback (RB-18). A cross-vendor catalog
+connection is never a candidate, because the list keeps none. A name outside the list is treated
+as no catalog (RB-20), and account-listed candidates still count.
+
+**The fallback offline.** The list keeps no gateway connections, so a fallback hop was never
+published for the model. It is appended only when the `defaultProvider` was actually set up: a flag,
+the env var, the config, or an OpenRouter key in any store. With the hardcoded default the hop is
+withheld as `bundled-no-default-provider` (RB-19), so nobody is billed by a gateway they did not
+choose. With no entry for the name, no fallback is appended at all (RB-14).
+
+**Gateway wire ids offline.** The list has no gateway ids, so a gateway-bound hop asks that gateway's
+own models list for an exact match at runtime (`gateway-models-list.ts`); with no exact id the hop
+is excluded as `gateway-id-unknown` (RB-4). One deadline per routing decision bounds these fetches.
+On a launch (`network: "background"`) a gateway list is never waited for: only one already in memory
+counts, and a fetch starts for the next decision (RB-29). A failed list is not remembered, so while
+a gateway is down each decision that needs it waits up to the deadline again.
+
+**Bundled data denies nothing** (RB-21). `catalogDeniesProvider` answers false, and MCP never answers
+`unknown_model` from a name's absence from the list. A recommended list check still runs offline
+against the list (`not_recommended`, RB-30).
+
+**The advisor** reads the list on a `contacted` launch too, through `withBundledListScope` around the
+same `explainRoute` and handler getters (RB-26); the main chain does not.
+
+**Display.** Everywhere a chain was built from the list names it: `--probe` (text and `--json`
+`catalogSource`), the TUI probe, MCP `preflight`, MCP `list_models`, the `[Route]` log line, the launch
+error and the advisor notice. Each gives its generation, and the fetch date where a reader chooses
+from it. A chain or handler built from the list is tagged and rebuilt once a disk catalog exists; a
+request in flight finishes on its handler. Efforts follow the same source: on the bundled list, the
+sidecar's row only for the list's generation, else the list's own; on a disk catalog, the newest
+sidecar row when it has none for the active generation (RB-23).
 
 ## Changing anything that decides a chain: the route-table gate
 
@@ -335,10 +519,17 @@ Set it via:
 1. CLI flag `--default-provider`
 2. `CLAUDISH_DEFAULT_PROVIDER` env var
 3. `defaultProvider` in the config file
-4. `OPENROUTER_API_KEY` present → `"openrouter"`
+4. An OpenRouter key present → `"openrouter"`
 5. Hardcoded `"openrouter"`
 
-Steps 4 and 5 route identically. They differ only in the `source` the route-table gate records.
+An OpenRouter key counts from the environment, config `apiKeys`, the Keychain or a config `op://`
+reference, checked for presence without reading a value (`openRouterKeyPresent`). A key only in a
+1Password Environment or glob import that has not been fetched in this process does not count: a
+presence check never opens the 1Password SDK.
+
+With a catalog, steps 4 and 5 route identically and differ only in the `source` the route-table gate
+records. On the bundled recommended list they differ: step 5 is nobody's choice, so its fallback hop
+is withheld.
 
 **An empty value is an answer, not a gap.** `""` at step 1, 2 or 3 disables the fallback hop and
 stops the search there, so `CLAUDISH_DEFAULT_PROVIDER=` beats a config `x`, and a flag `x` beats
@@ -475,14 +666,39 @@ reader, so a reader added later inherits it:
 
 The rows are moved, never deleted. Only EXACT-id readers consult `allConnections()`:
 `resolveExternalId`'s first step (`publishesWireIdFor`), `findConnection`'s exact step, the
-availability reverse lookup, `allExternalIds`, and `wiresMatchRegistry`, which still validates
-every row. A reader that CHOOSES a wire id reads `aggregators[]` and cannot see an opt-in one.
+availability reverse lookup, and `allExternalIds`. `reconcileWires` still checks every row: it
+walks `aggregators[]` and `optInConnections` both. A reader that CHOOSES a wire id reads `aggregators[]` and cannot see an opt-in one.
 
 A provider whose only connection for a model is a contributor one is not gathered. `--probe`
 shows it as `excluded-by-content-use`. A provider that maps both ids keeps its plain candidate
 and shows no drop. Measured on the pinned generation `g-20261016053727894-8a743761` (1189
 models): three chains changed, and each lost only `zengo@<id>-contributor` (`gemini-4-argon`,
 `muse-spark-1.3`, `muse-spark-1.2`).
+
+Two readers that hold only a wire id apply the suffix rule themselves. A provider-only routing
+entry (no `@`, the fallback hop included) is `excluded-by-content-use` when the wire id it ends on
+is an opt-in id that no ordinary mapped connection of that provider publishes exactly: an unknown
+name kept as typed, a name with a `/` passed through, or a gateway's list answer
+(`isUnvouchedOptInWireId`). Its explanation names the explicit spec that sends the id. The
+transport's effort choice (`chooseModelIdForEffort`) never returns an opt-in id from an effort map,
+for a level or for `off`; the provider's own resolution answers instead.
+
+An opt-in id typed with its provider (`ag@<id>-contributor`, `dv@<id>-contributor`, a
+`provider@model` routing entry) is sent verbatim on every provider. `resolveExternalId` returns it
+right after its exact step, so no model-id, alias, reverse-lookup or suffix step rewrites it, and
+Devin's resolver keeps an exact opt-in uid at any effort. A provider-only entry resolves an opt-in
+id through `resolveImplicitExternalId`, whose step after the exact one reads only the requested
+provider's mapped connections: an id one entry's effort map lists resolves to that entry's base
+id, an id two entries list resolves to nothing (then `excluded-by-content-use`), and another
+provider's effort map is never read. Antigravity's automatic choice (`chooseAntigravityServedModel`)
+and its capacity retry (`handleCapacityExhausted`) never pick an opt-in id from the account's list.
+
+A typed opt-in id is sent verbatim even when the account does not list it: Antigravity
+(`chooseAntigravityServedModel`) and Devin (`DevinModelResolver`) return it first, never a listed
+sibling. Nothing else picks one: Devin's resolver chooses and collapses picker rows over the list
+without opt-in uids, Devin's probe pick (`discoverProbeModel`) skips them and answers no model when
+only opt-in uids are listed, and account-listed gathering (`gatherAccountListed`) makes no candidate
+for an opt-in name.
 
 **Suffix-fallback removal trigger:** models-index publishes `contentUse` on every connection
 (backend task M3, `ai-docs/reports/BACKEND_TASKS_meta_muse_code_route-20261016.md`). Readers with
@@ -499,11 +715,13 @@ A connection names a route binding `(routeId, routeProfileId)`, never a claudish
   The candidate gatherer reads it through `routingProvidersForRoute`, which returns EVERY name
   bound to a route: `z-ai` and `glm` share `z-ai/direct-api` because their keys sit in two
   silos, and the credential filter decides which one serves.
-- **`LOOKUP_ONLY_ROUTE_BINDINGS`: `anthropic`, `moonshotai`, `zen`.** Names that catalog READS
-  ask about (the savings panel's first-party price, the Kimi picker list, a legacy picker value)
-  and that no claudish provider answers to. They are never route candidates. In the routing
-  table they were candidates by accident of spelling: a custom endpoint named `anthropic` would
-  have been gathered for every model Anthropic's native API serves.
+- **`LOOKUP_ONLY_ROUTE_BINDINGS`: `moonshotai`, `zen`.** Names that catalog READS ask about
+  (the Kimi picker list, a legacy picker value) and that no claudish provider answers to. They
+  are never route candidates. In the routing table they were candidates by accident of
+  spelling. `anthropic` sat here until claudish had a provider for Anthropic's native API: then
+  a custom endpoint named `anthropic` would have been gathered for every model that route
+  serves. It is now the Claude API's binding in the routing table, and the savings panel reads
+  its first-party price through the same name.
 
 Reads see both tables (`catalogRouteForProvider`; `catalogReadProvidersForRoute` lists routing
 names first), so each read answers as it did before the split. A name that owns no endpoint and
@@ -513,7 +731,7 @@ no credential silo gets no routing binding, whatever its spelling (CLAUDE.md's i
 
 Claudish refreshes the v3 slim model catalog and `queryPlans` together, pins
 each page to one generation, and stores the complete snapshot in
-`~/.claudish/all-models.json`. A model's `subscriptionPlanIds[]` contains
+`~/.claudish/cloud-models-catalog-v3.json`. A model's `subscriptionPlanIds[]` contains
 commercial plan IDs such as `kimi-code`. The client joins those IDs with a
 plan's exact `route.routeId` and `route.routeProfileId`, then sends the matched
 model connection's `externalModelId` to that transport.
@@ -545,8 +763,10 @@ consent to be billed by it. The rule it replaced (2026-10-16, amended 2026-10-20
 chain, then tried only later subscription hops, so one stale key on a plan the user had stopped
 paying for hid every metered key they held. Billing follows the signing arm of the hop that
 served. Connection faults, the recovery hold and stream failures still hold the chain, so a network
-fault never walks onto metered billing. The mechanism is in `adapters.md` ("A subscription's
-credential failure").
+fault never walks onto metered billing. A model the plan does not carry and a spent allowance
+advance too; for a Codex account pool "spent" means no account is eligible, and a request that
+merely used its one account rotation answers a transient 429 on the same hop instead
+(`accounts.md`). The mechanism is in `adapters.md` ("A subscription's credential failure").
 
 The backend recommendation projection supplies canonical model IDs and exact
 route/profile identities. Claudish resolves them against the generation-pinned
@@ -563,14 +783,48 @@ Name them apart, because they are different KINDS of fact:
 |---|---|---|
 | what it is | the hosted models-index metadata, keyed by canonical model id | the list one provider's discovery endpoint returns for ONE credential |
 | scope | the same for everybody | per account, per key, per seat |
-| lifetime | cached on disk in `~/.claudish/all-models.json` | in memory only, per process |
+| lifetime | cached on disk in `~/.claudish/cloud-models-catalog-v3.json` | on disk per account (at most 72 h); only a list at most 5 min old may deny |
 | owns | model IDENTITY and published plan membership | ENTITLEMENT — which models this key may call |
 
-**A dynamic models catalog is never persisted.** `providers/model-discovery.ts` keeps the
-list in an in-memory `Map` for `CACHE_TTL_MS` (five minutes) and writes nothing to disk;
-Antigravity's dynamic models catalog is likewise in memory (`auth/antigravity-user.ts`). Every disk
-writer holds hosted or credential-free data. A stored per-account list would outlive the
-key or seat that earned it and answer with something no longer true.
+**A dynamic models catalog is persisted per account, and only a live one may deny.** After a
+successful, complete answer, `providers/dynamic-models-catalog.ts` writes the list to
+`~/.claudish/dynamic-models-catalog/<provider>.json` (0600, directory 0700) through
+`dynamic-models-catalog-store.ts`. The entry is keyed by an HMAC-SHA256 of the credential
+identity that would sign, under a local secret in `~/.claudish/dynamic-models-catalog.key`
+(0600). The secret sits outside the directory, so a copied directory cannot be tested against a
+guessed key. A file holds no credential and no URL, and at most 4 accounts per provider.
+
+The ages (`classifyListAge`): `live` up to 5 min, `fresh` up to 24 h, `stale` up to 72 h; an
+older entry is ignored. A stored list of any of those ages may ADD a candidate (an
+account-listed candidate, above) and CONFIRM one (`serves`). Only a `live` list may answer
+`not-served`, whichever process wrote it, for the same account key. When an older list would
+deny, the request path asks the account once and the live answer decides; a launch reads
+`unknown`. The in-memory five-minute list in `providers/model-discovery.ts` stays as the live
+layer. An account whose credential yields no identity material gets plain discovery held in
+memory only, and nothing is written for it.
+
+**The request path waits for missing lists; a launch never does.** `loadChainAccountLists`
+(`routing-rules.ts`) runs before the chain is gathered, for every provider that keeps a list
+and whose credential reads present (no 1Password prompt). A list that is missing or expired is
+fetched for all such providers in parallel, under one bound of `MISSING_LIST_WAIT_MS` (5 s). A
+list that fails or runs out of time is left out, and the chain is built without it. The chain
+is built once from what that returns, and the proxy caches it for the session
+(`fallbackHandlerCache`): a list that lands later changes the next process's chain, never the
+running one. Launch callers (`claude-runner.ts`, `advisor-route-plan.ts`, `team-grid.ts`) route
+with `network: "background"`, which starts those fetches and waits for none. The launch's
+context-window lookup does not wait either: `discoverContextWindow` with `cached-first` answers
+from a stored list, and with none it returns at once and starts one background refresh
+(`cold-account`). `computeMainThreadContextWindow` then takes the cloud models catalog's window.
+
+**What empties or refreshes a list.** A new credential derives a new key and misses. A login or
+logout through the credential authority or `claudish remove` (`accounts-cli/backends/single-login.ts`) deletes the provider's file
+(`forgetAccountModelsLists`). An `unauthorized` answer deletes that account's entry; any other
+failure leaves disk untouched. Refreshes start, without being awaited, on bare-name routing (a
+list older than 24 h, and the chain's own providers past 5 min), on an explicit spec, on
+opening the picker or one of its providers, and on a cross-provider search (the picker's
+all-models scope, MCP `search_models`). A stored list is the account's own answer, bound to its
+credential, not a remembered routing outcome: a spent subscription limit is still never
+remembered.
 
 For a bare name, `route()` asks three questions of each routing-chain candidate, in this
 order, and each may remove it (an explicit `provider@model` skips the first):
@@ -584,8 +838,9 @@ order, and each may remove it (an explicit `provider@model` skips the first):
 2. **Credential** (`hasCredentialsForProvider`). No key, no candidate.
 3. **Availability** (`providerServesModel`, `providers/model-availability.ts`). For a
    provider that declares `modelDiscovery`, a non-empty dynamic models catalog decides:
-   listed is `serves`, unlisted is `not-served`. The cloud models catalog may only
-   confirm, never deny.
+   listed is `serves`, unlisted is `not-served` when the list is live (a stored list older
+   than 5 min is asked again first, or reads `unknown` at launch). The cloud models catalog
+   may only confirm, never deny.
 
 **Only a successful, complete account answer may deny, and a failed refresh denies
 nothing.** Every failure path of `discoverProviderModels` (no credential, 401/403, other
@@ -676,7 +931,7 @@ says so.** `authority.ts:157` registers the Codex composite BEFORE the generic p
 and `:192-205` blocks the generic `ApiKeyCredentialProvider` from claiming the name, so the
 provider that would have been built with `aliases: def.apiKeyAliases` is never built for
 `openai-codex`; the composite's own fallback declares no aliases at all
-(`codex-credential.ts:79-82`). `auth/credentials/equivalence.test.ts:302-305` —
+(`makeCodexCredential()` in `codex-credential.ts`). `auth/credentials/equivalence.test.ts:302-305` —
 *"OPENAI_API_KEY alias alone → false (excluded)"* — asserts it. The alias survives only in
 display and hint code (`tui/providers.ts`, `keychain-command.ts`, `getApiKeyInfo`), which is
 its own cosmetic bug: the config TUI shows `cx@` as key-configured from a key that cannot
@@ -684,9 +939,9 @@ sign it.
 
 The real dual mode is **two hosts**, which is a code fact rather than an inference: OAuth
 (`codex-oauth.json`) signs `chatgpt.com/backend-api/codex/responses`
-(`codex-credential.ts:17`, `:54`), while `OPENAI_CODEX_API_KEY` signs
-`api.openai.com/v1/responses` (`provider-definitions.ts:408`, `:410`), and
-`transport/openai-codex.ts:11-15` documents that OAuth tokens do not work against
+(`CODEX_RESPONSES_ENDPOINT` in `codex-credential.ts`), while `OPENAI_CODEX_API_KEY` signs
+`api.openai.com/v1/responses` (`provider-definitions.ts:408`, `:410`), and the
+`transport/openai-codex.ts` header documents that OAuth tokens do not work against
 `api.openai.com` at all. Whether that second host bills per token was inferred until
 **2026-09-02, when it was measured**: a platform key against exactly that host and path
 returns `200` with `"billing": {"payer": "developer"}` in the response body — the endpoint
@@ -701,16 +956,34 @@ silently under-reports real money. So the answer comes from a probe registered b
 layer (`auth/credentials/billing-probe.ts`, installed only as a side effect of importing
 `auth/credentials/authority.ts`), and every uncertainty resolves toward **metered**:
 
-- The transport records which arm actually signed (`transport/openai-codex.ts` calls
-  `recordSignedArm` at the end of `refreshAuth`). That record is read FIRST, because
-  `refreshAuth` catches every failure and falls through to the plain api-key path — so
-  "OAuth present, api-key signing" is reachable per request whenever a token refresh fails.
+- The transport records which arm actually signed: `OpenAICodexTransport.signRequest()` calls
+  `recordSignedArm` from the ACCEPTED artifact's `arm` (`"oauth"` ⇒ subscription, anything else
+  ⇒ metered), after a pre-record check that rejects a non-OAuth artifact wherever OAuth is
+  reserved, and has no catch. Once an account is configured (a Codex row in
+  `subscriptionAccounts`, enabled or not, or the unsuppressed legacy `codex-oauth.json`) the
+  composite commits to `CodexPoolHalf` and never falls through to `OPENAI_CODEX_API_KEY`: a
+  failed refresh or an unreadable account list is a typed accounts error answered by the shared
+  classifier (`accounts.md`, "The error surface, as built"). Nothing is signed and nothing is
+  recorded, so "OAuth configured, api-key signing" is not reachable; the key signs only when no
+  account is configured. The record is still read FIRST because it is exact for the request
+  that signed (`TokenTracker.getPricing` asks again on every stream delta), while the probe below
+  predicts. The Codex `refreshAuth()` bridge is deleted.
 - Before any request has been signed, the probe answers "which credential WOULD sign" with
-  `CodexOAuth.getInstance().hasCredentials()` — the same predicate the composite uses to pick
-  its primary (`composite-credential.ts:50` → `codex-credential.ts:45-47`). **Never**
-  `hasOAuthCredentials` or `describeSourceSync`: both return true for an `access_token` with
-  an unexpired `expires_at` and no `refresh_token` (`oauth-registry.ts:88-97`), a state where
-  `hasCredentials()` is false and the API key signs.
+  `getAccountRegistry().mayHaveConfiguredAccounts("openai-codex")`: the same presence fact
+  `CodexPoolHalf.isAvailable()` reads, except that an unreadable or invalid account list answers
+  subscription instead of throwing. Safe as money, since that state meters nothing: the request
+  fails with a typed error. A throw from the registered callback is contained as subscription.
+  **Never** `CodexOAuth.hasCredentials()`, `hasOAuthCredentials` or `describeSourceSync`: the
+  first ignores configured rows and suppression, and the other two return true for an
+  `access_token` with an unexpired `expires_at` and no `refresh_token`
+  (`oauth-registry.ts:88-97`), a state where the API key signs.
+- **A failed Codex account list keeps its route candidate.** `applyCandidateFilters` drops a
+  `failed` readiness verdict, which for Codex would send a bare `gpt-*` to the next, metered hop
+  whenever `config.json` was momentarily unreadable. The authority marks a failure caused by the
+  account list with `failureReason: "accounts-list"`, and `isCodexAccountsFailure` keeps that
+  candidate at its position with its diagnostic and unknown availability (no discovery call), so
+  the handler answers the typed 503 (I/O) or 400 (malformed config). Every other failed
+  credential is still filtered.
 - Unregistered probe ⇒ metered. Safe as money; the cost is one suppressed cost warning at
   `routing-rules.ts:413`.
 
@@ -718,3 +991,26 @@ layer (`auth/credentials/billing-probe.ts`, installed only as a side effect of i
 not alias the PAYG `SAKANA_API_KEY`) have no such ambiguity, which is why they sit in the
 plain name set. Adding `openai-codex` to that set as well would short-circuit the probe and
 report `SUB` to every API-key user — do not.
+
+## LM Studio machines through LM Link
+
+With LM Link connected and LM Studio on this machine, the picker lists one row per machine that holds a model: `lms@qwen/qwen3.8-27b~local`, `lms@qwen/qwen3.8-27b~m1`. The `~<machine>` suffix is claudish's and never reaches LM Studio. A server on another host keeps one row per model, because `lms` describes only the machine it runs on.
+
+LM Studio has no per-request device (measured: a `<device>:<model>` name answers 400, a `device` field on the REST load answers 400). `LocalTransport` places the model before the first request (`lmstudio-devices.ts`):
+
+- This machine: `lms load --identifier <model>~local`. `lms load` stays local even with another machine preferred.
+- A linked machine: a REST load with that machine preferred for the duration of the load. A REST load follows the preferred device.
+
+The identifier matters because LM Studio gives two REST-loaded copies the same identifier, and a request names only the identifier. With both copies loaded under that one name, a chat request is served by the preferred device (measured on two Macs through `lastUsedTime`). Nothing in a request can choose otherwise: `lms ps` does tell the copies apart by `deviceIdentifier` and `indexedModelIdentifier`, but a chat request naming either form answers 400 `Invalid model identifier`, and a REST load with an `identifier` field answers 400 `Unrecognized key(s) in object: 'identifier'`. Two instances sharing a name on different machines are refused rather than guessed at. After every load, `lms ps` must show the instance on the requested machine, or the request fails.
+
+A load asks for `unknownContextWindow` (128,000), or the copy's `maxContextLength` when that is lower. `--context-window` and the picker's size dialog replace the request; both end up in `CLAUDISH_CONTEXT_WINDOW`, so the launch window, the load and the status line read one value. The value is a limit: the window Claude Code gets is the lesser of it and the size that loaded. The dialog appears only for a row that reports `maxContextWindow`, which means a load claudish starts itself, and a copy already running offers only the size it runs with. After a load, and for an instance already running, `lms ps` must report at least that size or the request fails with both numbers (measured: `m1` loads with 8,192 when no size is given). An unloaded copy whose maximum is below the default reports that maximum, so Claude Code compacts before the model overflows. A row's `contextCeiling` is its own `max_context_length`; a machine row's is that machine's loaded size, else its stored maximum. A copy loaded on one machine never caps the copy on another.
+
+The preferred device is a setting of the whole Mac, so a linked-machine load runs under one lock directory, `~/.claudish/lmstudio-machine.lock`, shared by every claudish process (`withMachineLock`). `mkdir` takes it, and the owner's pid is written to a draft and renamed into place, so no reader sees a partial owner. Every race in this design was in the takeover of a lock whose owner exited. The rules that settled it:
+
+- A waiter claims a dead lock by linking its pid file inside it: `takeover/pid`, or `after-<pid>` behind a claimant that exited. A link to an existing name fails, so one waiter makes each entry, and no waiter ever deletes another's entry. An expiry by age was wrong: a paused waiter lost its claim and then deleted a later live lock.
+- The claimant checks that the lock is still the one it judged dead (inode, birth time, owner), renames it aside, then deletes the copy. A recursive delete in place empties the directory before it removes it, and a waiter that claims it in between leaves an empty, ownerless lock that every waiter reads as freshly taken.
+- The claim directory is made without recursive `mkdir`, which would make again a lock another waiter removed. A copy left aside by a claimant that exited is removed by the next waiter.
+
+Measured: eight processes placing a model five times each from a dead lock, 15 of 15 runs with never more than one process inside and no lock left; the same code deleting in place stalled 2 of 15.
+
+A request whose placement failed must not be sent, because its payload still names `model~machine`, which LM Studio does not serve. One transport serves concurrent requests, so the failure is recorded in the payload, not on the transport: `model` becomes `<model>~<machine> (not placed #<n>)`, and `transformPayload` refuses that payload with its own request's error. The model spec cannot serve as the mark, because a copy on this Mac is placed under exactly `<model>~local`. The probes and the placement sign with the API key before the request's own signing lease exists, so `refreshAuth` holds a lease of its own, and each probe adds the key it signs with.

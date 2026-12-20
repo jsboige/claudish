@@ -1,5 +1,5 @@
 import type { ChildProcess } from "node:child_process";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   chmodSync,
@@ -16,12 +16,34 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { isatty } from "node:tty";
 import { lookupModelForProvider } from "./adapters/model-catalog.js";
+import { claudeCodeConfigDir } from "./auth/claude-code-facts.js";
+import {
+  type ClaudeCodeLoginDeps,
+  type KeychainCredentialProbe,
+  defaultKeychainAnthropicProbe,
+  hasClaudeCodeLogin,
+} from "./auth/claude-code-login.js";
+import {
+  CLAUDISH_PLACEHOLDER_API_KEY,
+  CLAUDISH_PLACEHOLDER_AUTH_TOKEN,
+  isClaudishPlaceholderCredential,
+} from "./auth/claudish-placeholder.js";
 import type { ChildAuthControl, ChildAuthSource } from "./child-auth-types.js";
 import { classifierPassthroughEnabled } from "./classifier-passthrough.js";
 import { ENV } from "./config.js";
+import { applyProxyFastModeGates, scrubInheritedFastModeGates } from "./fast-mode-gates.js";
+import { CLAUDE_LOGIN_BEARER } from "./handlers/shared/anthropic-forward.js";
+import {
+  HARNESS_GATEWAY_OFF_VAR,
+  type HarnessGatewaySetting,
+  applyHarnessGateway,
+  harnessGatewayNotice,
+  resolveHarnessGateway,
+  scrubInheritedHarnessGatewayTarget,
+} from "./harness-gateway.js";
 import { getHookEngine } from "./hooks/index.js";
 import { InProcessSink, setProcessSink } from "./hooks/injection/sinks.js";
 import { sessionHooksNeedBinding } from "./hooks/session/binding.js";
@@ -33,18 +55,28 @@ import {
 } from "./hooks/session/interactive-launch.js";
 import { type NoSurfaceSession, startNoSurfaceSession } from "./hooks/session/no-surface.js";
 import {
+  applyHostManagedMarker,
+  applyHostRouting,
+  scrubInheritedHostRouting,
+} from "./host-routing-env.js";
+import {
   STRIPPED_CHILD_VARS,
   magmuxPaneCapability,
   planMagmuxWrap,
 } from "./launcher/magmux-wrapper.js";
+import type { ModelPickerSources } from "./launcher/model-lineup.js";
 // Aliased: runClaudeWithProxy declares its own local `log` (a quiet-aware
 // console printer), and an unaliased import would be shadowed inside it.
 import { log as debugLog, logStderr } from "./logger.js";
+import { type ModelVarsScrub, recordModelVars, scrubInheritedModelVars } from "./model-vars-env.js";
 import { PANE_LAUNCH_VARS, isPaneChild } from "./pane/child-env.js";
 import { flagsRemoveRead } from "./pane/pane-launch.js";
+import { killStillLiveMembers, snapshotDescendants, waitForExit } from "./process-tree.js";
 import { loadConfig } from "./profile-config.js";
-import { discoverContextWindow } from "./providers/model-discovery.js";
+import { contextWindowLimit } from "./providers/context-window-limit.js";
+import { LIVE_DISCOVERY_BOUND_MS, discoverContextWindow } from "./providers/model-discovery.js";
 import { parseModelSpec } from "./providers/model-parser.js";
+import { nativeRouteFor } from "./providers/native-route.js";
 import { getProviderByName } from "./providers/provider-definitions.js";
 import { route } from "./providers/routing-rules.js";
 import {
@@ -55,10 +87,15 @@ import {
 import { applyRetryWatchdog, recoverySurfaceAllowed } from "./recovery/settings.js";
 import { projectsDir } from "./session/session-discovery.js";
 import { assignedTokenFile, resolveTokenFilePath } from "./session/token-file.js";
+import { signalExitCode } from "./signal-exit-code.js";
+import { claimSignalExit } from "./signal-owner.js";
 import { setClaudeCodeRunning } from "./telemetry.js";
 import { beginTerminalIsolation } from "./terminal-isolation.js";
 import { getThemeMode } from "./theme/theme-mode.js";
-import type { ClaudishConfig } from "./types.js";
+import type { ClaudeLaunch, ClaudishConfig } from "./types.js";
+
+/** The `modelPicker` value claudish hands Claude Code on a launch with a /model lineup. */
+type ModelPickerValue = NonNullable<ClaudishConfig["modelLineup"]>["picker"];
 
 /**
  * Terminal-isolation state for the running session. Module-level because the
@@ -89,14 +126,19 @@ function releaseTerminalIsolation(): void {
 }
 
 /**
- * Check if any resolved model mapping targets a native Anthropic model: a name
- * Claude Code owns (`claude-*`, `opus`, `opusplan`, `sonnet[1m]`, …), which the
- * parser attributes to native-anthropic. When true, placeholder auth tokens must
+ * Check if any resolved model mapping targets a native Anthropic model: the
+ * proxy's native decision, a name Claude Code owns (`claude-*`, `opus`,
+ * `opusplan`, `sonnet[1m]`, …) or `claude@` before one. A `claude@` whose inner
+ * name is not Claude Code's (`claude@gpt-6`) does not count: nothing serves it,
+ * so it must not switch a launch onto native auth. When true, placeholder auth tokens must
  * NOT be set — Claude Code needs its real subscription credentials so
  * NativeHandler can forward them to api.anthropic.com. Any other bare name
  * (`o4-mini`) is routed by the proxy, so it does not count.
+ *
+ * A launch that only lists providers (`--model devin@`, no full spec, no tier)
+ * counts too: it starts on Claude's default model ({@link startsOnClaudeSubscription}).
  */
-function hasNativeAnthropicMapping(config: ClaudishConfig): boolean {
+export function hasNativeAnthropicMapping(config: ClaudishConfig): boolean {
   const models = [
     config.model,
     config.modelOpus,
@@ -104,39 +146,55 @@ function hasNativeAnthropicMapping(config: ClaudishConfig): boolean {
     config.modelHaiku,
     config.modelSubagent,
   ];
-  return models.some((m) => m && parseModelSpec(m).provider === "native-anthropic");
+  return models.some((m) => m && nativeRouteFor(m) !== null) || startsOnClaudeSubscription(config);
 }
 
-/** Existence-only probe for an OS-credential-store Anthropic OAuth item. */
-export type KeychainCredentialProbe = () => boolean;
-
-// Startup-only memo (see hasResolvableAnthropicAuth call graph — at most a couple of
-// evaluations per launch). Tests inject their own probe, so this stays inert there.
-let macosKeychainAnthropicResult: boolean | undefined;
+/**
+ * A launch with listing entries (`--model devin@`) and no start model: no full
+ * `--model` spec, no routing chain, no profile tier, not `--monitor`. Claude
+ * Code starts on Claude's default model, on the user's own Claude login, and
+ * the listed providers' models are picked from `/model`.
+ */
+export function startsOnClaudeSubscription(config: ClaudishConfig): boolean {
+  if ((config.modelListings?.length ?? 0) === 0) return false;
+  if (config.monitor) return false;
+  if (config.model || (config.modelChain?.length ?? 0) > 0) return false;
+  const tiers = [config.modelOpus, config.modelSonnet, config.modelHaiku, config.modelSubagent];
+  return !tiers.some((m) => typeof m === "string" && m.length > 0);
+}
 
 /**
- * Existence-only probe for Claude Code's macOS login-Keychain OAuth item (service
- * "Claude Code-credentials"). Returns true iff the item is present. Uses
- * `security find-generic-password` WITHOUT `-w`, so it never requests the secret,
- * needs no Keychain-access prompt, and never touches the token — Claude Code itself
- * still forwards the OAuth once claudish skips the placeholder key. Non-darwin → false
- * (returns before spawning). Best-effort: any error (security absent, non-zero exit,
- * item missing) → false.
+ * One debug line naming how a Claude launch's child is authenticated: which
+ * credential variables it holds (absent, claudish's placeholder, or set),
+ * whether it is host-managed, and who signs its requests. Names and states
+ * only, never a value: `keySource` is where the Claude API launch's key was
+ * found (`macOS Keychain`), a label.
  */
-export const defaultKeychainAnthropicProbe: KeychainCredentialProbe = () => {
-  if (process.platform !== "darwin") return false;
-  if (macosKeychainAnthropicResult !== undefined) return macosKeychainAnthropicResult;
-  try {
-    // Existence only — NO `-w`, so no secret is requested and no Keychain prompt appears.
-    const res = spawnSync("security", ["find-generic-password", "-s", "Claude Code-credentials"], {
-      stdio: "ignore",
-    });
-    macosKeychainAnthropicResult = !res.error && res.status === 0;
-  } catch {
-    macosKeychainAnthropicResult = false;
-  }
-  return macosKeychainAnthropicResult;
-};
+export function claudeLaunchAuthLine(
+  launch: ClaudeLaunch,
+  env: Record<string, string | undefined>,
+  keySource?: string
+): string {
+  const state = (name: string): string => {
+    const value = env[name];
+    if (!value) return "absent";
+    return isClaudishPlaceholderCredential(name, value) ? "placeholder" : "set";
+  };
+  const hostManaged = env[ENV.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST] ? "1" : "0";
+  const signer =
+    launch === "subscription" ? "login-only" : `proxy(${keySource ?? "unknown source"})`;
+  const loginMethod = launch === "api" ? " forceLoginMethod=console" : "";
+  return (
+    `[claude-runner] child auth: launch=${launch} ` +
+    `ANTHROPIC_API_KEY=${state("ANTHROPIC_API_KEY")} ` +
+    `ANTHROPIC_AUTH_TOKEN=${state("ANTHROPIC_AUTH_TOKEN")} ` +
+    `host-managed=${hostManaged}${loginMethod} signer=${signer}`
+  );
+}
+
+// The Claude Code login probe lives in a leaf module the pickers can import;
+// re-exported here for the launcher's existing importers.
+export { type KeychainCredentialProbe, defaultKeychainAnthropicProbe };
 
 /**
  * Does the user explicitly want their real ANTHROPIC_API_KEY used, accepting
@@ -150,11 +208,18 @@ export const defaultKeychainAnthropicProbe: KeychainCredentialProbe = () => {
  *
  * A config read failure must never block launch, so it degrades to "not opted
  * in" — the safe direction, since that only ever avoids spending money.
+ *
+ * A launch whose user named the Claude subscription explicitly (`claude@<id>`
+ * as a pane child's model or as any tier, kept as `claudeSubscriptionPin`)
+ * never opts in: an explicit
+ * subscription spec is not consent to the metered API, whatever the flag, the
+ * environment or the config file says.
  */
-function wantsAnthropicApiBilling(
-  config: ClaudishConfig,
+export function wantsAnthropicApiBilling(
+  config: Pick<ClaudishConfig, "anthropicApiBilling" | "claudeSubscriptionPin">,
   env: NodeJS.ProcessEnv = process.env
 ): boolean {
+  if (config.claudeSubscriptionPin) return false;
   if (config.anthropicApiBilling) return true;
 
   const raw = env[ENV.CLAUDISH_ANTHROPIC_API_BILLING];
@@ -172,36 +237,67 @@ function wantsAnthropicApiBilling(
  * Code, so the session bills to the claude.ai subscription instead of the
  * metered API?
  *
- * Gated on `hasNativeAnthropicMapping`, NOT on the wider
- * `shouldPreserveNativeAuth`. The two differ for exactly one case: classifier
- * passthrough enabled with no native role mapping. There, a real
- * ANTHROPIC_API_KEY may be the user's ONLY Anthropic credential, so hiding it
- * would strand the very request the passthrough exists to serve — the login
- * gate `hasResolvableAnthropicAuth` was added to avoid. The exposure that buys
- * is bounded: under classifier-only passthrough the main loop runs on a foreign
- * provider, so the sole traffic that key can bill is the classifier call.
+ * Never when there is no key, or when API billing is opted in. Always on a
+ * launch with a native Claude role mapping: Claude Code talks to Anthropic for
+ * that role, and the key would override the user's login.
+ *
+ * On a classifier-only passthrough launch (no native mapping), only when Claude
+ * Code holds a login of its own ({@link hasClaudeCodeLogin}, presence only, no
+ * secret read). A key left in the child signs more than the classifier call: the
+ * vision proxy forwards the inbound `x-api-key` to Anthropic for image
+ * descriptions, and a launch with role mappings and no default model passes an
+ * unmapped Claude name through on the inbound credential. With the key hidden
+ * and a login present, the classifier and a passed-through Claude name bill the
+ * subscription instead. The vision proxy does not: it reads only `x-api-key`
+ * (`extractAuthHeaders` in handlers/composed-handler.ts, services/vision-proxy.ts),
+ * never the login bearer, so it has no key and the images sent to a non-vision
+ * main model are stripped. The startup notice says so
+ * ({@link hiddenAnthropicKeyNotice}). With no login the key may be the user's
+ * ONLY Anthropic credential, and hiding it would strand the classifier request
+ * at the login gate `hasResolvableAnthropicAuth` exists to avoid, so it stays.
+ *
+ * `loginDeps` defaults to reading `env`, the child's environment.
  *
  * Split out of runClaudeWithProxy purely so this rule is testable — that
  * function spawns a process and cannot be exercised directly.
  */
 export function shouldHideIncidentalAnthropicKey(
   config: ClaudishConfig,
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  loginDeps: ClaudeCodeLoginDeps = { env }
 ): boolean {
-  if (!hasNativeAnthropicMapping(config)) return false;
   if (!env.ANTHROPIC_API_KEY) return false;
-  return !wantsAnthropicApiBilling(config, env);
+  const nativeMapping = hasNativeAnthropicMapping(config);
+  if (!nativeMapping && !classifierPassthroughEnabled(config)) return false;
+  if (wantsAnthropicApiBilling(config, env)) return false;
+  if (nativeMapping) return true;
+  return hasClaudeCodeLogin(loginDeps);
 }
 
 /**
- * The placeholder ANTHROPIC_API_KEY claudish puts in a PROXIED child's env. Its only
- * job is suppressing Claude Code's login dialog; the proxy handles real auth.
+ * The startup notice for a real ANTHROPIC_API_KEY hidden from the child
+ * ({@link shouldHideIncidentalAnthropicKey}). `nativeMapping` is true on a
+ * launch with a native Claude role mapping. On a classifier-only launch the
+ * notice also says image descriptions are off: the vision proxy signs only with
+ * the inbound `x-api-key`, which the child no longer sends.
  */
-export const CLAUDISH_PLACEHOLDER_API_KEY =
-  "sk-ant-api03-placeholder-not-used-proxy-handles-auth-with-openrouter-key-xxxxxxxxxxxxxxxxxxxxx";
+export function hiddenAnthropicKeyNotice(config: ClaudishConfig, nativeMapping: boolean): string {
+  return (
+    `[claudish]   ANTHROPIC_API_KEY found but hidden so it can't override ${nativeMapping ? "that subscription" : "your Claude Code subscription"} · ` +
+    (nativeMapping ? "" : "image descriptions for a non-vision main model are off · ") +
+    (config.claudeSubscriptionPin
+      ? "use anthropic@<id> to bill the Claude API instead"
+      : "use --anthropic-api-billing (or anthropicApiBilling: true) to bill the API instead")
+  );
+}
 
-/** The placeholder ANTHROPIC_AUTH_TOKEN paired with CLAUDISH_PLACEHOLDER_API_KEY. */
-export const CLAUDISH_PLACEHOLDER_AUTH_TOKEN = "placeholder-token-not-used-proxy-handles-auth";
+// claudish's placeholder credentials live in a leaf module the credential layer
+// can import; re-exported here for the launcher's existing importers.
+export {
+  CLAUDISH_PLACEHOLDER_API_KEY,
+  CLAUDISH_PLACEHOLDER_AUTH_TOKEN,
+  isClaudishPlaceholderCredential,
+};
 
 /**
  * Pure proxy mode's placeholder credentials. The token alone suppresses Claude Code's
@@ -246,14 +342,15 @@ export function scrubInheritedClaudishPlaceholders(env: NodeJS.ProcessEnv): { re
 }
 
 /**
- * Is `value` claudish's OWN placeholder for the env variable `name`? Only an exact
- * match counts, and only for the variable that placeholder belongs to. Every other
- * value, including unset, is not a placeholder.
+ * A launch on the user's own login removes the host-routing pair a parent proxy-auth
+ * session set: under the host marker Claude Code ignores the stored claude.ai login.
+ * A pair the user set (no claudish marker) stays.
  */
-export function isClaudishPlaceholderCredential(name: string, value: string | undefined): boolean {
-  if (name === "ANTHROPIC_API_KEY") return value === CLAUDISH_PLACEHOLDER_API_KEY;
-  if (name === "ANTHROPIC_AUTH_TOKEN") return value === CLAUDISH_PLACEHOLDER_AUTH_TOKEN;
-  return false;
+function removeInheritedHostRouting(env: NodeJS.ProcessEnv): void {
+  const { removed } = scrubInheritedHostRouting(env);
+  if (removed.length > 0) {
+    debugLog(`[claude-runner] Removed inherited host-routing variables: ${removed.join(", ")}`);
+  }
 }
 
 /** Set, non-empty, and not claudish's own placeholder. */
@@ -269,24 +366,13 @@ function isRealAnthropicEnvCredential(
  * Does the environment carry a resolvable Anthropic credential? Used to decide
  * whether classifier passthrough can safely preserve Claude Code's real auth
  * (skipping the placeholder key) without stranding Claude Code at a login gate.
- * Checks, in order: env tokens (ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN), Claude
- * Code's OAuth credentials file (~/.claude/.credentials.json), and — on macOS — the
- * login Keychain item Claude Code stores its OAuth in ("Claude Code-credentials",
- * existence-only; the secret is never read). Deps are injectable for hermetic tests.
- *
- * TODO: Windows/Linux may also keep the OAuth in an OS credential store (Credential
- * Manager / libsecret) rather than the file; only the macOS Keychain is covered so far.
+ * Checks, in order: env tokens (ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN), then a
+ * Claude Code login (`hasClaudeCodeLogin`: a real CLAUDE_CODE_OAUTH_TOKEN, the OAuth
+ * credentials file, or — on macOS — the login Keychain item, existence-only; the
+ * secret is never read). Deps are injectable for hermetic tests.
  */
-export function hasResolvableAnthropicAuth(
-  deps: {
-    env?: NodeJS.ProcessEnv;
-    fileExists?: (path: string) => boolean;
-    keychainProbe?: KeychainCredentialProbe;
-  } = {}
-): boolean {
+export function hasResolvableAnthropicAuth(deps: ClaudeCodeLoginDeps = {}): boolean {
   const env = deps.env ?? process.env;
-  const fileExists = deps.fileExists ?? existsSync;
-  const keychainProbe = deps.keychainProbe ?? defaultKeychainAnthropicProbe;
   // claudish's own placeholders leak from a parent proxied session into every
   // process it starts. They authenticate nothing, so they do not count.
   if (
@@ -295,8 +381,7 @@ export function hasResolvableAnthropicAuth(
   ) {
     return true;
   }
-  if (fileExists(join(homedir(), ".claude", ".credentials.json"))) return true;
-  return keychainProbe();
+  return hasClaudeCodeLogin(deps);
 }
 
 /**
@@ -358,8 +443,16 @@ export type { ChildAuthControl, ChildAuthSource } from "./child-auth-types.js";
 /** Injectable reads for {@link childAuthControl}; defaults read the real files. */
 export interface ChildAuthControlDeps {
   readFile?: (path: string) => string;
+  /** What a path is: a directory, a file, or nothing. Finds the `.git` entry. */
+  pathKind?: (path: string) => "dir" | "file" | undefined;
   cwd?: string;
   home?: string;
+  /**
+   * The Claude Code login probes {@link shouldHideIncidentalAnthropicKey} uses.
+   * Their `env` defaults to the child's (with `HOME` from `home` when given) and
+   * their `cwd` to `cwd`.
+   */
+  loginDeps?: ClaudeCodeLoginDeps;
 }
 
 /**
@@ -383,8 +476,9 @@ export interface ChildAuthControlDeps {
  *      `shouldHideIncidentalAnthropicKey`;
  *   3. ANTHROPIC_CUSTOM_HEADERS carries no auth header;
  *   4. no Claude Code settings layer claudish can read — managed settings, the
- *      user file (and `$CLAUDE_CONFIG_DIR/settings.json`), the project and
- *      project-local files, and every `--settings` value in either spelling —
+ *      user file (`$CLAUDE_CONFIG_DIR/settings.json` when set, else
+ *      `~/.claude/settings.json`), the project file, the project-local files (the main checkout's and the working directory's,
+ *      {@link localSettingsFiles}), and every `--settings` value in either spelling —
  *      names an `apiKeyHelper` or sets an Anthropic credential in its `env`
  *      block, and no `--settings` value the child receives is unreadable.
  *
@@ -398,7 +492,10 @@ export function childAuthControl(
   env: NodeJS.ProcessEnv = process.env,
   deps: ChildAuthControlDeps = {}
 ): ChildAuthControl {
-  if (isProxyAuthMode(config)) {
+  // A Claude API launch hands the child claudish's placeholder token, and the
+  // proxy signs every request with the launch's key: the bearer it sends is
+  // never a login.
+  if (config.claudeLaunch === "api" || isProxyAuthMode(config)) {
     return { controlled: false, reason: "proxy-auth", where: "environment" };
   }
   // The shouldPreserveNativeAuth branch keeps what the monitor branch deletes.
@@ -408,7 +505,7 @@ export function childAuthControl(
     }
     if (
       isRealAnthropicEnvCredential(env, "ANTHROPIC_API_KEY") &&
-      !shouldHideIncidentalAnthropicKey(config, env)
+      !shouldHideIncidentalAnthropicKey(config, env, childLoginDeps(env, deps))
     ) {
       return { controlled: false, reason: "user-api-key", where: "environment" };
     }
@@ -430,6 +527,147 @@ export function childAuthControl(
     if (reason) return { controlled: false, reason, where };
   }
   return { controlled: true };
+}
+
+/**
+ * The login probes for the child: the injected ones, reading the child's
+ * environment (its `HOME` replaced by an injected home) from the launch's
+ * working directory unless they name their own.
+ */
+function childLoginDeps(env: NodeJS.ProcessEnv, deps: ChildAuthControlDeps): ClaudeCodeLoginDeps {
+  const childEnv = deps.home === undefined ? env : { ...env, HOME: deps.home };
+  return {
+    env: childEnv,
+    ...(deps.cwd === undefined ? {} : { cwd: deps.cwd }),
+    ...deps.loginDeps,
+  };
+}
+
+/**
+ * One thing a Claude Code settings layer (or the launch environment) does to
+ * the credential the child signs with. `where` is a path, `--settings` (with its
+ * occurrence), or `environment`; never a value.
+ */
+export interface SettingsFinding {
+  where: string;
+  kind:
+    | "api-key"
+    | "api-key-helper"
+    | "auth-token"
+    | "custom-headers-auth"
+    | "base-url"
+    | "unreadable";
+}
+
+/**
+ * EVERY credential finding of EVERY layer `childAuthControl` reads (managed,
+ * the one user file, project, project-local, every `--settings`
+ * occurrence), each layer independently: a token in a layer does not hide a
+ * helper in it, and an earlier layer does not hide a later one. A `--settings`
+ * value that cannot be read or parsed is an `unreadable` finding, the one the
+ * merge drops included: the merge reads that value again later, and a value
+ * this check could not read is never assumed to hand the child nothing. The launch
+ * environment's ANTHROPIC_CUSTOM_HEADERS is one more layer, `environment`. Its
+ * own ANTHROPIC_API_KEY is not a finding: every launch branch deletes or hides
+ * it before spawning.
+ *
+ * `childAuthControl` keeps its first-match loop: it answers one question,
+ * controlled or not. This answers the Claude subscription's: may any of these
+ * hand the child an API key to sign with instead of the login?
+ */
+export function settingsCredentialFindings(
+  config: ClaudishConfig,
+  env: NodeJS.ProcessEnv = process.env,
+  deps: ChildAuthControlDeps = {}
+): SettingsFinding[] {
+  const findings: SettingsFinding[] = [];
+  if (customHeadersSignWithKey(env.ANTHROPIC_CUSTOM_HEADERS)) {
+    findings.push({ where: "environment", kind: "custom-headers-auth" });
+  }
+  const layers = claudeSettingsLayers(
+    config.claudeArgs ?? [],
+    env,
+    deps,
+    settingsArgScopeOf(config)
+  );
+  for (const layer of layers) {
+    // A `--settings` file is named by its path, which the user can open and edit.
+    const where = layer.file ?? layer.where;
+    if (layer.settings === null) {
+      findings.push({ where, kind: "unreadable" });
+      continue;
+    }
+    for (const kind of settingsFindingKinds(layer.settings)) findings.push({ where, kind });
+  }
+  return findings;
+}
+
+/**
+ * The `--settings` occurrences (either spelling) that set `forceLoginMethod:
+ * "claudeai"`, as `where` labels, never a value. A `--settings` value sits at
+ * the same CLI tier as claudish's overlay and the merge keeps the user's own
+ * `forceLoginMethod`, so such a value overrides the overlay's `console`; lower
+ * tiers (user, project, local) are outranked by the overlay.
+ */
+export function settingsArgsForcingClaudeAi(
+  config: ClaudishConfig,
+  deps: ChildAuthControlDeps = {}
+): string[] {
+  const readFile = deps.readFile ?? ((path: string) => readFileSync(path, "utf-8"));
+  const occurrences = settingsArgOccurrences(config.claudeArgs ?? []);
+  const found: string[] = [];
+  occurrences.forEach((occurrence, i) => {
+    if (!occurrence.value) return;
+    const settings = readSettingsSource(occurrence.value, readFile);
+    if (settings?.forceLoginMethod !== "claudeai") return;
+    found.push(occurrences.length > 1 ? `--settings (occurrence ${i + 1})` : "--settings");
+  });
+  return found;
+}
+
+/** Every finding one parsed settings object holds, in a fixed order. */
+function settingsFindingKinds(settings: Record<string, unknown>): SettingsFinding["kind"][] {
+  const env =
+    settings.env && typeof settings.env === "object"
+      ? (settings.env as Record<string, unknown>)
+      : {};
+  const realValue = (name: "ANTHROPIC_AUTH_TOKEN" | "ANTHROPIC_API_KEY"): boolean => {
+    const value = env[name];
+    return (
+      typeof value === "string" &&
+      value.trim().length > 0 &&
+      !isClaudishPlaceholderCredential(name, value)
+    );
+  };
+  const kinds: SettingsFinding["kind"][] = [];
+  if (realValue("ANTHROPIC_API_KEY")) kinds.push("api-key");
+  if (typeof settings.apiKeyHelper === "string" && settings.apiKeyHelper.trim()) {
+    kinds.push("api-key-helper");
+  }
+  if (customHeadersSignWithKey(env.ANTHROPIC_CUSTOM_HEADERS)) kinds.push("custom-headers-auth");
+  if (realValue("ANTHROPIC_AUTH_TOKEN")) kinds.push("auth-token");
+  if (typeof env.ANTHROPIC_BASE_URL === "string" && env.ANTHROPIC_BASE_URL.trim()) {
+    kinds.push("base-url");
+  }
+  return kinds;
+}
+
+/**
+ * True when an ANTHROPIC_CUSTOM_HEADERS value (one `Name: value` per line)
+ * attaches a key to every request: an `x-api-key`, or an `authorization` that
+ * is not a Claude login bearer.
+ */
+function customHeadersSignWithKey(value: unknown): boolean {
+  if (typeof value !== "string" || !value) return false;
+  for (const line of value.split(/\r?\n/)) {
+    const colon = line.indexOf(":");
+    if (colon <= 0) continue;
+    const name = line.slice(0, colon).trim().toLowerCase();
+    const headerValue = line.slice(colon + 1).trim();
+    if (name === "x-api-key") return true;
+    if (name === "authorization" && !CLAUDE_LOGIN_BEARER.test(headerValue)) return true;
+  }
+  return false;
 }
 
 /** One `--settings` occurrence in the passthrough args, in either spelling. */
@@ -459,6 +697,39 @@ function settingsArgOccurrences(args: readonly string[]): SettingsArgOccurrence[
     }
   }
   return out;
+}
+
+/**
+ * Which passthrough `--settings` values a settings discovery reads.
+ * `"first"`: the value after the first `--settings` token, the launch with no
+ * listing entry. `"every"`: every occurrence in both spellings, argv order, the
+ * ones {@link mergeEverySettingsArg} merges on a launch with a /model lineup.
+ */
+export type SettingsArgScope = "first" | "every";
+
+/** The scope that matches what `mergeUserSettingsIfPresent` will merge for this launch. */
+export function settingsArgScopeOf(config: Pick<ClaudishConfig, "modelLineup">): SettingsArgScope {
+  return config.modelLineup?.picker ? "every" : "first";
+}
+
+/** How a settings discovery reads this launch. Every field defaults to the running process. */
+export interface SettingsDiscoveryOptions {
+  /** Which `--settings` values the merge takes; {@link settingsArgScopeOf} for a launch. */
+  scope?: SettingsArgScope;
+  /** The environment the child inherits (`CLAUDE_CONFIG_DIR`, `HOME`). */
+  env?: NodeJS.ProcessEnv;
+  deps?: ChildAuthControlDeps;
+}
+
+/** The settings layers a discovery reads: those the child receives, launched from `cwd`. */
+function discoverySettingsLayers(
+  claudeArgs: readonly string[],
+  cwd: string,
+  { scope = "first", env = process.env, deps = {} }: SettingsDiscoveryOptions
+): SettingsLayer[] {
+  return claudeSettingsLayers(claudeArgs, env, { ...deps, cwd }, scope).filter(
+    (layer) => !layer.droppedByMerge
+  );
 }
 
 /** The auth header names (lowercase) an ANTHROPIC_CUSTOM_HEADERS value (one `Name: value` per line) sets. */
@@ -514,7 +785,8 @@ function settingsAuthSource(settings: Record<string, unknown>): ChildAuthSource 
  * A missing, unreadable or malformed settings FILE is skipped (Claude Code does
  * not apply a file it cannot parse either). `where` is the path, or `--settings`.
  *
- * `--settings` values follow the launcher exactly (`runClaudeWithProxy`):
+ * `--settings` values follow the launcher exactly (`runClaudeWithProxy`), under
+ * the launch's {@link SettingsArgScope}. Scope `"first"`:
  * `mergeUserSettingsIfPresent` takes only the FIRST two-token `--settings <v>`
  * (`indexOf`), merges it into claudish's temp file and splices it out — when it
  * cannot be parsed it is dropped, so the child never sees it and it is skipped
@@ -522,40 +794,383 @@ function settingsAuthSource(settings: Record<string, unknown>): ChildAuthSource 
  * `--settings=<v>`) is forwarded to the child verbatim with the passthrough
  * args, so each one is inspected, and one claudish cannot read or parse is
  * returned with `settings: null` — the child may still apply it, and unknown
- * provenance never counts as controlled (A1).
+ * provenance never counts as controlled (A1). Scope `"every"` (a launch with a
+ * /model lineup): {@link mergeEverySettingsArg} merges and splices EVERY
+ * occurrence, so each readable one is a merged layer and each unreadable one is
+ * dropped.
  */
 function readableClaudeSettingsLayers(
   config: ClaudishConfig,
   env: NodeJS.ProcessEnv,
   deps: ChildAuthControlDeps
-): Array<{ where: string; settings: Record<string, unknown> | null }> {
+): SettingsLayer[] {
+  return claudeSettingsLayers(
+    config.claudeArgs ?? [],
+    env,
+    deps,
+    settingsArgScopeOf(config)
+  ).filter((layer) => !layer.droppedByMerge);
+}
+
+/**
+ * {@link readableClaudeSettingsLayers}, plus each `--settings` value the merge
+ * splices out because it cannot be read or parsed, marked `droppedByMerge`.
+ * `scope` names the values the merge takes, the same rule
+ * {@link mergeUserSettingsIfPresent} follows for this launch.
+ */
+function claudeSettingsLayers(
+  claudeArgs: readonly string[],
+  env: NodeJS.ProcessEnv,
+  deps: ChildAuthControlDeps,
+  scope: SettingsArgScope
+): SettingsLayer[] {
   const readFile = deps.readFile ?? ((path: string) => readFileSync(path, "utf-8"));
-  const home = deps.home ?? homedir();
+  // Claude Code finds its home in `HOME` first, so a non-empty `env.HOME` wins
+  // over `homedir()`; an injected home wins over both.
+  const home = deps.home ?? (env.HOME ? env.HOME : homedir());
   const cwd = deps.cwd ?? process.cwd();
-  const files = [
-    managedSettingsPath(),
-    join(home, ".claude", "settings.json"),
-    ...(env.CLAUDE_CONFIG_DIR ? [join(env.CLAUDE_CONFIG_DIR, "settings.json")] : []),
-    join(cwd, ".claude", "settings.json"),
-    join(cwd, ".claude", "settings.local.json"),
+  // A layer `--setting-sources` turns off hands the child nothing, so it is not
+  // inspected. Managed settings and every `--settings` value apply whatever it says.
+  const enabled = enabledSettingSources(claudeArgs);
+  const on = (source: SettingSource): boolean => enabled === null || enabled.has(source);
+  const files: Array<[string, SettingsTier]> = [
+    [managedSettingsPath(), "managed"],
+    ...(on("user")
+      ? [[userSettingsFile(env.CLAUDE_CONFIG_DIR, home, cwd), "user"] as [string, SettingsTier]]
+      : []),
+    ...(on("project")
+      ? [[join(cwd, ".claude", "settings.json"), "project"] as [string, SettingsTier]]
+      : []),
+    ...(on("local") ? localSettingsFiles(cwd, readFile, deps.pathKind ?? statPathKind) : []),
   ];
-  const layers: Array<{ where: string; settings: Record<string, unknown> | null }> = [];
-  for (const file of files) {
+  const layers: SettingsLayer[] = [];
+  for (const [file, tier] of files) {
     const settings = readSettingsSource(file, readFile);
-    if (settings) layers.push({ where: file, settings });
+    if (settings) layers.push({ where: file, settings, tier });
   }
-  const occurrences = settingsArgOccurrences(config.claudeArgs ?? []);
-  const merged = occurrences.find((o) => o.spelling === "separate");
+  const occurrences = settingsArgOccurrences(claudeArgs);
+  const first = occurrences.find((o) => o.spelling === "separate");
+  const isMerged = (occurrence: SettingsArgOccurrence): boolean =>
+    scope === "every" || occurrence === first;
   occurrences.forEach((occurrence, i) => {
     // `where` never carries the value: an inline `--settings` may hold a secret.
     const where = occurrences.length > 1 ? `--settings (occurrence ${i + 1})` : "--settings";
     // Merge's own guard: a missing or empty value is neither merged nor read.
     if (!occurrence.value) return;
     const settings = readSettingsSource(occurrence.value, readFile);
-    if (occurrence === merged && !settings) return; // dropped by the merge
-    layers.push({ where, settings });
+    const file = isInlineSettings(occurrence.value) ? {} : { file: occurrence.value };
+    if (isMerged(occurrence) && !settings) {
+      layers.push({ where, settings, tier: "cli", droppedByMerge: true, ...file });
+      return;
+    }
+    const mergedMark = isMerged(occurrence) ? { merged: true as const } : {};
+    layers.push({ where, settings, tier: "cli", ...file, ...mergedMark });
   });
   return layers;
+}
+
+/**
+ * The user settings file Claude Code loads, measured on 2.1.325: ONE file.
+ * `CLAUDE_CONFIG_DIR` unset: `<home>/.claude/settings.json`. Any string value,
+ * empty and whitespace-only included, is taken exactly as given and resolved
+ * against `cwd`: `""` loads `<cwd>/settings.json`, and `"<cfg> "` loads
+ * `<cfg> /settings.json` (`resolve` keeps the space). The directory is
+ * NFC-normalized first, as the binary does, so a decomposed `cafe\u0301` reads
+ * the composed `caf\u00e9` path. The directory is {@link claudeCodeConfigDir}'s.
+ */
+export function userSettingsFile(configDir: string | undefined, home: string, cwd: string): string {
+  return join(
+    claudeCodeConfigDir({ CLAUDE_CONFIG_DIR: configDir, HOME: home }, cwd),
+    "settings.json"
+  );
+}
+
+/**
+ * The project-local settings files Claude Code loads for a launch from `cwd`,
+ * measured on Claude Code 2.1.325: `.claude/settings.local.json` at the
+ * repository's MAIN checkout (for a linked worktree, the checkout that owns the
+ * common Git directory, never the worktree itself), plus the legacy file in the
+ * working directory. Outside Git only the working directory's file. Project
+ * settings (`settings.json`) load from the working directory alone.
+ */
+export function localSettingsFiles(
+  cwd: string,
+  readFile: (path: string) => string,
+  pathKind: (path: string) => "dir" | "file" | undefined
+): Array<[string, SettingsTier]> {
+  const cwdFile = join(cwd, ".claude", "settings.local.json");
+  const root = mainCheckoutRoot(cwd, readFile, pathKind);
+  const rootFile = root === undefined ? undefined : join(root, ".claude", "settings.local.json");
+  const files = rootFile && rootFile !== cwdFile ? [rootFile, cwdFile] : [cwdFile];
+  return files.map((file) => [file, "local"]);
+}
+
+/**
+ * The main checkout of the Git repository holding `cwd`, read from the files
+ * alone (no `git` process): the first `.git` walking up from `cwd`. A `.git`
+ * directory makes its parent the root. A `.git` file (`gitdir: <path>`, a
+ * linked worktree) points at a Git directory whose `commondir` names the common
+ * Git directory; the root is that directory's parent. A `.git` file with no
+ * readable `commondir` keeps its own directory as the root, and so does one whose
+ * `commondir` `pathKind` does not call a file: a named pipe is never read, since
+ * a read with no writer blocks. No `.git` at all: undefined.
+ */
+export function mainCheckoutRoot(
+  cwd: string,
+  readFile: (path: string) => string,
+  pathKind: (path: string) => "dir" | "file" | undefined
+): string | undefined {
+  let dir = resolve(cwd);
+  for (;;) {
+    const entry = join(dir, ".git");
+    const kind = pathKind(entry);
+    if (kind === "dir") return dir;
+    if (kind === "file") return linkedCheckoutRoot(dir, entry, readFile, pathKind);
+    const parent = dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+}
+
+/**
+ * The main checkout a `.git` FILE at `entry` (in `dir`) leads to through its Git
+ * directory's `commondir`, else `dir` ({@link mainCheckoutRoot}).
+ */
+function linkedCheckoutRoot(
+  dir: string,
+  entry: string,
+  readFile: (path: string) => string,
+  pathKind: (path: string) => "dir" | "file" | undefined
+): string {
+  const gitDir = gitDirOfFile(entry, readFile);
+  if (gitDir === undefined) return dir;
+  const commondir = join(gitDir, "commondir");
+  if (pathKind(commondir) !== "file") return dir;
+  let common: string;
+  try {
+    common = readFile(commondir).trim();
+  } catch {
+    return dir;
+  }
+  return common ? dirname(resolve(gitDir, common)) : dir;
+}
+
+/** The Git directory a `.git` file's `gitdir:` line names, resolved against the file's directory. */
+function gitDirOfFile(entry: string, readFile: (path: string) => string): string | undefined {
+  let text: string;
+  try {
+    text = readFile(entry);
+  } catch {
+    return undefined;
+  }
+  const match = /^gitdir:\s*(.+?)\s*$/m.exec(text);
+  return match ? resolve(dirname(entry), match[1]) : undefined;
+}
+
+/**
+ * {@link ChildAuthControlDeps.pathKind} on the real file system. Only a regular
+ * file is a "file": a named pipe, socket or device is undefined, as a missing
+ * path is, since reading a pipe with no writer blocks.
+ */
+export function statPathKind(path: string): "dir" | "file" | undefined {
+  try {
+    const stat = statSync(path);
+    if (stat.isDirectory()) return "dir";
+    return stat.isFile() ? "file" : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A settings layer's place in Claude Code's precedence, highest first:
+ * managed, then the command line (`--settings`), local, project, user.
+ */
+type SettingsTier = "managed" | "cli" | "local" | "project" | "user";
+
+const SETTINGS_TIER_ORDER: readonly SettingsTier[] = ["managed", "cli", "local", "project", "user"];
+
+/** One settings layer the child may apply; `settings` is null when it could not be read. */
+interface SettingsLayer {
+  where: string;
+  settings: Record<string, unknown> | null;
+  tier: SettingsTier;
+  /** A `--settings` value the merge takes but cannot read, so it splices it out. */
+  droppedByMerge?: true;
+  /** A readable `--settings` value the merge folds into claudish's file. */
+  merged?: true;
+  /** A `--settings` value that names a file: its path. Absent for inline JSON, which may hold a secret. */
+  file?: string;
+}
+
+/**
+ * What the settings layers the child applies do to its `CLAUDE_CODE_OAUTH_TOKEN`,
+ * by presence only (the value is never kept or returned):
+ *
+ * - `set`: the highest tier that names it gives a non-empty value, so the child
+ *   holds a Claude login token whatever the launch environment says;
+ * - `cleared`: that tier gives an empty value, which replaces the launch
+ *   environment's;
+ * - `absent`: no layer names it; the launch environment's value stands;
+ * - `unknown`: a layer at or above the deciding tier could not be read, or two
+ *   layers of the deciding tier disagree.
+ *
+ * Reads the same layers as `childAuthControl` (managed, user, project, local,
+ * every `--settings`), with `--setting-sources` honoured. The launch is not
+ * host-managed when this matters, so Claude Code applies the settings `env`
+ * block over the inherited environment (`settings-env.md`).
+ */
+export type SettingsLoginToken = "set" | "cleared" | "absent" | "unknown";
+
+export function settingsClaudeLoginToken(
+  config: ClaudishConfig,
+  env: NodeJS.ProcessEnv = process.env,
+  deps: ChildAuthControlDeps = {}
+): SettingsLoginToken {
+  const layers = readableClaudeSettingsLayers(config, env, deps);
+  for (const tier of SETTINGS_TIER_ORDER) {
+    let unreadable = false;
+    let nonEmpty = false;
+    let empty = false;
+    for (const layer of layers) {
+      if (layer.tier !== tier) continue;
+      if (layer.settings === null) {
+        unreadable = true;
+        continue;
+      }
+      const block = layer.settings.env;
+      if (!block || typeof block !== "object") continue;
+      const value = (block as Record<string, unknown>).CLAUDE_CODE_OAUTH_TOKEN;
+      if (typeof value !== "string") continue;
+      if (value.trim().length > 0) nonEmpty = true;
+      else empty = true;
+    }
+    if (unreadable || (nonEmpty && empty)) return "unknown";
+    if (nonEmpty) return "set";
+    if (empty) return "cleared";
+  }
+  return "absent";
+}
+
+/** A non-managed tier's rank in Claude Code's precedence, higher wins. */
+const NON_MANAGED_TIER_RANK: Readonly<Record<Exclude<SettingsTier, "managed">, number>> = {
+  user: 0,
+  project: 1,
+  local: 2,
+  cli: 3,
+};
+
+/**
+ * What the settings layers this launch's Claude Code loads say about
+ * `modelPicker` and `availableModels`: the same layers `childAuthControl`
+ * reads (managed, user, project, local with `--setting-sources` honoured,
+ * every passthrough `--settings`). Claude Code takes `modelPicker` from the
+ * highest layer that sets it, with no merge: among non-managed layers the
+ * command line beats local, local beats project, project beats user, and a
+ * later `--settings` occurrence beats an earlier one (measured on Claude Code
+ * 2.1.325 for an `env` key; the same order for `modelPicker` is inferred, not
+ * measured). A managed `modelPicker`
+ * beats claudish's own `--settings` value, and `availableModels` in any layer
+ * may hide rows; both are named so the launch can say so. Files only, no network.
+ */
+export function modelPickerSources(
+  config: ClaudishConfig,
+  env: NodeJS.ProcessEnv = process.env,
+  deps: ChildAuthControlDeps = {}
+): ModelPickerSources {
+  let user: ModelPickerSources["user"] = null;
+  let userRank = -1;
+  let managed: string | null = null;
+  const availableModels: string[] = [];
+  const layers = claudeSettingsLayers(
+    config.claudeArgs ?? [],
+    env,
+    deps,
+    settingsArgScopeOf(config)
+  );
+  layers.forEach((layer, index) => {
+    const settings = layer.settings;
+    if (settings === null) return;
+    const where = layer.file ?? layer.where;
+    if ("availableModels" in settings) availableModels.push(where);
+    if (!("modelPicker" in settings)) return;
+    if (layer.tier === "managed") {
+      managed = where;
+      return;
+    }
+    const rank = NON_MANAGED_TIER_RANK[layer.tier] * 10_000 + index;
+    if (rank < userRank) return;
+    userRank = rank;
+    const picker = settings.modelPicker;
+    const record =
+      picker && typeof picker === "object" && !Array.isArray(picker)
+        ? (picker as Record<string, unknown>)
+        : {};
+    user = {
+      where,
+      options: Array.isArray(record.options) ? record.options : [],
+      ...("replaceBuiltInOptions" in record
+        ? { replaceBuiltInOptions: record.replaceBuiltInOptions }
+        : {}),
+    };
+  });
+  return { user, managed, availableModels };
+}
+
+/**
+ * The passthrough `--settings` occurrences (1-based, argv order, either
+ * spelling) whose value claudish cannot read or parse. An occurrence with no
+ * value is not one: it hands Claude Code nothing.
+ */
+export function unreadableSettingsArgs(
+  config: ClaudishConfig,
+  deps: ChildAuthControlDeps = {}
+): number[] {
+  const readFile = deps.readFile ?? ((path: string) => readFileSync(path, "utf-8"));
+  return settingsArgOccurrences(config.claudeArgs ?? []).flatMap((occurrence, i) =>
+    occurrence.value && readSettingsSource(occurrence.value, readFile) === null ? [i + 1] : []
+  );
+}
+
+/** A settings file tier `--setting-sources` can turn on or off. */
+export type SettingSource = "user" | "project" | "local";
+
+/**
+ * The file tiers Claude Code loads under the passthrough `--setting-sources`
+ * (comma-separated `user`, `project`, `local`; either spelling, the last
+ * occurrence wins), or null when the flag is absent or carries no value, which
+ * means every tier loads. `--setting-sources ""` loads none of them. Managed
+ * settings and `--settings` values are outside this flag's reach.
+ */
+export function enabledSettingSources(args: readonly string[]): Set<SettingSource> | null {
+  let value: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i];
+    if (token === "--setting-sources") {
+      const next = args[i + 1];
+      // A following flag is not this flag's value (the passthrough parser rule).
+      if (next === undefined || next.startsWith("-")) {
+        value = undefined;
+        continue;
+      }
+      value = next;
+      i++;
+    } else if (token.startsWith("--setting-sources=")) {
+      value = token.slice("--setting-sources=".length);
+    }
+  }
+  if (value === undefined) return null;
+  const sources = new Set<SettingSource>();
+  for (const part of value.split(",")) {
+    const name = part.trim();
+    if (name === "user" || name === "project" || name === "local") sources.add(name);
+  }
+  return sources;
+}
+
+/** True for a `--settings` value given as inline JSON rather than a file path. */
+function isInlineSettings(source: string): boolean {
+  return source.trimStart().startsWith("{");
 }
 
 /**
@@ -567,9 +1182,11 @@ function readSettingsSource(
   readFile: (path: string) => string
 ): Record<string, unknown> | null {
   try {
-    const raw = source.trimStart().startsWith("{") ? source : readFile(source);
+    const raw = isInlineSettings(source) ? source : readFile(source);
     const parsed = JSON.parse(raw) as unknown;
-    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
   } catch {
     return null;
   }
@@ -580,7 +1197,7 @@ function readSettingsSource(
  * tier, which "cannot be overridden by anything" (not even our --settings overlay).
  * https://code.claude.com/docs/en/settings
  */
-function managedSettingsPath(): string {
+export function managedSettingsPath(): string {
   if (isWindows()) {
     return join(
       process.env.PROGRAMDATA || "C:\\ProgramData",
@@ -709,6 +1326,8 @@ process.stdin.on('end', () => {
       // Plan usage for the subscription actually being spent. Replaces the old
       // scalar quota_remaining, which only ever covered a single model.
       var plan = tokens.plan;
+      // The pool's allowance label (allowance §3.3): epochs only, formatted here.
+      var allowance = tokens.allowance;
     } catch (e) {
       try {
         const json = JSON.parse(input);
@@ -746,6 +1365,8 @@ process.stdin.on('end', () => {
       // gap is the whole reason this line exists.
       const clamped = effWindow < contextWindow ? ' of ' + formatTokens(contextWindow) : '';
       ctxDisplay = '[' + bar + '] ' + formatTokens(inputTokens) + '/' + formatTokens(effWindow) + clamped;
+    } else if (effWindow > 0) {
+      ctxDisplay = '[' + '░'.repeat(15) + '] 0/' + formatTokens(effWindow);
     } else {
       ctxDisplay = ctx + '%';
     }
@@ -763,7 +1384,27 @@ process.stdin.on('end', () => {
         quotaDisplay = ' ' + DIM + '•' + RESET + ' ' + qColor + worst.id + ':' + usedPct + '%' + RESET;
       }
     }
-    console.log(\`\${CYAN}\${BOLD}\${dir}\${RESET} \${DIM}•\${RESET} \${YELLOW}\${modelDisplay}\${RESET} \${DIM}•\${RESET} \${GREEN}\${costDisplay}\${RESET} \${DIM}•\${RESET} \${MAGENTA}\${ctxDisplay}\${RESET}\${quotaDisplay}\`);
+    let allowanceDisplay = '';
+    if (allowance && typeof allowance.level === 'string') {
+      const fmtAt = (sec) => {
+        const d = new Date(sec * 1000);
+        return ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d.getDay()] + ' ' +
+          String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+      };
+      const start = allowance.gapStartSec, end = allowance.gapEndSec;
+      const hasGap = typeof start === 'number' && typeof end === 'number';
+      if (allowance.level === 'critical' && hasGap) {
+        allowanceDisplay = RED + '⛔ blocked ' + fmtAt(start) + '–' + fmtAt(end) + RESET;
+      } else if (allowance.level === 'warn' && hasGap) {
+        allowanceDisplay = YELLOW + '⚠ gap ' + fmtAt(start) + ' ' + Math.round((end - start) / 3600) + 'h' + RESET;
+      } else if (allowance.level === 'ok' && typeof allowance.remainingPct === 'number') {
+        const left = Math.round(allowance.remainingPct);
+        const aColor = left > 50 ? GREEN : left > 20 ? YELLOW : RED;
+        allowanceDisplay = aColor + 'pool ' + left + '%' + RESET;
+      }
+      if (allowanceDisplay) allowanceDisplay = ' ' + DIM + '•' + RESET + ' ' + allowanceDisplay;
+    }
+    console.log(\`\${CYAN}\${BOLD}\${dir}\${RESET} \${DIM}•\${RESET} \${YELLOW}\${modelDisplay}\${RESET} \${DIM}•\${RESET} \${GREEN}\${costDisplay}\${RESET} \${DIM}•\${RESET} \${MAGENTA}\${ctxDisplay}\${RESET}\${quotaDisplay}\${allowanceDisplay}\`);
   } catch (e) {
     console.log('claudish');
   }
@@ -828,6 +1469,44 @@ export function initializeTokenFile(tokenFilePath: string): void {
 }
 
 /**
+ * Write the launch window into a token file no response has written yet, so the
+ * status line shows the window from the first frame instead of `N/A`. A file the
+ * proxy already wrote, an unknown window or a file in a missing folder is left as it is.
+ *
+ * An ASSIGNED file (a team slot's `stats/<id>.json`) is never blanked by the runner, so
+ * it does not exist yet at launch while its folder does. It gets a window-only record:
+ * no token fields, so a parent's reader (`readTokenStatsAt`) still sees a child that
+ * has not answered, and the tracker's first write replaces it whole.
+ */
+export function seedTokenFileWindow(tokenFilePath: string, window: number | null): void {
+  if (!window || window <= 0) return;
+  try {
+    if (!existsSync(tokenFilePath)) {
+      if (!existsSync(dirname(tokenFilePath))) return;
+      writeFileSync(
+        tokenFilePath,
+        JSON.stringify({
+          context_window: window,
+          context_left_percent: 100,
+          updated_at: Date.now(),
+        }),
+        { encoding: "utf-8", flag: "wx" }
+      );
+      return;
+    }
+    const record = JSON.parse(readFileSync(tokenFilePath, "utf-8"));
+    if (record.input_tokens !== 0 || record.context_window !== "unknown") return;
+    writeFileSync(
+      tokenFilePath,
+      JSON.stringify({ ...record, context_window: window, context_left_percent: 100 }),
+      "utf-8"
+    );
+  } catch (e) {
+    debugLog(`[claude-runner] Could not seed token file ${tokenFilePath}: ${e}`);
+  }
+}
+
+/**
  * Remove `tokens-*.json` files whose mtime is older than `STALE_TOKEN_FILE_MS`.
  *
  * Purely opportunistic housekeeping for the orphans the port-keyed naming leaves
@@ -886,7 +1565,8 @@ export function cleanupStaleTokenFiles(
  * that one is the arm-predicate cutoff below which configuring a window turns
  * auto-compaction off. They are free to drift, so they get separate names.
  *
- * Used only to render an honest status line — never to set anything.
+ * Used only to render an honest status line and the /model lineup's
+ * smaller-window note — never to set anything.
  */
 export const CLAUDE_CODE_DEFAULT_MAX_CONTEXT = 200_000;
 
@@ -912,58 +1592,75 @@ function parseSettingsArg(value: string): Record<string, unknown> {
   return JSON.parse(readFileSync(value, "utf-8")) as Record<string, unknown>;
 }
 
-/** Same, but swallows every failure — discovery must never break a launch. */
-function parseSettingsArgSafe(value: string): Record<string, unknown> | null {
-  try {
-    const parsed = parseSettingsArg(value);
-    return parsed && typeof parsed === "object" ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
 /**
- * The settings files Claude Code merges below the CLI-args tier, LOWEST
- * precedence first. Anything a later file defines replaces the earlier value —
- * `statusLine` is a whole-object key, not a deep merge.
+ * The values `key` takes in the highest of `tiers` ({@link SETTINGS_TIER_ORDER})
+ * whose readable layers name it, or undefined when no layer does. A key is a
+ * whole value, never deep-merged, so a higher tier replaces a lower one. Two
+ * values come back when two layers of one tier name the key (the main
+ * checkout's and the working directory's `settings.local.json`, or several
+ * `--settings`), in layer order, so the caller decides what a disagreement
+ * means. Claude Code applies the later of two `--settings` values (measured on
+ * 2.1.325 for an `env` key); the order of the two `settings.local.json` files
+ * is not measured.
  */
-function userSettingsFileCandidates(cwd: string): string[] {
-  return [
-    join(homedir(), ".claude", "settings.json"),
-    join(cwd, ".claude", "settings.json"),
-    join(cwd, ".claude", "settings.local.json"),
-  ];
+function highestTierValues(
+  layers: readonly SettingsLayer[],
+  key: string,
+  tiers: readonly SettingsTier[]
+): unknown[] | undefined {
+  for (const tier of SETTINGS_TIER_ORDER) {
+    if (!tiers.includes(tier)) continue;
+    const values: unknown[] = [];
+    for (const layer of layers) {
+      if (layer.tier === tier && layer.settings !== null && key in layer.settings) {
+        values.push(layer.settings[key]);
+      }
+    }
+    if (values.length > 0) return values;
+  }
+  return undefined;
 }
 
 /**
  * Find the status-line command the user would have seen had claudish not been
  * in the picture, so it can be CHAINED rather than clobbered.
  *
- * Resolution follows Claude Code's own precedence (later wins): user settings →
- * project settings → project local settings → an explicit `--settings` value.
+ * Reads the settings layers Claude Code loads for this launch
+ * ({@link claudeSettingsLayers}: `--setting-sources` honoured, the user file
+ * under `CLAUDE_CONFIG_DIR`, the main checkout's `settings.local.json`) and takes
+ * the highest of: the `--settings` values claudish merges, local, project, user.
+ * `options.scope` names the merged values ({@link settingsArgScopeOf}); among
+ * several the later one in argv order wins, as in the merge. A `--settings`
+ * value the merge does not take is forwarded verbatim, so its status line
+ * replaces the chained one in the child anyway; managed settings were never
+ * consulted.
  * Only `type: "command"` can be chained — an `agent`-type or absent status line
  * has no stdout for us to append to, so those keep claudish's own line.
  *
- * Returns null (→ claudish's line, unchanged) on anything unexpected: this runs
- * on the launch path and a malformed settings file must never be fatal.
+ * Returns null (→ claudish's line, unchanged) on anything unexpected, including
+ * two layers of one tier that disagree: this runs on the launch path and a
+ * malformed settings file must never be fatal.
  */
 export function discoverUserStatusLineCommand(
   claudeArgs: string[] = [],
-  cwd: string = process.cwd()
+  cwd: string = process.cwd(),
+  options: SettingsDiscoveryOptions = {}
 ): string | null {
-  const sources = userSettingsFileCandidates(cwd).filter((file) => existsSync(file));
-
-  const idx = claudeArgs.indexOf("--settings");
-  const settingsArg = idx === -1 ? undefined : claudeArgs[idx + 1];
-  if (settingsArg) sources.push(settingsArg);
-
-  let effective: unknown;
-  for (const source of sources) {
-    const layer = parseSettingsArgSafe(source);
-    if (layer && "statusLine" in layer) effective = layer.statusLine;
+  try {
+    const layers = discoverySettingsLayers(claudeArgs, cwd, options).filter(
+      (layer) => layer.tier !== "cli" || layer.merged
+    );
+    // Merged `--settings` values are applied in argv order, the later one winning
+    // (measured on Claude Code 2.1.325 for an `env` key; inferred for `statusLine`).
+    const merged = highestTierValues(layers, "statusLine", ["cli"]);
+    if (merged) return chainableCommandOf(merged.at(-1));
+    const values = highestTierValues(layers, "statusLine", ["local", "project", "user"]);
+    if (!values) return null;
+    const commands = values.map(chainableCommandOf);
+    return commands.every((command) => command === commands[0]) ? commands[0] : null;
+  } catch {
+    return null;
   }
-
-  return chainableCommandOf(effective);
 }
 
 /** The chainable command inside a resolved `statusLine` value, or null. */
@@ -1057,7 +1754,8 @@ export function createTempSettingsFile(
   _modelDisplay: string,
   port: string,
   proxyAuthMode: boolean,
-  userStatusLineCommand?: string | null
+  userStatusLineCommand?: string | null,
+  modelPicker?: ModelPickerValue
 ): {
   path: string;
   statusLine: { type: string; command: string; padding: number };
@@ -1114,6 +1812,7 @@ export function createTempSettingsFile(
     const YELLOW = light ? "\\033[38;2;161;98;7m" : "\\033[93m";
     const GREEN = light ? "\\033[38;2;21;128;61m" : "\\033[92m";
     const MAGENTA = light ? "\\033[38;2;147;51;234m" : "\\033[95m";
+    const RED = light ? "\\033[38;2;220;38;38m" : "\\033[91m";
     const DIM = "\\033[2m";
     const RESET = "\\033[0m";
     const BOLD = "\\033[1m";
@@ -1143,6 +1842,15 @@ export function createTempSettingsFile(
     // A float `used_pct` truncates to its integer part, which is also harmless;
     // `toUsedPct()` rounds today, so it never arises.
     const readPlanBash = `PLAN_PAIR=$(echo "$TOKENS" | grep -o '"id": *"[^"]*", *"used_pct": *[0-9]*' | sed 's/"id": *"\\([^"]*\\)", *"used_pct": *\\([0-9]*\\)/\\2 \\1/' | sort -rn | head -1); if [ -n "$PLAN_PAIR" ]; then PLAN_PCT="\${PLAN_PAIR%% *}"; PLAN_ID="\${PLAN_PAIR#* }"; case "$PLAN_PCT" in ''|*[!0-9]*) PLAN_PCT="" ;; esac; [ -n "$PLAN_PCT" ] && PLAN_DISPLAY="$PLAN_ID:$PLAN_PCT%"; fi;`;
+
+    // The pool's allowance label (allowance §3.3), from the `allowance` key:
+    // `{level, remainingPct, gapStartSec, gapEndSec}`, epochs in seconds.
+    // Relative text is never stored, so the time is formatted HERE, at render
+    // time, in local time: `pool 58%` (green/yellow/red at 50/80 % used),
+    // `⚠ gap Thu 14:00 43h`, `⛔ blocked Thu 14:00–Sat 09:00`. `date -r` is BSD,
+    // `date -d @` GNU. No key, or a level without its numbers, prints nothing.
+    const readAllowanceBash = `ALLOW=$(echo "$TOKENS" | grep -o '"allowance": *{[^}]*}'); if [ -n "$ALLOW" ]; then A_LEVEL=$(echo "$ALLOW" | grep -o '"level": *"[a-z]*"' | cut -d'"' -f4); A_PCT=$(echo "$ALLOW" | grep -o '"remainingPct": *[0-9]*' | grep -o '[0-9]*$'); A_S=$(echo "$ALLOW" | grep -o '"gapStartSec": *[0-9]*' | grep -o '[0-9]*$'); A_E=$(echo "$ALLOW" | grep -o '"gapEndSec": *[0-9]*' | grep -o '[0-9]*$'); if [ "$A_LEVEL" = "critical" ] && [ -n "$A_S" ] && [ -n "$A_E" ]; then ALLOW_COLOR='${RED}'; ALLOW_DISPLAY="⛔ blocked $(fmt_at "$A_S")–$(fmt_at "$A_E")"; elif [ "$A_LEVEL" = "warn" ] && [ -n "$A_S" ] && [ -n "$A_E" ]; then ALLOW_COLOR='${YELLOW}'; ALLOW_DISPLAY="⚠ gap $(fmt_at "$A_S") $(( (A_E - A_S + 1800) / 3600 ))h"; elif [ "$A_LEVEL" = "ok" ] && [ -n "$A_PCT" ]; then if [ "$A_PCT" -gt 50 ]; then ALLOW_COLOR='${GREEN}'; elif [ "$A_PCT" -gt 20 ]; then ALLOW_COLOR='${YELLOW}'; else ALLOW_COLOR='${RED}'; fi; ALLOW_DISPLAY="pool $A_PCT%"; fi; fi;`;
+    const fmtAtBash = `fmt_at() { LC_ALL=C date -r "$1" '+%a %H:%M' 2>/dev/null || LC_ALL=C date -d "@$1" '+%a %H:%M' 2>/dev/null; }`;
 
     // Both cost and context percentage come from our token file
     // Helper function to format tokens with k/M suffix (pure bash, no awk)
@@ -1185,12 +1893,12 @@ export function createTempSettingsFile(
     // own line already shows it), and the result captured into a variable instead
     // of printed.
     const dirPrelude = `DIR=$(basename "$(pwd)"); [ \${#DIR} -gt 15 ] && DIR="\${DIR:0:12}..." || true; `;
-    const readState = `CTX=-1; COST="0"; IS_FREE="false"; IS_EST="false"; PROVIDER=""; TOKEN_MODEL=""; IN_TOK=0; CTX_WIN=0; PLAN_DISPLAY=""; ${formatTokensBash}; ${effWinBash}; if [ -f "${tokenFilePath}" ]; then TOKENS=$(cat "${tokenFilePath}" 2>/dev/null | tr -d '\\n\\r'); V=$(echo "$TOKENS" | grep -o '"context_left_percent": *-\\?[0-9]*' | grep -o '\\-\\?[0-9]*'); [ -n "$V" ] && CTX="$V"; V=$(echo "$TOKENS" | grep -o '"total_cost": *[0-9.]*' | cut -d: -f2 | tr -d ' '); [ -n "$V" ] && COST="$V"; V=$(echo "$TOKENS" | grep -o '"input_tokens": *[0-9]*' | grep -o '[0-9]*'); [ -n "$V" ] && IN_TOK="$V"; V=$(echo "$TOKENS" | grep -o '"context_window": *[0-9]*' | grep -o '[0-9]*'); [ -n "$V" ] && CTX_WIN="$V"; V=$(echo "$TOKENS" | grep -o '"is_free": *[a-z]*' | cut -d: -f2 | tr -d ' '); [ -n "$V" ] && IS_FREE="$V"; V=$(echo "$TOKENS" | grep -o '"is_estimated": *[a-z]*' | cut -d: -f2 | tr -d ' '); [ -n "$V" ] && IS_EST="$V"; V=$(echo "$TOKENS" | grep -o '"provider_name": *"[^"]*"' | cut -d'"' -f4); [ -n "$V" ] && PROVIDER="$V"; V=$(echo "$TOKENS" | grep -o '"model_name": *"[^"]*"' | cut -d'"' -f4); [ -n "$V" ] && TOKEN_MODEL="$V"; ${readPlanBash} fi; if [ "$CLAUDISH_IS_LOCAL" = "true" ]; then COST_DISPLAY="LOCAL"; elif [ "$IS_FREE" = "true" ]; then COST_DISPLAY="FREE"; elif [ "$IS_EST" = "true" ]; then COST_DISPLAY=$(printf "~\\$%.3f" "$COST"); else COST_DISPLAY=$(printf "\\$%.3f" "$COST"); fi; MODEL_DISPLAY="\${TOKEN_MODEL:-$CLAUDISH_ACTIVE_MODEL_NAME}"; if [ -n "$PROVIDER" ]; then MODEL_DISPLAY="$PROVIDER $MODEL_DISPLAY"; fi; EFF_WIN=$(eff_win $CTX_WIN); if [ "$EFF_WIN" -gt 0 ] 2>/dev/null && [ "$IN_TOK" -gt 0 ] 2>/dev/null; then CTX=$(( ((EFF_WIN - IN_TOK) * 200 / EFF_WIN + 1) / 2 )); if [ "$CTX" -lt 0 ]; then CTX=0; fi; fi; if [ "$CTX" -lt 0 ] 2>/dev/null || [ "$EFF_WIN" -le 0 ] 2>/dev/null; then if [ "$IN_TOK" -gt 0 ] 2>/dev/null; then CTX_DISPLAY="$(fmt_tok $IN_TOK) tokens"; else CTX_DISPLAY="N/A"; fi; elif [ "$IN_TOK" -gt 0 ] 2>/dev/null; then if [ "$EFF_WIN" -lt "$CTX_WIN" ] 2>/dev/null; then CTX_DISPLAY="$CTX% ($(fmt_tok $IN_TOK)/$(fmt_tok $EFF_WIN) of $(fmt_tok $CTX_WIN))"; else CTX_DISPLAY="$CTX% ($(fmt_tok $IN_TOK)/$(fmt_tok $EFF_WIN))"; fi; else CTX_DISPLAY="$CTX%"; fi`;
+    const readState = `CTX=-1; COST="0"; IS_FREE="false"; IS_EST="false"; PROVIDER=""; TOKEN_MODEL=""; IN_TOK=0; CTX_WIN=0; PLAN_DISPLAY=""; ALLOW_DISPLAY=""; ALLOW_COLOR=""; ${formatTokensBash}; ${effWinBash}; ${fmtAtBash}; if [ -f "${tokenFilePath}" ]; then TOKENS=$(cat "${tokenFilePath}" 2>/dev/null | tr -d '\\n\\r'); V=$(echo "$TOKENS" | grep -o '"context_left_percent": *-\\?[0-9]*' | grep -o '\\-\\?[0-9]*'); [ -n "$V" ] && CTX="$V"; V=$(echo "$TOKENS" | grep -o '"total_cost": *[0-9.]*' | cut -d: -f2 | tr -d ' '); [ -n "$V" ] && COST="$V"; V=$(echo "$TOKENS" | grep -o '"input_tokens": *[0-9]*' | grep -o '[0-9]*'); [ -n "$V" ] && IN_TOK="$V"; V=$(echo "$TOKENS" | grep -o '"context_window": *[0-9]*' | grep -o '[0-9]*'); [ -n "$V" ] && CTX_WIN="$V"; V=$(echo "$TOKENS" | grep -o '"is_free": *[a-z]*' | cut -d: -f2 | tr -d ' '); [ -n "$V" ] && IS_FREE="$V"; V=$(echo "$TOKENS" | grep -o '"is_estimated": *[a-z]*' | cut -d: -f2 | tr -d ' '); [ -n "$V" ] && IS_EST="$V"; V=$(echo "$TOKENS" | grep -o '"provider_name": *"[^"]*"' | cut -d'"' -f4); [ -n "$V" ] && PROVIDER="$V"; V=$(echo "$TOKENS" | grep -o '"model_name": *"[^"]*"' | cut -d'"' -f4); [ -n "$V" ] && TOKEN_MODEL="$V"; ${readPlanBash} ${readAllowanceBash} fi; if [ "$CLAUDISH_IS_LOCAL" = "true" ]; then COST_DISPLAY="LOCAL"; elif [ "$IS_FREE" = "true" ]; then COST_DISPLAY="FREE"; elif [ "$IS_EST" = "true" ]; then COST_DISPLAY=$(printf "~\\$%.3f" "$COST"); else COST_DISPLAY=$(printf "\\$%.3f" "$COST"); fi; MODEL_DISPLAY="\${TOKEN_MODEL:-$CLAUDISH_ACTIVE_MODEL_NAME}"; if [ -n "$PROVIDER" ]; then MODEL_DISPLAY="$PROVIDER $MODEL_DISPLAY"; fi; EFF_WIN=$(eff_win $CTX_WIN); if [ "$EFF_WIN" -gt 0 ] 2>/dev/null && [ "$IN_TOK" -gt 0 ] 2>/dev/null; then CTX=$(( ((EFF_WIN - IN_TOK) * 200 / EFF_WIN + 1) / 2 )); if [ "$CTX" -lt 0 ]; then CTX=0; fi; fi; if [ "$CTX" -lt 0 ] 2>/dev/null || [ "$EFF_WIN" -le 0 ] 2>/dev/null; then if [ "$IN_TOK" -gt 0 ] 2>/dev/null; then CTX_DISPLAY="$(fmt_tok $IN_TOK) tokens"; else CTX_DISPLAY="N/A"; fi; elif [ "$IN_TOK" -gt 0 ] 2>/dev/null; then if [ "$EFF_WIN" -lt "$CTX_WIN" ] 2>/dev/null; then CTX_DISPLAY="$CTX% ($(fmt_tok $IN_TOK)/$(fmt_tok $EFF_WIN) of $(fmt_tok $CTX_WIN))"; else CTX_DISPLAY="$CTX% ($(fmt_tok $IN_TOK)/$(fmt_tok $EFF_WIN))"; fi; elif [ "$EFF_WIN" -gt 0 ] 2>/dev/null; then CTX_DISPLAY="$CTX% (0/$(fmt_tok $EFF_WIN))"; else CTX_DISPLAY="$CTX%"; fi`;
     // Plan segment, appended only when there is a number to show. Built as a
     // separate printf so the no-plan case emits nothing at all — most providers
     // expose no usage surface, so absence is the common path, and a trailing
     // "• " with nothing after it would be the visible cost of getting it wrong.
-    const planSuffix = `if [ -n "$PLAN_DISPLAY" ]; then printf " ${DIM}•${RESET} ${GREEN}%s${RESET}" "$PLAN_DISPLAY"; fi`;
+    const planSuffix = `if [ -n "$PLAN_DISPLAY" ]; then printf " ${DIM}•${RESET} ${GREEN}%s${RESET}" "$PLAN_DISPLAY"; fi; if [ -n "$ALLOW_DISPLAY" ]; then printf " ${DIM}•${RESET} $ALLOW_COLOR%s${RESET}" "$ALLOW_DISPLAY"; fi`;
 
     const segmentWithDir = `printf "${CYAN}${BOLD}%s${RESET} ${DIM}•${RESET} ${YELLOW}%s${RESET} ${DIM}•${RESET} ${GREEN}%s${RESET} ${DIM}•${RESET} ${MAGENTA}%s${RESET}" "$DIR" "$MODEL_DISPLAY" "$COST_DISPLAY" "$CTX_DISPLAY"; ${planSuffix}; printf "\\n"`;
     // The CHAINED segment deliberately drops the model name that
@@ -1226,9 +1934,18 @@ export function createTempSettingsFile(
   // outright, which removes the warning. (Verified: setting this suppresses the
   // message; users can still override via their own --settings, which is merged
   // on top of this temp file.)
-  const settings = buildClaudishSettingsOverlay(statusLine, proxyAuthMode);
+  const settings = buildClaudishSettingsOverlay(
+    statusLine,
+    proxyAuthMode,
+    isPaneChild(),
+    modelPicker
+  );
 
-  writeFileSync(tempPath, JSON.stringify(settings, null, 2), "utf-8");
+  // 0600: mergeUserSettingsIfPresent later writes the caller's --settings into this
+  // file, and that layer can carry settings.local.json `env` secrets (mcp-sessions.md,
+  // inherited-settings layer). The name is unique per pid+ms, so this is a create
+  // and `mode` takes effect.
+  writeFileSync(tempPath, JSON.stringify(settings, null, 2), { encoding: "utf-8", mode: 0o600 });
   // tokenFilePath is RETURNED rather than recomputed by the caller: the child env
   // publishes it as CLAUDISH_TOKEN_FILE, and two independent `join(claudishDir,
   // \`tokens-${port}.json\`)` expressions could silently diverge.
@@ -1291,6 +2008,25 @@ export function scrubChildEnv(
  *   swallowed: the prompt sits in the box and the slot fails `prompt_not_accepted`.
  *   Interactive use outside a pane keeps the user's editorMode. magmux 0.16.0 forces
  *   the same value for its panes; once that is the minimum, this key can go.
+ * - `wheelScrollAccelerationEnabled: false` is added ONLY in an MCP pane child, on the
+ *   same gate, and forced like `editorMode`. `scroll_session` / `team(mode:"scroll")`
+ *   forward a row count as that many SGR wheel events in ONE magmux send. With Claude
+ *   Code's default acceleration a burst ramps: 50 wheel events moved 237 rows
+ *   (MTL-369 step 1, Claude Code 2.1.316). With it off, each event moves one row, so
+ *   `by` maps to rows (± 1). Interactive use outside a pane keeps the user's value.
+ * - `tui: "fullscreen"` is added ONLY in an MCP pane child, on the same gate, and forced
+ *   like `editorMode`. `scroll_session` / `team(mode:"scroll")` forward wheel events,
+ *   which only Claude Code's fullscreen view handles. With no `tui` key the view is chosen
+ *   by Claude Code's install and feature gates, so a pane child scrolled only when the
+ *   user's own settings said fullscreen. An environment `CLAUDE_CODE_NO_FLICKER` set false, or
+ *   `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN` still outranks the setting (measured order in
+ *   Claude Code 2.1.319). Interactive use outside a pane keeps the user's value.
+ *
+ * - `modelPicker` is added ONLY on a launch with a /model lineup: the user's own
+ *   rows and the listed providers' models, set last. Claude Code takes the whole
+ *   value from the highest layer that sets it (no merge), so this one replaces
+ *   any lower layer's, `replaceBuiltInOptions` included: the value never carries
+ *   that key, so Claude's own rows stay.
  *
  * Claude Code merges settings sources per key, so every other key of the user's
  * settings files still applies; this overlay only wins on the keys it sets.
@@ -1300,7 +2036,8 @@ export function scrubChildEnv(
 export function buildClaudishSettingsOverlay(
   statusLine: { type: string; command: string; padding: number },
   proxyAuthMode: boolean,
-  paneChild: boolean = isPaneChild()
+  paneChild: boolean = isPaneChild(),
+  modelPicker?: ModelPickerValue
 ): Record<string, unknown> {
   const settings: Record<string, unknown> = { statusLine, disableClaudeAiConnectors: true };
   if (proxyAuthMode) {
@@ -1309,8 +2046,70 @@ export function buildClaudishSettingsOverlay(
   if (paneChild) {
     settings.skipDangerousModePermissionPrompt = true;
     settings.editorMode = "normal";
+    settings.wheelScrollAccelerationEnabled = false;
+    settings.tui = "fullscreen";
   }
+  if (modelPicker) settings.modelPicker = modelPicker;
   return settings;
+}
+
+/**
+ * The keys claudish sets in a merged `--settings` value: its status line, and the
+ * defaults and pane-child keys {@link buildClaudishSettingsOverlay} sets. Mutates
+ * `userSettings`.
+ */
+function applyClaudishSettingsKeys(
+  userSettings: Record<string, unknown>,
+  statusLine: { type: string; command: string; padding: number },
+  proxyAuthMode: boolean,
+  paneChild: boolean
+): void {
+  // Install the claudish statusLine. This replaces any statusLine the user's
+  // --settings carried — but it is not a loss: discoverUserStatusLineCommand()
+  // already read that same value (it is the top precedence tier it consults),
+  // so when it is a `type: "command"` line the statusLine being installed here
+  // is the CHAINED one that runs the user's command first.
+  userSettings.statusLine = statusLine;
+
+  // Default claude.ai connectors off (suppresses the proxy-mode warning) —
+  // but let the user override it if they explicitly set the field.
+  if (!("disableClaudeAiConnectors" in userSettings)) {
+    userSettings.disableClaudeAiConnectors = true;
+  }
+
+  // In proxy mode, force the console login method so the placeholder-API-key session
+  // isn't blocked by a claude.ai-forcing user/project/local setting — unless the user's
+  // own --settings explicitly sets forceLoginMethod, in which case respect their choice.
+  if (proxyAuthMode && !("forceLoginMethod" in userSettings)) {
+    userSettings.forceLoginMethod = "console";
+  }
+
+  // In an MCP pane child, suppress the dangerous-mode confirmation (see
+  // buildClaudishSettingsOverlay) unless the caller's --settings decides it.
+  if (paneChild && !("skipDangerousModePermissionPrompt" in userSettings)) {
+    userSettings.skipDangerousModePermissionPrompt = true;
+  }
+
+  // In an MCP pane child, keep the REPL box out of vim mode so the submit Enter
+  // reaches it (see buildClaudishSettingsOverlay). Forced over the caller's
+  // --settings: a pane child in vim mode cannot accept a prompt at all.
+  if (paneChild) {
+    userSettings.editorMode = "normal";
+  }
+
+  // In an MCP pane child, one wheel event must move one row, or scroll_session's
+  // row count ramps (see buildClaudishSettingsOverlay). Forced over the caller's
+  // --settings, like editorMode.
+  if (paneChild) {
+    userSettings.wheelScrollAccelerationEnabled = false;
+  }
+
+  // In an MCP pane child, run the fullscreen view, the only one that handles
+  // scroll_session's wheel events (see buildClaudishSettingsOverlay). Forced over
+  // the caller's --settings, like editorMode.
+  if (paneChild) {
+    userSettings.tui = "fullscreen";
+  }
 }
 
 /**
@@ -1324,14 +2123,29 @@ export function buildClaudishSettingsOverlay(
  *
  * Mutates: config.claudeArgs (removes --settings and path if found)
  * Mutates: tempSettingsPath file content (replaces with merged JSON)
+ *
+ * On a launch with a /model lineup (`modelPicker` given) EVERY passthrough
+ * `--settings` occurrence is merged instead, see {@link mergeEverySettingsArg}.
  */
 export function mergeUserSettingsIfPresent(
   config: ClaudishConfig,
   tempSettingsPath: string,
   statusLine: { type: string; command: string; padding: number },
   proxyAuthMode: boolean,
-  paneChild: boolean = isPaneChild()
+  paneChild: boolean = isPaneChild(),
+  modelPicker?: ModelPickerValue
 ): void {
+  if (modelPicker) {
+    mergeEverySettingsArg(
+      config,
+      tempSettingsPath,
+      statusLine,
+      proxyAuthMode,
+      paneChild,
+      modelPicker
+    );
+    return;
+  }
   const idx = config.claudeArgs.indexOf("--settings");
   if (idx === -1 || !config.claudeArgs[idx + 1]) {
     // No --settings in passthrough args; nothing to merge.
@@ -1344,41 +2158,18 @@ export function mergeUserSettingsIfPresent(
     // Claude Code accepts --settings as either a file path or an inline JSON string.
     const userSettings = parseSettingsArg(userSettingsValue);
 
-    // Install the claudish statusLine. This replaces any statusLine the user's
-    // --settings carried — but it is not a loss: discoverUserStatusLineCommand()
-    // already read that same value (it is the top precedence tier it consults),
-    // so when it is a `type: "command"` line the statusLine being installed here
-    // is the CHAINED one that runs the user's command first.
-    userSettings.statusLine = statusLine;
+    applyClaudishSettingsKeys(userSettings, statusLine, proxyAuthMode, paneChild);
 
-    // Default claude.ai connectors off (suppresses the proxy-mode warning) —
-    // but let the user override it if they explicitly set the field.
-    if (!("disableClaudeAiConnectors" in userSettings)) {
-      userSettings.disableClaudeAiConnectors = true;
-    }
-
-    // In proxy mode, force the console login method so the placeholder-API-key session
-    // isn't blocked by a claude.ai-forcing user/project/local setting — unless the user's
-    // own --settings explicitly sets forceLoginMethod, in which case respect their choice.
-    if (proxyAuthMode && !("forceLoginMethod" in userSettings)) {
-      userSettings.forceLoginMethod = "console";
-    }
-
-    // In an MCP pane child, suppress the dangerous-mode confirmation (see
-    // buildClaudishSettingsOverlay) unless the caller's --settings decides it.
-    if (paneChild && !("skipDangerousModePermissionPrompt" in userSettings)) {
-      userSettings.skipDangerousModePermissionPrompt = true;
-    }
-
-    // In an MCP pane child, keep the REPL box out of vim mode so the submit Enter
-    // reaches it (see buildClaudishSettingsOverlay). Forced over the caller's
-    // --settings: a pane child in vim mode cannot accept a prompt at all.
-    if (paneChild) {
-      userSettings.editorMode = "normal";
-    }
-
-    // Overwrite the temp settings file with the merged result
-    writeFileSync(tempSettingsPath, JSON.stringify(userSettings, null, 2), "utf-8");
+    // Overwrite the temp settings file with the merged result. It can carry the
+    // caller's settings.local.json `env` secrets (mcp-sessions.md, inherited-settings
+    // layer), so keep it 0600. `mode` applies only when a file is created, so chmod
+    // an existing overlay FIRST: the secrets never land in a wider file, and a chmod
+    // failure falls into the warn path below instead of writing them.
+    chmodSync(tempSettingsPath, 0o600);
+    writeFileSync(tempSettingsPath, JSON.stringify(userSettings, null, 2), {
+      encoding: "utf-8",
+      mode: 0o600,
+    });
   } catch {
     // User settings unreadable or invalid JSON — claudish temp file keeps its own statusLine.
     if (!config.quiet) {
@@ -1393,25 +2184,75 @@ export function mergeUserSettingsIfPresent(
 }
 
 /**
- * Run Claude Code CLI with the proxy server
+ * The merge on a launch with a /model lineup. Claude Code would receive any
+ * `--settings` left in the passthrough args after claudish's own, and of two
+ * values it applies the later one's key (measured on Claude Code 2.1.325 with
+ * an `env` key, in both spellings; the same order for `modelPicker` is
+ * inferred), so a forwarded user value would replace the lineup's
+ * `modelPicker`. So EVERY occurrence, in either spelling, is merged here in
+ * argv order (a later occurrence's key replaces an earlier one's, as Claude
+ * Code does), the
+ * claudish keys are applied, `modelPicker` is set last, the one file is
+ * written, and every occurrence is spliced out: Claude Code receives exactly one
+ * `--settings`, claudish's. An occurrence claudish cannot read refuses the
+ * launch earlier (`decideModelListings`); one that fails here anyway is dropped
+ * with a warning naming its occurrence, never its value.
  */
+function mergeEverySettingsArg(
+  config: ClaudishConfig,
+  tempSettingsPath: string,
+  statusLine: { type: string; command: string; padding: number },
+  proxyAuthMode: boolean,
+  paneChild: boolean,
+  modelPicker: ModelPickerValue
+): void {
+  const occurrences = settingsArgOccurrences(config.claudeArgs);
+  // No --settings: the overlay already carries the claudish keys and modelPicker.
+  if (occurrences.length === 0) return;
+
+  const merged: Record<string, unknown> = {};
+  let mergedAny = false;
+  occurrences.forEach((occurrence, i) => {
+    if (!occurrence.value) return;
+    const label = occurrences.length > 1 ? `--settings (occurrence ${i + 1})` : "--settings";
+    // The parser the settings layers use, so the merge and the discoveries agree on what is readable.
+    const parsed = readSettingsSource(occurrence.value, (path) => readFileSync(path, "utf-8"));
+    if (parsed === null) {
+      if (!config.quiet)
+        console.warn(`[claudish] Warning: could not merge user settings: ${label}`);
+      return;
+    }
+    Object.assign(merged, parsed);
+    mergedAny = true;
+  });
+
+  if (mergedAny) {
+    applyClaudishSettingsKeys(merged, statusLine, proxyAuthMode, paneChild);
+    merged.modelPicker = modelPicker;
+    try {
+      // 0600 for the same reason as the single-value merge: the caller's settings
+      // can carry `env` secrets.
+      chmodSync(tempSettingsPath, 0o600);
+      writeFileSync(tempSettingsPath, JSON.stringify(merged, null, 2), {
+        encoding: "utf-8",
+        mode: 0o600,
+      });
+    } catch {
+      if (!config.quiet) {
+        console.warn("[claudish] Warning: could not write the merged --settings file");
+      }
+    }
+  }
+
+  // Last occurrence first, so earlier indices stay valid.
+  for (const occurrence of [...occurrences].reverse()) {
+    const width = occurrence.spelling === "separate" && occurrence.value !== undefined ? 2 : 1;
+    config.claudeArgs.splice(occurrence.index, width);
+  }
+}
+
 /**
- * Real context window (tokens) for the model serving Claude Code's MAIN
- * conversation thread — the value for `CLAUDE_CODE_AUTO_COMPACT_WINDOW`.
- *
- * Auto-compaction guards the main thread, which runs on ONE model: the `--model`
- * default, or an explicit `--opus`/`--sonnet` role mapping. We take the MIN real
- * per-provider window across those main-thread-eligible models so the thread
- * never overflows whichever backend serves it. The `haiku` (small/fast) and
- * `subagent` slots are EXCLUDED — they carry short, isolated contexts, so a tiny
- * window there must not drag the main thread's compaction point down.
- *
- * The window comes from the cloud catalog (never hardcoded), resolved against the
- * SAME provider the proxy routes to (`route().primary.provider`) — so bare
- * `gpt-*` resolves to `openai-codex`'s reduced window, not `openai`'s full one.
- * Explicit `provider@model` specs skip `route()` (parseModelSpec already has the
- * provider) — that path touches no credentials / 1Password. Returns 0 when no
- * window is known (not in the catalog cache) → caller leaves the env unset.
+ * Run Claude Code CLI with the proxy server
  */
 /**
  * Below this, setting `CLAUDE_CODE_AUTO_COMPACT_WINDOW` DISABLES auto-compaction
@@ -1452,20 +2293,19 @@ export const MIN_AUTO_COMPACT_WINDOW = 200_000;
 export const MAX_AUTO_COMPACT_WINDOW = 1_000_000;
 
 /**
- * How long `computeMainThreadContextWindow` will wait on the cloud catalog before
- * giving up and launching with today's behaviour (window unknown → env unset).
+ * Resolve ONE model spec's launch context window on its routed provider, plus
+ * the bare model id. Returns null when the spec is unroutable. In order:
  *
- * This runs on the launch path, between the user pressing Enter and Claude Code
- * appearing, so it is a hard budget rather than a best-effort one. A slow or
- * unreachable catalog costs at most this much; the session still starts, just
- * with Claude Code's hardcoded 200K assumption, exactly as before this fallback
- * existed. 1.5s is comfortably above a warm `queryModels` round-trip and well
- * under the point where a launch feels stalled.
- */
-export /**
- * Resolve ONE model spec's window from the local sources only (live provider
- * discovery, then the slim catalog cache), plus the bare model id so a miss can
- * be retried against the cloud catalog. Returns null when the spec is unroutable.
+ * 1. A stored dynamic models catalog for the routed provider answers, with no fetch.
+ * 2. With no stored list, the cloud models catalog's window (the routed
+ *    connection's, else the model's default) answers at once, while one
+ *    background refresh of the list starts.
+ * 3. With no window in either, live discovery is awaited for at most
+ *    {@link LIVE_DISCOVERY_BOUND_MS}. Its window answers if it arrives in time;
+ *    otherwise the window is unknown (null).
+ *
+ * A provider with `unknownContextWindow` skips the first two steps: live
+ * discovery answers, else that default.
  */
 async function resolveLocalContextWindow(
   spec: string,
@@ -1477,26 +2317,66 @@ async function resolveLocalContextWindow(
   if (!parsed.isExplicitProvider) {
     // Bare name: resolve the backend the proxy will actually pick — the same
     // (memoized, process-shared) routing the proxy runs on the first request.
-    const plan = await route(spec);
+    // `background`: a launch never waits on a provider's discovery endpoint; it
+    // reads the account's stored model lists and starts their refreshes.
+    const plan = await route(spec, undefined, undefined, undefined, { network: "background" });
     if (plan.kind !== "ok") return null;
     provider = plan.primary.provider;
     wireId = parseModelSpec(plan.primary.modelSpec).model;
   }
-  // Live discovery wins over the catalog: for subscription endpoints the
-  // real window depends on the caller's tier (Kimi's k3 is 1M only on
-  // Allegretto+), and the authenticated /models call answers for THIS user.
-  // Providers without a modelDiscovery descriptor short-circuit to
-  // undefined without a network call, so this stays free for everyone else.
+  const definition = getProviderByName(provider);
+  const limit = definition?.isLocal ? contextWindowLimit() : undefined;
+  const capped = (window: number): number => Math.min(window, limit ?? window);
+  if (definition?.unknownContextWindow !== undefined) {
+    const served = await discoverContextWindow(provider, wireId, {
+      network: "bounded",
+      upTo: limit ?? definition.unknownContextWindow,
+    });
+    return {
+      modelId: parsed.model,
+      window: capped(served ?? limit ?? definition.unknownContextWindow),
+    };
+  }
+  // A served list wins over the catalog: for subscription endpoints the real
+  // window depends on the caller's tier (Kimi's k3 is 1M only on Allegretto+).
+  // Providers without a modelDiscovery descriptor answer undefined with no
+  // network call, so steps 1 and 3 stay free for everyone else.
   const win =
-    (await discoverContextWindow(provider, wireId)) ??
+    (await discoverContextWindow(provider, wireId, { network: "cached-first" })) ??
     lookupModelForProvider(parsed.model, provider, cachePath) ??
-    (wireId !== parsed.model ? lookupModelForProvider(wireId, provider, cachePath) : null);
+    (wireId !== parsed.model ? lookupModelForProvider(wireId, provider, cachePath) : undefined) ??
+    (await discoverContextWindow(provider, wireId, { network: "bounded" }));
+  const known = typeof win === "number" && win > 0 ? win : undefined;
   return {
     modelId: parsed.model,
-    window: typeof win === "number" && win > 0 ? win : null,
+    window: known !== undefined ? capped(known) : (limit ?? null),
   };
 }
 
+/**
+ * Real context window (tokens) for the model serving Claude Code's MAIN
+ * conversation thread — the value for `CLAUDE_CODE_AUTO_COMPACT_WINDOW`.
+ *
+ * Auto-compaction guards the main thread, which runs on ONE model: the `--model`
+ * default, or an explicit `--opus`/`--sonnet` role mapping. We take the MIN
+ * window across those models so the thread never overflows whichever backend
+ * serves it. The `haiku` and `subagent` slots are EXCLUDED: they carry short,
+ * isolated contexts, so a tiny window there must not drag the main thread's
+ * compaction point down.
+ *
+ * Each window is resolved on the provider the proxy routes to (a bare name goes
+ * through `route()`), never hardcoded:
+ *
+ * 1. A stored dynamic models catalog for that provider answers, with no fetch.
+ * 2. With no stored list, the cloud models catalog's window (the routed
+ *    connection's, else the model's default) answers at once, while one
+ *    background refresh of the list starts.
+ * 3. With no window in either, live discovery is awaited for at most
+ *    {@link LIVE_DISCOVERY_BOUND_MS}; its window answers if it arrives in time.
+ *
+ * Returns 0 when no window is known, which `resolveContextWindowEnv` turns into
+ * no variables, so Claude Code keeps its default 200K.
+ */
 export async function computeMainThreadContextWindow(
   config: ClaudishConfig,
   cachePath?: string
@@ -1513,6 +2393,9 @@ export async function computeMainThreadContextWindow(
   // used to mean a 1M-token model got compacted at Claude Code's hardcoded 200K.
   const unresolved: string[] = [];
   for (const spec of specs) {
+    // A signal ends the launch before Claude Code starts, so nothing reads this result,
+    // and each further lookup can wait out time the caller's teardown needs.
+    if (signalShutdownExitCode() !== null) break;
     try {
       const resolved = await resolveLocalContextWindow(spec, cachePath);
       if (!resolved) continue;
@@ -1691,42 +2574,63 @@ export interface AdvisorModelArg {
 /**
  * The `advisorModel` the user's own Claude Code settings resolve to, or undefined.
  *
- * Reuses the same source list and the same tolerant parser as
- * `discoverUserStatusLineCommand`, plus the managed-settings file that
- * `managedSettingsForcesClaudeAi` reads — one settings reader, not two.
- *
- * Precedence is Claude Code's, LAST WINS, with the OS *managed* tier last because
- * it is the one tier nothing can override. A tier that sets the key to a
- * non-string or an empty string CLEARS it rather than being skipped, because
- * that is what Claude Code's own reader does:
+ * Reads the same settings layers `childAuthControl` reads
+ * ({@link readableClaudeSettingsLayers}: managed, every `--settings`, local,
+ * project, user, with `--setting-sources` honoured) — one settings reader, not
+ * two — and takes the highest tier that names the key, the OS *managed* tier
+ * first because it is the one tier nothing can override. A tier that sets the
+ * key to a non-string or an empty string CLEARS it rather than being skipped,
+ * because that is what Claude Code's own reader does:
  * `typeof e.advisorModel==="string" && e.advisorModel!=="" ? … : undefined`.
+ *
+ * Inside the command-line tier the child applies its `--settings` values in
+ * argv order, the later one winning (measured on Claude Code 2.1.325 for an
+ * `env` key, in both spellings; inferred for `advisorModel`): claudish's own
+ * file (holding the merged
+ * values, `options.scope` naming which) comes first, then every forwarded value
+ * in the order given. So the value of the last of them that names the key is the one
+ * returned, and a later empty value clears an earlier model. When two layers of
+ * another tier disagree (the main checkout's and the working directory's
+ * `settings.local.json`, whose order is not measured), any value they name is
+ * returned: the caller then adds no `--advisor` flag, and the child's own
+ * resolution decides.
  *
  * Never throws: this runs on the launch path, and a malformed settings file must
  * not be able to stop a session from starting.
  */
 export function discoverUserAdvisorModel(
   claudeArgs: string[] = [],
-  cwd: string = process.cwd()
+  cwd: string = process.cwd(),
+  options: SettingsDiscoveryOptions = {}
 ): string | undefined {
-  const sources = userSettingsFileCandidates(cwd).filter((file) => existsSync(file));
-
-  // An explicit --settings value outranks the files but not the managed tier. It is
-  // pushed unfiltered because it may be inline JSON rather than a path.
-  const idx = claudeArgs.indexOf("--settings");
-  const settingsArg = idx === -1 ? undefined : claudeArgs[idx + 1];
-  if (settingsArg) sources.push(settingsArg);
-
-  const managed = managedSettingsPath();
-  if (existsSync(managed)) sources.push(managed);
-
-  let effective: string | undefined;
-  for (const source of sources) {
-    const layer = parseSettingsArgSafe(source);
-    if (!layer || !("advisorModel" in layer)) continue;
-    const value = layer.advisorModel;
-    effective = typeof value === "string" && value !== "" ? value : undefined;
+  try {
+    const layers = discoverySettingsLayers(claudeArgs, cwd, options);
+    const asModel = (value: unknown): string | undefined =>
+      typeof value === "string" && value !== "" ? value : undefined;
+    for (const tier of SETTINGS_TIER_ORDER) {
+      if (tier === "cli") {
+        const applied = highestTierValues(inChildArgvOrder(layers), "advisorModel", [tier]);
+        if (applied) return asModel(applied.at(-1));
+        continue;
+      }
+      const values = highestTierValues(layers, "advisorModel", [tier]);
+      if (values) return values.map(asModel).find((value) => value !== undefined);
+    }
+    return undefined;
+  } catch {
+    return undefined;
   }
-  return effective;
+}
+
+/**
+ * `layers` with the `--settings` values in the order the child receives them:
+ * the merged value first (it travels in claudish's own file, the first
+ * `--settings` of the child's argv), then the forwarded ones as given.
+ */
+function inChildArgvOrder(layers: readonly SettingsLayer[]): SettingsLayer[] {
+  const merged = layers.filter((layer) => layer.tier === "cli" && layer.merged);
+  const rest = layers.filter((layer) => !(layer.tier === "cli" && layer.merged));
+  return [...merged, ...rest];
 }
 
 /**
@@ -1750,7 +2654,9 @@ export function resolveAdvisorModelArg(
 ): AdvisorModelArg {
   if (!config.advisor) return { args: [], source: "off" };
 
-  const userChoice = discoverUserAdvisorModel(config.claudeArgs, cwd);
+  const userChoice = discoverUserAdvisorModel(config.claudeArgs, cwd, {
+    scope: settingsArgScopeOf(config),
+  });
   if (userChoice) return { args: [], model: userChoice, source: "inherited" };
 
   return {
@@ -1851,24 +2757,96 @@ export function relayChildStderr(stream: NodeJS.ReadableStream): void {
   });
 }
 
+/**
+ * The model id claudish hands Claude Code for this launch, or undefined when
+ * Claude Code picks its own. Use the actual model spec (no translation), so any
+ * model works. A profile launch with tiers and no `--model` sets none, so the
+ * proxy can match tier names (opus/sonnet/haiku) and apply its mappings; so do
+ * `--monitor` and `--advisor` with no main model, which are native sessions (the
+ * "unknown" placeholder would become ANTHROPIC_MODEL=unknown and Anthropic 400s
+ * the very first request). A launch that only lists providers starts on
+ * Claude's default model, so it sets none either.
+ */
+export function childModelIdOf(config: ClaudishConfig): string | undefined {
+  const hasProfileMappings =
+    config.modelOpus || config.modelSonnet || config.modelHaiku || config.modelSubagent;
+  return (
+    config.model ||
+    (hasProfileMappings ||
+    config.monitor ||
+    isAdvisorNativeSession(config) ||
+    startsOnClaudeSubscription(config)
+      ? undefined
+      : "unknown")
+  );
+}
+
+/**
+ * The model variables claudish sets in this launch's Claude Code child: the
+ * launch model as `ANTHROPIC_MODEL` and `ANTHROPIC_SMALL_FAST_MODEL`, the id a
+ * Claude launch gives Claude Code (`claudeLaunchModel`) on a monitor session.
+ *
+ * A launch with listing entries sets no `ANTHROPIC_SMALL_FAST_MODEL`: Claude
+ * Code's background requests then follow the model picked in `/model` instead
+ * of staying on the start model.
+ */
+export function childModelVarsFor(
+  config: ClaudishConfig
+): Partial<Record<"ANTHROPIC_MODEL" | "ANTHROPIC_SMALL_FAST_MODEL", string>> {
+  const modelId = childModelIdOf(config);
+  const id =
+    config.monitor || isAdvisorNativeSession(config)
+      ? (config.claudeLaunchModel ?? modelId)
+      : modelId;
+  if (!id) return {};
+  if ((config.modelListings?.length ?? 0) > 0) return { ANTHROPIC_MODEL: id };
+  return { ANTHROPIC_MODEL: id, ANTHROPIC_SMALL_FAST_MODEL: id };
+}
+
+/**
+ * True when the launch's Claude Code child keeps the user's own Claude login:
+ * not a proxy-auth launch, and not the Claude API launch (whose child holds
+ * only claudish's placeholder token).
+ */
+export function childKeepsLogin(config: ClaudishConfig): boolean {
+  return !isProxyAuthMode(config) && config.claudeLaunch !== "api";
+}
+
+/**
+ * Remove from `env` the inherited model variables this launch does not set
+ * itself (`scrubInheritedModelVars`), and return what was removed and what
+ * stays. Mutates `env`; pass a copy to preview the child's result.
+ */
+export function scrubChildModelVars(
+  config: ClaudishConfig,
+  env: Record<string, string | undefined>
+): ModelVarsScrub {
+  const set = childModelVarsFor(config);
+  return scrubInheritedModelVars(
+    env,
+    { model: Boolean(set.ANTHROPIC_MODEL), smallFast: Boolean(set.ANTHROPIC_SMALL_FAST_MODEL) },
+    { keepsLogin: childKeepsLogin(config) }
+  );
+}
+
+/** What the caller runs at fixed points of one Claude Code launch. */
+export interface RunHooks {
+  /** Awaited once, after the temp settings path is in Claude Code's argv and before spawn. Never rejects. */
+  beforeSpawn?(settingsPath: string): Promise<void>;
+  /** Called once, synchronously, right after Claude Code (or the magmux wrap) is spawned. */
+  onChildSpawned?(pid: number): void;
+  /** Called by a signal shutdown's deadline only, before `onCleanup` and `process.exit`. */
+  onDeadline?(): void;
+}
+
 export async function runClaudeWithProxy(
   config: ClaudishConfig,
   proxyUrl: string,
-  onCleanup?: () => void
+  onCleanup?: () => void,
+  hooks: RunHooks = {}
 ): Promise<number> {
-  // Use actual OpenRouter model ID (no translation)
-  // This ensures ANY model works, not just our shortlist
-  // In profile/multi-model mode, don't set a single model - let Claude Code use its defaults
-  // so the proxy can match tier names (opus/sonnet/haiku) and apply profile mappings
-  const hasProfileMappings =
-    config.modelOpus || config.modelSonnet || config.modelHaiku || config.modelSubagent;
-  // `--advisor` with no main model is a native session: Claude Code must pick its
-  // own model exactly as under --monitor. The "unknown" placeholder would become
-  // ANTHROPIC_MODEL=unknown and Anthropic 400s the very first request.
   const advisorNativeSession = isAdvisorNativeSession(config);
-  const modelId =
-    config.model ||
-    (hasProfileMappings || config.monitor || advisorNativeSession ? undefined : "unknown");
+  const modelId = childModelIdOf(config);
 
   // Extract port from proxy URL for token file path
   const portMatch = proxyUrl.match(/:(\d+)/);
@@ -1877,6 +2855,9 @@ export async function runClaudeWithProxy(
   // Proxy mode authenticates via the placeholder API key, so a claude.ai-forcing
   // login policy would block the session. Compute it once, then neutralize it.
   const proxyAuthMode = isProxyAuthMode(config);
+  // A Claude API launch authenticates with claudish's placeholder token too, so
+  // it gets the same console login method; the proxy signs with the real key.
+  const forceConsoleLogin = proxyAuthMode || config.claudeLaunch === "api";
 
   // The OS *managed* settings tier cannot be overridden by our --settings overlay.
   // If it forces claude.ai login while we're in proxy mode, Claude Code will refuse
@@ -1886,7 +2867,7 @@ export async function runClaudeWithProxy(
   // session is one of those — isProxyAuthMode excludes it — because it survives
   // this policy today under monitor and must not start aborting on it. A FOREIGN
   // main model with --advisor IS proxy auth, so it gains the clear abort.)
-  if (proxyAuthMode && managedSettingsForcesClaudeAi()) {
+  if (forceConsoleLogin && managedSettingsForcesClaudeAi()) {
     console.error(
       "[claudish] Error: your organization's managed Claude Code settings force the " +
         'claude.ai login method (forceLoginMethod: "claudeai").\n' +
@@ -1899,24 +2880,78 @@ export async function runClaudeWithProxy(
     return 1;
   }
 
+  // `harnessGateway.url`: a loopback gateway in front of the proxy. A monitor
+  // session (and the no-model advisor session, which takes the monitor branch)
+  // keeps the proxy URL and ignores the key. A value that breaks the loopback
+  // rule refuses the launch here, before Claude Code starts. The proxy is already
+  // listening and user hook modules are already loaded by then; the caller stops
+  // the proxy on the exit code.
+  const globalConfig = loadConfig();
+  // MCP run_prompt's print child is marked to ignore the key too.
+  const gatewayHeldOff = process.env[HARNESS_GATEWAY_OFF_VAR] === "1";
+  const gatewayEligible = !config.monitor && !advisorNativeSession && !gatewayHeldOff;
+  const harnessGateway: HarnessGatewaySetting = gatewayEligible
+    ? resolveHarnessGateway(globalConfig)
+    : { kind: "off" };
+  if (harnessGateway.kind === "invalid") {
+    console.error(`[claudish] Error: ${harnessGateway.message}.`);
+    onCleanup?.();
+    return 1;
+  }
+  if (!gatewayEligible && globalConfig.harnessGateway !== undefined) {
+    debugLog(
+      gatewayHeldOff
+        ? `[claude-runner] harnessGateway ignored: ${HARNESS_GATEWAY_OFF_VAR}=1`
+        : "[claude-runner] harnessGateway ignored: a monitor session keeps the proxy URL"
+    );
+  }
+
   // Chain, don't clobber: find the status line the user would otherwise have
   // seen so claudish's segment can be appended to it. Must run BEFORE
   // mergeUserSettingsIfPresent, which splices --settings out of claudeArgs.
-  const userStatusLineCommand = discoverUserStatusLineCommand(config.claudeArgs);
+  const userStatusLineCommand = discoverUserStatusLineCommand(config.claudeArgs, process.cwd(), {
+    scope: settingsArgScopeOf(config),
+  });
 
   // Same timing constraint as the status line: this reads the user's --settings
   // value, which mergeUserSettingsIfPresent splices out of claudeArgs below.
   const advisorModelArg = resolveAdvisorModelArg(config);
+
+  // ONE modelPicker value, carried by both writers of the temp settings file:
+  // the overlay, and the merge of the user's --settings that replaces it.
+  const modelPicker = config.modelLineup?.picker;
 
   // Create temporary settings file with custom status line for this instance
   const {
     path: tempSettingsPath,
     statusLine,
     tokenFilePath,
-  } = createTempSettingsFile(modelId ?? "default", port, proxyAuthMode, userStatusLineCommand);
+  } = createTempSettingsFile(
+    modelId ?? "default",
+    port,
+    forceConsoleLogin,
+    userStatusLineCommand,
+    modelPicker
+  );
+
+  // From the moment the file exists: a signal before this line would leave it behind
+  // and end the process without the caller's teardown. Claude Code is attached below.
+  const signalShutdown = setupSignalHandlers(
+    tempSettingsPath,
+    config.quiet,
+    onCleanup,
+    hooks.onDeadline
+  );
 
   // Merge user's --settings into our temp settings file if user provided one
-  mergeUserSettingsIfPresent(config, tempSettingsPath, statusLine, proxyAuthMode);
+  mergeUserSettingsIfPresent(
+    config,
+    tempSettingsPath,
+    statusLine,
+    forceConsoleLogin,
+    isPaneChild(),
+    modelPicker
+  );
 
   // Build claude arguments
   const claudeArgs: string[] = [];
@@ -2007,6 +3042,19 @@ export async function runClaudeWithProxy(
     ...advisorToolEnv.vars,
   };
   scrubChildEnv(env, { interactive: Boolean(config.interactive) });
+  // A launch from inside a gateway session inherits that session's X-Target-URL,
+  // which names the parent's proxy; with the gateway off it would misroute.
+  scrubInheritedHarnessGatewayTarget(env);
+  delete env[HARNESS_GATEWAY_OFF_VAR];
+
+  // Printed with the launch banners below, so an interactive session shows it and
+  // --quiet hides it; logStderr would send it to the diag file in an interactive one.
+  let gatewayNotice: string | undefined;
+  if (harnessGateway.kind === "on") {
+    applyHarnessGateway(env, harnessGateway.url, proxyUrl);
+    gatewayNotice = harnessGatewayNotice(harnessGateway.url, shouldPreserveNativeAuth(config));
+    debugLog(`[claude-runner] ${gatewayNotice}`);
+  }
 
   // Can this launch put a recovery banner on screen at all? Asked HERE, before
   // the child environment is finalised, because the answer gates the watchdog
@@ -2096,6 +3144,18 @@ export async function runClaudeWithProxy(
     env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
   }
 
+  // The model variables a parent claudish set (a nested launch, a tool shell of
+  // a claudish session) are removed where this launch does not set them itself:
+  // otherwise a launch on Claude's default model would start on the parent's
+  // model. Runs once, before the branch, so both branches get it.
+  const childModelVars = childModelVarsFor(config);
+  const inheritedModelVars = scrubChildModelVars(config, env);
+  if (inheritedModelVars.removed.length > 0) {
+    debugLog(
+      `[claude-runner] Removed inherited model variables claudish set: ${inheritedModelVars.removed.join(", ")}`
+    );
+  }
+
   // Handle API key and model based on mode
   if (config.monitor || advisorNativeSession) {
     // Monitor mode, or `--advisor` with no main model: Don't set ANTHROPIC_API_KEY
@@ -2107,21 +3167,37 @@ export async function runClaudeWithProxy(
     // Delete any placeholder keys from environment
     delete env.ANTHROPIC_API_KEY;
     delete env.ANTHROPIC_AUTH_TOKEN;
+    // Real credentials: a fast-mode org check a parent proxied session skipped
+    // is this account's own policy again.
+    scrubInheritedFastModeGates(env);
+    removeInheritedHostRouting(env);
+    if (config.claudeLaunch === "api") {
+      // The Claude API launch: Claude Code holds no key. Its only credential is
+      // claudish's placeholder token, which suppresses the login and raises no
+      // custom-key question; the monitor proxy drops it and signs every request
+      // with the key the launch resolved, which never enters any environment.
+      // The host marker keeps a settings `env` block from setting the base URL
+      // or a credential for this child (measured on Claude Code 2.1.323); the
+      // trust flag stays as the launcher gave it, since the requests go to
+      // Anthropic. The fast-mode gates stay closed: the key's own org policy
+      // applies.
+      env.ANTHROPIC_AUTH_TOKEN = CLAUDISH_PLACEHOLDER_AUTH_TOKEN;
+      applyHostManagedMarker(env);
+    }
     // Don't override ANTHROPIC_MODEL - let Claude Code use its default
-    // (unless user explicitly specified a model)
-    if (modelId) {
-      env[ENV.ANTHROPIC_MODEL] = modelId;
-      env[ENV.ANTHROPIC_SMALL_FAST_MODEL] = modelId;
+    // (unless user explicitly specified a model). A Claude launch keeps the
+    // user's spec in `config.model` (`claude@<id>`, `anthropic@<id>`); Claude
+    // Code is given the id it can serve (`childModelVarsFor`).
+    recordModelVars(env, childModelVars);
+    if (config.claudeLaunch) {
+      debugLog(claudeLaunchAuthLine(config.claudeLaunch, env, config.claudeLaunchKeySource));
     }
   } else {
     // Set Claude Code standard model environment variables
     // When using profile mode (no explicit --model), DON'T override ANTHROPIC_MODEL
     // Let Claude Code use its default model names (e.g., "claude-sonnet-4-5-20250929")
     // so the proxy can match "opus"/"sonnet"/"haiku" in the model name and apply mappings
-    if (modelId) {
-      env[ENV.ANTHROPIC_MODEL] = modelId;
-      env[ENV.ANTHROPIC_SMALL_FAST_MODEL] = modelId;
-    }
+    recordModelVars(env, childModelVars);
     if (shouldPreserveNativeAuth(config)) {
       // Native Claude model, or classifier passthrough with resolvable Anthropic
       // creds — Claude Code talks to Anthropic directly for those requests,
@@ -2153,9 +3229,18 @@ export async function runClaudeWithProxy(
           `[claude-runner] Removed inherited claudish placeholder credentials: ${scrubbed.removed.join(", ")}`
         );
       }
+      removeInheritedHostRouting(env);
       if (shouldHideIncidentalAnthropicKey(config, env)) {
         delete env.ANTHROPIC_API_KEY;
         hidAnthropicApiKey = true;
+      }
+      // Same leak, same fix: the fast-mode gates a parent proxied session opened
+      // would skip THIS account's org check (see applyProxyFastModeGates).
+      const closedGates = scrubInheritedFastModeGates(env);
+      if (closedGates.removed.length > 0) {
+        debugLog(
+          `[claude-runner] Removed inherited claudish fast-mode gates: ${closedGates.removed.join(", ")}`
+        );
       }
     } else {
       if (classifierPassthroughEnabled(config)) {
@@ -2179,6 +3264,20 @@ export async function runClaudeWithProxy(
       // key alone still redirected to the payment page, hence the token). A pane
       // child gets the token only; see applyProxyPlaceholderAuth.
       applyProxyPlaceholderAuth(env);
+      applyProxyFastModeGates(env);
+      // claudish owns this session's provider and credential, which is what Claude
+      // Code's host marker says: an `env` block in the user's settings, which
+      // otherwise overwrites the environment given here, then sets neither the
+      // base URL nor a credential for it (https://code.claude.com/docs/en/env-vars).
+      // The trust flag tells Claude Code its base URL is Anthropic's own API, and
+      // here it is a provider claudish routes to, so the flag is cleared: the
+      // marker drops it from a settings file, but not from the environment this
+      // process inherited, as a claudish started from a shell inside a trusted
+      // session inherits it. ai-docs/architecture/settings-env.md has the
+      // measurements.
+      // The marker set beside them lets a later launch on the user's login remove
+      // them (scrubInheritedHostRouting).
+      applyHostRouting(env);
 
       // Drive Claude Code's NATIVE auto-compaction to fire before a backend whose
       // real context window is smaller than the model's advertised spec rejects
@@ -2190,8 +3289,10 @@ export async function runClaudeWithProxy(
       // [100K, its understood window], so this can only make it compact EARLIER —
       // never overflow. Respect a user-set value; otherwise use the real
       // per-provider window from the cloud catalog (never hardcoded).
-      const realWindow = await computeMainThreadContextWindow(config);
+      // A lineup launch computed it already, for its launch report.
+      const realWindow = config.mainThreadWindow ?? (await computeMainThreadContextWindow(config));
       const contextEnv = resolveContextWindowEnv(realWindow, process.env);
+      seedTokenFileWindow(resolveTokenFilePath(port), realWindow);
       Object.assign(env, contextEnv.vars);
       // Layer 4 telemetry needs this denominator and cannot derive it: the vars
       // above go on the CHILD's env, while the proxy runs here in the parent and
@@ -2229,15 +3330,14 @@ export async function runClaudeWithProxy(
     }
   };
 
-  if (!config.monitor && hasNativeAnthropicMapping(config)) {
+  const nativeModelNotice = !config.monitor && hasNativeAnthropicMapping(config);
+  if (nativeModelNotice) {
     log("[claudish] Native Claude model detected — using Claude Code subscription credentials");
-    if (hidAnthropicApiKey) {
-      log(
-        "[claudish]   ANTHROPIC_API_KEY found but hidden so it can't override that subscription · " +
-          "use --anthropic-api-billing (or anthropicApiBilling: true) to bill the API instead"
-      );
-    }
   }
+  // Also printed on a classifier-only passthrough launch, which hides the key
+  // when Claude Code holds a login (shouldHideIncidentalAnthropicKey).
+  if (hidAnthropicApiKey) log(hiddenAnthropicKeyNotice(config, nativeModelNotice));
+  if (gatewayNotice) log(`[claudish] ${gatewayNotice}`);
 
   if (config.interactive) {
     log(`\n[claudish] Model: ${modelDisplayName}\n`);
@@ -2248,6 +3348,21 @@ export async function runClaudeWithProxy(
 
   // Find Claude binary (supports CLAUDE_PATH, local installation, and global PATH)
   const claudeBinary = await findClaudeBinary();
+
+  // The caller records the `--settings` path Claude Code is about to receive, so
+  // a process carrying it can be found even if this launcher dies before the
+  // child's pid is recorded. Before the check below, which must stay the last
+  // point a signal can stop the spawn.
+  await hooks.beforeSpawn?.(tempSettingsPath);
+
+  // The last `await` before Claude Code starts, on either spawn path below, so a signal
+  // handler can run only up to here. One that has run means nothing is to be started.
+  const stoppedBeforeSpawn = signalShutdownExitCode();
+  if (stoppedBeforeSpawn !== null) {
+    signalShutdown.removeSettingsFile();
+    return stoppedBeforeSpawn;
+  }
+
   if (!claudeBinary) {
     console.error("Error: Claude Code CLI not found");
     console.error("Install it from: https://claude.com/claude-code");
@@ -2375,8 +3490,9 @@ export async function runClaudeWithProxy(
     null;
   if (surfaces.driver) {
     // The transcript path must be known from boot, so claudish mints the session id
-    // unless the user named one or asked Claude Code to resume. Long injections go to a
-    // turn file the model Reads from the `--add-dir` directory (no prompt there: S2b).
+    // unless the user named one or asked Claude Code to resume. Every injection but a slash
+    // command goes to a turn file the model Reads from the `--add-dir` directory, when the
+    // Read tool is available (no prompt there: S2b).
     const minted = sessionFlags.sessionId || sessionFlags.resumes ? null : randomUUID();
     const turnDir = mkdtempSync(join(tmpdir(), "claudish-turns-"));
     chmodSync(turnDir, 0o700);
@@ -2407,6 +3523,14 @@ export async function runClaudeWithProxy(
         stdio,
         shell: needsShell,
       });
+  signalShutdown.attachClaudeCode(proc);
+  if (proc.pid !== undefined) {
+    try {
+      hooks.onChildSpawned?.(proc.pid);
+    } catch (err) {
+      log(`[claudish] onChildSpawned hook failed: ${err}`);
+    }
+  }
 
   if (wrap) {
     wrap.watch(proc);
@@ -2439,6 +3563,19 @@ export async function runClaudeWithProxy(
     // `config.interactive && process.env.MAGMUX_SOCK` — two statements of one
     // rule, which `network-recovery.md` forbids because they drift.
     installRecoveryUi(null);
+  }
+
+  // Sessions stop when the Claude account is spent and no switch works: say so over the pane.
+  if (surfaces.recoveryUi && !isPaneChild()) {
+    const { nativePoolScopeFor } = await import("./launcher/claude-launch.js");
+    if (nativePoolScopeFor(config, process.env)?.follow) {
+      const { startSwitchAlertWatch } = await import("./launcher/switch-alert-watch.js");
+      const stopWatch = startSwitchAlertWatch(async () =>
+        (await import("./accounts-cli/backends/pool-claude.js")).currentSwitchAlert()
+      );
+      if (wrap) wrap.onClaudeExit(stopWatch);
+      proc.once("exit", stopWatch);
+    }
   }
 
   // The session-hook host of this launch: the driver on a pane, or the lifecycle-only
@@ -2522,9 +3659,6 @@ export async function runClaudeWithProxy(
     });
   }
 
-  // Handle process termination signals (includes cleanup)
-  setupSignalHandlers(proc, tempSettingsPath, config.quiet, onCleanup);
-
   // Wait for claude to exit.
   //
   // Bind `signal`, not `code` alone. A child killed by a signal reports
@@ -2549,12 +3683,7 @@ export async function runClaudeWithProxy(
       // right for the case where magmux itself died first.
       const paneExit = wrap?.paneExitCode() ?? null;
       resolve({
-        exitCode:
-          paneExit !== null
-            ? paneExit
-            : signal
-              ? 128 + (SIGNAL_EXIT_NUMBERS[signal] ?? 0)
-              : (code ?? 1),
+        exitCode: paneExit !== null ? paneExit : signal ? signalExitCode(signal) : (code ?? 1),
         exitSignal: signal,
       });
     });
@@ -2593,13 +3722,12 @@ export async function runClaudeWithProxy(
   releaseTerminalIsolation();
 
   // Clean up temporary settings file
-  try {
-    unlinkSync(tempSettingsPath);
-  } catch {
-    // Ignore cleanup errors
-  }
+  signalShutdown.removeSettingsFile();
+  await signalShutdown.claudeCodeStopped();
 
-  return exitCode;
+  // A signal outranks Claude Code's own code, which is 0 from a TERM trap that
+  // exits cleanly: the run was stopped, and the caller exits with what is returned.
+  return signalShutdownExitCode() ?? exitCode;
 }
 
 /** `sessionEnd`'s outcome for the interactive launcher: Claude Code's exit. */
@@ -2614,36 +3742,195 @@ function sessionOutcomeOf(exitCode: number | null): {
 }
 
 /**
- * Signal numbers, for the `128 + signum` exit convention.
- *
- * Hardcoded because Node exposes `os.constants.signals` but not a portable
- * reverse map, and these four are POSIX-fixed. `packages/cli/bin/claudish.cjs`
- * carries the same table for the case where the CHILD dies from a signal.
+ * How long a signal shutdown waits for Claude Code to exit after SIGTERM before
+ * it sends SIGKILL. A supervisor allows claudish `TERMINATE_GRACE_MS` (5 s)
+ * between its own SIGTERM and SIGKILL, so this stays well below that: claudish
+ * must still have time to kill Claude Code, give `sessionEnd` its full budget
+ * (`EVENT_BUDGETS.sessionEnd`) and exit.
  */
-const SIGNAL_EXIT_NUMBERS: Partial<Record<NodeJS.Signals, number>> = {
-  SIGHUP: 1,
-  SIGINT: 2,
-  SIGQUIT: 3,
-  SIGTERM: 15,
-};
+export const SIGNAL_CHILD_EXIT_GRACE_MS = 2_000;
 
 /**
- * Setup signal handlers to gracefully shutdown
+ * The SIGKILL step of a signal shutdown, from the end of the child grace: reading
+ * Claude Code's descendants, sending the SIGKILLs and waiting for Claude Code to exit.
  */
-function setupSignalHandlers(
-  proc: ChildProcess,
+export const SIGNAL_CHILD_KILL_WAIT_MS = 500;
+
+/**
+ * How long each of the SIGKILL step's two process-table reads may take: the snapshot
+ * of Claude Code's descendants, and the re-read that checks they are the same processes.
+ * Measured at 95 ms median and 111 ms worst over 40 reads of a 1,900-process table.
+ * Both come out of `SIGNAL_CHILD_KILL_WAIT_MS`, so they add nothing to the shutdown.
+ */
+export const SIGNAL_DESCENDANT_READ_MS = 200;
+
+/**
+ * The hard deadline of a signal shutdown, from the signal to `process.exit`: the
+ * launcher's post-exit cleanup (`sessionEnd`, the wrapper, the turn dir) and the
+ * caller's teardown (the proxy, the diag file, the session summary) normally
+ * finish inside it. Above the child grace, the kill wait and `sessionEnd`'s budget
+ * together, so a Claude Code that has to be killed still leaves `sessionEnd` all
+ * of its time. Below the supervisor's `TERMINATE_GRACE_MS`, so its SIGKILL never
+ * lands mid-cleanup.
+ */
+export const SIGNAL_SHUTDOWN_BUDGET_MS = 4_500;
+
+/** `128 + signum` of the signal that started the shutdown; null until one does. */
+let signalShutdownCode: number | null = null;
+
+/**
+ * The code claudish must exit with because a signal stopped it, or null when none
+ * has. The launcher returns Claude Code's code before the caller's teardown runs,
+ * and a signal can arrive during that teardown; the caller's last exit reads this.
+ */
+export function signalShutdownExitCode(): number | null {
+  return signalShutdownCode;
+}
+
+/** A signal shutdown, shared between the signal handlers and the launcher's exit path. */
+interface SignalShutdown {
+  /**
+   * Hands the handlers the Claude Code process to stop. Call it right after `spawn`,
+   * with no `await` between them, so no signal can find a live child unattached.
+   */
+  attachClaudeCode(child: ChildProcess): void;
+  /** Removes the settings file, once however many paths reach it. */
+  removeSettingsFile(): void;
+  /**
+   * Settles when the handlers have finished stopping Claude Code, at once if no signal
+   * has arrived. Its descendants are signalled after it dies, so returning sooner would
+   * let the caller exit first and leave them running.
+   */
+  claudeCodeStopped(): Promise<void>;
+}
+
+/**
+ * Installs the SIGINT / SIGTERM / SIGHUP handlers that stop Claude Code. They are
+ * installed before it is spawned: a signal with no child attached records the exit
+ * code and arms the deadline, and the launcher then does not spawn.
+ *
+ * The handlers signal Claude Code, wait (bounded) for it to exit, and SIGKILL it
+ * if it did not. They do not exit: Claude Code's `exit` event lets the launcher
+ * finish its cleanup and return `128 + signum`, and the caller's teardown then
+ * runs and exits with that code. Exiting before Claude Code does leaves it
+ * running against a proxy port that is gone and a settings file that is deleted.
+ *
+ * A deadline armed at the signal ends a shutdown that stalls anywhere on that
+ * path: `onCleanup`, the settings file, and `process.exit(128 + signum)`.
+ *
+ * Only the first signal shuts down; a later one during the shutdown is logged
+ * and changes nothing.
+ */
+export function setupSignalHandlers(
   tempSettingsPath: string,
   quiet: boolean,
-  onCleanup?: () => void
-): void {
+  onCleanup?: () => void,
+  onDeadline?: () => void
+): SignalShutdown {
   // Windows only supports SIGINT and SIGTERM reliably
   // SIGHUP doesn't exist on Windows
   const signals: NodeJS.Signals[] = isWindows()
     ? ["SIGINT", "SIGTERM"]
     : ["SIGINT", "SIGTERM", "SIGHUP"];
 
+  let shuttingDown: NodeJS.Signals | null = null;
+  let claudeCode: ChildProcess | null = null;
+  let claudeCodeStopped: Promise<void> = Promise.resolve();
+  let settingsFileRemoved = false;
+  const removeSettingsFile = (): void => {
+    if (settingsFileRemoved) return;
+    settingsFileRemoved = true;
+    try {
+      unlinkSync(tempSettingsPath);
+    } catch {
+      // Ignore cleanup errors
+    }
+  };
+
+  const stopClaudeCode = async (proc: ChildProcess): Promise<void> => {
+    try {
+      proc.kill("SIGTERM");
+      if (await waitForExit(proc, SIGNAL_CHILD_EXIT_GRACE_MS)) return;
+      debugLog(
+        `[claudish] Claude Code did not exit within ${SIGNAL_CHILD_EXIT_GRACE_MS} ms of SIGTERM; sending SIGKILL`
+      );
+      const killStepStartedAt = Date.now();
+      // A SIGKILL leaves Claude Code no chance to stop its MCP servers and Bash tool
+      // children, and it shares claudish's process group, so they are found by pid.
+      const descendants = proc.pid
+        ? await snapshotDescendants(proc.pid, SIGNAL_DESCENDANT_READ_MS)
+        : [];
+      // It exited on its own while the table was read: nothing needs killing.
+      if (proc.exitCode !== null || proc.signalCode !== null) return;
+      // Claude Code first, so that it cannot start another child in between.
+      let killed = 0;
+      try {
+        proc.kill("SIGKILL");
+      } finally {
+        killed = await killStillLiveMembers(descendants, SIGNAL_DESCENDANT_READ_MS);
+      }
+      debugLog(
+        `[claudish] Sent SIGKILL to Claude Code and ${killed} of ${descendants.length} descendants`
+      );
+      await waitForExit(proc, SIGNAL_CHILD_KILL_WAIT_MS - (Date.now() - killStepStartedAt));
+    } catch (err) {
+      debugLog(`[claudish] Signal shutdown error: ${err}`);
+    }
+  };
+
+  /**
+   * Ends a shutdown that did not finish inside its budget. Unref'd, so it never
+   * holds a finished process open; `process.exitCode` carries the code for an
+   * event loop that drains before it fires.
+   */
+  const armDeadline = (code: number): void => {
+    const deadline = setTimeout(() => {
+      debugLog(`[claudish] Signal shutdown passed ${SIGNAL_SHUTDOWN_BUDGET_MS} ms; exiting`);
+      // The deadline-only hook runs first: it is the last chance this process has
+      // for work the caller's normal teardown would have done.
+      try {
+        onDeadline?.();
+      } catch {
+        // Ignore hook errors
+      }
+      try {
+        onCleanup?.();
+      } catch {
+        // Ignore cleanup errors
+      }
+      removeSettingsFile();
+      process.exit(code);
+    }, SIGNAL_SHUTDOWN_BUDGET_MS);
+    deadline.unref?.();
+  };
+
+  // stats-buffer's SIGINT and SIGTERM handlers run before any added later and exit
+  // the process unless the exit is claimed, which would leave Claude Code running
+  // and the settings file behind. Claimed, they only flush, and the handlers below
+  // stop both and exit with the same code.
+  claimSignalExit();
   for (const signal of signals) {
     process.on(signal, () => {
+      if (shuttingDown) {
+        debugLog(`[claudish] Received ${signal} while shutting down from ${shuttingDown}; ignored`);
+        return;
+      }
+      shuttingDown = signal;
+      // `128 + signum`, the shell convention for "died from signal N" — NOT 0.
+      //
+      // Exiting 0 here manufactured the 900-second silent success. A supervisor
+      // (the MCP session manager's timeout, `team`'s deadline, a CI runner)
+      // would SIGTERM the process group, claudish would run its cleanup and
+      // exit 0, and every layer above read that 0 as "the run succeeded". The
+      // session manager then let the exit UPGRADE a state its timeout handler
+      // had already recorded as failed, and wrote `status: "completed"` to
+      // meta.json for a session that had been killed. A graceful shutdown is
+      // still a shutdown: the process did not finish its work, and its exit
+      // code is the only place that can say so.
+      const code = signalExitCode(signal);
+      signalShutdownCode = code;
+      process.exitCode = code;
+      armDeadline(code);
       // Lift the firewall first — the child is going away, and the shutdown
       // notice below must reach the user rather than the diag log.
       releaseTerminalIsolation();
@@ -2652,35 +3939,17 @@ function setupSignalHandlers(
         // on stdout, which may carry Claude Code's machine-readable output.
         console.error(`\n[claudish] Received ${signal}, shutting down...`);
       }
-      proc.kill();
-      // Run optional cleanup before exit
-      if (onCleanup) {
-        try {
-          onCleanup();
-        } catch {
-          // Ignore cleanup errors
-        }
-      }
-      // Clean up temp settings file
-      try {
-        unlinkSync(tempSettingsPath);
-      } catch {
-        // Ignore cleanup errors
-      }
-      // `128 + signum`, the shell convention for "died from signal N" — NOT 0.
-      //
-      // This one line manufactured the 900-second silent success. A supervisor
-      // (the MCP session manager's timeout, `team`'s deadline, a CI runner)
-      // would SIGTERM the process group, this handler would run its cleanup and
-      // exit 0, and every layer above read that 0 as "the run succeeded". The
-      // session manager then let the exit UPGRADE a state its timeout handler
-      // had already recorded as failed, and wrote `status: "completed"` to
-      // meta.json for a session that had been killed. A graceful shutdown is
-      // still a shutdown: the process did not finish its work, and its exit
-      // code is the only place that can say so.
-      process.exit(128 + (SIGNAL_EXIT_NUMBERS[signal] ?? 0));
+      if (claudeCode) claudeCodeStopped = stopClaudeCode(claudeCode);
     });
   }
+
+  return {
+    attachClaudeCode: (child) => {
+      claudeCode = child;
+    },
+    removeSettingsFile,
+    claudeCodeStopped: () => claudeCodeStopped,
+  };
 }
 
 /**
@@ -2688,14 +3957,20 @@ function setupSignalHandlers(
  * 1. CLAUDE_PATH env var
  * 2. Local installation (~/.claude/local/claude)
  * 3. Global PATH
+ *
+ * `signal` stops the PATH lookup ({@link shellLookup}): its shell is killed, and the answer is
+ * null once the shell is gone.
  */
-async function findClaudeBinary(): Promise<string | null> {
+export async function findClaudeBinary(
+  env: Record<string, string | undefined> = process.env,
+  signal?: AbortSignal
+): Promise<string | null> {
   const isWindows = process.platform === "win32";
 
   // 1. Check CLAUDE_PATH env var
-  if (process.env.CLAUDE_PATH) {
-    if (existsSync(process.env.CLAUDE_PATH)) {
-      return process.env.CLAUDE_PATH;
+  if (env.CLAUDE_PATH) {
+    if (existsSync(env.CLAUDE_PATH)) {
+      return env.CLAUDE_PATH;
     }
   }
 
@@ -2744,47 +4019,73 @@ async function findClaudeBinary(): Promise<string | null> {
   }
 
   // 4. Check global PATH using command -v (portable) / where (Windows)
-  // Use shell: true to inherit user's PATH from .zshrc/.bashrc (fixes Mac detection)
   // Note: "command -v" is a shell builtin, more portable than "which" (works on Termux without extra packages)
-  try {
-    // On Windows use "where claude", on Unix use "command -v claude" (shell builtin, no external dependency)
-    const shellCommand = isWindows ? "where claude" : "command -v claude";
+  const lines = await shellLookup(isWindows ? "where claude" : "command -v claude", signal, true);
+  if (lines === null) return null;
+  if (isWindows) {
+    // On Windows, prefer .cmd file over shell script
+    const cmdPath = lines.find((line) => line.endsWith(".cmd"));
+    if (cmdPath) return cmdPath;
+  }
+  return lines[0] ?? null;
+}
 
-    const proc = spawn(shellCommand, [], {
-      stdio: "pipe",
-      shell: true, // Always use shell to inherit user's PATH and run builtins
-    });
-
+/**
+ * Runs `shellCommand` in a shell (`shell: true`, so the user's PATH and the shell's builtins
+ * apply) and answers its first stdout line, or null when it exits non-zero, prints nothing, or
+ * `signal` aborts. On Unix the shell leads its own process group, and an abort kills the whole
+ * group; the answer comes only once the shell has exited, so no lookup outlives its caller.
+ * A signal already aborted starts nothing.
+ */
+export function shellLookup(shellCommand: string, signal?: AbortSignal): Promise<string | null>;
+export function shellLookup(
+  shellCommand: string,
+  signal: AbortSignal | undefined,
+  allLines: true
+): Promise<string[] | null>;
+export function shellLookup(
+  shellCommand: string,
+  signal?: AbortSignal,
+  allLines?: true
+): Promise<string | string[] | null> {
+  if (signal?.aborted) return Promise.resolve(null);
+  const isWindows = process.platform === "win32";
+  return new Promise((settle) => {
+    let proc: ChildProcess;
+    try {
+      proc = spawn(shellCommand, [], {
+        stdio: ["ignore", "pipe", "ignore"],
+        shell: true,
+        detached: !isWindows,
+      });
+    } catch {
+      settle(null);
+      return;
+    }
     let output = "";
+    let aborted = false;
     proc.stdout?.on("data", (data) => {
       output += data.toString();
     });
-
-    const exitCode = await new Promise<number>((resolve) => {
-      proc.on("exit", (code) => {
-        resolve(code ?? 1);
-      });
-    });
-
-    if (exitCode === 0 && output.trim()) {
-      const lines = output.trim().split(/\r?\n/);
-
-      if (isWindows) {
-        // On Windows, prefer .cmd file over shell script
-        const cmdPath = lines.find((line) => line.endsWith(".cmd"));
-        if (cmdPath) {
-          return cmdPath;
-        }
+    const onAbort = () => {
+      aborted = true;
+      try {
+        if (!isWindows && proc.pid !== undefined) process.kill(-proc.pid, "SIGKILL");
+        else proc.kill("SIGKILL");
+      } catch {
+        // already gone
       }
-
-      // Return first line (primary match)
-      return lines[0];
-    }
-  } catch {
-    // Command failed
-  }
-
-  return null;
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const done = (code: number | null) => {
+      signal?.removeEventListener("abort", onAbort);
+      const lines = output.trim() ? output.trim().split(/\r?\n/) : [];
+      if (aborted || code !== 0 || lines.length === 0) return settle(null);
+      settle(allLines ? lines : (lines[0] as string));
+    };
+    proc.on("error", () => done(null));
+    proc.on("close", done);
+  });
 }
 
 /**

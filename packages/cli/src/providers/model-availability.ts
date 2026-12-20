@@ -47,9 +47,15 @@ import { catalogRouteMatchesProvider } from "./catalog-route-bindings.js";
 import { getCatalogEntries } from "./catalog-client.js";
 import { allConnections } from "./content-use.js";
 import {
+  isPersistedListProvider,
+  readAccountModelsList,
+  refreshAccountModelsList,
+} from "./dynamic-models-catalog.js";
+import {
   type DiscoveredModel,
   discoverProviderServedIds,
   getDiscoveryFailure,
+  peekDiscoveredList,
 } from "./model-discovery.js";
 import { expandSelection } from "./model-resolvers/registry.js";
 import { getProviderByName } from "./provider-definitions.js";
@@ -61,6 +67,14 @@ import { getProviderByName } from "./provider-definitions.js";
  * - `unknown`     — no source could answer. Treat exactly as today's behaviour.
  */
 export type ModelAvailability = "serves" | "not-served" | "unknown";
+
+/**
+ * - `await`      — may wait on the provider's discovery endpoint (the request path).
+ * - `background` — never waits on it (a launch): answers from what is already
+ *                  known, starts the refresh, and reads `unknown` where only a
+ *                  fetch could decide.
+ */
+export type AvailabilityNetwork = "await" | "background";
 
 /** Case-insensitive match, since dynamic models catalogs disagree on casing (`MiniMax-M3`). */
 function modelsCatalogHas(ids: string[], wireId: string): boolean {
@@ -96,30 +110,101 @@ function modelsCatalogHas(ids: string[], wireId: string): boolean {
  * and the same rule applies: `ag@gemini-3.8-flash` read as not served on an
  * account serving only `gemini-3.8-flash-tiered`, which the transport sends,
  * so a bare name lost its subscription hop. It resolves here with the
- * transport's own function over the transport's own inputs: the full served
- * set and the backend's default id, cached by the discovery that just ran.
- * Only when that cache is absent does it fall back to the dynamic models
- * catalog's ids with no backend default. Loaded lazily, so no other provider's
- * check pulls in the Antigravity transport.
+ * transport's own function over the transport's own inputs: the in-process
+ * list of served and excluded ids and the backend's default id, cached by the discovery that just ran.
+ * Only when that cache is absent does it fall back to the served ids the
+ * dynamic models catalog describes (`antigravityServedSetOfList`: its ids plus
+ * the excluded ids stored beside them), with no backend default. Both carry the
+ * excluded ids, so an excluded exact id resolves as itself either way and the
+ * answer does not depend on which one this process holds. Loaded lazily, so no
+ * other provider's check pulls in the Antigravity transport.
  */
 async function resolveAgainstModelsCatalog(
   provider: string,
   wireId: string,
-  models: DiscoveredModel[]
+  models: DiscoveredModel[],
+  excludedIds?: readonly string[]
 ): Promise<string> {
   if (provider === "antigravity") {
-    const [{ resolveAntigravityServedModel }, { peekServedAntigravityModels }] = await Promise.all([
-      import("./transport/antigravity.js"),
-      import("../auth/antigravity-user.js"),
-    ]);
-    const served = peekServedAntigravityModels() ?? {
-      servedIds: models.map((m) => m.id),
-      defaultId: null,
-    };
+    const [{ resolveAntigravityServedModel }, { antigravityServedSetOfList }, user] =
+      await Promise.all([
+        import("./transport/antigravity.js"),
+        import("./antigravity-model-id.js"),
+        import("../auth/antigravity-user.js"),
+      ]);
+    const served =
+      user.peekServedAntigravityModels() ??
+      antigravityServedSetOfList(
+        models.map((m) => m.id),
+        excludedIds
+      );
     return resolveAntigravityServedModel(wireId, served);
   }
   const entries = models.map(({ id, ...rest }) => ({ wireId: id, ...rest }));
-  return expandSelection(provider, wireId, entries);
+  return expandSelection(provider, wireId, entries, { quiet: true });
+}
+
+/**
+ * Whether a complete list of `provider`'s models carries `wireId` in the
+ * provider's own spelling. `excludedIds` are the served ids the list's endpoint
+ * declares not selectable: they inform the resolution, and never count as
+ * listed.
+ */
+async function listServes(
+  provider: string,
+  wireId: string,
+  models: DiscoveredModel[],
+  excludedIds?: readonly string[]
+): Promise<boolean> {
+  return modelsCatalogHas(
+    models.map((m) => m.id),
+    await resolveAgainstModelsCatalog(provider, wireId, models, excludedIds)
+  );
+}
+
+/**
+ * The account's stored dynamic models catalog, for a provider that keeps one.
+ *
+ * A stored list of any age up to its cap may CONFIRM; only a `live` one (at most
+ * five minutes old, from any process, for this account key) may DENY. When an
+ * older list would deny, the request path asks the account once and that answer
+ * decides; a launch (`background`) never waits and reads `unknown`, with the
+ * refresh started for the next reader.
+ *
+ * `deadline` bounds that one ask: once it has resolved, the verdict is `unknown`
+ * and the refresh keeps running for the next reader. It is the routing
+ * decision's missing-list deadline, so a list the chain stopped waiting for is
+ * not then awaited without a bound here.
+ *
+ * `null` means this account has no binding to read under (no identity material,
+ * so nothing is stored for it): the caller falls back to plain discovery, which
+ * is what every provider did before lists were stored.
+ */
+async function storedListVerdict(
+  provider: string,
+  wireId: string,
+  network: AvailabilityNetwork,
+  deadline?: Promise<"deadline">
+): Promise<ModelAvailability | null> {
+  const list = await readAccountModelsList(provider);
+  if (list) {
+    if (await listServes(provider, wireId, list.models, list.excludedIds)) return "serves";
+    if (list.mayDeny) return "not-served";
+  }
+  if (network === "background") {
+    // Started, never awaited: the next reader gets the answer.
+    void refreshAccountModelsList(provider, "availability");
+    return "unknown";
+  }
+  const refreshing = refreshAccountModelsList(provider, "availability", { minAgeMs: 0 });
+  const refreshed = deadline ? await Promise.race([refreshing, deadline]) : await refreshing;
+  if (refreshed === "deadline") return "unknown";
+  if (refreshed.kind === "skipped") return list ? "unknown" : null;
+  const { outcome } = refreshed;
+  if (outcome.kind !== "served") return "unknown";
+  return (await listServes(provider, wireId, outcome.models, outcome.excludedIds))
+    ? "serves"
+    : "not-served";
 }
 
 /**
@@ -129,29 +214,44 @@ async function resolveAgainstModelsCatalog(
  * compare against the wrong side of an `externalId` mapping.
  *
  * Never throws and never blocks meaningfully: discovery is TTL-cached and
- * fail-soft, and any failure degrades to `unknown`.
+ * fail-soft, and any failure degrades to `unknown`. With `network: "background"`
+ * it never waits on discovery at all. With a `deadline`, a stored-list refresh
+ * still running when it resolves reads `unknown`.
  */
 export async function providerServesModel(
   provider: string,
-  wireId: string
+  wireId: string,
+  opts: { network?: AvailabilityNetwork; deadline?: Promise<"deadline"> } = {}
 ): Promise<ModelAvailability> {
+  const network = opts.network ?? "await";
   // 1. ENTITLEMENT — the provider's own answer about this key. Authoritative
   //    wherever it exists, because it reflects the caller's actual plan rather
   //    than what the vendor offers in general.
   const def = getProviderByName(provider);
   if (def?.modelDiscovery) {
+    if (isPersistedListProvider(provider)) {
+      const verdict = await storedListVerdict(provider, wireId, network, opts.deadline);
+      if (verdict !== null) return verdict;
+    }
+    if (network === "background") {
+      // Only what this process already holds; otherwise warm it for the request
+      // path and answer `unknown`, which keeps the candidate where it is.
+      const held = peekDiscoveredList(provider);
+      if (!held) {
+        void discoverProviderServedIds(provider);
+        return "unknown";
+      }
+      return (await listServes(provider, wireId, held.models, held.excludedIds))
+        ? "serves"
+        : "not-served";
+    }
     // BOTH lists: this answers whether the id the request carries is entitled,
     // and an explicitly typed content-use opt-in id is entitled when the account
     // serves it. Nothing here offers a model, so nothing here can choose one.
-    const { served, optIn } = await discoverProviderServedIds(provider);
+    const { served, optIn, excludedIds } = await discoverProviderServedIds(provider);
     const models = [...served, ...optIn];
     if (models.length > 0) {
-      return modelsCatalogHas(
-        models.map((m) => m.id),
-        await resolveAgainstModelsCatalog(provider, wireId, models)
-      )
-        ? "serves"
-        : "not-served";
+      return (await listServes(provider, wireId, models, excludedIds)) ? "serves" : "not-served";
     }
     // An empty dynamic models catalog is never a "no". `empty-models-catalog`
     // means the endpoint answered with nothing to offer; every other kind (unauthorized,

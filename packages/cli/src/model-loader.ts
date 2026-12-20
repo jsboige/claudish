@@ -1,16 +1,18 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { EffortLevel } from "./adapters/base-api-format.js";
 import { writeFileAtomic } from "./fs-atomic.js";
 import { log } from "./logger.js";
 import {
   type CachedSubscriptionPlan,
   type SlimModelEntry,
-  readAllModelsCache,
+  readDiskCatalog,
 } from "./providers/all-models-cache.js";
 import { PROVIDER_TO_PREFIX } from "./providers/auto-route.js";
 import { FIREBASE_CACHE_TTL_HOURS } from "./providers/cache-ttl.js";
 import { ensureCatalogReady } from "./providers/catalog-client.js";
+import { modelsBaseUrl } from "./providers/catalog-endpoints.js";
 import {
   catalogRouteMatchesProvider,
   providerForCatalogRoute,
@@ -78,7 +80,7 @@ const RECOMMENDATION_TIER_INDEX: ReadonlyMap<string, number> = new Map(
   RECOMMENDATION_SECTIONS.map((section, index) => [section.recommendationTier, index])
 );
 
-function isRecommendationTier(value: unknown): value is RecommendationTier {
+export function isRecommendationTier(value: unknown): value is RecommendationTier {
   return typeof value === "string" && RECOMMENDATION_TIER_INDEX.has(value);
 }
 
@@ -190,6 +192,30 @@ export interface RouteReasoningCapabilities {
   mode?: ReasoningModeCapabilities;
 }
 
+/** An effort level a model id can carry; `none` is published as `off`, never in `values`. */
+export type ModelIdEffortLevel = Exclude<EffortLevel, "none">;
+
+/**
+ * A connection's effort map (`aggregators[].modelIdEffort`): the provider carries
+ * the reasoning level in the model id, and the catalog publishes the id for each
+ * level of the connection's base.
+ */
+export interface ModelIdEffort {
+  via: "model_id";
+  /** Effort level -> wire id. Never holds `none`. */
+  values: Partial<Record<ModelIdEffortLevel, string>>;
+  /**
+   * The level the provider serves the base at when no effort is sent: a
+   * `values` key, or `{status: "unknown"}`. Kept as published; it does not
+   * choose the id (with no effort claudish decides, see `model-id-effort-choice.ts`).
+   */
+  default?: string | { status: string; [field: string]: unknown };
+  /** The no-thinking id, when the connection publishes one. */
+  off?: string;
+  /** True when the base itself is a listed id. */
+  baseServed?: boolean;
+}
+
 /**
  * CLI-friendly aggregator entry — flattened view of `sources` keyed by the
  * canonical CLI provider name. Mirrors `AggregatorEntry` in
@@ -200,7 +226,7 @@ export interface AggregatorEntry {
   sourceProviderId: string;
   sourceCollectorId: string;
   confidence: ConfidenceTier;
-  routeStatus: "mapped" | "unmapped";
+  routeStatus: "mapped" | "unknown";
   route?: { routeId: string; routeProfileId: string };
   externalModelId?: string;
   /**
@@ -247,6 +273,13 @@ export interface AggregatorEntry {
   contextWindow?: number;
   /** Reasoning behavior verified for this exact serving provider/model route. */
   reasoning?: RouteReasoningCapabilities;
+  /**
+   * The effort carried in the model ID: the wire id this connection's base
+   * (`externalModelId`) is sent as at each effort level. Read only through
+   * `lookupConnectionModelIdEffort`, which validates the shape and ignores a
+   * malformed map without rejecting the connection.
+   */
+  modelIdEffort?: ModelIdEffort;
   /**
    * How to call this exact connection (catalog 3.7.0): API, output-limit field,
    * reasoning encoding, mode and speed. Present on every mapped connection of a
@@ -365,8 +398,16 @@ let _cachedRecommendedModels: RecommendedModelsDoc | null = null;
 
 // ─── Firebase config ─────────────────────────────────────────────────────────
 
-const FIREBASE_BASE_URL = "https://us-central1-claudish-6da10.cloudfunctions.net/queryModels";
-const FIREBASE_RECOMMENDED_URL = `${FIREBASE_BASE_URL}?catalog=recommended`;
+/**
+ * The views this module asks the catalog service for.
+ *
+ * Each is built from `modelsBaseUrl()`, read once at the top of the operation
+ * that uses it, so the fetches of one operation name one service even if the
+ * setting moves underneath a later one. The endpoint itself lives in
+ * `providers/catalog-endpoints.ts`, which is what makes `CLAUDISH_CATALOG_URL`
+ * reach these requests as well as the slim catalog's.
+ */
+const RECOMMENDED_VIEW = "?catalog=recommended";
 
 /**
  * Bumped when {@link projectRecommendations} would answer differently for the
@@ -661,7 +702,7 @@ function recommendationProjection(
   recommendations: RecommendationsWire,
   richModels: ModelDoc[] = []
 ): RecommendedModelsDoc {
-  const cache = readAllModelsCache();
+  const cache = readDiskCatalog();
   return projectRecommendations(
     recommendations,
     cache
@@ -1174,11 +1215,7 @@ export async function getRecommendedModels(
   const cached = _cachedRecommendedModels;
 
   // Tier 1: in-memory cache
-  if (
-    !forceRefresh &&
-    cached &&
-    cached.generationId === readAllModelsCache()?.catalogGenerationId
-  ) {
+  if (!forceRefresh && cached && cached.generationId === readDiskCatalog()?.catalogGenerationId) {
     return cached;
   }
 
@@ -1190,7 +1227,7 @@ export async function getRecommendedModels(
     const cacheData = readRecommendedModelsCacheFile();
     if (
       cacheData &&
-      cacheData.generationId === readAllModelsCache()?.catalogGenerationId &&
+      cacheData.generationId === readDiskCatalog()?.catalogGenerationId &&
       isFreshEnough(cacheData)
     ) {
       _cachedRecommendedModels = cacheData;
@@ -1202,12 +1239,15 @@ export async function getRecommendedModels(
   let fetchFailure: unknown;
   try {
     await ensureCatalogReady(20000);
-    const generationId = readAllModelsCache()?.catalogGenerationId;
+    const generationId = readDiskCatalog()?.catalogGenerationId;
     if (!generationId) throw new Error("No complete v3 model and plan snapshot");
+    // One service for the whole operation: the recommendations and the top100
+    // they are projected onto have to describe the same catalog.
+    const base = modelsBaseUrl();
     const response = await fetchCatalogData<{
       mode: "recommended";
       recommendations: Parameters<typeof recommendationProjection>[0];
-    }>(FIREBASE_RECOMMENDED_URL, RECOMMENDED_FETCH_TIMEOUT_MS, generationId);
+    }>(`${base}${RECOMMENDED_VIEW}`, RECOMMENDED_FETCH_TIMEOUT_MS, generationId);
     if (response.mode !== "recommended") throw new Error("Unexpected recommendation mode");
     if (response.recommendations.generationId !== generationId) {
       throw new Error("Recommendation and model catalog generations differ");
@@ -1225,7 +1265,7 @@ export async function getRecommendedModels(
       );
     }
     const top100 = await fetchCatalogData<{ mode: "top100"; models: ModelDoc[] }>(
-      `${FIREBASE_BASE_URL}?catalog=top100`,
+      `${base}?catalog=top100`,
       RECOMMENDED_FETCH_TIMEOUT_MS,
       generationId
     );
@@ -1266,7 +1306,7 @@ export async function getRecommendedModels(
  * flag help) handle empty data.
  */
 export function getRecommendedModelsSync(): RecommendedModelsDoc {
-  const generationId = readAllModelsCache()?.catalogGenerationId;
+  const generationId = readDiskCatalog()?.catalogGenerationId;
   const cached = _cachedRecommendedModels;
   if (cached && cached.generationId === generationId) return cached;
 
@@ -1308,9 +1348,7 @@ function isFreshEnough(doc: RecommendedModelsDoc): boolean {
  * Network-only — no local caching. Callers handle error UX.
  */
 export async function searchModels(query: string, limit = 50): Promise<ModelDoc[]> {
-  const url = `${FIREBASE_BASE_URL}?search=${encodeURIComponent(
-    query
-  )}&limit=${limit}&status=active`;
+  const url = `${modelsBaseUrl()}?search=${encodeURIComponent(query)}&limit=${limit}&status=active`;
   const data = await fetchCatalogData<{ models?: ModelDoc[]; total?: number }>(
     url,
     SEARCH_FETCH_TIMEOUT_MS
@@ -1327,7 +1365,7 @@ export async function searchModelsByProvider(
   query: string,
   limit = 50
 ): Promise<ModelDoc[]> {
-  const url = `${FIREBASE_BASE_URL}?provider=${encodeURIComponent(
+  const url = `${modelsBaseUrl()}?provider=${encodeURIComponent(
     provider
   )}&search=${encodeURIComponent(query)}&limit=${limit}&status=active`;
   const data = await fetchCatalogData<{ models?: ModelDoc[]; total?: number }>(
@@ -1342,7 +1380,7 @@ export async function searchModelsByProvider(
  * Returns null if not found, throws on network error.
  */
 export async function getModelByIdFromFirebase(modelId: string): Promise<ModelDoc | null> {
-  const url = `${FIREBASE_BASE_URL}?modelId=${encodeURIComponent(modelId)}`;
+  const url = `${modelsBaseUrl()}?modelId=${encodeURIComponent(modelId)}`;
   const data = await fetchCatalogData<{ mode: "exact"; model: ModelDoc | null }>(
     url,
     SEARCH_FETCH_TIMEOUT_MS
@@ -1399,7 +1437,7 @@ export interface Top100Response {
  * cache is maintained.
  */
 export async function getTop100Models(): Promise<Top100Response> {
-  const url = `${FIREBASE_BASE_URL}?catalog=top100`;
+  const url = `${modelsBaseUrl()}?catalog=top100`;
   const data = await fetchCatalogData<Top100Response>(url, SEARCH_FETCH_TIMEOUT_MS);
   return data;
 }
@@ -1419,7 +1457,7 @@ export interface ProviderListEntry {
  * Powers the CLI `--providers` command.
  */
 export async function getProviderList(): Promise<ProviderListEntry[]> {
-  const url = `${FIREBASE_BASE_URL}?catalog=providers`;
+  const url = `${modelsBaseUrl()}?catalog=providers`;
   const data = await fetchCatalogData<{ providers?: ProviderListEntry[] }>(
     url,
     SEARCH_FETCH_TIMEOUT_MS
@@ -1429,7 +1467,7 @@ export async function getProviderList(): Promise<ProviderListEntry[]> {
 
 /** Fetch every active model for a provider from one pinned generation. */
 export async function getModelsByProvider(provider: string, pageSize = 200): Promise<ModelDoc[]> {
-  const base = `${FIREBASE_BASE_URL}?provider=${encodeURIComponent(provider)}&status=active&limit=${pageSize}`;
+  const base = `${modelsBaseUrl()}?provider=${encodeURIComponent(provider)}&status=active&limit=${pageSize}`;
   return fetchPinnedModelDocs(base, "provider catalog");
 }
 
@@ -1501,7 +1539,7 @@ async function fetchPinnedModelDocs(base: string, label: string): Promise<ModelD
  * shared TTL, so this runs at most once a day and never blocks a first paint.
  */
 export async function getAllModelDocs(pageSize = 200): Promise<ModelDoc[]> {
-  const base = `${FIREBASE_BASE_URL}?status=active&limit=${pageSize}`;
+  const base = `${modelsBaseUrl()}?status=active&limit=${pageSize}`;
   return fetchPinnedModelDocs(base, "model catalog");
 }
 

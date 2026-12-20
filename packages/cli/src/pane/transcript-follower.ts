@@ -33,6 +33,7 @@ import {
   existsSync,
   fstatSync,
   openSync,
+  readFileSync,
   readSync,
   readdirSync,
   realpathSync,
@@ -40,17 +41,27 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import type { SlotStep } from "./contract.js";
+import { turnFileToken } from "./prompt-delivery.js";
 import { RECENT_STEP_LIMIT, stepOf } from "./slot-steps.js";
+import { type MetaFile, SubagentLedger } from "./subagent-ledger.js";
+import type { SubagentRow } from "./view-contract.js";
 
 export type Witness =
-  | { kind: "text"; text: string } // typed plain line or the file-reference instruction (exact)
+  /** a typed line, exact (whole copies, `wholeCopies`): a Read-less session's prompt */
+  | { kind: "text"; text: string }
+  /**
+   * A pointer line naming the turn's own file: any prompt record that carries the file's token
+   * (`turnFileToken`, `isPromptRecord`). `line` is the typed pointer, for diagnostics only.
+   */
+  | { kind: "turn_file"; file: string; line: string }
   /** slash command: its `<command-name>` record, or the plain user record of the typed `line` */
   | { kind: "command"; name: string; line?: string }
   /**
    * A prompt a HUMAN typed (the interactive driver, hook-system §7.5): matched by
-   * provenance, never by text. See `isHumanPrompt`.
+   * provenance, never by text. See `isHumanPrompt`. With `notTurnDir`, a record carrying a
+   * pointer into that turn directory is claudish's own injection, never the human's prompt.
    */
-  | { kind: "human" };
+  | { kind: "human"; notTurnDir?: string };
 
 export interface TurnDelivery {
   /** absolute path of the turn file the child must Read */
@@ -73,8 +84,15 @@ export interface TurnView {
   /** assistant text blocks after the witness, in order (excl. isApiErrorMessage); for a file-delivered
    * turn only those after the Read result that completed coverage */
   assistantText: string[];
+  /** the last content block of the turn's last assistant API response (records grouped by
+   * `message.id`): its type, and its text when it is a text block; never cut at the task Read, so
+   * an error written as that response's final text is seen. null with no such response, or when
+   * the last one is an `isApiErrorMessage` record */
+  lastResponseEnd: { blockType: string; text: string | null } | null;
   lastAssistant: { messageId: string; stopReason: string | null; isApiError: boolean } | null;
   turnDurationAfterLast: { pendingBackgroundAgentCount: number | null } | null;
+  /** the record time (ISO) of the `turn_duration` behind `turnDurationAfterLast`; null without one */
+  turnDurationAt: string | null;
   stopHookSummaryAfterLast: boolean;
   interruptAfterLast: { forToolUse: boolean } | null;
   /** a main-chain user record that wakes the model (task notification, Stop-hook feedback, an isMeta
@@ -90,6 +108,9 @@ export interface TurnView {
   delivery: { file: string; lines: number } | null;
   readCoverage: ReadCoverage;
   preambleBytes: number;
+  /** files the turn created or overwrote with a successful `Write`, de-duplicated, in first-write
+   * order; for a file-delivered turn only Writes after the same Read cut as assistantText */
+  writtenFiles: string[];
   /** offset of the last main-chain chat record (user or assistant) of this turn */
   lastChatOffset: number | null;
   /** a local command's `<local-command-stdout>` after its witness (ANSI removed); null otherwise */
@@ -103,6 +124,18 @@ export interface TurnView {
    * (D23); panes never open a turn ahead of their own delivery and ignore it.
    */
   unwitnessedChatOffset: number | null;
+  /**
+   * Copies of the typed line the witness record held: whole copies for a text witness, the
+   * turn file's tokens for a pointer (k > 1: a doubled submit), 1 otherwise; null until accepted.
+   */
+  witnessCopies: number | null;
+  /**
+   * Before the witness: this turn's facts folded, by the same reducer, from every main-chain
+   * record past the turn's offset, as if the turn had been accepted there; its own
+   * `acceptedAt` is null and its `unwitnessed` null. A screen-read turn whose witness never
+   * arrives reads its end record here. null once the witness arrived.
+   */
+  unwitnessed: TurnView | null;
 }
 
 export interface SessionFacts {
@@ -142,13 +175,18 @@ interface TurnState {
   acceptedAt: string | null;
   acceptedOffset: number | null;
   texts: Array<{ offset: number; text: string }>;
+  /** Write tool_uses; ok once a non-error tool_result arrives */
+  writes: Array<{ id: string; path: string; offset: number; ok: boolean }>;
   lastAssistant: {
     messageId: string;
     stopReason: string | null;
     isApiError: boolean;
     offset: number;
   } | null;
+  /** the last non-empty content block seen in `lastAssistant`'s response */
+  lastBlock: { blockType: string; text: string | null } | null;
   td: { pendingBackgroundAgentCount: number | null } | null;
+  tdAt: string | null;
   stopHookAfterLast: boolean;
   interrupt: { forToolUse: boolean } | null;
   waking: boolean;
@@ -166,6 +204,17 @@ interface TurnState {
   /** at most RECENT_STEP_LIMIT, oldest dropped first */
   steps: SlotStep[];
   unwitnessedChat: number | null;
+  /**
+   * A human turn (`notTurnDir`) saw a pointer into the turn directory before its witness: an
+   * injection the driver gave up on landed late. What the model does after it answers that
+   * injection, never a re-wake of the turn before, until the injection's own main-chain
+   * `turn_duration` (null again then). A `stop_hook_summary` does not end it: a Stop hook can
+   * continue the same turn.
+   */
+  foreignPointerAt: number | null;
+  witnessCopies: number | null;
+  /** the records past the offset folded as if accepted, until the witness arrives */
+  shadow: TurnState | null;
 }
 
 export interface FollowerState {
@@ -180,6 +229,29 @@ export interface FollowerState {
   agentSetting: string | null;
   records: number;
   resolvePath: (p: string) => string;
+  /**
+   * A copy that may still be unread in Claude Code's input (the session's `unreadCopy`): its
+   * witness, and the offset it was typed after. `seen` once a main-chain record of it lands
+   * after that offset, whichever turn is open, or none.
+   */
+  copy: { witness: Witness; after: number; seen: boolean } | null;
+  /**
+   * The open turn's admission has typed nothing yet (it waits on `copy`). For a residual
+   * (typed) witness a record accepts it only when it is exactly one copy of its own line and
+   * that line is the copy's (`heldMayAccept`); any other matching record is the earlier
+   * copy's. A pointer turn's own token is in no earlier record, so holding changes nothing.
+   */
+  held: boolean;
+  /**
+   * A typed copy of another line that left the input box and was forgotten before its record
+   * landed (`refuseDeparted`): its witness, and the offset it was typed after. The first record
+   * that is exactly one copy of it (`isOneCopyOf`) is that copy's, and accepts no turn; it is
+   * then cleared. Without it, "PEARPEAR" landing late reads as two joined copies of "PEAR". Never
+   * set for a pointer copy, whose record carries its own token.
+   */
+  departed: { witness: Witness; after: number } | null;
+  /** the session's subagents; lives across turns and survives `rewindTo` */
+  ledger: SubagentLedger;
 }
 
 export function initialFollowerState(
@@ -195,6 +267,10 @@ export function initialFollowerState(
     agentSetting: null,
     records: 0,
     resolvePath,
+    copy: null,
+    held: false,
+    departed: null,
+    ledger: new SubagentLedger(),
   };
 }
 
@@ -243,7 +319,7 @@ function isMainUser(r: Rec): boolean {
 const LOCAL_COMMAND_RE =
   /^\s*<(local-command-caveat|command-name|local-command-stdout|local-command-stderr)>/;
 
-function isLocalCommandText(text: string): boolean {
+export function isLocalCommandText(text: string): boolean {
   return LOCAL_COMMAND_RE.test(text);
 }
 
@@ -272,7 +348,7 @@ function isLocalCommandSystem(r: Rec): boolean {
   return r.type === "system" && r.subtype === "local_command" && !r.isSidechain;
 }
 
-const INTERRUPT_PREFIX = "[Request interrupted by user";
+export const INTERRUPT_PREFIX = "[Request interrupted by user";
 
 /**
  * A prompt a human typed, by PROVENANCE (hook-system §3.2, §7.5): a main-chain user
@@ -294,20 +370,119 @@ export function isHumanPrompt(record: Record<string, unknown>): boolean {
   return true;
 }
 
+/**
+ * How many times `text` holds `line` as whole copies joined end to end: k >= 1, or 0 when it
+ * is not the line at all. Under load Claude
+ * Code can read a typed line into its buffer before drawing it, so a second copy is typed onto
+ * the first and Enter submits both; that record is still the submitted line. Both sides are
+ * compared trimmed; a typed line never has whitespace at its ends (`isPlainLine`,
+ * `normalizedLine`), and neither does the file template. Empty text, a partial copy and any
+ * other text are refused (0).
+ */
+function wholeCopies(text: string, line: string): number {
+  const got = text.trim();
+  const core = line.trim();
+  if (!core) return got === core ? 1 : 0;
+  if (got.length % core.length !== 0) return 0;
+  const k = got.length / core.length;
+  return k >= 1 && got === core.repeat(k) ? k : 0;
+}
+
+/**
+ * A prompt a user record submitted, whatever its text: a main-chain user record that is not
+ * `isMeta`, carries no `tool_result`, is no compact summary and no task notification, and whose
+ * `origin`, when present, is human. That is `isHumanPrompt` without its interrupt-marker
+ * exclusion: a send made while a question dialog is open presses Escape, and Claude Code can
+ * write the next prompt into the record that holds the interrupt marker.
+ */
+function isPromptRecord(r: Rec): boolean {
+  if (!isMainUser(r) || r.isMeta || hasToolResult(r) || r.isCompactSummary) return false;
+  if (isTaskNotification(r)) return false;
+  const origin = r.origin;
+  return origin === undefined || origin === null || origin?.kind === "human";
+}
+
+/** Non-overlapping occurrences of `token` in `text`. */
+function countOccurrences(text: string, token: string): number {
+  if (!token) return 0;
+  let n = 0;
+  for (let at = text.indexOf(token); at >= 0; at = text.indexOf(token, at + token.length)) n++;
+  return n;
+}
+
+/** How many times a prompt record carries the turn file's token: 0 for any other record. */
+function turnFileCopies(r: Rec, w: Extract<Witness, { kind: "turn_file" }>): number {
+  return isPromptRecord(r) ? countOccurrences(userText(r), turnFileToken(w.file)) : 0;
+}
+
+/**
+ * A pointer into `turnDir`, as the typed pointer line spells one: an exact turn-file token,
+ * `` `<turnDir>/turn-<digits>.md` ``. Another file of that directory (`turn-notes.md`), or a
+ * turn file named without its backticks, is a human's text.
+ */
+function carriesPointerInto(r: Rec, turnDir: string): boolean {
+  const open = turnFileToken(join(turnDir, "turn-")).slice(0, -1);
+  const text = userText(r);
+  for (let at = text.indexOf(open); at !== -1; at = text.indexOf(open, at + 1))
+    if (/^\d+\.md`/.test(text.slice(at + open.length))) return true;
+  return false;
+}
+
 function matchesWitness(r: Rec, w: Witness): boolean {
-  if (w.kind === "human") return isHumanPrompt(r);
+  if (w.kind === "human")
+    return isHumanPrompt(r) && !(w.notTurnDir && carriesPointerInto(r, w.notTurnDir));
+  if (w.kind === "turn_file") return turnFileCopies(r, w) > 0;
   // Some local commands are written as system records, not user records (captured:
   // 2.1.291 `/color yellow` → two `system/local_command` records).
   if (w.kind === "command" && isLocalCommandSystem(r))
-    return String(r.content ?? "").includes(`<command-name>/${w.name}</command-name>`);
+    return isCommandRecordOf(String(r.content ?? ""), w);
   if (!isMainUser(r) || hasToolResult(r)) return false;
   const text = userText(r);
-  if (w.kind === "text") return !r.isMeta && text.trim() === w.text.trim();
+  if (w.kind === "text") return !r.isMeta && wholeCopies(text, w.text) > 0;
   // `/compact` writes its <command-name> record only AFTER compaction finishes, which takes
   // minutes on a real context; the plain record of the typed line is written at submit
   // (captured: 2.1.290 and 2.1.291, `"content":"/compact"`, no isMeta), so it is the witness.
   if (w.line !== undefined && !r.isMeta && text.trim() === w.line.trim()) return true;
-  return text.includes(`<command-name>/${w.name}</command-name>`);
+  return isCommandRecordOf(text, w);
+}
+
+/**
+ * A command record (`<command-name>/x</command-name>`, `<command-args>…</command-args>`) of
+ * THIS turn's command: the same name and the same arguments as its typed line. A pointer
+ * line's arguments name its own turn file, so a record of an earlier `/x` with other arguments,
+ * or another turn file, never matches. A record with no `<command-args>` matches only a line
+ * with none.
+ */
+function isCommandRecordOf(text: string, w: Extract<Witness, { kind: "command" }>): boolean {
+  const tags = commandTags(text);
+  if (!tags || tags.get("name") !== `/${w.name}`) return false;
+  if (w.line === undefined) return true;
+  const want = w.line
+    .trim()
+    .slice(w.name.length + 1)
+    .trim();
+  return (tags.get("args") ?? "").trim() === want;
+}
+
+const COMMAND_TAG = /<command-(name|message|args)>([\s\S]*?)<\/command-\1>/g;
+
+/**
+ * The tags of a record in the shape Claude Code writes for a command: its whole content is
+ * `<command-name>`, `<command-message>` and `<command-args>` elements, each at most once and
+ * separated only by whitespace, with a name. Anything else, such as a prompt that quotes those
+ * markers inside its own text, is null.
+ */
+function commandTags(text: string): Map<string, string> | null {
+  const t = text.trim();
+  const tags = new Map<string, string>();
+  let at = 0;
+  for (const m of t.matchAll(COMMAND_TAG)) {
+    const [whole, tag = "", body = ""] = m;
+    if (t.slice(at, m.index).trim() !== "" || tags.has(tag)) return null;
+    tags.set(tag, body);
+    at = m.index + whole.length;
+  }
+  return tags.has("name") && t.slice(at).trim() === "" ? tags : null;
 }
 
 function recordUsage(state: FollowerState, r: Rec): void {
@@ -424,14 +599,17 @@ function isComplete(rs: ReadState): boolean {
 function applyAssistant(state: FollowerState, t: TurnState, r: Rec, offset: number): void {
   const m = r.message ?? {};
   const isApiError = r.isApiErrorMessage === true;
+  const messageId = String(m.id ?? "");
+  trackResponseEnd(t, messageId, isApiError ? [] : (m.content ?? []));
   t.lastAssistant = {
-    messageId: String(m.id ?? ""),
+    messageId,
     stopReason: m.stop_reason ?? null,
     isApiError,
     offset,
   };
   t.lastChatOffset = offset;
   t.td = null;
+  t.tdAt = null;
   t.stopHookAfterLast = false;
   t.interrupt = null;
   t.waking = false;
@@ -446,6 +624,25 @@ function applyAssistant(state: FollowerState, t: TurnState, r: Rec, offset: numb
       if (t.steps.length > RECENT_STEP_LIMIT) t.steps.shift();
     }
   }
+}
+
+/**
+ * Keep the last content block of the response this record belongs to. Claude Code writes one
+ * record per content block under one `message.id`; a record with no id is its own response.
+ * Runs before `lastAssistant` moves to this record.
+ */
+function trackResponseEnd(t: TurnState, messageId: string, content: Rec[]): void {
+  if (!messageId || t.lastAssistant?.messageId !== messageId) t.lastBlock = null;
+  for (const b of content) t.lastBlock = contentBlockOf(b) ?? t.lastBlock;
+}
+
+/** A content block's type and text; null for a malformed or empty text block. */
+function contentBlockOf(b: Rec): { blockType: string; text: string | null } | null {
+  if (typeof b?.type !== "string") return null;
+  if (b.type !== "text") return { blockType: b.type, text: null };
+  return typeof b.text === "string" && b.text.length > 0
+    ? { blockType: "text", text: b.text }
+    : null;
 }
 
 function apiErrorOf(r: Rec): TurnView["apiError"] {
@@ -468,6 +665,9 @@ function applyAssistantBlock(state: FollowerState, t: TurnState, b: Rec, offset:
   if (b?.type !== "tool_use" || typeof b.id !== "string") return;
   t.pending.set(b.id, String(b.name ?? ""));
   t.pendingInput.set(b.id, b.input);
+  // Write only: an Edit changes a file that predates the task, so its text proves nothing.
+  if (b.name === "Write" && typeof b.input?.file_path === "string")
+    t.writes.push({ id: b.id, path: b.input.file_path, offset, ok: false });
   if (b.name === "Bash" && b.input?.run_in_background)
     t.shellToolIds.set(b.id, String(b.input?.command ?? ""));
   applyReadUse(state, t, b);
@@ -479,6 +679,7 @@ function applyToolResults(t: TurnState, r: Rec, blocks: Rec[], offset: number): 
     if (b?.type !== "tool_result") continue;
     t.pending.delete(b.tool_use_id);
     t.pendingInput.delete(b.tool_use_id);
+    markWriteResult(t, b);
     // A background agent is recognised by its result, not by run_in_background in its input.
     if (tur?.isAsync === true && typeof tur.agentId === "string") t.agents.add(tur.agentId);
     if (typeof tur?.backgroundTaskId === "string")
@@ -487,7 +688,15 @@ function applyToolResults(t: TurnState, r: Rec, blocks: Rec[], offset: number): 
   }
 }
 
-const STDOUT_RE = /^\s*<local-command-(stdout|stderr)>([\s\S]*?)<\/local-command-\1>/;
+/** A Write counts once its tool_result arrives without is_error: a failed overwrite leaves
+ * the old content, which is not an answer. */
+function markWriteResult(t: TurnState, b: Rec): void {
+  if (b.is_error === true) return;
+  const w = t.writes.find((x) => x.id === b.tool_use_id);
+  if (w) w.ok = true;
+}
+
+export const STDOUT_RE = /^\s*<local-command-(stdout|stderr)>([\s\S]*?)<\/local-command-\1>/;
 // biome-ignore lint/suspicious/noControlCharactersInRegex: ANSI escape sequences in local-command output
 const ANSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
 
@@ -551,11 +760,78 @@ function applyUser(t: TurnState, r: Rec, offset: number): void {
   }
 }
 
+/** A main-chain record of the remembered copy, after the offset it was typed at (`FollowerState.copy`). */
+function noteCopyRecord(state: FollowerState, r: Rec, offset: number): void {
+  const c = state.copy;
+  if (!c || c.seen || offset <= c.after || r.isSidechain) return;
+  if (matchesWitness(r, c.witness)) c.seen = true;
+}
+
+/** The departed copy's own record (`FollowerState.departed`), taken once: it is no witness. */
+function takeDepartedRecord(state: FollowerState, r: Rec, offset: number): boolean {
+  const d = state.departed;
+  if (!d || offset <= d.after || !isOneCopyOf(r, d.witness)) return false;
+  state.departed = null;
+  return true;
+}
+
+/**
+ * A main-chain record of exactly one submission of the line `w` stands for. Never a pointer's:
+ * its record carries its own token, so no departed rule is needed for it.
+ */
+function isOneCopyOf(r: Rec, w: Witness): boolean {
+  if (w.kind === "turn_file") return false;
+  if (w.kind === "text")
+    return isMainUser(r) && !r.isMeta && !hasToolResult(r) && userText(r).trim() === w.text.trim();
+  return w.kind === "command" && matchesWitness(r, w);
+}
+
+/**
+ * `acceptIfWitness`, except that a held turn accepts only what `heldMayAccept` allows, and the
+ * departed copy's own record (`departed`, `takeDepartedRecord`) accepts nothing.
+ */
+function acceptUnlessHeld(
+  state: FollowerState,
+  t: TurnState,
+  r: Rec,
+  offset: number,
+  departed: boolean
+): void {
+  if (departed) return;
+  if (!state.held || heldMayAccept(state, t, r)) acceptIfWitness(t, r, offset);
+}
+
+/**
+ * A held turn (`FollowerState.held`) is accepted only by one copy of its own line, and only
+ * when that line is the remembered copy's: the admission typed nothing, so the record is that
+ * copy, submitted once. Joined copies, or a record of a line that is not the copy's, are not
+ * this turn's. A command is held the same way: the remembered copy is the same command line,
+ * and its own record (bound to its arguments, `isCommandRecordOf`) is one submission of it.
+ */
+function heldMayAccept(state: FollowerState, t: TurnState, r: Rec): boolean {
+  const w = t.witness;
+  // a pointer turn's own token is in no record before its own send: holding changes nothing
+  if (w.kind === "turn_file") return matchesWitness(r, w);
+  const c = state.copy?.witness;
+  if (w.kind === "command")
+    return c?.kind === "command" && c.name === w.name && c.line === w.line && matchesWitness(r, w);
+  if (w.kind !== "text" || c?.kind !== "text" || c.text !== w.text) return false;
+  return isMainUser(r) && !r.isMeta && wholeCopies(userText(r), w.text) === 1;
+}
+
 function acceptIfWitness(t: TurnState, r: Rec, offset: number): void {
   if (!matchesWitness(r, t.witness)) return;
   t.acceptedAt = typeof r.timestamp === "string" ? r.timestamp : new Date().toISOString();
   t.acceptedOffset = offset;
+  t.witnessCopies = witnessCopiesOf(r, t.witness);
   t.lastChatOffset = offset;
+}
+
+/** Copies of the submitted line the witness record holds: tokens for a pointer, whole copies for text. */
+function witnessCopiesOf(r: Rec, w: Witness): number {
+  if (w.kind === "text") return wholeCopies(userText(r), w.text);
+  if (w.kind === "turn_file") return turnFileCopies(r, w);
+  return 1;
 }
 
 /** One main-chain assistant message id, once: Claude Code writes one record per content block. */
@@ -576,6 +852,7 @@ export function applyRecord(
   const r = record as Rec;
   state.records++;
   recordUsage(state, r);
+  state.ledger.foldMain(r, isoOf(r));
   if (r.isSidechain) return state;
   noteMainAssistant(state, r);
   if (r.type === "agent-setting" && typeof r.agentSetting === "string" && r.agentSetting)
@@ -584,16 +861,29 @@ export function applyRecord(
     state.session.stopHooksSeen = true;
     state.session.provenHookless = false;
   }
+  // the departed copy's own record is read first: it marks no watched copy seen ("PEARPEAR"
+  // would read as two copies of a watched "PEAR") and accepts no turn
+  const departed = takeDepartedRecord(state, r, offset);
+  if (!departed) noteCopyRecord(state, r, offset);
   const t = turnFor(state, offset);
   if (!t) return state;
 
   if (t.acceptedAt === null) {
-    acceptIfWitness(t, r, offset);
-    if (t.acceptedAt === null && t.unwitnessedChat === null && wakesModel(r))
-      t.unwitnessedChat = offset;
+    acceptUnlessHeld(state, t, r, offset, departed);
+    if (t.acceptedAt !== null) {
+      t.shadow = null;
+      return state;
+    }
+    noteUnwitnessed(t, r, offset);
+    if (t.shadow) foldTurnRecord(state, t.shadow, r, offset);
     return state;
   }
+  foldTurnRecord(state, t, r, offset);
+  return state;
+}
 
+/** Fold one main-chain record into an accepted turn (or an unwitnessed turn's shadow). */
+function foldTurnRecord(state: FollowerState, t: TurnState, r: Rec, offset: number): void {
   if (r.type === "assistant") applyAssistant(state, t, r, offset);
   else if (r.type === "user") applyUser(t, r, offset);
   else if (isLocalCommandSystem(r)) applyLocalCommandRecord(t, String(r.content ?? ""), offset);
@@ -602,10 +892,31 @@ export function applyRecord(
   } else if (r.type === "system" && r.subtype === "turn_duration") applyTurnDuration(state, t, r);
   applyQueuedNotification(t, r); // attachment records only; the predicate rejects every other type
   // compact_boundary carries no turn fact; compactions are counted on the isCompactSummary record
-  return state;
 }
 
 /** A main-chain record that shows the model working with no prompt: its reply, or a notification. */
+/**
+ * Before its witness: the first record that shows the model working (`unwitnessedChat`),
+ * unless an excluded injection's pointer opened its own turn (`foreignPointerAt`) and that turn
+ * has not yet ended.
+ */
+function noteUnwitnessed(t: TurnState, r: Rec, offset: number): void {
+  if (t.foreignPointerAt !== null && r.type === "system" && r.subtype === "turn_duration") {
+    t.foreignPointerAt = null;
+    return;
+  }
+  if (t.foreignPointerAt === null && isForeignPointer(r, t.witness)) t.foreignPointerAt = offset;
+  if (t.unwitnessedChat === null && t.foreignPointerAt === null && wakesModel(r))
+    t.unwitnessedChat = offset;
+}
+
+/** A prompt record of an injection's pointer, under a human witness that excludes them. */
+function isForeignPointer(r: Rec, w: Witness): boolean {
+  return (
+    w.kind === "human" && !!w.notTurnDir && isPromptRecord(r) && carriesPointerInto(r, w.notTurnDir)
+  );
+}
+
 function wakesModel(r: Rec): boolean {
   if (r.type === "assistant") return true;
   return isMainUser(r) && !hasToolResult(r) && isTaskNotification(r);
@@ -616,6 +927,7 @@ function applyTurnDuration(state: FollowerState, t: TurnState, r: Rec): void {
   if (!la || t.waking) return;
   const p = r.pendingBackgroundAgentCount;
   t.td = { pendingBackgroundAgentCount: typeof p === "number" ? p : null };
+  t.tdAt = isoOf(r);
   // `end_turn` → `turn_duration` with no stop_hook_summary between proves the session has no
   // Stop hooks (attachments and state records in between are normal: prompt_snapshot, mode, …).
   const proves =
@@ -623,16 +935,26 @@ function applyTurnDuration(state: FollowerState, t: TurnState, r: Rec): void {
   if (proves && !state.session.stopHooksSeen) state.session.provenHookless = true;
 }
 
-/** Fold one subagent record: usage, tool calls, and a Read of the turn file delegated to a subagent. */
+function isoOf(r: Rec): string {
+  return typeof r.timestamp === "string" ? r.timestamp : new Date().toISOString();
+}
+
+/**
+ * Fold one subagent record: usage, tool calls, a Read of the turn file delegated to a subagent,
+ * and, given the file's agent id, the subagent's row.
+ */
 export function applySubagentRecord(
   state: FollowerState,
   record: Record<string, unknown>,
-  offsetKey: number
+  offsetKey: number,
+  agentId?: string
 ): FollowerState {
   const r = record as Rec;
   recordUsage(state, r);
-  const t = state.turns[state.turns.length - 1];
-  if (!t?.read || t.acceptedAt === null) return state;
+  if (agentId) state.ledger.foldSubRecord(agentId, r, isoOf(r));
+  const last = state.turns[state.turns.length - 1];
+  const t = last && last.acceptedAt === null ? last.shadow : last;
+  if (!t?.read) return state;
   if (r.type === "assistant") for (const b of r.message?.content ?? []) applyReadUse(state, t, b);
   if (r.type === "user" && Array.isArray(contentOf(r)))
     for (const b of contentOf(r) as Rec[]) applyReadResult(t, r, b, offsetKey);
@@ -649,15 +971,31 @@ export function openTurnState(
   t: { index: number; offset: number; witness: Witness; delivery?: TurnDelivery | null }
 ): FollowerState {
   state.turns.length = 0;
-  state.turns.push({
+  state.held = false;
+  const turn = newTurnState(t);
+  turn.shadow = newTurnState(t);
+  state.turns.push(turn);
+  return state;
+}
+
+function newTurnState(t: {
+  index: number;
+  offset: number;
+  witness: Witness;
+  delivery?: TurnDelivery | null;
+}): TurnState {
+  return {
     index: t.index,
     offset: t.offset,
     witness: t.witness,
     acceptedAt: null,
     acceptedOffset: null,
     texts: [],
+    writes: [],
     lastAssistant: null,
+    lastBlock: null,
     td: null,
+    tdAt: null,
     stopHookAfterLast: false,
     interrupt: null,
     waking: false,
@@ -674,13 +1012,23 @@ export function openTurnState(
     localOutput: null,
     steps: [],
     unwitnessedChat: null,
-  });
-  return state;
+    foreignPointerAt: null,
+    witnessCopies: null,
+    shadow: null,
+  };
+}
+
+/** The last content block of the turn's last assistant response; null after an API error record. */
+function lastResponseEndOf(t: TurnState): TurnView["lastResponseEnd"] {
+  const last = t.lastAssistant;
+  if (!last || last.isApiError) return null;
+  return t.lastBlock;
 }
 
 export function turnView(t: TurnState): TurnView {
   const rs = t.read;
   let texts = t.texts;
+  let writes = t.writes;
   let preambleBytes = 0;
   if (rs) {
     const cut = rs.completedAtOffset ?? rs.lastReadOffset;
@@ -688,6 +1036,8 @@ export function turnView(t: TurnState): TurnView {
       const before = texts.filter((x) => x.offset < cut);
       preambleBytes = before.reduce((n, x) => n + Buffer.byteLength(x.text), 0);
       texts = texts.filter((x) => x.offset > cut);
+      // A file written before the task was read cannot answer it, exactly as narration cannot.
+      writes = writes.filter((x) => x.offset > cut);
     }
   }
   const pendingEntry = [...t.pending.entries()].pop();
@@ -696,6 +1046,7 @@ export function turnView(t: TurnState): TurnView {
     acceptedAt: t.acceptedAt,
     acceptedOffset: t.acceptedOffset,
     assistantText: texts.map((x) => x.text),
+    lastResponseEnd: lastResponseEndOf(t),
     lastAssistant: t.lastAssistant
       ? {
           messageId: t.lastAssistant.messageId,
@@ -704,6 +1055,7 @@ export function turnView(t: TurnState): TurnView {
         }
       : null,
     turnDurationAfterLast: t.td,
+    turnDurationAt: t.tdAt,
     stopHookSummaryAfterLast: t.stopHookAfterLast,
     interruptAfterLast: t.interrupt,
     wakingAfterLast: t.waking,
@@ -725,10 +1077,13 @@ export function turnView(t: TurnState): TurnView {
         }
       : { linesReturned: 0, complete: true, reads: 0, completedAtOffset: null },
     preambleBytes,
+    writtenFiles: [...new Set(writes.filter((x) => x.ok).map((x) => x.path))],
     lastChatOffset: t.lastChatOffset,
     localCommandOutput: t.localOutput?.text ?? null,
     recent: [...t.steps],
     unwitnessedChatOffset: t.unwitnessedChat,
+    witnessCopies: t.witnessCopies,
+    unwitnessed: t.acceptedAt === null && t.shadow ? turnView(t.shadow) : null,
   };
 }
 
@@ -788,6 +1143,8 @@ export class TranscriptFollower {
   private state: FollowerState;
   private main: Tail;
   private subs = new Map<string, Tail>();
+  /** meta file name → mtime last read */
+  private metas = new Map<string, number>();
   private lastAppend: number | null = null;
   private settled = 0;
   private savingOff = false;
@@ -808,7 +1165,7 @@ export class TranscriptFollower {
     let any = false;
     for (const { offset, line } of this.main.read()) {
       any = true;
-      const rec = parse(line);
+      const rec = parseRecord(line);
       // Offsets are 1-based positions past the line start so a record AT the turn offset
       // (written after the mark) is strictly greater than it.
       if (rec) applyRecord(this.state, rec, offset + 1);
@@ -818,10 +1175,10 @@ export class TranscriptFollower {
     return any;
   }
 
-  private subagentFiles(): string[] {
+  private subagentEntries(): string[] {
     if (!existsSync(this.subagentsDir)) return [];
     try {
-      return readdirSync(this.subagentsDir).filter((f) => f.endsWith(".jsonl"));
+      return readdirSync(this.subagentsDir);
     } catch {
       return [];
     }
@@ -829,19 +1186,53 @@ export class TranscriptFollower {
 
   private pollSubagents(): boolean {
     let any = false;
-    for (const f of this.subagentFiles()) {
+    const names = this.subagentEntries();
+    for (const f of names) {
+      if (!f.endsWith(".jsonl")) continue;
       let tail = this.subs.get(f);
       if (!tail) {
         tail = new Tail(join(this.subagentsDir, f));
         this.subs.set(f, tail);
       }
+      const agentId = AGENT_FILE_RE.exec(f)?.[1];
       for (const { line } of tail.read()) {
         any = true;
-        const rec = parse(line);
-        if (rec) applySubagentRecord(this.state, rec, this.main.offset + 1);
+        const rec = parseRecord(line);
+        if (rec) applySubagentRecord(this.state, rec, this.main.offset + 1, agentId);
       }
     }
+    for (const f of names) {
+      const agentId = AGENT_META_RE.exec(f)?.[1];
+      if (agentId && this.state.ledger.wantsMeta(agentId)) this.readMeta(f, agentId);
+    }
     return any;
+  }
+
+  /** Read a subagent's meta file when it is new or was replaced since the last read. */
+  private readMeta(name: string, agentId: string): void {
+    const path = join(this.subagentsDir, name);
+    let mtime: number;
+    try {
+      mtime = statSync(path).mtimeMs;
+    } catch {
+      return;
+    }
+    if (this.metas.get(name) === mtime) return;
+    let meta: MetaFile;
+    try {
+      const v = JSON.parse(readFileSync(path, "utf8"));
+      if (!v || typeof v !== "object") return;
+      meta = v as MetaFile;
+    } catch {
+      return; // replaced mid-read: the next poll reads it again
+    }
+    this.metas.set(name, mtime);
+    this.state.ledger.foldMeta(agentId, meta, new Date(this.clock()).toISOString());
+  }
+
+  /** The session's subagents, at most 20, oldest first; `version` moves whenever they change. */
+  subagents(): { rows: SubagentRow[]; version: number } {
+    return { rows: this.state.ledger.rows(), version: this.state.ledger.version };
   }
 
   /** Current byte offset of the main transcript (after a poll). The turn boundary. */
@@ -873,6 +1264,30 @@ export class TranscriptFollower {
     this.main.seek(t.offset);
     openTurnState(this.state, t);
     this.poll();
+  }
+
+  /** Watch for a record of the copy that may still be unread (null: none). */
+  watchCopy(witness: Witness | null, after: number): void {
+    this.state.copy = witness ? { witness, after, seen: false } : null;
+  }
+
+  /** A record of the watched copy has landed. */
+  copySeen(): boolean {
+    return this.state.copy?.seen === true;
+  }
+
+  /**
+   * A copy of another line left the input box and is forgotten before its record landed: that
+   * record, when it lands after `after`, is the copy's and accepts no turn
+   * (`FollowerState.departed`). A later departed copy replaces this one.
+   */
+  refuseDeparted(witness: Witness, after: number): void {
+    this.state.departed = { witness, after };
+  }
+
+  /** The open turn's admission has typed nothing (`FollowerState.held`). */
+  holdTurn(held: boolean): void {
+    this.state.held = held;
   }
 
   markSettled(): void {
@@ -927,7 +1342,7 @@ export function lastHumanPromptOffset(path: string): number | null {
   const tail = new Tail(path);
   let found: number | null = null;
   for (const { offset, line } of tail.read()) {
-    const rec = parse(line);
+    const rec = parseRecord(line);
     if (rec && isHumanPrompt(rec)) found = offset;
   }
   return found;
@@ -941,7 +1356,11 @@ function fileSize(p: string): number {
   }
 }
 
-function parse(line: string): Record<string, unknown> | null {
+const AGENT_FILE_RE = /^agent-([A-Za-z0-9_-]+)\.jsonl$/;
+const AGENT_META_RE = /^agent-([A-Za-z0-9_-]+)\.meta\.json$/;
+
+/** One JSONL line as an object, or null (blank, not JSON, or not an object). Never throws. */
+export function parseRecord(line: string): Record<string, unknown> | null {
   if (!line.trim()) return null;
   try {
     const v = JSON.parse(line);

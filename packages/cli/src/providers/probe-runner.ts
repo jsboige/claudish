@@ -1,4 +1,8 @@
+import type { UseResolution } from "../auth/credentials/types.js";
+import { redactSecrets } from "../redact.js";
+import { hasProviderPrefix } from "./model-parser.js";
 import { type ProbeLinkInput, type ProbeResult, probeLink } from "./probe-live.js";
+import { getProviderByName } from "./provider-definitions.js";
 import type { CandidateOutcome, ExplainedCandidate, RouteExplanation } from "./routing-rules.js";
 
 // Interactive probes must outlive the slowest legitimate credential path.
@@ -14,7 +18,10 @@ export function pinProbeModelSpec(link: Pick<ProbeLinkInput, "provider" | "model
   // it would set hasExplicitProvider=true and route it AWAY from the passthrough
   // (→ "not a valid model ID"). So keep its model spec BARE.
   if (link.provider === "native-anthropic") return link.modelSpec;
-  return link.modelSpec.includes("@") ? link.modelSpec : `${link.provider}@${link.modelSpec}`;
+  // A spec names its provider only when text comes before its first "@". A wire
+  // id may itself start with "@" (OpenRouter presets: "@preset/x"), and that
+  // id still needs the provider in front of it.
+  return hasProviderPrefix(link.modelSpec) ? link.modelSpec : `${link.provider}@${link.modelSpec}`;
 }
 
 /** A candidate the routing chain did not keep. */
@@ -31,6 +38,7 @@ export const DROPPED_LABEL: Record<DroppedOutcome, string> = {
   "excluded-by-membership": "not in the plan's membership",
   "excluded-by-content-use": "contributor id: content-use opt-in, type it exactly to use it",
   "unknown-provider": "unknown provider shortcut",
+  "gateway-id-unknown": "withheld",
 };
 
 /**
@@ -43,17 +51,51 @@ export function droppedRemedy(credentialHint: string | undefined): string | unde
   return /^[A-Z][A-Z0-9_]*$/.test(credentialHint) ? `set ${credentialHint}` : credentialHint;
 }
 
-/** One line for a dropped candidate: its outcome, then the remedy when one is known. */
-export function describeDropped(outcome: DroppedOutcome, credentialHint?: string): string {
+/** A dropped candidate's outcome, with the sentence that outcome carries when it has one. */
+export function droppedStatus(outcome: DroppedOutcome, detail?: string): string {
+  return detail ? `${DROPPED_LABEL[outcome]}: ${detail}` : DROPPED_LABEL[outcome];
+}
+
+/**
+ * One line for a dropped candidate: its outcome, then the remedy when one is
+ * known, then where claudish looked for the key when that was recorded.
+ */
+export function describeDropped(
+  outcome: DroppedOutcome,
+  credentialHint?: string,
+  detail?: string,
+  searched?: string
+): string {
+  const status = droppedStatus(outcome, detail);
   const remedy = droppedRemedy(credentialHint);
-  return remedy ? `${DROPPED_LABEL[outcome]} · ${remedy}` : DROPPED_LABEL[outcome];
+  const line = remedy ? `${status} · ${remedy}` : status;
+  return searched ? `${line} (looked in: ${searched})` : line;
 }
 
 /** One hop a probe sends a request down: a kept candidate and the model spec to send. */
 export type ProbeTarget = ExplainedCandidate & {
   /** The model spec the probe request carries through the proxy. */
   probeSpec: string;
+  /** `"routed"` for a hop of a bare name's routing chain; absent for an explicit spec. */
+  hopOrigin?: "routed";
+  /**
+   * A route of a bare Claude name listed beside the Claude subscription for
+   * comparison: probed, never a hop a launch of the name uses.
+   */
+  comparison?: true;
 };
+
+/**
+ * The hop origin of every hop in one explanation. A catalog-gathered chain and a
+ * user rule's chain are both built by the proxy's routing step, whose hops are
+ * routed (`hopOrigin: "routed"`); an explicit spec is a one-hop chain under RB-2;
+ * a native target has no hop to send.
+ */
+export function probeHopOriginFor(explanation: RouteExplanation): "routed" | undefined {
+  return explanation.source === "catalog" || explanation.source === "user-rule"
+    ? "routed"
+    : undefined;
+}
 
 /**
  * The hops a probe sends requests down: the KEPT candidates, in chain order.
@@ -68,11 +110,16 @@ export type ProbeTarget = ExplainedCandidate & {
  * proxy serves it past its gate without `route()`. Every other hop is pinned to
  * its own provider, so each hop of a routed chain is probed on its own.
  *
+ * Every hop of a bare name's routing chain carries `hopOrigin: "routed"`, which
+ * `probeLink` sends as a header, so the probe proxy builds the hop as real traffic
+ * does. Only the explicit target is held to RB-2.
+ *
  * `probeSpec` is final: send it with `probeLink`, not `probeProviderRoute`, whose
  * second pinning would turn `poe:x` into `poe@poe:x`.
  */
 export function probeTargets(explanation: RouteExplanation): ProbeTarget[] {
-  return explanation.candidates
+  const hopOrigin = probeHopOriginFor(explanation);
+  const hops = explanation.candidates
     .filter((candidate) => candidate.outcome === "kept")
     .map((candidate) => ({
       ...candidate,
@@ -80,7 +127,62 @@ export function probeTargets(explanation: RouteExplanation): ProbeTarget[] {
         explanation.source === "explicit"
           ? explanation.requestedModel
           : pinProbeModelSpec(candidate),
+      ...(hopOrigin ? { hopOrigin } : {}),
     }));
+  // A bare Claude name's other catalog routes, after the hops (a native target
+  // has none). Each is pinned to its own provider and built as a routed hop,
+  // exactly as that provider's hop of a routed chain would be.
+  const compared = (explanation.comparisonCandidates ?? [])
+    .filter((candidate) => candidate.outcome === "kept")
+    .map(
+      (candidate): ProbeTarget => ({
+        ...candidate,
+        probeSpec: pinProbeModelSpec(candidate),
+        hopOrigin: "routed",
+        comparison: true,
+      })
+    );
+  return [...hops, ...compared];
+}
+
+/** Why a probe target was not sent: it became a dropped row instead. */
+export interface ProbeSendRefusal {
+  outcome: "no-credential" | "credential-unreadable";
+  /** `credential-unreadable`: the vault's reason. */
+  detail?: string;
+  /** `no-credential`: where claudish looked, comma-separated. */
+  searched?: string;
+}
+
+/**
+ * Before a probe sends down a hop whose provider reads its vault key only when a
+ * request is signed (`vaultKeyReadAtUse`): read that key now. Readiness found the
+ * key PRESENT without reading it (a Keychain item by enumeration), so the read
+ * can still fail; a failed read becomes a dropped row with the vault's reason,
+ * never a request sent with an empty key. `null`: send. Other providers are not
+ * asked here: their key was read by the credential filter already.
+ *
+ * A read that throws is the same outcome as one that reports failure: that one
+ * route is `credential-unreadable` and nothing is sent for it, so the rest of
+ * the probe carries on. The thrown message is redacted before it is shown.
+ */
+export async function probeSendRefusal(
+  provider: string,
+  resolveForUse: (name: string) => Promise<UseResolution>
+): Promise<ProbeSendRefusal | null> {
+  if (getProviderByName(provider)?.vaultKeyReadAtUse !== true) return null;
+  let resolution: UseResolution;
+  try {
+    resolution = await resolveForUse(provider);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { outcome: "credential-unreadable", detail: redactSecrets(message) };
+  }
+  if (resolution.state === "present") return null;
+  if (resolution.state === "failed") {
+    return { outcome: "credential-unreadable", detail: resolution.reason };
+  }
+  return { outcome: "no-credential", searched: resolution.searched.join(", ") };
 }
 
 export function probeProviderRoute(

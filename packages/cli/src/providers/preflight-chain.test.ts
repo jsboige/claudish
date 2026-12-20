@@ -89,7 +89,7 @@ if (process.env.CLAUDISH_W2_TEST_CHILD !== import.meta.path) {
     httpStatus: 400,
     errorMessage: "W2 rejected hop",
     chainAction: "advance",
-    chainReason: "subscription-credential-rejected",
+    chainReason: "credential-rejected",
   });
   const live = (): import("./probe-live.js").ProbeResult => ({ state: "live", latencyMs: 1 });
 
@@ -120,7 +120,7 @@ if (process.env.CLAUDISH_W2_TEST_CHILD !== import.meta.path) {
         provider: "kimi-coding",
         billing: "subscription",
         action: "advance",
-        reason: "subscription-credential-rejected",
+        reason: "credential-rejected",
       });
       expect(result.untried).toBe(1);
       expect(result.total).toBe(3);
@@ -259,7 +259,8 @@ if (process.env.CLAUDISH_W2_TEST_CHILD !== import.meta.path) {
       const report = renderPreflightReport([result], { probed: true });
       expect(report).toContain("native (not probed): 1");
       expect(report).toContain("not probed");
-      expect(report).toContain("own auth");
+      expect(report).toContain("Claude subscription");
+      expect(report).toContain("Claude Code's own login");
       expect(report).not.toContain("Drop or replace before running");
       expect(report).not.toContain("✅");
       expect(report).not.toContain("❌");

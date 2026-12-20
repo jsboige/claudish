@@ -8,5 +8,14 @@
   "bypass": { "boot": "dialog:bypass", "registry": "absent" },
   "mcp": { "boot": "choice", "registry": "absent" },
   "settingserr": { "boot": "choice", "registry": "absent" },
-  "nokey": { "boot": "repl", "registry": "idle" }
+  "nokey": { "boot": "repl", "registry": "idle" },
+  "trustwrite": { "boot": "repl", "registry": "idle", "trustWrite": "written" },
+  "pluginresolve": {
+    "boot": "init",
+    "resolver": "matches",
+    "rows": "exercised",
+    "dependency": "demoted",
+    "modelRequests": 0,
+    "exit": "0"
+  }
 }

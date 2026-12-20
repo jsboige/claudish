@@ -31,14 +31,14 @@ import {
   MAGMUX,
   NO_MAGMUX_MESSAGE,
   type PaneTestEnv,
-  killLeftovers,
   makePaneTestEnv,
-  waitNoOrphans,
 } from "../pane/test-helpers/hermetic-env.js";
 import { transcriptRecords } from "../pane/test-helpers/transcript-fixtures.js";
 import { projectsDir, transcriptPathFor } from "../session/session-discovery.js";
 import { readWaitLines } from "../test-helpers/contract-records.js";
 import { waitForJson, waitForTextContaining } from "../test-support/wait-for-json.js";
+import { FINISH_PANE_TEST_HOOK_MS, finishPaneTest } from "../test-helpers/team-pane.js";
+import { runTeardown } from "../test-helpers/teardown.js";
 import {
   SessionManager,
   normaliseTimeoutSeconds,
@@ -154,6 +154,14 @@ describe("exported session seams (pure)", () => {
     });
   });
 
+  test("task_type projects to session rows and meta records; absent is null", () => {
+    const info = sampleInfo({ taskType: "debug" });
+    expect(sessionRowOf(info).task_type).toBe("debug");
+    expect(toMetaRecord(info, "/work").taskType).toBe("debug");
+    expect(sessionRowOf(sampleInfo()).task_type).toBeNull();
+    expect(toMetaRecord(sampleInfo(), "/work").taskType).toBeNull();
+  });
+
   test("sessionEventFor maps every SlotState (§3.4)", () => {
     const cases: Array<[SlotState, string | null, string, string | null]> = [
       ["STARTING", null, "starting", null],
@@ -168,6 +176,7 @@ describe("exported session seams (pure)", () => {
       ["COMPLETED", null, "completed", null],
       ["FAILED", null, "failed", null],
       ["EMPTY", null, "failed", null],
+      ["SHAPE_MISMATCH", null, "failed", null],
       ["CANCELLED", null, "cancelled", null],
       ["TIMEOUT", null, "timeout", null],
     ];
@@ -245,6 +254,7 @@ describe("exported session seams (pure)", () => {
         "cost_usd",
         "tool_calls",
         "turns_completed",
+        "view",
         "last_activity_at",
         "idle_seconds",
         "activity",
@@ -252,12 +262,14 @@ describe("exported session seams (pure)", () => {
         "recent",
         "agent_requested",
         "agent",
+        "task_type",
         "session_id",
         "started_at",
         "completed_at",
         "elapsed_seconds",
       ].sort()
     );
+    expect(row.view).toBeNull();
     expect(row.slot).toBe(row.session_id);
     expect(row.idle_seconds).toBeNull();
     expect(row.activity).toBeNull();
@@ -388,6 +400,42 @@ describe("SessionManager disk reader", () => {
         agent_requested: c.requested,
         agent: c.agent,
       });
+    }
+  });
+
+  test("task_type persists through disk getSession, from meta.json or spawn.json", () => {
+    const cases = [
+      { id: "meta-type", meta: { taskType: "plan" }, spawn: { taskType: "older" }, want: "plan" },
+      { id: "spawn-type", meta: {}, spawn: { taskType: "judge" }, want: "judge" },
+      { id: "spawn-only-type", meta: null, spawn: { taskType: "research" }, want: "research" },
+      { id: "pre-change-type", meta: {}, spawn: {}, want: null },
+    ];
+    for (const c of cases) {
+      const dir = join(sessionsDir, c.id);
+      mkdirSync(dir);
+      writeFileSync(
+        join(dir, "spawn.json"),
+        JSON.stringify({
+          kind: "session",
+          sessionId: c.id,
+          model: "m",
+          startedAt: "2026-10-06T00:00:00.000Z",
+          ...c.spawn,
+        })
+      );
+      if (c.meta !== null)
+        writeFileSync(
+          join(dir, "meta.json"),
+          JSON.stringify({
+            sessionId: c.id,
+            model: "m",
+            state: "COMPLETED",
+            startedAt: "2026-10-06T00:00:00.000Z",
+            completedAt: "2026-10-06T00:01:00.000Z",
+            ...c.meta,
+          })
+        );
+      expect(sessionRowOf(manager.getSession(c.id)).task_type).toBe(c.want);
     }
   });
 
@@ -614,12 +662,10 @@ describe.skipIf(!MAGMUX)(
     });
 
     afterEach(async () => {
-      for (const m of managers) await m.shutdownAll();
-      const report = await waitNoOrphans({ sockRoot: t.sockRoot }, 10_000);
-      killLeftovers({ sockRoot: t.sockRoot });
-      t.cleanup();
-      expect(report).toEqual({ processes: [], files: [] });
-    }, 30_000);
+      await runTeardown(...managers.map((m) => () => m.shutdownAll()), async () =>
+        expect(await finishPaneTest(t)).toEqual({ processes: [], files: [] })
+      );
+    }, FINISH_PANE_TEST_HOOK_MS);
 
     function makeManager(opts: SessionManagerOptions = {}): SessionManager {
       const manager = new SessionManager({

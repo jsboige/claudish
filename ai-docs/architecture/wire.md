@@ -23,10 +23,27 @@ lists, effort ladders by `gpt-5.x`) being falsified by each new model release.
 
 1. **Data** (`all-models-cache.ts`, `catalog-client.ts`). The refresh reads the slim model pages,
    the plans, and `queryModels?catalog=routes&generationId=<same>`; a different generationId
-   restarts the whole refresh once. A 3.7.0 cache is rejected whole if any mapped connection lacks
-   a wire, names a missing route profile, or has a known API without a base URL — a partial wire
-   table would send some requests from data and the rest from nothing. Reads are memoized by mtime
-   and size: the request path reads the 2.7 MB file per request.
+   restarts the whole refresh once. `reconcileWires` then judges each mapped connection of a
+   3.7.0 generation on its own, opt-in connections included, and the rest of the generation loads.
+   One connection must not keep the whole catalog stale: rejecting the generation for it left every
+   model on the previous one, or on none. The outcome, by reason:
+   - **Missing route profile** (`missing-profile`): the connection is DROPPED from its entry. Its
+     route binding names no endpoint and no credential silo, so nothing could be sent. The entry
+     itself stays, with its other connections.
+   - **Missing or malformed wire** (`missing-wire`), **no base URL** for a known wire's `api` on its
+     profile (`no-base-url`), or a known wire whose `api` claudish does not implement
+     (`unknown-api`): the wire is DEMOTED to `{ status: "unknown", evidence }`, evidence kept, and
+     the request takes the `unknown` path: try-in-turn (`TryInTurnHandler`).
+   - **Registry of another generation**: the whole registry is refused (`null`); it describes other
+     connections.
+
+   One debug-log line counts the dropped and the demoted and names the first few model/route
+   binding pairs with their reasons. A profile `apis` key outside `WIRE_APIS` does not fail
+   `isRouteRegistry`; no request reads it. What claudish writes to disk is readable by older
+   builds, whose readers reject the whole file for any of the cases above: the refresh writes the
+   reconciled rows, and every registry it writes (the inline `routeRegistry` and the `.routes.json`
+   sidecar) goes through `sanitizeRouteRegistry`, which removes the unknown API keys. Reads are
+   memoized by mtime and size: the request path reads the 2.7 MB file per request.
 2. **Connection** (`connection-resolver.ts`). The provider's exact route binding plus the exact
    wire id; never a family or sibling. It carries the wire, the registry profile, the model's
    VENDOR (catalog `provider`) and the owner's direct-connection wire.
@@ -45,11 +62,24 @@ lists, effort ladders by `gpt-5.x`) being falsified by each new model release.
 | Effort not in `effort.values` | refuse | clamp to the nearest published value, ties up |
 | `tokenParam` / `reasoning` `unknown` | send nothing | try the owner's direct-connection value when it is on the SAME API; drop exactly those borrowed fields on the 400 that names them (`recoverBorrowedWireFields`) |
 | `wire.status: unknown`, or model not published for the provider | APIs in fixed order | same (`TryInTurnHandler`): advance only on 404/405/protocol-400, remember the winner per generation |
-| No catalog | wait or fail | local providers only; catalog providers wait, then refuse per request (below) |
-| Pro / speed | `--mode`, `--speed` suggested | `model+pro`, `model#fast` |
+| No catalog | wait or fail | local providers only; catalog providers wait, then refuse per request (below). On the bundled recommended list a hop is built from its bundled connection; an explicit spec with no bundled connection is refused, and a routed hop with none tries in turn. A handler built from the list is tagged and rebuilt once a catalog file exists |
+| Pro / speed | `--mode`, `--speed` suggested | `model+pro`, `model#fast`; Claude Code `/fast` is a non-explicit `fast` (below) |
 
 `not_applicable` is an ANSWER, never borrowed over (Codex found the shaper treating it like
 `unknown`). Mode and speed are never borrowed: they carry entitlement and price.
+
+One field is written with no catalog publication at all: on a `gemini` wire,
+`generationConfig.thinkingConfig.includeThoughts: true` beside a reasoning field the wire wrote
+(`requestThoughtSummaries`), and never beside `thinkingBudget: 0`. Without it the Gemini API
+sends no byte while the model reasons. Measured on `g@gemini-3.8-flash` at effort `high`,
+2026-11-17, one prompt: 34.6 s from the request to `Response status: 200` without the flag,
+3.6 s with it, the reasoning then streaming for 52 s. It goes through the borrowed list, so a
+400 that names it is resent without it. Vertex is not covered: the catalog publishes no
+Vertex connection, so no wire shapes its request (and the test project has no
+billing) or on the OpenCode `gemini` connections.
+The one source that may decide speed where the catalog says `unknown` is the account's OWN
+dynamic models catalog — entitlement evidence for that credential, not a value borrowed from
+another connection (step 5s, § Speed). It never overrides an answer.
 
 ## Output limit
 
@@ -112,6 +142,92 @@ effort detection. It guessed a fact that the calling agent already had. The work
 gitignored session `dev-feature-recommended-effort-20261021-101332-a05a`, under
 `backup-before-rework-*`.
 
+### No effort on a connection that carries the effort in the model id
+
+The task-type rule above has one exception. On a connection with a `modelIdEffort` map (Devin,
+Antigravity: each level is its own model id), a request that names the base (`dv@claude-opus-5-5`,
+`ag@gemini-4-carbon`) and carries NO effort still needs a level, because the id is the level. The
+user sees and types the base; claudish decides what is sent (Jack, 2026-11-12), in
+`chooseConnectionModelId` (`providers/model-id-effort-choice.ts`), the one function every Devin and
+Antigravity path calls:
+
+1. The user's effort always wins: the `--effort` pin, else the effort Claude Code sends
+   (`output_config.effort`, `thinking.budget_tokens`; reasoning off is `none`, which sends `off`).
+2. With none, the table's `default` task type for the connection's CANONICAL model id (the catalog
+   entry's `modelId`, never the wire id), when that cell's `sendableOn` names this connection: the
+   same `routeId`, `routeProfileId` and `externalModelId`, with `encoding: "model_id_switch"`. A
+   cell for another connection, another encoding or a wire-id key does not count. The cell comes
+   from the table of the SAME generation as the catalog the connection was read from
+   (`ModelIdEffortConnection.catalogGenerationId`): `lookupModelEfforts(modelId, generationId)`,
+   or the bundled list's own table when the connection came from the bundled list. A sidecar that
+   lacks that generation is a miss, never the newest other generation (which is what
+   `currentEffortRecommendations` falls back to for display), so a refresh or an evicted
+   generation cannot change the level with another publication's recommendation.
+3. Else `medium`.
+
+The level then maps through the connection's `values`: the exact level, else the next higher listed
+level, else the highest. The provider server's own default (Devin `is_default_model_in_family`,
+Antigravity `defaultAgentModelId`) and the catalog's `modelIdEffort.default` no longer decide for a
+mapped base; `readModelIdEffort` keeps a string `default` as published. The account still decides
+entitlement: an id its dynamic models catalog does not list (or a speed premium, or an id Antigravity
+declares unselectable) is never sent, and the provider's existing resolution answers instead. A map
+with no `values` (only `off`) leaves a no-effort request to that existing resolution too. A served
+base requested with no effort is sent as itself, unless Antigravity declares it unselectable; then
+the map decides as above. Until the backend publishes the `default` column,
+step 3 is the common case.
+
+## Speed: `#<speed>`, Claude Code's `/fast`, and the Codex service tier
+
+**Two inputs.** A `#<speed>` marker is EXPLICIT: a connection that does not offer it refuses the
+request with what it does offer. Claude Code's `/fast` arrives as `speed: "fast"` in the
+`/v1/messages` body (`wireChoicesFromClaudeRequest`) and is NOT explicit: a connection without the
+tier gets a `[Wire]` note and the request at standard speed. A marker overrides `/fast`.
+
+**`/fast` is never billed per token.** Claude Code keeps `fastMode` in the user's settings, so once
+the gates below are open it arrives on every request of every later session, for whatever model
+the user runs. 5w therefore DEFERS a non-explicit speed to 5f, after signing, and applies it only
+when the request bills as a subscription: `signedBilling(binding).subscription`, the same
+derivation the hop label and the cost updates use — the signing arm (`arm === "oauth"`) for
+`openai-codex`, the fixed `SUBSCRIPTION_PROVIDERS` category for every other provider. On a metered
+request (`oai@` with a key, `cx@` on its api-key arm) it is dropped, with one stderr line per model
+per process (`noticeFastIgnored`) when the connection would have sent a tier. `control.access` is
+NOT the check: it says whether the account may get the value (`entitlement`) or which credits it
+draws (`usage-credits`), and `open` — OpenAI's `priority` on a metered key — still costs more per
+token. An explicit `#fast` is applied at 5w on any connection: the user named it.
+
+**Claude Code's gates (2.1.310, read from the bundle).** It sends `speed: "fast"` only when the
+provider is `firstParty` (no `CLAUDE_CODE_USE_*`; `ANTHROPIC_BASE_URL` does not matter), the org's
+fast-mode status is enabled, and the model passes the `fast_mode` capability (true only for names
+containing `opus-4-8` / `opus-5`). In pure proxy mode the org status is fetched with claudish's
+placeholder credential and the main model is named `cx@…`, so neither holds.
+`applyProxyFastModeGates` (`fast-mode-gates.ts`, called next to `applyProxyPlaceholderAuth` only) sets
+`CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK=1` — Claude Code then marks the org enabled without fetching —
+and PREPENDS a bare `fast_mode` to `CLAUDE_CODE_MODEL_CAPABILITIES` (`;`-separated
+`pattern=cap,cap`; no `=` means every model; later entries win, so a user's `x=-fast_mode` still
+turns it off). `CLAUDISH_FAST_MODE_GATES` records what claudish set; the monitor and native-auth
+branches and the MCP `run_prompt` print child (`claudeCodePrintEnv`) remove exactly that
+(`scrubInheritedFastModeGates`), because both vars leak into processes
+a proxied session starts and must never skip a real account's org check.
+
+**Codex (step 5s).** Every `codex-subscription` connection is `speed: unknown` in the catalog, but
+`GET /backend-api/codex/models` lists per model the tiers the account may request
+(`service_tiers: [{id: "priority", name: "Fast"}]`), and Codex sends the tier `id` at top-level
+`service_tier` (codex-cli 0.164.0's Responses request struct has no other speed field). For an
+`openai-codex` connection whose catalog speed is `unknown`, 5w DEFERS the speed choice; 5s, after
+the request is signed (discovery needs the binding) and before code mode (5d, so both code-mode
+shapes carry it), asks `getCodexModelInfo` and `decideCodexSpeed` (`codex-service-tier.ts`):
+`fast` is the tier the account names "Fast" (matched by id or name, never a pinned id). Not
+offered → explicit refuses, `/fast` notes. On the api-key arm no account can be asked: `/fast` is
+dropped as above, and `#fast` is refused because no subscription account signed the request.
+A non-explicit tier joins the fields `recoverBorrowedWireFields` drops on the 400 that names
+them; a `service_tier` from `--model-params` is never overwritten or dropped. The first speed
+request of a process may wait up to 2 s for `/models` (code mode's prefetch runs later, at 5d). A
+catalog `supported`, `rejected` or `not_applicable` speed is applied by 5w as before; when
+the backend publishes Codex speed, 5s goes dormant on its own. Measured (one A/B pair,
+`ai-docs/reports/codex-fast-mode-service-tier-20261028.md`): `priority` streamed about 2× faster, but
+the response's own `service_tier` reads `default` with or without it, so verify by timing, never
+by that field.
+
 ## Traps
 
 - **Older claudish erases the registry.** Releases before 10.5.0 rewrite
@@ -153,6 +269,10 @@ gitignored session `dev-feature-recommended-effort-20261021-101332-a05a`, under
   OpenRouter/Poe models the catalog does not publish get the same default.
 - **Dynamic subscriptions** (`gk@`, `ag@`, `dv@`) publish no wire; the account decides what they
   serve. Only `gk@` names a dialect, explicitly in its profile (Grok effort with learn-on-400).
+  The Gemini dialect writes no `thinkingConfig` of its own: step 5w writes the wire's effort path,
+  and a wire with none sends no reasoning field. Only the Antigravity handler keeps the model-name
+  rule (`thinkingFromModelName`): `thinkingLevel` for `gemini-3` names, else `thinkingBudget`,
+  capped below a Claude model's `max_tokens`.
   Nothing picks a dialect by model name any more; `dialect-manager.ts` serves local models only.
   One model quirk no wire field describes stays, keyed on the catalog VENDOR: a `minimax` model
   on any connection gets the MiniMax dialect for its temperature clamp (its reasoning fields are
@@ -170,7 +290,20 @@ gitignored session `dev-feature-recommended-effort-20261021-101332-a05a`, under
   catalog-routed provider (OpenCode moved Zen to `opencode.ai/inference/v1` on 2026-10-12);
   a user base-URL override keeps the definition's path.
 - **Vision** with a connection reads the catalog's `inputModalities` / `supportsVision`; unknown
-  sends the image the user attached.
+  sends the image the user attached. A non-empty `inputModalities` wins over `supportsVision`
+  (`lookupModelAcceptsImages`), so one wrong list turns vision off: `kimi-k3.1-pro` published
+  `["video"]` on generation `g-20261106161559322-fc9a35c1` with `supportsVision: true`, and every
+  image to `kc@k3.1-pro` was removed. An absent list falls back to `supportsVision`.
+- **A model that takes no images** gets `[image omitted: this model does not accept image input]`
+  in place of each image part (`replaceUnsupportedParts`, `ComposedHandler.handle`), never a
+  deletion: deleting emptied the user message that the chat-completions converter builds from a
+  tool_result's images, and Kimi answered 400 "the message at position N with role 'user' must
+  not be empty". The block runs on the converted messages, after `convertMessages` and before
+  `buildPayload`, so it sees chat-completions `image_url` parts (the Responses wire too: its
+  `input_image` is written later, in `CodexAPIFormat.buildPayload`) and Anthropic `image` parts,
+  including those nested in a `tool_result`. The Gemini wire builds `parts`, which the block does
+  not read; on 2026-11-07 its only non-vision connections were speech models.
+  `composed-handler-vision-strip.test.ts` pins each wire.
 
 ## Verification on record
 

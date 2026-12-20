@@ -1,4 +1,5 @@
 import { log } from "../logger.js";
+import type { AggregatorEntry } from "../model-loader.js";
 import {
   type CachedSubscriptionPlan,
   type DiskCacheV3,
@@ -6,10 +7,22 @@ import {
   isCachedSubscriptionPlan,
   isSlimModelEntry,
   readAllModelsCache,
-  wiresMatchRegistry,
+  readDiskCatalog,
+  reconcileWires,
   writeAllModelsCache,
   writeRouteRegistry,
 } from "./all-models-cache.js";
+import { catalogUrl, plansUrl } from "./catalog-endpoints.js";
+import {
+  type Reachability,
+  _resetCatalogReachabilityForTest,
+  awaitCatalogVerdict,
+  bundledListEnabled,
+  catalogReachability,
+  catalogWarmDisabledFor,
+  noteCatalogContact,
+  noteRefreshSettled,
+} from "./catalog-reachability.js";
 import { catalogRouteMatchesProvider } from "./catalog-route-bindings.js";
 import { CATALOG_V3_ACCEPT, type CatalogV3Envelope, parseCatalogV3Envelope } from "./catalog-v3.js";
 import {
@@ -17,32 +30,12 @@ import {
   type RouteRegistry,
   isRouteRegistry,
 } from "./connection-wire.js";
-import { allConnections, splitOptInConnections } from "./content-use.js";
+import { allConnections, isOptInWireId, splitOptInConnections } from "./content-use.js";
+import { implicitEffortWireId, publishedEffortWireId } from "./model-id-effort.js";
 import { _clearChatCapabilityIndex } from "./transport/probe-discovery.js";
 
-const DEFAULT_CATALOG_URL =
-  "https://us-central1-claudish-6da10.cloudfunctions.net/queryModels?status=all&catalog=slim&includeRouteVariants=true&limit=1000";
 const MAX_CATALOG_PAGES = 40;
 const CATALOG_PAGE_LIMIT = 1000;
-
-function catalogUrl(): string {
-  return process.env.CLAUDISH_CATALOG_URL ?? DEFAULT_CATALOG_URL;
-}
-
-function derivePlansUrl(modelsUrl: string): string {
-  try {
-    const url = new URL(modelsUrl);
-    url.pathname = url.pathname.replace(/\/queryModels$/, "/queryPlans");
-    url.search = "";
-    return url.toString();
-  } catch {
-    return "https://us-central1-claudish-6da10.cloudfunctions.net/queryPlans";
-  }
-}
-
-function plansUrl(): string {
-  return process.env.CLAUDISH_PLANS_URL ?? derivePlansUrl(catalogUrl());
-}
 
 /** `queryModels?catalog=routes&generationId=<id>` on the same host as the model list. */
 export function buildRoutesUrl(modelsUrl: string, generationId: string): string {
@@ -76,29 +69,58 @@ export interface ModelResolutionResult {
   sourceLabel: string;
 }
 
-let _memCache: SlimModelEntry[] | null = null;
-let _catalogEntriesForTest: SlimModelEntry[] | null | undefined;
-let _warmPromise: Promise<void> | null = null;
+/** The catalog routing reads right now, and where it came from. */
+export interface CatalogSnapshot {
+  entries: SlimModelEntry[];
+  origin: "disk" | "bundled";
+  generationId: string;
+}
 
-export function getCatalogEntries(): SlimModelEntry[] | null {
-  if (_catalogEntriesForTest !== undefined) return _catalogEntriesForTest;
-  if (_memCache) return _memCache;
+let _memCache: { entries: SlimModelEntry[]; generationId: string } | null = null;
+let _catalogSnapshotForTest: CatalogSnapshot | null | undefined;
+let _warmPromise: Promise<void> | null = null;
+/** The refresh `_warmPromise` waits on, running or finished, with its outcome. */
+let _warmRefresh: Promise<RefreshOutcome> | null = null;
+
+/**
+ * The catalog of the default path, disk or bundled. Only a disk catalog is
+ * memoized: a bundled snapshot must stop answering the moment a catalog exists.
+ */
+export function getCatalogSnapshot(): CatalogSnapshot | null {
+  if (_catalogSnapshotForTest !== undefined) return _catalogSnapshotForTest;
+  if (_memCache) return { ..._memCache, origin: "disk" };
 
   const cache = readAllModelsCache();
   if (!cache || cache.entries.length === 0) return null;
-  _memCache = cache.entries;
-  return _memCache;
+  const generationId = cache.catalogGenerationId;
+  if (cache.origin === "bundled")
+    return { entries: cache.entries, origin: "bundled", generationId };
+  _memCache = { entries: cache.entries, generationId };
+  return { ..._memCache, origin: "disk" };
 }
 
-export function latestOpusModelId(): string | null {
-  return latestAnthropicTierModelId("opus");
+export function getCatalogEntries(): SlimModelEntry[] | null {
+  return getCatalogSnapshot()?.entries ?? null;
 }
 
-export function latestAnthropicTierModelId(tier: "opus" | "sonnet" | "haiku"): string | null {
-  const entries = getCatalogEntries();
-  if (!entries) return null;
+/** Where the default path's catalog comes from right now. */
+export function catalogOrigin(): "disk" | "bundled" | "none" {
+  return getCatalogSnapshot()?.origin ?? "none";
+}
+
+type AnthropicTier = "opus" | "sonnet" | "haiku";
+
+/** The newest `claude-<tier>-*` entry `accept` takes. */
+function latestAnthropicTierEntry(
+  tier: AnthropicTier,
+  accept: (entry: SlimModelEntry) => boolean
+): SlimModelEntry | null {
+  // The disk catalog only: a recommended subset could name an older id as "latest".
+  const snapshot = getCatalogSnapshot();
+  if (snapshot?.origin !== "disk") return null;
+  const { entries } = snapshot;
   const family = new RegExp(`^claude-${tier}-`, "i");
-  const matches = entries.filter((entry) => family.test(entry.modelId));
+  const matches = entries.filter((entry) => family.test(entry.modelId) && accept(entry));
   if (matches.length === 0) return null;
   matches.sort((a, b) => {
     const byDate = (b.releaseDate ?? "").localeCompare(a.releaseDate ?? "");
@@ -108,23 +130,53 @@ export function latestAnthropicTierModelId(tier: "opus" | "sonnet" | "haiku"): s
     if (aFast !== bFast) return aFast - bFast;
     return b.modelId.localeCompare(a.modelId);
   });
-  return matches[0].modelId;
+  return matches[0];
+}
+
+/** The newest `claude-<tier>-*` id `accept` takes (every id, by default). */
+export function latestAnthropicTierModelId(
+  tier: AnthropicTier,
+  accept: (modelId: string, entry: SlimModelEntry) => boolean = () => true
+): string | null {
+  return latestAnthropicTierEntry(tier, (entry) => accept(entry.modelId, entry))?.modelId ?? null;
+}
+
+/**
+ * The newest `claude-<tier>-*` entry to use when the user named no model: a
+ * content-use opt-in id is never the answer, whatever `accept` takes.
+ */
+export function implicitAnthropicTierEntry(
+  tier: AnthropicTier,
+  accept: (entry: SlimModelEntry) => boolean = () => true
+): SlimModelEntry | null {
+  return latestAnthropicTierEntry(tier, (entry) => !isOptInWireId(entry.modelId) && accept(entry));
 }
 
 export function isCatalogWarm(): boolean {
-  return _memCache !== null && _memCache.length > 0;
+  return _memCache !== null && _memCache.entries.length > 0;
 }
 
-export function _setCatalogEntriesForTest(entries: SlimModelEntry[] | null): void {
+export function _setCatalogEntriesForTest(
+  entries: SlimModelEntry[] | null,
+  opts: { origin?: CatalogSnapshot["origin"]; generationId?: string } = {}
+): void {
   // The same normalisation as every other way entries reach memory, so a test
   // seeds exactly what production reads (`content-use.ts`).
-  _catalogEntriesForTest = entries ? entries.map(splitOptInConnections) : entries;
+  _catalogSnapshotForTest = entries
+    ? {
+        entries: entries.map(splitOptInConnections),
+        origin: opts.origin ?? "disk",
+        generationId: opts.generationId ?? "test-generation",
+      }
+    : null;
 }
 
 export function _resetCatalogClient(): void {
-  _catalogEntriesForTest = undefined;
+  _catalogSnapshotForTest = undefined;
   _memCache = null;
   _warmPromise = null;
+  _warmRefresh = null;
+  _resetCatalogReachabilityForTest();
 }
 
 /** Every wire id the entry publishes, opt-in included: an exact reverse lookup. */
@@ -171,20 +223,146 @@ export function externalIdFor(entry: SlimModelEntry, provider: string): string |
   return wireIds.find((wireId) => !isMovingPointer(wireId)) ?? null;
 }
 
-/** Whether `entry` maps `wireId` exactly on a route bound to `provider`, opt-in rows included. */
+/**
+ * Whether `entry` maps `wireId` exactly on a route bound to `provider`, opt-in rows
+ * included: as a connection's `externalModelId`, or as an id its effort map
+ * (`modelIdEffort`) lists for a level or for `off`. An effort-map id is a wire id
+ * the connection publishes in its own right, so it is sent as typed and never
+ * folded back into the base through an alias.
+ */
 function publishesWireIdFor(entry: SlimModelEntry, provider: string, wireId: string): boolean {
   return allConnections(entry).some(
     (connection) =>
       connection.routeStatus === "mapped" &&
-      connection.externalModelId === wireId &&
-      catalogRouteMatchesProvider(connection.route, provider)
+      catalogRouteMatchesProvider(connection.route, provider) &&
+      (connection.externalModelId === wireId || effortMapListsWireId(connection, wireId))
   );
 }
 
+/** Whether a connection's effort map lists `wireId` as a level's id or as `off`. */
+function effortMapListsWireId(connection: AggregatorEntry, wireId: string): boolean {
+  return publishedEffortWireId(connection, wireId) === wireId;
+}
+
+/**
+ * {@link publishesWireIdFor} for a name routing chooses a provider for: ordinary
+ * connections only (`aggregators`), and an effort-map id only when it does not
+ * opt content in. A content-use opt-in id is never kept as typed here, so the
+ * steps of {@link resolveExternalId} after the exact one choose the base.
+ */
+function publishesImplicitWireIdFor(
+  entry: SlimModelEntry,
+  provider: string,
+  wireId: string
+): boolean {
+  return (entry.aggregators ?? []).some(
+    (connection) =>
+      connection.routeStatus === "mapped" &&
+      catalogRouteMatchesProvider(connection.route, provider) &&
+      (connection.externalModelId === wireId || implicitEffortWireId(connection, wireId) === wireId)
+  );
+}
+
+/**
+ * The wire id for a model spec typed with its provider (`meta@<id>`, a
+ * `provider@model` routing entry): an id the provider publishes, opt-in rows
+ * included, is sent verbatim. A content-use opt-in id (`isOptInWireId`) is
+ * always sent verbatim: no later step rewrites it to another id, whichever
+ * provider's connection or effort map lists it.
+ */
 export function resolveExternalId(
   userInput: string,
   provider: string,
   cachePath?: string
+): string | null {
+  return resolveWireId(userInput, provider, cachePath, "explicit");
+}
+
+/**
+ * The wire id for a name whose provider routing chose (a provider-only routing
+ * entry, which names no model). A content-use opt-in id is never sent: an id
+ * this provider's own effort map lists resolves to that connection's base id,
+ * an id two entries list that way resolves to nothing, and another provider's
+ * effort map is never read.
+ */
+export function resolveImplicitExternalId(
+  userInput: string,
+  provider: string,
+  cachePath?: string
+): string | null {
+  return resolveWireId(userInput, provider, cachePath, "implicit");
+}
+
+/**
+ * `explicit`: the user typed the provider with the name. `implicit`: routing
+ * chose the provider, so the answer is never a content-use opt-in id.
+ */
+type WireIdResolution = "explicit" | "implicit";
+
+/** What the provider-bound effort-map step decided for an implicit name. */
+type EffortMapOwner = { kind: "none" } | { kind: "ambiguous" } | { kind: "one"; wireId: string };
+
+/**
+ * The base id of the entry whose mapped connection on `provider` lists `wireId`
+ * in its effort map. Only this provider's connections count; owners with two
+ * different base ids are ambiguous.
+ */
+function effortMapOwnerFor(
+  entries: SlimModelEntry[],
+  provider: string,
+  wireId: string
+): EffortMapOwner {
+  const baseIds = new Set<string>();
+  for (const entry of entries) {
+    const owns = allConnections(entry).some(
+      (connection) =>
+        connection.routeStatus === "mapped" &&
+        catalogRouteMatchesProvider(connection.route, provider) &&
+        effortMapListsWireId(connection, wireId)
+    );
+    if (!owns) continue;
+    const baseId = externalIdFor(entry, provider);
+    if (baseId) baseIds.add(baseId);
+  }
+  const [first, ...rest] = baseIds;
+  if (first === undefined) return { kind: "none" };
+  if (rest.length > 0) return { kind: "ambiguous" };
+  return { kind: "one", wireId: first };
+}
+
+/**
+ * The steps of {@link resolveWireId} that answer before any model-id, alias,
+ * reverse or suffix lookup; `undefined` leaves the name to those lookups.
+ *
+ * 1. An id this provider publishes, typed exactly, is its own answer. On the
+ *    explicit path opt-in rows count too: this is how
+ *    `meta@muse-spark-1.3-contributor` is sent verbatim.
+ * 2. Explicit: any other content-use opt-in id is sent as typed, so no lookup
+ *    rewrites it. Implicit: an id this provider's own effort map lists names
+ *    its entry, before a model id or alias of the same spelling can, and an id
+ *    two entries list that way has no answer.
+ */
+function answerBeforeLookup(
+  entries: SlimModelEntry[],
+  provider: string,
+  userInput: string,
+  resolution: WireIdResolution
+): string | null | undefined {
+  const publishesExactly =
+    resolution === "explicit" ? publishesWireIdFor : publishesImplicitWireIdFor;
+  if (entries.some((entry) => publishesExactly(entry, provider, userInput))) return userInput;
+
+  if (resolution === "explicit") return isOptInWireId(userInput) ? userInput : undefined;
+  const owner = effortMapOwnerFor(entries, provider, userInput);
+  if (owner.kind === "one") return owner.wireId;
+  return owner.kind === "ambiguous" ? null : undefined;
+}
+
+function resolveWireId(
+  userInput: string,
+  provider: string,
+  cachePath: string | undefined,
+  resolution: WireIdResolution
 ): string | null {
   const entries = cachePath ? readAllModelsCache(cachePath)?.entries : getCatalogEntries();
 
@@ -194,12 +372,11 @@ export function resolveExternalId(
   }
   if (!entries) return null;
 
-  // An id this provider publishes, typed exactly, is its own answer — opt-in
-  // rows included. This is how `meta@muse-spark-1.3-contributor` is sent
-  // verbatim: every step below CHOOSES a wire id, and a chosen one is never a
-  // content-use opt-in (`content-use.ts`).
-  if (entries.some((entry) => publishesWireIdFor(entry, provider, userInput))) return userInput;
+  const answered = answerBeforeLookup(entries, provider, userInput, resolution);
+  if (answered !== undefined) return answered;
 
+  // Every step below CHOOSES a wire id, and a chosen one is never a content-use
+  // opt-in (`content-use.ts`).
   const byModelId = entries.find((entry) => entry.modelId === userInput);
   if (byModelId) return externalIdFor(byModelId, provider);
 
@@ -264,16 +441,13 @@ export function logResolution(
   result: ModelResolutionResult,
   quiet = false
 ): void {
-  if (result.wasResolved && !quiet) {
-    process.stderr.write(
-      `[Model] Resolved "${userInput}" → "${result.resolvedId}" (${result.sourceLabel})\n`
-    );
-  }
+  if (!result.wasResolved) return;
+  const line = `[Model] Resolved "${userInput}" → "${result.resolvedId}" (${result.sourceLabel})`;
+  log(line);
+  if (!quiet) process.stderr.write(`${line}\n`);
 }
 
-export function catalogWarmDisabledFor(value: string | undefined): boolean {
-  return value === "1";
-}
+export { catalogWarmDisabledFor };
 
 function catalogWarmDisabled(): boolean {
   return catalogWarmDisabledFor(process.env.CLAUDISH_DISABLE_CATALOG_WARM);
@@ -315,11 +489,23 @@ interface PlansPageData {
   nextCursor?: string;
 }
 
-type FetchFailure =
+export type FetchFailure =
   | { ok: false; reason: "timeout" | "network" | "http_error" }
   | { ok: false; reason: "incompatible"; serverContractVersion: number | null };
 
-async function fetchEnvelope<T>(
+function isTimeoutError(error: unknown): boolean {
+  const name = (error as { name?: string } | null)?.name;
+  return name === "TimeoutError" || name === "AbortError";
+}
+
+/** A network error's own code, else its message. Bun's codes read as `ConnectionRefused`. */
+function errorText(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (typeof code === "string" && code.length > 0) return code;
+  return error instanceof Error ? error.message : String(error);
+}
+
+export async function fetchEnvelope<T>(
   url: string,
   timeoutMs: number
 ): Promise<{ ok: true; envelope: CatalogV3Envelope<T> } | FetchFailure> {
@@ -330,12 +516,17 @@ async function fetchEnvelope<T>(
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {
-    const name = (error as { name?: string } | null)?.name;
-    return {
-      ok: false,
-      reason: name === "TimeoutError" || name === "AbortError" ? "timeout" : "network",
-    };
+    const timedOut = isTimeoutError(error);
+    noteCatalogContact(
+      "transport",
+      timedOut ? `no answer within ${timeoutMs} ms` : errorText(error)
+    );
+    return { ok: false, reason: timedOut ? "timeout" : "network" };
   }
+  noteCatalogContact(
+    response.ok ? "ok" : "http-status",
+    response.ok ? undefined : `HTTP ${response.status}`
+  );
 
   let body: unknown;
   try {
@@ -363,6 +554,94 @@ async function fetchEnvelope<T>(
   return { ok: true, envelope };
 }
 
+export type ModelPagesResult =
+  | {
+      ok: true;
+      entries: SlimModelEntry[];
+      generationId: string;
+      generatedAt: string;
+      pages: number;
+    }
+  | Extract<FetchFailure, { reason: "incompatible" }>
+  | {
+      ok: false;
+      reason: "timeout" | "network" | "http_error" | "empty" | "generation_mismatch" | "incomplete";
+    };
+
+/**
+ * Every slim model page of one generation. Pass `pinnedGenerationId` to require
+ * that generation; otherwise the first page's generation pins the rest. The
+ * total must hold across pages and match the row count, with no repeated model
+ * id or cursor.
+ */
+export async function fetchAllModelPages(
+  base: string,
+  pageLimit: number,
+  timeoutMs: number,
+  pinnedGenerationId?: string
+): Promise<ModelPagesResult> {
+  const entries: SlimModelEntry[] = [];
+  let generationId = pinnedGenerationId;
+  let generatedAt: string | undefined;
+  let cursor: string | undefined;
+  let pages = 0;
+  const seenCursors = new Set<string>();
+  let expectedTotal: number | undefined;
+
+  for (;;) {
+    const result = await fetchEnvelope<ModelsPageData>(
+      buildCatalogPageUrl(base, cursor, pageLimit, generationId),
+      timeoutMs
+    );
+    if (!result.ok) {
+      if (result.reason === "incompatible") return result;
+      return { ok: false, reason: pages === 0 ? result.reason : "incomplete" };
+    }
+
+    const { envelope } = result;
+    if (generationId !== undefined && envelope.generationId !== generationId) {
+      return { ok: false, reason: "generation_mismatch" };
+    }
+    generationId = envelope.generationId;
+    generatedAt ??= envelope.generatedAt;
+    if (
+      envelope.data.mode !== "slim" ||
+      !Array.isArray(envelope.data.models) ||
+      !envelope.data.models.every(isSlimModelEntry)
+    ) {
+      return { ok: false, reason: pages === 0 ? "empty" : "incomplete" };
+    }
+    if (!Number.isSafeInteger(envelope.data.total) || envelope.data.total < 0) {
+      return { ok: false, reason: "incomplete" };
+    }
+    if (expectedTotal === undefined) expectedTotal = envelope.data.total;
+    else if (envelope.data.total !== expectedTotal) {
+      return { ok: false, reason: "incomplete" };
+    }
+
+    entries.push(...envelope.data.models);
+    pages++;
+    const nextCursor = envelope.data.nextCursor;
+    if (!nextCursor) break;
+    if (seenCursors.has(nextCursor) || pages >= MAX_CATALOG_PAGES) {
+      return { ok: false, reason: "incomplete" };
+    }
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+
+  if (!generationId || !generatedAt || entries.length === 0) {
+    return { ok: false, reason: "empty" };
+  }
+  if (
+    entries.length !== expectedTotal ||
+    new Set(entries.map((entry) => entry.modelId)).size !== entries.length
+  ) {
+    return { ok: false, reason: "incomplete" };
+  }
+  return { ok: true, entries, generationId, generatedAt, pages };
+}
+
 export interface RefreshCatalogOptions {
   cachePath?: string;
 }
@@ -372,81 +651,52 @@ export async function refreshCatalog(
   options: RefreshCatalogOptions = {}
 ): Promise<RefreshOutcome> {
   if (catalogWarmDisabled()) return { kind: "fetch_failed", reason: "disabled" };
-  // A generation can activate between the model pages and the registry read.
-  // Never mix two: start over once, then report the mismatch.
-  const first = await refreshCatalogOnce(timeoutMs, options);
-  if (first.kind === "fetch_failed" && first.reason === "generation_mismatch") {
-    return refreshCatalogOnce(timeoutMs, options);
+  let outcome: RefreshOutcome;
+  try {
+    // A generation can activate between the model pages and the registry read.
+    // Never mix two: start over once, then report the mismatch.
+    outcome = await refreshCatalogOnce(timeoutMs, options);
+    if (outcome.kind === "fetch_failed" && outcome.reason === "generation_mismatch") {
+      outcome = await refreshCatalogOnce(timeoutMs, options);
+    }
+  } catch (err) {
+    noteRefreshSettled("failed", errorText(err));
+    throw err;
   }
-  return first;
+  noteRefreshSettled(
+    outcome.kind === "refreshed" ? "refreshed" : "failed",
+    describeRefreshOutcome(outcome)
+  );
+  return outcome;
+}
+
+/** Why a refresh failed, for the reachability record and the debug log. */
+function describeRefreshOutcome(outcome: RefreshOutcome): string | undefined {
+  if (outcome.kind === "refreshed") return undefined;
+  return outcome.kind === "fetch_failed"
+    ? outcome.reason
+    : `incompatible contract ${outcome.serverContractVersion ?? "unknown"}`;
 }
 
 async function refreshCatalogOnce(
   timeoutMs: number,
   options: RefreshCatalogOptions
 ): Promise<RefreshOutcome> {
-  const entries: SlimModelEntry[] = [];
-  let generationId: string | undefined;
-  let generatedAt: string | undefined;
-  let cursor: string | undefined;
-  let pages = 0;
-  const seenCursors = new Set<string>();
-  let expectedTotal: number | undefined;
+  // Resolved once for the whole refresh, for the same reason `generationId` is
+  // pinned across pages: every page, and the route registry fetched after them,
+  // has to describe one catalog. Reading the setting again lets a change
+  // mid-refresh assemble a single cache out of two services, and the result is
+  // indistinguishable from one service that served all of it.
+  const base = catalogUrl();
 
-  for (;;) {
-    const result = await fetchEnvelope<ModelsPageData>(
-      buildCatalogPageUrl(catalogUrl(), cursor, CATALOG_PAGE_LIMIT, generationId),
-      timeoutMs
-    );
-    if (!result.ok) {
-      if (result.reason === "incompatible") {
-        return { kind: "incompatible", serverContractVersion: result.serverContractVersion };
-      }
-      return { kind: "fetch_failed", reason: pages === 0 ? result.reason : "incomplete" };
+  const modelPages = await fetchAllModelPages(base, CATALOG_PAGE_LIMIT, timeoutMs);
+  if (!modelPages.ok) {
+    if (modelPages.reason === "incompatible") {
+      return { kind: "incompatible", serverContractVersion: modelPages.serverContractVersion };
     }
-
-    const { envelope } = result;
-    if (generationId === undefined) {
-      generationId = envelope.generationId;
-      generatedAt = envelope.generatedAt;
-    } else if (envelope.generationId !== generationId) {
-      return { kind: "fetch_failed", reason: "generation_mismatch" };
-    }
-    if (
-      envelope.data.mode !== "slim" ||
-      !Array.isArray(envelope.data.models) ||
-      !envelope.data.models.every(isSlimModelEntry)
-    ) {
-      return { kind: "fetch_failed", reason: pages === 0 ? "empty" : "incomplete" };
-    }
-    if (!Number.isSafeInteger(envelope.data.total) || envelope.data.total < 0) {
-      return { kind: "fetch_failed", reason: "incomplete" };
-    }
-    if (expectedTotal === undefined) expectedTotal = envelope.data.total;
-    else if (envelope.data.total !== expectedTotal) {
-      return { kind: "fetch_failed", reason: "incomplete" };
-    }
-
-    entries.push(...envelope.data.models);
-    pages++;
-    const nextCursor = envelope.data.nextCursor;
-    if (!nextCursor) break;
-    if (seenCursors.has(nextCursor) || pages >= MAX_CATALOG_PAGES) {
-      return { kind: "fetch_failed", reason: "incomplete" };
-    }
-    seenCursors.add(nextCursor);
-    cursor = nextCursor;
+    return { kind: "fetch_failed", reason: modelPages.reason };
   }
-
-  if (!generationId || !generatedAt || entries.length === 0) {
-    return { kind: "fetch_failed", reason: "empty" };
-  }
-  if (
-    entries.length !== expectedTotal ||
-    new Set(entries.map((entry) => entry.modelId)).size !== entries.length
-  ) {
-    return { kind: "fetch_failed", reason: "incomplete" };
-  }
+  const { entries, generationId, generatedAt, pages } = modelPages;
 
   const planResult = await fetchSubscriptionPlans(timeoutMs, generationId);
   if (!planResult.ok) {
@@ -456,7 +706,7 @@ async function refreshCatalogOnce(
     return { kind: "fetch_failed", reason: planResult.reason };
   }
 
-  const registryResult = await fetchRouteRegistry(timeoutMs, generationId);
+  const registryResult = await fetchRouteRegistry(timeoutMs, generationId, base);
   if (!registryResult.ok) {
     if (registryResult.reason === "incompatible") {
       return { kind: "incompatible", serverContractVersion: registryResult.serverContractVersion };
@@ -464,13 +714,16 @@ async function refreshCatalogOnce(
     return { kind: "fetch_failed", reason: registryResult.reason };
   }
   const routeRegistry: CachedRouteRegistry = { generationId, registry: registryResult.registry };
-  if (!wiresMatchRegistry(entries, routeRegistry, generationId)) {
+  const reconciled = reconcileWires(entries, routeRegistry, generationId);
+  if (!reconciled) {
     return { kind: "fetch_failed", reason: "incomplete" };
   }
 
-  // The disk keeps the RAW rows (validated above, and what older builds read);
-  // memory gets them split, exactly as `readAllModelsCache` hands them out.
-  const normalised = entries.map(splitOptInConnections);
+  // The disk keeps the RAW rows, reconciled, so an older build that rejects a
+  // cache with one unusable wire still reads it; memory gets them split,
+  // exactly as `readAllModelsCache` hands them out.
+  const rawEntries = reconciled.entries;
+  const normalised = rawEntries.map(splitOptInConnections);
   const models = normalised.flatMap((entry) => {
     const id = externalIdFor(entry, "openrouter");
     return id ? [{ id }] : [];
@@ -478,12 +731,36 @@ async function refreshCatalogOnce(
   const cache: DiskCacheV3 = {
     version: 3,
     lastUpdated: generatedAt,
-    entries,
+    entries: rawEntries,
     models,
     plans: planResult.plans,
     catalogGenerationId: generationId,
     routeRegistry,
   };
+
+  // Another process may have published a newer generation while this refresh
+  // was paging through an older one. Generation ids are opaque, so publish
+  // times decide: a different disk generation published later is kept, models
+  // file and routes sidecar both, and becomes the in-process copy. The same id
+  // is the same generation and is written as usual.
+  const onDisk = readDiskCatalog(options.cachePath);
+  if (
+    onDisk &&
+    onDisk.catalogGenerationId !== generationId &&
+    isPublishedLater(onDisk.lastUpdated, generatedAt)
+  ) {
+    log(
+      `[catalog] refresh skipped: disk holds newer generation ${onDisk.catalogGenerationId}, downloaded ${generationId}`
+    );
+    _clearChatCapabilityIndex();
+    _memCache = { entries: onDisk.entries, generationId: onDisk.catalogGenerationId };
+    _warmPromise = Promise.resolve();
+    return {
+      kind: "refreshed",
+      modelCount: onDisk.entries.length,
+      catalogGenerationId: onDisk.catalogGenerationId,
+    };
+  }
 
   writeAllModelsCache(cache, options.cachePath);
   // The chat-capability projection is memoized for 60s and keyed by cache path,
@@ -493,7 +770,7 @@ async function refreshCatalogOnce(
   // withholds models the refresh just described. Its doc comment already said
   // "after a catalog refresh" — nothing had ever called it.
   _clearChatCapabilityIndex();
-  _memCache = normalised;
+  _memCache = { entries: normalised, generationId };
   _warmPromise = Promise.resolve();
   return {
     kind: "refreshed",
@@ -503,9 +780,17 @@ async function refreshCatalogOnce(
   };
 }
 
-async function fetchSubscriptionPlans(
+/** True when `candidate` is a valid timestamp strictly later than `reference`. */
+function isPublishedLater(candidate: string, reference: string): boolean {
+  const candidateMs = Date.parse(candidate);
+  const referenceMs = Date.parse(reference);
+  return Number.isFinite(candidateMs) && Number.isFinite(referenceMs) && candidateMs > referenceMs;
+}
+
+export async function fetchSubscriptionPlans(
   timeoutMs: number,
-  generationId: string
+  generationId: string,
+  url: string = plansUrl()
 ): Promise<
   | { ok: true; plans: CachedSubscriptionPlan[] }
   | FetchFailure
@@ -519,7 +804,7 @@ async function fetchSubscriptionPlans(
 
   for (;;) {
     const result = await fetchEnvelope<PlansPageData>(
-      buildCatalogPageUrl(plansUrl(), cursor, 100, generationId),
+      buildCatalogPageUrl(url, cursor, 100, generationId),
       timeoutMs
     );
     if (!result.ok) return result;
@@ -560,16 +845,17 @@ async function fetchSubscriptionPlans(
   return { ok: true, plans };
 }
 
-async function fetchRouteRegistry(
+export async function fetchRouteRegistry(
   timeoutMs: number,
-  generationId: string
+  generationId: string,
+  modelsUrl: string
 ): Promise<
   | { ok: true; registry: RouteRegistry }
   | FetchFailure
   | { ok: false; reason: "empty" | "generation_mismatch" }
 > {
   const result = await fetchEnvelope<{ mode?: string; registry?: unknown }>(
-    buildRoutesUrl(catalogUrl(), generationId),
+    buildRoutesUrl(modelsUrl, generationId),
     timeoutMs
   );
   if (!result.ok) return result;
@@ -585,13 +871,13 @@ async function fetchRouteRegistry(
 
 function startCatalogWarm(): Promise<void> {
   if (_warmPromise) return _warmPromise;
-  const promise = refreshCatalog(8000).then(
+  const refresh = refreshCatalog(8000);
+  _warmRefresh = refresh;
+  const promise = refresh.then(
     (result) => {
       if (result.kind === "refreshed") return;
       // Without this line the reason is lost: callers only see "no snapshot".
-      log(
-        `[catalog] refresh failed: ${result.kind === "fetch_failed" ? result.reason : `incompatible contract ${result.serverContractVersion ?? "unknown"}`}`
-      );
+      log(`[catalog] refresh failed: ${describeRefreshOutcome(result)}`);
       if (_warmPromise === promise) _warmPromise = null;
     },
     (err: unknown) => {
@@ -609,8 +895,41 @@ export async function warmCatalog(): Promise<void> {
   await startCatalogWarm();
 }
 
+/**
+ * Start the refresh if none is running and wait for its first answer, not for the
+ * catalog. Bounded by that request's own timeout: every path of a refresh writes a
+ * state, so this always resolves.
+ */
+export function settleCatalogVerdict(): Promise<Reachability> {
+  void startCatalogWarm();
+  return awaitCatalogVerdict();
+}
+
+/**
+ * Wait for the running refresh to end, up to its own request timeouts, and report
+ * where that left the backend. Starts nothing once a refresh has already ended.
+ */
+export async function settleCatalogRefresh(): Promise<Reachability> {
+  if (catalogReachability().state === "contacted") await startCatalogWarm();
+  return catalogReachability();
+}
+
+/**
+ * A forced refresh that reuses the warm of this process when there is one, running
+ * or finished, so a launch that already started it does not run a second beside it.
+ */
+export async function refreshCatalogJoined(timeoutMs: number): Promise<RefreshOutcome> {
+  return _warmRefresh ?? refreshCatalog(timeoutMs);
+}
+
 export async function ensureCatalogReady(timeoutMs = 5000): Promise<void> {
-  if (isCatalogWarm() || (readAllModelsCache()?.entries.length ?? 0) > 0) return;
+  if (isCatalogWarm() || (readDiskCatalog()?.entries.length ?? 0) > 0) return;
+  // The bundled list already answers, so nothing is gained by waiting here: the
+  // refresh runs behind it and the disk catalog takes over when one lands.
+  if (bundledListEnabled() && catalogReachability().state === "unreachable") {
+    void startCatalogWarm();
+    return;
+  }
   await waitForCatalogWarm(timeoutMs);
 }
 
@@ -620,16 +939,27 @@ export async function ensureCatalogReady(timeoutMs = 5000): Promise<void> {
  * built from it. Such a cache is refreshed rather than accepted.
  */
 export async function ensureRouteRegistryReady(timeoutMs = 5000): Promise<void> {
-  const cache = readAllModelsCache();
+  const cache = readDiskCatalog();
   if (cache?.routeRegistry) return;
+  // As in ensureCatalogReady: with no catalog file and the backend settled as
+  // unreachable, the bundled list answers and waiting gains nothing. Whether the
+  // bundled list answers is decided by the reader, not here.
+  if (!cache && bundledListEnabled() && catalogReachability().state === "unreachable") {
+    void startCatalogWarm();
+    return;
+  }
   // Models cached, registry missing or of another generation (an older claudish
   // rewrote the models): fetch only the routes of THIS generation — one small
   // request instead of the whole refresh.
   if (cache && !catalogWarmDisabled()) {
-    const result = await fetchRouteRegistry(timeoutMs, cache.catalogGenerationId);
+    const result = await fetchRouteRegistry(timeoutMs, cache.catalogGenerationId, catalogUrl());
     if (result.ok) {
       const routeRegistry = { generationId: cache.catalogGenerationId, registry: result.registry };
-      if (wiresMatchRegistry(cache.entries, routeRegistry, cache.catalogGenerationId)) {
+      if (reconcileWires(cache.entries, routeRegistry, cache.catalogGenerationId)) {
+        // A refresh may have written another generation while the routes were
+        // fetched; its models file and routes sidecar are newer, so keep them.
+        const onDisk = readDiskCatalog();
+        if (onDisk && onDisk.catalogGenerationId !== cache.catalogGenerationId) return;
         writeRouteRegistry(routeRegistry);
         return;
       }

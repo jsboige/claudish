@@ -3,7 +3,7 @@
  * D7), plus the one function that turns a phase into a contract `SlotState`.
  *
  * Phases make "booting vs. prompt in flight" and "idle vs. blocked on a question" legal-
- * transition distinctions instead of flags, while the wire keeps the frozen nine states.
+ * transition distinctions instead of flags, while the wire keeps its closed state set.
  * Illegal transitions are refused and recorded by the caller — `nextPhase` returns null
  * and never throws — and terminals absorb: a late pane `exit` can never overturn a
  * CANCELLED or TIMEOUT already recorded.
@@ -13,6 +13,7 @@ import type { SlotState } from "./contract.js";
 
 export type Phase =
   | "BOOTING" // pane spawned, Claude Code not yet at an empty input box
+  | "DIALOG" // boot held on a dialog only the caller may answer
   | "ADMITTING" // a prompt is being delivered / awaiting its acceptance witness
   | "RUNNING" // accepted turn in progress (incl. Stop hooks and background agents)
   | "SETTLING" // a settled turn held while the session's hooks run (§7.3); wire RUNNING
@@ -23,7 +24,8 @@ export type Phase =
   | "FAILED"
   | "CANCELLED"
   | "TIMEOUT"
-  | "EMPTY";
+  | "EMPTY"
+  | "SHAPE_MISMATCH";
 
 export type PhaseEvent =
   | "boot_ready_idle"
@@ -31,6 +33,8 @@ export type PhaseEvent =
   | "boot_dialog"
   | "boot_blocked"
   | "boot_deadline"
+  | "boot_dialog_wait" // a boot dialog outside the safe list: wait for the caller's answer
+  | "dialog_answered" // the boot dialog closed (the caller's answer, or someone else's)
   | "admit" // pump starts delivering a queued prompt (IDLE only)
   | "prompt_accepted" // witness found after the turn's offset
   | "admit_deadline" // first prompt never accepted → FAILED prompt_not_accepted
@@ -46,6 +50,7 @@ export type PhaseEvent =
   | "rewake" // interactive IDLE: a background notification woke the model (D23)
   | "verdict_completed"
   | "verdict_empty"
+  | "verdict_shape_mismatch"
   | "verdict_failed"
   | "exit_clean" // interactive child exited 0 while IDLE after a requested /exit or ≥ 1 settled turn
   | "pane_exit"
@@ -55,6 +60,7 @@ export type PhaseEvent =
 
 export const PHASES: readonly Phase[] = [
   "BOOTING",
+  "DIALOG",
   "ADMITTING",
   "RUNNING",
   "SETTLING",
@@ -66,6 +72,7 @@ export const PHASES: readonly Phase[] = [
   "CANCELLED",
   "TIMEOUT",
   "EMPTY",
+  "SHAPE_MISMATCH",
 ];
 
 export const TERMINAL_PHASES: readonly Phase[] = [
@@ -74,6 +81,7 @@ export const TERMINAL_PHASES: readonly Phase[] = [
   "CANCELLED",
   "TIMEOUT",
   "EMPTY",
+  "SHAPE_MISMATCH",
 ];
 
 const ANY_LIVE = {
@@ -90,8 +98,10 @@ export const TRANSITIONS = {
     boot_dialog: "FAILED",
     boot_blocked: "FAILED",
     boot_deadline: "FAILED",
+    boot_dialog_wait: "DIALOG",
     ...ANY_LIVE,
   },
+  DIALOG: { dialog_answered: "BOOTING", ...ANY_LIVE },
   ADMITTING: {
     prompt_accepted: "RUNNING",
     admit_deadline: "FAILED",
@@ -106,6 +116,7 @@ export const TRANSITIONS = {
     settle_hold: "SETTLING",
     verdict_completed: "COMPLETED",
     verdict_empty: "EMPTY",
+    verdict_shape_mismatch: "SHAPE_MISMATCH",
     verdict_failed: "FAILED",
     ...ANY_LIVE,
   },
@@ -115,6 +126,7 @@ export const TRANSITIONS = {
     turn_continue: "IDLE",
     verdict_completed: "COMPLETED",
     verdict_empty: "EMPTY",
+    verdict_shape_mismatch: "SHAPE_MISMATCH",
     verdict_failed: "FAILED",
     ...ANY_LIVE,
   },
@@ -126,6 +138,7 @@ export const TRANSITIONS = {
   CANCELLED: {},
   TIMEOUT: {},
   EMPTY: {},
+  SHAPE_MISMATCH: {},
 } as const satisfies Record<Phase, Partial<Record<PhaseEvent, Phase>>>;
 
 /** The phase `ev` leads to from `from`, or null when the table has no such edge. */
@@ -148,6 +161,8 @@ export function wireState(p: Phase, initialDelivery: boolean): SlotState {
   switch (p) {
     case "BOOTING":
       return "STARTING";
+    case "DIALOG":
+      return "AWAITING_DIALOG";
     case "ADMITTING":
       return initialDelivery ? "STARTING" : "RUNNING";
     case "RUNNING":
@@ -165,6 +180,7 @@ export function wireState(p: Phase, initialDelivery: boolean): SlotState {
     case "CANCELLED":
     case "TIMEOUT":
     case "EMPTY":
+    case "SHAPE_MISMATCH":
       return p;
     default:
       return assertNever(p);

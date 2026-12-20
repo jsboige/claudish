@@ -18,6 +18,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   MAGMUX_AVAILABLE,
+  MCP_START_HOOK_MS,
   McpServer,
   NO_MAGMUX_MESSAGE,
   findField,
@@ -36,6 +37,7 @@ import {
   teamRecordDirs,
   waitFor,
 } from "./test-helpers/contract-records.js";
+import { finishStrictMcpTest } from "./test-helpers/strict-mcp.js";
 
 const T_TEST = 30_000;
 const MODELS = ["contract-fake-a", "contract-fake-b"];
@@ -53,13 +55,14 @@ beforeEach(async () => {
     env: serverEnv(layout),
     cwd: layout.cwd,
   });
-}, 30_000);
+}, MCP_START_HOOK_MS);
 afterEach(async () => {
-  await server.close();
-  const report = await paneOrphans(layout);
-  layout.cleanup();
-  expect(report).toEqual({ processes: [], files: [] });
-}, 30_000);
+  await finishStrictMcpTest({
+    close: async () => server?.close(),
+    orphans: () => paneOrphans(layout),
+    cleanup: () => layout.cleanup(),
+  });
+});
 
 async function run(input: string): Promise<string> {
   const r = await teamCall(server, "run", { path: teamDir, models: MODELS, input });

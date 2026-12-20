@@ -10,14 +10,14 @@
  * rejected `""`, which is a valid value (no fallback provider), and listed
  * `anthropic`, which is not a claudish provider.
  *
- * NOTE: This module is intentionally NOT imported by `profile-config.ts`.
- * Validation happens at the consumption site (Phase 3 will add a
- * `loadCustomEndpoints()` helper that calls Zod and warns on invalid entries).
- * Keeping `profile-config.ts` Zod-free matters because `loadConfig` is called
- * from many lightweight code paths.
+ * Endpoint validation happens at the consumption site. The accounts config
+ * transaction also imports this module: every global save must validate and
+ * preserve the disk-owned accounts block under the shared config lock.
  */
 
 import { z } from "zod";
+import { ACCOUNT_LABEL_PATTERN, ACCOUNT_LABEL_RULE } from "./auth/accounts/account-label.js";
+import { CODEX_WINDOW_SLOTS } from "./auth/quota/codex-window-slots.js";
 
 /**
  * How a custom endpoint authenticates.
@@ -288,7 +288,167 @@ export const PredefinedEndpointsConfigSchema = z.object({
   enable: z.array(z.string()).optional(),
 });
 
+/**
+ * `harnessGateway`: a local HTTP gateway placed between Claude Code and claudish's
+ * proxy. `url` becomes the child's `ANTHROPIC_BASE_URL`, and the proxy URL travels
+ * to the gateway in an `X-Target-URL` header. The loopback rule is checked at the
+ * consumption site (`harness-gateway.ts`), which names the key in its refusal.
+ */
+export const HarnessGatewayConfigSchema = z.object({
+  url: z.string(),
+});
+
+export type HarnessGatewayConfig = z.infer<typeof HarnessGatewayConfigSchema>;
+
 export type CustomEndpointWire = z.infer<typeof CustomEndpointWireSchema>;
+
+/**
+ * The subscription account lists, one per provider, as they appear in `config.json`.
+ *
+ * ```jsonc
+ * "subscriptionAccounts": {
+ *   "openai-codex": {
+ *     "generation": 3,
+ *     "switchAt": 0.9,
+ *     "switchAtByWindow": { "primary": 0.8 },
+ *     "accounts": [
+ *       { "id": "a1b2c3d4e5f6", "label": "work", "store": "keychain",
+ *         "addedAt": "2026-09-01T10:00:00Z",
+ *         "identity": { "chatgptAccountId": "…", "plan": "pro" } }
+ *     ]
+ *   }
+ * }
+ * ```
+ *
+ * NO SECRETS, and no `owner` — the named refresher lives in `state.json` alone.
+ *
+ * **`switchAtByWindow` is keyed on the STABLE SLOT ID**, not on the formatted
+ * duration. `scrapeCodexHeaders` replaces a slot's id with
+ * `formatWindowMinutes(minutes)` whenever `window-minutes` is present, so
+ * production Codex windows render as `"5h"`/`"7d"` — values that change with the
+ * user's plan. A threshold keyed on those silently never matches.
+ *
+ * Codex keys are therefore the closed set `"primary"`/`"secondary"`, and a
+ * mistyped one is REJECTED rather than ignored. Anthropic's keys are its window
+ * names, which are DISCOVERED from the response headers and deliberately not
+ * pinned here: the vendor may change its window set, and a closed list would
+ * turn that into "this account reports no usage".
+ *
+ * `id` is generated and opaque because it is interpolated into two PATHS
+ * (`locks/<provider>/<id>.lock`, `tokens/<provider>/<id>.json`); the pattern is
+ * what keeps an account-list edit from becoming a path traversal.
+ */
+/**
+ * Every field of `AccountIdentity` (`auth/accounts/types.ts`): `z.object` drops
+ * a key it does not list, so a field missing here is saved to the file and then
+ * gone from every row read back (`identity-schema.test.ts` pins the set).
+ */
+export const AccountIdentitySchema = z.object({
+  accountUuid: z.string().optional(),
+  organizationUuid: z.string().optional(),
+  orgName: z.string().optional(),
+  chatgptAccountId: z.string().optional(),
+  email: z.string().optional(),
+  plan: z.string().optional(),
+  rateLimitTier: z.string().optional(),
+  planName: z.string().optional(),
+});
+
+export const AccountStoreKindSchema = z.enum(["keychain", "file", "legacy-codex-file"]);
+
+export const SubscriptionAccountSchema = z.object({
+  id: z.string().regex(/^[a-z0-9]{12}$/, "account ids are generated, 12 lowercase alphanumerics"),
+  label: z.string().regex(ACCOUNT_LABEL_PATTERN, ACCOUNT_LABEL_RULE),
+  identity: AccountIdentitySchema.optional(),
+  store: AccountStoreKindSchema,
+  enabled: z.boolean().optional(),
+  addedAt: z.string(),
+  /**
+   * Claude accounts only: how full this account may get before selection and
+   * the automatic follow move off it, per window slot (`5h`, `7d`), each a
+   * fraction in (0, 1]. It replaces `switchAt` / `switchAtByWindow` for that
+   * account and window. Listed here because `z.object` drops an unlisted key,
+   * so the field would be saved and then gone from every row read back.
+   */
+  maxUsageByWindow: z.record(z.string(), z.number().gt(0).max(1)).optional(),
+});
+
+/** Codex slot names. Positions, not durations — see the block comment above. */
+export const CodexWindowSlotSchema = z.enum(CODEX_WINDOW_SLOTS.map((slot) => slot.fallbackId));
+
+/**
+ * The retired pool-level `preferred` account, moved once: it becomes the head of
+ * a pinned priority order (an existing pin wins), and the field is removed. The
+ * schema applies it on every read; the first account-list write
+ * (`mutateAccountsConfig`) saves it, so the field leaves the file then.
+ */
+export function migratePreferred(entry: unknown): unknown {
+  if (entry === null || typeof entry !== "object" || !("preferred" in entry)) return entry;
+  const { preferred, ...rest } = entry as Record<string, unknown>;
+  if (rest.priority === undefined && typeof preferred === "string") rest.priority = [preferred];
+  return rest;
+}
+
+const SubscriptionAccountsEntryObject = z.object({
+  enabled: z.boolean().optional(),
+  switchAt: z.number().min(0).max(1).optional(),
+  switchAtByWindow: z.record(z.string(), z.number().min(0).max(1)).optional(),
+  noticeAcceptedAt: z.string().optional(),
+  legacyCodexSuppressed: z.boolean().optional(),
+  /**
+   * The allowance model's selection strategy, exactly `DEPLOYABLE`
+   * (`allowance/strategies/strategy.ts`). Declared here because the entry is a
+   * non-strict object: an undeclared key is stripped on parse and lost on the
+   * first `add`/`remove` write. Absent means `sticky`.
+   */
+  strategy: z.enum(["sticky", "ebr", "lookahead"]).optional(),
+  /**
+   * Claude accounts only: whether claudish switches Claude Code's login by
+   * itself when the account it holds is exhausted. Absent means `on`.
+   */
+  follow: z.enum(["on", "off"]).optional(),
+  /**
+   * The pinned priority order, generated account ids best first: the order
+   * the switching rule fills accounts in (`priority.ts`). Ids rather than
+   * labels, so a rename keeps it; one that names no row is ignored.
+   */
+  priority: z
+    .array(
+      z.string().regex(/^[a-z0-9]{12}$/, "account ids are generated, 12 lowercase alphanumerics")
+    )
+    .max(256)
+    .optional(),
+  generation: z.number().int().min(0),
+  accounts: z.array(SubscriptionAccountSchema),
+});
+
+export const SubscriptionAccountsEntrySchema = z.preprocess(
+  migratePreferred,
+  SubscriptionAccountsEntryObject
+);
+
+export const SubscriptionAccountsSchema = z
+  .object({
+    "native-anthropic": SubscriptionAccountsEntrySchema.optional(),
+    "openai-codex": SubscriptionAccountsEntrySchema.optional(),
+  })
+  .superRefine((block, ctx) => {
+    for (const key of Object.keys(block["openai-codex"]?.switchAtByWindow ?? {})) {
+      if (CodexWindowSlotSchema.safeParse(key).success) continue;
+      ctx.addIssue({
+        code: "custom",
+        path: ["openai-codex", "switchAtByWindow", key],
+        message:
+          `"${key}" is not a Codex window slot. Use "primary" or "secondary" — the ` +
+          'formatted durations ("5h", "7d") are display ids that change with the plan, ' +
+          "so a threshold keyed on one silently never matches.",
+      });
+    }
+  });
+
+export type SubscriptionAccountEntryConfig = z.infer<typeof SubscriptionAccountsEntrySchema>;
+export type SubscriptionAccountsBlock = z.infer<typeof SubscriptionAccountsSchema>;
+
 export type CustomEndpointSimple = z.infer<typeof CustomEndpointSimpleSchema>;
 export type CustomEndpointComplex = z.infer<typeof CustomEndpointComplexSchema>;
 export type CustomEndpoint = z.infer<typeof CustomEndpointSchema>;

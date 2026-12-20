@@ -41,7 +41,7 @@ function oneLine(text: string, max = 200): string {
  * promo and the vendor's own default flag to do it.
  *
  * **Honest limit on the classification.** `getServedDevinModels` catches its own
- * rpc errors and returns `modelsCatalogCache ?? []` (devin-models.ts), and
+ * rpc errors and returns the same key's last list or `[]` (devin-models.ts), and
  * `postUnary` answers `null` rather than throwing, so a failed rpc still arrives
  * here as an empty list and is reported as `empty-models-catalog`. What this DOES
  * distinguish is the two states that are knowable without touching that module:
@@ -183,9 +183,15 @@ async function fetchAntigravityModelsCatalog(): Promise<FetcherResult> {
     const otherSelectable = servedIds.filter(
       (id) => !position.has(id) && !declaredExcluded.has(id) && !isUndeclaredEditorInternal(id)
     );
+    // The served ids the backend excludes travel beside the list, never in it:
+    // nothing offers or picks them, but the exact-id resolution has to see that
+    // the account lists them, or a requested excluded id with a family default
+    // reads as served through its sibling once the in-process id list is gone.
+    const excludedServed = servedIds.filter((id) => declaredExcluded.has(id));
     return {
       kind: "models",
       endpoint,
+      ...(excludedServed.length > 0 ? { excludedIds: excludedServed } : {}),
       models: [...agentSelectable, ...otherSelectable].map((id) => {
         const m = meta[id];
         // contextWindow is left UNSET when the backend reported none

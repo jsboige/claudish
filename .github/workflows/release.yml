@@ -10,16 +10,20 @@ permissions:
   id-token: write  # Required for npm OIDC trusted publishing
 
 jobs:
+  # Every binary is built on Linux: Bun cross-compiles the darwin targets, and test.yml's
+  # darwin-binaries job builds them the same way on every PR. A Linux-built darwin binary is
+  # already ad-hoc signed by Bun (`codesign -dv`: flags=0x20002(adhoc,linker-signed)),
+  # `codesign -v` passes on an arm64 Mac, and both darwin binaries run there.
   build:
     strategy:
       matrix:
         include:
-          - os: macos-latest
+          - os: ubuntu-latest
             target: bun-darwin-arm64
             artifact: claudish-darwin-arm64
             goos: darwin
             goarch: arm64
-          - os: macos-15-intel
+          - os: ubuntu-latest
             target: bun-darwin-x64
             artifact: claudish-darwin-x64
             goos: darwin
@@ -53,8 +57,10 @@ jobs:
           # PINNED, never "latest": MCP team slots and create_session run in magmux panes
           # and need magmux >= MIN_MAGMUX_VERSION (packages/cli/src/pane/pane-launch.ts),
           # and a new magmux release must not change what an existing claudish tag ships.
-          # The tag and checksums live in .github/magmux.env, which test.yml installs
-          # from too: what ships is what the pane suites ran against.
+          # The tag and checksums live in .github/magmux.env, which `bun run test:macos`
+          # installs from too: the release ships the magmux tag whose Darwin asset for this
+          # Mac's architecture the pane suites ran against before the tag. The other
+          # platform assets of that tag are pinned by checksum, not tested here.
           set -a; . .github/magmux.env; set +a
           MIN=$(sed -n 's/^export const MIN_MAGMUX_VERSION = "\(.*\)";$/\1/p' packages/cli/src/pane/pane-launch.ts)
           if [ -z "$MIN" ]; then echo "MIN_MAGMUX_VERSION not found in pane-launch.ts"; exit 1; fi
@@ -69,7 +75,14 @@ jobs:
           # the PINNED sum, not the release's own checksums.txt: that one moves with the asset
           echo "${WANT}  /tmp/${ASSET}" | shasum -a 256 -c -
           tar xzf "/tmp/${ASSET}" -C /tmp
-          /tmp/magmux --version | grep -q "${MAGMUX_TAG#v}" || { echo "downloaded magmux is not ${MAGMUX_TAG}"; /tmp/magmux --version; exit 1; }
+          # The version check runs the binary, so only where the target is the host (the
+          # linux rows); a darwin magmux cannot run on Linux. The pinned sum above checks
+          # every row.
+          HOST_OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+          HOST_ARCH=$(uname -m); case "$HOST_ARCH" in (arm64|aarch64) HOST_ARCH=arm64;; (x86_64) HOST_ARCH=amd64;; esac
+          if [ "$HOST_OS" = "${{ matrix.goos }}" ] && [ "$HOST_ARCH" = "${{ matrix.goarch }}" ]; then
+            /tmp/magmux --version | grep -q "${MAGMUX_TAG#v}" || { echo "downloaded magmux is not ${MAGMUX_TAG}"; /tmp/magmux --version; exit 1; }
+          fi
           # Rename to Node.js platform-arch convention (amd64 → x64)
           NODE_ARCH="${{ matrix.goarch }}"
           if [ "$NODE_ARCH" = "amd64" ]; then NODE_ARCH="x64"; fi
@@ -80,8 +93,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
+      # Every platform's optional native packages: a plain install on Linux brings only
+      # @opentui/core-linux-*, and a darwin build then fails to resolve
+      # @opentui/core-darwin-<arch>.
       - name: Install dependencies
-        run: bun install
+        run: bun install --os='*' --cpu='*'
 
       - name: Build CLI
         run: bun run build:cli
@@ -94,11 +110,11 @@ jobs:
           # Build from root to preserve workspace resolution
           bun build packages/cli/src/index.ts --compile --no-compile-autoload-dotenv --target=${{ matrix.target }} --outfile ${{ matrix.artifact }}
 
-      - name: Ad-hoc sign binary (macOS Gatekeeper compatibility)
+      # The binary cannot run on this host, so check its Mach-O arch and the embedded OpenTUI
+      # library of its own target. Bun's ad-hoc signature replaces a codesign step.
+      - name: Check the darwin binary
         if: startsWith(matrix.target, 'bun-darwin')
-        continue-on-error: true
-        run: |
-          codesign --force --deep --sign - ${{ matrix.artifact }} && codesign -v ${{ matrix.artifact }} || echo "Warning: codesign failed — Bun binary format may not support ad-hoc signing on this runner. Binary is still functional."
+        run: scripts/check-darwin-binary.sh ${{ matrix.artifact }} ${{ matrix.goarch }}
 
       - name: Upload CLI artifact
         uses: actions/upload-artifact@v5
@@ -112,8 +128,62 @@ jobs:
           name: magmux-${{ matrix.artifact }}
           path: packages/cli/native/magmux-*
 
+  # The publish waits on this job: a bundled recommended list unchanged since the previous
+  # tag stops the release. The routing rulebook review runs on the Mac before the tag
+  # (`bun run review:routing`).
+  bundled-list:
+    name: refuse a stale bundled recommended list
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      BUNDLED_LIST: packages/cli/src/providers/bundled-recommended-list.json
+    steps:
+      - name: Check out the tag with its history
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Refuse a stale bundled recommended list
+        run: |
+          set -euo pipefail
+
+          case "$GITHUB_REF" in
+            refs/tags/v*) ;;
+            *)
+              echo "skipped: not a tag ref"
+              exit 0
+              ;;
+          esac
+
+          earlier=$(git tag --list 'v*' --merged "${GITHUB_REF_NAME}^")
+          if [ -z "$earlier" ]; then
+            echo "skipped: no earlier release tag"
+            exit 0
+          fi
+
+          # The nearest v* tag that is an ancestor of this one, which is not always
+          # the highest version number: a tag on another line can be higher.
+          prev=$(git describe --tags --abbrev=0 --match 'v*' "${GITHUB_REF_NAME}^")
+
+          # Exit 0 means unchanged, 1 means changed, anything else is git failing.
+          if git diff --quiet "$prev" "$GITHUB_REF_NAME" -- "$BUNDLED_LIST"; then
+            echo "::error::the bundled recommended list was not regenerated in this release's bump PR; run \`bun run --cwd packages/cli generate:bundled-list\`"
+            exit 1
+          else
+            status=$?
+            if [ "$status" -ne 1 ]; then
+              echo "::error::git diff failed with exit code $status"
+              exit "$status"
+            fi
+          fi
+          echo "bundled recommended list changed since $prev"
+
   release:
-    needs: build
+    needs: [build, bundled-list]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -297,7 +367,7 @@ jobs:
             node -e "const p=require('./package.json'); p.version='${VERSION}'; require('fs').writeFileSync('package.json', JSON.stringify(p,null,2))"
 
             echo "Publishing @claudish/${name} v${VERSION}..."
-            npm publish --access public --provenance || echo "Failed to publish @claudish/${name} (may already exist)"
+            bun ../../scripts/publish-npm-package.ts .
             cd ../..
           done
 
@@ -315,7 +385,9 @@ jobs:
             // bin/ is more than the launcher: claudish.cjs requires its siblings
             // (env-files.cjs). npm always ships the bin entry itself, so leaving
             // bin/ out drops only the siblings and every install fails to start.
-            pkg.files = ['dist/', 'bin/', 'AI_AGENT_GUIDE.md', 'skills/'];
+            // herdr-app-mod/ holds the Herdr.app mod that `claudish herdr
+            // install-app-mod` copies; release-files.test.ts checks this list.
+            pkg.files = ['dist/', 'bin/', 'herdr-app-mod/', 'AI_AGENT_GUIDE.md', 'skills/'];
             // Sync optionalDependencies versions to release version
             if (pkg.optionalDependencies) {
               for (const key of Object.keys(pkg.optionalDependencies)) {
@@ -341,10 +413,12 @@ jobs:
           npm init -y > /dev/null
           npm install --no-audit --no-fund "$TARBALL"
           node node_modules/claudish/bin/claudish.cjs --version
+          test -s node_modules/claudish/herdr-app-mod/claudish/main.js
+          test -s node_modules/claudish/herdr-app-mod/claudish/mod.json
           rm -f "$TARBALL"
 
       - name: Publish to npm
-        run: cd packages/cli && npm publish --access public --provenance
+        run: bun scripts/publish-npm-package.ts packages/cli
 
   update-homebrew:
     needs: release

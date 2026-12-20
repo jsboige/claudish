@@ -7,7 +7,15 @@
   },
   "files": {
     "ignoreUnknown": false,
-    "ignore": ["node_modules", "dist", ".git", "**/test-fixtures/upstream-errors/*.json"]
+    "ignore": [
+      "node_modules",
+      "dist",
+      ".git",
+      "**/bundled-recommended-list.json",
+      "**/src/view/magmux-frame.ts",
+      "**/herdr-app-mod/**"
+        "**/test-fixtures/upstream-errors/*.json"
+    ]
   },
   "formatter": {
     "enabled": true,
@@ -46,6 +54,16 @@
     }
   },
   "overrides": [
+    {
+      "include": ["**/*.test.ts", "**/*.test.tsx", "**/test-helpers/**"],
+      "linter": {
+        "rules": {
+          "complexity": {
+            "noExcessiveCognitiveComplexity": "off"
+          }
+        }
+      }
+    },
     {
       "include": ["**/*.test.tsx"],
       "linter": {

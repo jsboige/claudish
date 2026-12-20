@@ -26,15 +26,17 @@
  *   the picker, the launcher, and the status line all read the same result.
  */
 
+import { createHash } from "node:crypto";
 import { credentials } from "../auth/credentials/authority.js";
 import { log } from "../logger.js";
 import { VERSION } from "../version.js";
 import { resolveRouteProfile } from "./connection-resolver.js";
 import { isOptInWireId } from "./content-use.js";
+import { expandModelsToMachines, isLoopbackUrl, readLMStudioMachines } from "./lmstudio-devices.js";
 import { compareByReleaseDateDesc } from "./model-ordering.js";
 import type { ModelOffer, ModelsCatalogAxis, ModelsCatalogEntry } from "./model-resolvers/types.js";
-import { getProviderByName } from "./provider-definitions.js";
-import type { ReportedCapability } from "./transport/probe-discovery.js";
+import { getProviderByName, isPersistedListProvider } from "./provider-definitions.js";
+import { type ReportedCapability, lmStudioReported } from "./transport/probe-discovery.js";
 
 /** A model as reported by the provider's own live endpoint. */
 export interface DiscoveredModel {
@@ -44,6 +46,16 @@ export interface DiscoveredModel {
   displayName?: string;
   /** Real context window for THIS subscription, if reported. */
   contextWindow?: number;
+  /** The most a load can give this model, when claudish sets the size it loads with. */
+  maxContextWindow?: number;
+  /**
+   * The most a load can give the model: its maximum, or on an LM Link machine
+   * row the size that copy runs with. A requested window above it is cut to it
+   * at launch.
+   */
+  contextCeiling?: number;
+  /** The LM Link machine this row runs on. */
+  machine?: { name: string; modelId: string };
   /**
    * ISO date (`YYYY-MM-DD`) derived from the endpoint's `created` timestamp,
    * when it reports a plausible one.
@@ -156,6 +168,14 @@ export interface ModelDiscoveryDescriptor {
    *   created? }] }`. Also accepts `context_window` / `max_context_length`
    *   spellings, since OpenAI-compatible endpoints disagree on the field name.
    *   `created` is unix seconds and feeds `DiscoveredModel.releaseDate`.
+   * - `lmstudio-models`: LM Studio's native `/api/v0/models`, the same
+   *   `{ data: [...] }` container, whose rows also carry `type` (`llm`, `vlm`,
+   *   `embeddings`, …), `max_context_length` and, for a loaded model,
+   *   `loaded_context_length`. `type` feeds `DiscoveredModel.reported`; only
+   *   the loaded window feeds `contextWindow`. Read by the same
+   *   GET half as `openai-models-list`; a server without the native list (404)
+   *   is asked for `/v1/models` once, and that answer is read as
+   *   `openai-models-list`.
    * - `devin-connect`: not an HTTP GET at all — two protobuf rpcs whose
    *   intersection is capability ∩ entitlement. Owned by
    *   `providers/devin/devin-models.ts`; `path` is ignored.
@@ -172,6 +192,7 @@ export interface ModelDiscoveryDescriptor {
    */
   format:
     | "openai-models-list"
+    | "lmstudio-models"
     | "devin-connect"
     | "ollama-tags"
     | "antigravity"
@@ -202,7 +223,13 @@ export interface ModelDiscoveryDescriptor {
  * `unreachable` and never rejects itself.
  */
 export type FetcherResult =
-  | { kind: "models"; models: DiscoveredModel[]; endpoint?: string }
+  | {
+      kind: "models";
+      models: DiscoveredModel[];
+      endpoint?: string;
+      /** See `excludedIds` on {@link ModelsCatalogOutcome}. */
+      excludedIds?: string[];
+    }
   | { kind: "failed"; failure: Omit<DiscoveryFailure, "provider"> };
 
 /** A dynamic models catalog fetcher for a format this module does not know how to speak. */
@@ -243,7 +270,30 @@ export function getModelDiscoveryFetcher(format: string): ModelDiscoveryFetcher 
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 5000;
 
-const _cache = new Map<string, { models: DiscoveredModel[]; expiresAt: number }>();
+/**
+ * The last served list per claudish provider. `account` is the fingerprint of
+ * the account identity it was fetched for (undefined when the provider keeps no
+ * per-account list or the credential exposes none); a list fetched for another
+ * account is not an answer.
+ */
+const _cache = new Map<
+  string,
+  {
+    models: DiscoveredModel[];
+    excludedIds?: string[];
+    expiresAt: number;
+    account: string | undefined;
+  }
+>();
+
+/**
+ * SHA-256 of the identity of the account `providerName`'s credential would
+ * sign with now, or undefined when it exposes none. Only the hash is kept.
+ */
+async function accountFingerprint(providerName: string): Promise<string | undefined> {
+  const identity = await credentials.accountIdentity(providerName, { allowOpPrompt: false });
+  return identity ? createHash("sha256").update(identity).digest("hex") : undefined;
+}
 
 /**
  * Why a discovery attempt produced nothing.
@@ -325,6 +375,14 @@ export type ModelsCatalogOutcome =
        * there are none.
        */
       optInIds?: string[];
+      /**
+       * Ids the account is served that its endpoint declares not selectable
+       * (Antigravity's `excludedIds`), left out of `models`. Never offered or
+       * picked; read only by an exact-id resolution, so that a requested id the
+       * account lists but may not select resolves as itself, not as a family
+       * sibling. Absent when there are none.
+       */
+      excludedIds?: string[];
     }
   | { kind: "failed"; failure: DiscoveryFailure }
   | { kind: "unsupported"; reason: "no-descriptor" | "no-fetcher" };
@@ -421,14 +479,35 @@ export function describeDiscoveryFailure(failure: DiscoveryFailure): string {
   }
 }
 
-/** Drop cached discovery (after a credential change / TUI hydrate-on-add). */
+/** The launch's cold-account refresh in flight per provider (see `coldRefresh`). */
+const coldRefreshes = new Map<string, Promise<DiscoveredModel[]>>();
+
+/** How many times each provider's discovery was invalidated by name. */
+const invalidationsByProvider = new Map<string, number>();
+/** How many times every provider's discovery was invalidated at once. */
+let invalidationsOfAll = 0;
+
+/** Changes whenever `providerName`'s discovery is invalidated, by name or with all others. */
+function invalidationCount(providerName: string): number {
+  return invalidationsOfAll + (invalidationsByProvider.get(providerName) ?? 0);
+}
+
+/**
+ * Drop cached discovery (after a credential change / TUI hydrate-on-add). The
+ * memory half of `forgetAccountModelsLists`, which a login or logout runs; a
+ * credential invalidation runs it too.
+ */
 export function invalidateModelDiscovery(provider?: string): void {
   if (provider) {
     _cache.delete(provider);
     _failures.delete(provider);
+    coldRefreshes.delete(provider);
+    invalidationsByProvider.set(provider, (invalidationsByProvider.get(provider) ?? 0) + 1);
   } else {
     _cache.clear();
     _failures.clear();
+    coldRefreshes.clear();
+    invalidationsOfAll++;
   }
 }
 
@@ -520,8 +599,61 @@ interface ParsedModelsList {
   total: number | null;
 }
 
-/** Parse an OpenAI-style `{ data: [...] }` model list. */
-function parseOpenAIModelsList(body: unknown): ParsedModelsList {
+/**
+ * The window a loaded LM Studio instance accepts. An unloaded model has none
+ * yet: `max_context_length` is the most it supports, and a load can use less.
+ */
+function readLMStudioContextWindow(row: Record<string, unknown>): number | undefined {
+  const loaded = positive(row.loaded_context_length);
+  if (loaded !== undefined) return loaded;
+  // A load cannot give more than the maximum, so a maximum below the default is the window.
+  const max = positive(row.max_context_length);
+  // The default, never the launch limit: this answer is cached before the picker sets the limit.
+  const wanted = getProviderByName("lmstudio")?.unknownContextWindow;
+  return max !== undefined && wanted !== undefined && max < wanted ? max : undefined;
+}
+
+function ceilingOf(row: Record<string, unknown>): { contextCeiling?: number } {
+  // The maximum only: a loaded size belongs to one copy, and under LM Link that copy may run on
+  // another machine. A loaded row answers its loaded window before any ceiling is read.
+  const ceiling = positive(row.max_context_length);
+  return ceiling === undefined ? {} : { contextCeiling: ceiling };
+}
+
+function positive(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/**
+ * One row per LM Link machine holding each model. `lms` describes the machine it
+ * runs on, so a server on another host keeps its rows as listed.
+ */
+async function withLMStudioMachines(
+  models: DiscoveredModel[],
+  baseUrl: string
+): Promise<DiscoveredModel[]> {
+  if (!isLoopbackUrl(baseUrl)) return models;
+  const machines = await readLMStudioMachines();
+  if (!machines) return models;
+  return expandModelsToMachines(
+    models,
+    machines,
+    getProviderByName("lmstudio")?.unknownContextWindow
+  );
+}
+
+/**
+ * Parse an OpenAI-style `{ data: [...] }` model list.
+ *
+ * `lmstudio-models` rows are read the same way, plus their `type` as the
+ * provider's own chat statement. Every other format leaves `reported` unset:
+ * a `type` field elsewhere has another vocabulary and is not read.
+ */
+function parseOpenAIModelsList(
+  body: unknown,
+  format: ModelDiscoveryDescriptor["format"]
+): ParsedModelsList {
+  const isLMStudio = format === "lmstudio-models";
   const data = (body as { data?: unknown })?.data;
   // A missing `data` is NOT an empty plan. Answering it with `[]` made the two
   // indistinguishable, which is the collapse this whole contract exists to stop.
@@ -545,8 +677,10 @@ function parseOpenAIModelsList(body: unknown): ParsedModelsList {
     models.push({
       id,
       displayName,
-      contextWindow: readContextWindow(row),
+      contextWindow: isLMStudio ? readLMStudioContextWindow(row) : readContextWindow(row),
       releaseDate: readCreatedDate(row),
+      ...(isLMStudio ? { reported: lmStudioReported(row) } : {}),
+      ...(isLMStudio ? ceilingOf(row) : {}),
     });
   }
   return { models, dropped, total: data.length };
@@ -659,8 +793,9 @@ async function discoverViaFetcher(
   }
   _failures.delete(providerName);
   log(`[model-discovery:${providerName}] discovered ${models.length} models`);
-  _cache.set(providerName, { models, expiresAt: Date.now() + CACHE_TTL_MS });
-  return { kind: "served", models };
+  return result.excludedIds?.length
+    ? { kind: "served", models, excludedIds: result.excludedIds }
+    : { kind: "served", models };
 }
 
 /**
@@ -681,12 +816,20 @@ export async function discoverProviderModelsCatalog(
 ): Promise<ModelsCatalogOutcome> {
   const outcome = await discoverEveryServedModel(providerName);
   if (outcome.kind !== "served") return outcome;
-  // The single discovery entry, so this is the choke point for dynamic models
-  // catalogs: everything that offers or picks a model reads `models`, and a
-  // content-use opt-in id is never one of them (`content-use.ts`).
-  const models = outcome.models.filter((model) => !isOptInWireId(model.id));
-  if (models.length === outcome.models.length) return outcome;
-  const optInIds = outcome.models.filter((model) => isOptInWireId(model.id)).map((m) => m.id);
+  return servedOutcomeOf(outcome.models);
+}
+
+/**
+ * An unsplit served list as the outcome every offering reader sees. The one
+ * place the content-use split happens, whether the list came from the
+ * endpoint or from a stored dynamic models catalog: everything that offers or
+ * picks a model reads `models`, and a content-use opt-in id is never one of
+ * them (`content-use.ts`). Pure.
+ */
+export function servedOutcomeOf(unsplit: DiscoveredModel[]): ModelsCatalogOutcome {
+  const models = unsplit.filter((model) => !isOptInWireId(model.id));
+  if (models.length === unsplit.length) return { kind: "served", models: unsplit };
+  const optInIds = unsplit.filter((model) => isOptInWireId(model.id)).map((m) => m.id);
   return { kind: "served", models, optInIds };
 }
 
@@ -694,32 +837,107 @@ export async function discoverProviderModelsCatalog(
  * Every model the account serves, opt-in ids included, for the EXACT-id readers:
  * whether a typed id is entitled (`providerServesModel`) and its served window
  * (`discoverContextWindow`). `optIn` holds the content-use opt-in ids, which
- * nothing may offer or pick. Fail-soft like {@link discoverProviderModels}: both
- * lists are empty on any failure. Shares the one discovery cache.
+ * nothing may offer or pick. `excludedIds` are the served ids the endpoint
+ * declares not selectable (`ModelsCatalogOutcome.excludedIds`), kept beside
+ * the lists and never in them, so a reader resolving an id sees the same
+ * served ids the transport does. Fail-soft like {@link discoverProviderModels}:
+ * both lists are empty on any failure. Shares the one discovery cache.
  */
-export async function discoverProviderServedIds(
-  providerName: string
-): Promise<{ served: DiscoveredModel[]; optIn: DiscoveredModel[] }> {
+export async function discoverProviderServedIds(providerName: string): Promise<{
+  served: DiscoveredModel[];
+  optIn: DiscoveredModel[];
+  excludedIds?: string[];
+}> {
   const outcome = await discoverEveryServedModel(providerName);
   if (outcome.kind !== "served") return { served: [], optIn: [] };
   return {
     served: outcome.models.filter((model) => !isOptInWireId(model.id)),
     optIn: outcome.models.filter((model) => isOptInWireId(model.id)),
+    ...(outcome.excludedIds ? { excludedIds: outcome.excludedIds } : {}),
   };
 }
 
-/** The discovery itself: the full list the provider returned, cached unsplit. Never rejects. */
-async function discoverEveryServedModel(providerName: string): Promise<ModelsCatalogOutcome> {
-  const cached = _cache.get(providerName);
-  if (cached && cached.expiresAt > Date.now()) return { kind: "served", models: cached.models };
+/**
+ * Ask the provider's endpoint NOW, past the in-memory list, and return the full
+ * unsplit answer (opt-in ids included). The dynamic models catalog's refresh
+ * calls this once it has decided a list is old enough to ask again; the answer
+ * still lands in the in-memory list, so every other reader shares it. Never
+ * rejects.
+ */
+export async function fetchEveryServedModel(providerName: string): Promise<ModelsCatalogOutcome> {
+  _cache.delete(providerName);
+  return discoverEveryServedModel(providerName);
+}
 
+/**
+ * The in-memory list, unsplit, when one is held and unexpired; no network.
+ * For a caller that must not wait on discovery (a launch) but may use an answer
+ * this process already has.
+ */
+export function peekDiscoveredModels(providerName: string): DiscoveredModel[] | undefined {
+  return peekDiscoveredList(providerName)?.models;
+}
+
+/**
+ * {@link peekDiscoveredModels} with the excluded ids the same answer carried
+ * (`ModelsCatalogOutcome.excludedIds`), for a reader that resolves an id
+ * against the list and must see what the endpoint declared not selectable.
+ */
+export function peekDiscoveredList(
+  providerName: string
+): { models: DiscoveredModel[]; excludedIds?: string[] } | undefined {
+  const cached = _cache.get(providerName);
+  if (!cached || cached.expiresAt <= Date.now()) return undefined;
+  return cached.excludedIds
+    ? { models: cached.models, excludedIds: cached.excludedIds }
+    : { models: cached.models };
+}
+
+/**
+ * The full list the provider returned, cached unsplit. Only a provider with
+ * stored per-account lists reads its account here: for those, a list cached for
+ * another account is a miss, and a list whose account changed while it was
+ * fetched goes to its caller uncached. Every other provider's list lives until
+ * it expires or its credential is invalidated, and a list whose provider was
+ * invalidated while it was fetched goes to its caller uncached. Never rejects.
+ */
+async function discoverEveryServedModel(providerName: string): Promise<ModelsCatalogOutcome> {
+  if (!getProviderByName(providerName)?.modelDiscovery) {
+    return { kind: "unsupported", reason: "no-descriptor" };
+  }
+  const invalidationsBefore = invalidationCount(providerName);
+  const perAccount = isPersistedListProvider(providerName);
+  const accountBefore = perAccount ? await accountFingerprint(providerName) : undefined;
+  const cached = _cache.get(providerName);
+  if (cached && cached.expiresAt > Date.now() && cached.account === accountBefore) {
+    return cached.excludedIds
+      ? { kind: "served", models: cached.models, excludedIds: cached.excludedIds }
+      : { kind: "served", models: cached.models };
+  }
+  const outcome = await fetchServedModels(providerName);
+  if (outcome.kind !== "served") return outcome;
+  const accountAfter = perAccount ? await accountFingerprint(providerName) : undefined;
+  if (accountBefore && accountAfter && accountBefore !== accountAfter) return outcome;
+  if (invalidationCount(providerName) !== invalidationsBefore) return outcome;
+  _cache.set(providerName, {
+    models: outcome.models,
+    ...(outcome.excludedIds ? { excludedIds: outcome.excludedIds } : {}),
+    expiresAt: Date.now() + CACHE_TTL_MS,
+    account: accountAfter ?? accountBefore,
+  });
+  return outcome;
+}
+
+/** One discovery request, uncached. Never rejects. */
+async function fetchServedModels(providerName: string): Promise<ModelsCatalogOutcome> {
   const def = getProviderByName(providerName);
   const descriptor = def?.modelDiscovery;
   if (!def || !descriptor) return { kind: "unsupported", reason: "no-descriptor" };
 
-  if (descriptor.format !== "openai-models-list") {
+  if (descriptor.format !== "openai-models-list" && descriptor.format !== "lmstudio-models") {
     return await discoverViaFetcher(providerName, descriptor.format);
   }
+  const isLMStudio = descriptor.format === "lmstudio-models";
 
   const baseUrl = resolveBaseUrl(providerName);
   if (!baseUrl) {
@@ -735,7 +953,14 @@ async function discoverEveryServedModel(providerName: string): Promise<ModelsCat
     });
   }
   const definitionEndpoint = `${baseUrl}${descriptor.path}`;
-  let endpoint = registryModelsEndpoint(providerName, def) ?? definitionEndpoint;
+  // LM Studio's native list is the one that states each row's type, so no
+  // registry endpoint may stand in for it.
+  let endpoint = isLMStudio
+    ? definitionEndpoint
+    : (registryModelsEndpoint(providerName, def) ?? definitionEndpoint);
+  // Which reader the body gets: an older LM Studio's `/v1/models` answer has no
+  // `type` and no window fields, so it is read as a plain OpenAI list.
+  let bodyFormat: ModelDiscoveryDescriptor["format"] = descriptor.format;
 
   // Auth via the credential authority — it owns OAuth-vs-API-key precedence
   // (Kimi Coding prefers an OAuth token over a stale KIMI_CODING_API_KEY) and
@@ -771,7 +996,14 @@ async function discoverEveryServedModel(providerName: string): Promise<ModelsCat
     // different fixes, and reporting the latter for the former sends the user
     // hunting for a typo in a variable they never defined. Checking here also
     // skips a round-trip that cannot succeed.
-    if (!hasAuthHeader(headers)) {
+    //
+    // `authScheme: "none"` is exempt, and that is the same distinction one layer
+    // out: it DECLARES that no credential was ever expected, so the absent auth
+    // header is the correct outcome rather than a missing key (config-schema.ts).
+    // Reporting `no-credentials` for it sends the user hunting for a variable
+    // they correctly do not have: a local router, or an inference server on a
+    // trusted network, reached through a custom endpoint's derived descriptor.
+    if (!hasAuthHeader(headers) && def.authScheme !== "none") {
       return recordFailure({ kind: "no-credentials", provider: providerName, endpoint });
     }
   }
@@ -810,6 +1042,14 @@ async function discoverEveryServedModel(providerName: string): Promise<ModelsCat
     // definition's URL gets one try before the failure is recorded.
     if (response.status === 404 && endpoint !== definitionEndpoint) {
       endpoint = definitionEndpoint;
+      response = await fetchList(endpoint);
+    }
+    // An LM Studio without `/api/v0` answers 404 there and still serves its
+    // OpenAI-compatible list. A throw or a 401/403 is not retried: the host is
+    // the same, so the answer would be too.
+    if (response.status === 404 && isLMStudio) {
+      endpoint = `${baseUrl}/v1/models`;
+      bodyFormat = "openai-models-list";
       response = await fetchList(endpoint);
     }
   } catch (e: unknown) {
@@ -851,7 +1091,7 @@ async function discoverEveryServedModel(providerName: string): Promise<ModelsCat
     return recordFailure({ kind: "malformed", provider: providerName, endpoint });
   }
 
-  const parsed = parseOpenAIModelsList(body);
+  const parsed = parseOpenAIModelsList(body, bodyFormat);
   const incomplete = describeIncompleteness(body, parsed);
   if (incomplete) {
     // Not cached, and nothing returned. A list that fails the completeness
@@ -871,14 +1111,13 @@ async function discoverEveryServedModel(providerName: string): Promise<ModelsCat
       detail: incomplete,
     });
   }
-  const models = parsed.models;
+  const models = isLMStudio ? await withLMStudioMachines(parsed.models, baseUrl) : parsed.models;
 
   _failures.delete(providerName);
   log(
     `[model-discovery:${providerName}] discovered ${models.length} models from ${endpoint}: ` +
       models.map((m) => `${m.id}(${m.contextWindow ?? "?"})`).join(", ")
   );
-  _cache.set(providerName, { models, expiresAt: Date.now() + CACHE_TTL_MS });
   return { kind: "served", models };
 }
 
@@ -903,18 +1142,111 @@ export async function discoverProviderModels(providerName: string): Promise<Disc
 }
 
 /**
+ * The window of the row whose id is `modelId`, case-insensitively. An id without
+ * its machine suffix reaches whichever machine LM Studio picks, so it takes the
+ * smallest window among that model's machine rows.
+ */
+function windowOf(models: DiscoveredModel[], modelId: string, upTo?: number): number | undefined {
+  const needle = modelId.toLowerCase();
+  const exact = models.find((m) => m.id.toLowerCase() === needle);
+  if (exact) return rowWindow(exact, upTo);
+  const windows = models
+    .filter((m) => m.machine?.modelId.toLowerCase() === needle)
+    .map((m) => rowWindow(m, upTo))
+    .filter((w): w is number => w !== undefined);
+  return windows.length > 0 ? Math.min(...windows) : undefined;
+}
+
+/** A row's window; with `upTo`, its ceiling when the caller would ask for more. */
+function rowWindow(model: DiscoveredModel, upTo: number | undefined): number | undefined {
+  if (model.contextWindow !== undefined) return model.contextWindow;
+  const ceiling = model.contextCeiling;
+  return upTo !== undefined && ceiling !== undefined && ceiling < upTo ? ceiling : undefined;
+}
+
+/**
+ * How long a launch waits on live discovery for a context window. Used only
+ * when neither a stored dynamic models catalog nor the cloud models catalog has
+ * one; past it the window is unknown and Claude Code keeps its own default.
+ */
+export const LIVE_DISCOVERY_BOUND_MS = 2_000;
+
+/**
  * Real context window for one model on one provider, from live discovery.
  * Returns undefined when discovery is unavailable or the model isn't listed —
- * callers fall back to the cloud catalog.
+ * callers fall back to the cloud models catalog.
+ *
+ * The two launch modes, in the order a launch uses them:
+ * - `"cached-first"` never waits. A stored dynamic models catalog (any age up
+ *   to its cap) answers from its row, a missing row included. With no stored
+ *   list it answers undefined at once and starts one background refresh.
+ * - `"bounded"` is for a model the cloud models catalog has no window for. It
+ *   waits on that same refresh (starting one if none is running) for at most
+ *   {@link LIVE_DISCOVERY_BOUND_MS}, and answers undefined past it.
+ *
+ * `"await"` (the default) waits on discovery with no bound. The stored-list
+ * module is loaded lazily, because it imports this one.
  */
 export async function discoverContextWindow(
   providerName: string,
-  modelId: string
+  modelId: string,
+  opts: {
+    network?: "await" | "cached-first" | "bounded";
+    /** The window the caller will ask for; a row whose ceiling is lower answers its ceiling. */
+    upTo?: number;
+  } = {}
 ): Promise<number | undefined> {
+  const { upTo } = opts;
+  if (opts.network === "cached-first") {
+    const { readAccountModelsList } = await import("./dynamic-models-catalog.js");
+    const stored = await readAccountModelsList(providerName);
+    if (stored) return windowOf(stored.models, modelId, upTo);
+    void coldRefresh(providerName);
+    return undefined;
+  }
+  if (opts.network === "bounded") {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const bound = new Promise<DiscoveredModel[]>((resolve) => {
+      timer = setTimeout(() => resolve([]), LIVE_DISCOVERY_BOUND_MS);
+    });
+    try {
+      return windowOf(await Promise.race([coldRefresh(providerName), bound]), modelId, upTo);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   // Exact-id lookup: an opt-in id the user typed still gets its served window.
   const { served, optIn } = await discoverProviderServedIds(providerName);
-  const match = [...served, ...optIn].find((m) => m.id.toLowerCase() === modelId.toLowerCase());
-  return match?.contextWindow;
+  return windowOf([...served, ...optIn], modelId, upTo);
+}
+
+/**
+ * One refresh of the account's list per provider, resolving to the models it
+ * served (opt-in ids included). A provider whose list is not persisted, or
+ * whose account cannot be bound, asks discovery directly. Never rejects.
+ */
+function coldRefresh(providerName: string): Promise<DiscoveredModel[]> {
+  const running = coldRefreshes.get(providerName);
+  if (running) return running;
+  const started = (async (): Promise<DiscoveredModel[]> => {
+    const { readAccountModelsList, refreshAccountModelsList } = await import(
+      "./dynamic-models-catalog.js"
+    );
+    const result = await refreshAccountModelsList(providerName, "cold-account");
+    if (result.kind === "refreshed") {
+      return result.outcome.kind === "served" ? result.outcome.models : [];
+    }
+    if (result.reason === "too-recent") {
+      return (await readAccountModelsList(providerName))?.models ?? [];
+    }
+    const { served, optIn } = await discoverProviderServedIds(providerName);
+    return [...served, ...optIn];
+  })().catch(() => []);
+  coldRefreshes.set(providerName, started);
+  void started.finally(() => {
+    if (coldRefreshes.get(providerName) === started) coldRefreshes.delete(providerName);
+  });
+  return started;
 }
 
 /**

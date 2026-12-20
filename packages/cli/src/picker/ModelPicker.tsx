@@ -70,11 +70,18 @@
  */
 
 import { useKeyboard, useTerminalDimensions } from "@opentui/react";
-import { type ReactNode, useEffect, useMemo, useState } from "react";
-import type { ModelInfo } from "../model-selector.js";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { keySourcesSearched } from "../auth/credentials/key-sources.js";
+import type { ModelInfo, PickerDiscoveryOutcome } from "../model-selector.js";
+import { readDiskCatalog } from "../providers/all-models-cache.js";
+import { bundledListEnabled, catalogReachability } from "../providers/catalog-reachability.js";
+import { DEFAULT_LOCAL_CONTEXT_WINDOW } from "../providers/context-window-limit.js";
+import { LIVE_MS } from "../providers/dynamic-models-catalog-store.js";
+import { sweepAccountModelsLists } from "../providers/dynamic-models-catalog.js";
+import { getProviderByName } from "../providers/provider-definitions.js";
 import { EmptyState } from "../tui/components/EmptyState.js";
 import { useAnimationFrame } from "../tui/hooks/useAnimationFrame.js";
-import { truncate } from "../tui/viz/text.js";
+import { displayWidth, truncate } from "../tui/viz/text.js";
 import { tokens } from "../tui/viz/tokens.js";
 import { DiscoveryNotice, discoveryNoticeContent, noticeRows } from "./DiscoveryNotice.js";
 import {
@@ -83,7 +90,8 @@ import {
   type PickerDataSource,
   type PickerProviderChoice,
 } from "./PickerDataSource.js";
-import { Dialog, FilterRow, Hints, type LoadTask, LoadTasks, Rule } from "./chrome.js";
+import { Centred, Dialog, FilterRow, Hints, type LoadTask, LoadTasks, Rule } from "./chrome.js";
+import { type ContextWindowChoice, contextWindowChoices } from "./context-window-choices.js";
 import { DescriptionBlock, type ProviderFacts, ProviderLine, SelectionLine } from "./detail.js";
 import { useModelDescriptions } from "./hooks/useModelDescriptions.js";
 import {
@@ -101,7 +109,14 @@ import {
   providerColumn,
   scrollWindow,
 } from "./layout.js";
-import { ColumnHeader, HintRow, ModelRow, ProviderRow, priceVaries } from "./rows.js";
+import {
+  ColumnHeader,
+  HintRow,
+  ModelRow,
+  ProviderRow,
+  lastColumnLabel,
+  priceVaries,
+} from "./rows.js";
 
 /**
  * WHICH AFFORDANCE EACH IN-FLIGHT TASK EARNS — the honesty contract, as one pure
@@ -158,8 +173,10 @@ export function buildLoadTasks(input: {
 
 export interface ModelPickerProps {
   source: PickerDataSource;
-  /** A model spec, or `null` for cancelled. Called exactly once. */
-  onDone: (spec: string | null) => void;
+  /** A model spec, or `null` for cancelled, with the chosen size. Called exactly once. */
+  onDone: (spec: string | null, contextWindow?: number) => void;
+  /** Ask for a context window after a model that reports its maximum. */
+  askContextWindow?: boolean;
   /** Buffers a failed provider's diagnostic for the ONE write after teardown. */
   onDiscoveryFailure?: (provider: string, notice: readonly string[]) => void;
 }
@@ -172,16 +189,49 @@ export interface ModelPickerProps {
  * (`scope` set) or by asking for the cross-provider list (`scope` null); `esc`
  * from either comes back here, and `esc` HERE is what cancels the picker.
  */
-type View = "models" | "providers" | "custom";
+type View = "models" | "providers" | "custom" | "context";
 
-export function ModelPicker({ source, onDone, onDiscoveryFailure }: ModelPickerProps): ReactNode {
+/**
+ * Where the key of an unready, focused provider was looked for, on the row the
+ * credential sweep leaves blank once it settles. Only for a provider whose key
+ * claudish reads from a vault when the request signs (`vaultKeyReadAtUse`, the
+ * Claude API): its readiness is a key's presence in those stores, so naming
+ * them is the whole answer. A login-backed provider's missing state is not
+ * about any of these stores, so it gets no line.
+ */
+function lookedInHint(here: ProviderState | null): string {
+  if (here === null || here.readiness !== "missing") return "";
+  if (getProviderByName(here.value)?.vaultKeyReadAtUse !== true) return "";
+  return `looked in: ${keySourcesSearched({ compact: true }).join(", ")}`;
+}
+
+export function ModelPicker({
+  source,
+  onDone,
+  askContextWindow = false,
+  onDiscoveryFailure,
+}: ModelPickerProps): ReactNode {
   const { width, height } = useTerminalDimensions();
   // THE ONLY WORK STARTUP DOES. Every other loader below is gated on a view the
   // user has actually opened.
   const providers = usePickerProviders(source);
 
   const [view, setView] = useState<View>("providers");
-  const [filter, setFilter] = useState("");
+  const [filter, setFilterState] = useState("");
+  /**
+   * `filter` and `typing` as the NEXT keystroke must see them. Keys that arrive
+   * together (a paste, or fast typing on a loaded machine) run the handler several
+   * times before React renders again, so the state values in its closure are one
+   * key behind: `/c` would open the custom-spec dialog on the `c`. Every write
+   * goes through the setters below, which update the ref at once; every render
+   * copies the committed state back in.
+   */
+  const filterNow = useRef(filter);
+  filterNow.current = filter;
+  const setFilter = (next: string | ((v: string) => string)): void => {
+    filterNow.current = typeof next === "function" ? next(filterNow.current) : next;
+    setFilterState(filterNow.current);
+  };
   /**
    * `/` was pressed: every printable key types, INCLUDING `c` and `r`.
    *
@@ -191,8 +241,18 @@ export function ModelPicker({ source, onDone, onDiscoveryFailure }: ModelPickerP
    * names, and it costs nothing when it is not needed: a filter with anything in
    * it already types every key.
    */
-  const [typing, setTyping] = useState(false);
+  const [typing, setTypingState] = useState(false);
+  const typingNow = useRef(typing);
+  typingNow.current = typing;
+  const setTyping = (next: boolean): void => {
+    typingNow.current = next;
+    setTypingState(next);
+  };
   const [custom, setCustom] = useState("");
+  const [sizing, setSizing] = useState<{ spec: string; choices: ContextWindowChoice[] } | null>(
+    null
+  );
+  const [sizeCursor, setSizeCursor] = useState(0);
   const [cursor, setCursor] = useState(0);
   const [providerCursor, setProviderCursor] = useState(0);
   /**
@@ -228,6 +288,30 @@ export function ModelPicker({ source, onDone, onDiscoveryFailure }: ModelPickerP
   const liveRows = useMemo(() => rowsFromOutcomes(discovery.seen), [discovery.seen]);
 
   /**
+   * STORED DYNAMIC MODELS CATALOGS ARRIVE AFTER THE FIRST FRAME. The source reads
+   * them from disk at open and refreshes them in the background; each landing
+   * bumps this number, and every view that reads them re-derives from it.
+   */
+  const [listsRevision, setListsRevision] = useState(0);
+  useEffect(() => {
+    const subscribe = source.onModelsListsChanged?.bind(source);
+    if (subscribe === undefined) return;
+    return subscribe(() => setListsRevision((n) => n + 1));
+  }, [source]);
+  /**
+   * The opened provider's stored list, shown while its live answer is in flight
+   * and kept when that answer fails. Sync: reading it is a memo lookup.
+   */
+  const cached = useMemo((): PickerDiscoveryOutcome | null => {
+    // `listsRevision` is the re-read signal; the value itself is not used.
+    void listsRevision;
+    if (view !== "models" || scope === null || !hasDiscovery) return null;
+    return source.cachedModelsCatalog?.(scope) ?? null;
+  }, [source, view, scope, hasDiscovery, listsRevision]);
+  /** A search across every provider asks for fresh lists ONCE per open. */
+  const swept = useRef(false);
+
+  /**
    * THE CATALOG IS FETCHED FOR THE VIEWS THAT READ IT, AND FOR NO OTHER.
    *
    * The cross-provider list is built from it, and so is a provider that does not
@@ -243,7 +327,8 @@ export function ModelPicker({ source, onDone, onDiscoveryFailure }: ModelPickerP
     providers.providerList,
     providers.readySet,
     liveRows,
-    wantCatalog
+    wantCatalog,
+    listsRevision
   );
   const descriptions = useModelDescriptions(source, view === "models");
 
@@ -279,6 +364,11 @@ export function ModelPicker({ source, onDone, onDiscoveryFailure }: ModelPickerP
    * provider with a `k` somewhere in its slug.
    */
   const providerRows: ProviderState[] = matchProviders(providerPool, filter);
+  /**
+   * The shortcut column's width: the widest shortcut of the list the filter reads
+   * from, not of the filtered rows, so the column does not move while the user types.
+   */
+  const widestShortcut = Math.max(0, ...providerPool.map((r) => displayWidth(r.shortcut)));
 
   /**
    * A MODEL COUNT ONLY WHERE ONE IS ACTUALLY KNOWN — the owner's rule: *"we could
@@ -316,7 +406,20 @@ export function ModelPicker({ source, onDone, onDiscoveryFailure }: ModelPickerP
   // and `usePickerModels` applies it; every scoped branch below goes through
   // `dedupeByModelId`, so a dynamic models catalog overlapping the catalog for the SAME
   // provider cannot show the same model twice.
-  const list = useMemo((): { rows: RowView[]; fallback: boolean; loading: boolean } => {
+  //
+  // A STORED LIST STANDS IN UNTIL THE LIVE ANSWER LANDS, and the live answer
+  // replaces it. A live answer that could not be had (`keepsStoredList`) leaves
+  // the stored rows on screen under its banner: they are this account's own last
+  // answer, which is better than the catalog's guess and is captioned with its age.
+  const storedShown =
+    cached?.kind === "rows" && (discovery.outcome === null || keepsStoredList(discovery.outcome))
+      ? cached
+      : null;
+  const list = useMemo((): {
+    rows: RowView[];
+    fallback: boolean;
+    loading: boolean;
+  } => {
     if (scope === null) {
       return { rows: catalog.rows, fallback: false, loading: catalog.phase !== "ready" };
     }
@@ -328,12 +431,28 @@ export function ModelPicker({ source, onDone, onDiscoveryFailure }: ModelPickerP
       scopedChoice === null ? [] : dedupeByModelId(rows.map((m) => toPickerRow(scopedChoice, m)));
     const scoped = dedupeByModelId(catalog.rows.filter((r) => r.provider === scope));
     if (!hasDiscovery) return { rows: scoped, fallback: false, loading: catalog.phase !== "ready" };
+    if (storedShown !== null) {
+      return { rows: project(storedShown.rows), fallback: false, loading: false };
+    }
     const o = discovery.outcome;
     if (o === null) return { rows: [], fallback: false, loading: true };
     if (o.kind === "rows") return { rows: project(o.rows), fallback: false, loading: false };
     if (o.kind === "unsupported") return { rows: scoped, fallback: false, loading: false };
     return { rows: project(o.fallbackRows), fallback: true, loading: false };
-  }, [scope, scopedChoice, hasDiscovery, discovery.outcome, catalog.rows, catalog.phase]);
+  }, [
+    scope,
+    scopedChoice,
+    hasDiscovery,
+    discovery.outcome,
+    storedShown,
+    catalog.rows,
+    catalog.phase,
+  ]);
+  /** `as of 5 h ago` on a stored list old enough to say so; read at render time. */
+  const storedCaption =
+    storedShown?.listFetchedAt === undefined
+      ? null
+      : listAgeCaption(storedShown.listFetchedAt, Date.now());
 
   /**
    * The provider cell for every provider on screen — collision-proof by
@@ -362,16 +481,18 @@ export function ModelPicker({ source, onDone, onDiscoveryFailure }: ModelPickerP
   const shown = useMemo(() => {
     const needle = filter.trim().toLowerCase();
     if (!needle) return list.rows;
-    // THREE THINGS MATCH, and the readable NAME is one of them — the column now
+    // FOUR THINGS MATCH, and the readable NAME is one of them — the column now
     // prints `OpenRouter`, so typing `openr` must narrow to it or the filter
     // contradicts the screen. The shortcut still matches (`kc` reaches Kimi
     // Coding in three keystrokes, which is how provider scoping survived the
-    // rail's deletion) and so does the model id.
+    // rail's deletion), and so do the model id and the LM Link machine the row
+    // prints (`this Mac`, whose id ends in `~local`).
     return list.rows.filter(
       (r) =>
         r.model.id.toLowerCase().includes(needle) ||
         r.shortcut.toLowerCase().startsWith(needle) ||
-        (labels.get(r.provider) ?? "").toLowerCase().includes(needle)
+        (labels.get(r.provider) ?? "").toLowerCase().includes(needle) ||
+        (r.model.machine?.name ?? "").toLowerCase().includes(needle)
     );
   }, [list.rows, filter, labels]);
 
@@ -402,9 +523,11 @@ export function ModelPicker({ source, onDone, onDiscoveryFailure }: ModelPickerP
   const phase: "loading" | "list" = tasks.length > 0 && list.rows.length === 0 ? "loading" : "list";
 
   // ── layout ──────────────────────────────────────────────────────────────────
+  const storedRows =
+    storedShown === null ? undefined : { rows: list.rows.length, caption: storedCaption };
   const notice =
     scope !== null && discovery.outcome !== null
-      ? discoveryNoticeContent(discovery.outcome, scopedName)
+      ? discoveryNoticeContent(discovery.outcome, scopedName, storedRows)
       : null;
   const base = deriveDialogLayout(width, height);
   const bannerRows =
@@ -481,6 +604,22 @@ export function ModelPicker({ source, onDone, onDiscoveryFailure }: ModelPickerP
       return;
     }
 
+    if (view === "context") {
+      if (name === "escape") {
+        setView("models");
+        return;
+      }
+      if (name === "up" || name === "down") {
+        const last = (sizing?.choices.length ?? 1) - 1;
+        setSizeCursor((c) => Math.max(0, Math.min(last, c + (name === "up" ? -1 : 1))));
+        return;
+      }
+      if ((name === "return" || name === "enter") && sizing) {
+        onDone(sizing.spec, sizing.choices[sizeCursor]?.size);
+      }
+      return;
+    }
+
     if (view === "custom") {
       if (name === "escape") {
         setView("models");
@@ -505,7 +644,7 @@ export function ModelPicker({ source, onDone, onDiscoveryFailure }: ModelPickerP
       // this picker; here the step back is the filter while there is one, and only
       // then does `esc` return `null`. Two screens, one meaning for the key.
       if (name === "escape") {
-        if (filter !== "" || typing) {
+        if (filterNow.current !== "" || typingNow.current) {
           setFilter("");
           setTyping(false);
           setProviderCursor(0);
@@ -554,7 +693,7 @@ export function ModelPicker({ source, onDone, onDiscoveryFailure }: ModelPickerP
       // the model list's rule and it is load-bearing here for the same reason: a user
       // narrowing to `claude` must get `claude` and not the custom-spec dialog on the
       // `c`. `/` is the escape hatch for a search that STARTS with one of them.
-      const providerCommands = filter === "" && !typing;
+      const providerCommands = filterNow.current === "" && !typingNow.current;
       if (providerCommands && key.raw === "a") {
         setScope(null);
         setFilter("");
@@ -585,7 +724,7 @@ export function ModelPicker({ source, onDone, onDiscoveryFailure }: ModelPickerP
     }
 
     if (name === "escape") {
-      if (filter !== "" || typing) {
+      if (filterNow.current !== "" || typingNow.current) {
         setFilter("");
         setTyping(false);
         setCursor(0);
@@ -617,7 +756,16 @@ export function ModelPicker({ source, onDone, onDiscoveryFailure }: ModelPickerP
       return;
     }
     if (name === "return" || name === "enter") {
-      if (selected) onDone(selected.spec);
+      if (!selected) return;
+      const max = askContextWindow ? selected.model.maxContextLength : undefined;
+      if (max === undefined) {
+        onDone(selected.spec);
+        return;
+      }
+      const { choices, defaultIndex } = contextWindowChoices(max, DEFAULT_LOCAL_CONTEXT_WINDOW);
+      setSizing({ spec: selected.spec, choices });
+      setSizeCursor(defaultIndex);
+      setView("context");
       return;
     }
     if (name === "backspace") {
@@ -625,7 +773,7 @@ export function ModelPicker({ source, onDone, onDiscoveryFailure }: ModelPickerP
       setCursor(0);
       return;
     }
-    const commandsLive = filter === "" && !typing;
+    const commandsLive = filterNow.current === "" && !typingNow.current;
     if (commandsLive && key.raw === "c") {
       setView("custom");
       return;
@@ -643,6 +791,13 @@ export function ModelPicker({ source, onDone, onDiscoveryFailure }: ModelPickerP
     if (printable(key.raw)) {
       setFilter((v) => v + key.raw);
       setCursor(0);
+      // A search across every provider is the moment a stale list costs a miss,
+      // so the stored lists are refreshed then: started, never awaited, and
+      // once per open however much is typed.
+      if (scope === null && !swept.current) {
+        swept.current = true;
+        sweepAccountModelsLists("search-all", { minAgeMs: LIVE_MS });
+      }
     }
   });
 
@@ -653,6 +808,37 @@ export function ModelPicker({ source, onDone, onDiscoveryFailure }: ModelPickerP
   // reconciliation tore the panel when the chrome below a banner changed shape
   // (`probe-tui-app.tsx:1455-1462` records the same failure and the same cure). A
   // loading dialog flipping to a list dialog is exactly that transition.
+
+  if (view === "context" && sizing) {
+    return (
+      <Centred width={width} height={height}>
+        <Dialog
+          key="context"
+          title="context window"
+          status={sizing.spec}
+          width={layout.width}
+          marginLeft={0}
+        >
+          {sizing.choices.map((choice, index) => (
+            <box key={choice.size} height={1} flexShrink={0}>
+              <text>
+                <span fg={tokens.accent}>{index === sizeCursor ? "▶ " : "  "}</span>
+                <span fg={tokens.text}>{choice.label}</span>
+              </text>
+            </box>
+          ))}
+          <Rule />
+          <Hints
+            hints={[
+              { key: "↑↓", label: "move" },
+              { key: "⏎", label: "launch it" },
+              { key: "esc", label: "back" },
+            ]}
+          />
+        </Dialog>
+      </Centred>
+    );
+  }
 
   if (view === "custom") {
     return (
@@ -768,6 +954,7 @@ export function ModelPicker({ source, onDone, onDiscoveryFailure }: ModelPickerP
                   note={unavailableNote(r, notEnabledLocal)}
                   cursor={r.value === here?.value}
                   inner={layout.inner}
+                  widestShortcut={widestShortcut}
                 />
               ))
             )}
@@ -800,7 +987,7 @@ export function ModelPicker({ source, onDone, onDiscoveryFailure }: ModelPickerP
               over countable work — and it disappears, leaving its row, when the last
               probe settles. */}
           {settled ? (
-            <HintRow text="" width={layout.inner} />
+            <HintRow text={lookedInHint(here)} width={layout.inner} />
           ) : (
             <LoadTasks
               tasks={tasks}
@@ -899,10 +1086,13 @@ export function ModelPicker({ source, onDone, onDiscoveryFailure }: ModelPickerP
   // amount the list is useful. Both numbers are printed: the models are what the
   // reader is choosing between, the routes are why the same name appears twice. A
   // provider view has one route in scope, so its rows ARE models and it says so.
+  const scopedStatus = notice?.title ?? `${list.rows.length} models`;
   const status =
     scope === null
       ? `${countModels(list.rows)} models · ${list.rows.length} routes · ${providers.ready.length}/${providers.total} providers`
-      : (notice?.title ?? `${list.rows.length} models`);
+      : storedCaption === null
+        ? scopedStatus
+        : `${scopedStatus} · ${storedCaption}`;
 
   // THE CROSS-PROVIDER LIST IS LABELLED AS WHAT IT IS. It used to be the screen the
   // picker opened on, so `choose a model` was the whole dialog's purpose; it is now
@@ -926,6 +1116,7 @@ export function ModelPicker({ source, onDone, onDiscoveryFailure }: ModelPickerP
             displayName={scopedName}
             width={Math.max(8, layout.inner - 2)}
             maxRows={MAX_BANNER_ROWS}
+            {...(storedRows === undefined ? {} : { stored: storedRows })}
           />
         )}
 
@@ -937,11 +1128,9 @@ export function ModelPicker({ source, onDone, onDiscoveryFailure }: ModelPickerP
           matches={shown.length}
           total={list.rows.length}
           width={layout.inner}
-          idle={
-            discovery.outcome?.kind === "rows" && discovery.outcome.providerOrdered ? "" : undefined
-          }
+          idle={orderedByProvider(storedShown ?? discovery.outcome) ? "" : undefined}
         />
-        <ColumnHeader layout={rowLayout} />
+        <ColumnHeader layout={rowLayout} last={lastColumnLabel(list.rows.map((r) => r.model))} />
 
         {/* CONTENT-SIZED, CAPPED — never `flexGrow`. A four-row Kimi fallback makes a
             short dialog; it does not make a tall dialog with fifteen rows of unpainted
@@ -1036,45 +1225,6 @@ export function ModelPicker({ source, onDone, onDiscoveryFailure }: ModelPickerP
 }
 
 /**
- * The full-height flex root that puts the dialog in the MIDDLE of the terminal.
- *
- * "why we not showing provider first and let show it in a middle of the screen".
- * The dialog used to be pinned to row one with the rest of a 45-row terminal
- * painted black below it, which is what "inline" bought — and it bought nothing,
- * because `CliRendererConfig` at `@opentui/core@0.1.107` has no `height` key, so
- * the renderer is sized to `stdout.rows` in `main-screen` mode exactly as it is in
- * the alternate screen. The region was always the whole terminal; only the dialog
- * was at the top.
- *
- * FLEXBOX, NOT SPACER BOXES. `justifyContent="center"` on a column root centres it
- * vertically and `alignItems="center"` horizontally, so neither axis needs the
- * margin arithmetic the previous build did by hand — and both re-centre on a
- * resize with no code at all. The dialog is a fixed-width, content-height flex
- * item, which is what makes it centre rather than stretch.
- */
-function Centred({
-  width,
-  height,
-  children,
-}: {
-  width: number;
-  height: number;
-  children: ReactNode;
-}): ReactNode {
-  return (
-    <box
-      flexDirection="column"
-      width={Math.max(1, Math.floor(width))}
-      height={Math.max(1, Math.floor(height))}
-      justifyContent="center"
-      alignItems="center"
-    >
-      {children}
-    </box>
-  );
-}
-
-/**
  * The prose sentence for a row, or `""`.
  *
  * `catalogModelToModelInfo` substitutes `"<provider> model"` when the catalog has
@@ -1144,6 +1294,41 @@ function factsOf(choice: PickerProviderChoice): ProviderFacts {
 
 /** The banner's half of the inline row budget. */
 const MAX_BANNER_ROWS = 5;
+
+/**
+ * Does a live outcome leave the stored list on screen?
+ *
+ * Only when the account could not be ASKED: the endpoint was unreachable, broke,
+ * or answered nothing (Devin reports a failed rpc as an empty list). A rejected
+ * or missing credential is different: the stored list belongs to an account that
+ * no longer signs, so it goes. Every answer that did arrive replaces it.
+ */
+export function keepsStoredList(outcome: PickerDiscoveryOutcome): boolean {
+  if (outcome.kind === "empty-models-catalog") return true;
+  if (outcome.kind !== "failed") return false;
+  return outcome.failure.kind !== "unauthorized" && outcome.failure.kind !== "no-credentials";
+}
+
+const HOUR_MS = 60 * 60 * 1000;
+
+/**
+ * `as of 5 h ago` for a stored list older than an hour, else `null`.
+ *
+ * Within the hour the age changes nothing a reader would do. Hours up to two
+ * days, so a list from last night does not read as `1 d`; days past that. Pure,
+ * so the caller passes the clock read at render time.
+ */
+export function listAgeCaption(fetchedAt: number, now: number): string | null {
+  const age = now - fetchedAt;
+  if (age <= HOUR_MS) return null;
+  const hours = Math.floor(age / HOUR_MS);
+  return hours < 48 ? `as of ${hours} h ago` : `as of ${Math.floor(hours / 24)} d ago`;
+}
+
+/** Rows in the provider's own order carry no `newest first` caption. */
+function orderedByProvider(outcome: PickerDiscoveryOutcome | null): boolean {
+  return outcome?.kind === "rows" && outcome.providerOrdered === true;
+}
 
 /**
  * The one status row's text, in priority order: where the cursor is in a list
@@ -1225,6 +1410,15 @@ function emptyLabel(
   if (providers.ready.length === 0 && !providers.probing) {
     return `no credential for any of the ${providers.total} providers — esc, then k, shows what each one needs`;
   }
-  if (total === 0) return `no catalog entries for ${scopedName || "these providers"}`;
+  if (total === 0) {
+    const empty = `no catalog entries for ${scopedName || "these providers"}`;
+    // The picker reads only a catalog file; a chain can still be routed without one.
+    // With a catalog file on disk, routing reads that file however the refresh went.
+    return bundledListEnabled() &&
+      catalogReachability().state === "unreachable" &&
+      readDiskCatalog() === null
+      ? `${empty} · routing uses the bundled recommended list`
+      : empty;
+  }
   return "nothing to show";
 }

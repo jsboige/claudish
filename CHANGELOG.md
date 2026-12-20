@@ -2,6 +2,1997 @@
 
 All notable changes to [Claudish](https://github.com/MadAppGang/claudish).
 
+## [15.4.0] - 2026-12-19
+
+### Documentation
+
+- update CHANGELOG.md for v15.3.3([`e28a94a`](https://github.com/MadAppGang/claudish/commit/e28a94a73eb4472269441c83c1c830137a346683))
+
+### New Features
+
+- show a banner in a running session when switching fails *(accounts)* ([`4defe22`](https://github.com/MadAppGang/claudish/commit/4defe2214a9c073cfdb123e24b93922622962271))
+- show an error banner on the switch screens when switching fails *(accounts)* ([`8e9d192`](https://github.com/MadAppGang/claudish/commit/8e9d1924acf506e7c04826596735a00196c56e65))
+
+## [15.3.3] - 2026-12-19
+
+### Bug Fixes
+
+- ask the switching session instead of refusing a switch *(accounts)* ([`3d935d5`](https://github.com/MadAppGang/claudish/commit/3d935d5df937c9378ea96801c53426c910379a66))
+
+### Documentation
+
+- update CHANGELOG.md for v15.3.2([`19ab2bd`](https://github.com/MadAppGang/claudish/commit/19ab2bdfc78021558ba24cec9a920bf70dfda7ea))
+
+## [15.3.2] - 2026-12-18
+
+### Bug Fixes
+
+- keep a failed switch's reason on screen until a key press *(accounts)* ([`d4b4595`](https://github.com/MadAppGang/claudish/commit/d4b459561fb66a80018a7fb6c8223d020bada90a))
+- ignore an MCP-only credentials file in the Claude login check *(auth)* ([`203f627`](https://github.com/MadAppGang/claudish/commit/203f627c4fd33b12a5944eef5d83ac1bc409f2fe))
+- allow a Claude switch beside an MCP-only credentials file *(accounts)* ([`edae0cd`](https://github.com/MadAppGang/claudish/commit/edae0cd7fdc2f5ddd7bacebacb58fdca144905d1))
+
+### Documentation
+
+- update CHANGELOG.md for v15.3.1([`778bffa`](https://github.com/MadAppGang/claudish/commit/778bffa3e244babd2fb5546adb2dedc4d489ddee))
+
+## [15.3.1] - 2026-12-14
+
+### Bug Fixes
+
+- derive the peer wait for replay.resize from the resize worker *(view)* ([`2ea4fa7`](https://github.com/MadAppGang/claudish/commit/2ea4fa727ee2fc6354d38b620efaec7539d7ca23))
+- send a resize again after its reply times out *(pane)* ([`5b6f5d0`](https://github.com/MadAppGang/claudish/commit/5b6f5d02d1ffe9864eb71ebaa180bfe574922536))
+
+### Documentation
+
+- update CHANGELOG.md for v15.3.0([`37fbcda`](https://github.com/MadAppGang/claudish/commit/37fbcda9cb2f0f348238b602a9ed7ace044c7f7f))
+
+## [15.3.0] - 2026-12-14
+
+### Documentation
+
+- describe the provider question claudish autoswitch asks *(accounts)* ([`eea07dc`](https://github.com/MadAppGang/claudish/commit/eea07dcff0b238e9d2af57570e6f5afbca269d34))
+- update CHANGELOG.md for v15.2.0([`3085c21`](https://github.com/MadAppGang/claudish/commit/3085c215af0f2e697dfef8fd9a1fe6587912a7fc))
+
+### New Features
+
+- ask which provider in claudish autoswitch, listing claude *(accounts)* ([`4f00832`](https://github.com/MadAppGang/claudish/commit/4f008327e0477cc5098a0fe2ed970deb3fd4ea02))
+
+## [15.2.0] - 2026-12-11
+
+### Bug Fixes
+
+- label the switch screen's f key stop or start auto-switch *(picker)* ([`38dc879`](https://github.com/MadAppGang/claudish/commit/38dc8799332bb0d510e7a83a5b80b6a906770a83))
+- hide use now on the account in use in the switch screen *(picker)* ([`ef74bda`](https://github.com/MadAppGang/claudish/commit/ef74bdac114c11c7af7498ab678f51cb6a0276a5))
+
+### Documentation
+
+- update CHANGELOG.md for v15.1.2([`91ef44b`](https://github.com/MadAppGang/claudish/commit/91ef44bd6c882beef2cfb72bb68ebdb5d91b638a))
+- describe the switch screen's a key and use now rule *(accounts)* ([`a9335fc`](https://github.com/MadAppGang/claudish/commit/a9335fccc56c884ec834d8dfaa87ce6b4731c8f0))
+
+### New Features
+
+- add an account with a on the claudish autoswitch screen *(accounts)* ([`348815b`](https://github.com/MadAppGang/claudish/commit/348815b455ccd5b96620becce9be4732162ee01b))
+
+## [15.1.2] - 2026-12-11
+
+### Bug Fixes
+
+- add Claude Code's login when autoswitch opens with no Claude rows *(accounts)* ([`24840d8`](https://github.com/MadAppGang/claudish/commit/24840d8b4df42c42ea171a612983f2c3c45621f0))
+
+### Documentation
+
+- update CHANGELOG.md for v15.1.1([`3852297`](https://github.com/MadAppGang/claudish/commit/385229716030290df6d736fe23e3a43632db6bfe))
+
+## [15.1.1] - 2026-12-11
+
+### Bug Fixes
+
+- stop a team call still in preflight when the MCP server shuts down *(team)* ([`c992eee`](https://github.com/MadAppGang/claudish/commit/c992eeefe2edfaf60997068bce7244d5be72b861))
+- wait for output.log to close in SessionManager.shutdownAll *(mcp)* ([`219e04a`](https://github.com/MadAppGang/claudish/commit/219e04ad0ba320cf56ac0c97df6ce6b13c72a453))
+- drive a safe boot dialog, hold the rest for the caller to answer *(mcp)* ([`98e9e09`](https://github.com/MadAppGang/claudish/commit/98e9e09b93b5b1ba54432a17b64e593014417c99))
+
+### Documentation
+
+- update CHANGELOG.md for v15.1.0([`aa94863`](https://github.com/MadAppGang/claudish/commit/aa94863c65fa1080f5435579fa9e359bd6830b39))
+
+## [15.1.0] - 2026-12-10
+
+### Bug Fixes
+
+- check the Keychain login when .credentials.json has none *(release)* ([`400a1d0`](https://github.com/MadAppGang/claudish/commit/400a1d0fec28c0a9e516737face25a7aaf121c71))
+- build the switch screen's forecast on the fresh usage reads *(accounts)* ([`6b93328`](https://github.com/MadAppGang/claudish/commit/6b933285917bac3aab9b92c96244621982b2ed1f))
+
+### Documentation
+
+- update CHANGELOG.md for v15.0.0([`783c30c`](https://github.com/MadAppGang/claudish/commit/783c30c8f5b39e9e1e24cdb376ff465dfb80395f))
+
+### New Features
+
+- show the switch claude screen's sections and history as tabs *(accounts)* ([`c1f7699`](https://github.com/MadAppGang/claudish/commit/c1f769968e9eb6c362f27ecff724040e013d2999))
+
+## [15.0.0] - 2026-12-10
+
+### ⚠ BREAKING CHANGES
+
+- the default switch-at for every pool is now 100%. Codex accounts previously switched at 90%. To keep that, set *(accounts)* ([`f243ee3`](https://github.com/MadAppGang/claudish/commit/f243ee3511495d689d5e29dc977410c4fcd570f5))
+
+### Documentation
+
+- update CHANGELOG.md for v14.32.6([`173d636`](https://github.com/MadAppGang/claudish/commit/173d636ab8e9ad16fd650c77d8842a3744970a09))
+
+### New Features
+
+- add the auto-switch screen to switch claude *(accounts)* ([`f243ee3`](https://github.com/MadAppGang/claudish/commit/f243ee3511495d689d5e29dc977410c4fcd570f5))
+- add a per-window usage maximum to each Claude account *(accounts)* ([`3a6475d`](https://github.com/MadAppGang/claudish/commit/3a6475d51a2c9108eccec029fe98ef3f26ee905d))
+
+## [14.32.6] - 2026-12-06
+
+### Bug Fixes
+
+- extend the prompt deadline while a slow slot draws typed text *(team)* ([`ee68650`](https://github.com/MadAppGang/claudish/commit/ee686503d0c834d825c4568c594b0ef17f447b54))
+
+### Documentation
+
+- update CHANGELOG.md for v14.32.5([`fce98c3`](https://github.com/MadAppGang/claudish/commit/fce98c354d5b6c4d9204cc18221386ad35498a24))
+
+## [14.32.5] - 2026-12-05
+
+### Documentation
+
+- update CHANGELOG.md for v14.32.4([`a0d99b1`](https://github.com/MadAppGang/claudish/commit/a0d99b1ec39378bcb3f324d8114a3ebd33bc5789))
+
+### New Features
+
+- record refused Claude switches and report switchBlocked *(accounts)* ([`8596e61`](https://github.com/MadAppGang/claudish/commit/8596e61557726949f9918d5d690ad5a7980349a5))
+- write approvedAccountMoves before an automatic Claude switch *(accounts)* ([`a170709`](https://github.com/MadAppGang/claudish/commit/a170709cd9e2a45f0f26258c557d19a81df517e6))
+
+## [14.32.4] - 2026-12-05
+
+### Bug Fixes
+
+- keep an unresolved rotation journal when a renewal send is refused *(accounts)* ([`870fa52`](https://github.com/MadAppGang/claudish/commit/870fa52e47b70e7f834da368c31425d76d55bc9f))
+- check Claude Code's item and the target before each renewal request *(accounts)* ([`fd29707`](https://github.com/MadAppGang/claudish/commit/fd29707e6c31bd64f0ffa8e07ea94b9498fb1122))
+- verify every saved Claude login not proven current before a switch *(accounts)* ([`a59c8ea`](https://github.com/MadAppGang/claudish/commit/a59c8eaca80b27790a687a1e219d0e6921a41aac))
+- refresh a displaced row's saved login before switch claude writes it *(accounts)* ([`b187c32`](https://github.com/MadAppGang/claudish/commit/b187c32e36685801fc8ea62a13326fdd388a134a))
+- stop a killed advisory step's processes before the next step *(release)* ([`3a19b28`](https://github.com/MadAppGang/claudish/commit/3a19b28d4c9243ffb4882b7cb78b2febf589baba))
+- continue the nightly run when an advisory step is killed *(release)* ([`513d02e`](https://github.com/MadAppGang/claudish/commit/513d02e170e94ffd4fa5ec5b6e97ec72ecd37a5c))
+- alert on the nightly facts check only from its own report *(release)* ([`ee04c58`](https://github.com/MadAppGang/claudish/commit/ee04c58a61c01e0a36bf0395ac4d06b1aae93f4d))
+
+### Documentation
+
+- update CHANGELOG.md for v14.32.3([`bda746d`](https://github.com/MadAppGang/claudish/commit/bda746df985b4707ef7c8ff2191ae6b2bf834157))
+
+### New Features
+
+- write a RED marker when the facts check fails two nights running *(release)* ([`0ce3bd4`](https://github.com/MadAppGang/claudish/commit/0ce3bd4accd894dbb5442911fd5d45d54309006b))
+- check npm's latest Claude Code facts in every nightly part *(release)* ([`51761b4`](https://github.com/MadAppGang/claudish/commit/51761b4a2317382b72ac66c1225e8c7fed6f3e75))
+
+## [14.32.3] - 2026-12-05
+
+### Bug Fixes
+
+- say how to recover in the Claude Code facts refusal *(accounts)* ([`d0c3d5c`](https://github.com/MadAppGang/claudish/commit/d0c3d5c1627f1efc4a088cc58e1231292bfa79d4))
+- check Claude Code facts before login claude runs its login *(accounts)* ([`1915131`](https://github.com/MadAppGang/claudish/commit/1915131dfda88a2fdf3913a93d262ff896ec3202))
+- accept Claude Code 2.1.336 and 2.1.337 in the facts check *(accounts)* ([`2fb3e47`](https://github.com/MadAppGang/claudish/commit/2fb3e47ee47cf5be1befc9384bceaae844e289ec))
+
+### Documentation
+
+- record the 2.1.336 keys and 2.1.337 lock window facts *(accounts)* ([`ef278c1`](https://github.com/MadAppGang/claudish/commit/ef278c194dd70c089729e8f51b873c601b07f08b))
+- update CHANGELOG.md for v14.32.2([`8d07323`](https://github.com/MadAppGang/claudish/commit/8d07323de4f108ff1449d9b7318c84abd5b99c4c))
+
+## [14.32.2] - 2026-12-02
+
+### Bug Fixes
+
+- pin magmux v0.20.7 in .github/magmux.env *(pane)* ([`4078654`](https://github.com/MadAppGang/claudish/commit/407865451f89684eb50af447d0f0e4831c53d430))
+- match npm view's "npm error code E404" line exactly *(release)* ([`4344615`](https://github.com/MadAppGang/claudish/commit/434461511e22dd4d3182f5156195dcac693cfecc))
+- retry npm publish on the duplicate transparency-log 409 *(release)* ([`9626605`](https://github.com/MadAppGang/claudish/commit/9626605063d35e79e2782bd282b49e0c85ee2041))
+- raise the routing review --max-turns from 60 to 120 *(release)* ([`307631f`](https://github.com/MadAppGang/claudish/commit/307631fd3c0a60d4833b6fa4c3794f9d898ec75f))
+
+### Documentation
+
+- record what magmux 0.20.6 and 0.20.7 fix in the empty box *(pane)* ([`2444b09`](https://github.com/MadAppGang/claudish/commit/2444b096b110e5443707564aecc5862a8e8c7155))
+- update CHANGELOG.md for v14.32.1([`78d5c48`](https://github.com/MadAppGang/claudish/commit/78d5c48314daf40897986bf8096b068a5130d227))
+
+### Refactoring
+
+- state the MAX_TURNS rationale without its history *(release)* ([`824550b`](https://github.com/MadAppGang/claudish/commit/824550b4e0af347469d643d60766ddecf77b82f9))
+
+## [14.32.1] - 2026-12-02
+
+### Bug Fixes
+
+- pin magmux v0.20.6 in .github/magmux.env *(pane)* ([`0454044`](https://github.com/MadAppGang/claudish/commit/0454044468dab461aebdbcdf0f990e1baa6108cd))
+
+### Documentation
+
+- name test:macos, not test.yml, as the pane run against the pin *(pane)* ([`3e535fe`](https://github.com/MadAppGang/claudish/commit/3e535fed9ce1e8f9de6827d53493923fc7878fe3))
+- update CHANGELOG.md for v14.32.0([`5c439cb`](https://github.com/MadAppGang/claudish/commit/5c439cbcae0b5ae5cb779c0738662c447c7a2d54))
+
+## [14.32.0] - 2026-12-02
+
+### ⚠ BREAKING CHANGES
+
+- `claudish account`, `claudish logout` and `claudish quota` are removed with no alias, and `claudish stats on|off|status|reset` is now `claudish telemetry stats on|off|status|reset`. *(accounts)* ([`7a32cd5`](https://github.com/MadAppGang/claudish/commit/7a32cd5bf5a82d3f17c658a41ed7ec3c402a3d26))
+
+### Bug Fixes
+
+- refuse a typed openrouter@ chain element outside the bundled list *(routing)* ([`61c94e2`](https://github.com/MadAppGang/claudish/commit/61c94e28b26ad0d53ebe9539e3158916ac789d24))
+- refuse an explicit openrouter@ spec outside the bundled list offline *(routing)* ([`15509fc`](https://github.com/MadAppGang/claudish/commit/15509fc69d14e0319a131ff66ebb1e6b383a9a45))
+- read the bundled recommended list before a stored one offline *(mcp)* ([`592551e`](https://github.com/MadAppGang/claudish/commit/592551ecdc0474d8432bb05498c641e28e6df62e))
+- delete a removed Claude account's saved oauthAccount block *(accounts)* ([`786f0b6`](https://github.com/MadAppGang/claudish/commit/786f0b6e77c61f75ee2571618b278790aa735243))
+- switch without a y/N question when the account is chosen in the selector *(accounts)* ([`d54eaf1`](https://github.com/MadAppGang/claudish/commit/d54eaf184b56f9cedd7d2dc4f611c6affc7e483f))
+- name a Claude account added from the selector by its email *(accounts)* ([`e70bc68`](https://github.com/MadAppGang/claudish/commit/e70bc68a68cbff39da2e9b8b98ac374f4b71e6ee))
+- treat esc in the Claude login dialog as a cancel, not a failure *(accounts)* ([`9d00556`](https://github.com/MadAppGang/claudish/commit/9d00556db76575a49543d7c5a4e5131b3488da6d))
+- print nothing when the account selector is left with esc *(accounts)* ([`219f92e`](https://github.com/MadAppGang/claudish/commit/219f92e869a9ec9f59e4100278f930e214744ec0))
+- label the c key "copy table" in the account selector *(picker)* ([`9c05a76`](https://github.com/MadAppGang/claudish/commit/9c05a7699734ec6024192fdec5cc531235fe45ce))
+- show ∞ for a usage window that has not started *(accounts)* ([`f862e21`](https://github.com/MadAppGang/claudish/commit/f862e21c5e3d6359c403c845f13c7333152e49d7))
+- clear the account selector's screen when it closes *(picker)* ([`8c84e78`](https://github.com/MadAppGang/claudish/commit/8c84e7873ecb42215e8f77008dc02d9306935d47))
+- log in a relogin required account on switch instead of switching *(accounts)* ([`e1bf3cc`](https://github.com/MadAppGang/claudish/commit/e1bf3ccb2294d6939d330234040e5b287b9fe500))
+- put each dropped column on its own line in the status area *(picker)* ([`f6496da`](https://github.com/MadAppGang/claudish/commit/f6496dab1cd33cf2c554ebcf07ed89a1f5663c9b))
+- label dropped columns in a status area below the rule *(picker)* ([`46633dd`](https://github.com/MadAppGang/claudish/commit/46633dde8546f2bd0c45d6c352e6b516d5278157))
+- show the copy notice dim and hide it after 2 seconds *(picker)* ([`a59ab11`](https://github.com/MadAppGang/claudish/commit/a59ab1107557e0465eaa01d918131c874601efea))
+- show reset time in the 5H and 7D columns *(accounts)* ([`f046559`](https://github.com/MadAppGang/claudish/commit/f046559644cf79f62f01c3c87fa6c074afa8f6b5))
+- drop PLAN, then ORGANIZATION, when the account list is too wide *(picker)* ([`5a22e08`](https://github.com/MadAppGang/claudish/commit/5a22e084c79a7497efb8b656c2255cdd41943bec))
+- name a Claude Team plan Team when it has no display name *(accounts)* ([`9758851`](https://github.com/MadAppGang/claudish/commit/9758851128f44e9baba445fbe1d0231c24eb656e))
+- keep relogin required while the pool retries a rejected login *(accounts)* ([`279f121`](https://github.com/MadAppGang/claudish/commit/279f12141e49044c420a3095fabd09f872ae127a))
+- head the usage columns 5H and 7D and colour the account by status *(accounts)* ([`21de702`](https://github.com/MadAppGang/claudish/commit/21de702e51dfa06b2f11a75acb3926d66e91676f))
+- adopt a login another tool put into Claude Code's item *(accounts)* ([`ca75c72`](https://github.com/MadAppGang/claudish/commit/ca75c72f932da7761eedc18543011f70ae2eb53d))
+- name the reset columns RESET 5H and RESET 7D *(accounts)* ([`ff61847`](https://github.com/MadAppGang/claudish/commit/ff61847e9be375441e74b8ff8609103c213569e9))
+- show the Claude plan as Ultra, not Claude Ultra *(accounts)* ([`1b3dd7b`](https://github.com/MadAppGang/claudish/commit/1b3dd7b8c259deddba9e2122579a20c2a856a738))
+- let switch claude pick the active row and drop the repeated login line *(accounts)* ([`2690c1a`](https://github.com/MadAppGang/claudish/commit/2690c1a0c5a51d986635b47aa592f28479286e0f))
+- shorten ORGANIZATION first when the account list is too wide *(picker)* ([`e9aea94`](https://github.com/MadAppGang/claudish/commit/e9aea94292f53c5a3e8f8b026768b671552ed3d6))
+- show relogin required, not login mismatch, in usage claude *(accounts)* ([`0cf12c2`](https://github.com/MadAppGang/claudish/commit/0cf12c29db8e5422a7f5581b601e55c69190d247))
+- paint active green and relogin required amber in the selector *(picker)* ([`8c0b790`](https://github.com/MadAppGang/claudish/commit/8c0b790424d8e1e29a6e59a7697f5cd24b0564a2))
+- open no account list before login claude and add claude *(accounts)* ([`6609783`](https://github.com/MadAppGang/claudish/commit/6609783612f79b14fc9bfe890ee1e036bb001cd1))
+- read Claude rows missing plan or org name in usage *(accounts)* ([`d5d6f41`](https://github.com/MadAppGang/claudish/commit/d5d6f414d4a242e7866b3e1430037f50880d79ef))
+- keep orgName, planName and organizationUuid on read *(accounts)* ([`9522cc4`](https://github.com/MadAppGang/claudish/commit/9522cc45b69a4e021af17170507bb6ce87de5ef1))
+- remove the claude-swap notice from switch, add and login *(accounts)* ([`8c6aec7`](https://github.com/MadAppGang/claudish/commit/8c6aec7f400bd8c1b9c3c7a05e33721c33935600))
+- show login mismatch when item and oauthAccount differ *(accounts)* ([`2c09d1d`](https://github.com/MadAppGang/claudish/commit/2c09d1d6c47b2a22f16a996b14f32ff37f803c4c))
+- check oauthAccount too in the after-change check *(accounts)* ([`bb0883d`](https://github.com/MadAppGang/claudish/commit/bb0883d0db41ae8de5cf33f2b17ed535503c934a))
+- replace oauthAccount in Claude Code's config at switch *(accounts)* ([`a8f2928`](https://github.com/MadAppGang/claudish/commit/a8f29282c87baabe5932e3760189ac5df43b9723))
+- write T's stored Claude login at switch without refresh *(accounts)* ([`6f2e671`](https://github.com/MadAppGang/claudish/commit/6f2e6719f04507c377de00740b76bbbd72392f09))
+- leave a Claude row's plan empty when no plan name is saved *(accounts)* ([`2148189`](https://github.com/MadAppGang/claudish/commit/2148189c579420e6f4aad4a7415a67a1a156c13c))
+- print one line for switch, add and login claude *(accounts)* ([`46fb533`](https://github.com/MadAppGang/claudish/commit/46fb5331eba75ad4a7fe049eae415a9abdcbb4a0))
+- save profile fields onto older Claude rows on every profile read *(accounts)* ([`56c8856`](https://github.com/MadAppGang/claudish/commit/56c8856815bea57bc07d7ca81a033110602158cb))
+- fail login and switch when another program reverts the login *(accounts)* ([`50e837b`](https://github.com/MadAppGang/claudish/commit/50e837b26bccb48e4edc4e69f9a8cdd2874662b2))
+- word Claude login, switch and remove messages plainly *(accounts)* ([`3c88a93`](https://github.com/MadAppGang/claudish/commit/3c88a937bf94eb45dd512820c9a8026246cdd261))
+- update an existing item without -T to avoid a password prompt *(keychain)* ([`cf17646`](https://github.com/MadAppGang/claudish/commit/cf1764681309e3a2354dbb127d442e3e788a555b))
+- name the cause when a Claude row's usage read finds no token *(accounts)* ([`d6a7a25`](https://github.com/MadAppGang/claudish/commit/d6a7a2592ab15ef8bae59499ab3b938951e7ba6c))
+- ask the Claude owned-accounts notice once for every verb *(accounts)* ([`1f97335`](https://github.com/MadAppGang/claudish/commit/1f973354de2b6ac41238b5e90e040f249df99743))
+- name a Claude plan from plan_display_name as Claude Code does *(accounts)* ([`2990d1a`](https://github.com/MadAppGang/claudish/commit/2990d1af8ced18379413389a3c7b76a8eb2bc9d4))
+- give claudish the Claude account an adoption displaces *(accounts)* ([`beb0e33`](https://github.com/MadAppGang/claudish/commit/beb0e333a4109655bec23e168d4544217aa61156))
+- centre the account selector and fit its width to the rows *(picker)* ([`440ee3f`](https://github.com/MadAppGang/claudish/commit/440ee3f19cba5d8fa7d486c50bf1ce221ffdc9f8))
+- identify a Claude account by account and organization *(accounts)* ([`6803b9c`](https://github.com/MadAppGang/claudish/commit/6803b9c9f1e5939f8468ee9d900214d5f378aa8a))
+- write Claude Code's item in argv above the line limit *(accounts)* ([`496af0b`](https://github.com/MadAppGang/claudish/commit/496af0b26bd40fd2d65f7efdf64cbaa17a28eec3))
+- answer usage --json with loggedIn false when logged out *(accounts)* ([`623066a`](https://github.com/MadAppGang/claudish/commit/623066af89fcbb8667f8c83de43c128e04449a57))
+- start the follow child from the running build, not PATH *(accounts)* ([`d205ec1`](https://github.com/MadAppGang/claudish/commit/d205ec1cf3760cfad44f27d690a94e815f568bad))
+- recheck the follow setting after the switch's locked read *(accounts)* ([`17e463f`](https://github.com/MadAppGang/claudish/commit/17e463f5fe051458e6a8d46f539053281818aa51))
+- check Claude Code's item under the gate in add and login *(accounts)* ([`4ad2046`](https://github.com/MadAppGang/claudish/commit/4ad204641e0f9e4979c686a8c68560208941677b))
+- re-read the switch journal under recovery's gates *(accounts)* ([`928e0af`](https://github.com/MadAppGang/claudish/commit/928e0afb0eb55157d53ae231c77bde1a3d184d6f))
+- hash nested helpers in the Claude Code facts check *(accounts)* ([`56ce601`](https://github.com/MadAppGang/claudish/commit/56ce6013c9e8e24dc389b2308e213afb403ef2e0))
+- start automatic follow only on an interactive launch *(accounts)* ([`4a08970`](https://github.com/MadAppGang/claudish/commit/4a08970309c182e28a8a526ba48f37bae0c6f1d7))
+- spawn `add|remove|switch codex` from the config account keys *(tui)* ([`0cf2d6c`](https://github.com/MadAppGang/claudish/commit/0cf2d6c184389bdfff67429915d4f3f697dd40c4))
+- print JSON for `usage <provider> --json` on single logins *(accounts)* ([`d7b787e`](https://github.com/MadAppGang/claudish/commit/d7b787ec51676b962cafafc1d4722451eb2650a5))
+- refuse an email that several accounts share *(accounts)* ([`424e0a1`](https://github.com/MadAppGang/claudish/commit/424e0a1f29fe567394112070ed26dafd1c2aa8a1))
+- run the single-account login for `login codex` with no rows *(codex)* ([`16084b0`](https://github.com/MadAppGang/claudish/commit/16084b0935d638d84fccc0293c62493a221d70d9))
+- name the legacy Codex login by its label in account verbs *(codex)* ([`0b2fc4a`](https://github.com/MadAppGang/claudish/commit/0b2fc4ab647764dd8af2c2418cd15efaee79cbe9))
+- hash the helpers each Claude Code lock window calls *(accounts)* ([`8bee4c1`](https://github.com/MadAppGang/claudish/commit/8bee4c1a2c4baf438004919ba8ca46ad276e77e3))
+- add setFollow so switch claude --follow on|off works *(accounts)* ([`a01ba71`](https://github.com/MadAppGang/claudish/commit/a01ba718635dec0cb6427ffa53184e569bd23836))
+- refuse an import whose row was removed during the wait *(accounts)* ([`fb1340e`](https://github.com/MadAppGang/claudish/commit/fb1340e06aa6aef250fd2ee0594bdee77ea01512))
+- refuse a keychain file while the search list names one *(accounts)* ([`056d2b4`](https://github.com/MadAppGang/claudish/commit/056d2b44e2e3b67ed2e9df523e1edb11afdc99d0))
+- bind the login file writer to the locked read's file *(accounts)* ([`9be9528`](https://github.com/MadAppGang/claudish/commit/9be9528472e2ead3b28969027ab1e878731bd792))
+- check state.lock again before renaming state.json *(accounts)* ([`1599d90`](https://github.com/MadAppGang/claudish/commit/1599d90bf71c9a8d4fc0873458f2c499cf9aa951))
+- recheck the journal before import removes left locks *(accounts)* ([`2ee90fc`](https://github.com/MadAppGang/claudish/commit/2ee90fcbc0a717b253522eb21494dfd2d23dd8e4))
+- keep one Claude Code lock record per config dir and hold *(accounts)* ([`3a00878`](https://github.com/MadAppGang/claudish/commit/3a008786fa716325f6be646f8c95c494b2791488))
+- name the checked Claude Code binary in the facts refusal *(accounts)* ([`d623970`](https://github.com/MadAppGang/claudish/commit/d6239702a9d821baa043d80f9cf0c5a6da3cbbe3))
+- run security with the environment the grant checked *(accounts)* ([`fa4c039`](https://github.com/MadAppGang/claudish/commit/fa4c039fe9061914e3f6acbd14002c83594ac7a4))
+- read a taken Claude Code lock's age on the grant's clock *(accounts)* ([`c611c1f`](https://github.com/MadAppGang/claudish/commit/c611c1f12a36571480dd7293c09ca3bc3e88010f))
+- show a Claude account's uuid when it has no email *(accounts)* ([`ee0e014`](https://github.com/MadAppGang/claudish/commit/ee0e0144a9f9d141d93f9d6bdd482619926a9191))
+- take over an owner-absent claude-code row at login *(accounts)* ([`af413be`](https://github.com/MadAppGang/claudish/commit/af413bef8075040aa03ad165b613d494e78390d8))
+- catch EPIPE on the security -i writer's stdin *(accounts)* ([`a2d55b1`](https://github.com/MadAppGang/claudish/commit/a2d55b1e6fd6b31314d67dd163daf05e310f95eb))
+- bound the writer's line submission by the 4.5 s deadline *(accounts)* ([`0bf33f2`](https://github.com/MadAppGang/claudish/commit/0bf33f2e53730dbedb1b246a3a64d9d78c943397))
+- refuse claude disable and remove with unreadable state *(accounts)* ([`4ecd93b`](https://github.com/MadAppGang/claudish/commit/4ecd93b57170bec9bb24e80e83de13f945f29459))
+- name the item's account from the read the switch saves *(accounts)* ([`83313eb`](https://github.com/MadAppGang/claudish/commit/83313eb894e0313f386e7066c6dc73e5cefa6f78))
+- close only the exact handoff journal import kept *(accounts)* ([`fcfc6eb`](https://github.com/MadAppGang/claudish/commit/fcfc6eb9181572abeb77910fafbcfcbb21ab3518))
+- send no native retry once the bearer is unattributed *(accounts)* ([`5806f81`](https://github.com/MadAppGang/claudish/commit/5806f8157eb96d0357a8573a0cd75172b18576f9))
+- recheck a store lease's owner before the native request *(accounts)* ([`d41245d`](https://github.com/MadAppGang/claudish/commit/d41245df17163d74b4653b783c3e4d846e0122cc))
+- refuse a switch whose write created Claude Code's item *(accounts)* ([`230f56c`](https://github.com/MadAppGang/claudish/commit/230f56cff9dbd1d9b1c5dcf61a527e701ca52c99))
+- refuse a linked or replaced Claude Code login file *(accounts)* ([`ea219d1`](https://github.com/MadAppGang/claudish/commit/ea219d1fe810a83013882d7e9808387d0d149166))
+- refuse the keychain-file grant under the real HOME *(accounts)* ([`28d87fe`](https://github.com/MadAppGang/claudish/commit/28d87fe00f93558d4da6a62ae20cc40692e1a73d))
+- remove lock directories a stopped account use left behind *(accounts)* ([`012cd2c`](https://github.com/MadAppGang/claudish/commit/012cd2c2066aa34108c49c6883066410fc4f289d))
+- build the Claude Code item grant only for add and login *(accounts)* ([`58fd430`](https://github.com/MadAppGang/claudish/commit/58fd430f44a730c322c1bbd3e77df656162062e8))
+- refuse a redirect from the token host in the refresh POST *(accounts)* ([`ca19659`](https://github.com/MadAppGang/claudish/commit/ca19659cf86499e834c1680bec88085a7f7ac239))
+- recheck the keychain file's conditions after security replaces it *(accounts)* ([`48591e5`](https://github.com/MadAppGang/claudish/commit/48591e5c97c3ef46d350cb8bfbc2f8340609bd3b))
+
+### Documentation
+
+- update CHANGELOG.md for v14.31.1([`9d482d1`](https://github.com/MadAppGang/claudish/commit/9d482d1b7a0d7485f20d9e471181056945cc498c))
+- document the oauthAccount write at switch claude *(accounts)* ([`8af2f44`](https://github.com/MadAppGang/claudish/commit/8af2f44491898bd840572e56742d826b6f405235))
+- keep H Claude Code-held after a crash past the save step *(accounts)* ([`77337c1`](https://github.com/MadAppGang/claudish/commit/77337c1b9c7fed72a4be8e5e1db8bd3ff13dd910))
+- record the owner-check-to-fetch interval as a known gap *(accounts)* ([`83175c7`](https://github.com/MadAppGang/claudish/commit/83175c7eed363affd594d42edf42f12ca7247056))
+- describe helper resolution in the Claude Code facts check *(accounts)* ([`9f4b6d9`](https://github.com/MadAppGang/claudish/commit/9f4b6d9ba39cf62ee53caef47d592209d9dc30b1))
+- list which handler writes ledger rows for each provider *(accounts)* ([`46036c8`](https://github.com/MadAppGang/claudish/commit/46036c84d61795811e02083689b835961ac1f819))
+- document automatic follow, its window and the H-E gap *(accounts)* ([`80debc0`](https://github.com/MadAppGang/claudish/commit/80debc01231ad544cce28901d2092e591d398aff))
+- say in help that follow stays suspended after an exit 3 *(accounts)* ([`486c269`](https://github.com/MadAppGang/claudish/commit/486c269265fe0dfd79b30bba6e01cec09b9352e2))
+- correct four statements on the Claude switch and import *(accounts)* ([`9bdef60`](https://github.com/MadAppGang/claudish/commit/9bdef602629b5f84969a9de74b3921e7f71a75fb))
+- describe the Claude verbs in the account-command header *(accounts)* ([`0b0e241`](https://github.com/MadAppGang/claudish/commit/0b0e24163693cbebe8e89451aa047dfd584496f2))
+- describe the keychain file recheck after security replaces the file *(accounts)* ([`6250096`](https://github.com/MadAppGang/claudish/commit/62500969ef319233dc5d3e7391c5cf8d952f5bfa))
+- document the Claude pool and account use claude as built *(accounts)* ([`b83fb02`](https://github.com/MadAppGang/claudish/commit/b83fb02069c0ccfa69427f55111e2a87511f8a41))
+
+### New Features
+
+- remove an account from the account selector with d *(accounts)* ([`b1d8e83`](https://github.com/MadAppGang/claudish/commit/b1d8e835f97694ff92f98e2fd9518847285ff5fd))
+- show the Claude login's progress inside the account selector *(accounts)* ([`6755c7e`](https://github.com/MadAppGang/claudish/commit/6755c7e6d21eef66594b3aa22fad3e0edc6e734b))
+- add an account from the switch claude selector with `a` *(accounts)* ([`cea9b56`](https://github.com/MadAppGang/claudish/commit/cea9b56429745365470609b384a82654ac2a465d))
+- reopen the account selector after a switch or login *(accounts)* ([`7617d5b`](https://github.com/MadAppGang/claudish/commit/7617d5b58f47ec209dd3b83ea077a7c1f063dd05))
+- badge the week reset when an account should be used first *(accounts)* ([`2598313`](https://github.com/MadAppGang/claudish/commit/2598313e22f790bcfe114673d40bf7f07def69dd))
+- draw the claudish wordmark above the account selector *(picker)* ([`78dabbd`](https://github.com/MadAppGang/claudish/commit/78dabbdcf2abce727ee1f2267128e2c5f3979d41))
+- copy a mouse selection in the account selector on release *(picker)* ([`e774a5c`](https://github.com/MadAppGang/claudish/commit/e774a5c189e88fefb87ba7fe6c1048efdc76e2f9))
+- copy the account list as a Markdown table with c *(picker)* ([`2756653`](https://github.com/MadAppGang/claudish/commit/2756653ead4bc2c20b9a0df07d7e05d1dad35735))
+- show relogin required in the usage STATUS column *(accounts)* ([`f1515fa`](https://github.com/MadAppGang/claudish/commit/f1515fa998604035c3eb40c2922b9b5e2b571420))
+- log why a Claude usage read saved no profile fields *(accounts)* ([`ee7cfa6`](https://github.com/MadAppGang/claudish/commit/ee7cfa674d2f0cc48c02f80f73fef3e9e89f805b))
+- check Claude Code's oauthAccount code before a switch *(accounts)* ([`e6e1003`](https://github.com/MadAppGang/claudish/commit/e6e10038c2cac026947db6adbf014a9f09bf023c))
+- warn when claude-swap keeps the same Claude logins *(accounts)* ([`d171c65`](https://github.com/MadAppGang/claudish/commit/d171c65e17e0e9819394b7b6d6bb1931db2e12d8))
+- keep each Claude account's oauthAccount block at add *(accounts)* ([`e54d8f0`](https://github.com/MadAppGang/claudish/commit/e54d8f088e0e33b8d2e3e9db0474ecf220b690d8))
+- show usage as one table, with details under --verbose *(accounts)* ([`e76fb15`](https://github.com/MadAppGang/claudish/commit/e76fb15860655a8d456fdde779b8aa975694304e))
+- show email, organization, plan and resets in selector rows *(accounts)* ([`995c7a3`](https://github.com/MadAppGang/claudish/commit/995c7a31ff5d8198d0d51353c14c8992aa7d0e9c))
+- keep a Claude account's organization name as orgName *(accounts)* ([`2f5c2fe`](https://github.com/MadAppGang/claudish/commit/2f5c2fe185d47800da122b1ed455404ab104b2aa))
+- read each Claude account's usage for the selector *(accounts)* ([`2b5e389`](https://github.com/MadAppGang/claudish/commit/2b5e389ed42739a7ab8a8f443e68998f7dd24ce2))
+- read Claude plan windows from /api/oauth/usage *(accounts)* ([`7b13331`](https://github.com/MadAppGang/claudish/commit/7b13331e2f70ea9fd04f95cbae3d95c69da47a14))
+- run claude auth login for add and login claude *(accounts)* ([`c36cd67`](https://github.com/MadAppGang/claudish/commit/c36cd67eab47183181bdd8c482cc94b7742eda62))
+- write ledger rows for Claude account pool requests *(accounts)* ([`62f74bd`](https://github.com/MadAppGang/claudish/commit/62f74bdf6023f83f67882088c65b695bc5d89aa9))
+- write ledger rows for single-login provider requests *(accounts)* ([`8c6bde4`](https://github.com/MadAppGang/claudish/commit/8c6bde41146d9e102abfab2356696aa5ccf429f2))
+- accept single-login providers in usage ledger rows *(accounts)* ([`1a63538`](https://github.com/MadAppGang/claudish/commit/1a63538e80fb3f418b6ba20d3faae586991be43a))
+- answer H's quota 429 in the follow window as transient *(accounts)* ([`319c017`](https://github.com/MadAppGang/claudish/commit/319c017534cef187fd00ee844f53710e318ae9e8))
+- start a follow child when T serves while H is exhausted *(accounts)* ([`f00a670`](https://github.com/MadAppGang/claudish/commit/f00a670185d15014d2b77661265ad3a6474a3dda))
+- show lastFollow and followSuspended in usage claude *(accounts)* ([`3ab26bb`](https://github.com/MadAppGang/claudish/commit/3ab26bb0278fc85e2eb8082432474397aad73f2c))
+- suspend automatic follow after a switch claude exit 3 *(accounts)* ([`938bf0e`](https://github.com/MadAppGang/claudish/commit/938bf0ef78d6f8bed62896355f90fd905932c71a))
+- run switch claude --if-exhausted as an automatic follow *(accounts)* ([`b7046da`](https://github.com/MadAppGang/claudish/commit/b7046daed2246d33f8fb44a44e3bb1bbc42e10d2))
+- accept subscriptionAccounts follow for Claude accounts *(accounts)* ([`d1046e6`](https://github.com/MadAppGang/claudish/commit/d1046e6f8b0516be54f6096e5d5e09ba51ad95c1))
+- add StateStore.commitFollow for the follow fields *(accounts)* ([`edfdf2f`](https://github.com/MadAppGang/claudish/commit/edfdf2f02402c5ab422f78f8d76020b36d9fb818))
+- add the OpenTUI account selector for unnamed accounts *(accounts)* ([`7ad50b5`](https://github.com/MadAppGang/claudish/commit/7ad50b56fdbf336eecf14bef4bf6101b50d7c976))
+- show per-account spending from the ledger in stats *(accounts)* ([`e71d1b4`](https://github.com/MadAppGang/claudish/commit/e71d1b404760c51611ab3b3a71c5c9e24350f1bd))
+- replace account, logout and quota with account verbs *(accounts)* ([`7a32cd5`](https://github.com/MadAppGang/claudish/commit/7a32cd5bf5a82d3f17c658a41ed7ec3c402a3d26))
+- add claudish telemetry stats for usage-stats consent *(telemetry)* ([`9ab5855`](https://github.com/MadAppGang/claudish/commit/9ab5855f65f881deab0d722f1062a6f6b8eb8cd7))
+- add the account verb table, grammar and dispatcher *(accounts)* ([`a805d19`](https://github.com/MadAppGang/claudish/commit/a805d19af01c63d00eaedd23f3490a90904239d5))
+- recover an open handoff in account import claude *(accounts)* ([`bb3733f`](https://github.com/MadAppGang/claudish/commit/bb3733f424975514b02b9f7eef106e96b5cabbaa))
+- add claudish account use claude and --resume *(accounts)* ([`c60cb78`](https://github.com/MadAppGang/claudish/commit/c60cb784192738f0e7cb69d2eeaaca700e9751f7))
+- add the handoff fault names to CLAUDISH_ACCOUNTS_FAULT *(accounts)* ([`786460f`](https://github.com/MadAppGang/claudish/commit/786460fe128cc50bf59afec8a4be8c93dcce8cb3))
+- add startItemWriter for Claude Code's login item *(accounts)* ([`eb22381`](https://github.com/MadAppGang/claudish/commit/eb22381482e3fd98a642cba9bd99f443381ca1c7))
+- add claudish login claude <label> *(accounts)* ([`80da5a5`](https://github.com/MadAppGang/claudish/commit/80da5a5d5643f9339e25f71da41084e952a15395))
+- add claudish account add claude and the Claude row verbs *(accounts)* ([`c6e789a`](https://github.com/MadAppGang/claudish/commit/c6e789a6462f0bf01f31e20ecfe33d64e9f321f3))
+- reject preferred and non-sticky strategy for native-anthropic *(accounts)* ([`769f0da`](https://github.com/MadAppGang/claudish/commit/769f0da6986503008f4fc8b9bf5d2bc5b872b9a1))
+- add runClaudeLogin for a Claude subscription login *(accounts)* ([`3462e66`](https://github.com/MadAppGang/claudish/commit/3462e667815ccf1618531be7d10c9c9a0c0c18f2))
+- add claudish account import claude *(accounts)* ([`e85eb91`](https://github.com/MadAppGang/claudish/commit/e85eb9138cdac1f14dc7d639b0d2a4b4aeca3a33))
+- read Claude Code's login item through an item grant *(accounts)* ([`5c43488`](https://github.com/MadAppGang/claudish/commit/5c434883b7055568242e66d81e8bc55ca5873a8b))
+- sign Claude subscription requests from the account pool *(native)* ([`60c78ca`](https://github.com/MadAppGang/claudish/commit/60c78ca3e9a2f71967b98d474700252df5264335))
+- add fetchClaudeProfile on the fixed Claude profile URL *(accounts)* ([`65eb2d0`](https://github.com/MadAppGang/claudish/commit/65eb2d0c968dff275f14fb06df96b03121960002))
+- add Claude account ownership to the pool *(accounts)* ([`88df4c0`](https://github.com/MadAppGang/claudish/commit/88df4c065535f9c72a85bf5488133df91199528c))
+- refresh Claude subscription tokens *(accounts)* ([`caf5ded`](https://github.com/MadAppGang/claudish/commit/caf5ded44b09f16e14ad0587a947399e377c64f3))
+- identify a Claude account row by its accountUuid *(accounts)* ([`71230ec`](https://github.com/MadAppGang/claudish/commit/71230ec3c2bff327e6dd17498bc8149ef80d3f34))
+- read only duration-named Claude usage windows *(accounts)* ([`7d3f2ba`](https://github.com/MadAppGang/claudish/commit/7d3f2baa837685c4d72a740c2889dac7cd2b8db6))
+- check Claude Code's login facts in its binary *(accounts)* ([`536a7da`](https://github.com/MadAppGang/claudish/commit/536a7da6f9eb0309e16eeb434faa00b0cb040c8a))
+
+### Other Changes
+
+- record Claude Code 2.1.332 as the live-measured lock version *(accounts)* ([`61ebb42`](https://github.com/MadAppGang/claudish/commit/61ebb426e403e0c20f951b901a1cc4179b776bf6))
+
+### Refactoring
+
+- remove names the shared notice left unused *(accounts)* ([`dbc0322`](https://github.com/MadAppGang/claudish/commit/dbc0322b7f975193f66b819b64a26ee876254dde))
+- remove the Claude login facts no command uses *(accounts)* ([`7ea95cc`](https://github.com/MadAppGang/claudish/commit/7ea95cc25b4bef5ee0b63a911052ae32de0bcdf2))
+- remove the Codex account menu from login codex *(accounts)* ([`57343b3`](https://github.com/MadAppGang/claudish/commit/57343b374d49e3ef6435bc7581dc9b34dbe9d806))
+- size the security -i line from the bytes it sends *(accounts)* ([`94fa6d3`](https://github.com/MadAppGang/claudish/commit/94fa6d30e70db5a15f9c3c824e44e6bbccf863c1))
+- export quoteForStdin, valueArgs and MAX_STDIN_LINE *(keychain)* ([`822aa62`](https://github.com/MadAppGang/claudish/commit/822aa62ed1dbfb6791faf98e5ca2444a0070dccc))
+
+## [14.31.1] - 2026-12-01
+
+### Bug Fixes
+
+- record Claude Code trust for the pane root before a slot *(team)* ([`f71ea04`](https://github.com/MadAppGang/claudish/commit/f71ea0456d7ed77e7371cf731e50e84ed43ce021))
+- report the --add-dir trust dialog as first_run_dialog *(team)* ([`78d5b4a`](https://github.com/MadAppGang/claudish/commit/78d5b4a1752faf98926f7b568904d7a5bd81d077))
+
+### Documentation
+
+- update CHANGELOG.md for v14.31.0([`6cd45b3`](https://github.com/MadAppGang/claudish/commit/6cd45b305b37fba0dd25cfad2c2c770f1a3dcdb2))
+
+## [14.31.0] - 2026-12-01
+
+### Bug Fixes
+
+- run only the essential tier in a plain bun run test *(test)* ([`2f3248c`](https://github.com/MadAppGang/claudish/commit/2f3248cdcbd1caa3ff309689f196907eb022fb34))
+- document the require_pattern miss on a bold verdict word *(mcp)* ([`ca12b5a`](https://github.com/MadAppGang/claudish/commit/ca12b5a0f7b850858e00f52a4ed3f39ef315ae4f))
+- state in the team tool text that slots share your checkout *(mcp)* ([`c32af0d`](https://github.com/MadAppGang/claudish/commit/c32af0d3df113f70275a4a0a985e6c563e528a47))
+
+### Documentation
+
+- update CHANGELOG.md for v14.30.2([`07dedc2`](https://github.com/MadAppGang/claudish/commit/07dedc28f41e8f733f23732e34eaab9d9aa466cd))
+- list the scroll, transcript and replay team modes *(mcp)* ([`99b3ba8`](https://github.com/MadAppGang/claudish/commit/99b3ba8200844c794444384f4c970e5555badc0c))
+
+### New Features
+
+- limit test runs to two at once per machine with flock slots *(test)* ([`6c991d6`](https://github.com/MadAppGang/claudish/commit/6c991d6292e5466290262151d6ce2053ad53be5e))
+
+### Refactoring
+
+- build tools/list entries in enabledToolDefinitions *(mcp)* ([`e2cbeb7`](https://github.com/MadAppGang/claudish/commit/e2cbeb70ace11d6b64ce69dc6f141a95c70aa97a))
+
+## [14.30.2] - 2026-12-01
+
+### Bug Fixes
+
+- send the conversation key as the session-id header *(openai-codex)* ([`595e45c`](https://github.com/MadAppGang/claudish/commit/595e45c708b34231021e1d1d0db37c11b5b435d3))
+- run half the core count of hermetic tests in test:macos *(test)* ([`08f3a57`](https://github.com/MadAppGang/claudish/commit/08f3a574e3472058d4c8bbdad17c8bb762df1394))
+- write the fake Claude env dump by rename, not in place *(test)* ([`c782109`](https://github.com/MadAppGang/claudish/commit/c7821097fddb26c17debc23b394c8c7a980ec617))
+
+### Documentation
+
+- read the nightly --check on m1, where the parts run *(workbook)* ([`c7e491d`](https://github.com/MadAppGang/claudish/commit/c7e491dc7fe28e90e5f06a98cbc861272519e596))
+- run the nightly weekly parts on m1, not on the working Mac *(test)* ([`307ce7f`](https://github.com/MadAppGang/claudish/commit/307ce7f251f5c5b93e2d475a8a32f4a22ee2170a))
+- update CHANGELOG.md for v14.30.1([`16aff88`](https://github.com/MadAppGang/claudish/commit/16aff8868e7a87ca6e234f7e5d70b2b6d5174199))
+
+## [14.30.1] - 2026-11-30
+
+### Bug Fixes
+
+- show the Sonnet and Opus baselines missing from a session *(summary)* ([`df05780`](https://github.com/MadAppGang/claudish/commit/df05780754cec5aa264bed7b940b8e2e16407526))
+- use the newest Sonnet when no model is named *(classifier)* ([`ffdb671`](https://github.com/MadAppGang/claudish/commit/ffdb671b82b8ae7a5f7a8852a224d1a51f34d5c6))
+- use the newest Sonnet, not claude-sonnet-4-6, for images *(vision)* ([`a8857b5`](https://github.com/MadAppGang/claudish/commit/a8857b53a8531d4a501d35ead72c9a979a88b8a6))
+- trust an untrusted work_dir before its child boots *(mcp)* ([`9847587`](https://github.com/MadAppGang/claudish/commit/98475876b7a8295297b9f2cf6806546373aa313d))
+- read a work_dir child's plugin rows from installed_plugins.json *(mcp)* ([`32bc594`](https://github.com/MadAppGang/claudish/commit/32bc594fcb59ed6b36aa5a33399406a27e2a8d96))
+
+### Documentation
+
+- update CHANGELOG.md for v14.30.0([`c2605b5`](https://github.com/MadAppGang/claudish/commit/c2605b54d82b45fc1b707bbbb8ec9036e0256a14))
+
+## [14.30.0] - 2026-11-29
+
+### ⚠ BREAKING CHANGES
+
+- `claudish account login codex <label>` is removed. Use `claudish login codex [label]`. *(accounts)* ([`e3c90be`](https://github.com/MadAppGang/claudish/commit/e3c90be675a56aa9af7e9b035c8d302c672afda1))
+
+### Bug Fixes
+
+- ask which Codex account `claudish login codex` logs in *(accounts)* ([`560a19d`](https://github.com/MadAppGang/claudish/commit/560a19d1467e78ad65fb7006791b37b94dce716e))
+
+### Documentation
+
+- note that the boot canary runs the pinned Claude Code *(orchestrator)* ([`73a24ec`](https://github.com/MadAppGang/claudish/commit/73a24ecbcf499be4c8f486289a6790bbb6cca0ba))
+- add the claudish workbook *(orchestrator)* ([`6eaf1fb`](https://github.com/MadAppGang/claudish/commit/6eaf1fb09248a227408443db3d4f2f1fba3b4b80))
+- update CHANGELOG.md for v14.29.3([`2652dad`](https://github.com/MadAppGang/claudish/commit/2652dad67b6c6d48bbfa686ea1d97a1247a87a87))
+
+### New Features
+
+- show and manage Codex accounts in `claudish config` *(accounts)* ([`e3c90be`](https://github.com/MadAppGang/claudish/commit/e3c90be675a56aa9af7e9b035c8d302c672afda1))
+
+## [14.29.3] - 2026-11-28
+
+### Bug Fixes
+
+- hand an outside work_dir child the caller's plugin copies *(mcp)* ([`088d4d1`](https://github.com/MadAppGang/claudish/commit/088d4d1d9315589b46ade84222f3ab2cf328e7ff))
+- withhold the inherited --mcp-config under disableSideloadFlags *(mcp)* ([`96de538`](https://github.com/MadAppGang/claudish/commit/96de538be9e2eb42a37707ae18e156c3268669c4))
+- skip a named-pipe commondir instead of blocking on it *(launcher)* ([`32c18f6`](https://github.com/MadAppGang/claudish/commit/32c18f69e01287d80c7ea3a155c6e43960942020))
+- hand an outside work_dir child the caller's MCP servers *(mcp)* ([`cbb99a5`](https://github.com/MadAppGang/claudish/commit/cbb99a534438d56a5cc39dd75a08590f706d2882))
+- cut a stopped send's written part as magmux 0.20.5 writes it *(pane)* ([`b51c31d`](https://github.com/MadAppGang/claudish/commit/b51c31da6d5f29cb06ac9e48f8a69eec0e5d7311))
+- clear a box holding other text before the whole written part *(pane)* ([`c2052fc`](https://github.com/MadAppGang/claudish/commit/c2052fc41c84a8a1eb0627eb58424c91d3f3ffd1))
+
+### Documentation
+
+- update CHANGELOG.md for v14.29.2([`788d01e`](https://github.com/MadAppGang/claudish/commit/788d01e78c9d77fb5b71d33c98b8774d899e80e9))
+
+### Other Changes
+
+- pin magmux v0.20.5 *(release)* ([`e9ba189`](https://github.com/MadAppGang/claudish/commit/e9ba18939585fb40672e53b15f65a154d322a199))
+
+## [14.29.2] - 2026-11-26
+
+### Bug Fixes
+
+- count a re-wake again after a late injection's turn ends *(hooks)* ([`79e27f3`](https://github.com/MadAppGang/claudish/commit/79e27f31876db9b92e1765e341b01ed99d470cf7))
+- stop the screen refilling a withheld unread-file answer *(pane)* ([`6182139`](https://github.com/MadAppGang/claudish/commit/6182139fee02bd40f1464023da61d5dce545302f))
+- withhold a file-delivered turn's answer until read in full *(pane)* ([`0d624c7`](https://github.com/MadAppGang/claudish/commit/0d624c748f96ab2ef12186f084cfef5a2718c972))
+- stop a second Enter after a still_in_box recovery reply *(hooks)* ([`04421d5`](https://github.com/MadAppGang/claudish/commit/04421d5fff5225bbeadfc8b2df101dfe6c9efb8f))
+- stop a late injection's answer re-waking the turn before it *(hooks)* ([`5d587da`](https://github.com/MadAppGang/claudish/commit/5d587da61557c0b1303b93e97ad24840042a908a))
+- fail an admission whose turn file cannot be written *(pane)* ([`abf6898`](https://github.com/MadAppGang/claudish/commit/abf68982c6b9df769ed40bc0995cf9715bcd0aca))
+- refuse only an exact turn-file token as a driver pointer *(pane)* ([`41a8d66`](https://github.com/MadAppGang/claudish/commit/41a8d66340a972d49eec88fab1963311d4b5cb5b))
+- match a pointer's screen echo on its whole rendered line *(pane)* ([`1813706`](https://github.com/MadAppGang/claudish/commit/18137065161dac1c2d7aea36cf539e7ff8472696))
+- stop a mark-only typed line matching every screen echo *(pane)* ([`c269c33`](https://github.com/MadAppGang/claudish/commit/c269c3373341c6c53a9ea332a06ec3466f86d13f))
+- find a degraded file turn's echo by its turn-file path *(pane)* ([`17b8af6`](https://github.com/MadAppGang/claudish/commit/17b8af6e4ffece9c0bed8477ef1ba03e4d820cd2))
+- match a lost-reply pointer's echo by its turn-file path *(hooks)* ([`4d14ede`](https://github.com/MadAppGang/claudish/commit/4d14ede73167c06f2b16db352761739db544cc22))
+- deliver every plain prompt as a turn-file pointer with Read *(pane)* ([`21598c6`](https://github.com/MadAppGang/claudish/commit/21598c61d650c73eb66db5985cd0b1711c44fda7))
+- render the interactive driver's turn-file Read as task_file *(pane)* ([`ff591b0`](https://github.com/MadAppGang/claudish/commit/ff591b0421608ba4d3ea95735c6851e683213254))
+- match a screen echo drawn without its markdown backticks *(pane)* ([`19744f0`](https://github.com/MadAppGang/claudish/commit/19744f052b073450a96cd9d1da80fbaa4c623d44))
+- stop applying the typed-copy rules to a pointer line's copy *(pane)* ([`770e536`](https://github.com/MadAppGang/claudish/commit/770e5363fabbed17c292f17453a5d84d0ff52629))
+- bind a file-delivered turn by its turn-file path *(pane)* ([`a5ae604`](https://github.com/MadAppGang/claudish/commit/a5ae6049f905a0a60af14be6fa39bff5bbec5152))
+- refetch a pinned Bun when bunx caches the placeholder bun.exe *(test)* ([`d2d59ba`](https://github.com/MadAppGang/claudish/commit/d2d59baa95e2e91e71d2a112c9a1d7ad68f9aab2))
+
+### Documentation
+
+- update CHANGELOG.md for v14.29.1([`078f4f0`](https://github.com/MadAppGang/claudish/commit/078f4f0644518be7cdda7f5173accff25c176dce))
+- describe the answer rule for a turn file not read in full *(pane)* ([`cc7abe1`](https://github.com/MadAppGang/claudish/commit/cc7abe12f42fbd022a2c47a89ff46f12973aecb8))
+- record that a resend after a lost pointer Enter runs twice *(pane)* ([`0cb5d18`](https://github.com/MadAppGang/claudish/commit/0cb5d18b1fc36e8596c21489cffb7517a0588c09))
+
+### New Features
+
+- add ctx.turn.answerWithheld to sessionIdle *(hooks)* ([`2aeb91c`](https://github.com/MadAppGang/claudish/commit/2aeb91c8176d449083ab135f89085f4fd2f57647))
+- add a turn_file witness that binds a record by its path *(pane)* ([`113de90`](https://github.com/MadAppGang/claudish/commit/113de908eb432e45b86525c6eafb7391d1ce49fb))
+
+### Other Changes
+
+- declare SlotLimiter's overrun timer with const *(pane)* ([`caacb8e`](https://github.com/MadAppGang/claudish/commit/caacb8e6d3c5eb086c26df912e4ab0ad393a158e))
+- wrap failAdmissionUntyped's signature to the line limit *(pane)* ([`832ab51`](https://github.com/MadAppGang/claudish/commit/832ab515c35bca5c4e76d48d8d8dce03c70fe172))
+
+### Refactoring
+
+- remove parseInBandApiError's trailing-marker option *(team)* ([`2ae5467`](https://github.com/MadAppGang/claudish/commit/2ae5467b36048724b55c869ea90fda956e08d5f2))
+- remove the padded-line branch of wholeCopies *(pane)* ([`faa777c`](https://github.com/MadAppGang/claudish/commit/faa777cfd6356eebedbee82718380f9c9bd7bfae))
+
+## [14.29.1] - 2026-11-25
+
+### Bug Fixes
+
+- keep the settle window open for lost and late input replies *(team)* ([`e03df22`](https://github.com/MadAppGang/claudish/commit/e03df22e26044ad9999da0f5969f5a9ebba2e118))
+- count the inherited-copy settle from the box's last change *(team)* ([`3de4397`](https://github.com/MadAppGang/claudish/commit/3de439740ea1c28bdbc0a4d97a89f58d4d8234f6))
+- report a failed magmux PATH lookup instead of "magmux not found" *(team)* ([`37576a9`](https://github.com/MadAppGang/claudish/commit/37576a90d01697ac7aa5b089b64edd9f99234e04))
+- start the boot canary's 4 s quiet clock at the first painted frame *(test)* ([`e1fafac`](https://github.com/MadAppGang/claudish/commit/e1fafac11935115d85dafebdfaa7ca5520c7b7f1))
+- install guard-real-config signal handlers before the child spawns *(test)* ([`2c79945`](https://github.com/MadAppGang/claudish/commit/2c799454d53a03e3d4c6e752f01edb5c564b82ae))
+
+### Documentation
+
+- update CHANGELOG.md for v14.29.0([`957711f`](https://github.com/MadAppGang/claudish/commit/957711f777ebcefea0d3dab7ceba97605eea455b))
+
+## [14.29.0] - 2026-11-25
+
+### ⚠ BREAKING CHANGES
+
+- a slot that misses require_pattern now ends in state SHAPE_MISMATCH instead of EMPTY. A caller that decides a slot is finished from its own list of states must add SHAPE_MISMATCH, or read run.state (SETTLED) instead. *(team)* ([`6720232`](https://github.com/MadAppGang/claudish/commit/6720232e93d235cdf717f65a151765364af00a6a))
+
+### Bug Fixes
+
+- reject a request with no model id instead of sending gpt-5.2 *(codex)* ([`a6d1b69`](https://github.com/MadAppGang/claudish/commit/a6d1b69c599cd9fe018d5ed91dfc31f07651eeae))
+- wait up to 120 s for a record after an unproven Enter *(team)* ([`94aaab2`](https://github.com/MadAppGang/claudish/commit/94aaab281d426ebfead532be4d70ac9c94e164fa))
+- send no ctrl-u and no second copy after still_in_box *(team)* ([`fef7a70`](https://github.com/MadAppGang/claudish/commit/fef7a70939d592dcdbece9a19f4391f370be4c7f))
+- wait up to 5 s for magmux's input view before pane_lost *(team)* ([`1e39b99`](https://github.com/MadAppGang/claudish/commit/1e39b9913751037ab8fc19f8978048f0b9ca2b91))
+- send no key onto prompt bytes Claude Code has not read *(team)* ([`0a26ca2`](https://github.com/MadAppGang/claudish/commit/0a26ca292862a1820efd9847fc87eed7da16a555))
+- require magmux 0.20.3, which reports a send it stopped partway *(team)* ([`174ef99`](https://github.com/MadAppGang/claudish/commit/174ef999b53a1b8094fe8c63ee614baa92a812bc))
+- pin magmux v0.20.1, which stops Enter on a stale frame *(team)* ([`f130c86`](https://github.com/MadAppGang/claudish/commit/f130c866b8ad9ff3eec2922ac5a3a27a907f239b))
+- say Claude Code drew nothing in a boot_timeout detail *(team)* ([`72dc9b2`](https://github.com/MadAppGang/claudish/commit/72dc9b2f3ae55a74b4e9b171e3e62ed8c0951666))
+- report a require_pattern miss as slot state SHAPE_MISMATCH *(team)* ([`6720232`](https://github.com/MadAppGang/claudish/commit/6720232e93d235cdf717f65a151765364af00a6a))
+- settle a screen-mode turn at its transcript turn_duration *(team)* ([`3816762`](https://github.com/MadAppGang/claudish/commit/381676247c9b425baf4f66025e413afd1baee169))
+- stop prompt_not_accepted when Claude Code draws typed text late *(team)* ([`5914ed3`](https://github.com/MadAppGang/claudish/commit/5914ed3d35a83668761708c51c8068475a7d2100))
+- run claudish workflows on GitHub runners, not Blacksmith *(ci)* ([`232f70f`](https://github.com/MadAppGang/claudish/commit/232f70f53c233abd74aee89b530e90f54eb86f00))
+- measure the live heap with heapStats in the conversation heap test *(test)* ([`314f712`](https://github.com/MadAppGang/claudish/commit/314f712f97162099b2e80aeaa853127300a0b0ea))
+- remove the macOS jobs from test.yml *(ci)* ([`4ed97c6`](https://github.com/MadAppGang/claudish/commit/4ed97c6e2c76b5486d4c283280d23298d31365ed))
+- pass --no-optional-locks to every act:local git call *(release)* ([`392885f`](https://github.com/MadAppGang/claudish/commit/392885fd33e74d944b8e7e02b6a5a4d4e9a3c8e6))
+- pass --literal-pathspecs to every act:local git call *(release)* ([`5712edd`](https://github.com/MadAppGang/claudish/commit/5712edda298152ed4ab1c26a4a572cbfa02bbb54))
+- refuse an act:local --change path the commit does not track *(release)* ([`ffaa830`](https://github.com/MadAppGang/claudish/commit/ffaa830be3c858d5235744c7c71dcb8535d66533))
+- refuse a symlink as the act:local --change path *(release)* ([`2e3ef19`](https://github.com/MadAppGang/claudish/commit/2e3ef19a88a72e8f1d044e6281d5947056299321))
+- send forwarded signals to act's whole process group *(release)* ([`54d151c`](https://github.com/MadAppGang/claudish/commit/54d151ca151b12da16732342d4899c2cc78b5529))
+- probe the Keychain file the caller's env names *(auth)* ([`6c8983e`](https://github.com/MadAppGang/claudish/commit/6c8983e6b45fd2e537c3721b429d8fca14ef005b))
+- build act:local's repo from HEAD and its merged v* tags *(release)* ([`005ea7d`](https://github.com/MadAppGang/claudish/commit/005ea7d76d40675cd881919c0c7dc1be82666063))
+- forward SIGHUP to act:local's act child *(release)* ([`6665392`](https://github.com/MadAppGang/claudish/commit/666539297c560dffc059db3a7baeebbd3c36e47e))
+- keep the caller's Docker and git settings out of act:local *(release)* ([`0c08259`](https://github.com/MadAppGang/claudish/commit/0c082596b0d1278c18f97b232dd86b2a757f1b0b))
+- write the npm latest canary output inside its run dir *(release)* ([`c5bd3c5`](https://github.com/MadAppGang/claudish/commit/c5bd3c54a044ecf77ec89faa484982721943c05b))
+- flag scripts/boot-canary-latest.ts in a workflow *(ci)* ([`6c07f6e`](https://github.com/MadAppGang/claudish/commit/6c07f6ec9a12d873d649cf998dfdf47b3d245dff))
+- probe the Keychain review:routing's claude child reads *(release)* ([`aa84869`](https://github.com/MadAppGang/claudish/commit/aa848694e0dadf498df4da790fcff9e308abc5d8))
+- give each test:macos run its own boot canary output dir *(release)* ([`5b64da7`](https://github.com/MadAppGang/claudish/commit/5b64da7ea3293014c5a5051aad8873c452d8b191))
+- keep every Linux job of test.yml and weekly-tests.yml under 50 s *(ci)* ([`8f4359c`](https://github.com/MadAppGang/claudish/commit/8f4359c3aa962e1c4a618baaba72b149f3598551))
+- clear the latest canary's old screens before npm view runs *(release)* ([`73643f5`](https://github.com/MadAppGang/claudish/commit/73643f5a133397c44b6064263c95e062ac70eb55))
+- read a # inside quotes as text, not a shell comment *(ci)* ([`b0be20f`](https://github.com/MadAppGang/claudish/commit/b0be20f5593dd65601aef8c66184fb5822bfef85))
+- flag the claude.ai/install.sh installer in workflows *(ci)* ([`a55232a`](https://github.com/MadAppGang/claudish/commit/a55232a1eb3e008bb404f4de794d41b082755a24))
+- treat /bin/bash, /usr/bin/env and env -i as command wrappers *(ci)* ([`ed5bd59`](https://github.com/MadAppGang/claudish/commit/ed5bd593bdc3d2ba21a94e8ce8bf8a4ef0e07c06))
+- pin CLAUDE_CONFIG_DIR to one absolute path for the review *(release)* ([`f2c3672`](https://github.com/MadAppGang/claudish/commit/f2c36729709041e818486eea03f04d959facf31e))
+- refuse review:routing whenever an API-key route exists *(release)* ([`66764e2`](https://github.com/MadAppGang/claudish/commit/66764e2939d75a3883288ef50e99a93e7d9b5086))
+- match secrets['ANTHROPIC_API_KEY'] in any case in workflows *(ci)* ([`d35cf32`](https://github.com/MadAppGang/claudish/commit/d35cf32b6ec00eadb506b067b3eee80266f415f2))
+- flag test:macos and claude inside sh -c or eval in workflows *(ci)* ([`c13ee37`](https://github.com/MadAppGang/claudish/commit/c13ee37105556bebc80033888280e803b3b0c3df))
+- remove the review temp directory when the export fails *(release)* ([`e382ed6`](https://github.com/MadAppGang/claudish/commit/e382ed6031bd08732a73257273284aae93dd8dd8))
+- refuse review:routing without a claude.ai login *(release)* ([`6321d12`](https://github.com/MadAppGang/claudish/commit/6321d122303d0d507f65bf49d4f63027601126bb))
+- remove the earlier canary output before a pin is read *(test-macos)* ([`073c54b`](https://github.com/MadAppGang/claudish/commit/073c54b338bd0d40fdeacb49fc326aaafffa55da))
+- remove only the files a canary run names *(test-macos)* ([`ce6422d`](https://github.com/MadAppGang/claudish/commit/ce6422d77434dbf97de9cb7d1c2af6a7266cb839))
+- keep files the canary did not write in its output dir *(test-macos)* ([`d93122c`](https://github.com/MadAppGang/claudish/commit/d93122cd99e4c92171b02736ba7b16a366c62ae3))
+- remove the earlier canary output before a fetch *(test-macos)* ([`7245128`](https://github.com/MadAppGang/claudish/commit/7245128254bc79fefbab3ed4ad33dcfb8c38ceea))
+- read --bin before removing an earlier run's files *(canary)* ([`a83da81`](https://github.com/MadAppGang/claudish/commit/a83da81919a94558f40d44a6da04bd050637c9c0))
+- remove an earlier run's screen files before a boot run *(canary)* ([`0f93534`](https://github.com/MadAppGang/claudish/commit/0f935348b7ba6b6478e5185bd8edc148146c6384))
+- remove an earlier run's results.json before a boot run *(canary)* ([`4112849`](https://github.com/MadAppGang/claudish/commit/4112849285793b120d4fc0cf9bb9e1f173abca6b))
+- reject a prerelease of the pinned Claude Code in test:macos *(release)* ([`a4f5bc6`](https://github.com/MadAppGang/claudish/commit/a4f5bc6a9b40288a121a3b4a8e68e4231a530e73))
+- validate boot-canary.ts flags before the binary runs *(canary)* ([`cf75934`](https://github.com/MadAppGang/claudish/commit/cf75934036447fe74869ea9cf8c20fd3e48feb4b))
+- give the second Claude Code install in Issue Triage 30 s *(ci)* ([`c7d1ed0`](https://github.com/MadAppGang/claudish/commit/c7d1ed051aeee00060e067ae750734cdd62c2b3b))
+- force-stop a hung Claude Code install in the rulebook review *(ci)* ([`aab00ac`](https://github.com/MadAppGang/claudish/commit/aab00accbf82ddf1b5ce93c2d47c4bea390184c3))
+- stop a hung Claude Code install in Issue Triage after 15 s *(ci)* ([`985a0b7`](https://github.com/MadAppGang/claudish/commit/985a0b7bcc167f02f4b819df85b72aeaddb74b42))
+- fail the npm publish step when a package does not publish *(release)* ([`95b9d65`](https://github.com/MadAppGang/claudish/commit/95b9d65957f257a48d44b306d960ca5325f3be31))
+
+### Documentation
+
+- remove the detection claim from the weekly-tests.yml header *(ci)* ([`87f6109`](https://github.com/MadAppGang/claudish/commit/87f61091fe446c09359ba2d16cd173b1827c4adb))
+- limit the weekly-tests.yml within-a-week claim to its own files *(ci)* ([`d68bb66`](https://github.com/MadAppGang/claudish/commit/d68bb667cb0e609121f1ff9aa423ed8327f8b9b0))
+- say weekly-tests.yml adds weekly files of idle and rest only *(ci)* ([`5fff68f`](https://github.com/MadAppGang/claudish/commit/5fff68f97adb67981b0652f1f688300bc46d1e8c))
+- say which magmux asset the pane suites test in release.md *(release)* ([`e4676c4`](https://github.com/MadAppGang/claudish/commit/e4676c4668a8c47c2e018257fde82eb5490cf13d))
+- remove the one-minute job bound from the test workflow notes *(ci)* ([`e2fa185`](https://github.com/MadAppGang/claudish/commit/e2fa185623f52492da2dca541157a1d30b5ead4e))
+- say which magmux asset the pane suites test before a tag *(release)* ([`e182b68`](https://github.com/MadAppGang/claudish/commit/e182b689a31c82d68e97247ba8482b8bb4769792))
+- say the pre-tag test:macos runs only the essential tier *(release)* ([`6673bff`](https://github.com/MadAppGang/claudish/commit/6673bff53756f96f56b51f1bc11f28f22c6e300f))
+- drop the one-minute guarantee from the github tier note *(release)* ([`abd13c1`](https://github.com/MadAppGang/claudish/commit/abd13c1d6bc0c23d5728f4ccd077e342debdf2ba))
+- say weekly-tests.yml runs only idle and rest groups *(release)* ([`074bef9`](https://github.com/MadAppGang/claudish/commit/074bef93b91e78a338818e818653188a391b0f40))
+- say which github-tier files the workflows run *(release)* ([`d84afad`](https://github.com/MadAppGang/claudish/commit/d84afadc00b74c2d4384654c71ae6cc4d4cea94f))
+- drop the essential-file claim from the github tier note *(release)* ([`819131e`](https://github.com/MadAppGang/claudish/commit/819131ec7efc2f382d406bfb3f03fe5708fcad2c))
+- name which test files run only on the Mac *(release)* ([`c6e7b70`](https://github.com/MadAppGang/claudish/commit/c6e7b70209da7f54b1dfb63d3a7b565a5b0d976a))
+- state the 50 s github-tier job time as a target *(release)* ([`e25bebf`](https://github.com/MadAppGang/claudish/commit/e25bebf0b640b6e6b3b25516a39bae6a6e2e5cc2))
+- remove references to the deleted macOS CI jobs *(release)* ([`ddccd1f`](https://github.com/MadAppGang/claudish/commit/ddccd1fbc9addb4852564b3f0811c74058d99341))
+- state the eden-collection heap report as possible, not observed *(test)* ([`a478e48`](https://github.com/MadAppGang/claudish/commit/a478e481688113768ecaffb807b5d158598ee970))
+- state the job time budget as a target the slice guard cannot see *(ci)* ([`085f20d`](https://github.com/MadAppGang/claudish/commit/085f20df3a9d65105572d2d08fb70fe8a50ad8b0))
+- describe the npm latest boot canary in nightly part 1 *(release)* ([`5ca1d29`](https://github.com/MadAppGang/claudish/commit/5ca1d29eb2541a7d52bce2de349d25401f714942))
+- scope the 50 s budget text to the Linux jobs of test.yml *(ci)* ([`e6e13ae`](https://github.com/MadAppGang/claudish/commit/e6e13aea0200792af09c5b8828a768fac57badf3))
+- add review:routing to the CLAUDE.md release gate *(release)* ([`b99d704`](https://github.com/MadAppGang/claudish/commit/b99d70443d49cfa76feb2bca8db10610111f7b41))
+- name test:macos as the only Claude Code boot check *(pane)* ([`5d94010`](https://github.com/MadAppGang/claudish/commit/5d9401066981b2da8686e7f5cef18643efe0f865))
+- read the rulebook from the reviewed commit, not a label *(routing)* ([`e698723`](https://github.com/MadAppGang/claudish/commit/e698723363e0a8e1a6ca366aad2e46a4b7625694))
+- add review:routing to the release gate *(release)* ([`d7007e0`](https://github.com/MadAppGang/claudish/commit/d7007e058de15ceb09ae7336e07bb19b61475197))
+- tell a failed canary boot from a changed boot screen *(release)* ([`b3b315f`](https://github.com/MadAppGang/claudish/commit/b3b315f7c886986ea09b947d1f931dfd9a7209ef))
+- state which red pinned canary cell tested the boot reader *(release)* ([`34dc4d3`](https://github.com/MadAppGang/claudish/commit/34dc4d3edf1c107a35c8889cd212b1c3a0aa6997))
+- state that the boot deadline bounds the screen wait only *(canary)* ([`6c20117`](https://github.com/MadAppGang/claudish/commit/6c20117dfb86ccb28fafe79ff730e0cb4a1d081b))
+- state the measured effect of the 2 s weekly threshold *(testing)* ([`347e5e7`](https://github.com/MadAppGang/claudish/commit/347e5e7015fa77ccc6a1e4fdcfc90ae73bddf370))
+- name the six rest slices and the three accounts files *(testing)* ([`2f76804`](https://github.com/MadAppGang/claudish/commit/2f76804413ddc82ccdd68abb1bd1f429c2326bd1))
+- update CHANGELOG.md for v14.28.3([`4d97e99`](https://github.com/MadAppGang/claudish/commit/4d97e99bbbb493d1ea61487baaf3fc1e8a15c15c))
+
+### New Features
+
+- add act:local to run a release.yml job locally with act *(release)* ([`4ab55ba`](https://github.com/MadAppGang/claudish/commit/4ab55ba78a2e0189db6d1588a19a810826ffc039))
+- add the github tier to ci-tests.ts, capped by githubMaxSeconds *(ci)* ([`1391b49`](https://github.com/MadAppGang/claudish/commit/1391b49c5a5d8871f8da91918f8b279cd4384c34))
+- boot npm latest Claude Code in nightly part 1, advisory *(release)* ([`b60f135`](https://github.com/MadAppGang/claudish/commit/b60f1353f3e995076bdec85263d25bbabc921e51))
+
+### Other Changes
+
+- keep Claude Code's review output in claude-output.json *(release)* ([`b04f76f`](https://github.com/MadAppGang/claudish/commit/b04f76fd249ea9aa399bc75842dca3e5c1b81e95))
+- remove the routing-files.yml filter and its test *(routing)* ([`7c1a77f`](https://github.com/MadAppGang/claudish/commit/7c1a77f5ad9cd6a10ed5e59d7c11f74e564fce64))
+- remove the routing-fork-guard.yml workflow *(routing)* ([`f1150a4`](https://github.com/MadAppGang/claudish/commit/f1150a42d255d3b33ee99ee6550a042860e34a6b))
+- remove issue-triage.yml and its prompt files([`1caf8ba`](https://github.com/MadAppGang/claudish/commit/1caf8ba573d24b242534caf736f853fe43f02fc5))
+- remove the claude-code.yml mention workflow([`f7da5a5`](https://github.com/MadAppGang/claudish/commit/f7da5a5aaaef9f857cd2ad1c43e5e22bfa7bcf68))
+- remove the boot-canary.yml Linux workflow *(test)* ([`26d136c`](https://github.com/MadAppGang/claudish/commit/26d136c9676c5cbb519b7ce9e3eb9a66127ac1f9))
+- remove the routing-rulebook.yml pull request review *(routing)* ([`f771bf6`](https://github.com/MadAppGang/claudish/commit/f771bf62ced022988653d755b24e5d073bc0624b))
+- replace the routing-review job with a bundled list check *(release)* ([`4532e48`](https://github.com/MadAppGang/claudish/commit/4532e48b21959559cf1c7b64f3c732d314d9ed42))
+- add scripts/routing-review.ts for a local rulebook review *(release)* ([`96804af`](https://github.com/MadAppGang/claudish/commit/96804af2290121c2bb1c05bd3f0e530e9165fb72))
+- limit a boot canary job to 1 minute *(ci)* ([`994a5ac`](https://github.com/MadAppGang/claudish/commit/994a5acb1b13cfc823573a1f19e53a358ddc42a8))
+- run the boot canary workflow on Linux runners only *(ci)* ([`5f17ab4`](https://github.com/MadAppGang/claudish/commit/5f17ab404db98f1878b9f61e0410bf12d079a19e))
+
+### Performance
+
+- cap review:routing reads at 120 lines around a Grep hit *(release)* ([`d1db29e`](https://github.com/MadAppGang/claudish/commit/d1db29e23a9374c133d767746418426d03ce4c5d))
+- boot every spawn shape at once in boot-canary.ts *(canary)* ([`77cd290`](https://github.com/MadAppGang/claudish/commit/77cd290a77216a902b525b84cd56ab0db1fba20d))
+- boot the spawn shapes 5 at a time in boot-canary.ts *(canary)* ([`b77f6b4`](https://github.com/MadAppGang/claudish/commit/b77f6b4f5af28755da732c976b77cc69b766413c))
+- install pinned Claude Code from npm for the rulebook review *(ci)* ([`25112b3`](https://github.com/MadAppGang/claudish/commit/25112b391097ac88127c5861ed50ffdaf38c02e3))
+
+### Refactoring
+
+- stop reading Bun pins from test.yml's macOS jobs *(release)* ([`16d5c6b`](https://github.com/MadAppGang/claudish/commit/16d5c6bcc882e2f96fbcb06b720b9680dc897da8))
+- inject the export and spawn into routing-review.ts *(release)* ([`94cb3f2`](https://github.com/MadAppGang/claudish/commit/94cb3f2aec0e63d8c68b9ae25aea1486cc5ec840))
+- replace findLast in structuredOutputOf with an ES2022 find *(release)* ([`a0b1be8`](https://github.com/MadAppGang/claudish/commit/a0b1be84c87cd97e00edf1db1085108bc5634339))
+- move the worker pool into scripts/run-pool.ts *(canary)* ([`ad30c62`](https://github.com/MadAppGang/claudish/commit/ad30c62400d219802694a42ed2f64ae46801d11a))
+
+## [14.28.3] - 2026-11-19
+
+### Bug Fixes
+
+- match claudish's own Error: and Fatal error: exit lines *(team)* ([`99f2c19`](https://github.com/MadAppGang/claudish/commit/99f2c19dc40cbda524877f32066383fc44471693))
+- keep the old child_exited detail for an alternate-screen exit *(team)* ([`e5b2c6b`](https://github.com/MadAppGang/claudish/commit/e5b2c6b19bde917aceeb041cd290eb522e9ffb20))
+- name the child's Error: line in a child_exited reason *(team)* ([`54dd2f3`](https://github.com/MadAppGang/claudish/commit/54dd2f3630ca69effd43ee83a348f029ff106e50))
+
+### Documentation
+
+- update CHANGELOG.md for v14.28.2([`cd1977b`](https://github.com/MadAppGang/claudish/commit/cd1977b9549a10aec5d014aca88caf1840edb958))
+
+### Performance
+
+- read the process table once per pane watcher check *(pane)* ([`666abb2`](https://github.com/MadAppGang/claudish/commit/666abb228238fce73adb1a24a0b297d1d06a25d6))
+
+## [14.28.2] - 2026-11-18
+
+### Bug Fixes
+
+- stop underLoad's busy workers with a shared flag on Bun 1.3.10 *(pane)* ([`d9399bb`](https://github.com/MadAppGang/claudish/commit/d9399bb58b30834f83c188449bcf0a227bd1e5e7))
+- run update and --version from a deleted working directory *(launcher)* ([`867d9c6`](https://github.com/MadAppGang/claudish/commit/867d9c6713c774d4f57737929db2c0f831ff6dd0))
+- mark a nightly part red before its commands run *(release)* ([`b38c54b`](https://github.com/MadAppGang/claudish/commit/b38c54bfe5eb6fa3eaea9f67e3d00fa1b12b9e3c))
+- keep each red nightly run's RED marker on the same day *(release)* ([`88f86bc`](https://github.com/MadAppGang/claudish/commit/88f86bcbb96a6d09eda7e6ee3fd95ae2171f7a6c))
+- record a red nightly run when clone preparation throws *(release)* ([`8df1756`](https://github.com/MadAppGang/claudish/commit/8df1756c555265c6aaba1811ee92c71863053093))
+- run the full tier of the Linux rest slices in weekly-tests.yml *(ci)* ([`7eff75b`](https://github.com/MadAppGang/claudish/commit/7eff75ba18b42d62da84945c0ac8db61446e5989))
+- pick the nightly part by its oldest result, not UTC date *(release)* ([`ae6e44c`](https://github.com/MadAppGang/claudish/commit/ae6e44c74e7b285ad2f2034bd5ee7a01b318805b))
+- count a crashed nightly step as red and reject bad results *(release)* ([`74de6b2`](https://github.com/MadAppGang/claudish/commit/74de6b2be57dc69bb4cf74edb7619d3404617cce))
+- reject a non-object tiers file and infinite heavySeconds *(ci-tests)* ([`e817c6b`](https://github.com/MadAppGang/claudish/commit/e817c6b465ba94f734d1df423007a6758767529e))
+- reject non-object essential entries in validateTiers *(ci-tests)* ([`55be840`](https://github.com/MadAppGang/claudish/commit/55be84050d9ae701227c1346e844dc781d06f884))
+- scale test:macos per-slice concurrency to the core count *(release)* ([`8853aab`](https://github.com/MadAppGang/claudish/commit/8853aab1b003a1c9ecf7ee94caea89dcd0a3cc44))
+- reject test-tiers.json with no slow list or an unmatched prefix *(ci)* ([`6419a0d`](https://github.com/MadAppGang/claudish/commit/6419a0d58f23d404d9b534f165c7ea4ea334cf4d))
+- refuse unknown flags and a relative home in weekly scripts *(release)* ([`6d080fb`](https://github.com/MadAppGang/claudish/commit/6d080fbfa2013e29ed006081a7abcc59210acb38))
+- reject a test-tiers.json category or prefix named twice *(ci)* ([`4b2a7a3`](https://github.com/MadAppGang/claudish/commit/4b2a7a3696973e56c2b6c16d4ec4fb3b9d9c88dc))
+- run the idle group in both test:macos tiers *(release)* ([`6be25ef`](https://github.com/MadAppGang/claudish/commit/6be25efdef42ecdc2b61d4bdc01c15df12e9a25b))
+- update the existing weekly clone before install checks it *(release)* ([`1b24f0d`](https://github.com/MadAppGang/claudish/commit/1b24f0d1657f19730e8fb418a3a0cdc84b3cf940))
+- drop only the borrowed field a 400 names by its own name *(adapters)* ([`ced4436`](https://github.com/MadAppGang/claudish/commit/ced4436e22a2b319ef727de89c0f8245068ea246))
+- request Gemini thought summaries on g@ *(adapters)* ([`a8df1ea`](https://github.com/MadAppGang/claudish/commit/a8df1ea2d0c5137805b50d5088a1f404e31d6056))
+- count Gemini thought tokens as output tokens *(adapters)* ([`9c37dac`](https://github.com/MadAppGang/claudish/commit/9c37dac9585159531a0ed4e4302b73d0662a1113))
+- send the lowest effort id for none, not -medium *(antigravity)* ([`7776fb6`](https://github.com/MadAppGang/claudish/commit/7776fb6a5cafbf9fb6d67ee7e37857fddfbd73e8))
+- handle SIGHUP in guard-real-config teardown *(release)* ([`4325537`](https://github.com/MadAppGang/claudish/commit/4325537a8ae0915ea8a98ef2dffc552db578fc98))
+- pass BUN_OPTIONS=--no-env-file to test:macos build:cli *(release)* ([`6629ab9`](https://github.com/MadAppGang/claudish/commit/6629ab91997ef29f1219220132f431532333105e))
+- run test:macos pane suites on the pinned magmux release *(release)* ([`14bea91`](https://github.com/MadAppGang/claudish/commit/14bea911a79ccf0654bf175054365523651d247c))
+- run the s1-probe hook tests under Bun latest in test:macos *(release)* ([`d7de08e`](https://github.com/MadAppGang/claudish/commit/d7de08ee08b020817c96e4bb58b4acb7d87831eb))
+- build packages/cli/dist before the test:macos suites *(release)* ([`929b0e9`](https://github.com/MadAppGang/claudish/commit/929b0e90459288ad01e510981eb69e3430779d1b))
+- start every test:macos Bun with --no-env-file *(release)* ([`140b37c`](https://github.com/MadAppGang/claudish/commit/140b37cd519ad0e625aa8d442023c5c29ddcc06f))
+- fetch each test:macos Bun into a mkdtemp dir of its run *(release)* ([`07559c0`](https://github.com/MadAppGang/claudish/commit/07559c07d69b675437740fdb93f8bd340102f696))
+- forward SIGINT and SIGTERM to a test:macos step's group *(release)* ([`fe86fee`](https://github.com/MadAppGang/claudish/commit/fe86feef54851a8262ae9844ab453e39445c61d4))
+- read a job's Bun pin past a two-space YAML comment *(release)* ([`c691e98`](https://github.com/MadAppGang/claudish/commit/c691e986338b9312ee90b7a1f2afad2d281ed6b5))
+
+### Documentation
+
+- describe the pinned, macOnly and weekly tiers where they run *(ci)* ([`a61fe5d`](https://github.com/MadAppGang/claudish/commit/a61fe5d0ff566796592c28c43fc181b503f4ca5a))
+- say the last nightly part runs the blind and S1 tests *(release)* ([`48c159c`](https://github.com/MadAppGang/claudish/commit/48c159cff16e446f4edb40d5638cc4e65fc7bef9))
+- gate a tag on test:macos plus 7 green nightly parts *(release)* ([`f3486c8`](https://github.com/MadAppGang/claudish/commit/f3486c8be9d14e6b1d5bb33da9434517abfd90eb))
+- say S1 hook tests run on every PR in the Linux hooks-loading job *(release)* ([`3acd32b`](https://github.com/MadAppGang/claudish/commit/3acd32b74763091c3e909560aaa570aca3e86915))
+- limit the heavySeconds rule to files outside slow categories *(ci)* ([`f7d230f`](https://github.com/MadAppGang/claudish/commit/f7d230f44d23a52ea1e6267ecb6fa8aa19307d4b))
+- say only test:macos --full runs blind and S1 hook tests *(release)* ([`b8f65d2`](https://github.com/MadAppGang/claudish/commit/b8f65d21112f40012b7131f915455a6f44939ca7))
+- limit the 2 s heavy rule to files outside slow categories *(release)* ([`d3a28de`](https://github.com/MadAppGang/claudish/commit/d3a28def928e43ca9fb8816bbecf2bc500c7d5dc))
+- name the hooks-loading job that runs S1 tests on every PR *(test)* ([`996c096`](https://github.com/MadAppGang/claudish/commit/996c096839ace5ef4974b101ae43388ee4142a39))
+- say src/hooks/blind/ is outside ci-tests.ts and its tiers *(test)* ([`a523e74`](https://github.com/MadAppGang/claudish/commit/a523e74eca9fe8890edff195c99f82422c1a4850))
+- repair the tier table and state the local test:macos timings *(test)* ([`6b3e60e`](https://github.com/MadAppGang/claudish/commit/6b3e60e7b2a98b50071c67a0bfe620d385a414d3))
+- describe the essential and full test tiers and the weekly runs *(test)* ([`d957b3d`](https://github.com/MadAppGang/claudish/commit/d957b3d094e50aae295c1034f2f996e90a4e83b4))
+- add the live validation report for the bundled list *(routing)* ([`f2e64c3`](https://github.com/MadAppGang/claudish/commit/f2e64c3603e30a3605d8872d6db0b6c4e579cf3f))
+- wait for the bump commit's PR CI before the merge *(release)* ([`e224ad2`](https://github.com/MadAppGang/claudish/commit/e224ad288a3bbf0ad430f8ffb4d4c19e06c59ff6))
+- correct the playbook's test.yml triggers and soft-fails *(release)* ([`1c0f9a5`](https://github.com/MadAppGang/claudish/commit/1c0f9a5633ff5d8cda06a753c6f5b4ca01b8dcd8))
+- run test:macos before the tag and bump the version last *(release)* ([`7ea4146`](https://github.com/MadAppGang/claudish/commit/7ea414699cebdee8530b11c86c1bbc8adc268cc9))
+- update CHANGELOG.md for v14.28.1([`c6b9b4b`](https://github.com/MadAppGang/claudish/commit/c6b9b4b3a83d34b74278393ddb25890f0f3187d1))
+
+### New Features
+
+- run one of 7 weekly-tier parts each night on the Mac *(release)* ([`7afedb0`](https://github.com/MadAppGang/claudish/commit/7afedb0b1adf426672c07117a72859deb4f81202))
+
+### Performance
+
+- run idle in 3 and rest in 8 slices in test:macos *(release)* ([`3f30d30`](https://github.com/MadAppGang/claudish/commit/3f30d3061eee5155b2f488b03f008e6107f84b37))
+
+### Refactoring
+
+- split validateTiers' per-category checks into a helper *(ci)* ([`c5586f1`](https://github.com/MadAppGang/claudish/commit/c5586f199be01330bf74cca17cc0ac45046dcdcb))
+
+## [14.28.1] - 2026-11-17
+
+### Bug Fixes
+
+- retry magmux --version when an exit 0 child sends no exit event *(pane)* ([`dfd9eb0`](https://github.com/MadAppGang/claudish/commit/dfd9eb02635aa4f6677ae9fdba898bf9896acf97))
+
+### Documentation
+
+- stamp the playbook as verified on the 14.28.0 release *(release)* ([`46f2bab`](https://github.com/MadAppGang/claudish/commit/46f2babca5f4bb30c1e8f5e0424981bef89d6c4e))
+- update CHANGELOG.md for v14.28.0([`5cc2ebc`](https://github.com/MadAppGang/claudish/commit/5cc2ebc882e9f39732c3010777e6d3e30507ed3e))
+
+## [14.28.0] - 2026-11-17
+
+### Bug Fixes
+
+- refuse agy file calls that Write or Read would change *(antigravity)* ([`23131b5`](https://github.com/MadAppGang/claudish/commit/23131b548533a8d564f7551bf9b135adb57fd9ef))
+- approve claudish's placeholder key before Claude Code starts *(benches)* ([`4c56558`](https://github.com/MadAppGang/claudish/commit/4c56558d9ddbcbd9e69e3b0ac8641eb7b98f6b7e))
+- give Bash calls 10 minutes in the compaction cases sandbox *(benches)* ([`d2876a1`](https://github.com/MadAppGang/claudish/commit/d2876a134b40109512622c7f734a327f5eb66cae))
+- start the cases-compaction arm without a wrapper script *(benches)* ([`de2a9d5`](https://github.com/MadAppGang/claudish/commit/de2a9d5fdcb1d2001935b73e3823ba3e899f6cd3))
+- write the history repo files with printf in stage.sh *(benches)* ([`e6e75a5`](https://github.com/MadAppGang/claudish/commit/e6e75a5f0d66b1e34222110cf235cb4a5ff4ed83))
+- match the compaction debug log lines in evidence.sh *(benches)* ([`8e2507f`](https://github.com/MadAppGang/claudish/commit/8e2507fde4a256f4afcdad7bdf590cff0c0002bc))
+- read trials[].results in summarize.ts for multi-trial reports *(benches)* ([`6b79738`](https://github.com/MadAppGang/claudish/commit/6b79738e0362f052b36e098c0e9e79bc66dc99d4))
+
+### Documentation
+
+- describe agy's system prompt and tools on ag@ *(antigravity)* ([`6397121`](https://github.com/MadAppGang/claudish/commit/6397121fa2e9fe6423523ee4a6f4ba8d6e26104c))
+- add case d on 0aed68ec: one Claude Code compaction, +1.0% *(reports)* ([`d2b4312`](https://github.com/MadAppGang/claudish/commit/d2b431202c3cfa3fc83066c03bf5a1a9d9f5af18))
+- add case f, the minTokens sweep on case a *(reports)* ([`c8e8f3c`](https://github.com/MadAppGang/claudish/commit/c8e8f3c4c8be361225a2f5c2b6fdc1c66c70f8b8))
+- add case a with bashOutputMaxChars 128000: -28.8% cost *(reports)* ([`0edc04a`](https://github.com/MadAppGang/claudish/commit/0edc04a8d47dfb19ba36685c3db91ff95a9767da))
+- add case a: Claude Code saves Bash output over 30,000 chars *(reports)* ([`9aae38c`](https://github.com/MadAppGang/claudish/commit/9aae38c4a79c80b6bdc1cb3ceffea62bf9901b75))
+- add the case c rerun on build 4e4858c3: +0.1% cost *(reports)* ([`ac82f05`](https://github.com/MadAppGang/claudish/commit/ac82f05a797e9a5f9e2c6d5fcee3276dffcfdb27))
+- state that case d's Read outputs are skipped by skipTools *(reports)* ([`6a16587`](https://github.com/MadAppGang/claudish/commit/6a165875517415e94ce1d23ebff8aaf034444907))
+- add compaction cases d (incomplete) and e, research *(reports)* ([`7ef1ed7`](https://github.com/MadAppGang/claudish/commit/7ef1ed717665270fdad3ae5234fa18a0551b6812))
+- add compaction case c, refactor: 6/6, +42.9% cost *(reports)* ([`8eadc3f`](https://github.com/MadAppGang/claudish/commit/8eadc3fe35aaebea50d4541f20a8ad2367e71946))
+- add the claudish-compaction rerun on build a6952916 *(reports)* ([`6b7d596`](https://github.com/MadAppGang/claudish/commit/6b7d596186d7174320a48cf95d9a1a6fc97a9e88))
+- add the history replay re-check on build a6952916 *(reports)* ([`fc5a24c`](https://github.com/MadAppGang/claudish/commit/fc5a24c18b413850dd7de5b4e13c64b0ccf8fec4))
+- mark the history check as swap pass, replay fail *(reports)* ([`2607284`](https://github.com/MadAppGang/claudish/commit/2607284118c5112c36587b383070c7e342b992b6))
+- add the compaction history check result *(reports)* ([`1767360`](https://github.com/MadAppGang/claudish/commit/176736052bd08d8079bbb6de0cb9a612e10a7419))
+- add the claudish-compaction results *(reports)* ([`3a2c477`](https://github.com/MadAppGang/claudish/commit/3a2c47736a04978127dd62557a026126598625ae))
+- add cache hit rate and cache breaks for every variant *(reports)* ([`8db20be`](https://github.com/MadAppGang/claudish/commit/8db20be5bc2b30e257e967ebb47e0daa2e69f559))
+- add the claudish gateway results on a build patched for #48 *(reports)* ([`950a8b0`](https://github.com/MadAppGang/claudish/commit/950a8b0ec55bb7dbeec498a9821c359207cd82c7))
+- state that the gateway_env key file outlives the run *(benches)* ([`a8e1615`](https://github.com/MadAppGang/claudish/commit/a8e16156fe3f008bd963997033f9ce342c0d8386))
+- add the context-gateway-haiku-key results *(reports)* ([`a940e01`](https://github.com/MadAppGang/claudish/commit/a940e019d4d7e74e3ee43b00f2afd15b1bb43b87))
+- cite madbench#216 for the provision-step key leak *(reports)* ([`13ed4e1`](https://github.com/MadAppGang/claudish/commit/13ed4e12dbead9789943ad94f3e3878754f8a4d0))
+- add the haiku-subagent and claudish results *(reports)* ([`b5443b8`](https://github.com/MadAppGang/claudish/commit/b5443b8198cd96183f7e1e7ccb4639b06ea5581e))
+- describe the gateway key variant and VariantCheck *(benches)* ([`0a07a49`](https://github.com/MadAppGang/claudish/commit/0a07a496f3d5a9876b02d48664e1bcc28d70b37b))
+- describe the haiku-subagent and claudish variants *(benches)* ([`99e9724`](https://github.com/MadAppGang/claudish/commit/99e9724315f33d32e0aa9ab13a4f1bfec6ab577e))
+- add the context-reduction bench results for four variants *(reports)* ([`ed06dd7`](https://github.com/MadAppGang/claudish/commit/ed06dd74f17ad2a6ba706502735d0babd7068b91))
+- update CHANGELOG.md for v14.27.3([`8b4999d`](https://github.com/MadAppGang/claudish/commit/8b4999dc7894efc1fb1745c9a31324afa9013d18))
+
+### New Features
+
+- send the agy CLI's system prompt on ag@ *(antigravity)* ([`10f3e55`](https://github.com/MadAppGang/claudish/commit/10f3e558ca5bc18f899f27756bcc622090d38d32))
+- send the agy CLI's 17 tool declarations on ag@ *(antigravity)* ([`b8285ef`](https://github.com/MadAppGang/claudish/commit/b8285ef812f8a55bb158ea216960092149176038))
+
+## [14.27.3] - 2026-11-16
+
+### Bug Fixes
+
+- keep the model name of an ag@ first message on a retry *(antigravity)* ([`32a60e2`](https://github.com/MadAppGang/claudish/commit/32a60e2dada0dd8abfe2f6d3b02b560f2006449d))
+- report ag@ quota for a model id without an effort suffix *(quota)* ([`1308ef0`](https://github.com/MadAppGang/claudish/commit/1308ef0ba98292e9a2552231a9b3799a511ee50d))
+- redact the access token an ag@ account call signs with *(antigravity)* ([`c2bf1ed`](https://github.com/MadAppGang/claudish/commit/c2bf1ed74a315b484d28be319c87c79031e619ed))
+- keep ag@ history parts in place under the agy wording *(antigravity)* ([`8917fe5`](https://github.com/MadAppGang/claudish/commit/8917fe5c8aabe8e6da17015e5b2cab21fc6b6a86))
+- write only the outgoing request's trajectory access record *(antigravity)* ([`889bfe9`](https://github.com/MadAppGang/claudish/commit/889bfe963512a5621ba6ab214002f26b1372f315))
+- settle readProcessTableAsync on ps exit, not pipe close *(pane)* ([`1226893`](https://github.com/MadAppGang/claudish/commit/122689388d1ca8d68a75a2e957992d9b8a9a113e))
+- bound each ps call in ancestorPids by exit, not pipe close *(pane)* ([`550c698`](https://github.com/MadAppGang/claudish/commit/550c698a9cb0a72f8f30f655c20734002f0bee0c))
+- take the last-applied advisorModel in one settings tier *(advisor)* ([`6c2b0fd`](https://github.com/MadAppGang/claudish/commit/6c2b0fd4c73e588b46253d37cbc360fd1593e08e))
+- notify every alias when a shared credential is invalidated *(auth)* ([`0a624fb`](https://github.com/MadAppGang/claudish/commit/0a624fbbb26b4b2455d6b28636c8d042759728a1))
+- hash the Keychain service name against the injected cwd *(auth)* ([`8d4973b`](https://github.com/MadAppGang/claudish/commit/8d4973ba2e8cd99d62d1d1dba3c11822b277fc77))
+- forward login probes through childAuthControl *(launch)* ([`a44f6dc`](https://github.com/MadAppGang/claudish/commit/a44f6dca5667a061d7c490110bf226e381befc38))
+- say image descriptions are off when the key is hidden *(launch)* ([`bf38e0d`](https://github.com/MadAppGang/claudish/commit/bf38e0d5f72ea9044853d0842f682b0c5346299a))
+- read settings under env.HOME when no home is injected *(status-line)* ([`17f5f77`](https://github.com/MadAppGang/claudish/commit/17f5f77f9d671df370a378528b171aef1e60e5cf))
+- name the replacement key's source as used in the From row *(tui)* ([`7e60b60`](https://github.com/MadAppGang/claudish/commit/7e60b60e14cf06c3f38d2f1e6b999b60eb337048))
+- honour --setting-sources when chaining the status line *(status-line)* ([`655436d`](https://github.com/MadAppGang/claudish/commit/655436d0aa082c48ab2f76b5cb989bf5d6ca6be3))
+- scan transcripts under CLAUDE_CONFIG_DIR in the observer *(hooks)* ([`f1e9948`](https://github.com/MadAppGang/claudish/commit/f1e9948581e8f021c64db22b625412c9f82af472))
+- read settings and transcript from CLAUDE_CONFIG_DIR *(session-events)* ([`ebbb6b4`](https://github.com/MadAppGang/claudish/commit/ebbb6b4a0fd1d62e1c26f48264cf22919e940a01))
+- resolve CLAUDE_CONFIG_DIR against the child's cwd *(session)* ([`021e927`](https://github.com/MadAppGang/claudish/commit/021e927ce3c05625eecc396fd87001572e6a41e6))
+- invalidate providers without key variables after a copy *(auth)* ([`90a0ff0`](https://github.com/MadAppGang/claudish/commit/90a0ff01e58e0e3cc2a29b66b18e4ee9c086aedd))
+- take the whole copy outcome in invalidateAfterKeychainCopy *(tui)* ([`5e8a912`](https://github.com/MadAppGang/claudish/commit/5e8a912dfb708260c1149872b57fcab3fd524bb0))
+- name the active config file in the outranked-key note *(tui)* ([`a434122`](https://github.com/MadAppGang/claudish/commit/a43412294cb1db5a11cf08a793bacb3bac681964))
+- invalidate only the copied providers after a 1Password copy *(tui)* ([`9a06430`](https://github.com/MadAppGang/claudish/commit/9a06430bd6905ad115b1891cb7d074014487c463))
+- show the replacement key's mask in the provider detail pane *(tui)* ([`5d6f47a`](https://github.com/MadAppGang/claudish/commit/5d6f47a1a2babe9e8da236b1bdc46d29c36236d0))
+- skip vault-hydrated aliases in sourcesOutranking *(auth)* ([`e452acf`](https://github.com/MadAppGang/claudish/commit/e452acffb66869d889a73f142a0c9796e37e6340))
+- record the replacement key's origin in replaceKey *(auth)* ([`9dc3ebb`](https://github.com/MadAppGang/claudish/commit/9dc3ebb37a2d7a7ccc5feb4003a75f05389ee737))
+- hide shell ANTHROPIC_API_KEY on logged-in classifier launch *(launch)* ([`842fcdf`](https://github.com/MadAppGang/claudish/commit/842fcdfd3f8b016749c4ea056d8150afc1640a20))
+- sign native-anthropic with the read-at-use anthropic key *(auth)* ([`aab0112`](https://github.com/MadAppGang/claudish/commit/aab01127e41974c41739bdcdbd89d22bb3aa78ec))
+- read settings.json from CLAUDE_CONFIG_DIR to chain *(status-line)* ([`11c36c4`](https://github.com/MadAppGang/claudish/commit/11c36c4963de1cebace39521dd8191bcec540a67))
+- read CLAUDE_CONFIG_DIR untrimmed and resolve it against cwd *(auth)* ([`8aa892a`](https://github.com/MadAppGang/claudish/commit/8aa892a0c5bf3b034ffb71d4287524d7cdb5e6be))
+
+### Documentation
+
+- record the endpoints and content ag@ now copies from agy *(antigravity)* ([`4538cb9`](https://github.com/MadAppGang/claudish/commit/4538cb91321e809887cf184f501fe9a546671e4c))
+- update CHANGELOG.md for v14.27.2([`369029c`](https://github.com/MadAppGang/claudish/commit/369029cfa88fe6e860f5a93d4b405858d21709e4))
+- record that Claude Code applies the later --settings value *(launch)* ([`8f0e63b`](https://github.com/MadAppGang/claudish/commit/8f0e63bebed51ecbdd5c4e2efa4c1ed5cb470e52))
+- record where .claude.json lives with an empty config dir *(auth)* ([`e7d990a`](https://github.com/MadAppGang/claudish/commit/e7d990a4d39f5feb533e13cc0ac4f1fe71fb1dac))
+
+### New Features
+
+- word ag@ history text as the agy CLI words it *(antigravity)* ([`2bc550a`](https://github.com/MadAppGang/claudish/commit/2bc550a1e0fd94a15e6daf686feba32b37b06772))
+- send ag@ file and shell tool arguments under agy names *(antigravity)* ([`c93fe0e`](https://github.com/MadAppGang/claudish/commit/c93fe0e6a3dbafb57f1acafae762b8c0f9d5c67c))
+- read ag@ quota from retrieveUserQuotaSummary *(antigravity)* ([`7721819`](https://github.com/MadAppGang/claudish/commit/772181924b7d13fb3a96fd236b3632725a0cc42d))
+- write the trajectory's access record before ag@ generates *(antigravity)* ([`8e178a0`](https://github.com/MadAppGang/claudish/commit/8e178a09e6dbf6f995b2bf5e34b54f89ed15fdd9))
+- send the agy CLI's account lookups when ag@ sets up *(antigravity)* ([`58c6c99`](https://github.com/MadAppGang/claudish/commit/58c6c999c9a7204463651721c2bddef1bb68a777))
+
+### Other Changes
+
+- merge main into the config-dir branch([`cee72fc`](https://github.com/MadAppGang/claudish/commit/cee72fc65900187044d777af69fcd28d093f2c4c))
+- merge main into the config-dir branch([`106f3e1`](https://github.com/MadAppGang/claudish/commit/106f3e10eca39b63e5a78cfb060b8bb40f2a9eba))
+
+### Refactoring
+
+- assign the first message's model name in a statement *(antigravity)* ([`e0c0a48`](https://github.com/MadAppGang/claudish/commit/e0c0a4825ad555b89392043c3b22d3aef934023e))
+
+## [14.27.2] - 2026-11-16
+
+### Bug Fixes
+
+- keep capturedArgv from reading a half-written argv file *(test)* ([`99d349e`](https://github.com/MadAppGang/claudish/commit/99d349e6b8525904170462d9bc3ae6f9d460f895))
+- mark a metered hop's 403 key rejection with the terminal verdict *(routing)* ([`bd758ba`](https://github.com/MadAppGang/claudish/commit/bd758ba2b79232e684184338b51c851e68a1943c))
+- print a repeated upstream error line once per 30 s on stderr *(errors)* ([`ab8f43a`](https://github.com/MadAppGang/claudish/commit/ab8f43a13e5472956085a07974fa1b557dec51bf))
+- name both hops' billing in the spent-allowance notice *(routing)* ([`77b4a1d`](https://github.com/MadAppGang/claudish/commit/77b4a1d287e9bc62c2dd7d67cddb2984502a4c16))
+- advance the routing chain past a rejected key on a metered hop *(routing)* ([`a85a830`](https://github.com/MadAppGang/claudish/commit/a85a830925348dd8cd60cd796d648abc9582e19d))
+- never pick an opt-in model id for the sonnet vision alias *(vision)* ([`9f33542`](https://github.com/MadAppGang/claudish/commit/9f33542f966f399d46ce7481ecd4e4c010b8549b))
+- never resolve a Claude tier alias to an opt-in model id *(advisor)* ([`ead4241`](https://github.com/MadAppGang/claudish/commit/ead42411e60787fd2fa14ce1407af9d5a7ad2c39))
+- never pick an opt-in Ollama model for the observer *(hooks)* ([`e9ff20c`](https://github.com/MadAppGang/claudish/commit/e9ff20c9d3a7fc2a874b626e40f56d3a57252a91))
+- never take an opt-in slug as the Codex probe model *(quota)* ([`7fb8fe5`](https://github.com/MadAppGang/claudish/commit/7fb8fe5ae7904dea74898a3426d106166ec5fbf1))
+- never take an opt-in id as the probe pick *(vertex)* ([`cb5d704`](https://github.com/MadAppGang/claudish/commit/cb5d7046907fbe265efa77a0f0a60497ab597c64))
+- make no account-listed candidate for an opt-in name *(routing)* ([`ebf3d44`](https://github.com/MadAppGang/claudish/commit/ebf3d441f6836e85b392401511bdf00db2d025d2))
+- never take an opt-in uid as the probe pick *(devin)* ([`c7d2afe`](https://github.com/MadAppGang/claudish/commit/c7d2afed64d95ec4307e68db2d5e87fee8f31780))
+- keep opt-in uids out of DevinModelResolver's own choices *(devin)* ([`c99a6a6`](https://github.com/MadAppGang/claudish/commit/c99a6a6256c1387c997c68ecd8d0a18e7dd89c1f))
+- send a typed opt-in id as typed when only a sibling is served *(antigravity)* ([`da7871c`](https://github.com/MadAppGang/claudish/commit/da7871c268b041e6aeec34152ebeb19788ec48c1))
+- keep an explicit opt-in uid at any requested effort *(devin)* ([`21f6ccf`](https://github.com/MadAppGang/claudish/commit/21f6ccf065e12676f3d1e1a50321f97e7e999f1e))
+- resolve an opt-in wire id only through the requested provider *(routing)* ([`a0cd8b9`](https://github.com/MadAppGang/claudish/commit/a0cd8b9d1f8e68bde2521416af16f7e3efb20f9a))
+- never choose an opt-in id as a default or capacity retry *(antigravity)* ([`4caf3d4`](https://github.com/MadAppGang/claudish/commit/4caf3d4fe709ff6cf67134341b0bbbe9b39fe79c))
+- exclude an opt-in name a provider-only rule cannot map *(routing)* ([`acf8989`](https://github.com/MadAppGang/claudish/commit/acf89899875086367bf0ca23f7dd59037d105ef8))
+- resolve an opt-in effort-map id to its connection's base id *(routing)* ([`85b25fd`](https://github.com/MadAppGang/claudish/commit/85b25fd2ca234f205315e07e0bfb4d6fd96f5e9c))
+- never choose an opt-in effort-map id for a base request *(effort)* ([`6306a59`](https://github.com/MadAppGang/claudish/commit/6306a59532c1a3c997ffba7287f7f9e638cb21d7))
+- never choose a content-use opt-in id on an implicit route *(routing)* ([`c9d6305`](https://github.com/MadAppGang/claudish/commit/c9d6305d63b05584b0ca172387e261974a845199))
+- make no vendor claim for a content-use opt-in name *(routing)* ([`a791442`](https://github.com/MadAppGang/claudish/commit/a7914425e99e8023aa75bdef3dd8d10b1c0ebb84))
+- match no effort-map id when two spellings fold equal *(effort)* ([`dbb3c1e`](https://github.com/MadAppGang/claudish/commit/dbb3c1e359e9542bd629d3dde6abe742cd71a2fd))
+- keep an exact effort-map id on a provider-only rule *(routing)* ([`d393955`](https://github.com/MadAppGang/claudish/commit/d393955869b0a8504ad2307d3e19f1dbd623a42e))
+- gather an exact effort-map id for a bare name as typed *(routing)* ([`8012692`](https://github.com/MadAppGang/claudish/commit/80126920e07795ed48e730284759ce15fc0b5a56))
+- log a quiet model resolution to the debug log *(catalog)* ([`ad39c28`](https://github.com/MadAppGang/claudish/commit/ad39c287409ad483275e297013be1438bac0b0a0))
+- write the model resolution line to the debug log *(catalog)* ([`0c47375`](https://github.com/MadAppGang/claudish/commit/0c47375c7d78495a5778d7d5476fb912069a610a))
+- send an exact effort-map wire id as typed, not its base *(catalog)* ([`e3a81da`](https://github.com/MadAppGang/claudish/commit/e3a81daf4f7b2dc6a261fdbfa215614df212fcb5))
+
+### Documentation
+
+- add rule RB-32 for rejected keys and spent allowances *(routing)* ([`bc738b7`](https://github.com/MadAppGang/claudish/commit/bc738b72cc7de3d22dadce3c5a5c5307b9e3a0c1))
+- update CHANGELOG.md for v14.27.1([`26ea215`](https://github.com/MadAppGang/claudish/commit/26ea215a9c926e90cba63a5759c387268aeebf88))
+- add exact effort-map ids and the opt-in exclusion to RB-4 and RB-5 *(routing)* ([`1af3483`](https://github.com/MadAppGang/claudish/commit/1af3483d00db30e1ca031d6d51edf3fef559d14a))
+- describe where step 2b leaves the effort-specific wire id *(proxy)* ([`3194e12`](https://github.com/MadAppGang/claudish/commit/3194e12d203c4a6eaef71b4d43942fad1afbb00c))
+- describe where the effort-specific wire id is chosen *(routing)* ([`c05470b`](https://github.com/MadAppGang/claudish/commit/c05470bae09d64fb0393777d9ae0e1fbd592ec59))
+
+### Other Changes
+
+- sort imports in composed-handler.ts and repeat-window.test.ts *(lint)* ([`59b444a`](https://github.com/MadAppGang/claudish/commit/59b444aef5c969d5dc40d3f85d818c37124cd93b))
+
+### Refactoring
+
+- remove the unused latestOpusModelId export *(catalog)* ([`fcfffc6`](https://github.com/MadAppGang/claudish/commit/fcfffc6b2ca73b134594e267d18a017ead99fe92))
+
+## [14.27.1] - 2026-11-16
+
+### Bug Fixes
+
+- end an ag@ request with no response head in 5 minutes *(antigravity)* ([`feeb73c`](https://github.com/MadAppGang/claudish/commit/feeb73c00d4953178dc935869028b4eaedcd91cf))
+- send ag@ requests with fetch on Bun older than 1.4.0 *(antigravity)* ([`3e42213`](https://github.com/MadAppGang/claudish/commit/3e42213575a121d07db2d6f66925aba02f70fd25))
+- keep ag@ conversation ids apart per Claude Code session *(antigravity)* ([`8f48e9c`](https://github.com/MadAppGang/claudish/commit/8f48e9c1dda6e952ea0d3019d249dc4fdcb1db7c))
+- time out idle ag@ requests and follow 307 redirects *(antigravity)* ([`f04f500`](https://github.com/MadAppGang/claudish/commit/f04f50048984f813466e4a60988d19c8d7be1a0b))
+- send thinkingLevel beside an ag@ Gemini effort id *(antigravity)* ([`fa80a1d`](https://github.com/MadAppGang/claudish/commit/fa80a1d636d1bc7306c1bfa57a709f132c361351))
+- send tool calls and results with the server's call id *(antigravity)* ([`6b9c1aa`](https://github.com/MadAppGang/claudish/commit/6b9c1aa1ad9a2be4c0e0a66a4611050cd417cf4d))
+- send ag@ requests with the agy CLI's header order *(antigravity)* ([`2799886`](https://github.com/MadAppGang/claudish/commit/27998862f981086de30d9f3971fd1f8bbb437e4c))
+- add the agy build number to the ag@ User-Agent *(antigravity)* ([`c7ba5ea`](https://github.com/MadAppGang/claudish/commit/c7ba5ea2be2e897dbc6fe76dda140eb70c8594ff))
+- send the agy CLI's request envelope on ag@ *(antigravity)* ([`fc3d118`](https://github.com/MadAppGang/claudish/commit/fc3d1184ee56ff0bc1d2fc5e1ae7d1882173cde9))
+
+### Documentation
+
+- record the ag@ client's timeout, redirects and scope *(antigravity)* ([`ce033b3`](https://github.com/MadAppGang/claudish/commit/ce033b3f38481091bf74f00247355bcdead05a47))
+- record the aligned ag@ request and its owners *(antigravity)* ([`9fecb04`](https://github.com/MadAppGang/claudish/commit/9fecb04f283ac8e60b16b8794e0da3cb63881a42))
+- update CHANGELOG.md for v14.27.0([`d6820d8`](https://github.com/MadAppGang/claudish/commit/d6820d8051bad9d086a102f8af53684e182116e8))
+
+## [14.27.0] - 2026-11-16
+
+### ⚠ BREAKING CHANGES
+
+- a claudish started inside another claudish session, with no --model, no CLAUDISH_MODEL and no profile model, no longer inherits the parent's ANTHROPIC_MODEL; give it --model. *(cli)* ([`d7342c6`](https://github.com/MadAppGang/claudish/commit/d7342c6944574149354d137e2a3a6584d12d6a93))
+
+### Bug Fixes
+
+- read every --settings value for the status line on a listing launch *(launch)* ([`9feeedb`](https://github.com/MadAppGang/claudish/commit/9feeedb100942022e16ffc57224c124f241d09b7))
+- write the whole restored settings file before renaming it *(launch)* ([`0992504`](https://github.com/MadAppGang/claudish/commit/09925043737d0d378646b437e1daafcf7a988024))
+- skip the restore promise when the settings file still fails to parse *(launch)* ([`c5849cd`](https://github.com/MadAppGang/claudish/commit/c5849cdf5f49fd6a68c113ba344da657e9d3d2c3))
+- fence restore ledger writes with the lock's holdsLock check *(launch)* ([`7be8d30`](https://github.com/MadAppGang/claudish/commit/7be8d3080a97f96d018abae54a6c7a5b9aa012da))
+- keep a refused --model URL out of the error message *(cli)* ([`530ccd5`](https://github.com/MadAppGang/claudish/commit/530ccd5603930d7ceed2569a5d628fdd53abfc75))
+- sum total_tokens across trackers sharing a token file *(status-line)* ([`abbf8f5`](https://github.com/MadAppGang/claudish/commit/abbf8f5d05e882c9d16970c299fe32e8a988b6ec))
+- say the recommended list is unavailable for a gateway x@ listing *(discovery)* ([`3d346dc`](https://github.com/MadAppGang/claudish/commit/3d346dcca573e4b4705011f044f1b678d6efb4e3))
+- name a surviving ANTHROPIC_SMALL_FAST_MODEL without its value *(launch)* ([`ecb8923`](https://github.com/MadAppGang/claudish/commit/ecb8923686d64a8da9777e0cbbebafb5e7bc9b07))
+- refuse a --settings value holding a JSON array at launch *(launch)* ([`cbe81fa`](https://github.com/MadAppGang/claudish/commit/cbe81faac74a6df1793ea3774a1fcf46a6066fed))
+- leave settings.json alone when model equals its original *(launch)* ([`c2c5881`](https://github.com/MadAppGang/claudish/commit/c2c58812ca5f3afc8e4a142672aa56d4653979df))
+- reset token file totals when the proxy shuts down *(proxy)* ([`95deddf`](https://github.com/MadAppGang/claudish/commit/95deddf4e9a7ae19fb41c805e9d2c13ff8e65bec))
+- print the model restore promise only for a registered watch *(launch)* ([`e608d8a`](https://github.com/MadAppGang/claudish/commit/e608d8ad4d39a234234ca98ed99d1f6543366b94))
+- read an unstattable restore ledger as nothing pending *(launch)* ([`65d9d09`](https://github.com/MadAppGang/claudish/commit/65d9d09deeb8b463452725b9c1e12be99f7a03d4))
+- ignore an ANTHROPIC_MODEL a parent claudish set for its child *(cli)* ([`7814f32`](https://github.com/MadAppGang/claudish/commit/7814f32bfebe27f6a38a5a36098d8676e32a8f91))
+- skip /models for a custom endpoint listed as name@ *(discovery)* ([`1bc28da`](https://github.com/MadAppGang/claudish/commit/1bc28da5983b6cf8b0fe4530e5cceb0bf4f5f03a))
+- route a pick of the user's own modelPicker spec as sent *(proxy)* ([`e6d4221`](https://github.com/MadAppGang/claudish/commit/e6d42216fcaa999d2d609c7fac0051c614b82abb))
+- list bundled recommended models in an offline lineup *(discovery)* ([`1a2e812`](https://github.com/MadAppGang/claudish/commit/1a2e812534eb3196b0fc017c8e60e9f9b5e46b31))
+- keep behavesAs on the user's own modelPicker rows *(launch)* ([`360edf3`](https://github.com/MadAppGang/claudish/commit/360edf32ab2a9cde80b6848b09630655d24d7b8b))
+- sum session totals across handlers on one token file *(status-line)* ([`532584e`](https://github.com/MadAppGang/claudish/commit/532584e8d95257aca2dc177c1d418939678eef7a))
+- remove ANTHROPIC_MODEL a parent claudish set from the child *(launch)* ([`05cdb04`](https://github.com/MadAppGang/claudish/commit/05cdb0469b07f0b67a184f4e7ece02682cfcaf57))
+- clear the routing chain when a later --model replaces it *(cli)* ([`6b5ac17`](https://github.com/MadAppGang/claudish/commit/6b5ac17f05e008eb8f445d6a22307267dfe32d0a))
+
+### Documentation
+
+- update CHANGELOG.md for v14.26.1([`497e293`](https://github.com/MadAppGang/claudish/commit/497e293c76b81a2bd26b1a8a55e758c8efa6ac2d))
+- state that a nested launch ignores the parent's ANTHROPIC_MODEL *(cli)* ([`d7342c6`](https://github.com/MadAppGang/claudish/commit/d7342c6944574149354d137e2a3a6584d12d6a93))
+- record when token file totals end in the R21 rule *(proxy)* ([`0d28890`](https://github.com/MadAppGang/claudish/commit/0d288900d6113ae2aa549ff27b55025c7e6c4ffa))
+- name the model restore's overwrite and rewrite limits *(launch)* ([`aa7fd9f`](https://github.com/MadAppGang/claudish/commit/aa7fd9f541163b56f071e7ec0dbc5d6ad3828339))
+- document the localProviders config key *(settings)* ([`fac3fc5`](https://github.com/MadAppGang/claudish/commit/fac3fc582f227d064a2691bc105d136e1db29454))
+- record the /model lineup rules with measurements *(architecture)* ([`32c2136`](https://github.com/MadAppGang/claudish/commit/32c21364725335de62c880dd87c3e6f596df2e04))
+- document --model provider@ listing entries for /model *(settings)* ([`dc75eb6`](https://github.com/MadAppGang/claudish/commit/dc75eb669cd41845259b8d8232e6aaa4db9b5fa6))
+- say /model reads modelPicker, not /v1/models *(custom-endpoints)* ([`1c78b26`](https://github.com/MadAppGang/claudish/commit/1c78b26f760739f1394249e0bba27b46652578f5))
+
+### New Features
+
+- put back the user's Claude Code model setting at exit *(launch)* ([`8fa8c1c`](https://github.com/MadAppGang/claudish/commit/8fa8c1c6b5eb98b94d1792d6c7f2ba73b94b39e9))
+- list the /model lineup on GET /v1/models with display_name *(proxy)* ([`20606d2`](https://github.com/MadAppGang/claudish/commit/20606d2e0157834519999855f7da89d952171f45))
+- route a picked Claude row on a Claude-model start as picked *(proxy)* ([`e04acda`](https://github.com/MadAppGang/claudish/commit/e04acdaa2b235af8c7db524f83f628f4c2491a15))
+- route a /model pick of a listed model spec as sent *(proxy)* ([`be2e544`](https://github.com/MadAppGang/claudish/commit/be2e544bd1abd2e72208695bcc62f84d004ddefa))
+- pass the /model lineup to Claude Code as modelPicker *(launch)* ([`4bcd552`](https://github.com/MadAppGang/claudish/commit/4bcd55252c9f578b23af85ad8dfb80aebfb79796))
+- start a listing-only launch on the Claude subscription *(launch)* ([`bf52819`](https://github.com/MadAppGang/claudish/commit/bf52819c074de1a4a0188bebdef8004eb1c43b4d))
+- accept repeated --model flags and provider@ listing entries *(cli)* ([`4699db0`](https://github.com/MadAppGang/claudish/commit/4699db0a961e87892456b7c752929690ebe900de))
+- build a /model lineup from listed providers' models *(discovery)* ([`be3c90d`](https://github.com/MadAppGang/claudish/commit/be3c90daac8e1220ca1a8ff792164dacb635e9a5))
+
+### Refactoring
+
+- name the created timestamp of GET /v1/models entries *(proxy)* ([`17b7481`](https://github.com/MadAppGang/claudish/commit/17b74811f7326f100f34e909e336767f80e8b20e))
+- drop the unused AbortSignal from recommended() *(discovery)* ([`0be751a`](https://github.com/MadAppGang/claudish/commit/0be751a3368bc6326b4adfb3cdba1d1583e71fa8))
+- use CLAUDE_CODE_DEFAULT_MAX_CONTEXT in sessionWindow *(launch)* ([`69b1426`](https://github.com/MadAppGang/claudish/commit/69b142652f687d59151ec8c523d151bc80c061f2))
+- rename liveAccountModelsCatalog and take a trigger *(discovery)* ([`9449b26`](https://github.com/MadAppGang/claudish/commit/9449b26f0eba21e75d85d24df94dc4f924dcc100))
+
+## [14.26.1] - 2026-11-16
+
+### Bug Fixes
+
+- send includeThoughts so a long think streams bytes *(antigravity)* ([`0ef29b8`](https://github.com/MadAppGang/claudish/commit/0ef29b8c8c7e6b3677c4db258bc92bccf1542c3f))
+
+### Documentation
+
+- record the silent think without includeThoughts *(antigravity)* ([`5f32098`](https://github.com/MadAppGang/claudish/commit/5f32098e9dc6b32e2dcb25e0c1d6b85204e98012))
+- update CHANGELOG.md for v14.26.0([`533e423`](https://github.com/MadAppGang/claudish/commit/533e4233b9d0c6b49bfc2420fcc76d9626169677))
+
+## [14.26.0] - 2026-11-15
+
+### Bug Fixes
+
+- read a loaded tool's declared name from the converter *(adapters)* ([`b7330dd`](https://github.com/MadAppGang/claudish/commit/b7330dd30bdd01405ae5d21fa687b6202fa6239f))
+- name a loaded tool as the request body declares it *(adapters)* ([`8a37ac4`](https://github.com/MadAppGang/claudish/commit/8a37ac42867279703005640075091f79eb80000a))
+- send a ToolSearch tool_reference as a sentence *(adapters)* ([`3d9712e`](https://github.com/MadAppGang/claudish/commit/3d9712e210572db6b5b02e8cad1f2a69c2a4f3d3))
+- drop CLAUDISH_CONFIG and path overrides in the test preload *(tests)* ([`e1de62c`](https://github.com/MadAppGang/claudish/commit/e1de62ce75f5cf1871109d5d8549b5e36c4a46a3))
+- keep the blank line before a removed last line *(antigravity)* ([`38fea4e`](https://github.com/MadAppGang/claudish/commit/38fea4e64e9fce2173def55b0d8ba30ef97ebf30))
+- fix the 429 on every interactive ag@ request *(antigravity)* ([`8f981e5`](https://github.com/MadAppGang/claudish/commit/8f981e53c3756b1355ccf0344df6eb710f766ce1))
+- keep the system text after a CRLF blank line *(antigravity)* ([`e24e23a`](https://github.com/MadAppGang/claudish/commit/e24e23acebc6dbf8dfc669c4fd08a718e0e6af25))
+- remove the system-prompt text the server answers 429 to *(antigravity)* ([`eb67f22`](https://github.com/MadAppGang/claudish/commit/eb67f225c44d1078321499ab2927b4eb492de8cf))
+- settle an exited magmux --version child through its drain *(pane)* ([`5180bc2`](https://github.com/MadAppGang/claudish/commit/5180bc2ce20844f460249cd518c21b13d6544b07))
+
+### Documentation
+
+- describe declaredToolNames for the ToolSearch sentence *(adapters)* ([`49a1de1`](https://github.com/MadAppGang/claudish/commit/49a1de13a99842c707145792cda11963afb7bf4e))
+- record the limits of the tool_reference sentence *(adapters)* ([`3fc87a8`](https://github.com/MadAppGang/claudish/commit/3fc87a8af50f65d55f3071e449564c917afe6cf2))
+- describe step 2d for tool_reference items *(adapters)* ([`4a4208a`](https://github.com/MadAppGang/claudish/commit/4a4208afee77cbd44aab9a21ef2f062e17c0bc32))
+- record the pasted_content replays and the line unit *(antigravity)* ([`2158372`](https://github.com/MadAppGang/claudish/commit/21583720aa7809f6dcfd0974293f0da0d2987579))
+- record the agy 1.5.9 wire shape and the 429 replays *(antigravity)* ([`e8d6a89`](https://github.com/MadAppGang/claudish/commit/e8d6a89bacdc17ff6612a9daa0e9a57a2206ab3a))
+- update CHANGELOG.md for v14.25.1([`94a86eb`](https://github.com/MadAppGang/claudish/commit/94a86ebbb205020117c2160fff9fd8181d4bcf64))
+
+### New Features
+
+- rename Read, Write and five more tools to agy's names *(antigravity)* ([`4854663`](https://github.com/MadAppGang/claudish/commit/4854663e62e6d56d6ad984288ac516de2f3f5f9b))
+
+### Performance
+
+- scan each line once when removing a refused line *(antigravity)* ([`4970f8d`](https://github.com/MadAppGang/claudish/commit/4970f8d532466399e94c0dde0fa6da67952e134e))
+
+### Refactoring
+
+- pin the dynamic models catalog paths in the preload *(tests)* ([`a01a5aa`](https://github.com/MadAppGang/claudish/commit/a01a5aa5b623387fe9c97b97851aae0395755a60))
+
+## [14.25.1] - 2026-11-15
+
+### Bug Fixes
+
+- send no thinking field when reasoning is off *(antigravity)* ([`64ecea8`](https://github.com/MadAppGang/claudish/commit/64ecea83e899965d9409400d5b45976fa0cd1609))
+
+### Documentation
+
+- stamp the playbook verified at the v14.25.0 merge *(release)* ([`f95b9d4`](https://github.com/MadAppGang/claudish/commit/f95b9d4b9b2ae4065951a6aec87b156dc4bd9663))
+- update CHANGELOG.md for v14.25.0([`9826aed`](https://github.com/MadAppGang/claudish/commit/9826aedb399a5b8f44de9927c24cd0591bc250ae))
+
+## [14.25.0] - 2026-11-15
+
+### Bug Fixes
+
+- send no Gemini thinkingConfig chosen by model name *(adapters)* ([`1b39aaa`](https://github.com/MadAppGang/claudish/commit/1b39aaaec25aa1dbb598a953e2ba8c9414818005))
+- order Gemini function responses by their function calls *(adapters)* ([`463c439`](https://github.com/MadAppGang/claudish/commit/463c439eee8871b0782814a67ec640c2ce8fde38))
+- send one Gemini tool round's function responses together *(adapters)* ([`a6bb21a`](https://github.com/MadAppGang/claudish/commit/a6bb21adbcb07ef79845c664fb48ae9c09ee5cf4))
+- keep run_prompt's Claude print child off harnessGateway *(mcp)* ([`39487ba`](https://github.com/MadAppGang/claudish/commit/39487ba14995b45bf57e1ff9819f8206b4463898))
+- print the harnessGateway notice with the launch banners *(hooks)* ([`3aa0e7a`](https://github.com/MadAppGang/claudish/commit/3aa0e7adced58daf5ca0da2410ff85a5571a0848))
+- remove an inherited X-Target-URL when harnessGateway is off *(hooks)* ([`3dffa8a`](https://github.com/MadAppGang/claudish/commit/3dffa8a057f663e4113ff1d662c51e1b34825150))
+- pass harnessGateway.url to Claude Code in canonical form *(hooks)* ([`1d7ea34`](https://github.com/MadAppGang/claudish/commit/1d7ea34f0c00960f2c9ae77ca6e5699365e45721))
+- show only the origin of harnessGateway.url in the notice *(hooks)* ([`e4c2d93`](https://github.com/MadAppGang/claudish/commit/e4c2d932ff6c7ae1869cdb243b05a92df0cbd9b4))
+
+### Documentation
+
+- record the Gemini response order and the pinned limits *(adapters)* ([`6e64978`](https://github.com/MadAppGang/claudish/commit/6e64978147112bf691f522d3a8d52232d7f892c9))
+- describe the wire-fidelity test and the Gemini round merge *(adapters)* ([`7f8ffe7`](https://github.com/MadAppGang/claudish/commit/7f8ffe7faabe19fd4984bdeba663cf383cf9c083))
+- correct when an invalid harnessGateway.url refuses a launch *(hooks)* ([`6c534a6`](https://github.com/MadAppGang/claudish/commit/6c534a68500b66df7aa626896e3151460b52e7cb))
+- correct three statements in the context tools guide *(hooks)* ([`62564eb`](https://github.com/MadAppGang/claudish/commit/62564eb61b41d5454a5ad6cbef0276aef65db102))
+- pass the command to rtk rewrite after -- *(hooks)* ([`aaeca99`](https://github.com/MadAppGang/claudish/commit/aaeca995439f60ffa0027f24e093e9919127a4dd))
+- throw on an unexpected rtk exit code in the rtk example *(hooks)* ([`ad8d188`](https://github.com/MadAppGang/claudish/commit/ad8d18805e8770d6df2fb32c98f03cd9476c3a09))
+- require GATEWAY_ALLOWED_HOSTS for Context-Gateway *(hooks)* ([`2c43090`](https://github.com/MadAppGang/claudish/commit/2c43090306ac4e447fa92c96d592f895f6ddbdf2))
+- add rtk, context-mode and Context-Gateway setup examples *(hooks)* ([`39f6104`](https://github.com/MadAppGang/claudish/commit/39f6104835f738dd50a3c91f1e1ed4ca7dfcfbee))
+- update CHANGELOG.md for v14.24.0([`fc840be`](https://github.com/MadAppGang/claudish/commit/fc840beea184bf9c4154b3e1057a4f0e775f3713))
+
+### New Features
+
+- add harnessGateway.url to route Claude Code via a gateway *(hooks)* ([`df2e39e`](https://github.com/MadAppGang/claudish/commit/df2e39ec6ea3903e8dcdf9b100469d71c43572c4))
+
+### Refactoring
+
+- check harnessGateway.url characters without a regex *(hooks)* ([`c4939d5`](https://github.com/MadAppGang/claudish/commit/c4939d55fae3ea21271541d17d28a7e91aa581de))
+
+## [14.24.0] - 2026-11-14
+
+### Bug Fixes
+
+- send inline system messages on Gemini and OpenAI routes *(adapters)* ([`8a77f4a`](https://github.com/MadAppGang/claudish/commit/8a77f4aeb97e5cb5e3d3e6886dd6630bff63e64b))
+- remove Claude Code's identity from foreign-model requests *(adapters)* ([`ebe2f43`](https://github.com/MadAppGang/claudish/commit/ebe2f439f3317015b8ca3085ad5798d5e4c422d1))
+
+### Documentation
+
+- update CHANGELOG.md for v14.23.0([`c0aca2c`](https://github.com/MadAppGang/claudish/commit/c0aca2c0b2435e7ab7194dec45510ddd7b4a4bcf))
+
+### New Features
+
+- send Claude Code's tools under agy's own tool names *(antigravity)* ([`9db1f59`](https://github.com/MadAppGang/claudish/commit/9db1f59d84fe7362b0c33e1c5b59af3cad5c9175))
+
+## [14.23.0] - 2026-11-14
+
+### ⚠ BREAKING CHANGES
+
+- a customEndpoints entry named anthropic, a, api or claude is no longer used. Rename the entry; a spec that names it is refused with a message that gives the rename. *(routing)* ([`18e12e8`](https://github.com/MadAppGang/claudish/commit/18e12e8c5f85e5e1fb445fa57888bb77200fff86))
+
+### Bug Fixes
+
+- sign an unmapped bare Claude request login-only without the opt-in *(serve)* ([`9c2c405`](https://github.com/MadAppGang/claudish/commit/9c2c405db5044351a00ab7a3791b05e749134395))
+- NFC-normalize CLAUDE_CONFIG_DIR before reading settings.json *(launch)* ([`0c4af25`](https://github.com/MadAppGang/claudish/commit/0c4af256e34db67e12b76fd7648866697cecac5f))
+- resolve an empty CLAUDE_CONFIG_DIR against the cwd *(launch)* ([`70ac4f5`](https://github.com/MadAppGang/claudish/commit/70ac4f50e3def9d07157d65b6eaaa185bf5f4de4))
+- read CLAUDE_CONFIG_DIR's settings.json at its untrimmed path *(launch)* ([`eb2b739`](https://github.com/MadAppGang/claudish/commit/eb2b7390c1d2391cb176b71fa951c3b7f881245a))
+- keep the outranked-key note when a Keychain save falls back *(tui)* ([`ef90cbc`](https://github.com/MadAppGang/claudish/commit/ef90cbcedcfc8fb8f864bc83d05cfb87b60d5708))
+- ignore claudish's placeholder ANTHROPIC_API_KEY in parseArgs *(launch)* ([`518759a`](https://github.com/MadAppGang/claudish/commit/518759a3385e350fd43bdcfb894d59e15a22f27d))
+- name ~/.claudish/config.json as a config-only key's source *(probe)* ([`1ad1878`](https://github.com/MadAppGang/claudish/commit/1ad1878c5a1c76a4c417804e3fd468d089dfa463))
+- price each Claude API turn at its published input band *(metering)* ([`0311d39`](https://github.com/MadAppGang/claudish/commit/0311d39eb043f5530a9599b66f5c209bcca4ec1b))
+- probe the Claude Code-credentials-<hash> Keychain login *(picker)* ([`9c2d10d`](https://github.com/MadAppGang/claudish/commit/9c2d10df26874b4b61a4cb2aee37f1c9f475cb8b))
+- read only the user settings.json CLAUDE_CONFIG_DIR selects *(launch)* ([`2155bf2`](https://github.com/MadAppGang/claudish/commit/2155bf2b80dc669ff20e8a11d70f84c89e3112bf))
+- read the Git root settings.local.json Claude Code loads *(launch)* ([`2793867`](https://github.com/MadAppGang/claudish/commit/2793867b7f0f2a717dac24bf557d979d4b2b503d))
+- size the shortcut column to the widest shortcut shown *(picker)* ([`4ba6e43`](https://github.com/MadAppGang/claudish/commit/4ba6e4308b1aa59ea511279799f059a2a5b4201e))
+- size the Leaderboard PROVIDER column to the longest name *(probe)* ([`f9b730a`](https://github.com/MadAppGang/claudish/commit/f9b730a7d369733375d98d0203f2e299e157c993))
+- follow CLAUDE_SECURESTORAGE_CONFIG_DIR in the login probe *(launch)* ([`cbafc2f`](https://github.com/MadAppGang/claudish/commit/cbafc2f8f28758656fa840ab291bf2db424dea0e))
+- name a --settings file finding by its path *(launch)* ([`28cc139`](https://github.com/MadAppGang/claudish/commit/28cc139de951845c41498b540c614bb9981ed734))
+- report an unparsable merged --settings value as unreadable *(launch)* ([`03ceb1e`](https://github.com/MadAppGang/claudish/commit/03ceb1e8adaf0466d6206d4e07e39d0bf09b6306))
+- keep the Claude API input total on an output-only usage *(stats)* ([`669ba35`](https://github.com/MadAppGang/claudish/commit/669ba3548632de24f78d261ea5dbb59ca07e8ee3))
+- refuse an unknown marker on a Claude launch as a marker *(launch)* ([`44a54ac`](https://github.com/MadAppGang/claudish/commit/44a54ace9bcbce24914004fb25bf93a647824ec8))
+- count a settings CLAUDE_CODE_OAUTH_TOKEN as a Claude login *(launch)* ([`513402d`](https://github.com/MadAppGang/claudish/commit/513402d55bd3ff5ba7a040f6bb6a517372172a3e))
+- start when the Claude OAuth Keychain item does not answer *(launch)* ([`141c4cc`](https://github.com/MadAppGang/claudish/commit/141c4cc83e138b1f7d77aabed78aca414b843658))
+- refuse a user rule entry naming the Claude subscription *(routing)* ([`e93bf4b`](https://github.com/MadAppGang/claudish/commit/e93bf4bac7f55c82199a0ad98abf0435684d3717))
+- pin run_prompt's print child for a claude@ spec *(mcp)* ([`cc8c35e`](https://github.com/MadAppGang/claudish/commit/cc8c35ea2c41440888e6ee15cda5ebb45558dd01))
+- refuse a Claude subscription launch with no Claude login *(launch)* ([`6d6aab8`](https://github.com/MadAppGang/claudish/commit/6d6aab8d7f5c738dfa5882efac5394b5d18522db))
+- refuse a tier on a top-level claude@ or anthropic@ launch *(launch)* ([`ee47f21`](https://github.com/MadAppGang/claudish/commit/ee47f213c8a4b398382b674135a8db070207904a))
+- tell a shadowed endpoint's owner to restart the MCP server *(routing)* ([`25e6dc7`](https://github.com/MadAppGang/claudish/commit/25e6dc70954e54060d96c9fffe653cde396e2e8b))
+- print a claude@<id>#fast refusal's spec prefix once *(advisor)* ([`d21d7d8`](https://github.com/MadAppGang/claudish/commit/d21d7d8017a130658910f45bdf8b05b16b07e976))
+- show the vault a read-at-use Claude API key is read from *(config)* ([`cd3baf1`](https://github.com/MadAppGang/claudish/commit/cd3baf13f7594883fd4f15ba08ea4a0fb419bf19))
+- name the key arm's real fallback in the startup notice *(advisor)* ([`9b1e3d2`](https://github.com/MadAppGang/claudish/commit/9b1e3d2f0ebc50fb5e65f68dac20129d0b4c79c9))
+- refuse a shadowed endpoint spec on every planning path *(routing)* ([`9fdd77b`](https://github.com/MadAppGang/claudish/commit/9fdd77b550962213596b06256e970c45248f1a1d))
+- sign a launch with a Claude tier and no --model login-only *(launch)* ([`357dfe7`](https://github.com/MadAppGang/claudish/commit/357dfe763330f27ad688c666d87665b346963c3d))
+- skip settings files --setting-sources turns off in run_prompt *(mcp)* ([`8060b51`](https://github.com/MadAppGang/claudish/commit/8060b510671d351a7ae2fb6b6f2b08a4c7588f48))
+- sign with a saved replacement key ahead of the old one *(config)* ([`442e189`](https://github.com/MadAppGang/claudish/commit/442e1890e4f49b357463c258f8efe2312984e592))
+- take the Claude API signing lease after the wire id resolves *(launch)* ([`6d9b95a`](https://github.com/MadAppGang/claudish/commit/6d9b95af2a10ee2db0fdd840bfb7e3ba48be3c71))
+- stop a run_prompt refusal from suggesting --anthropic-api-billing *(mcp)* ([`7361fd3`](https://github.com/MadAppGang/claudish/commit/7361fd38287c93b4e5a8c38beb4c9733281e815d))
+- show where claudish looked on a dropped Claude API row *(config)* ([`b58bfed`](https://github.com/MadAppGang/claudish/commit/b58bfed393891c56a3677e7b6b5fee580c7e6f8d))
+- drop claudish's placeholder from the config.json key layer *(probe)* ([`5231429`](https://github.com/MadAppGang/claudish/commit/5231429b6042b21c9d7cf531e8258e02f2a74063))
+- read the Claude Code login under CLAUDE_CONFIG_DIR *(picker)* ([`066eae6`](https://github.com/MadAppGang/claudish/commit/066eae6a4589b0478510427cf33f480fe1a7df04))
+- keep a no-model session's Claude member off ANTHROPIC_API_KEY *(advisor)* ([`4d2b487`](https://github.com/MadAppGang/claudish/commit/4d2b4876559f321e7e61bcd42705d8afe3984078))
+- refuse a subscription launch whose settings set AUTH_TOKEN *(launch)* ([`1090316`](https://github.com/MadAppGang/claudish/commit/1090316e76adc357d5da37da590c6ca762e86386))
+- refuse a Claude subscription slot at startup *(serve)* ([`088bea3`](https://github.com/MadAppGang/claudish/commit/088bea3b8f3ac4bbe434581614567ee813728752))
+- refuse a claude@ spec with a marker or :N in explainRoute *(probe)* ([`7d52272`](https://github.com/MadAppGang/claudish/commit/7d5227226c0e09aee605b674053158d30cb79bde))
+- refuse custom endpoints named anthropic, a, api or claude *(routing)* ([`18e12e8`](https://github.com/MadAppGang/claudish/commit/18e12e8c5f85e5e1fb445fa57888bb77200fff86))
+- keep a read-at-use Anthropic key out of the TUI's process.env *(config)* ([`860099f`](https://github.com/MadAppGang/claudish/commit/860099f9dad74cc2a93b3c13a2445388b0e0d34d))
+- keep the HTTP status of a non-JSON Claude API error body *(stats)* ([`e935f39`](https://github.com/MadAppGang/claudish/commit/e935f39c0caa0599f0dbfccf48aba282826dd842))
+- count usage a failed Claude API stream already reported *(stats)* ([`8a68e6d`](https://github.com/MadAppGang/claudish/commit/8a68e6db5cd2bcee084d21f09d6f2d1d35963681))
+- record an SSE error event in a 200 stream as a failure *(stats)* ([`a99dbde`](https://github.com/MadAppGang/claudish/commit/a99dbdefe8074500ae2adf70bda9d6a3e0682eaf))
+- emit each model's own totals from the Claude API meter *(stats)* ([`d5fe25e`](https://github.com/MadAppGang/claudish/commit/d5fe25ecd811ec2f1500c8cbaab30d58edd1f98e))
+- give a refused claude@<foreign> member its own cause *(advisor)* ([`dc58278`](https://github.com/MadAppGang/claudish/commit/dc582788b494bd90384b929a4b91bcfe58f566ec))
+- refuse a claude@ advisor member instead of the API key *(advisor)* ([`e784b25`](https://github.com/MadAppGang/claudish/commit/e784b2587922f1904f82b20798857e23b6dcee92))
+- sign a claude@ pane slot login-only under API-billing opt-in *(launch)* ([`71d3f8b`](https://github.com/MadAppGang/claudish/commit/71d3f8b2b09767e64b5cb7f85f09912a11532a1f))
+- drop a route whose key read throws as credential-unreadable *(probe)* ([`e8ef522`](https://github.com/MadAppGang/claudish/commit/e8ef522912e81956bc00737f5e25e8277c2b06d4))
+- price a request at its own catalog connection's rate *(pricing)* ([`b7e1766`](https://github.com/MadAppGang/claudish/commit/b7e176682a67e1440787d26c59593202b927cfa0))
+- refuse a subscription launch whose settings set an API key *(launch)* ([`6d06ec9`](https://github.com/MadAppGang/claudish/commit/6d06ec9e0b2b2039a31407a3d98aafbf16e4c208))
+- never sign a Claude subscription request with an API key *(native)* ([`462e765`](https://github.com/MadAppGang/claudish/commit/462e76585fc0f011240e6da33f8c0ee7e3ad63c6))
+- check needs_effort against the spec after its provider strip *(mcp)* ([`34511a0`](https://github.com/MadAppGang/claudish/commit/34511a0e5b6cd0cf3342330956c1d621d419cf1e))
+- treat the placeholder ANTHROPIC_API_KEY as no key *(credentials)* ([`f262092`](https://github.com/MadAppGang/claudish/commit/f2620920d3bb1f218bdb65325e7344fae4529fd9))
+
+### Documentation
+
+- match RB-2, RB-3 and the signing table to the refusals *(routing)* ([`3b1410b`](https://github.com/MadAppGang/claudish/commit/3b1410ba536d6bf9ca4e023ee7e388ce2e425273))
+- match the Claude subscription pages to the refusals *(settings)* ([`ce3f4b6`](https://github.com/MadAppGang/claudish/commit/ce3f4b660098be6ff7a1879bc0e37821eccd9d94))
+- state that request-key never looks up ANTHROPIC_API_KEY *(advisor)* ([`6e8c0ae`](https://github.com/MadAppGang/claudish/commit/6e8c0aeaee6e73dd1e9b0cdfdc3e9aa96707d6d2))
+- state in RB-1 that the MCP strip keeps claude@ *(routing)* ([`8e2a88b`](https://github.com/MadAppGang/claudish/commit/8e2a88b5dce48f0df47b192a76a42365cbc96bf2))
+- say costs come from the serving catalog connection's rate *(stats)* ([`85dd996`](https://github.com/MadAppGang/claudish/commit/85dd996c18fb0defcb028e7fee3ad647a7b9b7f2))
+- describe adding a provider via ProviderDefinition.createHandler([`b530f40`](https://github.com/MadAppGang/claudish/commit/b530f408a3ca5e1203b2cb1f56169ea5a396102c))
+- replace the two-table provider invariant with the required createHandler field *(claude-md)* ([`92bfde1`](https://github.com/MadAppGang/claudish/commit/92bfde128415dc35d7121556a124dde5afc8e76b))
+- add Claude subscription and Claude API to the thesaurus *(claude-md)* ([`a648bad`](https://github.com/MadAppGang/claudish/commit/a648bad38579cfeaf459a99ec84c7e51754a7334))
+- document anthropic@, claude@ and the Claude picker rows([`2d73be0`](https://github.com/MadAppGang/claudish/commit/2d73be0574db01b88f3f9259f41dc8bcd1118a48))
+- describe the two Claude routes *(architecture)* ([`7e98ef7`](https://github.com/MadAppGang/claudish/commit/7e98ef7ae8e1ee6456674a62efa72debd7a4a742))
+- record why --probe shows one row for a Claude model *(routing)* ([`b707199`](https://github.com/MadAppGang/claudish/commit/b707199ba72dc2db8ede09efdec4d992e7170c77))
+- update CHANGELOG.md for v14.22.1([`ef86806`](https://github.com/MadAppGang/claudish/commit/ef86806ce208c38ce14db6e4ec9dd5550e232126))
+
+### New Features
+
+- show Claude subscription and Claude API provider rows *(picker)* ([`b907255`](https://github.com/MadAppGang/claudish/commit/b90725504e6316d03083700fed9dbef84f899435))
+- record metered stats and cost for a Claude API session *(stats)* ([`a4f9409`](https://github.com/MadAppGang/claudish/commit/a4f9409f419905feb93489a7ee87b63c3b67b94a))
+- run anthropic@<id> as a monitor session on the API key *(launch)* ([`9fbd8c1`](https://github.com/MadAppGang/claudish/commit/9fbd8c1880887e111367b56364db0208fc3ab335))
+- start claude@<id> as a monitor session on the login *(launch)* ([`4cb181c`](https://github.com/MadAppGang/claudish/commit/4cb181c362f65a1519d04dfac3c1d982e7d4048d))
+- label a native Claude slot as the Claude subscription *(team)* ([`2fd8b98`](https://github.com/MadAppGang/claudish/commit/2fd8b986cef5cb1d2e58a7cb3199b602317c0e1c))
+- name the Claude API route in preflight for a Claude model *(mcp)* ([`7b3a5cc`](https://github.com/MadAppGang/claudish/commit/7b3a5cc89de1a6e56d65c9ebfcc769d9ec2ab8f6))
+- list both Claude routes in the config TUI route probe *(config)* ([`414a00f`](https://github.com/MadAppGang/claudish/commit/414a00fb6e8728f0cd9a3938a96b33854d9079b9))
+- rank every live route in the Leaderboard *(probe)* ([`6ea42a6`](https://github.com/MadAppGang/claudish/commit/6ea42a67c222226eb81c1b69e910d77f42dd1b4f))
+- probe every catalog route of a bare Claude model *(probe)* ([`09e9371`](https://github.com/MadAppGang/claudish/commit/09e93713007b4885e284f7be851cc4ce68ca1d32))
+- list a bare Claude name's catalog routes for display *(routing)* ([`feb0f88`](https://github.com/MadAppGang/claudish/commit/feb0f88fde3f3a1b9bfcfe88149b18be9c3bf3df))
+- add claude@ as the Claude subscription spec *(routing)* ([`7cf0e4e`](https://github.com/MadAppGang/claudish/commit/7cf0e4e5ad309b14ddfa2e67fb8cbd572e44e8c3))
+- add anthropic@, a@ and api@ for the metered Claude API *(anthropic)* ([`04d2809`](https://github.com/MadAppGang/claudish/commit/04d28097f85575fa7a01d68ef7e08aa155e042bd))
+- read a vault key only when a request is signed *(credentials)* ([`d06982a`](https://github.com/MadAppGang/claudish/commit/d06982ae5d5c96835b8984553b5ce09860e1b912))
+
+### Refactoring
+
+- rename the signing closure to defaultRequestSigning *(proxy)* ([`eed1f12`](https://github.com/MadAppGang/claudish/commit/eed1f1271c7fc10202bcede6dcbe4b25476e6a83))
+- remove the unused ".env" member of KeySource *(credentials)* ([`57e8f01`](https://github.com/MadAppGang/claudish/commit/57e8f0104f2985fe1426f6e3f49de44a7d3620b4))
+- drop the dead CLAUDE_CODE_OAUTH_TOKEN placeholder check *(auth)* ([`7c5f69c`](https://github.com/MadAppGang/claudish/commit/7c5f69c479ef1941a97f519988a19bc49327b018))
+- move claudish's placeholder credentials to a leaf module *(auth)* ([`bab4811`](https://github.com/MadAppGang/claudish/commit/bab48117664858ef526d42499fb759a7cf355b2a))
+
+## [14.22.1] - 2026-11-14
+
+### Documentation
+
+- update CHANGELOG.md for v14.22.0([`2bc092b`](https://github.com/MadAppGang/claudish/commit/2bc092b84f41ec9bac2b88a4f068ec106dd82396))
+
+### New Features
+
+- make claudish view watch only, never claim the view *(view)* ([`836e4a3`](https://github.com/MadAppGang/claudish/commit/836e4a3afceb1b313324d659119e49fec0d29c90))
+
+## [14.22.0] - 2026-11-13
+
+### Bug Fixes
+
+- size the Herdr.app panel's model lines to their count *(herdr)* ([`8af5bab`](https://github.com/MadAppGang/claudish/commit/8af5bab5c63d76ddd08887d8ca8c14231857e9c2))
+- find a finished slot's record beyond the newest 30 runs *(view)* ([`5ec28f9`](https://github.com/MadAppGang/claudish/commit/5ec28f99e0e2ddddb20a021d5b036294cb2690f6))
+- open a finished team slot's replay from its record's run path *(view)* ([`fb822db`](https://github.com/MadAppGang/claudish/commit/fb822db5ee5599e643f83b03d40360d842cdc80d))
+
+### Documentation
+
+- update CHANGELOG.md for v14.21.1([`4037c8a`](https://github.com/MadAppGang/claudish/commit/4037c8a66c23e08be0c5fe91b55b0a9473682a3f))
+
+### New Features
+
+- remove the claudish tab and viewer panes from herdr terminal *(herdr)* ([`2b6db86`](https://github.com/MadAppGang/claudish/commit/2b6db861c390e46351e1d1aed648cc9a90a61f00))
+- remove the session tab row from the Herdr.app panel *(herdr)* ([`e3c862f`](https://github.com/MadAppGang/claudish/commit/e3c862f56494f1a35c63fc318364b327e00682de))
+- read the claudish command from the Herdr.app mod's settings.json *(herdr)* ([`f529ad0`](https://github.com/MadAppGang/claudish/commit/f529ad0be1b695d6dca8166eef6c2c5bbba4bccb))
+- add claudish herdr show-panel to reopen the Herdr.app panel *(herdr)* ([`07ae2aa`](https://github.com/MadAppGang/claudish/commit/07ae2aa234d01ed4e2ba92e9292230018a0ec181))
+
+## [14.21.1] - 2026-11-13
+
+### Bug Fixes
+
+- read a published empty effort row as an absent row *(catalog)* ([`5186ca9`](https://github.com/MadAppGang/claudish/commit/5186ca9fd2791416292d69aca39e09948b183597))
+- warn on a recommended model with no effort row, not fail *(catalog)* ([`cf427f4`](https://github.com/MadAppGang/claudish/commit/cf427f471417c06b67e881e08f2b30639ee5b36f))
+- name a request's own uid in its not-served error *(devin)* ([`9e5377f`](https://github.com/MadAppGang/claudish/commit/9e5377f5dd489e33af18a43c661d16e074670479))
+- report the capacity-retry model only for its own request *(antigravity)* ([`85a4f9b`](https://github.com/MadAppGang/claudish/commit/85a4f9b8148b7f21284c637fb95f7cc669c70198))
+- send a capacity retry with its own request's body *(antigravity)* ([`413cc35`](https://github.com/MadAppGang/claudish/commit/413cc354548fbbc11f2d8fa87341819f1d95bc0f))
+- log "map id not usable" and "served base" sources on ag@ and dv@ *(routing)* ([`6952d92`](https://github.com/MadAppGang/claudish/commit/6952d925de23fcbe581b5f12aed602c1872fb6ef))
+
+### Documentation
+
+- update CHANGELOG.md for v14.21.0([`b899440`](https://github.com/MadAppGang/claudish/commit/b899440004b432fb12c29d8178f601416ea12ab0))
+
+### New Features
+
+- log the model id sent on ag@ and dv@ under --debug (#417) *(routing)* ([`1a93c87`](https://github.com/MadAppGang/claudish/commit/1a93c87850f524a30cc1b7f3eac8bde57e051baf))
+- log the model id sent on ag@ and dv@ under --debug *(routing)* ([`3cc81df`](https://github.com/MadAppGang/claudish/commit/3cc81dfbb858cb7f4fe9bcf8bb18b224ea7c8c7f))
+
+## [14.21.0] - 2026-11-12
+
+### Bug Fixes
+
+- keep excludedIds on the unbound-account ag@ fallback *(routing)* ([`4b2343c`](https://github.com/MadAppGang/claudish/commit/4b2343cdba89fbe574405a1d890760b35dc31ad7))
+- remove the -fast/-priority name rule from ag@ id choice *(antigravity)* ([`261dbb1`](https://github.com/MadAppGang/claudish/commit/261dbb1e58f3bb9780a72b8a86397819d74eb391))
+- store excluded ids beside the dynamic models catalog *(antigravity)* ([`c9ba1cb`](https://github.com/MadAppGang/claudish/commit/c9ba1cbd988a57a5911283b88b3debd9842ccd2e))
+- give a picker group its base only when it launches there *(devin)* ([`70f6d5a`](https://github.com/MadAppGang/claudish/commit/70f6d5a5d04bc13e4e2056e1cfe55a288fd2e0b6))
+- send an excluded exact non-base id unchanged *(antigravity)* ([`21b5c18`](https://github.com/MadAppGang/claudish/commit/21b5c18b98dd7d7a739534ec310a6a6a94481f50))
+- keep picker row ids unique when a map spans context groups *(devin)* ([`bf0334c`](https://github.com/MadAppGang/claudish/commit/bf0334c5123ad2160e354aaf60206ac1c2296ce5))
+- read the default effort cell from the catalog's generation *(routing)* ([`a070e38`](https://github.com/MadAppGang/claudish/commit/a070e38b0e356ea32ac4b38072bff77333a583a4))
+- never send an excluded base requested with no effort *(antigravity)* ([`a7a1461`](https://github.com/MadAppGang/claudish/commit/a7a146183fd82a72d77ea7ecf0ec8a1e3912f5f0))
+- keep speed-premium ids out of the family-default fallback *(antigravity)* ([`eab1379`](https://github.com/MadAppGang/claudish/commit/eab137911a10d3b9e3d15549c1cbb47081f38240))
+- report the capacity-retry model only for its request *(antigravity)* ([`ea4289c`](https://github.com/MadAppGang/claudish/commit/ea4289c0c74837e056863cd8c5a1ce52cb6db852))
+- shape the request body by the model id actually sent *(antigravity)* ([`bf382be`](https://github.com/MadAppGang/claudish/commit/bf382bec25aca3ca7a3cb4d1f043a9bd62ff40fc))
+- drop the effort level from thinkingConfig on mapped ids *(antigravity)* ([`b94064c`](https://github.com/MadAppGang/claudish/commit/b94064c290c9a252b86e82b8fdcb2b22a1d56329))
+- skip speed-premium and excluded ids in capacity retries *(antigravity)* ([`a4d4ece`](https://github.com/MadAppGang/claudish/commit/a4d4ecef168733f173a240b78a89a1eeaf6dae59))
+- resolve a request with no effort afresh each call *(antigravity)* ([`ffd2e84`](https://github.com/MadAppGang/claudish/commit/ffd2e84485537dd5693d09343a0648694b9d991a))
+- never choose an excluded id from the effort map *(antigravity)* ([`7838f50`](https://github.com/MadAppGang/claudish/commit/7838f50a87fcd0553f2cd301180e1aa39f39c0bc))
+- send the off id when reasoning is off *(antigravity)* ([`2cb6588`](https://github.com/MadAppGang/claudish/commit/2cb6588d11277e37f75393f7f73a4fde402c9b24))
+- launch a mapped picker row as its catalog base *(devin)* ([`bf2f404`](https://github.com/MadAppGang/claudish/commit/bf2f404ccdcc8249ed024769850e146f588deb7e))
+- let an exact connection decide its effort map alone *(catalog)* ([`60cb276`](https://github.com/MadAppGang/claudish/commit/60cb2764f5510b4e6210ea2b84cb777a6a8f2fe6))
+- keep modelIdEffort in the bundled recommended list *(catalog)* ([`8b4135e`](https://github.com/MadAppGang/claudish/commit/8b4135e8d9e6c448e4883bae4ac32d2a7d6548a5))
+- choose the model id from the --effort level *(antigravity)* ([`8ad469d`](https://github.com/MadAppGang/claudish/commit/8ad469dfc40fef7ea722c9d661dd61a7b89a37e0))
+- send the model id for the request's effort level *(antigravity)* ([`84a5e14`](https://github.com/MadAppGang/claudish/commit/84a5e14b85e15f4208e080d309febbacff22b612))
+
+### Documentation
+
+- replace a retired term in served-list comments *(antigravity)* ([`1a067c6`](https://github.com/MadAppGang/claudish/commit/1a067c6b509dbb04085d89772cd63742c0b87484))
+- describe sendable ids as provider-specific *(effort)* ([`3cdf3b2`](https://github.com/MadAppGang/claudish/commit/3cdf3b28282521c6c8e0755e1ca9a0f67a0550a1))
+- describe transformPayload's request effort as it is now *(adapters)* ([`abe401d`](https://github.com/MadAppGang/claudish/commit/abe401d5a83742424fc62d6bc14bedfb7a60c9ec))
+- update CHANGELOG.md for v14.20.2([`dda6333`](https://github.com/MadAppGang/claudish/commit/dda63331b6fd9e5e875ed3a26eead0f00004e3d4))
+
+### New Features
+
+- send the model id from the catalog effort map on dv@ and ag@ (#415) *(routing)* ([`bdd30fa`](https://github.com/MadAppGang/claudish/commit/bdd30fa36239090cdba3e623508a8e7c18001a1d))
+- send a mapped base at the default effort cell, else medium *(routing)* ([`04f5fc0`](https://github.com/MadAppGang/claudish/commit/04f5fc0db8db9c7ce9d87480f9824122ce511d92))
+- choose the uid from the catalog's effort map *(devin)* ([`6177b80`](https://github.com/MadAppGang/claudish/commit/6177b80efe003abb7e9d73875f01643227a6f90b))
+- read the modelIdEffort map on a catalog connection *(routing)* ([`998c3fe`](https://github.com/MadAppGang/claudish/commit/998c3fe146e7c84e4e6f1d678b83a250e191801b))
+
+### Refactoring
+
+- remove the unused effort field from RequestAuthContext *(antigravity)* ([`1491603`](https://github.com/MadAppGang/claudish/commit/1491603b152962efe5012023c78b488fab980297))
+
+## [14.20.2] - 2026-11-12
+
+### Bug Fixes
+
+- publish herdr-app-mod/ in the npm package *(release)* ([`d13d78f`](https://github.com/MadAppGang/claudish/commit/d13d78fe468d31b7dcff889a38e5b1b5ef31f7b1))
+
+### Documentation
+
+- update CHANGELOG.md for v14.20.1([`2e860d8`](https://github.com/MadAppGang/claudish/commit/2e860d813da4df0eef28adc3abf050faf97532bb))
+
+## [14.20.1] - 2026-11-12
+
+### Bug Fixes
+
+- remove feed.json when the feed relay gets SIGTERM *(view)* ([`4d21b0a`](https://github.com/MadAppGang/claudish/commit/4d21b0ab187c15c0cc96b7fb9fd1f39fdd2102b8))
+- restart a feed relay whose version differs from claudish *(herdr)* ([`d366ef6`](https://github.com/MadAppGang/claudish/commit/d366ef6557dfaa568d8029f7a1549c6218b27c51))
+- keep earlier runs in the Herdr.app panel after eviction *(herdr)* ([`843587e`](https://github.com/MadAppGang/claudish/commit/843587e8297b883c52e309e40f0fa14de587ec17))
+
+### Documentation
+
+- record why the Herdr.app panel reads finished runs from records *(view)* ([`47ab051`](https://github.com/MadAppGang/claudish/commit/47ab0514d2cf9b0635d31f0e9ca7953353c56098))
+- update CHANGELOG.md for v14.20.0([`b76a03a`](https://github.com/MadAppGang/claudish/commit/b76a03a5f2ee6e8ab37a5d48e5e7da0b4d0b6f8a))
+
+### New Features
+
+- add the checking claudish's version to --feed-check output *(view)* ([`7bdcf23`](https://github.com/MadAppGang/claudish/commit/7bdcf230adaa63b992a71ac73fd25648580b4f86))
+- write finished runs and the relay's version into feed.json *(view)* ([`8ecffe6`](https://github.com/MadAppGang/claudish/commit/8ecffe6ee107cbebd653433facd840ae5e6a4bbe))
+- list finished runs from their records with --include-finished *(view)* ([`28a57b3`](https://github.com/MadAppGang/claudish/commit/28a57b3aeb7617347eda728d7b72eda5a107a704))
+
+## [14.20.0] - 2026-11-12
+
+### Bug Fixes
+
+- name the bundled list generation in the no-hop launch error *(routing)* ([`b0af2a9`](https://github.com/MadAppGang/claudish/commit/b0af2a9c0741f9be5c255f37fd5f314c8f9f9ab4))
+- raise the routing rulebook review limit to 60 turns *(ci)* ([`acb6956`](https://github.com/MadAppGang/claudish/commit/acb69568827d2d7a15a5f1cb70599cac6e2a719e))
+- probe a routed hop as routed when no catalog exists *(probe)* ([`66bd610`](https://github.com/MadAppGang/claudish/commit/66bd61055e1ec890e23b5b543bd24f5c5c2ee492))
+- name the bundled recommended list in describeAdvisorPlan *(advisor)* ([`9a2fcc9`](https://github.com/MadAppGang/claudish/commit/9a2fcc963e197292d35b61778c5a1e058a985d27))
+- log a dropped --model-pinned flag without -d *(routing)* ([`0600ecc`](https://github.com/MadAppGang/claudish/commit/0600ecc8a38285edd740ebecf2beae0954ceeedb))
+- send the connection wire id in the request body *(routing)* ([`f802c4e`](https://github.com/MadAppGang/claudish/commit/f802c4e6877846f027088624fbd8dc7affb6de65))
+- name the bundled recommended list in the empty reason *(picker)* ([`635ce2b`](https://github.com/MadAppGang/claudish/commit/635ce2b17b48867bbf32d5123de3238ac8a48b55))
+- wait for the catalog verdict with no catalog file *(probe)* ([`680fd1a`](https://github.com/MadAppGang/claudish/commit/680fd1ac0814ce949052036d748218181cfc3a8b))
+- name the missing catalog instead of a vendor key *(launch)* ([`fdd8200`](https://github.com/MadAppGang/claudish/commit/fdd8200579954789458a3220b3f9fb1fb86ce05f))
+- refuse an explicit spec outside the bundled list *(wire)* ([`65c6619`](https://github.com/MadAppGang/claudish/commit/65c6619d22c4cec4d37efadd8e83a117e448c771))
+- rebuild bundled-list handlers once a catalog exists *(proxy)* ([`bbd229c`](https://github.com/MadAppGang/claudish/commit/bbd229c4598f2e811a467a68a38039c6e270250c))
+- read the magmux version without waiting for its pipes to close *(pane)* ([`cb993a0`](https://github.com/MadAppGang/claudish/commit/cb993a0ae6880eccd3de8fb8cce75ff183a44b04))
+- name the timer lag and child state in the magmux probe timeout *(pane)* ([`a2f518f`](https://github.com/MadAppGang/claudish/commit/a2f518faf6fb09677910d7ccbdb1fed43cf258ad))
+- answer session_live for a live slot with no transcript yet *(mcp)* ([`3f0dcb3`](https://github.com/MadAppGang/claudish/commit/3f0dcb331df642567fa28547702dcf49a22ff5ff))
+- read the process table for the endpoint sweep only when one exists *(pane)* ([`6448ad0`](https://github.com/MadAppGang/claudish/commit/6448ad0f83992d0aca5c59a7edb231cd4bbe3020))
+- split view and herdr socket lines in time linear in length *(view)* ([`ce26bbc`](https://github.com/MadAppGang/claudish/commit/ce26bbc27948583701f8e9b7284f3f8a492bc19d))
+- name an outdated claudish in the Herdr.app panel, not missing *(herdr)* ([`c97e599`](https://github.com/MadAppGang/claudish/commit/c97e5991cd1083cdc705338f70a8b198c523db36))
+- open one socket connection per herdr request *(herdr)* ([`1bdadf9`](https://github.com/MadAppGang/claudish/commit/1bdadf9be058919fb72efbe2db4cdec4fc7d44f7))
+- keep one reconnect loop per view client and close its sockets *(view)* ([`64c556d`](https://github.com/MadAppGang/claudish/commit/64c556d5cc85e2e56105d130bee92aca716b19d0))
+- rescan the endpoint folder after arming its watcher *(view)* ([`23a4a89`](https://github.com/MadAppGang/claudish/commit/23a4a89c9e9d6dd63329aa7c4780a263a0bed7d0))
+- keep replay holds and closed herdr panes across async races *(view)* ([`650f95d`](https://github.com/MadAppGang/claudish/commit/650f95dcd2c5911ae6e962b23f4c0843314da19c))
+- strip HERDR_* and HC_* variables from the pane child env *(pane)* ([`b1c1892`](https://github.com/MadAppGang/claudish/commit/b1c1892ed1244e720774947ec5ac11072ce7e768))
+
+### Documentation
+
+- state the disk-catalog effort fallback in RB-23 *(routing)* ([`2ffa3eb`](https://github.com/MadAppGang/claudish/commit/2ffa3eb17553d3614f6356d2c3609979c8bd75de))
+- describe routing from the bundled recommended list *(routing)* ([`48c4f39`](https://github.com/MadAppGang/claudish/commit/48c4f3997e9eba78fcfbf0d033b79ac288253f2c))
+- fix the cloud models catalog cache path in routing.md *(routing)* ([`c1ebbb5`](https://github.com/MadAppGang/claudish/commit/c1ebbb5c2b2296e4e8fa8788ca0e447f92f52c69))
+- add the bundled list regeneration step *(release)* ([`c7db414`](https://github.com/MadAppGang/claudish/commit/c7db414bab0ebfab54fde7b437f9a371bce5a949))
+- add the routing rulebook with numbered rule ids *(routing)* ([`8a61cd7`](https://github.com/MadAppGang/claudish/commit/8a61cd729e0069388f85b5f67aad006192b63198))
+- add the live herdr validation evidence for session views *(reports)* ([`4d0dfc2`](https://github.com/MadAppGang/claudish/commit/4d0dfc290c493ef98e0f17ecb10464f34efbb62c))
+- add view-transport.md for sessions shown in herdr *(architecture)* ([`4ab281d`](https://github.com/MadAppGang/claudish/commit/4ab281d4946ce60f87587ebd2fa9cd251c99a4c7))
+- update CHANGELOG.md for v14.19.1([`7edda7c`](https://github.com/MadAppGang/claudish/commit/7edda7c49898b8df73c0c4f398df5f7ea881891c))
+
+### New Features
+
+- show run tabs, band rows and a session view in the Herdr.app panel *(herdr)* ([`06c198c`](https://github.com/MadAppGang/claudish/commit/06c198c3b051b1c437bc805b4e033079ba1268a6))
+- add claudish view --transcript to read a target's lines *(view)* ([`6eaa2fa`](https://github.com/MadAppGang/claudish/commit/6eaa2fa9c87785d1b549d5f707df7b973c0e2c57))
+- accept task_type on team and create_session *(mcp)* ([`45c15f8`](https://github.com/MadAppGang/claudish/commit/45c15f827846d75028f71e1a8cc317ece30656fc))
+- read bundled efforts when no catalog exists *(effort)* ([`8d5e560`](https://github.com/MadAppGang/claudish/commit/8d5e5600e684217691f239d907f5f84173808fdb))
+- check model choice against the bundled recommended list *(mcp)* ([`66287cd`](https://github.com/MadAppGang/claudish/commit/66287cd70926ed1cd03e97e5e979349a5e01db49))
+- list the bundled recommended models when no catalog exists *(mcp)* ([`0259548`](https://github.com/MadAppGang/claudish/commit/0259548a4c8fa1296a515ffed67659aa5a4aefbe))
+- name the bundled recommended list as the chain source *(probe)* ([`081004c`](https://github.com/MadAppGang/claudish/commit/081004c82efa2aa87e1097f7288949ae4a9efd73))
+- plan a bare advisor member from the bundled list *(advisor)* ([`aa3bfc0`](https://github.com/MadAppGang/claudish/commit/aa3bfc0de1978c30ae1f24669929b5eadad65e0b))
+- wait for the running catalog refresh before refusing *(launch)* ([`2493320`](https://github.com/MadAppGang/claudish/commit/2493320d8dd713e7d1167c7b8c15eae2edd801ea))
+- wait for the catalog verdict before the API key check *(launch)* ([`8ff08a3`](https://github.com/MadAppGang/claudish/commit/8ff08a368b4b039c532b54685960e8f3e7598d95))
+- read the bundled list when the backend is unreachable *(catalog)* ([`d0f114e`](https://github.com/MadAppGang/claudish/commit/d0f114e4f29d769610c65f39f75f7684ef8abdd8))
+- resolve gateway wire ids from the gateway models list *(routing)* ([`7107b2f`](https://github.com/MadAppGang/claudish/commit/7107b2fd22960c4058e98aa6e8b3307303f6d243))
+- route names outside the bundled list as with no catalog *(routing)* ([`da83b78`](https://github.com/MadAppGang/claudish/commit/da83b78a7d1d17c9a883245e665850d7efe4bc02))
+- append the fallback offline only when configured *(routing)* ([`9daa8bf`](https://github.com/MadAppGang/claudish/commit/9daa8bf9293e4b4278ef876c587fa01bd323e528))
+- record catalog reachability from refresh outcomes *(catalog)* ([`e7ae62c`](https://github.com/MadAppGang/claudish/commit/e7ae62cfd34e143d69e8384dd2c8c938fe66781c))
+- read an OpenRouter key from Keychain and config *(routing)* ([`51b8599`](https://github.com/MadAppGang/claudish/commit/51b85999e87159945af78d5aa598e524194dbfc6))
+- add a script that writes the bundled recommended list *(release)* ([`3d35bc2`](https://github.com/MadAppGang/claudish/commit/3d35bc20f7f058c9c8e2083a9d1ef6253407bc2d))
+- add a builder for the bundled recommended list *(catalog)* ([`d1ee9ae`](https://github.com/MadAppGang/claudish/commit/d1ee9ae625bd5ad0fa7438c80f205359dbfb12ea))
+- add a Herdr.app mod that lists and opens claudish sessions *(herdr)* ([`7e68694`](https://github.com/MadAppGang/claudish/commit/7e686946538cc3902e0347d5381235567e4fe3e7))
+- list a session's subagents from their meta files *(pane)* ([`033dbc8`](https://github.com/MadAppGang/claudish/commit/033dbc86dd8c09bc0358119e3273b87728ab269d))
+- share one replay of a finished session across MCP servers *(mcp)* ([`4194e7b`](https://github.com/MadAppGang/claudish/commit/4194e7b23c0bd199d7a9d0943e79873adba04a62))
+- place one read-only viewer pane per session in a claudish tab *(herdr)* ([`c7a0c26`](https://github.com/MadAppGang/claudish/commit/c7a0c2650e833b611215d5a2565ecb8dc36f0c93))
+- add claudish view <target> to watch a session read only *(view)* ([`3116e00`](https://github.com/MadAppGang/claudish/commit/3116e00813610d90a478d5180137ac1443094e05))
+- start panes with the magmux --view-sock read-only socket *(pane)* ([`57e575e`](https://github.com/MadAppGang/claudish/commit/57e575e8e1edfbb8d822de4f15091f7c5e581f18))
+- serve session rows and view claims on a local unix socket *(mcp)* ([`6486215`](https://github.com/MadAppGang/claudish/commit/64862155624765fdc57fd701bff8da8f8d56a513))
+
+### Other Changes
+
+- regenerate the bundled recommended list for 14.20.0 *(catalog)* ([`ee795b7`](https://github.com/MadAppGang/claudish/commit/ee795b735651666f1f16712a8067a56f778302c6))
+- add a fork guard for pull requests touching routing *(ci)* ([`ae6ddca`](https://github.com/MadAppGang/claudish/commit/ae6ddca0d4055920a64fae67b746530da8ea6ef4))
+- gate the publish on a routing rulebook review *(release)* ([`53d5d78`](https://github.com/MadAppGang/claudish/commit/53d5d78112ac9e4eccd9d86b105bb622fbdf4ccc))
+- add a rulebook review for pull requests touching routing *(ci)* ([`41c8e19`](https://github.com/MadAppGang/claudish/commit/41c8e1985856b214ef8ece74150b40391eacc46a))
+- add the first bundled recommended list *(catalog)* ([`199a275`](https://github.com/MadAppGang/claudish/commit/199a275c6f6e7b9c3023b12d0a4bb4a0a0321e63))
+
+### Refactoring
+
+- write taskType into spawn.json without a conditional spread *(mcp)* ([`8f09952`](https://github.com/MadAppGang/claudish/commit/8f09952e045fce8e0b243dcb4c8fc1e4bdb334db))
+- mark each catalog snapshot as disk or bundled *(catalog)* ([`6812bca`](https://github.com/MadAppGang/claudish/commit/6812bca6105e3a41846fefe4687d859afab145a9))
+- pass the defaultProvider resolution to route() *(routing)* ([`abd562a`](https://github.com/MadAppGang/claudish/commit/abd562a864d7535d3f8dff6c314ace9328db4ba8))
+
+## [14.19.1] - 2026-11-10
+
+### Bug Fixes
+
+- resolve a base id only to its listed <base>-<tier> ids *(antigravity)* ([`91f609b`](https://github.com/MadAppGang/claudish/commit/91f609b23960ea05a4a98f754a109d56e7052327))
+- resolve a base id only to its listed <base>-<effort> ids *(devin)* ([`b525177`](https://github.com/MadAppGang/claudish/commit/b52517756403cd1008f0c1c46c1f9089fc3865b4))
+
+### Documentation
+
+- stamp ai-docs/release.md as verified by v14.19.0 *(release)* ([`d65fef2`](https://github.com/MadAppGang/claudish/commit/d65fef262d67f9e677bab56459e2fe9b94edc399))
+- update CHANGELOG.md for v14.19.0([`d7b30ae`](https://github.com/MadAppGang/claudish/commit/d7b30ae0a95646cc81a926684ef987da93f6657e))
+
+## [14.19.0] - 2026-11-10
+
+### Bug Fixes
+
+- remove a dead lock copy left by a takeover that exited *(lmstudio)* ([`b0ce6c7`](https://github.com/MadAppGang/claudish/commit/b0ce6c7cca6cbf4fb00c5fb4297c7d75b7837d38))
+- send ~local requests refused by the unplaced-payload check *(lmstudio)* ([`0009339`](https://github.com/MadAppGang/claudish/commit/000933923d748ba440e2cd46a2b9ea09f19d7178))
+- move a dead machine lock aside before deleting it *(lmstudio)* ([`9a7b03c`](https://github.com/MadAppGang/claudish/commit/9a7b03c20169bb4b7c0267e61c51d9ed00ab5b82))
+- never delete another waiter's lock takeover claim *(lmstudio)* ([`21f180b`](https://github.com/MadAppGang/claudish/commit/21f180be1c66aa2bfacf7bbef5a4f51c705fb693))
+- refuse a payload sent without its LM Link placement *(lmstudio)* ([`ea3210b`](https://github.com/MadAppGang/claudish/commit/ea3210b7c307d4b660a4cb6b6bc1325624da97c7))
+- keep a placement error for every retry of its request *(lmstudio)* ([`275cadf`](https://github.com/MadAppGang/claudish/commit/275cadfb7ca6e34dd241f5dce06222fd565756df))
+- clear a lock takeover claim only when its waiter exited *(lmstudio)* ([`49b4919`](https://github.com/MadAppGang/claudish/commit/49b491930b155786bbdc865be3ba9878f1de3577))
+- register each probe's own API key on the probe lease *(lmstudio)* ([`ee31500`](https://github.com/MadAppGang/claudish/commit/ee315005cb0649c3963af3da7a100449162ab6d9))
+- name the cause when a recovered request had no placement *(lmstudio)* ([`9caa557`](https://github.com/MadAppGang/claudish/commit/9caa5570f3716c0f33907b51b2bc190465450b7b))
+- mask the API key in log lines of the signed local probes *(lmstudio)* ([`44efd23`](https://github.com/MadAppGang/claudish/commit/44efd237b37faed6f48569507498738fa9052bdd))
+- claim a dead machine lock in place instead of moving it *(lmstudio)* ([`0f98bad`](https://github.com/MadAppGang/claudish/commit/0f98bad2b1a549ef3a3b9c37c6ccec0bd6b0340d))
+- keep another machine's loaded size out of a copy's ceiling *(lmstudio)* ([`59f9eb3`](https://github.com/MadAppGang/claudish/commit/59f9eb36cb23acab6ab31c8fac477b3614410c51))
+- mask the API key in an LM Link load error body *(lmstudio)* ([`1476892`](https://github.com/MadAppGang/claudish/commit/147689270f055959f435d65f01904249e0620716))
+- sign the local health and window probes with the API key *(lmstudio)* ([`59b7c41`](https://github.com/MadAppGang/claudish/commit/59b7c417ca1de0c235e74dafba969c4c601d8b3c))
+- clear a placement error left by a failed health check *(lmstudio)* ([`05f767a`](https://github.com/MadAppGang/claudish/commit/05f767a549baeda3f3ca78d327c33a8347ff4a1c))
+- count a placement's age from its answer, not its start *(lmstudio)* ([`e9b8273`](https://github.com/MadAppGang/claudish/commit/e9b82738a3fe928ce846d2dae9d30aab44a47be0))
+- stop a stale-lock takeover from deleting a live lock *(lmstudio)* ([`63238ea`](https://github.com/MadAppGang/claudish/commit/63238ea5cb64f06f882ad0dd7e9500b74059da59))
+- cut --context-window to the model maximum at launch *(lmstudio)* ([`1159607`](https://github.com/MadAppGang/claudish/commit/11596072abea72ed207374a9c5e5951be09c2e34))
+- find the loaded LM Link copy by the load's instance_id *(lmstudio)* ([`9f6d613`](https://github.com/MadAppGang/claudish/commit/9f6d61372b7444682ffc66a6548323a1b4a7aae7))
+- match the LM Link machine name in the model filter *(picker)* ([`c552a93`](https://github.com/MadAppGang/claudish/commit/c552a93fa2b124b15800f89f1b2d6e573126c56e))
+- keep the $/1M header when the list mixes priced rows *(picker)* ([`45d5ef1`](https://github.com/MadAppGang/claudish/commit/45d5ef1fb28fb9b21a8e7912eb9e3d698dd6f584))
+- sign the LM Link model load with the stored API key *(lmstudio)* ([`2697e1d`](https://github.com/MadAppGang/claudish/commit/2697e1dfaccc039be5387d025a668ffafc88d777))
+- use the model maximum as the window below the 128k default *(lmstudio)* ([`4e39176`](https://github.com/MadAppGang/claudish/commit/4e391762b3137fb6de89b094924303d6761d67e9))
+- lock the LM Link preferred device across claudish processes *(lmstudio)* ([`1e69d8b`](https://github.com/MadAppGang/claudish/commit/1e69d8be166c01707fdca516d677882b7f83b741))
+- show the launch context window before the first reply *(status-line)* ([`32d3216`](https://github.com/MadAppGang/claudish/commit/32d32161c676e7e3b55348614851d53b75f2eb7f))
+- stop throwing on local model ids that contain @ *(catalog)* ([`abe2799`](https://github.com/MadAppGang/claudish/commit/abe27991231e4dafb315a9f60eb3528b16c0d9fe))
+- use the loaded context window, else a 64k default *(lmstudio)* ([`7f73243`](https://github.com/MadAppGang/claudish/commit/7f732439e2ebb9c6c71a7437e540532e172bfe0d))
+- remove the "this machine" claim from local billing text *(picker)* ([`9960cfc`](https://github.com/MadAppGang/claudish/commit/9960cfc8cfb86ef3ace5bdd3c7af529f3edd2885))
+- read /api/v0/models so the picker lists local builds *(lmstudio)* ([`512982e`](https://github.com/MadAppGang/claudish/commit/512982e1e14a89d629635008ef73668c882e8a41))
+- accept hostname only in a key position of Bun.serve options *(test)* ([`1940999`](https://github.com/MadAppGang/claudish/commit/1940999d0e1936d2102cabcb6e1ac5c90704f4bd))
+- accept only a top-level hostname key in Bun.serve options *(test)* ([`8b518c0`](https://github.com/MadAppGang/claudish/commit/8b518c0dc958c14d2b1383a22452bbd0e1a71e07))
+- check Bun.serve calls in JavaScript files for a hostname *(test)* ([`3b7de3b`](https://github.com/MadAppGang/claudish/commit/3b7de3b293daa67736ebf7812ce760a6d3f83818))
+- require a hostname option key in each Bun.serve call *(test)* ([`275cf8e`](https://github.com/MadAppGang/claudish/commit/275cf8e3d6779591bf0ae40f92b94fe5c2395eeb))
+- keep the 8 s waitNoOrphans default for other pane tests *(test)* ([`cc0eba6`](https://github.com/MadAppGang/claudish/commit/cc0eba680e29c186e6bae892a021acf43b322d2f))
+- remove the old junit-local.xml before bun run test starts *(test)* ([`497374f`](https://github.com/MadAppGang/claudish/commit/497374fa847545173d28e6744b969f1be69993b4))
+- check Bun.serve calls in .tsx files for a hostname *(test)* ([`add10b6`](https://github.com/MadAppGang/claudish/commit/add10b6120e403baa78729848bf525bb3b76e562))
+- wait up to 60 s for a pane's reap in the leftover check *(test)* ([`a2bab58`](https://github.com/MadAppGang/claudish/commit/a2bab5891d982c61591fe65c0fef4aa09ce4951d))
+- filter on c after / when both keys arrive before a render *(picker)* ([`d9990aa`](https://github.com/MadAppGang/claudish/commit/d9990aa983d4dcc079453493ee7a2a503cf7b625))
+- bind every Bun.serve test server to 127.0.0.1 *(test)* ([`6c200d6`](https://github.com/MadAppGang/claudish/commit/6c200d6e70cd6d5cc96e9140b980a41ce4a9b7dd))
+
+### Documentation
+
+- record the LM Link lock, unplaced payloads and copy ceilings *(routing)* ([`e15606c`](https://github.com/MadAppGang/claudish/commit/e15606c57c511ada1ac762eed4674aac62eaad64))
+- stamp ai-docs/release.md as verified by v14.18.6 *(release)* ([`b8a032e`](https://github.com/MadAppGang/claudish/commit/b8a032e96dc4d055a21d12687599556902555477))
+- update CHANGELOG.md for v14.18.6([`ae5f566`](https://github.com/MadAppGang/claudish/commit/ae5f56692f42c725c02e2d42b3d136267a83702c))
+
+### New Features
+
+- show the LM Link machine in its own column *(picker)* ([`3e451ea`](https://github.com/MadAppGang/claudish/commit/3e451eacd6e92fa664fc44a0a1a6313568635497))
+- ask for the context window of an LM Studio model *(picker)* ([`cb8d272`](https://github.com/MadAppGang/claudish/commit/cb8d272c5d1785143c43edac0f79824261e23492))
+- add --context-window to set the local model window *(cli)* ([`41fa75c`](https://github.com/MadAppGang/claudish/commit/41fa75c4f5b8bf1dd500441613c0ceb19769bd3a))
+- choose the LM Link machine per model in the picker *(lmstudio)* ([`fe1a93e`](https://github.com/MadAppGang/claudish/commit/fe1a93ec9d6bc63538bbb1401663eb30a51e2e33))
+- print the slowest test files after bun run test *(test)* ([`6372b07`](https://github.com/MadAppGang/claudish/commit/6372b07a0a149b1ae6ee27b65d1187f2a307f0e0))
+
+### Refactoring
+
+- mask load errors with credentialValuesFromRequest *(lmstudio)* ([`f6c5504`](https://github.com/MadAppGang/claudish/commit/f6c550467755fa706f16820e9af56dba3095ccdf))
+
+## [14.18.6] - 2026-11-10
+
+### Bug Fixes
+
+- skip a test:safe repair when the file is back to pre-run *(test)* ([`7a3524e`](https://github.com/MadAppGang/claudish/commit/7a3524e8b480c3759de0c873305c50be4ac4ce31))
+- keep the test:safe exit code when a temp dir cannot be removed *(test)* ([`4d84c79`](https://github.com/MadAppGang/claudish/commit/4d84c794a6de877f7c8feb0cb011d4d1b17fbbf1))
+- re-read a guarded file before test:safe repairs it *(test)* ([`d062827`](https://github.com/MadAppGang/claudish/commit/d062827356e19fb35ccbb5389e3f640a6f2725a4))
+- keep valid ~/.claudish files that change during test:safe *(test)* ([`52be5f2`](https://github.com/MadAppGang/claudish/commit/52be5f2ba7f1372ae8c22f43ddafe4b26723ea2a))
+
+### Documentation
+
+- poll the npm manifest and tarball for up to 60 minutes *(release)* ([`f492369`](https://github.com/MadAppGang/claudish/commit/f492369da8be9932e5d28ebe3a5f14ef322f558e))
+- stamp ai-docs/release.md as verified by v14.18.5 *(release)* ([`99b5cb6`](https://github.com/MadAppGang/claudish/commit/99b5cb6d2454fec0fd8dd4ab63ab4ab1f28b2519))
+- update CHANGELOG.md for v14.18.5([`b4e8fae`](https://github.com/MadAppGang/claudish/commit/b4e8faefa01d635308680a7bec12c483c1a3cbf9))
+
+## [14.18.5] - 2026-11-10
+
+### Bug Fixes
+
+- send parallel tool calls interleaved with their results *(devin)* ([`d2398a8`](https://github.com/MadAppGang/claudish/commit/d2398a84e136389fac66a92f15e09b2d2ad0dbc8))
+- answer 400 for invalid_argument after header frames *(devin)* ([`a81b3e5`](https://github.com/MadAppGang/claudish/commit/a81b3e5153d6173b01505b4e12861e6e82ae15e5))
+
+### Documentation
+
+- record the stream-head and parallel tool-call measurements *(devin)* ([`bdb7448`](https://github.com/MadAppGang/claudish/commit/bdb7448498faaf877044d13b12df5318294b870f))
+- update CHANGELOG.md for v14.18.4([`82e112c`](https://github.com/MadAppGang/claudish/commit/82e112c20419a0187c7370088d814b3d7a2bc1c9))
+
+## [14.18.4] - 2026-11-09
+
+### Bug Fixes
+
+- stop context-window lookups once a signal has arrived *(runner)* ([`24df73e`](https://github.com/MadAppGang/claudish/commit/24df73e87fab6da3eb92b4310266069d4b98170a))
+- run teardown on a signal before Claude Code is spawned *(runner)* ([`8feac1c`](https://github.com/MadAppGang/claudish/commit/8feac1ce4c6074184325cafd4e8126f9bd452925))
+
+### Documentation
+
+- update CHANGELOG.md for v14.18.3([`d9229b6`](https://github.com/MadAppGang/claudish/commit/d9229b6f27b56ac88a6d332bc3ad5f3c0903080a))
+
+## [14.18.3] - 2026-11-09
+
+### Bug Fixes
+
+- check pid and start time before killing descendants *(runner)* ([`34ea614`](https://github.com/MadAppGang/claudish/commit/34ea6141f73b0944bcbd8e76ba4698194c68fd81))
+- require a version after sk-ant-oat in the login bearer *(native)* ([`eb52924`](https://github.com/MadAppGang/claudish/commit/eb52924df6e3be0d805306f972cd96f4320c722d))
+- SIGKILL Claude Code's descendants on a signal shutdown *(runner)* ([`c31ad23`](https://github.com/MadAppGang/claudish/commit/c31ad238dfdf994637948b6b46bcd16d636c563c))
+- keep sessionEnd inside the signal shutdown deadline *(runner)* ([`c1eb9d1`](https://github.com/MadAppGang/claudish/commit/c1eb9d1d2d817035ca4120a26c630fa979f887b1))
+- drop x-api-key when a Claude login bearer arrives *(native)* ([`baf5c62`](https://github.com/MadAppGang/claudish/commit/baf5c6255d9395950326f535d4c3ade08b84ff34))
+- run proxy shutdown and session summary on a signal *(runner)* ([`477aa1e`](https://github.com/MadAppGang/claudish/commit/477aa1e312e729359331280f486b882001274e8a))
+- forward ?beta=true and raw body on count_tokens *(native)* ([`0647d79`](https://github.com/MadAppGang/claudish/commit/0647d798a3364a84c38c610d9c122fc8063ed162))
+
+### Documentation
+
+- update CHANGELOG.md for v14.18.2([`3d7fe93`](https://github.com/MadAppGang/claudish/commit/3d7fe93b66891827c2552f6645e4c0a631b91258))
+
+## [14.18.2] - 2026-11-09
+
+### Bug Fixes
+
+- drop a discovery answer that outlives a credential invalidation *(discovery)* ([`2c2c2cf`](https://github.com/MadAppGang/claudish/commit/2c2c2cf9a6bdb75fde4e5270529d4460984d21b1))
+- keep token ownership records across a forced refresh *(antigravity)* ([`6e68388`](https://github.com/MadAppGang/claudish/commit/6e6838882f8798ec3a9c5e0fcbd902c5fa4f1fe3))
+- read account identity only for providers with stored lists *(discovery)* ([`f00770d`](https://github.com/MadAppGang/claudish/commit/f00770d7feea25e98f29c85c14f8e6a8ac656ebc))
+- cache served models under the lineage of the request's token *(antigravity)* ([`f48fbcc`](https://github.com/MadAppGang/claudish/commit/f48fbcccf556a3c586600491f69b23577db209af))
+- refetch a provider's served models after its account changes *(discovery)* ([`f3ffa6c`](https://github.com/MadAppGang/claudish/commit/f3ffa6c87a99cd8fe64a4deea71eb01773b10b59))
+- follow the shared token read when reusing account caches *(antigravity)* ([`4c60011`](https://github.com/MadAppGang/claudish/commit/4c600115dd9311e5386da87e204cc10d9625295c))
+- bind Devin and Antigravity served-model caches to the account *(discovery)* ([`5d567b8`](https://github.com/MadAppGang/claudish/commit/5d567b8cbb9722f54b1d8c93c24e042a6a1ea7af))
+
+### Documentation
+
+- update CHANGELOG.md for v14.18.1([`8413257`](https://github.com/MadAppGang/claudish/commit/8413257efb1dcb1a0428a5123af05ad36a482ba1))
+
+### Other Changes
+
+- merge origin/main into the account cache branch([`0cd9cd0`](https://github.com/MadAppGang/claudish/commit/0cd9cd079e65b5df17032013bddceef5913c8602))
+
+## [14.18.1] - 2026-11-09
+
+### Bug Fixes
+
+- limit the forwarded request to Claude Code's measured fields *(native)* ([`8f5de57`](https://github.com/MadAppGang/claudish/commit/8f5de57fdbc41a081415080188f5475de1fe944f))
+- forward only Claude Code's own headers to api.anthropic.com *(native)* ([`59d9554`](https://github.com/MadAppGang/claudish/commit/59d9554d2bb5307dd0ddaf97fe3c9ab3b4e9a089))
+- send terminateChildTree's SIGKILL to a non-detached child *(runner)* ([`8304c29`](https://github.com/MadAppGang/claudish/commit/8304c29c6fc3adea96f26148a1fd57814ca704be))
+- forward Claude Code's headers, query and body bytes as sent *(native)* ([`a9910a3`](https://github.com/MadAppGang/claudish/commit/a9910a392fb107f60efb84607c05751dbddf0bc8))
+- wait for Claude Code to exit before exiting on a signal *(runner)* ([`7380b83`](https://github.com/MadAppGang/claudish/commit/7380b8377067c2fd661dc05b874a8222fe8a3252))
+- drop /models service tiers carrying the signing token *(openai-codex)* ([`5860a36`](https://github.com/MadAppGang/claudish/commit/5860a368f432a80206bbee4031149640ffabf50e))
+
+### Documentation
+
+- update CHANGELOG.md for v14.18.0([`90f56fd`](https://github.com/MadAppGang/claudish/commit/90f56fd0359e11f7461a4914f4e757cc17a600c8))
+
+## [14.18.0] - 2026-11-09
+
+### Bug Fixes
+
+- refuse a bare member at once when no catalog file exists *(advisor)* ([`3deda65`](https://github.com/MadAppGang/claudish/commit/3deda65d901b08792cc2dc3f6e960f8aee7b2f01))
+- read the current account before reusing a stored list key *(discovery)* ([`a6c048a`](https://github.com/MadAppGang/claudish/commit/a6c048a6d5475ac52d91fc0a0b0ed748f75b6572))
+- bound availability by the missing-list deadline *(routing)* ([`7e9415f`](https://github.com/MadAppGang/claudish/commit/7e9415f90b327c18676034828b926e2b92bdcb7f))
+- stop sharing a model list refresh across accounts *(discovery)* ([`168683e`](https://github.com/MadAppGang/claudish/commit/168683e20c5cf4932cf80742b37bd666c350fa42))
+- keep a newer routes sidecar over an older routes repair *(catalog)* ([`f3043a3`](https://github.com/MadAppGang/claudish/commit/f3043a3c4d8e5ab58a4a8ae6733656e19857abe2))
+- wait up to 2 s for a launch window the catalog lacks *(discovery)* ([`08536b5`](https://github.com/MadAppGang/claudish/commit/08536b5aabe46ada86c515e6974b57094cb49f5f))
+- keep a newer generation on disk over an older refresh *(catalog)* ([`d7d2d32`](https://github.com/MadAppGang/claudish/commit/d7d2d3284845ae80584342cc839d7cec9fb5ff4e))
+- stop waiting on discovery for the launch context window *(discovery)* ([`d9289ef`](https://github.com/MadAppGang/claudish/commit/d9289ef11359f5097c5990bbb64aac0d736c05c2))
+- stop waiting for the model catalog at advisor startup *(advisor)* ([`4f10b94`](https://github.com/MadAppGang/claudish/commit/4f10b94706f49d41b1a4712d156ece1c8be1ce1e))
+- keep a generation when one connection's wire is invalid *(catalog)* ([`540b4ea`](https://github.com/MadAppGang/claudish/commit/540b4ea7285077c14b3b9a8bb26363d62edcf1a9))
+- stop blocking launch on a model catalog refresh *(catalog)* ([`70c4c69`](https://github.com/MadAppGang/claudish/commit/70c4c69862bf299826afa176ae629cbd7d91dcec))
+
+### Documentation
+
+- update CHANGELOG.md for v14.17.0([`a54c38c`](https://github.com/MadAppGang/claudish/commit/a54c38c135d551ee318a8cb1ab1984be48849c84))
+- describe the persisted dynamic models catalog and its candidates *(routing)* ([`267bc2d`](https://github.com/MadAppGang/claudish/commit/267bc2d43b224a50566c954792b177238b33a145))
+
+### New Features
+
+- gather route candidates from each account's model list *(routing)* ([`453d603`](https://github.com/MadAppGang/claudish/commit/453d603caac7391e397fb74fe6543f2646f5db09))
+- show the stored dynamic models catalog before discovery *(picker)* ([`a4e59a7`](https://github.com/MadAppGang/claudish/commit/a4e59a7512a3f53833541e07593580d8f3a71aa0))
+- persist each account's dynamic models catalog *(discovery)* ([`e5bb99b`](https://github.com/MadAppGang/claudish/commit/e5bb99ba794288a39712d48a1e29645960fcc6de))
+
+### Other Changes
+
+- merge origin/main into the catalog launch branch([`1b7a9c5`](https://github.com/MadAppGang/claudish/commit/1b7a9c5df2dce062d0fb60bc829ed9a21b7365ac))
+
+## [14.17.0] - 2026-11-09
+
+### Bug Fixes
+
+- name no upstream tier id in /fast notes *(openai-codex)* ([`6cbd7a3`](https://github.com/MadAppGang/claudish/commit/6cbd7a34d5e9d9f405522709d99b3f273328bcb2))
+- skip model discovery for endpoints with a modelPrefix *(discovery)* ([`abea059`](https://github.com/MadAppGang/claudish/commit/abea059875a698187bc81aae077ddda9131166af))
+- report a modelPrefix that matches no discovered id *(discovery)* ([`ad99acc`](https://github.com/MadAppGang/claudish/commit/ad99accdd979ff3a4a125cb605ea656c63a18936))
+- keep a discovered id whole for the chat filter *(picker)* ([`3bc11e1`](https://github.com/MadAppGang/claudish/commit/3bc11e1a0d8a4676f6bdec261b243bcf712fed88))
+- register signing values before the /fast decision *(openai-codex)* ([`6e2bf97`](https://github.com/MadAppGang/claudish/commit/6e2bf97216fd0d16db32e3b49f02d0625a6acca5))
+- list models for Responses-API custom endpoints *(discovery)* ([`a9a60ea`](https://github.com/MadAppGang/claudish/commit/a9a60ead560f40eb42af882c5fd2a1faf2121e0b))
+- strip a custom endpoint's modelPrefix from discovered ids *(picker)* ([`efad34f`](https://github.com/MadAppGang/claudish/commit/efad34fa38e35b1a9024d499b5ce700cbc31d422))
+- keep upstream tier ids out of the /fast refusal *(openai-codex)* ([`6a10a88`](https://github.com/MadAppGang/claudish/commit/6a10a88fbb634a73487220ba644b2345ce3bb560))
+- stop the metered /fast notice advising #fast *(openai-codex)* ([`b348cc6`](https://github.com/MadAppGang/claudish/commit/b348cc61c653746a48c3be70bc20be04dfe37872))
+- decide /fast only from the signing account's models *(openai-codex)* ([`c9303e2`](https://github.com/MadAppGang/claudish/commit/c9303e21ddc4e13361a6fe2df15fc649ecb27a58))
+- apply Claude Code /fast only to subscription-signed requests *(effort)* ([`ef7d5c7`](https://github.com/MadAppGang/claudish/commit/ef7d5c7e9743de4f66f60351380bd05651ec79ae))
+- match the Codex Fast service tier by id or name only *(effort)* ([`0238162`](https://github.com/MadAppGang/claudish/commit/02381628a7cd6c0871281be786e75495e7552dbc))
+- report CLAUDE_CODE_MODEL_CAPABILITIES removed only when stripped *(gates)* ([`9c0e0f4`](https://github.com/MadAppGang/claudish/commit/9c0e0f46367a47e186aae456a80a4e092c5c480e))
+- honour the catalog URL setting on every models-index endpoint *(catalog)* ([`fd85cc3`](https://github.com/MadAppGang/claudish/commit/fd85cc335fb511e9e8385bbed29c89829120898c))
+- stop reporting no-credentials for authScheme "none" *(discovery)* ([`2e2352d`](https://github.com/MadAppGang/claudish/commit/2e2352dc48f7c1b2488c21d0b7f712508566e8d3))
+- remove inherited host-routing vars on native launches *(runner)* ([`0df9362`](https://github.com/MadAppGang/claudish/commit/0df93620a991d128c77add81795ab3437d987278))
+- keep a user's settings env off the sessions claudish routes *(runner)* ([`4c120da`](https://github.com/MadAppGang/claudish/commit/4c120da6be48576dddcd6ba19e4b0cbe0aaee5df))
+
+### Documentation
+
+- document /fast, its launch gates and the Codex service tier *(wire)* ([`d4c529d`](https://github.com/MadAppGang/claudish/commit/d4c529db699e07527df8f4203f5fc47a0f83fb65))
+- update CHANGELOG.md for v14.16.2([`f9c7bc2`](https://github.com/MadAppGang/claudish/commit/f9c7bc230ceda736ef47bd0cfafb576f9ef4af03))
+- call the probe endpoint's models probe picks, not a roster *(catalog)* ([`01889c1`](https://github.com/MadAppGang/claudish/commit/01889c168bb556d6265722dfd6a79bf7e8b4b6c7))
+- document CLAUDISH_PROBE_MODELS_URL beside CLAUDISH_CATALOG_URL *(catalog)* ([`b14b890`](https://github.com/MadAppGang/claudish/commit/b14b8901706415365f6d5c4faf0056273eabfc3b))
+- correct what a custom endpoint's models field does *(endpoints)* ([`6318ff3`](https://github.com/MadAppGang/claudish/commit/6318ff368e8358b4d33d28832f9a4ee8f5cb7fb8))
+
+### New Features
+
+- open Claude Code's fast mode gates in pure proxy mode *(launch)* ([`dcdcd20`](https://github.com/MadAppGang/claudish/commit/dcdcd20240c034867fecd6759db89e4d64ce0233))
+- send the /models service tier for #fast and /fast *(openai-codex)* ([`b4c56e4`](https://github.com/MadAppGang/claudish/commit/b4c56e4e71837b0140892a2f3309a50b89153cab))
+- read Claude Code's speed field as a non-explicit speed choice *(wire)* ([`c26bacd`](https://github.com/MadAppGang/claudish/commit/c26bacde86e4d6e9ea906aecb7c71a10906f1109))
+- keep service tiers from the Codex models endpoint *(discovery)* ([`24049b1`](https://github.com/MadAppGang/claudish/commit/24049b14ae5ab52302b756279eb4fbeda96a3ce1))
+- list a custom endpoint's own models in the picker *(discovery)* ([`13e3730`](https://github.com/MadAppGang/claudish/commit/13e37308ad3e2f050956d0def31a5080d6a00684))
+
+## [14.16.2] - 2026-11-09
+
+### Bug Fixes
+
+- keep the leading @ of a preset wire id in the model name *(status-line)* ([`4ec7104`](https://github.com/MadAppGang/claudish/commit/4ec710495ac3971ad002623e813f5123a33cef9b))
+- pin an @-leading wire id with its provider for spawned slots *(team)* ([`b90ffa5`](https://github.com/MadAppGang/claudish/commit/b90ffa524cd1f56b8cf99683b5ebb5926cc7b757))
+- skip warming for native-only launches ref:0 *(catalog)* ([`abac7eb`](https://github.com/MadAppGang/claudish/commit/abac7eb2af923b788e65e6300498a0f66b25caa1))
+- prefix an @-leading wire id with its provider in --probe *(probe)* ([`e8aae98`](https://github.com/MadAppGang/claudish/commit/e8aae98464337db73a24338035f5e059f4208996))
+- accept a leading @ in any wire id, not only openrouter's *(routing)* ([`5257a07`](https://github.com/MadAppGang/claudish/commit/5257a0740acfcdcda17e9f549eea901410d2eb9a))
+- support OpenRouter preset model IDs ref:0([`b814e71`](https://github.com/MadAppGang/claudish/commit/b814e7197e9c17df5df1c999e85ea7d80c42597a))
+- reuse the health check's /api/tags answer in the probe *(ollama)* ([`4a1bce7`](https://github.com/MadAppGang/claudish/commit/4a1bce75d561fb727020e1a313d9d6bbb8f69ef1))
+- detect Ollama backend by probe, not exact provider name *(local)* ([`0e6f78a`](https://github.com/MadAppGang/claudish/commit/0e6f78a7b4c0040f0b769fff5cdff18ae4bb5443))
+- replace source NUL bytes with escapes ref:0 *(effort)* ([`7a18556`](https://github.com/MadAppGang/claudish/commit/7a18556c1bc8734512135104bc8f9c66774e26d6))
+- pass plaintext reasoning back to DeepSeek and DashScope models so tool-calling subagents survive their second request([`98a60ef`](https://github.com/MadAppGang/claudish/commit/98a60ef3ef6865f9a9520a572b7807591f1b86c1))
+- report cached tokens on a cancelled anthropic stream *(adapters)* ([`d595b86`](https://github.com/MadAppGang/claudish/commit/d595b86e55fa4aed69fa8c58c88bf40e4d0277f9))
+- lift cache breakpoints to the request-level cache_control *(kimi)* ([`38871b3`](https://github.com/MadAppGang/claudish/commit/38871b39627d06a86da8a76ecf407ae088f377f2))
+- count cached tokens in the prompt a turn reports *(anthropic-sse)* ([`6e832c1`](https://github.com/MadAppGang/claudish/commit/6e832c1a59a128f09d4ec15deea8fc0f52086603))
+- stop Claude Code before exiting on SIGINT or SIGTERM *(runner)* ([`f783780`](https://github.com/MadAppGang/claudish/commit/f7837804506c251c1b2f6f251ca99788081a763a))
+- report 128 + the real number for any signal *(runner)* ([`0875ee9`](https://github.com/MadAppGang/claudish/commit/0875ee9b9bc6d9df19d636c17bddd31efedd5fcf))
+
+### Documentation
+
+- mark customEndpoints displayName as required *(settings)* ([`e065726`](https://github.com/MadAppGang/claudish/commit/e0657265f6de3c8fc76e5edf7344990a42a0baf3))
+- update CHANGELOG.md for v14.16.1([`a2a0b59`](https://github.com/MadAppGang/claudish/commit/a2a0b599e8afb49a97dd4685898ede6da444591e))
+
+### Refactoring
+
+- use hasProviderPrefix in probe-runner and ComposedHandler *(routing)* ([`92b2782`](https://github.com/MadAppGang/claudish/commit/92b278203c722a9498d985e20fce034b5d8a851d))
+- decide the native-only warm skip in shouldWarmCatalog *(catalog)* ([`f284ea3`](https://github.com/MadAppGang/claudish/commit/f284ea35a31bde117e6ac620a7c7e1a4fcdeb70f))
+- remove the top-level cache_control lift from kimi@ requests *(kimi)* ([`f1e4c9d`](https://github.com/MadAppGang/claudish/commit/f1e4c9dd899b8ed0bc501db7e8274af2471142a1))
+
+## [14.16.1] - 2026-11-08
+
+### Bug Fixes
+
+- replace images nested in a tool_result for non-vision *(adapters)* ([`d0ee057`](https://github.com/MadAppGang/claudish/commit/d0ee05702c8380aa45297097d42c21acc2925237))
+- replace a stripped image with a text placeholder *(adapters)* ([`8621c75`](https://github.com/MadAppGang/claudish/commit/8621c757a3545b614ba5b10c3e5a6cb50e192747))
+
+### Documentation
+
+- record the non-vision image placeholder in wire.md *(adapters)* ([`a72a22c`](https://github.com/MadAppGang/claudish/commit/a72a22c83e509684abf9f6d7d32f4fcfcaa5b8b2))
+- update CHANGELOG.md for v14.16.0([`e6886cd`](https://github.com/MadAppGang/claudish/commit/e6886cdcfa04df32290e50eb0c62dccdd0f2386d))
+
+## [14.16.0] - 2026-11-07
+
+### Bug Fixes
+
+- print the secret_guard line when a fact holds a key *(subscription)* ([`c9f6fe2`](https://github.com/MadAppGang/claudish/commit/c9f6fe25b61f0a449fdd39f751fb5d52779ca19d))
+
+### Documentation
+
+- update CHANGELOG.md for v14.15.1([`74a17d4`](https://github.com/MadAppGang/claudish/commit/74a17d45ab93afa6154a3d03545c5af87871da0c))
+
+### New Features
+
+- add subscription probe devin --model --request-file *(devin)* ([`4fe5d97`](https://github.com/MadAppGang/claudish/commit/4fe5d978bbad2db934eddd889371b96e01e1079e))
+- add subscription models devin --raw --json *(devin)* ([`35051e4`](https://github.com/MadAppGang/claudish/commit/35051e4429aaa4f7aece0ac3cb003690fa62a39d))
+
+## [14.15.1] - 2026-11-06
+
+### Bug Fixes
+
+- start replay and pane children in the fullscreen tui view *(mcp)* ([`2c686a6`](https://github.com/MadAppGang/claudish/commit/2c686a67830b99fb5e94f994d9499b70c9120b0f))
+
+### Documentation
+
+- update CHANGELOG.md for v14.15.0([`fe805bd`](https://github.com/MadAppGang/claudish/commit/fe805bd2c8fc8751c782e85757fdc4dd4d89b85f))
+
+## [14.15.0] - 2026-11-05
+
+### Bug Fixes
+
+- resolve a relative CLAUDE_PATH and config dir for a replay *(mcp)* ([`4bba023`](https://github.com/MadAppGang/claudish/commit/4bba0236758d22f0008d17da8f506619ab243fed))
+- reap a replay pane whose start throws after registration *(team)* ([`9f937b2`](https://github.com/MadAppGang/claudish/commit/9f937b280edf9c64c14d198f25943cb19e75c0d3))
+- redial a replay whose reconnect drops during capabilities *(team)* ([`2008fcb`](https://github.com/MadAppGang/claudish/commit/2008fcba023ec3c454f5625f9ea38c05a4481f5a))
+- remove a replay's fork record after a server SIGKILL *(team)* ([`9403eb8`](https://github.com/MadAppGang/claudish/commit/9403eb87741eb533b3cf50eb57ab5452dd973d75))
+- stop replay panes installing plugins or drawing the LSP dialog *(team)* ([`b6ccf73`](https://github.com/MadAppGang/claudish/commit/b6ccf736747637e4240ec7d6493aa1a6de45301c))
+- answer spawn_failed when CLAUDE_PATH names no executable file *(mcp)* ([`cd91a2b`](https://github.com/MadAppGang/claudish/commit/cd91a2b0103b2cafadd7b3e4b281c9f0995c508d))
+- reject a null or empty run_id, cols or rows on a replay open *(mcp)* ([`241eb08`](https://github.com/MadAppGang/claudish/commit/241eb0861890f6cb6dc4db31c8aac116a2e5a741))
+
+### Documentation
+
+- document who removes a replay's fork record on each path *(team)* ([`466c53e`](https://github.com/MadAppGang/claudish/commit/466c53efade3bfabda6b725b29ae605792e619ba))
+- document the replay plugin switches and their measurements *(team)* ([`4f14dcf`](https://github.com/MadAppGang/claudish/commit/4f14dcfda7ad010033c6fd23c027162be899c032))
+- document replay_session, close_replay and replay panes *(mcp)* ([`5a692f8`](https://github.com/MadAppGang/claudish/commit/5a692f8f4ba22fe6306760e08d713dde07ba4c3b))
+- update CHANGELOG.md for v14.14.0([`31179f5`](https://github.com/MadAppGang/claudish/commit/31179f5981aea12490a2be54819f99f7e6513719))
+
+### New Features
+
+- add replay_session and close_replay for finished sessions *(mcp)* ([`a55867a`](https://github.com/MadAppGang/claudish/commit/a55867a18d862693cb5012a2f3a29df2af24b111))
+- add replay_session, close_replay and team replay mode *(mcp)* ([`32ef385`](https://github.com/MadAppGang/claudish/commit/32ef3858727b6f4b1fbfb1e12f2f2424fe836d65))
+- add ReplayManager for read-only replays *(mcp)* ([`5589560`](https://github.com/MadAppGang/claudish/commit/5589560ae32776646d8170918a227f9e4ff84986))
+- add ReplayPane, a read-only pane for a finished session *(team)* ([`5608ee4`](https://github.com/MadAppGang/claudish/commit/5608ee4559730d37fbc4ce65cf24f2ee48a3f022))
+- add the launch functions of a read-only replay pane *(team)* ([`bb4906d`](https://github.com/MadAppGang/claudish/commit/bb4906d8aa6346373e9cfabb3547b778facaccee))
+- add the replay error codes and reason to pane/contract.ts *(mcp)* ([`ebb1cb7`](https://github.com/MadAppGang/claudish/commit/ebb1cb79da43c4536f6fe5eb1b387a72d3bd94f1))
+
+### Refactoring
+
+- split the replay target out of the transcript lookups *(mcp)* ([`471db07`](https://github.com/MadAppGang/claudish/commit/471db07f90c5a54aacca1fe66f5ab2d67678b235))
+- move the pane reap to pane-reap.ts *(team)* ([`342c5ac`](https://github.com/MadAppGang/claudish/commit/342c5ac317f439cf6da83496503c02cc07c6e741))
+
+## [14.14.0] - 2026-11-05
+
+### Bug Fixes
+
+- refuse a legacy-file exchange on an unreadable list *(accounts)* ([`a9d6029`](https://github.com/MadAppGang/claudish/commit/a9d6029a72bd0f92b0ced11f3c46fc7ebb8a2472))
+- withdraw only a lease's own re-auth stamp on restore *(accounts)* ([`99ac941`](https://github.com/MadAppGang/claudish/commit/99ac941855ff8f224a3986d5675fc12b53b7c2da))
+- drop the moved legacy token when the refresh gate is busy *(codex)* ([`1551b2e`](https://github.com/MadAppGang/claudish/commit/1551b2ed759029bcdfecfbf163e1b2f287f7b3d3))
+- answer 503 when the legacy login moved under requireOAuth *(codex)* ([`b4b1d67`](https://github.com/MadAppGang/claudish/commit/b4b1d675137cddabdf4f9a316c788c286f1d077b))
+- re-read the account list before an empty-store 503 check *(accounts)* ([`3c756cc`](https://github.com/MadAppGang/claudish/commit/3c756cc2a54f11bda5bc2fa23c0be1a72b222bde))
+- restore the re-auth stamp when the list is unreadable *(accounts)* ([`101cfbd`](https://github.com/MadAppGang/claudish/commit/101cfbd849f79928afff7bacd2339ed07b347a00))
+- keep the legacy Codex record while config is unreadable *(accounts)* ([`d954874`](https://github.com/MadAppGang/claudish/commit/d9548748fadb8741eb848eab61469751973dc5ed))
+- decide legacy file ownership from a fresh account list *(codex)* ([`19b6b93`](https://github.com/MadAppGang/claudish/commit/19b6b938a8dc39c1c27588a44f1d50dfefad52e2))
+- restore the re-auth stamp when a leased row moved store *(accounts)* ([`a1e625c`](https://github.com/MadAppGang/claudish/commit/a1e625c1a70896d94215610366ce7413de0a7a8d))
+- return 503 for an empty store when config is unreadable *(accounts)* ([`eb27482`](https://github.com/MadAppGang/claudish/commit/eb274824a584dec6ae589a85c47aed6845b235b1))
+- log in a synthesized Codex target with this instance's deps *(accounts)* ([`2f29793`](https://github.com/MadAppGang/claudish/commit/2f29793462aebf6c0bfba3154f51d9cfc1f4379e))
+- keep JSON parse text out of token store read errors *(accounts)* ([`dcdd7b9`](https://github.com/MadAppGang/claudish/commit/dcdd7b9c227a9023e53da022e9807069e346f1b5))
+- refuse a legacy refresh after the move publishes *(codex)* ([`ac7e872`](https://github.com/MadAppGang/claudish/commit/ac7e8728260a50fae0aa21c39f556eb84a3c762d))
+- compare every durable field before reusing a moved item *(accounts)* ([`f2021b6`](https://github.com/MadAppGang/claudish/commit/f2021b6a3a00db8a837c1b85de7c250c3609413c))
+- answer a pinned lease with 503 when its row moved store *(accounts)* ([`75efe9a`](https://github.com/MadAppGang/claudish/commit/75efe9a61594adacc554b3778e38c4043041d92a))
+- report a denied ~/.claudish as file-unreadable in the move *(accounts)* ([`7f48a70`](https://github.com/MadAppGang/claudish/commit/7f48a70675a8e52c0fbf2ff0a880a805af4f9e83))
+- show codex logged in when Codex accounts are configured *(auth)* ([`afe2f63`](https://github.com/MadAppGang/claudish/commit/afe2f636c94d053bd8d19326eb09cbdf0aa62b29))
+- report Codex quota available for Keychain accounts *(quota)* ([`0ef0da2`](https://github.com/MadAppGang/claudish/commit/0ef0da215d16eaa159c20b0e57e90f5a0729cc1e))
+- answer a removed credential file with 503 when accounts exist *(codex)* ([`c79ab8c`](https://github.com/MadAppGang/claudish/commit/c79ab8c138f45e830d1f9c646044b8da61d9a5ae))
+- retry a lease whose token store vanished with its row rebound *(accounts)* ([`a107eea`](https://github.com/MadAppGang/claudish/commit/a107eea8ed25915440b245a96902c58fb1c175db))
+
+### Documentation
+
+- update CHANGELOG.md for v14.13.0([`c788035`](https://github.com/MadAppGang/claudish/commit/c7880353a5344c9132ef9bd9844c536038d3eb1b))
+- record the review round 4 fixes to the Codex move *(accounts)* ([`7a1a7c4`](https://github.com/MadAppGang/claudish/commit/7a1a7c4a60b7699e5ef1f0cb38d8ac75450946f0))
+- record the review round 3 fixes to the Codex move *(accounts)* ([`19d8b35`](https://github.com/MadAppGang/claudish/commit/19d8b35a67ffc0a9fe8b0f352d85cb46f62a815c))
+- record the stale account list rules for the Codex move *(accounts)* ([`cd10b75`](https://github.com/MadAppGang/claudish/commit/cd10b75e806a82653aab9bd5621b12f4b7b4772a))
+- record the review fixes to the legacy Codex move *(accounts)* ([`768a641`](https://github.com/MadAppGang/claudish/commit/768a64112c0f82bce2774824904be9ed5c5e7272))
+- record the legacy Codex file move into the Keychain *(accounts)* ([`6cad80d`](https://github.com/MadAppGang/claudish/commit/6cad80dda5771449fde1aff429d41acafdc430f8))
+- record V2e run 3 and the unreachable 3 s reply check *(accounts)* ([`2a1b0a0`](https://github.com/MadAppGang/claudish/commit/2a1b0a0aff8059c619b8d5885a79ded9702db20c))
+- record V2e on the login keychain and real-account runs *(accounts)* ([`3e523c8`](https://github.com/MadAppGang/claudish/commit/3e523c89c84b24744be4d95f804a92404cf45aa4))
+
+### New Features
+
+- move the legacy Codex file before mutating account verbs *(accounts)* ([`e78716b`](https://github.com/MadAppGang/claudish/commit/e78716bb49661785a9ff04101839d94dd26fa11f))
+- save claudish login codex as a Keychain account *(codex)* ([`97a51ea`](https://github.com/MadAppGang/claudish/commit/97a51eafc9e0adb90f31f09c86a28a9b5d22a1a5))
+- start the legacy file move on the first Codex request *(codex)* ([`fd96a31`](https://github.com/MadAppGang/claudish/commit/fd96a31a73c60c37ea969fd869f6d5502097cc7b))
+- move the legacy Codex credential file into the Keychain *(accounts)* ([`f18f73a`](https://github.com/MadAppGang/claudish/commit/f18f73ab29df197cbd402ef81353528b6d11c0e5))
+
+## [14.13.0] - 2026-11-03
+
+### Documentation
+
+- update CHANGELOG.md for v14.12.0([`c160280`](https://github.com/MadAppGang/claudish/commit/c1602809e799a24c5dc2d2e127634fb265c4aa02))
+
+### New Features
+
+- add transcript_session tool and team mode transcript *(mcp)* ([`b6b9a25`](https://github.com/MadAppGang/claudish/commit/b6b9a259ca37318afb82b745c96361e7bf42d125))
+
+## [14.12.0] - 2026-11-03
+
+### Documentation
+
+- document scroll_session and the wheel-scroll measurements *(mcp)* ([`0c296d3`](https://github.com/MadAppGang/claudish/commit/0c296d3dd5fea230532e54d76a77c9f2b8d9e009))
+- update CHANGELOG.md for v14.11.0([`0c67b0b`](https://github.com/MadAppGang/claudish/commit/0c67b0b6ed108356e08dc7d1edcf3b83a695ce4a))
+
+### New Features
+
+- add scroll_session tool and team mode scroll *(mcp)* ([`2cd063b`](https://github.com/MadAppGang/claudish/commit/2cd063bb911e9459e5f7eeb3a2e0ea4fc5ca6ff9))
+- run pane children with wheelScrollAccelerationEnabled false *(pane)* ([`5d519b2`](https://github.com/MadAppGang/claudish/commit/5d519b2aa8e79518beb10d8a10f3c6bab155bfcc))
+
+## [14.11.0] - 2026-11-02
+
+### Documentation
+
+- update CHANGELOG.md for v14.10.2([`068a54e`](https://github.com/MadAppGang/claudish/commit/068a54eb95e7ad74b4946513cffedaefc1619b4d))
+
+### New Features
+
+- add subscription probe to send one generateContent *(antigravity)* ([`752b3fd`](https://github.com/MadAppGang/claudish/commit/752b3fd0db2c037e82b58d611a075fadd561085d))
+
+### Refactoring
+
+- move shared Antigravity steps to a session module *(subscription)* ([`4a55d18`](https://github.com/MadAppGang/claudish/commit/4a55d184f440bd46ab0f09c37ecfb528db8439e9))
+
+## [14.10.2] - 2026-11-01
+
+### Documentation
+
+- record the built-binary run and correct the E20 baseline *(accounts)* ([`7b81243`](https://github.com/MadAppGang/claudish/commit/7b81243aa199f35270738da6c918cd9b707d41d0))
+- stamp the playbook verified at the v14.10.1 merge commit *(release)* ([`5bdf998`](https://github.com/MadAppGang/claudish/commit/5bdf9982e919a9bcbdec79dc353ca3532beb8730))
+- update CHANGELOG.md for v14.10.1([`7889816`](https://github.com/MadAppGang/claudish/commit/7889816664a2c6e77e1103bb425854f97f320bea))
+
+## [14.10.1] - 2026-10-29
+
+### Bug Fixes
+
+- fold rows appended to yesterday's ledger after a load *(accounts)* ([`7e2b82b`](https://github.com/MadAppGang/claudish/commit/7e2b82b21f75f0a4465307e5f38a5d44377dd7f9))
+
+### Documentation
+
+- record why the ledger tail starts at the 48 h handoff *(accounts)* ([`13b8e32`](https://github.com/MadAppGang/claudish/commit/13b8e321b53191fca14b3d0cbf3cc2f092bcb4b5))
+- stamp the playbook verified at the v14.10.0 merge commit *(release)* ([`41062a5`](https://github.com/MadAppGang/claudish/commit/41062a5793dd9e43b025cfc6a162e665084426ac))
+- update CHANGELOG.md for v14.10.0([`afa268a`](https://github.com/MadAppGang/claudish/commit/afa268a7de9960c174c22edeaecd3b5760aacfe1))
+
+## [14.10.0] - 2026-10-29
+
+### Bug Fixes
+
+- start usage.coveredFrom at the first recorded ledger hour *(accounts)* ([`0444462`](https://github.com/MadAppGang/claudish/commit/04444625aab1134d6c32d8d887cb584f24d49c39))
+- count an open no-eligible interval in usage.censored *(accounts)* ([`ea48683`](https://github.com/MadAppGang/claudish/commit/ea486832b5c8747c60bad750ae8267c3e78055ad))
+
+### Documentation
+
+- document the 4 significant digit forecast quantiles *(accounts)* ([`9be0f5f`](https://github.com/MadAppGang/claudish/commit/9be0f5f6dbd39091d0003e9e53cf43ae5adb16cb))
+- document the usage section of the allowance report *(accounts)* ([`7e879c0`](https://github.com/MadAppGang/claudish/commit/7e879c09cad21f7c85dbe14d25fd5065d710bc34))
+- record Claude Code 2.1.312 OAuth facts for Phase V (#373) *(accounts)* ([`28981d7`](https://github.com/MadAppGang/claudish/commit/28981d7b3cc1c6bcbfb308c814176ffbe7dd5c18))
+- stamp the playbook verified at the v14.9.0 merge commit *(release)* ([`438f00e`](https://github.com/MadAppGang/claudish/commit/438f00ebb835d54b8f4a2954c9a1fa4487db036a))
+- update CHANGELOG.md for v14.9.0([`50cbb36`](https://github.com/MadAppGang/claudish/commit/50cbb36e0285fb17978f2b43ad40bb55e5d7df15))
+
+### New Features
+
+- add a usage section with 14 days of cu per account *(accounts)* ([`5244670`](https://github.com/MadAppGang/claudish/commit/52446705cda58077c8ef25be0fa2db6dced90640))
+- send forecast p10/p50/p90 at 4 significant digits *(accounts)* ([`8543170`](https://github.com/MadAppGang/claudish/commit/8543170c38d5da64d9c7164b2411e1cff97f54c2))
+
+## [14.9.0] - 2026-10-29
+
+### Documentation
+
+- state that reset divergence removes the lower-use guarantee *(accounts)* ([`717dce7`](https://github.com/MadAppGang/claudish/commit/717dce78112de7e57873b67d57323f0e152dc4f7))
+- remove the sticky monotonicity claim for trajectory.slower *(accounts)* ([`88592e4`](https://github.com/MadAppGang/claudish/commit/88592e429d92e12cddb1c707c4a57da3a56fc525))
+- record why the slower scenario reuses each path's draws *(accounts)* ([`f3559b2`](https://github.com/MadAppGang/claudish/commit/f3559b2aea736d443e09f42083ac56c328af3745))
+- stamp the playbook verified at the v14.8.0 merge commit *(release)* ([`74c77da`](https://github.com/MadAppGang/claudish/commit/74c77dac6de4971fe18992c7c367137e465d5d8d))
+- update CHANGELOG.md for v14.8.0([`684bc61`](https://github.com/MadAppGang/claudish/commit/684bc6127d894c82eebe34a508db77bf39ab778f))
+
+### New Features
+
+- send a slower scenario in the allowance_status trajectory *(accounts)* ([`c406b0c`](https://github.com/MadAppGang/claudish/commit/c406b0cc7cd0954ce3b9b2183c10a7533e1b5ec2))
+
+## [14.8.0] - 2026-10-28
+
+### Documentation
+
+- record why the switch likelihood is a kernel with a count fallback *(accounts)* ([`76a855e`](https://github.com/MadAppGang/claudish/commit/76a855edf37fb3cc9b2cd6acfa77387fb6bc294f))
+- say the switch likelihood is shape only, not its argmax *(accounts)* ([`1777797`](https://github.com/MadAppGang/claudish/commit/1777797646b1cf329bfa92449a978e0822315d97))
+- update CHANGELOG.md for v14.7.0([`31eac45`](https://github.com/MadAppGang/claudish/commit/31eac450c90b158a1e95f2fde519918f4a9d4bd2))
+
+### New Features
+
+- send a likelihood curve per switch in allowance_status *(accounts)* ([`16d6172`](https://github.com/MadAppGang/claudish/commit/16d6172751d64efd463249cc8343e9a58590d015))
+
+## [14.7.0] - 2026-10-28
+
+### Bug Fixes
+
+- skip the e2e lifecycle test with bun:test when no model is picked *(tests)* ([`5b38e2b`](https://github.com/MadAppGang/claudish/commit/5b38e2b2f2005a1f05fde811c089030ea899bda4))
+- credit a rolled-up hour's usage without a later reading *(accounts)* ([`f333093`](https://github.com/MadAppGang/claudish/commit/f3330931360acf5cac6a22f1aac8f08a383d1835))
+- answer allowance_status in compact JSON *(mcp)* ([`453d65c`](https://github.com/MadAppGang/claudish/commit/453d65c76aa6b6e59c5737fc6848d67263b6ccca))
+
+### Documentation
+
+- stamp the playbook verified at v14.6.0 *(release)* ([`e9c16ca`](https://github.com/MadAppGang/claudish/commit/e9c16ca660e9c6d56d3ef808c4f4ae43ce4cf4d2))
+- update CHANGELOG.md for v14.6.0([`742c3f4`](https://github.com/MadAppGang/claudish/commit/742c3f411b5492f8c0399e43b0b3eb2878611f64))
+
+### New Features
+
+- add a sections argument to allowance_status *(mcp)* ([`c425a42`](https://github.com/MadAppGang/claudish/commit/c425a42f96a69a590bce13dad08af5eccd3b1295))
+- add trajectory.historyByAccount for the last 24 h *(accounts)* ([`2ee9ff8`](https://github.com/MadAppGang/claudish/commit/2ee9ff86a7fcb374aea7ececa6cbcff2b66daff4))
+- record the delegating session as sessions[].parent *(accounts)* ([`dae2c8e`](https://github.com/MadAppGang/claudish/commit/dae2c8e149136b03fe57c72799bef7d6459da607))
+- add accounts[].lostAtReset to the allowance report *(accounts)* ([`de914b3`](https://github.com/MadAppGang/claudish/commit/de914b343bd7416e1138c571bcc58d38ccb2eca0))
+- add trajectory.switches to the allowance report *(accounts)* ([`af793ce`](https://github.com/MadAppGang/claudish/commit/af793ce978a4f935dd1ef2fcb32a97f09d865f8e))
+- report burn.sustainable when no alert is active *(accounts)* ([`cf4788c`](https://github.com/MadAppGang/claudish/commit/cf4788cdb4af5f8b16915f41e706a6e6b2d53c69))
+- add accounts[].order to the allowance report *(accounts)* ([`f5f1f79`](https://github.com/MadAppGang/claudish/commit/f5f1f79c56c76e75af8e43656fb456b0a39f8cc1))
+- add accounts[].active to the allowance report *(accounts)* ([`fd636f9`](https://github.com/MadAppGang/claudish/commit/fd636f95cf7646731f481ce42029b0592a6d67df))
+
+## [14.6.0] - 2026-10-27
+
+### Documentation
+
+- record the email label decisions *(accounts)* ([`6960925`](https://github.com/MadAppGang/claudish/commit/696092554a9352e3f11d017cc48858932f9152e9))
+- update CHANGELOG.md for v14.5.2([`71dc37d`](https://github.com/MadAppGang/claudish/commit/71dc37dc70ea39ff7b32be932d03214b5b448fa7))
+
+### New Features
+
+- name a new Codex account after its login email *(accounts)* ([`bdf2958`](https://github.com/MadAppGang/claudish/commit/bdf2958f5e5ca4dbc8d2c21b441df30f950bb248))
+
+### Other Changes
+
+- v14.6.0 *(release)* ([`631fffe`](https://github.com/MadAppGang/claudish/commit/631fffe3efa4bd86f68ea19de862ed47817b0f2f))
+
+## [14.5.2] - 2026-10-27
+
+### Bug Fixes
+
+- hide usage windows past their reset in account list *(accounts)* ([`354355e`](https://github.com/MadAppGang/claudish/commit/354355eec80b308da3c8e5b698730e08a87b5150))
+
+### Documentation
+
+- add the allowance band, gauge and panel mockups (#362) *(accounts)* ([`5a72509`](https://github.com/MadAppGang/claudish/commit/5a725099c727cf3dbf27d966a731275093cf4c68))
+- stamp the playbook verified at v14.5.1 (#359) *(release)* ([`b78b488`](https://github.com/MadAppGang/claudish/commit/b78b488ed8facdb1ac698b3bec69cdeeb94fc832))
+- update CHANGELOG.md for v14.5.1([`643aba7`](https://github.com/MadAppGang/claudish/commit/643aba78e5c7b232146c697311178073d262d93f))
+
+## [14.5.1] - 2026-10-26
+
+### Bug Fixes
+
+- keep security -i write lines under 4000 bytes *(keychain)* ([`57c42f2`](https://github.com/MadAppGang/claudish/commit/57c42f2957d67a3bdf769237eee77742dd74b1a0))
+- report a relative Write path as absolute in answerSource *(team)* ([`2a34061`](https://github.com/MadAppGang/claudish/commit/2a34061d8e6d0f218f1d07928c1e2e48c913b43a))
+- accept a slot answer written to a file with Write *(team)* ([`fe727c0`](https://github.com/MadAppGang/claudish/commit/fe727c070b8342e26b1130c4c949e7e84af3d7f7))
+- name account add codex in the empty account status hint *(accounts)* ([`6ff8722`](https://github.com/MadAppGang/claudish/commit/6ff872283f1e20278c70d600a921a48cd83212c4))
+
+### Documentation
+
+- record security -i stdin line measurements *(keychain)* ([`ebfdef5`](https://github.com/MadAppGang/claudish/commit/ebfdef5ec832a5ba590131fed45050f626de694f))
+- missing keychain file path writes to the login keychain *(keychain)* ([`7be3e81`](https://github.com/MadAppGang/claudish/commit/7be3e81f12e7627197e63e510bb59a5d776463b3))
+- add the red Tests run shapes seen on PR #351 *(release)* ([`849c0e7`](https://github.com/MadAppGang/claudish/commit/849c0e7f08ec2fc377e6e84202a7b781df7e1a3c))
+- record Phase 2a as shipped and D8 as the Phase 2b gate *(accounts)* ([`3b5d04e`](https://github.com/MadAppGang/claudish/commit/3b5d04e9682677c26581f3be092fcbb3dcdcd27b))
+- stamp the playbook verified at v14.5.0 (#354) *(release)* ([`af0592b`](https://github.com/MadAppGang/claudish/commit/af0592b455f2eec0abc8d38998bfd53a60d9f299))
+- update CHANGELOG.md for v14.5.0([`c651d39`](https://github.com/MadAppGang/claudish/commit/c651d3943a28245a982f0d0fad7ea001313f699e))
+
+### Other Changes
+
+- v14.5.1 *(release)* ([`cd55981`](https://github.com/MadAppGang/claudish/commit/cd55981047902c4ec02effb289f8b5dfc0d84871))
+- turn off noExcessiveCognitiveComplexity for test files *(lint)* ([`df8b7ce`](https://github.com/MadAppGang/claudish/commit/df8b7ce42270a576b5f9568dc575e831db0ac32e))
+
+### Refactoring
+
+- replace TeamRunOptions.answerRoot with a cwd option *(team)* ([`439a515`](https://github.com/MadAppGang/claudish/commit/439a51579aef8c0f37f2f5559f77a1962f3271d3))
+
+## [14.5.0] - 2026-10-24
+
+### Bug Fixes
+
+- read the Codex account registry per call in CodexPoolHalf *(accounts)* ([`974fb1b`](https://github.com/MadAppGang/claudish/commit/974fb1b25fca08f611ef3449c008afc9c3892d65))
+
+### Documentation
+
+- stamp the playbook verified at v14.4.2 (#353) *(release)* ([`d3d0e34`](https://github.com/MadAppGang/claudish/commit/d3d0e34abf5c92e26c41afeb4668fc861dd3c2ea))
+- update CHANGELOG.md for v14.4.2([`dcb7e9b`](https://github.com/MadAppGang/claudish/commit/dcb7e9b1e99f86f926282798fab2ea65bfe55e98))
+
+### New Features
+
+- allowance model — usage ledger, forecast, gap alerts, account forecast *(accounts)* ([`accf9b0`](https://github.com/MadAppGang/claudish/commit/accf9b044ff8ae9e4fe53bf1cb33b2e44c39e2dd))
+- Codex account pool on the request path (Phase 2a) *(accounts)* ([`52fb426`](https://github.com/MadAppGang/claudish/commit/52fb426be5b772e66662e2ad9d5b86acf956fee2))
+
+### Other Changes
+
+- v14.5.0 (#351) *(release)* ([`8567bab`](https://github.com/MadAppGang/claudish/commit/8567bab81d2dc965c31b74d0f6826288d238e391))
+- merge main v14.4.2 into release/v14.5.0 *(release)* ([`8e2169e`](https://github.com/MadAppGang/claudish/commit/8e2169e554616739b5298c594997a53485d47de6))
+- v14.5.0 *(release)* ([`b404b24`](https://github.com/MadAppGang/claudish/commit/b404b24979d8f99f839de76c779ffcf0568b79e5))
+
+## [14.4.2] - 2026-10-24
+
+### Bug Fixes
+
+- write ~/.claudish/settings-*.json with mode 0600 *(settings)* ([`6823aca`](https://github.com/MadAppGang/claudish/commit/6823acaa29d608b526d6c47249d0cb5476023247))
+
+### Documentation
+
+- record the 0600 mode of the child's settings overlay *(mcp)* ([`7197e73`](https://github.com/MadAppGang/claudish/commit/7197e73aa43cb0116b4de917aa3685ca046399ad))
+- update CHANGELOG.md for v14.4.1([`579114b`](https://github.com/MadAppGang/claudish/commit/579114b125ed03324ef8bb9cf1f3fe659ab4443a))
+
+### Other Changes
+
+- v14.4.2 (#352) *(release)* ([`b1e671e`](https://github.com/MadAppGang/claudish/commit/b1e671eaf1bc84121daa3315d8f5225052b5d92a))
+- v14.4.2 *(release)* ([`d87a6a7`](https://github.com/MadAppGang/claudish/commit/d87a6a7cc74dcebcc777b53815bd576a92665d99))
+
 ## [14.4.1] - 2026-10-23
 
 ### Bug Fixes

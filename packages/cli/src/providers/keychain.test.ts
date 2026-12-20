@@ -199,7 +199,7 @@ describe("parseDumpAccounts and keychain enumeration", () => {
     expect(enumerated).toEqual({
       names: [],
       failed: true,
-      error: UNKNOWN_COMMAND_STDERR,
+      error: "security exited 1",
     });
     expect(typeof enumerated.error).toBe("string");
     expect(enumerated.error).not.toContain(keyMaterial);
@@ -285,27 +285,28 @@ describe("lookupKeychainVar", () => {
 });
 
 describe("writeKeychainSecret", () => {
-  it("uses security -i, hex stdin, quoted values, and -U without exposing plaintext in argv", () => {
+  it("uses security -i, plaintext stdin, quoted values, and -U without exposing plaintext in argv", () => {
     const value = 'value with spaces, "quotes", and \\backslashes';
-    const hex = Buffer.from(value, "utf8").toString("hex");
+    const quotedValue = '"value with spaces, \\"quotes\\", and \\\\backslashes"';
     runImpl = (args) => {
       if (args[0] === "-i") return result(0);
+      if (args[0] === "find-generic-password" && !args.includes("-w")) return result(44);
       if (args[0] === "find-generic-password") return result(0, `${value}\n`);
       throw new Error(`unexpected keychain command: ${args[0]}`);
     };
 
     writeKeychainSecret("GEMINI_API_KEY", value);
 
-    expect(runCalls).toHaveLength(2);
-    const write = runCalls[0];
+    expect(runCalls).toHaveLength(3);
+    const write = runCalls[1];
     expect(write?.args).toEqual(["-i"]);
     expect({
-      argvHasHexPayload: write?.args.join(" ").includes(`-X "${hex}"`) ?? false,
-      stdinHasHexPayload: write?.stdin?.includes(`-X "${hex}"`) ?? false,
-    }).toEqual({ argvHasHexPayload: false, stdinHasHexPayload: true });
+      argvHasPlaintextPayload: write?.args.join(" ").includes(`-w ${quotedValue}`) ?? false,
+      stdinHasPlaintextPayload: write?.stdin?.includes(`-w ${quotedValue}`) ?? false,
+    }).toEqual({ argvHasPlaintextPayload: false, stdinHasPlaintextPayload: true });
     expect(write?.args.join(" ")).not.toContain(value);
-    expect(write?.stdin).toContain(`-X "${hex}"`);
-    expect(write?.stdin).not.toContain(value);
+    expect(write?.stdin).toContain(`-w ${quotedValue}`);
+    expect(write?.stdin).not.toContain(" -X ");
     expect(write?.stdin).toContain('-s "claudish"');
     expect(write?.stdin).toContain('-a "GEMINI_API_KEY"');
     expect(write?.stdin).toContain('-l "claudish: GEMINI_API_KEY"');
@@ -313,6 +314,28 @@ describe("writeKeychainSecret", () => {
     expect(write?.stdin).toContain('-j "Stored by claudish"');
     expect(write?.stdin).toContain(" -U ");
     expect(write?.stdin).toContain('-T "/usr/bin/security"');
+  });
+
+  it("uses hex stdin for an accepted non-ASCII value without exposing it in argv", () => {
+    const value = "café";
+    const hex = Buffer.from(value, "utf8").toString("hex");
+    runImpl = (args) => {
+      if (args[0] === "-i") return result(0);
+      if (args[0] === "find-generic-password" && !args.includes("-w")) return result(44);
+      if (args[0] === "find-generic-password") return result(0, `${value}\n`);
+      throw new Error(`unexpected keychain command: ${args[0]}`);
+    };
+
+    writeKeychainSecret("GEMINI_API_KEY", value);
+
+    expect(runCalls).toHaveLength(3);
+    const write = runCalls[1];
+    expect(write?.args).toEqual(["-i"]);
+    expect(write?.args.join(" ")).not.toContain(value);
+    expect(write?.args.join(" ")).not.toContain(hex);
+    expect(write?.stdin).toContain(`-X "${hex}"`);
+    expect(write?.stdin).not.toContain(value);
+    expect(write?.stdin).not.toContain(" -w ");
   });
 
   it("rejects control characters before running security", () => {
@@ -347,13 +370,62 @@ describe("writeKeychainSecret", () => {
   });
 
   it("throws when the verification read returns a different value", () => {
-    runImpl = (args) => (args[0] === "-i" ? result(0) : result(0, "different-value\n"));
+    runImpl = (args) =>
+      args[0] === "-i"
+        ? result(0)
+        : args.includes("-w")
+          ? result(0, "different-value\n")
+          : result(44);
 
     const error = thrownKeychainError(() =>
       writeKeychainSecret("GEMINI_API_KEY", "expected-value")
     );
     expect(error.message).toContain("did not round-trip");
-    expect(runCalls).toHaveLength(2);
+    expect(runCalls).toHaveLength(3);
+  });
+
+  it("checks for the item by its attributes first, reading no value", () => {
+    runImpl = (args) =>
+      args[0] === "-i" ? result(0) : args.includes("-w") ? result(0, "v\n") : result(44);
+    writeKeychainSecret("GEMINI_API_KEY", "v");
+    const check = runCalls[0]?.args ?? [];
+    expect(check[0]).toBe("find-generic-password");
+    expect(check).not.toContain("-w");
+    expect(check).not.toContain("-g");
+    expect(check.slice(0, 5)).toEqual([
+      "find-generic-password",
+      "-s",
+      "claudish",
+      "-a",
+      "GEMINI_API_KEY",
+    ]);
+  });
+
+  it("creates a new item with -T /usr/bin/security", () => {
+    runImpl = (args) =>
+      args[0] === "-i" ? result(0) : args.includes("-w") ? result(0, "v\n") : result(44);
+    writeKeychainSecret("GEMINI_API_KEY", "v");
+    expect(runCalls[1]?.stdin).toContain('-T "/usr/bin/security"');
+  });
+
+  it("updates an existing item with -U and no -T, so its access list is not changed", () => {
+    runImpl = (args) =>
+      args[0] === "-i" ? result(0) : args.includes("-w") ? result(0, "v\n") : result(0);
+    writeKeychainSecret("GEMINI_API_KEY", "v");
+    const write = runCalls[1]?.stdin ?? "";
+    expect(write).toStartWith("add-generic-password ");
+    expect(write).toContain(" -U");
+    expect(write).not.toContain("-T");
+  });
+
+  it("writes nothing when the existence check fails", () => {
+    runImpl = (args) =>
+      args[0] === "find-generic-password"
+        ? result(36, "", "security: user interaction is not allowed")
+        : result(0);
+    const error = thrownKeychainError(() => writeKeychainSecret("GEMINI_API_KEY", "v"));
+    expect(error.message).toContain("Nothing was written");
+    expect(runCalls.some((call) => call.args[0] === "-i")).toBe(false);
   });
 });
 

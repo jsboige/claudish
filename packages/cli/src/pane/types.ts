@@ -6,13 +6,30 @@
 
 import type { FailureReason, SlotState, SlotStep } from "./contract.js";
 import type { Delivery } from "./prompt-delivery.js";
+import type { BootDialog } from "./screen-classifier.js";
 import type { SettledBy } from "./settle-rule.js";
 import type { Phase } from "./slot-state.js";
 import type { TurnView } from "./transcript-follower.js";
+import type { SubagentRow } from "./view-contract.js";
+
+/**
+ * The boot dialog a session waits on, as published: its words with secrets redacted, and an
+ * `id` that changes whenever those words change while it waits.
+ */
+export interface WaitingDialog extends BootDialog {
+  id: string;
+}
 
 export interface SettledTurn {
   index: number;
   answer: string;
+  /** the last content block of the turn's last assistant API response (TurnView.lastResponseEnd);
+   * absent where the turn was not read from the transcript or no response was recorded */
+  lastResponseEnd?: { blockType: string; text: string | null };
+  /** the turn's start: its witness record's time (TurnView.acceptedAt), ISO; absent where the
+   * turn was not read from the transcript. An in-band error the proxy recorded before it
+   * belongs to an earlier turn */
+  acceptedAt?: string | null;
   apiError: TurnView["apiError"];
   stopReason: string | null;
   captureSource: "transcript" | "screen" | "none";
@@ -36,6 +53,9 @@ export interface SettledTurn {
   hookTurns: number;
   /** this turn was admitted from a hook item; false without session hooks */
   hookCaused: boolean;
+  /** files the turn wrote with `Write` after the task was read (TurnView.writtenFiles); with
+   * session hooks, the de-duplicated union over the chain, head first; absent = none */
+  writtenFiles?: string[];
 }
 
 /** `[...t.chainAnswers, t.answer]` with empty strings dropped, joined with "\n\n". */
@@ -44,7 +64,7 @@ export function chainAnswerOf(t: Pick<SettledTurn, "chainAnswers" | "answer">): 
 }
 
 export interface FinalVerdict {
-  state: "COMPLETED" | "EMPTY" | "FAILED";
+  state: "COMPLETED" | "EMPTY" | "SHAPE_MISMATCH" | "FAILED";
   reason?: FailureReason;
   detail?: string;
 }
@@ -98,4 +118,16 @@ export interface PaneSnapshot {
   recent: SlotStep[] | null;
   /** SlotRow.agent: the transcript's `agent-setting`; absent or null = none written */
   agent?: string | null;
+  /** the read-only view socket, verified on the live connection; absent or null = none to publish */
+  viewSockPath?: string | null;
+  /** caller prompts admitted or queued; hook-injected turns are not counted */
+  promptsSent?: number;
+  /** the child's subagents, newest kept; absent = none known */
+  subagents?: SubagentRow[];
+  /** moves whenever `subagents` changes, so a reader can compare one number */
+  subagentsVersion?: number;
+  /** DIALOG: the boot dialog the session waits on; null in every other phase (absent = null) */
+  dialog?: WaitingDialog | null;
+  /** the safe-list boot dialogs claudish answered with their default, oldest first (absent = none) */
+  dialogsDriven?: Array<{ name: string; header: string; chosen: string }>;
 }

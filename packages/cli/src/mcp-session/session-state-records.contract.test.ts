@@ -21,6 +21,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import {
   MAGMUX_AVAILABLE,
+  MCP_START_HOOK_MS,
   McpServer,
   NO_MAGMUX_MESSAGE,
   createSession,
@@ -40,6 +41,7 @@ import {
   waitFor,
   waitPairingViolations,
 } from "../test-helpers/contract-records.js";
+import { finishStrictMcpTest } from "../test-helpers/strict-mcp.js";
 
 const T_TEST = 30_000;
 /** Boot (≈ 2 s with the fake) plus the answer, with room for a loaded machine. */
@@ -53,12 +55,13 @@ if (!MAGMUX_AVAILABLE) console.warn(NO_MAGMUX_MESSAGE);
 beforeEach(async () => {
   layout = makeTempLayout("state");
   server = await McpServer.start({ env: serverEnv(layout), cwd: layout.cwd });
-}, 30_000);
+}, MCP_START_HOOK_MS);
 afterEach(async () => {
-  await server.close();
-  const report = await paneOrphans(layout);
-  layout.cleanup();
-  expect(report).toEqual({ processes: [], files: [] });
+  await finishStrictMcpTest({
+    close: async () => server?.close(),
+    orphans: () => paneOrphans(layout),
+    cleanup: () => layout.cleanup(),
+  });
 }, 40_000);
 
 const dirOf = (id: string) => join(layout.sessionsDir, id);

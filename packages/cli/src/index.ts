@@ -8,6 +8,8 @@
 // markers, …), and every other name those files set, when Bun loaded this directory's
 // env files for the process, before the pane child below can act on one. See
 // launch-env.ts.
+import { resolveProvider } from "./accounts-cli/capabilities.js";
+import { isAccountVerbInvocation } from "./accounts-cli/grammar.js";
 import { droppedAtLaunch } from "./launch-guard.js";
 
 // SECOND: in an MCP pane child it restores the server's exact environment and cwd at
@@ -17,6 +19,7 @@ import {
   assertNotNested,
   assertPaneChildInteractive,
   isPaneChild,
+  modelPinnedHonoured,
   paneChildBootNotes,
 } from "./pane/child-env.js";
 
@@ -101,19 +104,26 @@ function classifyStartupKind(): string {
     "keychain",
     "subscription",
     "login",
-    "logout",
-    "quota",
+    "add",
+    "remove",
+    "switch",
     "usage",
+    "herdr",
   ]);
-  if ((first && management.has(first)) || argv.includes("--mcp") || first === "serve") {
+  if (
+    (first && management.has(first)) ||
+    argv.includes("--mcp") ||
+    first === "serve" ||
+    first === "view"
+  ) {
     return "other";
   }
   return "run";
 }
 process.on("exit", () => {
   const argv = process.argv.slice(2);
-  const longRunningServer =
-    argv.includes("--mcp") || argv.find((a) => !a.startsWith("-")) === "serve";
+  const first = argv.find((a) => !a.startsWith("-"));
+  const longRunningServer = argv.includes("--mcp") || first === "serve" || first === "view";
   if (longRunningServer) return;
   finalizeStartupTrace(classifyStartupKind(), { quiet: true });
 });
@@ -396,10 +406,8 @@ const isProfileCommand =
   args.some((a, i) => a === "profile" && (i === 0 || !args[i - 1]?.startsWith("-")));
 // Find first positional (non-flag) arg — handles aliases like `claudish -y config`
 const firstPositional = args.find((a) => !a.startsWith("-"));
-// Check for telemetry management subcommand
+// Check for telemetry management subcommand (error reports; `telemetry stats` is usage-stats consent)
 const isTelemetryCommand = firstPositional === "telemetry";
-// Check for stats management subcommand
-const isStatsCommand = firstPositional === "stats";
 // Check for interactive config TUI
 const isConfigCommand = firstPositional === "config";
 // Serve subcommand: claudish serve --port <n> --models <path> (Claude Desktop redirect gateway)
@@ -408,17 +416,34 @@ const isServeCommand = firstPositional === "serve";
 const isProvidersCommand = firstPositional === "providers";
 // Keychain subcommand: claudish keychain status|list|import|set|rm|enable|disable
 const isKeychainCommand = firstPositional === "keychain";
-// Subscription subcommand: claudish subscription models antigravity --raw --json
+// Subscription subcommand: claudish subscription models|probe antigravity … --raw --json
 const isSubscriptionCommand = firstPositional === "subscription";
 // Hooks subcommand: claudish hooks list|check|init|corpus|telemetry
 const isHooksCommand = firstPositional === "hooks";
+/**
+ * A provider name for the verb-or-prompt rule: a table name, or any claudish
+ * provider or shortcut, so `claudish usage glm` reaches the unknown-provider
+ * refusal. Loads the provider table only when the word is not a table name.
+ */
+function isProviderName(name: string): boolean {
+  if (resolveProvider(name)) return true;
+  const defs = require("./providers/provider-definitions.js") as typeof import(
+    "./providers/provider-definitions.js"
+  );
+  const lower = name.toLowerCase();
+  return defs.BUILTIN_PROVIDERS.some((p) => p.name === lower) || lower in defs.getShortcuts();
+}
+// Account verbs: claudish login|add|remove|switch|usage|stats [<provider>] [<account>]. A verb
+// word followed by a word that is not a provider name is a prompt (`claudish add tests for x`).
+const isAccountVerbCommand = isAccountVerbInvocation(args, isProviderName);
 // Team subcommand: claudish team run|run-and-judge (multi-model orchestration)
 const isTeamCommand = firstPositional === "team";
-// Auth subcommands: claudish login [provider], claudish logout [provider]
-const isLoginCommand = firstPositional === "login";
-const isLogoutCommand = firstPositional === "logout";
-// Quota subcommand: claudish quota [provider]
-const isQuotaCommand = firstPositional === "quota" || firstPositional === "usage";
+// View subcommand: claudish view <target> | --list [--json] | --feed | --feed-check | --print-root
+// (read-only, every local MCP server's sessions)
+const isViewCommand = firstPositional === "view";
+// herdr subcommand: claudish herdr rows (prints sidebar rows) | install-app-mod (copies the
+// Herdr.app mod into Herdr.app's mods folder)
+const isHerdrCommand = firstPositional === "herdr";
 // Legacy auth flags (deprecated, redirect to new subcommands)
 // NOTE: --gemini-login/--gemini-logout were removed with the Gemini Code Assist
 // provider (Google retired it for individuals). The Gemini subscription flow is
@@ -486,6 +511,25 @@ if (isMcpMode) {
       process.exit(1);
     })
   );
+} else if (isViewCommand) {
+  // Reads the local view endpoints. It runs no model and never wraps itself in magmux.
+  const viewArgIndex = args.indexOf("view");
+  import("./view/view-cli.js")
+    .then((m) => m.viewCommand(args.slice(viewArgIndex + 1)))
+    .then((code) => process.exit(code))
+    .catch((e) => {
+      console.error(`[claudish view] ${e instanceof Error ? e.message : String(e)}`);
+      process.exit(1);
+    });
+} else if (isHerdrCommand) {
+  // herdr config to paste, or the Herdr.app mod. It runs no model and never wraps itself in magmux.
+  const herdrArgIndex = args.indexOf("herdr");
+  import("./herdr/herdr-cli.js")
+    .then((m) => process.exit(m.herdrCommand(args.slice(herdrArgIndex + 1))))
+    .catch((e) => {
+      console.error(`[claudish herdr] ${e instanceof Error ? e.message : String(e)}`);
+      process.exit(1);
+    });
 } else if (isProvidersCommand) {
   // Provider credential presence (no key material): claudish providers --json
   const json = args.includes("--json");
@@ -509,46 +553,62 @@ if (isMcpMode) {
   // Exit explicitly: an unkilled `security` past its deadline would keep the
   // loop alive. The catch prints the `internal_error` line (awaited) and a
   // FIXED stderr line, never the error: its message can carry vendor text.
+  // `probe` sends one request through the login (subscription-probe-command.ts);
+  // everything else stays with the model-list command and its usage error.
   const subscriptionArgIndex = args.indexOf("subscription");
+  const subscriptionArgv = args.slice(subscriptionArgIndex + 1);
   const subscriptionModule = () => import("./subscription-models-command.js");
-  subscriptionModule()
-    .then((m) => m.subscriptionModelsCommand(args.slice(subscriptionArgIndex + 1)))
-    .catch(() =>
-      subscriptionModule()
-        .then((m) => m.reportSubscriptionInternalError())
-        .catch(() => {
-          // The module itself would not load: no line can be built.
-          process.stderr.write("[claudish subscription] internal error\n");
-          return 1;
-        })
-    )
+  const probeModule = () => import("./subscription-probe-command.js");
+  // `subscription-dispatch.ts` decides with the probe parser's own token walk
+  // (flags may precede `probe`) and has no dependency that can fail, so a
+  // failed probe module never sends a probe argv to the models command. If
+  // the probe module will not load, the dispatch module still prints the
+  // probe-schema `internal_error` line (exit 1): one line on every exit.
+  const writeLine = (line: string, code: number) =>
+    new Promise<number>((resolve) => {
+      process.stdout.write(line, () => resolve(code));
+    });
+  import("./subscription-dispatch.js")
+    .then((dispatch) => {
+      const probe = dispatch.isSubscriptionProbeArgv(subscriptionArgv);
+      const run = probe
+        ? probeModule().then((m) => m.subscriptionProbeCommand(subscriptionArgv))
+        : subscriptionModule().then((m) => m.subscriptionModelsCommand(subscriptionArgv));
+      return run.catch(() =>
+        probe
+          ? probeModule()
+              .then((m) => m.reportProbeInternalError())
+              .catch(() => {
+                process.stderr.write("[claudish subscription] internal error\n");
+                return writeLine(dispatch.probeLoadFailureLine(), 1);
+              })
+          : subscriptionModule().then((m) => m.reportSubscriptionInternalError())
+      );
+    })
+    .catch(() => {
+      // A module would not load and no line can be built.
+      process.stderr.write("[claudish subscription] internal error\n");
+      return 1;
+    })
     .then((code) => process.exit(code));
-} else if (isLoginCommand) {
-  // Auth login subcommand: claudish login [provider]
-  const loginProviderArg = args.find((a, i) => i > args.indexOf("login") && !a.startsWith("-"));
-  import("./auth/auth-commands.js").then((m) =>
-    m.loginCommand(loginProviderArg).catch(handlePromptExit)
-  );
-} else if (isLogoutCommand) {
-  // Auth logout subcommand: claudish logout [provider]
-  const logoutProviderArg = args.find((a, i) => i > args.indexOf("logout") && !a.startsWith("-"));
-  import("./auth/auth-commands.js").then((m) =>
-    m.logoutCommand(logoutProviderArg).catch(handlePromptExit)
-  );
+} else if (isAccountVerbCommand) {
+  // Account verbs: parsed strictly, refused with exit 2 before any read.
+  const verbAt = args.findIndex((a) => !a.startsWith("-"));
+  import("./accounts-cli/run.js")
+    .then((m) => m.runAccountsCliAndExit(args.slice(verbAt)))
+    .catch(handlePromptExit);
 } else if (isLegacyKimiLogin) {
   // Deprecated --kimi-login flag — redirect to the new subcommand
   console.log("Note: --kimi-login is deprecated. Use: claudish login kimi");
-  import("./auth/auth-commands.js").then((m) => m.loginCommand("kimi").catch(handlePromptExit));
+  import("./accounts-cli/run.js")
+    .then((m) => m.runAccountsCliAndExit(["login", "kimi"]))
+    .catch(handlePromptExit);
 } else if (isLegacyKimiLogout) {
   // Deprecated --kimi-logout flag — redirect to the new subcommand
-  console.log("Note: --kimi-logout is deprecated. Use: claudish logout kimi");
-  import("./auth/auth-commands.js").then((m) => m.logoutCommand("kimi").catch(handlePromptExit));
-} else if (isQuotaCommand) {
-  // Quota/usage subcommand: claudish quota [provider]
-  const quotaProviderArg = args.find(
-    (a, i) => i > args.indexOf(firstPositional!) && !a.startsWith("-")
-  );
-  import("./auth/quota-command.js").then((m) => m.quotaCommand(quotaProviderArg));
+  console.log("Note: --kimi-logout is deprecated. Use: claudish remove kimi");
+  import("./accounts-cli/run.js")
+    .then((m) => m.runAccountsCliAndExit(["remove", "kimi"]))
+    .catch(handlePromptExit);
 } else if (isUpdateCommand) {
   // Self-update command (checked early to work with aliases like `claudish -y update`)
   import("./update-command.js").then((m) => m.updateCommand(args));
@@ -566,19 +626,19 @@ if (isMcpMode) {
   import("./profile-commands.js").then((pc) =>
     pc.profileCommand(args.slice(profileArgIndex + 1)).catch(handlePromptExit)
   );
+} else if (isTelemetryCommand && args[args.indexOf("telemetry") + 1] === "stats") {
+  // Anonymous usage-stats consent: claudish telemetry stats on|off|status|reset
+  const subcommand = args[args.indexOf("telemetry") + 2] ?? "status";
+  import("./stats.js").then((stats) => {
+    stats.initStats({ interactive: true } as any);
+    return stats.handleStatsCommand(subcommand);
+  });
 } else if (isTelemetryCommand) {
-  // Telemetry management: claudish telemetry on|off|status|reset
+  // Error-report consent: claudish telemetry on|off|status|reset
   const subcommand = args[1] ?? "status";
   import("./telemetry.js").then((tel) => {
     tel.initTelemetry({ interactive: true } as any);
     return tel.handleTelemetryCommand(subcommand);
-  });
-} else if (isStatsCommand) {
-  // Stats management: claudish stats on|off|status|reset
-  const subcommand = args[1] ?? "status";
-  import("./stats.js").then((stats) => {
-    stats.initStats({ interactive: true } as any);
-    return stats.handleStatsCommand(subcommand);
   });
 } else if (isConfigCommand) {
   // Interactive configuration TUI: claudish config (full-screen btop-inspired TUI).
@@ -631,7 +691,12 @@ if (isMcpMode) {
       "startup:credential-resolution",
       () =>
         Promise.all(
-          tuiProviders.map((p) => credentials.isAvailable(p.catalogName, { allowOpPrompt: true }))
+          // A read-at-use key (the Claude API) is answered by presence and read
+          // only when a request signs, so mounting the TUI raises no 1Password
+          // prompt for it.
+          tuiProviders.map((p) =>
+            credentials.isAvailable(p.catalogName, { allowOpPrompt: p.vaultKeyReadAtUse !== true })
+          )
         ),
       { providers: tuiProviders.length }
     );
@@ -650,6 +715,72 @@ if (isMcpMode) {
 }
 
 /**
+ * Print a launch's /model lineup report and hand the lineup to the runner.
+ *
+ * - `mainThreadWindow`: the main thread's window, computed once here and reused
+ *   by the runner; the report compares every listed row against the window the
+ *   session is sized for (`sessionWindow`).
+ * - `modelLineup`: the rows, and the ONE `modelPicker` value both writers of the
+ *   `--settings` temp file carry (the user's own rows first, from the highest
+ *   settings layer that sets them).
+ * - The report names each provider not listed and why, the settings notices,
+ *   the posture line, the model variables the child keeps from the user's
+ *   environment and the ones it drops because a parent claudish set them.
+ *   Upstream text reaches stderr only through `redactSecrets` and `logStderr`.
+ */
+async function reportModelLineup(
+  config: import("./types.js").ClaudishConfig,
+  lineup: import("./launcher/model-lineup.js").ModelLineup
+): Promise<void> {
+  const { lineupReport, modelPickerSetting, routedUserRows, sessionWindow } = await import(
+    "./launcher/model-lineup.js"
+  );
+  const {
+    computeMainThreadContextWindow,
+    isProxyAuthMode,
+    modelPickerSources,
+    scrubChildModelVars,
+    startsOnClaudeSubscription,
+  } = await import("./claude-runner.js");
+  const { nativeRouteFor } = await import("./providers/native-route.js");
+  const { redactSecrets } = await import("./redact.js");
+  const { logStderr } = await import("./logger.js");
+
+  const computed = await computeMainThreadContextWindow(config);
+  config.mainThreadWindow = computed;
+  const picker = modelPickerSetting(lineup.rows, modelPickerSources(config, process.env));
+  // A preview on a copy: the runner scrubs the child's own environment.
+  const inherited = scrubChildModelVars(config, { ...process.env });
+  const posture = startsOnClaudeSubscription(config)
+    ? "claude-start"
+    : typeof config.model === "string"
+      ? nativeRouteFor(config.model) !== null
+        ? "claude-model-start"
+        : "foreign-start"
+      : isProxyAuthMode(config)
+        ? "tiers"
+        : "claude-model-start";
+  const lines = lineupReport(lineup, {
+    sizedFor: sessionWindow(process.env, computed),
+    settingsNotices: picker.notices,
+    posture,
+    inheritedModelVars: inherited.survived,
+  });
+  if (inherited.removed.length > 0) {
+    lines.push(
+      `[claudish] /model: removed ${inherited.removed.join(", ")}, set by a parent claudish session, from this session`
+    );
+  }
+  for (const line of lines) logStderr(redactSecrets(line.replace(/^\[claudish\] /, "")));
+  const userRows = routedUserRows(picker.setting.options, lineup.rows);
+  config.modelLineup = {
+    rows: lineup.rows,
+    picker: picker.setting,
+    ...(userRows.length > 0 ? { userRows } : {}),
+  };
+}
+
+/**
  * Run CLI mode
  */
 async function runCli() {
@@ -657,8 +788,10 @@ async function runCli() {
   const {
     checkClaudeInstalled,
     runClaudeWithProxy,
+    signalShutdownExitCode,
     isAdvisorNativeSession,
     resolveAdvisorToolEnv,
+    wantsAnthropicApiBilling,
   } = await import("./claude-runner.js");
   const { parseArgs, getVersion } = await import("./cli.js");
   const { DEFAULT_PORT_RANGE } = await import("./config.js");
@@ -666,6 +799,7 @@ async function runCli() {
   const {
     resolveModelProvider,
     validateApiKeysForModels,
+    awaitsCatalogBody,
     getMissingKeyResolutions,
     getMissingKeysError,
   } = await import("./providers/provider-resolver.js");
@@ -677,7 +811,9 @@ async function runCli() {
   const { createProxyServer } = await import("./proxy-server.js");
   const { checkForUpdatesInteractive } = await import("./update-prompt.js");
   const { printLogo } = await import("./branding.js");
-  const { warmCatalogIfNeeded } = await import("./launcher/catalog-warm.js");
+  const { settleLaunchCatalogVerdict, warmCatalogIfNeeded } = await import(
+    "./launcher/catalog-warm.js"
+  );
   endImports();
 
   /**
@@ -690,6 +826,15 @@ async function runCli() {
     }
     return Buffer.concat(chunks).toString("utf-8");
   }
+
+  // The Claude API launch's hold on its key: every sink redacts the key while it
+  // is held. Released once the session is over (after the proxy shut down and the
+  // end-of-session card printed), and on every way out of this function before.
+  let launchLease: import("./launcher/claude-launch.js").LaunchLease | undefined;
+  const releaseLaunchLease = (): void => {
+    launchLease?.release();
+    launchLease = undefined;
+  };
 
   try {
     // Terminal light/dark detection BEFORE any colored output — parseArgs
@@ -749,6 +894,19 @@ async function runCli() {
       const { ensureEndpointsRegistered } = await import("./providers/endpoint-registration.js");
       ensureEndpointsRegistered();
     });
+
+    // A launch with listing entries (`--model devin@`) resolves the providers it
+    // lists in /model now that custom endpoints are registered, and refuses the
+    // forms whose rows could never be routed, before the picker, key validation,
+    // the catalog warm or any fetch.
+    if (cliConfig._modelFlags?.hasLineup) {
+      const { decideModelListings } = await import("./launcher/claude-launch.js");
+      const decision = decideModelListings(cliConfig, cliConfig._modelFlags);
+      if (!decision.ok) {
+        console.error(`[claudish] Error: ${decision.message}`);
+        process.exit(1);
+      }
+    }
 
     // Team mode: run models in parallel (skip normal Claude Code path)
     if (cliConfig.team && cliConfig.team.length > 0) {
@@ -907,6 +1065,10 @@ async function runCli() {
     // Initialize logger: always-on structural logging + optional debug logging
     initLogger(cliConfig.debug, cliConfig.logLevel, cliConfig.noLogs);
     for (const note of paneChildBootNotes()) log(note);
+    if (cliConfig.modelPinned && !modelPinnedHonoured(cliConfig.modelPinned)) {
+      log("[model-pin] --model-pinned ignored: honoured only in a pane child claudish started");
+      cliConfig.modelPinned = undefined;
+    }
 
     // Initialize telemetry (reads consent, generates session_id)
     // Must come after parseArgs() so cliConfig.interactive is known
@@ -982,15 +1144,24 @@ async function runCli() {
       interactive: cliConfig.interactive,
       monitor: cliConfig.monitor,
       advisorNativeSession,
+      hasModelListings: (cliConfig.modelListings?.length ?? 0) > 0,
       model: cliConfig.model,
       hasProfileTiers,
     });
 
     if (shouldOpenPicker(pickerGate(), pickerCanDraw)) {
+      const sizeIsGiven =
+        cliConfig.contextWindow !== undefined || process.env.CLAUDISH_CONTEXT_WINDOW !== undefined;
+      const onContextWindow = sizeIsGiven
+        ? undefined
+        : (size: number) => {
+            cliConfig.contextWindow = size;
+          };
       // Human wait (the interactive picker) + per-provider credential probes.
       cliConfig.model = (await traceSpan(
         "startup:model-select",
-        () => selectModel({ freeOnly: cliConfig.freeOnly }).catch(handlePromptExit),
+        () =>
+          selectModel({ freeOnly: cliConfig.freeOnly, onContextWindow }).catch(handlePromptExit),
         { mayIncludeUserPrompt: true }
       )) as string;
       console.log(""); // Empty line after selection
@@ -1009,6 +1180,24 @@ async function runCli() {
       console.error("Try: claudish --models");
       process.exit(1);
     }
+
+    // A Claude launch is decided before anything below reads `monitor`: one
+    // `claude@<id>` main model is a monitor session on Claude Code's own login
+    // (`claudeLaunch`), and a `claude@` spec the subscription cannot serve
+    // refuses the launch here, before any key is validated.
+    {
+      const { decideClaudeLaunch } = await import("./launcher/claude-launch.js");
+      const decision = decideClaudeLaunch(cliConfig);
+      if (!decision.ok) {
+        console.error(`[claudish] Error: ${decision.message}`);
+        process.exit(1);
+      }
+    }
+
+    // No catalog file and a bare name to route: learn whether the backend can be
+    // reached before the first routing decision below, which needs the answer.
+    const endCatalogVerdict = beginSpan("startup:catalog-verdict");
+    endCatalogVerdict({ outcome: await settleLaunchCatalogVerdict(cliConfig) });
 
     // === API Key Validation ===
     // This happens AFTER model selection so we know exactly which provider(s) are being used
@@ -1038,11 +1227,21 @@ async function runCli() {
       //   - a missing key an op:// source supplies → resolved + written to env
       // parseArgs has already exited terminal flags, so --version etc. never
       // reach here at all (laziness preserved without an ordering chokepoint).
-      const resolutions = await traceSpan(
+      let resolutions = await traceSpan(
         "startup:validate-api-keys",
         () => validateApiKeysForModels(modelsToValidate),
         { models: modelsToValidate.filter((m) => typeof m === "string").length }
       );
+      // Refused only because the catalog is still on its way: the backend answered,
+      // so wait for this refresh and decide again. A launch that is not refused
+      // never waits here.
+      if (getMissingKeyResolutions(resolutions).some(awaitsCatalogBody)) {
+        const { settleCatalogRefresh } = await import("./providers/catalog-client.js");
+        await traceSpan("startup:catalog-settle", () => settleCatalogRefresh());
+        resolutions = await traceSpan("startup:validate-api-keys-after-refresh", () =>
+          validateApiKeysForModels(modelsToValidate)
+        );
+      }
       const missingKeys = getMissingKeyResolutions(resolutions);
 
       if (missingKeys.length > 0) {
@@ -1079,7 +1278,13 @@ async function runCli() {
     // Clean up stdin after interactive prompts (readline, @inquirer/prompts).
     // These leave lingering data/keypress listeners and raw mode state that interfere
     // with Claude Code's TTY handling when spawned with stdio: "inherit". (#85, #88, #99)
-    if (cliConfig.interactive && !cliConfig.monitor && process.stdin.isTTY) {
+    // A Claude launch is a monitor session the picker may have drawn for, so it
+    // cleans up too; a plain `--monitor` never drew one.
+    if (
+      cliConfig.interactive &&
+      (!cliConfig.monitor || cliConfig.claudeLaunch !== undefined) &&
+      process.stdin.isTTY
+    ) {
       if (typeof process.stdin.setRawMode === "function") {
         process.stdin.setRawMode(false);
       }
@@ -1106,34 +1311,27 @@ async function runCli() {
       }
     }
 
-    // Launcher catalog warm step. Runs BEFORE port resolution / proxy startup
-    // so we can exit cleanly without a half-spawned server when the catalog
-    // is missing AND the network is unreachable. See architecture.md §2.4.
+    // Launcher catalog warm step. It fetches only under `--models-refresh`; every
+    // other launch goes on at once, and the proxy refreshes the cloud models
+    // catalog in the background. Every outcome proceeds:
+    //   "ok"      — nothing to report, or the requested refresh succeeded
+    //   "warned"  — the requested refresh failed; one warning line on stderr
+    //   "skipped" — local model, explicit provider@model, native-only launch,
+    //               --models-skip-update
     //
-    // Returns one of:
-    //   "ok"        — catalog ready (fresh or freshly refreshed)
-    //   "warned"    — proceed with stale cache, warning already on stderr
-    //   "skipped"   — local model or --models-skip-update
-    //   "hard_fail" — missing cache + network failure → exit 1
-    //
-    // AHEAD OF THE --advisor CHECK, deliberately. That check plans every panel
-    // member through `explainRoute` (`planAdvisorModel`), which reads its route
-    // candidates from the catalog. With a cold catalog a bare member has no
-    // candidates and is refused (`catalog-unreadable`), and an explicit one is
-    // taken as written; warming first is what lets startup plan, and refuse,
-    // from real data.
+    // AHEAD OF THE --advisor CHECK, deliberately: a forced refresh lands before
+    // `planAdvisorModel` reads route candidates for bare panel members.
     const warmOutcome = await traceSpan("startup:catalog-warm", () =>
       warmCatalogIfNeeded(cliConfig)
     );
-    if (warmOutcome === "hard_fail") {
-      process.exit(1);
-    }
 
     // === Muse Code login, before Claude Code starts ===
     // In every launch role: the served context window is read before spawn and
     // needs a signed key; an interactive launch puts any Keychain dialog here,
-    // in front of the user. Needs the warm catalog to see bare names that
-    // gather `meta-muse-code` (`providers/meta-muse/muse-launch.ts`).
+    // in front of the user. An explicit `muse@` spec is seen from argv alone; a
+    // bare name is seen only when the cached catalog gathers `meta-muse-code`
+    // for it (`providers/meta-muse/muse-launch.ts`). On a cold cache a bare name
+    // is not seen here, and its login happens on the first request instead.
     if (!cliConfig.monitor) {
       const { prepareMuseLoginForLaunch } = await import("./providers/meta-muse/muse-launch.js");
       const museModels =
@@ -1170,16 +1368,65 @@ async function runCli() {
     // Startup PLANS every member and BUILDS every routed member's chain here,
     // before the port exists; the proxy's panel gateway runs on exactly that
     // runtime (no lazy path), and owns its handlers from then on.
+    //
+    // Who signs this launch's native requests is decided once, here, and the
+    // same object reaches advisor planning and the proxy: a Claude subscription
+    // launch (`claude@<id>`, or a bare Claude main model) is never signed with an
+    // API key, and a settings layer that would hand the child one refuses the
+    // launch here, before spawn. A Claude API launch (`anthropic@<id>`) resolves
+    // its key here, and the proxy signs every request with it.
+    const { advisorKeyLookupAllowed, claudeRowsAsPicked, nativePoolScopeFor, prepareClaudeLaunch } =
+      await import("./launcher/claude-launch.js");
+    const preparedLaunch = await traceSpan("startup:claude-launch", () =>
+      prepareClaudeLaunch(cliConfig)
+    );
+    if (!preparedLaunch.ok) {
+      process.stderr.write(`[claudish] Error: ${preparedLaunch.message}\n`);
+      process.exit(1);
+    }
+    launchLease = preparedLaunch.lease;
+    if (!cliConfig.quiet) {
+      for (const line of preparedLaunch.banner) process.stderr.write(`${line}\n`);
+    }
+    const launchSigning = preparedLaunch.signing;
+
+    // === /model lineup: the listed providers' models ===
+    // Started now and awaited right before the proxy starts, so its fetches
+    // overlap the advisor check, the stdin read, the port search and the resume
+    // picker. It resolves by its own deadline and never rejects: a provider that
+    // fails is reported, and the launch goes on without its rows. Print mode
+    // has no /model, so nothing is fetched there.
+    const lineupListings = cliConfig.modelListings ?? [];
+    let lineupPromise: Promise<import("./launcher/model-lineup.js").ModelLineup> | null = null;
+    if (lineupListings.length > 0 && cliConfig.interactive) {
+      lineupPromise = import("./launcher/model-lineup.js")
+        .then((m) => traceSpan("startup:model-lineup", () => m.buildModelLineup(lineupListings)))
+        .catch((err: unknown) => ({
+          rows: [],
+          outcomes: lineupListings.map((l) => ({
+            kind: "not-listed" as const,
+            provider: l.provider,
+            reason: err instanceof Error ? err.message : String(err),
+          })),
+        }));
+    } else if (lineupListings.length > 0) {
+      log("[model-lineup] print mode: listing entries accepted, no /model list is fetched");
+    }
+
     let advisorRuntime: import("./handlers/advisor-panel-gateway.js").AdvisorRuntime | undefined;
     if (cliConfig.advisor) {
       const { evaluateAdvisorStartup } = await import("./advisor-startup.js");
       const decision = await traceSpan("startup:advisor-check", () =>
-        evaluateAdvisorStartup(cliConfig, resolveAdvisorToolEnv(cliConfig))
+        evaluateAdvisorStartup(cliConfig, resolveAdvisorToolEnv(cliConfig), process.env, {
+          ...(launchSigning ? { launchSigning } : {}),
+          advisorKeyLookup: advisorKeyLookupAllowed(cliConfig),
+        })
       );
       if (decision?.kind === "refuse") {
         process.stderr.write(
           `[claudish] Error: --advisor cannot work in this launch: ${decision.reason}\n`
         );
+        releaseLaunchLease();
         process.exit(1);
       }
       if (decision?.kind === "proceed") {
@@ -1187,14 +1434,16 @@ async function runCli() {
         // createProxyServer reads advisorCollector, so no doomed call is made.
         cliConfig.advisorCollector = decision.effectiveCollector;
         advisorRuntime = decision.runtime;
-        // The warm step above ran first and hard-fails out, so the catalog is
-        // normally populated by now. It can still be COLD — `--models-skip-update`,
-        // a local main model (both "skipped"), or a cache claudish could not read.
-        // A BARE member is then refused above (routing answers `catalog-unreadable`),
-        // so only an explicit `provider@model` member can have passed without the
-        // catalog: its provider was taken as written. Say which ones.
-        const { getCatalogEntries } = await import("./providers/catalog-client.js");
-        if (getCatalogEntries() === null) {
+        // The warm step above never waits unless `--models-refresh` was given, so
+        // the catalog is whatever the disk holds. It can be COLD — no cache yet,
+        // `--models-skip-update`, a local or explicit main model, or a cache
+        // claudish could not read.
+        // A BARE member is then planned from the bundled recommended list, and its
+        // notice line says so, or refused above (`catalog-unreadable`). An explicit
+        // `provider@model` member passed with no catalog read at all: its provider
+        // was taken as written. Say which ones.
+        const { readDiskCatalog } = await import("./providers/all-models-cache.js");
+        if (readDiskCatalog() === null) {
           const unverified = [...decision.runtime.plans.values()]
             .filter((p) => p.kind === "routed" && p.invocationMode === "explicit-model")
             .map((p) => p.spec);
@@ -1283,6 +1532,7 @@ async function runCli() {
         } else if (!outcome.sessionId) {
           // Cancelled. Exit 0 — declining to pick is not an error, and forwarding the
           // flag here would reopen a picker the user just dismissed.
+          releaseLaunchLease();
           process.exit(0);
         } else {
           cliConfig.claudeArgs.push("--resume", outcome.sessionId);
@@ -1291,15 +1541,52 @@ async function runCli() {
       }
     }
 
+    if (cliConfig.contextWindow !== undefined) {
+      process.env.CLAUDISH_CONTEXT_WINDOW = String(cliConfig.contextWindow);
+    }
+
+    // The lineup's report goes to stderr before Claude Code takes the screen,
+    // in quiet mode too: a provider whose rows are missing must say why.
+    if (lineupPromise) {
+      const lineup = await lineupPromise;
+      await reportModelLineup(cliConfig, lineup);
+    }
+
+    const nativeAccountPool = nativePoolScopeFor(cliConfig, process.env);
     const proxy = await traceSpan("startup:proxy-start", () =>
       createProxyServer(
         port,
         cliConfig.monitor ? undefined : cliConfig.openrouterApiKey!,
         cliConfig.monitor ? undefined : explicitModel,
         cliConfig.monitor,
-        cliConfig.anthropicApiKey,
+        // A Claude subscription launch gets no key at all: nothing it forwards
+        // may be signed with one. A Claude API launch's key lives only in its
+        // signing.
+        launchSigning ? undefined : cliConfig.anthropicApiKey,
         modelMap,
         {
+          ...(launchSigning ? { nativeSigning: launchSigning } : {}),
+          ...(nativeAccountPool ? { nativeAccountPool } : {}),
+          ...(cliConfig.claudeLaunch === "api" && cliConfig.claudeLaunchModel
+            ? { claudeApiMainModel: cliConfig.claudeLaunchModel }
+            : {}),
+          // The listed specs and the user's own claudish-spec rows, as data: a
+          // /model pick of one is routed as sent.
+          ...(cliConfig.modelLineup
+            ? {
+                modelLineup: [
+                  ...cliConfig.modelLineup.rows,
+                  ...(cliConfig.modelLineup.userRows ?? []),
+                ].map((row) => ({
+                  model: row.model,
+                  label: row.label,
+                })),
+              }
+            : {}),
+          // A Claude row picked in /model runs as picked on a Claude-model start.
+          ...(claudeRowsAsPicked(cliConfig) ? { claudeRowsAsPicked: true } : {}),
+          apiBillingOptIn: wantsAnthropicApiBilling(cliConfig),
+          advisorKeyLookup: advisorKeyLookupAllowed(cliConfig),
           summarizeTools: cliConfig.summarizeTools,
           quiet: cliConfig.quiet,
           isInteractive: cliConfig.interactive,
@@ -1309,6 +1596,7 @@ async function runCli() {
           // Present only when `--model` was a pinned chain; `explicitModel` above
           // is its first element, so the proxy can match the two.
           modelChain: cliConfig.monitor ? undefined : cliConfig.modelChain,
+          modelChainPinned: cliConfig.monitor ? undefined : cliConfig.modelPinned,
           classifier: resolveClassifierConfig(cliConfig, process.env),
           effortOverride: cliConfig.effortOverride,
           modelParams: cliConfig.modelParams,
@@ -1320,6 +1608,43 @@ async function runCli() {
         }
       )
     );
+
+    // The user's Claude Code `model` setting: a pending restore an earlier session
+    // left (a crash, a deadline exit) is swept by every interactive launch, and a
+    // launch with a /model lineup records the setting so its exit can put it back.
+    // Before the diag output takes stderr, so the sweep's lines reach the user.
+    // A machine with no pending restore only stats a missing file.
+    let modelSettingWatch: import("./launcher/model-setting-restore.js").ModelSettingWatch | null =
+      null;
+    if (cliConfig.interactive) {
+      const { modelSettingLedgerPath } = await import("./launcher/model-setting-ledger-path.js");
+      const { statSync } = await import("node:fs");
+      // `throwIfNoEntry` covers only a missing file; EACCES or ENOTDIR still
+      // throws, and here, before the try/finally that shuts the proxy down, a
+      // throw would fail the launch. Any error reads as "nothing pending".
+      let ledgerPending = false;
+      try {
+        ledgerPending =
+          statSync(modelSettingLedgerPath(process.env), { throwIfNoEntry: false }) !== undefined;
+      } catch {
+        ledgerPending = false;
+      }
+      if (ledgerPending || cliConfig.modelLineup) {
+        const restore = await import("./launcher/model-setting-restore.js");
+        if (ledgerPending) await restore.sweepModelSettingLedger();
+        if (cliConfig.modelLineup) {
+          modelSettingWatch = await restore.beginModelSettingWatch(
+            cliConfig.modelLineup.rows.map((row) => row.model)
+          );
+          // The promise only for a registered watch; an inert one reported its cause.
+          if (modelSettingWatch.registered && cliConfig.modelLineup.rows.length > 0) {
+            const { MODEL_RESTORE_PROMISE } = await import("./launcher/model-lineup.js");
+            const { logStderr } = await import("./logger.js");
+            logStderr(MODEL_RESTORE_PROMISE);
+          }
+        }
+      }
+    }
 
     // Route diagnostic output to log file
     const diag = createDiagOutput({
@@ -1336,12 +1661,31 @@ async function runCli() {
 
     // Run Claude Code with proxy
     let exitCode = 0;
+    // The launcher's early exit, a signal shutdown's deadline and the `finally`
+    // below can all reach this; the diag file is closed once.
+    let diagCleaned = false;
+    const cleanupDiag = () => {
+      if (diagCleaned) return;
+      diagCleaned = true;
+      diag.cleanup();
+    };
     try {
-      exitCode = await runClaudeWithProxy(cliConfig, proxy.url, () => diag.cleanup());
+      exitCode = await runClaudeWithProxy(
+        cliConfig,
+        proxy.url,
+        cleanupDiag,
+        modelSettingWatch
+          ? {
+              beforeSpawn: modelSettingWatch.recordSettingsArg,
+              onChildSpawned: modelSettingWatch.recordChild,
+              onDeadline: modelSettingWatch.endSync,
+            }
+          : {}
+      );
     } finally {
       // Clear diagOutput BEFORE cleanup to prevent write-after-end
       setDiagOutput(null);
-      diag.cleanup();
+      cleanupDiag();
       // Always cleanup proxy. Route claudish's own chatter to stderr in
       // single-shot mode — stdout there carries Claude Code's machine-readable
       // output (e.g. --output-format stream-json) that consumers parse line-by-line.
@@ -1350,6 +1694,9 @@ async function runCli() {
         write("\n[claudish] Shutting down proxy server...");
       }
       await proxy.shutdown();
+      // Puts back the user's Claude Code model setting when this was the last
+      // session holding it; awaited, so it lands before process.exit.
+      await modelSettingWatch?.end();
     }
 
     if (!cliConfig.quiet) {
@@ -1414,6 +1761,14 @@ async function runCli() {
       }
     }
 
+    // The session is over: nothing signs with the Claude API launch's key any
+    // more, and the card that could quote it has printed.
+    releaseLaunchLease();
+
+    // A signal that arrived during the teardown above stopped this run too, and
+    // outranks the code Claude Code had already returned.
+    exitCode = signalShutdownExitCode() ?? exitCode;
+
     // Suggest reviewing the log when the session actually FAILED.
     //
     // 130 and 143 are `128 + SIGINT` and `128 + SIGTERM`: the user pressed
@@ -1423,7 +1778,7 @@ async function runCli() {
     // apart once its exit handler bound `signal` — before that every Ctrl-C
     // arrived here as a bare 1, indistinguishable from a crash.
     const sessionLogPath = getAlwaysOnLogPath();
-    const quitBySignal = exitCode === 130 || exitCode === 143;
+    const quitBySignal = exitCode === 130 || exitCode === 143 || signalShutdownExitCode() !== null;
     if (exitCode !== 0 && !quitBySignal && sessionLogPath && !cliConfig.quiet) {
       console.error(`\n[claudish] Session ended with errors (exit code ${exitCode}).`);
       // A run that never reached the proxy failed inside Claude Code, before any
@@ -1444,6 +1799,7 @@ async function runCli() {
   } catch (error) {
     console.error("[claudish] Fatal error:", error);
     console.error("[claudish] Stack:", error instanceof Error ? error.stack : "no stack");
-    process.exit(1);
+    releaseLaunchLease();
+    process.exit(signalShutdownExitCode() ?? 1);
   }
 }

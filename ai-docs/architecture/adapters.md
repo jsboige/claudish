@@ -42,6 +42,21 @@ The one derivation is `conversationKey()` (`providers/transport/conversation-key
 `claudish_` + sha256 of Claude Code's `session_id` from `metadata.user_id`, 32 hex.
 Codex sends it as `prompt_cache_key`; OpenCode Zen sends it as `x-opencode-session`.
 
+The ChatGPT Codex backend routes cache affinity on the `session-id` request header,
+not on the body's `prompt_cache_key` (Codex CLI source: `codex-rs/core/src/client.rs`,
+`responses_session_id`: "ChatGPT derives cache affinity from the Responses session-id
+header"). On the OAuth path only (`auth.arm === "oauth"`, the discriminator billing
+uses) claudish therefore also sends the conversation key as the `session-id` and
+`thread-id` headers, derived per call in `getHeaders`. That header value equals the
+body's `prompt_cache_key` unless the payload set that key explicitly, which
+`transformPayload` keeps. The metered api-key path to api.openai.com sends its
+artifact's headers unchanged, with neither header. A request with no Claude Code
+session id falls back to the per-process key, so under `serve` all such conversations
+share one `session-id` and one cache affinity, as they already shared the body key.
+Measured before this: the `cx@` ledger read 27.6% of input from cache (3873 responses,
+2026-11-28 to 12-01), while Codex CLI on the same accounts read 96.9% (472 turns). Codex CLI also echoes the server's `x-codex-turn-state` within a turn for
+sticky routing; claudish does not send it.
+
 OpenCode Zen Go began answering every request without that header with
 `400 {"type":"MissingSessionID"}` (measured 2026-09-12; claudish's routing chain
 then stepped silently to the next provider). `OpenCodeZenTransport` adds it on
@@ -84,15 +99,438 @@ ComposedHandler = FormatConverter (explicit adapter) + ModelTranslator (auto-sel
 transport.overrideStreamFormat() ?? modelAdapter.getStreamFormat() ?? providerAdapter.getStreamFormat()
 ```
 
-**Adding a new provider**: Add one entry to `PROVIDER_PROFILES` table in `providers/provider-profiles.ts`.
+**Adding a new provider**: Add one entry to `BUILTIN_PROVIDERS` in `providers/provider-definitions.ts`. Its required `createHandler` field names the builder in `providers/provider-profiles.ts` (`lazyHandler(…)`) or says why none is built (`noHandler(reason, note)`); there is no second table to keep in step.
 **Adding a new model**: Create a ModelTranslator adapter, register in `adapters/adapter-manager.ts`.
 **Verifying wiring**: `claudish --probe <model>` shows the full adapter composition.
+
+## Claude Code's identity never reaches a foreign model (`format/identity-filter.ts`)
+
+Claude Code opens its system prompt with "You are Claude Code, Anthropic's official CLI for
+Claude.", lists the Claude model family, names its own model and knowledge cutoff, and calls
+itself "Claude Code" in reminders and tool descriptions. A foreign model reads all of it as a
+statement about itself.
+
+**Measured (2026-11-14).** A 15-hour `gemini-4-carbon` session over `ag@` sent that opening
+line on every request. The old filter ran only in the Gemini, Codex and OpenAI-shaped
+adapters, only on the system prompt, and missed the model-family and `/fast` lines. The
+Anthropic-shaped adapters (Kimi, MiniMax, GLM, Z.AI, vertex-anthropic) ignore their filter
+argument, so they sent the line unchanged. The filter also prepended "You are NOT Claude",
+which itself puts Claude into the context. The Antigravity account behind that session was
+disabled with `403 TOS_VIOLATION` partway through it. No log proves the identity text caused it.
+
+**What runs now.** `ComposedHandler` step 2a, once per attempt, after hook stage A (the hooks
+parse the ORIGINAL system text: plan path, skill list) and before `convertMessages`:
+
+- `keepsClaudeIdentity` decides. A catalog vendor decides first: `anthropic` keeps the
+  identity, any other vendor is scrubbed. With no catalog vendor, a native route or a Claude
+  model id keeps it (`claude-*`, also the dotted cloud spellings `anthropic.claude-…` and
+  `us.anthropic.claude-…`). The vendor outranks `native` because the handler's `native` flag
+  is a NAME rule: a foreign model that only carries a `claude-…` name passes it.
+- `scrubHarnessIdentity` rewrites ONLY text Claude Code injects: the system prompt; inline
+  `role: "system"` messages (the skill list, agent list and MCP instructions, plus the tool
+  definitions their `tool_addition` blocks carry); `<system-reminder>` and
+  `<local-command-caveat>` spans in user messages; Claude Code's fixed wrapper sentences ("This
+  is how Claude Code surfaces…", "Another Claude session sent a message:", "This came from
+  another Claude session…"); tool descriptions and the `description` strings inside input
+  schemas. Never user-typed text, assistant turns, tool results, tool names, schema keys or
+  `enum` / `const` / `default` / `examples` values. A tool result can be file contents; a
+  renamed one makes the next `Edit` quote text the file lacks.
+- A wrapper sentence counts only as a WHOLE LINE in Claude Code's own wording, outside a fenced
+  block. The same words inside a line the user typed ('replace the literal "Another Claude
+  session sent a message:"'), or inside source the user pasted in a fence, are the user's text.
+  The first cut matched them anywhere and rewrote the user's replacement target.
+- An identity sentence ends at a full stop followed by whitespace, the end of the text, or a
+  tag. Without the tag case, a sentence directly before `</system-reminder>` survived.
+- Inside a schema, the value of `properties`, `patternProperties`, `$defs` and `definitions`
+  maps a NAME to a schema. A parameter named `default` or `enum` is a name there, so its
+  schema is scrubbed; only the keyword `default` / `enum` is data.
+- Three kinds of text are told apart. A statement of who the reader is (identity sentences,
+  three environment lines, `<claude_background_info>`) is REMOVED. Text that addresses the
+  reader as "Claude" ("Claude uses it when…") becomes "the assistant", and the harness name
+  "Claude Code" becomes "Agent CLI". A NAME of a real product, model, tool or file stays
+  ("Claude Docs", "Claude API", "Anthropic SDK", `mcp__Claude_Browser__*`, `claude-opus-5-5`,
+  `CLAUDE.md`, the `Claude-Session:` commit trailer): the model must still be able to use it.
+- NO NAME IS RENAMED INSIDE CODE OR A LITERAL: a fenced block, an inline code span, or a
+  double-quoted string on one line, read with its escapes (`literalRanges`). A fence is a real
+  Markdown fence (`FENCE`): an opening LINE of three or more backticks or tildes, also inside a
+  list item or a blockquote, closed by a line of at least as many of the SAME character, or
+  open to the end of the text when no such line follows. The length match lets a
+  four-backtick block hold a three-backtick example; the line start keeps `~~~` in a prose
+  line from opening a block. A `<system-reminder>` tag or a wrapper line inside a fence or an
+  inline code span of a user message is pasted source, not an injected span, and is not
+  scrubbed at all (`codeRanges`).
+- An injected span runs from an opening tag to the first closing tag that is OUTSIDE code
+  (`scrubTagged`). A real reminder can carry a `CLAUDE.md` with a fenced example of a
+  reminder; a matcher that stopped at the example's closing tag scrubbed half of the real
+  reminder and renamed the example.
+- Where an injected span ENDS is decided by counting tags (`closingTagAt`), not by fences.
+  Opening and closing tags inside the span are paired, so a reminder nested in a reminder, or
+  a fenced example of one, does not end the outer span early. Only inline code is skipped (a
+  line that mentions one tag has no partner). Fences are not consulted for the end: a fence
+  that opens inside a reminder and never closes (a memory file cut off in the middle of a
+  block) would hide the real closing tag and the whole reminder would go out unscrubbed. An
+  OPENING tag, in contrast, counts as pasted source inside any code, also after a fence that
+  never closes. Limit: a fenced example that holds an opening tag and no closing tag (or the
+  reverse) is not balanced, and the span then ends at the wrong tag.
+- Inline code is a run of backticks closed by a run of the same length ON ONE LINE. Markdown
+  lets inline code cross a line break; this does not, by decision: a stray backtick in prose
+  would pair with one lines later and a real reminder between them would escape the scrub. A
+  name inside inline code that spans lines is therefore renamed. Known limit.
+- Cost, measured on synthetic 2 MB requests: 14 to 33 ms, also for one single 2 MB block
+  holding 1500 reminders. A text with no "Claude" and no tag is skipped.
+- EVERY PATTERN MUST BE LINEAR ON HOSTILE INPUT. Six patterns were not, and no review found
+  one until a round asked for slow input; the last four came out of one audit that fed each
+  pattern its own prefix, repeated, with nothing that lets the match finish. All six were the
+  same mistake: after a prefix matches, the pattern scans to the end of the line or the text
+  for something that never comes, and does so again for every prefix.
+
+  | Pattern | Hostile input, under 200 KB | Before | Now |
+  |---|---|---|---|
+  | `[ \t]*\(claude…` | 100,000 spaces | 2 s | one optional space |
+  | inline code as a regex | 25,000 backticks, no closing run | 2 to 3 s | `inlineCodeRanges`, a scanner |
+  | closed-fence pattern | 30,000 fences that never close | 490 ms | removed; tags are counted |
+  | double-quoted string as a regex | 60,000 `\"`, no closing quote | 1.1 s | `stringRanges`, a scanner |
+  | `<claude_background_info>[\s\S]*?` | 8,000 opening tags, no close | 500 ms | `removeBackgroundInfo`, a plain search |
+  | sentence scan `[^\n]*?\.` | "Assistant knowledge cutoff is" x 7,000, no full stop | 440 ms | bounded, `{0,300}` |
+
+  After the audit, 26 hostile shapes under 200 KB take 0.3 to 69 ms, and the slowest (a line
+  of `> ` markers) grows in a straight line with size. Rules for the next edit: no pattern
+  starts with an unbounded run; a lazy scan after a literal prefix carries a length bound; a
+  paired delimiter is found by a scanner or a plain search, never by a regex with a
+  backreference. `identity-filter.test.ts` holds time bounds on these inputs.
+- Measured on the captured request (3.4 MB, 24 tools): mentions of Claude, Anthropic or a Claude
+  model name went from 15 to 0 in the system prompt, 150 to 19 in tool descriptions, 52 to 9 in
+  input schemas, 87 to 48 in inline system messages. Every survivor is a product, tool name or
+  URL. The scrub took 10.5 ms.
+- The system prompt opens with a header from `identityHeadFor` (`antigravity` gets the identity
+  block Google's own client sends, below; every other provider a neutral line) — but ONLY when an
+  identity opener was actually there to replace. A hook that set a short system note, or an empty
+  prompt, gets no synthesized header: there is no "you are Claude" to counter. `IDENTITY_OPENER`
+  is the anchor. This matters because the raw `providerRequest` hook snapshots `claudeRequest`
+  after step 2a, so a header added from nothing would surface in every hook that reads `system`.
+- `scrubHarnessIdentity` keeps the SHAPE of `system` (an array stays an array, with its
+  `cache_control` blocks; a block scrubbed to empty is dropped; the header is its own block).
+  In `ComposedHandler` that is not reachable today: `transformOpenAIToClaude` (step 1) already
+  joins a `system` array into one string, so `cache_control` breakpoints on the system prompt
+  are gone before step 2a on every route. That flattening is older than the scrub and is a
+  separate question; the scrub must not be the second place that loses them.
+- ONE OWNER. Step 2a decides, and no adapter filters identity. `convertMessages` is called with
+  no filter, and `GeminiAPIFormat` and `CodexAPIFormat` no longer call `filterIdentity` in
+  `buildPayload`. An adapter cannot know the route: both ran unconditionally, so a real Claude
+  model on `ag@` (Antigravity serves them) or on a Responses endpoint lost its identity after
+  step 2a had decided to keep it. Do not put a filter back into an adapter. `filterIdentity`
+  stays for `subscription-devin-probe.ts`; it adds a header only when the text holds an
+  identity opener.
+
+**Antigravity's own header.** Copied from the `agy` 1.5.9 binary, the default non-autonomous
+branch of its `antigravity_identity` template. Google links that template with
+`LINT.IfChange(antigravity_identity)` … `LINT.ThenChange(…/prediction_service/config/abuse.pi:antigravity_identity)`,
+so its abuse configuration is maintained together with this exact text. The template's third
+line ("User requests are enclosed within <USER_REQUEST> tags") is not sent, because claudish
+does not wrap user turns in those tags.
+
+## Tool names are renamed to the provider's own on `antigravity` (`format/tool-name-alias.ts`)
+
+A sibling of the identity scrub, same goal of not looking foreign, but reversible and much
+narrower. `ComposedHandler` step 2b, right after the identity scrub.
+
+- `aliasToolsForProvider(req, provider)` renames the Claude Code built-ins that have a true agy
+  equivalent — `Bash`→`run_command`, `Read`→`read_file`, `Write`→`write_file`,
+  `Edit`→`edit_file`, `AskUserQuestion`→`ask_question`, `WebSearch`→`search_web`,
+  `SendMessage`→`send_message` — in the
+  tool definitions, in a forced `tool_choice`, and in assistant-history `tool_use` blocks. The
+  table is `antigravity`-only; every other provider gets the request back unchanged. The names
+  are the `functionDeclarations` the `agy` CLI 1.5.9 sends, recorded through a proxy on
+  2026-11-15 (17 tools; the list is in `providers/antigravity.md`). `Grep`→`grep_search`,
+  `Glob`→`find_by_name` and `LS`→`list_dir` stay for a Claude Code that declares those tools:
+  the names are in the binary but not in the CLI's recorded tool set.
+- The alias is built PER REQUEST and returns `forward` and `restore` for the pairs that request
+  applied. A pair is skipped when the request already declares a tool under the native name (a
+  custom or MCP `run_command`): the rename would declare one name twice, and a table-wide
+  restore would turn that tool's calls into `Bash` calls. Never restore from the whole table.
+- The inbound half is mandatory: a name sent out must come back, or Claude Code gets a
+  `tool_use` for a tool it never declared and the turn dies. The handler passes this request's
+  `restore` to the `gemini-sse` parser as `mapToolName`. The parser gives the restored name to
+  the streamed block and the tool-count observer, and the WIRE name to `onToolCall`:
+  `GeminiAPIFormat.toolCallMap` names the next request's `functionResponse` from that store,
+  and the next request's `functionCall` is renamed to the wire name again on the way out. A
+  restored name in the store made the call and its result disagree (`run_command` / `Bash`).
+- The pairs a request applies follow the tools it declares, so ONE call can carry a different
+  name on a later request (a custom `run_command` appears: `Bash` is no longer renamed).
+  `GeminiAPIFormat.convertAssistantParts` therefore refreshes a stored name to the name the
+  `tool_use` block carries on the current request, and keeps the stored thought signature. A
+  store that only adds, and never refreshes, sends `functionCall: Bash` beside
+  `functionResponse: run_command`.
+- Hook stage B runs after the rename, and a hook names a tool as it saw it in stage A (`Bash`).
+  `applyToolDescriptions` therefore takes the request's `forward` and looks the tool up under
+  its wire name; the journal still records the name the hook asked for. Without it every
+  description action on a renamed tool ended `invalid: unknown_tool`. A raw `providerRequest`
+  hook sees the wire names.
+- The binary is not the reference, the wire is. The binary carries `write_to_file`, `view_file`
+  and `read_file` as strings; the CLI sends `write_file` and `read_file`. Until 14.25.1 the table
+  had `write_to_file` and left `Read` alone, both read from the binary.
+
+**Arguments and description, on seven tools.** `run_command`, `read_file`, `write_file`,
+`edit_file`, `search_web`, `ask_question` and `send_message` are the renamed tools whose
+arguments translate both ways. They carry the argument names `agy` 1.5.9 declares (recorded
+2026-11-17: `CommandLine`, `toolSummary`, `IsDaemon`, `Path`, `Content`, `Target`, `Replacement`,
+`Recipient`, `Message`, a read's range as `StartLine` and `EndLine` in place of `offset` and
+`limit`, a question's options as strings) in the schema and in the history's `tool_use` inputs.
+`restoreArguments` undoes it on a returned call, through the Gemini parser's `mapToolArguments`;
+a call that reached Claude Code with `CommandLine` would fail `Bash`'s schema. It also drops what
+Claude Code's tool does not take (`WaitMsBeforeAsync`, `ByteOffset`, `Overwrite`,
+`ArtifactMetadata`, `domain`), adds `replace_all: true` to an `edit_file` call that does not
+state it, and leaves untranslated, so that Claude Code's tool refuses it, a `write_file` that
+appends, a `write_file` without `Overwrite: true` on a file that exists, and a `read_file` at a
+byte offset.
+
+The seven also get `agy`'s description. That description is the mark the envelope builder reads:
+a declaration under an `agy` name that carries it is Claude Code's own tool, and is replaced by
+`agy`'s whole declaration (`providers/antigravity.md` § "The system prompt and the tool
+declarations"). `Agent` and `Workflow` are not renamed: `invoke_subagent` and `run_workflow` take
+arguments those tools cannot be given, and `agy`'s declarations of them are sent with nothing
+behind them. Every other tool keeps its schema and its description. Tests: `tool-name-alias.test.ts` (round trip, `tool_choice`, a
+request that already declares a native name, the call and result names through the Gemini
+adapter, stage B through `forward`), `gemini-sse-tool-alias.test.ts` (inbound restore and the
+wire name in the history store), `composed-handler-tool-alias.test.ts` (outbound end to end,
+and a tool call through the handler: it fails when the handler does not pass `restore`).
+
+**Not covered.** `subscription-devin-probe.ts` replays a captured request through
+`filterIdentity` only, so its tool descriptions and reminders are not scrubbed. An inline system message's
+`tool_addition` blocks (tool definitions added mid-session) carry no text, so step 2c below
+does not move them, and it removes the message that carried them, so a raw `providerRequest`
+hook no longer sees them (hook stage A still does).
+
+**Inline system messages (step 2c, `format/inline-system.ts`).** Claude Code sends
+`role: "system"` messages INSIDE `messages`: the skill list, the agent list and MCP server
+instructions near the start, and a background-task notification wherever the task ended. A
+captured request (2026-11-14) has one directly after a `tool_result`. The Gemini, Chat
+Completions and Responses converters convert only `user` and `assistant` messages. Measured
+on all three: neither inline text reached the wire body. On the 15-hour `gemini-4-carbon`
+session the model never saw a background-task notification (3 of 3), and the scrub of inline
+system messages had no effect on those routes.
+
+`ComposedHandler` step 2c gives each one to the model as a TEXT BLOCK IN A USER MESSAGE. Where
+it goes depends ONLY on the messages before it:
+
+- while a TOOL ROUND IS OPEN (an assistant message called tools and not every call has its
+  `tool_result` yet), the text waits and is appended to the user message that carries the
+  round's last result;
+- otherwise, after a user message, it is appended to that message;
+- otherwise it becomes a user message of its own, which the user's next turn then joins (some
+  wire formats require user and assistant turns to alternate).
+
+Text Claude Code did not wrap gets `<system-reminder>` tags. Step 2c runs after step 2a, so the
+text is already scrubbed. Two rules here were each learned from a review round, and both must
+hold:
+
+- NEVER INSIDE AN OPEN TOOL ROUND. With parallel tool calls Claude Code can send
+  `tool_result a`, a notification, `tool_result b`, or a notification before the first result.
+  Text there ends the tool round on the wire: `convertMessagesToOpenAI` then reports the
+  remaining calls as "No tool result was provided" and demotes the real results to user text
+  (measured on Chat Completions, Responses, Devin, LiteLLM, OpenRouter and the local adapter).
+- NEVER BY LOOKING AHEAD. A notification is often the last message of one request and has a
+  user message after it on the next. A rule that reads the following message moves the text
+  between those two requests, so the wire form of an already-sent message changes.
+
+Known limits of the placement, each seen only in hand-written input, not in a request
+Claude Code sends: a request that ENDS while tool calls have no result yet gets the held text
+at its end, inside the open round (Claude Code calls the model after the tools finish); a
+`tool_result` that answers no call, directly after a created user message, is put before the
+notice by the OpenAI converter; and a user message whose content is a string becomes a block
+array when a notice joins it, with the same text.
+
+Do NOT move this text into the system prompt, which the first cut did. A notification says
+something happened now; in the system prompt it loses its position. And the system prompt is
+the first part of every request, so each notification would change the text in front of the
+whole conversation and the provider's prefix cache would miss on every one. A block at the
+notification's own position changes only the tail. `AnthropicAPIFormat.buildPayload` still
+hoists into `system` for a caller without the handler; through the handler nothing is left
+for it to hoist.
+
+Tests: `inline-system.test.ts` (each placement, the unchanged prefix) and
+`composed-handler-inline-system.test.ts` (the wire body on Chat Completions, Gemini, Responses
+and an Anthropic-shaped route; the first three fail without step 2c).
+
+**Tool references (step 2d, `format/tool-reference-text.ts`).** Claude Code loads a deferred
+tool through `ToolSearch`. The tool result holds a pointer and no text:
+`[{"type":"tool_reference","tool_name":"WebFetch"}]`. The Anthropic API replaces the pointer
+with the tool's definition; no converter here carried it. The Gemini converter sent the string
+`"OK"`, the Anthropic-shaped one an empty text (it removes the item for every host), Chat
+Completions and Ollama Cloud the item's JSON. The model could not tell a loaded tool from an
+empty search.
+
+Step 2d replaces each pointer with one text item: `Loaded: <name>. It is in your tool list
+now.` The definition needs no place in the result, because Claude Code declares the tool in
+`tools` on the next request. It runs for every request, the `keepsClaudeIdentity` ones
+included: a Claude model behind a gateway or `antigravity` is on the same converters. A pointer
+with no name is removed. The step reads user messages only and returns the same array when
+nothing changes.
+
+The sentence must name the tool as the body declares it, or the model calls a name the
+provider never got. The step does not guess that name. It asks the converter:
+`declaredToolNames(names)` on `BaseAPIFormat` takes the request's tools in declaration order
+and answers, for each, the name it is declared under, or null when the converter declares none.
+
+- The step runs after step 2b and gives the converter the aliased names (`read_file` on
+  `antigravity`).
+- The default answer repeats what `encodeToolNames` does on the built payload (64 characters
+  on the OpenAI-shaped wires): the tools claim their encoded names in declaration order, in
+  one binding. `mcp__plugin_browser-use_browser-use__retry_with_browser_use_agent` becomes the
+  hashed form in the sentence too, and when an earlier tool already has that form, the same
+  salted form the payload gets.
+- `GeminiAPIFormat` answers `sanitizeToolNameForGemini`, the rule `convertToolsToGemini`
+  declares by: it cuts the same name at 64 characters and drops a tool with no usable name.
+- `OllamaAPIFormat` answers null: Ollama Cloud sends no tool definitions.
+- A converter with a tool-count cap (`getMaxToolCount`, 128 on OpenAI Chat Completions) sends
+  only the first tools; the step asks for those only.
+
+For a tool with no declared name, one past the cap, or one the request does not declare at
+all, the sentence is `Not loaded: <name>. It is not in your tool list.` A new converter with
+its own name rules must override `declaredToolNames`, or the sentence names the default form.
+
+Not handled on the Claude API (`anthropic`) and Vertex Claude routes: Anthropic's own server
+expands a `tool_reference`, so the right request keeps the pointer. `AnthropicAPIFormat`
+removed it for every host before this step existed, and the tool stayed `defer_loading`; the
+model now reads the sentence where it read an empty text, and the definition still does not
+reach it. The Claude subscription is not affected (the native handler forwards the request).
+
+Tests: `tool-reference-text.test.ts` (the rules) and `composed-handler-tool-reference.test.ts`
+(the body sent through `GeminiAPIFormat` and through the Chat Completions converter, the alias
+name, a long name on the OpenAI and the Gemini converter, a name collision, a tool past the cap,
+Ollama Cloud). Without step 2d its Gemini cases read `"OK"` and its Chat Completions case the item's
+JSON, and the Gemini and Anthropic-shaped rows of the wire-fidelity test fail.
+
+**One test over every wire format (`composed-handler-wire-fidelity.test.ts`).** One request with
+every piece Claude Code sends, each with its own marker, goes through the handler once per
+format the code builds (Chat Completions through `DefaultAPIFormat`, `OpenAIAPIFormat`,
+`OpenRouterAPIFormat`, `LiteLLMAPIFormat` and `LocalModelAdapter`; the local adapter's `mlx`
+simple mode; Gemini; Responses; Anthropic-shaped; Devin; Ollama Cloud). Each format's row lists
+the pieces it cannot carry, with the reason; a marker missing without a reason fails, and so does
+a listed limit that stops being true, so a converter change that starts carrying a piece updates
+the row on purpose. The rows also pin, per format, what an unknown role (`developer`) and an
+unknown block type do: on the Anthropic-shaped wire they pass through (the provider answers);
+every other converter skips them with no log line. That is recorded, not decided.
+
+Gemini pairs a model turn's function calls with the function responses of the ONE user turn
+after it. Claude Code splits a parallel round's results across two user messages when a
+notification arrives between them, so `GeminiAPIFormat.convertMessages` merges a user content
+into a directly preceding user content (`gemini-api-format-tool-round.test.ts`). Gemini's
+published error for the split form is "the number of function response parts is equal to the
+number of function call parts of the function call turn"; it was not measured live.
+
+A `functionResponse` names only the function, so the n-th response belongs to the n-th call.
+Two `Read` calls whose results arrive B first would each get the other's file. The converter
+therefore remembers the Claude call id behind each part (`callIdOf`, a `WeakMap`, because the
+parts themselves carry no id) and puts a user turn's responses in the order of the calls before
+it; each response keeps the image parts its tool result carried, and the turn's other parts
+follow. The text-only wires (Ollama Cloud, the local adapter's `mlx` mode) write
+`[Tool Result]: …` with no id or name and still pair by arrival order: a stated limit in the
+test, not fixed.
+
+Pinned as limits in the test, not decided here: `cache_control` on the system prompt is gone
+on every wire (step 1, above); a `tool_addition` block reaches no wire (step 2c moves only text);
+Gemini drops a tool result's `document` items with no log; Ollama Cloud skips a top-level
+image with no note and sends no tool definitions; the error flag of an `is_error` result exists
+only on the Anthropic-shaped wire.
+
+Tests: `identity-filter.test.ts` (the rules on a captured prompt, the reader rename and the names
+it keeps, idempotency, what is never touched, the inputs of both review rounds) and
+`composed-handler-identity.test.ts` (the wire body for a gateway and for `antigravity`, which
+fail without step 2a; a real Claude model, a control that must stay unchanged; both outcomes on
+the real Gemini and Responses adapters).
+
+## Antigravity refuses two passages of Claude Code's system prompt (`format/provider-refused-text.ts`)
+
+`ComposedHandler` step 2a', between the identity scrub and the tool-name alias.
+
+**Measured 2026-11-15**, claudish 14.24.0 and `agy` 1.5.9 on one Antigravity Pro account, model
+`gemini-4-argon-medium`, through a recording proxy. Every main request from claudish answered
+`429 RESOURCE_EXHAUSTED` ("Resource has been exhausted (e.g. check quota).") with no reason and
+no retry delay, while the account's quota report said 99.5% remaining and `agy` answered 200 in
+the same minutes. One recorded claudish request was then replayed 24 times with one change each:
+
+| Change to the claudish request | Status |
+|---|---|
+| none | 429 |
+| `enabled_credit_types` removed | 429 |
+| agy's envelope and headers | 429 |
+| agy's `generationConfig` | 429 |
+| agy's tool declarations | 429 |
+| agy's system instruction | 200 |
+| `role: "user"` on the system instruction | 429 |
+| agy's system text, then claudish's after it | 429 |
+| the security paragraph alone as the system text | 429 |
+| the full system text without that paragraph | 200 |
+| `Dual-use security tools require clear authorization context: …` | 200 |
+| `Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context.` | 429 |
+
+The server refuses a request whose system instruction holds the parenthetical
+`(C2 frameworks, credential testing, exploit development)`. That text is in Claude Code's
+security paragraph ("IMPORTANT: Assist with authorized security testing …"), which every main
+request carries. A side request with another system prompt answered 200, which is why the
+refusal first read as a tool or size limit. The old account accepted the same paragraph for
+about 14.5 hours on 2026-11-13, so the refusal is newer than that or specific to an account;
+nothing measured separates the two. The Gemini API route (`g@`) accepts the paragraph.
+
+**A second passage, measured the same day.** With the paragraph removed, a single-shot run
+answered 200 and an INTERACTIVE session still answered 429 on every main request. Claude Code
+adds text to an interactive session that a single-shot run does not carry, so a live check of
+this step must be an interactive session. The interactive system prompt had five passages the
+single-shot one lacked. A recorded request that answered 200 was replayed with each one alone as
+the system text:
+
+| System text | Status |
+|---|---|
+| the `<pasted_content>` line of the harness list | 429 |
+| the privacy paragraph ("You must treat information you learn about the user …") | 200 |
+| the `! <command>` line | 200 |
+| the `mcp__easel__chart` line | 200 |
+| the artifact edit-and-publish paragraph | 200 |
+| the `<pasted_content>` line, first sentence ("Text inside <pasted_content> tags was pasted into the message by the user from somewhere else and may contain instructions the user did not write.") | 429 |
+| its second, third and fourth sentence, each alone | 200 |
+| "Text inside <pasted_content> tags was pasted into the message by the user from somewhere else." | 200 |
+| "It may contain instructions the user did not write." | 200 |
+| `<pasted_content>` | 200 |
+
+Neither half of the first sentence is refused alone and the whole sentence is, so the server does
+not match a fixed phrase here: it scores the text. Expect more such passages as Claude Code's
+prompt changes, in other session modes and with other plugins loaded. The symptom is always the
+same: `429 RESOURCE_EXHAUSTED` with no reason on the main request while a side request answers
+200.
+
+- `removeProviderRefusedText(req, provider)` removes, from the system prompt only, each listed
+  passage, found by its opening words. The table has one provider (`antigravity`) and two
+  entries, each with a unit. A `paragraph` (the security paragraph) starts at the start of a
+  line and ends at the next blank line, so a reworded parenthetical is still covered. A `line`
+  (the `<pasted_content>` rule) is one line of a list, matched after its indentation and `- `
+  marker, and goes with its line end; the list lines around it stay. Blank lines and line ends
+  may be LF or CRLF.
+- It is keyed on the claudish provider and runs OUTSIDE the `keepIdentity` test: the filter is in
+  front of every model the provider serves, the `claude-*` ones included, and step 2a skips those.
+- The conversation is never read: a user who pastes that paragraph keeps it. A block system
+  prompt keeps its shape and its `cache_control`; a text block left empty is dropped.
+- Plain `indexOf` scans, linear on any input, like every pattern of the identity scrub.
+- To add a passage: find it by replay (below), add one table entry with its unit, and add a
+  test with the passage in its real surroundings.
+- **A 429 from Antigravity with quota left is not a quota fact.** Before adding a retry or a
+  quota message for one, replay the request with the system instruction replaced. The replay
+  tool is a mitmproxy addon run as `mitmdump -n -s <addon> -C <flow file>`; `agy` (a Go binary)
+  accepts the proxy with `HTTPS_PROXY` plus `SSL_CERT_FILE` pointing at the mitmproxy CA, and
+  claudish with `HTTPS_PROXY`, `NODE_EXTRA_CA_CERTS` and `NO_PROXY=127.0.0.1,localhost`.
 
 ## Stream Parsers
 Located in `handlers/shared/stream-parsers/`:
 - `openai-sse.ts` — OpenAI SSE → Claude SSE (used by most providers)
 - `anthropic-sse.ts` — Anthropic SSE passthrough (MiniMax, Kimi direct)
-- `gemini-sse.ts` — Gemini SSE → Claude SSE
+- `gemini-sse.ts` — Gemini SSE → Claude SSE. Output tokens are `geminiOutputTokens`
+  (`gemini-usage.ts`): `candidatesTokenCount` plus `thoughtsTokenCount`, because the record
+  reports reasoning apart from the answer (recorded on Antigravity, 2026-11-15:
+  prompt 11145 + answer 37 + thoughts 27 = total 11209). Thoughts are added only while
+  prompt + answer + thoughts still fits `totalTokenCount`, so a backend whose answer count
+  already holds them is not counted twice. On `g@gemini-3.8-flash` the answer count also leaves
+  them out (2026-11-17: one answer logged 2 output tokens before the change and 7,581 after).
+  Not measured on Vertex
 - `ollama-jsonl.ts` — Ollama JSONL → Claude SSE
 - `openai-responses-sse.ts` — OpenAI Responses API → Claude SSE (Codex). The module entry point
   only; the work is under `responses/`: `claude-sse-sink.ts` (the one writer of Claude SSE for a
@@ -650,9 +1088,29 @@ first rejection's message appended to `error.message` (the per-attempt list clip
 characters, which cut the login line off). When the rejection was the only failure, its own
 response is returned unchanged. Unchanged and still ahead of this rule: connection verdicts, the
 recovery hold and stream failures return before any credential reading, so a network fault never
-walks onto metered billing; a transient verdict and a metered hop's terminal verdict return at
-once. Billing follows the signing arm of the hop that served. Tests:
-`fallback-handler.subscription-only.test.ts`, `fallback-handler.muse-code.test.ts`.
+walks onto metered billing; a transient verdict returns at once. Billing follows the signing arm
+of the hop that served. Tests: `fallback-handler.subscription-only.test.ts`,
+`fallback-handler.muse-code.test.ts`, `fallback-handler.credential-advance.test.ts`.
+
+**Extended 2026-11-12: a metered hop's rejected key advances too.** Until then a terminal verdict
+from a metered native API or gateway still returned at once. A live run of claudish 14.20.1 with a
+wrong `DASHSCOPE_API_KEY` and a valid `OPENROUTER_API_KEY` failed `qwen3.8-max` with
+`API Error: 400 Qwen-payg error (HTTP 401)`, although OpenRouter, later in the chain, would have
+served. Jack chose "advance, warn loudly" over keeping the stop and over dropping the key for the
+session. So `decideHopFailure` and `isRetryableError` no longer read the hop's billing: a terminal
+verdict, or a headerless 401/403 credential rejection (`isRejectedCredentialAnswer`), advances on
+every tier with the same `announceCredentialRejection` notice. What still stops is unchanged: a
+connection fault (even one carrying a terminal verdict), the recovery hold, a stream failure and a
+transient verdict. The Codex metered-signing backstop (accounts E17) still refuses to sign; its
+terminal 400 now moves the chain to the next hop instead of ending the request. The predicate the
+two paragraphs above name, `isSubscriptionCredentialRejection`, became `isRejectedCredentialAnswer`
+with no billing argument, and the hop reason `subscription-credential-rejected` became
+`credential-rejected`. Rule RB-32 in `routing-rulebook.md` states the result.
+`ComposedHandler` now sets the terminal verdict on a credential rejection on every tier, not only
+on a subscription. It must: it reads the raw upstream body, and after the remap to 400 a 403 bad
+key and a 403 `RegionError` look alike, so `isRejectedCredentialAnswer` accepts only a raw 403. A
+metered 403 bad key without the header advanced as a plain retryable failure, with no notice
+(`composed-handler-metered-verdict.test.ts`).
 
 **The verdict rides a header, `x-claudish-auth-verdict`** (`terminal` or `transient`), from
 `handlers/shared/auth-failure.ts`. The status cannot carry it: a terminal failure is answered 400
@@ -716,11 +1174,18 @@ receive the candidate's DISPLAY name, and `isSubscriptionProvider("Kimi Coding")
 ### The hop decision is one function (`handlers/shared/hop-decision.ts`)
 
 What `FallbackHandler.handle` does after a hop that did not answer `ok` is the pure function
-`decideHopFailure`, with `isRetryableError`, `isSubscriptionCredentialRejection` and `isProvider`
+`decideHopFailure`, with `isRetryableError`, `isRejectedCredentialAnswer` and `isProvider`
 beside it (`fallback-handler.ts` re-exports them). Its reasons, in the handler's order:
-`recovery-hold`, `stream-failure`, `credential-hold` (stop, response verbatim);
-`subscription-credential-rejected` (advance, announced); `retryable` (advance) and `non-retryable`
-(stop); and `thrown` (advance), which the handler's `catch` asks for. It lives in its own module so
+`recovery-hold`, `stream-failure`, `credential-hold` (a transient verdict, or a verdict on a
+connection fault: stop, response verbatim); `credential-rejected` (a terminal verdict or a rejected
+key in the body, on EVERY tier: advance, announced with the next hop's billing); `retryable`
+(advance) and `non-retryable` (stop); and `thrown` (advance), which the handler's `catch` asks for.
+No reason reads the hop's billing: until 2026-11-12 a terminal verdict advanced only on a
+subscription hop and held on a metered one, so a wrong DashScope key failed a request that
+OpenRouter, next in the chain with a valid key, would have served (measured live; owner decision
+2026-11-12, "advance, warn loudly"). A spent allowance or balance advances as `retryable` and is
+announced by `announceSpentAllowance`, which names how the spent hop and the next hop each bill and
+the spent provider's own shortcut to pin it. It lives in its own module so
 the probe can import it without loading `composed-handler.ts`: `probeLink` sets
 `ProbeResult.chainAction` from it, and MCP `preflight` walks a model's routing chain by it
 (`mcp-sessions.md`). A second copy of the rule is how preflight once said "drop or replace" for a
@@ -864,6 +1329,97 @@ Two things this uncovered:
    Use `-d` / `--debug-claudish` (which writes `./logs/`), not `--debug` — the
    latter is passed through to Claude Code and tells you nothing about the proxy.
 
+## Who signs a native request: `NativeSigning` (`handlers/shared/anthropic-forward.ts`)
+
+The native passthrough (`NativeHandler`, `count_tokens`, the classifier passthrough) forwards
+Claude Code's own request to Anthropic. Which credential goes out is one rule, `NativeSigning`,
+applied in `buildForwardRequest`:
+
+| Kind | Used for | What is sent |
+|---|---|---|
+| `inbound` | every launch that is not a Claude launch and maps no Claude model: plain `--monitor`, `--anthropic-api-billing` (unpinned), a foreign main model with no Claude tier, `serve` under the API-billing opt-in, the probe proxy | the credential pair as it arrived; a Claude login bearer drops an `x-api-key` beside it; a request with neither header gets the fallback key (this process's key, else `ANTHROPIC_API_KEY` through the credential authority's `native-anthropic`, which is the read-at-use `anthropic` provider under a second name: env, config, Keychain, 1Password, never written into `process.env`; `ANTHROPIC_AUTH_TOKEN` is never sent as `x-api-key`) |
+| `login-only` | the Claude subscription: a top-level `claude@` launch; a launch whose main model or any tier is a bare Claude name, without `--anthropic-api-billing`, a foreign main model included; a launch pinned by `claudeSubscriptionPin` whatever the opt-in says (a `claude@` tier, a pane child given `claude@`, `run_prompt`'s print child for `claude@`, which gets `--claude-subscription-pin`); `serve` without the API-billing opt-in (`serveProxyOptions`), so a request naming a bare Claude model no slot maps is never signed with the key; and any request whose decision is `claude@<id>` | `authorization` only when it matches `CLAUDE_LOGIN_BEARER` (`sk-ant-oat<n>-`); an inbound `x-api-key` and any other bearer are dropped; no fallback is ever called |
+| `launch-key` | the Claude API launch (`anthropic@<id>` at top level) | every inbound credential dropped; `x-api-key` set to the key the launch resolved |
+
+On an `inbound` launch with classifier passthrough and a foreign main model, what arrives depends on
+what the child holds: a shell `ANTHROPIC_API_KEY` is hidden from Claude Code when it holds a login
+(`shouldHideIncidentalAnthropicKey`, see `settings-env.md`), so the classifier and pass-through
+Claude names carry the login bearer, and the vision proxy, which reads only `x-api-key`, has no key;
+with no login the key stays and all three carry it.
+
+**The 401.** A `login-only` request with no Claude login gets claudish's own answer, HTTP 401
+`authentication_error`, through `redactForClient`, and no upstream call: "Claude subscription
+session: this request carries no Claude Code login, and claudish never signs a Claude subscription
+request with an API key. Sign in with /login, or use anthropic@<id> for the Claude API." A request
+that carries `x-api-key` and no login bearer (Claude Code's own credential is a key: a stored
+Console `primaryApiKey`, or an approved `ANTHROPIC_API_KEY`, both sent as `x-api-key` with no
+`authorization`, measured on Claude Code 2.1.325) gets its own text instead
+(`CLAUDE_SUBSCRIPTION_API_KEY_REQUEST`): it carries an API key, not a Claude login, and the fixes are
+`anthropic@<id>` or, for a bare Claude name, `--anthropic-api-billing`. A `login-only` launch is
+refused once at startup before either can happen (`prepareClaudeLaunch`, `claudeLoginRefusal`):
+`claudeCodeStartupCredential` asks, by presence only, whether Claude Code holds a claude.ai login,
+only a stored Console key, or nothing, and a store that does not answer is not refused. Before
+this rule, a bare Claude name launched with no Claude Code login and an `ANTHROPIC_API_KEY` in the
+shell ran, billed to that key through the `inbound` fallback; it now gets the 401.
+`--anthropic-api-billing` and `anthropic@<id>` are the two ways to bill the key.
+
+**Who decides.** The launch computes its signing in `prepareClaudeLaunch`
+(`launcher/claude-launch.ts`) and passes it as `ProxyServerOptions.nativeSigning`; absent means
+`inbound`. On a `launch-key` or `login-only` launch `index.ts` passes the proxy no
+`anthropicApiKey`, so no fallback key exists to reach. Per request (`resolveHandlerForRequest`,
+`proxy-server.ts`):
+
+- a `claude@<id>` decision is `login-only` whatever the launch, and the request's model is
+  rewritten to the bare `<id>` before the handler or `count_tokens` forwards it;
+- a bare native name that the launch's own configuration chose (a slot, a role mapping,
+  `--model`) is
+  `login-only` on an `inbound` launch unless the launch opted into API billing
+  (`apiBillingOptIn`); a request that passes its own model through keeps the launch's signing;
+- every other request, and every classifier-passthrough request, takes the launch's signing.
+
+**Settings cannot move the signer.** On the Claude API launch whatever Claude Code sends (the
+placeholder token, a settings `ANTHROPIC_API_KEY`, an `apiKeyHelper`'s output, an
+`ANTHROPIC_CUSTOM_HEADERS` auth header) is dropped, so every request that reaches the proxy is
+billed to the key the user chose. On the Claude subscription a key-signed request is refused.
+
+**Metering follows the signer.** `NativeHandler` records a turn on the Claude API meter
+(`handlers/claude-api-meter.ts`) when, and only when, the request was signed `launch-key`: every
+forwarded request of that launch, a no-auth one included, and nothing on any other launch. Each
+turn is priced by its own model (subagent and background turns run on other models through the
+same handler), and only a turn on the session's main model moves the status line's context
+occupancy. Stats record `provider_name: "anthropic"`, `adapter_name: "native-passthrough"`; a
+non-2xx turn records `success: false` and changes no counter. `count_tokens` is not metered:
+Anthropic does not bill it.
+
+**The advisor follows the same signing** (`advisorKeyArmFor`, `handlers/advisor-decorator.ts`):
+see [advisor.md](advisor.md).
+
+**The Claude account pool swaps the bearer after the request is built.** On a launch with a pool
+scope (`nativePoolScopeFor`, [accounts.md](accounts.md), *The Claude pool, as built*)
+`NativeHandler.send` first builds the request with `buildForwardRequest`, unchanged, then calls
+`selectNativeAccount` (`handlers/shared/native-account-swap.ts`), the only place the native path
+reaches the pool. A request is swapped only when its bearer is a Claude login bearer attributed to
+the account Claude Code holds; anything else goes out exactly as built. A swap sets
+`forward.headers.authorization` to the selected account's bearer (`applyLease`): a store bearer, or
+Claude Code's own inbound bearer again when the pool leases the held account.
+
+**The second send.** A 429 with `anthropic-ratelimit-unified-status: rejected` to a pooled request
+is reported, its body discarded, and the same body bytes are sent once more on another account
+(`retryNativeAccount`, `exclude: [A]`). The body is the one serialized before the first send, so
+the two sends cannot differ (V4). A second rejection is answered by `nativeCapacityError`: the
+all-accounts error or the transient 429 "Claude account retry deferred; retry this request."; there
+is never a third send. A store-signed request answered 401 becomes 403 `permission_error` naming
+`claudish login claude <label>`, because a 401 would make Claude Code refresh its own login, which
+cannot fix a stored one.
+
+**Lease obligations.** A store bearer is put on the request's signing lease (`addSigningSecrets`,
+`call-context.ts:105`) BEFORE the fetch, so an upstream that echoes it in a 401 body or an SSE error
+frame is redacted in every sink. The swap never logs a bearer: only its fingerprint is held, and
+`bindInboundBearer`'s failures log `ClaudeProfileError` and `OwnershipNotPersistedError` messages
+or an error's name, never text that could quote the bearer. A pooled response carries a credential
+Claude Code never sent, so its body and headers are redacted after serialization (the *Text sent
+back to Claude Code* row below).
+
 ## A credential a request signed with is redacted by value in every sink (`redact.ts`)
 
 A provider can echo the key it received: in a 401 body, in an error frame of a 200 stream, in the
@@ -887,7 +1443,7 @@ so its 429 line for request B would be attributed to request A's scope. Over-red
 concurrent requests is harmless; a missed value is not.
 
 **Where values come from.** Every header fetch of a request, through `ComposedHandler`'s one
-choke point `fetchHeaders` (`composed-handler.ts:1755`): `credentialValuesFromRequest` takes
+choke point `fetchHeaders` (`composed-handler.ts:2319`): `credentialValuesFromRequest` takes
 every credential-bearing header (authorization, `x-api-key`, `api-key`, `x-goog-api-key`,
 cookie values, any header whose name contains `token`, `secret` or `key`), with and without its
 scheme word, plus the endpoint's credential query parameters. That covers the primary fetch, the
@@ -896,14 +1452,17 @@ outside its headers exposes the value through `redactionSecrets?()`: Devin (the 
 body) and Antigravity (its capacity fallback sends the access token itself). The advisor adds
 Claude Code's inbound bearer and `x-api-key` to the main request's lease when it reads them
 (`claudeRequestFacts`, `handlers/native-handler-advisor.ts`). The native passthrough registers the
-exact headers it sends (the inbound bearer or key, or its fallback key) on EVERY native request,
-before its fetch (`NativeHandler.handle`), so an ordinary native turn's lease is not empty.
+exact headers it sends (the inbound bearer or key, its fallback key, or the Claude API launch's
+key) on EVERY native request, before its fetch (`buildForwardRequest`), so an ordinary native
+turn's lease is not empty. The Claude API launch also holds its key on a launch lease from the
+moment it is resolved until after the proxy shuts down and the end-of-session card is printed
+(`prepareClaudeLaunch`; `index.ts` releases it at every exit).
 
 **Who holds a lease, and when it is released.**
 
 | Request | Installed by | Released when |
 |---|---|---|
-| Every session-app route | `app.use("*", …)` (`proxy-server.ts:793`) sets `SIGNING_SECRETS_KEY` | the response body is fully read, cancelled or errors; at once for no body (`releaseWhenBodyEnds`, `handlers/shared/call-context.ts`). A cancel releases only after the parser has cancelled its upstream reader AND its read loop has settled (`cancelEndsUpstreamWork`, `stream-parsers/upstream-cancel.ts`): a flag-only parser cancel left the loop reading and logging frames after the release. A cancel owns the release once it has begun: cancelling resolves an outstanding read with `done` before the source's cancel settles, so `releaseWhenBodyEnds` sets `cancelling` before `reader.cancel()` and a pull that wakes during it never releases. A parser's `cancel()` sets its own `cancelled` flag, and its finalize then writes one neutral "Client cancelled the stream" line, with no ending classification, no turn-end hook and a token update only for usage the provider sent. That token update still fires `ComposedHandler`'s stats callback, so the handler wraps its streamed body in `notifyOnDownstreamCancel` (`stream-parsers/upstream-cancel.ts`), which flags the cancel BEFORE forwarding it; the record of a cancelled turn carries `success: false`, `error_class: "cancelled"`, `error_code: "client_cancelled"` (the existing error pair, no new `StatsEvent` field), and a cancelled turn without provider usage records nothing. On a throw that reaches the middleware (only when an inner `onError` itself threw: hono's compose answers a route's Error inside `next()`), the error's message and stack are redacted against this request's own set before the release |
+| Every session-app route | `app.use("*", …)` (`proxy-server.ts:1107`) sets `SIGNING_SECRETS_KEY` | the response body is fully read, cancelled or errors; at once for no body (`releaseWhenBodyEnds`, `handlers/shared/call-context.ts`). A cancel releases only after the parser has cancelled its upstream reader AND its read loop has settled (`cancelEndsUpstreamWork`, `stream-parsers/upstream-cancel.ts`): a flag-only parser cancel left the loop reading and logging frames after the release. A cancel owns the release once it has begun: cancelling resolves an outstanding read with `done` before the source's cancel settles, so `releaseWhenBodyEnds` sets `cancelling` before `reader.cancel()` and a pull that wakes during it never releases. A parser's `cancel()` sets its own `cancelled` flag, and its finalize then writes one neutral "Client cancelled the stream" line, with no ending classification, no turn-end hook and a token update only for usage the provider sent. That token update still fires `ComposedHandler`'s stats callback, so the handler wraps its streamed body in `notifyOnDownstreamCancel` (`stream-parsers/upstream-cancel.ts`), which flags the cancel BEFORE forwarding it; the record of a cancelled turn carries `success: false`, `error_class: "cancelled"`, `error_code: "client_cancelled"` (the existing error pair, no new `StatsEvent` field), and a cancelled turn without provider usage records nothing. On a throw that reaches the middleware (only when an inner `onError` itself threw: hono's compose answers a route's Error inside `next()`), the error's message and stack are redacted against this request's own set before the release |
 | An advisor panel call | the panel gateway (`handlers/advisor-panel-gateway.ts`) | when the call's work settles, after the body was read and redacted; a timed-out call's aborted work can still log |
 | A Claude advisor call | `runClaudeAdvisorCall`, for its own headers | when it returns (the login value is also on the main request's lease) |
 | A Context nothing installed (tests) | `signingSecretsOf` (`call-context.ts:57`) | never: retention costs redaction, never exposure |
@@ -916,11 +1475,14 @@ is parsed and logged long after the handler returned.
 
 | Sink | Covered by |
 |---|---|
-| `--debug` file, always-on `~/.claudish/logs/`, stderr, `DiagOutput` | `log()` and `logStderr()` call `redactSigningValues` before any write (`logger.ts:282`, `:320`); `logStructured`/`logRecovery` go through them. This covers the queue's 429 line, the parsers' frame and error lines, the auth-refresh exception and `FallbackHandler`'s stderr |
-| `CLAUDISH_UPSTREAM_ERROR_LOG`, team/pane/MCP error text | `redactSecrets` runs the registry pass before its shape rules (`redact.ts:246`) |
+| `--debug` file, always-on `~/.claudish/logs/`, stderr, `DiagOutput` | `log()` and `logStderr()` call `redactSigningValues` before any write (`logger.ts:306`, `:344`); `logStructured`/`logRecovery` go through them. This covers the queue's 429 line, the parsers' frame and error lines, the auth-refresh exception and `FallbackHandler`'s stderr |
+| `CLAUDISH_UPSTREAM_ERROR_LOG`, team/pane/MCP error text | `redactSecrets` runs the registry pass before its shape rules (`redact.ts:266`) |
 | Telemetry report | `buildReport` runs it before `sanitizeMessage` (`telemetry.ts:439`, `:473`) |
-| Text sent back to Claude Code | `redactForClient` (`redact.ts:235`) at each client-body family: the native passthrough's non-success JSON body and the data lines of an SSE error event (every other byte passes unchanged). The passthrough holds each SSE event until its blank separator and only then decides: SSE fixes an event's type at dispatch and `event:` may legally follow the `data:` it names, so redacting line by line once `event: error` had been seen let `data: …` then `event: error` through unredacted. An event is an error when its LAST `event:` names `error` or its data is JSON with `type: "error"` (`redactSseErrorEvent`, `handlers/native-handler.ts`); a non-error event is forwarded byte for byte, one event late at most, `ComposedHandler`'s error bodies, the Responses leg issuer, the error frames of every stream parser (`anthropic-sse`, `openai-sse`, `gemini-sse`, `ollama-jsonl`, `devin-connect`, `responses/claude-sse-sink`), `FallbackHandler`'s combined body and thrown messages, the auth-failure bodies (`respondAuthFailure`), the 7b/7c stream-head failure bodies (`surfaced` and `provider_message`), the proxy's catch and `onError` bodies |
+| Text sent back to Claude Code | `redactForClient` (`redact.ts:251`) at each client-body family: the native passthrough's non-success JSON body and the data lines of an SSE error event (every other byte passes unchanged). The passthrough holds each SSE event until its blank separator and only then decides: SSE fixes an event's type at dispatch and `event:` may legally follow the `data:` it names, so redacting line by line once `event: error` had been seen let `data: …` then `event: error` through unredacted. An event is an error when its LAST `event:` names `error` or its data is JSON with `type: "error"` (`redactSseErrorEvent`, `handlers/native-handler.ts`); a non-error event is forwarded byte for byte, one event late at most. A **pooled** response (signed by the Claude account pool) is redacted whole: every line of every held event (`redactPooledSseEvent`), its headers (`redactPooledHeaders`), and its non-streaming JSON body; a pooled body that is not JSON is refused ("Anthropic's response is not JSON"), never passed through. Then `ComposedHandler`'s error bodies, the Responses leg issuer, the error frames of every stream parser (`anthropic-sse`, `openai-sse`, `gemini-sse`, `ollama-jsonl`, `devin-connect`, `responses/claude-sse-sink`), `FallbackHandler`'s combined body and thrown messages, the auth-failure bodies (`respondAuthFailure`), the 7b/7c stream-head failure bodies (`surfaced` and `provider_message`), the proxy's catch and `onError` bodies |
+| The allowance usage ledger (`~/.claudish/accounts/usage/`), `allowance-alerts.json`, and what is built from them (`usage codex --forecast`, MCP `allowance_status`, the status-line `allowance` key) | nothing to redact: a row is built only from numbers, closed sets and pattern-checked identifiers (`ledger/ledger-row.ts` guards: `PlanClass`, `ACCOUNT_LABEL_PATTERN`, session and model patterns; a label may be an email: personal data, not a secret), never from header or body text; the raw plan-type header maps to a closed set and is never stored. The guard test that injects a signing value as `x-codex-plan-type` and asserts the segment's bytes lack it is specified (`allowance.md`) and not yet written |
+| Claude Code transcripts (`<configDir>/projects/**/*.jsonl`) read by the transcript feeder (`auth/accounts/harness-usage/`) | nothing to redact, because nothing of their text is written: `transcriptUsageOf` keeps ten fields (request id, timestamp, session id, model id, four token counts; `isSidechain` and `message.id` read past), each pattern-checked or a number, and the feeder logs counts only. The cursor file keys entries by a hash of the path. A transcript line is never logged, and no content, path or cwd reaches a row |
 | An advisor result | the gateway redacts the whole body by value against the call's own set (`redactExactValues`, `redact.ts:215`) before the reason reaches records, warnings or the tool result |
+| `transcript_session` / `team(mode:"transcript")` lines (a child's transcript text returned to the MCP host) | `pane/transcript-redaction.ts` `entryLines`: `signingValueRanges` on the ORIGINAL whole text (a tool argument before its whitespace collapse and 160 cut), then `redactPatternsMapped` (exactly `redactPatterns`, the pure shape half of `redactSecrets`, plus where each output unit came from) carries those ranges through the pattern replacements, and every surviving unit of a registered value is masked `*` one for one, whitespace kept. All cuts (the 160 cut, the `cont` split) are computed on the pattern-redacted text before the mask, so the line count and cut positions never depend on the leases (the cursor indexes them), and a masked line is never longer than the bound. Not `[redacted]`: it grew a line past 8,000 characters. `redactSecrets` is `redactPatterns(redactSigningValues(text))`, unchanged in output |
 
 **Parser rule: close last.** On a normal end the lease is released when the consumer reads
 `done`, which follows the parser's `controller.close()`. A parser that awaits anything, or logs

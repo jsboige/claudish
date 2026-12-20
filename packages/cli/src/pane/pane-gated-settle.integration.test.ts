@@ -7,11 +7,13 @@ import { parseGateBinding } from "./input-gate.js";
 import { inputBox } from "./screen-classifier.js";
 import { PROMPT, T, listResult, screen, settled, sha8 } from "./test-helpers/gated-delivery.js";
 import {
+  DISPOSE_GATE_PANES_HOOK_MS,
   type SendTrace,
   clientOf,
   disposeGatePanes,
   gateUntil,
   gatedSends,
+  pointerOf,
   startGatePane,
   submissions,
 } from "./test-helpers/gated-pane.js";
@@ -21,7 +23,7 @@ describe.skipIf(!MAGMUX)(
   `gated settle and binding at production timings (${MAGMUX ? "real magmux" : NO_MAGMUX_MESSAGE})`,
   () => {
     // One disposal awaits reaped() and then polls up to 8 s for orphans; 5 s is bun's default.
-    afterEach(disposeGatePanes, 30_000);
+    afterEach(disposeGatePanes, DISPOSE_GATE_PANES_HOOK_MS);
 
     test(
       "I14: a transcript-closed turn with box text settles after the 32 s gate grace, naming box_not_empty",
@@ -63,7 +65,7 @@ describe.skipIf(!MAGMUX)(
         expect(screen(r).cols).toBe(400);
         expect(locateBox(screen(r))).not.toBeNull();
         expect(r.turns[0]?.answer).toBe(`ANSWER fake-tool_slow ${sha8(PROMPT)}`);
-        expect(submissions(r).map(({ text }) => text)).toEqual([PROMPT]);
+        expect(submissions(r).map(({ text }) => text)).toEqual([pointerOf(r)]);
       },
       T
     );
@@ -213,7 +215,7 @@ describe.skipIf(!MAGMUX)(
             env: { FAKE_GAP_MS_WITNESS: "5000" },
           });
           await settled(r);
-          expect(submissions(r).map(({ text }) => text)).toEqual([prompt]);
+          expect(submissions(r).map(({ text }) => text)).toEqual([command ? prompt : pointerOf(r)]);
           expect(gatedSends(r)).toHaveLength(1);
           expect(gatedSends(r)[0]?.reply).toMatchObject({
             ok: true,
@@ -233,7 +235,7 @@ describe.skipIf(!MAGMUX)(
           initialPrompt: PROMPT,
         });
         await settled(r);
-        expect(submissions(r).map(({ text }) => text)).toEqual([PROMPT]);
+        expect(submissions(r).map(({ text }) => text)).toEqual([pointerOf(r)]);
         expect(gatedSends(r)).toHaveLength(1);
         expect(gatedSends(r)[0]?.reply).toMatchObject({
           ok: false,

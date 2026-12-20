@@ -23,8 +23,9 @@ import { wrapAnthropicError } from "../handlers/shared/anthropic-error.js";
 import type { RemoteProvider } from "../handlers/shared/remote-provider-types.js";
 import type { ModelHandler } from "../handlers/types.js";
 import { log } from "../logger.js";
-import { ensureRouteRegistryReady } from "./catalog-client.js";
+import { catalogOrigin, ensureRouteRegistryReady } from "./catalog-client.js";
 import {
+  type ConnectionResolution,
   type ResolvedConnection,
   connectionBaseUrl,
   resolveConnection,
@@ -227,6 +228,24 @@ export class RefusingHandler implements ModelHandler {
 }
 
 /**
+ * Why a named spec is not sent while the bundled recommended list is the
+ * catalog and publishes no connection of `definitionName` for `modelName`, or
+ * null when it may be. A trimmed list's silence is no evidence about the
+ * provider, so an unpublished name is not sent.
+ */
+export function bundledListRefusal(
+  definitionName: string,
+  modelName: string,
+  resolution: ConnectionResolution
+): string | null {
+  if (resolution.ok || resolution.reason !== "no-connection") return null;
+  if (catalogOrigin() !== "bundled") return null;
+  return resolution.detail === "model-absent"
+    ? `no cloud models catalog; ${modelName} is not in the bundled recommended list`
+    : `no cloud models catalog; the bundled recommended list has no ${definitionName} connection for ${modelName}`;
+}
+
+/**
  * How long building a catalog handler waits for a refresh that writes the
  * route registry. A full refresh (model pages, plans, registry) measured 9.3s
  * on 2026-10-12; the old 5s wait refused the first requests after an upgrade.
@@ -275,17 +294,30 @@ export type WireHandlerOutcome =
   /** The request must not be sent; `message` says why. */
   | { kind: "refused"; message: string };
 
+export interface BuildWireHandlerOptions {
+  /**
+   * Wait for a catalog refresh when no route registry is readable (default
+   * true). With false, a missing catalog answers a {@link CatalogPendingHandler}
+   * at once; its first request then does the waiting. A handler built at
+   * startup, before any request needs it, passes false.
+   */
+  waitForCatalog?: boolean;
+}
+
 export async function buildWireHandler(
   ctx: ProfileContext,
-  definitionName: string
+  definitionName: string,
+  opts: BuildWireHandlerOptions = {}
 ): Promise<WireHandlerOutcome> {
   if (NOT_WIRE_ROUTED.has(definitionName)) return { kind: "not-wire-routed" };
+  const waitForCatalog = opts.waitForCatalog ?? true;
 
   let resolution = resolveConnection(definitionName, ctx.modelName, ctx.catalogCachePath);
   if (resolution.ok === false && resolution.reason === "not-catalog-routed") {
     return { kind: "not-wire-routed" };
   }
   if (
+    waitForCatalog &&
     resolution.ok === false &&
     (resolution.reason === "no-catalog" || resolution.reason === "no-registry") &&
     // A cache path is the test seam: a fixture is never refreshed from the network.
@@ -304,6 +336,14 @@ export async function buildWireHandler(
       // returned here would outlive the refresh for the whole session.
       if (ctx.catalogCachePath) return { kind: "refused", message };
       return { kind: "handler", handler: new CatalogPendingHandler(ctx, definitionName, message) };
+    }
+    const offline =
+      !ctx.hopOrigin && !ctx.catalogCachePath
+        ? bundledListRefusal(definitionName, ctx.modelName, resolution)
+        : null;
+    if (offline) {
+      // Pending, because a catalog arriving later can answer it.
+      return { kind: "handler", handler: new CatalogPendingHandler(ctx, definitionName, offline) };
     }
     // The catalog does not publish this model on this provider (a model newer
     // than the generation, or one only the account knows). The route profile
@@ -398,9 +438,12 @@ export function buildKnownWireHandler(
   if (overridden) log(`[Wire] ${definitionName}: base URL overridden by user config → ${baseUrl}`);
 
   const transport = transportFor(definitionName, wire.api, ctx, url);
+  // The body names the connection's wire id, as the URL does. A name that is
+  // itself a wire id resolves to its own connection, so it is sent unchanged;
+  // a canonical id is sent as the exact id the catalog maps it to.
   const adapter = adapterFor(
     wire.api,
-    ctx.modelName,
+    connection.externalModelId,
     ctx.provider.name,
     definitionName,
     connection.vendor

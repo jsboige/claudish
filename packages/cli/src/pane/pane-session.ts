@@ -13,7 +13,8 @@
  * reports nothing) and coalesces `onChange` to at most 4 per second.
  *
  * No claudish timer ends a turn after its prompt was accepted (D10). The only bounds are
- * boot (90 s) and admission of the CREATED prompt (30 s), before any work exists, and a
+ * boot (90 s) and admission of the CREATED prompt (30 s, or boot and admission together,
+ * 120 s, once Enter was pressed with no proof), before any work exists, and a
  * MCP session's own `timeoutMs`.
  *
  * Session hooks (architecture §7.3). With a `hooks` binding, a settled turn is RECORDED
@@ -29,6 +30,7 @@
 import type { ChildProcess } from "node:child_process";
 import { readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { claudeCodeConfigDir } from "../auth/claude-code-facts.js";
 import { getConfigFileOverride } from "../config-override.js";
 import {
   type HookQueueItem,
@@ -46,10 +48,19 @@ import type {
   HoldResult,
   SessionHookBinding,
 } from "../hooks/session/binding.js";
-import { claudeConfigDir } from "../mcp-session/parent-session.js";
-import { waitForExit } from "../process-tree.js";
+import { log } from "../logger.js";
 import { redactSecrets } from "../redact.js";
-import { locateBox, locatedBoxText } from "./box-locate.js";
+import {
+  type BoxMatch,
+  boxEndsWith,
+  cursorGapAfterText,
+  locateBox,
+  locatedBoxText,
+  matchBoxText,
+  rowsAboveBox,
+} from "./box-locate.js";
+// the box-text matcher lives with the box reader; these names stay importable from here
+export { type BoxMatch, boxShowsLine, matchBoxText } from "./box-locate.js";
 import {
   type CaptureResult,
   type CaptureUnchanged,
@@ -57,18 +68,28 @@ import {
   type FailureReason,
   type SlotState,
 } from "./contract.js";
-import { checkGateBinding } from "./gate-binding.js";
+import { childExitEvidence } from "./exit-evidence.js";
+import {
+  GATE_INPUT_RETRY_MS,
+  GATE_INPUT_WAIT_MS,
+  type GateBindingCheck,
+  checkGateBinding,
+} from "./gate-binding.js";
 import {
   BOOT_DIALOG_KINDS,
+  EVIDENCED_WRITES_VERSION,
   type GateDialogKind,
   type GateInput,
   SEND_READY_WAIT_DEFAULT_MS,
   type SendOutcome,
   type SendOutcomeKind,
+  type TypingStop,
   assertNever,
   classifySendReply,
+  mismatchBoxStayedEmpty,
   parseGateInput,
   sendBudgetMs,
+  writtenPrefix,
 } from "./input-gate.js";
 import { MagmuxClient, type MagmuxConnectError, type MagmuxReply } from "./magmux-client.js";
 import {
@@ -90,6 +111,7 @@ import {
   versionAtLeast,
   writeLauncherFiles,
 } from "./pane-launch.js";
+import { type PaneReapSubject, alive, reapPaneProcesses, retryPaneReap } from "./pane-reap.js";
 import {
   type RegisteredPane,
   ensureSwept,
@@ -101,7 +123,6 @@ import {
   removePaneFiles,
   reservePanes,
   takePaneReservation,
-  unregisterPane,
   updateRecord,
   writeRecord,
 } from "./pane-registry.js";
@@ -116,25 +137,27 @@ import {
 import {
   type GroupSnapshot,
   type PaneIdentity,
-  groupCheck,
   isLaunchDirPath,
-  liveEscaped,
   readProcessTableAsync,
   recordPathOf,
   sockPathOf,
-  verifiedGroupSnapshot,
 } from "./process-identity.js";
 import { type Delivery, deliveryRefusal, planDelivery, writeTurnFile } from "./prompt-delivery.js";
 import {
+  type BootDialog,
+  GATE_KINDLESS_REASONS,
   agentRejectedLine,
   choiceDialog,
+  classifyBootDialog,
   dialogText,
   flatText,
   hasChoiceDialog,
+  hasEcho,
   inputBox,
   isWorking,
   menuAbove,
   nameBootScreen,
+  readBootDialog,
   screenAnswer,
   screenErrorRows,
   screenText,
@@ -149,6 +172,15 @@ import {
   applyFrame,
   emptyScreen,
 } from "./screen-model.js";
+import {
+  CTRL_END,
+  LIVE_BOTTOM,
+  type ScrollPosition,
+  type ScrollRequest,
+  UNKNOWN_POSITION,
+  isLiveBottom,
+  planScroll,
+} from "./scroll-input.js";
 import { KNOWN_STATUSES, type RegistryRecord, SessionRegistry } from "./session-registry.js";
 import {
   CORROBORATION_MS,
@@ -158,6 +190,7 @@ import {
   agentCountMismatch,
   decideSettle,
 } from "./settle-rule.js";
+import { type TurnCore, answerOf, settledTurnCoreOf } from "./settled-turn.js";
 import {
   type Phase,
   type PhaseEvent,
@@ -165,13 +198,26 @@ import {
   nextPhase,
   wireState,
 } from "./slot-state.js";
-import { TranscriptFollower, type TranscriptView, type TurnView } from "./transcript-follower.js";
-import type { FinalVerdict, PaneSnapshot, SettledTurn } from "./types.js";
+import {
+  TranscriptFollower,
+  type TranscriptView,
+  type TurnView,
+  type Witness,
+} from "./transcript-follower.js";
+import type { FinalVerdict, PaneSnapshot, SettledTurn, WaitingDialog } from "./types.js";
+import { type ControlCapabilities, verifyViewSocket } from "./view-socket.js";
 
 export type { FinalVerdict, PaneSnapshot, SettledTurn } from "./types.js";
 
 export const BOOT_TIMEOUT_MS = 90_000;
 export const ADMIT_TIMEOUT_MS = 30_000;
+/**
+ * Once Enter was pressed with no proof (`still_in_box`, `unconfirmed`) nothing more is typed, and
+ * the prompt's own transcript record is waited for this long from the admission's start: a Claude
+ * Code under load takes the prompt and writes its record late. See `recordWaitEnd` for the
+ * created prompt's smaller bound.
+ */
+export const UNPROVEN_RECORD_WAIT_MS = 120_000;
 /**
  * A turn the input gate accepted with no transcript witness this long after the acceptance
  * settles from the screen (degraded mode). Acceptance itself is never inferred from the
@@ -196,14 +242,61 @@ export const REPL_STABLE_MS = 3_000;
  * that timeout ends by the admission deadline (architecture-v2 R1.4).
  */
 const SEND_CLIENT_SLACK_MS = 2_000;
+/**
+ * Replies that say the answer was lost, not that magmux answered: the client's own timer
+ * (`client_timeout`), the connection closing after the request was written (`client_lost`), or
+ * magmux ending the caller's wait while the write still runs (`timeout`). The write may still be
+ * made.
+ */
+const LOST_REPLY_CODES: ReadonlySet<string> = new Set(["client_timeout", "client_lost", "timeout"]);
+/**
+ * Replies that carry no answer from the pane's queue: nothing was written (`client_closed`,
+ * `no_client`), or the request was refused before it was queued (`bad_request`).
+ */
+const UNANSWERED_CODES: ReadonlySet<string> = new Set([
+  "client_closed",
+  "no_client",
+  "bad_request",
+]);
 /** No attempt is started with less readiness wait than this (R1.4). */
 const MIN_READY_TIMEOUT_MS = 1_000;
+/**
+ * The readiness floor of an Enter-only send. Its box already holds the text (a typed send
+ * verified it, or the screen showed it settled), so magmux is ready for the key at once;
+ * a pane that is not answers `busy` with no key pressed, and the loop tries again. The
+ * lower floor lets a line whose draw settles late still get its Enter: the send then needs
+ * its fixed part (10 824 ms), the client slack and this, 13 074 ms in all.
+ */
+const ENTER_MIN_READY_TIMEOUT_MS = 250;
 /** A `busy` refusal (Enter not pressed): the next attempt after this. */
 const BUSY_RETRY_MS = 250;
-/** After a `text_mismatch`: magmux's verify settle, so a late draw has landed (sendbudget.go). */
-const MISMATCH_SETTLE_MS = 1_000;
 /** After a ctrl-u from the admission loop: wait at most this for a fresh `ready` reading. */
 const CLEAR_WAIT_MS = 1_000;
+
+/**
+ * After a mismatch whose box stayed empty: how long the box's text must stay unchanged on
+ * the screen before claudish acts on it (`awaitDraw`). Claude Code draws typed text 300–800 ms
+ * after reading it at rest, and a backlog read in more than one read is drawn read by read,
+ * so text that is still growing can be the first part of what was sent. Two seconds is more
+ * than twice the at-rest draw lag, so a later read of the same backlog is drawn inside the
+ * window, and it still leaves most of a 30 s admission for the Enter or the resend.
+ */
+const DRAW_SETTLE_MS = 2_000;
+
+/**
+ * The number of ctrl-u keys that empties a box holding this admission's leftover text.
+ * Claude Code's ctrl-u deletes ONE wrapped screen row, not the whole box, and extra ctrl-u
+ * keys on an empty box do nothing (both measured on Claude Code 2.1.330). A gated send types
+ * its line once (magmux 0.20.2 never retypes), so leftover text is at most one copy per send
+ * made so far; the count is still sized for two copies per send, as headroom for text that
+ * is not ours, and covers that many screen cells (a wide character takes two) wrapped at
+ * half the box width (word wrap can leave a row far shorter than the box), plus one row.
+ */
+export function clearKeyCount(line: string, attempts: number, cols: number): number {
+  const cells = 2 * Math.max(1, attempts) * Bun.stringWidth(line);
+  const halfRow = Math.max(1, Math.floor((cols - 4) / 2));
+  return Math.ceil(cells / halfRow) + 1;
+}
 /** A dialog or choice screen static this long blocks boot. */
 const BOOT_STATIC_MS = 5_000;
 const TICK_MS = 250;
@@ -215,6 +308,17 @@ const TURN_END_MISSING_FACTOR = 3;
 /** A resize reply, and the screen showing the new size after it. */
 const RESIZE_REPLY_MS = 10_000;
 const RESIZE_SCREEN_MS = 1_000;
+/**
+ * How many times the resize worker sends a size again, on one connection, after a request
+ * whose reply never came. One covers a single lost reply; each further one would extend the
+ * resize quiet window again for a magmux that is not answering. No caller waits for a resend:
+ * the callers of the request that timed out are answered `delivery_unavailable` at once.
+ */
+const RESIZE_LOST_REPLY_RESENDS = 1;
+/** A scroll send's reply (one raw `send`, no gate). */
+const SCROLL_REPLY_MS = 5_000;
+/** After a scroll's reply: wait at most this for the screen to change (`timings.scrollScreenMs`). */
+const SCROLL_SCREEN_MS = 1_000;
 /**
  * magmux's input gate is read by polling `list` (it publishes no readiness event and
  * refreshes `input` at 4 Hz): one request in flight at a time, this often, while connected.
@@ -244,12 +348,8 @@ const GATE_DEAD_BACKSTOP_MS = 1_000;
 const EXIT_CODE_QUERY_MS = 2_000;
 /** The redial period inside EXIT_CODE_QUERY_MS, and the `list` re-ask period. */
 const EXIT_CODE_RETRY_MS = 50;
-/** Gate reasons that carry no dialog kind: a static screen under one is named from its words. */
-const GATE_KINDLESS_REASONS: ReadonlySet<string> = new Set([
-  "starting",
-  "terminal_not_ready",
-  "no_input_box",
-]);
+/** The longest `answerDialog` waits for the `❯` to reach the chosen option before Enter. */
+const DIALOG_SELECT_WAIT_MS = 3_000;
 /** Dialogs a turn can open; a boot dialog kind is never one of them. */
 const RUNTIME_DIALOG_KINDS: ReadonlySet<GateDialogKind> = new Set<GateDialogKind>([
   "permission",
@@ -287,9 +387,11 @@ export interface PaneSessionOptions {
   /** already checked by checkChildFlags */
   callerFlags: string[];
   spawnModel: string;
+  /** `spawnModel` is the parent's pin for a bare name (`--model-pinned`); absent → named by the caller */
+  spawnPinned?: boolean;
   cwd: string;
   sessionUuid: string;
-  /** transcriptPathFor(realpath cwd, sessionUuid, projectsDir(parentEnv)) — the caller derives it */
+  /** transcriptPathFor(realpath cwd, sessionUuid, projectsDir(parentEnv, cwd)) — the caller derives it */
   transcriptPath: string;
   slotEnv: Record<string, string>;
   shape: "one-shot" | "interactive";
@@ -302,6 +404,13 @@ export interface PaneSessionOptions {
   decide: (turn: SettledTurn) => FinalVerdict | "continue";
   onBlocked: (b: PaneBlock) => FinalVerdict | "wait";
   bootTimeoutMs?: number;
+  /**
+   * A caller can answer a boot dialog (`answerDialog`): one off the safe list waits in
+   * AWAITING_DIALOG. Absent or false, nobody would answer, so such a dialog fails the session at
+   * once (`first_run_dialog` / `boot_blocked`, its words in detail). Safe dialogs are pressed
+   * either way.
+   */
+  dialogAnswerable?: boolean;
   /** initialDelivery only */
   admitTimeoutMs?: number;
   /** whole-session deadline → TIMEOUT (MCP sessions only; team never passes it) */
@@ -342,10 +451,14 @@ export interface PaneSessionOptions {
     exitCaptureDelayMs?: number;
     /** a LATER admission's bound, through owners that do not pass `admitTimeoutMs` (H-13 … H-15) */
     admitTimeoutMs?: number;
+    /** UNPROVEN_RECORD_WAIT_MS */
+    unprovenRecordWaitMs?: number;
     /** a frame polls the transcript only this long after the last poll (default 250) */
     pollDebounceMs?: number;
     /** with no frame, the transcript is polled this often (default 1 000) */
     pollBackstopMs?: number;
+    /** SCROLL_SCREEN_MS: after a scroll's reply, the wait for a changed screen */
+    scrollScreenMs?: number;
   };
 }
 
@@ -396,10 +509,38 @@ export interface PaneLastSend {
   reason?: string;
   accept?: string;
   evidence?: string;
-  retypeCause?: string;
   /** gated sends of the admission (or control line) it belongs to */
   attempts: number;
 }
+
+/**
+ * `answerDialog`'s outcome. `no_dialog`: the session is not waiting on a boot dialog;
+ * `dialog_id_required`: no dialog id was given (`dialog` is the one waiting); `unknown_option`:
+ * no option has that label (`options` lists them); `dialog_changed`: the dialog is not the one
+ * the caller answered (another id, other words on screen, or gone), so no key was written for
+ * it (`dialog` is the one waiting now, when one is); `not_ready`: the connection has not passed
+ * its binding check, or no frame of it is in hand yet, so no key was written;
+ * `key_unconfirmed`: a key written to the dialog got no reply or an error reply, so whether it
+ * arrived is not known, and no further key is written until a newer frame shows;
+ * `not_selected`: the `❯` never reached the option, so no Enter was written; `terminal`: the
+ * session ended.
+ */
+export type DialogAnswer =
+  | { ok: true; chosen: string }
+  | {
+      ok: false;
+      reason:
+        | "no_dialog"
+        | "dialog_id_required"
+        | "unknown_option"
+        | "dialog_changed"
+        | "not_ready"
+        | "key_unconfirmed"
+        | "not_selected"
+        | "terminal";
+      options?: string[];
+      dialog?: WaitingDialog;
+    };
 
 export interface PaneSession {
   readonly paneId: string;
@@ -411,11 +552,30 @@ export interface PaneSession {
   capture(sinceSeq?: number, opts?: { spans?: boolean }): CaptureResult | CaptureUnchanged;
   send(text: string): SendResult;
   /**
+   * Answer the boot dialog the session waits on (wire AWAITING_DIALOG) with the option whose
+   * label is `label` (exact, else case-insensitive): arrow keys to it, a frame showing the `❯`
+   * on it, then Enter. `dialogId` is required and must be the waiting dialog's `id`. A key is
+   * written only on a connection whose binding passed, with a frame of it in hand, and the
+   * screen is read again before every key write and must still show the same dialog. The
+   * session goes back to STARTING with a fresh boot bound.
+   */
+  answerDialog(label: string, dialogId: string): Promise<DialogAnswer>;
+  /**
    * Set the terminal size (clamped). Allowed in every live state; a terminal session
    * answers its last size with `changed:false`. Throws `ContractErrorException` with
    * `resize_unsupported` (magmux lacks the op) or `delivery_unavailable`.
    */
   resize(cols: number, rows: number): Promise<PaneResizeOutcome>;
+  /**
+   * Scroll the child's transcript view: `by` rows (negative = toward older content, a
+   * target ± 1 row, clamped to MAX_SCROLL_ROWS) or `to:"end"` (the live bottom), as raw
+   * wheel / ctrl-End bytes in one ungated magmux send that types nothing. Answers the
+   * screen's seq after it (the first changed screen within SCROLL_SCREEN_MS, else the
+   * current one). Throws `ContractErrorException` `scroll_unavailable` while the pane is
+   * starting, finished, delivering a prompt, reading its turn from the screen or
+   * reconnecting, or when magmux did not confirm the send; nothing is queued.
+   */
+  scroll(req: ScrollRequest): Promise<{ seq: number }>;
   turnAnswer(index: number): string;
   /** The recorded chain answers plus the running chain turn's partial, joined like chainAnswerOf. */
   chainText(): string;
@@ -425,6 +585,14 @@ export interface PaneSession {
   cancel(): { changed: boolean; state: SlotState };
   expire(): { changed: boolean; state: SlotState };
   reaped(): Promise<void>;
+  /**
+   * Resolves once a reap VERIFIED the pane group and magmux gone and removed the pane's
+   * files: on the first attempt, or on a later registry retry. Never resolves while the
+   * reap is unverified (`reapFailed`): `reaped()` resolves then too, and a survivor may
+   * still write. The only signal that proves the child's writer is gone
+   * (`transcript_session`'s `final`).
+   */
+  reapVerified(): Promise<void>;
 }
 
 /**
@@ -432,17 +600,13 @@ export interface PaneSession {
  * line and presses Enter in one send; a slash command is `type` (no Enter), a menu check,
  * then `enter` (`{keys:["enter"]}`, itself a gated SUBMIT).
  */
-type SubmitStep = "submit" | "type" | "enter";
+export type SubmitStep = "submit" | "type" | "enter";
 
 /**
  * Why no further send of an admission is made: Enter may have been pressed and nothing
  * proves it, so only claudish's own transcript witness can accept now (§5.6, R1.3).
  */
-type SubmittedUnproven =
-  | "unconfirmed"
-  | "reply_lost"
-  | "still_in_box_twice"
-  | "maybe_submitted_by_other";
+type SubmittedUnproven = "unconfirmed" | "reply_lost" | "still_in_box" | "maybe_submitted_by_other";
 
 interface Admission {
   index: number;
@@ -454,7 +618,7 @@ interface Admission {
   line: string;
   initial: boolean;
   startedAt: number;
-  /** startedAt + (initial ? admitTimeoutMs : ADMIT_TIMEOUT_MS); no attempt outlives it */
+  /** startedAt + (initial ? admitTimeoutMs : ADMIT_TIMEOUT_MS); no attempt outlives it (`recordWaitEnd`) */
   deadline: number;
   step: SubmitStep;
   /** a gated send of this admission awaits its reply */
@@ -462,8 +626,6 @@ interface Admission {
   /** gated sends made */
   attempts: number;
   submittedUnproven: SubmittedUnproven | null;
-  /** the one ctrl-u + resend after `still_in_box` was used */
-  stuckRetried: boolean;
   /** a command that opened a panel or picker (§5.4 `panelStep`) */
   panel: null | {
     showingSince: number | null;
@@ -481,12 +643,60 @@ interface Admission {
    * delivery's text is still being drawn (Revision 3 item 2, DB-2).
    */
   clearAfter: number;
+  /**
+   * When a `text_mismatch` reply said the box stayed EMPTY: the copy sent may still sit
+   * unread in Claude Code's input queue, so nothing is typed or cleared until the box shows
+   * text (`awaitDraw`). Null otherwise.
+   */
+  awaitingDraw: number | null;
+  /**
+   * While `awaitingDraw`, what the screen last showed in the box, for the detail at the
+   * deadline: nothing, the start of the line (still being drawn), or text still changing.
+   */
+  drawState: DrawState;
+  /**
+   * The line of an earlier admission's copy that may still sit unread in Claude Code's input
+   * queue (`unreadCopy`): while set, the box is read against THAT line, and this admission
+   * types nothing until the leftover has shown and settled, or shown and gone.
+   */
+  leftoverOf: string | null;
+  /** the earlier copy's witness, offset and written part, kept with `leftoverOf` (`inheritUnreadCopy`) */
+  leftoverCopy: { witness: Witness; after: number; part: string | null } | null;
+  /**
+   * A send of this admission may have typed its line (`mayHaveTyped`) and no ctrl-u has been
+   * sent since: if the admission ends unwitnessed, that copy may still be unread
+   * (`rememberUnreadCopy`).
+   */
+  uncleared: boolean;
+  /**
+   * Proof that this admission's whole line was in the box since its last send that may have
+   * typed: magmux verified it (`in_box`, a `still_in_box` or `unconfirmed` reply, an
+   * `accepted`), or a trusted frame drew it whole. Every byte of it was read, so it leaves no
+   * unread copy behind (`rememberUnreadCopy`). A later send that may have typed resets it.
+   */
+  readWhole: boolean;
+  /** the transcript offset marked before this admission was delivered: its copy's records land after it */
+  mark: number;
+  /**
+   * The copy this admission waits on (`leftoverOf`) has its own transcript record
+   * (`releaseRecordedCopy`): it was submitted, so an empty settled box now ends the wait.
+   */
+  copyReleased: boolean;
+  /** when `awaitCopyRecord` began waiting for the earlier copy's record (null: it has not) */
+  recordWaitFrom: number | null;
+  /**
+   * The part of this admission's line magmux wrote before it stopped typing partway
+   * (`noteStoppedTyping`); null when the whole line was written or the reply had no counts.
+   */
+  writtenPart: string | null;
   /** a TYPE whose reply was lost: its delivery may still be typing until `until` (R1.5.3) */
   lostType: { client: MagmuxClient; until: number } | null;
   /** the latest reply, for `prompt_not_accepted`'s detail */
   last: SendOutcome | null;
   /** anomaly keys counted once per admission */
   noted: Set<string>;
+  /** the connection this admission's ctrl-End check ran on: at most once per connection */
+  liveBottomClient: MagmuxClient | null;
 }
 
 /** A `resize` call waiting for the drain worker's send that carries its size (or a later one). */
@@ -495,11 +705,15 @@ interface ResizeWaiter {
   reject: (e: unknown) => void;
 }
 
-/** A settled turn before the chain fields are added (§4.10). */
-type TurnCore = Omit<SettledTurn, "chainAnswers" | "chainDelivery" | "hookTurns" | "hookCaused">;
+/** A `list` result, as far as it is read here. */
+interface ListResult {
+  panes?: Array<Record<string, unknown>>;
+}
 
 interface ScreenTurn {
   echo: string;
+  /** The turn file a file delivery's echo names: its echo is found by it (`screenAnswer`). */
+  turnFile: string | null;
   acceptedAt: number;
   errorLogSize: number;
 }
@@ -513,18 +727,45 @@ const EVENT_REASON: Partial<Record<PhaseEvent, FailureReason>> = {
   timeout: "timeout",
 };
 
+/** The option labelled `label`: an exact match first, then one ignoring case; -1 when none. */
+function optionIndexOf(options: readonly string[], label: string): number {
+  const exact = options.indexOf(label);
+  if (exact >= 0) return exact;
+  const lower = label.trim().toLowerCase();
+  return options.findIndex((o) => o.toLowerCase() === lower);
+}
+
+/** A boot dialog's words through the same secret redaction as a failure's detail. */
+function redactDialog(d: BootDialog): BootDialog {
+  return {
+    header: redactSecrets(d.header),
+    text: redactSecrets(d.text),
+    options: d.options.map((o) => redactSecrets(o)),
+    defaultIndex: d.defaultIndex,
+  };
+}
+
+/** The same dialog: same header, options and words; where the `❯` stands does not count. */
+function sameDialog(a: BootDialog, b: BootDialog): boolean {
+  const words = (d: BootDialog) =>
+    d.text
+      .split("\n")
+      .map((row) => row.replace("❯", " ").trim())
+      .join("\n");
+  return (
+    a.header === b.header && a.options.join("\n") === b.options.join("\n") && words(a) === words(b)
+  );
+}
+
 const VERDICT_EVENT: Record<FinalVerdict["state"], PhaseEvent> = {
   COMPLETED: "verdict_completed",
   EMPTY: "verdict_empty",
+  SHAPE_MISMATCH: "verdict_shape_mismatch",
   FAILED: "verdict_failed",
 };
 
 function iso(ms: number): string {
   return new Date(ms).toISOString();
-}
-
-function alive(p: ChildProcess | null): boolean {
-  return !!p && p.exitCode === null && p.signalCode === null;
 }
 
 function screenTailOf(s: ScreenState, n = 12): string {
@@ -533,6 +774,11 @@ function screenTailOf(s: ScreenState, n = 12): string {
 }
 
 export class PaneSessionImpl implements PaneSession, RegisteredPane {
+  /** The verified read-only view socket of a live pane; null when there is none to publish. */
+  get viewSockPath(): string | null {
+    return isTerminalPhase(this.phase) ? null : this.viewSock;
+  }
+
   readonly paneId: string;
   readonly sockPath: string;
   readonly root: string;
@@ -547,6 +793,39 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
   private readonly ctlDir: string;
   private readonly follower: TranscriptFollower;
   private readonly startedAtMs = Date.now();
+  /** Where the boot and created-prompt bounds count from: the start, or the last dialog answer. */
+  private bootClockFrom: number | null = null;
+  /** DIALOG: the boot dialog the caller is asked to answer, redacted, with its id. */
+  private bootDialog: WaitingDialog | null = null;
+  /**
+   * DIALOG: the same dialog as read from the screen, NOT redacted. Whether the screen still shows
+   * it is decided on these words: two secrets that redact to one mask are two dialogs. Never
+   * published.
+   */
+  private bootDialogRaw: BootDialog | null = null;
+  /** Counts the dialogs published to the caller; the source of each `WaitingDialog.id`. */
+  private dialogsShown = 0;
+  /** A key write to a boot dialog has not had its reply: no second key, no new judgement. */
+  private dialogKeyPending = false;
+  /**
+   * `screen.seq` the last boot dialog key was written on. Boot judges no dialog until a NEWER
+   * frame has been static for the boot static window: the old frame shows what the key
+   * already answered.
+   */
+  private dialogKeySeq = -1;
+  /** When the last boot dialog key's reply arrived; null while it is pending or before any key. */
+  private dialogKeyRepliedAt: number | null = null;
+  /**
+   * The last boot dialog key got no reply or an error reply: whether it reached the pane is not
+   * known, so no further answer is written until a newer frame shows what happened.
+   */
+  private dialogKeyUnconfirmed = false;
+  /** Safe-list boot dialogs answered with their default, oldest first. */
+  private readonly dialogsDriven: Array<{ name: string; header: string; chosen: string }> = [];
+  /** Headers of safe boot dialogs Enter was pressed on: one press per dialog, never a second. */
+  private readonly dialogHeadersPressed = new Set<string>();
+  /** An `answerDialog` is pressing keys: the DIALOG screen check leaves the phase to it. */
+  private answeringDialog = false;
   private readonly secondaryQuietMs: number;
   private readonly corroborationMs: number;
 
@@ -569,6 +848,8 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
   private turnsCompleted = 0;
   private rewakeOfSettled = false;
   private settledChatOffset: number | null = null;
+  /** the settled turn was read from the follower's shadow view (`TurnView.unwitnessed`) */
+  private settledOnShadow = false;
   private lastChatOffset: number | null = null;
   private lastChatSeenAt = 0;
   private currentDelivery: Delivery | null = null;
@@ -596,19 +877,30 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
   /** registry/screen disagreements now holding, with when each began; counted once at onset */
   private disagreeSince = new Map<string, number>();
   private disagreeCounted = new Set<string>();
+  /** the exit capture's text, kept only when it holds an `--agent` refusal the screen lacks */
   private exitScrollback = "";
+  /** the exit capture's text, whatever it holds */
+  private exitCapture = "";
+  /** whether the exit capture was taken on the alternate screen */
+  private exitCaptureAlt = false;
   private exitLastLine = "";
 
   /** the size the viewer asked for last (clamped); the drain worker always sends THIS one */
   private desiredSize: PaneSize;
+  /** the view socket proven read-only on the current connection; null = none to publish */
+  private viewSock: string | null = null;
   /** the pane's size as magmux last confirmed it; null = unknown (a lost or timed-out reply) */
   private appliedSize: PaneSize | null;
   /** `capabilities.verbs` contains "resize", as of the latest attach */
   private supportsResize = false;
+  /** `capabilities.version` as of the latest attach; "" = unknown */
+  private magmuxVersion = "";
   private resizeWaiters: ResizeWaiter[] = [];
   private resizeDraining = false;
   /** the size of the worker's last send on this connection; null = none since the attach */
   private lastSentSize: PaneSize | null = null;
+  /** resends after a lost reply on this connection; an ok reply and a new connection reset it */
+  private resizeLostReplyResends = 0;
   /**
    * The resize quiet window [from, until): opened at a send, only ever extended (a lost
    * reply may follow an applied resize, so nothing retracts it); 0 = never opened.
@@ -617,11 +909,58 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
   private resizeQuietUntil = 0;
   /** the last screen change that is activity, i.e. not a resize redraw (M4) */
   private activityChangedAt = 0;
+  /**
+   * Where the child's transcript view is believed to be (`scroll-input.ts`). An accepted
+   * submit snaps the view to the bottom, so `accept()` resets it.
+   */
+  private scrollPos: ScrollPosition = LIVE_BOTTOM;
+  /** ctrl-End sends awaiting magmux's reply */
+  private scrollEndsInFlight = 0;
+  /** when magmux last confirmed a ctrl-End; 0 = never (a screen turn's quiet counts from it) */
+  private scrollEndConfirmedAt = 0;
 
   /** the last `list` → pane 0 `input` reading; read through `gateNow()`, never directly */
   private gate: GateInput | null = null;
   /** this connection passed the binding check: its gate readings may be trusted */
   private gateTrusted = false;
+  /** ends the pause between two `list` reads of an attach at once; null when none is running */
+  private endGatePause: (() => void) | null = null;
+  /** numbers each attached connection; its frames are stamped with it (`onFrame`) */
+  private connectionGen = 0;
+  /** the connection whose binding check passed last (`gateTrusted` while it is current) */
+  private trustedGen = 0;
+  /**
+   * Counts every time trust is (re)established. A reader that saw one value and now sees
+   * another knows the connection changed under it, however briefly, even between its polls.
+   */
+  private trustEpoch = 0;
+  /**
+   * The connection that delivered the latest frame, visible or not: `applyFrame` keeps the
+   * screen object on a frame that changes nothing, so only this stamp says a frame came.
+   */
+  private lastFrameGen = 0;
+  /**
+   * When frames of the trusted connection began to count as evidence about the box: the moment
+   * its binding check passed when a frame of it had already arrived, else its first frame after
+   * that. null while trusted with no frame of it yet. A box that looks the same across a
+   * reconnect says nothing about the time the connection was down.
+   */
+  private trustedFramesFrom: number | null = 0;
+  /** when the last write to the pane's input (a gated send, keys, scroll bytes) was answered */
+  private lastInputAt = 0;
+  /** writes to the pane's input still waiting for their reply: magmux may be writing them now */
+  private inputsInFlight = 0;
+  /** numbers the writes to the pane's input in the order they are sent */
+  private inputSeq = 0;
+  /**
+   * Per connection, the latest write whose reply was lost (`LOST_REPLY_CODES`): magmux may
+   * still hold it and write it later. A connection's writes run in order on its own queue, so a
+   * real answer to a later write on the SAME connection proves it finished. A replaced
+   * connection proves nothing: magmux keeps running what that connection queued after it closed.
+   */
+  private lostInputs = new Map<MagmuxClient, number>();
+  /** per connection, the latest write magmux answered (`noteInputReply`) */
+  private answeredInputs = new WeakMap<MagmuxClient, number>();
   private gateInFlight = false;
   private gateTimer: ReturnType<typeof setInterval> | null = null;
   /** when `list` first showed pane 0 dead with no `exit` event yet; 0 = not dead */
@@ -635,13 +974,52 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
   private turnAcceptedAt: number | null = null;
   private turnErrorLogSize = 0;
   private witnessMissingCounted = false;
+  /** the turn whose witness copy count was read (`witness_copies:<k>` once per turn) */
+  private witnessCopiesTurn = 0;
   /** a later send abandoned unwitnessed: a witness arriving in IDLE re-wakes this turn (§5.3) */
   private abandonedIndex: number | null = null;
+  /**
+   * The line of a copy that may still sit unread in Claude Code's input queue: an admission
+   * expired after typing it, waiting on a box that showed none of it, or not all. The next
+   * admission types nothing until that copy has shown (then clears it) or shown and gone.
+   * Forgotten when the clear path runs, when a trusted frame shows the box empty and settled
+   * after the copy had shown, or when that copy's own witness arrives.
+   */
+  private unreadCopy: string | null = null;
+  /** the remembered copy's witness and the transcript offset it was typed after (`rememberCopy`) */
+  private unreadCopyWitness: Witness | null = null;
+  private unreadCopyAfter = 0;
+  /**
+   * The part of the remembered copy that was written when magmux stopped typing it partway
+   * (`writtenPart`); null when the whole copy was written or the reply had no counts.
+   */
+  private unreadCopyPart: string | null = null;
+  /**
+   * The remembered copy showed WHOLE and then left the box (`awaitCopyRecord`): every byte of it
+   * was read, so nothing of it can be queued, only its transcript record is still to come. Keys
+   * go again (`keysWithheld`), and an empty settled box ends a wait on it. Cleared by
+   * `rememberCopy` and `forgetCopy`.
+   */
+  private unreadCopyReadWhole = false;
+  /**
+   * The remembered copy was answered `still_in_box`: its whole line was in the box and Enter was
+   * pressed, but Claude Code may not have read that Enter, so it may still be queued. The line
+   * shown and settled in the box proves nothing then: only the box emptying (the Enter read, the
+   * line submitted) or the copy's record ends a wait on it. Keys stay withheld meanwhile.
+   * Cleared by `rememberCopy` and `forgetCopy`.
+   */
+  private unreadCopyEnterPending = false;
+  /** moves on every `rememberCopy`, so a copy of the same text remembered again is watched afresh */
+  private unreadCopyGen = 0;
+  /** the copy the follower watches (`syncCopyWatch`) */
+  private watchedCopyKey: string | null = null;
+  /** a control line (`/exit`, `/quit`) waiting out `unreadCopy`: nothing else is admitted */
+  private controlPending = false;
 
   /* session hooks (§7.3); untouched without a binding */
   private readonly hooks: SessionHookBinding | null;
   /** the turn chain: every recorded answer since the last caller admission */
-  private chain: Array<{ index: number; answer: string }> = [];
+  private chain: Array<{ index: number; answer: string; writtenFiles: string[] }> = [];
   private chainHead: SettledTurn["delivery"] | null = null;
   private hookTurns = 0;
   /** the current turn was admitted from a hook item */
@@ -671,6 +1049,7 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
   private reaping = false;
   private fastReap = false;
   private reapPromise: Promise<void> | null = null;
+  private readonly verifiedReap = Promise.withResolvers<void>();
   private reconnecting = false;
 
   private depth = 0;
@@ -716,7 +1095,7 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
     );
     // the same environment the transcript path is derived from
     this.registry = new SessionRegistry({
-      configDir: claudeConfigDir(o.parentEnv ?? process.env),
+      configDir: claudeCodeConfigDir(o.parentEnv ?? process.env, o.cwd),
       sessionUuid: o.sessionUuid,
     });
     this.ready = new Promise((r) => {
@@ -824,13 +1203,21 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
       return;
     }
     client.on("snapshot", (e) => this.onSnapshot(e));
-    client.on("frame", (f: MagmuxFrame) => this.onFrame(f));
+    const gen = ++this.connectionGen;
+    client.on("frame", (f: MagmuxFrame) => this.onFrame(f, gen));
     client.on("exit", (e) => void this.onPaneExit(e));
     client.on("pane_closed", (e) => {
-      if (e?.pane === 0) this.paneClosed = true;
+      if (e?.pane !== 0) return;
+      this.paneClosed = true;
+      this.endGatePause?.();
     });
     client.on("disconnected", () => this.onDisconnected(client));
-    const caps = await client.request<{ version?: string; protocol?: number; verbs?: unknown }>({
+    const caps = await client.request<{
+      version?: string;
+      protocol?: number;
+      verbs?: unknown;
+      viewSocket?: unknown;
+    }>({
       type: "capabilities",
     });
     // The resize flag is set BEFORE this.client: a resize arriving in between sees a
@@ -844,6 +1231,7 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
     this.gateTrusted = false;
     this.gate = null;
     const magmuxVersion = caps.ok ? String(caps.result.version ?? "") : "";
+    this.magmuxVersion = magmuxVersion;
     if (caps.ok) {
       const v = magmuxVersion;
       if (caps.result.protocol !== 1 || !versionAtLeast(v, MIN_MAGMUX_VERSION)) {
@@ -855,58 +1243,170 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
         return;
       }
     }
+    // a path proven on the previous connection says nothing about this one
+    this.viewSock = null;
+    void this.checkViewSocket(client, caps.ok ? caps.result : null);
     // a size set while disconnected, or one whose reply was lost, is applied now
     this.lastSentSize = null;
+    this.resizeLostReplyResends = 0;
     if (this.supportsResize && !samePaneSize(this.appliedSize, this.desiredSize)) this.kickResize();
     await client.request({ type: "watch", pane: 0, mode: "frames", fps: WATCH_FPS });
-    // An `exit` pushed before this connection subscribed (a child that dies in its first
-    // milliseconds, or one that exited in a reconnect gap) is only visible in `list`.
-    const list = await client.request<{ panes?: Array<Record<string, unknown>> }>({ type: "list" });
-    const p0 = list.ok ? list.result.panes?.find((p) => p.pane === 0) : undefined;
-    if (typeof p0?.pid === "number" && !this.panePidValue) this.setPanePid(p0.pid);
-    if (p0?.dead === true && !this.paneExited) {
-      if (!reconnect) await this.nextFrame(500); // let the keyframe land: the final screen decides agent_rejected
-      void this.onPaneExit({ exitCode: p0.exitCode ?? null, lastLine: "" });
+    const bound = await this.awaitBoundPane(client, reconnect, magmuxVersion);
+    if (!bound) return;
+    this.noteTrusted(gen);
+    this.onGateList(client, bound);
+  }
+
+  /**
+   * Connection `gen` passed the binding check: its frames and gate readings count from now. A
+   * frame of it that arrived before the check is that connection's own picture of pane 0, so
+   * the box is known from this moment; otherwise from its first frame (`onFrame`).
+   */
+  private noteTrusted(gen: number): void {
+    this.trustedGen = gen;
+    this.trustEpoch++;
+    this.trustedFramesFrom = this.lastFrameGen === gen ? Date.now() : null;
+    this.gateTrusted = true;
+  }
+
+  /**
+   * The `list` result that passed the binding check, or null when this attach ends here: the
+   * pane failed, is dead or gone, or the connection or the session ended. `list` is read again
+   * only while pane 0 is declared and its input view is not published yet
+   * (`GateBindingCheck.unpublished`), until `gateWaitEnd`; then that check's detail fails the
+   * pane. The connection is not trusted meanwhile, so no gate reading is taken from it and
+   * nothing is typed.
+   */
+  private async awaitBoundPane(
+    client: MagmuxClient,
+    reconnect: boolean,
+    magmuxVersion: string
+  ): Promise<ListResult | null> {
+    let list = await client.request<ListResult>({ type: "list" });
+    let end: number | null = null;
+    for (;;) {
+      // An `exit` pushed before this connection subscribed (a child that dies in its first
+      // milliseconds, or one that exited in a reconnect gap) is only visible in `list`.
+      const p0 = list.ok ? list.result.panes?.find((p) => p.pane === 0) : undefined;
+      if (typeof p0?.pid === "number" && !this.panePidValue) this.setPanePid(p0.pid);
+      if (p0?.dead === true && !this.paneExited) {
+        if (!reconnect) await this.nextFrame(500); // let the keyframe land: the final screen decides agent_rejected
+        void this.onPaneExit({ exitCode: p0.exitCode ?? null, lastLine: "" });
+        return null;
+      }
+      const check = this.gateBindingOf(client, list, magmuxVersion);
+      if (!check) return null;
+      if (check.ok) return list.ok ? list.result : null;
+      if (!check.unpublished) return this.failGateBinding(check.detail);
+      end ??= this.gateWaitEnd();
+      const again = await this.relistBefore(client, end);
+      // whatever ended the wait decides; a reply that arrived with it is not acted on
+      if (this.gateWaitOver(client)) return null;
+      if (!again) return this.failGateBinding(check.detail);
+      list = again;
+    }
+  }
+
+  /** After a pause, another `list`; null when it is over or no answer arrived by `end`. */
+  private async relistBefore(
+    client: MagmuxClient,
+    end: number
+  ): Promise<MagmuxReply<ListResult> | null> {
+    const left = end - Date.now();
+    if (left <= 0 || this.gateWaitOver(client)) return null;
+    await this.gatePause(Math.min(GATE_INPUT_RETRY_MS, left));
+    const rest = end - Date.now();
+    if (rest <= 0 || this.gateWaitOver(client)) return null;
+    const list = await client.request<ListResult>({ type: "list" }, rest);
+    return !list.ok && list.code === "client_timeout" ? null : list;
+  }
+
+  /**
+   * When the wait for the input view ends: GATE_INPUT_WAIT_MS from now, or one tick before the
+   * boot or admission deadline when that is sooner, so the pane fails with the gate's own
+   * detail and not with the deadline's.
+   */
+  private gateWaitEnd(): number {
+    const deadline =
+      this.phase === "BOOTING"
+        ? this.bootClock() + (this.o.bootTimeoutMs ?? BOOT_TIMEOUT_MS)
+        : this.admission
+          ? this.recordWaitEnd(this.admission)
+          : Number.POSITIVE_INFINITY;
+    return Math.min(Date.now() + GATE_INPUT_WAIT_MS, deadline - TICK_MS);
+  }
+
+  /** Nothing is left to wait for: the connection, the pane or the session ended. */
+  private gateWaitOver(client: MagmuxClient): boolean {
+    return (
+      client.isClosed ||
+      this.client !== client ||
+      this.paneExited ||
+      this.paneClosed ||
+      this.reaping ||
+      isTerminalPhase(this.phase)
+    );
+  }
+
+  /** A pause `endGatePause` ends at once, leaving no timer. */
+  private gatePause(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        if (this.endGatePause === done) this.endGatePause = null;
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      this.endGatePause = done;
+    });
+  }
+
+  private failGateBinding(detail: string): null {
+    this.step(() => this.fire("pane_lost", { detail }));
+    return null;
+  }
+
+  /** The two-socket check for this connection; a failure leaves the session running unpublished. */
+  private async checkViewSocket(
+    client: MagmuxClient,
+    caps: ControlCapabilities | null
+  ): Promise<void> {
+    const check = await verifyViewSocket(caps, this.root, this.paneId);
+    if (this.client !== client || isTerminalPhase(this.phase)) return;
+    if (check.ok) {
+      this.viewSock = check.path;
+      this.scheduleChange();
       return;
     }
-    if (!this.verifyGateBinding(client, list, magmuxVersion) || !list.ok) return;
-    this.gateTrusted = true;
-    this.onGateList(client, list.result);
+    this.anomaly("view_socket_unverified");
+    log(`[pane] ${this.paneId} view socket unverified: ${check.detail}`);
   }
 
   /**
    * The binding check (architecture-v2 R1.0), on every attach: magmux's input gate is
    * trusted only for a pane it bound BY NAME to this session's id and transcript. Anything
    * else fails the pane; claudish never falls back to magmux's transcript discovery.
-   * True only when the gate of this connection may be read.
+   * null: nothing to decide on this connection (dropped, session over, or no pane 0).
    */
-  private verifyGateBinding(
+  private gateBindingOf(
     client: MagmuxClient,
-    list: MagmuxReply<{ panes?: Array<Record<string, unknown>> }>,
+    list: MagmuxReply<ListResult>,
     magmuxVersion: string
-  ): boolean {
+  ): GateBindingCheck | null {
     // dropped while asking: the redial attaches again and re-checks
-    if (client.isClosed || isTerminalPhase(this.phase)) return false;
-    if (!list.ok) {
-      this.step(() =>
-        this.fire("pane_lost", {
-          detail: `input_gate_unbound: magmux ${magmuxVersion || "?"} list failed (${list.code}: ${list.error}), so the binding of pane 0 is unknown`,
-        })
-      );
-      return false;
-    }
+    if (client.isClosed || isTerminalPhase(this.phase)) return null;
+    if (!list.ok)
+      return {
+        ok: false,
+        detail: `input_gate_unbound: magmux ${magmuxVersion || "?"} list failed (${list.code}: ${list.error}), so the binding of pane 0 is unknown`,
+      };
     // no pane 0: it is gone, and the exit path owns that
-    if (!list.result.panes?.some((p) => p.pane === 0)) return false;
-    const check = checkGateBinding(list.result, {
+    if (!list.result.panes?.some((p) => p.pane === 0)) return null;
+    return checkGateBinding(list.result, {
       sessionUuid: this.o.sessionUuid,
       transcriptPath: this.o.transcriptPath,
       magmuxVersion,
     });
-    if (!check.ok) {
-      this.step(() => this.fire("pane_lost", { detail: check.detail }));
-      return false;
-    }
-    return true;
   }
 
   /* ───────────────────────────── the input gate ───────────────────────────── */
@@ -982,8 +1482,11 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
     });
   }
 
-  private onFrame(f: MagmuxFrame): void {
+  private onFrame(f: MagmuxFrame, gen: number): void {
     if (f.pane !== undefined && f.pane !== 0) return;
+    this.lastFrameGen = gen;
+    if (this.trustedFramesFrom === null && gen === this.trustedGen && this.gateTrusted)
+      this.trustedFramesFrom = Date.now();
     const seq = this.screen.seq;
     this.screen = applyFrame(this.screen, f);
     if (this.screen.seq !== seq && !this.inResizeQuiet(this.screen.changedAt))
@@ -1002,6 +1505,7 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
       // a reading from before the drop says nothing about now
       this.gate = null;
       this.gateTrusted = false;
+      this.endGatePause?.();
     }
     if (this.reaping || !alive(this.magmux)) return;
     if (isTerminalPhase(this.phase)) return;
@@ -1020,7 +1524,8 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
           const c = await MagmuxClient.dial(this.sockPath);
           this.anomaly("socket_reconnected");
           await this.attach(c, true);
-          return;
+          // dropped during its attach: `onDisconnected` left the redial to this loop
+          if (!c.isClosed) return;
         } catch (e) {
           enoent = (e as MagmuxConnectError).errno === "ENOENT" ? enoent + 1 : 0;
           if (enoent >= 20) {
@@ -1068,6 +1573,7 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
     this.paneExited = true;
     this.exitCode = code;
     this.exitLastLine = lastLine;
+    this.endGatePause?.();
     // The final screen, with scrollback, so a long agent list cannot hide the refusal (L8).
     const slow = this.o.timings?.exitCaptureDelayMs;
     if (slow) await Bun.sleep(slow);
@@ -1076,12 +1582,12 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
         { type: "capture", pane: 0, offset: 200 },
         1000
       );
-      if (
-        cap.ok &&
-        agentRejectedLine(cap.result.text ?? "") &&
-        !agentRejectedLine(screenText(this.screen))
-      )
-        this.exitScrollback = cap.result.text ?? "";
+      if (cap.ok) {
+        this.exitCapture = cap.result.text ?? "";
+        this.exitCaptureAlt = cap.result.alt === true;
+        if (agentRejectedLine(this.exitCapture) && !agentRejectedLine(screenText(this.screen)))
+          this.exitScrollback = this.exitCapture;
+      }
     }
     this.step(() => this.applyExitPath(code));
   }
@@ -1175,9 +1681,11 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
       (this.framePending && since >= debounce) ||
       since >= this.t("pollBackstopMs", POLL_BACKSTOP_MS)
     ) {
+      this.syncCopyWatch(false);
       this.follower.poll();
       this.lastPollAt = now;
       this.framePending = false;
+      this.syncCopyWatch(true);
     }
     const view = this.follower.view();
     const off = view.current?.lastChatOffset ?? null;
@@ -1185,7 +1693,17 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
       this.lastChatOffset = off;
       this.lastChatSeenAt = now;
     }
+    this.noteWitnessCopies(view.current);
     return view;
+  }
+
+  /** A turn witnessed by k > 1 whole copies of its line (a doubled submit), counted once. */
+  private noteWitnessCopies(t: TurnView | null): void {
+    if (!t || t.index !== this.turnIndex || t.index === this.witnessCopiesTurn) return;
+    const k = t.witnessCopies;
+    if (k === null) return;
+    this.witnessCopiesTurn = t.index;
+    if (k > 1) this.anomaly(`witness_copies:${k}`);
   }
 
   private evaluate(): void {
@@ -1197,6 +1715,9 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
     switch (phase) {
       case "BOOTING":
         this.evalBoot();
+        break;
+      case "DIALOG":
+        this.evalDialog();
         break;
       case "ADMITTING":
         this.evalAdmission(view);
@@ -1217,6 +1738,7 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
       case "CANCELLED":
       case "TIMEOUT":
       case "EMPTY":
+      case "SHAPE_MISMATCH":
         break;
       default:
         assertNever(phase);
@@ -1394,11 +1916,27 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
   }
 
   /**
+   * When an admission expires: its deadline, or, once Enter was pressed with no proof
+   * (`still_in_box`, `unconfirmed`), the end of the wait for its record
+   * (`UNPROVEN_RECORD_WAIT_MS`). The created prompt's wait ends no later than boot and admission
+   * together after the session started: `team` run returns only when every slot has left
+   * STARTING, and that is its bound. Never before the admission's own deadline.
+   */
+  private recordWaitEnd(adm: Admission): number {
+    if (!enterPressedUnproven(adm)) return adm.deadline;
+    const wait = adm.startedAt + this.t("unprovenRecordWaitMs", UNPROVEN_RECORD_WAIT_MS);
+    const cap = adm.initial
+      ? this.bootClock() + BOOT_TIMEOUT_MS + ADMIT_TIMEOUT_MS
+      : Number.POSITIVE_INFINITY;
+    return Math.max(adm.deadline, Math.min(wait, cap));
+  }
+
+  /**
    * Boot (architecture-v2 §6.2): ready is magmux's `input.ready`, which already requires the
    * box and a raw terminal both still for 1 s and Claude Code's boot stdin reset seen (or
-   * 3.5 s since the terminal went raw). What blocks boot is the gate's dialog kind, named
-   * from the screen's words only where the gate has no kind for it. Nothing is ever
-   * accepted: no key is sent while booting.
+   * 3.5 s since the terminal went raw). A static screen the gate does not call ready is
+   * read as a boot dialog (`bootDialogStep`): one on the closed safe list gets ONE Enter on
+   * its default, every other one waits in DIALOG for the caller's answer.
    */
   private evalBoot(): void {
     const now = Date.now();
@@ -1409,12 +1947,9 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
     }
     const staticFor = this.screen.seq === 0 ? 0 : now - this.screen.changedAt;
     const settled = staticFor >= this.t("bootStaticMs", BOOT_STATIC_MS);
-    const block = g && settled ? this.bootBlock(g) : null;
-    if (block) {
-      this.fire(block.ev, { detail: block.detail });
-      return;
-    }
-    if (now - this.startedAtMs >= (this.o.bootTimeoutMs ?? BOOT_TIMEOUT_MS)) {
+    if (g && settled && this.bootDialogStep(g)) return;
+    const elapsedMs = now - this.bootClock();
+    if (elapsedMs >= (this.o.bootTimeoutMs ?? BOOT_TIMEOUT_MS)) {
       const blocked =
         this.screen.seq > 0 &&
         settled &&
@@ -1423,35 +1958,314 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
       const gate = g
         ? `gate: ${g.reason ?? "ready"}${g.detail ? ` (${g.detail})` : ""}`
         : "gate: unknown";
+      // A child that never drew a frame has no screen tail; say that instead of an empty line.
+      const evidence =
+        this.screen.seq === 0
+          ? `Claude Code drew nothing in ${Math.round(elapsedMs / 1000)} s`
+          : screenTailOf(this.screen);
       this.fire("boot_deadline", {
         reason: blocked ? "boot_blocked" : "boot_timeout",
-        detail: `${screenTailOf(this.screen)}\n${gate}`,
+        detail: `${evidence}\n${gate}`,
       });
     }
   }
 
+  /** Where the boot bound counts from: the session's start, or the last boot dialog's close. */
+  private bootClock(): number {
+    return this.bootClockFrom ?? this.startedAtMs;
+  }
+
   /**
-   * A static boot screen the gate does not call ready: a boot dialog kind fails
-   * `first_run_dialog` with the dialog's words; otherwise the screen names it — a named
-   * first-run marker is `first_run_dialog` (magmux files a reworded boot dialog under
-   * `select`); vim mode, `select` or another dialog kind is `boot_blocked`; a reason with no
-   * kind (`starting`, `no_input_box`, …) blocks only on choice markers (`Press Enter to
-   * continue`, the unnamed MCP-server prompt), which magmux has no kind for.
-   * null: nothing names a blocking screen, so boot keeps waiting for its deadline.
+   * A static boot screen the gate does not call ready. Vim mode fails `boot_blocked`. A dialog
+   * (a `dialog:<kind>` reason, or a reason with no kind over a screen that reads as one) is
+   * classified (`classifyBootDialog`): a safe-list dialog not pressed before gets one Enter on
+   * its `❯` default and boot keeps waiting. Any other dialog, or a safe one still drawn after
+   * its press, is the caller's: with `dialogAnswerable` it moves to DIALOG, and without it the
+   * session fails as no caller could answer (`bootBlock`). A dialog whose options cannot be read
+   * fails `boot_blocked` with its words. Nothing is judged while a dialog key's reply is
+   * pending, or before a frame newer than the one the key was written on, unless no such frame
+   * came within the static window after the reply (`keyBroughtNoFrame`). False: nothing names a
+   * blocking screen, so boot keeps waiting for its deadline.
    */
+  private bootDialogStep(g: GateInput): boolean {
+    if (this.dialogKeyPending) return false;
+    if (this.awaitingKeyFrame()) {
+      // the dialog is judged only on a frame of the connection whose binding passed
+      if (!this.keyFrameOverdue() || this.lastFrameGen !== this.trustedGen) return false;
+      return this.keyBroughtNoFrame();
+    }
+    if (g.reason === "vim_mode") {
+      this.fire("boot_blocked", { detail: "vim editing mode is on (-- INSERT -- under the box)" });
+      return true;
+    }
+    const dialogReason = g.reason?.startsWith("dialog:") === true;
+    const kindless = g.reason !== null && GATE_KINDLESS_REASONS.has(g.reason);
+    if (!dialogReason && !kindless) return false;
+    const named = nameBootScreen(this.screen);
+    const cls = classifyBootDialog(g, this.screen);
+    if (!dialogReason && named.kind === "booting" && cls.dialog === null) return false;
+    if (cls.class === "safe" && !this.dialogHeadersPressed.has(cls.dialog.header)) {
+      // the press waits for a connection whose binding passed and whose frame is in hand
+      if (!this.dialogKeysReady()) return false;
+      this.pressDialogDefault(cls.name, cls.dialog);
+      return true;
+    }
+    const dialog = cls.dialog;
+    if (!this.o.dialogAnswerable) return this.failUnanswerable(g);
+    if (!dialog) {
+      const words = named.kind === "booting" ? dialogText(this.screen) : named.text;
+      this.fire("boot_blocked", { detail: words || screenText(this.screen) });
+      return true;
+    }
+    this.waitForDialogAnswer(dialog);
+    return true;
+  }
+
+  /**
+   * A boot dialog key's reply came and no newer frame followed within the static window: the
+   * dialog is still drawn. The caller is asked (the unconfirmed-key lock released), or, with
+   * nobody to answer, the session fails `first_run_dialog` with the dialog's words. Never left
+   * to the 90 s boot deadline.
+   */
+  private keyBroughtNoFrame(): boolean {
+    const dialog = readBootDialog(this.screen);
+    this.dialogKeyUnconfirmed = false;
+    this.dialogKeySeq = -1;
+    if (this.o.dialogAnswerable && dialog) {
+      this.waitForDialogAnswer(dialog);
+      return true;
+    }
+    this.fire("boot_dialog", { detail: dialog?.text || screenText(this.screen) });
+    return true;
+  }
+
+  /**
+   * A boot dialog nobody can answer (`dialogAnswerable` off): a boot dialog kind or a named
+   * first-run marker fails `first_run_dialog`; vim mode, `select` or another dialog kind, or an
+   * unnamed choice screen under a reason with no kind, fails `boot_blocked`. Each with the
+   * dialog's words in detail. False: nothing names a blocking screen.
+   */
+  private failUnanswerable(g: GateInput): boolean {
+    const block = this.bootBlock(g);
+    if (!block) return false;
+    this.fire(block.ev, { detail: block.detail });
+    return true;
+  }
+
   private bootBlock(g: GateInput): { ev: "boot_dialog" | "boot_blocked"; detail: string } | null {
     if (g.dialog && BOOT_DIALOG_KINDS.has(g.dialog))
       return { ev: "boot_dialog", detail: dialogText(this.screen) };
     const named = nameBootScreen(this.screen);
-    // the gate is not ready and the screen is static: a named first-run dialog is that dialog
     if (named.kind === "dialog") return { ev: "boot_dialog", detail: named.text };
-    if (g.reason === "vim_mode")
-      return { ev: "boot_blocked", detail: "vim editing mode is on (-- INSERT -- under the box)" };
     if (g.reason?.startsWith("dialog:"))
       return { ev: "boot_blocked", detail: screenText(this.screen) };
     if (named.kind === "choice" && g.reason !== null && GATE_KINDLESS_REASONS.has(g.reason))
       return { ev: "boot_blocked", detail: named.text };
     return null;
+  }
+
+  /**
+   * One Enter on a safe-list dialog's `❯` default. Booting goes on: the press redraws the
+   * screen, and boot judges again only once a newer frame is static. A press with no reply or
+   * an error reply is never retried: with a caller it is asked once the dialog stays drawn, and
+   * with nobody to answer the session fails `boot_blocked`.
+   */
+  private pressDialogDefault(name: string, dialog: BootDialog): void {
+    this.dialogHeadersPressed.add(dialog.header);
+    const chosen = dialog.options[dialog.defaultIndex] ?? "";
+    void this.dialogKey("enter").then((r) => {
+      if (r === "ok") {
+        this.dialogsDriven.push({
+          name,
+          header: redactSecrets(dialog.header),
+          chosen: redactSecrets(chosen),
+        });
+        this.scheduleChange();
+        return;
+      }
+      // nothing was written: a later tick may press it
+      if (r === "unwritten") this.dialogHeadersPressed.delete(dialog.header);
+      else if (this.phase === "BOOTING" && !this.o.dialogAnswerable)
+        this.step(() => this.fire("boot_blocked", { detail: dialog.text }));
+    });
+  }
+
+  /**
+   * A key may be written to a boot dialog: the connection passed its binding check, the screen
+   * in hand arrived on it, input is not withheld, and no earlier dialog key is waiting for its
+   * reply. A key judged against a frame of an older connection may land on another screen.
+   */
+  private dialogKeysReady(): boolean {
+    return (
+      this.trustedConnection() &&
+      this.lastFrameGen === this.trustedGen &&
+      !this.keysWithheld() &&
+      !this.dialogKeyPending
+    );
+  }
+
+  /** No frame newer than the one the last boot dialog key was written on has arrived. */
+  private awaitingKeyFrame(): boolean {
+    return this.screen.seq <= this.dialogKeySeq;
+  }
+
+  /** The last dialog key's reply came the static window ago, and still no newer frame. */
+  private keyFrameOverdue(): boolean {
+    const at = this.dialogKeyRepliedAt;
+    return (
+      this.awaitingKeyFrame() &&
+      at !== null &&
+      Date.now() - at >= this.t("bootStaticMs", BOOT_STATIC_MS)
+    );
+  }
+
+  /** An unconfirmed dialog key still locks answers: no newer frame, and not overdue yet. */
+  private dialogKeyLocked(): boolean {
+    return this.dialogKeyUnconfirmed && this.awaitingKeyFrame() && !this.keyFrameOverdue();
+  }
+
+  /**
+   * Every key written to a boot dialog: one write at a time, only when `dialogKeysReady`, the
+   * frame it was written on recorded, so boot does not judge that frame's dialog again
+   * (`bootDialogStep`). `unwritten`: nothing was sent; `unconfirmed`: sent with no reply or an
+   * error reply, so whether it arrived is not known.
+   */
+  private async dialogKey(k: string | string[]): Promise<"ok" | "unwritten" | "unconfirmed"> {
+    const c = this.client;
+    if (!c || !this.dialogKeysReady()) return "unwritten";
+    this.dialogKeyPending = true;
+    this.dialogKeySeq = this.screen.seq;
+    this.dialogKeyRepliedAt = null;
+    this.dialogKeyUnconfirmed = false;
+    let ok = false;
+    try {
+      const msg = { type: "send", pane: 0, keys: Array.isArray(k) ? k : [k], enter: false };
+      ok = (await this.writeInput(c, { ...msg, noGate: true }, 10_000)).ok;
+    } catch {
+      ok = false;
+    } finally {
+      this.dialogKeyPending = false;
+      this.dialogKeyRepliedAt = Date.now();
+      this.dialogKeyUnconfirmed = !ok;
+    }
+    return ok ? "ok" : "unconfirmed";
+  }
+
+  /** Publish the dialog read from the screen as the one waiting: redacted, under a new id. */
+  private publishDialog(raw: BootDialog): WaitingDialog {
+    this.dialogsShown++;
+    this.bootDialogRaw = raw;
+    this.bootDialog = { ...redactDialog(raw), id: `${this.paneId}-dialog-${this.dialogsShown}` };
+    return this.bootDialog;
+  }
+
+  private waitForDialogAnswer(dialog: BootDialog): void {
+    this.publishDialog(dialog);
+    this.fire("boot_dialog_wait");
+  }
+
+  /**
+   * DIALOG: nothing here runs on a timer of its own, and no key is pressed. When the dialog's
+   * words change under the same header (a path redrawn), it is published again with a new id.
+   * The gate turning ready resumes booting at once. Any other screen (the dialog answered in a
+   * viewer, closed on its own, or a frame mid-redraw) resumes it only once that screen has been
+   * static for the boot static window: one passing frame is not an answer.
+   */
+  private evalDialog(): void {
+    if (this.answeringDialog || this.screen.seq === 0) return;
+    const g = this.gateNow();
+    if (g?.ready) {
+      this.leaveDialog();
+      this.evalBoot();
+      return;
+    }
+    const shown = readBootDialog(this.screen);
+    const raw = this.bootDialogRaw;
+    if (raw && shown && shown.header === raw.header) {
+      if (!sameDialog(shown, raw)) {
+        this.publishDialog(shown);
+        this.scheduleChange();
+      }
+      return;
+    }
+    if (Date.now() - this.screen.changedAt < this.t("bootStaticMs", BOOT_STATIC_MS)) return;
+    this.leaveDialog();
+  }
+
+  /** DIALOG → BOOTING with a fresh boot bound. */
+  private leaveDialog(): void {
+    if (!this.fire("dialog_answered")) return;
+    this.bootDialog = null;
+    this.bootDialogRaw = null;
+    this.bootClockFrom = Date.now();
+  }
+
+  /**
+   * null when the screen still shows the waiting dialog (`raw`); otherwise `dialog_changed`, with
+   * the dialog now on screen published under a new id when one is readable.
+   */
+  private dialogStillShown(raw: BootDialog): DialogAnswer | null {
+    const shown = readBootDialog(this.screen);
+    if (shown && sameDialog(shown, raw)) return null;
+    if (!shown) return { ok: false, reason: "dialog_changed" };
+    const current = this.publishDialog(shown);
+    this.scheduleChange();
+    return { ok: false, reason: "dialog_changed", dialog: current };
+  }
+
+  /** What a dialog key that was not confirmed answers. */
+  private static keyRefusal(r: "unwritten" | "unconfirmed"): DialogAnswer {
+    return { ok: false, reason: r === "unwritten" ? "not_ready" : "key_unconfirmed" };
+  }
+
+  async answerDialog(label: string, dialogId: string): Promise<DialogAnswer> {
+    if (isTerminalPhase(this.phase)) return { ok: false, reason: "terminal" };
+    const dialog = this.bootDialog;
+    const raw = this.bootDialogRaw;
+    if (this.phase !== "DIALOG" || !dialog || !raw || this.answeringDialog)
+      return { ok: false, reason: "no_dialog" };
+    if (typeof dialogId !== "string" || dialogId === "")
+      return { ok: false, reason: "dialog_id_required", dialog };
+    if (dialogId !== dialog.id) return { ok: false, reason: "dialog_changed", dialog };
+    const target = optionIndexOf(dialog.options, label);
+    if (target < 0) return { ok: false, reason: "unknown_option", options: [...dialog.options] };
+    if (this.dialogKeyLocked()) return { ok: false, reason: "key_unconfirmed" };
+    if (!this.dialogKeysReady()) return { ok: false, reason: "not_ready" };
+    const chosen = dialog.options[target] as string;
+    const stillWaiting = () => this.phase === "DIALOG" && this.bootDialog === dialog;
+    const gone = (): DialogAnswer => ({
+      ok: false,
+      reason: isTerminalPhase(this.phase) ? "terminal" : "no_dialog",
+    });
+    this.answeringDialog = true;
+    try {
+      const changed = this.dialogStillShown(raw);
+      if (changed) return changed;
+      const from = readBootDialog(this.screen)?.defaultIndex ?? raw.defaultIndex;
+      const moves = target - from;
+      if (moves !== 0) {
+        const arrows = Array.from({ length: Math.abs(moves) }, () => (moves > 0 ? "down" : "up"));
+        const r = await this.dialogKey(arrows);
+        if (r !== "ok") return PaneSessionImpl.keyRefusal(r);
+      }
+      const selected = () => {
+        const now = readBootDialog(this.screen);
+        return now !== null && sameDialog(now, raw) && now.defaultIndex === target;
+      };
+      if (moves !== 0)
+        await this.waitFor(() => !stillWaiting() || selected(), DIALOG_SELECT_WAIT_MS);
+      if (!stillWaiting()) return gone();
+      const before = this.dialogStillShown(raw);
+      if (before) return before;
+      if (!selected()) return { ok: false, reason: "not_selected" };
+      const r = await this.dialogKey("enter");
+      if (r !== "ok") return PaneSessionImpl.keyRefusal(r);
+      if (!stillWaiting()) return gone();
+      this.step(() => this.leaveDialog());
+      return { ok: true, chosen };
+    } finally {
+      this.answeringDialog = false;
+    }
   }
 
   private bootReady(): void {
@@ -1484,7 +2298,7 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
 
   /** IDLE (or boot-ready) with a queued item: admit synchronously, then deliver. */
   private pump(): void {
-    if (isTerminalPhase(this.phase) || this.admission) return;
+    if (isTerminalPhase(this.phase) || this.admission || this.controlPending) return;
     if (this.q.items.length === 0) return;
     const d = nextQueueDecision(this.q, Date.now(), this.phase, this.canDeliver);
     if (this.phase === "IDLE") {
@@ -1508,6 +2322,7 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
       (this.phase === "QUESTION" || this.phase === "PERMISSION") &&
       d.pressEscape &&
       this.escapeArmed &&
+      !this.keysWithheld() &&
       this.escapeSentAt === null
     ) {
       // Esc declines the dialog AND interrupts the turn; it settles through path I (D17).
@@ -1554,6 +2369,11 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
   private readonly canDeliver = (text: string): boolean =>
     !text.trimStart().startsWith("/") && deliveryRefusal(text, this.o.readAvailable) === null;
 
+  /** No Read tool: the only delivery whose typed text is not the caller's own (`normalizedLine`). */
+  private noteNormalized(plan: Delivery): void {
+    if (plan.mode === "typed" && plan.normalized) this.anomaly("typed_normalized");
+  }
+
   private startAdmission(item: QueueItem, initial: boolean): void {
     const text = item.text;
     // §7.2 L1: both counters change here, when the item leaves the queue
@@ -1569,35 +2389,33 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
       this.hooks?.noteDelivered?.(item);
       this.anomaly("hook_injection_delivered");
     }
-    this.follower.poll();
-    this.lastPollAt = Date.now();
+    // through the copy watch: a record of a copy remembered just now is read as that copy's
+    this.pollFollower(true);
     const offset = this.follower.size(); // mark BEFORE deliver: the single turn boundary
     const index = ++this.turnIndex;
     const plan = planDelivery(text, this.turnDir, index, this.o.readAvailable);
     this.currentDelivery = plan;
+    this.noteNormalized(plan);
     this.turnSource = "transcript";
     this.screenTurn = null;
     this.rewakeOfSettled = false;
     this.settledChatOffset = null;
+    this.settledOnShadow = false;
     this.turnAcceptedAt = null;
     this.witnessMissingCounted = false;
     this.abandonedIndex = null;
     if (plan.mode === "refused" || plan.mode === "control") {
       this.anomaly(`delivery_refused:${plan.mode === "refused" ? plan.reason : "control"}`);
-      this.admission = null;
-      if (item.kind === "hook") {
-        this.hookAdmissionFailed(item);
-        return;
-      }
-      this.fire(initial ? "admit_deadline" : "admit_abandoned", {
-        detail: plan.mode === "refused" ? plan.reason : undefined,
-      });
+      this.failAdmissionUntyped(item, initial, plan.mode === "refused" ? plan.reason : undefined);
       return;
     }
     try {
       writeTurnFile(plan);
     } catch (e) {
+      // a pointer to a file that is not there would be typed for nothing: fail, as the driver does
       this.anomaly(`turn_file_failed:${e instanceof Error ? e.message : String(e)}`);
+      this.failAdmissionUntyped(item, initial, "turn_file_failed");
+      return;
     }
     const delivery =
       (plan.mode === "file" || plan.mode === "command") &&
@@ -1613,9 +2431,24 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
       plan,
       initial,
       bound: this.admitBoundMs(initial),
+      mark: offset,
     });
     this.admission = adm;
     void this.runAdmission(adm);
+  }
+
+  /** An admission that typed nothing ends here: a hook item is dropped, a caller's fails. */
+  private failAdmissionUntyped(
+    item: QueueItem,
+    initial: boolean,
+    detail: string | undefined
+  ): void {
+    this.admission = null;
+    if (item.kind === "hook") {
+      this.hookAdmissionFailed(item);
+      return;
+    }
+    this.fire(initial ? "admit_deadline" : "admit_abandoned", { detail });
   }
 
   /** This admission is still the live one: nothing accepted, expired or ended it meanwhile. */
@@ -1627,16 +2460,17 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
    * The admission loop (architecture-v2 §5.3, R1.4): at most one gated send in flight, each
    * sized so that its client timeout ends by the admission deadline, and every reply handled
    * by the exhaustive switch of `onSendOutcome`. magmux's gate presses Enter only on a box
-   * holding exactly the line; claudish never reads the box to decide a retype, never resends
-   * a SUBMIT whose reply was lost or that may have been submitted, and never accepts on the
-   * screen. Claudish's own transcript witness accepts in `evalAdmission` whatever the loop is
+   * holding exactly the line; claudish reads the box only to WITHHOLD a retype while a copy
+   * may sit unread (`awaitDraw`), never resends a SUBMIT whose reply was lost or that may have
+   * been submitted, and never accepts on the screen. Claudish's own transcript witness accepts in `evalAdmission` whatever the loop is
    * doing ("the witness always wins"); the loop sees that at its next check and stops.
    *
    * The loop ends with no decision when Enter may have been pressed unproven
    * (`submittedUnproven`), when a stop row decided (`stopped`), or when no attempt fits
-   * before the deadline; `evalAdmission` then expires the admission at its deadline.
+   * before the deadline; `evalAdmission` then expires the admission (`recordWaitEnd`).
    */
   private async runAdmission(adm: Admission): Promise<void> {
+    this.inheritUnreadCopy(adm);
     try {
       while (this.admitting(adm) && adm.submittedUnproven === null && !adm.stopped) {
         if (Date.now() >= adm.deadline) return;
@@ -1645,8 +2479,8 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
           await this.pause(adm, TICK_MS);
           continue;
         }
-        if (!this.client || !this.gateTrusted) {
-          await this.awaitTrustedClient(adm);
+        if (this.needsConnectionStep(adm)) {
+          await this.connectionStep(adm);
           continue;
         }
         // a stop row, an ended admission or a wait re-checks from the top of the loop
@@ -1658,10 +2492,43 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
     }
   }
 
+  /**
+   * The loop waits for a trusted connection, or returns the view to the live bottom. No ctrl-End
+   * goes while a copy may be unread (`keysWithheld`) or this admission's own copy is still being
+   * drawn: it runs at a later step, once that wait has resolved.
+   */
+  private needsConnectionStep(adm: Admission): boolean {
+    if (!this.trustedConnection()) return true;
+    if (this.keysWithheld() || adm.awaitingDraw !== null) return false;
+    return this.needsAdmissionLiveBottom(adm);
+  }
+
+  /**
+   * A view the caller scrolled up goes back to the live bottom before the prompt: once per
+   * admission per trusted connection. A failed or unconfirmed ctrl-End never blocks the
+   * prompt (a submit snaps the view to the bottom, measured).
+   */
+  private needsAdmissionLiveBottom(adm: Admission): boolean {
+    if (adm.liveBottomClient === this.client) return false;
+    adm.liveBottomClient = this.client;
+    return !isLiveBottom(this.scrollPos);
+  }
+
+  /** An open connection whose binding check passed: the only one claudish writes to. */
+  private trustedConnection(): boolean {
+    return !!this.client && !this.client.isClosed && this.gateTrusted;
+  }
+
+  /** Wait for a trusted connection, else return the view to the live bottom on it. */
+  private connectionStep(adm: Admission): Promise<void> {
+    if (!this.trustedConnection()) return this.awaitTrustedClient(adm);
+    return this.returnToLiveBottom(Math.max(0, adm.deadline - Date.now()));
+  }
+
   /** Nothing is written while disconnected: the redial's attach re-checks the binding first. */
   private awaitTrustedClient(adm: Admission): Promise<void> {
     return this.waitFor(
-      () => !this.admitting(adm) || (!!this.client && this.gateTrusted),
+      () => !this.admitting(adm) || this.trustedConnection(),
       Math.max(0, adm.deadline - Date.now())
     );
   }
@@ -1676,20 +2543,27 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
     const step = adm.step;
     const shape = sendShape(step, adm.line);
     const rt = readyTimeoutFor(step, adm.line, adm.deadline - Date.now());
-    if (rt === null) return false;
+    if (rt === null) {
+      // the loop ends here and the admission waits for its deadline: say why nothing was sent
+      this.anomaly(`send_no_room:${step}`);
+      return false;
+    }
     const timeout = sendBudgetMs({ ...shape.budget, readyTimeoutMs: rt }) + SEND_CLIENT_SLACK_MS;
+    // from its first send on, a record of its own line may be this turn's
+    this.follower.holdTurn(false);
     const sentAt = Date.now();
     adm.inFlight = true;
     adm.attempts++;
     let reply: MagmuxReply;
     try {
-      reply = await c.request({ ...shape.msg, readyTimeoutMs: rt }, timeout);
+      reply = await this.writeInput(c, { ...shape.msg, readyTimeoutMs: rt }, timeout);
     } finally {
       adm.inFlight = false;
     }
     const out = classifySendReply(reply);
     adm.last = out;
     this.noteLastSend(out, adm.attempts);
+    this.noteTyping(adm, step, out);
     // the witness accepted it, or the session ended, while the send was out
     if (!this.admitting(adm)) return false;
     await this.onSendOutcome(adm, out, step, { client: c, until: sentAt + timeout });
@@ -1717,9 +2591,8 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
           this.stopAdmission(adm, "magmux answered in_box to a send that carried an Enter");
           return;
         }
-        if (out.retyped) this.anomaly(`gate_retyped:${out.retypeCause ?? "unknown"}`);
-        await this.menuCheck(adm);
-        adm.step = "enter";
+        if (await this.menuCheck(adm)) adm.step = "enter";
+        else await this.menuWait(adm);
         return;
       case "busy":
         await this.onBusy(adm, out, step);
@@ -1735,10 +2608,12 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
       case "reply_lost":
         this.anomaly("send_reply_lost");
         if (step === "type") {
-          // R1.5.3: a TYPE presses no Enter, so its text is cleared and typed again, once the
-          // delivery behind the lost reply can no longer be typing
+          // a TYPE presses no Enter, but whether Claude Code read its text is unknown (the
+          // reply's timeout bounds magmux, not Claude Code): as after a mismatch, nothing is
+          // cleared or typed until the box has settled; a clear then still waits out the lost
+          // delivery on a new connection (R1.5.3)
           adm.lostType = sent;
-          markClearFirst(adm);
+          startDrawWait(adm);
           return;
         }
         // magmux carries the delivery on, Enter included: never resent; the witness decides
@@ -1769,7 +2644,6 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
   private onGateAccepted(adm: Admission, out: Extract<SendOutcome, { kind: "accepted" }>): void {
     if (out.accept === "resent_enter") this.anomaly("gate_resent_enter");
     if (out.accept === "submitted_by_other") this.anomaly("gate_submitted_by_other");
-    if (out.retyped) this.anomaly(`gate_retyped:${out.retypeCause ?? "unknown"}`);
     if (out.dismissed.length > 0) this.anomaly("gate_dismissed_unexpected");
     if (out.evidence === "transcript") {
       this.anomaly("gate_transcript_evidence");
@@ -1790,7 +2664,7 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
   ): Promise<void> {
     const reason = out.reason || "unknown";
     if (this.stopOnGateBlock(adm, reason, out.dialog)) return;
-    if (out.dialog === "select" && step === "enter") {
+    if (out.dialog === "select" && step === "enter" && adm.plan.mode === "command") {
       // the command's own Enter met a picker or panel: dismiss it (§5.4 `panelStep`)
       this.noteOnce(adm, "gate_dialog_at_admission:select");
       adm.panel = { showingSince: null, escaped: false, entered: false };
@@ -1799,10 +2673,18 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
     if (out.dialog) {
       // a re-woken turn owns the dialog; evalIdle/evalRunning see it
       this.noteOnce(adm, `gate_dialog_at_admission:${out.dialog}`);
+      // text typed before the dialog opened may sit unread behind it: nothing is cleared or
+      // typed until the box, once located again, has settled (`awaitDraw`)
+      if (out.typed) {
+        this.noteStoppedTyping(adm, out);
+        startDrawWait(adm);
+      }
     } else if (out.typed) {
-      // the box may hold all or part of the text: the next send's precondition clears it
+      // all or part of the text may be in Claude Code's input, read or not: as after a
+      // mismatch, nothing is cleared or typed until the box has settled
       this.anomaly("gate_typed_withheld");
-      markClearFirst(adm);
+      this.noteStoppedTyping(adm, out);
+      startDrawWait(adm);
     } else if (reason === "box_not_empty") {
       this.anomaly("gate_box_not_empty");
       markClearFirst(adm);
@@ -1856,15 +2738,60 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
   }
 
   /**
-   * The preconditions of a send that types: leftover text cleared, then the pre-check. A
-   * command's Enter types nothing and has none.
+   * The preconditions of a send: after a mismatch whose box stayed empty, the box showing
+   * text (`awaitDraw`); then, for a send that types, leftover text cleared and the pre-check.
+   * A command's Enter types nothing and has no other.
    */
   private async beforeSend(adm: Admission): Promise<"send" | "stopped" | "waited"> {
+    if (adm.awaitingDraw !== null) {
+      // the box stayed empty after a send: nothing is typed or cleared until it shows text
+      await this.awaitDraw(adm);
+      return "waited";
+    }
     if (adm.step === "enter") return "send";
-    // R1.5.2 / R1.5.3: clear leftover text BEFORE a send that types
-    await this.clearLeftover(adm);
+    // no send fits once the clear has taken its time: nothing is cleared, so the box keeps what
+    // it shows. The pre-check still stops on vim mode or a boot dialog at once; otherwise a send
+    // that would fit only without the clear would type behind the leftover, so the loop waits
+    // until none fits at all, and `attemptOnce` says why nothing was sent and ends the loop
+    if (!this.roomAfterClear(adm)) {
+      const pre = await this.precheckGate(adm);
+      if (pre !== "send") return pre;
+      await this.waitFor(
+        () =>
+          !this.admitting(adm) ||
+          readyTimeoutFor(adm.step, adm.line, adm.deadline - Date.now()) === null,
+        Math.max(0, adm.deadline - Date.now())
+      );
+      if (!this.admitting(adm)) return "stopped";
+      // a dialog or vim mode that appeared during the wait stops on its own reason
+      return this.precheckGate(adm);
+    }
+    // R1.5.2 / R1.5.3: clear leftover text BEFORE a send that types; a clear whose keys were
+    // not sent types nothing behind it, and the loop clears again
+    const cleared = await this.clearLeftover(adm);
     if (!this.admitting(adm)) return "stopped";
+    if (!cleared) {
+      await this.pause(adm, BUSY_RETRY_MS);
+      return "waited";
+    }
     return this.precheckGate(adm);
+  }
+
+  /**
+   * Whether a send of the current step still fits after `clearLeftover` has taken its longest:
+   * a lost TYPE on another connection waited out, then for `clearFirst` the wait for a newer
+   * reading (`clearOwnLeftover`), then the wait for a fresh `ready` after the keys (`clearBox`),
+   * plus one `GATE_POLL_MS` for the ctrl-u reply's round trip and the waits' last poll.
+   */
+  private roomAfterClear(adm: Admission): boolean {
+    const lost = adm.lostType;
+    let cost =
+      lost && (lost.client !== this.client || lost.client.isClosed)
+        ? Math.max(0, lost.until - Date.now())
+        : 0;
+    if (adm.clearFirst) cost += CLEAR_WAIT_MS + GATE_POLL_MS + CLEAR_WAIT_MS + GATE_POLL_MS;
+    else if (this.gateNow()?.reason === "box_not_empty") cost += CLEAR_WAIT_MS + GATE_POLL_MS;
+    return readyTimeoutFor(adm.step, adm.line, adm.deadline - Date.now() - cost) !== null;
   }
 
   /** `not_accepted`: Enter withheld (`text_mismatch`, `empty_box`) or pressed (the other two). */
@@ -1883,16 +2810,19 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
           return;
         }
         this.anomaly("gate_text_mismatch");
-        markClearFirst(adm);
-        if (adm.plan.mode === "command") adm.step = "type";
-        // magmux's verify settle: a late draw lands before the box is read again
-        await this.pause(adm, MISMATCH_SETTLE_MS);
+        if (mismatchBoxStayedEmpty(out)) this.noteOnce(adm, "gate_text_mismatch_box_empty");
+        this.noteStoppedTyping(adm, out);
+        // Empty or not, part of this copy may sit unread in Claude Code's input queue: magmux
+        // types in short writes, and Claude Code can draw the first and stop reading. A ctrl-u
+        // or a new copy would queue behind that tail and be read with it in one long read, so
+        // the box's settled text decides (`awaitDraw`)
+        startDrawWait(adm);
         return;
       case "empty_box":
         if (step === "enter") {
-          // R1.1: the typed command left the box without claudish's Enter, so it may have
-          // run; retyping it is the D-B duplicate in another form
-          this.anomaly("gate_command_left_box");
+          // R1.1: the text left the box without claudish's Enter, so it may have been
+          // submitted (a command run); typing it again is the D-B duplicate in another form
+          this.anomaly(leftBoxAnomaly(adm.plan));
           adm.submittedUnproven = "maybe_submitted_by_other";
           return;
         }
@@ -1900,29 +2830,341 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
         await this.pause(adm, BUSY_RETRY_MS);
         return;
       case "still_in_box":
-        // Enter was pressed and ignored, the text proven present
+        // Enter was pressed and the line is still in the box: Claude Code may not have read
+        // the Enter yet. Any byte sent now queues behind it and is read after it, so a ctrl-u
+        // would clear nothing and a second copy would be submitted too: nothing is sent, and
+        // only the line's own record accepts it
         if (this.witnessNow()) {
           this.acceptAdmission(adm);
           return;
         }
         this.anomaly("gate_still_in_box");
-        if (adm.stuckRetried) {
-          adm.submittedUnproven = "still_in_box_twice";
-          return;
-        }
-        adm.stuckRetried = true;
-        await this.clearBox(adm);
-        if (adm.plan.mode === "command") adm.step = "type";
+        adm.submittedUnproven = "still_in_box";
         return;
       case "unconfirmed":
         // Enter was pressed with no attributable evidence: never retyped
         this.anomaly("gate_unconfirmed");
         adm.submittedUnproven = "unconfirmed";
-        if (step === "enter") adm.panel = { showingSince: null, escaped: false, entered: true };
+        if (step === "enter" && adm.plan.mode === "command")
+          adm.panel = { showingSince: null, escaped: false, entered: true };
         return;
       default:
         assertNever(out.reason);
     }
+  }
+
+  /**
+   * While a copy may sit unread in Claude Code's input queue (`awaitingDraw`): after any
+   * `text_mismatch` reply that may not have been submitted, the box empty or not, and at the
+   * start of an admission that follows one that expired so (`leftoverOf`, `unreadCopy`).
+   * magmux types a line in short writes, and Claude Code can draw the first and then stop
+   * reading stdin (measured under concurrent boot: a box drawn empty for about 20 s). Every
+   * byte sent meanwhile queues unread behind the copy, and the backlog is then read in long
+   * reads, inside which Claude Code 2.1.330 ignores ctrl-u (a read of about 64 bytes or more;
+   * its early-input capture drops it too). A clear plus a new copy would land as copies
+   * joined end to end, so nothing is typed or cleared until the box settles.
+   *
+   * magmux (≥ 0.20.2, the floor) types a send once and never retypes or clears, so the only
+   * bytes that can be queued behind the box are that one copy. Text on the screen is still
+   * not proof it was all read: its first part can be drawn while the rest is unread. So only
+   * box text read from a frame of the trusted connection (`drawnBox`), unchanged for
+   * `DRAW_SETTLE_MS`, decides; a gate reading of `box_not_empty` ahead of the frame only
+   * means the frame is coming. Each time trust is established the trust epoch moves on, and a
+   * wait that sees it move (even when the drop and the reattach both fell between two of its
+   * polls) starts its settle again, on frames of the new connection only. The box is read
+   * against the copy that may be unread: this admission's line, or the earlier one's. The
+   * wait ends, within the deadline, on:
+   * - the witness (`evalAdmission` accepts; the admission ends);
+   * - settled text that is exactly this admission's line in the normal `❯` prompt
+   *   (`matchBoxText`): the one copy was read, and only its Enter is sent;
+   * - settled other text, any text in a `!` (bash mode) box, or an earlier copy settled:
+   *   Claude Code is visibly reading, so the box is cleared and this line typed
+   *   (`clearFirst`);
+   * - an earlier copy that showed and then left the box, empty and settled: it was read and
+   *   is gone, so this line is typed;
+   * - a boot dialog or vim mode: the stop rows decide.
+   * Text that ENDS with the start of the line (alone, or after other text) may be that copy
+   * with its rest still unread: it is never acted on, however long it holds. At the deadline
+   * the loop ends and the admission expires, its detail saying whether the box stayed empty,
+   * showed the start of the line, or was still changing (`describeLastReply`).
+   */
+  private async awaitDraw(adm: Admission): Promise<void> {
+    const r = await this.waitDrawn({
+      against: adm.leftoverOf ?? adm.line,
+      earlier: adm.leftoverOf !== null,
+      live: () => this.admitting(adm),
+      ms: Math.max(0, adm.deadline - Date.now()),
+      // the earlier copy's record released it, or it was read whole: an empty box is not its tail
+      emptyEnds: () =>
+        adm.copyReleased ||
+        (adm.leftoverOf !== null && (this.unreadCopyReadWhole || this.unreadCopyEnterPending)),
+      shownEnds: () => adm.leftoverOf === null || !this.unreadCopyEnterPending,
+      // magmux stopped partway: the part it wrote, settled in the box, is all there is to read
+      partOnly: adm.leftoverOf === null ? adm.writtenPart : (adm.leftoverCopy?.part ?? null),
+      onRead: (box) => {
+        adm.drawState = drawStateOf(box);
+        // its own whole line drawn: every byte of this copy was read
+        if (adm.leftoverOf === null && box?.match === "line") this.noteReadWhole(adm);
+      },
+    });
+    if (!this.admitting(adm)) return;
+    const g = this.drawBlocked();
+    if (g && this.stopOnGateBlock(adm, g.reason ?? "unknown", g.dialog)) return;
+    if (r.ended === null || r.seen === undefined) return; // the deadline: the loop ends at its top
+    await this.afterDraw(adm, r.ended === "gone" ? null : r.seen);
+  }
+
+  /** A boot dialog or vim mode: the stop rows decide, so a draw wait ends on it. */
+  private drawBlocked(): GateInput | null {
+    const g = this.gateNow();
+    if (!g) return null;
+    return (g.dialog && BOOT_DIALOG_KINDS.has(g.dialog)) || g.reason === "vim_mode" ? g : null;
+  }
+
+  /**
+   * The settle wait of `awaitDraw`, shared with a control line (`awaitControlCopy`): box text
+   * read against `against` from frames of the trusted connection, until it has been
+   * unchanged for `DRAW_SETTLE_MS` (`drawOutcome`; counted from when it last changed or was
+   * last written to, `boxUnchangedSince`, not from the wait's start), `live` turns false, a
+   * stop row shows or `ms` passes. `earlier`: `against` is an earlier copy, so its leaving the box may end the
+   * wait as "gone". A move of the trust epoch, or a reading with no box located (a dialog
+   * drawn over it, a redraw), is nothing trustworthy read: the settle starts again, and only
+   * a move of the epoch also forgets that the whole line had shown.
+   */
+  private async waitDrawn(o: {
+    against: string;
+    earlier: boolean;
+    live: () => boolean;
+    ms: number;
+    /** true: an empty box settled ends the wait as "gone" even though the whole line never showed */
+    emptyEnds?: () => boolean;
+    /**
+     * The only text that was written (`writtenPart`): a normal box settled on exactly it ends the
+     * wait as "settled", although it reads as the start of the line.
+     */
+    partOnly?: string | null;
+    /** false: text settled in the box ends nothing (an Enter may be queued behind it) */
+    shownEnds?: () => boolean;
+    onRead?: (box: DrawnBox) => void;
+  }): Promise<{ ended: "settled" | "gone" | null; seen: DrawnBox | undefined }> {
+    let epoch = this.trustEpoch;
+    // a move of the epoch seen here: nothing before it counts, even if the screen looks the same
+    let epochSeenAt = 0;
+    // undefined: nothing trustworthy read since the settle last started
+    let last: DrawnBox | undefined;
+    const waitStartedAt = Date.now();
+    let changedAt = waitStartedAt;
+    // the WHOLE earlier line was read from a trusted frame in this epoch: only then can an
+    // empty box mean that copy is gone (`drawOutcome`)
+    let wholeShown = false;
+    let ended: "settled" | "gone" | null = null;
+    // a write whose reply was lost may still land: the window starts no earlier than this wait
+    const floor = (): number => (this.inputReplyLost() ? waitStartedAt : 0);
+    const settle = (): boolean => {
+      const at = Date.now();
+      if (this.trustEpoch !== epoch) {
+        epoch = this.trustEpoch;
+        epochSeenAt = at;
+        last = undefined;
+        wholeShown = false;
+      }
+      const now = this.drawnBox(o.against);
+      if (now === undefined || last === undefined || !sameDrawnBox(now, last)) {
+        last = now;
+        // the box may have looked like this for a while already: the window counts from when it
+        // last changed, or was last written to, not from this reading
+        changedAt =
+          now === undefined ? at : Math.max(this.boxUnchangedSince(at), epochSeenAt, floor());
+        if (now !== undefined) o.onRead?.(now);
+        if (now?.match === "line") wholeShown = true;
+      }
+      // a write out at an earlier reading may have been answered since: the window never
+      // starts before the latest of them
+      if (now !== undefined)
+        changedAt = Math.max(changedAt, this.boxUnchangedSince(at), epochSeenAt, floor());
+      ended = drawEnded(
+        now,
+        (wholeShown && o.earlier) || o.emptyEnds?.() === true,
+        at - changedAt,
+        o.partOnly ?? null
+      );
+      if (ended === "settled" && o.shownEnds?.() === false) ended = null;
+      return ended !== null;
+    };
+    await this.waitFor(() => !o.live() || this.drawBlocked() !== null || settle(), o.ms);
+    return { ended, seen: last };
+  }
+
+  /** What `awaitDraw` does with what settled: null, an earlier copy shown and gone. */
+  private async afterDraw(adm: Admission, seen: DrawnBox): Promise<void> {
+    adm.awaitingDraw = null;
+    if (adm.leftoverOf !== null) {
+      const copy = adm.leftoverOf;
+      adm.leftoverOf = null;
+      if (seen === null) {
+        await this.afterCopyGone(adm, copy);
+        return;
+      }
+      // the earlier copy is visibly read: cleared (`clearBox` forgets it), then this line typed
+      this.anomaly("unread_copy_drawn");
+      markClearFirst(adm);
+      adm.step = typingStep(adm.plan);
+      return;
+    }
+    if (seen?.match === "line") {
+      this.anomaly("box_drawn_after_mismatch");
+      this.noteReadWhole(adm);
+      this.extendOnDraw(adm, "enter");
+      if (adm.plan.mode === "command" && !(await this.menuCheck(adm))) {
+        await this.menuWait(adm);
+        return;
+      }
+      adm.step = "enter";
+      return;
+    }
+    // settled on the part magmux wrote before it stopped, alone or after other text: all of it
+    // read, none queued
+    if (seen?.match === "prefix") {
+      const alone = adm.writtenPart !== null && writtenPartShown(adm.writtenPart, seen);
+      this.anomaly(alone ? "box_drawn_written_part" : "box_drawn_other_after_mismatch");
+      this.noteReadWhole(adm);
+      adm.writtenPart = null;
+      markClearFirst(adm);
+      adm.step = typingStep(adm.plan);
+      this.extendOnDraw(adm, adm.step);
+      return;
+    }
+    this.anomaly("box_drawn_other_after_mismatch");
+    markClearFirst(adm);
+    adm.step = typingStep(adm.plan);
+  }
+
+  /**
+   * A settled draw proved the child read this admission's bytes: it is slow, not stalled. The
+   * deadline moves to leave room for one full send of `next`, never earlier, and no later than
+   * the cap of an unproven Enter's record wait (`recordWaitEnd`): boot and admission together
+   * after the session started for the created prompt, else `UNPROVEN_RECORD_WAIT_MS` after the
+   * admission started. A child that draws nothing never moves it.
+   */
+  private extendOnDraw(adm: Admission, next: SubmitStep): void {
+    const cap = adm.initial
+      ? this.bootClock() + BOOT_TIMEOUT_MS + ADMIT_TIMEOUT_MS
+      : adm.startedAt + this.t("unprovenRecordWaitMs", UNPROVEN_RECORD_WAIT_MS);
+    const to = Math.min(Date.now() + fullSendRoomMs(next, adm.line), cap);
+    if (to <= adm.deadline) return;
+    adm.deadline = to;
+    this.anomaly("admit_extended:drawn");
+  }
+
+  /** The earlier copy `copy` showed whole and then left the box (`afterDraw`). */
+  private async afterCopyGone(adm: Admission, copy: string): Promise<void> {
+    this.anomaly("unread_copy_gone");
+    // a copy that left the box may have been submitted: when it has this line's text, its
+    // record (read fresh, not at the next poll, and with the copy still watched, so a held
+    // turn may accept it) is this turn's witness, and nothing is typed
+    if (this.witnessNow()) {
+      this.forgetCopy();
+      this.acceptAdmission(adm);
+      return;
+    }
+    // a pointer line names its own turn file, so no earlier copy is ever this line
+    if (
+      copy === adm.line &&
+      this.unreadCopy === copy &&
+      this.unreadCopyWitness?.kind !== "turn_file"
+    ) {
+      adm.leftoverOf = copy;
+      this.unreadCopyReadWhole = true;
+      await this.awaitCopyRecord(adm);
+      return;
+    }
+    if (this.unreadCopy === copy) this.departCopy();
+    else this.forgetCopy();
+  }
+
+  /**
+   * The remembered copy left the box, submitted, and is forgotten before its record landed: a
+   * typed line's record, when it lands, must never be read as a later line's
+   * (`refuseDeparted`: a late "PEARPEAR" is two joined copies of "PEAR"). A pointer copy is
+   * just forgotten: its record carries its own turn file's token, which no other turn has.
+   */
+  private departCopy(): void {
+    const w = this.unreadCopyWitness;
+    if (w && w.kind !== "turn_file") this.follower.refuseDeparted(w, this.unreadCopyAfter);
+    this.forgetCopy();
+  }
+
+  /**
+   * An earlier copy of this same line showed whole and left the box, which only claudish
+   * writes: it was submitted, and its record can lag far behind (a UserPromptSubmit hook delays
+   * it: 12,501 ms measured with `sleep 12`). Nothing is typed. The copy stays remembered and
+   * watched and the turn held, until its record accepts this turn (one copy of the line,
+   * `heldMayAccept`), or releases the copy without accepting it (joined copies: this line is
+   * then typed by the normal rules), or the deadline expires the admission with nothing typed
+   * and the copy still remembered, marked read whole (`unreadCopyReadWhole`): keys go again,
+   * and the next wait on it ends on an empty settled box.
+   */
+  private async awaitCopyRecord(adm: Admission): Promise<void> {
+    this.anomaly("unread_copy_gone_unrecorded");
+    adm.recordWaitFrom = Date.now();
+    await this.waitFor(
+      () =>
+        !this.admitting(adm) ||
+        this.unreadCopy === null ||
+        this.witnessed(this.pollFollower().current),
+      Math.max(0, adm.deadline - Date.now())
+    );
+    if (!this.admitting(adm)) return;
+    if (this.witnessed(this.follower.view().current)) {
+      this.forgetCopy();
+      this.acceptAdmission(adm);
+      return;
+    }
+    // released by a record that was not this turn's: no copy is left to wait for
+    if (this.unreadCopy === null) adm.leftoverOf = null;
+  }
+
+  /** A copy that may be unread (`unreadCopy`) makes a fresh admission wait before typing. */
+  private inheritUnreadCopy(adm: Admission): void {
+    if (this.unreadCopy === null || adm.attempts > 0 || adm.awaitingDraw !== null) return;
+    adm.awaitingDraw = Date.now();
+    adm.drawState = "none";
+    adm.leftoverOf = this.unreadCopy;
+    adm.leftoverCopy = {
+      witness: this.unreadCopyWitness ?? { kind: "text", text: this.unreadCopy },
+      after: this.unreadCopyAfter,
+      part: this.unreadCopyPart,
+    };
+    // it has typed nothing: only one copy of its own line, when that is the copy's, accepts it
+    this.follower.holdTurn(true);
+    this.anomaly("unread_copy_wait");
+  }
+
+  /**
+   * The input box as the latest frame of the trusted connection draws it: null when it is
+   * located and empty, else its text and how it reads against `line`. undefined when no box
+   * is located (a runtime dialog over it, a redraw), or while no frame of the trusted
+   * connection has arrived: disconnected, the binding not yet checked, or a new connection
+   * whose first frame is still to come. A frame received on a
+   * connection before its binding check passed counts once it passes: it is that
+   * connection's own picture of pane 0. Every frame counts, visible or not, so a keyframe
+   * identical to the screen held across a disconnect still proves the box is current.
+   */
+  private drawnBox(line: string): DrawnBox | undefined {
+    if (!this.trustedConnection() || this.lastFrameGen !== this.trustedGen) return undefined;
+    const box = locateBox(this.screen);
+    // a box not located (a dialog drawn over it, a redraw) is not an empty box: nothing is read
+    if (!box) return undefined;
+    const text = locatedBoxText(this.screen, box);
+    if (text === "") return null;
+    // only the normal prompt takes the line as a prompt: a `!` box is bash mode, and Enter
+    // there would run the text as a shell command
+    const normal = (this.screen.lines[box.top + 1] ?? "").startsWith("❯");
+    return {
+      text,
+      match: normal ? matchBoxText(text, line) : "other",
+      cursorGap: cursorGapAfterText(this.screen, box),
+    };
   }
 
   /** Accept from the async loop, inside one event-processing step. */
@@ -1940,6 +3182,7 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
     adm.stopped = true;
     this.step(() => {
       if (!this.admitting(adm)) return;
+      this.rememberUnreadCopy(adm);
       this.admission = null;
       if (adm.initial) {
         this.fire("admit_deadline", { reason, detail: `${detail}\n${screenTailOf(this.screen)}` });
@@ -1977,11 +3220,39 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
     return !!g && g.receivedAt > after && g.ready;
   }
 
-  /** KEYS ctrl-u, then wait at most `CLEAR_WAIT_MS` for a fresh `ready` reading. */
-  private async clearBox(adm: Admission): Promise<void> {
+  /**
+   * One KEYS send of `clearKeyCount` ctrl-u keys (one ctrl-u deletes one wrapped row), then
+   * wait at most `CLEAR_WAIT_MS` for a fresh `ready` reading. The keys are lane-ordered after
+   * every byte typed before them, so they empty Claude Code's buffer whether its text is drawn
+   * yet or not. False when the keys were not sent (no connection, or the send failed): then
+   * nothing is forgotten, and `clearFirst` is set so the next attempt clears again.
+   */
+  private async clearBox(adm: Admission): Promise<boolean> {
     const at = Date.now();
-    await this.key("ctrl-u");
+    if (!(await this.sendClear(clearKeyCount(adm.line, adm.attempts, this.screen.cols)))) {
+      markClearFirst(adm);
+      return false;
+    }
+    adm.uncleared = false;
     await this.waitFor(() => !this.admitting(adm) || this.freshReady(at), CLEAR_WAIT_MS);
+    return true;
+  }
+
+  /**
+   * `own` ctrl-u keys, or more when an earlier copy that may be in the box (`unreadCopy`)
+   * fills more rows: it is cleared with it. That copy is forgotten only once the keys were
+   * sent; while they were not, the next clear is still sized for it.
+   */
+  private async sendClear(own: number): Promise<boolean> {
+    const earlier =
+      this.unreadCopy === null ? 0 : clearKeyCount(this.unreadCopy, 1, this.screen.cols);
+    const n = Math.max(own, earlier);
+    if (!(await this.keys(Array.from({ length: n }, () => "ctrl-u")))) {
+      this.anomaly("clear_unsent");
+      return false;
+    }
+    this.forgetCopy();
+    return true;
   }
 
   /**
@@ -1989,32 +3260,33 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
    * box types nothing and waits its whole `readyTimeoutMs`, so leftover text is cleared
    * first, from the published view. `box_not_empty` is the gate's LAST readiness rule, so it
    * already proves no dialog and a settled terminal: this ctrl-u cannot land on a dialog.
-   * Text this admission may itself have left (`clearFirst`) is judged only on a reading
-   * received after the reply that set the flag (Revision 3 item 2): an older one can say
-   * `ready` while that delivery's text is still being drawn (DB-2). Such a reading that is
-   * `ready` clears the flag; one naming a dialog or vim mode keeps it, and the pre-check
-   * decides; any other clears the box. With no newer reading within `CLEAR_WAIT_MS`, the
-   * ctrl-u goes anyway: a ctrl-u on an empty box is harmless, a send into a full one costs
-   * its whole `readyTimeoutMs`.
+   * Text this admission may itself have left (`clearFirst`) is always cleared unless a
+   * reading received after the reply that set the flag names a dialog or vim mode (then the
+   * flag stays and the pre-check decides). A `ready` reading does not skip the clear: the
+   * screen shows only what Claude Code has drawn, and under load it reads typed bytes into its
+   * buffer seconds before drawing them, so a box drawn empty can still hold the text. With no
+   * newer reading within `CLEAR_WAIT_MS`, the ctrl-u keys go anyway: ctrl-u on an empty box
+   * does nothing, a send into a full one costs its whole `readyTimeoutMs`.
    *
    * R1.5.3: after a TYPE whose reply was lost, a ctrl-u on the SAME connection is
    * lane-ordered behind that delivery; one on a NEW connection is not and could land
    * mid-typing, so it waits until the lost TYPE's own client timeout has passed.
    */
-  private async clearLeftover(adm: Admission): Promise<void> {
+  private async clearLeftover(adm: Admission): Promise<boolean> {
     const lost = adm.lostType;
     if (lost) {
       adm.lostType = null;
       if (lost.client !== this.client || lost.client.isClosed)
         await this.pause(adm, Math.max(0, lost.until - Date.now()));
-      if (!this.admitting(adm)) return;
+      if (!this.admitting(adm)) return true;
     }
-    if (adm.clearFirst) await this.clearOwnLeftover(adm);
-    else if (this.gateNow()?.reason === "box_not_empty") await this.clearBox(adm);
+    if (adm.clearFirst) return this.clearOwnLeftover(adm);
+    if (this.gateNow()?.reason === "box_not_empty") return this.clearBox(adm);
+    return true;
   }
 
-  /** `clearFirst`: judged on a reading received after the reply that set it (see above). */
-  private async clearOwnLeftover(adm: Admission): Promise<void> {
+  /** `clearFirst`: cleared unless a reading newer than the reply names a dialog or vim mode. */
+  private async clearOwnLeftover(adm: Admission): Promise<boolean> {
     // the published view trails the pane by up to one refresh: a reading received within
     // that interval of the reply may still show the box as it was before the text landed
     const after = adm.clearAfter + GATE_POLL_MS;
@@ -2026,25 +3298,25 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
       () => !this.admitting(adm) || newer() !== null,
       CLEAR_WAIT_MS + GATE_POLL_MS
     );
-    if (!this.admitting(adm)) return;
+    if (!this.admitting(adm)) return true;
     const g = newer();
-    if (g?.ready) {
-      adm.clearFirst = false;
-      return;
-    }
     // a dialog or vim mode: no key; the pre-check decides, and the flag waits for a clear box
-    if (g && (g.dialog !== null || g.reason === "vim_mode")) return;
+    if (g && (g.dialog !== null || g.reason === "vim_mode")) return true;
+    // the flag stays until the keys were sent, so a failed clear is tried again
+    if (!(await this.clearBox(adm))) return false;
     adm.clearFirst = false;
-    await this.clearBox(adm);
+    return true;
   }
 
   /**
    * After a command's TYPE (`in_box`): Enter on an open `/` menu runs the HIGHLIGHTED item,
    * not the typed one, and the gate has no menu handling, so a menu whose highlight is not
    * the typed name is closed with Escape first (§5.4). Read on the box located by the cursor;
-   * a box not located is `menu_unverified`, and no Escape.
+   * a box not located is `menu_unverified`, and no Escape. False when that Escape was not sent
+   * (withheld, `keysWithheld`, or its send failed): `menu_unverified`, and the caller sends no
+   * Enter; the admission waits, and expires at its deadline with the menu still open.
    */
-  private async menuCheck(adm: Admission): Promise<void> {
+  private async menuCheck(adm: Admission): Promise<boolean> {
     const name = adm.line.match(/^\/\S+/)?.[0] ?? "";
     // our frames trail magmux's own verify by up to one frame interval
     await this.waitFor(() => {
@@ -2052,14 +3324,26 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
       const box = locateBox(this.screen);
       return !!box && locatedBoxText(this.screen, box).startsWith(name);
     }, 2 * TICK_MS);
-    if (!this.admitting(adm)) return;
+    if (!this.admitting(adm)) return false;
     const box = locateBox(this.screen);
     if (!box) {
       this.anomaly("menu_unverified");
-      return;
+      return true;
     }
     const menu = menuAbove(this.screen.lines, box.top);
-    if (menu.menuOpen && menu.menuItem !== name) await this.key("escape");
+    if (!menu.menuOpen || menu.menuItem === name) return true;
+    // Enter would run the highlighted item: with the Escape not sent, nothing proves it closed
+    if (await this.key("escape")) return true;
+    this.anomaly("menu_unverified");
+    return false;
+  }
+
+  /**
+   * After `menuCheck` sent no Escape: nothing more is sent. Waits to the deadline, or until the
+   * admission ends; the loop's deadline check then expires it.
+   */
+  private async menuWait(adm: Admission): Promise<void> {
+    await this.waitFor(() => !this.admitting(adm), Math.max(0, adm.deadline - Date.now()));
   }
 
   /** The last gated send, as `get_diagnostics` reports it. */
@@ -2069,11 +3353,9 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
       case "accepted":
         s.accept = out.accept;
         s.evidence = out.evidence;
-        if (out.retypeCause) s.retypeCause = out.retypeCause;
         break;
       case "in_box":
         s.accept = "in_box";
-        if (out.retypeCause) s.retypeCause = out.retypeCause;
         break;
       case "busy":
       case "not_accepted":
@@ -2097,32 +3379,193 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
 
   /**
    * `/exit` / `/quit` (§5.4 `control`): one gated SUBMIT. Its reply is only recorded; the
-   * pane's exit decides.
+   * pane's exit decides. A copy that may still be unread (`unreadCopy`) is waited out first
+   * (`awaitControlCopy`), so the line never lands behind it; nothing else is admitted
+   * meanwhile. When the session ends first, nothing is typed: cancel and the session timeout
+   * close the pane without a keystroke.
    */
   private async submitControl(line: string): Promise<void> {
-    const c = this.client;
-    if (!c) {
-      this.anomaly("control_send:unsent");
-      return;
+    this.controlPending = true;
+    try {
+      if (!(await this.awaitControlCopy())) {
+        this.anomaly("control_send:unread_copy");
+        return;
+      }
+      const c = this.client;
+      if (!c) {
+        this.anomaly("control_send:unsent");
+        return;
+      }
+      const mark = this.follower.size();
+      const rt = SEND_READY_WAIT_DEFAULT_MS;
+      const shape = sendShape("submit", line);
+      // remembered (and so watched) before it is sent: a record of it polled while the request
+      // is out is read as this copy's, which releases it
+      this.rememberCopy(line, { kind: "command", name: line.slice(1), line }, mark);
+      const gen = this.unreadCopyGen;
+      const r = await this.writeInput(
+        c,
+        { ...shape.msg, readyTimeoutMs: rt },
+        sendBudgetMs({ ...shape.budget, readyTimeoutMs: rt }) + SEND_CLIENT_SLACK_MS
+      );
+      const out = classifySendReply(r);
+      const s = this.noteLastSend(out, 1);
+      const own = this.unreadCopy !== null && this.unreadCopyGen === gen;
+      if (out.kind !== "accepted")
+        this.anomaly(`control_send:${out.kind}${s.reason ? `:${s.reason}` : ""}`);
+      // accepted, or nothing typed: no copy of it is left. Otherwise the pane may not exit on
+      // it, and a later prompt waits for this copy too (unless its record released it already)
+      if (own && (out.kind === "accepted" || !mayHaveTyped("submit", out))) this.forgetCopy();
+    } finally {
+      this.controlPending = false;
     }
-    const rt = SEND_READY_WAIT_DEFAULT_MS;
-    const shape = sendShape("submit", line);
-    const r = await c.request(
-      { ...shape.msg, readyTimeoutMs: rt },
-      sendBudgetMs({ ...shape.budget, readyTimeoutMs: rt }) + SEND_CLIENT_SLACK_MS
-    );
-    const out = classifySendReply(r);
-    const s = this.noteLastSend(out, 1);
-    if (out.kind !== "accepted")
-      this.anomaly(`control_send:${out.kind}${s.reason ? `:${s.reason}` : ""}`);
   }
 
-  /** One KEYS send (ctrl-u, Escape): no text and no final Enter, never gated. */
-  private async key(k: string): Promise<boolean> {
+  /**
+   * A stop row with no admission to stop (vim mode, a boot dialog): the control wait holds
+   * until it closes or the session ends, and says so once (`control_wait_blocked:<row>`).
+   * True once noted.
+   */
+  private async controlBlockedWait(live: () => boolean, noted: boolean): Promise<boolean> {
+    const g = this.drawBlocked();
+    if (g && !noted) this.anomaly(`control_wait_blocked:${g.dialog ?? g.reason ?? "unknown"}`);
+    await this.waitFor(() => !live() || this.drawBlocked() === null, BUSY_RETRY_MS);
+    return noted || g !== null;
+  }
+
+  /**
+   * The wait an admission inherits from `unreadCopy` (`awaitDraw`), for a control line, which
+   * has no admission and no deadline: until the copy settles in the box (cleared, then
+   * forgotten), settles on exactly its written part (`unreadCopyPart`: cleared too), shows
+   * whole and leaves (forgotten), shows an empty settled box after it was read whole
+   * (`unreadCopyReadWhole`: forgotten), or its record releases it (`syncCopyWatch`). A stop row, a
+   * clear whose keys were not sent, or a reconnect only starts the wait again. False when the
+   * session ended first.
+   */
+  private async awaitControlCopy(): Promise<boolean> {
+    const live = () => !isTerminalPhase(this.phase);
+    if (this.unreadCopy !== null) this.anomaly("unread_copy_wait");
+    let blockedNoted = false;
+    while (this.unreadCopy !== null) {
+      const gen = this.unreadCopyGen;
+      // the copy forgotten or replaced meanwhile (its record released it) ends this wait
+      const copyLive = () => live() && this.unreadCopy !== null && this.unreadCopyGen === gen;
+      const r = await this.waitDrawn({
+        against: this.unreadCopy,
+        earlier: true,
+        live: copyLive,
+        ms: Number.POSITIVE_INFINITY,
+        emptyEnds: () => this.unreadCopyReadWhole || this.unreadCopyEnterPending,
+        shownEnds: () => !this.unreadCopyEnterPending,
+        partOnly: this.unreadCopyPart,
+      });
+      if (!live()) return false;
+      if (!copyLive()) continue;
+      if (r.ended === "gone") {
+        this.anomaly("unread_copy_gone");
+        this.departCopy();
+      } else if (r.ended === "settled") {
+        this.anomaly("unread_copy_drawn");
+        const at = Date.now();
+        if (await this.sendClear(0))
+          await this.waitFor(() => !live() || this.freshReady(at), CLEAR_WAIT_MS);
+        else await this.waitFor(() => !live(), BUSY_RETRY_MS);
+      } else blockedNoted = await this.controlBlockedWait(live, blockedNoted);
+    }
+    return live();
+  }
+
+  /**
+   * One KEYS send of one key (Escape): no text and no final Enter, never gated. Withheld while
+   * a copy may be unread (`keysWithheld`): false, and nothing is sent.
+   */
+  private key(k: string): Promise<boolean> {
+    if (this.keysWithheld()) {
+      this.anomaly(`key_withheld:${k}`);
+      return Promise.resolve(false);
+    }
+    return this.keys([k]);
+  }
+
+  /**
+   * A copy that may still be unread is remembered (`unreadCopy`): no key bytes other than the
+   * clear of a settled copy (`sendClear`) go to the pane, since bytes queued behind an unread
+   * tail are read with it in one long read. A caller scroll is refused, a ctrl-End waits, and
+   * an Escape is not sent. A copy read whole (`unreadCopyReadWhole`) withholds nothing.
+   */
+  private keysWithheld(): boolean {
+    return this.unreadCopy !== null && !this.unreadCopyReadWhole;
+  }
+
+  /**
+   * Every write to the pane's input goes through here, so a settle window can tell whether bytes
+   * were written after the box last changed (`boxUnchangedSince`).
+   */
+  private async writeInput(
+    c: MagmuxClient,
+    msg: Record<string, unknown>,
+    ms: number
+  ): Promise<MagmuxReply> {
+    const seq = ++this.inputSeq;
+    this.inputsInFlight++;
+    let reply: MagmuxReply | undefined;
+    try {
+      reply = await c.request(msg, ms);
+      return reply;
+    } finally {
+      this.inputsInFlight--;
+      this.lastInputAt = Date.now();
+      if (reply) this.noteInputReply(c, seq, reply);
+    }
+  }
+
+  /**
+   * Records what the reply to write `seq` on `c` proves: a lost reply keeps that write counted
+   * as possibly still out (`lostInputs`) until magmux answers a later write on the same
+   * connection; a real answer clears every earlier lost write of that connection.
+   */
+  private noteInputReply(c: MagmuxClient, seq: number, r: MagmuxReply): void {
+    if (!r.ok && LOST_REPLY_CODES.has(r.code)) {
+      // a later write on this connection already answered: this one finished before it
+      if ((this.answeredInputs.get(c) ?? 0) > seq) return;
+      this.lostInputs.set(c, Math.max(this.lostInputs.get(c) ?? 0, seq));
+      return;
+    }
+    if (!r.ok && UNANSWERED_CODES.has(r.code)) return;
+    this.answeredInputs.set(c, Math.max(this.answeredInputs.get(c) ?? 0, seq));
+    const lost = this.lostInputs.get(c);
+    if (lost !== undefined && lost < seq) this.lostInputs.delete(c);
+  }
+
+  /** A write whose reply was lost may still be written (`lostInputs`). */
+  private inputReplyLost(): boolean {
+    return this.lostInputs.size > 0;
+  }
+
+  /**
+   * The earliest time from which the box, as the trusted connection shows it now, is known to
+   * have stayed exactly as it is with nothing written to the pane: the latest of its last
+   * observed change (`boxChangedAt`), the first frame that counts on the trusted connection
+   * (`trustedFramesFrom`) and the reply to the last write (`lastInputAt`). `at` while a write is
+   * still out or no frame of the trusted connection has come: nothing is known before now. A
+   * write whose reply was lost is not counted here: `waitDrawn` floors its window at its own
+   * start while one is outstanding (`inputReplyLost`).
+   */
+  private boxUnchangedSince(at: number): number {
+    if (this.inputsInFlight > 0 || this.trustedFramesFrom === null) return at;
+    return Math.min(
+      at,
+      Math.max(this.screen.boxChangedAt, this.trustedFramesFrom, this.lastInputAt)
+    );
+  }
+
+  /** One KEYS send of `ks` in order (ctrl-u ×n): no text and no final Enter, never gated. */
+  private async keys(ks: string[]): Promise<boolean> {
     const c = this.client;
     if (!c) return false;
-    const r = await c.request(
-      { type: "send", pane: 0, keys: [k], enter: false, noGate: true },
+    const r = await this.writeInput(
+      c,
+      { type: "send", pane: 0, keys: ks, enter: false, noGate: true },
       10_000
     );
     return r.ok;
@@ -2143,18 +3586,28 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
   /**
    * Synchronous, on every evaluation: the witness accepts whatever the loop is doing; a
    * command's panel is stepped; the deadline expires the admission once no gated send is
-   * out (every attempt is sized to end by it).
+   * out (every attempt is sized to end by it). Past the deadline, while a record is still
+   * waited for (`recordWaitEnd`), nothing is sent: `panelStep` sends no Escape, and a boot dialog
+   * or vim mode ends the wait at once.
    */
   private evalAdmission(view: TranscriptView): void {
     const adm = this.admission;
     if (!adm) return;
     if (this.witnessed(view.current)) {
+      // an admission still waiting on an earlier copy of its own text typed nothing: the record
+      // is that copy, submitted, so no copy is left to wait for
+      if (adm.leftoverOf !== null && adm.leftoverOf === adm.line) this.forgetCopy();
       this.accept();
       return;
     }
     if (adm.panel) this.panelStep(adm);
-    if (!this.admitting(adm)) return;
-    if (Date.now() >= adm.deadline && !adm.inFlight) this.admitExpired(adm);
+    if (!this.admitting(adm) || Date.now() < adm.deadline || adm.inFlight) return;
+    if (Date.now() >= this.recordWaitEnd(adm)) {
+      this.admitExpired(adm);
+      return;
+    }
+    const g = this.drawBlocked();
+    if (g) this.stopOnGateBlock(adm, g.reason ?? "unknown", g.dialog);
   }
 
   /** A full-screen panel or picker: the gate sees no box (or a `select` dialog), and `Esc to cancel`. */
@@ -2185,6 +3638,8 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
       const now = Date.now();
       p.showingSince ??= now;
       if (now - p.showingSince < PANEL_SETTLE_MS) return;
+      // past the deadline only the record is waited for: no key
+      if (this.keysWithheld() || now >= adm.deadline) return;
       p.escaped = true;
       this.anomaly(g?.dialog === "select" ? "picker_dismissed" : "panel_dismissed");
       void this.key("escape");
@@ -2210,6 +3665,8 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
   private accept(): void {
     this.admission = null;
     this.initialDelivery = false;
+    // an evidenced submit snaps Claude Code's view to the live bottom (measured, MTL-369)
+    this.scrollPos = LIVE_BOTTOM;
     const now = Date.now();
     this.lastChatSeenAt = now;
     this.turnAcceptedAt = now;
@@ -2217,7 +3674,152 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
     this.fire("prompt_accepted");
   }
 
+  /**
+   * magmux stopped typing partway (`stopped`, 0.20.3+, on a `text_mismatch` or a `busy` that
+   * typed): only the first `writes` writes reached the pane, so nothing of this copy is queued
+   * beyond that written part (`writtenPart`). The box is still waited on until it settles, and
+   * a box settled on exactly that part is cleared and the line typed again (`waitDrawn`'s
+   * `partOnly`), never waited on to the deadline as the start of a copy still being drawn. A
+   * stop for a dialog keeps the part too: the wait holds while the dialog covers the box, and
+   * the same rule applies once it is located again.
+   */
+  private noteStoppedTyping(adm: Admission, out: { stopped: TypingStop | null }): void {
+    adm.writtenPart = null;
+    if (!out.stopped) return;
+    this.anomaly(`typing_stopped:${out.stopped.reason}`);
+    // an unknown version is cut in plain runs: a part that ends in spaces is then only waited on
+    adm.writtenPart = writtenPrefix(
+      adm.line,
+      out.stopped.writes,
+      versionAtLeast(this.magmuxVersion, EVIDENCED_WRITES_VERSION)
+    );
+  }
+
+  /** What one reply says about this admission's copy (`mayHaveTyped`, `provesReadWhole`). */
+  private noteTyping(adm: Admission, step: SubmitStep, out: SendOutcome): void {
+    // only this reply can say its send stopped partway (`noteStoppedTyping`)
+    adm.writtenPart = null;
+    if (mayHaveTyped(step, out)) {
+      adm.uncleared = true;
+      adm.readWhole = false;
+    }
+    if (provesReadWhole(out)) this.noteReadWhole(adm);
+  }
+
+  /** The whole line was in the box: none of this copy can be unread. */
+  private noteReadWhole(adm: Admission): void {
+    adm.uncleared = false;
+    adm.readWhole = true;
+  }
+
+  /**
+   * An admission ending unwitnessed (its deadline, or a stop row) leaves behind the copy that
+   * may still be unread: the earlier one it was waiting on, or its own, typed by a send whose
+   * outcome is unknown and not cleared since, with the part of it written when magmux stopped
+   * partway. The next admission then types nothing until that copy has shown
+   * (`inheritUnreadCopy`).
+   */
+  private rememberUnreadCopy(adm: Admission): void {
+    if (adm.leftoverOf !== null) {
+      // still the earlier copy (its witness, offset and part kept), unless its record released it
+      const c = adm.leftoverCopy;
+      if (!adm.copyReleased && this.unreadCopy !== adm.leftoverOf && c)
+        this.rememberCopy(adm.leftoverOf, c.witness, c.after, c.part);
+      return;
+    }
+    if (adm.submittedUnproven === "still_in_box") {
+      // its line was read, its Enter maybe not: queued behind the line, so no key may follow
+      this.rememberCopy(
+        adm.line,
+        "witness" in adm.plan ? adm.plan.witness : { kind: "text", text: adm.line },
+        adm.mark
+      );
+      this.unreadCopyEnterPending = true;
+      return;
+    }
+    if (adm.readWhole && adm.submittedUnproven !== null) {
+      // a pointer line read whole: nothing of it is queued, and its record, should it land,
+      // carries its own turn file's token, so it can accept no other turn; a witness that
+      // still arrives re-wakes this turn while the session is idle (`abandonedIndex`)
+      if ("witness" in adm.plan && adm.plan.witness.kind === "turn_file") return;
+      // a typed line read whole and maybe submitted (its Enter reply lost or unconfirmed): its
+      // record may still land, so a retry of the same text waits for it (`awaitCopyRecord`) and
+      // another line refuses it (`departCopy`); nothing of it is queued, so no key is withheld
+      this.rememberCopy(
+        adm.line,
+        "witness" in adm.plan ? adm.plan.witness : { kind: "text", text: adm.line },
+        adm.mark
+      );
+      this.unreadCopyReadWhole = true;
+      return;
+    }
+    if (adm.readWhole || (adm.awaitingDraw === null && !adm.uncleared)) return;
+    this.rememberCopy(
+      adm.line,
+      "witness" in adm.plan ? adm.plan.witness : { kind: "text", text: adm.line },
+      adm.mark,
+      adm.writtenPart
+    );
+  }
+
+  /**
+   * Remember a copy that may be unread: its line, its witness, the offset it was typed after,
+   * and the part written when magmux stopped typing it partway. The follower watches for its
+   * record from here on (`syncCopyWatch`), before any later poll can read that record.
+   */
+  private rememberCopy(
+    line: string,
+    witness: Witness,
+    after: number,
+    part: string | null = null
+  ): void {
+    this.unreadCopy = line;
+    this.unreadCopyWitness = witness;
+    this.unreadCopyAfter = after;
+    this.unreadCopyPart = part;
+    this.unreadCopyReadWhole = false;
+    this.unreadCopyEnterPending = false;
+    this.unreadCopyGen++;
+    this.syncCopyWatch(false);
+  }
+
+  /** Forget the remembered copy, and stop watching for its record. */
+  private forgetCopy(): void {
+    this.unreadCopy = null;
+    this.unreadCopyWitness = null;
+    this.unreadCopyPart = null;
+    this.unreadCopyReadWhole = false;
+    this.unreadCopyEnterPending = false;
+    this.syncCopyWatch(false);
+  }
+
+  /**
+   * Keep the follower watching the remembered copy (`watchCopy`), and release the copy once a
+   * record of it has landed: it was submitted, so nothing of it is queued, whether the session
+   * is idle or another admission is waiting on it. That admission is not accepted by the record
+   * (the follower holds its turn, `holdTurn`, unless the record is exactly one copy of its own
+   * line); it goes on by the normal rules, now with no copy remembered: an empty settled box
+   * ends its wait (`copyReleased`).
+   */
+  private syncCopyWatch(afterPoll: boolean): void {
+    if (this.unreadCopy === null) this.unreadCopyWitness = null;
+    const key = this.unreadCopy === null ? null : `${this.unreadCopyGen}`;
+    if (key !== this.watchedCopyKey) {
+      this.watchedCopyKey = key;
+      const w =
+        this.unreadCopyWitness ??
+        (this.unreadCopy === null ? null : { kind: "text" as const, text: this.unreadCopy });
+      this.follower.watchCopy(this.unreadCopy === null ? null : w, this.unreadCopyAfter);
+    }
+    if (!afterPoll || this.unreadCopy === null || !this.follower.copySeen()) return;
+    this.anomaly("unread_copy_recorded");
+    const adm = this.admission;
+    if (adm && adm.leftoverOf !== null) adm.copyReleased = true;
+    this.forgetCopy();
+  }
+
   private admitExpired(adm: Admission): void {
+    this.rememberUnreadCopy(adm);
     this.admission = null;
     if (adm.initial) {
       this.fire("admit_deadline", {
@@ -2265,18 +3867,33 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
       case "maybe_submitted_by_other":
         return "magmux could not tell whether the prompt was submitted (the box emptied without its Enter) and no transcript record of it appeared";
       case "unconfirmed":
-        return `magmux not_accepted unconfirmed: Enter was pressed with no evidence it was submitted, and no transcript record appeared in ${secs} s`;
+        return `${unconfirmedReply(adm)}; last screen: ${this.lastScreenOf(adm)}; no transcript record of it in ${secs} s`;
       case "reply_lost": {
         const code = adm.last?.kind === "reply_lost" ? adm.last.code : "client_lost";
         return `the magmux send reply was lost (${code}) and no transcript record of the prompt appeared in ${secs} s`;
       }
-      case "still_in_box_twice":
-        return "magmux not_accepted still_in_box: the prompt stayed in the input box after Enter, twice";
+      case "still_in_box":
+        return `magmux not_accepted still_in_box: Enter pressed, line then still in the box; last screen: ${this.lastScreenOf(adm)}; no transcript record of it in ${secs} s`;
       case null:
         return `prompt not accepted in ${secs} s; ${describeLastReply(adm, this.gateNow())}`;
       default:
         return assertNever(adm.submittedUnproven);
     }
+  }
+
+  /**
+   * What the last trusted frame shows of the line, for the failure's wording only: it says
+   * nothing about whether the prompt was read, and never accepts it.
+   */
+  private lastScreenOf(adm: Admission): string {
+    const drawn = this.drawnBox(adm.line);
+    const box = locateBox(this.screen);
+    if (drawn === undefined || !box) return "box not located";
+    if (drawn === null)
+      return hasEcho(rowsAboveBox(this.screen, box), adm.line)
+        ? "a submitted entry of the line"
+        : "box empty";
+    return drawn.match === "line" ? "line still in the box" : "other text in the box";
   }
 
   /**
@@ -2318,8 +3935,11 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
       const d = this.currentDelivery;
       this.turnSource = "screen";
       this.anomaly("degraded_mode");
+      // the screen turn reads the live bottom; a scrolled view would hide it
+      void this.returnToLiveBottom(SCROLL_REPLY_MS);
       this.screenTurn = {
         echo: d && d.mode !== "refused" ? d.line : "",
+        turnFile: d && d.mode === "file" ? d.file : null,
         acceptedAt: at,
         errorLogSize: this.turnErrorLogSize,
       };
@@ -2463,6 +4083,7 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
     ) {
       this.abandonedIndex = null;
       this.anomaly("late_witness");
+      this.forgetCopy();
       this.turnAcceptedAt = Date.now();
       this.turnErrorLogSize = this.errorLogSize();
       this.lastChatSeenAt = Date.now();
@@ -2474,7 +4095,8 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
     // Code 2.1.282–2.1.285 write the command's own records into the settled turn.
     if (!t || this.settledChatOffset === null || this.exitRequested) return;
     // A background notification woke the model with no prompt of ours (D23): same turn.
-    if (t.lastChatOffset !== null && t.lastChatOffset > this.settledChatOffset) {
+    const off = this.chatOffsetSinceSettle(t);
+    if (off !== null && off > this.settledChatOffset) {
       this.rewakeOfSettled = true;
       this.fire("rewake");
       this.activity = "thinking";
@@ -2483,33 +4105,19 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
 
   /* ───────────────────────────── settle ───────────────────────────── */
 
-  private settledTurnOf(t: TurnView, decision: SettleDecision & { settled: true }): TurnCore {
-    const d = this.currentDelivery;
-    // R3-M3: a file-carrying COMMAND turn hands its text to the command's own expansion,
-    // which may never Read the pointer file (directly or through a subagent). Zero Reads is
-    // then unverified coverage, not a failed read: complete null, never prompt_not_read.
-    const unverified = d?.mode === "command" && !!t.delivery && t.readCoverage.reads === 0;
-    if (unverified) this.anomaly("read_coverage_unverified");
-    return {
-      index: t.index,
-      // a local command's answer is its own stdout: it has no assistant message (path L)
-      answer:
-        decision.by === "local_command"
-          ? (t.localCommandOutput ?? "")
-          : t.assistantText.join("\n\n"),
-      apiError: t.apiError,
-      stopReason: decision.stopReason,
-      captureSource: "transcript",
-      settledBy: decision.by,
+  /** `note` receives the anomalies the turn carries; a caller that may still not settle defers them. */
+  private settledTurnOf(
+    t: TurnView,
+    decision: SettleDecision & { settled: true },
+    note: (key: string) => void = (key) => this.anomaly(key)
+  ): TurnCore {
+    // R3-M3: a file-carrying COMMAND turn with zero Reads is unverified coverage (settled-turn.ts).
+    const { core, unverified } = settledTurnCoreOf(t, decision, {
+      delivery: this.currentDelivery,
       shape: this.shape,
-      delivery: {
-        mode: d && d.mode !== "refused" ? d.mode : "typed",
-        linesTotal: t.delivery ? t.delivery.lines : null,
-        linesRead: t.delivery ? t.readCoverage.linesReturned : null,
-        complete: t.delivery && !unverified ? t.readCoverage.complete : null,
-        preambleBytes: t.preambleBytes,
-      },
-    };
+    });
+    if (unverified) note("read_coverage_unverified");
+    return core;
   }
 
   private settle(
@@ -2522,7 +4130,13 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
     this.finishTurn(this.settledTurnOf(t, decision), t.lastChatOffset, exitCode);
   }
 
-  private finishTurn(core: TurnCore, chatOffset: number | null, exitCode: number | null): void {
+  private finishTurn(
+    core: TurnCore,
+    chatOffset: number | null,
+    exitCode: number | null,
+    onShadow = false
+  ): void {
+    this.settledOnShadow = onShadow;
     if (this.hooks) {
       this.recordTurn(core, chatOffset, exitCode);
       return;
@@ -2586,8 +4200,11 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
       this.follower.markSettled();
     }
     const last = this.chain[this.chain.length - 1];
-    if (last && last.index === core.index) last.answer = core.answer;
-    else this.chain.push({ index: core.index, answer: core.answer });
+    const writtenFiles = core.writtenFiles ?? [];
+    if (last && last.index === core.index) {
+      last.answer = core.answer;
+      last.writtenFiles = writtenFiles;
+    } else this.chain.push({ index: core.index, answer: core.answer, writtenFiles });
     if (!this.turnHookCaused) this.chainHead = core.delivery;
     const turn: SettledTurn = {
       ...core,
@@ -2595,6 +4212,7 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
       chainDelivery: this.chainHead ?? core.delivery,
       hookTurns: this.hookTurns,
       hookCaused: this.turnHookCaused,
+      writtenFiles: [...new Set(this.chain.flatMap((c) => c.writtenFiles))],
     };
     this.heldTurn = turn;
     try {
@@ -2644,6 +4262,8 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
           {
             index: turn.index,
             answer: turn.answer,
+            // `complete` is false exactly when `answerOf` withheld the answer (null: unknown)
+            answerWithheld: turn.delivery.complete === false,
             stopReason: turn.stopReason,
             apiError: turn.apiError !== null,
             hookCaused: turn.hookCaused,
@@ -2831,13 +4451,24 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
   private rewokeDuringHold(view: TranscriptView): boolean {
     const t = view.current;
     if (!t || this.settledChatOffset === null) return false;
-    if (t.lastChatOffset === null || t.lastChatOffset <= this.settledChatOffset) return false;
+    const off = this.chatOffsetSinceSettle(t);
+    if (off === null || off <= this.settledChatOffset) return false;
     this.endHold("rewake");
     this.heldTurn = null;
     this.rewakeOfSettled = true;
     this.fire("hold_rewake");
     this.activity = "thinking";
     return true;
+  }
+
+  /**
+   * The last chat offset of the view the settled turn was read from, compared against
+   * `settledChatOffset`: the shadow while a turn settled from it is still unwitnessed (new
+   * records fold there), otherwise the turn's own.
+   */
+  private chatOffsetSinceSettle(t: TurnView): number | null {
+    if (this.settledOnShadow && t.unwitnessed) return t.unwitnessed.lastChatOffset;
+    return t.lastChatOffset;
   }
 
   /** A sessionStart dispatch no hold took (§7.3 "other session events"). */
@@ -2892,11 +4523,25 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
   private screenSettleReady(view: TranscriptView, answer: string, apiError: unknown): boolean {
     const g = this.gateNow();
     if (!g || !g.ready || g.dialog !== null || workingAboveBox(this.screen) === true) return false;
-    const quiet = this.aboveBoxQuietMs() ?? Date.now() - this.screen.changedAt;
+    let quiet = this.aboveBoxQuietMs() ?? Date.now() - this.screen.changedAt;
+    // a static scrolled view looks quiet: count only from the confirmed return to the bottom
+    if (this.scrollEndConfirmedAt > 0)
+      quiet = Math.min(quiet, Date.now() - this.scrollEndConfirmedAt);
     if (view.availability === "off" && quiet >= this.secondaryQuietMs) return true;
     return (
       (!!answer || !!apiError) && quiet >= 2 * this.t("screenSettleQuietMs", SCREEN_SETTLE_QUIET_MS)
     );
+  }
+
+  /**
+   * A screen-read turn never settles from a scrolled view: false while a ctrl-End is out or
+   * the view may not be at the live bottom, sending ctrl-End when none is out.
+   */
+  private screenViewLive(): boolean {
+    if (this.scrollEndsInFlight > 0) return false;
+    if (isLiveBottom(this.scrollPos)) return true;
+    void this.returnToLiveBottom(SCROLL_REPLY_MS);
+    return false;
   }
 
   private evalScreenTurn(view: TranscriptView): void {
@@ -2909,11 +4554,13 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
       return;
     }
     const st = this.screenTurn;
-    if (!st || !this.client) return;
-    const answer = screenAnswer(this.screen, st.echo);
+    if (!st) return;
+    if (this.settleUnwitnessedEnd(view, st)) return;
+    if (!this.client) return;
+    const answer = screenAnswer(this.screen, st.echo, st.turnFile);
     const apiError = this.screenApiError(st, answer);
     this.activity = "thinking";
-    if (!this.screenSettleReady(view, answer, apiError)) return;
+    if (!this.screenViewLive() || !this.screenSettleReady(view, answer, apiError)) return;
     // one last poll before a screen-mode settle, with the same reversion
     this.follower.poll();
     if (this.witnessed(this.follower.view().current)) return;
@@ -2940,6 +4587,61 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
       null,
       null
     );
+  }
+
+  /**
+   * A screen turn whose witness never arrives still ends at Claude Code's own end record:
+   * the `turn_duration` the follower folded from this turn's records past its offset
+   * (`TurnView.unwitnessed`), written after the screen turn began. The same `decideSettle`
+   * as a witnessed turn decides, so a background agent still pending, a pending tool or a
+   * waking record holds the turn open exactly as it does there. The answer is that
+   * transcript's assistant text; with none, the screen's, read from the live bottom of a
+   * connected client, unless the turn file is known not to be read in full. The turn settles
+   * at the shadow's last chat offset, so a re-wake past it is seen while held or idle.
+   */
+  private settleUnwitnessedEnd(view: TranscriptView, st: ScreenTurn): boolean {
+    const u = view.current?.index === this.turnIndex ? view.current.unwitnessed : null;
+    if (!u?.turnDurationAfterLast || u.turnDurationAt === null) return false;
+    // an end record whose time cannot be read is never proven to follow the acceptance
+    const endedAt = Date.parse(u.turnDurationAt);
+    if (!Number.isFinite(endedAt) || endedAt < st.acceptedAt) return false;
+    const quiet = Date.now() - (view.lastAppendAt ?? st.acceptedAt);
+    const turn: TurnView = { ...u, acceptedAt: new Date(st.acceptedAt).toISOString() };
+    const decision = decideSettle({
+      turn,
+      session: view.session,
+      transcriptQuietMs: quiet,
+      chatQuietMs: quiet,
+      facts: this.corroborationFacts(),
+      paneExited: false,
+      secondaryQuietMs: this.secondaryQuietMs,
+      corroborationMs: this.corroborationMs,
+      corroborationGraceMs: this.t("gateGraceMs", GATE_GRACE_MS),
+    });
+    if (!decision.settled) return false;
+    // counted only once the turn really settles: the screen branch below may still wait
+    const notes: string[] = [];
+    let core = this.settledTurnOf(turn, decision, (key) => notes.push(key));
+    // a turn file known not to be read in full has no answer (`answerOf`): the screen would
+    // only show the text that rule withheld. Unknown coverage still falls back to the screen.
+    if (!core.answer && !core.apiError && core.delivery.complete !== false) {
+      // the screen and the scroll position are the last frame before a dropped client
+      if (!this.client || !this.screenViewLive()) return false;
+      const answer = screenAnswer(this.screen, st.echo, st.turnFile);
+      core = {
+        ...core,
+        answer,
+        apiError: this.screenApiError(st, answer),
+        captureSource: "screen",
+      };
+      this.anomaly("screen_answer_may_be_truncated");
+    }
+    for (const key of notes) this.anomaly(key);
+    this.anomaly("unwitnessed_turn_duration");
+    for (const a of decision.anomalies) this.anomaly(a);
+    for (const cmd of turn.backgroundShellsOpen) this.anomaly(`background_shell_open: ${cmd}`);
+    this.finishTurn(core, u.lastChatOffset, null, true);
+    return true;
   }
 
   private errorLogPath(): string | null {
@@ -3033,18 +4735,35 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
     return (this.exitRequested || this.turnsCompleted >= 1) && this.admission === null;
   }
 
-  /** §2.2 rule 3: agent_rejected when the child's own refusal is on screen, else child_exited. */
+  /**
+   * §2.2 rule 3: agent_rejected when the child's own refusal is on screen, else child_exited.
+   * A child that exited outside the alternate screen gets its own error line (or, with none,
+   * its last lines) right after the exit code, so a display that keeps only the first line
+   * still says why it exited. On the alternate screen those lines are the interface's own
+   * (box rules, the prompt, tool output), so the detail carries the exit code and last line only.
+   */
   private firePaneExit(code: number | null): void {
-    const text = `${this.exitLastLine}\n${this.exitScrollback}\n${screenText(this.screen)}`;
+    const screen = screenText(this.screen);
+    const text = `${this.exitLastLine}\n${this.exitScrollback}\n${screen}`;
     const rejected =
-      agentRejectedLine(screenText(this.screen)) ??
+      agentRejectedLine(screen) ??
       agentRejectedLine(this.exitScrollback) ??
       agentRejectedLine(text);
+    if (rejected) {
+      this.fire("pane_exit", { reason: "agent_rejected", detail: rejected });
+      return;
+    }
+    const onAltScreen = this.screen.alt || this.exitCaptureAlt;
+    const evidence = onAltScreen
+      ? ""
+      : childExitEvidence(
+          [this.exitCapture, screen, this.exitLastLine],
+          [this.exitCapture, screen]
+        );
+    const exited = `pane child exited ${code === null ? "(code unknown)" : `with code ${code}`}`;
     this.fire("pane_exit", {
-      reason: rejected ? "agent_rejected" : "child_exited",
-      detail: rejected
-        ? rejected
-        : `pane child exited ${code === null ? "(code unknown)" : `with code ${code}`}${this.exitLastLine ? `; last line: ${this.exitLastLine}` : ""}\n${screenTailOf(this.screen)}`,
+      reason: "child_exited",
+      detail: `${exited}${evidence ? `: ${evidence}` : ""}${this.exitLastLine ? `; last line: ${this.exitLastLine}` : ""}\n${screenTailOf(this.screen)}`,
     });
   }
 
@@ -3052,6 +4771,7 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
 
   snapshot(): PaneSnapshot {
     const view = this.follower.view();
+    const subagents = this.follower.subagents();
     const terminal = isTerminalPhase(this.phase);
     // M4: a resize redraw is not activity, so it never resets idle_seconds
     const lastAct = Math.max(this.activityChangedAt, view.lastAppendAt ?? 0);
@@ -3072,7 +4792,7 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
       tokensIn: hasTranscript ? view.usage.tokensIn : null,
       tokensOut: hasTranscript ? view.usage.tokensOut : null,
       toolCalls: view.toolCalls,
-      liveAnswerBytes: cur ? Buffer.byteLength(cur.assistantText.join("\n\n")) : 0,
+      liveAnswerBytes: cur ? Buffer.byteLength(this.liveAnswerOf(cur)) : 0,
       exitCode: this.exitCode,
       captureSource: this.lastCaptureSource,
       turnSource: this.turnSource,
@@ -3095,6 +4815,12 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
       agentCountMismatch: !terminal && this.phase === "RUNNING" && this.agentMismatch !== null,
       recent: cur && cur.recent.length > 0 ? cur.recent : null,
       agent: view.agentSetting,
+      viewSockPath: terminal ? null : this.viewSock,
+      promptsSent: this.q.callerAdmitted + callerCount(this.q),
+      subagents: subagents.rows,
+      subagentsVersion: subagents.version,
+      dialog: this.phase === "DIALOG" ? this.bootDialog : null,
+      dialogsDriven: [...this.dialogsDriven],
     };
   }
 
@@ -3109,6 +4835,8 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
         return "AskUserQuestion";
       case "PERMISSION":
         return this.activity;
+      case "DIALOG":
+        return "dialog";
       case "BOOTING":
       case "ADMITTING":
       case "IDLE":
@@ -3117,6 +4845,7 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
       case "CANCELLED":
       case "TIMEOUT":
       case "EMPTY":
+      case "SHAPE_MISMATCH":
         return null;
       default:
         return assertNever(phase);
@@ -3215,7 +4944,10 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
   /**
    * A size no waiter carries is still owed: a `pending` one stored while the worker sat in
    * its screen wait, whose redial's `attach` kick found the worker running. Only a size the
-   * worker has not sent on this connection is owed, so a refused one is never resent.
+   * worker has not sent on this connection is owed, so a refused one is never resent. A send
+   * whose reply never came is forgotten (`lastSentSize` cleared) while resends remain, which
+   * makes its size owed again. Its own callers were already refused and are not held for the
+   * resend; a call that queued during the lost send is in the resend's batch, as any waiter is.
    */
   private resizeOwed(): boolean {
     return (
@@ -3294,10 +5026,27 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
           answer(this.pendingOutcome(this.desiredSize));
           continue;
         }
+        // The reply never came and the connection is still open, so no redial will re-apply
+        // the size: while resends remain the send is forgotten, which makes the size owed, and
+        // the worker sends the latest desired size once more. The waiters of this request are
+        // refused now and never held for the resend: a second reply wait outlasts a view claim,
+        // and the resend's `changed` cannot say whether this request changed the pane. A call
+        // that queued during this send is in the resend's batch, as any waiter is.
+        let resend = "";
+        if (
+          r.code === "client_timeout" &&
+          this.resizeLostReplyResends < RESIZE_LOST_REPLY_RESENDS
+        ) {
+          this.resizeLostReplyResends++;
+          this.lastSentSize = null;
+          resend = "; the latest requested size is sent once more";
+        }
         fail(
           new ContractErrorException(
             "delivery_unavailable",
-            `magmux did not resize the pane: ${r.code}${r.error ? `: ${r.error}` : ""}`
+            r.code === "client_timeout"
+              ? `magmux did not answer the resize within ${RESIZE_REPLY_MS} ms${resend}`
+              : `magmux did not resize the pane: ${r.code}${r.error ? `: ${r.error}` : ""}`
           )
         );
         continue;
@@ -3307,6 +5056,7 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
         rows: typeof r.result.rows === "number" ? r.result.rows : want.rows,
       };
       this.appliedSize = set;
+      this.resizeLostReplyResends = 0;
       if (r.result.changed !== true) {
         answer({ ...set, changed: false, seq: this.screen.seq });
         continue;
@@ -3327,11 +5077,110 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
     }
   }
 
+  async scroll(req: ScrollRequest): Promise<{ seq: number }> {
+    const refusal = this.scrollRefusal();
+    if (refusal) throw new ContractErrorException("scroll_unavailable", refusal);
+    const c = this.client;
+    if (!c || c.isClosed)
+      throw new ContractErrorException("scroll_unavailable", "the pane's socket is reconnecting");
+    const plan = planScroll(this.scrollPos, req);
+    if (plan.bytes === "") return { seq: this.screen.seq };
+    // Before any await: a concurrent scroll plans from where this one leaves the view, and
+    // the redraw falls in the quiet window (a scroll redraw is not the child working).
+    this.scrollPos = plan.next;
+    const seq0 = this.screen.seq;
+    this.extendResizeQuiet();
+    const r = await this.writeInput(
+      c,
+      { type: "send", pane: 0, text: plan.bytes, enter: false, noGate: true },
+      SCROLL_REPLY_MS
+    );
+    if (!r.ok) {
+      // the bytes may still be delivered (they queue behind claudish's own in-flight send
+      // on the pane's lane), so the position is unknown, never assumed unmoved
+      this.scrollPos = UNKNOWN_POSITION;
+      if (r.code === "client_lost" || r.code === "client_timeout") this.extendResizeQuiet();
+      throw new ContractErrorException(
+        "scroll_unavailable",
+        `magmux did not confirm the scroll: ${r.code}${r.error ? `: ${r.error}` : ""}`
+      );
+    }
+    this.extendResizeQuiet();
+    await this.waitFor(
+      () => isTerminalPhase(this.phase) || this.screen.seq !== seq0,
+      this.t("scrollScreenMs", SCROLL_SCREEN_MS)
+    );
+    return { seq: this.screen.seq };
+  }
+
+  /**
+   * A screen-read turn is in progress. `turnSource` stays "screen" after it settles (until
+   * the next delivery), so the phase decides: SETTLING and IDLE hold a settled turn.
+   */
+  private screenTurnActive(): boolean {
+    if (this.turnSource !== "screen") return false;
+    return this.phase === "RUNNING" || this.phase === "QUESTION" || this.phase === "PERMISSION";
+  }
+
+  /** Why a scroll is refused now (nothing is sent), or null when it is allowed. */
+  private scrollRefusal(): string | null {
+    if (isTerminalPhase(this.phase) || this.final) return "the session has finished";
+    if (this.phase === "BOOTING" || this.screen.seq === 0) return "the session is still starting";
+    // scroll keys would move the dialog's selection
+    if (this.phase === "DIALOG") return "the session waits on a boot dialog; answer it first";
+    if (this.phase === "ADMITTING") return "a prompt is being delivered to the session";
+    if (this.keysWithheld())
+      return "an earlier prompt's copy may still be unread in the input box; nothing is sent to the pane until it is resolved";
+    if (this.screenTurnActive())
+      return "the session's turn is being read from its screen (no transcript)";
+    // a closed client is not connected: it is replaced only when `disconnected` fires; an
+    // attached one is not trusted until its binding check passes
+    if (!this.client || this.client.isClosed || !this.gateTrusted)
+      return "the pane's socket is reconnecting";
+    return null;
+  }
+
+  /**
+   * ctrl-End before claudish needs the live bottom (an admission's delivery, a screen-read
+   * turn) when a scroll may have left the view elsewhere. One ungated send, no Enter.
+   */
+  private async returnToLiveBottom(ms: number): Promise<void> {
+    if (isLiveBottom(this.scrollPos)) return;
+    // the position stays as it is, so a later step returns the view once the copy is resolved
+    if (this.keysWithheld()) return;
+    const c = this.client;
+    // an unverified connection is a reconnecting one: nothing is sent, the position stays
+    if (!c || c.isClosed || !this.gateTrusted || ms <= 0) return;
+    this.scrollPos = LIVE_BOTTOM;
+    this.extendResizeQuiet();
+    this.scrollEndsInFlight++;
+    try {
+      const r = await this.writeInput(
+        c,
+        { type: "send", pane: 0, text: CTRL_END, enter: false, noGate: true },
+        Math.min(SCROLL_REPLY_MS, ms)
+      );
+      if (r.ok) {
+        this.scrollEndConfirmedAt = Date.now();
+      } else {
+        this.scrollPos = UNKNOWN_POSITION;
+        this.anomaly(`scroll_end_unconfirmed:${r.code}`);
+      }
+    } finally {
+      this.scrollEndsInFlight--;
+    }
+  }
+
   turnAnswer(index: number): string {
     const done = this.answers.get(index);
     if (done !== undefined) return done;
     const cur = this.follower.view().current;
-    return cur && cur.index === index ? cur.assistantText.join("\n\n") : "";
+    return cur && cur.index === index ? this.liveAnswerOf(cur) : "";
+  }
+
+  /** The running turn's answer so far, under the same read-coverage rule as a settled one. */
+  private liveAnswerOf(cur: TurnView): string {
+    return answerOf(cur, this.currentDelivery?.mode ?? null);
   }
 
   chainText(): string {
@@ -3339,7 +5188,7 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
     const lastIndex = this.chain[this.chain.length - 1]?.index ?? 0;
     const cur = this.follower.view().current;
     // the running chain turn: one above the last recorded index, not yet recorded
-    if (cur && cur.index > lastIndex) parts.push(cur.assistantText.join("\n\n"));
+    if (cur && cur.index > lastIndex) parts.push(this.liveAnswerOf(cur));
     return parts.filter((a) => a !== "").join("\n\n");
   }
 
@@ -3391,6 +5240,10 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
     return this.reapPromise ?? this.terminal.then(() => this.reapPromise ?? Promise.resolve());
   }
 
+  reapVerified(): Promise<void> {
+    return this.verifiedReap.promise;
+  }
+
   panePid(): number | null {
     return this.panePidValue;
   }
@@ -3400,6 +5253,7 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
   private onTerminal(): void {
     this.endedAtMs = Date.now();
     this.final = true;
+    this.endGatePause?.();
     this.admission = null;
     if (this.timeoutTimer) clearTimeout(this.timeoutTimer);
     if (this.hooks) {
@@ -3424,25 +5278,12 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
     if (!this.reapPromise) this.reapPromise = this.reap();
   }
 
-  private files(): { paneId: string; sockPath: string; launcherDir: string; turnDir: string } {
-    return {
-      paneId: this.paneId,
-      sockPath: this.sockPath,
-      launcherDir: this.ctlDir,
-      turnDir: this.turnDir,
-    };
-  }
-
-  private ms(normal: number, fast: number): number {
-    return this.fastReap ? fast : normal;
-  }
-
   private async waitFor(pred: () => boolean, ms: number): Promise<void> {
     const end = Date.now() + ms;
     while (!pred() && Date.now() < end) await Bun.sleep(25);
   }
 
-  /** §2.10 — close_pane, magmux by its handle, the verified group backstop, verify, clean, watcher. */
+  /** The identity-checked reap, in `pane-reap.ts`: this pane's own steps first. */
   private async reap(): Promise<void> {
     await Promise.resolve(); // let the terminal step finish first
     this.reaping = true;
@@ -3450,106 +5291,51 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
     this.ticker = null;
     if (this.gateTimer) clearInterval(this.gateTimer);
     this.gateTimer = null;
-    await this.captureGroupBeforeReap();
-    const c = this.client;
-    if (c && !c.isClosed && !this.paneClosed) {
-      const r = await c.request({ type: "close_pane", pane: 0, force: true }, this.ms(1000, 500));
-      if (r.ok || r.code === "no_such_pane")
-        await this.waitFor(() => this.paneClosed || c.isClosed, this.ms(3000, 1000));
-    }
-    if (this.magmux) await waitForExit(this.magmux, this.ms(3000, 1000));
-    if (alive(this.magmux)) {
-      this.magmux?.kill("SIGTERM");
-      if (this.magmux) await waitForExit(this.magmux, this.ms(2000, 500));
-      if (alive(this.magmux)) this.magmux?.kill("SIGKILL");
-      if (this.magmux) await waitForExit(this.magmux, 1000);
-    }
-    await this.groupBackstop();
-    await this.verifyAndClean();
+    await reapPaneProcesses(this.reapSubject);
   }
 
-  /** Step 0: refresh the verified group while its members still carry their identity. */
-  private async captureGroupBeforeReap(): Promise<void> {
-    const table = await readProcessTableAsync();
-    if (!table) return;
-    if (!this.panePidValue && this.magmux?.pid) {
-      const lead = table.find((r) => r.ppid === this.magmux?.pid && r.pgid === r.pid);
-      if (lead) {
-        const snap = verifiedGroupSnapshot(table, lead.pgid, this.identity);
-        if (snap) this.panePidValue = lead.pid;
-      }
-    }
-    refreshGroupOf(this, table);
+  /** What the shared reap reads and writes: this pane's own fields, never a copy. */
+  private get reapSubject(): PaneReapSubject {
+    const pane = this;
+    return {
+      paneId: this.paneId,
+      root: this.root,
+      identity: this.identity,
+      get group() {
+        return pane.group;
+      },
+      set group(g) {
+        pane.group = g;
+      },
+      get reapFailed() {
+        return pane.reapFailed;
+      },
+      set reapFailed(v) {
+        pane.reapFailed = v;
+      },
+      panePid: () => this.panePidValue,
+      adoptPanePid: (pid) => {
+        this.panePidValue = pid;
+      },
+      client: () => this.client,
+      paneClosed: () => this.paneClosed,
+      magmux: () => this.magmux,
+      watcher: () => this.watcher,
+      files: () => ({
+        paneId: this.paneId,
+        sockPath: this.sockPath,
+        launcherDir: this.ctlDir,
+        turnDir: this.turnDir,
+      }),
+      fast: () => this.fastReap,
+      onVerified: () => this.verifiedReap.resolve(),
+      onUnverified: () => this.anomaly("reap_unverified"),
+    };
   }
 
-  /**
-   * The verified group, or a recorded escaped descendant (own process group), is alive.
-   * True while the table is unavailable: the reap stays unverified and keeps its files.
-   */
-  private async groupAlive(): Promise<boolean> {
-    if (!this.group) return false;
-    const table = await readProcessTableAsync();
-    if (!table) return true;
-    return groupCheck(table, this.group) || liveEscaped(table, this.group).length > 0;
-  }
-
-  /** The verified group (`-pgid`) and each live escaped descendant (its pid), re-read now. */
-  private async backstopTargets(): Promise<number[]> {
-    if (!this.group) return [];
-    const table = await readProcessTableAsync();
-    if (!table) return [];
-    return [
-      ...(groupCheck(table, this.group) ? [-this.group.pgid] : []),
-      ...liveEscaped(table, this.group),
-    ];
-  }
-
-  private async groupBackstop(): Promise<void> {
-    for (const sig of ["SIGTERM", "SIGKILL"] as const) {
-      const targets = await this.backstopTargets();
-      if (targets.length === 0) return;
-      for (const target of targets) signalQuietly(target, sig);
-      const end = Date.now() + (sig === "SIGTERM" ? this.ms(2000, 500) : 1000);
-      while (Date.now() < end && (await this.groupAlive())) await Bun.sleep(150);
-    }
-  }
-
-  private async verifyAndClean(): Promise<void> {
-    const groupGone = !(await this.groupAlive());
-    const magGone = !alive(this.magmux);
-    this.client?.close();
-    if (groupGone && magGone) {
-      removePaneFiles(this.root, this.files());
-      this.reapFailed = false;
-      await this.endWatcher();
-      unregisterPane(this.paneId);
-      return;
-    }
-    this.reapFailed = true;
-    this.anomaly("reap_unverified");
-    updateRecord(this.root, this.paneId, { reapFailed: true });
-  }
-
-  /** Re-run steps 4–6 (the registry's 2 s tick, after an unverified reap). */
-  async retryReap(): Promise<boolean> {
-    if (alive(this.magmux)) this.magmux?.kill("SIGKILL");
-    await this.groupBackstop();
-    await this.verifyAndClean();
-    return !this.reapFailed;
-  }
-
-  /** Step 6, only after a verified reap: `done`, end stdin, then SIGKILL through the handle. */
-  private async endWatcher(): Promise<void> {
-    const w = this.watcher;
-    if (!w || !alive(w)) return;
-    try {
-      w.stdin?.write("done\n");
-      w.stdin?.end();
-    } catch {
-      // EPIPE: the watcher is already gone (R3-M1)
-    }
-    await waitForExit(w, 1000);
-    if (alive(w)) w.kill("SIGKILL");
+  /** Re-run the last steps (the registry's 2 s tick, after an unverified reap). */
+  retryReap(): Promise<boolean> {
+    return retryPaneReap(this.reapSubject);
   }
 
   async shutdownReap(_reason: string): Promise<void> {
@@ -3560,14 +5346,6 @@ export class PaneSessionImpl implements PaneSession, RegisteredPane {
 
   killMagmuxSync(): void {
     if (alive(this.magmux)) this.magmux?.kill("SIGKILL");
-  }
-}
-
-function signalQuietly(target: number, sig: NodeJS.Signals): void {
-  try {
-    process.kill(target, sig);
-  } catch {
-    // gone between the read and the signal
   }
 }
 
@@ -3586,6 +5364,7 @@ function newAdmission(a: {
   plan: Extract<Delivery, { mode: "typed" | "file" | "command" }>;
   initial: boolean;
   bound: number;
+  mark: number;
 }): Admission {
   const now = Date.now();
   return {
@@ -3597,25 +5376,210 @@ function newAdmission(a: {
     initial: a.initial,
     startedAt: now,
     deadline: now + a.bound,
-    step: a.plan.mode === "command" ? "type" : "submit",
+    step: typingStep(a.plan),
     inFlight: false,
     attempts: 0,
     submittedUnproven: null,
-    stuckRetried: false,
     panel: null,
     stopped: false,
     clearFirst: false,
     clearAfter: 0,
+    awaitingDraw: null,
+    drawState: "none",
+    leftoverOf: null,
+    leftoverCopy: null,
+    uncleared: false,
+    readWhole: false,
+    mark: a.mark,
+    copyReleased: false,
+    recordWaitFrom: null,
+    writtenPart: null,
     lostType: null,
     last: null,
     noted: new Set(),
+    liveBottomClient: null,
   };
+}
+
+/** The anomaly of an Enter-only step whose text left the box without claudish's Enter. */
+function leftBoxAnomaly(plan: Delivery): string {
+  return plan.mode === "command" ? "gate_command_left_box" : "gate_line_left_box";
+}
+
+/** Enter was pressed with no proof, so nothing more is typed and only the record accepts. */
+function enterPressedUnproven(adm: Admission): boolean {
+  return adm.submittedUnproven === "still_in_box" || adm.submittedUnproven === "unconfirmed";
+}
+
+/** magmux's answer behind `unconfirmed`: its own code, or an `ok` whose record was not found. */
+function unconfirmedReply(adm: Admission): string {
+  return adm.last?.kind === "accepted"
+    ? "magmux ok on transcript evidence claudish did not find"
+    : "magmux not_accepted unconfirmed: Enter pressed, no evidence of a submit";
+}
+
+/** The step of a send that types the line: a command's TYPE, else the one-shot SUBMIT. */
+function typingStep(plan: Delivery): SubmitStep {
+  return plan.mode === "command" ? "type" : "submit";
+}
+
+/** What the screen last showed while a copy may be unread, for the deadline detail. */
+type DrawState = "none" | "prefix" | "changing";
+
+/**
+ * The box as one trusted frame draws it: null when it is located and empty, else its text, how
+ * it reads against the line, and the blank cells the cursor proves were drawn after the text on
+ * its last text row (`cursorGapAfterText`, null when it proves none).
+ */
+type DrawnBox = { text: string; match: BoxMatch; cursorGap: number | null } | null;
+
+function sameDrawnBox(a: DrawnBox, b: DrawnBox): boolean {
+  return a?.text === b?.text && a?.match === b?.match && a?.cursorGap === b?.cursorGap;
+}
+
+/** A box read empty again resets the detail: it never says "changing" for an empty box. */
+function drawStateOf(seen: DrawnBox): DrawState {
+  if (seen === null) return "none";
+  return seen.match === "prefix" ? "prefix" : "changing";
+}
+
+/**
+ * How a box unchanged for `quietMs` ends `awaitDraw`: "settled" (text that is not the start
+ * of the line), "gone" (empty, after an earlier copy's WHOLE line showed in a trusted frame
+ * of the same trust epoch: `goneCounts`), or null (keep waiting: no trusted frame, still
+ * changing, empty, or the start of the line). "gone" is safe only after the whole line was
+ * read: nothing of that copy can still be unread, so its leaving the box means it was taken
+ * away. After only its start showed, an empty box may be a redraw while the rest is still
+ * queued, and a new copy typed then would land behind that rest.
+ */
+function drawOutcome(
+  now: DrawnBox | undefined,
+  goneCounts: boolean,
+  quietMs: number
+): "settled" | "gone" | null {
+  if (now === undefined || quietMs < DRAW_SETTLE_MS) return null;
+  if (now === null) return goneCounts ? "gone" : null;
+  return now.match === "prefix" ? null : "settled";
+}
+
+/**
+ * `drawOutcome`, or "settled" for a box settled on the written part (`partOnly`), alone or after
+ * other text. Text that may be that part with its final spaces unread never settles
+ * (`unprovenSpaces`).
+ */
+function drawEnded(
+  now: DrawnBox | undefined,
+  goneCounts: boolean,
+  quietMs: number,
+  partOnly: string | null
+): "settled" | "gone" | null {
+  const ended = drawOutcome(now, goneCounts, quietMs);
+  if (!partOnly) return ended;
+  if (ended === "settled" && unprovenSpaces(now, partOnly)) return null;
+  if (ended !== null) return ended;
+  if (quietMs < DRAW_SETTLE_MS) return null;
+  return writtenPartShown(partOnly, now) || writtenPartAfterOther(partOnly, now) ? "settled" : null;
+}
+
+/**
+ * A normal box showing other text followed by the WHOLE written part `part`: text another writer
+ * left, read ahead of the part. magmux wrote nothing after the part, so all of it was read and
+ * none of it is queued. The part's trailing spaces need the same cursor proof as in
+ * `writtenPartShown`. Text followed by only the start of the part is not this: the rest of the
+ * part may still be unread.
+ */
+function writtenPartAfterOther(part: string, now: DrawnBox | undefined): boolean {
+  if (!now || now.match !== "prefix") return false;
+  const shown = trimTrailingSpaces(part);
+  if (shown === "" || !boxEndsWith(now.text, shown)) return false;
+  const spaces = part.length - shown.length;
+  return spaces === 0 || now.cursorGap === spaces;
+}
+
+/**
+ * The written part ends in spaces, the cursor does not prove them drawn (`writtenPartShown`),
+ * and the box, with every space and row break removed, shows a start of the part with every
+ * space removed. However its rows were matched ("other" included: a space run wrapped over
+ * several rows), the box may be that part with its final spaces still unread, and a clear
+ * would queue behind them: nothing is proved, so it is waited on.
+ */
+function unprovenSpaces(now: DrawnBox | undefined, part: string): boolean {
+  if (!now || !part.endsWith(" ") || writtenPartShown(part, now)) return false;
+  return part.replace(/\s+/g, "").startsWith(now.text.replace(/\s+/g, ""));
+}
+
+/**
+ * A normal box showing exactly the written part `part`. A drawn row loses its trailing
+ * whitespace (`locatedBoxText`), so a part that ends in k ASCII spaces matches only when the box
+ * shows the rest of it AND the cursor proves the k spaces were drawn after that text on the
+ * same row (`cursorGap === k`). Anything less (spaces not drawn yet, spaces wrapped to another
+ * row, a cursor elsewhere) proves nothing, and the box is waited on, never cleared.
+ */
+export function writtenPartShown(part: string, now: DrawnBox | undefined): boolean {
+  if (!now || now.match !== "prefix") return false;
+  const shown = trimTrailingSpaces(part);
+  if (matchBoxText(now.text, shown) !== "line") return false;
+  const spaces = part.length - shown.length;
+  return spaces === 0 || now.cursorGap === spaces;
+}
+
+function trimTrailingSpaces(s: string): string {
+  let end = s.length;
+  while (end > 0 && s[end - 1] === " ") end--;
+  return s.slice(0, end);
 }
 
 /** The box may hold this admission's own text, as of the reply received now. */
 function markClearFirst(adm: Admission): void {
   adm.clearFirst = true;
   adm.clearAfter = Date.now();
+}
+
+/** Nothing is cleared or typed until the box has settled (`awaitDraw`). */
+function startDrawWait(adm: Admission): void {
+  adm.awaitingDraw = Date.now();
+  adm.drawState = "none";
+}
+
+/**
+ * The reply proves the whole line was in the box: magmux verified it there (`in_box`, and the
+ * `still_in_box` and `unconfirmed` replies, whose Enter it pressed only after verifying it), or
+ * Enter was pressed with its evidence seen (`accepted`). Every byte of it was read.
+ */
+export function provesReadWhole(out: SendOutcome): boolean {
+  if (out.kind === "accepted" || out.kind === "in_box") return true;
+  return (
+    out.kind === "not_accepted" && (out.reason === "still_in_box" || out.reason === "unconfirmed")
+  );
+}
+
+/**
+ * Whether a send of `step` answered by `out` may have left its line in Claude Code's input
+ * unread: every outcome of a send that types, except those that prove nothing was written
+ * (`bad_request`, `unsent`, an untyped `busy`, `not_accepted` or `pane_gone`) and those that
+ * prove the whole line was in the box (`provesReadWhole`): nothing of it is queued. An
+ * Enter-only send types nothing.
+ */
+export function mayHaveTyped(step: SubmitStep, out: SendOutcome): boolean {
+  if (step === "enter") return false;
+  switch (out.kind) {
+    case "accepted":
+    case "bad_request":
+    case "unsent":
+      return false;
+    case "busy":
+    case "pane_gone":
+      return out.typed;
+    case "not_accepted":
+      return out.typed && !provesReadWhole(out);
+    case "in_box":
+      return false;
+    case "reply_lost":
+    case "unexpected":
+      return true;
+    default:
+      return assertNever(out);
+  }
 }
 
 /**
@@ -3663,35 +5627,97 @@ function fixedSendMs(step: SubmitStep, line: string): number {
  * The `readyTimeoutMs` of the next attempt, or null when none fits (R1.4): the client
  * timeout (`sendBudgetMs + SEND_CLIENT_SLACK_MS`) must end by the deadline, and a command's
  * TYPE leaves room for its Enter SUBMIT. Never above magmux's default 10 s, never below
- * `MIN_READY_TIMEOUT_MS`.
+ * `MIN_READY_TIMEOUT_MS` (`ENTER_MIN_READY_TIMEOUT_MS` for an Enter-only send).
  */
-function readyTimeoutFor(step: SubmitStep, line: string, leftMs: number): number | null {
-  const reserve =
-    step === "type" ? fixedSendMs("enter", line) + SEND_CLIENT_SLACK_MS + MIN_READY_TIMEOUT_MS : 0;
+export function readyTimeoutFor(step: SubmitStep, line: string, leftMs: number): number | null {
   const rt = Math.min(
     SEND_READY_WAIT_DEFAULT_MS,
-    leftMs - fixedSendMs(step, line) - SEND_CLIENT_SLACK_MS - reserve
+    leftMs - fixedSendMs(step, line) - SEND_CLIENT_SLACK_MS - enterReserveMs(step, line)
   );
-  return rt < MIN_READY_TIMEOUT_MS ? null : Math.floor(rt);
+  const floor = step === "enter" ? ENTER_MIN_READY_TIMEOUT_MS : MIN_READY_TIMEOUT_MS;
+  return rt < floor ? null : Math.floor(rt);
+}
+
+/** What a command's TYPE leaves for its Enter SUBMIT (`readyTimeoutFor`); nothing for any other step. */
+function enterReserveMs(step: SubmitStep, line: string): number {
+  if (step !== "type") return 0;
+  return fixedSendMs("enter", line) + SEND_CLIENT_SLACK_MS + MIN_READY_TIMEOUT_MS;
+}
+
+/** The time left at which `readyTimeoutFor` gives `step` magmux's full default readiness wait. */
+function fullSendRoomMs(step: SubmitStep, line: string): number {
+  return (
+    fixedSendMs(step, line) +
+    SEND_CLIENT_SLACK_MS +
+    SEND_READY_WAIT_DEFAULT_MS +
+    enterReserveMs(step, line)
+  );
+}
+
+/** What the screen showed of an earlier prompt's copy that may be unread, at the deadline. */
+const EARLIER_COPY_SEEN: Record<DrawState, string> = {
+  none: "it never showed",
+  prefix: "only its start showed",
+  changing: "it showed and was still changing",
+};
+
+/** What a deadline detail adds while the box stayed empty after a send (`awaitDraw`). */
+function stayedEmptyNote(adm: { awaitingDraw: number | null; drawState: DrawState }): string {
+  if (adm.awaitingDraw === null) return "";
+  switch (adm.drawState) {
+    case "none":
+      return " (the input box stayed empty: Claude Code drew none of the typed text, so it was neither cleared nor typed again)";
+    case "prefix":
+      return " (the input box was empty after typing, then showed text ending in the start of the typed text, its rest perhaps unread, at the deadline, so no key was sent)";
+    case "changing":
+      return " (the input box was empty after typing, then showed text that was still changing at the deadline, so no key was sent)";
+    default:
+      return assertNever(adm.drawState);
+  }
+}
+
+/** An admission's detail when no gated send of it was answered. */
+function noReplyNote(
+  adm: {
+    attempts: number;
+    awaitingDraw: number | null;
+    drawState: DrawState;
+    leftoverOf: string | null;
+    recordWaitFrom?: number | null;
+  },
+  gate: GateInput | null
+): string {
+  const g = gate ? (gate.ready ? "ready" : (gate.reason ?? "not ready")) : "unknown";
+  if (adm.leftoverOf !== null && adm.recordWaitFrom != null) {
+    const s = Math.round((Date.now() - adm.recordWaitFrom) / 1000);
+    return `nothing was typed: an earlier copy of this prompt left the input box, and its transcript record did not appear in ${s} s (gate: ${g})`;
+  }
+  if (adm.leftoverOf !== null && adm.awaitingDraw !== null)
+    return `nothing was typed: the input box may still hold an earlier prompt's copy that Claude Code has not read (${EARLIER_COPY_SEEN[adm.drawState]}), and a new copy would queue behind it (gate: ${g})`;
+  return adm.attempts === 0
+    ? `no gated send fitted before the deadline (gate: ${g})`
+    : `no magmux reply (gate: ${g})`;
 }
 
 /** The latest reply of an admission that ended with nothing submitted, in the gate's words. */
 function describeLastReply(
-  adm: { last: SendOutcome | null; attempts: number },
+  adm: {
+    last: SendOutcome | null;
+    attempts: number;
+    awaitingDraw: number | null;
+    drawState: DrawState;
+    leftoverOf: string | null;
+    recordWaitFrom?: number | null;
+  },
   gate: GateInput | null
 ): string {
   const o = adm.last;
-  if (!o) {
-    const g = gate ? (gate.ready ? "ready" : (gate.reason ?? "not ready")) : "unknown";
-    return adm.attempts === 0
-      ? `no gated send fitted before the deadline (gate: ${g})`
-      : `no magmux reply (gate: ${g})`;
-  }
+  if (!o) return noReplyNote(adm, gate);
   switch (o.kind) {
     case "busy":
       return `last magmux reply: busy ${o.reason || "unknown"}${o.typed ? " (typed, Enter withheld)" : ""}${gate?.detail ? ` (${gate.detail})` : ""}`;
     case "not_accepted":
-      return `last magmux reply: not_accepted ${o.reason}`;
+      return `last magmux reply: not_accepted ${o.reason}${stayedEmptyNote(adm)}`;
     case "accepted":
       return `last magmux reply: ok ${o.accept} (${o.evidence})`;
     case "in_box":
@@ -3765,7 +5791,13 @@ function preparePane(
     const cwd = realpathSync(o.cwd);
     const launch = o.claudishSpawn ?? resolveClaudishLaunch(parentEnv);
     dirs = createLaunchDirs(root);
-    const argv = buildClaudishPaneArgv(o.spawnModel, o.sessionUuid, dirs.turnDir, o.callerFlags);
+    const argv = buildClaudishPaneArgv(
+      o.spawnModel,
+      o.sessionUuid,
+      dirs.turnDir,
+      o.callerFlags,
+      o.spawnPinned === true
+    );
     writeLauncherFiles(dirs.ctlDir, launcherScript(cwd, launch, argv));
     const { magmuxEnv } = buildPaneEnv({
       parentEnv,

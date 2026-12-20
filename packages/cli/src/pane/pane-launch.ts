@@ -20,10 +20,21 @@
  * discovery, and have its `--settings` rewritten.
  */
 
-import { type ChildProcess, execFile, spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import {
+  accessSync,
+  chmodSync,
+  constants as fsConstants,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
+import { claudeCodeConfigDir } from "../auth/claude-code-facts.js";
 import {
   CLAUDISH_EXITING_FLAGS,
   CLAUDISH_FLAG_ARITY,
@@ -31,8 +42,9 @@ import {
   classifyPassthroughTokens,
 } from "../cli.js";
 import { ENV } from "../config.js";
-import { findMagmuxBinaryOrNull } from "../launcher/magmux-binary.js";
+import { findMagmuxCandidates } from "../launcher/magmux-binary.js";
 import { STRIPPED_CHILD_VARS } from "../launcher/magmux-wrapper.js";
+import { log } from "../logger.js";
 import { resolveClaudishSpawn } from "../spawn-claudish.js";
 import { isPaneShellManagedKey } from "./child-env.js";
 import { DEFAULT_PANE_COLS, DEFAULT_PANE_ROWS } from "./pane-size.js";
@@ -74,6 +86,18 @@ function assertPrivateDir(p: string): void {
     );
 }
 
+/** Create (0700) and verify one directory directly under a verified socket root. Returns its path. */
+export function ensurePrivateSubdir(root: string, name: string): string {
+  const dir = join(root, name);
+  try {
+    mkdirSync(dir, { mode: 0o700 });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+  }
+  assertPrivateDir(dir);
+  return dir;
+}
+
 /** Create (0700) and verify the socket root and its `panes/` record dir. Returns `root`. */
 export function ensureSockRoot(given: string = sockRootFor()): string {
   const root = resolve(given);
@@ -103,7 +127,7 @@ export const OWNER_START36 = Math.round(Date.now() - process.uptime() * 1000).to
 export { isValidPaneId };
 
 /** `c<pid>-<ownerStart36>-<kind><label>-<6 hex>`, at most 40 characters. */
-export function mintPaneId(kind: "t" | "s", label: string): string {
+export function mintPaneId(kind: "t" | "s" | "r", label: string): string {
   const head = `c${process.pid}-${OWNER_START36}-${kind}`;
   const tail = `-${randomBytes(3).toString("hex")}`;
   const room = Math.max(0, 40 - head.length - tail.length);
@@ -139,6 +163,21 @@ export const TERMINAL_IDENTITY_PREFIXES = [
   "VSCODE_",
 ] as const;
 
+/**
+ * A multiplexer's address for the pane that started this server. A Claude Code child that
+ * inherits it runs the user's session hooks against that address, so the child reports its
+ * own session into the caller's multiplexer pane.
+ */
+export const MULTIPLEXER_IDENTITY_PREFIXES = ["HERDR_"] as const;
+
+export const MULTIPLEXER_IDENTITY_VARS = [
+  "HC_TERMINAL_ID",
+  "HC_TERMINAL_SOCKET",
+  "HC_SCOPE",
+  "HC_SESSION",
+  "HC_SOCKET",
+] as const;
+
 /** The MCP server's HOST identity: describes the server's host, not the pane's fresh session. */
 export const HOST_IDENTITY_VARS = [
   "CLAUDISH_LAUNCHER_PID",
@@ -153,7 +192,8 @@ export const LINUX_ENV_STRING_LIMIT = 131_000;
  * Whether `key` is withheld from every claudish child this server starts: a pane child
  * (`buildPaneEnv`) and `run_prompt`'s print child (`mcp/run-prompt-claude-code.ts`).
  * One list for both spawners: `STRIPPED_CHILD_VARS` (a nested-session marker), every
- * `MAGMUX_*` key, the terminal-identity set and the server's host identity.
+ * `MAGMUX_*` key, the terminal-identity and multiplexer-identity sets and the server's
+ * host identity.
  */
 export function isStrippedFromChildEnv(key: string): boolean {
   return (
@@ -161,12 +201,49 @@ export function isStrippedFromChildEnv(key: string): boolean {
     key.startsWith("MAGMUX_") ||
     (TERMINAL_IDENTITY_VARS as readonly string[]).includes(key) ||
     TERMINAL_IDENTITY_PREFIXES.some((p) => key.startsWith(p)) ||
+    MULTIPLEXER_IDENTITY_PREFIXES.some((p) => key.startsWith(p)) ||
+    (MULTIPLEXER_IDENTITY_VARS as readonly string[]).includes(key) ||
     (HOST_IDENTITY_VARS as readonly string[]).includes(key)
   );
 }
 
 export class PaneEnvTooLargeError extends Error {
   readonly code = "pane_lost";
+}
+
+/** A relative `CLAUDE_PATH` that names no executable file in this process's directory. */
+export class PaneClaudePathError extends Error {
+  readonly code = "no_claude_binary";
+}
+
+/**
+ * The absolute path a relative `CLAUDE_PATH` names in `base`, or null when it names none that
+ * this process may execute. One leading `./` is dropped; what remains must have no empty, `.`
+ * or `..` segment and no trailing slash. It is then joined to `base` as plain text: with no such
+ * segment, that text is exactly the path the kernel walks, symlinks included, so nothing is
+ * resolved here. The joined path must be a file with the execute bit for this process.
+ */
+export function claudePathIn(base: string, named: string): string | null {
+  const rest = named.startsWith("./") ? named.slice(2) : named;
+  if (rest === "" || isAbsolute(rest)) return null;
+  if (rest.split("/").some((part) => part === "" || part === "." || part === "..")) return null;
+  const abs = base.endsWith("/") ? `${base}${rest}` : `${base}/${rest}`;
+  try {
+    if (!statSync(abs).isFile()) return null;
+    accessSync(abs, fsConstants.X_OK);
+    return abs;
+  } catch {
+    return null;
+  }
+}
+
+/** {@link claudePathIn} for a pane child, throwing {@link PaneClaudePathError} on null. */
+function paneClaudePath(base: string, named: string): string {
+  const real = claudePathIn(base, named);
+  if (real === null) {
+    throw new PaneClaudePathError(`CLAUDE_PATH ${named} names no executable file in ${base}`);
+  }
+  return real;
 }
 
 export interface PaneEnvInput {
@@ -186,6 +263,8 @@ export interface PaneEnvInput {
   /** the pane's size at launch (already clamped); DEFAULT_PANE_COLS × DEFAULT_PANE_ROWS when absent */
   cols?: number;
   rows?: number;
+  /** the directory a relative `CLAUDE_PATH` names a file in; this process's cwd when absent */
+  serverCwd?: string;
 }
 
 /**
@@ -202,6 +281,11 @@ export function buildPaneEnv(input: PaneEnvInput): { magmuxEnv: Record<string, s
     if (v === undefined || isStrippedFromChildEnv(k)) continue;
     env[k] = v;
   }
+  // The child runs in the pane's cwd, the work_dir: a relative CLAUDE_PATH would name a file
+  // in that repository there, not the binary this process was pointed at.
+  if (env.CLAUDE_PATH && !isAbsolute(env.CLAUDE_PATH)) {
+    env.CLAUDE_PATH = paneClaudePath(input.serverCwd ?? process.cwd(), env.CLAUDE_PATH);
+  }
   env.COLUMNS = String(input.cols ?? DEFAULT_PANE_COLS);
   env.LINES = String(input.rows ?? DEFAULT_PANE_ROWS);
   // Two independent defaults; a caller's own value of either is kept. Each is checked on
@@ -215,6 +299,9 @@ export function buildPaneEnv(input: PaneEnvInput): { magmuxEnv: Record<string, s
   if (input.parentEnv.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC === undefined)
     env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
   if (input.parentEnv.CLAUDE_CODE_NATIVE_CURSOR === undefined) env.CLAUDE_CODE_NATIVE_CURSOR = "1";
+  // The delegating conversation comes from this spawn's `slotEnv` only: a value the
+  // owner inherited (its user's shell) names no conversation of this call.
+  delete env[ENV.CLAUDISH_PARENT_SESSION];
   Object.assign(env, input.slotEnv);
   if (input.configFile !== null) env.CLAUDISH_CONFIG = input.configFile;
   env[ENV.CLAUDISH_PANE_CHILD] = "1";
@@ -237,18 +324,164 @@ export function buildPaneEnv(input: PaneEnvInput): { magmuxEnv: Record<string, s
   return { magmuxEnv: env };
 }
 
+/* ───────────────────────────── a replay's environment and argv ───────────────────────────── */
+
+/**
+ * The only parent variables a replay inherits. An allowlist, so a credential or a provider
+ * switch a later Claude Code adds cannot pass by being unknown. `HOME` and `CLAUDE_CONFIG_DIR`
+ * lead to credential files; `--bare` stops those reads.
+ */
+export const REPLAY_ENV_ALLOWLIST = [
+  "HOME",
+  "PATH",
+  "USER",
+  "LOGNAME",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TZ",
+  "TMPDIR",
+  "CLAUDE_CONFIG_DIR",
+] as const;
+
+/** The allowlisted parent variables a replay child is handed; an empty value is dropped. */
+function inheritedReplayEnv(parentEnv: Record<string, string | undefined>): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const k of REPLAY_ENV_ALLOWLIST) {
+    const v = parentEnv[k];
+    if (v) env[k] = v;
+  }
+  return env;
+}
+
+/**
+ * The `CLAUDE_CONFIG_DIR` a replay must be handed so its child reads `configDir`, or
+ * `undefined` when the inherited value already leads there. The comparand is what the child
+ * resolves from the environment it is actually handed (an empty value is dropped, so it reads
+ * `$HOME/.claude`) against the replay's working directory, by {@link claudeCodeConfigDir}.
+ */
+export function replayConfigDirOverride(
+  parentEnv: Record<string, string | undefined>,
+  cwd: string,
+  configDir: string
+): string | undefined {
+  return configDir !== claudeCodeConfigDir(inheritedReplayEnv(parentEnv), cwd)
+    ? configDir
+    : undefined;
+}
+
+/**
+ * magmux's environment for a replay: the allowlist and seven fixed keys, nothing else. No
+ * snapshot and no `CLAUDISH_PANE_CWD`, which exist for a claudish child, and a replay has
+ * none. `CLAUDE_CONFIG_DIR` is copied or overridden, never defaulted: unset, Claude Code
+ * reads `~/.claude.json`, and pointing it at `~/.claude` would lose every trust entry.
+ *
+ * Two switches keep a read-only replay from writing plugin state into that config or drawing a
+ * dialog over the conversation; `--bare` stops neither. Without the first, a start against a
+ * config with no official marketplace installs it (about 580 files, 14 MB under `plugins/`).
+ * The second leaves file history empty, so the LSP plugin recommendation, which offers a
+ * plugin for the file types the resumed conversation touched, finds no file to match even
+ * where a marketplace is already installed; it also stops an empty `file-history/<fork>/`.
+ */
+export function buildReplayEnv(input: {
+  parentEnv: Record<string, string | undefined>;
+  ctlDir: string;
+  cols: number;
+  rows: number;
+  /** set only when the inherited value leads elsewhere ({@link replayConfigDirOverride}) */
+  configDirOverride?: string | undefined;
+}): Record<string, string> {
+  const env = inheritedReplayEnv(input.parentEnv);
+  if (input.configDirOverride) env.CLAUDE_CONFIG_DIR = input.configDirOverride;
+  env.SHELL = join(input.ctlDir, "sh-shim");
+  env[ENV.CLAUDISH_PANE_CHILD] = "1";
+  env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
+  env.CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL = "1";
+  env.CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING = "1";
+  env.COLUMNS = String(input.cols);
+  env.LINES = String(input.rows);
+  return env;
+}
+
+/**
+ * `claude`'s argv. `--setting-sources ""` closes every settings file, whose `env` block could
+ * otherwise carry a key or a provider switch; `--session-id` names the one record a fork could
+ * write. `claudeSessionId` comes from a record on disk: the caller checks it is a uuid first,
+ * because quoting stops the shell but not a value that starts with `-`.
+ */
+export function buildReplayArgv(
+  claudeSessionId: string,
+  forkUuid: string,
+  settingsJson: string
+): string[] {
+  return [
+    "--resume",
+    claudeSessionId,
+    "--fork-session",
+    "--session-id",
+    forkUuid,
+    "--bare",
+    "--setting-sources",
+    "",
+    "--strict-mcp-config",
+    "--settings",
+    settingsJson,
+  ];
+}
+
+/**
+ * The `--settings` value: only the known keys `statusLine`, `wheelScrollAccelerationEnabled`
+ * and `tui`, so `env` and `apiKeyHelper` cannot enter. `tui: "fullscreen"` is set because
+ * `--setting-sources ""` keeps the user's `tui` from reaching the replay, and without it Claude
+ * Code picks its view by install and feature gates; the classic view ignores the SGR wheel
+ * events `scroll_session` sends.
+ */
+export function replaySettingsJson(statusLine: unknown | null): string {
+  return JSON.stringify({
+    ...(statusLine === null ? {} : { statusLine }),
+    wheelScrollAccelerationEnabled: false,
+    tui: "fullscreen",
+  });
+}
+
+const MAX_USER_SETTINGS_BYTES = 1024 * 1024;
+
+/**
+ * The `statusLine` object of `<configDir>/settings.json`, else null: absent, unreadable,
+ * oversized, invalid JSON or any other value. Never throws. Project and local settings files
+ * are never read.
+ */
+export function readUserStatusLine(configDir: string): unknown | null {
+  try {
+    const path = join(configDir, "settings.json");
+    if (statSync(path).size > MAX_USER_SETTINGS_BYTES) return null;
+    const v = (JSON.parse(readFileSync(path, "utf8")) as { statusLine?: unknown } | null)
+      ?.statusLine;
+    return v && typeof v === "object" && !Array.isArray(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
 /* ───────────────────────────── child argv and flags ───────────────────────────── */
 
+/**
+ * `spawnPinned` is true when `spawnModel` is the parent's pin for a bare name
+ * (`SpawnPlan.pinned`): `--model-pinned` tells the child its elements are routed
+ * hops. A model the caller named is passed without it.
+ */
 export function buildClaudishPaneArgv(
   spawnModel: string,
   sessionUuid: string,
   turnDir: string,
-  callerFlags: string[]
+  callerFlags: string[],
+  spawnPinned = false
 ): string[] {
   return [
     "-i",
     "--model",
     spawnModel,
+    ...(spawnPinned ? ["--model-pinned"] : []),
     "-y",
     "--quiet",
     "--session-id",
@@ -265,6 +498,7 @@ const OWN_ARGV = [
   "--interactive",
   "--model",
   "-m",
+  "--model-pinned",
   "-y",
   "--auto-approve",
   "--no-auto-approve",
@@ -343,9 +577,13 @@ export const SUBCOMMAND_WORDS = [
   "hooks",
   "team",
   "login",
-  "logout",
-  "quota",
+  "add",
+  "remove",
+  "switch",
+  "autoswitch",
   "usage",
+  "view",
+  "herdr",
 ];
 
 export type FlagCheck = { ok: true } | { ok: false; message: string };
@@ -515,12 +753,19 @@ export const KNOWN_CLAUDISH_FLAGS: readonly string[] = Object.keys(CLAUDISH_FLAG
 /* ───────────────────────────── magmux binary ───────────────────────────── */
 
 /**
- * The first magmux that binds and dials its socket at any path depth (0.18.0). It also carries
- * what 0.17.0 introduced: the Claude Code input gate with a declared transcript
- * (`--session-id`, `--transcript`, and `list`'s `bound`/`sessionId`/`transcriptPath`). A
- * pre-release such as `0.18.0-rc1` passes: `versionAtLeast` compares the numeric triple only.
+ * The first magmux whose gated send keeps typing through a not-ready frame and reports how much
+ * it wrote (0.20.3: `writes`, `writesTotal`, and `typingStopped` when it stopped partway), so a
+ * box settled on the written part of a stopped send is cleared and typed again instead of being
+ * waited on as the start of a copy still being drawn. From 0.20.2 a gated send types once and
+ * never retypes or clears: a send whose box stays empty answers `text_mismatch` with
+ * `boxEmpty: true`, so at most the one copy claudish sent can be queued unread behind the box,
+ * which is what lets the admission act on settled screen text (`awaitDraw`). It also carries the read-only view socket beside the
+ * control socket (0.19.0, `--view-sock`), a socket at any path depth (0.18.0), and the Claude
+ * Code input gate with a declared transcript (0.17.0: `--session-id`, `--transcript`, and
+ * `list`'s `bound`/`sessionId`/`transcriptPath`). A pre-release such as `0.20.3-rc1` passes:
+ * `versionAtLeast` compares the numeric triple only.
  */
-export const MIN_MAGMUX_VERSION = "0.18.0";
+export const MIN_MAGMUX_VERSION = "0.20.3";
 
 export class MagmuxUnavailableError extends Error {
   readonly code = "magmux_unavailable";
@@ -566,21 +811,88 @@ export async function assertMagmuxAvailable(binary?: string): Promise<MagmuxBina
 }
 
 async function probeMagmux(binary?: string): Promise<MagmuxBinary> {
-  const found = binary ?? findMagmuxBinaryOrNull();
-  if (!found)
-    throw new MagmuxUnavailableError(
-      "magmux_unavailable: magmux not found (bundled package or PATH); install it: brew install MadAppGang/tap/magmux"
-    );
-  let version = await readMagmuxVersion(found);
+  if (binary !== undefined) return probeOneMagmux(binary);
+  const found = findMagmuxCandidates();
+  return selectMagmux(found.paths, found.lookupError);
+}
+
+/**
+ * A pane magmux is a 0.x release at or above `MIN_MAGMUX_VERSION`. A version off the 0.x line
+ * is not a newer magmux: a stale bundled build reported "3.4.2", which passes any 0.x floor.
+ */
+export function isUsableMagmuxVersion(version: string): boolean {
+  return /^0\./.test(version) && versionAtLeast(version, MIN_MAGMUX_VERSION);
+}
+
+/** What a pane magmux needs, named in every refusal. */
+const MAGMUX_NEEDS =
+  "a read-only view socket, a socket at any path depth, and the Claude Code input gate bound to a named transcript";
+
+/** The `X.Y.Z` of one binary, asked twice when the first run printed none. */
+async function versionOf(found: string): Promise<string> {
   // Under load a run has exited 0 with no version in its output, and six concurrent probes
   // refused a good 0.17.0 as "version unknown". Ask once more before refusing; a real version
   // below the floor is an answer and is not retried.
-  if (!version) version = await readMagmuxVersion(found);
-  if (!version || !versionAtLeast(version, MIN_MAGMUX_VERSION))
+  const version = await readMagmuxVersion(found);
+  return version || readMagmuxVersion(found);
+}
+
+/** An explicit binary is the only candidate: it is used, or the session is refused. */
+async function probeOneMagmux(found: string): Promise<MagmuxBinary> {
+  const version = await versionOf(found);
+  if (!version || !isUsableMagmuxVersion(version))
     throw new MagmuxUnavailableError(
-      `magmux_unavailable: ${found} is version ${version || "unknown"}; panes need >= ${MIN_MAGMUX_VERSION} (a socket at any path depth, and the Claude Code input gate bound to a named transcript); upgrade: brew upgrade MadAppGang/tap/magmux`
+      `magmux_unavailable: ${found} is version ${version || "unknown"}${version && !/^0\./.test(version) ? " (not a 0.x release)" : ""}; panes need >= ${MIN_MAGMUX_VERSION} (${MAGMUX_NEEDS}); upgrade: brew upgrade MadAppGang/tap/magmux`
     );
   return { binary: found, version };
+}
+
+/**
+ * The first candidate that passes `isUsableMagmuxVersion`, probed in order; the walk stops at the
+ * first pass. Only when none passes is the session refused, naming every candidate and what it
+ * reported, so a stale bundled copy never hides a good magmux on PATH. `lookupError` is why the
+ * PATH lookup failed (`findMagmuxCandidates`); a failed lookup is not an absent magmux, so the
+ * refusal names it instead of saying "not found".
+ */
+export async function selectMagmux(
+  candidates: readonly string[],
+  lookupError: string | null = null
+): Promise<MagmuxBinary> {
+  if (candidates.length === 0) throw noMagmuxFound(lookupError);
+  const refused: string[] = [];
+  for (const found of candidates) {
+    let version: string;
+    try {
+      version = await versionOf(found);
+    } catch (e) {
+      refused.push(`${found} --version failed (${e instanceof Error ? e.message : String(e)})`);
+      continue;
+    }
+    if (version && isUsableMagmuxVersion(version)) {
+      log(`[pane] magmux ${found} ${version}`);
+      return { binary: found, version };
+    }
+    if (!version) refused.push(`${found} reports no version`);
+    else if (!/^0\./.test(version)) refused.push(`${found} reports ${version} (not a 0.x release)`);
+    else refused.push(`${found} reports ${version}`);
+  }
+  throw new MagmuxUnavailableError(
+    `magmux_unavailable: no usable magmux; panes need a 0.x release >= ${MIN_MAGMUX_VERSION} (${MAGMUX_NEEDS}): ${refused.join(", ")}${lookupNote(lookupError)}; upgrade: brew upgrade MadAppGang/tap/magmux`
+  );
+}
+
+/** A failed PATH lookup, as a clause of a refusal that names other candidates; "" when none. */
+function lookupNote(lookupError: string | null): string {
+  return lookupError ? `; magmux lookup failed: ${lookupError}` : "";
+}
+
+/** The refusal when no candidate exists: a failed lookup, or no magmux anywhere. */
+function noMagmuxFound(lookupError: string | null): MagmuxUnavailableError {
+  return new MagmuxUnavailableError(
+    lookupError
+      ? `magmux_unavailable: magmux lookup failed: ${lookupError}`
+      : "magmux_unavailable: magmux not found (bundled package or PATH); install it: brew install MadAppGang/tap/magmux"
+  );
 }
 
 /**
@@ -601,24 +913,47 @@ function magmuxVersionTimeoutMs(): number {
 
 /** The `X.Y.Z` from one `<binary> --version` run, read from stdout and stderr together; "" when absent. */
 async function readMagmuxVersion(found: string): Promise<string> {
-  const out = await runMagmuxVersion(found, magmuxVersionTimeoutMs());
-  return out.match(/(\d+\.\d+\.\d+)/)?.[1] ?? "";
+    const out = await runMagmuxVersion(found, magmuxVersionTimeoutMs());
+    return out.match(VERSION_PATTERN)?.[1] ?? "";
 }
 
 /**
- * One `<binary> --version` run, bounded by a deadline that does NOT depend on the child exiting.
- * execFile's own `timeout` only sends a signal and then waits for the child to close: a child that
- * ignores SIGTERM (or whose exit is never observed) kept the promise pending, and because
+ * One `<binary> --version` run. It answers as soon as the output holds a version, and otherwise
+ * shortly after the child exits; it never waits for the pipes to close, because another process
+ * can hold their write ends long after magmux exited. A deadline that depends on neither the exit
+ * nor the pipes bounds it: a child that ignores SIGTERM once kept the promise pending, and because
  * `assertMagmuxAvailable` hands one in-flight probe to every caller, every later pane start in the
  * process hung with it. On expiry the run rejects at once, the child is SIGKILLed, and its pipes
- * are released (a grandchild may still hold them open).
+ * are released.
  */
-function runMagmuxVersion(found: string, timeoutMs: number): Promise<string> {
+export function runMagmuxVersion(
+  found: string,
+  timeoutMs: number,
+  drainMs: number = EXIT_DRAIN_MS,
+  spawnChild: typeof spawn = spawn
+): Promise<string> {
   return new Promise((resolveRun, rejectRun) => {
     let settled = false;
     let child: ChildProcess | undefined;
+    const startedAt = performance.now();
     const timer = setTimeout(() => {
-      fail(`no answer in ${timeoutMs} ms`);
+      // a timer that ran late, or a child already reaped, points at a blocked event loop;
+      // a timer on time with the child still running points at magmux itself
+      const ranAt = Math.round(performance.now() - startedAt);
+      const code = child?.exitCode ?? child?.signalCode ?? null;
+      // an exited child is not hung: its exit handler's drain settles the run within `drainMs`,
+      // and an empty answer there gets the retry in `versionOf` that a refusal here would skip
+      if (code !== null) {
+        // with no exit event, an exit 0 answers with what arrived (usually nothing), so the
+        // empty answer reaches the retry in `versionOf`; a refusal would skip it. Seen on a
+        // loaded macOS runner: exited (0), no output and no exit event 5.2 s after the spawn
+        setTimeout(() => {
+          if (code === 0) return done();
+          fail(`exited (${code}) but no exit event within ${drainMs + EXIT_DRAIN_MS} ms`);
+        }, drainMs + EXIT_DRAIN_MS);
+        return;
+      }
+      fail(`no answer in ${timeoutMs} ms (timer ran at ${ranAt} ms; child still running)`);
       try {
         child?.kill("SIGKILL");
       } catch {
@@ -639,18 +974,43 @@ function runMagmuxVersion(found: string, timeoutMs: number): Promise<string> {
         new MagmuxUnavailableError(`magmux_unavailable: ${found} --version failed: ${detail}`)
       );
     };
+    let out = "";
+    const done = (): void => {
+      if (!settle()) return;
+      child?.stdout?.destroy();
+      child?.stderr?.destroy();
+      resolveRun(out);
+    };
+    const read = (chunk: string): void => {
+      out += chunk;
+      // the answer is in: never wait for the pipes to close, since a process spawned at the same
+      // moment can inherit their write ends (macOS has no pipe2(O_CLOEXEC)) and hold them open
+      if (VERSION_PATTERN.test(out)) done();
+    };
     try {
       // async: the first create_session or team run must not stall the MCP server's event
       // loop for up to 5 s (every other session's frames and socket share it)
-      child = execFile(found, ["--version"], { encoding: "utf8" }, (error, stdout, stderr) => {
-        if (error) return fail(error.message);
-        if (settle()) resolveRun(`${stdout}\n${stderr}`);
+      child = spawnChild(found, ["--version"], { stdio: ["ignore", "pipe", "pipe"] });
+      child.stdout?.setEncoding("utf8").on("data", read);
+      child.stderr?.setEncoding("utf8").on("data", read);
+      child.on("error", (e) => fail(e.message));
+      child.on("exit", (code, signal) => {
+        // output written just before the exit can still be in flight; a held pipe never closes
+        setTimeout(() => {
+          if (code === 0 || VERSION_PATTERN.test(out)) return done();
+          fail(`exited with ${code ?? signal}${out.trim() ? `: ${out.trim()}` : ""}`);
+        }, drainMs);
       });
     } catch (e) {
       fail(e instanceof Error ? e.message : String(e));
     }
   });
 }
+
+/** The version in `magmux --version` output. */
+const VERSION_PATTERN = /(\d+\.\d+\.\d+)/;
+/** After the child exits, how long its last output may take to arrive. */
+const EXIT_DRAIN_MS = 100;
 
 /* ───────────────────────────── launcher ───────────────────────────── */
 
@@ -683,6 +1043,21 @@ export function shq(s: string): string {
 export function launcherScript(cwd: string, launch: ClaudishLaunch, argv: string[]): string {
   const words = [launch.command, ...launch.prefixArgs, ...argv].map(shq).join(" ");
   return `cd -- ${shq(cwd)} || exit 97\nexec ${words}\n`;
+}
+
+/**
+ * A replay's launcher. Its first line closes descriptor 3, the replay lock magmux holds
+ * (`spawnReplayMagmux`): magmux's pane shell inherits it across `exec`, and a lock any child
+ * keeps would outlive the replay. Then the real `SHELL` goes back in place, because magmux
+ * needed the shim and a status line or a `!` command should see the user's own shell.
+ */
+export function replayLauncherScript(
+  realShell: string,
+  cwd: string,
+  launch: ClaudishLaunch,
+  argv: string[]
+): string {
+  return `exec 3>&-\nexport SHELL=${shq(realShell)}\n${launcherScript(cwd, launch, argv)}`;
 }
 
 export const SHELL_SHIM = '#!/bin/sh\n[ "$1" = -l ] && shift\nexec /bin/sh "$@"\n';
@@ -738,10 +1113,11 @@ export function spawnPaneWatcher(args: WatcherArgs): ChildProcess {
 
 /**
  * Fatal magmux stderr: an invalid `--id` (magmux ignores it and binds under its pid), an
- * unusable `--sock-dir` / `MAGMUX_SOCK_DIR` (magmux exits 1), or a failed socket bind.
+ * unusable `--sock-dir` / `MAGMUX_SOCK_DIR` (magmux exits 1), a failed control socket bind,
+ * or a failed view socket bind (`magmux: view socket <path>: <error>`, exit 1).
  */
 export const FATAL_MAGMUX_STDERR =
-  /ignoring --id|magmux: (?:--sock-dir|MAGMUX_SOCK_DIR) |magmux: socket/;
+  /ignoring --id|magmux: (?:--sock-dir|MAGMUX_SOCK_DIR) |magmux: socket|magmux: view socket /;
 
 export interface MagmuxSpawnInput {
   binary: string;
@@ -764,7 +1140,9 @@ export interface MagmuxSpawnInput {
 /**
  * magmux's argv. The declaration comes before `-e`, which it binds; `--id <paneId>
  * --sock-dir` stays adjacent, because that pair is how the reap, the sweep and the pane
- * watcher recognise this pane's magmux (`magmuxNeedle`).
+ * watcher recognise this pane's magmux (`magmuxNeedle`). `--view-sock` (a flag with no value)
+ * comes before that pair, so it never splits it; `--view-op` is never passed, so a client on
+ * the view socket can call no plugin op.
  */
 export function paneMagmuxArgv(input: Omit<MagmuxSpawnInput, "binary" | "cwd" | "env">): string[] {
   return [
@@ -776,6 +1154,7 @@ export function paneMagmuxArgv(input: Omit<MagmuxSpawnInput, "binary" | "cwd" | 
     input.sessionUuid,
     "--transcript",
     resolve(input.transcriptPath),
+    "--view-sock",
     "--id",
     input.paneId,
     "--sock-dir",
@@ -790,6 +1169,47 @@ export function spawnPaneMagmux(input: MagmuxSpawnInput): ChildProcess {
     cwd: input.cwd,
     env: input.env,
     stdio: ["ignore", "ignore", "pipe"],
+    detached: true,
+  });
+  proc.on("error", () => {});
+  return proc;
+}
+
+export type ReplayMagmuxInput = Omit<MagmuxSpawnInput, "sessionUuid" | "transcriptPath"> & {
+  /**
+   * The replay lock's descriptor, handed to magmux as its fd 3 (no close-on-exec in the
+   * child), so the kernel holds the lock exactly as long as magmux lives.
+   */
+  holdFd?: number;
+};
+
+/**
+ * A replay's magmux argv: no `--controller`, `--session-id` or `--transcript`, because nothing
+ * reads a gate on this pane. `--id <paneId> --sock-dir` stays adjacent, for `magmuxNeedle`.
+ */
+export function replayMagmuxArgv(
+  input: Omit<ReplayMagmuxInput, "binary" | "cwd" | "env">
+): string[] {
+  return [
+    "--headless",
+    "--no-status",
+    "--view-sock",
+    "--id",
+    input.paneId,
+    "--sock-dir",
+    input.sockRoot,
+    "-e",
+    paneCommand(input.ctlDir),
+  ];
+}
+
+export function spawnReplayMagmux(input: ReplayMagmuxInput): ChildProcess {
+  const stdio: Array<"ignore" | "pipe" | number> = ["ignore", "ignore", "pipe"];
+  if (input.holdFd !== undefined) stdio.push(input.holdFd);
+  const proc = spawn(input.binary, replayMagmuxArgv(input), {
+    cwd: input.cwd,
+    env: input.env,
+    stdio,
     detached: true,
   });
   proc.on("error", () => {});

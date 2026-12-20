@@ -1,25 +1,19 @@
 /**
  * Codex (ChatGPT Plus/Pro) quota adapter.
  *
- * Codex has no usage endpoint. What it has instead is better for our purposes:
- * it stamps the current plan state onto the headers of **every** inference
- * response. So the session's own traffic carries the numbers, and reading them
- * costs nothing and adds no latency.
+ * Codex stamps the current plan state onto the headers of **every** inference
+ * response, so the session's own traffic carries the numbers: `scrape` reads
+ * them at no cost and no latency.
  *
- * That is the whole reason `scrape` exists. The pre-existing
- * `codexQuotaHandler` gets the same figures by firing a real inference request
- * purely to read its response headers — it spends the plan in order to report
- * on the plan. Tolerable when a user explicitly types `claudish quota`;
- * indefensible on a background timer. Here the two live behind different
- * methods so the difference is structural rather than a convention someone has
- * to remember.
+ * `claudish usage codex` reads each configured account from the vendor's
+ * read-only usage endpoint instead (`accounts/usage/codex-wham.ts`), the one the
+ * Codex CLI's `/status` reads. It sends no inference request and spends nothing.
  */
 
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
-import { log } from "../../../logger.js";
-import type { QuotaAdapter, QuotaPollContext } from "../adapter.js";
+import { getAccountRegistry } from "../../accounts/registry.js";
+import type { UsageSnapshot } from "../../accounts/types.js";
+import type { AccountQuotaReading, QuotaAdapter } from "../adapter.js";
+import { CODEX_WINDOW_SLOTS } from "../codex-window-slots.js";
 import {
   type PlanUsage,
   type QuotaCapability,
@@ -44,21 +38,15 @@ const H_PLAN = "x-codex-plan-type";
  * mislabelled bar and a phantom one.
  *
  * Slot names are positions, not durations. Read the duration.
+ *
+ * EXPORTED because the account pool needs the STABLE slot id and this table is
+ * the only place the pairing between a slot and its three header names exists.
+ * `windowFrom` below replaces the id with the formatted duration, so a consumer
+ * that needs to know *which slot* produced a window cannot recover it from the
+ * result — and `switchAtByWindow` is keyed on the slot, never on the formatted
+ * duration, which changes with the user's plan.
  */
-const WINDOW_SLOTS = [
-  {
-    pct: "x-codex-primary-used-percent",
-    reset: "x-codex-primary-reset-at",
-    minutes: "x-codex-primary-window-minutes",
-    fallbackId: "primary",
-  },
-  {
-    pct: "x-codex-secondary-used-percent",
-    reset: "x-codex-secondary-reset-at",
-    minutes: "x-codex-secondary-window-minutes",
-    fallbackId: "secondary",
-  },
-] as const;
+export { CODEX_WINDOW_SLOTS } from "../codex-window-slots.js";
 
 /**
  * Render a window duration the way a status line should show it: "5h", "7d".
@@ -76,12 +64,7 @@ export function formatWindowMinutes(minutes: number): string {
   return `${hours}h${minutes % 60}m`;
 }
 
-/** Where `claudish login codex` stores its OAuth credentials. */
-function credentialsPath(): string {
-  return join(homedir(), ".claudish", "codex-oauth.json");
-}
-
-function planLabel(planType: string | null): string {
+export function codexPlanLabel(planType: string | null): string {
   if (!planType) return "Codex";
   const pretty = planType.charAt(0).toUpperCase() + planType.slice(1);
   return `Codex ${pretty}`;
@@ -96,7 +79,7 @@ function planLabel(planType: string | null): string {
  */
 function windowFrom(
   headers: Headers,
-  slot: (typeof WINDOW_SLOTS)[number]
+  slot: (typeof CODEX_WINDOW_SLOTS)[number]
 ): QuotaWindow | undefined {
   const raw = headers.get(slot.pct);
   if (raw === null) return undefined;
@@ -128,7 +111,7 @@ function windowFrom(
 /** Pull plan usage out of any Codex response. Pure, synchronous, never throws. */
 export function scrapeCodexHeaders(headers: Headers): PlanUsage | undefined {
   const windows: QuotaWindow[] = [];
-  for (const slot of WINDOW_SLOTS) {
+  for (const slot of CODEX_WINDOW_SLOTS) {
     const w = windowFrom(headers, slot);
     if (w) windows.push(w);
   }
@@ -138,46 +121,25 @@ export function scrapeCodexHeaders(headers: Headers): PlanUsage | undefined {
   if (windows.length === 0) return undefined;
 
   return {
-    label: planLabel(headers.get(H_PLAN)),
+    label: codexPlanLabel(headers.get(H_PLAN)),
     windows,
     source: "provider",
     observed_at: new Date().toISOString(),
   };
 }
 
-/**
- * Pick a model that actually exists on this account, from the Codex CLI's own
- * cache of the dynamic models catalog it was served.
- *
- * This matters more than it looks: a stale model id is rejected with a 400,
- * and a 400 carries NO `x-codex-*` headers at all — so a wrong id here is
- * indistinguishable from "this provider does not report quota". Discovering
- * the id rather than pinning one keeps a change in the dynamic models catalog from silently
- * presenting as a missing feature.
- */
-function resolveProbeModel(): string | undefined {
-  try {
-    const cachePath = join(homedir(), ".codex", "models_cache.json");
-    if (!existsSync(cachePath)) return undefined;
-    const cache = JSON.parse(readFileSync(cachePath, "utf-8"));
-    for (const m of cache.models ?? []) {
-      const slug = m?.slug ?? m?.id;
-      if (typeof slug === "string" && slug.length > 0) return slug;
-    }
-  } catch {
-    /* fall through */
-  }
-  return undefined;
-}
-
-function readCodexCredentials(): { access_token: string; account_id?: string } | undefined {
-  try {
-    const path = credentialsPath();
-    if (!existsSync(path)) return undefined;
-    return JSON.parse(readFileSync(path, "utf-8"));
-  } catch {
-    return undefined;
-  }
+/** An account snapshot in the shape `claudish usage` renders. */
+function planUsageOf(usage: UsageSnapshot): PlanUsage {
+  return {
+    label: usage.label ?? "Codex",
+    windows: usage.windows.map((w) => ({
+      id: w.displayId,
+      used_pct: Math.round(w.usedFraction * 100),
+      ...(w.resetAt === undefined ? {} : { resets_at: new Date(w.resetAt).toISOString() }),
+    })),
+    source: "provider",
+    observed_at: new Date(usage.observedAt).toISOString(),
+  };
 }
 
 export const codexQuotaAdapter: QuotaAdapter = {
@@ -191,11 +153,14 @@ export const codexQuotaAdapter: QuotaAdapter = {
   isAvailable(): boolean {
     // Sync on purpose: called from the CLI's provider list and from registry
     // lookups, neither of which can await.
-    try {
-      return existsSync(credentialsPath());
-    } catch {
-      return false;
-    }
+    //
+    // The account list, not the legacy file: a Codex login can live in the
+    // Keychain (a `keychain` account row, and since MTL-372 the moved legacy
+    // login), where no `codex-oauth.json` exists. The registry still synthesizes
+    // the legacy account from that file, so a legacy-only user stays available.
+    // Configuration only: no Keychain call, no token read. An unreadable account
+    // list answers true, the registry's safe projection.
+    return getAccountRegistry().mayHaveConfiguredAccounts("openai-codex");
   },
 
   scrape(response: Response): PlanUsage | undefined {
@@ -203,53 +168,26 @@ export const codexQuotaAdapter: QuotaAdapter = {
   },
 
   /**
-   * Force a fresh reading by issuing a real inference request and reading the
-   * headers off it. THIS SPENDS QUOTA — it is reachable only from
-   * `claudish quota`, never from a session. Kept minimal (one token, no
-   * storage) so the cost of asking is as small as it can be.
+   * Serve `claudish usage codex`: each configured account's reading from the
+   * vendor's read-only usage endpoint, recorded in the account's state as a
+   * response's usage is. Costs no quota. A failed read is reported per account.
    */
-  async fetchExplicit(_ctx?: QuotaPollContext): Promise<PlanUsage | undefined> {
-    const creds = readCodexCredentials();
-    if (!creds?.access_token) return undefined;
-
-    const model = resolveProbeModel();
-    if (!model) {
-      log("[quota:codex] no model available to probe with — is the Codex CLI signed in?");
-      return undefined;
+  async fetchAccounts(): Promise<AccountQuotaReading[]> {
+    const [{ getAccountPool }, { refreshCodexAccountUsage }] = await Promise.all([
+      import("../../accounts/pool.js"),
+      import("../../accounts/usage/codex-wham.js"),
+    ]);
+    const pool = getAccountPool("openai-codex");
+    const readings: AccountQuotaReading[] = [];
+    for (const record of pool.accounts()) {
+      const ref = { provider: "openai-codex" as const, id: record.id, label: record.label };
+      const result = await refreshCodexAccountUsage(ref, { pool });
+      readings.push(
+        result.kind === "failed"
+          ? { account: record.label, error: "Could not read usage." }
+          : { account: record.label, plan: planUsageOf(result.usage) }
+      );
     }
-
-    try {
-      const res = await fetch("https://chatgpt.com/backend-api/codex/responses", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${creds.access_token}`,
-          "chatgpt-account-id": creds.account_id || "",
-          "Content-Type": "application/json",
-          Accept: "text/event-stream",
-          originator: "codex",
-          "OpenAI-Beta": "responses",
-        },
-        body: JSON.stringify({
-          model,
-          instructions: "Reply with just: ok",
-          input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }],
-          stream: true,
-          store: false,
-        }),
-      });
-
-      const plan = scrapeCodexHeaders(res.headers);
-
-      // Drain the body so the connection is not left dangling.
-      try {
-        await res.text();
-      } catch {
-        /* the headers are what we came for */
-      }
-      return plan;
-    } catch (err) {
-      log(`[quota:codex] explicit fetch failed: ${err}`);
-      return undefined;
-    }
+    return readings;
   },
 };

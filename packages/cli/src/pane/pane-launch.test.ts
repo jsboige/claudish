@@ -1,5 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -19,6 +28,8 @@ import {
   launcherScript,
   mintPaneId,
   paneCommand,
+  paneMagmuxArgv,
+  replayMagmuxArgv,
   requestedAgentOf,
   sockRootFor,
   versionAtLeast,
@@ -27,6 +38,7 @@ import {
   WATCHER_ARGV0,
   WATCHER_SCRIPT,
   isLaunchDirPath,
+  magmuxNeedle,
   sockPathOf,
   watcherArgv,
 } from "./process-identity.js";
@@ -158,6 +170,83 @@ describe("pane environment", () => {
     expect(magmuxEnv.CLAUDISH_TOKEN_FILE).toBe("/t.json");
     expect(magmuxEnv.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe("1");
     expect(magmuxEnv.SHELL).toBe("/root/launch-AAAAAA/sh-shim");
+  });
+
+  /** `<root>/link -> <root>/a/b`, so `link/..` is `<root>/a` on disk and `<root>` lexically. */
+  function claudePathWorld(executableAt: "a/bin" | "bin" | "bin-plain") {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "claudish-pane-claudepath-")));
+    dirs.push(root);
+    mkdirSync(join(root, "a", "b"), { recursive: true });
+    symlinkSync(join(root, "a", "b"), join(root, "link"));
+    const dir = join(root, executableAt === "bin-plain" ? "bin" : executableAt);
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "claude");
+    writeFileSync(file, "#!/bin/sh\nexit 0\n", {
+      mode: executableAt === "bin-plain" ? 0o644 : 0o755,
+    });
+    return { root, file };
+  }
+
+  const buildWithClaudePath = (claudePath: string, serverCwd: string) =>
+    buildPaneEnv({
+      parentEnv: { CLAUDE_PATH: claudePath },
+      slotEnv: {},
+      cwd: "/work/repo",
+      ctlDir: "/root/launch-AAAAAA",
+      configFile: null,
+      serverCwd,
+    }).magmuxEnv;
+
+  const codeOfThrow = (run: () => unknown): string | undefined => {
+    try {
+      run();
+    } catch (e) {
+      return (e as { code?: string }).code;
+    }
+    return undefined;
+  };
+
+  test("a relative CLAUDE_PATH reaches the child as the real path of the file in this process's directory, not the pane's cwd", () => {
+    const { root, file } = claudePathWorld("bin");
+    const relative = buildWithClaudePath("./bin/claude", root);
+    expect(relative.CLAUDE_PATH).toBe(file);
+    expect(JSON.parse(relative.CLAUDISH_PANE_ENV as string).CLAUDE_PATH).toBe(file);
+    expect(buildWithClaudePath("/opt/claude", root).CLAUDE_PATH).toBe("/opt/claude");
+  });
+
+  test("a relative CLAUDE_PATH with no empty, `.` or `..` segment is joined to this process's directory as text", () => {
+    const { root, file } = claudePathWorld("bin");
+    expect(buildWithClaudePath("bin/claude", root).CLAUDE_PATH).toBe(file);
+    expect(buildWithClaudePath("./bin/claude", root).CLAUDE_PATH).toBe(`${root}/bin/claude`);
+  });
+
+  test("a relative CLAUDE_PATH with a trailing slash, an empty, `.` or `..` segment is refused, even where a file is found", () => {
+    // From "/", the kernel refuses the first two (ENOTDIR) where a component walk finds /usr/bin/true.
+    for (const named of ["./usr/bin/true/", "./usr/bin/true/."]) {
+      expect(codeOfThrow(() => buildWithClaudePath(named, "/"))).toBe("no_claude_binary");
+    }
+    const { root } = claudePathWorld("bin");
+    mkdirSync(join(root, "a", "bin"), { recursive: true });
+    writeFileSync(join(root, "a", "bin", "claude"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    for (const named of ["./a/../bin/claude", "bin//claude", "a/./bin/claude", "../x/bin/claude"]) {
+      expect(codeOfThrow(() => buildWithClaudePath(named, root))).toBe("no_claude_binary");
+    }
+  });
+
+  test("a relative CLAUDE_PATH through a symlink and `..` is refused, wherever the file is", () => {
+    for (const at of ["a/bin", "bin"] as const) {
+      const { root } = claudePathWorld(at);
+      expect(codeOfThrow(() => buildWithClaudePath("./link/../bin/claude", root))).toBe(
+        "no_claude_binary"
+      );
+    }
+  });
+
+  test("a relative CLAUDE_PATH naming nothing, a directory or a file that is not executable is refused", () => {
+    const { root } = claudePathWorld("bin-plain");
+    for (const named of ["./bin/claude", "./bin", "./bin/missing"]) {
+      expect(codeOfThrow(() => buildWithClaudePath(named, root))).toBe("no_claude_binary");
+    }
   });
 
   test("the snapshot keeps the REAL SHELL and excludes shell-managed keys and itself", () => {
@@ -428,6 +517,30 @@ describe("watcher argv and version gate", () => {
     await expect(assertMagmuxAvailable(old)).rejects.toThrow(`panes need >= ${MIN_MAGMUX_VERSION}`);
   });
 
+  test("a magmux that answered and exited is accepted while another process still holds its stdout", async () => {
+    const dir = tmp();
+    const leaky = join(dir, "magmux-leaky");
+    const pidFile = join(dir, "holder.pid");
+    // the background sleep inherits stdout and keeps the pipe open after magmux exits, as a
+    // process spawned at the same moment can on macOS, which has no pipe2(O_CLOEXEC)
+    writeFileSync(
+      leaky,
+      `#!/bin/sh\nsleep 20 &\necho $! > '${pidFile}'\necho 'magmux ${MIN_MAGMUX_VERSION} (fake)'\nexit 0\n`
+    );
+    chmodSync(leaky, 0o755);
+    const started = Date.now();
+    try {
+      expect(await assertMagmuxAvailable(leaky)).toEqual({
+        binary: leaky,
+        version: MIN_MAGMUX_VERSION,
+      });
+      expect(Date.now() - started).toBeLessThan(2_000);
+    } finally {
+      const pid = Number.parseInt(readFileSync(pidFile, "utf8"), 10);
+      if (pid > 0) process.kill(pid, "SIGKILL");
+    }
+  }, 15_000);
+
   test("versionAtLeast", () => {
     expect(versionAtLeast("0.17.0", "0.17.0")).toBe(true);
     expect(versionAtLeast("0.17.2", "0.17.0")).toBe(true);
@@ -436,15 +549,15 @@ describe("watcher argv and version gate", () => {
   });
 
   // REGRESSION: G-10 deep socket paths (>= 100 bytes) refused — Fixed in /dev:fix session dev-fix-20261017-g10-socket
-  test("panes need magmux 0.18.0, the first release that binds and dials a deep socket", async () => {
-    expect(MIN_MAGMUX_VERSION).toBe("0.18.0");
+  test("panes need magmux 0.20.3, the first release that reports a send it stopped partway", async () => {
+    expect(MIN_MAGMUX_VERSION).toBe("0.20.3");
     const dir = tmp();
-    const old = join(dir, "magmux-0.17.0");
-    writeFileSync(old, "#!/bin/sh\necho 'magmux 0.17.0'\n");
+    const old = join(dir, "magmux-0.20.2");
+    writeFileSync(old, "#!/bin/sh\necho 'magmux 0.20.2'\n");
     chmodSync(old, 0o755);
-    await expect(assertMagmuxAvailable(old)).rejects.toThrow(
-      "is version 0.17.0; panes need >= 0.18.0"
-    );
+    const refusal = assertMagmuxAvailable(old);
+    await expect(refusal).rejects.toThrow("is version 0.20.2; panes need >= 0.20.3");
+    await expect(refusal).rejects.toThrow("a read-only view socket");
   });
 
   // REGRESSION: G-10 deep socket paths (>= 100 bytes) refused — Fixed in /dev:fix session dev-fix-20261017-g10-socket
@@ -459,4 +572,39 @@ describe("watcher argv and version gate", () => {
       FATAL_MAGMUX_STDERR.test("magmux: socket /x/magmux-a.sock: bind: permission denied")
     ).toBe(true);
   });
+
+  test("a failed view socket bind is fatal stderr", () => {
+    // measured with magmux 0.19.0, a directory occupying the .view path
+    expect(
+      FATAL_MAGMUX_STDERR.test(
+        "magmux: view socket /x/magmux-pa.view: unix socket /x/magmux-pa.view: listen unix magmux-pa.view: bind: address already in use"
+      )
+    ).toBe(true);
+  });
+});
+
+describe("magmux argv and the view socket", () => {
+  const pane = {
+    paneId: "p-abc123",
+    sockRoot: "/r",
+    ctlDir: "/c/launch-x",
+    sessionUuid: "00000000-0000-4000-8000-000000000000",
+    transcriptPath: "/t/s.jsonl",
+  };
+
+  for (const [name, argv] of [
+    ["session", paneMagmuxArgv(pane)],
+    ["replay", replayMagmuxArgv(pane)],
+  ] as const) {
+    test(`a ${name} pane's magmux binds --view-sock, before --id, and never --view-op`, () => {
+      const view = argv.indexOf("--view-sock");
+      expect(view).toBeGreaterThan(-1);
+      expect(view).toBeLessThan(argv.indexOf("--id"));
+      expect(view).toBeLessThan(argv.indexOf("-e"));
+      expect(argv.filter((a) => a === "--view-sock")).toHaveLength(1);
+      expect(argv.some((a) => a.startsWith("--view-op"))).toBe(false);
+      // the reap, sweep and watcher find this magmux by the adjacent `--id <id> --sock-dir`
+      expect(argv.join(" ")).toContain(magmuxNeedle(pane.paneId));
+    });
+  }
 });

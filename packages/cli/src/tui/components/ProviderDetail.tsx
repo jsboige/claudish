@@ -1,4 +1,8 @@
+import type { AccountView } from "../../auth/accounts/account-view.js";
+import { printable } from "../../auth/accounts/types.js";
+import type { KeySource } from "../../auth/credentials/types.js";
 import { DETAIL_H } from "../constants.js";
+import { accountStatusLabel, accountToneFg } from "../provider-accounts.js";
 import { type AuthSource, type ProviderDef, providerSetLabel } from "../providers.js";
 /** @jsxImportSource @opentui/react */
 import { A, C } from "../theme.js";
@@ -55,6 +59,8 @@ export function credentialNoteLines(note: string, width: number, hasFailure: boo
 
 interface ProviderDetailProps {
   selectedProvider: ProviderDef;
+  /** Set when an account row under the provider is selected. */
+  selectedAccount?: AccountView | null;
   mode: Mode;
   inputValue: string;
   setInputValue: (v: string) => void;
@@ -70,6 +76,20 @@ interface ProviderDetailProps {
   isKcKey: boolean;
   /** True when a keychain item exists for this variable, whether or not it is the value in use. */
   hasKcKey: boolean;
+  /**
+   * A read-at-use key in no environment variable and no config.json entry: the
+   * vault it is read from when a request signs (`readAtUseVaultSource`).
+   */
+  vaultKeySource?: "macOS Keychain" | "1Password";
+  /** The masked value of that key, once the authority has resolved it. Never the key. */
+  vaultKeyMask?: string;
+  /**
+   * The masked value of a key the user saved in this tab, which the provider
+   * signs with ahead of every other store (`credentials.replaceKey`). Never the key.
+   */
+  replacementKeyMask?: string;
+  /** The store that replacement key was saved to; named as the source in use. */
+  replacementKeySource?: KeySource;
   /**
    * Where a key typed here will be written. Named in the input box title so the
    * store is never a surprise — this used to be plaintext config.json
@@ -99,12 +119,78 @@ export function resolveProviderDetailKeyDisplay(input: {
   hasCfgKey: boolean;
   envKeyMask: string;
   cfgKeyMask: string;
+  vaultKeySource?: "macOS Keychain" | "1Password";
+  vaultKeyMask?: string;
+  replacementKeyMask?: string;
 }): string {
   if (input.isLocal) return input.isReady ? "enabled" : "disabled";
   if (input.authSource === "oauth") return "oauth";
+  // A saved replacement signs ahead of the environment, so it is the key in use.
+  if (input.replacementKeyMask) return input.replacementKeyMask;
   if (input.hasEnvKey) return input.envKeyMask;
   if (input.hasCfgKey) return input.cfgKeyMask;
+  if (input.vaultKeySource) return input.vaultKeyMask ?? vaultLabel(input.vaultKeySource);
   return "────────";
+}
+
+/** The `From:` word for a vault. */
+function vaultLabel(source: "macOS Keychain" | "1Password"): string {
+  return source === "macOS Keychain" ? "keychain" : "1Password";
+}
+
+/** One store named on the `From:` row, and whether its key is the one that signs. */
+export interface ProviderDetailSource {
+  label: string;
+  used: boolean;
+}
+
+/** The `From:` word for the store a replacement key was saved to. */
+function keySourceLabel(source: KeySource): string {
+  if (source === "environment") return "env";
+  if (source === "config") return "config";
+  return vaultLabel(source);
+}
+
+/**
+ * The stores the `From:` row names, the one that signs first.
+ *
+ * A key saved in this tab (`replacementSource`, the store it was saved to)
+ * signs ahead of every other store, so its store is the one `used` and an
+ * environment, config or vault key it outranks is named `shadowed`. A store
+ * that holds the replacement itself is named once.
+ */
+export function resolveProviderDetailSources(input: {
+  hasEnvKey: boolean;
+  hasCfgKey: boolean;
+  isKcKey: boolean;
+  isOpKey: boolean;
+  hasKcKey: boolean;
+  vaultKeySource?: "macOS Keychain" | "1Password";
+  replacementSource?: KeySource;
+}): ProviderDetailSource[] {
+  if (input.replacementSource) {
+    const used = keySourceLabel(input.replacementSource);
+    const outranked = resolveProviderDetailSources({ ...input, replacementSource: undefined })
+      .map((segment) => segment.label)
+      .filter((label) => label !== used);
+    return [
+      { label: used, used: true },
+      ...[...new Set(outranked)].map((label) => ({ label, used: false })),
+    ];
+  }
+  const segments: ProviderDetailSource[] = [];
+  if (input.hasEnvKey) {
+    segments.push({
+      label: input.isKcKey ? "keychain" : input.isOpKey ? "1Password" : "env",
+      used: true,
+    });
+  }
+  if (input.hasCfgKey) segments.push({ label: "config", used: !input.hasEnvKey });
+  if (input.vaultKeySource) segments.push({ label: vaultLabel(input.vaultKeySource), used: true });
+  if (input.hasKcKey && !input.isKcKey && input.vaultKeySource !== "macOS Keychain") {
+    segments.push({ label: "keychain", used: false });
+  }
+  return segments;
 }
 
 export function validTestNote(input: { isLocal: boolean; credential: "key" | "login" }): string {
@@ -114,8 +200,105 @@ export function validTestNote(input: { isLocal: boolean; credential: "key" | "lo
     : "  API key is valid and endpoint is reachable.";
 }
 
+/**
+ * One account of a provider's account list: the same facts `claudish usage`
+ * prints, in the fixed DETAIL_H box (five content lines).
+ */
+export function AccountDetail({
+  providerName,
+  account,
+  width,
+}: {
+  providerName: string;
+  account: AccountView;
+  width: number;
+}) {
+  const status = accountStatusLabel(account.status);
+  const statusFg = accountToneFg(status.tone);
+  const label = printable(account.label);
+  // One line per usage window (each carries its own reset), then the line that
+  // most needs saying. A window's reset already says when an exhausted account
+  // serves again, so the reset note shows only when no window is known.
+  const windows = account.usage.kind === "windows" ? account.usage.windows : [];
+  const note: { text: string; fg: string } | null = account.needsLoginReason
+    ? { text: account.needsLoginReason, fg: C.red }
+    : account.resetText && windows.length === 0
+      ? { text: account.resetText, fg: C.yellow }
+      : account.stateUnreadable
+        ? { text: "state unreadable — ranked last, never assumed fresh", fg: C.yellow }
+        : null;
+  return (
+    <box
+      height={DETAIL_H}
+      border
+      borderStyle="single"
+      borderColor={C.dim}
+      title={` ${providerName} · ${label} `}
+      backgroundColor={C.bgAlt}
+      flexDirection="column"
+      paddingX={1}
+    >
+      <text>
+        <span fg={C.blue} attributes={A.bold}>
+          {"Account: "}
+        </span>
+        <span fg={C.strong} attributes={A.bold}>
+          {label}
+        </span>
+        {account.legacy && <span fg={C.dim}>{" (legacy file)"}</span>}
+        {account.identity && <span fg={C.fgMuted}>{`  ${account.identity}`}</span>}
+        {account.plan && <span fg={C.dim}>{`  ${account.plan}`}</span>}
+      </text>
+      <text>
+        <span fg={C.blue} attributes={A.bold}>
+          {"Status:  "}
+        </span>
+        <span fg={statusFg} attributes={A.bold}>
+          {status.text}
+        </span>
+        {account.priority === 1 && <span fg={C.green}>{" · used first"}</span>}
+        <span fg={C.dim}>{`   ${account.lastSeen}`}</span>
+      </text>
+      {account.usage.kind === "unknown" ? (
+        <text>
+          <span fg={C.blue} attributes={A.bold}>
+            {"Usage:   "}
+          </span>
+          <span fg={C.dim}>{account.usage.text}</span>
+        </text>
+      ) : (
+        // Five content lines in all: at most two windows here.
+        windows
+          .slice(0, 2)
+          .map((w, i) => (
+            <text key={w.text}>
+              <span fg={C.blue} attributes={A.bold}>
+                {i === 0 ? "Usage:   " : "         "}
+              </span>
+              <span fg={w.overThreshold ? C.yellow : C.strong}>{w.detail}</span>
+            </text>
+          ))
+      )}
+      {note &&
+        wrapToLines(note.text, width - 4, 1).map((line) => (
+          <text key={line}>
+            <span fg={note.fg}>{line}</span>
+          </text>
+        ))}
+      <text>
+        <span fg={C.blue} attributes={A.bold}>
+          {"Login:   "}
+        </span>
+        <span fg={C.fgMuted}>{"press l to run "}</span>
+        <span fg={C.cyan}>{account.loginCommand}</span>
+      </text>
+    </box>
+  );
+}
+
 export function ProviderDetail({
   selectedProvider,
+  selectedAccount,
   mode,
   inputValue,
   setInputValue,
@@ -127,6 +310,10 @@ export function ProviderDetail({
   isOpKey,
   isKcKey,
   hasKcKey,
+  vaultKeySource,
+  vaultKeyMask,
+  replacementKeyMask,
+  replacementKeySource,
   keySaveTarget,
   credentialNote,
   cfgKeyMask,
@@ -146,6 +333,21 @@ export function ProviderDetail({
     hasCfgKey,
     envKeyMask,
     cfgKeyMask,
+    ...(vaultKeySource ? { vaultKeySource } : {}),
+    ...(vaultKeyMask ? { vaultKeyMask } : {}),
+    ...(replacementKeyMask ? { replacementKeyMask } : {}),
+  });
+  // `isKcKey` is tested BEFORE `isOpKey` (inside) because the keychain is
+  // resolved first, so when both vaults could supply this variable the keychain
+  // is the one that did.
+  const fromSources = resolveProviderDetailSources({
+    hasEnvKey,
+    hasCfgKey,
+    isKcKey,
+    isOpKey,
+    hasKcKey,
+    ...(vaultKeySource ? { vaultKeySource } : {}),
+    ...(replacementKeySource ? { replacementSource: replacementKeySource } : {}),
   });
 
   if (isInputMode) {
@@ -196,6 +398,16 @@ export function ProviderDetail({
           />
         </box>
       </box>
+    );
+  }
+
+  if (selectedAccount) {
+    return (
+      <AccountDetail
+        providerName={selectedProvider.displayName}
+        account={selectedAccount}
+        width={width}
+      />
     );
   }
 
@@ -323,33 +535,29 @@ export function ProviderDetail({
             <span fg={C.blue} attributes={A.bold}>
               {"From: "}
             </span>
-            {/* Origin of the runtime value. `isKcKey` is tested BEFORE `isOpKey`
-                because the keychain is resolved first, so when both vaults could
-                supply this variable the keychain is the one that did. */}
-            {hasEnvKey && (
-              <span fg={C.green} attributes={A.bold}>
-                {isKcKey ? "keychain" : isOpKey ? "1Password" : "env"}
-              </span>
-            )}
-            {hasEnvKey && hasCfgKey && <span fg={C.fgMuted}>{" (used) + "}</span>}
-            {hasEnvKey && !hasCfgKey && <span fg={C.fgMuted}>{" (used)"}</span>}
-            {hasCfgKey && (
-              <span fg={hasEnvKey ? C.fgMuted : C.green} attributes={A.boldIf(!hasEnvKey)}>
-                {"config"}
-              </span>
-            )}
-            {hasCfgKey && <span fg={C.fgMuted}>{hasEnvKey ? " (shadowed)" : " (used)"}</span>}
-            {/* A keychain item that exists but is NOT the runtime value — the
-                backend is off, or a higher-priority source shadows it. Worth
-                naming explicitly: otherwise `x` reporting "removed from macOS
-                Keychain" would come as a surprise on a row that never mentioned
-                one. */}
-            {hasKcKey && !isKcKey && (
-              <>
-                <span fg={C.fgMuted}>{" + "}</span>
-                <span fg={C.fgMuted}>{"keychain (shadowed)"}</span>
-              </>
-            )}
+            {/* Every store holding a key, the signing one first. A keychain
+                item that is not the runtime value is named too: otherwise `x`
+                reporting "removed from macOS Keychain" would come as a surprise
+                on a row that never mentioned one. */}
+            {fromSources.flatMap((source, i) => [
+              ...(i > 0
+                ? [
+                    <span key={`${source.label}-sep`} fg={C.fgMuted}>
+                      {" + "}
+                    </span>,
+                  ]
+                : []),
+              <span
+                key={source.label}
+                fg={source.used ? C.green : C.fgMuted}
+                attributes={A.boldIf(source.used)}
+              >
+                {source.label}
+              </span>,
+              <span key={`${source.label}-state`} fg={C.fgMuted}>
+                {source.used ? " (used)" : " (shadowed)"}
+              </span>,
+            ])}
           </>
         )}
       </text>

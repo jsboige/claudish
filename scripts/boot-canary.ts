@@ -6,10 +6,23 @@
  *
  * Why (ai-docs/reports/pane-ui-independent-signals.md): the `--agent` label in the input box's top
  * rule broke every agent slot, though every Claude Code from 2.1.288 drew it. The fixtures never
- * booted a valid agent. This boots each shape against each new release, on macOS and Linux.
+ * booted a valid agent. This boots each shape on macOS in `bun run test:macos` (the pinned
+ * release).
+ *
+ * The `trustwrite` scenario is `trust` after claudish's folder trust write
+ * (`ensureWorkDirTrust`): the pane must reach the REPL with no trust dialog.
+ *
+ * The `pluginresolve` scenario boots no pane: it checks that claudish's plugin resolver names
+ * the plugin copies this Claude Code loads in a main checkout, a subfolder, a linked worktree
+ * and a folder outside Git (`boot-canary.plugin-resolve.ts`).
  *
  * Usage:
  *   bun scripts/boot-canary.ts [--bin <claude binary>] [--scenarios a,b] [--expect <json>] [--out <dir>]
+ *                              [--jobs <n>]
+ * `--jobs` is how many scenarios boot at once (default: all of them, so the wait for the screens
+ * is one boot deadline at most; setup and teardown are outside it); 1 boots them one after another.
+ * `--out` (default `canary-out`) is the canary's own directory: every run replaces `results.json`
+ * and each `<scenario>.screen.txt` in it, and leaves any other file there.
  * Exit 0 when every scenario reads as expected, 1 on any mismatch, 2 on a usage error.
  */
 
@@ -30,6 +43,7 @@ import {
   CLAUDISH_PLACEHOLDER_AUTH_TOKEN,
   buildClaudishSettingsOverlay,
 } from "../packages/cli/src/claude-runner.js";
+import { ensureWorkDirTrust } from "../packages/cli/src/mcp-session/work-dir-trust.js";
 import { MagmuxClient } from "../packages/cli/src/pane/magmux-client.js";
 import {
   agentRejectedLine,
@@ -42,41 +56,45 @@ import {
   emptyScreen,
 } from "../packages/cli/src/pane/screen-model.js";
 import { SessionRegistry } from "../packages/cli/src/pane/session-registry.js";
+import { SCENARIOS, type Scenario, removeCanaryOutput } from "./boot-canary.output.js";
+import { type PluginResolveReading, runPluginResolveCheck } from "./boot-canary.plugin-resolve.js";
+import {
+  BOOT_CLOCK_START,
+  type BootClock,
+  MAX_MS,
+  bootLabel,
+  bootSettled,
+  noteFrame,
+} from "./boot-canary.quiet.js";
+import { runPool } from "./run-pool.js";
 
-const SCENARIOS = [
-  "boot",
-  "agent",
-  "badagent",
-  "onboarding",
-  "trust",
-  "apikey",
-  "bypass",
-  "mcp",
-  "settingserr",
-  "nokey",
-] as const;
-type Scenario = (typeof SCENARIOS)[number];
-
-/** What one boot read as. `boot` is `repl`, `booting`, `dialog:<name>`, `choice` or `exited`. */
-interface Reading {
-  boot: string;
-  agentRejected: boolean;
-  /** the registry record's status, `absent` when no live record matched the session id */
-  registry: string;
-}
-
-const MAX_MS = 25_000;
-/** A boot is read once the screen has been static this long (the logo animates for ~10 s). */
-const QUIET_MS = 4_000;
-
-function arg(name: string): string | undefined {
-  const i = process.argv.indexOf(name);
-  return i >= 0 ? process.argv[i + 1] : undefined;
-}
+/**
+ * What one boot read as. `boot` is `repl`, `booting`, `dialog:<name>`, `choice`, `exited`, or
+ * `no-paint` when the pane drew nothing before MAX_MS. The `pluginresolve` check boots no pane
+ * and has its own fields (`PluginResolveReading`); `trustwrite` adds the trust write's outcome.
+ */
+type Reading =
+  | {
+      boot: string;
+      agentRejected: boolean;
+      /** the registry record's status, `absent` when no live record matched the session id */
+      registry: string;
+      trustWrite?: string;
+    }
+  | PluginResolveReading;
 
 function usage(msg: string): never {
   console.error(`boot-canary: ${msg}`);
   process.exit(2);
+}
+
+/** The value after `name`, `undefined` when the flag is not given. A flag with no value is a usage error. */
+function arg(name: string): string | undefined {
+  const i = process.argv.indexOf(name);
+  if (i < 0) return undefined;
+  const value = process.argv[i + 1];
+  if (value === undefined || value.startsWith("--")) usage(`${name} needs a value`);
+  return value;
 }
 
 function claudeBinary(): string {
@@ -87,6 +105,43 @@ function claudeBinary(): string {
   } catch {
     usage("no --bin and no `claude` on PATH");
   }
+}
+
+/**
+ * `<bin> --version`, run with an environment of its own: PATH and a temp HOME and
+ * CLAUDE_CONFIG_DIR, removed after, so the call reads and writes no config of this machine.
+ */
+function claudeVersion(bin: string): string {
+  const home = mkdtempSync(join(tmpdir(), "canary-version-"));
+  try {
+    const cfg = join(home, ".claude");
+    mkdirSync(cfg);
+    const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, CLAUDE_CONFIG_DIR: cfg };
+    const out = execFileSync(bin, ["--version"], { encoding: "utf8", env });
+    return out.trim().split(/\s/)[0] || "unknown";
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+/** One reading as the canary prints it. */
+function readingText(r: Reading): string {
+  if ("resolver" in r) {
+    return `boot=${r.boot} resolver=${r.resolver} rows=${r.rows} dependency=${r.dependency} modelRequests=${r.modelRequests} exit=${r.exit}`;
+  }
+  const trust = r.trustWrite ? ` trustWrite=${r.trustWrite}` : "";
+  return `boot=${r.boot} registry=${r.registry}${trust}${r.agentRejected ? " agent-rejected" : ""}`;
+}
+
+/** This process's environment without Claude Code's, magmux's and Anthropic's variables. */
+function canaryEnv(): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined || /^(CLAUDE|MAGMUX_|ANTHROPIC_)/.test(k)) continue;
+    if (k === "TERM_PROGRAM" || k === "ENABLE_IDE_INTEGRATION") continue;
+    env[k] = v;
+  }
+  return env;
 }
 
 function shapeFor(
@@ -144,6 +199,7 @@ function shapeFor(
       delete claudeJson.lastOnboardingVersion;
       break;
     case "trust":
+    case "trustwrite":
       claudeJson.projects = {};
       break;
     case "apikey":
@@ -166,6 +222,9 @@ function shapeFor(
       for (const k of Object.keys(env)) delete env[k];
       delete overlay.forceLoginMethod;
       break;
+    case "pluginresolve":
+      // boots no pane: see runScenario
+      break;
   }
   return { args, env, claudeJson, overlay };
 }
@@ -179,12 +238,31 @@ async function runScenario(
 ): Promise<Reading> {
   const world = join(sockDir, `w-${scenario}`);
   rmSync(world, { recursive: true, force: true });
+  if (scenario === "pluginresolve") {
+    mkdirSync(world, { recursive: true });
+    try {
+      const { reading, summary } = await runPluginResolveCheck(
+        bin,
+        realpathSync(world),
+        canaryEnv()
+      );
+      writeFileSync(join(outDir, `${scenario}.screen.txt`), `${summary}\n`);
+      return reading;
+    } finally {
+      rmSync(world, { recursive: true, force: true });
+    }
+  }
   const cfg = join(world, "cfg");
   mkdirSync(cfg, { recursive: true });
   mkdirSync(join(world, "cwd"), { recursive: true });
   const cwd = realpathSync(join(world, "cwd"));
   const shape = shapeFor(scenario, version, cwd);
   writeFileSync(join(cfg, ".claude.json"), JSON.stringify(shape.claudeJson, null, 2));
+  // claudish's own write, with the world's config dir and a home that is not the cwd
+  const trustWrite =
+    scenario === "trustwrite"
+      ? await ensureWorkDirTrust({ workDir: cwd, env: { CLAUDE_CONFIG_DIR: cfg, HOME: world } })
+      : undefined;
   const overlayPath = join(world, "overlay.json");
   writeFileSync(overlayPath, JSON.stringify(shape.overlay));
   // magmux treats a `-e` string that names claude specially: go through a wrapper
@@ -195,12 +273,7 @@ async function runScenario(
   );
   chmodSync(wrapper, 0o755);
 
-  const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (v === undefined || /^(CLAUDE|MAGMUX_|ANTHROPIC_)/.test(k)) continue;
-    if (k === "TERM_PROGRAM" || k === "ENABLE_IDE_INTEGRATION") continue;
-    env[k] = v;
-  }
+  const env = canaryEnv();
   Object.assign(env, shape.env, {
     COLUMNS: "160",
     LINES: "50",
@@ -220,6 +293,7 @@ async function runScenario(
   let exited = false;
   let registryStatus = "absent";
   let scrollback = "";
+  let clock: BootClock = BOOT_CLOCK_START;
   const t0 = Date.now();
   try {
     mm = spawn(
@@ -233,11 +307,10 @@ async function runScenario(
       }
     );
     client = await MagmuxClient.connect(join(sockDir, `magmux-${id}.sock`), { timeoutMs: 10_000 });
-    let lastChange = 0;
     client.on("frame", (f) => {
       const prev = screen.seq;
       screen = applyFrame(screen, f);
-      if (screen.seq !== prev) lastChange = Date.now();
+      clock = noteFrame(clock, { changed: screen.seq !== prev, lines: screen.lines }, Date.now());
     });
     client.on("exit", () => {
       exited = true;
@@ -248,7 +321,7 @@ async function runScenario(
       const rec = registry.read();
       if (rec) registryStatus = rec.status ?? "no-status";
       if (exited) break;
-      if (lastChange && Date.now() - lastChange >= QUIET_MS) break;
+      if (bootSettled(clock, Date.now())) break;
     }
     // a child that exits in ~0.3 s (a rejected --agent) is gone before its first frame;
     // its last words are in the dead pane's scrollback
@@ -276,10 +349,10 @@ async function runScenario(
   const text = `${screenText(screen)}\n${scrollback}`;
   const b = readBoot(screen);
   const reading: Reading = {
-    boot:
-      exited && b.kind === "booting" ? "exited" : b.kind === "dialog" ? `dialog:${b.name}` : b.kind,
+    boot: bootLabel(b, exited, clock),
     agentRejected: agentRejectedLine(text) !== null,
     registry: registryStatus,
+    ...(trustWrite ? { trustWrite } : {}),
   };
   writeFileSync(join(outDir, `${scenario}.screen.txt`), `${screen.lines.join("\n")}\n`);
   rmSync(world, { recursive: true, force: true });
@@ -287,14 +360,28 @@ async function runScenario(
 }
 
 async function main(): Promise<void> {
-  const bin = claudeBinary();
-  const version =
-    execFileSync(bin, ["--version"], { encoding: "utf8" }).trim().split(/\s/)[0] ?? "unknown";
+  // every flag is read before the binary runs or a directory is made
   const wanted = (arg("--scenarios") ?? SCENARIOS.join(",")).split(",").map((s) => s.trim());
-  for (const s of wanted) if (!SCENARIOS.includes(s as Scenario)) usage(`unknown scenario ${s}`);
+  for (const [i, s] of wanted.entries()) {
+    if (!SCENARIOS.includes(s as Scenario)) usage(`unknown scenario ${s}`);
+    // a scenario's world directory, socket and reading are keyed by its name
+    if (wanted.indexOf(s) !== i) usage(`scenario ${s} is named twice`);
+  }
+  // a boot is mostly a wait for a quiet screen, so every scenario boots at once by default
+  const jobs = Number(arg("--jobs") ?? wanted.length);
+  if (!Number.isInteger(jobs) || jobs < 1) usage("--jobs takes a whole number, 1 or more");
   const expectPath = arg("--expect") ?? join(import.meta.dir, "boot-canary.expect.json");
-  const expected = JSON.parse(readFileSync(expectPath, "utf8")) as Record<string, Partial<Reading>>;
   const outDir = resolve(arg("--out") ?? "canary-out");
+  const bin = claudeBinary();
+  // a run that throws before the report is written leaves no report, so the report of an earlier
+  // run must not stay in its place; the same holds for the screen of every scenario, named in
+  // this run or not. A usage error exits above this line and removes nothing.
+  removeCanaryOutput(outDir);
+  const version = claudeVersion(bin);
+  const expected = JSON.parse(readFileSync(expectPath, "utf8")) as Record<
+    string,
+    Record<string, unknown>
+  >;
   mkdirSync(outDir, { recursive: true });
   // macOS caps a socket path at 104 bytes: a short directory under /tmp, never $TMPDIR
   const sockDir = mkdtempSync(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "ccanary-"));
@@ -303,15 +390,22 @@ async function main(): Promise<void> {
   const results: Record<string, Reading & { ok: boolean }> = {};
   let failed = 0;
   try {
-    for (const s of wanted as Scenario[]) {
-      const r = await runScenario(s, bin, version, sockDir, outDir);
+    // every scenario has its own world, magmux and socket, so `jobs` of them boot side by side
+    const scenarios = wanted as Scenario[];
+    // the pool waits for every worker before a throw leaves: each scenario closes its own magmux
+    const readings = await runPool(scenarios, jobs, (s) =>
+      runScenario(s, bin, version, sockDir, outDir)
+    );
+    for (const [i, s] of scenarios.entries()) {
+      const r = readings[i] as Reading;
       const want = expected[s] ?? {};
-      const ok = (Object.keys(want) as (keyof Reading)[]).every((k) => want[k] === r[k]);
+      const read = r as Record<string, unknown>;
+      const ok = Object.entries(want).every(([k, v]) => v === read[k]);
       if (!ok) failed++;
       results[s] = { ...r, ok };
       console.log(
-        `${ok ? "ok  " : "FAIL"} ${s.padEnd(12)} boot=${r.boot} registry=${r.registry}` +
-          `${r.agentRejected ? " agent-rejected" : ""}${ok ? "" : `  expected ${JSON.stringify(want)}`}`
+        `${ok ? "ok  " : "FAIL"} ${s.padEnd(12)} ${readingText(r)}` +
+          `${ok ? "" : `  expected ${JSON.stringify(want)}`}`
       );
     }
   } finally {

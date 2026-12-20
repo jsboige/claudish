@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { describe, expect, mock, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -8,9 +8,11 @@ import {
   decideAdvisorStartup,
   evaluateAdvisorStartup,
 } from "../advisor-startup.js";
+import type { SlimModelEntry } from "../providers/all-models-cache.js";
 import type { ExplainedCandidate, RouteExplanation } from "../providers/routing-rules.js";
 import { RefusingHandler } from "../providers/wire-handler.js";
 import type { ClaudishConfig } from "../types.js";
+import type { ClaudeAdvisorModel } from "./advisor-claude-route.js";
 import { createAdvisorPanelGateway } from "./advisor-panel-gateway.js";
 import {
   type AdvisorModelPlan,
@@ -58,7 +60,7 @@ function planningDeps(explain: PlanAdvisorDeps["explain"]): PlanAdvisorDeps {
   return {
     childAuth: { controlled: true },
     anthropicKeyPresent: async () => false,
-    ensureCatalog: async () => {},
+    warmCatalog: async () => {},
     explain,
     isSubscription: (provider) => provider === "openai-codex",
   };
@@ -126,6 +128,32 @@ const launchConfig: ClaudishConfig = {
   noLogs: true,
   diagMode: "off",
 };
+
+describe("advisor background cloud models catalog refresh", () => {
+  for (const role of ["panel", "collector"] as const) {
+    test(`explicit Codex ${role} planning never starts a background refresh`, async () => {
+      const warmCatalog = mock(async () => {});
+      const deps = planningDeps(async (spec) =>
+        explanation(spec, [candidate("openai-codex", "OpenAI Codex", "cx@gpt-6-astra")])
+      );
+      deps.warmCatalog = warmCatalog;
+      const plan = await planAdvisorModel("cx@gpt-6-astra", role, deps);
+      expect(plan.kind).toBe("routed");
+      expect(warmCatalog).not.toHaveBeenCalled();
+    });
+
+    test(`bare Codex ${role} planning starts one background refresh without waiting`, async () => {
+      const warmCatalog = mock(() => new Promise<void>(() => {}));
+      const deps = planningDeps(async (spec) =>
+        explanation(spec, [candidate("openai-codex", "OpenAI Codex", "cx@gpt-6-astra")])
+      );
+      deps.warmCatalog = warmCatalog;
+      const plan = await planAdvisorModel("gpt-6-astra", role, deps);
+      expect(plan.kind).toBe("routed");
+      expect(warmCatalog).toHaveBeenCalledTimes(1);
+    });
+  }
+});
 
 describe("G1 — one startup and runtime advisor plan", () => {
   test(
@@ -415,7 +443,7 @@ async function selectorPlans(selectors: string[]) {
     for (const spec of selectors) {
       const plan = await planAdvisorModel(spec, "panel", {
         childAuth: { controlled: true }, anthropicKeyPresent: async () => { throw new Error("native login must not resolve a key"); },
-        ensureCatalog: async () => { throw new Error("native selectors must bypass routed catalog waits"); },
+        warmCatalog: async () => {},
         explain: async () => { throw new Error("native selectors must not enter route()"); }
       });
       const decision = decideAdvisorStartup({
@@ -453,6 +481,84 @@ async function selectorPlans(selectors: string[]) {
     rmSync(home, { recursive: true, force: true });
   }
 }
+
+async function advisorModelForHaiku(entries: SlimModelEntry[]): Promise<ClaudeAdvisorModel> {
+  const home = mkdtempSync(join(tmpdir(), "claudish-advisor-opt-in-"));
+  const cachePath = join(home, ".claudish", "cloud-models-catalog-v3.json");
+  mkdirSync(join(home, ".claudish"), { recursive: true });
+  const allModelsCacheUrl = pathToFileURL(
+    join(import.meta.dir, "../providers/all-models-cache.ts")
+  ).href;
+  const advisorRouteUrl = pathToFileURL(join(import.meta.dir, "advisor-claude-route.ts")).href;
+  const script = `
+    const { writeAllModelsCache } = await import(${JSON.stringify(allModelsCacheUrl)});
+    const { claudeAdvisorModelFor } = await import(${JSON.stringify(advisorRouteUrl)});
+    writeAllModelsCache({
+      version: 3,
+      catalogGenerationId: "test-generation",
+      lastUpdated: "2026-11-16T00:00:00.000Z",
+      entries: JSON.parse(process.env.CATALOG_ENTRIES),
+      models: [],
+      plans: []
+    }, process.env.CATALOG_CACHE_PATH);
+    console.log(JSON.stringify(claudeAdvisorModelFor("haiku")));
+  `;
+  try {
+    const child = Bun.spawn([process.execPath, "--eval", script], {
+      env: {
+        ...process.env,
+        HOME: home,
+        CATALOG_CACHE_PATH: cachePath,
+        CATALOG_ENTRIES: JSON.stringify(entries),
+        CLAUDISH_CONFIG: join(home, "config.json"),
+        CLAUDISH_DISABLE_CATALOG_WARM: "1",
+        CLAUDISH_DISABLE_BUNDLED_LIST: "1",
+        CLAUDISH_DISABLE_KEYCHAIN: "1",
+        CLAUDISH_DISABLE_OP: "1",
+      },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
+    return JSON.parse(stdout) as ClaudeAdvisorModel;
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+describe("Claude advisor opt-in model selection", () => {
+  test("skips an opt-in canonical model id matched by the tier alias", async () => {
+    const result = await advisorModelForHaiku([
+      { modelId: "claude-haiku-contributor", aliases: ["haiku"] },
+      { modelId: "claude-haiku-9", aliases: ["haiku"] },
+    ]);
+
+    expect(result).toEqual({ refused: false, id: "claude-haiku-9" });
+  });
+
+  test("skips the newest opt-in canonical model id in the tier fallback", async () => {
+    const result = await advisorModelForHaiku([
+      { modelId: "claude-haiku-contributor", aliases: [], releaseDate: "2026-02-01" },
+      { modelId: "claude-haiku-9", aliases: [], releaseDate: "2026-01-01" },
+    ]);
+
+    expect(result).toEqual({ refused: false, id: "claude-haiku-9" });
+  });
+
+  test("refuses the tier alias when every candidate is opt-in", async () => {
+    const result = await advisorModelForHaiku([
+      { modelId: "claude-haiku-contributor", aliases: ["haiku"] },
+    ]);
+
+    expect(result).toMatchObject({ refused: true, cause: "unresolved-alias", alias: "haiku" });
+  });
+});
 
 describe("G3 — Claude selectors are decided before routing", () => {
   test(

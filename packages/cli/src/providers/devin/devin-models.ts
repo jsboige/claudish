@@ -46,6 +46,7 @@
  * Discovery failing must degrade the picker, never break a turn.
  */
 
+import { createHash } from "node:crypto";
 import { log } from "../../logger.js";
 import { readDevinApiKey, readDevinServerUrl } from "./devin-credentials.js";
 import { DEVIN_CLI_VERSION } from "./devin-request.js";
@@ -60,10 +61,11 @@ import {
 } from "./proto-codec.js";
 
 /** Capability rpc — every model the backend knows about. */
-const MODEL_CONFIGS_PATH = "/exa.api_server_pb.ApiServerService/GetCliModelConfigs";
+export const MODEL_CONFIGS_PATH = "/exa.api_server_pb.ApiServerService/GetCliModelConfigs";
 
 /** Entitlement rpc — note the DIFFERENT service, not ApiServerService. */
-const TEAM_SETTINGS_PATH = "/exa.seat_management_pb.SeatManagementService/GetCliTeamSettings";
+export const TEAM_SETTINGS_PATH =
+  "/exa.seat_management_pb.SeatManagementService/GetCliTeamSettings";
 
 /** Dynamic models catalog TTL. It moves on a daily cadence, not per request. */
 const MODELS_CATALOG_TTL_MS = 5 * 60 * 1000;
@@ -160,11 +162,36 @@ function unaryMetadata(apiKey: string): Uint8Array {
   );
 }
 
-/** POST a bare-protobuf unary rpc. Returns the raw body, or null on any failure. */
-async function postUnary(path: string, apiKey: string): Promise<Uint8Array | null> {
+/**
+ * One unary rpc as the wire answered it. Nothing is hidden: an unreachable
+ * backend, the HTTP status, and whether a 2xx body could be read are distinct.
+ * A non-2xx body is left unread.
+ */
+export type DevinUnaryRaw =
+  | { kind: "unreachable"; url: string; error: unknown }
+  | {
+      kind: "answered";
+      url: string;
+      status: number;
+      body:
+        | { kind: "bytes"; bytes: Uint8Array }
+        | { kind: "read-failed"; error: unknown }
+        | { kind: "unread" };
+    };
+
+/**
+ * POST a bare-protobuf unary rpc and report exactly what happened. Never
+ * throws. The caller's `signal` bounds the fetch AND the body read.
+ */
+export async function postDevinUnaryRaw(
+  path: string,
+  apiKey: string,
+  opts: { signal?: AbortSignal } = {}
+): Promise<DevinUnaryRaw> {
   const url = `${readDevinServerUrl()}${path}`;
+  let response: Response;
   try {
-    const response = await fetch(url, {
+    response = await fetch(url, {
       method: "POST",
       headers: {
         // The key doubled with a `-` separator is the literal scheme the CLI uses.
@@ -173,17 +200,40 @@ async function postUnary(path: string, apiKey: string): Promise<Uint8Array | nul
         "connect-protocol-version": "1",
       },
       body: msg(bytes(1, unaryMetadata(apiKey))),
-      signal: AbortSignal.timeout(UNARY_TIMEOUT_MS),
+      signal: opts.signal,
     });
-    if (!response.ok) {
-      log(`[Devin] ${path} failed: HTTP ${response.status}`);
-      return null;
-    }
-    return new Uint8Array(await response.arrayBuffer());
-  } catch (err) {
-    log(`[Devin] ${path} error: ${err}`);
+  } catch (error) {
+    return { kind: "unreachable", url, error };
+  }
+  if (!response.ok) {
+    return { kind: "answered", url, status: response.status, body: { kind: "unread" } };
+  }
+  try {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    return { kind: "answered", url, status: response.status, body: { kind: "bytes", bytes } };
+  } catch (error) {
+    return { kind: "answered", url, status: response.status, body: { kind: "read-failed", error } };
+  }
+}
+
+/** POST a bare-protobuf unary rpc. Returns the raw body, or null on any failure. */
+async function postUnary(path: string, apiKey: string): Promise<Uint8Array | null> {
+  const raw = await postDevinUnaryRaw(path, apiKey, {
+    signal: AbortSignal.timeout(UNARY_TIMEOUT_MS),
+  });
+  if (raw.kind === "unreachable") {
+    log(`[Devin] ${path} error: ${raw.error}`);
     return null;
   }
+  if (raw.status < 200 || raw.status >= 300) {
+    log(`[Devin] ${path} failed: HTTP ${raw.status}`);
+    return null;
+  }
+  if (raw.body.kind === "read-failed") {
+    log(`[Devin] ${path} error: ${raw.body.error}`);
+    return null;
+  }
+  return raw.body.kind === "bytes" ? raw.body.bytes : null;
 }
 
 /** The nested capability sub-message (field 23): `13` max output, `23` family. */
@@ -356,17 +406,33 @@ export async function fetchDevinAllowedUids(apiKey: string): Promise<string[]> {
   const body = await postUnary(TEAM_SETTINGS_PATH, apiKey);
   if (!body) return [];
 
+  const uids = decodeAllowedUids(body);
+  log(`[Devin] GetCliTeamSettings: ${uids.length} allowed uids`);
+  return uids;
+}
+
+/**
+ * Pure decode of a `GetCliTeamSettings` response body: `allowed_model_uids`,
+ * top-level repeated field 7, trimmed, empties dropped. Every other field of
+ * the answer (team and user settings) is ignored.
+ */
+export function decodeAllowedUids(body: Uint8Array): string[] {
   const uids: string[] = [];
   for (const field of topLevelDelimited(body, 7)) {
     const uid = readString(field).trim();
     if (uid) uids.push(uid);
   }
-  log(`[Devin] GetCliTeamSettings: ${uids.length} allowed uids`);
   return uids;
 }
 
 let modelsCatalogCache: DevinModelConfig[] | null = null;
 let modelsCatalogCacheAt = 0;
+/** SHA-256 of the API key the cached list was fetched with; the key itself is not kept. */
+let modelsCatalogCacheKeyHash: string | null = null;
+
+function hashApiKey(apiKey: string): string {
+  return createHash("sha256").update(apiKey).digest("hex");
+}
 
 /**
  * The models this subscription can actually run: configs ∩ allowed uids, minus
@@ -375,7 +441,10 @@ let modelsCatalogCacheAt = 0;
  * That last filter drops `adaptive` (ctx 0), a server-side router pseudo-model
  * that is not a routable uid — it must never reach the picker or a probe.
  *
- * Cached for {@link MODELS_CATALOG_TTL_MS}. Never throws: a stale cache beats an empty
+ * Cached for {@link MODELS_CATALOG_TTL_MS}, bound to the API key it was fetched
+ * with: a different key (another login written to the credential file) always
+ * fetches, and a failed fetch for it returns `[]` (unknown), never the list of
+ * the previous key. Never throws: a stale cache of the same key beats an empty
  * one, and an empty one beats a failed turn.
  */
 export async function getServedDevinModels(opts?: {
@@ -385,18 +454,20 @@ export async function getServedDevinModels(opts?: {
   apiKey?: string;
 }): Promise<DevinModelConfig[]> {
   const now = Date.now();
-  if (!opts?.force && modelsCatalogCache && now - modelsCatalogCacheAt < MODELS_CATALOG_TTL_MS)
-    return modelsCatalogCache;
-
   const apiKey = opts?.apiKey ?? readDevinApiKey();
-  if (!apiKey) return modelsCatalogCache ?? [];
+  if (!apiKey) return [];
+
+  const keyHash = hashApiKey(apiKey);
+  const sameKeyCache = modelsCatalogCacheKeyHash === keyHash ? modelsCatalogCache : null;
+  if (!opts?.force && sameKeyCache && now - modelsCatalogCacheAt < MODELS_CATALOG_TTL_MS)
+    return sameKeyCache;
 
   try {
     const [configs, allowed] = await Promise.all([
       fetchDevinModelConfigs(apiKey),
       fetchDevinAllowedUids(apiKey),
     ]);
-    if (configs.length === 0) return modelsCatalogCache ?? [];
+    if (configs.length === 0) return sameKeyCache ?? [];
 
     const entitled = new Set(allowed);
     const served = configs.filter(
@@ -408,10 +479,11 @@ export async function getServedDevinModels(opts?: {
 
     modelsCatalogCache = served;
     modelsCatalogCacheAt = now;
+    modelsCatalogCacheKeyHash = keyHash;
     return served;
   } catch (err) {
     log(`[Devin] served-model discovery error: ${err}`);
-    return modelsCatalogCache ?? [];
+    return sameKeyCache ?? [];
   }
 }
 
@@ -419,4 +491,5 @@ export async function getServedDevinModels(opts?: {
 export function _resetDevinModelCache(): void {
   modelsCatalogCache = null;
   modelsCatalogCacheAt = 0;
+  modelsCatalogCacheKeyHash = null;
 }

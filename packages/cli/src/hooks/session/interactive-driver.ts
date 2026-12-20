@@ -14,10 +14,12 @@
  *     opens at offset 0 with the HUMAN witness, so a prompt given on the command line,
  *     which Claude Code may write before the REPL is drawn, is witnessed. After each
  *     settle the next turn opens at the current offset with the same witness; an
- *     injected turn uses the `text` witness of the line it typed. The human witness is
- *     matched by provenance (`isHumanPrompt`): a task notification never matches it,
- *     so a background re-wake (D23) stays the turn it woke — it never makes a pending
- *     injection stale and never resets the cap.
+ *     injected turn uses the witness of the line it typed (`turn_file` for a pointer to its
+ *     turn file, `text` for a line typed as is). The human witness is matched by
+ *     provenance (`isHumanPrompt`): a task notification never matches it, so a background
+ *     re-wake (D23) stays the turn it woke — it never makes a pending injection stale and
+ *     never resets the cap; nor does a record carrying a pointer into the turn directory
+ *     (`notTurnDir`), which is an injection's, however late it lands.
  *   - **Settle.** `decideSettle`, with the same screen facts as a pane. The phase is the
  *     latch: one `binding.settle()` per settled turn, `SETTLING` while it runs, and a
  *     re-wake or a human prompt during the hold ends it (`rewake`, `caller`).
@@ -42,8 +44,10 @@
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { log, logStderr } from "../../logger.js";
+import { boxShowsLine } from "../../pane/box-locate.js";
 import {
   SEND_READY_WAIT_DEFAULT_MS,
+  type SendOutcome,
   classifySendReply,
   sendBudgetMs,
 } from "../../pane/input-gate.js";
@@ -60,6 +64,7 @@ import {
   hasChoiceDialog,
   inputBox,
   isWorking,
+  lineSubmittedOnScreen,
   readBoot,
 } from "../../pane/screen-classifier.js";
 import {
@@ -74,6 +79,7 @@ import {
   SECONDARY_QUIET_MS,
   decideSettle,
 } from "../../pane/settle-rule.js";
+import { answerOf, answerWithheld } from "../../pane/settled-turn.js";
 import {
   TranscriptFollower,
   type TranscriptView,
@@ -118,6 +124,10 @@ const RETARGET_WAIT_MS = 10_000;
 const SEND_CLIENT_SLACK_MS = 2_000;
 /** How long a lost send reply waits for `reconnect()` before the admission fails. */
 const RECONNECT_WAIT_MS = 10_000;
+/** After a lost send reply, the box text must hold this long unchanged before its Enter. */
+const LOST_REPLY_SETTLE_MS = 1_000;
+/** ...and is read for at most this long. */
+const LOST_REPLY_SETTLE_WAIT_MS = 4_000;
 const DEFAULT_MAX_CONSECUTIVE = 3;
 
 /* ───────────────────────────── the turn phase ───────────────────────────── */
@@ -640,7 +650,8 @@ export class InteractiveDriver {
     const turn: OpenTurn = {
       index: this.lastAcceptedIndex + 1,
       offset,
-      witness: { kind: "human" },
+      // a record carrying a pointer into the turn directory is an injection's, never the human's
+      witness: { kind: "human", notTurnDir: this.o.turnDir },
       delivery: null,
       hookCaused: false,
     };
@@ -779,7 +790,9 @@ export class InteractiveDriver {
     this.settledTurn = cur;
     const info = {
       index: cur.index,
-      answer: localCommand ? (t.localCommandOutput ?? "") : t.assistantText.join("\n\n"),
+      // an injection goes typed or as a file, never as a command carrying one
+      answer: localCommand ? (t.localCommandOutput ?? "") : answerOf(t, null),
+      answerWithheld: !localCommand && answerWithheld(t, null),
       stopReason,
       apiError: t.apiError !== null,
       hookCaused: cur.hookCaused,
@@ -988,6 +1001,10 @@ export class InteractiveDriver {
       this.dropInjection(item, "delivery_unavailable");
       return;
     }
+    if (plan.mode === "typed" && plan.normalized)
+      log(
+        "[hooks] interactive driver: typed_normalized (no Read tool: the injection is typed trimmed)"
+      );
     try {
       writeTurnFile(plan);
     } catch (err) {
@@ -1012,6 +1029,7 @@ export class InteractiveDriver {
     }
     this.transition("deliver");
     const adm = this.admission;
+    const turnFile = plan.mode === "file" ? plan.file : null;
     // On a pane magmux gates (its command names Claude Code, as the `-w` wrap's does) the send waits for
     // the box and answers only with evidence, so the client timeout is the gated budget:
     // a shorter one reads a slow gated answer as a lost reply.
@@ -1031,7 +1049,7 @@ export class InteractiveDriver {
         // and entered; the screen and the transcript decide, as in a pane.
         // Once it landed, the text witness accepts it within `acceptMs` as usual.
         if (out.kind === "reply_lost" && out.code !== "timeout") {
-          if (await this.landedAfterLostReply(adm, pane, plan.line)) return;
+          if (await this.landedAfterLostReply(adm, pane, plan.line, turnFile)) return;
         } else if (out.kind === "not_accepted" && enterMayHaveBeenPressed(out)) {
           // the gate pressed Enter (or another writer may have): never pressed again;
           // the text witness accepts it, or `acceptMs` drops it
@@ -1048,37 +1066,68 @@ export class InteractiveDriver {
   /**
    * After a lost send reply: the line is in the box (its Enter was lost: press it now),
    * or it was submitted (its witness, or its echo above the box). False when neither.
+   * Enter goes only onto a box that shows exactly the whole typed line (`plan.line`, already
+   * trimmed when it was normalized) and has stopped changing (`boxSettledOn`): a box showing
+   * only its start, or its start and other text, gets no key, and only the submit check runs.
    *
    * A lost reply can mean a lost connection, whose client delivers nothing more: the
    * screen is judged, and Enter sent, through the client connected NOW, after a frame
    * it delivered. Enter goes only while `adm` is still the pending admission, and only
    * its own reply, or the transcript and screen after it, says the line landed.
    */
-  private async landedAfterLostReply(adm: Admission, pane: number, line: string): Promise<boolean> {
-    const head = line.slice(0, 40);
-    // Twice: the Enter itself can meet a connection that is closing.
+  private async landedAfterLostReply(
+    adm: Admission,
+    pane: number,
+    line: string,
+    turnFile: string | null
+  ): Promise<boolean> {
+    // Twice, and only when the Enter's reply proves no key was written (a closing
+    // connection, a busy pane). A reply that says Enter was or may have been pressed, or
+    // that was lost too, ends here: the witness accepts the line, or `acceptMs` drops it.
     for (let attempt = 0; attempt < 2; attempt++) {
       const seen = this.screen.seq;
       const client = await this.connectedClient(RECONNECT_WAIT_MS);
       if (!client) return false;
       await this.frameAfter(seen, 1_000);
-      if (!inputBox(this.screen)?.text.startsWith(head)) break;
+      if (!(await this.boxSettledOn(line))) break;
       if (this.admission !== adm) return false;
       log("[hooks] interactive driver: send reply lost; the line is in the box, pressing Enter");
       const r = await client.request({ type: "send", pane, keys: ["enter"], enter: false }, 10_000);
       if (r.ok) return true;
       log(`[hooks] interactive driver: Enter after a lost reply: ${r.code} ${r.error}`);
+      if (enterMayHaveLanded(classifySendReply(r))) return true;
     }
-    const landed = this.submitted(head);
+    const landed = this.submitted(line, turnFile);
     if (landed) log("[hooks] interactive driver: send reply lost; the line was submitted");
     return landed;
   }
 
-  /** The line starting with `head` was submitted: its witness, or its echo above the box. */
-  private submitted(head: string): boolean {
+  /**
+   * The input box shows exactly `line` (`boxShowsLine`: its rows read across the wrap) and has
+   * not changed for `LOST_REPLY_SETTLE_MS`. False when it shows anything else once settled, or
+   * has not settled within `LOST_REPLY_SETTLE_WAIT_MS`.
+   */
+  private async boxSettledOn(line: string): Promise<boolean> {
+    const end = Date.now() + LOST_REPLY_SETTLE_WAIT_MS;
+    let text = inputBox(this.screen)?.text ?? null;
+    let since = Date.now();
+    while (Date.now() < end && this.phase !== "STOPPED") {
+      await Bun.sleep(25);
+      const now = inputBox(this.screen)?.text ?? null;
+      if (now !== text) {
+        text = now;
+        since = Date.now();
+      } else if (Date.now() - since >= LOST_REPLY_SETTLE_MS)
+        return text !== null && boxShowsLine(text, line);
+    }
+    return false;
+  }
+
+  /** `line` was submitted: its witness, or its echo above the box (`lineSubmittedOnScreen`). */
+  private submitted(line: string, turnFile: string | null): boolean {
     const t = this.pollFollower(true)?.current;
     return (
-      (t?.acceptedAt ?? null) !== null || this.screen.lines.some((l) => l.startsWith(`❯ ${head}`))
+      (t?.acceptedAt ?? null) !== null || lineSubmittedOnScreen(this.screen.lines, line, turnFile)
     );
   }
 
@@ -1128,6 +1177,12 @@ function screenNotIdleReason(screen: ScreenState): string | null {
   const box = inputBox(screen);
   if (!box) return "no_input_box";
   return box.text === "" ? null : "box_not_empty";
+}
+
+/** An Enter's reply after which the key was, or may have been, written. */
+function enterMayHaveLanded(o: SendOutcome): boolean {
+  if (o.kind === "reply_lost") return true;
+  return o.kind === "not_accepted" && enterMayHaveBeenPressed(o);
 }
 
 /** A gated `not_accepted` after which Enter was, or may have been, pressed. */

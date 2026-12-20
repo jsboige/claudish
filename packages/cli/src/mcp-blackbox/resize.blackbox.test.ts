@@ -2,8 +2,14 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import type { ContractError } from "../pane/contract.js";
 import { useBlackboxEnv } from "../test-helpers/blackbox-env.js";
-import { McpServer, paneOrphans, serverEnv } from "../test-helpers/contract-mcp.js";
+import {
+  MCP_START_HOOK_MS,
+  McpServer,
+  paneOrphans,
+  serverEnv,
+} from "../test-helpers/contract-mcp.js";
 import { type TempLayout, makeTempLayout } from "../test-helpers/contract-records.js";
+import { finishStrictMcpTest } from "../test-helpers/strict-mcp.js";
 
 useBlackboxEnv();
 
@@ -15,14 +21,15 @@ let server: McpServer;
 beforeEach(async () => {
   layout = makeTempLayout("bbresize");
   server = await McpServer.start({ env: serverEnv(layout), cwd: layout.cwd });
-}, 30_000);
+}, MCP_START_HOOK_MS);
 
 afterEach(async () => {
-  await server.close();
-  const report = await paneOrphans(layout);
-  layout.cleanup();
-  expect(report).toEqual({ processes: [], files: [] });
-}, 30_000);
+  await finishStrictMcpTest({
+    close: async () => server?.close(),
+    orphans: () => paneOrphans(layout),
+    cleanup: () => layout.cleanup(),
+  });
+});
 
 describe("resize verbs: contract error codes without a pane", () => {
   const cases: Array<{

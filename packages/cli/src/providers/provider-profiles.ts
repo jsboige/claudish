@@ -87,6 +87,12 @@ export interface ProfileContext {
    */
   catalogCachePath?: string;
   /**
+   * Set for a hop of a routing chain; absent for a spec the user named. With only
+   * the bundled recommended list to read, a named spec it cannot serve is refused
+   * and a chain's hop is tried, so the chain is never stopped by a refusal.
+   */
+  hopOrigin?: "routed";
+  /**
    * Shared ComposedHandler options from the outer scope.
    *
    * Every profile spreads this verbatim, so widening this Pick is how a new
@@ -162,7 +168,10 @@ export const geminiProfile: ProviderProfile = {
 export const antigravityProfile: ProviderProfile = {
   createHandler(ctx) {
     const transport = new AntigravityProviderTransport(ctx.modelName);
-    const adapter = new GeminiAPIFormat(ctx.modelName);
+    const adapter = new GeminiAPIFormat(ctx.modelName, undefined, {
+      thinkingFromModelName: true,
+      serverCallIds: true,
+    });
     const handler = new ComposedHandler(transport, ctx.targetModel, ctx.modelName, ctx.port, {
       adapter,
       unwrapGeminiResponse: true,
@@ -530,7 +539,11 @@ export async function createHandlerForProvider(ctx: ProfileContext): Promise<Mod
 
   // A catalog connection is built from its wire and the route registry; the
   // provider's own profile only for providers the catalog does not route.
-  const wired = await buildWireHandler(ctx, definitionName);
+  // The advisor's handlers are built at startup, before any request: they must
+  // not hold the launch for a catalog refresh. Their first request waits.
+  const wired = await buildWireHandler(ctx, definitionName, {
+    waitForCatalog: ctx.sharedOpts.requestRole !== "advisor",
+  });
   switch (wired.kind) {
     case "handler":
       return wired.handler;

@@ -537,7 +537,10 @@ The verdict is taken once, at the end, on the joined chain answer, with the **ch
 prompt-read result (`SettledTurn.chainDelivery`), since each admission replaces the current delivery.
 `require_pattern` passes when it matches the joined answer or any single turn's, so a `^`-anchored
 pattern still matches a turn that starts with it. An unread hook-turn file records
-`hook_injection_not_read`, never the caller-facing `prompt_not_read`. `timeout_seconds` spans the
+`hook_injection_not_read`, never the caller-facing `prompt_not_read`. A turn whose task file was
+not read in full has no answer (`answerOf`, `pane-session.md`), so `sessionIdle` gets `answer: ""`
+with `ctx.turn.answerWithheld: true`. The flag is what tells a hook that the model was not silent:
+without it, a rule such as "the model produced nothing, inject a nudge" fires on every unread turn. `timeout_seconds` spans the
 chain. The cost, stated plainly: an injecting hook changes what a slot's answer is. That is opt-in by
 loading such a hook, and capped.
 
@@ -576,11 +579,19 @@ declares `responseEnd` or a session event.
   written after the last tick moves the phase and the item waits, rather than being read and then
   overwritten by the injection's witness.
 - **Delivery gate.** IDLE, booted, the box drawn and empty with no menu or dialog, not working, the box
-  unchanged for 1,500 ms, no recovery overlay lease held. One `send {typed, enter}` of a plain line,
-  or a turn file in the `--add-dir` directory. Never Esc. The text witness must appear within 30 s,
-  else `send_not_accepted`. A **lost reply** (`client_timeout`, `client_lost`) is not a refusal:
+  unchanged for 1,500 ms, no recovery overlay lease held. One `send {typed, enter}` of the pointer
+  line to a turn file in the `--add-dir` directory (a plain line typed as is only when the Read tool
+  is unavailable). Never Esc. The witness (`turn_file`, bound to that file's path; `text` for a
+  typed line) must appear within 30 s, else `send_not_accepted`. The human-witness turn excludes
+  any record carrying a pointer into the driver's turn directory (`notTurnDir`), so a late record of
+  an injection is never taken as the human's prompt. A **lost reply** (`client_timeout`, `client_lost`) is not a refusal:
   as in a pane's `typeLine`, the driver waits a frame, presses Enter when the line sits in the box,
-  and otherwise accepts it when its echo or witness is there. `client_lost` means the connection
+  and otherwise accepts it when its echo or witness is there. "Sits in the box" means the box shows
+  exactly the whole typed line (`boxShowsLine`, read across the wrap, against the line as typed,
+  trimmed when it was normalized) and has not changed for 1 s, read for up to 4 s
+  (`boxSettledOn`). A box showing only the line's first 40 characters, or those and other text,
+  once took Enter and submitted that text; it now gets no key, and only the echo or witness check
+  runs. `client_lost` means the connection
   closed and its client delivers nothing more, so the screen is judged and Enter sent through the
   client `reconnect()` brought up (waiting up to 10 s), after a frame it delivered, only while the
   same admission is pending, and Enter counts only on its own `ok` reply (one retry), else on the
@@ -677,7 +688,7 @@ continues the *same* turn, which a driver reads as a re-wake.
 - **Types for authors.** `scripts/generate-hooks-dts.ts` emits `src/hooks/ambient-dts.generated.ts`
   (committed, like `version.ts`, so typecheck and the binary need no build step), the text
   `claudish hooks init` writes as `claudish-hooks.d.ts`. `--check` fails on drift.
-  `hooks-command.test.ts` compiles every whole-file example in `docs/advanced/hooks.md` against it,
+  `hooks-docs.test.ts` compiles every whole-file example in `docs/advanced/hooks.md` against it,
   loads each with `claudish hooks check`, and asserts the doc shows the init example verbatim.
 
 **`behavior` is reported, not migrated.** Old modules cannot be ported mechanically (different shape,
@@ -734,6 +745,40 @@ timeout, `null` on failure, never blocks. It sees only a digest (tool names, har
 argument keys plus path-like values), never conversation text. Its model is discovered
 (`ollama-discovery`, smallest non-embedding), never pinned, and ids outside the vocabulary are
 discarded. It is an observe-mode `toolCall` hook, so turning it on no longer holds `Write` content.
+
+## Context tools: which one is a hook
+
+Three context-reduction tools are documented in the user guide (`docs/advanced/hooks.md` § Context
+tools). Only rtk is a hook. Paths below are relative to `packages/cli/src/`.
+
+- **rtk is a `toolCall` hook, and it works on the native route.** `withRequestHooks` wraps the
+  resolved handler, native included (`proxy-server.ts:388-389`, applied at `:1408`), and the closed
+  transform holds a listed tool's block on any route's Claude SSE (`hooks/seam-transform.ts:408-411`,
+  `this.opts.hooks.intercepts(cb.name)`). So `repairToolArgs` rewrites a native `Bash` call the same
+  way it rewrites a foreign one. Claude Code then permission-checks the rewritten command, so an
+  allow rule for the original no longer matches. The example spreads `ctx.tool.args` because the
+  action replaces the whole argument object, and its `reason` is a constant because the journal
+  stores it.
+- **Monitor sessions load no hooks.** `startProxyServer` skips `loadHooksOnce` when `monitorMode` is
+  set (`proxy-server.ts:374`), and the monitor branch returns the bare native handler
+  (`proxy-server.ts:609`). A top-level `claude@<id>` is a monitor session
+  (`launcher/claude-launch.ts:415`; the Claude API launch at `:401`). In a pane child the same spec
+  becomes the bare name and hooks run (`launcher/claude-launch.ts:408-410`). Decision 2026-11-14:
+  document this, do not change monitor mode.
+- **context-mode is not a hook.** It is a Claude Code plugin (an MCP server plus Claude Code hooks).
+  `--plugin-dir` already passes through on the CLI and in `claude_flags`, so claudish adds no surface.
+- **Context-Gateway is launch config, not a hook.** It must sit between Claude Code and claudish for
+  the whole session, which needs the child's `ANTHROPIC_BASE_URL` set before Claude Code starts. No
+  hook can do that: `sessionStart` runs in the MCP server for a pane session and is not awaited
+  before the child's first request, `sessionEnd` is capped at 1.5 s (too short to stop a process
+  cleanly), and no hook can change the child's environment. So it is the global key
+  `harnessGateway.url` (`settings-env.md`), and the user starts the gateway.
+- **No closed action rewrites a `tool_result`.** Message text actions touch only `text` blocks
+  (`hooks/actions.ts:693-697`; `ClaudeContentBlock` in `hooks/public.ts` says so). A
+  `replaceToolResult` action was costed (about 250 lines: action, size limit, applier, declaration,
+  docs) and not built (decision 2026-11-14): it would not connect Context-Gateway, which shortens
+  results itself. The documented meter hook only counts `tool_result` bytes in a `request` hook,
+  which is the evidence that the gateway shortened them.
 
 ## Where to look
 

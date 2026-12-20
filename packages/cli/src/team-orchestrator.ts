@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import {
+  appendFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -27,8 +28,13 @@ import {
   reportOwnerWithoutHooks,
   sessionHooksNeedBinding,
 } from "./hooks/session/binding.js";
-import { parseInBandApiError } from "./in-band-api-error.js";
+import {
+  type InBandApiErrorRecord,
+  parseInBandApiError,
+  proxyProvesInBandError,
+} from "./in-band-api-error.js";
 import { log } from "./logger.js";
+import { ensurePaneRootTrust } from "./mcp-session/work-dir-trust.js";
 import {
   type Accounting,
   type CaptureResult,
@@ -36,6 +42,7 @@ import {
   ContractErrorException,
   DEFAULT_PANE_COLS,
   DEFAULT_PANE_ROWS,
+  type DialogAnswer,
   type FailureReason,
   type FinalVerdict,
   MAX_LIVE_PANES,
@@ -43,15 +50,23 @@ import {
   type PaneSession,
   type PaneSessionOptions,
   type PaneSnapshot,
+  type ReplayTarget,
   SLOT_STATES,
+  type ScrollRequest,
   type SettledTurn,
+  type SlotDialog,
   type SlotRow,
   type SlotState,
   TERMINAL_STATES,
+  TRANSCRIPT_GRACE_MS,
   type TeamCancelResult,
   type TeamListResult,
   type TeamResizeResult,
   type TeamRunRow,
+  type TeamScrollResult,
+  type TeamTranscriptResult,
+  type TranscriptCursor,
+  type TranscriptSource,
   assertMagmuxAvailable,
   chainAnswerOf,
   checkChildFlags,
@@ -59,6 +74,7 @@ import {
   deliveryRefusal,
   flagsRemoveRead,
   isTerminalState,
+  isUuid,
   livePaneCount,
   mergeAccounting,
   readTokenFileCached,
@@ -67,14 +83,30 @@ import {
   requestedAgentOf,
   reservePanes,
   resolveProvider,
+  slotDialogOf,
   sockRootFor,
   startPaneSession,
   toSlotRow,
+  transcriptAnswer,
+  transcriptHeadCwd,
+  transcriptQuiet,
   upstreamRecordsFor,
 } from "./pane/index.js";
+import { type ViewDetail, targetOfSlot } from "./pane/view-contract.js";
 import { redactSecrets } from "./redact.js";
 import { projectsDir, transcriptPathFor } from "./session/session-discovery.js";
-import { renderTeamStatsCompact, statsDir, tokenFileFor, writeStatusFile } from "./team-stats.js";
+import {
+  readTokenStatsAt,
+  renderTeamStatsCompact,
+  statsDir,
+  tokenFileFor,
+  writeStatusFile,
+} from "./team-stats.js";
+import { paneChangeKey } from "./view/change-key.js";
+import { promptSummaryOf } from "./view/prompt-summary.js";
+import { watchTokenFile } from "./view/token-watch.js";
+import { type ClaimCaller, MCP_CALLER, type ViewClaims } from "./view/view-claims.js";
+import type { ViewFeed } from "./view/view-feed.js";
 
 /*
  * Every team slot is an INTERACTIVE Claude Code session launched through claudish, in its
@@ -138,7 +170,7 @@ export interface ModelStatus {
   completedAt: string | null;
   /** FINAL answer bytes, written once, when the slot turns terminal (team-lifecycle.md). */
   outputSize: number;
-  /** Populated on FAILED / EMPTY / CANCELLED with details for the failure report. */
+  /** Populated on FAILED / EMPTY / SHAPE_MISMATCH / CANCELLED with details for the failure report. */
   error?: ModelError;
   model?: string;
   spawnModel?: string | null;
@@ -163,6 +195,11 @@ export interface ModelStatus {
   claudeCodeVersion?: string | null;
   /** Facts worth a reader's attention that are not failures (R3-M5, truncation). */
   anomalies?: string[];
+  /**
+   * Where the answer in `response-<id>.md` came from: `"reply"` (the turn's assistant text) or
+   * `"file:<path>"` (a file the slot wrote with Write, MTL-229). Absent when no verdict was reached.
+   */
+  answerSource?: string;
 }
 
 export interface TeamStatus {
@@ -170,11 +207,25 @@ export interface TeamStatus {
   /** The run that wrote this file (CA-13); absent in a pre-contract file. */
   runId?: string;
   kind?: "run" | "judge";
+  /** SlotRow.task_type of every slot: what the caller said the run is for; absent = none. */
+  taskType?: string;
   models: Record<string, ModelStatus>;
 }
 
 export interface TeamRunOptions {
   claudeFlags?: string[]; // extra flags passed to child claudish (checked by checkChildFlags)
+  /**
+   * The caller polls the run and can answer a slot's boot dialog (`answerTeamSlotDialog`), so
+   * such a slot waits in AWAITING_DIALOG. Absent or false: nobody would answer, and the slot
+   * fails at once (`PaneSessionOptions.dialogAnswerable`).
+   */
+  dialogAnswerable?: boolean;
+  /**
+   * The Claude Code conversation that delegated this run (`parentSessionForCall`),
+   * passed to every slot as `CLAUDISH_PARENT_SESSION`: the slot's proxy records it as
+   * the usage ledger's `parent`. Absent for a run the MCP server did not start.
+   */
+  parentClaudeSessionId?: string;
   /**
    * Reasoning effort per model, keyed by the model string as the run's models give
    * it. A slot with an entry gets `--effort-override <level>` after `claudeFlags`, so
@@ -190,7 +241,7 @@ export interface TeamRunOptions {
   minOutputBytes?: number;
   /**
    * Opt-in SHAPE contract: a JS regex source string the answer must match, or the slot
-   * is recorded EMPTY with reason `shape_mismatch`.
+   * is recorded SHAPE_MISMATCH with reason `shape_mismatch`.
    *
    * Byte counts cannot separate a broken answer from a legitimately short one (a
    * measured 96 B reply is valid — see DEFAULT_MIN_OUTPUT_BYTES). A caller that
@@ -205,6 +256,13 @@ export interface TeamRunOptions {
    * answer that begins with its verdict even when the model narrated before reading.
    */
   requirePattern?: string;
+  /**
+   * The slots' working directory. Default `process.cwd()`. One value serves every use: the
+   * child starts there, its transcript path is derived from it, the hook session reports it,
+   * and a slot's written files must lie inside its realpath to be read as its answer
+   * (MTL-229; a relative Write path resolves against it).
+   */
+  cwd?: string;
   /**
    * Called on a timer with a rendered, colourless progress block, and once more
    * when the run settles. Used to push live status somewhere a human can see it
@@ -249,11 +307,13 @@ export interface TeamRunOptions {
   onSettled?: (status: TeamStatus) => void;
   /**
    * The environment every pane of this run is built from (X-M9). Default
-   * `process.env`. The transcript path is derived with `projectsDir(parentEnv)`.
+   * `process.env`. The transcript path is derived with `projectsDir(parentEnv, cwd)`.
    */
   parentEnv?: Record<string, string | undefined>;
   /** "judge" for the judging/ sub-run of `judgeResponses`; default "run". */
   kind?: "run" | "judge";
+  /** SlotRow.task_type of every slot, as the caller set it (already validated); absent = none. */
+  taskType?: string;
   /** @internal test-only pane timing seams (X-M7); production never passes them */
   paneTimings?: PaneSessionOptions["timings"];
   /** @internal test-only boot bound; production uses the pane's 90 s */
@@ -294,7 +354,8 @@ export interface TeamHandle {
   /** Absolute session directory. `getStatus` and `judgeResponses` both take it. */
   sessionPath: string;
   /**
-   * Display model → anonymised slot id, e.g. `{"grok-4.6": "02"}`.
+   * Display model → anonymised slot id, e.g. `{"grok-4.6": "02"}`; a repeated model's later
+   * slots are keyed `<model>#2`, `<model>#3` (slotsOfManifest).
    *
    * The slot id addresses everything on disk for that model: `response-<id>.md`,
    * `stats/<id>.json`, `errors/<id>.log`, and the per-model entry in
@@ -312,8 +373,12 @@ export interface TeamHandle {
 export interface TeamJudgeOptions {
   judges?: string[]; // models to use as judges (default: same models as runners)
   claudeFlags?: string[];
+  /** The delegating conversation, passed to every judge slot (`TeamRunOptions.parentClaudeSessionId`). */
+  parentClaudeSessionId?: string;
   /** The environment the judge panes are built from; default `process.env`. */
   parentEnv?: Record<string, string | undefined>;
+  /** SlotRow.task_type of every judge slot (`TeamRunOptions.taskType`). */
+  taskType?: string;
   /** @internal test-only pane timing seams */
   paneTimings?: PaneSessionOptions["timings"];
 }
@@ -339,6 +404,8 @@ export interface TeamVerdict {
   >;
   ranking: string[]; // response IDs sorted by score descending
   votes: VoteResult[];
+  /** Response files left out of judging, each `<file> (skipped: <reason>)`; absent when none. */
+  skipped?: string[];
 }
 
 // ─── Run registry (architecture §3.2) ─────────────────────────────────────────
@@ -347,6 +414,8 @@ interface SlotEntry {
   id: string;
   model: string;
   spawnModel: string | null;
+  /** `spawnModel` is the parent's pin for `model` (`--model-pinned`) */
+  spawnPinned?: boolean;
   /** SlotRow.agent_requested: the `--agent` in the slot's flags; null = none */
   agentRequested: string | null;
   tokenFile: string;
@@ -357,10 +426,22 @@ interface SlotEntry {
   /** what `response-<id>.md` holds once it was written (decide, onBlocked or terminal) */
   answer: string | null;
   stopReason: string | null;
+  /** ModelStatus.answerSource; set by the verdict */
+  answerSource?: string;
   /** the slot's session-hook binding (§7.4); null = today's index formulas */
   binding?: SessionHookBinding | null;
   /** the owner-created hook inbox; removed at reap */
   inboxPath?: string | null;
+  /** the last `paneChangeKey` the feed was told about */
+  lastChangeKey?: string | null;
+  /** stops watching the slot's token file; absent when nothing watches it */
+  stopTokenWatch?: (() => void) | null;
+  /**
+   * the pane's reap was VERIFIED (`PaneSession.reapVerified()`, first attempt or a
+   * registry retry): nothing more can reach the transcript (§ 2.4). Not `reaped()`,
+   * which resolves after an unverified reap (`reapFailed`) too.
+   */
+  reapVerified?: boolean;
 }
 
 interface LiveTeamRun {
@@ -375,6 +456,14 @@ interface LiveTeamRun {
   slots: Map<string, SlotEntry>;
   /** resolves once `done` has ended the run's record (`onSettled`), whatever ended it */
   settled: Promise<void>;
+  /** the slots' Claude Code projects directory: a transcript path must lie under it */
+  projectsRoot: string;
+  /** the slots' working directory */
+  cwd: string;
+  /** first line of the run's input, credentials masked */
+  promptSummary: string | null;
+  /** SlotRow.task_type of every slot; null = none */
+  taskType: string | null;
 }
 
 /** A `startModels` still before its registry entry (credentials, the staggered spawn loop). */
@@ -383,8 +472,44 @@ interface StartFlight {
   aborted: boolean;
 }
 
-/** Every `startModels` in progress, to the promise it returns (§20.3 item 8). */
+/**
+ * Every `startModels` in progress, to the promise it returns (§20.3 item 8), and every
+ * MCP team call still before its `startModels`, to a promise that settles when the
+ * call hands off or ends.
+ */
 const startsInFlight = new Map<StartFlight, Promise<unknown>>();
+
+const SHUTTING_DOWN = "cancelled: the server is shutting down";
+
+/** An MCP team call registered with shutdown before its first await. */
+export interface TeamCall {
+  /**
+   * Throw once shutdown has begun, keeping the registration so shutdown waits for the
+   * call's own `end`; otherwise end the registration. Call it in the same synchronous
+   * step as `startModels`, which registers its own start from there.
+   */
+  handOff(): void;
+  /** End the registration. Idempotent; a refused call, or one that never hands off, ends here. */
+  end(): void;
+}
+
+/** Register a team call that will start panes: shutdown refuses its start and awaits it. */
+export function beginTeamCall(): TeamCall {
+  const flight: StartFlight = { aborted: false };
+  const ended = Promise.withResolvers<void>();
+  startsInFlight.set(flight, ended.promise);
+  const end = (): void => {
+    startsInFlight.delete(flight);
+    ended.resolve();
+  };
+  return {
+    handOff() {
+      if (flight.aborted) throw new Error(SHUTTING_DOWN);
+      end();
+    },
+    end,
+  };
+}
 
 /**
  * Runs this process started, keyed by run_id (CA-13). An ACTIVE run stays until it
@@ -393,6 +518,13 @@ const startsInFlight = new Map<StartFlight, Promise<unknown>>();
  * answers from `status.json` (newest run at a path only).
  */
 const teamRuns = new Map<string, LiveTeamRun>();
+/** Notified of slot changes and consulted for holders; null until a server binds them. */
+let viewServices: { feed: ViewFeed; claims: ViewClaims } | null = null;
+
+/** Bound once at startup; `team` verbs and the local transport then share the holders. */
+export function setViewServices(services: { feed: ViewFeed; claims: ViewClaims } | null): void {
+  viewServices = services;
+}
 /** resolved path → run_id of the newest run started there */
 const newestRunByPath = new Map<string, string>();
 export const SETTLED_RUN_RETENTION_MS = 30 * 60_000; // same as the MCP session manager's TERMINAL_RETENTION_MS
@@ -417,6 +549,12 @@ function markIfSettled(run: LiveTeamRun): void {
 function evictRun(run: LiveTeamRun): void {
   teamRuns.delete(run.runId);
   if (newestRunByPath.get(run.path) === run.runId) newestRunByPath.delete(run.path);
+  for (const e of run.slots.values()) {
+    e.stopTokenWatch?.();
+    const target = targetOfSlot(run.runId, e.id);
+    viewServices?.claims.forget(target);
+    viewServices?.feed.removed(target, "run_pruned");
+  }
 }
 
 /** Apply the retention policy. Called on every registry read and on every new run. */
@@ -494,7 +632,11 @@ function upstreamLogPath(path: string, id: string): string {
   return join(path, "errors", `${id}-upstream.jsonl`);
 }
 
-function neverSpawnedRow(e: SlotEntry, m: ModelStatus | undefined): SlotRow {
+function neverSpawnedRow(
+  e: SlotEntry,
+  m: ModelStatus | undefined,
+  taskType: string | null
+): SlotRow {
   return {
     slot: e.id,
     model: e.model,
@@ -518,19 +660,77 @@ function neverSpawnedRow(e: SlotEntry, m: ModelStatus | undefined): SlotRow {
     recent: null,
     agent_requested: e.agentRequested,
     agent: null,
+    task_type: taskType,
+    view: null,
   };
 }
 
 function liveSlotRow(run: LiveTeamRun, e: SlotEntry): SlotRow {
-  if (!e.session) return neverSpawnedRow(e, run.status.models[e.id]);
+  if (!e.session) return neverSpawnedRow(e, run.status.models[e.id], run.taskType);
   const snap = e.session.snapshot();
   return toSlotRow(
-    { slot: e.id, model: e.model, spawnModel: e.spawnModel, agentRequested: e.agentRequested },
+    {
+      slot: e.id,
+      model: e.model,
+      spawnModel: e.spawnModel,
+      agentRequested: e.agentRequested,
+      taskType: run.taskType,
+    },
     snap,
     refreshAccounting(e, snap),
     Date.now(),
-    upstreamRecordsFor(snap, upstreamLogPath(run.path, e.id))
+    upstreamRecordsFor(snap, upstreamLogPath(run.path, e.id)),
+    viewServices?.claims.holderForMcp(targetOfSlot(run.runId, e.id)) ?? null
   );
+}
+
+/** One slot as a local client reads it: its row with the absolute holder, and the view details. */
+export interface TeamViewSlot {
+  runId: string;
+  runPath: string;
+  runKind: "run" | "judge";
+  row: SlotRow;
+  detail: ViewDetail;
+}
+
+function teamViewSlotOf(run: LiveTeamRun, e: SlotEntry): TeamViewSlot {
+  const snap = e.session?.snapshot() ?? null;
+  return {
+    runId: run.runId,
+    runPath: run.path,
+    runKind: run.kind,
+    row: {
+      ...liveSlotRow(run, e),
+      view: viewServices?.claims.holder(targetOfSlot(run.runId, e.id)) ?? null,
+    },
+    detail: {
+      prompt_summary: run.promptSummary,
+      prompts_sent: snap?.promptsSent ?? 0,
+      pending_inputs: snap?.pendingInputs ?? 0,
+      subagents: snap?.subagents ?? [],
+      magmux: snap ? { pane_id: snap.paneId, view_socket: snap.viewSockPath ?? null } : null,
+    },
+  };
+}
+
+/** Every slot of every retained run, for a local client. */
+export function listTeamViewSlots(includeFinished: boolean): TeamViewSlot[] {
+  pruneRuns();
+  const out: TeamViewSlot[] = [];
+  for (const run of teamRuns.values())
+    for (const e of run.slots.values()) {
+      if (!includeFinished && slotTerminal(e)) continue;
+      out.push(teamViewSlotOf(run, e));
+    }
+  return out;
+}
+
+/** One retained slot, or null. */
+export function teamViewSlot(runId: string, slot: string): TeamViewSlot | null {
+  pruneRuns();
+  const run = teamRuns.get(runId);
+  const e = run?.slots.get(slot);
+  return run && e ? teamViewSlotOf(run, e) : null;
 }
 
 /** "ok" | "partial" | "all-failed" — the result card's words; CANCELLED counts as failed. */
@@ -610,6 +810,8 @@ export function teamRunRowFromDisk(path: string, status: TeamStatus): TeamRunRow
         recent: null,
         agent_requested: m?.agentRequested ?? null,
         agent: m?.agent ?? null,
+        task_type: typeof status.taskType === "string" ? status.taskType : null,
+        view: null,
       };
     });
   const settled = slots.length > 0 && slots.every((s) => isTerminalState(s.state));
@@ -726,7 +928,8 @@ export function captureTeamSlot(
   slot: string,
   sinceSeq?: number,
   spans?: boolean,
-  runId?: string
+  runId?: string,
+  caller: ClaimCaller = MCP_CALLER
 ): CaptureResult | CaptureUnchanged {
   const run = addressRun(path, runId);
   if (!run) throw unknownRun(path, runId);
@@ -736,11 +939,17 @@ export function captureTeamSlot(
       "unknown_slot",
       `run ${run.runId} has no slot ${JSON.stringify(slot)}`
     );
+  let answer: CaptureResult | CaptureUnchanged;
   if (!e.session) {
     const c = neverSpawnedCapture();
-    return sinceSeq === 0 ? { unchanged: true, seq: 0, final: true } : c;
+    answer = sinceSeq === 0 ? { unchanged: true, seq: 0, final: true } : c;
+  } else {
+    answer = e.session.capture(sinceSeq, { spans: spans === true });
   }
-  return e.session.capture(sinceSeq, { spans: spans === true });
+  if (!viewServices) return answer;
+  const target = targetOfSlot(run.runId, e.id);
+  viewServices.claims.renewFromCapture(target, caller);
+  return viewServices.claims.stamp(answer, target, caller);
 }
 
 /**
@@ -754,7 +963,8 @@ export async function resizeTeamSlot(
   slot: string,
   cols: number,
   rows: number,
-  runId?: string
+  runId?: string,
+  caller: ClaimCaller = MCP_CALLER
 ): Promise<TeamResizeResult> {
   const run = addressRun(path, runId);
   if (!run) throw unknownRun(path, runId);
@@ -765,9 +975,241 @@ export async function resizeTeamSlot(
       `run ${run.runId} has no slot ${JSON.stringify(slot)}`
     );
   const where = { run_id: run.runId, path: run.path, slot };
+  const target = targetOfSlot(run.runId, e.id);
+  const stamp = (r: TeamResizeResult): TeamResizeResult =>
+    viewServices ? viewServices.claims.stamp(r, target, caller) : r;
   if (!e.session)
-    return { ...where, cols: DEFAULT_PANE_COLS, rows: DEFAULT_PANE_ROWS, changed: false, seq: 0 };
-  return { ...where, ...(await e.session.resize(cols, rows)) };
+    return stamp({
+      ...where,
+      cols: DEFAULT_PANE_COLS,
+      rows: DEFAULT_PANE_ROWS,
+      changed: false,
+      seq: 0,
+    });
+  if (!isTerminalState(e.session.snapshot().state)) viewServices?.claims.claim(target, caller);
+  return stamp({ ...where, ...(await e.session.resize(cols, rows)) });
+}
+
+/**
+ * `team(mode="answer")`: answer the boot dialog one slot waits on (AWAITING_DIALOG) with the
+ * option labelled `option` (`PaneSession.answerDialog`), addressed like `resizeTeamSlot`.
+ * `dialogId` must be the waiting dialog's id (`dialog_changed` otherwise, with the dialog
+ * waiting now in its `SlotDialog` shape). An answer is recorded in the slot's
+ * `work/<slot>/events.jsonl` as the `{type:"dialog", action:"answered"}` line a session's
+ * `events.jsonl` gets. A slot whose pane never spawned answers `no_dialog`. Throws
+ * `ContractErrorException`: `unknown_run`, `unknown_slot`.
+ */
+export async function answerTeamSlotDialog(
+  path: string | undefined,
+  slot: string,
+  option: string,
+  runId: string | undefined,
+  dialogId: string
+): Promise<{ run_id: string; path: string; slot: string } & TeamDialogAnswer> {
+  const run = addressRun(path, runId);
+  if (!run) throw unknownRun(path, runId);
+  const e = run.slots.get(slot);
+  if (!e)
+    throw new ContractErrorException(
+      "unknown_slot",
+      `run ${run.runId} has no slot ${JSON.stringify(slot)}`
+    );
+  const where = { run_id: run.runId, path: run.path, slot };
+  if (!e.session) return { ...where, ok: false, reason: "no_dialog" };
+  const header = e.session.snapshot().dialog?.header ?? null;
+  const r = await e.session.answerDialog(option, dialogId);
+  if (r.ok) {
+    appendSlotEvent(run.path, slot, {
+      type: "dialog",
+      action: "answered",
+      header,
+      chosen: r.chosen,
+      at: new Date().toISOString(),
+    });
+    return { ...where, ...r };
+  }
+  const { dialog, ...refusal } = r;
+  return { ...where, ...refusal, ...(dialog ? { dialog: slotDialogOf(dialog) } : {}) };
+}
+
+/** One redacted line in a slot's `work/<slot>/events.jsonl`. A record is never load-bearing. */
+function appendSlotEvent(path: string, slot: string, record: Record<string, unknown>): void {
+  try {
+    const dir = join(path, "work", slot);
+    mkdirSync(dir, { recursive: true });
+    appendFileSync(join(dir, "events.jsonl"), `${redactSecrets(JSON.stringify(record))}\n`);
+  } catch {
+    /* the answer stands without its record */
+  }
+}
+
+/** `DialogAnswer` with a changed dialog in its contract shape (`SlotDialog`). */
+export type TeamDialogAnswer =
+  | Extract<DialogAnswer, { ok: true }>
+  | (Omit<Extract<DialogAnswer, { ok: false }>, "dialog"> & { dialog?: SlotDialog });
+
+/**
+ * Contract G: scroll one slot's transcript view (`PaneSession.scroll`), addressed like
+ * `resizeTeamSlot`. A slot whose pane never spawned answers `scroll_unavailable` (still
+ * starting, or finished). Throws `ContractErrorException`: `unknown_run`, `unknown_slot`,
+ * `scroll_unavailable`.
+ */
+export async function scrollTeamSlot(
+  path: string | undefined,
+  slot: string,
+  req: ScrollRequest,
+  runId?: string
+): Promise<TeamScrollResult> {
+  const run = addressRun(path, runId);
+  if (!run) throw unknownRun(path, runId);
+  const e = run.slots.get(slot);
+  if (!e)
+    throw new ContractErrorException(
+      "unknown_slot",
+      `run ${run.runId} has no slot ${JSON.stringify(slot)}`
+    );
+  if (!e.session) {
+    const state = run.status.models[e.id]?.state;
+    throw new ContractErrorException(
+      "scroll_unavailable",
+      state === undefined || isTerminalState(state)
+        ? "the slot has finished"
+        : "the slot is still starting"
+    );
+  }
+  const r = await e.session.scroll(req);
+  return { run_id: run.runId, path: run.path, slot, seq: r.seq };
+}
+
+/**
+ * Contract H: one slot's conversation as plain text lines (`team(mode="transcript")`),
+ * from its Claude Code transcript, after the cursor `since`. A READER: the retained run
+ * (`run_id`, else the newest at `path`), else `<path>/status.json` — read with
+ * `getStatus` so an absent file (`unknown_run`) is told apart from an absent slot
+ * (`unknown_slot`), and used only when `runId` is absent or equals the file's run id
+ * (`status.runId ?? basename(path)`). Read only. `final` needs the writer provably gone
+ * before the read: a live slot terminal AND its reap verified (or never spawned); a `status.json`
+ * slot terminal with `completedAt` (else the file's mtime) at least the grace old AND no
+ * write to its transcript within the grace.
+ * Throws `ContractErrorException`: `unknown_run`, `unknown_slot`, `invalid_args`.
+ */
+export function transcriptTeamSlot(
+  path: string | undefined,
+  slot: string,
+  since?: TranscriptCursor,
+  runId?: string,
+  opts: TeamSlotSourceOptions = {}
+): TeamTranscriptResult {
+  const { src, address } = teamSlotTranscriptSource(path, slot, runId, opts);
+  return transcriptAnswer(src, since, address);
+}
+
+/**
+ * What a replay of one slot needs, from the transcript verb's own lookup, so `unknown_run` and
+ * `unknown_slot` stay its own. The working directory: the retained run's, else the transcript's
+ * first records. Throws `ContractErrorException`: `unknown_run`, `unknown_slot`.
+ */
+export function replayTargetOfTeamSlot(
+  path: string | undefined,
+  slot: string,
+  runId?: string,
+  opts: TeamSlotSourceOptions = {}
+): ReplayTarget {
+  const { src, cwd, address } = teamSlotTranscriptSource(path, slot, runId, opts);
+  const head =
+    !cwd && src.transcriptPath && isUuid(src.sessionUuid)
+      ? transcriptHeadCwd(src.transcriptPath, src.sessionUuid, src.projectsRoot)
+      : null;
+  const run = addressRun(path, runId);
+  return {
+    claudeSessionId: src.sessionUuid,
+    transcriptPath: src.transcriptPath,
+    writerGone: src.writerGone,
+    cwd: cwd ?? head,
+    projectsRoot: src.projectsRoot,
+    of: address,
+    model: run?.slots.get(slot)?.model ?? null,
+  };
+}
+
+interface TeamSlotSourceOptions {
+  graceMs?: number;
+  /** the env the run's children inherited (as `startModels`' `parentEnv`); default `process.env` */
+  parentEnv?: Record<string, string | undefined>;
+}
+
+/** One slot's transcript source and answer address; the lookup `transcriptTeamSlot` documents. */
+function teamSlotTranscriptSource(
+  path: string | undefined,
+  slot: string,
+  runId: string | undefined,
+  opts: TeamSlotSourceOptions
+): {
+  src: TranscriptSource;
+  address: { run_id: string; path: string; slot: string };
+  cwd: string | null;
+} {
+  const graceMs = opts.graceMs ?? TRANSCRIPT_GRACE_MS;
+  const run = addressRun(path, runId);
+  if (run) {
+    const e = run.slots.get(slot);
+    if (!e)
+      throw new ContractErrorException(
+        "unknown_slot",
+        `run ${run.runId} has no slot ${JSON.stringify(slot)}`
+      );
+    const m = run.status.models[e.id];
+    const writerGone = e.session
+      ? isTerminalState(e.session.snapshot().state) && e.reapVerified === true
+      : m?.state === undefined || isTerminalState(m.state);
+    const src: TranscriptSource = {
+      transcriptPath: m?.transcriptPath || null,
+      sessionUuid: m?.sessionUuid || null,
+      writerGone,
+      projectsRoot: run.projectsRoot,
+    };
+    return { src, address: { run_id: run.runId, path: run.path, slot }, cwd: run.cwd };
+  }
+  if (path === undefined) throw unknownRun(path, runId);
+  const resolved = resolve(path);
+  let status: TeamStatus;
+  try {
+    status = getStatus(resolved);
+  } catch {
+    throw unknownRun(path, runId);
+  }
+  if (!status || typeof status !== "object" || !status.models || typeof status.models !== "object")
+    throw unknownRun(path, runId);
+  const fileRunId =
+    typeof status.runId === "string" && status.runId ? status.runId : basename(resolved);
+  if (runId !== undefined && runId !== fileRunId) throw unknownRun(path, runId);
+  const m = Object.hasOwn(status.models, slot) ? status.models[slot] : undefined;
+  if (!m || typeof m !== "object")
+    throw new ContractErrorException(
+      "unknown_slot",
+      `run ${fileRunId} has no slot ${JSON.stringify(slot)}`
+    );
+  const now = Date.now();
+  const endedMs = typeof m.completedAt === "string" ? Date.parse(m.completedAt) : Number.NaN;
+  const mtime = statusMtimeMs(resolved);
+  const age = Number.isFinite(endedMs) ? now - endedMs : mtime === null ? null : now - mtime;
+  const terminal =
+    typeof m.state === "string" &&
+    (SLOT_STATES as readonly string[]).includes(m.state) &&
+    isTerminalState(m.state);
+  const transcriptPath =
+    typeof m.transcriptPath === "string" && m.transcriptPath ? m.transcriptPath : null;
+  const src: TranscriptSource = {
+    transcriptPath,
+    sessionUuid: typeof m.sessionUuid === "string" && m.sessionUuid ? m.sessionUuid : null,
+    // and no write to the transcript within the grace: a write means its writer still lives
+    writerGone:
+      terminal && age !== null && age >= graceMs && transcriptQuiet(transcriptPath, now, graceMs),
+    // a live run derives `projectsDir(parentEnv, cwd)` at spawn; a status file records no cwd,
+    // so this reads the server's, which is the run's unless the caller set one
+    projectsRoot: projectsDir(opts.parentEnv ?? process.env),
+  };
+  return { src, address: { run_id: fileRunId, path: resolved, slot }, cwd: null };
 }
 
 /**
@@ -815,7 +1257,9 @@ function cancelEverySlot(): void {
  * A run still in its spawn loop is not in `teamRuns` yet: it is told to stop spawning,
  * unwinds through its own `catch` (its handler writes `start-failed`), and is awaited. A
  * run whose loop finished meanwhile registers, so the cancel pass repeats until no start
- * is in flight. Then every run's `settled` — the end of `done`, after `onSettled` — is
+ * is in flight. An MCP team call still before its `startModels` (`beginTeamCall`) is
+ * told the same way: its `handOff` throws, it starts no pane, and it is awaited until its
+ * `end`, after its result is built. Then every run's `settled` — the end of `done`, after `onSettled` — is
  * awaited, so no record is left without its end on a clean shutdown.
  */
 export async function shutdownAllTeamRuns(): Promise<void> {
@@ -831,6 +1275,7 @@ export async function shutdownAllTeamRuns(): Promise<void> {
 
 /** @internal tests: forget every retained run. */
 export function resetTeamRegistryForTests(): void {
+  viewServices = null;
   teamRuns.clear();
   newestRunByPath.clear();
 }
@@ -888,6 +1333,11 @@ export function snippetHeadAndTail(text: string): string {
  */
 export const DEFAULT_MIN_OUTPUT_BYTES = 0;
 
+/** Added to a COMPLETED slot's detail and anomalies when its answer came from a written file. */
+function fileAnswerNote(path: string): string {
+  return `answer was written to ${path}, not to the reply`;
+}
+
 /** Added to `detail` (or the COMPLETED slot's anomalies) when the turn ended on max_tokens. */
 export const TRUNCATION_NOTE =
   "the turn ended on stop_reason max_tokens, so the answer may be truncated";
@@ -896,14 +1346,31 @@ export const TRUNCATION_NOTE =
  * Decide whether a settled turn produced a usable answer. Returns null when it did.
  *
  * Precedence: `api_error` (FAILED) → `prompt_not_read` (FAILED) → `refused` (EMPTY) →
- * whitespace-only `empty_output` → `min_output_bytes` → `shape_mismatch` LAST (all
- * EMPTY). The structural failures come first because they give better detail, and a
+ * whitespace-only `empty_output` → `min_output_bytes` (EMPTY) → `shape_mismatch` LAST
+ * (SHAPE_MISMATCH). The structural failures come first because they give better detail, and a
  * turn that hit one of them would fail the shape contract too — reporting "no ```vote
  * block" for what is really an API error would send the caller after the wrong problem.
  */
 export function classifyRunOutput(input: {
   /** The full answer: text blocks joined with "\n\n", as written to response-<id>.md. */
   answer: string;
+  /**
+   * The last content block of the turn's last assistant API response
+   * (SettledTurn.lastResponseEnd). When it is known it ALONE decides an in-band error: the turn
+   * ended in that error iff the block is text that is exactly one marker and the proxy recorded
+   * that error (`proxyInBandError`), whatever progress text the turn wrote before it and
+   * whatever the read coverage says. Absent or null: the joined-answer rules decide.
+   */
+  lastResponseEnd?: SettledTurn["lastResponseEnd"] | null;
+  /**
+   * The proxy's record of the last in-band error it wrote (the token file's
+   * `in_band_api_error`). A last-response marker is an `api_error` only when this record has
+   * the marker's code and is no older than `turnStartedAt`: a model can write the marker's
+   * text, only the proxy knows it wrote one. Unused without `lastResponseEnd`.
+   */
+  proxyInBandError?: InBandApiErrorRecord | null;
+  /** The turn's start (SettledTurn.acceptedAt), ISO; a proxy record before it is another turn's. */
+  turnStartedAt?: string | null;
   /**
    * A hook-extended turn chain's answers, one per turn (§7.4): `requirePattern` passes
    * when it matches the joined `answer` OR any single element. Absent = the answer only.
@@ -916,21 +1383,62 @@ export function classifyRunOutput(input: {
   minOutputBytes?: number;
   /** Caller's shape contract (regex source). See TeamRunOptions.requirePattern. */
   requirePattern?: string;
-}): { state: "FAILED" | "EMPTY"; reason: FailureReason; detail: string } | null {
+}): Verdict | null {
   const v = classifyAnswer(input);
   if (v && input.stopReason === "max_tokens") v.detail = `${v.detail} (${TRUNCATION_NOTE})`;
   return v;
 }
 
-type Verdict = { state: "FAILED" | "EMPTY"; reason: FailureReason; detail: string };
+type Verdict = {
+  state: "FAILED" | "EMPTY" | "SHAPE_MISMATCH";
+  reason: FailureReason;
+  detail: string;
+};
+
+/** The in-band error code a vendor's content-policy refusal arrives with. */
+const CONTENT_POLICY_CODE = "cyber_policy";
+
+/**
+ * claudish's in-band error marker as the turn's ending. When the last API response is known,
+ * its last content block alone decides: a text block whose trimmed text is exactly one marker,
+ * AND the proxy's record of an in-band error with that code during this turn. The proxy writes
+ * every marker as its own text block (`endWithText`) after prose that already streamed, so
+ * earlier blocks of that response never matter, and a marker followed by any other block (a
+ * tool_use) did not end the turn. The marker's message is upstream text that may hold `]` and
+ * newlines, so the text cannot tell the writer from a model quoting it; without the record the
+ * block is the model's text. Without last-response data, the whole answer decides. A marker
+ * inside a longer text block is the model's text. (A turn whose task file was not read in full
+ * has no answer at all, `answerOf`, so its preamble never comes here.)
+ */
+function inBandErrorOf(
+  input: Parameters<typeof classifyRunOutput>[0]
+): ReturnType<typeof parseInBandApiError> {
+  const end = input.lastResponseEnd;
+  if (end) {
+    if (end.blockType !== "text" || end.text === null) return null;
+    const marker = parseInBandApiError(end.text);
+    const proven =
+      marker !== null &&
+      proxyProvesInBandError(marker.code, input.proxyInBandError, input.turnStartedAt);
+    return proven ? marker : null;
+  }
+  return parseInBandApiError(input.answer);
+}
 
 /** The turn's own failure signals: an API error, an unread task file, a refusal. */
 function classifyTurnSignals(input: Parameters<typeof classifyRunOutput>[0]): Verdict | null {
   const { stopReason, promptRead } = input;
   // An error claudish wrote into the stream as text carries no Claude Code flag.
-  const inBand = input.apiError
-    ? null
-    : parseInBandApiError(input.answer, { trailing: promptRead?.complete === false });
+  const inBand = input.apiError ? null : inBandErrorOf(input);
+  if (inBand?.code === CONTENT_POLICY_CODE) {
+    return {
+      state: "FAILED",
+      reason: "api_error",
+      detail:
+        "The provider refused the request under the vendor's content policy: " +
+        `${inBand.text.slice(0, 300)}. The refusal comes from the vendor, not from the answer's shape.`,
+    };
+  }
   const apiError = input.apiError ?? (inBand ? { status: null, text: inBand.text } : null);
   if (apiError) {
     const status = apiError.status === null ? "" : ` (status ${apiError.status})`;
@@ -984,14 +1492,76 @@ function classifyShape(
   if (re.test(answer)) return null;
   for (const turn of chainAnswers ?? []) if (re.test(turn)) return null;
   return {
-    state: "EMPTY",
+    state: "SHAPE_MISMATCH",
     reason: "shape_mismatch",
-    detail:
-      `The answer (${Buffer.byteLength(answer, "utf8")} B of assistant text after the task was ` +
-      `read) does not match the required pattern /${requirePattern}/. Every assistant message ` +
-      "of the turn was read from the transcript, so nothing was lost: the model did not " +
-      "produce the shape. Re-prompt it, or relax the contract.",
+    detail: shapeDetail(answer, requirePattern, null),
   };
+}
+
+/**
+ * The `shape_mismatch` detail. `files` is what the turn wrote with Write and what became of
+ * each (MTL-229); null where written files are not consulted (a direct classifyRunOutput).
+ */
+function shapeDetail(answer: string, requirePattern: string, files: string[] | null): string {
+  const reply = `reply (${Buffer.byteLength(answer, "utf8")} B of assistant text after the task was read) does not match`;
+  const advice = "Re-prompt it, or relax the contract.";
+  if (!files) return `The ${reply} the required pattern /${requirePattern}/. ${advice}`;
+  const wrote = files.length ? `the turn wrote ${files.join(", ")}` : "the turn wrote no file";
+  return `No reply text or written file matched /${requirePattern}/: the ${reply}, and ${wrote}. ${advice}`;
+}
+
+/**
+ * A reply's failure detail with what became of the files the turn wrote (MTL-229). A
+ * shape_mismatch is restated with them, keeping classifyRunOutput's truncation note.
+ */
+function answerFailureDetail(
+  v: Verdict,
+  answer: string,
+  requirePattern: string | undefined,
+  outcomes: string[]
+): string {
+  if (v.reason === "shape_mismatch" && requirePattern) {
+    const note = v.detail.endsWith(`(${TRUNCATION_NOTE})`) ? ` (${TRUNCATION_NOTE})` : "";
+    return `${shapeDetail(answer, requirePattern, outcomes)}${note}`;
+  }
+  if (outcomes.length) return `${v.detail} The turn wrote ${outcomes.join(", ")}.`;
+  return v.detail;
+}
+
+/** A written file larger than this is not read as an answer (MTL-229). */
+const MAX_FILE_ANSWER_BYTES = 1024 * 1024;
+
+/**
+ * A file the slot wrote, read from DISK at verdict time (the truth after any later Edit), or
+ * the reason it is skipped. Contained in `root` by realpath, as validateSessionPath does: its
+ * content goes into response-<id>.md and to the judges, so a Write through a symlink or to a
+ * path outside the run's tree must not pull arbitrary disk content into the run's output.
+ */
+function readWrittenFile(path: string, root: string): { text: string } | { skip: string } {
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(root);
+  } catch {
+    realRoot = resolve(root);
+  }
+  let real: string;
+  try {
+    real = realpathSync(resolve(root, path));
+  } catch {
+    return { skip: "missing" };
+  }
+  if (real !== realRoot && !real.startsWith(realRoot + sep))
+    return { skip: "outside the working directory" };
+  try {
+    const st = statSync(real);
+    if (!st.isFile()) return { skip: "not a regular file" };
+    if (st.size > MAX_FILE_ANSWER_BYTES) return { skip: "larger than 1 MiB" };
+    const buf = readFileSync(real);
+    if (buf.includes(0)) return { skip: "binary" };
+    return { text: buf.toString("utf8") };
+  } catch {
+    return { skip: "missing" };
+  }
 }
 
 function classifyAnswer(input: Parameters<typeof classifyRunOutput>[0]): Verdict | null {
@@ -1052,18 +1622,32 @@ function persistErrorLog(
 
 // ─── Path Validation ──────────────────────────────────────────────────────────
 
+/** Why a path was refused: it resolves outside every allowed root, or it is a dangling symlink. */
+type Containment = { real: string } | { refused: "outside" | "dangling" };
+
 /**
- * Validate that sessionPath is within cwd (prevents path traversal in MCP tools).
+ * The realpath of `path` when it lies within one of `roots` (realpaths), else why not.
  *
  * Both sides are compared as realpaths, so symlinks are resolved: another
- * spelling of cwd (macOS `/var` vs `/private/var`) is accepted, and a symlink
- * inside cwd that points outside it — or dangles — is refused. The path may not
+ * spelling of a root (macOS `/var` vs `/private/var`) is accepted, and a symlink
+ * inside a root that points outside it — or dangles — is refused. The path may not
  * exist yet; its nearest existing ancestor is resolved and the rest re-appended.
- * Returns the resolved absolute path in the caller's spelling.
  */
-export function validateSessionPath(sessionPath: string): string {
-  const resolved = resolve(sessionPath);
-  const outside = () => new Error(`Session path must be within current directory: ${sessionPath}`);
+function containedRealPath(path: string, roots: string[]): Containment {
+  const r = realPathOf(path);
+  if ("refused" in r) return r;
+  const { real } = r;
+  return roots.some((root) => real === root || real.startsWith(root + sep))
+    ? { real }
+    : { refused: "outside" };
+}
+
+/**
+ * The realpath of `path`, which may not exist yet: its nearest existing ancestor is resolved
+ * and the rest re-appended. A dangling symlink on the way is refused.
+ */
+function realPathOf(path: string): { real: string } | { refused: "dangling" } {
+  const resolved = resolve(path);
 
   // Walk up to the nearest ancestor that exists (lstat: a dangling link counts as existing).
   let existing = resolved;
@@ -1084,14 +1668,104 @@ export function validateSessionPath(sessionPath: string): string {
   try {
     real = join(realpathSync(existing), ...tail);
   } catch {
-    throw outside(); // a dangling symlink leads nowhere we can vouch for
+    return { refused: "dangling" }; // a dangling symlink leads nowhere we can vouch for
   }
+  return { real };
+}
 
-  const cwd = realpathSync(process.cwd());
-  if (real !== cwd && !real.startsWith(cwd + sep)) {
-    throw outside();
+/** The realpath of `path` when it lies within cwd (prevents path traversal in MCP tools). */
+function realPathWithinCwd(path: string): Containment {
+  return containedRealPath(path, [realpathSync(process.cwd())]);
+}
+
+/** The refusal message for a path outside its allowed root, naming the dangling case. */
+function containmentError(label: string, path: string, refused: "outside" | "dangling"): Error {
+  const why = refused === "dangling" ? DANGLING_NOTE : "";
+  return new Error(`${label} must be within current directory: ${path}${why}`);
+}
+
+/**
+ * Validate that sessionPath is within cwd, on the terms of realPathWithinCwd.
+ * Returns the resolved absolute path in the caller's spelling.
+ */
+export function validateSessionPath(sessionPath: string): string {
+  const c = realPathWithinCwd(sessionPath);
+  if ("refused" in c) throw containmentError("Session path", sessionPath, c.refused);
+  return resolve(sessionPath);
+}
+
+const DANGLING_NOTE = " (a dangling symlink: its target does not exist)";
+
+/**
+ * The session folder as an allowed root for the files claudish reads and writes in it, or
+ * null when it is none. A folder inside the working directory adds nothing the working
+ * directory does not already allow, so it is a root only for the refusal message. A folder
+ * outside it (a programmatic caller's own directory) is a root only when the caller named
+ * the folder itself: one that is a symlink is not, or a link such as a `judging` sub-session
+ * pointing elsewhere would make its target a root.
+ */
+function sessionRootOf(sessionPath: string, cwd: string): string | null {
+  const inCwd = containedRealPath(sessionPath, [cwd]);
+  if ("real" in inCwd) return inCwd.real === cwd ? null : inCwd.real;
+  if (inCwd.refused === "dangling") return null;
+  try {
+    if (lstatSync(resolve(sessionPath)).isSymbolicLink()) return null;
+  } catch {
+    // not created yet: nothing redirects it
   }
-  return resolved;
+  const r = realPathOf(sessionPath);
+  return "real" in r ? r.real : null;
+}
+
+/** A refusal naming every allowed root: the working directory, and the session folder when it is one. */
+function rootedContainmentError(
+  label: string,
+  path: string,
+  refused: "outside" | "dangling",
+  cwd: string,
+  sessionRoot: string | null
+): Error {
+  if (!sessionRoot) return containmentError(label, path, refused);
+  const why = refused === "dangling" ? DANGLING_NOTE : "";
+  return new Error(
+    `${label} must be within the current directory (${cwd}) or the session folder (${sessionRoot}): ${path}${why}`
+  );
+}
+
+/**
+ * Where a file named `name` in a session folder really is, contained to the working directory
+ * or the session folder (sessionRootOf). The folder was checked, but a file inside it can be a
+ * symlink to any file on the machine, which would then be read into a prompt (or, written to,
+ * be overwritten). The path may not exist yet.
+ */
+function sessionFileContainment(
+  sessionPath: string,
+  name: string
+): { file: string; cwd: string; sessionRoot: string | null; c: Containment } {
+  const file = join(sessionPath, name);
+  const cwd = realpathSync(process.cwd());
+  const sessionRoot = sessionRootOf(sessionPath, cwd);
+  const c = containedRealPath(file, sessionRoot ? [cwd, sessionRoot] : [cwd]);
+  return { file, cwd, sessionRoot, c };
+}
+
+/** The contained realpath of a session folder's file `name`, or a refusal naming the allowed roots. */
+function sessionFileRealPath(sessionPath: string, name: string): string {
+  const { file, cwd, sessionRoot, c } = sessionFileContainment(sessionPath, name);
+  if ("refused" in c)
+    throw rootedContainmentError(`Session ${name}`, file, c.refused, cwd, sessionRoot);
+  return c.real;
+}
+
+/** The contained realpath of a session folder's `input.md`, every slot's prompt. */
+function sessionInputRealPath(sessionPath: string): string {
+  return sessionFileRealPath(sessionPath, "input.md");
+}
+
+/** A session folder's `input.md` read through its contained realpath; undefined when absent. */
+export function readSessionInput(sessionPath: string): string | undefined {
+  const real = sessionInputRealPath(sessionPath);
+  return existsSync(real) ? readFileSync(real, "utf-8") : undefined;
 }
 
 /**
@@ -1109,14 +1783,13 @@ export function validateSessionPath(sessionPath: string): string {
  */
 export function readTeamInputFile(inputPath: string): string {
   const resolved = resolve(inputPath);
-  const cwd = process.cwd();
-  if (!resolved.startsWith(`${cwd}/`) && resolved !== cwd) {
-    throw new Error(`Input file must be within current directory: ${inputPath}`);
-  }
-  if (!existsSync(resolved)) {
+  const c = realPathWithinCwd(inputPath);
+  if ("refused" in c) throw containmentError("Input file", inputPath, c.refused);
+  if (!existsSync(c.real)) {
     throw new Error(`Input file not found: ${resolved}`);
   }
-  const text = readFileSync(resolved, "utf-8");
+  // The realpath, so the file read is the one the containment check vouched for.
+  const text = readFileSync(c.real, "utf-8");
   // A silently-empty prompt would spawn N children to answer nothing, and every
   // one of them would bill for the attempt.
   if (text.trim().length === 0) {
@@ -1167,14 +1840,17 @@ export function setupSession(sessionPath: string, models: string[], input?: stri
     );
   }
 
+  // Contained before anything is created: a refused input.md leaves nothing behind.
+  const inputReal = sessionInputRealPath(sessionPath);
+
   // Create directories
   mkdirSync(join(sessionPath, "work"), { recursive: true });
   mkdirSync(join(sessionPath, "errors"), { recursive: true });
 
   // Write input.md if provided, otherwise require it to already exist
   if (input !== undefined) {
-    writeFileSync(join(sessionPath, "input.md"), input, "utf-8");
-  } else if (!existsSync(join(sessionPath, "input.md"))) {
+    writeFileSync(inputReal, input, "utf-8");
+  } else if (!existsSync(inputReal)) {
     throw new Error(`No input.md found at ${sessionPath} and no input provided`);
   }
 
@@ -1319,7 +1995,7 @@ export function startModels(sessionPath: string, opts: TeamRunOptions = {}): Pro
 /** The stagger before slot `i` (X-L8), then the shutdown check: no pane starts after it. */
 async function beforeSpawn(i: number, flight: StartFlight): Promise<void> {
   if (i > 0) await new Promise((r) => setTimeout(r, BOOT_STAGGER_MS));
-  if (flight.aborted) throw new Error("cancelled: the server is shutting down");
+  if (flight.aborted) throw new Error(SHUTTING_DOWN);
 }
 
 async function startModelsIn(
@@ -1336,7 +2012,8 @@ async function startModelsIn(
   const path = resolve(sessionPath);
   const manifest: TeamManifest = JSON.parse(readFileSync(join(path, "manifest.json"), "utf-8"));
   const statusPath = join(path, "status.json");
-  const inputContent = readFileSync(join(path, "input.md"), "utf-8");
+  const inputContent = readSessionInput(path);
+  if (inputContent === undefined) throw new Error(`No input.md found at ${path}`);
   const readAvailable = !flagsRemoveRead(claudeFlags);
   const refusal = deliveryRefusal(inputContent, readAvailable);
   if (refusal) throw new Error(`invalid_args: ${refusal}`);
@@ -1366,6 +2043,8 @@ async function startModelsIn(
   const runId = mintRunId(path, startMs);
   statusCache.runId = runId;
   statusCache.kind = kind;
+  if (opts.taskType) statusCache.taskType = opts.taskType;
+  else delete statusCache.taskType;
 
   /**
    * Set while the spawn loop is being unwound (§6.1 step 7): the cancels it issues are
@@ -1395,6 +2074,7 @@ async function startModelsIn(
 
   const minOutputBytes = opts.minOutputBytes ?? DEFAULT_MIN_OUTPUT_BYTES;
   const requirePattern = opts.requirePattern;
+  const cwd = opts.cwd ?? process.cwd();
 
   // Each child writes its token/cost stats here (one file per model).
   mkdirSync(statsDir(path), { recursive: true });
@@ -1408,9 +2088,16 @@ async function startModelsIn(
     return effort ? [...claudeFlags, "--effort-override", effort] : claudeFlags;
   };
   const commandOf = (e: SlotEntry) =>
-    ["claudish", "-i", "--model", e.spawnModel ?? e.model, "-y", "--quiet", ...flagsOf(e)].join(
-      " "
-    );
+    [
+      "claudish",
+      "-i",
+      "--model",
+      e.spawnModel ?? e.model,
+      ...(e.spawnPinned ? ["--model-pinned"] : []),
+      "-y",
+      "--quiet",
+      ...flagsOf(e),
+    ].join(" ");
 
   /** `response-<id>.md` in one write, byte-exact; remembered so it is written once. */
   /**
@@ -1447,15 +2134,57 @@ async function startModelsIn(
     return e.session?.turnAnswer(index) ?? "";
   }
 
+  /**
+   * MTL-229: a reply that failed an ANSWER check may have put the deliverable in a file it
+   * wrote. The first file whose on-disk content passes the caller's contract, in write order,
+   * and what became of every file tried before it. Only when the caller set `requirePattern`:
+   * size alone does not prove a file is the deliverable (a min_output_bytes-only slot that
+   * wrote a source module must not become a vote), so without a pattern the files are listed
+   * unread; with one, `minOutputBytes` still applies to the file as an extra floor. Never over
+   * api_error / prompt_not_read / refused, which the classifier returns before these reasons.
+   */
+  function fileAnswerOf(
+    turn: SettledTurn,
+    reason: FailureReason
+  ): { file: { path: string; text: string } | null; outcomes: string[] } {
+    if (reason !== "shape_mismatch" && reason !== "empty_output")
+      return { file: null, outcomes: [] };
+    if (!requirePattern) return { file: null, outcomes: turn.writtenFiles ?? [] };
+    const outcomes: string[] = [];
+    for (const written of turn.writtenFiles ?? []) {
+      // A relative Write is reported resolved, so answerSource names the file without the cwd.
+      const path = resolve(cwd, written);
+      const r = readWrittenFile(path, cwd);
+      if ("skip" in r) {
+        outcomes.push(`${path} (skipped: ${r.skip})`);
+        continue;
+      }
+      const fv = classifyRunOutput({
+        answer: r.text,
+        apiError: null,
+        stopReason: turn.stopReason,
+        promptRead: turn.chainDelivery,
+        minOutputBytes,
+        requirePattern,
+      });
+      if (!fv) return { file: { path, text: r.text }, outcomes };
+      outcomes.push(`${path} (no match)`);
+    }
+    return { file: null, outcomes };
+  }
+
   /** Team policy for a settled turn (D8): the verdict, after the response file exists. */
   function teamDecide(e: SlotEntry, turn: SettledTurn): FinalVerdict {
     e.stopReason = turn.stopReason;
     // A hook-extended chain is the slot's answer: every turn joined, classified with the
     // chain head's prompt-read result. Without hooks both are the turn's own (§7.4).
     const answer = chainAnswerOf(turn);
-    writeResponse(e, answer);
     const v = classifyRunOutput({
       answer,
+      lastResponseEnd: turn.lastResponseEnd,
+      // the proxy's proof of an in-band error, read fresh: the classifier itself reads no file
+      proxyInBandError: readTokenStatsAt(e.tokenFile)?.in_band_api_error ?? null,
+      turnStartedAt: turn.acceptedAt ?? null,
       chainAnswers: [...turn.chainAnswers, turn.answer],
       apiError: turn.apiError,
       stopReason: turn.stopReason,
@@ -1467,13 +2196,26 @@ async function startModelsIn(
     const shells = (e.session?.snapshot().anomalies ?? []).filter((a) =>
       a.startsWith("background_shell_open")
     );
+    const truncated = turn.stopReason === "max_tokens" ? [TRUNCATION_NOTE] : [];
     if (!v) {
-      const notes = [...shells, ...(turn.stopReason === "max_tokens" ? [TRUNCATION_NOTE] : [])];
+      e.answerSource = "reply";
+      writeResponse(e, answer);
+      const notes = [...shells, ...truncated];
       return notes.length
         ? { state: "COMPLETED", detail: notes.join(" · ") }
         : { state: "COMPLETED" };
     }
-    return { state: v.state, reason: v.reason, detail: [v.detail, ...shells].join(" · ") };
+    const { file, outcomes } = fileAnswerOf(turn, v.reason);
+    if (file) {
+      e.answerSource = `file:${file.path}`;
+      writeResponse(e, file.text);
+      const notes = [fileAnswerNote(file.path), ...shells, ...truncated];
+      return { state: "COMPLETED", detail: notes.join(" · ") };
+    }
+    e.answerSource = "reply";
+    writeResponse(e, answer);
+    const detail = answerFailureDetail(v, answer, requirePattern, outcomes);
+    return { state: v.state, reason: v.reason, detail: [detail, ...shells].join(" · ") };
   }
 
   /** D19: team has no answering verb, so a slot blocked on a question can never finish. */
@@ -1514,6 +2256,9 @@ async function startModelsIn(
     const answer = e.answer ?? writeResponse(e, unsettledAnswer(e, index));
     const anomalies = [
       ...notableAnomalies(snap),
+      ...(snap.state === "COMPLETED" && e.answerSource?.startsWith("file:")
+        ? [fileAnswerNote(e.answerSource.slice("file:".length))]
+        : []),
       ...(snap.state === "COMPLETED" && e.stopReason === "max_tokens" ? [TRUNCATION_NOTE] : []),
     ];
     const base: Partial<ModelStatus> = {
@@ -1522,6 +2267,7 @@ async function startModelsIn(
       outputSize: Buffer.byteLength(answer, "utf8"),
       stopReason: e.stopReason,
       anomalies,
+      ...(e.answerSource ? { answerSource: e.answerSource } : {}),
     };
     if (snap.state === "COMPLETED") return { ...base, error: undefined };
     return { ...base, error: slotError(e, snap, answer) };
@@ -1568,6 +2314,20 @@ async function startModelsIn(
     updateModelStatus(e.id, update);
     notifyStatus(e.id);
     if (run) markIfSettled(run);
+    if (isTerminalState(snap.state)) {
+      e.stopTokenWatch?.();
+      e.stopTokenWatch = null;
+    }
+    viewServices?.feed.changed(targetOfSlot(runId, e.id), true);
+  }
+
+  /** `onChange`: only a change the stage-one gate accepts reaches the feed. */
+  function onSlotChange(e: SlotEntry, snap: PaneSnapshot): void {
+    if (aborting || !viewServices) return;
+    const key = paneChangeKey(snap);
+    if (key === e.lastChangeKey) return;
+    e.lastChangeKey = key;
+    viewServices.feed.changed(targetOfSlot(runId, e.id));
   }
 
   /** A slot whose pane never spawned: FAILED `pane_lost` with the message; siblings continue. */
@@ -1591,10 +2351,10 @@ async function startModelsIn(
       },
     });
     notifyStatus(e.id);
+    viewServices?.feed.changed(targetOfSlot(runId, e.id), true);
   }
 
-  const cwd = process.cwd();
-  const projects = projectsDir(parentEnv);
+  const projects = projectsDir(parentEnv, cwd);
 
   /** The slot's hook binding: a test's, or the real one when the engine has session hooks. */
   function bindingFor(e: SlotEntry, uuid: string): SessionHookBinding | null {
@@ -1620,11 +2380,15 @@ async function startModelsIn(
     const binding = bindingFor(e, uuid);
     e.binding = binding;
     try {
+      // The slot's `--add-dir` turn directory is a fresh folder under the pane root: one trust
+      // record for the root, once per process, keeps Claude Code from asking about it.
+      await ensurePaneRootTrust({ env: parentEnv, childFlags: flagsOf(e) });
       session = await startPaneSession({
         kind: "t",
         label: e.id,
         callerFlags: flagsOf(e),
         spawnModel: e.spawnModel ?? e.model,
+        spawnPinned: e.spawnPinned === true,
         cwd,
         sessionUuid: uuid,
         transcriptPath,
@@ -1642,13 +2406,19 @@ async function startModelsIn(
             id: `${runId}:${e.id}`,
             role: kind === "judge" ? "judge" : "slot",
           }),
+          // The delegating conversation, for the usage ledger's `parent` (sessions[].parent).
+          ...(opts.parentClaudeSessionId
+            ? { [ENV.CLAUDISH_PARENT_SESSION]: opts.parentClaudeSessionId }
+            : {}),
         },
         shape: "one-shot",
         initialPrompt: inputContent,
         readAvailable,
+        dialogAnswerable: opts.dialogAnswerable === true,
         decide: (turn) => teamDecide(e, turn),
         onBlocked: (b) => teamOnBlocked(e, b),
         onTransition: (t) => onSlotTransition(e, t.snap),
+        onChange: (snap) => onSlotChange(e, snap),
         parentEnv,
         ...(opts.bootTimeoutMs !== undefined ? { bootTimeoutMs: opts.bootTimeoutMs } : {}),
         ...(opts.paneTimings ? { timings: opts.paneTimings } : {}),
@@ -1660,7 +2430,15 @@ async function startModelsIn(
       return;
     }
     e.session = session;
+    if (viewServices) {
+      const target = targetOfSlot(runId, e.id);
+      e.stopTokenWatch = watchTokenFile(e.tokenFile, () => viewServices?.feed.changed(target));
+    }
     // At reap: an owner without a binding checks the inbox once, then the file goes.
+    // `final` waits for a VERIFIED reap; a fake without the method never proves it
+    void session.reapVerified?.().then(() => {
+      e.reapVerified = true;
+    });
     void session.reaped().then(() => {
       if (!binding && e.inboxPath)
         reportOwnerWithoutHooks(e.inboxPath, hookEngine, { model: e.model, sessionId: uuid });
@@ -1706,6 +2484,7 @@ async function startModelsIn(
         id,
         model: entry.model,
         spawnModel,
+        spawnPinned: spawnPlan.pinned.has(entry.model),
         agentRequested,
         tokenFile,
         session: null,
@@ -1715,7 +2494,7 @@ async function startModelsIn(
       };
       entries.set(id, e);
       const uuid = randomUUID();
-      // Team children run in the server's cwd, as before; the launcher `cd`s there.
+      // Team children run in `cwd` (the server's, unless the caller set one); the launcher `cd`s there.
       const transcriptPath = transcriptPathFor(cwd, uuid, projects);
       updateModelStatus(id, {
         state: "STARTING",
@@ -1850,11 +2629,16 @@ async function startModelsIn(
     status: statusCache,
     slots: entries,
     settled,
+    projectsRoot: projects,
+    cwd,
+    promptSummary: promptSummaryOf(inputContent),
+    taskType: opts.taskType ?? null,
   };
   teamRuns.set(runId, run);
   newestRunByPath.set(path, runId);
   pruneRuns();
   markIfSettled(run);
+  for (const e of entries.values()) viewServices?.feed.changed(targetOfSlot(runId, e.id), true);
 
   emitProgress(); // one immediately, so status.txt exists from the start
   const progressHandle = setInterval(() => {
@@ -1913,11 +2697,45 @@ async function startModelsIn(
     // Display model → anonymised slot. The manifest is shuffled for blind JUDGING,
     // which protects the judge children reading response-<id>.md without a manifest.
     // It was never hidden from the orchestrating caller.
-    slots: Object.fromEntries(
-      Object.entries(manifest.models).map(([anonId, entry]) => [entry.model, anonId])
-    ),
+    slots: slotsOfManifest(manifest),
     done,
   };
+}
+
+/**
+ * Display model → slot id, in the caller's `models` order (`shuffleOrder[i]` is the slot of
+ * `models[i]`). A model listed more than once keeps its bare id for its first slot and takes
+ * `<model>#2`, `<model>#3`, … for the later ones, skipping a number whose key is another model
+ * id of the run, so every slot stays in the map and no key is overwritten.
+ */
+export function slotsOfManifest(manifest: TeamManifest): Record<string, string> {
+  const order = manifest.shuffleOrder?.length
+    ? manifest.shuffleOrder
+    : Object.keys(manifest.models);
+  const models = order.map((anonId) => manifest.models[anonId]?.model);
+  // Every model id of the run is reserved, so a generated key never overwrites a literal model
+  // spelled `a#2`: the generated one takes the next free number instead.
+  const used = new Set(models.filter((m): m is string => m !== undefined));
+  const seen = new Set<string>();
+  const next = new Map<string, number>();
+  // No prototype: a model id is any string, and `slots["__proto__"] = id` on a plain object
+  // sets its prototype instead of adding the key, dropping the slot from the map.
+  const slots: Record<string, string> = Object.create(null);
+  for (const [i, anonId] of order.entries()) {
+    const model = models[i];
+    if (model === undefined) continue;
+    let key = model;
+    if (seen.has(model)) {
+      let n = next.get(model) ?? 2;
+      while (used.has(`${model}#${n}`)) n++;
+      key = `${model}#${n}`;
+      next.set(model, n + 1);
+      used.add(key);
+    }
+    seen.add(model);
+    slots[key] = anonId;
+  }
+  return slots;
 }
 
 /**
@@ -1952,31 +2770,27 @@ export async function judgeResponses(
     throw new Error(
       `invalid_args: the team run at ${resolve(sessionPath)} is still ACTIVE (run_id ${active.runId}); judge it once it has settled`
     );
-  // Collect all response files in sorted order
-  const responseFiles = readdirSync(sessionPath)
-    .filter((f) => f.startsWith("response-") && f.endsWith(".md"))
-    .sort();
-
-  if (responseFiles.length < 2) {
-    throw new Error(`Need at least 2 responses to judge, found ${responseFiles.length}`);
+  // The judge sub-session's folder is checked before anything is written.
+  const judgePath = judgeSessionPath(sessionPath);
+  const { responses, skipped } = readJudgeResponses(sessionPath);
+  const found = Object.keys(responses).length;
+  if (found < 2) {
+    const why = skipped.length > 0 ? ` (${skipped.join("; ")})` : "";
+    throw new Error(`Need at least 2 responses to judge, found ${found}${why}`);
   }
 
-  const responses: Record<string, string> = {};
-  for (const file of responseFiles) {
-    const id = file.replace(/^response-/, "").replace(/\.md$/, "");
-    responses[id] = readFileSync(join(sessionPath, file), "utf-8");
-  }
-
-  // Build and save judge prompt
-  const input = readFileSync(join(sessionPath, "input.md"), "utf-8");
+  // Build and save the judge prompt through the same containment as input.md: a planted
+  // judge-prompt.md symlink would otherwise overwrite its target with every response.
+  const input = readSessionInput(sessionPath);
+  if (input === undefined) throw new Error(`No input.md found at ${sessionPath}`);
+  const judgePromptPath = sessionFileRealPath(sessionPath, "judge-prompt.md");
   const judgePrompt = buildJudgePrompt(input, responses);
-  writeFileSync(join(sessionPath, "judge-prompt.md"), judgePrompt, "utf-8");
+  writeFileSync(judgePromptPath, judgePrompt, "utf-8");
 
   // Determine judge models (default: same models that produced responses)
   const judgeModels = opts.judges ?? getDefaultJudgeModels(sessionPath);
 
-  // Run judges in a sub-session under sessionPath/judging/
-  const judgePath = join(sessionPath, "judging");
+  // Run judges in a sub-session under sessionPath/judging/ (checked above)
   mkdirSync(judgePath, { recursive: true });
 
   setupSession(judgePath, judgeModels, judgePrompt);
@@ -1986,6 +2800,8 @@ export async function judgeResponses(
   await runModels(judgePath, {
     claudeFlags: opts.claudeFlags,
     kind: "judge",
+    ...(opts.taskType ? { taskType: opts.taskType } : {}),
+    ...(opts.parentClaudeSessionId ? { parentClaudeSessionId: opts.parentClaudeSessionId } : {}),
     ...(opts.parentEnv ? { parentEnv: opts.parentEnv } : {}),
     ...(opts.paneTimings ? { paneTimings: opts.paneTimings } : {}),
   });
@@ -1996,10 +2812,55 @@ export async function judgeResponses(
   // Aggregate votes into a verdict
   const verdict = aggregateVerdict(votes, Object.keys(responses));
 
+  if (skipped.length > 0) verdict.skipped = skipped;
+
   // Write verdict.md (reveals model names since judging is complete)
   writeFileSync(join(sessionPath, "verdict.md"), formatVerdict(verdict, sessionPath), "utf-8");
 
   return verdict;
+}
+
+/**
+ * The `response-<id>.md` files of a session, each read through its contained realpath, in id
+ * order. A response file is sent to every judge model, so one that is a symlink resolving
+ * outside the working directory and the session folder is not read: it is listed in
+ * `skipped` as `<file> (skipped: <reason>)` and judging goes on without it.
+ */
+export function readJudgeResponses(sessionPath: string): {
+  responses: Record<string, string>;
+  skipped: string[];
+} {
+  const responseFiles = readdirSync(sessionPath)
+    .filter((f) => f.startsWith("response-") && f.endsWith(".md"))
+    .sort();
+  const responses: Record<string, string> = {};
+  const skipped: string[] = [];
+  for (const file of responseFiles) {
+    const r = containedSessionFile(sessionPath, file);
+    if ("skip" in r) {
+      skipped.push(r.skip);
+      continue;
+    }
+    const id = file.replace(/^response-/, "").replace(/\.md$/, "");
+    responses[id] = readFileSync(r.real, "utf-8");
+  }
+  return { responses, skipped };
+}
+
+/**
+ * The contained realpath of a session folder's file `file`, or `<file> (skipped: <reason>)`
+ * when it is a symlink resolving outside the working directory and the session folder.
+ */
+function containedSessionFile(
+  sessionPath: string,
+  file: string
+): { real: string } | { skip: string } {
+  const { c } = sessionFileContainment(sessionPath, file);
+  if ("refused" in c) {
+    const why = c.refused === "dangling" ? "a dangling symlink" : "outside the working directory";
+    return { skip: `${file} (skipped: ${why})` };
+  }
+  return { real: c.real };
 }
 
 /**
@@ -2092,6 +2953,22 @@ export function fisherYatesShuffle<T>(arr: T[]): T[] {
   return arr;
 }
 
+/**
+ * A session's `judging` sub-session folder, contained to the same roots as the session's
+ * `input.md`: the working directory or the session folder (sessionRootOf). A `judging` that
+ * is a symlink to elsewhere is refused before anything is written, or its target would
+ * receive the judge session's prompt and files.
+ */
+export function judgeSessionPath(sessionPath: string): string {
+  const judging = join(sessionPath, "judging");
+  const cwd = realpathSync(process.cwd());
+  const sessionRoot = sessionRootOf(sessionPath, cwd);
+  const c = containedRealPath(judging, sessionRoot ? [cwd, sessionRoot] : [cwd]);
+  if ("refused" in c)
+    throw rootedContainmentError("Judge folder", judging, c.refused, cwd, sessionRoot);
+  return judging;
+}
+
 function getDefaultJudgeModels(sessionPath: string): string[] {
   const manifest: TeamManifest = JSON.parse(
     readFileSync(join(sessionPath, "manifest.json"), "utf-8")
@@ -2129,6 +3006,27 @@ export function buildJudgePrompt(input: string, responses: Record<string, string
   return prompt;
 }
 
+/**
+ * A judge's answer file read through its contained realpath, as a response file is, or null.
+ * One resolving outside the working directory and the session folder is skipped, and one
+ * that cannot be read is dropped; either way its votes are not counted, and the log says so.
+ */
+function readJudgeAnswer(judgePath: string, file: string): string | null {
+  const r = containedSessionFile(judgePath, file);
+  if ("skip" in r) {
+    log(`[team] judge answer ${r.skip}`);
+    return null;
+  }
+  try {
+    return readFileSync(r.real, "utf-8");
+  } catch (err) {
+    log(
+      `[team] judge answer ${file} unreadable: ${err instanceof Error ? err.message : String(err)}`
+    );
+    return null;
+  }
+}
+
 export function parseJudgeVotes(judgePath: string, responseIds: string[]): VoteResult[] {
   const votes: VoteResult[] = [];
   const responseFiles = readdirSync(judgePath)
@@ -2137,16 +3035,8 @@ export function parseJudgeVotes(judgePath: string, responseIds: string[]): VoteR
 
   for (const file of responseFiles) {
     const judgeId = file.replace(/^response-/, "").replace(/\.md$/, "");
-    let content: string;
-    try {
-      content = readFileSync(join(judgePath, file), "utf-8");
-    } catch (err) {
-      // This judge's votes are dropped from the verdict; say so.
-      log(
-        `[team] judge answer ${file} unreadable: ${err instanceof Error ? err.message : String(err)}`
-      );
-      continue;
-    }
+    const content = readJudgeAnswer(judgePath, file);
+    if (content === null) continue;
 
     // Parse ```vote ... ``` blocks
     const votePattern = /```vote\s*\n([\s\S]*?)\n\s*```/g;
@@ -2229,6 +3119,11 @@ function formatVerdict(verdict: TeamVerdict, sessionPath: string): string {
     const modelName = manifest?.models[id]?.model ?? "unknown";
     const scoreStr = `${(r.score * 100).toFixed(0)}%`;
     output += `| ${i + 1} | ${id} | ${modelName} | ${scoreStr} | ${r.approvals} | ${r.rejections} | ${r.abstentions} |\n`;
+  }
+
+  if (verdict.skipped?.length) {
+    output += "\n## Skipped Responses\n\n";
+    for (const note of verdict.skipped) output += `- ${note}\n`;
   }
 
   output += "\n## Individual Votes\n\n";

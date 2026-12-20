@@ -12,6 +12,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, parse } from "node:path";
+import { withRawConfigTransaction } from "./auth/accounts/config-lock.js";
 import { type CodeModeSetting, parseCodeModeSetting } from "./code-mode/policy.js";
 import { activeGlobalConfigFile, getConfigFileOverride } from "./config-override.js";
 
@@ -193,6 +194,25 @@ export interface ClaudishProfileConfig {
     enabled?: boolean;
   };
   /**
+   * Multi-account subscription pools, per vendor.
+   *
+   * Holds NO secrets — ids, labels, identity for display, and which store each
+   * account's tokens live in. The token material itself is in the Keychain
+   * (service `claudish-accounts`) or in `~/.claudish/accounts/tokens/`.
+   *
+   * It also holds NO `owner`: the named refresher lives in
+   * `~/.claudish/accounts/state.json` alone. Carrying it in both documents with
+   * no rule for which wins is how a config reload silently overwrites the active
+   * refresher and two processes choose different refresh protocols.
+   *
+   * GLOBAL ONLY, like `customEndpoints`. Validated at the consumption site
+   * (`auth/accounts/registry.ts`, and `config-schema.ts` for a mutation) rather
+   * than here, because `loadConfig` stays Zod-free for the lightweight startup
+   * paths — and because the registry must distinguish a read FAILURE from an
+   * absence, which this function by design cannot.
+   */
+  subscriptionAccounts?: Record<string, unknown>;
+  /**
    * Opt IN to using a real ANTHROPIC_API_KEY for native Claude models, accepting
    * metered API billing. Default (absent/false) hides the key so Claude Code
    * uses the claude.ai subscription — a key bundled into a shared .env /
@@ -350,6 +370,16 @@ export interface ClaudishProfileConfig {
    * `readRecoveryUi()`, NOT this allowlist — see its doc comment.
    */
   recoveryUi?: { enabled?: boolean };
+
+  /**
+   * A local HTTP gateway placed between Claude Code and claudish's proxy:
+   * `{ url }`, loopback only. When set, the child's `ANTHROPIC_BASE_URL` is the
+   * gateway URL and `ANTHROPIC_CUSTOM_HEADERS` carries `X-Target-URL: <proxy URL>`.
+   * claudish neither starts nor stops the gateway. Read from the global config
+   * (or the `--config` file) only, and validated at the consumption site
+   * (`harness-gateway.ts`); `loadConfig` stays Zod-free.
+   */
+  harnessGateway?: Record<string, unknown>;
 }
 
 /**
@@ -448,6 +478,13 @@ export function loadConfig(): ClaudishProfileConfig {
     if (config.keychain !== undefined) {
       merged.keychain = config.keychain;
     }
+    // Same trap again, and this one costs money: omitted from this allowlist,
+    // the account list survives on disk until the first global save and is
+    // then silently dropped — after which the pool reports "no subscription
+    // configured" and every request signs against a per-token API key.
+    if (config.subscriptionAccounts !== undefined) {
+      merged.subscriptionAccounts = config.subscriptionAccounts;
+    }
     if (config.anthropicApiBilling !== undefined) {
       merged.anthropicApiBilling = config.anthropicApiBilling;
     }
@@ -505,6 +542,11 @@ export function loadConfig(): ClaudishProfileConfig {
     if (config.recoveryUi !== undefined) {
       merged.recoveryUi = config.recoveryUi;
     }
+    // Same trap: omitted here, the gateway block is dropped at the first global
+    // save, and sessions silently stop going through the gateway.
+    if (config.harnessGateway !== undefined) {
+      merged.harnessGateway = config.harnessGateway;
+    }
     return merged;
   } catch (error) {
     console.error(`Warning: Failed to load config, using defaults: ${error}`);
@@ -518,8 +560,14 @@ export function loadConfig(): ClaudishProfileConfig {
 export function saveConfig(config: ClaudishProfileConfig): void {
   // Writes target the ACTIVE file: with a --config override, persist to that
   // file (never mutate ~/.claudish/config.json with override-derived data).
-  if (!getConfigFileOverride()) ensureConfigDir();
-  writeFileSync(activeConfigFile(), JSON.stringify(config, null, 2), "utf-8");
+  withRawConfigTransaction(activeConfigFile(), (raw) => {
+    const next: Record<string, unknown> = { ...config };
+    // Accounts are disk-owned. A stale picker/TUI save may neither erase an add
+    // nor resurrect a removed row (including its durable suppression marker).
+    if (raw.subscriptionAccounts === undefined) delete next.subscriptionAccounts;
+    else next.subscriptionAccounts = raw.subscriptionAccounts;
+    return { config: next, result: undefined };
+  });
 }
 
 /**
@@ -977,6 +1025,8 @@ export interface RunModelMapping {
    * profile's tiers before a run uses them.
    */
   projectProfile: string | null;
+  /** The name of the profile the tiers came from, for messages; absent when unknown. */
+  profileName?: string;
 }
 
 /**
@@ -989,17 +1039,26 @@ export function getRunModelMapping(profileName?: string): RunModelMapping {
   const name = profileName || local?.defaultProfile || undefined;
   if (name !== undefined) {
     const fromLocal = local?.profiles[name];
-    if (fromLocal) return { models: fromLocal.models ?? {}, projectProfile: name };
+    if (fromLocal) {
+      return { models: fromLocal.models ?? {}, projectProfile: name, profileName: name };
+    }
     const fromGlobal = loadConfig().profiles[name];
-    // #1246 — a profile PRESENT in config.json but written without the `models`
-    // key used to yield `undefined` here, and the one production caller
-    // (`startNativePinAutoWatch`) died on it 30 s after the boot. The type says
-    // `models` is required; the file on disk does not always carry it. On this
-    // base the resolved profile comes from two readers, so both carry the guard.
-    if (fromGlobal) return { models: fromGlobal.models ?? {}, projectProfile: null };
+      // #1246 — a profile PRESENT in config.json but written without the `models`
+      // key used to yield `undefined` here, and the one production caller
+      // (`startNativePinAutoWatch`) died on it 30 s after the boot. The type says
+      // `models` is required; the file on disk does not always carry it. On this
+      // base the resolved profile comes from two readers, so both carry the guard.
+      if (fromGlobal) {
+        return {
+          models: fromGlobal.models ?? {},
+          projectProfile: null,
+          profileName: name,
+        };
+      }
     if (profileName) return { models: {}, projectProfile: null };
   }
-  return { models: getDefaultProfile("global").models ?? {}, projectProfile: null };
+  const fallback = getDefaultProfile("global");
+  return { models: fallback.models ?? {}, projectProfile: null, profileName: fallback.name };
 }
 
 /**

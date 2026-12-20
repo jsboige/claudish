@@ -24,14 +24,18 @@ import {
   readdirSync,
   renameSync,
   rmSync,
+  rmdirSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { claimSignalExit } from "../signal-owner.js";
+import { listEndpoints, sweepEndpoints } from "../view/endpoints.js";
+import { defaultFeedPath, readFeedStamp, stampAlive } from "../view/feed-relay.js";
 import { MagmuxClient } from "./magmux-client.js";
 import { ensureSockRoot, sockRootFor } from "./pane-launch.js";
 import {
+  type ForkRecordRef,
   type GroupSnapshot,
   type PaneIdentity,
   type ProcessTable,
@@ -39,11 +43,13 @@ import {
   findPaneMagmux,
   formatGroupFile,
   groupCheck,
+  isForkRecordPath,
   isLaunchDirPath,
   isPaneMagmux,
   isPaneMagmuxCommand,
   isPaneRecordPath,
   isPaneSockPath,
+  isPaneViewSockPath,
   isPaneWatcherCommand,
   isValidPaneId,
   liveEscaped,
@@ -57,6 +63,7 @@ import {
   sockPathOf,
   startedAt,
   verifiedGroupSnapshot,
+  viewSockPathOf,
 } from "./process-identity.js";
 
 export const MAX_LIVE_PANES = 48;
@@ -78,6 +85,8 @@ export interface PaneRecord {
   turnDir: string;
   createdAt: string;
   reapFailed?: boolean;
+  /** a replay's fork record (`sessionUuid` is the fork uuid); absent for every other pane */
+  fork?: ForkRecordRef;
 }
 
 export class PaneLimitError extends Error {
@@ -159,6 +168,7 @@ function validRecord(v: unknown, stem: string): PaneRecord | null {
   if (typeof r.paneId !== "string" || typeof r.ownerPid !== "number") return null;
   if (!isValidPaneId(r.paneId) || r.paneId !== stem) return null;
   if (typeof r.sockPath !== "string" || typeof r.launcherDir !== "string") return null;
+  const fork = validForkRef(r.fork);
   return {
     paneId: r.paneId,
     ownerPid: r.ownerPid,
@@ -172,6 +182,18 @@ function validRecord(v: unknown, stem: string): PaneRecord | null {
     turnDir: typeof r.turnDir === "string" ? r.turnDir : "",
     createdAt: typeof r.createdAt === "string" ? r.createdAt : "",
     reapFailed: r.reapFailed === true,
+    ...(fork ? { fork } : {}),
+  };
+}
+
+function validForkRef(v: unknown): ForkRecordRef | null {
+  if (!v || typeof v !== "object") return null;
+  const f = v as Record<string, unknown>;
+  if (typeof f.projectsRoot !== "string" || typeof f.path !== "string") return null;
+  return {
+    projectsRoot: f.projectsRoot,
+    path: f.path,
+    removeProjectDir: f.removeProjectDir === true,
   };
 }
 
@@ -211,12 +233,43 @@ export function writeGroupFile(ctlDir: string, snap: GroupSnapshot): void {
   }
 }
 
-/** Remove a pane's files, each path validated first (R3-M2). */
-export function removePaneFiles(
-  root: string,
-  f: { paneId: string; sockPath: string; launcherDir: string; turnDir: string }
-): void {
+/**
+ * A replay's fork record by its exact path, validated against the projects root and the
+ * fork uuid first, and its project directory only when the replay's start created it:
+ * `rmdir` refuses a directory that holds anything else. Nothing here lists a directory or
+ * is recursive. Only once the replay's processes are verified gone, never while a dying
+ * `claude` could rewrite the file.
+ */
+export function removeForkRecord(fork: ForkRecordRef, forkUuid: string): void {
+  if (!isForkRecordPath(fork.projectsRoot, fork.path, forkUuid)) return;
+  try {
+    rmSync(fork.path, { force: true });
+    if (fork.removeProjectDir) rmdirSync(dirname(fork.path));
+  } catch {
+    // a sibling's record keeps the directory, or it is already gone
+  }
+}
+
+/** What `removePaneFiles` removes; `sessionUuid` and `fork` only matter for a replay. */
+export interface PaneFiles {
+  paneId: string;
+  sockPath: string;
+  launcherDir: string;
+  turnDir: string;
+  sessionUuid?: string;
+  fork?: ForkRecordRef;
+}
+
+/**
+ * Remove a pane's files, each path validated first (R3-M2), once its processes are verified
+ * gone. A replay's fork record goes first and the pane record last, so an interruption leaves
+ * a record that still names what is left.
+ */
+export function removePaneFiles(root: string, f: PaneFiles): void {
+  if (f.fork && f.sessionUuid) removeForkRecord(f.fork, f.sessionUuid);
   if (isPaneSockPath(root, f.sockPath, f.paneId)) rmSync(f.sockPath, { force: true });
+  const view = viewSockPathOf(root, f.paneId);
+  if (isPaneViewSockPath(root, view, f.paneId)) rmSync(view, { force: true });
   for (const d of [f.launcherDir, f.turnDir])
     if (d && isLaunchDirPath(root, d)) rmSync(d, { recursive: true, force: true });
   const rec = recordPathOf(root, f.paneId);
@@ -275,7 +328,10 @@ export function refreshGroups(table: PsRow[]): void {
   for (const p of live.values()) refreshGroupOf(p, table);
 }
 
-export function refreshGroupOf(p: RegisteredPane, table: PsRow[]): void {
+export function refreshGroupOf(
+  p: Pick<RegisteredPane, "panePid" | "group" | "identity">,
+  table: PsRow[]
+): void {
   const pid = p.panePid();
   if (!pid) return;
   const fresh = verifiedGroupSnapshot(table, pid, p.identity);
@@ -346,6 +402,8 @@ export interface ShutdownHookOptions {
   exitAfter?: boolean;
   /** runs before the reap (the MCP server settles its records here) */
   before?: () => Promise<void>;
+  /** runs after the reap, before the exit; a throw is ignored */
+  after?: () => void;
   /** MCP server: stdin EOF/close also shuts down, then exits 0 */
   stdin?: boolean;
 }
@@ -378,6 +436,11 @@ async function shutdown(reason: "stdin_closed" | "signal", code: number): Promis
     await reapAllPanes(reason);
   } finally {
     clearInterval(hold);
+  }
+  try {
+    hookOpts.after?.();
+  } catch {
+    // the exit below still has to happen
   }
   if (reason === "stdin_closed" || hookOpts.exitAfter !== false) process.exit(code);
   shuttingDown = false;
@@ -623,7 +686,8 @@ async function sweepUnidentifiable(rec: PaneRecord, root: string, out: SweepResu
     out.kept.push(rec.paneId);
     return;
   }
-  removePaneFiles(root, rec);
+  // no process was verified gone, so a replay's fork record is left where it is
+  removePaneFiles(root, { ...rec, fork: undefined });
   out.cleaned.push(rec.paneId);
 }
 
@@ -680,6 +744,56 @@ async function sweepRecordlessSocket(root: string, name: string, out: SweepResul
   (mag ? out.reaped : out.kept).push(id);
 }
 
+/**
+ * A view socket with no record and a dead owner. One whose control socket survived the sweep above
+ * belongs to a magmux that may still be serving it, so it stays with that socket.
+ */
+function sweepRecordlessViewSockets(root: string, out: SweepResult): void {
+  let names: string[] = [];
+  try {
+    names = readdirSync(root).filter((n) => /^magmux-c\d+-[A-Za-z0-9_-]+\.view$/.test(n));
+  } catch {
+    return;
+  }
+  if (names.length === 0) return;
+  const known = new Set(readRecords(root).map((r) => r.paneId));
+  const table = readProcessTable();
+  for (const n of names) {
+    const id = n.slice("magmux-".length, -".view".length);
+    if (known.has(id) || live.has(id) || existsSync(sockPathOf(root, id))) continue;
+    const owner = ownerOfSocketId(id);
+    if (!owner || ownerAlive(owner, table)) continue;
+    const view = viewSockPathOf(root, id);
+    if (!isPaneViewSockPath(root, view, id)) continue;
+    rmSync(view, { force: true });
+    out.cleaned.push(id);
+  }
+}
+
+/**
+ * The feed file of a relay the table proves gone; a file with no readable stamp is not ours. The
+ * stamp is read before the table is taken, so a relay that started before the read is in the
+ * table; and read again before the unlink, so a file another relay wrote meanwhile stays.
+ */
+function sweepDeadFeed(root: string, out: SweepResult): void {
+  const path = defaultFeedPath(root);
+  const stamp = readFeedStamp(path);
+  if (!stamp) return;
+  // no trusted table: nothing can be judged dead, so the file stays
+  const table = readProcessTable();
+  if (!table || stampAlive(stamp, table)) return;
+  const now = readFeedStamp(path);
+  if (
+    !now ||
+    now.pid !== stamp.pid ||
+    now.start36 !== stamp.start36 ||
+    now.started_at !== stamp.started_at
+  )
+    return;
+  rmSync(path, { force: true });
+  out.cleaned.push("feed/feed.json");
+}
+
 const sweptRoots = new Set<string>();
 
 /** The sweep, at most once per root per process (before the first spawn). */
@@ -707,5 +821,14 @@ export async function sweepOrphanPanes(root: string = sockRootFor()): Promise<Sw
     const id = n.slice("magmux-".length, -".sock".length);
     if (!known.has(id) && !live.has(id)) await sweepRecordlessSocket(root, n, out);
   }
+  sweepRecordlessViewSockets(root, out);
+  // read only when there is an endpoint to judge, and without blocking: a synchronous `ps` here
+  // stalls the loop while other startup work (the magmux probe's timer) waits on it.
+  // No trusted table: nothing can be judged dead, so every endpoint stays
+  if (listEndpoints(root).length > 0) {
+    const table = await readProcessTableAsync();
+    if (table) out.cleaned.push(...sweepEndpoints(root, table));
+  }
+  sweepDeadFeed(root, out);
   return out;
 }

@@ -43,6 +43,7 @@ import {
 } from "node:fs";
 import { join, resolve, sep } from "node:path";
 
+import { enabledSettingSources } from "../claude-runner.js";
 import { ENV } from "../config.js";
 import { UPSTREAM_ERROR_LOG_ENV } from "../handlers/shared/upstream-error-capture.js";
 import type { HookEngine } from "../hooks/engine.js";
@@ -56,6 +57,8 @@ import {
   reportOwnerWithoutHooks,
   sessionHooksNeedBinding,
 } from "../hooks/session/binding.js";
+import type { InBandApiErrorRecord } from "../in-band-api-error.js";
+import { log } from "../logger.js";
 import {
   type Accounting,
   type CaptureResult,
@@ -63,6 +66,7 @@ import {
   ContractErrorException,
   DEFAULT_PANE_COLS,
   DEFAULT_PANE_ROWS,
+  type DialogAnswer,
   FAILURE_REASONS,
   type FailureReason,
   type FinalVerdict,
@@ -72,19 +76,32 @@ import {
   type PaneSessionOptions,
   type PaneSize,
   type PaneSnapshot,
+  type ReplayTarget,
   type ResizeResult,
   SLOT_STATES,
+  type ScrollRequest,
+  type ScrollResult,
   type SessionCancelResult,
   type SessionRow,
   type SettledTurn,
+  type SlotDialog,
   type SlotState,
+  TRANSCRIPT_GRACE_MS,
+  type TranscriptCursor,
+  type TranscriptResult,
+  type TranscriptSource,
+  type ViewHolder,
   assertMagmuxAvailable,
   chainAnswerOf,
   checkChildFlags,
   clampPaneSize,
   deliveryRefusal,
+  dialogFieldsOf,
+  fileAgeMs,
   flagsRemoveRead,
   isTerminalState,
+  isUuid,
+  locateTranscriptByUuid,
   mergeAccounting,
   readTokenFileCached,
   reasonDetail,
@@ -92,17 +109,41 @@ import {
   requestedAgentOf,
   reservePanes,
   resolveProvider,
+  slotDialogOf,
   sockRootFor,
   startPaneSession,
+  transcriptAnswer,
+  transcriptHeadCwd,
+  transcriptQuiet,
   upstreamRecordsFor,
+  writerLiveness,
 } from "../pane/index.js";
+import { type ViewDetail, targetOfSession } from "../pane/view-contract.js";
 import { redactSecrets } from "../redact.js";
 import { projectsDir, transcriptPathFor } from "../session/session-discovery.js";
 import { TRUNCATION_NOTE, type TeamRunOutcome, classifyRunOutput } from "../team-orchestrator.js";
 import { readTokenStatsAt } from "../team-stats.js";
+import { paneChangeKey } from "../view/change-key.js";
+import { promptSummaryOf } from "../view/prompt-summary.js";
+import { watchTokenFile } from "../view/token-watch.js";
+import { type ClaimCaller, MCP_CALLER, type ViewClaims } from "../view/view-claims.js";
+import type { ViewFeed } from "../view/view-feed.js";
 import { sessionsDirFrom } from "./home-dir.js";
-import { buildInheritedSettingsLayer } from "./inherited-settings.js";
+import {
+  type InheritedMcpConfig,
+  type ManagedPaths,
+  buildInheritedSettingsLayer,
+  inheritedMcpFor,
+  realManagedPaths,
+  realOrResolved,
+  writePrivateJson,
+} from "./inherited-settings.js";
 import { hostPidFrom } from "./parent-session.js";
+import {
+  type PluginHandover,
+  type PluginHandoverOutcome,
+  inheritedPluginsFor,
+} from "./plugin-handover.js";
 import { ScrollbackBuffer } from "./scrollback-buffer.js";
 import type {
   SessionCreateOptions,
@@ -110,6 +151,11 @@ import type {
   SessionInfo,
   SessionManagerOptions,
 } from "./types.js";
+import {
+  type WorkDirTrustOutcome,
+  ensurePaneRootTrust,
+  ensureWorkDirTrust,
+} from "./work-dir-trust.js";
 
 /** One record of the session's own event log, as `get_diagnostics` returns it. */
 export interface DiagnosticEvent {
@@ -187,12 +233,16 @@ export interface SessionDiagnostics {
   gate: PaneDiagnostics["gate"];
   /**
    * The last gated send's outcome in the gate's words (`kind`, `reason`, `accept`,
-   * `evidence`, `retypeCause`, `attempts`); null before the first send or when not live.
+   * `evidence`, `attempts`); null before the first send or when not live.
    */
   lastSend: PaneDiagnostics["lastSend"];
   claudeCodeVersion: string | null;
   /** Deduplicated anomaly keys with counts (`illegal_transition:…`, `socket_reconnected ×2`, …). */
   anomalies: readonly string[];
+  /** AWAITING_DIALOG: the boot dialog the session waits on; absent otherwise. */
+  dialog?: SessionInfo["dialog"];
+  /** The safe-list boot dialogs claudish answered with their default; absent when none. */
+  dialogsDriven?: SessionInfo["dialogsDriven"];
   /** The tail of the session's own event records, oldest → newest. */
   recentEvents: readonly DiagnosticEvent[];
   /** How many records the ring holds (it caps at `EVENT_RING_SIZE`). */
@@ -229,13 +279,31 @@ export type SendInputResult =
       state: SlotState | null;
     };
 
+/** What `send_input {option}` returns: the dialog answer, or why there was none. */
+export type AnswerDialogResult =
+  | { success: true; chosen: string; state: SlotState }
+  | {
+      success: false;
+      reason: "unknown_session" | Extract<DialogAnswer, { ok: false }>["reason"];
+      state: SlotState | null;
+      options?: string[];
+      /** `dialog_changed`, `dialog_id_required`: the dialog waiting now, when one is */
+      dialog?: SlotDialog;
+    };
+
+/** A disk record's transcript source, with the working directory `meta.json` recorded. */
+type DiskTranscriptSource = TranscriptSource & { cwd: string | null };
+
 interface SessionEntry {
   info: SessionInfo;
   /** null before the pane started, and for a session whose pane never started */
   session: PaneSession | null;
   /** Answer prose, one line per entry. What `get_output` returns. */
   scrollback: ScrollbackBuffer;
+  /** null once ended, or once an open or write error closed it */
   outputLogStream: WriteStream | null;
+  /** Settles when the ended `output.log` stream has closed; null before it is ended. */
+  outputLogClosed: Promise<void> | null;
   sessionDir: string;
   cwd: string;
   tokenFile: string;
@@ -264,9 +332,43 @@ interface SessionEntry {
   evictHandle: ReturnType<typeof setTimeout> | null;
   lastLoggedTool: string | null;
   assistantIdsLogged: number;
+  /** Entries of the pane's `dialogsDriven` already written to `events.jsonl`. */
+  dialogsDrivenLogged: number;
   anomaliesLogged: Set<string>;
   /** A size asked for while the pane was still starting (L2): its launch size, else applied once it started. */
   requestedSize: PaneSize | null;
+  /**
+   * The pane's reap was VERIFIED (`PaneSession.reapVerified()`, the first attempt or a
+   * registry retry): its process group and magmux are gone, so nothing more can be
+   * appended to the transcript (`transcript_session`'s `final`, § 2.4). `reaped()`
+   * resolving is not enough: it resolves after an unverified reap (`reapFailed`) too.
+   */
+  reapVerified: boolean;
+  /** The child's Claude Code projects directory: a transcript path must lie under it. */
+  projectsRoot: string;
+  /** First line of the first prompt, credentials masked; null until one arrives. */
+  promptSummary: string | null;
+  /** The last `paneChangeKey` the feed was told about. */
+  lastChangeKey: string | null;
+  /** Stops watching the token file; null when nothing watches it. */
+  stopTokenWatch: (() => void) | null;
+}
+
+/**
+ * Open the entry's `output.log`. The file opens asynchronously, so its directory can be
+ * gone by then; an open or write error is logged at debug and closes the stream for the
+ * entry. It never reaches the process as an unhandled `error` event.
+ */
+function openOutputLog(entry: SessionEntry, path: string): WriteStream {
+  const stream = createWriteStream(path);
+  stream.on("error", (err) => {
+    log(
+      `[claudish] session ${entry.info.sessionId}: output.log failed: ` +
+        `${err instanceof Error ? err.message : String(err)}`
+    );
+    if (entry.outputLogStream === stream) entry.outputLogStream = null;
+  });
+  return stream;
 }
 
 const DEFAULT_MAX_SESSIONS = 20;
@@ -331,19 +433,78 @@ const SPAWN_RECORD_SCHEMA = 1;
 /** The caller's settings layer, in the session dir (never in work_dir or setupFrom). */
 const INHERITED_SETTINGS = "inherited-settings.json";
 
+/** The caller's cwd-bound MCP servers, in the session dir, handed over as `--mcp-config`. */
+const INHERITED_MCP = "inherited-mcp.json";
+
+/**
+ * A `setup_from` child's inherited settings layer (`buildInheritedSettingsLayer`, under the
+ * caller's `--setting-sources`), and setupFrom's real path. That path is resolved once and
+ * handed to the MCP builder too, so a symlink to a subdirectory of a repository finds the
+ * same main checkout in both. Without setupFrom: no layer and the flags unchanged.
+ */
+function inheritedLayerFor(
+  setupFrom: string | undefined,
+  callerFlags: readonly string[]
+): { setupReal: string | undefined; layer: Record<string, unknown> | null; restFlags: string[] } {
+  if (!setupFrom) return { setupReal: undefined, layer: null, restFlags: [...callerFlags] };
+  const setupReal = realOrResolved(setupFrom);
+  const settingSources = enabledSettingSources(callerFlags);
+  return { setupReal, ...buildInheritedSettingsLayer(setupReal, callerFlags, { settingSources }) };
+}
+
+/**
+ * `spawn.json`'s `inheritedPlugins` (ids and versions only, never a path; left out when
+ * nothing is handed over) and `pluginHandover` (left out when no hand-over was due).
+ */
+function pluginRecordOf(handover: PluginHandover | null): {
+  inheritedPlugins?: Array<{ id: string; version?: string }>;
+  pluginHandover?: PluginHandoverOutcome;
+} {
+  if (!handover) return {};
+  const { plugins, outcome } = handover;
+  return {
+    ...(plugins.length > 0
+      ? { inheritedPlugins: plugins.map(({ id, version }) => ({ id, version })) }
+      : {}),
+    pluginHandover: outcome,
+  };
+}
+
+/** One `--plugin-dir <path>` pair per handed-over copy, each path one token. */
+function pluginDirFlags(handover: PluginHandover | null): string[] {
+  return (handover?.plugins ?? []).flatMap((p) => ["--plugin-dir", p.path]);
+}
+
+/**
+ * The inherited settings layer and MCP server file, each only when there is one. Both 0600:
+ * the caller's settings.local.json can carry `env` secrets, and a server definition can
+ * carry `headers.Authorization` and `env`.
+ */
+function writeInheritedFiles(
+  sessionDir: string,
+  layer: Record<string, unknown> | null,
+  mcp: InheritedMcpConfig | null
+): void {
+  if (layer) writePrivateJson(join(sessionDir, INHERITED_SETTINGS), layer);
+  if (mcp) writePrivateJson(join(sessionDir, INHERITED_MCP), mcp);
+}
+
 /** RUNNING activities that are not a tool name (§8 B). */
 // "hook": a settled turn held while session hooks run (§7.3); not a tool
 const NON_TOOL_ACTIVITY = new Set(["thinking", "background", "finishing", "hook"]);
 
-/** `meta.json` `status` for each terminal state (§20.1): EMPTY is a failure to the monitor. */
+/** `meta.json` `status` for each terminal state (§20.1): EMPTY and SHAPE_MISMATCH are failures
+ * to the monitor. */
 const META_STATUS: Record<SlotState, string> = {
   STARTING: "starting",
   RUNNING: "running",
   AWAITING_INPUT: "waiting_for_input",
   AWAITING_PERMISSION: "awaiting_permission",
+  AWAITING_DIALOG: "awaiting_dialog",
   COMPLETED: "completed",
   FAILED: "failed",
   EMPTY: "failed",
+  SHAPE_MISMATCH: "failed",
   CANCELLED: "cancelled",
   TIMEOUT: "timeout",
 };
@@ -377,6 +538,8 @@ export function sessionEventFor(snap: { state: SlotState; activity: string | nul
       return { event: "waiting_for_input", tool: null };
     case "AWAITING_PERMISSION":
       return { event: "awaiting_permission", tool: null };
+    case "AWAITING_DIALOG":
+      return { event: "awaiting_dialog", tool: null };
     case "COMPLETED":
       return { event: "completed", tool: null };
     case "CANCELLED":
@@ -392,7 +555,9 @@ export function sessionEventFor(snap: { state: SlotState; activity: string | nul
 export function sessionRowOf(
   info: SessionInfo,
   /** the session's upstream-error records (`upstreamRecordsFor`); [] = none read */
-  upstreamRecords: readonly string[] = []
+  upstreamRecords: readonly string[] = [],
+  /** who holds the session's active view; null = nobody */
+  view: ViewHolder | null = null
 ): SessionRow {
   const terminal = isTerminalState(info.state);
   return {
@@ -414,6 +579,9 @@ export function sessionRowOf(
     recent: info.recent,
     agent_requested: info.agentRequested ?? null,
     agent: info.agent ?? null,
+    task_type: info.taskType ?? null,
+    view,
+    ...dialogFieldsOf({ dialog: info.dialog ?? null, dialogsDriven: info.dialogsDriven }),
     session_id: info.sessionId,
     started_at: info.startedAt,
     completed_at: info.completedAt,
@@ -462,6 +630,7 @@ export function toMetaRecord(info: SessionInfo, cwd: string): Record<string, unk
     timeoutSeconds: info.timeoutSeconds,
     agentRequested: info.agentRequested ?? null,
     agent: info.agent ?? null,
+    taskType: info.taskType ?? null,
     cwd,
   };
 }
@@ -676,18 +845,58 @@ function unknownSession(sessionId: string): ContractErrorException {
   );
 }
 
+/**
+ * A one-shot session's settled turn, classified by the team's rule with no byte floor and no
+ * pattern: a turn whose last API response ends in a text block that is exactly an in-band API
+ * error marker failed, whatever progress text came before it, when `proxyInBandError` (the
+ * session's token file `in_band_api_error`, written by the session's own proxy) records that
+ * code during the turn; without it the block is the model's text. A hook-extended turn chain
+ * is classified as one answer, with the CHAIN HEAD's prompt-read result (§4.7 rule 9).
+ * Without hooks both equal the turn's own.
+ */
+export function oneShotVerdictOf(
+  turn: SettledTurn,
+  proxyInBandError: InBandApiErrorRecord | null = null
+): FinalVerdict {
+  const v = classifyRunOutput({
+    answer: chainAnswerOf(turn),
+    lastResponseEnd: turn.lastResponseEnd,
+    proxyInBandError,
+    turnStartedAt: turn.acceptedAt ?? null,
+    apiError: turn.apiError,
+    stopReason: turn.stopReason,
+    promptRead: turn.chainDelivery,
+    minOutputBytes: 0,
+  });
+  if (v) return { state: v.state, reason: v.reason, detail: v.detail };
+  return turn.stopReason === "max_tokens"
+    ? { state: "COMPLETED", detail: TRUNCATION_NOTE }
+    : { state: "COMPLETED" };
+}
+
 export class SessionManager {
   private sessions = new Map<string, SessionEntry>();
   private maxSessions: number;
   private scrollbackCapacity: number;
   private sessionsDir: string;
   private terminalRetentionMs: number;
+  /** A disk record's writer counts as gone this long after its last sign of life (§ 2.4). */
+  private readonly transcriptGraceMs: number;
   private readonly parentEnv: Record<string, string | undefined>;
   private readonly paneTimings: SessionManagerOptions["paneTimings"];
   /** createSession calls past their checks whose entry is not in the map yet. */
   private starting = 0;
-  /** Pane starts in flight; `shutdownAll` waits for them so no pane starts unsettled. */
+  /**
+   * Session starts in flight, from the magmux check to the pane; `shutdownAll` waits for them,
+   * so no pane outlives the server unsettled.
+   */
   private readonly pendingStarts = new Set<Promise<void>>();
+  /**
+   * Set by `shutdownAll` before it waits for the starts in flight, and never cleared: from then
+   * on `createSession` refuses at entry and after each await, so a start that arrives during
+   * teardown starts no pane.
+   */
+  private shuttingDown = false;
   private readonly _hostPid: number;
   private readonly _launcherPid: number | undefined;
   /** Team run record id → its `startedAt`, until `finishTeamRun` writes its end. */
@@ -699,6 +908,9 @@ export class SessionManager {
   private readonly hookEngineSource: () => Promise<HookEngine | null>;
   private readonly bindingOverride: SessionManagerOptions["hookBinding"];
   private readonly magmuxBinary: string | undefined;
+  private readonly feed: ViewFeed | undefined;
+  private readonly claims: ViewClaims | undefined;
+  private readonly managedPaths: ManagedPaths;
 
   constructor(options?: SessionManagerOptions) {
     // Computed once: the Claude Code process that launched this MCP server
@@ -712,6 +924,7 @@ export class SessionManager {
     this.maxSessions = options?.maxSessions ?? DEFAULT_MAX_SESSIONS;
     this.scrollbackCapacity = options?.scrollbackCapacity ?? DEFAULT_SCROLLBACK;
     this.terminalRetentionMs = options?.terminalRetentionMs ?? TERMINAL_RETENTION_MS;
+    this.transcriptGraceMs = options?.transcriptGraceMs ?? TRANSCRIPT_GRACE_MS;
     // `$HOME` before `os.homedir()`, by the rule the plugin monitor shares —
     // see home-dir.ts. Diverging here makes every run invisible to it.
     this.sessionsDir = options?.sessionsDir ?? sessionsDirFrom(process.env);
@@ -720,6 +933,9 @@ export class SessionManager {
     this.hookEngineSource = options?.hookEngine ?? (() => loadHooksOnce());
     this.bindingOverride = options?.hookBinding;
     this.magmuxBinary = options?.magmuxBinary;
+    this.feed = options?.feed;
+    this.claims = options?.claims;
+    this.managedPaths = options?.managedPaths ?? realManagedPaths();
   }
 
   /** The process's hook engine (§2.2), awaited before the first pane spawn. Never rejects. */
@@ -851,7 +1067,13 @@ export class SessionManager {
       teamPath?: string;
       slots?: number;
       setupFrom?: string;
+      inheritedMcpServers?: string[];
+      inheritedPlugins?: Array<{ id: string; version?: string }>;
+      pluginHandover?: PluginHandoverOutcome;
+      workDirTrust?: WorkDirTrustOutcome;
+      paneRootTrust?: WorkDirTrustOutcome;
       agentRequested?: string;
+      taskType?: string;
     }
   ): void {
     const { kind, sessionId, parentClaudeSessionId, startedAt, ...rest } = record;
@@ -869,6 +1091,11 @@ export class SessionManager {
     writeJsonAtomic(join(dir, "spawn.json"), body);
   }
 
+  /** Throws once `shutdownAll` has begun: no session starts during or after teardown. */
+  private refuseWhileShuttingDown(): void {
+    if (this.shuttingDown) throw new Error("MCP server is shutting down: no session started");
+  }
+
   /**
    * Create a session and start its pane. Resolves with the session id once the pane
    * exists (no boot wait): the session is STARTING then.
@@ -879,6 +1106,7 @@ export class SessionManager {
    * FAILED `pane_lost` session with a `meta.json`, and the call throws.
    */
   async createSession(opts: SessionCreateOptions): Promise<string> {
+    this.refuseWhileShuttingDown();
     if (this.activeSessions + this.starting >= this.maxSessions) {
       throw new Error(`Max sessions (${this.maxSessions}) reached`);
     }
@@ -890,9 +1118,7 @@ export class SessionManager {
     const flagCheck = checkChildFlags(callerFlags);
     if (!flagCheck.ok) throw new Error(`invalid_args: ${flagCheck.message}`);
     // Built before any pane, so a malformed settings file fails the call as invalid_args.
-    const inherited = opts.setupFrom
-      ? buildInheritedSettingsLayer(opts.setupFrom, callerFlags)
-      : { layer: null, restFlags: callerFlags };
+    const { setupReal, ...inherited } = inheritedLayerFor(opts.setupFrom, callerFlags);
     let flags = callerFlags;
     const readAvailable = !flagsRemoveRead(flags);
     if (opts.prompt) {
@@ -900,6 +1126,29 @@ export class SessionManager {
       if (refusal) throw new Error(`invalid_args: ${refusal}`);
     }
     const parentEnv = opts.parentEnv ?? this.parentEnv;
+    const childCwd = opts.cwd ?? process.cwd();
+    // Also before any pane: the caller's plugin copies a child outside setup_from's
+    // repository would load at another version, or not at all, read from Claude Code's
+    // config files. Null for the same repository.
+    const plugins = inheritedPluginsFor({
+      setupReal,
+      childCwd,
+      layer: inherited.layer,
+      childFlags: callerFlags,
+      env: parentEnv,
+      managed: this.managedPaths,
+    });
+    // Also before any pane. A `.mcp.json` Claude Code would skip (malformed, unreadable or
+    // over its size limit) is skipped with a log line naming its path. A caller's
+    // `--strict-mcp-config` already states the child's exact server set.
+    const inheritedMcp = inheritedMcpFor(
+      setupReal,
+      childCwd,
+      inherited.layer,
+      callerFlags,
+      parentEnv,
+      this.managedPaths
+    );
 
     // Counted from here, so concurrent creates cannot overshoot maxSessions while they
     // await the magmux check; from `sessions.set` on, the entry itself counts.
@@ -909,12 +1158,44 @@ export class SessionManager {
       if (counted) this.starting--;
       counted = false;
     };
+    // Tracked from here, so a shutdown waits for the start, the trust write included.
+    let releaseStart: () => void = () => {};
+    const tracked = new Promise<void>((done) => {
+      releaseStart = done;
+    });
+    this.pendingStarts.add(tracked);
     try {
       await assertMagmuxAvailable(this.magmuxBinary);
+      this.refuseWhileShuttingDown();
       reservePanes(1, sockRootFor(parentEnv));
       let entry: SessionEntry;
       try {
-        entry = this.recordSession(opts, inherited.layer);
+        // The work_dir the caller named gets Claude Code's folder trust, so the child does not
+        // stop at the trust dialog claudish never answers. Only that folder, only when not
+        // trusted yet, and only once the pane is reserved, so a refused session writes none;
+        // a config claudish cannot read or lock is left as it is.
+        const workDirTrust =
+          opts.cwd !== undefined
+            ? await ensureWorkDirTrust({
+                workDir: opts.cwd,
+                env: parentEnv,
+                childFlags: callerFlags,
+                // a shutdown that begins while the lock is waited for stops the write
+                shouldStop: () => this.shuttingDown,
+              })
+            : undefined;
+        // The pane root holds the child's `--add-dir` turn directory, a fresh folder for every
+        // pane: one record for the root keeps Claude Code from asking about each of them.
+        const paneRootTrust = await ensurePaneRootTrust({
+          env: parentEnv,
+          childFlags: callerFlags,
+          shouldStop: () => this.shuttingDown,
+        });
+        this.refuseWhileShuttingDown();
+        entry = this.recordSession(opts, inherited.layer, inheritedMcp, plugins, {
+          workDirTrust,
+          paneRootTrust,
+        });
       } catch (err) {
         releasePaneReservations(1);
         throw err;
@@ -924,30 +1205,34 @@ export class SessionManager {
       if (inherited.layer) {
         flags = [...inherited.restFlags, "--settings", join(entry.sessionDir, INHERITED_SETTINGS)];
       }
+      // Before the caller's flags.
+      flags = [...pluginDirFlags(plugins), ...flags];
+      // First, so a caller's own `--mcp-config` comes later and wins a name clash.
+      if (inheritedMcp) flags = ["--mcp-config", join(entry.sessionDir, INHERITED_MCP), ...flags];
       this.sessions.set(entry.info.sessionId, entry);
       uncount();
-      const started = this.startPane(entry, opts, { flags, readAvailable, parentEnv });
-      const tracked = started.catch(() => undefined);
-      this.pendingStarts.add(tracked);
-      try {
-        await started;
-      } finally {
-        this.pendingStarts.delete(tracked);
-      }
+      await this.startPane(entry, opts, { flags, readAvailable, parentEnv });
       return entry.info.sessionId;
     } finally {
+      this.pendingStarts.delete(tracked);
+      releaseStart();
       uncount();
     }
   }
 
   /**
-   * `prompt.md`, `spawn.json`, `inherited-settings.json` (when there is a layer) and the
-   * in-memory entry (STARTING). Throws before any pane.
+   * `prompt.md`, `spawn.json`, `inherited-settings.json` (when there is a layer),
+   * `inherited-mcp.json` (when there are inherited MCP servers) and the in-memory entry
+   * (STARTING). Throws before any pane.
    */
   private recordSession(
     opts: SessionCreateOptions,
-    inheritedLayer: Record<string, unknown> | null
+    inheritedLayer: Record<string, unknown> | null,
+    inheritedMcp: InheritedMcpConfig | null,
+    plugins: PluginHandover | null,
+    trust: { workDirTrust?: WorkDirTrustOutcome; paneRootTrust?: WorkDirTrustOutcome }
   ): SessionEntry {
+    const { workDirTrust, paneRootTrust } = trust;
     const sessionId = opts.sessionId ?? randomUUID().slice(0, 8);
     // Minted here: it is the child's transcript basename, known BEFORE the pane starts.
     const claudeSessionId = randomUUID();
@@ -971,22 +1256,22 @@ export class SessionManager {
       timeoutSeconds: timeout,
       claudeSessionId,
       ...(opts.setupFrom ? { setupFrom: opts.setupFrom } : {}),
+      // Names only: a definition can carry headers, env and tokens.
+      inheritedMcpServers: inheritedMcp ? Object.keys(inheritedMcp.mcpServers) : undefined,
+      ...pluginRecordOf(plugins),
+      ...(workDirTrust ? { workDirTrust } : {}),
+      ...(paneRootTrust ? { paneRootTrust } : {}),
       ...(agentRequested ? { agentRequested } : {}),
+      // undefined is left out of spawn.json by JSON.stringify
+      taskType: opts.taskType,
     });
-    // 0600: the caller's settings.local.json can carry `env` secrets.
-    if (inheritedLayer) {
-      writeFileSync(
-        join(sessionDir, INHERITED_SETTINGS),
-        `${JSON.stringify(inheritedLayer, null, 2)}\n`,
-        { encoding: "utf-8", mode: 0o600 }
-      );
-    }
+    writeInheritedFiles(sessionDir, inheritedLayer, inheritedMcp);
 
     const cwd = opts.cwd ?? process.cwd();
     const parentEnv = opts.parentEnv ?? this.parentEnv;
     const spawnModel = opts.spawnModel ?? null;
     const tokenFile = opts.tokenFile ?? join(sessionDir, "tokens.json");
-    return {
+    const entry: SessionEntry = {
       info: {
         sessionId,
         model: opts.model,
@@ -1011,11 +1296,12 @@ export class SessionManager {
         recent: null,
         agentRequested,
         agent: null,
+        taskType: opts.taskType ?? null,
         reason: null,
         detail: null,
         pendingInputs: opts.prompt ? 1 : 0,
         claudeSessionId,
-        transcriptPath: transcriptPathFor(cwd, claudeSessionId, projectsDir(parentEnv)),
+        transcriptPath: transcriptPathFor(cwd, claudeSessionId, projectsDir(parentEnv, cwd)),
         // Present only when there is one, so `meta.json` carries the key exactly when
         // `spawn.json` does, with the same value.
         ...optionalParent(opts.parentClaudeSessionId),
@@ -1025,7 +1311,8 @@ export class SessionManager {
       },
       session: null,
       scrollback: new ScrollbackBuffer(this.scrollbackCapacity),
-      outputLogStream: createWriteStream(join(sessionDir, "output.log")),
+      outputLogStream: null,
+      outputLogClosed: null,
       sessionDir,
       cwd,
       tokenFile,
@@ -1043,9 +1330,17 @@ export class SessionManager {
       evictHandle: null,
       lastLoggedTool: null,
       assistantIdsLogged: 0,
+      dialogsDrivenLogged: 0,
       anomaliesLogged: new Set(),
       requestedSize: null,
+      reapVerified: false,
+      projectsRoot: projectsDir(parentEnv, cwd),
+      promptSummary: opts.prompt ? promptSummaryOf(opts.prompt) : null,
+      lastChangeKey: null,
+      stopTokenWatch: null,
     };
+    entry.outputLogStream = openOutputLog(entry, join(sessionDir, "output.log"));
+    return entry;
   }
 
   /** Start the entry's pane. A throw ends the record FAILED `pane_lost` and is rethrown. */
@@ -1065,6 +1360,7 @@ export class SessionManager {
       label: info.sessionId,
       callerFlags: p.flags,
       spawnModel: info.spawnModel ?? info.model,
+      spawnPinned: opts.spawnPinned === true,
       cwd: entry.cwd,
       sessionUuid: info.claudeSessionId,
       transcriptPath: info.transcriptPath,
@@ -1079,11 +1375,17 @@ export class SessionManager {
         // process did not, so it must never lack a sink, and ctx.session must be set.
         ...(entry.inboxPath ? { [HOOK_INBOX_ENV]: entry.inboxPath } : {}),
         [HOOK_SESSION_ENV]: JSON.stringify({ kind: "channel", id: info.sessionId, role: null }),
+        // The delegating conversation, for the usage ledger's `parent` (sessions[].parent).
+        ...(info.parentClaudeSessionId
+          ? { [ENV.CLAUDISH_PARENT_SESSION]: info.parentClaudeSessionId }
+          : {}),
       },
       shape: info.shape,
       ...(opts.prompt ? { initialPrompt: opts.prompt } : {}),
       ...(launch ? { initialSize: launch } : {}),
       readAvailable: p.readAvailable,
+      // The caller polls the session and answers a boot dialog with send_input {option}.
+      dialogAnswerable: true,
       decide: (turn) => this.decide(entry, turn),
       onBlocked: (b) => this.onBlocked(entry, b),
       timeoutMs: info.timeoutSeconds * 1000,
@@ -1108,6 +1410,8 @@ export class SessionManager {
       throw err;
     }
     const session = entry.session;
+    this.watchTokens(entry);
+    this.feed?.changed(targetOfSession(info.sessionId), true);
     // a size asked for while the pane started (after its environment was built): apply it
     // now; the pane's own worker answers any later resize
     const asked = entry.requestedSize;
@@ -1115,6 +1419,10 @@ export class SessionManager {
     if (asked && (asked.cols !== launch?.cols || asked.rows !== launch?.rows))
       session.resize(asked.cols, asked.rows).catch(() => undefined);
     // At reap: an owner without a binding checks the inbox once, then the file goes.
+    // `final` waits for a VERIFIED reap; a fake without the method never proves it
+    void session.reapVerified?.().then(() => {
+      entry.reapVerified = true;
+    });
     void session.reaped().then(() => {
       if (!binding && entry.inboxPath)
         reportOwnerWithoutHooks(entry.inboxPath, engine, {
@@ -1169,6 +1477,19 @@ export class SessionManager {
     info.elapsedSeconds = elapsedSecondsBetween(info.startedAt, Date.parse(at));
     this.appendEvent(entry, { type: "state", from: "STARTING", to: "FAILED", at });
     this.endRecords(entry, null);
+    this.feed?.changed(targetOfSession(info.sessionId), true);
+  }
+
+  /** The proxy rewrites the token file on its own schedule, so cost needs its own signal. */
+  private watchTokens(entry: SessionEntry): void {
+    if (!this.feed || entry.ended || entry.stopTokenWatch) return;
+    const target = targetOfSession(entry.info.sessionId);
+    entry.stopTokenWatch = watchTokenFile(entry.tokenFile, () => this.feed?.changed(target));
+  }
+
+  private stopTokenWatch(entry: SessionEntry): void {
+    entry.stopTokenWatch?.();
+    entry.stopTokenWatch = null;
   }
 
   // ─── Pane policy (D8) ──────────────────────────────────────────────────
@@ -1178,21 +1499,8 @@ export class SessionManager {
     this.appendAnswer(entry, turn.index, turn.answer);
     // The pane's shape at the settle, not entry.info's copy: a send_input whose own step
     // settles the turn has converted the session before sendInput could update the copy.
-    if (turn.shape === "one-shot") {
-      // A hook-extended turn chain is classified as one answer, with the CHAIN HEAD's
-      // prompt-read result (§4.7 rule 9). Without hooks both equal the turn's own.
-      const v = classifyRunOutput({
-        answer: chainAnswerOf(turn),
-        apiError: turn.apiError,
-        stopReason: turn.stopReason,
-        promptRead: turn.chainDelivery,
-        minOutputBytes: 0,
-      });
-      if (v) return { state: v.state, reason: v.reason, detail: v.detail };
-      return turn.stopReason === "max_tokens"
-        ? { state: "COMPLETED", detail: TRUNCATION_NOTE }
-        : { state: "COMPLETED" };
-    }
+    if (turn.shape === "one-shot")
+      return oneShotVerdictOf(turn, readTokenStatsAt(entry.tokenFile)?.in_band_api_error ?? null);
     if (turn.apiError) {
       const v = classifyRunOutput({ answer: turn.answer, apiError: turn.apiError });
       return { state: "FAILED", reason: "api_error", detail: v?.detail ?? "API error" };
@@ -1231,7 +1539,11 @@ export class SessionManager {
     this.recordWaitTransition(entry, t.from, t.to, t.at, snap);
     this.appendEvent(entry, { type: "state", from: t.from, to: t.to, at: t.at });
     this.logPaneFacts(entry, snap);
-    if (isTerminalState(t.to)) this.onTerminal(entry, snap);
+    if (isTerminalState(t.to)) {
+      this.onTerminal(entry, snap);
+      this.stopTokenWatch(entry);
+    }
+    this.feed?.changed(targetOfSession(entry.info.sessionId), true);
   }
 
   /** `onChange` (coalesced): activity and accounting changes within a state. */
@@ -1239,6 +1551,11 @@ export class SessionManager {
     if (entry.ended) return;
     this.applySnapshot(entry, snap);
     this.logPaneFacts(entry, snap);
+    if (!this.feed) return;
+    const key = paneChangeKey(snap);
+    if (key === entry.lastChangeKey) return;
+    entry.lastChangeKey = key;
+    this.feed.changed(targetOfSession(entry.info.sessionId));
   }
 
   /** The terminal transition: answer, records and eviction, before the reap starts. */
@@ -1266,7 +1583,14 @@ export class SessionManager {
   private endRecords(entry: SessionEntry, screenLines: string[] | null): void {
     if (entry.ended) return;
     entry.ended = true;
-    entry.outputLogStream?.end();
+    const stream = entry.outputLogStream;
+    if (stream) {
+      entry.outputLogClosed = new Promise<void>((done) => {
+        stream.once("close", () => done());
+        stream.once("error", () => done());
+      });
+      stream.end();
+    }
     entry.outputLogStream = null;
     if (screenLines) {
       try {
@@ -1323,6 +1647,8 @@ export class SessionManager {
     info.idleSeconds = snap.idleSeconds;
     info.activity = snap.activity;
     info.recent = snap.recent;
+    info.dialog = snap.dialog ?? null;
+    info.dialogsDriven = snap.dialogsDriven ?? [];
     info.agent = snap.agent ?? info.agent ?? null;
     info.reason = snap.reason;
     info.detail = snap.detail;
@@ -1335,7 +1661,10 @@ export class SessionManager {
     );
   }
 
-  /** `events.jsonl`: new assistant message ids, tool changes, new anomalies. */
+  /**
+   * `events.jsonl`: new assistant message ids, safe-list boot dialogs claudish answered, tool
+   * changes, new anomalies.
+   */
   private logPaneFacts(entry: SessionEntry, snap: PaneSnapshot): void {
     const at = new Date().toISOString();
     const ids = entry.session?.assistantMessageIds() ?? [];
@@ -1343,6 +1672,18 @@ export class SessionManager {
       this.appendEvent(entry, {
         type: "assistant",
         message: { id: ids[entry.assistantIdsLogged] },
+        at,
+      });
+    }
+    const driven = snap.dialogsDriven ?? [];
+    for (; entry.dialogsDrivenLogged < driven.length; entry.dialogsDrivenLogged++) {
+      const d = driven[entry.dialogsDrivenLogged];
+      if (!d) continue;
+      this.appendEvent(entry, {
+        type: "dialog",
+        action: "driven",
+        name: d.name,
+        chosen: d.chosen,
         at,
       });
     }
@@ -1374,7 +1715,50 @@ export class SessionManager {
     if (!r.ok) return { success: false, reason: r.reason, state: entry.session.snapshot().state };
     entry.info.shape = "interactive";
     this.applySnapshot(entry, entry.session.snapshot());
+    entry.promptSummary ??= promptSummaryOf(text);
+    this.feed?.changed(targetOfSession(sessionId), true);
     return { success: true, queued: r.queued };
+  }
+
+  /**
+   * Answer the boot dialog a session waits on (AWAITING_DIALOG) with the option labelled
+   * `option` (`PaneSession.answerDialog`), and record the answer in `events.jsonl`. `dialogId`
+   * must be the waiting dialog's id (`dialog_changed` otherwise). A disk-recovered or unknown
+   * session answers `unknown_session`.
+   */
+  async answerDialog(
+    sessionId: string,
+    option: string,
+    dialogId: string
+  ): Promise<AnswerDialogResult> {
+    const entry = this.liveEntry(sessionId);
+    if (!entry) return { success: false, reason: "unknown_session", state: null };
+    const session = entry.session;
+    if (!session) {
+      const reason = isTerminalState(entry.info.state) ? "terminal" : "no_dialog";
+      return { success: false, reason, state: entry.info.state };
+    }
+    const header = session.snapshot().dialog?.header ?? null;
+    const r = await session.answerDialog(option, dialogId);
+    const snap = session.snapshot();
+    this.applySnapshot(entry, snap);
+    if (!r.ok)
+      return {
+        success: false,
+        reason: r.reason,
+        state: snap.state,
+        ...(r.options ? { options: r.options } : {}),
+        ...(r.dialog ? { dialog: slotDialogOf(r.dialog) } : {}),
+      };
+    this.appendEvent(entry, {
+      type: "dialog",
+      action: "answered",
+      header,
+      chosen: r.chosen,
+      at: new Date().toISOString(),
+    });
+    this.feed?.changed(targetOfSession(sessionId), true);
+    return { success: true, chosen: r.chosen, state: snap.state };
   }
 
   /** Answer prose. Falls back to `<sessionsDir>/<id>/output.log` for a session not in memory. */
@@ -1437,6 +1821,8 @@ export class SessionManager {
       captureSource: info.captureSource,
       turnSource: info.turnSource,
       ...this.paneFacts(entry),
+      ...(info.dialog ? { dialog: info.dialog } : {}),
+      ...(info.dialogsDriven?.length ? { dialogsDriven: info.dialogsDriven } : {}),
       recentEvents: limit === 0 ? [] : entry.eventRing.slice(-limit),
       eventsTotal: entry.eventRing.length,
       upstreamErrors: readTailLines(entry.upstreamErrorLogPath, UPSTREAM_ERROR_TAIL_BYTES),
@@ -1521,24 +1907,56 @@ export class SessionManager {
    * `ContractErrorException`: `unknown_session`, `resize_unsupported`,
    * `delivery_unavailable`.
    */
-  async resizeSession(sessionId: string, cols: number, rows: number): Promise<ResizeResult> {
+  async resizeSession(
+    sessionId: string,
+    cols: number,
+    rows: number,
+    caller: ClaimCaller = MCP_CALLER
+  ): Promise<ResizeResult> {
     const entry = this.liveEntry(sessionId);
     if (!entry) throw unknownSession(sessionId);
+    const target = targetOfSession(sessionId);
+    const stamp = (r: ResizeResult): ResizeResult =>
+      this.claims ? this.claims.stamp(r, target, caller) : r;
     if (!entry.session) {
       if (isTerminalState(entry.info.state))
-        return {
+        return stamp({
           session_id: sessionId,
           cols: DEFAULT_PANE_COLS,
           rows: DEFAULT_PANE_ROWS,
           changed: false,
           seq: 0,
-        };
+        });
+      this.claims?.claim(target, caller);
       const size = clampPaneSize(cols, rows);
       entry.requestedSize = size;
-      return { session_id: sessionId, ...size, changed: true, seq: 0, pending: true };
+      return stamp({ session_id: sessionId, ...size, changed: true, seq: 0, pending: true });
     }
+    if (!isTerminalState(entry.session.snapshot().state)) this.claims?.claim(target, caller);
     const r = await entry.session.resize(cols, rows);
-    return { session_id: sessionId, ...r };
+    return stamp({ session_id: sessionId, ...r });
+  }
+
+  /**
+   * Scroll a session's transcript view (§8 G): `by` rows (negative = older, a target
+   * ± 1 row, clamped to MAX_SCROLL_ROWS) or `to:"end"`, as wheel / ctrl-End bytes the
+   * child's Claude Code reads as scrolling, never as typing. Mirrors `resizeSession`'s
+   * addressing. Throws `ContractErrorException`: `unknown_session`, and
+   * `scroll_unavailable` while the pane is still starting or finished, or the pane
+   * refuses (`PaneSession.scroll`). Nothing is queued.
+   */
+  async scrollSession(sessionId: string, req: ScrollRequest): Promise<ScrollResult> {
+    const entry = this.liveEntry(sessionId);
+    if (!entry) throw unknownSession(sessionId);
+    if (!entry.session)
+      throw new ContractErrorException(
+        "scroll_unavailable",
+        isTerminalState(entry.info.state)
+          ? "the session has finished"
+          : "the session is still starting"
+      );
+    const r = await entry.session.scroll(req);
+    return { session_id: sessionId, seq: r.seq };
   }
 
   /**
@@ -1549,13 +1967,146 @@ export class SessionManager {
   captureSession(
     sessionId: string,
     sinceSeq?: number,
-    spans?: boolean
+    spans?: boolean,
+    caller: ClaimCaller = MCP_CALLER
   ): CaptureResult | CaptureUnchanged {
     const entry = this.liveEntry(sessionId);
     if (!entry) throw unknownSession(sessionId);
-    if (!entry.session)
-      return sinceSeq === 0 ? { unchanged: true, seq: 0, final: true } : blankFinalCapture();
-    return entry.session.capture(sinceSeq, { spans: spans === true });
+    const answer: CaptureResult | CaptureUnchanged = !entry.session
+      ? sinceSeq === 0
+        ? { unchanged: true, seq: 0, final: true }
+        : blankFinalCapture()
+      : entry.session.capture(sinceSeq, { spans: spans === true });
+    if (!this.claims) return answer;
+    const target = targetOfSession(sessionId);
+    this.claims.renewFromCapture(target, caller);
+    return this.claims.stamp(answer, target, caller);
+  }
+
+  /**
+   * The session's conversation as plain text lines (§8 H, `transcript_session`), from its
+   * Claude Code transcript, after the cursor `since`. A READER: the live entry, else the
+   * session's directory (`meta.json`, or `spawn.json` alone for a session running under
+   * another server or whose owner died), so it answers for as long as `get_output` does.
+   * Read only: it reads `PaneSession.snapshot()` and files, and changes no record.
+   * `final` needs the writer provably gone BEFORE the read. Throws
+   * `ContractErrorException`: `unknown_session`; `invalid_args` for a cursor from another
+   * transcript, past the end, or off a line start.
+   */
+  transcriptSession(sessionId: string, since?: TranscriptCursor): TranscriptResult {
+    const address = { session_id: sessionId };
+    const entry = this.sessions.get(sessionId);
+    const src = entry ? this.liveTranscriptSource(entry) : this.diskTranscriptSource(sessionId);
+    if (!src) throw unknownSession(sessionId);
+    return transcriptAnswer(src, since, address);
+  }
+
+  /**
+   * What a replay of this session needs, from the transcript verb's own lookup, so eviction,
+   * the disk records and the team-directory refusal stay one rule. The working directory: the
+   * live entry's, else the record's, else the transcript's first records. A reader, like
+   * `transcriptSession`. Throws `unknown_session`.
+   */
+  replayTarget(sessionId: string): ReplayTarget {
+    const entry = this.sessions.get(sessionId);
+    const src = entry ? this.liveTranscriptSource(entry) : this.diskTranscriptSource(sessionId);
+    if (!src) throw unknownSession(sessionId);
+    const recorded = entry ? entry.cwd : (src as DiskTranscriptSource).cwd;
+    const { transcriptPath, sessionUuid, writerGone, projectsRoot } = src;
+    const model = entry ? entry.info.model : (this.loadDiskRecord(sessionId)?.info.model ?? null);
+    const head =
+      !recorded && transcriptPath && isUuid(sessionUuid)
+        ? transcriptHeadCwd(transcriptPath, sessionUuid, projectsRoot)
+        : null;
+    return {
+      claudeSessionId: sessionUuid,
+      transcriptPath,
+      writerGone,
+      cwd: recorded || head,
+      of: { session_id: sessionId },
+      model,
+      projectsRoot,
+    };
+  }
+
+  /** A live entry's transcript source. Gone = terminal AND the reap verified (or never spawned). */
+  private liveTranscriptSource(entry: SessionEntry): TranscriptSource {
+    const writerGone = entry.session
+      ? isTerminalState(entry.session.snapshot().state) && entry.reapVerified
+      : isTerminalState(entry.info.state);
+    return {
+      transcriptPath: entry.info.transcriptPath || null,
+      sessionUuid: entry.info.claudeSessionId || null,
+      writerGone,
+      projectsRoot: entry.projectsRoot,
+    };
+  }
+
+  /**
+   * A disk record's transcript source (§ 2.1, § 2.4), or null when there is no session
+   * directory (or it is a team run's). The writer's liveness is read FIRST, the file last.
+   *
+   * - `meta.json` parses: gone when its RAW state is terminal and `completedAt` (else the
+   *   `meta.json` mtime) is at least the grace old AND the transcript has had no write
+   *   within the grace. The owner's pid is not consulted.
+   * - `spawn.json` alone: gone only when its `mcpPid` is provably dead (ESRCH) — or is this
+   *   process, which no longer holds the session — and the transcript (else `spawn.json`)
+   *   has been quiet for the grace. Unknown liveness is never gone.
+   *
+   * The path: the stored one when it exists, else re-derived from the recorded cwd, else
+   * one level of search for `<uuid>.jsonl` under the projects directory.
+   */
+  private diskTranscriptSource(sessionId: string): DiskTranscriptSource | null {
+    const sessionDir = this.diskSessionDir(sessionId);
+    if (sessionDir === null) return null;
+    try {
+      if (!statSync(sessionDir).isDirectory()) return null;
+    } catch {
+      return null;
+    }
+    const spawnPath = join(sessionDir, "spawn.json");
+    const metaPath = join(sessionDir, "meta.json");
+    const spawnRecord = readJsonObject(spawnPath, META_READ_LIMIT);
+    if (spawnRecord?.kind === "team") return null;
+    const meta = readJsonObject(metaPath, META_READ_LIMIT);
+    if (meta?.kind === "team") return null;
+    const uuid =
+      metaString(meta?.claudeSessionId) ?? metaString(spawnRecord?.claudeSessionId) ?? null;
+    const now = Date.now();
+
+    let writerGone: boolean;
+    let transcriptPath: string | null = null;
+    const cwd = meta !== null ? metaString(meta.cwd) : undefined;
+    // the child resolved its config dir against its own working directory
+    const projectsRoot = projectsDir(this.parentEnv, cwd ?? process.cwd());
+    if (meta !== null) {
+      const completedAt = metaString(meta.completedAt);
+      const endedMs = completedAt ? Date.parse(completedAt) : Number.NaN;
+      const age = Number.isFinite(endedMs) ? now - endedMs : fileAgeMs(metaPath, now);
+      if (uuid) {
+        const stored = metaString(meta.transcriptPath);
+        if (stored && existsSync(stored)) transcriptPath = stored;
+        else if (cwd) transcriptPath = transcriptPathFor(cwd, uuid, projectsRoot);
+        else transcriptPath = locateTranscriptByUuid(projectsRoot, uuid);
+      }
+      // the owner's pid is not consulted: a final record means the session finished. A
+      // transcript written within the grace means its writer is still alive.
+      writerGone =
+        rawStateTerminal(meta) &&
+        age !== null &&
+        age >= this.transcriptGraceMs &&
+        transcriptQuiet(transcriptPath, now, this.transcriptGraceMs);
+    } else {
+      const pid = spawnRecord?.mcpPid;
+      const liveness = pid === process.pid ? "dead" : writerLiveness(pid);
+      if (uuid) transcriptPath = locateTranscriptByUuid(projectsRoot, uuid);
+      // the quiet window is read AFTER the pid check
+      const quiet =
+        (transcriptPath !== null ? fileAgeMs(transcriptPath, now) : null) ??
+        fileAgeMs(spawnPath, now);
+      writerGone = liveness === "dead" && quiet !== null && quiet >= this.transcriptGraceMs;
+    }
+    return { transcriptPath, sessionUuid: uuid, writerGone, projectsRoot, cwd: cwd ?? null };
   }
 
   /**
@@ -1580,9 +2131,42 @@ export class SessionManager {
       this.refresh(entry);
       if (!includeCompleted && isTerminalState(entry.info.state)) continue;
       const info = { ...entry.info };
-      rows.push(sessionRowOf(info, upstreamRecordsFor(info, entry.upstreamErrorLogPath)));
+      rows.push(
+        sessionRowOf(
+          info,
+          upstreamRecordsFor(info, entry.upstreamErrorLogPath),
+          this.claims?.holderForMcp(targetOfSession(info.sessionId)) ?? null
+        )
+      );
     }
     return rows;
+  }
+
+  /** One `list_sessions` row of a held session, with the holder's absolute name; null when not held. */
+  sessionRow(sessionId: string): SessionRow | null {
+    const entry = this.sessions.get(sessionId);
+    if (!entry) return null;
+    this.refresh(entry);
+    const info = { ...entry.info };
+    return sessionRowOf(
+      info,
+      upstreamRecordsFor(info, entry.upstreamErrorLogPath),
+      this.claims?.holder(targetOfSession(sessionId)) ?? null
+    );
+  }
+
+  /** What a local client reads beside the row; null when the session is not held. */
+  viewDetail(sessionId: string): ViewDetail | null {
+    const entry = this.sessions.get(sessionId);
+    if (!entry) return null;
+    const snap = entry.session?.snapshot() ?? null;
+    return {
+      prompt_summary: entry.promptSummary,
+      prompts_sent: snap?.promptsSent ?? (entry.promptSummary === null ? 0 : 1),
+      pending_inputs: snap?.pendingInputs ?? entry.info.pendingInputs,
+      subagents: snap?.subagents ?? [],
+      magmux: snap ? { pane_id: snap.paneId, view_socket: snap.viewSockPath ?? null } : null,
+    };
   }
 
   /** A single session's info; falls back to `<sessionsDir>/<id>/meta.json`. */
@@ -1594,13 +2178,30 @@ export class SessionManager {
   }
 
   /**
+   * A `list_sessions` row rebuilt from `<sessionsDir>/<id>/`, for a session this process does not
+   * hold (a finished one an earlier server ran, or one this server evicted); null when there is
+   * no record, or the directory is a team run's.
+   */
+  diskSessionRow(sessionId: string): SessionRow | null {
+    const record = this.loadDiskRecord(sessionId);
+    if (!record) return null;
+    const info = record.info;
+    return sessionRowOf(
+      info,
+      upstreamRecordsFor(info, join(record.sessionDir, "upstream-errors.jsonl"))
+    );
+  }
+
+  /**
    * Settle every live session CANCELLED (process shutdown): each closes its open wait
    * (`to:"cancelled"`) and writes its `meta.json` on that transition, before this
    * resolves. The pane registry's `reapAllPanes` does the killing; a test that wants the
    * panes gone awaits its own no-orphan check.
    */
   async shutdownAll(): Promise<void> {
-    // A pane still starting would otherwise be skipped here and run on unsettled.
+    // Set first: a start entering from here on refuses before any pane. A pane still
+    // starting would otherwise be skipped here and run on unsettled.
+    this.shuttingDown = true;
     await Promise.all([...this.pendingStarts]);
     const pending: Promise<unknown>[] = [];
     for (const entry of this.sessions.values()) {
@@ -1610,6 +2211,9 @@ export class SessionManager {
       pending.push(session.terminal.catch(() => undefined));
     }
     await Promise.all(pending);
+    // Each terminal transition ended its `output.log`; resolve only once the last text is
+    // on disk and the descriptor is closed.
+    await Promise.all([...this.sessions.values()].map((entry) => entry.outputLogClosed));
   }
 
   // ─── Internal: the read-only disk fallback ───────────────────────────────
@@ -1690,7 +2294,7 @@ export class SessionManager {
     const stored = metaString(meta?.transcriptPath) ?? "";
     const cwd = metaString(meta?.cwd);
     if (stored && existsSync(stored)) return stored;
-    if (cwd && uuid) return transcriptPathFor(cwd, uuid, projectsDir(this.parentEnv));
+    if (cwd && uuid) return transcriptPathFor(cwd, uuid, projectsDir(this.parentEnv, cwd));
     return stored;
   }
 
@@ -1875,7 +2479,8 @@ export class SessionManager {
 
   /**
    * The wait log's two hooks (§20.1): one `open` line when the wire state enters
-   * AWAITING_INPUT or AWAITING_PERMISSION, one `closed` line when it leaves both. Driven
+   * AWAITING_INPUT, AWAITING_PERMISSION or AWAITING_DIALOG, one `closed` line when it leaves
+   * them. Driven
    * by the pane's `onTransition`, which reports the NET change of one step, so a turn
    * that settles with a send queued (RUNNING → IDLE → ADMITTING) opens no wait. The
    * phase table has no wait-to-wait edge, so `to` is never `waiting_for_input`.
@@ -1932,9 +2537,7 @@ export class SessionManager {
   /** Drop a terminal session from the map after its retention window (memory only). */
   private scheduleEviction(entry: SessionEntry): void {
     if (entry.evictHandle) return;
-    entry.evictHandle = setTimeout(() => {
-      this.sessions.delete(entry.info.sessionId);
-    }, this.terminalRetentionMs);
+    entry.evictHandle = setTimeout(() => this.evict(entry), this.terminalRetentionMs);
     // Never a reason for the MCP server to stay alive.
     entry.evictHandle.unref?.();
     this.evictOldestTerminal();
@@ -1947,8 +2550,16 @@ export class SessionManager {
     terminal.sort((a, b) => (a.info.completedAt ?? "").localeCompare(b.info.completedAt ?? ""));
     for (const victim of terminal.slice(0, terminal.length - MAX_TERMINAL_SESSIONS)) {
       if (victim.evictHandle) clearTimeout(victim.evictHandle);
-      this.sessions.delete(victim.info.sessionId);
+      this.evict(victim);
     }
+  }
+
+  private evict(entry: SessionEntry): void {
+    this.sessions.delete(entry.info.sessionId);
+    this.stopTokenWatch(entry);
+    const target = targetOfSession(entry.info.sessionId);
+    this.claims?.forget(target);
+    this.feed?.removed(target, "evicted");
   }
 
   private get activeSessions(): number {
@@ -1959,7 +2570,7 @@ export class SessionManager {
 }
 
 function isWaiting(s: SlotState): boolean {
-  return s === "AWAITING_INPUT" || s === "AWAITING_PERMISSION";
+  return s === "AWAITING_INPUT" || s === "AWAITING_PERMISSION" || s === "AWAITING_DIALOG";
 }
 
 /**
@@ -1985,6 +2596,19 @@ function diskState(meta: Record<string, unknown> | null): {
   if (state === "CANCELLED") return { state, reason: "cancelled" };
   if (state === "TIMEOUT") return { state, reason: "timeout" };
   return { state, reason: null };
+}
+
+/**
+ * Whether a `meta.json`'s RAW recorded state is terminal: the pane generation's `state`,
+ * else 10.4.0's `status`. Unlike `diskState`, an unknown or non-terminal value is NOT
+ * terminal (`transcript_session` must never call a running writer gone).
+ */
+function rawStateTerminal(meta: Record<string, unknown>): boolean {
+  const raw = meta.state;
+  if (typeof raw === "string" && (SLOT_STATES as readonly string[]).includes(raw))
+    return isTerminalState(raw as SlotState);
+  const status = typeof meta.status === "string" ? STATE_OF_10_4_STATUS[meta.status] : undefined;
+  return status !== undefined && isTerminalState(status);
 }
 
 /**
@@ -2038,6 +2662,7 @@ function diskInfo(d: {
     recent: null,
     agentRequested: metaString(meta?.agentRequested) ?? metaString(spawnRecord?.agentRequested),
     agent: metaString(meta?.agent),
+    taskType: metaString(meta?.taskType) ?? metaString(spawnRecord?.taskType),
     reason,
     detail: meta === null ? NO_TERMINAL_RECORD : metaString(meta.detail),
     pendingInputs: 0,

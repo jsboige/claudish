@@ -5,22 +5,57 @@
  * Does NOT own: message conversion, tool format, pricing (those are ModelAdapter concerns).
  */
 
-import type { RequestAuth } from "../../auth/credentials/types.js";
+import type { EffortLevel } from "../../adapters/base-api-format.js";
+import type { RequestAuth, RequestAuthContext } from "../../auth/credentials/types.js";
 
 /**
  * The auth ONE request signs with, held in a request-local by ComposedHandler.
  *
  * A transport that mints a per-request artifact (`openai-codex`) returns it from
- * `refreshAuth`/`forceRefreshAuth`, and ComposedHandler hands it back to
- * `transformPayload`, `getEndpoint` and `getHeaders`. Every auth-dependent value
- * of the request is then computed from this one artifact, never from a field on
- * the transport instance, which concurrent requests on one handler share (one
- * request's refresh could otherwise change what another request signs with).
+ * `signRequest`/`refreshAuth`/`forceRefreshAuth`, and ComposedHandler hands it
+ * back to `transformPayload`, `getEndpoint` and `getHeaders`. Every
+ * auth-dependent value of the request is then computed from this one artifact,
+ * never from a field on the transport instance, which concurrent requests on
+ * one handler share (one request's refresh could otherwise change what another
+ * request signs with; with an account pool, one request could sign with
+ * another's ACCOUNT).
  *
  * `auth === null` ⇒ the transport's base (api-key) path.
  */
 export interface AuthBinding {
   readonly auth: RequestAuth | null;
+}
+
+/**
+ * What a caller may ask of {@link ProviderTransport.signRequest}.
+ *
+ * Deliberately open to extension: the account pool adds `exclude`/`pin` here so
+ * a quota rotation can ask for "anything but this account". Everything is
+ * optional, so `signRequest({})` is the ordinary request-time call.
+ */
+export interface SignRequestContext extends Omit<RequestAuthContext, "model"> {
+  /**
+   * Force a token exchange rather than accepting whatever is cached.
+   *
+   * Set by the 401 retry: upstream has just rejected the bearer we signed with,
+   * so a cached token is worthless however fresh its stated expiry is.
+   */
+  forceRefresh?: boolean;
+}
+
+/**
+ * What ComposedHandler hands {@link ProviderTransport.forceRefreshAuth} on a 401.
+ *
+ * `rejectedHeaders` are the headers of the request the upstream just rejected,
+ * so a transport holding several credentials can tell a stale failure (its
+ * credential already changed) from one that names the credential it holds now.
+ * The rest is the request's signing state, for a transport whose 401 re-sign
+ * goes through `signRequest` (`openai-codex`): the account to stay on (`pin`),
+ * the artifact that was rejected, and the `requireOAuth` latch, so the ONE 401
+ * re-sign path is also the pool's.
+ */
+export interface ForceRefreshContext extends Omit<SignRequestContext, "forceRefresh"> {
+  rejectedHeaders?: Record<string, string>;
 }
 
 /** The wire format used for streaming responses */
@@ -70,8 +105,11 @@ export interface ProviderTransport {
   /**
    * Get the full API endpoint URL for a request.
    *
-   * `binding` is the request's auth binding (from `refreshAuth`); a transport
-   * that returns one reads auth from it ONLY. Optional, so transports that bind
+   * `binding` is the request's auth binding (from `signRequest` or
+   * `refreshAuth`); a transport that returns one reads auth from it ONLY. A
+   * handler instance and its transport are shared across concurrent turns, so
+   * anything auth-derived that lives on `this` is read back after an `await` by
+   * whichever request got there second. Optional, so transports that bind
    * nothing ignore it.
    */
   readonly clientAttribution?: boolean;
@@ -90,6 +128,9 @@ export interface ProviderTransport {
   /**
    * Get HTTP headers (may be async for OAuth token refresh).
    *
+   * BOTH parameters are per-request, and neither may be read back off the
+   * transport instance — one transport serves overlapping requests.
+   *
    * `claudeRequest` is the ORIGINAL inbound Claude-format body, for a header that
    * carries conversation identity (OpenCode Zen's `x-opencode-session`). Besides
    * `transformPayload`, this is the only hook that can see that identity, and the
@@ -99,7 +140,9 @@ export interface ProviderTransport {
    * `classifyTerminalError` below). Optional, so existing implementers that
    * ignore it are untouched.
    *
-   * `binding`: the request's auth binding, as for `getEndpoint`.
+   * `binding`: the request's auth binding, as for `getEndpoint`. A transport
+   * that reads a cached artifact off itself instead can sign one request with
+   * another's credential once several accounts exist.
    */
   getHeaders(claudeRequest?: unknown, binding?: AuthBinding): Promise<Record<string, string>>;
 
@@ -114,9 +157,11 @@ export interface ProviderTransport {
   /**
    * Extra fields to merge into the request payload.
    * Used for provider-specific keys like `extra_headers` (LiteLLM),
-   * `provider` overrides (OpenRouter), etc.
+   * `provider` overrides (OpenRouter), etc. Async because a transport may need
+   * I/O to decide the fields: the local transport probes to detect an Ollama
+   * backend before setting num_ctx.
    */
-  getExtraPayloadFields?(): Record<string, any>;
+  getExtraPayloadFields?(): Promise<Record<string, any>>;
 
   /**
    * Optional request queue for rate limiting / concurrency control.
@@ -134,10 +179,17 @@ export interface ProviderTransport {
    * marked cascade-step attempt: on expiry the transport rejects with
    * `StepBusyError` and ComposedHandler answers a labeled 529 + skip header.
    * Undefined (nominal, walk, non-cascade, tests) keeps the unbounded FIFO.
+   *
+   * `opts.request` is the request's own transport value: what
+   * {@link transformPayload} returned, or, for a transport without one, the
+   * payload {@link serializeBody} first received. One transport instance
+   * serves overlapping requests, so a transport that keeps per-request state
+   * (a retry body, the id it sent) looks it up by this value, never by "the
+   * last transform" or "the last serialize".
    */
   enqueueRequest?(
     fetchFn: () => Promise<Response>,
-    opts?: { signal?: AbortSignal; busyWaitMs?: number }
+    opts?: { signal?: AbortSignal; busyWaitMs?: number; request?: unknown }
   ): Promise<Response>;
 
   /**
@@ -147,9 +199,39 @@ export interface ProviderTransport {
    * A transport that returns an `AuthBinding` binds the request to that
    * artifact: ComposedHandler passes it to every later auth-dependent call of
    * the same request. `void` ⇒ a legacy transport with nothing to bind.
+   *
+   * ComposedHandler prefers {@link signRequest} where a transport implements
+   * both: `refreshAuth` takes no signing context, so it cannot carry the
+   * request's `requireOAuth` latch or account selection.
    */
   // biome-ignore lint/suspicious/noConfusingVoidType: legacy transports return Promise<void>, which `undefined` would reject
   refreshAuth?(): Promise<AuthBinding | void>;
+
+  /**
+   * Resolve this request's credential and RETURN it, instead of caching it on
+   * the transport.
+   *
+   * The artifact is then threaded explicitly through `transformPayload` /
+   * `getEndpoint` / `getHeaders`, which is what makes a shared transport safe
+   * under concurrency: two turns in flight hold two artifacts, and neither can
+   * read the other's after an `await`.
+   *
+   * It must NOT swallow errors. "There is no OAuth here" is expressed by the
+   * credential layer returning an api-key artifact, never by a `catch` that
+   * degrades to the metered path — see `openai-codex.ts` for the money-losing
+   * version of that mistake.
+   */
+  signRequest?(ctx: SignRequestContext): Promise<RequestAuth>;
+
+  /**
+   * Does this provider have a subscription ACCOUNT POOL configured?
+   *
+   * Read by the handler's redundant net: with a pool configured, an artifact
+   * that is not `arm: "oauth"` is an internal failure, not a fallback, and the
+   * request must fail visibly rather than sign against a metered host.
+   * Configuration-only — never an I/O question.
+   */
+  poolConfigured?(): boolean;
 
   /**
    * Force refresh auth credentials after a 401 response.
@@ -157,13 +239,12 @@ export interface ProviderTransport {
    * ComposedHandler calls this automatically on 401 and retries the request.
    * A returned binding REPLACES the request's binding for the retry.
    *
-   * `ctx.rejectedHeaders` are the headers of the request the upstream just
-   * rejected, so a transport holding several credentials can tell a stale
-   * failure (its credential already changed) from one that names the
-   * credential it holds now.
+   * The ONE 401 re-sign path: a transport that signs through `signRequest`
+   * implements this as a forced `signRequest`, with the request's signing
+   * state from `ctx` ({@link ForceRefreshContext}).
    */
   forceRefreshAuth?(
-    ctx?: { rejectedHeaders?: Record<string, string> }
+    ctx?: ForceRefreshContext
     // biome-ignore lint/suspicious/noConfusingVoidType: legacy transports return Promise<void>, which `undefined` would reject
   ): Promise<AuthBinding | void>;
 
@@ -221,6 +302,16 @@ export interface ProviderTransport {
   transformPayload?(payload: any, claudeRequest?: any, binding?: AuthBinding): any;
 
   /**
+   * Pin the `--effort` level for every request this transport sends.
+   *
+   * ComposedHandler calls it once, beside the dialect pin, when `--effort` is
+   * set. Only a transport that encodes the level outside the body the dialect
+   * builds implements it (Antigravity chooses the model id by level); the pin
+   * outranks the level each Claude request carries.
+   */
+  setEffortOverride?(level: EffortLevel): void;
+
+  /**
    * Serialize the request payload to wire bytes.
    *
    * DEFAULT-PRESERVING BY CONSTRUCTION: not implementing this (or returning
@@ -239,8 +330,11 @@ export interface ProviderTransport {
    * is a transport hook.
    *
    * Called after `transformPayload`, so it sees the final payload.
+   * `request` is the request's transport value (see {@link enqueueRequest});
+   * a re-encode after parameter recovery passes the same value with the new
+   * payload, so per-request state stays keyed to one request.
    */
-  serializeBody?(payload: any): { body: SerializedBody; contentType: string };
+  serializeBody?(payload: any, request?: unknown): { body: SerializedBody; contentType: string };
 
   /**
    * Optional: credential values this transport sends OUTSIDE the headers that
@@ -263,6 +357,13 @@ export interface ProviderTransport {
   getRequestInit?(): Record<string, any>;
 
   /**
+   * The HTTP client for this transport's requests, in place of the runtime's
+   * `fetch`. For a backend whose own client writes a request head `fetch`
+   * cannot reproduce (header order, no `Accept`, a chunked body).
+   */
+  fetch?(url: string, init: RequestInit): Promise<Response>;
+
+  /**
    * Dynamic context window discovered at runtime (e.g., from local model API).
    * ComposedHandler calls this after refreshAuth to update TokenTracker.
    */
@@ -272,8 +373,11 @@ export interface ProviderTransport {
    * Active model name after fallback (e.g., capacity exhaustion triggered a model switch).
    * If set, the composed handler writes this to the token file so the status line
    * shows the actual model being used, not the originally requested one.
+   * `request` is the transport value of the request asked about (see
+   * {@link enqueueRequest}); a transport that keeps per-request state answers
+   * for that request.
    */
-  getActiveModelName?(): string | undefined;
+  getActiveModelName?(request?: unknown): string | undefined;
 
   /**
    * Get quota remaining fraction (0-1) for a specific model.

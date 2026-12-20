@@ -13,6 +13,7 @@
 
 import { locateBox } from "./box-locate.js";
 import type { SpanRun } from "./contract.js";
+import type { GateDialogKind } from "./input-gate.js";
 import { type ScreenState, boxTopRow, isBoxRule } from "./screen-model.js";
 
 export type NamedDialog = "onboarding" | "trust" | "bypass" | "api_key";
@@ -30,6 +31,9 @@ export type BootReading =
 export const NAMED_DIALOGS: ReadonlyArray<{ name: NamedDialog; marker: string }> = [
   { name: "onboarding", marker: "Choose the text style" },
   { name: "trust", marker: "Is this a project you created or one you trust" },
+  // 2.1.333 asks this of an `--add-dir` directory not yet trusted ("Adding a new directory:");
+  // magmux files it under `select`.
+  { name: "trust", marker: "Is this a directory you created or one you trust" },
   { name: "bypass", marker: "running in Bypass Permissions mode" },
   // Not recaptured on 2.1.290 (needs a foreign route with ANTHROPIC_API_KEY set);
   // verbatim 2.1.287 text from research-scratch/run-empty-config5-claudish-foreign.txt.
@@ -100,6 +104,24 @@ function squash(s: string): string {
 }
 
 /**
+ * `line` as the history draws it: Claude Code renders a submitted line as markdown, so a PAIRED
+ * inline mark (a code span, `**strong**`, `*emphasis*`, `~~strike~~`, `~strike~`) shows only
+ * its content. An unpaired mark is drawn as typed: `*42` stays `*42`, `***` stays `***`.
+ */
+export function renderedInline(line: string): string {
+  return line
+    .replace(/(`+)(?!`)([\s\S]*?[^`])\1(?!`)/g, "$2")
+    .replace(/\*\*(?=\S)([\s\S]*?\S)\*\*/g, "$1")
+    .replace(/\*(?=[^\s*])([^*]*?[^\s*])?\*/g, (m, inner: string | undefined) =>
+      inner === undefined ? m : inner
+    )
+    .replace(/~~(?=\S)([\s\S]*?\S)~~/g, "$1")
+    .replace(/~(?=[^\s~])([^~]*?[^\s~])?~/g, (m, inner: string | undefined) =>
+      inner === undefined ? m : inner
+    );
+}
+
+/**
  * How many leading characters of a typed line identify it on screen: `min(40, cols − 4)`,
  * compared with whitespace removed and across wrapped rows (`echoAt`, `boxStartsWith`).
  */
@@ -139,29 +161,105 @@ export function boxStartsWith(box: InputBox, head: string): boolean {
 }
 
 /**
- * Row `i` is the echo of a submitted line starting with `head`: `❯ ` with an ASCII space
- * (the box prompt is `❯` + NO-BREAK SPACE, so the box itself never matches), followed by
- * its two-space continuation rows when the echo wraps, compared with whitespace removed.
+ * Row `i` is the echo of the submitted `line` (its first `headLength` characters): `❯ ` with an
+ * ASCII space (the box prompt is `❯` + NO-BREAK SPACE, so the box itself never matches),
+ * followed by its two-space continuation rows when the echo wraps, compared with whitespace
+ * removed. The echo is drawn markdown-rendered, so the line is compared as typed and as
+ * rendered (`renderedInline`), never with a lone mark dropped: `Use value *42` and
+ * `Use value 42` are two lines. A head with nothing left to compare never matches.
  * At 120 columns a prompt whose third word is a long path echoes as `❯ Use the Write tool
  * to create the file` alone, the path on the next row (`size-120x40-permission-…`).
  */
-export function echoAt(lines: readonly string[], i: number, head: string): boolean {
+export function echoAt(
+  lines: readonly string[],
+  i: number,
+  line: string,
+  headLength = Number.POSITIVE_INFINITY
+): boolean {
   const first = lines[i] ?? "";
   if (!first.startsWith("❯ ")) return false;
-  const want = squash(head);
+  const wants = [line, renderedInline(line)]
+    .map((l) => squash(l.slice(0, headLength)))
+    .filter((w) => w.length > 0);
+  if (wants.length === 0) return false;
+  const longest = Math.max(...wants.map((w) => w.length));
   let got = squash(first.slice(2));
-  for (let j = i + 1; got.length < want.length && j < lines.length; j++) {
+  for (let j = i + 1; got.length < longest && j < lines.length; j++) {
     const row = lines[j] ?? "";
     if (!/^ {2}\S/.test(row)) break;
     got += squash(row);
   }
-  return got.startsWith(want);
+  return wants.some((w) => got.startsWith(w));
 }
 
-/** Some row is the echo of a submitted line starting with `head`. */
-export function hasEcho(lines: readonly string[], head: string): boolean {
-  for (let i = 0; i < lines.length; i++) if (echoAt(lines, i, head)) return true;
+/** Some row is the echo of the submitted `line` (its first `headLength` characters). */
+export function hasEcho(
+  lines: readonly string[],
+  line: string,
+  headLength = Number.POSITIVE_INFINITY
+): boolean {
+  for (let i = 0; i < lines.length; i++) if (echoAt(lines, i, line, headLength)) return true;
   return false;
+}
+
+/** The echo starting at row `i` (`❯ ` and its two-space continuation rows), squashed; else null. */
+function squashedEchoAt(lines: readonly string[], i: number): string | null {
+  const first = lines[i] ?? "";
+  if (!first.startsWith("❯ ")) return null;
+  let got = squash(first.slice(2));
+  for (let j = i + 1; j < lines.length; j++) {
+    const row = lines[j] ?? "";
+    if (!/^ {2}\S/.test(row)) break;
+    got += squash(row);
+  }
+  return got;
+}
+
+/**
+ * Row `i` is the echo of the pointer `line`: the WHOLE line as the history draws it (its
+ * backticks rendered away, `renderedInline`), read across the echo's wrapped rows. Every
+ * pointer starts with the same words and the same turn directory, so only the whole line, with
+ * its own `turn-<n>.md` and the words after it, names the turn: an echo that quotes the path
+ * (`Please explain …/turn-2.md.`, `…/turn-2.md.bak`) is another line.
+ */
+function pointerEchoAt(lines: readonly string[], i: number, line: string): boolean {
+  return squashedEchoAt(lines, i)?.startsWith(squash(renderedInline(line))) ?? false;
+}
+
+/**
+ * The LAST echo row above `end` of `line`, or -1: for a pointer line (a file delivery, its
+ * `turnFile` given) the echo of the whole line (`pointerEchoAt`), for a typed line the echo of
+ * its first `headLength` characters (`echoAt`).
+ */
+function echoRowOf(
+  lines: readonly string[],
+  end: number,
+  line: string,
+  turnFile: string | null,
+  headLength = Number.POSITIVE_INFINITY
+): number {
+  const above = lines.slice(0, end);
+  for (let i = end - 1; i >= 0; i--)
+    if (turnFile === null ? echoAt(above, i, line, headLength) : pointerEchoAt(above, i, line))
+      return i;
+  return -1;
+}
+
+/**
+ * The screen shows `line` as submitted: an echo row above the box. A pointer line (its
+ * `turnFile` given) is known by its whole rendered line (`echoRowOf`). A typed line is known by its first
+ * 40 characters on the echo row.
+ */
+export function lineSubmittedOnScreen(
+  lines: readonly string[],
+  line: string,
+  turnFile: string | null
+): boolean {
+  if (turnFile === null) {
+    const head = line.slice(0, 40);
+    return lines.some((l) => l.startsWith(`❯ ${head}`));
+  }
+  return echoRowOf(lines, lines.length, line, turnFile) >= 0;
 }
 
 const MENU_ROW = /^\s{2}❯ \/\S|^\s{4}\/\S|^\s{4}[*+] \S/;
@@ -317,12 +415,14 @@ const NON_ANSWER_ROW =
  * Degraded-mode answer (C4): the `⏺` prose rows after the LAST echo of `echo` and
  * their indented continuations, minus tool rows, sub-result rows (`  ⎿ …`), collapsed
  * tool summaries (`  Ran 1 shell command`), working/finished rows and error rows (L14).
+ * A file delivery's echo (`turnFile` given) is found by its whole pointer line (`echoRowOf`), never by
+ * the first characters every pointer of a session shares.
  */
-export function screenAnswer(s: ScreenState, echo: string): string {
+export function screenAnswer(s: ScreenState, echo: string, turnFile: string | null = null): string {
   const lines = s.lines;
   const top = boxTopRow(lines, s.cols);
   const end = top >= 0 ? top : lines.length;
-  const start = echoRow(lines, end, echoHead(echo, s.cols)) + 1;
+  const start = echoRowOf(lines, end, echo, turnFile, echoHeadLength(s.cols)) + 1;
   if (start <= 0) return "";
   const out: string[] = [];
   let inProse = false;
@@ -332,13 +432,6 @@ export function screenAnswer(s: ScreenState, echo: string): string {
     if (row.text !== null) out.push(row.text);
   }
   return out.join("\n").trim();
-}
-
-/** The LAST echo row above `end` of a line starting with `head`, or -1. */
-function echoRow(lines: readonly string[], end: number, head: string): number {
-  const above = lines.slice(0, end);
-  for (let i = end - 1; i >= 0; i--) if (echoAt(above, i, head)) return i;
-  return -1;
 }
 
 /** One row of the degraded answer: its text (or null) and whether a prose block continues. */
@@ -397,6 +490,161 @@ export function nameBootScreen(s: ScreenState): Exclude<BootReading, { kind: "re
   if (named) return { kind: "dialog", name: named, text: screenText(s) };
   if (isUnnamedChoice(s.lines)) return { kind: "choice", text: screenText(s) };
   return { kind: "booting" };
+}
+
+/** Gate reasons that carry no dialog kind: a static screen under one is named from its words. */
+export const GATE_KINDLESS_REASONS: ReadonlySet<string> = new Set([
+  "starting",
+  "terminal_not_ready",
+  "no_input_box",
+]);
+
+/** A dialog drawn at boot in place of the input box, as read from its rows. */
+export interface BootDialog {
+  /** the first non-blank row of the dialog region, trimmed */
+  header: string;
+  /** the dialog region's non-blank rows, right-trimmed, joined by "\n" */
+  text: string;
+  /** the labels of the option block holding the one `❯` row */
+  options: string[];
+  /** index in `options` of the `❯` row: the option Enter picks now */
+  defaultIndex: number;
+}
+
+/**
+ * The boot dialogs claudish answers with their default, a CLOSED list. An entry is the dialog's
+ * header and its option labels as captured; it is added only with its captured screen in
+ * `test-fixtures/screens/`. Every option on screen must match one of `options`, and the `❯`
+ * row must match the first: the default claudish presses is the one that was read. Every
+ * other boot dialog is a question for the caller: an access decision (workspace trust, bypass
+ * permissions, an API key, an MCP server) must never be answered by claudish, and a dialog
+ * nobody has read is treated as one.
+ */
+export const SAFE_BOOT_DIALOGS: ReadonlyArray<{
+  name: string;
+  header: RegExp;
+  options: readonly RegExp[];
+}> = [
+  // An announcement of a new default; its `❯` row applies the announced default.
+  {
+    name: "autocompact_default",
+    header: /^Autocompact now defaults to \d+k tokens\b/,
+    options: [/^Apply \(all models\)$/, /^Apply \(.+ only\)$/, /^Keep \d+k$/],
+  },
+];
+
+/** The one label of a dialog whose only choice is the footer `Press Enter to continue`. */
+export const ENTER_ONLY_OPTION = "Enter";
+const ENTER_FOOTER = /^\s*Press Enter to continue\b/;
+
+/** An option row under the cursor: `❯ Apply`, ` ❯ No, exit`, never the box prompt (`❯` + NBSP). */
+const SELECTED_ROW = /^\s*❯(?! )(\s|$)/;
+
+/** An option label: the row with its cursor, its check mark and a leading `N.` removed. */
+function optionLabel(row: string): string {
+  return row
+    .replace(/^\s*❯/, "")
+    .replace(/^\s*✔/, "")
+    .replace(/^\s*\d+\.\s+/, "")
+    .replace(/\s*✔\s*$/, "")
+    .trim();
+}
+
+/** The row after the leading `[claudish]` banner block, or 0 when the screen has none. */
+function afterBanner(lines: readonly string[]): number {
+  let i = 0;
+  while (i < lines.length && !lines[i]?.trim()) i++;
+  if (!lines[i]?.startsWith("[claudish]")) return 0;
+  i++;
+  while (i < lines.length && /^\s+\S/.test(lines[i] ?? "")) i++;
+  return i;
+}
+
+/**
+ * The boot dialog on screen: the region below the last full-width rule above its `❯` row
+ * (else below the `[claudish]` banner), its header, and the option block that holds the ONE
+ * `❯` row. A screen with no `❯` row whose choice is the footer `Press Enter to continue` reads
+ * as a dialog with the one option `Enter`. null when no input-box-free screen shows either.
+ */
+export function readBootDialog(s: ScreenState): BootDialog | null {
+  if (inputBox(s)) return null;
+  const lines = s.lines;
+  const selected: number[] = [];
+  for (let i = 0; i < lines.length; i++) if (SELECTED_ROW.test(lines[i] ?? "")) selected.push(i);
+  if (selected.length === 0) return readEnterOnlyDialog(lines);
+  if (selected.length !== 1) return null;
+  const cursor = selected[0] as number;
+  let start = afterBanner(lines);
+  for (let i = cursor - 1; i >= start; i--)
+    if (isBoxRule(lines[i], s.cols)) {
+      start = i + 1;
+      break;
+    }
+  const region = lines.slice(start).map((l) => l.replace(/\s+$/, ""));
+  const header = region.find((l) => l.trim())?.trim();
+  if (!header) return null;
+  let first = cursor;
+  while (first - 1 >= start && lines[first - 1]?.trim()) first--;
+  let last = cursor;
+  while (last + 1 < lines.length && lines[last + 1]?.trim()) last++;
+  const options = lines.slice(first, last + 1).map(optionLabel);
+  if (options.some((o) => o === "")) return null;
+  return {
+    header,
+    text: region.filter((l) => l.trim()).join("\n"),
+    options,
+    defaultIndex: cursor - first,
+  };
+}
+
+/** A screen whose only choice marker is the `Press Enter to continue` footer. */
+function readEnterOnlyDialog(lines: readonly string[]): BootDialog | null {
+  if (!lines.some((l) => ENTER_FOOTER.test(l))) return null;
+  const region = lines.slice(afterBanner(lines)).map((l) => l.replace(/\s+$/, ""));
+  const header = region.find((l) => l.trim())?.trim();
+  if (!header) return null;
+  return {
+    header,
+    text: region.filter((l) => l.trim()).join("\n"),
+    options: [ENTER_ONLY_OPTION],
+    defaultIndex: 0,
+  };
+}
+
+/** Every option matches one of the entry's patterns, and the `❯` row matches the first. */
+function optionsMatch(dialog: BootDialog, patterns: readonly RegExp[]): boolean {
+  const first = patterns[0];
+  const chosen = dialog.options[dialog.defaultIndex];
+  if (!first || chosen === undefined || !first.test(chosen)) return false;
+  return dialog.options.every((o) => patterns.some((p) => p.test(o)));
+}
+
+/** `dialog` is null only on `proxy`, when no option block could be read. */
+export type BootDialogClass =
+  | { class: "safe"; name: string; dialog: BootDialog }
+  | { class: "proxy"; dialog: BootDialog | null };
+
+/**
+ * Whether claudish may answer a static boot dialog with its default. Safe only when ALL hold:
+ * the gate files it under `select` or under no dialog kind at all; no named first-run marker
+ * is on screen; its header is on `SAFE_BOOT_DIALOGS`; and its options were read with one `❯`
+ * default and match that entry's options. Anything else is the caller's to answer (`proxy`):
+ * unknown is dangerous.
+ */
+export function classifyBootDialog(
+  g: { reason: string | null; dialog: GateDialogKind | null },
+  s: ScreenState
+): BootDialogClass {
+  const dialog = readBootDialog(s);
+  const kindOk =
+    g.dialog === "select" ||
+    (g.dialog === null && (g.reason === null || GATE_KINDLESS_REASONS.has(g.reason)));
+  if (!dialog || !kindOk || namedDialog(flatText(s.lines)) !== null)
+    return { class: "proxy", dialog };
+  const safe = SAFE_BOOT_DIALOGS.find(
+    (d) => d.header.test(dialog.header) && optionsMatch(dialog, d.options)
+  );
+  return safe ? { class: "safe", name: safe.name, dialog } : { class: "proxy", dialog };
 }
 
 /**

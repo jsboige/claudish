@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   buildClaudishSettingsOverlay,
+  childAuthControl,
   hasResolvableAnthropicAuth,
   isProxyAuthMode,
   managedSettingsForcesClaudeAi,
@@ -410,9 +411,283 @@ describe("shouldHideIncidentalAnthropicKey", () => {
     ).toBe(false);
   });
 
+  // Presence of a Claude Code login, injected: the real Keychain and ~/.claude are never read.
+  const loginPresent = {
+    env: {},
+    fileExists: (path: string) => path.endsWith(".credentials.json"),
+    keychainProbe: () => false,
+  };
+  const loginAbsent = { env: {}, fileExists: () => false, keychainProbe: () => false };
+  const classifierOnly = () =>
+    baseConfig({ model: "x-ai/grok-code-fast-1", classifierProvider: "anthropic" });
+
+  // REGRESSION: a shell ANTHROPIC_API_KEY stayed in Claude Code's environment on a classifier-only launch with a Claude login present
+  test("classifier-only passthrough + API key + Claude login present → true", () => {
+    expect(shouldHideIncidentalAnthropicKey(classifierOnly(), apiKeyEnv, loginPresent)).toBe(true);
+  });
+
+  test("classifier-only passthrough + API key + no Claude login → false", () => {
+    expect(shouldHideIncidentalAnthropicKey(classifierOnly(), apiKeyEnv, loginAbsent)).toBe(false);
+  });
+
+  test("classifier-only passthrough + API key + login + API billing opt-in → false", () => {
+    expect(
+      shouldHideIncidentalAnthropicKey(
+        baseConfig({
+          model: "x-ai/grok-code-fast-1",
+          classifierProvider: "anthropic",
+          anthropicApiBilling: true,
+        }),
+        apiKeyEnv,
+        loginPresent
+      )
+    ).toBe(false);
+  });
+
+  test("native mapping + API key + no Claude login → true (unchanged)", () => {
+    expect(
+      shouldHideIncidentalAnthropicKey(
+        baseConfig({ model: "claude-opus-4-6" }),
+        apiKeyEnv,
+        loginAbsent
+      )
+    ).toBe(true);
+  });
+
   test("no native mapping or classifier config + API key → false", () => {
     expect(
       shouldHideIncidentalAnthropicKey(baseConfig({ model: "x-ai/grok-code-fast-1" }), apiKeyEnv)
     ).toBe(false);
   });
+});
+
+describe("childAuthControl on a classifier-only launch", () => {
+  const home = mkdtempSync(join(tmpdir(), "claudish-auth-control-classifier-"));
+  afterAll(() => rmSync(home, { recursive: true, force: true }));
+  const config = () =>
+    baseConfig({ model: "x-ai/grok-code-fast-1", classifierProvider: "anthropic" });
+  // A real-looking key in the child's environment; HOME is a temporary directory.
+  const env = { ANTHROPIC_API_KEY: "sk-ant-api03-real-user-key", HOME: home };
+  // Every settings file reads as absent; login presence is injected, so neither
+  // the real Keychain nor ~/.claude is read.
+  const deps = (loginPresent: boolean) => ({
+    cwd: home,
+    home,
+    readFile: (): string => {
+      throw new Error("ENOENT");
+    },
+    pathKind: () => undefined,
+    loginDeps: {
+      fileExists: (path: string) => loginPresent && path.endsWith(".credentials.json"),
+      keychainProbe: () => false,
+    },
+  });
+  // isProxyAuthMode reads process.env: a resolvable key keeps the launch on native auth.
+  function withProcessKey<T>(fn: () => T): T {
+    const saved = process.env.ANTHROPIC_API_KEY;
+    process.env.ANTHROPIC_API_KEY = env.ANTHROPIC_API_KEY;
+    try {
+      return fn();
+    } finally {
+      if (saved === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = saved;
+    }
+  }
+
+  // REGRESSION: childAuthControl ignored injected login probes, so a classifier-only launch with a login read as user-api-key
+  test("API key + Claude login present → the key is hidden, not user-api-key", () => {
+    const decision = withProcessKey(() => childAuthControl(config(), env, deps(true)));
+    expect(decision).toEqual({ controlled: true });
+  });
+
+  test("API key + no Claude login → user-api-key", () => {
+    const decision = withProcessKey(() => childAuthControl(config(), env, deps(false)));
+    expect(decision).toEqual({ controlled: false, reason: "user-api-key", where: "environment" });
+  });
+});
+
+describe("pane child wheel acceleration settings", () => {
+  function withPaneEnv<T>(marker: string | undefined, cwd: string | undefined, fn: () => T): T {
+    const savedMarker = process.env.CLAUDISH_PANE_CHILD;
+    const savedCwd = process.env.CLAUDISH_PANE_CWD;
+    try {
+      if (marker === undefined) delete process.env.CLAUDISH_PANE_CHILD;
+      else process.env.CLAUDISH_PANE_CHILD = marker;
+      if (cwd === undefined) delete process.env.CLAUDISH_PANE_CWD;
+      else process.env.CLAUDISH_PANE_CWD = cwd;
+      return fn();
+    } finally {
+      if (savedMarker === undefined) delete process.env.CLAUDISH_PANE_CHILD;
+      else process.env.CLAUDISH_PANE_CHILD = savedMarker;
+      if (savedCwd === undefined) delete process.env.CLAUDISH_PANE_CWD;
+      else process.env.CLAUDISH_PANE_CWD = savedCwd;
+    }
+  }
+
+  function mergeWheelSettings(
+    user: Record<string, unknown>,
+    paneChild: boolean | undefined,
+    proxy: boolean,
+    form: "inline" | "file"
+  ): Record<string, unknown> {
+    const dir = mkdtempSync(join(tmpdir(), "claudish-wheel-settings-"));
+    try {
+      const path = join(dir, "overlay.json");
+      const userPath = join(dir, "caller.json");
+      writeFileSync(
+        path,
+        JSON.stringify(buildClaudishSettingsOverlay(statusLine, proxy, paneChild))
+      );
+      if (form === "file") writeFileSync(userPath, JSON.stringify(user));
+      const config = baseConfig({
+        claudeArgs: ["--settings", form === "file" ? userPath : JSON.stringify(user)],
+      });
+      mergeUserSettingsIfPresent(config, path, statusLine, proxy, paneChild);
+      expect(config.claudeArgs).toEqual([]);
+      return JSON.parse(readFileSync(path, "utf8"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  for (const proxy of [true, false]) {
+    // REQ: 6
+    test(`explicit pane child disables acceleration (proxy=${proxy})`, () => {
+      withPaneEnv(undefined, undefined, () => {
+        expect(buildClaudishSettingsOverlay(statusLine, proxy, true)).toMatchObject({
+          wheelScrollAccelerationEnabled: false,
+          editorMode: "normal",
+          skipDangerousModePermissionPrompt: true,
+          statusLine,
+        });
+      });
+    });
+
+    // REQ: 6
+    test(`non-pane launches do not acquire the acceleration key (proxy=${proxy})`, () => {
+      withPaneEnv("1", "/pane", () => {
+        expect(
+          Object.hasOwn(
+            buildClaudishSettingsOverlay(statusLine, proxy, false),
+            "wheelScrollAccelerationEnabled"
+          )
+        ).toBe(false);
+      });
+      withPaneEnv(undefined, undefined, () => {
+        expect(
+          Object.hasOwn(
+            buildClaudishSettingsOverlay(statusLine, proxy),
+            "wheelScrollAccelerationEnabled"
+          )
+        ).toBe(false);
+      });
+    });
+
+    // REQ: 6
+    test(`default acceleration gate is the existing marker-and-cwd gate (proxy=${proxy})`, () => {
+      for (const marker of ["1", "0", "", undefined]) {
+        for (const cwd of ["/pane", "", undefined]) {
+          withPaneEnv(marker, cwd, () => {
+            const overlay = buildClaudishSettingsOverlay(statusLine, proxy);
+            if (marker === "1" && cwd) expect(overlay.wheelScrollAccelerationEnabled).toBe(false);
+            else expect(Object.hasOwn(overlay, "wheelScrollAccelerationEnabled")).toBe(false);
+          });
+        }
+      }
+    });
+
+    for (const form of ["inline", "file"] as const) {
+      for (const userValue of [true, false, undefined]) {
+        // REQ: 6
+        test(`pane overlay forces false over user ${userValue} in ${form} settings (proxy=${proxy})`, () => {
+          withPaneEnv(undefined, undefined, () => {
+            const user = {
+              ...(userValue === undefined ? {} : { wheelScrollAccelerationEnabled: userValue }),
+              unrelated: "preserved",
+            };
+            expect(mergeWheelSettings(user, true, proxy, form)).toMatchObject({
+              wheelScrollAccelerationEnabled: false,
+              unrelated: "preserved",
+              statusLine,
+            });
+          });
+        });
+      }
+
+      // REQ: 6
+      test(`non-pane ${form} merge leaves an explicit user acceleration setting alone (proxy=${proxy})`, () => {
+        withPaneEnv(undefined, undefined, () => {
+          expect(
+            mergeWheelSettings({ wheelScrollAccelerationEnabled: true }, false, proxy, form)
+              .wheelScrollAccelerationEnabled
+          ).toBe(true);
+          expect(
+            Object.hasOwn(
+              mergeWheelSettings({}, false, proxy, form),
+              "wheelScrollAccelerationEnabled"
+            )
+          ).toBe(false);
+        });
+      });
+
+      // REQ: 6
+      test(`merged default gate forces acceleration off only for marker plus cwd in ${form} settings (proxy=${proxy})`, () => {
+        withPaneEnv("1", "/pane", () => {
+          expect(
+            mergeWheelSettings({ wheelScrollAccelerationEnabled: true }, undefined, proxy, form)
+              .wheelScrollAccelerationEnabled
+          ).toBe(false);
+        });
+        withPaneEnv("1", undefined, () => {
+          expect(
+            mergeWheelSettings({ wheelScrollAccelerationEnabled: true }, undefined, proxy, form)
+              .wheelScrollAccelerationEnabled
+          ).toBe(true);
+        });
+      });
+    }
+  }
+
+  // A pane child runs the fullscreen view: the classic view ignores the SGR wheel
+  // events scroll_session sends. Launches outside a pane keep the user's `tui`.
+  for (const proxy of [true, false]) {
+    test(`pane child overlay pins tui to fullscreen (proxy=${proxy})`, () => {
+      withPaneEnv(undefined, undefined, () => {
+        expect(buildClaudishSettingsOverlay(statusLine, proxy, true).tui).toBe("fullscreen");
+      });
+    });
+
+    test(`non-pane overlay has no tui key (proxy=${proxy})`, () => {
+      withPaneEnv(undefined, undefined, () => {
+        expect(Object.hasOwn(buildClaudishSettingsOverlay(statusLine, proxy, false), "tui")).toBe(
+          false
+        );
+      });
+    });
+
+    for (const form of ["inline", "file"] as const) {
+      for (const userValue of ["default", "fullscreen", undefined]) {
+        test(`pane merge forces tui fullscreen over user ${userValue} in ${form} settings (proxy=${proxy})`, () => {
+          withPaneEnv(undefined, undefined, () => {
+            const user = {
+              ...(userValue === undefined ? {} : { tui: userValue }),
+              unrelated: "preserved",
+            };
+            expect(mergeWheelSettings(user, true, proxy, form)).toMatchObject({
+              tui: "fullscreen",
+              unrelated: "preserved",
+              statusLine,
+            });
+          });
+        });
+      }
+
+      test(`non-pane ${form} merge leaves the user tui alone (proxy=${proxy})`, () => {
+        withPaneEnv(undefined, undefined, () => {
+          expect(mergeWheelSettings({ tui: "default" }, false, proxy, form).tui).toBe("default");
+          expect(Object.hasOwn(mergeWheelSettings({}, false, proxy, form), "tui")).toBe(false);
+        });
+      });
+    }
+  }
 });

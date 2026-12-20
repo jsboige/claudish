@@ -120,7 +120,15 @@ const server = await createProxyServer(
   false,
   process.env.ANTHROPIC_API_KEY,
   modelMap,
-  { quiet: false, hostname, relay }
+  // `apiBillingOptIn` (upstream v15). WITHOUT it, a native Claude name this
+  // process's own modelMap chose is signed `login-only`: the client's Claude
+  // login alone, never a key, and a key-carrying request is refused 401. That
+  // is the interactive launch's subscription rule. A standalone proxy has no
+  // launch and no subscription: a role mapped to a native Claude id is served
+  // with the credential the client arrived with — swapped for
+  // ANTHROPIC_API_KEY when it authenticated with a proxy key (#282) — as
+  // before the v15 merge.
+  { quiet: false, hostname, relay, apiBillingOptIn: true }
 );
 
 console.log(`[claudish-proxy] Standalone proxy running on http://${hostname}:${port}`);

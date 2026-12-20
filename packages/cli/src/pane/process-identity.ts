@@ -26,7 +26,7 @@
 
 import { execFile, execFileSync } from "node:child_process";
 import { lstatSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 
 export interface PsRow {
   pid: number;
@@ -166,7 +166,7 @@ export interface PsSpawn {
   execFile(
     file: string,
     args: string[],
-    opts: PsOptions,
+    opts: PsOptions & { timeout?: number; killSignal?: NodeJS.Signals },
     cb: (err: Error | null, stdout: string) => void
   ): unknown;
 }
@@ -221,18 +221,79 @@ export function readProcessTable(): ProcessTable {
  * The whole process table without blocking the event loop (the registry tick); null when
  * unavailable. Never rejects: Bun throws a spawn failure (EPERM in a sandbox) from
  * `execFile` itself rather than passing it to the callback, so the call is guarded too.
+ * With `cancelAfterMs`, a `ps` still running then is SIGKILLed and the read is unavailable.
+ *
+ * The read answers on whichever comes first: `execFile`'s callback, or `PS_EXIT_DRAIN_MS`
+ * after `ps` exits. The callback alone waits for the stdout pipe to close, and a process
+ * spawned at the same moment can inherit the pipe's write end (macOS has no
+ * pipe2(O_CLOEXEC)) and hold it open long after `ps` is gone. The cancel is a timer of
+ * its own, independent of both the exit and the pipe.
  */
-export function readProcessTableAsync(): Promise<ProcessTable> {
+export function readProcessTableAsync(cancelAfterMs?: number): Promise<ProcessTable> {
+  const options =
+    cancelAfterMs === undefined
+      ? PS_OPTIONS
+      : { ...PS_OPTIONS, timeout: cancelAfterMs, killSignal: "SIGKILL" as const };
   return new Promise((resolve) => {
     const spawnedAt = Date.now();
+    let settled = false;
+    let child: PsChild | undefined;
+    let cancel: ReturnType<typeof setTimeout> | undefined;
+    const finish = (stdout: string | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(cancel);
+      child?.stdout?.destroy?.();
+      resolve(tableOf(stdout, spawnedAt));
+    };
+    if (cancelAfterMs !== undefined) {
+      cancel = setTimeout(() => {
+        try {
+          child?.kill?.("SIGKILL");
+        } catch {
+          // already gone
+        }
+        finish(null);
+      }, cancelAfterMs);
+    }
     try {
-      psSpawn.execFile("ps", PS_ARGS, PS_OPTIONS, (err, stdout) =>
-        resolve(tableOf(err ? null : String(stdout), spawnedAt))
+      const spawned = psSpawn.execFile("ps", PS_ARGS, options, (err, stdout) =>
+        finish(err ? null : String(stdout))
       );
+      if (settled || !isPsChild(spawned)) return;
+      child = spawned;
+      const chunks: Buffer[] = [];
+      child.stdout?.on("data", (chunk: unknown) => {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8"));
+      });
+      child.on("exit", (code: number | null) => {
+        // output written just before the exit can still be in flight
+        setTimeout(
+          () => finish(code === 0 ? Buffer.concat(chunks).toString("utf8") : null),
+          PS_EXIT_DRAIN_MS
+        );
+      });
     } catch {
-      resolve(tableOf(null, spawnedAt));
+      finish(null);
     }
   });
+}
+
+/** After `ps` exits, how long its last output may take to arrive. */
+const PS_EXIT_DRAIN_MS = 100;
+
+/** The part of the `ChildProcess` that `execFile` returns which the async read uses. */
+interface PsChild {
+  stdout?: {
+    on(event: "data", listener: (chunk: unknown) => void): unknown;
+    destroy?(): unknown;
+  } | null;
+  on(event: "exit", listener: (code: number | null) => void): unknown;
+  kill?(signal: NodeJS.Signals): unknown;
+}
+
+function isPsChild(value: unknown): value is PsChild {
+  return typeof (value as { on?: unknown } | null | undefined)?.on === "function";
 }
 
 /** `lstart` of one pid; null when it is gone or the table is unavailable. */
@@ -322,11 +383,16 @@ function escapedDescendants(table: PsRow[], pgid: number, inGroup: Set<number>):
   return out;
 }
 
+/** The pids of `members` that are still the same process: same pid AND same start time. */
+export function liveMembers(table: PsRow[], members: readonly GroupMember[]): number[] {
+  const keys = new Set(members.map((m) => `${m.pid} ${collapse(m.lstart)}`));
+  return table.filter((r) => keys.has(`${r.pid} ${r.lstart}`)).map((r) => r.pid);
+}
+
 /** The recorded escaped descendants still alive: same pid AND same start time. */
 export function liveEscaped(table: PsRow[], snap: GroupSnapshot | null): number[] {
   if (!snap?.escaped?.length) return [];
-  const keys = new Set(snap.escaped.map((m) => `${m.pid} ${collapse(m.lstart)}`));
-  return table.filter((r) => keys.has(`${r.pid} ${r.lstart}`)).map((r) => r.pid);
+  return liveMembers(table, snap.escaped);
 }
 
 /**
@@ -449,6 +515,11 @@ export function sockPathOf(root: string, paneId: string): string {
   return join(root, `magmux-${paneId}.sock`);
 }
 
+/** The read-only view socket magmux serves beside the control socket; the only pane socket a client is told. */
+export function viewSockPathOf(root: string, paneId: string): string {
+  return join(root, `magmux-${paneId}.view`);
+}
+
 export function recordPathOf(root: string, paneId: string): string {
   return join(root, "panes", `${paneId}.json`);
 }
@@ -462,9 +533,47 @@ export function isPaneSockPath(root: string, p: string, paneId: string): boolean
   return isValidPaneId(paneId) && dirname(p) === root && basename(p) === `magmux-${paneId}.sock`;
 }
 
+export function isPaneViewSockPath(root: string, p: string, paneId: string): boolean {
+  return isValidPaneId(paneId) && dirname(p) === root && basename(p) === `magmux-${paneId}.view`;
+}
+
 export function isPaneRecordPath(root: string, p: string, paneId: string): boolean {
   return (
     isValidPaneId(paneId) && dirname(p) === join(root, "panes") && basename(p) === `${paneId}.json`
+  );
+}
+
+/**
+ * The one file a replay's fork can write, and whether its project directory was created for
+ * it. Carried by a replay's record and its watcher, so the fork record is removed on every
+ * path that verifies the replay's processes gone.
+ */
+export interface ForkRecordRef {
+  /** `<config dir>/projects` */
+  projectsRoot: string;
+  /** `<projectsRoot>/<slug>/<fork uuid>.jsonl` */
+  path: string;
+  /** the replay's start created `dirname(path)`, so an empty one may be removed */
+  removeProjectDir: boolean;
+}
+
+const FORK_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** `projectDirNameFor`'s alphabet: every other character became `-` */
+const PROJECT_SLUG_RE = /^[A-Za-z0-9-]{1,255}$/;
+
+/**
+ * `p` is exactly `<projectsRoot>/<one slug segment>/<uuid>.jsonl`, with `projectsRoot` an
+ * absolute, normalised path named `projects` and `uuid` a lowercase uuid. Compared against
+ * the root and the uuid, never against `p` itself.
+ */
+export function isForkRecordPath(projectsRoot: string, p: string, uuid: string): boolean {
+  if (!isAbsolute(projectsRoot) || normalize(projectsRoot) !== projectsRoot) return false;
+  if (basename(projectsRoot) !== "projects" || !FORK_UUID_RE.test(uuid)) return false;
+  const dir = dirname(p);
+  return (
+    dirname(dir) === projectsRoot &&
+    PROJECT_SLUG_RE.test(basename(dir)) &&
+    basename(p) === `${uuid}.jsonl`
   );
 }
 
@@ -473,14 +582,20 @@ export function isPaneRecordPath(root: string, p: string, paneId: string): boole
 /**
  * Shell versions of the predicates above. Positional parameters (values are NEVER
  * interpolated into the script): $1 paneId, $2 sessionUuid, $3 ctlDir, $4 sockPath,
- * $5 recordPath, $6 turnDir, $7 sockRoot. `ps` and `pgrep` come from PATH, so a test can
- * source these functions against a recorded table.
+ * $5 recordPath, $6 turnDir, $7 sockRoot, and for a replay only $8 projectsRoot, $9 the fork
+ * record's path, $10 `1` when its project directory was created for it. `ps` and `pgrep` come
+ * from PATH, so a test can source these functions against a recorded table.
  */
 export const WATCHER_FUNCTIONS = `
 set -f
 export LC_ALL=C
-PANE=$1 UUID=$2 CTL=$3 SOCKP=$4 REC=$5 TURN=$6 ROOT=$7
+PANE=$1 UUID=$2 CTL=$3 SOCKP=$4 REC=$5 TURN=$6 ROOT=$7 PROJ=$8 FORK=$9 FORKDIR=\${10}
 pstable() { ps -ax -ww -o pid=,pgid=,lstart=,command=; }
+# one table read per check: every predicate below reads the snapshot, never ps -ax itself.
+# A failed read returns 1 and leaves the snapshot empty, which no caller may read as "gone".
+T=""
+snap() { T=$(pstable) || { T=""; return 1; }; }
+table() { printf '%s\\n' "$T"; }
 ps_ok() { ps -o pid= -p $$ >/dev/null 2>&1; }
 mag=""
 mag_ok() {
@@ -490,16 +605,16 @@ mag_ok() {
 find_mag() {
   if [ -f "$CTL/magmux.pid" ]; then mag=$(head -n 1 "$CTL/magmux.pid"); fi
   mag_ok && return 0
-  mag=$(pstable | N="--id $PANE --sock-dir" awk 'index($0, ENVIRON["N"]) { print $1; exit }')
+  mag=$(table | N="--id $PANE --sock-dir" awk 'index($0, ENVIRON["N"]) { print $1; exit }')
   mag_ok
 }
 pg=""
 ident_in_pg() {
-  pstable | P="$pg" A="--session-id $UUID" B="$CTL/pane-launch.sh" awk '$2 == ENVIRON["P"] && (index($0, ENVIRON["A"]) || index($0, ENVIRON["B"])) { f = 1 } END { exit !f }'
+  table | P="$pg" A="--session-id $UUID" B="$CTL/pane-launch.sh" awk '$2 == ENVIRON["P"] && (index($0, ENVIRON["A"]) || index($0, ENVIRON["B"])) { f = 1 } END { exit !f }'
 }
 member_in_pg() {
   [ -f "$CTL/group" ] || return 1
-  pstable | P="$pg" G="$CTL/group" awk 'BEGIN { g = ENVIRON["G"]; while ((getline l < g) > 0) { if (++n == 1) continue; if (l == "--") break; k[l] = 1 } } $2 == ENVIRON["P"] && (($1 " " $3 " " $4 " " $5 " " $6 " " $7) in k) { f = 1 } END { exit !f }'
+  table | P="$pg" G="$CTL/group" awk 'BEGIN { g = ENVIRON["G"]; while ((getline l < g) > 0) { if (++n == 1) continue; if (l == "--") break; k[l] = 1 } } $2 == ENVIRON["P"] && (($1 " " $3 " " $4 " " $5 " " $6 " " $7) in k) { f = 1 } END { exit !f }'
 }
 group_ok() {
   case "$pg" in (''|*[!0-9]*|0|1) return 1;; esac
@@ -517,15 +632,28 @@ find_pg() {
 }
 escaped_live() {
   [ -f "$CTL/group" ] || return 0
-  pstable | G="$CTL/group" awk 'BEGIN { g = ENVIRON["G"]; while ((getline l < g) > 0) { if (l == "--") f = 1; else if (f) k[l] = 1 } } { if (($1 " " $3 " " $4 " " $5 " " $6 " " $7) in k) print $1 }'
+  table | G="$CTL/group" awk 'BEGIN { g = ENVIRON["G"]; while ((getline l < g) > 0) { if (l == "--") f = 1; else if (f) k[l] = 1 } } { if (($1 " " $3 " " $4 " " $5 " " $6 " " $7) in k) print $1 }'
 }
-alive() { group_ok || mag_ok || [ -n "$(escaped_live)" ]; }
-settle_wait() { i=0; while [ "$i" -lt "$1" ] && alive; do sleep 0.2; i=$((i + 1)); done; }
+# an unreadable table proves nothing, so the pane counts as alive
+alive() { snap || return 0; group_ok || mag_ok || [ -n "$(escaped_live)" ]; }
+# 0 while still alive after $1 checks, 1 once a check finds everything gone
+settle_wait() { i=0; while [ "$i" -lt "$1" ]; do alive || return 1; sleep 0.2; i=$((i + 1)); done; ! alive || return 0; return 1; }
 launch_dir_ok() {
   case "$1" in ("$ROOT"/launch-??????) ;; (*) return 1;; esac
   b=\${1#"$ROOT"/launch-}
   case "$b" in (*[!A-Za-z0-9]*) return 1;; esac
   [ -d "$1" ] && [ ! -L "$1" ]
+}
+fork_ok() {
+  [ -n "$FORK" ] || return 1
+  case "$PROJ" in (/*/projects) ;; (*) return 1;; esac
+  case "$PROJ" in (*/./*|*/../*|*//*) return 1;; esac
+  case "$UUID" in (????????-????-????-????-????????????) ;; (*) return 1;; esac
+  case "$UUID" in (*[!0-9a-f-]*) return 1;; esac
+  s=\${FORK#"$PROJ"/}
+  s=\${s%/"$UUID".jsonl}
+  case "$s" in (''|*[!A-Za-z0-9-]*) return 1;; esac
+  [ "$FORK" = "$PROJ/$s/$UUID.jsonl" ]
 }
 `;
 
@@ -536,17 +664,29 @@ while IFS= read -r l; do [ "$l" = done ] && exit 0; done
 # No readable table (a sandbox refuses the setuid ps): nothing can be verified, so nothing
 # is signalled or removed; the files stay for a sweep that can read the table.
 ps_ok || exit 1
+snap || exit 1
 find_mag
 find_pg
+gone=""
 for s in TERM KILL; do
-  alive || break
+  # a fresh table after find_pg, so a pane child it just found is seen; an unreadable table
+  # verifies nothing: no signal, and the files stay for a sweep
+  snap || break
+  group_ok || mag_ok || [ -n "$(escaped_live)" ] || { gone=1; break; }
   group_ok && kill -"$s" -"$pg" 2>/dev/null
   for e in $(escaped_live); do kill -"$s" "$e" 2>/dev/null; done
   mag_ok && kill -"$s" "$mag" 2>/dev/null
-  if [ "$s" = TERM ]; then settle_wait 10; else settle_wait 5; fi
+  if [ "$s" = TERM ]; then n=10; else n=5; fi
+  settle_wait "$n" || { gone=1; break; }
 done
-alive && exit 1
+[ -n "$gone" ] || exit 1
+# a replay's fork record, before the record that names it: a watcher killed here leaves both for the sweep
+if fork_ok; then
+  rm -f -- "$FORK"
+  [ "$FORKDIR" = 1 ] && rmdir -- "\${FORK%/*}" 2>/dev/null
+fi
 [ "$SOCKP" = "$ROOT/magmux-$PANE.sock" ] && rm -f -- "$SOCKP"
+[ "$SOCKP" = "$ROOT/magmux-$PANE.sock" ] && rm -f -- "$ROOT/magmux-$PANE.view"
 [ "$REC" = "$ROOT/panes/$PANE.json" ] && rm -f -- "$REC"
 launch_dir_ok "$CTL" && rm -rf -- "$CTL"
 launch_dir_ok "$TURN" && rm -rf -- "$TURN"
@@ -566,10 +706,15 @@ export interface WatcherArgs {
   recordPath: string;
   turnDir: string;
   sockRoot: string;
+  /** a replay's fork record; absent for every other pane */
+  fork?: ForkRecordRef;
 }
 
 /** `/bin/sh` argv for one watcher: values only as positional parameters. */
 export function watcherArgv(a: WatcherArgs): string[] {
+  const fork = a.fork
+    ? [a.fork.projectsRoot, a.fork.path, a.fork.removeProjectDir ? "1" : "0"]
+    : [];
   return [
     "-c",
     WATCHER_SCRIPT,
@@ -581,6 +726,7 @@ export function watcherArgv(a: WatcherArgs): string[] {
     a.recordPath,
     a.turnDir,
     a.sockRoot,
+    ...fork,
   ];
 }
 

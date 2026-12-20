@@ -24,12 +24,14 @@ import {
   waitNoOrphans,
   writeFakeClaudeWrapper,
 } from "../../pane/test-helpers/hermetic-env.js";
+import { readKeylog } from "../../pane/test-helpers/keylog.js";
 import {
   type StubScript,
   type StubUpstream,
   startStubUpstream,
   stubEndpointConfig,
 } from "../../test-helpers/stub-upstream.js";
+import { runTeardown } from "../../test-helpers/teardown.js";
 import { HookEngine } from "../engine.js";
 import type { JournalEntry } from "../journal.js";
 import type { HookDefinition, TurnAnnotation } from "../public.js";
@@ -40,12 +42,14 @@ const INDEX = join(import.meta.dir, "..", "..", "index.ts");
 const T = 90_000;
 
 const open = new Set<{ t: PaneTestEnv; stub: StubUpstream }>();
-afterAll(() => {
-  for (const o of open) {
-    o.stub.stop();
-    killLeftovers({ sockRoot: o.t.sockRoot });
-    o.t.cleanup();
-  }
+afterAll(async () => {
+  await runTeardown(
+    ...[...open].flatMap((o) => [
+      () => o.stub.stop(),
+      () => killLeftovers({ sockRoot: o.t.sockRoot }),
+      () => o.t.cleanup(),
+    ])
+  );
 });
 
 function ownerEngine(...defs: Array<Omit<HookDefinition, "apiVersion">>) {
@@ -127,10 +131,8 @@ async function rig(o: {
     stub,
     manager,
     id,
-    keylog: () => {
-      const p = t.env.FAKE_KEYLOG as string;
-      return existsSync(p) ? readFileSync(p, "utf8").split("\n").filter(Boolean) : [];
-    },
+    // every submitted prompt, a pointer line read as its turn file's content
+    keylog: () => readKeylog(t.env.FAKE_KEYLOG as string),
     info: () => manager.getSession(id),
     output: () => manager.getOutput(id).output,
   };

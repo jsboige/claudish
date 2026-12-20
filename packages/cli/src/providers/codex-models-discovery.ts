@@ -14,6 +14,8 @@
  *    (`code-mode/ids.ts`), 1 h TTL, single-flight per account;
  *  - never persisted;
  *  - stale-while-error: a failed refetch keeps the last good value (logged).
+ *  - a service tier carrying the credential that signed the fetch is dropped
+ *    before the answer is memoised (`dropCredentialTiers`).
  *
  * Discovery is NOT an auth site. It never decides a status and never throws:
  * every failure, timeout or unrecognised body resolves to `undefined`
@@ -28,7 +30,9 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { credentialValuesFromRequest } from "../handlers/shared/call-context.js";
 import { log } from "../logger.js";
+import { containsExactValue } from "../redact.js";
 import type { AuthBinding } from "./transport/types.js";
 
 /** One model's dispatch flags, as `/models` publishes them. */
@@ -39,6 +43,20 @@ export interface CodexModelInfo {
   defaultReasoningLevel?: string;
   defaultVerbosity?: string;
   truncationPolicy?: { mode: string; limit: number };
+  /**
+   * The service tiers the account may request (`service_tiers`), e.g.
+   * `{id: "priority", name: "Fast"}`. The `id` is the value Codex sends at the
+   * request's top-level `service_tier`.
+   */
+  serviceTiers?: CodexServiceTier[];
+  /** `default_service_tier`: the tier sent when the request names none. */
+  defaultServiceTier?: string;
+}
+
+/** One entry of a model's `service_tiers`. */
+export interface CodexServiceTier {
+  id: string;
+  name: string;
 }
 
 /**
@@ -98,6 +116,13 @@ export interface CodexDiscoveryOptions {
   now?: () => number;
   /** Test seam: the Codex CLI home holding `models_cache.json`. Default `~/.codex`. */
   codexHome?: string;
+  /**
+   * Answer only from this account's own `/models` (live or memoised), never
+   * from `~/.codex/models_cache.json`: that cache is keyed by model slug, not
+   * by account, so it can hold another account's answer. For fields that
+   * decide entitlement, such as `serviceTiers`.
+   */
+  accountOnly?: boolean;
 }
 
 /** Drop every memoised answer (tests; a changed login keys a new entry anyway). */
@@ -154,6 +179,15 @@ function toModelInfo(raw: unknown): CodexModelInfo | undefined {
   if (tp && typeof tp.mode === "string" && typeof tp.limit === "number") {
     info.truncationPolicy = { mode: tp.mode, limit: tp.limit };
   }
+  if (Array.isArray(m.service_tiers)) {
+    info.serviceTiers = m.service_tiers.flatMap((tier) => {
+      const t = tier as { id?: unknown; name?: unknown } | null;
+      return t && typeof t.id === "string" && typeof t.name === "string"
+        ? [{ id: t.id, name: t.name }]
+        : [];
+    });
+  }
+  if (typeof m.default_service_tier === "string") info.defaultServiceTier = m.default_service_tier;
   return info;
 }
 
@@ -167,6 +201,40 @@ function toModelTable(body: unknown): ModelTable | undefined {
     if (info) table.set(info.slug.toLowerCase(), info);
   }
   return table;
+}
+
+/**
+ * Remove from `table` every service tier whose id or name contains one of
+ * `credentialValues`, and every default tier that does; returns how many.
+ *
+ * A tier id is memoised for an hour across token refreshes and sent upstream
+ * at `service_tier` by later requests. Those requests' signing leases hold
+ * only the credential that signs THEM, so a tier carrying the credential that
+ * signed this fetch would, once echoed in an upstream error, reach the log and
+ * Claude Code unredacted. Such a tier is never a real one, so it is dropped
+ * here, while the values are still known, instead of being retained.
+ */
+function dropCredentialTiers(table: ModelTable, credentialValues: string[]): number {
+  let dropped = 0;
+  for (const info of table.values()) {
+    if (info.serviceTiers) {
+      const kept = info.serviceTiers.filter(
+        (tier) =>
+          !containsExactValue(tier.id, credentialValues) &&
+          !containsExactValue(tier.name, credentialValues)
+      );
+      dropped += info.serviceTiers.length - kept.length;
+      info.serviceTiers = kept;
+    }
+    if (
+      info.defaultServiceTier !== undefined &&
+      containsExactValue(info.defaultServiceTier, credentialValues)
+    ) {
+      delete info.defaultServiceTier;
+      dropped++;
+    }
+  }
+  return dropped;
 }
 
 /** The binding's headers with `accept: application/json` (any other-case Accept dropped). */
@@ -205,6 +273,13 @@ async function fetchModelTable(
     if (!table) {
       log("[CodexDiscovery] GET /models body has no models array");
       return undefined;
+    }
+    const dropped = dropCredentialTiers(
+      table,
+      credentialValuesFromRequest(binding.auth?.headers, binding.auth?.endpoint)
+    );
+    if (dropped > 0) {
+      log(`[CodexDiscovery] dropped ${dropped} service tier(s) that contain a credential value`);
     }
     log(`[CodexDiscovery] GET /models: ${table.size} model(s)`);
     return table;
@@ -255,7 +330,7 @@ async function waitAtMost<T>(p: Promise<T>, ms: number): Promise<T | "timeout"> 
 /**
  * The empty-memo path: start (or join) the fetch and wait at most `waitMs`,
  * unless a recent failure is still backing off. Without a live answer in time,
- * the Codex CLI's cache.
+ * the Codex CLI's cache (unless `accountOnly`).
  */
 async function firstAnswer(
   entry: MemoEntry,
@@ -276,7 +351,7 @@ async function firstAnswer(
       log(`[CodexDiscovery] ${slug}: /models not answered within ${waitMs} ms`);
     }
   }
-  return slug ? fromModelsCache(slug, opts.codexHome) : undefined;
+  return slug && !opts.accountOnly ? fromModelsCache(slug, opts.codexHome) : undefined;
 }
 
 /** The Codex CLI's cached answer for `slug`, when this process has no live one. */
@@ -310,7 +385,8 @@ export function prefetchCodexModels(
  *  - empty memo → the fetch is started (or joined) and awaited at most
  *    `waitMs` (default 2 s); past that, `undefined` now and the memo fills
  *    for the next request.
- * With no good live answer, `~/.codex/models_cache.json` is consulted.
+ * With no good live answer, `~/.codex/models_cache.json` is consulted, unless
+ * `opts.accountOnly`.
  * `undefined` = unknown. Never throws.
  */
 export async function getCodexModelInfo(

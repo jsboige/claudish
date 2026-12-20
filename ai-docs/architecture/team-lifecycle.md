@@ -55,7 +55,8 @@ AGENTS are awaited, with no bound.
 `TeamRunOptions.timeout`, `graceExtension`, `maxGraceSeconds` and `stallSeconds`
 are gone, along with the watcher, `timeoutModel`, and the token-file progress
 read. The only bounds left are the pane's boot (90 s) and the admission of the
-prompt (30 s), before any work exists (D10).
+prompt (30 s, or up to boot and admission together, 120 s, once Enter was pressed with no
+proof: `pane-session.md`, "The record wait") (D10).
 
 **Silence is reported, not judged.** A slot's `last_activity_at` is its last
 screen change or transcript append, and `idle_seconds` counts from it — a signal
@@ -88,6 +89,28 @@ team has no answering verb, so a blocked slot could never finish, and `judge`,
 screen has been static with no Stop-hook row for 3 × 32 s, its activity reads
 `finishing: turn_end_record_missing` and the status note tells the caller to
 cancel it; nothing cancels it for them.
+
+**A slot may wait on a boot dialog.** D19 governs a turn's questions; boot is different.
+A Claude Code dialog drawn while a slot boots is answered by claudish only when it is on
+the closed safe list (`pane-session.md` § Boot, one Enter on its default). Every other
+boot dialog (workspace trust, bypass, an MCP server, any unknown one) holds the slot in
+AWAITING_DIALOG, its row carrying `dialog` (`id`, `header`, `text`, `options`, `default`,
+secrets redacted). It is not STARTING, so `run` returns with the slot waiting. No timer
+ends the wait; the caller answers with `team(mode:"answer", slot, option, dialog_id)`
+(an option label and the row's `dialog.id`, both required; answer `{run_id, path, slot,
+ok, chosen}` or `{…, ok:false, reason, options?, dialog?}`, reason `dialog_changed` when
+the dialog is no longer the one with that id or the one on screen, `not_ready` or
+`key_unconfirmed` when no key could be written safely: poll and answer again), after which
+the slot boots on with a fresh boot bound and its prompt is delivered, or stops it with
+`cancel`. Each answer is recorded in the slot's `work/<slot>/events.jsonl` as the
+`{type:"dialog", action:"answered", header, chosen, at}` line a session's `events.jsonl`
+gets.
+
+Only MCP mode `run` waits (`TeamRunOptions.dialogAnswerable`): its caller polls and can
+answer. `judge`, `run-and-judge` and the CLI `team` command hold their call open until the
+slots end and give the caller no turn to answer, so there such a dialog fails the slot at
+once, `first_run_dialog` or `boot_blocked` with its words in detail, as it did before the
+state existed. A safe-list dialog is pressed in every mode.
 
 **The caller decides, and `cancel` is how it acts.** `cancelTeamRun` is the only
 thing that ends a working slot. The slot is CANCELLED when the call returns; the
@@ -162,7 +185,8 @@ and a real `team` run died at exactly 1800 s for that reason. The keepalive
 was built to defeat it.
 
 `startModels` returns once every slot has **left STARTING** (D9): its prompt was
-accepted (RUNNING), or it failed boot or admission. It hands back a `TeamHandle`
+accepted (RUNNING), it waits on a boot dialog (AWAITING_DIALOG), or it failed boot or
+admission. It hands back a `TeamHandle`
 with the `run_id`, the team session id and a model-to-slot map. The run continues
 in the background; the caller polls `mode: "status"` (read `run.slots`) or
 `mode: "list"`. This removes the reason the 1800 s ceiling ever mattered rather
@@ -170,8 +194,11 @@ than working around it.
 
 **It does block through boot and admission, and only through them.** The bound
 is boot 90 s + admission 30 s = 120 s, before any work exists, so nothing can be
-lost to it. The 30 s is strict: every gated send of an admission is sized so its
-client timeout ends by the deadline (`pane-session.md`, "Delivery mechanics"). With
+lost to it. The 30 s is strict for sending: every gated send of an admission is
+sized so its client timeout ends by the deadline (`pane-session.md`, "Delivery mechanics"). Once
+Enter was pressed with no proof, a prompt's own record is waited for longer (`pane-session.md`,
+"The record wait"), and that wait is capped by the same 120 s from the session's start, so a fast
+boot's unused part of the 120 s is spent there and `run` returns no later. With
 the fake child the gate is ready 3.9–4.2 s after spawn (magmux's 3.5 s boot floor). Returning any
 earlier breaks a real consumer: the dev plugin's team gate polls until no slot is
 RUNNING, so a slot still STARTING on its first poll would end the gate with zero
@@ -188,11 +215,17 @@ Runs this process started are kept in memory keyed by `run_id`
 (`<team_session_id>-<base36 start ms>-<6 hex>`), with an index of the newest run
 per path. A path holds at most one ACTIVE run; `run` on an ACTIVE path is refused.
 A SETTLED run (every slot terminal) stays listable and capturable for 30 minutes,
-at most 20 of them, oldest evicted first. `status`, `cancel`, `capture` and `resize` take an
-optional `run_id`, which addresses THAT run while it is retained even after a newer
-run reused the path; without one they address the newest run at `path`. After
+at most 20 of them, oldest evicted first. `status`, `cancel`, `capture`, `resize`, `scroll`
+and `transcript` take an optional `run_id`, which addresses THAT run while it is retained even
+after a newer run reused the path; without one they address the newest run at `path`. After
 eviction, or after a server restart, `status` still answers from `status.json`
-(the newest run at the path only), with every liveness map null.
+(the newest run at the path only), with every liveness map null. `transcript` is the other
+reader that falls back to `status.json` (read with `getStatus`, so an absent file is
+`unknown_run` and an absent slot `unknown_slot`): the slot's `transcriptPath` and `sessionUuid`
+are written at spawn, so even a slot RUNNING under another server is readable. A `run_id` given
+there must equal the file's run id (`status.runId`, else the directory's basename). Its `final`
+from the file needs a terminal state and `completedAt` (else the file's mtime) 30 s old; a slot a
+SIGKILLed server left RUNNING never becomes `final`, the same stuck state `status` shows.
 
 ### The run's record in the sessions directory, ended exactly once
 
@@ -256,8 +289,8 @@ every slot is terminal, not every pane reaped: `done` awaits each slot's
 
 `summarise` counts `COMPLETED` as ok, a terminal slot whose `error.reason` is
 `cancelled` as cancelled (every CANCELLED row carries it), and every other state —
-the non-terminal STARTING, RUNNING, AWAITING_INPUT and AWAITING_PERMISSION
-included — as failed; the verdict is `completed` when any slot is ok (the channel
+EMPTY and SHAPE_MISMATCH, and the non-terminal STARTING, RUNNING, AWAITING_INPUT,
+AWAITING_PERMISSION and AWAITING_DIALOG included — as failed; the verdict is `completed` when any slot is ok (the channel
 frame's rule), `cancelled` when all were cancelled. Only `run` writes a record:
 `run-and-judge` returns its verdict in the call, and `judge`/`status`/`list`/
 `capture`/`cancel`/`resize` start no work. `loadDiskRecord` returns null for a
@@ -267,6 +300,12 @@ frame's rule), `cancelled` when all were cancelled. Only `run` writes a record:
 **Shutdown ends the record too.** Stdin EOF, SIGINT, SIGTERM and SIGHUP run
 `shutdownAllTeamRuns()` before the pane reap: every live slot is cancelled, each
 run's `done` resolves on those transitions, and every record ends `cancelled`.
+A `run` or `run-and-judge` call still in its checks (the catalog wait, the model
+choice, `preflightTeamRun`) is registered from its first await (`beginTeamCall`):
+shutdown marks it, the call refuses with "the server is shutting down" before it
+writes anything or opens a pane, and `shutdownAllTeamRuns()` resolves only after it
+has. Without that, a call in preflight was invisible to shutdown, outlived it and
+started its panes afterwards.
 After a SIGKILL no record ends; the pane watchers still remove every process, and
 the monitor reports the run from the writer's death.
 

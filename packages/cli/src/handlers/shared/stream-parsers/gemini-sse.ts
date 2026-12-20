@@ -16,6 +16,7 @@ import type { RawStreamTap } from "../../../hooks/raw.js";
 import { log } from "../../../logger.js";
 import { redactForClient } from "../../../redact.js";
 import { createResponseCapture } from "../response-capture.js";
+import { geminiOutputTokens } from "./gemini-usage.js";
 import { messageStartUsage } from "./message-start-usage.js";
 import { sseDataPayload } from "./sse-line.js";
 import {
@@ -31,7 +32,13 @@ export interface GeminiSseOptions {
   raw?: RawStreamTap | null;
   onTokenUpdate?: (input: number, output: number) => void;
   /** Store tool call info (id, name, thoughtSignature) for future request context */
-  onToolCall?: (toolId: string, name: string, thoughtSignature?: string) => void;
+  onToolCall?: (
+    toolId: string,
+    name: string,
+    thoughtSignature?: string,
+    /** The id the provider gave the call (`functionCall.id`), when it gave one. */
+    callId?: string
+  ) => void;
   /**
    * Called once per `tool_use` block, for the token tracker's tool count.
    * Tool-argument interception is not this parser's job: it happens at the hook
@@ -43,6 +50,19 @@ export interface GeminiSseOptions {
   priorInputTokens?: number;
   /** CodeAssist wraps chunks in {response: {...}} */
   unwrapResponse?: boolean;
+  /**
+   * Maps an upstream tool name back to the one Claude Code declared, undoing a
+   * provider-native tool-name alias (`tool-name-alias.ts`). Identity when the
+   * route uses no alias — which is every route but `antigravity`. The restored
+   * name reaches the `tool_use` block and `onToolCallObserved`; `onToolCall`
+   * (the adapter's history store) gets the upstream name unchanged.
+   */
+  mapToolName?: (upstreamName: string) => string;
+  /**
+   * Maps a call's arguments back to the argument names Claude Code declared,
+   * undoing the same alias. Given the upstream tool name. Identity when unset.
+   */
+  mapToolArguments?: (upstreamName: string, args: unknown) => unknown;
 }
 
 export function createGeminiSseStream(
@@ -152,7 +172,7 @@ export function createGeminiSseStream(
               `[GeminiSSE] Client cancelled the stream for ${opts.modelName} (loop ended: ${reason}); usage ${usage ? "reported" : "not received, not recorded"}`
             );
             if (usage && opts.onTokenUpdate) {
-              opts.onTokenUpdate(usage.promptTokenCount || 0, usage.candidatesTokenCount || 0);
+              opts.onTokenUpdate(usage.promptTokenCount || 0, geminiOutputTokens(usage));
             }
           } finally {
             teardown();
@@ -179,7 +199,7 @@ export function createGeminiSseStream(
           if (opts.raw) await opts.raw.streamEnd();
 
           const inputTokens = usage?.promptTokenCount || 0;
-          const outputTokens = usage?.candidatesTokenCount || 0;
+          const outputTokens = geminiOutputTokens(usage);
 
           if (usage) {
             log(`[GeminiSSE] Usage: prompt=${inputTokens}, completion=${outputTokens}`);
@@ -363,12 +383,24 @@ export function createGeminiSseStream(
                     const toolIdx = toolCalls.size;
                     const toolId = `toolu_${Date.now()}_${toolIdx}`;
                     const blockIndex = curIdx++;
-                    opts.onToolCallObserved?.(part.functionCall.name);
-                    const args = JSON.stringify(part.functionCall.args || {});
+                    // Claude Code and the tool-count observer get the name the
+                    // request declared. The adapter's history store gets the WIRE
+                    // name: the next request renames this call again on the way
+                    // out, and its functionResponse must carry that same name.
+                    const toolName = opts.mapToolName
+                      ? opts.mapToolName(part.functionCall.name)
+                      : part.functionCall.name;
+                    opts.onToolCallObserved?.(toolName);
+                    const upstreamArgs = part.functionCall.args || {};
+                    const args = JSON.stringify(
+                      opts.mapToolArguments
+                        ? opts.mapToolArguments(part.functionCall.name, upstreamArgs)
+                        : upstreamArgs
+                    );
 
                     const t = {
                       id: toolId,
-                      name: part.functionCall.name,
+                      name: toolName,
                       blockIndex,
                       started: true,
                       closed: false,
@@ -377,13 +409,18 @@ export function createGeminiSseStream(
 
                     // Store tool call info + thoughtSignature for future requests
                     if (opts.onToolCall) {
-                      opts.onToolCall(toolId, part.functionCall.name, part.thoughtSignature);
+                      opts.onToolCall(
+                        toolId,
+                        part.functionCall.name,
+                        part.thoughtSignature,
+                        typeof part.functionCall.id === "string" ? part.functionCall.id : undefined
+                      );
                     }
 
                     send("content_block_start", {
                       type: "content_block_start",
                       index: blockIndex,
-                      content_block: { type: "tool_use", id: toolId, name: part.functionCall.name },
+                      content_block: { type: "tool_use", id: toolId, name: toolName },
                     });
                     send("content_block_delta", {
                       type: "content_block_delta",

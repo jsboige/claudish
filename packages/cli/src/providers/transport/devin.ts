@@ -38,6 +38,7 @@ import { credentials } from "../../auth/credentials/authority.js";
 import { devinAuthHeaders } from "../../auth/credentials/devin-credential.js";
 import type { RequestAuth } from "../../auth/credentials/types.js";
 import { log } from "../../logger.js";
+import { isOptInWireId } from "../content-use.js";
 import { readDevinApiKey, readDevinServerUrl } from "../devin/devin-credentials.js";
 import { type DevinModelConfig, getServedDevinModels } from "../devin/devin-models.js";
 import { describeDevinRequestForLog, encodeDevinRequest } from "../devin/devin-request.js";
@@ -45,7 +46,7 @@ import { resolveDevinModelUid } from "../devin/model-id-resolver.js";
 import type { ProviderTransport, SerializedBody, StreamFormat } from "./types.js";
 
 /** The streaming rpc. The unary metadata rpcs live in `devin-models.ts`. */
-const CHAT_PATH = "/exa.api_server_pb.ApiServerService/GetChatMessage";
+export const CHAT_PATH = "/exa.api_server_pb.ApiServerService/GetChatMessage";
 
 /** Connect streaming content type. The unary rpcs use bare `application/proto`. */
 const CHAT_CONTENT_TYPE = "application/connect+proto";
@@ -64,8 +65,18 @@ export class DevinProviderTransport implements ProviderTransport {
   /** The dynamic models catalog this subscription serves, refreshed per request (TTL-cached). */
   private served: DevinModelConfig[] = [];
 
-  /** The uid actually sent in field 21, set by serializeBody(). */
+  /**
+   * The uid the most recent serializeBody() sent in field 21: the answer for a
+   * caller that names no request.
+   */
   private resolvedUid: string;
+
+  /**
+   * The uid sent in field 21, per request, keyed by the request's transport
+   * value. One transport serves overlapping requests at different efforts, so
+   * a reader that names its request answers from this, never `resolvedUid`.
+   */
+  private readonly resolvedUids = new WeakMap<object, string>();
 
   constructor(modelName: string) {
     this.modelName = modelName;
@@ -122,7 +133,7 @@ export class DevinProviderTransport implements ProviderTransport {
     return apiKey ? [apiKey] : [];
   }
 
-  serializeBody(payload: any): { body: SerializedBody; contentType: string } {
+  serializeBody(payload: any, request?: unknown): { body: SerializedBody; contentType: string } {
     const apiKey = readDevinApiKey();
     if (!apiKey) {
       // refreshAuth() runs first and already fails loudly on a missing
@@ -134,16 +145,18 @@ export class DevinProviderTransport implements ProviderTransport {
       throw err;
     }
 
-    const request = payload as DevinRequestPayload;
-    this.resolvedUid = resolveDevinModelUid(
-      request.modelUid || this.modelName,
-      request.effort,
+    const devinPayload = payload as DevinRequestPayload;
+    const uid = resolveDevinModelUid(
+      devinPayload.modelUid || this.modelName,
+      devinPayload.effort,
       this.served
     );
-    const resolved = { ...request, modelUid: this.resolvedUid };
+    this.resolvedUid = uid;
+    if (typeof request === "object" && request !== null) this.resolvedUids.set(request, uid);
+    const resolved = { ...devinPayload, modelUid: uid };
 
-    if (this.resolvedUid !== this.modelName) {
-      log(`[Devin] model resolved: ${this.modelName} -> ${this.resolvedUid}`);
+    if (uid !== this.modelName) {
+      log(`[Devin] model resolved: ${this.modelName} -> ${uid}`);
     }
     // NEVER log the encoded bytes: metadata field 1.3 carries the api key.
     // describeDevinRequestForLog cannot leak it by construction.
@@ -168,7 +181,7 @@ export class DevinProviderTransport implements ProviderTransport {
    */
   getContextWindow(): number {
     if (this.served.length === 0) return 0;
-    const uid = resolveDevinModelUid(this.modelName, undefined, this.served);
+    const uid = resolveDevinModelUid(this.modelName, undefined, this.served, { quiet: true });
     return this.served.find((model) => model.uid === uid)?.contextWindow ?? 0;
   }
 
@@ -180,8 +193,18 @@ export class DevinProviderTransport implements ProviderTransport {
    * so it rides the same hook. Returning undefined when they match keeps the
    * status line quiet in the common case.
    */
-  getActiveModelName(): string | undefined {
-    return this.resolvedUid !== this.modelName ? this.resolvedUid : undefined;
+  getActiveModelName(request?: unknown): string | undefined {
+    const uid = this.uidFor(request);
+    return uid !== this.modelName ? uid : undefined;
+  }
+
+  /** The uid `request` sent; without one, the most recent serializeBody()'s. */
+  private uidFor(request: unknown): string {
+    if (typeof request === "object" && request !== null) {
+      const uid = this.resolvedUids.get(request);
+      if (uid !== undefined) return uid;
+    }
+    return this.resolvedUid;
   }
 
   /**
@@ -208,7 +231,15 @@ export class DevinProviderTransport implements ProviderTransport {
     if (served.length === 0) {
       return { model: null, reason: "Devin reported no models for this subscription" };
     }
-    const ranked = [...served].sort((a, b) => {
+    // A probe pick is chosen for the user, so it is never a content-use opt-in uid.
+    const ordinary = served.filter((model) => !isOptInWireId(model.uid));
+    if (ordinary.length === 0) {
+      return {
+        model: null,
+        reason: "Devin lists only content-use opt-in models for this subscription",
+      };
+    }
+    const ranked = [...ordinary].sort((a, b) => {
       const diff = b.contextWindow - a.contextWindow;
       return diff !== 0 ? diff : a.uid.localeCompare(b.uid);
     });
@@ -233,16 +264,17 @@ export class DevinProviderTransport implements ProviderTransport {
    * `permission_denied` was ALSO the symptom of the wrong role enum during
    * protocol work, and collapsing the two would hide the more dangerous one.
    */
-  rewriteInStreamError(_code: string, message: string): string {
+  rewriteInStreamError(_code: string, message: string, request?: unknown): string {
+    const uid = this.uidFor(request);
     if (this.served.length === 0) return message;
-    if (this.served.some((model) => model.uid === this.resolvedUid)) return message;
+    if (this.served.some((model) => model.uid === uid)) return message;
 
     const families = [...new Set(this.served.map((model) => model.family).filter(Boolean))].sort();
     // 167 models span ~40 families, and pasting all of them buries the one line
     // the user needs. Families sharing the request's leading token come first —
     // someone who typed `claude-opus-99` wants the claude-opus families, not
     // an alphabetical wall starting at `code-fast`.
-    const stem = this.resolvedUid.split("-")[0]?.toLowerCase() ?? "";
+    const stem = uid.split("-")[0]?.toLowerCase() ?? "";
     const related = families.filter((f) => f.toLowerCase().startsWith(stem));
     const ordered = [...related, ...families.filter((f) => !related.includes(f))];
     const SHOWN = 12;
@@ -253,7 +285,7 @@ export class DevinProviderTransport implements ProviderTransport {
         ? ` Available families: ${shown.join(", ")}${more > 0 ? `, +${more} more` : ""}.`
         : "";
     return (
-      `\`${this.resolvedUid}\` is not served by your Devin subscription.${familyClause} ` +
+      `\`${uid}\` is not served by your Devin subscription.${familyClause} ` +
       "Run `claudish models dv@` to list the uids this subscription can call. " +
       `(Upstream said: ${message})`
     );

@@ -4,6 +4,8 @@ node_modules/
 # Build output
 dist/
 build/
+# the Herdr.app mod bundle, built from packages/cli/src/herdr/app-mod by `bun run build`
+packages/cli/herdr-app-mod/
 
 # Environment files — any shape: the 19/09 rogue-relay evidence file
 # (.env.rogue-relay-20260919) sat untracked at the root because only `.env`
@@ -137,3 +139,10 @@ C:Users*
 # Session-local scratch dir per the same proposal (never commit, never in the
 # Claude dirs)
 .tmp/
+
+# magus: generated profile config (source of truth: .claude/profiles.json)
+.claude/.magus-backups/
+.codegraph/
+
+# per-file test timing written by `bun run test` (scripts/ci-tests.ts --local)
+junit-*.xml

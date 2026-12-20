@@ -1,31 +1,64 @@
 import { resolveSubscriptionRouting } from "../adapters/model-catalog.js";
 import { credentials } from "../auth/credentials/authority.js";
+import { openRouterKeyPresent } from "../auth/credentials/openrouter-key-presence.js";
 import type { ReadinessResult } from "../auth/credentials/types.js";
-import { resolveDefaultProvider } from "../default-provider.js";
+import { type ResolvedDefaultProvider, resolveDefaultProvider } from "../default-provider.js";
 import { isSubscriptionProvider } from "../handlers/shared/remote-provider-types.js";
 import { log, logStderr } from "../logger.js";
 import type { RecommendedModelsDoc } from "../model-loader.js";
 import { loadConfig, loadLocalConfig } from "../profile-config.js";
 import type { RoutingEntry, RoutingRules } from "../profile-config.js";
+import { readAllModelsCache } from "./all-models-cache.js";
 import { DISPLAY_NAMES, PROVIDER_TO_PREFIX } from "./auto-route.js";
-import { resolveExternalId } from "./catalog-client.js";
+import { bundledListLabel } from "./bundled-list-data.js";
+import {
+  catalogOrigin,
+  getCatalogEntries,
+  resolveExternalId,
+  resolveImplicitExternalId,
+} from "./catalog-client.js";
 import type { ConnectionPrice } from "./connection-price.js";
+import { isOptInWireId } from "./content-use.js";
+import { FRESH_MS, LIVE_MS } from "./dynamic-models-catalog-store.js";
+import {
+  type AccountModelsList,
+  type AccountModelsListSnapshot,
+  isPersistedListProvider,
+  readAccountModelsList,
+  refreshAccountModelsList,
+} from "./dynamic-models-catalog.js";
 import { ensureEndpointsRegistered } from "./endpoint-registration.js";
-import { providerServesModel } from "./model-availability.js";
+import {
+  type GatewayWireLists,
+  gatewayWireIdFor,
+  isGatewayBound,
+  loadGatewayWireLists,
+} from "./gateway-wire-lists.js";
+import { type AvailabilityNetwork, providerServesModel } from "./model-availability.js";
+import { discoverProviderServedIds } from "./model-discovery.js";
 import { AUTO_ROUTE_PROVIDER, PROVIDER_SHORTCUTS } from "./model-parser.js";
 import { parseModelSpec } from "./model-parser.js";
-import { type NativeRoute, proxyRouteDecision } from "./native-route.js";
+import {
+  type NativeRoute,
+  claudeSubscriptionSpecRefusal,
+  isClaudeSubscriptionSpec,
+  proxyRouteDecision,
+} from "./native-route.js";
 import { ownEntry } from "./own-entry.js";
 import { PREDEFINED_ENDPOINTS } from "./predefined-catalog.js";
-import { type RouteTier, getProviderByName } from "./provider-definitions.js";
+import { type RouteTier, getAllProviders, getProviderByName } from "./provider-definitions.js";
 import {
   type RouteCandidate,
   catalogDeniesProvider,
   catalogMapsOnlyOptIn,
+  catalogModelId,
   compareRouteCandidates,
+  findCatalogEntry,
   gatherRouteCandidates,
+  isUnvouchedOptInWireId,
 } from "./route-candidates.js";
 import { buildCredentialHint } from "./routing-hints.js";
+import { shadowedEndpointRefusal } from "./shadowed-endpoint.js";
 import {
   describeUnknownShortcut,
   isKnownProviderName,
@@ -327,17 +360,32 @@ interface ResolvedEntry {
    * - `excluded-by-membership`: the entry's subscription plan publishes a
    *   membership that does not include the model.
    * - `excluded-by-content-use`: the provider maps the model only through a
-   *   content-use opt-in wire id, which claudish never chooses (`content-use.ts`).
+   *   content-use opt-in wire id, or the entry's wire id would be one that no
+   *   ordinary connection of the provider publishes. claudish never chooses
+   *   such an id (`content-use.ts`).
+   * - `gateway-id-unknown`: the bundled recommended list keeps no connection for
+   *   this gateway, and its models list has no exact id for the model.
    */
   exclusion?: PreFilterExclusion;
+  /** With `gateway-id-unknown`: the models list could not be read at all. */
+  gatewayListUnreadable?: true;
+  /** With `gateway-id-unknown`: claudish has no models list to ask this gateway for. */
+  gatewayHasNoList?: true;
 }
 
 /** The outcomes that remove a candidate before the credential filter runs. */
-type PreFilterExclusion = "excluded-by-membership" | "excluded-by-content-use";
+type PreFilterExclusion =
+  | "excluded-by-membership"
+  | "excluded-by-content-use"
+  | "gateway-id-unknown";
 
 /** Whether a candidate was removed before the credential filter, i.e. never reaches it. */
 function isPreFilterExclusion(outcome: CandidateOutcome): boolean {
-  return outcome === "excluded-by-membership" || outcome === "excluded-by-content-use";
+  return (
+    outcome === "excluded-by-membership" ||
+    outcome === "excluded-by-content-use" ||
+    outcome === "gateway-id-unknown"
+  );
 }
 
 /**
@@ -349,7 +397,8 @@ function isPreFilterExclusion(outcome: CandidateOutcome): boolean {
 function resolveRoutingEntries(
   entries: RoutingEntry[],
   originalModelName: string,
-  cachePath?: string
+  cachePath?: string,
+  opts: { gatewayLists?: GatewayWireLists } = {}
 ): ResolvedEntry[] {
   const resolved: ResolvedEntry[] = [];
 
@@ -406,18 +455,99 @@ function resolveRoutingEntries(
     }
 
     // Every provider's wire id comes from the SAME catalog lookup
-    // (`aggregators[]`), not a per-provider resolver. This is what makes
-    // `ag@gemini-3.6-flash` reach `gemini-3.6-flash-high` and
-    // `together-ai@glm-5` reach `zai-org/GLM-5` without either provider
-    // needing bespoke code. No match → the name passes through unchanged.
+    // (`aggregators[]`), not a per-provider resolver: this is what makes
+    // `together-ai@glm-5` reach `zai-org/GLM-5` without bespoke code. An id
+    // the connection's effort map (`modelIdEffort`) publishes is kept as
+    // typed. For a base name this lookup returns the base; the effort-specific
+    // id is picked later from the effort map (`chooseConnectionModelId`).
+    // No match → the name passes through unchanged. A provider-only entry
+    // names no model, so its exact step never keeps a content-use opt-in id;
+    // only an explicit `provider@model` entry sends one as typed.
     if (!wireIdResolved) {
-      modelName = resolveExternalId(modelName, provider, cachePath) ?? modelName;
+      const externalId =
+        atIdx === -1
+          ? resolveImplicitExternalId(modelName, provider, cachePath)
+          : resolveExternalId(modelName, provider, cachePath);
+      if (externalId === null && atIdx === -1 && readsGatewayList(provider, cachePath)) {
+        const answer = gatewayListAnswer(provider, modelName, opts.gatewayLists);
+        if (answer.wireId === undefined) {
+          resolved.push({
+            route: routeFor(provider, modelName),
+            exclusion: "gateway-id-unknown",
+            ...(answer.unreadable ? { gatewayListUnreadable: true as const } : {}),
+            ...(answer.noList ? { gatewayHasNoList: true as const } : {}),
+          });
+          continue;
+        }
+        modelName = answer.wireId;
+      } else {
+        modelName = externalId ?? modelName;
+      }
+    }
+
+    // A provider-only entry names no model, so it may never end on a content-use
+    // opt-in wire id that no ordinary connection of the provider publishes: an
+    // unknown name kept as typed, a name with a `/` passed through, or a
+    // gateway's list answer. Typed as `provider@<id>`, the same id is sent.
+    if (atIdx === -1 && isUnvouchedOptInWireId(provider, modelName, cachePath)) {
+      resolved.push({
+        route: routeFor(provider, modelName),
+        exclusion: "excluded-by-content-use",
+      });
+      continue;
     }
 
     resolved.push({ route: routeFor(provider, modelName) });
   }
 
   return resolved;
+}
+
+/**
+ * A gateway-bound provider whose wire id can only come from its own models list:
+ * the bundled recommended list is the catalog source and keeps no gateway
+ * connections. A disk catalog publishes gateway connections, so a `cachePath`
+ * never reaches this.
+ */
+function readsGatewayList(provider: string, cachePath: string | undefined): boolean {
+  if (cachePath || catalogOrigin() !== "bundled") return false;
+  const registry = readAllModelsCache()?.routeRegistry?.registry;
+  return registry !== undefined && isGatewayBound(provider, registry);
+}
+
+/** The wire id `provider`'s list holds for the model, or why there is none. */
+function gatewayListAnswer(
+  provider: string,
+  model: string,
+  gatewayLists: GatewayWireLists | undefined
+): { wireId?: string; unreadable?: boolean; noList?: boolean } {
+  const list = gatewayLists?.get(provider);
+  if (list === "no-list") return { noList: true };
+  if (list === undefined || list === "unreadable") return { unreadable: true };
+  const entries = getCatalogEntries();
+  const entry = entries ? findCatalogEntry(entries, model) : undefined;
+  return { wireId: gatewayWireIdFor(entry?.modelId ?? model, entry?.provider, list) };
+}
+
+/**
+ * The gateways whose models list one decision must load: only gateway-bound
+ * entries that name no model and have no bundled connection, so a chain with no
+ * gateway hop asks nothing.
+ */
+function gatewayListsNeeded(
+  entries: RoutingEntry[],
+  model: string,
+  cachePath: string | undefined
+): string[] {
+  const providers = entries
+    .filter((entry) => !entry.includes("@"))
+    .map(ruleEntryProvider)
+    .filter(
+      (provider) =>
+        readsGatewayList(provider, cachePath) &&
+        resolveImplicitExternalId(model, provider, cachePath) === null
+    );
+  return [...new Set(providers)];
 }
 
 /**
@@ -486,8 +616,9 @@ export type RoutePlan =
  *
  * Delegates to the credential authority's sync readiness oracle. The authority's
  * per-provider impls replicate every special case this function used to inline:
- *   - `native-anthropic` requires an explicit ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN
- *     (NativeAnthropicCredentialProvider).
+ *   - `native-anthropic` is the `anthropic` provider under a second name: it
+ *     requires an ANTHROPIC_API_KEY (env, config, Keychain or 1Password, read
+ *     at use). ANTHROPIC_AUTH_TOKEN does not count: it is never an API key.
  *   - `openai-codex` requires its codex-specific key or OAuth — the OPENAI_API_KEY
  *     alias is excluded (the Codex composite's API-key half has no aliases).
  *   - Local transports (ollama, lmstudio, vllm, mlx) require explicit enablement
@@ -527,15 +658,21 @@ export type CandidateOutcome =
   /** The subscription plan's published membership does not include the model. */
   | "excluded-by-membership"
   /**
-   * The provider maps the model only through a content-use opt-in wire id, which
-   * claudish never chooses; typed exactly (`provider@<id>`), it is sent.
+   * The provider maps the model only through a content-use opt-in wire id, or a
+   * provider-only entry would send one that no ordinary connection publishes.
+   * claudish never chooses such an id; typed exactly (`provider@<id>`), it is sent.
    */
   | "excluded-by-content-use"
   /**
    * An explicit spec's shortcut names no claudish provider (`isKnownProviderName`).
    * Decided before any credential is read.
    */
-  | "unknown-provider";
+  | "unknown-provider"
+  /**
+   * The bundled recommended list keeps no connection for this gateway, and its
+   * models list has no exact id for the model, or could not be read.
+   */
+  | "gateway-id-unknown";
 
 /** One route candidate, where the chain placed it, and what became of it. */
 export interface ExplainedCandidate {
@@ -564,21 +701,39 @@ export interface ExplainedCandidate {
   /** Catalog-gathered candidates only, when the catalog publishes one. */
   contextWindow?: number;
   outcome: CandidateOutcome;
+  /** With `gateway-id-unknown`: the models list could not be read at all. */
+  gatewayListUnreadable?: true;
+  /** With `gateway-id-unknown`: claudish has no models list to ask this gateway for. */
+  gatewayHasNoList?: true;
+  /** Credential evidence, including typed account-list failures retained for signing. */
+  credentialReadiness?: ReadinessResult;
   /**
    * Kept candidates whose availability was checked: `serves` when the account
    * confirmed the model, `unknown` when nothing denied it.
    */
   availability?: "serves" | "unknown";
+  /**
+   * `off-catalog`: a comparison candidate for a native name the catalog has no
+   * entry for. Nothing published it; it is listed so a probe can ask the vendor's
+   * own API about the name, whose answer (a 404 for a typo) is the evidence.
+   */
+  origin?: "off-catalog";
 }
 
 /** Why a target has no route. */
 export type NoRouteCause =
   /** A user rule matched and nothing survived plan membership, a matched `[]` included. */
   | "rule-empty"
-  /** No cloud models catalog could be read and no namespace claim applies. */
+  /** No cloud models catalog could be read and no account's list carries the name. */
   | "catalog-unreadable"
   /** The catalog was read and gathered nothing, and no fallback hop survived. */
   | "catalog-empty"
+  /**
+   * Every candidate was removed before the credential filter, and at least one is a
+   * gateway hop with no exact id (`gateway-id-unknown`): its models list lacks the
+   * model, could not be read, or does not exist.
+   */
+  | "gateway-id-unknown"
   /** Every remaining candidate lacked a credential, or its credential could not be read. */
   | "no-credential"
   /** The account's dynamic models catalog denied every credentialed candidate. */
@@ -590,7 +745,16 @@ export type NoRouteCause =
   /** An explicit spec's plan membership excludes the model, so no route could be built. */
   | "explicit-unbuildable"
   /** An explicit spec's provider does not serve the model. */
-  | "explicit-not-served";
+  | "explicit-not-served"
+  /**
+   * A spec refused before any routing: a `claude@` spec the Claude
+   * subscription refuses (a marker, a `:N` suffix, a `+` chain hop, a name
+   * Claude Code does not own), a spec (as given, or a matched user rule's
+   * entry) on a custom endpoint name a Claude builtin took over
+   * (`shadowedEndpointRefusal`), or a matched user rule's entry naming the
+   * Claude subscription (`claude`, `claude@<id>`).
+   */
+  | "explicit-refused";
 
 /**
  * The decision. It mirrors `RoutePlan.kind` field for field, which is what makes
@@ -610,6 +774,8 @@ export type FallbackWithheld =
   | "disabled"
   /** No cloud models catalog: claudish never invents a hop without one. */
   | "catalog-unreadable"
+  /** The bundled recommended list answered and no one set up a default provider. */
+  | "bundled-no-default-provider"
   /** The catalog already gathered that provider. */
   | "already-gathered"
   /** The fallback's route is backend-owned and the catalog maps it no connection to this model. */
@@ -659,6 +825,11 @@ export interface RouteExplanation {
   ruleScope?: RuleScope;
   /** Catalog only: whether the cloud models catalog could be read and had the name. */
   catalog?: "found" | "absent" | "unreadable";
+  /**
+   * The catalog this decision read: a disk catalog or the bundled recommended
+   * list. Absent when neither exists, or on a path that reads no catalog.
+   */
+  catalogSource?: "disk" | "bundled";
   /** Chain order. A dropped candidate stays where the chain placed it. `[]` for native. */
   candidates: ExplainedCandidate[];
   /** Catalog only, when the fallback hop was not appended. */
@@ -667,6 +838,17 @@ export interface RouteExplanation {
   warnings: RouteWarning[];
   /** Native only: what the native passthrough sends, on Claude Code's own auth. */
   native?: NativeRoute;
+  /**
+   * A BARE native target explained with `comparison` only: the model's other
+   * catalog routes, gathered with no user rule and no fallback hop, the native
+   * provider removed before the credential filter, each with its outcome. Plus
+   * one off-catalog `anthropic` candidate when the catalog has no entry for the
+   * name. Display only: never a `RoutePlan`, never a hop of any request; a
+   * launch of the name still takes the Claude subscription.
+   */
+  comparisonCandidates?: ExplainedCandidate[];
+  /** With `comparisonCandidates`: whether the catalog could be read and had the name. */
+  comparisonCatalog?: "found" | "absent" | "unreadable";
 }
 
 export interface ExplainRouteOptions {
@@ -676,11 +858,38 @@ export interface ExplainRouteOptions {
    */
   rules?: RoutingRules;
   /**
-   * Absent: `route()`'s rule. With `rules` passed none is read, so the fallback
-   * hop takes `openrouter`; otherwise `effectiveDefaultProvider()`.
+   * Absent: `route()`'s rule. With `rules` passed nothing is read
+   * ({@link NO_READ_DEFAULT_PROVIDER}); otherwise
+   * {@link effectiveDefaultProviderResolution}. `"resolve"` reads it even with
+   * `rules` passed.
    */
-  defaultProvider?: string;
+  defaultProvider?: DefaultProviderArg;
   cachePath?: string;
+  /** Absent: `"await"`. See {@link RouteNetwork}. */
+  network?: RouteNetwork;
+  /**
+   * For a BARE native target (not `claude@`, not a tier alias): also list the
+   * model's other catalog routes as `comparisonCandidates`, for a display that
+   * compares them. The decision itself is unchanged.
+   */
+  comparison?: boolean;
+}
+
+/**
+ * Whether routing may wait on a provider's discovery endpoint. `await` (the
+ * default) is the request path and every diagnosis a user waits for (`--probe`).
+ * `background` is a launch: availability answers from the account's stored
+ * dynamic models catalog and from what this process holds, starts the refreshes,
+ * and never waits for one.
+ */
+export type RouteNetwork = AvailabilityNetwork;
+
+/** The `catalogSource` of a decision that reads `cachePath`'s file, else the default path's. */
+function explanationCatalogSource(
+  cachePath: string | undefined
+): Pick<RouteExplanation, "catalogSource"> {
+  const origin = cachePath ? (readAllModelsCache(cachePath) ? "disk" : "none") : catalogOrigin();
+  return origin === "none" ? {} : { catalogSource: origin };
 }
 
 /** A route as an explained candidate. `gathered` is the catalog candidate it came from, if any. */
@@ -709,6 +918,26 @@ function entryOutcome(resolved: ResolvedEntry): CandidateOutcome {
   return resolved.exclusion ?? "kept";
 }
 
+/** A resolved routing entry as an explained candidate, with why it was excluded. */
+function explainEntry(
+  resolved: ResolvedEntry,
+  position: ExplainedCandidate["position"]
+): ExplainedCandidate {
+  const candidate = explainCandidate(resolved.route, position, entryOutcome(resolved));
+  if (resolved.gatewayListUnreadable) candidate.gatewayListUnreadable = true;
+  if (resolved.gatewayHasNoList) candidate.gatewayHasNoList = true;
+  return candidate;
+}
+
+/** Unknown Codex account configuration must reach the handler's typed response. */
+function isCodexAccountsFailure(provider: string, verdict?: ReadinessResult): boolean {
+  return (
+    provider === "openai-codex" &&
+    verdict?.readiness === "failed" &&
+    verdict.failureReason === "accounts-list"
+  );
+}
+
 /**
  * Path 1: an explicit "provider@model" spec. Probe ONLY that provider's
  * credentials; never fall back silently.
@@ -718,7 +947,8 @@ async function explainExplicitSpec(
   modelSpec: string,
   model: string,
   provider: string,
-  cachePath?: string
+  cachePath?: string,
+  network: RouteNetwork = "await"
 ): Promise<RouteExplanation> {
   // FIRST, ahead of every credential read: a shortcut that names no provider is
   // answered as unknown, never as "no credentials". No authority lookup, readiness
@@ -728,18 +958,25 @@ async function explainExplicitSpec(
     return explainUnknownShortcut(requestedModel, modelSpec, model, provider, cachePath);
   }
 
-  const credentialed = await hasCredentialsForProvider(provider);
+  const readiness: ReadinessResult =
+    provider === "openai-codex"
+      ? await credentials.describeReadiness(provider)
+      : { readiness: (await hasCredentialsForProvider(provider)) ? "present" : "absent" };
+  const accountsFailed = isCodexAccountsFailure(provider, readiness);
+  const credentialed = readiness.readiness === "present" || accountsFailed;
 
   // The one candidate is built whatever the credential says, so a display can
   // name what the spec asks for. Built AFTER the credential read, the order
   // route() has always used; building it is a catalog lookup and nothing else.
   const [resolved] = resolveRoutingEntries([modelSpec], model, cachePath);
   const candidate = explainCandidate(resolved.route, "candidate", entryOutcome(resolved));
+  candidate.credentialReadiness = readiness;
   const explanation: RouteExplanation = {
     requestedModel,
     routedModel: model,
     source: "explicit",
     via: "model-spec",
+    ...explanationCatalogSource(cachePath),
     candidates: [candidate],
     outcome: { kind: "ok" },
     warnings: [],
@@ -773,7 +1010,15 @@ async function explainExplicitSpec(
   // Without this the request still fails, just later and less clearly: OpenCode
   // Zen Go answers for a model it does not carry with HTTP 401, which reads as a
   // credential problem and sends the user to check a key that works.
-  const availability = await providerServesModel(candidate.provider, candidate.wireId);
+  // Do not discover with an unknown account list or let cached discovery erase it.
+  const availability = accountsFailed
+    ? "unknown"
+    : await providerServesModel(candidate.provider, candidate.wireId, { network });
+  // Keeps the account's stored list current for the next decision; never
+  // awaited, and a no-op when the availability check just fetched it.
+  if (isPersistedListProvider(candidate.provider)) {
+    void refreshAccountModelsList(candidate.provider, "route-explicit");
+  }
   if (availability === "not-served") {
     candidate.outcome = "not-served";
     explanation.outcome = {
@@ -836,17 +1081,17 @@ function explainUnknownShortcut(
  * Two ways to empty that position, and BOTH are preserved from the design this
  * replaced:
  *
- *   - `defaultProvider: ""` — an explicitly empty string. `undefined` is not the
- *     same thing: unset means "no preference", which takes `openrouter`, and
- *     that is what the deleted `"*": ["openrouter"]` catch-all used to supply
- *     for 1,109 models. Only a deliberate empty string disables.
+ *   - `defaultProvider: ""` — an explicitly empty string. "No preference" is not
+ *     the same thing: it resolves to `openrouter`, which is what the deleted
+ *     `"*": ["openrouter"]` catch-all used to supply for 1,109 models. Only a
+ *     deliberate empty string disables.
  *   - a user rule that matches — `routing["*"] = []` most explicitly. That
  *     never reaches here at all: a matched rule is used verbatim and this
  *     function is only consulted on the gathered path.
  */
-function fallbackProviderFor(defaultProvider: string | undefined): string | null {
-  if (defaultProvider !== undefined && defaultProvider.length === 0) return null;
-  const named = defaultProvider ?? DEFAULT_FALLBACK_PROVIDER;
+function fallbackProviderFor(defaultProvider: ResolvedDefaultProvider): string | null {
+  const named = defaultProvider.provider;
+  if (named.length === 0) return null;
   return ownEntry(PROVIDER_SHORTCUTS, named.toLowerCase()) ?? named.toLowerCase();
 }
 
@@ -861,15 +1106,15 @@ export const DEFAULT_FALLBACK_PROVIDER = "openrouter";
 
 /**
  * The `defaultProvider` this process routes with when no caller named one:
- * `CLAUDISH_DEFAULT_PROVIDER`, then `defaultProvider` in the config file, then
- * `openrouter` (`resolveDefaultProvider`). May be `""`, which disables the
- * fallback hop.
+ * `CLAUDISH_DEFAULT_PROVIDER`, then `defaultProvider` in the config file, then an
+ * OpenRouter key in any store, then `openrouter` (`resolveDefaultProvider`). May
+ * be `""`, which disables the fallback hop.
  *
  * Read per call, like the rules. `route()` without overrides and `--probe`'s
  * chain both read it here, so the two cannot name different fallback hops. The
  * `--default-provider` flag arrives through the env variable (index.ts exports it).
  */
-export function effectiveDefaultProvider(): string {
+export function effectiveDefaultProviderResolution(): ResolvedDefaultProvider {
   // Same degradation as every other config consumer (`loadRoutingRuleSources`
   // above): a config read that throws must not take the caller down — this
   // runs at proxy boot outside any try AND on every bare-name `route()`. No
@@ -881,7 +1126,50 @@ export function effectiveDefaultProvider(): string {
   } catch {
     // No config this call: the env alone decides.
   }
-  return resolveDefaultProvider({ config, env: process.env }).provider;
+  return resolveDefaultProvider({
+    config,
+    env: process.env,
+    hasOpenRouterKey: openRouterKeyPresent,
+  });
+}
+
+/** The provider {@link effectiveDefaultProviderResolution} names. May be `""`. */
+export function effectiveDefaultProvider(): string {
+  return effectiveDefaultProviderResolution().provider;
+}
+
+/**
+ * The fallback argument of `route()` and `explainRoute`. A resolution says which
+ * provider holds the last position and where that came from; `"resolve"` asks
+ * for {@link effectiveDefaultProviderResolution}. A bare string is not accepted:
+ * what a fallback may do depends on its source, and a string has none.
+ */
+export type DefaultProviderArg = ResolvedDefaultProvider | "resolve";
+
+/**
+ * The fallback of a caller that passed rules and no fallback. Nothing is read
+ * from the machine, which is what keeps this machine's setting out of a call that
+ * states its own rules.
+ */
+export const NO_READ_DEFAULT_PROVIDER: ResolvedDefaultProvider = {
+  provider: DEFAULT_FALLBACK_PROVIDER,
+  source: "hardcoded",
+  legacyAutoPromoted: false,
+};
+
+/**
+ * The one rule for what a `route()` or `explainRoute` call falls back to.
+ * Resolved per decision and only for a bare name: an explicit spec never gets
+ * here. Rules passed with no fallback read nothing; passing `"resolve"` is how a
+ * caller with rules asks for the machine's setting.
+ */
+function resolveFallbackArg(
+  arg: DefaultProviderArg | undefined,
+  rulesPassed: boolean
+): ResolvedDefaultProvider {
+  if (arg === "resolve") return effectiveDefaultProviderResolution();
+  if (arg !== undefined) return arg;
+  return rulesPassed ? NO_READ_DEFAULT_PROVIDER : effectiveDefaultProviderResolution();
 }
 
 /** A chain assembled from the catalog, plus whether a catalog could be read. */
@@ -909,7 +1197,7 @@ export interface CatalogChain {
  */
 export function buildCatalogChain(
   model: string,
-  defaultProvider?: string,
+  defaultProvider: ResolvedDefaultProvider,
   cachePath?: string
 ): CatalogChain {
   const chain = explainCatalogChain(model, defaultProvider, cachePath);
@@ -931,8 +1219,10 @@ interface CatalogChainExplanation {
 
 function explainCatalogChain(
   model: string,
-  defaultProvider: string | undefined,
-  cachePath: string | undefined
+  defaultProvider: ResolvedDefaultProvider,
+  cachePath: string | undefined,
+  lists?: AccountModelsListSnapshot,
+  gatewayLists?: GatewayWireLists
 ): CatalogChainExplanation {
   // Bundled endpoints (`together`, `fireworks`) have no provider DEFINITION
   // until this has run, and `gatherFromConnections` drops a connection whose
@@ -947,7 +1237,7 @@ function explainCatalogChain(
   // so every call after the first is free.
   ensureEndpointsRegistered();
 
-  const gathering = gatherRouteCandidates(model, cachePath);
+  const gathering = gatherRouteCandidates(model, cachePath, lists);
   // The gatherer's excluded candidates join the explanation with THEIR outcome,
   // never `kept`, at the position the chain order gives them. They are shown by
   // `--probe` and never become a hop: every filter below skips them.
@@ -973,6 +1263,10 @@ function explainCatalogChain(
     // published is a metered request billed for its own 404, and a name the
     // backend has since RENAMED looks identical.
     fallbackWithheld = "catalog-unreadable";
+  } else if (gathering.catalogOrigin === "bundled" && defaultProvider.source === "hardcoded") {
+    // The bundled list keeps no gateway connections, so a hop here would be
+    // billed without the user having chosen that provider.
+    fallbackWithheld = "bundled-no-default-provider";
   } else if (
     candidates.some((candidate) => candidate.provider === fallback && candidate.outcome === "kept")
   ) {
@@ -987,12 +1281,34 @@ function explainCatalogChain(
     // resolution (subscription plan ids, then the catalog's `aggregators[]`)
     // lives there. It legitimately yields nothing routable when a
     // subscription's plan does not include the model.
-    for (const resolved of resolveRoutingEntries([fallback], model, cachePath)) {
-      candidates.push(explainCandidate(resolved.route, "fallback", entryOutcome(resolved)));
+    for (const resolved of resolveRoutingEntries([fallback], model, cachePath, { gatewayLists })) {
+      candidates.push(explainEntry(resolved, "fallback"));
     }
   }
 
   return { candidates, catalog, ...(fallbackWithheld ? { fallbackWithheld } : {}) };
+}
+
+/**
+ * The no-route outcome for a bare name whose only remaining candidates were gateway
+ * hops with no exact id. The reason says which of the three list states held, so
+ * the user fixes the list or names an id, not a rule or a vendor key.
+ */
+function gatewayIdUnknownOutcome(model: string, withheld: ExplainedCandidate): RouteOutcome {
+  const gateway = withheld.displayName;
+  const reason = withheld.gatewayHasNoList
+    ? `claudish reads no models list for ${gateway}, so it has no exact id for "${model}".`
+    : withheld.gatewayListUnreadable
+      ? `${gateway}'s models list could not be read, so claudish has no exact id for "${model}".`
+      : `${gateway}'s models list has no exact id for "${model}".`;
+  return {
+    kind: "no-route",
+    cause: "gateway-id-unknown",
+    reason,
+    hint:
+      "Run `claudish --models-refresh` once online, or name the gateway's exact id " +
+      `(${withheld.provider}@<id>).`,
+  };
 }
 
 /** Why a bare name's chain is empty before any credential is read. */
@@ -1056,7 +1372,7 @@ function emptyChainHint(
 /** `route()`'s inputs for a bare name, resolved only once a name is known to be bare. */
 interface BareRouting {
   rules: RoutingRules;
-  defaultProvider: string | undefined;
+  defaultProvider: ResolvedDefaultProvider;
   /** Where a matched rule key came from, when the caller read the two rule files itself. */
   scopeOf?: (ruleKey: string) => RuleScope;
   /** Problems in those two files, when the caller read them itself. */
@@ -1078,14 +1394,24 @@ function ruleProblemWarnings(problems: RoutingRuleProblem[] | undefined): RouteW
  *   1. a user rule matches?  → that chain, VERBATIM. Never merged, reordered or
  *                              appended to, including by the fallback. A match
  *                              of `[]` is a match: the user said "no route".
- *   2. otherwise             → `gatherRouteCandidates`, which reads every
- *                              connection the catalog publishes for this model
- *                              and orders them by tier, vendor, price, window.
+ *   2. otherwise             → the accounts' dynamic models catalogs
+ *                              ({@link loadChainAccountLists}, which waits for
+ *                              missing ones on the request path), then
+ *                              `gatherRouteCandidates`, which reads every
+ *                              connection the catalog publishes for this model,
+ *                              adds the vendor claims and account-listed
+ *                              candidates, and orders them by tier, vendor,
+ *                              price, window.
  *   3. append the fallback   → last, deduped, disableable, and NOT appended when
  *                              the catalog positively denies it.
  *   4. credential filter     → {@link applyCandidateFilters}.
  *   5. availability filter   → {@link applyCandidateFilters}.
  *   6. primary + fallbacks   → {@link toRoutePlan}.
+ *
+ * Steps 2 and 5 share ONE deadline, {@link MISSING_LIST_WAIT_MS} from the start
+ * of step 2: a candidate that survives gathering without its account's list
+ * (a catalog connection or a vendor claim) reads `unknown` once it has passed,
+ * rather than joining the same unfinished discovery with no bound.
  *
  * Steps 4 and 5 are deliberately NOT duplicated by step 2 — see the header of
  * `route-candidates.ts`. A gathered candidate is a claim about what the catalog
@@ -1096,7 +1422,56 @@ async function explainBareName(
   model: string,
   nativeProvider: string,
   routing: BareRouting,
-  cachePath?: string
+  cachePath?: string,
+  network: RouteNetwork = "await",
+  comparison?: ComparisonGathering
+): Promise<RouteExplanation> {
+  const deadline = startListDeadline();
+  try {
+    return await explainBareNameWithin(
+      requestedModel,
+      model,
+      nativeProvider,
+      routing,
+      deadline.reached,
+      cachePath,
+      network,
+      comparison
+    );
+  } finally {
+    deadline.cancel();
+  }
+}
+
+/**
+ * How a comparison gathering differs from a routing decision's. Routing callers
+ * pass none, so their chains are unchanged.
+ */
+interface ComparisonGathering {
+  /**
+   * Removed from the candidates BEFORE the credential filter, so their credential
+   * provider is never asked. The native provider's can write a 1Password key into
+   * `process.env.ANTHROPIC_API_KEY`, which would move a later native child onto
+   * metered billing.
+   */
+  excludeProviders: ReadonlySet<string>;
+  /**
+   * Appended as an `off-catalog` candidate when the catalog was read and has no
+   * entry for the name, so a probe still asks the vendor's own API about it.
+   */
+  offCatalogProvider: string;
+}
+
+/** {@link explainBareName}, under the routing decision's missing-list deadline. */
+async function explainBareNameWithin(
+  requestedModel: string,
+  model: string,
+  nativeProvider: string,
+  routing: BareRouting,
+  deadline: Promise<"deadline">,
+  cachePath?: string,
+  network: RouteNetwork = "await",
+  comparison?: ComparisonGathering
 ): Promise<RouteExplanation> {
   // `null` and `[]` are DIFFERENT answers and the old `?? []` conflated them.
   // `[]` is a user rule that matched and named no provider — strict no-route,
@@ -1104,27 +1479,67 @@ async function explainBareName(
   const matchedKey = matchRoutingRuleKey(model, routing.rules);
   const matched = matchedKey === null ? null : routing.rules[matchedKey];
 
+  // A rule entry on a custom endpoint name a Claude builtin took over would
+  // reach the builtin, not the user's endpoint, and an entry naming the Claude
+  // subscription would be routed as a metered native hop: either refuses the
+  // rule. A plain entry names the provider for this model.
+  const ruleRefusal =
+    matchedKey !== null && matched !== null ? userRuleRefusal(matchedKey, matched, model) : null;
+  if (matchedKey !== null && ruleRefusal !== null) {
+    // Refused before any candidate is gathered, and returned here: nothing
+    // below may replace it with an empty-chain or unreadable-catalog outcome.
+    return {
+      requestedModel,
+      routedModel: model,
+      source: "user-rule",
+      matchedPattern: matchedKey,
+      ...(routing.scopeOf ? { ruleScope: routing.scopeOf(matchedKey) } : {}),
+      ...explanationCatalogSource(cachePath),
+      candidates: [],
+      outcome: { kind: "no-route", cause: "explicit-refused", reason: ruleRefusal },
+      warnings: ruleProblemWarnings(routing.ruleProblems),
+    };
+  }
+
   let explanation: RouteExplanation;
   if (matchedKey !== null && matched !== null) {
+    const gatewayLists = await loadGatewayWireLists(
+      gatewayListsNeeded(matched, model, cachePath),
+      network,
+      deadline
+    );
     explanation = {
       requestedModel,
       routedModel: model,
       source: "user-rule",
       matchedPattern: matchedKey,
       ...(routing.scopeOf ? { ruleScope: routing.scopeOf(matchedKey) } : {}),
-      candidates: resolveRoutingEntries(matched, model, cachePath).map((resolved) =>
-        explainCandidate(resolved.route, "candidate", entryOutcome(resolved))
+      ...explanationCatalogSource(cachePath),
+      candidates: resolveRoutingEntries(matched, model, cachePath, { gatewayLists }).map(
+        (resolved) => explainEntry(resolved, "candidate")
       ),
       outcome: { kind: "ok" },
       warnings: ruleProblemWarnings(routing.ruleProblems),
     };
   } else {
-    const chain = explainCatalogChain(model, routing.defaultProvider, cachePath);
+    const [accounts, gatewayLists] = await Promise.all([
+      loadChainAccountLists(network, deadline),
+      loadGatewayWireLists(fallbackListsNeeded(model, routing, cachePath), network, deadline),
+    ]);
+    const chain = explainCatalogChain(
+      model,
+      routing.defaultProvider,
+      cachePath,
+      accounts.lists,
+      gatewayLists
+    );
+    refreshChainCandidateLists(chain.candidates, accounts);
     explanation = {
       requestedModel,
       routedModel: model,
       source: "catalog",
       catalog: chain.catalog,
+      ...explanationCatalogSource(cachePath),
       candidates: chain.candidates,
       ...(chain.fallbackWithheld ? { fallbackWithheld: chain.fallbackWithheld } : {}),
       outcome: { kind: "ok" },
@@ -1132,41 +1547,240 @@ async function explainBareName(
     };
   }
 
+  if (comparison) {
+    explanation.candidates = explanation.candidates.filter(
+      (candidate) => !comparison.excludeProviders.has(candidate.provider)
+    );
+    if (
+      explanation.catalog === "absent" &&
+      !explanation.candidates.some((c) => c.provider === comparison.offCatalogProvider)
+    ) {
+      explanation.candidates.push(offCatalogCandidate(comparison.offCatalogProvider, model));
+    }
+  }
+
   const remaining = explanation.candidates.filter(
     (candidate) => !isPreFilterExclusion(candidate.outcome)
   );
 
   // NO CATALOG MEANS LOCAL ONLY. With nothing readable, claudish knows no
-  // provider serves this name and must say so rather than guess. A namespace
-  // claim still counts — that is claudish's own statement about a plan the
-  // user holds, not an inference from a catalog it could not read — so the
-  // check is on an EMPTY result, not on the catalog being unreadable alone.
+  // provider serves this name and must say so rather than guess. An
+  // account-listed candidate still counts — that is the account's own answer
+  // about a plan the user holds, not an inference from a catalog it could not
+  // read — so the check is on an EMPTY result, not on the catalog being
+  // unreadable alone.
   // Local providers and explicit `provider@model` specs are unaffected: neither
   // comes through here.
   if (explanation.catalog === "unreadable" && remaining.length === 0) {
-    explanation.outcome = {
-      kind: "no-route",
-      cause: "catalog-unreadable",
-      reason: `No model catalog available, so "${model}" cannot be routed by name.`,
-      hint:
-        "Run `claudish --models-refresh` to fetch the catalog, or name the provider " +
-        `explicitly (e.g. \`openrouter@${model}\`).`,
-    };
+    explanation.outcome =
+      explanation.catalogSource === "bundled"
+        ? {
+            kind: "no-route",
+            cause: "catalog-unreadable",
+            reason: `No cloud models catalog could be read, and "${model}" is not in the ${bundledListLabel()}.`,
+            hint: "Run `claudish --models-refresh` once online, or name the provider explicitly (provider@model).",
+          }
+        : {
+            kind: "no-route",
+            cause: "catalog-unreadable",
+            reason: `No model catalog available, so "${model}" cannot be routed by name.`,
+            hint:
+              "Run `claudish --models-refresh` to fetch the catalog, or name the provider " +
+              `explicitly (e.g. \`openrouter@${model}\`).`,
+          };
     return explanation;
   }
 
   if (remaining.length === 0) {
-    explanation.outcome = emptyChainOutcome(
-      model,
-      nativeProvider,
-      explanation.source === "user-rule" ? "rule-empty" : "catalog-empty",
-      cachePath
+    // A gateway hop with no exact id was a candidate, so the chain is not empty
+    // by the rule or the catalog: the gateway's models list is why it has no hop.
+    const withheld = explanation.candidates.find(
+      (candidate) => candidate.outcome === "gateway-id-unknown"
     );
+    explanation.outcome = withheld
+      ? gatewayIdUnknownOutcome(model, withheld)
+      : emptyChainOutcome(
+          model,
+          nativeProvider,
+          explanation.source === "user-rule" ? "rule-empty" : "catalog-empty",
+          cachePath
+        );
     return explanation;
   }
 
-  await applyCandidateFilters(explanation, remaining);
+  // Only the catalog chain waited for missing lists, so only it inherits the
+  // bound; a user rule's candidates are filtered exactly as before.
+  await applyCandidateFilters(
+    explanation,
+    remaining,
+    network,
+    explanation.source === "catalog" ? deadline : undefined
+  );
   return explanation;
+}
+
+/**
+ * The longest a request waits for missing account lists before its routing
+ * chain is built. All providers are asked in parallel under this one bound.
+ */
+export const MISSING_LIST_WAIT_MS = 5_000;
+
+/**
+ * The gateway the catalog branch's fallback hop needs a list from. None for a
+ * bundled miss or a fallback that will be withheld, so neither pays for a fetch.
+ */
+function fallbackListsNeeded(
+  model: string,
+  routing: BareRouting,
+  cachePath: string | undefined
+): string[] {
+  const fallback = fallbackProviderFor(routing.defaultProvider);
+  if (!fallback || routing.defaultProvider.source === "hardcoded") return [];
+  if (catalogModelId(model, cachePath) === undefined) return [];
+  return gatewayListsNeeded([fallback], model, cachePath);
+}
+
+/** One routing decision's missing-list deadline: resolves once, then stays resolved. */
+interface ListDeadline {
+  reached: Promise<"deadline">;
+  /** Clears the timer when the decision ends before the deadline. */
+  cancel(): void;
+}
+
+function startListDeadline(): ListDeadline {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const reached = new Promise<"deadline">((resolve) => {
+    timer = setTimeout(() => resolve("deadline"), MISSING_LIST_WAIT_MS);
+    timer.unref?.();
+  });
+  return { reached, cancel: () => clearTimeout(timer) };
+}
+
+/** The accounts' dynamic models catalogs one routing decision gathers from. */
+interface ChainAccountLists {
+  /** The lists the gatherer reads, for providers whose credential reads present. */
+  lists: AccountModelsListSnapshot;
+  /** Providers whose list this decision already refreshed or started refreshing. */
+  refreshed: ReadonlySet<string>;
+}
+
+/**
+ * The accounts' dynamic models catalogs, for every provider that keeps one and
+ * whose credential reads present (no 1Password prompt). Read BEFORE the chain is
+ * gathered, and the chain is built once from what this returns: nothing
+ * rebuilds it when a list lands later.
+ *
+ * A provider with no list for its current account, or only an expired one, is
+ * MISSING. On the request path (`await`) the chain waits for every missing list
+ * in parallel, bounded by {@link MISSING_LIST_WAIT_MS}; a list that fails or
+ * runs out of time is left out and the chain is built without it. A launch
+ * (`background`) starts those fetches and never waits for one.
+ *
+ * A stored list older than a day is refreshed for the next decision, not awaited:
+ * it may still add and confirm candidates now.
+ */
+async function loadChainAccountLists(
+  network: RouteNetwork,
+  deadline: Promise<"deadline">
+): Promise<ChainAccountLists> {
+  const providers = getAllProviders()
+    .map((def) => def.name)
+    .filter(isPersistedListProvider);
+  const refreshed = new Set<string>();
+
+  const listFor = async (provider: string): Promise<AccountModelsList | null> => {
+    try {
+      const { readiness } = await credentials.describeReadiness(provider, {
+        allowOpPrompt: false,
+      });
+      if (readiness !== "present") return null;
+      const stored = await readAccountModelsList(provider);
+      if (stored) {
+        if (Date.now() - stored.fetchedAt >= FRESH_MS) {
+          refreshed.add(provider);
+          void refreshAccountModelsList(provider, "route-bare", { minAgeMs: FRESH_MS });
+        }
+        return stored;
+      }
+      refreshed.add(provider);
+      return await fetchMissingList(provider, network, deadline);
+    } catch {
+      return null;
+    }
+  };
+
+  const found = await Promise.all(providers.map(listFor));
+  const lists = new Map<string, AccountModelsList>();
+  providers.forEach((provider, i) => {
+    const list = found[i];
+    if (list) lists.set(provider, list);
+  });
+  return { lists, refreshed };
+}
+
+/**
+ * A missing list: fetched now. `await` waits for it until `deadline`;
+ * `background` starts the fetch and answers `null` at once.
+ */
+async function fetchMissingList(
+  provider: string,
+  network: RouteNetwork,
+  deadline: Promise<"deadline">
+): Promise<AccountModelsList | null> {
+  const fetching = refreshAccountModelsList(provider, "cold-account");
+  if (network === "background") return null;
+  const result = await Promise.race([fetching, deadline]);
+  if (result === "deadline") return null;
+  if (result.kind === "skipped" && result.reason === "no-credential") {
+    return unboundAccountList(provider, deadline);
+  }
+  return readAccountModelsList(provider);
+}
+
+/**
+ * The list of an account whose credential reads present but yields no identity
+ * material to bind a stored list to: plain discovery, held in this process's
+ * memory only and never written, the fallback `providerServesModel` also takes.
+ * Without it such an account's subscription would drop out of every gathered
+ * chain. `null` when discovery fails, answers nothing, or outlasts `deadline`.
+ */
+async function unboundAccountList(
+  provider: string,
+  deadline: Promise<"deadline">
+): Promise<AccountModelsList | null> {
+  const discovered = await Promise.race([discoverProviderServedIds(provider), deadline]);
+  if (discovered === "deadline") return null;
+  const models = [...discovered.served, ...discovered.optIn];
+  if (models.length === 0) return null;
+  const list: AccountModelsList = {
+    provider,
+    models,
+    fetchedAt: Date.now(),
+    age: "live",
+    mayDeny: true,
+  };
+  if (discovered.excludedIds?.length) list.excludedIds = discovered.excludedIds;
+  return list;
+}
+
+/**
+ * Start a refresh, never awaited, of each list a gathered chain reads from, so
+ * the next decision sees what the account serves now. Skips a provider whose
+ * list this decision already asked for: a failed fetch is not repeated at once.
+ */
+function refreshChainCandidateLists(
+  candidates: readonly ExplainedCandidate[],
+  accounts: ChainAccountLists
+): void {
+  const providers = new Set(
+    candidates
+      .filter((candidate) => candidate.outcome === "kept")
+      .map((candidate) => candidate.provider)
+  );
+  for (const provider of providers) {
+    if (!accounts.lists.has(provider) || accounts.refreshed.has(provider)) continue;
+    void refreshAccountModelsList(provider, "route-candidate", { minAgeMs: LIVE_MS });
+  }
 }
 
 /**
@@ -1176,7 +1790,9 @@ async function explainBareName(
  */
 async function applyCandidateFilters(
   explanation: RouteExplanation,
-  candidates: ExplainedCandidate[]
+  candidates: ExplainedCandidate[],
+  network: RouteNetwork = "await",
+  deadline?: Promise<"deadline">
 ): Promise<void> {
   const model = explanation.routedModel;
   const credentialed: ExplainedCandidate[] = [];
@@ -1197,13 +1813,13 @@ async function applyCandidateFilters(
   // can disagree, and a credential that recovered between them would fall out
   // of both partitions and erase the evidence of the failure that removed it.
   //
-  // Non-subscription candidates keep the boolean, which is all they can
-  // contribute: `skippedFailed` is subscription-only by construction. The
-  // boolean is itself the `=== "present"` projection of one `describeReadiness`
-  // (authority.ts), so the partition is byte-identical to what it was.
+  // Other non-subscription candidates keep the boolean. Codex always needs the
+  // full verdict: typed account-list failure is retained, not counted as skipped,
+  // even if the process's last signed-arm record currently predicts metered.
   const verdicts = await Promise.all(
     candidates.map(async (candidate): Promise<ReadinessResult> => {
-      if (isSubscriptionProvider(candidate.provider)) {
+      // Codex needs typed readiness even if an earlier request recorded metered.
+      if (candidate.provider === "openai-codex" || isSubscriptionProvider(candidate.provider)) {
         return credentials.describeReadiness(candidate.provider);
       }
       const present = await hasCredentialsForProvider(candidate.provider);
@@ -1212,7 +1828,8 @@ async function applyCandidateFilters(
   );
   candidates.forEach((candidate, i) => {
     const verdict = verdicts[i];
-    if (verdict.readiness === "present") {
+    candidate.credentialReadiness = verdict;
+    if (verdict.readiness === "present" || isCodexAccountsFailure(candidate.provider, verdict)) {
       credentialed.push(candidate);
       return;
     }
@@ -1258,7 +1875,11 @@ async function applyCandidateFilters(
   // neither source covers, which is almost entirely the SUBSCRIPTION providers,
   // and would move users off plans they pay for onto metered hops.
   const availability = await Promise.all(
-    credentialed.map((candidate) => providerServesModel(candidate.provider, candidate.wireId))
+    credentialed.map((candidate) =>
+      isCodexAccountsFailure(candidate.provider, candidate.credentialReadiness)
+        ? "unknown"
+        : providerServesModel(candidate.provider, candidate.wireId, { network, deadline })
+    )
   );
   const serving: ExplainedCandidate[] = [];
   const notServing: string[] = [];
@@ -1333,6 +1954,7 @@ async function applyCandidateFilters(
  * `deepseek-v4-pro`, while the catalog id carries a date suffix).
  */
 function wireIdOf(route: Route): string {
+  if (route.provider === "openrouter") return route.modelSpec;
   const at = route.modelSpec.indexOf("@");
   return at === -1 ? route.modelSpec : route.modelSpec.slice(at + 1);
 }
@@ -1363,11 +1985,11 @@ function wireIdOf(route: Route): string {
  * dynamic models catalog, so a `dv@glm-5-2` that ever became `dv@glm-5.2` would
  * request a uid that does not exist.
  *
- * No bare name can reach Devin through a COLLIDING family, which is what makes
- * the bare path safe to rewrite. Devin is a dynamic subscription, so it
- * publishes no catalog connection and can only be gathered from its namespace
- * claim — and that claim is exactly `/^swe-/i`, Cognition's own line. A bare
- * `glm-5-2` therefore never produces a Devin candidate, by either route.
+ * The bare path is still safe to rewrite. A Devin candidate for a bare name
+ * comes only from the account's own dynamic models catalog, and it carries the
+ * REQUESTED name as its wire id: the Devin transport resolves `glm-5.2` onto the
+ * account's own uid (`glm-5-2`) itself, the same resolution that found the row
+ * in the list. No dashed uid is ever rewritten into a request.
  */
 export function normalizeGlmSlug(model: string): string {
   return model.replace(
@@ -1390,43 +2012,80 @@ export function normalizeGlmSlug(model: string): string {
  *      → no-route with hints. See `explainBareName`.
  *
  * Rules and the default provider are loaded fresh each call (via `loadRoutingRules()`
- * and `effectiveDefaultProvider()`, which reads CLAUDISH_DEFAULT_PROVIDER and then
- * the config) unless overrides are supplied. Tests should pass overrides to avoid
- * disk and environment lookups.
+ * and `effectiveDefaultProviderResolution()`) unless overrides are supplied; see
+ * `resolveFallbackArg` for what each combination reads. Tests should pass overrides
+ * to avoid disk and environment lookups.
  *
  * DERIVED from the explanation. `explainRoutePlan` makes the decision; this
  * prints the notices a request's user must see and returns the kept candidates.
  * `explainRoute` runs the same function, so a display cannot show a chain this
  * does not use.
  */
-export async function route(
+export async function route(...args: Parameters<typeof routeExplained>): Promise<RoutePlan> {
+  return (await routeExplained(...args)).plan;
+}
+
+/**
+ * {@link route}, with the explanation its plan was derived from, for a caller
+ * that has to say why a name did not route.
+ */
+export async function routeExplained(
   modelSpec: string,
   rulesOverride?: RoutingRules,
-  defaultProviderOverride?: string,
-  cachePath?: string
-): Promise<RoutePlan> {
+  defaultProviderOverride?: DefaultProviderArg,
+  cachePath?: string,
+  opts: { network?: RouteNetwork } = {}
+): Promise<{ plan: RoutePlan; explanation: RouteExplanation }> {
   const explanation = await explainRoutePlan(
     modelSpec,
-    () => {
-      const rules = rulesOverride ?? loadRoutingRules();
-      // When tests pass an explicit `rulesOverride`, treat the rule set as the
-      // authoritative source of truth and read the default provider from neither the
-      // environment nor the config file — either would leak this machine's setting
-      // into unit tests. A caller that passes rules and wants a fallback
-      // passes it as the third argument. Callers with no overrides
-      // get `effectiveDefaultProvider()`: the env variable, then the config.
-      const defaultProvider =
-        defaultProviderOverride !== undefined
-          ? defaultProviderOverride
-          : rulesOverride !== undefined
-            ? undefined
-            : effectiveDefaultProvider();
-      return { rules, defaultProvider };
-    },
-    cachePath
+    () => ({
+      rules: rulesOverride ?? loadRoutingRules(),
+      defaultProvider: resolveFallbackArg(defaultProviderOverride, rulesOverride !== undefined),
+    }),
+    cachePath,
+    modelSpec,
+    opts.network
   );
   emitRouteNotices(explanation);
-  return toRoutePlan(explanation);
+  return { plan: toRoutePlan(explanation), explanation };
+}
+
+/**
+ * The refusal for a matched user rule, or null: an entry on a custom endpoint
+ * name a Claude builtin took over (`shadowedEndpointRefusal`), or an entry
+ * naming the Claude subscription (`claude`, `claude@<id>`). The Claude
+ * subscription is served by Claude Code on its own login, never as a routed
+ * hop, which would sign it with an API key. A plain entry names the provider
+ * for `model`.
+ */
+function userRuleRefusal(
+  pattern: string,
+  entries: readonly RoutingEntry[],
+  model: string
+): string | null {
+  const specs = entries.map((entry) => (entry.includes("@") ? entry : `${entry}@${model}`));
+  const shadowed = shadowedEndpointRefusal(specs);
+  if (shadowed) return shadowed;
+  const claude = entries.find((_, i) => isClaudeSubscriptionSpec(specs[i] ?? ""));
+  if (claude === undefined) return null;
+  return (
+    `routing rule "${pattern}" lists "${claude}", the Claude subscription, which Claude Code ` +
+    "serves on its own login and claudish never routes. Remove it from the rule, or use " +
+    "anthropic@<id> for the Claude API."
+  );
+}
+
+/** A spec refused before any routing (`explicit-refused`), with the refusal as its reason. */
+function refusedExplanation(target: string, reason: string): RouteExplanation {
+  return {
+    requestedModel: target,
+    routedModel: target,
+    source: "explicit",
+    via: "model-spec",
+    candidates: [],
+    outcome: { kind: "no-route", cause: "explicit-refused", reason },
+    warnings: [],
+  };
 }
 
 /**
@@ -1441,13 +2100,23 @@ async function explainRoutePlan(
   modelSpec: string,
   bareRouting: () => BareRouting,
   cachePath: string | undefined,
-  requestedModel: string = modelSpec
+  requestedModel: string = modelSpec,
+  network: RouteNetwork = "await"
 ): Promise<RouteExplanation> {
   const parsed = parseModelSpec(modelSpec);
 
   if (parsed.isExplicitProvider) {
+    const shadowed = shadowedEndpointRefusal([modelSpec]);
+    if (shadowed) return refusedExplanation(requestedModel, shadowed);
     // Not normalized here — see normalizeGlmSlug's note on explicit specs.
-    return explainExplicitSpec(requestedModel, modelSpec, parsed.model, parsed.provider, cachePath);
+    return explainExplicitSpec(
+      requestedModel,
+      modelSpec,
+      parsed.model,
+      parsed.provider,
+      cachePath,
+      network
+    );
   }
 
   return explainBareName(
@@ -1455,7 +2124,8 @@ async function explainRoutePlan(
     normalizeGlmSlug(parsed.model),
     parsed.provider,
     bareRouting(),
-    cachePath
+    cachePath,
+    network
   );
 }
 
@@ -1463,6 +2133,10 @@ async function explainRoutePlan(
  * The routing decision for `target`, without making it: the provider a request
  * would use, every candidate the chain considered and what removed it, and why.
  * For `--probe` and the config TUI.
+ *
+ * A `claude@` spec the Claude subscription refuses, and a spec on a custom
+ * endpoint name a Claude builtin took over, are answered first, as a no-route
+ * (`explicit-refused`), exactly as the proxy refuses them.
  *
  * It starts where the proxy starts, at `proxyRouteDecision`. A `native` target is
  * answered there (no candidates: Claude Code's own auth serves it). `poe:<id>` and
@@ -1477,10 +2151,16 @@ export async function explainRoute(
   target: string,
   opts: ExplainRouteOptions = {}
 ): Promise<RouteExplanation> {
+  // Checked on the spec as given, as every launch checks it: `proxyRouteDecision`
+  // reads `claude@<id>#fast` as the native `<id>`, which no launch serves.
+  // So is a spec on a custom endpoint name a Claude builtin took over, which
+  // `proxyRouteDecision` would read as that builtin (`claude@<id>` as native).
+  const refusal = claudeSubscriptionSpecRefusal(target) ?? shadowedEndpointRefusal([target]);
+  if (refusal) return refusedExplanation(target, refusal);
   const decision = proxyRouteDecision(target);
 
   if (decision.type === "native") {
-    return {
+    const explanation: RouteExplanation = {
       requestedModel: target,
       routedModel: target,
       source: "native",
@@ -1489,6 +2169,12 @@ export async function explainRoute(
       warnings: [],
       native: decision.route,
     };
+    if (opts.comparison && isComparableNativeTarget(target, decision.route)) {
+      const compared = await explainComparison(decision.route, opts);
+      explanation.comparisonCandidates = compared.candidates;
+      explanation.comparisonCatalog = compared.catalog;
+    }
+    return explanation;
   }
   if (decision.type === "poe") {
     return explainUnroutedExplicit(target, "poe", "poe", decision.model);
@@ -1503,7 +2189,63 @@ export async function explainRoute(
   }
 
   const routeTarget = decision.type === "explicit" ? decision.spec : decision.model;
-  return explainRoutePlan(routeTarget, () => bareRoutingFor(opts), opts.cachePath, target);
+  return explainRoutePlan(
+    routeTarget,
+    () => bareRoutingFor(opts),
+    opts.cachePath,
+    target,
+    opts.network
+  );
+}
+
+/**
+ * Whether a native target gets comparison routes: a BARE name only. `claude@<id>`
+ * names one route itself, and a tier alias (`opus`) is a selector whose concrete
+ * id Claude Code chooses at run time, so no catalog route can be compared for it.
+ */
+function isComparableNativeTarget(target: string, native: NativeRoute): boolean {
+  return !native.isTierAlias && !parseModelSpec(target).isExplicitProvider;
+}
+
+/** No fallback hop: a comparison lists what the catalog publishes, nothing more. */
+const NO_FALLBACK: ResolvedDefaultProvider = {
+  provider: "",
+  source: "hardcoded",
+  legacyAutoPromoted: false,
+};
+
+/**
+ * The catalog routes of a bare native name, for display beside the Claude
+ * subscription. Gathered by the bare-name path with no user rule (a rule for
+ * `claude-*` steers routed names, and this name is never routed) and no fallback,
+ * attributed to no provider (`AUTO_ROUTE_PROVIDER`, as any unattributed bare name),
+ * with the native provider removed before the credential filter.
+ */
+async function explainComparison(
+  native: NativeRoute,
+  opts: ExplainRouteOptions
+): Promise<{ candidates: ExplainedCandidate[]; catalog: "found" | "absent" | "unreadable" }> {
+  const compared = await explainBareName(
+    native.modelSpec,
+    native.modelSpec,
+    AUTO_ROUTE_PROVIDER,
+    { rules: {}, defaultProvider: NO_FALLBACK },
+    opts.cachePath,
+    opts.network,
+    { excludeProviders: new Set([native.provider]), offCatalogProvider: CLAUDE_API_PROVIDER }
+  );
+  const catalog = compared.catalog ?? "unreadable";
+  return { candidates: catalog === "unreadable" ? [] : compared.candidates, catalog };
+}
+
+/** The claudish provider of the Claude API: Anthropic's metered API on the user's key. */
+const CLAUDE_API_PROVIDER = "anthropic";
+
+/** A candidate nothing published: `provider@model`, for a probe to ask about. */
+function offCatalogCandidate(provider: string, model: string): ExplainedCandidate {
+  const candidate = explainCandidate(routeFor(provider, model), "candidate", "kept");
+  candidate.origin = "off-catalog";
+  return candidate;
 }
 
 /**
@@ -1561,14 +2303,15 @@ async function explainUnroutedExplicit(
  */
 function bareRoutingFor(opts: ExplainRouteOptions): BareRouting {
   if (opts.rules !== undefined) {
-    // route()'s guard: rules passed and no default provider named reads none.
-    return { rules: opts.rules, defaultProvider: opts.defaultProvider };
+    return {
+      rules: opts.rules,
+      defaultProvider: resolveFallbackArg(opts.defaultProvider, true),
+    };
   }
   const sources = loadRoutingRuleSources();
   return {
     rules: loadRoutingRules(sources),
-    defaultProvider:
-      opts.defaultProvider !== undefined ? opts.defaultProvider : effectiveDefaultProvider(),
+    defaultProvider: resolveFallbackArg(opts.defaultProvider, false),
     // The project file overwrites the global one key by key, so a key the project
     // file holds is the project's rule.
     scopeOf: (ruleKey) => (Object.hasOwn(sources.localRules, ruleKey) ? "project" : "global"),
@@ -1676,7 +2419,13 @@ export function hopLabel(candidate: {
  * TUI both show it, so the same decision is never worded two ways.
  */
 export function describeRouteExplanation(explanation: RouteExplanation): string {
-  const line = describeOrigin(explanation);
+  // The catalog branch names the bundled list itself; the other two read it for
+  // wire data, and the line must still say which catalog that was.
+  const source =
+    explanation.source !== "catalog" && explanation.catalogSource === "bundled"
+      ? ` · ${bundledListLabel()}`
+      : "";
+  const line = `${describeOrigin(explanation)}${source}`;
   // Only where routing chose the provider: an explicit spec names the model
   // part of what the user typed, which is no news.
   const routed = explanation.source === "user-rule" || explanation.source === "catalog";
@@ -1688,7 +2437,7 @@ export function describeRouteExplanation(explanation: RouteExplanation): string 
 function describeOrigin(explanation: RouteExplanation): string {
   switch (explanation.source) {
     case "native":
-      return "native · Claude Code's own auth · not probed";
+      return describeNativeOrigin(explanation);
     case "explicit": {
       const name = explanation.candidates[0]?.displayName ?? explanation.routedModel;
       return explanation.via === "vendor-qualified-id"
@@ -1704,16 +2453,40 @@ function describeOrigin(explanation: RouteExplanation): string {
   }
 }
 
+/**
+ * A native target's line. It names the Claude subscription a launch of the name
+ * uses, and says whether the model's other routes are listed beside it, for
+ * comparison only.
+ */
+function describeNativeOrigin(explanation: RouteExplanation): string {
+  const head = `${explanation.native?.displayName ?? "native"} · Claude Code's own login · not probed`;
+  if (explanation.native?.isTierAlias) return `${head} · probe a concrete id to compare routes`;
+  if (explanation.comparisonCatalog === "unreadable") {
+    return `${head} · catalog unreadable — other routes not listed`;
+  }
+  if (explanation.comparisonCandidates !== undefined) {
+    return `${head} · other routes listed for comparison, not used by a launch of this name`;
+  }
+  return head;
+}
+
 function describeCatalogOrigin(explanation: RouteExplanation): string {
   if (explanation.catalog === "unreadable") {
     const refresh = "run claudish --models-refresh";
-    // A namespace claim is claudish's own statement, so it gathers with no
-    // catalog: say what became of it rather than implying nothing routes.
+    const head =
+      explanation.catalogSource === "bundled"
+        ? "no cloud models catalog · not in the bundled recommended list"
+        : "no cloud models catalog";
+    // An account's own list gathers with no catalog: say what became of its
+    // candidate rather than implying nothing routes.
     return explanation.candidates.length > 0
-      ? `no cloud models catalog · ${firstHopPhrase(explanation)} · ${refresh}`
-      : `no cloud models catalog · ${refresh}`;
+      ? `${head} · ${firstHopPhrase(explanation)} · ${refresh}`
+      : `${head} · ${refresh}`;
   }
   if (explanation.catalog === "absent") return describeAbsentEntry(explanation);
+  if (explanation.catalogSource === "bundled") {
+    return `${bundledListLabel()} · ${firstHopPhrase(explanation)}`;
+  }
   return `catalog · ${firstHopPhrase(explanation)}`;
 }
 
@@ -1721,25 +2494,46 @@ function describeCatalogOrigin(explanation: RouteExplanation): string {
  * What became of a lone fallback hop the filters dropped. The line names the
  * outcome the candidate has, so a dropped hop is never described as the route.
  */
-const DROPPED_FALLBACK_PHRASE: Record<Exclude<CandidateOutcome, "kept">, string> = {
+const DROPPED_FALLBACK_PHRASE: Record<
+  Exclude<CandidateOutcome, "kept" | "excluded-by-content-use">,
+  string
+> = {
   "no-credential": "has no credential",
   "credential-unreadable": "has a credential that could not be read",
   "not-served": "does not serve it",
   "excluded-by-membership": "is outside its plan's membership",
-  "excluded-by-content-use": "maps it only through a contributor (content-use opt-in) id",
   "unknown-provider": "is not a known provider shortcut",
+  "gateway-id-unknown": "has no exact id for it in its models list",
 };
 
 /**
- * A readable catalog with no entry for the name. The only candidates are a
- * namespace claim's and the fallback hop, and each gets words for its outcome.
+ * The words for a dropped hop's outcome. `excluded-by-content-use` covers two
+ * cases: the hop's wire id is itself a content-use opt-in id, and the words
+ * name the explicit spec that sends it; or the provider maps the model only
+ * through one.
+ */
+function droppedHopPhrase(candidate: ExplainedCandidate): string {
+  if (candidate.outcome === "kept") return "";
+  if (candidate.outcome !== "excluded-by-content-use") {
+    return DROPPED_FALLBACK_PHRASE[candidate.outcome];
+  }
+  if (isOptInWireId(candidate.wireId)) {
+    const prefix = PROVIDER_TO_PREFIX[candidate.provider] ?? candidate.provider;
+    return `would send a contributor (content-use opt-in) id, which claudish never chooses; type ${prefix}@${candidate.wireId} to opt in`;
+  }
+  return "maps it only through a contributor (content-use opt-in) id";
+}
+
+/**
+ * A readable catalog with no entry for the name. The only candidates are
+ * account-listed ones and the fallback hop, and each gets words for its outcome.
  */
 function describeAbsentEntry(explanation: RouteExplanation): string {
   const head = `catalog has no entry for "${explanation.routedModel}"`;
   const withheld = explanation.fallbackWithheld;
   if (explanation.candidates.some((candidate) => candidate.position === "candidate")) {
-    // A namespace claim gathered something the catalog does not list.
-    // `already-gathered` is not news here: the fallback's provider is that claim.
+    // An account's list gathered something the catalog does not list.
+    // `already-gathered` is not news here: the fallback's provider is that candidate.
     const noFallback =
       withheld && withheld !== "already-gathered" ? ` · no fallback (${withheld})` : "";
     return `${head} · ${firstHopPhrase(explanation)}${noFallback}`;
@@ -1750,7 +2544,7 @@ function describeAbsentEntry(explanation: RouteExplanation): string {
   if (!fallback) return `${head} · ${firstHopPhrase(explanation)}`;
   return fallback.outcome === "kept"
     ? `${head} · fallback only`
-    : `${head} · fallback ${fallback.displayName} ${DROPPED_FALLBACK_PHRASE[fallback.outcome]}`;
+    : `${head} · fallback ${fallback.displayName} ${droppedHopPhrase(fallback)}`;
 }
 
 function firstHopPhrase(explanation: RouteExplanation): string {

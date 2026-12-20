@@ -17,8 +17,17 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { EFFORT_LEVELS, type EffortLevel, isEffortLevel } from "./adapters/base-api-format.js";
 import { searchCatalogModels } from "./adapters/model-catalog.js";
+import {
+  ALLOWANCE_REPORT_SECTIONS,
+  type AllowanceReport,
+  type AllowanceReportSection,
+  type AllowanceStatusAnswer,
+} from "./auth/accounts/allowance-report-schema.js";
 import { prehydrateCredentialsForSpawn } from "./auth/credentials/prehydrate.js";
 import { setCredentialPromptRole } from "./auth/credentials/prompt-role.js";
+import { realValueFor } from "./env-placeholder.js";
+import { writeFileAtomic } from "./fs-atomic.js";
+import { detectFrontEnd } from "./herdr/front-end.js";
 // SSE spec: the space after `data:` is optional — parseAnthropicSse reads both
 // forms through the shared helper (upstream 3dbd3167; pin re-added with this
 // file's suite, #1054 CR B5).
@@ -26,10 +35,20 @@ import { sseDataPayload } from "./handlers/shared/stream-parsers/sse-line.js";
 import { loadHooksOnce } from "./hooks/index.js";
 import { type ProtocolStdout, isolateProtocolStdout } from "./hooks/output-capture.js";
 import { initLogger, log } from "./logger.js";
-import { SessionManager } from "./mcp-session/index.js";
+import { ReplayManager, SessionManager } from "./mcp-session/index.js";
 import { resolveSetupFrom } from "./mcp-session/inherited-settings.js";
 import { parentSessionForCall } from "./mcp-session/parent-session.js";
 import { claudishStatusHandler, renderCapabilities } from "./mcp-status-tools.js";
+import {
+  NO_POOL_SESSION_REASON,
+  type RenderArg,
+  poolForSession,
+  renderArg,
+  renderedAnswer,
+  reportHeader,
+  switchViewOptions,
+  vendorOf,
+} from "./mcp/allowance-render.js";
 import { NESTED_INSTRUCTIONS, NESTED_MCP_TOOL_NAMES } from "./mcp/nested-mode.js";
 import {
   type HeartbeatHandle,
@@ -54,30 +73,57 @@ import { inMcpSession } from "./pane/child-env.js";
 import {
   ContractErrorException,
   type FailureReason,
+  MAX_SCROLL_ROWS,
+  MAX_TRANSCRIPT_LINES,
   MIN_MAGMUX_VERSION,
   SLOT_STATES,
+  type ScrollRequest,
   type SlotState,
   TERMINAL_STATES,
+  TRANSCRIPT_ANSWER_MAX_BYTES,
+  TRANSCRIPT_LINE_MAX_CHARS,
   type TeamRunRow,
+  type TranscriptCursor,
   assertMagmuxAvailable,
   checkChildFlags,
   contractMeta,
+  decodeCursor,
   ensureSwept,
   installPaneShutdownHooks,
+  isReplayId,
   sockRootFor,
 } from "./pane/index.js";
 import { findAvailablePort } from "./port-manager.js";
 import { getRunModelMapping, loadConfig } from "./profile-config.js";
-import { readAllModelsCache } from "./providers/all-models-cache.js";
-import { latestEffortRecommendations } from "./providers/effort-recommendations.js";
+import { readAllModelsCache, readDiskCatalog } from "./providers/all-models-cache.js";
+import {
+  bundledListActive,
+  bundledListNote,
+  bundledRecommendedModelsDoc,
+} from "./providers/bundled-list.js";
+import { settleCatalogVerdict, warmCatalog } from "./providers/catalog-client.js";
+import { bundledListEnabled } from "./providers/catalog-reachability.js";
+import { LIVE_MS } from "./providers/dynamic-models-catalog-store.js";
+import {
+  type AccountModelsListSnapshot,
+  loadAccountModelsLists,
+  sweepAccountModelsLists,
+} from "./providers/dynamic-models-catalog.js";
+import { currentEffortRecommendations } from "./providers/effort-recommendations.js";
 import { ensureEndpointsRegistered } from "./providers/endpoint-registration.js";
+import { OPENROUTER_MODELS_URL, fetchGatewayModels } from "./providers/gateway-models-list.js";
 // Deliberately a SEPARATE file from the router's all-models.json (#1028): the
 // shapes differ (full OpenRouter rows here, v2 entries/coverage there), and the
 // old shared-file writes were clobbering each other.
 import { loadMcpModelsList } from "./providers/mcp-models-list.js";
 import { compareByReleaseDateDesc } from "./providers/model-ordering.js";
 import { isLocalProviderName, parseModelChain, parseModelSpec } from "./providers/model-parser.js";
-import { nativeRouteFor } from "./providers/native-route.js";
+import {
+  claudeSubscriptionInner,
+  claudeSubscriptionSpecRefusal,
+  isClaudeSubscriptionSpec,
+  nativeRouteFor,
+} from "./providers/native-route.js";
 import { renderOpFailureBlock } from "./providers/onepassword.js";
 import {
   type PreflightModelResult,
@@ -94,24 +140,33 @@ import {
   loadRoutingRules,
   matchRoutingRuleKey,
 } from "./providers/routing-rules.js";
+import { shadowedEndpointRefusal } from "./providers/shadowed-endpoint.js";
 import { getDeclaredContextLimit, getDerivedContextLimit } from "./providers/runtime-providers.js";
 import { createProxyServer } from "./proxy-server.js";
 import { renderEffortTableMarkdown, renderRecommendedMarkdown } from "./recommended-listing.js";
 import { sanitizeForReport } from "./redact.js";
 import {
   type ModelStatus,
+  type TeamCall,
   type TeamRunOutcome,
   type TeamStatus,
+  answerTeamSlotDialog,
+  beginTeamCall,
   cancelTeamRun,
   captureTeamSlot,
   getStatus,
   isSupersededRun,
   judgeResponses,
   listTeamRuns,
+  listTeamViewSlots,
   preflightTeamRun,
+  readSessionInput,
   readTeamInputFile,
   readTeamStatus,
+  replayTargetOfTeamSlot,
   resizeTeamSlot,
+  scrollTeamSlot,
+  setViewServices,
   setupSession,
   shutdownAllTeamRuns,
   startModels,
@@ -119,12 +174,18 @@ import {
   teamLiveMaps,
   teamRunRow,
   teamRunRowFromDisk,
+  teamViewSlot,
+  transcriptTeamSlot,
   validateSessionPath,
 } from "./team-orchestrator.js";
 import type { ProxyServer } from "./types.js";
 // `version.ts` is generated from packages/cli/package.json, so serverInfo names
 // the release the host is actually talking to.
 import { VERSION } from "./version.js";
+import { ViewClaims } from "./view/view-claims.js";
+import { ViewDirectory } from "./view/view-directory.js";
+import { ViewFeed } from "./view/view-feed.js";
+import { ViewServer } from "./view/view-server.js";
 
 // No `.env` load here. `index.ts` loads the working directory's `.env` through the
 // allowlist (dotenv-allowlist.ts) before it imports this module, and that is the only
@@ -157,11 +218,13 @@ Each session is an interactive Claude Code running the model in its own headless
    - RUNNING: a turn is in progress (activity names the tool in use).
    - AWAITING_INPUT: waiting for send_input — an interactive session between turns, or a turn stopped on a question (activity "AskUserQuestion"). A send declines a question and becomes the next prompt.
    - AWAITING_PERMISSION: a permission or plan-approval dialog is open. A send declines it and becomes the next prompt.
+   - AWAITING_DIALOG: boot is held by a Claude Code dialog (workspace trust, an MCP server, any dialog claudish does not answer itself). The row's dialog holds its id, text and options; answer with send_input {session_id, option: "<label>", dialog_id: "<dialog.id>"}. Nothing ends this wait on a timer; text sent meanwhile stays queued for the first prompt.
    - COMPLETED, FAILED, TIMEOUT, CANCELLED, EMPTY: finished.
 3. send_input may be called at any time; it is queued until the session is idle.
 4. COMPLETED: call get_output for the answer.
 5. FAILED or TIMEOUT — or COMPLETED with an empty or surprising answer — call get_diagnostics. It returns the child's final screen, the upstream error bodies, the recent state records, the resolved model chain and the paths to the full records. It needs no re-run and no debug flag.
-6. capture_session reads a session's current screen; resize_session sets its terminal size (any time, mid-turn included); cancel_session stops it. Nothing stops a session for being idle: a child inside a long build is silent and working.
+6. capture_session reads a session's current screen; resize_session sets its terminal size (any time, mid-turn included); scroll_session scrolls the child's transcript view (by rows, or back to the live bottom); transcript_session reads the conversation as text lines (also after the session finished); cancel_session stops it. Nothing stops a session for being idle: a child inside a long build is silent and working.
+7. replay_session opens a finished session's real interface read only; read it with capture_session under its replay_id; close_replay ends it.
 
 The session_id from create_session is the key for every session tool.`;
 
@@ -250,7 +313,7 @@ async function getProxy(): Promise<ProxyServer> {
       process.env.OPENROUTER_API_KEY,
       undefined, // no default model — each call specifies its own
       false, // not monitor mode
-      process.env.ANTHROPIC_API_KEY,
+      realValueFor("ANTHROPIC_API_KEY", process.env.ANTHROPIC_API_KEY),
       undefined, // no model map
       { quiet: true, hostMode: "mcp" }
     );
@@ -259,6 +322,32 @@ async function getProxy(): Promise<ProxyServer> {
   })();
 
   return proxyStarting;
+}
+
+// `preflight` probes on its own proxy, started for probing (`probeProxy`): only
+// such a proxy builds a hop the probe marks as routed the way real traffic builds
+// a routing chain's hop. The proxy above serves `run_prompt` and ignores the mark.
+let probeProxyStarting: Promise<ProxyServer> | null = null;
+
+function getProbeProxy(): Promise<ProxyServer> {
+  if (probeProxyStarting) return probeProxyStarting;
+  probeProxyStarting = (async () => {
+    const port = await findAvailablePort(10000, 19999);
+    return createProxyServer(
+      port,
+      process.env.OPENROUTER_API_KEY,
+      undefined,
+      false,
+      realValueFor("ANTHROPIC_API_KEY", process.env.ANTHROPIC_API_KEY),
+      undefined,
+      { quiet: true, hooks: false, hostMode: "mcp", probeProxy: true }
+    );
+  })().catch((err) => {
+    // A later preflight may retry the start.
+    probeProxyStarting = null;
+    throw err;
+  });
+  return probeProxyStarting;
 }
 
 /** Parse Anthropic SSE stream and extract text content + usage */
@@ -355,13 +444,18 @@ export async function runPromptViaProxy(
 }
 
 /**
- * One `run_prompt` request, on the path its model needs. `nativeRouteFor` FIRST, as
- * the proxy does (CLAUDE.md invariant): a bare Claude name (`claude-*`, `opus`,
- * `sonnet`, `haiku`, `internal`, ...) runs as one Claude Code print-mode call on the
- * user's own Claude Code login, because the proxy's native route forwards the
- * caller's credential and an MCP call has none. Every other model, including the
- * explicit `anthropic@claude-*` (metered), goes through the in-process proxy. The
- * ORIGINAL model string is passed on; claudish's CLI owns alias normalisation.
+ * One `run_prompt` request, on the path its model needs. A `claude@` spec is
+ * checked FIRST, on the string as given (`claudeSubscriptionSpecRefusal`): a
+ * marker, a `:N` suffix, a chain or an inner name Claude Code does not own is
+ * refused before any child starts, never reduced to its inner name. Then
+ * `nativeRouteFor`, as the proxy does (CLAUDE.md invariant): a bare Claude name
+ * (`claude-*`, `opus`, `sonnet`, `haiku`, `internal`, ...) or `claude@` before one
+ * runs as one Claude Code print-mode call on the user's own Claude Code login,
+ * because the proxy's native route forwards the caller's credential and an MCP call
+ * has none. The print child gets the bare name (`claude@` removed) and, for a
+ * `claude@` spec, `--claude-subscription-pin`, so it signs login-only whatever
+ * API-billing opt-in it inherits; claudish's CLI owns alias normalisation. Every
+ * other model goes through the in-process proxy.
  *
  * `effort` reaches only the proxy path: on the print path Claude Code sets the
  * effort of its own Claude model.
@@ -373,8 +467,15 @@ export async function runPrompt(
   signal?: AbortSignal,
   effort?: EffortLevel
 ): Promise<RunPromptResult> {
+  const refusal = claudeSubscriptionSpecRefusal(model);
+  if (refusal) throw new Error(refusal);
   if (nativeRouteFor(model) !== null) {
-    return runPromptViaClaudeCode(model, prompt, systemPrompt, { signal });
+    return runPromptViaClaudeCode(claudeSubscriptionInner(model), prompt, systemPrompt, {
+      signal,
+      // The child sees the bare name; the pin keeps the caller's explicit
+      // choice of the Claude subscription across the boundary.
+      subscriptionPin: isClaudeSubscriptionSpec(model),
+    });
   }
   return runPromptViaProxy(model, prompt, systemPrompt, effort);
 }
@@ -422,7 +523,7 @@ const SCORE_TIE_EPSILON = 1e-6;
 
 /**
  * Project a raw model record onto the shape `compareByReleaseDateDesc` reads.
- * `loadAllModels` returns the OpenRouter `/api/v1/models` shape, which dates a
+ * `loadMcpModelsList` (#1028) returns the OpenRouter `/api/v1/models` shape, which dates a
  * model with a unix-seconds `created` rather than an ISO `releaseDate`; the
  * Firebase-derived cache rows use `releaseDate`. Accept either.
  */
@@ -445,14 +546,22 @@ export const NEXT_STEP: Record<FailureReason, string> = {
     "you stopped this slot; nothing is wrong with it. Re-run it if you still want its vote",
   timeout: "grid mode only — magmux ended the pane. The orchestrator has no deadline",
   boot_timeout:
-    "the child never reached its prompt and its screen kept changing — read the evidence " +
-    "screen; usually a slow catalog fetch or MCP server start",
+    "the child never reached its prompt before the boot deadline — read the evidence " +
+    "screen: an empty one means Claude Code drew nothing (a stalled machine or a hung " +
+    "start); one that kept changing is usually a slow MCP server start",
   boot_blocked:
-    "a screen claudish does not know stopped boot — its text is in `what`; answer it once " +
-    "interactively in that directory",
+    "a screen claudish does not know stopped boot (vim editing mode, an unnamed dialog in a " +
+    "run nobody can answer, or a dialog whose options it cannot read) — its text is in " +
+    "`what`; turn vim mode off, or answer it once interactively in that directory. " +
+    "create_session and team mode 'run' wait in AWAITING_DIALOG for a readable dialog instead",
   first_run_dialog:
-    "run claude (or claudish --model X) once interactively in that directory and answer the " +
-    "dialog named in `what`; claudish never accepts it for you",
+    "a first-run dialog stopped a run nobody can answer during boot (team 'judge', " +
+    "'run-and-judge', the CLI), or a prompt's admission. Run claude (or claudish --model X) " +
+    "once interactively in that directory and answer the dialog named in `what`, or start the " +
+    "work with create_session or team mode 'run', which wait in AWAITING_DIALOG for your " +
+    "answer; claudish never accepts it for you. For an `Adding a new " +
+    "directory` dialog, trust the pane root above its `launch-…` folder " +
+    "(`/tmp/claudish-mux-<uid>` unless CLAUDISH_PANE_ROOT is set), never the launch folder",
   agent_rejected: "fix the agent name; the available agents are listed in `what`",
   prompt_not_accepted: "the REPL never took the prompt — read the evidence screen; retry",
   prompt_not_read:
@@ -467,10 +576,9 @@ export const NEXT_STEP: Record<FailureReason, string> = {
   refused: "the model refused — rephrase or drop the model",
   empty_output: "retry once; if it repeats, drop the model",
   shape_mismatch:
-    "the answer (assistant text after the task was read) did not match. Every assistant " +
-    "message of the turn was read from the transcript, so nothing was lost in transit — " +
-    "the model did not produce it. Re-prompt with the required format restated; do NOT " +
-    "count this slot as a vote",
+    "neither the reply (assistant text after the task was read) nor any file the slot wrote " +
+    "with Write matched — the model did not produce it. Re-prompt with the required format " +
+    "restated; do NOT count this slot as a vote",
 };
 
 // The preflight "no route" cell moved to `providers/preflight-chain.ts` with the
@@ -518,6 +626,57 @@ export function effortArg(value: unknown): EffortLevel | undefined {
   );
 }
 
+/** `task_type` on `team` and `create_session`: a short lower-case word the caller chooses. */
+export const TASK_TYPE_PATTERN = /^[a-z][a-z0-9-]{0,23}$/;
+
+/** The `task_type` argument: null when absent; anything not matching the pattern is refused. */
+export function taskTypeArg(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === "string" && TASK_TYPE_PATTERN.test(value)) return value;
+  throw new Error(
+    `invalid_args: 'task_type' must match ${TASK_TYPE_PATTERN.source} (e.g. research, plan, ` +
+      `debug, judge, implement); got ${JSON.stringify(value)}`
+  );
+}
+
+const TASK_TYPE_DESCRIPTION =
+  "What kind of work this is, in one short word you choose: research, plan, debug, judge, " +
+  `implement, test, … (${TASK_TYPE_PATTERN.source}). Shown beside the agent on every row, ` +
+  "live and from the records, so a person can tell runs apart. Omit it when there is none; " +
+  "anything else is refused as invalid_args before anything starts.";
+
+/** Appended to the `team` tool description: where every slot runs. */
+export const TEAM_CHECKOUT_NOTE =
+  "EVERY SLOT RUNS IN YOUR OWN CHECKOUT: the directory this server was started in, one " +
+  "working tree and one git branch shared by all slots and by you. team never creates a " +
+  "git worktree. Slots that edit files or commit (an 'implement' or 'test' run) write " +
+  "over each other and over your uncommitted work, and a slot can report another slot's " +
+  "commit as its own. For separate checkouts, make them yourself: one " +
+  "`git worktree add --detach <dir>` per model, then one create_session per model with " +
+  "that directory as work_dir. create_session is in the session tool group, which the " +
+  "default (CLAUDISH_MCP_TOOLS unset or `all`) includes.";
+
+/** Appended to `task_type` on `team` only: `create_session` has no slots. */
+export const TEAM_TASK_TYPE_CHECKOUT_NOTE =
+  "It is a label only and changes nothing about where a slot runs: an 'implement' or " +
+  "'test' run still puts every slot in your own checkout (see the tool description).";
+
+/**
+ * A `require_pattern` that accepts `**Verdict**:` and `**Verdict:**`, with or without
+ * emphasis around the verdict word. Group 1 is the verdict; `\b` refuses `FAILURE`.
+ */
+export const REQUIRE_PATTERN_EMPHASIS_EXAMPLE =
+  "\\*\\*Verdict(?:\\*\\*:|:\\*\\*)\\s*\\*{0,2}(PASS|CONDITIONAL|FAIL)\\b";
+
+/** Appended to the `require_pattern` description. */
+export const REQUIRE_PATTERN_EMPHASIS_NOTE =
+  "Models often put Markdown emphasis around a mandated word: " +
+  "`\\*\\*Verdict\\*\\*: (PASS|CONDITIONAL|FAIL)` does NOT match the answer " +
+  "`**Verdict**: **FAIL**`, and a valid answer ends SHAPE_MISMATCH. Some models also " +
+  "put the colon inside the bold: `**Verdict:** FAIL`. Allow both forms, and end the " +
+  "word with \\b so FAILURE does not match: " +
+  `\`${REQUIRE_PATTERN_EMPHASIS_EXAMPLE}\`.`;
+
 /** The `effort` value that keeps Claude Code's own level, answering the clarification. */
 export const KEEP_EFFORT = "default";
 
@@ -531,7 +690,7 @@ export function effortClarification(
   specs: readonly string[],
   efforts:
     | Readonly<Record<string, Readonly<Record<string, { effort: string }>>>>
-    | undefined = latestEffortRecommendations()?.efforts
+    | undefined = currentEffortRecommendations()?.efforts
 ): Record<string, Record<string, string>> | undefined {
   if (!efforts) return undefined;
   const out: Record<string, Record<string, string>> = {};
@@ -542,6 +701,21 @@ export function effortClarification(
     out[spec] = Object.fromEntries(Object.entries(row).map(([task, rec]) => [task, rec.effort]));
   }
   return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
+ * The caller's strings, as given, whose spec after the provider strip is not a
+ * native Claude name: `given[i]` is kept when `stripped[i]` is not native. The
+ * strip can turn an unrequested `anthropic@claude-haiku-5-5` into the bare native
+ * name, which runs on Claude Code's own login and ignores the effort, so asking
+ * for one would stop the call for nothing. Keys stay the caller's own strings,
+ * as `efforts` keys must read.
+ */
+export function givenWhereNotNative(
+  given: readonly string[],
+  stripped: readonly string[]
+): string[] {
+  return given.filter((_, i) => nativeRouteFor(stripped[i] ?? given[i]) === null);
 }
 
 /**
@@ -621,9 +795,17 @@ export function stripUnrequestedProvider(
   if (required || parseModelChain(spec).length !== 1) return spec;
   const parsed = parseModelSpec(spec);
   if (!parsed.isExplicitProvider || parsed.isLegacySyntax) return spec;
+  if (parsed.provider === "native-anthropic") {
+    // claude@ is the Claude subscription, and it is never removed: a bare Claude
+    // name follows the user's API-billing opt-in, while claude@ signs the login
+    // only. The pane child reads the claude@ itself (`decideClaudeLaunch`), and a
+    // spec it cannot serve is refused there, never routed.
+    return spec;
+  }
   // Only a built-in claudish provider: a user's custom endpoint (`corp-proxy@gpt-4o`)
-  // or an explicit metered `anthropic@claude-*` names a vendor and a bill the
-  // bare name would not reach.
+  // names a vendor and a bill the bare name would not reach. An unrequested
+  // `anthropic@claude-*` (the metered Claude API) is a builtin and strips to the
+  // bare name, which runs on the Claude subscription.
   const builtin = BUILTIN_PROVIDERS.find((p) => p.name === parsed.provider);
   if (!builtin || builtin.isLocal || isLocalProviderName(parsed.provider)) return spec;
   if (!isCatalogModel(parsed.model)) return spec;
@@ -653,6 +835,31 @@ export function userRequiredProvidersArg(
     }
   }
   return new Set(value as string[]);
+}
+
+/**
+ * The tool error for the first caller-given spec `claude@` cannot serve, or that
+ * names a custom endpoint a Claude builtin took over (`shadowedEndpointRefusal`),
+ * checked on the strings exactly as given, before any provider strip, model-choice stop or
+ * effort question, so nothing is started for it. Undefined when every spec passes.
+ */
+export function claudeSpecRefusalResult(
+  given: readonly string[]
+): { content: Array<{ type: "text"; text: string }>; isError: true } | undefined {
+  const shadowed = shadowedEndpointRefusal(given);
+  if (shadowed) {
+    return { content: [{ type: "text" as const, text: `Error: ${shadowed}` }], isError: true };
+  }
+  for (const spec of given) {
+    const refusal = claudeSubscriptionSpecRefusal(spec);
+    if (refusal) {
+      return {
+        content: [{ type: "text" as const, text: `Error: ${spec} refused: ${refusal}` }],
+        isError: true,
+      };
+    }
+  }
+  return undefined;
 }
 
 /** One `{from, to}` per spec whose provider was removed, for the tool's answer and the log. */
@@ -699,8 +906,11 @@ export interface ModelChoiceFacts {
   userRule: (model: string) => boolean;
   /** The cloud models catalog has the name as a model id or alias. */
   inCatalog: (model: string) => boolean;
-  /** A dynamic subscription claims the name (`swe-1.7` on Devin): the account decides it. */
-  namespaceClaim: (model: string) => boolean;
+  /**
+   * An account's stored dynamic models catalog carries a name the cloud models
+   * catalog lacks (`swe-1.7` on Devin): routing gathers that account's candidate.
+   */
+  accountListed: (model: string) => boolean;
   /**
    * The canonical id the catalog resolves the name to: `MiniMax-M3`, the alias
    * `k3` or the route variant `gemini-4-argon-high` name a recommended model.
@@ -716,8 +926,43 @@ export interface ModelChoiceFacts {
   catalogMissAllowed?: (model: string) => boolean;
 }
 
-function liveModelChoiceFacts(opts: { projectRulesReadable?: boolean } = {}): ModelChoiceFacts {
-  const recommended = readLastRecommendedModels()?.models ?? null;
+/**
+ * The recommended list read when the live one cannot be: the bundled
+ * recommended list while it is the catalog (offline), else the one last
+ * stored. An empty bundled list gives way to the stored one. Null when
+ * neither exists.
+ */
+export function recommendedSource(
+  bundledActive: boolean,
+  stored: () => RecommendedModelsDoc | null,
+  bundled: () => RecommendedModelsDoc
+): { doc: RecommendedModelsDoc; source: "bundled" | "stored" } | null {
+  if (bundledActive) {
+    const doc = bundled();
+    if (doc.models.length > 0) return { doc, source: "bundled" };
+  }
+  const doc = stored();
+  return doc ? { doc, source: "stored" } : null;
+}
+
+/** The recommended list a model check reads (`recommendedSource`). */
+function recommendedModelsForChoice(): RecommendedModelEntry[] | null {
+  return (
+    recommendedSource(bundledListActive(), readLastRecommendedModels, bundledRecommendedModelsDoc)
+      ?.doc.models ?? null
+  );
+}
+
+/**
+ * The facts for live calls. `lists` is the accounts' stored dynamic models
+ * catalogs, loaded beforehand (`loadAccountModelsLists`, no network); absent, no
+ * name is account-listed.
+ */
+function liveModelChoiceFacts(
+  opts: { projectRulesReadable?: boolean } = {},
+  lists: AccountModelsListSnapshot = new Map()
+): ModelChoiceFacts {
+  const recommended = recommendedModelsForChoice();
   if (!recommended || recommended.length === 0) {
     log("[mcp] model check skipped: no recommended models list on disk");
   }
@@ -729,7 +974,10 @@ function liveModelChoiceFacts(opts: { projectRulesReadable?: boolean } = {}): Mo
       return matchRoutingRuleKey(model, rules) !== null;
     },
     inCatalog: (model) => !gatherRouteCandidates(model).catalogMiss,
-    namespaceClaim: (model) => gatherRouteCandidates(model).candidates.length > 0,
+    accountListed: (model) =>
+      gatherRouteCandidates(model, undefined, lists).candidates.some(
+        (candidate) => candidate.source === "account-listed"
+      ),
     canonicalId: (model) => catalogModelId(model),
     catalogMissAllowed: (model) => {
       if (opts.projectRulesReadable === false) return true;
@@ -771,7 +1019,7 @@ function bareNameVerdict(
   const canonical = facts.canonicalId?.(model);
   if (canonical !== undefined && recommendedIds.has(canonical)) return undefined;
   if (facts.inCatalog(model)) return { kind: "not_recommended", model };
-  if (facts.namespaceClaim(model) || facts.catalogMissAllowed?.(model)) return undefined;
+  if (facts.accountListed(model) || facts.catalogMissAllowed?.(model)) return undefined;
   return { kind: "unknown_model", model };
 }
 
@@ -781,8 +1029,9 @@ function bareNameVerdict(
  * model the recommended list does not hold (`gpt-5`, guessed from memory).
  * `pairs` holds each spec as the caller wrote it and as it will run (provider
  * removed). Never refused: a model the user named (`required`), an explicit
- * `provider@`, a chain, a native Claude name, a name a user routing rule or a
- * namespace claim routes, and anything at all when no recommended list exists.
+ * `provider@`, a chain, a native Claude name, a name a user routing rule routes or
+ * an account's dynamic models catalog carries, and anything at all when no
+ * recommended list exists.
  */
 export function modelChoiceProblems(
   pairs: ReadonlyArray<{ given: string; spec: string }>,
@@ -910,13 +1159,14 @@ function modelChoiceResult(
 }
 
 /** The model-check answer for a call, or undefined when every model may start. */
-function modelChoiceStop(
+async function modelChoiceStop(
   pairs: ReadonlyArray<{ given: string; spec: string }>,
   required: ReadonlySet<string>,
   how: string,
   opts: { projectRulesReadable?: boolean } = {}
-): ReturnType<typeof modelChoiceResult> | undefined {
-  const facts = liveModelChoiceFacts(opts);
+): Promise<ReturnType<typeof modelChoiceResult> | undefined> {
+  // Disk only, never the network: the check must not wait on a provider.
+  const facts = liveModelChoiceFacts(opts, await loadAccountModelsLists());
   const problems = modelChoiceProblems(pairs, required, facts);
   if (problems.length === 0 || !facts.recommended) return undefined;
   return modelChoiceResult(problems, facts.recommended, how);
@@ -1097,7 +1347,8 @@ function failureLines(id: string, m: ModelStatus): string[] {
 export function formatTeamResult(status: TeamStatus, sessionPath: string): string {
   const entries = Object.entries(status.models).sort(([a], [b]) => a.localeCompare(b));
   // Everything that is not COMPLETED belongs with the failures: EMPTY (the turn settled
-  // but its answer is unusable), CANCELLED (the caller stopped it), FAILED and TIMEOUT.
+  // but its answer is unusable), SHAPE_MISMATCH (an answer that misses require_pattern),
+  // CANCELLED (the caller stopped it), FAILED and TIMEOUT.
   // Filing EMPTY under "succeeded" is what forced callers to infer failure from
   // outputSize by hand.
   const succeeded = entries.filter(([, m]) => m.state === "COMPLETED");
@@ -1140,8 +1391,121 @@ export function formatTeamResult(status: TeamStatus, sessionPath: string): strin
 
 type ToolAnswer = { content: Array<{ type: "text"; text: string }>; isError?: boolean };
 
+/** `allowance_status`'s `provider` values and the account pool each names. */
+const ALLOWANCE_PROVIDERS = { codex: "openai-codex", claude: "native-anthropic" } as const;
+
+/**
+ * `allowance_status`'s answer: `allowance: null` with a reason when no account
+ * of the pool is configured or the report cannot be built. An unreadable
+ * account list is not "no pool": the report reads the ledger, so it is tried
+ * anyway.
+ */
+async function allowanceStatus(
+  horizonMs: number,
+  provider: (typeof ALLOWANCE_PROVIDERS)[keyof typeof ALLOWANCE_PROVIDERS] = "openai-codex"
+): Promise<AllowanceStatusAnswer> {
+  const meta = contractMeta();
+  const { getAccountRegistry } = await import("./auth/accounts/registry.js");
+  try {
+    if (!getAccountRegistry().hasConfiguredAccounts(provider))
+      return { ...meta, allowance: null, reason: `no account pool is configured for ${provider}` };
+  } catch {
+    /* presence unknown: let the report decide */
+  }
+  try {
+    const { getAllowanceService } = await import("./auth/accounts/allowance-service.js");
+    return { ...meta, allowance: await getAllowanceService().report(provider, horizonMs) };
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    return { ...meta, allowance: null, reason: `the allowance report failed: ${message}` };
+  }
+}
+
+/**
+ * `allowance_status` with `render`: the pool the session spends (none: `allowance: null` with a
+ * reason), its report's header, and the row or the panel drawn by claudish as styled lines
+ * (`mcp/allowance-render.ts`). The report sections are not sent.
+ */
+async function allowanceRendered(horizonMs: number, render: RenderArg): Promise<object> {
+  const provider = poolForSession(render.session);
+  if (provider === null)
+    return { ...contractMeta(), allowance: null, reason: NO_POOL_SESSION_REASON };
+  const answer = await allowanceStatus(horizonMs, provider);
+  if (answer.allowance === null) return answer;
+  const report = answer.allowance as AllowanceReport;
+  const { viewOfReport } = await import("./allowance-panel/view-of-report.js");
+  const { withSwitchAtScale } = await import("./auth/accounts/switch-at-view.js");
+  // The switch-at facts come from the switching rule; the panel only draws them.
+  const view = withSwitchAtScale(
+    viewOfReport(report, {
+      vendor: vendorOf(provider),
+      ...(await switchViewOptions(provider)),
+    })
+  );
+  const { contract_version, capabilities } = answer;
+  const base = {
+    contract_version,
+    capabilities,
+    allowance: reportHeader(report, ALLOWANCE_REPORT_SECTIONS),
+  };
+  return renderedAnswer(base, view, render, Date.now());
+}
+
+/**
+ * `allowance_status`'s `sections`: absent → undefined (the full report); else a
+ * non-empty array of names from ALLOWANCE_REPORT_SECTIONS, returned sorted and
+ * deduplicated. Anything else is `invalid_args`.
+ */
+function allowanceSectionsArg(value: unknown): AllowanceReportSection[] | undefined {
+  if (value === undefined) return undefined;
+  const known = ALLOWANCE_REPORT_SECTIONS as readonly string[];
+  if (!Array.isArray(value) || value.length === 0)
+    throw new ContractErrorException(
+      "invalid_args",
+      `'sections' must be a non-empty array of ${known.join(", ")}`
+    );
+  for (const name of value) {
+    if (typeof name !== "string" || !known.includes(name))
+      throw new ContractErrorException(
+        "invalid_args",
+        `'sections' has an unknown section ${JSON.stringify(name)}; known: ${known.join(", ")}`
+      );
+  }
+  return [...new Set(value as AllowanceReportSection[])].sort();
+}
+
+/**
+ * The answer cut to `sections` (AFTER the full report was built): the header
+ * keys, and only the requested sections. `sections` is added beside the meta
+ * so a reader tells a partial report from a full one. A null `allowance` is
+ * returned as is.
+ */
+function allowanceSections(
+  answer: AllowanceStatusAnswer,
+  sections: AllowanceReportSection[] | undefined
+): AllowanceStatusAnswer {
+  if (sections === undefined || answer.allowance === null) return answer;
+  const dropped = new Set<string>(
+    ALLOWANCE_REPORT_SECTIONS.filter((section) => !sections.includes(section))
+  );
+  const allowance = Object.fromEntries(
+    Object.entries(answer.allowance).filter(([key]) => !dropped.has(key))
+  ) as AllowanceStatusAnswer["allowance"];
+  const { contract_version, capabilities, ...rest } = answer;
+  return { contract_version, capabilities, sections, ...rest, allowance };
+}
+
 function contractAnswer(value: unknown): ToolAnswer {
   return { content: [{ type: "text", text: JSON.stringify(value, null, 2) }] };
+}
+
+/**
+ * `allowance_status`'s answer, COMPACT: indented, a full report measured 61,681
+ * bytes (37,758 compact), over Claude Code's MCP result cap, which replaces the
+ * answer with a "saved to file" stub the mod band never reads.
+ */
+function compactAnswer(value: unknown): ToolAnswer {
+  return { content: [{ type: "text", text: JSON.stringify(value) }] };
 }
 
 /** Every §8 verb answers its errors as the `ContractError` JSON with `isError: true`. */
@@ -1201,6 +1565,18 @@ function optionalInteger(raw: unknown, name: string): number | undefined {
   return raw;
 }
 
+/**
+ * The replay opens' `cols` and `rows`: absent (`undefined`) → undefined; anything GIVEN, a JSON
+ * `null` included, must be an integer, else `invalid_args`, raised before any lookup. The
+ * integer twin of `givenString`.
+ */
+function givenInteger(raw: unknown, name: string): number | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "number" || !Number.isInteger(raw))
+    throw new ContractErrorException("invalid_args", `'${name}' must be an integer`);
+  return raw;
+}
+
 /** A required integer argument such as `cols`; absent or not an integer → `invalid_args`. */
 function requiredInteger(raw: unknown, name: string, mode?: string): number {
   const n = optionalInteger(raw, name);
@@ -1210,6 +1586,55 @@ function requiredInteger(raw: unknown, name: string, mode?: string): number {
       `'${name}' is required${mode ? ` for mode '${mode}'` : ""}`
     );
   return n;
+}
+
+/**
+ * The scroll verbs' request (`scroll_session`, `team(mode="scroll")`): exactly one of `by`
+ * (a non-zero integer; negative = toward older content) and `to` (exactly "end").
+ * Neither, both, `by: 0`, a fraction, a string or another `to` answer `invalid_args`.
+ */
+function scrollArgs(args: Record<string, unknown>): ScrollRequest {
+  const by = optionalInteger(args.by, "by");
+  const to = args.to;
+  if (to !== undefined && to !== null && to !== "end")
+    throw new ContractErrorException("invalid_args", `'to' must be "end"`);
+  const hasTo = to === "end";
+  if (by !== undefined && hasTo)
+    throw new ContractErrorException("invalid_args", "give exactly one of 'by' and 'to', not both");
+  if (hasTo) return { to: "end" };
+  if (by === undefined)
+    throw new ContractErrorException("invalid_args", "one of 'by' and 'to' is required");
+  if (by === 0) throw new ContractErrorException("invalid_args", "'by' must not be 0");
+  return { by };
+}
+
+/**
+ * The transcript verbs' `since` (`transcript_session`, `team(mode="transcript")`): absent →
+ * undefined (from the start); else a non-empty string in cursor syntax. Syntax only — a
+ * cursor from another transcript, past the end or off a line start is found after the
+ * lookup. Errors are `invalid_args`.
+ */
+function transcriptSince(raw: unknown): TranscriptCursor | undefined {
+  const since = givenString(raw, "since");
+  return since === undefined ? undefined : decodeCursor(since);
+}
+
+/**
+ * The transcript verbs' optional string arguments (`since`, `run_id`): absent (`undefined`)
+ * → undefined; anything GIVEN, a JSON `null` included, must be a non-empty string, else
+ * `invalid_args`, raised before the session or run is looked up. `optionalString` instead
+ * reads `null` as absent, for the older tools.
+ */
+function givenString(raw: unknown, name: string): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string" || !raw)
+    throw new ContractErrorException("invalid_args", `'${name}' must be a non-empty string`);
+  return raw;
+}
+
+/** A byte or character count as the tool text writes it: `32,000`. */
+function grouped(n: number): string {
+  return n.toLocaleString("en-US");
 }
 
 /**
@@ -1259,12 +1684,25 @@ export function teamStatusAnswer(path: string, runId?: string): Record<string, u
   });
 }
 
+/** The read-only replays of this server; `session` tools and `team(mode="replay")` share them. */
+const replays = new ReplayManager();
+
 /**
- * `list` / `status` / `cancel` / `capture` / `resize`: memory reads and the two pane verbs,
- * JSON answers, ContractError errors.
+ * `list` / `status` / `cancel` / `capture` / `resize` / `scroll` / `transcript` / `replay` /
+ * `answer`: memory reads, the pane verbs, the transcript reader and the replay open, JSON
+ * answers, ContractError errors.
  */
 export async function teamContractVerb(
-  mode: "list" | "status" | "cancel" | "capture" | "resize",
+  mode:
+    | "list"
+    | "status"
+    | "cancel"
+    | "capture"
+    | "resize"
+    | "scroll"
+    | "transcript"
+    | "replay"
+    | "answer",
   args: Record<string, unknown>
 ): Promise<ToolAnswer> {
   try {
@@ -1272,12 +1710,31 @@ export async function teamContractVerb(
     // Every argument's TYPE is checked before the run is looked up: a wrongly typed argument
     // is the caller's error whether or not the run exists (§8 E).
     const path = contractPath(args.path, mode);
-    const runId = optionalString(args.run_id, "run_id");
+    // 'transcript' and 'replay' read a given null `run_id` as invalid, not absent
+    const runId =
+      mode === "transcript" || mode === "replay"
+        ? givenString(args.run_id, "run_id")
+        : optionalString(args.run_id, "run_id");
     const slot = optionalString(args.slot, "slot");
-    const since = optionalInteger(args.since_seq, "since_seq");
+    const sinceSeq = optionalInteger(args.since_seq, "since_seq");
     const spans = optionalBoolean(args.spans, "spans");
-    const cols = mode === "resize" ? requiredInteger(args.cols, "cols", mode) : undefined;
-    const rows = mode === "resize" ? requiredInteger(args.rows, "rows", mode) : undefined;
+    const cols =
+      mode === "resize"
+        ? requiredInteger(args.cols, "cols", mode)
+        : mode === "replay"
+          ? givenInteger(args.cols, "cols")
+          : undefined;
+    const rows =
+      mode === "resize"
+        ? requiredInteger(args.rows, "rows", mode)
+        : mode === "replay"
+          ? givenInteger(args.rows, "rows")
+          : undefined;
+    const scroll = mode === "scroll" ? scrollArgs(args) : undefined;
+    // `since` belongs to 'transcript' only (capture's integer is `since_seq`)
+    const since = mode === "transcript" ? transcriptSince(args.since) : undefined;
+    const option = mode === "answer" ? optionalString(args.option, "option") : undefined;
+    const dialogId = mode === "answer" ? optionalString(args.dialog_id, "dialog_id") : undefined;
     switch (mode) {
       case "status":
         return contractAnswer(teamStatusAnswer(path, runId));
@@ -1286,7 +1743,7 @@ export async function teamContractVerb(
       case "capture": {
         if (slot === undefined)
           throw new ContractErrorException("invalid_args", "'slot' is required for mode 'capture'");
-        return contractAnswer(captureTeamSlot(path, slot, since, spans, runId));
+        return contractAnswer(captureTeamSlot(path, slot, sinceSeq, spans, runId));
       }
       case "resize": {
         if (slot === undefined)
@@ -1294,6 +1751,50 @@ export async function teamContractVerb(
         return contractAnswer(
           await resizeTeamSlot(path, slot, cols as number, rows as number, runId)
         );
+      }
+      case "scroll": {
+        if (slot === undefined)
+          throw new ContractErrorException("invalid_args", "'slot' is required for mode 'scroll'");
+        return contractAnswer(await scrollTeamSlot(path, slot, scroll as ScrollRequest, runId));
+      }
+      case "transcript": {
+        if (slot === undefined)
+          throw new ContractErrorException(
+            "invalid_args",
+            "'slot' is required for mode 'transcript'"
+          );
+        // compact: the answer is budgeted in bytes of its compact JSON (§ 2.3)
+        return compactAnswer(transcriptTeamSlot(path, slot, since, runId));
+      }
+      case "replay": {
+        if (slot === undefined)
+          throw new ContractErrorException("invalid_args", "'slot' is required for mode 'replay'");
+        // Without the session tools nothing could read or close the pane this would open.
+        if (
+          !resolveToolGroups((process.env.CLAUDISH_MCP_TOOLS || "all").toLowerCase()).has("session")
+        )
+          throw new ContractErrorException(
+            "invalid_args",
+            "mode 'replay' needs the session tools, which CLAUDISH_MCP_TOOLS leaves out"
+          );
+        return contractAnswer(
+          await replays.open(replayTargetOfTeamSlot(path, slot, runId), { cols, rows })
+        );
+      }
+      case "answer": {
+        if (slot === undefined)
+          throw new ContractErrorException("invalid_args", "'slot' is required for mode 'answer'");
+        if (option === undefined)
+          throw new ContractErrorException(
+            "invalid_args",
+            "'option' is required for mode 'answer'"
+          );
+        if (dialogId === undefined)
+          throw new ContractErrorException(
+            "invalid_args",
+            "'dialog_id' is required for mode 'answer': pass the slot row's dialog.id"
+          );
+        return contractAnswer(await answerTeamSlotDialog(path, slot, option, runId, dialogId));
       }
     }
   } catch (e) {
@@ -1391,19 +1892,25 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
     heartbeat: true,
     handler: async (args, ctx) => {
       try {
+        const claudeRefusal = claudeSpecRefusalResult([args.model as string]);
+        if (claudeRefusal) return claudeRefusal;
+        await settleCatalogVerdictWithNoFile();
         const { specs, stripped } = strippedProviders(
           [args.model as string],
           new Set(args.user_required_provider === true ? [args.model as string] : [])
         );
-        const choice = modelChoiceStop(
+        const choice = await modelChoiceStop(
           [{ given: args.model as string, spec: specs[0] }],
           new Set(args.user_required_model === true ? [args.model as string] : []),
           "with user_required_model: true"
         );
         if (choice) return choice;
-        // Keyed as the caller wrote the model, like team's 'efforts' keys.
+        // Keyed as the caller wrote the model, like team's 'efforts' keys, and
+        // asked only when the spec that will run is not native.
         const recommended =
-          args.effort === undefined ? effortClarification([args.model as string]) : undefined;
+          args.effort === undefined
+            ? effortClarification(givenWhereNotNative([args.model as string], specs))
+            : undefined;
         if (recommended) {
           return needsEffortResult(
             recommended,
@@ -1448,22 +1955,39 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
     inputSchema: { type: "object" },
     group: "low-level",
     handler: async () => {
+      await settleCatalogVerdictWithNoFile();
       // A failed fetch falls back to the list last written to disk, of any
       // generation, and says so; the reason goes to the log, never to stdout.
       let doc: RecommendedModelsDoc | null = null;
       let note = "";
-      try {
-        doc = await getRecommendedModels();
-        if (!doc.models || doc.models.length === 0) {
-          log("[mcp] list_models: the recommended list is empty");
-          doc = null;
+      // With no catalog file and the backend settled as unreachable, a fetch would
+      // only wait out its own timeout: go straight to the stored and bundled lists.
+      const backendUnreachable = readDiskCatalog() === null && bundledListActive();
+      if (backendUnreachable) {
+        log("[mcp] list_models: backend unreachable, recommended list not fetched");
+      } else {
+        try {
+          doc = await getRecommendedModels();
+          if (!doc.models || doc.models.length === 0) {
+            log("[mcp] list_models: the recommended list is empty");
+            doc = null;
+          }
+        } catch (err) {
+          log(`[mcp] list_models: ${err instanceof Error ? err.message : String(err)}`);
         }
-      } catch (err) {
-        log(`[mcp] list_models: ${err instanceof Error ? err.message : String(err)}`);
       }
       if (!doc) {
-        doc = readLastRecommendedModels();
-        if (doc) {
+        const fallback = recommendedSource(
+          bundledListActive(),
+          readLastRecommendedModels,
+          bundledRecommendedModelsDoc
+        );
+        if (fallback?.source === "bundled") {
+          doc = fallback.doc;
+          note = `_${bundledListNote()}_`;
+          log("[mcp] list_models: answered from the bundled recommended list");
+        } else if (fallback) {
+          doc = fallback.doc;
           note =
             "_The live catalog could not be read; this list is from generation " +
             `${doc.generationId ?? "unknown"}, the last one this machine stored._`;
@@ -1474,8 +1998,9 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
       }
 
       // getRecommendedModels wrote the sidecar on a fetch; an older one still
-      // shows the last generation this machine read.
-      const efforts = latestEffortRecommendations();
+      // shows the last generation this machine read, unless the bundled
+      // recommended list is the catalog, which brings its own efforts.
+      const efforts = currentEffortRecommendations();
       const effortTable = efforts ? renderEffortTableMarkdown(efforts.efforts) : "";
       const listing = doc
         ? renderRecommendedMarkdown(doc)
@@ -1620,6 +2145,10 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
     handler: async (args) => {
       const query = args.query as string;
       const maxResults = (args.limit as number) || 10;
+      // A search spans every provider, so each account's stored dynamic models
+      // catalog is refreshed in the background when old enough; this answer
+      // never waits for it.
+      sweepAccountModelsLists("search-all", { minAgeMs: LIVE_MS });
       const allModels = await loadMcpModelsList();
       if (allModels.length === 0) {
         return {
@@ -1659,10 +2188,7 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
       const catalogMatches = searchCatalogModels(query, Math.max(maxResults, 5));
       // What to pass: only a recommended id. A listing or catalog id outside the
       // recommended list is refused by team / create_session / run_prompt.
-      const recommendedHits = recommendedSearchMatches(
-        query,
-        readLastRecommendedModels()?.models ?? []
-      );
+      const recommendedHits = recommendedSearchMatches(query, recommendedModelsForChoice() ?? []);
       const renderRecommendedSection = (): string => {
         if (recommendedHits.length === 0) return "";
         let s = "## Recommended models (pass one of these)\n\n";
@@ -1764,6 +2290,8 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
       const modelIds = args.models as string[];
       const prompt = args.prompt as string;
       const systemPrompt = args.system_prompt as string | undefined;
+      const claudeRefusal = claudeSpecRefusalResult(modelIds);
+      if (claudeRefusal) return claudeRefusal;
 
       // Ordering: ARGUMENT order, deliberately. The caller chose this sequence
       // and reads the comparison against it, so the repo-wide newest-first
@@ -1872,7 +2400,7 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
       // never are (see the loop), so an all-native model list must neither wait on
       // proxy startup nor throw from it.
       const needsProxy = doProbe && models.some((m) => nativeRouteFor(m) === null);
-      const proxy = needsProxy ? await getProxy() : null;
+      const proxy = needsProxy ? await getProbeProxy() : null;
 
       // Register runtime providers before ANY `route()` call below.
       //
@@ -1899,7 +2427,12 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
               proxy.url,
               // A kept hop passed the credential filter, so a miss here would be a
               // routing bug, not a missing key.
-              { provider: target.provider, modelSpec: target.probeSpec, hasCredentials: true },
+              {
+                provider: target.provider,
+                modelSpec: target.probeSpec,
+                hasCredentials: true,
+                ...(target.hopOrigin ? { hopOrigin: target.hopOrigin } : {}),
+              },
               timeoutMs
             )
         : null;
@@ -1930,8 +2463,14 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
       "Modes: 'run' (START the models and return once each has taken its prompt — it does " +
       "NOT wait for answers), 'status' (per-slot state; read `run.slots`), 'list' (every " +
       "run this server holds), 'capture' (one slot's screen), 'resize' (set one slot's " +
-      "terminal size), 'cancel' (stop one slot or the whole run), 'judge'(blind-vote on existing outputs), 'run-and-judge' (the " +
+      "terminal size), 'scroll' (scroll one slot's transcript view), 'transcript' (one " +
+      "slot's conversation as text lines), 'answer' (choose an option of the boot dialog one " +
+      "slot waits on), 'cancel' (stop one slot or the whole run), 'judge'(blind-vote on existing outputs), 'run-and-judge' (the " +
       "blocking pipeline). Poll 'status' (read run.slots) or 'list'. " +
+      "A slot in AWAITING_DIALOG is held at boot by a Claude Code dialog (its row's `dialog` " +
+      "holds its id, text and options); no timer ends it, and 'answer' with `slot`, `option` " +
+      "(an option label) and `dialog_id` (the row's dialog.id) answers it. Only 'run' waits: " +
+      "under 'judge' and 'run-and-judge' such a slot fails at once. " +
       "NO SLOT IS EVER KILLED ON A TIMER once its prompt is accepted. A team slot is a full " +
       "Claude Code session and may work for a long time; a slot inside a build or test " +
       "suite emits nothing for minutes and is working, not stuck. Judge the silence " +
@@ -1941,26 +2480,49 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
       "idle_seconds_by_slot and activity_by_slot (or each row's idle_seconds and " +
       "activity). Do NOT use 'outputSize' — it is the size of the final answer, written " +
       "only when a slot finishes, so it is 0 for every working slot no matter how much " +
-      "that slot has produced.",
+      "that slot has produced. " +
+      TEAM_CHECKOUT_NOTE,
     inputSchema: {
       type: "object",
       properties: {
         mode: {
           type: "string",
-          enum: ["run", "judge", "run-and-judge", "status", "cancel", "list", "capture", "resize"],
+          enum: [
+            "run",
+            "judge",
+            "run-and-judge",
+            "status",
+            "cancel",
+            "list",
+            "capture",
+            "resize",
+            "scroll",
+            "transcript",
+            "replay",
+            "answer",
+          ],
           description:
             "Operation mode. 'run' STARTS the models and returns once every slot has taken " +
             "its prompt (or failed to) — it does not wait for answers. Poll 'status' (read " +
             "`run.slots`) or 'list' for progress, then 'judge' once the slots have " +
-            "finished. 'capture' returns one slot's screen; 'resize' sets its terminal size. " +
+            "finished. 'capture' returns one slot's screen; 'resize' sets its terminal size; " +
+            "'scroll' scrolls its transcript view (`by` or `to`). " +
+            "'transcript' reads one slot's conversation as text lines (`since` pages; a " +
+            "`cont` chain may continue in the next answer after `cursor`, in order, never " +
+            "reordered or lost). " +
+            "'replay' opens one finished slot's real interface read only and answers " +
+            "{replay_id, seq}; read it with capture_session, end it with close_replay. " +
+            "'answer' chooses `option` on the boot dialog one AWAITING_DIALOG slot waits on. " +
             "'run-and-judge' is the blocking pipeline and holds the call open for the whole run. 'cancel' stops one slot or " +
             "the whole run.",
         },
         slot: {
           type: "string",
           description:
-            "For 'cancel', 'capture' and 'resize': the anonymised slot id (e.g. '02') from the " +
-            "slot map 'run' returned. 'capture' and 'resize' require it; for 'cancel', omit it " +
+            "For 'cancel', 'capture', 'resize', 'scroll', 'transcript', 'replay' and 'answer': the " +
+            "anonymised slot id (e.g. '02') from the slot map 'run' returned. 'capture', 'resize', " +
+            "'scroll', 'transcript', 'replay' and 'answer' require it; for " +
+            "'cancel', omit it " +
             "to stop every slot in the run.",
         },
         path: {
@@ -1972,16 +2534,42 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
         run_id: {
           type: "string",
           description:
-            "For 'status', 'cancel', 'capture' and 'resize': the run_id a 'run' answer " +
+            "For 'status', 'cancel', 'capture', 'resize', 'scroll', 'transcript', 'replay' and " +
+            "'answer': the run_id a 'run' answer " +
             "returned. It " +
             "addresses THAT run while this server retains it, even after a newer run reused " +
             "the path. Omit it to address the newest run at 'path'.",
         },
+        option: {
+          type: "string",
+          description:
+            "For 'answer' (required): the label of the dialog option to choose, one of the " +
+            "slot row's dialog.options (case is ignored when no label matches exactly). The " +
+            "answer is {run_id, path, slot, ok, chosen} or {run_id, path, slot, ok:false, " +
+            "reason, options?, dialog?}.",
+        },
+        dialog_id: {
+          type: "string",
+          description:
+            "For 'answer' (required): the slot row's dialog.id. When the dialog waiting now has " +
+            "another id, no key is written and the answer is reason dialog_changed with the new " +
+            "dialog.",
+        },
         since_seq: {
           type: "number",
           description:
-            "For 'capture': the `seq` of the screen you already hold. When it is still " +
+            "For 'capture' only: the `seq` of the screen you already hold. When it is still " +
             "current the answer is `{unchanged:true}`; any other value returns the full screen.",
+        },
+        since: {
+          type: "string",
+          description:
+            "For 'transcript' only (capture uses since_seq): the `cursor` of a previous " +
+            "answer; returns only the lines after it. Omit to read from the start. Answer " +
+            `{run_id, path, slot, cursor, lines, more, final}, at most ${MAX_TRANSCRIPT_LINES} lines and ` +
+            `${grouped(TRANSCRIPT_ANSWER_MAX_BYTES)} bytes per call; a ` +
+            "`cont` chain may continue in the next answer after `cursor`, in order, never " +
+            "reordered or lost.",
         },
         spans: {
           type: "boolean",
@@ -1991,13 +2579,30 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
           type: "integer",
           description:
             "For 'resize' (required): the terminal width in columns, clamped to 40–9999. The " +
-            "answer {run_id, path, slot, cols, rows, changed, seq} reports the size set.",
+            "answer {run_id, path, slot, cols, rows, changed, seq} reports the size set. For " +
+            "'replay' (optional): the replay's width, default 160.",
         },
         rows: {
           type: "integer",
           description:
             "For 'resize' (required): the terminal height in rows, clamped to 24–9999 and to " +
-            "at most 4 000 000 cells (cols × rows).",
+            "at most 4 000 000 cells (cols × rows). For 'replay' (optional): the replay's " +
+            "height, default 50.",
+        },
+        by: {
+          type: "integer",
+          description:
+            "For 'scroll': rows to scroll the slot's transcript view; negative = toward older " +
+            `content, positive = toward the live bottom. A target, ± 1 row; |by| is capped at ${MAX_SCROLL_ROWS}. ` +
+            "Not 0. Give exactly one of 'by' and 'to'. The answer {run_id, path, slot, seq} " +
+            "carries the screen's seq after the scroll.",
+        },
+        to: {
+          type: "string",
+          enum: ["end"],
+          description:
+            "For 'scroll': \"end\" returns the slot's view to the live bottom. Give exactly one " +
+            "of 'by' and 'to'.",
         },
         models: {
           type: "array",
@@ -2010,7 +2615,7 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
             "user's Claude subscription through the native passthrough (no API key, no " +
             "translation), and — unlike a Task agent — they are covered by require_pattern, " +
             "so a native reviewer that never produced the required shape is reported " +
-            "EMPTY 'shape_mismatch' instead of silently succeeding.",
+            "SHAPE_MISMATCH (reason 'shape_mismatch') instead of silently succeeding.",
         },
         efforts: {
           type: "object",
@@ -2066,12 +2671,14 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
         require_pattern: {
           type: "string",
           description:
-            "Regex (no flags) the slot's answer MUST match, or the slot is reported EMPTY " +
-            "with reason 'shape_mismatch' instead of succeeded. The answer is the turn's " +
+            "Regex (no flags) the slot's answer MUST match, or the slot ends in state " +
+            "SHAPE_MISMATCH (reason 'shape_mismatch') instead of COMPLETED; its answer is " +
+            "still in response-<slot>.md. A slot with no answer at all is EMPTY. The answer is the turn's " +
             "assistant text, read from the transcript; for a prompt delivered as a file it " +
             "starts after the child read that file, so `^` anchors to the answer's start. " +
             "Strongly recommended whenever your prompt mandates an output shape — e.g. " +
-            "'```vote' for a voting panel.",
+            "'```vote' for a voting panel. " +
+            REQUIRE_PATTERN_EMPHASIS_NOTE,
         },
         min_output_bytes: {
           type: "number",
@@ -2089,6 +2696,11 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
             "inside the team run, where require_pattern still applies. Applies to EVERY " +
             "model in the run (native and external alike); there is no per-model form. An " +
             "unknown agent fails the slot 'agent_rejected', listing the available agents.",
+        },
+        task_type: {
+          type: "string",
+          pattern: TASK_TYPE_PATTERN.source,
+          description: `For 'run', 'judge' and 'run-and-judge': ${TASK_TYPE_DESCRIPTION} Every slot of the run carries it as \`task_type\`, the judge slots too. ${TEAM_TASK_TYPE_CHECKOUT_NOTE}`,
         },
         claude_flags: {
           type: "string",
@@ -2125,17 +2737,33 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
         mode === "status" ||
         mode === "cancel" ||
         mode === "capture" ||
-        mode === "resize"
+        mode === "resize" ||
+        mode === "scroll" ||
+        mode === "transcript" ||
+        mode === "replay" ||
+        mode === "answer"
       ) {
         return teamContractVerb(mode, args);
       }
+      // Visible to shutdown from the first await: a shutdown that begins while the call
+      // is in its checks makes `handOff` throw, so no pane starts after it.
+      let call: TeamCall | undefined;
       try {
         if (mode !== "run" && mode !== "judge" && mode !== "run-and-judge")
           throw new Error(`Unknown mode: ${mode}`);
+        if (mode !== "judge") call = beginTeamCall();
+        // Refused before anything is read or started, like a malformed flag.
+        const taskType = taskTypeArg(args.task_type) ?? undefined;
         const path = args.path;
         if (typeof path !== "string" || !path) throw new Error(`'path' is required for '${mode}'`);
+        await settleCatalogVerdictWithNoFile();
         const givenModels = args.models as string[] | undefined;
         const givenJudges = args.judges as string[] | undefined;
+        const claudeRefusal = claudeSpecRefusalResult([
+          ...(givenModels ?? []),
+          ...(givenJudges ?? []),
+        ]);
+        if (claudeRefusal) return claudeRefusal;
         const requiredProviders = userRequiredProvidersArg(args.user_required_provider, [
           ...(givenModels ?? []),
           ...(givenJudges ?? []),
@@ -2184,11 +2812,23 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
             )
           : undefined;
 
+        const runsModels = mode === "run" || mode === "run-and-judge";
+        const runsJudges = mode === "judge" || mode === "run-and-judge";
+        // The conversation live in the calling window, read once per call for every mode
+        // that starts panes (slots and judges alike): each child records it as the usage
+        // ledger's `parent`, and `run` also writes it to the run's record.
+        const parentClaudeSessionId =
+          runsModels || runsJudges
+            ? await parentSessionForCall({ hostPid: sessionManager.hostPid })
+            : undefined;
+
         const runOpts = {
           requirePattern,
           minOutputBytes,
           claudeFlags: childFlags,
           efforts,
+          parentClaudeSessionId,
+          taskType,
           onProgress: (u: { phase: "running" | "settled" }) => {
             // A state change is real news, so refresh the client's idle timer at
             // that moment as well as on the periodic tick. Short phase string only:
@@ -2198,18 +2838,13 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
         };
 
         /** The prompt the slots will get: `input`, else an input.md already in the dir. */
-        const promptText = (): string | undefined => {
-          if (input !== undefined) return input;
-          const existing = join(resolved, "input.md");
-          return existsSync(existing) ? readFileSync(existing, "utf-8") : undefined;
-        };
+        const promptText = (): string | undefined =>
+          input !== undefined ? input : readSessionInput(resolved);
 
-        const runsModels = mode === "run" || mode === "run-and-judge";
-        const runsJudges = mode === "judge" || mode === "run-and-judge";
         // No projectRulesReadable here: team children run in this process's cwd
         // (team-orchestrator.ts) and `path` must lie inside it, so they route by the
         // same ./.claudish.json this check reads. create_session's work_dir can differ.
-        const choice = modelChoiceStop(
+        const choice = await modelChoiceStop(
           [
             ...(runsModels && givenModels && models
               ? givenModels.map((given, i) => ({ given, spec: models[i] }))
@@ -2229,7 +2864,9 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
 
         if (runsModels && givenModels && args.efforts === undefined) {
           // Keyed as the caller wrote the models: that is how 'efforts' keys must read.
-          const recommended = effortClarification(givenModels);
+          const recommended = effortClarification(
+            givenWhereNotNative(givenModels, models ?? givenModels)
+          );
           if (recommended) {
             return needsEffortResult(
               recommended,
@@ -2250,6 +2887,7 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
               input: promptText(),
               requirePattern,
             });
+            call?.handOff();
             setupSession(resolved, models, input);
 
             // The run's record in the sessions directory, for observers outside
@@ -2258,9 +2896,6 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
             // is how an observer outside this process learns the run ended.
             // Written BEFORE any pane exists; a throw here fails the call with
             // nothing started.
-            const parentClaudeSessionId = await parentSessionForCall({
-              hostPid: sessionManager.hostPid,
-            });
             const monitorRecord = sessionManager.recordTeamRun({
               teamPath: resolved,
               slots: models.length,
@@ -2283,6 +2918,8 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
             try {
               handle = await startModels(resolved, {
                 ...runOpts,
+                // The caller polls `status` and answers a slot's boot dialog (mode "answer").
+                dialogAnswerable: true,
                 onSettled: (status) => settleRecord(summarise(status)),
               });
             } catch (err) {
@@ -2333,7 +2970,12 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
             };
           }
           case "judge": {
-            const verdict = await judgeResponses(resolved, { judges, claudeFlags: childFlags });
+            const verdict = await judgeResponses(resolved, {
+              judges,
+              claudeFlags: childFlags,
+              parentClaudeSessionId,
+              taskType,
+            });
             const out = providerNote ? { ...verdict, provider_note: providerNote } : verdict;
             return { content: [{ type: "text" as const, text: JSON.stringify(out, null, 2) }] };
           }
@@ -2346,11 +2988,17 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
               input: promptText(),
               requirePattern,
             });
+            call?.handOff();
             setupSession(resolved, models, input);
             const handle = await startModels(resolved, runOpts);
             await handle.done;
             const run = teamRunRow(resolved, handle.runId);
-            const verdict = await judgeResponses(resolved, { judges, claudeFlags: childFlags });
+            const verdict = await judgeResponses(resolved, {
+              judges,
+              claudeFlags: childFlags,
+              parentClaudeSessionId,
+              taskType,
+            });
             return {
               content: [
                 {
@@ -2385,6 +3033,8 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
           ],
           isError: true,
         };
+      } finally {
+        call?.end();
       }
     },
   });
@@ -2536,6 +3186,102 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
     },
   });
 
+  // The allowance band's source (allowance architecture §3.4): the same
+  // `report()` as `claudish usage codex --forecast --json`, wrapped in the mod
+  // contract's meta. Read-only, and model-visible: no project, and session
+  // ids cut to 8 characters by the report itself.
+  tools.push({
+    name: "allowance_status",
+    description:
+      "Report a local account pool's allowance (`provider`: codex, the default, or claude): " +
+      "{contract_version, capabilities, " +
+      "allowance, reason?}. `allowance` is the claudish.allowance.v1 report of THIS machine's " +
+      "claudish sessions (accounts, remaining capacity, burn rate, projected gaps with remedies, " +
+      "trajectory, per-session shares, 14 days of hourly usage per account), or null with a " +
+      "`reason` when there is no account pool. " +
+      "`sections` limits the report to those parts (accounts, combined, burn, alerts, " +
+      "trajectory, sessions, usage) beside its header, and the answer then lists them in `sections`; " +
+      'a frequent poll should pass ["accounts","burn","alerts"]. ' +
+      "`switchBlocked` names the Claude pool's last refused switch of Claude Code's login, or null. " +
+      "`render` answers `rendered` (the row or the forecast panel as styled lines) in place of " +
+      "the report sections, for the pool the given session spends. " +
+      "Read-only; it sends nothing to any vendor.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        provider: {
+          type: "string",
+          enum: Object.keys(ALLOWANCE_PROVIDERS),
+          description: "The account pool to report: codex (default) or claude",
+        },
+        horizon_hours: {
+          type: "number",
+          description: "Forecast horizon in hours, 1–168 (default: 168)",
+        },
+        sections: {
+          type: "array",
+          items: {
+            type: "string",
+            enum: [...ALLOWANCE_REPORT_SECTIONS],
+          },
+          minItems: 1,
+          description:
+            'Report only these parts beside the header (default: all). Poll with ["accounts","burn","alerts"]; the trajectory, sessions and usage are most of the bytes.',
+        },
+        render: {
+          type: "object",
+          description:
+            "Draw the allowance row or the forecast panel as styled lines instead of sending the " +
+            "report sections. Not with `sections`. The pool is chosen by `session`: cx@/codex@ " +
+            "the Codex pool; none or a Claude model the Claude pool.",
+          properties: {
+            part: { type: "string", enum: ["row", "panel"] },
+            columns: { type: "integer", minimum: 20, maximum: 400 },
+            appearance: { type: "string", enum: ["light", "dark"] },
+            session: {
+              type: "string",
+              description: "The session's model spec (CLAUDISH_ACTIVE_MODEL_NAME), for the pool",
+            },
+          },
+          required: ["part", "columns", "appearance"],
+        },
+      },
+    },
+    group: "agentic",
+    handler: async (args) => {
+      try {
+        const provider = optionalString(args.provider, "provider") ?? "codex";
+        if (!Object.hasOwn(ALLOWANCE_PROVIDERS, provider))
+          throw new ContractErrorException(
+            "invalid_args",
+            `'provider' must be one of ${Object.keys(ALLOWANCE_PROVIDERS).join(", ")}`
+          );
+        const pool = ALLOWANCE_PROVIDERS[provider as keyof typeof ALLOWANCE_PROVIDERS];
+        const hours = args.horizon_hours ?? 168;
+        if (typeof hours !== "number" || !Number.isFinite(hours) || hours < 1 || hours > 168)
+          throw new ContractErrorException(
+            "invalid_args",
+            "'horizon_hours' must be a number from 1 to 168"
+          );
+        const render = renderArg(args.render);
+        if (render !== undefined && args.sections !== undefined)
+          throw new ContractErrorException(
+            "invalid_args",
+            "'render' and 'sections' cannot be used together"
+          );
+        if (render !== undefined)
+          return compactAnswer(await allowanceRendered(hours * 3_600_000, render));
+        const sections = allowanceSectionsArg(args.sections);
+        // The report is built in full either way; only the answer is cut.
+        return compactAnswer(
+          allowanceSections(await allowanceStatus(hours * 3_600_000, pool), sections)
+        );
+      } catch (e) {
+        return contractErrorAnswer(e);
+      }
+    },
+  });
+
   // ── Session Tools ────────────────────────────────────────────────────
 
   tools.push({
@@ -2581,6 +3327,11 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
             "Claude Code subagent the session runs as, e.g. 'dev:reviewer'. Equivalent to " +
             "putting '--agent <name>' in claude_flags, and wins over one given there.",
         },
+        task_type: {
+          type: "string",
+          pattern: TASK_TYPE_PATTERN.source,
+          description: `${TASK_TYPE_DESCRIPTION} list_sessions rows carry it as \`task_type\`.`,
+        },
         claude_flags: {
           type: "string",
           description:
@@ -2601,7 +3352,11 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
         },
         work_dir: {
           type: "string",
-          description: "Working directory for the session (default: current directory)",
+          description:
+            "Working directory for the session (default: current directory). A folder Claude " +
+            "Code has not trusted yet is marked trusted in your Claude Code config " +
+            "(.claude.json) before the session starts, so the session does not stop at the " +
+            "trust dialog.",
         },
         setup_from: {
           type: ["string", "null"],
@@ -2618,6 +3373,9 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
     group: "session",
     handler: async (args) => {
       try {
+        const claudeRefusal = claudeSpecRefusalResult([args.model as string]);
+        if (claudeRefusal) return claudeRefusal;
+        const taskType = taskTypeArg(args.task_type) ?? undefined;
         const claudishFlags = buildChildClaudeFlags(args.agent, args.claude_flags) ?? [];
         const effort = effortArg(args.effort);
         if (effort) claudishFlags.push("--effort-override", effort);
@@ -2641,12 +3399,13 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
         // reads project-local config relative to process.cwd(), so the parent
         // would decide with the wrong project's rules. process.chdir() is not
         // an option — it is process-global and races concurrent calls.
+        await settleCatalogVerdictWithNoFile();
         const { specs, stripped } = strippedProviders(
           [args.model as string],
           new Set(args.user_required_provider === true ? [args.model as string] : [])
         );
         const requestedModel = specs[0];
-        const choice = modelChoiceStop(
+        const choice = await modelChoiceStop(
           [{ given: args.model as string, spec: requestedModel }],
           new Set(args.user_required_model === true ? [args.model as string] : []),
           "with user_required_model: true",
@@ -2658,7 +3417,9 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
         );
         if (choice) return choice;
         const recommended =
-          args.effort === undefined ? effortClarification([args.model as string]) : undefined;
+          args.effort === undefined
+            ? effortClarification(givenWhereNotNative([args.model as string], [requestedModel]))
+            : undefined;
         if (recommended) {
           return needsEffortResult(
             recommended,
@@ -2682,6 +3443,7 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
         const sessionId = await sessionManager.createSession({
           model: requestedModel,
           spawnModel: plan.pinned.get(requestedModel),
+          spawnPinned: plan.pinned.has(requestedModel),
           prompt: args.prompt as string | undefined,
           timeoutSeconds: args.timeout_seconds as number | undefined,
           claudishFlags,
@@ -2689,6 +3451,7 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
           // Claude Code reads project settings only from the child's own cwd.
           setupFrom: resolveSetupFrom(args.setup_from, workDir, process.cwd()),
           parentClaudeSessionId,
+          ...(taskType ? { taskType } : {}),
         });
 
         return {
@@ -2741,21 +3504,72 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
       "session is idle: STARTING and RUNNING queue it; AWAITING_INPUT delivers it at once; during " +
       "a question or a permission dialog the dialog is declined (Esc) and the text becomes the next " +
       "prompt. Any accepted send makes a one-shot session interactive. Returns {success, queued} or " +
-      "{success:false, reason, state}.",
+      "{success:false, reason, state}. AWAITING_DIALOG (boot held on a Claude Code dialog, the " +
+      "row's `dialog` lists its options): pass `option` instead of `text` to choose one by its " +
+      "label, with `dialog_id` (the row's dialog.id, required) so a dialog that changed since " +
+      "you read it is refused; returns {success, chosen, state} or {success:false, reason, " +
+      "state, options?, dialog?} (reason dialog_changed: read the new `dialog` and answer again; " +
+      "not_ready or key_unconfirmed: poll and answer again once the row shows the dialog). Text " +
+      "sent then " +
+      "stays queued for the first prompt and never closes the dialog. Exactly one of `text` and " +
+      "`option` is required.",
     inputSchema: {
       type: "object",
       properties: {
         session_id: { type: "string", description: "Session ID from create_session" },
-        text: { type: "string", description: "Text to send to the session" },
+        text: {
+          type: "string",
+          description:
+            "Text to send to the session. Exactly one of `text` and `option` is required.",
+        },
+        option: {
+          type: "string",
+          description:
+            "AWAITING_DIALOG only, instead of text: the label of the dialog option to choose " +
+            "(one of the row's dialog.options; case is ignored when no label matches exactly). " +
+            "Exactly one of `text` and `option` is required.",
+        },
+        dialog_id: {
+          type: "string",
+          description:
+            "Required with `option`: the row's dialog.id. When the dialog waiting now has " +
+            "another id, no key is written and the answer is reason dialog_changed.",
+        },
       },
-      required: ["session_id", "text"],
+      required: ["session_id"],
     },
     group: "session",
     handler: async (args) => {
-      const result = sessionManager.sendInput(
-        requiredString(args.session_id, "session_id"),
-        requiredString(args.text, "text")
-      );
+      const sessionId = requiredString(args.session_id, "session_id");
+      // Before `text` is read and before any lookup: a replay has no path for text.
+      if (isReplayId(sessionId))
+        return contractErrorAnswer(
+          new ContractErrorException("replay_read_only", "a replay is read only")
+        );
+      const hasOption = args.option !== undefined && args.option !== null;
+      if ((args.text !== undefined && args.text !== null) === hasOption)
+        return contractErrorAnswer(
+          new ContractErrorException(
+            "invalid_args",
+            "send_input takes exactly one of 'text' (a prompt) and 'option' (a dialog answer)"
+          )
+        );
+      if (hasOption) {
+        if (args.dialog_id === undefined || args.dialog_id === null)
+          return contractErrorAnswer(
+            new ContractErrorException(
+              "invalid_args",
+              "'dialog_id' is required with 'option': pass the row's dialog.id"
+            )
+          );
+        const answer = await sessionManager.answerDialog(
+          sessionId,
+          requiredString(args.option, "option"),
+          requiredString(args.dialog_id, "dialog_id")
+        );
+        return { content: [{ type: "text" as const, text: JSON.stringify(answer) }] };
+      }
+      const result = sessionManager.sendInput(sessionId, requiredString(args.text, "text"));
       return {
         content: [{ type: "text" as const, text: JSON.stringify(result) }],
       };
@@ -2951,7 +3765,11 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
           throw new ContractErrorException("invalid_args", "'session_id' is required");
         const since = optionalInteger(args.since_seq, "since_seq");
         const spans = optionalBoolean(args.spans, "spans");
-        return contractAnswer(sessionManager.captureSession(sessionId, since, spans));
+        return contractAnswer(
+          isReplayId(sessionId)
+            ? await replays.captureMcp(sessionId, since, spans)
+            : sessionManager.captureSession(sessionId, since, spans)
+        );
       } catch (e) {
         return contractErrorAnswer(e);
       }
@@ -2990,7 +3808,177 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
           throw new ContractErrorException("invalid_args", "'session_id' is required");
         const cols = requiredInteger(args.cols, "cols");
         const rows = requiredInteger(args.rows, "rows");
-        return contractAnswer(await sessionManager.resizeSession(sessionId, cols, rows));
+        return contractAnswer(
+          isReplayId(sessionId)
+            ? await replays.resize(sessionId, cols, rows)
+            : await sessionManager.resizeSession(sessionId, cols, rows)
+        );
+      } catch (e) {
+        return contractErrorAnswer(e);
+      }
+    },
+  });
+
+  tools.push({
+    name: "scroll_session",
+    description:
+      "Scroll a session's transcript view, as a mouse wheel over the child's Claude Code " +
+      "would: the next capture_session shows the child scrolled. `by` is a signed row " +
+      "count (negative = toward older content, positive = toward the live bottom); it is a " +
+      `target, ± 1 row, and |by| is capped at ${MAX_SCROLL_ROWS} per call. \`to:"end"\` returns ` +
+      "to the live bottom. Give exactly one of `by` and `to`; `by:0` is refused. It never " +
+      "types into the prompt, submits or answers a dialog, and a prompt claudish delivers " +
+      "next returns the view to the bottom first. The answer {session_id, seq} carries the " +
+      "screen's seq after the scroll (the first changed screen within 1 s, else the current " +
+      "one). Errors are a JSON ContractError: `scroll_unavailable` while the session is " +
+      "still starting, finished, delivering a prompt, reading its turn from the screen or " +
+      "reconnecting, or when magmux did not confirm the send (the scroll may still land). " +
+      "Nothing is queued.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        session_id: { type: "string", description: "Session ID from create_session" },
+        by: {
+          type: "integer",
+          description: `Rows to scroll; negative = older content. Not 0; |by| capped at ${MAX_SCROLL_ROWS}; a target, ± 1 row`,
+        },
+        to: {
+          type: "string",
+          enum: ["end"],
+          description: '"end" returns the view to the live bottom',
+        },
+      },
+      required: ["session_id"],
+    },
+    group: "session",
+    handler: async (args) => {
+      try {
+        const sessionId = optionalString(args.session_id, "session_id");
+        if (sessionId === undefined)
+          throw new ContractErrorException("invalid_args", "'session_id' is required");
+        const req = scrollArgs(args);
+        return contractAnswer(
+          isReplayId(sessionId)
+            ? await replays.scroll(sessionId, req)
+            : await sessionManager.scrollSession(sessionId, req)
+        );
+      } catch (e) {
+        return contractErrorAnswer(e);
+      }
+    },
+  });
+
+  tools.push({
+    name: "transcript_session",
+    description:
+      "Read a session's conversation as plain text lines, from its Claude Code transcript: " +
+      "prompts (`user`), replies (`assistant`), one line per tool call (`tool`, e.g. " +
+      "`Bash(git status)`), the content of a prompt delivered as a file (`task_file`), " +
+      "notices (`system`) and errors (`error`). Works while the session runs and after it " +
+      "finished. Page with `since`: pass the previous answer's `cursor` to get only newer " +
+      "lines; the cursor can move even when no line is returned. At most " +
+      `${MAX_TRANSCRIPT_LINES} lines (and ${grouped(TRANSCRIPT_ANSWER_MAX_BYTES)} bytes) per call; ` +
+      "`more: true` means call again now. A text over " +
+      `${grouped(TRANSCRIPT_LINE_MAX_CHARS)} characters is split into lines marked ` +
+      "`cont: true`; a `cont` chain may continue in the next answer after `cursor`, in " +
+      "order, never reordered or lost. `final: true` means the session finished, its " +
+      "process exited and every line has been returned; until then keep polling. Read " +
+      "only: it never sends anything to the session. The answer is " +
+      "{session_id, cursor, lines:[{kind, text, cont?}], more, final}. Errors are a JSON " +
+      "ContractError: `unknown_session`, `invalid_args` (a malformed cursor, or one from " +
+      "another session).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        session_id: { type: "string", description: "Session ID from create_session" },
+        since: {
+          type: "string",
+          description:
+            "The `cursor` of a previous answer; returns only the lines after it. Omit to " +
+            "read from the start. Opaque; valid for this session only.",
+        },
+      },
+      required: ["session_id"],
+    },
+    group: "session",
+    handler: async (args) => {
+      try {
+        const sessionId = optionalString(args.session_id, "session_id");
+        if (sessionId === undefined)
+          throw new ContractErrorException("invalid_args", "'session_id' is required");
+        const since = transcriptSince(args.since);
+        // compact: the answer is budgeted in bytes of its compact JSON (§ 2.3)
+        return compactAnswer(sessionManager.transcriptSession(sessionId, since));
+      } catch (e) {
+        return contractErrorAnswer(e);
+      }
+    },
+  });
+
+  tools.push({
+    name: "replay_session",
+    description:
+      "Open a finished session's real interface, read only, as a pane of its own running " +
+      "Claude Code on a fork of the session's record: the original record is never written. " +
+      "Answers {replay_id, seq}. Read it with capture_session, resize_session and " +
+      "scroll_session, giving the replay_id as session_id; end it with close_replay. send_input " +
+      "refuses a replay_id with `replay_read_only`. A second open of a target whose replay is " +
+      "open answers the same replay_id. A replay is not a session: list_sessions never shows " +
+      "it. Errors are a JSON ContractError: `invalid_args`, `unknown_session`, or " +
+      "`replay_unavailable` with `reason`: `session_live` (still running), `no_record` (no " +
+      "transcript file), `spawn_failed` (magmux or claude missing, no pane free, or claude " +
+      "exited before its input box appeared), `boot_dialog` (a dialog appeared in place of " +
+      "the input box).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        session_id: { type: "string", description: "Session ID from create_session" },
+        cols: {
+          type: "integer",
+          description: "Terminal width in columns, default 160 (clamped to 40–9999)",
+        },
+        rows: {
+          type: "integer",
+          description:
+            "Terminal height in rows, default 50 (clamped to 24–9999 and 4 000 000 cells)",
+        },
+      },
+      required: ["session_id"],
+    },
+    group: "session",
+    handler: async (args) => {
+      try {
+        const sessionId = requiredString(args.session_id, "session_id");
+        const cols = givenInteger(args.cols, "cols");
+        const rows = givenInteger(args.rows, "rows");
+        return contractAnswer(
+          await replays.open(sessionManager.replayTarget(sessionId), { cols, rows })
+        );
+      } catch (e) {
+        return contractErrorAnswer(e);
+      }
+    },
+  });
+
+  tools.push({
+    name: "close_replay",
+    description:
+      "End a replay. When it returns, the process is gone and its fork record removed; it may " +
+      "take about 12 s. Any string answers {closed:true}, so a second close is safe; " +
+      "`reap_unverified:true` is added in the one case the process could not be verified gone. " +
+      "After a close, capture_session, resize_session and scroll_session on that id answer " +
+      "`unknown_session`. Errors are a JSON ContractError: `invalid_args`.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        replay_id: { type: "string", description: "The replay_id from replay_session" },
+      },
+      required: ["replay_id"],
+    },
+    group: "session",
+    handler: async (args) => {
+      try {
+        return contractAnswer(await replays.close(requiredString(args.replay_id, "replay_id")));
       } catch (e) {
         return contractErrorAnswer(e);
       }
@@ -3002,7 +3990,7 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
 
 // ─── Tool Group Resolution ───────────────────────────────────────────────────
 
-function resolveToolGroups(mode: string): Set<ToolGroup> {
+export function resolveToolGroups(mode: string): Set<ToolGroup> {
   switch (mode) {
     case "low-level":
       return new Set(["low-level"]);
@@ -3017,6 +4005,29 @@ function resolveToolGroups(mode: string): Set<ToolGroup> {
       // everything. `channel` gets no alias: a rename removes the old name.
       return new Set(["low-level", "agentic", "session", "debug"]);
   }
+}
+
+/**
+ * The tools this server registers: every tool of an enabled group, and inside a
+ * nested session only the one-shot tools of NESTED_MCP_TOOL_NAMES. Building the
+ * definitions touches no session; `sessionManager` is used only when a tool runs.
+ */
+export function enabledToolDefinitions(
+  sessionManager: SessionManager,
+  nested: boolean,
+  enabledGroups: Set<ToolGroup>
+): ToolDefinition[] {
+  const nestedNames: readonly string[] = NESTED_MCP_TOOL_NAMES;
+  return defineTools(sessionManager, nested).filter(
+    (t) => enabledGroups.has(t.group) && (!nested || nestedNames.includes(t.name))
+  );
+}
+
+/** One `tools/list` entry: the fields a host sees for a tool. */
+export function listedTool(
+  t: ToolDefinition
+): Pick<ToolDefinition, "name" | "description" | "inputSchema"> {
+  return { name: t.name, description: t.description, inputSchema: t.inputSchema };
 }
 
 /** Every value `CLAUDISH_MCP_TOOLS` recognises, in the order the docs list them. */
@@ -3056,6 +4067,14 @@ export function mcpDebugLogEnabled(
   return fromEnv === "1" || fromEnv === "true";
 }
 
+/**
+ * With no catalog file, wait for the backend's first answer so a model check in
+ * the same call reads a settled source. At most that request's own 8 s timeout.
+ */
+async function settleCatalogVerdictWithNoFile(): Promise<void> {
+  if (readDiskCatalog() === null && bundledListEnabled()) await settleCatalogVerdict();
+}
+
 async function main() {
   // FIRST, before anything can start loadHooksOnce(): descriptor 1 belongs to
   // the JSON-RPC writer alone. Every other stdout route — Bun's native
@@ -3085,6 +4104,10 @@ async function main() {
   // same memoised promise before it builds a handler.
   void loadHooksOnce({ hostMode: "mcp" });
 
+  // No catalog file: start the one refresh now, so the first tool call does not
+  // pay for starting it.
+  if (readDiskCatalog() === null && bundledListEnabled()) void warmCatalog();
+
   const toolMode = (process.env.CLAUDISH_MCP_TOOLS || "all").toLowerCase();
   // Inside a session a claudish owner started, one level of nesting is the limit:
   // only the one-shot tools of NESTED_MCP_TOOL_NAMES, intersected with the groups
@@ -3109,18 +4132,18 @@ async function main() {
 
   // Sessions are observed by polling (`list_sessions`, `get_output`) and through
   // their records on disk; nothing is pushed to the host.
-  const sessionManager = new SessionManager();
+  const viewFeed = new ViewFeed();
+  const viewClaims = new ViewClaims({ notify: (target) => viewFeed.changed(target, true) });
+  const sessionManager = new SessionManager({ feed: viewFeed, claims: viewClaims });
+  replays.setViewServices({ feed: viewFeed, claims: viewClaims });
+  setViewServices({ feed: viewFeed, claims: viewClaims });
 
   // Keepalive cadence for `heartbeat: true` tools. Resolved ONCE per server rather
   // than per call, so a long-lived session cannot change its behaviour mid-flight.
   const progressIntervalMs = resolveProgressIntervalMs();
 
   // Build tool registry
-  const allTools = defineTools(sessionManager, nested);
-  const nestedNames: readonly string[] = NESTED_MCP_TOOL_NAMES;
-  const enabledTools = allTools.filter(
-    (t) => enabledGroups.has(t.group) && (!nested || nestedNames.includes(t.name))
-  );
+  const enabledTools = enabledToolDefinitions(sessionManager, nested, enabledGroups);
   const toolMap = new Map(enabledTools.map((t) => [t.name, t]));
 
   console.error(
@@ -3129,11 +4152,7 @@ async function main() {
 
   // Register ListTools handler
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: enabledTools.map((t) => ({
-      name: t.name,
-      description: t.description,
-      inputSchema: t.inputSchema,
-    })),
+    tools: enabledTools.map(listedTool),
   }));
 
   // Register CallTool handler
@@ -3201,16 +4220,70 @@ async function main() {
   // stdout's private descriptor when isolation is active).
   const transport = new StdioServerTransport(process.stdin, iso.protocolOut);
   await server.connect(transport);
-  installMcpShutdown(sessionManager);
+  const viewTransport: ViewTransport = { server: null };
+  installMcpShutdown(sessionManager, viewTransport);
   // The startup sweep: panes whose owner died (and whose watcher died too) are reaped
   // after an identity check. Asynchronous, and once per root per process — the first
   // pane's own sweep (ensureSwept in startPaneSession) is this one, not a second `ps`.
   // A nested server registers no session tools and never spawns a pane, so it has
   // nothing to sweep.
   if (!nested)
-    void ensureSwept(sockRootFor()).catch((err: unknown) =>
-      log(`[mcp] stale pane sweep failed: ${err instanceof Error ? err.message : String(err)}`)
-    );
+    void ensureSwept(sockRootFor())
+      .catch((err: unknown) =>
+        log(`[mcp] stale pane sweep failed: ${err instanceof Error ? err.message : String(err)}`)
+      )
+      // after the pane sweep: a reaped orphan replay's magmux has freed its lock by then
+      .then(() => replays.sweep());
+  // A nested server holds no sessions a local client could be shown. `claims` still answers
+  // `view` on its own verbs.
+  if (!nested) {
+    const directory = new ViewDirectory({
+      sessions: sessionManager,
+      team: {
+        listSlots: listTeamViewSlots,
+        slot: teamViewSlot,
+        capture: (runId, slot, since, spans, caller) =>
+          captureTeamSlot(undefined, slot, since, spans, runId, caller),
+        transcript: (runId, slot, since) => transcriptTeamSlot(undefined, slot, since, runId),
+        resize: (runId, slot, cols, rows, caller) =>
+          resizeTeamSlot(undefined, slot, cols, rows, runId, caller),
+      },
+      replays,
+      claims: viewClaims,
+    });
+    viewFeed.setBuilder((target) => directory.item(target));
+    replays.setEndpoint(() => viewTransport.server?.endpointName || null);
+    void ViewServer.start({
+      root: sockRootFor(),
+      directory,
+      claims: viewClaims,
+      feed: viewFeed,
+      version: VERSION,
+      frontEnd: detectFrontEnd(process.env),
+      replays,
+      resolveReplayTarget: (of) =>
+        "session_id" in of
+          ? sessionManager.replayTarget(of.session_id)
+          : replayTargetOfTeamSlot(of.path, of.slot, of.run_id),
+    })
+      .then((started) => {
+        // bound after shutdown began: nothing will close it later, so it closes now
+        if (viewTransport.closing) {
+          started?.close();
+          return;
+        }
+        viewTransport.server = started;
+      })
+      .catch((err: unknown) =>
+        log(`[view] transport off: ${err instanceof Error ? err.message : String(err)}`)
+      );
+  }
+}
+
+/** The local view transport, started after the MCP transport. */
+interface ViewTransport {
+  server: ViewServer | null;
+  closing?: boolean;
 }
 
 /**
@@ -3221,16 +4294,22 @@ async function main() {
  * replace these options. A SIGKILL of this process ends no record; the per-pane
  * watchers still remove the panes.
  */
-function installMcpShutdown(sessionManager: SessionManager): void {
+function installMcpShutdown(sessionManager: SessionManager, viewTransport: ViewTransport): void {
   const before = async (): Promise<void> => {
+    // A replay already registered is reaped with every other pane; this stops one that is not yet.
+    replays.beginShutdown();
+    viewTransport.closing = true;
+    viewTransport.server?.announceClosing();
     // `run_prompt`'s Claude Code print children are plain processes, not panes: stop
     // their process groups here, or they outlive the server.
     stopAllClaudeCodePrintChildren();
     await Promise.allSettled([shutdownAllTeamRuns(), sessionManager.shutdownAll()]);
+    // the owners of joined replays drop this server's holds and claims
+    replays.closePeerLinks();
   };
   // The stdio transport closes when stdin does, so stdin's `end`/`close` is the
   // transport-close hook too.
-  installPaneShutdownHooks({ stdin: true, before });
+  installPaneShutdownHooks({ stdin: true, before, after: () => viewTransport.server?.close() });
 }
 
 // ─── Entry Point ─────────────────────────────────────────────────────────────
@@ -3243,6 +4322,10 @@ export function startMcpServer() {
   // An MCP server never opens a credential dialog: its host is a program, and
   // its panes are pane children (`auth/credentials/prompt-role.ts`).
   setCredentialPromptRole("never");
+  // The stats consent, read once: the allowance forecast events its reports record are kept.
+  void import("./stats.js").then(({ initStats }) =>
+    initStats({} as Parameters<typeof initStats>[0])
+  );
   main().catch((error) => {
     console.error("[claudish] MCP fatal error:", error);
     process.exit(1);

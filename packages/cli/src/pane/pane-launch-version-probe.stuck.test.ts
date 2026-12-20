@@ -28,7 +28,7 @@ interface ProbeLayout {
 
 const layouts: ProbeLayout[] = [];
 const probeModule = new URL("./pane-launch.ts", import.meta.url).href;
-const version = "999.0.0";
+const version = "0.999.0";
 
 const runnerSource = `
 import { readFileSync, writeFileSync } from "node:fs";
@@ -187,6 +187,8 @@ describe("assertMagmuxAvailable with a SIGTERM-ignoring binary", () => {
     expect(report.outcomes[0].elapsedMs).toBeLessThan(8000);
     expect(report.outcomes[0]).toMatchObject({ status: "rejected", unavailable: true });
     expect(report.outcomes[0].message).toContain("no answer in");
+    // a binary that really hangs is told apart from a blocked event loop
+    expect(report.outcomes[0].message).toContain("; child still running)");
     expect(report.runs).toBe(1);
   }, 20_000);
 

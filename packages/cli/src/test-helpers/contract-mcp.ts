@@ -32,6 +32,16 @@ export const PANE_FAKE_CHILD = join(SRC_DIR, "pane", "test-helpers", "fake-inter
 export const CLAUDE_CODE_TOOL_USE_META_KEY = "claudecode/toolUseId";
 export const FAKE_MODEL = "contract-fake-model";
 
+/** How long `McpServer.request` waits for a reply by default, `initialize` in `start` included. */
+export const MCP_REQUEST_MS = 20_000;
+
+/**
+ * The timeout of a hook that calls `McpServer.start`: its whole `initialize` wait plus room for
+ * the rest of the hook. Bun's 5 s hook default ends the hook inside that wait on a loaded
+ * machine, where the server's start alone can take longer than 5 s.
+ */
+export const MCP_START_HOOK_MS = MCP_REQUEST_MS + 10_000;
+
 /** Suites that start panes skip with this message when magmux is absent (testing.md). */
 export const MAGMUX_AVAILABLE = findMagmuxBinaryOrNull() !== null;
 export const NO_MAGMUX_MESSAGE = "magmux not installed — not checked";
@@ -51,13 +61,30 @@ export function paneRootOf(layout: TempLayout): string {
   return root;
 }
 
-/** Wait until nothing of the layout's panes remains, then remove the pane root. */
+/**
+ * Wait until nothing of the layout's panes remains, then remove the pane root. The root is
+ * removed, and the layout unbound from it, whatever the leftover check did; a check that threw
+ * is rethrown unchanged.
+ */
 export async function paneOrphans(layout: TempLayout, ms = 10_000): Promise<OrphanReport> {
   const sockRoot = paneRootOf(layout);
-  const report = await waitNoOrphans({ sockRoot }, ms);
-  killLeftovers({ sockRoot });
-  rmSync(sockRoot, { recursive: true, force: true });
-  paneRoots.delete(layout.root);
+  const removeRoot = (): void => {
+    paneRoots.delete(layout.root);
+    rmSync(sockRoot, { recursive: true, force: true });
+  };
+  let report: OrphanReport;
+  try {
+    report = await waitNoOrphans({ sockRoot }, ms);
+    killLeftovers({ sockRoot });
+  } catch (error) {
+    try {
+      removeRoot();
+    } catch {
+      // The check's own error is the one to report.
+    }
+    throw error;
+  }
+  removeRoot();
   return report;
 }
 
@@ -88,6 +115,7 @@ export function serverEnv(
     CLAUDISH_DISABLE_KEYCHAIN: "1",
     CLAUDISH_DISABLE_OP: "1",
     CLAUDISH_DISABLE_CATALOG_WARM: "1",
+    CLAUDISH_DISABLE_BUNDLED_LIST: "1",
     CLAUDISH_NO_PREDEFINED_ENDPOINTS: "1",
     CLAUDISH_PANE_ROOT: paneRootOf(layout),
   };
@@ -219,7 +247,11 @@ export class McpServer {
     this.write({ jsonrpc: "2.0", method, params });
   }
 
-  request(method: string, params: unknown, timeoutMs = 20_000): Promise<Record<string, unknown>> {
+  request(
+    method: string,
+    params: unknown,
+    timeoutMs = MCP_REQUEST_MS
+  ): Promise<Record<string, unknown>> {
     if (this.exited)
       return Promise.reject(
         new Error(`MCP server already exited; stderr:\n${this.stderrText.slice(-3000)}`)
