@@ -109,8 +109,11 @@ coordinateur la porte entre-temps dans son entrée `ASK-USER` du `global`.
 
 ## Limites connues
 
-- **Un cron de session est session-only** : il meurt avec la session. `/reprise` le recrée ;
-  une lane qui démarre sans cron le dit dans son rapport.
+- **Un cron de session vit tant que le processus de sa session vit** : un crash qui fige la
+  session sans tuer son processus laisse le cron tirer (constaté par le user, 20/12). La session
+  qui reprend est le siège quand même et ne l'attend pas ; l'ancienne cède à son prochain réveil
+  (`[REPRISE]`, `docs/reference/lane-surveillance.md` § stop-for-handover). `/reprise` recrée le
+  cron ; une lane qui démarre sans cron le dit dans son rapport.
 - **Une tâche planifiée extérieure** (tâche Windows, cron du hub) ne se ferme pas depuis
   `/handover` : c'est un geste à privilèges, avec dry-run préalable.
 - **Le fichier de passation ne remplace pas le dashboard** : il porte l'état de la lane, pas le

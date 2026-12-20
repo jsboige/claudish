@@ -16,8 +16,8 @@ description: Cycle de coordination claudish sur myia-po-2025 (siège du hub, coo
   le hub. **Tir léger** à chaque réveil : phases 0, 1,
   2, L, 7. **Cycle complet** (phases 3 à 6 en plus) si le dernier cycle complet date de plus de 6 h, ou sur
   demande du user.
-- **Un seul cron sur le siège.** Avant de réarmer depuis une autre session, faire confirmer le retrait de
-  l'ancien par la session qui le porte (arme d'abord, l'autre cède ensuite). Un changement de cadence :
+- **Un seul cron sur le siège.** La session à qui le user parle est le siège (user 20/12) : elle arme
+  sans attendre l'ancienne, même figée avec verrou ou cron. Un changement de cadence :
   `CronCreate` **et** patch de ce fichier dans le même geste.
 - **Le modèle est le choix du user** (Opus depuis le 05/12). Le cron hérite du modèle de la session qui
   l'arme : vérifier le modèle avant tout réarmement.

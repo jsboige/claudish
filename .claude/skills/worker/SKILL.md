@@ -15,7 +15,8 @@ skill **`worker-issues`**.
 ## Cycle de travail — ordre OBLIGATOIRE
 
 1. **Dashboard** : `roosync_dashboard(action: "read", type: "workspace", section: "all")`
-   — messages récents, dispatches, ASK.
+   — messages récents, dispatches, ASK. `[REPRISE]` d'une autre session après ton dernier post :
+   tu n'es plus le siège, arrêt-pour-passation.
 2. **Inbox** : `roosync_messages(action: "inbox")` — HIGH d'abord, marquer READ après
    lecture intégrale.
 3. **Exécution** : ton périmètre. Règle HARD : lire le body complet + commentaires +
