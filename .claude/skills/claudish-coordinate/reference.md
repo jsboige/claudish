@@ -16,6 +16,9 @@ description: Cycle de coordination du workspace claudish sur myia-ai-01 (rôle c
 
 # Cycle de coordination claudish — myia-ai-01
 
+> **Siège po-2025 (depuis le 05/12 ; sorti de SKILL.md le 20/12, budget #445)** : cron `7 */5 * * *`, heure
+> locale ; cadence 2 h (05/12) → 3 h (13/12) → 5 h (15/12), sur la parole du user : « On passe tous les claudish à 5h ».
+
 **Cadence :** **12h** via `CronCreate` (`37 */12 * * *`, heure locale : 00:37 et 12:37), **sous Opus**.
 
 ⚠️ **Cette valeur suit le budget Anthropic et a changé neuf fois** : 12h → 24h le 01/09
@@ -615,6 +618,19 @@ Règles de la file :
 - Au bilan (Phase 6), compter par worker les **grains dispatchés et les grains livrés** depuis le cycle
   précédent : c'est la mesure de l'intervention elle-même.
 
+**Convergence upstream : un souci permanent (mandat user 19/12, Epic #641).** Verbatim : « il faut tâcher
+de garder la sync possible, quitte à devoir refactoriser un peu notre travail. Ca peut se faire dans la durée
+avec tes siblings, mais ça doit être un souci permanent de ne pas laisser la dérive compliquer la sync ».
+
+- **Chaque cycle complet** : `git fetch upstream`, puis `python -P -B scripts/sync-cost.py --fork origin/main
+  --upstream upstream/main`, lancé **depuis la racine du dépôt** (sortie dans `.tmp/`, code de sortie lu
+  à part, jamais à travers `head`/`tail`). Les trois chiffres qui comptent : commits du fork en avance,
+  commits d'upstream en avance, conflits (avec leur répartition contenu / add-add / modify-delete /
+  emplacement). Une ligne de tendance sur #641 quand un chiffre bouge ; aucune ligne quand rien ne bouge.
+- **Un grain upstream dans chaque file** (Phase 4c ci-dessus) tant que #641 est ouverte.
+- **Règle des fichiers chauds (#641 D4)** : un correctif qui arrive sur `main` dans un fichier chaud reçoit sa
+  ligne de report sur l'Epic dans le même cycle — `docs/reference/review-protocol.md` § Merging.
+
 **Mandat à échéance courte : réveiller, ne pas seulement poster (#1089, 16/11).** Le 15/11, le user a
 demandé de consommer le surplus MiniMax hebdo avant le reset (~00:00Z). Le mandat est parti à 23:13Z par
 dashboard seulement. Les lanes tournent sur des crons de 4 à 6 h : huit d'entre elles ne l'ont vu qu'après le
@@ -644,6 +660,10 @@ Le user a connecté et ouvert lui-même, dans le **Playwright Edge** d'ai-01, un
 Pour chaque décision pendante, donner assez de contexte pour trancher **sans ouvrir GitHub** : ce que ça change concrètement, risque si approuvé, risque si rejeté, recommandation. Représenter les arbitrages différés au cycle suivant tant qu'ils ne sont pas tranchés.
 
 **Registre des questions ouvertes (gouvernance user 15/09)** : toute question ou askuser non bloquant vit dans `C:\Users\MYIA\.claude\projects\d--claudish\memory\open-questions-ledger.md` (+ scratchpad à présenter si matériel). Une entrée n'en sort **que sur réponse user** — jamais auto-expirée. Le registre est représenté à chaque fin de cycle (Phase 6), de façon non bloquante : on n'attend jamais une réponse pour exécuter. Les outils plan-mode/`AskUserQuestion` sont deny dans `settings.json` (ordre user 15/09) — ne pas les contourner ; les notebooks passent par le MCP papermill maison, activé au besoin.
+
+> **Depuis le mandat user du 05/12, le registre ci-dessus est retiré** : les questions vivent uniquement sur
+> le dashboard `global` (SKILL.md § Phase 5). Le texte flotte de `~/.claude/CLAUDE.md` § User Arbitration se
+> met à jour côté roo-extensions, jamais depuis ce dépôt (sorti de SKILL.md le 20/12).
 
 ### Phase 5b — Contrôle des gestes (mandat user 07/09)
 
