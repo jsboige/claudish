@@ -434,7 +434,7 @@ python scripts/lane-cron-roster.py <project-dir> [<transcript>.jsonl ...]
 
 ```console
 python scripts/seat-takeover.py                                # lane of the current directory
-python scripts/seat-takeover.py --workspace D:/dev/CoursIA-3 [--hours 48] [--no-text] [--json]
+python scripts/seat-takeover.py --workspace <clone> [--hours 48] [--no-text] [--json]
 python scripts/seat-takeover.py --project-dir <home>/.claude/projects/<dir> [--me <session>]
 ```
 
@@ -442,7 +442,7 @@ python scripts/seat-takeover.py --project-dir <home>/.claude/projects/<dir> [--m
 
 **The cron judgement is the roster's** (`lane-cron-roster.py`, loaded as a module): `armed`, `armed (session silent since …)`. A non-seat session with an armed, non-silent cron is `CEDE` — at its next wake it saves its work, runs `CronDelete` in its own session and posts `[HANDOVER]`; nobody deletes it for it and nobody waits for it. A silent carrier is `OTHER`. The reader never says a session is dead.
 
-**What the previous sessions were doing**, newest first: cwd and git branch of their last line, last dashboard append (type, tags, message id — never the body), the names of their last tools, the last user message and the last assistant texts (`--tail`, default 3), one line each, with obvious secret shapes masked. Text is printed because a lane reads its OWN sessions; `--no-text` drops every user and assistant text. Folder names are matched case-insensitively (the drive letter's case varies).
+**What the previous sessions were doing**, newest first: cwd and git branch of their last line, last dashboard append (type, tags, message id — never the body), the names of their last tools, the last user message and the last assistant texts (`--tail`, default 3), one line each, with obvious secret shapes masked. Text is printed because a lane reads its OWN sessions; `--no-text` drops every user and assistant text. That text output never goes to GitHub (#1668) nor onto a shared dashboard: `--no-text` is the form to quote. Folder names are matched case-insensitively (the drive letter's case varies).
 
 **Exit codes**: `0` seat designated, no other firing carrier · `1` another session must cede · `3` no user interaction in the window (the most recently written session is printed `LAST`, for information — no seat by rule) · `2` input error or crash. Pins and mutants: `scripts/tests/test_seat_takeover.py`. Measured 20/12 on po-2025:CoursIA: seat `824025f0` (last user message 10:30:46Z, its cron firing), the previous session `e8b4b6d5` with no armed cron left — the takeover had already happened.
 

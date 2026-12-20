@@ -59,8 +59,8 @@ designated (the fallback names the most recently written session, flagged);
 2 = the input could not be read, or the reader crashed.
 
     python scripts/seat-takeover.py                          # lane of the current directory
-    python scripts/seat-takeover.py --workspace D:/dev/CoursIA-3
-    python scripts/seat-takeover.py --project-dir ~/.claude/projects/d--dev-claudish --json
+    python scripts/seat-takeover.py --workspace <clone>
+    python scripts/seat-takeover.py --project-dir ~/.claude/projects/<dir> --json
 """
 
 import argparse
@@ -119,10 +119,10 @@ def project_dirs_for(workspace, projects_root):
     """Every projects folder Claude Code keeps for a workspace path.
 
     Claude Code names it after the absolute path with every character that
-    is not a letter or a digit replaced by `-` (`d:\\dev\\claudish` ->
-    `d--dev-claudish`). The drive letter's case varies between launches
-    (`D:/dev/CoursIA` resolves to the folder listed as `d--dev-CoursIA`
-    on po-2025, 20/12), so names are compared case-insensitively. On a
+    is not a letter or a digit replaced by `-` (`x:\\src\\demo` ->
+    `x--src-demo`). The drive letter's case varies between launches
+    (`X:/src/Demo` resolves to the folder listed as `x--src-Demo`;
+    measured on po-2025, 20/12), so names are compared case-insensitively. On a
     case-insensitive filesystem that is one folder; on a case-sensitive
     one both spellings can exist, and the lane is their union.
     """

@@ -15,8 +15,10 @@ skill **`worker-issues`**.
 ## Cycle de travail — ordre OBLIGATOIRE
 
 1. **Dashboard** : `roosync_dashboard(action: "read", type: "workspace", section: "all")`
-   — messages, dispatches, ASK. `[REPRISE]` d'une autre session de TA machine plus récent que
-   le tien (sinon ton 1er post) : tu n'es plus le siège, arrêt-pour-passation.
+   — messages, dispatches, ASK. Siège = la session à qui le user parle (user 20/12). À chaque
+   prise de siège (redémarrage, ou le user te parle) : `CronList` montre ton cron armé, PUIS
+   poste `[REPRISE] session=<8 premiers de CLAUDE_CODE_SESSION_ID>`. Sinon, `[REPRISE]` d'une
+   autre session de TA machine plus récent que le tien (sinon ton 1er post) : arrêt-pour-passation.
 2. **Inbox** : `roosync_messages(action: "inbox")` — HIGH d'abord, READ après lecture
    intégrale.
 3. **Exécution** : ton périmètre. Règle HARD : lire le body complet + commentaires +
@@ -59,11 +61,7 @@ phrase de reprise, plus de tâche nouvelle. Réveillée ensuite par un message :
 - **Lecture trafic** (instrument live, `-Container` sidecar, verdicts leak, grepper
   `cc_is_subagent`) : `CLAUDE.md` §« Traffic Analysis & Anthropic Policy » (doublon
   vérifié, chargé dans ce workspace).
-- **`docker logs --since` sur po-203** : tronque la fin, `--tail` instable → **filtrage
-  timestamp** (`docker logs -t | awk`) + croiser `/captures` ; 1 seule invocation
-  `--since` par fenêtre.
-- **Comptage watchdog** : « N bannières » = PAR JOUR — compter l'après-dernier
-  horodatage de marche (tout le fichier = fausse alerte).
+- **`docker logs --since`** et **comptage watchdog** (par jour) : `reference.md` §« Pièges ».
 - **Panne machine** (gel, docker mort) : Event Log System AVANT le proxy (Id 26 commit
   charge, Kernel-Processor-Power). Leviers : pagefile, cap WSL2.
 - **Déploiement** : règles d'appel (`Invoke-ClaudishDrainedRestart -Recreate -EnvFile`

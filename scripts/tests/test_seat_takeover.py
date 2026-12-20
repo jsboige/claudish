@@ -409,9 +409,9 @@ def test_project_dirs_follow_the_workspace_case_insensitively(tmp_path):
     if os.name == "nt":
         # The documented example, on the drive-letter case Claude Code
         # happened to record.
-        (projects / "D--dev-claudish").mkdir()
-        found = _module().project_dirs_for(r"d:\dev\claudish", str(projects))
-        assert [os.path.basename(p) for p in found] == ["D--dev-claudish"], \
+        (projects / "X--src-demo").mkdir()
+        found = _module().project_dirs_for(r"x:\src\demo", str(projects))
+        assert [os.path.basename(p) for p in found] == ["X--src-demo"], \
             found
 
     done = _run(["--workspace", absolute, "--projects-root", projects])
