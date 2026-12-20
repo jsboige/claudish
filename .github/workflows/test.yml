@@ -84,7 +84,8 @@ jobs:
   # The org is on the free plan: 20 Linux jobs at once across every repo, so rest runs three
   # slices per job rather than more jobs, which would queue.
   #
-  # Every bun is the PINNED 1.3.10, not `latest`. Measured on run 31174096977: a newer bun's
+  # Every bun is the PINNED one, read from `.bun-version` (1.4.0 on this branch, #641 R3e),
+  # not `latest`. Measured on run 31174096977: a newer bun's
   # `bun install` REWRITES packages/cli/package.json (expanding the `files` array), which
   # biome then fails as a format error. `latest` also lets a bun release break CI overnight.
   #
