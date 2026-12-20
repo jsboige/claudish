@@ -143,7 +143,9 @@ describe("test.yml", () => {
         "utf8"
       )
     ) as Record<string, number>;
-    const files = forPlatform(discover(), data, "linux");
+    // `discover()` yields platform separators; the timing table's keys use `/`. On
+    // win32 a `\` path matched no entry and every file weighed UNMEASURED_SECONDS.
+    const files = forPlatform(discover(), data, "linux").map((f) => f.replace(/\\/g, "/"));
     const restCount = parseSlices(restJobs(yml)[0]?.slices ?? "")[0]?.n ?? 0;
     const counts = { rest: restCount, idle: slicesOf("idle").length };
     const heavy: string[] = [];

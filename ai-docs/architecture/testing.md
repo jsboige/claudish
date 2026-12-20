@@ -157,15 +157,18 @@ not hold it yet: pass that junit first, then a local junit of each such file, si
 report wins. Until its entry exists the file weighs 1 s and its slice runs long. The next
 github-tier junit replaces the local figure.
 
-**The `rest` job is 8 jobs of up to 3 slices each, 22 slices in all** (`test.yml`, and
+**The `rest` job is 9 jobs of 3 slices each, 27 slices in all** (`test.yml`, and
 `weekly-tests.yml` with the same matrix). Each job runs its 3 slices as concurrent `bun test`
 processes. A test file runs in one process, on one core, and the public repository's
 `ubuntu-latest` runner has 4 vCPUs, so 3 slices take about as long as 1. More jobs were the
 other way, and a worse one: the org's free plan runs 20 Linux jobs at once across every repo,
 and a pull request started 16 with 6 rest jobs (18 with 8), so jobs past 20 queue and the run
-gets longer. Job k runs slices k, k+8 and k+16; jobs 7 and 8 run two. 18 slices became 22 on
+gets longer. Job k runs slices k, k+9 and k+18. 18 slices became 22 on
 2026-12-06: 155 new files not yet in the timing table, each weighed at 1 s, put every
-github-tier slice at 26.5 s; 22 slices weigh 21.7 s. The planner gives slices 1-3 the heaviest files first (the pinned
+github-tier slice at 26.5 s; 22 slices weigh 21.7 s. 22 became 27 on 2026-12-20 (#641 R4 b):
+the refreshed v15 tree weighs 547.7 s of github-tier rest files (236 fork files, 202 of them
+not yet in the timing table), 22 slices weigh 24.9 s, 25 weigh 22.0 s and 27 weigh 20.6 s —
+the heaviest single file. The planner gives slices 1-3 the heaviest files first (the pinned
 `composed-handler-accounts-2a-*` tests, 17.7-20.6 s), so no job holds two of them.
 
 On the timing table of 2026-11-19 the essential `rest` files weigh 151 s and the github-tier ones
