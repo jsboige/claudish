@@ -52,6 +52,15 @@ THE TRAPS EACH PIN HOLDS (the wrong-but-plausible row it produces):
      the second, 30 s / 6 s / 6 000 ms, an empty dump, a marker line with no
      stamp (no traceback).
   T17 split_line(): either input form, and what is not one.
+  T18 equal bounds are refused BEFORE the walk of the buckets: a guard whose
+     loss is a script that does not end is pinned through ANOTHER process,
+     bounded in time — the pin itself can never hang the suite.
+  T19 the reader's TSV: the text is everything after the second tab, a tab in
+     it included.
+  T20 the `$` of the reader's stamp rule: a stamp column that carries text
+     after the stamp is no stamp (`unparsed`, never read at a cut instant).
+  T21 an instant is an instant: a stamp to the millisecond AT an episode bound
+     to the nanosecond, and the other way round.
 """
 from __future__ import annotations
 
@@ -62,6 +71,7 @@ import json
 import os
 import pathlib
 import re
+import subprocess
 import sys
 import tempfile
 from datetime import datetime
@@ -93,6 +103,18 @@ def run(argv):
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         rc = mod.main(argv)
     return rc, out.getvalue(), err.getvalue()
+
+
+def run_bounded(argv, seconds):
+    """The script as ANOTHER process, ended by force when it outlives `seconds`:
+    (rc | None, stdout, stderr, ended_by_force). For a pin on a guard whose loss
+    is a script that does not end: the pin goes red, the suite goes on."""
+    try:
+        done = subprocess.run([sys.executable, str(SCRIPT), *argv],
+                              capture_output=True, text=True, timeout=seconds)
+    except subprocess.TimeoutExpired:
+        return None, "", "", True
+    return done.returncode, done.stdout, done.stderr, False
 
 
 def write(path, text, encoding="utf-8", newline="\n"):
@@ -667,10 +689,22 @@ def main():
             ("a bound with a trailing letter", [dump, "--until", "2026-11-26T10Z"], "--until: not a UTC bound"),
             ("a bound with trailing text", [dump, "--since", "2026-11-26T10:00:00junk"], "--since: not a UTC bound"),
             ("a window whose bounds are reversed", [dump, "--since", UNTIL, "--until", SINCE], "before --until"),
+            ("a window whose bounds are equal", [dump, "--since", "2026-11-26T10:00:30", "--until", "2026-11-26T10:00:30"], "before --until"),
             ("a window too wide for the bucket", [dump, "--since", "2020-01-01", "--until", SINCE], "too wide"),
         ):
             rc_i, _, err_i = run(argv)
             check(f"T8/T16 {label} exits 2 and names it", rc_i == 2 and needle in err_i, f"rc={rc_i} {err_i}")
+
+        # T18 -- equal bounds at the opening of a bucket. The walk of the buckets
+        # starts at --since and ends at the bucket that holds the window's last
+        # instant; with equal bounds that bucket is BEHIND the start, and only
+        # the guard keeps the walk from looking for it for ever. Pinned through
+        # ANOTHER process, bounded in time.
+        for label, bound in (("an hour", "2026-11-26T10"), ("a day", "2026-11-26")):
+            rc_eq, out_eq, err_eq, forced = run_bounded([dump, "--since", bound, "--until", bound], 60)
+            check(f"T18 bounds equal ({label}): exit 2 inside 60 s, the reason named, nothing on stdout",
+                  rc_eq == 2 and "--since must be before --until" in err_eq and out_eq == "",
+                  f"rc={rc_eq} ended_by_force={forced} err={err_eq!r}")
 
     # T17 -- split_line(): the one place a line becomes a stamp and a text
     line = docker_form()[2]
@@ -691,6 +725,37 @@ def main():
     swapped = mod.split_line("stdout\t" + raw + "\t" + text)
     check("T17 a date without a time, a tab line whose first column is not a stamp: no stamp",
           date_only_line[0] is None and swapped[0] is None, f"{date_only_line} {swapped}")
+
+    # T19, T20 -- the reader's TSV form: the text after the second tab, the `$` of its stamp rule
+    tabbed_text = ttft(SONNET, 51, 1000) + "\tin the text"
+    tabbed = f"2026-11-26T10:05:00.000Z\tstderr\t{tabbed_text}"
+    in_tsv = mod.read([tabbed], MODELS, "", "", [])
+    check("T19 the reader's TSV: the text is everything after the second tab, a tab in it included",
+          mod.split_line(tabbed) == ("2026-11-26T10:05:00", "2026-11-26T10:05:00.000Z", tabbed_text)
+          and in_tsv.values[SONNET] == [1000] and in_tsv.counts["unparsed"] == 0,
+          f"{mod.split_line(tabbed)} {in_tsv.values[SONNET]} {in_tsv.counts}")
+    offset = "2026-11-26T10:00:00.100Z+01:00\tstderr\t" + ttft(SONNET, 52, 1000)
+    not_a_stamp = mod.read([offset], MODELS, "", "", [])
+    check("T20 the `$` of the reader's stamp rule: a stamp column with text after the stamp is no stamp (`unparsed`)",
+          mod.split_line(offset)[0] is None and not_a_stamp.values[SONNET] == []
+          and not_a_stamp.counts["looks"] == 1 and not_a_stamp.counts["unparsed"] == 1,
+          f"{mod.split_line(offset)[0]} {not_a_stamp.values[SONNET]} {not_a_stamp.counts}")
+
+    # T21 -- an instant is an instant: the fraction is read to the nanosecond, whatever its width
+    padded = mod.read(["2026-11-26T13:05:00.000Z " + ttft(SONNET, 61, 1000),
+                       "2026-11-26T13:10:00.000Z " + ttft(SONNET, 62, 2000),
+                       "2026-11-26T13:30:00.000Z " + ttft(SONNET, 63, 4000)],
+                      MODELS, "", "", [("2026-11-26T13:05:00.000000000Z", "2026-11-26T13:30:00.000000000Z")])
+    check("T21 a stamp to the millisecond AT an episode bound to the nanosecond: inside from the start, outside from the end",
+          padded.values[SONNET] == [4000] and padded.counts["dropped"] == 2,
+          f"{padded.values[SONNET]} dropped={padded.counts['dropped']}")
+    padded_b = mod.read(["2026-11-26T13:05:00.000000000Z " + ttft(SONNET, 64, 1000),
+                         "2026-11-26T13:10:00.000Z " + ttft(SONNET, 65, 2000),
+                         "2026-11-26T13:30:00.000000000Z " + ttft(SONNET, 66, 4000)],
+                        MODELS, "", "", [("2026-11-26T13:05:00.000Z", "2026-11-26T13:30:00.000Z")])
+    check("T21 the other way round: a stamp to the nanosecond AT an episode bound to the millisecond",
+          padded_b.values[SONNET] == [4000] and padded_b.counts["dropped"] == 2,
+          f"{padded_b.values[SONNET]} dropped={padded_b.counts['dropped']}")
 
 
 if __name__ == "__main__":
