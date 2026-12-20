@@ -248,6 +248,7 @@ def test_takeover_seat_is_the_last_human_message(tmp_path):
     assert "SEAT  %s" % NEW8 in out, out
     assert "CEDE  %s" % OLD8 in out, out
     assert "first post line: [REPRISE] session=%s" % NEW8 in out, out
+    assert "post it only once CronList shows this session's own cron armed" in out, out
     assert "CronDelete cronA01" in out, out
     assert "nobody waits for it" in out, out
 

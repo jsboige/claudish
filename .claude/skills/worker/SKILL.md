@@ -15,8 +15,8 @@ skill **`worker-issues`**.
 ## Cycle de travail — ordre OBLIGATOIRE
 
 1. **Dashboard** : `roosync_dashboard(action: "read", type: "workspace", section: "all")`
-   — messages, dispatches, ASK. `[REPRISE]` d'une autre session de TA machine après ton dernier
-   post : tu n'es plus le siège, arrêt-pour-passation.
+   — messages, dispatches, ASK. `[REPRISE]` d'une autre session de TA machine plus récent que
+   le tien (sinon ton 1er post) : tu n'es plus le siège, arrêt-pour-passation.
 2. **Inbox** : `roosync_messages(action: "inbox")` — HIGH d'abord, READ après lecture
    intégrale.
 3. **Exécution** : ton périmètre. Règle HARD : lire le body complet + commentaires +
@@ -38,7 +38,7 @@ skill **`worker-issues`**.
    - **Instantané `claude-settings`** (#1136) : rangée > 24 h → republier ; `reference.md`.
 4. **Commit + PR AVANT le rapport** — ne jamais annoncer un travail non commité.
    `git pull origin main` d'abord ; conventional commits. Body PR/commentaire :
-   `--body-file <f>` — `--body @f` publie le chemin (6 corps vides au 13/10) ;
+   `--body-file <f>` — `--body @f` publie le chemin ;
    relire le body publié avant de le citer.
 5. **Rapport [DONE] sur le dashboard workspace** — faits, métriques, décisions. Une
    question au user : l'entrée `ASK-USER` de la lane sur le `global`, jamais un registre local.

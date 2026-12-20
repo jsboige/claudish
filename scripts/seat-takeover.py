@@ -387,6 +387,8 @@ def render_text(result, label, as_of, hours, me, no_text):
             out.append("       cron %s" % _cron_text(cron))
         if row["role"] == "seat" and result["rule"] == "last-human-interaction":
             out.append("       first post line: [REPRISE] session=%s" % row["short"])
+            out.append("       post it only once CronList shows this session's own "
+                       "cron armed: an old session cedes on reading it")
         if row["role"] == "cede":
             ids = " ".join(c["id"] for c in row["crons"] if not c["silent_since"])
             out.append("       not the seat: at its next wake it saves its work, "
