@@ -29,8 +29,10 @@ import {
   sanitizeVisionAuthHeaders,
   setVisionAuthPolicy,
 } from "./handlers/composed-handler.js";
+import { _resetCatalogClient, _setCatalogEntriesForTest } from "./providers/catalog-client.js";
 import { describeImages } from "./services/vision-proxy.js";
 import type { OpenAIImageBlock } from "./services/vision-proxy.js";
+import { installStubFetch } from "./test-support/stub-fetch.js";
 
 // ---- fixtures ------------------------------------------------------------------
 // Fixture credentials, deliberately NOT real-shaped beyond what the swap rule
@@ -41,7 +43,7 @@ const STORED_API_KEY = "sk-ant-api03-fixture-stored";
 const STORED_OAT_KEY = "sk-ant-oat01-fixture-stored";
 const GENUINE_CLIENT_KEY = "sk-ant-api03-fixture-genuine-client";
 
-const realFetch = globalThis.fetch;
+let restoreFetch: () => void;
 let outboundHeaderNames: string[] = [];
 let outboundHeaders: Record<string, string> = {};
 
@@ -72,19 +74,24 @@ function anthropicJSON(): Response {
 beforeEach(() => {
   outboundHeaderNames = [];
   outboundHeaders = {};
-  globalThis.fetch = (async (input: any, init: any) => {
-    const url = typeof input === "string" ? input : String(input?.url ?? "");
-    if (url.startsWith("https://api.anthropic.com/")) {
-      outboundHeaders = { ...(init?.headers ?? {}) } as Record<string, string>;
-      outboundHeaderNames = Object.keys(outboundHeaders).map((n) => n.toLowerCase());
-      return anthropicJSON();
+  _setCatalogEntriesForTest([{ modelId: "claude-sonnet-5-5", aliases: [], supportsVision: true }]);
+  restoreFetch = installStubFetch((request) => {
+    if (request.url !== "https://api.anthropic.com/v1/messages") {
+      throw new Error(`Unexpected fetch: ${request.url}`);
     }
-    return realFetch(input, init);
-  }) as typeof fetch;
+    // The project's `Headers` type declares neither `entries()` nor `[Symbol.iterator]`.
+    outboundHeaders = {};
+    request.headers.forEach((value, name) => {
+      outboundHeaders[name] = value;
+    });
+    outboundHeaderNames = Object.keys(outboundHeaders);
+    return anthropicJSON();
+  });
 });
 
 afterEach(() => {
-  globalThis.fetch = realFetch;
+  restoreFetch();
+  _resetCatalogClient();
   // Leave the policy unset for other suites: unset means "no match possible",
   // never "forward everything".
   setVisionAuthPolicy({});
@@ -109,7 +116,7 @@ describe("#289 — the vision fallback never forwards the proxy's own key", () =
     setVisionAuthPolicy({ proxyKeys: [PROXY_PRIMARY, PROXY_PREVIOUS] });
     const auth = extractAuthHeaders(fakeContext({ "x-api-key": PROXY_PREVIOUS }));
     expect(auth["x-api-key"]).toBeUndefined();
-    await describeImages(ONE_IMAGE, auth);
+    expect(await describeImages(ONE_IMAGE, auth)).toEqual(["a tiny image"]);
     expect(outboundHeaderNames).not.toContain("x-api-key");
   });
 
@@ -121,7 +128,7 @@ describe("#289 — the vision fallback never forwards the proxy's own key", () =
     const auth = extractAuthHeaders(fakeContext({ "x-api-key": PROXY_PRIMARY }));
     expect(auth["x-api-key"]).toBe(STORED_API_KEY);
 
-    await describeImages(ONE_IMAGE, auth);
+    expect(await describeImages(ONE_IMAGE, auth)).toEqual(["a tiny image"]);
     expect(outboundHeaders["x-api-key"]).toBe(STORED_API_KEY);
     expect(outboundHeaderNames).not.toContain("authorization");
   });
@@ -135,7 +142,7 @@ describe("#289 — the vision fallback never forwards the proxy's own key", () =
     expect(auth["x-api-key"]).toBeUndefined();
     expect(auth.authorization).toBe(`Bearer ${STORED_OAT_KEY}`);
 
-    await describeImages(ONE_IMAGE, auth);
+    expect(await describeImages(ONE_IMAGE, auth)).toEqual(["a tiny image"]);
     expect(outboundHeaders.authorization).toBe(`Bearer ${STORED_OAT_KEY}`);
     expect(outboundHeaderNames).not.toContain("x-api-key");
   });
@@ -148,7 +155,7 @@ describe("#289 — the vision fallback never forwards the proxy's own key", () =
     const auth = extractAuthHeaders(fakeContext({ "x-api-key": GENUINE_CLIENT_KEY }));
     expect(auth["x-api-key"]).toBe(GENUINE_CLIENT_KEY);
 
-    await describeImages(ONE_IMAGE, auth);
+    expect(await describeImages(ONE_IMAGE, auth)).toEqual(["a tiny image"]);
     expect(outboundHeaders["x-api-key"]).toBe(GENUINE_CLIENT_KEY);
   });
 
@@ -156,7 +163,7 @@ describe("#289 — the vision fallback never forwards the proxy's own key", () =
     setVisionAuthPolicy({ proxyKeys: [PROXY_PRIMARY] });
     const auth = extractAuthHeaders(fakeContext({}));
     expect(auth["x-api-key"]).toBeUndefined();
-    await describeImages(ONE_IMAGE, auth);
+    expect(await describeImages(ONE_IMAGE, auth)).toEqual(["a tiny image"]);
     expect(outboundHeaderNames).not.toContain("x-api-key");
   });
 
@@ -305,7 +312,7 @@ describe("#315 — a non-Anthropic client x-api-key is dropped on the vision pat
     // substitution is reserved for a MATCHING proxy key (#289).
     expect(auth.authorization).toBeUndefined();
 
-    await describeImages(ONE_IMAGE, auth);
+    expect(await describeImages(ONE_IMAGE, auth)).toEqual(["a tiny image"]);
     expect(outboundHeaderNames).not.toContain("x-api-key");
     expect(outboundHeaderNames).not.toContain("authorization");
   });
@@ -317,19 +324,28 @@ describe("#315 — a non-Anthropic client x-api-key is dropped on the vision pat
 
     // The beforeEach stub answers 200; re-point it at the 401 Anthropic sends
     // a credential-less call — the pre-#315 missing-credential behavior.
-    const stub = globalThis.fetch;
-    globalThis.fetch = (async (_input: any, _init: any) =>
-      new Response(JSON.stringify({ type: "error", error: { type: "authentication_error" } }), {
-        status: 401,
-        headers: { "content-type": "application/json" },
-      })) as typeof fetch;
+    let calls = 0;
+    const restore401 = installStubFetch((request) => {
+      expect(request.url).toBe("https://api.anthropic.com/v1/messages");
+      expect(request.headers.has("x-api-key")).toBe(false);
+      expect(request.headers.has("authorization")).toBe(false);
+      calls++;
+      return new Response(
+        JSON.stringify({ type: "error", error: { type: "authentication_error" } }),
+        {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        }
+      );
+    });
     try {
       const descriptions = await describeImages(ONE_IMAGE, auth);
       // null = the documented fallback trigger: the caller strips the images
       // and the turn continues (never-hang holds).
       expect(descriptions).toBeNull();
+      expect(calls).toBe(1);
     } finally {
-      globalThis.fetch = stub;
+      restore401();
     }
   });
 
@@ -346,7 +362,7 @@ describe("#315 — a non-Anthropic client x-api-key is dropped on the vision pat
     const auth = extractAuthHeaders(fakeContext({ "x-api-key": CLIENT_OAT_KEY }));
     expect(auth["x-api-key"]).toBe(CLIENT_OAT_KEY);
 
-    await describeImages(ONE_IMAGE, auth);
+    expect(await describeImages(ONE_IMAGE, auth)).toEqual(["a tiny image"]);
     expect(outboundHeaders["x-api-key"]).toBe(CLIENT_OAT_KEY);
   });
 

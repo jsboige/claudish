@@ -10,7 +10,9 @@
  *
  * What counts as production: every .ts under packages/cli/src EXCEPT test
  * files (`*.test.ts`), the test-support harness (which legitimately calls
- * `controller.error` — see stub-fetch.ts) and checked-in fixtures. Comments
+ * `controller.error` — see stub-fetch.ts), checked-in fixtures and — since
+ * the v15.4.0 refresh (#641 R4 b) — upstream's `test-helpers/` directories
+ * (see TEST_HELPERS_REACHERS: skipped as harness, and guarded). Comments
  * and string literals are stripped by a small state machine BEFORE detection,
  * so a mention in prose or a log message is not a hit — only a call site in
  * code is.
@@ -24,9 +26,60 @@
 
 import { describe, expect, test } from "bun:test";
 import { readFileSync, readdirSync, statSync } from "node:fs";
-import { join, relative, sep } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 
 const SRC_ROOT = join(import.meta.dir);
+
+/**
+ * Upstream v15 scatters its test harness over `test-helpers/` directories
+ * under src — 10 of them on v15.4.0, 66 files: fakes, child-process fixtures,
+ * canned upstreams. Upstream's own biome.json files them with `*.test.ts`.
+ * They are harness like `test-support/`: a stub upstream may `controller.error(`
+ * its own response body (providers/test-helpers/routing-setup-child.ts — the
+ * stub-fetch case), so the corpus walk skips them as it skips test-support.
+ *
+ * The guard test keeps that exclusion honest. A scanned file that names a
+ * `test-helpers/` module is harness only if it is listed here with its
+ * reason, and no other scanned file may import a listed one: a production
+ * module reached through the exclusion reddens this pin instead of hiding
+ * in it. Measured on v15.4.0 (#641 R4 b): 831 scanned files, two reachers.
+ */
+const TEST_HELPERS_REACHERS: Record<string, string> = {
+  "hooks/blind/support.ts":
+    "the blind tests' support module (imports pane/test-helpers/hermetic-env.ts and test-helpers/stub-upstream.ts); imported by the hooks/blind/*.blind.test.ts files only",
+  "mcp-e2e/runner.ts":
+    "the MCP end-to-end runner (`bun run test:mcp`, root package.json) spawns pane/test-helpers/fake-interactive-child.ts by path",
+};
+
+/** A quoted path that names a test-helpers module — an import specifier or a
+ * path handed to a child process. A backtick counts only when the literal
+ * starts like a path, so a path quoted in prose is not a reach. */
+const TEST_HELPERS_NAMED =
+  /["'][^"'\n]*test-helpers\/[^"'\n]*["']|`(?:\.{1,2}\/|\/|packages\/)[^`\n]*test-helpers\//;
+
+const RELATIVE_SPECIFIER = /\b(?:from|import|require)\s*\(?\s*["']([^"']+)["']/g;
+
+/** The file a relative specifier names, extension dropped; null when it names
+ * no file of the tree. */
+function resolveSpecifier(from: string, spec: string): string | null {
+  if (!spec.startsWith(".")) return null;
+  const base = join(dirname(from), spec);
+  const candidates = [
+    base,
+    `${base}.ts`,
+    `${base}.tsx`,
+    `${base}/index.ts`,
+    base.replace(/\.js$/, ".ts"),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (statSync(candidate).isFile()) return candidate.replace(/\.tsx?$/, "");
+    } catch {
+      // not a file of the tree — next candidate
+    }
+  }
+  return null;
+}
 
 /**
  * #641 landing, étape 7 (coordinator GO 12/11): the ONLY surviving
@@ -50,11 +103,11 @@ const SRC_ROOT = join(import.meta.dir);
  */
 const V14_SEAM_SITES = new Map<string, string>([
   [
-    "handlers/shared/stream-head-sniffer.ts:132",
+    "handlers/shared/stream-head-sniffer.ts:222",
     "responses sniffer: a replayed rejection ends as a labeled error terminal through the Responses chain",
   ],
   [
-    "handlers/shared/devin-stream-head-sniffer.ts:163",
+    "handlers/shared/devin-stream-head-sniffer.ts:190",
     "devin sniffer: a replayed rejection ends as a labeled error frame through the Devin chain",
   ],
 ]);
@@ -147,9 +200,17 @@ function findCallSites(content: string): number[] {
 }
 
 /** Production .ts files: everything under src except tests, the test-support
- * harness and checked-in fixtures. */
+ * harness, checked-in fixtures and the `test-helpers/` harness directories
+ * (TEST_HELPERS_REACHERS guards that last one). Same corpus in
+ * prod-message-start-seed.test.ts — keep the two lists equal. */
 function collectProdFiles(): string[] {
-  const skipDirs = new Set(["test-support", "test-fixtures", "node_modules", "dist"]);
+  const skipDirs = new Set([
+    "test-support",
+    "test-fixtures",
+    "test-helpers",
+    "node_modules",
+    "dist",
+  ]);
   const files: string[] = [];
   const walk = (dir: string) => {
     for (const entry of readdirSync(dir)) {
@@ -201,6 +262,47 @@ describe("#641 G4a-2a — no controller.error( in production sources", () => {
         ? "no controller.error( call sites in production sources"
         : `controller.error( found at:\n  ${offenders.join("\n  ")}`
     ).toBe("no controller.error( call sites in production sources");
+  });
+
+  test("the test-helpers exclusion hides no production module", () => {
+    const files = collectProdFiles();
+    const rel = (f: string) => relative(SRC_ROOT, f).split(sep).join("/");
+    const listed = new Map<string, string>(
+      Object.keys(TEST_HELPERS_REACHERS).map((path) => [
+        join(SRC_ROOT, path).replace(/\.tsx?$/, ""),
+        path,
+      ])
+    );
+    const seen = new Set<string>();
+    const unlisted: string[] = [];
+    const imported: string[] = [];
+    for (const f of files) {
+      const text = readFileSync(f, "utf-8");
+      if (TEST_HELPERS_NAMED.test(text)) {
+        if (rel(f) in TEST_HELPERS_REACHERS) seen.add(rel(f));
+        else unlisted.push(rel(f));
+      }
+      RELATIVE_SPECIFIER.lastIndex = 0;
+      for (let m = RELATIVE_SPECIFIER.exec(text); m; m = RELATIVE_SPECIFIER.exec(text)) {
+        const target = resolveSpecifier(f, m[1]);
+        if (!target || target === f.replace(/\.tsx?$/, "")) continue;
+        const name = listed.get(target);
+        if (name) imported.push(`${rel(f)} imports ${name}`);
+      }
+    }
+    expect(
+      unlisted.length === 0
+        ? "only listed harness files name a test-helpers module"
+        : `unlisted scanned files reach test-helpers/ — production code reached through the exclusion, or a harness runner to list with its reason:\n  ${unlisted.join("\n  ")}`
+    ).toBe("only listed harness files name a test-helpers module");
+    expect(
+      imported.length === 0
+        ? "no scanned file imports a listed harness file"
+        : `listed harness files are imported by scanned code:\n  ${imported.join("\n  ")}`
+    ).toBe("no scanned file imports a listed harness file");
+    // A listed file that names nothing is stale: the entry would quietly
+    // excuse the next production module dropped at that path.
+    expect([...seen].sort()).toEqual(Object.keys(TEST_HELPERS_REACHERS).sort());
   });
 
   test("every surviving site names a conversion pin that exists", () => {

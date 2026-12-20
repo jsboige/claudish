@@ -336,6 +336,8 @@ async function captureVision(entries: SlimModelEntry[] | null): Promise<VisionCa
       env: {
         ...process.env,
         HOME: home,
+        // Bun resolves homedir() from USERPROFILE on Windows, not HOME.
+        USERPROFILE: home,
         PNG: png,
         CATALOG_CACHE_PATH: cachePath,
         CATALOG_ENTRIES: JSON.stringify(entries),
@@ -432,6 +434,12 @@ describe("vision proxy model", () => {
   });
 });
 
+// The fork's omission notice (fork #222 / #1360, pinned in composed-handler.test.ts,
+// ported from main): it names the PROXY's decision and never a property of the
+// model, so this branch does not write upstream's `[image omitted: …]`. Upstream's
+// assertions are read through it since the v15.4.0 refresh (#641 R4 b).
+const OMITTED = "removed by the proxy: this model is not flagged as accepting image input";
+
 describe("ComposedHandler non-vision image omission", () => {
   test("(a) chat-completions: image-only tool_result retains an omission placeholder", async () => {
     const { body, visionCalls } = await captureRequest(
@@ -444,7 +452,7 @@ describe("ComposedHandler non-vision image omission", () => {
     expect(
       messageText(following),
       "The user message after the tool must name the omitted image"
-    ).toContain("[image omitted");
+    ).toContain(OMITTED);
   });
 
   test("(a2) chat-completions: with no catalog the image is omitted and no vision call is made", async () => {
@@ -458,7 +466,7 @@ describe("ComposedHandler non-vision image omission", () => {
     expectNoEmptyContent(body);
     const user = body.messages.find((message) => message.role === "user")!;
     expect(messageText(user)).toContain("Describe the red pixel.");
-    expect(messageText(user)).toContain("[image omitted");
+    expect(messageText(user)).toContain(OMITTED);
   });
 
   test("(b) chat-completions: top-level image and text retain both text and placeholder", async () => {
@@ -472,21 +480,26 @@ describe("ComposedHandler non-vision image omission", () => {
       "Describe the red pixel."
     );
     expect(messageText(user), "The mixed user message must name the omitted image").toContain(
-      "[image omitted"
+      OMITTED
     );
   });
 
-  test("(c) chat-completions: two top-level images retain two omission placeholders", async () => {
+  test("(c) chat-completions: two top-level images retain an omission notice", async () => {
     const { body, visionCalls } = await captureRequest("chat-completions", [
       { role: "user", content: [image(), image()] },
     ]);
     expect(visionCalls).toBe(2);
     expectNoEmptyContent(body);
     const user = body.messages.find((message) => message.role === "user")!;
+    // Upstream writes one placeholder per omitted part. The fork writes ONE
+    // notice for a message reduced to its images — the counted form
+    // (`strippedMediaNotice`) is for parts that leave surviving siblings.
+    // Pinned as the fork writes it; the divergence is listed on #641 (R4 b).
     expect(
-      messageText(user).match(/\[image omitted/g) ?? [],
-      "Two omitted images must produce two placeholders"
-    ).toHaveLength(2);
+      messageText(user).match(/removed by the proxy: this model/g) ?? [],
+      "Two omitted images leave ONE omission notice on this branch"
+    ).toHaveLength(1);
+    expect(messageText(user)).toContain(OMITTED);
   });
 
   test("(d) anthropic-messages: a top-level image retains an omission placeholder", async () => {
@@ -497,7 +510,7 @@ describe("ComposedHandler non-vision image omission", () => {
     expectNoEmptyContent(body);
     const user = body.messages.find((message) => message.role === "user")!;
     expect(messageText(user), "The Anthropic user message must name the omitted image").toContain(
-      "[image omitted"
+      OMITTED
     );
   });
 
@@ -514,6 +527,7 @@ describe("ComposedHandler non-vision image omission", () => {
       { type: "image_url", image_url: { url: `data:image/png;base64,${png}` } },
     ]);
     expect(JSON.stringify(body)).not.toContain("[image omitted");
+    expect(JSON.stringify(body)).not.toContain(OMITTED);
   });
 
   test("(f) anthropic-messages: nested tool_result image retains an omission placeholder", async () => {
@@ -530,7 +544,7 @@ describe("ComposedHandler non-vision image omission", () => {
     expect(toolResult.content, "The tool_result content must not be empty").toBeArray();
     expect(toolResult.content!.length).toBeGreaterThan(0);
     expect(
-      partsOfType(toolResult.content, "text").some((part) => part.text?.includes("[image omitted")),
+      partsOfType(toolResult.content, "text").some((part) => part.text?.includes(OMITTED)),
       "The nested tool_result must name the omitted image"
     ).toBe(true);
   });
@@ -550,6 +564,7 @@ describe("ComposedHandler non-vision image omission", () => {
     expect(toolResult.content).toEqual([image()]);
     expect(partsOfType(body, "image")).toEqual([image()]);
     expect(JSON.stringify(body)).not.toContain("[image omitted");
+    expect(JSON.stringify(body)).not.toContain(OMITTED);
   });
 
   test("(h) responses: tool_result and top-level images retain text and omission placeholders", async () => {
@@ -570,7 +585,7 @@ describe("ComposedHandler non-vision image omission", () => {
         "No input_image item may reach a non-vision model"
       ).toEqual([]);
       expectNoEmptyInputContent(body);
-      expect(JSON.stringify(body)).toContain("[image omitted");
+      expect(JSON.stringify(body)).toContain(OMITTED);
       const userTextSent = body.input
         .filter((item) => item.role === "user")
         .map(messageText)
@@ -585,5 +600,6 @@ describe("ComposedHandler non-vision image omission", () => {
     expectNoEmptyInputContent(body);
     expect(partsOfType(body, "input_image").length).toBeGreaterThan(0);
     expect(JSON.stringify(body)).not.toContain("[image omitted");
+    expect(JSON.stringify(body)).not.toContain(OMITTED);
   });
 });

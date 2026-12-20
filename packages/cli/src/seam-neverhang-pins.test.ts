@@ -58,7 +58,8 @@ function headThenReject(head: string): ReadableStream<Uint8Array> {
     async pull(controller) {
       if (!sent) {
         sent = true;
-        if (head) controller.enqueue(encodeUtf8(head));
+        // Even an empty head must settle the first read before the rejection.
+        controller.enqueue(encodeUtf8(head));
         return;
       }
       throw new Error(FAIL);

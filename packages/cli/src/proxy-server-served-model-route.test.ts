@@ -270,7 +270,14 @@ async function spin(
     false,
     undefined,
     modelMap,
-    { quiet: true }
+    {
+      quiet: true,
+      // The standalone proxy's contract (fork/server/standalone-proxy.ts). Without
+      // the opt-in, upstream v15 signs a native Claude name this modelMap chose
+      // `login-only`, and a keyless request is refused 401 before ANTHROPIC_API_KEY
+      // can sign it.
+      apiBillingOptIn: true,
+    }
   );
   resetFailoverForTests(failoverEnv);
 }

@@ -30,6 +30,12 @@
  * What the scan covers, and what it does not:
  *  - The corpus is `packages/cli/src`, the proxy. `packages/macos-bridge`
  *    builds frames for another wire and is not read here.
+ *  - Tests, fixtures and the harness are not read either: `test-support/`,
+ *    `test-fixtures/` and — since the v15.4.0 refresh (#641 R4 b) — upstream's
+ *    `test-helpers/` directories, which hold the canned frames of stub
+ *    upstreams. That last exclusion is guarded in
+ *    prod-no-controller-error.test.ts (`TEST_HELPERS_REACHERS`); the two
+ *    corpora are the same by design.
  *  - Two shapes it cannot read are reported, never skipped: the object
  *    written on one line, and a frame hand-written as JSON text inside a
  *    string. The second has one known, harmless instance, listed with its
@@ -192,9 +198,16 @@ function scanSource(content: string): { sites: number; findings: Finding[] } {
 }
 
 /** Production .ts files: everything under src except tests, the test-support
- * harness and checked-in fixtures (same corpus as prod-no-controller-error). */
+ * harness, checked-in fixtures and the `test-helpers/` harness directories
+ * (same corpus as prod-no-controller-error, which guards the last one). */
 function collectProdFiles(): string[] {
-  const skipDirs = new Set(["test-support", "test-fixtures", "node_modules", "dist"]);
+  const skipDirs = new Set([
+    "test-support",
+    "test-fixtures",
+    "test-helpers",
+    "node_modules",
+    "dist",
+  ]);
   const files: string[] = [];
   const walk = (dir: string) => {
     for (const entry of readdirSync(dir)) {
@@ -348,11 +361,14 @@ describe("#1019 synthetic message_start seeds, by structure", () => {
         ? "every message_start construction seeds both cache counters"
         : `message_start constructions to fix (keyless-seed: seed via messageStartUsage(); unreadable-shape or json-text-frame: write a multi-line object literal):\n  ${offenders.join("\n  ")}`
     ).toBe("every message_start construction seeds both cache counters");
-    // On the v14 base the measured set is 9 constructions (anthropic-sse,
-    // devin-connect, gemini-sse, ollama-jsonl, openai-sse, the responses
-    // claude-sse-sink, hooks/synthetic-terminal, test-helpers/stub-upstream,
-    // the overflow turn). Finding fewer means the detector lost sight of
-    // some: lower this floor only with the site that was removed in hand.
+    // On the v15.4.0 base the measured set is exactly these 8 constructions:
+    // anthropic-sse, devin-connect, gemini-sse, ollama-jsonl, openai-sse, the
+    // responses claude-sse-sink, hooks/synthetic-terminal, the overflow turn
+    // (context-overflow.ts). The v14 base measured 9 — the ninth was
+    // test-helpers/stub-upstream, a stub upstream's canned frame, out of the
+    // corpus since the harness directories are skipped. Finding fewer means
+    // the detector lost sight of some: lower this floor only with the site
+    // that was removed in hand.
     expect(sites).toBeGreaterThanOrEqual(8);
     // A listed exception that matches nothing is stale: it would silently
     // excuse the next frame written in that file.

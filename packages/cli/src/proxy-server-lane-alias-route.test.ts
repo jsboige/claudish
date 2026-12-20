@@ -120,8 +120,27 @@ let captureDir: string | null = null;
 interface Hit {
   url: string;
   bodyModel: string;
+  method: string;
 }
 const nbHits: Hit[] = [];
+
+/**
+ * The calls on the proxy→endpoint leg that ask the MODEL something. Upstream
+ * v15.4.0 also reads the endpoint's catalog on that leg — `GET {url}/models`,
+ * no body — which is not a serving call (#641 R4 b, replayed on v15.4.0).
+ * Every other hit is refused by name: a retried or duplicated POST, or a new
+ * kind of call, still reddens the pin instead of hiding behind the filter.
+ */
+function servingCalls(): Hit[] {
+  const isCatalogRead = (h: Hit) =>
+    h.method === "GET" && h.url.endsWith("/models") && h.bodyModel === "";
+  const isServingPost = (h: Hit) => h.method === "POST" && h.url.endsWith("/chat/completions");
+  const other = nbHits.filter((h) => !isCatalogRead(h) && !isServingPost(h));
+  if (other.length > 0) {
+    throw new Error(`unexpected call(s) on the proxy→endpoint leg: ${JSON.stringify(other)}`);
+  }
+  return nbHits.filter(isServingPost);
+}
 
 function fakeNbEndpointResponse(): Response {
   const enc = new TextEncoder();
@@ -276,7 +295,11 @@ beforeEach(() => {
       try {
         bodyModel = JSON.parse(String(init?.body ?? "{}")).model ?? "";
       } catch {}
-      nbHits.push({ url, bodyModel });
+      nbHits.push({
+        url,
+        bodyModel,
+        method: String(init?.method ?? (input instanceof Request ? input.method : "GET")),
+      });
       return fakeNbEndpointResponse();
     }
     return realFetch(input, init);
@@ -477,8 +500,8 @@ describe("#1055 g3 — stable alias + lane attribution, one request (AC1)", () =
     expect(text).toContain("SERVED-NB");
     // model_used: the RESOLVED concrete is what left the box — an unresolved
     // alias on the upstream wire would be the #3401 regression.
-    expect(nbHits.length).toBe(1);
-    expect(nbHits[0].bodyModel).toBe(RESOLVED);
+    expect(servingCalls().length).toBe(1);
+    expect(servingCalls()[0].bodyModel).toBe(RESOLVED);
 
     // Capture: the attribution feed sees the lane (g1 envelope) and keeps the
     // CLIENT's spelling in the body (pre-remap by design — the consumption
@@ -499,7 +522,7 @@ describe("#1055 g3 — stable alias + lane attribution, one request (AC1)", () =
     await res.text();
 
     expect(res.status).toBe(200);
-    expect(nbHits.length).toBe(1);
+    expect(servingCalls().length).toBe(1);
     const { reqs } = await waitForCaptures(captureDir!, { reqs: 1, resps: 0 });
     expect(reqs.length).toBe(1);
     // "" = no lane on this request; an ABSENT key would mean a pre-#1055

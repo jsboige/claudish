@@ -20,27 +20,18 @@ import { join } from "node:path";
 
 const SOURCE = readFileSync(join(import.meta.dir, "proxy-server.ts"), "utf-8");
 
-describe("proxy wiring — default provider reaches route() (upstream 9f8364f5)", () => {
-  test("the fallback hop is resolved beside the rules snapshot", () => {
-    expect(SOURCE).toContain("const effectiveFallbackProvider = effectiveDefaultProvider();");
-    expect(SOURCE).toContain("effectiveDefaultProvider,");
-  });
-
-  // replatform/v14 (main-forward sync, #919): static check pinning main's
-  // route() signature (fallback hop argument) — v14's call sites differ per
-  // the port map. Re-enable when the wiring is unified at landing.
-  test.skip("every route() call site inside the proxy passes the fallback hop", () => {
-    const wired =
-      SOURCE.match(
-        /route\((?:decision\.routeModel|parsedForFallback\.model), effectiveRoutingRules, effectiveFallbackProvider\)/g
-      ) ?? [];
-    const bare =
-      SOURCE.match(
-        /route\((?:decision\.routeModel|parsedForFallback\.model), effectiveRoutingRules\)/g
-      ) ?? [];
-    // 2× bucket classifiers (nominalBucketOfModel, concreteStepBucketOf) +
-    // 1× the serving path — the exact sites measured pre-fix.
-    expect(wired.length).toBe(3);
-    expect(bare.length).toBe(0);
+describe("proxy wiring — default provider reaches route() (upstream 9f8364f5, re-pinned on abd562a86)", () => {
+  test("the proxy asks route() to resolve the default provider", () => {
+    // v15.4.0: upstream's abd562a86 replaced the proxy-side
+    // `effectiveFallbackProvider` with a resolution mode passed to route().
+    // "resolve" is what makes route() read the machine's default provider;
+    // with the rules alone it reads none, and the fallback hop is dropped.
+    expect(SOURCE).toContain('route(decision.model, effectiveRoutingRules, "resolve")');
+    // A call that passes the rules only is the exact regression this pin
+    // exists to catch.
+    expect(SOURCE).not.toMatch(/route\(\s*decision\.model,\s*effectiveRoutingRules\s*\)/);
+    expect(
+      SOURCE.match(/route\(decision\.model, effectiveRoutingRules, "resolve"\)/g)?.length
+    ).toBe(1);
   });
 });
