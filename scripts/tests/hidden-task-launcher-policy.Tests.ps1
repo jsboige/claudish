@@ -1,5 +1,6 @@
 # Guard for #1531: every powershell.exe child started from
-# hidden-task-launcher.Tests.ps1 must carry -ExecutionPolicy Bypass.
+# hidden-task-launcher.Tests.ps1 and from hidden-task-launcher-exitcode.Tests.ps1
+# must carry -ExecutionPolicy Bypass.
 #
 # WHY THIS EXISTS
 # ---------------
@@ -15,7 +16,7 @@
 # 0 failed). CI cannot see it: its runners carry a policy.
 #
 # The flag is per child process: no registry write, no UAC, nothing shared.
-# The scan reads that file's TEXT, hence this separate file -- a pin cannot
+# The scan reads those files' TEXT, hence this separate file -- a pin cannot
 # scan its own lines. Pure ASCII (#519).
 #
 # WHAT COUNTS AS OFFENDING (#1597 review)
@@ -37,6 +38,10 @@
 Describe 'hidden-task-launcher child policy (#1531)' {
     BeforeAll {
         $script:LauncherTests = Join-Path $PSScriptRoot 'hidden-task-launcher.Tests.ps1'
+        # #1404: the exit-code file starts a -File child too (the throwaway
+        # task's birth action), so the same scan reads it -- one file per It
+        # below, so a red line names the file
+        $script:ExitCodeTests = Join-Path $PSScriptRoot 'hidden-task-launcher-exitcode.Tests.ps1'
         # Case-insensitive: PowerShell parameters are, and a case-sensitive
         # regex let '-noprofile -file' through (E4). The lookbehind keeps a
         # hyphen glued to a word character out (the switch must stand alone,
@@ -53,37 +58,62 @@ Describe 'hidden-task-launcher child policy (#1531)' {
             @{ Line = '-Arguments ''/c "copy -File a\.ps1 powershell\.exe"'''; Reason = 'decoy for "a quoted token is a PATH, not a command line": copy is not a PowerShell host and is refused as such' }
             @{ Line = 'It ''refuses the wrapper when no -File argument follows the host'''; Reason = 'a test title naming the concept, not a command line' }
         )
+
+        function script:Get-PolicyLessFileSites {
+            # every policy-less -File site of one test file's text, one line each
+            param([string]$Text)
+
+            # The <# ... #> header is documentation: mask it by index, not by line
+            # number, so the guard survives an edit above it.
+            $commented = @([regex]::Matches($Text, '(?s)<#.*?#>') | ForEach-Object {
+                    New-Object psobject -Property @{ Start = $_.Index; Stop = $_.Index + $_.Length }
+                })
+
+            $offending = @()
+            foreach ($m in [regex]::Matches($Text, $script:FileToken)) {
+                $inHeader = @($commented | Where-Object { $m.Index -ge $_.Start -and $m.Index -lt $_.Stop }).Count -gt 0
+                if ($inHeader) { continue }
+                $lineStart = $Text.LastIndexOf("`n", [Math]::Max(0, $m.Index - 1)) + 1
+                $line = ($Text.Substring($lineStart) -split "\r?\n")[0]
+                # a full-line comment is not code (a policy-less -File may be named
+                # there while explaining the guard)
+                if ($line.TrimStart().StartsWith('#')) { continue }
+
+                $before = $Text.Substring($lineStart, $m.Index - $lineStart)
+                if ($before -match $script:PolicyBefore) { continue }
+
+                $exempt = @($script:Exempt | Where-Object { $line -match $_.Line }).Count -gt 0
+                if ($exempt) { continue }
+
+                $offending += $line.Trim()
+            }
+            return $offending
+        }
     }
 
     It 'names the execution policy before every -File the launcher file starts' {
         (Test-Path -LiteralPath $script:LauncherTests) | Should -Be $true
         $text = Get-Content -LiteralPath $script:LauncherTests -Raw
+        (@(Get-PolicyLessFileSites -Text $text) -join ' || ') | Should -Be ''
+    }
 
-        # The <# ... #> header is documentation: mask it by index, not by line
-        # number, so the guard survives an edit above it.
-        $commented = @([regex]::Matches($text, '(?s)<#.*?#>') | ForEach-Object {
-                New-Object psobject -Property @{ Start = $_.Index; Stop = $_.Index + $_.Length }
-            })
+    It 'names the execution policy before every -File the exit-code file starts' {
+        (Test-Path -LiteralPath $script:ExitCodeTests) | Should -Be $true
+        $text = Get-Content -LiteralPath $script:ExitCodeTests -Raw
+        (@(Get-PolicyLessFileSites -Text $text) -join ' || ') | Should -Be ''
+    }
 
-        $offending = @()
-        foreach ($m in [regex]::Matches($text, $script:FileToken)) {
-            $inHeader = @($commented | Where-Object { $m.Index -ge $_.Start -and $m.Index -lt $_.Stop }).Count -gt 0
-            if ($inHeader) { continue }
-            $lineStart = $text.LastIndexOf("`n", [Math]::Max(0, $m.Index - 1)) + 1
-            $line = ($text.Substring($lineStart) -split "\r?\n")[0]
-            # a full-line comment is not code (a policy-less -File may be named
-            # there while explaining the guard)
-            if ($line.TrimStart().StartsWith('#')) { continue }
-
-            $before = $text.Substring($lineStart, $m.Index - $lineStart)
-            if ($before -match $script:PolicyBefore) { continue }
-
-            $exempt = @($script:Exempt | Where-Object { $line -match $_.Line }).Count -gt 0
-            if ($exempt) { continue }
-
-            $offending += $line.Trim()
-        }
-        ($offending -join ' || ') | Should -Be ''
+    It 'reads the exit-code file for what runs there: a birth action that lost its policy is reported, naming its line' {
+        $text = Get-Content -LiteralPath $script:ExitCodeTests -Raw
+        # the witness is applied to a COPY in memory, and its application is
+        # checked: a replace that found nothing would leave the scan above
+        # green without ever having met a policy-less line
+        $armed = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File'
+        $witness = $text.Replace($armed, '-NoProfile -WindowStyle Hidden -File')
+        ($witness -eq $text) | Should -Be $false -Because 'the birth action no longer reads as armed: this control lost its target'
+        $sites = @(Get-PolicyLessFileSites -Text $witness)
+        $sites.Count | Should -Be 1
+        $sites[0] | Should -Match '\$script:BirthArguments = '
     }
 
     It 'still starts the fixtures it claims to guard (non-vacuity, tied to what runs)' {

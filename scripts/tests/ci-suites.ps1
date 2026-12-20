@@ -81,6 +81,7 @@ function Get-ClaudishPesterSuites {
             'compress-captures-exit.Tests.ps1',
             'compress-captures-slot.Tests.ps1',
             'fleet-matrix.Tests.ps1',
+            'hidden-task-launcher-exitcode.Tests.ps1',
             'hidden-task-launcher-policy.Tests.ps1',
             'install-sidecar-eap.Tests.ps1',
             'seat-readiness-audit.Tests.ps1',
