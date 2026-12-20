@@ -25,6 +25,10 @@
  *  - d3: drop the grace comparison ⇒ R1's in-grace assert red (the pin yields
  *    immediately: `ok-from-s0` inside the grace, where the one-switch-per-dwell
  *    rule holds it on s1).
+ *  - d4 (#1826): return on the bare `count === 0` in `resetStepSuccess` (the
+ *    gap-erased branch removed) ⇒ R3 red (a record wiped by a nominal success
+ *    inside a disarm-probe gap never stamps — the session stays on step 1 past
+ *    the grace, `ok-from-s1` where `ok-from-s0` is expected).
  *
  * Same hermetic harness contract as proxy-server-step-skip-route.test.ts.
  */
@@ -37,6 +41,7 @@ import { createProxyServer } from "./proxy-server.js";
 import {
   getSessionDwellPinForTests,
   markStepFailed,
+  resetAllStepFailures,
   resetFailoverForTests,
   resetStepSuccess,
   setRoleNominalResolver,
@@ -372,5 +377,48 @@ describe("#619 — a dwell pin yields back to a recovered earlier step", () => {
     // yield — is R1's job. Asserting it here would require a stamp newer than
     // the pin, which is precisely the case the guard must let through; running
     // it twice would measure the same branch twice and invite a flaky margin.
+  }, 30_000);
+
+  // #1826 — the hub's 20/12 04:07Z minute. `onNominalSuccess` ends with
+  // `resetAllStepFailures` whenever no bucket wall is live, and each time an
+  // auto-arm's TTL elapses there is a gap of a few seconds in which exactly that
+  // holds: a nominal success there (a sibling bucket's included) wiped an armed
+  // episode's records while its steps were still dead. Wiped to `{ count: 0 }`,
+  // the record read as "never failed", `resetStepSuccess` returned on
+  // `count === 0`, and the sessions pinned to the PAYG tail never came back
+  // (8 pins ~1 h 25 after step 2 served again).
+  test("R3 (#1826): the record was WIPED between the mark and the first success — the first success still stamps, the pin still yields", async () => {
+    await spin();
+    resetCascade();
+    upstreamAnswer.nm = () => quotaWall402();
+    const s0 = { mode: "ok" as "ok" | "overflow" };
+    upstreamAnswer.s0 = () => (s0.mode === "ok" ? okSse("ok-from-s0", "fake-s0") : vllmContextOverflow400());
+
+    await pinOnStepOne("sess-619g", s0);
+
+    // Step 0 had failed (marked) …
+    markStepFailed("sonnet", 0, "#1826 route pin: step 0 had failed before");
+    // … then a nominal success landed inside a disarm-probe gap: no bucket wall
+    // was live, so `onNominalSuccess` ran `resetAllStepFailures` (inlined — the
+    // call it makes). Before #1826 that wipe read as "step 0 never failed".
+    resetAllStepFailures("sonnet");
+    // Step 0 is verifiably serving again — its FIRST success since the wipe
+    // (the walk's success hook, inlined as in R1).
+    resetStepSuccess("sonnet", 0);
+    s0.mode = "ok";
+
+    // Inside the grace the pin HOLDS.
+    const r2 = await postMessage({ session: "sess-619g" });
+    expect(r2.status).toBe(200);
+    expect(await responseText(r2)).toContain("ok-from-s1");
+    expect(getSessionDwellPinForTests("sonnet", "sess-619g")?.stepIndex).toBe(1);
+
+    // Past the grace the session comes back to step 0.
+    await new Promise((r) => setTimeout(r, GRACE_MS + 80));
+    const r3 = await postMessage({ session: "sess-619g" });
+    expect(r3.status).toBe(200);
+    expect(await responseText(r3)).toContain("ok-from-s0"); // RED under d4: ok-from-s1
+    expect(getSessionDwellPinForTests("sonnet", "sess-619g")?.stepIndex).toBe(0);
+    expect(markerLog.some((l) => l.includes("DWELL sonnet") && l.includes("step 0") && l.includes("recovered"))).toBe(true);
   }, 30_000);
 });

@@ -181,6 +181,26 @@ interface StepFailure {
    * whole on each mark, so the flag always describes the most recent death: an
    * armed death of the same step rewrites it without the flag. */
   walkMark?: true;
+  /** #1826: this record was ERASED by `resetAllStepFailures` while it still
+   * carried a mark. The reset fires for ANY nominal success of the role, and
+   * each time an auto-arm's TTL elapses there is a gap of a few seconds
+   * (`DISARMED … → probing nominals`) in which no bucket wall is live: a
+   * sibling bucket's success, or one lucky probe, then wipes an ARMED episode's
+   * records while its steps are still dead. Wiped to a bare `{ count: 0 }` the
+   * record read as "never failed": `resetStepSuccess` returned on `count === 0`,
+   * so the step's next successes never wrote the #619 stamp and the sessions
+   * pinned deeper rode the PAYG tail until idle (hub 20/12 04:07→05:31Z: 8 pins
+   * held ~1 h 25 after step 2 served again; 697 PAYG requests). Non-binding by
+   * construction — `count` is 0, every TTL reader treats the step as healthy —
+   * it restores the EVIDENCE path only. `erasedCount` keeps the ladder count of
+   * the erased mark, so a failed re-probe after the gap climbs instead of
+   * restarting at rung 1 (the #1631 rule, one plane over). Cleared by the step's
+   * OWN success, as any record. Absent = ordinary record. Kill switch:
+   * `CLAUDISH_FAILOVER_GAP_STAMP=0` leaves none and honours none. */
+  gapErased?: true;
+  /** #1826: the ladder count of the mark `resetAllStepFailures` erased (see
+   * `gapErased`). Read only while `gapErased` is set. */
+  erasedCount?: number;
 }
 
 interface RecoveryState {
@@ -1358,8 +1378,14 @@ export function markStepFailed(
   const own = rule.steps[idx].ownBackoff === true && nonQuota;
   const sameEpisode =
     isStepTtlFailed(prev) && (prev.concrete === undefined || concrete === undefined || prev.concrete === concrete);
+  // #1826: a record erased by `resetAllStepFailures` carries the count of the
+  // mark it replaced (`gapErased`). A failed re-probe after that erasure is the
+  // NEXT episode on that count, never a first one — the ladder climbed back to
+  // rung 1 at every disarm gap on the hub. An erased record has count 0, so it
+  // is never `sameEpisode`.
+  const baseCount = nextEpisodeBase(prev);
   arr[idx] = {
-    count: sameEpisode ? prev.count : prev.count + 1,
+    count: sameEpisode ? prev.count : baseCount + 1,
     lastFailure: new Date(Date.now()),
     resetAt,
     ...(nonQuota ? { nonQuota: true } : {}),
@@ -1379,17 +1405,46 @@ export function markStepFailed(
   );
 }
 
+/** #1826: `CLAUDISH_FAILOVER_GAP_STAMP=0` disarms the gap stamp — the plain
+ * wipe returns (no marker is left, none is honoured), i.e. the pre-fix
+ * behavior. Read on EVERY call, never cached at init: only an explicit `0`
+ * disarms. On a compose-deployed hub, reverting through the switch takes a
+ * drained recreate (#310: the env is fixed at create time). */
+function gapStampEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (env.CLAUDISH_FAILOVER_GAP_STAMP || "").trim() !== "0";
+}
+
+/** #1826: the count a NEW mark climbs from. A record erased by
+ * `resetAllStepFailures` keeps the count of the mark it replaced, so a failed
+ * re-probe after the erasure is the next episode on THAT count; any other
+ * record climbs from its own. */
+function nextEpisodeBase(prev: StepFailure): number {
+  if (prev.gapErased !== true || !gapStampEnabled()) return prev.count;
+  return prev.erasedCount ?? 0;
+}
+
 /** Clear one step's failure state after it answered successfully. */
 export function resetStepSuccess(role: FailoverRole, idx: number): void {
   const arr = stepFailures.get(role);
-  if (!arr || !arr[idx] || arr[idx].count === 0) return;
+  if (!arr) return;
+  const rec = arr[idx];
+  if (!rec) return;
+  // #1826: a record that `resetAllStepFailures` ERASED still counts as "had a
+  // failure record". It did have one, and a nominal success inside a disarm gap
+  // is no evidence that this step recovered. Behind the bare `count === 0`
+  // return, the step's next successes stamped nothing and #619 never fired for
+  // it (hub 20/12: sessions pinned past step 2 rode PAYG ~1 h 25 after it
+  // served again).
+  const erased = rec.gapErased === true && gapStampEnabled();
+  if (rec.count === 0 && !erased) return;
   arr[idx] = { count: 0, lastFailure: new Date(0) };
   // #619: a real request just served by this step — the first verified success
   // since the mark is the earliest evidence a LATER-pinned session could come
   // back. `!has` keeps a busy step from pushing the stamp forward (a step
   // serving anyone every <grace would otherwise hold every deeper pin forever —
-  // the #294 P1 rule, one plane down). Only a step that HAD a failure record
-  // can reach this line, so a never-failed step never stamps.
+  // the #294 P1 rule, one plane down). Only a step that HAD a failure record —
+  // or whose record a reset erased (`gapErased`, #1826) — can reach this line,
+  // so a never-failed step never stamps (#625).
   const recKey = `${role}|${idx}`;
   if (!stepRecoveredAt.has(recKey)) stepRecoveredAt.set(recKey, Date.now());
 }
@@ -1402,8 +1457,8 @@ export function resetStepSuccess(role: FailoverRole, idx: number): void {
  * live only until the next nominal success (seconds on a busy hub), so every
  * new 1302 burst re-paid the dead round-trip. Such a record is kept WHATEVER
  * its TTL. Every other record keeps today's reset, so the #91/#294 recovery
- * semantics are untouched: an armed episode's marks go when the nominal is
- * back.
+ * semantics are untouched: an armed episode's binding TTL goes when the
+ * nominal is back — since #1826 the count stays as `erasedCount` (below).
  *
  * #1631: the TTL condition was the defect. The record was kept only while its
  * TTL still bound, so the next nominal success (seconds on a busy hub) replaced
@@ -1424,14 +1479,33 @@ export function resetStepSuccess(role: FailoverRole, idx: number): void {
  *
  * Deliberately `isStepTtlFailed`, not `stepTtlBinds`: the latter re-resolves a
  * role-step's delegation, and this runs on the nominal's success path, where
- * nothing may arm. */
+ * nothing may arm.
+ *
+ * #1826: a wiped record leaves a `gapErased` marker (count 0, so NON-binding —
+ * the wipe itself is unchanged: the step is probeable exactly as before). The
+ * reset fires for ANY nominal success of the role, and each time an auto-arm's
+ * TTL elapses there is a gap of a few seconds (`DISARMED … → probing nominals`)
+ * in which no bucket wall is live: a sibling bucket's success, or one lucky
+ * probe, then wipes an ARMED episode's records while its steps are still dead.
+ * Wiped to a bare `{ count: 0 }` the record read as "never failed", so the
+ * step's next success never wrote the #619 stamp (`resetStepSuccess` returned
+ * on `count === 0`) and its ladder count restarted at 1. The marker restores
+ * the evidence path (`resetStepSuccess`) and keeps the count (`erasedCount`,
+ * read by `markStepFailed`). It is cleared by the step's OWN success, as any
+ * record, and none is left while `CLAUDISH_FAILOVER_GAP_STAMP=0`. */
 export function resetAllStepFailures(role: FailoverRole): void {
   const arr = stepFailures.get(role);
   if (!arr) return;
-  const kept = arr.map((f) =>
-    f.walkMark === true ? f : { count: 0, lastFailure: new Date(0) }
-  );
-  if (!kept.some((f) => f.count > 0)) {
+  const stamp = gapStampEnabled();
+  const plain = (): StepFailure => ({ count: 0, lastFailure: new Date(0) });
+  const kept = arr.map((f): StepFailure => {
+    if (f.walkMark === true) return f;
+    // An already-erased record is left whole: a second reset must not re-stamp
+    // the same erasure nor overwrite the count it kept.
+    if (f.count === 0) return stamp || f.gapErased !== true ? f : plain();
+    return stamp ? { ...plain(), gapErased: true, erasedCount: f.count } : plain();
+  });
+  if (!kept.some((f) => f.count > 0 || f.gapErased === true)) {
     stepFailures.delete(role);
     return;
   }

@@ -408,6 +408,11 @@ services:
       # pre-#747 behavior). Unset = on.
       - CLAUDISH_FAILOVER_REQUEST_NOTE=${CLAUDISH_FAILOVER_REQUEST_NOTE:-}
       - CLAUDISH_FAILOVER_NOTICE_STRIP=${CLAUDISH_FAILOVER_NOTICE_STRIP:-}
+      # #1826 — gap-stamp kill switch, read on every call: "0" restores the
+      # pre-#1826 behavior (a record wiped by ANY reset — the disarm-probe gap
+      # is where it hurt (#1826) — loses its evidence: no #619 stamp, ladder
+      # count back to 1). Unset = on.
+      - CLAUDISH_FAILOVER_GAP_STAMP=${CLAUDISH_FAILOVER_GAP_STAMP:-}
       # #1751 — persistence-note gate: the list of SERVED-model patterns that
       # carry the operator note in the top-level `system` (comma-separated,
       # e.g. `cx@gpt-6*`). Unset or empty = OFF (default): nothing is read,

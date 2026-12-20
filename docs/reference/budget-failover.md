@@ -176,7 +176,8 @@ sliding — renewed by activity, never pins the nominal): the pin HOLDS while th
 through role-level disarm/re-arm churn; it YIELDS on genuine advancement (re-pins at the new step) and
 on verified nominal recovery past `CLAUDISH_FAILOVER_RECOVERY_GRACE_MS` (#294 — `onNominalSuccess`
 stamp, no re-pin back to the nominal) and on a verified **earlier-step** recovery past that same
-grace (#619 — `stepRecoveredAt` stamp, re-pins at the recovered step). **#276 carve-out:** when the
+grace (#619 — `stepRecoveredAt` stamp, re-pins at the recovered step; a step whose record a reset
+wiped inside a disarm-probe gap still stamps, #1826). **#276 carve-out:** when the
 pinned step died of a NON-quota error, the yield does NOT re-pin — the dwell is forfeited for one
 dwell window (a tombstone covering the same request's sibling resolution), so the session rejoins
 the general resolution each request and returns to the nominal as soon as its bucket wall expires.
@@ -228,10 +229,55 @@ PROBABILITY of the step: an expired record was already non-binding (`isStepTtlFa
 the step stays probeable exactly as before — the readers (`resolveSkippingFailed`,
 `resolveTransientStep`) adjudicate through `stepTtlBinds`, not through the presence of the record.
 The step's OWN success (`resetStepSuccess`) still clears it to 0; the ordinary (non-walk) records keep
-today's reset, so #91/#294 are untouched. Pins: `failover.test.ts` "#1631 — a WALK-MARK bench climbs
+today's reset in its binding sense — since #1826 the count survives the wipe as `erasedCount` (#1826
+below) — so #91/#294 are untouched. Pins: `failover.test.ts` "#1631 — a WALK-MARK bench climbs
 its ladder" (1)-(3), read through `earliestWalledReprobeAt` — the re-probe horizon is what an
 operator reads, servability alone cannot see the count. Mutation: restoring the TTL condition turns
 4 pins red (the rewritten #1124 (c2) and the three #1631 ones).
+
+### A disarm-probe gap no longer erases the evidence (#1826, measured 20/12)
+
+`resetAllStepFailures` runs on every nominal success that finds no live bucket wall — and each time
+an auto-arm's TTL elapses there is a gap of a few seconds (`DISARMED … → probing nominals`) in which
+exactly that holds. Any nominal success of the role inside the gap, a SIBLING bucket's included,
+then wiped an ARMED episode's records while its steps were still dead. Wiped to a bare `{ count: 0 }`
+the record read as "never failed": `resetStepSuccess` returned on `count === 0`, so the step's next
+successes never wrote the #619 stamp, and the sessions pinned deeper rode the tail until they went
+idle. Measured on the hub 20/12 04:07Z: step 2 (Qwen) served again at 04:07:56Z, eight sessions
+pinned to step 3 (DeepSeek PAYG) held it until the real recovery at 05:28Z — 697 PAYG requests from
+three sessions, and `0` `yielded — step 2 … recovered` lines.
+
+A wiped record now leaves a `gapErased` marker (count 0, so NON-binding — the wipe itself is
+unchanged, the step is probeable exactly as before). The marker restores two things and only these:
+the **evidence path** (`resetStepSuccess` stamps the step's first success on an erased record as on a
+live one, #619) and the **ladder count** (`erasedCount`: a failed re-probe after the gap is the next
+episode on the kept count, the #1631 rule one plane over — the hub's `[Failover] step` lines fell
+back to `count=1` after every DISARM). It is cleared by the step's OWN success, as any record, and a
+walk-mark record never carries it (#1631 is untouched: such a record is kept whole). **The marker is
+left by ANY reset** — `resetAllStepFailures` cannot tell a disarm gap from a genuine recovery, so the
+disarm-probe gap is where it hurt (#1826). ai-01 measured the wider scope (review 7892793335): after a
+real recovery, a step still dead at the next episode's first probe climbs from the kept count
+(`count=3 ttl=60min` on this head, `count=1 ttl=10min` on `main`, probe P1), and a deeper pin yields
+to a step that recovered for real once the stamp post-dates the pin (probe P2). A never-failed
+step still never stamps (#625). Kill switch: `CLAUDISH_FAILOVER_GAP_STAMP=0`, read on every call —
+the plain wipe returns and a leftover marker is honoured no more. The name is injected by
+`docker-compose.yml` (#310), so a value reaches a container only at its recreate; reverting through
+the switch is a drained recreate too. Activation on the hub is a drained recreate (under the 17/12
+freeze: merge allowed, deploy on the user's GO).
+
+Pins: `failover.test.ts` "#619 — …" → the six "#1826:" tests (the rebuilt gap, the ladder, the #625
+control — one clock tick between the pin and the success, so only #625 itself can hold it —, the kill
+switch, two resets with no success between keep the count, the ladder honours the switch) and
+`proxy-server-dwell-pin-route.test.ts` R3. Mutants: the gap-erased branch removed from
+`resetStepSuccess` ⇒ 2 pins red (the yield test and R3); the kept count dropped ⇒ 2 (the two ladder
+asserts); no marker left ⇒ 3; an already-erased record wiped plain at a second reset ⇒ 1 (the
+two-resets pin); the ladder ignoring the switch with the marker left always ⇒ 1 (the switch-off pin);
+the #625 guard dropped ⇒ 2 (the #625 control and the kill switch).
+
+**Composition with #1825 (yield cooldown, not coded yet):** the cooldown suppresses REPEATED yields;
+this fix creates the FIRST one after a gap reset. The #1825 cooldown must not cover that first yield
+— a pin which just came back from the PAYG tail after a gap must not be held there by a cooldown
+written for flapping.
 
 **An own-capacity step benches on its own short ladder — `!own` (#553 defect 2).** A step can declare
 itself OUR OWN capacity by a suffix on the target: `CLAUDISH_FAILOVER_HAIKU=vllm-myia@swift-1.5-27b:8!own>role:sonnet`.

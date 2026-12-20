@@ -35,6 +35,7 @@ import {
   parseResetAtFromBody,
   stepFailBodyClass,
   resetStepSuccess,
+  resetAllStepFailures,
   onNominalSuccess,
   onNominalRefusal,
   burstRetryAfterMs,
@@ -2998,6 +2999,189 @@ describe("#619 — dwell pin yields to a recovered EARLIER cascade step", () => 
     // — pure churn. The pin holds.
     const r = resolveFailoverTargetForSession("sonnet", "sess-A", undefined, new Set([0]));
     expect(r.stepIndex).toBe(1);
+  });
+
+  // ── #1826 — a disarm-probe gap erases the evidence ──────────────────────────
+  //
+  // `onNominalSuccess` ends with `resetAllStepFailures` whenever no bucket wall
+  // is live. Each time an auto-arm's TTL elapses there is a gap of a few seconds
+  // (`DISARMED … → probing nominals`) in which exactly that holds: any nominal
+  // success of the role — a SIBLING bucket's included — then wipes an ARMED
+  // episode's records while its steps are still dead. Wiped to `{ count: 0 }`,
+  // a record read as "never failed": `resetStepSuccess` returned on `count === 0`,
+  // the step's next successes never wrote the #619 stamp, and the sessions
+  // pinned deeper rode the PAYG tail until they went idle. Hub 20/12
+  // 04:07:50→04:07:55Z: 8 pins held ~1 h 25 after step 2 served again — 697 PAYG
+  // requests, 3 sessions (issue #1826).
+  //
+  // The scenario below rebuilds that shape. The pinned session's bucket is
+  // glm-coding; the gap success is Terra's. `armFailover` voids the bucket's
+  // nominal stamp, so after the re-arm only the STEP plane can bring the pin
+  // back — which is why the hub saw `yielded — nominal recovered` at 05:30Z
+  // (the real recovery) and never a `#619` line in between.
+  const GAP_BUCKET = "glm-coding";
+
+  /** The bench's re-probe horizon, in minutes (`earliestWalledReprobeAt`) —
+   * the readers adjudicate servability by TTL at read time, so servability
+   * alone cannot see the count (the #1631 lesson). */
+  function reprobeHorizonMin(): number | undefined {
+    const at = earliestWalledReprobeAt("sonnet");
+    return at === undefined ? undefined : Math.round((at.getTime() - Date.now()) / 60_000);
+  }
+
+  /** The stderr lines written while `body` runs. */
+  function captureStderr(body: () => void): string[] {
+    const realWrite = process.stderr.write.bind(process.stderr);
+    const writes: string[] = [];
+    (process.stderr as unknown as { write: (c: unknown) => boolean }).write = (chunk: unknown) => {
+      const s = String(chunk);
+      writes.push(s);
+      return realWrite(s);
+    };
+    try {
+      body();
+    } finally {
+      (process.stderr as unknown as { write: typeof realWrite }).write = realWrite;
+    }
+    return writes;
+  }
+
+  /** The hub's 04:07Z minute: armed episode → a session pinned to the PAYG tail
+   * (steps 0 and 1 died) → the arm TTL elapses (DISARMED, probing nominals) → a
+   * SIBLING bucket's nominal success inside the gap (`resetAllStepFailures`) →
+   * the re-arm 2 s later → step 0's re-probe fails again → step 1's FIRST
+   * success since the gap reset. Leaves the pin on step 2 and the grace running. */
+  function disarmGap(): void {
+    expect(armFailover("sonnet", "walled", GAP_BUCKET)).toBe(true); // armed — 10-min TTL
+    expect(resolveFailoverTargetForSession("sonnet", "sess-GAP", GAP_BUCKET).stepIndex).toBe(0); // pinned to step 0
+    markStepFailed("sonnet", 0, "step 0 walled"); // count 1, bench 10 min
+    expect(resolveFailoverTargetForSession("sonnet", "sess-GAP", GAP_BUCKET).stepIndex).toBe(1); // advances, re-pins at 1
+    markStepFailed("sonnet", 1, "step 1 walled"); // count 1, bench 10 min
+    expect(resolveFailoverTargetForSession("sonnet", "sess-GAP", GAP_BUCKET).stepIndex).toBe(2); // the PAYG tail
+    expect(getSessionDwellPinForTests("sonnet", "sess-GAP")?.stepIndex).toBe(2);
+    // The session keeps talking across the arm TTL — each resolve renews the
+    // pin. An idle pin would lapse on its own, which is not the defect: the
+    // riders were the fleet's busiest sessions.
+    for (let i = 0; i < 3; i++) {
+      clock += 3 * 60 * 1000;
+      expect(resolveFailoverTargetForSession("sonnet", "sess-GAP", GAP_BUCKET).stepIndex).toBe(2);
+    }
+    clock += 7 * 60 * 1000 + 1_000; // +10 min: the arm TTL elapses → the gap opens
+    onNominalSuccess("sonnet", "terra"); // a SIBLING bucket's success, inside the gap → resetAllStepFailures
+    expect(armFailover("sonnet", "still refused", GAP_BUCKET)).toBe(true); // re-armed
+    markStepFailed("sonnet", 0, "step 0 still walled"); // step 0's re-probe fails again
+    clock += 2_000;
+    resetStepSuccess("sonnet", 1); // step 1 serves again — its FIRST success since the gap reset
+  }
+
+  it("#1826: a mark erased inside a disarm gap still stamps the step's first success — the pin yields", () => {
+    let back = { step: null, stepIndex: -99 } as ReturnType<typeof resolveFailoverTargetForSession>;
+    const writes = captureStderr(() => {
+      disarmGap();
+      expect(resolveFailoverTargetForSession("sonnet", "sess-GAP", GAP_BUCKET).stepIndex).toBe(2); // inside the grace: held
+      clock += 60_000;
+      expect(resolveFailoverTargetForSession("sonnet", "sess-GAP", GAP_BUCKET).stepIndex).toBe(2);
+      clock += 61_000; // the grace (2 min) has elapsed
+      back = resolveFailoverTargetForSession("sonnet", "sess-GAP", GAP_BUCKET);
+    });
+    // The wipe itself is unchanged — both steps were probeable again at once —
+    // and the ladder crossed the gap: step 0's re-probe is its SECOND episode.
+    expect(writes.some((w) => w.includes("step sonnet[0] (swift) walled — count=2 ttl=30min"))).toBe(true);
+    expect(back.stepIndex).toBe(1); // RED before the fix: 2 — the stamp was never written
+    expect(back.step?.target).toBe("ds@deepseek-v4-flash");
+    expect(getSessionDwellPinForTests("sonnet", "sess-GAP")?.stepIndex).toBe(1); // re-pinned there
+    const yields = writes.filter((w) => w.includes("DWELL sonnet") && w.includes("yielded — step 1 (Flash) recovered"));
+    expect(yields.length).toBe(1); // the #619 line the hub never logged
+  });
+
+  it("#1826: two marks separated by a gap reset climb the ladder — they do not restart at 1", () => {
+    captureStderr(() => {
+      markStepFailed("sonnet", 0, "dead"); // count 1, bench 10 min
+      clock += 10 * 60 * 1000 + 1; // the bench elapsed
+      markStepFailed("sonnet", 0, "dead again"); // count 2, bench 30 min — a new episode
+      clock += 30 * 60 * 1000 + 1;
+      resetAllStepFailures("sonnet"); // the gap
+    });
+    expect(reprobeHorizonMin()).toBeUndefined(); // wiped = probeable, exactly as before the fix
+    const writes = captureStderr(() => markStepFailed("sonnet", 0, "dead at the re-arm probe"));
+    expect(writes.some((w) => w.includes("step sonnet[0] (swift) walled — count=3"))).toBe(true); // RED before: count=1
+    expect(reprobeHorizonMin()).toBe(60); // the third rung, not the first
+    // The step's OWN success clears everything — the kept count included.
+    captureStderr(() => resetStepSuccess("sonnet", 0));
+    captureStderr(() => markStepFailed("sonnet", 0, "dead after its own success"));
+    expect(reprobeHorizonMin()).toBe(10); // back to the FIRST rung
+  });
+
+  it("#1826 (#625 holds): a step that NEVER failed still never stamps — across a gap reset too", () => {
+    const writes = captureStderr(() => {
+      expect(armFailover("sonnet", "wall")).toBe(true);
+      // Pins at step 1 because THIS request skipped step 0 (#431) — step 0 never failed.
+      expect(resolveFailoverTargetForSession("sonnet", "sess-N", undefined, new Set([0])).stepIndex).toBe(1);
+      markStepFailed("sonnet", 2, "payg walled"); // another step's record, so the reset has something to erase
+      resetAllStepFailures("sonnet"); // the gap
+      // Review R-A3: the stamp must POST-DATE the pin, or `stamp <= pinnedAt`
+      // alone would keep this test green with the #625 guard removed (mutant MP).
+      clock += 60_000;
+      resetStepSuccess("sonnet", 0); // step 0 serves — it never had a record, erased or not
+    });
+    expect(getSessionDwellPinForTests("sonnet", "sess-N")?.stepIndex).toBe(1);
+    clock += 3 * 60 * 1000; // past the grace
+    expect(resolveFailoverTargetForSession("sonnet", "sess-N").stepIndex).toBe(1); // held — nothing to yield to
+    expect(writes.filter((w) => w.includes("yielded")).length).toBe(0);
+  });
+
+  it("#1826: kill switch CLAUDISH_FAILOVER_GAP_STAMP=0 restores the pre-fix behavior", () => {
+    process.env.CLAUDISH_FAILOVER_GAP_STAMP = "0";
+    try {
+      const writes = captureStderr(() => {
+        disarmGap();
+        // Each resolve renews the pin — the session keeps talking, so only the
+        // #619 branch (never an expired dwell) can move it.
+        expect(resolveFailoverTargetForSession("sonnet", "sess-GAP", GAP_BUCKET).stepIndex).toBe(2); // inside the grace
+        clock += 60_000;
+        expect(resolveFailoverTargetForSession("sonnet", "sess-GAP", GAP_BUCKET).stepIndex).toBe(2);
+        clock += 61_000; // the grace (2 min) has elapsed
+        expect(resolveFailoverTargetForSession("sonnet", "sess-GAP", GAP_BUCKET).stepIndex).toBe(2); // still held — never yields
+      });
+      expect(writes.some((w) => w.includes("step sonnet[0] (swift) walled — count=1 ttl=10min"))).toBe(true); // the ladder restarted
+      expect(writes.filter((w) => w.includes("yielded — step")).length).toBe(0);
+    } finally {
+      delete process.env.CLAUDISH_FAILOVER_GAP_STAMP;
+    }
+  });
+
+  // ── #1826 review pins (ai-01, comment 7892793335; requested by the merger's CR 7893258722) ──
+  // Each one fails under its own mutant on the head it was proposed against.
+
+  // R-A1 — kills MI. The erased record is left whole by a second reset.
+  it("#1826 (review): two resets with NO mark and NO success between keep the count", () => {
+    captureStderr(() => {
+      markStepFailed("sonnet", 0, "dead"); // count 1
+      clock += 10 * 60 * 1000 + 1;
+      markStepFailed("sonnet", 0, "dead again"); // count 2
+      resetAllStepFailures("sonnet"); // erasedCount 2
+      clock += 5 * 60 * 1000;
+      resetAllStepFailures("sonnet"); // left whole
+    });
+    expect(reprobeHorizonMin()).toBeUndefined(); // still non-binding
+    const writes = captureStderr(() => markStepFailed("sonnet", 0, "re-probe after two resets"));
+    expect(writes.filter((w) => w.includes("step sonnet[0] (swift) walled")).length).toBe(1);
+    expect(writes.some((w) => w.includes("step sonnet[0] (swift) walled — count=3"))).toBe(true);
+  });
+
+  // R-A2 — kills MN. The SECOND step-0 line is the one that speaks.
+  it("#1826 (review): with the switch OFF the ladder restarts at the re-arm probe", () => {
+    process.env.CLAUDISH_FAILOVER_GAP_STAMP = "0";
+    try {
+      const writes = captureStderr(() => {
+        disarmGap();
+      });
+      const step0 = writes.filter((w) => w.includes("step sonnet[0] (swift) walled"));
+      expect(step0.length).toBe(2);
+      expect(step0[1]).toContain("count=1 ttl=10min (step 0 still walled)");
+    } finally {
+      delete process.env.CLAUDISH_FAILOVER_GAP_STAMP;
+    }
   });
 });
 
