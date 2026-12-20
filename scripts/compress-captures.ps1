@@ -72,6 +72,12 @@
   0 = off: every pack takes the day preset. A negative value is warned about
   and read as 0 - never a failed night.
 
+.PARAMETER DayPackThreads
+  #1806: the day preset's 7z thread count (-mmt), 1 to 8, default 8. It can
+  only lower the measured bound (Maintenance#281); the small preset keeps one
+  thread. A value outside 1-8 is warned about and read as 8. The PRESET line
+  journals the value in force.
+
 .PARAMETER PackPriority
   #1613: the 7z child's CPU priority class, BelowNormal or Normal (default
   Normal). The scheduled task's inherited BelowNormal measured 0.52-0.91 MB/s
@@ -215,6 +221,13 @@ param(
   # serially; nothing between 112 and 355 MB was measured. The decision is
   # Get-CapturePackPreset.
   [int]$SmallSetMaxMB = 128,
+  # --- #1806: the day preset's thread count -----------------------------------
+  # -mmt of the DAY preset only (the small preset is always one thread). 8 is
+  # the default AND the ceiling: the bound measured against the commit famine
+  # (Maintenance#281). A lower value trades pack time for CPU left to the hub's
+  # serving path during the night - the trial Q-PACK-1806 (a) asks about. A
+  # value outside 1-8 is a WARN read as 8, never a failed night.
+  [int]$DayPackThreads = 8,
   # --- #1337: lane x day series ingestion (opt-in per seat) -------------------
   # The hub's lane-series store (scripts/lane-matrix.py, #118) went a month
   # stale because nothing ingested it after the night. Path of the sqlite
@@ -549,6 +562,12 @@ if ($SmallSetMaxMB -lt 0) {
   Log ("WARN  -SmallSetMaxMB {0} is negative -> read as 0 (the day preset for every pack)" -f $SmallSetMaxMB)
   $SmallSetMaxMB = 0
 }
+# #1806: same doctrine for the day preset's threads. Out of 1-8 is read as the
+# proven 8; a seat can lower it, never raise it past the measured bound.
+if ($DayPackThreads -lt 1 -or $DayPackThreads -gt 8) {
+  Log ("WARN  -DayPackThreads {0} is outside 1-8 -> read as 8 (the measured bound)" -f $DayPackThreads)
+  $DayPackThreads = 8
+}
 
 # --- mode selection (#1152 c) -------------------------------------------------
 # Nightly (the default, unchanged): archive any day strictly older than
@@ -779,8 +798,8 @@ foreach ($day in $daysToArchive) {
       # NB: no `--` here — 7-Zip's `--` stops @listfile parsing too, which would
       # make it treat the list as a literal filename. The archive path and the
       # @list arg are both safe (no leading `-`), so `--` is unnecessary.
-      $packPreset = Get-CapturePackPreset -RawBytes $rawBytes -SmallSetMaxMB $SmallSetMaxMB
-      Log ("PRESET {0}: {1} (raw {2:N1} MB, small-set ceiling {3} MB)" -f $day, $packPreset.Name, ($rawBytes/1MB), $SmallSetMaxMB)
+      $packPreset = Get-CapturePackPreset -RawBytes $rawBytes -SmallSetMaxMB $SmallSetMaxMB -DayThreads $DayPackThreads
+      Log ("PRESET {0}: {1} (raw {2:N1} MB, small-set ceiling {3} MB) day-threads {4}" -f $day, $packPreset.Name, ($rawBytes/1MB), $SmallSetMaxMB, $DayPackThreads)
       $addRc  = Invoke-SevenZipLogged -Label ("pack {0}" -f $day) -Argv (@('a', '-t7z') + $packPreset.Switches + @('-bso0', '-bsp0', $archivePath, "@$listFile"))
       $testRc = Invoke-SevenZipLogged -Label ("verify {0}" -f $day) -Argv @('t', '-bso0', '-bsp0', $archivePath)
     } finally {

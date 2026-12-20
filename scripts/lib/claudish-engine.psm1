@@ -4108,16 +4108,23 @@ function Get-CapturePackPreset {
           - anything larger: the day preset, unchanged.
           - a negative argument is a caller bug and throws (the script normalises
             its own parameter before calling).
+          - DayThreads (#1806, default 8) is the day preset's -mmt, 1 to 8. It
+            can only LOWER the thread count: 8 is the bound measured against
+            the commit famine (Maintenance#281), and the day preset's peak
+            grows with it. A value outside 1-8 is a caller bug and throws. The
+            small preset stays on one thread whatever it says.
         The switches are returned, never applied: the caller builds the argv, so
         the journal's PROGRESS line keeps printing the whole command.
     #>
     param(
         [Parameter(Mandatory = $true)][long]$RawBytes,
-        [Parameter(Mandatory = $true)][int]$SmallSetMaxMB
+        [Parameter(Mandatory = $true)][int]$SmallSetMaxMB,
+        [int]$DayThreads = 8
     )
     if ($SmallSetMaxMB -lt 0) { throw ("SmallSetMaxMB must be 0 (off) or positive; got {0}" -f $SmallSetMaxMB) }
     if ($RawBytes -lt 0) { throw ("RawBytes must be 0 or positive; got {0}" -f $RawBytes) }
-    $day   = @('-m0=lzma2', '-mx=9', '-md=32m', '-mfb=273', '-mmt=8')
+    if ($DayThreads -lt 1 -or $DayThreads -gt 8) { throw ("DayThreads must be 1 to 8; got {0}" -f $DayThreads) }
+    $day   = @('-m0=lzma2', '-mx=9', '-md=32m', '-mfb=273', ('-mmt={0}' -f $DayThreads))
     $small = @('-m0=lzma2', '-mx=3', '-md=8m', '-mfb=64', '-mmt=1')
     $isSmall = ($SmallSetMaxMB -gt 0 -and $RawBytes -le ([long]$SmallSetMaxMB * 1MB))
     return [pscustomobject]@{
