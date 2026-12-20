@@ -22,7 +22,16 @@
  *     most N image(s)"), with `images=`/`cap=`/`param=` detail. The status
  *     stays 400: nothing about the prompt's SIZE is wrong, so the #79
  *     recoverable turn (whose whole job is to advance the context gauge)
- *     would be a false signal — but the step is healthy and must advance.
+ *     would be a false signal — but the step is healthy and must advance;
+ *   - `content` (#1828) on the labeled turn a provider's content-moderation
+ *     refusal answers (measured: HTTP 400, `DataInspectionFailed`), with a
+ *     `code=` detail. It rides HTTP 200 like `context`, for the same
+ *     reason: nothing served, so the success bookkeeping must not run.
+ *
+ * A `content` skip (#1828) is the exception on the dwell pin: the refusal is
+ * about the REQUEST's text, not the step and not the session, so the session's
+ * pin is left exactly as it was, and its labeled turn never runs the success
+ * bookkeeping on ANY rung.
  *
  * Only `handleWithCascade` ACTS on it, and only for a non-last cascade step
  * with a successor: advance (skip), no failure mark, no dwell pin on the
@@ -36,13 +45,17 @@ import { readBodyWithDeadline } from "../../providers/transport/quota-wall.js";
 
 export const STEP_SKIP_HEADER = "x-claudish-step-skip";
 
-export type StepSkipReason = "context" | "busy" | "media" | "unroutable";
+export type StepSkipReason = "context" | "busy" | "media" | "unroutable" | "content";
 
 /** Every reason the loop will act on. A producer adding one must extend this
  *  AND `readStepSkip` together — a header the reader drops is a silent no-op.
  *  `unroutable` (#769) is produced on the loop's OWN last-step 529 refusal
- *  only — no upstream ever carries it, so no response-shape skip fires on it. */
-const STEP_SKIP_REASONS: readonly StepSkipReason[] = ["context", "busy", "media", "unroutable"];
+ *  only — no upstream ever carries it, so no response-shape skip fires on it.
+ *  `content` (#1828) is produced by ComposedHandler's content-refusal turn,
+ *  and only while `CLAUDISH_FAILOVER_CONTENT_SKIP` is not "0": that switch
+ *  decides whether the header exists at all, so `stepSkipDisabled` (#431)
+ *  does not gate it. */
+const STEP_SKIP_REASONS: readonly StepSkipReason[] = ["context", "busy", "media", "unroutable", "content"];
 
 export interface StepSkipInfo {
   reason: StepSkipReason;

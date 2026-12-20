@@ -402,6 +402,11 @@ services:
       # overflowed/busy cascade step surfaces its recovery turn / waits
       # unbounded instead of skipping forward). Read-per-request.
       - CLAUDISH_FAILOVER_STEP_SKIP=${CLAUDISH_FAILOVER_STEP_SKIP:-}
+      # #1828 — content-refusal skip kill switch, independent of the one
+      # above: "0" restores the pre-#1828 behavior (a provider
+      # content-moderation refusal marks the step as a non-quota death
+      # and advances). Read per request.
+      - CLAUDISH_FAILOVER_CONTENT_SKIP=${CLAUDISH_FAILOVER_CONTENT_SKIP:-}
       # #747 — serving-note kill switches, read per request: "0" on REQUEST_NOTE
       # drops the system-side substitution note; "0" on NOTICE_STRIP lets
       # serving banners travel upstream in the history again (today's
