@@ -184,6 +184,14 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
+# #1242: WHEN this cycle started - its first statement. The task runs under
+# MultipleInstances=IgnoreNew: a cycle still running at the next trigger
+# makes the scheduler drop that launch, and the dropped cycle writes
+# nothing. Write-WdLog dates a line at its END, so a long cycle left the one
+# after it a hole shortened by its whole length - under the 7.5-min
+# threshold for every cycle longer than 150 s. The verdict line carries
+# this instant (started=) and Write-WdGapNotice reads it back.
+$WdStartedUtc = [DateTimeOffset]::UtcNow
 $LogPath = Join-Path $ClaudishHome 'sidecar-host-watchdog.log'
 $StatePath = Join-Path $ClaudishHome 'sidecar-host-watchdog.state.json'
 $ConsentFileName = 'sidecar-host-watchdog.enabled'
@@ -227,6 +235,13 @@ function Write-WdGapNotice {
         reading - the log did receive evidence at that instant - and it is
         also what keeps a GAP line from being said twice: the GAP line is
         itself stamped, so it becomes the next cycle's watermark.
+
+        The START of a cycle (#1242): a line that carries started=<ISO-8601
+        UTC> as its LAST field - the verdict line does - is dated by that
+        instant, the start of the cycle that wrote it; every other line by
+        the instant it was written at, as before. A started= that is not a
+        date, or that does not sit last, is not the field: the line keeps
+        its own stamp.
     #>
     param(
         [AllowNull()][AllowEmptyCollection()][string[]]$LogTail,
@@ -236,6 +251,16 @@ function Write-WdGapNotice {
         # Injectable so the pins never depend on the wall clock.
         [scriptblock]$LineToStamp = {
             param([string]$Line)
+            # #1242: started= as the LAST field of the line dates it by the
+            # START of the cycle that wrote it. A started= that does not
+            # parse falls through to the line's own stamp.
+            if ($Line -match '\sstarted=(?<iso>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))\s*$') {
+                $startedText = $Matches['iso']
+                try {
+                    return [DateTimeOffset]::Parse($startedText, [System.Globalization.CultureInfo]::InvariantCulture).UtcDateTime
+                }
+                catch { }
+            }
             if ($Line -match '^(?<iso>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))') {
                 try {
                     return [DateTimeOffset]::Parse($Matches['iso'], [System.Globalization.CultureInfo]::InvariantCulture).UtcDateTime
@@ -865,4 +890,4 @@ $detail = ($actions -join '; ')
 # (powershell -File on an absent path) with no line to show for it.
 $copyMtime = ''
 try { $copyMtime = (Get-Item $PSCommandPath).LastWriteTimeUtc.ToString('o') } catch { }
-Write-WdLog ("verdict=$verdict v6=$ipv6Alive v4=$ipv4Alive engine=$engine container=$containerState curl=$curlHttp port=$Port pid=$PID copy_mtime=$copyMtime" + (Get-MemoryWitness) + $(if ($detail) { " actions=$detail" } else { '' }))
+Write-WdLog ("verdict=$verdict v6=$ipv6Alive v4=$ipv4Alive engine=$engine container=$containerState curl=$curlHttp port=$Port pid=$PID copy_mtime=$copyMtime" + (Get-MemoryWitness) + $(if ($detail) { " actions=$detail" } else { '' }) + " started=$($WdStartedUtc.ToString('o'))")

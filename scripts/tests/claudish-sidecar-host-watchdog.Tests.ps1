@@ -245,3 +245,130 @@ Describe 'Write-WdGapNotice (#1242: a missing cycle is named by the next one)' {
         ([regex]::Matches($src, 'Write-WdGapNotice -LogTail')).Count | Should -Be 1
     }
 }
+
+Describe 'the START of a cycle is the watermark (#1242: started= on the verdict line)' {
+    # The task runs under MultipleInstances=IgnoreNew: a cycle still running
+    # at the next trigger makes the scheduler drop that launch, and the
+    # dropped cycle writes nothing. Write-WdLog dates a line at its END, so
+    # the hole the next-next cycle saw was shortened by the length of the
+    # cycle before it - under the 7.5-min threshold for every cycle longer
+    # than 150 s (the five rows of the proposal on issue #1242, played on
+    # the deployed function on 19/12). The verdict line now ends with
+    # started=<ISO-8601 UTC> and the DEFAULT extractor of Write-WdGapNotice
+    # dates such a line by that instant.
+    #
+    # T = the predecessor's trigger; a 5-minute cadence; the notice of a
+    # cycle runs about 3 s after its own trigger (the module import).
+    BeforeAll {
+        $script:WdInv = [System.Globalization.CultureInfo]::InvariantCulture
+        $script:WdT = [DateTimeOffset]::Parse('2026-12-03T00:00:00Z', $script:WdInv)
+        # The exact form Write-WdLog prints: the 'o' format of a UTC DateTimeOffset.
+        $script:WdStamp = { param([int]$Seconds) $script:WdT.AddSeconds($Seconds).ToString('o') }
+        # A verdict line as the script writes it: written at $Written, and
+        # dated by $Started when it carries the field.
+        $script:WdVerdict = {
+            param([int]$Written, [int]$Started = -1)
+            $line = (& $script:WdStamp $Written) + ' verdict=HEALTHY v6=True v4=True engine=up container=unknown curl= port=3000 pid=1 copy_mtime=2026-11-21T14:19:18.58Z vmmem_gb=11.6 host_free_gb=12.1'
+            if ($Started -ge 0) { $line += ' started=' + (& $script:WdStamp $Started) }
+            return $line
+        }
+        $script:WdClock = { param([int]$Seconds) $script:WdT.AddSeconds($Seconds).UtcDateTime }
+        # The default extractor of Write-WdGapNotice, read from the script by
+        # AST: the parameter's own default value, never a copy of it.
+        $tokens = $null; $errs = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($script:ScriptPath, [ref]$tokens, [ref]$errs)
+        $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Write-WdGapNotice' }, $true)
+        $p = @($fn.Body.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'LineToStamp' })[0]
+        $script:WdDefaultExtractor = $p.DefaultValue.ScriptBlock.GetScriptBlock()
+    }
+    BeforeEach {
+        $script:WdSandboxHome = Join-Path $TestDrive ([guid]::NewGuid().ToString('n'))
+        New-Item -ItemType Directory -Path $script:WdSandboxHome -Force | Out-Null
+        . $script:ScriptPath -ClaudishHome $script:WdSandboxHome
+        $script:WdSandboxLog = Join-Path $script:WdSandboxHome 'sidecar-host-watchdog.log'
+    }
+
+    It 'row 1 - the predecessor ran 350 s and the next launch was dropped: the next-next cycle names ONE missing cycle, dated by the START of the predecessor' {
+        Write-WdGapNotice -LogTail @(& $script:WdVerdict 353 3) -NowUtc (& $script:WdClock 603) -CadenceMinutes 5 -BootProbe { $null }
+        $log = Get-Content -LiteralPath $script:WdSandboxLog -Raw
+        $log | Should -Match 'GAP: previous cycle 2026-12-03 00:00:03, 10 min \(>= 7\.5\), cycles missed: 1, boot inside gap: unknown'
+    }
+
+    It 'row 2 - a slow predecessor that dropped nothing is not a hole: the next cycle, on time, says nothing' {
+        Write-WdGapNotice -LogTail @(& $script:WdVerdict 153 3) -NowUtc (& $script:WdClock 303) -CadenceMinutes 5 -BootProbe { $null }
+        Test-Path -LiteralPath $script:WdSandboxLog | Should -BeFalse
+    }
+
+    It 'row 3 - an ordinary cycle is not a hole' {
+        Write-WdGapNotice -LogTail @(& $script:WdVerdict 4 3) -NowUtc (& $script:WdClock 303) -CadenceMinutes 5 -BootProbe { $null }
+        Test-Path -LiteralPath $script:WdSandboxLog | Should -BeFalse
+    }
+
+    It 'row 4 - a line WITHOUT the field, the shape of every line written before this change, still names the cycle that never launched: as today' {
+        Write-WdGapNotice -LogTail @(& $script:WdVerdict 4) -NowUtc (& $script:WdClock 603) -CadenceMinutes 5 -BootProbe { $null }
+        $log = Get-Content -LiteralPath $script:WdSandboxLog -Raw
+        $log | Should -Match 'GAP: previous cycle 2026-12-03 00:00:04, 10 min \(>= 7\.5\), cycles missed: 1, boot inside gap: unknown'
+    }
+
+    It 'row 5, the table as proposed - a predecessor launched 150 s late and a next launch that never came: WITH the field the hole reaches the threshold and is named; WITHOUT it, today, the same journal says nothing' {
+        # 450 s from the START of the predecessor to the clock: the threshold
+        # itself. 447 s from its line: under it. The proposal's table said
+        # "no gap - as today" for this row; measured, the field names it.
+        Write-WdGapNotice -LogTail @(& $script:WdVerdict 156 153) -NowUtc (& $script:WdClock 603) -CadenceMinutes 5 -BootProbe { $null }
+        $log = Get-Content -LiteralPath $script:WdSandboxLog -Raw
+        $log | Should -Match 'GAP: previous cycle 2026-12-03 00:02:33, 7\.5 min \(>= 7\.5\), cycles missed: 1, boot inside gap: unknown'
+    }
+
+    It 'row 5, the control of the same journal without the field: 447 s, under the threshold, no line' {
+        Write-WdGapNotice -LogTail @(& $script:WdVerdict 156) -NowUtc (& $script:WdClock 603) -CadenceMinutes 5 -BootProbe { $null }
+        Test-Path -LiteralPath $script:WdSandboxLog | Should -BeFalse
+    }
+
+    It 'row 5, the lateness alone - a predecessor launched 150 s late and a next cycle on time: no line, with or without the field' {
+        Write-WdGapNotice -LogTail @(& $script:WdVerdict 156 153) -NowUtc (& $script:WdClock 303) -CadenceMinutes 5 -BootProbe { $null }
+        Test-Path -LiteralPath $script:WdSandboxLog | Should -BeFalse
+        Write-WdGapNotice -LogTail @(& $script:WdVerdict 156) -NowUtc (& $script:WdClock 303) -CadenceMinutes 5 -BootProbe { $null }
+        Test-Path -LiteralPath $script:WdSandboxLog | Should -BeFalse
+    }
+
+    It 'a GAP is said once: the GAP line, not the started= of the line before it, is the next watermark' {
+        $gapLine = (& $script:WdStamp 603) + ' GAP: previous cycle 2026-12-03 00:00:03, 10 min (>= 7.5), cycles missed: 1, boot inside gap: unknown'
+        Write-WdGapNotice -LogTail @((& $script:WdVerdict 353 3), $gapLine) -NowUtc (& $script:WdClock 903) -CadenceMinutes 5 -BootProbe { $null }
+        Test-Path -LiteralPath $script:WdSandboxLog | Should -BeFalse
+    }
+
+    It 'the default extractor: started= as the LAST field dates the line; a started= that is not a date, or does not sit last, leaves the line the instant it was written at' {
+        (& $script:WdDefaultExtractor (& $script:WdVerdict 353 3)) | Should -Be ($script:WdT.AddSeconds(3).UtcDateTime)
+        (& $script:WdDefaultExtractor (& $script:WdVerdict 353 3)).Kind | Should -Be 'Utc'
+        (& $script:WdDefaultExtractor (& $script:WdVerdict 353)) | Should -Be ($script:WdT.AddSeconds(353).UtcDateTime)
+        (& $script:WdDefaultExtractor ((& $script:WdVerdict 353) + ' started=2026-13-45T25:61:61.9999999Z')) | Should -Be ($script:WdT.AddSeconds(353).UtcDateTime)
+        (& $script:WdDefaultExtractor ((& $script:WdVerdict 353 3) + ' actions=R1')) | Should -Be ($script:WdT.AddSeconds(353).UtcDateTime)
+        (& $script:WdDefaultExtractor 'anything') | Should -BeNullOrEmpty
+    }
+
+    It 'the glue and the extractor agree by VALUE: the verdict line the script builds is dated by its started= field' {
+        # The argument of the verdict's Write-WdLog, exactly as the source
+        # holds it, run here with the main block's variables set by hand: the
+        # main block itself never runs under Pester (the dot-source guard).
+        $tokens = $null; $errs = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($script:ScriptPath, [ref]$tokens, [ref]$errs)
+        $cmd = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Write-WdLog' -and $n.Extent.Text.StartsWith('Write-WdLog ("verdict=') }, $true)
+        $cmd | Should -Not -BeNullOrEmpty
+        $expr = $cmd.CommandElements[1].Extent.Text
+        $verdict = 'HEALTHY'; $ipv6Alive = $true; $v4Alive = $true; $engine = 'up'; $containerState = 'running'; $curlHttp = '200'; $Port = 3000
+        $copyMtime = '2026-11-21T14:19:18.58Z'; $detail = ''
+        $WdStartedUtc = $script:WdT.AddSeconds(3)
+        function Get-MemoryWitness { return ' vmmem_gb=n/a host_free_gb=n/a' }
+        $line = Invoke-Expression $expr
+        $line | Should -Match ' started=2026-12-03T00:00:03\.0000000\+00:00$'
+        (& $script:WdDefaultExtractor $line) | Should -Be ($script:WdT.AddSeconds(3).UtcDateTime)
+    }
+
+    It 'the start is read once, as the first statement of the script, before any function is defined' {
+        $src = Get-Content -LiteralPath $script:ScriptPath -Raw
+        ([regex]::Matches($src, [regex]::Escape('$WdStartedUtc = [DateTimeOffset]::UtcNow'))).Count | Should -Be 1
+        $start = $src.IndexOf('$WdStartedUtc = [DateTimeOffset]::UtcNow')
+        $start | Should -BeGreaterThan $src.IndexOf('$ErrorActionPreference = ')
+        $start | Should -BeLessThan $src.IndexOf('function Write-WdLog {')
+    }
+}
