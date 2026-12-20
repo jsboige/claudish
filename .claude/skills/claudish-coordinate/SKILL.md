@@ -12,7 +12,7 @@ description: Cycle de coordination claudish sur myia-po-2025 (siège du hub, coo
 
 ## Cadence et mandats
 
-- **Cron `7 */5 * * *`** (heure locale ; 2 h (05/12) → 3 h (13/12) → 5 h (15/12) : « On passe tous les claudish à 5h », user), armé le 05/12 quand le user a déplacé le siège coordinateur sur
+- **Cron `7 */5 * * *`** (heure locale, user 15/12 ; historique : reference.md § Cadence), armé le 05/12 quand le user a déplacé le siège coordinateur sur
   le hub. **Tir léger** à chaque réveil : phases 0, 1,
   2, L, 7. **Cycle complet** (phases 3 à 6 en plus) si le dernier cycle complet date de plus de 6 h, ou sur
   demande du user.
@@ -132,9 +132,8 @@ rend `UNKNOWN` sur un corpus roté : croiser avec `--tail N` (N ≤ 800) et born
 - **Verdict leak-policy** : `python scripts/native-consumption.py --leak-policy --since <J>T<HH> --until <+1 h>
   --captures-dir D:/claudish-captures`, **un lot ≤ 1 h par cycle, jamais relancé**. Facturé = backend qui a
   servi (`resp-*-native-*`). **Exit 3 = verdict refusé** (reference.md § Phase 3). Depuis #1452 l'axe lane
-  compte des **sessions** (`lanes=<dossier>:<sessions>s/<requêtes>r`, chaque session sous son dossier
-  dominant ; le dossier est un attribut) : un seau à `0s` n'est qu'un passage, et `sessions (top 3)` donne
-  le mélange de dossiers des plus grosses sessions.
+  compte des **sessions**, chacune sous son dossier dominant : un seau à `0s` n'est qu'un passage
+  (lecture : `docs/reference/traffic-analysis.md`, `native-consumption.py`).
 - **Politique Opus** (user 31/08, 20/10) : Opus réservé aux lanes d'ai-01, plus les exceptions datées
   (CoursIA-3 po-2024 ; ce siège coordinateur sous Opus, décision user du 05/12). Signaler un Opus qui
   **dure** ailleurs, pas un usage ponctuel. Signature d'un leak, boucle de détection : reference.md § Phase 3.
@@ -172,6 +171,8 @@ Ce qui entre dans la file : `docs/reference/coordination-program.md`. Contexte e
 - **Joindre une lane vite** : échelle des canaux de `lane-surveillance.md` (message de session ici, DM ou
   mention, `[WAKE-CLAUDE]` = `claude -p` headless neuf, jamais la conversation interactive).
 - Au bilan : grains dispatchés vs livrés, par worker.
+- **Convergence upstream (#641, user 19/12)** : chaque cycle complet, `python -P -B scripts/sync-cost.py
+  --fork origin/main --upstream upstream/main` depuis la racine ; tendance sur #641 (reference.md § Phase 4c).
 
 ### Phase 4b — Consoles fournisseurs (1 relevé/jour suffit)
 
@@ -183,11 +184,10 @@ jamais une URL devinée ni un clic dans les fenêtres du user. URLs, réauthenti
 
 ### Phase 5 — Questions au user
 
-Uniquement sur le dashboard **`global`** (mandat user posté sur le `global` le 05/12 à 15:48Z) : une entrée
+Uniquement sur le dashboard **`global`** (mandat user, `global` du 05/12 15:48Z) : une entrée
 `ASK-USER` par lane, mise à jour sur changement, format en 5 champs (ce qui se passe, ce qui est demandé, ce
 qui arrive sans réponse, recommandation, échéance) avec l'âge. Toute lane restitue celles de tout le monde en
-lisant le `global`. Aucun registre local dans les lanes claudish (le texte flotte de `~/.claude/CLAUDE.md`
-§ User Arbitration se met à jour côté roo-extensions).
+lisant le `global`. Aucun registre local dans les lanes claudish (reference.md § Phase 5).
 
 ### Phase 5b — Contrôle des gestes (mandat user 07/09)
 
