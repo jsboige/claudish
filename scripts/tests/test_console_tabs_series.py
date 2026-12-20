@@ -756,7 +756,10 @@ def test_series_names_both_files_on_a_cp1252_stream():
     shared.write_text(json.dumps(_row("kimi", _ago(minutes=2))) + "\n", encoding="utf-8")
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("PYTHON") and k != "CLAUDISH_GDRIVE_ROOT"}
-    env.update(PYTHONIOENCODING="cp1252", USERPROFILE=str(home),
+    # The child's home travels on BOTH variables: Path.home() reads USERPROFILE on
+    # Windows and HOME on linux. USERPROFILE alone left the child on the runner's own
+    # home, where no local ledger exists (CI ubuntu: one source read, this pin red).
+    env.update(PYTHONIOENCODING="cp1252", USERPROFILE=str(home), HOME=str(home),
                CLAUDISH_CONSOLE_LEDGER_SHARED=str(shared))
     p = subprocess.run([sys.executable, "-B", _SCRIPT, "series"], env=env,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
