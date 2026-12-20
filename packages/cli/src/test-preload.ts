@@ -41,14 +41,22 @@
  * `claudish-test-home` basename, or run under GitHub Actions. Both conditions
  * live in `test-sandbox.ts`, where unit tests pin them.
  *
+ * A third case, in non-preset mode (#641 R4 b): a PARENT test's throwaway home.
+ * Upstream v15's preload (`scripts/test-preload.ts`, R4-0) runs first and keeps
+ * an inherited HOME that is under a temporary directory; its pins expect that
+ * home back from a child `bun test`. The preload adopts it instead of minting a
+ * second one — under its own conditions, pinned the same way
+ * (`adoptInheritedHome`, `test-sandbox.ts`): under a temp root, not a preload
+ * sandbox, not the shared guard run home.
+ *
  * If neither regime holds the guard below throws, and the run stops before a
  * single test can touch the real home.
  */
 import { afterAll } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { presetRefusal } from "./test-sandbox";
+import { adoptInheritedHome, presetRefusal, throwawayRoots } from "./test-sandbox";
 import { armCaptureHermeticity } from "./test-support/capture-hermeticity";
 import {
   armCatalogNetworkGuard,
@@ -62,10 +70,33 @@ const SANDBOX_PREFIX = "claudish-test-home-";
 // POSIX (frozen at boot), the real home otherwise.
 const envHome = homedir();
 const preset = process.env.CLAUDISH_TEST_PRESET_HOME === "1";
-const sandbox = preset ? envHome : mkdtempSync(join(tmpdir(), SANDBOX_PREFIX));
+// #641 R4 (b): upstream v15's preload (`scripts/test-preload.ts`, R4-0) runs
+// before this one and KEEPS an inherited HOME that is under a temporary
+// directory — a parent test spawned this `bun test` with its own throwaway home
+// and expects it back (`scripts/test-preload-home.test.ts`). When that is the
+// home we see and it is that parent's own throwaway (not a preload sandbox, not
+// the shared guard run home), ADOPT it: minting a second home here broke every
+// R4-0 pin. Predicate and its unit pins: `test-sandbox.ts` / `.test.ts`.
+const inheritedThrowaway =
+  !preset &&
+  adoptInheritedHome({
+    home: envHome,
+    tempRoots: throwawayRoots(tmpdir()),
+    guardRunHome: process.env.CLAUDISH_GUARD_RUN_HOME,
+    canonical: (path) => {
+      try {
+        return realpathSync(path);
+      } catch {
+        return path;
+      }
+    },
+  });
+const sandbox =
+  preset || inheritedThrowaway ? envHome : mkdtempSync(join(tmpdir(), SANDBOX_PREFIX));
 // In non-preset mode homedir() was re-read at runtime, so envHome IS the real
 // home. In preset mode it is unknown — the guard below is what proves the
-// sandbox is throwaway, and this value is only a best-effort record.
+// sandbox is throwaway, and this value is only a best-effort record. An adopted
+// (parent-throwaway) home is the same: known only by its location.
 const realHome = envHome;
 
 process.env.USERPROFILE = sandbox;
@@ -78,8 +109,14 @@ process.env.CLAUDISH_TEST_HOME_SANDBOX = sandbox;
 // future bundle can never pass the pin by silently weakening the proof:
 // - "env-home": the runtime HOME/USERPROFILE assignment moved homedir() (seats);
 // - "preset-throwaway": the launcher pre-set HOME and the sandbox proved itself
-//   throwaway by location (CI, and any seat that opts in the same way).
-process.env.CLAUDISH_TEST_SANDBOX_PROOF = preset ? "preset-throwaway" : "env-home";
+//   throwaway by location (CI, and any seat that opts in the same way);
+// - "parent-throwaway": a parent test chose the home and the preload adopted it
+//   (throwaway by location too — ``adoptInheritedHome`` above).
+process.env.CLAUDISH_TEST_SANDBOX_PROOF = preset
+  ? "preset-throwaway"
+  : inheritedThrowaway
+    ? "parent-throwaway"
+    : "env-home";
 
 if (preset) {
   const refusal = presetRefusal({
@@ -163,7 +200,9 @@ afterAll(() => {
         maxRetries: 3,
         retryDelay: 100,
       });
-    } else {
+    } else if (!inheritedThrowaway) {
+      // An adopted (parent-throwaway) home is the parent's to remove: this run
+      // removes nothing inside it.
       rmSync(sandbox, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
     }
   } catch {}

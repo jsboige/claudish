@@ -58,3 +58,68 @@ export function presetRefusal(c: PresetCheck): string | null {
   }
   return null;
 }
+
+/**
+ * Non-preset mode: the roots a parent test's throwaway home may live under.
+ * `tmpdir()` always; on POSIX the fixed roots the upstream R4-0 preload also
+ * trusts (`scripts/test-preload.ts`, `isTemporaryHome`). On Windows only
+ * `tmpdir()` — `/tmp` would resolve onto the current drive's root.
+ */
+export function throwawayRoots(tmpDir: string, platform: string = process.platform): string[] {
+  return platform === "win32"
+    ? [tmpDir]
+    : [tmpDir, "/tmp", "/private/tmp", "/var/folders", "/private/var/folders"];
+}
+
+export interface AdoptionCheck {
+  /** The home inherited at preload time (`homedir()` before any sandboxing). */
+  home: string;
+  /** `throwawayRoots(tmpdir())`. */
+  tempRoots: string[];
+  /** `CLAUDISH_GUARD_RUN_HOME` — the home shared by every process of a `test:safe` run. */
+  guardRunHome?: string;
+  /** `realpathSync` when available; identity by default (pure tests). */
+  canonical?: (path: string) => string;
+}
+
+/**
+ * #641 R4 (b) — may the non-preset preload KEEP the inherited home instead of
+ * minting its own? True only for a parent test's throwaway home.
+ *
+ * Upstream v15's preload (`scripts/test-preload.ts`, MTL-372 R4-0) runs first
+ * (bunfig `[test] preload` order) and keeps an inherited `HOME` that is already
+ * under a temporary directory: a parent test spawned this `bun test` with its
+ * own throwaway home and expects it back (`scripts/test-preload-home.test.ts`).
+ * The fork's preload used to mint a second home and point HOME at it, so every
+ * R4-0 pin saw the fork's minted directory, not the parent's.
+ *
+ * Adopting is safe under the conditions the preset guard already trusts, plus
+ * two exclusions:
+ *  - the home must be under a temporary root (canonicalized, so a symlink
+ *    cannot smuggle a real home in);
+ *  - `CLAUDISH_GUARD_RUN_HOME` is shared by every process of a `test:safe` run
+ *    and is always replaced (upstream does the same);
+ *  - a `claudish-test-home[-*]` basename is a preload sandbox — ours, upstream's
+ *    or another run's — that its owner removes and that a nested run must not
+ *    share, so it is never adopted: a fresh one is minted.
+ *
+ * An adopted home is OWNED BY THE PARENT: this run removes nothing in it.
+ */
+export function adoptInheritedHome(c: AdoptionCheck): boolean {
+  const canonical = c.canonical ?? ((p: string) => p);
+  const home = resolve(c.home);
+  const resolvedHome = canonical(home);
+  const isUnder = (path: string, base: string) => {
+    const b = canonical(resolve(base));
+    return path === b || path.startsWith(b.endsWith(sep) ? b : b + sep);
+  };
+  if (!c.tempRoots.some((root) => isUnder(resolvedHome, root))) return false;
+  if (c.guardRunHome) {
+    if (home === resolve(c.guardRunHome) || resolvedHome === canonical(resolve(c.guardRunHome))) {
+      return false;
+    }
+  }
+  const name = basename(home);
+  if (name === SANDBOX_BASENAME || name.startsWith(SANDBOX_BASENAME + "-")) return false;
+  return true;
+}
