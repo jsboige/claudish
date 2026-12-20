@@ -3,7 +3,7 @@
 **Session**: dev-research-claudish-settings-20260316-012741-6e25c3bb
 **Date**: 2026-03-16
 **Status**: COMPLETE
-**Sources**: Live codebase investigation (cli.ts, config.ts, model-parser.ts, provider-resolver.ts, auto-route.ts, remote-provider-registry.ts, profile-config.ts, routing-rules.ts, local.ts, gemini-oauth.ts, vertex-auth.ts, local-queue.ts)
+**Sources**: Live codebase investigation (cli.ts, config.ts, model-parser.ts, provider-resolver.ts, auto-route.ts, remote-provider-registry.ts, profile-config.ts, routing-rules.ts, local.ts, vertex-auth.ts, local-queue.ts)
 
 ---
 
@@ -52,8 +52,6 @@ All flags recognized by `parseArgs()` in `packages/cli/src/cli.ts`.
 | `--help-ai` | | action | | Show AI agent usage guide (from `AI_AGENT_GUIDE.md`) and exit |
 | `--init` | | action | | Install Claudish skill in `.claude/skills/claudish-usage/SKILL.md` |
 | `--mcp` | | action | | Run as MCP server |
-| `--gemini-login` | | action | | Login to Gemini Code Assist via OAuth |
-| `--gemini-logout` | | action | | Clear Gemini OAuth credentials |
 | `--kimi-login` | | action | | Login to Kimi/Moonshot AI via OAuth |
 | `--kimi-logout` | | action | | Clear Kimi OAuth credentials |
 | `--` | | separator | | Everything after `--` passes directly to Claude Code without processing |
@@ -187,7 +185,7 @@ Claudish applies the placeholders together with `forceLoginMethod: "console"` on
 | `VERTEX_PROJECT` | Vertex AI OAuth mode — GCP project ID | `GOOGLE_CLOUD_PROJECT` | GCP Console |
 | `VERTEX_LOCATION` | Vertex AI region | `us-central1` | |
 | `GOOGLE_APPLICATION_CREDENTIALS` | Path to GCP service account JSON file (Vertex OAuth) | | GCP Console |
-| `GOOGLE_CLOUD_PROJECT` | GCP project ID (also used by Gemini Code Assist OAuth) | `GOOGLE_CLOUD_PROJECT_ID` | |
+| `GOOGLE_CLOUD_PROJECT` | GCP project ID (alias of `VERTEX_PROJECT`) | `GOOGLE_CLOUD_PROJECT_ID` | |
 
 **Note on Vertex AI**: Vertex supports two authentication modes:
 - Express mode (`VERTEX_API_KEY`): Uses the Gemini API endpoint; supports Gemini models only.
@@ -226,14 +224,15 @@ Claudish applies the placeholders together with `forceLoginMethod: "console"` on
 | `VLLM_BASE_URL` | vLLM local server | `http://localhost:8000` |
 | `MLX_BASE_URL` | MLX local server | `http://127.0.0.1:8080` |
 
-### 3.6 Gemini OAuth (Advanced)
+### 3.6 Gemini Code Assist (removed)
 
-| Variable | Purpose | Default |
-|----------|---------|---------|
-| `GEMINI_CLIENT_ID` | Custom OAuth client ID for Gemini Code Assist | built-in (from Claudish installation) |
-| `GEMINI_CLIENT_SECRET` | Custom OAuth client secret for Gemini Code Assist | built-in (from Claudish installation) |
+Google retired "Code Assist for individuals" for gemini-cli's OAuth client (`UNSUPPORTED_CLIENT`), so the provider is gone from Claudish and nothing below is read any more:
 
-These are only needed if you want to use your own Google Cloud OAuth application instead of Claudish's built-in credentials.
+- the `gemini-codeassist` provider, the `go` shortcut and the `go@` / `go/` prefixes (`go@` was removed in v7.36.0);
+- the `--gemini-login` / `--gemini-logout` flags and the `~/.claudish/gemini-oauth.json` file;
+- `GEMINI_CLIENT_ID` / `GEMINI_CLIENT_SECRET`.
+
+`google` / `g@` / `gemini@` remains the direct pay-per-use Gemini API, keyed by `GEMINI_API_KEY`. The Gemini subscription flow is Antigravity (`ag@`).
 
 ---
 
@@ -318,7 +317,6 @@ Same schema as `~/.claudish/config.json`. Placed in the project root directory (
 | `all-models.json` | Cached full model catalog from OpenRouter | Every 2 days, or on `--force-update` |
 | `litellm-models-{hash}.json` | Cached LiteLLM model list per server (hash = SHA-256 of `LITELLM_BASE_URL`) | On each LiteLLM model fetch |
 | `kimi-oauth.json` | Kimi OAuth credentials (access + refresh tokens) | On `claudish --kimi-login` |
-| `gemini-oauth.json` | Gemini Code Assist OAuth credentials | On `claudish --gemini-login` |
 | `logs/` | Debug log files (created when `--debug` is used) | Per session |
 
 ---
@@ -364,7 +362,6 @@ Provider part is **case-insensitive**. Shortcuts are resolved to canonical provi
 | `zen` | `opencode-zen` | OpenCode Zen (`OPENCODE_API_KEY`; optional for free models) |
 | `zengo`, `zgo` | `opencode-zen-go` | OpenCode Zen Go subscription plan |
 | `v`, `vertex` | `vertex` | Vertex AI (`VERTEX_API_KEY` or `VERTEX_PROJECT`) |
-| `go` | `gemini-codeassist` | Gemini Code Assist via OAuth (`claudish --gemini-login`) |
 | `litellm`, `ll` | `litellm` | LiteLLM proxy (`LITELLM_BASE_URL` + `LITELLM_API_KEY`) |
 | `poe` | `poe` | Poe API (`POE_API_KEY`) |
 
@@ -698,7 +695,6 @@ The old `prefix/model` format works but emits a deprecation warning suggesting t
 |---------------|----------|----------------|
 | `g/` | Google Gemini | `g@` |
 | `gemini/` | Google Gemini | `gemini@` |
-| `go/` | Gemini Code Assist | `go@` |
 | `oai/` | OpenAI | `oai@` |
 | `or/` | OpenRouter | `or@` |
 | `mmax/`, `mm/` | MiniMax | `mm@` |
@@ -766,7 +762,6 @@ When `defaultProvider` is absent and only `OPENROUTER_API_KEY` is present:
    - `kimi` → Kimi Coding Plan (`kc@kimi-for-coding`) if `KIMI_CODING_API_KEY` or OAuth present.
    - `minimax` → MiniMax Coding Plan (`mmc@`) if `MINIMAX_CODING_API_KEY` present.
    - `glm` → GLM Coding Plan at Z.AI (`gc@`) if `GLM_CODING_API_KEY` or `ZAI_CODING_API_KEY` present.
-   - `google` → Gemini Code Assist (`go@`) if OAuth credentials present.
 3. **Native provider API** — if the detected native provider has an API key or OAuth credentials.
 4. **OpenRouter** — if `OPENROUTER_API_KEY` is set (universal fallback).
 
@@ -1055,7 +1050,6 @@ For local Qwen models, setting `CLAUDISH_QWEN_NO_THINK=1` prepends `/no_think` t
 | `~/.claudish/all-models.json` | Full OpenRouter model catalog | Every 2 days; or `--force-update` |
 | `~/.claudish/litellm-models-{hash}.json` | LiteLLM model list (one file per unique `LITELLM_BASE_URL`) | On each LiteLLM model list fetch |
 | `~/.claudish/kimi-oauth.json` | Kimi OAuth access + refresh tokens | `claudish --kimi-login` |
-| `~/.claudish/gemini-oauth.json` | Gemini Code Assist OAuth tokens | `claudish --gemini-login` |
 | `.claudish.json` | Local/project config | Profile commands with `--local` |
 | `.env` | Environment variables (auto-loaded at startup) | Manual |
 
@@ -1145,7 +1139,6 @@ claudish --top-models           # curated list
 claudish --models --json        # JSON output
 
 # OAuth login
-claudish --gemini-login
 claudish --kimi-login
 
 # Telemetry
