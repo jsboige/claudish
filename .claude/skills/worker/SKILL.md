@@ -16,7 +16,7 @@ skill **`worker-issues`**.
 
 1. **Dashboard** : `roosync_dashboard(action: "read", type: "workspace", section: "all")`
    — messages, dispatches, ASK. Siège = la session à qui le user parle (user 20/12). À chaque
-   prise de siège (redémarrage, ou le user te parle) : `CronList` montre ton cron armé, PUIS
+   prise de siège (redémarrage, ou le user te parle ; un tir de cron n'est pas le user) : `CronList` montre ton cron armé, PUIS
    poste `[REPRISE] session=<8 premiers de CLAUDE_CODE_SESSION_ID>`. Sinon, `[REPRISE]` d'une
    autre session de TA machine plus récent que le tien (sinon ton 1er post) : arrêt-pour-passation.
 2. **Inbox** : `roosync_messages(action: "inbox")` — HIGH d'abord, READ après lecture

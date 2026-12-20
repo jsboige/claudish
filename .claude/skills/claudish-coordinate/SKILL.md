@@ -176,7 +176,7 @@ Ce qui entre dans la file : `docs/reference/coordination-program.md`. Contexte e
 
 ### Phase 4b — Consoles fournisseurs (1 relevé/jour suffit)
 
-`python scripts/console-tabs.py series` (relevé consolidé, copie Drive partagée en repli ; consoles en
+`python scripts/console-tabs.py series` (relevé consolidé : registre local + copie Drive ; consoles en
 **lecture seule**) ; relevé MiniMax de ce siège (mono-observateur). La passe quotidienne
 (`provider-consoles-reader.py`, valide selon reference.md, puis `console-tabs.py publish`) reste sur ai-01,
 worker depuis le 05/12 : un grain récurrent de sa file. Chiffres d'usage, **dashboard interne seulement** ;
