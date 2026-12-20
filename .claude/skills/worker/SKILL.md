@@ -15,9 +15,12 @@ skill **`worker-issues`**.
 ## Cycle de travail — ordre OBLIGATOIRE
 
 1. **Dashboard** : `roosync_dashboard(action: "read", type: "workspace", section: "all")`
-   — messages récents, dispatches, ASK.
-2. **Inbox** : `roosync_messages(action: "inbox")` — HIGH d'abord, marquer READ après
-   lecture intégrale.
+   — messages, dispatches, ASK. Siège = la session à qui le user parle (user 20/12). À chaque
+   prise de siège (redémarrage, ou le user te parle) : `CronList` montre ton cron armé, PUIS
+   poste `[REPRISE] session=<8 premiers de CLAUDE_CODE_SESSION_ID>`. Sinon, `[REPRISE]` d'une
+   autre session de TA machine plus récent que le tien (sinon ton 1er post) : arrêt-pour-passation.
+2. **Inbox** : `roosync_messages(action: "inbox")` — HIGH d'abord, READ après lecture
+   intégrale.
 3. **Exécution** : ton périmètre. Règle HARD : lire le body complet + commentaires +
    diff avant tout comment/review/merge/fix.
    - **Relais journaux** (`~/.claudish/{model-version-events,session-watch}.log`,
@@ -37,7 +40,7 @@ skill **`worker-issues`**.
    - **Instantané `claude-settings`** (#1136) : rangée > 24 h → republier ; `reference.md`.
 4. **Commit + PR AVANT le rapport** — ne jamais annoncer un travail non commité.
    `git pull origin main` d'abord ; conventional commits. Body PR/commentaire :
-   `--body-file <f>` — `--body @f` publie le chemin (6 corps vides au 13/10) ;
+   `--body-file <f>` — `--body @f` publie le chemin ;
    relire le body publié avant de le citer.
 5. **Rapport [DONE] sur le dashboard workspace** — faits, métriques, décisions. Une
    question au user : l'entrée `ASK-USER` de la lane sur le `global`, jamais un registre local.
@@ -58,11 +61,7 @@ phrase de reprise, plus de tâche nouvelle. Réveillée ensuite par un message :
 - **Lecture trafic** (instrument live, `-Container` sidecar, verdicts leak, grepper
   `cc_is_subagent`) : `CLAUDE.md` §« Traffic Analysis & Anthropic Policy » (doublon
   vérifié, chargé dans ce workspace).
-- **`docker logs --since` sur po-203** : tronque la fin, `--tail` instable → **filtrage
-  timestamp** (`docker logs -t | awk`) + croiser `/captures` ; 1 seule invocation
-  `--since` par fenêtre.
-- **Comptage watchdog** : « N bannières » = PAR JOUR — compter l'après-dernier
-  horodatage de marche (tout le fichier = fausse alerte).
+- **`docker logs --since`** et **comptage watchdog** (par jour) : `reference.md` §« Pièges ».
 - **Panne machine** (gel, docker mort) : Event Log System AVANT le proxy (Id 26 commit
   charge, Kernel-Processor-Power). Leviers : pagefile, cap WSL2.
 - **Déploiement** : règles d'appel (`Invoke-ClaudishDrainedRestart -Recreate -EnvFile`
