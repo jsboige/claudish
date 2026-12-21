@@ -327,23 +327,43 @@ describe("parseRunOutput (hook-timeout blocks: hook-paired vs orphan, #1850)", (
 });
 
 describe("parseRunOutput (a late-settling hook — real bun output, #1850)", () => {
-  // Measured bun 1.4.2, win32, `--timeout 300`: an afterEach that sleeps 600 ms
-  // then throws, under a describe, with a slow sibling test that keeps the run
-  // alive. The rejection lands between tests → bun prints the annotation and
-  // the unhandled block under the annotated test's `(fail)` line — for a
-  // failing test and for a PASSING one alike.
+  // Measured bun 1.4.2, win32, `--timeout 300` — read off the `(fail)` durations and
+  // the line order of 35 child runs:
+  //   t=0    the body settles, the afterEach starts its sleep
+  //   t=300  the hook's own timeout: bun prints the test's `(fail)` line and the
+  //          annotation, and starts the NEXT test at once — the hook's promise is
+  //          left pending
+  //   t=S    the hook rejects: bun prints `# Unhandled error between tests` wherever
+  //          the output cursor is — but only while the run is still alive
+  // Two conditions make the shape a matter of timer ORDER, not luck:
+  //   - the sibling must really RUN (own timeout, above the flag). A sibling that
+  //     times out at 300 ms lets the run end at ~1.1 s: a 1200 ms hook then prints NO
+  //     block (measured `2 fail`, no error line). The first version of this test
+  //     stood on S=600 against that timeout — a coin edge: 1 run in 2 printed none.
+  //   - S lies strictly between 300 (its own `(fail)` line) and 600 (the next
+  //     annotated test's line). 450 is the midpoint.
+  // A failing test and a PASSING one alike get the `(fail)` line: the hook's timeout
+  // is what bun reports, whatever the body did.
   const tmpDirs: string[] = [];
   afterEach(() => {
-    for (const d of tmpDirs.splice(0)) spawnSync("cmd", ["/c", "rmdir", "/s", "/q", d]);
+    for (const d of tmpDirs.splice(0)) {
+      try {
+        rmSync(d, { recursive: true, force: true });
+      } catch {
+        // win32: a child handle may still be closing — the OS temp cleaner takes it later
+      }
+    }
   });
   const HEAD = "import { test, expect, describe, afterEach } from 'bun:test';\n";
   const SCOPED =
     "describe('hook outlives the timeout', () => {\n" +
-    "  afterEach(async () => { await Bun.sleep(600); throw new Error('afterEach cleanup failed late'); });\n";
+    "  afterEach(async () => { await Bun.sleep(450); throw new Error('afterEach cleanup failed late'); });\n";
   const SIBLING =
-    "test('slow sibling keeps the run alive', async () => { await Bun.sleep(2500); expect(1).toBe(1); });\n";
+    "test('slow sibling keeps the run alive', async () => { await Bun.sleep(2000); expect(1).toBe(1); }, 20000);\n";
   const FAILING = "  test('fails then hook rejects late', () => { expect(1).toBe(2); });\n";
   const PASSING = "  test('passes then hook rejects late', () => { expect(1).toBe(1); });\n";
+  const FAILING_ENTRY = " > hook outlives the timeout > fails then hook rejects late";
+  const PASSING_ENTRY = " > hook outlives the timeout > passes then hook rejects late";
 
   function tree(body: string): string {
     const d = mkdtempSync(join(tmpdir(), "strict-bun-hook-"));
@@ -352,38 +372,53 @@ describe("parseRunOutput (a late-settling hook — real bun output, #1850)", () 
     return d;
   }
   function bunOutput(d: string): string {
-    const r = spawnSync(process.execPath, ["test", d, "--timeout", "300"], { encoding: "utf-8" });
+    const r = spawnSync(process.execPath, ["test", d, "--timeout", "300"], {
+      encoding: "utf-8",
+      env: { ...process.env },
+    });
     return (r.stdout ?? "") + (r.stderr ?? "");
+  }
+  /**
+   * The file key AS BUN PRINTED IT: absolute on win32 (the temp tree sits on another
+   * drive than the cwd), relative to the runner's cwd on the Linux CI runner
+   * (`../../../../../../../tmp/strict-bun-hook-…/hooked.test.ts`). It is read off the
+   * annotated test's own entry, never assembled from `d`.
+   */
+  function fileKeyOf(entries: readonly string[]): string {
+    const annotated = entries.find((e) => e.endsWith(FAILING_ENTRY));
+    expect(annotated).toBeDefined();
+    return (annotated ?? "").slice(0, annotated!.length - FAILING_ENTRY.length);
   }
 
   test("a failing test whose afterEach rejects after its timeout: the block is hook-paired, no entry is synthesized, the run accounts", () => {
     const d = tree(`${HEAD}${SCOPED}${FAILING}});\n${SIBLING}`);
     const parsed = parseRunOutput(bunOutput(d));
-    const fileKey = `${d.replace(/\\/g, "/")}/hooked.test.ts`;
-    const failing = `${fileKey} > hook outlives the timeout > fails then hook rejects late`;
-    expect(parsed.entries).toContain(failing);
+    const failing = `${fileKeyOf(parsed.entries)}${FAILING_ENTRY}`;
+    expect(parsed.entries).toEqual([failing]);
     expect(parsed.entries.some((e) => e.includes(": load error"))).toBe(false);
-    // bun's own counters: 2 fail (the annotated test + the sibling's own 300 ms timeout), 1 error
-    expect(parsed.fail).toBe(2);
+    // bun's own counters: the annotated test fails, the sibling passes, one block
+    expect(parsed.fail).toBe(1);
     expect(parsed.error).toBe(1);
     expect(parsed.hookPaired).toEqual([failing]);
-    expect(accountingParts(parsed)).toEqual({ named: 2, orphan: 0, hookPaired: 1 });
+    expect(accountingParts(parsed)).toEqual({ named: 1, orphan: 0, hookPaired: 1 });
     expect(runIsAccountable(parsed)).toBe(true);
   }, 20000);
 
-  test("a PASSING test whose afterEach rejects after its timeout gets its own (fail) line and paired block — still accounted", () => {
+  test("a PASSING test under the same hook gets its own (fail) line and paired block — still accounted", () => {
     const d = tree(`${HEAD}${SCOPED}${FAILING}${PASSING}});\n${SIBLING}`);
     const parsed = parseRunOutput(bunOutput(d));
-    const fileKey = `${d.replace(/\\/g, "/")}/hooked.test.ts`;
-    const failing = `${fileKey} > hook outlives the timeout > fails then hook rejects late`;
-    const passing = `${fileKey} > hook outlives the timeout > passes then hook rejects late`;
-    expect(parsed.entries).toContain(passing);
+    const fileKey = fileKeyOf(parsed.entries);
+    const failing = `${fileKey}${FAILING_ENTRY}`;
+    const passing = `${fileKey}${PASSING_ENTRY}`;
+    // each block prints under ITS OWN annotation: the first hook rejects at 450,
+    // the second test's line prints at 600
+    expect(parsed.entries).toEqual([failing, passing]);
     expect(parsed.entries.some((e) => e.includes(": load error"))).toBe(false);
-    // bun 1.4.2: 3 fail (both annotated tests + the sibling's own timeout), 2 errors
-    expect(parsed.fail).toBe(3);
+    // bun 1.4.2: 1 pass (the sibling), 2 fail (both annotated tests), 2 errors
+    expect(parsed.fail).toBe(2);
     expect(parsed.error).toBe(2);
     expect(parsed.hookPaired).toEqual([failing, passing]);
-    expect(accountingParts(parsed)).toEqual({ named: 3, orphan: 0, hookPaired: 2 });
+    expect(accountingParts(parsed)).toEqual({ named: 2, orphan: 0, hookPaired: 2 });
     expect(runIsAccountable(parsed)).toBe(true);
   }, 20000);
 });
