@@ -85,6 +85,7 @@ import { setDiagOutput } from "./logger.js";
 import { resetOpenRouterCatalogForTests } from "./providers/catalog-resolvers/openrouter.js";
 import type { ProviderTransport } from "./providers/transport/types.js";
 import { createProxyServer } from "./proxy-server.js";
+import { clientGoneRequestLines } from "./test-support/client-gone-lines.js";
 import { envDescribe } from "./test-support/env-gate.js";
 import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import { hangUntilAborted, installStubFetch } from "./test-support/stub-fetch.js";
@@ -925,7 +926,7 @@ describe("#1209 (2/2) — a stream:false client that hangs up", () => {
     // OpenAITimeoutError (openai.ts L281-284), and the FIRST-FETCH guard is
     // what answers, naming that class and mentioning no ladder (an error-name
     // gate would fall through and report a ladder run that never happened).
-    const gone = printed.lines.filter((line) => line.includes("[ClientGone]"));
+    const gone = clientGoneRequestLines(printed.lines);
     expect(gone.length).toBe(1);
     expect(gone[0]).toContain("before headers (OpenAITimeoutError)");
     expect(gone[0]).not.toContain("connect-retry ladder");
@@ -996,7 +997,7 @@ describe("#1209 (2/2) — a stream:false client that hangs up", () => {
     await withTimeout(reached.promise, 5000, "the proxy never reached the upstream");
     sock.destroy();
     await waitFor(
-      () => printed.lines.some((line) => line.includes("[ClientGone]")),
+      () => clientGoneRequestLines(printed.lines).length > 0,
       5000,
       "no marked answer was produced"
     );
@@ -1312,7 +1313,7 @@ function registerClientGoneTwinTests(test: ScopedTest) {
         const e = await departedWaiter(stream);
 
         // The answer: ONE marked line, naming the splice and its own stream.
-        const gone = e.lines.filter((line) => line.includes("[ClientGone]"));
+        const gone = clientGoneRequestLines(e.lines);
         expect(gone.length).toBe(1);
         expect(gone[0]).toContain("spliced from the concurrency queue");
         expect(gone[0]).toContain(`(stream:${stream})`);

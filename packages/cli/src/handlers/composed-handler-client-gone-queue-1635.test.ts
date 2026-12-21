@@ -51,6 +51,7 @@ import { join } from "node:path";
 import { type Context, Hono } from "hono";
 import { OpenAIProviderTransport } from "../providers/transport/openai.js";
 import type { ProviderTransport } from "../providers/transport/types.js";
+import { clientGoneRequestLines } from "../test-support/client-gone-lines.js";
 import { type Settlement, settleWithin } from "../test-support/settle-within.js";
 import { installStubFetch } from "../test-support/stub-fetch.js";
 import { ComposedHandler } from "./composed-handler.js";
@@ -263,7 +264,7 @@ function expectSpliced(outcome: Settlement, printed: string[], stream: boolean):
   // #1209's marked answer: the cascade, the notice builder and FallbackHandler
   // read this header, so the splice is a NON-state for every one of them.
   expect(isClientGoneResponse(res)).toBe(true);
-  const gone = printed.filter((line) => line.includes("[ClientGone]"));
+  const gone = clientGoneRequestLines(printed);
   expect(gone.length).toBe(1);
   expect(gone[0]).toContain("spliced from the concurrency queue");
   // The population is named in the line the post-deploy measurement reads.
@@ -460,7 +461,7 @@ describe("the WAIT signal splices only a client that left (#1635 control)", () =
       expect(isClientGoneResponse(res)).toBe(false);
       expect(await res.text()).toContain("ok");
       expect(upstream.fetches()).toBe(1);
-      expect(printed.lines.filter((line) => line.includes("[ClientGone]"))).toEqual([]);
+      expect(clientGoneRequestLines(printed.lines)).toEqual([]);
     } finally {
       await held.finish();
     }
