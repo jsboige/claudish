@@ -20,6 +20,7 @@ import {
   type PartitionDeps,
   type StrictBaseline,
   type SuiteRun,
+  accountingParts,
   diffAgainstBaseline,
   entryFile,
   enumerateTestFiles,
@@ -171,6 +172,214 @@ describe("parseRunOutput (real bun output)", () => {
     // file header the parser keys on — the name alone is kept)
     expect(parsed.embeddedFails.length).toBe(1);
     expect(parsed.embeddedFails[0].endsWith("child fails on purpose")).toBe(true);
+    expect(runIsAccountable(parsed)).toBe(true);
+  }, 20000);
+});
+
+/**
+ * Hook-paired `# Unhandled error between tests` blocks (#1850).
+ *
+ * Shape measured on partition 56 of the v15 population (bun 1.4.2, win32): a
+ * beforeEach/afterEach hook that settles AFTER its timeout makes bun print
+ * the test's `(fail)` line, the annotation `^ a beforeEach/afterEach hook
+ * timed out for this test.`, then an unhandled block carrying the hook's own
+ * error. bun counts that block in `error` ONLY — 68 fail / 9 errors for 68
+ * named fails and 9 blocks — unlike a module-load death, counted in BOTH
+ * counters. The annotated test's `(fail)` entry already carries the red, so
+ * the block is its detail, not an entry: hook-paired, recorded in
+ * `hookPaired`, never synthesized. Everything that does not match that exact
+ * layout stays an ORPHAN and keeps today's `<file>: load error #N` entry.
+ */
+const P56_HOOK_PAIRED_SLICE = [
+  "packages\\cli\\src\\mcp-blackbox\\replay.blackbox.test.ts:",
+  "magmux not installed — not checked",
+  "(fail) capability and MCP tool surface (REQ-1) > TEST-1 REQ-1: CAPABILITIES appends view after replay and is announced by list_sessions and team(mode:list) [19046.06ms]",
+  "  ^ a beforeEach/afterEach hook timed out for this test.",
+  "",
+  "# Unhandled error between tests",
+  "-------------------------------",
+  "113 |         }",
+  "114 |       }",
+  "115 |       trackedReplayPids.clear();",
+  "116 |       expect(await paneOrphans(layout, 15_000)).toEqual({ processes: [], files: [] });",
+  "117 |     } finally {",
+  "118 |       layout.cleanup();",
+  "                   ^",
+  "EBUSY: resource busy or locked, rm 'C:\\Users\\Jesse\\AppData\\Local\\Temp\\claudish-contract-bbreplay-wipPtj'",
+  '    path: "C:\\\\Users\\\\Jesse\\\\AppData\\\\Local\\\\Temp\\\\claudish-contract-bbreplay-wipPtj",',
+  ' syscall: "rm",',
+  "   errno: -4082,",
+  '    code: "EBUSY"',
+  "",
+  "      at <anonymous> (D:\\dev\\claudish\\.tmp\\wt-641-r4\\packages\\cli\\src\\mcp-blackbox\\replay.blackbox.test.ts:118:14)",
+  "-------------------------------",
+  "",
+];
+
+describe("parseRunOutput (hook-timeout blocks: hook-paired vs orphan, #1850)", () => {
+  // p56-rerun.out lines 1675–1697, verbatim; the file path is the only thing
+  // the parser keeps from the header, so the key is the forward-slash form.
+  const FILE = "packages/cli/src/mcp-blackbox/replay.blackbox.test.ts";
+  const KEY = `${FILE} > capability and MCP tool surface (REQ-1) > TEST-1 REQ-1: CAPABILITIES appends view after replay and is announced by list_sessions and team(mode:list)`;
+  const ANNOTATION = P56_HOOK_PAIRED_SLICE[3];
+  const FAIL_LINE = P56_HOOK_PAIRED_SLICE[2];
+  const BLOCK = P56_HOOK_PAIRED_SLICE.slice(5); // "# Unhandled error between tests" … closing dashes + blank
+  const HEADER = P56_HOOK_PAIRED_SLICE[0];
+
+  /** The slice's lines with bun's summary counters the slice itself reports. */
+  function withSummary(lines: string[], fail: number, errors: number): string {
+    return [
+      ...lines,
+      ` ${fail} fail`,
+      ` ${errors} error${errors === 1 ? "" : "s"}`,
+      "Ran 1 test across 1 file. [1.00ms]",
+    ].join("\n");
+  }
+
+  test("the verbatim partition-56 block is hook-paired: no entry is synthesized, the run accounts (68+9 shape)", () => {
+    const parsed = parseRunOutput(withSummary([...P56_HOOK_PAIRED_SLICE], 1, 1));
+    expect(parsed.entries).toEqual([KEY]);
+    expect(parsed.hookPaired).toEqual([KEY]);
+    expect(parsed.entries.some((e) => e.includes(": load error"))).toBe(false);
+    expect(parsed.fail).toBe(1);
+    expect(parsed.error).toBe(1);
+    expect(accountingParts(parsed)).toEqual({ named: 1, orphan: 0, hookPaired: 1 });
+    expect(runIsAccountable(parsed)).toBe(true);
+  });
+
+  test("the same slice under module-load counters (fail 2 / error 1) refuses: a hook-paired block never covers a fail-side count", () => {
+    // The lines decide the classification, not the counters: same slice →
+    // still hook-paired. But bun saying `2 fail` for one named line is a
+    // counter the parser cannot account for → refusal.
+    const parsed = parseRunOutput(withSummary([...P56_HOOK_PAIRED_SLICE], 2, 1));
+    expect(parsed.hookPaired).toEqual([KEY]);
+    expect(parsed.entries).toEqual([KEY]);
+    expect(accountingParts(parsed)).toEqual({ named: 1, orphan: 0, hookPaired: 1 });
+    expect(runIsAccountable(parsed)).toBe(false);
+  });
+
+  test("an annotation with NO (fail) line above stays an ORPHAN — conservative refusal under hook-timeout counters", () => {
+    // header, annotation, block — the (fail) line the annotation would pair to is gone
+    const lines = [HEADER, ANNOTATION, "", ...BLOCK];
+    const parsed = parseRunOutput(withSummary(lines, 0, 1));
+    expect(parsed.hookPaired).toEqual([]);
+    expect(parsed.entries).toEqual([`${FILE}: load error #1`]);
+    // hook-timeout counters (0 fail / 1 error) do not back a synthesized entry → refuse
+    expect(runIsAccountable(parsed)).toBe(false);
+    // module-load counters (1 fail / 1 error) keep the pre-#1850 accounting: a load error
+    expect(runIsAccountable(parseRunOutput(withSummary(lines, 1, 1)))).toBe(true);
+  });
+
+  test("an annotation under a (pass) or (error) line is still an ORPHAN — only a strict (fail) pairs", () => {
+    const underPass = parseRunOutput(
+      withSummary([HEADER, "(pass) some test [1.00ms]", ANNOTATION, "", ...BLOCK], 0, 1)
+    );
+    expect(underPass.hookPaired).toEqual([]);
+    expect(underPass.entries).toEqual([`${FILE}: load error #1`]);
+    // `(error)` lines are read as named entries by normalizeFailLine — never as
+    // the `(fail)` line the annotation would pair to.
+    const underError = parseRunOutput(
+      withSummary([HEADER, "(error) some test [1.00ms]", ANNOTATION, "", ...BLOCK], 0, 1)
+    );
+    expect(underError.hookPaired).toEqual([]);
+    expect(underError.entries).toEqual([`${FILE} > some test`, `${FILE}: load error #1`]);
+  });
+
+  test("a stranger line between the annotation and the block, or between the (fail) and the annotation, is an ORPHAN", () => {
+    const betweenBlock = [HEADER, FAIL_LINE, ANNOTATION, "some unrelated log line", "", ...BLOCK];
+    const betweenFail = [HEADER, FAIL_LINE, "some unrelated log line", ANNOTATION, "", ...BLOCK];
+    for (const lines of [betweenBlock, betweenFail]) {
+      const parsed = parseRunOutput(withSummary(lines, 1, 1));
+      expect(parsed.hookPaired).toEqual([]);
+      expect(parsed.entries).toEqual([KEY, `${FILE}: load error #1`]);
+    }
+  });
+
+  test("one annotation, two blocks: only the block directly under the annotation is hook-paired", () => {
+    const lines = [
+      HEADER,
+      FAIL_LINE,
+      ANNOTATION,
+      "",
+      ...BLOCK,
+      "# Unhandled error between tests",
+      "-------------------------------",
+      "error: second unhandled",
+      "-------------------------------",
+      "",
+    ];
+    const parsed = parseRunOutput(withSummary(lines, 1, 2));
+    expect(parsed.hookPaired).toEqual([KEY]);
+    expect(parsed.entries).toEqual([KEY, `${FILE}: load error #1`]);
+  });
+
+  test("a GHA-framed `(fail)` line still pairs its annotated block — the classifier reads the same stripped lines as the main loop", () => {
+    const lines = [HEADER, `::group::${FAIL_LINE}`, ANNOTATION, "", ...BLOCK];
+    const parsed = parseRunOutput(withSummary(lines, 1, 1));
+    expect(parsed.hookPaired).toEqual([KEY]);
+    expect(parsed.entries).toEqual([KEY]);
+    expect(runIsAccountable(parsed)).toBe(true);
+  });
+});
+
+describe("parseRunOutput (a late-settling hook — real bun output, #1850)", () => {
+  // Measured bun 1.4.2, win32, `--timeout 300`: an afterEach that sleeps 600 ms
+  // then throws, under a describe, with a slow sibling test that keeps the run
+  // alive. The rejection lands between tests → bun prints the annotation and
+  // the unhandled block under the annotated test's `(fail)` line — for a
+  // failing test and for a PASSING one alike.
+  const tmpDirs: string[] = [];
+  afterEach(() => {
+    for (const d of tmpDirs.splice(0)) spawnSync("cmd", ["/c", "rmdir", "/s", "/q", d]);
+  });
+  const HEAD = "import { test, expect, describe, afterEach } from 'bun:test';\n";
+  const SCOPED =
+    "describe('hook outlives the timeout', () => {\n" +
+    "  afterEach(async () => { await Bun.sleep(600); throw new Error('afterEach cleanup failed late'); });\n";
+  const SIBLING =
+    "test('slow sibling keeps the run alive', async () => { await Bun.sleep(2500); expect(1).toBe(1); });\n";
+  const FAILING = "  test('fails then hook rejects late', () => { expect(1).toBe(2); });\n";
+  const PASSING = "  test('passes then hook rejects late', () => { expect(1).toBe(1); });\n";
+
+  function tree(body: string): string {
+    const d = mkdtempSync(join(tmpdir(), "strict-bun-hook-"));
+    tmpDirs.push(d);
+    writeFileSync(join(d, "hooked.test.ts"), body, "utf-8");
+    return d;
+  }
+  function bunOutput(d: string): string {
+    const r = spawnSync(process.execPath, ["test", d, "--timeout", "300"], { encoding: "utf-8" });
+    return (r.stdout ?? "") + (r.stderr ?? "");
+  }
+
+  test("a failing test whose afterEach rejects after its timeout: the block is hook-paired, no entry is synthesized, the run accounts", () => {
+    const d = tree(`${HEAD}${SCOPED}${FAILING}});\n${SIBLING}`);
+    const parsed = parseRunOutput(bunOutput(d));
+    const fileKey = `${d.replace(/\\/g, "/")}/hooked.test.ts`;
+    const failing = `${fileKey} > hook outlives the timeout > fails then hook rejects late`;
+    expect(parsed.entries).toContain(failing);
+    expect(parsed.entries.some((e) => e.includes(": load error"))).toBe(false);
+    // bun's own counters: 2 fail (the annotated test + the sibling's own 300 ms timeout), 1 error
+    expect(parsed.fail).toBe(2);
+    expect(parsed.error).toBe(1);
+    expect(parsed.hookPaired).toEqual([failing]);
+    expect(accountingParts(parsed)).toEqual({ named: 2, orphan: 0, hookPaired: 1 });
+    expect(runIsAccountable(parsed)).toBe(true);
+  }, 20000);
+
+  test("a PASSING test whose afterEach rejects after its timeout gets its own (fail) line and paired block — still accounted", () => {
+    const d = tree(`${HEAD}${SCOPED}${FAILING}${PASSING}});\n${SIBLING}`);
+    const parsed = parseRunOutput(bunOutput(d));
+    const fileKey = `${d.replace(/\\/g, "/")}/hooked.test.ts`;
+    const failing = `${fileKey} > hook outlives the timeout > fails then hook rejects late`;
+    const passing = `${fileKey} > hook outlives the timeout > passes then hook rejects late`;
+    expect(parsed.entries).toContain(passing);
+    expect(parsed.entries.some((e) => e.includes(": load error"))).toBe(false);
+    // bun 1.4.2: 3 fail (both annotated tests + the sibling's own timeout), 2 errors
+    expect(parsed.fail).toBe(3);
+    expect(parsed.error).toBe(2);
+    expect(parsed.hookPaired).toEqual([failing, passing]);
+    expect(accountingParts(parsed)).toEqual({ named: 3, orphan: 0, hookPaired: 2 });
     expect(runIsAccountable(parsed)).toBe(true);
   }, 20000);
 });
@@ -637,6 +846,7 @@ describe("runIsAccountable (no verdict without accounting)", () => {
     const run: SuiteRun = {
       entries: [],
       embeddedFails: [],
+      hookPaired: [],
       fail: 0,
       error: 0,
       ranLinePresent: false,
@@ -649,6 +859,7 @@ describe("runIsAccountable (no verdict without accounting)", () => {
     const run: SuiteRun = {
       entries: [],
       embeddedFails: [],
+      hookPaired: [],
       fail: 2,
       error: 1,
       ranLinePresent: true,
@@ -663,6 +874,7 @@ describe("runIsAccountable (no verdict without accounting)", () => {
     const run: SuiteRun = {
       entries: ["a", "b", "throws.test.ts: load error #1"],
       embeddedFails: [],
+      hookPaired: [],
       fail: 3,
       error: 1,
       ranLinePresent: true,
@@ -670,6 +882,76 @@ describe("runIsAccountable (no verdict without accounting)", () => {
       raw: "",
     };
     expect(runIsAccountable(run)).toBe(true);
+  });
+  test("hook-paired shape (#1850): named + hookPaired = fail, hookPaired = error → accountable", () => {
+    // the partition-56 shape at its smallest: 2 named fails, 1 hook-paired
+    // block counted in `error` only → fail 2, error 1.
+    const run: SuiteRun = {
+      entries: ["a", "b"],
+      embeddedFails: [],
+      hookPaired: ["a"],
+      fail: 2,
+      error: 1,
+      ranLinePresent: true,
+      envGates: [],
+      raw: "",
+    };
+    expect(runIsAccountable(run)).toBe(true);
+  });
+  test("an error counter that no orphan entry or hook-paired block backs refuses — even when fail is the larger counter (#1850)", () => {
+    // The old `entries === max(fail, error)` accepted this (2 === 2): one
+    // error bun reported had nothing on the parsed side. The error-side
+    // equality refuses it.
+    const run: SuiteRun = {
+      entries: ["a", "b"],
+      embeddedFails: [],
+      hookPaired: [],
+      fail: 2,
+      error: 1,
+      ranLinePresent: true,
+      envGates: [],
+      raw: "",
+    };
+    expect(runIsAccountable(run)).toBe(false);
+  });
+  test("both shapes in one run: the orphan counts in fail AND error, the hook-paired in error only → accountable", () => {
+    const run: SuiteRun = {
+      entries: ["a", "b", "t.test.ts: load error #1"],
+      embeddedFails: [],
+      hookPaired: ["a"],
+      fail: 3,
+      error: 2,
+      ranLinePresent: true,
+      envGates: [],
+      raw: "",
+    };
+    expect(runIsAccountable(run)).toBe(true);
+  });
+  test("fail-side mismatch refuses even when the error side is exact (#1850)", () => {
+    const run: SuiteRun = {
+      entries: ["a", "b", "c"],
+      embeddedFails: [],
+      hookPaired: ["a"],
+      fail: 2,
+      error: 1,
+      ranLinePresent: true,
+      envGates: [],
+      raw: "",
+    };
+    expect(runIsAccountable(run)).toBe(false);
+  });
+  test("error-side mismatch refuses even when the fail side is exact (#1850)", () => {
+    const run: SuiteRun = {
+      entries: ["a", "b"],
+      embeddedFails: [],
+      hookPaired: ["a"],
+      fail: 2,
+      error: 2,
+      ranLinePresent: true,
+      envGates: [],
+      raw: "",
+    };
+    expect(runIsAccountable(run)).toBe(false);
   });
 });
 

@@ -128,6 +128,22 @@ export interface SuiteRun {
    * no child run that failed.
    */
   embeddedFails: string[];
+  /**
+   * HOOK-PAIRED `# Unhandled error between tests` blocks (#1850): a test whose
+   * beforeEach/afterEach hook settles AFTER its timeout (measured: an
+   * `afterEach` that throws at 600 ms under `--timeout 300`) makes bun print
+   * the test's `(fail)` line, then the annotation `^ a beforeEach/afterEach
+   * hook timed out for this test.`, then an unhandled block carrying the
+   * hook's own error. bun counts such a block in `error` ONLY, disjoint from
+   * `fail` (partition 56: 68 fail / 9 errors) — unlike a module-load death,
+   * counted in BOTH counters. The annotated test's `(fail)` entry already
+   * carries the red, so NO entry is synthesized for the block: it is recorded
+   * here, keyed like `entries`, and `runIsAccountable` requires
+   * `orphan + hookPaired === error`. Any block that does not match that exact
+   * shape stays an ORPHAN and keeps today's `<file>: load error #N` entry — a
+   * conservative refusal, never a guess. Empty when the output carries none.
+   */
+  hookPaired: string[];
   /** bun's own summary counters, when present in the output */
   fail: number;
   error: number;
@@ -194,6 +210,47 @@ export function parseEnvGateManifests(raw: string): EnvGateSummaryEntry[] {
 const FILE_HEADER_RE = /^(.+\.test\.[cm]?[jt]sx?):\s*$/;
 const UNHANDLED_RE = /^# Unhandled error between tests/;
 /**
+ * The annotation bun prints right under the `(fail)` line of a test whose
+ * beforeEach/afterEach hook timed out (#1850; measured bun 1.4.2, win32,
+ * partition 56). Only this exact wording can pair a block to a test; any other
+ * text leaves the block an orphan.
+ */
+const HOOK_TIMEOUT_ANNOTATION_RE =
+  /^\s*\^ a beforeEach\/afterEach hook timed out for this test\.\s*$/;
+/** A strict `(fail)` result line — never `(error)`, never `(pass)`. */
+const STRICT_FAIL_LINE_RE = /^\(fail\)\s*(.+?)\s*(?:\[[\d.]+m?s\])?\s*$/;
+
+/** Index of the nearest non-blank line strictly above `index`, or -1. */
+function nearestNonBlankAbove(lines: string[], index: number): number {
+  for (let i = index - 1; i >= 0; i--) if (lines[i].trim() !== "") return i;
+  return -1;
+}
+
+/**
+ * The test name a `# Unhandled error between tests` block at `blockIndex` is
+ * HOOK-PAIRED with, or null when the block is an ORPHAN (#1850).
+ *
+ * Hook-paired = the two measured lines are both there, in order: the nearest
+ * non-blank line above the block is the hook-timeout annotation, and the
+ * nearest non-blank line above THAT is a `(fail)` line naming the test. Every
+ * other layout — no annotation, a blank-separated stranger in between, an
+ * annotation with no `(fail)` above, an `(error)` or `(pass)` line above —
+ * is an orphan, and an orphan synthesizes a load-error entry exactly as
+ * before, so an unrecognised block refuses rather than accounts.
+ *
+ * Only the top-level run is classified: a block inside an echo or a bare-banner
+ * child run follows the child-run rules (its counters are not the top-level's).
+ */
+function hookPairedTest(lines: string[], blockIndex: number): string | null {
+  const annotationAt = nearestNonBlankAbove(lines, blockIndex);
+  if (annotationAt < 0) return null;
+  if (!HOOK_TIMEOUT_ANNOTATION_RE.test(withoutGhaGroupPrefix(lines[annotationAt]))) return null;
+  const failAt = nearestNonBlankAbove(lines, annotationAt);
+  if (failAt < 0) return null;
+  const m = withoutGhaGroupPrefix(lines[failAt]).match(STRICT_FAIL_LINE_RE);
+  return m ? m[1] : null;
+}
+/**
  * GitHub Actions group framing. On a GHA runner (measured: macOS shard,
  * 24/11, bun 1.4.0) the child bun prefixes each file header with
  * `::group::`, so the raw line is `::group::b.test.ts:` — FILE_HEADER_RE
@@ -238,6 +295,13 @@ function lastSummaryMatch(raw: string, re: RegExp): string | null {
  *    by name instead of silently vanishing the whole file (the green-verdict
  *    defect the review measured: a broken import turns every test of the
  *    file into "resolved").
+ *
+ * The unhandled block has a SECOND shape, hook-paired (#1850), and it
+ * synthesizes nothing: `(fail) name` → `^ a beforeEach/afterEach hook timed
+ * out for this test.` → the block, the hook's late error. bun counts it in
+ * `error` only, and the test's own `(fail)` entry already carries the red.
+ * `hookPairedTest` tells the two apart; whatever it does not recognise is a
+ * module-load-shaped orphan and keeps its synthesized entry.
  *
  * A nested `bun test` run is NOT the top-level population (#1837) — bun's
  * summary counters describe the top-level run only. Two shapes are measured on
@@ -290,6 +354,7 @@ interface BlockOrigin {
 export function parseRunOutput(raw: string): SuiteRun {
   const entries: string[] = [];
   const embeddedFails: string[] = [];
+  const hookPaired: string[] = [];
   const entryOrigins: BlockOrigin[] = [];
   const lines = raw.split(/\r?\n/);
   // The top-level run prints its `Ran` line LAST: every earlier `Ran` line
@@ -378,6 +443,14 @@ export function parseRunOutput(raw: string): SuiteRun {
     }
     if (UNHANDLED_RE.test(line)) {
       if (currentFile === "") continue; // stray block with no owning file — unkeyable
+      // Hook-paired (#1850): the block is the late error of the annotated
+      // test's own hook. No entry — that test's `(fail)` line above is already
+      // one. Everything else is an orphan and keeps the synthesized entry.
+      const paired = hookPairedTest(lines, i);
+      if (paired !== null) {
+        hookPaired.push(`${currentFile} > ${paired}`);
+        continue;
+      }
       loadErrorsInFile += 1;
       entries.push(`${currentFile}: load error #${loadErrorsInFile}`);
       entryOrigins.push(origin);
@@ -408,6 +481,7 @@ export function parseRunOutput(raw: string): SuiteRun {
   return {
     entries,
     embeddedFails,
+    hookPaired,
     fail,
     error,
     ranLinePresent,
@@ -416,14 +490,52 @@ export function parseRunOutput(raw: string): SuiteRun {
   };
 }
 
+/** The three populations `runIsAccountable` compares (see `accountingParts`). */
+export interface AccountingParts {
+  /** named fails: every entry that is not a load-error entry */
+  named: number;
+  /** synthesized `<file>: load error #N` entries — module-load deaths AND every unrecognised block */
+  orphan: number;
+  /** hook-paired blocks (#1850), recorded in `hookPaired`, never entries */
+  hookPaired: number;
+}
+
 /**
- * The completeness gate: parsed entries must account for bun's own counters.
- * bun 1.3.14 double-counts a module-load death (one `# Unhandled error`
- * block increments BOTH the `fail` and the `error` summary counters —
- * measured on a good+throws tree: "1 pass / 1 fail / 1 error" for exactly
- * one synthesized entry), so the invariant is `entries === max(fail, error)`:
- * N named fails + M load errors must cover the larger of the two counters.
- * A `fail` missing (-1), an absent `Ran` line (truncated output), or a
+ * Split a parsed run into the three populations its two counters are made of.
+ * An entry is a load-error entry by the same substring `entryFile` keys on.
+ */
+export function accountingParts(run: SuiteRun): AccountingParts {
+  const orphan = run.entries.filter((e) => e.includes(": load error")).length;
+  return { named: run.entries.length - orphan, orphan, hookPaired: run.hookPaired.length };
+}
+
+/** The parsed side of an accounting sentence: what the parser read, by shape. */
+function accountingDetail(run: SuiteRun): string {
+  const { named, orphan, hookPaired } = accountingParts(run);
+  return `${run.entries.length} entries = ${named} named + ${orphan} load-error/orphan; ${hookPaired} hook-paired block(s) not counted`;
+}
+
+/**
+ * The completeness gate: the parser must account for EACH of bun's own
+ * counters, by shape.
+ *
+ *  - A module-load death prints an unhandled block and increments BOTH the
+ *    `fail` and the `error` summary counter (measured bun 1.3.14 on a
+ *    good+throws tree: "1 pass / 1 fail / 1 error" for exactly one synthesized
+ *    entry): it is an ORPHAN entry, so it must appear on both sides.
+ *  - A hook-paired block (#1850) increments `error` ONLY, disjoint from `fail`
+ *    (measured bun 1.4.2, partition 56: 68 fail / 9 errors for 68 named fails
+ *    and 9 blocks): it is recorded in `hookPaired`, never an entry.
+ *
+ * So the invariant is two equalities: `named + orphan === fail` and
+ * `orphan + hookPaired === error`. Until #1850 the gate compared entries with
+ * `max(fail, error)`, which is the same statement when every block is a
+ * module-load death, refused every hook-paired run (77 entries against a max
+ * of 68) and, by the same formula, let an `error` counter that no entry
+ * backed pass whenever `fail` was the larger number (pinned: both are
+ * refusals now).
+ *
+ * A `fail` missing (-1), an absent `Ran` line (truncated output), or either
  * mismatch means the parser and bun disagree about what failed — no verdict
  * can be drawn (exit 3), exactly like a wall-clock kill. Trusting a parser
  * over the producer's own summary is how a truncated output turns into a
@@ -432,7 +544,8 @@ export function parseRunOutput(raw: string): SuiteRun {
 export function runIsAccountable(run: SuiteRun): boolean {
   if (!run.ranLinePresent) return false;
   if (run.fail < 0) return false;
-  return run.entries.length === Math.max(run.fail, run.error);
+  const { named, orphan, hookPaired } = accountingParts(run);
+  return named + orphan === run.fail && orphan + hookPaired === run.error;
 }
 
 /**
@@ -932,6 +1045,21 @@ function printEmbeddedFails(index: number, total: number, parsed: SuiteRun): voi
 }
 
 /**
+ * Name the hook-paired blocks a partition carried (#1850): their errors are
+ * folded into the annotated tests' own entries, so without this line a
+ * partition that accounts says "N fail entries" and nothing about them.
+ */
+function printHookPairedBlocks(index: number, total: number, parsed: SuiteRun): void {
+  if (parsed.hookPaired.length === 0) return;
+  process.stdout.write(
+    `[STRICT]   ${parsed.hookPaired.length} hook-timeout block(s) read and NOT counted ` +
+      `(partition ${index + 1}/${total}: a beforeEach/afterEach hook settled after its timeout — ` +
+      "the annotated test's own entry carries the red):\n"
+  );
+  for (const n of parsed.hookPaired) process.stdout.write(`[STRICT]     · ${n}\n`);
+}
+
+/**
  * A crashed or unaccountable partition refuses the verdict AND names itself:
  * its keys are unknown (a crash can hide any number of fails), so the runner
  * must never let the remaining partitions' green stand in for the whole. The
@@ -1120,7 +1248,7 @@ function mainPartitioned(argv: string[], n: number, deps: PartitionDeps): number
         i,
         partitions.length,
         partitions[i],
-        `entries (${parsed.entries.length}) do not account for bun's counters (fail=${parsed.fail}, error=${parsed.error}, ran-line ${parsed.ranLinePresent ? "present" : "ABSENT"})${embeddedCountDetail(parsed)}`,
+        `parsed ${accountingDetail(parsed)} — does not account for bun's counters (fail=${parsed.fail}, error=${parsed.error}, ran-line ${parsed.ranLinePresent ? "present" : "ABSENT"})${embeddedCountDetail(parsed)}`,
         run.raw
       );
       return 3;
@@ -1201,6 +1329,7 @@ function mainPartitioned(argv: string[], n: number, deps: PartitionDeps): number
       `[STRICT] partition ${i + 1}/${partitions.length} done in ${ms} ms — ${parsed.entries.length} fail entr(ies)\n`
     );
     printEmbeddedFails(i, partitions.length, parsed);
+    printHookPairedBlocks(i, partitions.length, parsed);
   }
 
   const observed = [...new Set(observedPerPartition.flat())].sort();
@@ -1362,7 +1491,7 @@ export function main(
   const parsed1 = parseRunOutput(run1.raw);
   if (!runIsAccountable(parsed1)) {
     process.stdout.write(
-      `[STRICT] 🔴 NO VERDICT — parsed entries (${parsed1.entries.length}) do not account for bun's own counters (fail=${parsed1.fail}, error=${parsed1.error}, ran-line ${parsed1.ranLinePresent ? "present" : "ABSENT"}${embeddedCountDetail(parsed1)}).\n[STRICT]   A gap means the parser is blind to a failure shape (module-load death, truncated output past maxBuffer) — trusting it would print a false green. Fix the parser, re-run.\n`
+      `[STRICT] 🔴 NO VERDICT — parsed ${accountingDetail(parsed1)} — does not account for bun's own counters (fail=${parsed1.fail}, error=${parsed1.error}, ran-line ${parsed1.ranLinePresent ? "present" : "ABSENT"}${embeddedCountDetail(parsed1)}).\n[STRICT]   A gap means the parser is blind to a failure shape (module-load death, truncated output past maxBuffer) — trusting it would print a false green. Fix the parser, re-run.\n`
     );
     return 3;
   }
@@ -1414,7 +1543,7 @@ export function main(
       const parsed2 = parseRunOutput(run2.raw);
       if (!runIsAccountable(parsed2)) {
         process.stdout.write(
-          `[STRICT] 🔴 NO VERDICT — the confirmation pass is unaccountable (fail=${parsed2.fail}, error=${parsed2.error}, ran-line ${parsed2.ranLinePresent ? "present" : "ABSENT"}${embeddedCountDetail(parsed2)}).\n`
+          `[STRICT] 🔴 NO VERDICT — the confirmation pass is unaccountable: parsed ${accountingDetail(parsed2)} — bun's counters say fail=${parsed2.fail}, error=${parsed2.error}, ran-line ${parsed2.ranLinePresent ? "present" : "ABSENT"}${embeddedCountDetail(parsed2)}.\n`
         );
         return 3;
       }
