@@ -259,7 +259,9 @@ disarm-probe gap is where it hurt (#1826). ai-01 measured the wider scope (revie
 real recovery, a step still dead at the next episode's first probe climbs from the kept count
 (`count=3 ttl=60min` on this head, `count=1 ttl=10min` on `main`, probe P1), and a deeper pin yields
 to a step that recovered for real once the stamp post-dates the pin (probe P2). A never-failed
-step still never stamps (#625). Kill switch: `CLAUDISH_FAILOVER_GAP_STAMP=0`, read on every call —
+step still never stamps (#625). A reset that erased at least one record now logs one `[Failover]
+reset <role>: erased N step records — gapErased marker left (count kept)` line (#1836); a reset that
+erases nothing logs none. Kill switch: `CLAUDISH_FAILOVER_GAP_STAMP=0`, read on every call —
 the plain wipe returns and a leftover marker is honoured no more. The name is injected by
 `docker-compose.yml` (#310), so a value reaches a container only at its recreate; reverting through
 the switch is a drained recreate too. Activation on the hub is a drained recreate (under the 17/12

@@ -1498,13 +1498,27 @@ export function resetAllStepFailures(role: FailoverRole): void {
   if (!arr) return;
   const stamp = gapStampEnabled();
   const plain = (): StepFailure => ({ count: 0, lastFailure: new Date(0) });
+  // #1836: records THIS call turns into `gapErased` markers (a record already
+  // erased is left whole; none is marked with the switch off).
+  let erased = 0;
   const kept = arr.map((f): StepFailure => {
     if (f.walkMark === true) return f;
     // An already-erased record is left whole: a second reset must not re-stamp
     // the same erasure nor overwrite the count it kept.
     if (f.count === 0) return stamp || f.gapErased !== true ? f : plain();
-    return stamp ? { ...plain(), gapErased: true, erasedCount: f.count } : plain();
+    if (!stamp) return plain();
+    erased++;
+    return { ...plain(), gapErased: true, erasedCount: f.count };
   });
+  // #1836: the reset was silent, so the hub log could not say WHICH nominal
+  // success wiped a step's record (#1826 review note 6). Exactly one line per
+  // reset that erased at least one record; a reset that erases nothing says
+  // nothing.
+  if (erased > 0) {
+    logStderr(
+      `[Failover] reset ${role}: erased ${erased} step record${erased === 1 ? "" : "s"} — gapErased marker left (count kept)`
+    );
+  }
   if (!kept.some((f) => f.count > 0 || f.gapErased === true)) {
     stepFailures.delete(role);
     return;

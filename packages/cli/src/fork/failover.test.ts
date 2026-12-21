@@ -3289,6 +3289,24 @@ describe("#619 — dwell pin yields to a recovered EARLIER cascade step", () => 
       delete process.env.CLAUDISH_FAILOVER_GAP_STAMP;
     }
   });
+
+  // #1836 — review note 6: the reset says so, once, with the role and the count.
+  it("#1836: a reset that erases records logs ONE [Failover] line (role + count); a reset with nothing to erase logs none", () => {
+    const none = captureStderr(() => resetAllStepFailures("sonnet")); // no record at all
+    expect(none.filter((w) => w.includes("[Failover] reset")).length).toBe(0);
+    captureStderr(() => {
+      markStepFailed("sonnet", 0, "dead"); // count 1 → erased
+      markStepFailed("sonnet", 1, "dead"); // count 1 → erased
+    });
+    const writes = captureStderr(() => resetAllStepFailures("sonnet"));
+    const lines = writes.filter((w) => w.includes("[Failover] reset"));
+    expect(lines.length).toBe(1); // exactly one, for TWO erased records
+    expect(lines[0]).toContain("reset sonnet: erased 2 step records");
+    // Nothing left to erase (both records are already `gapErased`, left
+    // whole) → no line.
+    const again = captureStderr(() => resetAllStepFailures("sonnet"));
+    expect(again.filter((w) => w.includes("[Failover] reset")).length).toBe(0);
+  });
 });
 
 // #91 — damp the nominal/substitute flap: grace before arming, and a short
