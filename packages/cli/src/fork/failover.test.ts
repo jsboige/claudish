@@ -3307,6 +3307,45 @@ describe("#619 — dwell pin yields to a recovered EARLIER cascade step", () => 
     const again = captureStderr(() => resetAllStepFailures("sonnet"));
     expect(again.filter((w) => w.includes("[Failover] reset")).length).toBe(0);
   });
+
+  // #1836 (ai-01 first-reader review 7902601956, proposed): the count is
+  // RECORDS erased — not episodes, and a walk-mark record is kept and never
+  // counted; the switch-off wipe leaves no marker and says nothing; ONE record
+  // is singular.
+  it("#1836 (review): erased counts records, not episodes nor walk-marks; switch off says nothing; one record is singular", () => {
+    captureStderr(() => {
+      markStepFailed("sonnet", 0, "dead"); // count 1
+      clock += 10 * 60 * 1000 + 1;
+      markStepFailed("sonnet", 0, "dead again"); // count 2 — a second EPISODE, still ONE record
+      markStepFailed("sonnet", 1, "dead"); // count 1 — a second record
+      markStepFailed("sonnet", 2, "plan wall", undefined, { walkMark: true }); // kept, never counted
+    });
+    const writes = captureStderr(() => resetAllStepFailures("sonnet"));
+    const lines = writes.filter((w) => w.includes("[Failover] reset"));
+    expect(lines.length).toBe(1);
+    expect(lines[0]).toContain(
+      "[Failover] reset sonnet: erased 2 step records — gapErased marker left (count kept)"
+    );
+    // ONE record erased → the singular.
+    const one = captureStderr(() => {
+      markStepFailed("sonnet", 1, "dead");
+      resetAllStepFailures("sonnet");
+    });
+    expect(one.filter((w) => w.includes("[Failover] reset")).map((w) => w.trim())).toEqual([
+      "[claudish] [Failover] reset sonnet: erased 1 step record — gapErased marker left (count kept)",
+    ]);
+    // Switch OFF: no marker is left, so nothing is said.
+    process.env.CLAUDISH_FAILOVER_GAP_STAMP = "0";
+    try {
+      const off = captureStderr(() => {
+        markStepFailed("sonnet", 1, "dead");
+        resetAllStepFailures("sonnet");
+      });
+      expect(off.filter((w) => w.includes("[Failover] reset")).length).toBe(0);
+    } finally {
+      delete process.env.CLAUDISH_FAILOVER_GAP_STAMP;
+    }
+  });
 });
 
 // #91 — damp the nominal/substitute flap: grace before arming, and a short

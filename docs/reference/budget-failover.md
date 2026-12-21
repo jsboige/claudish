@@ -269,12 +269,19 @@ freeze: merge allowed, deploy on the user's GO).
 
 Pins: `failover.test.ts` "#619 — …" → the six "#1826:" tests (the rebuilt gap, the ladder, the #625
 control — one clock tick between the pin and the success, so only #625 itself can hold it —, the kill
-switch, two resets with no success between keep the count, the ladder honours the switch) and
-`proxy-server-dwell-pin-route.test.ts` R3. Mutants: the gap-erased branch removed from
+switch, two resets with no success between keep the count, the ladder honours the switch), the two
+"#1836:" tests (a reset that erases two records logs ONE line naming the role and the count, none
+when nothing is erased or the records are already erased; the review pin: the count is RECORDS, not
+episodes — a walk-mark record never counts —, the switch off says nothing, ONE record is singular)
+and `proxy-server-dwell-pin-route.test.ts` R3. Mutants: the gap-erased branch removed from
 `resetStepSuccess` ⇒ 2 pins red (the yield test and R3); the kept count dropped ⇒ 2 (the two ladder
 asserts); no marker left ⇒ 3; an already-erased record wiped plain at a second reset ⇒ 1 (the
 two-resets pin); the ladder ignoring the switch with the marker left always ⇒ 1 (the switch-off pin);
-the #625 guard dropped ⇒ 2 (the #625 control and the kill switch).
+the #625 guard dropped ⇒ 2 (the #625 control and the kill switch); on the #1836 line: the call
+removed ⇒ 1 (the #1836 pin alone); against the review pin alone, 1 each: episodes summed instead
+of records, always plural, counted before the switch-off return, a kept walk-mark record counted,
+the tail wording changed; the walk-mark guard removed outright ⇒ 5 (the review pin and the four
+#1124 bench pins).
 
 **Composition with #1825 (yield cooldown, not coded yet):** the cooldown suppresses REPEATED yields;
 this fix creates the FIRST one after a gap reset. The #1825 cooldown must not cover that first yield
