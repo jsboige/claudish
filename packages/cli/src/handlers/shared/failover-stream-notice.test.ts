@@ -337,7 +337,10 @@ describe("#229 — notice ingress policy", () => {
     const header = out.headers.get(NOTICE_HEADER);
     expect(header).toBeTruthy();
     expect(noticeFromHeaderValue(header!)).toContain("[claudish]");
-    // Dedup still consumed the notice: a second response gets neither.
+    // #1840: the header is per-response metadata — the SECOND response of the
+    // same session, same step, is announced too, with the same facts. (Until
+    // #1840 this asserted the opposite: the in-content banner's per-session
+    // dedup reached this channel, and the substitute then served silently.)
     const again = await applyFailoverNotices(
       armedResponse(true, TEXT_STREAM),
       "sonnet",
@@ -345,14 +348,17 @@ describe("#229 — notice ingress policy", () => {
       true,
       noticePolicyForIngress("/v1/chat/completions")
     );
-    expect(again.headers.get(NOTICE_HEADER)).toBeNull();
+    expect(await again.text()).toBe(TEXT_STREAM);
+    expect(noticeFromHeaderValue(again.headers.get(NOTICE_HEADER)!)).toBe(noticeFromHeaderValue(header!));
   });
 
   // ─── #1515 — a walk-served record on each ingress ──────────────────────────
   // The walk writes no arm, so nothing here is "armed": the record alone is the
-  // licence. The header channel needs no session, but its fallback is keyed on
-  // the ABSENCE of one and nothing else (review of #1522, non-blocking finding
-  // 1): a named session keeps the one-notice-per-step dedup an armed cascade has.
+  // licence. The header channel needs no session. Its fallback was keyed on the
+  // ABSENCE of one (review of #1522, non-blocking finding 1: a named session
+  // kept the one-notice-per-step dedup an armed cascade has) until #1840 — a
+  // named session is announced on every response as well; the dedup stays with
+  // the in-content banner.
   describe("#1515 — a walk-served record on each ingress", () => {
     const WALK_REC = {
       role: "sonnet" as const,
@@ -386,7 +392,7 @@ describe("#229 — notice ingress policy", () => {
       expect(again.headers.get(NOTICE_HEADER)).toBeTruthy();
     });
 
-    test("OpenAI ingress, NAMED session: the per-step dedup holds — no fallback header on the second response", async () => {
+    test("OpenAI ingress, NAMED session: the walk header rides EVERY response (#1840)", async () => {
       reset();
       const first = await applyFailoverNotices(
         armedResponse(true, TEXT_STREAM),
@@ -407,9 +413,12 @@ describe("#229 — notice ingress policy", () => {
         undefined,
         WALK_REC
       );
-      // `consumeStreamNotice` returned null — already announced — and that null
-      // is NOT re-served by the anonymous fallback.
-      expect(second.headers.get(NOTICE_HEADER)).toBeNull();
+      // #1840: `consumeStreamNotice` answers null here — depth already
+      // announced — and that mark is the BANNER's bound: the header channel
+      // builds the walk's text for this response too. (Until #1840 this
+      // asserted `toBeNull()`.)
+      expect(await second.text()).toBe(TEXT_STREAM);
+      expect(noticeFromHeaderValue(second.headers.get(NOTICE_HEADER)!)).toContain("for this request only");
     });
 
     test("native ingress, ANONYMOUS and streamed: no banner — the no-session skip is unchanged in content", async () => {
@@ -805,5 +814,249 @@ describe("#1588 — anonymous OpenAI-ingress NON-streamed responses leave a reco
     expect(await r.json()).toEqual(MESSAGE);
     // An arm spends nothing: there is no recovery entry to debit.
     expect(isRecovering("opus")).toBe(false);
+  });
+});
+
+// ─── #1840: the header channel announces EVERY substituted streamed response ───
+//
+// Field report (EPITA judge, 21/12 00:01:21Z): a walked STREAMED answer on
+// /v1/chat/completions arrived with no notice header — the served model was named
+// in the body only. Read in the code at `c7c373ad6`: a request WITH a session took
+// `consumeStreamNotice`, whose per-session, per-step dedup (`announceDepthOnce`)
+// answers null once `walk:<step>` is marked for that session, and the anonymous
+// fallback (#1515) runs only WITHOUT a session. So the second walked response of
+// a named session carried no header. Whether the reported call was a dedup hit is
+// supposed, not reproduced; the code path is certain, and is reproduced here on
+// the unmodified branch before the fix.
+//
+// The dedup exists to bound the in-content banner storm (#1515). A response
+// header is per-response metadata — a strict client reads it per answer — so it
+// rides EVERY substituted streamed response, named session or not.
+describe("#1840 — the header channel carries the notice on every substituted streamed response, named session or not", () => {
+  const oai = noticePolicyForIngress("/v1/chat/completions");
+  const native = noticePolicyForIngress("/v1/messages");
+  const WALK_REC: ServedStepRecord = {
+    role: "sonnet",
+    step: { target: "ds@deepseek-flash", label: "deepseek-flash", direction: "degraded" },
+    stepIndex: 0,
+    walk: { triggerStatus: 529 },
+  };
+  const OPUS_CASCADE = {
+    CLAUDISH_FAILOVER_OPUS: "qwen-token-plan@qwen3.8-max>gc@glm-5.2>deepseek@deepseek-payg",
+    CLAUDISH_FAILOVER_OPUS_LABEL: "Qwen 3.8 Max>GLM-5.2>DeepSeek PAYG",
+    CLAUDISH_FAILOVER_OPUS_DIRECTION: "degraded>degraded>improved",
+    CLAUDISH_FAILOVER_AUTO: "1",
+  } as NodeJS.ProcessEnv;
+  const ARMED_REC: ServedStepRecord = {
+    role: "opus",
+    step: { target: "qwen-token-plan@qwen3.8-max", label: "Qwen 3.8 Max", direction: "degraded" },
+    stepIndex: 0,
+  };
+  const realNow = Date.now;
+  afterEach(() => {
+    Date.now = realNow;
+    resetFailoverForTests();
+  });
+  const sse = (): Response =>
+    new Response(streamFrom(TEXT_STREAM), {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  const headerText = (r: Response): string | null => {
+    const raw = r.headers.get(NOTICE_HEADER);
+    return raw === null ? null : noticeFromHeaderValue(raw);
+  };
+  const resetWalk = () =>
+    resetFailoverForTests({ CLAUDISH_FAILOVER_SONNET: "s0@x>s1@y", CLAUDISH_FAILOVER_AUTO: "1" });
+
+  /** Armed on a wall at `t0`, nominal answers 11 min later: the role RECOVERS
+   * with the full budget of RECOVERY_CONDENSATIONS (3) notices. */
+  function armThenRecover(): void {
+    let clock = 1_000_000;
+    Date.now = () => clock;
+    resetFailoverForTests();
+    initFailover(OPUS_CASCADE);
+    armFailover("opus", "weekly wall");
+    clock += 11 * 60 * 1000;
+    isFailoverActive("opus");
+    onNominalSuccess("opus");
+    expect(isRecovering("opus")).toBe(true);
+  }
+
+  /** Spend the recovery budget through the builder itself and count how many
+   * notices it still holds — the only reading of `remaining` a test has. */
+  function recoveryNoticesLeft(): number {
+    let n = 0;
+    for (let i = 0; i < 10; i++) {
+      if (buildFailoverNotice("opus")?.includes("back on the nominal Opus")) n++;
+      else break;
+    }
+    return n;
+  }
+
+  // ── The acceptance's three pins ──
+
+  test("pin 1: header channel, NAMED session, two streamed walked responses → BOTH carry the header; the body stays the model's", async () => {
+    resetWalk();
+    const first = await applyFailoverNotices(sse(), "sonnet", "sess-1840", true, oai, undefined, WALK_REC);
+    const second = await applyFailoverNotices(sse(), "sonnet", "sess-1840", true, oai, undefined, WALK_REC);
+    const firstText = headerText(first);
+    const secondText = headerText(second);
+    expect(firstText).toContain("deepseek-flash");
+    expect(firstText).toContain("for this request only");
+    expect(secondText).toContain("for this request only"); // positive control …
+    expect(secondText).toBe(firstText); // … then: the same facts, the same text
+    expect(await second.text()).toBe(TEXT_STREAM); // the header announces; the content is untouched
+    // The announcement changes nothing in the failover state (#299 B).
+    expect(isFailoverActive("sonnet")).toBe(false);
+  });
+
+  test("pin 2: /v1/messages, the same sequence → the banner rides block 0 ONCE, and never the header", async () => {
+    resetWalk();
+    const first = await applyFailoverNotices(
+      sse(),
+      "sonnet",
+      "sess-1840-native",
+      true,
+      native,
+      undefined,
+      WALK_REC
+    );
+    const firstBody = await first.text();
+    expect(firstBody).toContain("for this request only");
+    expect(first.headers.get(NOTICE_HEADER)).toBeNull();
+    // The next walked turn of the same session, same step: the model's own bytes.
+    const second = await applyFailoverNotices(
+      sse(),
+      "sonnet",
+      "sess-1840-native",
+      true,
+      native,
+      undefined,
+      WALK_REC
+    );
+    expect(await second.text()).toBe(TEXT_STREAM);
+    expect(second.headers.get(NOTICE_HEADER)).toBeNull();
+  });
+
+  test("pin 3: header channel, NAMED session, recovering role → the one per-session note, and NO recovery unit spent", async () => {
+    armThenRecover();
+    const first = await applyFailoverNotices(sse(), "opus", "sess-1840-rec", true, oai);
+    expect(headerText(first)).toContain("back on the nominal Opus");
+    await first.text();
+    // Every later streamed response of that session: the nominal serves, the
+    // session has been told — nothing to say.
+    for (let i = 0; i < 5; i++) {
+      const r = await applyFailoverNotices(sse(), "opus", "sess-1840-rec", true, oai);
+      expect(headerText(r)).toBeNull();
+      await r.text();
+    }
+    // The recovery entry survives …
+    expect(isRecovering("opus")).toBe(true);
+    // … with its budget WHOLE: three notices, the fourth finds the entry gone.
+    expect(recoveryNoticesLeft()).toBe(3);
+    expect(isRecovering("opus")).toBe(false);
+  });
+
+  // ── What else the predicate covers ──
+
+  test("an ARMED cascade, NAMED session: two streamed responses → BOTH carry the header naming the step", async () => {
+    Date.now = () => 1_000_000;
+    resetFailoverForTests();
+    initFailover(OPUS_CASCADE);
+    armFailover("opus", "weekly wall");
+    expect(isFailoverActive("opus")).toBe(true);
+    const first = headerText(
+      await applyFailoverNotices(sse(), "opus", "sess-1840-armed", true, oai, undefined, ARMED_REC)
+    );
+    const second = headerText(
+      await applyFailoverNotices(sse(), "opus", "sess-1840-armed", true, oai, undefined, ARMED_REC)
+    );
+    expect(first).toContain("Qwen 3.8 Max");
+    expect(second).toBe(first);
+  });
+
+  // The gate's other arm: a #1490 machine-nominal stand-in with nothing armed.
+  test("a machine-nominal stand-in, NAMED session: two streamed responses → BOTH carry the header naming the stand-in", async () => {
+    resetFailoverForTests();
+    initFailover(OPUS_CASCADE);
+    const STAND_IN: ServedStepRecord = {
+      role: "opus",
+      step: { target: "gpt-6-astra", label: "Astra", direction: "lateral" },
+      stepIndex: -1,
+      machineNominal: { target: "gc@glm-5.2", label: "GLM-5.2" },
+    };
+    expect(isFailoverActive("opus")).toBe(false);
+    const first = headerText(
+      await applyFailoverNotices(sse(), "opus", "sess-1840-standin", true, oai, undefined, STAND_IN)
+    );
+    const second = headerText(
+      await applyFailoverNotices(sse(), "opus", "sess-1840-standin", true, oai, undefined, STAND_IN)
+    );
+    expect(first).toContain("Astra");
+    expect(first).toContain("this machine's own nominal GLM-5.2");
+    expect(second).toBe(first);
+    // Still no diversion and no recovery: the announcement changes nothing.
+    expect(isFailoverActive("opus")).toBe(false);
+    expect(isRecovering("opus")).toBe(false);
+  });
+
+  // Recovering role + a substitution serving THIS turn: the recovery note keeps
+  // its first-response place and its once-per-session mark; the later responses
+  // — the stand-in still serving — are substituted responses and are announced
+  // on each, with no unit of the recovery budget spent.
+  test("recovering role with a stand-in serving, NAMED session: recovery note once, then the stand-in on EVERY response, budget whole", async () => {
+    armThenRecover();
+    const RECOVERED_REC: ServedStepRecord = {
+      role: "opus",
+      step: { target: "gpt-6-astra", label: "Astra", direction: "lateral" },
+      stepIndex: -1,
+      machineNominal: { target: "gc@glm-5.2", label: "GLM-5.2" },
+    };
+    const first = headerText(
+      await applyFailoverNotices(sse(), "opus", "sess-1840-rec2", true, oai, undefined, RECOVERED_REC)
+    );
+    expect(first).toContain("back on the nominal Opus");
+    for (let i = 0; i < 3; i++) {
+      const r = await applyFailoverNotices(sse(), "opus", "sess-1840-rec2", true, oai, undefined, RECOVERED_REC);
+      expect(headerText(r)).toContain("Astra");
+      await r.text();
+    }
+    expect(isRecovering("opus")).toBe(true);
+    expect(recoveryNoticesLeft()).toBe(3);
+  });
+
+  // The dedup belongs to the in-content banner alone: a header response must not
+  // mark the session, or it would silence the banner the agent loop still needs.
+  test("a header-channel response spends none of the banner's dedup: the session's first /v1/messages banner still fires", async () => {
+    resetWalk();
+    for (let i = 0; i < 2; i++) {
+      const r = await applyFailoverNotices(sse(), "sonnet", "sess-1840-mixed", true, oai, undefined, WALK_REC);
+      expect(headerText(r)).toContain("for this request only");
+      await r.text();
+    }
+    const banner = await applyFailoverNotices(
+      sse(),
+      "sonnet",
+      "sess-1840-mixed",
+      true,
+      native,
+      undefined,
+      WALK_REC
+    );
+    const body = await banner.text();
+    expect(body).not.toBe(TEXT_STREAM);
+    expect(body).toContain("for this request only");
+    // … once: the next /v1/messages turn of that session is the model's own.
+    const again = await applyFailoverNotices(
+      sse(),
+      "sonnet",
+      "sess-1840-mixed",
+      true,
+      native,
+      undefined,
+      WALK_REC
+    );
+    expect(await again.text()).toBe(TEXT_STREAM);
   });
 });

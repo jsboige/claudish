@@ -27,6 +27,7 @@ import {
   buildFailoverNotice,
   consumeStreamNotice,
   isFailoverActive,
+  namedStreamNoticeTextForHeader,
   walkNoticeTextForAnonymous,
 } from "../../fork/failover.js";
 import { isClientGoneResponse } from "./client-gone.js";
@@ -289,7 +290,9 @@ function anonymousHeaderNoticeText(
  * `inContent: false` (the OpenAI-compatible ingress, #229): the content is left
  * EXACTLY the model's own — the notice rides the NOTICE_HEADER response header
  * instead, so an empty model output stays visibly empty for a programmatic
- * consumer instead of being masked by the notice-as-answer.
+ * consumer instead of being masked by the notice-as-answer. On that channel a
+ * substitution is announced on EVERY streamed response, named session or not
+ * (#1840): the one-notice-per-step dedup above is the in-content banner's rule.
  *
  * Centralized here (not in ComposedHandler) so it also covers NativeHandler
  * responses — the recovery case, where the nominal (Opus) is back, must be
@@ -320,17 +323,19 @@ export async function applyFailoverNotices(
     // #1515: the header channel is per-response metadata and needs no session
     // — a WALK-served ANONYMOUS request (the OpenAI ingress, whose consumers
     // send no `metadata.user_id`) must still say the model changed, and
-    // `consumeStreamNotice` returns null at its no-session skip. The fallback
-    // is keyed on the ABSENCE of a session and nothing else: a named session
-    // keeps that function's one-notice-per-step dedup exactly as an armed
-    // cascade does (a `null` from an already-announced depth is not re-served).
-    // The in-content banner keeps the no-session skip — there the per-session
-    // dedup is the only thing bounding the storm.
-    const text =
-      consumeStreamNotice(role, sessionKey, nominalBucket, served) ??
-      (sessionKey === null && !policy.inContent
+    // `consumeStreamNotice` returns null at its no-session skip.
+    // #1840: on that channel a substitution is announced on EVERY streamed
+    // response, session or not — the per-session, per-step dedup of
+    // `announceDepthOnce` bounds the in-content banner alone (there it is the
+    // only thing bounding the storm, and the banner keeps its no-session skip),
+    // and a header response leaves that mark whole. A recovery stays the one
+    // notice keyed on a session: announced to it once, never to an anonymous
+    // header (#1578 A, #1588).
+    const text = !policy.inContent
+      ? sessionKey === null
         ? anonymousHeaderNoticeText(role, nominalBucket, served)
-        : null);
+        : namedStreamNoticeTextForHeader(role, sessionKey, nominalBucket, served)
+      : consumeStreamNotice(role, sessionKey, nominalBucket, served);
     if (!text) return response;
     if (!policy.inContent) {
       return responseWithNoticeHeader(response, text);
