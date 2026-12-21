@@ -131,6 +131,363 @@ describe("parseRunOutput (real bun output)", () => {
     expect(runIsAccountable(parsed)).toBe(true);
     expect(parsed.entries.length).toBe(Math.max(parsed.fail, parsed.error));
   });
+
+  test("a real run with no nested run reports no embedded fail (#1837)", () => {
+    const d = makeTree({
+      "fa.test.ts":
+        "import { test, expect } from 'bun:test';\ntest('fails here', () => { expect(1).toBe(2); });\n",
+      "fb.test.ts":
+        "import { test, expect } from 'bun:test';\ntest('passes', () => { expect(1).toBe(1); });\n",
+    });
+    const parsed = parseRunOutput(realBunOutput(d));
+    expect(parsed.embeddedFails).toEqual([]);
+    expect(parsed.entries.filter((e) => e.endsWith("fa.test.ts > fails here")).length).toBe(1);
+    expect(runIsAccountable(parsed)).toBe(true);
+  });
+
+  test("a nested bun test run inside a failure message is not the top-level population (#1837)", () => {
+    // The behaviour parents' own shape, at the smallest: the parent captures the
+    // child it spawns and asserts on the output, so its failure message IS the
+    // child's run — banner first. The child is named so the top-level run does
+    // not pick it up as a file of its own (bun runs an explicitly passed path
+    // whatever its name: measured 1.4.2).
+    const d = makeTree({
+      "child.fixture.ts":
+        "import { test, expect } from 'bun:test';\ntest('child fails on purpose', () => { expect(1).toBe(2); });\n",
+      "parent.test.ts":
+        "import { test, expect } from 'bun:test';\nimport { spawnSync } from 'node:child_process';\n" +
+        "test('parent spawns child', () => {\n" +
+        "  const r = spawnSync(process.execPath, ['test', import.meta.dir + '/child.fixture.ts'], { encoding: 'utf-8' });\n" +
+        "  expect(r.exitCode, (r.stdout ?? '') + (r.stderr ?? '')).toBe(0);\n" +
+        "});\n",
+    });
+    const parsed = parseRunOutput(realBunOutput(d));
+    expect(
+      parsed.entries.filter((e) => e.endsWith("parent.test.ts > parent spawns child")).length
+    ).toBe(1);
+    expect(parsed.entries.length).toBe(1);
+    // the child's failing test is read, kept, and NOT counted as an entry of
+    // this run (the fixture's name is not `*.test.*`, so the echo carries no
+    // file header the parser keys on — the name alone is kept)
+    expect(parsed.embeddedFails.length).toBe(1);
+    expect(parsed.embeddedFails[0].endsWith("child fails on purpose")).toBe(true);
+    expect(runIsAccountable(parsed)).toBe(true);
+  }, 20000);
+});
+
+describe("parseRunOutput (a nested bun test run is not the top-level population, #1837)", () => {
+  // Shapes measured on the v15 population (bun 1.4.2, win32, partitions 8/10/
+  // 12/15/18/23/24). A behaviour parent spawns `bun --no-env-file test <file>`,
+  // captures it and asserts on the output, so a failing parent prints the WHOLE
+  // child run inside its failure message; the reporter prefixes that message
+  // with `error: `. bun's summary counters describe the top-level run only.
+  const BANNER = "bun test v1.4.2 (744846f84)";
+  const OUTER = "packages\\cli\\src\\credentials.behaviour.test.ts";
+  const OUTER_KEY = "packages/cli/src/credentials.behaviour.test.ts";
+  const CHILD_KEY = "packages/cli/src/credentials.behaviour.test.ts";
+  const SEAT_WT = "D:\\dev\\claudish\\.tmp\\wt-641-r4\\packages\\cli\\src";
+  const GRANDCHILD = `${SEAT_WT}\\credentials.behaviour.test.ts`;
+  const GRANDCHILD_KEY =
+    "D:/dev/claudish/.tmp/wt-641-r4/packages/cli/src/credentials.behaviour.test.ts";
+  const OUTER_TEST = "isolated public-contract behaviour suite";
+  const B90 = "B-90 replaces keys without hydrating env and detects outranking sources";
+  const B95 = "B-95 rejects placeholder keys stored in config and in probe planning";
+
+  /** The tail of an `expect(code, out + err).toBe(0)` failure, after its message. */
+  function outerTail(name: string, dur: string): string[] {
+    return [
+      "",
+      "",
+      "Expected: 0",
+      "Received: 1",
+      "",
+      `      at inCase (${GRANDCHILD}:72:37)`,
+      `      at async <anonymous> (${GRANDCHILD}:142:17)`,
+      `(fail) ${name} [${dur}]`,
+    ];
+  }
+
+  /** A finished run's summary, counters then its `Ran` line. */
+  function summary(pass: number, fail: number, ran: string): string[] {
+    return [` ${pass} pass`, ` ${fail} fail`, " 9 expect() calls", `Ran ${ran}`];
+  }
+
+  /** Pin 1's fixture: one child run, absolute header, one failing test. */
+  function echoWithBanner(): string[] {
+    return [
+      BANNER,
+      `${OUTER}:`,
+      "59 |       const [out, err, code] = await Promise.all([",
+      "64 |       expect(code, out + err).toBe(0);",
+      "                                  ^",
+      `error: ${BANNER}`,
+      "",
+      `${GRANDCHILD}:`,
+      '174 |     put(join(process.env.HOME!, ".claudish", "config.json"), {',
+      '179 |     expect(provider.sourcesOutranking(B, "macOS Keychain")).toEqual([',
+      "                                                                  ^",
+      "error: expect(received).toEqual(expected)",
+      "",
+      `      at <anonymous> (${GRANDCHILD}:179:61)`,
+      `(fail) ${B90} [9.50ms]`,
+      "",
+      " 0 pass",
+      " 12 filtered out",
+      " 1 fail",
+      " 9 expect() calls",
+      "Ran 1 test across 1 file. [817.00ms]",
+      ...outerTail(OUTER_TEST, "3962.72ms"),
+      "(pass) native-anthropic never signs ANTHROPIC_AUTH_TOKEN as an API key [3.73ms]",
+      "",
+      ...summary(1, 1, "2 tests across 1 file. [78.06s]"),
+    ];
+  }
+
+  test("1 — echo with banner: the child's (fail) is kept in embeddedFails, never an entry", () => {
+    const parsed = parseRunOutput(echoWithBanner().join("\n"));
+    expect(parsed.entries).toEqual([`${OUTER_KEY} > ${OUTER_TEST}`]);
+    expect(parsed.embeddedFails).toEqual([`${GRANDCHILD_KEY} > ${B90}`]);
+    expect(parsed.fail).toBe(1);
+    expect(runIsAccountable(parsed)).toBe(true);
+  });
+
+  test("2 — echo without a banner line: a child (fail) + child summary inside a failure message is still not an entry", () => {
+    // Nothing announces the child here: it is recognised at ITS `Ran` line,
+    // from the `fail` counter of the summary right above it.
+    const parsed = parseRunOutput(
+      [
+        BANNER,
+        "packages\\cli\\src\\parent.test.ts:",
+        "31 |       expect(code, out).toBe(0);",
+        "                                  ^",
+        "error: child run failed",
+        "(fail) child test A [1.00ms]",
+        "(fail) child test B [2.00ms]",
+        " 2 fail",
+        "Ran 2 tests across 1 file. [10.00ms]",
+        "",
+        "Expected: 0",
+        "Received: 1",
+        "",
+        "      at <anonymous> (packages\\cli\\src\\parent.test.ts:31:29)",
+        "(fail) parent test [12.00ms]",
+        "",
+        ...summary(1, 1, "2 tests across 1 file. [20.00ms]"),
+      ].join("\n")
+    );
+    expect(parsed.entries).toEqual(["packages/cli/src/parent.test.ts > parent test"]);
+    expect(parsed.embeddedFails).toEqual([
+      "packages/cli/src/parent.test.ts > child test A",
+      "packages/cli/src/parent.test.ts > child test B",
+    ]);
+    expect(runIsAccountable(parsed)).toBe(true);
+  });
+
+  test("3 — multi-level nesting: the grandchild's and the child's (fail) both land in embeddedFails, neither in entries", () => {
+    // Ordered as measured on P8: a top-level fail, then the parent whose
+    // message embeds a child that fails once on its own and once through a
+    // grandchild. A boolean echo (closed by the FIRST nested `Ran`) leaks the
+    // child's last fail to the top level, and the child's summary then takes a
+    // top-level entry back out with it: 1 entry for 2 fails.
+    const before = "top-level test before the echo";
+    const parsed = parseRunOutput(
+      [
+        BANNER,
+        `${OUTER}:`,
+        '386 |     expect(models).toEqual(["claude-sonnet-5-5"]);',
+        "                        ^",
+        "error: expect(received).toEqual(expected)",
+        `      at <anonymous> (${OUTER}:386:20)`,
+        `(fail) ${before} [1.00ms]`,
+        "64 |       expect(code, out + err).toBe(0);",
+        "                                  ^",
+        `error: ${BANNER}`,
+        "",
+        `${OUTER}:`,
+        "(pass) B-17 signs the API key with x-api-key and never a bearer [4.28ms]",
+        "(pass) B-89 reports credential origins readiness and searched stores [2.73ms]",
+        "95 |       expect(code, stdout + stderr).toBe(0);",
+        "                                        ^",
+        "error: expect(received).toBe(expected)",
+        "",
+        "Expected: 0",
+        "Received: 1",
+        "",
+        `      at inCase (${OUTER}:95:37)`,
+        `(fail) ${B95} [1996.15ms]`,
+        "67 |       const [stdout, stderr, code] = await Promise.all([",
+        "72 |       expect(code, stdout + stderr).toBe(0);",
+        "                                        ^",
+        `error: ${BANNER}`,
+        "",
+        `${GRANDCHILD}:`,
+        '174 |     put(join(process.env.HOME!, ".claudish", "config.json"), {',
+        '179 |     expect(provider.sourcesOutranking(B, "macOS Keychain")).toEqual([',
+        "                                                                  ^",
+        "error: expect(received).toEqual(expected)",
+        "",
+        `      at <anonymous> (${GRANDCHILD}:179:61)`,
+        `(fail) ${B90} [9.50ms]`,
+        "",
+        " 0 pass",
+        " 12 filtered out",
+        " 1 fail",
+        " 9 expect() calls",
+        "Ran 1 test across 1 file. [817.00ms]",
+        ...outerTail(B90, "870.89ms"),
+        "(pass) native-anthropic never signs ANTHROPIC_AUTH_TOKEN as an API key [3.73ms]",
+        "",
+        " 11 pass",
+        " 2 fail",
+        " 44 expect() calls",
+        "Ran 13 tests across 1 file. [3.92s]",
+        ...outerTail(OUTER_TEST, "3962.72ms"),
+        "",
+        ...summary(825, 2, "3 tests across 1 file. [78.06s]"),
+      ].join("\n")
+    );
+    expect(parsed.entries).toEqual([`${OUTER_KEY} > ${before}`, `${OUTER_KEY} > ${OUTER_TEST}`]);
+    expect(parsed.embeddedFails).toEqual([
+      `${CHILD_KEY} > ${B95}`,
+      `${GRANDCHILD_KEY} > ${B90}`,
+      `${CHILD_KEY} > ${B90}`,
+    ]);
+    expect(runIsAccountable(parsed)).toBe(true);
+  });
+
+  test("4 — header hijack: after an echo that prints a foreign file header, the next top-level (fail) is keyed to the OUTER file", () => {
+    const sibling = "sibling top-level test";
+    // with a banner: the echo's header is never applied
+    const bannered = parseRunOutput(
+      [
+        ...echoWithBanner().slice(0, -4),
+        `(fail) ${sibling} [3.00ms]`,
+        "",
+        ...summary(1, 2, "3 tests across 1 file. [78.06s]"),
+      ].join("\n")
+    );
+    expect(bannered.entries).toEqual([`${OUTER_KEY} > ${OUTER_TEST}`, `${OUTER_KEY} > ${sibling}`]);
+    expect(bannered.embeddedFails).toEqual([`${GRANDCHILD_KEY} > ${B90}`]);
+    expect(runIsAccountable(bannered)).toBe(true);
+    // without one: the child's header WAS read as the current file, and the
+    // keying of the enclosing block is restored at the child's `Ran` line
+    const bannerless = parseRunOutput(
+      [
+        BANNER,
+        `${OUTER}:`,
+        "64 |       expect(code, out + err).toBe(0);",
+        "                                  ^",
+        "error: child run failed",
+        `${GRANDCHILD}:`,
+        `(fail) ${B90} [9.50ms]`,
+        "",
+        " 0 pass",
+        " 1 fail",
+        "Ran 1 test across 1 file. [817.00ms]",
+        ...outerTail(OUTER_TEST, "3962.72ms"),
+        `(fail) ${sibling} [3.00ms]`,
+        "",
+        ...summary(1, 2, "3 tests across 1 file. [78.06s]"),
+      ].join("\n")
+    );
+    expect(bannerless.entries).toEqual([
+      `${OUTER_KEY} > ${OUTER_TEST}`,
+      `${OUTER_KEY} > ${sibling}`,
+    ]);
+    expect(bannerless.embeddedFails).toEqual([`${GRANDCHILD_KEY} > ${B90}`]);
+    expect(runIsAccountable(bannerless)).toBe(true);
+  });
+
+  test("5 — no echo: nothing is embedded and the entries are the ones the parser always read", () => {
+    const parsed = parseRunOutput(outputFor(["a.test.ts > a1", "b.test.ts > b1"]));
+    expect(parsed.embeddedFails).toEqual([]);
+    expect(parsed.entries).toEqual(["a.test.ts > a1", "b.test.ts > b1"]);
+    expect(runIsAccountable(parsed)).toBe(true);
+  });
+
+  test("a child that inherited the stream (bare banner) never swallows the parent's entries — measured P10", () => {
+    // The banner is printed when the child STARTS and its summary when it ENDS;
+    // the parent's own failing blocks sit between the two. A positional rule
+    // ("banner to next Ran = echo") read 0 entries for 42 fails here.
+    const vision = "packages\\cli\\src\\handlers\\composed-handler-vision-strip.test.ts";
+    const parsed = parseRunOutput(
+      [
+        BANNER,
+        "  [ttft] openai model=gpt-6-astra reqN=0 headers=5ms firstEvent=0ms total=5ms",
+        BANNER,
+        "",
+        " 48 pass",
+        " 0 fail",
+        " 256 expect() calls",
+        "Ran 48 tests across 1 file. [3.77s]",
+        "",
+        `${vision}:`,
+        '386 |     expect(models).toEqual(["claude-sonnet-5-5"]);',
+        "                        ^",
+        "error: expect(received).toEqual(expected)",
+        "",
+        "+ []",
+        `      at <anonymous> (${SEAT_WT}\\handlers\\composed-handler-vision-strip.test.ts:386:20)`,
+        "(fail) vision strip keeps sonnet [1.00ms]",
+        BANNER,
+        '392 |     expect(models).toEqual(["claude-sonnet-5-5"]);',
+        "                        ^",
+        "error: expect(received).toEqual(expected)",
+        "(fail) vision strip keeps sonnet twice [1.00ms]",
+        "",
+        `${SEAT_WT}\\handlers\\shared\\call-abort.test.ts:`,
+        "(pass) G1 — the internal deadline stops upstream work > no auth [28.33ms]",
+        "",
+        " 12 pass",
+        " 0 fail",
+        " 43 expect() calls",
+        "Ran 12 tests across 1 file. [3.13s]",
+        "",
+        "packages\\cli\\src\\handlers\\shared\\first-event-watchdog.test.ts:",
+        "",
+        " 13 pass",
+        " 2 fail",
+        "Ran 15 tests across 50 files. [153.57s]",
+      ].join("\n")
+    );
+    expect(parsed.entries).toEqual([
+      "packages/cli/src/handlers/composed-handler-vision-strip.test.ts > vision strip keeps sonnet",
+      "packages/cli/src/handlers/composed-handler-vision-strip.test.ts > vision strip keeps sonnet twice",
+    ]);
+    expect(parsed.embeddedFails).toEqual([]);
+    expect(runIsAccountable(parsed)).toBe(true);
+  });
+
+  test("a child that inherited the stream AND failed: its own (fail) leaves entries, the parent's stay", () => {
+    const parsed = parseRunOutput(
+      [
+        BANNER,
+        "packages\\cli\\src\\a.test.ts:",
+        "(fail) a fails [1.00ms]",
+        BANNER,
+        "packages\\cli\\src\\child.test.ts:",
+        "40 |     expect(1).toBe(2);",
+        "            ^",
+        "error: expect(received).toBe(expected)",
+        "(fail) child test fails [1.00ms]",
+        "",
+        " 3 pass",
+        " 1 fail",
+        "Ran 4 tests across 1 file. [100.00ms]",
+        "",
+        "packages\\cli\\src\\b.test.ts:",
+        "(fail) b fails [1.00ms]",
+        "",
+        ...summary(10, 2, "12 tests across 50 files. [200.00ms]"),
+      ].join("\n")
+    );
+    expect(parsed.entries).toEqual([
+      "packages/cli/src/a.test.ts > a fails",
+      "packages/cli/src/b.test.ts > b fails",
+    ]);
+    expect(parsed.embeddedFails).toEqual(["packages/cli/src/child.test.ts > child test fails"]);
+    expect(runIsAccountable(parsed)).toBe(true);
+  });
 });
 
 describe("resolveWallClockMs (per-seat wall override, #641 C3)", () => {
@@ -243,6 +600,7 @@ describe("runIsAccountable (no verdict without accounting)", () => {
   test("missing Ran-line (truncated output) → not accountable", () => {
     const run: SuiteRun = {
       entries: [],
+      embeddedFails: [],
       fail: 0,
       error: 0,
       ranLinePresent: false,
@@ -254,6 +612,7 @@ describe("runIsAccountable (no verdict without accounting)", () => {
   test("parsed count below bun's counters (parser blind to a shape) → not accountable", () => {
     const run: SuiteRun = {
       entries: [],
+      embeddedFails: [],
       fail: 2,
       error: 1,
       ranLinePresent: true,
@@ -267,6 +626,7 @@ describe("runIsAccountable (no verdict without accounting)", () => {
     // error into BOTH counters → fail 3, error 1 (measured bun 1.3.14).
     const run: SuiteRun = {
       entries: ["a", "b", "throws.test.ts: load error #1"],
+      embeddedFails: [],
       fail: 3,
       error: 1,
       ranLinePresent: true,
