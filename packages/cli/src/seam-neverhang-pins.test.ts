@@ -67,6 +67,15 @@ function headThenReject(head: string): ReadableStream<Uint8Array> {
   });
 }
 
+/** Rejects on its FIRST pull — a socket that died before a single byte (review N-1). */
+function rejectOnFirstPull(): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    pull() {
+      return Promise.reject(new Error(FAIL));
+    },
+  });
+}
+
 function sseResponse(body: ReadableStream<Uint8Array>): Response {
   return new Response(body, { headers: { "content-type": "text/event-stream" } });
 }
@@ -219,6 +228,82 @@ describe("#641 family A — a sniffer's replayed rejection is converted by the r
 
   test("devin sniffer: a replayed rejection ends as a labeled error frame through the Devin chain", async () => {
     const verdict = await sniffDevinStreamHead(sseResponse(headThenReject("")), { budgetMs: 500 });
+    expect(verdict.kind).toBe("clean");
+    const handled = createDevinConnectStream(
+      undefined as never,
+      (verdict as { response: Response }).response,
+      {
+        modelName: "devin-test",
+      }
+    );
+    const text = await handled.text();
+    expect(text).toContain("event: error");
+    expect(text).toContain(FAIL);
+  });
+});
+
+/**
+ * Review N-1 of the R4 report (ai-01, 20/12): the pins above seed a stream
+ * that yields a head (even an empty one) before rejecting. A stream that
+ * rejects on its FIRST pull — no byte ever arrives — is the other half of the
+ * same seam. ai-01's probe measured all five seams clean on it (5/5, 300 ms);
+ * these pins hold that result on this branch so a later edit cannot regress it
+ * silently.
+ */
+describe("#641 review N-1 — a stream that rejects on its FIRST pull terminates through every seam", () => {
+  test("seam-tap: a first-pull rejection ends as a synthetic labeled terminal, closed", async () => {
+    const tapped = observeTap(rejectOnFirstPull(), inertHooks);
+    const text = await readText(tapped);
+    expect(text).toContain("event: message_start");
+    expect(text).toContain(`[Upstream stream error: ${FAIL}]`);
+    expect(countStops(text)).toBe(1);
+  });
+
+  test("releaseWhenBodyEnds: a first-pull rejection releases the lease and closes, never errors", async () => {
+    let released = 0;
+    const wrapped = releaseWhenBodyEnds(sseResponse(rejectOnFirstPull()), () => {
+      released++;
+    });
+    const text = await wrapped.text();
+    expect(text).toBe("");
+    expect(released).toBe(1);
+  });
+
+  test("notifyOnDownstreamCancel: a first-pull rejection closes, never errors, no cancel flag", async () => {
+    let cancelled = 0;
+    const wrapped = notifyOnDownstreamCancel(sseResponse(rejectOnFirstPull()), () => {
+      cancelled++;
+    });
+    const text = await wrapped.text();
+    expect(text).toBe("");
+    expect(cancelled).toBe(0);
+  });
+
+  test("responses sniffer: a first-pull rejection is replayed clean and ends as a labeled error terminal", async () => {
+    const verdict = await sniffResponsesStreamHead(sseResponse(rejectOnFirstPull()), {
+      budgetMs: 500,
+    });
+    expect(verdict.kind).toBe("clean");
+    // biome-ignore lint/suspicious/noExplicitAny: same mock context as openai-responses-sse.test.ts
+    const ctx = {
+      json(): never {
+        throw new Error("unexpected");
+      },
+    } as any;
+    const handled = createResponsesStreamHandler(
+      ctx,
+      (verdict as { response: Response }).response,
+      {
+        modelName: "gpt-test",
+      }
+    );
+    const text = await handled.text();
+    expect(text).toContain("Stream error");
+    expect(text).toContain(FAIL);
+  });
+
+  test("devin sniffer: a first-pull rejection is replayed clean and ends as a labeled error frame", async () => {
+    const verdict = await sniffDevinStreamHead(sseResponse(rejectOnFirstPull()), { budgetMs: 500 });
     expect(verdict.kind).toBe("clean");
     const handled = createDevinConnectStream(
       undefined as never,
