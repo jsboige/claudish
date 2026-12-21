@@ -488,6 +488,42 @@ describe("parseRunOutput (a nested bun test run is not the top-level population,
     expect(parsed.embeddedFails).toEqual(["packages/cli/src/child.test.ts > child test fails"]);
     expect(runIsAccountable(parsed)).toBe(true);
   });
+
+  test("6 — a child summary claiming MORE fails than were printed takes back the entries that exist, never splices from the end (clamp)", () => {
+    // Coordinator replay on #1844, mutant R2: dropping the `Math.max(0, …)`
+    // lower bound left the whole suite green. `entries.splice(2 - 3)` is
+    // `splice(-1)` — it takes the LAST entry only and leaves the child's first
+    // entry behind as a top-level fail: 2 entries against a top-level
+    // ` 1 fail`, unaccountable. The clamp takes back the 2 entries that exist
+    // and no more ("never more than were printed").
+    const parsed = parseRunOutput(
+      [
+        BANNER,
+        "packages\\cli\\src\\parent.test.ts:",
+        "31 |       expect(code, out).toBe(0);",
+        "                                  ^",
+        "error: child run failed",
+        "(fail) child test A [1.00ms]",
+        "(fail) child test B [2.00ms]",
+        " 3 fail",
+        "Ran 3 tests across 1 file. [10.00ms]",
+        "",
+        "Expected: 0",
+        "Received: 1",
+        "",
+        "      at <anonymous> (packages\\cli\\src\\parent.test.ts:31:29)",
+        "(fail) parent test [12.00ms]",
+        "",
+        ...summary(1, 1, "2 tests across 1 file. [20.00ms]"),
+      ].join("\n")
+    );
+    expect(parsed.entries).toEqual(["packages/cli/src/parent.test.ts > parent test"]);
+    expect(parsed.embeddedFails).toEqual([
+      "packages/cli/src/parent.test.ts > child test A",
+      "packages/cli/src/parent.test.ts > child test B",
+    ]);
+    expect(runIsAccountable(parsed)).toBe(true);
+  });
 });
 
 describe("resolveWallClockMs (per-seat wall override, #641 C3)", () => {
