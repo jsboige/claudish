@@ -112,6 +112,11 @@ const SANDBOX_ENV_KEYS = [
   "CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS",
   "CLAUDISH_CONTEXT_ADMISSION",
   "CLAUDISH_HEALTH_ARRIVAL_LOG",
+  // #83 — sandboxed: a sibling file that leaks the capability gate in-process
+  // (observed: proxy-server-client-gone.test.ts where its #1209 pins fail)
+  // appends its query to this file's collected answers (C6/C7).
+  "CLAUDISH_CAPABILITY_VOCAB",
+  "CLAUDISH_CAPABILITY_QUERY_MAX_ASKS",
 ];
 const savedEnv: Record<string, string | undefined> = {};
 
