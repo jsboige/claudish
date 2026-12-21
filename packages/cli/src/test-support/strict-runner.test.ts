@@ -18,8 +18,11 @@ import {
   DEFAULT_WALL_CLOCK_MS,
   MAX_WALL_CLOCK_MS,
   type PartitionDeps,
+  STRICT_EXEMPTIONS,
   type StrictBaseline,
+  type StrictExemption,
   type SuiteRun,
+  activeExemptions,
   diffAgainstBaseline,
   entryFile,
   enumerateTestFiles,
@@ -39,6 +42,7 @@ import {
   resolveWallClockMs,
   runIsAccountable,
   splitFreshByReproduction,
+  validateExemptions,
   wallClockSentence,
 } from "./strict-runner";
 
@@ -582,8 +586,12 @@ describe("realSuiteRunner (kill path — re-review 2 defect)", () => {
       "utf-8"
     );
 
+    // Exemptions are not under test here, and this pin runs from the repo root
+    // where the shipped win32 exemption (#1845) names a file the tree contains:
+    // single-process mode would refuse before reaching the spawn. Pass an empty
+    // list to isolate the kill path.
     const { code, out } = captureStdout(() =>
-      main([], realSuiteRunner(d, { testPath: ".", wallClockMs: 8000 }))
+      main([], realSuiteRunner(d, { testPath: ".", wallClockMs: 8000 }), undefined, [])
     );
     expect(code).toBe(3);
     // The kill fired on the REAL spawn path and the diagnosis feature is alive
@@ -1843,4 +1851,318 @@ describe("main --partition (wiring, injected partitions + tmp cwd)", () => {
       populationGapUnexplained(["one.test.ts", "two.test.ts"], ranLineFileCount(run.raw), parsed)
     ).toEqual([]);
   }, 30_000);
+});
+
+// ─── Named exemptions (#1845 — coordinator decision 2026-12-21, #641 R4) ────
+// A crashing bun process on win32 (view-client.test.ts, panic(main thread): a
+// Segmentation fault under bun 1.3.13 and 1.4.2 alike, each test alone green)
+// kills every partition that carries the file, so the verdict refuses on the
+// whole population. The arbitrated bridge: a NAMED exemption — one exact
+// path, its issue, its platforms, a printed reason — withheld from delivery
+// (never learned, never counted) and never anything else.
+describe("named exemptions (#1845 — one exact file, its issue, withheld and never learned)", () => {
+  const prevCwd = process.cwd();
+  const tmpDirs: string[] = [];
+  afterEach(() => {
+    process.chdir(prevCwd);
+    for (const d of tmpDirs.splice(0)) spawnSync("cmd", ["/c", "rmdir", "/s", "/q", d]);
+  });
+
+  function chdirTmp(b?: StrictBaseline): string {
+    const d = mkdtempSync(join(tmpdir(), "strict-exempt-"));
+    tmpDirs.push(d);
+    if (b) writeFileSync(join(d, BASELINE_PATH), JSON.stringify(b), "utf-8");
+    process.chdir(d);
+    return d;
+  }
+
+  function captureStdout(fn: () => number): { code: number; out: string } {
+    const chunks: string[] = [];
+    const orig = process.stdout.write.bind(process.stdout);
+    (process.stdout as unknown as { write: (s: string) => boolean }).write = (s: string) => {
+      chunks.push(String(s));
+      return true;
+    };
+    try {
+      return { code: fn(), out: chunks.join("") };
+    } finally {
+      (process.stdout as unknown as { write: (s: string) => boolean }).write = orig as unknown as (
+        s: string
+      ) => boolean;
+    }
+  }
+
+  const HERE = process.platform;
+  const VC = "packages/cli/src/view/view-client.test.ts";
+  const REASON = "its three tests in one process crash the bun runtime";
+  const entry = (over: Partial<StrictExemption> = {}): StrictExemption => ({
+    file: VC,
+    issue: 1845,
+    platforms: [HERE],
+    reason: REASON,
+    ...over,
+  });
+
+  function depsFor(
+    files: string[],
+    entriesByFile: Record<string, string[]>
+  ): PartitionDeps & { invocations: string[][] } {
+    const invocations: string[][] = [];
+    return {
+      invocations,
+      listFiles: () => files,
+      runPartition: (fs) => {
+        invocations.push(fs);
+        const entries = fs.flatMap((f) => (entriesByFile[f] ?? []).map((n) => `${f} > ${n}`));
+        return { raw: outputFor(entries, fs.length) };
+      },
+    };
+  }
+
+  const neverRunner = (): { raw: string } => ({ raw: "" }); // partitioned mode must never call it
+
+  test("the shipped list is valid, names its issue (#1845) and withholds on win32 only", () => {
+    expect(validateExemptions(STRICT_EXEMPTIONS)).toEqual([]);
+    expect(STRICT_EXEMPTIONS.map((e) => e.file)).toEqual([VC]);
+    expect(STRICT_EXEMPTIONS[0].issue).toBe(1845);
+    expect(activeExemptions(STRICT_EXEMPTIONS, "win32").map((e) => e.file)).toEqual([VC]);
+    expect(activeExemptions(STRICT_EXEMPTIONS, "linux")).toEqual([]);
+    expect(activeExemptions(STRICT_EXEMPTIONS, "darwin")).toEqual([]);
+  });
+
+  test("an entry WITHOUT an issue is refused before anything runs — exit 3, the entry named, partitioned and single-process alike", () => {
+    const bad = entry({ issue: undefined as unknown as number });
+    expect(validateExemptions([bad]).join("\n")).toContain("missing issue");
+    chdirTmp();
+    const deps = depsFor(["a.test.ts"], {});
+    const partitioned = captureStdout(() => main(["--partition=1"], neverRunner, deps, [bad]));
+    expect(partitioned.code).toBe(3);
+    expect(partitioned.out).toContain("EXEMPTION LIST INVALID");
+    expect(partitioned.out).toContain("missing issue");
+    expect(deps.invocations.length).toBe(0);
+    let suiteCalls = 0;
+    const single = captureStdout(() =>
+      main(
+        [],
+        () => {
+          suiteCalls += 1;
+          return { raw: "" };
+        },
+        deps,
+        [bad]
+      )
+    );
+    expect(single.code).toBe(3);
+    expect(single.out).toContain("EXEMPTION LIST INVALID");
+    expect(suiteCalls).toBe(0);
+    // a non-integer issue is no more an issue than an absent one
+    expect(validateExemptions([entry({ issue: 0 })]).join("\n")).toContain("missing issue");
+    expect(
+      validateExemptions([entry({ issue: "1845" as unknown as number })]).join("\n")
+    ).toContain("missing issue");
+  });
+
+  test("a pattern, a path outside TEST_ROOT, an empty platform list or an empty reason are refused too — exact, scoped, motivated files only", () => {
+    expect(validateExemptions([entry({ file: "packages/cli/src/view/*.test.ts" })])).toEqual([
+      expect.stringContaining("exact test-file path"),
+    ]);
+    expect(validateExemptions([entry({ file: "packages\\cli\\src\\view\\x.test.ts" })])).toEqual([
+      expect.stringContaining("exact test-file path"),
+    ]);
+    expect(validateExemptions([entry({ file: "scripts/x.test.ts" })])).toEqual([
+      expect.stringContaining("exact test-file path"),
+    ]);
+    expect(validateExemptions([entry({ file: "packages/cli/src/view/view-client.ts" })])).toEqual([
+      expect.stringContaining("exact test-file path"),
+    ]);
+    expect(validateExemptions([entry({ platforms: [] })]).join("\n")).toContain(
+      "at least one platform"
+    );
+    expect(validateExemptions([entry({ reason: "  " })]).join("\n")).toContain(
+      "non-empty sentence"
+    );
+    expect(validateExemptions([entry(), entry()]).join("\n")).toContain("listed twice");
+    expect(validateExemptions([entry()])).toEqual([]);
+  });
+
+  test("in force: the file is never delivered, the run prints it with its issue and reason, and --learn records it WITH NO KEY OF IT", () => {
+    chdirTmp();
+    const deps = depsFor(["a.test.ts", VC, "b.test.ts"], {
+      "a.test.ts": ["a1"],
+      "b.test.ts": ["b1"],
+      [VC]: ["v1", "v2"], // would be observed if the file were delivered
+    });
+    const { code, out } = captureStdout(() =>
+      main(["--learn", "--partition=50"], neverRunner, deps, [entry()])
+    );
+    expect(code).toBe(0);
+    expect(deps.invocations).toEqual([["a.test.ts", "b.test.ts"]]);
+    expect(out).toContain("exemption in force — NOT delivered, NOT counted");
+    expect(out).toContain(VC);
+    expect(out).toContain("#1845");
+    expect(out).toContain(REASON);
+    const saved = JSON.parse(
+      readFileSync(join(process.cwd(), BASELINE_PATH), "utf-8")
+    ) as StrictBaseline;
+    expect(saved.exempted).toEqual([VC]);
+    expect(saved.fails).toEqual(["a.test.ts > a1", "b.test.ts > b1"]);
+    expect(saved.fails.some((e) => e.startsWith(VC))).toBe(false);
+    expect(saved.partition).toEqual({ n: 50, boundaries: ["a.test.ts"] });
+  });
+
+  test("--learn never learns it: an output carrying a key of the exempted file is a FOREIGN population — exit 3, NO baseline written", () => {
+    chdirTmp();
+    const deps: PartitionDeps & { invocations: string[][] } = {
+      invocations: [],
+      listFiles: () => [VC, "a.test.ts"],
+      runPartition: (fs) => {
+        deps.invocations.push(fs);
+        // simulate a runner that delivered the exempted file anyway
+        return { raw: outputFor(["a.test.ts > a1", `${VC} > leaked`], 2) };
+      },
+    };
+    const { code, out } = captureStdout(() =>
+      main(["--learn", "--partition=50"], neverRunner, deps, [entry()])
+    );
+    expect(code).toBe(3);
+    expect(out).toContain("FOREIGN POPULATION");
+    expect(out).toContain(VC);
+    expect(deps.invocations).toEqual([["a.test.ts"]]);
+    expect(existsSync(join(process.cwd(), BASELINE_PATH))).toBe(false);
+  });
+
+  test("the verdict prints the exempted file, its issue and the fact that it is not counted (with and without a baseline)", () => {
+    const baseline: StrictBaseline = {
+      sha: "abc1234",
+      capturedAt: "2026-12-21T00:00:00Z",
+      fails: ["a.test.ts > a1"],
+      partition: { n: 1, boundaries: ["a.test.ts"] },
+      exempted: [VC],
+    };
+    chdirTmp(baseline);
+    const deps = depsFor(["a.test.ts", VC], { "a.test.ts": ["a1"], [VC]: ["v1"] });
+    const v = captureStdout(() => main(["--partition=1"], neverRunner, deps, [entry()]));
+    expect(v.code).toBe(0);
+    expect(deps.invocations).toEqual([["a.test.ts"]]);
+    expect(v.out).toContain("exempted — NOT delivered to bun, NOT counted");
+    expect(v.out).toContain(`· ${VC} — #1845: ${REASON}`);
+    // no baseline on disk: the manifest still reports what the run does not cover
+    chdirTmp();
+    const deps2 = depsFor(["a.test.ts", VC], { "a.test.ts": ["a1"] });
+    const nb = captureStdout(() => main(["--partition=1"], neverRunner, deps2, [entry()]));
+    expect(nb.code).toBe(2);
+    expect(nb.out).toContain("NO BASELINE");
+    expect(nb.out).toContain(`· ${VC} — #1845: ${REASON}`);
+  });
+
+  test("learn and verify must withhold the SAME files — a changed exemption list refuses BEFORE any partition runs", () => {
+    const withExemption: StrictBaseline = {
+      sha: "abc1234",
+      capturedAt: "2026-12-21T00:00:00Z",
+      fails: [],
+      partition: { n: 1, boundaries: ["a.test.ts"] },
+      exempted: [VC],
+    };
+    chdirTmp(withExemption);
+    const deps = depsFor(["a.test.ts", VC], { "a.test.ts": ["a1"] });
+    // learned WITH the exemption, verified with an EMPTY list: the baseline holds
+    // no key of VC — delivering it now would read its fails as fresh, and its
+    // absence on the other side as "improvement". Refuse instead.
+    const dropped = captureStdout(() => main(["--partition=1"], neverRunner, deps, []));
+    expect(dropped.code).toBe(3);
+    expect(dropped.out).toContain("the exemptions differ from the baseline's capture");
+    expect(dropped.out).toContain("learned with 1 file(s) exempted");
+    expect(deps.invocations.length).toBe(0);
+    // the reverse: learned WITHOUT it, verified WITH it — the file's baseline
+    // keys are no longer read and would print as improvement
+    const withoutExemption: StrictBaseline = {
+      sha: "abc1234",
+      capturedAt: "2026-12-21T00:00:00Z",
+      fails: ["a.test.ts > a1", `${VC} > v1`],
+      partition: { n: 1, boundaries: ["a.test.ts"] },
+    };
+    chdirTmp(withoutExemption);
+    const deps2 = depsFor(["a.test.ts", VC], { "a.test.ts": ["a1"] });
+    const added = captureStdout(() => main(["--partition=1"], neverRunner, deps2, [entry()]));
+    expect(added.code).toBe(3);
+    expect(added.out).toContain("the exemptions differ from the baseline's capture");
+    expect(added.out).toContain("this run exempts 1");
+    expect(deps2.invocations.length).toBe(0);
+  });
+
+  test("a platform the entry does NOT name delivers the file as usual — the exemption is scoped to where the crash was measured", () => {
+    chdirTmp();
+    const deps = depsFor([VC, "a.test.ts"], { "a.test.ts": ["a1"] });
+    const other = HERE === "win32" ? "linux" : "win32";
+    const { code, out } = captureStdout(() =>
+      main(["--learn", "--partition=50"], neverRunner, deps, [entry({ platforms: [other] })])
+    );
+    expect(code).toBe(0);
+    expect(deps.invocations).toEqual([[VC, "a.test.ts"]]);
+    expect(out).not.toContain("exemption in force");
+    const saved = JSON.parse(
+      readFileSync(join(process.cwd(), BASELINE_PATH), "utf-8")
+    ) as StrictBaseline;
+    expect(saved.exempted).toBeUndefined();
+  });
+
+  test("single-process mode cannot withhold a file: an exemption in force whose file is in the tree refuses (exit 3, nothing runs) and points at --partition", () => {
+    const d = chdirTmp();
+    mkdirSync(join(d, "packages", "cli", "src", "view"), { recursive: true });
+    writeFileSync(join(d, VC), "// present in the tree\n", "utf-8");
+    let suiteCalls = 0;
+    const { code, out } = captureStdout(() =>
+      main(
+        [],
+        () => {
+          suiteCalls += 1;
+          return { raw: outputFor(["A > a1"]) };
+        },
+        depsFor(["a.test.ts"], {}),
+        [entry()]
+      )
+    );
+    expect(code).toBe(3);
+    expect(suiteCalls).toBe(0);
+    expect(out).toContain("NO RUN");
+    expect(out).toContain("single-process mode delivers the whole tree as ONE target");
+    expect(out).toContain("--partition[=N]");
+    expect(out).toContain(`· ${VC} — #1845: ${REASON}`);
+    // control: the same entry with its file ABSENT from the tree names nothing
+    // to withhold — the run proceeds (exit 2 = no baseline on disk)
+    chdirTmp();
+    let calls = 0;
+    const ok = captureStdout(() =>
+      main(
+        [],
+        () => {
+          calls += 1;
+          return { raw: outputFor(["A > a1"]) };
+        },
+        depsFor(["a.test.ts"], {}),
+        [entry()]
+      )
+    );
+    expect(ok.code).toBe(2);
+    expect(calls).toBe(1);
+    expect(ok.out).not.toContain("NO RUN");
+  });
+
+  test("a stale entry — the file is in the tree but outside the population — is said, and withholds nothing", () => {
+    const d = chdirTmp();
+    mkdirSync(join(d, "packages", "cli", "src", "view"), { recursive: true });
+    writeFileSync(join(d, VC), "// present in the tree\n", "utf-8");
+    const deps = depsFor(["a.test.ts"], { "a.test.ts": ["a1"] });
+    const { code, out } = captureStdout(() =>
+      main(["--learn", "--partition=50"], neverRunner, deps, [entry()])
+    );
+    expect(code).toBe(0);
+    expect(out).toContain("stale entry");
+    expect(out).toContain(VC);
+    expect(deps.invocations).toEqual([["a.test.ts"]]);
+    const saved = JSON.parse(
+      readFileSync(join(process.cwd(), BASELINE_PATH), "utf-8")
+    ) as StrictBaseline;
+    expect(saved.exempted).toBeUndefined();
+  });
 });

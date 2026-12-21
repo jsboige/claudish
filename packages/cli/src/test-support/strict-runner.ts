@@ -45,6 +45,14 @@
  * partition size and boundaries; a verify with a different size (or a
  * single-process baseline) refuses until re-learned in the same mode.
  *
+ * Named exemptions (#1845, coordinator decision 2026-12-21): a SHORT list of
+ * exact file paths, each carrying the issue it bridges and the platforms
+ * where it applies (`STRICT_EXEMPTIONS`). An exempted file is not delivered to
+ * bun at all — so it is never learned and never counted — and every run that
+ * withholds it PRINTS it with its reason. An entry without an issue is
+ * refused before anything runs; a file outside the list is never hidden. A
+ * bridge, never a fix: the entry leaves with its issue.
+ *
  * Usage:
  *   bun run packages/cli/src/test-support/strict-runner.ts            # compare
  *   bun run packages/cli/src/test-support/strict-runner.ts --learn    # capture
@@ -98,6 +106,12 @@ export interface StrictBaseline {
    * population — a verify at a different N (or without partitions) refuses.
    */
   partition?: PartitionManifest;
+  /**
+   * Present iff files were exempted at capture (#1845): the exact paths
+   * withheld on this seat, sorted. Learn and verify must deliver the same
+   * population — a verify whose exemptions differ refuses until re-learned.
+   */
+  exempted?: string[];
 }
 
 export interface EnvGateSummaryEntry {
@@ -153,6 +167,12 @@ export interface StrictVerdict {
    * to look (the surrounding population, not the test).
    */
   contextSensitive?: string[];
+  /**
+   * The files withheld by a named exemption in this run (#1845): not delivered
+   * to bun, so no key of theirs was read — the end-of-run manifest says so,
+   * with each one's issue and reason. Absent when nothing was withheld.
+   */
+  exempted?: Pick<StrictExemption, "file" | "issue" | "reason">[];
   /** true when a confirmation re-run happened */
   confirmed: boolean;
   envGates: EnvGateSummaryEntry[];
@@ -699,6 +719,102 @@ export function entryFile(entry: string): string {
   return entry.split(": load error")[0];
 }
 
+/**
+ * A NAMED exemption (#1845 — coordinator decision 2026-12-21, #641 R4): one
+ * exact test file the runner does NOT deliver to bun, on named platforms,
+ * while a tracked issue owns the reason.
+ *
+ * Why a list and not a flag: an unnamed hole is a silent one. The measured
+ * case — `view-client.test.ts` takes the bun runtime down (`panic(main thread):
+ * Segmentation fault`) when its three tests share one process on win32, under
+ * bun 1.3.13 and 1.4.2 alike — kills every partition that carries the file, so
+ * the whole verdict refuses (exit 3) and nothing else is ever compared.
+ * Withholding that one file lets the rest of the population be judged; the
+ * file's own keys are unknown, and the run says so.
+ *
+ * A bridge, never a fix: the entry leaves with its issue.
+ */
+export interface StrictExemption {
+  /** Exact population path (sorted-list form: forward slashes, under TEST_ROOT). Never a pattern. */
+  file: string;
+  /** The issue that tracks the defect. An entry without one is refused. */
+  issue: number;
+  /** The platforms where the file is withheld; everywhere else it is delivered as usual. */
+  platforms: string[];
+  /** One sentence, printed with the file by every run that withholds it. */
+  reason: string;
+}
+
+export const STRICT_EXEMPTIONS: readonly StrictExemption[] = [
+  {
+    file: "packages/cli/src/view/view-client.test.ts",
+    issue: 1845,
+    platforms: ["win32"],
+    reason:
+      "its three tests in one process crash the bun runtime (panic(main thread): Segmentation fault — bun 1.3.13 and 1.4.2); each test alone passes",
+  },
+];
+
+const EXEMPTION_FORBIDDEN_CHARS = ["\\", "*", "?", "[", "]", "{", "}", "!"];
+
+/**
+ * The exemption list's own gate: every entry names an exact test file under
+ * TEST_ROOT, an issue, at least one platform and a reason, and no file is
+ * listed twice. Returns the problems (empty = valid); `main` refuses on any
+ * of them before a single test is run.
+ */
+export function validateExemptions(list: readonly StrictExemption[]): string[] {
+  const problems: string[] = [];
+  const seen = new Set<string>();
+  list.forEach((entry, i) => {
+    const e = (entry ?? {}) as Partial<StrictExemption>;
+    const tag = `exemption entry ${i + 1}${typeof e.file === "string" ? ` (${e.file})` : ""}`;
+    if (
+      typeof e.file !== "string" ||
+      !e.file.startsWith(`${TEST_ROOT}/`) ||
+      !TEST_FILE_RE.test(e.file) ||
+      e.file.split("/").includes("..") ||
+      EXEMPTION_FORBIDDEN_CHARS.some((c) => e.file?.includes(c))
+    ) {
+      problems.push(
+        `${tag}: file must be an exact test-file path under ${TEST_ROOT}/ (forward slashes, no pattern character)`
+      );
+    }
+    if (!Number.isInteger(e.issue) || (e.issue as number) <= 0) {
+      problems.push(
+        `${tag}: missing issue — every exemption is a bridge for a tracked issue (a positive integer)`
+      );
+    }
+    if (!Array.isArray(e.platforms) || e.platforms.length === 0) {
+      problems.push(`${tag}: platforms must name at least one platform`);
+    }
+    if (typeof e.reason !== "string" || e.reason.trim() === "") {
+      problems.push(`${tag}: reason must be a non-empty sentence (it is printed with the file)`);
+    }
+    if (typeof e.file === "string" && seen.has(e.file)) {
+      problems.push(`${tag}: the same file is listed twice`);
+    }
+    if (typeof e.file === "string") seen.add(e.file);
+  });
+  return problems;
+}
+
+/** The entries in force on a platform (default: this seat's). */
+export function activeExemptions(
+  list: readonly StrictExemption[],
+  platform: string = process.platform
+): StrictExemption[] {
+  return list.filter((e) => e.platforms.includes(platform));
+}
+
+/** The line every run prints for a file it withholds. */
+function exemptionLine(e: StrictExemption): string {
+  return (
+    "[STRICT] exemption in force — NOT delivered, NOT counted (no key exists for it in this run): " +
+    `${e.file} — #${e.issue} (${e.platforms.join(", ")}): ${e.reason}\n`
+  );
+}
+
 /** Merge per-partition ENV-GATE summaries: counts sum, budget flag ORs. */
 export function mergeEnvGates(perPartition: EnvGateSummaryEntry[][]): EnvGateSummaryEntry[] {
   const byClass = new Map<string, EnvGateSummaryEntry>();
@@ -814,6 +930,16 @@ function printVerdict(v: StrictVerdict, hadBaseline: boolean): void {
     }
   } else {
     line("[STRICT] 0 environment-gated tests — every class active on this machine");
+  }
+  // Before the baseline branches: a withheld file is not counted whether or
+  // not a baseline exists, and the manifest is where a reader looks for what
+  // the verdict does NOT cover (#1845).
+  const exempt = v.exempted ?? [];
+  if (exempt.length > 0) {
+    line(
+      `[STRICT] exempted — NOT delivered to bun, NOT counted (no key exists for it in this run): ${exempt.length}`
+    );
+    for (const e of exempt) line(`[STRICT]   · ${e.file} — #${e.issue}: ${e.reason}`);
   }
   line(`[STRICT] failing population observed: ${v.observed.length}`);
   for (const n of v.observed) line(`[STRICT]   · ${n}`);
@@ -1039,7 +1165,12 @@ function defaultPartitionDeps(cwd: string): PartitionDeps {
  * nothing but wall clock). Learn records the partition manifest so a later
  * verify can prove it cut the same population.
  */
-function mainPartitioned(argv: string[], n: number, deps: PartitionDeps): number {
+function mainPartitioned(
+  argv: string[],
+  n: number,
+  deps: PartitionDeps,
+  active: readonly StrictExemption[]
+): number {
   const learn = argv.includes("--learn");
   const cwd = process.cwd();
 
@@ -1048,10 +1179,32 @@ function mainPartitioned(argv: string[], n: number, deps: PartitionDeps): number
     process.stdout.write("[STRICT] 🔴 NO TEST FILES found to partition.\n");
     return 3;
   }
-  const partitions = planPartitions(files, n);
+  // Named exemptions (#1845): withheld BEFORE the cut, so no partition owns
+  // the file and nothing downstream — learn included — ever reads a key of
+  // it. Only an entry whose file is in THIS population withholds anything.
+  const listed = new Set(files);
+  const withheld = active.filter((e) => listed.has(e.file));
+  const exempted = withheld.map((e) => e.file).sort();
+  const exemptSet = new Set(exempted);
+  for (const e of active) {
+    if (exemptSet.has(e.file)) {
+      process.stdout.write(exemptionLine(e));
+    } else if (existsSync(e.file)) {
+      process.stdout.write(
+        `[STRICT] ⚠ exemption entry ${e.file} (#${e.issue}) is in the tree but not in the population — stale entry: remove it with its issue.\n`
+      );
+    }
+  }
+  const population = files.filter((f) => !exemptSet.has(f));
+  if (population.length === 0) {
+    process.stdout.write("[STRICT] 🔴 NO TEST FILES left to partition (every file is exempted).\n");
+    return 3;
+  }
+  const partitions = planPartitions(population, n);
   const boundaries = partitions.map((p) => p[0]);
   process.stdout.write(
-    `[STRICT] partitioned mode: ${files.length} test file(s) → ${partitions.length} partition(s) of ≤${n}\n`
+    `[STRICT] partitioned mode: ${population.length} test file(s) → ${partitions.length} partition(s) of ≤${n}` +
+      `${exempted.length > 0 ? ` — ${exempted.length} file(s) exempted, not delivered` : ""}\n`
   );
 
   const partitionOf = new Map<string, number>();
@@ -1091,6 +1244,20 @@ function mainPartitioned(argv: string[], n: number, deps: PartitionDeps): number
       "[STRICT] ⚠ boundary drift — this tree's cut points differ from the baseline's (files added/removed/renamed " +
         "since the capture). Entries still compare by name; re-learn to refresh the manifest.\n"
     );
+  }
+  // Same population, exemptions included: a baseline learned with a file
+  // withheld holds no key of it, and one learned without it may hold keys the
+  // run no longer reads. Either way the absent keys would print as
+  // "improvement" — a refusal says what actually changed (#1845).
+  if (!learn && baseline && JSON.stringify(baseline.exempted ?? []) !== JSON.stringify(exempted)) {
+    const learned = baseline.exempted ?? [];
+    process.stdout.write(
+      `[STRICT] 🔴 NO VERDICT — the exemptions differ from the baseline's capture: learned with ` +
+        `${learned.length} file(s) exempted [${learned.join(", ") || "none"}], this run exempts ` +
+        `${exempted.length} [${exempted.join(", ") || "none"}]. Learn and verify must deliver the same ` +
+        "population: re-learn after the exemption list changes.\n"
+    );
+    return 3;
   }
 
   const observedPerPartition: string[][] = [];
@@ -1212,11 +1379,18 @@ function mainPartitioned(argv: string[], n: number, deps: PartitionDeps): number
       capturedAt: new Date().toISOString(),
       fails: observed,
       partition: { n, boundaries },
+      // An exempted file has no key here by construction; the manifest says
+      // which files were withheld, so a later verify can prove it withheld
+      // the same ones.
+      ...(exempted.length > 0 ? { exempted } : {}),
     };
     writeFileSync(join(cwd, BASELINE_PATH), `${JSON.stringify(baseline, null, 2)}\n`, "utf-8");
     process.stdout.write(
       `[STRICT] baseline captured: ${observed.length} fail(s) on ${baseline.sha} → ${BASELINE_PATH}\n` +
         `[STRICT] partition manifest recorded: n=${n}, ${partitions.length} slice(s).\n` +
+        (exempted.length > 0
+          ? `[STRICT] exempted, never learned (not delivered, no key of theirs in this baseline): ${exempted.join(", ")}\n`
+          : "") +
         `[STRICT] wall: total ${wallPerPartition.reduce((s, w) => s + w, 0)} ms, slowest partition ${Math.max(...wallPerPartition)} ms.\n`
     );
     return 0;
@@ -1230,6 +1404,11 @@ function mainPartitioned(argv: string[], n: number, deps: PartitionDeps): number
     confirmed: false,
     envGates,
     exitCode: 0,
+    ...(exempted.length > 0
+      ? {
+          exempted: withheld.map((e) => ({ file: e.file, issue: e.issue, reason: e.reason })),
+        }
+      : {}),
   };
 
   if (baseline) {
@@ -1340,8 +1519,20 @@ function mainPartitioned(argv: string[], n: number, deps: PartitionDeps): number
 export function main(
   argv: string[],
   runSuite: SuiteRunner = realSuiteRunner(process.cwd()),
-  partitionDeps: PartitionDeps = defaultPartitionDeps(process.cwd())
+  partitionDeps: PartitionDeps = defaultPartitionDeps(process.cwd()),
+  exemptions: readonly StrictExemption[] = STRICT_EXEMPTIONS
 ): number {
+  // The list is validated before anything else: a malformed exemption is a
+  // usage error, and an entry that names no issue would hide a file behind
+  // nothing (#1845).
+  const problems = validateExemptions(exemptions);
+  if (problems.length > 0) {
+    process.stdout.write(
+      "[STRICT] 🔴 EXEMPTION LIST INVALID — no run started. Every entry is an exact file, its issue, its platforms and a reason:\n"
+    );
+    for (const p of problems) process.stdout.write(`[STRICT]   · ${p}\n`);
+    return 3;
+  }
   const partition = parsePartitionArg(argv);
   if (partition === "invalid") {
     process.stdout.write(
@@ -1349,7 +1540,23 @@ export function main(
     );
     return 3;
   }
-  if (partition !== null) return mainPartitioned(argv, partition.n, partitionDeps);
+  if (partition !== null)
+    return mainPartitioned(argv, partition.n, partitionDeps, activeExemptions(exemptions));
+
+  // The single-process mode hands bun the whole tree as ONE target: it cannot
+  // leave a file out, so an exemption in force here would be a silent "not
+  // applied". Refuse before running anything and name the way out. An entry
+  // whose file is not in this tree names nothing to withhold.
+  const inForce = activeExemptions(exemptions).filter((e) => existsSync(e.file));
+  if (inForce.length > 0) {
+    process.stdout.write(
+      `[STRICT] 🔴 NO RUN — ${inForce.length} exemption(s) in force on ${process.platform}, and the single-process mode delivers the whole tree as ONE target: it cannot withhold a file.\n` +
+        "[STRICT]   Run with --partition[=N]: each partition is addressed file by file, so the exempted file alone is withheld.\n"
+    );
+    for (const e of inForce)
+      process.stdout.write(`[STRICT]   · ${e.file} — #${e.issue}: ${e.reason}\n`);
+    return 3;
+  }
 
   const learn = argv.includes("--learn");
   const cwd = process.cwd();
