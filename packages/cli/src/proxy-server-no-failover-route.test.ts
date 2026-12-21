@@ -776,4 +776,28 @@ describe("#1839 — x-claudish-no-failover: 1 is served by its nominal or refuse
       expect(text).toContain(model);
     }
   });
+
+  // N14 (ai-01 first-reader review, proposed): the /v1/chat/completions half
+  // of the null-role notice suppression — m7b SURVIVES the PR's own file (N8
+  // never arms a config and never checks the header of a named opted-out
+  // session). Header + config arm on the chat route: the nominal serves, and
+  // the answer carries NO notice header, named session included.
+  test("N14 (review): /v1/chat/completions + header + config arm -> nominal serves, NO notice header (named session)", async () => {
+    await spin();
+    resetCascade({ CLAUDISH_FAILOVER_SONNET: TWO_STEP, CLAUDISH_FAILOVER_ACTIVE: "sonnet" });
+
+    const r1 = await postChat({ noFailover: true, session: "nf-n14-optedout" });
+    expect(r1.status).toBe(200);
+    expect(await r1.text()).toContain("ok-from-nm");
+    expect(calls.nm).toBe(1);
+    expect(calls.s0 ?? 0).toBe(0);
+    expect(r1.headers.get("x-claudish-failover-notice")).toBeNull();
+
+    // Control: without the header the same session is diverted to s0 and the
+    // header channel announces the substitution.
+    const r2 = await postChat({ session: "nf-n14-optedout" });
+    expect(r2.status).toBe(200);
+    expect(await r2.text()).toContain("ok-from-s0");
+    expect(r2.headers.get("x-claudish-failover-notice")).not.toBeNull();
+  }, 30_000);
 });
