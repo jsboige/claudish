@@ -1,7 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import {
-  probeVerdictLine,
-} from "../fork/client-gone-detect.js";
+import { probeVerdictLine } from "../fork/client-gone-detect.js";
 import { clientGoneRequestLines } from "./client-gone-lines.js";
 
 describe("clientGoneRequestLines (#1654 — another file's boot probe is not this request's line)", () => {
