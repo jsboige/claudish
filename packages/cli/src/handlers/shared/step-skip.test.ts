@@ -16,6 +16,9 @@ import {
   classifyConcurrencyRefusal,
   isConcurrencyRefusalResponse,
   isConcurrencyRefusalWalk,
+  isAnnotatedConcurrencyRefusal,
+  encodeStepSkipHeader,
+  readStepSkip,
   STEP_SKIP_HEADER,
   readNominalQueueWaitMs,
   markNominalQueueAttempt,
@@ -262,5 +265,49 @@ describe("isNominalQueueExpiry (#1808 b, review R1) — the queue's OWN 529, by 
   test("another reason carrying the token does not match", () => {
     expect(isNominalQueueExpiry(r(529, `context; ${NOMINAL_QUEUE_SKIP_DETAIL}`))).toBe(false);
     expect(isNominalQueueExpiry(r(529, `media; ${NOMINAL_QUEUE_SKIP_DETAIL}`))).toBe(false);
+  });
+});
+
+describe("readStepSkip (#1828) — the `content` reason on the wire", () => {
+  const r = (status: number, skip?: string) =>
+    new Response("{}", { status, headers: skip ? { [STEP_SKIP_HEADER]: skip } : {} });
+  const DETAIL = "code=DataInspectionFailed";
+
+  // Mutation: drop "content" from STEP_SKIP_REASONS ⇒ this goes red — the
+  // header the reader drops is the silent no-op that list exists against.
+  test("the producer's encoding reads back: reason + `code=` detail", () => {
+    expect(readStepSkip(r(200, encodeStepSkipHeader("content", DETAIL)))).toEqual({
+      reason: "content",
+      detail: DETAIL,
+    });
+    // A producer without detail still reads.
+    expect(readStepSkip(r(200, "content"))).toEqual({ reason: "content", detail: undefined });
+  });
+
+  test("the `busy`-only predicates never take a content skip — not even one wearing a 1302-looking detail", () => {
+    const s = r(200, `content; ${DETAIL}`);
+    expect(isConcurrencyRefusalWalk(s)).toBe(false);
+    expect(isNominalQueueExpiry(s)).toBe(false);
+    expect(isAnnotatedConcurrencyRefusal(s)).toBe(false);
+    // Their own statuses do not make the reason theirs.
+    for (const status of [429, 529]) {
+      const t = r(status, "content; code=1302");
+      expect(isConcurrencyRefusalWalk(t)).toBe(false);
+      expect(isNominalQueueExpiry(t)).toBe(false);
+      expect(isAnnotatedConcurrencyRefusal(t)).toBe(false);
+    }
+  });
+
+  test("the existing reasons still read — the new one widened nothing", () => {
+    expect(readStepSkip(r(200, "context; est=280123; cap=262144"))).toEqual({
+      reason: "context",
+      detail: "est=280123; cap=262144",
+    });
+    expect(readStepSkip(r(529, "busy; wait=2000ms label=x"))).toEqual({
+      reason: "busy",
+      detail: "wait=2000ms label=x",
+    });
+    expect(readStepSkip(r(400, "media"))).toEqual({ reason: "media", detail: undefined });
+    expect(readStepSkip(r(529, "contents; code=1302"))).toBeNull(); // a typo is not a reason
   });
 });

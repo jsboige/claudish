@@ -1850,7 +1850,17 @@ export function resolveFailoverTargetForSession(
    * resolveFailoverTarget so an alias-only explicit pin is never diverted by a
    * config-arm on this path either (the dwell pins a WALL wrote are legitimate
    * protection and hold unchanged). */
-  requestedModel?: string | null
+  requestedModel?: string | null,
+  /**
+   * #1828: step indexes THIS request skipped on a provider content-moderation
+   * refusal. They are skipped like #431's (the caller passes them in
+   * `skipSteps` too, so the walk reaches the successor), but the refusal
+   * says something about the REQUEST — its text — and nothing about the
+   * step or the session: the dwell pin is neither yielded nor moved nor
+   * created, and the session's next request resolves its pinned step again.
+   * Undefined for every caller without such a skip — the pre-#1828 walk.
+   */
+  requestOnlySkips?: ReadonlySet<number>
 ): { step: FailoverStep | null; stepIndex: number } {
   const rule = rules.get(role);
   if (!rule) return { step: null, stepIndex: -1 };
@@ -1872,6 +1882,9 @@ export function resolveFailoverTargetForSession(
   // forfeited below instead of re-pinned at the walk's next step.
   let pinnedDiedNonQuota = false;
   let diedStepIndex = -1;
+  // #1828 — set when a live pin's step is in `requestOnlySkips`: the walk
+  // below serves the successor for THIS resolution, the pin is not touched.
+  let requestOnlyYield = false;
 
   if (pin && pin.until > now) {
     // #431: a pin on a step THIS request just skipped cannot hold — the step
@@ -1888,6 +1901,15 @@ export function resolveFailoverTargetForSession(
       pins?.delete(sessionKey);
       logStderr(
         `[Failover] DWELL ${role} session …${sessionKey.slice(-8)} yielded — step ${pin.stepIndex} excluded for this machine (CLAUDISH_FAILOVER_STEP_EXCLUDE); re-resolving`
+      );
+    } else if (requestOnlySkips?.has(pin.stepIndex)) {
+      // #1828: the pinned step refused THIS request's text. The pin does not
+      // hold for this resolution (the walk below reaches the successor) but
+      // it is neither deleted nor moved: the refusal is a property of the
+      // request, so the session's very next request resolves this step again.
+      requestOnlyYield = true;
+      logStderr(
+        `[Failover] DWELL ${role} session …${sessionKey.slice(-8)} kept on step ${pin.stepIndex} — content refusal for this request only (#1828)`
       );
     } else if (skipSteps?.has(pin.stepIndex)) {
       pins?.delete(sessionKey);
@@ -1985,6 +2007,13 @@ export function resolveFailoverTargetForSession(
   }
 
   const resolved = resolveFailoverTarget(role, bucket, effSkips, machine, requestedModel);
+  // #1828: a request that skipped a step on a content refusal writes NO dwell
+  // state. A pinned session keeps its pin exactly as it was — neither moved to
+  // the successor nor deleted, should the walk find nothing to serve it. An
+  // unpinned one is not pinned at the successor: its next request re-decides
+  // from the walk and skips the refused step again (one cheap 400), instead of
+  // riding the successor for a dwell and switching back when it lapses.
+  if (requestOnlyYield || (requestOnlySkips?.size ?? 0) > 0) return resolved;
   if (pinnedDiedNonQuota) {
     // #276: yield WITHOUT re-pinning. The tombstone keeps the sibling resolution
     // of this same cascade attempt (the loop resolves twice per attempt) from

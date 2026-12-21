@@ -689,6 +689,112 @@ describe("#693 — per-machine step exclusion (CLAUDISH_FAILOVER_STEP_EXCLUDE)",
   });
 });
 
+// ── #1828 — a content refusal skips the pinned step for THIS resolution only ──
+
+describe("#1828 — a content-refusal skip leaves the session's dwell pin exactly as it was", () => {
+  // A refusal is about the REQUEST's text, not about the step and not about the
+  // session: the walk must still reach the successor (the caller passes the
+  // skipped indexes in `skipSteps` too), but NO dwell state may be written —
+  // neither moved to the successor (#431's rule, right for a step that cannot
+  // take this session) nor created for a session that had none.
+  const ENV = {
+    CLAUDISH_FAILOVER_SONNET: "s0@fake-s0>s1@fake-s1>s2@fake-s2",
+    CLAUDISH_FAILOVER_ACTIVE: "sonnet",
+  } as NodeJS.ProcessEnv;
+  const BUCKET = "fake-bucket";
+
+  const captureStderr = (fn: () => void): string[] => {
+    const lines: string[] = [];
+    const realWrite = process.stderr.write.bind(process.stderr);
+    (process.stderr as any).write = (chunk: any) => {
+      lines.push(String(chunk));
+      return true;
+    };
+    try {
+      fn();
+    } finally {
+      (process.stderr as any).write = realWrite;
+    }
+    return lines;
+  };
+
+  /** The two sets the loop passes for a content skip: the walk's `skipSteps`
+   *  AND the request-only set — the same indexes. */
+  const contentSkip = (idx: number) => {
+    const s = new Set([idx]);
+    return { skipSteps: s, requestOnly: s };
+  };
+
+  beforeEach(() => {
+    setRoleNominalResolver((r) => (r === "sonnet" ? "nom@fake-nom" : undefined));
+    initFailover(ENV);
+  });
+
+  it("a pinned session resolves the successor for THIS call, keeps its pin, and is back on the pinned step next call", () => {
+    markStepFailed("sonnet", 0, "s0 benched");
+    expect(resolveFailoverTargetForSession("sonnet", "s-1828-a", BUCKET).stepIndex).toBe(1);
+    const before = getSessionDwellPinForTests("sonnet", "s-1828-a");
+    expect(before?.stepIndex).toBe(1);
+
+    const { skipSteps, requestOnly } = contentSkip(1);
+    const lines = captureStderr(() => {
+      expect(
+        resolveFailoverTargetForSession("sonnet", "s-1828-a", BUCKET, skipSteps, undefined, null, requestOnly)
+          .stepIndex
+      ).toBe(2);
+    });
+    // Same step, same stamps, same expiry: not moved, not deleted, not renewed.
+    expect(getSessionDwellPinForTests("sonnet", "s-1828-a")).toEqual(before);
+    expect(
+      lines.filter((l) => l.includes("kept on step 1") && l.includes("content refusal for this request only (#1828)"))
+        .length
+    ).toBe(1);
+    expect(lines.some((l) => l.includes("yielded") || l.includes("forfeited"))).toBe(false);
+    // …and the session's very next request resolves the pinned step again.
+    expect(resolveFailoverTargetForSession("sonnet", "s-1828-a", BUCKET).stepIndex).toBe(1);
+  });
+
+  // Mutation: drop the `requestOnlySkips?.has(pin.stepIndex)` branch ⇒ the
+  // first test goes red — the pin falls to #431's yield and moves to step 2.
+  it("the #431 control: the SAME skip without the request-only set moves the pin to the successor", () => {
+    markStepFailed("sonnet", 0, "s0 benched");
+    resolveFailoverTargetForSession("sonnet", "s-1828-b", BUCKET);
+    expect(getSessionDwellPinForTests("sonnet", "s-1828-b")?.stepIndex).toBe(1);
+    expect(resolveFailoverTargetForSession("sonnet", "s-1828-b", BUCKET, new Set([1])).stepIndex).toBe(2);
+    // #431's rule, unchanged: the pin yielded and re-pinned where this session
+    // is served now.
+    expect(getSessionDwellPinForTests("sonnet", "s-1828-b")?.stepIndex).toBe(2);
+  });
+
+  // Mutation: drop the early `return resolved` ⇒ this goes red (the walk
+  // re-pins the unpinned session at the successor).
+  it("an unpinned session is not pinned at the successor — its next request re-decides from the walk", () => {
+    markStepFailed("sonnet", 0, "s0 benched");
+    const { skipSteps, requestOnly } = contentSkip(1);
+    expect(
+      resolveFailoverTargetForSession("sonnet", "s-1828-c", BUCKET, skipSteps, undefined, null, requestOnly).stepIndex
+    ).toBe(2);
+    expect(getSessionDwellPinForTests("sonnet", "s-1828-c")).toBeNull();
+    // Nothing skipped yet on the next request: the walk starts at the refused
+    // step again (one cheap 400) rather than riding the successor for a dwell
+    // it never earned.
+    expect(resolveFailoverTargetForSession("sonnet", "s-1828-c", BUCKET).stepIndex).toBe(1);
+  });
+
+  it("writes no failure state: the refused step stays servable for every other session, and no forfeit is recorded", () => {
+    markStepFailed("sonnet", 0, "s0 benched");
+    const { skipSteps, requestOnly } = contentSkip(1);
+    const lines = captureStderr(() => {
+      resolveFailoverTargetForSession("sonnet", "s-1828-d", BUCKET, skipSteps, undefined, null, requestOnly);
+    });
+    // Another session, same instant: a mark would TTL-freeze the step 10 min.
+    expect(resolveFailoverTarget("sonnet", BUCKET).stepIndex).toBe(1);
+    // #276's forfeit is for a step that DIED — this one refused a text.
+    expect(getDwellYieldTombstoneCountForTests("sonnet")).toBe(0);
+    expect(lines.some((l) => l.includes("died non-quota"))).toBe(false);
+  });
+});
+
 // ── Resolution walk ────────────────────────────────────────────────────────────
 
 describe("resolveFailoverTarget — cascade walk", () => {

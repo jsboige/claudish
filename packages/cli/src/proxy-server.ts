@@ -1516,7 +1516,15 @@ export async function createProxyServer(
      * 2a swap below cannot divert it. Undefined for every other request —
      * byte-identical to the pre-#1427 resolution.
      */
-    scopedPin?: string | null
+    scopedPin?: string | null,
+    /**
+     * #1828: step indexes THIS request skipped on a provider content-moderation
+     * refusal — threaded into the 2a resolution beside `skipSteps`, so the
+     * handler swap and the loop's own bookkeeping resolution agree AND neither
+     * touches the session's dwell pin (see resolveFailoverTargetForSession).
+     * Undefined for every non-loop caller.
+     */
+    requestOnlySkips?: ReadonlySet<number>
   ): Promise<ModelHandler> => {
     // 1. Monitor Mode Override
     if (monitorMode) return nativeHandler;
@@ -1578,7 +1586,7 @@ export async function createProxyServer(
       const resolved =
         machineNominal && machineNominalPhaseOf(machineNominal, role, bucket) === "fleet"
           ? { step: fleetNominalStep(machineNominal.fleetTarget), stepIndex: -1 }
-          : resolveFailoverTargetForSession(role, sessionKey, bucket, skipSteps, machine, requestedModel);
+          : resolveFailoverTargetForSession(role, sessionKey, bucket, skipSteps, machine, requestedModel, requestOnlySkips);
       if (resolved.step && resolved.step.target !== target) {
         log(
           resolved.stepIndex < 0
@@ -2116,6 +2124,15 @@ export async function createProxyServer(
     // successor exists. Writes NO fleet state — no markStepFailed, no bucket
     // wall, no arm — the step is healthy, the request just does not fit.
     const skippedSteps = new Set<number>();
+    // #1828: the subset of `skippedSteps` refused by provider CONTENT
+    // MODERATION. Same walk (the successor serves this request), another
+    // dwell: the refusal is about the request's text, not the step and not
+    // the session, so both resolutions are told to leave the session's pin
+    // exactly as it is — neither moved to the successor (#431's rule, right
+    // for a step that cannot take this session) nor created for a session
+    // that had none. Writes no fleet state either: no markStepFailed, no
+    // bucket wall, no arm.
+    const requestOnlySkips = new Set<number>();
     // #681: set when a context-skip has JUMPED this request into the sonnet
     // cascade. Single jump per request by construction (the target role is
     // always "sonnet", and the jump predicate excludes an already-sonnet walk),
@@ -2168,7 +2185,8 @@ export async function createProxyServer(
                   bucket,
                   skippedSteps,
                   machineHeader,
-                  requestedModel
+                  requestedModel,
+                  requestOnlySkips
                 )
               : { step: null, stepIndex: -1 };
       const { stepIndex } = resolved;
@@ -2250,7 +2268,9 @@ export async function createProxyServer(
               // (role cannot be null here once jumped — the jump assigned it.)
               cascadeRoleJumped && role ? role : undefined,
               // #1427: the scoped key's pin survives this re-resolution.
-              scopedPin
+              scopedPin,
+              // #1828: content-skipped steps — the swap leaves the pin alone.
+              requestOnlySkips
             );
       } catch (err) {
         // #1490: a machine override this host cannot route (no credential for its
@@ -2867,6 +2887,9 @@ export async function createProxyServer(
       // index yields for this request; the re-pin lands on the successor,
       // which is now what serves this session). Body drained: a discarded
       // recovery stream is a connection held open for nothing.
+      // #1828 — a `content` skip is the exception on both counts: its labeled
+      // 200 never reaches the success bookkeeping below (on any rung), and
+      // the session's dwell pin is left exactly as it was.
       {
         const stepSkip = readStepSkip(response);
         if (
@@ -2884,7 +2907,11 @@ export async function createProxyServer(
           // iteration before the last step is reached, e.g. a delegated
           // resolution that advanced mid-request).
           attempt + 1 < maxAttempts &&
-          !stepSkipDisabled()
+          // #1828: a content skip rides its OWN switch — the handler sets no
+          // header while `CLAUDISH_FAILOVER_CONTENT_SKIP=0` — so the #431
+          // switch does not gate it: off, this block would hand back the
+          // labeled turn while a healthy successor could serve.
+          (stepSkip.reason === "content" || !stepSkipDisabled())
         ) {
           // #1751 / #1773: a skip answers 200, so the attempt's own restore
           // (failure only) did not fire — put `system` back the way the attempt
@@ -2919,6 +2946,10 @@ export async function createProxyServer(
                 true // forceConsole — operational event (#681, countable marker)
               );
               skippedSteps.clear(); // haiku/opus indexes must not filter sonnet's steps
+              // #1828: the origin role's request-only indexes mean nothing in the
+              // sonnet cascade either — a sonnet pin at a colliding index is not
+              // a content-refusal yield (it would log one and skip its renewal).
+              requestOnlySkips.clear();
               role = "sonnet";
               rule = jump.rule;
               // #1490: on an override machine the jump lands on THAT machine's
@@ -2958,6 +2989,8 @@ export async function createProxyServer(
               ` (${attemptConcreteNow ?? resolved.step?.target ?? "?"}) — advancing to next step, no failure mark`,
             true // forceConsole — operational event (#431 AC4)
           );
+          // #1828: a content refusal skips THIS request only — the pin stays.
+          if (stepSkip.reason === "content") requestOnlySkips.add(stepIndex);
           skippedSteps.add(stepIndex);
           try {
             await response.body?.cancel();
@@ -2966,6 +2999,13 @@ export async function createProxyServer(
           }
           continue;
         }
+        // #1828: a content refusal on the LAST step, on the nominal, or with
+        // no attempt left to advance to answers the labeled turn itself
+        // (HTTP 200, `message_stop`). It is NOT a serve: returned before every
+        // `response.ok` consumer below, which would book a verified recovery
+        // and clear a step's backoff on a refusal. No retry (moderation is
+        // deterministic for the same text), no mark, no wall, no arm.
+        if (stepSkip?.reason === "content") return response;
       }
       // #1209 (2/2): the client left — the marked answer is a NON-STATE. Every
       // `response.ok` consumer below (nominal success: walls lifted, refusal

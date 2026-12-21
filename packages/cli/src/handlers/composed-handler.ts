@@ -91,6 +91,13 @@ import {
   read1302PatienceBoundMs,
   markBoundedPatienceExhausted,
 } from "./shared/step-skip.js";
+import {
+  classifyContentRefusal,
+  contentRefusalNotice,
+  contentRefusalSkipDetail,
+  contentSkipDisabled,
+  logContentRefusal,
+} from "./shared/content-refusal.js";
 import { isClientGoneError, ProbeNoSlotError, StepBusyError } from "./shared/concurrency-limiter.js";
 import { extractSessionKey, isQuotaExhaustion } from "../fork/failover.js";
 import { recordSessionBudgetOutput } from "../fork/session-budget.js";
@@ -1785,6 +1792,38 @@ export class ComposedHandler implements ModelHandler {
           true // forceConsole — operational event
         );
       } else {
+        // #1828 — a provider content-moderation refusal (measured on the hub:
+        // HTTP 400, `DataInspectionFailed`, an SSE error frame). It is about
+        // THIS request's text, not about the step and not about the plan, so
+        // it takes neither road below: no retry (moderation is deterministic
+        // for the same text — the #65 identical-body retry buys nothing), no
+        // generic error path (it wraps the frame as an `api_error`, which the
+        // cascade loop reads as a non-quota DEATH of a healthy step). The
+        // labeled turn rides the #431 wire: a non-last cascade step advances
+        // for this request only; the last step, the nominal and every
+        // non-cascade path surface the labeled turn unchanged. The marker and
+        // the turn carry the CODE, never the provider's message (#739 b).
+        const contentRefusal = contentSkipDisabled()
+          ? null
+          : classifyContentRefusal(response.status, probeText);
+        if (contentRefusal) {
+          // #1209 (2/2) — a client that left gets no labeled turn either.
+          if (clientGone?.aborted) {
+            return this.answerClientGone(
+              c,
+              "left before the content-refusal turn was answered",
+              performance.now() - startTime
+            );
+          }
+          logContentRefusal({
+            model: this.bareModelName,
+            provider: this.provider.name,
+            code: contentRefusal.code,
+            source: contentRefusal.source,
+          });
+          return this.buildContentRefusalResponse(c, payload, contentRefusal.code);
+        }
+
         // Pre-stream policy refusal (#155 — pre-stream extension of #65): the
         // same invalid_prompt class arrives as a plain HTTP 4xx body before any
         // stream byte exists; the lane parsers never run on this path, so it
@@ -2695,6 +2734,35 @@ export class ComposedHandler implements ModelHandler {
     }
     return c.json(buildOverflowRecoveryMessage(text, 0, this.bareModelName), {
       headers: { "Content-Type": "application/json", "anthropic-version": "2023-06-01" },
+    });
+  }
+
+  /**
+   * #1828 — labeled turn for a provider content-moderation refusal. The #65
+   * shape (a 200 turn with `end_turn`: a bare 4xx kills the agent turn, a
+   * labeled one is read and the turn completes cleanly), marked on the #431
+   * wire so the cascade loop tells it from a serve: `x-claudish-step-skip:
+   * content; code=<provider code>`. Only `handleWithCascade` acts on the
+   * header — everywhere else the turn itself surfaces unchanged (same
+   * doctrine as the context recovery turn). The header reaches the wire on a
+   * JSON answer; on a STREAM the route's later rebuilds drop it (measured —
+   * `proxy-server-content-skip-route.test.ts` C5): harmless, its one consumer
+   * has read it by then. No served-model header: nothing served.
+   */
+  private buildContentRefusalResponse(c: Context, payload: any, code: string): Response {
+    const text = contentRefusalNotice(code);
+    const skipHeader = encodeStepSkipHeader("content", contentRefusalSkipDetail(code));
+    if (payload?.stream === true) {
+      const response = buildOverflowRecoveryStream(text, 0, this.bareModelName);
+      response.headers.set(STEP_SKIP_HEADER, skipHeader);
+      return response;
+    }
+    return c.json(buildOverflowRecoveryMessage(text, 0, this.bareModelName), {
+      headers: {
+        "Content-Type": "application/json",
+        "anthropic-version": "2023-06-01",
+        [STEP_SKIP_HEADER]: skipHeader,
+      },
     });
   }
 
