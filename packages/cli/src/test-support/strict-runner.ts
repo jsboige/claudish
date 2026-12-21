@@ -116,6 +116,18 @@ export interface EnvGateSummaryEntry {
 export interface SuiteRun {
   /** failing entries keyed "file > name" (+ load-error entries) */
   entries: string[];
+  /**
+   * Failing names printed INSIDE an embedded child `bun test` run (#1837): a
+   * failing test that asserts on a child's output embeds that child's whole
+   * report in its own error message, and the reporter prints the message at
+   * column 0. Keyed like `entries`, on the header the child printed ("file >
+   * name", or "<file>: load error #N" for the child's own unhandled block).
+   * NEVER counted in `entries`: bun's summary counters describe the top-level
+   * run only, so a child's `(fail)` taken as an entry is an over-count that
+   * makes the partition unaccountable (exit 3). Empty when the output embeds
+   * no child run that failed.
+   */
+  embeddedFails: string[];
   /** bun's own summary counters, when present in the output */
   fail: number;
   error: number;
@@ -226,13 +238,138 @@ function lastSummaryMatch(raw: string, re: RegExp): string | null {
  *    by name instead of silently vanishing the whole file (the green-verdict
  *    defect the review measured: a broken import turns every test of the
  *    file into "resolved").
+ *
+ * A nested `bun test` run is NOT the top-level population (#1837) — bun's
+ * summary counters describe the top-level run only. Two shapes are measured on
+ * the v15 population, and they are read differently:
+ *
+ *  - ECHO — `error: bun test v…`. A behaviour parent captures the child it
+ *    spawns and asserts on its output, so a failing parent prints the whole
+ *    child run inside its failure message; the reporter prefixes that message
+ *    with `error: `. The echo opens on that line and closes on the child's
+ *    `Ran` line — the captured output is contiguous. DEPTH, not a flag: a
+ *    grandchild nests inside the child's echo and each `Ran` closes exactly one
+ *    level. Its `(fail)` lines go to `embeddedFails` and its headers never key a
+ *    later top-level entry. An echo that never closes (a child killed before
+ *    its summary) reads everything after it as embedded: fewer entries than
+ *    `fail`, so the partition refuses — never a green.
+ *
+ *  - BARE BANNER — `bun test v…` with no prefix. A child that inherited the
+ *    stream (measured: `call-abort.test.ts`) prints its banner when it starts
+ *    and its summary when it ends, with the parent's OWN lines in between
+ *    (P10: banner line 31, summary line 1187, the parent's 42 failing blocks
+ *    between the two). It is not an echo, and a positional rule would swallow
+ *    the parent's entries: its lines are read like any other, and at its `Ran`
+ *    line — every `Ran` but the last — exactly as many trailing entries are
+ *    taken back out as its own summary says it failed. A child that failed
+ *    nothing takes nothing. A child run printed inside a failure message
+ *    WITHOUT its banner line is recognised the same way, late, at its `Ran`
+ *    line, and the entries taken back are re-keyed to the block they interrupted.
  */
+const CHILD_RUN_BANNER_RE = /^(?:error: )?bun test v\d+\.\d+\.\d+\b/;
+const ECHO_BANNER_RE = /^error: bun test v\d+\.\d+\.\d+\b/;
+const RAN_LINE_RE = /^Ran \d+ tests? across \d+ files?\./;
+const SUMMARY_FAIL_RE = /^\s*(\d+) fail$/;
+
+/** Index of the last `Ran N tests across M files.` line, or -1 (none). */
+function lastRanLineIndex(lines: string[]): number {
+  for (let i = lines.length - 1; i >= 0; i--) if (RAN_LINE_RE.test(lines[i])) return i;
+  return -1;
+}
+
+/**
+ * The file header and load-error counter a failure block opened under. Each
+ * entry remembers its own, so that entries taken back out for a child run
+ * leave the keying of the enclosing block as it was (#1837).
+ */
+interface BlockOrigin {
+  file: string;
+  loadErrors: number;
+}
+
 export function parseRunOutput(raw: string): SuiteRun {
   const entries: string[] = [];
+  const embeddedFails: string[] = [];
+  const entryOrigins: BlockOrigin[] = [];
+  const lines = raw.split(/\r?\n/);
+  // The top-level run prints its `Ran` line LAST: every earlier `Ran` line
+  // closes a nested run, and the last one is the top-level summary (when the
+  // run finished — a killed or crashed run has none).
+  const finalRan = lastRanLineIndex(lines);
   let currentFile = "";
   let loadErrorsInFile = 0;
-  for (const rawLine of raw.split(/\r?\n/)) {
-    const line = withoutGhaGroupPrefix(rawLine);
+  let origin: BlockOrigin = { file: "", loadErrors: 0 };
+  // Echo depth: > 0 while the lines read belong to a nested run that an
+  // `error: bun test v…` line opened.
+  let echoDepth = 0;
+  // Per open echo level: the file header its own lines key to, and its own
+  // load-error counter.
+  const echoFiles: string[] = [];
+  const echoLoadErrors: number[] = [];
+  // `fail` of the last summary printed at top level: the count of a child run
+  // that printed straight onto the stream, read at the `Ran` line that closes it.
+  let childRunFails = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = withoutGhaGroupPrefix(lines[i]);
+    const banner = CHILD_RUN_BANNER_RE.test(line);
+    if (echoDepth > 0) {
+      if (RAN_LINE_RE.test(line)) {
+        echoDepth -= 1;
+        echoFiles.pop();
+        echoLoadErrors.pop();
+      } else if (banner) {
+        echoDepth += 1;
+        echoFiles.push("");
+        echoLoadErrors.push(0);
+      } else {
+        const at = echoDepth - 1;
+        const header = line.match(FILE_HEADER_RE);
+        if (header) {
+          echoFiles[at] = header[1].replace(/\\/g, "/");
+        } else if (UNHANDLED_RE.test(line)) {
+          if (echoFiles[at]) {
+            echoLoadErrors[at] += 1;
+            embeddedFails.push(`${echoFiles[at]}: load error #${echoLoadErrors[at]}`);
+          }
+        } else {
+          const name = normalizeFailLine(line);
+          if (name !== null)
+            embeddedFails.push(echoFiles[at] ? `${echoFiles[at]} > ${name}` : name);
+        }
+      }
+      continue;
+    }
+    if (banner) {
+      // With the reporter's prefix the line is the first line of a failure
+      // message: an echo opens. Without it, a child that inherited the stream
+      // printed its banner between the parent's own lines — nothing to
+      // quarantine, the run closes at its own `Ran` line below.
+      if (ECHO_BANNER_RE.test(line)) {
+        echoDepth = 1;
+        echoFiles.push("");
+        echoLoadErrors.push(0);
+      }
+      origin = { file: currentFile, loadErrors: loadErrorsInFile };
+      continue;
+    }
+    if (RAN_LINE_RE.test(line)) {
+      // Every `Ran` line but the last closes a child run. Its summary sits
+      // right above, and its `fail` counts its own failing tests — named fails
+      // and unhandled blocks alike, the same double-count `runIsAccountable`
+      // documents. Take exactly that many entries back out: the child's own
+      // are the last ones printed. Never more than were printed.
+      if (i !== finalRan && childRunFails > 0) {
+        const first = Math.max(0, entries.length - childRunFails);
+        embeddedFails.push(...entries.splice(first));
+        const owner = entryOrigins.splice(first)[0];
+        if (owner) {
+          currentFile = owner.file;
+          loadErrorsInFile = owner.loadErrors;
+        }
+      }
+      childRunFails = 0;
+      continue;
+    }
     const header = line.match(FILE_HEADER_RE);
     if (header) {
       currentFile = header[1].replace(/\\/g, "/");
@@ -243,21 +380,40 @@ export function parseRunOutput(raw: string): SuiteRun {
       if (currentFile === "") continue; // stray block with no owning file — unkeyable
       loadErrorsInFile += 1;
       entries.push(`${currentFile}: load error #${loadErrorsInFile}`);
+      entryOrigins.push(origin);
       continue;
     }
     const name = normalizeFailLine(line);
     if (name !== null) {
       entries.push(currentFile ? `${currentFile} > ${name}` : name);
+      entryOrigins.push(origin);
+      continue;
+    }
+    const summaryFail = line.match(SUMMARY_FAIL_RE);
+    if (summaryFail) {
+      childRunFails = Number(summaryFail[1]);
+      continue;
+    }
+    if (line.startsWith("error: ")) {
+      origin = { file: currentFile, loadErrors: loadErrorsInFile };
     }
   }
-  // Anchor the summary counters on the LAST match: nothing in the suite echoes
-  // a child bun summary today, but a test that ever does would sit before the
-  // real one, and the first-match read would count the child's (re-review 2,
-  // non-blocking — the gate stays no-verdict either way, this is robustness).
+  // Anchor the summary counters on the LAST match: a nested child summary
+  // echoed inside a failure message sits before the real one (measured #1837,
+  // the behaviour suite), and a first-match read would count the child's
+  // (re-review 2 — the gate stays no-verdict either way, this is robustness).
   const fail = Number(lastSummaryMatch(raw, /^\s*(\d+) fail\b/m) ?? -1);
   const error = Number(lastSummaryMatch(raw, /^\s*(\d+) errors?\b/m) ?? 0);
   const ranLinePresent = /^Ran \d+ tests? across \d+ files?\./m.test(raw);
-  return { entries, fail, error, ranLinePresent, envGates: parseEnvGateManifests(raw), raw };
+  return {
+    entries,
+    embeddedFails,
+    fail,
+    error,
+    ranLinePresent,
+    envGates: parseEnvGateManifests(raw),
+    raw,
+  };
 }
 
 /**
@@ -754,6 +910,28 @@ function printKill(
 }
 
 /**
+ * The #1837 side of an accounting sentence: how many failing names were read
+ * INSIDE an embedded child run and kept out of the entries. Empty when there
+ * was none, so an output without an echo reads exactly as before.
+ */
+function embeddedCountDetail(parsed: SuiteRun): string {
+  return parsed.embeddedFails.length > 0
+    ? `; ${parsed.embeddedFails.length} embedded child fail line(s) not counted`
+    : "";
+}
+
+/** Name the child failing lines an echo carried, so a red stays attributable (#1837). */
+function printEmbeddedFails(index: number, total: number, parsed: SuiteRun): void {
+  if (parsed.embeddedFails.length === 0) return;
+  process.stdout.write(
+    `[STRICT]   ${parsed.embeddedFails.length} embedded child fail line(s) read and NOT counted ` +
+      `(partition ${index + 1}/${total}: a nested bun test run printed inside a failure message — ` +
+      "the parent entry's detail, not entries of this run):\n"
+  );
+  for (const n of parsed.embeddedFails) process.stdout.write(`[STRICT]     · ${n}\n`);
+}
+
+/**
  * A crashed or unaccountable partition refuses the verdict AND names itself:
  * its keys are unknown (a crash can hide any number of fails), so the runner
  * must never let the remaining partitions' green stand in for the whole. The
@@ -942,7 +1120,7 @@ function mainPartitioned(argv: string[], n: number, deps: PartitionDeps): number
         i,
         partitions.length,
         partitions[i],
-        `entries (${parsed.entries.length}) do not account for bun's counters (fail=${parsed.fail}, error=${parsed.error}, ran-line ${parsed.ranLinePresent ? "present" : "ABSENT"})`,
+        `entries (${parsed.entries.length}) do not account for bun's counters (fail=${parsed.fail}, error=${parsed.error}, ran-line ${parsed.ranLinePresent ? "present" : "ABSENT"})${embeddedCountDetail(parsed)}`,
         run.raw
       );
       return 3;
@@ -1022,6 +1200,7 @@ function mainPartitioned(argv: string[], n: number, deps: PartitionDeps): number
     process.stdout.write(
       `[STRICT] partition ${i + 1}/${partitions.length} done in ${ms} ms — ${parsed.entries.length} fail entr(ies)\n`
     );
+    printEmbeddedFails(i, partitions.length, parsed);
   }
 
   const observed = [...new Set(observedPerPartition.flat())].sort();
@@ -1098,7 +1277,7 @@ function mainPartitioned(argv: string[], n: number, deps: PartitionDeps): number
             i,
             partitions.length,
             partitions[i],
-            "confirmation pass",
+            `confirmation pass${embeddedCountDetail(parsed2)}`,
             run2.raw
           );
           return 3;
@@ -1183,7 +1362,7 @@ export function main(
   const parsed1 = parseRunOutput(run1.raw);
   if (!runIsAccountable(parsed1)) {
     process.stdout.write(
-      `[STRICT] 🔴 NO VERDICT — parsed entries (${parsed1.entries.length}) do not account for bun's own counters (fail=${parsed1.fail}, error=${parsed1.error}, ran-line ${parsed1.ranLinePresent ? "present" : "ABSENT"}).\n[STRICT]   A gap means the parser is blind to a failure shape (module-load death, truncated output past maxBuffer) — trusting it would print a false green. Fix the parser, re-run.\n`
+      `[STRICT] 🔴 NO VERDICT — parsed entries (${parsed1.entries.length}) do not account for bun's own counters (fail=${parsed1.fail}, error=${parsed1.error}, ran-line ${parsed1.ranLinePresent ? "present" : "ABSENT"}${embeddedCountDetail(parsed1)}).\n[STRICT]   A gap means the parser is blind to a failure shape (module-load death, truncated output past maxBuffer) — trusting it would print a false green. Fix the parser, re-run.\n`
     );
     return 3;
   }
@@ -1235,7 +1414,7 @@ export function main(
       const parsed2 = parseRunOutput(run2.raw);
       if (!runIsAccountable(parsed2)) {
         process.stdout.write(
-          `[STRICT] 🔴 NO VERDICT — the confirmation pass is unaccountable (fail=${parsed2.fail}, error=${parsed2.error}, ran-line ${parsed2.ranLinePresent ? "present" : "ABSENT"}).\n`
+          `[STRICT] 🔴 NO VERDICT — the confirmation pass is unaccountable (fail=${parsed2.fail}, error=${parsed2.error}, ran-line ${parsed2.ranLinePresent ? "present" : "ABSENT"}${embeddedCountDetail(parsed2)}).\n`
         );
         return 3;
       }
