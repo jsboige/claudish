@@ -983,6 +983,25 @@ describe("forwardToUpstream — failover hysteresis (FAIL path)", () => {
     expect(seen!.get("x-claudish-machine")).toBe("myia-po-2026"); // positive control: the copy works
   });
 
+  it("the failover opt-out crosses the relay untouched — a sidecar's judge request reaches the hub opted out (#1839)", async () => {
+    let seen: Headers | null = null;
+    fetchImpl = async (_input: any, init?: any) => {
+      seen = new Headers(init?.headers);
+      return new Response(OVERLOAD_529_BODY, { status: 529, headers: UPSTREAM_502_HEADERS });
+    };
+    const r = await forwardToUpstream(
+      mockForwardContext({ "x-claudish-no-failover": "1", "x-claudish-machine": "myia-po-2026" }),
+      { model: "m", stream: false },
+      deadState()
+    );
+    expect(r).not.toBeNull();
+    expect(seen).not.toBeNull();
+    // The hub keys on this exact value: the relay adds nothing, drops nothing,
+    // renames nothing (the #1839 stop condition — no relay change was needed).
+    expect(seen!.get("x-claudish-no-failover")).toBe("1");
+    expect(seen!.get("x-claudish-machine")).toBe("myia-po-2026"); // positive control: the copy works
+  });
+
   it("a 4xx carrying the header stays on its ordinary 4xx path — passed through, unmarked, streak reset (#1213)", async () => {
     fetchImpl = async () =>
       new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "bad" } }), {

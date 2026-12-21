@@ -145,6 +145,9 @@ const INBOUND_HEADERS: Record<string, string> = {
   // proxy's to read, never the provider's: the same `x-claudish-` prefix sweep
   // covers it by construction, and the two pins below keep it covered.
   "x-claudish-probe": "1",
+  // #1839 — the per-request failover opt-out. The proxy's to read, never the
+  // provider's: same prefix sweep, pinned by the two lines below.
+  "x-claudish-no-failover": "1",
   "anthropic-beta": "interleaved-thinking-2025-05-14",
   "anthropic-version": "2023-06-01",
 };
@@ -190,6 +193,8 @@ describe("#282 — the proxy's own headers never reach api.anthropic.com", () =>
     expect(names).not.toContain("x-claudish-workspace");
     // #1239 — the liveness probe's own header, same sweep.
     expect(names).not.toContain("x-claudish-probe");
+    // #1839 — the failover opt-out, same sweep.
+    expect(names).not.toContain("x-claudish-no-failover");
     // The client's OAuth survives — that is what makes the subscription work.
     expect(names).toContain("authorization");
     // Negative control: the passthrough exists for a reason — genuine client
@@ -219,6 +224,7 @@ describe("#282 — the proxy's own headers never reach api.anthropic.com", () =>
     expect(names).not.toContain("x-claudish-client");
     expect(names).not.toContain("x-claudish-workspace");
     expect(names).not.toContain("x-claudish-probe"); // #1239
+    expect(names).not.toContain("x-claudish-no-failover"); // #1839
     expect(names).toContain("authorization");
     expect(names).toContain("anthropic-version");
     const body: any = await res.json();
