@@ -866,6 +866,45 @@ export const STRICT_EXEMPTIONS: readonly StrictExemption[] = [
     reason:
       "its three tests in one process crash the bun runtime (panic(main thread): Segmentation fault — bun 1.3.13 and 1.4.2); each test alone passes",
   },
+  // The four #1849 files (21/12, win32, bun 1.4.2, the v15 tree): the afterEach orphan
+  // check calls readProcessTable(), which spawns a POSIX `ps`; on win32 it is null, so
+  // waitNoOrphans burns its whole budget and requireProcessTable() throws at
+  // hermetic-env.ts:177 (hermetic-env.ts is a test helper; no ps accepts its argv on
+  // win32). In what was strict partition 57 at N=12 these four alone yield 138 failing
+  // tests of 13-40 s each: the partition was killed at the wall (1 800 s, 97 fails in).
+  // Listed one by one, NOT the partition: team-contract and mcp-contract.e2e skip on
+  // win32 by their own guard, and mcp-dialog-answer.test.ts — same signature, 6 of 18
+  // — is deliberately absent: 11 of its tests pass there and its 7 fails are plain
+  // named fails inside the wall, one of them an unrelated win32 defect; withholding
+  // it would drop that coverage and file the other defect under #1849.
+  {
+    file: "packages/cli/src/mcp-blackbox/run-prompt.blackbox.test.ts",
+    issue: 1849,
+    platforms: ["win32"],
+    reason:
+      "its teardown's orphan check needs a POSIX ps — readProcessTable() is null on win32, so every test fails at hermetic-env.ts:177 (12 of 12)",
+  },
+  {
+    file: "packages/cli/src/mcp-blackbox/scroll.blackbox.test.ts",
+    issue: 1849,
+    platforms: ["win32"],
+    reason:
+      "its teardown's orphan check needs a POSIX ps — readProcessTable() is null on win32, so every test fails at hermetic-env.ts:177 (59 of 59)",
+  },
+  {
+    file: "packages/cli/src/mcp-blackbox/tool-surface.blackbox.test.ts",
+    issue: 1849,
+    platforms: ["win32"],
+    reason:
+      "its teardown's orphan check needs a POSIX ps — readProcessTable() is null on win32, so every test fails at hermetic-env.ts:177 (26 of 26)",
+  },
+  {
+    file: "packages/cli/src/mcp-blackbox/transcript.blackbox.test.ts",
+    issue: 1849,
+    platforms: ["win32"],
+    reason:
+      "its teardown's orphan check needs a POSIX ps — readProcessTable() is null on win32: every afterEach waits its 15 s orphan budget then throws (41 fail / 25 skip / 0 pass in 775 s)",
+  },
 ];
 
 const EXEMPTION_FORBIDDEN_CHARS = ["\\", "*", "?", "[", "]", "{", "}", "!"];

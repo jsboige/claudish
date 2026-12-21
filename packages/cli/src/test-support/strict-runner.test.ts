@@ -2274,13 +2274,56 @@ describe("named exemptions (#1845 — one exact file, its issue, withheld and ne
 
   const neverRunner = (): { raw: string } => ({ raw: "" }); // partitioned mode must never call it
 
-  test("the shipped list is valid, names its issue (#1845) and withholds on win32 only", () => {
+  // #1849 (win32: the orphan teardown spawns a POSIX `ps` — readProcessTable() is null,
+  // so requireProcessTable() throws at hermetic-env.ts:177). The four files where NO
+  // test can pass on win32; all four sit in what was strict partition 57 at N=12,
+  // which was killed at the wall (1 800 s, 97 fails in). mcp-dialog-answer.test.ts
+  // carries the same signature and is NOT listed: 11 of its 18 tests pass there and
+  // its 7 fails are plain named fails inside the wall (one of them an unrelated win32
+  // defect) — withholding it would drop that coverage and file the defect under #1849.
+  const PS = [
+    "packages/cli/src/mcp-blackbox/run-prompt.blackbox.test.ts",
+    "packages/cli/src/mcp-blackbox/scroll.blackbox.test.ts",
+    "packages/cli/src/mcp-blackbox/tool-surface.blackbox.test.ts",
+    "packages/cli/src/mcp-blackbox/transcript.blackbox.test.ts",
+  ];
+  const DIALOG = "packages/cli/src/mcp-dialog-answer.test.ts";
+
+  test("the shipped list is valid, names its issues (#1845, #1849) and withholds on win32 only", () => {
     expect(validateExemptions(STRICT_EXEMPTIONS)).toEqual([]);
-    expect(STRICT_EXEMPTIONS.map((e) => e.file)).toEqual([VC]);
-    expect(STRICT_EXEMPTIONS[0].issue).toBe(1845);
-    expect(activeExemptions(STRICT_EXEMPTIONS, "win32").map((e) => e.file)).toEqual([VC]);
+    expect(STRICT_EXEMPTIONS.map((e) => e.file)).toEqual([VC, ...PS]);
+    expect(STRICT_EXEMPTIONS.map((e) => e.issue)).toEqual([1845, 1849, 1849, 1849, 1849]);
+    expect(STRICT_EXEMPTIONS.flatMap((e) => e.platforms)).toEqual(Array(5).fill("win32"));
+    expect(activeExemptions(STRICT_EXEMPTIONS, "win32").map((e) => e.file)).toEqual([VC, ...PS]);
     expect(activeExemptions(STRICT_EXEMPTIONS, "linux")).toEqual([]);
     expect(activeExemptions(STRICT_EXEMPTIONS, "darwin")).toEqual([]);
+    // the file that shares the #1849 signature but still passes 11 of 18 tests stays delivered
+    expect(STRICT_EXEMPTIONS.some((e) => e.file === DIALOG)).toBe(false);
+  });
+
+  test("the shipped #1849 entries leave the population before the cut, each printed with its issue and reason — on win32 only", () => {
+    const here = STRICT_EXEMPTIONS.map((e) => ({ ...e, platforms: [HERE] }));
+    chdirTmp();
+    const deps = depsFor([DIALOG, ...PS, "a.test.ts"], {
+      [DIALOG]: ["d1"],
+      "a.test.ts": ["a1"],
+    });
+    const { code, out } = captureStdout(() =>
+      main(["--learn", "--partition=50"], neverRunner, deps, here)
+    );
+    expect(code).toBe(0);
+    expect(deps.invocations).toEqual([[DIALOG, "a.test.ts"]]);
+    for (const f of PS) {
+      expect(out).toContain(
+        `NOT counted (no key exists for it in this run): ${f} — #1849 (${HERE}): `
+      );
+    }
+    expect(out.match(/exemption in force — NOT delivered, NOT counted/g)?.length).toBe(PS.length);
+    const saved = JSON.parse(
+      readFileSync(join(process.cwd(), BASELINE_PATH), "utf-8")
+    ) as StrictBaseline;
+    expect(saved.exempted).toEqual([...PS]);
+    expect(saved.fails).toEqual(["a.test.ts > a1", `${DIALOG} > d1`]);
   });
 
   test("an entry WITHOUT an issue is refused before anything runs — exit 3, the entry named, partitioned and single-process alike", () => {
