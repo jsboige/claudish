@@ -259,7 +259,9 @@ disarm-probe gap is where it hurt (#1826). ai-01 measured the wider scope (revie
 real recovery, a step still dead at the next episode's first probe climbs from the kept count
 (`count=3 ttl=60min` on this head, `count=1 ttl=10min` on `main`, probe P1), and a deeper pin yields
 to a step that recovered for real once the stamp post-dates the pin (probe P2). A never-failed
-step still never stamps (#625). Kill switch: `CLAUDISH_FAILOVER_GAP_STAMP=0`, read on every call —
+step still never stamps (#625). A reset that erased at least one record now logs one `[Failover]
+reset <role>: erased N step records — gapErased marker left (count kept)` line (#1836); a reset that
+erases nothing logs none. Kill switch: `CLAUDISH_FAILOVER_GAP_STAMP=0`, read on every call —
 the plain wipe returns and a leftover marker is honoured no more. The name is injected by
 `docker-compose.yml` (#310), so a value reaches a container only at its recreate; reverting through
 the switch is a drained recreate too. Activation on the hub is a drained recreate (under the 17/12
@@ -267,12 +269,19 @@ freeze: merge allowed, deploy on the user's GO).
 
 Pins: `failover.test.ts` "#619 — …" → the six "#1826:" tests (the rebuilt gap, the ladder, the #625
 control — one clock tick between the pin and the success, so only #625 itself can hold it —, the kill
-switch, two resets with no success between keep the count, the ladder honours the switch) and
-`proxy-server-dwell-pin-route.test.ts` R3. Mutants: the gap-erased branch removed from
+switch, two resets with no success between keep the count, the ladder honours the switch), the two
+"#1836:" tests (a reset that erases two records logs ONE line naming the role and the count, none
+when nothing is erased or the records are already erased; the review pin: the count is RECORDS, not
+episodes — a walk-mark record never counts —, the switch off says nothing, ONE record is singular)
+and `proxy-server-dwell-pin-route.test.ts` R3. Mutants: the gap-erased branch removed from
 `resetStepSuccess` ⇒ 2 pins red (the yield test and R3); the kept count dropped ⇒ 2 (the two ladder
 asserts); no marker left ⇒ 3; an already-erased record wiped plain at a second reset ⇒ 1 (the
 two-resets pin); the ladder ignoring the switch with the marker left always ⇒ 1 (the switch-off pin);
-the #625 guard dropped ⇒ 2 (the #625 control and the kill switch).
+the #625 guard dropped ⇒ 2 (the #625 control and the kill switch); on the #1836 line: the call
+removed ⇒ 1 (the #1836 pin alone); against the review pin alone, 1 each: episodes summed instead
+of records, always plural, counted before the switch-off return, a kept walk-mark record counted,
+the tail wording changed; the walk-mark guard removed outright ⇒ 5 (the review pin and the four
+#1124 bench pins).
 
 **Composition with #1825 (yield cooldown, not coded yet):** the cooldown suppresses REPEATED yields;
 this fix creates the FIRST one after a gap reset. The #1825 cooldown must not cover that first yield
