@@ -1960,6 +1960,15 @@ describe("named exemptions (#1845 — one exact file, its issue, withheld and ne
     expect(
       validateExemptions([entry({ issue: "1845" as unknown as number })]).join("\n")
     ).toContain("missing issue");
+    // fractional and non-finite numbers are no more an issue than 0: a `typeof === "number"`
+    // check alone would let 1845.5 through and print "#1845.5" as a tracked issue (ai-01 A5)
+    expect(validateExemptions([entry({ issue: 1845.5 })]).join("\n")).toContain("missing issue");
+    expect(validateExemptions([entry({ issue: Number.NaN })]).join("\n")).toContain(
+      "missing issue"
+    );
+    expect(validateExemptions([entry({ issue: Number.POSITIVE_INFINITY })]).join("\n")).toContain(
+      "missing issue"
+    );
   });
 
   test("a pattern, a path outside TEST_ROOT, an empty platform list or an empty reason are refused too — exact, scoped, motivated files only", () => {
@@ -2008,6 +2017,34 @@ describe("named exemptions (#1845 — one exact file, its issue, withheld and ne
     expect(saved.fails).toEqual(["a.test.ts > a1", "b.test.ts > b1"]);
     expect(saved.fails.some((e) => e.startsWith(VC))).toBe(false);
     expect(saved.partition).toEqual({ n: 50, boundaries: ["a.test.ts"] });
+  });
+
+  test("every file exempted leaves NOTHING to partition — exit 3, the reason said, no partition spawned, no baseline written (--learn included)", () => {
+    chdirTmp();
+    const deps = depsFor([VC], { [VC]: ["v1"] });
+    const { code, out } = captureStdout(() =>
+      main(["--partition=50"], neverRunner, deps, [entry()])
+    );
+    expect(code).toBe(3);
+    expect(out).toContain("NO TEST FILES left to partition (every file is exempted)");
+    expect(deps.invocations).toEqual([]);
+    expect(existsSync(join(process.cwd(), BASELINE_PATH))).toBe(false);
+    // --learn on the same population: refused the same way, and no baseline file exists afterwards
+    chdirTmp();
+    const depsLearn = depsFor([VC], { [VC]: ["v1"] });
+    const learned = captureStdout(() =>
+      main(["--learn", "--partition=50"], neverRunner, depsLearn, [entry()])
+    );
+    expect(learned.code).toBe(3);
+    expect(learned.out).toContain("NO TEST FILES left to partition (every file is exempted)");
+    expect(depsLearn.invocations).toEqual([]);
+    expect(existsSync(join(process.cwd(), BASELINE_PATH))).toBe(false);
+    // control: one file left in the population → the run proceeds (exit 2 = no baseline on disk)
+    chdirTmp();
+    const depsCtl = depsFor([VC, "a.test.ts"], { "a.test.ts": ["a1"] });
+    const ctl = captureStdout(() => main(["--partition=50"], neverRunner, depsCtl, [entry()]));
+    expect(ctl.code).toBe(2);
+    expect(depsCtl.invocations).toEqual([["a.test.ts"]]);
   });
 
   test("--learn never learns it: an output carrying a key of the exempted file is a FOREIGN population — exit 3, NO baseline written", () => {
