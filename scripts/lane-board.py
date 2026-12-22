@@ -21,7 +21,22 @@ HOME = Path.home() / '.claudish'
 LIVE_TIMEOUT_S = 600
 LEDGER = Path('D:/claudish-captures/usage-ledger')
 FOLDS = {('myia-po-2024', 'wt-1701'): 'claudish', ('myia-web2', 'wt-5047-guard-redirect-spec'): 'roo-extensions'}
-SESSION_FOLDS = {('myia-po-2028', '7ded875b'): 'CoursIA-2'}
+# A session already filed under its lane whose cache entry a worktree folder overwrote (#1762 hole 5,
+# coordinator comment 7945901693 of 22/12 09:45Z). Each line carries the proof used to name the lane.
+SESSION_FOLDS = {
+    ('myia-po-2028', '7ded875b'): 'CoursIA-2',
+    # transcript ~/.claude/projects/d--Dev-CoursIA-2/92a43608-*.jsonl on myia-po-2026: 14 311 lines
+    # at cwd d:\Dev\CoursIA-2, then 3 691 at d:\Dev\CoursIA-2\.tmp\31509-formal-papers-20261218
+    ('myia-po-2026', '92a43608'): 'CoursIA-2',
+    # ledger 22/12 09:23Z: filed under myia-po-2027:wt-26078; the machine's only 30-minute lane without a session
+    ('myia-po-2027', '7d533fd1'): 'CoursIA',
+    # ledger 22/12 09:23Z: filed under myia-po-2023:wt_r33421, cron seen and undeclared
+    ('myia-po-2023', 'cba551e7'): 'CoursIA',
+    # ledger 22/12 09:23Z: filed under myia-po-2023:wt_picker_c0266, cron seen and undeclared
+    ('myia-po-2023', '7be6a83e'): 'CoursIA',
+    # ledger 22/12 09:23Z: filed under myia-po-2024:wt-32236-items12; the coordinator's table names CoursIA and marks it to confirm
+    ('myia-po-2024', '081bae3a'): 'CoursIA',
+}
 spec = importlib.util.spec_from_file_location('lane_table', ROOT / 'lib/lane_table.py')
 lane_table = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lane_table)
@@ -77,17 +92,33 @@ def read_ledger(paths, now, hours):
     return rows, {'lines': lines, 'malformed': malformed, 'missing': missing}
 
 
+def lane_name(machine, workspace, session):
+    """The lane a folder names: a session fold first, then a folder alias."""
+    return SESSION_FOLDS.get((machine, session), FOLDS.get((machine, workspace), workspace))
+
+
 def fold(machine, workspace, session):
-    workspace = SESSION_FOLDS.get((machine, session), FOLDS.get((machine, workspace), workspace))
+    workspace = lane_name(machine, workspace, session)
     if workspace in ('-', '.tmp', 'c23'):
         return '(workspace illisible: ' + workspace + ')'
-    if workspace and workspace.startswith('wt-'):
+    # Only the worktree prefixes are marked: a folder absent from cron-declared.json is not proof of a
+    # worktree -- the 22/12 10:23Z board lists real workspaces there as undeclared seats (myia-po-2026:vllm,
+    # myia-web1:sk-agent, myia-po-2023:Maintenance, myia-po-2024:jupyter-papermill-mcp-server). A session
+    # that moved into a worktree keeps or regains its lane through SESSION_FOLDS and merge_sessions (#1762).
+    if workspace and workspace.startswith(('wt-', 'wt_')):
         workspace += ' (worktree?)'
     return workspace or '(non attribué)'
 
 
-def merge_sessions(cache, sessions, now=None):
+def merge_sessions(cache, sessions, now=None, declared=None):
+    """Fold one pass of session folders into the cache.
+
+    A session already filed under a declared lane (a seat of cron-declared.json) keeps it when the
+    pass reads a folder that is not a declared lane -- a worktree folder (#1762 hole 5); a later
+    pass that reads another declared lane still wins. The raw folder of the pass stays in
+    `last_folder`, so the move remains visible."""
     now = (now or dt.datetime.now(UTC)).isoformat()
+    declared = set(declared or ())
     groups = collections.defaultdict(collections.Counter)
     for key, value in sessions.items():
         parts = key.split(':', 2)
@@ -99,8 +130,16 @@ def merge_sessions(cache, sessions, now=None):
             groups[machine + ':' + session[:8]][workspace] += n
     for key, counts in groups.items():
         old = cache.get(key, {})
-        cache[key] = {'workspace': counts.most_common(1)[0][0],
-                      'first_seen': old.get('first_seen', now), 'last_seen': now}
+        machine, _, sid = key.partition(':')
+        folder = counts.most_common(1)[0][0]
+        previous = old.get('workspace')
+        if (isinstance(previous, str) and previous and declared
+                and machine + ':' + lane_name(machine, previous, sid) in declared
+                and machine + ':' + lane_name(machine, folder, sid) not in declared):
+            folder = previous
+        cache[key] = {'workspace': folder,
+                      'first_seen': old.get('first_seen', now), 'last_seen': now,
+                      'last_folder': counts.most_common(1)[0][0]}
     return cache
 
 
@@ -633,12 +672,19 @@ def main():
             cache={key:{'workspace':max(value,key=value.get),'first_seen':observed_at,'last_seen':observed_at} for key,value in old.items() if isinstance(value,dict) and value}
         except (OSError,ValueError,TypeError): pass
     live_status='inconnu'; timings={}
+    # Read before the session pass: merge_sessions keeps a declared lane against a worktree folder.
+    try:
+        declared=json.loads((HOME/'cron-declared.json').read_text(encoding='utf-8'))
+        if declared.get('schema') != 'cron-declared/1' or not isinstance(declared.get('seats'),dict): raise ValueError('schema')
+        declared_status='déclarations '+str(declared.get('updated_utc','inconnu'))
+    except (OSError,ValueError,AttributeError):
+        declared={}; declared_status='déclarations absentes ou illisibles'
     with tempfile.TemporaryDirectory(prefix='lane-board-') as tmp:
         livefile=Path(tmp)/'live.json'; t=time.monotonic()
         try:
             proc=subprocess.run([sys.executable,str(ROOT/'live-consumption.py'),'--hours','1.5','--json',str(livefile)],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=LIVE_TIMEOUT_S)
             if proc.returncode: raise ValueError('exit '+str(proc.returncode))
-            merge_sessions(cache,json.loads(livefile.read_text(encoding='utf-8')).get('sessions',{}),now)
+            merge_sessions(cache,json.loads(livefile.read_text(encoding='utf-8')).get('sessions',{}),now,set(declared.get('seats',{})))
             atomic(cachefile,json.dumps(cache,ensure_ascii=False))
             live_status='ok'
         except (OSError,ValueError,subprocess.TimeoutExpired) as e:
@@ -652,12 +698,6 @@ def main():
         for seat,r in lanes.items(): r['recent']=recent.get(seat,{})
         timings['journal']=time.monotonic()-t
         t=time.monotonic()
-        try:
-            declared=json.loads((HOME/'cron-declared.json').read_text(encoding='utf-8'))
-            if declared.get('schema') != 'cron-declared/1' or not isinstance(declared.get('seats'),dict): raise ValueError('schema')
-            declared_status='déclarations '+str(declared.get('updated_utc','inconnu'))
-        except (OSError,ValueError,AttributeError):
-            declared={}; declared_status='déclarations absentes ou illisibles'
         observed,probe_status=probe(paths,cache,declared,tmp)
         timings['crons']=time.monotonic()-t
         t=time.monotonic(); prod,gh_status=productivity(now,HOME/'lane-board/gh-cache.json'); timings['productivité']=time.monotonic()-t
