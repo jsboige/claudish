@@ -86,7 +86,7 @@
 #   powershell -ExecutionPolicy Bypass -File <this file> -ClaudishHome $env:TEMP\fe-dry
 # then inspect %TEMP%\fe-dry\failover-events.log + -state.json — the values
 # are the ones the task will write, from the same code path. Only then:
-#   schtasks /create /tn "ClaudishFailoverEvents" /tr "powershell -ExecutionPolicy Bypass -WindowStyle Hidden -File D:\Dev\claudish\scripts\failover-events-collect.ps1" /sc minute /mo 15 /ru SYSTEM /rl HIGHEST /f
+#   schtasks /create /tn "ClaudishFailoverEvents" /tr "powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File D:\Dev\claudish\scripts\failover-events-collect.ps1" /sc minute /mo 15 /ru SYSTEM /rl HIGHEST /f
 # and verify by RE-READING the registered task (not by trusting the create):
 #   schtasks /query /tn "ClaudishFailoverEvents" /v /fo list
 # On a machine whose operator is not `jsboi`, append
