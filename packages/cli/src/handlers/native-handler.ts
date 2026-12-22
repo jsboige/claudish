@@ -16,6 +16,12 @@ import { recordSessionBudgetOutput } from "../fork/session-budget.js";
 import { extractSessionId } from "../hooks/harness.js";
 import { requestHooksOf } from "../hooks/request-stage.js";
 import { log, maskCredential } from "../logger.js";
+// #1876 — Anthropic's own subscription gauges, read on every native answer
+// (200 and refusal alike). Observer only: it decides nothing.
+import {
+  nativeRefusalFields,
+  observeAnthropicUsage,
+} from "../providers/transport/anthropic-usage-watch.js";
 import { redactForClient } from "../redact.js";
 import { resolveUpstreamUrl } from "../test-upstream.js";
 import { ANTHROPIC_API_ORIGIN } from "./advisor-claude-route.js";
@@ -464,6 +470,20 @@ export class NativeHandler implements ModelHandler {
       const redactEvent = pooled ? redactPooledSseEvent : redactSseErrorEvent;
       const finishHeaders = (h: Record<string, string>) => (pooled ? redactPooledHeaders(c, h) : h);
 
+      // #1876 — Anthropic's own subscription gauges, read on EVERY native
+      // answer (200 and refusal alike) before any body is consumed, from the
+      // exact credential value that left on this request (after the proxy-key
+      // swap and the #305 strip). Observer only: never throws, never touches
+      // the response.
+      //
+      // This line's site: AFTER `send`, not after the fetch. The account pool
+      // (`selectNativeAccount` / `retryNativeAccount`, v15 only) signs the
+      // request with the lease it chose, in place on these very `headers`, and
+      // may send twice — `headers` read here carries the credential of the
+      // LAST send, the one `anthropicResponse` answers. A response the pool
+      // discarded (its first quota rejection) is not observed here.
+      observeAnthropicUsage(anthropicResponse.headers, headers, anthropicResponse.status);
+
       const contentType = anthropicResponse.headers.get("content-type") || "";
 
       // Rate-limit and correlation headers, harvested ABOVE the branch split so
@@ -678,6 +698,12 @@ export class NativeHandler implements ModelHandler {
           provider: "Anthropic (native)",
           status: anthropicResponse.status,
           body: raw,
+          // #1876 — a native 429 names the window that refused and the reset
+          // it announced on the durable line: the 22/12 05:52→08:57Z refusals
+          // said only "would exceed your account's rate limit" and lanes
+          // concluded the WEEKLY quota was spent three days before its reset.
+          // Any other status adds nothing. Never throws.
+          ...nativeRefusalFields(anthropicResponse.status, anthropicResponse.headers),
         });
       }
       // biome-ignore lint/suspicious/noExplicitAny: the Messages API response is untyped at this layer
