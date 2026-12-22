@@ -415,7 +415,9 @@ export interface ComposedHandlerOptions {
    * "thinking off" has to be written as a depth level (the endpoint names it).
    * Presence of this object is the lane gate: the custom-endpoint loader sets
    * it on the OpenAI-wire transports only (simple `openai`, complex `openai`
-   * and `litellm`), never on an Anthropic-wire transport.
+   * and `litellm`), never on an Anthropic-wire transport, and no built-in
+   * provider receives it — a built-in provider speaks `openai-sse` too, and
+   * the wire alone must not carry the client's field to it.
    *
    * Precedence on the wire, lowest first:
    *   option's `thinkingOff`  <  the client's explicit value  <  a value
@@ -1111,19 +1113,28 @@ export class ComposedHandler implements ModelHandler {
     // conversion, under CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_CONTEXT_KEY) and
     // is written here, after #667 and #783 so nothing clobbers it.
     //
-    // SAME gate as #783 — the OpenAI wire, and not a strict-schema backend. The
-    // gate is on the WIRE, not on "the key is set": the OpenAI ingress sets the
-    // key for whatever model the request routes to, so keying on it alone would
-    // hand `chat_template_kwargs` to an anthropic-sse or gemini-sse endpoint.
-    // A request from the native /v1/messages lane carries no key at all, so
-    // this block is inert there — its wire bytes are unchanged.
+    // The LANE gate comes first: the custom endpoint's knob object, which the
+    // loader creates on its three OpenAI-wire construction sites only. A
+    // built-in provider speaks the same wire and gets NO new field — the
+    // issue's stop condition. Then #783's two guards: the wire (the OpenAI
+    // ingress sets the key for whatever model the request routes to, so keying
+    // on the key alone would hand `chat_template_kwargs` to an anthropic-sse or
+    // gemini-sse endpoint) and the strict-schema skip. A request from the
+    // native /v1/messages lane carries no key at all, so this block is inert
+    // there — its wire bytes are unchanged. The Context key outlives a first
+    // attempt, so the gate is judged per handler: a cascade step that falls
+    // from a custom endpoint onto a built-in provider writes nothing either.
     //
     // Precedence (lowest first): the option's off level < the client's
     // explicit value < whatever is already on the body. The last clause is
     // #667's mapping: it runs first (5a), and this block never overwrites it.
     // A dialect that owns the knob is likewise left alone — the same "would
     // the ask otherwise be LOST" predicate as #783.
-    if (this.resolveStreamFormat() === "openai-sse" && !this.options.omitReasoningContent) {
+    if (
+      this.options.reasoningEffortKnob !== undefined &&
+      this.resolveStreamFormat() === "openai-sse" &&
+      !this.options.omitReasoningContent
+    ) {
       const payload = requestPayload as {
         chat_template_kwargs?: Record<string, unknown>;
         [key: string]: unknown;

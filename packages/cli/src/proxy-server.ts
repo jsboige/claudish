@@ -4863,7 +4863,8 @@ export async function createProxyServer(
       const anthropicBody = convertOpenAIRequestToAnthropic(openaiBody);
       // #1872 — the client's depth knob is NOT folded into the converted body
       // (its keys and bytes stay today's). It rides the Hono Context and is
-      // written back by ComposedHandler's 5a-ter on the OpenAI wire only. An
+      // written back by ComposedHandler's 5a-ter on the OpenAI wire of a custom
+      // endpoint only — never to a built-in provider on the same wire. An
       // unknown value is dropped with a debug log, never thrown.
       const clientDepth = readClientChatTemplateReasoningEffort(openaiBody);
       if (clientDepth !== undefined) {

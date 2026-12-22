@@ -128,14 +128,28 @@ does not read.
   and `minimal` (unknown to #667) is carried too. #667 reads `output_config.effort`, a field the
   OpenAI ingress never emits, so the two writers cannot meet on this ingress: an endpoint that
   arms `effortTarget` for its native clients does not distort an OpenAI client's depth ask.
-- **The gate is the WIRE, not "the key is set".** The route sets the key for whatever model the
-  request routes to, so keying on it alone would hand a top-level `chat_template_kwargs` to an
-  `anthropic-sse` endpoint. 5a-ter therefore runs inside **#783's exact guard** (`openai-sse`
-  **and not** `omitReasoningContent`), and nothing is written where #783 is silent — a
-  strict-schema backend gets no second unknown field, and a dialect that encodes its own
-  off-switch (Qwen's top-level `enable_thinking`, GLM/MiniMax's `thinking` object) keeps full
-  ownership. An existing `chat_template_kwargs.reasoning_effort` on the body is never
-  overwritten.
+- **The gate is the LANE, then #783's guards — never the wire alone, never "the key is
+  set".** The route sets the key for whatever model the request routes to, so keying on it
+  alone would hand a top-level `chat_template_kwargs` to an `anthropic-sse` endpoint. The
+  wire alone is no gate either: a built-in provider (`oai@gpt-4o`, `or@…`, `gc@…`, `glm@…`)
+  speaks `openai-sse` too, and the issue's stop condition forbids changing anything sent to a
+  provider other than an `openai-sse` **custom** endpoint (review of 22/12 measured the first
+  version leaking there). 5a-ter therefore runs only when the handler carries
+  `reasoningEffortKnob` — the object the custom-endpoint loader creates on its three
+  OpenAI-wire sites (`openai` simple and complex, `litellm`), whether or not `reasoningEffortOff`
+  is set, and that no built-in provider receives — **and** inside **#783's exact guard**
+  (`openai-sse` **and not** `omitReasoningContent`), so nothing is written where #783 is
+  silent — a strict-schema backend gets no second unknown field, and a dialect that encodes
+  its own off-switch (Qwen's top-level `enable_thinking`, GLM/MiniMax's `thinking` object)
+  keeps full ownership. The gate is read on each handler's own options, so a cascade step
+  judged after a custom endpoint's attempt is judged by its own lane (read in the code; the
+  route pin R17 replays the direct request; the cascade case is read in the code — no
+  constructor outside the custom-endpoint loader passes the knob). Each conjunct is pinned on
+  its own — drop it and exactly one pin goes red: the lane → R17, the wire → R18 (a complex
+  `openai`-transport endpoint that takes the knob and declares `streamFormat: "anthropic-sse"`),
+  the strict-schema skip → R16; and keying the lane on the option's VALUE instead of the knob
+  object → R1 + R2. A `chat_template_kwargs.reasoning_effort` already on the body is
+  never overwritten.
 - **`reasoningEffortOff: "<level>"` (per endpoint, opt-in)** — the level THIS engine reads as
   "no reasoning". When the client asks thinking off (either spelling) and #783 actually wrote its
   switch, the outbound body carries BOTH `enable_thinking: false` AND
@@ -146,9 +160,12 @@ does not read.
   are today's.
 
 Pins: `openai-ingress-reasoning-effort-1872.test.ts` (read/validate, no budget folding, no new
-body key), `proxy-server-openai-ingress-reasoning-effort.test.ts` (route level R1–R16, the real
-`/v1/chat/completions` route with the outbound body read at the intercepted proxy→engine leg) and
-the `reasoningEffortOff plumbing` pins of `custom-endpoints-loader.test.ts` (three OpenAI-wire
+body key), `proxy-server-openai-ingress-reasoning-effort.test.ts` (route level R1–R18, the real
+`/v1/chat/completions` route with the outbound body read at the intercepted proxy→engine leg;
+**R17 is the lane's stop condition**: the built-in `oai@gpt-4o` is served by its real profile
+and host, and receives no `chat_template_kwargs` — its bytes are those of the same request
+without the field; **R18 holds the wire conjunct** once the lane gate is there) and the
+`reasoningEffortOff plumbing` pins of `custom-endpoints-loader.test.ts` (three OpenAI-wire
 sites; the anthropic sites take no such option). Not armed on any endpoint by this change — an
 operator declares `reasoningEffortOff` on the seat that owns the engine.
 

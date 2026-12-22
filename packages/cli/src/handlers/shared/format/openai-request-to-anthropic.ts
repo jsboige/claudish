@@ -142,9 +142,10 @@ function mapTools(tools: any[] | undefined): any[] | undefined {
  * native lane serializes to api.anthropic.com and what the capture writes. The
  * route puts the client's verbatim value in the Hono Context (proxy-server.ts,
  * `/v1/chat/completions`, right after the conversion) under this exported
- * CONTEXT KEY, and ComposedHandler reads it there, on the OpenAI wire only
- * (composed-handler.ts, step 5a-ter). The converted body keeps exactly today's
- * shape and bytes, for every lane, and the cascade may clone it freely.
+ * CONTEXT KEY, and ComposedHandler reads it there, on the OpenAI wire of a
+ * custom endpoint only (composed-handler.ts, step 5a-ter). The converted body
+ * keeps exactly today's shape and bytes, for every lane, and the cascade may
+ * clone it freely.
  */
 export const CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_CONTEXT_KEY =
   "claudishClientChatTemplateReasoningEffort";

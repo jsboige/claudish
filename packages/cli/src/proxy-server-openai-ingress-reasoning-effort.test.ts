@@ -1,7 +1,9 @@
 /**
  * #1872 — the client's `chat_template_kwargs.reasoning_effort` is carried
- * end-to-end on the OpenAI wire, and "thinking off" ALSO writes the depth knob
- * on an endpoint that declares `reasoningEffortOff`.
+ * end-to-end to a CUSTOM openai-sse endpoint, and "thinking off" ALSO writes
+ * the depth knob on an endpoint that declares `reasoningEffortOff`.
+ * A BUILT-IN provider that speaks the same wire receives nothing new (R17):
+ * the lane gate is the custom endpoint's knob object, never the wire alone.
  *
  * Measured symptom (22/12, 04:00-04:40Z): the local `medium` engine's chat
  * template has no `enable_thinking` — it reads `reasoning_effort` (low to
@@ -14,8 +16,9 @@
  * Context (set by the /v1/chat/completions route after conversion, read by
  * ComposedHandler's 5a-ter), so the body the native lane serializes and the
  * capture writes keep exactly today's keys and bytes. The write-back is
- * TOP-LEVEL under `chat_template_kwargs`, on the OpenAI wire ONLY: never a
- * budget, never another wire. A native (/v1/messages) client carries nothing
+ * TOP-LEVEL under `chat_template_kwargs`, on a CUSTOM openai-sse endpoint ONLY:
+ * never a budget, never another wire, never a built-in provider on the same
+ * wire (R17). A native (/v1/messages) client carries nothing
  * new — no route sets the key there — and a native client that hand-writes a
  * look-alike `chat_template_kwargs` on a NON-OpenAI wire is served exactly as
  * today (R5).
@@ -41,6 +44,9 @@ const ENDPOINT = "effort-vllm";
 const MODEL = `${ENDPOINT}@swift-1.5-27b`;
 const NATIVE_ENDPOINT = "effort-anth";
 const NATIVE_MODEL = `${NATIVE_ENDPOINT}@swift-1.5-27b`;
+/** The BUILT-IN OpenAI profile (`oai@gpt-4o`): the same `openai-sse` wire, no knob object. */
+const BUILTIN_MODEL = "oai@gpt-4o";
+const BUILTIN_CHAT_COMPLETIONS_URL = "https://api.openai.com/v1/chat/completions";
 
 let PROXY_PORT = 0;
 const ENGINE_BASE = "http://127.0.0.1:14991";
@@ -62,6 +68,9 @@ const SANDBOX_ENV_KEYS = [
   "KIMI_CODING_API_KEY",
   "OPENAI_API_KEY",
   "OPENAI_CODEX_API_KEY",
+  // The built-in OpenAI profile's documented base-URL override: unset, R17's
+  // request goes to the profile's real host — the one this harness intercepts.
+  "OPENAI_BASE_URL",
   "GEMINI_API_KEY",
   "OPENROUTER_API_KEY",
   "MINIMAX_API_KEY",
@@ -144,20 +153,40 @@ function fakeAnthropicResponse(): Response {
 }
 
 let armedOffLevel = false;
+/**
+ * R18: an endpoint built on the `openai` transport whose `streamFormat` says
+ * the aggregator behind it answers on the Anthropic wire.
+ */
+let upstreamWire: "openai" | "anthropic" = "openai";
+
+/** Is this fetch the proxy→upstream leg? R17 adds the built-in OpenAI profile's own host. */
+function isUpstreamUrl(url: string): boolean {
+  return url.startsWith(ENGINE_BASE) || url.startsWith("https://api.openai.com/");
+}
+
+/** The fake upstream's answer, on the wire the endpoint under test declares. */
+function fakeUpstreamResponse(url: string): Response {
+  if (url.includes("/v1/messages") || upstreamWire === "anthropic") return fakeAnthropicResponse();
+  return fakeEngineResponse();
+}
 
 beforeEach(() => {
   configExisted = existsSync(REAL_CONFIG_PATH);
   configBackup = configExisted ? readFileSync(REAL_CONFIG_PATH, "utf-8") : null;
   mkdirSync(CONFIG_DIR, { recursive: true });
   hits.length = 0;
+  upstreamWire = "openai";
   for (const k of SANDBOX_ENV_KEYS) {
     savedEnv[k] = process.env[k];
     delete process.env[k];
   }
-  // Intercept ONLY the proxy→engine leg; client→proxy keeps the real fetch.
+  // Intercept the proxy→engine leg; client→proxy keeps the real fetch. R17
+  // also intercepts the built-in OpenAI profile's own host, so no test in this
+  // file can reach a network.
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-    const url = typeof input === "string" ? input : String(input instanceof URL ? input.href : input.url);
-    if (url.startsWith(ENGINE_BASE)) {
+    const url =
+      typeof input === "string" ? input : String(input instanceof URL ? input.href : input.url);
+    if (isUpstreamUrl(url)) {
       const rawBody = typeof init?.body === "string" ? init.body : String(init?.body ?? "");
       let body: EngineBody = {};
       try {
@@ -166,7 +195,7 @@ beforeEach(() => {
         // A non-JSON body is kept verbatim in `rawBody`; `body` stays empty.
       }
       hits.push({ url, body, rawBody });
-      return url.includes("/v1/messages") ? fakeAnthropicResponse() : fakeEngineResponse();
+      return fakeUpstreamResponse(url);
     }
     return realFetch(input, init);
   }) as typeof fetch;
@@ -233,7 +262,7 @@ async function postChatCompletions(body: Record<string, unknown>): Promise<Respo
 /** Serve one OpenAI-ingress request and return the body the engine received. */
 async function wireBodyFor(
   body: Record<string, unknown>
-): Promise<{ wire: EngineBody; raw: string; status: number }> {
+): Promise<{ wire: EngineBody; raw: string; status: number; url: string }> {
   const res = await postChatCompletions(body);
   await res.text();
   expect(res.status).toBe(200);
@@ -243,10 +272,10 @@ async function wireBodyFor(
   expect(hits.length).toBeGreaterThan(0);
   const hit = hits[hits.length - 1];
   hits.length = 0;
-  return { wire: hit.body, raw: hit.rawBody, status: res.status };
+  return { wire: hit.body, raw: hit.rawBody, status: res.status, url: hit.url };
 }
 
-describe("#1872 — the client's chat_template_kwargs.reasoning_effort reaches an openai-sse endpoint (route level)", () => {
+describe("#1872 — the client's chat_template_kwargs.reasoning_effort reaches an openai-sse CUSTOM endpoint (route level)", () => {
   test("R1 predicate 1, no option: the client's value is carried UNCHANGED", async () => {
     armedOffLevel = false;
     await spinHub();
@@ -438,9 +467,12 @@ describe("#1872 — the option's off level is silent exactly where #783 is silen
   }, 30_000);
 
   test("R15 STOP CONDITION: an OpenAI-ingress client's explicit value is NOT handed to a non-OpenAI wire", async () => {
-    // The gate is the WIRE, not "the Context key is set": the ingress sets the
-    // key for whatever model the request routes to. Keying on the key alone
-    // would put a top-level `chat_template_kwargs` on an anthropic-sse body.
+    // The lane gate, not the Context key and not the wire alone: the ingress
+    // sets the key for whatever model the request routes to, so the write-back
+    // is confined to custom openai-sse endpoints. Keying on the key alone would
+    // put a top-level `chat_template_kwargs` on an anthropic-sse body (this
+    // pin); keying on the wire alone would leak it to a BUILT-IN openai-sse
+    // provider (R17).
     writeFileSync(
       REAL_CONFIG_PATH,
       JSON.stringify({
@@ -464,6 +496,35 @@ describe("#1872 — the option's off level is silent exactly where #783 is silen
       model: NATIVE_MODEL,
       chat_template_kwargs: { reasoning_effort: "low" },
     });
+    expect(status).toBe(200);
+    expect(wire.chat_template_kwargs).toBeUndefined();
+    expect(raw).not.toContain("reasoning_effort");
+    expect(raw).not.toContain("chat_template_kwargs");
+  }, 30_000);
+
+  test("R18 the WIRE conjunct: a knob-bearing endpoint on a NON-openai wire receives no chat_template_kwargs", async () => {
+    // The lane gate alone does not hold this one. A complex endpoint on the
+    // `openai` transport DOES take the knob object (the loader builds it there
+    // whatever its declared wire), and `streamFormat: "anthropic-sse"` says
+    // the aggregator behind it answers on the Anthropic wire. Only the wire
+    // conjunct of 5a-ter's guard keeps the client's value off that body.
+    // MUTATION: drop `this.resolveStreamFormat() === "openai-sse"` from the
+    // guard and EXACTLY this pin goes red — R15 (simple anthropic endpoint,
+    // no knob) and R16 (strict schema) are already held by the other two
+    // conjuncts, so without this pin the wire conjunct would be unpinned.
+    upstreamWire = "anthropic";
+    const model = await spinComplex({
+      model: "some-model",
+      displayName: "agg-anthropic",
+      streamFormat: "anthropic-sse",
+    });
+    const { wire, raw, status } = await wireBodyFor({
+      model,
+      chat_template_kwargs: { reasoning_effort: "low" },
+    });
+    // The control is the mutation, not the status line: under M6 the lane gate
+    // PASSES (this handler has the knob), so the conjunct that was holding the
+    // block closed here is the wire one — R18 is not R15 in another spelling.
     expect(status).toBe(200);
     expect(wire.chat_template_kwargs).toBeUndefined();
     expect(raw).not.toContain("reasoning_effort");
@@ -499,6 +560,48 @@ describe("#1872 — the option's off level is silent exactly where #783 is silen
     expect(wire.enable_thinking).toBe(false);
     expect(wire.chat_template_kwargs).toBeUndefined();
     expect(raw).not.toContain("reasoning_effort");
+  }, 30_000);
+});
+
+describe("#1872 — the lane gate: a built-in provider speaks the same wire and is NOT a custom endpoint", () => {
+  test("R17 STOP CONDITION: a BUILT-IN openai-sse provider receives NO chat_template_kwargs — mutation target", async () => {
+    // The 22/12 review measured the client's `reasoning_effort` reaching
+    // ds@/or@/oai@/glm@/gc@ on the real route: the first 5a-ter gated on the
+    // WIRE alone, which a built-in provider shares with the custom endpoint
+    // this grain was written for. The lane gate is the knob object the
+    // custom-endpoint loader creates; a built-in provider's handler has none.
+    // MUTATION: drop `this.options.reasoningEffortKnob !== undefined` from
+    // 5a-ter's guard and EXACTLY this pin goes red; R1–R16 and R18 stay green,
+    // which is what tells a lane pin from another wire skip. (A cascade step
+    // is not replayed here: the gate is judged on each handler's own options,
+    // and no constructor outside the custom-endpoint loader passes the knob, so
+    // a later built-in step meets the same absent knob — read in the code,
+    // not measured by this pin.)
+    process.env.OPENAI_API_KEY = "test-openai-key";
+    writeFileSync(REAL_CONFIG_PATH, JSON.stringify({ customEndpoints: {} }), "utf-8");
+    const proxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
+      quiet: true,
+    });
+    activeProxy = proxy;
+    PROXY_PORT = proxy.port;
+    const withoutField = await wireBodyFor({ model: BUILTIN_MODEL });
+    const withField = await wireBodyFor({
+      model: BUILTIN_MODEL,
+      chat_template_kwargs: { reasoning_effort: "low" },
+    });
+    // Control: both requests were SERVED by the built-in provider's own
+    // endpoint — the real profile and host, intercepted — and the body was
+    // read as JSON. An absence read on a refused request, an unreadable body
+    // or another endpoint's hit proves nothing.
+    expect(withoutField.url).toBe(BUILTIN_CHAT_COMPLETIONS_URL);
+    expect(withField.url).toBe(BUILTIN_CHAT_COMPLETIONS_URL);
+    expect(withField.status).toBe(200);
+    expect(withoutField.wire.model).toBe("gpt-4o");
+    expect(withField.wire.model).toBe("gpt-4o");
+    expect(withField.wire.chat_template_kwargs).toBeUndefined();
+    expect(withField.raw).not.toContain("chat_template_kwargs");
+    // Today's bytes: the nested field changes nothing a built-in provider receives.
+    expect(withField.raw).toBe(withoutField.raw);
   }, 30_000);
 });
 
