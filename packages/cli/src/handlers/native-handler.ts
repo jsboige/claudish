@@ -30,6 +30,10 @@ import {
   stubAdvisorAdvice,
   swapAdvisorToolInBody,
 } from "./native-handler-advisor.js";
+import {
+  nativeRefusalFields,
+  observeAnthropicUsage,
+} from "../providers/transport/anthropic-usage-watch.js";
 
 /**
  * #282: remove OUR OWN proxy headers before the wire to api.anthropic.com.
@@ -342,6 +346,13 @@ export class NativeHandler implements ModelHandler {
       });
       const headerLatencyMs = Math.round(performance.now() - tFetch);
 
+      // #1876 — Anthropic's own subscription gauges, read on EVERY native
+      // answer (200 and refusal alike) before any body is consumed, from the
+      // exact credential value that left on this request (after the proxy-key
+      // swap and the #305 strip). Observer only: never throws, never touches
+      // the response.
+      observeAnthropicUsage(anthropicResponse.headers, headers, anthropicResponse.status);
+
       const contentType = anthropicResponse.headers.get("content-type") || "";
 
       // Upstream refusal (429/402/…). Two things must happen here that the
@@ -360,12 +371,19 @@ export class NativeHandler implements ModelHandler {
       // single text() read is complete and cheap.
       if (!anthropicResponse.ok) {
         const errText = await anthropicResponse.text().catch(() => "");
+        // #1876 — a native 429 names the window that refused and the reset
+        // it announced on the durable line: the 22/12 05:52→08:57Z refusals
+        // said only "would exceed your account's rate limit" and lanes
+        // concluded the WEEKLY quota was spent three days before its reset.
+        // Any other status adds nothing. Never throws. (Point 6 of the issue
+        // — #875 shortening a wall on that reset — is a second pull request.)
         appendUpstreamError({
           model: target,
           provider: "Anthropic (native)",
           status: anthropicResponse.status,
           body: errText,
           reqN: ledgerReqN,
+          ...nativeRefusalFields(anthropicResponse.status, anthropicResponse.headers),
         });
         log(`[Native] upstream ${anthropicResponse.status}: ${errText.slice(0, 200)}`);
         // Preserve Anthropic's own error envelope when it is valid JSON (it
