@@ -662,8 +662,31 @@ export function isScopedPinTarget(
 }
 
 /**
+ * #1855 — the Anthropic model id of a request spelled `anthropic@<id>`, or
+ * undefined for every other spelling.
+ *
+ * The prefix names the NATIVE LANE: the client asks for that exact model, with
+ * its own credential. It is a client's decision about a model, so it carries no
+ * role — no `modelMap` entry, no machine nominal, no cascade, no arm. Measured
+ * on the hub, 21/12: `anthropic@claude-sonnet-5-6` was answered by
+ * `gpt-6.1-terra` with a 200, because the role is read as a substring of the
+ * id, prefix included.
+ *
+ * The id is passed on verbatim, whatever it is: an id Anthropic does not serve
+ * gets Anthropic's own 404, never a substitute.
+ *
+ * `anthropic/<id>` is NOT this spelling (an OpenRouter vendor path), and an
+ * operator's custom endpoint named `anthropic` keeps its name.
+ */
+export function explicitNativeModel(requestedModel: string): string | undefined {
+  const match = /^anthropic@(\S+)$/i.exec(requestedModel);
+  if (!match || getProviderByName("anthropic") !== undefined) return undefined;
+  return match[1];
+}
+
+/**
  * #1427 — the ROLE of a request whose model is a scoped inbound key's
- * allowlisted explicit pin: NONE.
+ * allowlisted explicit pin: NONE. #1855: same for an `anthropic@<id>` request.
  *
  * A role is the operator's decision about a LANE — its `modelMap` entry, its
  * cascade, its config-arm. For a scoped key the operator's decision is the
@@ -689,6 +712,7 @@ export function roleOfRequest(
   scopedPin?: string | null
 ): FailoverRole | null {
   if (isScopedPinTarget(requestedModel, scopedPin)) return null;
+  if (explicitNativeModel(requestedModel) !== undefined) return null;
   return roleFromModelName(requestedModel);
 }
 
@@ -722,6 +746,9 @@ export function roleOfRequest(
  *  - the REQUESTED model is bare too, so an explicit `zai@claude-opus-5` — a
  *    deliberate provider route that merely contains a role keyword — is left alone.
  *
+ * #1855: an `anthropic@<id>` request always carries `<id>`. That is the wire
+ * form of the spelling, not a version pin, so the kill switch does not apply.
+ *
  * Kill switch `CLAUDISH_NATIVE_MODEL_PIN=0` restores the pre-pin passthrough. It is
  * read per request, on purpose: the same rationale as the thinking flags — the fleet
  * must be able to flip it without restarting the proxy that is at that moment keeping
@@ -732,6 +759,8 @@ export function resolveNativeModelPin(
   modelMap?: RoleModelMap,
   env: NodeJS.ProcessEnv = process.env
 ): string | undefined {
+  const explicitNative = explicitNativeModel(requestedModel);
+  if (explicitNative !== undefined) return explicitNative;
   if (env.CLAUDISH_NATIVE_MODEL_PIN === "0") return undefined;
   if (requestedModel.includes("@") || requestedModel.includes("/")) return undefined;
   const roleTarget = resolveRoleMappedModel(requestedModel.toLowerCase(), modelMap);
@@ -1160,7 +1189,7 @@ export async function createProxyServer(
       return c.json(
         wrapAnthropicError(
           503,
-          "This claudish sidecar has CLAUDISH_NO_ANTHROPIC set and no budget model mapping to reroute a native Anthropic request. Refusing to reach api.anthropic.com (leak-policy: Anthropic models are ai-01 only)."
+          "This claudish node has CLAUDISH_NO_ANTHROPIC set and nothing to reroute this native Anthropic request to (no budget model mapping, or an explicit `anthropic@` id, which is never rerouted). Refusing to reach api.anthropic.com (leak-policy: Anthropic models are ai-01 only)."
         ),
         503
       );
@@ -1204,6 +1233,9 @@ export async function createProxyServer(
     machine?: string | null
   ): { target: string; mapped: boolean } => {
     if (isScopedPinTarget(requestedModel, scopedPin)) return { target: requestedModel, mapped: false };
+    // #1855: `anthropic@<id>` resolves to the id it names, on the native lane.
+    const explicitNative = explicitNativeModel(requestedModel);
+    if (explicitNative !== undefined) return { target: explicitNative, mapped: false };
     let target = requestedModel;
     let mapped = false;
     if (modelMap) {
@@ -1529,6 +1561,24 @@ export async function createProxyServer(
   ): Promise<ModelHandler> => {
     // 1. Monitor Mode Override
     if (monitorMode) return nativeHandler;
+
+    // 1b. #1855 — `anthropic@<id>`: the native lane, as named. Decided before
+    // any mapping, routing entry (a `claude-*` or `*` glob included) or swap.
+    // Under CLAUDISH_NO_ANTHROPIC it is refused, never rerouted: a reroute is
+    // the substitution this spelling renounces. A scoped inbound key keeps the
+    // #1427 reading of its own allowlist.
+    if (
+      !forceTarget &&
+      !roleOverride &&
+      !isScopedPinTarget(requestedModel, scopedPin) &&
+      explicitNativeModel(requestedModel) !== undefined
+    ) {
+      if (process.env.CLAUDISH_NO_ANTHROPIC) {
+        log(`[Proxy] NO_ANTHROPIC: refusing '${requestedModel}' (explicit native id, never rerouted)`, true);
+        return anthropicRefusalHandler;
+      }
+      return nativeHandler;
+    }
 
     let target: string;
     let wasFromModelMap: boolean;
@@ -2468,7 +2518,8 @@ export async function createProxyServer(
         : undefined;
       const modelBeforePin = body.model;
       if (pinnedModel) {
-        log(`[Proxy] native pin: '${modelBeforePin}' → '${pinnedModel}' (modelMap role target)`, true);
+        const pinSource = explicitNativeModel(modelBeforePin) !== undefined ? "explicit native id" : "modelMap role target";
+        log(`[Proxy] native pin: '${modelBeforePin}' → '${pinnedModel}' (${pinSource})`, true);
         body.model = pinnedModel;
       }
       // #431 AC3: arm the bounded busy wait for THIS attempt only — a cascade
