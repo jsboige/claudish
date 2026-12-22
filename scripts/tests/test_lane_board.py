@@ -96,6 +96,11 @@ class BoardTests(unittest.TestCase):
         cache = b.merge_sessions(cache, {'m:wt-2:12345678': {'n': 2}}, declared={'m:CoursIA-2'})
         self.assertEqual(cache['m:12345678']['workspace'], 'wt-2')
 
+    def test_a_session_outside_declarations_takes_its_most_used_folder(self):
+        # Red if merge_sessions() takes the least used folder.
+        cache = b.merge_sessions({}, {'m:wt-1:12345678': {'n': 1}, 'm:wt-2:12345678': {'n': 3}, 'm:wt-3:12345678': {'n': 2}})
+        self.assertEqual(cache['m:12345678']['workspace'], 'wt-2')
+
     def test_fold_marks_wt_underscore_and_the_known_worktree_sessions(self):
         self.assertEqual(b.fold('m', 'wt_r33421', 'x'), 'wt_r33421 (worktree?)')
         self.assertEqual(b.fold('myia-po-2026', '31509-formal-papers-20261218', '92a43608'), 'CoursIA-2')
@@ -149,8 +154,10 @@ class BoardTests(unittest.TestCase):
             request = {'in': 1000, 'role': 'sonnet', 'machine': 'm', 'session8': '92a43608', 'status': 'ok'}
             board, cache = hourly_pass({**request, '_time': recent(30), 'cwd_tail': 'coursia-2'},
                                        {**request, '_time': recent(25), 'session8': 'eeeeeeee', 'cwd_tail': 'myproject'},
-                                       {**request, '_time': recent(20), 'session8': 'ffffffff'})
-            self.assertEqual(set(board['lanes']), {'m:CoursIA-2', 'm:MyProject', 'm:(non attribué)'})
+                                       {**request, '_time': recent(20), 'session8': 'ffffffff'},
+                                       # A client that names its workspace has a lane: it is not « sans dossier ».
+                                       {**request, '_time': recent(15), 'session8': '99999999', 'workspace': 'nanoclaw'})
+            self.assertEqual(set(board['lanes']), {'m:CoursIA-2', 'm:MyProject', 'm:nanoclaw', 'm:(non attribué)'})
             self.assertEqual(cache['m:92a43608']['workspace'], 'CoursIA-2')
             self.assertIn('du journal, 2 sessions, 1 sans dossier', board['sources'])
             asked = recent(5)
