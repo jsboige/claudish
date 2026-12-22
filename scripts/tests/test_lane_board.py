@@ -53,6 +53,109 @@ class BoardTests(unittest.TestCase):
         self.assertEqual(b.seat_for({'machine':'m','session8':'x'}, {}), 'm:(non attribué)')
         self.assertEqual(b.fold('m','wt-other','x'),'wt-other (worktree?)')
 
+    def test_a_worktree_folder_does_not_steal_a_declared_lane(self):
+        # #1762 hole 5: a session filed under its declared lane keeps it when a later pass reads a
+        # worktree folder; the raw folder stays in last_folder. Red if the merge_sessions guard goes.
+        declared = {'m:CoursIA-2'}
+        day = dt.datetime(2026, 12, 22, tzinfo=dt.timezone.utc)
+        cache = b.merge_sessions({}, {'m:CoursIA-2:92a43608': {'n': 4}}, now=day + dt.timedelta(hours=8), declared=declared)
+        self.assertEqual(cache['m:92a43608']['workspace'], 'CoursIA-2')
+        cache = b.merge_sessions(cache, {'m:31509-formal-papers-20261218:92a43608': {'n': 9}}, now=day + dt.timedelta(hours=9), declared=declared)
+        self.assertEqual(cache['m:92a43608']['workspace'], 'CoursIA-2')
+        self.assertEqual(cache['m:92a43608']['last_folder'], '31509-formal-papers-20261218')
+        self.assertEqual(b.seat_for({'machine': 'm', 'session8': '92a43608'}, cache), 'm:CoursIA-2')
+
+    def test_a_move_to_another_declared_lane_is_followed(self):
+        declared = {'m:CoursIA-2', 'm:claudish'}
+        cache = b.merge_sessions({}, {'m:CoursIA-2:12345678': {'n': 3}}, declared=declared)
+        cache = b.merge_sessions(cache, {'m:claudish:12345678': {'n': 2}}, declared=declared)
+        self.assertEqual(cache['m:12345678']['workspace'], 'claudish')
+        self.assertEqual(cache['m:12345678']['last_folder'], 'claudish')
+
+    def test_a_session_outside_declarations_still_follows_its_folder(self):
+        cache = b.merge_sessions({}, {'m:wt-1:12345678': {'n': 3}})
+        cache = b.merge_sessions(cache, {'m:wt-2:12345678': {'n': 2}}, declared={'m:CoursIA-2'})
+        self.assertEqual(cache['m:12345678']['workspace'], 'wt-2')
+
+    def test_fold_marks_wt_underscore_and_the_known_worktree_sessions(self):
+        self.assertEqual(b.fold('m', 'wt_r33421', 'x'), 'wt_r33421 (worktree?)')
+        self.assertEqual(b.fold('myia-po-2026', '31509-formal-papers-20261218', '92a43608'), 'CoursIA-2')
+        self.assertEqual(b.fold('myia-po-2027', 'wt-26078', '7d533fd1'), 'CoursIA')
+        self.assertEqual(b.fold('myia-po-2023', 'wt_r33421', 'cba551e7'), 'CoursIA')
+        self.assertEqual(b.fold('myia-po-2023', 'wt_picker_c0266', '7be6a83e'), 'CoursIA')
+        # Coordinator correction of 22/12 11:56Z: CoursIA-2, not CoursIA (ledger chain of sessions).
+        self.assertEqual(b.fold('myia-po-2024', 'wt-32236-items12', '081bae3a'), 'CoursIA-2')
+
+    def test_an_already_folded_name_keeps_its_lane(self):
+        # The cache's previous workspace may already be a FOLDS alias, not a raw folder. The guard must
+        # resolve it before asking whether the lane is declared; folding it again would return the alias
+        # itself and lose the lane (red if lane_name(machine, previous, sid) is replaced by previous).
+        declared = {'myia-po-2024:claudish'}
+        cache = {'myia-po-2024:12345678': {'workspace': 'wt-1701', 'last_folder': 'wt-1701'}}
+        cache = b.merge_sessions(cache, {'myia-po-2024:31509-paperlib:12345678': {'n': 5}}, declared=declared)
+        self.assertEqual(cache['myia-po-2024:12345678']['workspace'], 'wt-1701')
+        self.assertEqual(b.seat_for({'machine': 'myia-po-2024', 'session8': '12345678'}, cache), 'myia-po-2024:claudish')
+        self.assertEqual(cache['myia-po-2024:12345678']['last_folder'], '31509-paperlib')
+
+    def test_main_passes_the_declared_seats_to_merge_sessions(self):
+        # The guard is only alive if main() hands it the seats of cron-declared.json. Drive main() with
+        # a sandboxed HOME, a stubbed live-consumption.py (two passes: declared lane, then worktree
+        # folder) and a real cron-declared.json, then read the board's lane names. Dropping the last
+        # argument of the merge_sessions call turns this red (the board shows the worktree folder).
+        import json
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / '.claudish'
+            root = Path(tmp) / 'scripts'
+            (home / 'lane-board').mkdir(parents=True)
+            root.mkdir()
+            live_state = {'calls': 0}
+
+            def fake_run(cmd, **kwargs):
+                if Path(cmd[1]).name == 'live-consumption.py':
+                    live_state['calls'] += 1
+                    folder = 'CoursIA-2' if live_state['calls'] == 1 else '31509-formal-papers-20261218'
+                    Path(cmd[cmd.index('--json') + 1]).write_text(json.dumps(
+                        {'sessions': {'m:' + folder + ':92a43608': {'n': 4}}}), encoding='utf-8')
+                    return type('R', (), {'returncode': 0, 'stdout': '', 'stderr': b''})()
+                raise AssertionError('unexpected subprocess ' + ' '.join(cmd))
+
+            (home / 'cron-declared.json').write_text(json.dumps(
+                {'schema': 'cron-declared/1', 'updated_utc': 'test',
+                 'seats': {'m:CoursIA-2': {'crons': [{'expr': '4,34 * * * *'}],
+                                          'nominal': {'period_min': 30}}}}), encoding='utf-8')
+            out_dir = Path(tmp) / 'out'
+            with patch.object(b, 'HOME', home), patch.object(b, 'ROOT', root), \
+                    patch.object(b.subprocess, 'run', side_effect=fake_run), \
+                    patch.object(b, 'read_ledger', return_value=([], {'lines': 0, 'malformed': 0, 'missing': []})), \
+                    patch.object(b, 'probe', return_value=({}, 'sonde absente')), \
+                    patch.object(b, 'productivity', return_value=({}, 'ok')), \
+                    patch.object(b, 'pulse', return_value=None), \
+                    patch('sys.argv', ['lane-board.py', '--out-dir', str(out_dir), '--publish-dir', str(Path(tmp) / 'publish')]):
+                b.main()
+            board = json.loads((out_dir / 'lane-board.json').read_text(encoding='utf-8'))
+            self.assertIn('m:CoursIA-2', board['lanes'])
+            self.assertNotIn('m:31509-formal-papers-20261218', board['lanes'])
+            cache = json.loads((home / 'lane-board' / 'session-map.json').read_text(encoding='utf-8'))
+            self.assertEqual(cache['m:92a43608']['workspace'], 'CoursIA-2')
+            # Second hourly pass on the same sandbox: the session now shows up under its worktree
+            # folder, and the declared lane must survive it, the raw folder landing in last_folder.
+            with patch.object(b, 'HOME', home), patch.object(b, 'ROOT', root), \
+                    patch.object(b.subprocess, 'run', side_effect=fake_run), \
+                    patch.object(b, 'read_ledger', return_value=([], {'lines': 0, 'malformed': 0, 'missing': []})), \
+                    patch.object(b, 'probe', return_value=({}, 'sonde absente')), \
+                    patch.object(b, 'productivity', return_value=({}, 'ok')), \
+                    patch.object(b, 'pulse', return_value=None), \
+                    patch('sys.argv', ['lane-board.py', '--out-dir', str(out_dir), '--publish-dir', str(Path(tmp) / 'publish')]):
+                b.main()
+            board = json.loads((out_dir / 'lane-board.json').read_text(encoding='utf-8'))
+            self.assertIn('m:CoursIA-2', board['lanes'])
+            self.assertNotIn('m:31509-formal-papers-20261218', board['lanes'])
+            cache = json.loads((home / 'lane-board' / 'session-map.json').read_text(encoding='utf-8'))
+            self.assertEqual(cache['m:92a43608']['workspace'], 'CoursIA-2')
+            self.assertEqual(cache['m:92a43608']['last_folder'], '31509-formal-papers-20261218')
+
     def test_render(self):
         board={'generated_utc':'now','hours':24,'sources':'test','flags':{},'lanes':{'m:w':{'last_minutes':1}}}
         md, html = b.render(board)
