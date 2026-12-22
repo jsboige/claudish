@@ -286,6 +286,39 @@ describe("#609 — a role delegation walks the target's remaining path in-reques
     expect(calls.ht).toBe(0); // the caller's tail is never reached
   }, 30_000);
 
+  test("D3b (#1883): a delegated 5-hour wall marks the caller's step AND the target's own step on the first rung", async () => {
+    await spin();
+    resetCascade({
+      CLAUDISH_FAILOVER_HAIKU: "role:sonnet>ht-ep@fake-ht",
+      CLAUDISH_FAILOVER_SONNET: "pg-ep@fake-pg",
+    });
+    // The verbatim Kimi Coding wall: HTTP 403, a window, no date.
+    const fiveHour = (): Response =>
+      new Response(
+        JSON.stringify({
+          error: {
+            message:
+              "You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends.",
+          },
+        }),
+        { status: 403, headers: { "content-type": "application/json" } }
+      );
+    const marks = (step: string) => failoverLog.filter((l) => l.includes(`[Failover] step ${step}`));
+
+    // sn is sonnet's NOMINAL (the owner arms its bucket), pg is sonnet's STEP 0.
+    answers = { sn: fiveHour, pg: fiveHour };
+    expect((await postHaiku()).status).toBe(200); // the caller's tail serves
+    expect(calls).toMatchObject({ sn: 1, pg: 1, ht: 1 });
+    // Once per concrete the delegation paid, then the #263 revisit: sonnet's nominal
+    // is only in grace, so the delegation points back at it. That re-mark has no body
+    // to read — it inherits the window from the refusal this request already met.
+    expect(marks("haiku[0]").length).toBe(3);
+    expect(marks("haiku[0]")[2]).toContain("re-selected after a concurrent clear");
+    expect(marks("haiku[0]").every((l) => l.includes("ttl=10min short-window"))).toBe(true);
+    expect(marks("sonnet[0]").length).toBe(1);
+    expect(marks("sonnet[0]")[0]).toContain("ttl=10min short-window");
+  }, 30_000);
+
   test("D4: the exclusion is the WHOLE request — a concrete paid on another step is never paid again inside the target's path", async () => {
     await spin();
     // Sonnet's step 0 is the same concrete haiku's step 0 just walled on.

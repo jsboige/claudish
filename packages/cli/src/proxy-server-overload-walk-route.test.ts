@@ -222,6 +222,21 @@ function quotaWall(): Response {
   );
 }
 
+/** #1883 — Kimi Coding's 5-hour wall, verbatim: HTTP 403, a window, no date.
+ *  Stub key: endpointStatus[ep] = 4035. */
+function kimiFiveHour403(): Response {
+  return new Response(
+    JSON.stringify({
+      error: {
+        type: "invalid_request_error",
+        message:
+          "You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends. To continue now, purchase extra usage or upgrade your plan",
+      },
+    }),
+    { status: 403, headers: { "content-type": "application/json" } }
+  );
+}
+
 /** The z.ai request-concurrency refusal on the wire (#679/#781): HTTP 429,
  *  `error.code 1302` in the body. ComposedHandler classifies the BODY and the
  *  re-enveloped response reaches the cascade carrying the busy;code=1302
@@ -452,6 +467,7 @@ beforeEach(() => {
     if (endpointDelay[which]) await new Promise((r) => setTimeout(r, endpointDelay[which]));
     const status = endpointStatus[which] ?? (which === "nm" ? 529 : 200);
     if (status === 1302) return concurrencyRefusal429();
+    if (status === 4035) return kimiFiveHour403();
     if (status === 402) return quotaWall();
     if (status === 529) return overload529();
     if (status === 429) return burst429[which] ? burst429Resp() : overload429();
@@ -1698,6 +1714,19 @@ describe("#1124 — the walk's rung-0 quota wall benches the rung, not the role"
     expect(calls.s1).toBe(1);
     expect(isFailoverActive("sonnet")).toBe(false);
     expect(isBucketWalled(bucketOfNominal())).toBe(false);
+  }, 30_000);
+
+  test("W35b (#1883): a walk step refusing on its 5-hour window is WALK-MARKed on the first rung", async () => {
+    process.env.CLAUDISH_FAILOVER_1302_PATIENCE = "0"; // same control as W35
+    await spin();
+    resetWalk();
+    endpointStatus.nm = 1302;
+    endpointStatus.s0 = 4035;
+    expect((await postMessage("claude-sonnet-5")).status).toBe(429);
+    expect(failoverLog.some((l) => l.includes("[Failover] WALK-MARK sonnet step 0"))).toBe(true);
+    const marks = failoverLog.filter((l) => l.includes("[Failover] step sonnet[0]"));
+    expect(marks.length).toBe(1);
+    expect(marks[0]).toContain("ttl=10min short-window");
   }, 30_000);
 
   // CR blocking 1 (#1125 c.7034073287): the negative side of the quota/transport

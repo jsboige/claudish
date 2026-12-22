@@ -154,6 +154,13 @@ interface StepFailure {
    * re-judged with the 10-min quota ladder (which would silently keep it benched
    * ten times longer than it was marked for). Absent = default ladder. */
   own?: true;
+  /** #1883: the refusal named a wall that is a SHORT ROLLING WINDOW
+   * (`namesShortWindow`, "your 5-hour usage limit"). Such a wall lifts within hours,
+   * so its record never sits on a rung above the first one (`stepTtlMs`) and never
+   * climbs the ladder (`markStepFailed`). A reset time the body or the operator names
+   * still extends the bench. Recorded at MARK time, as `own` is, and for the same
+   * reason. Absent = ordinary ladder. */
+  shortWindow?: true;
   /** #331: the CONCRETE target this failure was recorded against. For a
    * `role:` step the backoff measures one concrete the delegation happened to
    * resolve to — the delegation itself may have since ADVANCED (the target
@@ -1248,8 +1255,13 @@ export function delegationCandidateBound(step: FailoverStep): number {
 
 // ─── per-step backoff ──────────────────────────────────────────────────────────
 
-function stepTtlMs(count: number, own?: boolean): number {
-  const ladder = own ? OWN_BACKOFF_MS : BACKOFF_MS;
+function stepTtlMs(f: Pick<StepFailure, "count" | "own" | "shortWindow">): number {
+  // #1883: a short-window wall is re-probed on the first rung, whatever count the
+  // record carries. One wasted probe per 10 min costs a fast refusal; a 4 h bench on a
+  // window that reopened after 5 h sends paid-for traffic to the PAYG step.
+  if (f.shortWindow === true) return BACKOFF_MS[0];
+  const count = f.count;
+  const ladder = f.own === true ? OWN_BACKOFF_MS : BACKOFF_MS;
   const idx = Math.min(Math.max(count, 1), ladder.length) - 1;
   return ladder[idx];
 }
@@ -1285,7 +1297,7 @@ function isStepTtlFailed(f: StepFailure | undefined, step?: FailoverStep): boole
   // in three hours the morning after its declared reset, taking every sonnet lane in
   // the fleet down with it.
   if (f.resetAt && Date.now() < f.resetAt.getTime()) return true;
-  return Date.now() - f.lastFailure.getTime() < stepTtlMs(f.count, f.own === true);
+  return Date.now() - f.lastFailure.getTime() < stepTtlMs(f);
 }
 
 /** #331: does this step's TTL failure still BIND? A `role:` step's backoff was
@@ -1356,13 +1368,18 @@ function stepFailuresFor(role: FailoverRole): StepFailure[] {
  *
  * `opts.walkMark` (#1124): the mark was placed by the one-shot walk's WALK-MARK
  * site — the step's own plan wall, met while the nominal was healthy. Only that
- * site sets it; such a record outlives the nominal's recovery (`StepFailure`). */
+ * site sets it; such a record outlives the nominal's recovery (`StepFailure`).
+ *
+ * `opts.shortWindow` (#1883): the refusal body names a wall of a few hours
+ * (`namesShortWindow`). The mark stays on the first rung and does NOT climb: thirty
+ * refused probes inside one 5-hour window are one wall, and a count of 30 would send
+ * the next unrelated failure of this step straight to the 24 h cap. */
 export function markStepFailed(
   role: FailoverRole,
   idx: number,
   reason: string,
   bodyResetAt?: Date,
-  opts?: { nonQuota?: boolean; concrete?: string; walkMark?: boolean }
+  opts?: { nonQuota?: boolean; concrete?: string; walkMark?: boolean; shortWindow?: boolean }
 ): void {
   const rule = rules.get(role);
   if (!rule || idx < 0 || idx >= rule.steps.length) return;
@@ -1372,6 +1389,7 @@ export function markStepFailed(
   const nonQuota = opts?.nonQuota === true;
   const concrete = opts?.concrete;
   const walkMark = opts?.walkMark === true;
+  const shortWindow = opts?.shortWindow === true && !nonQuota;
   // #553 defect 2: the short ladder applies to a step declared `!own` — and only to
   // a NON-QUOTA death. An own step that answers a quota-shaped refusal is marked on
   // the default ladder (pin 2): a declaration never overrules the classifier.
@@ -1384,22 +1402,24 @@ export function markStepFailed(
   // rung 1 at every disarm gap on the hub. An erased record has count 0, so it
   // is never `sameEpisode`.
   const baseCount = nextEpisodeBase(prev);
+  const nextCount = shortWindow ? Math.max(baseCount, 1) : baseCount + 1;
   arr[idx] = {
-    count: sameEpisode ? prev.count : baseCount + 1,
+    count: sameEpisode ? prev.count : nextCount,
     lastFailure: new Date(Date.now()),
     resetAt,
     ...(nonQuota ? { nonQuota: true } : {}),
     ...(own ? { own: true } : {}),
+    ...(shortWindow ? { shortWindow: true } : {}),
     ...(concrete !== undefined ? { concrete } : {}),
     ...(walkMark ? { walkMark: true } : {}),
   };
   // #619: a new mark voids the step's recovery stamp — the grace must restart
   // from the step's next verified success, never age through a bench.
   stepRecoveredAt.delete(`${role}|${idx}`);
-  const ttlMs = stepTtlMs(arr[idx].count, arr[idx].own === true);
+  const ttlMs = stepTtlMs(arr[idx]);
   const ttlText = resetAt
     ? `until ${resetAt.toISOString()}`
-    : `${ttlMs < 60_000 ? `${Math.round(ttlMs / 1000)}s` : `${Math.round(ttlMs / 60000)}min`}${arr[idx].own ? " own" : ""}`;
+    : `${ttlMs < 60_000 ? `${Math.round(ttlMs / 1000)}s` : `${Math.round(ttlMs / 60000)}min`}${arr[idx].own ? " own" : ""}${arr[idx].shortWindow ? " short-window" : ""}`;
   logStderr(
     `[Failover] step ${role}[${idx}] (${rule.steps[idx].label}) ${nonQuota ? "failed (non-quota)" : "walled"} — count=${arr[idx].count}${sameEpisode ? " (same episode)" : ""} ttl=${ttlText} (${reason})`
   );
@@ -1534,7 +1554,7 @@ export function resetAllStepFailures(role: FailoverRole): void {
  * probes the nominal again), the legacy role-wide `*` wall if armed, each
  * step's known reset when it names one (body-parsed at mark time, else the
  * operator's `_RESET`), else that step's backoff expiry
- * (`lastFailure + stepTtlMs(count)` — the cascade re-probes skipped steps when
+ * (`lastFailure + stepTtlMs(record)` — the cascade re-probes skipped steps when
  * it resolves), then any future config step.resetAt (#261 closures, which DO
  * re-arm when the date passes). Feeds the `retry-after` of the rewritten
  * last-step wall: a horizon beyond the next re-probe tells the client to sleep
@@ -1556,7 +1576,7 @@ export function earliestWalledReprobeAt(role: FailoverRole, bucket?: string): Da
   for (const f of stepFailuresFor(role)) {
     if (!f) continue;
     if (f.resetAt) consider(f.resetAt.getTime());
-    else consider(f.lastFailure.getTime() + stepTtlMs(f.count, f.own === true));
+    else consider(f.lastFailure.getTime() + stepTtlMs(f));
   }
   const rule = rules.get(role);
   if (rule) for (const s of rule.steps) if (s.resetAt) consider(s.resetAt.getTime());
@@ -2744,6 +2764,36 @@ export function parseResetAtFromBody(body: string): Date | undefined {
     return new Date(Date.now() + days * 24 * 3600_000 + hours * 3600_000);
   }
   return undefined;
+}
+
+/** #1883: the longest window `namesShortWindow` calls short. Above it (a daily,
+ * weekly or monthly quota) the exponential ladder is the right tool. */
+const SHORT_WINDOW_MAX_HOURS = 12;
+
+/**
+ * #1883: does this refusal name a usage window of a few hours?
+ *
+ *  - Kimi Coding: "You've reached your 5-hour usage limit. Your quota will reset when
+ *    the current 5-hour window ends." No date, so `parseResetAtFromBody` has nothing to
+ *    read and the step fell back on [10m, 30m, 1h, 4h, 24h]. Measured on the hub
+ *    2026-12-22: walled 06:03Z, re-probed at 06:13, 06:43 and 07:44, then benched until
+ *    11:44Z, while a direct call answered 200 at 11:30Z and the overflow was served by
+ *    the PAYG step.
+ *  - Z.AI: "Usage limit reached for 5 hour. Your limit will reset at …". It names its
+ *    reset, which still extends the bench; the flag only bounds what comes after it.
+ *
+ * Anchored on "usage limit" next to the hour count, so a retry delay in prose ("try
+ * again in 2 hours") is not read as a window. Kill switch, read on every call:
+ * `CLAUDISH_FAILOVER_SHORT_WINDOW=0` restores the plain ladder.
+ */
+export function namesShortWindow(body: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  if ((env.CLAUDISH_FAILOVER_SHORT_WINDOW || "").trim() === "0") return false;
+  const m =
+    /\b(\d{1,3})[\s-]?hours?\s+usage limit/i.exec(body || "") ??
+    /usage limit reached for (\d{1,3})[\s-]?hours?\b/i.exec(body || "");
+  if (!m) return false;
+  const hours = Number(m[1]);
+  return hours >= 1 && hours <= SHORT_WINDOW_MAX_HOURS;
 }
 
 /**

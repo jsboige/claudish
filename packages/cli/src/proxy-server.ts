@@ -131,6 +131,7 @@ import {
   earliestWalledReprobeAt,
   ARM_TTL_MAX_MS,
   NATIVE_BUCKET,
+  namesShortWindow,
   parseResetAtFromBody,
   stepFailBodyClass,
   resetStepSuccess,
@@ -2159,6 +2160,10 @@ export async function createProxyServer(
     // not a re-payment); the index-keyed Set would re-freeze it (see the loop).
     const triedConcretes = new Map<number, Set<string>>();
     let revisits = 0;
+    // #1883: the concretes that refused THIS request on a window of a few hours.
+    // The #263 revisit re-mark below has no body to read; without this memory it
+    // would replace the short-window record with an ordinary one, a rung higher.
+    const shortWindowConcretes = new Set<string>();
     // #609: a delegated concrete that failed in this request is followed by the
     // NEXT concrete of the target's path, on the SAME delegating step, before
     // the walk moves to the caller's next step or surfaces — a `role:` step
@@ -2461,6 +2466,7 @@ export async function createProxyServer(
         revisits++;
         markStepFailed(role, stepIndex, `re-selected after a concurrent clear — already failed in this request`, undefined, {
           concrete: attemptConcreteNow,
+          shortWindow: shortWindowConcretes.has(attemptConcreteNow),
         });
         attempt--;
         continue;
@@ -3740,6 +3746,7 @@ export async function createProxyServer(
               markStepFailed(walkRole, walk.stepIndex, walkWhy, parseResetAtFromBody(firstFailure.errBody), {
                 concrete: walk.concrete,
                 walkMark: true,
+                shortWindow: namesShortWindow(firstFailure.errBody),
               });
               log(
                 `[Failover] WALK-MARK ${walkRole} step ${walk.stepIndex} (${walk.concrete}) quota-class ${firstFailure.status}`,
@@ -3879,9 +3886,13 @@ export async function createProxyServer(
         // step marks THAT step's backoff. Exactly one increment per failure on
         // each side (the first cut double-marked the delegating step: 10→30min
         // off a single wall).
+        const shortWindow = namesShortWindow(errBody);
+        const refusedConcrete = delegation?.concrete ?? resolved.step?.target;
+        if (shortWindow && refusedConcrete !== undefined) shortWindowConcretes.add(refusedConcrete);
         if (delegation?.owner.nominal) {
           markStepFailed(role, stepIndex, reason, parseResetAtFromBody(errBody), {
             concrete: delegation.concrete,
+            shortWindow,
           });
           // #367: already-concrete delegation target — concreteStepBucketOf
           // (classify + route), not the request-side mapping: the delegated
@@ -3890,11 +3901,13 @@ export async function createProxyServer(
           onNominalRefusal(delegation.owner.role, reason, response.headers.get("retry-after"), errBody, ownerBucket);
         } else {
           markStepFailed(role, stepIndex, reason, parseResetAtFromBody(errBody), {
-            concrete: delegation?.concrete ?? resolved.step?.target,
+            concrete: refusedConcrete,
+            shortWindow,
           });
           if (delegation && delegation.owner.nominal === false) {
             markStepFailed(delegation.owner.role, delegation.owner.stepIndex, reason, parseResetAtFromBody(errBody), {
               concrete: delegation.concrete,
+              shortWindow,
             });
           }
         }
