@@ -16,9 +16,10 @@ import time
 
 ROOT = Path(__file__).resolve().parent
 HOME = Path.home() / '.claudish'
-# live-consumption.py reads 1.5 h of hub captures: measured 343 s on 15/12 (19:35Z, hub seat), so the old 30 s bound
-# failed almost every hourly run and the probe lost its session attribution. 600 s keeps the run inside its hour.
-LIVE_TIMEOUT_S = 600
+# Bounds of the external calls: one per repository of REPOS, and the probe. Their sum stays under the task's
+# own time limit, which kills a run without a line in its log (#1891; checked against its recipe by a test).
+GH_TIMEOUT_S = 18
+PROBE_TIMEOUT_S = 8
 LEDGER = Path('D:/claudish-captures/usage-ledger')
 FOLDS = {('myia-po-2024', 'wt-1701'): 'claudish', ('myia-web2', 'wt-5047-guard-redirect-spec'): 'roo-extensions'}
 # A session already filed under its lane whose cache entry a worktree folder overwrote (#1762 hole 5,
@@ -118,16 +119,45 @@ def is_lane(seat):
     return not ('(non attribué)' in seat or '(workspace illisible:' in seat or seat.startswith('(machine absente):'))
 
 
+def worked_seat(machine, session, folders, declared):
+    """The declared seat a session worked in most, or None. One rule for this board and for
+    lane-saturation.py (#1887): a worktree or scratch folder never beats a seat. `folders` yields
+    (folder, requests); the ledger writes folders in lower case, the seats keep their own."""
+    seats = {seat.split(':', 1)[1].lower(): seat for seat in declared if seat.startswith(machine + ':')}
+    counts = collections.Counter()
+    for folder, n in folders:
+        seat = seats.get(lane_name(machine, folder, session).lower())
+        if seat:
+            counts[seat] += n
+    return counts.most_common(1)[0][0] if counts else None
+
+
+def ledger_sessions(rows, names=()):
+    """{'machine:folder:session8': {'n', 'first', 'last'}} from the ledger's `cwd_tail` (#1891), which every request
+    of a Claude Code session carries: no capture is read. `names` gives the folders their own case back."""
+    proper = {name.lower(): name for name in names}
+    sessions = {}
+    for row in rows:
+        machine, session, folder = row.get('machine'), row.get('session8'), row.get('cwd_tail')
+        if not (machine and session and folder):
+            continue
+        entry = sessions.setdefault(f'{machine}:{proper.get(folder.lower(), folder)}:{session}', {'n': 0, 'first': row['_time'], 'last': row['_time']})
+        entry['n'] += 1
+        entry['first'], entry['last'] = min(entry['first'], row['_time']), max(entry['last'], row['_time'])
+    return sessions
+
+
 def merge_sessions(cache, sessions, now=None, declared=None):
     """Fold one pass of session folders into the cache.
 
-    A session already filed under a declared lane (a seat of cron-declared.json) keeps it when the
-    pass reads a folder that is not a declared lane -- a worktree folder (#1762 hole 5); a later
-    pass that reads another declared lane still wins. The raw folder of the pass stays in
+    The declared lane (a seat of cron-declared.json) the session worked in most wins. A pass that reads
+    no declared lane -- a worktree folder (#1762 hole 5) -- leaves a declared lane already filed; a later
+    pass that reads another declared lane still wins. The folder of the last request stays in
     `last_folder`, so the move remains visible."""
     now = (now or dt.datetime.now(UTC)).isoformat()
     declared = set(declared or ())
     groups = collections.defaultdict(collections.Counter)
+    earliest, latest = {}, {}
     for key, value in sessions.items():
         parts = key.split(':', 2)
         if len(parts) != 3 or not isinstance(value, dict):
@@ -135,19 +165,30 @@ def merge_sessions(cache, sessions, now=None, declared=None):
         machine, workspace, session = parts
         n = value.get('n')
         if isinstance(n, (int, float)) and not isinstance(n, bool) and n > 0 and session:
-            groups[machine + ':' + session[:8]][workspace] += n
+            key = machine + ':' + session[:8]
+            groups[key][workspace] += n
+            if value.get('last') and (key not in latest or value['last'] > latest[key][0]):
+                latest[key] = (value['last'], workspace)
+            if value.get('first'):
+                earliest[key] = min(earliest.get(key, value['first']), value['first'])
     for key, counts in groups.items():
         old = cache.get(key, {})
         machine, _, sid = key.partition(':')
         folder = counts.most_common(1)[0][0]
+        last_seen, last_folder = latest.get(key, (None, folder))
+        first_seen = earliest[key].isoformat() if key in earliest else now
         previous = old.get('workspace')
-        if (isinstance(previous, str) and previous and declared
+        seat = worked_seat(machine, sid, counts.items(), declared)
+        if seat:
+            folder = seat.split(':', 1)[1]
+        elif (isinstance(previous, str) and previous and declared
                 and machine + ':' + lane_name(machine, previous, sid) in declared
                 and machine + ':' + lane_name(machine, folder, sid) not in declared):
             folder = previous
         cache[key] = {'workspace': folder,
-                      'first_seen': old.get('first_seen', now), 'last_seen': now,
-                      'last_folder': counts.most_common(1)[0][0]}
+                      'first_seen': old.get('first_seen', first_seen),
+                      'last_seen': last_seen.isoformat() if last_seen else now,
+                      'last_folder': last_folder}
     return cache
 
 
@@ -493,7 +534,7 @@ def productivity(now, cachefile):
         since=(now-dt.timedelta(days=7)).isoformat().replace('+00:00','Z')
         try:
             branch = 'master' if repo == 'ArgumentumGames/Argumentum' else 'main'
-            p=subprocess.run(['gh','api',f'repos/{repo}/commits?sha={branch}&since={since}&per_page=100','--paginate','--slurp'],capture_output=True,text=True,encoding='utf-8',timeout=18)
+            p=subprocess.run(['gh','api',f'repos/{repo}/commits?sha={branch}&since={since}&per_page=100','--paginate','--slurp'],capture_output=True,text=True,encoding='utf-8',timeout=GH_TIMEOUT_S)
             if p.returncode: raise ValueError('gh failed')
             pages=json.loads(p.stdout)
             if not isinstance(pages,list) or not all(isinstance(page,list) for page in pages): raise ValueError('schema')
@@ -522,7 +563,7 @@ def productivity(now, cachefile):
 
 
 def probe_sessions(cache):
-    """The whole session map, not the 1.5 h live window: a cron session that went quiet
+    """The whole session map, not the sessions of this pass alone: a cron session that went quiet
     an hour ago must still be attributed, else its fires land on an anonymous `?session` seat."""
     sessions={}
     for key,value in cache.items():
@@ -560,7 +601,7 @@ def probe(paths, cache, declarations, tmp):
     cmd=[sys.executable,str(script),'--gap','12','--declared',str(decl),'--json',str(out),'--sessions',str(sess)]
     cmd += usable
     try:
-        p=subprocess.run(cmd,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=8)
+        p=subprocess.run(cmd,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=PROBE_TIMEOUT_S)
         if p.returncode: return {}, 'sonde : échec code '+str(p.returncode)
         data=json.loads(out.read_text(encoding='utf-8'))
         if not isinstance(data.get('seats'),dict): raise ValueError('schema')
@@ -675,11 +716,10 @@ def write_xlsx(path, board, declared):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--hours', type=float, choices=[24], default=24, help='consumption window is fixed at 24 hours')
-    p.add_argument('--attrib-hours', type=float, choices=[1.5], default=1.5, help='attribution window is fixed at 1.5 hours')
     p.add_argument('--out-dir', type=Path, default=HOME/'lane-board')
     p.add_argument('--publish-dir', type=Path, default=Path('G:/Mon Drive/Backups-Cloud/claudish/lane-board'))
     args = p.parse_args()
-    if args.hours <= 0 or args.attrib_hours <= 0:
+    if args.hours <= 0:
         p.error('hours must be positive')
     started=time.monotonic(); now=dt.datetime.now(UTC)
     cachefile=HOME/'lane-board/session-map.json'
@@ -692,7 +732,7 @@ def main():
             observed_at=dt.datetime.fromtimestamp(legacy.stat().st_mtime,UTC).isoformat()
             cache={key:{'workspace':max(value,key=value.get),'first_seen':observed_at,'last_seen':observed_at} for key,value in old.items() if isinstance(value,dict) and value}
         except (OSError,ValueError,TypeError): pass
-    live_status='inconnu'; timings={}
+    timings={}
     # Read before the session pass: merge_sessions keeps a declared lane against a worktree folder.
     try:
         declared=json.loads((HOME/'cron-declared.json').read_text(encoding='utf-8'))
@@ -701,18 +741,17 @@ def main():
     except (OSError,ValueError,AttributeError):
         declared={}; declared_status='déclarations absentes ou illisibles'
     with tempfile.TemporaryDirectory(prefix='lane-board-') as tmp:
-        livefile=Path(tmp)/'live.json'; t=time.monotonic()
-        try:
-            proc=subprocess.run([sys.executable,str(ROOT/'live-consumption.py'),'--hours','1.5','--json',str(livefile)],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=LIVE_TIMEOUT_S)
-            if proc.returncode: raise ValueError('exit '+str(proc.returncode))
-            merge_sessions(cache,json.loads(livefile.read_text(encoding='utf-8')).get('sessions',{}),now,set(declared.get('seats',{})))
-            atomic(cachefile,json.dumps(cache,ensure_ascii=False))
-            live_status='ok'
-        except (OSError,ValueError,subprocess.TimeoutExpired) as e:
-            live_status='indisponible '+type(e).__name__
-        timings['attribution']=time.monotonic()-t
         t=time.monotonic(); paths=files_for_window(now,24)
         rows,stats=read_ledger(paths,now,24)
+        seats=set(declared.get('seats',{}))
+        names=[entry['workspace'] for entry in cache.values() if isinstance(entry,dict) and isinstance(entry.get('workspace'),str)]
+        sessions=ledger_sessions(rows,names)
+        merge_sessions(cache,sessions,now,seats)
+        located={tuple(key.split(':',2)[::2]) for key in sessions}
+        unlocated={(r.get('machine'),r['session8']) for r in rows if r.get('session8') and not r.get('workspace')}-located
+        live_status=f'du journal, {len(located)} sessions, {len(unlocated)} sans dossier'
+        try: atomic(cachefile,json.dumps(cache,ensure_ascii=False))
+        except OSError: live_status+=' (carte non écrite)'
         lanes=aggregate(rows,cache,now)
         recent=aggregate([r for r in rows if r['_time']>=now-dt.timedelta(hours=3)],cache,now)
         payg_fleet={'24h':payg_weights(lanes),'3h':payg_weights(recent)}

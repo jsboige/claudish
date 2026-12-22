@@ -109,14 +109,9 @@ def lane_of(machine, session, folders, cache, seats):
     session map of the lane board, else its first folder. A worktree folder never beats a seat."""
     if (machine, session) in board.SESSION_FOLDS:
         return machine + ':' + board.SESSION_FOLDS[(machine, session)]
-    declared = {seat.split(':', 1)[1].lower(): seat for seat in seats if seat.startswith(machine + ':')}
-    counts = collections.Counter()
-    for name, n in folders:
-        name = board.FOLDS.get((machine, name), name)
-        if name.lower() in declared:
-            counts[declared[name.lower()]] += n
-    if counts:
-        return counts.most_common(1)[0][0]
+    seat = board.worked_seat(machine, session, folders, seats)
+    if seat:
+        return seat
     first = None if (machine + ':' + session) in cache or not folders else folders[0][0]
     return board.seat_for({'machine': machine, 'session8': session, 'workspace': first}, cache)
 
