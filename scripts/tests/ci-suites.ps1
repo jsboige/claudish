@@ -87,6 +87,7 @@ function Get-ClaudishPesterSuites {
             'seat-readiness-audit.Tests.ps1',
             'sidecar-vintage.Tests.ps1',
             'suite-partition.Tests.ps1',
+            'task-recipe-noprofile.Tests.ps1',
             'wsl-loopback-mirror.Tests.ps1'
         )
         'rest-2' = @(

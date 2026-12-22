@@ -22,7 +22,7 @@
 #
 # Install (current user, interactive — the launcher must run as the operator so
 # homedir() resolves ~/.claudish/config.json):
-#   schtasks /create /tn "ClaudishSidecarWatchdog" /tr "powershell -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\Users\jsboi\.claudish\watchdog-sidecar-native.ps1" /sc minute /mo 5 /f
+#   schtasks /create /tn "ClaudishSidecarWatchdog" /tr "powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\Users\jsboi\.claudish\watchdog-sidecar-native.ps1" /sc minute /mo 5 /f
 #
 # Cadence 5 min bounds the kill-test recovery window at <=15 min (3 ticks), the same
 # dimensioning po-2026 chose for its container watchdog.

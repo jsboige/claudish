@@ -35,7 +35,7 @@
 # refuses any Restart-*/Stop-*/`docker stop|restart|kill`/-Verb RunAs.
 #
 # Install (run as admin), a 15-minute tick against a ring buffer of ~35 minutes:
-#   schtasks /create /tn "ClaudishDockerEvents" /tr "powershell -ExecutionPolicy Bypass -WindowStyle Hidden -File D:\Dev\claudish\scripts\docker-events-collect.ps1" /sc minute /mo 15 /ru SYSTEM /rl HIGHEST /f
+#   schtasks /create /tn "ClaudishDockerEvents" /tr "powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File D:\Dev\claudish\scripts\docker-events-collect.ps1" /sc minute /mo 15 /ru SYSTEM /rl HIGHEST /f
 # On a machine whose operator is not `jsboi`, append the home:
 #   ... -File <path>\docker-events-collect.ps1 -ClaudishHome C:\Users\<op>\.claudish
 #
