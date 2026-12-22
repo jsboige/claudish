@@ -574,7 +574,11 @@ def last_line_ages(rows, now):
 # - an ABSOLUTE reset instant ("Heure de réinitialisation : 20 décembre 2026 à
 #   11 h 28", "Will reset at 2099-01-12 00:00:00 (UTC+8)") MUST STILL BE AHEAD: a
 #   page announcing an instant the reading's clock has passed shows a reset that
-#   already happened.
+#   already happened. An instant still AHEAD proves nothing: such a page has a
+#   clock only on the FIRST reading of each text (the text just changed). The same
+#   text read again, with nothing but an instant ahead, is `gel non vérifiable`
+#   until the instant passes — read as a clock, z.ai and Qwen rows stayed clean on
+#   runs of one unchanged text hundreds of readings long (review of #1897).
 #
 # A page printing neither is `gel non vérifiable`: the series has nothing to read a
 # freeze from, and says so where a clean row would read as a fresh page. For those it
@@ -604,6 +608,7 @@ FROZEN_LINE = "FIGÉS (page immobile : la ligne est datée, pas la figure) : "
 WHY_COUNTDOWN = "compte à rebours immobile"
 WHY_RESET_PASSED = "heure de réinitialisation déjà passée"
 NO_CLOCK_NOTE = " — la page ne porte ni compte à rebours ni heure de réinitialisation"
+AHEAD_NOTE = " — l'heure de réinitialisation annoncée est encore à venir"
 
 # One quantity of a countdown: a number, its unit. `(?![A-Za-z])` closes the unit, so
 # "min" does not match inside "minimum" and "h" not inside "hr".
@@ -761,10 +766,13 @@ def gel_states(rows):
     Returns `(frozen_since, why, has_clock)` for every DATED row. `frozen_since` is
     the `ts` of the FIRST reading of the identical text when the page was provably
     frozen at this reading, else None; `why` names the signal; `has_clock` says
-    whether the page prints anything that must move (a countdown, an announced reset
-    instant) — without one no freeze can ever be proven — or None for a row that is
-    not a reading of a page (`log`: values a human read; a failed or empty reading).
-    A row absent from the result (undated) has no clock either.
+    whether the page prints anything that PROVES it moves — a countdown, or an
+    announced reset instant on the first reading of a text (the text just changed;
+    an instant still ahead proves nothing, so the same text read again has no
+    clock until the instant passes). False means no freeze can be proven on this
+    reading, None a row that is not a reading of a page (`log`: values a human
+    read; a failed or empty reading).
+    A row absent from the result, undated, has no clock either.
 
     Two runs are read per provider, in instant order:
     - identical COUNTDOWNS: the reading is frozen once the clock since the run's
@@ -804,9 +812,20 @@ def gel_states(rows):
                 since, why = dated[cd_start[i]][0], WHY_COUNTDOWN
             elif i > text_start[i] and any(t.replace(tzinfo=None) >= p for p in passed_from):
                 since, why = dated[text_start[i]][0], WHY_RESET_PASSED
-            has_clock = (bool(countdowns) or bool(passed_from)) if texts[i] is not None else None
+            # A reset instant still ahead is no clock: the page has one only on the
+            # first reading of each text, which just changed. The same text read
+            # again cannot be verified until the instant passes.
+            has_clock = (bool(countdowns) or (bool(passed_from) and i == text_start[i])
+                         if texts[i] is not None else None)
             out[id(r)] = (since.strftime(_TS_FORMAT) if since else None, why, has_clock)
     return out
+
+
+def _unverifiable_note(row):
+    """Why a reading of `row`'s page cannot be verified: it prints nothing that must
+    move, or only a reset instant that is still ahead (it would otherwise have a
+    clock on this reading)."""
+    return AHEAD_NOTE if page_clock(_page_text(row) or ())[1] else NO_CLOCK_NOTE
 
 
 def latest_readings(rows, now, span=STALE_AFTER):
@@ -882,8 +901,10 @@ def cmd_series(args) -> int:
         if frozen_since:
             etat += "  " + FROZEN_MARK + frozen_since
         elif has_clock is False:
-            # A page text that carries no clock: only then does the series know it
-            # cannot verify the gel. `log` rows (values a human read) are not judged.
+            # A page text that proves nothing about the page: it carries no clock,
+            # or only a reset instant still ahead on a text already read before.
+            # Only then does the series know it cannot verify the gel. `log` rows
+            # (values a human read) are not judged.
             etat += "  " + UNVERIFIABLE_MARK      # a clean row would read as a fresh page
         table.append((r.get("ts", "?"), r.get("provider", "?"),
                       fields.get("pct", "—"), fields.get("used", "—"),
@@ -949,9 +970,11 @@ def cmd_series(args) -> int:
                     mark += (f"  {FROZEN_MARK}{frozen[provider][0]} ({frozen[provider][1]})"
                              f" — âge de la figure ; la ligne a {_format_age(age)}")
                 elif gels.get(id(newest[provider]), (None, None, None))[2] is False:
-                    # Nothing on this page must move: no freeze can be proven, and no
-                    # row of it may read as fresh. The count is a hint, not a verdict.
-                    mark += "  " + UNVERIFIABLE_MARK + NO_CLOCK_NOTE
+                    # Nothing on this page proves it moves — no clock at all, or a
+                    # reset instant still ahead on an unchanged text: no freeze can
+                    # be proven, and no row of it may read as fresh. The count is a
+                    # hint, not a verdict.
+                    mark += "  " + UNVERIFIABLE_MARK + _unverifiable_note(newest[provider])
                     if provider in hints:
                         states, count = hints[provider]
                         mark += (f" ; {states} état{'s' if states > 1 else ''} du texte en "

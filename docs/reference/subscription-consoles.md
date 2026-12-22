@@ -43,6 +43,12 @@ minute countdown after 6 min, a whole-day one after a day — 5 min of slack), o
 when it still announces a **reset instant the reading's clock has passed** (z.ai's
 « Heure de réinitialisation », waited 12 h more when the page prints no zone); the
 age block then shows the **figure's** age from that instant, the row's beside it.
+A **reset instant still ahead is no clock**: the first reading of a text is clean
+(the text just changed), the same text read again is `gel non vérifiable — l'heure
+de réinitialisation annoncée est encore à venir` until the instant passes, then
+`FIGÉ` from the run's first reading. Read as a clock on 22/12, an instant weeks
+ahead kept z.ai's and Qwen's rows clean on runs of one unchanged text hundreds of
+readings long (review of #1897).
 A page printing neither — DeepSeek, OpenAI, claude.ai, whose « Réinitialisation le
 vendredi 02:00 » is a weekly wall time, not an instant — is `gel non vérifiable`:
 it cannot be proven frozen and must not read as fresh; the count of distinct texts

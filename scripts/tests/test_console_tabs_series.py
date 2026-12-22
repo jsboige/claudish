@@ -938,13 +938,58 @@ def test_gel_announced_reset_already_passed_freezes_the_page_from_its_first_read
     assert "18 h" in line and "la ligne a 0 min" in line, out
 
 
-def test_gel_an_announced_reset_still_ahead_is_not_frozen():
+def test_gel_an_announced_reset_still_ahead_proves_nothing_on_an_unchanged_text():
+    # An instant still ahead proves nothing. The first reading of a text is clean —
+    # the text is new; the SAME text read again cannot be verified. Read as a clock,
+    # an instant ahead kept z.ai's and Qwen's rows clean on runs of one unchanged
+    # text hundreds of readings long (review of #1897).
     now = _now()
     lines = ["Quota de 5 heures", _zai_reset(now + timedelta(days=1))]
-    rc, out = _series([_page(_at(now, hours=1), lines, "zai-glm-coding"),
-                       _page(_at(now), lines, "zai-glm-coding")])
+    first, second = _at(now, hours=1), _at(now)
+    rc, out = _series([_page(first, lines, "zai-glm-coding"),
+                       _page(second, lines, "zai-glm-coding")])
+    assert rc == 0, out
+    assert _frozen_stamps(out) == [], out                     # never frozen on it
+    row = _gel_row(out, first)
+    assert tabs.UNVERIFIABLE_MARK not in row and tabs.FROZEN_MARK not in row, out
+    assert tabs.UNVERIFIABLE_MARK in _gel_row(out, second), out
+    line = _age_row(out, "zai-glm-coding")
+    assert tabs.UNVERIFIABLE_MARK + tabs.AHEAD_NOTE in line, out
+    assert tabs.NO_CLOCK_NOTE not in line, out     # the page DOES print a reset time
+    assert "1 état du texte en 48 h (2 relevés)" in line, out        # the same hint
+    assert f"{tabs.FROZEN_LINE}aucun" in out.splitlines(), out
+
+
+def test_gel_a_page_printing_only_an_instant_is_clean_while_its_text_changes():
+    # The instant is ahead on all three readings and the rest of the page moves
+    # between them: each reading is the first of its text — none reads unverifiable.
+    now = _now()
+    reset = _zai_reset(now + timedelta(days=1))
+    rc, out = _series([_page(_at(now, minutes=30), ["Quota de 5 heures", "11 %", reset], "zai-glm-coding"),
+                       _page(_at(now, minutes=15), ["Quota de 5 heures", "12 %", reset], "zai-glm-coding"),
+                       _page(_at(now), ["Quota de 5 heures", "13 %", reset], "zai-glm-coding")])
     assert rc == 0, out
     assert _frozen_stamps(out) == [] and tabs.UNVERIFIABLE_MARK not in out, out
+
+
+def test_gel_one_text_goes_unverifiable_then_frozen_once_the_instant_passes():
+    # One run of one text: clean at its first reading, unverifiable while the
+    # instant is ahead, frozen — dated from the run's FIRST reading — once passed.
+    now = _now()
+    first, second, third = _at(now, hours=30), _at(now, hours=13), _at(now)
+    # Reset 20 h ago: counted passed 7 h 55 ago (12 h wait + 5 min of slack) — after
+    # the second reading, before the third.
+    lines = ["Quota de 5 heures", _zai_reset(now - timedelta(hours=20))]
+    rc, out = _series([_page(first, lines, "zai-glm-coding"), _page(second, lines, "zai-glm-coding"),
+                       _page(third, lines, "zai-glm-coding")])
+    assert rc == 0, out
+    assert tabs.UNVERIFIABLE_MARK not in _gel_row(out, first), out
+    assert tabs.FROZEN_MARK not in _gel_row(out, second), out
+    assert tabs.UNVERIFIABLE_MARK in _gel_row(out, second), out
+    assert f"{tabs.FROZEN_MARK}{first}" in _gel_row(out, third), out
+    assert _frozen_stamps(out) == [first] * 3, out          # row, age line, summary
+    line = _age_row(out, "zai-glm-coding")
+    assert tabs.WHY_RESET_PASSED in line and "1 j 6 h" in line and "la ligne a 0 min" in line, out
 
 
 def test_gel_a_single_reading_is_never_frozen_on_a_passed_instant_alone():
