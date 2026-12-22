@@ -123,15 +123,22 @@ def main():
         w_start = min(_day_dts).replace(tzinfo=_tz.utc)
         w_end = (max(_day_dts) + timedelta(days=1)).replace(tzinfo=_tz.utc)
         _bs = _load_blind_spot()
+        _pp = _load_partial_parts()
         _rdir = reconcile_dir or _bs.default_reconcile_dir()
-        for _line in _bs.render(D, w_start, w_end, fleet, reconcile_dir=_rdir):
+        # #1898 — les parties packed ne sont PAS lues ici : le compte nominal
+        # loose est un undercount, declare PARTIAL (jamais 0 ni BLIND) sur le
+        # MEME nombre de parties non lues que la section PARTIAL ci-dessous.
+        _parts = _pp.assess(D, w_start, w_end)
+        for _line in _bs.render(D, w_start, w_end, fleet, reconcile_dir=_rdir,
+                               res=_bs.assess(D, w_start, w_end, fleet,
+                                              reconcile_dir=_rdir,
+                                              unread_packed=len(_parts["parts"]))):
             print(_line)
         print()
         # #1152 c — un jour packed en parties est absent du corpus loose que
         # ce lecteur scanne : l'undercount se DECLARE (ligne PARTIAL), il ne
         # se lit jamais comme un total.
-        _pp = _load_partial_parts()
-        _sect = _pp.section(D, w_start, w_end)
+        _sect = _pp.section(D, w_start, w_end, res=_parts)
         for _line in _sect:
             print(_line)
         if _sect:

@@ -234,6 +234,21 @@ def _row(out, machine):
     return ""
 
 
+def _coverage(out):
+    """The COVERAGE block: its line + the AUTONOMOUS lines up to the first
+    blank line (#1898 — the lines that lied « nominal 0 » on a packed day)."""
+    lines = out.splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith("COVERAGE"):
+            block = [line]
+            for follow in lines[i + 1:]:
+                if not follow.strip():
+                    break
+                block.append(follow)
+            return "\n".join(block)
+    return ""
+
+
 def test_leak_policy_identical_before_after_packing():
     """The SAME corpus, loose then packed into a part: same rows, same exit.
 
@@ -291,6 +306,222 @@ def test_leak_policy_identical_before_after_packing():
                 f"row moved for {machine}:\nloose:   {_row(out_loose, machine)}\n" \
                 f"packed:  {_row(out_packed, machine)}\n{out_packed}"
         assert "sub=1/1" in _row(out_packed, "myia-po-2024"), _row(out_packed, "myia-po-2024")
+        # #1898 — the COVERAGE block (the AUTONOMOUS blind-spot lines) must be
+        # identical before and after packing: the packed leg is counted from
+        # the SAME extraction that serves the exact verdict. Before the fix
+        # the packed run printed « nominal 0 » for both seats.
+        assert _coverage(out_packed) == _coverage(out_loose), \
+            f"coverage moved across packing:\nloose:   {_coverage(out_loose)}\n" \
+            f"packed:  {_coverage(out_packed)}\n{out_packed}"
+        assert "nominal 0 req" not in _coverage(out_packed), out_packed
+        assert "nominal not counted" not in out_packed, out_packed
+
+
+# ---------------------------------------------------------------------------
+# #1898 — the AUTONOMOUS blind-spot line on a packed window
+# ---------------------------------------------------------------------------
+
+def _nc_run(td, extra=()):
+    empty = tempfile.mkdtemp(prefix="pp-rdir-")
+    p = subprocess.run(
+        [sys.executable, os.path.join(_HERE, "..", "native-consumption.py"),
+         "--captures-dir", td, "--reconcile-dir", empty, *extra],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+    return p.returncode, (p.stdout or "") + (p.stderr or "")
+
+
+def _blind_line(out, machine):
+    for line in out.splitlines():
+        if line.strip().startswith(machine + ": nominal"):
+            return line.strip()
+    return ""
+
+
+def test_fully_packed_window_is_not_blind():
+    """The reported case: a fleet seat with traffic, fully packed in the
+    window, prints BLIND because the loose census sees nothing.
+
+    Fixture = ONE packed seat + one present-loose seat + one truly absent
+    seat. Before the fix the packed seat reads « nominal 0 ... -> BLIND »;
+    after, its 1 packed request is counted, and ONLY the truly absent seat
+    stays BLIND (the verdict is not just switched off). Real py7zr part,
+    real subprocess.
+    """
+    with tempfile.TemporaryDirectory() as td:
+        _req(td, 1, 1, "2026-11-09T01-00-00-000Z", "myia-po-2024")
+        _resp(td, 1, 90, "2026-11-09T01-00-05-000Z", "claude-opus-5-5", 1)
+        members = [os.path.join(td, n) for n in os.listdir(td)]
+        _pack(members,
+              os.path.join(td, "archive", "captures-2026-11-09-p0300.7z"))
+        for m in members:
+            os.remove(m)
+        _req(td, 9, 1, "2026-11-09T02-00-00-000Z", "myia-ai-01")
+        _resp(td, 9, 91, "2026-11-09T02-00-05-000Z", "claude-opus-5-5", 1)
+        code, out = _nc_run(td, ["--leak-policy", "--since", "2026-11-09T00",
+                                 "--fleet", "myia-po-2024,myia-ai-01,seat-absent"])
+        assert code == 0, out
+        line = _blind_line(out, "myia-po-2024")
+        assert line == "myia-po-2024: nominal 1 req, archives outage 0", out
+        assert "BLIND" not in line, out
+        # the verdict itself is only refined, not disabled: an absent fleet
+        # seat with nothing packed and no outage archive stays BLIND
+        assert "no capture from seat-absent in this window" in out, out
+        assert _blind_line(out, "myia-ai-01").startswith(
+            "myia-ai-01: nominal 1 req"), out
+
+
+def test_window_across_the_packing_cut_counts_each_capture_once():
+    """The cut between loose and packed: packed-only + loose-and-packed +
+    loose-only. Each capture counts ONCE.
+
+    Three captures of one seat: A packed (its loose original is gone), B
+    packed AND still loose (the packer has not deleted the original yet),
+    C loose only. The coverage line must print the number of DISTINCT
+    captures, 3: the loose-only census prints 2 (A is invisible to it —
+    the state before the fix), a loose+packed SUM without the name dedup
+    prints 4 (B twice).
+    """
+    with tempfile.TemporaryDirectory() as td:
+        _req(td, 1, 1, "2026-11-09T01-00-00-000Z", "seat-x")   # A
+        _req(td, 1, 2, "2026-11-09T05-00-00-000Z", "seat-x")   # B
+        _req(td, 1, 3, "2026-11-09T06-00-00-000Z", "seat-x")   # C
+        _resp(td, 1, 90, "2026-11-09T06-00-05-000Z", "claude-opus-5-5", 3)
+        a = os.path.join(td, "req-1-1-2026-11-09T01-00-00-000Z-direct.json")
+        b = os.path.join(td, "req-1-2-2026-11-09T05-00-00-000Z-direct.json")
+        _pack([a, b],
+              os.path.join(td, "archive", "captures-2026-11-09-p0300.7z"))
+        os.remove(a)  # packed: gone from the loose corpus
+        # `b` is deliberately NOT removed: it is loose AND packed
+        code, out = _nc_run(td, ["--leak-policy", "--since", "2026-11-09T00",
+                                 "--fleet", "seat-x"])
+        assert code == 0, out
+        assert _blind_line(out, "seat-x") == \
+            "seat-x: nominal 3 req, archives outage 0", out
+        # the part is fully read: an exact count, no PARTIAL left
+        assert "PARTIAL" not in out, out
+
+
+def test_unreadable_part_declares_a_partial_coverage_count():
+    """A part the reader cannot open: the coverage line must NOT claim 0 nor
+    BLIND — the count is PARTIAL, and the unknown is named."""
+    with tempfile.TemporaryDirectory() as td:
+        _req(td, 9, 1, "2026-11-09T01-00-00-000Z", "myia-ai-01")
+        _touch(os.path.join(td, "archive", "captures-2026-11-09-p0300.7z"),
+               body=b"garbage not a 7z")
+        code, out = _nc_run(td, ["--leak-policy", "--since", "2026-11-09T00",
+                                 "--fleet", "myia-po-2024"])
+        assert "unreadable" in out, out
+        line = _blind_line(out, "myia-po-2024")
+        assert line, out
+        assert "PARTIAL" in line, out
+        assert "nominal 0" not in line, out
+        assert "BLIND" not in line, out
+        assert "nominal not counted" in line, out
+        # a seat with a loose count keeps it as a LOWER BOUND, never a total
+        line2 = _blind_line(out, "myia-ai-01")
+        assert "at least 1 req" in line2, out
+        assert "PARTIAL" in line2, out
+
+
+def test_declarative_readers_do_not_call_a_packed_day_blind():
+    """traffic-consumption and billed-attrib do NOT open the parts. Their
+    AUTONOMOUS block must say so (PARTIAL), never « nominal 0 » + BLIND."""
+    # --- traffic-consumption: same in-process style as the other pins
+    tc = _load("tc_packed_blind", "traffic-consumption.py")
+    with tempfile.TemporaryDirectory() as td:
+        _req(td, 1, 1, "2026-11-09T10-00-00-000Z", "seat-a")
+        with open(os.path.join(
+                td, "resp-1-r1-2026-11-09T10-00-05-000Z-gc-glm-5.3.sse"),
+                "w", encoding="utf-8") as fh:
+            fh.write("# parser=openai model=glm-5.3 reqN=1 pid=1\n")
+        _touch(os.path.join(td, "archive", "captures-2026-11-09-p1200.7z"))
+        argv_backup = sys.argv
+        sys.argv = ["traffic-consumption.py", "--hours", "24000", "--dir", td,
+                    "--fleet", "seat-a,seat-b", "--per-day"]
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                tc.main()
+        finally:
+            sys.argv = argv_backup
+        text = out.getvalue()
+        assert "seat-b: nominal not counted" in text, text[-1500:]
+        # structural markers only: the day-table flag is `BLIND:<machines>`,
+        # the blind-spot verdict is `-> BLIND —`. The legend line of the day
+        # table spells the word BLIND as prose and is not a verdict.
+        assert "BLIND:" not in text, text[-1500:]
+        assert "-> BLIND" not in text, text[-1500:]
+        assert "PARTIAL" in text, text[-1500:]
+        assert "seat-a: nominal at least 1 req" in text, text[-1500:]
+        # the per-day series follows the same rule: the packed DAY carries its
+        # declaration and no BLIND flag (a packed day is not a blind day)
+        day_rows = [ln for ln in text.splitlines() if ln.startswith("2026-11-09 ")]
+        assert day_rows and "packed:1-parts" in day_rows[0], text[-1500:]
+
+    # --- billed-attrib (env corpus root, one in-window day)
+    os.environ["CLAUDISH_CAPTURES_ROOT"] = "__SET_PER_RUN__"
+    with tempfile.TemporaryDirectory() as td:
+        os.environ["CLAUDISH_CAPTURES_ROOT"] = td
+        ba = _load("ba_packed_blind", "billed-attrib.py")
+        _req(td, 1, 1, "2026-11-09T10-00-00-000Z", "seat-a")
+        with open(os.path.join(
+                td, "resp-1-r1-2026-11-09T10-00-00-000Z-native-claude.sse"),
+                "w", encoding="utf-8") as fh:
+            fh.write('{"input_tokens":10,"cache_creation_input_tokens":0,'
+                     '"cache_read_input_tokens":0} {"output_tokens":5}')
+        _touch(os.path.join(td, "archive", "captures-2026-11-09-p1200.7z"))
+        argv_backup = sys.argv
+        sys.argv = ["billed-attrib.py", "2026-11-09", "--fleet", "seat-a,seat-b"]
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                ba.main()
+        finally:
+            sys.argv = argv_backup
+        text = out.getvalue()
+        assert "seat-b: nominal not counted" in text, text
+        assert "-> BLIND" not in text, text
+        assert "BLIND:" not in text, text
+        assert "seat-a: nominal at least 1 req" in text, text
+
+
+def test_lib_unread_packed_is_additive_and_not_blind():
+    """assess(): the unread-part leg never fakes a count, and the default
+    (no unread part) is byte-identical to the pre-#1898 shape."""
+    bs = _load("bs_packed", os.path.join("lib", "blind_spot.py"))
+    with tempfile.TemporaryDirectory() as td:
+        _req(td, 1, 1, "2026-11-09T10-00-00-000Z", "seat-a")
+        base = bs.assess(td, W_START, W_END, ["seat-a", "seat-b"])
+        assert base["seat-b"] == {"nominal": 0, "archives": 0, "blind": True}
+        assert base["seat-a"] == {"nominal": 1, "archives": 0, "blind": False}
+        part = bs.assess(td, W_START, W_END, ["seat-a", "seat-b"],
+                         unread_packed=2)
+        assert part["seat-b"]["blind"] is False, part
+        assert part["seat-b"]["nominal_unread_packed"] == 2, part
+        assert part["seat-a"]["nominal"] == 1, part
+        lines = bs.render(td, W_START, W_END, ["seat-a", "seat-b"], res=part)
+        joined = "\n".join(lines)
+        assert "nominal 0 req" not in joined, joined
+        assert "BLIND" not in joined, joined
+        assert "seat-b: nominal not counted" in joined, joined
+        assert "seat-a: nominal at least 1 req" in joined, joined
+        assert "2 packed day part(s)" in joined, joined
+
+    # count_packed_requests: same window bound as the loose census, dedup by
+    # name, and it counts ONLY req-*.json (an extracted resp- is not a request)
+    with tempfile.TemporaryDirectory() as td:
+        _req(td, 1, 1, "2026-11-09T10-00-00-000Z", "seat-a")
+        _req(td, 1, 2, "2026-11-10T10-00-00-000Z", "seat-a")  # out of window
+        _resp(td, 1, 90, "2026-11-09T10-00-05-000Z", "claude-opus-5-5", 1)
+        paths = [os.path.join(td, n) for n in sorted(os.listdir(td))]
+        got = bs.count_packed_requests(paths, W_START, W_END, workers=1)
+        assert got == {"seat-a": 1}, got
+        # a name already counted loose is not counted again
+        skip = {os.path.basename(paths[0])}
+        again = bs.count_packed_requests(paths, W_START, W_END,
+                                         skip_names=skip, workers=8)
+        assert again == {}, again
 
 
 def test_leak_policy_partial_when_part_unreadable():

@@ -31,6 +31,13 @@ Semantique (AC #933) :
               qui garde sa copie apres l'upload GDrive).
   BLIND     = machine de la fleet avec nominal == 0 ET archives == 0.
               La formulation nomme l'INCONNU, jamais « pas de trafic ».
+  PARTIAL   = (#1898) des parties packed de la fenetre n'ont PAS ete lues
+              (lecteur declaratif, ou partie illisible) : nominal n'est pas
+              un total — borne basse ou absence de mesure. La ligne le dit,
+              n'imprime NI un 0 pour nominal NI BLIND ; un 0 non mesure ne
+              fonde aucun verdict. Le lecteur exact (native-consumption
+              --leak-policy) ouvre les parties, additionne leurs requetes
+              (count_packed_requests) et rend le verdict.
 
 Charge : un listdir du repertoire + un listdir par repertoire d'archives + la
 lecture des tetes (400 octets) des SEULS req-*.json dans la fenetre — sauf si
@@ -55,6 +62,15 @@ OUTAGE_FN = re.compile(
 # Formulation AC3, verbatim : nomme l'inconnu, jamais « pas de trafic ».
 BLIND_TEXT = ("no capture from {machine} in this window, "
               "outage traffic may not be reconciled yet")
+
+# #1898 — formulation d'un compte nominal INCOMPLET : des conteneurs packed de
+# la fenetre (parties de jour, archive de jour) n'ont pas ete lus. Nomme
+# l'inconnu et son remede ; le BLIND se lit chez le lecteur exact, jamais devine
+# sur un 0 non mesure.
+PARTIAL_NOMINAL_TEXT = ("{n} packed day part(s)/archive(s) of the window not read — "
+                        "the nominal count is not a total, the blind verdict "
+                        "is not measured; open them for it "
+                        "(native-consumption --leak-policy)")
 
 # Ou reconcile-outage-captures.ps1 depose les archives ($GDriveDir + reconcile).
 # Le corpus hub n'a pas de reconcile/ local : sans ce dossier separat, le demi-
@@ -161,6 +177,36 @@ def outage_archives(corpus_dir, reconcile_dir=None):
     return out
 
 
+def _tally_requests(paths, window_start, window_end, skip_names, workers):
+    """{machine: n} des req-*.json de `paths` dans la fenetre — le comptage
+    UNIQUE, partage par le census loose (count_nominal_by_machine) et la
+    jambe packed (count_packed_requests) : meme regex de nom, meme borne de
+    fenetre, meme dedup par nom, meme lecture de tete en pool borne (#997).
+    Une tete illisible (None) vaut le `continue` de l'OSError serie.
+    """
+    jobs = []
+    for p in paths:
+        fn = os.path.basename(p)
+        if fn in skip_names:
+            continue
+        m = REQ_FN.match(fn)
+        if not m:
+            continue
+        dt = _parse_capture_ts(m.group(1))
+        if dt is None or dt < window_start or dt >= window_end:
+            continue
+        skip_names.add(fn)
+        jobs.append(p)
+    counts = {}
+    for head in read_heads(jobs, size=400, workers=workers):
+        if head is None:
+            continue
+        mm = MACHINE_FIELD.search(head)
+        machine = mm.group(1) if mm else ""
+        counts[machine] = counts.get(machine, 0) + 1
+    return counts
+
+
 def count_nominal_by_machine(corpus_dir, window_start, window_end,
                              workers=DEFAULT_HEAD_WORKERS, skip_names=None):
     """{machine: n} des req-*.json dans la fenetre, par champ d'enveloppe.
@@ -177,38 +223,56 @@ def count_nominal_by_machine(corpus_dir, window_start, window_end,
     corpus. Le lecteur passe le MEME set d'une racine a l'autre, qui est mute
     ici : une capture presente dans deux racines compte une fois, comme
     l'union du scan. None -> set local (comportement mono-racine inchange).
+
+    LOOSE seulement : les captures packed dans des parties de jour ne sont
+    plus dans ce repertoire — la jambe packed est count_packed_requests
+    (#1898), le lecteur exact somme les deux.
     """
-    counts = {}
     if skip_names is None:
         skip_names = set()
     try:
         names = os.listdir(corpus_dir)
     except OSError:
-        return counts
-    jobs = []
-    for fn in names:
-        if fn in skip_names:
-            continue
-        m = REQ_FN.match(fn)
-        if not m:
-            continue
-        dt = _parse_capture_ts(m.group(1))
-        if dt is None or dt < window_start or dt >= window_end:
-            continue
-        skip_names.add(fn)
-        jobs.append(os.path.join(corpus_dir, fn))
-    for head in read_heads(jobs, size=400, workers=workers):
-        if head is None:
-            continue
-        mm = MACHINE_FIELD.search(head)
-        machine = mm.group(1) if mm else ""
-        counts[machine] = counts.get(machine, 0) + 1
-    return counts
+        return {}
+    return _tally_requests(
+        [os.path.join(corpus_dir, fn) for fn in names],
+        window_start, window_end, skip_names, workers)
+
+
+def count_packed_requests(paths, window_start, window_end,
+                          skip_names=None, workers=DEFAULT_HEAD_WORKERS):
+    """{machine: n} des req-*.json deja EXTRAITS d'une partie packed (#1898).
+
+    Jambe PACKED du coverage nominal : une partie packed a quitte le corpus
+    loose, donc `count_nominal_by_machine` ne la voit pas, et une machine dont
+    TOUTES les captures de la fenetre sont packed est lue « nominal 0 » ->
+    BLIND a tort (la reponse existe, packed). Le lecteur exact SOMME loose +
+    packed. Ces fichiers sont ceux que `partial_parts.read_members()` (le SEUL
+    lecteur du format d'archive) vient d'extraire : on ne re-ouvre AUCUNE
+    archive ici — on compte les memes tetes, par le MEME comptage que le
+    loose (_tally_requests), donc sur la meme fenetre.
+
+    - `paths` : tout ce que l'extraction a rendu (req ET resp) ; seuls les
+      req-*.json dans [window_start, window_end) comptent — la MEME borne que
+      le census loose, pour que la ligne de couverture soit identique avant
+      et apres packing (le filtre d'extraction porte lui since/until, qui
+      defaut differemment quand --since est absent).
+    - `skip_names` : basenames deja comptes loose (dedup loose/packed par NOM,
+      comme #1180) — une capture loose ET packed compte UNE fois ; le set est
+      mute pour etre reutilise d'une partie a l'autre. None -> set local.
+    - Champ machine absent -> "" (direct), illisible -> saute (le PARTIAL de
+      la partie nomme l'undercount ; pas de double avertissement).
+    """
+    if skip_names is None:
+        skip_names = set()
+    return _tally_requests(list(paths), window_start, window_end,
+                           skip_names, workers)
 
 
 def assess(corpus_dir, window_start, window_end, fleet_extra=(),
            reconcile_dir=None, nominal_counts=None,
-           workers=DEFAULT_HEAD_WORKERS, archives=None):
+           workers=DEFAULT_HEAD_WORKERS, archives=None,
+           unread_packed=0):
     """-> {machine: {"nominal": n, "archives": n, "blind": bool}}, + "" inclus.
 
     "" (direct) est rapporte mais jamais BLIND : un client direct du hub n'a
@@ -225,6 +289,17 @@ def assess(corpus_dir, window_start, window_end, fleet_extra=(),
     PLUSIEURS fenetres (serie par jour, traffic-consumption --per-day) liste
     les dossiers d'archives une fois, pas une par fenetre ; le predicat BLIND
     reste celui d'ici, jamais recopie chez l'appelant. None -> liste locale.
+
+    unread_packed (#1898) : nombre de conteneurs PACKED de la fenetre que le
+    lecteur n'a PAS lus (parties de jour non ouvertes en mode declaratif, ou
+    illisibles ; archive de jour pour la serie par jour). Tant qu'il en reste,
+    `nominal` n'est pas un total : c'est une borne basse (au moins n) ou une
+    absence de mesure (0 loose, inconnu packed). Un 0 non mesure ne peut pas
+    fonder un verdict BLIND -> blind est False pour toute la fenetre et chaque
+    machine porte "nominal_unread_packed": n. La ligne (render) dit PARTIAL et
+    n'imprime ni 0 ni BLIND. Le verdict exact se lit chez le lecteur qui OUvre
+    les parties (native-consumption --leak-policy), qui passe ici le compte
+    loose + packed avec unread_packed = 0.
     """
     if archives is None:
         archives = outage_archives(corpus_dir, reconcile_dir)
@@ -235,17 +310,22 @@ def assess(corpus_dir, window_start, window_end, fleet_extra=(),
                                            workers=workers)
     else:
         nominal = dict(nominal_counts)
+    partial = unread_packed > 0
     res = {}
     for machine in sorted(fleet | set(nominal)):
         n_arch = sum(
             1 for (s, e, _fn) in archives.get(machine, ())
             if s < window_end and e >= window_start)
         n_nom = nominal.get(machine, 0)
-        res[machine] = {
+        row = {
             "nominal": n_nom,
             "archives": n_arch,
-            "blind": bool(machine) and machine in fleet and n_nom == 0 and n_arch == 0,
+            "blind": (not partial) and bool(machine) and machine in fleet
+                     and n_nom == 0 and n_arch == 0,
         }
+        if partial:
+            row["nominal_unread_packed"] = unread_packed
+        res[machine] = row
     return res
 
 
@@ -270,8 +350,18 @@ def render(corpus_dir, window_start, window_end, fleet_extra=(),
     lines = []
     for machine, r in res.items():
         label = machine if machine else "(direct hub)"
-        line = (f"  {label}: nominal {r['nominal']} req, "
-                f"archives outage {r['archives']}")
+        unread = r.get("nominal_unread_packed", 0)
+        if unread:
+            # #1898 — un compte INCOMPLET ne s'imprime ni comme un total ni
+            # comme un 0 : borne basse quand du loose a ete compte, absence
+            # de mesure sinon. Jamais BLIND sur une partie non lue.
+            nom = (f"nominal at least {r['nominal']} req" if r["nominal"]
+                   else "nominal not counted")
+            line = (f"  {label}: {nom}, archives outage {r['archives']}"
+                    f" -> PARTIAL — {PARTIAL_NOMINAL_TEXT.format(n=unread)}")
+        else:
+            line = (f"  {label}: nominal {r['nominal']} req, "
+                    f"archives outage {r['archives']}")
         if r["blind"]:
             line += (f" -> BLIND — {BLIND_TEXT.format(machine=machine)}")
         lines.append(line)
