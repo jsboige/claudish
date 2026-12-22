@@ -293,6 +293,14 @@ FIELD_PATTERNS = [
     # objection applies in reverse: the two must not share a column). claude.ai prints
     # "73 % utilisés" for the weekly plan (measured 04/11, 88 rows unread until then).
     ("used", re.compile(r"(\d+(?:[.,]\d+)?)\s*%\s*(?:utilis[ée]e?s?|used)\b", re.I)),
+    # The same page when nothing is used yet (reset morning, measured 22/12 08:23:21Z):
+    # "Aucune utilisation pour le moment. 100 % de votre limite hebdomadaire est
+    # disponible." — a REMAINING share, so `pct`, never `used`. The weekly used figure
+    # (the bare `0 %` under the reset line) is read by the anchored block below. The
+    # sentence "Nouvelle semaine. N% de votre limite hebdomadaire utilisée." needs no
+    # branch of its own: its figure is the block's bare `N %` line too.
+    ("pct", re.compile(
+        r"(\d+(?:[.,]\d+)?)\s*%\s*de\s+votre\s+limite\s+hebdomadaire\s+est\s+disponible\b", re.I)),
     # An absolute reset ("Réinitialisation le vendredi 02:00") next to the relative one.
     ("reset_at", re.compile(r"r[ée]initialisation\s+le\s+([^\s\d]+\.?\s+\d{1,2}[:h]\s?\d{2})", re.I)),
     # The English absolute reset (QwenCloud Token Plan: "Will reset at 2099-01-12
@@ -304,6 +312,21 @@ FIELD_PATTERNS = [
 # figure over three lines ("Quota de 5 heures" / "8" / "%"), which no per-line pattern
 # can see; it is a USED share (the page's own wording: quota consumed).
 JOINED_PATTERNS = [
+    # claude.ai's weekly share (#1878): ONE anchor covers every wording of the page —
+    # "Nouvelle semaine. N% …", "Attention. À ce rythme…", "En bonne voie…", "Limite
+    # atteinte…", "Aucune utilisation…" — because the figure is ALWAYS the first BARE
+    # `N %` line after the block's own `Réinitialisation le …`, whatever the sentence
+    # says. The bare `N %` is read here and nowhere else (the #834 rule holds: it is the
+    # block that makes it the plan's USED share; measured 19/12 → 22/12 on the ledger,
+    # 244 rows, the series climbs to the wall, reads 0 on the reset morning and climbs
+    # again). A labelled neighbour ("0 % de la limite du modèle Fable", "Jusqu'à 50 % de
+    # votre limite hebdomadaire") is not a bare line and cannot match.
+    ("used", re.compile(
+        r"^Votre utilisation\s*\n"
+        r"(?:[^\n]*\n){0,6}?"
+        r"r[ée]initialisation\s+le\s[^\n]*\n"
+        r"(?:[^\n]*\n){0,2}?"
+        r"(\d+(?:[.,]\d+)?)\s*%\s*(?:\n|$)", re.I | re.M)),
     ("used", re.compile(r"Quota de 5 heures\s*\n\s*(\d+(?:[.,]\d+)?)\s*\n\s*%", re.I)),
     # QwenCloud Token Plan (#1163): the monthly figure is BARE ("42.5%") with no
     # restants|utilisés|used anywhere near it — only the "Monthly Usage" header (and
@@ -314,6 +337,11 @@ JOINED_PATTERNS = [
 ]
 
 
+# Opening line of claude.ai's weekly usage block. While this block is on the page,
+# `used` is read through it ONLY — see extract().
+CLAUDE_USAGE_BLOCK_OPEN = re.compile(r"^Votre utilisation\s*$", re.I | re.M)
+
+
 def extract(lines) -> dict:
     """Pull declared fields out of a verbatim console dump; leave the rest absent."""
     def _first_group(m):
@@ -322,8 +350,16 @@ def extract(lines) -> dict:
         return next((g for g in m.groups() if g is not None), None)
 
     out: dict = {}
+    joined = "\n".join(lines)
+    # A page that OPENS the usage block reads its weekly share through that block
+    # ONLY (#1878 review). While the block is open no other pattern may fill `used`
+    # from another block's figure: the same page prints a promotional-credit line
+    # ("Crédit Projets" / "N % utilisés", outside the plan's limits), and the generic
+    # label pattern below took it for the week on 21/12 23:50Z → 22/12 00:35Z. The
+    # block's figure is read, or `used` stays absent.
+    reserved = {"used"} if CLAUDE_USAGE_BLOCK_OPEN.search(joined) else set()
     for key, pat in FIELD_PATTERNS:
-        if key in out:
+        if key in out or key in reserved:
             continue
         for line in lines:
             m = pat.search(line)
@@ -332,7 +368,6 @@ def extract(lines) -> dict:
                 if val is not None:
                     out[key] = val.strip()
                     break
-    joined = "\n".join(lines)
     for key, pat in JOINED_PATTERNS:
         if key in out:
             continue

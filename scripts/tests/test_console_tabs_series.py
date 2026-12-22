@@ -127,6 +127,170 @@ def test_extract_reads_the_claude_weekly_used_share_in_its_own_column():
     assert got.get("reset_at") == "vendredi 02:00", got
 
 
+# Fixtures for the claude.ai weekly shapes met on 2026-12-22 — SYNTHETIC values only.
+# The same page words its used share as a sentence and prints BARE `N %` lines beside
+# it; the old "N % utilisés" was gone, so the extractor read nothing all morning.
+CLAUDE_NEW_WEEK_LINES = [
+    "Utilisation",
+    "Votre utilisation",
+    "Nouvelle semaine. 37% de votre limite hebdomadaire utilisée.",
+    "Réinitialisation le vendredi 02:00",
+    "37 %",
+    "37 %",
+    "Jusqu’à 50 % de votre limite hebdomadaire",
+    "Réinitialisation le vendredi 02:00",
+    "0 % de la limite du modèle Fable",
+    "Crédits d’utilisation",
+    "0 €",
+    "Acheter des crédits d’utilisation · Jusqu’à 30 % de réduction",
+]
+
+CLAUDE_WALLED_LINES = [
+    "Utilisation",
+    "Votre utilisation",
+    "Limite atteinte. Vous pourrez envoyer de nouveaux messages lors de la "
+    "réinitialisation de votre limite hebdomadaire : vendredi 02:00 UTC+1.",
+    "Acheter des crédits d’utilisation",
+    "Réinitialisation le vendredi 02:00",
+    "100 %",
+    "100 %",
+    "Jusqu’à 50 % de votre limite hebdomadaire",
+    "Réinitialisation le vendredi 02:00",
+    "0 % de la limite du modèle Fable",
+]
+
+CLAUDE_AVAILABLE_LINES = [
+    "Utilisation",
+    "Votre utilisation",
+    "Aucune utilisation pour le moment. 100 % de votre limite hebdomadaire est disponible.",
+    "Réinitialisation le vendredi 02:00",
+    "0 %",
+    "Jusqu’à 50 % de votre limite hebdomadaire",
+    "0 % de la limite du modèle Fable",
+]
+
+
+def test_extract_reads_the_claude_new_week_page_from_the_bare_figure():
+    # The sentence and the bare figure carry the same share; the anchored block is what
+    # reads it, and the labelled neighbours (offer, Fable) are ignored.
+    got = tabs.extract(CLAUDE_NEW_WEEK_LINES)
+    assert got.get("used") == "37", got
+    assert "pct" not in got, got
+    assert got.get("reset_at") == "vendredi 02:00", got
+
+
+def test_extract_reads_the_claude_walled_page_as_used_100():
+    # At the wall the figure is a bare `100 %` line a few lines under the sentence:
+    # the sentence anchors it, and the labelled neighbours (offer, Fable) are ignored.
+    got = tabs.extract(CLAUDE_WALLED_LINES)
+    assert got.get("used") == "100", got
+    assert "pct" not in got, got
+
+
+def test_extract_reads_the_claude_available_page_as_used_zero_and_remaining():
+    # On the "Aucune utilisation" page the weekly figure is the bare `0 %` under the
+    # reset line (the reviewer's anchor): the used share is 0. The sentence's remaining
+    # 100 % is a REMAINING share and stays in its own `pct` column (#834).
+    got = tabs.extract(CLAUDE_AVAILABLE_LINES)
+    assert got.get("used") == "0", got
+    assert got.get("pct") == "100", got
+    assert got.get("reset_at") == "vendredi 02:00", got
+
+
+# The two most frequent wordings of the page (review 7947190835: 211 of 234 rows since
+# 15/12 read NOTHING), and the promotional-credit block that the generic "N % utilisés"
+# line took for the week. Layout verbatim from the ledger rows; figures synthetic.
+CLAUDE_ATTENTION_LINES = [
+    "Utilisation",
+    "Votre utilisation",
+    "Attention. À ce rythme, vous atteindrez votre limite jeudi matin, "
+    "avant la réinitialisation prévue vendredi.",
+    "Acheter des crédits d’utilisation",
+    "Réinitialisation le vendredi 02:00",
+    "42 %",
+    "42 %",
+    "Jusqu’à 50 % de votre limite hebdomadaire",
+    "Réinitialisation le vendredi 02:00",
+    "0 % de la limite du modèle Fable",
+]
+
+CLAUDE_ON_TRACK_LINES = [
+    "Utilisation",
+    "Votre utilisation",
+    "En bonne voie. Vous devriez atteindre la réinitialisation de vendredi avec de la marge.",
+    "Réinitialisation le vendredi 02:00",
+    "42 %",
+    "42 %",
+    "Jusqu’à 50 % de votre limite hebdomadaire",
+    "Réinitialisation le vendredi 02:00",
+    "0 % de la limite du modèle Fable",
+]
+
+CLAUDE_ON_TRACK_WITH_CREDIT_LINES = CLAUDE_ON_TRACK_LINES + [
+    "Utilisation que nous prenons en charge pour vous",
+    "Cette utilisation provient de crédits promotionnels et n’est donc pas "
+    "prise en compte dans les limites de votre forfait.",
+    "Crédit Projets",
+    "96 % utilisés",
+    "Réinitialisation de la limite",
+]
+
+
+def test_extract_reads_the_claude_attention_page_from_the_bare_figure():
+    got = tabs.extract(CLAUDE_ATTENTION_LINES)
+    assert got.get("used") == "42", got
+    assert got.get("reset_at") == "vendredi 02:00", got
+
+
+def test_extract_reads_the_claude_on_track_page_from_the_bare_figure():
+    got = tabs.extract(CLAUDE_ON_TRACK_LINES)
+    assert got.get("used") == "42", got
+
+
+def test_extract_prefers_the_weekly_block_over_the_promotional_credit_line():
+    # The credit is OUTSIDE the plan's limits; it must never become `used`. The generic
+    # "N % utilisés" branch alone would read 96 here (the reviewer's four wrong rows).
+    got = tabs.extract(CLAUDE_ON_TRACK_WITH_CREDIT_LINES)
+    assert got.get("used") == "42", got
+
+
+def test_extract_leaves_used_absent_when_the_block_is_open_but_its_figure_unreadable():
+    # The reservation is the point, not the ordering: while the "Votre utilisation"
+    # block is on the page, NO other pattern may fill `used` from another block's
+    # figure. Here the block's bare figure is missing and only the promotional-credit
+    # line carries a percentage: the honest answer is no weekly share, not the credit.
+    got = tabs.extract([
+        "Utilisation",
+        "Votre utilisation",
+        "En bonne voie. Vous devriez atteindre la réinitialisation de vendredi avec de la marge.",
+        "Crédit Projets",
+        "96 % utilisés",
+    ])
+    assert "used" not in got, got
+
+
+def test_extract_still_reads_a_labelled_used_line_when_the_block_is_absent():
+    # Positive control for the fallback: the older layout (no "Votre utilisation" block,
+    # no bare figure) keeps its "N % utilisés" reading.
+    got = tabs.extract([
+        "Crédit Projets",
+        "96 % utilisés",
+        "Réinitialisation de la limite",
+    ])
+    assert got.get("used") == "96", got
+
+
+def test_extract_does_not_take_the_claude_neighbour_lines_for_a_share():
+    # Positive control: the offer line and the Fable line both carry a percentage and
+    # both say "limite"; neither is the weekly share. Without the block, both stay unread.
+    got = tabs.extract([
+        "Jusqu’à 50 % de votre limite hebdomadaire",
+        "0 % de la limite du modèle Fable",
+        "Acheter des crédits d’utilisation · Jusqu’à 30 % de réduction",
+    ])
+    assert "used" not in got and "pct" not in got, got
+
+
 def test_extract_reads_the_zai_five_hour_share_split_over_three_lines():
     got = tabs.extract(["Utilisation", "Quota de 5 heures", "8", "%", "Quota MCP", "0", "%"])
     assert got.get("used") == "8", got
