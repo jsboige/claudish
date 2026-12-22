@@ -97,9 +97,13 @@ Describe 'PowerShell children of the suites load no profile (#1870)' {
             # the innermost scope owner around a node: a function body, an
             # It, a Describe/Context block - else the whole file. BeforeAll /
             # BeforeEach / AfterAll run in their BLOCK's scope, so they own
-            # no scope of their own.
+            # no scope of their own. A script function parses as
+            # FunctionDefinitionAst; FunctionMemberAst is a CLASS METHOD, and
+            # testing it alone left every function collapsed into the
+            # enclosing scope (a flagged binding in one function covered a
+            # bare launch in another).
             for ($n = $Node.Parent; $n; $n = $n.Parent) {
-                if ($n -is [System.Management.Automation.Language.FunctionMemberAst]) { return $n.Extent }
+                if ($n -is [System.Management.Automation.Language.FunctionDefinitionAst] -or $n -is [System.Management.Automation.Language.FunctionMemberAst]) { return $n.Extent }
                 if ($n -is [System.Management.Automation.Language.CommandAst]) {
                     $head = @($n.CommandElements)[0]
                     if ($head -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $head.Value -match '^(?i)(Describe|Context|It)$') { return $n.Extent }
@@ -343,6 +347,29 @@ Describe 'PowerShell children of the suites load no profile (#1870)' {
         $v.Count | Should -Be 8 -Because ('eight launches; read: ' + $v.Detail)
         $v.Bad | Should -Be 'mark-b mark-c2 mark-h' -Because ("only the bare ones: A's flagged `$childArgs does not cover B, C's bare re-binding before its second launch is what runs, the function's bare `$fileArgs shadows the file's flagged one; read: " + $v.Detail)
         $v.Names | Should -Be 'mark-a mark-b mark-c mark-c2 mark-d mark-e mark-g mark-h' -Because ('read: ' + $v.Detail)
+    }
+
+    It 'a function body is a scope of its own, not the enclosing one' {
+        $dir = Join-Path $TestDrive 'noprofile-control'
+        New-Item -ItemType Directory $dir -Force | Out-Null
+        $f = Join-Path $dir 'functions.ps1'
+        $functions = @(
+            '$shell = (Get-Process -Id $PID).Path',
+            'function Invoke-A { $childArgs = @(''-NoProfile'', ''-File'', ''a.ps1''); & $shell @childArgs mark-a }',
+            'function Invoke-B { $other = 1; & $shell @childArgs mark-b }',
+            'function Invoke-C { param($x) $q = @(''-NoProfile''); & $shell @q mark-c }',
+            'function Invoke-D { $z = 2 }',
+            '& $shell @q mark-d'
+        )
+        [IO.File]::WriteAllText($f, ($functions -join "`n"))
+        $v = Get-Verdict $f
+        $v.Count | Should -Be 4 -Because ('four launches; read: ' + $v.Detail)
+        $v.Names | Should -Be 'mark-a mark-b mark-c mark-d' -Because ('read: ' + $v.Detail)
+        # Invoke-A's flagged $childArgs must not cover Invoke-B's bare launch,
+        # and Invoke-C's flagged $q must not cover the file-level launch that
+        # follows: functions are scopes (FunctionDefinitionAst), a test that
+        # read only FunctionMemberAst (a class method) leaves both GOOD.
+        $v.Bad | Should -Be 'mark-b mark-d' -Because ("a function's binding does not leak out; read: " + $v.Detail)
     }
 
     It 'finds the launches it is meant to guard' {
