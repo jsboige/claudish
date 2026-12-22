@@ -1146,9 +1146,9 @@ export class ComposedHandler implements ModelHandler {
         // Hono's `Context` is generic over its Variables; this app declares
         // none, so `c.get(<house key>)` does not typecheck. Reading through the
         // narrow `get` shape keeps the cast local instead of widening `c`.
-        const clientValue = (
-          c as { get?: (key: string) => unknown }
-        )?.get?.(CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_CONTEXT_KEY);
+        const clientValue = (c as { get?: (key: string) => unknown })?.get?.(
+          CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_CONTEXT_KEY
+        );
         if (typeof clientValue === "string") {
           const prior = payload.chat_template_kwargs ?? {};
           payload.chat_template_kwargs = { ...prior, reasoning_effort: clientValue };
