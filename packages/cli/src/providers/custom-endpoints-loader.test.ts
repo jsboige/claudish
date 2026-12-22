@@ -391,6 +391,118 @@ describe("custom-endpoints-loader", () => {
     });
   });
 
+  describe("reasoningEffortOff plumbing (#1872 — the off level, OpenAI wire only)", () => {
+    // `ComposedHandler.options` is private: read it through its declared shape
+    // instead of an untyped `any` cast at every pin.
+    function knobOf(handler: unknown): { thinkingOff?: string } | undefined {
+      return (handler as { options: { reasoningEffortKnob?: { thinkingOff?: string } } }).options
+        .reasoningEffortKnob;
+    }
+
+    // The grain's option must actually REACH ComposedHandler on each OpenAI-wire
+    // construction site; an option read but not threaded is a silent no-op that
+    // only the route tests would catch. The anthropic sites take no such option.
+    function ctx(modelName: string): ProfileContext {
+      return {
+        provider: {
+          name: "engine",
+          baseUrl: "https://engine.internal.example.com",
+          apiPath: "/v1/chat/completions",
+          apiKeyEnvVar: "CUSTOM_ENGINE_KEY",
+          prefixes: ["engine"],
+          authScheme: "bearer",
+        },
+        modelName,
+        targetModel: modelName,
+        port: 3000,
+        apiKey: "sk-test",
+        sharedOpts: {},
+      };
+    }
+
+    test("simple openai endpoint: the off level reaches reasoningEffortKnob.thinkingOff", () => {
+      loadCustomEndpoints(
+        makeConfig({
+          simpleOff: {
+            kind: "simple",
+            url: "https://engine.example.com/v1",
+            format: "openai",
+            apiKey: "k",
+            reasoningEffortOff: "low",
+          },
+        })
+      );
+      const handler = getRuntimeProfiles().get("simpleOff")!.createHandler(ctx("some-model"))!;
+      expect(knobOf(handler)).toEqual({ thinkingOff: "low" });
+    });
+
+    test("complex openai endpoint: the off level reaches reasoningEffortKnob.thinkingOff", () => {
+      loadCustomEndpoints(
+        makeConfig({
+          complexOff: {
+            kind: "complex",
+            displayName: "Engine",
+            transport: "openai",
+            baseUrl: "https://engine.example.com",
+            apiKey: "k",
+            streamFormat: "openai-sse",
+            reasoningEffortOff: "low",
+          },
+        })
+      );
+      const handler = getRuntimeProfiles().get("complexOff")!.createHandler(ctx("some-model"))!;
+      expect(knobOf(handler)).toEqual({ thinkingOff: "low" });
+    });
+
+    test("complex litellm endpoint: the off level reaches reasoningEffortKnob.thinkingOff", () => {
+      loadCustomEndpoints(
+        makeConfig({
+          litellmOff: {
+            kind: "complex",
+            displayName: "LiteLLM",
+            transport: "litellm",
+            baseUrl: "https://litellm.example.com",
+            apiKey: "k",
+            reasoningEffortOff: "minimal",
+          },
+        })
+      );
+      const handler = getRuntimeProfiles().get("litellmOff")!.createHandler(ctx("some-model"))!;
+      expect(knobOf(handler)).toEqual({ thinkingOff: "minimal" });
+    });
+
+    test("complex anthropic endpoint: NO off-level option is taken at all", () => {
+      loadCustomEndpoints(
+        makeConfig({
+          anthOff: {
+            kind: "complex",
+            displayName: "Anthropic wire",
+            transport: "anthropic",
+            baseUrl: "https://engine.example.com",
+            apiKey: "k",
+          },
+        })
+      );
+      const handler = getRuntimeProfiles().get("anthOff")!.createHandler(ctx("some-model"))!;
+      expect(knobOf(handler)).toBeUndefined();
+    });
+
+    test("omitted: thinkingOff is undefined — the knob writes nothing of its own", () => {
+      loadCustomEndpoints(
+        makeConfig({
+          noOff: {
+            kind: "simple",
+            url: "https://engine.example.com/v1",
+            format: "openai",
+            apiKey: "k",
+          },
+        })
+      );
+      const handler = getRuntimeProfiles().get("noOff")!.createHandler(ctx("some-model"))!;
+      expect(knobOf(handler)?.thinkingOff).toBeUndefined();
+    });
+  });
+
   describe("clientAttribution plumbing (#686/#718 — both wires)", () => {
     // #718: an internal endpoint is internal because it is DECLARED so, on
     // either wire. #686 shipped the opt-in on the OpenAI wire only; these pins

@@ -97,6 +97,61 @@ this (the rewrite is idempotent) — the pin carries `true` on purpose. `#667`'s
 narrowed to what it actually asks — no `reasoning_effort` on a disabled block — since the object
 itself may now legitimately carry `enable_thinking`.
 
+### The depth knob itself (#1872): the client's `chat_template_kwargs.reasoning_effort`
+
+Two fields share a NAME and mean different things. The **top-level** `reasoning_effort` is
+OpenAI's own budget knob and keeps its #435 mapping onto the house `thinking` block. The one
+nested under `chat_template_kwargs` is the **engine's** depth setting: the measured local
+`medium` engine (22/12) changed model the day before, its chat template has **no
+`enable_thinking`**, and it reads `reasoning_effort` (`low`…`xhigh`; `none` answers 400). Until
+this fix the ingress read `enable_thinking` and the top-level `reasoning_effort` only, so the
+nested field was dropped at the edge and the engine served its `medium` default whatever the
+client asked. Measured 22/12 04:00–04:40Z, output tokens direct vs through the hub: nothing
+316/264 · `enable_thinking:false` 240/282 · `reasoning_effort:low` **117/296** — through the
+proxy the depth ask had no effect, while #783's `enable_thinking:false` is a switch this engine
+does not read.
+
+- **Carriage is the Hono Context, not the converted body.** The converter writes nothing of it
+  into `out`: that body is what the native lane serializes (`JSON.stringify` in the native
+  handler) and what the capture writes, so adding a house-only key there would leak a field into
+  an Anthropic upstream body. The route sets
+  `CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_CONTEXT_KEY` after conversion, and
+  `ComposedHandler`'s step **5a-ter** reads it. The cascade may clone the converted body freely.
+- **Accepted tokens are the union of this fork's two effort tables** — #435's `effortBudget`
+  and #667's `EFFORT_TARGET_LADDER`: `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, exactly
+  as spelled. Anything else is "unknown": dropped with a debug log, never thrown, never a 400
+  written by us, and the engine's own default applies. Case is part of the token (`HIGH` is not a
+  level the engine names) — rewriting a client's value is how a proxy starts answering a question
+  nobody asked. A `__proto__`/`constructor` token is not accepted either (a `Set`, not an object
+  lookup).
+- **The write-back is verbatim, never the #667 ladder.** `high` stays `high`, `max` stays `max`,
+  and `minimal` (unknown to #667) is carried too. #667 reads `output_config.effort`, a field the
+  OpenAI ingress never emits, so the two writers cannot meet on this ingress: an endpoint that
+  arms `effortTarget` for its native clients does not distort an OpenAI client's depth ask.
+- **The gate is the WIRE, not "the key is set".** The route sets the key for whatever model the
+  request routes to, so keying on it alone would hand a top-level `chat_template_kwargs` to an
+  `anthropic-sse` endpoint. 5a-ter therefore runs inside **#783's exact guard** (`openai-sse`
+  **and not** `omitReasoningContent`), and nothing is written where #783 is silent — a
+  strict-schema backend gets no second unknown field, and a dialect that encodes its own
+  off-switch (Qwen's top-level `enable_thinking`, GLM/MiniMax's `thinking` object) keeps full
+  ownership. An existing `chat_template_kwargs.reasoning_effort` on the body is never
+  overwritten.
+- **`reasoningEffortOff: "<level>"` (per endpoint, opt-in)** — the level THIS engine reads as
+  "no reasoning". When the client asks thinking off (either spelling) and #783 actually wrote its
+  switch, the outbound body carries BOTH `enable_thinking: false` AND
+  `chat_template_kwargs.reasoning_effort: <level>`. An explicit client value wins over the
+  option; a value already on the body wins over both. Independent of `effortTarget`, and a
+  dialect whose off-switch was skipped by #783 does NOT get the level either — that is the skip
+  semantics, not a widening of #783. With neither option nor explicit field the outbound bytes
+  are today's.
+
+Pins: `openai-ingress-reasoning-effort-1872.test.ts` (read/validate, no budget folding, no new
+body key), `proxy-server-openai-ingress-reasoning-effort.test.ts` (route level R1–R16, the real
+`/v1/chat/completions` route with the outbound body read at the intercepted proxy→engine leg) and
+the `reasoningEffortOff plumbing` pins of `custom-endpoints-loader.test.ts` (three OpenAI-wire
+sites; the anthropic sites take no such option). Not armed on any endpoint by this change — an
+operator declares `reasoningEffortOff` on the seat that owns the engine.
+
 **Still open on this path**: `swift-1.5-27b-no-thinking` answering **403 "not served on this
 proxy"** (symptom 2 of #783) is a *routing/catalog* question, not a translation one — that id must
 be checked against the catalog and the inbound-key allowlist (§7.6) on the seat that serves it.
