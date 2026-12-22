@@ -1052,7 +1052,9 @@ Describe 'Get-FailoverInstanceAttribution (#782 — the journal survives its own
         # #1247: the inspect is ALSO gated on the budget left — still never on a
         # stable tick whose start is known. #1701: $bootWanted is the instance
         # change OR a pending boot start that no tick has read yet.
-        ($text -match 'if \(\$bootWanted -and \$inspectBound\.Run\)\s*\{\s*\r?\n\s*\$ins = Invoke-DockerEventsBounded') | Should -Be $true
+        # #1816 AC2: the tick's 'inspect' phase mark opens between the gate and
+        # the call — the gate still opens on the call itself.
+        ($text -match 'if \(\$bootWanted -and \$inspectBound\.Run\)\s*\{\s*\r?\n\s*(?:\$phaseMarks = @\(Add-CollectorPhaseMark -Marks \$phaseMarks -Phase ''inspect'' -ElapsedSec \(Get-CollectorElapsedSec\)\)\s*\r?\n\s*)?\$ins = Invoke-DockerEventsBounded') | Should -Be $true
         ($text -match '\$bootWanted\s*=\s*\(\$instanceChanged -or \(\$null -ne \$pendingBoot -and \$bootPendingStart -eq ''''\)\)') | Should -Be $true
     }
 }
@@ -1073,7 +1075,7 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
         $script:CollectorParseErrorCount = @($pe).Count
         # The two pure helpers are lifted from the collector's own text, so the
         # pins below exercise the code that runs, not a copy of it.
-        foreach ($fnName in @('Get-CollectorCallBound', 'Format-CollectorStepLine', 'Get-CollectorIoPriorityResult', 'Format-CollectorIoPriorityDetail')) {
+        foreach ($fnName in @('Get-CollectorCallBound', 'Format-CollectorStepLine', 'Get-CollectorIoPriorityResult', 'Format-CollectorIoPriorityDetail', 'Add-CollectorPhaseMark', 'Get-CollectorPhaseMarks', 'Get-CollectorPhaseDurations', 'Get-CollectorPhaseSpan', 'Get-CollectorPhaseSeconds')) {
             $fn = $script:CollectorAst.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $fnName }, $true)
             if ($null -eq $fn) { throw ("collector function '{0}' not found - the #1247 pins below would test nothing" -f $fnName) }
             . ([scriptblock]::Create($fn.Extent.Text))
@@ -1165,6 +1167,342 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
         $bounds = @($drainAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.ParameterAst] -and $x.Name.VariablePath.UserPath -eq 'FailoverTickTimeoutSec' }, $true))
         $bounds.Count | Should -BeGreaterOrEqual 1
         foreach ($b in $bounds) { [int]$b.DefaultValue.Value | Should -BeGreaterThan $budget }
+    }
+
+    # ---- #1816 AC2: the phase seconds of a tick --------------------------------
+    # The hub's 30-minute ticks died at the tail ladder (#1816) and the record
+    # could not say which call was costly: it held the door-1 read's seconds
+    # and the whole tick's, nothing between. The marks below are taken at the
+    # phases' own edges; these pins hold the arithmetic and the rule that a
+    # phase that never opened reads -1 (NOT MEASURED), never 0.
+
+    It '#1816 AC2: a phase lasts from its own mark to the next one, the last one to the end - rounded to 0.1 s, and a phase that never opened is ABSENT from the table, not zero' {
+        $m = @()
+        $m = @(Add-CollectorPhaseMark -Marks $m -Phase 'setup' -ElapsedSec 0.0)
+        $m = @(Add-CollectorPhaseMark -Marks $m -Phase 'door1' -ElapsedSec 0.44)
+        $m = @(Add-CollectorPhaseMark -Marks $m -Phase 'ladder' -ElapsedSec 2.0)
+        $m = @(Add-CollectorPhaseMark -Marks $m -Phase 'attribution' -ElapsedSec 96.26)
+        $d = Get-CollectorPhaseDurations -Marks $m -TotalSec 100.04
+        $d.Contains('setup') | Should -Be $true
+        $d['setup'] | Should -Be 0.4
+        $d['door1'] | Should -Be 1.6          # 2.0 - 0.44 = 1.56 -> 1.6
+        $d['ladder'] | Should -Be 94.3         # 96.26 - 2.0 = 94.26 -> 94.3
+        $d['attribution'] | Should -Be 3.8     # 100.04 - 96.26 = 3.78 -> 3.8
+        # never opened: ABSENT, and Get-CollectorPhaseSeconds says -1
+        $d.Contains('post') | Should -Be $false
+        Get-CollectorPhaseSeconds -Marks $m -Phase 'post' -TotalSec 100.04 | Should -Be ([double]-1)
+        Get-CollectorPhaseSeconds -Marks $m -Phase 'ladder' -TotalSec 100.04 | Should -Be 94.3
+        # the table is ORDERED: the keys come back in the order the marks were taken
+        (@($d.Keys) -join ',') | Should -Be 'setup,door1,ladder,attribution'
+        # no second is invented and none is dropped: the durations add up to
+        # the tick's length, to within one rounding per phase
+        $sum = 0.0
+        foreach ($k in @($d.Keys)) { $sum += [double]$d[$k] }
+        [Math]::Abs($sum - 100.04) | Should -BeLessOrEqual 0.25
+        # a measured ZERO exists: two boundaries taken at the same instant
+        $z = @()
+        $z = @(Add-CollectorPhaseMark -Marks $z -Phase 'a' -ElapsedSec 5.0)
+        $z = @(Add-CollectorPhaseMark -Marks $z -Phase 'b' -ElapsedSec 5.0)
+        $dz = Get-CollectorPhaseDurations -Marks $z -TotalSec 5.0
+        $dz['a'] | Should -Be 0.0
+        $dz['b'] | Should -Be 0.0
+        # an empty ledger is an empty table
+        (Get-CollectorPhaseDurations -Marks @() -TotalSec 10.0).Count | Should -Be 0
+    }
+
+    It '#1816 AC2: a malformed mark is dropped, never fatal - null, blank name, negative or unparsable instant - and an instant that contradicts the order of the marks is not trusted' {
+        $good = [PSCustomObject]@{ Phase = 'setup'; AtSec = 0.5 }
+        $bad = @(
+            $null,
+            [PSCustomObject]@{ Phase = ''; AtSec = 1.0 },
+            [PSCustomObject]@{ Phase = '   '; AtSec = 1.0 },
+            [PSCustomObject]@{ Phase = 'neg'; AtSec = -0.01 },
+            [PSCustomObject]@{ Phase = 'junk'; AtSec = 'abc' },
+            'not-a-mark'
+        )
+        $kept = @(Get-CollectorPhaseMarks -Marks (@($good) + $bad))
+        $kept.Count | Should -Be 1
+        $kept[0]['Phase'] | Should -Be 'setup'
+        # the same marks, as the durations read them
+        $d = Get-CollectorPhaseDurations -Marks (@($good) + $bad) -TotalSec 2.5
+        $d.Contains('setup') | Should -Be $true
+        $d['setup'] | Should -Be 2.0
+        foreach ($n in @('', '   ', 'neg', 'junk')) { $d.Contains($n) | Should -Be $false }
+        # a mark whose instant is EARLIER than the one taken before it
+        # contradicts the clock: the order of the marks is what is known, so
+        # that instant is dropped and the phase stays absent
+        $rev = @()
+        $rev = @(Add-CollectorPhaseMark -Marks $rev -Phase 'a' -ElapsedSec 5.0)
+        $rev = @(Add-CollectorPhaseMark -Marks $rev -Phase 'b' -ElapsedSec 3.0)
+        $rev = @(Add-CollectorPhaseMark -Marks $rev -Phase 'c' -ElapsedSec 8.0)
+        $dr = Get-CollectorPhaseDurations -Marks $rev -TotalSec 9.0
+        $dr.Contains('b') | Should -Be $false
+        $dr['a'] | Should -Be 3.0
+        $dr['c'] | Should -Be 1.0
+        Get-CollectorPhaseSeconds -Marks $rev -Phase 'b' -TotalSec 9.0 | Should -Be ([double]-1)
+    }
+
+    It '#1816 AC2: a span is measured between two boundaries that were both taken, in order - else -1; a repeated phase name adds' {
+        $m = @()
+        $m = @(Add-CollectorPhaseMark -Marks $m -Phase 'ladder' -ElapsedSec 2.0)
+        $m = @(Add-CollectorPhaseMark -Marks $m -Phase 'rung-judge@100' -ElapsedSec 2.5)
+        $m = @(Add-CollectorPhaseMark -Marks $m -Phase 'attribution' -ElapsedSec 96.0)
+        $m = @(Add-CollectorPhaseMark -Marks $m -Phase 'post' -ElapsedSec 99.5)
+        # ladder -> attribution
+        (Get-CollectorPhaseSpan -Marks $m -FromPhase 'ladder' -ToPhase 'attribution') | Should -Be 94.0
+        # attribution -> the end
+        (Get-CollectorPhaseSpan -Marks $m -FromPhase 'attribution' -TotalSec 100.0) | Should -Be 4.0
+        # a boundary that was never taken: NOT MEASURED
+        (Get-CollectorPhaseSpan -Marks $m -FromPhase 'nope' -ToPhase 'attribution') | Should -Be ([double]-1)
+        (Get-CollectorPhaseSpan -Marks $m -FromPhase 'ladder' -ToPhase 'nope') | Should -Be ([double]-1)
+        (Get-CollectorPhaseSpan -Marks $m -FromPhase 'attribution') | Should -Be ([double]-1)
+        # the end named before the phase opens is not a measurement either
+        (Get-CollectorPhaseSpan -Marks $m -FromPhase 'post' -TotalSec 90.0) | Should -Be ([double]-1)
+        # a -ToPhase taken BEFORE -FromPhase does not close the span
+        $sw = @()
+        $sw = @(Add-CollectorPhaseMark -Marks $sw -Phase 'attribution' -ElapsedSec 1.0)
+        $sw = @(Add-CollectorPhaseMark -Marks $sw -Phase 'ladder' -ElapsedSec 5.0)
+        (Get-CollectorPhaseSpan -Marks $sw -FromPhase 'ladder' -ToPhase 'attribution') | Should -Be ([double]-1)
+        # repeated name: the seconds add
+        $r = @()
+        $r = @(Add-CollectorPhaseMark -Marks $r -Phase 'x' -ElapsedSec 1.0)
+        $r = @(Add-CollectorPhaseMark -Marks $r -Phase 'y' -ElapsedSec 2.0)
+        $r = @(Add-CollectorPhaseMark -Marks $r -Phase 'x' -ElapsedSec 4.0)
+        $dd = Get-CollectorPhaseDurations -Marks $r -TotalSec 6.0
+        $dd['x'] | Should -Be 3.0   # (2-1) + (6-4)
+        $dd['y'] | Should -Be 2.0
+    }
+
+    It '#1816 AC2: the ordered table survives the state file round-trip (ConvertTo-Json -Depth 6, re-parsed) with its keys and its order' {
+        $m = @()
+        $m = @(Add-CollectorPhaseMark -Marks $m -Phase 'setup' -ElapsedSec 0.1)
+        $m = @(Add-CollectorPhaseMark -Marks $m -Phase 'door1' -ElapsedSec 0.9)
+        $m = @(Add-CollectorPhaseMark -Marks $m -Phase 'rung-judge@100' -ElapsedSec 1.2)
+        $d = Get-CollectorPhaseDurations -Marks $m -TotalSec 95.3
+        $record = [PSCustomObject]@{ ElapsedSec = 95.3; PhasesSec = $d }
+        $state = [PSCustomObject]@{ Last = $record; History = @($record) }
+        $json = $state | ConvertTo-Json -Depth 6
+        $json | Should -Match '"PhasesSec"\s*:\s*\{'
+        $back = $json | ConvertFrom-Json
+        $names = @($back.Last.PhasesSec.PSObject.Properties.Name)
+        ($names -join ',') | Should -Be 'setup,door1,rung-judge@100'
+        $back.Last.PhasesSec.setup | Should -Be 0.8
+        $back.Last.PhasesSec.'rung-judge@100' | Should -Be 94.1
+        # and a History entry, one level deeper, carries it too
+        $h = @($back.History)
+        $h.Count | Should -Be 1
+        ($h[0].PhasesSec.PSObject.Properties.Name -join ',') | Should -Be 'setup,door1,rung-judge@100'
+    }
+
+    It '#1816 AC2: the phase helpers are PURE - no cmdlet, no file, no sleep, no clock of their own: the instrument cannot own the tick it measures' {
+        foreach ($fnName in @('Add-CollectorPhaseMark', 'Get-CollectorPhaseMarks', 'Get-CollectorPhaseDurations', 'Get-CollectorPhaseSpan', 'Get-CollectorPhaseSeconds')) {
+            $fn = $script:CollectorAst.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $fnName }, $true)
+            $fn | Should -Not -Be $null
+            (Test-InsideFunction $fn) | Should -Be $false
+            $cmds = @($fn.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true))
+            # the helpers call each other (Get-CollectorPhaseMarks, -Durations) and nothing else
+            $foreign = @($cmds | Where-Object { $_.GetCommandName() -notin @('Get-CollectorPhaseMarks', 'Get-CollectorPhaseDurations') })
+            ($foreign.Count -eq 0) | Should -Be $true
+            # no member call either: no [System.IO.File], no [System.Threading.Thread]::Sleep, no Stopwatch
+            $static = @($fn.FindAll({ param($x) $x -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $x.Static }, $true) | ForEach-Object { $_.Expression.Extent.Text })
+            $foreignMembers = @($static | Where-Object { $_ -notin @('[string]', '[Math]') })
+            ($foreignMembers.Count -eq 0) | Should -Be $true
+        }
+    }
+
+    It '#1816 AC2: the marks are taken on the tick clock, at script level, each with a named phase - and the clock helper reads the one stopwatch' {
+        $calls = @(Get-CollectorCommands 'Add-CollectorPhaseMark')
+        $calls.Count | Should -Be 22
+        # every mark reads the clock, never a derived figure or a constant
+        foreach ($c in $calls) {
+            (Get-ArgumentAfter $c 'ElapsedSec') | Should -Be '(Get-CollectorElapsedSec)'
+            $ph = Get-ArgumentAfter $c 'Phase'
+            $ph | Should -Not -Be $null
+            # a literal name, or ('<prefix>@{0}' -f <a depth>): never a variable
+            ($ph -match "^'[a-z0-9@-]+'$" -or $ph -match "^\('[a-z-]+@\{0\}m?' -f \`$(depth|fitK|reachDepth|spanMin|reachFitDepth)\)$") | Should -Be $true
+            # the mark does not steal the tick's output: it is assigned to the
+            # ledger, and to nothing else (a bare call would print its mark
+            # on stdout, between two step lines). A PipelineAst IS a
+            # StatementAst, so the walk goes up to the assignment itself.
+            $stmt = $c.Parent
+            while ($null -ne $stmt -and $stmt -isnot [System.Management.Automation.Language.AssignmentStatementAst]) { $stmt = $stmt.Parent }
+            $stmt | Should -BeOfType [System.Management.Automation.Language.AssignmentStatementAst]
+            $stmt.Left.VariablePath.UserPath | Should -Be 'phaseMarks'
+            $inner = @($stmt.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true))
+            (@($inner | Where-Object { $_.GetCommandName() -eq 'Add-CollectorPhaseMark' })).Count | Should -Be 1
+            # its clock reading is the ONLY other command in that statement
+            (@($inner | Where-Object { $_.GetCommandName() -notin @('Add-CollectorPhaseMark', 'Get-CollectorElapsedSec') })).Count | Should -Be 0
+            (Test-InsideFunction $c) | Should -Be $false
+        }
+        # the fixed boundaries of the tick, in the order the tick takes them
+        $static = @($calls | ForEach-Object { Get-ArgumentAfter $_ 'Phase' } | Where-Object { $_ -match "^'" } | ForEach-Object { $_.Trim("'") })
+        ($static -join ',') | Should -Be 'setup,door1,tail-probe,ladder,whole-log,attribution,parse,health,inspect,probes,cross,post'
+        # the per-depth boundaries: the prefix names the call, the suffix the depth
+        $dynamic = @($calls | ForEach-Object { Get-ArgumentAfter $_ 'Phase' } | Where-Object { $_ -match ' -f ' })
+        $wantDynamic = @(
+            '(''rung-slice@{0}'' -f $depth)',
+            '(''rung-depth@{0}'' -f $depth)',
+            '(''rung-judge@{0}'' -f $depth)',
+            '(''fit-slice@{0}'' -f $fitK)',
+            '(''fit-depth@{0}'' -f $fitK)',
+            '(''fit-judge@{0}'' -f $fitK)',
+            '(''reach@{0}'' -f $reachDepth)',
+            '(''since-after@{0}'' -f $spanMin)',
+            '(''reach-fit@{0}'' -f $reachFitDepth)',
+            '(''since-before@{0}m'' -f $spanMin)'
+        )
+        ($dynamic -join '|') | Should -Be ($wantDynamic -join '|')
+        # the clock is the one the budget is spent on
+        $fn = $script:CollectorAst.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-CollectorElapsedSec' }, $true)
+        $fn.Body.Extent.Text.Trim() | Should -Be '{ return $TickClock.Elapsed.TotalSeconds }'
+    }
+
+    It '#1816 AC2: every mark sits at the edge of the call it times - a phase OPENS just before its bounded call, the adjudication CLOSES just after its probe - and the ledger is totalled once, before the record' {
+        function Get-FeMarkStatement($MarkCall) {
+            $s = $MarkCall.Parent
+            while ($null -ne $s -and $s -isnot [System.Management.Automation.Language.AssignmentStatementAst]) { $s = $s.Parent }
+            return $s
+        }
+        function Get-FeNeighbor($MarkCall, [int]$Step) {
+            # the statement $Step places away from the mark's, in the same block
+            $s = Get-FeMarkStatement $MarkCall
+            $list = @($s.Parent.Statements)
+            for ($k = 0; $k -lt $list.Count; $k++) {
+                if ([object]::ReferenceEquals($list[$k], $s)) {
+                    if ($k + $Step -lt 0 -or $k + $Step -ge $list.Count) { return $null }
+                    return $list[$k + $Step]
+                }
+            }
+            return $null
+        }
+        function Test-FeStatementCalls($Statement, [string]$Command) {
+            if ($null -eq $Statement) { return $false }
+            return (@($Statement.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq $Command }, $true)).Count -gt 0)
+        }
+        $calls = @(Get-CollectorCommands 'Add-CollectorPhaseMark')
+        foreach ($row in @(
+                @('door1', 1, 'Get-CollectorCallBound'),
+                @('rung-slice@', 1, 'Invoke-DockerEventsBounded'),
+                @('rung-depth@', 1, 'Get-DockerTailOldestLine'),
+                @('rung-judge@', -1, 'Get-DockerTailOldestLine'),
+                @('fit-slice@', 1, 'Invoke-DockerEventsBounded'),
+                @('fit-depth@', 1, 'Get-DockerTailOldestLine'),
+                @('fit-judge@', -1, 'Get-DockerTailOldestLine'),
+                @('whole-log', 1, 'Get-CollectorCallBound'),
+                @('parse', 1, 'ConvertFrom-DockerLogLine'),
+                @('health', 1, 'Get-InstanceId'),
+                @('inspect', 1, 'Invoke-DockerEventsBounded'),
+                @('reach@', 1, 'Get-CollectorCallBound'),
+                @('since-after@', 1, 'Get-CollectorCallBound'),
+                @('reach-fit@', 1, 'Get-CollectorCallBound'),
+                @('since-before@', 1, 'Get-CollectorCallBound'),
+                @('cross', 1, 'Get-CollectorCallBound'))) {
+            $hit = @($calls | Where-Object { $ph = Get-ArgumentAfter $_ 'Phase'; $ph.StartsWith("'" + $row[0]) -or $ph.StartsWith("('" + $row[0]) })
+            $hit.Count | Should -Be 1 -Because ("one mark names the phase '{0}'" -f $row[0])
+            $where = 'right after'
+            if ($row[1] -gt 0) { $where = 'right before' }
+            (Test-FeStatementCalls (Get-FeNeighbor $hit[0] $row[1]) $row[2]) | Should -Be $true -Because ("the mark '{0}' must sit {1} the statement that calls {2}" -f $row[0], $where, $row[2])
+        }
+        # setup opens after the clock and BEFORE the module import (the import
+        # is part of the tick); door1 is the first bounded call of the read
+        $all = [System.IO.File]::ReadAllText($script:CollectorPath)
+        $setupAt = $all.IndexOf("`$phaseMarks = @(Add-CollectorPhaseMark -Marks `$phaseMarks -Phase 'setup'")
+        $importAt = $all.IndexOf('Import-Module (Join-Path $PSScriptRoot')
+        $clockAt = $all.IndexOf('$TickClock = [System.Diagnostics.Stopwatch]::StartNew()')
+        $door1At = $all.IndexOf("`$phaseMarks = @(Add-CollectorPhaseMark -Marks `$phaseMarks -Phase 'door1'")
+        foreach ($o in @($clockAt, $setupAt, $importAt, $door1At)) { $o | Should -BeGreaterThan -1 }
+        ($clockAt -lt $setupAt) | Should -Be $true
+        ($setupAt -lt $importAt) | Should -Be $true
+        ($importAt -lt $door1At) | Should -Be $true
+        # the ladder mark is the FIRST statement of the block that consults
+        # it, so the ladder's own work is inside its span
+        $ladder = @($calls | Where-Object { (Get-ArgumentAfter $_ 'Phase') -eq "'ladder'" })
+        $ladder.Count | Should -Be 1
+        $ls = Get-FeMarkStatement $ladder[0]
+        ([object]::ReferenceEquals(@($ls.Parent.Statements)[0], $ls)) | Should -Be $true
+        $ls.Parent.Parent | Should -BeOfType [System.Management.Automation.Language.IfStatementAst]
+        ([object]::ReferenceEquals($ls.Parent.Parent.Clauses[0].Item2, $ls.Parent)) | Should -Be $true
+        ($ls.Parent.Parent.Clauses[0].Item1.Extent.Text -match 'DepthProbeNeeded') | Should -Be $true
+        # ONE reading of the clock totalled ONCE, each after the last mark and
+        # before the record; the record itself before the state is built
+        $nowAssigns = @($script:CollectorAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $x.Left.VariablePath.UserPath -eq 'tickPhaseNow' }, $true))
+        $nowAssigns.Count | Should -Be 1
+        $durCalls = @(Get-CollectorCommands 'Get-CollectorPhaseDurations' | Where-Object { -not (Test-InsideFunction $_) })
+        $durCalls.Count | Should -Be 1
+        # the mark helper is never called from inside a function
+        $fnCalls = @(Get-CollectorCommands 'Add-CollectorPhaseMark' | Where-Object { Test-InsideFunction $_ })
+        $fnCalls.Count | Should -Be 0
+        $recAssigns = @($script:CollectorAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $x.Left.VariablePath.UserPath -eq 'record' }, $true))
+        $recAssigns.Count | Should -Be 1
+        $tickCalls = @(Get-CollectorCommands 'Add-DockerEventsTickRecord')
+        $tickCalls.Count | Should -Be 1
+        $lastMark = 0
+        foreach ($c in $calls) { if ($c.Extent.EndOffset -gt $lastMark) { $lastMark = $c.Extent.EndOffset } }
+        ($nowAssigns[0].Extent.StartOffset) | Should -BeGreaterThan $lastMark
+        ($durCalls[0].Extent.StartOffset) | Should -BeGreaterThan $nowAssigns[0].Extent.EndOffset
+        ($recAssigns[0].Extent.StartOffset) | Should -BeGreaterThan $durCalls[0].Extent.EndOffset
+        ($tickCalls[0].Extent.StartOffset) | Should -BeGreaterThan $recAssigns[0].Extent.EndOffset
+        # the post phase ends at that reading: its mark is the last of all
+        $post = @($calls | Where-Object { (Get-ArgumentAfter $_ 'Phase') -eq "'post'" })
+        $post.Count | Should -Be 1
+        $post[0].Extent.EndOffset | Should -Be $lastMark
+        $after = Get-FeNeighbor $post[0] 1
+        $after | Should -BeOfType [System.Management.Automation.Language.AssignmentStatementAst]
+        $after.Left.VariablePath.UserPath | Should -Be 'budgetExhaustedAfterRead'
+    }
+
+    It '#1816 AC2: the record carries the phase figures from ONE ledger and ONE clock reading - and nothing in the collector DECIDES on them' {
+        $recAssigns = @($script:CollectorAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $x.Left.VariablePath.UserPath -eq 'record' }, $true))
+        $recAssigns.Count | Should -Be 1
+        $right = $recAssigns[0].Right
+        if ($right -is [System.Management.Automation.Language.PipelineAst]) { $right = @($right.PipelineElements)[0] }
+        if ($right -is [System.Management.Automation.Language.CommandExpressionAst]) { $right = $right.Expression }
+        $right | Should -BeOfType [System.Management.Automation.Language.ConvertExpressionAst]
+        $ht = $right.Child
+        $ht | Should -BeOfType [System.Management.Automation.Language.HashtableAst]
+        $kv = @{}
+        foreach ($pair in $ht.KeyValuePairs) {
+            $v = $pair.Item2
+            if ($v -is [System.Management.Automation.Language.PipelineAst]) { $v = @($v.PipelineElements)[0] }
+            if ($v -is [System.Management.Automation.Language.CommandExpressionAst]) { $v = $v.Expression }
+            $kv[$pair.Item1.Extent.Text] = $v.Extent.Text.Trim()
+        }
+        $kv['SetupSec'] | Should -Be "Get-CollectorPhaseSeconds -Marks `$phaseMarks -Phase 'setup' -TotalSec `$tickPhaseNow"
+        $kv['Door1Sec'] | Should -Be "Get-CollectorPhaseSeconds -Marks `$phaseMarks -Phase 'door1' -TotalSec `$tickPhaseNow"
+        $kv['TailProbeSec'] | Should -Be "Get-CollectorPhaseSeconds -Marks `$phaseMarks -Phase 'tail-probe' -TotalSec `$tickPhaseNow"
+        $kv['LadderSec'] | Should -Be "Get-CollectorPhaseSpan -Marks `$phaseMarks -FromPhase 'ladder' -ToPhase 'attribution'"
+        $kv['AfterLadderSec'] | Should -Be "Get-CollectorPhaseSpan -Marks `$phaseMarks -FromPhase 'attribution' -TotalSec `$tickPhaseNow"
+        $kv['PhasesSec'] | Should -Be '$phaseDurations'
+        # the total is the same clock, read after every figure above: no
+        # phase can exceed its tick
+        $kv['ElapsedSec'] | Should -Be '[Math]::Round((Get-CollectorElapsedSec), 1)'
+        # each clock reading and each ledger is referenced exactly where the
+        # pin above put it: nowhere else
+        $refs = @($script:CollectorAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.VariableExpressionAst] -and $x.VariablePath.UserPath -eq 'tickPhaseNow' }, $true))
+        $refs.Count | Should -Be 6      # 1 assignment + 1 durations call + 4 fields (LadderSec is a span of two marks)
+        $refs = @($script:CollectorAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.VariableExpressionAst] -and $x.VariablePath.UserPath -eq 'phaseDurations' }, $true))
+        $refs.Count | Should -Be 2      # 1 assignment + the PhasesSec field
+        # no decision reads a figure: the six names are keys of the record
+        # and are read NOWHERE in the collector (no `$record.LadderSec`, no
+        # `$phaseDurations['...']` under an if)
+        # Read through the AST, not through the text: a record COMMENT that
+        # names a field ('LogsReadSec times the call alone') must not read as
+        # a member access, and a state-file reader in another script is not a
+        # decision of the tick.
+        $reads = @($script:CollectorAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.MemberExpressionAst] -and $x.Member -is [System.Management.Automation.Language.StringConstantExpressionAst] -and @('SetupSec', 'Door1Sec', 'TailProbeSec', 'LadderSec', 'AfterLadderSec', 'PhasesSec') -contains $x.Member.Value }, $true))
+        $reads.Count | Should -Be 0 -Because 'a phase figure is to be READ in a state file, never an input of the tick'
+        # the ledger is never indexed under a decision either: no if / loop
+        # condition mentions it
+        $conds = @($script:CollectorAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.IfStatementAst] -or $x -is [System.Management.Automation.Language.LoopStatementAst] }, $true))
+        foreach ($c in $conds) {
+            $t = $c.Extent.Text
+            # only the condition(s), not the body of an if
+            $condText = ''
+            if ($c -is [System.Management.Automation.Language.IfStatementAst]) {
+                foreach ($cl in $c.Clauses) { $condText += ' ' + $cl.Item1.Extent.Text }
+            } elseif ($c -is [System.Management.Automation.Language.LoopStatementAst] -and $null -ne $c.Condition) { $condText = $c.Condition.Extent.Text }
+            ($condText -match 'phaseMarks|tickPhaseNow|phaseDurations') | Should -Be $false
+        }
     }
 
     It 'a step line is greppable and culture-proof: t=<s.s>s with an invariant dot, detail only when given' {
@@ -2193,7 +2531,76 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
             $st.Last.WatermarkReason | Should -Be 'window-start'
             $st.Last.SkippedFromUtc | Should -Be ''
             $st.Last.SkippedToUtc | Should -Be ''
+            # #1816 AC2: the tick record says WHERE its seconds went. On this
+            # healthy tick every door was read and the ladder ran, so the five
+            # coarse figures are all measured (>= 0, never -1) and the ordered
+            # table survives the state file's JSON round-trip.
+            $st.Last.SetupSec | Should -BeGreaterOrEqual 0
+            $st.Last.Door1Sec | Should -BeGreaterOrEqual 0
+            $st.Last.TailProbeSec | Should -BeGreaterOrEqual 0
+            $st.Last.LadderSec | Should -BeGreaterOrEqual 0
+            $st.Last.AfterLadderSec | Should -BeGreaterOrEqual 0
+            $st.Last.PhasesSec | Should -Not -BeNullOrEmpty
+            $st.Last.PhasesSec.setup | Should -Not -BeNullOrEmpty
+            $st.Last.PhasesSec.door1 | Should -Not -BeNullOrEmpty
+            $st.Last.PhasesSec.PSObject.Properties.Name | Should -Contain 'ladder'
+            $st.Last.PhasesSec.PSObject.Properties.Name | Should -Contain 'post'
+            # the five coarse fields partition the tick: their sum is the
+            # recorded ElapsedSec, to within the 0.1 s rounding of each field.
+            $partSum = [double]$st.Last.SetupSec + [double]$st.Last.Door1Sec + [double]$st.Last.TailProbeSec + [double]$st.Last.LadderSec + [double]$st.Last.AfterLadderSec
+            [Math]::Abs($partSum - [double]$st.Last.ElapsedSec) | Should -BeLessOrEqual 0.5
             (Read-FeShared (Join-Path $script:FeHome 'failover-events.log')) | Should -Match '\[Failover\] ARMED bucket test'
+        }
+
+        It '#1816 AC2 e2e: a phase that never opened reads -1 (NOT MEASURED), never 0 - and the seconds of a not-measured tick are still accounted for' {
+            # A REFUSED tail probe does not ask for the ladder: the tail path
+            # is never entered, so LadderSec has no measurement to report. A
+            # 0 there would say "the tail path took no time" of a path that
+            # never ran - the same lie as a killed read counted as a window.
+            $fx = Initialize-FeFixture -Mode 'tailfail'
+            $run = Start-FeCollector -Tag '1816-ac2-not-consulted'
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $false
+            $st.Last.Coherence | Should -Be 'untested'
+            $st.Last.LadderSec | Should -Be -1
+            # the phases that DID open are measured
+            $st.Last.SetupSec | Should -BeGreaterOrEqual 0
+            $st.Last.Door1Sec | Should -BeGreaterOrEqual 0
+            $st.Last.TailProbeSec | Should -BeGreaterOrEqual 0
+            $st.Last.AfterLadderSec | Should -BeGreaterOrEqual 0
+            # and no boundary of the tail path is in the ordered table
+            $names = @($st.Last.PhasesSec.PSObject.Properties.Name)
+            ($names -contains 'ladder') | Should -Be $false
+            (@($names | Where-Object { $_ -match '^(rung-|fit-|whole-log)' })).Count | Should -Be 0
+            # the table never holds a negative: an absent phase is absent
+            foreach ($p in $st.Last.PhasesSec.PSObject.Properties) { ([double]$p.Value) | Should -BeGreaterOrEqual 0 -Because ("phase '{0}'" -f $p.Name) }
+            # what WAS measured adds up to the tick: a not-measured tick
+            # loses no second either
+            $partSum = [double]$st.Last.SetupSec + [double]$st.Last.Door1Sec + [double]$st.Last.TailProbeSec + [double]$st.Last.AfterLadderSec
+            [Math]::Abs($partSum - [double]$st.Last.ElapsedSec) | Should -BeLessOrEqual 0.5
+        }
+
+        It '#1816 AC2 e2e: an EMPTY ladder enters the tail path and reads no rung - the path is measured (it ran), the rungs are absent, and TailDepth still says -1' {
+            # The ladder block is entered on a coherent probe even when
+            # -TailDepths is empty: that is a measurement of the path (it
+            # cost what it cost, here under the rounding), not an absence.
+            # The absence is in the table: no rung boundary was ever taken.
+            $fx = Initialize-FeFixture -Mode 'ok'
+            $run = Start-FeCollectorCommand -Tag '1816-ac2-empty-ladder' -EmptyTailDepths
+            $run.Process.WaitForExit(90000) | Should -Be $true
+            $out = Read-FeShared $run.Out
+            $out | Should -Not -Match 'step docker-logs-tail-slice'
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $false
+            $st.Last.Coherence | Should -Be 'untested'
+            $st.Last.TailDepth | Should -Be -1
+            $st.Last.LadderSec | Should -BeGreaterOrEqual 0
+            $names = @($st.Last.PhasesSec.PSObject.Properties.Name)
+            ($names -contains 'ladder') | Should -Be $true
+            (@($names | Where-Object { $_ -match '^(rung-|fit-|whole-log)' })).Count | Should -Be 0
+            $partSum = [double]$st.Last.SetupSec + [double]$st.Last.Door1Sec + [double]$st.Last.TailProbeSec + [double]$st.Last.LadderSec + [double]$st.Last.AfterLadderSec
+            [Math]::Abs($partSum - [double]$st.Last.ElapsedSec) | Should -BeLessOrEqual 0.5
         }
 
         It 'AC1: a WEDGED docker logs ends inside the budget, NOT MEASURED, watermark held, nothing written (a kill at the bound is not a window)' {

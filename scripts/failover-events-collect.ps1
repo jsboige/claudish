@@ -287,8 +287,99 @@ $Invariant = [System.Globalization.CultureInfo]::InvariantCulture
 # These lines are emitted at SCRIPT level only: inside a function whose result
 # is assigned they would be captured into the variable instead of stdout.
 $TickClock = [System.Diagnostics.Stopwatch]::StartNew()
+# #1816 AC2: the marks are taken at the phases' own edges. Setup starts at the
+# stopwatch (module import, state read, window arithmetic included), not after
+# it. The ordered ledger is the source of every phase duration in the record.
+$phaseMarks = @()
 
 function Get-CollectorElapsedSec { return $TickClock.Elapsed.TotalSeconds }
+
+function Add-CollectorPhaseMark {
+    # PURE (#1816 AC2): one more boundary. A mark is [the phase that OPENS
+    # here, the tick's own seconds]; the marks are the tick's memory of where
+    # its time went, and nothing else reads them.
+    param([object]$Marks, [string]$Phase, [double]$ElapsedSec)
+    return @($Marks) + @([PSCustomObject]@{ Phase = $Phase; AtSec = $ElapsedSec })
+}
+
+function Get-CollectorPhaseMarks {
+    # PURE (#1816 AC2): the usable marks, in the order taken: a name and a
+    # non-negative instant each. A malformed mark is dropped, never fatal --
+    # this instrument must not own the tick it measures. An instant EARLIER
+    # than the mark taken before it contradicts the clock: what is known is
+    # the order the marks were taken, so that instant is dropped and the
+    # phase reads as never opened -- no negative duration is ever invented.
+    param([object]$Marks)
+    $clean = @()
+    $prev = -1.0
+    foreach ($m in @($Marks)) {
+        if ($null -eq $m) { continue }
+        $name = ''
+        $at = -1.0
+        try { $name = [string]$m.Phase } catch { $name = '' }
+        try { $at = [double]$m.AtSec } catch { $at = -1.0 }
+        if ([string]::IsNullOrWhiteSpace($name) -or $at -lt 0 -or $at -lt $prev) { continue }
+        $clean += ,@{ Phase = $name; At = $at }
+        $prev = $at
+    }
+    return $clean
+}
+
+function Get-CollectorPhaseDurations {
+    # PURE (#1816 AC2): the seconds of each phase, rounded to 0.1 s, in an
+    # ORDERED table: a phase lasts from its own mark to the next one, and the
+    # phase opened last lasts to -TotalSec -- the seconds between the last
+    # boundary and the record are carried by that phase, never dropped into
+    # an 'other' bucket and never invented. A phase that never opened is
+    # ABSENT, not zero. A later mark of the same name adds to the phase.
+    param([object]$Marks, [double]$TotalSec)
+    $marks = @(Get-CollectorPhaseMarks -Marks $Marks)
+    $out = [ordered]@{}
+    for ($i = 0; $i -lt $marks.Count; $i++) {
+        $at = [double]$marks[$i]['At']
+        $end = [double]$TotalSec
+        if ($i + 1 -lt $marks.Count) { $end = [double]$marks[$i + 1]['At'] }
+        # An end BEFORE the opening mark contradicts the order of the marks
+        # (a total handed in too early): not a measurement, never a 0.
+        if ($end -lt $at) { continue }
+        $sec = [Math]::Round($end - $at, 1)
+        $name = [string]$marks[$i]['Phase']
+        if ($out.Contains($name)) { $sec = [Math]::Round(([double]$out[$name] + $sec), 1) }
+        $out[$name] = $sec
+    }
+    return $out
+}
+
+function Get-CollectorPhaseSpan {
+    # PURE (#1816 AC2): the seconds from the mark that opens -FromPhase to the
+    # mark that opens -ToPhase (to -TotalSec when -ToPhase is empty). -1 when
+    # either boundary was never taken: that span was NOT MEASURED, and no
+    # number stands in for it.
+    param([object]$Marks, [string]$FromPhase, [string]$ToPhase = '', [double]$TotalSec = -1.0)
+    $marks = @(Get-CollectorPhaseMarks -Marks $Marks)
+    $fromAt = -1.0
+    $toAt = -1.0
+    for ($i = 0; $i -lt $marks.Count; $i++) {
+        if ($fromAt -lt 0 -and [string]$marks[$i]['Phase'] -eq $FromPhase) { $fromAt = [double]$marks[$i]['At'] }
+        if ($ToPhase -ne '' -and $toAt -lt 0 -and $fromAt -ge 0 -and [string]$marks[$i]['Phase'] -eq $ToPhase) { $toAt = [double]$marks[$i]['At'] }
+    }
+    if ($ToPhase -eq '') { $toAt = $TotalSec }
+    if ($fromAt -lt 0 -or $toAt -lt 0 -or $toAt -lt $fromAt) { return -1.0 }
+    return [Math]::Round($toAt - $fromAt, 1)
+}
+
+function Get-CollectorPhaseSeconds {
+    # PURE (#1816 AC2): the seconds of ONE phase, counted as
+    # Get-CollectorPhaseDurations counts it (its own mark to the next one, to
+    # -TotalSec for the phase opened last). -1 when the phase never opened.
+    param([object]$Marks, [string]$Phase, [double]$TotalSec)
+    $all = Get-CollectorPhaseDurations -Marks $Marks -TotalSec $TotalSec
+    if ($all.Contains($Phase)) { return [double]$all[$Phase] }
+    return -1.0
+}
+# The setup phase opens with the clock itself: the module import, the state
+# read and the window arithmetic are part of the tick, not before it.
+$phaseMarks = @(Add-CollectorPhaseMark -Marks $phaseMarks -Phase 'setup' -ElapsedSec (Get-CollectorElapsedSec))
 
 function Format-CollectorStepLine {
     # PURE: one step line. $Detail is free text, appended when non-empty.
@@ -568,6 +659,7 @@ $logsKilled = $false
 # not - the measured night's own regime.
 $logsReadSec = 0.0
 $roomToDouble = $false
+$phaseMarks = @(Add-CollectorPhaseMark -Marks $phaseMarks -Phase 'door1' -ElapsedSec (Get-CollectorElapsedSec))
 $logsBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
 if ($logsBound.Run) {
     Write-Output (Format-CollectorStepLine -Step 'docker-logs-since' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s slice={1}m since={2}({3}) until={4}' -f $logsBound.TimeoutSec, $currentSlice, $sinceUtc, $sinceSource, $untilUtc))
@@ -593,6 +685,7 @@ if ($logsBound.Run) {
     Write-Output (Format-CollectorStepLine -Step 'docker-logs-since' -ElapsedSec (Get-CollectorElapsedSec) -Detail 'skipped: budget exhausted')
     $res = @{ Ok = $false; Reason = 'budget exhausted before docker logs'; Exited = $false; Code = -1; Lines = @(); ErrorText = '' }
 }
+$phaseMarks = @(Add-CollectorPhaseMark -Marks $phaseMarks -Phase 'tail-probe' -ElapsedSec (Get-CollectorElapsedSec))
 
 # Container stderr lands in ErrorText (the hub's [Failover] markers are
 # logStderr-class): merge it into the line pool ONLY on a successful
@@ -760,6 +853,10 @@ $staleEvidence = $null  # #1785: the stale rung that did NOT span - @{ Depth; Re
 # the window read).
 if ($res.Ok -and $coherence.Verdict -eq 'coherent-silent' -and $windowEmpty) { $closure = 'closed-by-newest-line' }
 if ($res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence['DepthProbeNeeded'])) {
+    # #1816 AC2: the ladder opens only when it is consulted. Per rung, three
+    # phases: the slice read, the depth probe, and the pure adjudication that
+    # follows it (closed by the next mark, whichever rung or path takes it).
+    $phaseMarks = @(Add-CollectorPhaseMark -Marks $phaseMarks -Phase 'ladder' -ElapsedSec (Get-CollectorElapsedSec))
     foreach ($depth in @($TailDepths)) {
         $tailDepth = $depth
         # 1. the slice read, at this rung's depth.
@@ -772,6 +869,7 @@ if ($res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence['DepthProbeNe
             break
         }
         Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-slice' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s depth={1}' -f $sliceBound.TimeoutSec, $depth))
+        $phaseMarks = @(Add-CollectorPhaseMark -Marks $phaseMarks -Phase ('rung-slice@{0}' -f $depth) -ElapsedSec (Get-CollectorElapsedSec))
         $sliceProbe = Invoke-DockerEventsBounded -DockerArgs @('logs', $Container, '--tail', "$depth", '--since', $sinceUtc, '--until', $untilUtc, '--timestamps') -TimeoutSec $sliceBound.TimeoutSec
         # 2. the depth probe of the SAME rung - after the slice read (see
         # the ORDER note above).
@@ -784,7 +882,9 @@ if ($res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence['DepthProbeNe
             break
         }
         Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-depth' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s depth={1}' -f $depthBound.TimeoutSec, $depth))
+        $phaseMarks = @(Add-CollectorPhaseMark -Marks $phaseMarks -Phase ('rung-depth@{0}' -f $depth) -ElapsedSec (Get-CollectorElapsedSec))
         $tailOldest = Get-DockerTailOldestLine -Container $Container -Depth $depth -TimeoutSec $depthBound.TimeoutSec
+        $phaseMarks = @(Add-CollectorPhaseMark -Marks $phaseMarks -Phase ('rung-judge@{0}' -f $depth) -ElapsedSec (Get-CollectorElapsedSec))
         $rungProbed = $true
         # #1763: a SILENT rung (docker exited 0 without a line) is the upper
         # edge of the tail path's answering band. The first one bounds the
@@ -1036,6 +1136,7 @@ if ($res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence['DepthProbeNe
                 # the same depth (below) belongs to it.
                 if ($fitConfirmOf -ne $fitK) { $fitProbes = [int]$fitProbes + 1 }
                 Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-fit' -ElapsedSec (Get-CollectorElapsedSec) -Detail (('timeout={0}s depth={1} probe={2}/{3} band={4}..{5}{6}' -f $fitSliceBound.TimeoutSec, $fitK, $fitProbes, $TailFitMaxProbes, $fitLo, $fitHi, $(if ($fitConfirmOf -eq $fitK) { ' confirm' } else { '' }))))
+                $phaseMarks = @(Add-CollectorPhaseMark -Marks $phaseMarks -Phase ('fit-slice@{0}' -f $fitK) -ElapsedSec (Get-CollectorElapsedSec))
                 $fitSlice = Invoke-DockerEventsBounded -DockerArgs @('logs', $Container, '--tail', "$fitK", '--since', $sinceUtc, '--until', $untilUtc, '--timestamps') -TimeoutSec $fitSliceBound.TimeoutSec
             }
             # A slice read that did not complete is no measurement, and the
@@ -1057,7 +1158,9 @@ if ($res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence['DepthProbeNe
                     $fitReason = ('budget exhausted before the tail band search depth probe at depth {0} - not measured' -f $fitK)
                 } else {
                     Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-fit-depth' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s depth={1}' -f $fitDepthBound.TimeoutSec, $fitK))
+                    $phaseMarks = @(Add-CollectorPhaseMark -Marks $phaseMarks -Phase ('fit-depth@{0}' -f $fitK) -ElapsedSec (Get-CollectorElapsedSec))
                     $fitOldestAnswer = Get-DockerTailOldestLine -Container $Container -Depth $fitK -TimeoutSec $fitDepthBound.TimeoutSec
+                    $phaseMarks = @(Add-CollectorPhaseMark -Marks $phaseMarks -Phase ('fit-judge@{0}' -f $fitK) -ElapsedSec (Get-CollectorElapsedSec))
                 }
             }
             if ($fitStop -ne '') { break }
@@ -1162,6 +1265,7 @@ if ($res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence['DepthProbeNe
         # line IS the retained log's first line holds the whole log: the
         # deepest answering rung is then re-adjudicated as spanning.
         $tailDepth = 0
+        $phaseMarks = @(Add-CollectorPhaseMark -Marks $phaseMarks -Phase 'whole-log' -ElapsedSec (Get-CollectorElapsedSec))
         $wholeBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
         if ($wholeBound.Run) {
             Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-depth' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s depth=0 (whole retained log)' -f $wholeBound.TimeoutSec))
@@ -1221,6 +1325,7 @@ if ($res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence['DepthProbeNe
         $tailDepth = [int]$staleEvidence.Depth
     }
 }
+$phaseMarks = @(Add-CollectorPhaseMark -Marks $phaseMarks -Phase 'attribution' -ElapsedSec (Get-CollectorElapsedSec))
 # $retainedStartUtc: set here, BEFORE its first reader (#1701 review, fix
 # item 6 - it used to be read at the T1 naming, lines before it was defined,
 # and `$null -ne ''` labelled every silent closure `retained-log-start`).
@@ -1237,6 +1342,7 @@ try { if ($coherence.ContainsKey('RetainedStartUtc')) { $retainedStartUtc = [str
 # thousands of lines, and array-append in a loop is quadratic — the 400-min
 # first-run window wedged past 120 s on exactly that (measured 05/10).
 Write-Output (Format-CollectorStepLine -Step 'parse' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('lines={0} coherence={1}' -f $pool.Count, $coherence.Verdict))
+$phaseMarks = @(Add-CollectorPhaseMark -Marks $phaseMarks -Phase 'parse' -ElapsedSec (Get-CollectorElapsedSec))
 $parsed = @($pool | ForEach-Object { ConvertFrom-DockerLogLine -Line $_ } | Where-Object { $null -ne $_ })
 $sel = Select-FailoverLines -Events $parsed
 $failover = @($sel.Kept)
@@ -1256,6 +1362,7 @@ if (-not [string]::IsNullOrWhiteSpace($HealthUrl)) {
     $healthBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec 5
     if ($healthBound.Run) {
         Write-Output (Format-CollectorStepLine -Step 'health' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s' -f $healthBound.TimeoutSec))
+        $phaseMarks = @(Add-CollectorPhaseMark -Marks $phaseMarks -Phase 'health' -ElapsedSec (Get-CollectorElapsedSec))
         $instanceId = Get-InstanceId -TimeoutSec $healthBound.TimeoutSec
     } else {
         $budgetExhausted = $true
@@ -1317,6 +1424,7 @@ if ($bootWanted) {
     }
 }
 if ($bootWanted -and $inspectBound.Run) {
+    $phaseMarks = @(Add-CollectorPhaseMark -Marks $phaseMarks -Phase 'inspect' -ElapsedSec (Get-CollectorElapsedSec))
     $ins = Invoke-DockerEventsBounded -DockerArgs @('inspect', '--format', '{{.State.StartedAt}}', $Container) -TimeoutSec $inspectBound.TimeoutSec
     if ($ins.Ok) {
         $first = @($ins.Lines | Where-Object { $_ })[0]
@@ -1370,6 +1478,9 @@ if ($bootKnownStart -ne '' -and $null -ne $kBoot -and $null -ne $kUntilWin -and 
 $proofB = ($res.Ok -and -not $ladderSettled -and -not $probeRefused -and $tailDepth -ge 0 -and $coherence.Verdict -eq 'untested')
 # Every reading of the tick the boot test may search (arrays of lines).
 $bootReadings = @($door2Lines)
+# #1816 AC2: the reconciliation probes (reach walk, bracket reads, the last
+# word) open here, whether or not any of them is issued this tick.
+$phaseMarks = @(Add-CollectorPhaseMark -Marks $phaseMarks -Phase 'probes' -ElapsedSec (Get-CollectorElapsedSec))
 if ($res.Ok -and $proofB) {
     # 1. DOOR 2'S REACH (T2): the probes deeper than the deepest answering
     # ladder rung. The reach only ever moves BACKWARD. A probe that answers
@@ -1380,6 +1491,7 @@ if ($res.Ok -and $proofB) {
     $reach = Get-DockerTailReachStart -Rungs $reachRungs
     foreach ($reachDepth in @($ReachDepths)) {
         if ([int]$reach.Depth -gt 0 -and [int]$reachDepth -le [int]$reach.Depth) { continue }
+        $phaseMarks = @(Add-CollectorPhaseMark -Marks $phaseMarks -Phase ('reach@{0}' -f $reachDepth) -ElapsedSec (Get-CollectorElapsedSec))
         $reachBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
         if (-not $reachBound.Run) {
             $budgetExhausted = $true
@@ -1444,6 +1556,7 @@ if ($res.Ok -and $proofB) {
         foreach ($spanMin in @(60, 1440, 43200, 5256000)) {
             $probeSince = $sinceDt.AddMinutes(-1 * $spanMin).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $Invariant)
             $probeUntil = $untilDt.AddMinutes($spanMin).ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $Invariant)
+            $phaseMarks = @(Add-CollectorPhaseMark -Marks $phaseMarks -Phase ('since-after@{0}' -f $spanMin) -ElapsedSec (Get-CollectorElapsedSec))
             $afterBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
             if (-not $afterBound.Run) {
                 $budgetExhausted = $true
@@ -1507,6 +1620,7 @@ if ($res.Ok -and $proofB) {
             $reachFitDepth = [long]$reachFit.Next
             $reachFitPhase = [string]$reachFit.Phase
             $reachFitProbeNo = [int]$reachFit.Probes + 1
+            $phaseMarks = @(Add-CollectorPhaseMark -Marks $phaseMarks -Phase ('reach-fit@{0}' -f $reachFitDepth) -ElapsedSec (Get-CollectorElapsedSec))
             $reachFitBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
             if (-not $reachFitBound.Run) {
                 $budgetExhausted = $true
@@ -1572,6 +1686,7 @@ if ($res.Ok -and $proofB) {
                     # Do not probe below the retained log's own first line.
                     if ($null -ne $bk -and $retainedKey -ne '' -and [string]::CompareOrdinal($bk, $retainedKey) -le 0) { continue }
                 }
+                $phaseMarks = @(Add-CollectorPhaseMark -Marks $phaseMarks -Phase ('since-before@{0}m' -f $spanMin) -ElapsedSec (Get-CollectorElapsedSec))
                 $beforeBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
                 if (-not $beforeBound.Run) {
                     $budgetExhausted = $true
@@ -1606,6 +1721,7 @@ if ($res.Ok -and $proofB) {
                 if ($null -ne $kRetB -and [string]::CompareOrdinal($kRetB, $kSinceWin) -ge 0) { $leftUtc = $retainedStartUtc }
             }
             if ($leftUtc -ne '') {
+                $phaseMarks = @(Add-CollectorPhaseMark -Marks $phaseMarks -Phase 'cross' -ElapsedSec (Get-CollectorElapsedSec))
                 $crossBound = Get-CollectorCallBound -BudgetSec $BudgetSec -ElapsedSec (Get-CollectorElapsedSec) -CapSec $DockerTimeoutSec
                 if ($crossBound.Run) {
                     Write-Output (Format-CollectorStepLine -Step 'docker-logs-tail-cross' -ElapsedSec (Get-CollectorElapsedSec) -Detail ('timeout={0}s depth={1} since={2} until={3}' -f $crossBound.TimeoutSec, $door2Depth, $leftUtc, [string]$bracket.AfterUtc))
@@ -1688,6 +1804,10 @@ if ($bootAhead -or (-not $measured -and ($bootBoundaryUtc -ne '' -or $bootStartU
 # not a width and must not shrink anything. The module acts on it only for a
 # NOT MEASURED tick, and on the tick's own -BudgetExhausted only to block a
 # growth: a measured tick that used its whole budget holds instead of growing.
+# #1816 AC2: the last phase (the slice governor, the NDJSON sink, the
+# watermark decision and this record's own construction) opens here and is
+# closed by the tick's clock at the record.
+$phaseMarks = @(Add-CollectorPhaseMark -Marks $phaseMarks -Phase 'post' -ElapsedSec (Get-CollectorElapsedSec))
 $budgetExhaustedAfterRead = ($res.Ok -and $budgetExhausted)
 # #1816: the LENGTH of the tick against the budget its calls share. The flag
 # above is set only when a call was skipped; a tick can spend 96 of its 100 s
@@ -1760,6 +1880,11 @@ if (-not [string]::IsNullOrWhiteSpace($skipToUtc)) {
     $jumpNote = ' watermark=retained-log-start' + $skipNote
 }
 
+# #1816 AC2: ONE reading of the clock serves every phase figure of the
+# record, taken here. ElapsedSec below is read a few microseconds later on
+# the same clock, so no phase can exceed its tick's total.
+$tickPhaseNow = Get-CollectorElapsedSec
+$phaseDurations = Get-CollectorPhaseDurations -Marks $phaseMarks -TotalSec $tickPhaseNow
 $record = [PSCustomObject]@{
     AtUtc            = $tickStart.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', $Invariant)
     Ok               = $measured
@@ -1876,6 +2001,31 @@ $record = [PSCustomObject]@{
     ElapsedSec       = [Math]::Round((Get-CollectorElapsedSec), 1)
     BudgetSec        = $BudgetSec
     BudgetExhausted  = $budgetExhausted
+    # #1816 AC2: where the tick's seconds went. Diagnostic only: no decision
+    # reads them. Each figure is the seconds of one phase of THIS tick,
+    # rounded to 0.1 s; -1 = that phase never opened (NOT MEASURED, never a
+    # zero). SetupSec = module import, state read, window arithmetic;
+    # Door1Sec = the forward window read and its kill adjudication (LogsReadSec
+    # times the call alone); TailProbeSec = the tail-1 coherence probe and
+    # its scan; LadderSec = the tail path from the moment it is entered
+    # (per-rung slice and depth reads, pure adjudication, band search,
+    # whole-retained-log probe), -1 when it never was (a failed window read,
+    # or a probe that did not ask for it); AfterLadderSec = everything up to
+    # this record (attribution reads, split, /health, docker inspect,
+    # reconciliation probes, governor, sink, watermark). The five partition
+    # the tick where they are measured: their sum is ElapsedSec to within the
+    # rounding. PhasesSec is the ORDERED table behind them, one entry per
+    # boundary actually taken (rung-slice@100, rung-depth@100,
+    # rung-judge@100, fit-*, reach@K, since-after@60m, ...): the entry that
+    # names the costly call. The state write and the rotation come AFTER this
+    # record and are not in it: they stay on the step trace ('state-write'
+    # t=<s>s, the last line's t=).
+    SetupSec        = Get-CollectorPhaseSeconds -Marks $phaseMarks -Phase 'setup' -TotalSec $tickPhaseNow
+    Door1Sec        = Get-CollectorPhaseSeconds -Marks $phaseMarks -Phase 'door1' -TotalSec $tickPhaseNow
+    TailProbeSec    = Get-CollectorPhaseSeconds -Marks $phaseMarks -Phase 'tail-probe' -TotalSec $tickPhaseNow
+    LadderSec       = Get-CollectorPhaseSpan -Marks $phaseMarks -FromPhase 'ladder' -ToPhase 'attribution'
+    AfterLadderSec  = Get-CollectorPhaseSpan -Marks $phaseMarks -FromPhase 'attribution' -TotalSec $tickPhaseNow
+    PhasesSec       = $phaseDurations
 }
 
 $newState = Add-DockerEventsTickRecord -State $state -Record $record -HistoryCap $HistoryCap
