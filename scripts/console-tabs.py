@@ -292,20 +292,13 @@ FIELD_PATTERNS = [
     # USED, not remaining — its own column, never folded into `pct` (review #834's
     # objection applies in reverse: the two must not share a column). claude.ai prints
     # "73 % utilisés" for the weekly plan (measured 04/11, 88 rows unread until then).
-    # Since 22/12 the same page words the SAME used share as a sentence — "Nouvelle
-    # semaine. 6% de votre limite hebdomadaire utilisée." — with the bare `N %` lines
-    # beside it and no "utilisés" anywhere; the old pattern read nothing (the row's
-    # 06:00–10:00 readings came out with `used` absent). Second branch reads the
-    # sentence; the bare `N %` stays unread (the #834 rule), and the two neighbours
-    # that also say "limite hebdomadaire" — "Jusqu'à 50 % de votre limite
-    # hebdomadaire" (an offer) and "0 % de la limite du modèle Fable" (another model)
-    # — match neither branch.
-    ("used", re.compile(
-        r"(\d+(?:[.,]\d+)?)\s*%\s*(?:utilis[ée]e?s?|used)\b"
-        r"|(\d+(?:[.,]\d+)?)\s*%\s*de\s+votre\s+limite\s+hebdomadaire\s+utilis[ée]e\b", re.I)),
-    # The same sentence when nothing is used yet (reset morning, measured 22/12):
+    ("used", re.compile(r"(\d+(?:[.,]\d+)?)\s*%\s*(?:utilis[ée]e?s?|used)\b", re.I)),
+    # The same page when nothing is used yet (reset morning, measured 22/12 08:23:21Z):
     # "Aucune utilisation pour le moment. 100 % de votre limite hebdomadaire est
-    # disponible." — a REMAINING share, so it belongs to `pct`, never to `used`.
+    # disponible." — a REMAINING share, so `pct`, never `used`. The weekly used figure
+    # (the bare `0 %` under the reset line) is read by the anchored block below. The
+    # sentence "Nouvelle semaine. N% de votre limite hebdomadaire utilisée." needs no
+    # branch of its own: its figure is the block's bare `N %` line too.
     ("pct", re.compile(
         r"(\d+(?:[.,]\d+)?)\s*%\s*de\s+votre\s+limite\s+hebdomadaire\s+est\s+disponible\b", re.I)),
     # An absolute reset ("Réinitialisation le vendredi 02:00") next to the relative one.
@@ -319,6 +312,21 @@ FIELD_PATTERNS = [
 # figure over three lines ("Quota de 5 heures" / "8" / "%"), which no per-line pattern
 # can see; it is a USED share (the page's own wording: quota consumed).
 JOINED_PATTERNS = [
+    # claude.ai's weekly share (#1878): ONE anchor covers every wording of the page —
+    # "Nouvelle semaine. N% …", "Attention. À ce rythme…", "En bonne voie…", "Limite
+    # atteinte…", "Aucune utilisation…" — because the figure is ALWAYS the first BARE
+    # `N %` line after the block's own `Réinitialisation le …`, whatever the sentence
+    # says. The bare `N %` is read here and nowhere else (the #834 rule holds: it is the
+    # block that makes it the plan's USED share; measured 19/12 → 22/12 on the ledger,
+    # 244 rows, the series climbs to the wall, reads 0 on the reset morning and climbs
+    # again). A labelled neighbour ("0 % de la limite du modèle Fable", "Jusqu'à 50 % de
+    # votre limite hebdomadaire") is not a bare line and cannot match.
+    ("used", re.compile(
+        r"^Votre utilisation\s*\n"
+        r"(?:[^\n]*\n){0,6}?"
+        r"r[ée]initialisation\s+le\s[^\n]*\n"
+        r"(?:[^\n]*\n){0,2}?"
+        r"(\d+(?:[.,]\d+)?)\s*%\s*(?:\n|$)", re.I | re.M)),
     ("used", re.compile(r"Quota de 5 heures\s*\n\s*(\d+(?:[.,]\d+)?)\s*\n\s*%", re.I)),
     # QwenCloud Token Plan (#1163): the monthly figure is BARE ("42.5%") with no
     # restants|utilisés|used anywhere near it — only the "Monthly Usage" header (and
@@ -326,16 +334,12 @@ JOINED_PATTERNS = [
     # ordered series, not guessed: the value sits at 100% while the plan is walled
     # and climbs after the reset — a USED share, never a `pct` (remaining).
     ("used", re.compile(r"Monthly Usage\s*\n(?:Will reset at[^\n]*\n)?(\d+(?:[.,]\d+)?)\s*%", re.I)),
-    # claude.ai at the wall (measured 22/12, 05:52Z): the page says "Limite atteinte.
-    # Vous pourrez envoyer de nouveaux messages lors de la réinitialisation de votre
-    # limite hebdomadaire : vendredi 02:00 UTC+1." and prints the figure only as a
-    # BARE `100 %` line a few lines below — the sentence is the anchor. The trailing
-    # end-of-line requirement keeps a labelled neighbour ("0 % de la limite du modèle
-    # Fable") from being taken if the bare line is ever absent.
-    ("used", re.compile(
-        r"Limite atteinte\.[^\n]*limite hebdomadaire[^\n]*\n"
-        r"(?:[^\n]*\n){0,4}?\s*(\d+(?:[.,]\d+)?)\s*%\s*(?:\n|$)", re.I)),
 ]
+
+
+# Opening line of claude.ai's weekly usage block. While this block is on the page,
+# `used` is read through it ONLY — see extract().
+CLAUDE_USAGE_BLOCK_OPEN = re.compile(r"^Votre utilisation\s*$", re.I | re.M)
 
 
 def extract(lines) -> dict:
@@ -346,8 +350,16 @@ def extract(lines) -> dict:
         return next((g for g in m.groups() if g is not None), None)
 
     out: dict = {}
+    joined = "\n".join(lines)
+    # A page that OPENS the usage block reads its weekly share through that block
+    # ONLY (#1878 review). While the block is open no other pattern may fill `used`
+    # from another block's figure: the same page prints a promotional-credit line
+    # ("Crédit Projets" / "N % utilisés", outside the plan's limits), and the generic
+    # label pattern below took it for the week on 21/12 23:50Z → 22/12 00:35Z. The
+    # block's figure is read, or `used` stays absent.
+    reserved = {"used"} if CLAUDE_USAGE_BLOCK_OPEN.search(joined) else set()
     for key, pat in FIELD_PATTERNS:
-        if key in out:
+        if key in out or key in reserved:
             continue
         for line in lines:
             m = pat.search(line)
@@ -356,7 +368,6 @@ def extract(lines) -> dict:
                 if val is not None:
                     out[key] = val.strip()
                     break
-    joined = "\n".join(lines)
     for key, pat in JOINED_PATTERNS:
         if key in out:
             continue
