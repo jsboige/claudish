@@ -9,6 +9,7 @@ import { keyedRequestNumberFor, requestNumberFor } from "../fork/middleware/requ
 import { endUpstreamAttempt } from "../fork/usage-ledger.js";
 import { recordSessionBudgetOutput } from "../fork/session-budget.js";
 import { recordLaneBudgetOutput } from "../fork/lane-budget.js";
+import { noteAnthropicModelNotFound } from "../providers/native-pin-auto.js";
 import { stripUnsignedThinkingBlocks } from "./shared/thinking-signature.js";
 import { matchesProxyKey } from "./shared/proxy-keys.js";
 import { noteProxyKeyAuthentication } from "./shared/proxy-key-rotation.js";
@@ -368,6 +369,13 @@ export class NativeHandler implements ModelHandler {
           reqN: ledgerReqN,
         });
         log(`[Native] upstream ${anthropicResponse.status}: ${errText.slice(0, 200)}`);
+        // #1854 — an id adopted from OpenRouter's public list alone has no
+        // `provider:"anthropic"` corroboration. When Anthropic answers 404 for
+        // that exact id, roll the family back to its configured pin (the NEXT
+        // request uses it; this one still carries Anthropic's 404 — replaying
+        // it here would be a different change) and never re-adopt the id. A
+        // hosted-corroborated adoption, or any other status, leaves the pin alone.
+        noteAnthropicModelNotFound(anthropicResponse.status, String(target), (line) => log(line));
         // Preserve Anthropic's own error envelope when it is valid JSON (it
         // carries the type/code the agent may act on); fall back to a wrapped
         // envelope for a non-JSON body so the client still gets a clean shape.

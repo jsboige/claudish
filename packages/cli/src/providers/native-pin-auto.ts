@@ -158,6 +158,149 @@ export interface NativePinUpdate {
   family: NativeFamily;
   configured: string;
   newest: string;
+  /** Which source carried the winning id. Default: the hosted slim catalog. */
+  source?: "hosted" | "openrouter";
+}
+
+/**
+ * #1854 — ids whose adoption rests on OpenRouter's public list alone, per family.
+ *
+ * The hosted catalog corroborates an id with a `provider:"anthropic"` aggregator
+ * row; OpenRouter's public list carries no such row, so an id seen only there
+ * may be one Anthropic refuses. Ids adopted that way are remembered here so the
+ * native handler can roll the family back to its configured pin on the first
+ * Anthropic `404 not_found_error` naming the id (and never re-adopt it).
+ */
+const _openRouterAdopted: Partial<Record<NativeFamily, string>> = {};
+/** Ids Anthropic refused (404 on the adopted id): never re-adopted. */
+const _refusedIds = new Set<string>();
+
+/** @internal test seam */
+export function resetOpenRouterAdoptionForTests(): void {
+  for (const f of FAMILIES) delete _openRouterAdopted[f];
+  _refusedIds.clear();
+}
+
+export const OPENROUTER_PUBLIC_MODELS_URL = "https://openrouter.ai/api/v1/models";
+
+/**
+ * Read OpenRouter's PUBLIC model list (no key) and return the raw ids
+ * (`anthropic/claude-opus-5.6`, …). Bounded by `timeoutMs`, quiet on every
+ * failure: a null answer keeps the configured pin, exactly like an unreachable
+ * hosted catalog. This is the only new outbound call of #1854 — the watch
+ * invokes it only while `CLAUDISH_NATIVE_PIN_AUTO` is set.
+ */
+export async function fetchOpenRouterPublicClaudeIds(timeoutMs: number): Promise<string[] | null> {
+  try {
+    const response = await fetch(OPENROUTER_PUBLIC_MODELS_URL, {
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: { Accept: "application/json" },
+    });
+    if (!response.ok) return null;
+    const payload = (await response.json()) as { data?: unknown };
+    const data = payload?.data;
+    if (!Array.isArray(data)) return null;
+    return data.map((e) => String((e as { id?: unknown })?.id ?? "")).filter((s) => s.length > 0);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Newest numeric `claude-<family>-…` id in OpenRouter's raw id list. Same
+ * exclusions as the hosted selector: `-latest`, `:batch`, `:beta`, `-fast` and
+ * preview suffixes never parse an all-numeric version; a non-Anthropic vendor
+ * prefix is dropped by `normalizeAnthropicModelId`.
+ */
+export function findNewestOpenRouterFamilyMember(rawIds: string[] | null, family: NativeFamily): string | null {
+  if (!rawIds) return null;
+  let newest: string | null = null;
+  for (const raw of rawIds) {
+    const id = normalizeAnthropicModelId(raw);
+    if (!id || familyOfClaudeId(id) !== family) continue;
+    if (!versionSegments(id)) continue;
+    if (newest === null || compareClaudeFamilyVersions(id, newest) > 0) newest = id;
+  }
+  return newest;
+}
+
+/**
+ * #1854 / user decision 13/11 — an uncorroborated (OpenRouter-only) id may be
+ * adopted only as a MINOR increment within the configured id's family AND major
+ * version: `claude-opus-5-5` → `claude-opus-5-6`, never `claude-opus-5-5` →
+ * `claude-opus-6-0`. The hosted (corroborated) path is unaffected.
+ */
+export function isSameMajorMinorUpgrade(configured: string, candidate: string): boolean {
+  const a = versionSegments(configured);
+  const b = versionSegments(candidate);
+  if (!a || !b) return false;
+  if (familyOfClaudeId(configured) !== familyOfClaudeId(candidate)) return false;
+  return a[0] === b[0];
+}
+
+/**
+ * Called by the native handler on an upstream refusal. Rolls the family back to
+ * its configured pin when Anthropic answers 404 for an id adopted from
+ * OpenRouter alone; the id is remembered as refused and is never adopted again.
+ * Any other status, or an id the hosted catalog corroborated, leaves the pin
+ * alone. Returns true when an override was dropped. Never throws.
+ */
+export function noteAnthropicModelNotFound(status: number, modelId: string, notify?: (line: string) => void): boolean {
+  try {
+    if (status !== 404 || !modelId) return false;
+    const family = familyOfClaudeId(modelId);
+    if (!family || _openRouterAdopted[family] !== modelId) return false;
+    delete _openRouterAdopted[family];
+    if (_pinOverrides[family] === modelId) delete _pinOverrides[family];
+    _refusedIds.add(modelId);
+    notify?.(
+      `[NativePin] anthropic 404 on adopted '${modelId}': reverted ${family} to the configured pin; '${modelId}' will not be adopted again`
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Merge the hosted (corroborated) decision with OpenRouter's public list. The
+ * hosted winner always stands; OpenRouter can only add a NEWER id, same family
+ * and major version, and only while the gate is on (notify-only would announce
+ * an id Anthropic may refuse without being able to roll it back).
+ */
+export function pickNativePinUpdatesWithOpenRouter(
+  configured: Partial<Record<NativeFamily, string | undefined>> | undefined,
+  hostedUpdates: NativePinUpdate[],
+  rawIds: string[] | null,
+  auto: boolean
+): NativePinUpdate[] {
+  const updates: NativePinUpdate[] = hostedUpdates.map((u) => ({ ...u, source: "hosted" }));
+  if (!auto || !configured || !rawIds) return updates;
+  for (const family of FAMILIES) {
+    const raw = configured[family];
+    if (!raw) continue;
+    const normalized = normalizeAnthropicModelId(raw);
+    if (!normalized || familyOfClaudeId(normalized) !== family) continue;
+    const orNewest = findNewestOpenRouterFamilyMember(rawIds, family);
+    if (!orNewest) continue;
+    if (_refusedIds.has(orNewest)) continue;
+    const hosted = updates.find((u) => u.family === family);
+    if (hosted) {
+      if (compareClaudeFamilyVersions(orNewest, hosted.newest) > 0 && isSameMajorMinorUpgrade(normalized, orNewest)) {
+        hosted.newest = orNewest;
+        hosted.source = "openrouter";
+      }
+      continue;
+    }
+    if (
+      compareClaudeFamilyVersions(orNewest, normalized) > 0 &&
+      isSameMajorMinorUpgrade(normalized, orNewest) &&
+      _pinOverrides[family] !== orNewest
+    ) {
+      updates.push({ family, configured: normalized, newest: orNewest, source: "openrouter" });
+    }
+  }
+  return updates;
 }
 
 /**
@@ -198,6 +341,13 @@ export interface NativePinAutoWatchOptions {
   firstDelayMs?: number;
   /** Test seam: catalog resolver to poll. Default: the registered openrouter one. */
   resolver?: { ensureReady(timeoutMs: number): Promise<void>; refreshCatalog(timeoutMs: number): Promise<unknown> };
+  /**
+   * #1854 — the watch's own read of OpenRouter's public list, injected so a
+   * test file never depends on the network. Production callers leave it unset
+   * and the real (bounded, quiet) fetcher runs. Present-but-null simulates an
+   * unreachable source without any call.
+   */
+  openRouterIds?: string[] | null;
 }
 
 /**
@@ -230,9 +380,16 @@ export function startNativePinAutoWatch(
       return; // catalog unreachable — keep configured, stay quiet
     }
     const auto = process.env.CLAUDISH_NATIVE_PIN_AUTO === "on"; // re-read per check
+    const gated = process.env.CLAUDISH_NATIVE_PIN_AUTO; // any non-empty value arms the mechanism
     let updates: NativePinUpdate[];
     try {
       updates = pickNativePinUpdates(configured, getMemCatalogEntries());
+      // #1854 — a second source: OpenRouter's public list (no key). Bounded and
+      // quiet on failure. NO request at all while the gate is unset.
+      if (gated) {
+        const rawIds = opts.openRouterIds !== undefined ? opts.openRouterIds : await fetchOpenRouterPublicClaudeIds(8_000);
+        updates = pickNativePinUpdatesWithOpenRouter(configured, updates, rawIds, auto);
+      }
     } catch (err) {
       // #1246 — this runs under `void check(...)`: a throw here is an unhandled
       // rejection, and the process goes with it, after it already answered
@@ -248,8 +405,10 @@ export function startNativePinAutoWatch(
         // tick — announce the adoption only when the override actually moves.
         if (_pinOverrides[u.family] !== u.newest) {
           _pinOverrides[u.family] = u.newest;
+          if (u.source === "openrouter") _openRouterAdopted[u.family] = u.newest;
+          else delete _openRouterAdopted[u.family];
           notify(
-            `[NativePin] adopted newer anthropic ${u.family}: '${u.configured}' → '${u.newest}' (CLAUDISH_NATIVE_PIN_AUTO=on)`
+            `[NativePin] adopted newer anthropic ${u.family}: '${u.configured}' → '${u.newest}' (CLAUDISH_NATIVE_PIN_AUTO=on${u.source === "openrouter" ? ", source=openrouter" : ""})`
           );
           lastNotified[u.family] = u.newest;
         }

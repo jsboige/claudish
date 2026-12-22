@@ -21,6 +21,11 @@ import {
   applyNativePinOverride,
   setNativePinOverridesForTests,
   startNativePinAutoWatch,
+  findNewestOpenRouterFamilyMember,
+  pickNativePinUpdatesWithOpenRouter,
+  isSameMajorMinorUpgrade,
+  noteAnthropicModelNotFound,
+  resetOpenRouterAdoptionForTests,
 } from "./native-pin-auto.js";
 import { setMemCatalogForTests } from "./catalog-resolvers/openrouter.js";
 import { getModelMapping } from "../profile-config.js";
@@ -71,6 +76,7 @@ const LIVE_LIKE: SlimModelEntry[] = [
 afterEach(() => {
   setNativePinOverridesForTests(null);
   setMemCatalogForTests(null);
+  resetOpenRouterAdoptionForTests();
 });
 
 describe("normalizeAnthropicModelId (#219 dots/dashes mirror)", () => {
@@ -253,7 +259,7 @@ describe("startNativePinAutoWatch (gate + dedup)", () => {
     const lines: string[] = [];
     const stop = startNativePinAutoWatch(
       { opus: "claude-opus-5" },
-      { notify: (l) => lines.push(l), intervalMs: 20, firstDelayMs: 5, resolver: stubResolver }
+      { notify: (l) => lines.push(l), intervalMs: 20, firstDelayMs: 5, resolver: stubResolver, openRouterIds: null }
     );
     await new Promise((r) => setTimeout(r, 120));
     stop();
@@ -271,7 +277,7 @@ describe("startNativePinAutoWatch (gate + dedup)", () => {
     const lines: string[] = [];
     const stop = startNativePinAutoWatch(
       { opus: "claude-opus-5" },
-      { notify: (l) => lines.push(l), intervalMs: 20, firstDelayMs: 5, resolver: stubResolver }
+      { notify: (l) => lines.push(l), intervalMs: 20, firstDelayMs: 5, resolver: stubResolver, openRouterIds: null }
     );
     await new Promise((r) => setTimeout(r, 120));
     stop();
@@ -291,7 +297,7 @@ describe("startNativePinAutoWatch (gate + dedup)", () => {
     };
     const stop = startNativePinAutoWatch(
       { opus: "claude-opus-5" },
-      { notify: (l) => lines.push(l), intervalMs: 20, firstDelayMs: 5, resolver: failing }
+      { notify: (l) => lines.push(l), intervalMs: 20, firstDelayMs: 5, resolver: failing, openRouterIds: null }
     );
     await new Promise((r) => setTimeout(r, 80));
     stop();
@@ -345,6 +351,7 @@ describe("startNativePinAutoWatch (#1246 — the watch never takes the process d
         intervalMs: 20,
         firstDelayMs: 5, // the 30 s boot delay, shortened
         resolver: stubResolver,
+        openRouterIds: null,
       });
       await new Promise((r) => setTimeout(r, 80));
       stop();
@@ -396,6 +403,7 @@ describe("startNativePinAutoWatch (#1246 — the watch never takes the process d
         intervalMs: 20,
         firstDelayMs: 5,
         resolver: counting,
+        openRouterIds: null,
       });
       await new Promise((r) => setTimeout(r, 120));
       stop();
@@ -410,5 +418,154 @@ describe("startNativePinAutoWatch (#1246 — the watch never takes the process d
       expect(line).toContain("[NativePin] check failed");
       expect(line).toContain("configured[family]");
     }
+  });
+});
+
+// #1854 — 21/12 replayed: the hosted slim catalog still stopped at 5.5 while
+// OpenRouter's public list already carried claude-opus-5.6 / claude-sonnet-5.6
+// (`created` 18:22Z). One more source, same filters, and a 404 from Anthropic
+// rolls the pin back to the configured id, which is then never re-adopted.
+describe("native pin auto (#1854 — OpenRouter public list as a second source)", () => {
+  const stubResolver = {
+    ensureReady: async () => {},
+    refreshCatalog: async () => ({ kind: "refreshed", modelCount: 4 }),
+  };
+  const DEC21_OPENROUTER = [
+    "anthropic/claude-opus-5.5",
+    "anthropic/claude-opus-5.6",
+    "anthropic/claude-sonnet-5.6",
+    "anthropic/claude-opus-latest",
+    "anthropic/claude-opus-5.6:batch",
+    "openai/gpt-5.2",
+  ];
+
+  test("the OpenRouter selector keeps the numeric filter: no -latest, no :batch, no other vendor", () => {
+    expect(findNewestOpenRouterFamilyMember(DEC21_OPENROUTER, "opus")).toBe("claude-opus-5-6");
+    expect(findNewestOpenRouterFamilyMember(DEC21_OPENROUTER, "sonnet")).toBe("claude-sonnet-5-6");
+    expect(findNewestOpenRouterFamilyMember(["anthropic/claude-opus-latest"], "opus")).toBeNull();
+    expect(findNewestOpenRouterFamilyMember(null, "opus")).toBeNull();
+  });
+
+  test("same-major guard: a minor increment only, never a major jump", () => {
+    expect(isSameMajorMinorUpgrade("claude-opus-5-5", "claude-opus-5-6")).toBe(true);
+    expect(isSameMajorMinorUpgrade("claude-opus-5-5", "claude-opus-6-0")).toBe(false);
+    expect(isSameMajorMinorUpgrade("claude-opus-5-5", "claude-fable-5-6")).toBe(false);
+  });
+
+  test("the 21/12 case replayed: hosted catalog at 5.5, OpenRouter at 5.6 → the pin moves", async () => {
+    setMemCatalogForTests(LIVE_LIKE); // hosted newest opus = claude-opus-5-5
+    process.env.CLAUDISH_NATIVE_PIN_AUTO = "on";
+    try {
+      const lines: string[] = [];
+      const stop = startNativePinAutoWatch(
+        { opus: "claude-opus-5-5" },
+        { notify: (l) => lines.push(l), intervalMs: 20, firstDelayMs: 5, resolver: stubResolver, openRouterIds: DEC21_OPENROUTER }
+      );
+      await new Promise((r) => setTimeout(r, 120));
+      stop();
+      expect(lines.length).toBe(1);
+      expect(lines[0]).toContain("adopted newer anthropic opus");
+      expect(lines[0]).toContain("claude-opus-5-6");
+      expect(lines[0]).toContain("source=openrouter");
+      expect(resolveNativeModelPin("claude-opus-5-5", { opus: "claude-opus-5-5" })).toBe("claude-opus-5-6");
+    } finally {
+      delete process.env.CLAUDISH_NATIVE_PIN_AUTO;
+    }
+  });
+
+  test("a major jump seen only on OpenRouter is never adopted", async () => {
+    setMemCatalogForTests(LIVE_LIKE);
+    process.env.CLAUDISH_NATIVE_PIN_AUTO = "on";
+    try {
+      const lines: string[] = [];
+      const stop = startNativePinAutoWatch(
+        { opus: "claude-opus-5-5" },
+        { notify: (l) => lines.push(l), intervalMs: 20, firstDelayMs: 5, resolver: stubResolver, openRouterIds: ["anthropic/claude-opus-6.0"] }
+      );
+      await new Promise((r) => setTimeout(r, 80));
+      stop();
+      expect(lines).toEqual([]);
+      expect(resolveNativeModelPin("claude-opus-5-5", { opus: "claude-opus-5-5" })).toBeUndefined();
+    } finally {
+      delete process.env.CLAUDISH_NATIVE_PIN_AUTO;
+    }
+  });
+
+  test("gate unset: NO new outbound request, and nothing is adopted", async () => {
+    setMemCatalogForTests(LIVE_LIKE);
+    // The counting resolver proves the watch ticked (hosted reads happened);
+    // `openRouterIds: null` is the injected no-network second source.
+    let checks = 0;
+    const counting = {
+      ensureReady: async () => {
+        checks++;
+      },
+      refreshCatalog: async () => {
+        checks++;
+        return { kind: "refreshed", modelCount: 4 };
+      },
+    };
+    delete process.env.CLAUDISH_NATIVE_PIN_AUTO;
+    const lines: string[] = [];
+    const stop = startNativePinAutoWatch(
+      { opus: "claude-opus-5" },
+      { notify: (l) => lines.push(l), intervalMs: 20, firstDelayMs: 5, resolver: counting, openRouterIds: null }
+    );
+    await new Promise((r) => setTimeout(r, 120));
+    stop();
+    expect(checks).toBeGreaterThanOrEqual(1);
+    expect(lines.length).toBe(1);
+    expect(lines[0]).toContain("notify-only");
+    expect(applyNativePinOverride("claude-opus-5-5")).toBe("claude-opus-5-5");
+  });
+
+  test("Anthropic 404 on the adopted id: the pin goes back to the configured one and the id is never re-adopted", async () => {
+    setMemCatalogForTests(LIVE_LIKE);
+    process.env.CLAUDISH_NATIVE_PIN_AUTO = "on";
+    try {
+      const lines: string[] = [];
+      const stop = startNativePinAutoWatch(
+        { opus: "claude-opus-5-5" },
+        { notify: (l) => lines.push(l), intervalMs: 20, firstDelayMs: 5, resolver: stubResolver, openRouterIds: DEC21_OPENROUTER }
+      );
+      await new Promise((r) => setTimeout(r, 60));
+      expect(applyNativePinOverride("claude-opus-5-5")).toBe("claude-opus-5-6");
+
+      // A 404 on ANOTHER id is not this mechanism's business.
+      expect(noteAnthropicModelNotFound(404, "claude-opus-5-5")).toBe(false);
+      // The adopted id is refused by Anthropic.
+      const rollbacks: string[] = [];
+      expect(noteAnthropicModelNotFound(404, "claude-opus-5-6", (l) => rollbacks.push(l))).toBe(true);
+      expect(rollbacks[0]).toContain("reverted opus to the configured pin");
+      expect(applyNativePinOverride("claude-opus-5-5")).toBe("claude-opus-5-5");
+
+      // The next ticks see the same OpenRouter list: the refused id must not come back.
+      await new Promise((r) => setTimeout(r, 80));
+      stop();
+      expect(applyNativePinOverride("claude-opus-5-5")).toBe("claude-opus-5-5");
+    } finally {
+      delete process.env.CLAUDISH_NATIVE_PIN_AUTO;
+    }
+  });
+
+  test("an unreachable OpenRouter keeps the hosted decision, quietly", () => {
+    const merged = pickNativePinUpdatesWithOpenRouter(
+      { opus: "claude-opus-5" },
+      [{ family: "opus", configured: "claude-opus-5", newest: "claude-opus-5-5" }],
+      null,
+      true
+    );
+    expect(merged).toEqual([{ family: "opus", configured: "claude-opus-5", newest: "claude-opus-5-5", source: "hosted" }]);
+  });
+
+  test("the hosted (corroborated) winner stands over an older OpenRouter id", () => {
+    const merged = pickNativePinUpdatesWithOpenRouter(
+      { opus: "claude-opus-5" },
+      [{ family: "opus", configured: "claude-opus-5", newest: "claude-opus-5-5" }],
+      ["anthropic/claude-opus-5.4"],
+      true
+    );
+    expect(merged[0].newest).toBe("claude-opus-5-5");
+    expect(merged[0].source).toBe("hosted");
   });
 });
