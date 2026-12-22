@@ -37,6 +37,11 @@
  *          upstream on turn N+1
  *   R9     the keyless guard still refuses a reroute (#412): the tag changed
  *          the object the backstop returns, the guard must read it the same
+ *   R10/R11  `x-claudish-notice: header` (#1875) on `/v1/messages`: the reroute
+ *          notice rides NOTICE_HEADER, streaming and JSON, and the content is
+ *          exactly the model's own — pins the policy argument at the
+ *          `applyNativeSubstitutionNotice` call site (proxy-server.ts), which
+ *          the failover-notice route pin does not reach
  *
  * Mutation proof — EXECUTED: 18 mutants over the four source files, each run
  * against this file and the unit file. The pins that went red, per mutant:
@@ -420,7 +425,8 @@ async function postMessages(
   model: string,
   wantsStream: boolean,
   extraBody: Record<string, unknown> = {},
-  auth: Record<string, string> = keyed
+  auth: Record<string, string> = keyed,
+  extraHeaders: Record<string, string> = {}
 ): Promise<Response> {
   return realFetch(`http://127.0.0.1:${PROXY_PORT}/v1/messages`, {
     method: "POST",
@@ -431,6 +437,7 @@ async function postMessages(
       // generation that served it.
       connection: "close",
       ...auth,
+      ...extraHeaders,
     },
     body: JSON.stringify({
       model,
@@ -725,5 +732,41 @@ describe("#1259 C — the keyless guard reads the tagged handler as before (#412
     expect(raw.error.message).toContain("proxy key required");
     expect(raw.error.message).toContain(ASKED);
     expect(res.headers.get(NOTICE_HEADER)).toBeNull();
+  }, 30_000);
+});
+
+// ---- #1875: the opt-in header channel on the reroute ------------------------------
+
+describe("#1875 — x-claudish-notice: header moves the reroute notice to NOTICE_HEADER", () => {
+  const headerChannel = { "x-claudish-notice": "header" };
+
+  test("R10 streaming: the header carries the notice, block 0 is the model's own text", async () => {
+    await spinWithFlag("1");
+    const res = await postMessages(ASKED, true, {}, keyed, headerChannel);
+
+    expect(res.status).toBe(200);
+    expect(calls).toEqual({ anthropic: 0, bud: 1, step: 0 });
+    expect(noticeFromHeaderValue(res.headers.get(NOTICE_HEADER)!)).toBe(NOTICE);
+
+    const sse = await res.text();
+    const events = dataEvents(sse);
+    expect(blockText(events, 0)).toBe(BUDGET_TEXT);
+    expect(events.some((e) => e.type === "content_block_start" && e.index === 1)).toBe(false);
+    expect(sse).not.toContain(NOTICE_HEAD);
+    expect(events.at(-1)).toEqual({ type: "message_stop" });
+  }, 30_000);
+
+  test("R11 JSON: content is exactly the model's own, the notice rides NOTICE_HEADER", async () => {
+    await spinWithFlag("1");
+    const res = await postMessages(ASKED, false, {}, keyed, headerChannel);
+
+    expect(res.status).toBe(200);
+    expect(calls).toEqual({ anthropic: 0, bud: 1, step: 0 });
+    expect(noticeFromHeaderValue(res.headers.get(NOTICE_HEADER)!)).toBe(NOTICE);
+
+    const raw: any = await res.json();
+    expect(raw.type).toBe("message");
+    expect(raw.content).toEqual([{ type: "text", text: BUDGET_TEXT }]);
+    expect(JSON.stringify(raw)).not.toContain("[claudish]");
   }, 30_000);
 });
