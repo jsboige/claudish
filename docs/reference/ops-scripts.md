@@ -2,7 +2,7 @@
 
 Moved verbatim from `CLAUDE.md` (Traffic Analysis section) on 2026-10-05 to slim the per-request harness (#23, lot L5). `CLAUDE.md` keeps one decision line per script and points here; nothing below was reworded. Table cells became sections; the text of each is byte-identical to the former cell or bullet.
 
-The planned hourly lane board (`lane-board.py`, `register-lane-board-task.ps1`) is documented in [lane surveillance](lane-surveillance.md#lane-board); registration requires an operator after the dry-run.
+The planned hourly lane board (`lane-board.py`, `register-lane-board-task.ps1`) is documented in [lane surveillance](lane-surveillance.md#lane-board); registration requires an operator after the dry-run. The same recipe registers the ten-minute saturation reading (`lane-saturation.py`, task `ClaudishLaneSaturation`): [saturation organ](lane-surveillance.md#saturation-organ).
 
 The size-only per-seat harness floor report and its publication paths are documented in [lane surveillance](lane-surveillance.md#harness-floor-report).
 

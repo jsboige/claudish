@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""Live saturation of every session seen by the hub, read from the usage ledger (#1887).
+
+Run it at any time: it first reads the ledger lines written since the previous run, then prints the
+table. A scheduled run every ten minutes keeps that first step short and leaves `current.md` and
+`current.json` behind. One line per session that condensed in the window; `--lane` shows each
+condensation of one lane. No capture is opened."""
+import argparse
+import collections
+import contextlib
+import datetime as dt
+import importlib.util
+import json
+from pathlib import Path
+import sqlite3
+import statistics
+import sys
+import time
+
+spec = importlib.util.spec_from_file_location('lane_board', Path(__file__).resolve().parent / 'lane-board.py')
+board = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(board)
+UTC = board.UTC
+OUT = board.HOME / 'lane-saturation'
+KEEP_DAYS = 9
+# A gap longer than this between two requests is idle time, not work.
+ACTIVE_GAP_S = 600
+STALE_S = 600
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS req(day TEXT, t REAL, machine TEXT, session TEXT, role TEXT, sub INT,
+  ctx INT, provider TEXT, payg INT, workspace TEXT, folder TEXT);
+CREATE INDEX IF NOT EXISTS req_session ON req(machine, session, t);
+CREATE INDEX IF NOT EXISTS req_time ON req(t);
+CREATE TABLE IF NOT EXISTS ledger(day TEXT PRIMARY KEY, offset INT, malformed INT);
+"""
+
+
+def number(value):
+    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
+
+def parse(line, day):
+    """One ledger line as a row of the store; None when it is not a finished request."""
+    row = json.loads(line)
+    t = board.timestamp(row.get('ts_req') or row.get('ts'))
+    if t is None:
+        raise ValueError('no time')
+    if row.get('final') is not True:
+        return None
+    context = sum(number(row.get(k)) for k in ('in', 'cache_read', 'cache_create'))
+    return (day, t.timestamp(), row.get('machine'), row.get('session8'), row.get('role'), int(bool(row.get('subagent'))),
+            context, row.get('provider'), board.payg_tokens(row), row.get('workspace'), row.get('cwd_tail'))
+
+
+def open_store(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path, timeout=60, isolation_level=None)
+    db.executescript(SCHEMA)
+    return db
+
+
+def catch_up(db, ledger, now, keep_days=KEEP_DAYS):
+    """Append what the ledger gained since the last run. The offset moves in the same transaction as
+    the rows, and stops at the last complete line: a cut anywhere gives the same store."""
+    days = [(now - dt.timedelta(days=i)).date().isoformat() for i in range(keep_days, -1, -1)]
+    db.execute('BEGIN IMMEDIATE')
+    try:
+        for day in days:
+            path = ledger / ('usage-' + day + '.ndjson')
+            known = db.execute('SELECT offset, malformed FROM ledger WHERE day=?', (day,)).fetchone()
+            offset, malformed = known or (0, 0)
+            try:
+                size = path.stat().st_size
+                if known and size == offset:
+                    continue
+                if size < offset:
+                    # the file was rewritten: what was read from it no longer counts
+                    db.execute('DELETE FROM req WHERE day=?', (day,))
+                    offset = malformed = 0
+                with path.open('rb') as f:
+                    f.seek(offset)
+                    data = f.read()
+            except OSError:
+                continue
+            end = data.rfind(b'\n') + 1
+            rows = []
+            for line in data[:end].split(b'\n'):
+                if not line.strip():
+                    continue
+                try:
+                    row = parse(line.decode('utf-8', 'replace'), day)
+                except (ValueError, TypeError, AttributeError):
+                    malformed += 1
+                    continue
+                if row:
+                    rows.append(row)
+            db.executemany('INSERT INTO req VALUES(?,?,?,?,?,?,?,?,?,?,?)', rows)
+            db.execute('INSERT OR REPLACE INTO ledger VALUES(?,?,?)', (day, offset + end, malformed))
+        db.execute('DELETE FROM req WHERE day<?', (days[0],))
+        db.execute('DELETE FROM ledger WHERE day<?', (days[0],))
+        db.execute('COMMIT')
+    except BaseException:
+        db.execute('ROLLBACK')
+        raise
+
+
+def lane_of(machine, session, folders, cache, seats):
+    """The lane of a session: a session fold, else the declared seat it worked in most, else the
+    session map of the lane board, else its first folder. A worktree folder never beats a seat."""
+    if (machine, session) in board.SESSION_FOLDS:
+        return machine + ':' + board.SESSION_FOLDS[(machine, session)]
+    declared = {seat.split(':', 1)[1].lower(): seat for seat in seats if seat.startswith(machine + ':')}
+    counts = collections.Counter()
+    for name, n in folders:
+        name = board.FOLDS.get((machine, name), name)
+        if name.lower() in declared:
+            counts[declared[name.lower()]] += n
+    if counts:
+        return counts.most_common(1)[0][0]
+    first = None if (machine + ':' + session) in cache or not folders else folders[0][0]
+    return board.seat_for({'machine': machine, 'session8': session, 'workspace': first}, cache)
+
+
+def flags(s):
+    """`plancher monté`: a fresh session would condense less. `rythme`: it condenses very often now."""
+    out = []
+    # six condensations at least, so that the first three and the recent ones are not the same
+    if (s['condensations'] >= 3 and s['condensations_total'] >= 6 and s['floor_now'] >= 85000
+            and s['floor_now'] >= 1.2 * s['floor_birth']):
+        out.append('plancher monté')
+    if s['rate_h'] is not None and s['rate_h'] >= 5 and s['active_h'] >= 1:
+        out.append('rythme')
+    return out
+
+
+def read_session(db, machine, session, since, until):
+    """(figures of the session, its folders in order of first use), or None without a priced main request."""
+    rows = db.execute('SELECT t, role, sub, ctx, provider, payg, workspace, folder FROM req '
+                      'WHERE machine IS ? AND session=? AND t<=? ORDER BY t', (machine, session, until)).fetchall()
+    folders = {}
+    for row in rows:
+        for name in {row[6], row[7]} - {None, ''}:
+            folders[name] = folders.get(name, 0) + 1
+    found = board.condensations([{'_time': r[0], 'role': r[1], 'subagent': r[2], 'in': r[3]} for r in rows])
+    window = [r for r in rows if r[0] >= since]
+    main_rows = [r for r in window if not r[2]]
+    if not found or not main_rows:
+        return None
+    _, series, drops = found
+    recent = [d for d in drops if d[0] >= since]
+    active = sum(min(b[0] - a[0], ACTIVE_GAP_S) for a, b in zip(main_rows, main_rows[1:])) / 3600
+    payers = collections.Counter(r[4] or '?' for r in main_rows)
+    result = {
+        'machine': machine, 'session': session, 'born': rows[0][0], 'condensations': len(recent),
+        'condensations_total': len(drops), 'active_h': round(active, 2),
+        'rate_h': round(len(recent) / active, 1) if active >= .25 else None,
+        'floor_birth': int(statistics.median(d[2] for d in drops[:3])) if drops else None,
+        'floor_now': int(statistics.median(d[2] for d in recent)) if recent else None,
+        'context': series[-1][1], 'payers': [[p, round(100 * n / len(main_rows))] for p, n in payers.most_common(3)],
+        'payg_tokens': sum(r[5] for r in window), 'last': main_rows[-1][0],
+        'timeline': [[d[0], d[1], d[2]] for d in recent]}
+    result['flags'] = flags(result)
+    return result, list(folders.items())
+
+
+def build(db, now, hours, cache, seats):
+    until = now.timestamp()
+    since = until - hours * 3600
+    sessions = []
+    for machine, session in db.execute('SELECT DISTINCT machine, session FROM req '
+                                       'WHERE t>=? AND t<=? AND session IS NOT NULL', (since, until)).fetchall():
+        read = read_session(db, machine, session, since, until)
+        if read:
+            read[0]['lane'] = lane_of(machine or '(machine absente)', session, read[1], cache, seats)
+            sessions.append(read[0])
+    for s in sessions:
+        # the lane has already gone on in a newer session: nothing to ask of this one
+        newer = [o for o in sessions if o['lane'] == s['lane'] and o['born'] >= s['last'] and o is not s]
+        if newer and board.is_lane(s['lane']):
+            s['flags'] = ['remplacée par ' + max(newer, key=lambda o: o['born'])['session']]
+    sessions.sort(key=lambda s: (-s['condensations'], s['lane'], s['session']))
+    newest = db.execute('SELECT MAX(t) FROM req WHERE t<=?', (until,)).fetchone()[0]
+    silent = db.execute('SELECT machine, MAX(t) FROM req WHERE machine IS NOT NULL AND t<=? GROUP BY machine '
+                        'HAVING MAX(t)<? ORDER BY 2 DESC', (until, since)).fetchall()
+    read_days = {day for day, in db.execute('SELECT day FROM ledger')}
+    first = dt.datetime.fromtimestamp(since, UTC).date()
+    window_days = [(first + dt.timedelta(days=i)).isoformat() for i in range((now.date() - first).days + 1)]
+    return {'schema': 'lane-saturation/1', 'generated': until, 'hours': hours, 'newest': newest, 'sessions': sessions,
+            'silent_machines': [[m, t] for m, t in silent], 'missing_days': [d for d in window_days if d not in read_days],
+            'malformed': db.execute('SELECT COALESCE(SUM(malformed),0) FROM ledger').fetchone()[0]}
+
+
+def clock(t, day=False):
+    return dt.datetime.fromtimestamp(t, UTC).strftime('%d/%m %H:%MZ' if day else '%H:%MZ')
+
+
+def thousands(value):
+    return '—' if value is None else str(round(value / 1000))
+
+
+def of_lane(sessions, lane):
+    return [s for s in sessions if lane.lower() in s['lane'].lower()]
+
+
+def render(data, minimum=2, lane=None):
+    now = data['generated']
+    lines = ['# Condensations par session — %s, fenêtre %g h' % (clock(now, True), data['hours']), '']
+    if data['newest'] is None:
+        lines += ['**Aucune donnée dans le registre du hub : rien n’a été mesuré.**', '']
+    elif now - data['newest'] > STALE_S:
+        lines += ['**Dernière requête du registre : %s. Ce qui suit n’est pas à jour.**' % clock(data['newest'], True), '']
+    if data['missing_days']:
+        lines += ['**Registre absent pour : %s. La fenêtre est incomplète.**' % ', '.join(data['missing_days']), '']
+    chosen = (of_lane(data['sessions'], lane) if lane
+              else [s for s in data['sessions'] if s['condensations'] >= minimum])
+    head = ['lane', 'session', 'née', 'cond.', 'total', '/h active', 'plancher k', 'contexte k', 'qui paie',
+            'PAYG k', 'dernière', 'lecture']
+    table = [[s['lane'], s['session'], clock(s['born'], True), str(s['condensations']), str(s['condensations_total']),
+              '—' if s['rate_h'] is None else '%g' % s['rate_h'],
+              thousands(s['floor_birth']) + ' → ' + thousands(s['floor_now']), thousands(s['context']),
+              ', '.join('%s %d %%' % (p, n) for p, n in s['payers']), thousands(s['payg_tokens']), clock(s['last']),
+              ', '.join(s['flags'])] for s in chosen]
+    width = [max(len(r[i]) for r in [head] + table) for i in range(len(head))]
+
+    def row(cells):
+        return '| ' + ' | '.join(c.ljust(w) for c, w in zip(cells, width)) + ' |'
+
+    lines += [row(head), row(['-' * w for w in width])] + [row(r) for r in table] + ['']
+    if lane:
+        for s in chosen:
+            steps = ', '.join('%s %s → %s k' % (clock(t), thousands(before), thousands(after)) for t, before, after in s['timeline'])
+            lines.append('%s `%s` : %s.' % (s['lane'], s['session'], steps or 'aucune condensation'))
+        if not chosen:
+            lines.append('Aucune session de « %s » dans la fenêtre : le registre ne dit pas pourquoi.' % lane)
+    else:
+        lines.append('Autres sessions actives, sous %d condensations : %d.' % (minimum, len(data['sessions']) - len(chosen)))
+        if data['silent_machines']:
+            lines.append('Sans requête au hub dans la fenêtre (arrêtée, autonome ou au repos, le registre ne le dit pas) : '
+                         + ', '.join('%s depuis %s' % (m, clock(t, True)) for m, t in data['silent_machines']) + '.')
+    if data['malformed']:
+        lines.append('Lignes illisibles dans le registre : %d.' % data['malformed'])
+    lines.append('Plancher = contexte qui reste après une condensation, à la naissance puis dans la fenêtre. '
+                 '« plancher monté » : une session neuve condenserait moins. « rythme » : au moins 5 par heure active.')
+    return '\n'.join(lines) + '\n'
+
+
+def load(path):
+    try:
+        value = json.loads(path.read_text(encoding='utf-8'))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def publish(out, text, data):
+    for name, content in (('current.md', text), ('current.json', json.dumps(data, ensure_ascii=False))):
+        for attempt in range(4):
+            try:
+                board.atomic(out / name, content)
+                break
+            except PermissionError:
+                # a reader holds the file open on Windows
+                if attempt == 3:
+                    raise
+                time.sleep(.5)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--hours', type=float, default=3)
+    p.add_argument('--min', type=int, default=2, help='condensations in the window needed to appear')
+    p.add_argument('--lane', help='only the lanes whose machine:workspace contains this text, with each condensation')
+    p.add_argument('--json', action='store_true')
+    p.add_argument('--ledger', type=Path, default=board.LEDGER)
+    p.add_argument('--out-dir', type=Path, default=OUT)
+    args = p.parse_args(argv)
+    if not 0 < args.hours <= 24 * (KEEP_DAYS - 1):
+        p.error('--hours must be between 0 and %d' % (24 * (KEEP_DAYS - 1)))
+    now = dt.datetime.now(UTC)
+    with contextlib.closing(open_store(args.out_dir / 'store.sqlite')) as db:
+        catch_up(db, args.ledger, now)
+        cache = load(board.HOME / 'lane-board/session-map.json')
+        seats = load(board.HOME / 'cron-declared.json').get('seats') or {}
+        data = build(db, now, args.hours, cache, seats)
+        # the published file always covers three hours, whatever this run was asked for
+        reference = data if args.hours == 3 else build(db, now, 3, cache, seats)
+    publish(args.out_dir, render(reference), reference)
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8')
+    if args.json:
+        if args.lane:
+            data['sessions'] = of_lane(data['sessions'], args.lane)
+        print(json.dumps(data, ensure_ascii=False))
+    else:
+        print(render(data, args.min, args.lane), end='')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
