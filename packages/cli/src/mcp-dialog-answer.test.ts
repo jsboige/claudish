@@ -379,7 +379,11 @@ describe("dialog answers and launch options through registered tool handlers", (
     ).toMatchObject({ ok: true, chosen: choice });
     const answers = [...new Bun.Glob("**/*.jsonl").scanSync({ cwd: address.path })].flatMap(
       (file) => {
-        const namesSlot = file.split(/[/._-]/).includes(address.slot);
+        // The record line lives in work/<slot>/events.jsonl and carries no "slot" field
+        // (appendSlotEvent), so it is matched by its path. Bun.Glob.scanSync returns
+        // platform-separated paths — on win32 "work\\haiku\\events.jsonl" (bun 1.4.2), which a
+        // forward-slash-only split never resolves to the slot (#1852).
+        const namesSlot = file.split(/[/\\._-]/).includes(address.slot);
         return readFileSync(join(address.path, file), "utf8")
           .split("\n")
           .filter((line) => line.trim())
