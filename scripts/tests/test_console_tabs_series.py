@@ -25,6 +25,10 @@ copy when a seat holds both — one reading on the union of their rows, every fi
 with its newest date — where the earlier rule let a stopped local ledger shadow the
 fresher shared copy.
 
+Since 22/12 (#1893) they also pin the GEL: a row's `ts` dates the READING, never the
+page, so `series` says when the page it read was provably frozen — and then its age is
+the figure's — and says `gel non vérifiable` when the page prints no clock at all.
+
 Run standalone:   python scripts/tests/test_console_tabs_series.py
 Or under pytest:  pytest scripts/tests/test_console_tabs_series.py
 """
@@ -645,6 +649,513 @@ def test_format_age_never_prints_a_figure_without_its_unit():
     assert tabs._format_age(timedelta(hours=5, minutes=7)) == "5 h 07"
     assert tabs._format_age(timedelta(minutes=9, seconds=30)) == "9 min"
     assert tabs._format_age(timedelta(0)) == "0 min"
+
+
+# --- gel (#1893): the row's ts dates the READING, never the page -------------------
+#
+# The 20/12 → 22/12 episode: 202 readings of three frozen tabs, every one stamped
+# fresh. The stamps below are synthetic and taken from the seat's own clock, so that
+# the ages the series prints are the ones asserted whatever the day the suite runs;
+# every console figure is invented.
+
+AT = datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc)      # a fixed reading's clock
+ZONE_SLACK = tabs.TZ_BEHIND_MAX + tabs.GEL_SLACK            # no offset printed: + 12 h 05
+FR_MONTHS = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août",
+             "septembre", "octobre", "novembre", "décembre"]
+MM_COUNTDOWN = ["Resets in 4 hr 35 min"]                    # MiniMax's shape, invented figures
+DEEPSEEK_PAGE = ["Total cost", "$123.45"]                   # a page with no clock at all
+
+
+def _now():
+    """One clock per test: two stamps read across a second boundary would print an
+    asserted age '29 min' instead of '30 min'."""
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def _at(now, **back):
+    return (now - timedelta(**back)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _zai_reset(instant):
+    """z.ai's reset line for `instant` (a datetime) — the shape the ledger carries."""
+    return (f"Heure de réinitialisation : {instant.day} {FR_MONTHS[instant.month - 1]} "
+            f"{instant.year} à {instant.hour:02d} h {instant.minute:02d}")
+
+
+def _page(ts, lines, provider="minimax-coding"):
+    return {"ts": ts, "provider": provider, "status": "ok", "lines": lines,
+            "provenance": "verbatim tab-03"}
+
+
+def _gel_row(out, stamp):
+    return next(l for l in out.splitlines() if l.startswith(stamp))
+
+
+def _series(rows, days=None):
+    """`series` over a throwaway ledger holding `rows` — the text output."""
+    _with_ledger(rows)
+    return _run(tabs.cmd_series, provider=None, days=days, json=False)
+
+
+def _passed_from(line):
+    return tabs.page_clock([line])[1]
+
+
+def _frozen_stamps(out):
+    """Every `FIGÉ depuis <ts>` the output carries — a stamp follows, so the age
+    block's header, which quotes the label without one, is not a mark."""
+    return re.findall(re.escape(tabs.FROZEN_MARK) + r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)", out)
+
+
+def test_gel_reads_only_a_countdown_not_a_label_mentioning_reset():
+    # A label or a duration that never counts down must not become a clock: read as
+    # one, "Quota de 5 heures" would call every reading of every such page frozen.
+    for lines in (["5-hour limit", "Resets in 13 hr 35 min"],
+                  ["Weekly limit", "Resets in 5 d 9 hr"],
+                  ["Limite", "Reset in 2 days 3 hours"],
+                  ["Réinitialisation dans 6\u202fj et 11\u202fh"],
+                  ["Réinitialisation dans 17\u202fh et 47\xa0min"],
+                  ["Réinitialisation dans 9 jours"],
+                  ["Réinitialisation dans environ 12 heures"],
+                  ["Resets in 10 days on Jan 1, 2027 UTC"]):
+        countdowns, _ = tabs.page_clock(lines)
+        assert countdowns, (lines, countdowns)
+    for lines in (["Reset quota"], ["Reset"], ["5-hour limit"], ["Quota de 5 heures"],
+                  ["Utilisez une réinitialisation pour rétablir votre quota sur 5\u00a0heures"],
+                  ["Forfait inclus. Réinitialisé le premier jour de chaque mois civil."],
+                  ["Réinitialisation le vendredi 02:00"], ["5 days"], ["Limites de débit"],
+                  ["Facturation dans 5 jours"]):        # a delay, not a quota's clock
+        assert tabs.page_clock(lines) == ((), ()), (lines, tabs.page_clock(lines))
+
+
+def test_gel_a_countdown_is_read_whole_normalised_and_as_many_as_the_line_carries():
+    # The text compared between two readings: ChatGPT's page prints U+202F and U+00A0
+    # between its figures — read raw, two renders of the same countdown would differ
+    # and no freeze could ever be seen. One line may carry more than one countdown.
+    assert tabs.page_clock(["Réinitialisation dans 6\u202fj et 11\u202fh"])[0] == ("6 j et 11 h",)
+    assert tabs.page_clock(["Réinitialisation dans 17\u202fh et 47\xa0min"])[0] == ("17 h et 47 min",)
+    assert tabs.page_clock(["Resets in 13 hr 35 min"])[0] == ("13 hr 35 min",)
+    assert tabs.page_clock(["Resets in 5 d 9 hr \u00b7 Resets in 8 hr 6 min"])[0] == (
+        "5 d 9 hr", "8 hr 6 min")
+    # The whole countdown is the clock: a fourth quantity is not left at the door.
+    assert tabs.page_clock(["Resets in 1 days 2 hours 3 minutes 4 seconds"])[0] == (
+        "1 days 2 hours 3 minutes 4 seconds",)
+    assert tabs._countdown_step(("1 days 2 hours 3 minutes 4 seconds",)) == timedelta(seconds=1)
+    assert tabs._countdown_step(("5 d 9 hr", "8 hr 6 min")) == timedelta(minutes=1)
+    assert tabs._countdown_step(()) is None and tabs._countdown_step(("9 jours",)) == timedelta(days=1)
+    assert tabs._countdown_step(("17 h et 47 min",)) == timedelta(minutes=1)
+
+
+def test_gel_marks_the_first_reading_of_the_identical_countdown():
+    # Three readings, the same minute countdown, 15 min apart. The first is a first
+    # reading; from the second the clock has passed the countdown's resolution and the
+    # text has not moved: every one of them is a reading of a figure dated at the FIRST.
+    now = _now()
+    first, second, third = _at(now, minutes=30), _at(now, minutes=15), _at(now)
+    rc, out = _series([_page(first, MM_COUNTDOWN), _page(second, MM_COUNTDOWN),
+                       _page(third, MM_COUNTDOWN)])
+    assert rc == 0, out
+    assert tabs.FROZEN_MARK not in _gel_row(out, first), out      # one reading proves nothing
+    for stamp in (second, third):
+        assert f"{tabs.FROZEN_MARK}{first}" in _gel_row(out, stamp), out
+    # two table rows, the provider's age line, the summary: one date, four times
+    assert _frozen_stamps(out) == [first] * 4, out
+    assert tabs.UNVERIFIABLE_MARK not in out, out
+    line = _age_row(out, "minimax-coding")
+    # AC: the age is the FIGURE's — from the first identical reading — never the row's.
+    assert "30 min" in line and f"{tabs.FROZEN_MARK}{first}" in line, out
+    assert tabs.WHY_COUNTDOWN in line and "la ligne a 0 min" in line, out
+    assert f"{tabs.FROZEN_LINE}minimax-coding ({tabs.FROZEN_MARK}{first})" in out, out
+
+
+def test_gel_the_freeze_begins_past_the_resolution_and_the_slack_never_at_them():
+    # A minute countdown read 3 min later with the same text is inside the slack (the
+    # row's ts is written when the snapshot is, the tab's text a little around it).
+    # Exactly resolution + slack later, still not frozen — the clock has not PASSED
+    # it; one second more, it has.
+    for back, frozen in ((dict(minutes=3), False), (dict(minutes=6), False),
+                         (dict(minutes=6, seconds=1), True)):
+        now = _now()
+        rc, out = _series([_page(_at(now, **back), MM_COUNTDOWN), _page(_at(now), MM_COUNTDOWN)])
+        assert rc == 0, out
+        # One second more, it has — the FIRST reading is dated, the others are readings
+        # of a figure that old: the table row, the age line and the summary, three times.
+        assert (_frozen_stamps(out) == [_at(now, **back)] * 3) is frozen, (back, out[-700:])
+
+
+def test_gel_moving_countdown_is_not_frozen_and_has_no_label():
+    now = _now()
+    first, second = _at(now, minutes=15), _at(now)
+    rc, out = _series([_page(first, MM_COUNTDOWN), _page(second, ["Resets in 4 hr 20 min"])])
+    assert rc == 0, out
+    assert _frozen_stamps(out) == [] and tabs.UNVERIFIABLE_MARK not in out, out
+    assert f"{tabs.FROZEN_LINE}aucun" in out.splitlines(), out
+    # A page with a moving clock carries no label at all: moving is not a claim about
+    # the whole page, only the absence of a proven freeze.
+    assert _gel_row(out, second).rstrip().endswith("ok"), out
+    assert "0 min" in _age_row(out, "minimax-coding"), out
+
+
+def test_gel_a_countdown_that_stands_while_the_rest_of_the_page_moves_is_frozen():
+    # The countdown is the figure's own clock: another figure moving on the same page
+    # (a reading of the tab, a tooltip) does not say the countdown moved.
+    now = _now()
+    first, second = _at(now, minutes=30), _at(now, minutes=15)
+    rc, out = _series([_page(first, MM_COUNTDOWN + ["Used 10 %"]),
+                       _page(second, MM_COUNTDOWN + ["Used 12 %"])])
+    assert rc == 0, out
+    assert tabs.FROZEN_MARK not in _gel_row(out, first), out
+    assert f"{tabs.FROZEN_MARK}{first}" in _gel_row(out, second), out
+
+
+def test_gel_one_countdown_moving_is_enough_to_say_the_page_moved():
+    # MiniMax prints three countdowns. One of them moving between two readings is the
+    # page's clock moving: the other two standing still are then the same render.
+    now = _now()
+    rc, out = _series([_page(_at(now, minutes=30), ["Resets in 5 d 9 hr", "Resets in 8 hr 6 min"]),
+                       _page(_at(now, minutes=15), ["Resets in 5 d 9 hr", "Resets in 7 hr 51 min"])])
+    assert rc == 0 and _frozen_stamps(out) == [], out
+
+
+def test_gel_whole_day_countdown_tolerates_its_resolution():
+    # The issue's own case: a countdown given in whole days read twice within the same
+    # day is NOT frozen. Once the day has passed, the same text is.
+    now = _now()
+    lines = ["Réinitialisation dans 5 jours"]
+    rc, out = _series([_page(_at(now, minutes=30), lines), _page(_at(now), lines)])
+    assert rc == 0 and _frozen_stamps(out) == [], out
+    first = _at(now, days=1, minutes=30)
+    rc, out = _series([_page(first, lines), _page(_at(now), lines)])
+    assert rc == 0 and tabs.FROZEN_MARK + first in _gel_row(out, _at(now)), out
+
+
+def test_gel_whole_hour_countdown_tolerates_its_resolution():
+    now = _now()
+    lines = ["Resets in 4 hr"]
+    rc, out = _series([_page(_at(now, minutes=30), lines), _page(_at(now), lines)])
+    assert rc == 0 and _frozen_stamps(out) == [], out
+    first = _at(now, hours=1, minutes=30)
+    rc, out = _series([_page(first, lines), _page(_at(now), lines)])
+    assert rc == 0 and tabs.FROZEN_MARK + first in _gel_row(out, _at(now)), out
+
+
+def test_gel_finest_unit_sets_the_resolution_of_a_mixed_page():
+    # MiniMax prints three countdowns at once; the finest (minutes) is the one that
+    # must move. Reading the page at its coarsest unit would blind it for a day.
+    now = _now()
+    first = _at(now, minutes=30)
+    lines = ["Resets in 5 d 9 hr", "Resets in 8 hr 6 min"]
+    rc, out = _series([_page(first, lines), _page(_at(now), lines)])
+    assert rc == 0 and tabs.FROZEN_MARK + first in _gel_row(out, _at(now)), out
+
+
+def test_gel_page_without_a_countdown_is_unverifiable_with_a_hint_not_a_verdict():
+    # DeepSeek prints no countdown. Two identical readings 30 min apart cannot be
+    # proven frozen — and must not read as a fresh page either.
+    now = _now()
+    first, second = _at(now, minutes=30), _at(now)
+    for provider in ("deepseek-payg", "openai-api-payg"):
+        rc, out = _series([_page(first, DEEPSEEK_PAGE, provider),
+                           _page(second, DEEPSEEK_PAGE, provider)])
+        assert rc == 0, out
+        assert _frozen_stamps(out) == [], out
+        assert f"{tabs.FROZEN_LINE}aucun" in out.splitlines(), out
+        for stamp in (first, second):
+            assert tabs.UNVERIFIABLE_MARK in _gel_row(out, stamp), out
+        line = _age_row(out, provider)
+        assert tabs.UNVERIFIABLE_MARK + tabs.NO_CLOCK_NOTE in line, out
+        assert "1 état du texte en 48 h (2 relevés)" in line, out       # the comment's hint
+        assert "0 min" in line, out          # unverifiable: the row's age, not a figure's
+
+
+def test_gel_hint_counts_the_states_and_the_readings_it_really_saw_in_48_hours():
+    # A page that does move gets a hint above 1 — a count, never a verdict: a page
+    # with one state may simply have nothing new to say.
+    now = _now()
+    rc, out = _series([_page(_at(now, minutes=45), ["Total cost", "$100.00"], "deepseek-payg"),
+                       _page(_at(now, minutes=30), ["Total cost", "$100.01"], "deepseek-payg"),
+                       _page(_at(now, minutes=15), ["Total cost", "$100.01"], "deepseek-payg")])
+    assert rc == 0 and _frozen_stamps(out) == [], out
+    assert "2 états du texte en 48 h (3 relevés)" in _age_row(out, "deepseek-payg"), out
+    # The window is 48 h: a reading older than that is no state of the page today.
+    rc, out = _series([_page(_at(now, days=3), ["Total cost", "$99.00"], "deepseek-payg"),
+                       _page(_at(now, minutes=15), ["Total cost", "$100.01"], "deepseek-payg")])
+    assert rc == 0, out
+    assert "1 état du texte en 48 h (1 relevé)" in _age_row(out, "deepseek-payg"), out
+
+
+def test_gel_first_reading_ever_is_neither_frozen_nor_fresh():
+    # One reading of a page that HAS a countdown: the series has nothing to compare.
+    now = _now()
+    rc, out = _series([_page(_at(now), MM_COUNTDOWN)])
+    assert rc == 0, out
+    assert _frozen_stamps(out) == [] and tabs.UNVERIFIABLE_MARK not in out, out
+
+
+def test_gel_a_manual_log_row_carries_no_page_text_and_is_not_judged():
+    # `log` writes values a human read, not a page: "the page prints no countdown"
+    # would be a claim nobody measured.
+    rc, out = _series([{"ts": _at(_now()), "provider": "chatgpt-pro", "values": {"pct": "42"}}])
+    assert rc == 0, out
+    assert _frozen_stamps(out) == [] and tabs.UNVERIFIABLE_MARK not in out, out
+
+
+def test_gel_a_failed_or_empty_reading_is_not_judged():
+    # A reading that failed, or one whose text is empty, says nothing about the page:
+    # neither "frozen" nor "the page prints no countdown", and it is no text state.
+    now = _now()
+    failed, empty = _at(now, minutes=15), _at(now, minutes=10)
+    rc, out = _series([_page(_at(now, minutes=30), DEEPSEEK_PAGE, "deepseek-payg"),
+                       _page(_at(now), DEEPSEEK_PAGE, "deepseek-payg"),
+                       {"ts": failed, "provider": "deepseek-payg", "status": "error",
+                        "lines": ["net::ERR_TIMED_OUT"], "provenance": "verbatim tab-06"},
+                       _page(empty, [], "deepseek-payg")])
+    assert rc == 0, out
+    for stamp in (failed, empty):
+        assert tabs.UNVERIFIABLE_MARK not in _gel_row(out, stamp), out
+        assert tabs.FROZEN_MARK not in _gel_row(out, stamp), out
+    assert "1 état du texte en 48 h (2 relevés)" in _age_row(out, "deepseek-payg"), out
+
+
+def test_gel_announced_reset_already_passed_freezes_the_page_from_its_first_reading():
+    # z.ai prints no relative countdown, but an instant: a page still announcing a
+    # reset that happened is frozen. The instant carries no offset, so it counts as
+    # passed only once the reading is ZONE_SLACK past it — sound in every zone.
+    now = _now()
+    # The text is the same on all three; the instant counts as passed only from the
+    # second reading's clock: the first has no verdict, the others are dated from it.
+    first, second, third = _at(now, hours=18), _at(now, hours=17), _at(now)
+    lines = ["Quota de 5 heures", _zai_reset(now - timedelta(hours=30))]   # passed 17 h 55 ago
+    rc, out = _series([_page(first, lines, "zai-glm-coding"), _page(second, lines, "zai-glm-coding"),
+                       _page(third, lines, "zai-glm-coding")])
+    assert rc == 0, out
+    assert tabs.FROZEN_MARK not in _gel_row(out, first), out        # not yet passed
+    for stamp in (second, third):
+        assert f"{tabs.FROZEN_MARK}{first}" in _gel_row(out, stamp), out
+    assert tabs.UNVERIFIABLE_MARK not in out, out
+    line = _age_row(out, "zai-glm-coding")
+    assert tabs.WHY_RESET_PASSED in line and f"{tabs.FROZEN_MARK}{first}" in line, out
+    assert "18 h" in line and "la ligne a 0 min" in line, out
+
+
+def test_gel_an_announced_reset_still_ahead_proves_nothing_on_an_unchanged_text():
+    # An instant still ahead proves nothing. The first reading of a text is clean —
+    # the text is new; the SAME text read again cannot be verified. Read as a clock,
+    # an instant ahead kept z.ai's and Qwen's rows clean on runs of one unchanged
+    # text hundreds of readings long (review of #1897).
+    now = _now()
+    lines = ["Quota de 5 heures", _zai_reset(now + timedelta(days=1))]
+    first, second = _at(now, hours=1), _at(now)
+    rc, out = _series([_page(first, lines, "zai-glm-coding"),
+                       _page(second, lines, "zai-glm-coding")])
+    assert rc == 0, out
+    assert _frozen_stamps(out) == [], out                     # never frozen on it
+    row = _gel_row(out, first)
+    assert tabs.UNVERIFIABLE_MARK not in row and tabs.FROZEN_MARK not in row, out
+    assert tabs.UNVERIFIABLE_MARK in _gel_row(out, second), out
+    line = _age_row(out, "zai-glm-coding")
+    assert tabs.UNVERIFIABLE_MARK + tabs.AHEAD_NOTE in line, out
+    assert tabs.NO_CLOCK_NOTE not in line, out     # the page DOES print a reset time
+    assert "1 état du texte en 48 h (2 relevés)" in line, out        # the same hint
+    assert f"{tabs.FROZEN_LINE}aucun" in out.splitlines(), out
+
+
+def test_gel_a_page_printing_only_an_instant_is_clean_while_its_text_changes():
+    # The instant is ahead on all three readings and the rest of the page moves
+    # between them: each reading is the first of its text — none reads unverifiable.
+    now = _now()
+    reset = _zai_reset(now + timedelta(days=1))
+    rc, out = _series([_page(_at(now, minutes=30), ["Quota de 5 heures", "11 %", reset], "zai-glm-coding"),
+                       _page(_at(now, minutes=15), ["Quota de 5 heures", "12 %", reset], "zai-glm-coding"),
+                       _page(_at(now), ["Quota de 5 heures", "13 %", reset], "zai-glm-coding")])
+    assert rc == 0, out
+    assert _frozen_stamps(out) == [] and tabs.UNVERIFIABLE_MARK not in out, out
+
+
+def test_gel_one_text_goes_unverifiable_then_frozen_once_the_instant_passes():
+    # One run of one text: clean at its first reading, unverifiable while the
+    # instant is ahead, frozen — dated from the run's FIRST reading — once passed.
+    now = _now()
+    first, second, third = _at(now, hours=30), _at(now, hours=13), _at(now)
+    # Reset 20 h ago: counted passed 7 h 55 ago (12 h wait + 5 min of slack) — after
+    # the second reading, before the third.
+    lines = ["Quota de 5 heures", _zai_reset(now - timedelta(hours=20))]
+    rc, out = _series([_page(first, lines, "zai-glm-coding"), _page(second, lines, "zai-glm-coding"),
+                       _page(third, lines, "zai-glm-coding")])
+    assert rc == 0, out
+    assert tabs.UNVERIFIABLE_MARK not in _gel_row(out, first), out
+    assert tabs.FROZEN_MARK not in _gel_row(out, second), out
+    assert tabs.UNVERIFIABLE_MARK in _gel_row(out, second), out
+    assert f"{tabs.FROZEN_MARK}{first}" in _gel_row(out, third), out
+    assert _frozen_stamps(out) == [first] * 3, out          # row, age line, summary
+    line = _age_row(out, "zai-glm-coding")
+    assert tabs.WHY_RESET_PASSED in line and "1 j 6 h" in line and "la ligne a 0 min" in line, out
+
+
+def test_gel_a_single_reading_is_never_frozen_on_a_passed_instant_alone():
+    # A passed instant says the reset happened; only a SECOND reading of the same
+    # text says the page did not follow it.
+    now = _now()
+    rc, out = _series([_page(_at(now, hours=1), [_zai_reset(now - timedelta(hours=30))],
+                            "zai-glm-coding")])
+    assert rc == 0 and _frozen_stamps(out) == [], out
+
+
+def test_gel_passed_instant_is_dated_from_the_first_identical_PAGE_NOT_THE_FIRST_RESET():
+    # The reset instant is the same on two readings between which the rest of the page
+    # moved: the text that could not change any more is the second one's.
+    now = _now()
+    reset = _zai_reset(now - timedelta(hours=30))
+    lines_a = ["Quota de 5 heures", "11 %", reset]
+    lines_b = ["Quota de 5 heures", "12 %", reset]
+    third = _at(now, hours=1)
+    rc, out = _series([_page(_at(now, hours=18), lines_a, "zai-glm-coding"),
+                       _page(_at(now, hours=17), lines_b, "zai-glm-coding"),
+                       _page(third, lines_b, "zai-glm-coding")])
+    assert rc == 0, out
+    assert tabs.FROZEN_MARK not in _gel_row(out, _at(now, hours=18)), out
+    assert tabs.FROZEN_MARK not in _gel_row(out, _at(now, hours=17)), out
+    assert f"{tabs.FROZEN_MARK}{_at(now, hours=17)}" in _gel_row(out, third), out
+
+
+def test_gel_reset_instants_respect_the_zone_the_page_prints():
+    # "Will reset at … (UTC+8)": the offset the page prints is applied, never guessed.
+    # Each instant is the first SECOND at which a reading may call the reset passed.
+    assert _passed_from("Will reset at 2026-12-22 08:00:00 (UTC+8)") == (datetime(2026, 12, 22, 0, 5),)
+    assert _passed_from("Will reset at 2026-12-22 23:00:00 (UTC+8)") == (datetime(2026, 12, 22, 15, 5),)
+    assert _passed_from("Will reset at 2026-12-22 23:00:00 (UTC-5)") == (datetime(2026, 12, 23, 4, 5),)
+    # "UTC" printed: GEL_SLACK alone. None printed: the instant waits for
+    # TZ_BEHIND_MAX — the latest the wall time can be anywhere on Earth.
+    assert _passed_from("Will reset at 2099-01-12 00:00:00 (UTC)") == (datetime(2099, 1, 12, 0, 5),)
+    assert _passed_from("Will reset at 2099-01-12 00:00:00") == (datetime(2099, 1, 12, 12, 5),)
+    # An offset the shape does not carry is not half-applied: the conservative wait.
+    assert _passed_from("Will reset at 2099-01-12 00:00:00 (UTC+5:30)") == (datetime(2099, 1, 12, 12, 5),)
+    # A date the calendar refuses names no instant.
+    assert _passed_from("Will reset at 2099-02-30 00:00:00 (UTC)") == ()
+
+
+def test_gel_every_month_name_reads_as_its_month():
+    # The table lists accented and unaccented spellings: one read wrong (décembre as
+    # november, février as march) would date a freeze a month off — or never see it.
+    for month, name in enumerate(FR_MONTHS, 1):
+        instant = datetime(2027, month, 15, 19, 9)
+        assert tabs.page_clock([_zai_reset(instant)]) == ((), (instant + ZONE_SLACK,)), (name,)
+    for name, month in (("fevrier", 2), ("aout", 8), ("decembre", 12)):
+        instant = datetime(2027, month, 16, 19, 9)
+        assert _passed_from(f"Heure de réinitialisation : 16 {name} 2027 à 19 h 09") == (
+            instant + ZONE_SLACK,), name
+    # The numeric form, day first: "16/01" cannot be a month.
+    instant = datetime(2027, 1, 16, 19, 9)
+    assert _passed_from("Heure de réinitialisation : 16/01/2027 19 h 09") == (instant + ZONE_SLACK,)
+    assert _passed_from("Heure de réinitialisation : 01/16/2027 19 h 09") == ()
+
+
+def test_gel_a_reset_given_as_a_date_is_passed_only_once_that_date_is_over():
+    # "Resets in 10 days on Jan 1, 2027 UTC" names a DAY: the reset may fall anywhere
+    # inside it. Midnight would freeze a page that still had 23 h 59 min to go.
+    assert _passed_from("Resets in 10 days on Jan 1, 2027 UTC") == (datetime(2027, 1, 2, 0, 5),)
+    assert _passed_from("Resets in 331 hours on Dec 20, 2026") == (datetime(2026, 12, 21, 12, 5),)
+    assert _passed_from("Limit resets on Dec 20, 2026") == (datetime(2026, 12, 21, 12, 5),)
+    # The countdown on the same line is still read: it is the page's faster clock.
+    assert tabs.page_clock(["Resets in 10 days on Jan 1, 2027 UTC"])[0] == ("10 days",)
+
+
+def test_gel_a_weekday_and_a_time_or_a_date_without_a_year_name_no_instant():
+    # claude.ai prints its WEEKLY anchor's wall time — behind the reading five days
+    # out of seven on a page that moves. Read as an instant on the real ledger, it
+    # froze a live page on 1 097 of 1 490 readings.
+    for line in ("Réinitialisation le vendredi 02:00",
+                 "Réinitialisation de votre limite hebdomadaire : vendredi 02:00 UTC+1",
+                 "Reset at 02:00"):
+        assert tabs.page_clock([line]) == ((), ()), (line, tabs.page_clock([line]))
+    # Copilot's walled page names a day and a month, no year: the year would be a
+    # guess — guessed on the ledger, it read January 2025 for a page announcing
+    # January 2027, and froze a healthy page.
+    for line in ("Limit resets on Jan 1 UTC.", "Limit resets on Dec 20."):
+        assert tabs.page_clock([line]) == ((), ()), (line, tabs.page_clock([line]))
+
+
+def test_gel_freeze_is_read_on_the_whole_ledger_not_only_the_days_window():
+    # A run that began before the `--days` cut is still dated from where it began.
+    now = _now()
+    first = _at(now, days=3)
+    rc, out = _series([_page(first, MM_COUNTDOWN), _page(_at(now), MM_COUNTDOWN)], days=1)
+    assert rc == 0, out
+    assert f"{tabs.FROZEN_MARK}{first}" in _gel_row(out, _at(now)), out
+    line = _age_row(out, "minimax-coding")
+    assert "3 j" in line and "FIGURE PÉRIMÉE (> 48 h depuis le gel)" in line, out
+    # The PÉRIMÉS line still measures the ROWS, which are fresh.
+    assert f"{STALE_LINE}aucun" in out.splitlines(), out
+    # Rows silent for good AND frozen: one measure per line, never both labels.
+    silent = _at(now, days=2, hours=12)
+    rc, out = _series([_page(_at(now, days=5), MM_COUNTDOWN, "zai-glm-coding"),
+                       _page(silent, MM_COUNTDOWN, "zai-glm-coding")])
+    assert rc == 0, out
+    line = _age_row(out, "zai-glm-coding")
+    assert "FIGURE PÉRIMÉE (> 48 h depuis le gel)" in line and "PÉRIMÉ (> 48 h)" not in line, out
+    assert f"{STALE_LINE}zai-glm-coding" in out, out          # the row is 2 d 12 h silent
+
+
+def test_gel_runs_are_read_in_instant_order_whatever_the_file_order():
+    # A backfilled old reading must not become the "first" of a later run.
+    now = _now()
+    first = _at(now, minutes=30)
+    rc, out = _series([_page(_at(now), MM_COUNTDOWN), _page(first, MM_COUNTDOWN)])
+    assert rc == 0, out
+    assert f"{tabs.FROZEN_MARK}{first}" in _gel_row(out, _at(now)), out
+    assert tabs.FROZEN_MARK not in _gel_row(out, first), out
+
+
+def test_gel_the_summary_names_the_frozen_providers_oldest_freeze_first():
+    now = _now()
+    zai_since, mm_since = _at(now, hours=3), _at(now, minutes=30)
+    rc, out = _series([_page(zai_since, ["Resets in 4 hr 35 min"], "zai-glm-coding"),
+                       _page(_at(now), ["Resets in 4 hr 35 min"], "zai-glm-coding"),
+                       _page(mm_since, MM_COUNTDOWN), _page(_at(now), MM_COUNTDOWN)])
+    assert rc == 0, out
+    assert (f"{tabs.FROZEN_LINE}zai-glm-coding ({tabs.FROZEN_MARK}{zai_since}), "
+            f"minimax-coding ({tabs.FROZEN_MARK}{mm_since})") in out, out
+
+
+def test_gel_an_undated_row_is_shown_without_a_verdict():
+    # Not a reading the series can place in a run: no label either way, and the
+    # provider's age stays the dated row's.
+    now = _now()
+    dated = _at(now, minutes=30)
+    rc, out = _series([_page(dated, MM_COUNTDOWN),
+                       {"provider": "minimax-coding", "status": "ok", "lines": MM_COUNTDOWN}])
+    assert rc == 0, out
+    undated = next(l for l in out.splitlines() if l.startswith("?"))
+    assert tabs.FROZEN_MARK not in undated and tabs.UNVERIFIABLE_MARK not in undated, out
+    assert tabs.FROZEN_MARK not in _gel_row(out, dated), out
+    assert "30 min" in _age_row(out, "minimax-coding"), out
+
+
+def test_gel_json_is_the_rows_themselves():
+    # `--json` is what other tools read: the verdicts stay in the text, never in it.
+    now = _now()
+    rows = [_page(_at(now, minutes=30), MM_COUNTDOWN), _page(_at(now), MM_COUNTDOWN),
+            _page(_at(now), DEEPSEEK_PAGE, "deepseek-payg")]
+    _with_ledger(rows)
+    rc, out = _run(tabs.cmd_series, provider=None, days=None, json=True)
+    assert rc == 0, out
+    assert json.loads(out) == rows, out
+    assert tabs.FROZEN_MARK not in out and tabs.UNVERIFIABLE_MARK not in out, out
+
+
+def test_gel_marks_reach_the_last_line_on_a_cp1252_stream():
+    # The new labels — É, the hint's French sentence — are the cp1252 trap's own prey:
+    # a seat redirecting to a file must still get the FIGÉS line.
+    now = _now()
+    _with_ledger([_page(_at(now, minutes=30), MM_COUNTDOWN), _page(_at(now), MM_COUNTDOWN),
+                  _page(_at(now), DEEPSEEK_PAGE, "deepseek-payg")])
+    p = _child(_SCRIPT, "series", "--ledger", tabs.READINGS)
+    out = p.stdout.decode("cp1252", errors="replace")
+    assert p.returncode == 0, out[-900:]
+    assert tabs.FROZEN_MARK + _at(now, minutes=30) in out, out[-900:]
+    assert tabs.UNVERIFIABLE_MARK + tabs.NO_CLOCK_NOTE in out, out[-900:]
+    assert "1 état du texte en 48 h (1 relevé)" in out, out[-900:]
+    assert f"{tabs.FROZEN_LINE}minimax-coding" in out, out[-900:]
 
 
 # --- the output must survive the stream it prints to ---------------------------
