@@ -86,7 +86,7 @@ roosync_messages(action:"inbox", status:"unread", priority:"HIGH", limit:30)    
 ### Phase 2 — Santé infra
 
 ```bash
-curl -s --max-time 6 http://127.0.0.1:3000/health        # HUB (local)
+curl -s --max-time 6 http://127.0.0.1:3000/health  # HUB ; lent : relay-diagnosis-protocol.md
 curl -s --max-time 6 http://192.168.0.46:3000/health     # RELAIS (pas le hub)
 curl -s -m 8 -o /dev/null -w '%{http_code}\n' https://models.myia.io/health  # WAN
 docker ps --format '{{.Names}}\t{{.Status}}'
