@@ -38,6 +38,7 @@ import {
   NOTICE_HEADER,
   applyNativeSubstitutionNotice,
   noticeFromHeaderValue,
+  noticePolicyForIngress,
 } from "./failover-stream-notice.js";
 import {
   NATIVE_SUBSTITUTION_NOTICE_HEAD,
@@ -569,6 +570,28 @@ describe("#1259 C — applyNativeSubstitutionNotice", () => {
       // The content is EXACTLY the model's own (#229).
       expect(((await res.json()) as any).content).toEqual([{ type: "text", text: "Hello" }]);
     }
+  });
+
+  test("#1875 — /v1/messages with `x-claudish-notice: header`: the substitution notice rides the header, body byte-identical", async () => {
+    const c = {};
+    setNativeSubstitutionForNotices(c, SUB);
+    const policy = noticePolicyForIngress("/v1/messages", "header");
+    expect(policy.inContent).toBe(false);
+    const streaming = new Response(streamFrom(TEXT_STREAM), { status: 200 });
+    const res = await applyNativeSubstitutionNotice(streaming, c, policy, true);
+    expect(noticeFromHeaderValue(res.headers.get(NOTICE_HEADER)!)).toBe(NOTICE);
+    expect(await drain(res.body as ReadableStream<Uint8Array>)).toBe(TEXT_STREAM);
+    // Without the opt-in the same route still gets the in-content block 0.
+    const c2 = {};
+    setNativeSubstitutionForNotices(c2, SUB);
+    const plain = await applyNativeSubstitutionNotice(
+      new Response(streamFrom(TEXT_STREAM), { status: 200 }),
+      c2,
+      noticePolicyForIngress("/v1/messages"),
+      true
+    );
+    expect(plain.headers.get(NOTICE_HEADER)).toBeNull();
+    expect(await drain(plain.body as ReadableStream<Uint8Array>)).toContain(NOTICE);
   });
 
   test("header channel: a failover notice already set is kept, this one follows it", async () => {

@@ -205,6 +205,7 @@ import {
   applyFailoverNotices,
   applyNativeSubstitutionNotice,
   carryNoticeHeader,
+  NOTICE_CHANNEL_HEADER,
   noticePolicyForIngress,
 } from "./handlers/shared/failover-stream-notice.js";
 import {
@@ -3986,7 +3987,9 @@ export async function createProxyServer(
 
   // Failover/recovery notices: applyFailoverNotices() in
   // failover-stream-notice.ts, applied per route through noticePolicyForIngress —
-  // content on /v1/messages, response header on /v1/chat/completions (#229).
+  // content on /v1/messages, response header on /v1/chat/completions (#229);
+  // a request carrying `x-claudish-notice: header` takes the header channel on
+  // either route (#1875).
 
   // Fork extension: hostname binding + remote address tracking
   const hostnameConfig = createHostnameConfig(options.hostname);
@@ -4700,7 +4703,7 @@ export async function createProxyServer(
         isNoFailoverRequest(c) ? null : requestRole,
         sessionKey,
         body.stream === true,
-        noticePolicyForIngress(c.req.path),
+        noticePolicyForIngress(c.req.path, c.req.header(NOTICE_CHANNEL_HEADER)),
         requestBucket,
         servedStepForNotices(c, requestRole) // #431 CR B1: name the step that actually served
       );
@@ -4709,7 +4712,7 @@ export async function createProxyServer(
       const rerouteNoticed = await applyNativeSubstitutionNotice(
         noticed,
         c,
-        noticePolicyForIngress(c.req.path),
+        noticePolicyForIngress(c.req.path, c.req.header(NOTICE_CHANNEL_HEADER)),
         body.stream === true
       );
       // The `await` is load-bearing (218c3586): `return promise` hands it back
@@ -4955,7 +4958,7 @@ export async function createProxyServer(
         isNoFailoverRequest(c) ? null : requestRole,
         extractSessionKey(anthropicBody),
         wantsStream,
-        noticePolicyForIngress(c.req.path),
+        noticePolicyForIngress(c.req.path, c.req.header(NOTICE_CHANNEL_HEADER)),
         requestBucket,
         servedStepForNotices(c, requestRole) // #431 CR B1: name the step that actually served
       );
@@ -4965,7 +4968,7 @@ export async function createProxyServer(
       response = await applyNativeSubstitutionNotice(
         response,
         c,
-        noticePolicyForIngress(c.req.path),
+        noticePolicyForIngress(c.req.path, c.req.header(NOTICE_CHANNEL_HEADER)),
         wantsStream
       );
 

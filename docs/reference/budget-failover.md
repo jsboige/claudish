@@ -406,7 +406,10 @@ recovered silently.
    described above bounds the in-content banner alone; a header response leaves its mark untouched,
    so a session's first `/v1/messages` banner still fires after any number of header responses. The
    one notice still keyed on a session there is the recovery note — once per session, no unit of the
-   shared budget spent, never sent to an anonymous header (#1578 A).
+   shared budget spent, never sent to an anonymous header (#1578 A). Any client on EITHER ingress
+   opts into this header channel with `x-claudish-notice: header` (#1875) — the notice then goes to
+   `x-claudish-failover-notice` and never rides the content; other values, or no header, change
+   nothing.
 
 3. **Recovery** (`buildFailoverNotice` / `buildStreamRecoveryText`, same two channels). When a role
    returns to nominal, a symmetric notice fires. Detection is the auto-arm TTL probe (no background
