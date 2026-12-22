@@ -109,14 +109,9 @@ def lane_of(machine, session, folders, cache, seats):
     session map of the lane board, else its first folder. A worktree folder never beats a seat."""
     if (machine, session) in board.SESSION_FOLDS:
         return machine + ':' + board.SESSION_FOLDS[(machine, session)]
-    declared = {seat.split(':', 1)[1].lower(): seat for seat in seats if seat.startswith(machine + ':')}
-    counts = collections.Counter()
-    for name, n in folders:
-        name = board.FOLDS.get((machine, name), name)
-        if name.lower() in declared:
-            counts[declared[name.lower()]] += n
-    if counts:
-        return counts.most_common(1)[0][0]
+    seat = board.worked_seat(machine, session, folders, seats)
+    if seat:
+        return seat
     first = None if (machine + ':' + session) in cache or not folders else folders[0][0]
     return board.seat_for({'machine': machine, 'session8': session, 'workspace': first}, cache)
 
@@ -174,10 +169,11 @@ def build(db, now, hours, cache, seats):
             read[0]['lane'] = lane_of(machine or '(machine absente)', session, read[1], cache, seats)
             sessions.append(read[0])
     for s in sessions:
-        # the lane has already gone on in a newer session: nothing to ask of this one
+        # the lane has already gone on in a newer session: nothing to ask of this one, but what it
+        # was stays readable, because that is why the lane was asked to move
         newer = [o for o in sessions if o['lane'] == s['lane'] and o['born'] >= s['last'] and o is not s]
         if newer and board.is_lane(s['lane']):
-            s['flags'] = ['remplacée par ' + max(newer, key=lambda o: o['born'])['session']]
+            s['flags'].append('remplacée par ' + max(newer, key=lambda o: o['born'])['session'])
     sessions.sort(key=lambda s: (-s['condensations'], s['lane'], s['session']))
     newest = db.execute('SELECT MAX(t) FROM req WHERE t<=?', (until,)).fetchone()[0]
     silent = db.execute('SELECT machine, MAX(t) FROM req WHERE machine IS NOT NULL AND t<=? GROUP BY machine '
@@ -240,7 +236,8 @@ def render(data, minimum=2, lane=None):
     if data['malformed']:
         lines.append('Lignes illisibles dans le registre : %d.' % data['malformed'])
     lines.append('Plancher = contexte qui reste après une condensation, à la naissance puis dans la fenêtre. '
-                 '« plancher monté » : une session neuve condenserait moins. « rythme » : au moins 5 par heure active.')
+                 '« plancher monté » : une session neuve condenserait moins. « rythme » : au moins 5 par heure active, '
+                 'après une heure active au moins. « remplacée » : la lane continue dans une session plus récente.')
     return '\n'.join(lines) + '\n'
 
 

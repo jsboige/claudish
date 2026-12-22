@@ -147,6 +147,13 @@ class Reading(Base):
         self.assertEqual((one['floor_birth'], one['floor_now']), (70000, 100000))
         self.assertEqual(one['flags'], ['plancher monté'])
 
+    def test_the_birth_floor_is_the_middle_of_the_first_three(self):
+        # a session opened by one low condensation has not climbed: 100 k is its floor from the second on
+        early = [line(m, c) for m, c in ((700, 200000), (690, 70000), (680, 200000), (670, 100000), (660, 200000), (650, 110000))]
+        one = self.only(early + condensing(3, floor=100000, start=100))
+        self.assertEqual((one['floor_birth'], one['floor_now']), (100000, 100000))
+        self.assertEqual(one['flags'], [])
+
     def test_a_later_request_is_not_in_the_window(self):
         one = self.only(condensing(2) + condensing(2, start=-10))
         self.assertEqual((one['condensations'], one['condensations_total']), (2, 2))
@@ -186,7 +193,8 @@ class Reading(Base):
 
     def test_a_session_the_lane_has_left_is_marked_replaced(self):
         later = [line(60, 90000, session='bbbbbbbb'), line(5, 95000, session='bbbbbbbb')]
-        self.assertEqual(self.first_flags(later), ['remplacée par bbbbbbbb'])
+        self.assertEqual(self.first_flags(later), ['plancher monté', 'remplacée par bbbbbbbb'])
+        self.assertIn('plancher monté, remplacée par bbbbbbbb', s.render(s.build(self.db, NOW, 3, {}, {})))
 
     def test_a_later_session_of_another_lane_replaces_nothing(self):
         self.assertEqual(self.first_flags([line(5, 95000, session='dddddddd', cwd_tail='vllm')]), ['plancher monté'])
