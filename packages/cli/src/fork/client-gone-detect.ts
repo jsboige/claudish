@@ -187,6 +187,22 @@ export async function probeClientGoneDetection(
 }
 
 /**
+ * What the boot line starts with. Exported so that a test which counts a
+ * REQUEST's `[ClientGone]` lines can leave this one out: it carries the same
+ * tag, but it says something about the runtime (#1654).
+ */
+export const CLIENT_GONE_PROBE_LINE = "[ClientGone] runtime capability";
+
+/** The line the boot probe prints for any verdict other than "detected". */
+export function probeVerdictLine(v: ClientGoneDetection): string {
+  return `${CLIENT_GONE_PROBE_LINE} ${v} — a stream:false client's departure is ${
+    v === "undetected"
+      ? "not visible before the first write on this runtime (bun < 1.4); cancellation is INERT until the image moves to bun >= 1.4"
+      : "unmeasured"
+  } (#1209 2/2)`;
+}
+
+/**
  * Boot entry: measure in the background, publish the verdict, say it out loud
  * only when the capability is missing (a healthy capability is not news; a
  * silent inertness is how #1209 survives a "fixed" deploy).
@@ -200,14 +216,7 @@ export function startClientGoneDetectionProbe(env: NodeJS.ProcessEnv = process.e
     .then((v) => {
       verdict = v;
       if (v === "detected") return;
-      log(
-        `[ClientGone] runtime capability ${v} — a stream:false client's departure is ${
-          v === "undetected"
-            ? "not visible before the first write on this runtime (bun < 1.4); cancellation is INERT until the image moves to bun >= 1.4"
-            : "unmeasured"
-        } (#1209 2/2)`,
-        true // forceConsole — operational event, the fleet-verification grep
-      );
+      log(probeVerdictLine(v), true); // forceConsole — operational event, the fleet-verification grep
     })
     .catch(() => {
       verdict = "error:probe";
