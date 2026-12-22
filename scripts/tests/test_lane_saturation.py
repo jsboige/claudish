@@ -191,6 +191,19 @@ class Reading(Base):
     def test_a_later_session_of_another_lane_replaces_nothing(self):
         self.assertEqual(self.first_flags([line(5, 95000, session='dddddddd', cwd_tail='vllm')]), ['plancher monté'])
 
+    def test_sessions_without_a_lane_do_not_replace_each_other(self):
+        # each basket gathers sessions of several lanes: the newest one says nothing about the others
+        lines = []
+        baskets = ({'cwd_tail': None}, {'cwd_tail': '.tmp'}, {'machine': None, 'cwd_tail': 'docs'})
+        for i, change in enumerate(baskets):
+            old, new = ({**change, 'session': name + str(i)} for name in ('older00', 'newer00'))
+            lines += condensing(3, floor=70000, start=900, **old) + condensing(4, floor=110000, start=170, **old)
+            lines += [line(m, 90000, **new) for m in (60, 5)]
+        data = {x['session']: x for x in self.read(lines)['sessions']}
+        for i, lane in enumerate(('m1:(non attribué)', 'm1:(workspace illisible: .tmp)', '(machine absente):docs')):
+            self.assertEqual([data[name + str(i)]['lane'] for name in ('older00', 'newer00')], [lane, lane])
+            self.assertEqual(data['older00%d' % i]['flags'], ['plancher monté'], lane)
+
     def test_a_session_that_runs_beside_the_first_replaces_nothing(self):
         beside = [line(150, 90000, session='cccccccc'), line(5, 95000, session='cccccccc')]
         self.assertEqual(self.first_flags(beside), ['plancher monté'])

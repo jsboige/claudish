@@ -113,6 +113,11 @@ def fold(machine, workspace, session):
     return workspace or '(non attribué)'
 
 
+def is_lane(seat):
+    """False for the baskets that gather requests of several lanes: two sessions there are not one lane."""
+    return not ('(non attribué)' in seat or '(workspace illisible:' in seat or seat.startswith('(machine absente):'))
+
+
 def merge_sessions(cache, sessions, now=None, declared=None):
     """Fold one pass of session folders into the cache.
 
@@ -221,7 +226,7 @@ def aggregate(rows, cache, now):
                 sessions[(r.get('machine'), r['session8'])].append(r)
             models[(r.get('role') or '?', r.get('provider') or '?', r.get('model_served') or '?')] += 1
             providers[(r.get('provider') or '?', r.get('model_served') or '?')] += 1
-        sats = [] if '(non attribué)' in seat or '(workspace illisible:' in seat or seat.startswith('(machine absente):') else [(sid, saturation(rs), max(r['_time'] for r in rs)) for sid,rs in sessions.items()]
+        sats = [] if not is_lane(seat) else [(sid, saturation(rs), max(r['_time'] for r in rs)) for sid,rs in sessions.items()]
         sats = [(sid,s,last) for sid,s,last in sats if s]
         sats.sort(key=lambda x:x[2], reverse=True)
         ctx = sum(sum(int(r.get(k) or 0) for k in ('in','cache_read','cache_create')) for r in items)

@@ -176,7 +176,7 @@ def build(db, now, hours, cache, seats):
     for s in sessions:
         # the lane has already gone on in a newer session: nothing to ask of this one
         newer = [o for o in sessions if o['lane'] == s['lane'] and o['born'] >= s['last'] and o is not s]
-        if newer:
+        if newer and board.is_lane(s['lane']):
             s['flags'] = ['remplacée par ' + max(newer, key=lambda o: o['born'])['session']]
     sessions.sort(key=lambda s: (-s['condensations'], s['lane'], s['session']))
     newest = db.execute('SELECT MAX(t) FROM req WHERE t<=?', (until,)).fetchone()[0]
