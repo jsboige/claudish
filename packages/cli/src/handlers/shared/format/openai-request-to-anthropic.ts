@@ -19,6 +19,8 @@
  * body rather than killing the request (never-hang priority).
  */
 
+import { log } from "../../../logger.js";
+
 /** Anthropic image source. */
 function imageSourceFromImageUrl(url: string): any {
   // data:[<mediatype>][;base64],<data>
@@ -124,6 +126,67 @@ function mapTools(tools: any[] | undefined): any[] | undefined {
     out.push(tool);
   }
   return out.length ? out : undefined;
+}
+
+/**
+ * #1872 — the value a client wrote under `chat_template_kwargs.reasoning_effort`
+ * is the endpoint's OWN depth knob, not OpenAI's budget knob. The converter
+ * below must not fold it into the #435 `thinking` budget ladder (it would size
+ * an Anthropic `budget_tokens` out of a depth ask), and it must not drop it
+ * either (measured 22/12: the local engine reads this field alone, so through
+ * the hub `reasoning_effort: low` cost 296 output tokens where the engine alone
+ * spent 117). ComposedHandler writes it back verbatim, on the OpenAI wire of a
+ * custom endpoint only (composed-handler.ts, step 5a-ter).
+ *
+ * CARRIAGE: nothing is attached to the converted body — that object IS what the
+ * native lane serializes to api.anthropic.com and what the capture writes. The
+ * route puts the client's verbatim value in the Hono Context (proxy-server.ts,
+ * `/v1/chat/completions`, right after the conversion) under this exported
+ * CONTEXT KEY, and ComposedHandler reads it there, on the OpenAI wire of a
+ * custom endpoint only (composed-handler.ts, step 5a-ter). The converted body
+ * keeps exactly today's shape and bytes, for every lane, and the cascade may
+ * clone it freely.
+ */
+export const CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_CONTEXT_KEY =
+  "claudishClientChatTemplateReasoningEffort";
+
+/**
+ * #1872 — the tokens carried, exactly as spelled. The union of the two effort
+ * tables this fork already owns: the #435 budget ladder below
+ * (`effortBudget`) and the #667 depth ladder (`EFFORT_TARGET_LADDER`,
+ * composed-handler.ts). Anything else is "unknown": dropped with a log line,
+ * never thrown, never refused — the engine's own default applies. The client's
+ * string is carried verbatim, so `HIGH` is unknown too: the knob is the
+ * engine's, its levels are lowercase, and rewriting a client's value is how a
+ * proxy starts answering a question nobody asked.
+ */
+export const CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_LEVELS: ReadonlySet<string> = new Set([
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+
+/**
+ * #1872 — read the client's `chat_template_kwargs.reasoning_effort` off the
+ * ORIGINAL OpenAI body (the converted body carries nothing of it). Returns the
+ * value to write, or `undefined` when there is nothing to carry.
+ */
+export function readClientChatTemplateReasoningEffort(openai: {
+  chat_template_kwargs?: { reasoning_effort?: unknown; [key: string]: unknown };
+  [key: string]: unknown;
+}): string | undefined {
+  const raw = openai?.chat_template_kwargs?.reasoning_effort;
+  if (raw === undefined) return undefined;
+  if (typeof raw === "string" && CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_LEVELS.has(raw)) {
+    return raw;
+  }
+  log(
+    `[Effort] unrecognized chat_template_kwargs.reasoning_effort ${JSON.stringify(raw)?.slice(0, 64)} dropped at the OpenAI ingress — serving without it (#1872)`
+  );
+  return undefined;
 }
 
 /**

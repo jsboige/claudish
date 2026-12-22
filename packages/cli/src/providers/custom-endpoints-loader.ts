@@ -180,6 +180,7 @@ function buildSimpleHandler(
       tokenStrategy: "delta-aware",
       omitReasoningContent: ep.omitReasoningContent,
       effortTarget: ep.effortTarget,
+      reasoningEffortKnob: { thinkingOff: ep.reasoningEffortOff },
       maxOutputTokens: ep.maxOutputTokens,
       contextLimit: getDeclaredContextLimit(ctx.provider.name),
       derivedContextLimit: getDerivedContextLimit(ctx.provider.name),
@@ -226,6 +227,7 @@ function buildComplexHandler(
       return new ComposedHandler(transport, ctx.targetModel, finalModel, ctx.port, {
         adapter,
         effortTarget: ep.effortTarget,
+        reasoningEffortKnob: { thinkingOff: ep.reasoningEffortOff },
         maxOutputTokens: ep.maxOutputTokens,
         contextLimit: getDeclaredContextLimit(ctx.provider.name),
         derivedContextLimit: getDerivedContextLimit(ctx.provider.name),
@@ -252,6 +254,7 @@ function buildComplexHandler(
         tokenStrategy: "delta-aware",
         omitReasoningContent: ep.omitReasoningContent,
         effortTarget: ep.effortTarget,
+        reasoningEffortKnob: { thinkingOff: ep.reasoningEffortOff },
         maxOutputTokens: ep.maxOutputTokens,
         contextLimit: getDeclaredContextLimit(ctx.provider.name),
         derivedContextLimit: getDerivedContextLimit(ctx.provider.name),

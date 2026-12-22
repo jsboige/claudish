@@ -200,7 +200,11 @@ import {
 } from "./fork/capability-vocabulary.js";
 import { executeWebSearch, executeWebFetch, isLowQualityWebContent, extractUrlFromWebContent, cleanRawWebContent } from "./handlers/shared/web-search-executor.js";
 import { messageStartUsage } from "./handlers/shared/stream-parsers/message-start-usage.js";
-import { convertOpenAIRequestToAnthropic } from "./handlers/shared/format/openai-request-to-anthropic.js";
+import {
+  CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_CONTEXT_KEY,
+  convertOpenAIRequestToAnthropic,
+  readClientChatTemplateReasoningEffort,
+} from "./handlers/shared/format/openai-request-to-anthropic.js";
 import { anthropicMessageToChatCompletion, createOpenAIChatStreamFromAnthropic } from "./handlers/shared/anthropic-to-openai.js";
 import {
   applyFailoverNotices,
@@ -4857,6 +4861,20 @@ export async function createProxyServer(
       }
 
       const anthropicBody = convertOpenAIRequestToAnthropic(openaiBody);
+      // #1872 — the client's depth knob is NOT folded into the converted body
+      // (its keys and bytes stay today's). It rides the Hono Context and is
+      // written back by ComposedHandler's 5a-ter on the OpenAI wire of a custom
+      // endpoint only — never to a built-in provider on the same wire. An
+      // unknown value is dropped with a debug log, never thrown.
+      const clientDepth = readClientChatTemplateReasoningEffort(openaiBody);
+      if (clientDepth !== undefined) {
+        // Hono's `Context` is generic over its Variables and this app declares
+        // none; the narrow `set` shape keeps the cast local.
+        (c as { set: (key: string, value: unknown) => void }).set(
+          CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_CONTEXT_KEY,
+          clientDepth
+        );
+      }
       const wantsStream = openaiBody.stream === true;
 
       // #317 option B — same admission as /v1/messages, on the OpenAI wire

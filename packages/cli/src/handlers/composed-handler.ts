@@ -37,6 +37,7 @@ import { filterIdentity } from "./shared/openai-compat.js";
 import { stripReasoningContent } from "./shared/format/openai-messages.js";
 import { countReplayedReasoningItems } from "../adapters/codex-api-format.js";
 import { resolveInlineSystemMessages } from "./shared/format/inline-system.js";
+import { CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_CONTEXT_KEY } from "./shared/format/openai-request-to-anthropic.js";
 import { createStreamingResponseHandler } from "./shared/stream-parsers/openai-sse.js";
 import { createResponsesStreamHandler } from "./shared/stream-parsers/openai-responses-sse.js";
 import { createAnthropicPassthroughStream } from "./shared/stream-parsers/anthropic-sse.js";
@@ -407,6 +408,30 @@ export interface ComposedHandlerOptions {
    * an unrecognized value is dropped with a log line, never thrown (#667 AC5).
    */
   effortTarget?: "chat_template_kwargs.reasoning_effort";
+
+  /**
+   * #1872 — the endpoint reads its depth from `chat_template_kwargs.
+   * reasoning_effort` and has NO `enable_thinking` in its chat template, so
+   * "thinking off" has to be written as a depth level (the endpoint names it).
+   * Presence of this object is the lane gate: the custom-endpoint loader sets
+   * it on the OpenAI-wire transports only (simple `openai`, complex `openai`
+   * and `litellm`), never on an Anthropic-wire transport, and no built-in
+   * provider receives it — a built-in provider speaks `openai-sse` too, and
+   * the wire alone must not carry the client's field to it.
+   *
+   * Precedence on the wire, lowest first:
+   *   option's `thinkingOff`  <  the client's explicit value  <  a value
+   * already on the body. In practice the last clause is #667's mapping: the
+   * client value rides the OpenAI-ingress Context key (a lane that emits no
+   * `output_config.effort`, so the two never meet there), and the option level
+   * applies to a native "thinking off" ask where #667 may already have mapped
+   * an effort. The off level is written ONLY when the client asked thinking
+   * off AND #783 actually wrote its switch in this same call — a dialect that
+   * already encoded the off-switch keeps full ownership (#783 AC3c), and the
+   * skips are #783's too (`omitReasoningContent` and friends). Independent of
+   * `effortTarget`: arming one never implies the other.
+   */
+  reasoningEffortKnob?: { thinkingOff?: string };
 }
 
 /**
@@ -1062,6 +1087,7 @@ export class ComposedHandler implements ModelHandler {
     // `extra_forbidden` family) are skipped: they reject unknown top-level
     // fields, and a client's reasoning preference is never worth failing a
     // turn over.
+    let offSwitchWritten = false;
     if (this.resolveStreamFormat() === "openai-sse" && !this.options.omitReasoningContent) {
       if ((claudeRequest as any)?.thinking?.type === "disabled") {
         const payload = requestPayload as any;
@@ -1072,9 +1098,72 @@ export class ComposedHandler implements ModelHandler {
         if (!alreadyEncoded) {
           const prior = payload.chat_template_kwargs ?? {};
           payload.chat_template_kwargs = { ...prior, enable_thinking: false };
+          offSwitchWritten = true;
           log(
             `[Thinking] client asked thinking off -> chat_template_kwargs.enable_thinking=false (${this.provider.displayName})`
           );
+        }
+      }
+    }
+
+    // 5a-ter. #1872 — the depth knob itself. The OpenAI ingress does not fold
+    // a client's `chat_template_kwargs.reasoning_effort` into the #435 budget
+    // ladder: it is the engine's own depth setting, handed back unchanged. It
+    // rides the Hono Context (set by the /v1/chat/completions route after
+    // conversion, under CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_CONTEXT_KEY) and
+    // is written here, after #667 and #783 so nothing clobbers it.
+    //
+    // The LANE gate comes first: the custom endpoint's knob object, which the
+    // loader creates on its three OpenAI-wire construction sites only. A
+    // built-in provider speaks the same wire and gets NO new field — the
+    // issue's stop condition. Then #783's two guards: the wire (the OpenAI
+    // ingress sets the key for whatever model the request routes to, so keying
+    // on the key alone would hand `chat_template_kwargs` to an anthropic-sse or
+    // gemini-sse endpoint) and the strict-schema skip. A request from the
+    // native /v1/messages lane carries no key at all, so this block is inert
+    // there — its wire bytes are unchanged. The Context key outlives a first
+    // attempt, so the gate is judged per handler: a cascade step that falls
+    // from a custom endpoint onto a built-in provider writes nothing either.
+    //
+    // Precedence (lowest first): the option's off level < the client's
+    // explicit value < whatever is already on the body. The last clause is
+    // #667's mapping: it runs first (5a), and this block never overwrites it.
+    // A dialect that owns the knob is likewise left alone — the same "would
+    // the ask otherwise be LOST" predicate as #783.
+    if (
+      this.options.reasoningEffortKnob !== undefined &&
+      this.resolveStreamFormat() === "openai-sse" &&
+      !this.options.omitReasoningContent
+    ) {
+      const payload = requestPayload as {
+        chat_template_kwargs?: Record<string, unknown>;
+        [key: string]: unknown;
+      };
+      if (payload.chat_template_kwargs?.reasoning_effort !== undefined) {
+        // Already on the wire (#667's mapping, or a dialect that owns the
+        // knob): keep it — 5a-ter never overwrites.
+      } else {
+        // Hono's `Context` is generic over its Variables; this app declares
+        // none, so `c.get(<house key>)` does not typecheck. Reading through the
+        // narrow `get` shape keeps the cast local instead of widening `c`.
+        const clientValue = (c as { get?: (key: string) => unknown })?.get?.(
+          CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_CONTEXT_KEY
+        );
+        if (typeof clientValue === "string") {
+          const prior = payload.chat_template_kwargs ?? {};
+          payload.chat_template_kwargs = { ...prior, reasoning_effort: clientValue };
+          log(
+            `[Effort] client chat_template_kwargs.reasoning_effort=${clientValue} carried unchanged (${this.provider.displayName}) (#1872)`
+          );
+        } else if (offSwitchWritten) {
+          const off = this.options.reasoningEffortKnob?.thinkingOff;
+          if (typeof off === "string") {
+            const prior = payload.chat_template_kwargs ?? {};
+            payload.chat_template_kwargs = { ...prior, reasoning_effort: off };
+            log(
+              `[Effort] thinking off -> chat_template_kwargs.reasoning_effort=${off} (${this.provider.displayName}) (#1872)`
+            );
+          }
         }
       }
     }

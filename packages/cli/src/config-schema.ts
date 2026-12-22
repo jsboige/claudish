@@ -138,6 +138,21 @@ export const CustomEndpointSimpleSchema = z.object({
    * the OpenAI wire, exactly as before). OpenAI-wire endpoints only.
    */
   effortTarget: z.enum(["chat_template_kwargs.reasoning_effort"]).optional(),
+  /**
+   * #1872 — the level THIS endpoint reads as "no reasoning". Written as
+   * `chat_template_kwargs.reasoning_effort: <value>` alongside #783's
+   * `enable_thinking: false` when the client asks thinking off, for engines
+   * whose chat template has no `enable_thinking` switch and reads the depth
+   * knob only (a "thinking off" ask is otherwise a no-op there).
+   *
+   * A client's own explicit `chat_template_kwargs.reasoning_effort` always
+   * wins over this level, and a value already on the body (the #667 mapping,
+   * or a dialect that owns the knob) wins over both. Opt-in,
+   * OpenAI-wire endpoints only; absent = no change, and independent of
+   * `effortTarget`. The value is not validated here — the endpoint owns its
+   * vocabulary, exactly as `effortTarget` does not police the engine's levels.
+   */
+  reasoningEffortOff: z.string().min(1).optional(),
 });
 
 // "Complex" custom endpoint: a runtime PROVIDER_PROFILES entry.
@@ -188,6 +203,8 @@ export const CustomEndpointComplexSchema = z.object({
   omitReasoningContent: z.boolean().optional(),
   /** See CustomEndpointSimpleSchema.effortTarget (#667 depth-knob mapping). */
   effortTarget: z.enum(["chat_template_kwargs.reasoning_effort"]).optional(),
+  /** See CustomEndpointSimpleSchema.reasoningEffortOff (#1872 off level). */
+  reasoningEffortOff: z.string().min(1).optional(),
 });
 
 export const CustomEndpointSchema = z.discriminatedUnion("kind", [
