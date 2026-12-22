@@ -319,6 +319,20 @@ describe("#609 — a role delegation walks the target's remaining path in-reques
     expect(marks("sonnet[0]")[0]).toContain("ttl=10min short-window");
   }, 30_000);
 
+  test("D3c (#1883): the same shape on a silent 402 — the revisit re-mark inherits no window", async () => {
+    await spin();
+    resetCascade({
+      CLAUDISH_FAILOVER_HAIKU: "role:sonnet>ht-ep@fake-ht",
+      CLAUDISH_FAILOVER_SONNET: "pg-ep@fake-pg",
+    });
+    answers = { sn: quotaWall, pg: quotaWall };
+    expect((await postHaiku()).status).toBe(200);
+    const marks = failoverLog.filter((l) => l.includes("[Failover] step haiku[0]"));
+    expect(marks.length).toBe(3);
+    expect(marks[2]).toContain("re-selected after a concurrent clear");
+    expect(marks.every((l) => !l.includes("short-window"))).toBe(true);
+  }, 30_000);
+
   test("D4: the exclusion is the WHOLE request — a concrete paid on another step is never paid again inside the target's path", async () => {
     await spin();
     // Sonnet's step 0 is the same concrete haiku's step 0 just walled on.

@@ -323,11 +323,12 @@ re-mark, which has no body, inherits it from the refusal the same request met), 
 either: thirty refused probes of one window are one wall, and a count of 30 would send the step's next
 unrelated failure to the 24 h cap. A reset named by the body or by `..._RESET` still extends the bench;
 daily, weekly and monthly walls, non-quota deaths and `!own` steps keep their ladder. Cost: at most one
-refused round-trip per 10 min on a spent window. The step line prints `ttl=10min short-window`. Kill
-switch `CLAUDISH_FAILOVER_SHORT_WINDOW=0`, read on every call; a value enters a container at its recreate
+refused round-trip per 10 min on a spent window. The step line prints `ttl=10min short-window`; a wall
+whose body names its date (Z.AI) still prints `ttl=until …`, without the suffix. Kill switch
+`CLAUDISH_FAILOVER_SHORT_WINDOW=0`, read on every call; a value enters a container at its recreate
 (#310). Pins: `failover.test.ts` "#1883", and one route pin per marking site — SW1
-(`proxy-server-wall-surface-route.test.ts`), D3b (`proxy-server-delegation-walk-route.test.ts`), W35b
-(`proxy-server-overload-walk-route.test.ts`).
+(`proxy-server-wall-surface-route.test.ts`), D3b and D3c (`proxy-server-delegation-walk-route.test.ts`),
+W35b (`proxy-server-overload-walk-route.test.ts`).
 
 **Reset-time dominance.** The backoff assumes the wall's duration is unknown. When it IS known —
 body-parsed, or declared via `..._RESET` — `StepFailure.resetAt` holds the step skipped until that
