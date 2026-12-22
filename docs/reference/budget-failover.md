@@ -177,7 +177,9 @@ through role-level disarm/re-arm churn; it YIELDS on genuine advancement (re-pin
 on verified nominal recovery past `CLAUDISH_FAILOVER_RECOVERY_GRACE_MS` (#294 — `onNominalSuccess`
 stamp, no re-pin back to the nominal) and on a verified **earlier-step** recovery past that same
 grace (#619 — `stepRecoveredAt` stamp, re-pins at the recovered step; a step whose record a reset
-wiped inside a disarm-probe gap still stamps, #1826). **#276 carve-out:** when the
+wiped inside a disarm-probe gap still stamps, #1826). `CLAUDISH_FAILOVER_YIELD_COOLDOWN_MS`
+(default 0, off) spaces recovery yields per role and session; a failed pinned step still escapes.
+The bounded record evicts the oldest entry when its per-role limit is reached. **#276 carve-out:** when the
 pinned step died of a NON-quota error, the yield does NOT re-pin — the dwell is forfeited for one
 dwell window (a tombstone covering the same request's sibling resolution), so the session rejoins
 the general resolution each request and returns to the nominal as soon as its bucket wall expires.

@@ -2788,6 +2788,35 @@ describe("dwell — nominal-recovery yield", () => {
     onNominalSuccess("sonnet", bucket ?? "*"); // the probe SUCCEEDED
   }
 
+  it("#1825: a second nominal recovery holds inside the cooldown and yields after it", () => {
+    initFailover({ ...ENV, CLAUDISH_FAILOVER_YIELD_COOLDOWN_MS: "3600000" });
+    pinThenRecover("sess-cool");
+    clock += 3 * 60_000;
+    expect(resolveFailoverTargetForSession("sonnet", "sess-cool").stepIndex).toBe(-1);
+    expect(armFailover("sonnet", "again")).toBe(true);
+    expect(resolveFailoverTargetForSession("sonnet", "sess-cool").stepIndex).toBe(0);
+    for (let i = 0; i < 3; i++) {
+      clock += 9 * 60_000;
+      expect(resolveFailoverTargetForSession("sonnet", "sess-cool").stepIndex).toBe(0);
+    }
+    onNominalSuccess("sonnet");
+    clock += 3 * 60_000;
+    expect(resolveFailoverTargetForSession("sonnet", "sess-cool").stepIndex).toBe(0);
+    for (let i = 0; i < 4; i++) {
+      clock += 8 * 60_000;
+      const result = resolveFailoverTargetForSession("sonnet", "sess-cool");
+      if (i < 3) expect(result.stepIndex).toBe(0);
+      else expect(result.stepIndex).toBe(-1);
+    }
+  });
+
+  it("#1825: explicit zero preserves the nominal recovery yield", () => {
+    initFailover({ ...ENV, CLAUDISH_FAILOVER_YIELD_COOLDOWN_MS: "0" });
+    pinThenRecover("sess-zero");
+    clock += 3 * 60_000;
+    expect(resolveFailoverTargetForSession("sonnet", "sess-zero").stepIndex).toBe(-1);
+  });
+
   it("a live pin YIELDS to the nominal once a verified recovery is older than the grace", () => {
     pinThenRecover("sess-A");
     clock += 60 * 1000; // t=12min: 1 min after the recovery — grace is 2 min
@@ -2975,6 +3004,21 @@ describe("#619 — dwell pin yields to a recovered EARLIER cascade step", () => 
     resetStepSuccess("sonnet", 0); // … and SUCCEEDS → the verified recovery, stamped now
     return clock;
   }
+
+  it("#1825: a second earlier-step recovery holds inside the cooldown and yields after it", () => {
+    initFailover({ ...ENV, CLAUDISH_FAILOVER_YIELD_COOLDOWN_MS: "600000" });
+    rebindPastBenchedStep0("sess-cool");
+    clock += 3 * 60_000;
+    expect(resolveFailoverTargetForSession("sonnet", "sess-cool").stepIndex).toBe(0);
+    markStepFailed("sonnet", 0, "step down again");
+    expect(resolveFailoverTargetForSession("sonnet", "sess-cool").stepIndex).toBe(1);
+    clock += 1;
+    resetStepSuccess("sonnet", 0);
+    clock += 3 * 60_000;
+    expect(resolveFailoverTargetForSession("sonnet", "sess-cool").stepIndex).toBe(1);
+    clock += 7 * 60_000;
+    expect(resolveFailoverTargetForSession("sonnet", "sess-cool").stepIndex).toBe(0);
+  });
 
   it("a pin on a LATER step yields to the recovered step once the grace elapses, and re-pins there", () => {
     rebindPastBenchedStep0("sess-A");
