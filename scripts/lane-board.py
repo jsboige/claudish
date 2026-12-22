@@ -154,17 +154,30 @@ def seat_for(row, cache):
     return machine + ':' + fold(machine, workspace, sid)
 
 
+def condensations(rows):
+    """(role, [(time, context)], [(time, before, after)]) of a session's main thread, or None.
+    The one condensation rule of the usage ledger, shared with lane-saturation.py (#1887).
+    A condensation is a fall to 80 % or less of a context of at least 100k. Against the capture census
+    of 22/12 10:08 -> 13:07Z (236 condensations): 60 % found 217 and missed them on the sessions left
+    with the most context (24 of 30, 15 of 20); 80 % finds 233."""
+    main = [(r['_time'], r.get('role'), sum(int(r.get(k) or 0) for k in ('in','cache_read','cache_create')))
+            for r in rows if not r.get('subagent')]
+    main = [r for r in main if r[2] > 0]
+    if not main:
+        return None
+    role = collections.Counter(r[1] for r in main).most_common(1)[0][0]
+    # The thread goes on when the user changes its model; a small side call on another role is not the thread.
+    thread = {r[1] for r in main if r[2] >= 100000} or {role}
+    series = [(t, context) for t, r, context in sorted(main, key=lambda r:r[0]) if r in thread]
+    return role, series, [(t, prev, cur) for (_, prev), (t, cur) in zip(series, series[1:]) if prev >= 100000 and 5000 <= cur <= .8 * prev]
+
+
 def saturation(rows):
-    roles = collections.Counter(r.get('role') for r in rows if not r.get('subagent'))
-    if not roles:
+    found = condensations(rows)
+    if found is None:
         return None
-    role = roles.most_common(1)[0][0]
-    series = sorted((r for r in rows if not r.get('subagent') and r.get('role') == role), key=lambda r:r['_time'])
-    series = [(r['_time'], sum(int(r.get(k) or 0) for k in ('in','cache_read','cache_create'))) for r in series]
-    series = [(t, context) for t, context in series if context > 0]
-    if not series:
-        return None
-    drops = [(t, cur) for (_, prev), (t, cur) in zip(series, series[1:]) if prev >= 100000 and 5000 <= cur <= .6 * prev]
+    role, series, drops = found
+    drops = [(t, cur) for t, _, cur in drops]
     floor = statistics.median(v for _, v in drops) if drops else None
     intervals = [(b[0]-a[0]).total_seconds()/60 for a,b in zip(drops,drops[1:])]
     span = (series[-1][0]-series[0][0]).total_seconds()/3600

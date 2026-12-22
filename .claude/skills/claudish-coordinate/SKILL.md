@@ -108,12 +108,12 @@ Procédure, seuils et canaux : `docs/reference/lane-surveillance.md`. À chaque 
    locaux de la machine. Le journal vit dans la fiche mémoire `lane-cron-journal` du siège. Défauts à
    relever : lane sans cron qui devrait en avoir, deux crons sur une lane, cron qui tire après un arrêt
    annoncé.
-2. **Condensations et saturation** — `python -I scripts/compaction-census.py --per-session
-   D:/claudish-captures <depuis> <jusqu'à>` (format `2026-12-05T16-00-00`, tirets), en arrière-plan,
-   sortie dans `.tmp/`, **un seul lecteur de captures à la fois**. Session → siège : `Primary working
-   directory:` dans la capture. **THRASH ou SAT (depuis #1467)**, et plancher nettement au-dessus de celui
-   d'une session neuve de la même lane sur **deux tranches consécutives** (sinon plancher structurel : le
-   levier est l'amincissement, pas l'arrêt) → arrêt-pour-passation demandé à la lane (mention
+2. **Condensations et saturation** — `python scripts/lane-saturation.py` (relevé continu, une seconde,
+   `--lane machine:workspace` pour le détail ; seuils : `lane-surveillance.md` § Saturation organ). Le
+   recensement des captures (`compaction-census.py`, ~10 min/h lue) ne sert plus qu'à un verdict contesté,
+   **un seul lecteur de captures à la fois**. `plancher monté` (nettement au-dessus du plancher de
+   naissance ; `rythme` seul ou plancher haut dès la naissance = structurel : le levier est
+   l'amincissement, pas l'arrêt) → arrêt-pour-passation demandé à la lane (mention
    `machine:workspace` + message de session si elle tourne ici), vérifié par effet, puis porté au relais.
 3. **Qui paie** — `python scripts/payg-by-role.py --hours 2` et les lignes `[Failover] WALK` du log du hub.
    Les refus z.ai se classent par la **phrase** du fournisseur dans `upstream-errors.log` (« Rate limit

@@ -31,6 +31,25 @@ class BoardTests(unittest.TestCase):
         self.assertNotIn('— min',md)
         self.assertNotIn('— min',ht)
 
+    def test_a_condensation_with_a_high_floor_counts(self):
+        # #1887: against the capture census of 22/12 10:08-13:07Z (236 condensations), a drop to 60 % found 217 and
+        # missed them on the sessions whose floor is highest; 80 % finds 233.
+        drops = lambda *contexts: len(b.condensations([self.row(i,c) for i,c in enumerate(contexts)])[2])
+        self.assertEqual(drops(200000,160000), 1)
+        self.assertEqual(drops(200000,160001), 0)
+        self.assertEqual(drops(99999,20000), 0)
+        self.assertEqual(drops(200000,4999), 0)
+
+    def test_a_model_change_does_not_cut_the_thread(self):
+        # #1887: the user switched b8e6d1bd from sonnet to opus; the most frequent role alone read 0 condensation
+        rows=[self.row(i,90000) for i in range(5)]
+        rows+=[self.row(10+i,c,role='opus') for i,c in enumerate((200000,90000,200000,90000))]
+        self.assertEqual(len(b.condensations(rows)[2]), 2)
+
+    def test_a_small_call_on_another_role_is_not_a_condensation(self):
+        rows=[self.row(0,200000),self.row(1,20000,role='haiku'),self.row(2,201000)]
+        self.assertEqual(b.condensations(rows)[2], [])
+
     def test_cron_periods(self):
         self.assertEqual(b.cron_period('37 3-23/4 * * *'),'240 min')
         self.assertEqual(b.cron_period('23 7,14,21 * * *'),'irrégulière (7 h / 7 h / 10 h)')
