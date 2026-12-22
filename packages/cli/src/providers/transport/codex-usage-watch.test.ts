@@ -20,6 +20,7 @@ import {
   CODEX_USAGE_GARBAGE as GARBAGE,
   CODEX_USAGE_MISSING as MISSING,
   CODEX_USAGE_RESTORED as RESTORED,
+  CODEX_USAGE_WEEKLY_IN_PRIMARY as WEEKLY_IN_PRIMARY,
 } from "../../test-support/codex-usage-fixtures.js";
 import {
   BALANCE_LINE_INTERVAL_MS,
@@ -28,6 +29,7 @@ import {
   codexUsageAccountDigest,
   codexUsageAccountKeysForTests,
   codexUsageHealth,
+  codexUsageWindows,
   isWeeklyExhausted,
   parseCodexUsageHeaders,
   recordCodexUsage,
@@ -110,7 +112,7 @@ describe("#1667 parser — four header sets", () => {
   });
 
   test("the 5 h bucket (primary) is read by nothing here — it is not the weekly one", () => {
-    // `primary` is the 5 h window (quota-command: "5h window"). A parser that
+    // Without a length, `primary` is the 5 h window. A parser that
     // read `x-codex-primary-used-percent` as the weekly bucket would announce
     // an exhaustion five times a week.
     const onlyPrimary = parseCodexUsageHeaders(
@@ -160,6 +162,65 @@ describe("#1667 parser — four header sets", () => {
     };
     expect(() => parseCodexUsageHeaders(broken)).not.toThrow();
     expect(parseCodexUsageHeaders(broken)).toBeNull();
+  });
+});
+
+describe("the weekly bucket is the week-long window, whichever slot carries it", () => {
+  test("recorded 21/12: the week is in primary, secondary is an empty window", () => {
+    expect(parseCodexUsageHeaders(new Headers(WEEKLY_IN_PRIMARY))).toEqual({
+      weeklyUsedPercent: 12,
+      weeklyResetAt: 1798478785,
+      creditsBalance: 14325.68301775,
+      creditsHasCredits: true,
+    });
+  });
+
+  test("an exhausted week in primary is announced", () => {
+    record({ ...WEEKLY_IN_PRIMARY, "x-codex-primary-used-percent": "100" });
+    expect(transitionLines()).toHaveLength(1);
+    expect(transitionLines()[0]).toContain("weekly-exhausted slot=1 weekly=100%");
+  });
+
+  test("a 5 h primary with a week-long secondary reads secondary", () => {
+    const reading = parseCodexUsageHeaders(
+      new Headers({
+        ...EXHAUSTED,
+        "x-codex-primary-window-minutes": "300",
+        "x-codex-secondary-window-minutes": "10080",
+      })
+    );
+    expect(reading?.weeklyUsedPercent).toBe(100);
+    expect(reading?.weeklyResetAt).toBe(1797047700);
+  });
+
+  test("no week-long window at all: nothing is concluded about the week, credits still read", () => {
+    const reading = parseCodexUsageHeaders(
+      new Headers({
+        "x-codex-primary-used-percent": "100",
+        "x-codex-primary-window-minutes": "300",
+        "x-codex-secondary-used-percent": "0",
+        "x-codex-secondary-window-minutes": "0",
+        "x-codex-secondary-reset-at": "1797047700",
+        "x-codex-credits-balance": "14000",
+      })
+    );
+    expect(reading).toEqual({
+      weeklyUsedPercent: null,
+      weeklyResetAt: null,
+      creditsBalance: 14000,
+      creditsHasCredits: null,
+    });
+  });
+
+  test("the quota command's rows: named by length, an empty window left out", () => {
+    expect(codexUsageWindows(new Headers(WEEKLY_IN_PRIMARY))).toEqual([
+      { label: "Weekly", usedPercent: 12, resetAt: 1798478785 },
+    ]);
+    expect(codexUsageWindows(new Headers(EXHAUSTED))).toEqual([
+      { label: "5h window", usedPercent: 3, resetAt: 1797041580 },
+      { label: "Weekly", usedPercent: 100, resetAt: 1797047700 },
+    ]);
+    expect(codexUsageWindows(new Headers(MISSING))).toEqual([]);
   });
 });
 

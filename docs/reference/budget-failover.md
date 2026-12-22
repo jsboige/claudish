@@ -1508,9 +1508,11 @@ belongs to is the one the request authenticated as (its `chatgpt-account-id`).
   list stays empty: **the reading an operator wants is the hub's**.
 - One entry **per account**, in first-seen order. `slot` is a 1-based ordinal —
   the only per-account label that ever leaves the process.
-- `weeklyUsedPercent` is `x-codex-secondary-used-percent`, the weekly bucket
-  (`primary` is the 5 h one and is not read here). `weeklyResetAt` is epoch
-  **seconds**, as the header gives it. `exhausted` means **100 % used**.
+- `weeklyUsedPercent` is the `used-percent` of the window whose
+  `x-codex-<slot>-window-minutes` is 10080. The backend moves it: `secondary` on
+  12/12, `primary` on the hub on 21/12 with `secondary` empty (0 minutes). A
+  response without lengths is read the old way (`secondary`). `weeklyResetAt` is
+  epoch **seconds**, as the header gives it. `exhausted` means **100 % used**.
 - Numbers and booleans only — **never a token, never an account id**: the state
   is keyed by a digest of the account id, so the id is not even held.
 - A field is **omitted while unknown, never guessed**. `observedAtMs` says how

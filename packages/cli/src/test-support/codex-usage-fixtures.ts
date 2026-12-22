@@ -1,7 +1,7 @@
 /**
- * #1667 (grain 1) — the four header sets the Codex usage watcher is tested on.
+ * #1667 (grain 1) — the header sets the Codex usage watcher is tested on.
  *
- * NOT a wire recording. The seat that wrote the watcher holds no Codex
+ * CODEX_USAGE_WEEKLY_IN_PRIMARY is a wire recording. The four others are NOT. The seat that wrote the watcher holds no Codex
  * credential, so no response of the real backend could be captured there. The
  * NAMES and value SHAPES are the ones `claudish quota codex` parses
  * (auth/quota-command.ts — the reference #1667 cites); the VALUES are the ones
@@ -9,10 +9,31 @@
  * evening until its reset (~12/12 03:55Z), the purchased credits 22 486 →
  * 16 806 between 19:37Z and 02:13Z.
  *
- * A capture from the hub (`curl -sD - -o /dev/null … /backend-api/codex/responses`)
- * replaces these the day one exists; until then this comment is the limit of
- * what any test built on them proves.
+ * They keep the shape of 11–12/12, without `window-minutes`: a response that
+ * does not say its window lengths is still read the old way.
  */
+
+/**
+ * Recorded on the hub, 2026-12-21T23:08:45Z: every `x-codex-*` header of the
+ * response except its turn state. The weekly bucket is in `primary`;
+ * `secondary` is an empty window, with an empty reset.
+ */
+export const CODEX_USAGE_WEEKLY_IN_PRIMARY: Record<string, string> = {
+  "x-codex-active-limit": "premium",
+  "x-codex-plan-type": "pro",
+  "x-codex-primary-used-percent": "12",
+  "x-codex-primary-window-minutes": "10080",
+  "x-codex-primary-reset-at": "1798478785", // 2026-12-28T17:26:25Z
+  "x-codex-primary-reset-after-seconds": "584262",
+  "x-codex-primary-over-secondary-limit-percent": "0",
+  "x-codex-secondary-used-percent": "0",
+  "x-codex-secondary-window-minutes": "0",
+  "x-codex-secondary-reset-at": "",
+  "x-codex-secondary-reset-after-seconds": "0",
+  "x-codex-credits-has-credits": "True",
+  "x-codex-credits-unlimited": "False",
+  "x-codex-credits-balance": "14325.6830177500",
+};
 
 /** The evening of 11/12 → 12/12 03:55Z: the weekly bucket spent, credits paying. */
 export const CODEX_USAGE_EXHAUSTED: Record<string, string> = {
