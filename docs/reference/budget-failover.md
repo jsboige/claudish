@@ -311,6 +311,25 @@ provider error far from its cause) and keeps the default ladder. Measured trigge
 sending the whole haiku lane onto the paid steps. Pins: `failover.test.ts` §"#553 defect 2: own-capacity
 backoff" (6 pins, 6 mutations executed, all killed).
 
+**A wall that is a window of a few hours stays on the first rung (#1883).** Kimi Coding meters a 5-hour
+rolling window and answers `You've reached your 5-hour usage limit. Your quota will reset when the
+current 5-hour window ends.` — a duration, no date, so `parseResetAtFromBody` has nothing to read. On the
+general ladder the step went 10 → 30 → 60 → 240 min (hub, 2026-12-22: walled 06:03Z, closed until 11:44Z)
+while a direct call to it answered 200 at 11:30Z: the paid window was open and PAYG served the overflow.
+`namesShortWindow(body)` recognises the two wordings providers send (`N-hour usage limit`, Z.AI's `Usage
+limit reached for N hour`) up to 12 hours; the four quota-class marks pass it on (the #263 revisit
+re-mark, which has no body, inherits it from the refusal the same request met), the record keeps it
+(`StepFailure.shortWindow`), and the bench is 10 min whatever the count. Such a mark does not climb
+either: thirty refused probes of one window are one wall, and a count of 30 would send the step's next
+unrelated failure to the 24 h cap. A reset named by the body or by `..._RESET` still extends the bench;
+daily, weekly and monthly walls, non-quota deaths and `!own` steps keep their ladder. Cost: at most one
+refused round-trip per 10 min on a spent window. The step line prints `ttl=10min short-window`; a wall
+whose body names its date (Z.AI) still prints `ttl=until …`, without the suffix. Kill switch
+`CLAUDISH_FAILOVER_SHORT_WINDOW=0`, read on every call; a value enters a container at its recreate
+(#310). Pins: `failover.test.ts` "#1883", and one route pin per marking site — SW1
+(`proxy-server-wall-surface-route.test.ts`), D3b and D3c (`proxy-server-delegation-walk-route.test.ts`),
+W35b (`proxy-server-overload-walk-route.test.ts`).
+
 **Reset-time dominance.** The backoff assumes the wall's duration is unknown. When it IS known —
 body-parsed, or declared via `..._RESET` — `StepFailure.resetAt` holds the step skipped until that
 instant, overriding the backoff entirely (a 24h-capped re-probe cycle against an 11-day wall is pure

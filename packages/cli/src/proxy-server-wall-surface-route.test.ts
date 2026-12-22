@@ -106,6 +106,20 @@ function kimiWeekly403(): Response {
   );
 }
 
+/** #1883 — Kimi Coding's 5-hour wall, verbatim: HTTP 403, a window, no date. */
+function kimiFiveHour403(): Response {
+  return new Response(
+    JSON.stringify({
+      error: {
+        type: "invalid_request_error",
+        message:
+          "You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends. To continue now, purchase extra usage or upgrade your plan",
+      },
+    }),
+    { status: 403, headers: { "content-type": "application/json" } }
+  );
+}
+
 /** The 2026-10-09 11:04Z hub shape: DeepSeek's last-step 402. Walls on status
  * alone; names NO reset — the retry-after then comes from the re-probe
  * horizons (wall TTL / step backoff), never invented. */
@@ -416,5 +430,32 @@ describe("#409 — a walled last cascade step surfaces as 429 rate_limit_error",
     const text = await r1.text();
     expect(text).toContain("Insufficient Balance");
     expect(failoverLog.some((l) => l.includes("WALL-SURFACE"))).toBe(false);
+  }, 30_000);
+});
+
+describe("#1883 — the armed cascade marks a 5-hour window on the first rung", () => {
+  /** The `ttl=…` part of each step-0 line, episode marks only. */
+  const step0Ttls = () =>
+    failoverLog
+      .filter((l) => l.includes("step sonnet[0]") && !l.includes("(same episode)"))
+      .map((l) => /ttl=([^(]+?) \(/.exec(l)?.[1]);
+
+  test("SW1: two refused probes 11 min apart both bench 10 min; the weekly wall beneath keeps its own shape", async () => {
+    await spin();
+    resetCascade();
+    midStepResponse = () => kimiFiveHour403();
+    const realNow = Date.now;
+    try {
+      await (await postMessage()).text();
+      expect(step0Ttls()).toEqual(["10min short-window"]);
+      const at = realNow() + 11 * 60_000;
+      Date.now = () => at;
+      await (await postMessage()).text();
+    } finally {
+      Date.now = realNow;
+    }
+    expect(calls.s0).toBe(2);
+    expect(step0Ttls()).toEqual(["10min short-window", "10min short-window"]); // was 10min, 30min
+    expect(failoverLog.some((l) => l.includes("step sonnet[1]") && l.includes("short-window"))).toBe(false);
   }, 30_000);
 });

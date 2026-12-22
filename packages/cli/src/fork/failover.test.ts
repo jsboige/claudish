@@ -32,6 +32,7 @@ import {
   getDwellYieldTombstoneCountForTests,
   DWELL_TOMBSTONES_MAX,
   markStepFailed,
+  namesShortWindow,
   parseResetAtFromBody,
   stepFailBodyClass,
   resetStepSuccess,
@@ -4709,5 +4710,111 @@ describe("#1631 — a WALK-MARK bench climbs its ladder", () => {
 
     markStepFailed("opus", 0, "walk step 0 walled after its own success", undefined, WALK_MARK);
     expect(horizonMin()).toBe(10); // back to the FIRST rung
+  });
+});
+
+// ── #1883 — a wall that is a window of a few hours stays on the first rung ────
+//
+// Hub 2026-12-22: Kimi walled its 5-hour window at 06:03Z, the body named no
+// date, the ladder went 10 → 30 → 60 → 240 min and closed the step until 11:44Z
+// while a direct call answered 200 at 11:30Z. The overflow was served by PAYG.
+describe("#1883 — a short rolling window never climbs the ladder", () => {
+  const realNow = Date.now;
+  let clock = 1_000_000;
+  const SHORT = { shortWindow: true } as const;
+
+  /** The bench's re-probe horizon, in minutes. */
+  function horizonMin(): number {
+    return (earliestWalledReprobeAt("opus")!.getTime() - Date.now()) / 60_000;
+  }
+
+  beforeEach(() => {
+    clock = 1_000_000;
+    Date.now = () => clock;
+    initFailover({ ...OPUS_CASCADE, CLAUDISH_FAILOVER_ACTIVE: "opus" });
+  });
+  afterEach(() => {
+    Date.now = realNow;
+    delete process.env.CLAUDISH_FAILOVER_SHORT_WINDOW;
+  });
+
+  it("reads the two wordings the providers send, and only a window of a few hours", () => {
+    expect(namesShortWindow(KIMI_5H_WALL)).toBe(true);
+    expect(
+      namesShortWindow("Usage limit reached for 5 hour. Your limit will reset at 2026-12-22 20:38:24")
+    ).toBe(true);
+    expect(namesShortWindow("You've reached your 12-hour usage limit.")).toBe(true);
+    // Longer meters keep the exponential ladder.
+    expect(namesShortWindow("You've reached your 24-hour usage limit.")).toBe(false);
+    expect(namesShortWindow("You've reached your 0-hour usage limit.")).toBe(false);
+    expect(namesShortWindow("You've reached your weekly (7-day) usage limit.")).toBe(false);
+    expect(
+      namesShortWindow("Your token-plan 1-month quota has been exhausted. The quota will reset at 01-11 16:00:00 UTC.")
+    ).toBe(false);
+    // An hour count in prose is not a window.
+    expect(namesShortWindow("Too many requests, try again in 2 hours.")).toBe(false);
+    expect(namesShortWindow("")).toBe(false);
+  });
+
+  it("the kill switch is read on every call", () => {
+    process.env.CLAUDISH_FAILOVER_SHORT_WINDOW = "0";
+    expect(namesShortWindow(KIMI_5H_WALL)).toBe(false);
+    process.env.CLAUDISH_FAILOVER_SHORT_WINDOW = "";
+    expect(namesShortWindow(KIMI_5H_WALL)).toBe(true);
+  });
+
+  it("every refused re-probe of the same window benches 10 min (was 10, 30, 60, 240)", () => {
+    for (let probe = 0; probe < 6; probe++) {
+      markStepFailed("opus", 0, `5-hour window, probe ${probe + 1}`, undefined, SHORT);
+      expect(horizonMin()).toBe(10);
+      expect(resolveFailoverTarget("opus").stepIndex).toBe(1);
+      clock += 10 * 60_000;
+      expect(resolveFailoverTarget("opus").stepIndex).toBe(0); // probeable again
+    }
+  });
+
+  it("control: the same six refusals without the flag climb the ladder", () => {
+    for (const rung of [10, 30, 60, 240, 1440, 1440]) {
+      markStepFailed("opus", 0, "silent wall");
+      expect(horizonMin()).toBe(rung);
+      clock += rung * 60_000;
+    }
+  });
+
+  it("thirty refused probes of one window leave the NEXT unrelated failure on rung 2, not on the 24 h cap", () => {
+    for (let probe = 0; probe < 30; probe++) {
+      markStepFailed("opus", 0, "5-hour window", undefined, SHORT);
+      clock += 10 * 60_000;
+    }
+    markStepFailed("opus", 0, "HTTP 502", undefined, { nonQuota: true });
+    expect(horizonMin()).toBe(30);
+  });
+
+  it("a count climbed by another class is kept, and still bounded to 10 min by the flag", () => {
+    markStepFailed("opus", 0, "silent wall");
+    clock += 10 * 60_000;
+    markStepFailed("opus", 0, "silent wall");
+    clock += 30 * 60_000;
+    markStepFailed("opus", 0, "5-hour window", undefined, SHORT);
+    expect(horizonMin()).toBe(10);
+    clock += 10 * 60_000;
+    markStepFailed("opus", 0, "silent wall"); // count 2 was kept → rung 3
+    expect(horizonMin()).toBe(60);
+  });
+
+  it("a reset the body names still holds the step until that instant", () => {
+    markStepFailed("opus", 0, "GLM window", new Date(clock + 3 * 3600_000), SHORT);
+    expect(horizonMin()).toBe(180);
+    clock += 2 * 3600_000;
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(1); // held, 10 min long gone
+    clock += 3600_000;
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(0);
+  });
+
+  it("a NON-quota death never takes the flag, whatever its body says", () => {
+    markStepFailed("opus", 0, "HTTP 500", undefined, { nonQuota: true, shortWindow: true });
+    clock += 10 * 60_000;
+    markStepFailed("opus", 0, "HTTP 500", undefined, { nonQuota: true, shortWindow: true });
+    expect(horizonMin()).toBe(30);
   });
 });
