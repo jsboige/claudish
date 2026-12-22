@@ -433,6 +433,8 @@ let sessionDwellMs = 600_000;
  * live dwell pins yield back to it. Bounds the oscillation cost of an
  * intermittent wall's isolated success to one provider switch per arm cycle. */
 let recoveryGraceMs = 120_000;
+/** Minimum time between verified recovery yields for one role/session. 0 = off. */
+let recoveryYieldCooldownMs = 0;
 /** Run of consecutive qualifying nominal refusals, per bucket (#91 gate). All the
  * nominals of a bucket draw on the same meter, so every refusal through it — from
  * any role — counts toward the same wall. */
@@ -694,6 +696,7 @@ export function initFailover(env: NodeJS.ProcessEnv = process.env): void {
   armTtlEscalation.clear();
   dwellPins.clear();
   dwellYieldTombstones.clear();
+  recoveryYields.clear();
   nominalRecoveredAt.clear();
   stepRecoveredAt.clear();
   const parseIntEnv = (raw: string | undefined, fallback: number): number => {
@@ -707,6 +710,7 @@ export function initFailover(env: NodeJS.ProcessEnv = process.env): void {
   armRetryAfterCeilingMs = Math.max(0, parseIntEnv(env.CLAUDISH_FAILOVER_ARM_RETRY_AFTER_CEILING_MS, 120_000));
   sessionDwellMs = Math.max(0, parseIntEnv(env.CLAUDISH_FAILOVER_SESSION_DWELL_MS, 600_000));
   recoveryGraceMs = Math.max(0, parseIntEnv(env.CLAUDISH_FAILOVER_RECOVERY_GRACE_MS, 120_000));
+  recoveryYieldCooldownMs = Math.max(0, parseIntEnv(env.CLAUDISH_FAILOVER_YIELD_COOLDOWN_MS, 0));
 
   const activeRaw = (env.CLAUDISH_FAILOVER_ACTIVE || "").trim().toLowerCase();
   if (activeRaw && activeRaw !== "none") {
@@ -1756,6 +1760,24 @@ const stepRecoveredAt = new Map<string, number>();
 const dwellYieldTombstones = new Map<FailoverRole, Map<string, number>>();
 /** Prune guard so the pin map cannot grow without bound across a long uptime. */
 const DWELL_PINS_MAX = 512;
+/** Last recovery yield by role/session, capped like dwell pins. */
+const recoveryYields = new Map<FailoverRole, Map<string, number>>();
+function recoveryYieldAllowed(role: FailoverRole, session: string, now: number): boolean {
+  const previous = recoveryYields.get(role)?.get(session);
+  return recoveryYieldCooldownMs === 0 || previous === undefined || now - previous >= recoveryYieldCooldownMs;
+}
+function recordRecoveryYield(role: FailoverRole, session: string, now: number): void {
+  if (recoveryYieldCooldownMs === 0) return;
+  const entries = recoveryYields.get(role) ?? new Map<string, number>();
+  entries.delete(session);
+  entries.set(session, now);
+  while (entries.size > DWELL_PINS_MAX) {
+    const oldest = entries.keys().next().value;
+    if (oldest === undefined) break;
+    entries.delete(oldest);
+  }
+  recoveryYields.set(role, entries);
+}
 /** Same guard for the #276 forfeit map (review of #316). Exported for the
  * cap test so the constant cannot drift from its assertion. */
 export const DWELL_TOMBSTONES_MAX = 512;
@@ -1979,9 +2001,10 @@ export function resolveFailoverTargetForSession(
       }
     }
     const recoveredAt = nominalRecoveredAt.get(roleBucketKey(role, bucket));
-    if (pinnedStillServable && recoveredAt !== undefined && now - recoveredAt >= recoveryGraceMs) {
+    if (pinnedStillServable && recoveredAt !== undefined && now - recoveredAt >= recoveryGraceMs && recoveryYieldAllowed(role, sessionKey, now)) {
       // Verified nominal recovery past the grace — return this conversation to
       // the nominal (re-resolution lands there; nominal is never re-pinned).
+      recordRecoveryYield(role, sessionKey, now);
       pins?.delete(sessionKey);
       logStderr(
         `[Failover] DWELL ${role} session …${sessionKey.slice(-8)} yielded — nominal recovered ${Math.round(
@@ -1998,7 +2021,7 @@ export function resolveFailoverTargetForSession(
         effSkips,
         now
       );
-      if (backStep !== undefined) {
+      if (backStep !== undefined && recoveryYieldAllowed(role, sessionKey, now)) {
         // #619: a servable EARLIER step holds a verified recovery older than
         // the grace — yield and re-resolve; the walk lands on it (or an even
         // earlier servable step) and re-pins there, back on the cheap capacity.
@@ -2009,6 +2032,7 @@ export function resolveFailoverTargetForSession(
         // voided by its next mark, and the grace bounds an intermittent step
         // to one switch per mark cycle.
         const stamp = stepRecoveredAt.get(`${role}|${backStep}`) ?? now;
+        recordRecoveryYield(role, sessionKey, now);
         pins?.delete(sessionKey);
         logStderr(
           `[Failover] DWELL ${role} session …${sessionKey.slice(-8)} yielded — step ${backStep} (${rule.steps[backStep]?.label}) recovered ${Math.round(
@@ -3743,6 +3767,8 @@ export function resetFailoverForTests(env?: NodeJS.ProcessEnv): void {
     armTtlEscalation.clear();
     dwellPins.clear();
     dwellYieldTombstones.clear();
+    recoveryYields.clear();
+    recoveryYieldCooldownMs = 0;
     roleNominalResolver = null;
     roleNominalBucketResolver = null;
     resetLastStepRateCapForTests();
