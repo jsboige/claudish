@@ -315,7 +315,14 @@ try {
         if (-not (Test-Path $PythonExe)) { throw "python not found: $PythonExe (Store-Python full path required, bare python = silent no-op)" }
         # A real child process, bounded (#1639): a scan that never answers
         # used to hold the tick for as long as it liked.
-        $r = Invoke-Bounded -FileName $PythonExe -Arguments ('"' + $ScanScript + '" --hours ' + $WindowHours.ToString([System.Globalization.CultureInfo]::InvariantCulture) + ' --top 12 --json') -TimeoutSec $ScanTimeoutSec -Encoding $Utf8NoBom
+        $scanArgs = '"' + $ScanScript + '" --hours ' + $WindowHours.ToString([System.Globalization.CultureInfo]::InvariantCulture) + ' --top 12 --json'
+        # #1870: the suite stands PowerShell in for python here (-PythonExe
+        # $script:ScanExe). Without -NoProfile a 5.1 host loads the seat's
+        # profile first, whose chcp line prints on stdout BEFORE the JSON --
+        # measured 22/12 on myia-po-2024, where ConvertFrom-Json then failed
+        # on 'Page'. Production is byte-unchanged: $PythonExe is python.
+        if ([IO.Path]::GetFileNameWithoutExtension($PythonExe) -match '^(?i)(powershell|pwsh)$') { $scanArgs = '-NoProfile ' + $scanArgs }
+        $r = Invoke-Bounded -FileName $PythonExe -Arguments $scanArgs -TimeoutSec $ScanTimeoutSec -Encoding $Utf8NoBom
         if ($r.TimedOut) {
             $nTimeouts++
             Write-Journal 'timeout' '' ('scan: no answer after {0} s (limit -ScanTimeoutSec) - process tree {1} killed; the step was skipped this tick' -f $ScanTimeoutSec, $r.ChildId)

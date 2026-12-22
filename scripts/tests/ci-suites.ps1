@@ -109,6 +109,7 @@ function Get-ClaudishPesterSuites {
             'relay-autostart.Tests.ps1',
             'runner-hermetic.Tests.ps1',
             'session-watch.Tests.ps1',
+            'test-powershell-noprofile.Tests.ps1',
             'traffic-anthropic.Tests.ps1',
             'traffic-live-session-loop.Tests.ps1',
             'watchdog-sidecar-native.Tests.ps1'
