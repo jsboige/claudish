@@ -10,6 +10,7 @@
  */
 
 import { hasOAuthCredentials } from "./oauth-registry.js";
+import { codexUsageWindows } from "../providers/transport/codex-usage-watch.js";
 import {
   getValidAccessToken,
   setupGeminiUser,
@@ -279,17 +280,14 @@ async function codexQuotaHandler(): Promise<void> {
   });
 
   const planType = resp.headers.get("x-codex-plan-type") || "unknown";
-  const primaryUsed = parseInt(resp.headers.get("x-codex-primary-used-percent") || "", 10);
-  const secondaryUsed = parseInt(resp.headers.get("x-codex-secondary-used-percent") || "", 10);
-  const primaryResetAt = parseInt(resp.headers.get("x-codex-primary-reset-at") || "0", 10);
-  const secondaryResetAt = parseInt(resp.headers.get("x-codex-secondary-reset-at") || "0", 10);
+  const windows = codexUsageWindows(resp.headers);
   const hasCredits = resp.headers.get("x-codex-credits-has-credits") === "True";
   const creditsBalance = resp.headers.get("x-codex-credits-balance") || "";
 
   // Consume body to avoid connection leak
   try { await resp.text(); } catch { /* ignore */ }
 
-  if (isNaN(primaryUsed)) {
+  if (windows.length === 0) {
     console.error(`${RED}Could not fetch usage data.${R} Headers missing from response.`);
     process.exit(1);
   }
@@ -324,23 +322,19 @@ async function codexQuotaHandler(): Promise<void> {
   console.log(`  ${CYN}\u2570${"\u2500".repeat(W)}\u256f${R}`);
 
   // Overall summary
-  const overallUsed = Math.max(primaryUsed, secondaryUsed);
+  const overallUsed = Math.max(...windows.map((w) => w.usedPercent));
   const summaryColor = overallUsed < 50 ? GRN : overallUsed < 80 ? YEL : RED;
   console.log("");
   console.log(`  ${summaryColor}${B}${overallUsed}%${R} ${D}peak usage across rate windows${R}`);
   console.log("");
 
   // Usage bars
-  const primaryColor = primaryUsed < 50 ? GRN : primaryUsed < 80 ? YEL : RED;
-  const primaryBar = buildUsageBar(primaryUsed / 100, primaryColor, 24);
-  const primaryReset = primaryResetAt > 0 ? formatRelativeReset(new Date(primaryResetAt * 1000).toISOString()) : "";
-
-  const secondaryColor = secondaryUsed < 50 ? GRN : secondaryUsed < 80 ? YEL : RED;
-  const secondaryBar = buildUsageBar(secondaryUsed / 100, secondaryColor, 24);
-  const secondaryReset = secondaryResetAt > 0 ? formatRelativeReset(new Date(secondaryResetAt * 1000).toISOString()) : "";
-
-  console.log(`  ${GRY}\u2502${R} ${WHT}${"5h window".padEnd(14)}${R}${primaryBar}  ${primaryColor}${String(primaryUsed).padStart(3)}%${R}  ${GRY}${I}${primaryReset}${R}`);
-  console.log(`  ${GRY}\u2502${R} ${WHT}${"Weekly".padEnd(14)}${R}${secondaryBar}  ${secondaryColor}${String(secondaryUsed).padStart(3)}%${R}  ${GRY}${I}${secondaryReset}${R}`);
+  for (const w of windows) {
+    const color = w.usedPercent < 50 ? GRN : w.usedPercent < 80 ? YEL : RED;
+    const bar = buildUsageBar(w.usedPercent / 100, color, 24);
+    const reset = w.resetAt > 0 ? formatRelativeReset(new Date(w.resetAt * 1000).toISOString()) : "";
+    console.log(`  ${GRY}\u2502${R} ${WHT}${w.label.padEnd(14)}${R}${bar}  ${color}${String(w.usedPercent).padStart(3)}%${R}  ${GRY}${I}${reset}${R}`);
+  }
   console.log("");
 
   // Models

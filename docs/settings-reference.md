@@ -356,6 +356,8 @@ Provider part is **case-insensitive**. Shortcuts are resolved to canonical provi
 | `litellm`, `ll` | `litellm` | LiteLLM proxy (`LITELLM_BASE_URL` + `LITELLM_API_KEY`) |
 | `poe` | `poe` | Poe API (`POE_API_KEY`) |
 
+**`anthropic@<id>` is the native Anthropic lane, as named (#1855).** `anthropic@claude-sonnet-5-6` is served by Anthropic with exactly that id and the client's own Anthropic credential, even where `modelMap.sonnet` names another provider. The request has no role: no mapping, no machine nominal, no cascade, no arm, and no `routing` entry (a `*` glob included) captures it. An error from Anthropic, a usage wall included, goes back to the client. Under `CLAUDISH_NO_ANTHROPIC` it is refused with a 503, never rerouted. Not to be confused with `anthropic/<id>` (an OpenRouter vendor path, still read as the role) or with a custom endpoint an operator named `anthropic`, which keeps its name. A scoped inbound key (§7.6) reads it as any other `provider@model`: refused unless allowlisted.
+
 #### Local Providers (no API key required)
 
 | Shortcut(s) | Provider | Default Endpoint |
