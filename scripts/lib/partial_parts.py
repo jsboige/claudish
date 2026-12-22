@@ -22,6 +22,11 @@ Trois services (AC 2 / AC 4 de la decision, plus le prechauffage #1195) :
   read_members() — extraction py7zr pour le lecteur qui doit etre EXACT
               (native-consumption --leak-policy, AC 4 : verdict identique
               avant/apres packing sur un jour rejoue).
+  jambe PACKED du coverage (#1898) : les req-*.json extraits par
+              read_members() sont comptes par la lib voisine
+              (blind_spot.count_packed_requests — memes regex de nom, meme
+              champ machine, meme lecture de tete que le compte loose),
+              jamais ici : une seule copie du comptage, une seule extraction.
   warm_candidates() — la PREPARATION du prechauffage (#1195) : les fichiers
               extraits a ouvrir, tries. L'appelant ne l'entre QUE prechauffage
               arme — desactive, rien n'est liste ni compte.

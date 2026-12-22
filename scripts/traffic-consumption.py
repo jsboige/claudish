@@ -515,10 +515,16 @@ def build_days(per_day, corpus_dirs, cutoff_dt, now_dt, reqs, fleet,
             row["partial_reasons"] = reasons
         d0 = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
         d1 = d0 + timedelta(days=1)
+        # #1898 — un jour packe (parties ou archive de jour) que ce lecteur
+        # n'ouvre pas n'est pas un jour AVEUGLE : son compte nominal est un
+        # undercount DECLARE ci-dessus, la lib rend le jour PARTIAL. Les
+        # conteneurs non lus sont exactement ceux que `reasons` nomme.
+        unread = (0 if opened
+                  else part_days.get(day, 0) + (1 if day in arch_days else 0))
         res = bs.assess(cdir, max(d0, cutoff_dt), min(d1, now_dt), fleet,
                         reconcile_dir=reconcile_dir,
                         nominal_counts=dict(nom_by_day.get(day, {})),
-                        archives=archives)
+                        archives=archives, unread_packed=unread)
         blind_m = sorted(m for m, r in res.items() if r["blind"])
         if blind_m:
             row["blind"] = True
@@ -1327,11 +1333,14 @@ def from_archive(args, dirs, pp, bs):
     say(f"  serie : {series_path} ({len(series['days'])} jour(s)) — {day} "
         f"{'remplace' if row0 is not None else 'ajoute'}")
     _nominal = Counter(v["machine"] for lst in res["reqs"].values() for v in lst)
-    blind = bs.assess(cdir, d0, until_dt, fleet, reconcile_dir=rdir,
-                      nominal_counts=_nominal)
     # les parties du jour sont LUES ici : une partie mergee n'est plus un
     # sous-compte (merged_paths), le verdict PARTIAL ne la nomme pas.
     partial = pp.assess_many(dirs, d0, until_dt, merged_paths=paths)
+    # #1898 — une partie du jour NON mergee reste non lue : l'angle-mort porte
+    # le meme nombre de parties non lues que la section PARTIAL (la lib).
+    blind = bs.assess(cdir, d0, until_dt, fleet, reconcile_dir=rdir,
+                      nominal_counts=_nominal,
+                      unread_packed=len(partial["parts"]))
     emit_report(res, args=args, dirs=dirs, cdir=cdir, cutoff_dt=d0, now_dt=until_dt,
                 window_hours=24.0, fleet=fleet, rdir=rdir, blind=blind,
                 partial=partial, days=series["days"], coverage=cov,
@@ -1455,8 +1464,6 @@ def main():
     now_dt = datetime.now(timezone.utc)
     _rdir = args.reconcile_dir or bs.default_reconcile_dir()
     _nominal = Counter(v["machine"] for lst in reqs.values() for v in lst)
-    blind = bs.assess(cdir, cutoff_dt, now_dt, fleet,
-                      reconcile_dir=_rdir, nominal_counts=_nominal)
 
     # #1152 c — un jour packed en parties est absent du corpus loose que ce
     # lecteur scanne : l'undercount se DECLARE (ligne PARTIAL), il ne se lit
@@ -1464,6 +1471,14 @@ def main():
     # native-consumption --leak-policy.
     # #1180 — union des racines LUES, dedupliquee par nom de partie
     partial = pp.assess_many(cov["covered"], cutoff_dt, now_dt)
+
+    # #1898 — les parties packed ne sont PAS lues ici : le compte nominal du
+    # corpus loose est un undercount. Le bloc angle-mort le DECLARE (PARTIAL,
+    # jamais 0 ni BLIND) sur le MEME nombre de parties non lues que la section
+    # PARTIAL ci-dessus — une seule mesure, un seul verdict (la lib).
+    blind = bs.assess(cdir, cutoff_dt, now_dt, fleet,
+                      reconcile_dir=_rdir, nominal_counts=_nominal,
+                      unread_packed=len(partial["parts"]))
 
     days = (build_days(res["per_day"], dirs, cutoff_dt, now_dt, reqs, fleet, _rdir,
                        coverage=cov)

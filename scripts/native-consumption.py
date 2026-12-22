@@ -734,13 +734,23 @@ def main():
             _nominal[_m] = _nominal.get(_m, 0) + _n
     # archives outage : lues sous la PREMIERE racine (+ --reconcile-dir) —
     # les captures deplacees ne deplacent pas le dossier reconcile/.
-    _blind = _bs.assess(cdir, w_start, w_end, fleet,
-                        reconcile_dir=_rdir, nominal_counts=_nominal,
-                        workers=a.workers)
-    for line in _bs.render(cdir, w_start, w_end, fleet,
-                           reconcile_dir=_rdir, res=_blind, workers=a.workers):
-        print(line)
-    print()
+    # #1898 — le compte LOOSE seul rend une machine « nominal 0 » quand toutes
+    # ses captures de la fenetre sont packed -> BLIND a tort. La jambe PACKED
+    # (extraction ci-dessous) s'y additionne AVANT assess(). L'angle-mort est
+    # donc rendu APRES le merge des parties quand il y en a (ordre inchange
+    # quand il n'y a aucune partie : rendu ici).
+    def _print_blind(nominal_counts, unread_packed=0):
+        """Assess + render la section angle-mort, UNE fois. unread_packed =
+        parties packed de la fenetre NON lues (illisibles en mode exact, toutes
+        en mode declaratif) : le compte est alors declare PARTIAL par la lib
+        (jamais 0 ni BLIND) — le predicat reste celui de blind_spot.assess."""
+        _b = _bs.assess(cdir, w_start, w_end, fleet,
+                        reconcile_dir=_rdir, nominal_counts=nominal_counts,
+                        workers=a.workers, unread_packed=unread_packed)
+        for line in _bs.render(cdir, w_start, w_end, fleet,
+                               reconcile_dir=_rdir, res=_b, workers=a.workers):
+            print(line)
+        print()
 
     # #1152 c — a day packed into parts is no longer on loose disk. In
     # --leak-policy mode the verdict must be EXACT (decision AC 4): members of
@@ -751,6 +761,8 @@ def main():
     _all_parts = _pp.assess_many(_covered, w_start, w_end)
     _merged = ()
     _scratch = None
+    if not _all_parts["parts"]:
+        _print_blind(_nominal)
     if _all_parts["parts"] and a.leak_policy:
         import shutil
         import tempfile
@@ -782,10 +794,12 @@ def main():
                 return False
             return True
         _ok = []
+        _packed_paths = []  # req/resp extraits — la jambe packed du coverage
         for r in _all_parts["parts"]:
             try:
                 for fp in _pp.read_members([r["path"]], _scratch, keep=_keep):
                     _index_capture(os.path.basename(fp), fp)
+                    _packed_paths.append(fp)
                 _ok.append(r["path"])
             except Exception as exc:
                 # unreadable part / py7zr missing: that part stays a
@@ -793,6 +807,21 @@ def main():
                 print(f"warning: part {r['fname']} unreadable ({exc})"
                       " -> counted as PARTIAL", file=sys.stderr)
         _merged = tuple(_ok)
+        # #1898 — additionner la jambe packed au coverage (dedup par NOM via
+        # _skip deja rempli par le scan loose : une capture loose ET packed
+        # compte une fois). L'angle-mort se rend APRES, avec ce compte inclus ;
+        # une partie illisible reste une partie NON LUE -> compte PARTIAL.
+        for _m, _n in _bs.count_packed_requests(
+                _packed_paths, w_start, w_end, skip_names=_skip,
+                workers=a.workers).items():
+            _nominal[_m] = _nominal.get(_m, 0) + _n
+        _print_blind(_nominal,
+                     unread_packed=len(_all_parts["parts"]) - len(_merged))
+    elif _all_parts["parts"]:
+        # mode non-exact : les parties ne sont PAS ouvertes. Le coverage loose
+        # seul est un undercount packed DECLARE — la lib rend chaque compte
+        # PARTIAL (jamais 0 ni BLIND : le vrai compte est dans les parties).
+        _print_blind(_nominal, unread_packed=len(_all_parts["parts"]))
     _parts_res = _pp.assess_many(_covered, w_start, w_end, merged_paths=_merged)
     for line in _pp.section(cdir, w_start, w_end, merged_paths=_merged,
                             res=_parts_res):
