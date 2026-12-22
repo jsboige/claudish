@@ -71,6 +71,18 @@ A `0` from this command is not yet an absence: after a log rotation Docker has s
 
 **Apply.** Read the canonical entry name from `docs/deployment/fleet-state.md` (the matrix of record) before probing it. An `NXDOMAIN` on a name you cannot source is a **non-signal**; "I find no trace of the entry" means "I am testing the wrong address" first, and only a name you sourced can carry an escalation.
 
+### The entry is slow but `[::1]` is fast — read the priority of the Docker relay process
+
+**Why.** On 2026-12-22, between 02:15Z and 05:21Z, requests to the hub entry repeatedly waited 1 to 15 s, on `127.0.0.1`, on the LAN address and on the WAN name, while `/health` read `ok` and `[::1]:3000` answered in about 10 ms. On a Docker Desktop host every container byte crosses `com.docker.backend.exe` and then its child `wsl.exe … vpnkit-bridge`; `[::1]` crosses `wslrelay.exe` instead. Docker Desktop had been started by a scheduled task of priority 7, so the child ran at CPU base 6 and stayed ready, without one context switch, for up to about 3 s behind 150–270 threads queued at 8. Three consecutive phases, waits of 10 s or more on `127.0.0.1`: 0 of 115 at Normal (machine CPU 89 %), 4 of 27 after a Docker restart put the low priority back (69 %), 0 of 214 at Normal again (75 %). Two earlier readings had blamed the parent process: raising `com.docker.backend` alone, CPU then I/O, changed nothing (#1613).
+
+**Apply.** Probe both legs, `127.0.0.1` and `[::1]`. If only the first is slow, read the child:
+
+```powershell
+Get-CimInstance Win32_Process -Filter "Name='wsl.exe'" | ? CommandLine -match 'vpnkit-bridge' | select ProcessId,Priority
+```
+
+`8` is good, `6` is this defect. `(Get-Process -Id <ProcessId>).PriorityClass='Normal'` takes effect at once and cuts nothing; do the same on `com.docker.backend`. It is lost at every Docker restart: the durable fix is the priority of the task that starts Docker, 5 instead of 7. A guard started by such a task runs its own `docker version` probe at that priority too, so its timeout is not proof of a dead engine: that night it restarted Docker while the hub was still answering through it.
+
 ## Validating a change to the relay path
 
 ### Name the population your validation covers — request class, host class, credential shape — before calling a deployment validated
@@ -134,6 +146,7 @@ A `0` from this command is not yet an absence: after a log rotation Docker has s
 | Read every field of a probe reply | `single-client-state-leaks-on-the-hub` | 2026-10-18 |
 | A flap is charged to the hub only against a second seat | `relay-down-can-originate-locally` | 2026-08-30 · 2026-09-29 |
 | Source the entry's canonical name first | `wan-entry-requires-proxy-key` | 2026-10-26 |
+| The entry is slow but `[::1]` is fast | none — measured on the hub seat, #1613 | 2026-12-22 |
 | Name the population your validation covers | `validate-on-the-traffic-class-that-breaks` · `repointing-to-sidecar-does-not-generalize` · `a-credentialless-canary-measures-shape-a` | 2026-08-10 · 2026-08-20 · 2026-10-20 |
 | A configured route is not an exercised route | `vllm-route-configured-but-unexercised` | 2026-09-08 |
 | Two independent flap layers, and the relay's layer moves traffic onto a node that pays | `two-independent-flap-layers` | 2026-09-11 |
