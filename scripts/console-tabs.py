@@ -52,6 +52,12 @@ a blind spot, not a quiet console — one seat's reader was dead for twelve days
 table said so. That age is read on the whole ledger: `--days` narrows the table, never
 the staleness. Text output only — `--json` returns the rows unchanged.
 
+A row's `ts` dates the READING, never the page (20/12 → 22/12: 202 readings of three
+frozen tabs, every one stamped fresh). So `series` also says, per row, whether the page
+it read was provably frozen — `FIGÉ depuis <ts of the first identical reading>`, and then
+the age it shows for that provider is the FIGURE's, not the row's — or that it cannot
+tell: `gel non vérifiable`, a page that prints no countdown. See `gel_states`.
+
 Every READER entry carries a `provenance` string, because the tab set MOVES: the user
 opens and closes consoles, and a catalogue that presents an unobserved URL as
 canonical sends the next session to a page with no session (2026-11-02 review).
@@ -550,6 +556,285 @@ def last_line_ages(rows, now):
     return {provider: None if t is None else now - t for provider, t in newest.items()}
 
 
+# --- gel (#1893): a row's `ts` dates the READING, never the page -------------------
+#
+# From 20/12 10:25:08Z to 22/12 12:55:40Z one seat's reader took 202 readings of three
+# tabs whose text never changed. Every row carried a fresh `ts`, so `series` looked
+# current, and a decision built on it announced for "that night" a reset that had
+# happened a day and a half earlier. The reader cannot know whether the page behind a
+# tab still updates; the series can read it off the page itself:
+#
+# - a RELATIVE countdown ("Resets in 13 hr 35 min", "Réinitialisation dans 6 j et
+#   11 h", "… dans 9 jours") MUST MOVE. The same text in two readings is the same
+#   render once the clock between them has passed the countdown's own resolution: a
+#   minute countdown after one minute, a whole-hour one after one hour, a whole-day
+#   one after one day — plus GEL_SLACK for the reading's own jitter. A coarse
+#   countdown therefore tolerates its resolution, and standing still inside it is
+#   never called frozen.
+# - an ABSOLUTE reset instant ("Heure de réinitialisation : 20 décembre 2026 à
+#   11 h 28", "Will reset at 2099-01-12 00:00:00 (UTC+8)") MUST STILL BE AHEAD: a
+#   page announcing an instant the reading's clock has passed shows a reset that
+#   already happened.
+#
+# A page printing neither is `gel non vérifiable`: the series has nothing to read a
+# freeze from, and says so where a clean row would read as a fresh page. For those it
+# prints how many distinct texts the page showed over the last 48 h — a HINT (a page
+# may simply have nothing new to say), never a verdict.
+#
+# `FIGÉ depuis <ts>` dates a run of identical text from its FIRST reading: no reading
+# after it is a new measurement. The age shown for a frozen provider is therefore the
+# FIGURE's — read from that instant — never its newest row's.
+#
+# What the series cannot read stays unsaid, and the page falls to `gel non vérifiable`:
+# a countdown split over two lines, an announced instant in another shape, a duration
+# whose line has no reset word ("5 days" alone may be a plan's length).
+
+# How long past a countdown's resolution the same text may still be read: the row's
+# `ts` is written when the snapshot is, and a tab's text a little before or after.
+GEL_SLACK = timedelta(minutes=5)
+# An instant printed without its offset is wall-clock time in the page's own zone,
+# unknown here. Zones run from UTC-12 to UTC+14, so an instant is earlier than the
+# reading's clock in EVERY zone only once that clock is 12 h past it: the verdict
+# waits for that, never for a guess about the zone.
+TZ_BEHIND_MAX = timedelta(hours=12)
+
+FROZEN_MARK = "FIGÉ depuis "
+UNVERIFIABLE_MARK = "gel non vérifiable"
+FROZEN_LINE = "FIGÉS (page immobile : la ligne est datée, pas la figure) : "
+WHY_COUNTDOWN = "compte à rebours immobile"
+WHY_RESET_PASSED = "heure de réinitialisation déjà passée"
+NO_CLOCK_NOTE = " — la page ne porte ni compte à rebours ni heure de réinitialisation"
+
+# One quantity of a countdown: a number, its unit. `(?![A-Za-z])` closes the unit, so
+# "min" does not match inside "minimum" and "h" not inside "hr".
+_QTY = (r"(?:(?:environ|about)\s+)?\d+\s*"
+        r"(?:secondes?|seconds?|secs?|s|minutes?|mins?|heures?|hours?|hrs?|h|jours?|days?|d|j)"
+        r"(?![A-Za-z])")
+# A countdown needs a word that counts down AND the preposition: "Resets in …",
+# "Reset in …", "Réinitialisation dans …", "expires dans …", "ends in …". A label
+# ("Reset quota", "Quota de 5 heures", "… réinitialisation pour rétablir votre quota
+# sur 5 heures") has no preposition after its word and is not a countdown. Every
+# quantity that follows is the countdown's — it ends where a number stops being
+# followed by a unit ("5 d 9 hr", "6 j et 11 h", "1 days 2 hours 3 minutes 4 seconds").
+COUNTDOWN = re.compile(
+    r"(?:\bresets?\b|r[ée]initialis\w*|renouvell\w*|renew\w*|expir\w*|\bends?\b)"
+    r"[^;.\n]{0,40}?"
+    r"\b(?:in|dans)\s+"
+    r"((?:" + _QTY + r"(?:\s*(?:,|and|et)\s+|\s+)?)+)", re.I)
+
+# Finest first: the first unit a countdown text carries is its resolution.
+_UNIT_RANK = (
+    ("s", re.compile(r"\d\s*(?:secondes?|seconds?|secs?|s)(?![A-Za-z])", re.I)),
+    ("min", re.compile(r"\d\s*(?:minutes?|mins?)(?![A-Za-z])", re.I)),
+    ("h", re.compile(r"\d\s*(?:heures?|hours?|hrs?|h)(?![A-Za-z])", re.I)),
+    ("d", re.compile(r"\d\s*(?:jours?|days?|d|j)(?![A-Za-z])", re.I)),
+)
+_UNIT_STEP = {"s": timedelta(seconds=1), "min": timedelta(minutes=1),
+              "h": timedelta(hours=1), "d": timedelta(days=1)}
+
+_MONTHS_FR = {"janvier": 1, "fevrier": 2, "février": 2, "mars": 3, "avril": 4, "mai": 5,
+              "juin": 6, "juillet": 7, "aout": 8, "août": 8, "septembre": 9,
+              "octobre": 10, "novembre": 11, "decembre": 12, "décembre": 12}
+_MONTHS_EN = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+              "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
+# The reset instants a page ANNOUNCES — never one it reports as past ("last reset",
+# "dernière réinitialisation" carry other words and do not match). Four shapes,
+# each read off the ledger; every one carries its own date and is compared to the
+# reading's clock in `gel_states`.
+_RESET_AT = (
+    # z.ai: "Heure de réinitialisation : 20 décembre 2026 à 11 h 28"
+    re.compile(r"heure\s+de\s+r[ée]initialisation\s*:\s*(\d{1,2})\s+("
+               + "|".join(_MONTHS_FR) + r")\s+(\d{4})"
+               r"\s+(?:à\s+)?(\d{1,2})\s*h\s*(\d{2})", re.I),
+    # z.ai, numeric — day first ("16/01" cannot be a month): "Heure de
+    # réinitialisation : 16/01/2027 19 h 09"
+    re.compile(r"heure\s+de\s+r[ée]initialisation\s*:\s*(\d{1,2})/(\d{1,2})/(\d{4})"
+               r"\s+(?:à\s+)?(\d{1,2})\s*h\s*(\d{2})", re.I),
+    # QwenCloud Token Plan: "Will reset at 2099-01-12 00:00:00 (UTC+8)". "(UTC)" alone
+    # is offset zero; NO parenthetical is an unknown zone — the two are not the same
+    # reading (grouped apart: read as one, "(UTC)" waited twelve hours for nothing).
+    re.compile(r"will\s+reset\s+at\s+(\d{4})-(\d{2})-(\d{2})[ t](\d{1,2}):(\d{2})(?::(\d{2}))?"
+               r"(?:\s*(\()\s*UTC\s*([+-]?\d{1,2})?\s*\))?", re.I),
+    # GitHub Copilot: "Resets in 28 days on Dec 1, 2026", "… on Jan 1, 2027 UTC" —
+    # month, day, YEAR, optional "UTC" (no offset digits in the ledger's shapes). A
+    # year is required: "Limit resets on Jan 1 UTC." names no instant. Read without
+    # one, the year was guessed — and guessed wrong on the ledger (January 2025 for
+    # a page announcing January 2027), freezing a healthy page.
+    re.compile(r"\bresets?\s+(?:in\s+" + _QTY + r"(?:\s*(?:,|and|et)\s+|\s+)?)*on\s+"
+               r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\.?\s+(\d{1,2})"
+               r",\s*(\d{4})(?:\s+(UTC)\b)?", re.I),
+    # What is deliberately NOT read: "Réinitialisation le vendredi 02:00" / "Reset at
+    # 02:00". It is the WEEKLY anchor's wall time, normally behind the reading for
+    # five days out of seven — tried here on the real ledger, it marked a live,
+    # changing page frozen on 1 097 of 1 490 readings. No date, no sound instant.
+)
+
+
+def _latest_instant(match):
+    """The instant from which a reading may call an announced reset PASSED — naive
+    wall-clock time on the reading's own (UTC) clock; None for a date the calendar
+    refuses. Without a printed offset the instant is shifted by TZ_BEHIND_MAX, the
+    latest it can be anywhere; with one ("UTC+8", "UTC") by exactly that offset."""
+    g = match.groups()
+    try:
+        if len(g) == 8:                                   # ISO date-time, optional "(UTC[±H])"
+            wall = datetime(int(g[0]), int(g[1]), int(g[2]), int(g[3]), int(g[4]), int(g[5] or 0))
+            if g[6] is None:                              # zone not printed: the latest it can be
+                shift = TZ_BEHIND_MAX
+            else:
+                shift = -timedelta(hours=int(g[7])) if g[7] is not None else timedelta(0)
+        elif len(g) == 5:                       # day, month (name or number), year, hour, minute
+            month = int(g[1]) if g[1].isdigit() else _MONTHS_FR[g[1].lower()]
+            wall = datetime(int(g[2]), month, int(g[0]), int(g[3]), int(g[4]))
+            shift = TZ_BEHIND_MAX
+        elif len(g) == 4:                                 # English month, day, year, "UTC"
+            # A DATE, no time of day: the reset may fall anywhere inside it, so it is
+            # passed only once that whole date is behind the reading's clock.
+            wall = (datetime(int(g[2]), _MONTHS_EN[g[0].lower()], int(g[1]))
+                    + timedelta(days=1))
+            shift = timedelta(0) if g[3] is not None else TZ_BEHIND_MAX
+        else:                                             # no instant to read here
+            return None
+    except (ValueError, KeyError):
+        return None
+    return wall + shift + GEL_SLACK
+
+
+def _page_text(r):
+    """The page a row read — its `lines` as a tuple — or None for a row that is not
+    a reading of a page: `log` (values a human read), a reading that failed
+    (`status` other than ok), or one whose text is empty. Nothing is judged off a
+    row that has none."""
+    if not isinstance(r, dict) or r.get("status", "ok") != "ok":
+        return None
+    lines = r.get("lines")
+    if not isinstance(lines, list) or not lines:
+        return None
+    # A `log` row writes what a human read (`values`), not a page; an empty or a
+    # non-ok reading carries no text either. None of them is judged.
+    return tuple(lines)
+
+
+def page_clock(lines):
+    """What a page prints that must move with the clock: its relative countdowns
+    (texts, whitespace-normalised) and the instants from which a reading may call
+    its announced resets passed. Returns `([countdowns], [passed-from])`."""
+    countdowns, passed_from = [], []
+    for line in lines:
+        text = " ".join(str(line).split())
+        for m in COUNTDOWN.finditer(text):          # a line may carry more than one
+            countdowns.append(" ".join(m.group(1).split()))
+        for pat in _RESET_AT:
+            m = pat.search(text)
+            if m:
+                latest = _latest_instant(m)
+                if latest is not None:
+                    passed_from.append(latest)
+                break
+    return tuple(countdowns), tuple(passed_from)
+
+
+def _countdown_step(countdowns):
+    """The resolution of a page's countdowns — its finest unit; None without one."""
+    step = None
+    for text in countdowns:
+        for unit, pat in _UNIT_RANK:
+            if pat.search(text):
+                step = _UNIT_STEP[unit] if step is None else min(step, _UNIT_STEP[unit])
+                break
+    return step
+
+
+def _run_starts(keys):
+    """For each index, the index where the run of equal neighbours around it begins."""
+    starts, start = [], 0
+    for i, key in enumerate(keys):
+        if i and key != keys[i - 1]:
+            start = i
+        starts.append(start)
+    return starts
+
+
+def gel_states(rows):
+    """Per row — keyed by `id(row)` — what the series can say about the page it read.
+
+    Returns `(frozen_since, why, has_clock)` for every DATED row. `frozen_since` is
+    the `ts` of the FIRST reading of the identical text when the page was provably
+    frozen at this reading, else None; `why` names the signal; `has_clock` says
+    whether the page prints anything that must move (a countdown, an announced reset
+    instant) — without one no freeze can ever be proven — or None for a row that is
+    not a reading of a page (`log`: values a human read; a failed or empty reading).
+    A row absent from the result (undated) has no clock either.
+
+    Two runs are read per provider, in instant order:
+    - identical COUNTDOWNS: the reading is frozen once the clock since the run's
+      first reading has passed the countdowns' resolution — the issue's signal;
+    - identical PAGE TEXT: a reading whose announced reset has passed is frozen,
+      dated from the first reading of that text — the reset instant can be the same
+      on two readings between which the rest of the page moved. One reading alone
+      never freezes a page: it takes a second reading of the SAME text to say the
+      page did not change.
+    """
+    by_provider: dict = {}
+    for r in rows:
+        t = _parse_ts(r.get("ts")) if isinstance(r, dict) else None
+        if t is not None:                # an undated row cannot be placed in a run
+            by_provider.setdefault(r.get("provider", "?"), []).append((t, r))
+    out: dict = {}
+    for dated in by_provider.values():
+        dated.sort(key=lambda tr: tr[0])     # stable: same instant keeps file order
+        texts = [_page_text(r) for _, r in dated]
+        cache: dict = {}                     # the same render read many times is read once
+
+        def clock(text):
+            # Not `cache.setdefault(text, page_clock(text))`: setdefault evaluates its
+            # default on every call, so the page was read once per ROW (16 903 times
+            # for 1 561 distinct texts on the real ledger), the cache saving nothing.
+            if text not in cache:
+                cache[text] = page_clock(text) if text is not None else ([], [])
+            return cache[text]
+
+        clocks = [clock(text) for text in texts]
+        cd_start, text_start = _run_starts([c[0] for c in clocks]), _run_starts(texts)
+        for i, (t, r) in enumerate(dated):
+            countdowns, passed_from = clocks[i]
+            since, why = None, None
+            step = _countdown_step(countdowns)
+            if step is not None and t - dated[cd_start[i]][0] > step + GEL_SLACK:
+                since, why = dated[cd_start[i]][0], WHY_COUNTDOWN
+            elif i > text_start[i] and any(t.replace(tzinfo=None) >= p for p in passed_from):
+                since, why = dated[text_start[i]][0], WHY_RESET_PASSED
+            has_clock = (bool(countdowns) or bool(passed_from)) if texts[i] is not None else None
+            out[id(r)] = (since.strftime(_TS_FORMAT) if since else None, why, has_clock)
+    return out
+
+
+def latest_readings(rows, now, span=STALE_AFTER):
+    """One pass over the ledger. Per provider: its NEWEST dated row — the row
+    `last_line_ages` dates — and, over the last `span`, `(distinct page texts, rows
+    carrying one)` — the HINT for a page that prints no clock. The hint counts the
+    same rows as the freeze reads: a page that was read, never a failed or empty
+    reading. Returns `(newest, hints)`."""
+    since = now - span
+    newest: dict = {}
+    texts: dict = {}
+    counts: dict = {}
+    for r in rows:
+        t = _parse_ts(r.get("ts")) if isinstance(r, dict) else None
+        if t is None:
+            continue
+        provider = r.get("provider", "?")
+        if provider not in newest or t > newest[provider][0]:
+            newest[provider] = (t, r)
+        text = _page_text(r)
+        if text is not None and t >= since:
+            texts.setdefault(provider, set()).add(text)
+            counts[provider] = counts.get(provider, 0) + 1
+    rows_newest = {provider: r for provider, (t, r) in newest.items()}
+    hints = {provider: (len(seen), counts[provider]) for provider, seen in texts.items()}
+    return rows_newest, hints
+
+
 def cmd_series(args) -> int:
     """Consolidate the ledger into one table over time."""
     sources = ledger_sources(getattr(args, "ledger", None))
@@ -579,6 +864,9 @@ def cmd_series(args) -> int:
 
     # Rows written by the console reader carry `lines` (verbatim, never interpreted);
     # rows written by `log` carry `values` (interpreted at the time, by a human).
+    # The freeze is read on the WHOLE ledger, like the ages below: a run that began
+    # before the `--days` cut is still dated from where it began.
+    gels = gel_states(unwindowed)
     table, unresolved = [], {}
     for r in rows:
         fields = dict(r.get("values") or {})
@@ -588,12 +876,21 @@ def cmd_series(args) -> int:
                 fields.setdefault(k, v)
             if not got:
                 unresolved[r.get("provider", "?")] = unresolved.get(r.get("provider", "?"), 0) + 1
+        etat = str(r.get("status", ""))
+        # A row absent from `gels` is undated: no verdict either way.
+        frozen_since, _, has_clock = gels.get(id(r), (None, None, None))
+        if frozen_since:
+            etat += "  " + FROZEN_MARK + frozen_since
+        elif has_clock is False:
+            # A page text that carries no clock: only then does the series know it
+            # cannot verify the gel. `log` rows (values a human read) are not judged.
+            etat += "  " + UNVERIFIABLE_MARK      # a clean row would read as a fresh page
         table.append((r.get("ts", "?"), r.get("provider", "?"),
                       fields.get("pct", "—"), fields.get("used", "—"),
                       fields.get("reset", fields.get("reset_at", "—")),
                       fields.get("credits", "—"), fields.get("usd", "—"),
                       fields.get("eur", "—"),
-                      r.get("status", "")))
+                      etat))
     table.sort(key=lambda t: t[0])
     w = max([len(t[1]) for t in table] + [8])
     print(f"{'ts':20}  {'provider':{w}}  {'reste%':>6}  {'util%':>5}  {'reset':>15}  {'crédits':>9}  {'$':>8}  {'€':>8}  état")
@@ -618,24 +915,58 @@ def cmd_series(args) -> int:
 
     # The age of each provider's last line, oldest first, and the stale ones named on
     # the last line: a reader of the tail sees what is no longer being read.
-    ages = last_line_ages(unwindowed, datetime.now(timezone.utc))
+    now = datetime.now(timezone.utc)
+    ages = last_line_ages(unwindowed, now)
     if ages:
         limit_h = STALE_AFTER.total_seconds() // 3600
+        newest, hints = latest_readings(unwindowed, now)
+        # The age a line SHOWS is its newest row's — unless that row was read off a
+        # frozen page: the row is fresh, the figure is not, and the figure's age is
+        # read from the first reading of the identical text (#1893).
+        shown, frozen = {}, {}
+        for provider, age in ages.items():
+            shown[provider] = age
+            row = newest.get(provider)
+            state = gels.get(id(row)) if row is not None else None
+            t = _parse_ts(state[0]) if (age is not None and state and state[0]) else None
+            if t is not None:
+                shown[provider] = now - t
+                frozen[provider] = state
         w = max(len(p) for p in ages)
         print("\nÂge de la dernière ligne, par fournisseur — lu sur tout le registre, "
-              "sans la fenêtre --days :")
+              "sans la fenêtre --days (" + FROZEN_MARK.rstrip() + " : l'âge est celui de la figure) :")
         for provider, age in sorted(
-                ages.items(), key=lambda kv: (kv[1] is not None, -(kv[1] or timedelta(0)))):
+                ages.items(), key=lambda kv: (kv[1] is not None, -(shown[kv[0]] or timedelta(0)))):
             if age is None:
-                shown, mark = "?", "  sans date lisible"
-            elif is_stale(age):
-                shown, mark = _format_age(age), f"  PÉRIMÉ (> {limit_h:.0f} h)"
+                shown_age, mark = "?", "  sans date lisible"
             else:
-                shown, mark = _format_age(age), ""
-            print(f"  {provider:{w}}  {shown:>12}{mark}")
+                shown_age, mark = _format_age(shown[provider]), ""
+                if provider in frozen:
+                    # PÉRIMÉ measures the LINE; the figure's age is another, older
+                    # one — a frozen figure is never younger than its newest row.
+                    if is_stale(shown[provider]):
+                        mark += f"  FIGURE PÉRIMÉE (> {limit_h:.0f} h depuis le gel)"
+                    mark += (f"  {FROZEN_MARK}{frozen[provider][0]} ({frozen[provider][1]})"
+                             f" — âge de la figure ; la ligne a {_format_age(age)}")
+                elif gels.get(id(newest[provider]), (None, None, None))[2] is False:
+                    # Nothing on this page must move: no freeze can be proven, and no
+                    # row of it may read as fresh. The count is a hint, not a verdict.
+                    mark += "  " + UNVERIFIABLE_MARK + NO_CLOCK_NOTE
+                    if provider in hints:
+                        states, count = hints[provider]
+                        mark += (f" ; {states} état{'s' if states > 1 else ''} du texte en "
+                                 f"{limit_h:.0f} h ({count} relevé{'s' if count > 1 else ''})")
+                if provider not in frozen and is_stale(age):
+                    mark += f"  PÉRIMÉ (> {limit_h:.0f} h)"
+            print(f"  {provider:{w}}  {shown_age:>12}{mark}")
         stale = [p for p, a in ages.items() if is_stale(a)]
         print(f"PÉRIMÉS (> {limit_h:.0f} h sans ligne) : "
               + (", ".join(stale) if stale else "aucun"))
+        # The frozen ones, oldest freeze first: a reader of the tail sees which figures
+        # are older than the rows that carry them.
+        named = sorted((state[0], p) for p, state in frozen.items())
+        print(FROZEN_LINE + (", ".join(f"{p} ({FROZEN_MARK}{since})" for since, p in named)
+                             if named else "aucun"))
     return 0
 
 

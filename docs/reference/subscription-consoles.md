@@ -32,7 +32,23 @@ had been read for 48 h while the shared copy held rows 18 h old. `series` ends w
 (`PÉRIMÉS`), read on the whole ledger — both files — whatever `--days`: a reader that
 stopped is named, not absent from a clean table. `PÉRIMÉS` names a console that **no
 file** feeds: one read on another seat reads fresh here. A seat whose own registry
-stopped is told so by its `source :` line (its newest date), not by the ages. The copy is atomic and **never shrinks**: a
+stopped is told so by its `source :` line (its newest date), not by the ages.
+
+**`FIGÉ depuis <ts>` (#1893) — a row's `ts` dates the READING, never the page.** From
+20/12 10:25Z to 22/12 12:55Z one seat's reader took 202 readings of three tabs whose
+text never changed, every row stamped fresh. `series` reads the page itself now. A
+row is `FIGÉ depuis <ts of the first identical reading>` when its **relative
+countdown did not move** while the clock passed that countdown's own resolution (a
+minute countdown after 6 min, a whole-day one after a day — 5 min of slack), or
+when it still announces a **reset instant the reading's clock has passed** (z.ai's
+« Heure de réinitialisation », waited 12 h more when the page prints no zone); the
+age block then shows the **figure's** age from that instant, the row's beside it.
+A page printing neither — DeepSeek, OpenAI, claude.ai, whose « Réinitialisation le
+vendredi 02:00 » is a weekly wall time, not an instant — is `gel non vérifiable`:
+it cannot be proven frozen and must not read as fresh; the count of distinct texts
+over 48 h beside it is a hint, never a verdict. Pins: `scripts/tests/test_console_tabs_series.py`.
+
+The copy is atomic and **never shrinks**: a
 publish whose local ledger has fewer rows than the shared copy is refused (exit 3).
 Freshness: the console reader publishes after each 15-min snapshot once restarted on
 the patched version; until then each coordinator cycle publishes (≤ 8 h). Check
@@ -86,7 +102,8 @@ announces the staleness: the countdown still reads like a countdown.
 So step 2 carries a step 0 — **`browser_navigate` to the console URL before
 extracting**, and record the instant of the *reading*, not of the tab. Two
 consecutive readings that agree to the minute on every countdown are the same
-render, not a flat curve: re-read before concluding either.
+render, not a flat curve: re-read before concluding either. `series` says so on the
+ledger — `FIGÉ depuis <ts>` marks such a reading (see the top of this file).
 
 ### From a reading to a projection
 
