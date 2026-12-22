@@ -312,6 +312,77 @@ describe("#229 — notice ingress policy", () => {
     expect(noticePolicyForIngress("/v1/chat/completions").inContent).toBe(false);
   });
 
+  // #1875 — `x-claudish-notice: header` opts into the header channel on any route.
+  test("#1875 — `x-claudish-notice: header` switches either route to the header channel; any other value is inert", () => {
+    expect(noticePolicyForIngress("/v1/messages", "header").inContent).toBe(false);
+    expect(noticePolicyForIngress("/v1/messages", " header ").inContent).toBe(false);
+    expect(noticePolicyForIngress("/v1/chat/completions", "header").inContent).toBe(false);
+    for (const inert of [undefined, null, "", "  ", "1", "HEADER", "headers"]) {
+      expect(noticePolicyForIngress("/v1/messages", inert).inContent).toBe(true);
+      expect(noticePolicyForIngress("/v1/chat/completions", inert).inContent).toBe(false);
+    }
+  });
+
+  test("#1875 — /v1/messages with the header, streaming: body byte-identical, notice rides the header", async () => {
+    resetFailoverForTests({
+      CLAUDISH_FAILOVER_SONNET: "ds@deepseek-v4-flash",
+      CLAUDISH_FAILOVER_ACTIVE: "sonnet",
+    });
+    const out = await applyFailoverNotices(
+      armedResponse(true, TEXT_STREAM),
+      "sonnet",
+      "sess-hdr-stream",
+      true,
+      noticePolicyForIngress("/v1/messages", "header")
+    );
+    expect(await out.text()).toBe(TEXT_STREAM);
+    const header = out.headers.get(NOTICE_HEADER);
+    expect(header).toBeTruthy();
+    expect(noticeFromHeaderValue(header!)).toContain("[claudish]");
+  });
+
+  test("#1875 — /v1/messages with the header, non-streaming: message body byte-identical, notice rides the header", async () => {
+    resetFailoverForTests({
+      CLAUDISH_FAILOVER_SONNET: "ds@deepseek-v4-flash",
+      CLAUDISH_FAILOVER_ACTIVE: "sonnet",
+    });
+    const message = JSON.stringify({
+      type: "message",
+      role: "assistant",
+      model: "deepseek-v4-flash",
+      content: [{ type: "text", text: "Hello" }],
+      stop_reason: "end_turn",
+    });
+    const out = await applyFailoverNotices(
+      new Response(message, { status: 200, headers: { "content-type": "application/json" } }),
+      "sonnet",
+      "sess-hdr-json",
+      false,
+      noticePolicyForIngress("/v1/messages", "header")
+    );
+    expect(await out.text()).toBe(message);
+    const header = out.headers.get(NOTICE_HEADER);
+    expect(header).toBeTruthy();
+    expect(noticeFromHeaderValue(header!)).toContain("[claudish]");
+  });
+
+  test("#1875 — /v1/messages with the header and an inert value: the in-content banner still fires", async () => {
+    resetFailoverForTests({
+      CLAUDISH_FAILOVER_SONNET: "ds@deepseek-v4-flash",
+      CLAUDISH_FAILOVER_ACTIVE: "sonnet",
+    });
+    const out = await applyFailoverNotices(
+      armedResponse(true, TEXT_STREAM),
+      "sonnet",
+      "sess-hdr-inert",
+      true,
+      noticePolicyForIngress("/v1/messages", "1")
+    );
+    expect(out.headers.get(NOTICE_HEADER)).toBeNull();
+    const body = await drain(out.body as ReadableStream<Uint8Array>);
+    expect(body).toContain("[claudish]");
+  });
+
   test("header encoding round-trips multi-line UTF-8 (headers are single-line ASCII)", () => {
     const text =
       "---\n\n**[claudish] Nominal model restored.** — l’apostrophe et l’em-dash\n\n- `sonnet` is back";

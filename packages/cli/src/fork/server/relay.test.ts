@@ -3407,6 +3407,97 @@ describe("#229 — relay carries the failover-notice header across both branches
   });
 });
 
+// ── #1875: a /v1/messages client's notice-channel opt-in crosses the relay ──
+// The request header rides the copied inbound headers (like #1239/#1839) and
+// the hub-set notice header comes back on both branches, path-independently
+// (`carryNoticeHeader`). A sidecar-relayed programmatic client on /v1/messages
+// must reach the hub opted in and see the same notice signal as a direct one.
+
+describe("#1875 — the notice-channel header crosses a NOMINAL relay and the hub's notice header comes back (/v1/messages)", () => {
+  const NOTICE = "[claudish] You are a budget substitute.";
+
+  function messagesContext(): any {
+    const c = mockForwardContext({
+      "x-claudish-notice": "header",
+      "x-claudish-machine": "myia-po-2024",
+    });
+    (c.req as any).path = "/v1/messages";
+    return c;
+  }
+
+  it("non-stream branch: the opt-in reaches the hub and the hub-set notice header returns", async () => {
+    let seen: Headers | null = null;
+    fetchImpl = async (_input: any, init?: any) => {
+      seen = new Headers(init?.headers);
+      return new Response(
+        JSON.stringify({
+          id: "msg_1",
+          type: "message",
+          role: "assistant",
+          content: [{ type: "text", text: "hi" }],
+          stop_reason: "end_turn",
+          usage: { input_tokens: 2, output_tokens: 1 },
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            [NOTICE_HEADER]: noticeToHeaderValue(NOTICE),
+          },
+        }
+      );
+    };
+    const state = createRelayState({ upstream: "http://hub:3000" });
+
+    const out = await forwardToUpstream(
+      messagesContext(),
+      { model: "claude-sonnet-5", stream: false, max_tokens: 8, messages: [{ role: "user", content: "hi" }] },
+      state
+    );
+
+    expect(out).not.toBeNull();
+    expect(seen).not.toBeNull();
+    expect(seen!.get("x-claudish-notice")).toBe("header");
+    expect(seen!.get("x-claudish-machine")).toBe("myia-po-2024"); // positive control: the copy works
+    expect(out!.headers.get(NOTICE_HEADER)).toBe(noticeToHeaderValue(NOTICE));
+    const body: any = await out!.json();
+    expect(body.content).toEqual([{ type: "text", text: "hi" }]); // body intact under the header
+  });
+
+  it("stream branch: the opt-in reaches the hub and the hub-set notice header returns", async () => {
+    let seen: Headers | null = null;
+    const sse = [
+      `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { content: [] } })}\n\n`,
+      `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`,
+      `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "hi" } })}\n\n`,
+      `event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`,
+      `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+    ].join("");
+    const hub = sseResponse(sse);
+    const headers = new Headers(hub.headers);
+    headers.set(NOTICE_HEADER, noticeToHeaderValue(NOTICE));
+    fetchImpl = async (_input: any, init?: any) => {
+      seen = new Headers(init?.headers);
+      return new Response(hub.body, { status: hub.status, headers });
+    };
+    const state = createRelayState({ upstream: "http://hub:3000" });
+
+    const out = await forwardToUpstream(
+      messagesContext(),
+      { model: "claude-sonnet-5", stream: true, max_tokens: 8, messages: [{ role: "user", content: "hi" }] },
+      state
+    );
+
+    expect(out).not.toBeNull();
+    expect(seen).not.toBeNull();
+    expect(seen!.get("x-claudish-notice")).toBe("header");
+    expect(out!.headers.get(NOTICE_HEADER)).toBe(noticeToHeaderValue(NOTICE));
+    const text = await out!.text();
+    expect(text).toContain("message_stop"); // stream passthrough intact under the header
+    expect(text).not.toContain("[claudish]");
+  });
+});
+
 // ── #1128: the relay must not be where the hub's served-model header dies ────
 // Same two branches as #229 above: a NOMINAL sidecar relays the hub's concrete
 // verbatim (AC3); an AUTONOMOUS one runs the local pipeline and sets its own —

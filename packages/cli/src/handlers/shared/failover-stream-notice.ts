@@ -157,7 +157,17 @@ function noticeFrames(notice: string): string {
 export const NOTICE_HEADER = "x-claudish-failover-notice";
 
 /**
- * How a route's consumers receive a failover notice (#229, option A amended).
+ * Request header by which ANY client opts into the header channel on ANY route
+ * (#1875), with the exact value `header` (trimmed like `x-claudish-no-failover`,
+ * #1839). Any other value, or its absence, is inert. A relay copies the inbound
+ * headers to the hub, so the choice crosses a sidecar without a relay change.
+ */
+export const NOTICE_CHANNEL_HEADER = "x-claudish-notice";
+export const NOTICE_CHANNEL_MARKER = "header";
+
+/**
+ * How a route's consumers receive a failover notice (#229, option A amended;
+ * #1875).
  *
  * The notices are written for the Claude Code agent loop: an agent that knows its
  * model changed recalibrates (doctrine 2026-08-23 / #126). A programmatic
@@ -167,19 +177,32 @@ export const NOTICE_HEADER = "x-claudish-failover-notice";
  * review "passed" while saying nothing about the code, and an empty-output guard
  * never fired because the content was not empty.
  *
- * The ingress route is the stable discriminator between the two consumer classes
- * — it is OUR contract, not a client-supplied string (a user-agent gate drifts
- * with client versions and is spoofable). Claude Code speaks `/v1/messages`
- * only; sk-agent-class consumers (any AsyncOpenAI client) speak
- * `/v1/chat/completions` only.
+ * The route is the DEFAULT, not the discriminator between consumer classes: the
+ * premise that Claude Code is the only client on `/v1/messages` no longer holds
+ * (#1875) — roo-state-manager calls `/v1/messages` for its dashboard condensation
+ * and stored the walk notice in a shared document (measured 2026-12-22). So
+ * `/v1/chat/completions` keeps the header channel by default, `/v1/messages`
+ * keeps the in-content block 0 by default for the Claude Code agent loop, and a
+ * client on EITHER route asks for the header channel with
+ * `x-claudish-notice: header` — an explicit contract of the requester, not a
+ * guessed user-agent.
  */
 export interface NoticeIngressPolicy {
   /** true: the notice rides the content (block 0 / appended text). */
   inContent: boolean;
 }
 
-/** The per-route notice policy. Data-driven so the wiring is testable. */
-export function noticePolicyForIngress(path: string): NoticeIngressPolicy {
+/**
+ * The per-route notice policy, with the requester's opt-in (#1875).
+ * Data-driven so the wiring is testable. `noticeChannel` is the raw
+ * `x-claudish-notice` request header value, if any; only the exact marker
+ * switches the channel.
+ */
+export function noticePolicyForIngress(
+  path: string,
+  noticeChannel?: string | null
+): NoticeIngressPolicy {
+  if ((noticeChannel ?? "").trim() === NOTICE_CHANNEL_MARKER) return { inContent: false };
   return { inContent: path !== "/v1/chat/completions" };
 }
 
@@ -287,7 +310,8 @@ function anonymousHeaderNoticeText(
  * appended to the collected message (fires every /compact while armed,
  * RECOVERY_CONDENSATIONS times while recovering).
  *
- * `inContent: false` (the OpenAI-compatible ingress, #229): the content is left
+ * `inContent: false` (the OpenAI-compatible ingress, #229; or any route with
+ * `x-claudish-notice: header`, #1875): the content is left
  * EXACTLY the model's own — the notice rides the NOTICE_HEADER response header
  * instead, so an empty model output stays visibly empty for a programmatic
  * consumer instead of being masked by the notice-as-answer. On that channel a
@@ -389,7 +413,8 @@ export async function applyFailoverNotices(
  * #1259 C — announce a request the `CLAUDISH_NO_ANTHROPIC` backstop rerouted to
  * a budget model, on the ingress's own channel (`noticePolicyForIngress`):
  * block 0 of the content on `/v1/messages`, the NOTICE_HEADER on
- * `/v1/chat/completions`.
+ * `/v1/chat/completions` — or on whichever route asked for it with
+ * `x-claudish-notice: header` (#1875).
  *
  * Read off the Context, which the cascade loop writes after the attempt that
  * served (`setNativeSubstitutionForNotices`) — so a response is announced
