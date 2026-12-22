@@ -2,6 +2,8 @@
  * `waitNoOrphans` and `killLeftovers` read the process table, and `ps` can fail to start for a
  * moment on a loaded machine. A failed read is read again; a table still unavailable at the end
  * still throws, because reading it as "no process" would pass with every orphan running.
+ * On win32 there is no POSIX `ps`: `waitNoOrphans` returns the file half at once and says once
+ * per process that the process half is unverified (#1849); `killLeftovers` keeps its throw.
  *
  * A test environment's `cleanup()` removes two directories, the temp dir and the pane root in
  * `/tmp`. A temp dir that cannot be removed must not keep the pane root.
@@ -14,8 +16,10 @@ import { join } from "node:path";
 import { type PsSpawn, setPsSpawnForTest } from "../process-identity.js";
 import {
   SANDBOX_REFUSED_PS,
+  WIN32_PROCESS_HALF_NOTICE,
   killLeftovers,
   makePaneTestEnv,
+  resetWin32NoticeForTest,
   waitNoOrphans,
 } from "./hermetic-env.js";
 
@@ -48,6 +52,17 @@ function refusedFor(failures: number): PsSpawn {
   };
 }
 
+/** Run `fn` with `process.platform` reporting `platform`, then put the real one back. */
+async function withPlatform<T>(platform: NodeJS.Platform, fn: () => Promise<T>): Promise<T> {
+  const real = process.platform;
+  Object.defineProperty(process, "platform", { value: platform, configurable: true });
+  try {
+    return await fn();
+  } finally {
+    Object.defineProperty(process, "platform", { value: real, configurable: true });
+  }
+}
+
 describe("waitNoOrphans", () => {
   test("retries a process table that ps could not read inside the wait", async () => {
     const sockRoot = emptySockRoot();
@@ -58,9 +73,51 @@ describe("waitNoOrphans", () => {
   test("still throws when the table is unavailable at the end of the wait", async () => {
     const sockRoot = emptySockRoot();
     restore = setPsSpawnForTest(SANDBOX_REFUSED_PS);
-    await expect(waitNoOrphans({ sockRoot }, 500)).rejects.toThrow(
-      "process table unavailable: ps could not run"
-    );
+    // The win32 path (#1849) returns the file half without reading ps. Forcing linux keeps the
+    // POSIX contract pinned on every host: a guard taken on every platform turns this red.
+    await withPlatform("linux", async () => {
+      await expect(waitNoOrphans({ sockRoot }, 500)).rejects.toThrow(
+        "process table unavailable: ps could not run"
+      );
+    });
+  });
+
+  test("on win32 returns the file half at once, without reading ps", async () => {
+    const sockRoot = emptySockRoot();
+    writeFileSync(join(sockRoot, "leftover.sock"), "");
+    restore = setPsSpawnForTest(SANDBOX_REFUSED_PS);
+    const started = Date.now();
+    const report = await withPlatform("win32", () => waitNoOrphans({ sockRoot }, 5000));
+    expect(report).toEqual({ processes: [], files: ["leftover.sock"] });
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  test("says once per process on stderr that the process half is unverified on win32", async () => {
+    const sockRoot = emptySockRoot();
+    resetWin32NoticeForTest();
+    const seen: string[] = [];
+    const write = process.stderr.write;
+    (process.stderr as unknown as { write: (chunk: string | Uint8Array) => boolean }).write = (
+      chunk
+    ) => {
+      seen.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return true;
+    };
+    try {
+      await withPlatform("win32", async () => {
+        await waitNoOrphans({ sockRoot }, 500);
+        await waitNoOrphans({ sockRoot }, 500);
+      });
+    } finally {
+      (process.stderr as unknown as { write: typeof write }).write = write;
+    }
+    const notice = WIN32_PROCESS_HALF_NOTICE.trim();
+    expect(
+      seen
+        .join("")
+        .split("\n")
+        .filter((l) => l === notice)
+    ).toEqual([notice]);
   });
 });
 

@@ -867,43 +867,61 @@ export const STRICT_EXEMPTIONS: readonly StrictExemption[] = [
       "its three tests in one process crash the bun runtime (panic(main thread): Segmentation fault — bun 1.3.13 and 1.4.2); each test alone passes",
   },
   // The four #1849 files (21/12, win32, bun 1.4.2, the v15 tree): the afterEach orphan
-  // check calls readProcessTable(), which spawns a POSIX `ps`; on win32 it is null, so
-  // waitNoOrphans burns its whole budget and requireProcessTable() throws at
-  // hermetic-env.ts:177 (hermetic-env.ts is a test helper; no ps accepts its argv on
-  // win32). In what was strict partition 57 at N=12 these four alone yield 138 failing
-  // tests of 13-40 s each: the partition was killed at the wall (1 800 s, 97 fails in).
-  // Listed one by one, NOT the partition: team-contract and mcp-contract.e2e skip on
-  // win32 by their own guard, and mcp-dialog-answer.test.ts — same signature, 6 of 18
-  // — is deliberately absent: 11 of its tests pass there and its 7 fails are plain
-  // named fails inside the wall, one of them an unrelated win32 defect; withholding
-  // it would drop that coverage and file the other defect under #1849.
+  // check calls readProcessTable(), which spawns a POSIX `ps`; on win32 it is null.
+  // The #1849 guard makes waitNoOrphans return the file half at once on win32, but
+  // killLeftovers keeps its throw, and these files' teardown calls paneOrphans —
+  // waitNoOrphans then killLeftovers — so every test still fails at hermetic-env.ts:177,
+  // now in ~0.8 s instead of after the 15 s orphan budget (measured 22/12 with the
+  // guard: 12 of 12 in 23.6 s, 59 of 59 in 93.6 s, 38 of 38 in 76.2 s — the file has 38
+  // tests, the earlier "26 of 26" was the partition killed at the wall — and 41 fail /
+  // 25 skip in 81.0 s, down from 775 s). Listed one by one, NOT the partition:
+  // team-contract and mcp-contract.e2e skip on win32 by their own guard, and
+  // mcp-dialog-answer.test.ts — same signature, 6 of 18 — is deliberately absent: 11 of
+  // its tests pass there and its 7 fails are plain named fails inside the wall, one of
+  // them an unrelated win32 defect; withholding it would drop that coverage and file
+  // the other defect under #1849. output-isolation.blind.test.ts (2 pass / 3 fail with
+  // the guard) and cli.blind.test.ts (34 pass, 0 before) stay delivered for the same
+  // reason.
   {
     file: "packages/cli/src/mcp-blackbox/run-prompt.blackbox.test.ts",
     issue: 1849,
     platforms: ["win32"],
     reason:
-      "its teardown's orphan check needs a POSIX ps — readProcessTable() is null on win32, so every test fails at hermetic-env.ts:177 (12 of 12)",
+      "its teardown (paneOrphans) runs killLeftovers, which needs a POSIX ps — readProcessTable() is null on win32 and killLeftovers keeps its throw, so every test fails at hermetic-env.ts:177 (12 of 12 in 23.6 s)",
   },
   {
     file: "packages/cli/src/mcp-blackbox/scroll.blackbox.test.ts",
     issue: 1849,
     platforms: ["win32"],
     reason:
-      "its teardown's orphan check needs a POSIX ps — readProcessTable() is null on win32, so every test fails at hermetic-env.ts:177 (59 of 59)",
+      "its teardown (paneOrphans) runs killLeftovers, which needs a POSIX ps — readProcessTable() is null on win32 and killLeftovers keeps its throw, so every test fails at hermetic-env.ts:177 (59 of 59 in 93.6 s)",
   },
   {
     file: "packages/cli/src/mcp-blackbox/tool-surface.blackbox.test.ts",
     issue: 1849,
     platforms: ["win32"],
     reason:
-      "its teardown's orphan check needs a POSIX ps — readProcessTable() is null on win32, so every test fails at hermetic-env.ts:177 (26 of 26)",
+      "its teardown (paneOrphans) runs killLeftovers, which needs a POSIX ps — readProcessTable() is null on win32 and killLeftovers keeps its throw, so every test fails at hermetic-env.ts:177 (38 of 38 in 76.2 s)",
   },
   {
     file: "packages/cli/src/mcp-blackbox/transcript.blackbox.test.ts",
     issue: 1849,
     platforms: ["win32"],
     reason:
-      "its teardown's orphan check needs a POSIX ps — readProcessTable() is null on win32: every afterEach waits its 15 s orphan budget then throws (41 fail / 25 skip / 0 pass in 775 s)",
+      "its teardown (paneOrphans) runs killLeftovers, which needs a POSIX ps — readProcessTable() is null on win32 and killLeftovers keeps its throw: every afterEach fails at hermetic-env.ts:177 instead of waiting its 15 s orphan budget (41 fail / 25 skip / 0 pass in 81.0 s, down from 775 s)",
+  },
+  // #1882 (22/12, win32, measured after the #1849 guard): with the guard in place all 24
+  // chain tests fail in under 2.5 s with `Executable not found in $PATH: "...\fake-claude"`
+  // (errno -4058): the fake-claude wrapper is a `#!/bin/sh` script with no executable
+  // extension, which win32 cannot spawn. 0 pass / 24 fail / 4 todo in 20.6 s. A different
+  // defect from #1849, filed the way #1852 was; output-isolation.blind.test.ts keeps 2 of
+  // its 5 tests with the guard and stays delivered.
+  {
+    file: "packages/cli/src/hooks/blind/chain.blind.test.ts",
+    issue: 1882,
+    platforms: ["win32"],
+    reason:
+      "its proxy launcher cannot spawn the POSIX fake-claude wrapper on win32 — a `#!/bin/sh` script with no executable extension fails ENOENT (errno -4058) — so every test fails at support.ts:345 in under 2.5 s (0 pass / 24 fail / 4 todo in 20.6 s)",
   },
 ];
 

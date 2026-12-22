@@ -2274,13 +2274,16 @@ describe("named exemptions (#1845 — one exact file, its issue, withheld and ne
 
   const neverRunner = (): { raw: string } => ({ raw: "" }); // partitioned mode must never call it
 
-  // #1849 (win32: the orphan teardown spawns a POSIX `ps` — readProcessTable() is null,
-  // so requireProcessTable() throws at hermetic-env.ts:177). The four files where NO
-  // test can pass on win32; all four sit in what was strict partition 57 at N=12,
-  // which was killed at the wall (1 800 s, 97 fails in). mcp-dialog-answer.test.ts
-  // carries the same signature and is NOT listed: 11 of its 18 tests pass there and
-  // its 7 fails are plain named fails inside the wall (one of them an unrelated win32
-  // defect) — withholding it would drop that coverage and file the defect under #1849.
+  // #1849 (win32: the orphan teardown needs a POSIX `ps` — readProcessTable() is null,
+  // so requireProcessTable() throws at hermetic-env.ts:177; with the #1849 guard in
+  // waitNoOrphans the throw comes from killLeftovers in paneOrphans, still every test).
+  // The four files where NO test can pass on win32; all four sit in what was strict
+  // partition 57 at N=12, which was killed at the wall (1 800 s, 97 fails in).
+  // mcp-dialog-answer.test.ts carries the same signature and is NOT listed: 11 of its
+  // 18 tests pass there and its 7 fails are plain named fails inside the wall (one of
+  // them an unrelated win32 defect) — withholding it would drop that coverage and file
+  // the defect under #1849. #1882 (chain.blind, 0 of 24 pass) is listed for the same
+  // reason as the four: no test passes there on win32.
   const PS = [
     "packages/cli/src/mcp-blackbox/run-prompt.blackbox.test.ts",
     "packages/cli/src/mcp-blackbox/scroll.blackbox.test.ts",
@@ -2288,23 +2291,30 @@ describe("named exemptions (#1845 — one exact file, its issue, withheld and ne
     "packages/cli/src/mcp-blackbox/transcript.blackbox.test.ts",
   ];
   const DIALOG = "packages/cli/src/mcp-dialog-answer.test.ts";
+  // #1882: chain.blind still fails on win32 with the #1849 guard in place (the launcher
+  // cannot spawn the POSIX fake-claude wrapper); a different defect, a named exemption.
+  const CHAIN = "packages/cli/src/hooks/blind/chain.blind.test.ts";
 
-  test("the shipped list is valid, names its issues (#1845, #1849) and withholds on win32 only", () => {
+  test("the shipped list is valid, names its issues (#1845, #1849, #1882) and withholds on win32 only", () => {
     expect(validateExemptions(STRICT_EXEMPTIONS)).toEqual([]);
-    expect(STRICT_EXEMPTIONS.map((e) => e.file)).toEqual([VC, ...PS]);
-    expect(STRICT_EXEMPTIONS.map((e) => e.issue)).toEqual([1845, 1849, 1849, 1849, 1849]);
-    expect(STRICT_EXEMPTIONS.flatMap((e) => e.platforms)).toEqual(Array(5).fill("win32"));
-    expect(activeExemptions(STRICT_EXEMPTIONS, "win32").map((e) => e.file)).toEqual([VC, ...PS]);
+    expect(STRICT_EXEMPTIONS.map((e) => e.file)).toEqual([VC, ...PS, CHAIN]);
+    expect(STRICT_EXEMPTIONS.map((e) => e.issue)).toEqual([1845, 1849, 1849, 1849, 1849, 1882]);
+    expect(STRICT_EXEMPTIONS.flatMap((e) => e.platforms)).toEqual(Array(6).fill("win32"));
+    expect(activeExemptions(STRICT_EXEMPTIONS, "win32").map((e) => e.file)).toEqual([
+      VC,
+      ...PS,
+      CHAIN,
+    ]);
     expect(activeExemptions(STRICT_EXEMPTIONS, "linux")).toEqual([]);
     expect(activeExemptions(STRICT_EXEMPTIONS, "darwin")).toEqual([]);
     // the file that shares the #1849 signature but still passes 11 of 18 tests stays delivered
     expect(STRICT_EXEMPTIONS.some((e) => e.file === DIALOG)).toBe(false);
   });
 
-  test("the shipped #1849 entries leave the population before the cut, each printed with its issue and reason — on win32 only", () => {
+  test("the shipped #1849 and #1882 entries leave the population before the cut, each printed with its issue and reason — on win32 only", () => {
     const here = STRICT_EXEMPTIONS.map((e) => ({ ...e, platforms: [HERE] }));
     chdirTmp();
-    const deps = depsFor([DIALOG, ...PS, "a.test.ts"], {
+    const deps = depsFor([DIALOG, ...PS, CHAIN, "a.test.ts"], {
       [DIALOG]: ["d1"],
       "a.test.ts": ["a1"],
     });
@@ -2318,11 +2328,16 @@ describe("named exemptions (#1845 — one exact file, its issue, withheld and ne
         `NOT counted (no key exists for it in this run): ${f} — #1849 (${HERE}): `
       );
     }
-    expect(out.match(/exemption in force — NOT delivered, NOT counted/g)?.length).toBe(PS.length);
+    expect(out).toContain(
+      `NOT counted (no key exists for it in this run): ${CHAIN} — #1882 (${HERE}): `
+    );
+    expect(out.match(/exemption in force — NOT delivered, NOT counted/g)?.length).toBe(
+      PS.length + 1
+    );
     const saved = JSON.parse(
       readFileSync(join(process.cwd(), BASELINE_PATH), "utf-8")
     ) as StrictBaseline;
-    expect(saved.exempted).toEqual([...PS]);
+    expect(saved.exempted).toEqual([CHAIN, ...PS]);
     expect(saved.fails).toEqual(["a.test.ts > a1", `${DIALOG} > d1`]);
   });
 

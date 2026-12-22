@@ -276,14 +276,41 @@ export const REAP_DEADLINE_MS = 60_000;
 export const WAIT_NO_ORPHANS_MS = 8000;
 
 /**
+ * Printed once per process the first time `waitNoOrphans` takes its win32 path (#1849): the
+ * process half of the orphan check is unverified there.
+ */
+export const WIN32_PROCESS_HALF_NOTICE =
+  "hermetic-env: win32 has no POSIX ps — waitNoOrphans checks leftover files only; the process half is unverified here (#1849)\n";
+
+/** Whether the win32 notice was printed in this process. */
+let win32NoticePrinted = false;
+
+/** @internal tests: let the win32 notice print again (it prints once per process). */
+export function resetWin32NoticeForTest(): void {
+  win32NoticePrinted = false;
+}
+
+/**
  * Wait up to `ms` for nothing of the test to remain; returns the last report. A process table
  * `ps` could not read inside the wait is read again on the next poll, since `ps` can fail to
  * start for a moment on a loaded machine; one still unavailable when the wait ends throws.
+ * On win32 there is no `ps` that accepts the POSIX argv (#1849): the wait returns the file
+ * half of the report at once, without polling, and says once per process on stderr that the
+ * process half is unverified there. POSIX is unchanged, and `requireProcessTable`,
+ * `requireProcessTableAsync` and `killLeftovers` keep their throw on every platform.
  */
 export async function waitNoOrphans(
   o: { sockRoot: string; ids?: string[]; pgids?: number[] },
   ms = WAIT_NO_ORPHANS_MS
 ): Promise<OrphanReport> {
+  if (process.platform === "win32") {
+    if (!win32NoticePrinted) {
+      win32NoticePrinted = true;
+      process.stderr.write(WIN32_PROCESS_HALF_NOTICE);
+    }
+    // No POSIX ps: the process half is unverified here, the file half still runs.
+    return orphanReport(o, []);
+  }
   const end = Date.now() + ms;
   const poll = (): OrphanReport | null => {
     const table = readProcessTable();
