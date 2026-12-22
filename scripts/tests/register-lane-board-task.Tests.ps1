@@ -16,7 +16,8 @@ Describe 'register-lane-board-task (#1887)' {
             $Recorder.Seen = [pscustomobject]@{ Name = $TaskName; Action = $Action; Trigger = $Trigger; Principal = $Principal }
         }
         # Proved from a child script BEFORE anything runs the recipe for real: a
-        # recorder that did not win would register a live task.
+        # recorder that did not win would register a live task. Keep this probe ahead
+        # of every call to the recipe, here and in the tests below.
         $probe = Join-Path $TestDrive 'which.ps1'
         Set-Content -LiteralPath $probe -Value '(Get-Command Register-ScheduledTask).CommandType' -Encoding ASCII
         if ("$(& $probe)" -ne 'Function') { throw 'the Register-ScheduledTask recorder does not reach a child script' }

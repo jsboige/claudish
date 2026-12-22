@@ -140,7 +140,9 @@ The task `ClaudishLaneSaturation` runs it every ten minutes and leaves the last 
 **Reading it.** One line per session: condensations in the window, rate per *active* hour (gaps above ten minutes are not counted), context floor at birth and now, who paid. Two flags:
 
 - `plancher monté`: the floor after a condensation is at least 85 k tokens and 1.2 times the floor of the session's first ones, with at least three condensations in the window and six in its life. **This is what a handover repairs**: a new session starts from the birth floor.
-- `rythme`: five condensations or more per active hour. On its own it says the lane reads a lot, not that a handover would help: a fresh session on the same lane keeps nearly the same rate (22/12: 1.5 to 2.7 per hour from birth). The lever is slimming or delegating the reads.
+- `rythme`: five condensations or more per active hour, over at least one active hour in the window. On its own it says the lane reads a lot, not that a handover would help: a fresh session on the same lane keeps nearly the same rate (22/12: 1.5 to 2.7 per hour from birth). The lever is slimming or delegating the reads.
+
+A third mark, `remplacée par <session>`, is added after these two when the lane goes on in a newer session: nothing is left to ask of the old one, and its flags still say why the lane moved.
 
 A machine that sent nothing in the window is named with its last passage; an absent seat is never printed as a calm one. A session is attributed to the declared lane of its folder (`cwd_tail`) when the board's `session-map.json` does not know it yet.
 
@@ -148,7 +150,7 @@ A machine that sent nothing in the window is named with its last passage; an abs
 
 **Checked against the engine itself.** A local transcript carries one `compact_boundary` line per compaction, written by Claude Code. On this machine's 18 sessions from 16 to 22/12 (667 markers), the rule finds 645 of them and adds 7 drops that match no marker. Widening the thread to *every* role of the session, instead of the roles that ever carried 100 k tokens, finds the same 645 and adds 14. The missing 22 are not explained; the two known blind spots are a context below 100 k and a stretch served by an AUTONOMOUS sidecar.
 
-**Limits.** It sees what the hub sees: an AUTONOMOUS sidecar's traffic is absent. A `/compact` asked by hand, or a rewind that drops a fifth of the context, counts like an automatic condensation.
+**Limits.** It sees what the hub sees: an AUTONOMOUS sidecar's traffic is absent. A day file that is rewritten is read again only if it is shorter than what was already read; one cut and refilled to exactly the same length is not seen (the hub only appends). A `/compact` asked by hand, or a rewind that drops a fifth of the context, counts like an automatic condensation.
 
 **Cost, and the reader rule.** First run over two days of ledger: 7.5 s. Following runs: under one second for about 1 MB of new lines (measured 22/12). It therefore runs through the xx:55 to xx:07 window that [traffic analysis](traffic-analysis.md) closes to readers of the captures share: that rule protects the disk from long reads during the compaction, and this one is a local append-only read. It never opens a capture.
 
