@@ -28,6 +28,7 @@ Instrument notes:
 - The census is slow (roughly ten minutes per hour of captures) and the captures take one reader at a time. Run it once per window, in the background, with its output in a file.
 - The census names a session id. The seat behind it is read from the capture body (`Primary working directory:`), or, on the session's own machine, from `~/.claude/projects/*/<first 8 chars of the id>*`.
 - A floor of 0 is an instrument defect, never a free session.
+- On the coordinator's own machine the fast cron journal is the `SESSION-ROSTER` section of `scripts/split-brain-scan.ps1` (local transcripts only); the session watch runs it every tick and journals the last three lines of its output: the two closing lines and, above them, the verdict line — `OK - none of the checked signatures found…`, the last flag, or an `INCOMPLETE SOURCE` line. At most one flag reaches the journal, the last one: run the script to read them all. Two ids flagged on one folder can be a re-arm after a restart: check that the older one still fires before calling it a double.
 - The SAT share reads the session's **last** stretch, which the window end cuts short while the session is still live: the peak is under-read and the share inflated. The robust figures are the **absolute floor** (the first request after a condensation) and the **rate**. Before asking for a stop, read the floor after each condensation in the session's own transcript (`compact_boundary` entries, then the next assistant usage).
 
 ### Cron table
