@@ -96,7 +96,7 @@ deferSignalExitToHost();
 // #219: periodic native-pin check against the hosted catalog. Default mode
 // (CLAUDISH_NATIVE_PIN_AUTO unset) only logs when a newer Anthropic family
 // member appears — the pin itself stays the configured value until an
-// operator opts in with =on.
+// operator opts in with =on, which also reads OpenRouter's public list (#1854).
 const stopNativePinWatch = startNativePinAutoWatch(modelMap);
 
 let shuttingDown = false;

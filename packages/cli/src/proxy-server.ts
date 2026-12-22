@@ -83,7 +83,7 @@ import {
   routingRuleProblems,
 } from "./providers/routing-rules.js";
 import { createHandlerForProvider } from "./providers/provider-profiles.js";
-import { applyNativePinOverride } from "./providers/native-pin-auto.js";
+import { applyNativePinOverride, pinAfterModelRefusal } from "./providers/native-pin-auto.js";
 import { loadCustomEndpoints } from "./providers/custom-endpoints-loader.js";
 import { deriveContextLimits, purgeCapsReplacedByDerivation } from "./providers/context-limit-derivation.js";
 import { getRuntimeProviders, getDeclaredContextLimit } from "./providers/runtime-providers.js";
@@ -2940,6 +2940,16 @@ export async function createProxyServer(
         });
         try {
           response = await handler.handle(c, body);
+          // #1854: an auto-adopted version Anthropic does not know costs this
+          // request one round trip, never its turn — the pin goes back and the
+          // same body is resent once with the version it replaced.
+          const restoredPin = pinnedModel
+            ? await pinAfterModelRefusal(modelBeforePin, pinnedModel, response)
+            : null;
+          if (restoredPin) {
+            body.model = restoredPin;
+            response = await handler.handle(c, body);
+          }
         } finally {
           markNominalQueueAttempt(c, 0);
         }
