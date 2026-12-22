@@ -39,18 +39,29 @@ export const BALANCE_LINE_INTERVAL_MS = 60 * 60 * 1000;
 /** Every line starts with this; `grep -F '[CodexUsage]'` counts them all. */
 export const CODEX_USAGE_PREFIX = "[CodexUsage]";
 
+/** One week, in the unit of `x-codex-*-window-minutes`. */
+export const WEEK_MINUTES = 7 * 24 * 60;
+
+/**
+ * The two rate windows a response describes. Which one is the WEEKLY bucket is
+ * the backend's choice, not a fixed place: `secondary` until December 2026,
+ * `primary` on the hub on 21/12 (`primary` at 10080 minutes, `secondary` empty
+ * at 0). `window-minutes` is what names it.
+ */
+type CodexWindowSlot = "primary" | "secondary";
+
+const windowHeader = (slot: CodexWindowSlot, field: string): string => `x-codex-${slot}-${field}`;
+
 const HEADER = {
-  weeklyUsedPercent: "x-codex-secondary-used-percent",
-  weeklyResetAt: "x-codex-secondary-reset-at",
   creditsBalance: "x-codex-credits-balance",
   creditsHasCredits: "x-codex-credits-has-credits",
 } as const;
 
 /** What one response said. A `null` field is "this response did not say". */
 export interface CodexUsageReading {
-  /** `x-codex-secondary-used-percent` — the WEEKLY bucket (`primary` is the 5 h one). */
+  /** `x-codex-<slot>-used-percent` of the WEEKLY slot — see `weeklySlot`. */
   weeklyUsedPercent: number | null;
-  /** `x-codex-secondary-reset-at` — epoch SECONDS, as the header gives it. */
+  /** `x-codex-<slot>-reset-at` of the same slot — epoch SECONDS, as the header gives it. */
   weeklyResetAt: number | null;
   /** `x-codex-credits-balance` — the purchased credits left. */
   creditsBalance: number | null;
@@ -79,6 +90,56 @@ function flag(raw: string | null): boolean | null {
 }
 
 /**
+ * Which slot carries the weekly bucket on this response.
+ *
+ * The slot that says it is a week long wins. A `secondary` that does not say
+ * its length is the weekly one, as it was before the backend sent lengths. A
+ * `secondary` that says another length (0 = no such window) is not, and then
+ * the response describes no weekly bucket: null, so nothing is concluded from
+ * a 5 h window.
+ */
+function weeklySlot(read: (name: string) => string | null): CodexWindowSlot | null {
+  const minutes = (slot: CodexWindowSlot): number | null =>
+    nonNegativeNumber(read(windowHeader(slot, "window-minutes")));
+  if (minutes("primary") === WEEK_MINUTES) return "primary";
+  const secondary = minutes("secondary");
+  return secondary === null || secondary === WEEK_MINUTES ? "secondary" : null;
+}
+
+/** One rate window as `claudish quota codex` prints it. */
+export interface CodexUsageWindow {
+  label: string;
+  usedPercent: number;
+  /** Epoch SECONDS; 0 when the response gives none. */
+  resetAt: number;
+}
+
+/**
+ * The rate windows of one response, named by their own length. A window of 0
+ * minutes does not exist and is left out. Without a length, the names are the
+ * historical ones: `primary` 5 h, `secondary` weekly.
+ */
+export function codexUsageWindows(headers: HeaderReader): CodexUsageWindow[] {
+  const windows: CodexUsageWindow[] = [];
+  for (const slot of ["primary", "secondary"] as const) {
+    const usedPercent = nonNegativeNumber(headers.get(windowHeader(slot, "used-percent")));
+    const minutes = nonNegativeNumber(headers.get(windowHeader(slot, "window-minutes")));
+    if (usedPercent === null || minutes === 0) continue;
+    windows.push({
+      label: windowLabel(minutes ?? (slot === "primary" ? 300 : WEEK_MINUTES)),
+      usedPercent,
+      resetAt: nonNegativeNumber(headers.get(windowHeader(slot, "reset-at"))) ?? 0,
+    });
+  }
+  return windows;
+}
+
+function windowLabel(minutes: number): string {
+  if (minutes === WEEK_MINUTES) return "Weekly";
+  return minutes % 60 === 0 ? `${minutes / 60}h window` : `${minutes}min window`;
+}
+
+/**
  * Read the usage headers of one response.
  *
  * Returns null when nothing on the response was readable — the caller then
@@ -93,9 +154,12 @@ export function parseCodexUsageHeaders(headers: HeaderReader): CodexUsageReading
       return null;
     }
   };
-  const resetAt = nonNegativeNumber(read(HEADER.weeklyResetAt));
+  const slot = weeklySlot(read);
+  const weekly = (field: string): number | null =>
+    slot === null ? null : nonNegativeNumber(read(windowHeader(slot, field)));
+  const resetAt = weekly("reset-at");
   const reading: CodexUsageReading = {
-    weeklyUsedPercent: nonNegativeNumber(read(HEADER.weeklyUsedPercent)),
+    weeklyUsedPercent: weekly("used-percent"),
     // 0 is the header's "no reset time" (quota-command reads it the same way),
     // not the epoch.
     weeklyResetAt: resetAt !== null && resetAt > 0 ? resetAt : null,
