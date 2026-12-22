@@ -19,13 +19,13 @@ The user reasons by seat (`machine:workspace`). An aggregate by machine or by pr
 | Watch | Instrument | What triggers an action |
 |---|---|---|
 | Cron journal | each lane's own post (cron id, expression, model) on its workspace dashboard; `CronList` and the local transcripts on the coordinator's machine | a lane with no cron that should have one; two crons on one lane (split-brain); a cron still firing on a lane that announced a stop |
-| Condensations and saturation | `scripts/compaction-census.py --per-session <captures> <since> <until>` over the window since the previous cycle (dates as `2026-12-05T16-00-00`, hyphens in the time) | a session flagged **THRASH** (at least two condensations, at least one per hour, at least 30 priced requests) or **SAT**, since #1467 (its floor is at least 75 % of its peak) |
+| Condensations and saturation | `python scripts/lane-saturation.py` — always up to date, answers in a second ([Saturation organ](#saturation-organ)). `scripts/compaction-census.py --per-session <captures> <since> <until>` stays the capture-side reference, for a verdict that is contested (dates as `2026-12-05T16-00-00`, hyphens in the time) | `plancher monté` or `rythme` in the organ; in the census, a session flagged **THRASH** (at least two condensations, at least one per hour, at least 30 priced requests) or **SAT**, since #1467 (its floor is at least 75 % of its peak) |
 | Who pays | `scripts/payg-by-role.py --hours 2`, and the `[Failover] WALK` lines of the hub log | the PAYG share of a role moving up; walks landing on the PAYG rung |
 | Hub health | `/health` and the coordinator skill's checks | as in the skill |
 
 Instrument notes:
 
-- The census is slow (roughly ten minutes per hour of captures) and the captures take one reader at a time. Run it once per window, in the background, with its output in a file.
+- **Start with the organ, not the census** (user 22/12: the reading is a continuous process, consulted on demand). The census is slow (roughly ten minutes per hour of captures) and the captures take one reader at a time. Run it once per window, in the background, with its output in a file.
 - The census names a session id. The seat behind it is read from the capture body (`Primary working directory:`), or, on the session's own machine, from `~/.claude/projects/*/<first 8 chars of the id>*`.
 - A floor of 0 is an instrument defect, never a free session.
 - On the coordinator's own machine the fast cron journal is the `SESSION-ROSTER` section of `scripts/split-brain-scan.ps1` (local transcripts only); the session watch runs it every tick and journals the last three lines of its output: the two closing lines and, above them, the verdict line — `OK - none of the checked signatures found…`, the last flag, or an `INCOMPLETE SOURCE` line. At most one flag reaches the journal, the last one: run the script to read them all. Two ids flagged on one folder can be a re-arm after a restart: check that the older one still fires before calling it a double.
@@ -121,9 +121,38 @@ User questions live **only** on `global`, mutualised across lanes (the user's ma
 
 ## Lane board
 
-`scripts/lane-board.py` generates a French HTML, Markdown, JSON and XLSX snapshot under `~/.claudish/lane-board/`, and publishes HTML, Markdown and XLSX to the configured cloud directory when the drive exists. Its summary uses the last three hours for liveness, session saturation, provider and PAYG; consumption uses 24 hours. The session-to-workspace map accumulates 1.5-hour attribution readings in `session-map.json`. Productivity counts default-branch commit trailers and squash-style PR suffixes from the GitHub REST API, cached for one hour per repository; a suffix is only an approximation of merged PRs. The planned hourly task runs at :23; registration is a separate operator action. Regenerate with `python scripts/lane-board.py`. Attribution and GitHub calls are bounded and their failures are displayed.
+`scripts/lane-board.py` generates a French HTML, Markdown, JSON and XLSX snapshot under `~/.claudish/lane-board/`, and publishes HTML, Markdown and XLSX to the configured cloud directory when the drive exists. Its summary uses the last three hours for liveness, session saturation, provider and PAYG; consumption uses 24 hours. The session-to-lane map, `session-map.json`, comes from the same ledger: every request of a Claude Code session carries its folder (`cwd_tail`), the declared seat the session worked in most names the lane, and a worktree folder never replaces a seat. The lane is counted again on each run over the 24 hours it reads, so a session that worked in two declared seats changes lane when the first seat's lines leave that window. No capture is read (until 22/12 a pass over 1.5 hours of captures built the map, and the task's ten-minute limit killed 17 of 170 runs on it, #1891). Productivity counts default-branch commit trailers and squash-style PR suffixes from the GitHub REST API, cached for one hour per repository; a suffix is only an approximation of merged PRs. The planned hourly task runs at :23; registration is a separate operator action. Regenerate with `python scripts/lane-board.py`. The GitHub and probe calls are bounded, their failures are displayed, and their sum stays under the task's own limit.
 
-The hub ledger misses AUTONOMOUS sidecar traffic and sessions not reaching the hub; its history begins 15/12 at 06:58 UTC. Missing files, attribution timeouts, an absent probe and cached GitHub data must not be read as zero activity. The cron probe's own verdict is labelled as such, not independently verified. Ledger compaction drops are an approximation of the capture-based census, not the same instrument.
+The hub ledger misses AUTONOMOUS sidecar traffic and sessions not reaching the hub; its history begins 15/12 at 06:58 UTC. Missing files, sessions without a folder (counted in the header), an absent probe and cached GitHub data must not be read as zero activity. The cron probe's own verdict is labelled as such, not independently verified. Ledger compaction drops are an approximation of the capture-based census, not the same instrument; the rule and its measured error are under [Saturation organ](#saturation-organ), which shares it.
+
+## Saturation organ
+
+`scripts/lane-saturation.py` (#1887) answers "which seats are saturating right now" without a capture pass. It reads the hub's usage ledger only, and only the lines appended since its last run, so a cycle — or the user — consults it at any time:
+
+```
+python scripts/lane-saturation.py                              # last 3 hours, every live seat
+python scripts/lane-saturation.py --hours 6 --min 1            # wider window, from one condensation
+python scripts/lane-saturation.py --lane myia-po-2023:CoursIA  # one seat, with each condensation
+```
+
+The task `ClaudishLaneSaturation` runs it every ten minutes and leaves the last reading in `~/.claudish/lane-saturation/current.md` and `current.json`, always over three hours. The scheduled run and a run by hand use the same store: whichever comes first reads the new lines. Register it with `scripts/register-lane-board-task.ps1 -Script D:\dev\claudish\scripts\lane-saturation.py -TaskName ClaudishLaneSaturation -EveryMinutes 10 -AtMinute 8`, `-WhatIf` first.
+
+**Reading it.** One line per session: condensations in the window, rate per *active* hour (gaps above ten minutes are not counted), context floor at birth and now, who paid. Two flags:
+
+- `plancher monté`: the floor after a condensation is at least 85 k tokens and 1.2 times the floor of the session's first ones, with at least three condensations in the window and six in its life. **This is what a handover repairs**: a new session starts from the birth floor.
+- `rythme`: five condensations or more per active hour, over at least one active hour in the window. On its own it says the lane reads a lot, not that a handover would help: a fresh session on the same lane keeps nearly the same rate (22/12: 1.5 to 2.7 per hour from birth). The lever is slimming or delegating the reads.
+
+A third mark, `remplacée par <session>`, is added after these two when the lane goes on in a newer session: nothing is left to ask of the old one, and its flags still say why the lane moved.
+
+A machine that sent nothing in the window is named with its last passage; an absent seat is never printed as a calm one. A session is attributed to the declared lane of its folder (`cwd_tail`) when the board's `session-map.json` does not know it yet.
+
+**The condensation rule, and what it is worth.** A condensation is a main-thread context that falls to 80 % or less of a previous context of at least 100 k tokens. The threshold was 60 % until 22/12, which missed the sessions this reading exists for: with a floor at 100 k and a trigger near 150 k, a condensation keeps two thirds. Measured against the census over the same three hours (22/12, 10:08 to 13:07 UTC, 236 condensations): 60 % found 217 with a summed error of 23 per session, 70 % found 227 (13), 80 % found 233 (9). The thread is every role that carried a context of 100 k or more, because a session keeps its thread when the user changes its model. `lane-board.py` uses the same function, so the two never disagree on a count.
+
+**Checked against the engine itself.** A local transcript carries one `compact_boundary` line per compaction, written by Claude Code. On this machine's 18 sessions from 16 to 22/12 (667 markers), the rule finds 645 of them and adds 7 drops that match no marker. Widening the thread to *every* role of the session, instead of the roles that ever carried 100 k tokens, finds the same 645 and adds 14. The missing 22 are not explained; the two known blind spots are a context below 100 k and a stretch served by an AUTONOMOUS sidecar.
+
+**Limits.** It sees what the hub sees: an AUTONOMOUS sidecar's traffic is absent. A day file that is rewritten is read again only if it is shorter than what was already read; one cut and refilled to exactly the same length is not seen (the hub only appends). A `/compact` asked by hand, or a rewind that drops a fifth of the context, counts like an automatic condensation.
+
+**Cost, and the reader rule.** First run over two days of ledger: 7.5 s. Following runs: under one second for about 1 MB of new lines (measured 22/12). It therefore runs through the xx:55 to xx:07 window that [traffic analysis](traffic-analysis.md) closes to readers of the captures share: that rule protects the disk from long reads during the compaction, and this one is a local append-only read. It never opens a capture.
 
 ## Known limits
 

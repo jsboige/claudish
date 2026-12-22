@@ -31,6 +31,25 @@ class BoardTests(unittest.TestCase):
         self.assertNotIn('— min',md)
         self.assertNotIn('— min',ht)
 
+    def test_a_condensation_with_a_high_floor_counts(self):
+        # #1887: against the capture census of 22/12 10:08-13:07Z (236 condensations), a drop to 60 % found 217 and
+        # missed them on the sessions whose floor is highest; 80 % finds 233.
+        drops = lambda *contexts: len(b.condensations([self.row(i,c) for i,c in enumerate(contexts)])[2])
+        self.assertEqual(drops(200000,160000), 1)
+        self.assertEqual(drops(200000,160001), 0)
+        self.assertEqual(drops(99999,20000), 0)
+        self.assertEqual(drops(200000,4999), 0)
+
+    def test_a_model_change_does_not_cut_the_thread(self):
+        # #1887: the user switched b8e6d1bd from sonnet to opus; the most frequent role alone read 0 condensation
+        rows=[self.row(i,90000) for i in range(5)]
+        rows+=[self.row(10+i,c,role='opus') for i,c in enumerate((200000,90000,200000,90000))]
+        self.assertEqual(len(b.condensations(rows)[2]), 2)
+
+    def test_a_small_call_on_another_role_is_not_a_condensation(self):
+        rows=[self.row(0,200000),self.row(1,20000,role='haiku'),self.row(2,201000)]
+        self.assertEqual(b.condensations(rows)[2], [])
+
     def test_cron_periods(self):
         self.assertEqual(b.cron_period('37 3-23/4 * * *'),'240 min')
         self.assertEqual(b.cron_period('23 7,14,21 * * *'),'irrégulière (7 h / 7 h / 10 h)')
@@ -77,6 +96,11 @@ class BoardTests(unittest.TestCase):
         cache = b.merge_sessions(cache, {'m:wt-2:12345678': {'n': 2}}, declared={'m:CoursIA-2'})
         self.assertEqual(cache['m:12345678']['workspace'], 'wt-2')
 
+    def test_a_session_outside_declarations_takes_its_most_used_folder(self):
+        # Red if merge_sessions() takes the least used folder.
+        cache = b.merge_sessions({}, {'m:wt-1:12345678': {'n': 1}, 'm:wt-2:12345678': {'n': 3}, 'm:wt-3:12345678': {'n': 2}})
+        self.assertEqual(cache['m:12345678']['workspace'], 'wt-2')
+
     def test_fold_marks_wt_underscore_and_the_known_worktree_sessions(self):
         self.assertEqual(b.fold('m', 'wt_r33421', 'x'), 'wt_r33421 (worktree?)')
         self.assertEqual(b.fold('myia-po-2026', '31509-formal-papers-20261218', '92a43608'), 'CoursIA-2')
@@ -97,64 +121,97 @@ class BoardTests(unittest.TestCase):
         self.assertEqual(b.seat_for({'machine': 'myia-po-2024', 'session8': '12345678'}, cache), 'myia-po-2024:claudish')
         self.assertEqual(cache['myia-po-2024:12345678']['last_folder'], '31509-paperlib')
 
-    def test_main_passes_the_declared_seats_to_merge_sessions(self):
-        # The guard is only alive if main() hands it the seats of cron-declared.json. Drive main() with
-        # a sandboxed HOME, a stubbed live-consumption.py (two passes: declared lane, then worktree
-        # folder) and a real cron-declared.json, then read the board's lane names. Dropping the last
-        # argument of the merge_sessions call turns this red (the board shows the worktree folder).
+    def test_main_files_each_session_under_its_lane_from_the_ledger(self):
+        # Two hourly passes over a sandboxed HOME: the declared folder, then only a worktree folder. The rows
+        # come from read_ledger, the declared seats from a real cron-declared.json. Red when main() stops passing
+        # the seats (the board shows the worktree) or goes back to a capture pass (#1891: any subprocess fails).
         import json
         import tempfile
         from unittest.mock import patch
+        recent = lambda minutes: dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=minutes)
         with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp) / '.claudish'
-            root = Path(tmp) / 'scripts'
+            home, out_dir = Path(tmp) / '.claudish', Path(tmp) / 'out'
             (home / 'lane-board').mkdir(parents=True)
-            root.mkdir()
-            live_state = {'calls': 0}
-
-            def fake_run(cmd, **kwargs):
-                if Path(cmd[1]).name == 'live-consumption.py':
-                    live_state['calls'] += 1
-                    folder = 'CoursIA-2' if live_state['calls'] == 1 else '31509-formal-papers-20261218'
-                    Path(cmd[cmd.index('--json') + 1]).write_text(json.dumps(
-                        {'sessions': {'m:' + folder + ':92a43608': {'n': 4}}}), encoding='utf-8')
-                    return type('R', (), {'returncode': 0, 'stdout': '', 'stderr': b''})()
-                raise AssertionError('unexpected subprocess ' + ' '.join(cmd))
-
             (home / 'cron-declared.json').write_text(json.dumps(
                 {'schema': 'cron-declared/1', 'updated_utc': 'test',
                  'seats': {'m:CoursIA-2': {'crons': [{'expr': '4,34 * * * *'}],
                                           'nominal': {'period_min': 30}}}}), encoding='utf-8')
-            out_dir = Path(tmp) / 'out'
-            with patch.object(b, 'HOME', home), patch.object(b, 'ROOT', root), \
-                    patch.object(b.subprocess, 'run', side_effect=fake_run), \
-                    patch.object(b, 'read_ledger', return_value=([], {'lines': 0, 'malformed': 0, 'missing': []})), \
-                    patch.object(b, 'probe', return_value=({}, 'sonde absente')), \
-                    patch.object(b, 'productivity', return_value=({}, 'ok')), \
-                    patch.object(b, 'pulse', return_value=None), \
-                    patch('sys.argv', ['lane-board.py', '--out-dir', str(out_dir), '--publish-dir', str(Path(tmp) / 'publish')]):
-                b.main()
-            board = json.loads((out_dir / 'lane-board.json').read_text(encoding='utf-8'))
-            self.assertIn('m:CoursIA-2', board['lanes'])
-            self.assertNotIn('m:31509-formal-papers-20261218', board['lanes'])
-            cache = json.loads((home / 'lane-board' / 'session-map.json').read_text(encoding='utf-8'))
+
+            def hourly_pass(*rows):
+                with patch.object(b, 'HOME', home), \
+                        patch.object(b.subprocess, 'run', side_effect=AssertionError('the board launches no reader')), \
+                        patch.object(b, 'read_ledger', return_value=(list(rows), {'lines': len(rows), 'malformed': 0, 'missing': []})), \
+                        patch.object(b, 'probe', return_value=({}, 'sonde absente')), \
+                        patch.object(b, 'productivity', return_value=({}, 'ok')), \
+                        patch.object(b, 'pulse', return_value=None), \
+                        patch('sys.argv', ['lane-board.py', '--out-dir', str(out_dir), '--publish-dir', str(Path(tmp) / 'publish')]):
+                    b.main()
+                return (json.loads((out_dir / 'lane-board.json').read_text(encoding='utf-8')),
+                        json.loads((home / 'lane-board' / 'session-map.json').read_text(encoding='utf-8')))
+
+            # An undeclared folder takes the case an earlier pass gave it: the ledger writes it in lower case.
+            (home / 'lane-board' / 'session-map.json').write_text(json.dumps({'m:dddddddd': {'workspace': 'MyProject'}}), encoding='utf-8')
+            request = {'in': 1000, 'role': 'sonnet', 'machine': 'm', 'session8': '92a43608', 'status': 'ok'}
+            board, cache = hourly_pass({**request, '_time': recent(30), 'cwd_tail': 'coursia-2'},
+                                       {**request, '_time': recent(25), 'session8': 'eeeeeeee', 'cwd_tail': 'myproject'},
+                                       {**request, '_time': recent(20), 'session8': 'ffffffff'},
+                                       # A client that names its workspace has a lane: it is not « sans dossier ».
+                                       {**request, '_time': recent(15), 'session8': '99999999', 'workspace': 'nanoclaw'})
+            self.assertEqual(set(board['lanes']), {'m:CoursIA-2', 'm:MyProject', 'm:nanoclaw', 'm:(non attribué)'})
             self.assertEqual(cache['m:92a43608']['workspace'], 'CoursIA-2')
-            # Second hourly pass on the same sandbox: the session now shows up under its worktree
-            # folder, and the declared lane must survive it, the raw folder landing in last_folder.
-            with patch.object(b, 'HOME', home), patch.object(b, 'ROOT', root), \
-                    patch.object(b.subprocess, 'run', side_effect=fake_run), \
-                    patch.object(b, 'read_ledger', return_value=([], {'lines': 0, 'malformed': 0, 'missing': []})), \
-                    patch.object(b, 'probe', return_value=({}, 'sonde absente')), \
-                    patch.object(b, 'productivity', return_value=({}, 'ok')), \
-                    patch.object(b, 'pulse', return_value=None), \
-                    patch('sys.argv', ['lane-board.py', '--out-dir', str(out_dir), '--publish-dir', str(Path(tmp) / 'publish')]):
-                b.main()
-            board = json.loads((out_dir / 'lane-board.json').read_text(encoding='utf-8'))
-            self.assertIn('m:CoursIA-2', board['lanes'])
-            self.assertNotIn('m:31509-formal-papers-20261218', board['lanes'])
-            cache = json.loads((home / 'lane-board' / 'session-map.json').read_text(encoding='utf-8'))
+            self.assertIn('du journal, 2 sessions, 1 sans dossier', board['sources'])
+            asked = recent(5)
+            board, cache = hourly_pass({**request, '_time': asked, 'cwd_tail': '31509-formal-papers-20261218'})
+            self.assertEqual(set(board['lanes']), {'m:CoursIA-2', 'm:MyProject'})
             self.assertEqual(cache['m:92a43608']['workspace'], 'CoursIA-2')
             self.assertEqual(cache['m:92a43608']['last_folder'], '31509-formal-papers-20261218')
+            self.assertEqual(cache['m:92a43608']['last_seen'], asked.isoformat())
+
+    def test_ledger_sessions_read_the_folder_of_each_request(self):
+        base = {'machine': 'm', 'session8': 'aaaaaaaa', 'cwd_tail': 'coursia'}
+        rows = [self.row(4, 10, **base), self.row(9, 10, **base), self.row(0, 10, **base),
+                self.row(5, 10, **{**base, 'cwd_tail': 'wt-1'}),
+                self.row(6, 10, **{**base, 'machine': None}), self.row(6, 10, **{**base, 'session8': None}),
+                self.row(6, 10, **{**base, 'cwd_tail': None})]
+        sessions = b.ledger_sessions(rows, ['CoursIA'])
+        self.assertEqual({key: value['n'] for key, value in sessions.items()}, {'m:CoursIA:aaaaaaaa': 3, 'm:wt-1:aaaaaaaa': 1})
+        seen = sessions['m:CoursIA:aaaaaaaa']
+        self.assertEqual((seen['first'], seen['last']), (rows[2]['_time'], rows[1]['_time']))
+
+    def test_the_declared_seat_worked_in_most_wins(self):
+        declared = {'m:CoursIA', 'm:claudish', 'n:roo-extensions', 'myia-po-2024:claudish'}
+        seat = lambda machine, *folders: b.worked_seat(machine, 'aaaaaaaa', folders, declared)
+        self.assertEqual(seat('m', ('wt-9', 50), ('coursia', 2), ('claudish', 1)), 'm:CoursIA')
+        self.assertEqual(seat('m', ('coursia', 2), ('claudish', 3)), 'm:claudish')
+        self.assertEqual(seat('myia-po-2024', ('wt-1701', 1)), 'myia-po-2024:claudish')
+        self.assertIsNone(seat('m', ('roo-extensions', 5), ('wt-9', 5)))
+
+    def test_the_seat_names_the_lane_and_the_requests_the_times(self):
+        early, middle, late = (dt.datetime(2026, 12, 22, hour, tzinfo=dt.timezone.utc) for hour in (8, 9, 10))
+        passed = {'m:CoursIA:aaaaaaaa': {'n': 9, 'first': early, 'last': middle}, 'm:wt-1:aaaaaaaa': {'n': 20, 'first': middle, 'last': late}}
+        for sessions in (passed, dict(reversed(passed.items()))):
+            cache = b.merge_sessions({}, sessions, now=late + dt.timedelta(hours=1), declared={'m:CoursIA'})
+            self.assertEqual(cache['m:aaaaaaaa'], {'workspace': 'CoursIA', 'last_folder': 'wt-1',
+                                                   'first_seen': early.isoformat(), 'last_seen': late.isoformat()})
+            later = {'m:CoursIA:aaaaaaaa': {'n': 1, 'first': late, 'last': late}}
+            self.assertEqual(b.merge_sessions(cache, later, declared={'m:CoursIA'})['m:aaaaaaaa']['first_seen'], early.isoformat())
+
+    def test_the_task_limit_is_larger_than_the_sum_of_the_script_limits(self):
+        # #1891: the task killed 17 runs at 10 minutes while the script allowed one of its calls 600 s.
+        import ast
+        import re
+        tree = ast.parse(Path(b.__file__).read_text(encoding='utf-8'))
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Attribute) and node.func.attr == 'run'
+                 and getattr(node.func.value, 'id', None) == 'subprocess']
+        limits = [next(k.value for k in call.keywords if k.arg == 'timeout') for call in calls]
+        seconds = [limit.value if isinstance(limit, ast.Constant) else getattr(b, limit.id) for limit in limits]
+        self.assertEqual(len(seconds), 2)
+        total = b.GH_TIMEOUT_S * len(b.REPOS) + b.PROBE_TIMEOUT_S
+        self.assertEqual(sorted(seconds), sorted([b.GH_TIMEOUT_S, b.PROBE_TIMEOUT_S]))
+        recipe = (Path(b.__file__).parent / 'register-lane-board-task.ps1').read_text(encoding='utf-8')
+        minutes = int(re.search(r'-ExecutionTimeLimit \(New-TimeSpan -Minutes (\d+)\)', recipe).group(1))
+        self.assertLess(total * 2, minutes * 60)
 
     def test_render(self):
         board={'generated_utc':'now','hours':24,'sources':'test','flags':{},'lanes':{'m:w':{'last_minutes':1}}}

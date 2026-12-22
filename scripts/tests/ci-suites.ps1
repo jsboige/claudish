@@ -106,6 +106,7 @@ function Get-ClaudishPesterSuites {
             'iis-pool-recycle-guard.Tests.ps1',
             'iis49-retention.Tests.ps1',
             'proactive-journal.Tests.ps1',
+            'register-lane-board-task.Tests.ps1',
             'relay-autostart.Tests.ps1',
             'runner-hermetic.Tests.ps1',
             'session-watch.Tests.ps1',
