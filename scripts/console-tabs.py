@@ -292,7 +292,22 @@ FIELD_PATTERNS = [
     # USED, not remaining — its own column, never folded into `pct` (review #834's
     # objection applies in reverse: the two must not share a column). claude.ai prints
     # "73 % utilisés" for the weekly plan (measured 04/11, 88 rows unread until then).
-    ("used", re.compile(r"(\d+(?:[.,]\d+)?)\s*%\s*(?:utilis[ée]e?s?|used)\b", re.I)),
+    # Since 22/12 the same page words the SAME used share as a sentence — "Nouvelle
+    # semaine. 6% de votre limite hebdomadaire utilisée." — with the bare `N %` lines
+    # beside it and no "utilisés" anywhere; the old pattern read nothing (the row's
+    # 06:00–10:00 readings came out with `used` absent). Second branch reads the
+    # sentence; the bare `N %` stays unread (the #834 rule), and the two neighbours
+    # that also say "limite hebdomadaire" — "Jusqu'à 50 % de votre limite
+    # hebdomadaire" (an offer) and "0 % de la limite du modèle Fable" (another model)
+    # — match neither branch.
+    ("used", re.compile(
+        r"(\d+(?:[.,]\d+)?)\s*%\s*(?:utilis[ée]e?s?|used)\b"
+        r"|(\d+(?:[.,]\d+)?)\s*%\s*de\s+votre\s+limite\s+hebdomadaire\s+utilis[ée]e\b", re.I)),
+    # The same sentence when nothing is used yet (reset morning, measured 22/12):
+    # "Aucune utilisation pour le moment. 100 % de votre limite hebdomadaire est
+    # disponible." — a REMAINING share, so it belongs to `pct`, never to `used`.
+    ("pct", re.compile(
+        r"(\d+(?:[.,]\d+)?)\s*%\s*de\s+votre\s+limite\s+hebdomadaire\s+est\s+disponible\b", re.I)),
     # An absolute reset ("Réinitialisation le vendredi 02:00") next to the relative one.
     ("reset_at", re.compile(r"r[ée]initialisation\s+le\s+([^\s\d]+\.?\s+\d{1,2}[:h]\s?\d{2})", re.I)),
     # The English absolute reset (QwenCloud Token Plan: "Will reset at 2099-01-12
@@ -311,6 +326,15 @@ JOINED_PATTERNS = [
     # ordered series, not guessed: the value sits at 100% while the plan is walled
     # and climbs after the reset — a USED share, never a `pct` (remaining).
     ("used", re.compile(r"Monthly Usage\s*\n(?:Will reset at[^\n]*\n)?(\d+(?:[.,]\d+)?)\s*%", re.I)),
+    # claude.ai at the wall (measured 22/12, 05:52Z): the page says "Limite atteinte.
+    # Vous pourrez envoyer de nouveaux messages lors de la réinitialisation de votre
+    # limite hebdomadaire : vendredi 02:00 UTC+1." and prints the figure only as a
+    # BARE `100 %` line a few lines below — the sentence is the anchor. The trailing
+    # end-of-line requirement keeps a labelled neighbour ("0 % de la limite du modèle
+    # Fable") from being taken if the bare line is ever absent.
+    ("used", re.compile(
+        r"Limite atteinte\.[^\n]*limite hebdomadaire[^\n]*\n"
+        r"(?:[^\n]*\n){0,4}?\s*(\d+(?:[.,]\d+)?)\s*%\s*(?:\n|$)", re.I)),
 ]
 
 
