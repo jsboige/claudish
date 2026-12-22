@@ -34,8 +34,11 @@ SESSION_FOLDS = {
     ('myia-po-2023', 'cba551e7'): 'CoursIA',
     # ledger 22/12 09:23Z: filed under myia-po-2023:wt_picker_c0266, cron seen and undeclared
     ('myia-po-2023', '7be6a83e'): 'CoursIA',
-    # ledger 22/12 09:23Z: filed under myia-po-2024:wt-32236-items12; the coordinator's table names CoursIA and marks it to confirm
-    ('myia-po-2024', '081bae3a'): 'CoursIA',
+    # ledger 22/12 09:23Z: filed under myia-po-2024:wt-32236-items12. Coordinator correction of 22/12
+    # 11:56Z (PR #1881 review): CoursIA-2, not CoursIA. Usage ledger, one chain of CoursIA-2 sessions
+    # with no overlap: d0ac3c82 19/12 09:32 -> 20/12 08:27, 8635bc3a 20/12 08:47 -> 21/12 00:04,
+    # 081bae3a 21/12 00:32 -> 08:28, 12c1afc4 21/12 08:43 -> ; CoursIA held by 6bff5877 then 92834d6a.
+    ('myia-po-2024', '081bae3a'): 'CoursIA-2',
 }
 spec = importlib.util.spec_from_file_location('lane_table', ROOT / 'lib/lane_table.py')
 lane_table = importlib.util.module_from_spec(spec)
