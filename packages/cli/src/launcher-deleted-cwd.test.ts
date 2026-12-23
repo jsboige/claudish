@@ -6,6 +6,12 @@
  * `/bin/sh`, which enters a directory, removes it, and execs the runtime there. Only an
  * argument list that is exactly one of the commands needing no project directory starts
  * the child in HOME; every other argument list is refused with one line.
+ *
+ * Every row needs `/bin/sh`, which win32 cannot spawn: there the suite is skipped — and so
+ * is the module-level probe further down, which runs before any `describe.skipIf` can
+ * protect it. Left unguarded it took the whole file down (#1866: 0 pass / 1 fail / 1
+ * unhandled `ENOENT`), so on win32 one row still runs, and it is the one that checks the
+ * skip is still owed.
  */
 
 import { afterAll, describe, expect, test } from "bun:test";
@@ -14,6 +20,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const BIN = join(import.meta.dir, "..", "bin");
+/** `true` only where `/bin/sh` can be spawned: no row of this file runs on win32. */
+const POSIX_ONLY = process.platform !== "win32";
 const REFUSAL =
   "[claudish] the current directory no longer exists (it was deleted or moved). cd to a folder that exists and run claudish again.";
 
@@ -77,7 +85,8 @@ function runFromDeletedCwd(runtime: string, args: string[], env: Record<string, 
  * the arguments. Others start and leave the case to the launcher.
  */
 const BUN_STARTUP_REFUSAL = "The current working directory was deleted";
-const bunStartsInDeletedCwd = spawnInDeletedCwd([process.execPath, "-e", "0"], ENV).code === 0;
+const bunStartsInDeletedCwd =
+  POSIX_ONLY && spawnInDeletedCwd([process.execPath, "-e", "0"], ENV).code === 0;
 
 const CWD_FREE: string[][] = [["--version"], ["--help"], ["-h"], ["update"]];
 const REFUSED: string[][] = [
@@ -105,7 +114,7 @@ const DOTENV_ENV = { ...ENV, HOME: dotenvHome, CLAUDISH_TEST_SHARED: "from-shell
 
 type ChildReport = { cwd: string; argv: string[]; shared: string | null; dropped: string | null };
 
-describe.skipIf(process.platform === "win32")("launcher from a deleted working directory", () => {
+describe.skipIf(!POSIX_ONLY)("launcher from a deleted working directory", () => {
   for (const [name, runtime] of RUNTIMES) {
     describe.skipIf(runtime === null)(`under ${name}`, () => {
       if (name === "bun" && !bunStartsInDeletedCwd) {
@@ -184,4 +193,29 @@ describe.skipIf(process.platform === "win32")("launcher from a deleted working d
       });
     });
   }
+});
+
+/**
+ * The win32 twin of the skip above: the file is loaded there, not lost. This row runs only
+ * on win32 and goes red the day `/bin/sh` answers — the signal that the skip is no longer
+ * owed and the rows above can run (#1866). A runtime that cannot be spawned is read the
+ * same way whether Bun throws for it or answers nothing.
+ */
+describe.skipIf(POSIX_ONLY)("launcher from a deleted working directory, on win32", () => {
+  test("is skipped, not lost: `/bin/sh` runs no script here", () => {
+    const answers = (argv: string[]): string => {
+      try {
+        return Bun.spawnSync(argv, {
+          env: ENV,
+          stdin: "ignore",
+          timeout: 10_000,
+        }).stdout.toString();
+      } catch {
+        return "";
+      }
+    };
+    expect(answers([process.execPath, "-e", "console.log('answered')"])).toContain("answered");
+    expect(answers(["/bin/sh", "-c", "echo answered"])).not.toContain("answered");
+    expect(bunStartsInDeletedCwd).toBe(false);
+  });
 });
