@@ -347,6 +347,37 @@ describe("#1905 — a native 429's announced reset reaches the bucket wall", () 
     expect(delegated[0]).toContain("(sonnet nominal)");
   }, 30_000);
 
+  test("R5b: a delegated nominal that is NOT native walls on the ladder — it never inherits the native 429's reset", async () => {
+    await spin();
+    resetFailoverForTests({
+      CLAUDISH_FAILOVER_OPUS: "role:sonnet",
+      CLAUDISH_FAILOVER_SONNET: "s0-ep@fake-s0",
+      CLAUDISH_FAILOVER_AUTO: "1",
+      CLAUDISH_FAILOVER_ARM_AFTER: "1",
+    });
+    // R5's shape, except that the sonnet role's nominal is the ENDPOINT: the
+    // native handler never sees the delegated refusal, so nothing rewrites the
+    // note the opus refusal left on the request (review P2, the hub's own shape
+    // today — opus → role:sonnet whose nominal is GLM).
+    setRoleNominalResolver((r) => (r === "sonnet" ? "s0-ep@fake-s0" : undefined));
+    const t0 = Date.now();
+    nativeHeaders = refusalResettingAt(Math.floor(t0 / 1000) + 240);
+
+    await (await postNative("claude-opus-5")).text();
+    expect(calls.native).toBe(1); // the opus nominal only; the delegated nominal is the endpoint
+    const delegated = failoverLog.filter(
+      (l) => l.includes("[Failover] ARMED bucket ") && l.includes("(sonnet nominal)")
+    );
+    expect(delegated).toHaveLength(1);
+    // The endpoint announced nothing: its wall is the ladder's first rung, 10 min —
+    // not the 4 min the native refusal announced for another meter.
+    expect(delegated[0]).not.toContain("announced reset");
+    const sonnetBucket = delegated[0].match(/ARMED bucket (\S+) \(sonnet nominal\)/)?.[1];
+    expect(sonnetBucket).toBeDefined();
+    expect(walledAt(sonnetBucket!, t0 + sec(500))).toBe(true);
+    expect(walledAt(sonnetBucket!, t0 + sec(660))).toBe(false);
+  }, 30_000);
+
   test("R6: the hand-off is a 429's — a 402 with the same headers arms on the ladder", async () => {
     await spin();
     resetFailoverForTests(SONNET_CASCADE);

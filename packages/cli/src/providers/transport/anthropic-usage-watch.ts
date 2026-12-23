@@ -317,6 +317,23 @@ export function announcedWallResetFor(request: object | null | undefined): Date 
   return announcedWallResets.get(request);
 }
 
+/**
+ * #1905 (review P2) — drop the note of this request. The cascade loop calls it at the
+ * top of EVERY attempt: a native refusal that never reaches `onNominalRefusal` (an
+ * answer returned to the client as-is, a non-qualifying status) would otherwise leave
+ * its reset behind for the next attempt — measured: `CLAUDISH_FAILOVER_OPUS=role:sonnet`
+ * with a non-native sonnet nominal, where the endpoint's 402 inherited the native
+ * 429's reset. Every arm reads its own refusal and only its own. Never throws.
+ */
+export function clearAnnouncedWallReset(request: object | null | undefined): void {
+  if (request === null || request === undefined || typeof request !== "object") return;
+  try {
+    announcedWallResets.delete(request);
+  } catch {
+    // fail-open: the wall arms on the ladder
+  }
+}
+
 interface WindowState {
   utilization: number | null;
   resetAt: number | null;

@@ -72,7 +72,11 @@ import { admissionFreezeState } from "./handlers/shared/admission-freeze.js";
 import { captureBindWriteVerdict } from "./handlers/shared/capture-bind-probe.js";
 import { configShapeOf, configShapeStartupLine } from "./handlers/shared/config-shape.js";
 import { codexUsageHealth } from "./providers/transport/codex-usage-watch.js";
-import { announcedWallResetFor, anthropicUsageHealth } from "./providers/transport/anthropic-usage-watch.js";
+import {
+  announcedWallResetFor,
+  anthropicUsageHealth,
+  clearAnnouncedWallReset,
+} from "./providers/transport/anthropic-usage-watch.js";
 import {
   describeRoutingRuleProblem,
   effectiveDefaultProvider,
@@ -2214,6 +2218,12 @@ export async function createProxyServer(
     // names the refusing origin step).
     let jumpNominal: string | undefined;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      // #1905 (review P2): each attempt starts with no announced-reset note. The
+      // native handler of THIS attempt writes it and the arm of THIS attempt's
+      // refusal reads it (below); dropped here it can never be inherited by the
+      // next step — a delegated nominal that is not native answers a 402 that
+      // must wall on the ladder, not lift at the native 429's reset.
+      clearAnnouncedWallReset(c.req.raw);
       // #609: an override attempt serves the walk's concrete verbatim (the
       // #299-B forceTarget seam) and reads no failover state — the walk chose
       // the step and the concrete, a re-resolution would hand the dead one back.
