@@ -28,10 +28,21 @@ def line(minutes_ago, ctx, session='aaaaaaaa', machine='m1', **kw):
 
 
 def condensing(n, floor=80000, start=170, step=10, **kw):
-    """n drops from 200k to `floor`, one every `step` minutes."""
+    """n drops from 200k to `floor`, one every `step` minutes, two requests between each."""
     out = []
     for i in range(n):
         out += [line(start - i * step, 200000, **kw), line(start - i * step - 1, floor, **kw)]
+    return out
+
+
+def working(works, floor=80000, start=170, trigger=200000, **kw):
+    """A session of len(works)+1 condensations, with works[i] requests between the condensations i and i+1,
+    six seconds apart."""
+    out, at = [line(start, trigger, **kw)], start
+    for n in list(works) + [1]:
+        for i in range(n):
+            at -= .1
+            out.append(line(at, trigger if i and i == n - 1 else floor, **kw))
     return out
 
 
@@ -182,14 +193,16 @@ class Reading(Base):
         one = self.only(early + condensing(3, floor=100000, start=100))
         self.assertEqual((one['condensations'], one['condensations_total']), (3, 7))
         self.assertEqual((one['floor_birth'], one['floor_now']), (70000, 100000))
-        self.assertEqual(one['flags'], ['plancher monté'])
+        # 130 k of work at birth, 100 k now
+        self.assertEqual((one['trigger'], one['gain']), (200000, 1.3))
+        self.assertIn('session pleine', one['flags'])
 
     def test_the_birth_floor_is_the_middle_of_the_first_three(self):
         # a session opened by one low condensation has not climbed: 100 k is its floor from the second on
         early = [line(m, c) for m, c in ((700, 200000), (690, 70000), (680, 200000), (670, 100000), (660, 200000), (650, 110000))]
         one = self.only(early + condensing(3, floor=100000, start=100))
-        self.assertEqual((one['floor_birth'], one['floor_now']), (100000, 100000))
-        self.assertEqual(one['flags'], [])
+        self.assertEqual((one['floor_birth'], one['floor_now'], one['gain']), (100000, 100000, 1))
+        self.assertNotIn('session pleine', one['flags'])
 
     def test_a_later_request_is_not_in_the_window(self):
         one = self.only(condensing(2) + condensing(2, start=-10))
@@ -213,28 +226,64 @@ class Reading(Base):
         self.assertEqual(one['payg_tokens'], 6 * 1510)
 
     def test_flags(self):
-        base = {'condensations': 3, 'condensations_total': 6, 'floor_birth': 75000, 'floor_now': 90000,
-                'rate_h': 4.9, 'active_h': 1}
-        self.assertEqual(s.flags(base), ['plancher monté'])
-        for change in ({'condensations': 2}, {'condensations_total': 5}, {'floor_now': 84999, 'floor_birth': 60000},
-                       {'floor_birth': 75001}):
+        base = {'condensations': 3, 'condensations_total': 6, 'floor_birth': 75000, 'trigger': 200000, 'gain': 1.25,
+                'per_request': 4999, 'loop': None}
+        self.assertEqual(s.flags(base), ['session pleine'])
+        for change in ({'condensations': 2}, {'condensations_total': 5}, {'gain': 1.24}):
             self.assertEqual(s.flags({**base, **change}), [], change)
-        calm = {**base, 'floor_now': 80000}
-        self.assertEqual(s.flags({**calm, 'rate_h': 5}), ['rythme'])
-        self.assertEqual(s.flags({**calm, 'rate_h': 5, 'active_h': .99}), [])
-        self.assertEqual(s.flags({**calm, 'rate_h': None}), [])
+        calm = {**base, 'gain': 1}
+        self.assertEqual(s.flags({**calm, 'per_request': 5000}), ['grosses lectures'])
+        self.assertEqual(s.flags({**calm, 'per_request': None}), [])
+        self.assertEqual(s.flags({**calm, 'floor_birth': 80000}), ['plancher lourd'])
+        self.assertEqual(s.flags({**calm, 'floor_birth': 79999}), [])
+        # a loop is said whatever the count, and the causes follow it
+        self.assertEqual(s.flags({**calm, 'condensations': 2, 'loop': {'intervals': 3}}), ['boucle'])
+        self.assertEqual(s.flags({**base, 'loop': {'intervals': 3}}), ['boucle', 'session pleine'])
+
+    def test_the_work_between_two_condensations(self):
+        one = self.only(working([12, 40, 30]))
+        self.assertEqual((one['condensations'], one['work'], one['loop']), (4, 30, None))
+        self.assertEqual(one['per_request'], round(120000 / 30))
+        # the intervals that end in the window, and only them
+        early = self.only(working([5, 5], start=600) + working([20, 20, 20], start=100))
+        self.assertEqual((early['condensations'], early['work']), (4, 20))
+        # one condensation ends no interval: nothing is measured, and nothing is read as zero
+        single = self.only(working([]))
+        self.assertEqual((single['condensations'], single['work'], single['per_request'], single['loop']), (1, None, None, None))
+
+    def test_a_subagent_is_not_the_work_of_the_session(self):
+        busy = [line(169 - i * .05, 60000, subagent=True) for i in range(60)]
+        self.assertEqual(self.only(working([9, 9, 9]) + busy)['loop']['intervals'], 3)
+
+    def test_many_condensations_are_not_a_loop(self):
+        # eleven condensations in less than an hour, each after real work: a lane that works
+        one = self.only(working([30] * 10, start=59))
+        self.assertEqual((one['condensations'], one['loop']), (11, None))
+        self.assertGreater(one['rate_h'], 10)
+        self.assertNotIn('boucle', one['flags'])
+
+    def test_a_loop_is_three_short_intervals_in_a_row(self):
+        for works, intervals in (([9, 9, 9], 3), ([9, 9, 10], None), ([9, 9, 10, 9, 9], None), ([30, 9, 9, 9, 9, 30], 4),
+                                 ([9, 9, 9, 30, 9, 9, 9, 9], 4)):
+            loop = self.only(working(works))['loop']
+            self.db.execute('DELETE FROM req')
+            self.db.execute('DELETE FROM ledger')
+            self.assertEqual(loop and loop['intervals'], intervals, works)
 
     def first_flags(self, other):
         old = condensing(3, floor=70000, start=900) + condensing(4, floor=110000, start=170)
-        return {x['session']: x for x in self.read(old + other)['sessions']}['aaaaaaaa']['flags']
+        flags = {x['session']: x for x in self.read(old + other)['sessions']}['aaaaaaaa']['flags']
+        # `condensing` leaves two requests between two condensations: its loop is another test's subject
+        self.assertEqual(flags[0], 'boucle')
+        return [f for f in flags[1:] if f != 'grosses lectures']
 
     def test_a_session_the_lane_has_left_is_marked_replaced(self):
         later = [line(60, 90000, session='bbbbbbbb'), line(5, 95000, session='bbbbbbbb')]
-        self.assertEqual(self.first_flags(later), ['plancher monté', 'remplacée par bbbbbbbb'])
-        self.assertIn('plancher monté, remplacée par bbbbbbbb', s.render(s.build(self.db, NOW, 3, {}, {})))
+        self.assertEqual(self.first_flags(later), ['session pleine', 'remplacée par bbbbbbbb'])
+        self.assertIn('session pleine, grosses lectures, remplacée par bbbbbbbb', s.render(s.build(self.db, NOW, 3, {}, {})))
 
     def test_a_later_session_of_another_lane_replaces_nothing(self):
-        self.assertEqual(self.first_flags([line(5, 95000, session='dddddddd', cwd_tail='vllm')]), ['plancher monté'])
+        self.assertEqual(self.first_flags([line(5, 95000, session='dddddddd', cwd_tail='vllm')]), ['session pleine'])
 
     def test_sessions_without_a_lane_do_not_replace_each_other(self):
         # each basket gathers sessions of several lanes: the newest one says nothing about the others
@@ -247,11 +296,12 @@ class Reading(Base):
         data = {x['session']: x for x in self.read(lines)['sessions']}
         for i, lane in enumerate(('m1:(non attribué)', 'm1:(workspace illisible: .tmp)', '(machine absente):docs')):
             self.assertEqual([data[name + str(i)]['lane'] for name in ('older00', 'newer00')], [lane, lane])
-            self.assertEqual(data['older00%d' % i]['flags'], ['plancher monté'], lane)
+            self.assertIn('session pleine', data['older00%d' % i]['flags'], lane)
+            self.assertFalse([f for f in data['older00%d' % i]['flags'] if f.startswith('remplacée')], lane)
 
     def test_a_session_that_runs_beside_the_first_replaces_nothing(self):
         beside = [line(150, 90000, session='cccccccc'), line(5, 95000, session='cccccccc')]
-        self.assertEqual(self.first_flags(beside), ['plancher monté'])
+        self.assertEqual(self.first_flags(beside), ['session pleine'])
 
 
 PAID = {'provider': 'deepseek', 'model_served': 'deepseek-flash'}
@@ -321,22 +371,25 @@ class Watch(Base):
         data = self.read(lines)
         return s.alerts(data, s.spend(self.db, NOW.timestamp() - 3600, NOW.timestamp(), {}, {}, known), known)
 
-    def test_a_loop_needs_a_count_and_a_rate(self):
-        def session(n, rate, last=0, **kw):
-            return {'session': 'aaaaaaaa', 'lane': 'm1:x', 'last': 10000 - last, 'flags': [], 'condensations': n,
-                    'rate_h': rate, 'floor_birth': 80000, 'floor_now': 90000, **kw}
+    def test_who_is_told_of_a_loop(self):
+        def looping(last=0, ended=0, known=(), flags=('boucle',), loop=True):
+            one = {'session': 'aaaaaaaa', 'lane': 'm1:x', 'last': 10000 - last, 'flags': list(flags), 'condensations': 30,
+                   'rate_h': 9, 'floor_birth': 80000, 'floor_now': 90000, 'gain': 1.1,
+                   'loop': {'intervals': 3, 'last': 10000 - ended} if loop else None}
+            said = s.alerts({'sessions': [one], 'generated': 10000, 'hours': 3}, [], known)
+            self.assertTrue(all(x.endswith('cause : —.') for x in said))
+            return len(said)
+        # thirty condensations at nine per hour, and no loop: nothing to say
+        self.assertEqual([looping(), looping(loop=False)], [1, 0])
+        self.assertEqual([looping(last=3600), looping(last=3601)], [1, 0])
+        self.assertEqual([looping(ended=3600), looping(ended=3601)], [1, 0])
+        self.assertEqual(looping(flags=('boucle', 'remplacée par bbbbbbbb')), 0)
+        self.assertEqual([looping(known={k}) for k in ('aaaaaaaa', 'm1:x', 'other')], [0, 0, 1])
 
-        def looping(*args, known=(), **kw):
-            return len(s.alerts({'sessions': [session(*args, **kw)], 'generated': 10000, 'hours': 3}, [], known))
-        self.assertEqual([looping(5, 5), looping(4, 9), looping(5, 4.9), looping(5, None)], [1, 0, 0, 0])
-        self.assertEqual([looping(12, 1), looping(11, 1), looping(12, None)], [1, 0, 1])
-        self.assertEqual([looping(5, 5, 3600), looping(5, 5, 3601)], [1, 0])
-        self.assertEqual(looping(5, 5, flags=['rythme', 'remplacée par bbbbbbbb']), 0)
-        self.assertEqual([looping(5, 5, known={k}) for k in ('aaaaaaaa', 'm1:x', 'other')], [0, 0, 1])
-
-    def test_a_loop_says_who_and_how_much(self):
-        self.assertEqual(self.alerts(condensing(6, start=59, floor=90000)), [
-            'BOUCLE m1:CoursIA `aaaaaaaa` : 6 condensations en 3 h, 7.1 par heure active, plancher 90 → 90 k.'])
+    def test_a_loop_says_who_how_much_and_why(self):
+        self.assertEqual(self.alerts(working([8, 7, 9], start=59, floor=90000)), [
+            'BOUCLE m1:CoursIA `aaaaaaaa` : 3 fois de suite moins de 10 requêtes entre deux condensations, jusqu’à 11:03Z, '
+            'plancher 90 → 90 k, gain d’une session neuve ×1.00, cause : grosses lectures, plancher lourd.'])
 
     def test_a_burn_is_the_last_hour_of_one_consumer(self):
         def paid(minutes, usd, **kw):

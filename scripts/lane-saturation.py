@@ -34,8 +34,11 @@ STALE_S = 600
 DEEPSEEK = (0.30, 1.20, 0.006)
 DEEPSEEK_CHECKED = '23/12/2026'
 PEAK_HOURS = frozenset((1, 2, 3, 6, 7, 8, 9))  # UTC, Monday to Friday
-# What --watch calls a loop (condensations in the window, and per active hour) and a burn ($ in one hour).
-LOOP_RATE_H, LOOP_MIN, LOOP_COUNT, BURN_USD_H = 5, 5, 12, 2.0
+# What --watch calls a burn: $ in one hour. A loop is defined once, in lane-board.py (#1946).
+BURN_USD_H = 2.0
+# Why a session condenses, hence what repairs it (#1946). FULL: a new session would obtain a quarter more context
+# between two condensations. GULP: tokens read per request. HEAVY: share of the trigger already taken at birth.
+FULL_GAIN, GULP_TOKENS, HEAVY_BIRTH = 1.25, 5000, .4
 # The store is only a cache of the ledger: another version is dropped and read again.
 STORE_VERSION = 2
 SCHEMA = (
@@ -156,14 +159,19 @@ def lane_of(machine, session, folders, cache, seats):
 
 
 def flags(s):
-    """`plancher monté`: a fresh session would condense less. `rythme`: it condenses very often now."""
-    out = []
+    """`boucle`: nearly no work between condensations. The three others are causes, each with its own repair: a new
+    session (`session pleine`), sub-agents (`grosses lectures`), fewer tools and instructions (`plancher lourd`).
+    How often a session condenses is no reading: a lane that works a lot condenses a lot (#1946)."""
+    out = ['boucle'] if s['loop'] else []
+    if s['condensations'] < 3:
+        return out
     # six condensations at least, so that the first three and the recent ones are not the same
-    if (s['condensations'] >= 3 and s['condensations_total'] >= 6 and s['floor_now'] >= 85000
-            and s['floor_now'] >= 1.2 * s['floor_birth']):
-        out.append('plancher monté')
-    if s['rate_h'] is not None and s['rate_h'] >= 5 and s['active_h'] >= 1:
-        out.append('rythme')
+    if s['condensations_total'] >= 6 and s['gain'] >= FULL_GAIN:
+        out.append('session pleine')
+    if s['per_request'] is not None and s['per_request'] >= GULP_TOKENS:
+        out.append('grosses lectures')
+    if s['floor_birth'] >= HEAVY_BIRTH * s['trigger']:
+        out.append('plancher lourd')
     return out
 
 
@@ -215,14 +223,25 @@ def read_session(db, machine, session, since, until):
         return None
     _, series, drops = found
     recent = [d for d in drops if d[0] >= since]
+    # the intervals that end in the window; the first condensation of a session ends none
+    work = board.work_between(series, drops)[-len(recent):] if recent else []
+    ends = drops[len(drops) - len(work):]
+    loop = board.last_loop(work)
+    birth = int(statistics.median(d[2] for d in drops[:3])) if drops else None
+    floor = int(statistics.median(d[2] for d in recent)) if recent else None
+    trigger = int(statistics.median(d[1] for d in recent)) if recent else None
+    typical = statistics.median(work) if work else None
     active = sum(min(b[0] - a[0], ACTIVE_GAP_S) for a, b in zip(main_rows, main_rows[1:])) / 3600
     payers = collections.Counter(r[4] or '?' for r in main_rows)
     result = {
         'machine': machine, 'session': session, 'born': rows[0][0], 'condensations': len(recent),
         'condensations_total': len(drops), 'active_h': round(active, 2),
         'rate_h': round(len(recent) / active, 1) if active >= .25 else None,
-        'floor_birth': int(statistics.median(d[2] for d in drops[:3])) if drops else None,
-        'floor_now': int(statistics.median(d[2] for d in recent)) if recent else None,
+        'floor_birth': birth, 'floor_now': floor, 'trigger': trigger, 'work': typical,
+        # context a new session would obtain between two condensations, over what this one obtains
+        'gain': round((trigger - birth) / (trigger - floor), 2) if recent else None,
+        'per_request': round((trigger - floor) / max(typical, 1)) if work else None,
+        'loop': {'intervals': loop[1] - loop[0] + 1, 'last': ends[loop[1]][0]} if loop else None,
         'context': series[-1][1], 'payers': [[p, round(100 * n / len(main_rows))] for p, n in payers.most_common(3)],
         'payg_tokens': sum(r[5] for r in window), 'usd': sum(r[8] for r in window), 'last': main_rows[-1][0],
         'timeline': [[d[0], d[1], d[2]] for d in recent]}
@@ -308,11 +327,13 @@ def render(data, minimum=2, lane=None):
         lines += ['**Registre absent pour : %s. La fenêtre est incomplète.**' % ', '.join(data['missing_days']), '']
     chosen = (of_lane(data['sessions'], lane) if lane
               else [s for s in data['sessions'] if s['condensations'] >= minimum])
-    head = ['lane', 'session', 'née', 'cond.', 'total', '/h active', 'plancher k', 'contexte k', 'qui paie',
+    head = ['lane', 'session', 'née', 'cond.', 'total', '/h active', 'plancher k', 'req. par résumé', 'gain', 'contexte k', 'qui paie',
             'DeepSeek $', 'dernière', 'lecture']
     table = [[s['lane'], s['session'], clock(s['born'], True), str(s['condensations']), str(s['condensations_total']),
               '—' if s['rate_h'] is None else '%g' % s['rate_h'],
-              thousands(s['floor_birth']) + ' → ' + thousands(s['floor_now']), thousands(s['context']),
+              thousands(s['floor_birth']) + ' → ' + thousands(s['floor_now']),
+              '—' if s['work'] is None else '%d' % s['work'], '—' if s['gain'] is None else '×%.2f' % s['gain'],
+              thousands(s['context']),
               ', '.join('%s %d %%' % (p, n) for p, n in s['payers']), money(s['usd']), clock(s['last']),
               ', '.join(s['flags'])] for s in chosen]
     lines += table_of(head, table) + ['']
@@ -330,8 +351,12 @@ def render(data, minimum=2, lane=None):
     if data['malformed']:
         lines.append('Lignes illisibles dans le registre : %d.' % data['malformed'])
     lines.append('Plancher = contexte qui reste après une condensation, à la naissance puis dans la fenêtre. '
-                 '« plancher monté » : une session neuve condenserait moins. « rythme » : au moins 5 par heure active, '
-                 'après une heure active au moins. « remplacée » : la lane continue dans une session plus récente.')
+                 'Req. par résumé = requêtes de travail entre deux condensations. Gain = ce qu’une session neuve '
+                 'obtiendrait de plus entre deux condensations (×1 : rien).')
+    lines.append('« boucle » : au moins %d fois de suite moins de %d requêtes entre deux condensations, à arrêter. '
+                 '« session pleine » : une passation aide. « grosses lectures » : sous-agents et sorties dans des fichiers. '
+                 '« plancher lourd » : moins d’outils et d’instructions. Une passation ne change rien aux deux derniers. '
+                 '« remplacée » : la lane continue dans une session plus récente.' % (board.LOOP_RUN, board.SHORT_WORK))
     lines += [''] + render_spend(data, lane)
     return '\n'.join(lines) + '\n'
 
@@ -344,10 +369,13 @@ def alerts(data, hour, known=()):
             continue
         if any(f.startswith('remplacée') for f in s['flags']):
             continue
-        if s['condensations'] >= LOOP_COUNT or (s['condensations'] >= LOOP_MIN and (s['rate_h'] or 0) >= LOOP_RATE_H):
-            out.append('BOUCLE %s `%s` : %d condensations en %g h, %s par heure active, plancher %s → %s k.' % (
-                s['lane'], s['session'], s['condensations'], data['hours'],
-                '—' if s['rate_h'] is None else '%g' % s['rate_h'], thousands(s['floor_birth']), thousands(s['floor_now'])))
+        if s['loop'] and data['generated'] - s['loop']['last'] <= 3600:
+            causes = [f for f in s['flags'] if f != 'boucle']
+            out.append('BOUCLE %s `%s` : %d fois de suite moins de %d requêtes entre deux condensations, jusqu’à %s, '
+                       'plancher %s → %s k, gain d’une session neuve ×%.2f, cause : %s.' % (
+                           s['lane'], s['session'], s['loop']['intervals'], board.SHORT_WORK, clock(s['loop']['last']),
+                           thousands(s['floor_birth']), thousands(s['floor_now']), s['gain'],
+                           ', '.join(causes) or '—'))
     return out + ['DÉPENSE %s : %.2f $ de DeepSeek en une heure, %d requêtes, sessions %s.' % (
         c['who'], c['usd'], c['requests'], ', '.join(c['sessions']) or '—') for c in hour if c['usd'] >= BURN_USD_H]
 

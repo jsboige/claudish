@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generate a read-only, lane-level fleet snapshot from the usage ledger."""
 import argparse
+import bisect
 import collections
 import datetime as dt
 import html
@@ -21,6 +22,10 @@ HOME = Path.home() / '.claudish'
 # own time limit, which kills a run without a line in its log (#1891; checked against its recipe by a test).
 GH_TIMEOUT_S = 18
 PROBE_TIMEOUT_S = 8
+# A loop is little work between two condensations, not many condensations per hour (#1946): LOOP_RUN intervals in a
+# row with fewer than SHORT_WORK main-thread requests. 16-23/12/2026, 8 084 intervals: median 41, one in ten under
+# 15. The run exists in 6 sessions of 453; more than four condensations within an hour exists in 101.
+SHORT_WORK, LOOP_RUN = 10, 3
 LEDGER = Path('D:/claudish-captures/usage-ledger')
 FOLDS = {('myia-po-2024', 'wt-1701'): 'claudish', ('myia-web2', 'wt-5047-guard-redirect-spec'): 'roo-extensions'}
 # A session already filed under its lane whose cache entry a worktree folder overwrote (#1762 hole 5,
@@ -307,22 +312,43 @@ def recounted(kept, i):
     return back is not None and kept[back][1] / kept[back-1][1] * after[1] / before[1] >= .9
 
 
+def work_between(series, drops):
+    """Main-thread requests obtained between each condensation and the next one, in order."""
+    at = [t for t, _ in series]
+    cut = [bisect.bisect_left(at, d[0]) for d in drops]
+    return [b - a for a, b in zip(cut, cut[1:])]
+
+
+def last_loop(work):
+    """(first, last) positions in `work` of the latest run of LOOP_RUN short intervals or more, or None.
+    The run goes from the condensation `first` to the condensation `last + 1`."""
+    found, start = None, None
+    for i, n in enumerate(work):
+        if n >= SHORT_WORK:
+            start = None
+            continue
+        start = i if start is None else start
+        if i - start + 1 >= LOOP_RUN:
+            found = (start, i)
+    return found
+
+
 def saturation(rows):
     found = condensations(rows)
     if found is None:
         return None
     role, series, drops = found
+    loop = last_loop(work_between(series, drops))
     drops = [(t, cur) for t, _, cur in drops]
     floor = statistics.median(v for _, v in drops) if drops else None
     intervals = [(b[0]-a[0]).total_seconds()/60 for a,b in zip(drops,drops[1:])]
     span = (series[-1][0]-series[0][0]).total_seconds()/3600
     rate = len(drops)/span if span and len(drops) >= 2 else None
     peak = max(v for _, v in series)
-    # compaction-census.py: >=2 compactions, >=1/h, >=30 priced requests;
-    # SAT floor/peak >= .75. Ledger drop-based floor differs from capture census.
+    # THRASH is the loop of #1946, not the rate of compaction-census.py; SAT floor/peak >= .75. Ledger drop-based floor differs from capture census.
     return {'role': role, 'compactions':len(drops), 'floor':floor, 'interval_min':statistics.median(intervals) if intervals else None,
             'rate_h':rate, 'current':series[-1][1], 'peak':peak,
-            'thrash':len(drops)>=2 and rate is not None and rate>=1 and sum(value > 0 for _, value in series)>=30,
+            'thrash':loop is not None,
             'sat':floor is not None and peak>0 and floor/peak>=.75}
 
 
