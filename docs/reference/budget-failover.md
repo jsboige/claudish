@@ -233,9 +233,14 @@ the step stays probeable exactly as before — the readers (`resolveSkippingFail
 The step's OWN success (`resetStepSuccess`) still clears it to 0; the ordinary (non-walk) records keep
 today's reset in its binding sense — since #1826 the count survives the wipe as `erasedCount` (#1826
 below) — so #91/#294 are untouched. Pins: `failover.test.ts` "#1631 — a WALK-MARK bench climbs
-its ladder" (1)-(3), read through `earliestWalledReprobeAt` — the re-probe horizon is what an
-operator reads, servability alone cannot see the count. Mutation: restoring the TTL condition turns
-4 pins red (the rewritten #1124 (c2) and the three #1631 ones).
+its ladder" (1)-(4). (1)-(3) read the ladder through `earliestWalledReprobeAt` — the re-probe
+horizon is what an operator reads, servability alone cannot see the count. Mutation: restoring the
+TTL condition turns exactly TWO pins red, (1b) and (4). The horizon-reading pins stay green since
+#1826: an expired walk mark that takes the erasure path comes back as a `gapErased` marker carrying
+`erasedCount`, so the count climbs either way and the horizon cannot tell the two apart. (1b) reads
+the record's identity — an erased record emits the #1836 reset line, a KEPT one does not; (4)
+reads the ladder with `CLAUDISH_FAILOVER_GAP_STAMP=0`, where nothing else carries the count (#1913,
+measured on `main`: `(c2)` and (1)-(3) are green under the mutation).
 
 ### A disarm-probe gap no longer erases the evidence (#1826, measured 20/12)
 
