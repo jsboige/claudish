@@ -12,6 +12,11 @@
  *   #1150(b) config arms never divert an alias-only explicit pin (21ad114f)
  *   #1227  a WALK-MARK bench survives the nominal's recovery (6c5c5e5a)
  *
+ * The port of four failover fixes of `main` (lot A of the #641 port: #1631,
+ * #1826, #1836, #1883) adds four more describes below, named as on `main`.
+ * #1631's `(c2)` above was the pre-#1631 pin ("dropped by the reset") and now
+ * reads as `main`'s: the record is KEPT and the ladder climbs.
+ *
  * Test names are `main`'s, so the next sync can diff the two files by name.
  * Nothing else of `main`'s file is brought: what it pins that v14 does not
  * have is listed in the R1 PR body.
@@ -24,17 +29,39 @@ import {
   classifyNominalBucket,
   earliestWalledReprobeAt,
   getFailoverRule,
+  getSessionDwellPinForTests,
   initFailover,
   isBucketWalled,
   isFailoverActive,
   machineArmBucket,
   markStepFailed,
+  namesShortWindow,
   onNominalSuccess,
+  resetAllStepFailures,
   resetFailoverForTests,
+  resetStepSuccess,
   resolveFailoverTarget,
+  resolveFailoverTargetForSession,
   resolveTransientStep,
   roleFromModelName,
 } from "./failover.js";
+
+/** Every stderr chunk written while `body` runs. */
+function captureStderr(body: () => void): string[] {
+  const realWrite = process.stderr.write.bind(process.stderr);
+  const writes: string[] = [];
+  (process.stderr as unknown as { write: (c: unknown) => boolean }).write = (chunk: unknown) => {
+    const s = String(chunk);
+    writes.push(s);
+    return realWrite(s);
+  };
+  try {
+    body();
+  } finally {
+    (process.stderr as unknown as { write: typeof realWrite }).write = realWrite;
+  }
+  return writes;
+}
 
 // 3-step cascade: Opus → Qwen 3.8 → GLM-5.2 → DeepSeek PAYG.
 const OPUS_CASCADE = {
@@ -248,21 +275,32 @@ describe("#1124 — a WALK-MARK bench survives the nominal's recovery", () => {
     clock += 11 * 60_000; // past the first rung (10 min)
 
     expect((await resolveTransientStep("opus"))?.stepIndex).toBe(0); // probeable again
-    onNominalSuccess("opus"); // a later recovery drops the expired record outright
+    onNominalSuccess("opus"); // since #1631 the expired record is KEPT, still non-binding
     expect((await resolveTransientStep("opus"))?.stepIndex).toBe(0);
   });
 
-  it("(c2) a walk mark whose TTL lapsed is dropped by the reset — a later wall starts a fresh ladder", async () => {
+  it("(c2) a walk mark whose TTL lapsed is KEPT — a later wall climbs the ladder", async () => {
+    // #1631: this pin used to read "expired: dropped like any other record",
+    // and the drop was the DEFECT: the episode count went with the record, so
+    // `markStepFailed` saw `prev.count === 0` and wrote `count: 1` again —
+    // the ladder `[10m, 30m, 1h, 4h, 24h]` never climbed and the step stayed
+    // on rung 1 all day (hub, 09/12 21:10Z → 10/12 00:10Z: 49 + 39 SAME
+    // episodes on the two dead steps, one single climb).
+    //
+    // The record is now kept whatever its TTL. That changes the COUNT of the
+    // next episode, not the PROBABILITY of the step: an expired record is
+    // already non-binding, so the step stays probeable exactly as before.
     markStepFailed("opus", 0, "walk step 0 quota wall (402)", undefined, WALK_MARK);
     onNominalSuccess("opus"); // still binding: the bench is kept
     clock += 11 * 60_000; // the first rung lapses
-    onNominalSuccess("opus"); // expired: dropped like any other record
+    onNominalSuccess("opus"); // expired: KEPT, with its count
 
-    // A later wall on the same step is a NEW episode — the first rung (10 min),
-    // not an escalated 30-min one. Servability alone cannot see this (the
-    // readers adjudicate by TTL at read time); the re-probe horizon can.
+    // A later wall on the same step is the NEXT episode of the kept count —
+    // the second rung (30 min), not a fresh first one (10 min). Servability
+    // alone cannot see this (the readers adjudicate by TTL at read time); the
+    // re-probe horizon can.
     markStepFailed("opus", 0, "walk step 0 walled again", undefined, WALK_MARK);
-    expect(earliestWalledReprobeAt("opus")!.getTime() - Date.now()).toBe(10 * 60_000);
+    expect(earliestWalledReprobeAt("opus")!.getTime() - Date.now()).toBe(30 * 60_000);
   });
 
   it("(d) the ARMED resolution skips the walk-marked step the same way — one record, both readers", () => {
@@ -278,5 +316,481 @@ describe("#1124 — a WALK-MARK bench survives the nominal's recovery", () => {
     onNominalSuccess("opus");
     // The bench is now an ordinary one: the nominal's recovery clears it.
     expect((await resolveTransientStep("opus"))?.stepIndex).toBe(0);
+  });
+});
+
+// ── #1631 — a WALK-MARK bench climbs its ladder ────────────────────────────────
+//
+// The bench's TTL condition was the defect (#1631). `resetAllStepFailures` kept
+// a walk-marked record only while its TTL still bound, so the next nominal
+// success — seconds later on a busy hub — replaced an EXPIRED record with
+// `{ count: 0 }`, and the EPISODE COUNT went with it. `markStepFailed` then
+// saw `prev.count === 0` and wrote `count: 1`: the ladder
+// `[10m, 30m, 1h, 4h, 24h]` never climbed, and every walk re-paid the dead
+// round-trip on that step, all day.
+//
+// Measured on the hub, 09/12 21:10Z → 10/12 00:10Z: sonnet[0] (Mistral GLM)
+// and sonnet[1] (Kimi) took 49 and 39 SAME episodes on the 10-min rung; the
+// single climb to 30 min happened inside the z.ai 1308 wall, when the nominal
+// had no success to erase the record.
+//
+// The pins below read the ladder through the RE-PROBE HORIZON
+// (`earliestWalledReprobeAt`), because that is what an operator reads: the
+// readers themselves adjudicate servability by TTL at read time, so
+// servability alone cannot see the count.
+describe("#1631 — a WALK-MARK bench climbs its ladder", () => {
+  const realNow = Date.now;
+  let clock = 1_000_000;
+  const WALK_MARK = { concrete: "qwen-token-plan@qwen3.8-max", walkMark: true } as const;
+
+  /** The bench's re-probe horizon, in minutes. */
+  function horizonMin(): number {
+    return (earliestWalledReprobeAt("opus")!.getTime() - Date.now()) / 60_000;
+  }
+
+  beforeEach(() => {
+    clock = 1_000_000;
+    Date.now = () => clock;
+    initFailover({ ...OPUS_CASCADE, CLAUDISH_FAILOVER_ACTIVE: "opus" });
+  });
+  afterEach(() => {
+    Date.now = realNow;
+  });
+
+  it("(1) an elapsed bench + a nominal success + a failed re-probe → count=2, ttl=30min", () => {
+    markStepFailed("opus", 0, "walk step 0 quota wall (402)", undefined, WALK_MARK);
+    clock += 11 * 60_000; // the 10-min rung lapses
+    onNominalSuccess("opus"); // the nominal recovers — the record SURVIVES it
+
+    // The step is probeable again: an EXPIRED record was never binding, so
+    // nothing is walled and the horizon is empty. That is unchanged by the
+    // fix — keeping the record changes the COUNT, not the probability.
+    expect(earliestWalledReprobeAt("opus")).toBeUndefined();
+
+    markStepFailed("opus", 0, "walk step 0 walled again", undefined, WALK_MARK);
+
+    // RED before the fix: 10 (a fresh count=1 episode) — the ladder never
+    // climbed and the step stayed on rung 1 all day.
+    expect(horizonMin()).toBe(30);
+  });
+
+  // The two pins below were added on the v15 port (measured, mutant bench): since
+  // #1826 an expired walk-mark record that went through the erasure path comes
+  // back as a `gapErased` marker carrying `erasedCount` — the count survives the
+  // wipe, so (c2) and (1)-(3) stay green with the TTL condition restored. What
+  // the erasure path still betrays is the record's identity: an erased record is
+  // announced (#1836 line), a KEPT one is not — and the guard is on its own,
+  // independent of #1826's switch.
+  it("(1b) the kept record is KEPT WHOLE — an ELAPSED walk mark is not erased: no [Failover] reset line (#1836)", () => {
+    markStepFailed("opus", 0, "walk step 0 quota wall (402)", undefined, WALK_MARK);
+    clock += 11 * 60_000; // the 10-min rung lapses
+    const writes = captureStderr(() => onNominalSuccess("opus"));
+    expect(writes.filter((w) => w.includes("[Failover] reset")).length).toBe(0);
+  });
+
+  it("(4) the guard owes nothing to #1826's switch: with CLAUDISH_FAILOVER_GAP_STAMP=0 an elapsed bench still climbs", () => {
+    process.env.CLAUDISH_FAILOVER_GAP_STAMP = "0";
+    try {
+      markStepFailed("opus", 0, "walk step 0 quota wall (402)", undefined, WALK_MARK);
+      clock += 11 * 60_000;
+      onNominalSuccess("opus"); // with the switch off an expired non-walk record is wiped plain
+      markStepFailed("opus", 0, "walk step 0 walled again", undefined, WALK_MARK);
+      expect(horizonMin()).toBe(30); // the kept count — the walk-mark guard is not a gap marker
+    } finally {
+      delete process.env.CLAUDISH_FAILOVER_GAP_STAMP;
+    }
+  });
+
+  it("(2) the ladder climbs to its last rung (24h) after five episodes", () => {
+    const LADDER = [10, 30, 60, 240, 1440]; // BACKOFF_MS in minutes
+
+    for (let episode = 0; episode < LADDER.length; episode++) {
+      markStepFailed("opus", 0, `walk step 0 episode ${episode + 1}`, undefined, WALK_MARK);
+      expect(horizonMin()).toBe(LADDER[episode]);
+      // The bench lapses, then the nominal recovers — the case that used to
+      // erase the count. The step is probeable again, but its COUNT survives.
+      clock += (LADDER[episode] + 1) * 60_000;
+      onNominalSuccess("opus");
+    }
+
+    // A sixth episode stays on the last rung (the ladder does not grow).
+    markStepFailed("opus", 0, "walk step 0 episode 6", undefined, WALK_MARK);
+    expect(horizonMin()).toBe(1440);
+  });
+
+  it("(3) the step's OWN success clears the bench to zero", () => {
+    markStepFailed("opus", 0, "walk step 0 quota wall (402)", undefined, WALK_MARK);
+    clock += 11 * 60_000;
+    onNominalSuccess("opus");
+    markStepFailed("opus", 0, "walk step 0 walled again", undefined, WALK_MARK);
+    expect(horizonMin()).toBe(30); // the count had climbed
+
+    // The step itself answers: its own success is the evidence that clears it.
+    resetStepSuccess("opus", 0);
+
+    markStepFailed("opus", 0, "walk step 0 walled after its own success", undefined, WALK_MARK);
+    expect(horizonMin()).toBe(10); // back to the FIRST rung
+  });
+});
+
+// ── #1826 — a disarm-probe gap erases the evidence ─────────────────────────────
+//
+// `onNominalSuccess` ends with `resetAllStepFailures` whenever no bucket wall
+// is live. Each time an auto-arm's TTL elapses there is a gap of a few seconds
+// (`DISARMED … → probing nominals`) in which exactly that holds: any nominal
+// success of the role — a SIBLING bucket's included — then wipes an ARMED
+// episode's records while its steps are still dead. Wiped to `{ count: 0 }`,
+// a record read as "never failed": `resetStepSuccess` returned on `count === 0`,
+// the step's next successes never wrote the #619 stamp, and the sessions
+// pinned deeper rode the PAYG tail until they went idle. Hub 20/12
+// 04:07:50→04:07:55Z: 8 pins held ~1 h 25 after step 2 served again — 697 PAYG
+// requests, 3 sessions (issue #1826).
+//
+// The scenario below rebuilds that shape. The pinned session's bucket is
+// glm-coding; the gap success is Terra's. `armFailover` voids the bucket's
+// nominal stamp, so after the re-arm only the STEP plane can bring the pin
+// back — which is why the hub saw `yielded — nominal recovered` at 05:30Z
+// (the real recovery) and never a `#619` line in between.
+describe("#1826 — a record wiped inside a disarm-probe gap still stamps #619 and keeps its ladder count", () => {
+  const ENV = {
+    CLAUDISH_FAILOVER_SONNET: "vllm@swift-1.5-27b>ds@deepseek-v4-flash>ds@deepseek-payg",
+    CLAUDISH_FAILOVER_SONNET_LABEL: "swift>Flash>PAYG",
+    CLAUDISH_FAILOVER_AUTO: "1",
+  } as NodeJS.ProcessEnv;
+  const GAP_BUCKET = "glm-coding";
+  const realNow = Date.now;
+  let clock = 1_000_000;
+
+  /** The bench's re-probe horizon, in minutes (`earliestWalledReprobeAt`) —
+   * the readers adjudicate servability by TTL at read time, so servability
+   * alone cannot see the count (the #1631 lesson). */
+  function reprobeHorizonMin(): number | undefined {
+    const at = earliestWalledReprobeAt("sonnet");
+    return at === undefined ? undefined : Math.round((at.getTime() - Date.now()) / 60_000);
+  }
+
+  /** The hub's 04:07Z minute: armed episode → a session pinned to the PAYG tail
+   * (steps 0 and 1 died) → the arm TTL elapses (DISARMED, probing nominals) → a
+   * SIBLING bucket's nominal success inside the gap (`resetAllStepFailures`) →
+   * the re-arm 2 s later → step 0's re-probe fails again → step 1's FIRST
+   * success since the gap reset. Leaves the pin on step 2 and the grace running. */
+  function disarmGap(): void {
+    expect(armFailover("sonnet", "walled", GAP_BUCKET)).toBe(true); // armed — 10-min TTL
+    expect(resolveFailoverTargetForSession("sonnet", "sess-GAP", GAP_BUCKET).stepIndex).toBe(0); // pinned to step 0
+    markStepFailed("sonnet", 0, "step 0 walled"); // count 1, bench 10 min
+    expect(resolveFailoverTargetForSession("sonnet", "sess-GAP", GAP_BUCKET).stepIndex).toBe(1); // advances, re-pins at 1
+    markStepFailed("sonnet", 1, "step 1 walled"); // count 1, bench 10 min
+    expect(resolveFailoverTargetForSession("sonnet", "sess-GAP", GAP_BUCKET).stepIndex).toBe(2); // the PAYG tail
+    expect(getSessionDwellPinForTests("sonnet", "sess-GAP")?.stepIndex).toBe(2);
+    // The session keeps talking across the arm TTL — each resolve renews the
+    // pin. An idle pin would lapse on its own, which is not the defect: the
+    // riders were the fleet's busiest sessions.
+    for (let i = 0; i < 3; i++) {
+      clock += 3 * 60 * 1000;
+      expect(resolveFailoverTargetForSession("sonnet", "sess-GAP", GAP_BUCKET).stepIndex).toBe(2);
+    }
+    clock += 7 * 60 * 1000 + 1_000; // +10 min: the arm TTL elapses → the gap opens
+    onNominalSuccess("sonnet", "terra"); // a SIBLING bucket's success, inside the gap → resetAllStepFailures
+    expect(armFailover("sonnet", "still refused", GAP_BUCKET)).toBe(true); // re-armed
+    markStepFailed("sonnet", 0, "step 0 still walled"); // step 0's re-probe fails again
+    clock += 2_000;
+    resetStepSuccess("sonnet", 1); // step 1 serves again — its FIRST success since the gap reset
+  }
+
+  beforeEach(() => {
+    clock = 1_000_000;
+    Date.now = () => clock;
+    initFailover(ENV);
+  });
+  afterEach(() => {
+    Date.now = realNow;
+    delete process.env.CLAUDISH_FAILOVER_GAP_STAMP;
+  });
+
+  it("#1826: a mark erased inside a disarm gap still stamps the step's first success — the pin yields", () => {
+    let back = { step: null, stepIndex: -99 } as ReturnType<typeof resolveFailoverTargetForSession>;
+    const writes = captureStderr(() => {
+      disarmGap();
+      expect(resolveFailoverTargetForSession("sonnet", "sess-GAP", GAP_BUCKET).stepIndex).toBe(2); // inside the grace: held
+      clock += 60_000;
+      expect(resolveFailoverTargetForSession("sonnet", "sess-GAP", GAP_BUCKET).stepIndex).toBe(2);
+      clock += 61_000; // the grace (2 min) has elapsed
+      back = resolveFailoverTargetForSession("sonnet", "sess-GAP", GAP_BUCKET);
+    });
+    // The wipe itself is unchanged — both steps were probeable again at once —
+    // and the ladder crossed the gap: step 0's re-probe is its SECOND episode.
+    expect(
+      writes.some((w) => w.includes("step sonnet[0] (swift) walled — count=2 ttl=30min"))
+    ).toBe(true);
+    expect(back.stepIndex).toBe(1); // RED before the fix: 2 — the stamp was never written
+    expect(back.step?.target).toBe("ds@deepseek-v4-flash");
+    expect(getSessionDwellPinForTests("sonnet", "sess-GAP")?.stepIndex).toBe(1); // re-pinned there
+    const yields = writes.filter(
+      (w) => w.includes("DWELL sonnet") && w.includes("yielded — step 1 (Flash) recovered")
+    );
+    expect(yields.length).toBe(1); // the #619 line the hub never logged
+  });
+
+  it("#1826: two marks separated by a gap reset climb the ladder — they do not restart at 1", () => {
+    captureStderr(() => {
+      markStepFailed("sonnet", 0, "dead"); // count 1, bench 10 min
+      clock += 10 * 60 * 1000 + 1; // the bench elapsed
+      markStepFailed("sonnet", 0, "dead again"); // count 2, bench 30 min — a new episode
+      clock += 30 * 60 * 1000 + 1;
+      resetAllStepFailures("sonnet"); // the gap
+    });
+    expect(reprobeHorizonMin()).toBeUndefined(); // wiped = probeable, exactly as before the fix
+    const writes = captureStderr(() => markStepFailed("sonnet", 0, "dead at the re-arm probe"));
+    expect(writes.some((w) => w.includes("step sonnet[0] (swift) walled — count=3"))).toBe(true); // RED before: count=1
+    expect(reprobeHorizonMin()).toBe(60); // the third rung, not the first
+    // The step's OWN success clears everything — the kept count included.
+    captureStderr(() => resetStepSuccess("sonnet", 0));
+    captureStderr(() => markStepFailed("sonnet", 0, "dead after its own success"));
+    expect(reprobeHorizonMin()).toBe(10); // back to the FIRST rung
+  });
+
+  it("#1826 (#625 holds): a step that NEVER failed still never stamps — across a gap reset too", () => {
+    const writes = captureStderr(() => {
+      expect(armFailover("sonnet", "wall")).toBe(true);
+      // Pins at step 1 because THIS request skipped step 0 (#431) — step 0 never failed.
+      expect(
+        resolveFailoverTargetForSession("sonnet", "sess-N", undefined, new Set([0])).stepIndex
+      ).toBe(1);
+      markStepFailed("sonnet", 2, "payg walled"); // another step's record, so the reset has something to erase
+      resetAllStepFailures("sonnet"); // the gap
+      // Review R-A3: the stamp must POST-DATE the pin, or `stamp <= pinnedAt`
+      // alone would keep this test green with the #625 guard removed (mutant MP).
+      clock += 60_000;
+      resetStepSuccess("sonnet", 0); // step 0 serves — it never had a record, erased or not
+    });
+    expect(getSessionDwellPinForTests("sonnet", "sess-N")?.stepIndex).toBe(1);
+    clock += 3 * 60 * 1000; // past the grace
+    expect(resolveFailoverTargetForSession("sonnet", "sess-N").stepIndex).toBe(1); // held — nothing to yield to
+    expect(writes.filter((w) => w.includes("yielded")).length).toBe(0);
+  });
+
+  it("#1826: kill switch CLAUDISH_FAILOVER_GAP_STAMP=0 restores the pre-fix behavior", () => {
+    process.env.CLAUDISH_FAILOVER_GAP_STAMP = "0";
+    try {
+      const writes = captureStderr(() => {
+        disarmGap();
+        // Each resolve renews the pin — the session keeps talking, so only the
+        // #619 branch (never an expired dwell) can move it.
+        expect(resolveFailoverTargetForSession("sonnet", "sess-GAP", GAP_BUCKET).stepIndex).toBe(2); // inside the grace
+        clock += 60_000;
+        expect(resolveFailoverTargetForSession("sonnet", "sess-GAP", GAP_BUCKET).stepIndex).toBe(2);
+        clock += 61_000; // the grace (2 min) has elapsed
+        expect(resolveFailoverTargetForSession("sonnet", "sess-GAP", GAP_BUCKET).stepIndex).toBe(2); // still held — never yields
+      });
+      expect(
+        writes.some((w) => w.includes("step sonnet[0] (swift) walled — count=1 ttl=10min"))
+      ).toBe(true); // the ladder restarted
+      expect(writes.filter((w) => w.includes("yielded — step")).length).toBe(0);
+    } finally {
+      delete process.env.CLAUDISH_FAILOVER_GAP_STAMP;
+    }
+  });
+
+  // ── #1826 review pins (ai-01, comment 7892793335; requested by the merger's CR 7893258722) ──
+  // Each one fails under its own mutant on the head it was proposed against.
+
+  // R-A1 — kills MI. The erased record is left whole by a second reset.
+  it("#1826 (review): two resets with NO mark and NO success between keep the count", () => {
+    captureStderr(() => {
+      markStepFailed("sonnet", 0, "dead"); // count 1
+      clock += 10 * 60 * 1000 + 1;
+      markStepFailed("sonnet", 0, "dead again"); // count 2
+      resetAllStepFailures("sonnet"); // erasedCount 2
+      clock += 5 * 60 * 1000;
+      resetAllStepFailures("sonnet"); // left whole
+    });
+    expect(reprobeHorizonMin()).toBeUndefined(); // still non-binding
+    const writes = captureStderr(() => markStepFailed("sonnet", 0, "re-probe after two resets"));
+    expect(writes.filter((w) => w.includes("step sonnet[0] (swift) walled")).length).toBe(1);
+    expect(writes.some((w) => w.includes("step sonnet[0] (swift) walled — count=3"))).toBe(true);
+  });
+
+  // R-A2 — kills MN. The SECOND step-0 line is the one that speaks.
+  it("#1826 (review): with the switch OFF the ladder restarts at the re-arm probe", () => {
+    process.env.CLAUDISH_FAILOVER_GAP_STAMP = "0";
+    try {
+      const writes = captureStderr(() => {
+        disarmGap();
+      });
+      const step0 = writes.filter((w) => w.includes("step sonnet[0] (swift) walled"));
+      expect(step0.length).toBe(2);
+      expect(step0[1]).toContain("count=1 ttl=10min (step 0 still walled)");
+    } finally {
+      delete process.env.CLAUDISH_FAILOVER_GAP_STAMP;
+    }
+  });
+
+  // ── #1836 — review note 6: the reset says so, once, with the role and the count.
+  it("#1836: a reset that erases records logs ONE [Failover] line (role + count); a reset with nothing to erase logs none", () => {
+    const none = captureStderr(() => resetAllStepFailures("sonnet")); // no record at all
+    expect(none.filter((w) => w.includes("[Failover] reset")).length).toBe(0);
+    captureStderr(() => {
+      markStepFailed("sonnet", 0, "dead"); // count 1 → erased
+      markStepFailed("sonnet", 1, "dead"); // count 1 → erased
+    });
+    const writes = captureStderr(() => resetAllStepFailures("sonnet"));
+    const lines = writes.filter((w) => w.includes("[Failover] reset"));
+    expect(lines.length).toBe(1); // exactly one, for TWO erased records
+    expect(lines[0]).toContain("reset sonnet: erased 2 step records");
+    // Nothing left to erase (both records are already `gapErased`, left
+    // whole) → no line.
+    const again = captureStderr(() => resetAllStepFailures("sonnet"));
+    expect(again.filter((w) => w.includes("[Failover] reset")).length).toBe(0);
+  });
+
+  // #1836 (ai-01 first-reader review 7902601956, proposed): the count is
+  // RECORDS erased — not episodes, and a walk-mark record is kept and never
+  // counted; the switch-off wipe leaves no marker and says nothing; ONE record
+  // is singular.
+  it("#1836 (review): erased counts records, not episodes nor walk-marks; switch off says nothing; one record is singular", () => {
+    captureStderr(() => {
+      markStepFailed("sonnet", 0, "dead"); // count 1
+      clock += 10 * 60 * 1000 + 1;
+      markStepFailed("sonnet", 0, "dead again"); // count 2 — a second EPISODE, still ONE record
+      markStepFailed("sonnet", 1, "dead"); // count 1 — a second record
+      markStepFailed("sonnet", 2, "plan wall", undefined, { walkMark: true }); // kept, never counted
+    });
+    const writes = captureStderr(() => resetAllStepFailures("sonnet"));
+    const lines = writes.filter((w) => w.includes("[Failover] reset"));
+    expect(lines.length).toBe(1);
+    expect(lines[0]).toContain(
+      "[Failover] reset sonnet: erased 2 step records — gapErased marker left (count kept)"
+    );
+    // ONE record erased → the singular.
+    const one = captureStderr(() => {
+      markStepFailed("sonnet", 1, "dead");
+      resetAllStepFailures("sonnet");
+    });
+    expect(one.filter((w) => w.includes("[Failover] reset")).map((w) => w.trim())).toEqual([
+      "[claudish] [Failover] reset sonnet: erased 1 step record — gapErased marker left (count kept)",
+    ]);
+    // Switch OFF: no marker is left, so nothing is said.
+    process.env.CLAUDISH_FAILOVER_GAP_STAMP = "0";
+    try {
+      const off = captureStderr(() => {
+        markStepFailed("sonnet", 1, "dead");
+        resetAllStepFailures("sonnet");
+      });
+      expect(off.filter((w) => w.includes("[Failover] reset")).length).toBe(0);
+    } finally {
+      delete process.env.CLAUDISH_FAILOVER_GAP_STAMP;
+    }
+  });
+});
+
+// ── #1883 — a wall that is a window of a few hours stays on the first rung ────
+//
+// Hub 2026-12-22: Kimi walled its 5-hour window at 06:03Z, the body named no
+// date, the ladder went 10 → 30 → 60 → 240 min and closed the step until 11:44Z
+// while a direct call answered 200 at 11:30Z. The overflow was served by PAYG.
+describe("#1883 — a short rolling window never climbs the ladder", () => {
+  const realNow = Date.now;
+  let clock = 1_000_000;
+  const SHORT = { shortWindow: true } as const;
+  const KIMI_5H_WALL =
+    '{"error":{"type":"invalid_request_error","message":"You\'ve reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends. To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/membership/subscription?tab=quota"}}';
+
+  /** The bench's re-probe horizon, in minutes. */
+  function horizonMin(): number {
+    return (earliestWalledReprobeAt("opus")!.getTime() - Date.now()) / 60_000;
+  }
+
+  beforeEach(() => {
+    clock = 1_000_000;
+    Date.now = () => clock;
+    initFailover({ ...OPUS_CASCADE, CLAUDISH_FAILOVER_ACTIVE: "opus" });
+  });
+  afterEach(() => {
+    Date.now = realNow;
+    delete process.env.CLAUDISH_FAILOVER_SHORT_WINDOW;
+  });
+
+  it("reads the two wordings the providers send, and only a window of a few hours", () => {
+    expect(namesShortWindow(KIMI_5H_WALL)).toBe(true);
+    expect(
+      namesShortWindow(
+        "Usage limit reached for 5 hour. Your limit will reset at 2026-12-22 20:38:24"
+      )
+    ).toBe(true);
+    expect(namesShortWindow("You've reached your 12-hour usage limit.")).toBe(true);
+    // Longer meters keep the exponential ladder.
+    expect(namesShortWindow("You've reached your 24-hour usage limit.")).toBe(false);
+    expect(namesShortWindow("You've reached your 0-hour usage limit.")).toBe(false);
+    expect(namesShortWindow("You've reached your weekly (7-day) usage limit.")).toBe(false);
+    expect(
+      namesShortWindow(
+        "Your token-plan 1-month quota has been exhausted. The quota will reset at 01-11 16:00:00 UTC."
+      )
+    ).toBe(false);
+    // An hour count in prose is not a window.
+    expect(namesShortWindow("Too many requests, try again in 2 hours.")).toBe(false);
+    expect(namesShortWindow("")).toBe(false);
+  });
+
+  it("the kill switch is read on every call", () => {
+    process.env.CLAUDISH_FAILOVER_SHORT_WINDOW = "0";
+    expect(namesShortWindow(KIMI_5H_WALL)).toBe(false);
+    process.env.CLAUDISH_FAILOVER_SHORT_WINDOW = "";
+    expect(namesShortWindow(KIMI_5H_WALL)).toBe(true);
+  });
+
+  it("every refused re-probe of the same window benches 10 min (was 10, 30, 60, 240)", () => {
+    for (let probe = 0; probe < 6; probe++) {
+      markStepFailed("opus", 0, `5-hour window, probe ${probe + 1}`, undefined, SHORT);
+      expect(horizonMin()).toBe(10);
+      expect(resolveFailoverTarget("opus").stepIndex).toBe(1);
+      clock += 10 * 60_000;
+      expect(resolveFailoverTarget("opus").stepIndex).toBe(0); // probeable again
+    }
+  });
+
+  it("control: the same six refusals without the flag climb the ladder", () => {
+    for (const rung of [10, 30, 60, 240, 1440, 1440]) {
+      markStepFailed("opus", 0, "silent wall");
+      expect(horizonMin()).toBe(rung);
+      clock += rung * 60_000;
+    }
+  });
+
+  it("thirty refused probes of one window leave the NEXT unrelated failure on rung 2, not on the 24 h cap", () => {
+    for (let probe = 0; probe < 30; probe++) {
+      markStepFailed("opus", 0, "5-hour window", undefined, SHORT);
+      clock += 10 * 60_000;
+    }
+    markStepFailed("opus", 0, "HTTP 502", undefined, { nonQuota: true });
+    expect(horizonMin()).toBe(30);
+  });
+
+  it("a count climbed by another class is kept, and still bounded to 10 min by the flag", () => {
+    markStepFailed("opus", 0, "silent wall");
+    clock += 10 * 60_000;
+    markStepFailed("opus", 0, "silent wall");
+    clock += 30 * 60_000;
+    markStepFailed("opus", 0, "5-hour window", undefined, SHORT);
+    expect(horizonMin()).toBe(10);
+    clock += 10 * 60_000;
+    markStepFailed("opus", 0, "silent wall"); // count 2 was kept → rung 3
+    expect(horizonMin()).toBe(60);
+  });
+
+  it("a reset the body names still holds the step until that instant", () => {
+    markStepFailed("opus", 0, "GLM window", new Date(clock + 3 * 3600_000), SHORT);
+    expect(horizonMin()).toBe(180);
+    clock += 2 * 3600_000;
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(1); // held, 10 min long gone
+    clock += 3600_000;
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(0);
+  });
+
+  it("a NON-quota death never takes the flag, whatever its body says", () => {
+    markStepFailed("opus", 0, "HTTP 500", undefined, { nonQuota: true, shortWindow: true });
+    clock += 10 * 60_000;
+    markStepFailed("opus", 0, "HTTP 500", undefined, { nonQuota: true, shortWindow: true });
+    expect(horizonMin()).toBe(30);
   });
 });

@@ -38,6 +38,7 @@ import {
   isQuotaExhaustion,
   isWiringError,
   markStepFailed,
+  namesShortWindow,
   onNominalRefusal,
   onNominalSuccess,
   parseResetAtFromBody,
@@ -3004,7 +3005,11 @@ export async function createProxyServer(
                 walk.stepIndex,
                 walkWhy,
                 parseResetAtFromBody(firstAttempt.errBody),
-                { concrete: walk.concrete, walkMark: true }
+                {
+                  concrete: walk.concrete,
+                  walkMark: true,
+                  shortWindow: namesShortWindow(firstAttempt.errBody),
+                }
               );
               log(
                 `[Failover] WALK-MARK ${walkRole} step ${walk.stepIndex} (${walk.concrete}) quota-class ${firstAttempt.status}`,
@@ -3190,8 +3195,12 @@ export async function createProxyServer(
       } else {
         // #274 delegated bookkeeping: exactly one increment per failure on each
         // side, and the owning side records the wall in ITS OWN vocabulary.
+        // #1883: a body that names a window of a few hours marks BOTH sides on
+        // the first rung.
+        const shortWindow = namesShortWindow(errBody);
         markStepFailed(role, stepIndex, reason, parseResetAtFromBody(errBody), {
           concrete: delegation?.concrete ?? resolved.step?.target,
+          shortWindow,
         });
         if (delegation) {
           if (delegation.owner.nominal) {
@@ -3210,6 +3219,7 @@ export async function createProxyServer(
               parseResetAtFromBody(errBody),
               {
                 concrete: delegation.concrete,
+                shortWindow,
               }
             );
           }

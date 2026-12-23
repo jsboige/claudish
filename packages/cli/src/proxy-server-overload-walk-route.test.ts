@@ -132,6 +132,21 @@ function concurrencyRefusal429(): Response {
   );
 }
 
+/** #1883 — Kimi Coding's 5-hour wall, verbatim: HTTP 403, a window, no date.
+ *  Stub key: endpointStatus[ep] = 4035. */
+function kimiFiveHour403(): Response {
+  return new Response(
+    JSON.stringify({
+      error: {
+        type: "invalid_request_error",
+        message:
+          "You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends. To continue now, purchase extra usage or upgrade your plan",
+      },
+    }),
+    { status: 403, headers: { "content-type": "application/json" } }
+  );
+}
+
 const SANDBOX_ENV_KEYS = [
   "ZAI_API_KEY",
   "ZAI_CODING_API_KEY",
@@ -457,6 +472,7 @@ beforeEach(() => {
     // #781: `1302` is a stub-only key — the refusal is an HTTP 429 whose body
     // carries the 1302 code, never an HTTP status of its own.
     if (status === 1302) return concurrencyRefusal429();
+    if (status === 4035) return kimiFiveHour403();
     return new Response(errorBodyFor(status), {
       status,
       headers: { "content-type": "application/json" },
@@ -1256,6 +1272,11 @@ describe("#1124 — the walk's rung-0 quota wall benches the rung, not the role"
           l.includes("quota-class 402")
       )
     ).toBe(true);
+    // #1883 (negative side): a plain 402 names no window — the WALK-MARK site
+    // passes the flag only for a body that does. W35b is the positive side.
+    const w35Mark = failoverLog.find((l) => l.includes("[Failover] step sonnet[0]"));
+    expect(w35Mark).toBeDefined();
+    expect(w35Mark).not.toContain("short-window");
     expect(isFailoverActive("sonnet")).toBe(false);
     expect(isBucketWalled(providerBucketOf(SONNET_NOMINAL))).toBe(false);
     const r2 = await postMessage({ model: "claude-sonnet-5" });
@@ -1265,6 +1286,18 @@ describe("#1124 — the walk's rung-0 quota wall benches the rung, not the role"
     expect(calls.s1).toBe(1);
     expect(isFailoverActive("sonnet")).toBe(false);
     expect(isBucketWalled(providerBucketOf(SONNET_NOMINAL))).toBe(false);
+  }, 30_000);
+
+  test("W35b (#1883): a walk step refusing on its 5-hour window is WALK-MARKed on the first rung", async () => {
+    await spin();
+    armCascade();
+    endpointStatus.nm = 1302;
+    endpointStatus.s0 = 4035;
+    expect((await postMessage({ model: "claude-sonnet-5" })).status).toBe(429);
+    expect(failoverLog.some((l) => l.includes("[Failover] WALK-MARK sonnet step 0"))).toBe(true);
+    const marks = failoverLog.filter((l) => l.includes("[Failover] step sonnet[0]"));
+    expect(marks.length).toBe(1);
+    expect(marks[0]).toContain("ttl=10min short-window");
   }, 30_000);
 
   // CR blocking 1 (#1125 c.7034073287): the negative side of the quota/transport
