@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""How full each subscription plan is, and when it will hit its wall, read from the providers' own APIs.
+"""How full each subscription plan is, when it will hit its wall, and what DeepSeek costs, read from the
+providers' own APIs.
 
-No browser: z.ai, MiniMax and Kimi are asked from inside the hub container, which already holds their
-keys; the key never leaves it. OpenAI comes from the hub's `/health` (`codexUsage`). Each run appends its
-readings to `~/.claudish/plan-quotas.jsonl`, and that history gives two things a single reading cannot:
-the pace of the last hours with the time of the wall it leads to, and a counter that went down before its
-announced reset (a gift from the provider, or a reset card).
+No browser: z.ai, MiniMax, Kimi and DeepSeek are asked from inside the hub container, which already holds
+their keys; the key never leaves it. OpenAI comes from the hub's `/health` (`codexUsage`). Each run appends
+its readings to `~/.claudish/plan-quotas.jsonl`, and that history gives three things a single reading cannot:
+the pace of the last hours with the time of the wall it leads to; a counter that went down before its
+announced reset (a gift from the provider, or a reset card); and the money spent on DeepSeek, which has no
+plan: the falls of its balance, whoever spent them (#1940).
 
 Hub seat only. Exit 0: every plan answered. 1: at least one did not, and it is named. 2: no hub to ask."""
 import argparse
@@ -25,9 +27,14 @@ CONTAINER = 'claudish-proxy'
 SAME_RESET_S = 600
 # The pace needs this much time between its first and last reading: percents are whole numbers.
 MIN_SPAN_S = 1200
+# The task reads every half hour: a window whose first reading comes later than this is not whole.
+LATE_START_H = 1
+SPEND_HOURS = (24, 168)
+# About one bad day of overflow: under this, the balance may not last until someone looks again.
+LOW_BALANCE = 60
 
 # Runs in the container (`node` there is bun's, which reads no script on stdin). Prints one JSON line per plan: a payload, or an error. Never a key: the
-# three endpoints echo none, and a text that would carry one is masked before it is printed.
+# four endpoints echo none, and a text that would carry one is masked before it is printed.
 READER = r"""
 const cfg = JSON.parse(require('fs').readFileSync('/root/.claudish/config.json', 'utf8'));
 const key = (name) => {
@@ -38,6 +45,7 @@ const PLANS = [
   ['zai', ['ZAI_API_KEY', 'GLM_CODING_API_KEY'], 'https://api.z.ai/api/monitor/usage/quota/limit', (k) => k],
   ['minimax', ['MINIMAX_CODING_API_KEY'], 'https://api.minimax.io/backend/account/token_plan/remains_percent', (k) => 'Bearer ' + k],
   ['kimi', ['KIMI_CODING_API_KEY'], 'https://api.kimi.com/coding/v1/usages', (k) => 'Bearer ' + k],
+  ['deepseek', ['DEEPSEEK_API_KEY'], 'https://api.deepseek.com/user/balance', (k) => 'Bearer ' + k],
 ];
 (async () => {
   for (const [plan, names, url, auth] of PLANS) {
@@ -128,7 +136,13 @@ def read_openai(health):
     return found
 
 
-READERS = {'zai': read_zai, 'minimax': read_minimax, 'kimi': read_kimi, 'openai': read_openai}
+def read_deepseek(payload):
+    dollars = next(b for b in payload['balance_infos'] if b['currency'] == 'USD')
+    return [{'plan': 'deepseek', 'window': 'solde', 'balance': float(dollars['total_balance'])}]
+
+
+READERS = {'zai': read_zai, 'minimax': read_minimax, 'kimi': read_kimi, 'openai': read_openai,
+           'deepseek': read_deepseek}
 
 
 def ask(container, health_url):
@@ -181,7 +195,7 @@ def load(path, since):
             try:
                 row = json.loads(line)
                 row['t'] = instant(row['ts'])
-                float(row['used'])
+                float(row['balance'] if row['plan'] == 'deepseek' else row['used'])
             except (KeyError, TypeError, ValueError):
                 continue                    # a torn last line must not cost the whole history
             if row['t'] >= since:
@@ -222,6 +236,31 @@ def outlook(rows, now, hours):
     return pace, last['t'] + dt.timedelta(hours=(100 - last['used']) / pace) if pace > 0 else None
 
 
+def spent(rows, now, hours):
+    """(dollars, hours the readings cover) — the falls of the balance. A rise is a top-up: it counts for nothing,
+    and what was spent between its two readings is lost with it."""
+    rows = [r for r in rows if r['t'] >= now - dt.timedelta(hours=hours)]
+    falls = sum(max(0, a['balance'] - b['balance']) for a, b in zip(rows, rows[1:]))
+    return falls, (rows[-1]['t'] - rows[0]['t']).total_seconds() / 3600
+
+
+def render_spend(rows, now, hours):
+    balance = rows[-1]['balance']
+    lines = ['', f"## DeepSeek, payé à l'usage : solde {balance:.2f} ${' — SOLDE BAS' * (balance < LOW_BALANCE)}", '',
+             '| sur | dépensé | par mois à ce rythme | solde à zéro vers |', '| --- | --- | --- | --- |']
+    for width in sorted({hours, *SPEND_HOURS}):
+        falls, covered = spent(rows, now, width)
+        if covered < width - LATE_START_H:  # the history starts inside: a wider window holds the same readings
+            lines.append(f'| {width:g} h (relevés sur {covered:.1f} h) | {falls:.2f} $ | — | — |')
+            break
+        month = empty = '—'
+        if width >= 24 and falls:
+            month = f'{falls / covered * 720:.0f} $'
+            empty = f'{now + dt.timedelta(hours=balance / falls * covered):%d/%m}'
+        lines.append(f'| {width:g} h | {falls:.2f} $ | {month} | {empty} |')
+    return lines
+
+
 def clock(moment, now):
     if moment is None:
         return '—'
@@ -245,9 +284,12 @@ def verdict(last, pace, wall, now):
 def render(gauges, failed, history, now, hours):
     lines = [f'# Forfaits — {now:%d/%m %H:%MZ}, rythme sur {hours:g} h', '',
              '| forfait | fenêtre | utilisé | points/h | remise à zéro | lecture |', '| --- | --- | --- | --- | --- | --- |']
-    gifts = []
+    gifts, spend = [], []
     for one in gauges:
         rows = [r for r in history if (r['plan'], r['window']) == (one['plan'], one['window'])]
+        if 'balance' in one:
+            spend = render_spend(rows, now, hours)
+            continue
         pace, wall = outlook(rows, now, hours)
         note = f" (vu à {clock(instant(one['seen']), now)})" if one.get('seen') else ''
         lines.append(f"| {one['plan']} | {one['window']} | {one['used']:g} % | {'—' if pace is None else f'{pace:.1f}'} | "
@@ -256,6 +298,7 @@ def render(gauges, failed, history, now, hours):
                   f"{clock(b['t'], now)}, avant la remise à zéro annoncée ({clock(instant(a['reset']), now)})."
                   for a, b in early_resets(rows)]
     lines += [f'| {plan} | — | — | — | — | **NON LU** : {reason} |' for plan, reason in failed.items()]
+    lines += spend
     if gifts:
         lines += ['', '## Compteurs remis à zéro en avance (7 derniers jours)', '', *gifts]
     return '\n'.join(lines) + '\n'

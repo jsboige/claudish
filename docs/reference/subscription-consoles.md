@@ -83,8 +83,19 @@ Exit 1 names the plan that did not answer, or whose answer changed shape, down t
 (`openai #2`) while its neighbour is read; exit 2 means no hub here. An OpenAI percent without its reset is
 refused: a hub image older than #1858 reads the empty slot and says 0 %.
 
+**DeepSeek has no plan, so the same run reads its balance** (#1940) and shows it in a table of its own: dollars
+spent over the pace window, 24 h and 7 days, the month that rhythm leads to, and the day the balance reaches
+zero. The spend is the sum of the falls between two readings, so it holds every consumer of the account, those
+that never cross the hub included; `lane-saturation.py` says which seat. Three limits:
+
+- a rise is a top-up and counts for nothing, and what was spent between the two readings around it is lost;
+- the month and the zero date come from 24 h of readings at least; a window the history does not fill says how
+  many hours it holds, and the wider ones are left out;
+- the balance moves when DeepSeek bills, not at the call: two equal readings a few minutes apart prove nothing.
+
 What it does not see: Anthropic (no API for a subscription's gauge: the console stays the source), Qwen and
-Mistral, and OpenAI's five-hour window. The consoles below remain the reference for those, and for balances.
+Mistral, and OpenAI's five-hour window. The consoles below remain the reference for those, and for the other
+balances.
 
 ## The console profile
 
