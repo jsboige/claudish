@@ -860,7 +860,11 @@ describe("hook chain: budgets, signals and dispatch independence (§4.4.1 / §4.
         },
       ],
     });
-    const res = await f.fetch({ system: "CANCEL" });
+    // A client cancel is the client hanging up. On win32 (bun 1.3.14) `reader.cancel()` does not
+    // close the connection — a server in its own process (Bun.serve or node:net alike) saw
+    // nothing within 4 s — so here the cancel aborts the request itself, which it saw in 2 ms.
+    const client = new AbortController();
+    const res = await f.fetch({ system: "CANCEL" }, { signal: client.signal });
     expect(res.status).toBe(200);
     const reader = res.body!.getReader();
     try {
@@ -872,7 +876,7 @@ describe("hook chain: budgets, signals and dispatch independence (§4.4.1 / §4.
         () => trace(f.ws).some((r) => r.kind === "A-start"),
         "the cancellable rewrite step"
       );
-      await reader.cancel();
+      client.abort();
       await until(
         () => trace(f.ws).some((r) => r.kind === "A-late"),
         "dispatch abort and the discarded late rewrite"

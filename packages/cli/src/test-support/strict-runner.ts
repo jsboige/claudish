@@ -910,19 +910,6 @@ export const STRICT_EXEMPTIONS: readonly StrictExemption[] = [
     reason:
       "its teardown (paneOrphans) runs killLeftovers, which needs a POSIX ps — readProcessTable() is null on win32 and killLeftovers keeps its throw: every afterEach fails at hermetic-env.ts:177 instead of waiting its 15 s orphan budget (41 fail / 25 skip / 0 pass in 81.0 s, down from 775 s)",
   },
-  // #1882 (22/12, win32, measured after the #1849 guard): with the guard in place all 24
-  // chain tests fail in under 2.5 s with `Executable not found in $PATH: "...\fake-claude"`
-  // (errno -4058): the fake-claude wrapper is a `#!/bin/sh` script with no executable
-  // extension, which win32 cannot spawn. 0 pass / 24 fail / 4 todo in 20.6 s. A different
-  // defect from #1849, filed the way #1852 was; output-isolation.blind.test.ts keeps 2 of
-  // its 5 tests with the guard and stays delivered.
-  {
-    file: "packages/cli/src/hooks/blind/chain.blind.test.ts",
-    issue: 1882,
-    platforms: ["win32"],
-    reason:
-      "its proxy launcher cannot spawn the POSIX fake-claude wrapper on win32 — a `#!/bin/sh` script with no executable extension fails ENOENT (errno -4058) — so every test fails at support.ts:345 in under 2.5 s (0 pass / 24 fail / 4 todo in 20.6 s)",
-  },
 ];
 
 const EXEMPTION_FORBIDDEN_CHARS = ["\\", "*", "?", "[", "]", "{", "}", "!"];

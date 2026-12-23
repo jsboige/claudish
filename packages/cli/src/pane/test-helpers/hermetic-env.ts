@@ -95,6 +95,12 @@ export function makePaneTestEnv(extra: Record<string, string> = {}): PaneTestEnv
     CLAUDISH_PANE_ROOT: sockRoot,
     ...extra,
   };
+  // win32 resolves `os.homedir()` from USERPROFILE before HOME, and a child spawned with an
+  // explicit env still receives its parent's USERPROFILE (#1865). Measured again for #1882: with
+  // HOME alone, the hooks journal a blind test reads was written under the parent's profile. On
+  // win32 the hermetic home is USERPROFILE too, so a child's `homedir()` is the hermetic one, as
+  // HOME already makes it on POSIX (where USERPROFILE is not read).
+  if (process.platform === "win32") env.USERPROFILE = home;
   assertHermetic(env);
   const realCwd = realpathSync(cwd);
   return {
@@ -150,8 +156,21 @@ export function newSessionUuid(): string {
   return randomUUID();
 }
 
-/** A CLAUDE_PATH wrapper that runs the fake child in "claude" mode. */
+/**
+ * A CLAUDE_PATH wrapper that runs the fake child in "claude" mode.
+ *
+ * win32 cannot start a file that has no executable extension and no PE header (#1882): the
+ * `#!/bin/sh` script fails ENOENT (errno -4058) before a single test runs. There the wrapper
+ * is a `.cmd` shim instead — the one shape the launcher already starts through the shell
+ * (`claude-runner.ts`: on Windows a CLAUDE_PATH ending in `.cmd` is spawned with a shell).
+ * POSIX keeps the script as it was.
+ */
 export function writeFakeClaudeWrapper(dir: string): string {
+  if (process.platform === "win32") {
+    const cmd = join(dir, "fake-claude.cmd");
+    writeFileSync(cmd, `@"${process.execPath}" "${FAKE_CHILD}" --fake-as-claude %*\r\n`);
+    return cmd;
+  }
   const p = join(dir, "fake-claude");
   writeFileSync(
     p,
