@@ -356,6 +356,83 @@ def test_extract_leaves_minimax_used_absent_when_the_weekly_block_figure_is_unre
     assert "used" not in got, got
 
 
+def test_extract_leaves_minimax_reset_absent_when_the_weekly_countdown_is_unreadable():
+    # #1928 review, P2 1: the "Weekly limit" block prints its figure but no countdown.
+    # `reset` is the WEEKLY countdown or nothing — never the 5-hour one above it.
+    got = tabs.extract([
+        "5-hour limit",
+        "Resets in 2 hr 15 min",
+        "Total quota 100% · 11% used",
+        "Weekly limit",
+        "Total quota 100% · 22% used",
+    ])
+    assert got.get("used") == "22", got
+    assert got.get("used_5h") == "11", got
+    assert "reset" not in got, got
+
+
+def test_extract_leaves_minimax_used_5h_absent_when_the_five_hour_figure_is_unreadable():
+    # #1928 review, P2 2: the 5-hour block is open but carries no readable figure. The
+    # weekly figure below it must not become `used_5h`, nor fall to the 5-hour key.
+    got = tabs.extract([
+        "5-hour limit",
+        "Resets in 2 hr 15 min",
+        "Weekly limit",
+        "Resets in 3 d 14 hr",
+        "Total quota 100% · 22% used",
+    ])
+    assert got.get("used") == "22", got
+    assert got.get("reset") == "3 d 14 h", got
+    assert "used_5h" not in got, got
+
+
+def test_extract_does_not_take_a_used_figure_under_bonus_video_credits_for_the_weekly_share():
+    # #1928 review, P2 3: the "Weekly limit" block stops at "Bonus video credits"; a
+    # "… used" line in that later section is not the plan's weekly share.
+    got = tabs.extract([
+        "5-hour limit",
+        "Resets in 2 hr 15 min",
+        "Total quota 100% · 11% used",
+        "Weekly limit",
+        "Resets in 3 d 14 hr",
+        "Bonus video credits",
+        "Resets in 9 hr 45 min",
+        "Total quota 100% · 40% used",
+    ])
+    assert got.get("used_5h") == "11", got
+    assert got.get("reset") == "3 d 14 h", got
+    assert "used" not in got, got
+
+
+def test_extract_with_only_the_five_hour_header_leaves_used_absent():
+    # #1928 review, P2 4 (a page carrying only one of the two headers): with the
+    # "5-hour limit" header alone the named-block rule is on; the 5-hour figure goes to
+    # `used_5h` and `used` stays ABSENT — the generic `… used` line must not fill it.
+    got = tabs.extract([
+        "Plan Usage",
+        "5-hour limit",
+        "Resets in 2 hr 15 min",
+        "Total quota 100% · 11% used",
+    ])
+    assert got.get("used_5h") == "11", got
+    assert "used" not in got, got
+    assert "reset" not in got, got
+
+
+def test_extract_with_only_the_weekly_header_reads_used_and_leaves_used_5h_absent():
+    # #1928 review, P2 4 (the other header alone): the "Weekly limit" block is read
+    # through itself and nothing is invented for the 5-hour key.
+    got = tabs.extract([
+        "Plan Usage",
+        "Weekly limit",
+        "Resets in 3 d 14 hr",
+        "Total quota 100% · 22% used",
+    ])
+    assert got.get("used") == "22", got
+    assert got.get("reset") == "3 d 14 h", got
+    assert "used_5h" not in got, got
+
+
 # Fixtures for the three shapes met on 2026-11-22 (#1163) — SYNTHETIC values only,
 # never a real console figure: the numbers below were chosen to be obviously fake.
 QWEN_LINES = [
