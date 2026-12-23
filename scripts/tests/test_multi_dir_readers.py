@@ -31,16 +31,21 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timedelta, timezone
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _NATIVE = os.path.join(_HERE, "..", "native-consumption.py")
 _TRAFFIC = os.path.join(_HERE, "..", "traffic-consumption.py")
 
-STAMP = "2026-11-23T10-00-00-000Z"
+# Relative to now: `_traffic_argv` reads the last 720 h, and a corpus dated by
+# hand leaves that window one month later. It did on 2026-12-23 at 10:00Z, and
+# turned the CI of every pull request red.
+_AN_HOUR_AGO = datetime.now(timezone.utc) - timedelta(hours=1)
+STAMP = _AN_HOUR_AGO.strftime("%Y-%m-%dT%H-%M-%S-000Z")
 # the response is written AFTER its request: traffic-consumption compares the
 # raw filename stamps as strings, and "-direct" sorts after "" at equal
 # seconds — a same-second pair is a corpus that cannot exist, not a case to pin
-RESP_STAMP = "2026-11-23T10-00-05-000Z"
+RESP_STAMP = (_AN_HOUR_AGO + timedelta(seconds=5)).strftime("%Y-%m-%dT%H-%M-%S-000Z")
 
 
 _TMP = []   # roots created by the running test, removed when it returns
