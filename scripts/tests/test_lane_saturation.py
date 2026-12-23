@@ -115,6 +115,38 @@ class CatchUp(Base):
         s.catch_up(self.db, self.ledger, NOW + dt.timedelta(days=s.KEEP_DAYS + 1))
         self.assertEqual(self.state(self.db), ([], []))
 
+    def test_a_store_of_another_version_is_read_again(self):
+        path = self.dir / 'old.sqlite'
+        with contextlib.closing(sqlite3.connect(path)) as old:
+            old.executescript("CREATE TABLE req(day TEXT, t REAL); CREATE INDEX req_time ON req(t);"
+                              "CREATE TABLE ledger(day TEXT PRIMARY KEY, offset INT, malformed INT);"
+                              "INSERT INTO ledger VALUES('%s', 999999, 7);" % DAY)
+        self.write(condensing(2))
+        s.catch_up(self.db, self.ledger, NOW)
+        with contextlib.closing(s.open_store(path)) as db:
+            s.catch_up(db, self.ledger, NOW)
+            self.assertEqual(self.state(db), self.state(self.db))
+        # and a store of this version is kept: the file is gone, the rows are not
+        (self.ledger / ('usage-%s.ndjson' % DAY)).unlink()
+        with contextlib.closing(s.open_store(path)) as db:
+            self.assertEqual(len(self.state(db)[0]), 4)
+
+    def test_two_runs_that_find_an_old_store_at_once_drop_it_once(self):
+        path, real = self.dir / 'old.sqlite', s.transaction
+        self.write(condensing(2))
+
+        @contextlib.contextmanager
+        def second(db):
+            # the other run replaces and fills the store between our check and our lock
+            with mock.patch.object(s, 'transaction', real), contextlib.closing(s.open_store(path)) as first:
+                s.catch_up(first, self.ledger, NOW)
+            with real(db):
+                yield
+        with mock.patch.object(s, 'transaction', second):
+            db = s.open_store(path)
+        with contextlib.closing(db):
+            self.assertEqual(len(self.state(db)[0]), 4)
+
     def test_an_attempt_that_is_not_final_is_not_a_request(self):
         lines = [line(20, 200000), line(19, 200000, final=False), line(18, 80000)]
         self.read(lines)
@@ -217,6 +249,156 @@ class Reading(Base):
         self.assertEqual(self.first_flags(beside), ['plancher monté'])
 
 
+PAID = {'provider': 'deepseek', 'model_served': 'deepseek-flash'}
+
+
+class Spend(Base):
+    def test_the_price_of_a_request_at_the_bounds_of_the_peak_hours(self):
+        row = {'provider': 'deepseek', 'in': 1000000, 'cache_create': 1000000, 'cache_read': 10000000, 'out': 100000}
+        peak = .30 + .30 + .06 + .12
+        for day, clock, price in (
+                (22, '00:59', peak / 2), (22, '01:00', peak), (22, '03:59', peak), (22, '04:00', peak / 2),
+                (22, '05:59', peak / 2), (22, '06:00', peak), (22, '09:59', peak), (22, '10:00', peak / 2),
+                (25, '07:00', peak), (26, '07:00', peak / 2), (27, '07:00', peak / 2), (28, '07:00', peak)):
+            t = s.board.timestamp('2026-12-%dT%s:00Z' % (day, clock))
+            self.assertAlmostEqual(s.dollars(row, t), price, msg='%d %s' % (day, clock))
+        # a DeepSeek model that another plan serves is not billed by DeepSeek
+        self.assertEqual(s.dollars({**row, 'provider': 'qwen-token-plan', 'model_served': 'deepseek-v4.1-flash'}, t), 0)
+
+    def test_a_consumer_that_never_condenses_is_listed(self):
+        # NOW is 12:00Z, off-peak: 1500 fresh, 10 out, 48500 cached
+        one = .5 * (1500 * .30 + 10 * 1.20 + 48500 * .006) / 1e6
+        lines = [line(m, 50000, **PAID) for m in (20, 10)] + [line(5, 50000, subagent=True, **PAID), line(4, 50000)]
+        lines += [line(m, 50000, session='bbbbbbbb', machine='m2', inbound_key='bot', **PAID) for m in range(1, 6)]
+        lines += [line(3, 50000, session=None, cwd_tail=None, **PAID)]
+        data = self.read(lines, seats={'m1:CoursIA': {}})
+        self.assertEqual([(c['who'], c['requests'], c['sessions']) for c in data['spend']],
+                         [('clé bot', 5, ['bbbbbbbb']), ('m1:CoursIA', 3, ['aaaaaaaa']), ('m1:(sans session)', 1, [])])
+        for c, n, sub in zip(data['spend'], (5, 3, 1), (0, 1, 0)):
+            self.assertAlmostEqual(c['usd'], n * one)
+            self.assertAlmostEqual(c['usd_subagents'], sub * one)
+        self.assertAlmostEqual(data['sessions'][0]['usd'], 3 * one)
+
+    def test_only_the_window_is_paid(self):
+        data = self.read([line(181, 50000, **PAID), line(179, 50000, **PAID), line(-1, 50000, **PAID)])
+        self.assertEqual([c['requests'] for c in data['spend']], [1])
+
+    def test_a_session_is_named_by_the_folders_of_its_whole_life(self):
+        # the seat was worked in before the window; what was paid in the window came from a worktree
+        lines = [line(300 + m, 50000) for m in range(5)] + [line(9, 50000, cwd_tail='wt-1', **PAID)]
+        self.assertEqual([c['who'] for c in self.read(lines, seats={'m1:CoursIA': {}})['spend']], ['m1:CoursIA'])
+
+    def test_the_rendering_gives_the_total_the_shares_and_the_rest(self):
+        big = {'in': 10000000, 'cache_create': 0, 'cache_read': 0, 'out': 0, **PAID}
+        lines = [line(5, 1500, session='s%07d' % i, cwd_tail='lane%d' % i, **{**big, 'in': 10000000 * (i + 1)})
+                 for i in range(12)]
+        data = self.read(lines)
+        text = s.render(data)
+        self.assertIn('## DeepSeek payé dans la fenêtre : 117.00 $', text)
+        self.assertRegex(text, r'\| m1:lane11 +\| 18\.00 \| 15 % +\| — +\| 1 +\|')
+        self.assertIn('Les 2 autres : 4.50 $.', text)
+        self.assertIn(s.DEEPSEEK_CHECKED, text)
+        alone = s.render(data, lane='lane11')
+        self.assertIn(' : 117.00 $', alone)
+        self.assertIn('| 15 %', alone)
+        self.assertNotIn('lane10', alone)
+        self.assertNotIn('autres :', alone)
+
+    def test_nothing_paid_is_said(self):
+        self.assertIn('fenêtre : 0.00 $', s.render(self.read(condensing(2))))
+
+
+class Watch(Base):
+    def alerts(self, lines, known=()):
+        # each call is a ledger of its own: a file rewritten to nearly the same length is not read again
+        self.db.execute('DELETE FROM req')
+        self.db.execute('DELETE FROM ledger')
+        data = self.read(lines)
+        return s.alerts(data, s.spend(self.db, NOW.timestamp() - 3600, NOW.timestamp(), {}, {}, known), known)
+
+    def test_a_loop_needs_a_count_and_a_rate(self):
+        def session(n, rate, last=0, **kw):
+            return {'session': 'aaaaaaaa', 'lane': 'm1:x', 'last': 10000 - last, 'flags': [], 'condensations': n,
+                    'rate_h': rate, 'floor_birth': 80000, 'floor_now': 90000, **kw}
+
+        def looping(*args, known=(), **kw):
+            return len(s.alerts({'sessions': [session(*args, **kw)], 'generated': 10000, 'hours': 3}, [], known))
+        self.assertEqual([looping(5, 5), looping(4, 9), looping(5, 4.9), looping(5, None)], [1, 0, 0, 0])
+        self.assertEqual([looping(12, 1), looping(11, 1), looping(12, None)], [1, 0, 1])
+        self.assertEqual([looping(5, 5, 3600), looping(5, 5, 3601)], [1, 0])
+        self.assertEqual(looping(5, 5, flags=['rythme', 'remplacée par bbbbbbbb']), 0)
+        self.assertEqual([looping(5, 5, known={k}) for k in ('aaaaaaaa', 'm1:x', 'other')], [0, 0, 1])
+
+    def test_a_loop_says_who_and_how_much(self):
+        self.assertEqual(self.alerts(condensing(6, start=59, floor=90000)), [
+            'BOUCLE m1:CoursIA `aaaaaaaa` : 6 condensations en 3 h, 7.1 par heure active, plancher 90 → 90 k.'])
+
+    def test_a_burn_is_the_last_hour_of_one_consumer(self):
+        def paid(minutes, usd, **kw):
+            return line(minutes, 1500, **{'in': round(usd / .15 * 1e6) + 1, 'cache_create': 0, 'cache_read': 0, 'out': 0, **PAID, **kw})
+        self.assertEqual(self.alerts([paid(50, 1), paid(5, 1, subagent=True)]), [
+            'DÉPENSE m1:CoursIA : 2.00 $ de DeepSeek en une heure, 2 requêtes, sessions aaaaaaaa.'])
+        self.assertEqual(self.alerts([paid(61, 5), paid(5, 1.99)]), [])
+        for kw, known in (({}, 'aaaaaaaa'), ({}, 'm1:CoursIA'), ({'inbound_key': 'bot'}, 'bot'),
+                          ({'inbound_key': 'bot'}, 'clé bot')):
+            self.assertEqual(self.alerts([paid(5, 3, **kw)], {known}), [], known)
+        # a known session does not hide what another session of its lane pays
+        self.assertEqual(self.alerts([paid(5, 3), paid(4, 2, session='bbbbbbbb')], {'aaaaaaaa'}), [
+            'DÉPENSE m1:CoursIA : 2.00 $ de DeepSeek en une heure, 1 requêtes, sessions bbbbbbbb.'])
+
+    def watch(self, hours, on_sleep=lambda n: None, known=()):
+        """Runs the watch on a clock that only `sleep` moves; (code, printed, number of sleeps)."""
+        now, naps, out = [NOW], [], io.StringIO()
+
+        def sleep(seconds):
+            naps.append(seconds)
+            now[0] += dt.timedelta(seconds=seconds)
+            on_sleep(len(naps))
+        with mock.patch.object(s.board, 'HOME', self.dir / 'home'), contextlib.redirect_stdout(out):
+            code = s.watch(self.db, self.ledger, hours, known, clock_now=lambda: now[0], sleep=sleep)
+        return code, out.getvalue(), len(naps)
+
+    def test_it_returns_on_a_loop_that_starts_while_it_waits(self):
+        self.write([line(20, 90000)])
+
+        def later(n):
+            if n == 2:
+                self.write([line(20, 90000)] + condensing(6, start=59, session='bbbbbbbb'))
+        code, text, naps = self.watch(1, later)
+        self.assertEqual((code, naps), (0, 2))
+        self.assertIn('BOUCLE m1:CoursIA `bbbbbbbb`', text)
+        self.assertEqual(self.watch(1, known={'bbbbbbbb'})[0], 3)
+
+    def test_it_returns_on_a_burn(self):
+        self.write([line(5, 20000000, **{'in': 20000000, 'cache_read': 0, **PAID})])
+        code, text, naps = self.watch(1)
+        self.assertEqual((code, naps), (0, 0))
+        self.assertIn('DÉPENSE m1:CoursIA : 3.00 $', text)
+
+    def test_the_deadline_says_what_was_read(self):
+        self.write([line(20, 90000)])
+        self.assertEqual(self.watch(.5), (3, '22/12 12:30Z rien de nouveau en 0.5 h, dernière requête lue : 22/12 11:40Z.\n', 6))
+
+    def test_a_watch_that_read_nothing_does_not_say_that_all_is_calm(self):
+        code, text, _ = self.watch(.5)
+        self.assertEqual(code, 1)
+        self.assertIn('rien n’a été mesuré', text)
+
+    def test_one_failed_reading_is_said_and_read_again(self):
+        self.write(condensing(6, start=59))
+        real, calls = s.catch_up, []
+
+        def flaky(*args):
+            calls.append(1)
+            if len(calls) == 1:
+                raise sqlite3.OperationalError('database is locked')
+            return real(*args)
+        with mock.patch.object(s, 'catch_up', flaky):
+            code, text, naps = self.watch(1)
+        self.assertEqual((code, naps), (0, 1))
+        self.assertIn('lecture manquée : OperationalError', text)
+
+
 class Lanes(Base):
     def lane(self, folders, cache=None, seats=None, machine='m1', session='aaaaaaaa'):
         return s.lane_of(machine, session, folders, cache or {}, seats or {})
@@ -315,8 +497,9 @@ class Command(Base):
         self.assertIn('fenêtre 3 h', (self.dir / 'pub/current.md').read_text(encoding='utf-8'))
 
     def test_json_follows_the_lane_filter_and_the_published_file_does_not(self):
-        self.write(condensing(2) + condensing(2, session='bbbbbbbb', machine='m2'))
-        self.assertEqual(len(json.loads(self.run_main('--lane', 'm2', '--json'))['sessions']), 1)
+        self.write(condensing(2, **PAID) + condensing(2, session='bbbbbbbb', machine='m2', **PAID))
+        printed = json.loads(self.run_main('--lane', 'm2', '--json'))
+        self.assertEqual((len(printed['sessions']), [c['who'] for c in printed['spend']]), (1, ['m2:CoursIA']))
         published = json.loads((self.dir / 'pub/current.json').read_text(encoding='utf-8'))
         self.assertEqual(len(published['sessions']), 2)
 
@@ -337,6 +520,13 @@ class Command(Base):
         with mock.patch.object(s.board, 'atomic', side_effect=PermissionError), mock.patch.object(s.time, 'sleep'):
             with self.assertRaises(PermissionError):
                 s.publish(self.dir, 'text', {})
+
+    def test_watch_takes_its_deadline_and_its_known_seats(self):
+        with mock.patch.object(s, 'watch', return_value=3) as watch, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(s.main(['--watch', '2.5', '--known', 'aaaaaaaa, m1:x,', '--ledger', str(self.ledger),
+                                     '--out-dir', str(self.dir / 'pub')]), 3)
+        self.assertEqual(watch.call_args.args[1:], (self.ledger, 2.5, {'aaaaaaaa', 'm1:x'}))
+        self.assertFalse((self.dir / 'pub/current.json').exists())
 
     def test_the_store_is_a_regular_database(self):
         self.write(condensing(2))

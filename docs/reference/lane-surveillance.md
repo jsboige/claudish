@@ -133,6 +133,7 @@ The hub ledger misses AUTONOMOUS sidecar traffic and sessions not reaching the h
 python scripts/lane-saturation.py                              # last 3 hours, every live seat
 python scripts/lane-saturation.py --hours 6 --min 1            # wider window, from one condensation
 python scripts/lane-saturation.py --lane myia-po-2023:CoursIA  # one seat, with each condensation
+python scripts/lane-saturation.py --watch 10 --known c91d631b  # returns on the first new loop or burn
 ```
 
 The task `ClaudishLaneSaturation` runs it every ten minutes and leaves the last reading in `~/.claudish/lane-saturation/current.md` and `current.json`, always over three hours. The scheduled run and a run by hand use the same store: whichever comes first reads the new lines. Register it with `scripts/register-lane-board-task.ps1 -Script D:\dev\claudish\scripts\lane-saturation.py -TaskName ClaudishLaneSaturation -EveryMinutes 10 -AtMinute 8`, `-WhatIf` first.
@@ -143,6 +144,15 @@ The task `ClaudishLaneSaturation` runs it every ten minutes and leaves the last 
 - `rythme`: five condensations or more per active hour, over at least one active hour in the window. On its own it says the lane reads a lot, not that a handover would help: a fresh session on the same lane keeps nearly the same rate (22/12: 1.5 to 2.7 per hour from birth). The lever is slimming or delegating the reads.
 
 A third mark, `remplacée par <session>`, is added after these two when the lane goes on in a newer session: nothing is left to ask of the old one, and its flags still say why the lane moved.
+
+**What DeepSeek cost, and who spent it (#1930).** Under the sessions, one line per consumer: a scoped key (`clé hermes-bot`), else the lane of the session, else the folder. A consumer is there because it paid, condensed or not: the bots and the sub-agents, whose share has its own column, are usually above the lanes that loop. The dollars are the provider's list price at the hour each request was sent, half price outside 01–04 and 06–10 UTC on weekdays; the price is a constant of the script and the output carries the date it was last compared with the provider's page. Compare it again when the table and the provider's console disagree. Only the provider `deepseek` is priced: the same model served by another plan costs that plan's quota, not dollars. A day read on 23/12 (22/12 08:00 to 23/12 08:00 UTC) gives 60.69 $ over 22 166 requests, and an independent sum of the same ledger lines gives the same figure. A call that does not go through the hub is not there.
+
+**`--watch HOURS`: the alert between two cycles.** It stays up, reads again every five minutes and exits 0 with one line per finding as soon as there is one, so that an agent runs it in the background and is woken by its end:
+
+- `BOUCLE`: a session seen in the last hour that condensed 12 times in three hours, or 5 times at five or more per active hour, and that no newer session replaces;
+- `DÉPENSE`: a consumer that spent 2 $ or more of DeepSeek in the last hour.
+
+`--known` takes the sessions, lanes or keys already dealt with, and is why the watch is worth running again after an alert. It exits 3 when the hours have passed without a finding, with the time of the last request read, and 1 when it read no request at all: that is a missing ledger, not a calm fleet.
 
 A machine that sent nothing in the window is named with its last passage; an absent seat is never printed as a calm one. A session is attributed to the declared lane of its folder (`cwd_tail`) when the board's `session-map.json` does not know it yet.
 
