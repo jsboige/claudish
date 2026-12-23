@@ -61,6 +61,13 @@ THE TRAPS EACH PIN HOLDS (the wrong-but-plausible row it produces):
      after the stamp is no stamp (`unparsed`, never read at a cut instant).
   T21 an instant is an instant: a stamp to the millisecond AT an episode bound
      to the nanosecond, and the other way round.
+  T22 the selection reads a ROLE, not a version (#1933): the role's own name,
+     a bracketed suffix and any version. An id that changes name in the middle
+     of the window gives no empty bucket; the summary lines and the table
+     header name the ids counted, with their lines; a window with lines and
+     no header wait of a selected role names the ids it read.
+  T23 `--models` keeps the reading by exact ids, and the default --table-model
+     it had before #1933; --table-model names a ROLE in role mode.
 """
 from __future__ import annotations
 
@@ -98,7 +105,18 @@ def check(name: str, condition: bool, detail: str = "") -> None:
 
 
 def run(argv):
-    """main() with its two streams captured: (rc, stdout, stderr)."""
+    """main() with its two streams captured: (rc, stdout, stderr).
+
+    The historical pins below assert the EXACT-ID reading, which #1933 keeps
+    behind --models while the no-flag default becomes the role reading: pin it
+    explicitly here (same ids, same default table model as before) so each of
+    them still proves what it proved before, not the new default. T22/T23 use
+    run_raw() and give their own flags."""
+    return run_raw(argv + ["--models", ",".join(MODELS)])
+
+
+def run_raw(argv):
+    """main() exactly as the caller would invoke it, with no flag added."""
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         rc = mod.main(argv)
@@ -278,6 +296,11 @@ def n_of(stat_text):
     return int(m.group(1)) if m else 0
 
 
+def summary(model, text):
+    """A line of the summary as main() prints it: the key on 18 characters, a blank, the text."""
+    return f"{model:18s} {text}"
+
+
 def accounted(counts):
     """kept = header waits + sync + without latency + other model; and every line
     that holds the word is in ONE class of the account."""
@@ -291,7 +314,9 @@ def main():
     lines = docker_form()
 
     # T1, T2, T3, T5, T6, T7 -- the reading itself
-    values, buckets, aside, counts, first, last = mod.read(lines, MODELS, SINCE, UNTIL, EPISODES)
+    reading = mod.read(lines, MODELS, SINCE, UNTIL, EPISODES)
+    values, buckets, aside, counts, first, last = (reading.values, reading.buckets, reading.aside,
+                                                   reading.counts, reading.first, reading.last)
     check("T1 first/last stamp of the dump are read on the first and last DATED line",
           (first, last) == ("2026-11-26T09:59:59", "2026-11-26T20:40:00"), f"{first} {last}")
     check("T1 hour 10Z by hand: n=5 med=45.0s p90=300.0s max=300.0s ge6=3/5",
@@ -759,8 +784,146 @@ def main():
           f"{padded_b.values[SONNET]} dropped={padded_b.counts['dropped']}")
 
 
+def role_selection_checks():
+    """T22/T23 — #1933: the selection reads a ROLE, and --models keeps the exact ids.
+
+    A corpus of the same shape as the published seat's: an id change in the
+    middle of the window (the client switched from a versioned id to the role
+    name), a bracketed suffix, another role, an id that names no role. Every
+    figure below is computed by hand from these lines."""
+    for name, model, role in (
+            ("the role's own name", "claude-sonnet", "claude-sonnet"),
+            ("the role name with a bracketed suffix", "claude-sonnet[1m]", "claude-sonnet"),
+            ("a version of the role", "claude-sonnet-5-5", "claude-sonnet"),
+            ("a version with a bracketed suffix", "claude-sonnet-5-5[1m]", "claude-sonnet"),
+            ("haiku", "claude-haiku-5-5", "claude-haiku"),
+            ("fable", "claude-fable-5-2", "claude-fable"),
+            ("an id that merely starts like a role", "claude-sonnetx", None),
+            ("a concrete of another provider", "glm-5.2", None),
+            ("a name without the claude prefix", "sonnet", None)):
+        check(f"T22 role_of: {name}", mod.role_of(model) == role, f"{model} -> {mod.role_of(model)}")
+
+    # 10Z: two lines of the VERSION (1, 3 s) and one of the ROLE (2 s): the same
+    # bucket, upper median 2 s. 11Z: the bracketed role (4 s). 12Z: haiku under
+    # its own version (0.7 s). 13Z: opus only, no selected role's header wait.
+    lines = [
+        "2026-11-26T10:05:00.000Z " + ttft(SONNET, 1, 1000),
+        "2026-11-26T10:20:00.000Z " + ttft(SONNET, 2, 3000),
+        "2026-11-26T10:40:00.000Z " + ttft("claude-sonnet", 3, 2000),
+        "2026-11-26T11:10:00.000Z " + ttft("claude-sonnet[1m]", 4, 4000),
+        "2026-11-26T12:00:00.000Z " + ttft(HAIKU, 5, 700),
+        "2026-11-26T13:00:00.000Z " + ttft(OPUS, 6, 9000),
+    ]
+    reading = mod.read(lines, ["claude-sonnet", "claude-haiku"], "", "", [], by_role=True)
+    check("T22 an id change in the middle of the bucket leaves one role's series, by hand (1, 3, 2 s -> 2 s)",
+          len(reading.buckets["2026-11-26T10:00"]) == 3
+          and mod.stat([w for _, w in reading.buckets["2026-11-26T10:00"]])
+          == "n=    3 med=    2.0s p90=    3.0s max=    3.0s ge6s=0/3 (0.0%)"
+          and reading.values["claude-sonnet"] == [1000, 3000, 2000, 4000]
+          and reading.values["claude-haiku"] == [700],
+          f"{reading.values} {dict(reading.buckets)}")
+    check("T22 the ids of the role are counted with their lines, the other role with its own",
+          reading.found == {"claude-sonnet": {SONNET: 2, "claude-sonnet": 1, "claude-sonnet[1m]": 1},
+                            "claude-haiku": {HAIKU: 1}}
+          and reading.seen == {SONNET: 2, "claude-sonnet": 1, "claude-sonnet[1m]": 1, HAIKU: 1, OPUS: 1}
+          and mod.ids_text(reading.found["claude-sonnet"]) == f"{SONNET}=2, claude-sonnet=1, claude-sonnet[1m]=1"
+          and mod.ids_text({}) == "none",
+          f"{reading.found} {reading.seen}")
+    check("T22 the default reading (by_role False) is the exact-id one, unchanged",
+          mod.read(lines, [SONNET], "", "", []).values[SONNET] == [1000, 3000],
+          str(mod.read(lines, [SONNET], "", "", []).values))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        dump = os.path.join(tmp, "roles.log")
+        write(dump, "\n".join(lines) + "\n")
+        window = ["--since", "2026-11-26T10", "--until", "2026-11-26T14"]
+        rc, out, err = run_raw([dump] + window)
+        check("T22 the default invocation reads the roles and exits 0",
+              rc == 0 and err == "", f"rc={rc} err={err}")
+        # the median is the UPPER median (v[n // 2]): 1, 2, 3, 4 s reads 3 s
+        check("T22 the summary names the ids counted and their lines",
+              summary("claude-sonnet", "n=    4 med=    3.0s p90=    4.0s max=    4.0s ge6s=0/4 (0.0%) "
+                      f"[ids counted: {SONNET}=2, claude-sonnet=1, claude-sonnet[1m]=1]") in out
+              and summary("claude-haiku", "n=    1 med=    0.7s p90=    0.7s max=    0.7s ge6s=0/1 (0.0%) "
+                          f"[ids counted: {HAIKU}=1]") in out, out)
+        check("T22 the table header names the ids it counted",
+              f"--- buckets of 60 min for claude-sonnet "
+              f"(ids counted: {SONNET}=2, claude-sonnet=1, claude-sonnet[1m]=1), " in out, out)
+        check("T22 the bucket where the id changed holds all three lines (no empty bucket)",
+              rows(out).get("2026-11-26T10:00Z") == "n=    3 med=    2.0s p90=    3.0s max=    3.0s ge6s=0/3 (0.0%)"
+              and rows(out).get("2026-11-26T11:00Z") == "n=    1 med=    4.0s p90=    4.0s max=    4.0s ge6s=0/1 (0.0%)"
+              and rows(out).get("2026-11-26T12:00Z")
+              == "n=0 (no header wait of claude-sonnet read: not a zero) [its lines: 1 header wait of another model]",
+              str(rows(out)))
+        check("T22 the day line reads the two real hours, the other role's hour named, not skipped",
+              "2026-11-26 buckets= 4 slow= 0 mid= 0 fast= 2 empty= 2" in out
+              and rows(out).get("2026-11-26T13:00Z")
+              == "n=0 (no header wait of claude-sonnet read: not a zero) [its lines: 1 header wait of another model]",
+              str(rows(out)))
+
+        # a window with lines and no header wait of a selected role: the ids read are named
+        rc2, out2, err2 = run_raw([dump, "--since", "2026-11-26T13", "--until", "2026-11-26T14"])
+        check("T22 a window that read only another role names the ids it read, for EACH selected role",
+              rc2 == 0 and err2 == ""
+              and out2.count(f"--- the window read 1 [ttft] line(s) and none is a header wait of") == 2
+              and f"--- the window read 1 [ttft] line(s) and none is a header wait of claude-sonnet: "
+                  f"ids read: {OPUS}=1" in out2
+              and f"--- the window read 1 [ttft] line(s) and none is a header wait of claude-haiku: "
+                  f"ids read: {OPUS}=1" in out2
+              and summary("claude-sonnet", "n=0 (no header wait of claude-sonnet read: not a zero) [ids counted: none]") in out2,
+              out2)
+        empty = os.path.join(tmp, "empty.log")
+        write(empty, "2026-11-26T13:00:00.000Z [Relay] nothing here\n")
+        rc3, out3, _ = run_raw([empty, "--since", "2026-11-26T13", "--until", "2026-11-26T14"])
+        check("T22 a window that read NO line keeps `no line read`, and names no ids-read line",
+              rc3 == 0 and summary("claude-sonnet", f"{mod.EMPTY} [ids counted: none]") in out3
+              and "the window read" not in out3, out3)
+        eps = os.path.join(tmp, "eps.json")
+        write(eps, json.dumps({"episodes": [{"start": "2026-11-26T13:00:00.000Z", "end": "2026-11-26T14:00:00.000Z"}]}))
+        rc4, out4, _ = run_raw([dump, "--since", "2026-11-26T13", "--until", "2026-11-26T14", "--episodes", eps])
+        check("T22 every line dropped inside an episode says so, instead of naming an empty id list",
+              rc4 == 0 and "no id kept (1 dropped inside an AUTONOMOUS episode)" in out4
+              and "ids read: none" not in out4, out4)
+
+        # T23 -- --models keeps the exact-id reading and its own default table model
+        rc5, out5, err5 = run_raw([dump] + window + ["--models", f"{SONNET},{HAIKU}"])
+        check("T23 --models reads the exact ids: the role name and its bracketed form are `other model`",
+              rc5 == 0 and err5 == ""
+              and f"{SONNET:18s} n=    2 med=    3.0s p90=    3.0s max=    3.0s ge6s=0/2 (0.0%)" in out5
+              and f"{HAIKU:18s} n=    1 med=    0.7s" in out5
+              and "+ other model=3" in out5 and "[ids counted:" not in out5, out5)
+        check("T23 --models keeps its own default table model (claude-sonnet-5-5) and the versioned empty text",
+              "--- buckets of 60 min for claude-sonnet-5-5, " in out5
+              and rows(out5).get("2026-11-26T10:00Z")
+              == "n=    2 med=    3.0s p90=    3.0s max=    3.0s ge6s=0/2 (0.0%) [not header waits: 1 header wait of another model]"
+              and rows(out5).get("2026-11-26T11:00Z")
+              == "n=0 (no header wait of claude-sonnet-5-5 read: not a zero) "
+                 "[its lines: 1 header wait of another model]",
+              str(rows(out5)))
+        rc6, out6, _ = run_raw([dump] + window + ["--roles", "claude-haiku", "--table-model", "claude-haiku"])
+        check("T23 in role mode --table-model names a ROLE",
+              rc6 == 0 and f"--- buckets of 60 min for claude-haiku (ids counted: {HAIKU}=1), " in out6
+              and rows(out6).get("2026-11-26T12:00Z") == "n=    1 med=    0.7s p90=    0.7s max=    0.7s ge6s=0/1 (0.0%)",
+              out6)
+        rc7, out7, _ = run_raw([dump] + window + ["--roles", "sonnet,haiku", "--table-model", "sonnet"])
+        check("T23 a role can be given without the claude- prefix, --table-model included",
+              rc7 == 0 and "--- buckets of 60 min for claude-sonnet " in out7
+              and sum(n_of(v) for v in rows(out7).values()) == 4, out7)
+        for label, argv, needle in (
+                ("--models and --roles together", ["--models", SONNET, "--roles", "claude-haiku"], "give one of them"),
+                ("a role name that is none", ["--roles", "glm-5.2"], "role names among"),
+                ("a versioned id as a --roles entry", ["--roles", SONNET], "role names among"),
+                ("a table role outside --roles", ["--roles", "claude-haiku", "--table-model", "claude-sonnet"], "--table-model"),
+                ("a table id outside --models", ["--models", SONNET, "--table-model", HAIKU], "--table-model"),
+                ("--models with no id", ["--models", ""], "no id given"),
+                ("--roles with no role", ["--roles", ""], "role names among")):
+            rc_i, _, err_i = run_raw([dump] + window + argv)
+            check(f"T23 {label}: exit 2, the reason named", rc_i == 2 and needle in err_i, f"rc={rc_i} {err_i}")
+
+
 if __name__ == "__main__":
     main()
+    role_selection_checks()
     print(f"== {CHECKS[0]} check(s): {CHECKS[0] - len(FAILURES)} ok, {len(FAILURES)} failed")
     for failure in FAILURES:
         print(f"   FAILED {failure}")
