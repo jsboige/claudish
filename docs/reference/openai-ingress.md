@@ -180,6 +180,61 @@ reasoning absent** — the 37→3 shape of the 2026-08-20 probe of record, end t
 ingress. Pins: `openai-request-to-anthropic.test.ts` (mapping matrix),
 `qwen-model-dialect.test.ts` + `glm-model-dialect.test.ts` (dialect ends).
 
+### A model that refuses thinking-off reasons anyway — the limit and the remedy (#1867)
+
+`k3.1-pro` rejects `thinking.type: "disabled"` with a 400 (#1551), so `KimiModelDialect`
+(`adapters/kimi-model-dialect.ts`) rewrites the ask to `{type: "enabled", budget_tokens: 2048}` —
+the ingress's default for `enable_thinking: true` with no effort level — or drops the field when
+`max_tokens` leaves no legal budget. That kept the rung; it assumed the provider honours the
+budget. It does not: on a request that asked for no reasoning, `k3.1-pro` reasons past 2 048
+tokens and may spend the whole output on reasoning, returning an **empty answer with HTTP 200**.
+
+Measured on the hub's own `k3.1-pro` responses (usage ledger + capture share, read-only;
+window 2026-12-21T22:48:45Z → 2026-12-22T20:26:40Z): 16 357 final ledger rows carry
+`model_served: k3.1-pro`; **66** of them were rewritten (captured `thinking.type: "disabled"` —
+the capture is taken before `KimiModelDialect.prepareRequest`, so every request that asked for
+no reasoning appears as such; they are the complete population of rewritten requests in the
+window). On those 66:
+
+- **46 of 66 (69.7 %) returned neither text nor a tool call**, in two shapes:
+  - **the cap was reached** — 8 (12.1 %) end on `max_tokens` with no text and no tool call; the
+    whole output went to reasoning (17 128–36 742 reasoning chars; `max_tokens` 4 096, 6 400 or
+    8 000). On this ingress the client sees `finish_reason: "length"` and `content: null` — the
+    shape described in §Response translators above;
+  - **`end_turn` with `output_tokens: 0`** — 38 (57.6 %) end `end_turn` after a thinking block
+    only, no text, no tool call, and the provider's own usage reports `output_tokens: 0` (at
+    `message_start` and `message_delta`), after 413–26 566 reasoning chars (median 7 030). Here
+    **nothing marks the failure**: HTTP 200, `finish_reason: "stop"` (`end_turn` mapped), no
+    text in `content`. A caller that checks only the status takes it for an answer.
+- **The 2 048 budget is not a ceiling.** Estimated reasoning exceeds it on 20 of 66 (30.3 %),
+  reaches ≈ 9 380 (4.6 × the budget; estimate = emitted thinking chars ÷ 3.917, calibrated on
+  the 19 rows that ended on `max_tokens` with the whole output spent on reasoning), and the cap
+  is hit with `max_tokens` at 2 ×–4 × the budget — never near a small `max_tokens`. Among the
+  58 rewritten answers that did not hit the cap, 12 still exceeded 2 048.
+- **Not the rewrite alone**: 2 requests that carried no `thinking` field also ran to the cap on
+  reasoning only, and 1 ended `end_turn` with `output_tokens: 0`. A reasoning model asked for a
+  depth it ignores is the same limit on any lane that passes the ask through.
+
+**One client, so one client's rate.** The 66 are a single client's traffic — one device, one
+session, 66 of 16 357 `k3.1-pro` responses (0.4 %) — **sk-agent** on `myia-ai-01:roo-extensions`
+(its tier-2 `review_pr` with a thinking-off entry, the reporter of
+[roo-extensions#5514](https://github.com/jsboige/roo-extensions/issues/5514); requested ids
+`claude-sonnet-5-5` 21 · `glm-5.4` 18 · `glm-5.3-flash` 18 · `glm-5.3` 9, non-streaming, no
+Claude Code entrypoint). That is why it is not read as a fleet rate: the control columns read in
+the same window — `sdk-ts` + `sdk-cli` (census, 1 220 rows) and a 362-row `claude-vscode` sample
+— sent `thinking: {type: "adaptive"}` and had **0** empty answers.
+
+**The remedy, today: `x-claudish-no-failover: 1`** (§Failover notices above, #1839). The nominal
+serves the request or it is refused — a walled nominal is refused locally as a 429 with the
+labeled `[No-failover refusal]` text — so the caller knows no answer came from the model it
+chose and applies its own fallback. A caller whose thinking-off matters on a rung that refuses
+it cannot tell from a 200: no status and no `finish_reason` separates the `end_turn` shape from
+a genuine short answer — only `output_tokens: 0` and the missing text do. The proxy does not
+skip a step that cannot honour thinking-off by itself (#431's step-skip covers `context`,
+`busy`, `media`, `content` only): with one client at 0.4 % of the rung's responses, the header
+is the answer — the question is reopened if a second client shows the signature, or if this one
+cannot send a header.
+
 ## Response translators
 
 `handlers/shared/anthropic-to-openai.ts`:
