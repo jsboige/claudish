@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""How full each subscription plan is, and when it will hit its wall, read from the providers' own APIs.
+
+No browser: z.ai, MiniMax and Kimi are asked from inside the hub container, which already holds their
+keys; the key never leaves it. OpenAI comes from the hub's `/health` (`codexUsage`). Each run appends its
+readings to `~/.claudish/plan-quotas.jsonl`, and that history gives two things a single reading cannot:
+the pace of the last hours with the time of the wall it leads to, and a counter that went down before its
+announced reset (a gift from the provider, or a reset card).
+
+Hub seat only. Exit 0: every plan answered. 1: at least one did not, and it is named. 2: no hub to ask."""
+import argparse
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import urllib.request
+
+UTC = dt.timezone.utc
+HISTORY = Path.home() / '.claudish' / 'plan-quotas.jsonl'
+HEALTH = 'http://127.0.0.1:3000/health'
+CONTAINER = 'claudish-proxy'
+# Two announced resets closer than this are the same one: Kimi rounds its own to the second.
+SAME_RESET_S = 600
+# The pace needs this much time between its first and last reading: percents are whole numbers.
+MIN_SPAN_S = 1200
+
+# Runs in the container (`node` there is bun's, which reads no script on stdin). Prints one JSON line per plan: a payload, or an error. Never a key: the
+# three endpoints echo none, and a text that would carry one is masked before it is printed.
+READER = r"""
+const cfg = JSON.parse(require('fs').readFileSync('/root/.claudish/config.json', 'utf8'));
+const key = (name) => {
+  const raw = process.env[name] || (cfg.apiKeys || {})[name] || '';
+  return raw.startsWith('${') ? process.env[raw.slice(2, -1)] || '' : raw;
+};
+const PLANS = [
+  ['zai', ['ZAI_API_KEY', 'GLM_CODING_API_KEY'], 'https://api.z.ai/api/monitor/usage/quota/limit', (k) => k],
+  ['minimax', ['MINIMAX_CODING_API_KEY'], 'https://api.minimax.io/backend/account/token_plan/remains_percent', (k) => 'Bearer ' + k],
+  ['kimi', ['KIMI_CODING_API_KEY'], 'https://api.kimi.com/coding/v1/usages', (k) => 'Bearer ' + k],
+];
+(async () => {
+  for (const [plan, names, url, auth] of PLANS) {
+    const out = { plan };
+    const k = names.map(key).find(Boolean);
+    try {
+      if (!k) throw new Error('no key');
+      const r = await fetch(url, { headers: { Authorization: auth(k), Accept: 'application/json' }, signal: AbortSignal.timeout(20000) });
+      const text = (await r.text()).split(k).join('***');
+      if (r.status !== 200) throw new Error('HTTP ' + r.status);
+      out.payload = JSON.parse(text);
+    } catch (e) {
+      out.error = String(e.message || e).split(k || '\0').join('***').slice(0, 160);
+    }
+    console.log(JSON.stringify(out));
+  }
+})();
+"""
+
+
+def instant(value):
+    """A provider's reset time in UTC, whatever zone it was written in: ISO text, or epoch seconds or milliseconds."""
+    if isinstance(value, bool) or value in (None, ''):
+        return None
+    if isinstance(value, (int, float)):
+        return dt.datetime.fromtimestamp(value / 1000 if value > 1e11 else value, UTC)
+    moment = dt.datetime.fromisoformat(value)
+    if moment.tzinfo is None:
+        raise ValueError(f'no time zone in {value!r}')
+    return moment.astimezone(UTC)
+
+
+def percent(value):
+    return float(str(value).strip().rstrip('%'))
+
+
+def gauge(plan, window, used, reset):
+    reset = instant(reset)
+    return {'plan': plan, 'window': window, 'used': round(used, 1),
+            'reset': reset.strftime('%Y-%m-%dT%H:%M:%SZ') if reset else None}
+
+
+def read_zai(payload):
+    names = {(3, 5): '5 h', (6, 1): 'semaine', (5, 1): 'mois'}
+    found = []
+    for limit in payload['data']['limits']:
+        if limit['type'] == 'TOKENS_LIMIT':  # TIME_LIMIT counts the web tools, not the models
+            window = names.get((limit['unit'], limit['number']), f"unité {limit['unit']}x{limit['number']}")
+            found.append(gauge('zai', window, percent(limit['percentage']), limit.get('nextResetTime')))
+    return found
+
+
+def read_minimax(payload):
+    row = next(r for r in payload['model_remains'] if r['model_name'] == 'general')
+    return [gauge('minimax', '5 h', percent(row['current_interval_used_percent']), row['end_time']),
+            gauge('minimax', 'semaine', percent(row['current_weekly_used_percent']), row['weekly_end_time'])]
+
+
+def read_kimi(payload):
+    def used(block):                        # the provider leaves out the one of `used` and `remaining` that is zero
+        if 'remaining' in block:
+            return 100 * (1 - float(block['remaining']) / float(block['limit']))
+        return 100 * float(block['used']) / float(block['limit'])
+    found = []
+    for limit in payload['limits']:
+        window = limit['window']
+        minutes = window['duration'] if window['timeUnit'] == 'TIME_UNIT_MINUTE' else None
+        found.append(gauge('kimi', '5 h' if minutes == 300 else f"{window['duration']} {window['timeUnit']}",
+                           used(limit['detail']), limit['detail'].get('resetTime')))
+    found.append(gauge('kimi', 'semaine', used(payload['usage']), payload['usage'].get('resetTime')))
+    month = (payload.get('usages') or {}).get('limit_month_total')
+    if month:
+        found.append(gauge('kimi', 'mois', 100 * month['used_ratio'], month.get('reset_time')))
+    return found
+
+
+def read_openai(health):
+    accounts = (health.get('codexUsage') or {}).get('accounts') or []
+    found = []
+    for account in accounts:
+        name = 'openai' if len(accounts) == 1 else f"openai #{account['slot']}"
+        # No reset beside the percent: the hub read the empty slot and says 0 % whatever the week is (#1857).
+        if account.get('weeklyUsedPercent') is None or account.get('weeklyResetAt') is None:
+            found.append({'plan': name, 'error': '/health publishes no weekly reading with its reset'})
+            continue
+        found.append(dict(gauge(name, 'semaine', percent(account['weeklyUsedPercent']), account.get('weeklyResetAt')),
+                          seen=instant(account.get('observedAtMs')).strftime('%Y-%m-%dT%H:%M:%SZ')))
+    return found
+
+
+READERS = {'zai': read_zai, 'minimax': read_minimax, 'kimi': read_kimi, 'openai': read_openai}
+
+
+def ask(container, health_url):
+    """{plan: payload or Exception}. Raises OSError when the container itself cannot be asked."""
+    try:
+        run = subprocess.run(['docker', 'exec', container, 'node', '-e', READER], capture_output=True, text=True,
+                             encoding='utf-8', timeout=90)
+    except (FileNotFoundError, subprocess.TimeoutExpired) as error:
+        raise OSError(f'docker : {type(error).__name__}') from error
+    if run.returncode:
+        said = next((line for line in run.stderr.splitlines() if line.strip()), '')
+        raise OSError(f'docker exec {container} : code {run.returncode} {said[:120]}'.rstrip())
+    answers = {}
+    for line in run.stdout.splitlines():
+        row = json.loads(line)
+        answers[row['plan']] = ValueError(row['error']) if 'error' in row else row['payload']
+    try:
+        with urllib.request.urlopen(health_url, timeout=10) as response:
+            answers['openai'] = json.load(response)
+    except (OSError, ValueError) as error:
+        answers['openai'] = error
+    return answers
+
+
+def normalise(answers):
+    """(gauges, {plan: reason}) — a payload whose shape changed is a failure of that plan, never a silence."""
+    gauges, failed = [], {}
+    for plan, reader in READERS.items():
+        answer = answers.get(plan, ValueError('no answer'))
+        try:
+            if isinstance(answer, Exception):
+                raise answer
+            got = reader(answer)
+            if not got:
+                raise ValueError('no gauge in the answer')
+            for one in got:
+                if 'error' in one:          # one account of a plan can fail while its neighbour answers
+                    failed[one['plan']] = one['error']
+                else:
+                    gauges.append(one)
+        except (KeyError, TypeError, ValueError, AttributeError, StopIteration, ZeroDivisionError, OSError) as error:
+            failed[plan] = f'{type(error).__name__}: {error}'[:160]
+    return gauges, failed
+
+
+def load(path, since):
+    rows = []
+    if path.exists():
+        for line in path.read_text(encoding='utf-8').splitlines():
+            try:
+                row = json.loads(line)
+                row['t'] = instant(row['ts'])
+                float(row['used'])
+            except (KeyError, TypeError, ValueError):
+                continue                    # a torn last line must not cost the whole history
+            if row['t'] >= since:
+                rows.append(row)
+    return sorted(rows, key=lambda r: r['t'])
+
+
+def same_reset(a, b):
+    a, b = instant(a), instant(b)
+    if a is None or b is None:
+        return a is b
+    return abs((a - b).total_seconds()) <= SAME_RESET_S
+
+
+def early_resets(rows):
+    """Counters that went down before the reset they announced: [(before, after)]."""
+    found = []
+    for before, after in zip(rows, rows[1:]):
+        due = instant(before['reset'])
+        if after['used'] < before['used'] - 1 and (due is None or after['t'] < due):
+            found.append((before, after))
+    return found
+
+
+def outlook(rows, now, hours):
+    """(points per hour, time of the wall) over the last `hours`, inside the window running now."""
+    last = rows[-1]
+    run = [last]
+    for row in reversed(rows[:-1]):
+        if (not same_reset(row['reset'], last['reset']) or row['used'] > run[-1]['used']
+                or row['t'] < now - dt.timedelta(hours=hours)):
+            break                           # a reset, announced or not, starts another count
+        run.append(row)
+    span = (last['t'] - run[-1]['t']).total_seconds()
+    if span < MIN_SPAN_S:
+        return None, None
+    pace = (last['used'] - run[-1]['used']) / span * 3600
+    return pace, last['t'] + dt.timedelta(hours=(100 - last['used']) / pace) if pace > 0 else None
+
+
+def clock(moment, now):
+    if moment is None:
+        return '—'
+    return moment.strftime('%H:%MZ' if moment.date() == now.date() else '%d/%m %H:%MZ')
+
+
+def verdict(last, pace, wall, now):
+    reset = instant(last['reset'])
+    if last['used'] >= 100:
+        return f'PLEIN jusqu\'à {clock(reset, now)}'
+    if pace is None:
+        return 'rythme inconnu (trop peu de relevés)'
+    if wall is None:
+        return 'à l\'arrêt'
+    if reset and wall >= reset:
+        return 'tient jusqu\'à la remise à zéro'
+    early = f', {(reset - wall).total_seconds() / 3600:.0f} h avant la remise à zéro' if reset else ''
+    return f'MUR vers {clock(wall, now)}{early}'
+
+
+def render(gauges, failed, history, now, hours):
+    lines = [f'# Forfaits — {now:%d/%m %H:%MZ}, rythme sur {hours:g} h', '',
+             '| forfait | fenêtre | utilisé | points/h | remise à zéro | lecture |', '| --- | --- | --- | --- | --- | --- |']
+    gifts = []
+    for one in gauges:
+        rows = [r for r in history if (r['plan'], r['window']) == (one['plan'], one['window'])]
+        pace, wall = outlook(rows, now, hours)
+        note = f" (vu à {clock(instant(one['seen']), now)})" if one.get('seen') else ''
+        lines.append(f"| {one['plan']} | {one['window']} | {one['used']:g} % | {'—' if pace is None else f'{pace:.1f}'} | "
+                     f"{clock(instant(one['reset']), now)} | {verdict(one, pace, wall, now)}{note} |")
+        gifts += [f"- {one['plan']}, {one['window']} : de {a['used']:g} % à {b['used']:g} % entre {clock(a['t'], now)} et "
+                  f"{clock(b['t'], now)}, avant la remise à zéro annoncée ({clock(instant(a['reset']), now)})."
+                  for a, b in early_resets(rows)]
+    lines += [f'| {plan} | — | — | — | — | **NON LU** : {reason} |' for plan, reason in failed.items()]
+    if gifts:
+        lines += ['', '## Compteurs remis à zéro en avance (7 derniers jours)', '', *gifts]
+    return '\n'.join(lines) + '\n'
+
+
+def main(argv=None):
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8')
+    parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    parser.add_argument('--hours', type=float, default=3, help='width of the pace (default 3)')
+    parser.add_argument('--json', action='store_true', help='the readings of this run, as JSON')
+    parser.add_argument('--no-record', action='store_true', help='read without adding to the history')
+    parser.add_argument('--history', type=Path, default=HISTORY)
+    parser.add_argument('--container', default=os.environ.get('CLAUDISH_HUB_CONTAINER', CONTAINER))
+    parser.add_argument('--health', default=HEALTH)
+    args = parser.parse_args(argv)
+    if args.hours <= 0:
+        parser.error('--hours must be positive')
+    try:
+        answers = ask(args.container, args.health)
+    except OSError as error:
+        print(f'pas de hub à interroger ici : {error}', file=sys.stderr)
+        return 2
+    now = dt.datetime.now(UTC)
+    gauges, failed = normalise(answers)
+    stamp = now.strftime('%Y-%m-%dT%H:%M:%SZ')
+    fresh = [{'ts': stamp, **one} for one in gauges]
+    history = load(args.history, now - dt.timedelta(days=7)) + [{**row, 't': now} for row in fresh]
+    if not args.no_record and fresh:
+        args.history.parent.mkdir(parents=True, exist_ok=True)
+        torn = args.history.exists() and not args.history.read_bytes().endswith(b'\n')
+        with args.history.open('a', encoding='utf-8', newline='\n') as out:
+            out.write('\n' * torn + ''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in fresh))
+    if args.json:
+        print(json.dumps({'ts': stamp, 'gauges': gauges, 'failed': failed}, ensure_ascii=False, indent=2))
+    else:
+        print(render(gauges, failed, history, now, args.hours), end='')
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
