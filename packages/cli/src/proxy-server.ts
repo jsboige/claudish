@@ -28,6 +28,7 @@ import {
   type FailoverStep,
   NATIVE_BUCKET,
   buildServingNoteForRequest,
+  buildWalkNoticeText,
   classifyNominalBucket,
   delegationCandidateBound,
   earliestWalledReprobeAt,
@@ -2745,6 +2746,11 @@ export async function createProxyServer(
             // closure below cannot keep this block's non-null narrowing —
             // capture it as a const, exactly like main's walkRole.
             const walkRole: FailoverRole = role;
+            // #1515: the one fact the notice may state about why the walk
+            // opened — the status the nominal attempt ended with. Captured
+            // here, before any step is tried: it is the nominal's answer, never
+            // a walk step's.
+            const walkTriggerStatus = response.status;
             // ONE paid walk attempt, factored so the advances below reuse the
             // exact bookkeeping. A served attempt mirrors the loop's success
             // bookkeeping (a success resets a step's failure count; it never
@@ -2804,6 +2810,33 @@ export async function createProxyServer(
                 );
                 return { served: null, budgetRefused: true };
               }
+              // #747 (b) / #1515: the walk's substitute gets the request-side
+              // serving note like any substitute. The banner that announces it
+              // is stripped from assistant history before the next upstream
+              // call, so without this note the model that served a walk lost
+              // the capability facts the #747 split promises (review of #1522,
+              // blocking finding 2). Same mutate-before / restore-after pattern
+              // as the loop's own attempt, scoped to THIS attempt: restored on
+              // every exit that did not serve — a first target that fails must
+              // not leave its note for the advance to stack a second one on.
+              // The text is the banner's own (`buildWalkNoticeText`), so the
+              // client and the serving model read the same facts. Kill switch:
+              // CLAUDISH_FAILOVER_REQUEST_NOTE=0.
+              const systemBeforeWalkNote = body.system;
+              const walkServingNote =
+                (process.env.CLAUDISH_FAILOVER_REQUEST_NOTE || "").trim() !== "0"
+                  ? buildWalkNoticeText(
+                      clientRole ?? walkRole,
+                      target.step,
+                      target.stepIndex,
+                      { triggerStatus: walkTriggerStatus },
+                      cascadeRoleJumped ? walkRole : undefined
+                    )
+                  : null;
+              if (walkServingNote) appendSystemNote(body, walkServingNote);
+              const restoreWalkNote = (): void => {
+                if (walkServingNote) body.system = systemBeforeWalkNote;
+              };
               let walkRelease: (() => void) | undefined;
               try {
                 // Resolved like a loop attempt (`resolveAttempt`): the walk's
@@ -2848,11 +2881,30 @@ export async function createProxyServer(
                 // success bookkeeping: a step that answered nobody proved
                 // nothing.
                 if (isClientGoneResponse(targetResp)) {
+                  restoreWalkNote(); // nobody received it — the note dies with the attempt
                   return {
                     served: walkRelease ? withBudgetRelease(targetResp, walkRelease) : targetResp,
                   };
                 }
                 if (targetResp.ok) {
+                  // #1515: this request WAS substituted — the WALK served it —
+                  // and a substitution is announced (doctrine). The loop's own
+                  // record site sits below it; the walk mirrors it here so the
+                  // notice builders name the step that actually answered, and
+                  // the `walk` mark lets the notice builders announce a serve
+                  // that by #299 B's no-state contract left nothing armed —
+                  // with the status the nominal attempt ended with, the one
+                  // fact the text states about why. Role = the client's, as
+                  // everywhere: a post-jump walk records under the role the
+                  // client asked for, `via` naming the cascade that served.
+                  recordServedStepForNotices(
+                    c,
+                    clientRole ?? walkRole,
+                    target.step,
+                    target.stepIndex,
+                    cascadeRoleJumped ? walkRole : undefined,
+                    { walk: { triggerStatus: walkTriggerStatus } }
+                  );
                   if (!target.step.roleRef) resetStepSuccess(walkRole, target.stepIndex);
                   // Only credit the owner that actually served: a delegation
                   // resolved to a different concrete (or to null ⇒ cannot
@@ -2878,12 +2930,15 @@ export async function createProxyServer(
                 // Not ok: READ the body — it is both the classifier's input
                 // (#598) and the drain; the drained bytes end the lease.
                 // Nothing is written.
+                restoreWalkNote(); // the attempt did not serve — its note goes with it
                 const targetErrBody = await targetResp.text().catch(() => "");
                 walkRelease?.();
                 return { served: null, status: targetResp.status, errBody: targetErrBody };
               } catch (err) {
-                // The attempt itself threw — the lease (if committed) ends
-                // here, then the throw is classified as below.
+                // The attempt itself threw — the note (if any) and the lease
+                // (if committed) end here, then the throw is classified as
+                // below.
+                restoreWalkNote();
                 walkRelease?.();
                 // #769 — a RoutingError here is NOT an attempt failure: the
                 // target was unroutable at CONSTRUCTION (no credential for its

@@ -73,6 +73,9 @@ const TEXT_STREAM = [
   `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
 ].join("");
 
+/** The notice the wrapper's own tests prepend. */
+const NOTICE = "[claudish] You are a budget substitute.";
+
 describe("prependNoticeToAnthropicStream — SSE boundary loop", () => {
   it("reassembles events whose \\n\\n boundary straddles two chunks, shifts indexes, leads with the notice", async () => {
     const evMessageStart = `event: message_start\ndata: ${JSON.stringify({
@@ -150,6 +153,45 @@ describe("prependNoticeToAnthropicStream — SSE boundary loop", () => {
     // Whole event processed (shifted), partial byte-for-byte at the tail.
     expect(out).toContain('"type":"content_block_delta","index":1');
     expect(out.endsWith(partial)).toBe(true);
+  });
+
+  // #1515 review (non-blocking finding 3): the walk newly routes streams
+  // through this wrapper, so its failure contract is pinned rather than
+  // assumed. A source whose reader THROWS — a stream already broken underneath,
+  // since the handlers finalize their own errors upstream of here
+  // (`finalizeWithError`) — ends the client's stream: it never hangs and never
+  // rejects, and relays only the events delivered before the error. The wrapper
+  // synthesizes NO terminal frame of its own (there is no `message_stop` in
+  // what follows). That is the measured limit, stated — not a claim that this
+  // path satisfies "every terminating path emits message_stop".
+  it("a source whose reader throws mid-stream: the wrapper ends the stream (never hangs, never rejects), relays what came before, adds no terminal frame", async () => {
+    const enc = new TextEncoder();
+    const cut = TEXT_STREAM.indexOf("content_block_delta");
+    let pulls = 0;
+    const dying = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulls++ === 0) {
+          controller.enqueue(enc.encode(TEXT_STREAM.slice(0, cut)));
+          return;
+        }
+        controller.error(new Error("upstream died mid-stream"));
+      },
+    });
+    const out = await collect(prependNoticeToAnthropicStream(dying, NOTICE)); // resolves — the never-hang contract
+    expect(out).toContain('"type":"message_start"');
+    expect(out).toContain(NOTICE); // the first block's start was seen — the notice led it
+    expect(out).not.toContain("Hello"); // nothing after the error
+    expect(out).not.toContain('"type":"message_stop"');
+  });
+
+  it("a source ALREADY errored: the wrapper resolves with an empty stream — no rejection, no frame", async () => {
+    const errored = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(new Error("gone before the first read"));
+      },
+    });
+    const out = await collect(prependNoticeToAnthropicStream(errored, NOTICE));
+    expect(out).toBe("");
   });
 });
 
@@ -269,9 +311,10 @@ describe("#229 — notice policy and header encoding", () => {
 // the model's own history, while a response header is per-response metadata,
 // read by the client on each answer.
 //
-// Not on this line, so not pinned here: the walk record (#1515) and the
-// machine-nominal stand-in (#1490) that main's own pins cover — v15's
-// ServedStepRecord carries neither (forward-port tracked by #1912).
+// Not on this line, so not pinned here: the machine-nominal stand-in (#1490),
+// which main's own pins cover— v15's
+// ServedStepRecord does not carry it (forward-port tracked by #1912). The walk
+// record (#1515) arrived with lot C and is pinned in its own section below.
 describe("#1840 — the header channel carries the notice on EVERY substituted streamed response of a named session", () => {
   const oai = noticePolicyForIngress("/v1/chat/completions");
   const native = noticePolicyForIngress("/v1/messages");
@@ -548,5 +591,271 @@ describe("#1840 — the header channel carries the notice on EVERY substituted s
     const r = await applyFailoverNotices(sse(), "opus", null, true, oai, undefined, ARMED_REC);
     expect(headerText(r)).toBeNull();
     expect(await r.text()).toBe(TEXT_STREAM);
+  });
+});
+
+// ─── #1515: a walk-served turn is announced on each ingress ───────────────────
+//
+// Port of main's c2c3a75bc to the v15 module (#641 lot C). The walk writes no
+// arm, so nothing here is "armed": the record alone is the licence. The header
+// channel needs no session, but its fallback is keyed on the ABSENCE of one and
+// nothing else (review of #1522, non-blocking finding 1).
+//
+// One of main's four tests differs by more than its wording. Main's "NAMED
+// session: no fallback header on the second response" pinned the
+// one-notice-per-step dedup ON THE HEADER CHANNEL; on this line #1840 moved
+// that dedup to the in-content banner alone, so a named session's streamed
+// response carries the header on EVERY response — a walk like an armed
+// cascade — and the test reads the reverse. The tests after main's four pin
+// what that composition adds here.
+describe("#1515 — a walk-served record on each ingress", () => {
+  const WALK_REC: ServedStepRecord = {
+    role: "sonnet",
+    step: { target: "ds@deepseek-flash", label: "deepseek-flash", direction: "degraded" },
+    stepIndex: 0,
+    walk: { triggerStatus: 529 },
+  };
+  const oai = noticePolicyForIngress("/v1/chat/completions");
+  const native = noticePolicyForIngress("/v1/messages");
+  /** #1875: the requester's opt-in, on the native route. */
+  const optIn = noticePolicyForIngress("/v1/messages", "header");
+  const reset = () =>
+    resetFailoverForTests({ CLAUDISH_FAILOVER_SONNET: "s0@x>s1@y", CLAUDISH_FAILOVER_AUTO: "1" });
+  const realNow = Date.now;
+  afterEach(() => {
+    Date.now = realNow;
+    resetFailoverForTests();
+  });
+  /** A streamed response whose body is the model's own bytes. */
+  const stream = (): Response =>
+    new Response(streamFrom(TEXT_STREAM), {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  const headerText = (r: Response): string | null => {
+    const raw = r.headers.get(NOTICE_HEADER);
+    return raw === null ? null : noticeFromHeaderValue(raw);
+  };
+  /** Armed on a wall at `t0`, nominal answers 11 min later: the role RECOVERS. */
+  function armThenRecover(): void {
+    let clock = 1_000_000;
+    Date.now = () => clock;
+    resetFailoverForTests();
+    initFailover({
+      CLAUDISH_FAILOVER_OPUS: "qwen-token-plan@qwen3.8-max>gc@glm-5.2>deepseek@deepseek-payg",
+      CLAUDISH_FAILOVER_OPUS_LABEL: "Qwen 3.8 Max>GLM-5.2>DeepSeek PAYG",
+      CLAUDISH_FAILOVER_OPUS_DIRECTION: "degraded>degraded>improved",
+      CLAUDISH_FAILOVER_AUTO: "1",
+    } as NodeJS.ProcessEnv);
+    armFailover("opus", "weekly wall");
+    clock += 11 * 60 * 1000;
+    isFailoverActive("opus");
+    onNominalSuccess("opus");
+    expect(isRecovering("opus")).toBe(true);
+  }
+
+  it("OpenAI ingress, ANONYMOUS and streamed: the walk header rides the response, the body stays the model's own", async () => {
+    reset();
+    const out = await applyFailoverNotices(
+      stream(),
+      "sonnet",
+      null,
+      true,
+      oai,
+      undefined,
+      WALK_REC
+    );
+    expect(await out.text()).toBe(TEXT_STREAM);
+    const text = headerText(out);
+    expect(text).toBeTruthy();
+    expect(text).toContain("for this request only");
+    expect(text).not.toMatch(/exhaust|continue the work/i);
+    // No session ⇒ no dedup: the next anonymous response is announced again.
+    const again = await applyFailoverNotices(
+      stream(),
+      "sonnet",
+      null,
+      true,
+      oai,
+      undefined,
+      WALK_REC
+    );
+    expect(headerText(again)).toBe(text);
+    expect(await again.text()).toBe(TEXT_STREAM);
+    // Nothing was armed by the announcement.
+    expect(isFailoverActive("sonnet")).toBe(false);
+  });
+
+  it("OpenAI ingress, NAMED session (#1840 on this line): the header rides EVERY streamed response — the walk text, each time", async () => {
+    reset();
+    const first = await applyFailoverNotices(
+      stream(),
+      "sonnet",
+      "sess-walk",
+      true,
+      oai,
+      undefined,
+      WALK_REC
+    );
+    const second = await applyFailoverNotices(
+      stream(),
+      "sonnet",
+      "sess-walk",
+      true,
+      oai,
+      undefined,
+      WALK_REC
+    );
+    const firstText = headerText(first);
+    expect(firstText).toContain("for this request only");
+    // The per-step dedup is the IN-CONTENT banner's on this line: the second
+    // streamed response of the same session, same step, is announced too.
+    expect(headerText(second)).toBe(firstText);
+    expect(await second.text()).toBe(TEXT_STREAM); // the header announces; the content is untouched
+  });
+
+  it("native ingress, ANONYMOUS and streamed: no banner — the no-session skip is unchanged in content", async () => {
+    reset();
+    const out = await applyFailoverNotices(
+      stream(),
+      "sonnet",
+      null,
+      true,
+      native,
+      undefined,
+      WALK_REC
+    );
+    expect(await out.text()).toBe(TEXT_STREAM);
+    expect(out.headers.get(NOTICE_HEADER)).toBeNull();
+  });
+
+  it("non-streamed on the OpenAI ingress: the header carries the walk text, never the armed condensation form", async () => {
+    reset();
+    const message = { id: "msg_walk", content: [{ type: "text", text: "answer" }] };
+    const out = await applyFailoverNotices(
+      new Response(JSON.stringify(message), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+      "sonnet",
+      null,
+      false,
+      oai,
+      undefined,
+      WALK_REC
+    );
+    expect(await out.json()).toEqual(message); // nothing appended
+    const text = noticeFromHeaderValue(out.headers.get(NOTICE_HEADER)!);
+    expect(text).toContain("for this request only");
+    expect(text).not.toMatch(/exhaust|Failover model active|requests that follow it/i);
+  });
+
+  // ── what the composition with #1840 and #1875 adds on this line ──
+
+  it("`x-claudish-notice: header` on /v1/messages (#1875), ANONYMOUS and streamed: the walk rides the opt-in header, never the content", async () => {
+    reset();
+    const out = await applyFailoverNotices(
+      stream(),
+      "sonnet",
+      null,
+      true,
+      optIn,
+      undefined,
+      WALK_REC
+    );
+    expect(await out.text()).toBe(TEXT_STREAM);
+    expect(headerText(out)).toContain("for this request only");
+  });
+
+  it("native ingress, NAMED session: the walk banner rides block 0 ONCE — the per-depth dedup belongs to the content", async () => {
+    reset();
+    const first = await applyFailoverNotices(
+      stream(),
+      "sonnet",
+      "sess-walk-native",
+      true,
+      native,
+      undefined,
+      WALK_REC
+    );
+    const firstBody = await first.text();
+    expect(firstBody).toContain("for this request only");
+    expect(firstBody).not.toBe(TEXT_STREAM);
+    expect(first.headers.get(NOTICE_HEADER)).toBeNull();
+    // The next turn of the same session, same step: the model's own bytes.
+    const second = await applyFailoverNotices(
+      stream(),
+      "sonnet",
+      "sess-walk-native",
+      true,
+      native,
+      undefined,
+      WALK_REC
+    );
+    expect(await second.text()).toBe(TEXT_STREAM);
+    expect(second.headers.get(NOTICE_HEADER)).toBeNull();
+  });
+
+  it("a header-channel response spends none of the walk banner's dedup: the session's first /v1/messages banner still fires — once", async () => {
+    reset();
+    for (let i = 0; i < 2; i++) {
+      const r = await applyFailoverNotices(
+        stream(),
+        "sonnet",
+        "sess-walk-mixed",
+        true,
+        oai,
+        undefined,
+        WALK_REC
+      );
+      expect(headerText(r)).toContain("for this request only");
+      await r.text();
+    }
+    const banner = await applyFailoverNotices(
+      stream(),
+      "sonnet",
+      "sess-walk-mixed",
+      true,
+      native,
+      undefined,
+      WALK_REC
+    );
+    const body = await banner.text();
+    expect(body).not.toBe(TEXT_STREAM);
+    expect(body).toContain("for this request only");
+    const again = await applyFailoverNotices(
+      stream(),
+      "sonnet",
+      "sess-walk-mixed",
+      true,
+      native,
+      undefined,
+      WALK_REC
+    );
+    expect(await again.text()).toBe(TEXT_STREAM);
+  });
+
+  it("anonymous on the header channel: a RECOVERY has nothing to say, and neither has a record without the walk mark — only a walk does", async () => {
+    // The fallback is keyed on the ABSENCE of a session, and on a walk record.
+    armThenRecover();
+    const recovering = await applyFailoverNotices(stream(), "opus", null, true, oai);
+    // A recovery note is keyed on a session — never on an anonymous header.
+    expect(headerText(recovering)).toBeNull();
+    expect(await recovering.text()).toBe(TEXT_STREAM);
+    expect(isRecovering("opus")).toBe(true);
+
+    reset();
+    const PLAIN_REC: ServedStepRecord = { role: "sonnet", step: WALK_REC.step, stepIndex: 0 };
+    const plain = await applyFailoverNotices(
+      stream(),
+      "sonnet",
+      null,
+      true,
+      oai,
+      undefined,
+      PLAIN_REC
+    );
+    expect(headerText(plain)).toBeNull();
+    expect(await plain.text()).toBe(TEXT_STREAM);
   });
 });

@@ -28,17 +28,18 @@
  * already IS the header channel), so no pin can tell it apart — stated, not
  * claimed.
  *
- * Not on this line: the anonymous walk notice (#1515). A STREAMED request
- * without a session therefore gets no notice on the header channel here, where
- * main's carries the walk notice — pinned below as this line's fact, for the
- * forward-port (#1912) to flip.
+ * #1515 (lot C of the #641 port) flipped the one "not on this line" fact: a
+ * WALK-served turn is announced on the header channel with NO session
+ * (`walkNoticeTextForAnonymous`) — the walk record is the only licence there.
+ * The armed cascade and a recovery stay silent for an anonymous streamed
+ * request, pinned below as the negative control, next to the positive walk pin.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { resetFailoverForTests } from "./fork/failover.js";
+import { resetFailoverForTests, setRoleNominalResolver } from "./fork/failover.js";
 import { NOTICE_HEADER, noticeFromHeaderValue } from "./handlers/shared/failover-stream-notice.js";
 import { createProxyServer } from "./proxy-server.js";
 import { installStubFetch } from "./test-support/stub-fetch.js";
@@ -105,6 +106,10 @@ const realFetch = globalThis.fetch;
 /** The failover step: a custom endpoint served by the intercepted fetch. */
 const STEP_MODEL = "notice-ep@fake-flash";
 const ROLE_MODEL = "claude-sonnet-5";
+/** #1515: the walk's NOMINAL — a second custom endpoint whose every answer is
+ *  HTTP 529 (the stub's overload branch), so the #299 B walk opens on it. */
+const NOMINAL_MODEL = "nom-ep@fake-nom";
+const NOMINAL_OVERLOAD_URL = `${UPSTREAM_BASE}/nom`;
 
 /** What the proxy actually sent to the fake endpoint, in order. */
 interface UpstreamCall {
@@ -156,6 +161,12 @@ beforeEach(() => {
           format: "openai",
           apiKey: "test-key",
         },
+        "nom-ep": {
+          kind: "simple",
+          url: `${NOMINAL_OVERLOAD_URL}/v1`,
+          format: "openai",
+          apiKey: "test-key",
+        },
       },
     }),
     "utf-8"
@@ -174,6 +185,13 @@ beforeEach(() => {
       const headerNames: string[] = [];
       req.headers.forEach((_value, name) => headerNames.push(name.toLowerCase()));
       upstreamCalls.push({ url: req.url, headerNames, body });
+      // #1515: the walk's nominal refuses every attempt with an overload.
+      if (req.url.startsWith(NOMINAL_OVERLOAD_URL)) {
+        return new Response(
+          JSON.stringify({ error: { type: "overloaded_error", message: "overloaded" } }),
+          { status: 529, headers: { "content-type": "application/json" } }
+        );
+      }
       return fakeUpstreamSSE();
     }
     if (new URL(req.url).host === REAL_CATALOG_HOST) return catalogUnavailable();
@@ -221,6 +239,44 @@ async function spinArmed(): Promise<void> {
     CLAUDISH_FAILOVER_SONNET: STEP_MODEL,
     CLAUDISH_FAILOVER_ACTIVE: "sonnet",
   });
+}
+
+/**
+ * #1515: spin UNARMED with the sonnet role routed to a nominal that answers
+ * 529 on every attempt (`nom-ep`), so the #299 B walk opens and the step
+ * (`notice-ep`) serves the turn. The modelMap mirrors the hub wiring — the
+ * ROLE keyword picks the lane (proxy-server-overload-walk-route.test.ts).
+ *
+ * Returns the restore of the CLAUDISH_FAILOVER_* family: this seat's shells
+ * carry the real cascade env, and the walk's switches must start absent. The
+ * caller restores in a `finally` — a key the walk sets would otherwise outlive
+ * the test and reach the armed pins of this file.
+ */
+async function spinWalk(): Promise<() => void> {
+  const saved: Record<string, string | undefined> = {};
+  for (const key of Object.keys(process.env)) {
+    if (!key.startsWith("CLAUDISH_FAILOVER_")) continue;
+    saved[key] = process.env[key];
+    delete process.env[key];
+  }
+  activeProxy = await createProxyServer(
+    PROXY_PORT,
+    undefined,
+    undefined,
+    false,
+    undefined,
+    { sonnet: NOMINAL_MODEL },
+    { quiet: true, skipBackgroundWarmers: true }
+  );
+  resetFailoverForTests({ CLAUDISH_FAILOVER_SONNET: STEP_MODEL });
+  setRoleNominalResolver((role) => (role === "sonnet" ? NOMINAL_MODEL : undefined));
+  return () => {
+    for (const key of Object.keys(process.env)) {
+      if (!key.startsWith("CLAUDISH_FAILOVER_")) continue;
+      if (key in saved) process.env[key] = saved[key];
+      else delete process.env[key];
+    }
+  };
 }
 
 /**
@@ -345,16 +401,18 @@ describe("#1875 — /v1/messages honours `x-claudish-notice: header`", () => {
     }
   }, 30_000);
 
-  test("this line, no session: STREAMED stays silent on the header channel (no walk notice here, #1515 absent); non-streaming still carries the header", async () => {
+  test("no session, an ARMED cascade: STREAMED stays silent on the header channel (only a WALK is announced there, #1515 — next test); non-streaming still carries the header", async () => {
     await spinArmed();
 
     const refStream = await askMessages(true, { model: STEP_MODEL });
     expect(refStream.status).toBe(200);
     const refStreamText = await refStream.text();
 
-    // Streamed, opted in, anonymous: nothing keys a notice on this channel —
+    // Streamed, opted in, anonymous, ARMED: nothing keys a notice on this channel —
     // and the in-content banner keeps its own no-session skip, so the request
-    // is not answered in content either.
+    // is not answered in content either. The licence a stream gate honours
+    // without a session is a WALK record (#1515, next test); an ARMED record
+    // never is.
     const streamRes = await askMessages(true, { notice: "header" });
     expect(streamRes.status).toBe(200);
     expect(streamRes.headers.get(NOTICE_HEADER)).toBeNull();
@@ -375,5 +433,59 @@ describe("#1875 — /v1/messages honours `x-claudish-notice: header`", () => {
     const jsonText = await jsonRes.text();
     expect(jsonText).not.toContain("[claudish]");
     expect(normalizeMessageId(jsonText)).toBe(normalizeMessageId(refJsonText));
+  }, 30_000);
+
+  // ── #1515 (lot C of the #641 port): the walk IS the licence ──────────────────
+  test("#1515 × #1875: anonymous, STREAMED, `x-claudish-notice: header` — a WALK-served turn is announced on the header; without the opt-in nothing is announced", async () => {
+    const restoreFamily = await spinWalk();
+    try {
+      // Reference: the step asked DIRECTLY — no role, no walk, no notice.
+      const refRes = await askMessages(true, { model: STEP_MODEL });
+      expect(refRes.status).toBe(200);
+      expect(refRes.headers.get(NOTICE_HEADER)).toBeNull();
+      const refText = await refRes.text();
+
+      // Streamed, opted in, anonymous, walk-served: the walk's own record is
+      // the licence the stream gate honours — main's c2c3a75bc, on this line.
+      const res = await askMessages(true, { notice: "header" });
+      expect(res.status).toBe(200);
+      const header = res.headers.get(NOTICE_HEADER);
+      expect(header).toBeTruthy();
+      const notice = noticeFromHeaderValue(header!);
+      expect(notice).toContain(STEP_MODEL);
+      expect(notice).toContain("for this request only.");
+      expect(notice).toContain("(HTTP 529 on the nominal attempt).");
+      // The armed form's sentence is false for a one-request walk.
+      expect(notice).not.toContain("requests that follow it");
+      const text = await res.text();
+      expect(text).not.toContain("[claudish]");
+      expect(normalizeMessageId(text)).toBe(normalizeMessageId(refText));
+
+      // Without the opt-in the walk serves all the same and NOTHING is
+      // announced: the in-content banner keeps its no-session skip — the
+      // anonymous fallback lives on the header channel only.
+      const plainRes = await askMessages(true, {});
+      expect(plainRes.status).toBe(200);
+      expect(plainRes.headers.get(NOTICE_HEADER)).toBeNull();
+      const plainText = await plainRes.text();
+      expect(plainText).not.toContain("[claudish]");
+      expect(normalizeMessageId(plainText)).toBe(normalizeMessageId(refText));
+
+      // Each role request paid the nominal's 529, then the step; the step's
+      // request carried the #747 (b) note (the walk's own text), the nominal's
+      // none, and the direct reference none.
+      const overloadCalls = upstreamCalls.filter((call) =>
+        call.url.startsWith(NOMINAL_OVERLOAD_URL)
+      );
+      expect(overloadCalls).toHaveLength(2);
+      const stepCalls = upstreamCalls.filter((call) => !call.url.startsWith(NOMINAL_OVERLOAD_URL));
+      expect(stepCalls).toHaveLength(3);
+      expect(stepCalls[0]!.body).not.toContain("[claudish]");
+      expect(stepCalls[1]!.body).toContain("for this request only.");
+      expect(stepCalls[2]!.body).toContain("for this request only.");
+      for (const call of overloadCalls) expect(call.body).not.toContain("[claudish]");
+    } finally {
+      restoreFamily();
+    }
   }, 30_000);
 });
