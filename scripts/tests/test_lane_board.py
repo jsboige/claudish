@@ -31,6 +31,21 @@ class BoardTests(unittest.TestCase):
         self.assertNotIn('— min',md)
         self.assertNotIn('— min',ht)
 
+    def test_thrash_is_little_work_between_condensations_not_their_rate(self):
+        def session(works):
+            contexts=[200000]
+            for n in works+[1]:
+                contexts+=[80000]*(n-1)+[200000] if n>1 else [80000]
+            return b.saturation([self.row(i,c) for i,c in enumerate(contexts)])
+        busy,loop,broken=session([12,12,12,12,12,12]),session([9,9,9]),session([9,9,12,9,9])
+        self.assertEqual([(x['compactions'],x['thrash']) for x in (busy,loop,broken)],[(7,False),(4,True),(6,False)])
+        self.assertGreater(busy['rate_h'],4)
+
+    def test_a_request_dated_like_the_condensation_is_after_it(self):
+        # two requests share the second of the first condensation: both are work done since it
+        series=[(0,200000),(10,80000),(10,81000),(20,82000),(30,80000)]
+        self.assertEqual(b.work_between(series,[(10,200000,80000),(30,200000,80000)]), [3])
+
     def test_a_condensation_with_a_high_floor_counts(self):
         # #1887: against the capture census of 22/12 10:08-13:07Z (236 condensations), a drop to 60 % found 217 and
         # missed them on the sessions whose floor is highest; 80 % finds 233.

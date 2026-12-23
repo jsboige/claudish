@@ -111,9 +111,9 @@ Procédure, seuils et canaux : `docs/reference/lane-surveillance.md`. À chaque 
 2. **Condensations et saturation** — `python scripts/lane-saturation.py` (relevé continu, une seconde,
    `--lane machine:workspace` pour le détail ; seuils : `lane-surveillance.md` § Saturation organ). Le
    recensement des captures (`compaction-census.py`, ~10 min/h lue) ne sert plus qu'à un verdict contesté,
-   **un seul lecteur de captures à la fois**. `plancher monté` (nettement au-dessus du plancher de
-   naissance ; `rythme` seul ou plancher haut dès la naissance = structurel : le levier est
-   l'amincissement, pas l'arrêt) → arrêt-pour-passation demandé à la lane (mention
+   **un seul lecteur de captures à la fois**. **Jamais sur un rythme** : une lane qui travaille
+   condense. `boucle` = agir dans le cycle. `grosses lectures` → sous-agents, `plancher lourd` →
+   amincissement, sans arrêt. `session pleine` → arrêt-pour-passation demandé à la lane (mention
    `machine:workspace` + message de session si elle tourne ici), vérifié par effet, puis porté au relais.
 3. **Qui paie** — `python scripts/payg-by-role.py --hours 2` et les lignes `[Failover] WALK` du log du hub.
    Les refus z.ai se classent par la **phrase** du fournisseur dans `upstream-errors.log` (« Rate limit
