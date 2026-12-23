@@ -28,6 +28,10 @@
  *      fires, and "" becomes a live value (Number("") === 0 turned the
  *      overflow floor OFF; the catalog URL chain fetched ""). Reads of those
  *      names must treat "" as unset at the site.
+ *   4. compose → itself (#1956 review): a line that interpolates reads the
+ *      variable it sets. `A=${B:-}` passes directions 1 and 2 — A is injected,
+ *      A is read — while the value the operator writes under A goes nowhere
+ *      and B's value silently drives two knobs.
  *
  * Read shapes covered: `.NAME` dot access on `process.env` (or the `env`
  * parameter objects that carry it), `["NAME"]` bracket access with a literal
@@ -215,6 +219,30 @@ export function composeEnvNames(composeText: string): Set<string> {
     names.add(m[1]);
   }
   return names;
+}
+
+/** A compose environment line whose value comes from another variable. */
+export interface CrossedLine {
+  name: string;
+  reads: string;
+}
+
+/**
+ * Direction 4 verdict. Every `NAME=` line of the file counts, not only the
+ * CLAUDISH_* ones: the provider keys cross the same way. The name compared is
+ * the first one interpolated — a fallback nested behind it (`${A:-${B:-}}`) is
+ * a chain, not a cross. A line without `${` (`NODE_ENV=production`) is a
+ * literal and reads nothing.
+ */
+export function composeEnvLines(composeText: string): { lines: number; crossed: CrossedLine[] } {
+  let lines = 0;
+  const crossed: CrossedLine[] = [];
+  for (const m of composeText.matchAll(/^\s*- ["']?([A-Z][A-Z0-9_]*)=(.*)$/gm)) {
+    lines++;
+    const reads = m[2].match(/\$\{([A-Za-z_][A-Za-z0-9_]*)/)?.[1];
+    if (reads !== undefined && reads !== m[1]) crossed.push({ name: m[1], reads });
+  }
+  return { lines, crossed };
 }
 
 /**
@@ -493,6 +521,44 @@ describe("#310 compose env coverage (all CLAUDISH_*)", () => {
       dead,
       "compose entries the code never reads (renamed knob? stale line?):\n  " + dead.join("\n  ")
     ).toEqual([]);
+  });
+
+  test("every compose line reads the variable it sets (no crossed line)", () => {
+    const { lines, crossed } = composeEnvLines(composeText);
+    // Parser alive: it sees at least every name the CLAUDISH_* parser sees.
+    expect(lines).toBeGreaterThanOrEqual(composeNames.size);
+    expect(
+      crossed,
+      "compose lines fed by another variable — the operator's value for the name never arrives:\n" +
+        crossed.map((c) => `  ${c.name}=\${${c.reads}…}`).join("\n")
+    ).toEqual([]);
+  });
+
+  test("positive control (mutation): a crossed line is named, a literal and a nested fallback are not", () => {
+    // The real compose with one line fed by its neighbour: the copy-paste slip
+    // directions 1 and 2 both accept.
+    const slipped = composeText.replace(
+      "- CLAUDISH_OLD_REASONING_TRIM_SESSIONS=${CLAUDISH_OLD_REASONING_TRIM_SESSIONS:-}",
+      "- CLAUDISH_OLD_REASONING_TRIM_SESSIONS=${CLAUDISH_OLD_REASONING_TRIM_MODELS:-}"
+    );
+    expect(slipped).not.toBe(composeText);
+    expect(composeEnvLines(slipped).crossed).toEqual([
+      { name: "CLAUDISH_OLD_REASONING_TRIM_SESSIONS", reads: "CLAUDISH_OLD_REASONING_TRIM_MODELS" },
+    ]);
+    expect(coverageGaps(scan, composeEnvNames(slipped))).toEqual([]);
+    expect(deadComposeEntries(scan, composeEnvNames(slipped))).toEqual([]);
+
+    const shapes = [
+      "      - NODE_ENV=production",
+      "      - A_KEY=${A_KEY:-${B_KEY:-}}",
+      '      - "C_KEY=${C_KEY-}"',
+      '      - "D_KEY=${E_KEY-}"',
+      "      # - F_KEY=${G_KEY:-}",
+    ].join("\n");
+    expect(composeEnvLines(shapes)).toEqual({
+      lines: 4,
+      crossed: [{ name: "D_KEY", reads: "E_KEY" }],
+    });
   });
 
   test("no stale exemptions — every EXEMPT name is still read somewhere", () => {
