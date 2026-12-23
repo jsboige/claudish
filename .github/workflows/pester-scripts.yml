@@ -12,9 +12,11 @@
 # workflow file. A packages/cli-only PR does not pay for a Pester run.
 #
 # Python files are taken back out (`!scripts/**/*.py`, AFTER `scripts/**`: the
-# last matching pattern wins). No Pester file runs or reads one - the interpreter
-# is a stub wherever a script calls Python - and `scripts-tests` in test.yml owns
-# them. On 23/12 this workflow was the first user of the account's hosted runners
+# last matching pattern wins). No Pester file runs one - the interpreter is a stub
+# wherever a script calls Python - and `scripts-tests` in test.yml owns them.
+# One is put back, `lane-matrix.py`: compress-captures.ps1 looks for it on disk, so
+# renaming it must run the suite (compress-captures-exit.Tests.ps1 went red on a copy
+# without any .py, and it was the only file to). On 23/12 this workflow was the first user of the account's hosted runners
 # (457 of 1730 min over 3 h, jobs waiting 50-65 min), and 147 of its 280 runs of
 # the 14 days before had no other file to test.
 #
@@ -38,6 +40,7 @@ on:
     paths:
       - 'scripts/**'
       - '!scripts/**/*.py'
+      - 'scripts/lane-matrix.py'
       - 'package.json'
       - '.github/workflows/pester-scripts.yml'
   push:
@@ -45,6 +48,7 @@ on:
     paths:
       - 'scripts/**'
       - '!scripts/**/*.py'
+      - 'scripts/lane-matrix.py'
       - 'package.json'
       - '.github/workflows/pester-scripts.yml'
   workflow_dispatch:
