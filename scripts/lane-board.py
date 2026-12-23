@@ -278,8 +278,9 @@ def condensations(rows):
     The one condensation rule of the usage ledger, shared with lane-saturation.py (#1887).
     A condensation is a fall to 80 % or less of a context of at least 100k. Against the capture census
     of 22/12 10:08 -> 13:07Z (236 condensations): 60 % found 217 and missed them on the sessions left
-    with the most context (24 of 30, 15 of 20); 80 % finds 233."""
-    main = [(r['_time'], r.get('role'), sum(int(r.get(k) or 0) for k in ('in','cache_read','cache_create')))
+    with the most context (24 of 30, 15 of 20); 80 % finds 233.
+    A fall that is only another provider counting the same conversation is not one (`recounted`)."""
+    main = [(r['_time'], r.get('role'), sum(int(r.get(k) or 0) for k in ('in','cache_read','cache_create')), r.get('provider'))
             for r in rows if not r.get('subagent')]
     main = [r for r in main if r[2] > 0]
     if not main:
@@ -287,8 +288,23 @@ def condensations(rows):
     role = collections.Counter(r[1] for r in main).most_common(1)[0][0]
     # The thread goes on when the user changes its model; a small side call on another role is not the thread.
     thread = {r[1] for r in main if r[2] >= 100000} or {role}
-    series = [(t, context) for t, r, context in sorted(main, key=lambda r:r[0]) if r in thread]
-    return role, series, [(t, prev, cur) for (_, prev), (t, cur) in zip(series, series[1:]) if prev >= 100000 and 5000 <= cur <= .8 * prev]
+    kept = [(t, context, provider) for t, r, context, provider in sorted(main, key=lambda r:r[0]) if r in thread]
+    drops = [(cur[0], prev[1], cur[1]) for i, (prev, cur) in enumerate(zip(kept, kept[1:]), 1)
+             if prev[1] >= 100000 and 5000 <= cur[1] <= .8 * prev[1] and not recounted(kept, i)]
+    return role, [(t, context) for t, context, _ in kept], drops
+
+
+def recounted(kept, i):
+    """True when the fall at `i` is another provider's count and not a condensation (#1942).
+    Kimi can count a quarter fewer tokens than GLM on one conversation. Such a fall is given back in one step when
+    the first provider counts again; a condensation is not. Measured on the 702 falls of 15-23/12 at a change of
+    provider: what the return gives back, over what the fall took, is 0.9 or more for 149 of them, under 0.8 for
+    507 and between for 8; the 38 whose first provider never counted again are kept."""
+    before, after = kept[i-1], kept[i]
+    if before[2] == after[2]:
+        return False
+    back = next((j for j in range(i+1, len(kept)) if kept[j][2] == before[2]), None)
+    return back is not None and kept[back][1] / kept[back-1][1] * after[1] / before[1] >= .9
 
 
 def saturation(rows):

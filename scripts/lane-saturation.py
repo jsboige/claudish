@@ -208,7 +208,7 @@ def read_session(db, machine, session, since, until):
     rows = db.execute('SELECT t, role, sub, ctx, provider, payg, workspace, folder, usd FROM req '
                       'WHERE machine IS ? AND session=? AND t<=? ORDER BY t', (machine, session, until)).fetchall()
     folders = folders_of(row[6:8] for row in rows)
-    found = board.condensations([{'_time': r[0], 'role': r[1], 'subagent': r[2], 'in': r[3]} for r in rows])
+    found = board.condensations([{'_time': r[0], 'role': r[1], 'subagent': r[2], 'in': r[3], 'provider': r[4]} for r in rows])
     window = [r for r in rows if r[0] >= since]
     main_rows = [r for r in window if not r[2]]
     if not found or not main_rows:

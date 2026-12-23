@@ -161,6 +161,11 @@ class Reading(Base):
             self.assertEqual(self.read(condensing(2))['sessions'], [])
         rule.assert_called_once()
 
+    def test_a_change_of_provider_is_told_from_a_condensation(self):
+        kimi = {'provider': 'kimi-coding', 'model_served': 'k3.1-pro'}
+        one = self.only([line(60, 200000), line(50, 150000, **kimi), line(40, 202000), line(30, 152000, **kimi), line(20, 204000)])
+        self.assertEqual((one['condensations'], one['timeline']), (0, []))
+
     def test_counts_floors_rate_and_payers(self):
         one = self.only(condensing(4, floor=80000) + condensing(3, floor=120000, start=60, provider='deepseek',
                                                                 model_served='deepseek-flash'))

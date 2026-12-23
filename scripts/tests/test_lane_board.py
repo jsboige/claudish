@@ -50,6 +50,19 @@ class BoardTests(unittest.TestCase):
         rows=[self.row(0,200000),self.row(1,20000,role='haiku'),self.row(2,201000)]
         self.assertEqual(b.condensations(rows)[2], [])
 
+    def test_another_provider_counting_the_same_thread_is_not_a_condensation(self):
+        # #1942: e00e0c09 on 23/12, GLM and Kimi in turn on one conversation; 18 condensations read, 2 real ones
+        drops = lambda *steps: [d[1:] for d in b.condensations([self.row(i,c,provider=p) for i,(p,c) in enumerate(steps)])[2]]
+        self.assertEqual(drops(('glm',193620),('kimi',150439),('kimi',151581),('glm',197752),('kimi',152766),('glm',199274)), [])
+        # a real one across the change: nothing is given back, whatever the thread has grown to since
+        self.assertEqual(drops(('glm',209000),('kimi',63000),('kimi',152000),('glm',193000)), [(209000,63000)])
+        # one that comes later, on the second provider, is counted once and does not make the first fall real
+        self.assertEqual(drops(('glm',209000),('kimi',157000),('kimi',60000),('glm',80000)), [(157000,60000)])
+        # the first provider has not counted again: the fall is kept
+        self.assertEqual(drops(('glm',209000),('kimi',157000),('kimi',158000)), [(209000,157000)])
+        # one provider: a side call that comes and goes keeps the reading it had
+        self.assertEqual(drops(('glm',209000),('glm',157000),('glm',210000)), [(209000,157000)])
+
     def test_cron_periods(self):
         self.assertEqual(b.cron_period('37 3-23/4 * * *'),'240 min')
         self.assertEqual(b.cron_period('23 7,14,21 * * *'),'irrégulière (7 h / 7 h / 10 h)')
