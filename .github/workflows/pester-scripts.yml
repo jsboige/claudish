@@ -11,6 +11,13 @@
 # scripts/lib/**), package.json (the test:scripts* entries live there) and this
 # workflow file. A packages/cli-only PR does not pay for a Pester run.
 #
+# Python files are taken back out (`!scripts/**/*.py`, AFTER `scripts/**`: the
+# last matching pattern wins). No Pester file runs or reads one - the interpreter
+# is a stub wherever a script calls Python - and `scripts-tests` in test.yml owns
+# them. On 23/12 this workflow was the first user of the account's hosted runners
+# (457 of 1730 min over 3 h, jobs waiting 50-65 min), and 147 of its 280 runs of
+# the 14 days before had no other file to test.
+#
 # The shell axis names the INTERPRETER; steps pick their lane via
 # `if: matrix.shell == ...` with a LITERAL `shell:` — the matrix context is
 # not available in `shell:` itself (GitHub context-availability table), which
@@ -30,12 +37,14 @@ on:
   pull_request:
     paths:
       - 'scripts/**'
+      - '!scripts/**/*.py'
       - 'package.json'
       - '.github/workflows/pester-scripts.yml'
   push:
     branches: [main]
     paths:
       - 'scripts/**'
+      - '!scripts/**/*.py'
       - 'package.json'
       - '.github/workflows/pester-scripts.yml'
   workflow_dispatch:
