@@ -181,7 +181,132 @@ function createMockContext(): any {
   };
 }
 
+/**
+ * Network hermeticity for the web-search suppression pins (#1953; the Hermes
+ * IndexError pin was the first to carry it). Their injections go through the
+ * REAL executeWebSearch chain, which reads its backend from the env at call
+ * time: on a seat whose SEARXNG_URL is reachable an unpinned test makes a live
+ * request, waits out the attempt timeout and dies on bun's 5000 ms test
+ * timeout. `body` runs with the backend pinned to an unreachable loopback and
+ * a short attempt budget, so no search leaves the process and the injection is
+ * always the degradation text (which still carries the query — what those pins
+ * discriminate on). The env is put back in `finally`.
+ *
+ * What this guard does NOT do: pass/fail of the wrapped tests cannot detect the
+ * pin itself drifting away (a dropped loopback still yields a degradation, just
+ * against the seat's own backend). The contract block right below it pins the
+ * guard's lines with no network at all, and each phase arranges the env it
+ * discriminates on so that verdict is seat-independent.
+ */
+async function withPinnedSearchBackend(body: () => Promise<void>): Promise<void> {
+  const saved = {
+    url: process.env.SEARXNG_URL,
+    mcp: process.env.SEARXNG_MCP_URL,
+    timeout: process.env.SEARXNG_ATTEMPT_TIMEOUT_MS,
+  };
+  process.env.SEARXNG_URL = "http://127.0.0.1:1";
+  process.env.SEARXNG_MCP_URL = "";
+  process.env.SEARXNG_ATTEMPT_TIMEOUT_MS = "200";
+  try {
+    await body();
+  } finally {
+    // delete-idiom: under bun, `process.env.K = undefined` stores the STRING
+    // "undefined", leaking it into every test file that runs after this one
+    // (follow-up to #513 review). Same shape as the dialect-test restores.
+    if (saved.url === undefined) delete process.env.SEARXNG_URL;
+    else process.env.SEARXNG_URL = saved.url;
+    if (saved.mcp === undefined) delete process.env.SEARXNG_MCP_URL;
+    else process.env.SEARXNG_MCP_URL = saved.mcp;
+    if (saved.timeout === undefined) delete process.env.SEARXNG_ATTEMPT_TIMEOUT_MS;
+    else process.env.SEARXNG_ATTEMPT_TIMEOUT_MS = saved.timeout;
+  }
+}
+
 // ─── OpenAI SSE Parser Tests ────────────────────────────────────────────────
+
+/**
+ * Contract of the suppression pins' env guard (#1953), asserted WITHOUT any
+ * network. The assertions inside a pinned body read the degraded injection, so
+ * a pin that silently stopped pinning would leave a seat-dependent test: this
+ * block is what refuses to let the guard drift. Each phase ARRANGES the env it
+ * discriminates on (and puts it back itself), so the verdict does not depend on
+ * whether the seat carries a SEARXNG_URL or an MCP backend.
+ */
+describe("#1953 withPinnedSearchBackend: the guard itself", () => {
+  const NAMES = ["SEARXNG_URL", "SEARXNG_MCP_URL", "SEARXNG_ATTEMPT_TIMEOUT_MS"] as const;
+  function snapshot(): Record<string, string | undefined> {
+    return Object.fromEntries(NAMES.map((n) => [n, process.env[n]]));
+  }
+  function restore(snap: Record<string, string | undefined>): void {
+    for (const n of NAMES) {
+      if (snap[n] === undefined) delete process.env[n];
+      else process.env[n] = snap[n];
+    }
+  }
+
+  test("the backend pinned inside is an unreachable loopback, the MCP route off, the attempt budget short", async () => {
+    const before = snapshot();
+    try {
+      await withPinnedSearchBackend(async () => {
+        expect(process.env.SEARXNG_URL).toBe("http://127.0.0.1:1");
+        expect(process.env.SEARXNG_MCP_URL).toBe("");
+        expect(Number(process.env.SEARXNG_ATTEMPT_TIMEOUT_MS)).toBeLessThanOrEqual(200);
+      });
+    } finally {
+      restore(before);
+    }
+  });
+
+  test("a seat env that WAS set comes back with its own value (not the pin)", async () => {
+    const before = snapshot();
+    try {
+      process.env.SEARXNG_URL = "http://seat-backend.invalid";
+      process.env.SEARXNG_MCP_URL = "http://seat-mcp.invalid";
+      process.env.SEARXNG_ATTEMPT_TIMEOUT_MS = "1234";
+      await withPinnedSearchBackend(async () => {
+        expect(process.env.SEARXNG_URL).not.toBe("http://seat-backend.invalid");
+      });
+      expect(process.env.SEARXNG_URL).toBe("http://seat-backend.invalid");
+      expect(process.env.SEARXNG_MCP_URL).toBe("http://seat-mcp.invalid");
+      expect(process.env.SEARXNG_ATTEMPT_TIMEOUT_MS).toBe("1234");
+    } finally {
+      restore(before);
+    }
+  });
+
+  test("an env var that was UNSET is deleted again, never the string \"undefined\"", async () => {
+    const before = snapshot();
+    try {
+      for (const n of NAMES) delete process.env[n];
+      await withPinnedSearchBackend(async () => {});
+      for (const n of NAMES) {
+        expect(process.env[n]).toBeUndefined();
+        expect(process.env[n]).not.toBe("undefined");
+      }
+    } finally {
+      restore(before);
+    }
+  });
+
+  test("a throwing body still restores the env, and its error is not swallowed", async () => {
+    const before = snapshot();
+    try {
+      delete process.env.SEARXNG_URL;
+      let thrown: unknown;
+      try {
+        await withPinnedSearchBackend(async () => {
+          throw new Error("body boom");
+        });
+      } catch (err) {
+        thrown = err;
+      }
+      expect((thrown as Error | undefined)?.message).toBe("body boom");
+      expect(process.env.SEARXNG_URL).toBeUndefined();
+    } finally {
+      restore(before);
+    }
+  });
+});
 
 describe("OpenAI SSE → Claude SSE (createStreamingResponseHandler)", () => {
   // Dynamic import to avoid circular dependency issues at module level
@@ -2181,7 +2306,18 @@ describe("Regression: web search remap to client WebSearch tool_use", () => {
     expect(extractText(events)).not.toContain("[Web search");
   });
 
+  // (#1953) The suppression tests below go through the REAL executeWebSearch
+  // chain, so an unpinned one makes a live request against the seat's
+  // configured SEARXNG_URL: on a reachable backend it waits the 5s attempt
+  // timeout and dies on bun's 5000 ms test timeout (measured on a reachable
+  // local stub on ai-01: 3 red at 5.0-5.2s, 23/12; the same red on po-2024).
+  // The Hermes pin below was the only one given a backend. All four share
+  // this helper now: unreachable loopback + a short attempt budget, the
+  // env saved and put back with the delete-idiom (see the comment in
+  // withPinnedSearchBackend). The degradation text carries the query, which
+  // is what their assertions discriminate on.
   test("web_search tool call WITHOUT WebSearch declared → suppression fallback, stop_reason=end_turn", async () => {
+    await withPinnedSearchBackend(async () => {
     const createStreamingResponseHandler = await getParser();
     const adapter = await getDefaultAdapter();
     const ctx = createMockContext();
@@ -2207,6 +2343,7 @@ describe("Regression: web search remap to client WebSearch tool_use", () => {
     // Legitimate end_turn: without WebSearch declared the client could not
     // execute a remapped tool anyway (e.g. sub-agents without web tools).
     expect(extractStopReason(events)).toBe("end_turn");
+    });
   });
 
   // The Hermes IndexError shape (measured 15/10, hub capture
@@ -2217,21 +2354,7 @@ describe("Regression: web search remap to client WebSearch tool_use", () => {
   // Anthropic Python SDK died on the gap with IndexError: list index out
   // of range. The search itself was also silently dropped on this ending.
   test("web_search call + <searchWeb> tag + finish=stop → contiguous indices, no hole (Hermes IndexError 15/10)", async () => {
-    // Network hermeticity: the injections go through the REAL executeWebSearch
-    // chain. On seats whose .env SEARXNG_URL is reachable this pin waited out
-    // the 5s attempt timeout per query (measured ai-01/po-2025, review of
-    // queue 20261018T0000Z grain 3). Pin the backend to an unreachable
-    // loopback with a short attempt budget: degradation text still carries the
-    // query, which is what the assertions below discriminate on.
-    const SAVED_ENV = {
-      url: process.env.SEARXNG_URL,
-      mcp: process.env.SEARXNG_MCP_URL,
-      timeout: process.env.SEARXNG_ATTEMPT_TIMEOUT_MS,
-    };
-    process.env.SEARXNG_URL = "http://127.0.0.1:1";
-    process.env.SEARXNG_MCP_URL = "";
-    process.env.SEARXNG_ATTEMPT_TIMEOUT_MS = "200";
-    try {
+    await withPinnedSearchBackend(async () => {
     const createStreamingResponseHandler = await getParser();
     const adapter = await getDefaultAdapter();
     const ctx = createMockContext();
@@ -2281,17 +2404,7 @@ describe("Regression: web search remap to client WebSearch tool_use", () => {
     expect(starts).toEqual([0, 1, 2]);
 
     expect(extractStopReason(events)).toBe("end_turn");
-    } finally {
-      // delete-idiom: under bun, `process.env.K = undefined` stores the STRING
-      // "undefined", leaking it into every test file that runs after this one
-      // (follow-up to #513 review). Same shape as the dialect-test restores.
-      if (SAVED_ENV.url === undefined) delete process.env.SEARXNG_URL;
-      else process.env.SEARXNG_URL = SAVED_ENV.url;
-      if (SAVED_ENV.mcp === undefined) delete process.env.SEARXNG_MCP_URL;
-      else process.env.SEARXNG_MCP_URL = SAVED_ENV.mcp;
-      if (SAVED_ENV.timeout === undefined) delete process.env.SEARXNG_ATTEMPT_TIMEOUT_MS;
-      else process.env.SEARXNG_ATTEMPT_TIMEOUT_MS = SAVED_ENV.timeout;
-    }
+    });
   });
 
   // The coordinator's discriminating probe (review #485, table row 1):
@@ -2303,6 +2416,7 @@ describe("Regression: web search remap to client WebSearch tool_use", () => {
   // tool must ship, and the suppressed call's query must reach the client
   // as injected text.
   test("suppressed web_search first + buffered real tool + finish=stop → [0,1] exact, structured query injected (review #485 probe)", async () => {
+    await withPinnedSearchBackend(async () => {
     const createStreamingResponseHandler = await getParser();
     const adapter = await getDefaultAdapter();
     const ctx = createMockContext();
@@ -2348,6 +2462,7 @@ describe("Regression: web search remap to client WebSearch tool_use", () => {
       .filter((e) => e.data?.type === "content_block_start")
       .map((e) => e.data.index);
     expect(starts).toEqual([0, 1]);
+    });
   });
 
   // ─── #497: the writer's no-gap invariant, one probe per leak site ────────
@@ -2867,6 +2982,7 @@ describe("Regression: empty-response cause classification", () => {
   });
 
   test("three-way lane 3 twin: nothing declared → suppressed, injected, end_turn", async () => {
+    await withPinnedSearchBackend(async () => {
     const createStreamingResponseHandler = await getParser();
     const adapter = await getDefaultAdapter();
     const ctx = createMockContext();
@@ -2900,6 +3016,7 @@ describe("Regression: empty-response cause classification", () => {
     expect(extractToolNames(events)).toHaveLength(0);
     expect(extractText(events)).toContain("core 1962");
     expect(extractStopReason(events)).toBe("end_turn");
+    });
   });
 });
 
