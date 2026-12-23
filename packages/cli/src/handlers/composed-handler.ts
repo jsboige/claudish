@@ -101,6 +101,18 @@ import {
 } from "./shared/content-refusal.js";
 import { isClientGoneError, ProbeNoSlotError, StepBusyError } from "./shared/concurrency-limiter.js";
 import { extractSessionKey, isQuotaExhaustion } from "../fork/failover.js";
+import { parseModelSpec } from "../providers/model-parser.js";
+import {
+  announceReasoningTrimUnknownWindow,
+  anthropicHumanBoundary,
+  readReasoningTrimConfig,
+  readReasoningTrimPatterns,
+  reasoningTrimAppliesTo,
+  reasoningTrimLine,
+  trimOldReasoning,
+  type ReasoningTrimConfig,
+  type ReasoningTrimRequest,
+} from "./shared/old-reasoning-trim.js";
 import { recordSessionBudgetOutput } from "../fork/session-budget.js";
 import { recordLaneBudgetOutput } from "../fork/lane-budget.js";
 import type { StreamFormat } from "../providers/transport/types.js";
@@ -726,6 +738,49 @@ export class ComposedHandler implements ModelHandler {
     return this.buildClientGoneResponse(c);
   }
 
+  /**
+   * #1877 — apply this request's old-reasoning cut to the CONVERTED
+   * messages: the same place as the strict-schema strip below, for the same
+   * reason — only there does `reasoning_content` exist as a field. The
+   * window's precedence mirrors the context guard's (#674): a window the
+   * engine stated, then the measured one, then the declared one; the model
+   * catalog's is the last resort. A model whose window nothing states is
+   * never trimmed, and says so once per process. Never throws: the trim is a
+   * saving, never a condition of the request.
+   */
+  private applyReasoningTrim(claudeRequest: any, messages: any[], config: ReasoningTrimConfig): void {
+    try {
+      const concrete = parseModelSpec(this.targetModel).isExplicitProvider
+        ? this.targetModel
+        : `${this.provider.name}@${this.bareModelName}`;
+      const window =
+        getStatedContextLimit(this.provider.displayName, this.targetModel) ??
+        this.options.derivedContextLimit ??
+        this.options.contextLimit ??
+        this.getModelContextWindow();
+      if (!(window > 0)) {
+        if (announceReasoningTrimUnknownWindow(concrete)) {
+          logStderr(`[ReasoningTrim] model=${concrete} window unknown — trim inert for this model`);
+        }
+        return;
+      }
+      const request: ReasoningTrimRequest = {
+        config,
+        sessionKey: extractSessionKey(claudeRequest),
+        messageCount: Array.isArray(claudeRequest?.messages) ? claudeRequest.messages.length : 0,
+        estimate: estimateClampTokens(claudeRequest),
+        window,
+        ...anthropicHumanBoundary(claudeRequest?.messages),
+      };
+      const outcome = trimOldReasoning(messages, request);
+      if (outcome.stepped && outcome.removedChars > 0) {
+        log(reasoningTrimLine(request, concrete, outcome), true); // forceConsole — operational event
+      }
+    } catch {
+      // A saving that failed is a request served as before.
+    }
+  }
+
   async handle(c: Context, payload: any): Promise<Response> {
     const startTime = performance.now();
     // latency_ms = time-to-first-byte (from request send to successful response).
@@ -749,6 +804,19 @@ export class ComposedHandler implements ModelHandler {
     // gate just above: same capability, opposite direction.
     const reasoningRoundtrip = !!this.modelAdapter?.preserveThinkingInHistory?.();
     const messages = adapter.convertMessages(claudeRequest, filterIdentity, reasoningRoundtrip);
+    // #1877 — old-reasoning trim: on the OpenAI wire a listed model gets the
+    // reasoning of every earlier turn back on every request. Past a share of
+    // the window it is left out, in steps, never inside the current tool
+    // loop. Inert unless the operator sets the knob (shared/old-reasoning-trim.ts).
+    const reasoningTrim = readReasoningTrimConfig();
+    if (
+      reasoningTrim &&
+      !reasoningRoundtrip &&
+      this.resolveStreamFormat() === "openai-sse" &&
+      reasoningTrimAppliesTo(this.targetModel, readReasoningTrimPatterns())
+    ) {
+      this.applyReasoningTrim(claudeRequest, messages, reasoningTrim);
+    }
     // Strict-schema backends reject unknown fields. Must happen HERE, on the
     // converted messages — the thinking-block strip further down cannot reach
     // `reasoning_content`; see stripReasoningContent's docblock.
