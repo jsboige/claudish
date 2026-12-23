@@ -57,6 +57,18 @@
  *  - NEVER THROWS, NEVER TRIMS WITHOUT A SESSION ID: with nothing to hold
  *    the cut point still, the cut would move at every request and cost more
  *    cache than it saves.
+ *  - SESSION SCOPE (#1955), env only, UNSET BY DEFAULT, read per request:
+ *    `CLAUDISH_OLD_REASONING_TRIM_SESSIONS`, a comma-separated list of the
+ *    session ids the trim applies to. UNSET, EMPTY OR BLANK = EVERY SESSION —
+ *    that is the behavior of the gate before this knob existed, and the empty
+ *    string is what compose injects for an unset name, so "empty" must never
+ *    mean "nobody" (the trial would silently trim nothing). With a non-empty
+ *    list, only the listed sessions are trimmed; a sub-agent carries its
+ *    parent's id (#317) and follows it. This narrows the gate, never widens
+ *    it: the model list, the never-list and the wire still apply first.
+ *    Comparison is EXACT on the id, with the entries' surrounding spaces
+ *    dropped — a session id is not a pattern, and a glob on it would name
+ *    sessions the operator never listed.
  *
  * State is keyed by the session id the client sends (`extractSessionKey`)
  * AND by the conversation inside it (#1914): a digest of the first `user`
@@ -78,6 +90,8 @@ import { parsePersistenceNotePatterns, persistenceNoteMatches } from "./persiste
 export const REASONING_TRIM_ENV = "CLAUDISH_OLD_REASONING_TRIM";
 /** The list: served-concrete patterns (#1751 grammar). Unset means the default list. */
 export const REASONING_TRIM_MODELS_ENV = "CLAUDISH_OLD_REASONING_TRIM_MODELS";
+/** #1955: the sessions the trim applies to. Unset/empty/blank = every session, as before. */
+export const REASONING_TRIM_SESSIONS_ENV = "CLAUDISH_OLD_REASONING_TRIM_SESSIONS";
 /** The issue's own perimeter: "Per-model list, GLM and Qwen only at first." */
 export const DEFAULT_REASONING_TRIM_MODELS = "glm*,qwen*";
 /**
@@ -173,6 +187,40 @@ const modelHalf = (target: string): string => {
   const parsed = parseModelSpec(target);
   return parsed.isExplicitProvider ? parsed.model : target;
 };
+
+/**
+ * #1955 — the scope, as ids. `null` = no scope: the gate keeps its old,
+ * process-wide behavior (unset, empty or blank all land here — see the module
+ * doc for why "" is "everybody" and not "nobody"). An empty ARRAY is a list
+ * that names nobody: a value made of separators and spaces alone.
+ */
+export function parseReasoningTrimSessions(raw: string | null | undefined): string[] | null {
+  if (raw == null || raw.trim().length === 0) return null;
+  return raw
+    .split(",")
+    .map((id) => id.trim())
+    .filter((id) => id.length > 0);
+}
+
+/** The scope in force for this request. Read per request, never cached. */
+export function readReasoningTrimSessions(): string[] | null {
+  // Dot access, like the gate and the list above: the #310 compose-coverage
+  // scanner reads this shape, and a name it cannot see fails that gate.
+  return parseReasoningTrimSessions(process.env.CLAUDISH_OLD_REASONING_TRIM_SESSIONS);
+}
+
+/**
+ * Does the scope let this session through? No scope = yes (today's behavior).
+ * A session the scope does not name, or no session at all, is never trimmed.
+ */
+export function reasoningTrimSessionInScope(
+  sessionKey: string | null | undefined,
+  scope: string[] | null
+): boolean {
+  if (scope === null) return true;
+  if (!sessionKey) return false;
+  return scope.includes(sessionKey);
+}
 
 /** True for a concrete the never-list names. */
 export function reasoningTrimNever(target: string): boolean {
