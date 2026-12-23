@@ -67,15 +67,18 @@ wall" in about three seconds, for z.ai, MiniMax, Kimi and OpenAI. The first thre
 API from inside the hub container, which already holds the keys: no key is printed or leaves it. OpenAI comes
 from the hub's `/health` (`codexUsage`).
 
-One line per plan and window: percent used, points per hour over the last three hours (`--hours`), the
-announced reset, and the reading: `MUR vers 18:40Z, 12 h avant la remise à zéro`, `tient jusqu'à la remise à
-zéro`, or `PLEIN`. Each run appends to `~/.claudish/plan-quotas.jsonl` (machine-local, never committed). Two
+One line per plan and window: percent used, points per hour, the announced reset, and the reading: `MUR vers
+18:40Z, 12 h avant la remise à zéro`, `tient jusqu'à la remise à zéro`, or `PLEIN`. Each run appends to
+`~/.claudish/plan-quotas.jsonl` (machine-local, never committed). Two
 things need that history:
 
 - **the pace**, which stops at the start of the running window and needs 20 minutes between two readings. The
   task `ClaudishPlanQuotas` therefore reads every 30 minutes; register it with
   `scripts/register-lane-board-task.ps1 -Script D:\dev\claudish\scripts\plan-quotas.py -TaskName
-  ClaudishPlanQuotas -EveryMinutes 30 -AtMinute 3`, `-WhatIf` first;
+  ClaudishPlanQuotas -EveryMinutes 30 -AtMinute 3`, `-WhatIf` first. **A week or a month is judged on the last
+  24 hours, a five-hour window on the last three** (`--hours` forces one width). Never divide the percentage by
+  the time since the reset: the average keeps an old burst alive (23/12, Anthropic: 2.1 points per hour since the
+  reset, 0.8 over the last six hours). The line says how many hours were really read: `0.9 (sur 24 h)`;
 - **a counter that went down before its announced reset**, listed for seven days: a gift from the provider, or
   a reset card. On 23/12 a plan's week was emptied five days early (#1938) and nothing said so.
 

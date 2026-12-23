@@ -142,8 +142,9 @@ class PlanQuotas(unittest.TestCase):
             q.instant('2026-12-28T20:08:53')
 
     def test_the_pace_leads_to_a_wall(self):
-        pace, wall = q.outlook(rows((2, 40), (1, 50), (0, 60)), NOW, 3)
+        pace, wall, covered = q.outlook(rows((2, 40), (1, 50), (0, 60)), NOW, 3)
         self.assertAlmostEqual(pace, 10)
+        self.assertAlmostEqual(covered, 2)
         self.assertEqual(wall, NOW + dt.timedelta(hours=4))
 
     def test_the_pace_reads_the_window_running_now_and_the_last_hours_only(self):
@@ -157,9 +158,23 @@ class PlanQuotas(unittest.TestCase):
         self.assertAlmostEqual(q.outlook(rows((1, 50, 100), (0, 60, 100.0003)), NOW, 3)[0], 10)
 
     def test_a_short_or_flat_history_gives_no_wall(self):
-        self.assertEqual(q.outlook(rows((0, 60)), NOW, 3), (None, None))
-        self.assertEqual(q.outlook(rows((.2, 50), (0, 60)), NOW, 3), (None, None))
-        self.assertEqual(q.outlook(rows((1, 60), (0, 60)), NOW, 3), (0, None))
+        self.assertEqual(q.outlook(rows((0, 60)), NOW, 3), (None, None, None))
+        self.assertEqual(q.outlook(rows((.2, 50), (0, 60)), NOW, 3), (None, None, None))
+        self.assertEqual(q.outlook(rows((1, 60), (0, 60)), NOW, 3)[:2], (0, None))
+
+    def test_a_week_is_judged_on_a_day_and_five_hours_on_the_last_three(self):
+        def line(window, *points, hours=None):
+            history = [{**r, 'plan': 'p', 'window': window} for r in rows(*points)]
+            return q.render([{'plan': 'p', 'window': window, **{k: history[-1][k] for k in ('used', 'reset')}}],
+                            {}, history, NOW, hours).splitlines()[4]
+        # A burst two days ago, then a slow day that ends on three busy hours.
+        burst = ((48, 0), (24, 40), (3, 43), (0, 52))
+        for window in ('semaine', 'mois'):
+            self.assertIn('| 0.5 (sur 24 h) |', line(window, *burst))
+        self.assertIn('| 3.0 (sur 3 h) |', line('5 h', *burst))
+        self.assertIn('| 3.0 (sur 3 h) |', line('semaine', *burst, hours=3))
+        # A history younger than the day says how much of it was read.
+        self.assertIn('| 2.0 (sur 4 h) |', line('mois', (4, 60), (0, 68)))
 
     def test_the_reading_says_full_wall_or_holds(self):
         def say(used, pace, wall_h, reset_h=10):
@@ -207,7 +222,7 @@ class PlanQuotas(unittest.TestCase):
         self.history.write_text(''.join(json.dumps(r) + '\n' for r in old), encoding='utf-8')
         code, text = self.run_main(payloads())
         self.assertEqual(code, 0)
-        self.assertRegex(text, r'\| minimax \| semaine \| 45 % \| 5\.0 \|.*MUR vers')
+        self.assertRegex(text, r'\| minimax \| semaine \| 45 % \| 5\.0 \(sur 2 h\) \|.*MUR vers')
         self.assertIn('kimi, semaine : de 100 % à 0 %', text)
         self.assertNotIn('- zai', text)                                # older than the seven days shown
         self.assertIn('solde 500.00 $\n', text)
