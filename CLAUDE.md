@@ -6,7 +6,7 @@ Planned-but-unimplemented work lives in `ROADMAP.md` (upstream-shaped) and `ROAD
 
 | Topic | Full reference |
 |---|---|
-| Routing syntax, shortcuts, `defaultProvider`, custom endpoints, vendor prefixes, local models, scoped `inboundKeys` (allowlist-only) | `docs/settings-reference.md` (§5–§7.6, §9, §12) |
+| Routing syntax, shortcuts, `defaultProvider`, custom endpoints, vendor prefixes, local models, scoped `inboundKeys` (allowlist-only) | `docs/settings-reference.md` (§5–§7.6, §9, §12) · who holds which key: `docs/reference/key-registry.md` |
 | Adapter pipeline rules (composition, parser selection, served-model header); three-layer architecture, class-name Rosetta stone | `.claude/rules/proxy-internals.md` · `docs/three-layer-architecture.md` |
 | `stream:false`, inline system messages, capture, debug logging, translation debugging | `docs/reference/proxy-pipeline-notes.md` |
 | Web search interception: the three lanes (rule), paths, fallback chains, components | `.claude/rules/proxy-internals.md` · `docs/reference/web-search-interception.md` |
@@ -25,7 +25,7 @@ Planned-but-unimplemented work lives in `ROADMAP.md` (upstream-shaped) and `ROAD
 | Review / test / merge protocol — read before reviewing, merging or closing an issue | `docs/reference/review-protocol.md` |
 | Measurement protocol — read before a number or a verdict leaves the session | `docs/reference/measurement-protocol.md` |
 | Relay / hub diagnosis protocol — read before naming a mode, an outage or a validated change | `docs/reference/relay-diagnosis-protocol.md` |
-| Usage ledger (#1697 — one `usage-ledger/1` NDJSON line per finished upstream attempt; knobs, usage rule, join key) | `docs/reference/usage-ledger.md` |
+| Usage ledger (#1697 — one line per upstream attempt) | `docs/reference/usage-ledger.md` |
 
 ## Fleet-Rollout Verification (hard rule, mandate 2026-09-12)
 
