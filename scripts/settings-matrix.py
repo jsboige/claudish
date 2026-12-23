@@ -47,7 +47,7 @@ import subprocess
 
 DEFAULT_MACHINES = [
     "myia-ai-01", "myia-po-2023", "myia-po-2024", "myia-po-2025",
-    "myia-po-2027", "myia-po-2028", "myia-web1", "myia-web2",
+    "myia-po-2026", "myia-po-2027", "myia-po-2028", "myia-web1", "myia-web2",
 ]
 # A present, non-empty value here makes the client send a credential of its own
 # choosing instead of its Anthropic login: the #296 shape-B class (po-2028, 20/10).
@@ -63,8 +63,11 @@ CREDENTIAL_KEYS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 # accompagné celle des coûts"). The value is `<<preserve-local>>` in the global
 # canon, so Deploy does not carry it: each seat edits its own file, and this
 # flag is how a seat still on 250000 / 330000 gets seen.
+# Raised on 23/12 to 240000, ai-01 unchanged (user ~04:54Z: "J'ai remonté le
+# contexte max de 230k à 240k pour diminuer un tout petitpeu les effets de
+# saturation").
 CANON = {
-    "env.CLAUDE_CODE_AUTO_COMPACT_WINDOW": {"*": "230000", "myia-ai-01": "300000"},
+    "env.CLAUDE_CODE_AUTO_COMPACT_WINDOW": {"*": "240000", "myia-ai-01": "300000"},
 }
 # Values compared across the fleet; any divergence is listed.
 COMPARED = (
@@ -176,6 +179,21 @@ def latest_snapshot(shared, machine):
         if best is None or (snap.get("collectedAt") or "") > (best.get("collectedAt") or ""):
             best, best_source = snap, source
     return best, best_source
+
+
+def unlisted_machines(shared, machines):
+    """Machines that publish a settings snapshot and are not in the list read.
+
+    myia-po-2026 joined the fleet and was never added here: its window sat at
+    280000 (published 21/12 and 22/12) and no run of this matrix showed it (23/12).
+    """
+    root = os.path.join(shared, "configs")
+    if not os.path.isdir(root):
+        return []
+    return [
+        name for name in sorted(os.listdir(root))
+        if name not in machines and snapshot_candidates(shared, name)
+    ]
 
 
 def presence(marker):
@@ -586,6 +604,11 @@ def main():
             "check suspended fleet-wide, an absent _MODEL_NAME is unverifiable"
         )
     flags.extend(permission_flags(list(snaps.values())))
+    if args.machines == DEFAULT_MACHINES:
+        flags.extend(
+            f"{name}: publishes a settings snapshot but is missing from DEFAULT_MACHINES -- not read"
+            for name in unlisted_machines(args.shared, args.machines)
+        )
     for machine in args.machines:
         snap = snaps[machine]
         print(f"=== {machine}")

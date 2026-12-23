@@ -61,9 +61,11 @@ So the lever is the **number** of compactions, not where they run:
 
 - the **floor** each request carries (harness, system prompt, tool schemas — #874), which sets how
   soon a working conversation reaches the auto-compact threshold;
-- the **idle-compaction threshold** (`CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`): with the fleet's
-  auto-compact at 230 k × 95 % minus the reserve (≈ 197 k), a session never sits idle above the
-  default 200 000 tokens, so idle compaction never fires today. Lowering it moves compactions from
+- the **idle-compaction threshold** (`CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`): until 23/12 the fleet's
+  auto-compact stood at 230 k × 95 % minus the reserve (≈ 197 k; measured 191–197 k, median per
+  machine, 21–23/12), so a session never sat idle above the default 200 000 tokens and idle
+  compaction never fired. At 240 k (the standard since 23/12) the same arithmetic gives ≈ 207 k:
+  a session can now sit idle just above that default. Lowering the threshold moves compactions from
   mid-flight to the silence between cron cycles — a user decision, not applied by this document;
 - the **effort** the compaction inherits from the session (same effort as the working turn).
 

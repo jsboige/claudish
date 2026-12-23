@@ -124,6 +124,45 @@ def test_not_covered_is_printed_as_absence_not_silence():
     assert "%s: NOT COVERED" % MACHINE in (proc.stdout or ""), (proc.stdout or "")[-800:]
 
 
+def _run_whole_fleet(root, *machines):
+    proc = subprocess.run(
+        [sys.executable, _TARGET, "--shared", root, *machines],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env=_CHILD_ENV,
+    )
+    assert proc.returncode == 0, (proc.returncode, (proc.stderr or "")[-400:])
+    return proc.stdout or ""
+
+
+def _publish(root, machine):
+    folder = os.path.join(root, "configs", machine, "claude-settings")
+    os.makedirs(folder)
+    with open(os.path.join(folder, "claude-settings.json"), "w", encoding="utf-8") as f:
+        json.dump(_snapshot("2026-12-23T00:00:00.000Z"), f)
+
+
+def test_a_publishing_machine_missing_from_the_list_is_flagged():
+    """myia-po-2026 published 280000 on 21/12 and 22/12 and no run read it (23/12)."""
+    with tempfile.TemporaryDirectory() as root:
+        _publish(root, "myia-po-2099")
+        _publish(root, MACHINE)
+        os.makedirs(os.path.join(root, "configs", "myia-po-2098"))
+        out = _run_whole_fleet(root)
+        assert "myia-po-2099: publishes a settings snapshot but is missing" in out, out[-800:]
+        assert "%s: publishes" % MACHINE not in out, out[-800:]
+        assert "myia-po-2098" not in out, out[-800:]
+        assert "myia-po-2099" not in _run_whole_fleet(root, MACHINE), "a one-machine run stays quiet"
+
+
+def test_the_two_machine_lists_agree():
+    """verify-machine-header.py keeps its own roster: a machine absent from either is a blind spot."""
+    spec = importlib.util.spec_from_file_location(
+        "vmh_roster", os.path.join(os.path.dirname(_TARGET), "verify-machine-header.py"))
+    vmh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vmh)
+    assert sorted(smx.DEFAULT_MACHINES) == sorted(vmh.ROSTER), (smx.DEFAULT_MACHINES, vmh.ROSTER)
+
+
 # --------------------------------------------------------------------------
 # The documented lookup order
 # --------------------------------------------------------------------------
