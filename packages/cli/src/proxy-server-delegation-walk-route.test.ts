@@ -306,6 +306,55 @@ describe("#609 — a role delegation walks the target's remaining path in-reques
     expect(calls.ht).toBe(0); // the caller's tail is never reached
   }, 30_000);
 
+  test("D3b (#1883): a delegated 5-hour wall marks the caller's step AND the target's own step on the first rung", async () => {
+    await spin();
+    resetCascade({
+      CLAUDISH_FAILOVER_HAIKU: "role:sonnet>ht-ep@fake-ht",
+      CLAUDISH_FAILOVER_SONNET: "pg-ep@fake-pg",
+    });
+    // The verbatim Kimi Coding wall: HTTP 403, a window, no date.
+    const fiveHour = (): Response =>
+      new Response(
+        JSON.stringify({
+          error: {
+            message:
+              "You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends.",
+          },
+        }),
+        { status: 403, headers: { "content-type": "application/json" } }
+      );
+    const marks = (step: string) =>
+      failoverLog.filter((l) => l.includes(`[Failover] step ${step}`));
+
+    // sn is sonnet's NOMINAL (the owner arms its bucket), pg is sonnet's STEP 0.
+    answers = { sn: fiveHour, pg: fiveHour };
+    expect((await postHaiku()).status).toBe(200); // the caller's tail serves
+    expect(calls).toMatchObject({ pg: 1, ht: 1 });
+    // v15 adaptation (#641 lot A): main pins 3 haiku[0] marks, the third being
+    // its #263 revisit re-mark ("re-selected after a concurrent clear"), which
+    // v15 does not have — here sn is simply re-selected and paid a second time
+    // (calls.sn = 2, logged below). What #1883 owns on THIS base is that EVERY
+    // mark the delegation paid sits on the first rung, re-mark included.
+    expect(calls.sn).toBe(2);
+    expect(marks("haiku[0]").length).toBe(3);
+    expect(marks("haiku[0]").every((l) => l.includes("ttl=10min short-window"))).toBe(true);
+    expect(marks("sonnet[0]").length).toBe(1);
+    expect(marks("sonnet[0]")[0]).toContain("ttl=10min short-window");
+  }, 30_000);
+
+  test("D3c (#1883): the same shape on a silent 402 — no mark carries a window", async () => {
+    await spin();
+    resetCascade({
+      CLAUDISH_FAILOVER_HAIKU: "role:sonnet>ht-ep@fake-ht",
+      CLAUDISH_FAILOVER_SONNET: "pg-ep@fake-pg",
+    });
+    answers = { sn: quotaWall, pg: quotaWall };
+    expect((await postHaiku()).status).toBe(200);
+    const marks = failoverLog.filter((l) => l.includes("[Failover] step haiku[0]"));
+    expect(marks.length).toBe(3); // main's count too — the re-mark needs no #263 memory to exist
+    expect(marks.every((l) => !l.includes("short-window"))).toBe(true);
+  }, 30_000);
+
   // replatform/v14 (sync #919): the test.skip entries below pin main-only seams that
   // are not ported to v14 (see the PR #919 landing inventory). Re-enable each as its
   // port lands.

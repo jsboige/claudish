@@ -25,6 +25,10 @@
  *  - d3: drop the grace comparison ⇒ R1's in-grace assert red (the pin yields
  *    immediately: `ok-from-s0` inside the grace, where the one-switch-per-dwell
  *    rule holds it on s1).
+ *  - d4 (#1826): return on the bare `count === 0` in `resetStepSuccess` (the
+ *    gap-erased branch removed) ⇒ R3 red (a record wiped by a nominal success
+ *    inside a disarm-probe gap never stamps — the session stays on step 1 past
+ *    the grace, `ok-from-s1` where `ok-from-s0` is expected).
  *
  * Same hermetic harness contract as proxy-server-step-skip-route.test.ts.
  */
@@ -34,8 +38,10 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
+  getDwellYieldTombstoneCountForTests,
   getSessionDwellPinForTests,
   markStepFailed,
+  resetAllStepFailures,
   resetFailoverForTests,
   resetStepSuccess,
   setRoleNominalResolver,
@@ -83,6 +89,7 @@ const SANDBOX_ENV_KEYS = [
   // The dwell knobs this suite drives — stripped so a host setting cannot leak.
   "CLAUDISH_FAILOVER_RECOVERY_GRACE_MS",
   "CLAUDISH_FAILOVER_SESSION_DWELL_MS",
+  "CLAUDISH_FAILOVER_YIELD_COOLDOWN_MS",
 ];
 const savedEnv: Record<string, string | undefined> = {};
 
@@ -405,5 +412,271 @@ describe("#619 — a dwell pin yields back to a recovered earlier step", () => {
     // yield — is R1's job. Asserting it here would require a stamp newer than
     // the pin, which is precisely the case the guard must let through; running
     // it twice would measure the same branch twice and invite a flaky margin.
+  }, 30_000);
+
+  // #1826 — the hub's 20/12 04:07Z minute. `onNominalSuccess` ends with
+  // `resetAllStepFailures` whenever no bucket wall is live, and each time an
+  // auto-arm's TTL elapses there is a gap of a few seconds in which exactly that
+  // holds: a nominal success there (a sibling bucket's included) wiped an armed
+  // episode's records while its steps were still dead. Wiped to `{ count: 0 }`,
+  // the record read as "never failed", `resetStepSuccess` returned on
+  // `count === 0`, and the sessions pinned to the PAYG tail never came back
+  // (8 pins ~1 h 25 after step 2 served again).
+  test("R3 (#1826): the record was WIPED between the mark and the first success — the first success still stamps, the pin still yields", async () => {
+    await spin();
+    resetCascade();
+    upstreamAnswer.nm = () => quotaWall402();
+    const s0 = { mode: "ok" as "ok" | "overflow" };
+    upstreamAnswer.s0 = () =>
+      s0.mode === "ok" ? okSse("ok-from-s0", "fake-s0") : vllmContextOverflow400();
+
+    await pinOnStepOne("sess-619g", s0);
+
+    // Step 0 had failed (marked) …
+    markStepFailed("sonnet", 0, "#1826 route pin: step 0 had failed before");
+    // … then a nominal success landed inside a disarm-probe gap: no bucket wall
+    // was live, so `onNominalSuccess` ran `resetAllStepFailures` (inlined — the
+    // call it makes). Before #1826 that wipe read as "step 0 never failed".
+    resetAllStepFailures("sonnet");
+    // Step 0 is verifiably serving again — its FIRST success since the wipe
+    // (the walk's success hook, inlined as in R1).
+    resetStepSuccess("sonnet", 0);
+    s0.mode = "ok";
+
+    // Inside the grace the pin HOLDS.
+    const r2 = await postMessage({ session: "sess-619g" });
+    expect(r2.status).toBe(200);
+    expect(await responseText(r2)).toContain("ok-from-s1");
+    expect(getSessionDwellPinForTests("sonnet", "sess-619g")?.stepIndex).toBe(1);
+
+    // Past the grace the session comes back to step 0.
+    await new Promise((r) => setTimeout(r, GRACE_MS + 80));
+    const r3 = await postMessage({ session: "sess-619g" });
+    expect(r3.status).toBe(200);
+    expect(await responseText(r3)).toContain("ok-from-s0"); // RED under d4: ok-from-s1
+    expect(getSessionDwellPinForTests("sonnet", "sess-619g")?.stepIndex).toBe(0);
+    expect(
+      markerLog.some(
+        (l) => l.includes("DWELL sonnet") && l.includes("step 0") && l.includes("recovered")
+      )
+    ).toBe(true);
+  }, 30_000);
+});
+
+// #1825 (#1900) — the yield cooldown. A session the dwell has just returned to the
+// nominal (or to a recovered earlier step) could yield AGAIN on the very next
+// verified recovery: an intermittent nominal flipped the same conversation back
+// and forth as many times as it recovered. CLAUDISH_FAILOVER_YIELD_COOLDOWN_MS
+// (default 0, off) spaces the recovery yields per role and session; a pinned
+// step that DIED non-quota still leaves at once (#276), and another session's
+// first recovery is not held back.
+//
+// The nominal-recovery pins (Y1, Y4) move the failover clock with a Date.now
+// offset — the bucket-wall TTL (10 min), the dwell (10 min) and a 1 h cooldown
+// are DURATIONS, not margins a real sleep could cover. Y2/Y3 stay on real time
+// with a 1 200 ms cooldown.
+describe("#1825 — a recovery yield is spaced by a per-session cooldown", () => {
+  const realNow = Date.now;
+  let offset = 0;
+
+  beforeEach(() => {
+    offset = 0;
+    Date.now = () => realNow() + offset;
+  });
+
+  afterEach(() => {
+    Date.now = realNow;
+  });
+
+  const advance = (ms: number) => {
+    offset += ms;
+  };
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const COOLDOWN_1H = 3_600_000;
+  const GRACE = GRACE_MS; // the short grace R1 already measures with
+  const cooldownEnv = (ms: number): Record<string, string> => ({
+    ...cascadeEnv(TWO_STEP, GRACE),
+    CLAUDISH_FAILOVER_YIELD_COOLDOWN_MS: String(ms),
+  });
+  /** s0 answers healthy or refuses on context overflow (the #431 skip vehicle). */
+  const s0Switch = () => {
+    const s0 = { mode: "ok" as "ok" | "overflow" };
+    upstreamAnswer.s0 = () =>
+      s0.mode === "ok" ? okSse("ok-from-s0", "fake-s0") : vllmContextOverflow400();
+    return s0;
+  };
+  const recoveredYields = () =>
+    markerLog.filter((l) => l.includes("DWELL sonnet") && l.includes("nominal recovered")).length;
+
+  test("Y1 (#1825): a second nominal recovery holds inside the cooldown, then yields once it has elapsed", async () => {
+    await spin();
+    resetCascade(cooldownEnv(COOLDOWN_1H));
+    const s0 = s0Switch();
+    upstreamAnswer.nm = () => quotaWall402();
+    await pinOnStepOne("sess-y1", s0); // t = 0: pinned on s1, the nominal's bucket walled (10 min)
+    s0.mode = "ok"; // the overflow was the pinning vehicle only
+
+    // Keep the pin alive across the wall's TTL: one resolution renews it for a full dwell.
+    advance(9 * 60_000);
+    let r = await postMessage({ session: "sess-y1" });
+    expect(await responseText(r)).toContain("ok-from-s1");
+    advance(2 * 60_000); // t = 11 min — the wall TTL (10 min) has elapsed, the pin has not
+    upstreamAnswer.nm = () => okSse("ok-from-nm", "fake-nm");
+    r = await postMessage({ session: "probe-y1-a" }); // a fresh session probes the nominal → verified recovery
+    expect(r.status).toBe(200);
+    expect(await responseText(r)).toContain("ok-from-nm");
+    expect(getSessionDwellPinForTests("sonnet", "sess-y1")?.stepIndex).toBe(1);
+
+    advance(GRACE + 50);
+    r = await postMessage({ session: "sess-y1" }); // the FIRST yield — recorded
+    expect(await responseText(r)).toContain("ok-from-nm");
+    expect(getSessionDwellPinForTests("sonnet", "sess-y1")?.stepIndex).toBeUndefined();
+    expect(recoveredYields()).toBe(1);
+
+    // Second episode: the nominal walls again, the session lands on the cascade again.
+    upstreamAnswer.nm = () => quotaWall402();
+    r = await postMessage({ session: "sess-y1" });
+    expect(await responseText(r)).toContain("ok-from-s0");
+    expect(getSessionDwellPinForTests("sonnet", "sess-y1")?.stepIndex).toBe(0);
+    for (let i = 0; i < 3; i++) {
+      advance(9 * 60_000); // renew the pin across the wall TTL
+      r = await postMessage({ session: "sess-y1" });
+      expect(await responseText(r)).toContain("ok-from-s0");
+    }
+    // t ≈ 38 min: the wall has long expired; a probe serves the nominal again.
+    upstreamAnswer.nm = () => okSse("ok-from-nm", "fake-nm");
+    r = await postMessage({ session: "probe-y1-b" });
+    expect(await responseText(r)).toContain("ok-from-nm");
+
+    advance(GRACE + 50);
+    r = await postMessage({ session: "sess-y1" }); // past the grace, INSIDE the 1 h cooldown → holds
+    expect(await responseText(r)).toContain("ok-from-s0"); // RED under e1/e2/e3/e5/e6: ok-from-nm
+    expect(getSessionDwellPinForTests("sonnet", "sess-y1")?.stepIndex).toBe(0);
+    expect(recoveredYields()).toBe(1);
+
+    // The pin is renewed every 8 min so it stays live while the cooldown elapses.
+    for (let i = 0; i < 4; i++) {
+      advance(8 * 60_000);
+      r = await postMessage({ session: "sess-y1" });
+      expect(await responseText(r)).toContain("ok-from-s0");
+    }
+    advance(8 * 60_000); // past 60 min since the first yield
+    r = await postMessage({ session: "sess-y1" });
+    expect(await responseText(r)).toContain("ok-from-nm"); // RED under e2: still held forever
+    expect(getSessionDwellPinForTests("sonnet", "sess-y1")?.stepIndex).toBeUndefined();
+    expect(recoveredYields()).toBe(2);
+  }, 30_000);
+
+  test("Y2 (#1825): a second earlier-step recovery holds inside the cooldown, then yields once it has elapsed", async () => {
+    await spin();
+    resetCascade(cooldownEnv(1200));
+    const s0 = s0Switch();
+    upstreamAnswer.nm = () => quotaWall402();
+    await pinOnStepOne("sess-y2", s0);
+    s0.mode = "ok"; // the overflow was the pinning vehicle only
+
+    await sleep(5);
+    markStepFailed("sonnet", 0, "#1825 route pin: step 0 had failed before");
+    resetStepSuccess("sonnet", 0); // the verified recovery of step 0 (#619)
+    await sleep(GRACE + 80);
+
+    let r = await postMessage({ session: "sess-y2" });
+    expect(await responseText(r)).toContain("ok-from-s0"); // the FIRST yield — recorded
+    expect(getSessionDwellPinForTests("sonnet", "sess-y2")?.stepIndex).toBe(0);
+
+    // Step 0 dies again → the session re-pins on s1; step 0 then recovers again.
+    markStepFailed("sonnet", 0, "step down again");
+    r = await postMessage({ session: "sess-y2" });
+    expect(await responseText(r)).toContain("ok-from-s1");
+    expect(getSessionDwellPinForTests("sonnet", "sess-y2")?.stepIndex).toBe(1);
+    await sleep(5);
+    resetStepSuccess("sonnet", 0);
+    await sleep(GRACE + 80);
+
+    r = await postMessage({ session: "sess-y2" }); // past the grace, INSIDE the cooldown → holds
+    expect(await responseText(r)).toContain("ok-from-s1"); // RED under e1/e2/e4/e5: ok-from-s0
+    expect(getSessionDwellPinForTests("sonnet", "sess-y2")?.stepIndex).toBe(1);
+
+    await sleep(1200);
+    r = await postMessage({ session: "sess-y2" }); // cooldown elapsed → yields to step 0
+    expect(await responseText(r)).toContain("ok-from-s0"); // RED under e2: still held
+    expect(getSessionDwellPinForTests("sonnet", "sess-y2")?.stepIndex).toBe(0);
+  }, 30_000);
+
+  test("Y3 (#1825): the cooldown does not trap a session on a pinned step that DIED non-quota (#276)", async () => {
+    await spin();
+    resetCascade(cooldownEnv(COOLDOWN_1H));
+    const s0 = s0Switch();
+    upstreamAnswer.nm = () => quotaWall402();
+    await pinOnStepOne("sess-y3", s0);
+    s0.mode = "ok"; // the overflow was the pinning vehicle only
+    await sleep(5);
+    markStepFailed("sonnet", 0, "#1825 route pin: step 0 had failed before");
+    resetStepSuccess("sonnet", 0);
+    await sleep(GRACE + 80);
+    let r = await postMessage({ session: "sess-y3" });
+    expect(await responseText(r)).toContain("ok-from-s0"); // the first yield is on record (1 h cooldown)
+    expect(getSessionDwellPinForTests("sonnet", "sess-y3")?.stepIndex).toBe(0);
+
+    // The step the session now rides breaks outright (a non-quota death) inside the cooldown.
+    markStepFailed("sonnet", 0, "HTTP 400 (non-quota) from step 0", undefined, { nonQuota: true });
+    r = await postMessage({ session: "sess-y3" });
+    expect(r.status).toBe(200);
+    expect(await responseText(r)).toContain("ok-from-s1");
+    // RED under e9: both the forfeit line and the tombstone are missing.
+    expect(markerLog.some((l) => l.includes("DWELL sonnet") && l.includes("died non-quota"))).toBe(
+      true
+    );
+    expect(getDwellYieldTombstoneCountForTests("sonnet")).toBe(1);
+  }, 30_000);
+
+  test("Y4 (#1825): the cooldown keys on the session — another session's first recovery still yields", async () => {
+    await spin();
+    resetCascade(cooldownEnv(COOLDOWN_1H));
+    const s0 = s0Switch();
+    upstreamAnswer.nm = () => quotaWall402();
+    await pinOnStepOne("sess-y4a", s0);
+    s0.mode = "ok"; // the overflow was the pinning vehicle only
+    let r = await postMessage({ session: "sess-y4b" }); // second session, pinned on s0 by the same wall
+    expect(await responseText(r)).toContain("ok-from-s0");
+    expect(getSessionDwellPinForTests("sonnet", "sess-y4b")?.stepIndex).toBe(0);
+    expect(getSessionDwellPinForTests("sonnet", "sess-y4a")?.stepIndex).toBe(1);
+
+    advance(9 * 60_000);
+    r = await postMessage({ session: "sess-y4a" });
+    expect(await responseText(r)).toContain("ok-from-s1");
+    r = await postMessage({ session: "sess-y4b" });
+    expect(await responseText(r)).toContain("ok-from-s0");
+    advance(2 * 60_000);
+    upstreamAnswer.nm = () => okSse("ok-from-nm", "fake-nm");
+    r = await postMessage({ session: "probe-y4-a" });
+    expect(await responseText(r)).toContain("ok-from-nm");
+    advance(GRACE + 50);
+    r = await postMessage({ session: "sess-y4a" }); // A's first yield — recorded
+    expect(await responseText(r)).toContain("ok-from-nm");
+    expect(recoveredYields()).toBe(1);
+
+    // Second episode: both sessions pinned again on the cascade.
+    upstreamAnswer.nm = () => quotaWall402();
+    r = await postMessage({ session: "sess-y4a" });
+    expect(await responseText(r)).toContain("ok-from-s0");
+    r = await postMessage({ session: "sess-y4b" });
+    expect(await responseText(r)).toContain("ok-from-s0");
+    advance(9 * 60_000);
+    r = await postMessage({ session: "sess-y4a" });
+    expect(await responseText(r)).toContain("ok-from-s0");
+    r = await postMessage({ session: "sess-y4b" });
+    expect(await responseText(r)).toContain("ok-from-s0");
+    advance(2 * 60_000);
+    upstreamAnswer.nm = () => okSse("ok-from-nm", "fake-nm");
+    r = await postMessage({ session: "probe-y4-b" });
+    expect(await responseText(r)).toContain("ok-from-nm");
+    advance(GRACE + 50);
+
+    r = await postMessage({ session: "sess-y4a" }); // A is inside its 1 h cooldown → holds
+    expect(await responseText(r)).toContain("ok-from-s0");
+    r = await postMessage({ session: "sess-y4b" }); // B never yielded → its first recovery yields
+    expect(await responseText(r)).toContain("ok-from-nm"); // RED under e8: ok-from-s0 (role-wide key)
+    expect(getSessionDwellPinForTests("sonnet", "sess-y4b")?.stepIndex).toBeUndefined();
   }, 30_000);
 });

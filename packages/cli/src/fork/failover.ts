@@ -163,6 +163,13 @@ interface StepFailure {
    * re-judged with the 10-min quota ladder (which would silently keep it benched
    * ten times longer than it was marked for). Absent = default ladder. */
   own?: true;
+  /** #1883: the refusal named a wall that is a SHORT ROLLING WINDOW
+   * (`namesShortWindow`, "your 5-hour usage limit"). Such a wall lifts within hours,
+   * so its record never sits on a rung above the first one (`stepTtlMs`) and never
+   * climbs the ladder (`markStepFailed`). A reset time the body or the operator names
+   * still extends the bench. Recorded at MARK time, as `own` is, and for the same
+   * reason. Absent = ordinary ladder. */
+  shortWindow?: true;
   /** #331: the CONCRETE target this failure was recorded against. For a
    * `role:` step the backoff measures one concrete the delegation happened to
    * resolve to — the delegation itself may have since ADVANCED (the target
@@ -190,6 +197,26 @@ interface StepFailure {
    * whole on each mark, so the flag always describes the most recent death: an
    * armed death of the same step rewrites it without the flag. */
   walkMark?: true;
+  /** #1826: this record was ERASED by `resetAllStepFailures` while it still
+   * carried a mark. The reset fires for ANY nominal success of the role, and
+   * each time an auto-arm's TTL elapses there is a gap of a few seconds
+   * (`DISARMED … → probing nominals`) in which no bucket wall is live: a
+   * sibling bucket's success, or one lucky probe, then wipes an ARMED episode's
+   * records while its steps are still dead. Wiped to a bare `{ count: 0 }` the
+   * record read as "never failed": `resetStepSuccess` returned on `count === 0`,
+   * so the step's next successes never wrote the #619 stamp and the sessions
+   * pinned deeper rode the PAYG tail until idle (hub 20/12 04:07→05:31Z: 8 pins
+   * held ~1 h 25 after step 2 served again; 697 PAYG requests). Non-binding by
+   * construction — `count` is 0, every TTL reader treats the step as healthy —
+   * it restores the EVIDENCE path only. `erasedCount` keeps the ladder count of
+   * the erased mark, so a failed re-probe after the gap climbs instead of
+   * restarting at rung 1 (the #1631 rule, one plane over). Cleared by the step's
+   * OWN success, as any record. Absent = ordinary record. Kill switch:
+   * `CLAUDISH_FAILOVER_GAP_STAMP=0` leaves none and honours none. */
+  gapErased?: true;
+  /** #1826: the ladder count of the mark `resetAllStepFailures` erased (see
+   * `gapErased`). Read only while `gapErased` is set. */
+  erasedCount?: number;
 }
 
 interface RecoveryState {
@@ -387,6 +414,8 @@ let sessionDwellMs = 600_000;
  * live dwell pins yield back to it. Bounds the oscillation cost of an
  * intermittent wall's isolated success to one provider switch per arm cycle. */
 let recoveryGraceMs = 120_000;
+/** Minimum time between verified recovery yields for one role/session. 0 = off. */
+let recoveryYieldCooldownMs = 0;
 /** Run of consecutive qualifying nominal refusals, per bucket (#91 gate). All the
  * nominals of a bucket draw on the same meter, so every refusal through it — from
  * any role — counts toward the same wall. */
@@ -662,6 +691,7 @@ export function initFailover(env: NodeJS.ProcessEnv = process.env): void {
   armTtlEscalation.clear();
   dwellPins.clear();
   dwellYieldTombstones.clear();
+  recoveryYields.clear();
   nominalRecoveredAt.clear();
   stepRecoveredAt.clear();
   const parseIntEnv = (raw: string | undefined, fallback: number): number => {
@@ -676,6 +706,7 @@ export function initFailover(env: NodeJS.ProcessEnv = process.env): void {
   );
   sessionDwellMs = Math.max(0, parseIntEnv(env.CLAUDISH_FAILOVER_SESSION_DWELL_MS, 600_000));
   recoveryGraceMs = Math.max(0, parseIntEnv(env.CLAUDISH_FAILOVER_RECOVERY_GRACE_MS, 120_000));
+  recoveryYieldCooldownMs = Math.max(0, parseIntEnv(env.CLAUDISH_FAILOVER_YIELD_COOLDOWN_MS, 0));
 
   const activeRaw = (env.CLAUDISH_FAILOVER_ACTIVE || "").trim().toLowerCase();
   if (activeRaw && activeRaw !== "none") {
@@ -1184,8 +1215,13 @@ export function delegationCandidateBound(step: FailoverStep): number {
 
 // ─── per-step backoff ──────────────────────────────────────────────────────────
 
-function stepTtlMs(count: number, own?: boolean): number {
-  const ladder = own ? OWN_BACKOFF_MS : BACKOFF_MS;
+function stepTtlMs(f: Pick<StepFailure, "count" | "own" | "shortWindow">): number {
+  // #1883: a short-window wall is re-probed on the first rung, whatever count the
+  // record carries. One wasted probe per 10 min costs a fast refusal; a 4 h bench on a
+  // window that reopened after 5 h sends paid-for traffic to the PAYG step.
+  if (f.shortWindow === true) return BACKOFF_MS[0];
+  const count = f.count;
+  const ladder = f.own === true ? OWN_BACKOFF_MS : BACKOFF_MS;
   const idx = Math.min(Math.max(count, 1), ladder.length) - 1;
   return ladder[idx];
 }
@@ -1221,7 +1257,7 @@ function isStepTtlFailed(f: StepFailure | undefined, step?: FailoverStep): boole
   // in three hours the morning after its declared reset, taking every sonnet lane in
   // the fleet down with it.
   if (f.resetAt && Date.now() < f.resetAt.getTime()) return true;
-  return Date.now() - f.lastFailure.getTime() < stepTtlMs(f.count, f.own === true);
+  return Date.now() - f.lastFailure.getTime() < stepTtlMs(f);
 }
 
 /** #331: does this step's TTL failure still BIND? A `role:` step's backoff was
@@ -1292,13 +1328,18 @@ function stepFailuresFor(role: FailoverRole): StepFailure[] {
  *
  * `opts.walkMark` (#1124): the mark was placed by the one-shot walk's WALK-MARK
  * site — the step's own plan wall, met while the nominal was healthy. Only that
- * site sets it; such a record outlives the nominal's recovery (`StepFailure`). */
+ * site sets it; such a record outlives the nominal's recovery (`StepFailure`).
+ *
+ * `opts.shortWindow` (#1883): the refusal body names a wall of a few hours
+ * (`namesShortWindow`). The mark stays on the first rung and does NOT climb: thirty
+ * refused probes inside one 5-hour window are one wall, and a count of 30 would send
+ * the next unrelated failure of this step straight to the 24 h cap. */
 export function markStepFailed(
   role: FailoverRole,
   idx: number,
   reason: string,
   bodyResetAt?: Date,
-  opts?: { nonQuota?: boolean; concrete?: string; walkMark?: boolean }
+  opts?: { nonQuota?: boolean; concrete?: string; walkMark?: boolean; shortWindow?: boolean }
 ): void {
   const rule = rules.get(role);
   if (!rule || idx < 0 || idx >= rule.steps.length) return;
@@ -1308,6 +1349,7 @@ export function markStepFailed(
   const nonQuota = opts?.nonQuota === true;
   const concrete = opts?.concrete;
   const walkMark = opts?.walkMark === true;
+  const shortWindow = opts?.shortWindow === true && !nonQuota;
   // #553 defect 2: the short ladder applies to a step declared `!own` — and only to
   // a NON-QUOTA death. An own step that answers a quota-shaped refusal is marked on
   // the default ladder (pin 2): a declaration never overrules the classifier.
@@ -1315,38 +1357,75 @@ export function markStepFailed(
   const sameEpisode =
     isStepTtlFailed(prev) &&
     (prev.concrete === undefined || concrete === undefined || prev.concrete === concrete);
+  // #1826: a record erased by `resetAllStepFailures` carries the count of the
+  // mark it replaced (`gapErased`). A failed re-probe after that erasure is the
+  // NEXT episode on that count, never a first one — the ladder climbed back to
+  // rung 1 at every disarm gap on the hub. An erased record has count 0, so it
+  // is never `sameEpisode`.
+  const baseCount = nextEpisodeBase(prev);
+  const nextCount = shortWindow ? Math.max(baseCount, 1) : baseCount + 1;
   arr[idx] = {
-    count: sameEpisode ? prev.count : prev.count + 1,
+    count: sameEpisode ? prev.count : nextCount,
     lastFailure: new Date(Date.now()),
     resetAt,
     ...(nonQuota ? { nonQuota: true } : {}),
     ...(own ? { own: true } : {}),
+    ...(shortWindow ? { shortWindow: true } : {}),
     ...(concrete !== undefined ? { concrete } : {}),
     ...(walkMark ? { walkMark: true } : {}),
   };
   // #619: a new mark voids the step's recovery stamp — the grace must restart
   // from the step's next verified success, never age through a bench.
   stepRecoveredAt.delete(`${role}|${idx}`);
-  const ttlMs = stepTtlMs(arr[idx].count, arr[idx].own === true);
+  const ttlMs = stepTtlMs(arr[idx]);
   const ttlText = resetAt
     ? `until ${resetAt.toISOString()}`
-    : `${ttlMs < 60_000 ? `${Math.round(ttlMs / 1000)}s` : `${Math.round(ttlMs / 60000)}min`}${arr[idx].own ? " own" : ""}`;
+    : `${ttlMs < 60_000 ? `${Math.round(ttlMs / 1000)}s` : `${Math.round(ttlMs / 60000)}min`}${arr[idx].own ? " own" : ""}${arr[idx].shortWindow ? " short-window" : ""}`;
   logStderr(
     `[Failover] step ${role}[${idx}] (${rule.steps[idx].label}) ${nonQuota ? "failed (non-quota)" : "walled"} — count=${arr[idx].count}${sameEpisode ? " (same episode)" : ""} ttl=${ttlText} (${reason})`
   );
 }
 
+/** #1826: `CLAUDISH_FAILOVER_GAP_STAMP=0` disarms the gap stamp — the plain
+ * wipe returns (no marker is left, none is honoured), i.e. the pre-fix
+ * behavior. Read on EVERY call, never cached at init: only an explicit `0`
+ * disarms. On a compose-deployed hub, reverting through the switch takes a
+ * drained recreate (#310: the env is fixed at create time). */
+function gapStampEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (env.CLAUDISH_FAILOVER_GAP_STAMP || "").trim() !== "0";
+}
+
+/** #1826: the count a NEW mark climbs from. A record erased by
+ * `resetAllStepFailures` keeps the count of the mark it replaced, so a failed
+ * re-probe after the erasure is the next episode on THAT count; any other
+ * record climbs from its own. */
+function nextEpisodeBase(prev: StepFailure): number {
+  if (prev.gapErased !== true || !gapStampEnabled()) return prev.count;
+  return prev.erasedCount ?? 0;
+}
+
 /** Clear one step's failure state after it answered successfully. */
 export function resetStepSuccess(role: FailoverRole, idx: number): void {
   const arr = stepFailures.get(role);
-  if (!arr || !arr[idx] || arr[idx].count === 0) return;
+  if (!arr) return;
+  const rec = arr[idx];
+  if (!rec) return;
+  // #1826: a record that `resetAllStepFailures` ERASED still counts as "had a
+  // failure record". It did have one, and a nominal success inside a disarm gap
+  // is no evidence that this step recovered. Behind the bare `count === 0`
+  // return, the step's next successes stamped nothing and #619 never fired for
+  // it (hub 20/12: sessions pinned past step 2 rode PAYG ~1 h 25 after it
+  // served again).
+  const erased = rec.gapErased === true && gapStampEnabled();
+  if (rec.count === 0 && !erased) return;
   arr[idx] = { count: 0, lastFailure: new Date(0) };
   // #619: a real request just served by this step — the first verified success
   // since the mark is the earliest evidence a LATER-pinned session could come
   // back. `!has` keeps a busy step from pushing the stamp forward (a step
   // serving anyone every <grace would otherwise hold every deeper pin forever —
-  // the #294 P1 rule, one plane down). Only a step that HAD a failure record
-  // can reach this line, so a never-failed step never stamps.
+  // the #294 P1 rule, one plane down). Only a step that HAD a failure record —
+  // or whose record a reset erased (`gapErased`, #1826) — can reach this line,
+  // so a never-failed step never stamps (#625).
   const recKey = `${role}|${idx}`;
   if (!stepRecoveredAt.has(recKey)) stepRecoveredAt.set(recKey, Date.now());
 }
@@ -1357,26 +1436,71 @@ export function resetStepSuccess(role: FailoverRole, idx: number): void {
  * STEP's own plan wall, read while the nominal was healthy — the nominal's
  * recovery is no evidence about that other meter. Erasing it made the bench
  * live only until the next nominal success (seconds on a busy hub), so every
- * new 1302 burst re-paid the dead round-trip. Such a record is kept while its
- * TTL still binds and dropped once it has expired, like any other. Every other
- * record keeps today's reset, so the #91/#294 recovery semantics are
- * untouched: an armed episode's marks go when the nominal is back.
+ * new 1302 burst re-paid the dead round-trip. Such a record is kept WHATEVER
+ * its TTL. Every other record keeps today's reset, so the #91/#294 recovery
+ * semantics are untouched: an armed episode's binding TTL goes when the
+ * nominal is back — since #1826 the count stays as `erasedCount` (below).
+ *
+ * #1631: the TTL condition was the defect. The record was kept only while its
+ * TTL still bound, so the next nominal success (seconds on a busy hub) replaced
+ * an EXPIRED walk-mark with `{ count: 0 }` — and the episode count went with
+ * it. `markStepFailed` then saw `prev.count === 0` and wrote `count: 1`, so
+ * the ladder `[10m, 30m, 1h, 4h, 24h]` never climbed: the step stayed on rung
+ * 1 and every walk re-paid the dead round-trip, all day (measured on the hub,
+ * 09/12 21:10Z → 10/12 00:10Z: 49 + 39 SAME episodes on the two dead steps,
+ * and only ONE climb, inside a stretch with no nominal success at all).
+ *
+ * Keeping an expired record changes nothing about PROBABILITY: an expired
+ * record is already non-binding (`isStepTtlFailed` → false), so the step stays
+ * probeable exactly as today — the readers (`resolveSkippingFailed`,
+ * `resolveTransientStep`) adjudicate through `stepTtlBinds`, not through the
+ * presence of the record. What changes is the COUNT: a failed re-probe is then
+ * a new episode on the kept count, so `count + 1` climbs the ladder. The
+ * step's OWN success (`resetStepSuccess`) still clears it to 0.
  *
  * Deliberately `isStepTtlFailed`, not `stepTtlBinds`: the latter re-resolves a
  * role-step's delegation, and this runs on the nominal's success path, where
- * nothing may arm. Keeping a role-step's record a little longer than its
- * delegation would bind is inert — both readers (`resolveSkippingFailed`,
- * `resolveTransientStep`) still adjudicate through `stepTtlBinds`. */
+ * nothing may arm.
+ *
+ * #1826: a wiped record leaves a `gapErased` marker (count 0, so NON-binding —
+ * the wipe itself is unchanged: the step is probeable exactly as before). The
+ * reset fires for ANY nominal success of the role, and each time an auto-arm's
+ * TTL elapses there is a gap of a few seconds (`DISARMED … → probing nominals`)
+ * in which no bucket wall is live: a sibling bucket's success, or one lucky
+ * probe, then wipes an ARMED episode's records while its steps are still dead.
+ * Wiped to a bare `{ count: 0 }` the record read as "never failed", so the
+ * step's next success never wrote the #619 stamp (`resetStepSuccess` returned
+ * on `count === 0`) and its ladder count restarted at 1. The marker restores
+ * the evidence path (`resetStepSuccess`) and keeps the count (`erasedCount`,
+ * read by `markStepFailed`). It is cleared by the step's OWN success, as any
+ * record, and none is left while `CLAUDISH_FAILOVER_GAP_STAMP=0`. */
 export function resetAllStepFailures(role: FailoverRole): void {
   const arr = stepFailures.get(role);
   if (!arr) return;
-  const steps = rules.get(role)?.steps;
-  const kept = arr.map((f, i) =>
-    f.walkMark === true && isStepTtlFailed(f, steps?.[i])
-      ? f
-      : { count: 0, lastFailure: new Date(0) }
-  );
-  if (!kept.some((f) => f.count > 0)) {
+  const stamp = gapStampEnabled();
+  const plain = (): StepFailure => ({ count: 0, lastFailure: new Date(0) });
+  // #1836: records THIS call turns into `gapErased` markers (a record already
+  // erased is left whole; none is marked with the switch off).
+  let erased = 0;
+  const kept = arr.map((f): StepFailure => {
+    if (f.walkMark === true) return f;
+    // An already-erased record is left whole: a second reset must not re-stamp
+    // the same erasure nor overwrite the count it kept.
+    if (f.count === 0) return stamp || f.gapErased !== true ? f : plain();
+    if (!stamp) return plain();
+    erased++;
+    return { ...plain(), gapErased: true, erasedCount: f.count };
+  });
+  // #1836: the reset was silent, so the hub log could not say WHICH nominal
+  // success wiped a step's record (#1826 review note 6). Exactly one line per
+  // reset that erased at least one record; a reset that erases nothing says
+  // nothing.
+  if (erased > 0) {
+    logStderr(
+      `[Failover] reset ${role}: erased ${erased} step record${erased === 1 ? "" : "s"} — gapErased marker left (count kept)`
+    );
+  }
+  if (!kept.some((f) => f.count > 0 || f.gapErased === true)) {
     stepFailures.delete(role);
     return;
   }
@@ -1391,7 +1515,7 @@ export function resetAllStepFailures(role: FailoverRole): void {
  * probes the nominal again), the legacy role-wide `*` wall if armed, each
  * step's known reset when it names one (body-parsed at mark time, else the
  * operator's `_RESET`), else that step's backoff expiry
- * (`lastFailure + stepTtlMs(count)` — the cascade re-probes skipped steps when
+ * (`lastFailure + stepTtlMs(record)` — the cascade re-probes skipped steps when
  * it resolves), then any future config step.resetAt (#261 closures, which DO
  * re-arm when the date passes). Feeds the `retry-after` of the rewritten
  * last-step wall: a horizon beyond the next re-probe tells the client to sleep
@@ -1413,7 +1537,7 @@ export function earliestWalledReprobeAt(role: FailoverRole, bucket?: string): Da
   for (const f of stepFailuresFor(role)) {
     if (!f) continue;
     if (f.resetAt) consider(f.resetAt.getTime());
-    else consider(f.lastFailure.getTime() + stepTtlMs(f.count, f.own === true));
+    else consider(f.lastFailure.getTime() + stepTtlMs(f));
   }
   const rule = rules.get(role);
   if (rule) for (const s of rule.steps) if (s.resetAt) consider(s.resetAt.getTime());
@@ -1590,6 +1714,28 @@ const stepRecoveredAt = new Map<string, number>();
 const dwellYieldTombstones = new Map<FailoverRole, Map<string, number>>();
 /** Prune guard so the pin map cannot grow without bound across a long uptime. */
 const DWELL_PINS_MAX = 512;
+/** Last recovery yield by role/session, capped like dwell pins. */
+const recoveryYields = new Map<FailoverRole, Map<string, number>>();
+function recoveryYieldAllowed(role: FailoverRole, session: string, now: number): boolean {
+  const previous = recoveryYields.get(role)?.get(session);
+  return (
+    recoveryYieldCooldownMs === 0 ||
+    previous === undefined ||
+    now - previous >= recoveryYieldCooldownMs
+  );
+}
+function recordRecoveryYield(role: FailoverRole, session: string, now: number): void {
+  if (recoveryYieldCooldownMs === 0) return;
+  const entries = recoveryYields.get(role) ?? new Map<string, number>();
+  entries.delete(session);
+  entries.set(session, now);
+  while (entries.size > DWELL_PINS_MAX) {
+    const oldest = entries.keys().next().value;
+    if (oldest === undefined) break;
+    entries.delete(oldest);
+  }
+  recoveryYields.set(role, entries);
+}
 /** Same guard for the #276 forfeit map (review of #316). Exported for the
  * cap test so the constant cannot drift from its assertion. */
 export const DWELL_TOMBSTONES_MAX = 512;
@@ -1795,10 +1941,12 @@ export function resolveFailoverTargetForSession(
       if (
         pinnedStillServable &&
         recoveredAt !== undefined &&
-        now - recoveredAt >= recoveryGraceMs
+        now - recoveredAt >= recoveryGraceMs &&
+        recoveryYieldAllowed(role, sessionKey, now)
       ) {
         // Verified nominal recovery past the grace — return this conversation to
         // the nominal (re-resolution lands there; nominal is never re-pinned).
+        recordRecoveryYield(role, sessionKey, now);
         pins?.delete(sessionKey);
         logStderr(
           `[Failover] DWELL ${role} session …${sessionKey.slice(-8)} yielded — nominal recovered ${Math.round(
@@ -1815,7 +1963,7 @@ export function resolveFailoverTargetForSession(
           effSkips,
           now
         );
-        if (backStep !== undefined) {
+        if (backStep !== undefined && recoveryYieldAllowed(role, sessionKey, now)) {
           // #619: a servable EARLIER step holds a verified recovery older than
           // the grace — yield and re-resolve; the walk lands on it (or an even
           // earlier servable step) and re-pins there, back on the cheap capacity.
@@ -1826,6 +1974,7 @@ export function resolveFailoverTargetForSession(
           // voided by its next mark, and the grace bounds an intermittent step
           // to one switch per mark cycle.
           const stamp = stepRecoveredAt.get(`${role}|${backStep}`) ?? now;
+          recordRecoveryYield(role, sessionKey, now);
           pins?.delete(sessionKey);
           logStderr(
             `[Failover] DWELL ${role} session …${sessionKey.slice(-8)} yielded — step ${backStep} (${rule.steps[backStep]?.label}) recovered ${Math.round(
@@ -2501,6 +2650,36 @@ export function parseResetAtFromBody(body: string): Date | undefined {
   return undefined;
 }
 
+/** #1883: the longest window `namesShortWindow` calls short. Above it (a daily,
+ * weekly or monthly quota) the exponential ladder is the right tool. */
+const SHORT_WINDOW_MAX_HOURS = 12;
+
+/**
+ * #1883: does this refusal name a usage window of a few hours?
+ *
+ *  - Kimi Coding: "You've reached your 5-hour usage limit. Your quota will reset when
+ *    the current 5-hour window ends." No date, so `parseResetAtFromBody` has nothing to
+ *    read and the step fell back on [10m, 30m, 1h, 4h, 24h]. Measured on the hub
+ *    2026-12-22: walled 06:03Z, re-probed at 06:13, 06:43 and 07:44, then benched until
+ *    11:44Z, while a direct call answered 200 at 11:30Z and the overflow was served by
+ *    the PAYG step.
+ *  - Z.AI: "Usage limit reached for 5 hour. Your limit will reset at …". It names its
+ *    reset, which still extends the bench; the flag only bounds what comes after it.
+ *
+ * Anchored on "usage limit" next to the hour count, so a retry delay in prose ("try
+ * again in 2 hours") is not read as a window. Kill switch, read on every call:
+ * `CLAUDISH_FAILOVER_SHORT_WINDOW=0` restores the plain ladder.
+ */
+export function namesShortWindow(body: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  if ((env.CLAUDISH_FAILOVER_SHORT_WINDOW || "").trim() === "0") return false;
+  const m =
+    /\b(\d{1,3})[\s-]?hours?\s+usage limit/i.exec(body || "") ??
+    /usage limit reached for (\d{1,3})[\s-]?hours?\b/i.exec(body || "");
+  if (!m) return false;
+  const hours = Number(m[1]);
+  return hours >= 1 && hours <= SHORT_WINDOW_MAX_HOURS;
+}
+
 /**
  * Is this failure a *wiring* fault — a bad key, a bad endpoint, a model id typed
  * wrong in a cascade step?
@@ -3152,6 +3331,8 @@ export function resetFailoverForTests(env?: NodeJS.ProcessEnv): void {
     armTtlEscalation.clear();
     dwellPins.clear();
     dwellYieldTombstones.clear();
+    recoveryYields.clear();
+    recoveryYieldCooldownMs = 0;
     roleNominalResolver = null;
     roleNominalBucketResolver = null;
     armAfterRefusals = 2;
