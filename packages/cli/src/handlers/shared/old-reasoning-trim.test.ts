@@ -19,6 +19,7 @@ import {
   REASONING_TRIM_MODELS_ENV,
   type ReasoningTrimConfig,
   type ReasoningTrimRequest,
+  anthropicHumanBoundary,
   parseReasoningTrim,
   readReasoningTrimConfig,
   readReasoningTrimPatterns,
@@ -68,6 +69,29 @@ function history(turns: number): any[] {
   return messages;
 }
 
+/**
+ * The human boundary of the synthetic converted body: its last `user`
+ * message is the current human turn, as `anthropicHumanBoundary` reads it on
+ * the incoming Anthropic request.
+ */
+function boundary(messages: any[]): { boundaryBefore: number; assistantsAfterBoundary: number } {
+  let edge = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === "user") {
+      edge = i;
+      break;
+    }
+  }
+  let before = 0;
+  let after = 0;
+  for (let i = 0; i < messages.length; i++) {
+    if (messages[i]?.role !== "assistant") continue;
+    if (edge >= 0 && i < edge) before++;
+    else after++;
+  }
+  return { boundaryBefore: before, assistantsAfterBoundary: after };
+}
+
 function request(messages: any[], over: Partial<ReasoningTrimRequest> = {}): ReasoningTrimRequest {
   return {
     config: CONFIG,
@@ -75,6 +99,7 @@ function request(messages: any[], over: Partial<ReasoningTrimRequest> = {}): Rea
     messageCount: messages.length,
     estimate: ABOVE,
     window: WINDOW,
+    ...boundary(messages),
     ...over,
   };
 }
@@ -288,9 +313,10 @@ describe("#1877 — the cut: reasoning before the point, never the current loop,
     }
     const messages = [...history(8), ...loop];
     const outcome = trimOldReasoning(messages, request(messages));
-    // 14 assistants, keep 2 → the cut point is 12, but the loop starts at
-    // assistant 8: only the 8 before the last human message are in range.
-    expect(outcome.cutBefore).toBe(12);
+    // 14 assistants, keep 2 → the keep window would reach ordinal 12, but
+    // the human message stands before assistant 8: the cut point IS 8 (what
+    // the wire carries), never a point inside the loop.
+    expect(outcome.cutBefore).toBe(8);
     expect(outcome.trimmed).toBe(8);
     const kept = reasoning(messages);
     expect(kept.slice(8).every((r) => typeof r === "string" && r.length === 40)).toBe(true);
@@ -336,6 +362,88 @@ describe("#1877 — the cut: reasoning before the point, never the current loop,
     expect(outcome.trimmed).toBe(0);
     expect(outcome.stepped).toBe(false);
     expect(reasoning(messages)[0]).toBe(thought(0).reasoning_content);
+  });
+});
+
+describe("#1877 — the boundary: read on the incoming Anthropic request", () => {
+  test("B1: the last `user` message that carries no tool_result is the human turn", () => {
+    const incoming = [
+      { role: "user", content: "question" },
+      ...Array.from({ length: 2 }, (_, i) => [
+        {
+          role: "assistant",
+          content: [{ type: "tool_use", id: `t${i}`, name: "Bash", input: {} }],
+        },
+        {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: `t${i}`, content: "ok" }],
+        },
+      ]).flat(),
+    ];
+    expect(anthropicHumanBoundary(incoming)).toEqual({
+      boundaryBefore: 0,
+      assistantsAfterBoundary: 2,
+    });
+    // A later human turn moves the boundary past the two loop turns.
+    incoming.push({ role: "user", content: "next" });
+    expect(anthropicHumanBoundary(incoming)).toEqual({
+      boundaryBefore: 2,
+      assistantsAfterBoundary: 0,
+    });
+  });
+
+  test("B2: a reminder beside a tool_result is not a human turn; a text-only user message is", () => {
+    const incoming = [
+      { role: "user", content: "question" },
+      { role: "assistant", content: [{ type: "tool_use", id: "t0", name: "Bash", input: {} }] },
+      {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "t0", content: "ok" },
+          { type: "text", text: "<system-reminder>x</system-reminder>" },
+        ],
+      },
+    ];
+    expect(anthropicHumanBoundary(incoming)).toEqual({
+      boundaryBefore: 0,
+      assistantsAfterBoundary: 1,
+    });
+    const textTurn = [...incoming, { role: "user", content: [{ type: "text", text: "next" }] }];
+    expect(anthropicHumanBoundary(textTurn)).toEqual({
+      boundaryBefore: 1,
+      assistantsAfterBoundary: 0,
+    });
+  });
+
+  test("B3: no user message without tool_result → the whole request is a loop, nothing is cut", () => {
+    expect(anthropicHumanBoundary(undefined)).toEqual({
+      boundaryBefore: 0,
+      assistantsAfterBoundary: 0,
+    });
+    const noHuman = [
+      { role: "assistant", content: [{ type: "tool_use", id: "t0", name: "Bash", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t0", content: "ok" }] },
+      { role: "assistant", content: [{ type: "text", text: "done" }] },
+    ];
+    expect(anthropicHumanBoundary(noHuman)).toEqual({
+      boundaryBefore: 0,
+      assistantsAfterBoundary: 2,
+    });
+    const converted = [
+      thought(0),
+      { role: "tool", tool_call_id: "call_0", content: "ok" },
+      { role: "assistant", content: "done", reasoning_content: "r" },
+    ];
+    const outcome = trimOldReasoning(converted, {
+      config: CONFIG,
+      sessionKey: "s-loop",
+      messageCount: 3,
+      estimate: ABOVE,
+      window: WINDOW,
+      ...anthropicHumanBoundary(noHuman),
+    });
+    expect(outcome.trimmed).toBe(0);
+    expect(reasoning(converted)[0]).toBe(thought(0).reasoning_content);
   });
 });
 
@@ -402,6 +510,19 @@ describe("#1877 — the steps: the cut point stays put between them (AC2)", () =
     expect(again.stepped).toBe(false);
     // The fixture array was already cut in place: the cut still stands, nothing is left to remove.
     expect(again).toMatchObject({ trimmed: 0, cutBefore: 8 });
+  });
+
+  test("S4: a step that would remove nothing is not taken, and its dwell is not consumed", () => {
+    const messages = history(10);
+    // Ords 0..7 (what keep 2 leaves outside the window) carry no reasoning.
+    for (let i = 0; i < 8; i++) messages[1 + i * 2].reasoning_content = undefined;
+    const first = trimOldReasoning(messages, request(messages));
+    expect(first).toMatchObject({ stepped: false, trimmed: 0, cutBefore: 0 });
+    // No state was stored: the next request owes no dwell, and once a
+    // reasoning-bearing message enters the range the cut is taken at once.
+    messages.push({ role: "user", content: "grow" }, thought(10));
+    const grown = trimOldReasoning(messages, request(messages));
+    expect(grown).toMatchObject({ stepped: true, cutBefore: 9, trimmed: 1 });
   });
 });
 
@@ -483,11 +604,16 @@ describe("#1877 — the state: keyed by session, deaf to other conversations und
       const other = history(6);
       trimOldReasoning(other, request(other, { sessionKey: `session-${s}` }));
     }
-    first.push({ role: "user", content: "next" });
-    const outcome = trimOldReasoning(first, request(first));
-    // Evicted or not, the body never regains a cut reasoning: the new cut is a superset.
+    // The client sends its history again, reasoning included; only the cut
+    // point was forgotten (evicted).
+    const again = history(10);
+    again.push({ role: "user", content: "next" });
+    const outcome = trimOldReasoning(again, request(again));
+    // Evicted or not, the body never regains a cut reasoning: the new cut is
+    // the whole point again — a superset of the 8 the conversation had.
+    expect(outcome.stepped).toBe(true);
     expect(outcome.cutBefore).toBeGreaterThanOrEqual(8);
-    expect(reasoning(first).slice(0, 8)).toEqual(Array.from({ length: 8 }, () => ""));
+    expect(reasoning(again).slice(0, 8)).toEqual(Array.from({ length: 8 }, () => ""));
   });
 });
 

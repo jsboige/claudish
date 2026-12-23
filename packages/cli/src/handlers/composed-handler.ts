@@ -103,6 +103,7 @@ import { extractSessionKey, isQuotaExhaustion } from "../fork/failover.js";
 import { parseModelSpec } from "../providers/model-parser.js";
 import {
   announceReasoningTrimUnknownWindow,
+  anthropicHumanBoundary,
   readReasoningTrimConfig,
   readReasoningTrimPatterns,
   reasoningTrimAppliesTo,
@@ -744,6 +745,7 @@ export class ComposedHandler implements ModelHandler {
         messageCount: Array.isArray(claudeRequest?.messages) ? claudeRequest.messages.length : 0,
         estimate: estimateClampTokens(claudeRequest),
         window,
+        ...anthropicHumanBoundary(claudeRequest?.messages),
       };
       const outcome = trimOldReasoning(messages, request);
       if (outcome.stepped && outcome.removedChars > 0) {

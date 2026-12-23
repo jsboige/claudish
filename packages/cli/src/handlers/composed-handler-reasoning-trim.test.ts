@@ -8,8 +8,9 @@
  *    message but the last `<keep>` leaves the body as `reasoning_content: ""`
  *    — the field stays present (AC5) — and the rest of the message is intact;
  *  - the current tool loop is never cut (AC3), through the real converter:
- *    a tool_result user message becomes role `tool`, so it is the last HUMAN
- *    text message that closes the loop;
+ *    the human boundary is read on the INCOMING request — the last `user`
+ *    message carrying no `tool_result` block — because on the converted
+ *    wire a system reminder beside a tool result is itself a `user` message;
  *  - unlisted model, never-listed model, Anthropic wire: untouched (AC4);
  *  - one `[ReasoningTrim]` line per step (AC7).
  *
@@ -293,6 +294,89 @@ describe("#1877 — the perimeter (AC4): unlisted, never-listed, other wires", (
     // The GLM dialect's converter wrote reasoning_content; the wire guard left it alone.
     const r = reasonings(wireBody);
     if (r.length > 0) expect(r[0]).toBe(THINKING(0));
+  });
+});
+
+/** A loop turn as Claude Code sends it: thinking + tool_use, then the tool result. */
+const loopA = (i: number) => ({
+  role: "assistant",
+  content: [
+    { type: "thinking", thinking: `loop ${i} `.padEnd(THINKING_CHARS, "r"), signature: `sig-${i}` },
+    { type: "tool_use", id: `t_${i}`, name: "Bash", input: {} },
+  ],
+});
+const loopT = (i: number, beside?: string) => ({
+  role: "user",
+  content: [
+    { type: "tool_result", tool_use_id: `t_${i}`, content: "ok" },
+    ...(beside ? [{ type: "text", text: beside }] : []),
+  ],
+});
+
+/** A request carrying `messages`, its clamp estimate pushed to `targetEst`. */
+function sized(messages: any[], targetEst: number, sessionId: string): any {
+  const payload = (msgs: any[]) => ({
+    model: GLM,
+    max_tokens: 1024,
+    stream: true,
+    messages: msgs,
+    metadata: { user_id: JSON.stringify({ device_id: "d", session_id: sessionId }) },
+  });
+  const base = estimateClampTokens(payload(messages));
+  const filler = "x".repeat(Math.max(0, 4 * (targetEst - base)));
+  const first = messages[0];
+  const filled = [
+    { ...first, content: `${typeof first.content === "string" ? first.content : ""} ${filler}` },
+    ...messages.slice(1),
+  ];
+  return payload(filled);
+}
+
+describe("#1877 — the human boundary is read on the incoming request, not on the converted body", () => {
+  test("P1: ten growing requests, a human message at the 6th — the prefix changes once", async () => {
+    process.env[REASONING_TRIM_ENV] = "0.7:8";
+    const c: any[] = [{ role: "user", content: "go" }];
+    for (let i = 0; i < 6; i++) c.push(loopA(i), loopT(i));
+    c.push({ role: "user", content: "again" });
+    for (let i = 6; i < 30; i++) c.push(loopA(i), loopT(i));
+    const rows: string[][] = [];
+    for (let k = 0; k < 10; k++) {
+      if (k === 5) c.push({ role: "user", content: "next question" });
+      const wire = await run(sized(c, ABOVE, "s-p1"));
+      expect(wire).toBeDefined();
+      rows.push(reasonings(wire));
+      c.push(loopA(100 + k), loopT(100 + k));
+    }
+    // 30 assistants, keep 8 → the keep window would reach ordinal 22, but the
+    // last human turn sits before ordinal 6: only those 6 are cut.
+    expect(rows[0].filter((x) => x === "").length).toBe(6);
+    expect(rows[0].slice(6).every((x) => typeof x === "string" && x.length > 0)).toBe(true);
+    // The human message at the 6th request opens a new boundary the dwell
+    // holds: in ten requests the prefix changes once, at the first one.
+    for (let k = 1; k < rows.length; k++) {
+      const shared = Math.min(rows[k - 1].length, rows[k].length);
+      expect(rows[k].slice(0, shared), `request ${k} rewrote the prefix`).toEqual(
+        rows[k - 1].slice(0, shared)
+      );
+    }
+  });
+
+  test("P2: a system reminder beside a tool_result — zero turn of the current loop is emptied", async () => {
+    process.env[REASONING_TRIM_ENV] = "0.7:8";
+    const c: any[] = [{ role: "user", content: "go" }];
+    for (let i = 0; i < 20; i++) {
+      c.push(loopA(i), loopT(i, i === 18 ? "<system-reminder>todo</system-reminder>" : undefined));
+    }
+    const wire = await run(sized(c, ABOVE, "s-p2"));
+    expect(wire).toBeDefined();
+    // The fixture hits the case: the converted body's last `user` message is
+    // the reminder that rode beside the 19th tool result.
+    const roles = (wire.messages as any[]).slice(-5).map((m: any) => m.role);
+    expect(roles).toEqual(["assistant", "tool", "user", "assistant", "tool"]);
+    // The whole conversation is the current loop: every turn keeps its reasoning.
+    const r = reasonings(wire);
+    expect(r.length).toBe(20);
+    expect(r.filter((x) => x === "").length).toBe(0);
   });
 });
 

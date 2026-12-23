@@ -15,9 +15,11 @@
  * Contract (each clause is pinned in old-reasoning-trim.test.ts and, on the
  * outbound wire, in composed-handler-reasoning-trim.test.ts):
  *  - GATE, env only, OFF by default, read per request:
- *    `CLAUDISH_OLD_REASONING_TRIM=<share>:<keep>` (example `0.7:8`). Unset,
- *    empty, blank or not of that form is inert: the body is byte-identical
- *    to the one sent without this module.
+ *    `CLAUDISH_OLD_REASONING_TRIM=<share>:<keep>` (example `0.15:8` — the
+ *    hub's ids state a 1 000 000-token window and clients there compact near
+ *    300 k, so a share of 0.7 would never engage). Unset, empty, blank or
+ *    not of that form is inert: the body is byte-identical to the one sent
+ *    without this module.
  *  - LISTED MODELS ONLY, matched on the served concrete with the #1751
  *    pattern grammar: `CLAUDISH_OLD_REASONING_TRIM_MODELS`, default
  *    `glm*,qwen*`. A never-list wins over any pattern (AC4): DeepSeek, whose
@@ -29,17 +31,24 @@
  *    (`preserveThinkingInHistory()`) is never handed here.
  *  - THE CUT IS A POINT IN THE ASSISTANT SEQUENCE, AND IT ONLY MOVES
  *    FORWARD: once a request passes `<share>` of the window, the reasoning
- *    of assistant messages numbered below `|A| − <keep>` is left out, and
- *    that point stays where it is until the next step. A cut message carries
- *    the same bytes on every later request, so the cached prefix is not
- *    re-written between steps.
+ *    of assistant messages numbered below `min(|A| − <keep>, B)` is left
+ *    out, and that point stays where it is until the next step. `B` is the
+ *    number of assistant messages before the current human turn, read on
+ *    the INCOMING Anthropic request — the last `user` message that carries
+ *    no `tool_result` block (a system reminder beside a tool result is a
+ *    `user` message on the converted wire, never a human turn). The stored
+ *    point is exactly what the wire carried, so it never moves without a
+ *    step; a step that would remove nothing is not taken. A cut message
+ *    carries the same bytes on every later request, so the cached prefix is
+ *    not re-written between steps.
  *  - STEPS ARE PACED: at least MIN_REQUESTS_BETWEEN_CUTS requests of that
  *    conversation between two moves (AC2: ten growing requests, at most one
  *    change of the prefix). The trigger is measured on the INCOMING request,
  *    which only grows in an append-only conversation — "passes the threshold
  *    again" is not observable there, so the step is paced by a request count.
- *  - THE CURRENT TOOL LOOP IS NEVER TOUCHED (AC3): nothing after the last
- *    `user` message is cut, whatever the cut point.
+ *  - THE CURRENT TOOL LOOP IS NEVER TOUCHED (AC3): the cut point never
+ *    passes `B`, so nothing after the current human turn is cut, whatever
+ *    the length of the loop.
  *  - A FIELD THAT WAS PRESENT STAYS PRESENT AND EMPTY (AC5): the cut sets
  *    `reasoning_content` to `""` on a message that carried it, and never
  *    adds the field to one that did not.
@@ -103,7 +112,7 @@ function warnBadValue(): void {
   if (warnedValues >= MAX_WARNED_VALUES) return;
   warnedValues++;
   logStderr(
-    `[ReasoningTrim] ${REASONING_TRIM_ENV} is set but is not of the form <share>:<keep> (example 0.7:8 — share strictly between 0 and 1, keep at least 1): trim inert`
+    `[ReasoningTrim] ${REASONING_TRIM_ENV} is set but is not of the form <share>:<keep> (example 0.15:8 — share strictly between 0 and 1, keep at least 1): trim inert`
   );
 }
 
@@ -184,6 +193,47 @@ export interface ReasoningTrimRequest {
   estimate: number;
   /** The window of the model that serves. `0` or less = unknown = inert. */
   window: number;
+  /** Assistant messages of the INCOMING request before its current human turn. */
+  boundaryBefore: number;
+  /** Assistant messages of the INCOMING request after that turn — the current loop. */
+  assistantsAfterBoundary: number;
+}
+
+/** The current human turn's boundary, read on the INCOMING Anthropic request. */
+export interface HumanBoundary {
+  boundaryBefore: number;
+  assistantsAfterBoundary: number;
+}
+
+/**
+ * Read the boundary where it is not ambiguous: the last `user` message of the
+ * INCOMING Anthropic request that carries no `tool_result` block. On the
+ * converted OpenAI wire a tool result and the text beside it (a Claude Code
+ * system reminder, an image lifted out of a result) become `tool` then
+ * `user` — the reminder is a `user` message there and is not a human turn.
+ * No such message (the whole request is a loop) → 0 before, all after: there
+ * is nothing outside the current loop to cut.
+ */
+export function anthropicHumanBoundary(incoming: unknown): HumanBoundary {
+  const list: any[] = Array.isArray(incoming) ? incoming : [];
+  let edge = -1;
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i];
+    if (m?.role !== "user") continue;
+    const blocks = Array.isArray(m.content) ? m.content : [];
+    if (!blocks.some((b: any) => b?.type === "tool_result")) {
+      edge = i;
+      break;
+    }
+  }
+  let total = 0;
+  let before = 0;
+  for (let i = 0; i < list.length; i++) {
+    if (list[i]?.role !== "assistant") continue;
+    total++;
+    if (edge >= 0 && i < edge) before++;
+  }
+  return { boundaryBefore: before, assistantsAfterBoundary: total - before };
 }
 
 export interface ReasoningTrimOutcome {
@@ -230,21 +280,15 @@ function countAssistants(messages: ReadonlyArray<{ role?: unknown }>): number {
   return n;
 }
 
-/** Index of the last `user` message; -1 when there is none. */
-function lastHumanIndex(messages: ReadonlyArray<{ role?: unknown }>): number {
-  for (let i = messages.length - 1; i >= 0; i--) if (messages[i]?.role === "user") return i;
-  return -1;
-}
-
 /**
- * Empty the reasoning of assistant messages numbered below `cutBefore`,
- * except those after the last `user` message (AC3). Mutates in place — the
+ * Empty the reasoning of assistant messages numbered below `cutBefore`. The
+ * point is already capped by the human boundary (see `trimOldReasoning`), so
+ * nothing of the current loop is ever reached (AC3). Mutates in place — the
  * converted body is built per request. A message without the field is never
  * given one (AC5 is about keeping a present field present).
  */
 function applyCut(messages: any[], cutBefore: number): { removedChars: number; trimmed: number } {
   if (cutBefore <= 0) return { removedChars: 0, trimmed: 0 };
-  const lastHuman = lastHumanIndex(messages);
   let ordinal = 0;
   let removedChars = 0;
   let trimmed = 0;
@@ -252,7 +296,7 @@ function applyCut(messages: any[], cutBefore: number): { removedChars: number; t
     const m = messages[i];
     if (!m || m.role !== "assistant") continue;
     const n = ordinal++;
-    if (n >= cutBefore || i > lastHuman) continue;
+    if (n >= cutBefore) continue;
     if (typeof m.reasoning_content === "string" && m.reasoning_content.length > 0) {
       removedChars += m.reasoning_content.length;
       m.reasoning_content = "";
@@ -260,6 +304,21 @@ function applyCut(messages: any[], cutBefore: number): { removedChars: number; t
     }
   }
   return { removedChars, trimmed };
+}
+
+/** Assistant messages in ordinals [from, to) that carry reasoning to remove. */
+function countCuttable(messages: any[], from: number, to: number): number {
+  let ordinal = 0;
+  let count = 0;
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (!m || m.role !== "assistant") continue;
+    const n = ordinal++;
+    if (n < from) continue;
+    if (n >= to) break;
+    if (typeof m.reasoning_content === "string" && m.reasoning_content.length > 0) count++;
+  }
+  return count;
 }
 
 /**
@@ -271,8 +330,15 @@ export function trimOldReasoning(messages: any[], r: ReasoningTrimRequest): Reas
   const { share, keep } = r.config;
   const assistants = countAssistants(messages);
   if (!(r.window > 0)) return NOTHING;
-  // `keep` is a floor the cut never crosses, whatever an older cut point says.
-  const target = Math.max(0, assistants - keep);
+  // The human boundary, in ordinals of THIS body: the Anthropic counts are
+  // clamped by what the converter kept (an assistant turn the wire drops
+  // carries no ordinal), so the point can never reach into the current loop.
+  const keptAfter = Math.max(0, assistants - Math.max(0, r.assistantsAfterBoundary));
+  const boundary = Math.max(0, Math.min(r.boundaryBefore, keptAfter));
+  // `keep` is a floor the cut never crosses, whatever an older cut point
+  // says; the human boundary is the ceiling: nothing of the current loop is
+  // ever cut (AC3), however long the loop.
+  const target = Math.min(Math.max(0, assistants - keep), boundary);
   const above = r.estimate >= share * r.window;
   const key = r.sessionKey || null;
   const state = key ? sessions.get(key) : undefined;
@@ -298,22 +364,32 @@ export function trimOldReasoning(messages: any[], r: ReasoningTrimRequest): Reas
     nAtCut = state.nAtCut;
     since = state.since + 1;
   }
-  if (target > cutBefore && since >= MIN_REQUESTS_BETWEEN_CUTS) {
+  // A step that would remove nothing is not taken: it would move the stored
+  // point (and consume the dwell) without changing a byte on the wire.
+  if (
+    target > cutBefore &&
+    since >= MIN_REQUESTS_BETWEEN_CUTS &&
+    countCuttable(messages, cutBefore, target) > 0
+  ) {
     cutBefore = target;
     nAtCut = r.messageCount;
     since = 0;
     stepped = true;
   }
-  const applied = applyCut(messages, Math.min(cutBefore, target));
+  // What is stored is what the wire carries: the keep floor or the boundary
+  // can sit below an older point (a shorter conversation under the same id),
+  // and the stored point must never be higher than what was cut.
+  const effective = Math.min(cutBefore, target);
+  const applied = applyCut(messages, effective);
 
   if (stepped || state) {
     if (!state && sessions.size >= MAX_TRACKED_SESSIONS) {
       const oldest = sessions.keys().next();
       if (!oldest.done) sessions.delete(oldest.value);
     }
-    sessions.set(key, { cutBefore, nAtCut, since });
+    sessions.set(key, { cutBefore: effective, nAtCut, since });
   }
-  return { ...applied, stepped, cutBefore: Math.min(cutBefore, target), assistants };
+  return { ...applied, stepped, cutBefore: effective, assistants };
 }
 
 /**
