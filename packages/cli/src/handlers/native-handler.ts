@@ -32,6 +32,7 @@ import {
 } from "./native-handler-advisor.js";
 import {
   nativeRefusalFields,
+  noteAnnouncedWallReset,
   observeAnthropicUsage,
 } from "../providers/transport/anthropic-usage-watch.js";
 
@@ -375,8 +376,7 @@ export class NativeHandler implements ModelHandler {
         // it announced on the durable line: the 22/12 05:52→08:57Z refusals
         // said only "would exceed your account's rate limit" and lanes
         // concluded the WEEKLY quota was spent three days before its reset.
-        // Any other status adds nothing. Never throws. (Point 6 of the issue
-        // — #875 shortening a wall on that reset — is a second pull request.)
+        // Any other status adds nothing. Never throws.
         appendUpstreamError({
           model: target,
           provider: "Anthropic (native)",
@@ -385,6 +385,11 @@ export class NativeHandler implements ModelHandler {
           reqN: ledgerReqN,
           ...nativeRefusalFields(anthropicResponse.status, anthropicResponse.headers),
         });
+        // #1905 — the same reset, handed to the cascade loop on this request:
+        // a 429 whose headers name one lets the bucket wall lift there instead
+        // of at its ladder step (#875, shorten only). Nothing rides the
+        // answer; any other status, or a refusal naming none, notes nothing.
+        noteAnnouncedWallReset(c.req.raw, anthropicResponse.status, anthropicResponse.headers);
         log(`[Native] upstream ${anthropicResponse.status}: ${errText.slice(0, 200)}`);
         // Preserve Anthropic's own error envelope when it is valid JSON (it
         // carries the type/code the agent may act on); fall back to a wrapped

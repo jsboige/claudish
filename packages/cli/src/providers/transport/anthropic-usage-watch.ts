@@ -14,8 +14,10 @@
  * headers already on the wire, keeps the last reading per credential in
  * memory, writes one `[AnthropicUsage]` line when a window crosses 50 / 80 /
  * 95 % and one per native 429 naming the window. It decides nothing: no
- * route, no refusal, no skip, no mark. Point 6 of the issue (shorten a wall
- * on the announced reset, #875) is NOT here — left to a second pull request.
+ * route, no refusal, no skip, no mark, no TTL. The one thing it hands on is
+ * the reset a native 429 announces (#1905): the native handler notes it on
+ * the request, the cascade loop reads it, and `armFailover` alone decides
+ * whether it shortens the wall (#875).
  *
  * Five rules, each pinned in anthropic-usage-watch.test.ts:
  *   - keyed by a DIGEST of the credential the native handler authenticates
@@ -30,7 +32,9 @@
  *   - a refusal is an HTTP 429, never the `status` word: a 200 may carry
  *     `status: rejected` when paid overage serves the overflow (the client
  *     calls it `isUsingOverage`) — that answer was not refused;
- *   - never throws, never touches the body — headers only, synchronous.
+ *   - never throws, never touches the body — headers only, synchronous;
+ *   - a slot is an ACCESS TOKEN, not a login: an entry nobody has read for
+ *     over 12 h leaves the list, and its number is never reused (#1904 review).
  *
  * The state lives in the process that talks to api.anthropic.com: the HUB for
  * relayed native traffic, the sidecar while it is AUTONOMOUS. A NOMINAL relay
@@ -261,6 +265,75 @@ export function nativeRefusalFields(
   }
 }
 
+/**
+ * #1905 — the reset a native 429 announces for the window that refused, as
+ * the time the wall may lift at (`armFailover`'s `resetAt`, #875: shorten
+ * only). The same reading as `rateLimitResetAt` on the durable line, so the
+ * line and the wall never disagree. null for any other status, for a refusal
+ * whose headers carry no reset, for a reader that throws: the caller then
+ * arms on the ladder, exactly as before.
+ */
+export function nativeAnnouncedWallReset(httpStatus: number, response: HeaderReader): Date | null {
+  if (httpStatus !== NATIVE_REFUSAL_STATUS) return null;
+  try {
+    const epochSeconds = refusalResetAt(parseAnthropicUsageHeaders(response));
+    return epochSeconds === null ? null : new Date(epochSeconds * 1000);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * #1905 — the hand-off between the native handler, which sees the headers,
+ * and the cascade loop, which arms the wall: a `WeakMap` on the request's own
+ * `Request` object (the pattern of `servedStepRecords` in failover.ts).
+ *
+ * Nothing rides the response — no header, no body, no log line: the answer
+ * to the client stays byte for byte the upstream's — and the entry dies with
+ * the request. A refusal that announces no reset CLEARS an earlier note of
+ * the same request (its pin may have been restored and the body resent):
+ * every arm reads its own refusal. Never throws.
+ */
+const announcedWallResets = new WeakMap<object, Date>();
+
+export function noteAnnouncedWallReset(
+  request: object | null | undefined,
+  httpStatus: number,
+  response: HeaderReader
+): void {
+  if (request === null || request === undefined || typeof request !== "object") return;
+  try {
+    const resetAt = nativeAnnouncedWallReset(httpStatus, response);
+    if (resetAt) announcedWallResets.set(request, resetAt);
+    else announcedWallResets.delete(request);
+  } catch {
+    // fail-open: the wall arms on the ladder
+  }
+}
+
+/** #1905 — the reset this request's native refusal announced; `undefined` when none did. */
+export function announcedWallResetFor(request: object | null | undefined): Date | undefined {
+  if (request === null || request === undefined || typeof request !== "object") return undefined;
+  return announcedWallResets.get(request);
+}
+
+/**
+ * #1905 (review P2) — drop the note of this request. The cascade loop calls it at the
+ * top of EVERY attempt: a native refusal that never reaches `onNominalRefusal` (an
+ * answer returned to the client as-is, a non-qualifying status) would otherwise leave
+ * its reset behind for the next attempt — measured: `CLAUDISH_FAILOVER_OPUS=role:sonnet`
+ * with a non-native sonnet nominal, where the endpoint's 402 inherited the native
+ * 429's reset. Every arm reads its own refusal and only its own. Never throws.
+ */
+export function clearAnnouncedWallReset(request: object | null | undefined): void {
+  if (request === null || request === undefined || typeof request !== "object") return;
+  try {
+    announcedWallResets.delete(request);
+  } catch {
+    // fail-open: the wall arms on the ladder
+  }
+}
+
 interface WindowState {
   utilization: number | null;
   resetAt: number | null;
@@ -272,8 +345,13 @@ interface WindowState {
 }
 
 interface CredentialState {
-  /** 1-based, in first-seen order — the only per-credential label that ever leaves. */
+  /**
+   * 1-based, in first-seen order — the only per-credential label that ever
+   * leaves. Never reused: a number that left the list stays gone.
+   */
   slot: number;
+  /** The newest of this entry's read times — what its age is measured from. */
+  lastReadAtMs: number;
   windows: Partial<Record<AnthropicUsageWindow, WindowState>>;
   status: string | null;
   resetAt: number | null;
@@ -321,6 +399,18 @@ export interface AnthropicUsageHealth {
 /** Keyed by the DIGEST the caller passes — never by the credential itself. */
 const credentials = new Map<string, CredentialState>();
 
+/**
+ * A slot is an ACCESS TOKEN, not a login: the key is the digest of the exact
+ * header value, and a Claude OAuth access token is renewed several times a
+ * day. So an entry nobody has read for longer than this leaves the list —
+ * without it the list grows by one entry per machine per renewal until the
+ * process restarts, and the old entries keep their last reading (#1904 review).
+ */
+export const ANTHROPIC_USAGE_SLOT_MAX_AGE_MS = 12 * 60 * 60 * 1000;
+
+/** The next entry's number. Only grows while the process lives. */
+let nextSlot = 1;
+
 export interface AnthropicUsageWatchHooks {
   nowMs?: () => number;
   emit?: (line: string) => void;
@@ -333,6 +423,7 @@ let emitLine: (line: string) => void = (line) => log(line, true);
 /** Empty state and the default hooks (no argument), or a test's own clock and sink. */
 export function resetAnthropicUsageWatchForTests(hooks?: AnthropicUsageWatchHooks | null): void {
   credentials.clear();
+  nextSlot = 1;
   nowMs = hooks?.nowMs ?? (() => Date.now());
   emitLine = hooks?.emit ?? ((line) => log(line, true));
 }
@@ -340,6 +431,11 @@ export function resetAnthropicUsageWatchForTests(hooks?: AnthropicUsageWatchHook
 /** The state keys, for a test that pins "the credential is not among them". */
 export function anthropicUsageCredentialKeysForTests(): string[] {
   return [...credentials.keys()];
+}
+
+/** One rule for the state and for /health: an entry is stale past its newest read by MORE than the limit. */
+function isStale(state: CredentialState, atMs: number): boolean {
+  return atMs - state.lastReadAtMs > ANTHROPIC_USAGE_SLOT_MAX_AGE_MS;
 }
 
 function emptyWindow(): WindowState {
@@ -353,11 +449,12 @@ function emptyWindow(): WindowState {
   };
 }
 
-function stateFor(credentialDigest: string): CredentialState {
+function stateFor(credentialDigest: string, atMs: number): CredentialState {
   let state = credentials.get(credentialDigest);
   if (!state) {
     state = {
-      slot: credentials.size + 1,
+      slot: nextSlot++,
+      lastReadAtMs: atMs,
       windows: {},
       status: null,
       resetAt: null,
@@ -446,6 +543,12 @@ export function recordAnthropicUsage(
     // Nothing on the wire and not a refusal: nothing changes — no state, no line.
     if (reading === null && httpStatus !== NATIVE_REFUSAL_STATUS) return;
 
+    const atMs = nowMs();
+    // The entries nobody has read for over 12 h leave the state here (#1904
+    // review); /health shows the state under the same rule.
+    for (const [key, entry] of credentials) {
+      if (isStale(entry, atMs)) credentials.delete(key);
+    }
     const state = credentials.get(credentialDigest);
     if (reading === null) {
       // A refusal that says nothing: the line still names what little is known.
@@ -453,8 +556,8 @@ export function recordAnthropicUsage(
       return;
     }
 
-    const atMs = nowMs();
-    const current = stateFor(credentialDigest);
+    const current = stateFor(credentialDigest, atMs);
+    current.lastReadAtMs = atMs;
     applyTopLevel(current, reading, atMs);
     for (const window of ANTHROPIC_USAGE_WINDOWS) {
       const r = reading.windows[window];
@@ -489,13 +592,18 @@ export function observeAnthropicUsage(
 }
 
 /**
- * The /health projection: one entry per credential seen, in first-seen order —
- * numbers, status words and the claim; a field is omitted while unknown
- * (never guessed, never 0).
+ * The /health projection: one entry per credential READ in the last 12 h, in
+ * first-seen order — numbers, status words and the claim; a field is omitted
+ * while unknown (never guessed, never 0). A slot is an access token, renewed
+ * several times a day: one machine can hold more than one entry — read the one
+ * with the newest `readAtMs`.
  */
 export function anthropicUsageHealth(): AnthropicUsageHealth {
   const out: AnthropicUsageCredentialHealth[] = [];
+  const atMs = nowMs();
   for (const state of credentials.values()) {
+    // The state's own rule: an entry nobody has read for over 12 h is not shown.
+    if (isStale(state, atMs)) continue;
     const windows: AnthropicUsageCredentialHealth["windows"] = {};
     const readAtMs: AnthropicUsageCredentialHealth["readAtMs"] = { windows: {} };
     for (const window of ANTHROPIC_USAGE_WINDOWS) {
