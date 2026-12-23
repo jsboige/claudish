@@ -290,7 +290,12 @@ export interface ProxyFixture {
   process: ProcessCapture;
   stub: StubUpstream;
   sessionId: string;
-  fetch(body?: Record<string, unknown>): Promise<Response>;
+  /**
+   * POST one turn. `signal` is the caller's own cancel: aborting it hangs the client up, which
+   * is what the proxy sees as a client cancel (on win32 a `reader.cancel()` closes nothing, see
+   * chain.blind C-17).
+   */
+  fetch(body?: Record<string, unknown>, opts?: { signal?: AbortSignal }): Promise<Response>;
   read(body?: Record<string, unknown>): Promise<string>;
   close(): Promise<void>;
 }
@@ -364,10 +369,12 @@ export async function startProxy(
     if (!base || !/^http:\/\/(127\.0\.0\.1|localhost):\d+/.test(base)) {
       throw new Error(`Expected a loopback child proxy, got ${String(base)}`);
     }
-    const send = async (body: Record<string, unknown> = {}) =>
+    const send = async (body: Record<string, unknown> = {}, opts: { signal?: AbortSignal } = {}) =>
       fetch(`${base.replace(/\/$/, "")}/v1/messages`, {
         method: "POST",
-        signal: AbortSignal.timeout(15000),
+        signal: opts.signal
+          ? AbortSignal.any([opts.signal, AbortSignal.timeout(15000)])
+          : AbortSignal.timeout(15000),
         headers: {
           "content-type": "application/json",
           "anthropic-version": "2023-06-01",
