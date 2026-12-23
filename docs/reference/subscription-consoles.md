@@ -150,6 +150,12 @@ and the arithmetic.
 **chatgpt weekly plan ≠ OpenAI PAYG**. They are separate counters with separate
 wallets; a read of one says nothing about the other.
 
+**A console printing two named blocks (MiniMax, #1920):** `series` reads `used`
+and `reset` from the `Weekly limit` block and prints the `5-hour limit` block
+under `used_5h` — never as `used`. While a named block opens the page, the
+generic line patterns may not fill `used` or `reset`: an unreadable weekly figure
+leaves `used` absent, not borrowed from the 5-hour share.
+
 ### Provenance — the tab set moves
 
 The catalogue is the single source of *what each console answers*, not of *what
